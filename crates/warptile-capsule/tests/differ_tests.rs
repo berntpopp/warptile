@@ -239,7 +239,8 @@ fn unchanged_sites_emit_zero_deltas_and_changes_are_minimal() {
         .push(ref_block(1, 10, 5, CallabilityBand::Band1Low));
     assert!(CapsuleDiffer::diff_insert(&bad).is_err());
 
-    // Haploid hemizygote ALT emits delta_ac = +1, delta_hom = 0 (not diploid hom-alt).
+    // Haploid hemizygote ALT (`GT=1`) has all called copies equal to ALT (`is_hom_alt == true`),
+    // emitting `delta_ac = +1, delta_hom = +1` consistently with `GenotypeCall::is_hom_alt`.
     let mut hap = empty_capsule(CapsuleMode::LosslessClinical);
     hap.records.push(basic_record(
         1,
@@ -257,7 +258,7 @@ fn unchanged_sites_emit_zero_deltas_and_changes_are_minimal() {
             ..
         } => {
             assert_eq!(*delta_ac, 1);
-            assert_eq!(*delta_hom, 0);
+            assert_eq!(*delta_hom, 1);
         }
         other => panic!("expected AlleleCountDelta, got {other:?}"),
     }
@@ -301,4 +302,98 @@ fn streaming_diff_readers_matches_in_memory_diff_replace() {
     assert_eq!(streamed, direct);
     assert_eq!(r1.groups_decoded(), 2);
     assert_eq!(r2.groups_decoded(), 3);
+}
+
+#[test]
+fn preserves_strelka2_uncalled_somatic_and_chrm_hom_ref_heteroplasmy() {
+    let mut cap = empty_capsule(CapsuleMode::LosslessClinical);
+
+    // 1) Strelka2 somatic Tier1/Tier2 call with `GT = ./.` (`dosage == 0`) + `somatic_vaf`.
+    let mut strelka = basic_record(
+        1,
+        12_345,
+        b"G",
+        b"A",
+        GenotypeCall::diploid(None, None, false),
+    );
+    strelka.partition = warptile_core::PartitionKind::SomaticDisjoint;
+    let vaf = warptile_core::LogMicroVaf::from_fraction(0.075);
+    strelka.somatic_vaf = Some(vaf);
+
+    // 2) `chrM` low-level heteroplasmy call with `GT = 0/0` (`dosage == 0`) + `heteroplasmy`.
+    let mut chrm = basic_record(25, 3_243, b"A", b"G", GenotypeCall::hom_ref(false));
+    let het = warptile_core::LogHeteroplasmy(14);
+    chrm.heteroplasmy = Some(het);
+
+    cap.records = vec![strelka.clone(), chrm.clone()];
+    let events = CapsuleDiffer::diff_insert(&cap).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(CapsuleDiffer::diff_replace(&cap, &cap).unwrap().is_empty());
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        CapsuleDeltaEvent::AlleleCountDelta {
+            allele_uid,
+            delta_ac: 0,
+            delta_hom: 0,
+            partition: warptile_core::PartitionKind::SomaticDisjoint,
+            somatic_vaf: Some(v),
+            heteroplasmy: None,
+            ..
+        } if *allele_uid == strelka.allele_uid && *v == vaf
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        CapsuleDeltaEvent::AlleleCountDelta {
+            allele_uid,
+            delta_ac: 0,
+            delta_hom: 0,
+            somatic_vaf: None,
+            heteroplasmy: Some(h),
+            ..
+        } if *allele_uid == chrm.allele_uid && *h == het
+    )));
+}
+
+#[test]
+fn spanning_deletion_trims_shared_prefix_and_suffix_via_parsimony() {
+    // Un-trimmed VCF deletion at pos 100: REF="AACGTG" (6 bp), ALT="AAG" (3 bp).
+    // Shared suffix "G" and shared prefix "A" trim via `normalize_linear_allele` to
+    // `(pos = 101, REF = "ACGT", ALT = "A")`, so the 3 deleted bases "CGT" span `[102, 105)`,
+    // NOT the naive untrimmed `[101, 106)`.
+    let padded_del = basic_record(
+        1,
+        100,
+        b"AACGTG",
+        b"AAG",
+        GenotypeCall::diploid(Some(0), Some(1), false),
+    );
+    let derived = warptile_capsule::record_spanning_deletion(&padded_del).unwrap();
+    assert_eq!((derived.start_0based, derived.end_0based_excl), (102, 105));
+    assert!(!derived.is_hom);
+
+    // Right-anchored POS=1 (`pos_0based = 0`) deletion: REF="ACG", ALT="G" -> `[0, 2)`.
+    let pos0_del = basic_record(1, 0, b"ACG", b"G", GenotypeCall::haploid(Some(1)));
+    let pos0_span = warptile_capsule::record_spanning_deletion(&pos0_del).unwrap();
+    assert_eq!((pos0_span.start_0based, pos0_span.end_0based_excl), (0, 2));
+    assert!(pos0_span.is_hom);
+
+    // `CapsuleDiffer` also tightens a naively stored `[101, 106)` interval linked to `padded_del`.
+    let mut cap = empty_capsule(CapsuleMode::LosslessClinical);
+    cap.spanning_deletions
+        .push(span(1, 101, 106, padded_del.allele_uid));
+    cap.records.push(padded_del);
+    let events = CapsuleDiffer::diff_insert(&cap).unwrap();
+    let span_bounds: Vec<(u32, u32)> = events
+        .iter()
+        .filter_map(|e| match e {
+            CapsuleDeltaEvent::SpanningDeletionDelta {
+                start_0based,
+                end_0based_excl,
+                ..
+            } => Some((*start_0based, *end_0based_excl)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(span_bounds, vec![(102, 105)]);
 }

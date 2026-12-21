@@ -2,6 +2,7 @@
 //! export from `.warp` capsules and [`WarptileEngine`].
 
 mod record;
+mod sample;
 
 use std::io::Write;
 

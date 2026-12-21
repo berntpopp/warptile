@@ -1,0 +1,345 @@
+//! Stripe-disjoint multi-writer CAS conflict rebase, `.blob` pack ID collision rebinding, and
+//! live-object reference collection for [`WarptileEngine`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use warptile_core::{BlobPackId, CoreError, SnapshotSeq, SubjectStripeId};
+
+use crate::blob_pack::BlobPackDescriptor;
+use crate::engine::WarptileEngine;
+use crate::manifest::{DetachedColumnDescriptor, HeaderTemplateEntry, ManifestSnapshot, VectorRef};
+use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalSegmentRef};
+use crate::partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
+
+pub(crate) type RebasedCommit = (
+    SnapshotSeq,
+    ManifestSnapshot,
+    CatalogPartitions,
+    DirtyPartitions,
+);
+
+impl WarptileEngine {
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "stripe-disjoint multi-writer CAS rebase across all catalog namespaces"
+    )]
+    pub(crate) async fn rebase_onto_fresh(
+        &self,
+        fresh_snap: &ManifestSnapshot,
+        fresh_parts: &CatalogPartitions,
+        cow_snap: &ManifestSnapshot,
+        cow_parts: &CatalogPartitions,
+        cow_dirty: &DirtyPartitions,
+        staged_seal: &mut Option<BlobPackDescriptor>,
+        pack_rebind: &mut Option<(BlobPackId, BlobPackDescriptor)>,
+    ) -> Result<RebasedCommit, CoreError> {
+        let ext_stripes = changed_stripes_between(
+            &self.committed_partitions,
+            fresh_parts,
+            &self.committed,
+            fresh_snap,
+        );
+        if !cow_dirty.touched_stripes.is_disjoint(&ext_stripes) {
+            return Err(CoreError::CasConflict {
+                expected: self.committed.seq.0,
+                actual: fresh_snap.seq.0,
+            });
+        }
+
+        let mut merged_snap = fresh_snap.clone();
+        let mut merged_parts = fresh_parts.clone();
+        let mut merged_dirty = DirtyPartitions::default();
+
+        let mut pack_remap: BTreeMap<BlobPackId, BlobPackId> = BTreeMap::new();
+        let mut next_free_pack = fresh_parts
+            .blob_packs
+            .keys()
+            .chain(cow_parts.blob_packs.keys())
+            .map(|p| p.0.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+
+        for (&pid, desc) in &cow_parts.blob_packs {
+            if self.committed_partitions.blob_packs.contains_key(&pid) {
+                continue;
+            }
+            if let Some(existing) = fresh_parts.blob_packs.get(&pid) {
+                if existing.object_key != desc.object_key {
+                    let new_pid = BlobPackId(next_free_pack);
+                    next_free_pack = next_free_pack.saturating_add(1);
+                    let rebound = self.packs.rebind_pack_id(desc, new_pid).await?;
+                    if staged_seal.as_ref().is_some_and(|s| s.pack_id == pid) {
+                        *staged_seal = Some(rebound.clone());
+                        *pack_rebind = Some((pid, rebound.clone()));
+                    }
+                    pack_remap.insert(pid, new_pid);
+                    merged_parts.insert_pack(rebound, &mut merged_dirty);
+                }
+            } else {
+                merged_parts.insert_pack(desc.clone(), &mut merged_dirty);
+            }
+        }
+
+        for (&cid, desc) in &cow_parts.callsets {
+            if self.committed_partitions.callsets.get(&cid) == Some(desc) {
+                continue;
+            }
+            if fresh_parts.callsets.contains_key(&cid)
+                && fresh_parts.callsets.get(&cid) != self.committed_partitions.callsets.get(&cid)
+            {
+                return Err(CoreError::CasConflict {
+                    expected: self.committed.seq.0,
+                    actual: fresh_snap.seq.0,
+                });
+            }
+            let mut d = desc.clone();
+            if let Some(&new_pid) = pack_remap.get(&d.location.pack) {
+                d.location.pack = new_pid;
+            }
+            merged_parts.upsert_callset(d, &mut merged_dirty);
+            merged_dirty.cs_buckets.insert(cid.0 >> CS_BUCKET_SHIFT);
+        }
+
+        for &stripe in &cow_dirty.subj_stripes {
+            match cow_parts.karyotypes.get(&stripe) {
+                Some(kmap) => {
+                    merged_parts.karyotypes.insert(stripe, kmap.clone());
+                }
+                None => {
+                    merged_parts.karyotypes.remove(&stripe);
+                }
+            }
+            merged_dirty.subj_stripes.insert(stripe);
+        }
+        for &stripe in &cow_dirty.vec_stripes {
+            if let Some(vrec) = cow_parts.stripe_vectors.get(&stripe) {
+                merged_parts.stripe_vectors.insert(stripe, vrec.clone());
+                merged_dirty.vec_stripes.insert(stripe);
+            }
+        }
+        for &stripe in &cow_dirty.touched_stripes {
+            let off = stripe.offset_in_group();
+            for &tile_id in &cow_dirty.tiles {
+                if tile_id.stripe_group != stripe.stripe_group() {
+                    continue;
+                }
+                let sref = cow_parts
+                    .super_tiles
+                    .get(&tile_id)
+                    .and_then(|t| t.stripes.get(&off))
+                    .cloned();
+                merged_parts.set_tile_stripe(tile_id.window, stripe, sref, &mut merged_dirty);
+            }
+        }
+
+        for &win in &cow_dirty.ann_windows {
+            if fresh_parts.annotations.get(&win) != self.committed_partitions.annotations.get(&win)
+            {
+                return Err(CoreError::CasConflict {
+                    expected: self.committed.seq.0,
+                    actual: fresh_snap.seq.0,
+                });
+            }
+            match cow_parts.annotations.get(&win) {
+                Some(aref) => {
+                    merged_parts.annotations.insert(win, aref.clone());
+                }
+                None => {
+                    merged_parts.annotations.remove(&win);
+                }
+            }
+            merged_dirty.ann_windows.insert(win);
+        }
+
+        for (&field, desc) in &cow_snap.columns {
+            let base_vers = self.committed.columns.get(&field).map(|d| &d.versions);
+            for (&tile_id, vref) in &desc.versions {
+                if base_vers.and_then(|m| m.get(&tile_id)) == Some(vref) {
+                    continue;
+                }
+                let fresh_ver = fresh_snap
+                    .columns
+                    .get(&field)
+                    .and_then(|d| d.versions.get(&tile_id));
+                if fresh_ver != base_vers.and_then(|m| m.get(&tile_id)) {
+                    return Err(CoreError::CasConflict {
+                        expected: self.committed.seq.0,
+                        actual: fresh_snap.seq.0,
+                    });
+                }
+                let entry =
+                    merged_snap
+                        .columns
+                        .entry(field)
+                        .or_insert_with(|| DetachedColumnDescriptor {
+                            field,
+                            name: desc.name.clone(),
+                            versions: BTreeMap::new(),
+                        });
+                desc.name.clone_into(&mut entry.name);
+                entry.versions.insert(tile_id, vref.clone());
+            }
+        }
+
+        for (&sha, entry) in &cow_snap.header_templates {
+            let base_rc = self
+                .committed
+                .header_templates
+                .get(&sha)
+                .map_or(0, |e| e.ref_count);
+            let delta = entry.ref_count.saturating_sub(base_rc);
+            if delta > 0 {
+                merged_snap
+                    .header_templates
+                    .entry(sha)
+                    .and_modify(|e| e.ref_count = e.ref_count.saturating_add(delta))
+                    .or_insert(HeaderTemplateEntry {
+                        first_callset: entry.first_callset,
+                        ref_count: delta,
+                    });
+            }
+        }
+        merged_snap
+            .shredded_subjects
+            .extend(cow_snap.shredded_subjects.iter().copied());
+        for (&m, scope) in &cow_snap.assay_scopes {
+            if self.committed.assay_scopes.get(&m) != Some(scope) {
+                merged_snap.assay_scopes.insert(m, scope.clone());
+            }
+        }
+        for (&k, qc) in &cow_snap.qc_states {
+            if self.committed.qc_states.get(&k) != Some(qc) {
+                merged_snap.qc_states.insert(k, qc.clone());
+            }
+        }
+
+        let known_segs: BTreeSet<String> = merged_snap
+            .wal_segments
+            .iter()
+            .map(|s| s.object_key.clone())
+            .collect();
+        for seg in &cow_snap.wal_segments {
+            if !known_segs.contains(&seg.object_key) {
+                merged_snap.wal_segments.push(seg.clone());
+            }
+        }
+        merged_snap.next_wal_segment = merged_snap.next_wal_segment.max(cow_snap.next_wal_segment);
+        merged_snap.last_lsn = merged_snap.last_lsn.max(cow_snap.last_lsn);
+        merged_snap.window_global_folded_lsn = merged_snap
+            .window_global_folded_lsn
+            .max(cow_snap.window_global_folded_lsn);
+        let (_, live_segs) = partition_obsolete_segments(&merged_snap, &merged_parts);
+        merged_snap.wal_segments = live_segs;
+
+        merged_dirty.pack_buckets.extend(
+            merged_parts
+                .blob_packs
+                .keys()
+                .map(|p| p.0 >> PACK_BUCKET_SHIFT),
+        );
+
+        Ok((fresh_snap.seq, merged_snap, merged_parts, merged_dirty))
+    }
+}
+
+pub(crate) fn collect_referenced_keys(
+    snap: &ManifestSnapshot,
+    parts: &CatalogPartitions,
+    out: &mut BTreeSet<String>,
+) {
+    for pack in parts.blob_packs.values() {
+        out.insert(pack.object_key.clone());
+    }
+    for tile in parts.super_tiles.values() {
+        for sref in tile.stripes.values() {
+            out.insert(sref.object_key.clone());
+            if let Some(aux) = &sref.aux_column_key {
+                out.insert(aux.clone());
+            }
+        }
+    }
+    for rec in parts.stripe_vectors.values() {
+        if let VectorRef::Puffin { object_key, .. } = &rec.vector {
+            out.insert(object_key.clone());
+        }
+    }
+    for ann in parts.annotations.values() {
+        out.insert(ann.object_key.clone());
+    }
+    for col in snap.columns.values() {
+        for vref in col.versions.values() {
+            out.insert(vref.object_key.clone());
+        }
+    }
+    for seg in &snap.wal_segments {
+        out.insert(seg.object_key.clone());
+    }
+}
+
+pub(crate) fn partition_obsolete_segments(
+    snap: &ManifestSnapshot,
+    parts: &CatalogPartitions,
+) -> (Vec<String>, Vec<WalSegmentRef>) {
+    let is_folded = |s: SubjectStripeId, last_lsn: u64| -> bool {
+        if s == WINDOW_GLOBAL_STRIPE {
+            snap.window_global_folded_lsn >= last_lsn
+        } else {
+            parts.folded_lsn(s) >= last_lsn
+        }
+    };
+    let (obsolete, live): (Vec<_>, Vec<_>) = snap
+        .wal_segments
+        .iter()
+        .cloned()
+        .partition(|seg| seg.stripes.iter().all(|&s| is_folded(s, seg.last_lsn)));
+    (obsolete.into_iter().map(|s| s.object_key).collect(), live)
+}
+
+pub(crate) fn changed_stripes_between(
+    base_parts: &CatalogPartitions,
+    fresh_parts: &CatalogPartitions,
+    base_snap: &ManifestSnapshot,
+    fresh_snap: &ManifestSnapshot,
+) -> BTreeSet<SubjectStripeId> {
+    let mut out = BTreeSet::new();
+    for (&cid, desc) in &fresh_parts.callsets {
+        if base_parts.callsets.get(&cid) != Some(desc)
+            && let Ok(s) = desc.subject.stripe_id()
+        {
+            out.insert(s);
+        }
+    }
+    for (&s, kmap) in &fresh_parts.karyotypes {
+        if base_parts.karyotypes.get(&s) != Some(kmap) {
+            out.insert(s);
+        }
+    }
+    for &s in base_parts.karyotypes.keys() {
+        if !fresh_parts.karyotypes.contains_key(&s) {
+            out.insert(s);
+        }
+    }
+    for (&s, vrec) in &fresh_parts.stripe_vectors {
+        if base_parts.stripe_vectors.get(&s) != Some(vrec) {
+            out.insert(s);
+        }
+    }
+    for (&tid, desc) in &fresh_parts.super_tiles {
+        let base_tile = base_parts.super_tiles.get(&tid);
+        for (&off, sref) in &desc.stripes {
+            if base_tile.and_then(|t| t.stripes.get(&off)) != Some(sref) {
+                out.insert(sref.stripe);
+            }
+        }
+    }
+    for &subj in fresh_snap
+        .shredded_subjects
+        .difference(&base_snap.shredded_subjects)
+    {
+        if let Ok(s) = subj.stripe_id() {
+            out.insert(s);
+        }
+    }
+    out
+}

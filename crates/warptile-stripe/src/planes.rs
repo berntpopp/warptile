@@ -1,19 +1,26 @@
-//! Per-site Common (`k_stripe >= 512`) vs Rare (`k_stripe < 512`) genotype planes.
+//! Per-site Common (`k_stripe >= 512`) vs Rare (`k_stripe < 512`) genotype planes,
+//! delegating wire compression and point lookup to [`warptile_codec`].
 //!
-//! * **Rare** sites store sorted unboxed `u16` `LocalSubjectId` lists plus rank-aligned
-//!   `HOM_ALT`/`PHASE`/`PASS` bitplanes and optional 4-bit `GQ` bins.
-//! * **Common** sites pick, per site, the smallest of: portable Roaring, single-hop
-//!   LD-difflist (`XOR` against the previous in-block common site), or block-resetting
-//!   positional-BWT (`PBWT`) run-length encoding; paired with Roaring `HOM_ALT`/`PHASE`/`PASS`.
+//! * **Common** sites (`k_stripe >= 512`) are grouped into [`PBWT_BLOCK_SITES`] (`32`-site)
+//!   reset blocks encoded with [`CommonPlaneBlock`] (`2W` phased-haplotype PBWT, `16`-site
+//!   direct/complement LD-difflist, portable Roaring, and deficit attribute planes).
+//! * **Rare** sites (`k_stripe < 512`) are packed into `< 32 KiB` columnar v2 mini-blocks via
+//!   [`RarePlaneCodec`] (`32`-site checkpoints, `FoR` delta site keys, raw `u16` carriers, and
+//!   cross-site bit/nibble streams) enabling `O(log R)` zero-churn point lookups.
+
+use std::collections::HashMap;
 
 use croaring::Bitmap;
+pub use warptile_codec::{
+    CommonPlaneBlock, CommonSitePosting, EncodedCommonBlock, LD_ANCHOR_WINDOW, PostingEncoding,
+    RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry,
+    WitnessEntry as CodecWitnessEntry, WitnessPlane, dequantize_gq, quantize_gq,
+};
 use warptile_core::wire::{WireCursor, WireWriter};
-use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};
+use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId, STRIPE_WIDTH};
 
 use crate::bitset::StripeBitset;
-use crate::wirefmt::{
-    check_local_bitmap, count_u64, read_bitmap, read_count, write_bitmap, write_count,
-};
+use crate::wirefmt::{check_local_bitmap, count_u64, len_u32, read_count, to_usize, write_count};
 
 /// Number of common sites per `PBWT` block before the prefix order resets to identity.
 pub const PBWT_BLOCK_SITES: u32 = 32;
@@ -46,10 +53,30 @@ impl PlaneKind {
 pub enum CommonEncoding {
     /// Portable Roaring bitmap.
     Roaring = 0,
-    /// Sorted `u16` gap list of `XOR` against the previous in-block common site.
+    /// Single-hop (direct or 1-bit complement) `XOR` LD-difflist against an in-block anchor site.
     LdDiffList = 1,
-    /// Run-length encoding of carriers permuted by the `PBWT` prefix order.
+    /// Run-length encoding of carriers permuted by the `2W` `PBWT` prefix order.
     PbwtRunLength = 2,
+}
+
+impl From<PostingEncoding> for CommonEncoding {
+    fn from(enc: PostingEncoding) -> Self {
+        match enc {
+            PostingEncoding::Roaring => Self::Roaring,
+            PostingEncoding::LdDifflist => Self::LdDiffList,
+            PostingEncoding::PbwtRle => Self::PbwtRunLength,
+        }
+    }
+}
+
+impl From<CommonEncoding> for PostingEncoding {
+    fn from(enc: CommonEncoding) -> Self {
+        match enc {
+            CommonEncoding::Roaring => Self::Roaring,
+            CommonEncoding::LdDiffList => Self::LdDifflist,
+            CommonEncoding::PbwtRunLength => Self::PbwtRle,
+        }
+    }
 }
 
 /// Maps a `GQ` value into a 4-bit bin (`0..=15`).
@@ -112,6 +139,90 @@ impl SitePlane {
         })
     }
 
+    /// Converts a [`CommonSitePosting`] into a [`SitePlane`].
+    ///
+    /// # Errors
+    /// Propagates [`Self::new`] validation errors.
+    pub fn from_common_posting(posting: CommonSitePosting) -> Result<Self, CoreError> {
+        Self::new(
+            posting.site_key,
+            posting.carriers,
+            posting.hom_alt,
+            posting.phased,
+            posting.pass,
+            Vec::new(),
+        )
+    }
+
+    /// Converts this site plane into a [`CommonSitePosting`].
+    #[must_use]
+    pub fn to_common_posting(&self) -> CommonSitePosting {
+        CommonSitePosting {
+            site_key: self.allele_idx,
+            carriers: self.carriers.clone(),
+            hom_alt: self.hom_alt.clone(),
+            phased: self.phased.clone(),
+            pass: self.pass.clone(),
+        }
+    }
+
+    /// Converts a [`RareSiteEntry`] into a [`SitePlane`].
+    ///
+    /// # Errors
+    /// Propagates [`Self::new`] validation errors.
+    pub fn from_rare_entry(entry: &RareSiteEntry, include_gq: bool) -> Result<Self, CoreError> {
+        let k = entry.carrier_count();
+        let mut carriers = Bitmap::new();
+        let mut hom_alt = Bitmap::new();
+        let mut phased = Bitmap::new();
+        let mut pass = Bitmap::new();
+        let mut gq_bins = if include_gq {
+            Vec::with_capacity(k)
+        } else {
+            Vec::new()
+        };
+        for rank in 0..k {
+            if let Some(call) = entry.call_at(rank) {
+                let raw = u32::from(call.subject.0);
+                carriers.add(raw);
+                if call.hom_alt {
+                    hom_alt.add(raw);
+                }
+                if call.phased {
+                    phased.add(raw);
+                }
+                if call.pass {
+                    pass.add(raw);
+                }
+                if include_gq {
+                    gq_bins.push(entry.gq_nibble(rank).unwrap_or(0));
+                }
+            }
+        }
+        Self::new(entry.site_key(), carriers, hom_alt, phased, pass, gq_bins)
+    }
+
+    /// Converts a non-empty Rare [`SitePlane`] into a [`RareSiteEntry`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if the site is empty or has `>= 512` carriers.
+    pub fn to_rare_entry(&self) -> Result<RareSiteEntry, CoreError> {
+        let mut calls = Vec::with_capacity(usize::try_from(self.k_stripe()).unwrap_or(0));
+        for (rank, raw) in self.carriers.iter().enumerate() {
+            let id = u16::try_from(raw)
+                .map_err(|_| CoreError::Codec("rare subject id overflow".to_owned()))?;
+            let bin = self.gq_bins.get(rank).copied().unwrap_or(0);
+            calls.push(RareCarrierCall {
+                subject: LocalSubjectId(id),
+                hom_alt: self.hom_alt.contains(raw),
+                phased: self.phased.contains(raw),
+                pass: self.pass.contains(raw),
+                gq: dequantize_gq(bin),
+            });
+        }
+        RareSiteEntry::new(self.allele_idx, &calls)
+    }
+
     /// Index of the allele in the Super-Tile allele directory.
     #[must_use]
     pub const fn allele_idx(&self) -> u32 {
@@ -167,351 +278,311 @@ impl SitePlane {
     }
 }
 
-/// Sequential `PBWT` prefix-order state shared by encoder and decoder within a section.
-pub(crate) struct PbwtState {
-    prefix: Vec<u16>,
-    common_seen: u32,
-    prev: Option<StripeBitset>,
-}
+const SITES_WIRE_TAG: [u8; 4] = *b"WSTP";
+const FLAG_ORDER_ASCENDING: u8 = 1 << 0;
 
-impl PbwtState {
-    pub(crate) fn new() -> Self {
-        Self {
-            prefix: (0..=u16::MAX).collect(),
-            common_seen: 0,
-            prev: None,
-        }
-    }
-
-    /// Resets the prefix order and LD anchor at every block boundary.
-    fn begin_site(&mut self) {
-        if self.common_seen.is_multiple_of(PBWT_BLOCK_SITES) {
-            self.prefix = (0..=u16::MAX).collect();
-            self.prev = None;
-        }
-    }
-
-    /// Stable-partitions the prefix order by the site's carrier bit and records the LD anchor.
-    fn finish_site(&mut self, carriers: StripeBitset) {
-        let (zeros, ones): (Vec<u16>, Vec<u16>) = self
-            .prefix
-            .iter()
-            .partition(|&&id| !carriers.contains(LocalSubjectId(id)));
-        self.prefix = zeros;
-        self.prefix.extend(ones);
-        self.prev = Some(carriers);
-        self.common_seen = self.common_seen.wrapping_add(1);
-    }
-
-    fn encode_runs(&self, carriers: &StripeBitset, w: &mut WireWriter) -> Result<(), CoreError> {
-        let mut runs: Vec<u64> = Vec::new();
-        let mut first = None;
-        let mut current = false;
-        let mut run = 0_u64;
-        for &id in &self.prefix {
-            let bit = carriers.contains(LocalSubjectId(id));
-            if first.is_none() {
-                first = Some(bit);
-                current = bit;
-            }
-            if bit == current {
-                run += 1;
-            } else {
-                runs.push(run);
-                current = bit;
-                run = 1;
-            }
-        }
-        runs.push(run);
-        w.write_u8(u8::from(first.unwrap_or(false)));
-        write_count(w, runs.len(), "PBWT run count")?;
-        for r in runs {
-            w.write_varint_u64(r);
-        }
-        Ok(())
-    }
-
-    fn decode_runs(&self, cur: &mut WireCursor<'_>) -> Result<StripeBitset, CoreError> {
-        let mut bit = crate::wirefmt::read_bool(cur)?;
-        let count = read_count(cur, 1, "PBWT run count")?;
-        let mut out = StripeBitset::new();
-        let mut ids = self.prefix.iter();
-        let mut total = 0_u64;
-        for _ in 0..count {
-            let run = cur.read_varint_u64()?;
-            total = total.saturating_add(run);
-            for _ in 0..run {
-                let id = ids
-                    .next()
-                    .ok_or_else(|| CoreError::Codec("PBWT runs exceed stripe width".to_owned()))?;
-                if bit {
-                    out.set(LocalSubjectId(*id));
-                }
-            }
-            bit = !bit;
-        }
-        if total != count_u64(self.prefix.len()) {
+/// Encodes all site planes of a modality section via [`CommonPlaneBlock`] (`32`-site reset
+/// chunks) and [`RarePlaneCodec`] (`WRAR` v2 mini-blocks).
+pub(crate) fn encode_sites(sites: &[SitePlane], w: &mut WireWriter) -> Result<(), CoreError> {
+    let is_ascending = sites
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a.allele_idx < b.allele_idx));
+    let mut sorted_refs: Vec<&SitePlane> = sites.iter().collect();
+    if !is_ascending {
+        sorted_refs.sort_unstable_by_key(|s| s.allele_idx);
+        if sorted_refs
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a.allele_idx == b.allele_idx))
+        {
             return Err(CoreError::Codec(
-                "PBWT runs do not cover the stripe".to_owned(),
+                "duplicate site plane for allele".to_owned(),
             ));
         }
+    }
+
+    let mut empty_idxs: Vec<u32> = Vec::new();
+    let mut common_postings: Vec<CommonSitePosting> = Vec::new();
+    let mut rare_entries: Vec<RareSiteEntry> = Vec::new();
+    let mut rare_has_gq: Vec<bool> = Vec::new();
+
+    for site in sorted_refs {
+        match (site.kind(), site.k_stripe()) {
+            (PlaneKind::Rare, 0) => empty_idxs.push(site.allele_idx),
+            (PlaneKind::Rare, _) => {
+                rare_entries.push(site.to_rare_entry()?);
+                rare_has_gq.push(!site.gq_bins.is_empty());
+            }
+            (PlaneKind::Common, _) => common_postings.push(site.to_common_posting()),
+        }
+    }
+
+    w.write_raw(&SITES_WIRE_TAG);
+    w.write_u8(if is_ascending {
+        FLAG_ORDER_ASCENDING
+    } else {
+        0
+    });
+    if !is_ascending {
+        write_count(w, sites.len(), "site order count")?;
+        for s in sites {
+            w.write_u32(s.allele_idx);
+        }
+    }
+
+    write_count(w, empty_idxs.len(), "empty site count")?;
+    for idx in empty_idxs {
+        w.write_u32(idx);
+    }
+
+    let block_stride = usize::try_from(PBWT_BLOCK_SITES).unwrap_or(32);
+    let chunks: Vec<&[CommonSitePosting]> = common_postings.chunks(block_stride).collect();
+    let mut common_data = WireWriter::new();
+    let mut common_dir: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let first = chunk.first().map_or(0, |s| s.site_key);
+        let last = chunk.last().map_or(0, |s| s.site_key);
+        let block = CommonPlaneBlock {
+            universe: STRIPE_WIDTH,
+            sites: chunk.to_vec(),
+        };
+        let bytes = block.encode_wire()?;
+        let off = len_u32(common_data.len(), "common block offset")?;
+        let len = len_u32(bytes.len(), "common block len")?;
+        common_data.write_raw(&bytes);
+        common_dir.push((first, last, off, len));
+    }
+    write_count(w, common_dir.len(), "common block count")?;
+    for (first, last, off, len) in common_dir {
+        w.write_u32(first);
+        w.write_u32(last);
+        w.write_u32(off);
+        w.write_u32(len);
+    }
+    w.write_bytes_u32(common_data.as_slice())?;
+
+    write_count(w, rare_entries.len(), "rare site count")?;
+    if !rare_entries.is_empty() {
+        let mut gq_flags = vec![0_u8; rare_has_gq.len().div_ceil(8)];
+        for (i, &has) in rare_has_gq.iter().enumerate() {
+            if has && let Some(byte) = gq_flags.get_mut(i / 8) {
+                *byte |= 1 << (i % 8);
+            }
+        }
+        w.write_raw(&gq_flags);
+        let rare_bytes = RarePlaneCodec::encode(&rare_entries)?;
+        w.write_bytes_u32(&rare_bytes)?;
+    }
+    Ok(())
+}
+
+/// Decodes all sites written by [`encode_sites`].
+pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, CoreError> {
+    if cur.read_array::<4>()? != SITES_WIRE_TAG {
+        return Err(CoreError::Codec("invalid site section magic".to_owned()));
+    }
+    let flags = cur.read_u8()?;
+    let is_ascending = flags & FLAG_ORDER_ASCENDING != 0;
+    if flags & !FLAG_ORDER_ASCENDING != 0 {
+        return Err(CoreError::Codec(format!("unknown site flags {flags:#04x}")));
+    }
+    let explicit_order = if is_ascending {
+        None
+    } else {
+        let n = read_count(cur, 4, "site order count")?;
+        let mut ord = Vec::with_capacity(n);
+        for _ in 0..n {
+            ord.push(cur.read_u32()?);
+        }
+        Some(ord)
+    };
+
+    let empty_count = read_count(cur, 4, "empty site count")?;
+    let mut by_idx: HashMap<u32, SitePlane> = HashMap::new();
+    let mut prev_empty: Option<u32> = None;
+    for _ in 0..empty_count {
+        let idx = cur.read_u32()?;
+        if prev_empty.is_some_and(|p| idx <= p) {
+            return Err(CoreError::Codec("empty site keys not ascending".to_owned()));
+        }
+        prev_empty = Some(idx);
+        let plane = SitePlane::new(
+            idx,
+            Bitmap::new(),
+            Bitmap::new(),
+            Bitmap::new(),
+            Bitmap::new(),
+            Vec::new(),
+        )?;
+        by_idx.insert(idx, plane);
+    }
+
+    decode_common_blocks(cur, &mut by_idx)?;
+
+    let rare_count = read_count(cur, 1, "rare site count")?;
+    if rare_count > 0 {
+        let gq_flags = cur.read_slice(rare_count.div_ceil(8))?;
+        let rare_payload = cur.read_bytes_u32()?;
+        let entries = RarePlaneCodec::decode(rare_payload)?;
+        if entries.len() != rare_count {
+            return Err(CoreError::Codec("rare site count mismatch".to_owned()));
+        }
+        for (i, entry) in entries.iter().enumerate() {
+            let has_gq = gq_flags
+                .get(i / 8)
+                .is_some_and(|byte| (byte >> (i % 8)) & 1 == 1);
+            let plane = SitePlane::from_rare_entry(entry, has_gq)?;
+            if by_idx.insert(plane.allele_idx, plane).is_some() {
+                return Err(CoreError::Codec(
+                    "duplicate rare/common site plane".to_owned(),
+                ));
+            }
+        }
+    }
+
+    if let Some(order) = explicit_order {
+        if order.len() != by_idx.len() {
+            return Err(CoreError::Codec("site order length mismatch".to_owned()));
+        }
+        let mut out = Vec::with_capacity(order.len());
+        for idx in order {
+            let site = by_idx
+                .remove(&idx)
+                .ok_or_else(|| CoreError::Codec("site order references missing site".to_owned()))?;
+            out.push(site);
+        }
+        Ok(out)
+    } else {
+        let mut out: Vec<SitePlane> = by_idx.into_values().collect();
+        out.sort_unstable_by_key(SitePlane::allele_idx);
         Ok(out)
     }
 }
 
-fn encode_ld_difflist(xor: &StripeBitset, w: &mut WireWriter) -> Result<(), CoreError> {
-    let ids: Vec<u16> = xor.iter_ones().map(|id| id.0).collect();
-    write_count(w, ids.len(), "LD-difflist count")?;
-    let mut prev = 0_u16;
-    for (i, id) in ids.into_iter().enumerate() {
-        let gap = if i == 0 { id } else { id.wrapping_sub(prev) };
-        w.write_varint_u64(u64::from(gap));
-        prev = id;
+fn decode_common_blocks(
+    cur: &mut WireCursor<'_>,
+    by_idx: &mut HashMap<u32, SitePlane>,
+) -> Result<(), CoreError> {
+    let common_blocks = read_count(cur, 16, "common block count")?;
+    let mut common_dir = Vec::with_capacity(common_blocks);
+    for _ in 0..common_blocks {
+        common_dir.push((
+            cur.read_u32()?,
+            cur.read_u32()?,
+            cur.read_u32()?,
+            cur.read_u32()?,
+        ));
     }
-    Ok(())
-}
-
-fn decode_ld_difflist(cur: &mut WireCursor<'_>) -> Result<StripeBitset, CoreError> {
-    let count = read_count(cur, 1, "LD-difflist count")?;
-    let mut out = StripeBitset::new();
-    let mut acc = 0_u64;
-    for i in 0..count {
-        let gap = cur.read_varint_u64()?;
-        if i > 0 && gap == 0 {
+    let common_payload = cur.read_bytes_u32()?;
+    let mut prev_common_last: Option<u32> = None;
+    for (first, last, off, len) in common_dir {
+        if first > last || prev_common_last.is_some_and(|p| first <= p) {
             return Err(CoreError::Codec(
-                "LD-difflist gaps must be positive".to_owned(),
+                "common block directory ranges out of order".to_owned(),
             ));
         }
-        acc = acc.saturating_add(gap);
-        let id = u16::try_from(acc)
-            .map_err(|_| CoreError::Codec("LD-difflist id overflow".to_owned()))?;
-        out.set(LocalSubjectId(id));
-    }
-    Ok(out)
-}
-
-/// Encodes a Common site's carriers with the smallest encoding; returns the choice.
-fn encode_common_carriers(
-    site: &SitePlane,
-    state: &mut PbwtState,
-    w: &mut WireWriter,
-) -> Result<CommonEncoding, CoreError> {
-    state.begin_site();
-    let dense = StripeBitset::from_roaring(&site.carriers)?;
-    let mut roaring = WireWriter::new();
-    write_bitmap(&mut roaring, &site.carriers)?;
-    let mut best = (CommonEncoding::Roaring, roaring);
-    if let Some(prev) = &state.prev {
-        let mut ld = WireWriter::new();
-        encode_ld_difflist(&dense.xor(prev), &mut ld)?;
-        if ld.len() < best.1.len() {
-            best = (CommonEncoding::LdDiffList, ld);
-        }
-    }
-    let mut pbwt = WireWriter::new();
-    state.encode_runs(&dense, &mut pbwt)?;
-    if pbwt.len() < best.1.len() {
-        best = (CommonEncoding::PbwtRunLength, pbwt);
-    }
-    w.write_raw(best.1.as_slice());
-    state.finish_site(dense);
-    Ok(best.0)
-}
-
-fn decode_common_carriers(
-    encoding: CommonEncoding,
-    state: &mut PbwtState,
-    cur: &mut WireCursor<'_>,
-) -> Result<Bitmap, CoreError> {
-    state.begin_site();
-    let dense = match encoding {
-        CommonEncoding::Roaring => StripeBitset::from_roaring(&read_bitmap(cur)?)?,
-        CommonEncoding::LdDiffList => {
-            let prev = state.prev.as_ref().ok_or_else(|| {
-                CoreError::Codec("LD-difflist without in-block anchor".to_owned())
+        prev_common_last = Some(last);
+        let start = to_usize(off, "common block offset")?;
+        let end = start
+            .checked_add(to_usize(len, "common block len")?)
+            .ok_or(CoreError::IntegerOverflow {
+                context: "common block end",
             })?;
-            decode_ld_difflist(cur)?.xor(prev)
-        }
-        CommonEncoding::PbwtRunLength => state.decode_runs(cur)?,
-    };
-    let carriers = dense.to_roaring();
-    state.finish_site(dense);
-    Ok(carriers)
-}
-
-fn pack_rank_bits(ids: &[u16], plane: &Bitmap) -> Vec<u8> {
-    let mut out = vec![0_u8; ids.len().div_ceil(8)];
-    for (i, id) in ids.iter().enumerate() {
-        if plane.contains(u32::from(*id))
-            && let Some(byte) = out.get_mut(i / 8)
+        let slice = common_payload.get(start..end).ok_or_else(|| {
+            CoreError::Codec("common block directory out of payload bounds".to_owned())
+        })?;
+        let decoded = CommonPlaneBlock::decode_wire(slice)?;
+        if decoded.sites.first().map(|s| s.site_key) != Some(first)
+            || decoded.sites.last().map(|s| s.site_key) != Some(last)
         {
-            *byte |= 1 << (i % 8);
+            return Err(CoreError::Codec(
+                "common block key bounds mismatch".to_owned(),
+            ));
         }
-    }
-    out
-}
-
-fn unpack_rank_bits(ids: &[u16], packed: &[u8]) -> Bitmap {
-    ids.iter()
-        .enumerate()
-        .filter(|(i, _)| packed.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0))
-        .map(|(_, id)| u32::from(*id))
-        .collect()
-}
-
-fn encode_rare(site: &SitePlane, w: &mut WireWriter) -> Result<(), CoreError> {
-    let ids: Vec<u16> = site
-        .carriers
-        .iter()
-        .map(|v| u16::try_from(v).map_err(|_| CoreError::Codec("rare id overflow".to_owned())))
-        .collect::<Result<_, _>>()?;
-    let n = u16::try_from(ids.len()).map_err(|_| CoreError::IntegerOverflow {
-        context: "rare carrier count",
-    })?;
-    w.write_u16(n);
-    for &id in &ids {
-        w.write_u16(id);
-    }
-    w.write_raw(&pack_rank_bits(&ids, &site.hom_alt));
-    w.write_raw(&pack_rank_bits(&ids, &site.phased));
-    w.write_raw(&pack_rank_bits(&ids, &site.pass));
-    w.write_u8(u8::from(!site.gq_bins.is_empty()));
-    for pair in site.gq_bins.chunks(2) {
-        let lo = pair.first().copied().unwrap_or(0);
-        let hi = pair.get(1).copied().unwrap_or(0);
-        w.write_u8(lo | (hi << 4));
+        for posting in decoded.sites {
+            let key = posting.site_key;
+            if by_idx
+                .insert(key, SitePlane::from_common_posting(posting)?)
+                .is_some()
+            {
+                return Err(CoreError::Codec(
+                    "duplicate site plane across encodings".to_owned(),
+                ));
+            }
+        }
     }
     Ok(())
 }
 
-fn decode_rare(allele_idx: u32, cur: &mut WireCursor<'_>) -> Result<SitePlane, CoreError> {
-    let n = usize::from(cur.read_u16()?);
-    if count_u64(n) >= u64::from(COMMON_PLANE_THRESHOLD) {
-        return Err(CoreError::Codec(
-            "rare plane holds >= 512 carriers".to_owned(),
-        ));
-    }
-    let ids: Vec<u16> = (0..n).map(|_| cur.read_u16()).collect::<Result<_, _>>()?;
-    if ids.windows(2).any(|p| matches!(p, [a, b] if a >= b)) {
-        return Err(CoreError::Codec(
-            "rare ids are not strictly ascending".to_owned(),
-        ));
-    }
-    let width = n.div_ceil(8);
-    let hom = unpack_rank_bits(&ids, cur.read_slice(width)?);
-    let phased = unpack_rank_bits(&ids, cur.read_slice(width)?);
-    let pass = unpack_rank_bits(&ids, cur.read_slice(width)?);
-    let has_gq = crate::wirefmt::read_bool(cur)?;
-    let mut gq_bins = Vec::new();
-    if has_gq {
-        for byte in cur.read_slice(n.div_ceil(2))? {
-            gq_bins.push(byte & 0x0f);
-            gq_bins.push(byte >> 4);
-        }
-        gq_bins.truncate(n);
-    }
-    let carriers: Bitmap = ids.iter().map(|&id| u32::from(id)).collect();
-    SitePlane::new(allele_idx, carriers, hom, phased, pass, gq_bins)
-}
-
-/// Encodes an offset-indexed site directory followed by per-site payloads.
-///
-/// Directory entry: `allele_idx u32 | kind u8 | encoding u8 | offset u32 | len u32`.
-pub(crate) fn encode_sites(sites: &[SitePlane], w: &mut WireWriter) -> Result<(), CoreError> {
-    let mut state = PbwtState::new();
-    let mut payload = WireWriter::new();
-    let mut directory = Vec::with_capacity(sites.len());
-    for site in sites {
-        let offset = crate::wirefmt::len_u32(payload.len(), "site payload offset")?;
-        let kind = site.kind();
-        let encoding = match kind {
-            PlaneKind::Rare => {
-                encode_rare(site, &mut payload)?;
-                u8::MAX
-            }
-            PlaneKind::Common => {
-                let enc = encode_common_carriers(site, &mut state, &mut payload)? as u8;
-                write_bitmap(&mut payload, &site.hom_alt)?;
-                write_bitmap(&mut payload, &site.phased)?;
-                write_bitmap(&mut payload, &site.pass)?;
-                enc
-            }
-        };
-        let end = crate::wirefmt::len_u32(payload.len(), "site payload offset")?;
-        directory.push((site.allele_idx, kind as u8, encoding, offset, end - offset));
-    }
-    write_count(w, directory.len(), "site count")?;
-    for (idx, kind, enc, off, len) in directory {
-        w.write_u32(idx);
-        w.write_u8(kind);
-        w.write_u8(enc);
-        w.write_u32(off);
-        w.write_u32(len);
-    }
-    w.write_bytes_u32(payload.as_slice())
-}
-
-/// Decodes sites written by [`encode_sites`].
-pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, CoreError> {
-    let count = read_count(cur, 14, "site count")?;
-    let mut directory = Vec::with_capacity(count);
-    for _ in 0..count {
-        directory.push((
-            cur.read_u32()?,
-            cur.read_u8()?,
-            cur.read_u8()?,
-            cur.read_u32()?,
-            cur.read_u32()?,
-        ));
-    }
-    let payload = cur.read_bytes_u32()?;
-    let mut state = PbwtState::new();
-    let mut sites = Vec::with_capacity(count);
-    for (idx, kind, enc, off, len) in directory {
-        let start = crate::wirefmt::to_usize(off, "site offset")?;
-        let end = start
-            .checked_add(crate::wirefmt::to_usize(len, "site len")?)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "site end",
-            })?;
-        let bytes = payload
-            .get(start..end)
-            .ok_or_else(|| CoreError::Codec("site directory points outside payload".to_owned()))?;
-        let mut sub = WireCursor::new(bytes);
-        let site = match (kind, enc) {
-            (1, u8::MAX) => decode_rare(idx, &mut sub)?,
-            (0, 0..=2) => decode_common_site(idx, enc, &mut state, &mut sub)?,
-            _ => {
-                return Err(CoreError::Codec(format!(
-                    "invalid site kind/encoding {kind}/{enc}"
-                )));
-            }
-        };
-        crate::wirefmt::expect_eof(&sub, "site payload")?;
-        sites.push(site);
-    }
-    Ok(sites)
-}
-
-fn decode_common_site(
-    idx: u32,
-    enc: u8,
-    state: &mut PbwtState,
+/// Zero-copy point lookup of `allele_idx` inside an [`encode_sites`] payload, populating
+/// `(het_out, hom_out)` directly without decoding unrelated sites. Returns `Ok(true)` if
+/// `allele_idx` had at least one carrier.
+pub(crate) fn lookup_site_carriers_in_wire(
     cur: &mut WireCursor<'_>,
-) -> Result<SitePlane, CoreError> {
-    let encoding = match enc {
-        0 => CommonEncoding::Roaring,
-        1 => CommonEncoding::LdDiffList,
-        _ => CommonEncoding::PbwtRunLength,
-    };
-    let carriers = decode_common_carriers(encoding, state, cur)?;
-    if PlaneKind::classify(carriers.cardinality()) != PlaneKind::Common {
-        return Err(CoreError::Codec(
-            "common plane holds < 512 carriers".to_owned(),
-        ));
+    allele_idx: u32,
+    het_out: &mut StripeBitset,
+    hom_out: &mut StripeBitset,
+) -> Result<bool, CoreError> {
+    if cur.read_array::<4>()? != SITES_WIRE_TAG {
+        return Err(CoreError::Codec("invalid site section magic".to_owned()));
     }
-    let hom = read_bitmap(cur)?;
-    let phased = read_bitmap(cur)?;
-    let pass = read_bitmap(cur)?;
-    SitePlane::new(idx, carriers, hom, phased, pass, Vec::new())
+    let flags = cur.read_u8()?;
+    if flags & !FLAG_ORDER_ASCENDING != 0 {
+        return Err(CoreError::Codec(format!("unknown site flags {flags:#04x}")));
+    }
+    if flags & FLAG_ORDER_ASCENDING == 0 {
+        let n = read_count(cur, 4, "site order count")?;
+        let _ = cur.read_slice(n.saturating_mul(4))?;
+    }
+    let empty_count = read_count(cur, 4, "empty site count")?;
+    let _ = cur.read_slice(empty_count.saturating_mul(4))?;
+
+    let common_blocks = read_count(cur, 16, "common block count")?;
+    let mut target_common: Option<(u32, u32)> = None;
+    for _ in 0..common_blocks {
+        let first = cur.read_u32()?;
+        let last = cur.read_u32()?;
+        let off = cur.read_u32()?;
+        let len = cur.read_u32()?;
+        if first <= allele_idx && allele_idx <= last {
+            target_common = Some((off, len));
+        }
+    }
+    let common_payload = cur.read_bytes_u32()?;
+    if let Some((off, len)) = target_common {
+        let start = to_usize(off, "common block offset")?;
+        let end = start
+            .checked_add(to_usize(len, "common block len")?)
+            .ok_or(CoreError::IntegerOverflow {
+                context: "common block end",
+            })?;
+        let slice = common_payload.get(start..end).ok_or_else(|| {
+            CoreError::Codec("common block directory out of payload bounds".to_owned())
+        })?;
+        let block = CommonPlaneBlock::decode_wire(slice)?;
+        if let Some(site) = block.site(allele_idx) {
+            hom_out.fill_from_roaring(&site.hom_alt)?;
+            let het = site.carriers.andnot(&site.hom_alt);
+            het_out.fill_from_roaring(&het)?;
+            return Ok(true);
+        }
+    }
+
+    let rare_count = read_count(cur, 1, "rare site count")?;
+    if rare_count > 0 {
+        let _ = cur.read_slice(rare_count.div_ceil(8))?;
+        let rare_payload = cur.read_bytes_u32()?;
+        if let Some(entry) = RarePlaneCodec::lookup(rare_payload, allele_idx)? {
+            for rank in 0..entry.carrier_count() {
+                if let Some(call) = entry.call_at(rank) {
+                    if call.hom_alt {
+                        hom_out.set(call.subject);
+                    } else {
+                        het_out.set(call.subject);
+                    }
+                }
+            }
+            return Ok(entry.carrier_count() > 0);
+        }
+    }
+    Ok(false)
 }

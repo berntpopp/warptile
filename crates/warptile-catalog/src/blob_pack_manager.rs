@@ -1,22 +1,22 @@
-//! [`BlobPackManager`]: allocates `.blob` packs, seals them into `object_store`, and serves
-//! single-capsule `GetRange` reads.
+//! [`BlobPackManager`]: allocates `.blob` packs, seals them into `object_store` strictly with
+//! `PutMode::Create` and collision-free 128-bit IDs, and serves single-capsule `GetRange` reads.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt as _};
 use warptile_core::{BlobPackId, CallsetId, CoreError, PackSlot};
 
 use crate::blob_pack::{
     BLOB_DATA_START, BlobPackBuilder, BlobPackDescriptor, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, slot_missing,
 };
-use crate::frame::{len_u64, store_err};
+use crate::frame::{fresh_object_uid, len_u64, put_create_bytes, store_err};
 
 /// Allocates capsules into `.blob` packs and fetches them by `(BlobPackId, PackSlot)`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BlobPackManager {
     store: Arc<dyn ObjectStore>,
     prefix: String,
@@ -38,7 +38,7 @@ impl BlobPackManager {
         }
     }
 
-    /// Restores a manager from manifest pack descriptors (next id = max sealed id + 1).
+    /// Restores a manager from manifest pack descriptors (`next_pack_id = max + 1`).
     #[must_use]
     pub fn with_descriptors(
         store: Arc<dyn ObjectStore>,
@@ -53,14 +53,27 @@ impl BlobPackManager {
         manager
     }
 
-    /// Object-store key of `pack_id`.
-    #[must_use]
-    pub fn object_key(&self, pack_id: BlobPackId) -> String {
+    fn packs_dir(&self) -> String {
         if self.prefix.is_empty() {
-            format!("packs/{:020}.blob", pack_id.0)
+            "packs".to_owned()
         } else {
-            format!("{}/packs/{:020}.blob", self.prefix, pack_id.0)
+            format!("{}/packs", self.prefix)
         }
+    }
+
+    /// Generates a fresh collision-free object key for `pack_id`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if CSPRNG generation fails.
+    pub fn fresh_object_key(&self, pack_id: BlobPackId) -> Result<String, CoreError> {
+        let uid = fresh_object_uid()?;
+        Ok(format!("{}/{:020}_{uid}.blob", self.packs_dir(), pack_id.0))
+    }
+
+    /// Returns the known object-store key of `pack_id`, if registered.
+    #[must_use]
+    pub fn object_key(&self, pack_id: BlobPackId) -> Option<&str> {
+        self.sealed.get(&pack_id).map(|d| d.object_key.as_str())
     }
 
     /// Sealed pack directory.
@@ -69,15 +82,27 @@ impl BlobPackManager {
         &self.sealed
     }
 
+    /// Registers an externally loaded or rebased sealed pack descriptor.
+    pub fn register_descriptor(&mut self, descriptor: BlobPackDescriptor) {
+        self.next_pack_id = self
+            .next_pack_id
+            .max(descriptor.pack_id.0.saturating_add(1));
+        self.sealed.insert(descriptor.pack_id, descriptor);
+    }
+
     /// Number of capsules buffered in the open (unsealed) pack.
     #[must_use]
     pub fn open_capsule_count(&self) -> usize {
         self.open.as_ref().map_or(0, BlobPackBuilder::len)
     }
 
-    /// Appends a capsule, sealing and uploading the pack as soon as it holds 64 capsules.
-    ///
-    /// Returns the capsule location and, if the append sealed a pack, its descriptor.
+    /// Borrows the open unsealed builder, if any.
+    #[must_use]
+    pub const fn open_builder(&self) -> Option<&BlobPackBuilder> {
+        self.open.as_ref()
+    }
+
+    /// Appends a capsule, sealing and uploading the pack (`PutMode::Create`) once it holds 64 capsules.
     ///
     /// # Errors
     /// Returns builder errors or [`CoreError::Storage`] if the sealed upload fails.
@@ -110,27 +135,120 @@ impl BlobPackManager {
         Ok((CapsuleLocation { pack, slot }, sealed))
     }
 
-    /// Seals and uploads the open pack (even if partially filled).
+    /// Restores an unsealed capsule recovered from a durable `.wal` segment before `flush()`.
     ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] if the upload fails (the pack stays open for retry).
-    pub async fn seal_open(&mut self) -> Result<Option<BlobPackDescriptor>, CoreError> {
-        let Some(builder) = self.open.take() else {
+    /// Returns [`CoreError::Codec`] if the slot sequence does not match.
+    pub fn restore_open_capsule(
+        &mut self,
+        location: CapsuleLocation,
+        callset_id: CallsetId,
+        capsule: &[u8],
+    ) -> Result<(), CoreError> {
+        if self.sealed.contains_key(&location.pack) {
+            return Ok(());
+        }
+        self.next_pack_id = self.next_pack_id.max(location.pack.0.saturating_add(1));
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|b| b.pack_id() != location.pack)
+        {
+            self.open = None;
+        }
+        let builder = self
+            .open
+            .get_or_insert_with(|| BlobPackBuilder::new(location.pack));
+        if builder.find_callset(callset_id).is_some() {
+            return Ok(());
+        }
+        let slot = builder.append_capsule(callset_id, capsule)?;
+        if slot != location.slot {
+            return Err(CoreError::Codec(format!(
+                "recovered open capsule slot {} mismatches expected {}",
+                slot.0, location.slot.0
+            )));
+        }
+        Ok(())
+    }
+
+    /// Seals and uploads a copy of the open pack (`PutMode::Create`) WITHOUT clearing `self.open`,
+    /// allowing the caller to clear `self.open` only after a manifest CAS commit succeeds.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on upload failure.
+    pub async fn stage_seal_open(&self) -> Result<Option<BlobPackDescriptor>, CoreError> {
+        let Some(builder) = self.open.as_ref() else {
             return Ok(None);
         };
         if builder.is_empty() {
             return Ok(None);
         }
-        let key = self.object_key(builder.pack_id());
+        let key = self.fresh_object_key(builder.pack_id())?;
         let sealed = builder.clone().finish(key.clone())?;
-        let payload = PutPayload::from(sealed.bytes);
-        if let Err(e) = self.store.put(&Path::from(key.as_str()), payload).await {
-            self.open = Some(builder);
-            return Err(store_err(&e));
+        put_create_bytes(&self.store, &key, sealed.bytes).await?;
+        Ok(Some(sealed.descriptor))
+    }
+
+    /// Marks a previously staged open-pack seal as committed in memory.
+    pub fn commit_staged_seal(&mut self, descriptor: BlobPackDescriptor) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|b| b.pack_id() == descriptor.pack_id)
+        {
+            self.open = None;
         }
-        let descriptor = sealed.descriptor;
-        self.sealed.insert(descriptor.pack_id, descriptor.clone());
-        Ok(Some(descriptor))
+        self.register_descriptor(descriptor);
+    }
+
+    /// Seals and uploads the open pack immediately (`PutMode::Create`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the upload fails (the pack stays open for retry).
+    pub async fn seal_open(&mut self) -> Result<Option<BlobPackDescriptor>, CoreError> {
+        let Some(desc) = self.stage_seal_open().await? else {
+            return Ok(None);
+        };
+        self.commit_staged_seal(desc.clone());
+        Ok(Some(desc))
+    }
+
+    /// Re-stamps a newly sealed pack under `new_pack_id` (used during concurrent multi-writer CAS
+    /// rebase when another writer already claimed `old_desc.pack_id`).
+    ///
+    /// # Errors
+    /// Returns storage or decoding errors.
+    pub async fn rebind_pack_id(
+        &self,
+        old_desc: &BlobPackDescriptor,
+        new_pack_id: BlobPackId,
+    ) -> Result<BlobPackDescriptor, CoreError> {
+        let raw = self
+            .store
+            .get(&Path::from(old_desc.object_key.as_str()))
+            .await
+            .map_err(|e| store_err(&e))?
+            .bytes()
+            .await
+            .map_err(|e| store_err(&e))?;
+        let reader = BlobPackReader::open(&raw)?;
+        let mut builder = BlobPackBuilder::new(new_pack_id);
+        for (idx, entry) in reader.entries().iter().enumerate() {
+            let slot = PackSlot(u8::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
+                context: "pack slot",
+            })?);
+            let cap = reader.read_slot(slot)?;
+            builder.append_capsule(entry.callset_id, cap)?;
+        }
+        let new_key = self.fresh_object_key(new_pack_id)?;
+        let sealed = builder.finish(new_key.clone())?;
+        put_create_bytes(&self.store, &new_key, sealed.bytes).await?;
+        let _ = self
+            .store
+            .delete(&Path::from(old_desc.object_key.as_str()))
+            .await;
+        Ok(sealed.descriptor)
     }
 
     /// Reads one capsule with a single `get_range` (or from the open pack buffer).
@@ -155,6 +273,29 @@ impl BlobPackManager {
         self.fetch_entry(&descriptor.object_key, entry).await
     }
 
+    async fn resolve_pack_key(&self, pack_id: BlobPackId) -> Result<String, CoreError> {
+        if let Some(d) = self.sealed.get(&pack_id) {
+            return Ok(d.object_key.clone());
+        }
+        let dir = Path::from(self.packs_dir().as_str());
+        let listing = self
+            .store
+            .list_with_delimiter(Some(&dir))
+            .await
+            .map_err(|e| store_err(&e))?;
+        let prefix = format!("{:020}_", pack_id.0);
+        listing
+            .objects
+            .iter()
+            .find(|m| {
+                m.location
+                    .filename()
+                    .is_some_and(|f| f.starts_with(&prefix))
+            })
+            .map(|m| m.location.as_ref().to_owned())
+            .ok_or_else(|| CoreError::NotFound(format!("blob pack {}", pack_id.0)))
+    }
+
     /// Fetches the slot table of a sealed pack directly from the object store (`1560` bytes).
     ///
     /// # Errors
@@ -163,7 +304,7 @@ impl BlobPackManager {
         &self,
         pack_id: BlobPackId,
     ) -> Result<Vec<BlobSlotEntry>, CoreError> {
-        let key = self.object_key(pack_id);
+        let key = self.resolve_pack_key(pack_id).await?;
         let end = len_u64(BLOB_DATA_START, "pack header length")?;
         let header = self
             .store
@@ -180,7 +321,7 @@ impl BlobPackManager {
         Ok(entries)
     }
 
-    /// Reads a capsule without a cached descriptor (slot-table read + capsule `get_range`).
+    /// Reads a capsule without relying on cached slot entries (slot-table read + capsule `get_range`).
     ///
     /// # Errors
     /// Same as [`BlobPackManager::read_capsule`].
@@ -189,11 +330,12 @@ impl BlobPackManager {
         pack_id: BlobPackId,
         slot: PackSlot,
     ) -> Result<Bytes, CoreError> {
+        let key = self.resolve_pack_key(pack_id).await?;
         let entries = self.read_slot_table(pack_id).await?;
         let entry = entries
             .get(usize::from(slot.0))
             .ok_or_else(|| slot_missing(pack_id, slot))?;
-        self.fetch_entry(&self.object_key(pack_id), entry).await
+        self.fetch_entry(&key, entry).await
     }
 
     async fn fetch_entry(&self, key: &str, entry: &BlobSlotEntry) -> Result<Bytes, CoreError> {

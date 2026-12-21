@@ -406,3 +406,78 @@ fn pos_zero_indels_right_anchor_and_reverse_gaf_path_projects() {
     assert_eq!(strip_ext(&gaf_recs), strip_ext(&recs));
     assert_eq!(gaf_spans, spans);
 }
+
+#[test]
+fn reverse_strand_asm_pos_and_soft_hard_clips_project_accurately() {
+    let f = fixture();
+    // Wrap the aligned slice in explicit soft (`50S`, `30S`) and hard (`11H`, `7H`) clips across
+    // the full query `[0, query.len())` on BOTH `+` and `-` strands.
+    let clipped_cigar = format!("cg:Z:11H50S{}30S7H", f.cigar.strip_prefix("cg:Z:").unwrap());
+    let qlen = f.query.len();
+
+    let mut fwd_cap = build(&f, f.query.clone());
+    let fwd_line = format!(
+        "hap1#ctg1\t{qlen}\t0\t{qlen}\t+\tchr1\t2000\t100\t1900\t1700\t1800\t60\t{clipped_cigar}"
+    );
+    fwd_cap
+        .add_alignment_line(&fwd_line, AlignmentFormat::Paf)
+        .unwrap();
+
+    let rev_contig = warptile_capsule::reverse_complement(&f.query);
+    let mut rev_cap = build(&f, rev_contig.clone());
+    let rev_line = format!(
+        "hap1#ctg1\t{qlen}\t0\t{qlen}\t-\t>chr1\t2000\t100\t1900\t1700\t1800\t60\t{clipped_cigar}"
+    );
+    rev_cap
+        .add_alignment_line(&rev_line, AlignmentFormat::Gaf)
+        .unwrap();
+
+    let (fwd_recs, fwd_spans) = fwd_cap.project_variants().unwrap();
+    let (rev_recs, rev_spans) = rev_cap.project_variants().unwrap();
+    assert_eq!(strip_ext(&fwd_recs), strip_ext(&rev_recs));
+    assert_eq!(fwd_spans, rev_spans);
+
+    // Verify `-`-strand `ASM_POS` points to the exact 0-based start of the 60-bp novel insertion
+    // (`op.query_len() - 1` shift fixed) and 2-bp small insertion on `rev_contig`.
+    let asm_pos_of = |rec: &CapsuleVariantRecord| -> usize {
+        rec.ext_tags
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                ("ASM_POS", warptile_core::ExtTagValue::Int(p)) => usize::try_from(*p).ok(),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let rev_small_ins = &rev_recs[1]; // 2-bp `"GA"` insertion
+    let p_small = asm_pos_of(rev_small_ins);
+    assert_eq!(
+        warptile_capsule::reverse_complement(&rev_contig[p_small..p_small + 2]),
+        b"GA"
+    );
+    let rev_novel_ins = &rev_recs[2]; // 60-bp `f.inserted` novel sequence
+    let p_novel = asm_pos_of(rev_novel_ins);
+    let sliced_revcomp = warptile_capsule::reverse_complement(&rev_contig[p_novel..p_novel + 60]);
+    assert_eq!(sliced_revcomp, f.inserted);
+    assert_eq!(sha512t24u(&sliced_revcomp), sha512t24u(&f.inserted));
+}
+
+#[test]
+fn forged_assembly_contig_uncompressed_len_fails_safely() {
+    let payload = zstd::bulk::compress(b"ACGTACGT", 3).unwrap();
+    for bad_len in [u64::MAX, 512 * 1024 * 1024] {
+        let cap = PafGafAssemblyCapsule::from_compressed_blocks(
+            "hap1",
+            coord(),
+            vec![warptile_core::CompressedContigBlock {
+                contig_name: "ctg_bomb".to_owned(),
+                uncompressed_len: bad_len,
+                zstd_payload: payload.clone(),
+            }],
+        )
+        .unwrap();
+        assert!(matches!(
+            cap.contig_sequence("ctg_bomb"),
+            Err(warptile_core::CoreError::Codec(_))
+        ));
+    }
+}

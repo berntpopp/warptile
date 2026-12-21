@@ -1,39 +1,49 @@
-//! [`WarptileEngine`]: unified MVCC catalog facade (construction, recovery, flush, queries).
+//! [`WarptileEngine`]: unified MVCC catalog facade (construction, lazy open, crash recovery,
+//! `EnvelopeCryptor` integration, and queries).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use object_store::ObjectStore;
 use object_store::memory::InMemory;
-use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
+use warptile_core::wire::{MAGIC_WARP_V1, MAGIC_WARPENC_V1};
 use warptile_core::{
-    AlleleUid, CallsetId, CatalogEpochId, ContigId, ContigPloidyKind, CoreError, ParIntervals,
-    SubjectStripeId, WindowId,
+    AlleleUid, CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, ContigId,
+    ContigPloidyKind, CoreError, EnvelopeCryptor, GlobalSubjectId, ParIntervals, SexKaryotype,
+    SubjectStripeId, SuperTileId, WindowId,
 };
+use warptile_stripe::{AlleleAnnotationTable, SuperTileView};
 
 use crate::blob_pack::BlobPackManager;
 use crate::compactor::StripeCompactor;
-use crate::deletion_vectors::{EncodedVector, StripeMvccVector};
-use crate::frame::{len_u64, store_err};
+use crate::deletion_vectors::StripeMvccVector;
+pub(crate) use crate::engine_recover::{fetch, load_vectors, replay_tail_entries};
 use crate::kv::{CasStrategy, ObjectStoreCatalogKv};
 use crate::manifest::{
-    CallsetDescriptor, ManifestManager, ManifestSnapshot, QueryPolicy, VectorRef,
+    CallsetDescriptor, ManifestManager, ManifestSnapshot, QueryPolicy, SuperTileDescriptor,
+    VectorRef,
 };
 use crate::manifest_manager::now_epoch_ms;
 use crate::memwal::{ShardedMemWal, WINDOW_GLOBAL_STRIPE, WalEntry};
 use crate::model::{
-    AlleleConsequence, CallsetStatus, CarrierCall, EngineSummary, LocusQuery, LocusQueryResult,
-    WitnessHit,
+    CallsetStatus, CarrierCall, EngineSummary, LocusQuery, LocusQueryResult, PlaneEntry, WitnessHit,
 };
+use crate::partitions::{CatalogPartitions, DirtyPartitions};
 use crate::query::QueryContext;
-use crate::stripe_state::{PlaneEntry, WindowStripeState};
+use crate::tile_cache::{DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
+use crate::tile_codec::lookup_allele_plane_in_view;
 
-/// Object-store prefix for catalog data objects (packs, WAL, stripe states, vectors, columns).
+/// Object-store prefix for catalog data objects (packs, WAL, `.wtl` tiles, vectors, columns, annotations).
 pub(crate) const DATA_PREFIX: &str = "data";
 
-/// Engine configuration (applied when bootstrapping a new catalog).
+/// Default in-memory WAL byte ceiling (`64 MiB`) before automatic L0 -> `.wtl` minor compaction.
+pub const DEFAULT_MAX_WAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Default per-shard WAL entry ceiling (`65,536`) before automatic L0 -> `.wtl` minor compaction.
+pub const DEFAULT_MAX_SHARD_ENTRIES: usize = 65_536;
+
+/// Engine configuration (applied when bootstrapping or opening a catalog).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     /// Coordinate/catalog epoch.
@@ -46,6 +56,14 @@ pub struct EngineConfig {
     pub policy: QueryPolicy,
     /// Manifest commit retries on CAS conflict.
     pub commit_retries: u32,
+    /// Persist a durable `MAGIC_WAL_V1` `.wal` segment before returning [`crate::model::IngestReceipt`].
+    pub durable_wal: bool,
+    /// Maximum buffered `ShardedMemWal` byte footprint before automatic L0 -> `.wtl` minor compaction.
+    pub max_wal_bytes: u64,
+    /// Maximum entries in any `(WindowId, SubjectStripeId)` shard before automatic L0 -> `.wtl` compaction.
+    pub max_shard_entries: usize,
+    /// Maximum number of `.wtl` `SuperTileView<Bytes>` instances cached in RAM.
+    pub tile_cache_capacity: usize,
 }
 
 impl Default for EngineConfig {
@@ -56,24 +74,42 @@ impl Default for EngineConfig {
             contig_kinds: BTreeMap::new(),
             policy: QueryPolicy::default(),
             commit_retries: 8,
+            durable_wal: true,
+            max_wal_bytes: DEFAULT_MAX_WAL_BYTES,
+            max_shard_entries: DEFAULT_MAX_SHARD_ENTRIES,
+            tile_cache_capacity: DEFAULT_TILE_CACHE_CAPACITY,
         }
     }
 }
 
 /// Unified MVCC engine over an `object_store` backend.
-#[derive(Debug)]
 pub struct WarptileEngine {
     pub(crate) store: Arc<dyn ObjectStore>,
     pub(crate) manifests: ManifestManager<ObjectStoreCatalogKv>,
     pub(crate) packs: BlobPackManager,
     pub(crate) compactor: StripeCompactor,
+    pub(crate) cryptor: Option<Arc<dyn EnvelopeCryptor>>,
     pub(crate) committed: Arc<ManifestSnapshot>,
+    pub(crate) committed_partitions: CatalogPartitions,
     pub(crate) staged: ManifestSnapshot,
+    pub(crate) partitions: CatalogPartitions,
+    pub(crate) dirty_partitions: DirtyPartitions,
     pub(crate) vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
     pub(crate) dirty_vectors: BTreeSet<SubjectStripeId>,
-    pub(crate) states: BTreeMap<(WindowId, SubjectStripeId), WindowStripeState>,
+    pub(crate) staged_annotations: BTreeMap<WindowId, BTreeMap<AlleleUid, ConsequenceSet>>,
+    pub(crate) tile_cache: Arc<LruSuperTileCache>,
     pub(crate) wal: ShardedMemWal,
-    pub(crate) commit_retries: u32,
+    pub(crate) config: EngineConfig,
+}
+
+impl std::fmt::Debug for WarptileEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarptileEngine")
+            .field("committed_seq", &self.committed.seq)
+            .field("has_cryptor", &self.cryptor.is_some())
+            .field("cached_tiles", &self.tile_cache.cached_tile_count())
+            .finish_non_exhaustive()
+    }
 }
 
 impl WarptileEngine {
@@ -100,6 +136,9 @@ impl WarptileEngine {
 
     /// Opens (or bootstraps) a catalog over `store`, using `kv` for manifest commits.
     ///
+    /// `.wtl` Super-Tiles and `.wtl.ann` annotation tables are **never** eagerly downloaded here;
+    /// they are lazy-loaded through [`LruSuperTileCache`] on demand.
+    ///
     /// # Errors
     /// Returns storage, decoding, or recovery errors.
     pub async fn open_with(
@@ -124,49 +163,132 @@ impl WarptileEngine {
                 Err(e) => return Err(e),
             }
         };
-        let vectors = load_vectors(&store, &snapshot).await?;
-        let states = load_states(&store, &snapshot).await?;
-        let folded = snapshot.folded_lsn.clone();
-        let mut wal = ShardedMemWal::recover(&store, &snapshot.wal_segments, |e: &WalEntry| {
-            folded.get(&e.shard.stripe).is_some_and(|f| e.lsn <= *f)
-        })
-        .await?;
+
+        let committed_partitions =
+            CatalogPartitions::load(&manifests, &snapshot.partitions).await?;
+        let mut vectors = load_vectors(&store, &committed_partitions).await?;
+        let is_folded = |e: &WalEntry| {
+            if e.shard.stripe == WINDOW_GLOBAL_STRIPE {
+                e.lsn <= snapshot.window_global_folded_lsn
+            } else {
+                e.lsn <= committed_partitions.folded_lsn(e.shard.stripe)
+            }
+        };
+        let mut wal = ShardedMemWal::recover(&store, &snapshot.wal_segments, is_folded).await?;
         wal.ensure_next_lsn(snapshot.last_lsn.saturating_add(1));
-        let packs = BlobPackManager::with_descriptors(
+
+        let mut packs = BlobPackManager::with_descriptors(
             store.clone(),
             DATA_PREFIX,
-            snapshot.blob_packs.values().cloned(),
+            committed_partitions.blob_packs.values().cloned(),
         );
+        let tile_cache = Arc::new(LruSuperTileCache::new(
+            store.clone(),
+            config.tile_cache_capacity,
+        ));
+
+        let mut staged = snapshot.clone();
+        let mut partitions = committed_partitions.clone();
+        let mut dirty_partitions = DirtyPartitions::default();
+        let mut dirty_vectors = BTreeSet::new();
+        let mut staged_annotations: BTreeMap<WindowId, BTreeMap<AlleleUid, ConsequenceSet>> =
+            BTreeMap::new();
+
+        let known_seg_keys: BTreeSet<String> = snapshot
+            .wal_segments
+            .iter()
+            .map(|s| s.object_key.clone())
+            .collect();
+        let tail_segments = ShardedMemWal::discover_unflushed_tail(
+            &store,
+            DATA_PREFIX,
+            snapshot.last_lsn,
+            &known_seg_keys,
+        )
+        .await?;
+        for (seg_ref, entries) in tail_segments {
+            staged.next_wal_segment = staged
+                .next_wal_segment
+                .max(seg_ref.segment_id.saturating_add(1));
+            staged.wal_segments.push(seg_ref);
+            replay_tail_entries(
+                &entries,
+                &mut staged,
+                &mut partitions,
+                &mut dirty_partitions,
+                &mut vectors,
+                &mut dirty_vectors,
+                &mut staged_annotations,
+                &mut packs,
+                &mut wal,
+            )?;
+        }
+
         Ok(Self {
             store,
             manifests,
             packs,
             compactor: StripeCompactor::new(),
-            committed: Arc::new(snapshot.clone()),
-            staged: snapshot,
+            cryptor: None,
+            committed: Arc::new(snapshot),
+            committed_partitions,
+            staged,
+            partitions,
+            dirty_partitions,
             vectors,
-            dirty_vectors: BTreeSet::new(),
-            states,
+            dirty_vectors,
+            staged_annotations,
+            tile_cache,
             wal,
-            commit_retries: config.commit_retries,
+            config,
         })
     }
 
-    /// Last committed manifest snapshot.
+    /// Attaches an [`EnvelopeCryptor`] (`ChaCha20EnvelopeCryptor` or `FileEnvelopeKeyring`).
+    #[must_use]
+    pub fn with_cryptor(mut self, cryptor: Arc<dyn EnvelopeCryptor>) -> Self {
+        self.cryptor = Some(cryptor);
+        self
+    }
+
+    /// Replaces or clears the attached [`EnvelopeCryptor`].
+    pub fn set_cryptor(&mut self, cryptor: Option<Arc<dyn EnvelopeCryptor>>) {
+        self.cryptor = cryptor;
+    }
+
+    /// Borrows the attached [`EnvelopeCryptor`], if any.
+    #[must_use]
+    pub const fn cryptor(&self) -> Option<&Arc<dyn EnvelopeCryptor>> {
+        self.cryptor.as_ref()
+    }
+
+    /// Last committed compact manifest snapshot.
     #[must_use]
     pub fn current_snapshot(&self) -> Arc<ManifestSnapshot> {
         Arc::clone(&self.committed)
     }
 
-    /// Staged (uncommitted, read-your-writes) manifest state.
+    /// Staged (uncommitted, read-your-writes) compact root manifest.
     #[must_use]
     pub const fn staged_snapshot(&self) -> &ManifestSnapshot {
         &self.staged
     }
 
+    /// Materialized partitioned catalog state (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).
+    #[must_use]
+    pub const fn partitions(&self) -> &CatalogPartitions {
+        &self.partitions
+    }
+
+    /// Last committed partitioned catalog state.
+    #[must_use]
+    pub const fn committed_partitions(&self) -> &CatalogPartitions {
+        &self.committed_partitions
+    }
+
     /// Underlying object store.
     #[must_use]
-    pub fn object_store(&self) -> &Arc<dyn ObjectStore> {
+    pub const fn object_store(&self) -> &Arc<dyn ObjectStore> {
         &self.store
     }
 
@@ -176,29 +298,87 @@ impl WarptileEngine {
         &self.manifests
     }
 
-    /// Stripe MVCC vector of `stripe`.
+    /// Compacted `.wtl` Super-Tile descriptor for `id`, if present.
+    #[must_use]
+    pub fn super_tile(&self, id: SuperTileId) -> Option<&SuperTileDescriptor> {
+        self.partitions.super_tiles.get(&id)
+    }
+
+    /// Persisted [`VectorRef`] (`Inline` or `Puffin`) of `stripe` in the `vec/` partition.
+    #[must_use]
+    pub fn stripe_vector_ref(&self, stripe: SubjectStripeId) -> Option<&VectorRef> {
+        self.partitions
+            .stripe_vectors
+            .get(&stripe)
+            .map(|r| &r.vector)
+    }
+
+    /// In-memory [`StripeMvccVector`] of `stripe`.
     #[must_use]
     pub fn stripe_vector(&self, stripe: SubjectStripeId) -> Option<&StripeMvccVector> {
         self.vectors.get(&stripe)
     }
 
+    /// All stripes currently holding an MVCC vector, in ascending order.
+    #[must_use]
+    pub fn known_stripes(&self) -> Vec<SubjectStripeId> {
+        self.vectors.keys().copied().collect()
+    }
+
     /// Compaction generation of `stripe`.
     #[must_use]
     pub fn stripe_generation(&self, stripe: SubjectStripeId) -> u64 {
-        self.staged.generation(stripe)
+        self.partitions.generation(stripe)
     }
 
-    /// Compacted state of `(window, stripe)`.
+    /// Registered sex karyotype of `subject` (`Unknown` if unset or GDPR-scrubbed).
     #[must_use]
-    pub fn stripe_state(
+    pub fn subject_karyotype(&self, subject: GlobalSubjectId) -> SexKaryotype {
+        self.partitions.karyotype(subject)
+    }
+
+    /// Number of `.wtl` Super-Tiles currently resident in the bounded lazy LRU cache.
+    #[must_use]
+    pub fn cached_tile_count(&self) -> usize {
+        self.tile_cache.cached_tile_count()
+    }
+
+    /// Number of cold `.wtl` object-store `GET` requests executed since open.
+    #[must_use]
+    pub fn cold_tile_fetches(&self) -> u64 {
+        self.tile_cache.cold_tile_fetches()
+    }
+
+    /// Lazily opens and returns the zero-copy `.wtl` [`SuperTileView<Bytes>`] of compacted `(window, stripe)`.
+    ///
+    /// # Errors
+    /// Returns object-store or `.wtl` verification errors.
+    pub fn load_super_tile_view(
         &self,
         window: WindowId,
         stripe: SubjectStripeId,
-    ) -> Option<&WindowStripeState> {
-        self.states.get(&(window, stripe))
+    ) -> Result<Option<SuperTileView<Bytes>>, CoreError> {
+        let Some(sref) = self.partitions.tile_stripe_ref(window, stripe) else {
+            return Ok(None);
+        };
+        Ok(Some(self.tile_cache.get_or_load_tile(sref)?.view))
     }
 
-    /// Plane assignment of `allele` in compacted `(window, stripe)` state.
+    /// Lazily opens and returns the persisted `.wtl.ann` [`AlleleAnnotationTable`] of `window`.
+    ///
+    /// # Errors
+    /// Returns object-store or `.wtl.ann` verification errors.
+    pub fn load_window_annotation_table(
+        &self,
+        window: WindowId,
+    ) -> Result<Option<Arc<AlleleAnnotationTable>>, CoreError> {
+        let Some(aref) = self.partitions.annotations.get(&window) else {
+            return Ok(None);
+        };
+        Ok(Some(self.tile_cache.get_or_load_annotation(aref)?))
+    }
+
+    /// Plane assignment (`Common` vs `Rare` and `k_stripe`) of `allele` in compacted `(window, stripe)` `.wtl`.
     #[must_use]
     pub fn allele_plane(
         &self,
@@ -206,17 +386,28 @@ impl WarptileEngine {
         stripe: SubjectStripeId,
         allele: &AlleleUid,
     ) -> Option<PlaneEntry> {
-        self.states
-            .get(&(window, stripe))?
-            .planes
-            .get(allele)
-            .copied()
+        let sref = self.partitions.tile_stripe_ref(window, stripe)?;
+        let cached = self.tile_cache.get_or_load_tile(sref).ok()?;
+        lookup_allele_plane_in_view(stripe, &cached.view, allele)
+            .ok()
+            .flatten()
     }
 
     /// Registered callset descriptor.
     #[must_use]
     pub fn callset(&self, callset: CallsetId) -> Option<&CallsetDescriptor> {
-        self.staged.callsets.get(&callset)
+        self.partitions.callsets.get(&callset)
+    }
+
+    /// Iterates all registered callsets in ascending `CallsetId` order.
+    pub fn callsets(&self) -> impl Iterator<Item = (&CallsetId, &CallsetDescriptor)> {
+        self.partitions.callsets.iter()
+    }
+
+    /// Callsets registered for `subject` via the `SmallVec<[CallsetId; 8]>` secondary index.
+    #[must_use]
+    pub fn callsets_for_subject(&self, subject: GlobalSubjectId) -> &[CallsetId] {
+        self.partitions.callsets_of(subject)
     }
 
     /// Buffered `MemWAL`.
@@ -225,27 +416,47 @@ impl WarptileEngine {
         &self.wal
     }
 
-    /// Reads the immutable capsule bytes of `callset` from its `.blob` pack.
+    /// Reads the immutable capsule bytes of `callset` from its `.blob` pack, enforcing GDPR
+    /// crypto-shredding and transparently opening `WARPENC1`-sealed raw payloads when an
+    /// [`EnvelopeCryptor`] is attached.
     ///
     /// # Errors
-    /// Returns [`CoreError::NotFound`], [`CoreError::CryptoShredded`], or storage errors.
+    /// Returns [`CoreError::NotFound`], [`CoreError::CryptoShredded`], [`CoreError::DecryptionFailed`],
+    /// or storage errors.
     pub async fn read_callset_capsule(&self, callset: CallsetId) -> Result<Bytes, CoreError> {
         let desc = self
-            .staged
+            .partitions
             .callsets
             .get(&callset)
             .ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
-        if desc.status == CallsetStatus::Shredded {
+        if desc.status == CallsetStatus::Shredded
+            || self.staged.shredded_subjects.contains(&desc.subject)
+        {
             return Err(CoreError::CryptoShredded(desc.subject));
         }
-        self.packs.read_capsule(desc.location).await
+        if let Some(cryptor) = &self.cryptor
+            && cryptor.is_shredded(desc.subject)
+        {
+            return Err(CoreError::CryptoShredded(desc.subject));
+        }
+        let raw = self.packs.read_capsule(desc.location).await?;
+        if raw.starts_with(&MAGIC_WARPENC_V1)
+            && !raw.starts_with(&MAGIC_WARP_V1)
+            && let Some(cryptor) = &self.cryptor
+        {
+            let plain = cryptor.decrypt_with_aad(desc.subject, &raw, &callset.0.to_le_bytes())?;
+            return Ok(Bytes::from(plain));
+        }
+        Ok(raw)
     }
 
     pub(crate) fn query_context(&self) -> QueryContext<'_> {
         QueryContext {
             manifest: &self.staged,
+            partitions: &self.partitions,
             vectors: &self.vectors,
-            states: &self.states,
+            tile_cache: &self.tile_cache,
+            staged_annotations: &self.staged_annotations,
             wal: self.wal.view(),
         }
     }
@@ -266,7 +477,7 @@ impl WarptileEngine {
         self.query_context().carriers(query)
     }
 
-    /// Live sub-threshold witnesses at `(contig, pos)`.
+    /// Live sub-threshold witnesses at `(contig, pos)`, respecting `AssayScope` and `site_passes`.
     #[must_use]
     pub fn query_subthreshold_witnesses(
         &self,
@@ -284,48 +495,32 @@ impl WarptileEngine {
         contig: ContigId,
         start_0based: u32,
         end_0based_excl: u32,
-        consequence: AlleleConsequence,
+        consequence: ConsequenceClass,
     ) -> Vec<AlleleUid> {
-        self.staged
-            .annotations
-            .iter()
-            .filter(|(w, _)| {
-                w.contig == contig
-                    && w.start_pos_0based() < u64::from(end_0based_excl)
-                    && w.end_pos_0based() > u64::from(start_0based)
-            })
-            .flat_map(|(_, table)| table.entries.iter())
-            .filter(|(allele, set)| {
-                set.contains(consequence)
-                    && crate::facts::allele_linear_locus(allele).is_some_and(|(c, p, _)| {
-                        c == contig && p >= start_0based && p < end_0based_excl
-                    })
-            })
-            .map(|(allele, _)| *allele)
-            .collect()
+        self.query_context().alleles_by_consequence(
+            contig,
+            start_0based,
+            end_0based_excl,
+            consequence,
+        )
     }
 
     /// Engine inventory summary.
     #[must_use]
     pub fn inspect_summary(&self) -> EngineSummary {
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let pcounts = self.partitions.counts();
         EngineSummary {
             committed_seq: Some(self.committed.seq),
-            active_callsets: count(
-                self.staged
-                    .callsets
-                    .values()
-                    .filter(|c| c.status == CallsetStatus::Active)
-                    .count(),
-            ),
-            total_callsets: count(self.staged.callsets.len()),
+            active_callsets: pcounts.active_callsets,
+            total_callsets: pcounts.total_callsets,
             sealed_packs: count(self.packs.descriptors().len()),
             open_pack_capsules: count(self.packs.open_capsule_count()),
             wal_entries: count(self.wal.len()),
             pending_wal_entries: count(self.wal.pending().len()),
             wal_segments: count(self.staged.wal_segments.len()),
             stripes: count(self.vectors.len()),
-            super_tiles: count(self.staged.super_tiles.len()),
+            super_tiles: pcounts.super_tiles,
             tombstoned_subjects: self
                 .vectors
                 .values()
@@ -334,150 +529,4 @@ impl WarptileEngine {
             shredded_subjects: count(self.staged.shredded_subjects.len()),
         }
     }
-
-    /// Seals the open pack, persists pending `MemWAL` entries and dirty vectors, folds
-    /// window-global entries, garbage-collects folded segments, and commits a new snapshot.
-    ///
-    /// # Errors
-    /// Returns storage errors or [`CoreError::CasConflict`] if another writer committed.
-    pub async fn flush(&mut self) -> Result<Arc<ManifestSnapshot>, CoreError> {
-        if let Some(sealed) = self.packs.seal_open().await? {
-            self.staged.blob_packs.insert(sealed.pack_id, sealed);
-        }
-        let segment_id = self.staged.next_wal_segment;
-        if let Some(seg) = self
-            .wal
-            .persist_pending(&self.store, DATA_PREFIX, segment_id)
-            .await?
-        {
-            self.staged.wal_segments.push(seg);
-            self.staged.next_wal_segment = segment_id.saturating_add(1);
-        }
-        self.wal.drain_stripe(WINDOW_GLOBAL_STRIPE);
-        self.staged
-            .folded_lsn
-            .insert(WINDOW_GLOBAL_STRIPE, self.wal.last_lsn());
-        self.staged.last_lsn = self.wal.last_lsn();
-        self.persist_dirty_vectors().await?;
-        let obsolete = self.collect_obsolete_segments();
-        let committed = self.commit_staged().await?;
-        for key in obsolete {
-            // Best effort: unreferenced segments are inert if deletion fails.
-            let _ = self.store.delete(&Path::from(key.as_str())).await;
-        }
-        Ok(committed)
-    }
-
-    async fn commit_staged(&mut self) -> Result<Arc<ManifestSnapshot>, CoreError> {
-        let expected = self.committed.seq;
-        let staged = self.staged.clone();
-        let committed = self
-            .manifests
-            .commit_with_retry(self.commit_retries, |base| {
-                if base.seq == expected {
-                    Ok(staged.clone())
-                } else {
-                    Err(CoreError::CasConflict {
-                        expected: expected.0,
-                        actual: base.seq.0,
-                    })
-                }
-            })
-            .await?;
-        self.committed = Arc::new(committed.clone());
-        self.staged = committed;
-        Ok(Arc::clone(&self.committed))
-    }
-
-    async fn persist_dirty_vectors(&mut self) -> Result<(), CoreError> {
-        let next_seq = self.committed.seq.0.saturating_add(1);
-        let dirty: Vec<SubjectStripeId> = self.dirty_vectors.iter().copied().collect();
-        for stripe in dirty {
-            let Some(vector) = self.vectors.get(&stripe) else {
-                self.dirty_vectors.remove(&stripe);
-                continue;
-            };
-            let reference = match vector.encode()? {
-                EncodedVector::Inline(bytes) => VectorRef::Inline { bytes },
-                EncodedVector::Puffin(bytes) => {
-                    let object_key = format!(
-                        "{DATA_PREFIX}/vectors/{:010}/s{next_seq:020}.puffin",
-                        stripe.0
-                    );
-                    let byte_len = len_u64(bytes.len(), "puffin vector length")?;
-                    self.store
-                        .put(&Path::from(object_key.as_str()), PutPayload::from(bytes))
-                        .await
-                        .map_err(|e| store_err(&e))?;
-                    VectorRef::Puffin {
-                        object_key,
-                        byte_len,
-                    }
-                }
-            };
-            self.staged.stripe_vectors.insert(stripe, reference);
-            self.dirty_vectors.remove(&stripe);
-        }
-        Ok(())
-    }
-
-    fn collect_obsolete_segments(&mut self) -> Vec<String> {
-        let folded = &self.staged.folded_lsn;
-        let (obsolete, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.staged.wal_segments)
-            .into_iter()
-            .partition(|seg| {
-                seg.stripes
-                    .iter()
-                    .all(|s| folded.get(s).is_some_and(|f| *f >= seg.last_lsn))
-            });
-        self.staged.wal_segments = live;
-        obsolete.into_iter().map(|s| s.object_key).collect()
-    }
-}
-
-async fn load_vectors(
-    store: &Arc<dyn ObjectStore>,
-    snapshot: &ManifestSnapshot,
-) -> Result<BTreeMap<SubjectStripeId, StripeMvccVector>, CoreError> {
-    let mut out = BTreeMap::new();
-    for (stripe, reference) in &snapshot.stripe_vectors {
-        let vector = match reference {
-            VectorRef::Inline { bytes } => StripeMvccVector::decode(bytes)?,
-            VectorRef::Puffin { object_key, .. } => {
-                let raw = fetch(store, object_key).await?;
-                StripeMvccVector::decode(&raw)?
-            }
-        };
-        out.insert(*stripe, vector);
-    }
-    Ok(out)
-}
-
-async fn load_states(
-    store: &Arc<dyn ObjectStore>,
-    snapshot: &ManifestSnapshot,
-) -> Result<BTreeMap<(WindowId, SubjectStripeId), WindowStripeState>, CoreError> {
-    let mut out = BTreeMap::new();
-    for (id, tile) in &snapshot.super_tiles {
-        for state_ref in tile.stripes.values() {
-            let raw = fetch(store, &state_ref.object_key).await?;
-            let state = WindowStripeState::decode(&raw)?;
-            if state.window != id.window || state.stripe != state_ref.stripe {
-                return Err(CoreError::Codec(format!(
-                    "stripe state {} does not match its Super-Tile descriptor",
-                    state_ref.object_key
-                )));
-            }
-            out.insert((state.window, state.stripe), state);
-        }
-    }
-    Ok(out)
-}
-
-pub(crate) async fn fetch(store: &Arc<dyn ObjectStore>, key: &str) -> Result<Bytes, CoreError> {
-    let result = store
-        .get(&Path::from(key))
-        .await
-        .map_err(|e| store_err(&e))?;
-    result.bytes().await.map_err(|e| store_err(&e))
 }

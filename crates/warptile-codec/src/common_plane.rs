@@ -1,20 +1,27 @@
 //! Common Plane (`k_stripe >= 512`) posting codec for `LocalSubjectId` sets inside a stripe.
 //!
 //! A [`CommonPlaneBlock`] holds consecutive common sites in sorted anchor order. Each site's
-//! carrier set is encoded with whichever of three [`PostingEncoding`]s yields the smallest
-//! payload:
+//! carrier set (and optionally its `HOM_ALT` second haplotype) is encoded with whichever of
+//! three [`PostingEncoding`]s yields the smallest total payload:
 //!
-//! * [`PostingEncoding::PbwtRle`]: run lengths of the carrier indicator taken in the
-//!   positional Burrows–Wheeler (PBWT) order. The permutation starts as the identity at the
-//!   beginning of every block (block-resetting) and is advanced by a stable `0`-before-`1`
-//!   partition after every site, regardless of the encoding chosen for that site.
-//! * [`PostingEncoding::LdDifflist`]: symmetric difference (`XOR`) against an earlier in-block
-//!   anchor site, stored as sorted `u16` gaps. Anchors are never themselves difflists, so any
-//!   difflist site is at most a single hop from a self-contained posting.
+//! * [`PostingEncoding::PbwtRle`]: run lengths in the block-resetting `2W` (`2 × universe`, up to
+//!   `131,072`) phased-haplotype positional Burrows–Wheeler (PBWT) order. Columns `0..universe`
+//!   track primary carrier haplotypes (`s ∈ carriers`) and columns `universe..2*universe` track
+//!   secondary homozygous-alternate haplotypes (`s ∈ hom_alt`), advancing all `2W` columns via a
+//!   stable `0`-before-`1` partition after every site. Per site, `PbwtRle` auto-selects between
+//!   full `2W` encoding (inlining `hom_alt` at zero extra bitmap cost) and `1W` primary-column
+//!   projection + detached `hom_alt`.
+//! * [`PostingEncoding::LdDifflist`]: single-hop symmetric difference (`XOR`) against any
+//!   non-difflist anchor within the preceding [`LD_ANCHOR_WINDOW`] (`16`) sites, supporting a
+//!   1-bit complement flag (`XOR` against `[0..universe) \ anchor`) for negative-LD yin-yang
+//!   haplotypes.
 //! * [`PostingEncoding::Roaring`]: run-optimized portable `croaring::Bitmap` serialization.
 //!
-//! `HOM_ALT`, `PHASE`, and `PASS` attribute planes are stored per site as portable Roaring
-//! bitmaps that must be subsets of the site's carriers.
+//! Subset attribute planes (`PASS` via `fail = carriers \ pass`, `PHASE`, and non-inlined
+//! `HOM_ALT`) auto-select the smallest of `empty`, `full`, `carriers \ plane` deficit Roaring,
+//! direct Roaring, or a `1 bit/carrier` rank-aligned bitslice.
+
+mod pbwt;
 
 use croaring::Bitmap;
 use serde::{Deserialize, Serialize};
@@ -23,9 +30,10 @@ use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, STRIPE_WIDTH};
 
 use crate::wire_ext::{
     bitmap_from_portable, bitmap_to_u16s, codec_err, ensure_subject_bound, expect_tag,
-    portable_bytes, read_count, read_subject_bitmap, read_u16_gaps, read_varint_u32,
-    read_varint_usize, u16s_to_bitmap, write_bitmap, write_len, write_tag, write_u16_gaps,
+    portable_bytes, read_count, read_u16_gaps, read_varint_u32, read_varint_usize, u16s_to_bitmap,
+    write_len, write_tag, write_u16_gaps,
 };
+use pbwt::{PbwtState, decode_pbwt_runs, encode_subset_plane, pbwt_payload, read_subset_plane};
 
 const COMMON_BLOCK_TAG: [u8; 4] = *b"WCMP";
 /// Number of preceding non-difflist sites considered as LD-difflist anchors.
@@ -35,9 +43,9 @@ pub const LD_ANCHOR_WINDOW: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum PostingEncoding {
-    /// Block-resetting PBWT run-length encoding.
+    /// Block-resetting `2W` phased-haplotype PBWT run-length encoding.
     PbwtRle = 0,
-    /// Single-hop LD-difflist against an in-block anchor site.
+    /// Single-hop (direct or 1-bit complement) LD-difflist against an in-block anchor site.
     LdDifflist = 1,
     /// Portable Roaring bitmap.
     Roaring = 2,
@@ -117,138 +125,12 @@ pub struct CommonPlaneBlock {
     pub sites: Vec<CommonSitePosting>,
 }
 
-/// Positional prefix order used by the PBWT run-length encoding.
-struct PbwtState {
-    perm: Vec<u16>,
-}
-
-impl PbwtState {
-    fn identity(universe: u32) -> Result<Self, CoreError> {
-        let perm = (0..universe)
-            .map(|v| {
-                u16::try_from(v).map_err(|_| CoreError::IntegerOverflow {
-                    context: "PBWT universe",
-                })
-            })
-            .collect::<Result<Vec<u16>, CoreError>>()?;
-        Ok(Self { perm })
-    }
-
-    fn bit(member: &[bool], subject: u16) -> bool {
-        member.get(usize::from(subject)).copied().unwrap_or(false)
-    }
-
-    /// Run lengths of the indicator in PBWT order, alternating and starting with zeros.
-    fn runs(&self, member: &[bool]) -> Vec<u32> {
-        let mut runs = Vec::new();
-        let mut current = false;
-        let mut len: u32 = 0;
-        for &subject in &self.perm {
-            let bit = Self::bit(member, subject);
-            if bit == current {
-                len += 1;
-            } else {
-                runs.push(len);
-                current = bit;
-                len = 1;
-            }
-        }
-        runs.push(len);
-        runs
-    }
-
-    fn advance(&mut self, member: &[bool]) {
-        let (mut zeros, ones): (Vec<u16>, Vec<u16>) = self
-            .perm
-            .iter()
-            .partition(|&&subject| !Self::bit(member, subject));
-        zeros.extend_from_slice(&ones);
-        self.perm = zeros;
-    }
-
-    fn decode(&self, runs: &[u32]) -> Result<Bitmap, CoreError> {
-        let mut carriers = Vec::new();
-        let mut iter = self.perm.iter();
-        let mut bit = false;
-        for &len in runs {
-            for _ in 0..len {
-                let subject = iter
-                    .next()
-                    .ok_or_else(|| codec_err("PBWT runs exceed universe"))?;
-                if bit {
-                    carriers.push(u32::from(*subject));
-                }
-            }
-            bit = !bit;
-        }
-        if iter.next().is_some() {
-            return Err(codec_err("PBWT runs do not cover universe"));
-        }
-        carriers.sort_unstable();
-        Ok(Bitmap::of(&carriers))
-    }
-}
-
-fn membership(carriers: &Bitmap, universe: u32) -> Vec<bool> {
-    let mut member = vec![false; usize::try_from(universe).unwrap_or(0)];
-    for subject in carriers.iter() {
-        if let Some(slot) = usize::try_from(subject)
-            .ok()
-            .and_then(|i| member.get_mut(i))
-        {
-            *slot = true;
-        }
-    }
-    member
-}
-
-fn pbwt_payload(runs: &[u32]) -> Result<Vec<u8>, CoreError> {
+fn difflist_payload(back: usize, is_complement: bool, diff: &Bitmap) -> Result<Vec<u8>, CoreError> {
     let mut w = WireWriter::new();
-    write_len(&mut w, runs.len(), "PBWT run count")?;
-    let explicit = runs.len().saturating_sub(1);
-    for &len in runs.iter().take(explicit) {
-        w.write_varint_u64(u64::from(len));
-    }
-    Ok(w.into_bytes())
-}
-
-fn decode_pbwt_runs(payload: &[u8], universe: u32) -> Result<Vec<u32>, CoreError> {
-    let mut cur = WireCursor::new(payload);
-    let count = read_varint_usize(&mut cur, "PBWT run count")?;
-    if count == 0 {
-        return Err(codec_err("PBWT posting without runs"));
-    }
-    let explicit = count - 1;
-    if explicit > cur.remaining() {
-        return Err(codec_err("PBWT run count exceeds payload"));
-    }
-    let mut runs = Vec::with_capacity(count);
-    let mut total: u32 = 0;
-    for idx in 0..explicit {
-        let len = read_varint_u32(&mut cur, "PBWT run length")?;
-        if idx > 0 && len == 0 {
-            return Err(codec_err("non-canonical empty PBWT run"));
-        }
-        total = total
-            .checked_add(len)
-            .filter(|&t| t <= universe)
-            .ok_or_else(|| codec_err("PBWT runs exceed universe"))?;
-        runs.push(len);
-    }
-    let last = universe - total;
-    if count > 1 && last == 0 {
-        return Err(codec_err("non-canonical empty trailing PBWT run"));
-    }
-    runs.push(last);
-    if !cur.is_eof() {
-        return Err(codec_err("trailing bytes in PBWT payload"));
-    }
-    Ok(runs)
-}
-
-fn difflist_payload(back: usize, diff: &Bitmap) -> Result<Vec<u8>, CoreError> {
-    let mut w = WireWriter::new();
-    write_len(&mut w, back, "LD anchor distance")?;
+    let tag = back.checked_shl(1).ok_or(CoreError::IntegerOverflow {
+        context: "LD anchor tag",
+    })? | usize::from(is_complement);
+    write_len(&mut w, tag, "LD anchor distance")?;
     write_u16_gaps(&mut w, &bitmap_to_u16s(diff)?)?;
     Ok(w.into_bytes())
 }
@@ -257,26 +139,42 @@ fn roaring_payload(carriers: &Bitmap) -> Vec<u8> {
     portable_bytes(carriers)
 }
 
-/// Picks the best LD anchor among the preceding non-difflist sites.
+/// Picks the best direct or 1-bit complement LD anchor among the preceding non-difflist sites.
 fn best_anchor(
     index: usize,
+    universe: u32,
     sites: &[CommonSitePosting],
     encodings: &[PostingEncoding],
-) -> Option<(usize, Bitmap)> {
+) -> Option<(usize, bool, Bitmap)> {
     let start = index.saturating_sub(LD_ANCHOR_WINDOW);
     let site = sites.get(index)?;
-    let mut best: Option<(u64, usize, Bitmap)> = None;
+    let mut best: Option<(u64, usize, bool)> = None;
     for j in (start..index).rev() {
         if encodings.get(j) == Some(&PostingEncoding::LdDifflist) {
             continue;
         }
         let Some(anchor) = sites.get(j) else { continue };
-        let card = site.carriers.xor_cardinality(&anchor.carriers);
-        if best.as_ref().is_none_or(|(c, _, _)| card < *c) {
-            best = Some((card, j, site.carriers.xor(&anchor.carriers)));
+        let xor_card = site.carriers.xor_cardinality(&anchor.carriers);
+        let comp_card = u64::from(universe).saturating_sub(xor_card);
+        let (card, is_comp) = if comp_card < xor_card {
+            (comp_card, true)
+        } else {
+            (xor_card, false)
+        };
+        if best.as_ref().is_none_or(|&(c, _, _)| card < c) {
+            best = Some((card, j, is_comp));
         }
     }
-    best.map(|(_, j, diff)| (index - j, diff))
+    let (_, j, is_comp) = best?;
+    let anchor = sites.get(j)?;
+    let diff = if is_comp {
+        Bitmap::from_range(0..universe)
+            .andnot(&anchor.carriers)
+            .xor(&site.carriers)
+    } else {
+        site.carriers.xor(&anchor.carriers)
+    };
+    Some((index - j, is_comp, diff))
 }
 
 impl CommonPlaneBlock {
@@ -356,31 +254,60 @@ impl CommonPlaneBlock {
         let mut pbwt = PbwtState::identity(self.universe)?;
         let mut encodings: Vec<PostingEncoding> = Vec::with_capacity(self.sites.len());
         let mut prev_key: Option<u32> = None;
+
         for (index, site) in self.sites.iter().enumerate() {
-            let member = membership(&site.carriers, self.universe);
-            let mut best = (PostingEncoding::Roaring, roaring_payload(&site.carriers));
-            if let Some((back, diff)) = best_anchor(index, &self.sites, &encodings) {
-                let candidate = difflist_payload(back, &diff)?;
-                if candidate.len() < best.1.len() {
-                    best = (PostingEncoding::LdDifflist, candidate);
+            let (runs_1w, runs_2w) = pbwt.runs_and_advance(&site.carriers, &site.hom_alt);
+            let hom_bytes = encode_subset_plane(&site.carriers, &site.hom_alt)?;
+            let phased_bytes = encode_subset_plane(&site.carriers, &site.phased)?;
+            let pass_bytes = encode_subset_plane(&site.carriers, &site.pass)?;
+
+            let mut best_enc = PostingEncoding::Roaring;
+            let mut best_payload = roaring_payload(&site.carriers);
+            let mut best_inlines_hom = false;
+            let mut best_total = best_payload.len() + hom_bytes.len();
+
+            if let Some((back, is_comp, diff)) =
+                best_anchor(index, self.universe, &self.sites, &encodings)
+            {
+                let candidate = difflist_payload(back, is_comp, &diff)?;
+                let total = candidate.len() + hom_bytes.len();
+                if total < best_total {
+                    best_enc = PostingEncoding::LdDifflist;
+                    best_payload = candidate;
+                    best_inlines_hom = false;
+                    best_total = total;
                 }
             }
-            let pbwt_bytes = pbwt_payload(&pbwt.runs(&member))?;
-            if pbwt_bytes.len() < best.1.len() {
-                best = (PostingEncoding::PbwtRle, pbwt_bytes);
+
+            let pbwt_1w = pbwt_payload(&runs_1w, false)?;
+            if pbwt_1w.len() + hom_bytes.len() < best_total {
+                best_total = pbwt_1w.len() + hom_bytes.len();
+                best_enc = PostingEncoding::PbwtRle;
+                best_payload = pbwt_1w;
+                best_inlines_hom = false;
             }
-            pbwt.advance(&member);
+
+            let pbwt_2w = pbwt_payload(&runs_2w, true)?;
+            if pbwt_2w.len() < best_total {
+                best_enc = PostingEncoding::PbwtRle;
+                best_payload = pbwt_2w;
+                best_inlines_hom = true;
+            }
+
             let gap = prev_key.map_or(site.site_key, |p| site.site_key - p);
             prev_key = Some(site.site_key);
             w.write_varint_u64(u64::from(gap));
-            w.write_u8(best.0.as_u8());
-            write_len(&mut w, best.1.len(), "posting payload length")?;
-            w.write_raw(&best.1);
-            write_bitmap(&mut w, &site.hom_alt)?;
-            write_bitmap(&mut w, &site.phased)?;
-            write_bitmap(&mut w, &site.pass)?;
-            encodings.push(best.0);
+            w.write_u8(best_enc.as_u8());
+            write_len(&mut w, best_payload.len(), "posting payload length")?;
+            w.write_raw(&best_payload);
+            if !best_inlines_hom {
+                w.write_raw(&hom_bytes);
+            }
+            w.write_raw(&phased_bytes);
+            w.write_raw(&pass_bytes);
+            encodings.push(best_enc);
         }
+
         Ok(EncodedCommonBlock {
             bytes: w.into_bytes(),
             encodings,
@@ -412,9 +339,10 @@ impl CommonPlaneBlock {
         expect_tag(&mut cur, COMMON_BLOCK_TAG)?;
         let mut block = Self::new(cur.read_u32()?)?;
         let count = read_count(&mut cur, 6, "common-plane site count")?;
-        let mut pbwt = PbwtState::identity(block.universe)?;
+        let mut pbwt: Option<(PbwtState, usize)> = None;
         let mut encodings: Vec<PostingEncoding> = Vec::with_capacity(count);
         let mut prev_key: Option<u32> = None;
+
         for _ in 0..count {
             let gap = read_varint_u32(&mut cur, "site key gap")?;
             let site_key = match prev_key {
@@ -428,19 +356,29 @@ impl CommonPlaneBlock {
             let encoding = PostingEncoding::from_u8(cur.read_u8()?)?;
             let payload_len = read_varint_usize(&mut cur, "posting payload length")?;
             let payload = cur.read_slice(payload_len)?;
-            let carriers = block.decode_carriers(encoding, payload, &pbwt, &encodings)?;
+
+            let (carriers, inline_hom) =
+                block.decode_carriers_and_hom(encoding, payload, &mut pbwt, &encodings)?;
             ensure_subject_bound(&carriers, block.universe)?;
-            pbwt.advance(&membership(&carriers, block.universe));
-            let site = CommonSitePosting {
+            let hom_alt = if let Some(hom) = inline_hom {
+                ensure_subject_bound(&hom, block.universe)?;
+                hom
+            } else {
+                read_subset_plane(&mut cur, &carriers, block.universe, "HOM_ALT")?
+            };
+            let phased = read_subset_plane(&mut cur, &carriers, block.universe, "PHASE")?;
+            let pass = read_subset_plane(&mut cur, &carriers, block.universe, "PASS")?;
+
+            block.sites.push(CommonSitePosting {
                 site_key,
                 carriers,
-                hom_alt: read_subject_bitmap(&mut cur, block.universe)?,
-                phased: read_subject_bitmap(&mut cur, block.universe)?,
-                pass: read_subject_bitmap(&mut cur, block.universe)?,
-            };
-            block.sites.push(site);
+                hom_alt,
+                phased,
+                pass,
+            });
             encodings.push(encoding);
         }
+
         if !cur.is_eof() {
             return Err(codec_err("trailing bytes after common-plane block"));
         }
@@ -448,19 +386,41 @@ impl CommonPlaneBlock {
         Ok((block, encodings))
     }
 
-    fn decode_carriers(
+    fn decode_carriers_and_hom(
         &self,
         encoding: PostingEncoding,
         payload: &[u8],
-        pbwt: &PbwtState,
+        pbwt: &mut Option<(PbwtState, usize)>,
         encodings: &[PostingEncoding],
-    ) -> Result<Bitmap, CoreError> {
+    ) -> Result<(Bitmap, Option<Bitmap>), CoreError> {
         match encoding {
-            PostingEncoding::Roaring => bitmap_from_portable(payload),
-            PostingEncoding::PbwtRle => pbwt.decode(&decode_pbwt_runs(payload, self.universe)?),
+            PostingEncoding::Roaring => Ok((bitmap_from_portable(payload)?, None)),
+            PostingEncoding::PbwtRle => {
+                if pbwt.is_none() {
+                    *pbwt = Some((PbwtState::identity(self.universe)?, 0));
+                }
+                let Some((state, applied)) = pbwt.as_mut() else {
+                    return Err(codec_err("missing PBWT state"));
+                };
+                while *applied < self.sites.len() {
+                    if let Some(prev_site) = self.sites.get(*applied) {
+                        state.advance(&prev_site.carriers, &prev_site.hom_alt);
+                    }
+                    *applied += 1;
+                }
+                let (inline_hom_alt, runs) = decode_pbwt_runs(payload, self.universe)?;
+                if inline_hom_alt {
+                    let (carriers, hom_alt) = state.decode_2w(&runs)?;
+                    Ok((carriers, Some(hom_alt)))
+                } else {
+                    Ok((state.decode_1w(&runs)?, None))
+                }
+            }
             PostingEncoding::LdDifflist => {
                 let mut cur = WireCursor::new(payload);
-                let back = read_varint_usize(&mut cur, "LD anchor distance")?;
+                let tag = read_varint_usize(&mut cur, "LD anchor distance")?;
+                let is_comp = (tag & 1) == 1;
+                let back = tag >> 1;
                 let diff = u16s_to_bitmap(&read_u16_gaps(&mut cur)?);
                 if !cur.is_eof() {
                     return Err(codec_err("trailing bytes in LD-difflist payload"));
@@ -477,7 +437,13 @@ impl CommonPlaneBlock {
                     .sites
                     .get(anchor_idx)
                     .ok_or_else(|| codec_err("LD anchor site missing"))?;
-                Ok(anchor.carriers.xor(&diff))
+                if is_comp {
+                    ensure_subject_bound(&diff, self.universe)?;
+                    let inv = Bitmap::from_range(0..self.universe).andnot(&anchor.carriers);
+                    Ok((inv.xor(&diff), None))
+                } else {
+                    Ok((anchor.carriers.xor(&diff), None))
+                }
             }
         }
     }

@@ -360,7 +360,7 @@ fn envelope_round_trip_rejects_tampering_and_truncation() {
     let subject = GlobalSubjectId(99);
     let plaintext: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
     let env = seal_envelope(&kek, subject, &plaintext).unwrap();
-    assert_eq!(&env[..8], b"crypt4gh");
+    assert_eq!(&env[..8], b"WARPENC1");
     assert_eq!(envelope_subject(&env).unwrap(), subject);
     assert_eq!(open_envelope(&kek, subject, &env).unwrap(), plaintext);
     let again = seal_envelope(&kek, subject, &plaintext).unwrap();
@@ -388,6 +388,12 @@ fn envelope_round_trip_rejects_tampering_and_truncation() {
     }
 }
 
+fn reseal_footer_crc(bytes: &mut [u8]) {
+    let body_end = bytes.len() - WARP_FOOTER_LEN;
+    let crc = crc32fast::hash(&bytes[..body_end]).to_le_bytes();
+    bytes[body_end + 20..body_end + 24].copy_from_slice(&crc);
+}
+
 #[test]
 fn encrypted_capsule_round_trip_and_gdpr_shredding() {
     let data = lossless_fixture();
@@ -399,8 +405,16 @@ fn encrypted_capsule_round_trip_and_gdpr_shredding() {
     cryptor.keyring().provision_subject(data.subject).unwrap();
     cryptor.keyring().provision_subject(data.subject).unwrap();
     let bytes = WarpCapsuleWriter::write(&data, Some(&cryptor)).unwrap();
+    // On-disk cleartext header conceals contig_count (`0`) when encrypted.
+    assert_eq!(
+        warptile_capsule::CapsuleHeader::decode(&bytes)
+            .unwrap()
+            .contig_count,
+        0
+    );
     let reader = WarpCapsuleReader::open(&bytes, Some(&cryptor)).unwrap();
     assert!(reader.header().is_encrypted());
+    assert_eq!(reader.header().contig_count, 3);
     assert_eq!(reader.read_all().unwrap(), data.canonicalized());
     assert!(matches!(
         WarpCapsuleReader::open(&bytes, None),
@@ -409,24 +423,13 @@ fn encrypted_capsule_round_trip_and_gdpr_shredding() {
     // Plaintext sample names must not leak into the encrypted capsule.
     assert!(!bytes.windows(7).any(|w| w == b"NA12878"));
 
-    // Tampering inside an encrypted group is rejected even with a re-sealed CRC chain.
-    let entry = reader.directory()[0];
+    // Tampering inside the encrypted directory is rejected by AEAD even with a re-sealed footer CRC.
     let mut tampered = bytes.clone();
-    let off = usize::try_from(entry.offset.0).unwrap() + 120;
-    tampered[off] ^= 0x80;
-    let start = usize::try_from(entry.offset.0).unwrap();
-    let len = usize::try_from(entry.stored_len.0).unwrap();
-    let group_crc = crc32fast::hash(&tampered[start..start + len]);
     let dir_off = usize::try_from(reader.footer().directory_offset.0).unwrap();
-    // Directory: 20-byte metadata locator, u32 count, then 38-byte entries (CRC at +34).
-    let crc_pos = dir_off + 20 + 4 + 34;
-    tampered[crc_pos..crc_pos + 4].copy_from_slice(&group_crc.to_le_bytes());
-    let body_end = tampered.len() - WARP_FOOTER_LEN;
-    let crc = crc32fast::hash(&tampered[..body_end]).to_le_bytes();
-    tampered[body_end + 20..body_end + 24].copy_from_slice(&crc);
-    let tampered_reader = WarpCapsuleReader::open(&tampered, Some(&cryptor)).unwrap();
+    tampered[dir_off + 40] ^= 0x80;
+    reseal_footer_crc(&mut tampered);
     assert!(matches!(
-        tampered_reader.read_contig(entry.contig),
+        WarpCapsuleReader::open(&tampered, Some(&cryptor)),
         Err(CoreError::DecryptionFailed(_))
     ));
 
@@ -455,4 +458,59 @@ fn encrypted_capsule_round_trip_and_gdpr_shredding() {
     let env = cryptor.encrypt(other, b"payload").unwrap();
     assert_eq!(cryptor.decrypt(other, &env).unwrap(), b"payload");
     assert!(format!("{cryptor:?}").contains("shredded_subjects: 1"));
+}
+
+#[test]
+fn quantized_biobank_preserves_multiallelic_other_alt_and_crlf_headers_dedup() {
+    // 1) Multi-allelic `1/2` and `1|2` records preserve `OTHER_ALT` instead of degrading to `1/0`.
+    let mut cap = empty_capsule(CapsuleMode::QuantizedBiobank);
+    let mut rec_alt1 = basic_record(
+        1,
+        5_000,
+        b"A",
+        b"C",
+        GenotypeCall::diploid(Some(1), Some(2), false),
+    );
+    rec_alt1.source_alt_index = 1;
+    let mut rec_alt2 = basic_record(
+        1,
+        5_000,
+        b"A",
+        b"G",
+        GenotypeCall::diploid(Some(1), Some(2), true),
+    );
+    rec_alt2.source_alt_index = 2;
+    cap.records = vec![rec_alt1, rec_alt2];
+
+    let bytes = WarpCapsuleWriter::write(&cap, None).unwrap();
+    let reader = WarpCapsuleReader::open(&bytes, None).unwrap();
+    let qcalls = reader.read_quantized_contig(ContigId(1)).unwrap();
+    assert_eq!(qcalls.len(), 2);
+    assert!(qcalls[0].has_other_alt());
+    assert!(qcalls[1].has_other_alt());
+    assert_eq!(
+        qcalls[0].quality.genotype(),
+        GenotypeCall::diploid(Some(1), Some(2), false)
+    );
+    assert_eq!(
+        qcalls[1].quality.genotype(),
+        GenotypeCall::diploid(Some(2), Some(1), true)
+    );
+    let recs = reader.read_contig(ContigId(1)).unwrap().records;
+    assert_eq!(recs[0].gt, GenotypeCall::diploid(Some(1), Some(2), false));
+    assert_eq!(recs[1].gt, GenotypeCall::diploid(Some(2), Some(1), true));
+
+    // 2) Windows CRLF VCF headers deduplicate identically to Unix LF headers.
+    let mut store = HeaderTemplateStore::new();
+    let (digest_lf, _) = store.ingest_vcf_header(HEADER_A).unwrap();
+    let crlf_header = HEADER_A.replace('\n', "\r\n");
+    let (digest_crlf, diff_crlf) = store.ingest_vcf_header(&crlf_header).unwrap();
+    assert_eq!(digest_lf, digest_crlf);
+    assert_eq!(store.len(), 1);
+    assert_eq!(diff_crlf.sample_name, "HG002");
+    assert_eq!(diff_crlf.header_version, "VCFv4.5");
+    assert_eq!(
+        store.reconstruct(&digest_crlf, &diff_crlf).unwrap(),
+        HEADER_A
+    );
 }

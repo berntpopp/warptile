@@ -1,14 +1,59 @@
 //! Public request/response types of the [`crate::engine::WarptileEngine`] facade.
+//!
+//! Functional consequence types ([`ConsequenceClass`], [`ConsequenceSet`],
+//! [`CONSEQUENCE_CLASS_COUNT`]) are re-exported directly from [`warptile_core`] so every crate
+//! in the workspace shares one canonical 9-class `u16` representation.
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
-    AlleleUid, BlobPackId, CallsetId, CapsuleVariantRecord, ContigId, GlobalSubjectId,
-    LocusAnSummary, LogMicroVaf, ModalitySlot, PartitionKind, PloidyException, PrecedenceOrder,
-    ReferenceBlockInterval, SnapshotSeq, SpanningDeletionInterval, SubthresholdWitness,
-    VariantClass,
+    AlleleUid, BlobPackId, COMMON_PLANE_THRESHOLD, CallsetId, CapsuleVariantRecord, ContigId,
+    GlobalSubjectId, LocusAnSummary, LogMicroVaf, ModalitySlot, PartitionKind, PloidyException,
+    PrecedenceOrder, ReferenceBlockInterval, SnapshotSeq, SpanningDeletionInterval,
+    SubthresholdWitness, VariantClass,
 };
+pub use warptile_core::{CONSEQUENCE_CLASS_COUNT, ConsequenceClass, ConsequenceSet};
+use warptile_stripe::PlaneKind;
 
 use crate::blob_pack::CapsuleLocation;
+
+/// Super-Tile-local allele plane selected by stripe carrier count (`k_stripe >= 512` vs `< 512`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AllelePlane {
+    /// `k_stripe >= 512` carriers (`WCMP` PBWT / LD-difflist / Roaring).
+    Common,
+    /// `k_stripe < 512` carriers (`WRAR` checkpointed v2 mini-blocks).
+    Rare,
+}
+
+impl AllelePlane {
+    /// Classifies a stripe-local carrier count.
+    #[must_use]
+    pub const fn classify(k_stripe: u32) -> Self {
+        if k_stripe >= COMMON_PLANE_THRESHOLD {
+            Self::Common
+        } else {
+            Self::Rare
+        }
+    }
+}
+
+impl From<PlaneKind> for AllelePlane {
+    fn from(kind: PlaneKind) -> Self {
+        match kind {
+            PlaneKind::Common => Self::Common,
+            PlaneKind::Rare => Self::Rare,
+        }
+    }
+}
+
+/// Plane assignment of one allele inside one compacted `.wtl` Super-Tile stripe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaneEntry {
+    /// Selected plane.
+    pub plane: AllelePlane,
+    /// Distinct live germline carriers in the stripe at compaction time.
+    pub k_stripe: u32,
+}
 
 /// Explicit per-subject ploidy override interval (`[start, end)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +79,7 @@ pub struct CallsetSubmission {
     pub modality: ModalitySlot,
     /// Germline vs. somatic callset partition.
     pub partition: PartitionKind,
-    /// Optional SHA-256 of the deduplicated VCF header template.
+    /// Optional 32-byte SHA-256 of the deduplicated VCF header template.
     pub header_template_sha256: Option<[u8; 32]>,
     /// Opaque immutable `.warp` capsule bytes stored in a `.blob` pack.
     pub capsule_bytes: Vec<u8>,
@@ -220,58 +265,6 @@ pub struct WitnessHit {
     pub witness: SubthresholdWitness,
 }
 
-/// Functional consequence class used by the co-partitioned annotation table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum AlleleConsequence {
-    /// Premature stop codon.
-    StopGained = 0,
-    /// Reading-frame shift.
-    Frameshift = 1,
-    /// Canonical splice donor/acceptor disruption.
-    SpliceSite = 2,
-    /// Amino-acid substitution.
-    Missense = 3,
-    /// Synonymous coding change.
-    Synonymous = 4,
-    /// In-frame insertion or deletion.
-    InframeIndel = 5,
-    /// 5'/3' untranslated region.
-    Utr = 6,
-    /// Intronic.
-    Intronic = 7,
-    /// Intergenic.
-    Intergenic = 8,
-    /// Regulatory region.
-    Regulatory = 9,
-}
-
-impl AlleleConsequence {
-    /// Single-bit mask of this consequence.
-    #[must_use]
-    pub const fn bit(self) -> u32 {
-        1_u32 << (self as u8)
-    }
-}
-
-/// Bitset of [`AlleleConsequence`] values.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ConsequenceSet(pub u32);
-
-impl ConsequenceSet {
-    /// Builds a set from consequences.
-    #[must_use]
-    pub fn of(items: &[AlleleConsequence]) -> Self {
-        Self(items.iter().fold(0, |acc, c| acc | c.bit()))
-    }
-
-    /// Returns `true` if `consequence` is in the set.
-    #[must_use]
-    pub const fn contains(self, consequence: AlleleConsequence) -> bool {
-        self.0 & consequence.bit() != 0
-    }
-}
-
 /// Lifecycle state of a registered callset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallsetStatus {
@@ -309,7 +302,7 @@ pub struct EngineSummary {
     pub wal_segments: u64,
     /// Stripes with an MVCC vector.
     pub stripes: u64,
-    /// Super-Tiles with compacted stripe state.
+    /// Super-Tiles with compacted `.wtl` stripe state.
     pub super_tiles: u64,
     /// Tombstoned subject slots across stripes.
     pub tombstoned_subjects: u64,

@@ -1,16 +1,17 @@
-//! 5%-tombstone-threshold single-stripe compactor.
+//! 5%-tombstone-threshold and L0-backpressure single-stripe `.wtl` compactor.
 //!
-//! [`StripeCompactor`] rewrites exactly one [`SubjectStripeId`] across all windows it touches:
+//! [`StripeCompactor`] rewrites **only** the target [`SubjectStripeId`] into binary `.wtl`
+//! [`warptile_stripe::SuperTile`] objects across its touched `64 kb` windows:
 //!
-//! 1. folds the stripe's compacted [`WindowStripeState`]s with its drained `MemWAL` entries,
-//! 2. drops non-positive counts, facts of tombstoned subjects, and germline facts whose
-//!    `(subject, modality)` active bit is clear (identical visibility to the query path),
-//! 3. re-classifies every germline allele as Common (`k_stripe >= 512`) or Rare (`< 512`),
-//!    reporting promotions and demotions against the previous generation,
-//! 4. purges tombstoned slots from the stripe MVCC vector and clears its tombstone bitmap,
-//! 5. stamps `generation + 1`.
+//! 1. folds existing cold `.wtl` facts of the stripe with its `MemWAL` shard deltas,
+//! 2. purges non-positive counts, tombstoned subjects, and inactive germline modality slots,
+//! 3. encodes real `.wtl` Super-Tiles (`WBSI` callability, `WCMP`/`WRAR` Common/Rare planes,
+//!    `WSDP` spanning deletions, `WWIT` witnesses, `BoundaryIndex`, `WSOM` somatic planes),
+//! 4. classifies Common (`k_stripe >= 512`) vs. Rare (`< 512`) alleles and reports promotions and
+//!    demotions against the previous generation,
+//! 5. purges tombstoned slots from the [`StripeMvccVector`] and increments `generation + 1`.
 //!
-//! Sibling stripes are never read or written.
+//! Sibling stripes are never read or rewritten.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,16 +21,15 @@ use warptile_core::{
 };
 
 use crate::deletion_vectors::StripeMvccVector;
-use crate::facts::Fact;
+use crate::facts::{Fact, fold_counts, is_fact_live};
 use crate::memwal::{CATALOG_WINDOW, WalEntry};
-use crate::stripe_state::{
-    AllelePlane, PlaneEntry, WindowStripeState, classify_planes, fold_counts, is_fact_live,
-};
+use crate::model::{AllelePlane, PlaneEntry};
+use crate::tile_codec::{EncodedStripeTile, build_wtl_supertile};
 
 /// Compaction request options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactionOptions {
-    /// Compact even when the tombstone ratio is below 5%.
+    /// Compact even when the tombstone ratio is below 5% (used for explicit force and L0 backpressure).
     pub force: bool,
 }
 
@@ -41,7 +41,7 @@ pub enum CompactionDecision {
         /// Observed tombstone ratio.
         tombstone_ratio: f64,
     },
-    /// Stripe will be rewritten.
+    /// Stripe will be rewritten into new `.wtl` Super-Tiles.
     Compact {
         /// Observed tombstone ratio.
         tombstone_ratio: f64,
@@ -50,7 +50,7 @@ pub enum CompactionDecision {
     },
 }
 
-/// Input of one single-stripe compaction.
+/// Input of one single-stripe `.wtl` compaction.
 #[derive(Debug, Clone)]
 pub struct StripeCompactionInput {
     /// Target stripe.
@@ -59,15 +59,17 @@ pub struct StripeCompactionInput {
     pub current_generation: u64,
     /// Stripe MVCC vector before compaction.
     pub vector: StripeMvccVector,
-    /// Existing compacted states of the stripe, by window.
-    pub states: BTreeMap<WindowId, WindowStripeState>,
-    /// Drained `MemWAL` entries of the stripe (LSN order).
+    /// Existing cold-tier facts extracted from the stripe's `.wtl` tiles, keyed by window.
+    pub base_facts: BTreeMap<WindowId, BTreeMap<Fact, i64>>,
+    /// Previous Common/Rare plane assignments per window (for promotion/demotion reporting).
+    pub previous_planes: BTreeMap<WindowId, BTreeMap<AlleleUid, PlaneEntry>>,
+    /// `MemWAL` entries of the stripe up to `folded_lsn` (LSN order).
     pub wal_entries: Vec<WalEntry>,
     /// Highest LSN covered by `wal_entries`.
     pub folded_lsn: u64,
 }
 
-/// One allele plane transition.
+/// One allele plane transition across compaction generations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaneChange {
     /// Window.
@@ -80,7 +82,7 @@ pub struct PlaneChange {
     pub after: PlaneEntry,
 }
 
-/// Result of a single-stripe compaction.
+/// Result of a single-stripe `.wtl` compaction.
 #[derive(Debug, Clone)]
 pub struct StripeCompactionResult {
     /// Compacted stripe.
@@ -93,15 +95,15 @@ pub struct StripeCompactionResult {
     pub forced: bool,
     /// Purged MVCC vector.
     pub vector: StripeMvccVector,
-    /// Rewritten non-empty window states.
-    pub states: BTreeMap<WindowId, WindowStripeState>,
-    /// Windows whose state became empty.
+    /// Newly encoded binary `.wtl` Super-Tile payloads by window.
+    pub tiles: BTreeMap<WindowId, EncodedStripeTile>,
+    /// Windows whose state became empty after purging.
     pub removed_windows: Vec<WindowId>,
     /// Subjects purged from the stripe.
     pub purged_subjects: Vec<GlobalSubjectId>,
-    /// Rare -> Common transitions.
+    /// Rare -> Common transitions (`k_stripe` crossed `>= 512`).
     pub promoted: Vec<PlaneChange>,
-    /// Common -> Rare transitions.
+    /// Common -> Rare transitions (`k_stripe` dropped `< 512`).
     pub demoted: Vec<PlaneChange>,
     /// Folded fact entries before filtering.
     pub facts_before: u64,
@@ -109,7 +111,7 @@ pub struct StripeCompactionResult {
     pub facts_after: u64,
 }
 
-/// Single-stripe compactor with the 5% tombstone threshold.
+/// Single-stripe `.wtl` compactor with the 5% tombstone threshold.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StripeCompactor;
 
@@ -143,10 +145,10 @@ impl StripeCompactor {
         }
     }
 
-    /// Compacts one stripe; returns `None` when the stripe is skipped.
+    /// Compacts one stripe into binary `.wtl` Super-Tiles; returns `None` when skipped.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] if `input` mixes stripes, or [`CoreError::IntegerOverflow`].
+    /// Returns [`CoreError::Codec`] if `input` mixes stripes, or `.wtl` encoding errors.
     pub fn compact(
         &self,
         input: &StripeCompactionInput,
@@ -167,7 +169,7 @@ impl StripeCompactor {
                 .ok_or(CoreError::IntegerOverflow {
                     context: "compaction generation",
                 })?;
-        let mut windows: BTreeSet<WindowId> = input.states.keys().copied().collect();
+        let mut windows: BTreeSet<WindowId> = input.base_facts.keys().copied().collect();
         windows.extend(
             input
                 .wal_entries
@@ -181,7 +183,7 @@ impl StripeCompactor {
             tombstone_ratio_before: tombstone_ratio,
             forced,
             vector: input.vector.clone(),
-            states: BTreeMap::new(),
+            tiles: BTreeMap::new(),
             removed_windows: Vec::new(),
             purged_subjects: Vec::new(),
             promoted: Vec::new(),
@@ -205,12 +207,16 @@ impl StripeCompactor {
 }
 
 fn validate_input(input: &StripeCompactionInput) -> Result<(), CoreError> {
-    let foreign_state = input.states.values().any(|s| s.stripe != input.stripe);
+    let foreign_fact = input
+        .base_facts
+        .values()
+        .flat_map(BTreeMap::keys)
+        .any(|f| f.subject().stripe_id().ok() != Some(input.stripe));
     let foreign_wal = input
         .wal_entries
         .iter()
         .any(|e| e.shard.stripe != input.stripe);
-    if foreign_state || foreign_wal || input.vector.stripe != input.stripe {
+    if foreign_fact || foreign_wal || input.vector.stripe != input.stripe {
         return Err(CoreError::Codec(format!(
             "compaction input for stripe {} references another stripe",
             input.stripe.0
@@ -225,9 +231,9 @@ fn compact_window(
     generation: u64,
     result: &mut StripeCompactionResult,
 ) -> Result<(), CoreError> {
-    let previous = input.states.get(&window);
+    let previous_facts = input.base_facts.get(&window);
     let counts = fold_counts(
-        previous.map(|s| &s.facts),
+        previous_facts,
         window,
         input
             .wal_entries
@@ -238,34 +244,27 @@ fn compact_window(
         context: "compaction fact count",
     })?;
     result.facts_before = result.facts_before.saturating_add(before);
-    let live: BTreeMap<Fact, i64> = counts
+
+    let live: Vec<Fact> = counts
         .into_iter()
         .filter(|(fact, count)| *count > 0 && is_fact_live(fact, Some(&input.vector)))
-        .map(|(fact, _)| (fact, 1))
+        .map(|(fact, _)| fact)
         .collect();
-    let planes = classify_planes(&live);
-    if let Some(prev) = previous {
-        record_plane_changes(window, &prev.planes, &planes, result);
-    }
+
     if live.is_empty() {
         result.removed_windows.push(window);
         return Ok(());
+    }
+
+    let encoded = build_wtl_supertile(window, input.stripe, generation, &live)?;
+    if let Some(prev_planes) = input.previous_planes.get(&window) {
+        record_plane_changes(window, prev_planes, &encoded.planes, result);
     }
     let after = u64::try_from(live.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "compaction fact count",
     })?;
     result.facts_after = result.facts_after.saturating_add(after);
-    result.states.insert(
-        window,
-        WindowStripeState {
-            window,
-            stripe: input.stripe,
-            generation,
-            folded_lsn: input.folded_lsn,
-            facts: live,
-            planes,
-        },
-    );
+    result.tiles.insert(window, encoded);
     Ok(())
 }
 
@@ -297,10 +296,12 @@ fn record_plane_changes(
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use warptile_core::{AllelePayload, ContigId, CoordSystemDigest, LocusAnchor, ModalitySlot};
+    use warptile_stripe::SuperTileView;
 
     use super::*;
     use crate::facts::{CallFact, SlotKind};
     use crate::memwal::WalShardKey;
+    use crate::tile_codec::classify_live_planes;
 
     fn test_allele(pos: u32) -> AlleleUid {
         let coord = CoordSystemDigest::from_descriptor("test");
@@ -337,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn rare_to_common_promotion_and_foreign_stripe_rejection() {
+    fn rare_to_common_promotion_into_valid_wtl_and_foreign_stripe_rejection() {
         let stripe = SubjectStripeId(3);
         let win = WindowId {
             contig: ContigId(1),
@@ -346,19 +347,15 @@ mod tests {
         let allele = test_allele(500);
         let mut vec = StripeMvccVector::new(stripe);
         let mut prev_facts = BTreeMap::new();
+        let mut prev_vec = Vec::new();
         for i in 0_u16..510 {
             vec.activate(LocalSubjectId(i), ModalitySlot::HiFiWgs);
-            prev_facts.insert(call_fact(3, i, allele), 1);
+            let f = call_fact(3, i, allele);
+            prev_facts.insert(f, 1);
+            prev_vec.push(f);
         }
-        let prev_state = WindowStripeState {
-            window: win,
-            stripe,
-            generation: 1,
-            folded_lsn: 510,
-            planes: classify_planes(&prev_facts),
-            facts: prev_facts,
-        };
-        assert_eq!(prev_state.planes[&allele].plane, AllelePlane::Rare);
+        let prev_planes = classify_live_planes(&prev_vec);
+        assert_eq!(prev_planes[&allele].plane, AllelePlane::Rare);
 
         let mut wal_entries = Vec::new();
         for i in 510_u16..515 {
@@ -377,7 +374,8 @@ mod tests {
             stripe,
             current_generation: 1,
             vector: vec,
-            states: BTreeMap::from([(win, prev_state)]),
+            base_facts: BTreeMap::from([(win, prev_facts)]),
+            previous_planes: BTreeMap::from([(win, prev_planes)]),
             wal_entries,
             folded_lsn: 515,
         };
@@ -390,7 +388,10 @@ mod tests {
         assert_eq!(res.promoted[0].after.plane, AllelePlane::Common);
         assert_eq!(res.promoted[0].after.k_stripe, 515);
 
-        // Mismatched vector stripe must be rejected.
+        let encoded = &res.tiles[&win];
+        let view = SuperTileView::open(encoded.wtl_bytes.as_slice()).unwrap();
+        assert_eq!(view.allele_count(), 1);
+
         let mut bad = input;
         bad.vector = StripeMvccVector::new(SubjectStripeId(9));
         assert!(matches!(

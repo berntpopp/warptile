@@ -125,16 +125,36 @@ impl LocalAlleleProjection {
         hi * (hi + 1) / 2 + lo
     }
 
-    /// Derives a lossless [`LocalAlleleProjection`] from global `GT`, `AD`, and diploid `PL`.
+    /// Derives a lossless diploid [`LocalAlleleProjection`] from global `GT`, `AD`, and diploid
+    /// `PL`. For haploid `PL` vectors of length `N`, call [`Self::derive_from_global_with_ploidy`].
     ///
     /// # Errors
-    /// Returns [`CoreError::InvalidVcf45LocalAllele`] if `AD` is empty when `PL` is non-empty or if
-    /// index arithmetic overflows.
+    /// Returns [`CoreError::InvalidVcf45LocalAllele`] if index arithmetic overflows.
     pub fn derive_from_global(
         gt: &GenotypeCall,
         ad: &[u32],
         pl: &[u16],
     ) -> Result<Self, CoreError> {
+        Self::derive_from_global_with_ploidy(gt, ad, pl, 2)
+    }
+
+    /// Derives a lossless [`LocalAlleleProjection`] from global `GT`, `AD`, and `PL` for explicit
+    /// `ploidy` (`1` = haploid linear `PL` of length `N`; `2` = diploid `N*(N+1)/2` `PL`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidVcf45LocalAllele`] if `ploidy` is unsupported or index
+    /// arithmetic overflows.
+    pub fn derive_from_global_with_ploidy(
+        gt: &GenotypeCall,
+        ad: &[u32],
+        pl: &[u16],
+        ploidy: u8,
+    ) -> Result<Self, CoreError> {
+        if ploidy != 1 && ploidy != 2 {
+            return Err(CoreError::InvalidVcf45LocalAllele(format!(
+                "unsupported ploidy {ploidy} for LocalAlleleProjection"
+            )));
+        }
         let mut laa: Vec<u16> = Vec::new();
         for &opt_allele in &gt.alleles {
             if let Some(a) = opt_allele
@@ -171,37 +191,59 @@ impl LocalAlleleProjection {
         let mut lpl: Vec<u16> = Vec::new();
         let mut residual_pl: Vec<(u16, u16)> = Vec::new();
         if !pl.is_empty() {
-            let local_n = local_globals.len();
-            let local_len = local_n
-                .checked_mul(local_n.saturating_add(1))
-                .map(|x| x / 2)
-                .ok_or_else(|| {
-                    CoreError::InvalidVcf45LocalAllele("LPL length overflow".to_owned())
-                })?;
-            lpl.resize(local_len, 0);
-            for (b_local, &b_global) in local_globals.iter().enumerate() {
-                for (a_local, &a_global) in local_globals.iter().enumerate().take(b_local + 1) {
-                    let g_idx = Self::diploid_pl_index(a_global, b_global);
-                    let l_idx = Self::diploid_pl_index(a_local, b_local);
-                    if let (Some(dst), Some(&val)) = (lpl.get_mut(l_idx), pl.get(g_idx)) {
+            if ploidy == 1 {
+                lpl.resize(local_globals.len(), 0);
+                for (a_local, &a_global) in local_globals.iter().enumerate() {
+                    if let (Some(dst), Some(&val)) = (lpl.get_mut(a_local), pl.get(a_global)) {
                         *dst = val;
                     }
                 }
-            }
-            for (g_idx, &val) in pl.iter().enumerate() {
-                if val == 0 {
-                    continue;
+                for (g_idx, &val) in pl.iter().enumerate() {
+                    if val == 0 {
+                        continue;
+                    }
+                    if local_globals.binary_search(&g_idx).is_err() {
+                        let g_u16 = u16::try_from(g_idx).map_err(|_| {
+                            CoreError::InvalidVcf45LocalAllele(
+                                "residual PL global index exceeded u16::MAX".to_owned(),
+                            )
+                        })?;
+                        residual_pl.push((g_u16, val));
+                    }
                 }
-                let (a_g, b_g) = decode_diploid_pl_pair(g_idx);
-                let in_local = local_globals.binary_search(&a_g).is_ok()
-                    && local_globals.binary_search(&b_g).is_ok();
-                if !in_local {
-                    let g_u16 = u16::try_from(g_idx).map_err(|_| {
-                        CoreError::InvalidVcf45LocalAllele(
-                            "residual PL global index exceeded u16::MAX".to_owned(),
-                        )
+            } else {
+                let local_n = local_globals.len();
+                let local_len = local_n
+                    .checked_mul(local_n.saturating_add(1))
+                    .map(|x| x / 2)
+                    .ok_or_else(|| {
+                        CoreError::InvalidVcf45LocalAllele("LPL length overflow".to_owned())
                     })?;
-                    residual_pl.push((g_u16, val));
+                lpl.resize(local_len, 0);
+                for (b_local, &b_global) in local_globals.iter().enumerate() {
+                    for (a_local, &a_global) in local_globals.iter().enumerate().take(b_local + 1) {
+                        let g_idx = Self::diploid_pl_index(a_global, b_global);
+                        let l_idx = Self::diploid_pl_index(a_local, b_local);
+                        if let (Some(dst), Some(&val)) = (lpl.get_mut(l_idx), pl.get(g_idx)) {
+                            *dst = val;
+                        }
+                    }
+                }
+                for (g_idx, &val) in pl.iter().enumerate() {
+                    if val == 0 {
+                        continue;
+                    }
+                    let (a_g, b_g) = decode_diploid_pl_pair(g_idx);
+                    let in_local = local_globals.binary_search(&a_g).is_ok()
+                        && local_globals.binary_search(&b_g).is_ok();
+                    if !in_local {
+                        let g_u16 = u16::try_from(g_idx).map_err(|_| {
+                            CoreError::InvalidVcf45LocalAllele(
+                                "residual PL global index exceeded u16::MAX".to_owned(),
+                            )
+                        })?;
+                        residual_pl.push((g_u16, val));
+                    }
                 }
             }
         }
@@ -219,6 +261,25 @@ impl LocalAlleleProjection {
     /// # Errors
     /// Returns [`CoreError::InvalidVcf45LocalAllele`] if any local allele exceeds `total_alts`.
     pub fn reconstruct_global(&self, total_alts: u16) -> Result<(Vec<u32>, Vec<u16>), CoreError> {
+        self.reconstruct_global_with_ploidy(total_alts, 2)
+    }
+
+    /// Reconstructs exact global `AD` and `PL` arrays for `total_alts` alternate alleles and
+    /// explicit `ploidy` (`1` = haploid linear `PL`, `2` = diploid `N*(N+1)/2` `PL`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidVcf45LocalAllele`] if any local allele exceeds `total_alts` or
+    /// `ploidy` is unsupported.
+    pub fn reconstruct_global_with_ploidy(
+        &self,
+        total_alts: u16,
+        ploidy: u8,
+    ) -> Result<(Vec<u32>, Vec<u16>), CoreError> {
+        if ploidy != 1 && ploidy != 2 {
+            return Err(CoreError::InvalidVcf45LocalAllele(format!(
+                "unsupported ploidy {ploidy} for LocalAlleleProjection"
+            )));
+        }
         let total_alleles = usize::from(total_alts).saturating_add(1);
         for &a in &self.laa {
             if a == 0 || a > total_alts {
@@ -248,6 +309,25 @@ impl LocalAlleleProjection {
 
         let mut pl = if self.lpl.is_empty() && self.residual_pl.is_empty() {
             Vec::new()
+        } else if ploidy == 1 {
+            let mut full = vec![0_u16; total_alleles];
+            let mut local_globals: Vec<usize> =
+                Vec::with_capacity(self.laa.len().saturating_add(1));
+            local_globals.push(0);
+            for &g in &self.laa {
+                local_globals.push(usize::from(g));
+            }
+            for (a_local, &a_global) in local_globals.iter().enumerate() {
+                if let (Some(dst), Some(&val)) = (full.get_mut(a_global), self.lpl.get(a_local)) {
+                    *dst = val;
+                }
+            }
+            for &(g_idx, val) in &self.residual_pl {
+                if let Some(dst) = full.get_mut(usize::from(g_idx)) {
+                    *dst = val;
+                }
+            }
+            full
         } else {
             let full_len = total_alleles
                 .checked_mul(total_alleles.saturating_add(1))
@@ -279,7 +359,6 @@ impl LocalAlleleProjection {
             full
         };
 
-        // Ensure deterministic empty/zeroed outputs when global arrays were absent.
         if self.lad.is_empty() {
             ad.clear();
         }

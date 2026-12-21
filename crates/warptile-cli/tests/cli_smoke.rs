@@ -12,7 +12,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-fn run_warptile(args: &[&str]) -> Value {
+pub(crate) fn run_warptile(args: &[&str]) -> Value {
     let bin = env!("CARGO_BIN_EXE_warptile");
     let output = Command::new(bin)
         .args(args)
@@ -373,3 +373,6 @@ fn cli_delete_without_target_fails_visibly() {
         .expect("spawn warptile");
     assert!(!fail.status.success());
 }
+
+#[path = "cli_smoke/hardening.rs"]
+mod hardening;

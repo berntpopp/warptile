@@ -1,24 +1,32 @@
-//! `.wtl` v1 Super-Tile builder, reader, binary codec, and locus `AN` query bridge.
+//! `.wtl` v1 Super-Tile reader, `SoA` allele index, section-offset directory, and locus `AN`
+//! query bridge.
 //!
-//! Layout: 64-byte header (CRC32 over bytes `0..28`) | boundary surrogate directory |
-//! allele directory | length-prefixed sparse `(stripe, modality)` germline sections |
-//! optional disjoint somatic partition | body CRC32 (over everything after the header).
+//! Layout: 64-byte header (CRC32 over bytes `0..28`) | 32-byte `WTOC` section-offset table of
+//! contents | boundary surrogate directory | `SoA` allele directory (with hoisted uniform
+//! `coord_system`) | fixed-stride `(stripe, modality)` section-offset directory + section
+//! payloads | optional disjoint somatic partition | body CRC32 (over bytes `64..len-4`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use serde::{Deserialize, Serialize};
 use warptile_core::wire::{MAGIC_WTL_V1, WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
-    AlleleUid, AssayScope, CallabilityBand, ContigId, CoreError, ModalitySlot, SubjectStripeId,
-    SuperTileId, WindowId,
+    AlleleUid, CallabilityBand, ContigId, CoordSystemDigest, CoreError, ModalitySlot,
+    SubjectStripeId, SuperTileId,
 };
 
 use crate::bitset::StripeBitset;
 use crate::boundary::BoundaryIndex;
-use crate::cascade::{CascadeConfig, CascadeResult, ModalityCallabilityInputs, evaluate_with};
+use crate::cascade::{
+    CascadeConfig, CascadeCounts, CascadeResult, ModalityCallabilityInputs, validate_precedence,
+};
+use crate::cascade_full::evaluate_borrowed_full;
+use crate::cascade_kernel::{BorrowedModalityInputs, evaluate_borrowed_counts};
 use crate::planes::PlaneKind;
-use crate::section::ModalitySection;
-use crate::somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
-use crate::wirefmt::{expect_eof, read_count, read_uid, to_usize, write_count, write_uid};
+use crate::section::{ModalitySection, SparseSectionScratch};
+use crate::somatic::SomaticPlane;
+pub use crate::supertile_builder::SuperTileBuilder;
+use crate::wirefmt::to_usize;
 
 /// Fixed header length in bytes.
 pub const WTL_HEADER_LEN: usize = 64;
@@ -27,8 +35,15 @@ pub const FLAG_SOMATIC: u16 = 1 << 0;
 /// Header flag: `chrM` heteroplasmy planes present.
 pub const FLAG_HETEROPLASMY: u16 = 1 << 1;
 
+pub(crate) const TOC_TAG: [u8; 4] = *b"WTOC";
+pub(crate) const TOC_WIRE_LEN: usize = 32;
+pub(crate) const SECTION_DIR_ENTRY_LEN: usize = 16;
+pub(crate) const TOC_UNIFORM_COORD: u16 = 1 << 0;
+pub(crate) const TOC_POS_SORTED: u16 = 1 << 1;
+pub(crate) const TOC_VRS_SORTED: u16 = 1 << 2;
+
 /// Parsed 64-byte Super-Tile header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuperTileHeader {
     /// Contig.
     pub contig: ContigId,
@@ -102,6 +117,19 @@ impl SuperTileHeader {
     }
 }
 
+/// Byte-offset directory entry for one sparse `(stripe, modality)` germline section inside `.wtl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionDirEntry {
+    /// Subject stripe.
+    pub stripe: SubjectStripeId,
+    /// Modality slot.
+    pub modality: ModalitySlot,
+    /// Byte offset from the start of the `.wtl` file (`bytes[0]`).
+    pub file_offset: u32,
+    /// Byte length of the serialized [`ModalitySection`].
+    pub byte_len: u32,
+}
+
 /// Allele directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileAllele {
@@ -111,8 +139,59 @@ pub struct TileAllele {
     pub pos_0based: u32,
 }
 
+/// Structure-of-Arrays (`SoA`) locus index over a Super-Tile's alleles for cache-line binary
+/// search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlleleSoaIndex {
+    /// Hoisted coordinate-system digest when uniform across all alleles in the window.
+    pub shared_coord: Option<CoordSystemDigest>,
+    /// Sorted `pos_0based` keys (`4 B` per allele).
+    pub pos_key: Vec<u32>,
+    /// `24-byte` VRS digests aligned with `pos_key`.
+    pub vrs_digest: Vec<[u8; 24]>,
+    /// Directory index (`0..allele_count`) aligned with `pos_key` and `vrs_digest`.
+    pub allele_idx: Vec<u32>,
+}
+
+impl AlleleSoaIndex {
+    pub(crate) fn build(alleles: &[TileAllele]) -> Self {
+        if alleles.is_empty() {
+            return Self::default();
+        }
+        let first_coord = alleles.first().map(|a| a.uid.coord_system);
+        let shared_coord = first_coord.filter(|c| alleles.iter().all(|a| a.uid.coord_system == *c));
+        let mut order: Vec<u32> = (0..alleles.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .collect();
+        order.sort_by(|&a, &b| {
+            let lhs = alleles.get(usize::try_from(a).unwrap_or(0));
+            let rhs = alleles.get(usize::try_from(b).unwrap_or(0));
+            match (lhs, rhs) {
+                (Some(l), Some(r)) => {
+                    (l.pos_0based, l.uid.vrs_digest, a).cmp(&(r.pos_0based, r.uid.vrs_digest, b))
+                }
+                _ => a.cmp(&b),
+            }
+        });
+        let mut pos_key = Vec::with_capacity(order.len());
+        let mut vrs_digest = Vec::with_capacity(order.len());
+        for &idx in &order {
+            if let Some(entry) = alleles.get(usize::try_from(idx).unwrap_or(0)) {
+                pos_key.push(entry.pos_0based);
+                vrs_digest.push(entry.uid.vrs_digest);
+            }
+        }
+        Self {
+            shared_coord,
+            pos_key,
+            vrs_digest,
+            allele_idx: order,
+        }
+    }
+}
+
 /// Count of Common vs Rare site planes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaneCensus {
     /// Germline sections.
     pub sections: u64,
@@ -122,7 +201,8 @@ pub struct PlaneCensus {
     pub rare_sites: u64,
 }
 
-/// Locus query parameters for [`SuperTile::query_locus_an`].
+/// Locus query parameters for [`SuperTile::query_locus_an`] and
+/// [`crate::supertile_view::SuperTileView::query_locus_an`].
 #[derive(Debug, Clone, Copy)]
 pub struct LocusQuery<'a> {
     /// Stripe to aggregate.
@@ -136,31 +216,28 @@ pub struct LocusQuery<'a> {
 }
 
 /// One decoded or built `.wtl` Super-Tile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SuperTile {
-    id: SuperTileId,
-    boundary: BoundaryIndex,
-    alleles: Vec<TileAllele>,
-    sections: BTreeMap<(SubjectStripeId, ModalitySlot), ModalitySection>,
-    somatic: Vec<SomaticPlane>,
+    pub(crate) id: SuperTileId,
+    pub(crate) boundary: BoundaryIndex,
+    pub(crate) alleles: Vec<TileAllele>,
+    pub(crate) uid_to_idx: HashMap<AlleleUid, u32>,
+    pub(crate) soa: AlleleSoaIndex,
+    pub(crate) sections: BTreeMap<(SubjectStripeId, ModalitySlot), ModalitySection>,
+    pub(crate) somatic: Vec<SomaticPlane>,
 }
 
-/// Clips an `AssayScope` to `window` as `[start, end)` pairs.
-fn clip_scope(scope: &AssayScope, window: WindowId) -> Vec<(u32, u32)> {
-    let ws = window.start_pos_0based();
-    let we = window.end_pos_0based();
-    let clamp = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-    match scope {
-        AssayScope::Empty => Vec::new(),
-        AssayScope::FullGenome => vec![(clamp(ws), clamp(we))],
-        AssayScope::Intervals(list) => list
-            .iter()
-            .filter(|(c, s, e)| *c == window.contig && u64::from(*s) < we && u64::from(*e) > ws)
-            .map(|&(_, s, e)| (clamp(u64::from(s).max(ws)), clamp(u64::from(e).min(we))))
-            .filter(|(s, e)| s < e)
-            .collect(),
+impl PartialEq for SuperTile {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.boundary == other.boundary
+            && self.alleles == other.alleles
+            && self.sections == other.sections
+            && self.somatic == other.somatic
     }
 }
+
+impl Eq for SuperTile {}
 
 impl SuperTile {
     /// Super-Tile identifier.
@@ -181,11 +258,45 @@ impl SuperTile {
         &self.alleles
     }
 
-    /// Directory index of `uid`.
+    /// Structure-of-Arrays (`SoA`) locus index (`pos_key`, `vrs_digest`, hoisted `shared_coord`).
+    #[must_use]
+    pub const fn allele_soa(&self) -> &AlleleSoaIndex {
+        &self.soa
+    }
+
+    /// $O(1)$ directory index lookup of `uid`.
     #[must_use]
     pub fn allele_index(&self, uid: &AlleleUid) -> Option<u32> {
-        let pos = self.alleles.iter().position(|a| a.uid == *uid)?;
-        u32::try_from(pos).ok()
+        self.uid_to_idx.get(uid).copied()
+    }
+
+    /// $O(\log A)$ `SoA` binary-search lookup of all `(allele_idx, TileAllele)` entries anchored
+    /// at `pos_0based`.
+    #[must_use]
+    pub fn alleles_at_pos(&self, pos_0based: u32) -> Vec<(u32, TileAllele)> {
+        let lo = self.soa.pos_key.partition_point(|&p| p < pos_0based);
+        let hi = self.soa.pos_key.partition_point(|&p| p <= pos_0based);
+        self.soa
+            .allele_idx
+            .get(lo..hi)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&idx| {
+                let entry = *self.alleles.get(usize::try_from(idx).ok()?)?;
+                Some((idx, entry))
+            })
+            .collect()
+    }
+
+    /// $O(\log A)$ `SoA` lookup by `(pos_0based, vrs_digest)`.
+    #[must_use]
+    pub fn lookup_by_pos_and_digest(&self, pos_0based: u32, vrs_digest: &[u8; 24]) -> Option<u32> {
+        let lo = self.soa.pos_key.partition_point(|&p| p < pos_0based);
+        let hi = self.soa.pos_key.partition_point(|&p| p <= pos_0based);
+        let digests = self.soa.vrs_digest.get(lo..hi)?;
+        let idxs = self.soa.allele_idx.get(lo..hi)?;
+        let rel = digests.binary_search(vrs_digest).ok()?;
+        idxs.get(rel).copied()
     }
 
     /// Germline section for `(stripe, modality)`.
@@ -276,106 +387,129 @@ impl SuperTile {
         })
     }
 
-    /// Serializes the full `.wtl` v1 wire form.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] on oversized content.
-    pub fn encode_wire(&self) -> Result<Vec<u8>, CoreError> {
-        let header = self.header()?;
-        let with_het = header.flags & FLAG_HETEROPLASMY != 0;
-        let mut body = WireWriter::new();
-        self.boundary.encode_into(&mut body)?;
-        for allele in &self.alleles {
-            write_uid(&mut body, allele.uid);
-            body.write_u32(allele.pos_0based);
+    fn prepare_query_sections<'a>(
+        &self,
+        query: &LocusQuery<'_>,
+        config: &CascadeConfig,
+        scratch: &'a mut [SparseSectionScratch; 8],
+    ) -> Result<
+        (
+            u32,
+            Box<StripeBitset>,
+            [BorrowedModalityInputs<'a>; 8],
+            usize,
+        ),
+        CoreError,
+    > {
+        if query.stripe.stripe_group() != self.id.stripe_group {
+            return Err(CoreError::Codec(format!(
+                "stripe {} outside Super-Tile group",
+                query.stripe.0
+            )));
         }
-        write_count(&mut body, self.sections.len(), "section count")?;
-        for section in self.sections.values() {
-            let mut sw = WireWriter::new();
-            section.encode_into(&mut sw, with_het)?;
-            body.write_bytes_u32(sw.as_slice())?;
+        validate_precedence(config)?;
+        let idx = self
+            .allele_index(&query.allele_uid)
+            .ok_or_else(|| CoreError::NotFound("allele not indexed in Super-Tile".to_owned()))?;
+        let pos = self
+            .alleles
+            .get(to_usize(idx, "allele index")?)
+            .map(|a| a.pos_0based)
+            .ok_or_else(|| CoreError::NotFound("allele directory entry".to_owned()))?;
+        let mut cohort = Box::new(config.cohort_mask.clone());
+        if let Some(active) = query.active_mask {
+            cohort.and_inplace(active);
         }
-        if !self.somatic.is_empty() {
-            body.write_raw(&MAGIC_SOMATIC_V1);
-            write_count(&mut body, self.somatic.len(), "somatic plane count")?;
-            for plane in &self.somatic {
-                plane.encode_into(&mut body)?;
+        let mut count = 0_usize;
+        for section in self.sections_for(query.stripe) {
+            if let Some(slot) = scratch.get_mut(count) {
+                section.populate_sparse_at(idx, pos, query.min_band, slot)?;
+                count += 1;
             }
         }
-        let crc = body.crc32();
-        let mut out = header.encode();
-        out.extend_from_slice(body.as_slice());
-        out.extend_from_slice(&crc.to_le_bytes());
-        Ok(out)
+        let mut borrowed = [BorrowedModalityInputs::empty(ModalitySlot::HiFiWgs); 8];
+        let mut b_len = 0_usize;
+        for item in scratch.iter().take(count) {
+            if let (Some(b), Some(dst)) = (item.as_borrowed(), borrowed.get_mut(b_len)) {
+                *dst = b;
+                b_len += 1;
+            }
+        }
+        Ok((pos, cohort, borrowed, b_len))
     }
 
-    /// Parses and fully verifies a `.wtl` v1 Super-Tile.
+    /// Evaluates zero-allocation register-fused [`CascadeCounts`] at `query`.
     ///
     /// # Errors
-    /// Returns wire, magic, checksum, or structural validation errors.
-    pub fn decode_wire(bytes: &[u8]) -> Result<Self, CoreError> {
-        let header = SuperTileHeader::decode(bytes)?;
-        let rest = bytes.get(WTL_HEADER_LEN..).unwrap_or_default();
-        let body = crate::wirefmt::split_verified(rest)?;
-        let mut cur = WireCursor::new(body);
-        let window = WindowId {
-            contig: header.contig,
-            window_idx: header.window_idx,
-        };
-        let mut builder = SuperTileBuilder::new(SuperTileId {
-            window,
-            stripe_group: header.stripe_group,
-        });
-        builder.set_boundary(BoundaryIndex::decode_from(&mut cur)?)?;
-        let allele_count = to_usize(header.allele_count, "allele count")?;
-        for _ in 0..allele_count {
-            let uid = read_uid(&mut cur)?;
-            let before = builder.tile.alleles.len();
-            builder.add_allele(uid, cur.read_u32()?)?;
-            if builder.tile.alleles.len() == before {
-                return Err(CoreError::Codec(
-                    "duplicate allele directory entry".to_owned(),
-                ));
-            }
-        }
-        let with_het = header.flags & FLAG_HETEROPLASMY != 0;
-        let section_count = read_count(&mut cur, 4, "section count")?;
-        for _ in 0..section_count {
-            let mut sc = WireCursor::new(cur.read_bytes_u32()?);
-            let section = ModalitySection::decode_from(&mut sc, with_het)?;
-            expect_eof(&sc, "ModalitySection")?;
-            builder.insert_section(section)?;
-        }
-        if header.flags & FLAG_SOMATIC != 0 {
-            cur.expect_magic(MAGIC_SOMATIC_V1)?;
-            let count = read_count(&mut cur, 13, "somatic plane count")?;
-            for _ in 0..count {
-                builder.add_somatic(SomaticPlane::decode_from(&mut cur)?)?;
-            }
-        }
-        expect_eof(&cur, "SuperTile body")?;
-        let tile = builder.build()?;
-        if tile.header()? != header {
-            return Err(CoreError::Codec(
-                "header does not match decoded body".to_owned(),
-            ));
-        }
-        Ok(tile)
+    /// Returns [`CoreError::NotFound`] for unknown alleles or [`CoreError::Codec`] on bad stripes.
+    pub fn query_locus_counts(
+        &self,
+        query: &LocusQuery<'_>,
+        config: &CascadeConfig,
+    ) -> Result<CascadeCounts, CoreError> {
+        let mut scratch: [SparseSectionScratch; 8] = Default::default();
+        let (pos, cohort, borrowed, len) =
+            self.prepare_query_sections(query, config, &mut scratch)?;
+        Ok(evaluate_borrowed_counts(
+            config,
+            pos,
+            &cohort,
+            borrowed.get(..len).unwrap_or_default(),
+        ))
     }
 
-    /// Bridges stored planes and `config` into an exact per-stripe [`CascadeResult`].
-    ///
-    /// The locus position is taken from the allele directory; `query.active_mask` (MVCC
-    /// liveness) is intersected with `config.cohort_mask`. Somatic planes are never read.
+    /// Bridges stored planes and `config` into an exact per-stripe [`CascadeResult`] (skipping the
+    /// $O(M^2)$ concordance matrix; see [`Self::query_locus_an_with_concordance`]).
     ///
     /// # Errors
-    /// Returns [`CoreError::NotFound`] for unknown alleles, [`CoreError::Codec`] for stripes
-    /// outside this tile's group, or cascade errors.
+    /// Returns [`CoreError::NotFound`] for unknown alleles or [`CoreError::Codec`] on bad stripes.
     pub fn query_locus_an(
         &self,
         query: &LocusQuery<'_>,
         config: &CascadeConfig,
     ) -> Result<CascadeResult, CoreError> {
+        let mut scratch: [SparseSectionScratch; 8] = Default::default();
+        let (pos, cohort, borrowed, len) =
+            self.prepare_query_sections(query, config, &mut scratch)?;
+        Ok(evaluate_borrowed_full(
+            config,
+            pos,
+            &cohort,
+            borrowed.get(..len).unwrap_or_default(),
+            false,
+        ))
+    }
+
+    /// Same as [`Self::query_locus_an`], also computing the pairwise concordance matrix.
+    ///
+    /// # Errors
+    /// Same as [`Self::query_locus_an`].
+    pub fn query_locus_an_with_concordance(
+        &self,
+        query: &LocusQuery<'_>,
+        config: &CascadeConfig,
+    ) -> Result<CascadeResult, CoreError> {
+        let mut scratch: [SparseSectionScratch; 8] = Default::default();
+        let (pos, cohort, borrowed, len) =
+            self.prepare_query_sections(query, config, &mut scratch)?;
+        Ok(evaluate_borrowed_full(
+            config,
+            pos,
+            &cohort,
+            borrowed.get(..len).unwrap_or_default(),
+            true,
+        ))
+    }
+
+    /// Materializes [`ModalityCallabilityInputs`] for `query` across all present modalities of
+    /// `query.stripe`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] for unknown alleles or [`CoreError::Codec`] on bad stripes.
+    pub fn modality_inputs_for(
+        &self,
+        query: &LocusQuery<'_>,
+    ) -> Result<(u32, Vec<ModalityCallabilityInputs>), CoreError> {
         if query.stripe.stripe_group() != self.id.stripe_group {
             return Err(CoreError::Codec(format!(
                 "stripe {} outside Super-Tile group",
@@ -390,151 +524,10 @@ impl SuperTile {
             .get(to_usize(idx, "allele index")?)
             .map(|a| a.pos_0based)
             .ok_or_else(|| CoreError::NotFound("allele directory entry".to_owned()))?;
-        let mut cohort = Box::new(config.cohort_mask.clone());
-        if let Some(active) = query.active_mask {
-            cohort.and_inplace(active);
-        }
-        let mut inputs: Vec<ModalityCallabilityInputs> = Vec::new();
+        let mut inputs = Vec::new();
         for section in self.sections_for(query.stripe) {
-            inputs.push(ModalityCallabilityInputs::new(section.modality));
-            if let Some(slot) = inputs.last_mut() {
-                section.populate_inputs_at(idx, pos, query.min_band, slot)?;
-            }
+            inputs.push(section.inputs_at(idx, pos, query.min_band)?);
         }
-        evaluate_with(config, pos, &cohort, &inputs)
-    }
-}
-
-/// Incremental, validating Super-Tile builder.
-#[derive(Debug, Clone)]
-pub struct SuperTileBuilder {
-    tile: SuperTile,
-}
-
-impl SuperTileBuilder {
-    /// Starts an empty tile.
-    #[must_use]
-    pub fn new(id: SuperTileId) -> Self {
-        Self {
-            tile: SuperTile {
-                id,
-                boundary: BoundaryIndex::empty(id.window),
-                alleles: Vec::new(),
-                sections: BTreeMap::new(),
-                somatic: Vec::new(),
-            },
-        }
-    }
-
-    /// Installs the boundary surrogate directory.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] if its window differs from the tile window.
-    pub fn set_boundary(&mut self, boundary: BoundaryIndex) -> Result<&mut Self, CoreError> {
-        if boundary.window() != self.tile.id.window {
-            return Err(CoreError::Codec(
-                "boundary index window mismatch".to_owned(),
-            ));
-        }
-        self.tile.boundary = boundary;
-        Ok(self)
-    }
-
-    /// Adds (or finds) an allele and returns its directory index.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::InvalidInterval`] if `pos_0based` lies outside the window.
-    pub fn add_allele(&mut self, uid: AlleleUid, pos_0based: u32) -> Result<u32, CoreError> {
-        if let Some(idx) = self.tile.allele_index(&uid) {
-            return Ok(idx);
-        }
-        let window = self.tile.id.window;
-        let pos = u64::from(pos_0based);
-        if pos < window.start_pos_0based() || pos >= window.end_pos_0based() {
-            return Err(CoreError::InvalidInterval {
-                start: pos_0based,
-                end: pos_0based.saturating_add(1),
-            });
-        }
-        let idx = crate::wirefmt::len_u32(self.tile.alleles.len(), "allele count")?;
-        self.tile.alleles.push(TileAllele { uid, pos_0based });
-        Ok(idx)
-    }
-
-    /// Adds a germline section if `scope` overlaps the window; otherwise writes nothing
-    /// (`0` bytes) and returns `Ok(false)`.
-    ///
-    /// # Errors
-    /// Returns validation errors (stripe group, duplicates, unknown alleles).
-    pub fn add_section(
-        &mut self,
-        mut section: ModalitySection,
-        scope: &AssayScope,
-    ) -> Result<bool, CoreError> {
-        let clipped = clip_scope(scope, self.tile.id.window);
-        if clipped.is_empty() {
-            return Ok(false);
-        }
-        section.scope = clipped;
-        self.insert_section(section)?;
-        Ok(true)
-    }
-
-    fn insert_section(&mut self, section: ModalitySection) -> Result<(), CoreError> {
-        if section.stripe.stripe_group() != self.tile.id.stripe_group {
-            return Err(CoreError::Codec(
-                "section stripe outside Super-Tile group".to_owned(),
-            ));
-        }
-        if section.scope.is_empty() {
-            return Err(CoreError::Codec(
-                "section outside AssayScope must not be stored".to_owned(),
-            ));
-        }
-        section.validate(self.tile.id.window, self.tile.alleles.len())?;
-        let key = (section.stripe, section.modality);
-        if self.tile.sections.contains_key(&key) {
-            return Err(CoreError::Codec(
-                "duplicate (stripe, modality) section".to_owned(),
-            ));
-        }
-        self.tile.sections.insert(key, section);
-        Ok(())
-    }
-
-    /// Adds a somatic plane to the disjoint partition.
-    ///
-    /// # Errors
-    /// Returns validation errors (stripe group, unknown allele, duplicates).
-    pub fn add_somatic(&mut self, plane: SomaticPlane) -> Result<(), CoreError> {
-        if plane.stripe().stripe_group() != self.tile.id.stripe_group {
-            return Err(CoreError::Codec(
-                "somatic stripe outside Super-Tile group".to_owned(),
-            ));
-        }
-        if to_usize(plane.allele_idx(), "allele index")? >= self.tile.alleles.len() {
-            return Err(CoreError::Codec(
-                "somatic plane references unknown allele".to_owned(),
-            ));
-        }
-        let duplicate = self.tile.somatic.iter().any(|p| {
-            p.stripe() == plane.stripe()
-                && p.modality() == plane.modality()
-                && p.allele_idx() == plane.allele_idx()
-        });
-        if duplicate {
-            return Err(CoreError::Codec("duplicate somatic plane".to_owned()));
-        }
-        self.tile.somatic.push(plane);
-        Ok(())
-    }
-
-    /// Finalizes the tile.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] if header counts overflow.
-    pub fn build(self) -> Result<SuperTile, CoreError> {
-        self.tile.header()?;
-        Ok(self.tile)
+        Ok((pos, inputs))
     }
 }

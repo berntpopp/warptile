@@ -85,10 +85,14 @@ fn check_interval(start: u32, end_excl: u32) -> Result<(i32, i32), CoreError> {
 }
 
 /// Interval tree of surrogates overlapping one host window.
+///
+/// The internal [`COITree`] stores compact `u32` indices into the side `Vec<BoundarySurrogate>`
+/// so each tree node stays `16` bytes (`4` nodes per cache line) rather than duplicating `80`-byte
+/// [`BoundarySurrogate`] records.
 pub struct BoundaryIndex {
     window: WindowId,
     surrogates: Vec<BoundarySurrogate>,
-    tree: COITree<BoundarySurrogate, u32>,
+    tree: COITree<u32, u32>,
 }
 
 impl fmt::Debug for BoundaryIndex {
@@ -118,13 +122,15 @@ impl PartialEq for BoundaryIndex {
 
 impl Eq for BoundaryIndex {}
 
-fn build_tree(surrogates: &[BoundarySurrogate]) -> COITree<BoundarySurrogate, u32> {
-    let intervals: Vec<Interval<BoundarySurrogate>> = surrogates
+fn build_tree(surrogates: &[BoundarySurrogate]) -> COITree<u32, u32> {
+    let intervals: Vec<Interval<u32>> = surrogates
         .iter()
-        .filter_map(|s| {
+        .enumerate()
+        .filter_map(|(idx, s)| {
+            let idx_u32 = u32::try_from(idx).ok()?;
             check_interval(s.start_0based, s.end_0based_excl)
                 .ok()
-                .map(|(first, last)| Interval::new(first, last, *s))
+                .map(|(first, last)| Interval::new(first, last, idx_u32))
         })
         .collect();
     COITree::new(&intervals)
@@ -219,6 +225,31 @@ impl BoundaryIndex {
         self.surrogates.is_empty()
     }
 
+    /// Returns borrowed references to all surrogates covering `pos_0based`, sorted.
+    #[must_use]
+    pub fn query_point_refs(&self, pos_0based: u32) -> Vec<&BoundarySurrogate> {
+        self.query_interval_refs(pos_0based, pos_0based.saturating_add(1))
+    }
+
+    /// Returns borrowed references to all surrogates overlapping `[start, end_excl)`, sorted.
+    #[must_use]
+    pub fn query_interval_refs(&self, start: u32, end_excl: u32) -> Vec<&BoundarySurrogate> {
+        let Ok(first) = i32::try_from(start) else {
+            return Vec::new();
+        };
+        if end_excl <= start {
+            return Vec::new();
+        }
+        let last = i32::try_from(end_excl - 1).unwrap_or(i32::MAX);
+        let mut idxs: Vec<u32> = Vec::new();
+        self.tree
+            .query(first, last, |node| idxs.push(*node.metadata()));
+        idxs.sort_unstable();
+        idxs.into_iter()
+            .filter_map(|i| usize::try_from(i).ok().and_then(|u| self.surrogates.get(u)))
+            .collect()
+    }
+
     /// Returns all surrogates covering `pos_0based`, sorted.
     #[must_use]
     pub fn query_point(&self, pos_0based: u32) -> Vec<BoundarySurrogate> {
@@ -228,18 +259,10 @@ impl BoundaryIndex {
     /// Returns all surrogates overlapping `[start, end_excl)`, sorted.
     #[must_use]
     pub fn query_interval(&self, start: u32, end_excl: u32) -> Vec<BoundarySurrogate> {
-        let Ok(first) = i32::try_from(start) else {
-            return Vec::new();
-        };
-        if end_excl <= start {
-            return Vec::new();
-        }
-        let last = i32::try_from(end_excl - 1).unwrap_or(i32::MAX);
-        let mut out = Vec::new();
-        self.tree
-            .query(first, last, |node| out.push(*node.metadata()));
-        out.sort_unstable();
-        out
+        self.query_interval_refs(start, end_excl)
+            .into_iter()
+            .copied()
+            .collect()
     }
 
     /// Appends the deterministic wire form (without CRC) to `w`.

@@ -20,7 +20,8 @@ pub mod snv;
 mod wire_ext;
 
 pub use callability_bsi::spanning::{
-    SpanningDeletionBuilder, SpanningDeletionPlane, locus_an_summary,
+    LocusPloidyMasks, SpanningDeletionBuilder, SpanningDeletionPlane, locus_an_summary,
+    locus_an_summary_masked,
 };
 pub use callability_bsi::timeline::{PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW};
 pub use callability_bsi::{
@@ -36,8 +37,8 @@ pub use fsst::{
 };
 pub use rare_plane::witness::{VAF_BPS_SCALE, WitnessEntry, WitnessPlane};
 pub use rare_plane::{
-    GQ_NIBBLE_STEP, MAX_RARE_MINIBLOCK_BYTES, RareCarrierCall, RareMiniBlock, RarePlaneCodec,
-    RareSiteEntry, dequantize_gq, quantize_gq,
+    GQ_NIBBLE_STEP, MAX_RARE_MINIBLOCK_BYTES, RARE_CHECKPOINT_STRIDE, RareCarrierCall,
+    RareMiniBlock, RarePlaneCodec, RareSiteEntry, dequantize_gq, quantize_gq,
 };
 pub use snv::{
     AlleleSnvCodec, DecodedAllele, EncodedSiteRecord, EpochDeltaStreamDecoder,

@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod bed_qc;
 mod cmd_read;
 mod cmd_write;
+mod store_lock;
 mod store_meta;
 
 use std::process::ExitCode;

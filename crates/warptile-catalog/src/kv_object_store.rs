@@ -3,12 +3,18 @@
 //! Two conditional-write strategies are supported because not every backend implements
 //! `PutMode::Update` (notably `LocalFileSystem`):
 //!
-//! - [`CasStrategy::ConditionalUpdate`]: one object per key at `{root}/kv/{hex(key)}`; creation uses
-//!   `PutMode::Create`, swaps use `PutMode::Update` guarded by the observed `ETag`/version.
+//! - [`CasStrategy::ConditionalUpdate`]: one object per key at `{root}/kv/{seg_hex_path}`;
+//!   creation uses `PutMode::Create`, swaps use single-RTT `PutMode::Update` guarded by a
+//!   non-empty `ETag`/version token (never issuing an unguarded `UpdateVersion`).
 //! - [`CasStrategy::VersionedCreate`]: an immutable version chain
-//!   `{root}/kvv/{hex(key)}/{seq:020}`; both creation and swaps are linearized by
+//!   `{root}/kvv/{seg_hex_path}/v{seq:020}`; both creation and swaps are linearized by
 //!   `PutMode::Create` of the next sequence number (`AlreadyExists` signals a lost race).
+//!
+//! Key paths encode each `/`-separated logical segment independently (`k{hex(segment)}`),
+//! preserving `/` directory hierarchy so [`CatalogKvStore::list_prefix`] prunes by prefix directly
+//! in the underlying object store rather than scanning the entire catalog namespace.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::Path as FsPath;
 use std::sync::Arc;
@@ -104,11 +110,40 @@ impl ObjectStoreCatalogKv {
     }
 
     fn key_path(&self, key: &str) -> Path {
-        self.base_dir().join(encode_key(key))
+        let mut path = self.base_dir();
+        for seg in key.split('/') {
+            path = path.join(encode_segment(seg));
+        }
+        path
+    }
+
+    fn prefix_dir_path(&self, prefix: &str) -> Path {
+        let mut path = self.base_dir();
+        if let Some((dir_part, _)) = prefix.rsplit_once('/') {
+            for seg in dir_part.split('/') {
+                path = path.join(encode_segment(seg));
+            }
+        }
+        path
     }
 
     fn version_path(&self, key: &str, seq: u64) -> Path {
-        self.key_path(key).join(format!("{seq:020}"))
+        self.key_path(key).join(format!("v{seq:020}"))
+    }
+
+    async fn head_exists(&self, path: &Path) -> Result<bool, CoreError> {
+        match self.store.head(path).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(store_err(&e)),
+        }
+    }
+
+    async fn exists_impl(&self, key: &str) -> Result<bool, CoreError> {
+        match self.strategy {
+            CasStrategy::ConditionalUpdate => self.head_exists(&self.key_path(key)).await,
+            CasStrategy::VersionedCreate => self.head_exists(&self.version_path(key, 1)).await,
+        }
     }
 
     async fn get_single(&self, key: &str) -> Result<Option<KvValue>, CoreError> {
@@ -142,7 +177,13 @@ impl ObjectStoreCatalogKv {
         Ok(listing
             .objects
             .iter()
-            .filter_map(|meta| meta.location.filename()?.parse::<u64>().ok())
+            .filter_map(|meta| {
+                meta.location
+                    .filename()?
+                    .strip_prefix('v')?
+                    .parse::<u64>()
+                    .ok()
+            })
             .max())
     }
 
@@ -174,9 +215,14 @@ impl ObjectStoreCatalogKv {
     }
 
     async fn observed_seq(&self, key: &str) -> u64 {
-        match self.get_impl(key).await {
-            Ok(Some(v)) => v.version.seq,
-            Ok(None) | Err(_) => 0,
+        match self.strategy {
+            CasStrategy::ConditionalUpdate => match self.get_single(key).await {
+                Ok(Some(v)) => v.version.seq,
+                Ok(None) | Err(_) => 0,
+            },
+            CasStrategy::VersionedCreate => {
+                self.latest_chain_seq(key).await.ok().flatten().unwrap_or(0)
+            }
         }
     }
 
@@ -214,12 +260,6 @@ impl ObjectStoreCatalogKv {
                 self.create_at(key, &self.key_path(key), 1, &value, 0).await
             }
             CasStrategy::VersionedCreate => {
-                if let Some(existing) = self.latest_chain_seq(key).await? {
-                    return Err(CoreError::CasConflict {
-                        expected: 0,
-                        actual: existing,
-                    });
-                }
                 self.create_at(key, &self.version_path(key, 1), 1, &value, 0)
                     .await
             }
@@ -232,17 +272,10 @@ impl ObjectStoreCatalogKv {
         expected: &KvVersion,
         value: Bytes,
     ) -> Result<KvVersion, CoreError> {
-        let current = self.get_impl(key).await?;
-        let Some(current) = current else {
+        if expected.seq == 0 {
             return Err(CoreError::CasConflict {
-                expected: expected.seq,
-                actual: 0,
-            });
-        };
-        if current.version.seq != expected.seq {
-            return Err(CoreError::CasConflict {
-                expected: expected.seq,
-                actual: current.version.seq,
+                expected: 0,
+                actual: self.observed_seq(key).await,
             });
         }
         let next = expected
@@ -253,37 +286,74 @@ impl ObjectStoreCatalogKv {
             })?;
         match self.strategy {
             CasStrategy::VersionedCreate => {
-                self.create_at(
-                    key,
-                    &self.version_path(key, next),
-                    next,
-                    &value,
-                    expected.seq,
-                )
-                .await
+                if !self
+                    .head_exists(&self.version_path(key, expected.seq))
+                    .await?
+                {
+                    return Err(CoreError::CasConflict {
+                        expected: expected.seq,
+                        actual: self.observed_seq(key).await,
+                    });
+                }
+                let ver = self
+                    .create_at(
+                        key,
+                        &self.version_path(key, next),
+                        next,
+                        &value,
+                        expected.seq,
+                    )
+                    .await?;
+                // Prune older chain link best-effort to keep `kvv/` directory bounded.
+                if let Some(old_seq) = expected.seq.checked_sub(2).filter(|&s| s >= 1) {
+                    let _ = self.store.delete(&self.version_path(key, old_seq)).await;
+                }
+                Ok(ver)
             }
             CasStrategy::ConditionalUpdate => {
-                self.update_single(key, expected, &current.version, next, &value)
+                // Single-RTT fast path whenever caller supplies ETag or object_version.
+                let guard = if expected.e_tag.is_some() || expected.object_version.is_some() {
+                    UpdateVersion {
+                        e_tag: expected.e_tag.clone(),
+                        version: expected.object_version.clone(),
+                    }
+                } else {
+                    let Some(current) = self.get_single(key).await? else {
+                        return Err(CoreError::CasConflict {
+                            expected: expected.seq,
+                            actual: 0,
+                        });
+                    };
+                    if current.version.seq != expected.seq {
+                        return Err(CoreError::CasConflict {
+                            expected: expected.seq,
+                            actual: current.version.seq,
+                        });
+                    }
+                    if current.version.e_tag.is_none() && current.version.object_version.is_none() {
+                        return Err(CoreError::Storage(
+                            "backend lacks ETag/version tokens for ConditionalUpdate CAS; use CasStrategy::VersionedCreate".to_owned(),
+                        ));
+                    }
+                    UpdateVersion {
+                        e_tag: current.version.e_tag,
+                        version: current.version.object_version,
+                    }
+                };
+                self.update_single_guarded(key, expected.seq, guard, next, &value)
                     .await
             }
         }
     }
 
-    async fn update_single(
+    async fn update_single_guarded(
         &self,
         key: &str,
-        expected: &KvVersion,
-        observed: &KvVersion,
+        expected_seq: u64,
+        guard: UpdateVersion,
         next: u64,
         value: &[u8],
     ) -> Result<KvVersion, CoreError> {
-        let guard = UpdateVersion {
-            e_tag: expected.e_tag.clone().or_else(|| observed.e_tag.clone()),
-            version: expected
-                .object_version
-                .clone()
-                .or_else(|| observed.object_version.clone()),
-        };
         let payload = PutPayload::from(encode_kv_frame(next, value));
         let opts = PutOptions::from(PutMode::Update(guard));
         match self
@@ -299,7 +369,7 @@ impl ObjectStoreCatalogKv {
             Err(
                 object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. },
             ) => Err(CoreError::CasConflict {
-                expected: expected.seq,
+                expected: expected_seq,
                 actual: self.observed_seq(key).await,
             }),
             Err(e) => Err(store_err(&e)),
@@ -307,51 +377,72 @@ impl ObjectStoreCatalogKv {
     }
 
     async fn list_impl(&self, prefix: &str) -> Result<Vec<String>, CoreError> {
-        let dir = self.base_dir();
-        let listing = match self.store.list_with_delimiter(Some(&dir)).await {
-            Ok(l) => l,
-            Err(object_store::Error::NotFound { .. }) => return Ok(Vec::new()),
-            Err(e) => return Err(store_err(&e)),
-        };
-        let names: Vec<&str> = match self.strategy {
-            CasStrategy::ConditionalUpdate => listing
-                .objects
-                .iter()
-                .filter_map(|m| m.location.filename())
-                .collect(),
-            CasStrategy::VersionedCreate => listing
-                .common_prefixes
-                .iter()
-                .filter_map(Path::filename)
-                .collect(),
-        };
-        let mut keys = Vec::with_capacity(names.len());
-        for name in names {
-            let key = decode_key(name)?;
-            if key.starts_with(prefix) {
-                keys.push(key);
+        let base = self.base_dir();
+        let base_prefix = format!("{}/", base.as_ref());
+        let start_dir = self.prefix_dir_path(prefix);
+        let mut queue = VecDeque::new();
+        queue.push_back(start_dir);
+        let mut keys = BTreeSet::new();
+
+        while let Some(dir) = queue.pop_front() {
+            let listing = match self.store.list_with_delimiter(Some(&dir)).await {
+                Ok(l) => l,
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(e) => return Err(store_err(&e)),
+            };
+            for sub in listing.common_prefixes {
+                queue.push_back(sub);
+            }
+            for obj in listing.objects {
+                let Some(rel) = obj.location.as_ref().strip_prefix(&base_prefix) else {
+                    continue;
+                };
+                let encoded_key = match self.strategy {
+                    CasStrategy::ConditionalUpdate => rel,
+                    CasStrategy::VersionedCreate => {
+                        let Some((parent, leaf)) = rel.rsplit_once('/') else {
+                            continue;
+                        };
+                        if !leaf.starts_with('v') {
+                            continue;
+                        }
+                        parent
+                    }
+                };
+                let key = decode_path_segments(encoded_key)?;
+                if key.starts_with(prefix) {
+                    keys.insert(key);
+                }
             }
         }
-        keys.sort();
-        Ok(keys)
+        Ok(keys.into_iter().collect())
     }
 }
 
-fn encode_key(key: &str) -> String {
-    format!("k{}", hex_encode(key.as_bytes()))
+fn encode_segment(segment: &str) -> String {
+    format!("k{}", hex_encode(segment.as_bytes()))
 }
 
-fn decode_key(segment: &str) -> Result<String, CoreError> {
-    let hex = segment
-        .strip_prefix('k')
-        .ok_or_else(|| CoreError::Codec(format!("unexpected catalog KV segment {segment}")))?;
-    String::from_utf8(hex_decode(hex)?)
-        .map_err(|e| CoreError::Codec(format!("catalog KV key is not UTF-8: {e}")))
+fn decode_path_segments(encoded: &str) -> Result<String, CoreError> {
+    let mut decoded = Vec::new();
+    for seg in encoded.split('/') {
+        let hex = seg
+            .strip_prefix('k')
+            .ok_or_else(|| CoreError::Codec(format!("unexpected catalog KV segment {seg}")))?;
+        let text = String::from_utf8(hex_decode(hex)?)
+            .map_err(|e| CoreError::Codec(format!("catalog KV key is not UTF-8: {e}")))?;
+        decoded.push(text);
+    }
+    Ok(decoded.join("/"))
 }
 
 impl CatalogKvStore for ObjectStoreCatalogKv {
     fn get(&self, key: &str) -> impl Future<Output = Result<Option<KvValue>, CoreError>> + Send {
         self.get_impl(key)
+    }
+
+    fn exists(&self, key: &str) -> impl Future<Output = Result<bool, CoreError>> + Send {
+        self.exists_impl(key)
     }
 
     fn put_if_not_exists(

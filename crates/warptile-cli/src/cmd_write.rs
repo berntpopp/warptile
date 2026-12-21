@@ -1,164 +1,149 @@
 //! Write-path CLI command handlers: `init`, `ingest`, `replace`, `delete`, `annotate`, `compact`.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::sync::Arc;
 
 use serde_json::json;
 use tracing::info;
 use warptile_capsule::{
-    CapsuleDiffer, CapsuleMode, WarpCapsuleData, WarpCapsuleReader, WarpCapsuleWriter,
+    CapsuleDiffer, CapsuleMode, FileEnvelopeKeyring, WarpCapsuleData, WarpCapsuleReader,
+    WarpCapsuleWriter,
 };
 use warptile_catalog::{
-    CallsetSubmission, CompactionOptions, ConsequenceSet, EngineConfig, WarptileEngine,
-    allele_linear_locus,
+    CallsetStatus, CallsetSubmission, CompactionOptions, EngineConfig, WarptileEngine,
+    allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos,
 };
 use warptile_core::{
-    CallsetId, CatalogEpochId, CoordSystemDigest, CoreError, GlobalSubjectId, ModalitySlot,
-    PartitionKind, SexKaryotype, SubjectStripeId, WindowId,
+    CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest, CoreError,
+    EnvelopeCryptor, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype, SubjectStripeId,
+    WindowId,
 };
 use warptile_io::{
-    IngestedCallset, RgfaGraph, VcfIngestOptions, decode_uid_hex, encode_uid_hex, ingest_gaf_walks,
-    ingest_into_engine, ingest_vcf_or_bcf_path, to_callset_submission,
+    IngestedCallset, RgfaGraph, VcfIngestOptions, decode_uid_hex, encode_uid_hex,
+    ingest_gaf_reader, ingest_into_engine, ingest_vcf_or_bcf_path, to_callset_submission,
 };
-use warptile_stripe::ConsequenceClass;
 
 use crate::args::{
     AnnotateArgs, CompactArgs, DeleteArgs, IngestArgs, IngestFormatArg, InitArgs, ReplaceArgs,
+    StoreAccessArgs,
 };
-use crate::store_meta::StoreMeta;
+use crate::bed_qc::apply_modality_scope_and_qc;
+use crate::store_meta::{
+    StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
+};
 
-/// Opens an existing local [`WarptileEngine`] + [`StoreMeta`].
+/// Return tuple when opening a local Warptile store (`engine`, `sidecar_meta`, `optional_keyring`).
+pub type OpenedStore = (WarptileEngine, StoreMeta, Option<Arc<FileEnvelopeKeyring>>);
+
+/// Opens a local [`WarptileEngine`], [`StoreMeta`], and persistent [`FileEnvelopeKeyring`] for a
+/// mutating CLI operation.
 ///
 /// # Errors
-/// Propagates storage, catalog, or sidecar metadata errors.
-pub async fn open_store(store: &Path) -> Result<(WarptileEngine, StoreMeta), CoreError> {
-    let meta = StoreMeta::load_or_init(store)?;
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    let meta = StoreMeta::load_or_init(&access.store)?;
+    let keyring = open_keyring_for_write(access)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
         ..EngineConfig::default()
     };
-    let engine = WarptileEngine::open_local(store, config).await?;
-    Ok((engine, meta))
+    let mut engine = WarptileEngine::open_local(&access.store, config).await?;
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
+    Ok((engine, meta, keyring))
+}
+
+/// Opens a local [`WarptileEngine`], [`StoreMeta`], and existing [`FileEnvelopeKeyring`] (if
+/// present) for a read-only CLI operation.
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    let meta = StoreMeta::load_or_init(&access.store)?;
+    let keyring = open_keyring_for_read(access)?;
+    let config = EngineConfig {
+        contig_kinds: meta.contigs.ploidy_kind_map(),
+        ..EngineConfig::default()
+    };
+    let mut engine = WarptileEngine::open_local(&access.store, config).await?;
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
+    Ok((engine, meta, keyring))
 }
 
 /// Executes `warptile init`.
 ///
 /// # Errors
-/// Returns storage or catalog bootstrap errors.
+/// Returns storage, lock, keyring, or catalog bootstrap errors.
 pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
-    fs::create_dir_all(&args.store)
-        .map_err(|e| CoreError::Storage(format!("create store {}: {e}", args.store.display())))?;
-    let meta = StoreMeta::load_or_init(&args.store)?;
+    let store_dir = &args.access.store;
+    fs::create_dir_all(store_dir)
+        .map_err(|e| CoreError::Storage(format!("create store {}: {e}", store_dir.display())))?;
+    let _lock = acquire_write_lock(store_dir)?;
+    let meta = StoreMeta::load_or_init(store_dir)?;
+    let keyring = open_keyring_for_write(&args.access)?;
     let config = EngineConfig {
         epoch: CatalogEpochId(args.epoch),
         contig_kinds: meta.contigs.ploidy_kind_map(),
         ..EngineConfig::default()
     };
-    let mut engine = WarptileEngine::open_local(&args.store, config).await?;
+    let mut engine = WarptileEngine::open_local(store_dir, config).await?;
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
     let snapshot = engine.flush().await?;
     meta.save()?;
-    info!(store = %args.store.display(), seq = snapshot.seq.0, "initialized Warptile store");
+    info!(store = %store_dir.display(), seq = snapshot.seq.0, "initialized Warptile store");
     Ok(json!({
         "status": "initialized",
-        "store": args.store.display().to_string(),
+        "store": store_dir.display().to_string(),
         "epoch": args.epoch,
+        "encrypted": keyring.is_some(),
         "committed_seq": snapshot.seq.0,
     }))
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedIngestParams {
+    callset_id: CallsetId,
+    modality: ModalitySlot,
+    partition: PartitionKind,
+    mode: CapsuleMode,
+    karyotype: SexKaryotype,
 }
 
 /// Executes `warptile ingest` for `VCF`/`GVCF`/`BCF`, `rGFA`, or `GAF` inputs.
 ///
 /// # Errors
-/// Returns parse, capsule, catalog, or storage errors.
+/// Returns lock, parse, BED/QC, capsule, catalog, or storage errors.
 pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
-    let (mut engine, mut meta) = open_store(&args.store).await?;
-    let base_callset = CallsetId(args.callset_id.unwrap_or_else(|| next_callset_id(&engine)));
-    let format = resolve_ingest_format(args.format, &args.input);
-    let modality = ModalitySlot::from(args.modality);
-    let partition = PartitionKind::from(args.partition);
-    let mode = CapsuleMode::from(args.mode);
-    let karyotype = SexKaryotype::from(args.karyotype);
-
-    match format {
+    let _lock = acquire_write_lock(&args.access.store)?;
+    let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
+    let cryptor_ref: Option<&dyn EnvelopeCryptor> =
+        keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
+    let params = ResolvedIngestParams {
+        callset_id: CallsetId(args.callset_id.unwrap_or_else(|| next_callset_id(&engine))),
+        modality: ModalitySlot::from(args.modality),
+        partition: PartitionKind::from(args.partition),
+        mode: CapsuleMode::from(args.mode),
+        karyotype: SexKaryotype::from(args.karyotype),
+    };
+    match resolve_ingest_format(args.format, &args.input) {
         IngestFormatArg::Rgfa => {
-            ingest_rgfa_file(
-                &mut engine,
-                &mut meta,
-                args,
-                base_callset,
-                modality,
-                partition,
-                mode,
-                karyotype,
-            )
-            .await
+            ingest_rgfa_file(&mut engine, &mut meta, cryptor_ref, args, params).await
         }
         IngestFormatArg::Gaf => {
-            ingest_gaf_file(
-                &mut engine,
-                &mut meta,
-                args,
-                base_callset,
-                modality,
-                partition,
-                mode,
-                karyotype,
-            )
-            .await
+            ingest_gaf_file(&mut engine, &mut meta, cryptor_ref, args, params).await
         }
         IngestFormatArg::Auto | IngestFormatArg::Vcf | IngestFormatArg::Bcf => {
-            let options = VcfIngestOptions {
-                coord_system: CoordSystemDigest::from_descriptor(&args.coord_system),
-                base_callset_id: base_callset,
-                base_subject_id: GlobalSubjectId(args.subject_id),
-                subject_overrides: BTreeMap::new(),
-                catalog_epoch: engine.staged_snapshot().epoch,
-                modality,
-                mode,
-                partition,
-                min_dp: engine.staged_snapshot().policy.min_dp,
-            };
-            let ingested = ingest_vcf_or_bcf_path(
-                &args.input,
-                &options,
-                &mut meta.headers,
-                &mut meta.contigs,
-                None,
-            )?;
-            for (contig_id, kind) in meta.contigs.ploidy_kind_map() {
-                engine.set_contig_ploidy_kind(contig_id, kind);
-            }
-            for item in &ingested {
-                engine.register_subject_karyotype(item.data.subject, karyotype);
-            }
-            let receipts = ingest_into_engine(&mut engine, &ingested).await?;
-            for item in &ingested {
-                meta.index_capsule(&item.sample_name, karyotype, &item.data);
-            }
-            let snapshot = engine.flush().await?;
-            meta.save()?;
-            let summary: Vec<serde_json::Value> = ingested
-                .iter()
-                .zip(receipts.iter())
-                .map(|(item, receipt)| {
-                    json!({
-                        "callset_id": item.data.callset_id.0,
-                        "subject_id": item.data.subject.0,
-                        "sample_name": item.sample_name,
-                        "records": item.data.records.len(),
-                        "ref_blocks": item.data.ref_blocks.len(),
-                        "spanning_deletions": item.data.spanning_deletions.len(),
-                        "witnesses": item.data.witnesses.len(),
-                        "added_events": receipt.added_events,
-                    })
-                })
-                .collect();
-            Ok(json!({
-                "status": "ingested",
-                "committed_seq": snapshot.seq.0,
-                "callsets": summary,
-            }))
+            ingest_vcf_or_bcf_file(&mut engine, &mut meta, cryptor_ref, args, params).await
         }
     }
 }
@@ -168,14 +153,17 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
 /// # Errors
 /// Returns [`CoreError::NotFound`] if `old_callset_id` does not exist or propagates ingest/replace errors.
 pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
-    let (mut engine, mut meta) = open_store(&args.store).await?;
+    let _lock = acquire_write_lock(&args.access.store)?;
+    let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
+    let cryptor_ref: Option<&dyn EnvelopeCryptor> =
+        keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     let old_id = CallsetId(args.old_callset_id);
     let old_desc = engine
         .callset(old_id)
         .cloned()
         .ok_or_else(|| CoreError::NotFound(format!("callset {}", old_id.0)))?;
     let old_bytes = engine.read_callset_capsule(old_id).await?;
-    let old_reader = WarpCapsuleReader::open(&old_bytes, None)?;
+    let old_reader = WarpCapsuleReader::open(&old_bytes, cryptor_ref)?;
 
     let options = VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(&args.coord_system),
@@ -193,20 +181,34 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         &options,
         &mut meta.headers,
         &mut meta.contigs,
-        None,
+        cryptor_ref,
     )?;
     let ingested: IngestedCallset = ingested_list
         .drain(..)
         .next()
         .ok_or_else(|| CoreError::Codec("replacement input produced zero callsets".to_owned()))?;
 
-    let new_reader = WarpCapsuleReader::open(&ingested.capsule_bytes, None)?;
+    let new_reader = WarpCapsuleReader::open(&ingested.capsule_bytes, cryptor_ref)?;
     let diff_events = CapsuleDiffer::diff_readers(&old_reader, &new_reader)?;
+    sync_contig_ploidy_kinds(&mut engine, &meta);
     let receipt = engine
         .replace_callset(old_id, to_callset_submission(&ingested))
         .await?;
-    let karyotype = engine.staged_snapshot().karyotype(old_desc.subject);
+    let karyotype = engine.subject_karyotype(old_desc.subject);
+    let active_for_subject = engine
+        .callsets_for_subject(old_desc.subject)
+        .iter()
+        .filter(|&&cid| {
+            engine
+                .callset(cid)
+                .is_some_and(|d| d.status == CallsetStatus::Active)
+        })
+        .count();
+    if active_for_subject <= 1 {
+        meta.clear_subject_allele_ownership(old_desc.subject.0);
+    }
     meta.index_capsule(&ingested.sample_name, karyotype, &ingested.data);
+    let _ = meta.prune_orphaned_alleles(&engine, None)?;
     let snapshot = engine.flush().await?;
     meta.save()?;
     Ok(json!({
@@ -220,7 +222,8 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     }))
 }
 
-/// Executes `warptile delete` (callset retraction and/or O(1) GDPR subject crypto-shredding).
+/// Executes `warptile delete` (callset retraction and/or irreversible GDPR subject crypto-shredding,
+/// sidecar scrubbing, and unreferenced object GC).
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if neither `--callset-id` nor `--shred-subject` was provided.
@@ -230,52 +233,61 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
             "delete requires --callset-id and/or --shred-subject".to_owned(),
         ));
     }
-    let (mut engine, _meta) = open_store(&args.store).await?;
+    let _lock = acquire_write_lock(&args.access.store)?;
+    let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
     let mut deleted_callset = None;
     let mut shredded_subject = None;
     let mut newly_shredded = false;
+    let mut gc_deleted_objects = 0_u64;
+
     if let Some(cid) = args.callset_id {
         engine.delete_callset(CallsetId(cid))?;
         deleted_callset = Some(cid);
     }
-    if let Some(sid) = args.shred_subject {
-        newly_shredded = engine.shred_subject(GlobalSubjectId(sid))?;
+    let pruned_alleles = if let Some(sid) = args.shred_subject {
+        let subject = GlobalSubjectId(sid);
+        newly_shredded = engine.shred_and_scrub_subject(subject).await?;
+        gc_deleted_objects = engine.gc_unreferenced_objects().await?;
         shredded_subject = Some(sid);
-    }
-    let snapshot = engine.flush().await?;
+        meta.scrub_subject(&engine, subject)?
+    } else {
+        let _ = engine.flush().await?;
+        meta.prune_orphaned_alleles(&engine, None)?
+    };
+    meta.save()?;
+
     Ok(json!({
         "status": "deleted",
         "deleted_callset_id": deleted_callset,
         "shredded_subject_id": shredded_subject,
         "newly_shredded": newly_shredded,
-        "committed_seq": snapshot.seq.0,
+        "pruned_alleles": pruned_alleles,
+        "gc_deleted_objects": gc_deleted_objects,
+        "committed_seq": engine.current_snapshot().seq.0,
     }))
 }
 
-/// Executes `warptile annotate`, attaching consequences to both the catalog manifest and
-/// `.wtl.ann` [`warptile_stripe::AlleleAnnotationTable`] bitmaps.
+/// Executes `warptile annotate`, attaching canonical [`ConsequenceClass`] values 1:1 onto both
+/// the catalog manifest `.wtl.ann` partition and sidecar [`warptile_stripe::AlleleAnnotationTable`]s.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] or [`CoreError::NotFound`] if target alleles cannot be resolved.
 pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
-    let (mut engine, meta) = open_store(&args.store).await?;
+    let _lock = acquire_write_lock(&args.access.store)?;
+    let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
     let targets = resolve_annotation_targets(args, &meta)?;
-    let stripe_classes: Vec<ConsequenceClass> = args
+    let classes: Vec<ConsequenceClass> = args
         .consequence
         .iter()
-        .map(|c| c.to_stripe_class())
+        .copied()
+        .map(ConsequenceClass::from)
         .collect();
-    let catalog_items: Vec<_> = args
-        .consequence
-        .iter()
-        .map(|c| c.to_catalog_consequence())
-        .collect();
-    let catalog_set = ConsequenceSet::of(&catalog_items);
+    let consequence_set = ConsequenceSet::of(&classes);
 
     let mut annotated_uids = Vec::with_capacity(targets.len());
     for (uid, window) in targets {
-        engine.set_allele_consequence_in_window(window, uid, catalog_set);
-        let _row = meta.annotate_allele_in_window(window, uid, &stripe_classes)?;
+        engine.set_allele_consequence_in_window(window, uid, consequence_set);
+        let _row = meta.annotate_allele_in_window(window, uid, &classes)?;
         annotated_uids.push(encode_uid_hex(&uid));
     }
     let snapshot = engine.flush().await?;
@@ -292,7 +304,8 @@ pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, Core
 /// # Errors
 /// Propagates compaction or manifest commit errors.
 pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
-    let (mut engine, _meta) = open_store(&args.store).await?;
+    let _lock = acquire_write_lock(&args.access.store)?;
+    let (mut engine, _meta, _keyring) = open_store_for_write(&args.access).await?;
     let mut results = Vec::new();
     if let Some(stripe_raw) = args.stripe {
         let stripe = SubjectStripeId(stripe_raw);
@@ -303,13 +316,7 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
             results.push(res);
         }
     } else if args.force {
-        let all_stripes: Vec<SubjectStripeId> = engine
-            .staged_snapshot()
-            .stripe_vectors
-            .keys()
-            .copied()
-            .collect();
-        for stripe in all_stripes {
+        for stripe in engine.known_stripes() {
             if let Some(res) = engine
                 .compact_stripe(stripe, CompactionOptions { force: true })
                 .await?
@@ -341,39 +348,115 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn ingest_vcf_or_bcf_file(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+) -> Result<serde_json::Value, CoreError> {
+    let options = VcfIngestOptions {
+        coord_system: CoordSystemDigest::from_descriptor(&args.coord_system),
+        base_callset_id: params.callset_id,
+        base_subject_id: GlobalSubjectId(args.subject_id),
+        subject_overrides: BTreeMap::new(),
+        catalog_epoch: engine.staged_snapshot().epoch,
+        modality: params.modality,
+        mode: params.mode,
+        partition: params.partition,
+        min_dp: engine.staged_snapshot().policy.min_dp,
+    };
+    let ingested = ingest_vcf_or_bcf_path(
+        &args.input,
+        &options,
+        &mut meta.headers,
+        &mut meta.contigs,
+        cryptor,
+    )?;
+    apply_modality_scope_and_qc(
+        engine,
+        &mut meta.contigs,
+        params.modality,
+        args.assay_scope.as_deref(),
+        &args.site_qc_fail,
+        &args.resolution_pass,
+    )?;
+    sync_contig_ploidy_kinds(engine, meta);
+    for item in &ingested {
+        engine.register_subject_karyotype(item.data.subject, params.karyotype);
+    }
+    let receipts = ingest_into_engine(engine, &ingested).await?;
+    for item in &ingested {
+        meta.index_capsule(&item.sample_name, params.karyotype, &item.data);
+    }
+    let snapshot = engine.flush().await?;
+    meta.save()?;
+    let summary: Vec<serde_json::Value> = ingested
+        .iter()
+        .zip(receipts.iter())
+        .map(|(item, receipt)| {
+            json!({
+                "callset_id": item.data.callset_id.0,
+                "subject_id": item.data.subject.0,
+                "sample_name": item.sample_name,
+                "records": item.data.records.len(),
+                "ref_blocks": item.data.ref_blocks.len(),
+                "spanning_deletions": item.data.spanning_deletions.len(),
+                "witnesses": item.data.witnesses.len(),
+                "added_events": receipt.added_events,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "status": "ingested",
+        "encrypted": cryptor.is_some(),
+        "committed_seq": snapshot.seq.0,
+        "callsets": summary,
+    }))
+}
+
 async fn ingest_rgfa_file(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
-    callset_id: CallsetId,
-    modality: ModalitySlot,
-    partition: PartitionKind,
-    mode: CapsuleMode,
-    karyotype: SexKaryotype,
+    params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
-    let text = fs::read_to_string(&args.input)
-        .map_err(|e| CoreError::Storage(format!("read rGFA {}: {e}", args.input.display())))?;
-    let graph = RgfaGraph::parse_str(&text, &args.coord_system)?;
+    let graph = RgfaGraph::from_path(&args.input, &args.coord_system)?;
     let snarls = graph.detect_snarls();
     let records = graph.walks_to_records();
     let subject = GlobalSubjectId(args.subject_id);
-    let mut data = WarpCapsuleData::new(callset_id, subject, modality, mode);
-    data.partition = partition;
+    let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
+    data.partition = params.partition;
     data.records = records;
-    let capsule_bytes = WarpCapsuleWriter::write(&data, None)?;
-    let mut sub = CallsetSubmission::new(callset_id, subject, modality, partition);
+    let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
+    apply_modality_scope_and_qc(
+        engine,
+        &mut meta.contigs,
+        params.modality,
+        args.assay_scope.as_deref(),
+        &args.site_qc_fail,
+        &args.resolution_pass,
+    )?;
+    sync_contig_ploidy_kinds(engine, meta);
+    let mut sub = CallsetSubmission::new(
+        params.callset_id,
+        subject,
+        params.modality,
+        params.partition,
+    );
     sub.capsule_bytes = capsule_bytes;
     sub.records.clone_from(&data.records);
-    engine.register_subject_karyotype(subject, karyotype);
+    engine.register_subject_karyotype(subject, params.karyotype);
     let receipt = engine.ingest_callset(sub).await?;
-    meta.index_capsule(&format!("rgfa_{}", subject.0), karyotype, &data);
+    meta.index_capsule(&format!("rgfa_{}", subject.0), params.karyotype, &data);
     let snapshot = engine.flush().await?;
     meta.save()?;
     Ok(json!({
         "status": "ingested",
         "format": "rgfa",
-        "callset_id": callset_id.0,
+        "encrypted": cryptor.is_some(),
+        "callset_id": params.callset_id.0,
         "nodes": graph.node_count(),
         "snarls": snarls.len(),
         "records": data.records.len(),
@@ -382,44 +465,53 @@ async fn ingest_rgfa_file(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn ingest_gaf_file(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
-    callset_id: CallsetId,
-    modality: ModalitySlot,
-    partition: PartitionKind,
-    mode: CapsuleMode,
-    karyotype: SexKaryotype,
+    params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
     let graph = if let Some(rgfa_path) = &args.rgfa {
-        let rgfa_text = fs::read_to_string(rgfa_path)
-            .map_err(|e| CoreError::Storage(format!("read rGFA {}: {e}", rgfa_path.display())))?;
-        RgfaGraph::parse_str(&rgfa_text, &args.coord_system)?
+        RgfaGraph::from_path(rgfa_path, &args.coord_system)?
     } else {
         RgfaGraph::parse_str("", &args.coord_system)?
     };
-    let gaf_text = fs::read_to_string(&args.input)
-        .map_err(|e| CoreError::Storage(format!("read GAF {}: {e}", args.input.display())))?;
-    let records = ingest_gaf_walks(&graph, &gaf_text, &BTreeMap::new())?;
+    let gaf_file = File::open(&args.input)
+        .map_err(|e| CoreError::Storage(format!("open GAF {}: {e}", args.input.display())))?;
+    let records = ingest_gaf_reader(&graph, BufReader::new(gaf_file), &BTreeMap::new())?;
     let subject = GlobalSubjectId(args.subject_id);
-    let mut data = WarpCapsuleData::new(callset_id, subject, modality, mode);
-    data.partition = partition;
+    let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
+    data.partition = params.partition;
     data.records = records;
-    let capsule_bytes = WarpCapsuleWriter::write(&data, None)?;
-    let mut sub = CallsetSubmission::new(callset_id, subject, modality, partition);
+    let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
+    apply_modality_scope_and_qc(
+        engine,
+        &mut meta.contigs,
+        params.modality,
+        args.assay_scope.as_deref(),
+        &args.site_qc_fail,
+        &args.resolution_pass,
+    )?;
+    sync_contig_ploidy_kinds(engine, meta);
+    let mut sub = CallsetSubmission::new(
+        params.callset_id,
+        subject,
+        params.modality,
+        params.partition,
+    );
     sub.capsule_bytes = capsule_bytes;
     sub.records.clone_from(&data.records);
-    engine.register_subject_karyotype(subject, karyotype);
+    engine.register_subject_karyotype(subject, params.karyotype);
     let receipt = engine.ingest_callset(sub).await?;
-    meta.index_capsule(&format!("gaf_{}", subject.0), karyotype, &data);
+    meta.index_capsule(&format!("gaf_{}", subject.0), params.karyotype, &data);
     let snapshot = engine.flush().await?;
     meta.save()?;
     Ok(json!({
         "status": "ingested",
         "format": "gaf",
-        "callset_id": callset_id.0,
+        "encrypted": cryptor.is_some(),
+        "callset_id": params.callset_id.0,
         "nodes_unchanged": graph.node_count(),
         "records": data.records.len(),
         "added_events": receipt.added_events,
@@ -427,18 +519,22 @@ async fn ingest_gaf_file(
     }))
 }
 
+fn sync_contig_ploidy_kinds(engine: &mut WarptileEngine, meta: &StoreMeta) {
+    for (contig_id, kind) in meta.contigs.ploidy_kind_map() {
+        engine.set_contig_ploidy_kind(contig_id, kind);
+    }
+}
+
 fn next_callset_id(engine: &WarptileEngine) -> u64 {
     engine
-        .staged_snapshot()
-        .callsets
-        .keys()
-        .map(|c| c.0)
+        .callsets()
+        .map(|(c, _)| c.0)
         .max()
         .unwrap_or(0)
         .saturating_add(1)
 }
 
-fn resolve_ingest_format(explicit: IngestFormatArg, path: &Path) -> IngestFormatArg {
+fn resolve_ingest_format(explicit: IngestFormatArg, path: &std::path::Path) -> IngestFormatArg {
     if explicit != IngestFormatArg::Auto {
         return explicit;
     }
@@ -458,10 +554,15 @@ fn resolve_annotation_targets(
 ) -> Result<Vec<(warptile_core::AlleleUid, WindowId)>, CoreError> {
     if let Some(hex) = &args.allele {
         let uid = decode_uid_hex(hex)?;
-        let (contig, pos, _) = allele_linear_locus(&uid).ok_or_else(|| {
-            CoreError::InvalidAllele("allele does not carry a linear anchor".to_owned())
-        })?;
-        let (window, _) = WindowId::from_linear_pos(contig, pos);
+        let window = if let Some((contig, pos, _)) = allele_linear_locus(&uid) {
+            WindowId::from_linear_pos(contig, pos).0
+        } else if let Some(start_node) = allele_graph_snarl_node(&uid) {
+            graph_snarl_window_pos(start_node).0
+        } else {
+            return Err(CoreError::InvalidAllele(
+                "allele does not carry a linear, repeat, or graph-snarl anchor".to_owned(),
+            ));
+        };
         return Ok(vec![(uid, window)]);
     }
     let contig_name = args.contig.as_deref().ok_or_else(|| {
@@ -477,7 +578,7 @@ fn resolve_annotation_targets(
     let mut sites = meta.sites_at(contig, pos);
     if let Some(alt_filter) = &args.alt {
         let want = alt_filter.as_bytes().to_ascii_uppercase();
-        sites.retain(|s| s.alt_bases == want);
+        sites.retain(|s| s.alt_bases.eq_ignore_ascii_case(&want));
     }
     if sites.is_empty() {
         return Err(CoreError::NotFound(format!(

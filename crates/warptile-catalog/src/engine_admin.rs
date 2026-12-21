@@ -1,31 +1,41 @@
-//! Detached `FieldId` column swaps, allele annotations, and 5%-threshold single-stripe
-//! compaction operations on [`WarptileEngine`].
+//! Single-framed `.wtl.col` [`DetachedColumn`] swaps, `.wtl.ann` allele annotations (including
+//! pangenome graph snarls), and single-CAS batched `.wtl` stripe compactions on [`WarptileEngine`].
 
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use object_store::path::Path;
-use object_store::{PutMode, PutOptions, PutPayload};
-use warptile_core::wire::MAGIC_COLUMN_V1;
-use warptile_core::{AlleleUid, CoreError, FieldId, SubjectStripeId, SuperTileId, WindowId};
+use warptile_core::{
+    AlleleUid, ConsequenceSet, CoreError, FieldId, SubjectStripeId, SuperTileId, WindowId,
+};
+use warptile_stripe::{ColumnValue, DetachedColumn, DetachedColumnKind};
 
 use crate::compactor::{CompactionOptions, StripeCompactionInput, StripeCompactionResult};
 use crate::engine::{DATA_PREFIX, WarptileEngine, fetch};
-use crate::facts::allele_linear_locus;
-use crate::frame::{decode_frame, encode_frame, len_u64, store_err};
-use crate::manifest::{
-    ColumnVersionRef, DetachedColumnDescriptor, StripeStateRef, SuperTileDescriptor,
-};
+use crate::engine_commit::StagedStripeCompaction;
+use crate::facts::{Fact, allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos};
+use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
+use crate::manifest::{ColumnVersionRef, DetachedColumnDescriptor, StripeStateRef};
 use crate::memwal::{CATALOG_WINDOW, WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalShardKey};
-use crate::model::ConsequenceSet;
-use crate::stripe_state::WindowStripeState;
+use crate::model::PlaneEntry;
+use crate::tile_codec::{classify_live_planes, extract_facts_from_tile_view, fresh_wtl_object_key};
+
+type StripeBaseLoad = (
+    BTreeMap<WindowId, BTreeMap<Fact, i64>>,
+    BTreeMap<WindowId, BTreeMap<AlleleUid, PlaneEntry>>,
+);
 
 impl WarptileEngine {
-    /// Atomically swaps a detached `FieldId` vertical column payload for `super_tile` without
-    /// touching genotype planes.
+    /// Atomically swaps a detached `FieldId` vertical `.wtl.col` column payload for `super_tile`
+    /// without touching genotype planes.
+    ///
+    /// When `payload` is already an encoded [`DetachedColumn`] (`MAGIC_COLUMN_V1` + CRC32), it is
+    /// validated with [`DetachedColumn::decode`] and stored directly **without double-framing** so
+    /// [`DetachedColumn::decode`] succeeds on the raw `.wtl.col` object. When `payload` is raw
+    /// unframed cell bytes, it is stored inside a genuine single-framed [`DetachedColumn`]
+    /// (`DetachedColumnKind::CustomBytes`).
     ///
     /// # Errors
-    /// Returns framing or object-store write errors.
+    /// Returns [`DetachedColumn`] validation or `PutMode::Create` object-store errors.
     pub async fn swap_detached_column(
         &mut self,
         super_tile: SuperTileId,
@@ -42,27 +52,39 @@ impl WarptileEngine {
         let version = prev.checked_add(1).ok_or(CoreError::IntegerOverflow {
             context: "detached column version",
         })?;
-        let framed = encode_frame(MAGIC_COLUMN_V1, payload)?;
-        let byte_len = len_u64(framed.len(), "detached column length")?;
+
+        let (wire_bytes, raw_passthrough) = if DetachedColumn::is_framed(payload) {
+            let _verified = DetachedColumn::decode(payload)?;
+            (payload.to_vec(), true)
+        } else {
+            let base_stripe = SubjectStripeId(super_tile.stripe_group.saturating_mul(256));
+            let col = DetachedColumn::from_cells(
+                field,
+                DetachedColumnKind::CustomBytes,
+                version,
+                super_tile.window,
+                base_stripe,
+                &[(0, ColumnValue::Bytes(payload))],
+            )?;
+            (col.encode()?, false)
+        };
+
+        let byte_len = len_u64(wire_bytes.len(), "detached column length")?;
+        let uid = fresh_object_uid()?;
         let object_key = format!(
-            "{DATA_PREFIX}/columns/f{:010}/w{:05}-{:010}-g{:010}/v{version:020}.wtl.col",
+            "{DATA_PREFIX}/columns/f{:010}/c{:05}_w{:010}_g{:010}/v{version:010}_{uid}.wtl.col",
             field.0,
             super_tile.window.contig.0,
             super_tile.window.window_idx,
             super_tile.stripe_group
         );
-        self.store
-            .put_opts(
-                &Path::from(object_key.as_str()),
-                PutPayload::from(framed),
-                PutOptions::from(PutMode::Create),
-            )
-            .await
-            .map_err(|e| store_err(&e))?;
+        put_create_bytes(&self.store, &object_key, wire_bytes).await?;
+
         let version_ref = ColumnVersionRef {
             object_key: object_key.clone(),
             version,
             byte_len,
+            raw_passthrough,
         };
         let entry = self
             .staged
@@ -83,17 +105,21 @@ impl WarptileEngine {
             WalRecord::FieldSwap {
                 super_tile,
                 field,
+                name: name.to_owned(),
                 object_key,
                 version,
+                byte_len,
+                raw_passthrough,
             },
         );
         Ok(version_ref)
     }
 
-    /// Reads and CRC-verifies the active detached `FieldId` column payload for `super_tile`.
+    /// Reads and CRC-verifies the active detached `FieldId` `.wtl.col` column for `super_tile` via
+    /// [`DetachedColumn::decode`].
     ///
     /// # Errors
-    /// Returns [`CoreError::NotFound`], storage errors, or frame/CRC errors.
+    /// Returns [`CoreError::NotFound`], storage errors, or `.wtl.col` CRC/codec errors.
     pub async fn read_detached_column(
         &self,
         super_tile: SuperTileId,
@@ -114,26 +140,65 @@ impl WarptileEngine {
                 ))
             })?;
         let raw = fetch(&self.store, &version_ref.object_key).await?;
-        let body = decode_frame(MAGIC_COLUMN_V1, &raw)?;
-        Ok(Bytes::copy_from_slice(body))
+        let decoded = DetachedColumn::decode(&raw)?;
+        if version_ref.raw_passthrough {
+            return Ok(raw);
+        }
+        let Some(ColumnValue::Bytes(cell)) = decoded.get(0) else {
+            return Err(CoreError::Codec(
+                "missing payload cell in detached column".to_owned(),
+            ));
+        };
+        Ok(Bytes::copy_from_slice(cell))
     }
 
-    /// Sets the functional consequences of a linear-anchored allele in its co-partitioned
-    /// window annotation table.
+    /// Decodes the active `.wtl.col` object for `(super_tile, field)` directly as a typed
+    /// [`DetachedColumn`].
     ///
     /// # Errors
-    /// Returns [`CoreError::InvalidAllele`] if `allele_uid` does not encode a linear locus.
+    /// Returns [`CoreError::NotFound`], storage errors, or `.wtl.col` decoding errors.
+    pub async fn decode_detached_column(
+        &self,
+        super_tile: SuperTileId,
+        field: FieldId,
+    ) -> Result<DetachedColumn, CoreError> {
+        let version_ref = self
+            .staged
+            .columns
+            .get(&field)
+            .and_then(|d| d.versions.get(&super_tile))
+            .ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "detached column field {} for window {}:{} group {}",
+                    field.0,
+                    super_tile.window.contig.0,
+                    super_tile.window.window_idx,
+                    super_tile.stripe_group
+                ))
+            })?;
+        let raw = fetch(&self.store, &version_ref.object_key).await?;
+        DetachedColumn::decode(&raw)
+    }
+
+    /// Sets the functional consequences of a linear, repeat-region, or pangenome `GraphSnarl`
+    /// allele in its co-partitioned window annotation table (`.wtl.ann`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidAllele`] if `allele_uid` carries an unrecognized anchor tag.
     pub fn set_allele_consequence(
         &mut self,
         allele_uid: AlleleUid,
         consequences: ConsequenceSet,
     ) -> Result<(), CoreError> {
-        let (contig, pos, _) = allele_linear_locus(&allele_uid).ok_or_else(|| {
-            CoreError::InvalidAllele(
-                "allele does not carry a linear anchor for window annotation".to_owned(),
-            )
-        })?;
-        let (window, _) = WindowId::from_linear_pos(contig, pos);
+        let window = if let Some((contig, pos, _)) = allele_linear_locus(&allele_uid) {
+            WindowId::from_linear_pos(contig, pos).0
+        } else if let Some(start_node_id) = allele_graph_snarl_node(&allele_uid) {
+            graph_snarl_window_pos(start_node_id).0
+        } else {
+            return Err(CoreError::InvalidAllele(
+                "allele does not carry a linear, repeat, or graph-snarl anchor".to_owned(),
+            ));
+        };
         self.set_allele_consequence_in_window(window, allele_uid, consequences);
         Ok(())
     }
@@ -145,12 +210,10 @@ impl WarptileEngine {
         allele_uid: AlleleUid,
         consequences: ConsequenceSet,
     ) {
-        let table = self.staged.annotations.entry(window).or_default();
-        if consequences.0 == 0 {
-            table.entries.remove(&allele_uid);
-        } else {
-            table.entries.insert(allele_uid, consequences);
-        }
+        self.staged_annotations
+            .entry(window)
+            .or_default()
+            .insert(allele_uid, consequences);
         self.wal.append(
             WalShardKey {
                 window,
@@ -165,8 +228,8 @@ impl WarptileEngine {
     }
 
     /// Compacts **only** `stripe` when its tombstone ratio is `>= 5%` (or `options.force` is set),
-    /// purging tombstoned subjects, reclassifying Common vs. Rare alleles, incrementing the
-    /// stripe's compaction generation, and committing an atomic MVCC snapshot.
+    /// encoding binary `.wtl` Super-Tiles, purging tombstones, reclassifying Common vs. Rare
+    /// alleles, and committing an atomic MVCC snapshot.
     ///
     /// Sibling stripes are never read or rewritten.
     ///
@@ -177,62 +240,15 @@ impl WarptileEngine {
         stripe: SubjectStripeId,
         options: CompactionOptions,
     ) -> Result<Option<StripeCompactionResult>, CoreError> {
-        let Some(vector) = self.vectors.get(&stripe).cloned() else {
-            return Ok(None);
-        };
-        let states: BTreeMap<WindowId, WindowStripeState> = self
-            .states
-            .iter()
-            .filter(|((_, s), _)| *s == stripe)
-            .map(|((w, _), st)| (*w, st.clone()))
-            .collect();
-        let wal_entries = self.clone_stripe_wal_entries(stripe);
-        let prev_folded = self.staged.folded_lsn.get(&stripe).copied().unwrap_or(0);
-        let folded_lsn = self.wal.last_lsn().max(prev_folded);
-        let input = StripeCompactionInput {
-            stripe,
-            current_generation: self.staged.generation(stripe),
-            vector,
-            states,
-            wal_entries,
-            folded_lsn,
-        };
-        let Some(result) = self.compactor.compact(&input, options)? else {
-            return Ok(None);
-        };
-        let mut uploaded: Vec<(WindowId, StripeStateRef)> = Vec::with_capacity(result.states.len());
-        for (window, state) in &result.states {
-            let bytes = state.encode()?;
-            let byte_len = len_u64(bytes.len(), "stripe state length")?;
-            let object_key =
-                WindowStripeState::object_key(DATA_PREFIX, *window, stripe, result.generation);
-            self.store
-                .put_opts(
-                    &Path::from(object_key.as_str()),
-                    PutPayload::from(bytes),
-                    PutOptions::from(PutMode::Create),
-                )
-                .await
-                .map_err(|e| store_err(&e))?;
-            uploaded.push((
-                *window,
-                StripeStateRef {
-                    stripe,
-                    object_key,
-                    generation: result.generation,
-                    byte_len,
-                },
-            ));
-        }
-        self.apply_compaction_result(stripe, folded_lsn, &result, uploaded);
-        self.flush().await?;
-        Ok(Some(result))
+        let mut results = self.compact_stripes_batch(&[stripe], options).await?;
+        Ok(results.pop())
     }
 
-    /// Compacts every stripe whose tombstone ratio meets or exceeds the 5% threshold.
+    /// Compacts every stripe whose tombstone ratio meets or exceeds the 5% threshold, batching all
+    /// rewritten `.wtl` Super-Tiles and MVCC vectors into a **single** atomic CAS manifest commit!
     ///
     /// # Errors
-    /// Returns the first compaction or manifest error encountered.
+    /// Returns the first compaction, object-store, or manifest CAS error encountered.
     pub async fn compact_eligible_stripes(
         &mut self,
     ) -> Result<Vec<StripeCompactionResult>, CoreError> {
@@ -242,62 +258,126 @@ impl WarptileEngine {
             .filter(|(_, v)| v.needs_compaction())
             .map(|(s, _)| *s)
             .collect();
-        let mut results = Vec::with_capacity(eligible.len());
-        for stripe in eligible {
-            if let Some(res) = self
-                .compact_stripe(stripe, CompactionOptions { force: false })
-                .await?
-            {
-                results.push(res);
+        self.compact_stripes_batch(&eligible, CompactionOptions { force: false })
+            .await
+    }
+
+    pub(crate) async fn compact_stripes_batch(
+        &mut self,
+        stripes: &[SubjectStripeId],
+        options: CompactionOptions,
+    ) -> Result<Vec<StripeCompactionResult>, CoreError> {
+        if stripes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wal_snap_lsn = self.wal.last_lsn();
+        let mut staged_batch: Vec<StagedStripeCompaction> = Vec::with_capacity(stripes.len());
+        let mut results: Vec<StripeCompactionResult> = Vec::with_capacity(stripes.len());
+
+        for &stripe in stripes {
+            let Some(vector) = self.vectors.get(&stripe).cloned() else {
+                continue;
+            };
+            if matches!(
+                self.compactor.decide(&vector, options),
+                crate::compactor::CompactionDecision::Skip { .. }
+            ) {
+                continue;
             }
+            let (base_facts, previous_planes) = self.load_stripe_base_facts(stripe)?;
+            let wal_entries = self.clone_stripe_wal_entries(stripe, wal_snap_lsn);
+            let prev_folded = self.partitions.folded_lsn(stripe);
+            let folded_lsn = wal_snap_lsn.max(prev_folded);
+            let input = StripeCompactionInput {
+                stripe,
+                current_generation: self.partitions.generation(stripe),
+                vector,
+                base_facts,
+                previous_planes,
+                wal_entries,
+                folded_lsn,
+            };
+            let Some(res) = self.compactor.compact(&input, options)? else {
+                continue;
+            };
+
+            let mut uploaded_tiles: Vec<(WindowId, StripeStateRef)> =
+                Vec::with_capacity(res.tiles.len());
+            for (&window, encoded) in &res.tiles {
+                let object_key = fresh_wtl_object_key(DATA_PREFIX, window, stripe, res.generation)?;
+                let byte_len = len_u64(encoded.wtl_bytes.len(), ".wtl Super-Tile length")?;
+                let wtl_bytes = Bytes::from(encoded.wtl_bytes.clone());
+                put_create_bytes(&self.store, &object_key, encoded.wtl_bytes.clone()).await?;
+
+                let aux_column_key = if let Some(aux_bytes) = &encoded.aux_col_bytes {
+                    let uid = fresh_object_uid()?;
+                    let aux_key = format!(
+                        "{DATA_PREFIX}/tiles/c{:05}_w{:010}_g{:010}/s{:010}_gen{:010}_{uid}.wtl.col",
+                        window.contig.0,
+                        window.window_idx,
+                        stripe.stripe_group(),
+                        stripe.0,
+                        res.generation
+                    );
+                    put_create_bytes(&self.store, &aux_key, aux_bytes.clone()).await?;
+                    Some(aux_key)
+                } else {
+                    None
+                };
+
+                self.tile_cache.put_encoded_tile(
+                    object_key.clone(),
+                    wtl_bytes,
+                    encoded.aux_data.clone(),
+                )?;
+                uploaded_tiles.push((
+                    window,
+                    StripeStateRef {
+                        stripe,
+                        object_key,
+                        aux_column_key,
+                        generation: res.generation,
+                        folded_lsn,
+                        byte_len,
+                    },
+                ));
+            }
+
+            staged_batch.push(StagedStripeCompaction {
+                stripe,
+                generation: res.generation,
+                folded_lsn,
+                purged_vector: res.vector.clone(),
+                uploaded_tiles,
+                removed_windows: res.removed_windows.clone(),
+            });
+            results.push(res);
+        }
+
+        if !staged_batch.is_empty() {
+            self.flush_with_compactions(&staged_batch).await?;
         }
         Ok(results)
     }
 
-    fn apply_compaction_result(
-        &mut self,
-        stripe: SubjectStripeId,
-        folded_lsn: u64,
-        result: &StripeCompactionResult,
-        uploaded: Vec<(WindowId, StripeStateRef)>,
-    ) {
-        self.wal.drain_stripe(stripe);
-        self.vectors.insert(stripe, result.vector.clone());
-        self.dirty_vectors.insert(stripe);
-        self.staged
-            .compaction_generations
-            .insert(stripe, result.generation);
-        self.staged.folded_lsn.insert(stripe, folded_lsn);
-        let offset = stripe.offset_in_group();
-        for &window in &result.removed_windows {
-            self.states.remove(&(window, stripe));
-            let tile_id = SuperTileId::from_window_and_stripe(window, stripe);
-            if let Some(tile) = self.staged.super_tiles.get_mut(&tile_id) {
-                tile.stripes.remove(&offset);
-                if tile.stripes.is_empty() {
-                    self.staged.super_tiles.remove(&tile_id);
-                }
+    fn load_stripe_base_facts(&self, stripe: SubjectStripeId) -> Result<StripeBaseLoad, CoreError> {
+        let mut base_facts = BTreeMap::new();
+        let mut prev_planes = BTreeMap::new();
+        for window in self.partitions.compacted_windows_of_stripe(stripe) {
+            if let Some(sref) = self.partitions.tile_stripe_ref(window, stripe) {
+                let cached = self.tile_cache.get_or_load_tile(sref)?;
+                let facts_map =
+                    extract_facts_from_tile_view(stripe, &cached.view, cached.aux.as_deref())?;
+                let live_vec: Vec<Fact> = facts_map.keys().copied().collect();
+                prev_planes.insert(window, classify_live_planes(&live_vec));
+                base_facts.insert(window, facts_map);
             }
         }
-        for (window, state_ref) in uploaded {
-            if let Some(state) = result.states.get(&window) {
-                self.states.insert((window, stripe), state.clone());
-            }
-            let tile_id = SuperTileId::from_window_and_stripe(window, stripe);
-            let tile =
-                self.staged
-                    .super_tiles
-                    .entry(tile_id)
-                    .or_insert_with(|| SuperTileDescriptor {
-                        id: tile_id,
-                        stripes: BTreeMap::new(),
-                    });
-            tile.stripes.insert(offset, state_ref);
-        }
+        Ok((base_facts, prev_planes))
     }
 
-    fn clone_stripe_wal_entries(&self, stripe: SubjectStripeId) -> Vec<WalEntry> {
-        let view = self.wal.view();
+    fn clone_stripe_wal_entries(&self, stripe: SubjectStripeId, upper_lsn: u64) -> Vec<WalEntry> {
+        let view = self.wal.view_at(upper_lsn);
         let mut windows = view.windows_of_stripe(stripe);
         windows.insert(CATALOG_WINDOW);
         let mut entries: Vec<WalEntry> = windows

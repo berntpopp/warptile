@@ -1,62 +1,62 @@
 # Warptile
 
 **Warptile** (`warptile`) is an open-standards Rust storage and query engine
-designed for billion-sample genomic variant (VCF/GVCF/BCF) and pangenome data
-($N = 10^9$ subjects, $C = 3\text{–}5 \times 10^9$ multi-technology callsets and
-*de novo* assemblies).
+designed for billion-sample genomic variant (`VCFv4.2`–`v4.5` / `GVCF` / `BCFv2.2`)
+and pangenome (`rGFA` / `GAF`) cohorts ($N = 10^9$ subjects,
+$C = 3\text{–}5 \times 10^9$ multi-technology callsets and *de novo* assemblies).
 
 ## Three-Axis MVCC Architecture
 
 ```mermaid
 flowchart TB
     subgraph Ingest["Open-Standards Ingest (warptile-io)"]
-        VCF["VCFv4.2-v4.5 / GVCF / BCFv2.2 (noodles)"]
-        ASM["PAF / GAF de novo Assemblies (cg:Z: CIGAR)"]
-        RGFA["rGFA / GBZ Pangenome Walks & Novel Seq (VRS)"]
+        VCF["VCFv4.2-v4.5 / GVCF / BCFv2.2 (noodles, bounded headers)"]
+        ASM["PAF / GAF de novo Assemblies (-strand revcomp, S/H clips)"]
+        RGFA["rGFA Bidirected Per-Contig Snarls & Novel Seq (VRS)"]
     end
 
     subgraph Axis1["Axis 1 — Immutable Capsules (.warp / .blob, WiscKey Tier)"]
         WARP[".warp v1 Capsules (Lossless Clinical & Quantized Biobank)"]
         HDR["SHA-256 HeaderTemplateStore & Provenance Diff"]
-        C4GH["Crypt4GH-Compatible ChaCha20-Poly1305 (GDPR Shred)"]
-        PACK[".blob Packs (64 Capsules / Single-IOP GetRange)"]
+        ENC["WARPENC1 AEAD + AAD & 0600 FileEnvelopeKeyring (GDPR Shred)"]
+        PACK["Content-Addressed .blob Packs (64 Capsules, PutMode::Create)"]
         DIFF["Streaming CapsuleDiffer O(|Ev1| + |Ev2|)"]
     end
 
-    subgraph Catalog["Atomic MVCC Catalog & Compaction (warptile-catalog)"]
-        MNF["ManifestSnapshot (WMNF CAS via object_store)"]
-        WAL["ShardedMemWal (WWAL per Window x Stripe)"]
+    subgraph Catalog["Partitioned MVCC Catalog & Compaction (warptile-catalog)"]
+        MNF["Compact CAS Root Manifest + Partitioned KV (cs/subj/pack/tile/vec/ann)"]
+        WAL["Durable ShardedMemWal (WWAL Segments + Bounded L0 Backpressure)"]
         DV["StripeMvccVector (Inline <1 KiB / Puffin PFA1)"]
-        COMP["5%-Tombstone StripeCompactor (Single-Stripe Rewrite)"]
+        COMP["5%-Tombstone Batched StripeCompactor + Unreferenced Object GC"]
     end
 
-    subgraph Axis2["Axis 2 — Locus-Major Super-Tiles (.wtl, Hot Query Tier)"]
-        WTL[".wtl v1 Super-Tiles (64 kb Window x <=256 Stripes)"]
-        COI["coitrees BoundarySurrogate Directory (Zero Lookback)"]
-        PLANES["Common (>=512: PBWT/LD/Roaring) vs Rare (<512: MiniBlocks)"]
-        COL["Detached .wtl.col Sub-Columns & RankCellOverlay"]
-        ANN["Co-Partitioned .wtl.ann AlleleAnnotationTable"]
+    subgraph Axis2["Axis 2 — Locus-Major Super-Tiles (.wtl, Unified Cold/Hot Tier)"]
+        WTL[".wtl Super-Tiles + Zero-Copy SuperTileView (WTOC + SoA AlleleUid)"]
+        COI["Slim 16B-Node coitrees BoundaryIndex (Zero Lookback)"]
+        PLANES["Common (2W PBWT / 16-Hop Complement LD) vs RareMiniBlock v2 (~2.8B/singleton)"]
+        COL["Single-Framed Detached .wtl.col Sub-Columns & RankCellOverlay"]
+        ANN["Co-Partitioned .wtl.ann AlleleAnnotationTable (Unified 9-Class)"]
     end
 
-    subgraph Axis3["Axis 3 — Complement-BSI AN & L1 Cascade (warptile-stripe)"]
+    subgraph Axis3["Axis 3 — Complement-BSI AN & Register-Fused Cascade (warptile-stripe)"]
         BSI["Complement-Polarity 4-Band BSI (16 x 4 kb + XOR Deltas)"]
-        STAR["SpanningDeletion (*) & PAR/non-PAR Ploidy"]
-        L1["8-KiB L1 StripeBitset ANDNOT Precedence Cascade"]
+        STAR["SpanningDeletion (*) & PAR/non-PAR Vectorized Ploidy"]
+        L1["Register-Fused VPOPCNT + rayon Billion-Subject ANDNOT Cascade"]
         SOM["Physically Disjoint Somatic Partition (WSOM)"]
     end
 
     subgraph Export["Query & Export Surface"]
         ANOUT["Exact AC / AN_NON_STAR / STAR_AC / Concordance"]
-        ARROW["Apache Arrow RecordBatch (Consequence Pushdown)"]
-        PGEN["PLINK 2 .pgen Sparse Difflist + .pvar / .psam"]
-        VCFOUT["Lossless VCFv4.5 / BCFv2.2 & Cohort Summary"]
+        ARROW["Streaming 8,192-Row Apache Arrow RecordBatchReader"]
+        PGEN["C++ plink2-Conformant .pgen (vrtype 0/4/6/7) + .pvar / .psam"]
+        VCFOUT["Lossless VCFv4.5 (LAA/LAD/LPL) / BCFv2.2 & Cohort Summary"]
     end
 
     VCF --> WARP
     ASM --> WARP
     RGFA --> WARP
     WARP --- HDR
-    WARP --- C4GH
+    WARP --- ENC
     WARP --> PACK
     WARP --> DIFF
     DIFF --> WAL
@@ -83,84 +83,101 @@ flowchart TB
 ```
 
 - **Axis 1 — Immutable Callset & Assembly Capsules (`.warp`, WiscKey Blob Tier)**:
-  Self-contained `CallsetId(u64)` capsules packed up to `64` per `.blob` pack
-  (`WPBL\x01`) for single-IOP `GetRange` reads, seekable Zstd contig groups,
-  SHA-256 deduplicated `VcfHeaderTemplate`s, `Crypt4GH`-compatible 64-KiB
-  segmented `ChaCha20-Poly1305` envelopes for instant GDPR crypto-shredding,
-  `LosslessClinical` & `QuantizedBiobank` modes, `PafGafAssemblyCapsule`
-  (`AssemblyCapsule`), and an $O(|E_{v1}| + |E_{v2}|)$ streaming `CapsuleDiffer`.
-- **Axis 2 — Locus-Major `SubjectStripe` Super-Tiles (`.wtl`, Hot Query Tier)**:
+  Self-contained `CallsetId(u64)` capsules packed up to `64` per content-addressed
+  `.blob` pack (`WPBL\x01`, `PutMode::Create`) for single-IOP `GetRange` reads,
+  bounded streaming Zstd contig groups (`MAX_SECTION_BYTES = 128 MiB`), SHA-256
+  deduplicated `VcfHeaderTemplate`s, default-on `WARPENC1` 64-KiB segmented
+  `ChaCha20-Poly1305` AEAD envelopes binding `(callset_id, section_id)` in AAD
+  (including an encrypted contig directory and zeroizing `0600`
+  `FileEnvelopeKeyring` for persistent GDPR crypto-shredding), `LosslessClinical`
+  & `QuantizedBiobank` (`OTHER_ALT`) modes, `PafGafAssemblyCapsule`, and an
+  $O(|E_{v1}| + |E_{v2}|)$ streaming `CapsuleDiffer`.
+- **Axis 2 — Locus-Major `SubjectStripe` Super-Tiles (`.wtl`, Unified Query Tier)**:
   `SubjectStripeId = GlobalSubjectId >> 16` ($W = 65{,}536$ humans/stripe,
   `LocalSubjectId(u16)`), sparse `ModalitySlot(0..=7)` writing `0` bytes outside
   `AssayScope`, `64 kb` genomic / `rGFA`-snarl windows × up to `256` stripes,
-  `coitrees` boundary-crossing surrogates (zero leftward lookback), Super-Tile-local
-  Common (`k_stripe >= 512`: PBWT RLE / single-hop LD-difflist / Roaring) vs.
-  Rare (`k_stripe < 512`: `< 32 KiB` offset-indexed mini-blocks) split,
-  `SubthresholdAltWitness`, detached `FieldId(u32)` `.wtl.col` sub-columns and
-  `RankCellOverlay`s, and co-partitioned `.wtl.ann` `AlleleAnnotationTable`s.
-- **Axis 3 — Complement-Polarity BSI `AN`, Spanning Deletions (`*`) & Ploidy**:
-  Window-clipped 4-band callability stored as complement-polarity Roaring
-  bitplanes with per-subblock `is_complement` polarity flips, `16 × 4 kb`
-  checkpoints + sparse XOR deltas, `SpanningDeletion (*)` planes (`star_het`,
-  `star_hom`), `PAR`/`non-PAR` sex-karyotype rules, sparse `PloidyException`,
-  `chrM` `LogHeteroplasmy`, a physically disjoint Somatic partition (`WSOM\x01`),
-  and an 8-KiB L1-cache `StripeBitset` bitwise `ANDNOT` precedence cascade.
+  zero-copy `SuperTileView<Bytes>` backed by a `WTOC` section-offset directory and
+  6-column SoA `AlleleUid` table (`~66 µs` point query at `32,768` alleles), slim
+  `16 B`-node `coitrees` boundary-crossing surrogates, Common (`k_stripe >= 512`:
+  `2W = 131,072` phased-haplotype PBWT / 16-hop complement LD-difflist / Roaring +
+  `carriers \ pass` deficit) vs. columnar `RareMiniBlock` v2 (`k_stripe < 512`:
+  `32`-site checkpoints, FoR deltas, flat raw `u16` carriers, and cross-site
+  bit/nibble planes at **`~2.78 B/singleton`**), `SubthresholdAltWitness`,
+  single-framed detached `FieldId(u32)` `.wtl.col` sub-columns, and co-partitioned
+  `.wtl.ann` `AlleleAnnotationTable`s using a single canonical 9-class
+  `ConsequenceClass`/`ConsequenceSet`.
+- **Axis 3 — Complement-Polarity BSI `AN`, Spanning Deletions (`*`) & Cascade**:
+  Window-clipped 4-band callability encoded as complement-polarity Roaring
+  bitplanes with per-subblock `is_complement` flips, `16 × 4 kb` checkpoints +
+  sparse XOR deltas, `SpanningDeletion (*)` planes (`star_het`, `star_hom`),
+  vectorized Roaring `LocusPloidyMasks` (`PAR`/`non-PAR` sex karyotypes +
+  `PloidyException`), `chrM` `LogHeteroplasmy`, a physically disjoint Somatic
+  partition (`WSOM\x01`), and a zero-allocation register-fused `ANDNOT`
+  precedence cascade fanning out across `rayon` threads (**`~103 ms`** for
+  `15,259` stripes = `1,000,013,824` humans at 4 modalities on 4 vCPUs;
+  **`9.67 Gelem/s`**).
 
 ## Workspace Crates
 
 | Crate | Responsibility |
 | --- | --- |
-| `warptile-core` | Fixed-width wire newtypes, GA4GH VRS `sha512t24u` `AlleleUid`, `VCFv4.5` `LAA`/`LAD`/`LPL`, panic-free `WireWriter`/`WireCursor`, core traits |
-| `warptile-codec` | 3-byte `AlleleSnvCodec`, `EpochDeltaStream`, pure-Rust FSST + `IndelDictionaryCodec`, PBWT/LD-difflist/Roaring Common Plane, Rare `< 32 KiB` mini-blocks + `WitnessPlane`, `ComplementBsiWindow`, `SpanningDeletionPlane` |
-| `warptile-capsule` | `.warp` v1 reader/writer (`LosslessClinical` & `QuantizedBiobank`), `HeaderTemplateStore`, `ChaCha20EnvelopeCryptor`, `PafGafAssemblyCapsule`, streaming `CapsuleDiffer` |
-| `warptile-stripe` | `.wtl` v1 `SuperTile`, `coitrees` `BoundaryIndex`, detached `FieldId` `.wtl.col` + `RankCellOverlay`, `.wtl.ann` `AlleleAnnotationTable`, `SomaticPlane`, 8-KiB L1 `ANDNOT` cascade & `StripeCascadeBenchUnit` |
-| `warptile-catalog` | Atomic CAS `ManifestSnapshot` (`object_store` / `SlateDB`-ready `CatalogKvStore`), `.blob` packs, inline/Puffin `StripeMvccVector`, `ShardedMemWal`, 5%-tombstone `StripeCompactor`, `WarptileEngine` |
-| `warptile-io` | `noodles` VCFv4.2–v4.5 / GVCF / BCFv2.2 ingest & lossless/cohort export, `rGFA`/`GAF` snarl/walk mapper, Apache Arrow `RecordBatch` projection, PLINK 2 `.pgen` sparse `difflist` writer |
-| `warptile-cli` | `warptile` CLI binary implementing all 11 operational subcommands |
+| `warptile-core` | Fixed-width wire newtypes, GA4GH VRS `sha512t24u` `AlleleUid`, unified `ConsequenceClass`/`ConsequenceSet`, `VCFv4.5` `LAA`/`LAD`/`LPL`, panic-free `WireWriter`/`WireCursor`, core traits |
+| `warptile-codec` | 3-byte LUT `AlleleSnvCodec`, `EpochDeltaStream`, L1d-resident `14.5 KiB` `FsstSymbolTable` (`> 1.1 GiB/s` decompress), `2W` PBWT / 16-hop LD `CommonPlaneBlock`, columnar `RareMiniBlock` v2 + `WitnessPlane`, vectorized `ComplementBsiWindow` & `SpanningDeletionPlane` |
+| `warptile-capsule` | `.warp` v1 reader/writer, `HeaderTemplateStore`, `WARPENC1` AEAD + AAD `ChaCha20EnvelopeCryptor` & `0600` `FileEnvelopeKeyring` (`zeroize`), bounded Zstd decoder, `PafGafAssemblyCapsule`, streaming `CapsuleDiffer` |
+| `warptile-stripe` | `.wtl` `SuperTile` & zero-copy `SuperTileView<B>`, slim `coitrees` `BoundaryIndex`, single-framed `.wtl.col` `DetachedColumn` + `RankCellOverlay`, `.wtl.ann` `AlleleAnnotationTable`, `SomaticPlane`, register-fused `rayon` cascade & `StripeCascadeBenchUnit` |
+| `warptile-catalog` | Compact CAS `ManifestSnapshot` + partitioned KV (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`), `PutMode::Create` `.blob`/`.wtl` objects, durable `WWAL` `ShardedMemWal` with L0 backpressure, batched 5%-tombstone `StripeCompactor`, lazy LRU `SuperTileView` cache, GDPR shred scrub & GC |
+| `warptile-io` | `noodles` VCFv4.2–v4.5 / GVCF (`<NON_REF>`/`<*>`, haploid `PL`, `LAA=.`, `0/0` collapsing, symbolic SV `StructuralClaim`) / BCFv2.2 I/O, streaming bidirected per-contig `rGFA` & `-`-strand `GAF`, `8,192`-row streaming Arrow `RecordBatchReader`, C++ `plink2`-conformant `.pgen` (`vrtype` `{0, 4, 6, 7}`) |
+| `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all 11 subcommands |
 
 ## CLI Quickstart (11 Subcommands)
 
 Run `cargo run -p warptile-cli -- <subcommand> --help` for full option details.
+All store subcommands encrypt `.warp` capsules by default with `<store>/warptile_meta/keyring.wkey`
+(override with `--keyring <PATH>` or opt out with `--plaintext`) and serialize local mutations
+with an advisory lock on `<store>/warptile_meta/.write.lock`.
 
 | Subcommand | Purpose |
 | --- | --- |
-| `init` | Bootstrap a local Warptile MVCC store directory |
-| `ingest` | Ingest VCF/GVCF/BCF (or `rGFA`/`GAF`) into `.warp`/`.blob` and `WarptileEngine` |
-| `replace` | Atomically replace callset `v1 -> v2` via streaming `CapsuleDiffer` |
-| `delete` | GDPR tombstone deletion of a callset or subject (`--shred-subject`) |
-| `query` | Query allele carriers, sub-threshold `0/0` mosaicism witnesses, or consequence-filtered alleles |
-| `an` | Compute Three-Factor `AC` / `AN_NON_STAR` / `STAR_AC` summary and cross-tech concordance |
-| `annotate` | Attach or update `ConsequenceClass` annotations on `AlleleUid`s |
-| `export` | Export `vcf`, `bcf`, `arrow-json`, or PLINK 2 `pgen` (`.pgen`/`.pvar`/`.psam`) |
-| `compact` | Run single-stripe compaction for eligible (`>= 5%` tombstone) or targeted stripes |
-| `inspect` | Print MVCC manifest snapshot sequence, stripe statistics, callset count, and `.blob` packs |
-| `bench` | Execute an in-process `StripeCascadeBenchUnit` multi-stripe cascade micro-summary |
+| `init` | Bootstrap a local Warptile MVCC store directory and `0600` `keyring.wkey` |
+| `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags) |
+| `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer` |
+| `delete` | Retract a callset (`--callset-id`) or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
+| `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, or `consequence`-filtered alleles |
+| `an` | Compute Three-Factor `AC` / `AN_NON_STAR` / `STAR_AC` summary and cross-technology concordance |
+| `annotate` | Attach canonical 9-class `ConsequenceClass` annotations (`structural`, `repeat-expansion`, `loss-of-function`, etc.) |
+| `export` | Export single-callset or cohort `vcf`, `bcf`, `arrow-json`, or PLINK 2 `pgen` (`.pgen`/`.pvar`/`.psam`) |
+| `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes |
+| `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
+| `bench` | Execute an in-process `StripeCascadeBenchUnit` `rayon`-parallel (or `--single-thread`) cascade benchmark |
 
-Example workflow:
+Copy-paste runnable workflow:
 
 ```bash
 STORE=/tmp/warptile-demo
 
-# 1. Initialize store and inspect initial MVCC manifest
-warptile init --store "$STORE"
+# 1. Initialize encrypted store and inspect initial MVCC manifest
+warptile init --store "$STORE" --epoch 1
 warptile inspect --store "$STORE"
 
-# 2. Ingest a callset, replace v1 -> v2, annotate, and query AN / carriers
-warptile ingest --store "$STORE" --input sample_v1.vcf --subject 1 --modality hifi-wgs
-warptile replace --store "$STORE" --old-callset 1 --input sample_v2.vcf
-warptile annotate --store "$STORE" --allele-uid <64-byte-hex> --consequence missense
-warptile an --store "$STORE" --contig 1 --pos 100000 --allele-uid <64-byte-hex>
-warptile query --store "$STORE" --contig 1 --pos 100000 --allele-uid <64-byte-hex>
+# 2. Ingest WGS + targeted BED callsets, replace v1 -> v2, annotate, and query AN / carriers / consequences
+warptile ingest --store "$STORE" --input sample_v1.vcf --callset-id 1 --subject-id 1 --modality hifi-wgs --karyotype xy
+warptile ingest --store "$STORE" --input panel.vcf --callset-id 2 --subject-id 2 --modality targeted-amplicon --assay-scope panel.bed --resolution-pass panel.bed
+warptile replace --store "$STORE" --old-callset-id 1 --new-callset-id 3 --input sample_v2.vcf
+warptile annotate --store "$STORE" --contig chr1 --pos 101 --consequence missense,structural
+warptile an --store "$STORE" --contig chr1 --pos 101
+warptile query --store "$STORE" --mode carriers --contig chr1 --pos 101
+warptile query --store "$STORE" --mode consequence --contig chr1 --start 0 --end 1000 --consequence structural
 
-# 3. Export cohort views (VCF, BCF, Arrow JSON, PLINK 2 .pgen)
+# 3. Export single-callset and cohort views (VCF, BCF, Arrow JSON, PLINK 2 .pgen)
+warptile export --store "$STORE" --format vcf --callset-id 3 --output single_s1.vcf
 warptile export --store "$STORE" --format vcf --output cohort.vcf
 warptile export --store "$STORE" --format bcf --output cohort.bcf
-warptile export --store "$STORE" --format arrow-json --output cohort.arrow.json
-warptile export --store "$STORE" --format pgen --output cohort_plink
+warptile export --store "$STORE" --format arrow-json --consequence missense --output cohort.arrow.json
+warptile export --store "$STORE" --format pgen --output-prefix cohort_plink
 
-# 4. GDPR delete/shred, 5%-threshold single-stripe compaction, and cascade bench
-warptile delete --store "$STORE" --callset 2 --shred-subject
-warptile compact --store "$STORE"
+# 4. GDPR crypto-shred + sidecar scrub, .wtl stripe compaction, and 10^9-human cascade benchmark
+warptile delete --store "$STORE" --callset-id 2 --shred-subject 2
+warptile compact --store "$STORE" --force
 warptile bench --stripes 15259 --modalities 4
 ```
 
@@ -183,27 +200,30 @@ make bench      # Quick Criterion smoke run across all benchmark suites
 
 ```bash
 # Quick smoke run across codec, capsule, and billion-subject cascade suites
-cargo bench -p warptile-codec --bench sfs_postings -- --quick
-cargo bench -p warptile-capsule --bench capsule_differ -- --quick
-cargo bench -p warptile-stripe --bench billion_subject_cascade -- --quick
+cargo bench --locked -p warptile-codec --bench sfs_postings -- --quick
+cargo bench --locked -p warptile-capsule --bench capsule_differ -- --quick
+cargo bench --locked -p warptile-stripe --bench billion_subject_cascade -- --quick
 
 # Full Criterion statistical sampling (omit -- --quick)
-cargo bench -p warptile-codec --bench sfs_postings
-cargo bench -p warptile-capsule --bench capsule_differ
-cargo bench -p warptile-stripe --bench billion_subject_cascade
+cargo bench --locked -p warptile-codec --bench sfs_postings
+cargo bench --locked -p warptile-capsule --bench capsule_differ
+cargo bench --locked -p warptile-stripe --bench billion_subject_cascade
 ```
 
-- `sfs_postings`: SFS compression ratios (`bytes/carrier`) and encode/decode
-  throughput across Singleton (`k=1`), Ultra-Rare (`k=10`), Rare (`k=250`),
-  Common LD-correlated (`k=2,000`), and Common dense (`k≈20,000`, PBWT/LD/Roaring);
-  3-byte `AlleleSnvCodec`; `EpochDeltaStream`; pure-Rust FSST DNA indels; and
-  `ComplementBsiWindow::callable_bitmap_at` (`is_complement` polarity flip).
+- `sfs_postings`: SFS compression ratios (`bytes/carrier`) and throughput across
+  `RareMiniBlock` v2 Singleton (`k=1`, **`~2.78 B/carrier`**), Ultra-Rare (`k=10`),
+  and Rare (`k=250`), plus `CommonPlaneBlock` (`k=2,000` 16-hop complement LD &
+  `k≈20,000` `2W` PBWT at **`~0.34–0.46 B/carrier`**), LUT `AlleleSnvCodec`,
+  `EpochDeltaStream`, L1d `FsstSymbolTable` (**`> 1.1 GiB/s`** decompress), and
+  vectorized `ComplementBsiWindow`.
 - `capsule_differ`: $O(|E_{v1}| + |E_{v2}|)$ `CapsuleDiffer::diff_replace`,
   `diff_delete`, and streaming `diff_readers` at `1,000` and `10,000` records
-  (`1%` mutated) plus `.warp` v1 `LosslessClinical` vs `QuantizedBiobank` I/O.
-- `billion_subject_cascade`: single-stripe (`65,536` humans) L1 cascade,
-  `SuperTile::query_locus_an` Complement-BSI + cascade, and full `15,259`-stripe
-  (**`1,000,013,824` humans**, $N = 10^9$) multi-tech `ANDNOT` cascade runs.
+  (`1%` mutated) plus `.warp` v1 `LosslessClinical` vs. `QuantizedBiobank` I/O.
+- `billion_subject_cascade`: single-stripe (`65,536` humans) register-fused L1
+  cascade (`~27 µs` 4-mod), zero-copy `SuperTileView<Bytes>` `32,768`-allele
+  point query (`~66 µs`), and full `15,259`-stripe (**`1,000,013,824` humans**,
+  $N = 10^9$) single-threaded & `rayon`-parallel multi-technology `ANDNOT`
+  cascade runs.
 
 ## Binary Format Specifications
 

@@ -88,6 +88,36 @@ pub trait EnvelopeCryptor: Send + Sync {
     /// Returns [`CoreError::CryptoShredded`] or [`CoreError::DecryptionFailed`] if unavailable.
     fn decrypt(&self, subject: GlobalSubjectId, envelope: &[u8]) -> Result<Vec<u8>, CoreError>;
 
+    /// Encrypts `plaintext` with explicit Additional Authenticated Data (e.g. `(callset_id, section_id)`).
+    ///
+    /// Default implementations fall back to [`Self::encrypt`]; production implementations should
+    /// bind `aad` into the AEAD tag to prevent cross-section / cross-callset ciphertext splicing.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::CryptoShredded`] if the subject KEK was destroyed or encryption fails.
+    fn encrypt_with_aad(
+        &self,
+        subject: GlobalSubjectId,
+        plaintext: &[u8],
+        _aad: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        self.encrypt(subject, plaintext)
+    }
+
+    /// Decrypts `envelope` verifying explicit Additional Authenticated Data `aad`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::CryptoShredded`] or [`CoreError::DecryptionFailed`] if unavailable
+    /// or if `aad` does not match.
+    fn decrypt_with_aad(
+        &self,
+        subject: GlobalSubjectId,
+        envelope: &[u8],
+        _aad: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        self.decrypt(subject, envelope)
+    }
+
     /// Permanently destroys the subject's key-encryption key (instant GDPR crypto-shredding).
     ///
     /// # Errors

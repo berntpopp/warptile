@@ -2,9 +2,12 @@
 //! sequence ingestion producing content-addressed VRS [`AlleleUid`]s with zero node-splitting.
 
 mod gaf;
+mod snarl;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{BufRead, Cursor};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor, Read};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
@@ -13,16 +16,20 @@ use warptile_core::{
 };
 
 pub use self::gaf::{
-    GafWalkRecord, NOVEL_PREVIEW_MAX_BP, ingest_gaf_walks, novel_assembly_record, parse_gaf_line,
-    parse_gaf_path,
+    GafWalkRecord, NOVEL_PREVIEW_MAX_BP, ingest_gaf_reader, ingest_gaf_walks,
+    novel_assembly_record, parse_gaf_line, parse_gaf_path,
 };
+use self::snarl::{detect_graph_snarls, extract_snarl_subwalk};
+
+/// Maximum single line length (`64 MiB`) permitted while streaming `rGFA` or `GAF` files.
+pub const MAX_RGFA_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// One `rGFA` segment (`S` line) with optional `SN:Z:`, `SO:i:`, and `SR:i:` stable coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RgfaSegment {
-    /// Numeric node identifier used in [`OrientedNodeStep`].
+    /// Collision-free numeric node identifier used in [`OrientedNodeStep`].
     pub id: u64,
-    /// Original segment name from the `rGFA` file (e.g., `"s1"`).
+    /// Original segment name from the `rGFA` file (e.g., `"s1"`, `"S1"`, `"1"`).
     pub name: String,
     /// Segment DNA sequence (uppercase ASCII).
     pub sequence: Vec<u8>,
@@ -34,7 +41,7 @@ pub struct RgfaSegment {
     pub stable_rank: Option<u32>,
 }
 
-/// One directed `rGFA` link (`L` line).
+/// One bidirected `rGFA` link (`L` line).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RgfaLink {
     /// Source node identifier.
@@ -66,7 +73,7 @@ pub struct RgfaWalk {
     pub steps: Vec<OrientedNodeStep>,
 }
 
-/// A detected snarl bubble bounded by two rank-0 reference spine nodes.
+/// A detected snarl bubble bounded by two rank-0 reference spine nodes on the same `SN:Z:` contig.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnarlSite {
     /// Canonical [`LocusAnchor::GraphSnarl`] boundary pair.
@@ -77,27 +84,28 @@ pub struct SnarlSite {
     pub internal_nodes: Vec<u64>,
 }
 
-/// In-memory `rGFA` pangenome graph supporting immutable snarl detection and walk projection.
+/// In-memory `rGFA` pangenome graph supporting immutable bidirected snarl detection and walk
+/// projection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RgfaGraph {
     /// `pggname` coordinate-system digest identifying this graph.
     pub coord_system: CoordSystemDigest,
-    /// Segments keyed by numeric node ID.
+    /// Segments keyed by collision-free numeric node ID.
     pub segments: BTreeMap<u64, RgfaSegment>,
-    /// Segment name lookup table.
+    /// Collision-free segment name lookup table (`"s1"`, `"S1"`, `"1"` map to distinct IDs).
     pub name_to_id: BTreeMap<String, u64>,
-    /// Directed edges (`L` lines).
+    /// Bidirected edges (`L` lines).
     pub links: Vec<RgfaLink>,
     /// Parsed paths and haplotype walks (`P` and `W` lines).
     pub walks: Vec<RgfaWalk>,
 }
 
 impl RgfaGraph {
-    /// Parses an `rGFA` stream containing `S`, `L`, `P`, and `W` lines.
+    /// Streams and parses an `rGFA` [`BufRead`] containing `S`, `L`, `P`, and `W` lines.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on I/O or malformed `rGFA` records.
-    pub fn parse<R: BufRead>(reader: R, graph_descriptor: &str) -> Result<Self, CoreError> {
+    pub fn parse<R: BufRead>(mut reader: R, graph_descriptor: &str) -> Result<Self, CoreError> {
         let mut graph = Self {
             coord_system: CoordSystemDigest::from_descriptor(graph_descriptor),
             segments: BTreeMap::new(),
@@ -105,11 +113,12 @@ impl RgfaGraph {
             links: Vec::new(),
             walks: Vec::new(),
         };
+        let mut allocated_ids: BTreeSet<u64> = BTreeSet::new();
         let mut raw_links: Vec<Vec<String>> = Vec::new();
         let mut raw_walks: Vec<(char, Vec<String>)> = Vec::new();
 
-        for line_res in reader.lines() {
-            let line = line_res.map_err(|e| CoreError::Storage(format!("rGFA read: {e}")))?;
+        let mut line = String::new();
+        while read_bounded_line(&mut reader, &mut line, MAX_RGFA_LINE_BYTES, "rGFA")? > 0 {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -117,7 +126,7 @@ impl RgfaGraph {
             let cols: Vec<&str> = trimmed.split('\t').collect();
             let rec_type = cols.first().copied().unwrap_or_default();
             match rec_type {
-                "S" => graph.parse_segment(&cols)?,
+                "S" => graph.parse_segment(&cols, &mut allocated_ids)?,
                 "L" => raw_links.push(cols.into_iter().map(str::to_owned).collect()),
                 "P" => raw_walks.push(('P', cols.into_iter().map(str::to_owned).collect())),
                 "W" => raw_walks.push(('W', cols.into_iter().map(str::to_owned).collect())),
@@ -125,16 +134,34 @@ impl RgfaGraph {
             }
         }
         for cols in &raw_links {
-            graph.parse_link(cols)?;
+            graph.parse_link(cols, &mut allocated_ids)?;
         }
         for (kind, cols) in &raw_walks {
             match kind {
-                'P' => graph.parse_path(cols)?,
-                'W' => graph.parse_walk(cols)?,
+                'P' => graph.parse_path(cols, &mut allocated_ids)?,
+                'W' => graph.parse_walk(cols, &mut allocated_ids)?,
                 _ => {}
             }
         }
         Ok(graph)
+    }
+
+    /// Alias for [`Self::parse`] streaming an `rGFA` from any [`BufRead`] reader.
+    ///
+    /// # Errors
+    /// Propagates [`Self::parse`] errors.
+    pub fn from_reader<R: BufRead>(reader: R, graph_descriptor: &str) -> Result<Self, CoreError> {
+        Self::parse(reader, graph_descriptor)
+    }
+
+    /// Streams an `rGFA` file from disk via [`BufReader`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on file open failure or propagates [`Self::parse`] errors.
+    pub fn from_path(path: &Path, graph_descriptor: &str) -> Result<Self, CoreError> {
+        let file = File::open(path)
+            .map_err(|e| CoreError::Storage(format!("open rGFA {}: {e}", path.display())))?;
+        Self::parse(BufReader::new(file), graph_descriptor)
     }
 
     /// Parses an `rGFA` string slice.
@@ -151,70 +178,17 @@ impl RgfaGraph {
         self.segments.len()
     }
 
-    /// Resolves a segment name to its numeric node ID.
+    /// Resolves a segment name to its collision-free numeric node ID.
     #[must_use]
     pub fn resolve_node_id(&self, name: &str) -> Option<u64> {
         self.name_to_id.get(name).copied()
     }
 
-    /// Detects simple snarl bubbles anchored on `SR:i:0` reference spine nodes.
+    /// Decomposes snarl bubbles separately per `SN:Z:` contig on the bidirected `(node, orient)`
+    /// graph, preserving reverse-orientation inversion edges, nested snarls, and cyclic walks.
     #[must_use]
     pub fn detect_snarls(&self) -> Vec<SnarlSite> {
-        let mut spine: Vec<&RgfaSegment> = self
-            .segments
-            .values()
-            .filter(|s| s.stable_rank == Some(0))
-            .collect();
-        spine.sort_by(|a, b| {
-            a.stable_name
-                .cmp(&b.stable_name)
-                .then_with(|| a.stable_offset.cmp(&b.stable_offset))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let spine_pos: BTreeMap<u64, usize> = spine
-            .iter()
-            .enumerate()
-            .map(|(idx, seg)| (seg.id, idx))
-            .collect();
-        let mut adj: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        for link in &self.links {
-            adj.entry(link.from_node).or_default().push(link.to_node);
-        }
-
-        let mut snarls = Vec::new();
-        for (idx, start_seg) in spine.iter().enumerate() {
-            let Some(neighbors) = adj.get(&start_seg.id) else {
-                continue;
-            };
-            if neighbors.len() < 2 {
-                continue;
-            }
-            if let Some((end_idx, internal)) =
-                find_snarl_convergence(start_seg.id, idx, &adj, &spine_pos)
-                && let Some(end_seg) = spine.get(end_idx)
-            {
-                let ref_walk: Vec<OrientedNodeStep> = spine
-                    .get(idx..=end_idx)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|s| OrientedNodeStep {
-                        node_id: s.id,
-                        reverse: false,
-                    })
-                    .collect();
-                snarls.push(SnarlSite {
-                    anchor: LocusAnchor::GraphSnarl {
-                        start_node_id: start_seg.id,
-                        start_orient_rev: false,
-                        end_node_id: end_seg.id,
-                        end_orient_rev: false,
-                    },
-                    ref_walk,
-                    internal_nodes: internal,
-                });
-            }
-        }
-        snarls
+        detect_graph_snarls(self)
     }
 
     /// Builds a [`CapsuleVariantRecord`] carrying [`AllelePayload::GraphWalk`].
@@ -292,16 +266,42 @@ impl RgfaGraph {
         records
     }
 
-    fn parse_segment(&mut self, cols: &[&str]) -> Result<(), CoreError> {
+    fn intern_node_name(&mut self, name: &str, allocated_ids: &mut BTreeSet<u64>) -> u64 {
+        if let Some(&existing) = self.name_to_id.get(name) {
+            return existing;
+        }
+        let preferred = preferred_node_id(name);
+        let chosen = if preferred != 0 && !allocated_ids.contains(&preferred) {
+            preferred
+        } else {
+            let mut candidate = hash_verbatim_node_id(name);
+            while candidate == 0 || allocated_ids.contains(&candidate) {
+                candidate = candidate.wrapping_add(1);
+            }
+            candidate
+        };
+        allocated_ids.insert(chosen);
+        self.name_to_id.insert(name.to_owned(), chosen);
+        chosen
+    }
+
+    fn parse_segment(
+        &mut self,
+        cols: &[&str],
+        allocated_ids: &mut BTreeSet<u64>,
+    ) -> Result<(), CoreError> {
         let name = cols
             .get(1)
             .copied()
             .ok_or_else(|| CoreError::Codec("rGFA S line missing segment name".to_owned()))?;
+        if name.is_empty() {
+            return Err(CoreError::Codec("rGFA S segment name is empty".to_owned()));
+        }
         let seq_str = cols
             .get(2)
             .copied()
             .ok_or_else(|| CoreError::Codec("rGFA S line missing sequence".to_owned()))?;
-        let id = derive_node_id(name);
+        let id = self.intern_node_name(name, allocated_ids);
         let mut stable_name = None;
         let mut stable_offset = None;
         let mut stable_rank = None;
@@ -320,7 +320,6 @@ impl RgfaGraph {
                 );
             }
         }
-        self.name_to_id.insert(name.to_owned(), id);
         self.segments.insert(
             id,
             RgfaSegment {
@@ -335,7 +334,11 @@ impl RgfaGraph {
         Ok(())
     }
 
-    fn parse_link(&mut self, cols: &[String]) -> Result<(), CoreError> {
+    fn parse_link(
+        &mut self,
+        cols: &[String],
+        allocated_ids: &mut BTreeSet<u64>,
+    ) -> Result<(), CoreError> {
         let from_name = cols
             .get(1)
             .map(String::as_str)
@@ -354,12 +357,8 @@ impl RgfaGraph {
             .ok_or_else(|| CoreError::Codec("rGFA L line missing to_orient".to_owned()))?;
         let overlap = cols.get(5).cloned().unwrap_or_else(|| "0M".to_owned());
 
-        let from_node = self
-            .resolve_node_id(from_name)
-            .unwrap_or_else(|| derive_node_id(from_name));
-        let to_node = self
-            .resolve_node_id(to_name)
-            .unwrap_or_else(|| derive_node_id(to_name));
+        let from_node = self.intern_node_name(from_name, allocated_ids);
+        let to_node = self.intern_node_name(to_name, allocated_ids);
         self.links.push(RgfaLink {
             from_node,
             from_reverse: parse_orient_sign(from_orient)?,
@@ -370,7 +369,11 @@ impl RgfaGraph {
         Ok(())
     }
 
-    fn parse_path(&mut self, cols: &[String]) -> Result<(), CoreError> {
+    fn parse_path(
+        &mut self,
+        cols: &[String],
+        allocated_ids: &mut BTreeSet<u64>,
+    ) -> Result<(), CoreError> {
         let name = cols
             .get(1)
             .cloned()
@@ -393,9 +396,7 @@ impl RgfaGraph {
                     "rGFA P segment token missing +/- orientation: {token:?}"
                 )));
             };
-            let node_id = self
-                .resolve_node_id(seg_name)
-                .unwrap_or_else(|| derive_node_id(seg_name));
+            let node_id = self.intern_node_name(seg_name, allocated_ids);
             steps.push(OrientedNodeStep { node_id, reverse });
         }
         self.walks.push(RgfaWalk {
@@ -409,7 +410,11 @@ impl RgfaGraph {
         Ok(())
     }
 
-    fn parse_walk(&mut self, cols: &[String]) -> Result<(), CoreError> {
+    fn parse_walk(
+        &mut self,
+        cols: &[String],
+        allocated_ids: &mut BTreeSet<u64>,
+    ) -> Result<(), CoreError> {
         let sample = cols
             .get(1)
             .cloned()
@@ -428,6 +433,11 @@ impl RgfaGraph {
             .get(6)
             .map(String::as_str)
             .ok_or_else(|| CoreError::Codec("rGFA W line missing walk column".to_owned()))?;
+
+        // Pre-intern walk segment names so unregistered walk nodes remain collision-free too.
+        for seg_name in walk_str.split(['>', '<']).filter(|s| !s.is_empty()) {
+            let _ = self.intern_node_name(seg_name, allocated_ids);
+        }
         let steps = parse_gaf_path(walk_str, self)?;
         self.walks.push(RgfaWalk {
             sample,
@@ -441,20 +451,30 @@ impl RgfaGraph {
     }
 }
 
-pub(super) fn derive_node_id(name: &str) -> u64 {
+fn preferred_node_id(name: &str) -> u64 {
     let numeric = name
         .strip_prefix('s')
         .or_else(|| name.strip_prefix('S'))
         .unwrap_or(name);
-    if let Ok(id) = numeric.parse::<u64>() {
+    if !numeric.is_empty()
+        && (!numeric.starts_with('0') || numeric == "0")
+        && numeric.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(id) = numeric.parse::<u64>()
+        && id != 0
+    {
         return id;
     }
+    hash_verbatim_node_id(name)
+}
+
+pub(super) fn hash_verbatim_node_id(name: &str) -> u64 {
     let digest = sha512t24u(name.as_bytes());
     let arr: [u8; 8] = digest
         .get(..8)
         .and_then(|s| s.try_into().ok())
-        .unwrap_or([0; 8]);
-    u64::from_le_bytes(arr)
+        .unwrap_or([1; 8]);
+    let raw = u64::from_le_bytes(arr);
+    if raw == 0 { 1 } else { raw }
 }
 
 pub(super) fn parse_orient_sign(s: &str) -> Result<bool, CoreError> {
@@ -481,61 +501,31 @@ pub(super) fn anchor_from_steps(steps: &[OrientedNodeStep]) -> LocusAnchor {
     }
 }
 
-fn find_snarl_convergence(
-    start_id: u64,
-    start_idx: usize,
-    adj: &BTreeMap<u64, Vec<u64>>,
-    spine_pos: &BTreeMap<u64, usize>,
-) -> Option<(usize, Vec<u64>)> {
-    let mut visited = BTreeSet::new();
-    let mut internal = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    let mut branch_end: Option<usize> = None;
-
-    for &next in adj.get(&start_id)? {
-        if let Some(&pos) = spine_pos.get(&next) {
-            if pos > start_idx.saturating_add(1) {
-                branch_end = Some(branch_end.map_or(pos, |cur| cur.min(pos)));
-            }
-        } else if visited.insert(next) {
-            internal.insert(next);
-            queue.push_back(next);
-        }
+pub(super) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+    context: &str,
+) -> Result<usize, CoreError> {
+    out.clear();
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut raw = Vec::new();
+    let n = reader
+        .take(limit)
+        .read_until(b'\n', &mut raw)
+        .map_err(|e| CoreError::Storage(format!("{context} read: {e}")))?;
+    if n > max_bytes {
+        return Err(CoreError::Codec(format!(
+            "{context} line exceeds maximum permitted length ({max_bytes} bytes)"
+        )));
     }
-    while let Some(node) = queue.pop_front() {
-        if let Some(neighbors) = adj.get(&node) {
-            for &next in neighbors {
-                if let Some(&pos) = spine_pos.get(&next) {
-                    if pos > start_idx {
-                        branch_end = Some(branch_end.map_or(pos, |cur| cur.min(pos)));
-                    }
-                } else if visited.insert(next) {
-                    internal.insert(next);
-                    queue.push_back(next);
-                }
-            }
-        }
+    if n == 0 {
+        return Ok(0);
     }
-    branch_end.map(|e| (e, internal.into_iter().collect()))
-}
-
-fn extract_snarl_subwalk(
-    walk: &[OrientedNodeStep],
-    anchor: &LocusAnchor,
-) -> Option<Vec<OrientedNodeStep>> {
-    let LocusAnchor::GraphSnarl {
-        start_node_id,
-        end_node_id,
-        ..
-    } = *anchor
-    else {
-        return None;
-    };
-    let start_pos = walk.iter().position(|s| s.node_id == start_node_id)?;
-    let rel_end = walk
-        .get(start_pos..)?
-        .iter()
-        .position(|s| s.node_id == end_node_id)?;
-    walk.get(start_pos..=start_pos.saturating_add(rel_end))
-        .map(<[OrientedNodeStep]>::to_vec)
+    let text = String::from_utf8(raw)
+        .map_err(|e| CoreError::Codec(format!("{context} invalid UTF-8 line: {e}")))?;
+    *out = text;
+    Ok(n)
 }

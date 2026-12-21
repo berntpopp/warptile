@@ -10,12 +10,13 @@ pub mod oracle_query;
 
 use std::collections::BTreeMap;
 
-use warptile_catalog::{AlleleConsequence, EngineConfig, QueryPolicy};
+use warptile_catalog::{ConsequenceClass, EngineConfig, QueryPolicy};
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CapsuleVariantRecord, CatalogEpochId,
-    ContigId, ContigPloidyKind, CoordSystemDigest, FieldId, GenotypeCall, GlobalSubjectId,
-    LocalSubjectId, LocusAnchor, LogMicroVaf, ModalitySlot, ParIntervals, PartitionKind, PhaseInfo,
-    PloidyException, SubjectStripeId, SuperTileId, WindowId,
+    AlleleFlags, AllelePayload, AlleleUid, CONSEQUENCE_CLASS_COUNT, CallabilityBand,
+    CapsuleVariantRecord, CatalogEpochId, ContigId, ContigPloidyKind, CoordSystemDigest, FieldId,
+    GenotypeCall, GlobalSubjectId, LocalSubjectId, LocusAnchor, LogMicroVaf, ModalitySlot,
+    ParIntervals, PartitionKind, PhaseInfo, PloidyException, SubjectStripeId, SuperTileId,
+    WindowId,
 };
 
 /// Autosomal test contig.
@@ -27,19 +28,8 @@ pub const CHRY: ContigId = ContigId(24);
 /// Mitochondrial test contig.
 pub const CHRM: ContigId = ContigId(25);
 
-/// All ten functional consequence variants supported by `AlleleConsequence`.
-pub const ALL_CONSEQUENCES: [AlleleConsequence; 10] = [
-    AlleleConsequence::StopGained,
-    AlleleConsequence::Frameshift,
-    AlleleConsequence::SpliceSite,
-    AlleleConsequence::Missense,
-    AlleleConsequence::Synonymous,
-    AlleleConsequence::InframeIndel,
-    AlleleConsequence::Utr,
-    AlleleConsequence::Intronic,
-    AlleleConsequence::Intergenic,
-    AlleleConsequence::Regulatory,
-];
+/// All nine canonical functional consequence variants supported by `ConsequenceClass`.
+pub const ALL_CONSEQUENCES: [ConsequenceClass; CONSEQUENCE_CLASS_COUNT] = ConsequenceClass::ALL;
 
 /// Detached column fields exercised by the state machine.
 pub const TRACKED_FIELDS: [FieldId; 4] = [
@@ -197,6 +187,7 @@ impl Universe {
                 min_dp: 10,
             },
             commit_retries: 8,
+            ..EngineConfig::default()
         }
     }
 

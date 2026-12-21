@@ -1,19 +1,24 @@
-//! CRC32 framing helpers, error adapters, and serde map adapters shared by catalog formats.
-//!
-//! Every catalog object (`.wcs` stripe states, detached column payloads, fact sidecars) is
-//! wrapped in a frame of the form `magic (8 B) | body_len (u64) | body | crc32(body) (u32)`.
+//! CRC32 framing helpers, collision-free object IDs, `PutMode::Create` upload helper,
+//! error adapters, and serde map adapters shared by catalog formats.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use object_store::path::Path;
+use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest as _, Sha256};
 use warptile_core::CoreError;
+pub use warptile_core::wire::MAGIC_WAL_V1;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 
-/// Magic header for compacted per-`(WindowId, SubjectStripeId)` catalog stripe states.
-pub const MAGIC_STRIPE_STATE_V1: [u8; 8] = *b"WCSS\x01\x00\x00\x00";
-/// Magic header for durable `MemWAL` segments.
-pub const MAGIC_WAL_SEGMENT_V1: [u8; 8] = *b"WWAL\x01\x00\x00\x00";
+/// Backward-compatible alias for [`MAGIC_WAL_V1`].
+pub const MAGIC_WAL_SEGMENT_V1: [u8; 8] = MAGIC_WAL_V1;
+/// Magic header for CRC32-framed catalog KV partition blobs (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).
+pub const MAGIC_KV_PARTITION_V1: [u8; 8] = *b"WKVP\x01\x00\x00\x00";
+/// Magic header for optional auxiliary catalog fidelity metadata stored inside a `.wtl.col` cell.
+pub const MAGIC_TILE_AUX_V1: [u8; 8] = *b"WAUX\x01\x00\x00\x00";
 
 /// Converts a `serde_json` failure into [`CoreError::Codec`].
 pub(crate) fn json_err(err: &serde_json::Error) -> CoreError {
@@ -38,6 +43,57 @@ pub(crate) fn len_u32(len: usize, context: &'static str) -> Result<u32, CoreErro
 /// Converts an explicit `u64` wire length into a `usize` buffer length.
 pub(crate) fn to_usize(value: u64, context: &'static str) -> Result<usize, CoreError> {
     usize::try_from(value).map_err(|_| CoreError::IntegerOverflow { context })
+}
+
+/// Generates a 128-bit cryptographically random collision-free hex token for immutable object keys.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] if the OS CSPRNG fails.
+pub fn fresh_object_uid() -> Result<String, CoreError> {
+    let mut raw = [0_u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| CoreError::Storage(format!("getrandom failure: {e}")))?;
+    Ok(hex_encode(&raw))
+}
+
+/// Computes the 32-byte SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Computes the 64-character lowercase hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&sha256_bytes(bytes))
+}
+
+/// Writes an immutable object to `store` strictly using `PutMode::Create` (`put_if_absent`).
+///
+/// # Errors
+/// Returns [`CoreError::CasConflict`] if `key` already exists, or [`CoreError::Storage`] on I/O failure.
+pub(crate) async fn put_create_bytes(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<(), CoreError> {
+    match store
+        .put_opts(
+            &Path::from(key),
+            PutPayload::from(bytes),
+            PutOptions::from(PutMode::Create),
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(object_store::Error::AlreadyExists { .. }) => Err(CoreError::CasConflict {
+            expected: 0,
+            actual: 1,
+        }),
+        Err(e) => Err(store_err(&e)),
+    }
 }
 
 /// Wraps raw `body` bytes in a `magic | len | body | crc32` frame.
@@ -134,9 +190,6 @@ pub fn hex_decode(text: &str) -> Result<Vec<u8>, CoreError> {
 }
 
 /// Serde adapter serializing a `BTreeMap` as an ordered sequence of `(key, value)` pairs.
-///
-/// JSON objects only admit string keys; this adapter keeps structured keys (`SuperTileId`,
-/// `(WindowId, ModalitySlot)`, ...) losslessly exportable.
 pub mod map_as_vec {
     use super::BTreeMap;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -176,16 +229,16 @@ mod tests {
 
     #[test]
     fn frame_roundtrip_and_error_cases() {
-        let framed = encode_frame(MAGIC_STRIPE_STATE_V1, b"hello-catalog").unwrap();
+        let framed = encode_frame(MAGIC_KV_PARTITION_V1, b"hello-catalog").unwrap();
         assert_eq!(
-            decode_frame(MAGIC_STRIPE_STATE_V1, &framed).unwrap(),
+            decode_frame(MAGIC_KV_PARTITION_V1, &framed).unwrap(),
             b"hello-catalog"
         );
 
         let mut bad_magic = framed.clone();
         bad_magic[0] ^= 0xFF;
         assert!(matches!(
-            decode_frame(MAGIC_STRIPE_STATE_V1, &bad_magic),
+            decode_frame(MAGIC_KV_PARTITION_V1, &bad_magic),
             Err(CoreError::InvalidMagic { .. })
         ));
 
@@ -193,20 +246,20 @@ mod tests {
         let mid = bad_crc.len() / 2;
         bad_crc[mid] ^= 0x01;
         assert!(matches!(
-            decode_frame(MAGIC_STRIPE_STATE_V1, &bad_crc),
+            decode_frame(MAGIC_KV_PARTITION_V1, &bad_crc),
             Err(CoreError::ChecksumMismatch { .. })
         ));
 
         let mut trailing = framed;
         trailing.push(0);
         assert!(matches!(
-            decode_frame(MAGIC_STRIPE_STATE_V1, &trailing),
+            decode_frame(MAGIC_KV_PARTITION_V1, &trailing),
             Err(CoreError::Codec(_))
         ));
     }
 
     #[test]
-    fn hex_roundtrip_and_rejects_invalid() {
+    fn hex_and_uid_roundtrip() {
         let bytes = [0x00, 0x0f, 0xa5, 0xff];
         let encoded = hex_encode(&bytes);
         assert_eq!(encoded, "000fa5ff");
@@ -214,5 +267,7 @@ mod tests {
         assert_eq!(hex_decode("000FA5FF").unwrap(), bytes);
         assert!(matches!(hex_decode("abc"), Err(CoreError::Codec(_))));
         assert!(matches!(hex_decode("zz"), Err(CoreError::Codec(_))));
+        let uid = fresh_object_uid().unwrap();
+        assert_eq!(uid.len(), 32);
     }
 }

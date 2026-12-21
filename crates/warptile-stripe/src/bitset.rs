@@ -8,6 +8,12 @@ use warptile_core::{CoreError, LocalSubjectId};
 /// Number of `u64` words in a [`StripeBitset`] (`1024 * 64 = 65,536` subjects).
 pub const STRIPE_WORDS: usize = 1024;
 
+/// Static all-zero [`StripeBitset`] usable as a zero-allocation borrowed empty mask.
+pub static EMPTY_STRIPE_BITSET: StripeBitset = StripeBitset::new();
+
+/// Static all-ones [`StripeBitset`] usable as a zero-allocation borrowed full mask.
+pub static FULL_STRIPE_BITSET: StripeBitset = StripeBitset::full();
+
 /// Dense 8-KiB (`1024 * 8` bytes) bitset representing every human inside one stripe.
 ///
 /// Bit `i` corresponds to `LocalSubjectId(i)`. All bulk operations are word-parallel
@@ -115,7 +121,16 @@ impl StripeBitset {
     /// Returns `true` if no bit is set.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.iter().all(|&w| w == 0)
+        for chunk in self.0.as_chunks::<16>().0 {
+            let mut acc = 0_u64;
+            for &w in chunk {
+                acc |= w;
+            }
+            if acc != 0 {
+                return false;
+            }
+        }
+        true
     }
 
     /// Population count (number of set subjects).
@@ -256,6 +271,60 @@ impl StripeBitset {
         self.fill_from_roaring(bitmap)?;
         for (dst, a) in self.0.iter_mut().zip(active.0.iter()) {
             *dst = *a & !*dst;
+        }
+        Ok(())
+    }
+
+    /// Unions `bitmap` into `self` in place, using direct bit sets for sparse bitmaps and
+    /// word-range bulk transfer for dense bitmaps.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `bitmap` holds a value `>= 65,536`.
+    pub fn or_from_roaring(&mut self, bitmap: &Bitmap) -> Result<(), CoreError> {
+        crate::wirefmt::check_local_bitmap(bitmap, "StripeBitset::or_from_roaring")?;
+        let card = bitmap.cardinality();
+        if card == 0 {
+            return Ok(());
+        }
+        if card <= 512 {
+            for raw in bitmap.iter() {
+                if let Ok(id) = u16::try_from(raw) {
+                    self.set(LocalSubjectId(id));
+                }
+            }
+            return Ok(());
+        }
+        let mut tmp = [0_u64; STRIPE_WORDS];
+        bitmap.word_range_to_bitset(0, &mut tmp);
+        for (dst, src) in self.0.iter_mut().zip(tmp.iter()) {
+            *dst |= *src;
+        }
+        Ok(())
+    }
+
+    /// Clears every subject present in `bitmap` in place (`self &= !bitmap`), using direct bit
+    /// clears for sparse deficits and word-range bulk `ANDNOT` for dense bitmaps.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `bitmap` holds a value `>= 65,536`.
+    pub fn clear_from_roaring(&mut self, bitmap: &Bitmap) -> Result<(), CoreError> {
+        crate::wirefmt::check_local_bitmap(bitmap, "StripeBitset::clear_from_roaring")?;
+        let card = bitmap.cardinality();
+        if card == 0 {
+            return Ok(());
+        }
+        if card <= 1_024 {
+            for raw in bitmap.iter() {
+                if let Ok(id) = u16::try_from(raw) {
+                    self.clear(LocalSubjectId(id));
+                }
+            }
+            return Ok(());
+        }
+        let mut tmp = [0_u64; STRIPE_WORDS];
+        bitmap.word_range_to_bitset(0, &mut tmp);
+        for (dst, src) in self.0.iter_mut().zip(tmp.iter()) {
+            *dst &= !*src;
         }
         Ok(())
     }

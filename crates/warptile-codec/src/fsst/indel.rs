@@ -131,8 +131,14 @@ impl IndelDictionaryCodec {
         write_tag(&mut w, INDEL_DICT_TAG);
         self.table.encode_into(&mut w)?;
         write_len(&mut w, self.entries.len(), "indel dictionary count")?;
+        let mut joined = Vec::new();
+        let mut codes = Vec::new();
         for allele in &self.entries {
-            let codes = self.table.compress(&allele.joined());
+            joined.clear();
+            joined.extend_from_slice(&allele.ref_bases);
+            joined.extend_from_slice(&allele.alt_bases);
+            codes.clear();
+            self.table.compress_into(&joined, &mut codes);
             write_len(&mut w, allele.ref_bases.len(), "indel REF length")?;
             write_len(&mut w, codes.len(), "indel FSST code length")?;
             w.write_raw(&codes);
@@ -155,11 +161,13 @@ impl IndelDictionaryCodec {
             entries: Vec::with_capacity(count),
             lookup: HashMap::with_capacity(count),
         };
+        let mut joined = Vec::new();
         for _ in 0..count {
             let ref_len = read_varint_usize(&mut cur, "indel REF length")?;
             let codes_len = read_varint_usize(&mut cur, "indel FSST code length")?;
             let codes = cur.read_slice(codes_len)?;
-            let joined = dict.table.decompress(codes)?;
+            joined.clear();
+            dict.table.decompress_into(codes, &mut joined)?;
             let (ref_bases, alt_bases) = joined
                 .split_at_checked(ref_len)
                 .ok_or_else(|| codec_err("indel REF length exceeds decoded allele"))?;

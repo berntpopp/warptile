@@ -1956,12 +1956,14 @@ dependencies = [
  "chacha20poly1305",
  "crc32fast",
  "criterion",
+ "getrandom 0.4.4",
  "proptest",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "warptile-core",
+ "zeroize",
  "zstd",
 ]
 
@@ -1972,14 +1974,20 @@ dependencies = [
  "bytes",
  "crc32fast",
  "croaring",
+ "fastrand",
+ "getrandom 0.4.4",
  "object_store",
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
+ "smallvec",
  "tempfile",
  "tokio",
+ "warptile-capsule",
  "warptile-codec",
  "warptile-core",
+ "warptile-stripe",
 ]
 
 [[package]]
@@ -2049,13 +2057,15 @@ dependencies = [
 name = "warptile-stripe"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "coitrees",
  "crc32fast",
  "criterion",
  "croaring",
  "proptest",
+ "rayon",
  "serde",
- "serde_json",
+ "warptile-codec",
  "warptile-core",
 ]
 

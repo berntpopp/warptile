@@ -1,4 +1,5 @@
-//! Bidirectional contig name and [`ContigId`] registry with ploidy classification.
+//! Bidirectional contig name and [`ContigId`] registry with ploidy classification and
+//! `GRCh37`/`GRCh38` (`1 <-> chr1`, `MT <-> chrM`, `X <-> chrX`, `Y <-> chrY`) aliasing.
 
 use std::collections::BTreeMap;
 
@@ -10,7 +11,8 @@ use warptile_core::{ContigId, ContigPloidyKind, CoreError};
 /// First dynamically allocated [`ContigId`] for non-canonical contig names.
 const FIRST_DYNAMIC_CONTIG_ID: u16 = 26;
 
-/// Bidirectional mapping between contig names (e.g., `"chr1"`, `"sq0"`) and [`ContigId`].
+/// Bidirectional mapping between contig names (e.g., `"chr1"`, `"1"`, `"MT"`, `"sq0"`) and
+/// [`ContigId`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContigRegistry {
     name_to_id: BTreeMap<String, ContigId>,
@@ -66,8 +68,9 @@ impl ContigRegistry {
     /// Registers `name` if absent and returns its [`ContigId`].
     ///
     /// Canonical human chromosomes (`chr1`..`chr22`, `chrX`, `chrY`, `chrM`, and bare
-    /// `1`..`22`, `X`, `Y`, `M`, `MT`) receive deterministic IDs `1..=25` when unclaimed;
-    /// all other contigs receive ascending dynamic IDs starting at `26`.
+    /// `1`..`22`, `X`, `Y`, `M`, `MT` with case-insensitive `chr` prefixes) map deterministically
+    /// onto [`ContigId`]s `1..=25` and alias onto any already-registered canonical counterpart
+    /// while preserving the primary display name first registered in `id_to_name`.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if `name` is empty or [`CoreError::IntegerOverflow`] if
@@ -79,24 +82,39 @@ impl ContigRegistry {
         if let Some(&id) = self.name_to_id.get(name) {
             return Ok(id);
         }
-        if let Some(canonical) = canonical_human_contig_id(name)
-            && !self.id_to_name.contains_key(&canonical)
-        {
-            self.insert_pair(name.to_owned(), canonical);
+        if let Some(canonical) = canonical_human_contig_id(name) {
+            if self.id_to_name.contains_key(&canonical) {
+                self.name_to_id.insert(name.to_owned(), canonical);
+            } else {
+                self.insert_pair(name.to_owned(), canonical);
+            }
             return Ok(canonical);
+        }
+        if let Some(aliased) = self.lookup_noncanonical_chr_alias(name) {
+            self.name_to_id.insert(name.to_owned(), aliased);
+            return Ok(aliased);
         }
         let id = self.allocate_dynamic_id()?;
         self.insert_pair(name.to_owned(), id);
         Ok(id)
     }
 
-    /// Looks up the [`ContigId`] for `name`.
+    /// Looks up the [`ContigId`] for `name`, resolving canonical human aliases (`1 <-> chr1`,
+    /// `MT <-> chrM`, `X <-> chrX`, `Y <-> chrY`) and case-insensitive `chr` prefixes.
     #[must_use]
     pub fn id_of(&self, name: &str) -> Option<ContigId> {
-        self.name_to_id.get(name).copied()
+        if let Some(&id) = self.name_to_id.get(name) {
+            return Some(id);
+        }
+        if let Some(canonical) = canonical_human_contig_id(name)
+            && self.id_to_name.contains_key(&canonical)
+        {
+            return Some(canonical);
+        }
+        self.lookup_noncanonical_chr_alias(name)
     }
 
-    /// Looks up the original contig name for `id`.
+    /// Looks up the primary registered contig name for `id`.
     #[must_use]
     pub fn name_of(&self, id: ContigId) -> Option<&str> {
         self.id_to_name.get(&id).map(String::as_str)
@@ -122,7 +140,7 @@ impl ContigRegistry {
         self.ploidy_kind(id) == ContigPloidyKind::Mitochondrial
     }
 
-    /// Returns all `(ContigId, &str)` mappings in ascending [`ContigId`] order.
+    /// Returns all `(ContigId, &str)` primary mappings in ascending [`ContigId`] order.
     pub fn iter(&self) -> impl Iterator<Item = (ContigId, &str)> {
         self.id_to_name
             .iter()
@@ -141,7 +159,7 @@ impl ContigRegistry {
             .collect()
     }
 
-    /// Returns the number of registered contigs.
+    /// Returns the number of unique registered [`ContigId`]s.
     #[must_use]
     pub fn len(&self) -> usize {
         self.id_to_name.len()
@@ -156,6 +174,24 @@ impl ContigRegistry {
     fn insert_pair(&mut self, name: String, id: ContigId) {
         self.name_to_id.insert(name.clone(), id);
         self.id_to_name.insert(id, name);
+    }
+
+    fn lookup_noncanonical_chr_alias(&self, name: &str) -> Option<ContigId> {
+        if let Some(stripped) = strip_chr_prefix_case_insensitive(name) {
+            if let Some(&id) = self.name_to_id.get(stripped) {
+                return Some(id);
+            }
+            let lower_prefixed = format!("chr{stripped}");
+            if let Some(&id) = self.name_to_id.get(&lower_prefixed) {
+                return Some(id);
+            }
+        } else {
+            let prefixed = format!("chr{name}");
+            if let Some(&id) = self.name_to_id.get(&prefixed) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn allocate_dynamic_id(&mut self) -> Result<ContigId, CoreError> {
@@ -174,37 +210,51 @@ impl ContigRegistry {
     }
 }
 
-/// Maps standard human chromosome names to deterministic [`ContigId`]s (`1..=25`).
+fn strip_chr_prefix_case_insensitive(name: &str) -> Option<&str> {
+    let prefix = name.get(..3)?;
+    if prefix.eq_ignore_ascii_case("chr") {
+        let rest = name.get(3..)?;
+        (!rest.is_empty()).then_some(rest)
+    } else {
+        None
+    }
+}
+
+/// Maps standard human chromosome names (`chr1`..`chr22`, `1`..`22`, `chrX`/`X`, `chrY`/`Y`,
+/// `chrM`/`M`/`MT`/`chrMT`, case-insensitive `chr` prefix) to deterministic [`ContigId`]s
+/// (`1..=25`).
 #[must_use]
 pub fn canonical_human_contig_id(name: &str) -> Option<ContigId> {
-    let stripped = name
-        .strip_prefix("chr")
-        .or_else(|| name.strip_prefix("CHR"))
-        .unwrap_or(name);
-    if let Ok(n) = stripped.parse::<u16>()
+    let stripped = strip_chr_prefix_case_insensitive(name).unwrap_or(name);
+    if !stripped.starts_with('0')
+        && stripped.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = stripped.parse::<u16>()
         && (1..=22).contains(&n)
     {
         return Some(ContigId(n));
     }
-    match stripped {
-        "X" | "x" => Some(ContigId(23)),
-        "Y" | "y" => Some(ContigId(24)),
-        "M" | "m" | "MT" | "mt" => Some(ContigId(25)),
-        _ => None,
+    if stripped.eq_ignore_ascii_case("X") {
+        Some(ContigId(23))
+    } else if stripped.eq_ignore_ascii_case("Y") {
+        Some(ContigId(24))
+    } else if stripped.eq_ignore_ascii_case("M") || stripped.eq_ignore_ascii_case("MT") {
+        Some(ContigId(25))
+    } else {
+        None
     }
 }
 
 /// Classifies a contig name into its [`ContigPloidyKind`].
 #[must_use]
 pub fn classify_contig_ploidy(name: &str) -> ContigPloidyKind {
-    let stripped = name
-        .strip_prefix("chr")
-        .or_else(|| name.strip_prefix("CHR"))
-        .unwrap_or(name);
-    match stripped {
-        "X" | "x" => ContigPloidyKind::ChrX,
-        "Y" | "y" => ContigPloidyKind::ChrY,
-        "M" | "m" | "MT" | "mt" => ContigPloidyKind::Mitochondrial,
-        _ => ContigPloidyKind::Autosome,
+    let stripped = strip_chr_prefix_case_insensitive(name).unwrap_or(name);
+    if stripped.eq_ignore_ascii_case("X") {
+        ContigPloidyKind::ChrX
+    } else if stripped.eq_ignore_ascii_case("Y") {
+        ContigPloidyKind::ChrY
+    } else if stripped.eq_ignore_ascii_case("M") || stripped.eq_ignore_ascii_case("MT") {
+        ContigPloidyKind::Mitochondrial
+    } else {
+        ContigPloidyKind::Autosome
     }
 }

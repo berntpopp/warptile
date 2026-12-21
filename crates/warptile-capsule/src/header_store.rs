@@ -43,7 +43,7 @@ impl VcfHeaderTemplate {
     /// Returns [`CoreError::Codec`] if a line contains a newline, a column contains a tab or
     /// newline, or the first fixed column is not `#CHROM`.
     pub fn new(meta_lines: Vec<String>, fixed_columns: Vec<String>) -> Result<Self, CoreError> {
-        if let Some(bad) = meta_lines.iter().find(|l| l.contains('\n')) {
+        if let Some(bad) = meta_lines.iter().find(|l| l.contains(['\n', '\r'])) {
             return Err(CoreError::Codec(format!(
                 "VCF header meta line contains a newline: {bad:?}"
             )));
@@ -55,7 +55,7 @@ impl VcfHeaderTemplate {
         }
         if let Some(bad) = fixed_columns
             .iter()
-            .find(|c| c.contains('\t') || c.contains('\n'))
+            .find(|c| c.contains(['\t', '\n', '\r']))
         {
             return Err(CoreError::Codec(format!(
                 "VCF header fixed column contains a separator: {bad:?}"
@@ -240,7 +240,8 @@ pub fn split_vcf_header(
     let mut template_lines = Vec::new();
     let mut final_index: u32 = 0;
     let mut chrom_line = None;
-    for (line_no, line) in text.split('\n').enumerate() {
+    for (line_no, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.starts_with("#CHROM") {
             chrom_line = Some(line);
             break;

@@ -27,6 +27,43 @@ pub fn sha512t24u_b64url(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(sha512t24u(bytes))
 }
 
+/// Applies Tan et al. (2015) parsimony normalization (shared suffix trim + shared prefix trim)
+/// to a linear `(pos_0based, ref_bases, alt_bases)` allele without requiring a full reference
+/// FASTA. Preserves at least one anchor base for indels and returns uppercase bytes.
+#[must_use]
+pub fn normalize_linear_allele(
+    pos_0based: u32,
+    ref_bases: &[u8],
+    alt_bases: &[u8],
+) -> (u32, Vec<u8>, Vec<u8>) {
+    let mut r: Vec<u8> = ref_bases.iter().map(u8::to_ascii_uppercase).collect();
+    let mut a: Vec<u8> = alt_bases.iter().map(u8::to_ascii_uppercase).collect();
+    if r.is_empty() || a.is_empty() || a == b"*" || a.first() == Some(&b'<') {
+        return (pos_0based, r, a);
+    }
+    let mut pos = pos_0based;
+    // Trim matching suffix while keeping at least 1 base in both REF and ALT.
+    while r.len() > 1 && a.len() > 1 && r.last() == a.last() {
+        r.pop();
+        a.pop();
+    }
+    // Trim matching prefix while keeping at least 1 base in both REF and ALT.
+    let mut lead: usize = 0;
+    while r.len().saturating_sub(lead) > 1
+        && a.len().saturating_sub(lead) > 1
+        && r.get(lead) == a.get(lead)
+    {
+        lead = lead.saturating_add(1);
+    }
+    if lead > 0 {
+        let shift = u32::try_from(lead).unwrap_or(u32::MAX);
+        pos = pos.saturating_add(shift);
+        r.drain(..lead);
+        a.drain(..lead);
+    }
+    (pos, r, a)
+}
+
 /// 24-byte digest identifying a `seqcol` linear reference or `pggname` pangenome graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CoordSystemDigest(pub [u8; 24]);

@@ -51,6 +51,24 @@ impl ParIntervals {
         }
     }
 
+    /// Returns `GRCh37`/`hg19` `PAR1` and `PAR2` coordinates (0-based half-open).
+    #[must_use]
+    pub fn grch37() -> Self {
+        Self {
+            x_par: vec![(60_000, 2_699_520), (154_931_043, 155_260_560)],
+            y_par: vec![(10_000, 2_649_520), (59_034_049, 59_363_566)],
+        }
+    }
+
+    /// Returns `T2T-CHM13v2.0` `PAR1` and `PAR2` coordinates (0-based half-open).
+    #[must_use]
+    pub fn t2t_chm13v2() -> Self {
+        Self {
+            x_par: vec![(0, 2_394_410), (153_925_834, 154_259_566)],
+            y_par: vec![(0, 2_458_320), (62_122_808, 62_460_029)],
+        }
+    }
+
     /// Returns `true` if `pos_0based` falls within `x_par`.
     #[must_use]
     pub fn is_x_par(&self, pos_0based: u32) -> bool {

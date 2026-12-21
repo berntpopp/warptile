@@ -11,6 +11,7 @@
 //!
 //! so every human contributes at most one genotype to the joint `AC`/`AN`.
 
+use serde::{Deserialize, Serialize};
 use warptile_core::{
     ContigPloidyKind, CoreError, LocalSubjectId, LocusAnSummary, ModalitySlot, ParIntervals,
     PrecedenceOrder, SexKaryotype, expected_ploidy,
@@ -18,6 +19,8 @@ use warptile_core::{
 
 pub use crate::bench::{CohortTotals, StripeCascadeBenchUnit};
 pub use crate::bitset::{STRIPE_WORDS, StripeBitset};
+use crate::cascade_full::evaluate_borrowed_full;
+use crate::cascade_kernel::{BorrowedModalityInputs, evaluate_borrowed_counts};
 
 /// Per-subject sex-karyotype membership masks for one stripe.
 ///
@@ -51,11 +54,21 @@ pub struct PloidyMasks {
 impl PloidyMasks {
     /// All `65,536` subjects diploid.
     #[must_use]
-    pub fn uniform_diploid() -> Self {
+    pub const fn uniform_diploid() -> Self {
         Self {
             zero: StripeBitset::new(),
             haploid: StripeBitset::new(),
             diploid: StripeBitset::full(),
+        }
+    }
+
+    /// All `65,536` subjects haploid.
+    #[must_use]
+    pub const fn uniform_haploid() -> Self {
+        Self {
+            zero: StripeBitset::new(),
+            haploid: StripeBitset::full(),
+            diploid: StripeBitset::new(),
         }
     }
 }
@@ -89,6 +102,11 @@ impl KaryotypeMasks {
         pos_0based: u32,
         par: &ParIntervals,
     ) -> PloidyMasks {
+        match kind {
+            ContigPloidyKind::Autosome => return PloidyMasks::uniform_diploid(),
+            ContigPloidyKind::Mitochondrial => return PloidyMasks::uniform_haploid(),
+            ContigPloidyKind::ChrX | ContigPloidyKind::ChrY => {}
+        }
         let mut out = PloidyMasks::default();
         let mut assigned = StripeBitset::new();
         let unknown = StripeBitset::full();
@@ -184,7 +202,7 @@ impl GenotypeMasks {
 impl ModalityCallabilityInputs {
     /// Creates empty inputs (nobody assayed) with a passing technology/site factor.
     #[must_use]
-    pub fn new(modality: ModalitySlot) -> Self {
+    pub const fn new(modality: ModalitySlot) -> Self {
         Self {
             modality,
             assay_scope_mask: StripeBitset::new(),
@@ -211,6 +229,9 @@ impl ModalityCallabilityInputs {
         if !self.tech_mappability_and_site_pass {
             return StripeBitset::new();
         }
+        if self.modality.is_targeted() && self.is_targeted_resolution_pass.is_none() {
+            return StripeBitset::new();
+        }
         let mut sample = self.sample_ref_pass_mask.clone();
         sample.or_inplace(&self.het_carriers);
         sample.or_inplace(&self.hom_alt_carriers);
@@ -220,10 +241,8 @@ impl ModalityCallabilityInputs {
         if let Some(locus) = &self.locus_pass_mask {
             callable.and_inplace(locus);
         }
-        match &self.is_targeted_resolution_pass {
-            Some(resolved) => callable.and_inplace(resolved),
-            None if self.modality.is_targeted() => callable.clear_all(),
-            None => {}
+        if let Some(resolved) = &self.is_targeted_resolution_pass {
+            callable.and_inplace(resolved);
         }
         callable
     }
@@ -243,21 +262,6 @@ impl ModalityCallabilityInputs {
             star_het,
             star_hom,
         }
-    }
-
-    /// Resolves final `(haploid, diploid)` masks given expected ploidy and exceptions.
-    fn resolve_ploidy(&self, expected: &PloidyMasks) -> (StripeBitset, StripeBitset) {
-        let zero = &self.ploidy_zero;
-        let hap_exc = self.ploidy_haploid.andnot(zero);
-        let mut dip_exc = self.ploidy_diploid.andnot(zero);
-        dip_exc.andnot_inplace(&hap_exc);
-        let mut any_exc = zero.or(&hap_exc);
-        any_exc.or_inplace(&dip_exc);
-        let mut haploid = expected.haploid.andnot(&any_exc);
-        haploid.or_inplace(&hap_exc);
-        let mut diploid = expected.diploid.andnot(&any_exc);
-        diploid.or_inplace(&dip_exc);
-        (haploid, diploid)
     }
 }
 
@@ -300,6 +304,38 @@ impl CascadeConfig {
     }
 }
 
+/// Zero-allocation scalar aggregate counts from the register-fused `ANDNOT` cascade.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CascadeCounts {
+    /// `ALT` allele count (`2 * hom_alt_count + het_diploid + hemizygous_count`).
+    pub ac: u64,
+    /// Diploid homozygous `ALT` subjects.
+    pub hom_alt_count: u64,
+    /// Haploid / hemizygous `ALT` carriers.
+    pub hemizygous_count: u64,
+    /// Callable non-star allele number (`an_total_with_star - star_ac`).
+    pub an_non_star: u64,
+    /// Spanning-deletion (`*`) allele count.
+    pub star_ac: u64,
+    /// `an_non_star + star_ac`.
+    pub an_total_with_star: u64,
+    /// Unique callable subjects with non-zero ploidy.
+    pub callable_subjects: u64,
+}
+
+impl CascadeCounts {
+    /// Converts these scalar counts into a [`LocusAnSummary`].
+    #[must_use]
+    pub const fn an_summary(&self) -> LocusAnSummary {
+        LocusAnSummary {
+            an_non_star: self.an_non_star,
+            star_ac: self.star_ac,
+            an_total_with_star: self.an_total_with_star,
+            callable_subjects: self.callable_subjects,
+        }
+    }
+}
+
 /// Pairwise concordance between two modalities over subjects callable by both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConcordanceCell {
@@ -309,13 +345,14 @@ pub struct ConcordanceCell {
     pub second: ModalitySlot,
     /// Number of cohort subjects callable by both modalities.
     pub overlap_callable: u64,
-    /// Overlapping `ALT` carriers with identical genotype class in both modalities.
+    /// Overlapping `ALT` or `*` carriers with identical genotype class in both modalities.
     pub concordant_carriers: StripeBitset,
     /// Overlapping subjects whose genotype class differs between the modalities.
     pub discordant: StripeBitset,
 }
 
-/// Exact per-stripe cascade aggregate for one allele.
+/// Exact per-stripe cascade aggregate for one allele (scalar counts, effective bitsets, and
+/// optional pairwise concordance matrix).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CascadeResult {
     /// `ALT` allele count.
@@ -334,17 +371,31 @@ pub struct CascadeResult {
     pub callable_subjects: u64,
     /// Subjects claimed by each modality, indexed by `ModalitySlot::as_u8()`.
     pub claimed_by_modality: Box<[StripeBitset; 8]>,
-    /// Effective heterozygous `ALT` carriers (any ploidy).
+    /// Effective heterozygous `ALT` carriers (any non-zero ploidy).
     pub effective_het_carriers: Box<StripeBitset>,
-    /// Effective homozygous `ALT` carriers (any ploidy).
+    /// Effective homozygous `ALT` carriers (any non-zero ploidy).
     pub effective_hom_carriers: Box<StripeBitset>,
     /// Effective spanning-deletion (`*`) carriers.
     pub effective_star_carriers: Box<StripeBitset>,
-    /// Pairwise concordance between every pair of supplied modalities.
+    /// Pairwise concordance between supplied modalities (empty when concordance is disabled).
     pub concordance_matrix: Vec<ConcordanceCell>,
 }
 
 impl CascadeResult {
+    /// Extracts the seven scalar aggregate counts as a [`CascadeCounts`].
+    #[must_use]
+    pub const fn counts(&self) -> CascadeCounts {
+        CascadeCounts {
+            ac: self.ac,
+            hom_alt_count: self.hom_alt_count,
+            hemizygous_count: self.hemizygous_count,
+            an_non_star: self.an_non_star,
+            star_ac: self.star_ac,
+            an_total_with_star: self.an_total_with_star,
+            callable_subjects: self.callable_subjects,
+        }
+    }
+
     /// Subjects claimed by `modality`.
     #[must_use]
     pub fn claimed_by(&self, modality: ModalitySlot) -> &StripeBitset {
@@ -373,8 +424,7 @@ impl CascadeResult {
     }
 }
 
-/// Validates the precedence permutation and the absence of duplicate inputs.
-fn validate(config: &CascadeConfig, inputs: &[ModalityCallabilityInputs]) -> Result<(), CoreError> {
+pub(crate) fn validate_precedence(config: &CascadeConfig) -> Result<(), CoreError> {
     let mut seen = 0_u8;
     for slot in config.precedence.0 {
         if seen & slot.bit() != 0 {
@@ -384,8 +434,22 @@ fn validate(config: &CascadeConfig, inputs: &[ModalityCallabilityInputs]) -> Res
         }
         seen |= slot.bit();
     }
+    Ok(())
+}
+
+fn validate_owned<'a>(
+    config: &CascadeConfig,
+    inputs: &'a [ModalityCallabilityInputs],
+) -> Result<[Option<BorrowedModalityInputs<'a>>; 8], CoreError> {
+    validate_precedence(config)?;
     let mut supplied = 0_u8;
-    for input in inputs {
+    let mut borrowed = [None; 8];
+    if inputs.len() > 8 {
+        return Err(CoreError::Codec(
+            "more than 8 modality cascade inputs".to_owned(),
+        ));
+    }
+    for (idx, input) in inputs.iter().enumerate() {
         if supplied & input.modality.bit() != 0 {
             return Err(CoreError::Codec(format!(
                 "duplicate cascade inputs for modality {:?}",
@@ -393,43 +457,101 @@ fn validate(config: &CascadeConfig, inputs: &[ModalityCallabilityInputs]) -> Res
             )));
         }
         supplied |= input.modality.bit();
+        if let Some(dst) = borrowed.get_mut(idx) {
+            *dst = Some(BorrowedModalityInputs::from_owned(input));
+        }
     }
-    Ok(())
+    Ok(borrowed)
 }
 
-/// Running union of effective masks across the cascade (heap-backed to keep frames small).
-#[derive(Default)]
-struct Accumulator {
-    claimed: Box<StripeBitset>,
-    het: Box<StripeBitset>,
-    hom: Box<StripeBitset>,
-    star_het: Box<StripeBitset>,
-    star_hom: Box<StripeBitset>,
-    haploid: Box<StripeBitset>,
-    diploid: Box<StripeBitset>,
-}
-
-impl Accumulator {
-    fn absorb(
-        &mut self,
-        effective: &StripeBitset,
-        g: &GenotypeMasks,
-        hap: &StripeBitset,
-        dip: &StripeBitset,
-    ) {
-        self.claimed.or_inplace(effective);
-        self.haploid.or_and_inplace(hap, effective);
-        self.diploid.or_and_inplace(dip, effective);
-        let mut nonzero = hap.or(dip);
-        nonzero.and_inplace(effective);
-        self.het.or_and_inplace(&g.het, &nonzero);
-        self.hom.or_and_inplace(&g.hom, &nonzero);
-        self.star_het.or_and_inplace(&g.star_het, &nonzero);
-        self.star_hom.or_and_inplace(&g.star_hom, &nonzero);
+fn pack_borrowed<'a>(
+    slots: &[Option<BorrowedModalityInputs<'a>>; 8],
+    len: usize,
+) -> [BorrowedModalityInputs<'a>; 8] {
+    let mut out = [BorrowedModalityInputs::empty(ModalitySlot::HiFiWgs); 8];
+    for (dst, src) in out.iter_mut().zip(slots.iter().take(len)) {
+        if let Some(b) = src {
+            *dst = *b;
+        }
     }
+    out
 }
 
-/// Evaluates the zero-double-counting `ANDNOT` precedence cascade for one stripe and allele.
+/// Evaluates the zero-allocation register-fused `ANDNOT` cascade returning only scalar
+/// [`CascadeCounts`] (`AC`, `AN_non_star`, `STAR_AC`, `hom_alt`, `hemizygous`, `callable_subjects`).
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if the precedence order is not a permutation or if two inputs
+/// share a modality.
+pub fn evaluate_stripe_cascade_counts(
+    config: &CascadeConfig,
+    inputs: &[ModalityCallabilityInputs],
+) -> Result<CascadeCounts, CoreError> {
+    let slots = validate_owned(config, inputs)?;
+    let packed = pack_borrowed(&slots, inputs.len());
+    let slice = packed.get(..inputs.len()).unwrap_or_default();
+    Ok(evaluate_borrowed_counts(
+        config,
+        config.pos_0based,
+        &config.cohort_mask,
+        slice,
+    ))
+}
+
+/// Evaluates the `ANDNOT` cascade with explicit concordance control (`compute_concordance`).
+///
+/// Pass `compute_concordance = false` when only effective carrier bitsets, per-modality claims,
+/// and counts are needed so the $O(M^2)$ concordance matrix is not allocated or evaluated.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if the precedence order is not a permutation or if two inputs
+/// share a modality.
+pub fn evaluate_stripe_cascade_options(
+    config: &CascadeConfig,
+    inputs: &[ModalityCallabilityInputs],
+    compute_concordance: bool,
+) -> Result<CascadeResult, CoreError> {
+    let slots = validate_owned(config, inputs)?;
+    let packed = pack_borrowed(&slots, inputs.len());
+    let slice = packed.get(..inputs.len()).unwrap_or_default();
+    Ok(evaluate_borrowed_full(
+        config,
+        config.pos_0based,
+        &config.cohort_mask,
+        slice,
+        compute_concordance,
+    ))
+}
+
+/// Evaluates the `ANDNOT` cascade retaining per-modality claims and effective carrier bitsets
+/// while skipping the $O(M^2)$ pairwise concordance matrix.
+///
+/// # Errors
+/// Same as [`evaluate_stripe_cascade_options`].
+pub fn evaluate_stripe_cascade_bitsets(
+    config: &CascadeConfig,
+    inputs: &[ModalityCallabilityInputs],
+) -> Result<CascadeResult, CoreError> {
+    evaluate_stripe_cascade_options(config, inputs, false)
+}
+
+/// Evaluates the full `ANDNOT` cascade including the hoisted, pre-allocated pairwise concordance
+/// matrix.
+///
+/// # Errors
+/// Same as [`evaluate_stripe_cascade_options`].
+pub fn evaluate_stripe_cascade_with_concordance(
+    config: &CascadeConfig,
+    inputs: &[ModalityCallabilityInputs],
+) -> Result<CascadeResult, CoreError> {
+    evaluate_stripe_cascade_options(config, inputs, true)
+}
+
+/// Evaluates the full zero-double-counting `ANDNOT` precedence cascade for one stripe and allele
+/// (including per-modality claim bitsets and pairwise concordance).
+///
+/// For cohort aggregation where bitsets and concordance are discarded, prefer
+/// [`evaluate_stripe_cascade_counts`] (or [`evaluate_stripe_cascade_bitsets`]).
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if the precedence order is not a permutation or if two inputs
@@ -438,112 +560,5 @@ pub fn evaluate_stripe_cascade(
     config: &CascadeConfig,
     inputs: &[ModalityCallabilityInputs],
 ) -> Result<CascadeResult, CoreError> {
-    evaluate_with(config, config.pos_0based, &config.cohort_mask, inputs)
-}
-
-/// Evaluates the cascade with an explicit locus position and cohort mask override.
-pub(crate) fn evaluate_with(
-    config: &CascadeConfig,
-    pos_0based: u32,
-    cohort_mask: &StripeBitset,
-    inputs: &[ModalityCallabilityInputs],
-) -> Result<CascadeResult, CoreError> {
-    validate(config, inputs)?;
-    let expected = Box::new(config.karyotypes.expected_ploidy_masks(
-        config.contig_ploidy_kind,
-        pos_0based,
-        &config.par,
-    ));
-    let mut acc = Accumulator::default();
-    let mut claimed_by: Box<[StripeBitset; 8]> = vec![StripeBitset::new(); 8]
-        .into_boxed_slice()
-        .try_into()
-        .map_err(|_| CoreError::Codec("claimed_by allocation".to_owned()))?;
-    let mut ordered: Vec<&ModalityCallabilityInputs> = Vec::with_capacity(inputs.len());
-    for slot in config.precedence.0 {
-        let Some(input) = inputs.iter().find(|i| i.modality == slot) else {
-            continue;
-        };
-        ordered.push(input);
-        let mut effective = input.callable_mask();
-        effective.and_inplace(cohort_mask);
-        effective.andnot_inplace(&acc.claimed);
-        let genotypes = input.genotype_masks();
-        let (haploid, diploid) = input.resolve_ploidy(&expected);
-        acc.absorb(&effective, &genotypes, &haploid, &diploid);
-        if let Some(dst) = claimed_by.get_mut(usize::from(slot.as_u8())) {
-            *dst = effective;
-        }
-    }
-    let concordance_matrix = concordance_matrix(&ordered, cohort_mask);
-    Ok(tally(acc, claimed_by, concordance_matrix))
-}
-
-/// Converts accumulated masks into exact counts.
-fn tally(
-    acc: Accumulator,
-    claimed_by: Box<[StripeBitset; 8]>,
-    concordance_matrix: Vec<ConcordanceCell>,
-) -> CascadeResult {
-    let carriers = acc.het.or(&acc.hom);
-    let stars = acc.star_het.or(&acc.star_hom);
-    let dip_hom = acc.hom.and_popcnt(&acc.diploid);
-    let dip_het = acc.het.and_popcnt(&acc.diploid);
-    let hemi = carriers.and_popcnt(&acc.haploid);
-    let star_dip =
-        2 * acc.star_hom.and_popcnt(&acc.diploid) + acc.star_het.and_popcnt(&acc.diploid);
-    let star_hap = stars.andnot(&carriers).and_popcnt(&acc.haploid);
-    let star_ac = star_dip + star_hap;
-    let an_total = 2 * acc.diploid.popcnt() + acc.haploid.popcnt();
-    CascadeResult {
-        ac: 2 * dip_hom + dip_het + hemi,
-        hom_alt_count: dip_hom,
-        hemizygous_count: hemi,
-        an_non_star: an_total.saturating_sub(star_ac),
-        star_ac,
-        an_total_with_star: an_total,
-        callable_subjects: acc.diploid.or(&acc.haploid).popcnt(),
-        claimed_by_modality: claimed_by,
-        effective_het_carriers: acc.het,
-        effective_hom_carriers: acc.hom,
-        effective_star_carriers: Box::new(stars),
-        concordance_matrix,
-    }
-}
-
-/// Builds pairwise concordance cells in precedence order.
-fn concordance_matrix(
-    ordered: &[&ModalityCallabilityInputs],
-    cohort: &StripeBitset,
-) -> Vec<ConcordanceCell> {
-    if ordered.len() < 2 {
-        return Vec::new();
-    }
-    let mut prepared: Vec<(ModalitySlot, Box<StripeBitset>, Box<GenotypeMasks>)> =
-        Vec::with_capacity(ordered.len());
-    for input in ordered {
-        let mut callable = Box::new(input.callable_mask());
-        callable.and_inplace(cohort);
-        prepared.push((input.modality, callable, Box::new(input.genotype_masks())));
-    }
-    let mut cells = Vec::new();
-    for (idx, (first, callable_a, geno_a)) in prepared.iter().enumerate() {
-        for (second, callable_b, geno_b) in prepared.iter().skip(idx + 1) {
-            let overlap = callable_a.and(callable_b);
-            let same = geno_a.same_as(geno_b);
-            let mut concordant_carriers = overlap.and(&same);
-            let mut active_carriers = geno_a.alt_carriers();
-            active_carriers.or_inplace(&geno_a.star_carriers());
-            concordant_carriers.and_inplace(&active_carriers);
-            let discordant = overlap.andnot(&same);
-            cells.push(ConcordanceCell {
-                first: *first,
-                second: *second,
-                overlap_callable: overlap.popcnt(),
-                concordant_carriers,
-                discordant,
-            });
-        }
-    }
-    cells
+    evaluate_stripe_cascade_options(config, inputs, true)
 }

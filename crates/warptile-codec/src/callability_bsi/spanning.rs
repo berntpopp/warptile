@@ -1,6 +1,6 @@
 //! `SpanningDeletionPlane`: per-offset `star_het` / `star_hom` bitmaps of subjects whose
 //! upstream deletion spans a window offset (`*` allele), stored as `4 kb` checkpoints plus
-//! sparse `XOR` transitions, and the combined `AN` / `*` locus summary.
+//! sparse `XOR` transitions, and vectorized Roaring `AN` / `*` locus summaries.
 //!
 //! Plane `0` is `star_het` (`*/x`) and plane `1` is `star_hom` (`*/*`); the two are disjoint.
 //! Two overlapping heterozygous deletions in one subject must lie on different haplotypes
@@ -11,8 +11,9 @@ use std::collections::BTreeMap;
 use croaring::Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    CallabilityBand, CoreError, LocalSubjectId, LocusAnSummary, STRIPE_WIDTH,
-    SpanningDeletionInterval, WINDOW_SIZE_BP, WindowId,
+    CallabilityBand, ContigPloidyKind, CoreError, LocalSubjectId, LocusAnSummary, ParIntervals,
+    PloidyException, STRIPE_WIDTH, SexKaryotype, SpanningDeletionInterval, WINDOW_SIZE_BP,
+    WindowId, expected_ploidy,
 };
 
 use super::timeline::{
@@ -238,12 +239,253 @@ impl SpanningDeletionPlane {
     }
 }
 
+/// Precomputed Roaring ploidy masks for vectorized `O(containers)` `AN` and `*` evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocusPloidyMasks {
+    /// Every subject has ploidy `2` (standard autosome with no CNV/Flagger exceptions).
+    UniformDiploid,
+    /// Every subject has ploidy `1` (mitochondrial contig with no exceptions).
+    UniformHaploid,
+    /// Disjoint `ploidy == 1` and `ploidy == 2` bitmaps (`ploidy == 0` implicit as neither),
+    /// plus optional `(subject, ploidy)` pairs for polysomic (`ploidy >= 3`) overrides.
+    Masked {
+        /// Subjects contributing `1` allele copy.
+        haploid: Bitmap,
+        /// Subjects contributing `2` allele copies.
+        diploid: Bitmap,
+        /// Disjoint subjects contributing `>= 3` allele copies.
+        extra: Vec<(u16, u8)>,
+    },
+}
+
+impl LocusPloidyMasks {
+    /// Uniform diploid (`p = 2`) autosome fast path.
+    #[must_use]
+    pub const fn autosome() -> Self {
+        Self::UniformDiploid
+    }
+
+    /// Uniform haploid (`p = 1`) mitochondrial fast path.
+    #[must_use]
+    pub const fn mitochondrial() -> Self {
+        Self::UniformHaploid
+    }
+
+    /// Builds disjoint `haploid` (`p = 1`) and `diploid` (`p = 2`) masks (`diploid` wins on overlap).
+    #[must_use]
+    pub fn from_masks(mut haploid: Bitmap, diploid: Bitmap) -> Self {
+        haploid.andnot_inplace(&diploid);
+        Self::Masked {
+            haploid,
+            diploid,
+            extra: Vec::new(),
+        }
+    }
+
+    /// Builds locus ploidy masks from sex-karyotype bitmaps, PAR intervals, and `PloidyException`s.
+    #[must_use]
+    pub fn from_karyotypes(
+        kind: ContigPloidyKind,
+        pos_0based: u32,
+        par: &ParIntervals,
+        karyotypes: &[(SexKaryotype, &Bitmap)],
+        exceptions: &[(LocalSubjectId, PloidyException)],
+    ) -> Self {
+        if exceptions.is_empty() {
+            match kind {
+                ContigPloidyKind::Autosome => return Self::UniformDiploid,
+                ContigPloidyKind::Mitochondrial => return Self::UniformHaploid,
+                ContigPloidyKind::ChrX | ContigPloidyKind::ChrY => {}
+            }
+        }
+        let mut haploid = Bitmap::new();
+        let mut diploid = Bitmap::new();
+        match kind {
+            ContigPloidyKind::Autosome => diploid = Bitmap::from_range(0..STRIPE_WIDTH),
+            ContigPloidyKind::Mitochondrial => haploid = Bitmap::from_range(0..STRIPE_WIDTH),
+            ContigPloidyKind::ChrX | ContigPloidyKind::ChrY => {
+                for &(kt, members) in karyotypes {
+                    match expected_ploidy(kt, kind, pos_0based, par) {
+                        1 => haploid.or_inplace(members),
+                        2 => diploid.or_inplace(members),
+                        _ => {}
+                    }
+                }
+                haploid.andnot_inplace(&diploid);
+            }
+        }
+        for &(subject, exc) in exceptions {
+            let raw = u32::from(subject.0);
+            haploid.remove(raw);
+            diploid.remove(raw);
+            match exc {
+                PloidyException::ZeroCopy => {}
+                PloidyException::Haploid => {
+                    haploid.add(raw);
+                }
+                PloidyException::Diploid => {
+                    diploid.add(raw);
+                }
+            }
+        }
+        Self::Masked {
+            haploid,
+            diploid,
+            extra: Vec::new(),
+        }
+    }
+
+    /// Compiles an arbitrary per-subject ploidy oracle over `subjects` into reusable Roaring masks.
+    #[must_use]
+    pub fn from_fn(subjects: &Bitmap, ploidy: impl Fn(LocalSubjectId) -> u8) -> Self {
+        let mut hap_ids = Vec::new();
+        let mut dip_ids = Vec::new();
+        let mut extra = Vec::new();
+        for raw in subjects.iter() {
+            let Ok(id) = u16::try_from(raw) else { continue };
+            match ploidy(LocalSubjectId(id)) {
+                0 => {}
+                1 => hap_ids.push(raw),
+                2 => dip_ids.push(raw),
+                p => extra.push((id, p)),
+            }
+        }
+        Self::Masked {
+            haploid: Bitmap::of(&hap_ids),
+            diploid: Bitmap::of(&dip_ids),
+            extra,
+        }
+    }
+
+    pub(super) fn sum_over(&self, callable: &Bitmap) -> u64 {
+        match self {
+            Self::UniformDiploid => callable.cardinality() * 2,
+            Self::UniformHaploid => callable.cardinality(),
+            Self::Masked {
+                haploid,
+                diploid,
+                extra,
+            } => {
+                let mut total =
+                    callable.and_cardinality(haploid) + 2 * callable.and_cardinality(diploid);
+                for &(id, p) in extra {
+                    if callable.contains(u32::from(id)) {
+                        total += u64::from(p);
+                    }
+                }
+                total
+            }
+        }
+    }
+}
+
+/// Computes the joint `AN` / `*` summary at `offset` via vectorized Roaring `and_cardinality`
+/// set intersections over `(callable, star_het, star_hom, ploidy_masks)`.
+#[must_use]
+pub fn locus_an_summary_masked(
+    bsi: &ComplementBsiWindow,
+    spanning: Option<&SpanningDeletionPlane>,
+    offset: u16,
+    min_band: CallabilityBand,
+    active_mask: &Bitmap,
+    ploidy_masks: &LocusPloidyMasks,
+) -> LocusAnSummary {
+    let callable = bsi.callable_bitmap_at(offset, min_band, active_mask);
+    let callable_subjects = callable.cardinality();
+    if callable_subjects == 0 {
+        return LocusAnSummary::default();
+    }
+
+    let (total, star) = match ploidy_masks {
+        LocusPloidyMasks::UniformDiploid => {
+            let total = callable_subjects * 2;
+            let star = spanning.map_or(0, |plane| {
+                let (het, hom) = plane.star_at(offset);
+                2 * callable.and_cardinality(&hom) + callable.and_cardinality(&het)
+            });
+            (total, star)
+        }
+        LocusPloidyMasks::UniformHaploid => {
+            let total = callable_subjects;
+            let star = spanning.map_or(0, |plane| {
+                let (het, hom) = plane.star_at(offset);
+                callable.and_cardinality(&hom) + callable.and_cardinality(&het)
+            });
+            (total, star)
+        }
+        LocusPloidyMasks::Masked {
+            haploid,
+            diploid,
+            extra,
+        } => {
+            let mut total =
+                callable.and_cardinality(haploid) + 2 * callable.and_cardinality(diploid);
+            let mut star = 0_u64;
+            if let Some(plane) = spanning {
+                let (het, hom) = plane.star_at(offset);
+                let has_hom = !hom.is_empty();
+                let has_het = !het.is_empty();
+                if has_hom || has_het {
+                    let star_hom = if has_hom {
+                        callable.and(&hom)
+                    } else {
+                        Bitmap::new()
+                    };
+                    let star_het = if has_het {
+                        callable.and(&het)
+                    } else {
+                        Bitmap::new()
+                    };
+                    if has_hom {
+                        star += star_hom.and_cardinality(haploid)
+                            + 2 * star_hom.and_cardinality(diploid);
+                    }
+                    if has_het {
+                        star +=
+                            star_het.and_cardinality(haploid) + star_het.and_cardinality(diploid);
+                    }
+                    for &(id, p) in extra {
+                        let raw = u32::from(id);
+                        if callable.contains(raw) {
+                            total += u64::from(p);
+                            if star_hom.contains(raw) {
+                                star += u64::from(p);
+                            } else if star_het.contains(raw) {
+                                star += 1;
+                            }
+                        }
+                    }
+                } else {
+                    for &(id, p) in extra {
+                        if callable.contains(u32::from(id)) {
+                            total += u64::from(p);
+                        }
+                    }
+                }
+            } else {
+                for &(id, p) in extra {
+                    if callable.contains(u32::from(id)) {
+                        total += u64::from(p);
+                    }
+                }
+            }
+            (total, star)
+        }
+    };
+
+    LocusAnSummary {
+        an_non_star: total - star,
+        star_ac: star,
+        an_total_with_star: total,
+        callable_subjects,
+    }
+}
+
 /// Computes the joint `AN` / `*` summary at `offset` for one stripe window.
 ///
-/// Callable subjects come from the BSI under `min_band ∩ active_mask`. Each contributes
-/// `ploidy(subject)` haplotypes to `an_total_with_star`; `star_ac` counts the spanning-deletion
-/// haplotypes among them (`ploidy` for `*/*`, `min(1, ploidy)` for `*/x`), and
-/// `an_non_star = an_total_with_star - star_ac`.
+/// Intersects `callable` with `(star_het, star_hom)` using vectorized Roaring set operations
+/// rather than per-subject `.contains()` probes. For zero-loop mask queries across multiple
+/// offsets, prefer [`LocusPloidyMasks`] with [`locus_an_summary_masked`].
 #[must_use]
 pub fn locus_an_summary(
     bsi: &ComplementBsiWindow,
@@ -254,23 +496,43 @@ pub fn locus_an_summary(
     ploidy: impl Fn(LocalSubjectId) -> u8,
 ) -> LocusAnSummary {
     let callable = bsi.callable_bitmap_at(offset, min_band, active_mask);
-    let (het, hom) = spanning.map_or_else(|| (Bitmap::new(), Bitmap::new()), |p| p.star_at(offset));
-    let mut total: u64 = 0;
-    let mut star: u64 = 0;
-    for raw in callable.iter() {
-        let Ok(id) = u16::try_from(raw) else { continue };
-        let p = u64::from(ploidy(LocalSubjectId(id)));
-        total += p;
-        if hom.contains(raw) {
-            star += p;
-        } else if het.contains(raw) {
-            star += p.min(1);
-        }
+    let callable_subjects = callable.cardinality();
+    if callable_subjects == 0 {
+        return LocusAnSummary::default();
     }
+    let total: u64 = callable
+        .iter()
+        .filter_map(|raw| u16::try_from(raw).ok())
+        .map(|id| u64::from(ploidy(LocalSubjectId(id))))
+        .sum();
+    let star = spanning.map_or(0, |plane| {
+        let (het, hom) = plane.star_at(offset);
+        let hom_star: u64 = if hom.is_empty() {
+            0
+        } else {
+            callable
+                .and(&hom)
+                .iter()
+                .filter_map(|raw| u16::try_from(raw).ok())
+                .map(|id| u64::from(ploidy(LocalSubjectId(id))))
+                .sum()
+        };
+        let het_star: u64 = if het.is_empty() {
+            0
+        } else {
+            callable
+                .and(&het)
+                .iter()
+                .filter_map(|raw| u16::try_from(raw).ok())
+                .map(|id| u64::from(ploidy(LocalSubjectId(id))).min(1))
+                .sum()
+        };
+        hom_star + het_star
+    });
     LocusAnSummary {
         an_non_star: total - star,
         star_ac: star,
         an_total_with_star: total,
-        callable_subjects: callable.cardinality(),
+        callable_subjects,
     }
 }

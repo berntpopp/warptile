@@ -1,33 +1,24 @@
 //! Stripe-sharded durable `MemWAL` buffering fresh registrations and signed delta events.
 //!
 //! Entries are assigned a global log sequence number (`lsn`) and indexed by
-//! [`WalShardKey`] `(WindowId, SubjectStripeId)`. Fact-bearing entries live in the shard of their
-//! window and the subject's stripe; catalog-level entries (registrations, retirements, tombstones)
-//! use [`CATALOG_WINDOW`]; window-global entries (allele annotations, detached column swaps) use
-//! [`WINDOW_GLOBAL_STRIPE`].
+//! [`WalShardKey`] `(WindowId, SubjectStripeId)` plus a secondary `stripe -> windows` index so
+//! window and stripe queries execute in $O(\log S + k)$ without full-map scans.
 //!
-//! Pending entries are persisted as immutable CRC32-framed segments written with
-//! `PutMode::Create`:
-//!
-//! `MAGIC_WAL_SEGMENT_V1 | segment_id u64 | first_lsn u64 | last_lsn u64 | count u32 |
-//!  (len u32 | json entry | crc32 u32)* | crc32(all preceding bytes) u32`
+//! Segment persistence (`MAGIC_WAL_V1`, `PutMode::Create`) and crash-tail recovery are implemented
+//! in the internal `memwal_segment` submodule.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
-use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload};
 use serde::{Deserialize, Serialize};
-use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
-    AlleleUid, CallsetId, CapsuleDeltaEvent, ContigId, CoreError, FieldId, GlobalSubjectId,
-    ModalitySlot, PartitionKind, PloidyException, SubjectStripeId, SuperTileId, WindowId,
+    AlleleUid, BlobPackId, CallsetId, CapsuleDeltaEvent, ConsequenceSet, ContigId, FieldId,
+    GlobalSubjectId, ModalitySlot, PartitionKind, PloidyException, SexKaryotype, SubjectStripeId,
+    SuperTileId, WindowId,
 };
 
 use crate::blob_pack::CapsuleLocation;
 use crate::facts::SlotKind;
-use crate::frame::{MAGIC_WAL_SEGMENT_V1, json_err, len_u32, len_u64, store_err, to_usize};
-use crate::model::ConsequenceSet;
+pub use crate::memwal_segment::{decode_segment, encode_segment, fresh_segment_key};
 
 /// Pseudo-window hosting catalog-level entries of a stripe.
 pub const CATALOG_WINDOW: WindowId = WindowId {
@@ -36,6 +27,9 @@ pub const CATALOG_WINDOW: WindowId = WindowId {
 };
 /// Pseudo-stripe hosting window-global entries (annotations, column swaps).
 pub const WINDOW_GLOBAL_STRIPE: SubjectStripeId = SubjectStripeId(u32::MAX);
+
+/// Approximate baseline memory overhead per `WalEntry` in RAM (`bytes`).
+const ENTRY_BASE_BYTES: u64 = 160;
 
 /// `MemWAL` shard key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -46,7 +40,7 @@ pub struct WalShardKey {
     pub stripe: SubjectStripeId,
 }
 
-/// Fresh callset registration.
+/// Fresh callset registration logged in a `.wal` segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallsetRegistration {
     /// Callset.
@@ -61,6 +55,12 @@ pub struct CallsetRegistration {
     pub location: CapsuleLocation,
     /// Callset retired by this registration (`v1 -> v2`).
     pub replaces: Option<CallsetId>,
+    /// Optional 32-byte SHA-256 of the VCF header template.
+    #[serde(default)]
+    pub header_template_sha256: Option<[u8; 32]>,
+    /// Inline durability journal of capsule bytes when the `.blob` pack was not yet sealed.
+    #[serde(default)]
+    pub unsealed_capsule: Option<Vec<u8>>,
 }
 
 /// Reason a callset stopped contributing.
@@ -77,10 +77,20 @@ pub enum RetireReason {
 pub enum WalRecord {
     /// Fresh callset registration.
     RegisterCallset(CallsetRegistration),
+    /// Subject sex-karyotype assignment.
+    SetKaryotype {
+        /// Subject.
+        subject: GlobalSubjectId,
+        /// Karyotype.
+        karyotype: SexKaryotype,
+    },
     /// Signed capsule delta event owned by a callset slot.
     CapsuleDelta {
         /// Owning slot.
         slot: SlotKind,
+        /// Explicit event sign (`+1` / `-1`), preserving sign on zero-dosage fractional calls.
+        #[serde(default)]
+        sign: i8,
         /// Delta event (`-v1` / `+v2`).
         event: CapsuleDeltaEvent,
     },
@@ -121,10 +131,19 @@ pub enum WalRecord {
         super_tile: SuperTileId,
         /// Field.
         field: FieldId,
+        /// Column name.
+        #[serde(default)]
+        name: String,
         /// New column object key.
         object_key: String,
         /// New column version.
         version: u64,
+        /// Object byte length.
+        #[serde(default)]
+        byte_len: u64,
+        /// Whether `read_detached_column` returns the raw `.wtl.col` frame as-is.
+        #[serde(default)]
+        raw_passthrough: bool,
     },
     /// Allele consequence annotation.
     AlleleAnnotation {
@@ -135,6 +154,43 @@ pub enum WalRecord {
         /// Consequences.
         consequences: ConsequenceSet,
     },
+}
+
+impl WalRecord {
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        match self {
+            Self::RegisterCallset(r) => ENTRY_BASE_BYTES.saturating_add(
+                r.unsealed_capsule
+                    .as_ref()
+                    .map_or(0, |b| u64::try_from(b.len()).unwrap_or(0)),
+            ),
+            Self::FieldSwap {
+                name, object_key, ..
+            } => ENTRY_BASE_BYTES
+                .saturating_add(u64::try_from(name.len() + object_key.len()).unwrap_or(0)),
+            _ => ENTRY_BASE_BYTES,
+        }
+    }
+
+    /// Subject referenced by this record, if subject-specific.
+    #[must_use]
+    pub const fn subject(&self) -> Option<GlobalSubjectId> {
+        match self {
+            Self::RegisterCallset(r) => Some(r.subject),
+            Self::SetKaryotype { subject, .. }
+            | Self::PloidyDelta { subject, .. }
+            | Self::TombstoneSubject { subject, .. } => Some(*subject),
+            Self::CapsuleDelta { event, .. } => match event {
+                CapsuleDeltaEvent::AlleleCountDelta { subject, .. }
+                | CapsuleDeltaEvent::CallabilityBandDelta { subject, .. }
+                | CapsuleDeltaEvent::SpanningDeletionDelta { subject, .. }
+                | CapsuleDeltaEvent::SubthresholdWitnessDelta { subject, .. } => Some(*subject),
+            },
+            Self::RetireCallset { .. } | Self::FieldSwap { .. } | Self::AlleleAnnotation { .. } => {
+                None
+            }
+        }
+    }
 }
 
 /// One sequenced `MemWAL` entry.
@@ -167,12 +223,14 @@ pub struct WalSegmentRef {
     pub byte_len: u64,
 }
 
-/// Stripe-sharded in-memory WAL with durable segment persistence.
+/// Stripe-sharded in-memory WAL with durable segment persistence and backpressure accounting.
 #[derive(Debug, Clone, Default)]
 pub struct ShardedMemWal {
-    next_lsn: u64,
-    durable_lsn: u64,
-    shards: BTreeMap<WalShardKey, Vec<WalEntry>>,
+    pub(crate) next_lsn: u64,
+    pub(crate) durable_lsn: u64,
+    pub(crate) estimated_bytes: u64,
+    pub(crate) shards: BTreeMap<WalShardKey, Vec<WalEntry>>,
+    pub(crate) windows_by_stripe: BTreeMap<SubjectStripeId, BTreeSet<WindowId>>,
 }
 
 /// Snapshot-isolated read view bounded by an upper LSN.
@@ -205,33 +263,44 @@ impl<'a> MemWalView<'a> {
             .filter(move |e| e.lsn <= upper)
     }
 
-    /// Stripes with visible entries in `window`.
+    /// Returns `true` if `(window, stripe)` has at least one visible entry in `O(log S)`.
     #[must_use]
-    pub fn stripes_in_window(&self, window: WindowId) -> BTreeSet<SubjectStripeId> {
+    pub fn has_entries(&self, window: WindowId, stripe: SubjectStripeId) -> bool {
         self.wal
             .shards
-            .iter()
-            .filter(|(k, v)| {
-                k.window == window
-                    && k.stripe != WINDOW_GLOBAL_STRIPE
-                    && v.iter().any(|e| e.lsn <= self.upper_lsn)
-            })
+            .get(&WalShardKey { window, stripe })
+            .and_then(|v| v.first())
+            .is_some_and(|first| first.lsn <= self.upper_lsn)
+    }
+
+    /// Stripes with visible entries in `window` via $O(\log S + k)$ `BTreeMap::range`.
+    #[must_use]
+    pub fn stripes_in_window(&self, window: WindowId) -> BTreeSet<SubjectStripeId> {
+        let start = WalShardKey {
+            window,
+            stripe: SubjectStripeId(0),
+        };
+        let end = WalShardKey {
+            window,
+            stripe: WINDOW_GLOBAL_STRIPE,
+        };
+        self.wal
+            .shards
+            .range(start..end)
+            .filter(|(_, v)| v.first().is_some_and(|e| e.lsn <= self.upper_lsn))
             .map(|(k, _)| k.stripe)
             .collect()
     }
 
-    /// Windows with visible entries for `stripe` (excluding [`CATALOG_WINDOW`]).
+    /// Windows with visible entries for `stripe` (excluding [`CATALOG_WINDOW`]) via $O(1)$ index.
     #[must_use]
     pub fn windows_of_stripe(&self, stripe: SubjectStripeId) -> BTreeSet<WindowId> {
-        self.wal
-            .shards
-            .iter()
-            .filter(|(k, v)| {
-                k.stripe == stripe
-                    && k.window != CATALOG_WINDOW
-                    && v.iter().any(|e| e.lsn <= self.upper_lsn)
-            })
-            .map(|(k, _)| k.window)
+        let Some(wins) = self.wal.windows_by_stripe.get(&stripe) else {
+            return BTreeSet::new();
+        };
+        wins.iter()
+            .copied()
+            .filter(|&window| window != CATALOG_WINDOW && self.has_entries(window, stripe))
             .collect()
     }
 }
@@ -244,7 +313,9 @@ impl ShardedMemWal {
         Self {
             next_lsn: next,
             durable_lsn: next.saturating_sub(1),
+            estimated_bytes: 0,
             shards: BTreeMap::new(),
+            windows_by_stripe: BTreeMap::new(),
         }
     }
 
@@ -252,6 +323,15 @@ impl ShardedMemWal {
     pub fn append(&mut self, shard: WalShardKey, record: WalRecord) -> u64 {
         let lsn = self.next_lsn;
         self.next_lsn = self.next_lsn.saturating_add(1);
+        self.estimated_bytes = self
+            .estimated_bytes
+            .saturating_add(record.estimated_bytes());
+        if shard.window != CATALOG_WINDOW {
+            self.windows_by_stripe
+                .entry(shard.stripe)
+                .or_default()
+                .insert(shard.window);
+        }
         self.shards
             .entry(shard)
             .or_default()
@@ -269,6 +349,28 @@ impl ShardedMemWal {
     #[must_use]
     pub const fn durable_lsn(&self) -> u64 {
         self.durable_lsn
+    }
+
+    /// Estimated RAM byte footprint of currently buffered WAL entries.
+    #[must_use]
+    pub const fn estimated_bytes(&self) -> u64 {
+        self.estimated_bytes
+    }
+
+    /// Maximum entry count across any single `(WindowId, SubjectStripeId)` shard.
+    #[must_use]
+    pub fn max_shard_len(&self) -> usize {
+        self.shards.values().map(Vec::len).max().unwrap_or(0)
+    }
+
+    /// Distinct data stripes (excluding `WINDOW_GLOBAL_STRIPE`) currently holding WAL entries.
+    #[must_use]
+    pub fn active_stripes(&self) -> BTreeSet<SubjectStripeId> {
+        self.shards
+            .keys()
+            .map(|k| k.stripe)
+            .filter(|&s| s != WINDOW_GLOBAL_STRIPE)
+            .collect()
     }
 
     /// Snapshot-isolated view of all entries up to the current LSN.
@@ -311,21 +413,137 @@ impl ShardedMemWal {
         out
     }
 
+    /// Clears inline unsealed capsule payloads once their `.blob` pack is sealed, reclaiming RAM.
+    pub fn clear_sealed_capsule_journals(&mut self, pack_id: BlobPackId) {
+        for entries in self.shards.values_mut() {
+            for e in entries {
+                if let WalRecord::RegisterCallset(reg) = &mut e.record
+                    && reg.location.pack == pack_id
+                    && let Some(bytes) = reg.unsealed_capsule.take()
+                {
+                    let len = u64::try_from(bytes.len()).unwrap_or(0);
+                    self.estimated_bytes = self.estimated_bytes.saturating_sub(len);
+                }
+            }
+        }
+    }
+
+    /// Rewrites pack references in buffered `RegisterCallset` entries during CAS pack rebinding.
+    pub fn rebind_pack_id(&mut self, old_pack: BlobPackId, new_pack: BlobPackId) {
+        for entries in self.shards.values_mut() {
+            for e in entries {
+                if let WalRecord::RegisterCallset(reg) = &mut e.record
+                    && reg.location.pack == old_pack
+                {
+                    reg.location.pack = new_pack;
+                }
+            }
+        }
+    }
+
     /// Removes and returns all entries of `stripe` (all windows), in LSN order.
     pub fn drain_stripe(&mut self, stripe: SubjectStripeId) -> Vec<WalEntry> {
+        self.evict_stripe_up_to(stripe, u64::MAX)
+    }
+
+    /// Evicts entries of `stripe` with `lsn <= max_lsn` from RAM (called AFTER CAS commit).
+    pub fn evict_stripe_up_to(&mut self, stripe: SubjectStripeId, max_lsn: u64) -> Vec<WalEntry> {
         let keys: Vec<WalShardKey> = self
             .shards
             .keys()
             .filter(|k| k.stripe == stripe)
             .copied()
             .collect();
-        let mut out: Vec<WalEntry> = keys
-            .iter()
-            .filter_map(|k| self.shards.remove(k))
-            .flatten()
+        let mut drained = Vec::new();
+        for key in keys {
+            if let Some(list) = self.shards.remove(&key) {
+                let mut keep = Vec::new();
+                for entry in list {
+                    if entry.lsn <= max_lsn {
+                        self.estimated_bytes = self
+                            .estimated_bytes
+                            .saturating_sub(entry.record.estimated_bytes());
+                        drained.push(entry);
+                    } else {
+                        keep.push(entry);
+                    }
+                }
+                if keep.is_empty() {
+                    if let Some(wins) = self.windows_by_stripe.get_mut(&stripe) {
+                        wins.remove(&key.window);
+                        if wins.is_empty() {
+                            self.windows_by_stripe.remove(&stripe);
+                        }
+                    }
+                } else {
+                    self.shards.insert(key, keep);
+                }
+            }
+        }
+        drained.sort_by_key(|e| e.lsn);
+        drained
+    }
+
+    /// Scrubs all plaintext fact/registration entries belonging to a GDPR-shredded `subject` from RAM.
+    pub fn scrub_subject(&mut self, subject: GlobalSubjectId) {
+        let Ok(stripe) = subject.stripe_id() else {
+            return;
+        };
+        let keys: Vec<WalShardKey> = self
+            .shards
+            .keys()
+            .filter(|k| k.stripe == stripe)
+            .copied()
             .collect();
-        out.sort_by_key(|e| e.lsn);
-        out
+        for key in keys {
+            if let Some(list) = self.shards.remove(&key) {
+                let mut keep = Vec::with_capacity(list.len());
+                for entry in list {
+                    let drop_it = match &entry.record {
+                        WalRecord::TombstoneSubject {
+                            subject: s,
+                            shredded: true,
+                        } if *s == subject => false,
+                        other => other.subject() == Some(subject),
+                    };
+                    if drop_it {
+                        self.estimated_bytes = self
+                            .estimated_bytes
+                            .saturating_sub(entry.record.estimated_bytes());
+                    } else {
+                        keep.push(entry);
+                    }
+                }
+                if keep.is_empty() {
+                    if let Some(wins) = self.windows_by_stripe.get_mut(&stripe) {
+                        wins.remove(&key.window);
+                        if wins.is_empty() {
+                            self.windows_by_stripe.remove(&stripe);
+                        }
+                    }
+                } else {
+                    self.shards.insert(key, keep);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn recompute_indexes(&mut self) {
+        self.estimated_bytes = 0;
+        self.windows_by_stripe.clear();
+        for (key, list) in &self.shards {
+            if key.window != CATALOG_WINDOW && !list.is_empty() {
+                self.windows_by_stripe
+                    .entry(key.stripe)
+                    .or_default()
+                    .insert(key.window);
+            }
+            for e in list {
+                self.estimated_bytes = self
+                    .estimated_bytes
+                    .saturating_add(e.record.estimated_bytes());
+            }
+        }
     }
 
     /// Restores recovered durable entries (LSNs must be unique).
@@ -339,189 +557,19 @@ impl ShardedMemWal {
             list.sort_by_key(|e| e.lsn);
             list.dedup_by_key(|e| e.lsn);
         }
+        self.recompute_indexes();
     }
 
-    /// Persists pending entries as segment `segment_id` (`PutMode::Create`), marking them durable.
-    ///
-    /// # Errors
-    /// Returns encoding errors or [`CoreError::Storage`] if the upload fails or the segment exists.
-    pub async fn persist_pending(
-        &mut self,
-        store: &Arc<dyn ObjectStore>,
-        prefix: &str,
-        segment_id: u64,
-    ) -> Result<Option<WalSegmentRef>, CoreError> {
-        let pending = self.pending();
-        let (Some(first), Some(last)) = (pending.first(), pending.last()) else {
-            return Ok(None);
-        };
-        let (first_lsn, last_lsn) = (first.lsn, last.lsn);
-        let stripes = pending.iter().map(|e| e.shard.stripe).collect();
-        let bytes = encode_segment(segment_id, &pending)?;
-        let entry_count = len_u32(pending.len(), "WAL segment entry count")?;
-        let object_key = segment_key(prefix, segment_id);
-        let byte_len = len_u64(bytes.len(), "WAL segment length")?;
-        store
-            .put_opts(
-                &Path::from(object_key.as_str()),
-                PutPayload::from(bytes),
-                PutOptions::from(PutMode::Create),
-            )
-            .await
-            .map_err(|e| store_err(&e))?;
-        self.durable_lsn = self.durable_lsn.max(last_lsn);
-        Ok(Some(WalSegmentRef {
-            segment_id,
-            object_key,
-            first_lsn,
-            last_lsn,
-            entry_count,
-            stripes,
-            byte_len,
-        }))
+    /// Marks `durable_lsn` up to `lsn` after an externally staged segment write succeeds.
+    pub fn mark_durable(&mut self, lsn: u64) {
+        self.durable_lsn = self.durable_lsn.max(lsn);
     }
 
-    /// Recovers a WAL from durable segments, skipping entries already folded into compacted state
-    /// (`is_folded(entry) == true`).
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] on I/O failure or segment decoding errors.
-    pub async fn recover(
-        store: &Arc<dyn ObjectStore>,
-        segments: &[WalSegmentRef],
-        is_folded: impl Fn(&WalEntry) -> bool,
-    ) -> Result<Self, CoreError> {
-        let mut wal = Self::new(1);
-        for seg in segments {
-            let result = store
-                .get(&Path::from(seg.object_key.as_str()))
-                .await
-                .map_err(|e| store_err(&e))?;
-            let raw = result.bytes().await.map_err(|e| store_err(&e))?;
-            let (segment_id, entries) = decode_segment(&raw)?;
-            if segment_id != seg.segment_id {
-                return Err(CoreError::Codec(format!(
-                    "WAL segment object {} declares id {segment_id}",
-                    seg.object_key
-                )));
-            }
-            wal.next_lsn = wal.next_lsn.max(seg.last_lsn.saturating_add(1));
-            wal.durable_lsn = wal.durable_lsn.max(seg.last_lsn);
-            wal.restore(entries.into_iter().filter(|e| !is_folded(e)));
-        }
-        Ok(wal)
-    }
-
-    /// Advances the next LSN to at least `next_lsn` (used after recovery from compacted state).
+    /// Advances the next LSN to at least `next_lsn`.
     pub fn ensure_next_lsn(&mut self, next_lsn: u64) {
         if next_lsn > self.next_lsn {
             self.next_lsn = next_lsn;
             self.durable_lsn = self.durable_lsn.max(next_lsn.saturating_sub(1));
         }
-    }
-}
-
-/// Object key of WAL segment `segment_id`.
-#[must_use]
-pub fn segment_key(prefix: &str, segment_id: u64) -> String {
-    let prefix = prefix.trim_matches('/');
-    if prefix.is_empty() {
-        format!("wal/{segment_id:020}.wal")
-    } else {
-        format!("{prefix}/wal/{segment_id:020}.wal")
-    }
-}
-
-/// Encodes `entries` (LSN-ordered) as a CRC32-framed segment.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] on JSON failure or [`CoreError::IntegerOverflow`].
-pub fn encode_segment(segment_id: u64, entries: &[&WalEntry]) -> Result<Vec<u8>, CoreError> {
-    let mut w = WireWriter::new();
-    w.write_raw(&MAGIC_WAL_SEGMENT_V1);
-    w.write_u64(segment_id);
-    w.write_u64(entries.first().map_or(0, |e| e.lsn));
-    w.write_u64(entries.last().map_or(0, |e| e.lsn));
-    w.write_u32(len_u32(entries.len(), "WAL segment entry count")?);
-    for entry in entries {
-        let json = serde_json::to_vec(entry).map_err(|e| json_err(&e))?;
-        w.write_bytes_u32(&json)?;
-        w.write_u32(crc32fast::hash(&json));
-    }
-    let crc = w.crc32();
-    w.write_u32(crc);
-    Ok(w.into_bytes())
-}
-
-/// Decodes and verifies a segment into `(segment_id, entries)`.
-///
-/// # Errors
-/// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], [`CoreError::WireEof`],
-/// or [`CoreError::Codec`] for malformed entries.
-pub fn decode_segment(bytes: &[u8]) -> Result<(u64, Vec<WalEntry>), CoreError> {
-    let body_len = bytes.len().checked_sub(4).ok_or(CoreError::WireEof {
-        needed: 4,
-        remaining: bytes.len(),
-    })?;
-    let body = bytes.get(..body_len).unwrap_or_default();
-    let mut tail = WireCursor::new(bytes.get(body_len..).unwrap_or_default());
-    verify_crc32(body, tail.read_u32()?)?;
-    let mut cur = WireCursor::new(body);
-    cur.expect_magic(MAGIC_WAL_SEGMENT_V1)?;
-    let segment_id = cur.read_u64()?;
-    let first_lsn = cur.read_u64()?;
-    let last_lsn = cur.read_u64()?;
-    let count = to_usize(u64::from(cur.read_u32()?), "WAL segment entry count")?;
-    let mut entries = Vec::with_capacity(count.min(1 << 16));
-    for _ in 0..count {
-        let json = cur.read_bytes_u32()?;
-        verify_crc32(json, cur.read_u32()?)?;
-        let entry: WalEntry = serde_json::from_slice(json).map_err(|e| json_err(&e))?;
-        if entry.lsn < first_lsn || entry.lsn > last_lsn {
-            return Err(CoreError::Codec(format!(
-                "WAL entry lsn {} outside segment range {first_lsn}..={last_lsn}",
-                entry.lsn
-            )));
-        }
-        entries.push(entry);
-    }
-    if !cur.is_eof() {
-        return Err(CoreError::Codec("trailing bytes in WAL segment".to_owned()));
-    }
-    Ok((segment_id, entries))
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn segment_encode_decode_and_crc_detection() {
-        let win = WindowId {
-            contig: ContigId(1),
-            window_idx: 0,
-        };
-        let mut wal = ShardedMemWal::new(1);
-        wal.append(
-            WalShardKey {
-                window: win,
-                stripe: SubjectStripeId(0),
-            },
-            WalRecord::TombstoneSubject {
-                subject: GlobalSubjectId(5),
-                shredded: false,
-            },
-        );
-        let raw = encode_segment(7, &wal.pending()).unwrap();
-        let (id, entries) = decode_segment(&raw).unwrap();
-        assert_eq!((id, entries.len()), (7, 1));
-
-        let mut bad = raw;
-        bad[10] ^= 0x04;
-        assert!(matches!(
-            decode_segment(&bad),
-            Err(CoreError::ChecksumMismatch { .. })
-        ));
     }
 }

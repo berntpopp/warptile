@@ -1,22 +1,24 @@
-//! Metadata registration, callset ingestion, `v1 -> v2` replacement, deletion, and O(1) GDPR
-//! crypto-shredding on [`WarptileEngine`].
+//! Metadata registration, callset ingestion, `v1 -> v2` replacement, deletion, durable WAL
+//! commit + bounded backpressure compaction, and GDPR crypto-shredding on [`WarptileEngine`].
 
 use std::collections::BTreeSet;
 
+use warptile_core::wire::{MAGIC_WARP_V1, MAGIC_WARPENC_V1};
 use warptile_core::{
     AssayScope, BlobPackId, CallsetId, ContigId, ContigPloidyKind, CoreError, GlobalSubjectId,
     ModalitySlot, ParIntervals, PartitionKind, SexKaryotype, SubjectStripeId, WindowId,
 };
 
 use crate::blob_pack::BlobPackDescriptor;
+use crate::compactor::CompactionOptions;
 use crate::deletion_vectors::StripeMvccVector;
-use crate::engine::WarptileEngine;
-use crate::facts::{SlotKind, WindowFact, derive_callset_facts};
-use crate::frame::{hex_encode, len_u64};
+use crate::engine::{DATA_PREFIX, WarptileEngine};
+use crate::facts::{SlotKind, WindowFact, derive_callset_facts, fold_counts};
+use crate::frame::len_u64;
 use crate::manifest::{CallsetDescriptor, HeaderTemplateEntry, ModalityQcState, QueryPolicy};
 use crate::memwal::{CATALOG_WINDOW, CallsetRegistration, RetireReason, WalRecord, WalShardKey};
 use crate::model::{CallsetStatus, CallsetSubmission, IngestReceipt};
-use crate::stripe_state::fold_counts;
+use crate::tile_codec::extract_facts_from_tile_view;
 
 impl WarptileEngine {
     /// Registers or updates the sex karyotype of `subject` for `PAR`/`non-PAR` ploidy calculation.
@@ -25,7 +27,17 @@ impl WarptileEngine {
         subject: GlobalSubjectId,
         karyotype: SexKaryotype,
     ) {
-        self.staged.karyotypes.insert(subject, karyotype);
+        self.partitions
+            .set_karyotype(subject, karyotype, &mut self.dirty_partitions);
+        if let Ok(stripe) = subject.stripe_id() {
+            self.wal.append(
+                WalShardKey {
+                    window: CATALOG_WINDOW,
+                    stripe,
+                },
+                WalRecord::SetKaryotype { subject, karyotype },
+            );
+        }
     }
 
     /// Registers the ploidy classification (`Autosome`, `ChrX`, `ChrY`, `Mitochondrial`) of a contig.
@@ -58,9 +70,11 @@ impl WarptileEngine {
         self.staged.qc_states.insert((window, modality), qc);
     }
 
-    /// Ingests an immutable callset: stores opaque `.warp` bytes in a `.blob` pack, buffers
-    /// `+1` `CapsuleDeltaEvent`s in the stripe-sharded `MemWAL`, and activates the subject's
-    /// modality bit in `StripeMvccVector`.
+    /// Ingests an immutable callset: optionally seals capsule bytes under [`WarptileEngine::cryptor`],
+    /// appends to a `.blob` pack, buffers `+1` `CapsuleDiffer` delta events in `ShardedMemWal`,
+    /// persists a durable `MAGIC_WAL_V1` `.wal` segment (`PutMode::Create`) when `durable_wal` is
+    /// enabled, and triggers automatic L0 -> `.wtl` minor compaction when WAL backpressure ceilings
+    /// are exceeded.
     ///
     /// # Errors
     /// Returns [`CoreError::CryptoShredded`] if the subject was shredded, [`CoreError::Storage`]
@@ -85,15 +99,20 @@ impl WarptileEngine {
         let stripe = submission.subject.stripe_id()?;
         let facts = derive_callset_facts(&submission, self.staged.policy.min_dp)?;
         let encoded = encode_fact_deltas(&facts, 1)?;
+        let stored_capsule = self.seal_capsule_if_needed(
+            submission.callset_id,
+            submission.subject,
+            &submission.capsule_bytes,
+        )?;
         let (location, sealed) = self
             .packs
-            .append_capsule(submission.callset_id, &submission.capsule_bytes)
+            .append_capsule(submission.callset_id, &stored_capsule)
             .await?;
+        let is_unsealed = sealed.is_none();
         let sealed_pack = self.record_sealed_pack(sealed);
-        let header_template =
-            self.record_header_template(submission.callset_id, submission.header_template_sha256);
-        self.staged.callsets.insert(
-            submission.callset_id,
+        self.record_header_template(submission.callset_id, submission.header_template_sha256);
+
+        self.partitions.upsert_callset(
             CallsetDescriptor {
                 callset_id: submission.callset_id,
                 subject: submission.subject,
@@ -101,9 +120,12 @@ impl WarptileEngine {
                 partition: submission.partition,
                 location,
                 status: CallsetStatus::Active,
-                header_template,
+                header_template_sha256: submission.header_template_sha256,
             },
+            &mut self.dirty_partitions,
         );
+
+        let unsealed_capsule = (self.config.durable_wal && is_unsealed).then_some(stored_capsule);
         self.wal.append(
             WalShardKey {
                 window: CATALOG_WINDOW,
@@ -116,8 +138,13 @@ impl WarptileEngine {
                 partition: submission.partition,
                 location,
                 replaces: None,
+                header_template_sha256: submission.header_template_sha256,
+                unsealed_capsule,
             }),
         );
+        if let Some(pid) = sealed_pack {
+            self.wal.clear_sealed_capsule_journals(pid);
+        }
         let added_events = self.append_wal_records(stripe, encoded)?;
         self.activate_subject_slot(
             stripe,
@@ -125,6 +152,8 @@ impl WarptileEngine {
             submission.modality,
             submission.partition,
         );
+        self.enforce_wal_durability_and_backpressure().await?;
+
         Ok(IngestReceipt {
             callset_id: submission.callset_id,
             location,
@@ -135,18 +164,24 @@ impl WarptileEngine {
     }
 
     /// Atomically replaces an active `v1` callset with `v2` for the same `(subject, modality,
-    /// partition)`, emitting exact `-v1` / `+v2` symmetric-diff `CapsuleDeltaEvent`s into `MemWAL`.
+    /// partition)`, emitting exact `-v1` / `+v2` symmetric-diff `CapsuleDeltaEvent`s into `MemWAL`,
+    /// persisting a durable `.wal` segment when `durable_wal` is enabled, and enforcing WAL
+    /// backpressure thresholds.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if `old_callset` is unknown, [`CoreError::CryptoShredded`]
     /// if the subject was shredded, or [`CoreError::Storage`] on inactive/mismatched slots.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "atomic v1 -> v2 diff, capsule append, WAL journal, and backpressure"
+    )]
     pub async fn replace_callset(
         &mut self,
         old_callset: CallsetId,
         new_submission: CallsetSubmission,
     ) -> Result<IngestReceipt, CoreError> {
         let old = self
-            .staged
+            .partitions
             .callsets
             .get(&old_callset)
             .cloned()
@@ -165,28 +200,36 @@ impl WarptileEngine {
         }
         let stripe = old.subject.stripe_id()?;
         let slot = SlotKind::of(old.partition);
-        let old_facts = self.collect_slot_facts(stripe, old.subject, old.modality, slot);
+        let old_facts = self.collect_slot_facts(stripe, old.subject, old.modality, slot)?;
         let new_facts = derive_callset_facts(&new_submission, self.staged.policy.min_dp)?;
         let retract_set: BTreeSet<WindowFact> = old_facts.difference(&new_facts).copied().collect();
         let add_set: BTreeSet<WindowFact> = new_facts.difference(&old_facts).copied().collect();
         let retract_records = encode_fact_deltas(&retract_set, -1)?;
         let add_records = encode_fact_deltas(&add_set, 1)?;
+
+        let stored_capsule = self.seal_capsule_if_needed(
+            new_submission.callset_id,
+            new_submission.subject,
+            &new_submission.capsule_bytes,
+        )?;
         let (location, sealed) = self
             .packs
-            .append_capsule(new_submission.callset_id, &new_submission.capsule_bytes)
+            .append_capsule(new_submission.callset_id, &stored_capsule)
             .await?;
+        let is_unsealed = sealed.is_none();
         let sealed_pack = self.record_sealed_pack(sealed);
-        let header_template = self.record_header_template(
+        self.record_header_template(
             new_submission.callset_id,
             new_submission.header_template_sha256,
         );
-        if let Some(entry) = self.staged.callsets.get_mut(&old_callset) {
-            entry.status = CallsetStatus::Replaced {
-                by: new_submission.callset_id,
-            };
-        }
-        self.staged.callsets.insert(
-            new_submission.callset_id,
+
+        let mut retired_old = old;
+        retired_old.status = CallsetStatus::Replaced {
+            by: new_submission.callset_id,
+        };
+        self.partitions
+            .upsert_callset(retired_old, &mut self.dirty_partitions);
+        self.partitions.upsert_callset(
             CallsetDescriptor {
                 callset_id: new_submission.callset_id,
                 subject: new_submission.subject,
@@ -194,9 +237,11 @@ impl WarptileEngine {
                 partition: new_submission.partition,
                 location,
                 status: CallsetStatus::Active,
-                header_template,
+                header_template_sha256: new_submission.header_template_sha256,
             },
+            &mut self.dirty_partitions,
         );
+
         let catalog_shard = WalShardKey {
             window: CATALOG_WINDOW,
             stripe,
@@ -208,6 +253,7 @@ impl WarptileEngine {
                 reason: RetireReason::Replaced,
             },
         );
+        let unsealed_capsule = (self.config.durable_wal && is_unsealed).then_some(stored_capsule);
         self.wal.append(
             catalog_shard,
             WalRecord::RegisterCallset(CallsetRegistration {
@@ -217,8 +263,13 @@ impl WarptileEngine {
                 partition: new_submission.partition,
                 location,
                 replaces: Some(old_callset),
+                header_template_sha256: new_submission.header_template_sha256,
+                unsealed_capsule,
             }),
         );
+        if let Some(pid) = sealed_pack {
+            self.wal.clear_sealed_capsule_journals(pid);
+        }
         let retracted_events = self.append_wal_records(stripe, retract_records)?;
         let added_events = self.append_wal_records(stripe, add_records)?;
         self.activate_subject_slot(
@@ -227,6 +278,8 @@ impl WarptileEngine {
             new_submission.modality,
             new_submission.partition,
         );
+        self.enforce_wal_durability_and_backpressure().await?;
+
         Ok(IngestReceipt {
             callset_id: new_submission.callset_id,
             location,
@@ -244,7 +297,7 @@ impl WarptileEngine {
     /// [`CoreError::Storage`] if already inactive.
     pub fn delete_callset(&mut self, callset: CallsetId) -> Result<(), CoreError> {
         let desc = self
-            .staged
+            .partitions
             .callsets
             .get(&callset)
             .cloned()
@@ -253,11 +306,14 @@ impl WarptileEngine {
         let stripe = desc.subject.stripe_id()?;
         let local = desc.subject.local_id();
         let slot = SlotKind::of(desc.partition);
-        let old_facts = self.collect_slot_facts(stripe, desc.subject, desc.modality, slot);
+        let old_facts = self.collect_slot_facts(stripe, desc.subject, desc.modality, slot)?;
         let retract_records = encode_fact_deltas(&old_facts, -1)?;
-        if let Some(entry) = self.staged.callsets.get_mut(&callset) {
-            entry.status = CallsetStatus::Deleted;
-        }
+
+        let mut deleted = desc.clone();
+        deleted.status = CallsetStatus::Deleted;
+        self.partitions
+            .upsert_callset(deleted, &mut self.dirty_partitions);
+
         let catalog_shard = WalShardKey {
             window: CATALOG_WINDOW,
             stripe,
@@ -270,11 +326,7 @@ impl WarptileEngine {
             },
         );
         self.append_wal_records(stripe, retract_records)?;
-        let still_active = self
-            .staged
-            .callsets
-            .values()
-            .any(|c| c.subject == desc.subject && c.status == CallsetStatus::Active);
+        let still_active = self.has_any_active_callset(desc.subject);
         if let Some(vector) = self.vectors.get_mut(&stripe) {
             if slot == SlotKind::Germline {
                 vector.deactivate(local, desc.modality);
@@ -290,31 +342,51 @@ impl WarptileEngine {
                 );
             }
             self.dirty_vectors.insert(stripe);
+            self.dirty_partitions.touched_stripes.insert(stripe);
         }
         Ok(())
     }
 
-    /// Irreversibly GDPR crypto-shreds `subject` in O(1) by flipping a single tombstone bit in
-    /// `StripeMvccVector` and marking all callsets of `subject` as shredded.
+    /// Irreversibly GDPR crypto-shreds `subject`:
+    /// - destroys `subject`'s KEK in the attached [`warptile_core::EnvelopeCryptor`] (if any),
+    /// - scrubs `subject`'s sex karyotype from `subj/` metadata,
+    /// - retracts and marks all callsets of `subject` as [`CallsetStatus::Shredded`],
+    /// - purges `subject`'s buffered plaintext entries from `ShardedMemWal`, and
+    /// - flips `subject`'s tombstone bit in [`StripeMvccVector`].
     ///
     /// Returns `true` if `subject` was newly shredded, `false` if already shredded.
     ///
     /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] if the subject stripe exceeds `u32::MAX`.
+    /// Returns [`CoreError::IntegerOverflow`] on invalid stripe IDs or cryptor errors.
     pub fn shred_subject(&mut self, subject: GlobalSubjectId) -> Result<bool, CoreError> {
         let stripe = subject.stripe_id()?;
         let local = subject.local_id();
+        if let Some(cryptor) = &self.cryptor {
+            cryptor.shred_subject(subject)?;
+        }
         let newly_shredded = self.staged.shredded_subjects.insert(subject);
-        for desc in self.staged.callsets.values_mut() {
-            if desc.subject == subject {
+        self.partitions
+            .scrub_karyotype(subject, &mut self.dirty_partitions);
+
+        let cids: Vec<CallsetId> = self.partitions.callsets_of(subject).to_vec();
+        for cid in cids {
+            if let Some(mut desc) = self.partitions.callsets.get(&cid).cloned() {
                 desc.status = CallsetStatus::Shredded;
+                self.partitions
+                    .upsert_callset(desc, &mut self.dirty_partitions);
             }
         }
+        self.wal.scrub_subject(subject);
+
         if let Some(vector) = self.vectors.get_mut(&stripe)
             && vector.is_registered(local)
         {
+            for m in ModalitySlot::ALL {
+                vector.deactivate(local, m);
+            }
             vector.tombstone(local);
             self.dirty_vectors.insert(stripe);
+            self.dirty_partitions.touched_stripes.insert(stripe);
         }
         if newly_shredded {
             self.wal.append(
@@ -331,15 +403,95 @@ impl WarptileEngine {
         Ok(newly_shredded)
     }
 
+    /// Executes [`Self::shred_subject`], immediately compacts `subject`'s stripe into scrubbed
+    /// `.wtl` Super-Tiles, flushes a clean manifest snapshot, and runs
+    /// [`Self::gc_unreferenced_objects`] so zero plaintext facts of `subject` survive in
+    /// `.wal`, `.wtl`, `.puffin`, or `subj/`.
+    ///
+    /// # Errors
+    /// Propagates shred, compaction, manifest commit, or GC errors.
+    pub async fn shred_and_scrub_subject(
+        &mut self,
+        subject: GlobalSubjectId,
+    ) -> Result<bool, CoreError> {
+        let newly = self.shred_subject(subject)?;
+        let stripe = subject.stripe_id()?;
+        if self.vectors.contains_key(&stripe) {
+            let _ = self
+                .compact_stripe(stripe, CompactionOptions { force: true })
+                .await?;
+        } else {
+            self.flush().await?;
+        }
+        let _ = self.gc_unreferenced_objects().await?;
+        Ok(newly)
+    }
+
+    pub(crate) async fn enforce_wal_durability_and_backpressure(
+        &mut self,
+    ) -> Result<(), CoreError> {
+        if self.config.durable_wal {
+            let seg_id = self.staged.next_wal_segment;
+            if let Some(seg) = self
+                .wal
+                .persist_pending(&self.store, DATA_PREFIX, seg_id)
+                .await?
+            {
+                self.staged.last_lsn = self.staged.last_lsn.max(seg.last_lsn);
+                self.staged.wal_segments.push(seg);
+                self.staged.next_wal_segment = seg_id.saturating_add(1);
+            }
+        }
+        let over_bytes = self.wal.estimated_bytes() > self.config.max_wal_bytes;
+        let over_entries = self.wal.max_shard_len() > self.config.max_shard_entries;
+        if over_bytes || over_entries {
+            let active: Vec<SubjectStripeId> = self.wal.active_stripes().into_iter().collect();
+            if active.is_empty() {
+                let _ = self.flush().await?;
+            } else {
+                let _ = self
+                    .compact_stripes_batch(&active, CompactionOptions { force: true })
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn seal_capsule_if_needed(
+        &self,
+        callset_id: CallsetId,
+        subject: GlobalSubjectId,
+        raw: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        let Some(cryptor) = &self.cryptor else {
+            return Ok(raw.to_vec());
+        };
+        if cryptor.is_shredded(subject) {
+            return Err(CoreError::CryptoShredded(subject));
+        }
+        let already_warp_enc =
+            raw.starts_with(&MAGIC_WARP_V1) && raw.get(10).is_some_and(|f| f & 0x04 != 0);
+        let already_env = raw.starts_with(&MAGIC_WARPENC_V1);
+        if already_warp_enc || already_env {
+            return Ok(raw.to_vec());
+        }
+        cryptor.encrypt_with_aad(subject, raw, &callset_id.0.to_le_bytes())
+    }
+
     fn ensure_not_shredded(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
-        if self.staged.shredded_subjects.contains(&subject) {
+        if self.staged.shredded_subjects.contains(&subject)
+            || self
+                .cryptor
+                .as_ref()
+                .is_some_and(|c| c.is_shredded(subject))
+        {
             return Err(CoreError::CryptoShredded(subject));
         }
         Ok(())
     }
 
     fn ensure_fresh_callset_id(&self, callset_id: CallsetId) -> Result<(), CoreError> {
-        if self.staged.callsets.contains_key(&callset_id) {
+        if self.partitions.callsets.contains_key(&callset_id) {
             return Err(CoreError::Storage(format!(
                 "callset {} is already registered",
                 callset_id.0
@@ -354,38 +506,45 @@ impl WarptileEngine {
         modality: ModalitySlot,
         partition: PartitionKind,
     ) -> bool {
-        self.staged.callsets.values().any(|c| {
-            c.status == CallsetStatus::Active
-                && c.subject == subject
-                && c.modality == modality
-                && c.partition == partition
+        self.partitions.callsets_of(subject).iter().any(|cid| {
+            self.partitions.callsets.get(cid).is_some_and(|c| {
+                c.status == CallsetStatus::Active
+                    && c.modality == modality
+                    && c.partition == partition
+            })
+        })
+    }
+
+    fn has_any_active_callset(&self, subject: GlobalSubjectId) -> bool {
+        self.partitions.callsets_of(subject).iter().any(|cid| {
+            self.partitions
+                .callsets
+                .get(cid)
+                .is_some_and(|c| c.status == CallsetStatus::Active)
         })
     }
 
     fn record_sealed_pack(&mut self, sealed: Option<BlobPackDescriptor>) -> Option<BlobPackId> {
         sealed.map(|desc| {
             let id = desc.pack_id;
-            self.staged.blob_packs.insert(id, desc);
+            self.partitions
+                .insert_pack(desc, &mut self.dirty_partitions);
             id
         })
     }
 
-    fn record_header_template(
-        &mut self,
-        callset_id: CallsetId,
-        sha256: Option<[u8; 32]>,
-    ) -> Option<String> {
-        let digest = sha256?;
-        let hex = hex_encode(&digest);
+    fn record_header_template(&mut self, callset_id: CallsetId, sha256: Option<[u8; 32]>) {
+        let Some(digest) = sha256 else {
+            return;
+        };
         self.staged
             .header_templates
-            .entry(hex.clone())
+            .entry(digest)
             .and_modify(|e| e.ref_count = e.ref_count.saturating_add(1))
             .or_insert(HeaderTemplateEntry {
                 first_callset: callset_id,
                 ref_count: 1,
             });
-        Some(hex)
     }
 
     fn activate_subject_slot(
@@ -408,6 +567,7 @@ impl WarptileEngine {
             }
         }
         self.dirty_vectors.insert(stripe);
+        self.dirty_partitions.touched_stripes.insert(stripe);
     }
 
     fn append_wal_records(
@@ -428,19 +588,23 @@ impl WarptileEngine {
         subject: GlobalSubjectId,
         modality: ModalitySlot,
         slot: SlotKind,
-    ) -> BTreeSet<WindowFact> {
+    ) -> Result<BTreeSet<WindowFact>, CoreError> {
         let view = self.wal.view();
         let mut windows = view.windows_of_stripe(stripe);
-        windows.extend(
-            self.states
-                .keys()
-                .filter(|(_, s)| *s == stripe)
-                .map(|(w, _)| *w),
-        );
+        windows.extend(self.partitions.compacted_windows_of_stripe(stripe));
         let mut active = BTreeSet::new();
         for window in windows {
-            let base = self.states.get(&(window, stripe)).map(|s| &s.facts);
-            let counts = fold_counts(base, window, view.entries(window, stripe));
+            let base = if let Some(sref) = self.partitions.tile_stripe_ref(window, stripe) {
+                let cached = self.tile_cache.get_or_load_tile(sref)?;
+                Some(extract_facts_from_tile_view(
+                    stripe,
+                    &cached.view,
+                    cached.aux.as_deref(),
+                )?)
+            } else {
+                None
+            };
+            let counts = fold_counts(base.as_ref(), window, view.entries(window, stripe));
             for (fact, count) in counts {
                 if count > 0
                     && fact.subject() == subject
@@ -451,7 +615,7 @@ impl WarptileEngine {
                 }
             }
         }
-        active
+        Ok(active)
     }
 }
 
@@ -477,133 +641,4 @@ fn encode_fact_deltas(
         out.push((window, fact.to_record(window, sign)?));
     }
     Ok(out)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use warptile_core::{
-        AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CapsuleVariantRecord,
-        CoordSystemDigest, GenotypeCall, LocalSubjectId, LocusAnchor, PhaseInfo,
-        ReferenceBlockInterval, VariantClass,
-    };
-
-    use super::*;
-    use crate::engine::EngineConfig;
-    use crate::model::LocusQuery;
-
-    fn snv_record(chr: ContigId, pos: u32) -> (AlleleUid, CapsuleVariantRecord) {
-        let anchor = LocusAnchor::Linear {
-            contig: chr,
-            pos_0based: pos,
-            ref_len: 1,
-        };
-        let payload = AllelePayload::LinearAlt {
-            ref_bases: b"A".to_vec(),
-            alt_bases: b"C".to_vec(),
-        };
-        let uid = AlleleUid::compute(
-            CoordSystemDigest::from_descriptor("test"),
-            &anchor,
-            &payload,
-        );
-        let rec = CapsuleVariantRecord {
-            allele_uid: uid,
-            anchor,
-            payload,
-            flags: AlleleFlags::IS_SNV,
-            partition: PartitionKind::GermlineDiploid,
-            gt: GenotypeCall::diploid(Some(0), Some(1), false),
-            phase: PhaseInfo::default(),
-            filter: vec!["PASS".to_owned()],
-            gq: 40,
-            dp: 30,
-            alt_depth: None,
-            somatic_vaf: None,
-            heteroplasmy: None,
-            local_alleles: None,
-            source_alt_index: 1,
-            record_id: None,
-            qual: None,
-            m5mc: None,
-            m5hmc: None,
-            ploidy_override: None,
-            ext_tags: Vec::new(),
-        };
-        (uid, rec)
-    }
-
-    #[tokio::test]
-    async fn header_dedup_delete_reingest_and_mappability_qc() {
-        let mut eng = WarptileEngine::init_in_memory(EngineConfig::default())
-            .await
-            .unwrap();
-        let (chr1, pos) = (ContigId(1), 500_u32);
-        let (win, _) = WindowId::from_linear_pos(chr1, pos);
-        let s = GlobalSubjectId::from_stripe_and_local(SubjectStripeId(0), LocalSubjectId(3));
-        let (allele, rec) = snv_record(chr1, pos);
-
-        let mut c1 = CallsetSubmission::new(
-            CallsetId(1),
-            s,
-            ModalitySlot::TargetedAmplicon,
-            PartitionKind::GermlineDiploid,
-        );
-        c1.header_template_sha256 = Some([0xBB; 32]);
-        c1.records.push(rec);
-        eng.ingest_callset(c1).await.unwrap();
-
-        let mut qc = ModalityQcState::default();
-        qc.resolution_pass.insert(pos);
-        eng.set_modality_site_qc(win, ModalitySlot::TargetedAmplicon, qc.clone());
-        let q = LocusQuery::at(chr1, pos, VariantClass::Snv).with_allele(allele);
-        assert_eq!(eng.query_locus_an(&q).unwrap().ac, 1);
-
-        qc.mappability_fail.push((pos, pos + 1));
-        eng.set_modality_site_qc(win, ModalitySlot::TargetedAmplicon, qc);
-        assert_eq!(eng.query_locus_an(&q).unwrap().ac, 0);
-
-        let mut qc_ok = ModalityQcState::default();
-        qc_ok.resolution_pass.insert(pos);
-        eng.set_modality_site_qc(win, ModalitySlot::TargetedAmplicon, qc_ok);
-
-        eng.delete_callset(CallsetId(1)).unwrap();
-        assert!(
-            eng.stripe_vector(SubjectStripeId(0))
-                .unwrap()
-                .is_tombstoned(LocalSubjectId(3))
-        );
-        let mut c2 = CallsetSubmission::new(
-            CallsetId(2),
-            s,
-            ModalitySlot::TargetedAmplicon,
-            PartitionKind::GermlineDiploid,
-        );
-        c2.header_template_sha256 = Some([0xBB; 32]);
-        c2.ref_blocks.push(ReferenceBlockInterval {
-            contig: chr1,
-            start_0based: pos,
-            end_0based_excl: pos + 1,
-            band: CallabilityBand::Band3HighPass,
-            min_dp: 20,
-            min_gq: 30,
-        });
-        eng.ingest_callset(c2).await.unwrap();
-        assert!(
-            !eng.stripe_vector(SubjectStripeId(0))
-                .unwrap()
-                .is_tombstoned(LocalSubjectId(3))
-        );
-        let r = eng.query_locus_an(&q).unwrap();
-        assert_eq!((r.ac, r.an.callable_subjects), (0, 1));
-        assert_eq!(
-            eng.staged_snapshot()
-                .header_templates
-                .values()
-                .next()
-                .unwrap()
-                .ref_count,
-            2
-        );
-    }
 }

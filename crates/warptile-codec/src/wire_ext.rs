@@ -152,9 +152,20 @@ pub(crate) fn ensure_subject_bound(bitmap: &Bitmap, bound: u32) -> Result<(), Co
     Ok(())
 }
 
-/// Writes a strictly increasing `u16` sequence as LEB128 gaps (first value absolute).
-pub(crate) fn write_u16_gaps(w: &mut WireWriter, values: &[u16]) -> Result<(), CoreError> {
-    write_len(w, values.len(), "u16 gap list length")?;
+/// Returns the encoded byte length of `value` as an unsigned LEB128 varint.
+#[inline]
+#[must_use]
+pub(crate) const fn varint_len_u64(mut value: u64) -> usize {
+    let mut len = 1_usize;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Writes a strictly increasing `u16` sequence as LEB128 gaps without a length prefix.
+pub(crate) fn write_u16_gaps_body(w: &mut WireWriter, values: &[u16]) -> Result<(), CoreError> {
     let mut prev: Option<u16> = None;
     for &value in values {
         let gap = match prev {
@@ -168,10 +179,24 @@ pub(crate) fn write_u16_gaps(w: &mut WireWriter, values: &[u16]) -> Result<(), C
     Ok(())
 }
 
-/// Reads a strictly increasing `u16` sequence written by [`write_u16_gaps`].
-pub(crate) fn read_u16_gaps(cur: &mut WireCursor<'_>) -> Result<Vec<u16>, CoreError> {
-    let count = read_count(cur, 1, "u16 gap list length")?;
-    let mut out = Vec::with_capacity(count);
+/// Writes a strictly increasing `u16` sequence as LEB128 gaps (first value absolute).
+pub(crate) fn write_u16_gaps(w: &mut WireWriter, values: &[u16]) -> Result<(), CoreError> {
+    write_len(w, values.len(), "u16 gap list length")?;
+    write_u16_gaps_body(w, values)
+}
+
+/// Reads `count` strictly increasing `u16` gap-coded values into `extend`.
+pub(crate) fn read_u16_gaps_count(
+    cur: &mut WireCursor<'_>,
+    count: usize,
+    mut push: impl FnMut(u16),
+) -> Result<(), CoreError> {
+    if count > cur.remaining() {
+        return Err(CoreError::WireEof {
+            needed: count,
+            remaining: cur.remaining(),
+        });
+    }
     let mut prev: Option<u16> = None;
     for _ in 0..count {
         let gap = read_varint_u16(cur, "u16 gap")?;
@@ -186,9 +211,17 @@ pub(crate) fn read_u16_gaps(cur: &mut WireCursor<'_>) -> Result<Vec<u16>, CoreEr
                 })?
             }
         };
-        out.push(value);
+        push(value);
         prev = Some(value);
     }
+    Ok(())
+}
+
+/// Reads a strictly increasing `u16` sequence written by [`write_u16_gaps`].
+pub(crate) fn read_u16_gaps(cur: &mut WireCursor<'_>) -> Result<Vec<u16>, CoreError> {
+    let count = read_count(cur, 1, "u16 gap list length")?;
+    let mut out = Vec::with_capacity(count);
+    read_u16_gaps_count(cur, count, |v| out.push(v))?;
     Ok(out)
 }
 

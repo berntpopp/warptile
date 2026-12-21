@@ -15,12 +15,18 @@ workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
 croaring.workspace = true
+fastrand.workspace = true
+getrandom.workspace = true
 object_store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+smallvec.workspace = true
 tokio.workspace = true
+warptile-capsule.workspace = true
 warptile-codec.workspace = true
 warptile-core.workspace = true
+warptile-stripe.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

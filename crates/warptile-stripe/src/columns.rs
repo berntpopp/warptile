@@ -335,7 +335,16 @@ impl DetachedColumn {
         self.values.get(dense_index(&self.coverage, offset)?)
     }
 
-    /// Encodes the `.wtl.col` wire form with a trailing CRC32.
+    /// Returns `true` if `bytes` already begins with a single [`MAGIC_COLUMN_V1`] header
+    /// (and is not double-framed).
+    #[must_use]
+    pub fn is_framed(bytes: &[u8]) -> bool {
+        bytes.starts_with(&MAGIC_COLUMN_V1)
+            && bytes.get(8..16) != Some(&MAGIC_COLUMN_V1)
+            && bytes.get(16..24) != Some(&MAGIC_COLUMN_V1)
+    }
+
+    /// Encodes the `.wtl.col` wire form framing [`MAGIC_COLUMN_V1`] once with a trailing CRC32.
     ///
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] on oversized payloads.
@@ -352,11 +361,20 @@ impl DetachedColumn {
         Ok(finish_with_crc(w))
     }
 
-    /// Decodes a column written by [`Self::encode`].
+    /// Decodes a column written by [`Self::encode`], rejecting double-framed [`MAGIC_COLUMN_V1`]
+    /// envelopes.
     ///
     /// # Errors
-    /// Returns checksum, magic, wire, or validation errors.
+    /// Returns checksum, magic, wire, double-framing, or validation errors.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        if bytes.starts_with(&MAGIC_COLUMN_V1)
+            && (bytes.get(8..16) == Some(&MAGIC_COLUMN_V1)
+                || bytes.get(16..24) == Some(&MAGIC_COLUMN_V1))
+        {
+            return Err(CoreError::Codec(
+                "double-framed MAGIC_COLUMN_V1 detached column payload".to_owned(),
+            ));
+        }
         let mut cur = WireCursor::new(split_verified(bytes)?);
         cur.expect_magic(MAGIC_COLUMN_V1)?;
         let field_id = FieldId(cur.read_u32()?);

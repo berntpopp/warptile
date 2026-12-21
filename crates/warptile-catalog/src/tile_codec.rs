@@ -1,0 +1,503 @@
+//! Real binary `.wtl` [`SuperTile`] compaction encoder.
+//!
+//! Translates live `(WindowId, SubjectStripeId)` facts into `.wtl` Super-Tiles using
+//! [`warptile_stripe::SuperTileBuilder`] (`CallabilityPlane` `WBSI`, `CommonPlaneBlock` `WCMP`,
+//! `RarePlaneCodec` `WRAR`, `SpanningDeletionPlane` `WSDP`, `WitnessPlane` `WWIT`, `BoundaryIndex`
+//! `coitrees` surrogates, and `SomaticPlane` `WSOM`), plus an optional single-framed `.wtl.col`
+//! [`DetachedColumn`] sidecar preserving unquantized `GQ`, explicit `Band0` intervals, `origin_allele`
+//! tags, and `vaf: None` somatic hits.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use croaring::Bitmap;
+use serde::{Deserialize, Serialize};
+use warptile_core::{
+    AlleleUid, AssayScope, CallabilityBand, CoreError, FieldId, LocalSubjectId, ModalitySlot,
+    SubjectStripeId, SuperTileId, WindowId,
+};
+use warptile_stripe::{
+    BoundaryIndex, BoundarySurrogate, CallabilityPlane, ColumnValue, ComplementBsiBuilder,
+    DetachedColumn, DetachedColumnKind, HeteroplasmyEntry, ModalitySection, PloidyExceptionEntry,
+    SitePlane, SomaticPlane, SpanningDeletionBuilder, SuperTile, SuperTileBuilder, WitnessEntry,
+    dequantize_gq, quantize_gq,
+};
+
+use crate::facts::{
+    BandFact, CallFact, Fact, SlotKind, StarFact, allele_graph_snarl_node, allele_linear_locus,
+    copies_to_exception, graph_snarl_window_pos,
+};
+use crate::frame::{
+    MAGIC_TILE_AUX_V1, decode_json_frame, encode_json_frame, fresh_object_uid, map_as_vec,
+};
+use crate::model::{AllelePlane, PlaneEntry};
+pub use crate::tile_extract::{extract_facts_from_tile_view, lookup_allele_plane_in_view};
+
+/// Optional lossless fidelity metadata stored in a companion `.wtl.col` `DetachedColumn` whenever
+/// a tile contains Common-plane `GQ`s, non-multiple-of-5 `GQ`s, explicit `Band0` blocks,
+/// `vaf: None` / germline-slot somatic records, or spanning-deletion `origin_allele` tags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TileAuxData {
+    /// Exact `(gq, raw_hom_flag)` keyed by `(modality, allele_uid, local_id)`.
+    #[serde(with = "map_as_vec")]
+    pub exact_call_attrs: BTreeMap<(ModalitySlot, AlleleUid, u16), (u8, bool)>,
+    /// Zero-dosage fractional germline calls (e.g. `GT=0/0` `chrM` heteroplasmy).
+    pub zero_dosage_calls: Vec<CallFact>,
+    /// Explicit `Band0Uncallable` intervals `(modality, local, start, end)`.
+    pub band0_intervals: Vec<(ModalitySlot, u16, u32, u32)>,
+    /// Exact `StarFact` records preserving `origin_allele` across post-compaction `v1 -> v2` diffs.
+    pub star_facts: Vec<StarFact>,
+    /// Somatic `CallFact`s that have `somatic_vaf == None`, `SlotKind::Germline`, or zero dosage.
+    pub extra_somatic: Vec<CallFact>,
+}
+
+impl TileAuxData {
+    /// Returns `true` when the `.wtl` `SuperTile` alone carries 100% of facts without sidecar data.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.exact_call_attrs.is_empty()
+            && self.zero_dosage_calls.is_empty()
+            && self.band0_intervals.is_empty()
+            && self.star_facts.is_empty()
+            && self.extra_somatic.is_empty()
+    }
+
+    /// Encodes this metadata inside a genuine single-framed `.wtl.col` [`DetachedColumn`].
+    ///
+    /// # Errors
+    /// Returns framing or column encoding errors.
+    pub fn encode_as_detached_column(
+        &self,
+        window: WindowId,
+        stripe: SubjectStripeId,
+        generation: u64,
+    ) -> Result<Vec<u8>, CoreError> {
+        let cell_bytes = encode_json_frame(MAGIC_TILE_AUX_V1, self)?;
+        let col = DetachedColumn::from_cells(
+            FieldId::ANNOTATION_BASE,
+            DetachedColumnKind::CustomBytes,
+            generation.max(1),
+            window,
+            stripe,
+            &[(0, ColumnValue::Bytes(&cell_bytes))],
+        )?;
+        col.encode()
+    }
+
+    /// Decodes `TileAuxData` from a `.wtl.col` [`DetachedColumn`] payload.
+    ///
+    /// # Errors
+    /// Returns column or frame decoding errors.
+    pub fn decode_from_detached_column(bytes: &[u8]) -> Result<Self, CoreError> {
+        let col = DetachedColumn::decode(bytes)?;
+        let Some(ColumnValue::Bytes(raw)) = col.get(0) else {
+            return Err(CoreError::Codec(
+                "missing auxiliary metadata cell in .wtl.col".to_owned(),
+            ));
+        };
+        decode_json_frame(MAGIC_TILE_AUX_V1, raw)
+    }
+}
+
+/// Encoded `.wtl` Super-Tile artifact produced by single-stripe compaction.
+#[derive(Debug, Clone)]
+pub struct EncodedStripeTile {
+    /// Serialized `.wtl` `SuperTile` wire bytes (`MAGIC_WTL_V1`).
+    pub wtl_bytes: Vec<u8>,
+    /// Optional `.wtl.col` auxiliary column wire bytes (`MAGIC_COLUMN_V1`).
+    pub aux_col_bytes: Option<Vec<u8>>,
+    /// Decoded auxiliary struct for immediate in-cache registration.
+    pub aux_data: Option<TileAuxData>,
+    /// Common (`k_stripe >= 512`) vs. Rare (`< 512`) plane classification per germline allele.
+    pub planes: BTreeMap<AlleleUid, PlaneEntry>,
+}
+
+/// Generates a collision-free `.wtl` object key for `(window, stripe, generation)`.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] if CSPRNG generation fails.
+pub fn fresh_wtl_object_key(
+    prefix: &str,
+    window: WindowId,
+    stripe: SubjectStripeId,
+    generation: u64,
+) -> Result<String, CoreError> {
+    let uid = fresh_object_uid()?;
+    let prefix = prefix.trim_matches('/');
+    let tail = format!(
+        "tiles/c{:05}_w{:010}_g{:010}/s{:010}_gen{generation:010}_{uid}.wtl",
+        window.contig.0,
+        window.window_idx,
+        stripe.stripe_group(),
+        stripe.0
+    );
+    if prefix.is_empty() {
+        Ok(tail)
+    } else {
+        Ok(format!("{prefix}/{tail}"))
+    }
+}
+
+fn allele_window_pos(window: WindowId, uid: &AlleleUid) -> Result<u32, CoreError> {
+    if let Some((c, pos, _)) = allele_linear_locus(uid)
+        && c == window.contig
+    {
+        return Ok(pos);
+    }
+    if let Some(node_id) = allele_graph_snarl_node(uid) {
+        let (gw, pos) = graph_snarl_window_pos(node_id);
+        if gw == window {
+            return Ok(pos);
+        }
+    }
+    u32::try_from(window.start_pos_0based()).map_err(|_| CoreError::IntegerOverflow {
+        context: "window start pos",
+    })
+}
+
+/// Classifies every germline allele in `live` by its distinct carrier count (`k_stripe`).
+#[must_use]
+pub fn classify_live_planes(live: &[Fact]) -> BTreeMap<AlleleUid, PlaneEntry> {
+    let mut carriers: BTreeMap<AlleleUid, BTreeSet<u16>> = BTreeMap::new();
+    for fact in live {
+        if let Fact::Call(c) = fact
+            && !c.somatic
+            && c.slot == SlotKind::Germline
+            && c.dosage > 0
+        {
+            carriers
+                .entry(c.allele_uid)
+                .or_default()
+                .insert(c.subject.local_id().0);
+        }
+    }
+    carriers
+        .into_iter()
+        .map(|(allele, subjects)| {
+            let k = u32::try_from(subjects.len()).unwrap_or(u32::MAX);
+            (
+                allele,
+                PlaneEntry {
+                    plane: AllelePlane::classify(k),
+                    k_stripe: k,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Coalesces per-subject `(start_off, end_off, is_hom)` star intervals using `max(is_hom)` so two
+/// overlapping `het` intervals in one callset stay `het` (matching `ReferenceOracle`).
+fn coalesce_star_offsets(pieces: &[(u32, u32, bool)]) -> Vec<(u32, u32, bool)> {
+    let mut events: Vec<(u32, bool, bool)> = Vec::with_capacity(pieces.len().saturating_mul(2));
+    for &(s, e, is_hom) in pieces {
+        if s < e {
+            events.push((s, is_hom, true));
+            events.push((e, is_hom, false));
+        }
+    }
+    events.sort_unstable();
+    let mut het_cnt = 0_u32;
+    let mut hom_cnt = 0_u32;
+    let mut out: Vec<(u32, u32, bool)> = Vec::new();
+    let mut idx = 0_usize;
+    while let Some(&(pos, _, _)) = events.get(idx) {
+        while let Some(&(p, is_hom, open)) = events.get(idx)
+            && p == pos
+        {
+            let counter = if is_hom { &mut hom_cnt } else { &mut het_cnt };
+            *counter = if open {
+                counter.saturating_add(1)
+            } else {
+                counter.saturating_sub(1)
+            };
+            idx += 1;
+        }
+        if let Some(&(next, _, _)) = events.get(idx)
+            && (hom_cnt > 0 || het_cnt > 0)
+        {
+            let state_hom = hom_cnt > 0;
+            match out.last_mut() {
+                Some(last) if last.1 == pos && last.2 == state_hom => last.1 = next,
+                _ => out.push((pos, next, state_hom)),
+            }
+        }
+    }
+    out
+}
+
+/// Builds a binary `.wtl` [`SuperTile`] (and optional `.wtl.col` sidecar) from the live facts of
+/// `(window, stripe)`.
+///
+/// # Errors
+/// Returns builder, interval, or wire encoding errors.
+#[expect(clippy::too_many_lines, reason = "cohesive SuperTile section assembly")]
+pub fn build_wtl_supertile(
+    window: WindowId,
+    stripe: SubjectStripeId,
+    generation: u64,
+    live: &[Fact],
+) -> Result<EncodedStripeTile, CoreError> {
+    let tile_id = SuperTileId::from_window_and_stripe(window, stripe);
+    let mut builder = SuperTileBuilder::new(tile_id);
+    let mut aux = TileAuxData::default();
+    let win_start = window.start_pos_0based();
+    let win_end = window.end_pos_0based();
+
+    let mut surrogates = Vec::new();
+    for fact in live {
+        match fact {
+            Fact::Call(c) => {
+                let pos = allele_window_pos(window, &c.allele_uid)?;
+                builder.add_allele(c.allele_uid, pos)?;
+                if let Some((ct, p, span)) = allele_linear_locus(&c.allele_uid)
+                    && ct == window.contig
+                    && span > 1
+                {
+                    let end = p.saturating_add(span);
+                    if u64::from(end) > win_end && i32::try_from(end.saturating_sub(1)).is_ok() {
+                        surrogates.push(BoundarySurrogate {
+                            start_0based: p,
+                            end_0based_excl: end,
+                            origin_window: WindowId::from_linear_pos(ct, p).0,
+                            allele_uid: c.allele_uid,
+                            is_spanning_del: false,
+                        });
+                    }
+                }
+            }
+            Fact::Witness(w) => {
+                builder.add_allele(w.allele_uid, w.pos_0based)?;
+            }
+            Fact::Star(s) => {
+                aux.star_facts.push(*s);
+                if let Some((ct, orig_pos, orig_span)) = allele_linear_locus(&s.origin_allele)
+                    && ct == window.contig
+                {
+                    let full_start = orig_pos.min(s.start_0based);
+                    let full_end = orig_pos.saturating_add(orig_span).max(s.end_0based_excl);
+                    let origin_win = WindowId::from_linear_pos(ct, full_start).0;
+                    if (origin_win != window || u64::from(full_end) > win_end)
+                        && full_start < full_end
+                        && i32::try_from(full_end.saturating_sub(1)).is_ok()
+                    {
+                        surrogates.push(BoundarySurrogate {
+                            start_0based: full_start,
+                            end_0based_excl: full_end,
+                            origin_window: origin_win,
+                            allele_uid: s.origin_allele,
+                            is_spanning_del: true,
+                        });
+                    }
+                }
+            }
+            Fact::Band(_) | Fact::Ploidy(_) => {}
+        }
+    }
+    if !surrogates.is_empty() {
+        builder.set_boundary(BoundaryIndex::build(window, surrogates)?)?;
+    }
+
+    let planes = classify_live_planes(live);
+
+    for modality in ModalitySlot::ALL {
+        let mut active = Bitmap::new();
+        let mut mod_calls: BTreeMap<u32, Vec<CallFact>> = BTreeMap::new();
+        let mut mod_bands: Vec<BandFact> = Vec::new();
+        let mut mod_stars: BTreeMap<u16, Vec<(u32, u32, bool)>> = BTreeMap::new();
+        let mut mod_witnesses: Vec<(u32, WitnessEntry)> = Vec::new();
+        let mut mod_ploidy: Vec<PloidyExceptionEntry> = Vec::new();
+        let mut mod_het: Vec<HeteroplasmyEntry> = Vec::new();
+
+        for fact in live {
+            if fact.modality() != modality || fact.slot() != SlotKind::Germline {
+                continue;
+            }
+            if let Fact::Call(c) = fact
+                && c.somatic
+            {
+                continue;
+            }
+            let local = fact.subject().local_id();
+            active.add(u32::from(local.0));
+            match *fact {
+                Fact::Call(c) => {
+                    let pos = allele_window_pos(window, &c.allele_uid)?;
+                    let a_idx = builder.add_allele(c.allele_uid, pos)?;
+                    if c.dosage == 0 {
+                        aux.zero_dosage_calls.push(c);
+                        if let Some(level) = c.heteroplasmy {
+                            mod_het.push(HeteroplasmyEntry {
+                                allele_idx: a_idx,
+                                local,
+                                level,
+                            });
+                        }
+                    } else {
+                        mod_calls.entry(a_idx).or_default().push(c);
+                    }
+                }
+                Fact::Band(b) => mod_bands.push(b),
+                Fact::Star(s) => {
+                    let st = u64::from(s.start_0based).max(win_start);
+                    let en = u64::from(s.end_0based_excl).min(win_end);
+                    if st < en {
+                        let s_off = u32::try_from(st - win_start).unwrap_or(0);
+                        let e_off = u32::try_from(en - win_start).unwrap_or(0);
+                        mod_stars
+                            .entry(local.0)
+                            .or_default()
+                            .push((s_off, e_off, s.is_hom));
+                    }
+                }
+                Fact::Witness(w) => {
+                    let a_idx = builder.add_allele(w.allele_uid, w.pos_0based)?;
+                    mod_witnesses.push((
+                        a_idx,
+                        WitnessEntry {
+                            local,
+                            witness: w.witness(),
+                        },
+                    ));
+                }
+                Fact::Ploidy(p) => {
+                    mod_ploidy.push(PloidyExceptionEntry {
+                        local,
+                        start_0based: p.start_0based,
+                        end_0based_excl: p.end_0based_excl,
+                        exception: copies_to_exception(p.copies)?,
+                    });
+                }
+            }
+        }
+
+        if active.is_empty() {
+            continue;
+        }
+
+        let mut bsi_builder =
+            ComplementBsiBuilder::new(window, &AssayScope::FullGenome, active.clone())?;
+        for b in mod_bands {
+            let local = b.subject.local_id();
+            if b.band == CallabilityBand::Band0Uncallable {
+                aux.band0_intervals
+                    .push((modality, local.0, b.start_0based, b.end_0based_excl));
+            } else {
+                let st = u64::from(b.start_0based).max(win_start);
+                let en = u64::from(b.end_0based_excl).min(win_end);
+                if st < en {
+                    let s_off = u32::try_from(st - win_start).unwrap_or(0);
+                    let e_off = u32::try_from(en - win_start).unwrap_or(0);
+                    bsi_builder.add_offsets(local, s_off, e_off, b.band)?;
+                }
+            }
+        }
+        let callability = CallabilityPlane::from_bsi(window, bsi_builder.build()?);
+
+        let mut sdp_builder = SpanningDeletionBuilder::new(window);
+        for (local_raw, pieces) in mod_stars {
+            for (s_off, e_off, is_hom) in coalesce_star_offsets(&pieces) {
+                sdp_builder.add_offsets(LocalSubjectId(local_raw), s_off, e_off, is_hom)?;
+            }
+        }
+
+        let mut sites = Vec::with_capacity(mod_calls.len());
+        for (a_idx, mut calls) in mod_calls {
+            calls.sort_by_key(|c| (c.subject.local_id().0, c.dosage));
+            let mut by_local: BTreeMap<u16, CallFact> = BTreeMap::new();
+            for c in calls {
+                by_local.insert(c.subject.local_id().0, c);
+            }
+            let is_common = by_local.len() >= 512;
+            let mut carriers = Bitmap::new();
+            let mut hom_alt = Bitmap::new();
+            let mut phased = Bitmap::new();
+            let mut pass = Bitmap::new();
+            let mut gq_bins = Vec::with_capacity(by_local.len());
+
+            for (&local_raw, c) in &by_local {
+                carriers.add(u32::from(local_raw));
+                let stored_hom = c.hom && c.dosage >= 2;
+                if stored_hom {
+                    hom_alt.add(u32::from(local_raw));
+                }
+                if c.phased {
+                    phased.add(u32::from(local_raw));
+                }
+                if c.pass {
+                    pass.add(u32::from(local_raw));
+                }
+                let q_bin = quantize_gq(c.gq);
+                gq_bins.push(q_bin);
+                if is_common || dequantize_gq(q_bin) != c.gq || c.hom != stored_hom {
+                    aux.exact_call_attrs
+                        .insert((modality, c.allele_uid, local_raw), (c.gq, c.hom));
+                }
+                if let Some(level) = c.heteroplasmy {
+                    mod_het.push(HeteroplasmyEntry {
+                        allele_idx: a_idx,
+                        local: LocalSubjectId(local_raw),
+                        level,
+                    });
+                }
+            }
+            sites.push(SitePlane::new(
+                a_idx, carriers, hom_alt, phased, pass, gq_bins,
+            )?);
+        }
+
+        mod_witnesses.sort_by_key(|(a_idx, w)| (*a_idx, w.local));
+        let mut section = ModalitySection::new(stripe, modality, callability)
+            .with_spanning_deletions(sdp_builder.build()?);
+        section.sites = sites;
+        section.ploidy = mod_ploidy;
+        section.witnesses = mod_witnesses.into_iter().map(|(_, w)| w).collect();
+        section.heteroplasmy = mod_het;
+        builder.add_section(section, &AssayScope::FullGenome)?;
+    }
+
+    let mut som_groups: BTreeMap<(ModalitySlot, u32), BTreeMap<u16, CallFact>> = BTreeMap::new();
+    for fact in live {
+        if let Fact::Call(c) = fact
+            && c.somatic
+        {
+            let pos = allele_window_pos(window, &c.allele_uid)?;
+            let a_idx = builder.add_allele(c.allele_uid, pos)?;
+            if c.slot == SlotKind::Somatic
+                && c.dosage > 0
+                && let Some(vaf) = c.somatic_vaf
+                && vaf.0 > 0
+            {
+                let group = som_groups.entry((c.modality, a_idx)).or_default();
+                let local_raw = c.subject.local_id().0;
+                if let Some(prev) = group.insert(local_raw, *c) {
+                    aux.extra_somatic.push(prev);
+                }
+            } else {
+                aux.extra_somatic.push(*c);
+            }
+        }
+    }
+    for ((modality, a_idx), group) in som_groups {
+        let entries = group
+            .values()
+            .filter_map(|c| Some((c.subject.local_id(), c.somatic_vaf?)))
+            .collect();
+        builder.add_somatic(SomaticPlane::new(stripe, modality, a_idx, entries)?)?;
+    }
+
+    let tile: SuperTile = builder.build()?;
+    let wtl_bytes = tile.encode_wire()?;
+    let (aux_col_bytes, aux_data) = if aux.is_empty() {
+        (None, None)
+    } else {
+        let col_bytes = aux.encode_as_detached_column(window, stripe, generation)?;
+        (Some(col_bytes), Some(aux))
+    };
+
+    Ok(EncodedStripeTile {
+        wtl_bytes,
+        aux_col_bytes,
+        aux_data,
+        planes,
+    })
+}

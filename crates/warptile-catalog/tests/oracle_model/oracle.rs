@@ -272,6 +272,7 @@ impl ReferenceOracle {
             }
         }
         if let Some(state) = self.subjects.get_mut(&subject) {
+            state.karyotype = SexKaryotype::Unknown;
             state.germline.clear();
             state.somatic.clear();
         }
@@ -315,7 +316,7 @@ impl ReferenceOracle {
         let (contig, pos, _) = decode_linear_locus(&allele_uid).unwrap();
         let (window, _) = WindowId::from_linear_pos(contig, pos);
         let table = self.annotations.entry(window).or_default();
-        if consequences.0 == 0 {
+        if consequences.is_empty() {
             table.remove(&allele_uid);
         } else {
             table.insert(allele_uid, consequences);

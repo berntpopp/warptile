@@ -314,7 +314,7 @@ fn plink2_pgen_sparse_difflist_header_offsets_and_exact_dosages() {
     let hdr = parse_pgen_header(&pgen_bytes).unwrap();
     assert_eq!(hdr.variant_ct, 3);
     assert_eq!(hdr.sample_ct, sample_ct);
-    assert_eq!(hdr.variant_types, vec![4, 6, 4]);
+    assert_eq!(hdr.variant_types, vec![0, 6, 4]);
     assert_eq!(hdr.block_offsets.len(), 1);
     assert_eq!(hdr.variant_offsets[0], hdr.block_offsets[0]);
     assert_eq!(

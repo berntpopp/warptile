@@ -265,7 +265,7 @@ pub async fn run_common_rare_promotion_demotion_5pct_compaction() {
     orc.compact_stripe(s1, force);
 
     assert!(matches!(
-        eng.current_snapshot().stripe_vectors.get(&s0),
+        eng.stripe_vector_ref(s0),
         Some(VectorRef::Puffin { .. })
     ));
     assert_eq!(
@@ -273,9 +273,14 @@ pub async fn run_common_rare_promotion_demotion_5pct_compaction() {
         AllelePlane::Rare
     );
     let tile1 = SuperTileId::from_window_and_stripe(win, s1);
-    let sib_key_gen1 = eng.current_snapshot().super_tiles[&tile1].stripes[&s1.offset_in_group()]
+    let sib_key_gen1 = eng.super_tile(tile1).unwrap().stripes[&s1.offset_in_group()]
         .object_key
         .clone();
+    assert!(
+        std::path::Path::new(&sib_key_gen1)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wtl"))
+    );
 
     // Add 5 carriers in Stripe 0 -> 515 >= 512 => Rare -> Common promotion.
     ingest_sparse_carriers(
@@ -355,7 +360,7 @@ async fn verify_demotion_and_reopen(
     );
     assert_eq!(eng.stripe_generation(s1), 1);
     assert_eq!(
-        eng.current_snapshot().super_tiles[&tile1].stripes[&s1.offset_in_group()].object_key,
+        eng.super_tile(tile1).unwrap().stripes[&s1.offset_in_group()].object_key,
         sib_key_gen1
     );
     assert_locus_query_eq(&eng, &orc, &q, "common_rare_post_demote");

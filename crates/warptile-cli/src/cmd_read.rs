@@ -6,35 +6,35 @@ use std::io::BufWriter;
 use std::time::Instant;
 
 use serde_json::json;
-use warptile_capsule::WarpCapsuleReader;
-use warptile_catalog::{LocusQuery, WarptileEngine};
+use warptile_capsule::{GRAPH_CONTIG, WarpCapsuleReader};
+use warptile_catalog::{CallsetStatus, LocusQuery, WarptileEngine};
 use warptile_core::{
-    CallsetId, CoreError, GlobalSubjectId, STRIPE_WIDTH, SexKaryotype, VariantClass,
+    CallsetId, ConsequenceClass, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId,
+    ModalitySlot, STRIPE_WIDTH, SexKaryotype, VariantClass,
 };
 use warptile_io::{
-    ArrowColumn, ArrowProjectionConfig, PgenSample, PgenSiteMeta, PgenVariantRecord,
-    VcfExportOptions, decode_uid_hex, encode_uid_hex, export_capsule_bcf, export_capsule_vcf,
-    export_cohort_summary_bcf, export_cohort_summary_vcf, project_capsule_to_record_batch,
-    project_locus_results_to_record_batch, record_batch_to_json_string, write_plink2_fileset,
+    ArrowColumn, ArrowProjectionConfig, ContigRegistry, PgenSample, PgenSiteMeta,
+    PgenVariantRecord, VcfExportOptions, decode_uid_hex, encode_uid_hex, export_capsule_bcf,
+    export_capsule_vcf, export_cohort_summary_bcf, export_cohort_summary_vcf,
+    project_capsule_to_record_batch, project_locus_results_to_record_batch,
+    record_batch_to_json_string, write_plink2_fileset,
 };
 use warptile_stripe::StripeCascadeBenchUnit;
 
 use crate::args::{
     AnArgs, BenchArgs, ExportArgs, ExportFormatArg, InspectArgs, QueryArgs, QueryModeArg,
 };
-use crate::cmd_write::open_store;
-use crate::store_meta::StoreMeta;
+use crate::bed_qc::apply_qc_overrides;
+use crate::cmd_write::open_store_for_read;
+use crate::store_meta::{SampleEntry, StoreMeta};
 
 /// Executes `warptile query` (`carriers`, `witnesses`, or `consequence`).
 ///
 /// # Errors
 /// Returns [`CoreError::NotFound`] or [`CoreError::Codec`] on missing contigs or invalid arguments.
 pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError> {
-    let (engine, meta) = open_store(&args.store).await?;
-    let contig = meta
-        .contigs
-        .id_of(&args.contig)
-        .ok_or_else(|| CoreError::NotFound(format!("contig {}", args.contig)))?;
+    let (engine, meta, _keyring) = open_store_for_read(&args.access).await?;
+    let contig = resolve_query_contig(&args.contig, &meta.contigs)?;
     let class = VariantClass::from(args.class);
 
     match args.mode {
@@ -83,7 +83,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
                 contig,
                 args.start,
                 args.end,
-                cons.to_catalog_consequence(),
+                ConsequenceClass::from(cons),
             );
             let hexes: Vec<String> = alleles.iter().map(encode_uid_hex).collect();
             Ok(json!({
@@ -103,7 +103,8 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
 /// # Errors
 /// Returns [`CoreError::NotFound`] or propagates [`WarptileEngine::query_locus_an`] errors.
 pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
-    let (engine, meta) = open_store(&args.store).await?;
+    let (mut engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
+    apply_ad_hoc_an_qc(&mut engine, &mut meta.contigs, args)?;
     let contig = meta
         .contigs
         .id_of(&args.contig)
@@ -145,11 +146,13 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
 /// # Errors
 /// Propagates capsule read, header template lookup, export encoding, or file write errors.
 pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreError> {
-    let (engine, meta) = open_store(&args.store).await?;
+    let (engine, meta, keyring) = open_store_for_read(&args.access).await?;
+    let cryptor_ref: Option<&dyn EnvelopeCryptor> =
+        keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     match args.format {
-        ExportFormatArg::Vcf => export_vcf_or_bcf(&engine, &meta, args, false).await,
-        ExportFormatArg::Bcf => export_vcf_or_bcf(&engine, &meta, args, true).await,
-        ExportFormatArg::ArrowJson => export_arrow_json(&engine, &meta, args).await,
+        ExportFormatArg::Vcf => export_vcf_or_bcf(&engine, &meta, cryptor_ref, args, false).await,
+        ExportFormatArg::Bcf => export_vcf_or_bcf(&engine, &meta, cryptor_ref, args, true).await,
+        ExportFormatArg::ArrowJson => export_arrow_json(&engine, &meta, cryptor_ref, args).await,
         ExportFormatArg::Pgen => export_pgen(&engine, &meta, args),
     }
 }
@@ -159,11 +162,11 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
 /// # Errors
 /// Propagates store open/recovery errors.
 pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreError> {
-    let (engine, meta) = open_store(&args.store).await?;
+    let (engine, meta, keyring) = open_store_for_read(&args.access).await?;
     let summary = engine.inspect_summary();
     let snap = engine.staged_snapshot();
     let mut stripe_details = Vec::new();
-    for &stripe in snap.stripe_vectors.keys() {
+    for stripe in engine.known_stripes() {
         if let Some(vec) = engine.stripe_vector(stripe) {
             stripe_details.push(json!({
                 "stripe_id": stripe.0,
@@ -178,6 +181,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
     Ok(json!({
         "committed_seq": summary.committed_seq.map(|s| s.0),
         "epoch": snap.epoch.0,
+        "encrypted": keyring.is_some(),
         "active_callsets": summary.active_callsets,
         "total_callsets": summary.total_callsets,
         "sealed_packs": summary.sealed_packs,
@@ -195,32 +199,99 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
     }))
 }
 
-/// Executes `warptile bench` running an in-process [`StripeCascadeBenchUnit`] cascade workload.
+/// Executes `warptile bench` running an in-process [`StripeCascadeBenchUnit`] cascade workload
+/// across all `rayon` worker threads by default (or single-threaded with `--single-thread`).
 ///
 /// # Errors
-/// Propagates [`StripeCascadeBenchUnit::run_stripes`] errors.
+/// Propagates [`StripeCascadeBenchUnit::run_cohort_counts_parallel`] or
+/// [`StripeCascadeBenchUnit::run_cohort_counts`] errors.
 pub fn run_bench(args: &BenchArgs) -> Result<serde_json::Value, CoreError> {
     let unit = StripeCascadeBenchUnit::synthetic(args.seed, args.modalities, args.carrier_permille);
     let started = Instant::now();
-    let totals = unit.run_stripes(args.stripes)?;
+    let totals = if args.single_thread {
+        unit.run_cohort_counts(args.stripes)?
+    } else {
+        unit.run_cohort_counts_parallel(args.stripes)?
+    };
     let elapsed = started.elapsed();
     let subjects_evaluated = u64::from(args.stripes).saturating_mul(u64::from(STRIPE_WIDTH));
-    let elapsed_ms = elapsed.as_secs_f64() * 1_000.0;
+    let elapsed_secs = elapsed.as_secs_f64();
+    let elapsed_ms = elapsed_secs * 1_000.0;
+    let gelem_per_sec = compute_gelem_per_sec(subjects_evaluated, elapsed_secs);
+    let execution_mode = if args.single_thread {
+        "single_thread"
+    } else {
+        "rayon_parallel"
+    };
     Ok(json!({
+        "execution_mode": execution_mode,
         "stripes": totals.stripes,
         "subjects_evaluated": subjects_evaluated,
         "modalities": args.modalities.clamp(1, 8),
         "carrier_permille": args.carrier_permille,
         "elapsed_ms": elapsed_ms,
+        "gelem_per_sec": gelem_per_sec,
         "ac": totals.ac.0,
         "an_non_star": totals.an_non_star.0,
         "callable_subjects": totals.callable_subjects.0,
     }))
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "reporting throughput telemetry in f64 Gelem/s"
+)]
+fn compute_gelem_per_sec(subjects_evaluated: u64, elapsed_secs: f64) -> f64 {
+    if elapsed_secs > 0.0 {
+        (subjects_evaluated as f64) / (elapsed_secs * 1_000_000_000.0)
+    } else {
+        0.0
+    }
+}
+
+fn resolve_query_contig(name: &str, contigs: &ContigRegistry) -> Result<ContigId, CoreError> {
+    if name.eq_ignore_ascii_case("$GRAPH") || name.eq_ignore_ascii_case("graph") {
+        return Ok(GRAPH_CONTIG);
+    }
+    contigs
+        .id_of(name)
+        .ok_or_else(|| CoreError::NotFound(format!("contig {name}")))
+}
+
+fn apply_ad_hoc_an_qc(
+    engine: &mut WarptileEngine,
+    contigs: &mut ContigRegistry,
+    args: &AnArgs,
+) -> Result<(), CoreError> {
+    if args.site_qc_fail.is_empty() && args.resolution_pass.is_empty() {
+        return Ok(());
+    }
+    if let Some(mod_arg) = args.modality {
+        return apply_qc_overrides(
+            engine,
+            contigs,
+            ModalitySlot::from(mod_arg),
+            &args.site_qc_fail,
+            &args.resolution_pass,
+        );
+    }
+    if !args.site_qc_fail.is_empty() {
+        for slot in ModalitySlot::ALL {
+            apply_qc_overrides(engine, contigs, slot, &args.site_qc_fail, &[])?;
+        }
+    }
+    if !args.resolution_pass.is_empty() {
+        for slot in [ModalitySlot::TargetedAmplicon, ModalitySlot::SnpArray] {
+            apply_qc_overrides(engine, contigs, slot, &[], &args.resolution_pass)?;
+        }
+    }
+    Ok(())
+}
+
 async fn export_vcf_or_bcf(
     engine: &WarptileEngine,
     meta: &StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
     args: &ExportArgs,
     as_bcf: bool,
 ) -> Result<serde_json::Value, CoreError> {
@@ -231,7 +302,7 @@ async fn export_vcf_or_bcf(
 
     if let Some(cid) = args.callset_id {
         let bytes = engine.read_callset_capsule(CallsetId(cid)).await?;
-        let reader = WarpCapsuleReader::open(&bytes, None)?;
+        let reader = WarpCapsuleReader::open(&bytes, cryptor)?;
         let data = reader.read_all()?;
         let template = meta
             .headers
@@ -272,6 +343,7 @@ async fn export_vcf_or_bcf(
 async fn export_arrow_json(
     engine: &WarptileEngine,
     meta: &StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
     args: &ExportArgs,
 ) -> Result<serde_json::Value, CoreError> {
     let ann_table = meta.load_merged_annotations()?;
@@ -293,14 +365,15 @@ async fn export_arrow_json(
         let classes = args
             .consequence
             .iter()
-            .map(|c| c.to_stripe_class())
+            .copied()
+            .map(ConsequenceClass::from)
             .collect();
         config = config.with_consequences(classes);
     }
 
     let batch = if let Some(cid) = args.callset_id {
         let bytes = engine.read_callset_capsule(CallsetId(cid)).await?;
-        let data = WarpCapsuleReader::open(&bytes, None)?.read_all()?;
+        let data = WarpCapsuleReader::open(&bytes, cryptor)?.read_all()?;
         project_capsule_to_record_batch(&data, &meta.contigs, ann_opt, &config)?
     } else {
         let sites = meta.sorted_sites();
@@ -334,18 +407,16 @@ fn export_pgen(
     let mut sample_entries = meta.sorted_samples();
     if sample_entries.is_empty() {
         let mut ids: Vec<GlobalSubjectId> = engine
-            .staged_snapshot()
-            .callsets
-            .values()
-            .map(|c| c.subject)
+            .callsets()
+            .filter_map(|(_, c)| (c.status == CallsetStatus::Active).then_some(c.subject))
             .collect();
         ids.sort_unstable();
         ids.dedup();
         for sid in ids {
-            let k = engine.staged_snapshot().karyotype(sid);
+            let k = engine.subject_karyotype(sid);
             sample_entries.push((
                 sid,
-                crate::store_meta::SampleEntry {
+                SampleEntry {
                     subject_id: sid.0,
                     sample_name: format!("S{}", sid.0),
                     karyotype: k,

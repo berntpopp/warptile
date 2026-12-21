@@ -162,6 +162,23 @@ pub(crate) fn apply_transitions(
     }
 }
 
+/// Applies the transitions of a single plane (`plane_idx` in `0..2`) with `offset <= target`.
+pub(crate) fn apply_plane_transitions(
+    plane: &mut Bitmap,
+    plane_idx: usize,
+    transitions: &[PlaneTransition],
+    target: u16,
+) {
+    let upto = transitions.partition_point(|t| t.offset <= target);
+    for t in transitions.iter().take(upto) {
+        if let Some(d) = t.delta.get(plane_idx)
+            && !d.is_empty()
+        {
+            plane.xor_inplace(d);
+        }
+    }
+}
+
 /// Writes one sub-block's transitions as `count | (gap, plane mask, delta bitmaps)*`.
 pub(crate) fn encode_transitions(
     w: &mut WireWriter,

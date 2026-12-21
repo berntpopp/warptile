@@ -1,8 +1,8 @@
-//! Immutable `.warp` capsules, header dedup, `Crypt4GH` envelopes, assembly projection, and `CapsuleDiffer`.
+//! Immutable `.warp` capsules, header dedup, `WARPENC1` envelopes, assembly projection, and `CapsuleDiffer`.
 //!
 //! - [`header_store`]: SHA-256 deduplicated `VCF` header templates and provenance diffs.
-//! - [`crypto`]: `Crypt4GH`-compatible 64-KiB segmented `ChaCha20-Poly1305` envelopes with
-//!   GDPR crypto-shredding.
+//! - [`crypto`]: `WARPENC1` 64-KiB segmented `ChaCha20-Poly1305` AEAD envelopes with AAD section
+//!   binding, persistent `0600` [`FileEnvelopeKeyring`], and GDPR crypto-shredding.
 //! - [`mod@format`], [`writer`], [`reader`]: the seekable `.warp` v1 binary format with
 //!   Lossless Clinical and Quantized Biobank modes.
 //! - [`assembly`]: `PAF`/`GAF` `cg:Z:` *de novo* assembly capsules.
@@ -17,6 +17,7 @@ pub mod differ;
 pub mod format;
 mod group;
 pub mod header_store;
+mod keyring_file;
 pub mod quantize;
 pub mod reader;
 pub mod record_codec;
@@ -24,20 +25,28 @@ mod section;
 mod wire_ext;
 pub mod writer;
 
-pub use assembly::{PafGafAssemblyCapsule, qv_interval_band};
+pub use assembly::{PafGafAssemblyCapsule, qv_interval_band, reverse_complement};
 pub use cigar::{
     AlignmentFormat, AssemblyAlignment, CigarOp, parse_alignment_line, parse_cg_cigar,
 };
-pub use crypto::{ChaCha20EnvelopeCryptor, InMemoryEnvelopeKeyring, open_envelope, seal_envelope};
-pub use differ::{CapsuleDiffer, canonical_event_key, clip_to_windows};
+pub use crypto::{
+    ChaCha20EnvelopeCryptor, FileEnvelopeKeyring, InMemoryEnvelopeKeyring, MAGIC_KEYRING_V1,
+    MAGIC_WARPENC_V1, WARPENC_MAGIC, open_envelope, open_envelope_with_aad, seal_envelope,
+    seal_envelope_with_aad,
+};
+pub use differ::{
+    CapsuleDiffer, MIN_SPANNING_DELETION_BP, canonical_event_key, clip_to_windows,
+    linear_spanning_deletion, record_spanning_deletion,
+};
 pub use format::{
     CapsuleContigData, CapsuleHeader, CapsuleMode, ContigDirectoryEntry, GRAPH_CONTIG,
-    MetadataSection, WarpCapsuleData, WarpFooter, record_contig,
+    MAX_ASSEMBLY_CONTIG_BYTES, MAX_SECTION_BYTES, MetadataSection, WarpCapsuleData, WarpFooter,
+    record_contig,
 };
 pub use header_store::{
     CallsetProvenanceDiff, HeaderLinePatch, HeaderTemplateStore, VcfHeaderTemplate,
     reconstruct_header, split_vcf_header,
 };
-pub use quantize::{PackedQuality, QuantizedCall};
+pub use quantize::{GT_FLAG_OTHER_ALT, PackedQuality, QuantizedCall};
 pub use reader::WarpCapsuleReader;
 pub use writer::WarpCapsuleWriter;

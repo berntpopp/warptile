@@ -127,6 +127,53 @@ pub enum DecodedAllele {
     },
 }
 
+/// Static 24-byte `(REF, ALT)` lookup table for canonical SNV codes `0..12`.
+const DEC_LUT: [(Nucleotide, Nucleotide); 12] = [
+    (Nucleotide::A, Nucleotide::C),
+    (Nucleotide::A, Nucleotide::G),
+    (Nucleotide::A, Nucleotide::T),
+    (Nucleotide::C, Nucleotide::A),
+    (Nucleotide::C, Nucleotide::G),
+    (Nucleotide::C, Nucleotide::T),
+    (Nucleotide::G, Nucleotide::A),
+    (Nucleotide::G, Nucleotide::C),
+    (Nucleotide::G, Nucleotide::T),
+    (Nucleotide::T, Nucleotide::A),
+    (Nucleotide::T, Nucleotide::C),
+    (Nucleotide::T, Nucleotide::G),
+];
+
+/// Static 24-byte ASCII `(REF, ALT)` lookup table for canonical SNV codes `0..12`.
+const DEC_ASCII_LUT: [[u8; 2]; 12] = [
+    *b"AC", *b"AG", *b"AT", *b"CA", *b"CG", *b"CT", *b"GA", *b"GC", *b"GT", *b"TA", *b"TC", *b"TG",
+];
+
+#[cold]
+#[inline(never)]
+fn err_offset_range(offset: u32) -> CoreError {
+    codec_err(format!(
+        "SNV block offset {offset} exceeds 20-bit range 0..{SNV_BLOCK_SPAN_BP}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn err_identical_bases() -> CoreError {
+    codec_err("SNV REF and ALT must differ")
+}
+
+#[cold]
+#[inline(never)]
+fn err_non_canonical_code(code: u8) -> CoreError {
+    codec_err(format!("code {code} is not a canonical SNV code"))
+}
+
+#[cold]
+#[inline(never)]
+fn err_non_acgt(which: &'static str, base: u8) -> CoreError {
+    codec_err(format!("non-ACGT {which} base {base:#04x}"))
+}
+
 /// Packed 3-byte allele key: `offset (20 bit) << 4 | code (4 bit)`, big-endian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AlleleSnvCodec(pub [u8; 3]);
@@ -137,16 +184,15 @@ impl AlleleSnvCodec {
 
     fn pack(offset: u32, code: u8) -> Result<Self, CoreError> {
         if offset >= SNV_BLOCK_SPAN_BP {
-            return Err(codec_err(format!(
-                "SNV block offset {offset} exceeds 20-bit range 0..{SNV_BLOCK_SPAN_BP}"
-            )));
+            return Err(err_offset_range(offset));
         }
         let packed = (offset << 4) | u32::from(code & 0x0F);
         let [_, b0, b1, b2] = packed.to_be_bytes();
         Ok(Self([b0, b1, b2]))
     }
 
-    fn packed(self) -> u32 {
+    #[inline]
+    const fn packed(self) -> u32 {
         let [b0, b1, b2] = self.0;
         u32::from_be_bytes([0, b0, b1, b2])
     }
@@ -159,7 +205,7 @@ impl AlleleSnvCodec {
         let r = reference as u8;
         let a = alternate as u8;
         if r == a {
-            return Err(codec_err("SNV REF and ALT must differ"));
+            return Err(err_identical_bases());
         }
         let alt_rank = if a > r { a - 1 } else { a };
         Ok(r * 3 + alt_rank)
@@ -170,19 +216,11 @@ impl AlleleSnvCodec {
     /// # Errors
     /// Returns [`CoreError::Codec`] if `code >= 12`.
     pub fn snv_pair(code: u8) -> Result<(Nucleotide, Nucleotide), CoreError> {
-        if code >= SNV_CANONICAL_CODES {
-            return Err(codec_err(format!(
-                "code {code} is not a canonical SNV code"
-            )));
-        }
-        let r = code / 3;
-        let alt_rank = code % 3;
-        let a = if alt_rank >= r {
-            alt_rank + 1
+        if let Some(&pair) = DEC_LUT.get(usize::from(code)) {
+            Ok(pair)
         } else {
-            alt_rank
-        };
-        Ok((Nucleotide::from_bits(r), Nucleotide::from_bits(a)))
+            Err(err_non_canonical_code(code))
+        }
     }
 
     /// Encodes a canonical SNV from ASCII `REF`/`ALT` bases at `offset`.
@@ -191,10 +229,12 @@ impl AlleleSnvCodec {
     /// Returns [`CoreError::Codec`] for non-`ACGT` bases, identical bases, or an offset
     /// outside the 20-bit block range.
     pub fn encode_snv(offset: u32, ref_base: u8, alt_base: u8) -> Result<Self, CoreError> {
-        let reference = Nucleotide::from_ascii(ref_base)
-            .ok_or_else(|| codec_err(format!("non-ACGT REF base {ref_base:#04x}")))?;
-        let alternate = Nucleotide::from_ascii(alt_base)
-            .ok_or_else(|| codec_err(format!("non-ACGT ALT base {alt_base:#04x}")))?;
+        let Some(reference) = Nucleotide::from_ascii(ref_base) else {
+            return Err(err_non_acgt("REF", ref_base));
+        };
+        let Some(alternate) = Nucleotide::from_ascii(alt_base) else {
+            return Err(err_non_acgt("ALT", alt_base));
+        };
         Self::pack(offset, Self::snv_code(reference, alternate)?)
     }
 
@@ -203,8 +243,12 @@ impl AlleleSnvCodec {
     /// # Errors
     /// Returns [`CoreError::Codec`] if this key is an escape.
     pub fn decode_snv(self) -> Result<(u32, u8, u8), CoreError> {
-        let (reference, alternate) = Self::snv_pair(self.code())?;
-        Ok((self.offset(), reference.to_ascii(), alternate.to_ascii()))
+        let code = self.code();
+        if let Some(&[r, a]) = DEC_ASCII_LUT.get(usize::from(code)) {
+            Ok((self.offset(), r, a))
+        } else {
+            Err(err_non_canonical_code(code))
+        }
     }
 
     /// Encodes an escape key at `offset`.
@@ -216,46 +260,49 @@ impl AlleleSnvCodec {
     }
 
     /// Returns `true` for escape codes `12..=15`.
+    #[inline]
     #[must_use]
-    pub fn is_escape(self) -> bool {
+    pub const fn is_escape(self) -> bool {
         self.code() >= SNV_CANONICAL_CODES
     }
 
     /// Returns the escape tag, if any.
+    #[inline]
     #[must_use]
-    pub fn escape_tag(self) -> Option<EscapeTag> {
+    pub const fn escape_tag(self) -> Option<EscapeTag> {
         EscapeTag::from_code(self.code())
     }
 
     /// Returns the 20-bit block offset.
+    #[inline]
     #[must_use]
-    pub fn offset(self) -> u32 {
+    pub const fn offset(self) -> u32 {
         self.packed() >> 4
     }
 
     /// Returns the 4-bit allele code.
+    #[inline]
     #[must_use]
-    pub fn code(self) -> u8 {
+    pub const fn code(self) -> u8 {
         let [_, _, low] = self.0;
         low & 0x0F
     }
 
-    /// Fully decodes the key.
+    /// Fully decodes the key without allocating or dividing.
+    #[inline]
     #[must_use]
     pub fn decode(self) -> DecodedAllele {
         let offset = self.offset();
-        match (self.escape_tag(), Self::snv_pair(self.code())) {
-            (Some(tag), _) => DecodedAllele::Escape { offset, tag },
-            (None, Ok((reference, alternate))) => DecodedAllele::Snv {
+        let code = self.code();
+        if let Some(&(reference, alternate)) = DEC_LUT.get(usize::from(code)) {
+            DecodedAllele::Snv {
                 offset,
                 reference,
                 alternate,
-            },
-            // Unreachable by construction: every 4-bit code is either canonical or an escape.
-            (None, Err(_)) => DecodedAllele::Escape {
-                offset,
-                tag: EscapeTag::MultiBaseIndel,
-            },
+            }
+        } else {
+            let tag = EscapeTag::from_code(code).unwrap_or(EscapeTag::MultiBaseIndel);
+            DecodedAllele::Escape { offset, tag }
         }
     }
 

@@ -22,10 +22,14 @@ pub const GRAPH_CONTIG: ContigId = ContigId(u16::MAX);
 pub const MODE_FLAG_QUANTIZED: u8 = 0x01;
 /// `mode_flags` bit `1`: somatic partition capsule.
 pub const MODE_FLAG_SOMATIC: u8 = 0x02;
-/// `mode_flags` bit `2`: sections are wrapped in `Crypt4GH`-compatible envelopes.
+/// `mode_flags` bit `2`: sections and contig directory are wrapped in `WARPENC1` AEAD envelopes.
 pub const MODE_FLAG_ENCRYPTED: u8 = 0x04;
 /// Zstd compression level used for contig groups and metadata.
 pub const ZSTD_LEVEL: i32 = 9;
+/// Hard upper bound (`128 MiB`) on an uncompressed `.warp` section payload to prevent Zstd bombs.
+pub const MAX_SECTION_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard upper bound (`512 MiB`) on an uncompressed assembly contig block (covers T2T `chr1`).
+pub const MAX_ASSEMBLY_CONTIG_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Capsule fidelity mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1,27 +1,27 @@
-//! Complement-polarity bit-sliced (`BSI`) 4-band callability for one `(stripe, modality)`.
+//! Complement-polarity bit-sliced (`BSI`) 4-band callability for one `(stripe, modality)`,
+//! backed directly by [`warptile_codec::ComplementBsiWindow`].
 //!
 //! Each subject's [`CallabilityBand`] (`0..=3`) is encoded as two bit slices
-//! (`slice0 = band & 1`, `slice1 = band >> 1`). The `64 kb` window is split into sixteen
-//! `4 kb` sub-blocks, each holding a checkpoint of both slices plus sorted `XOR` deltas at
-//! positions where any subject changes band. A checkpoint slice whose population exceeds
-//! half of the `active` (assayed) subjects is stored as its complement relative to
-//! `active` with `is_complement = true`, so dense high-confidence regions store only the
-//! sparse uncallable / lower-band subjects.
+//! (`slice0 = band & 1`, `slice1 = band >> 1`) across sixteen `4 kb` sub-blocks with
+//! uncallable-complement polarity checkpoints and sparse `XOR` transitions.
 
-use croaring::Bitmap;
+use std::collections::BTreeMap;
+
+use croaring::{Bitmap, Portable};
+pub use warptile_codec::{
+    ComplementBsiBuilder, ComplementBsiWindow, PlaneTransition, SUBBLOCKS_PER_WINDOW,
+    clip_interval_to_window, scope_window_ranges,
+};
 use warptile_core::wire::{WireCursor, WireWriter};
-use warptile_core::{CallabilityBand, CoreError, LocalSubjectId, WINDOW_SIZE_BP, WindowId};
-
-use crate::bitset::StripeBitset;
-use crate::wirefmt::{
-    check_local_bitmap, read_bitmap, read_bool, read_count, read_window, write_bitmap, write_count,
-    write_window,
+use warptile_core::{
+    AssayScope, CallabilityBand, CoreError, LocalSubjectId, STRIPE_WIDTH, WINDOW_SIZE_BP, WindowId,
 };
 
-/// Width of one callability sub-block in base pairs.
-pub const SUBBLOCK_BP: u32 = 4096;
-/// Number of sub-blocks per `64 kb` window.
-pub const SUBBLOCKS_PER_WINDOW: usize = 16;
+use crate::bitset::StripeBitset;
+use crate::wirefmt::{check_local_bitmap, expect_eof, read_window, to_usize, write_window};
+
+/// Width of one callability sub-block in base pairs (`4 kb`).
+pub const SUBBLOCK_BP: u32 = warptile_codec::SUBBLOCK_SIZE_BP;
 
 /// One subject's reblocked reference callability interval (absolute coordinates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,30 +45,6 @@ pub struct PolarBitmap {
     pub stored: Bitmap,
 }
 
-impl PolarBitmap {
-    fn encode(slice: &StripeBitset, active: &StripeBitset) -> Self {
-        if slice.popcnt() > active.popcnt() / 2 {
-            Self {
-                is_complement: true,
-                stored: active.andnot(slice).to_roaring(),
-            }
-        } else {
-            Self {
-                is_complement: false,
-                stored: slice.to_roaring(),
-            }
-        }
-    }
-
-    fn resolve_into(&self, active: &StripeBitset, out: &mut StripeBitset) -> Result<(), CoreError> {
-        if self.is_complement {
-            out.fill_complement_from_roaring(active, &self.stored)
-        } else {
-            out.fill_from_roaring(&self.stored)
-        }
-    }
-}
-
 /// Slice `XOR` delta at an offset inside a sub-block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BandDelta {
@@ -80,7 +56,7 @@ pub struct BandDelta {
     pub slice1_xor: Bitmap,
 }
 
-/// Checkpoint plus deltas of one `4 kb` sub-block.
+/// Checkpoint plus deltas of one `4 kb` sub-block (diagnostic projection of `WBSI`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallabilitySubBlock {
     /// `slice0` checkpoint at the sub-block start.
@@ -91,60 +67,50 @@ pub struct CallabilitySubBlock {
     pub deltas: Vec<BandDelta>,
 }
 
-/// Window-clipped `BSI` callability plane.
+/// Window-clipped `BSI` callability plane delegating storage and evaluation to
+/// [`ComplementBsiWindow`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallabilityPlane {
     window: WindowId,
-    active: Bitmap,
-    blocks: Vec<CallabilitySubBlock>,
+    bsi: ComplementBsiWindow,
 }
 
-/// Mutable sweep state used while building.
-struct Sweep {
-    s0: StripeBitset,
-    s1: StripeBitset,
-    x0: Bitmap,
-    x1: Bitmap,
-}
-
-impl Sweep {
-    fn apply(&mut self, local: u16, band: u8) {
-        let id = LocalSubjectId(local);
-        let want0 = band & 1 != 0;
-        let want1 = band & 2 != 0;
-        if self.s0.contains(id) != want0 {
-            toggle(&mut self.s0, &mut self.x0, id);
-        }
-        if self.s1.contains(id) != want1 {
-            toggle(&mut self.s1, &mut self.x1, id);
-        }
+fn blank_subblock() -> CallabilitySubBlock {
+    let empty = PolarBitmap {
+        is_complement: false,
+        stored: Bitmap::new(),
+    };
+    CallabilitySubBlock {
+        slice0: empty.clone(),
+        slice1: empty,
+        deltas: Vec::new(),
     }
 }
 
-fn toggle(slice: &mut StripeBitset, xor: &mut Bitmap, id: LocalSubjectId) {
-    if slice.contains(id) {
-        slice.clear(id);
-    } else {
-        slice.set(id);
-    }
-    let raw = u32::from(id.0);
-    if !xor.remove_checked(raw) {
-        xor.add(raw);
-    }
+fn window_offset_of(window: WindowId, pos_0based: u32) -> Result<u16, CoreError> {
+    u64::from(pos_0based)
+        .checked_sub(window.start_pos_0based())
+        .filter(|&r| r < u64::from(WINDOW_SIZE_BP))
+        .and_then(|r| u16::try_from(r).ok())
+        .ok_or(CoreError::InvalidInterval {
+            start: pos_0based,
+            end: pos_0based.saturating_add(1),
+        })
 }
 
-/// Clips intervals to the window, resolves per-subject overlaps (later start wins), and emits
-/// sorted `(offset, order, local, band)` events where `order` puts ends before starts.
-fn window_events(
+type DisjointBandPieces = BTreeMap<u16, Vec<(u32, u32, CallabilityBand)>>;
+
+/// Clips intervals to `window` and resolves per-subject overlaps (later start wins).
+fn disjoint_subject_pieces(
     window: WindowId,
-    active: &StripeBitset,
+    active: &Bitmap,
     intervals: &[BandInterval],
-) -> Result<Vec<(u32, u8, u16, u8)>, CoreError> {
+) -> Result<DisjointBandPieces, CoreError> {
     let win_start = window.start_pos_0based();
     let win_end = window.end_pos_0based();
-    let mut clipped: Vec<(u16, u32, u32, u8)> = Vec::new();
+    let mut clipped: Vec<(u16, u32, u32, u8)> = Vec::with_capacity(intervals.len());
     for iv in intervals {
-        if !active.contains(iv.local) {
+        if !active.contains(u32::from(iv.local.0)) {
             return Err(CoreError::Codec(format!(
                 "band interval for inactive subject {}",
                 iv.local.0
@@ -164,47 +130,49 @@ fn window_events(
         clipped.push((iv.local.0, s, e, iv.band as u8));
     }
     clipped.sort_unstable();
-    let mut events = Vec::with_capacity(clipped.len() * 2);
+    let mut per_subject: BTreeMap<u16, Vec<(u32, u32, CallabilityBand)>> = BTreeMap::new();
     let mut iter = clipped.iter().peekable();
-    while let Some(&(local, start, mut end, band)) = iter.next() {
+    while let Some(&(local, start, mut end, band_bits)) = iter.next() {
         if let Some(&&(next_local, next_start, _, _)) = iter.peek()
             && next_local == local
         {
             end = end.min(next_start);
         }
-        if start >= end {
-            continue;
-        }
-        events.push((start, 1, local, band));
-        if end < WINDOW_SIZE_BP {
-            events.push((end, 0, local, 0));
+        if start < end && band_bits != 0 {
+            per_subject.entry(local).or_default().push((
+                start,
+                end,
+                CallabilityBand::from_bits(band_bits),
+            ));
         }
     }
-    events.sort_unstable();
-    Ok(events)
+    Ok(per_subject)
 }
 
 impl CallabilityPlane {
-    /// Plane with no assayed subjects.
+    /// Plane with no assayed subjects (`0`-byte `WBSI` body).
     #[must_use]
     pub fn empty(window: WindowId) -> Self {
-        Self::from_parts_unchecked(window, Bitmap::new(), &StripeBitset::new())
-    }
-
-    fn from_parts_unchecked(window: WindowId, active: Bitmap, zero: &StripeBitset) -> Self {
-        let blank = CallabilitySubBlock {
-            slice0: PolarBitmap::encode(zero, zero),
-            slice1: PolarBitmap::encode(zero, zero),
-            deltas: Vec::new(),
-        };
         Self {
             window,
-            active,
-            blocks: vec![blank; SUBBLOCKS_PER_WINDOW],
+            bsi: ComplementBsiWindow::out_of_scope(),
         }
     }
 
-    /// Builds the plane from per-subject band intervals; uncovered positions are `Band0`.
+    /// Wraps an existing [`ComplementBsiWindow`] for `window`.
+    #[must_use]
+    pub const fn from_bsi(window: WindowId, bsi: ComplementBsiWindow) -> Self {
+        Self { window, bsi }
+    }
+
+    /// Underlying [`ComplementBsiWindow`].
+    #[must_use]
+    pub const fn bsi(&self) -> &ComplementBsiWindow {
+        &self.bsi
+    }
+
+    /// Builds the plane from per-subject band intervals via [`ComplementBsiBuilder`]; uncovered
+    /// positions default to [`CallabilityBand::Band0Uncallable`].
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for subjects outside `active` or ids beyond the stripe.
@@ -213,54 +181,21 @@ impl CallabilityPlane {
         active: &Bitmap,
         intervals: &[BandInterval],
     ) -> Result<Self, CoreError> {
-        let active_dense = StripeBitset::from_roaring(active)?;
-        let events = window_events(window, &active_dense, intervals)?;
-        let mut sweep = Sweep {
-            s0: StripeBitset::new(),
-            s1: StripeBitset::new(),
-            x0: Bitmap::new(),
-            x1: Bitmap::new(),
-        };
-        let mut iter = events.iter().peekable();
-        let mut blocks = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
-        for block_start in (0..WINDOW_SIZE_BP).step_by(4096) {
-            let block_end = block_start + SUBBLOCK_BP;
-            while let Some(&(_, _, local, band)) = iter.next_if(|e| e.0 <= block_start) {
-                sweep.apply(local, band);
+        check_local_bitmap(active, "callability active set")?;
+        let pieces = disjoint_subject_pieces(window, active, intervals)?;
+        if active.is_empty() {
+            return Ok(Self::empty(window));
+        }
+        let mut builder =
+            ComplementBsiBuilder::new(window, &AssayScope::FullGenome, active.clone())?;
+        for (local, segs) in pieces {
+            for (s, e, band) in segs {
+                builder.add_offsets(LocalSubjectId(local), s, e, band)?;
             }
-            let slice0 = PolarBitmap::encode(&sweep.s0, &active_dense);
-            let slice1 = PolarBitmap::encode(&sweep.s1, &active_dense);
-            let mut deltas = Vec::new();
-            while let Some(&&(offset, _, _, _)) = iter.peek().filter(|e| e.0 < block_end) {
-                sweep.x0.clear();
-                sweep.x1.clear();
-                while let Some(&(_, _, local, band)) = iter.next_if(|e| e.0 == offset) {
-                    sweep.apply(local, band);
-                }
-                if sweep.x0.is_empty() && sweep.x1.is_empty() {
-                    continue;
-                }
-                let offset_in_block = u16::try_from(offset - block_start).map_err(|_| {
-                    CoreError::IntegerOverflow {
-                        context: "band delta offset",
-                    }
-                })?;
-                deltas.push(BandDelta {
-                    offset_in_block,
-                    slice0_xor: sweep.x0.clone(),
-                    slice1_xor: sweep.x1.clone(),
-                });
-            }
-            blocks.push(CallabilitySubBlock {
-                slice0,
-                slice1,
-                deltas,
-            });
         }
         Ok(Self {
             window,
-            active: active.clone(),
-            blocks,
+            bsi: builder.build()?,
         })
     }
 
@@ -272,14 +207,32 @@ impl CallabilityPlane {
 
     /// Assayed subjects.
     #[must_use]
-    pub const fn active(&self) -> &Bitmap {
-        &self.active
+    pub fn active(&self) -> &Bitmap {
+        self.bsi.active()
     }
 
-    /// Sub-blocks (always sixteen).
+    /// Diagnostic view of the sixteen `4 kb` sub-blocks decoded from the underlying `WBSI`.
     #[must_use]
-    pub fn blocks(&self) -> &[CallabilitySubBlock] {
-        &self.blocks
+    pub fn blocks(&self) -> Vec<CallabilitySubBlock> {
+        let Ok(raw) = self.bsi.encode_wire() else {
+            return vec![blank_subblock(); SUBBLOCKS_PER_WINDOW];
+        };
+        decode_wbsi_blocks(&raw).unwrap_or_else(|_| vec![blank_subblock(); SUBBLOCKS_PER_WINDOW])
+    }
+
+    /// Returns active subjects whose band at `pos_0based` meets `min_band` as a Roaring bitmap.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidInterval`] if `pos_0based` lies outside the window.
+    pub fn callable_bitmap_at(
+        &self,
+        pos_0based: u32,
+        min_band: CallabilityBand,
+    ) -> Result<Bitmap, CoreError> {
+        let offset = window_offset_of(self.window, pos_0based)?;
+        Ok(self
+            .bsi
+            .callable_bitmap_at(offset, min_band, self.bsi.active()))
     }
 
     /// Reconstructs `(slice0, slice1)` into `s0` and `s1` at `pos_0based`.
@@ -292,32 +245,10 @@ impl CallabilityPlane {
         s0: &mut StripeBitset,
         s1: &mut StripeBitset,
     ) -> Result<(), CoreError> {
-        let rel = u64::from(pos_0based)
-            .checked_sub(self.window.start_pos_0based())
-            .filter(|r| *r < u64::from(WINDOW_SIZE_BP))
-            .and_then(|r| u32::try_from(r).ok())
-            .ok_or(CoreError::InvalidInterval {
-                start: pos_0based,
-                end: pos_0based.saturating_add(1),
-            })?;
-        let block_idx = crate::wirefmt::to_usize(rel / SUBBLOCK_BP, "sub-block index")?;
-        let in_block = rel % SUBBLOCK_BP;
-        let block = self
-            .blocks
-            .get(block_idx)
-            .ok_or_else(|| CoreError::Codec("missing callability sub-block".to_owned()))?;
-        let mut active = Box::new(StripeBitset::new());
-        active.fill_from_roaring(&self.active)?;
-        block.slice0.resolve_into(&active, s0)?;
-        block.slice1.resolve_into(&active, s1)?;
-        for delta in block
-            .deltas
-            .iter()
-            .take_while(|d| u32::from(d.offset_in_block) <= in_block)
-        {
-            s0.xor_from_roaring(&delta.slice0_xor)?;
-            s1.xor_from_roaring(&delta.slice1_xor)?;
-        }
+        let offset = window_offset_of(self.window, pos_0based)?;
+        let [lo, hi] = self.bsi.band_planes_at(offset);
+        s0.fill_from_roaring(&lo)?;
+        s1.fill_from_roaring(&hi)?;
         Ok(())
     }
 
@@ -342,25 +273,8 @@ impl CallabilityPlane {
         min_band: CallabilityBand,
         out: &mut StripeBitset,
     ) -> Result<(), CoreError> {
-        if min_band == CallabilityBand::Band0Uncallable {
-            let _ = u64::from(pos_0based)
-                .checked_sub(self.window.start_pos_0based())
-                .filter(|r| *r < u64::from(WINDOW_SIZE_BP))
-                .ok_or(CoreError::InvalidInterval {
-                    start: pos_0based,
-                    end: pos_0based.saturating_add(1),
-                })?;
-            return out.fill_from_roaring(&self.active);
-        }
-        let mut s1 = Box::new(StripeBitset::new());
-        self.fill_slices_at(pos_0based, out, &mut s1)?;
-        match min_band {
-            CallabilityBand::Band0Uncallable => {}
-            CallabilityBand::Band1Low => out.or_inplace(&s1),
-            CallabilityBand::Band2Medium => *out = *s1,
-            CallabilityBand::Band3HighPass => out.and_inplace(&s1),
-        }
-        Ok(())
+        let callable = self.callable_bitmap_at(pos_0based, min_band)?;
+        out.fill_from_roaring(&callable)
     }
 
     /// `SampleRefPass` mask: active subjects whose band meets `min_band` at `pos_0based`.
@@ -386,32 +300,18 @@ impl CallabilityPlane {
         local: LocalSubjectId,
         pos_0based: u32,
     ) -> Result<CallabilityBand, CoreError> {
-        let (s0, s1) = self.slices_at(pos_0based)?;
-        Ok(CallabilityBand::from_bits(
-            u8::from(s0.contains(local)) | (u8::from(s1.contains(local)) << 1),
-        ))
+        let offset = window_offset_of(self.window, pos_0based)?;
+        Ok(self.bsi.band_of(offset, local))
     }
 
-    /// Appends the wire form to `w`.
+    /// Appends the wire form (`window | u32_len(WBSI)`) to `w`.
     ///
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] on oversized payloads.
     pub fn encode_into(&self, w: &mut WireWriter) -> Result<(), CoreError> {
         write_window(w, self.window);
-        write_bitmap(w, &self.active)?;
-        for block in &self.blocks {
-            for slice in [&block.slice0, &block.slice1] {
-                w.write_u8(u8::from(slice.is_complement));
-                write_bitmap(w, &slice.stored)?;
-            }
-            write_count(w, block.deltas.len(), "band delta count")?;
-            for delta in &block.deltas {
-                w.write_u16(delta.offset_in_block);
-                write_bitmap(w, &delta.slice0_xor)?;
-                write_bitmap(w, &delta.slice1_xor)?;
-            }
-        }
-        Ok(())
+        let payload = self.bsi.encode_wire()?;
+        w.write_bytes_u32(&payload)
     }
 
     /// Decodes a plane written by [`Self::encode_into`].
@@ -420,61 +320,268 @@ impl CallabilityPlane {
     /// Returns wire or validation errors.
     pub fn decode_from(cur: &mut WireCursor<'_>) -> Result<Self, CoreError> {
         let window = read_window(cur)?;
-        let active = read_bitmap(cur)?;
-        check_local_bitmap(&active, "callability active set")?;
-        let mut blocks = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
-        for _ in 0..SUBBLOCKS_PER_WINDOW {
-            let mut polar = Vec::with_capacity(2);
-            for _ in 0..2 {
-                let is_complement = read_bool(cur)?;
-                let stored = read_bitmap(cur)?;
-                if !stored.is_subset(&active) {
-                    return Err(CoreError::Codec(
-                        "callability slice exceeds active set".to_owned(),
-                    ));
-                }
-                polar.push(PolarBitmap {
-                    is_complement,
-                    stored,
-                });
-            }
-            let count = read_count(cur, 10, "band delta count")?;
-            let mut deltas: Vec<BandDelta> = Vec::with_capacity(count);
-            for _ in 0..count {
-                let offset_in_block = cur.read_u16()?;
-                let ascending = deltas
-                    .last()
-                    .is_none_or(|d| d.offset_in_block < offset_in_block);
-                if !ascending || u32::from(offset_in_block) >= SUBBLOCK_BP {
-                    return Err(CoreError::Codec(
-                        "band deltas are not ascending in-block".to_owned(),
-                    ));
-                }
-                let slice0_xor = read_bitmap(cur)?;
-                let slice1_xor = read_bitmap(cur)?;
-                if !slice0_xor.is_subset(&active) || !slice1_xor.is_subset(&active) {
-                    return Err(CoreError::Codec("band delta exceeds active set".to_owned()));
-                }
-                deltas.push(BandDelta {
-                    offset_in_block,
-                    slice0_xor,
-                    slice1_xor,
-                });
-            }
-            let mut it = polar.into_iter();
-            let (Some(slice0), Some(slice1)) = (it.next(), it.next()) else {
-                return Err(CoreError::Codec("missing callability slices".to_owned()));
-            };
-            blocks.push(CallabilitySubBlock {
-                slice0,
-                slice1,
-                deltas,
-            });
-        }
-        Ok(Self {
-            window,
-            active,
-            blocks,
-        })
+        let raw = cur.read_bytes_u32()?;
+        let bsi = ComplementBsiWindow::decode_wire(raw)?;
+        Ok(Self { window, bsi })
     }
+}
+
+/// Canonical 8-byte portable Roaring serialization of an empty bitmap.
+pub(crate) const EMPTY_PORTABLE_ROARING: [u8; 8] = [0x3a, 0x30, 0, 0, 0, 0, 0, 0];
+
+fn read_varint_slice<'a>(cur: &mut WireCursor<'a>) -> Result<&'a [u8], CoreError> {
+    let len_u64 = cur.read_varint_u64()?;
+    let len = usize::try_from(len_u64).map_err(|_| CoreError::IntegerOverflow {
+        context: "portable bitmap length",
+    })?;
+    cur.read_slice(len)
+}
+
+fn fill_polar_slice(
+    is_direct: bool,
+    raw_portable: &[u8],
+    active: &StripeBitset,
+    out: &mut StripeBitset,
+) -> Result<(), CoreError> {
+    if raw_portable == EMPTY_PORTABLE_ROARING {
+        if is_direct {
+            out.clear_all();
+        } else {
+            *out = active.clone();
+        }
+        return Ok(());
+    }
+    let bmp = decode_portable_slice(raw_portable)?;
+    if is_direct {
+        out.fill_from_roaring(&bmp)
+    } else {
+        *out = active.clone();
+        out.clear_from_roaring(&bmp)
+    }
+}
+
+fn decode_portable_slice(bytes: &[u8]) -> Result<Bitmap, CoreError> {
+    let bmp = Bitmap::try_deserialize::<Portable>(bytes)
+        .ok_or_else(|| CoreError::Codec("invalid portable Roaring bitmap".to_owned()))?;
+    if bmp.maximum().is_some_and(|m| m >= STRIPE_WIDTH) {
+        return Err(CoreError::Codec(
+            "BSI bitmap subject exceeds stripe width".to_owned(),
+        ));
+    }
+    Ok(bmp)
+}
+
+/// Lazily extracts `(active, ref_pass)` at `pos_0based` from a serialized [`CallabilityPlane`]
+/// payload (`window | u32_len(WBSI)`), skipping the 15 untouched `4 kb` `WBSI` sub-blocks and
+/// evaluating directly on [`StripeBitset`] without intermediate Roaring allocations.
+pub(crate) fn decode_lazy_callability_at(
+    cur: &mut WireCursor<'_>,
+    expected_window: WindowId,
+    pos_0based: u32,
+    min_band: CallabilityBand,
+    active_out: &mut StripeBitset,
+    ref_pass_out: &mut StripeBitset,
+) -> Result<(), CoreError> {
+    let window = read_window(cur)?;
+    if window != expected_window {
+        return Err(CoreError::Codec(
+            "callability plane window mismatch".to_owned(),
+        ));
+    }
+    let offset = window_offset_of(window, pos_0based)?;
+    let raw = cur.read_bytes_u32()?;
+    if raw.is_empty() {
+        active_out.clear_all();
+        ref_pass_out.clear_all();
+        return Ok(());
+    }
+    let mut bcur = WireCursor::new(raw);
+    if bcur.read_array::<4>()? != *b"WBSI" {
+        return Err(CoreError::Codec("expected WBSI tag".to_owned()));
+    }
+    let active_bytes = read_varint_slice(&mut bcur)?;
+    if active_bytes == EMPTY_PORTABLE_ROARING {
+        active_out.clear_all();
+        ref_pass_out.clear_all();
+        return Ok(());
+    }
+    let active = decode_portable_slice(active_bytes)?;
+    active_out.fill_from_roaring(&active)?;
+    if min_band == CallabilityBand::Band0Uncallable {
+        *ref_pass_out = active_out.clone();
+        return Ok(());
+    }
+    let mask = bcur.read_u16()?;
+    if mask == 0 {
+        return Err(CoreError::Codec(
+            "in-scope BSI window without present sub-blocks".to_owned(),
+        ));
+    }
+    let target_idx = usize::from(offset) / 4096;
+    let mut target_body: Option<&[u8]> = None;
+    for i in 0..SUBBLOCKS_PER_WINDOW {
+        if (mask >> i) & 1 == 1 {
+            let body = bcur.read_bytes_u32()?;
+            if i == target_idx {
+                target_body = Some(body);
+            }
+        }
+    }
+    expect_eof(&bcur, "WBSI payload")?;
+    let Some(body) = target_body else {
+        ref_pass_out.clear_all();
+        return Ok(());
+    };
+    eval_wbsi_subblock_into(body, target_idx, offset, min_band, active_out, ref_pass_out)
+}
+
+fn eval_wbsi_subblock_into(
+    body: &[u8],
+    target_idx: usize,
+    offset: u16,
+    min_band: CallabilityBand,
+    active: &StripeBitset,
+    out: &mut StripeBitset,
+) -> Result<(), CoreError> {
+    let mut sub = WireCursor::new(body);
+    let flags = sub.read_u8()?;
+    if flags > 3 {
+        return Err(CoreError::Codec(format!(
+            "invalid BSI polarity flags {flags}"
+        )));
+    }
+    let s0_bytes = read_varint_slice(&mut sub)?;
+    let s1_bytes = read_varint_slice(&mut sub)?;
+    let need_s0 = min_band != CallabilityBand::Band2Medium;
+    let mut s0 = Box::new(StripeBitset::new());
+    if need_s0 {
+        fill_polar_slice(flags & 1 != 0, s0_bytes, active, &mut s0)?;
+    }
+    fill_polar_slice(flags & 2 != 0, s1_bytes, active, out)?;
+
+    let t_count = to_usize(
+        u32::try_from(sub.read_varint_u64()?).unwrap_or(u32::MAX),
+        "BSI transition count",
+    )?;
+    let mut prev = u32::try_from(target_idx)
+        .unwrap_or(0)
+        .saturating_mul(SUBBLOCK_BP);
+    for _ in 0..t_count {
+        let gap = u32::try_from(sub.read_varint_u64()?).unwrap_or(0);
+        let pos = prev.saturating_add(gap);
+        if pos > u32::from(offset) {
+            break;
+        }
+        let pmask = sub.read_u8()?;
+        if pmask & 1 != 0 {
+            let d0 = read_varint_slice(&mut sub)?;
+            if need_s0 && d0 != EMPTY_PORTABLE_ROARING {
+                s0.xor_from_roaring(&decode_portable_slice(d0)?)?;
+            }
+        }
+        if pmask & 2 != 0 {
+            let d1 = read_varint_slice(&mut sub)?;
+            if d1 != EMPTY_PORTABLE_ROARING {
+                out.xor_from_roaring(&decode_portable_slice(d1)?)?;
+            }
+        }
+        prev = pos;
+    }
+    match min_band {
+        CallabilityBand::Band0Uncallable => *out = active.clone(),
+        CallabilityBand::Band1Low => out.or_inplace(&s0),
+        CallabilityBand::Band2Medium => {}
+        CallabilityBand::Band3HighPass => out.and_inplace(&s0),
+    }
+    out.and_inplace(active);
+    Ok(())
+}
+
+fn read_varint_portable_bitmap(cur: &mut WireCursor<'_>) -> Result<Bitmap, CoreError> {
+    let len_u64 = cur.read_varint_u64()?;
+    let len = usize::try_from(len_u64).map_err(|_| CoreError::IntegerOverflow {
+        context: "portable bitmap length",
+    })?;
+    let bytes = cur.read_slice(len)?;
+    let bmp = Bitmap::try_deserialize::<Portable>(bytes)
+        .ok_or_else(|| CoreError::Codec("invalid portable Roaring bitmap".to_owned()))?;
+    if bmp.get_serialized_size_in_bytes::<Portable>() != bytes.len() {
+        return Err(CoreError::Codec(
+            "portable Roaring bitmap length mismatch".to_owned(),
+        ));
+    }
+    if bmp.maximum().is_some_and(|m| m >= STRIPE_WIDTH) {
+        return Err(CoreError::Codec(
+            "BSI bitmap subject exceeds stripe width".to_owned(),
+        ));
+    }
+    Ok(bmp)
+}
+
+fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>, CoreError> {
+    if raw.is_empty() {
+        return Ok(vec![blank_subblock(); SUBBLOCKS_PER_WINDOW]);
+    }
+    let mut cur = WireCursor::new(raw);
+    if cur.read_array::<4>()? != *b"WBSI" {
+        return Err(CoreError::Codec("invalid WBSI magic".to_owned()));
+    }
+    let active = read_varint_portable_bitmap(&mut cur)?;
+    let active_nonempty = !active.is_empty();
+    let mask = cur.read_u16()?;
+    let mut out = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
+    for i in 0..SUBBLOCKS_PER_WINDOW {
+        if (mask >> i) & 1 == 0 {
+            out.push(blank_subblock());
+            continue;
+        }
+        let mut sub = WireCursor::new(cur.read_bytes_u32()?);
+        let flags = sub.read_u8()?;
+        let s0_stored = read_varint_portable_bitmap(&mut sub)?;
+        let s1_stored = read_varint_portable_bitmap(&mut sub)?;
+        // In WBSI, flag bit k == 1 means stored directly; bit k == 0 means stored as `active \ plane`.
+        let slice0 = PolarBitmap {
+            is_complement: active_nonempty && (flags & 1 == 0),
+            stored: s0_stored,
+        };
+        let slice1 = PolarBitmap {
+            is_complement: active_nonempty && (flags & 2 == 0),
+            stored: s1_stored,
+        };
+        let t_count = to_usize(
+            u32::try_from(sub.read_varint_u64()?).unwrap_or(u32::MAX),
+            "BSI transition count",
+        )?;
+        let block_start = u32::try_from(i).unwrap_or(0).saturating_mul(SUBBLOCK_BP);
+        let mut prev = block_start;
+        let mut deltas = Vec::with_capacity(t_count);
+        for _ in 0..t_count {
+            let gap = u32::try_from(sub.read_varint_u64()?).unwrap_or(0);
+            let pos = prev.saturating_add(gap);
+            let pmask = sub.read_u8()?;
+            let slice0_xor = if pmask & 1 != 0 {
+                read_varint_portable_bitmap(&mut sub)?
+            } else {
+                Bitmap::new()
+            };
+            let slice1_xor = if pmask & 2 != 0 {
+                read_varint_portable_bitmap(&mut sub)?
+            } else {
+                Bitmap::new()
+            };
+            let offset_in_block = u16::try_from(pos.saturating_sub(block_start)).unwrap_or(0);
+            deltas.push(BandDelta {
+                offset_in_block,
+                slice0_xor,
+                slice1_xor,
+            });
+            prev = pos;
+        }
+        out.push(CallabilitySubBlock {
+            slice0,
+            slice1,
+            deltas,
+        });
+    }
+    Ok(out)
 }

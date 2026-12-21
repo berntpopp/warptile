@@ -15,8 +15,8 @@ use warptile_core::{
 use super::ops::{GermlinePayloadGen, Op, QcToggleGen, SomaticCallGen};
 use super::oracle::ReferenceOracle;
 use super::{
-    ALL_CONSEQUENCES, CHR1, CHRX, CHRY, ProbeLocus, SnvRecordSpec, TRACKED_FIELDS, Universe,
-    build_snv_record, make_del_uid, modality_from_idx,
+    CHR1, CHRX, CHRY, ProbeLocus, SnvRecordSpec, TRACKED_FIELDS, Universe, build_snv_record,
+    make_del_uid, modality_from_idx,
 };
 
 /// Executes one [`Op`] on both `engine` and `oracle`, asserting immediate return invariants.
@@ -206,13 +206,7 @@ fn exec_set_consequence(
 ) {
     let locus = universe.loci[locus_idx % universe.loci.len()];
     let allele = locus.allele(alt_idx % 2);
-    let mut bits = 0_u32;
-    for (i, c) in ALL_CONSEQUENCES.iter().enumerate() {
-        if (consequence_mask & (1_u16 << i)) != 0 {
-            bits |= c.bit();
-        }
-    }
-    let set = ConsequenceSet(bits);
+    let set = ConsequenceSet::from_bits_truncate(consequence_mask);
     engine
         .set_allele_consequence(allele, set)
         .expect("set_allele_consequence");

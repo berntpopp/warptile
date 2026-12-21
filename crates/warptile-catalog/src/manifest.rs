@@ -1,63 +1,69 @@
-//! Immutable numbered MVCC catalog manifest snapshots.
+//! Compact immutable numbered MVCC catalog manifest snapshots.
 //!
-//! Binary encoding (little-endian):
-//!
-//! `MAGIC_MANIFEST_V1 | seq u64 | epoch u16 | reserved u16 | created_at_epoch_ms u64 |
-//!  body_len u64 | body (canonical JSON) | crc32(all preceding bytes) u32`
-//!
-//! The fixed header fields are duplicated in the body and cross-checked on decode. Registries
-//! keyed by structured identifiers are serialized as ordered `(key, value)` sequences, so
-//! [`ManifestSnapshot::to_json_pretty`] is a lossless open export.
+//! Root CAS manifests remain compact (`O(partitions)` pointers, summary counters, QC metadata,
+//! and `[u8; 32]` header template digests) while bulky per-callset (`cs/`), per-subject karyotype
+//! (`subj/`), per-pack (`pack/`), per-tile (`tile/`), per-stripe MVCC vector (`vec/`), and
+//! per-window `.wtl.ann` annotation (`ann/`) records live in partitioned KV keys via
+//! [`crate::kv::CatalogKvStore`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use warptile_core::wire::{MAGIC_MANIFEST_V1, WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
-    AlleleUid, AssayScope, BlobPackId, CallabilityBand, CallsetId, CatalogEpochId, ContigId,
-    ContigPloidyKind, CoreError, FieldId, GlobalSubjectId, ModalitySlot, ParIntervals,
-    PartitionKind, SexKaryotype, SnapshotSeq, SubjectStripeId, SuperTileId, WindowId,
+    AssayScope, CallabilityBand, CallsetId, CatalogEpochId, ContigId, ContigPloidyKind, CoreError,
+    FieldId, GlobalSubjectId, ModalitySlot, ParIntervals, PartitionKind, SnapshotSeq,
+    SubjectStripeId, SuperTileId, WindowId,
 };
 
-use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
+use crate::blob_pack::CapsuleLocation;
 use crate::frame::{json_err, len_u64, map_as_vec, to_usize};
 use crate::memwal::WalSegmentRef;
-use crate::model::{CallsetStatus, ConsequenceSet};
+use crate::model::CallsetStatus;
 
 pub use crate::manifest_manager::ManifestManager;
 
-/// Reference to one compacted `(window, stripe)` state object.
+/// Reference to one compacted `(window, stripe)` `.wtl` Super-Tile object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StripeStateRef {
     /// Stripe.
     pub stripe: SubjectStripeId,
-    /// Object key of the `.wcs` state.
+    /// Object key of the binary `.wtl` `SuperTile`.
     pub object_key: String,
+    /// Optional companion `.wtl.col` auxiliary fidelity column object key.
+    #[serde(default)]
+    pub aux_column_key: Option<String>,
     /// Compaction generation.
     pub generation: u64,
-    /// Object length in bytes.
+    /// Highest `MemWAL` LSN folded into this `.wtl` object.
+    #[serde(default)]
+    pub folded_lsn: u64,
+    /// `.wtl` object length in bytes.
     pub byte_len: u64,
 }
 
-/// Super-Tile descriptor: compacted state objects of up to 256 stripes in one window.
+/// Super-Tile descriptor stored under `tile/` in [`crate::kv::CatalogKvStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuperTileDescriptor {
     /// Super-Tile identifier.
     pub id: SuperTileId,
-    /// State objects keyed by stripe offset within the group (`0..256`).
+    /// `.wtl` objects keyed by stripe offset within the group (`0..256`).
     #[serde(with = "map_as_vec")]
     pub stripes: BTreeMap<u16, StripeStateRef>,
 }
 
-/// Detached `FieldId` column version within one Super-Tile.
+/// Detached `FieldId` `.wtl.col` column version within one Super-Tile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnVersionRef {
-    /// Column object key.
+    /// Single-framed `.wtl.col` (`MAGIC_COLUMN_V1`) object key.
     pub object_key: String,
     /// Monotonic column version.
     pub version: u64,
     /// Object length in bytes.
     pub byte_len: u64,
+    /// `true` when the caller supplied an already-encoded `DetachedColumn` wire frame.
+    #[serde(default)]
+    pub raw_passthrough: bool,
 }
 
 /// Detached vertical sub-column registry entry.
@@ -72,7 +78,7 @@ pub struct DetachedColumnDescriptor {
     pub versions: BTreeMap<SuperTileId, ColumnVersionRef>,
 }
 
-/// Registered callset.
+/// Registered callset record stored under `cs/` in [`crate::kv::CatalogKvStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallsetDescriptor {
     /// Callset.
@@ -87,8 +93,8 @@ pub struct CallsetDescriptor {
     pub location: CapsuleLocation,
     /// Lifecycle status.
     pub status: CallsetStatus,
-    /// Hex SHA-256 of the VCF header template.
-    pub header_template: Option<String>,
+    /// Raw 32-byte SHA-256 of the deduplicated VCF header template (never 64-byte hex `String`).
+    pub header_template_sha256: Option<[u8; 32]>,
 }
 
 /// Header template hash index entry.
@@ -133,7 +139,7 @@ pub enum VectorRef {
         /// Encoded inline vector.
         bytes: Vec<u8>,
     },
-    /// Standalone Puffin blob.
+    /// Standalone Puffin blob (`PFA1`).
     Puffin {
         /// Object key.
         object_key: String,
@@ -142,12 +148,71 @@ pub enum VectorRef {
     },
 }
 
-/// Window-local allele annotation table.
+/// Per-stripe MVCC vector, compaction generation, and folded LSN record stored under `vec/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StripeVectorRecord {
+    /// Subject stripe.
+    pub stripe: SubjectStripeId,
+    /// Compaction generation (`0` before first compaction).
+    pub generation: u64,
+    /// Highest `MemWAL` LSN folded into `.wtl` for this stripe.
+    pub folded_lsn: u64,
+    /// Inline or Puffin vector storage reference.
+    pub vector: VectorRef,
+}
+
+/// Reference to a co-partitioned binary `.wtl.ann` [`warptile_stripe::AlleleAnnotationTable`]
+/// stored under `ann/` in [`crate::kv::CatalogKvStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationTableRef {
+    /// Genomic or `GRAPH_CONTIG` window.
+    pub window: WindowId,
+    /// Object key of the binary `.wtl.ann` file.
+    pub object_key: String,
+    /// `.wtl.ann` byte length.
+    pub byte_len: u64,
+    /// Number of annotated alleles in the table.
+    pub allele_count: u32,
+}
+
+/// Compact summary counters embedded in [`ManifestSnapshot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestCounts {
+    /// Active callsets.
+    pub active_callsets: u64,
+    /// Total callsets (all statuses).
+    pub total_callsets: u64,
+    /// Sealed `.blob` packs.
+    pub sealed_packs: u64,
+    /// Stripes with MVCC vectors.
+    pub stripes: u64,
+    /// Super-Tiles with compacted `.wtl` objects.
+    pub super_tiles: u64,
+    /// Windows with persisted `.wtl.ann` annotation tables.
+    pub annotated_windows: u64,
+}
+
+/// Hierarchical KV partition root pointers (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnnotationTable {
-    /// Consequences per allele.
+pub struct PartitionPointers {
+    /// Callset descriptor buckets (`callset_id >> 10` -> `cs/...` KV key).
     #[serde(with = "map_as_vec")]
-    pub entries: BTreeMap<AlleleUid, ConsequenceSet>,
+    pub cs: BTreeMap<u64, String>,
+    /// Per-stripe subject karyotype blocks (`stripe` -> `subj/...` KV key).
+    #[serde(with = "map_as_vec")]
+    pub subj: BTreeMap<SubjectStripeId, String>,
+    /// Sealed `.blob` pack descriptor buckets (`pack_id >> 8` -> `pack/...` KV key).
+    #[serde(with = "map_as_vec")]
+    pub pack: BTreeMap<u64, String>,
+    /// Per-Super-Tile `.wtl` descriptors (`tile_id` -> `tile/...` KV key).
+    #[serde(with = "map_as_vec")]
+    pub tile: BTreeMap<SuperTileId, String>,
+    /// Per-stripe MVCC vector + generation records (`stripe` -> `vec/...` KV key).
+    #[serde(with = "map_as_vec")]
+    pub vec: BTreeMap<SubjectStripeId, String>,
+    /// Per-window `.wtl.ann` annotation pointers (`window` -> `ann/...` KV key).
+    #[serde(with = "map_as_vec")]
+    pub ann: BTreeMap<WindowId, String>,
 }
 
 /// Locus query policy persisted with the catalog.
@@ -168,7 +233,7 @@ impl Default for QueryPolicy {
     }
 }
 
-/// One immutable numbered MVCC manifest snapshot.
+/// Compact root CAS manifest snapshot (`MAGIC_MANIFEST_V1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestSnapshot {
     /// Snapshot sequence number.
@@ -179,21 +244,13 @@ pub struct ManifestSnapshot {
     pub epoch: CatalogEpochId,
     /// Commit wall-clock time (Unix epoch milliseconds).
     pub created_at_epoch_ms: u64,
-    /// Compacted Super-Tile descriptors.
-    #[serde(with = "map_as_vec")]
-    pub super_tiles: BTreeMap<SuperTileId, SuperTileDescriptor>,
+    /// Compact inventory counters.
+    pub counts: ManifestCounts,
+    /// Pointers to partitioned `cs/`, `subj/`, `pack/`, `tile/`, `vec/`, and `ann/` KV records.
+    pub partitions: PartitionPointers,
     /// Detached column registry.
     #[serde(with = "map_as_vec")]
     pub columns: BTreeMap<FieldId, DetachedColumnDescriptor>,
-    /// Sealed `.blob` pack directory.
-    #[serde(with = "map_as_vec")]
-    pub blob_packs: BTreeMap<BlobPackId, BlobPackDescriptor>,
-    /// Callset registry.
-    #[serde(with = "map_as_vec")]
-    pub callsets: BTreeMap<CallsetId, CallsetDescriptor>,
-    /// Subject sex-karyotype registry.
-    #[serde(with = "map_as_vec")]
-    pub karyotypes: BTreeMap<GlobalSubjectId, SexKaryotype>,
     /// Irreversibly crypto-shredded subjects.
     pub shredded_subjects: BTreeSet<GlobalSubjectId>,
     /// Assay scope per modality (unset = `FullGenome`).
@@ -202,31 +259,22 @@ pub struct ManifestSnapshot {
     /// QC state per `(window, modality)`.
     #[serde(with = "map_as_vec")]
     pub qc_states: BTreeMap<(WindowId, ModalitySlot), ModalityQcState>,
-    /// Header template hash index (hex SHA-256 -> entry).
-    pub header_templates: BTreeMap<String, HeaderTemplateEntry>,
+    /// Header template hash index (`[u8; 32]` SHA-256 -> entry).
+    #[serde(with = "map_as_vec")]
+    pub header_templates: BTreeMap<[u8; 32], HeaderTemplateEntry>,
     /// Pseudoautosomal regions.
     pub par: ParIntervals,
     /// Contig ploidy kinds (unset = `Autosome`).
     #[serde(with = "map_as_vec")]
     pub contig_kinds: BTreeMap<ContigId, ContigPloidyKind>,
-    /// Compaction generation per stripe.
-    #[serde(with = "map_as_vec")]
-    pub compaction_generations: BTreeMap<SubjectStripeId, u64>,
-    /// Stripe MVCC vectors.
-    #[serde(with = "map_as_vec")]
-    pub stripe_vectors: BTreeMap<SubjectStripeId, VectorRef>,
     /// Durable `MemWAL` segments not yet fully folded.
     pub wal_segments: Vec<WalSegmentRef>,
-    /// Highest folded `MemWAL` LSN per stripe (including the window-global pseudo-stripe).
-    #[serde(with = "map_as_vec")]
-    pub folded_lsn: BTreeMap<SubjectStripeId, u64>,
+    /// Highest folded `MemWAL` LSN for window-global entries (`WINDOW_GLOBAL_STRIPE`).
+    pub window_global_folded_lsn: u64,
     /// Highest LSN ever assigned (recovery floor).
     pub last_lsn: u64,
     /// Next `MemWAL` segment id.
     pub next_wal_segment: u64,
-    /// Window-local allele annotation tables.
-    #[serde(with = "map_as_vec")]
-    pub annotations: BTreeMap<WindowId, AnnotationTable>,
     /// Locus query policy.
     pub policy: QueryPolicy,
 }
@@ -240,24 +288,19 @@ impl ManifestSnapshot {
             parent_seq: None,
             epoch,
             created_at_epoch_ms,
-            super_tiles: BTreeMap::new(),
+            counts: ManifestCounts::default(),
+            partitions: PartitionPointers::default(),
             columns: BTreeMap::new(),
-            blob_packs: BTreeMap::new(),
-            callsets: BTreeMap::new(),
-            karyotypes: BTreeMap::new(),
             shredded_subjects: BTreeSet::new(),
             assay_scopes: BTreeMap::new(),
             qc_states: BTreeMap::new(),
             header_templates: BTreeMap::new(),
             par: ParIntervals::grch38(),
             contig_kinds: BTreeMap::new(),
-            compaction_generations: BTreeMap::new(),
-            stripe_vectors: BTreeMap::new(),
             wal_segments: Vec::new(),
-            folded_lsn: BTreeMap::new(),
+            window_global_folded_lsn: 0,
             last_lsn: 0,
             next_wal_segment: 0,
-            annotations: BTreeMap::new(),
             policy: QueryPolicy::default(),
         }
     }
@@ -279,15 +322,6 @@ impl ManifestSnapshot {
             .unwrap_or(ContigPloidyKind::Autosome)
     }
 
-    /// Karyotype of `subject` (`Unknown` when unset).
-    #[must_use]
-    pub fn karyotype(&self, subject: GlobalSubjectId) -> SexKaryotype {
-        self.karyotypes
-            .get(&subject)
-            .copied()
-            .unwrap_or(SexKaryotype::Unknown)
-    }
-
     /// Evaluates `TechMappabilityAndSitePass` for `(window, modality, pos)`; without registered QC
     /// state, non-targeted modalities pass and targeted modalities fail (no resolution pass).
     #[must_use]
@@ -298,16 +332,7 @@ impl ManifestSnapshot {
         )
     }
 
-    /// Compaction generation of `stripe` (`0` if never compacted).
-    #[must_use]
-    pub fn generation(&self, stripe: SubjectStripeId) -> u64 {
-        self.compaction_generations
-            .get(&stripe)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// Exports the snapshot as pretty-printed JSON.
+    /// Exports the compact root snapshot as pretty-printed JSON.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] on serialization failure.
@@ -389,7 +414,13 @@ mod tests {
         let mut snap = ManifestSnapshot::empty(CatalogEpochId(2), 1_700_000_000_000);
         snap.seq = SnapshotSeq(5);
         snap.parent_seq = Some(SnapshotSeq(4));
-        snap.karyotypes.insert(GlobalSubjectId(7), SexKaryotype::XY);
+        snap.header_templates.insert(
+            [0xAB; 32],
+            HeaderTemplateEntry {
+                first_callset: CallsetId(1),
+                ref_count: 3,
+            },
+        );
 
         let raw = snap.encode().unwrap();
         assert_eq!(ManifestSnapshot::decode(&raw).unwrap(), snap);

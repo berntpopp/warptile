@@ -1,15 +1,13 @@
 //! `SlateDB`-ready catalog key-value contract with atomic compare-and-swap semantics.
 //!
 //! [`CatalogKvStore`] is the narrow boundary every catalog component (manifest pointer, snapshot
-//! objects) is written against. Two production backends are provided:
+//! objects, and hierarchical `cs/`/`subj/`/`pack/`/`tile/`/`vec/`/`ann/` partitions) is written
+//! against. Two production backends are provided:
 //!
-//! - [`ObjectStoreCatalogKv`]: backed by any `Arc<dyn object_store::ObjectStore>` using real
-//!   `PutMode::Create` / `PutMode::Update` conditional writes (`InMemory`, `LocalFileSystem`, S3,
-//!   GCS, Azure).
+//! - [`ObjectStoreCatalogKv`]: backed by any `Arc<dyn object_store::ObjectStore>` using single-RTT
+//!   `PutMode::Create` / `PutMode::Update` conditional writes, `head()` existence checks, and
+//!   `/`-preserving prefix hierarchies.
 //! - [`InMemoryCatalogKv`]: a lock-protected ordered map for fast deterministic unit tests.
-//!
-//! Every stored value carries a monotonically increasing per-key sequence number (`KvVersion::seq`),
-//! starting at `1` on creation and incremented by exactly one on each successful swap.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -65,6 +63,9 @@ pub struct KvValue {
 pub trait CatalogKvStore: Send + Sync {
     /// Reads the current value of `key`, or `None` if the key was never written.
     fn get(&self, key: &str) -> impl Future<Output = Result<Option<KvValue>, CoreError>> + Send;
+
+    /// Metadata-only (`HEAD`) existence check avoiding full payload downloads.
+    fn exists(&self, key: &str) -> impl Future<Output = Result<bool, CoreError>> + Send;
 
     /// Atomically creates `key` with `value`, failing if it already exists.
     fn put_if_not_exists(
@@ -153,6 +154,10 @@ impl InMemoryCatalogKv {
         })
     }
 
+    fn exists_sync(&self, key: &str) -> Result<bool, CoreError> {
+        self.with_entries(|map| Ok(map.contains_key(key)))
+    }
+
     fn create_sync(&self, key: &str, value: Bytes) -> Result<KvVersion, CoreError> {
         self.with_entries(|map| {
             if let Some((seq, _)) = map.get(key) {
@@ -208,6 +213,10 @@ impl InMemoryCatalogKv {
 impl CatalogKvStore for InMemoryCatalogKv {
     fn get(&self, key: &str) -> impl Future<Output = Result<Option<KvValue>, CoreError>> + Send {
         std::future::ready(self.get_sync(key))
+    }
+
+    fn exists(&self, key: &str) -> impl Future<Output = Result<bool, CoreError>> + Send {
+        std::future::ready(self.exists_sync(key))
     }
 
     fn put_if_not_exists(

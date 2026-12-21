@@ -497,19 +497,25 @@ fn bench_fsst_indels(c: &mut Criterion) {
     let mut group = c.benchmark_group("fsst_dna_indels");
     group.throughput(Throughput::Bytes(raw_bytes as u64));
     group.bench_function("compress_2k_indels", |b| {
+        let mut scratch = Vec::with_capacity(256);
         b.iter(|| {
             let mut total = 0_usize;
             for s in black_box(&indels) {
-                total += table.compress(s).len();
+                scratch.clear();
+                table.compress_into(s, &mut scratch);
+                total += scratch.len();
             }
             total
         });
     });
     group.bench_function("decompress_2k_indels", |b| {
+        let mut scratch = Vec::with_capacity(256);
         b.iter(|| {
             let mut total = 0_usize;
             for c_bytes in black_box(&compressed) {
-                total += table.decompress(c_bytes).unwrap().len();
+                scratch.clear();
+                table.decompress_into(c_bytes, &mut scratch).unwrap();
+                total += scratch.len();
             }
             total
         });

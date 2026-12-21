@@ -29,9 +29,11 @@ use crate::wire_ext::{
     codec_err, ensure_subject_bound, expect_tag, read_bitmap, read_subject_bitmap, write_bitmap,
     write_tag,
 };
+use spanning::LocusPloidyMasks;
 use timeline::{
     PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, SubjectSegments, Timeline,
-    apply_transitions, decode_transitions, empty_planes, encode_transitions, subblock_of,
+    apply_plane_transitions, apply_transitions, decode_transitions, empty_planes,
+    encode_transitions, subblock_of,
 };
 
 const BSI_TAG: [u8; 4] = *b"WBSI";
@@ -316,19 +318,21 @@ impl BsiSubBlock {
     }
 
     fn raw_checkpoint(&self, active: &Bitmap) -> [Bitmap; 2] {
-        let mut out = empty_planes();
-        for ((dst, stored), &complement) in out
-            .iter_mut()
-            .zip(self.stored.iter())
-            .zip(self.is_complement.iter())
-        {
-            *dst = if complement {
-                stored.clone()
-            } else {
-                active.xor(stored)
-            };
+        [
+            self.raw_checkpoint_plane(0, active),
+            self.raw_checkpoint_plane(1, active),
+        ]
+    }
+
+    fn raw_checkpoint_plane(&self, plane: usize, active: &Bitmap) -> Bitmap {
+        let Some(stored) = self.stored.get(plane) else {
+            return Bitmap::new();
+        };
+        if self.is_complement.get(plane).copied().unwrap_or(false) {
+            stored.clone()
+        } else {
+            active.xor(stored)
         }
-        out
     }
 }
 
@@ -405,17 +409,30 @@ impl ComplementBsiWindow {
         min_band: CallabilityBand,
         active_mask: &Bitmap,
     ) -> Bitmap {
-        let base = self.active.and(active_mask);
         if min_band == CallabilityBand::Band0Uncallable {
-            return base;
+            return self.active.and(active_mask);
         }
-        let [lo, hi] = self.band_planes_at(offset);
+        let Some(block) = self.sub_blocks.get(subblock_of(offset)) else {
+            return Bitmap::new();
+        };
+        if !block.present {
+            return Bitmap::new();
+        }
+        if min_band == CallabilityBand::Band2Medium {
+            let mut hi = block.raw_checkpoint_plane(1, &self.active);
+            apply_plane_transitions(&mut hi, 1, &block.transitions, offset);
+            return hi.and(active_mask);
+        }
+        let mut state = block.raw_checkpoint(&self.active);
+        apply_transitions(&mut state, &block.transitions, offset);
+        let [lo, hi] = state;
         let selected = match min_band {
             CallabilityBand::Band1Low => lo.or(&hi),
-            CallabilityBand::Band2Medium => hi,
-            CallabilityBand::Band3HighPass | CallabilityBand::Band0Uncallable => hi.and(&lo),
+            CallabilityBand::Band3HighPass
+            | CallabilityBand::Band2Medium
+            | CallabilityBand::Band0Uncallable => hi.and(&lo),
         };
-        selected.and(&base)
+        selected.and(active_mask)
     }
 
     /// Returns the band of `subject` at `offset` (`Band0Uncallable` if inactive).
@@ -424,6 +441,19 @@ impl ComplementBsiWindow {
         let [lo, hi] = self.band_planes_at(offset);
         let id = u32::from(subject.0);
         CallabilityBand::from_bits(u8::from(lo.contains(id)) | (u8::from(hi.contains(id)) << 1))
+    }
+
+    /// Computes locus `AN` at `offset` via vectorized Roaring `and_cardinality` over `ploidy`.
+    #[must_use]
+    pub fn allele_number_masked_at(
+        &self,
+        offset: u16,
+        min_band: CallabilityBand,
+        active_mask: &Bitmap,
+        ploidy: &LocusPloidyMasks,
+    ) -> u64 {
+        let callable = self.callable_bitmap_at(offset, min_band, active_mask);
+        ploidy.sum_over(&callable)
     }
 
     /// Sums `ploidy(subject)` over callable subjects at `offset` (the locus `AN`).

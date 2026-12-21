@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use warptile_catalog::{
-    AlleleConsequence, CarrierCall, LocusQuery, LocusQueryResult, PairwiseConcordance, SomaticHit,
+    CarrierCall, ConsequenceClass, LocusQuery, LocusQueryResult, PairwiseConcordance, SomaticHit,
     WitnessHit,
 };
 use warptile_core::{
@@ -287,12 +287,20 @@ impl ReferenceOracle {
         pos_0based: u32,
         allele: Option<AlleleUid>,
     ) -> Vec<WitnessHit> {
+        let (window, _) = WindowId::from_linear_pos(contig, pos_0based);
         let mut hits = Vec::new();
         for (&subject, subj) in &self.subjects {
             if self.shredded.contains(&subject) {
                 continue;
             }
             for (&modality, cs) in &subj.germline {
+                if !self
+                    .assay_scope(modality)
+                    .contains_locus(contig, pos_0based)
+                    || !self.site_passes(window, modality, pos_0based)
+                {
+                    continue;
+                }
                 for &witness in &cs.witnesses {
                     if witness.contig == contig
                         && witness.pos_0based == pos_0based
@@ -318,8 +326,11 @@ impl ReferenceOracle {
         contig: ContigId,
         start_0based: u32,
         end_0based_excl: u32,
-        consequence: AlleleConsequence,
+        consequence: ConsequenceClass,
     ) -> Vec<AlleleUid> {
+        if start_0based >= end_0based_excl {
+            return Vec::new();
+        }
         self.annotations
             .iter()
             .filter(|(w, _)| {

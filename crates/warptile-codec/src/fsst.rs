@@ -6,8 +6,12 @@
 //! current table, counts single tokens and adjacent token pairs, scores each candidate
 //! (singletons and 2-token concatenations up to 8 bytes) by `frequency × length`, and keeps
 //! the best 255. Ties break on byte order, so training is fully deterministic.
+//!
+//! Hot compression and decompression operate exclusively on a contiguous `< 16 KiB`
+//! L1d-resident `FsstIndex` using 8-byte little-endian word loads and 4-wide unrolled stores.
 
 pub mod indel;
+mod index;
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +19,7 @@ use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 
 use crate::wire_ext::codec_err;
+use index::{FsstIndex, load_tail_u64, pack_symbol_u64};
 
 /// Escape byte introducing one literal byte in the compressed stream.
 pub const FSST_ESCAPE: u8 = 0xFF;
@@ -28,14 +33,24 @@ pub const FSST_TRAIN_PASSES: usize = 5;
 pub const FSST_SAMPLE_BUDGET: usize = 32_768;
 
 const TOKEN_SPACE: usize = 512;
-const PREFIX_BUCKETS: usize = 65_536;
 
-/// Immutable FSST symbol table with a two-byte-prefix longest-match index.
+#[cold]
+#[inline(never)]
+fn err_dangling_escape() -> CoreError {
+    codec_err("dangling FSST escape byte")
+}
+
+#[cold]
+#[inline(never)]
+fn err_missing_symbol(code: u8) -> CoreError {
+    codec_err(format!("FSST code {code} has no symbol"))
+}
+
+/// Immutable FSST symbol table backed by a compact L1d-resident longest-match index.
 #[derive(Debug, Clone)]
 pub struct FsstSymbolTable {
     symbols: Vec<Vec<u8>>,
-    single: Vec<Option<u8>>,
-    by_prefix: Vec<Vec<u8>>,
+    index: Box<FsstIndex>,
 }
 
 impl PartialEq for FsstSymbolTable {
@@ -58,8 +73,7 @@ impl FsstSymbolTable {
     pub fn empty() -> Self {
         Self {
             symbols: Vec::new(),
-            single: vec![None; 256],
-            by_prefix: Vec::new(),
+            index: Box::new(FsstIndex::empty()),
         }
     }
 
@@ -90,45 +104,65 @@ impl FsstSymbolTable {
         drop(seen);
         let mut table = Self {
             symbols,
-            single: vec![None; 256],
-            by_prefix: Vec::new(),
+            index: Box::new(FsstIndex::empty()),
         };
         table.rebuild_index()?;
         Ok(table)
     }
 
     fn rebuild_index(&mut self) -> Result<(), CoreError> {
-        let mut by_prefix: Vec<Vec<u8>> = Vec::new();
-        for (idx, sym) in self.symbols.iter().enumerate() {
-            let code = u8::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
+        let mut idx = Box::new(FsstIndex::empty());
+        let mut ge4: Vec<(usize, u8)> = Vec::new();
+        for (pos, sym) in self.symbols.iter().enumerate() {
+            let code = u8::try_from(pos).map_err(|_| CoreError::IntegerOverflow {
                 context: "FSST symbol code",
             })?;
-            match sym.as_slice() {
-                [b0] => {
-                    if let Some(slot) = self.single.get_mut(usize::from(*b0)) {
-                        *slot = Some(code);
+            let len_u8 = u8::try_from(sym.len()).map_err(|_| CoreError::IntegerOverflow {
+                context: "FSST symbol length",
+            })?;
+            let (word, mask) = pack_symbol_u64(sym);
+            let slot = usize::from(code);
+            if let Some(w) = idx.sym_u64.get_mut(slot) {
+                *w = word;
+            }
+            if let Some(m) = idx.sym_mask.get_mut(slot) {
+                *m = mask;
+            }
+            if let Some(l) = idx.sym_len.get_mut(slot) {
+                *l = len_u8;
+            }
+            idx.max_sym_len = idx.max_sym_len.max(len_u8);
+
+            match sym.len() {
+                0 => return Err(codec_err("empty FSST symbol")),
+                1 => {
+                    if let Some(&b0) = sym.first()
+                        && let Some(s) = idx.single.get_mut(usize::from(b0))
+                    {
+                        *s = code;
                     }
                 }
-                [b0, b1, ..] => {
-                    if by_prefix.is_empty() {
-                        by_prefix = vec![Vec::new(); PREFIX_BUCKETS];
-                    }
-                    let key = (usize::from(*b0) << 8) | usize::from(*b1);
-                    if let Some(bucket) = by_prefix.get_mut(key) {
-                        bucket.push(code);
-                    }
+                2 => {
+                    idx.has_len_ge2 = true;
+                    idx.insert_slot2(FsstIndex::hash2(word), code);
                 }
-                [] => return Err(codec_err("empty FSST symbol")),
+                3 => {
+                    idx.has_len_ge2 = true;
+                    idx.insert_slot3(FsstIndex::hash3(word), code);
+                }
+                len => {
+                    idx.has_len_ge2 = true;
+                    ge4.push((len, code));
+                }
             }
         }
-        let symbols = &self.symbols;
-        for bucket in &mut by_prefix {
-            bucket.sort_by_key(|&code| {
-                let len = symbols.get(usize::from(code)).map_or(0, Vec::len);
-                (std::cmp::Reverse(len), code)
-            });
+        // Insert in descending length order (8..=4) so slots4[h] stores longest matches first.
+        ge4.sort_unstable_by_key(|&(len, code)| (std::cmp::Reverse(len), code));
+        for (_, code) in ge4 {
+            let word = idx.sym_u64.get(usize::from(code)).copied().unwrap_or(0);
+            idx.push_slot4_ordered(FsstIndex::hash4(word), code);
         }
-        self.by_prefix = by_prefix;
+        self.index = idx;
         Ok(())
     }
 
@@ -150,39 +184,39 @@ impl FsstSymbolTable {
         self.symbols.is_empty()
     }
 
-    /// Finds the longest symbol prefixing `rest`, returning `(code, length)`.
-    fn longest_match(&self, rest: &[u8]) -> Option<(u8, usize)> {
-        if let [b0, b1, ..] = rest {
-            let key = (usize::from(*b0) << 8) | usize::from(*b1);
-            if let Some(bucket) = self.by_prefix.get(key) {
-                for &code in bucket {
-                    if let Some(sym) = self.symbols.get(usize::from(code))
-                        && rest.starts_with(sym)
-                    {
-                        return Some((code, sym.len()));
-                    }
-                }
-            }
+    #[inline]
+    fn scan_input(&self, data: &[u8], mut step: impl FnMut(Option<(u8, usize)>, u8)) {
+        let idx = &*self.index;
+        let mut pos = 0_usize;
+        while pos + 8 <= data.len() {
+            let Some(slice) = data.get(pos..pos + 8) else {
+                break;
+            };
+            let Ok(arr) = <[u8; 8]>::try_from(slice) else {
+                break;
+            };
+            let [first, ..] = arr;
+            let matched = idx.longest_match_word(u64::from_le_bytes(arr));
+            let advance = matched.map_or(1, |(_, len)| len);
+            step(matched, first);
+            pos += advance;
         }
-        let first = rest.first()?;
-        self.single
-            .get(usize::from(*first))
-            .copied()
-            .flatten()
-            .map(|code| (code, 1))
+        while pos < data.len() {
+            let Some(tail) = data.get(pos..) else { break };
+            let Some(&first) = tail.first() else { break };
+            let matched = idx.longest_match_tail(load_tail_u64(tail), tail.len());
+            let advance = matched.map_or(1, |(_, len)| len);
+            step(matched, first);
+            pos += advance;
+        }
     }
 
     /// Greedily tokenizes `data` into token ids (`code` or `256 + literal byte`).
     fn tokenize(&self, data: &[u8], mut emit: impl FnMut(usize, usize)) {
-        let mut rest = data;
-        while let Some(&first) = rest.first() {
-            let (token, len) = match self.longest_match(rest) {
-                Some((code, len)) => (usize::from(code), len),
-                None => (256 + usize::from(first), 1),
-            };
-            emit(token, len);
-            rest = rest.get(len..).unwrap_or_default();
-        }
+        self.scan_input(data, |matched, first| match matched {
+            Some((code, len)) => emit(usize::from(code), len),
+            None => emit(256 + usize::from(first), 1),
+        });
     }
 
     /// Returns the byte expansion of token id `token`.
@@ -261,23 +295,114 @@ impl FsstSymbolTable {
         Self::from_symbols(symbols).unwrap_or_default()
     }
 
+    /// Appends compressed code bytes for `input` onto `out`, reusing `out`'s allocation.
+    #[inline]
+    pub fn compress_into(&self, input: &[u8], out: &mut Vec<u8>) {
+        if input.is_empty() {
+            return;
+        }
+        out.reserve(input.len().saturating_mul(2));
+        self.scan_input(input, |matched, first| {
+            if let Some((code, _)) = matched {
+                out.push(code);
+            } else {
+                out.extend_from_slice(&[FSST_ESCAPE, first]);
+            }
+        });
+    }
+
     /// Compresses `data` into code bytes.
     #[must_use]
     pub fn compress(&self, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(data.len());
-        let mut rest = data;
-        while let Some(&first) = rest.first() {
-            let len = if let Some((code, len)) = self.longest_match(rest) {
-                out.push(code);
-                len
-            } else {
-                out.push(FSST_ESCAPE);
-                out.push(first);
-                1
-            };
-            rest = rest.get(len..).unwrap_or_default();
-        }
+        self.compress_into(data, &mut out);
         out
+    }
+
+    /// Expands compressed code bytes `input` onto `out`, reusing `out`'s allocation and
+    /// performing 4-wide unrolled 8-byte little-endian symbol stores.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on a dangling escape or a code without a symbol (leaving
+    /// `out` truncated back to its prior length).
+    #[inline]
+    pub fn decompress_into(&self, input: &[u8], out: &mut Vec<u8>) -> Result<(), CoreError> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        let start_len = out.len();
+        let stride = usize::from(self.index.max_sym_len).max(1);
+        let target_len = input
+            .len()
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(8))
+            .and_then(|n| start_len.checked_add(n))
+            .ok_or(CoreError::IntegerOverflow {
+                context: "FSST decompress buffer",
+            })?;
+        out.resize(target_len, 0);
+
+        let idx = &*self.index;
+        let mut in_pos = 0_usize;
+        let mut out_pos = 0_usize;
+        if let Some(work) = out.get_mut(start_len..) {
+            // 4-wide fast loop: sym_len[0xFF] == 0, so non-zero lengths imply non-escape valid codes!
+            while let Some(&[c0, c1, c2, c3]) = input
+                .get(in_pos..in_pos + 4)
+                .and_then(|s| <&[u8; 4]>::try_from(s).ok())
+            {
+                let (s0, s1, s2, s3) = (
+                    usize::from(c0),
+                    usize::from(c1),
+                    usize::from(c2),
+                    usize::from(c3),
+                );
+                let l0 = idx.sym_len.get(s0).copied().unwrap_or(0);
+                let l1 = idx.sym_len.get(s1).copied().unwrap_or(0);
+                let l2 = idx.sym_len.get(s2).copied().unwrap_or(0);
+                let l3 = idx.sym_len.get(s3).copied().unwrap_or(0);
+                if l0 == 0 || l1 == 0 || l2 == 0 || l3 == 0 {
+                    break;
+                }
+                for (slot, len) in [(s0, l0), (s1, l1), (s2, l2), (s3, l3)] {
+                    let word = idx.sym_u64.get(slot).copied().unwrap_or(0);
+                    if let Some(dst) = work.get_mut(out_pos..out_pos + 8) {
+                        dst.copy_from_slice(&word.to_le_bytes());
+                    }
+                    out_pos += usize::from(len);
+                }
+                in_pos += 4;
+            }
+
+            while let Some(&code) = input.get(in_pos) {
+                if code == FSST_ESCAPE {
+                    let Some(&literal) = input.get(in_pos + 1) else {
+                        out.truncate(start_len);
+                        return Err(err_dangling_escape());
+                    };
+                    if let Some(dst) = work.get_mut(out_pos) {
+                        *dst = literal;
+                    }
+                    out_pos += 1;
+                    in_pos += 2;
+                } else {
+                    let slot = usize::from(code);
+                    let len = idx.sym_len.get(slot).copied().unwrap_or(0);
+                    if len == 0 {
+                        out.truncate(start_len);
+                        return Err(err_missing_symbol(code));
+                    }
+                    let word = idx.sym_u64.get(slot).copied().unwrap_or(0);
+                    if let Some(dst) = work.get_mut(out_pos..out_pos + 8) {
+                        dst.copy_from_slice(&word.to_le_bytes());
+                    }
+                    out_pos += usize::from(len);
+                    in_pos += 1;
+                }
+            }
+        }
+        out.truncate(start_len + out_pos);
+        Ok(())
     }
 
     /// Expands compressed code bytes back into the original data.
@@ -285,22 +410,8 @@ impl FsstSymbolTable {
     /// # Errors
     /// Returns [`CoreError::Codec`] on a dangling escape or a code without a symbol.
     pub fn decompress(&self, codes: &[u8]) -> Result<Vec<u8>, CoreError> {
-        let mut out = Vec::with_capacity(codes.len().saturating_mul(2));
-        let mut iter = codes.iter();
-        while let Some(&code) = iter.next() {
-            if code == FSST_ESCAPE {
-                let literal = iter
-                    .next()
-                    .ok_or_else(|| codec_err("dangling FSST escape byte"))?;
-                out.push(*literal);
-            } else {
-                let sym = self
-                    .symbols
-                    .get(usize::from(code))
-                    .ok_or_else(|| codec_err(format!("FSST code {code} has no symbol")))?;
-                out.extend_from_slice(sym);
-            }
-        }
+        let mut out = Vec::new();
+        self.decompress_into(codes, &mut out)?;
         Ok(out)
     }
 

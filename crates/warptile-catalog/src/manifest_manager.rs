@@ -5,9 +5,9 @@
 //! - `manifest/snap/{seq:020}`: immutable binary snapshots created with `put_if_not_exists`;
 //!   creating `seq + 1` is the linearization point of a commit.
 //! - `manifest/head`: best-effort pointer (`u64` LE) advanced by compare-and-swap; readers probe
-//!   forward from it so a lagging pointer never hides a committed snapshot.
+//!   forward from it using `HEAD` (`exists`) so a lagging pointer never hides a committed snapshot.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use warptile_core::{CoreError, SnapshotSeq};
@@ -26,8 +26,16 @@ pub fn now_epoch_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Jittered exponential backoff duration for CAS conflict retries.
+#[must_use]
+pub fn jittered_backoff(attempt: u32) -> Duration {
+    let shift = attempt.min(6);
+    let max_ms = (2_u64 << shift).max(2);
+    Duration::from_millis(fastrand::u64(1..=max_ms))
+}
+
 /// Optimistic-concurrency manifest manager over a [`CatalogKvStore`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ManifestManager<K: CatalogKvStore> {
     kv: K,
     prefix: String,
@@ -49,12 +57,19 @@ impl<K: CatalogKvStore> ManifestManager<K> {
         &self.kv
     }
 
-    fn key(&self, tail: &str) -> String {
+    /// Joins `tail` under this manager's prefix (used for `cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).
+    #[must_use]
+    pub fn prefixed_key(&self, tail: &str) -> String {
+        let clean = tail.trim_start_matches('/');
         if self.prefix.is_empty() {
-            format!("manifest/{tail}")
+            clean.to_owned()
         } else {
-            format!("{}/manifest/{tail}", self.prefix)
+            format!("{}/{clean}", self.prefix)
         }
+    }
+
+    fn key(&self, tail: &str) -> String {
+        self.prefixed_key(&format!("manifest/{tail}"))
     }
 
     fn snap_key(&self, seq: SnapshotSeq) -> String {
@@ -104,7 +119,7 @@ impl<K: CatalogKvStore> ManifestManager<K> {
     }
 
     async fn exists(&self, seq: SnapshotSeq) -> Result<bool, CoreError> {
-        Ok(self.kv.get(&self.snap_key(seq)).await?.is_some())
+        self.kv.exists(&self.snap_key(seq)).await
     }
 
     async fn read_head(&self) -> Result<Option<(u64, KvVersion)>, CoreError> {
@@ -209,7 +224,8 @@ impl<K: CatalogKvStore> ManifestManager<K> {
         Ok(next)
     }
 
-    /// Re-reads the latest snapshot, applies `mutate`, and commits, retrying on conflicts.
+    /// Re-reads the latest snapshot, applies `mutate`, and commits, retrying on conflicts with
+    /// jittered exponential backoff.
     ///
     /// # Errors
     /// Returns [`CoreError::CasConflict`] once `max_retries + 1` attempts all conflicted,
@@ -226,7 +242,10 @@ impl<K: CatalogKvStore> ManifestManager<K> {
             expected: 0,
             actual: 0,
         };
-        for _ in 0..=max_retries {
+        for attempt in 0..=max_retries {
+            if attempt > 0 {
+                tokio::time::sleep(jittered_backoff(attempt - 1)).await;
+            }
             let base = self
                 .load_latest()
                 .await?
@@ -243,7 +262,10 @@ impl<K: CatalogKvStore> ManifestManager<K> {
 
     async fn advance_head(&self, seq: SnapshotSeq) -> Result<(), CoreError> {
         let value = Bytes::copy_from_slice(&seq.0.to_le_bytes());
-        for _ in 0..HEAD_ADVANCE_ATTEMPTS {
+        for attempt in 0..HEAD_ADVANCE_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_micros(fastrand::u64(50..=500))).await;
+            }
             let result = match self.read_head().await? {
                 None => {
                     self.kv
@@ -263,7 +285,6 @@ impl<K: CatalogKvStore> ManifestManager<K> {
                 Err(e) => return Err(e),
             }
         }
-        // The head pointer is advisory: readers probe forward from it.
         Ok(())
     }
 }
@@ -285,7 +306,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Simulate lagging head pointer: write snap 1 directly without moving head.
         let mut s1 = boot.clone();
         s1.seq = SnapshotSeq(1);
         s1.parent_seq = Some(SnapshotSeq(0));
@@ -298,7 +318,6 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.latest_seq().await.unwrap(), Some(SnapshotSeq(1)));
 
-        // Exhausting commit_with_retry when base is stale returns CasConflict.
         let err = mgr
             .commit_with_retry(2, |_| {
                 Err(CoreError::CasConflict {

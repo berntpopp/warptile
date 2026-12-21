@@ -12,6 +12,8 @@
 
 #[path = "codec_roundtrip/bsi.rs"]
 mod bsi;
+#[path = "codec_roundtrip/perf_v2.rs"]
+mod perf_v2;
 #[path = "codec_roundtrip/planes.rs"]
 mod planes;
 

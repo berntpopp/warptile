@@ -1,52 +1,44 @@
-//! Exact locus query algebra over compacted stripe state, `MemWAL` deltas, and MVCC vectors.
+//! Exact locus query algebra routing cold `.wtl` [`warptile_stripe::SuperTileView<Bytes>`] tiles
+//! and hot `ShardedMemWal` deltas through [`warptile_stripe::evaluate_stripe_cascade_bitsets`].
 //!
-//! For a query at `(contig, pos)` in window `W` with precedence `pi` (8 modalities):
-//!
-//! 1. **Visibility.** Per stripe `S`, facts are `fold(compacted(W,S) + MemWAL(W,S))` with positive
-//!    count, minus tombstoned subjects; germline-slot facts additionally need the subject's active
-//!    bit for the fact's modality (see [`crate::stripe_state::is_fact_live`]).
-//! 2. **Three-Factor Callability** of subject `s` in modality `m`:
-//!    `AssayScope(m) ∋ (contig,pos)` ∧ `TechMappabilityAndSitePass(W,m,pos)` (targeted assays need an
-//!    explicit resolution pass) ∧ sample evidence: a germline band covering `pos` meeting
-//!    `policy.min_ref_band`, a germline non-somatic call of an allele anchored at `(contig,pos)`, or
-//!    a spanning deletion covering `pos`.
-//! 3. **Cascade.** Roaring bitmaps per modality: `callable[m] = evidence[m] ∧ active[m] ∖ tomb`;
-//!    walking `pi`: `take[m] = callable[m] ANDNOT resolved; resolved |= take[m]`.
-//! 4. **Ploidy** of a resolved `(s, m)`: the minimum copy count of `m`'s ploidy exceptions covering
-//!    `pos`, else `expected_ploidy(karyotype, contig_kind, pos, PAR)`. Ploidy `0` excludes `s`.
-//! 5. **Star dosage** `= min(ploidy, max over m's covering '*' intervals of (hom ? ploidy : 1))`.
-//!    `AN_non_star += ploidy − star`, `star_AC += star`, `AN_total += ploidy`.
-//! 6. **AC**: dosage of `m`'s germline non-somatic call of the allele, clamped to `ploidy − star`.
-//! 7. **Somatic isolation**: somatic calls of the allele are reported separately, never in `AC/AN`.
-//! 8. **Concordance**: for each subject callable in `>= 2` modalities, every pair `a < b` with
-//!    non-zero ploidy compares `(clamped dosage, star dosage)`.
+//! Per-stripe cold `.wtl` and hot `MemWAL` cascade helpers live in `query_cascade` and `query_memwal`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use croaring::Bitmap;
+use bytes::Bytes;
+use warptile_capsule::GRAPH_CONTIG;
 use warptile_core::{
-    AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, LocusAnSummary, ModalitySlot,
-    SubjectStripeId, WindowId, expected_ploidy,
+    AlleleUid, ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind, CoreError,
+    GlobalSubjectId, LocusAnSummary, ModalitySlot, PrecedenceOrder, SubjectStripeId, WindowId,
 };
+use warptile_stripe::{CascadeConfig, KaryotypeMasks, StripeBitset, SuperTile, SuperTileView};
 
 use crate::deletion_vectors::StripeMvccVector;
-use crate::facts::{CallFact, Fact, SlotKind, allele_linear_locus, covers};
+use crate::facts::{
+    CallFact, Fact, allele_graph_snarl_node, allele_linear_locus, fold_counts, live_facts,
+};
 use crate::manifest::ManifestSnapshot;
 use crate::memwal::MemWalView;
 use crate::model::{
     CarrierCall, LocusQuery, LocusQueryResult, PairwiseConcordance, SomaticHit, WitnessHit,
 };
-use crate::stripe_state::{WindowStripeState, fold_counts, live_facts};
+use crate::partitions::CatalogPartitions;
+use crate::tile_cache::LruSuperTileCache;
+use crate::tile_codec::{TileAuxData, extract_facts_from_tile_view};
 
 /// Borrowed engine state evaluated by the query algebra.
 #[derive(Debug, Clone, Copy)]
 pub struct QueryContext<'a> {
-    /// Manifest (staged, read-your-writes).
+    /// Compact root manifest (staged, read-your-writes).
     pub manifest: &'a ManifestSnapshot,
+    /// Partitioned catalog metadata (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).
+    pub partitions: &'a CatalogPartitions,
     /// Stripe MVCC vectors.
     pub vectors: &'a BTreeMap<SubjectStripeId, StripeMvccVector>,
-    /// Compacted states.
-    pub states: &'a BTreeMap<(WindowId, SubjectStripeId), WindowStripeState>,
+    /// Bounded lazy LRU cache for `.wtl` Super-Tiles and `.wtl.ann` annotation tables.
+    pub tile_cache: &'a LruSuperTileCache,
+    /// Staged (unflushed) per-window annotation overrides.
+    pub staged_annotations: &'a BTreeMap<WindowId, BTreeMap<AlleleUid, ConsequenceSet>>,
     /// Snapshot-isolated `MemWAL` view.
     pub wal: MemWalView<'a>,
 }
@@ -79,37 +71,55 @@ pub struct LocusResolution {
     pub concordance: PairwiseConcordance,
 }
 
-struct Locus {
-    contig: ContigId,
-    pos: u32,
-    window: WindowId,
-    allele: Option<AlleleUid>,
+#[derive(Clone, Copy)]
+pub(crate) struct Locus {
+    pub(crate) contig: ContigId,
+    pub(crate) pos: u32,
+    pub(crate) window: WindowId,
+    pub(crate) allele: Option<AlleleUid>,
 }
 
-type SubjectLocusState = (u8, u8, Option<(CallFact, u8)>);
-
 impl QueryContext<'_> {
-    fn stripes_in_window(&self, window: WindowId) -> BTreeSet<SubjectStripeId> {
+    pub(crate) fn stripes_in_window(&self, window: WindowId) -> BTreeSet<SubjectStripeId> {
         let mut stripes = self.wal.stripes_in_window(window);
-        stripes.extend(
-            self.states
-                .keys()
-                .filter(|(w, _)| *w == window)
-                .map(|(_, s)| *s),
-        );
+        stripes.extend(self.partitions.compacted_stripes_in_window(window));
         stripes
     }
 
-    fn live_window_facts(&self, window: WindowId, stripe: SubjectStripeId) -> Vec<Fact> {
-        let base = self.states.get(&(window, stripe)).map(|s| &s.facts);
-        let counts = fold_counts(base, window, self.wal.entries(window, stripe));
-        live_facts(&counts, self.vectors.get(&stripe))
+    pub(crate) fn build_cascade_config(
+        &self,
+        locus: Locus,
+        stripe: SubjectStripeId,
+        order: PrecedenceOrder,
+    ) -> Box<CascadeConfig> {
+        let kind = self.manifest.contig_kind(locus.contig);
+        let karyotypes = match kind {
+            ContigPloidyKind::Autosome | ContigPloidyKind::Mitochondrial => {
+                KaryotypeMasks::default()
+            }
+            ContigPloidyKind::ChrX | ContigPloidyKind::ChrY => self
+                .partitions
+                .stripe_karyotypes(stripe)
+                .map_or_else(KaryotypeMasks::default, |map| {
+                    KaryotypeMasks::from_karyotypes(map.iter().map(|(&l, &k)| (l, k)))
+                }),
+        };
+        Box::new(CascadeConfig {
+            cohort_mask: StripeBitset::full(),
+            precedence: order,
+            contig_ploidy_kind: kind,
+            pos_0based: locus.pos,
+            par: self.manifest.par.clone(),
+            karyotypes,
+        })
     }
 
-    /// Resolves a locus query (see module docs).
+    /// Resolves a locus query using lazy `.wtl` `SuperTileView<Bytes>` planes, hot `MemWAL`
+    /// shard deltas, and [`warptile_stripe::evaluate_stripe_cascade_bitsets`].
     ///
     /// # Errors
-    /// Returns [`CoreError::InvalidAllele`] if the allele is not anchored at the queried locus.
+    /// Returns [`CoreError::InvalidAllele`] if the allele is not anchored at the queried locus,
+    /// or `.wtl` storage/codec errors.
     pub fn resolve(&self, query: &LocusQuery) -> Result<LocusResolution, CoreError> {
         if let Some(allele) = &query.allele {
             let anchored = allele_linear_locus(allele)
@@ -130,246 +140,54 @@ impl QueryContext<'_> {
         };
         let mut out = LocusResolution::default();
         let mut discordant = BTreeSet::new();
+        let mut scratch: Option<crate::query_cascade::CascadeScratch> = None;
         for stripe in self.stripes_in_window(window) {
-            let facts = self.live_window_facts(window, stripe);
-            let vector = self.vectors.get(&stripe);
-            self.resolve_stripe(
-                &locus,
-                query,
-                stripe,
-                &facts,
-                vector,
-                &mut out,
-                &mut discordant,
-            );
+            let has_wal = self.wal.has_entries(window, stripe);
+            let tile_ref = self.partitions.tile_stripe_ref(window, stripe);
+            if !has_wal && let Some(sref) = tile_ref {
+                let cached = self.tile_cache.get_or_load_tile(sref)?;
+                let sc = scratch.get_or_insert_with(crate::query_cascade::CascadeScratch::new);
+                self.resolve_cold_tile_stripe(
+                    locus,
+                    query.order(),
+                    stripe,
+                    &cached,
+                    sc,
+                    &mut out,
+                    &mut discordant,
+                )?;
+            } else {
+                let base_counts = if let Some(sref) = tile_ref {
+                    let cached = self.tile_cache.get_or_load_tile(sref)?;
+                    Some(extract_facts_from_tile_view(
+                        stripe,
+                        &cached.view,
+                        cached.aux.as_deref(),
+                    )?)
+                } else {
+                    None
+                };
+                let counts = fold_counts(
+                    base_counts.as_ref(),
+                    window,
+                    self.wal.entries(window, stripe),
+                );
+                let facts = live_facts(&counts, self.vectors.get(&stripe));
+                self.resolve_facts_stripe(
+                    locus,
+                    query.order(),
+                    stripe,
+                    &facts,
+                    &mut scratch,
+                    &mut out,
+                    &mut discordant,
+                )?;
+            }
         }
         out.resolved.sort_by_key(|r| r.subject);
         out.somatic.sort_by_key(|h| (h.subject, h.modality));
         out.concordance.discordant_subjects = discordant.into_iter().collect();
         Ok(out)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal per-stripe evaluation step"
-    )]
-    fn resolve_stripe(
-        &self,
-        locus: &Locus,
-        query: &LocusQuery,
-        stripe: SubjectStripeId,
-        facts: &[Fact],
-        vector: Option<&StripeMvccVector>,
-        out: &mut LocusResolution,
-        discordant: &mut BTreeSet<GlobalSubjectId>,
-    ) {
-        let mut by_subject: BTreeMap<u16, Vec<&Fact>> = BTreeMap::new();
-        for fact in facts {
-            by_subject
-                .entry(fact.subject().local_id().0)
-                .or_default()
-                .push(fact);
-            if let Fact::Call(c) = fact
-                && c.somatic
-                && Some(c.allele_uid) == locus.allele
-            {
-                out.somatic.push(SomaticHit {
-                    subject: c.subject,
-                    modality: c.modality,
-                    vaf: c.somatic_vaf,
-                });
-            }
-        }
-        let Some(vector) = vector else {
-            return;
-        };
-        let callable = self.callable_bitmaps(locus, &by_subject, vector);
-        let mut resolved = Bitmap::new();
-        for modality in query.order().0 {
-            let Some(plane) = callable.get(usize::from(modality.as_u8())) else {
-                continue;
-            };
-            let take = plane.andnot(&resolved);
-            resolved.or_inplace(&take);
-            for raw in take.iter() {
-                let Ok(local) = u16::try_from(raw) else {
-                    continue;
-                };
-                let subject = GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(local));
-                let sfacts = by_subject
-                    .get(&local)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let state = self.subject_state(locus, subject, modality, sfacts);
-                match state {
-                    Some((ploidy, star, call)) => out.resolved.push(ResolvedSubject {
-                        subject,
-                        modality,
-                        ploidy,
-                        star,
-                        call,
-                    }),
-                    None => out.zero_ploidy = out.zero_ploidy.saturating_add(1),
-                }
-            }
-        }
-        self.concordance(locus, stripe, &callable, &by_subject, out, discordant);
-    }
-
-    fn callable_bitmaps(
-        &self,
-        locus: &Locus,
-        by_subject: &BTreeMap<u16, Vec<&Fact>>,
-        vector: &StripeMvccVector,
-    ) -> [Bitmap; 8] {
-        let min_band = self.manifest.policy.min_ref_band;
-        let mut evidence: [Bitmap; 8] = std::array::from_fn(|_| Bitmap::new());
-        for (local, sfacts) in by_subject {
-            for fact in sfacts {
-                if fact.slot() != SlotKind::Germline {
-                    continue;
-                }
-                let hit = match fact {
-                    Fact::Band(b) => {
-                        covers(b.start_0based, b.end_0based_excl, locus.pos)
-                            && b.band.meets(min_band)
-                    }
-                    Fact::Star(s) => covers(s.start_0based, s.end_0based_excl, locus.pos),
-                    Fact::Call(c) => {
-                        !c.somatic
-                            && allele_linear_locus(&c.allele_uid)
-                                .is_some_and(|(ct, p, _)| ct == locus.contig && p == locus.pos)
-                    }
-                    Fact::Witness(_) | Fact::Ploidy(_) => false,
-                };
-                if hit && let Some(plane) = evidence.get_mut(usize::from(fact.modality().as_u8())) {
-                    plane.add(u32::from(*local));
-                }
-            }
-        }
-        std::array::from_fn(|idx| {
-            let site_ok = ModalitySlot::ALL.get(idx).is_some_and(|&m| {
-                self.manifest
-                    .assay_scope(m)
-                    .contains_locus(locus.contig, locus.pos)
-                    && self.manifest.site_passes(locus.window, m, locus.pos)
-            });
-            match (site_ok, evidence.get(idx), ModalitySlot::ALL.get(idx)) {
-                (true, Some(ev), Some(&m)) => ev.and(&vector.effective_active(m)),
-                _ => Bitmap::new(),
-            }
-        })
-    }
-
-    /// Returns `(ploidy, star, clamped call)` or `None` when the effective ploidy is `0`.
-    fn subject_state(
-        &self,
-        locus: &Locus,
-        subject: GlobalSubjectId,
-        modality: ModalitySlot,
-        facts: &[&Fact],
-    ) -> Option<SubjectLocusState> {
-        let exception = facts
-            .iter()
-            .filter_map(|f| match f {
-                Fact::Ploidy(p)
-                    if p.modality == modality
-                        && covers(p.start_0based, p.end_0based_excl, locus.pos) =>
-                {
-                    Some(p.copies)
-                }
-                _ => None,
-            })
-            .min();
-        let ploidy = exception.unwrap_or_else(|| {
-            expected_ploidy(
-                self.manifest.karyotype(subject),
-                self.manifest.contig_kind(locus.contig),
-                locus.pos,
-                &self.manifest.par,
-            )
-        });
-        if ploidy == 0 {
-            return None;
-        }
-        let star = facts
-            .iter()
-            .filter_map(|f| match f {
-                Fact::Star(s)
-                    if s.modality == modality
-                        && covers(s.start_0based, s.end_0based_excl, locus.pos) =>
-                {
-                    Some(if s.is_hom { ploidy } else { 1 })
-                }
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-            .min(ploidy);
-        let non_star = ploidy.saturating_sub(star);
-        let call = locus.allele.and_then(|allele| {
-            facts
-                .iter()
-                .filter_map(|f| match f {
-                    Fact::Call(c)
-                        if c.modality == modality
-                            && c.slot == SlotKind::Germline
-                            && !c.somatic
-                            && c.allele_uid == allele =>
-                    {
-                        Some(*c)
-                    }
-                    _ => None,
-                })
-                .max_by_key(|c| c.dosage)
-                .map(|c| (c, c.dosage.min(non_star)))
-        });
-        Some((ploidy, star, call))
-    }
-
-    fn concordance(
-        &self,
-        locus: &Locus,
-        stripe: SubjectStripeId,
-        callable: &[Bitmap; 8],
-        by_subject: &BTreeMap<u16, Vec<&Fact>>,
-        out: &mut LocusResolution,
-        discordant: &mut BTreeSet<GlobalSubjectId>,
-    ) {
-        let union = callable.iter().fold(Bitmap::new(), |acc, b| acc.or(b));
-        for raw in union.iter() {
-            let Ok(local) = u16::try_from(raw) else {
-                continue;
-            };
-            let subject = GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(local));
-            let sfacts = by_subject
-                .get(&local)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let states: Vec<Option<(u8, u8)>> = ModalitySlot::ALL
-                .iter()
-                .zip(callable.iter())
-                .filter(|(_, plane)| plane.contains(raw))
-                .map(|(&m, _)| {
-                    self.subject_state(locus, subject, m, sfacts)
-                        .map(|(_, star, call)| (call.map_or(0, |(_, d)| d), star))
-                })
-                .collect();
-            for (i, a) in states.iter().enumerate() {
-                for b in states.iter().skip(i.saturating_add(1)) {
-                    if let (Some(a), Some(b)) = (a, b) {
-                        out.concordance.compared_pairs =
-                            out.concordance.compared_pairs.saturating_add(1);
-                        if a == b {
-                            out.concordance.concordant_pairs =
-                                out.concordance.concordant_pairs.saturating_add(1);
-                        } else {
-                            discordant.insert(subject);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Aggregates a locus resolution into an exact `AC`/`AN` result.
@@ -449,7 +267,8 @@ impl QueryContext<'_> {
             .collect())
     }
 
-    /// Live qualifying sub-threshold witnesses at `(contig, pos)`, optionally for one allele.
+    /// Live qualifying sub-threshold witnesses at `(contig, pos)`, enforcing `AssayScope` and
+    /// `TechMappabilityAndSitePass` (`site_passes`).
     #[must_use]
     pub fn witnesses(
         &self,
@@ -458,144 +277,170 @@ impl QueryContext<'_> {
         allele: Option<AlleleUid>,
     ) -> Vec<WitnessHit> {
         let (window, _) = WindowId::from_linear_pos(contig, pos);
-        let mut hits: Vec<WitnessHit> = self
-            .stripes_in_window(window)
-            .into_iter()
-            .flat_map(|stripe| self.live_window_facts(window, stripe))
-            .filter_map(|fact| match fact {
-                Fact::Witness(w)
-                    if w.contig == contig
-                        && w.pos_0based == pos
-                        && allele.is_none_or(|a| a == w.allele_uid) =>
+        let mod_passes = |m: ModalitySlot| {
+            self.manifest.assay_scope(m).contains_locus(contig, pos)
+                && self.manifest.site_passes(window, m, pos)
+        };
+        let mut hits = Vec::new();
+        for stripe in self.stripes_in_window(window) {
+            let Some(vector) = self.vectors.get(&stripe) else {
+                continue;
+            };
+            let has_wal = self.wal.has_entries(window, stripe);
+            let tile_ref = self.partitions.tile_stripe_ref(window, stripe);
+            if !has_wal
+                && let Some(sref) = tile_ref
+                && let Ok(cached) = self.tile_cache.get_or_load_tile(sref)
+                && let Ok(dir) = cached.view.section_directory()
+            {
+                for entry in dir {
+                    if entry.stripe != stripe || !mod_passes(entry.modality) {
+                        continue;
+                    }
+                    if let Ok(Some(sec)) = cached.view.decode_section(stripe, entry.modality) {
+                        for w in &sec.witnesses {
+                            if vector.is_active(w.local, entry.modality)
+                                && w.witness.contig == contig
+                                && w.witness.pos_0based == pos
+                                && allele.is_none_or(|a| a == w.witness.allele_uid)
+                            {
+                                hits.push(WitnessHit {
+                                    subject: GlobalSubjectId::from_stripe_and_local(
+                                        stripe, w.local,
+                                    ),
+                                    modality: entry.modality,
+                                    witness: w.witness,
+                                });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let base = tile_ref.and_then(|sref| {
+                let cached = self.tile_cache.get_or_load_tile(sref).ok()?;
+                extract_facts_from_tile_view(stripe, &cached.view, cached.aux.as_deref()).ok()
+            });
+            let counts = fold_counts(base.as_ref(), window, self.wal.entries(window, stripe));
+            for fact in live_facts(&counts, Some(vector)) {
+                if let Fact::Witness(w) = fact
+                    && mod_passes(w.modality)
+                    && w.contig == contig
+                    && w.pos_0based == pos
+                    && allele.is_none_or(|a| a == w.allele_uid)
                 {
-                    Some(WitnessHit {
+                    hits.push(WitnessHit {
                         subject: w.subject,
                         modality: w.modality,
                         witness: w.witness(),
-                    })
+                    });
                 }
-                _ => None,
-            })
-            .collect();
+            }
+        }
         hits.sort_by_key(|h| (h.subject, h.modality, h.witness.allele_uid));
         hits
     }
+
+    /// Queries alleles annotated with `consequence` in `[start_0based, end_0based_excl)` on
+    /// `contig` using `.wtl.ann` [`warptile_stripe::AlleleAnnotationTable`] Roaring bitmaps while
+    /// preserving pangenome `GraphSnarl` alleles.
+    #[must_use]
+    pub fn alleles_by_consequence(
+        &self,
+        contig: ContigId,
+        start_0based: u32,
+        end_0based_excl: u32,
+        consequence: ConsequenceClass,
+    ) -> Vec<AlleleUid> {
+        if start_0based >= end_0based_excl {
+            return Vec::new();
+        }
+        let mut windows: BTreeSet<WindowId> = self
+            .partitions
+            .annotations
+            .keys()
+            .chain(self.staged_annotations.keys())
+            .copied()
+            .filter(|w| {
+                w.contig == contig
+                    && w.start_pos_0based() < u64::from(end_0based_excl)
+                    && w.end_pos_0based() > u64::from(start_0based)
+            })
+            .collect();
+
+        let matches_range = |uid: &AlleleUid| -> bool {
+            if let Some((c, p, _)) = allele_linear_locus(uid) {
+                c == contig && p >= start_0based && p < end_0based_excl
+            } else if let Some(node_id) = allele_graph_snarl_node(uid) {
+                if contig == GRAPH_CONTIG {
+                    node_id >= u64::from(start_0based) && node_id < u64::from(end_0based_excl)
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        };
+
+        let mut matched: BTreeSet<AlleleUid> = BTreeSet::new();
+        for window in std::mem::take(&mut windows) {
+            if let Some(ann_ref) = self.partitions.annotations.get(&window)
+                && let Ok(table) = self.tile_cache.get_or_load_annotation(ann_ref)
+            {
+                for uid in table.query_by_consequence(consequence) {
+                    if matches_range(&uid) {
+                        matched.insert(uid);
+                    }
+                }
+            }
+            if let Some(staged_win) = self.staged_annotations.get(&window) {
+                for (&uid, &set) in staged_win {
+                    if set.contains(consequence) && matches_range(&uid) {
+                        matched.insert(uid);
+                    } else {
+                        matched.remove(&uid);
+                    }
+                }
+            }
+        }
+        matched.into_iter().collect()
+    }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use warptile_core::{
-        AlleleFlags, AllelePayload, CallabilityBand, CallsetId, CapsuleVariantRecord,
-        ContigPloidyKind, CoordSystemDigest, GenotypeCall, LocusAnchor, PartitionKind, PhaseInfo,
-        PloidyException, ReferenceBlockInterval, SexKaryotype, VariantClass,
-    };
-
-    use super::*;
-    use crate::engine::{EngineConfig, WarptileEngine};
-    use crate::model::{CallsetSubmission, PloidyInterval};
-
-    fn chrx_snv(contig: ContigId, pos: u32, gt: GenotypeCall) -> (AlleleUid, CapsuleVariantRecord) {
-        let anchor = LocusAnchor::Linear {
-            contig,
-            pos_0based: pos,
-            ref_len: 1,
-        };
-        let payload = AllelePayload::LinearAlt {
-            ref_bases: b"A".to_vec(),
-            alt_bases: b"G".to_vec(),
-        };
-        let uid = AlleleUid::compute(
-            CoordSystemDigest::from_descriptor("GRCh38-test"),
-            &anchor,
-            &payload,
-        );
-        let rec = CapsuleVariantRecord {
-            allele_uid: uid,
-            anchor,
-            payload,
-            flags: AlleleFlags::IS_SNV,
-            partition: PartitionKind::GermlineDiploid,
-            gt,
-            phase: PhaseInfo::default(),
-            filter: vec!["PASS".to_owned()],
-            gq: 40,
-            dp: 30,
-            alt_depth: None,
-            somatic_vaf: None,
-            heteroplasmy: None,
-            local_alleles: None,
-            source_alt_index: 1,
-            record_id: None,
-            qual: None,
-            m5mc: None,
-            m5hmc: None,
-            ploidy_override: None,
-            ext_tags: Vec::new(),
-        };
-        (uid, rec)
+pub(crate) fn collect_cold_somatic(
+    stripe: SubjectStripeId,
+    target_uid: AlleleUid,
+    view: &SuperTileView<Bytes>,
+    aux: Option<&TileAuxData>,
+    vector: &StripeMvccVector,
+    out: &mut Vec<SomaticHit>,
+) -> Result<(), CoreError> {
+    if view.header().flags & warptile_stripe::FLAG_SOMATIC != 0
+        && view.allele_index(&target_uid).is_some()
+    {
+        let tile = SuperTile::decode_wire(view.as_bytes())?;
+        for plane in tile.somatic_for(stripe, &target_uid) {
+            for &(local, vaf) in plane.entries() {
+                if !vector.is_tombstoned(local) {
+                    out.push(SomaticHit {
+                        subject: GlobalSubjectId::from_stripe_and_local(stripe, local),
+                        modality: plane.modality(),
+                        vaf: Some(vaf),
+                    });
+                }
+            }
+        }
     }
-
-    #[tokio::test]
-    async fn chrx_par_nonpar_hemizygous_and_zero_copy_cnv() {
-        let sex_x = ContigId(23);
-        let mut cfg = EngineConfig::default();
-        cfg.contig_kinds.insert(sex_x, ContigPloidyKind::ChrX);
-        let mut eng = WarptileEngine::init_in_memory(cfg).await.unwrap();
-        let male = GlobalSubjectId::from_stripe_and_local(SubjectStripeId(0), LocalSubjectId(4));
-        eng.register_subject_karyotype(male, SexKaryotype::XY);
-
-        let (par_p, np_p, cnv_p) = (100_000_u32, 5_000_000_u32, 5_000_500_u32);
-        let (par_uid, par_rec) =
-            chrx_snv(sex_x, par_p, GenotypeCall::diploid(Some(1), Some(1), false));
-        let (np_uid, np_rec) = chrx_snv(sex_x, np_p, GenotypeCall::haploid(Some(1)));
-
-        let mut sub = CallsetSubmission::new(
-            CallsetId(6),
-            male,
-            ModalitySlot::HiFiWgs,
-            PartitionKind::GermlineDiploid,
-        );
-        sub.records.push(par_rec);
-        sub.records.push(np_rec);
-        sub.ref_blocks.push(ReferenceBlockInterval {
-            contig: sex_x,
-            start_0based: cnv_p,
-            end_0based_excl: cnv_p + 10,
-            band: CallabilityBand::Band3HighPass,
-            min_dp: 25,
-            min_gq: 35,
-        });
-        sub.ploidy_exceptions.push(PloidyInterval {
-            contig: sex_x,
-            start_0based: cnv_p,
-            end_0based_excl: cnv_p + 10,
-            exception: PloidyException::ZeroCopy,
-        });
-        eng.ingest_callset(sub).await.unwrap();
-
-        let par_r = eng
-            .query_locus_an(&LocusQuery::at(sex_x, par_p, VariantClass::Snv).with_allele(par_uid))
-            .unwrap();
-        assert_eq!(
-            (par_r.an.an_non_star, par_r.ac, par_r.hom_alt_subjects),
-            (2, 2, 1)
-        );
-
-        let np_r = eng
-            .query_locus_an(&LocusQuery::at(sex_x, np_p, VariantClass::Snv).with_allele(np_uid))
-            .unwrap();
-        assert_eq!(
-            (np_r.an.an_non_star, np_r.ac, np_r.hom_alt_subjects),
-            (1, 1, 0)
-        );
-
-        let cnv_r = eng
-            .query_locus_an(&LocusQuery::at(sex_x, cnv_p, VariantClass::Snv))
-            .unwrap();
-        assert_eq!(
-            (cnv_r.an.callable_subjects, cnv_r.zero_ploidy_subjects),
-            (0, 1)
-        );
+    if let Some(a) = aux {
+        for c in &a.extra_somatic {
+            if c.allele_uid == target_uid && !vector.is_tombstoned(c.subject.local_id()) {
+                out.push(SomaticHit {
+                    subject: c.subject,
+                    modality: c.modality,
+                    vaf: c.somatic_vaf,
+                });
+            }
+        }
     }
+    Ok(())
 }

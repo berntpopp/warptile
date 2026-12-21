@@ -4,9 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use warptile_capsule::CapsuleMode;
-use warptile_catalog::AlleleConsequence;
-use warptile_core::{ModalitySlot, PartitionKind, SexKaryotype, VariantClass};
-use warptile_stripe::ConsequenceClass;
+use warptile_core::{ConsequenceClass, ModalitySlot, PartitionKind, SexKaryotype, VariantClass};
 
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
 #[derive(Debug, Parser)]
@@ -48,12 +46,28 @@ pub enum Command {
     Bench(BenchArgs),
 }
 
-/// Arguments for `warptile init`.
-#[derive(Debug, Args)]
-pub struct InitArgs {
+/// Shared store path and `WARPENC1` envelope-keyring flags across store commands.
+#[derive(Debug, Clone, Args)]
+pub struct StoreAccessArgs {
     /// Local Warptile store directory.
     #[arg(long)]
     pub store: PathBuf,
+    /// Path to persistent [`warptile_capsule::FileEnvelopeKeyring`] (defaults to
+    /// `<store>/warptile_meta/keyring.wkey`).
+    #[arg(long)]
+    pub keyring: Option<PathBuf>,
+    /// Opt out of `WARPENC1` envelope encryption (`cryptor: None`); disables cryptographic key
+    /// destruction on GDPR shred.
+    #[arg(long, default_value_t = false, conflicts_with = "keyring")]
+    pub plaintext: bool,
+}
+
+/// Arguments for `warptile init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
     /// Initial catalog epoch (`0` by default).
     #[arg(long, default_value_t = 0)]
     pub epoch: u16,
@@ -62,9 +76,9 @@ pub struct InitArgs {
 /// Arguments for `warptile ingest`.
 #[derive(Debug, Args)]
 pub struct IngestArgs {
-    /// Local Warptile store directory.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
     /// Path to input `VCF`, `.vcf.gz`, `.bcf`, `.rgfa`, or `.gaf` file.
     #[arg(long)]
     pub input: PathBuf,
@@ -95,14 +109,26 @@ pub struct IngestArgs {
     /// Coordinate system descriptor (`seqcol` / `pggname`).
     #[arg(long, default_value = "GRCh38")]
     pub coord_system: String,
+    /// Optional 0-based `BED` file defining the static [`warptile_core::AssayScope`] intervals
+    /// for `--modality` (e.g., exome capture kit or targeted amplicon panel).
+    #[arg(long)]
+    pub assay_scope: Option<PathBuf>,
+    /// Comma-separated 0-based locus/range specs (`chr1:100`, `chr1:100-200`) or `BED` path(s)
+    /// marking site-level QC / mappability failures for `--modality`.
+    #[arg(long, value_delimiter = ',')]
+    pub site_qc_fail: Vec<String>,
+    /// Comma-separated 0-based locus/range specs (`chr1:100`, `chr1:100-200`) or `BED` path(s)
+    /// marking explicit targeted-assay resolution passes (`targeted-amplicon` / `snp-array`).
+    #[arg(long, value_delimiter = ',')]
+    pub resolution_pass: Vec<String>,
 }
 
 /// Arguments for `warptile replace`.
 #[derive(Debug, Args)]
 pub struct ReplaceArgs {
-    /// Local Warptile store directory.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
     /// Active `CallsetId` (`v1`) to replace.
     #[arg(long)]
     pub old_callset_id: u64,
@@ -123,13 +149,13 @@ pub struct ReplaceArgs {
 /// Arguments for `warptile delete`.
 #[derive(Debug, Args)]
 pub struct DeleteArgs {
-    /// Local Warptile store directory.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
     /// Retract a specific active `CallsetId`.
     #[arg(long)]
     pub callset_id: Option<u64>,
-    /// Irreversibly GDPR crypto-shred all data for `GlobalSubjectId`.
+    /// Irreversibly GDPR crypto-shred all data and sidecars for `GlobalSubjectId`.
     #[arg(long)]
     pub shred_subject: Option<u64>,
 }
@@ -137,9 +163,9 @@ pub struct DeleteArgs {
 /// Arguments for `warptile query`.
 #[derive(Debug, Args)]
 pub struct QueryArgs {
-    /// Local Warptile store directory.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
     /// Query mode: `carriers`, `witnesses`, or `consequence`.
     #[arg(long, value_enum, default_value_t = QueryModeArg::Carriers)]
     pub mode: QueryModeArg,
@@ -169,9 +195,9 @@ pub struct QueryArgs {
 /// Arguments for `warptile an`.
 #[derive(Debug, Args)]
 pub struct AnArgs {
-    /// Local Warptile store directory.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
     /// Contig name (e.g., `chr1`).
     #[arg(long)]
     pub contig: String,
@@ -184,14 +210,23 @@ pub struct AnArgs {
     /// Variant class selecting modality precedence.
     #[arg(long, value_enum, default_value_t = VariantClassArg::Snv)]
     pub class: VariantClassArg,
+    /// Target modality when applying ad-hoc `--site-qc-fail` or `--resolution-pass` overrides.
+    #[arg(long, value_enum)]
+    pub modality: Option<ModalityArg>,
+    /// Ad-hoc 0-based locus/range specs or `BED` path(s) marking site-level QC failures.
+    #[arg(long, value_delimiter = ',')]
+    pub site_qc_fail: Vec<String>,
+    /// Ad-hoc 0-based locus/range specs or `BED` path(s) marking targeted resolution passes.
+    #[arg(long, value_delimiter = ',')]
+    pub resolution_pass: Vec<String>,
 }
 
 /// Arguments for `warptile annotate`.
 #[derive(Debug, Args)]
 pub struct AnnotateArgs {
-    /// Local Warptile store directory.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
     /// Target 128-character hex `AlleleUid` (or omit and specify `--contig` + `--pos`).
     #[arg(long)]
     pub allele: Option<String>,
@@ -212,9 +247,9 @@ pub struct AnnotateArgs {
 /// Arguments for `warptile export`.
 #[derive(Debug, Args)]
 pub struct ExportArgs {
-    /// Local Warptile store directory.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
     /// Output format (`vcf`, `bcf`, `arrow-json`, `pgen`).
     #[arg(long, value_enum)]
     pub format: ExportFormatArg,
@@ -235,9 +270,9 @@ pub struct ExportArgs {
 /// Arguments for `warptile compact`.
 #[derive(Debug, Args)]
 pub struct CompactArgs {
-    /// Local Warptile store directory.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
     /// Specific horizontal stripe ID to compact (omit to evaluate all eligible stripes).
     #[arg(long)]
     pub stripe: Option<u32>,
@@ -249,9 +284,9 @@ pub struct CompactArgs {
 /// Arguments for `warptile inspect`.
 #[derive(Debug, Args)]
 pub struct InspectArgs {
-    /// Local Warptile store directory.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
 }
 
 /// Arguments for `warptile bench`.
@@ -269,6 +304,10 @@ pub struct BenchArgs {
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+    /// Execute single-threaded (`run_cohort_counts`) instead of `rayon` data-parallel
+    /// (`run_cohort_counts_parallel`).
+    #[arg(long, default_value_t = false)]
+    pub single_thread: bool,
 }
 
 /// Input format selector for `warptile ingest`.
@@ -442,7 +481,7 @@ impl From<VariantClassArg> for VariantClass {
     }
 }
 
-/// Functional consequence class CLI enum mapping to both `warptile-stripe` and `warptile-catalog`.
+/// Functional consequence class CLI enum mapping 1:1 to [`ConsequenceClass`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ConsequenceArg {
     /// Missense substitution.
@@ -466,9 +505,9 @@ pub enum ConsequenceArg {
 }
 
 impl ConsequenceArg {
-    /// Converts to [`ConsequenceClass`] for `warptile-stripe` [`warptile_stripe::AlleleAnnotationTable`].
+    /// Converts 1:1 to canonical [`ConsequenceClass`].
     #[must_use]
-    pub const fn to_stripe_class(self) -> ConsequenceClass {
+    pub const fn to_class(self) -> ConsequenceClass {
         match self {
             Self::Missense => ConsequenceClass::Missense,
             Self::LossOfFunction => ConsequenceClass::LossOfFunction,
@@ -481,20 +520,10 @@ impl ConsequenceArg {
             Self::RepeatExpansion => ConsequenceClass::RepeatExpansion,
         }
     }
+}
 
-    /// Converts to [`AlleleConsequence`] for `warptile-catalog` queries.
-    #[must_use]
-    pub const fn to_catalog_consequence(self) -> AlleleConsequence {
-        match self {
-            Self::Missense => AlleleConsequence::Missense,
-            Self::LossOfFunction => AlleleConsequence::StopGained,
-            Self::Synonymous => AlleleConsequence::Synonymous,
-            Self::Splice => AlleleConsequence::SpliceSite,
-            Self::Intronic => AlleleConsequence::Intronic,
-            Self::Intergenic => AlleleConsequence::Intergenic,
-            Self::Regulatory => AlleleConsequence::Regulatory,
-            Self::Structural => AlleleConsequence::Frameshift,
-            Self::RepeatExpansion => AlleleConsequence::InframeIndel,
-        }
+impl From<ConsequenceArg> for ConsequenceClass {
+    fn from(value: ConsequenceArg) -> Self {
+        value.to_class()
     }
 }

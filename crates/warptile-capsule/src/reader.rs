@@ -14,7 +14,7 @@ use crate::header_store::CallsetProvenanceDiff;
 use crate::quantize::QuantizedCall;
 use crate::section::{
     CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, contig_section_id, decode_metadata,
-    open_section,
+    open_directory, open_section,
 };
 
 /// Zero-copy reader over immutable `.warp` v1 capsule bytes.
@@ -72,24 +72,34 @@ impl<'a> WarpCapsuleReader<'a> {
                 remaining: bytes.len(),
             });
         }
-        let header = CapsuleHeader::decode(bytes)?;
+        let mut header = CapsuleHeader::decode(bytes)?;
         let (body, footer_bytes) = bytes.split_at(bytes.len() - WARP_FOOTER_LEN);
         let footer = WarpFooter::decode(footer_bytes)?;
         verify_crc32(body, footer.payload_crc32)?;
-        let dir_bytes = byte_range(body, footer.directory_offset.0, footer.directory_len.0)?;
+        let stored_dir = byte_range(body, footer.directory_offset.0, footer.directory_len.0)?;
         let dir_end = to_usize(footer.directory_offset.0, "directory offset")?
-            .saturating_add(dir_bytes.len());
+            .saturating_add(stored_dir.len());
         if dir_end != body.len() {
             return Err(CoreError::Codec(
                 "directory does not end at footer".to_owned(),
             ));
         }
-        let (meta_section, directory) = parse_directory(dir_bytes, header.contig_count)?;
         let ctx = SectionCtx {
             callset: header.callset_id,
             subject: header.subject,
             cryptor,
         };
+        let dir_plain = open_directory(ctx, header.is_encrypted(), stored_dir)?;
+        let expected_contigs = if header.is_encrypted() && header.contig_count == 0 {
+            None
+        } else {
+            Some(header.contig_count)
+        };
+        let (meta_section, directory) = parse_directory(&dir_plain, expected_contigs)?;
+        header.contig_count =
+            u32::try_from(directory.len()).map_err(|_| CoreError::IntegerOverflow {
+                context: "directory contig count (u32)",
+            })?;
         let stored = byte_range(body, meta_section.offset.0, meta_section.stored_len.0)?;
         let plain = open_section(
             ctx,
@@ -287,12 +297,14 @@ impl<'a> WarpCapsuleReader<'a> {
 
 fn parse_directory(
     dir: &[u8],
-    contig_count: u32,
+    expected_contig_count: Option<u32>,
 ) -> Result<(MetadataSection, Vec<ContigDirectoryEntry>), CoreError> {
     let mut cur = WireCursor::new(dir);
     let meta = MetadataSection::decode_from(&mut cur)?;
     let count = cur.read_u32()?;
-    if count != contig_count {
+    if let Some(contig_count) = expected_contig_count
+        && count != contig_count
+    {
         return Err(CoreError::Codec(format!(
             "directory lists {count} groups, header declares {contig_count}"
         )));

@@ -10,15 +10,19 @@
 //! $O(|E_{v1}| + |E_{v2}|)$.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use warptile_core::{
-    CapsuleDeltaEvent, ContigId, CoreError, GlobalSubjectId, LocusAnchor, ModalitySlot,
-    WINDOW_SIZE_BP, WindowId,
+    AllelePayload, AlleleUid, CapsuleDeltaEvent, CapsuleVariantRecord, ContigId, CoreError,
+    GlobalSubjectId, LocusAnchor, ModalitySlot, SpanningDeletionInterval, WINDOW_SIZE_BP, WindowId,
+    normalize_linear_allele,
 };
 
 use crate::format::{GRAPH_CONTIG, WarpCapsuleData};
 use crate::quantize::{record_alt_index, record_passes};
+
+/// Minimum deleted base-pair count emitting a downstream spanning deletion (`*`) interval.
+pub const MIN_SPANNING_DELETION_BP: usize = 2;
 
 /// Stateless streaming capsule differ.
 #[derive(Debug, Clone, Copy, Default)]
@@ -39,7 +43,8 @@ fn put_opt(key: &mut Vec<u8>, value: Option<u8>) {
     }
 }
 
-/// Returns the canonical unsigned key and the sign (`+1`/`-1`) of `event`.
+/// Returns the canonical unsigned key and the sign (`+1`, `-1`, or `0` for `dosage == 0`
+/// somatic/heteroplasmy observations) of `event`.
 ///
 /// Two events with equal keys differ at most in sign, so `(key, +1)` and `(key, -1)` cancel.
 #[must_use]
@@ -70,7 +75,11 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             key.push(crate::record_codec::partition_byte(*partition));
             put_opt(&mut key, somatic_vaf.map(|v| v.0));
             put_opt(&mut key, heteroplasmy.map(|h| h.0));
-            delta_ac.signum()
+            if *delta_ac != 0 {
+                delta_ac.signum()
+            } else {
+                delta_hom.signum()
+            }
         }
         CapsuleDeltaEvent::CallabilityBandDelta {
             window,
@@ -131,6 +140,128 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
     (key, sign)
 }
 
+/// Computes a parsimony-normalized [`SpanningDeletionInterval`] for a linear `(pos, REF, ALT)`
+/// deletion allele (`>= 2 bp` net deleted bases).
+///
+/// Trims shared suffix and prefix bases via [`normalize_linear_allele`] before computing the
+/// deleted span so redundant context padding never over-extends `[pos + 1, pos + ref_len)`, and
+/// detects right-anchored `POS=1` (`pos_0based == 0`) deletions (`REF = "ACG", ALT = "G"` ->
+/// `[0, 2)`).
+#[must_use]
+pub fn linear_spanning_deletion(
+    contig: ContigId,
+    pos_0based: u32,
+    ref_bases: &[u8],
+    alt_bases: &[u8],
+    is_hom: bool,
+    origin_allele: AlleleUid,
+) -> Option<SpanningDeletionInterval> {
+    if ref_bases.is_empty() || alt_bases == b"*" || alt_bases.first() == Some(&b'<') {
+        return None;
+    }
+    let (norm_pos, norm_ref, norm_alt) = normalize_linear_allele(pos_0based, ref_bases, alt_bases);
+    let del_bp = norm_ref.len().saturating_sub(norm_alt.len());
+    if del_bp < MIN_SPANNING_DELETION_BP {
+        return None;
+    }
+    let del_u32 = u32::try_from(del_bp).unwrap_or(u32::MAX);
+    let alt_u32 = u32::try_from(norm_alt.len()).unwrap_or(u32::MAX);
+    let ref_u32 = u32::try_from(norm_ref.len()).unwrap_or(u32::MAX);
+    let (start_0based, end_0based_excl) = if !norm_alt.is_empty()
+        && !norm_ref.starts_with(&norm_alt)
+        && norm_ref.ends_with(&norm_alt)
+    {
+        // Right-anchored deletion (e.g., VCF POS=1 `REF=ACG, ALT=G` -> deleted `[0, 2)`).
+        (norm_pos, norm_pos.saturating_add(del_u32))
+    } else {
+        // Standard left-anchored deletion (`norm_alt` len 1 -> `[norm_pos + 1, norm_pos + ref_len)`).
+        (
+            norm_pos.saturating_add(alt_u32),
+            norm_pos.saturating_add(ref_u32),
+        )
+    };
+    Some(SpanningDeletionInterval {
+        contig,
+        start_0based,
+        end_0based_excl,
+        is_hom,
+        origin_allele,
+    })
+}
+
+/// Derives the parsimony-normalized [`SpanningDeletionInterval`] for a linear deletion record
+/// when its primary ALT allele has `dosage > 0` and deletes `>= 2 bp`.
+#[must_use]
+pub fn record_spanning_deletion(record: &CapsuleVariantRecord) -> Option<SpanningDeletionInterval> {
+    let LocusAnchor::Linear {
+        contig, pos_0based, ..
+    } = record.anchor
+    else {
+        return None;
+    };
+    let AllelePayload::LinearAlt {
+        ref_bases,
+        alt_bases,
+    } = &record.payload
+    else {
+        return None;
+    };
+    let alt = record_alt_index(record);
+    if record.gt.alt_dosage_for(alt) == 0 {
+        return None;
+    }
+    linear_spanning_deletion(
+        contig,
+        pos_0based,
+        ref_bases,
+        alt_bases,
+        record.gt.is_hom_alt(alt),
+        record.allele_uid,
+    )
+}
+
+/// Normalizes a stored `SpanningDeletionInterval` if its `origin_allele` corresponds to an
+/// un-trimmed linear sequence deletion in `records_by_uid` (leaving symbolic `<DEL>` and explicit
+/// synthetic intervals untouched).
+fn normalize_stored_span(
+    span: SpanningDeletionInterval,
+    records_by_uid: &HashMap<AlleleUid, &CapsuleVariantRecord>,
+) -> SpanningDeletionInterval {
+    let Some(rec) = records_by_uid.get(&span.origin_allele).copied() else {
+        return span;
+    };
+    let (
+        LocusAnchor::Linear {
+            contig, pos_0based, ..
+        },
+        AllelePayload::LinearAlt {
+            ref_bases,
+            alt_bases,
+        },
+    ) = (&rec.anchor, &rec.payload)
+    else {
+        return span;
+    };
+    if *contig != span.contig || alt_bases.first() == Some(&b'<') || alt_bases == b"*" {
+        return span;
+    }
+    let raw_ref_u32 = u32::try_from(ref_bases.len()).unwrap_or(u32::MAX);
+    let was_naive_untrimmed = span.start_0based == pos_0based.saturating_add(1)
+        && span.end_0based_excl == pos_0based.saturating_add(raw_ref_u32);
+    if !was_naive_untrimmed {
+        return span;
+    }
+    linear_spanning_deletion(
+        span.contig,
+        *pos_0based,
+        ref_bases,
+        alt_bases,
+        span.is_hom,
+        span.origin_allele,
+    )
+    .unwrap_or(span)
+}
+
 /// Window of a record anchor (graph snarls map onto [`GRAPH_CONTIG`] node-id windows).
 fn anchor_window(anchor: &LocusAnchor) -> WindowId {
     match anchor {
@@ -183,31 +314,43 @@ fn signed(value: u8, sign: i8) -> Result<i8, CoreError> {
 }
 
 /// Expands slices of records/intervals into keyed, signed events sorted by canonical key.
+///
+/// Note on ploidy and zero-dosage calls:
+/// - `delta_hom` reflects [`warptile_core::GenotypeCall::is_hom_alt`] whenever `dosage > 0`
+///   (all called haplotype copies equal `alt`, covering both diploid `1/1` homozygotes and
+///   haploid `GT=1` hemizygotes consistently across `.pgen`, `SuperTile`, and catalog facts).
+/// - Records with `dosage == 0` are retained (with `delta_ac: 0`, `delta_hom: 0`) whenever
+///   `somatic_vaf.is_some() || heteroplasmy.is_some()` so Strelka2 `GT=./.` somatic calls and
+///   `GT=0/0` `chrM` low-VAF heteroplasmy calls are never dropped.
 fn expand_parts(
     subject: GlobalSubjectId,
     modality: ModalitySlot,
-    records: &[warptile_core::CapsuleVariantRecord],
+    records: &[CapsuleVariantRecord],
     ref_blocks: &[warptile_core::ReferenceBlockInterval],
-    spanning_deletions: &[warptile_core::SpanningDeletionInterval],
+    spanning_deletions: &[SpanningDeletionInterval],
     witnesses: &[warptile_core::SubthresholdWitness],
     sign: i8,
 ) -> Result<Vec<Keyed>, CoreError> {
     let mut events =
         Vec::with_capacity(records.len() + ref_blocks.len() + spanning_deletions.len());
+    let mut records_by_uid: HashMap<AlleleUid, &CapsuleVariantRecord> =
+        HashMap::with_capacity(records.len());
     for rec in records {
+        records_by_uid.entry(rec.allele_uid).or_insert(rec);
         let alt = record_alt_index(rec);
         let dosage = rec.gt.alt_dosage_for(alt);
-        if dosage == 0 {
+        let has_fractional_signal = rec.somatic_vaf.is_some() || rec.heteroplasmy.is_some();
+        if dosage == 0 && !has_fractional_signal {
             continue;
         }
-        let is_diploid_hom = rec.gt.alleles.len() >= 2 && rec.gt.is_hom_alt(alt);
+        let is_hom = dosage > 0 && rec.gt.is_hom_alt(alt);
         events.push(CapsuleDeltaEvent::AlleleCountDelta {
             window: anchor_window(&rec.anchor),
             allele_uid: rec.allele_uid,
             subject,
             modality,
             delta_ac: signed(dosage, sign)?,
-            delta_hom: sign * i8::from(is_diploid_hom),
+            delta_hom: sign * i8::from(is_hom),
             phased: rec.gt.phased,
             pass: record_passes(rec),
             gq: rec.gq,
@@ -231,7 +374,8 @@ fn expand_parts(
             });
         }
     }
-    for span in spanning_deletions {
+    for &raw_span in spanning_deletions {
+        let span = normalize_stored_span(raw_span, &records_by_uid);
         for (window, start, end) in
             clip_to_windows(span.contig, span.start_0based, span.end_0based_excl)?
         {

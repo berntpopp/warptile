@@ -1,18 +1,21 @@
-//! `noodles` `VCF`/`GVCF`/`BCF` ingest & export, `rGFA` snarl mapper, Apache Arrow projection,
-//! and direct PLINK 2 `.pgen` sparse `difflist` writer.
+//! `noodles` `VCF`/`GVCF`/`BCF` ingest & export, `rGFA` bidirected snarl mapper, Apache Arrow
+//! streaming projection, and spec-exact PLINK 2 `.pgen` writer & bounded reader.
 //!
-//! * [`contig`]: bidirectional [`ContigRegistry`] mapping contig names to [`warptile_core::ContigId`].
-//! * [`vcf_ingest`]: `noodles::vcf` (`VCFv4.2`–`v4.5` & `GVCF`) and `noodles::bcf` (`BCFv2.2`)
-//!   readers producing immutable `.warp` capsules, [`warptile_core::CapsuleDeltaEvent`]s, and
-//!   [`warptile_catalog::CallsetSubmission`]s.
+//! * [`contig`]: bidirectional [`ContigRegistry`] mapping contig names (with `1 <-> chr1`,
+//!   `MT <-> chrM`, `X <-> chrX`, `Y <-> chrY` aliasing) to [`warptile_core::ContigId`].
+//! * [`vcf_ingest`]: bounded `noodles::vcf` (`VCFv4.2`–`v4.5` & `GVCF`) and `noodles::bcf`
+//!   (`BCFv2.2`) readers producing immutable `.warp` capsules, [`warptile_core::CapsuleDeltaEvent`]s,
+//!   and [`warptile_catalog::CallsetSubmission`]s.
 //! * [`vcf_export`]: lossless single-callset `VCFv4.2`–`v4.5` & `BCFv2.2` reconstruction plus
 //!   cohort summary `VCFv4.5`/`BCFv2.2` export (`AC`, `AN`, `AN_NON_STAR`, `STAR_AC`, `HOM_ALT`).
-//! * [`rgfa`]: `rGFA` (`S`/`L`/`P`/`W`) snarl/walk parser and `GAF` walk + novel *de novo*
-//!   assembly ingestion with GA4GH VRS `sha512t24u` digests and zero node-splitting.
-//! * [`arrow_export`]: Apache Arrow v60 `RecordBatch` projection with `FieldId` selection,
-//!   [`warptile_stripe::AlleleAnnotationTable`] consequence predicate pushdown, and `JSON` export.
-//! * [`pgen`]: direct PLINK 2 mode `0x10` sparse `difflist` `.pgen`/`.pvar`/`.psam` writer and
-//!   verification reader without dense `N × M` materialization.
+//! * [`rgfa`]: `rGFA` (`S`/`L`/`P`/`W`) bidirected per-contig snarl/walk parser and `-`-strand
+//!   aware `GAF` walk + novel *de novo* assembly ingestion with GA4GH VRS `sha512t24u` digests and
+//!   zero node-splitting.
+//! * [`arrow_export`]: Apache Arrow v60 `RecordBatch` and `8,192`-row streaming projection with
+//!   `FieldId` selection, [`warptile_stripe::AlleleAnnotationTable`] consequence predicate
+//!   pushdown, haploid/`*` `GT` formatting, and `JSON` export.
+//! * [`pgen`]: spec-exact PLINK 2 mode `0x10` (`vrtype` `{0, 4, 6, 7}`) `.pgen`/`.pvar`/`.psam`
+//!   writer and OOM-hardened verification reader.
 #![forbid(unsafe_code)]
 
 pub mod arrow_export;
@@ -24,21 +27,26 @@ pub mod vcf_ingest;
 pub mod vcf_tags;
 
 pub use arrow_export::{
-    ArrowColumn, ArrowProjectionConfig, FIELD_AC, FIELD_AN_NON_STAR, FIELD_CONSEQUENCE,
-    FIELD_HOM_ALT, FIELD_STAR_AC, consequence_class_name, decode_uid_hex, encode_uid_hex,
-    project_capsule_to_record_batch, project_carriers_to_record_batch,
+    ArrowColumn, ArrowProjectionConfig, ArrowRecordBatchReader, CapsuleArrowBatchIter,
+    CarrierArrowBatchIter, DEFAULT_ARROW_BATCH_ROWS, FIELD_AC, FIELD_AN_NON_STAR,
+    FIELD_CONSEQUENCE, FIELD_HOM_ALT, FIELD_STAR_AC, LocusArrowBatchIter, consequence_class_name,
+    decode_uid_hex, encode_uid_hex, export_arrow_batch, export_arrow_batches,
+    export_carrier_arrow_batches, export_locus_arrow_batches, format_capsule_record_gt,
+    format_carrier_gt, project_capsule_to_record_batch, project_carriers_to_record_batch,
     project_locus_results_to_record_batch, record_batch_to_json, record_batch_to_json_string,
 };
 pub use contig::{ContigRegistry, canonical_human_contig_id, classify_contig_ploidy};
 pub use pgen::{
-    PGEN_DIFFLIST_GROUP_SIZE, PGEN_MAGIC, PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK,
-    PgenGenotype, PgenHeader, PgenSample, PgenSiteMeta, PgenVariantRecord,
-    decode_pgen_variant_dosages, decode_pgen_variant_sparse, parse_pgen_header, write_pgen,
-    write_plink2_fileset, write_psam, write_pvar,
+    PGEN_DIFFLIST_GROUP_SIZE, PGEN_MAGIC, PGEN_MAX_SAMPLE_CT, PGEN_MAX_VARIANT_CT,
+    PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK, PgenGenotype, PgenHeader, PgenSample,
+    PgenSiteMeta, PgenVariantRecord, decode_pgen_variant_dosages, decode_pgen_variant_sparse,
+    parse_pgen_header, sanitize_plink_token, write_pgen, write_plink2_fileset, write_psam,
+    write_pvar,
 };
 pub use rgfa::{
-    GafWalkRecord, NOVEL_PREVIEW_MAX_BP, RgfaGraph, RgfaLink, RgfaSegment, RgfaWalk, SnarlSite,
-    ingest_gaf_walks, novel_assembly_record, parse_gaf_line, parse_gaf_path,
+    GafWalkRecord, MAX_RGFA_LINE_BYTES, NOVEL_PREVIEW_MAX_BP, RgfaGraph, RgfaLink, RgfaSegment,
+    RgfaWalk, SnarlSite, ingest_gaf_reader, ingest_gaf_walks, novel_assembly_record,
+    parse_gaf_line, parse_gaf_path,
 };
 pub use vcf_export::{
     AdPlMode, CohortVariantSite, VcfExportOptions, export_capsule_bcf, export_capsule_vcf,
@@ -46,7 +54,9 @@ pub use vcf_export::{
     export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
 };
 pub use vcf_ingest::{
-    IngestedCallset, VcfIngestOptions, capsule_to_delete_deltas, capsule_to_insert_deltas,
-    capsule_to_replace_deltas, ingest_bcf_reader, ingest_into_engine, ingest_vcf_or_bcf_path,
-    ingest_vcf_reader, ingest_vcf_str, to_callset_submission,
+    IngestedCallset, MAX_VCF_HEADER_BYTES, VcfIngestOptions, capsule_to_delete_deltas,
+    capsule_to_insert_deltas, capsule_to_replace_deltas, collapse_hom_ref_blocks,
+    ingest_bcf_reader, ingest_bcf_reader_collapsing, ingest_into_engine, ingest_vcf_or_bcf_path,
+    ingest_vcf_or_bcf_path_collapsing, ingest_vcf_reader, ingest_vcf_reader_collapsing,
+    ingest_vcf_str, ingest_vcf_str_collapsing, to_callset_submission,
 };

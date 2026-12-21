@@ -16,6 +16,10 @@ pub enum CigarOp {
     Ins(u32),
     /// `D`: deletion from the reference (consumes target only).
     Del(u32),
+    /// `S`: soft clip (consumes query only; unaligned bases retained in the query slice).
+    SoftClip(u32),
+    /// `H`: hard clip (consumes neither query nor target; clipped before stored sequence).
+    HardClip(u32),
 }
 
 impl CigarOp {
@@ -27,7 +31,9 @@ impl CigarOp {
             | Self::SeqMatch(n)
             | Self::Mismatch(n)
             | Self::Ins(n)
-            | Self::Del(n) => n,
+            | Self::Del(n)
+            | Self::SoftClip(n)
+            | Self::HardClip(n) => n,
         }
     }
 
@@ -37,21 +43,25 @@ impl CigarOp {
         self.len() == 0
     }
 
-    /// Number of query bases consumed.
+    /// Number of query bases consumed (`S` advances query; `H` and `D` consume 0).
     #[must_use]
     pub const fn query_len(self) -> u32 {
         match self {
-            Self::Match(n) | Self::SeqMatch(n) | Self::Mismatch(n) | Self::Ins(n) => n,
-            Self::Del(_) => 0,
+            Self::Match(n)
+            | Self::SeqMatch(n)
+            | Self::Mismatch(n)
+            | Self::Ins(n)
+            | Self::SoftClip(n) => n,
+            Self::Del(_) | Self::HardClip(_) => 0,
         }
     }
 
-    /// Number of target (reference) bases consumed.
+    /// Number of target (reference) bases consumed (`I`, `S`, and `H` consume 0).
     #[must_use]
     pub const fn target_len(self) -> u32 {
         match self {
             Self::Match(n) | Self::SeqMatch(n) | Self::Mismatch(n) | Self::Del(n) => n,
-            Self::Ins(_) => 0,
+            Self::Ins(_) | Self::SoftClip(_) | Self::HardClip(_) => 0,
         }
     }
 }
@@ -86,6 +96,8 @@ pub fn parse_cg_cigar(text: &str) -> Result<Vec<CigarOp>, CoreError> {
             'X' => CigarOp::Mismatch(len),
             'I' => CigarOp::Ins(len),
             'D' => CigarOp::Del(len),
+            'S' => CigarOp::SoftClip(len),
+            'H' => CigarOp::HardClip(len),
             other => return Err(CoreError::Codec(format!("unsupported CIGAR op {other:?}"))),
         });
         len = 0;
@@ -259,18 +271,26 @@ mod tests {
 
     #[test]
     fn parses_extended_cigar() {
-        let ops = parse_cg_cigar("cg:Z:10=1X2I3D4M").unwrap_or_default();
+        let ops = parse_cg_cigar("cg:Z:5H3S10=1X2I3D4M2S6H").unwrap_or_default();
         assert_eq!(
             ops,
             vec![
+                CigarOp::HardClip(5),
+                CigarOp::SoftClip(3),
                 CigarOp::SeqMatch(10),
                 CigarOp::Mismatch(1),
                 CigarOp::Ins(2),
                 CigarOp::Del(3),
-                CigarOp::Match(4)
+                CigarOp::Match(4),
+                CigarOp::SoftClip(2),
+                CigarOp::HardClip(6),
             ]
         );
-        assert!(parse_cg_cigar("5S").is_err());
+        assert_eq!(CigarOp::SoftClip(3).query_len(), 3);
+        assert_eq!(CigarOp::SoftClip(3).target_len(), 0);
+        assert_eq!(CigarOp::HardClip(5).query_len(), 0);
+        assert_eq!(CigarOp::HardClip(5).target_len(), 0);
+        assert!(parse_cg_cigar("5Z").is_err());
         assert!(parse_cg_cigar("5").is_err());
     }
 }

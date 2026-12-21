@@ -1,4 +1,4 @@
-//! Quantized Biobank packing: `4b-GQ + 8b-DP + 16b-VAF + 16b-LPL` plus `GT`/phase/`PASS`.
+//! Quantized Biobank packing: `4b-GQ + 8b-DP + 16b-VAF + 16b-LPL` plus `GT`/phase/`PASS`/`OTHER_ALT`.
 //!
 //! Wire layout of [`PackedQuality`] (7 bytes):
 //!
@@ -8,7 +8,7 @@
 //! | `1` | saturating `DP` (`0..=255`) |
 //! | `2..4` | `VAF` scaled to `0..=65535` (LE) |
 //! | `4..6` | hom-ref `LPL` (`LPL[0]`, LE) |
-//! | `6` | bits `0..4`: genotype code, bit `4`: phased, bit `5`: `PASS` |
+//! | `6` | bits `0..4`: genotype code, bit `4`: phased, bit `5`: `PASS`, bit `6`: `OTHER_ALT` |
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
@@ -18,8 +18,16 @@ use warptile_core::{
 
 /// Bytes of packed quality/likelihood fields (`GQ`, `DP`, `VAF`, `LPL`).
 pub const QUALITY_BYTES: usize = 6;
-/// Total packed bytes including the genotype/phase/`PASS` byte.
+/// Total packed bytes including the genotype/phase/`PASS`/`OTHER_ALT` byte.
 pub const PACKED_QUALITY_BYTES: usize = 7;
+
+/// Bit `4` of the quantized genotype byte: genotype is phased (`|`).
+pub const GT_FLAG_PHASED: u8 = 0x10;
+/// Bit `5` of the quantized genotype byte: record passed `FILTER`.
+pub const GT_FLAG_PASS: u8 = 0x20;
+/// Bit `6` of the quantized genotype byte: another non-reference ALT allele is present on the
+/// companion haplotype (e.g., heterozygous multi-allelic `1/2` or `2|1`).
+pub const GT_FLAG_OTHER_ALT: u8 = 0x40;
 
 /// Lower bounds of the 16 `GQ` bins (aligned with the `20`/`30` callability thresholds).
 pub const GQ_BIN_FLOORS: [u8; 16] = [0, 1, 3, 5, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80, 99];
@@ -31,7 +39,7 @@ const GT_CODE_POLYPLOID: u8 = 13;
 /// Filter label used when reconstructing non-passing quantized calls.
 pub const QUANTIZED_FAIL_FILTER: &str = "FAIL";
 
-/// Packed per-call quality, likelihood, genotype, phase, and filter state.
+/// Packed per-call quality, likelihood, genotype, phase, filter, and multi-allelic state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PackedQuality {
     /// `GQ` bin index into [`GQ_BIN_FLOORS`] (`0..=15`).
@@ -42,24 +50,31 @@ pub struct PackedQuality {
     pub vaf: u16,
     /// Hom-ref local genotype likelihood (`LPL[0]`).
     pub lpl: u16,
-    /// Genotype code (`0..=8` diploid `x*3+y` over `{REF, ALT, missing}`, `9..=11` haploid,
+    /// Genotype code (`0..=8` diploid `x*3+y` over `{non-target, ALT, missing}`, `9..=11` haploid,
     /// `12` empty, `13` polyploid).
     pub gt_code: u8,
     /// Whether the genotype is phased.
     pub phased: bool,
     /// Whether the call passed `FILTER`.
     pub pass: bool,
+    /// Whether a distinct secondary non-reference ALT allele (`!= alt` and `!= 0`) was called
+    /// (preserving multi-allelic `1/2` calls instead of degrading to `1/0`).
+    pub other_alt: bool,
 }
 
-/// Returns the 1-based ALT index a single-allele record's `GT` refers to.
+/// Returns the 1-based ALT index a capsule record's `GT` refers to (`max(source_alt_index, 1)`).
 #[must_use]
 pub fn record_alt_index(record: &CapsuleVariantRecord) -> u16 {
-    let src = record.source_alt_index;
-    if src >= 1 && record.gt.alleles.contains(&Some(src)) {
-        src
-    } else {
-        1
-    }
+    record.source_alt_index.max(1)
+}
+
+/// Returns `true` if `gt` calls at least one non-reference ALT allele distinct from `alt`.
+#[must_use]
+pub fn has_secondary_alt(gt: &GenotypeCall, alt: u16) -> bool {
+    gt.alleles
+        .iter()
+        .flatten()
+        .any(|&allele| allele >= 1 && allele != alt)
 }
 
 /// Returns `true` if the record's `FILTER` is empty or exactly `PASS`.
@@ -120,12 +135,36 @@ pub fn encode_gt_code(gt: &GenotypeCall, alt: u16) -> u8 {
     }
 }
 
-/// Decodes a 4-bit genotype code into single-allele-view alleles (`ALT == 1`).
+/// Decodes a 4-bit genotype code into single-allele-view alleles (`ALT == 1`, `REF == 0`).
 #[must_use]
 pub fn decode_gt_code(code: u8) -> Vec<Option<u16>> {
+    decode_gt_code_with_other_alt(code, false)
+}
+
+/// Decodes a 4-bit genotype code with the `OTHER_ALT` flag (`ALT == 1`, secondary `ALT == 2`).
+#[must_use]
+pub fn decode_gt_code_with_other_alt(code: u8, other_alt: bool) -> Vec<Option<u16>> {
+    if !other_alt {
+        return match code {
+            0..=8 => vec![class_allele(code / 3), class_allele(code % 3)],
+            9..=11 => vec![class_allele(code - 9)],
+            GT_CODE_EMPTY => Vec::new(),
+            _ => vec![None, None],
+        };
+    }
     match code {
-        0..=8 => vec![class_allele(code / 3), class_allele(code % 3)],
-        9..=11 => vec![class_allele(code - 9)],
+        // Primary ALT + secondary ALT (`0|1` -> `2|1`, `1|0` -> `1|2`).
+        1 => vec![Some(2), Some(1)],
+        3 => vec![Some(1), Some(2)],
+        // Missing + secondary ALT (`0/.` -> `2/.`, `./0` -> `./2`).
+        2 => vec![Some(2), None],
+        6 => vec![None, Some(2)],
+        // Uncalled primary ALT with a secondary ALT present (`0/2`).
+        0 => vec![Some(0), Some(2)],
+        // Haploid secondary ALT (`2`).
+        9 => vec![Some(2)],
+        4..=5 | 7..=8 => vec![class_allele(code / 3), class_allele(code % 3)],
+        10..=11 => vec![class_allele(code - 9)],
         GT_CODE_EMPTY => Vec::new(),
         _ => vec![None, None],
     }
@@ -151,6 +190,7 @@ impl PackedQuality {
     /// Quantizes the quality fields of a lossless record.
     #[must_use]
     pub fn from_record(record: &CapsuleVariantRecord) -> Self {
+        let alt = record_alt_index(record);
         let lpl = record
             .local_alleles
             .as_ref()
@@ -161,9 +201,10 @@ impl PackedQuality {
             dp: u8::try_from(record.dp).unwrap_or(u8::MAX),
             vaf: record_vaf(record),
             lpl,
-            gt_code: encode_gt_code(&record.gt, record_alt_index(record)),
+            gt_code: encode_gt_code(&record.gt, alt),
             phased: record.gt.phased || record.phase.phased,
             pass: record_passes(record),
+            other_alt: has_secondary_alt(&record.gt, alt),
         }
     }
 
@@ -172,8 +213,16 @@ impl PackedQuality {
     pub fn to_bytes(self) -> [u8; PACKED_QUALITY_BYTES] {
         let [v0, v1] = self.vaf.to_le_bytes();
         let [l0, l1] = self.lpl.to_le_bytes();
-        let gt_byte =
-            (self.gt_code & 0x0F) | (u8::from(self.phased) << 4) | (u8::from(self.pass) << 5);
+        let mut gt_byte = self.gt_code & 0x0F;
+        if self.phased {
+            gt_byte |= GT_FLAG_PHASED;
+        }
+        if self.pass {
+            gt_byte |= GT_FLAG_PASS;
+        }
+        if self.other_alt {
+            gt_byte |= GT_FLAG_OTHER_ALT;
+        }
         [(self.gq_bin & 0x0F) << 4, self.dp, v0, v1, l0, l1, gt_byte]
     }
 
@@ -183,7 +232,7 @@ impl PackedQuality {
     /// Returns [`CoreError::Codec`] if reserved bits are set or the genotype code is invalid.
     pub fn from_bytes(bytes: [u8; PACKED_QUALITY_BYTES]) -> Result<Self, CoreError> {
         let [q0, dp, v0, v1, l0, l1, gt_byte] = bytes;
-        if q0 & 0x0F != 0 || gt_byte & 0xC0 != 0 {
+        if q0 & 0x0F != 0 || gt_byte & 0x80 != 0 {
             return Err(CoreError::Codec("reserved quantized bits set".to_owned()));
         }
         let gt_code = gt_byte & 0x0F;
@@ -198,9 +247,16 @@ impl PackedQuality {
             vaf: u16::from_le_bytes([v0, v1]),
             lpl: u16::from_le_bytes([l0, l1]),
             gt_code,
-            phased: gt_byte & 0x10 != 0,
-            pass: gt_byte & 0x20 != 0,
+            phased: gt_byte & GT_FLAG_PHASED != 0,
+            pass: gt_byte & GT_FLAG_PASS != 0,
+            other_alt: gt_byte & GT_FLAG_OTHER_ALT != 0,
         })
+    }
+
+    /// Returns `true` if a distinct secondary non-reference ALT allele is present (`OTHER_ALT`).
+    #[must_use]
+    pub const fn has_other_alt(self) -> bool {
+        self.other_alt
     }
 
     /// Returns the representative `GQ`.
@@ -215,11 +271,12 @@ impl PackedQuality {
         f64::from(self.vaf) / 65_535.0
     }
 
-    /// Returns the decoded single-allele-view genotype.
+    /// Returns the decoded genotype (`ALT == 1`, and `Some(2)` on the companion haplotype when
+    /// `other_alt` is set).
     #[must_use]
     pub fn genotype(self) -> GenotypeCall {
         GenotypeCall {
-            alleles: decode_gt_code(self.gt_code),
+            alleles: decode_gt_code_with_other_alt(self.gt_code, self.other_alt),
             phased: self.phased,
         }
     }
@@ -251,6 +308,12 @@ impl QuantizedCall {
             flags: record.flags,
             quality: PackedQuality::from_record(record),
         }
+    }
+
+    /// Returns `true` if the `OTHER_ALT` bit is set (heterozygous multi-allelic call such as `1/2`).
+    #[must_use]
+    pub const fn has_other_alt(&self) -> bool {
+        self.quality.other_alt
     }
 
     /// Expands into a [`CapsuleVariantRecord`] with representative (lossy) values.
@@ -294,7 +357,10 @@ impl QuantizedCall {
 
 #[cfg(test)]
 mod tests {
-    use super::{bin_to_gq, decode_gt_code, encode_gt_code, gq_to_bin};
+    use super::{
+        GT_FLAG_OTHER_ALT, PackedQuality, bin_to_gq, decode_gt_code, decode_gt_code_with_other_alt,
+        encode_gt_code, gq_to_bin, has_secondary_alt,
+    };
     use warptile_core::GenotypeCall;
 
     #[test]
@@ -306,10 +372,35 @@ mod tests {
     }
 
     #[test]
-    fn genotype_codes_round_trip_order() {
+    fn genotype_codes_and_other_alt_round_trip() {
         let gt = GenotypeCall::diploid(Some(1), Some(0), true);
         assert_eq!(decode_gt_code(encode_gt_code(&gt, 1)), gt.alleles);
+        assert!(!has_secondary_alt(&gt, 1));
+
         let hap = GenotypeCall::haploid(Some(1));
         assert_eq!(decode_gt_code(encode_gt_code(&hap, 1)), hap.alleles);
+
+        // Heterozygous multi-allelic `1/2` preserves secondary ALT (`Some(2)`) via OTHER_ALT.
+        let biallelic_het = GenotypeCall::diploid(Some(1), Some(2), true);
+        assert!(has_secondary_alt(&biallelic_het, 1));
+        let code = encode_gt_code(&biallelic_het, 1);
+        assert_eq!(
+            decode_gt_code_with_other_alt(code, true),
+            vec![Some(1), Some(2)]
+        );
+        let pq = PackedQuality {
+            gq_bin: 10,
+            dp: 30,
+            vaf: 32_768,
+            lpl: 99,
+            gt_code: code,
+            phased: true,
+            pass: true,
+            other_alt: true,
+        };
+        let wire = pq.to_bytes();
+        assert_ne!(wire[6] & GT_FLAG_OTHER_ALT, 0);
+        assert_eq!(PackedQuality::from_bytes(wire).ok(), Some(pq));
+        assert_eq!(pq.genotype(), biallelic_het);
     }
 }

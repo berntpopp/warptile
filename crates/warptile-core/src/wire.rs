@@ -18,6 +18,10 @@ pub const MAGIC_PUFFIN_V1: [u8; 4] = *b"PFA1";
 pub const MAGIC_COLUMN_V1: [u8; 8] = *b"WCOL\x01\x00\x00\x00";
 /// Magic header for co-partitioned `.wtl.ann` annotation tables.
 pub const MAGIC_ANNOTATION_V1: [u8; 8] = *b"WANN\x01\x00\x00\x00";
+/// Magic header for Warptile AEAD-authenticated symmetric envelope containers (`WARPENC1`).
+pub const MAGIC_WARPENC_V1: [u8; 8] = *b"WARPENC1";
+/// Magic header for durable sharded WAL segment files.
+pub const MAGIC_WAL_V1: [u8; 8] = *b"WWAL\x01\x00\x00\x00";
 
 /// Little-endian append-only binary writer that never panics or uses unchecked indexing.
 #[derive(Debug, Default, Clone)]
@@ -104,8 +108,19 @@ impl WireWriter {
         self.buf.extend_from_slice(&value.to_le_bytes());
     }
 
-    /// Appends an unsigned LEB128 varint.
+    /// Appends an unsigned LEB128 varint with a 1-2 byte fast path.
+    #[inline]
     pub fn write_varint_u64(&mut self, mut value: u64) {
+        if value < 0x80 {
+            self.buf.push(u8::try_from(value).unwrap_or(0));
+            return;
+        }
+        if value < 0x4000 {
+            let b0 = u8::try_from((value & 0x7f) | 0x80).unwrap_or(0);
+            let b1 = u8::try_from(value >> 7).unwrap_or(0);
+            self.buf.extend_from_slice(&[b0, b1]);
+            return;
+        }
         loop {
             let low = u8::try_from(value & 0x7f).unwrap_or(0);
             value >>= 7;
@@ -290,13 +305,22 @@ impl<'a> WireCursor<'a> {
         Ok(f64::from_le_bytes(self.read_array::<8>()?))
     }
 
-    /// Reads an unsigned LEB128 varint up to 64 bits.
+    /// Reads an unsigned LEB128 varint up to 64 bits with a 1-2 byte fast path.
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] or [`CoreError::InvalidVarint`].
+    #[inline]
     pub fn read_varint_u64(&mut self) -> Result<u64, CoreError> {
-        let mut result: u64 = 0;
-        let mut shift: u32 = 0;
+        let b0 = self.read_u8()?;
+        if (b0 & 0x80) == 0 {
+            return Ok(u64::from(b0));
+        }
+        let b1 = self.read_u8()?;
+        if (b1 & 0x80) == 0 {
+            return Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7));
+        }
+        let mut result: u64 = u64::from(b0 & 0x7f) | (u64::from(b1 & 0x7f) << 7);
+        let mut shift: u32 = 14;
         loop {
             let byte = self.read_u8()?;
             let payload = u64::from(byte & 0x7f);

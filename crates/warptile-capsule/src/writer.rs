@@ -17,7 +17,7 @@ use crate::format::{
 use crate::group::{GroupInput, encode_group};
 use crate::section::{
     CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, contig_section_id, encode_metadata,
-    seal_section,
+    seal_directory, seal_section,
 };
 use crate::wire_ext::len_u64;
 
@@ -66,7 +66,8 @@ const fn mode_flags(data: &WarpCapsuleData, encrypted: bool) -> u8 {
 }
 
 impl WarpCapsuleWriter {
-    /// Serializes `data` into `.warp` v1 bytes, encrypting every section when `cryptor` is set.
+    /// Serializes `data` into `.warp` v1 bytes, encrypting every section and the contig directory
+    /// when `cryptor` is set.
     ///
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] if counts/offsets exceed wire widths,
@@ -77,6 +78,8 @@ impl WarpCapsuleWriter {
         cryptor: Option<&dyn EnvelopeCryptor>,
     ) -> Result<Vec<u8>, CoreError> {
         let groups = group_by_contig(data);
+        let encrypted = cryptor.is_some();
+        let group_count = wire_u32(groups.len(), "contig group count")?;
         let ctx = SectionCtx {
             callset: data.callset_id,
             subject: data.subject,
@@ -87,8 +90,10 @@ impl WarpCapsuleWriter {
             subject: data.subject,
             catalog_epoch: data.catalog_epoch,
             modality: data.modality,
-            mode_flags: mode_flags(data, cryptor.is_some()),
-            contig_count: wire_u32(groups.len(), "contig group count")?,
+            mode_flags: mode_flags(data, encrypted),
+            // Omit contig_count from the cleartext header when encrypted so XX (23) vs XY (24)
+            // chrY presence is concealed inside the AEAD-authenticated directory envelope.
+            contig_count: if encrypted { 0 } else { group_count },
             header_template_sha256: data.header_template_sha256,
         };
         let mut out = WireWriter::new();
@@ -131,15 +136,16 @@ impl WarpCapsuleWriter {
         let directory_offset = ByteOffset(len_u64(out.len())?);
         let mut dir = WireWriter::new();
         meta_section.encode_into(&mut dir);
-        dir.write_u32(header.contig_count);
+        dir.write_u32(group_count);
         for entry in &entries {
             entry.encode_into(&mut dir);
         }
-        out.write_raw(dir.as_slice());
+        let stored_dir = seal_directory(ctx, dir.as_slice())?;
+        out.write_raw(&stored_dir);
 
         let footer = WarpFooter {
             directory_offset,
-            directory_len: ByteLen(wire_u32(dir.len(), "directory length")?),
+            directory_len: ByteLen(wire_u32(stored_dir.len(), "directory length")?),
             record_count: wire_u32(data.records.len(), "record count")?,
             ref_block_count: wire_u32(data.ref_blocks.len(), "ref block count")?,
             payload_crc32: out.crc32(),

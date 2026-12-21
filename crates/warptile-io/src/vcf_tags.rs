@@ -1,25 +1,42 @@
 //! `noodles` `VCF`/`BCF` field parsing and formatting helpers for `GT`, `PS`/`PSL`/`PSO`,
-//! `LAA`/`LAD`/`LPL`, `M5mC`/`M5hmC`, heteroplasmy, and `ext_tags`.
+//! `LAA`/`LAD`/`LPL`, `M5mC`/`M5hmC`, heteroplasmy, `SVCLAIM`, and `ext_tags`.
+
+mod values;
 
 use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
-use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
-use noodles::vcf::variant::record_buf::info::field::value::Array as InfoArray;
 use noodles::vcf::variant::record_buf::samples::Sample;
 use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
-use noodles::vcf::variant::record_buf::samples::sample::value::Array as SampleArray;
 use noodles::vcf::variant::record_buf::samples::sample::value::Genotype as NoodlesGenotype;
 use noodles::vcf::variant::record_buf::samples::sample::value::genotype::Allele as NoodlesAllele;
 use warptile_core::{CoreError, ExtTagValue, GenotypeCall, LocalAlleleProjection, PhaseInfo};
+
+pub use self::values::{
+    ext_to_info_val, ext_to_sample_val, f64_to_f32, fraction_to_u8, info_val_f64, info_val_i32,
+    info_val_mod_u8, info_val_str, info_val_to_ext, info_val_u32, parse_svclaim_str,
+    sample_val_f64, sample_val_mod_u8, sample_val_to_ext, sample_val_u16_vec, sample_val_u32,
+    sample_val_u32_vec,
+};
 
 /// Prefix used in `ext_tags` to preserve `INFO` tags distinctly from `FORMAT` tags.
 pub const INFO_EXT_PREFIX: &str = "INFO:";
 /// Prefix used in `ext_tags` to preserve `FORMAT` tags distinctly from `INFO` tags.
 pub const FORMAT_EXT_PREFIX: &str = "FORMAT:";
+/// Prefix reserved in `ext_tags` for internal lossless round-trip metadata (never emitted as VCF
+/// `INFO` or `FORMAT` keys).
+pub const INTERNAL_EXT_PREFIX: &str = "WARP:";
+/// Internal tag grouping records that originated from the same multi-allelic or co-located VCF line.
+pub const TAG_LINE_ID: &str = "WARP:LINE_ID";
+/// Internal tag recording a trailing GVCF `<NON_REF>` or `<*>` symbolic allele co-listed with real ALTs.
+pub const TAG_GVCF_ALT: &str = "WARP:GVCF_ALT";
+/// Internal tag recording the original symbolic SV `ALT` token (e.g., `"<DEL>"`, `"<DUP>"`).
+pub const TAG_SYM_ALT: &str = "WARP:SYM_ALT";
+/// Internal tag recording the original `REF` sequence on non-`LinearAlt` records.
+pub const TAG_ORIG_REF: &str = "WARP:REF";
 
-/// Standard `INFO` keys handled directly by Warptile core record fields.
-pub const STANDARD_INFO_KEYS: &[&str] = &[
-    "END", "DP", "SOMATIC", "M5mC", "M5MC", "M5hmC", "M5HMC", "SVLEN", "AF",
-];
+/// Standard `INFO` keys handled directly by Warptile core record fields (note: `END`, `DP`,
+/// `SVLEN`, `AF`, `SVTYPE`, and `SVCLAIM` are ALSO retained in `INFO:` `ext_tags` for lossless
+/// export).
+pub const STANDARD_INFO_KEYS: &[&str] = &["SOMATIC", "M5mC", "M5MC", "M5hmC", "M5HMC"];
 
 /// Standard `FORMAT` keys handled directly by Warptile core record fields.
 pub const STANDARD_FORMAT_KEYS: &[&str] = &[
@@ -52,7 +69,7 @@ pub struct ParsedSampleFields {
     pub lad: Vec<u32>,
     /// Pre-projected `VCFv4.5` `LPL`.
     pub lpl: Vec<u16>,
-    /// Whether the record explicitly carried `LAA`/`LAD`/`LPL`.
+    /// Whether the record explicitly carried `LAA`/`LAD`/`LPL` (including `LAA=.` on `0/0`).
     pub has_local_fields: bool,
     /// Optional `M5mC` methylation byte.
     pub m5mc: Option<u8>,
@@ -104,10 +121,14 @@ impl ParsedSampleFields {
     pub fn parse(sample: &Sample<'_>) -> Result<Self, CoreError> {
         let mut out = Self::default();
         for (key, opt_val) in sample.keys().as_ref().iter().zip(sample.values().iter()) {
+            let k = key.as_str();
             let Some(val) = opt_val.as_ref() else {
+                if matches!(k, "LAA" | "LAD" | "LPL") {
+                    out.has_local_fields = true;
+                }
                 continue;
             };
-            out.apply_field(key.as_str(), val)?;
+            out.apply_field(k, val)?;
         }
         if out.gt.alleles.is_empty() {
             out.gt = GenotypeCall::diploid(None, None, false);
@@ -117,13 +138,32 @@ impl ParsedSampleFields {
         Ok(out)
     }
 
-    /// Resolves the `VCFv4.5` [`LocalAlleleProjection`] and per-allele `AD` for `alt_index_1based`.
+    /// Resolves the `VCFv4.5` [`LocalAlleleProjection`] and per-allele `AD` for `alt_index_1based`
+    /// assuming diploid `PL` unless `total_alts` is supplied via
+    /// [`Self::resolve_local_projection_with_alts`].
     ///
     /// # Errors
     /// Propagates [`LocalAlleleProjection::derive_from_global`] validation errors.
     pub fn resolve_local_projection(
         &self,
         alt_index_1based: u16,
+    ) -> Result<(Option<LocalAlleleProjection>, Option<u32>), CoreError> {
+        let inferred_alts = u16::try_from(self.ad.len().saturating_sub(1))
+            .unwrap_or(alt_index_1based)
+            .max(alt_index_1based);
+        self.resolve_local_projection_with_alts(alt_index_1based, inferred_alts)
+    }
+
+    /// Resolves the `VCFv4.5` [`LocalAlleleProjection`] and per-allele `AD` for `alt_index_1based`
+    /// across `total_alts` total alternate alleles, automatically selecting haploid (`P = 1`)
+    /// `PL` projection when `gt.alleles.len() == 1` and `pl.len() == total_alts + 1`.
+    ///
+    /// # Errors
+    /// Propagates [`LocalAlleleProjection::derive_from_global_with_ploidy`] validation errors.
+    pub fn resolve_local_projection_with_alts(
+        &self,
+        alt_index_1based: u16,
+        total_alts: u16,
     ) -> Result<(Option<LocalAlleleProjection>, Option<u32>), CoreError> {
         if self.has_local_fields {
             let proj = LocalAlleleProjection {
@@ -140,11 +180,101 @@ impl ParsedSampleFields {
             return Ok((Some(proj), alt_depth));
         }
         if !self.ad.is_empty() || !self.pl.is_empty() {
-            let proj = LocalAlleleProjection::derive_from_global(&self.gt, &self.ad, &self.pl)?;
+            let total_alleles = usize::from(total_alts).saturating_add(1);
+            let ploidy: u8 = if self.gt.alleles.len() == 1
+                && (self.pl.is_empty() || self.pl.len() == total_alleles)
+            {
+                1
+            } else {
+                2
+            };
+            let proj = LocalAlleleProjection::derive_from_global_with_ploidy(
+                &self.gt, &self.ad, &self.pl, ploidy,
+            )?;
             let alt_depth = self.ad.get(usize::from(alt_index_1based)).copied();
             return Ok((Some(proj), alt_depth));
         }
         Ok((None, None))
+    }
+
+    /// Remaps `GT`, `AD`, `PL`, and `LAA` when non-trailing `<NON_REF>`/`<*>` symbolic alleles are
+    /// reordered behind real ALTs.
+    #[must_use]
+    pub fn remap_allele_order(&self, old_to_new_allele: &[Option<u16>], new_alts: u16) -> Self {
+        let mut out = self.clone();
+        let new_total = usize::from(new_alts).saturating_add(1);
+        for slot in &mut out.gt.alleles {
+            if let Some(old_a) = *slot {
+                *slot = old_to_new_allele.get(usize::from(old_a)).copied().flatten();
+            }
+        }
+        if !self.ad.is_empty() {
+            let mut new_ad = vec![0_u32; new_total];
+            for (old_idx, &depth) in self.ad.iter().enumerate() {
+                if let Some(Some(new_a)) = old_to_new_allele.get(old_idx).copied()
+                    && let Some(dst) = new_ad.get_mut(usize::from(new_a))
+                {
+                    *dst = dst.saturating_add(depth);
+                }
+            }
+            out.ad = new_ad;
+        }
+        if !self.pl.is_empty() {
+            let old_total = old_to_new_allele.len();
+            if self.gt.alleles.len() == 1 && self.pl.len() == old_total {
+                let mut new_pl = vec![0_u16; new_total];
+                for (old_a, &val) in self.pl.iter().enumerate() {
+                    if let Some(Some(new_a)) = old_to_new_allele.get(old_a).copied()
+                        && let Some(dst) = new_pl.get_mut(usize::from(new_a))
+                    {
+                        *dst = val;
+                    }
+                }
+                out.pl = new_pl;
+            } else if self.pl.len() == old_total.saturating_mul(old_total.saturating_add(1)) / 2 {
+                let new_pl_len = new_total.saturating_mul(new_total.saturating_add(1)) / 2;
+                let mut new_pl = vec![0_u16; new_pl_len];
+                for old_b in 0..old_total {
+                    for old_a in 0..=old_b {
+                        let old_g = LocalAlleleProjection::diploid_pl_index(old_a, old_b);
+                        if let (Some(&val), Some(Some(na)), Some(Some(nb))) = (
+                            self.pl.get(old_g),
+                            old_to_new_allele.get(old_a).copied(),
+                            old_to_new_allele.get(old_b).copied(),
+                        ) {
+                            let new_g = LocalAlleleProjection::diploid_pl_index(
+                                usize::from(na),
+                                usize::from(nb),
+                            );
+                            if let Some(dst) = new_pl.get_mut(new_g) {
+                                *dst = val;
+                            }
+                        }
+                    }
+                }
+                out.pl = new_pl;
+            }
+        }
+        if self.has_local_fields && !self.laa.is_empty() {
+            let mut pairs: Vec<(u16, Option<u32>)> = Vec::new();
+            for (pos, &old_alt) in self.laa.iter().enumerate() {
+                if let Some(Some(new_alt)) = old_to_new_allele.get(usize::from(old_alt)).copied()
+                    && new_alt >= 1
+                {
+                    pairs.push((new_alt, self.lad.get(pos.saturating_add(1)).copied()));
+                }
+            }
+            out.laa = pairs.iter().map(|&(a, _)| a).collect();
+            if !self.lad.is_empty() {
+                let mut new_lad = Vec::with_capacity(pairs.len().saturating_add(1));
+                new_lad.push(self.lad.first().copied().unwrap_or(0));
+                for (_, d) in pairs {
+                    new_lad.push(d.unwrap_or(0));
+                }
+                out.lad = new_lad;
+            }
+        }
+        out
     }
 
     fn apply_field(&mut self, key: &str, val: &SampleValue) -> Result<(), CoreError> {
@@ -254,269 +384,27 @@ pub fn call_to_noodles_gt(gt: &GenotypeCall) -> NoodlesGenotype {
         .collect()
 }
 
-/// Formats a [`GenotypeCall`] as a standard `VCF` genotype string (e.g., `"0/1"`, `"0|1"`).
+/// Formats a [`GenotypeCall`] as a standard `VCF` genotype string (e.g., `"0/1"`, `"0|1"`, `"1"`).
 #[must_use]
 pub fn format_gt_string(gt: &GenotypeCall) -> String {
+    format_gt_string_with_star(gt, None)
+}
+
+/// Formats a [`GenotypeCall`] substituting `"*"` for any allele matching `star_allele_1based`
+/// and preserving haploid `"0"` / `"1"` / `"*"` / `"."` formatting.
+#[must_use]
+pub fn format_gt_string_with_star(gt: &GenotypeCall, star_allele_1based: Option<u16>) -> String {
     if gt.alleles.is_empty() {
         return ".".to_owned();
     }
     let sep = if gt.phased { "|" } else { "/" };
     gt.alleles
         .iter()
-        .map(|opt| opt.map_or_else(|| ".".to_owned(), |a| a.to_string()))
+        .map(|opt| match opt {
+            None => ".".to_owned(),
+            Some(a) if Some(*a) == star_allele_1based => "*".to_owned(),
+            Some(a) => a.to_string(),
+        })
         .collect::<Vec<_>>()
         .join(sep)
-}
-
-/// Converts a `noodles` `INFO` field value to an [`ExtTagValue`].
-#[must_use]
-pub fn info_val_to_ext(val: &InfoValue) -> ExtTagValue {
-    match val {
-        InfoValue::Integer(n) => ExtTagValue::Int(i64::from(*n)),
-        InfoValue::Float(f) => ExtTagValue::Float(f64::from(*f)),
-        InfoValue::Flag => ExtTagValue::Flag,
-        InfoValue::Character(c) => ExtTagValue::Str(c.to_string()),
-        InfoValue::String(s) => ExtTagValue::Str(s.clone()),
-        InfoValue::Array(arr) => match arr {
-            InfoArray::Integer(xs) => {
-                ExtTagValue::IntVec(xs.iter().flatten().map(|&n| i64::from(n)).collect())
-            }
-            InfoArray::Float(xs) => ExtTagValue::FloatVec(xs.iter().flatten().copied().collect()),
-            InfoArray::Character(xs) => {
-                let joined: Vec<String> = xs.iter().flatten().map(char::to_string).collect();
-                ExtTagValue::Str(joined.join(","))
-            }
-            InfoArray::String(xs) => {
-                let joined: Vec<&str> = xs.iter().flatten().map(String::as_str).collect();
-                ExtTagValue::Str(joined.join(","))
-            }
-        },
-    }
-}
-
-/// Converts an [`ExtTagValue`] back to a `noodles` `INFO` field value.
-#[must_use]
-pub fn ext_to_info_val(val: &ExtTagValue) -> InfoValue {
-    match val {
-        ExtTagValue::Int(n) => {
-            InfoValue::Integer(i32::try_from(*n).unwrap_or_else(|_| clamp_i64_to_i32(*n)))
-        }
-        ExtTagValue::Float(f) => InfoValue::Float(f64_to_f32(*f)),
-        ExtTagValue::Str(s) => InfoValue::String(s.clone()),
-        ExtTagValue::Flag => InfoValue::Flag,
-        ExtTagValue::IntVec(xs) => InfoValue::Array(InfoArray::Integer(
-            xs.iter()
-                .map(|&n| Some(i32::try_from(n).unwrap_or_else(|_| clamp_i64_to_i32(n))))
-                .collect(),
-        )),
-        ExtTagValue::FloatVec(xs) => {
-            InfoValue::Array(InfoArray::Float(xs.iter().copied().map(Some).collect()))
-        }
-    }
-}
-
-/// Converts a `noodles` `FORMAT` sample value to an [`ExtTagValue`].
-#[must_use]
-pub fn sample_val_to_ext(val: &SampleValue) -> Option<ExtTagValue> {
-    Some(match val {
-        SampleValue::Integer(n) => ExtTagValue::Int(i64::from(*n)),
-        SampleValue::Float(f) => ExtTagValue::Float(f64::from(*f)),
-        SampleValue::Character(c) => ExtTagValue::Str(c.to_string()),
-        SampleValue::String(s) => ExtTagValue::Str(s.clone()),
-        SampleValue::Genotype(_) => return None,
-        SampleValue::Array(arr) => match arr {
-            SampleArray::Integer(xs) => {
-                ExtTagValue::IntVec(xs.iter().flatten().map(|&n| i64::from(n)).collect())
-            }
-            SampleArray::Float(xs) => ExtTagValue::FloatVec(xs.iter().flatten().copied().collect()),
-            SampleArray::Character(xs) => {
-                let joined: Vec<String> = xs.iter().flatten().map(char::to_string).collect();
-                ExtTagValue::Str(joined.join(","))
-            }
-            SampleArray::String(xs) => {
-                let joined: Vec<&str> = xs.iter().flatten().map(String::as_str).collect();
-                ExtTagValue::Str(joined.join(","))
-            }
-        },
-    })
-}
-
-/// Converts an [`ExtTagValue`] back to a `noodles` `FORMAT` sample value.
-#[must_use]
-pub fn ext_to_sample_val(val: &ExtTagValue) -> SampleValue {
-    match val {
-        ExtTagValue::Int(n) => {
-            SampleValue::Integer(i32::try_from(*n).unwrap_or_else(|_| clamp_i64_to_i32(*n)))
-        }
-        ExtTagValue::Float(f) => SampleValue::Float(f64_to_f32(*f)),
-        ExtTagValue::Str(s) => SampleValue::String(s.clone()),
-        ExtTagValue::Flag => SampleValue::Integer(1),
-        ExtTagValue::IntVec(xs) => SampleValue::Array(SampleArray::Integer(
-            xs.iter()
-                .map(|&n| Some(i32::try_from(n).unwrap_or_else(|_| clamp_i64_to_i32(n))))
-                .collect(),
-        )),
-        ExtTagValue::FloatVec(xs) => {
-            SampleValue::Array(SampleArray::Float(xs.iter().copied().map(Some).collect()))
-        }
-    }
-}
-
-/// Extracts an integer `INFO` value as `u32` (ignoring negative values).
-#[must_use]
-pub fn info_val_u32(val: &InfoValue) -> Option<u32> {
-    match val {
-        InfoValue::Integer(n) => u32::try_from(*n).ok(),
-        InfoValue::Array(InfoArray::Integer(xs)) => xs
-            .first()
-            .and_then(|o| o.and_then(|n| u32::try_from(n).ok())),
-        _ => None,
-    }
-}
-
-/// Extracts an integer `INFO` value as `i32`.
-#[must_use]
-pub fn info_val_i32(val: &InfoValue) -> Option<i32> {
-    match val {
-        InfoValue::Integer(n) => Some(*n),
-        InfoValue::Array(InfoArray::Integer(xs)) => xs.first().copied().flatten(),
-        _ => None,
-    }
-}
-
-/// Extracts a floating-point `INFO` value as `f64`.
-#[must_use]
-pub fn info_val_f64(val: &InfoValue) -> Option<f64> {
-    match val {
-        InfoValue::Float(f) => Some(f64::from(*f)),
-        InfoValue::Array(InfoArray::Float(xs)) => xs.first().copied().flatten().map(f64::from),
-        _ => None,
-    }
-}
-
-/// Extracts a `VCFv4.5` methylation modification score (`0..=255`) from an `INFO` value.
-#[must_use]
-pub fn info_val_mod_u8(val: &InfoValue) -> Option<u8> {
-    match val {
-        InfoValue::Integer(n) => u8::try_from((*n).clamp(0, 255)).ok(),
-        InfoValue::Float(f) => Some(fraction_to_u8(f64::from(*f))),
-        InfoValue::Array(InfoArray::Integer(xs)) => xs
-            .first()
-            .copied()
-            .flatten()
-            .and_then(|n| u8::try_from(n.clamp(0, 255)).ok()),
-        InfoValue::Array(InfoArray::Float(xs)) => xs
-            .first()
-            .copied()
-            .flatten()
-            .map(|f| fraction_to_u8(f64::from(f))),
-        _ => None,
-    }
-}
-
-/// Extracts a `u32` from a `FORMAT` sample value (including integer strings like `PS`).
-#[must_use]
-pub fn sample_val_u32(val: &SampleValue) -> Option<u32> {
-    match val {
-        SampleValue::Integer(n) => u32::try_from(*n).ok(),
-        SampleValue::String(s) => s.parse::<u32>().ok(),
-        SampleValue::Array(SampleArray::Integer(xs)) => xs
-            .first()
-            .and_then(|o| o.and_then(|n| u32::try_from(n).ok())),
-        _ => None,
-    }
-}
-
-/// Extracts a `Vec<u32>` from a `FORMAT` sample integer, string, or array value (e.g., `PSL`/`PSO`).
-#[must_use]
-pub fn sample_val_u32_vec(val: &SampleValue) -> Vec<u32> {
-    match val {
-        SampleValue::Integer(n) => u32::try_from(*n).into_iter().collect(),
-        SampleValue::String(s) => s.parse::<u32>().into_iter().collect(),
-        SampleValue::Array(SampleArray::Integer(xs)) => xs
-            .iter()
-            .map(|opt| opt.and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
-            .collect(),
-        SampleValue::Array(SampleArray::String(xs)) => xs
-            .iter()
-            .filter_map(|opt| opt.as_deref().and_then(|s| s.parse::<u32>().ok()))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Extracts a `Vec<u16>` from a `FORMAT` sample integer or integer-array value.
-#[must_use]
-pub fn sample_val_u16_vec(val: &SampleValue) -> Vec<u16> {
-    match val {
-        SampleValue::Integer(n) => u16::try_from((*n).clamp(0, i32::from(u16::MAX)))
-            .into_iter()
-            .collect(),
-        SampleValue::Array(SampleArray::Integer(xs)) => xs
-            .iter()
-            .map(|opt| {
-                opt.and_then(|n| u16::try_from(n.clamp(0, i32::from(u16::MAX))).ok())
-                    .unwrap_or(0)
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Extracts a `f64` from a `FORMAT` sample float or float-array value.
-#[must_use]
-pub fn sample_val_f64(val: &SampleValue) -> Option<f64> {
-    match val {
-        SampleValue::Float(f) => Some(f64::from(*f)),
-        SampleValue::Array(SampleArray::Float(xs)) => xs.first().copied().flatten().map(f64::from),
-        SampleValue::String(s) => s.parse::<f64>().ok(),
-        _ => None,
-    }
-}
-
-/// Extracts a `VCFv4.5` methylation modification byte (`0..=255`) from a `FORMAT` value.
-#[must_use]
-pub fn sample_val_mod_u8(val: &SampleValue) -> Option<u8> {
-    match val {
-        SampleValue::Integer(n) => u8::try_from((*n).clamp(0, 255)).ok(),
-        SampleValue::Float(f) => Some(fraction_to_u8(f64::from(*f))),
-        SampleValue::Array(SampleArray::Integer(xs)) => xs
-            .first()
-            .copied()
-            .flatten()
-            .and_then(|n| u8::try_from(n.clamp(0, 255)).ok()),
-        SampleValue::Array(SampleArray::Float(xs)) => xs
-            .first()
-            .copied()
-            .flatten()
-            .map(|f| fraction_to_u8(f64::from(f))),
-        _ => None,
-    }
-}
-
-/// Converts a `[0.0, 1.0]` probability or `[0.0, 255.0]` score to `u8` without truncating casts.
-#[must_use]
-pub fn fraction_to_u8(val: f64) -> u8 {
-    if !val.is_finite() || val <= 0.0 {
-        return 0;
-    }
-    let scaled = if val <= 1.0 {
-        (val * 255.0).round()
-    } else {
-        val.clamp(0.0, 255.0).round()
-    };
-    format!("{scaled:.0}").parse::<u8>().unwrap_or(u8::MAX)
-}
-
-/// Converts `f64` to `f32` via decimal round-trip without truncating `as` casts.
-#[must_use]
-pub fn f64_to_f32(val: f64) -> f32 {
-    if !val.is_finite() {
-        return 0.0;
-    }
-    format!("{val}").parse::<f32>().unwrap_or(0.0)
-}
-
-const fn clamp_i64_to_i32(n: i64) -> i32 {
-    if n < 0 { i32::MIN } else { i32::MAX }
 }

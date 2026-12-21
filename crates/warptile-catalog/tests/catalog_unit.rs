@@ -15,11 +15,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tempfile::TempDir;
 use warptile_catalog::{
-    AlleleConsequence, AllelePlane, BlobPackManager, CallsetStatus, CallsetSubmission, CasStrategy,
-    CatalogKvStore, CompactionOptions, ConsequenceSet, EngineConfig, InMemoryCatalogKv, KvVersion,
-    LocusQuery, LocusQueryResult, ManifestManager, ManifestSnapshot, ModalityQcState,
-    ObjectStoreCatalogKv, QueryPolicy, ShardedMemWal, StripeMvccVector, WalRecord, WalShardKey,
-    WarptileEngine,
+    AllelePlane, BlobPackManager, CallsetStatus, CallsetSubmission, CasStrategy, CatalogKvStore,
+    CompactionOptions, ConsequenceClass, ConsequenceSet, EngineConfig, HeaderTemplateEntry,
+    InMemoryCatalogKv, KvVersion, LocusQuery, LocusQueryResult, ManifestManager, ManifestSnapshot,
+    ModalityQcState, ObjectStoreCatalogKv, QueryPolicy, StripeMvccVector, WarptileEngine,
 };
 use warptile_core::wire::MAGIC_PUFFIN_V1;
 use warptile_core::{
@@ -175,11 +174,20 @@ async fn kv_and_manifest_cas_across_all_backends() {
     assert_eq!(obj_local.strategy(), CasStrategy::VersionedCreate);
     check_kv_cas(&obj_local).await;
 
+    let hdr_entry = |id: u64| HeaderTemplateEntry {
+        first_callset: CallsetId(id),
+        ref_count: 1,
+    };
     let mgr = ManifestManager::new(obj_local, "cohort");
-    let init = ManifestSnapshot::empty(CatalogEpochId(1), 1_700_000_000_000);
-    let boot = mgr.bootstrap(init).await.unwrap();
+    let boot = mgr
+        .bootstrap(ManifestSnapshot::empty(
+            CatalogEpochId(1),
+            1_700_000_000_000,
+        ))
+        .await
+        .unwrap();
     let mut s1 = boot.clone();
-    s1.karyotypes.insert(subj(0, 1), SexKaryotype::XY);
+    s1.header_templates.insert([0x11; 32], hdr_entry(1));
     assert_eq!(
         mgr.commit(SnapshotSeq(0), s1).await.unwrap().seq,
         SnapshotSeq(1)
@@ -189,29 +197,34 @@ async fn kv_and_manifest_cas_across_all_backends() {
     let c2 = mgr
         .commit_with_retry(4, |base| {
             let mut next = base.clone();
-            next.karyotypes.insert(subj(0, 2), SexKaryotype::XX);
+            next.header_templates.insert([0x22; 32], hdr_entry(2));
             Ok(next)
         })
         .await
         .unwrap();
     assert_eq!(c2.seq, SnapshotSeq(2));
-    let snaps = mgr.list_snapshots().await.unwrap();
-    assert_eq!(snaps, vec![SnapshotSeq(0), SnapshotSeq(1), SnapshotSeq(2)]);
+    assert_eq!(
+        mgr.list_snapshots().await.unwrap(),
+        vec![SnapshotSeq(0), SnapshotSeq(1), SnapshotSeq(2)]
+    );
 
     // Concurrent writers serialize cleanly through commit_with_retry.
     let shared = Arc::new(ManifestManager::new(
         ObjectStoreCatalogKv::in_memory(),
         "race",
     ));
-    let empty = ManifestSnapshot::empty(CatalogEpochId(0), 0);
-    shared.bootstrap(empty).await.unwrap();
+    shared
+        .bootstrap(ManifestSnapshot::empty(CatalogEpochId(0), 0))
+        .await
+        .unwrap();
     let mut tasks = Vec::new();
     for i in 0_u16..8 {
         let m = Arc::clone(&shared);
         tasks.push(tokio::spawn(async move {
             m.commit_with_retry(32, |base| {
                 let mut next = base.clone();
-                next.karyotypes.insert(subj(0, i), SexKaryotype::XX);
+                next.header_templates
+                    .insert([i as u8; 32], hdr_entry(u64::from(i) + 1));
                 Ok(next)
             })
             .await
@@ -222,7 +235,10 @@ async fn kv_and_manifest_cas_across_all_backends() {
         t.await.unwrap();
     }
     let latest = shared.load_latest().await.unwrap().unwrap();
-    assert_eq!((latest.seq, latest.karyotypes.len()), (SnapshotSeq(8), 8));
+    assert_eq!(
+        (latest.seq, latest.header_templates.len()),
+        (SnapshotSeq(8), 8)
+    );
 }
 
 #[tokio::test]
@@ -309,57 +325,6 @@ fn deletion_vectors_inline_vs_puffin_and_threshold() {
 }
 
 #[tokio::test]
-async fn memwal_durable_segment_recovery_and_snapshot_isolation() {
-    let dir = TempDir::new().unwrap();
-    let fs = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
-    let store: Arc<dyn object_store::ObjectStore> = Arc::new(fs);
-    let win = WindowId {
-        contig: ContigId(1),
-        window_idx: 0,
-    };
-    let (s0, s1) = (SubjectStripeId(0), SubjectStripeId(1));
-
-    let mut wal = ShardedMemWal::new(1);
-    let l1 = wal.append(
-        WalShardKey {
-            window: win,
-            stripe: s0,
-        },
-        WalRecord::TombstoneSubject {
-            subject: subj(0, 5),
-            shredded: false,
-        },
-    );
-    let l2 = wal.append(
-        WalShardKey {
-            window: win,
-            stripe: s1,
-        },
-        WalRecord::TombstoneSubject {
-            subject: subj(1, 9),
-            shredded: true,
-        },
-    );
-    assert_eq!((l1, l2), (1, 2));
-    assert_eq!(wal.view_at(l1).entries(win, s0).count(), 1);
-    assert_eq!(wal.view_at(l1).entries(win, s1).count(), 0);
-
-    let seg = wal
-        .persist_pending(&store, "data", 0)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(wal.pending().len(), 0);
-
-    let rec_wal = ShardedMemWal::recover(&store, &[seg], |e| e.shard.stripe == s0)
-        .await
-        .unwrap();
-    assert_eq!(rec_wal.view().entries(win, s0).count(), 0);
-    assert_eq!(rec_wal.view().entries(win, s1).count(), 1);
-    assert_eq!(rec_wal.last_lsn(), 2);
-}
-
-#[tokio::test]
 async fn single_stripe_5pct_compaction_demotes_common_to_rare_and_isolates_siblings() {
     let dir = TempDir::new().unwrap();
     let mut eng = WarptileEngine::open_local(dir.path(), EngineConfig::default())
@@ -412,9 +377,14 @@ async fn single_stripe_5pct_compaction_demotes_common_to_rare_and_isolates_sibli
     );
 
     let tile1 = SuperTileId::from_window_and_stripe(win, s1);
-    let sib_key_before = eng.current_snapshot().super_tiles[&tile1].stripes[&s1.offset_in_group()]
+    let sib_key_before = eng.super_tile(tile1).unwrap().stripes[&s1.offset_in_group()]
         .object_key
         .clone();
+    assert!(
+        std::path::Path::new(&sib_key_before)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wtl"))
+    );
 
     // 25 / 513 = 4.87% < 5% -> skipped.
     for i in 0_u16..25 {
@@ -450,8 +420,7 @@ async fn single_stripe_5pct_compaction_demotes_common_to_rare_and_isolates_sibli
     let v0 = eng.stripe_vector(s0).unwrap();
     assert_eq!((v0.tombstone_count(), v0.total_registered_slots), (0, 480));
     assert_eq!(eng.stripe_generation(s1), 1);
-    let sib_key_after =
-        &eng.current_snapshot().super_tiles[&tile1].stripes[&s1.offset_in_group()].object_key;
+    let sib_key_after = &eng.super_tile(tile1).unwrap().stripes[&s1.offset_in_group()].object_key;
     assert_eq!(sib_key_after, &sib_key_before);
     assert_eq!(query_snv(&eng, contig, pos, Some(allele)), pre);
 
@@ -459,6 +428,7 @@ async fn single_stripe_5pct_compaction_demotes_common_to_rare_and_isolates_sibli
     let re = WarptileEngine::open_local(dir.path(), EngineConfig::default())
         .await
         .unwrap();
+    assert_eq!(re.cached_tile_count(), 0);
     assert_eq!(query_snv(&re, contig, pos, Some(allele)), pre);
     let p0 = re.allele_plane(win, s0, &allele).unwrap();
     assert_eq!((p0.plane, p0.k_stripe), (AllelePlane::Rare, 480));
@@ -615,9 +585,9 @@ async fn engine_end_to_end_cascade_ploidy_star_somatic_replace_delete_annotation
         .await
         .unwrap();
     assert_eq!((v1.version, v2.version), (1, 2));
-    let mis = ConsequenceSet::of(&[AlleleConsequence::Missense, AlleleConsequence::SpliceSite]);
+    let mis = ConsequenceSet::of(&[ConsequenceClass::Missense, ConsequenceClass::Splice]);
     eng.set_allele_consequence(a0, mis).unwrap();
-    eng.set_allele_consequence(a1, ConsequenceSet::of(&[AlleleConsequence::Synonymous]))
+    eng.set_allele_consequence(a1, ConsequenceSet::of(&[ConsequenceClass::Synonymous]))
         .unwrap();
 
     let snap = eng.flush().await.unwrap();
@@ -643,6 +613,6 @@ async fn engine_end_to_end_cascade_ploidy_star_somatic_replace_delete_annotation
         b"u2-srs"
     );
     let hits =
-        re.query_alleles_by_consequence(autosome, 65_000, 66_000, AlleleConsequence::Missense);
+        re.query_alleles_by_consequence(autosome, 65_000, 66_000, ConsequenceClass::Missense);
     assert_eq!(hits, vec![a0]);
 }

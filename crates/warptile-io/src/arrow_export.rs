@@ -1,23 +1,38 @@
-//! Apache Arrow v60 `RecordBatch` projection with `FieldId` column selection,
-//! [`AlleleAnnotationTable`] consequence-bitmap predicate pushdown, and `JSON` export.
+//! Apache Arrow v60 `RecordBatch` projection and `8,192`-row streaming export with `FieldId`
+//! column selection, [`AlleleAnnotationTable`] consequence-bitmap predicate pushdown, haploid &
+//! spanning-deletion (`*`) `GT` formatting, and `JSON` export.
+
+mod stream;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float32Array, RecordBatch, StringArray, UInt8Array, UInt32Array,
+    Array, BooleanArray, Float32Array, RecordBatch, StringArray, UInt8Array, UInt32Array,
     UInt64Array,
 };
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field};
 use serde_json::{Map, Number, Value};
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::{CarrierCall, LocusQueryResult};
-use warptile_core::{AlleleUid, CoreError, FieldId, LocusAnchor};
+use warptile_core::{
+    AlleleFlags, AllelePayload, AlleleUid, CapsuleVariantRecord, CoreError, FieldId,
+    PloidyException,
+};
 use warptile_stripe::{AlleleAnnotationTable, ConsequenceClass};
 
+pub use self::stream::{
+    ArrowRecordBatchReader, CapsuleArrowBatchIter, CarrierArrowBatchIter, LocusArrowBatchIter,
+};
+use self::stream::{
+    ColumnAcc, append_capsule_record_to_accs, append_carrier_row_to_accs, append_locus_row_to_accs,
+    build_projection_schema, collect_capsule_star_map, finish_batch,
+};
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
-use crate::vcf_tags::{f64_to_f32, format_gt_string};
+use crate::vcf_tags::format_gt_string_with_star;
+
+/// Default row count per streamed Arrow [`RecordBatch`] (`8,192` rows).
+pub const DEFAULT_ARROW_BATCH_ROWS: usize = 8_192;
 
 /// Synthetic [`FieldId`] projecting cohort germline `AC`.
 pub const FIELD_AC: FieldId = FieldId(200);
@@ -236,30 +251,76 @@ impl ArrowProjectionConfig {
     }
 }
 
-struct ProjectedRow {
-    contig: String,
-    pos_0based: u32,
-    allele_uid_hex: String,
-    subject_id: Option<u64>,
-    dosage: Option<u8>,
-    gt: Option<String>,
-    filter: Option<String>,
-    pass: Option<bool>,
-    gq: Option<u8>,
-    dp: Option<u32>,
-    vaf: Option<f32>,
-    ps: Option<u32>,
-    m5mc: Option<u8>,
-    m5hmc: Option<u8>,
-    ac: Option<u64>,
-    an_non_star: Option<u64>,
-    star_ac: Option<u64>,
-    hom_alt: Option<u64>,
-    consequence: Option<String>,
+/// Formats a [`CarrierCall`] as a `VCF`-compliant genotype string, preserving 0-ploidy `"."`,
+/// haploid `"0"` / `"1"` / `"*"`, and diploid spanning-deletion `"0/*"` / `"1/*"` / `"*/*"`
+/// (or phased `"0|*"` / `"1|*"` / `"*|*"`).
+#[must_use]
+pub const fn format_carrier_gt(call: &CarrierCall) -> &'static str {
+    match call.ploidy {
+        0 => ".",
+        1 => {
+            if call.dosage >= 1 {
+                "1"
+            } else if call.star_dosage >= 1 {
+                "*"
+            } else {
+                "0"
+            }
+        }
+        _ => match (call.star_dosage, call.dosage, call.hom, call.phased) {
+            (2.., _, _, true) => "*|*",
+            (2.., _, _, false) => "*/*",
+            (1, 1.., _, true) => "1|*",
+            (1, 1.., _, false) => "1/*",
+            (1, 0, _, true) => "0|*",
+            (1, 0, _, false) => "0/*",
+            (0, _, true, true) | (0, 2.., _, true) => "1|1",
+            (0, _, true, false) | (0, 2.., _, false) => "1/1",
+            (0, 1, false, true) => "0|1",
+            (0, 1, false, false) => "0/1",
+            (0, 0, false, true) => "0|0",
+            (0, 0, false, false) => "0/0",
+        },
+    }
+}
+
+/// Formats a [`CapsuleVariantRecord`]'s genotype for Arrow export, preserving haploid `"0"`,
+/// `"1"`, `"."`, 0-ploidy overrides, and spanning-deletion `"*"` alleles.
+#[must_use]
+pub fn format_capsule_record_gt(
+    rec: &CapsuleVariantRecord,
+    star_allele_1based: Option<u16>,
+) -> String {
+    if rec.ploidy_override == Some(PloidyException::ZeroCopy) || rec.gt.alleles.is_empty() {
+        return ".".to_owned();
+    }
+    let rec_is_star = rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
+        || matches!(
+            &rec.payload,
+            AllelePayload::LinearAlt { alt_bases, .. } if alt_bases == b"*"
+        );
+    let star_idx = star_allele_1based.or_else(|| rec_is_star.then(|| rec.source_alt_index.max(1)));
+
+    if rec.ploidy_override == Some(PloidyException::Haploid) && rec.gt.alleles.len() > 1 {
+        let called = rec
+            .gt
+            .alleles
+            .iter()
+            .copied()
+            .flatten()
+            .find(|&a| a > 0)
+            .or_else(|| rec.gt.alleles.first().copied().flatten());
+        return match called {
+            None => ".".to_owned(),
+            Some(a) if Some(a) == star_idx => "*".to_owned(),
+            Some(a) => a.to_string(),
+        };
+    }
+    format_gt_string_with_star(&rec.gt, star_idx)
 }
 
 /// Projects a single `.warp` capsule into an Apache Arrow [`RecordBatch`], pushing down any
-/// consequence filter onto `annotations` before materializing arrays.
+/// consequence filter onto `annotations` before building columnar Arrow arrays.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if Arrow schema/batch construction fails.
@@ -269,66 +330,89 @@ pub fn project_capsule_to_record_batch(
     annotations: Option<&AlleleAnnotationTable>,
     config: &ArrowProjectionConfig,
 ) -> Result<RecordBatch, CoreError> {
+    let schema = build_projection_schema(&config.columns);
+    if config.columns.is_empty() {
+        return Ok(RecordBatch::new_empty(schema));
+    }
     let allowed = evaluate_consequence_pushdown(annotations, config);
-    let mut rows = Vec::new();
+    let star_map = collect_capsule_star_map(data);
+    let mut accs: Vec<ColumnAcc> = config
+        .columns
+        .iter()
+        .map(|&col| ColumnAcc::with_capacity(col, data.records.len()))
+        .collect();
     for rec in &data.records {
         if let Some(set) = &allowed
             && !set.contains(&rec.allele_uid)
         {
             continue;
         }
-        let (contig_name, pos_0based) = match rec.anchor {
-            LocusAnchor::Linear {
-                contig, pos_0based, ..
-            } => (contigs.name_or_fallback(contig), pos_0based),
-            LocusAnchor::RegionRepeat {
-                contig,
-                start_0based,
-                ..
-            } => (contigs.name_or_fallback(contig), start_0based),
-            LocusAnchor::GraphSnarl { start_node_id, .. } => (
-                "GRAPH".to_owned(),
-                u32::try_from(start_node_id).unwrap_or(u32::MAX),
-            ),
-        };
-        let alt_idx = rec.source_alt_index.max(1);
-        let dosage = rec.gt.alt_dosage_for(alt_idx);
-        let pass = rec.filter.is_empty() || rec.filter.iter().all(|f| f == "PASS");
-        let filter_str = if rec.filter.is_empty() {
-            ".".to_owned()
-        } else {
-            rec.filter.join(";")
-        };
-        let vaf = rec
-            .somatic_vaf
-            .map(|v| f64_to_f32(v.to_fraction()))
-            .or_else(|| {
-                let ad = rec.alt_depth?;
-                (rec.dp > 0).then(|| f64_to_f32(f64::from(ad) / f64::from(rec.dp)))
-            });
-        rows.push(ProjectedRow {
-            contig: contig_name,
-            pos_0based,
-            allele_uid_hex: encode_uid_hex(&rec.allele_uid),
-            subject_id: Some(data.subject.0),
-            dosage: Some(dosage),
-            gt: Some(format_gt_string(&rec.gt)),
-            filter: Some(filter_str),
-            pass: Some(pass),
-            gq: Some(rec.gq),
-            dp: Some(rec.dp),
-            vaf,
-            ps: rec.phase.phase_set,
-            m5mc: rec.m5mc,
-            m5hmc: rec.m5hmc,
-            ac: None,
-            an_non_star: None,
-            star_ac: None,
-            hom_alt: None,
-            consequence: lookup_consequence_label(annotations, &rec.allele_uid),
-        });
+        append_capsule_record_to_accs(&mut accs, data, rec, &star_map, contigs, annotations);
     }
-    build_record_batch(&rows, &config.columns)
+    finish_batch(schema, accs)
+}
+
+/// Single-batch capsule Arrow export alias alongside chunked [`export_arrow_batches`].
+///
+/// # Errors
+/// Propagates [`project_capsule_to_record_batch`] errors.
+pub fn export_arrow_batch(
+    data: &WarpCapsuleData,
+    contigs: &ContigRegistry,
+    annotations: Option<&AlleleAnnotationTable>,
+    config: &ArrowProjectionConfig,
+) -> Result<RecordBatch, CoreError> {
+    project_capsule_to_record_batch(data, contigs, annotations, config)
+}
+
+/// Streams chunked Apache Arrow [`RecordBatch`]es of at most `batch_size` rows (defaulting to
+/// [`DEFAULT_ARROW_BATCH_ROWS`] = `8,192` when `batch_size == 0`) from a `.warp` capsule without
+/// materializing intermediate row structs.
+#[must_use]
+pub fn export_arrow_batches<'a>(
+    data: &'a WarpCapsuleData,
+    contigs: &'a ContigRegistry,
+    annotations: Option<&'a AlleleAnnotationTable>,
+    config: &ArrowProjectionConfig,
+    batch_size: usize,
+) -> CapsuleArrowBatchIter<'a> {
+    CapsuleArrowBatchIter::new(data, contigs, annotations, config, batch_size)
+}
+
+/// Streams chunked Apache Arrow [`RecordBatch`]es of at most `batch_size` rows from cohort locus
+/// query summaries.
+#[must_use]
+pub fn export_locus_arrow_batches<'a>(
+    entries: &'a [(CohortVariantSite, LocusQueryResult)],
+    contigs: &'a ContigRegistry,
+    annotations: Option<&'a AlleleAnnotationTable>,
+    config: &ArrowProjectionConfig,
+    batch_size: usize,
+) -> LocusArrowBatchIter<'a> {
+    LocusArrowBatchIter::new(entries, contigs, annotations, config, batch_size)
+}
+
+/// Streams chunked Apache Arrow [`RecordBatch`]es of at most `batch_size` rows from per-carrier
+/// calls at a locus.
+#[must_use]
+pub fn export_carrier_arrow_batches<'a>(
+    site: &'a CohortVariantSite,
+    result: &'a LocusQueryResult,
+    carriers: &'a [CarrierCall],
+    contigs: &'a ContigRegistry,
+    annotations: Option<&'a AlleleAnnotationTable>,
+    config: &ArrowProjectionConfig,
+    batch_size: usize,
+) -> CarrierArrowBatchIter<'a> {
+    CarrierArrowBatchIter::new(
+        site,
+        result,
+        carriers,
+        contigs,
+        annotations,
+        config,
+        batch_size,
+    )
 }
 
 /// Projects cohort locus query summaries into an Apache Arrow [`RecordBatch`] with consequence
@@ -342,37 +426,25 @@ pub fn project_locus_results_to_record_batch(
     annotations: Option<&AlleleAnnotationTable>,
     config: &ArrowProjectionConfig,
 ) -> Result<RecordBatch, CoreError> {
+    let schema = build_projection_schema(&config.columns);
+    if config.columns.is_empty() {
+        return Ok(RecordBatch::new_empty(schema));
+    }
     let allowed = evaluate_consequence_pushdown(annotations, config);
-    let mut rows = Vec::new();
+    let mut accs: Vec<ColumnAcc> = config
+        .columns
+        .iter()
+        .map(|&col| ColumnAcc::with_capacity(col, entries.len()))
+        .collect();
     for (site, res) in entries {
         if let Some(set) = &allowed
             && !set.contains(&site.allele_uid)
         {
             continue;
         }
-        rows.push(ProjectedRow {
-            contig: contigs.name_or_fallback(site.contig),
-            pos_0based: site.pos_0based,
-            allele_uid_hex: encode_uid_hex(&site.allele_uid),
-            subject_id: None,
-            dosage: None,
-            gt: None,
-            filter: Some("PASS".to_owned()),
-            pass: Some(true),
-            gq: None,
-            dp: None,
-            vaf: None,
-            ps: None,
-            m5mc: None,
-            m5hmc: None,
-            ac: Some(res.ac),
-            an_non_star: Some(res.an.an_non_star),
-            star_ac: Some(res.an.star_ac),
-            hom_alt: Some(res.hom_alt_subjects),
-            consequence: lookup_consequence_label(annotations, &site.allele_uid),
-        });
+        append_locus_row_to_accs(&mut accs, site, res, contigs, annotations);
     }
-    build_record_batch(&rows, &config.columns)
+    finish_batch(schema, accs)
 }
 
 /// Projects per-carrier calls at one variant site into an Apache Arrow [`RecordBatch`].
@@ -387,50 +459,41 @@ pub fn project_carriers_to_record_batch(
     annotations: Option<&AlleleAnnotationTable>,
     config: &ArrowProjectionConfig,
 ) -> Result<RecordBatch, CoreError> {
+    let schema = build_projection_schema(&config.columns);
+    if config.columns.is_empty() {
+        return Ok(RecordBatch::new_empty(schema));
+    }
     let allowed = evaluate_consequence_pushdown(annotations, config);
     if let Some(set) = &allowed
         && !set.contains(&site.allele_uid)
     {
-        return build_record_batch(&[], &config.columns);
+        let empty_accs: Vec<ColumnAcc> = config
+            .columns
+            .iter()
+            .map(|&col| ColumnAcc::with_capacity(col, 0))
+            .collect();
+        return finish_batch(schema, empty_accs);
     }
     let contig_name = contigs.name_or_fallback(site.contig);
     let uid_hex = encode_uid_hex(&site.allele_uid);
     let consequence = lookup_consequence_label(annotations, &site.allele_uid);
-    let rows: Vec<ProjectedRow> = carriers
+    let mut accs: Vec<ColumnAcc> = config
+        .columns
         .iter()
-        .map(|c| {
-            let gt_str = match (c.dosage, c.phased) {
-                (0, true) => "0|0",
-                (0, false) => "0/0",
-                (1, true) => "0|1",
-                (1, false) => "0/1",
-                (_, true) => "1|1",
-                (_, false) => "1/1",
-            };
-            ProjectedRow {
-                contig: contig_name.clone(),
-                pos_0based: site.pos_0based,
-                allele_uid_hex: uid_hex.clone(),
-                subject_id: Some(c.subject.0),
-                dosage: Some(c.dosage),
-                gt: Some(gt_str.to_owned()),
-                filter: Some(if c.pass { "PASS" } else { "FAIL" }.to_owned()),
-                pass: Some(c.pass),
-                gq: Some(c.gq),
-                dp: None,
-                vaf: None,
-                ps: None,
-                m5mc: None,
-                m5hmc: None,
-                ac: Some(result.ac),
-                an_non_star: Some(result.an.an_non_star),
-                star_ac: Some(result.an.star_ac),
-                hom_alt: Some(result.hom_alt_subjects),
-                consequence: consequence.clone(),
-            }
-        })
+        .map(|&col| ColumnAcc::with_capacity(col, carriers.len()))
         .collect();
-    build_record_batch(&rows, &config.columns)
+    for call in carriers {
+        append_carrier_row_to_accs(
+            &mut accs,
+            &contig_name,
+            site.pos_0based,
+            &uid_hex,
+            consequence.as_deref(),
+            result,
+            call,
+        );
+    }
+    finish_batch(schema, accs)
 }
 
 /// Converts an Arrow [`RecordBatch`] to a JSON array of row objects for CLI inspection/export.
@@ -513,7 +576,7 @@ pub fn decode_uid_hex(hex: &str) -> Result<AlleleUid, CoreError> {
     AlleleUid::from_bytes(bytes)
 }
 
-fn evaluate_consequence_pushdown(
+pub(super) fn evaluate_consequence_pushdown(
     annotations: Option<&AlleleAnnotationTable>,
     config: &ArrowProjectionConfig,
 ) -> Option<BTreeSet<AlleleUid>> {
@@ -529,7 +592,7 @@ fn evaluate_consequence_pushdown(
     Some(matched.into_iter().collect())
 }
 
-fn lookup_consequence_label(
+pub(super) fn lookup_consequence_label(
     annotations: Option<&AlleleAnnotationTable>,
     uid: &AlleleUid,
 ) -> Option<String> {
@@ -538,61 +601,6 @@ fn lookup_consequence_label(
     let set = table.consequences(row)?;
     let names: Vec<&'static str> = set.iter().map(consequence_class_name).collect();
     (!names.is_empty()).then(|| names.join(","))
-}
-
-fn build_record_batch(
-    rows: &[ProjectedRow],
-    columns: &[ArrowColumn],
-) -> Result<RecordBatch, CoreError> {
-    let fields: Vec<Field> = columns.iter().map(|c| c.field()).collect();
-    let schema = Arc::new(Schema::new(fields));
-    if columns.is_empty() {
-        return Ok(RecordBatch::new_empty(schema));
-    }
-    let arrays: Vec<ArrayRef> = columns
-        .iter()
-        .map(|&col| build_column_array(rows, col))
-        .collect();
-    RecordBatch::try_new(schema, arrays)
-        .map_err(|e| CoreError::Codec(format!("Arrow RecordBatch build: {e}")))
-}
-
-fn build_column_array(rows: &[ProjectedRow], col: ArrowColumn) -> ArrayRef {
-    match col {
-        ArrowColumn::Contig => Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|r| r.contig.as_str()),
-        )),
-        ArrowColumn::Pos0Based => Arc::new(UInt32Array::from_iter_values(
-            rows.iter().map(|r| r.pos_0based),
-        )),
-        ArrowColumn::AlleleUidHex => Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|r| r.allele_uid_hex.as_str()),
-        )),
-        ArrowColumn::SubjectId => {
-            Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.subject_id)))
-        }
-        ArrowColumn::Dosage => Arc::new(UInt8Array::from_iter(rows.iter().map(|r| r.dosage))),
-        ArrowColumn::Gt => Arc::new(StringArray::from_iter(rows.iter().map(|r| r.gt.as_deref()))),
-        ArrowColumn::Filter => Arc::new(StringArray::from_iter(
-            rows.iter().map(|r| r.filter.as_deref()),
-        )),
-        ArrowColumn::Pass => Arc::new(BooleanArray::from_iter(rows.iter().map(|r| r.pass))),
-        ArrowColumn::Gq => Arc::new(UInt8Array::from_iter(rows.iter().map(|r| r.gq))),
-        ArrowColumn::Dp => Arc::new(UInt32Array::from_iter(rows.iter().map(|r| r.dp))),
-        ArrowColumn::Vaf => Arc::new(Float32Array::from_iter(rows.iter().map(|r| r.vaf))),
-        ArrowColumn::PhaseSet => Arc::new(UInt32Array::from_iter(rows.iter().map(|r| r.ps))),
-        ArrowColumn::M5mc => Arc::new(UInt8Array::from_iter(rows.iter().map(|r| r.m5mc))),
-        ArrowColumn::M5hmc => Arc::new(UInt8Array::from_iter(rows.iter().map(|r| r.m5hmc))),
-        ArrowColumn::Ac => Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.ac))),
-        ArrowColumn::AnNonStar => {
-            Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.an_non_star)))
-        }
-        ArrowColumn::StarAc => Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.star_ac))),
-        ArrowColumn::HomAlt => Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.hom_alt))),
-        ArrowColumn::Consequence => Arc::new(StringArray::from_iter(
-            rows.iter().map(|r| r.consequence.as_deref()),
-        )),
-    }
 }
 
 fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Result<Value, CoreError> {

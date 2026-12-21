@@ -1,27 +1,90 @@
-//! Sealing/opening of individually seekable capsule sections (metadata and contig groups).
+//! Sealing/opening of individually seekable capsule sections (metadata, contig groups, directory).
 //!
-//! Every section plaintext is prefixed with `callset_id (u64) | section_id (u32)` so a
-//! decrypted section cannot be spliced into another capsule or another contig slot. The
-//! prefixed plaintext is Zstd-compressed and, for encrypted capsules, wrapped in a
-//! `Crypt4GH`-compatible envelope. CRC32 is computed over the stored bytes.
+//! Every section plaintext is prefixed with `callset_id (u64) | section_id (u32)` and, for
+//! encrypted capsules, wrapped in a `WARPENC1` AEAD envelope whose Additional Authenticated Data
+//! binds `callset_id || section_id` into both the DEK-wrap and per-segment Poly1305 tags.
+//! Decompression uses a streaming `zstd::stream::read::Decoder` bounded by [`MAX_SECTION_BYTES`]
+//! without preallocating untrusted `raw_len` capacities up front.
+
+use std::io::Read as _;
 
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
     ByteLen, ByteOffset, CallsetId, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId,
     PartitionKind,
 };
+use zeroize::Zeroizing;
 
-use crate::format::{CapsuleMode, MetadataSection, ZSTD_LEVEL, wire_u32};
+use crate::format::{CapsuleMode, MAX_SECTION_BYTES, MetadataSection, ZSTD_LEVEL, wire_u32};
 use crate::header_store::CallsetProvenanceDiff;
 use crate::record_codec::{decode_partition, partition_byte};
 
 /// Section identifier of the capsule metadata section.
 pub(crate) const METADATA_SECTION_ID: u32 = u32::MAX;
+/// Section identifier of the encrypted capsule contig directory.
+pub(crate) const DIRECTORY_SECTION_ID: u32 = u32::MAX - 1;
 const METADATA_VERSION: u8 = 1;
+const INIT_DECOMPRESS_CAP_MAX: usize = 64 * 1024;
 
-/// Returns the section identifier of a contig group.
+/// Returns the section identifier of a contig group (`0..=65535`).
 pub(crate) fn contig_section_id(contig: ContigId) -> u32 {
     u32::from(contig.0)
+}
+
+/// Encodes canonical 12-byte section AAD: `callset_id (u64 LE) || section_id (u32 LE)`.
+pub(crate) fn section_aad(callset: CallsetId, section_id: u32) -> [u8; 12] {
+    let mut aad = [0_u8; 12];
+    if let Some(dst) = aad.get_mut(..8) {
+        dst.copy_from_slice(&callset.0.to_le_bytes());
+    }
+    if let Some(dst) = aad.get_mut(8..12) {
+        dst.copy_from_slice(&section_id.to_le_bytes());
+    }
+    aad
+}
+
+/// Streams Zstd decompression bounded by `max_bytes` and `expected_raw_len` without preallocating
+/// untrusted `expected_raw_len` upfront.
+pub(crate) fn decompress_zstd_bounded(
+    compressed: &[u8],
+    expected_raw_len: u64,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, CoreError> {
+    if expected_raw_len > max_bytes {
+        return Err(CoreError::Codec(format!(
+            "{label} declared raw length {expected_raw_len} exceeds limit {max_bytes}"
+        )));
+    }
+    let expected_usize =
+        usize::try_from(expected_raw_len).map_err(|_| CoreError::IntegerOverflow {
+            context: "decompressed section length (usize)",
+        })?;
+    let init_cap = compressed
+        .len()
+        .saturating_mul(4)
+        .min(INIT_DECOMPRESS_CAP_MAX)
+        .min(expected_usize);
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| CoreError::Codec(format!("{label} zstd decoder init failed: {e}")))?;
+    let take_limit = expected_raw_len.min(max_bytes).saturating_add(1);
+    let mut bounded = decoder.take(take_limit);
+    let mut out = Vec::with_capacity(init_cap);
+    bounded
+        .read_to_end(&mut out)
+        .map_err(|e| CoreError::Codec(format!("{label} zstd decompression failed: {e}")))?;
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(CoreError::Codec(format!(
+            "{label} decompressed payload exceeded limit {max_bytes}"
+        )));
+    }
+    if out.len() != expected_usize {
+        return Err(CoreError::Codec(format!(
+            "{label} length mismatch: expected {expected_usize}, got {}",
+            out.len()
+        )));
+    }
+    Ok(out)
 }
 
 /// Encryption context for sealing/opening sections.
@@ -39,7 +102,7 @@ pub(crate) struct SealedSection {
     pub crc32: u32,
 }
 
-/// Prefixes, compresses, and optionally encrypts a section payload.
+/// Prefixes, compresses, and optionally AEAD-encrypts a section payload with AAD binding.
 pub(crate) fn seal_section(
     ctx: SectionCtx<'_>,
     section_id: u32,
@@ -49,11 +112,19 @@ pub(crate) fn seal_section(
     w.write_u64(ctx.callset.0);
     w.write_u32(section_id);
     w.write_raw(payload);
+    if u64::try_from(w.len()).unwrap_or(u64::MAX) > MAX_SECTION_BYTES {
+        return Err(CoreError::Codec(format!(
+            "capsule section length {} exceeds limit {MAX_SECTION_BYTES}",
+            w.len()
+        )));
+    }
     let raw_len = wire_u32(w.len(), "section raw length")?;
-    let compressed = zstd::bulk::compress(w.as_slice(), ZSTD_LEVEL)
+    let plain = Zeroizing::new(w.into_bytes());
+    let compressed = zstd::bulk::compress(&plain, ZSTD_LEVEL)
         .map_err(|e| CoreError::Codec(format!("zstd compression failed: {e}")))?;
+    let aad = section_aad(ctx.callset, section_id);
     let stored = match ctx.cryptor {
-        Some(cryptor) => cryptor.encrypt(ctx.subject, &compressed)?,
+        Some(cryptor) => cryptor.encrypt_with_aad(ctx.subject, &compressed, &aad)?,
         None => compressed,
     };
     let crc32 = crc32fast::hash(&stored);
@@ -64,7 +135,8 @@ pub(crate) fn seal_section(
     })
 }
 
-/// Verifies, optionally decrypts, decompresses, and strips the prefix of a section.
+/// Verifies CRC32, optionally AEAD-decrypts with AAD binding, bounded-decompresses, and strips the
+/// section binding prefix.
 pub(crate) fn open_section(
     ctx: SectionCtx<'_>,
     encrypted: bool,
@@ -74,34 +146,90 @@ pub(crate) fn open_section(
     crc32: u32,
 ) -> Result<Vec<u8>, CoreError> {
     verify_crc32(stored, crc32)?;
+    let aad = section_aad(ctx.callset, section_id);
     let decrypted;
     let compressed = if encrypted {
         let cryptor = ctx.cryptor.ok_or_else(|| {
             CoreError::DecryptionFailed("capsule is encrypted but no cryptor was supplied".into())
         })?;
-        decrypted = cryptor.decrypt(ctx.subject, stored)?;
+        decrypted = Zeroizing::new(cryptor.decrypt_with_aad(ctx.subject, stored, &aad)?);
         decrypted.as_slice()
     } else {
         stored
     };
-    let capacity = usize::try_from(raw_len).map_err(|_| CoreError::IntegerOverflow {
-        context: "section raw length (usize)",
-    })?;
-    let plain = zstd::bulk::decompress(compressed, capacity)
-        .map_err(|e| CoreError::Codec(format!("zstd decompression failed: {e}")))?;
-    if plain.len() != capacity {
-        return Err(CoreError::Codec(format!(
-            "section length mismatch: expected {capacity}, got {}",
-            plain.len()
-        )));
+    let plain = Zeroizing::new(decompress_zstd_bounded(
+        compressed,
+        u64::from(raw_len),
+        MAX_SECTION_BYTES,
+        "section",
+    )?);
+    strip_section_prefix(&plain, ctx.callset, section_id)
+}
+
+/// Seals the contig directory: raw bytes when unencrypted, or Zstd + `WARPENC1` AEAD envelope
+/// bound to [`DIRECTORY_SECTION_ID`] when `ctx.cryptor` is set so contig presence (`chrY`) and
+/// per-contig record counts never appear in cleartext.
+pub(crate) fn seal_directory(ctx: SectionCtx<'_>, raw_dir: &[u8]) -> Result<Vec<u8>, CoreError> {
+    let Some(cryptor) = ctx.cryptor else {
+        return Ok(raw_dir.to_vec());
+    };
+    let mut w = WireWriter::with_capacity(raw_dir.len().saturating_add(12));
+    w.write_u64(ctx.callset.0);
+    w.write_u32(DIRECTORY_SECTION_ID);
+    w.write_raw(raw_dir);
+    let raw_len = wire_u32(w.len(), "directory raw length")?;
+    let plain = Zeroizing::new(w.into_bytes());
+    let compressed = zstd::bulk::compress(&plain, ZSTD_LEVEL)
+        .map_err(|e| CoreError::Codec(format!("directory zstd compression failed: {e}")))?;
+    let mut framed = Zeroizing::new(Vec::with_capacity(compressed.len().saturating_add(4)));
+    framed.extend_from_slice(&raw_len.to_le_bytes());
+    framed.extend_from_slice(&compressed);
+    let aad = section_aad(ctx.callset, DIRECTORY_SECTION_ID);
+    cryptor.encrypt_with_aad(ctx.subject, &framed, &aad)
+}
+
+/// Opens the contig directory sealed by [`seal_directory`].
+pub(crate) fn open_directory(
+    ctx: SectionCtx<'_>,
+    encrypted: bool,
+    stored_dir: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if !encrypted {
+        return Ok(Zeroizing::new(stored_dir.to_vec()));
     }
-    let mut cur = WireCursor::new(&plain);
+    let cryptor = ctx.cryptor.ok_or_else(|| {
+        CoreError::DecryptionFailed("capsule is encrypted but no cryptor was supplied".into())
+    })?;
+    let aad = section_aad(ctx.callset, DIRECTORY_SECTION_ID);
+    let framed = Zeroizing::new(cryptor.decrypt_with_aad(ctx.subject, stored_dir, &aad)?);
+    let mut cur = WireCursor::new(&framed);
+    let raw_len = cur.read_u32()?;
+    let compressed = cur.read_slice(cur.remaining())?;
+    let plain = Zeroizing::new(decompress_zstd_bounded(
+        compressed,
+        u64::from(raw_len),
+        MAX_SECTION_BYTES,
+        "directory",
+    )?);
+    Ok(Zeroizing::new(strip_section_prefix(
+        &plain,
+        ctx.callset,
+        DIRECTORY_SECTION_ID,
+    )?))
+}
+
+fn strip_section_prefix(
+    plain: &[u8],
+    expected_callset: CallsetId,
+    expected_section_id: u32,
+) -> Result<Vec<u8>, CoreError> {
+    let mut cur = WireCursor::new(plain);
     let callset = cur.read_u64()?;
     let id = cur.read_u32()?;
-    if callset != ctx.callset.0 || id != section_id {
+    if callset != expected_callset.0 || id != expected_section_id {
         return Err(CoreError::Codec(format!(
-            "section binding mismatch: callset {callset}/section {id}, expected {}/{section_id}",
-            ctx.callset.0
+            "section binding mismatch: callset {callset}/section {id}, expected {}/{expected_section_id}",
+            expected_callset.0
         )));
     }
     let rest = cur.read_slice(cur.remaining())?;
@@ -179,5 +307,35 @@ impl MetadataSection {
             raw_len: ByteLen(cur.read_u32()?),
             crc32: cur.read_u32()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decompress_zstd_bounded;
+    use crate::format::{MAX_SECTION_BYTES, ZSTD_LEVEL};
+
+    #[test]
+    fn forged_huge_raw_len_fails_safely_without_oom() {
+        let compressed = zstd::bulk::compress(b"tiny-payload", ZSTD_LEVEL).unwrap_or_default();
+        // Exceeds MAX_SECTION_BYTES (e.g., u32::MAX / u64::MAX forged header).
+        assert!(
+            decompress_zstd_bounded(
+                &compressed,
+                u64::from(u32::MAX),
+                MAX_SECTION_BYTES,
+                "forged"
+            )
+            .is_err()
+        );
+        assert!(
+            decompress_zstd_bounded(&compressed, u64::MAX, MAX_SECTION_BYTES, "forged").is_err()
+        );
+        // Within MAX_SECTION_BYTES (128 MiB) on a 12-byte payload: must not preallocate 128 MiB
+        // and must reject the post-stream length mismatch cleanly.
+        assert!(
+            decompress_zstd_bounded(&compressed, MAX_SECTION_BYTES, MAX_SECTION_BYTES, "forged")
+                .is_err()
+        );
     }
 }

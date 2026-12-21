@@ -1,12 +1,15 @@
-//! Rare Plane (`k_stripe < 512`) codec: offset-indexed `< 32 KiB` mini-blocks of unboxed
-//! `LocalSubjectId` slices with rank-aligned `HOM_ALT` / `PHASE` / `PASS` bitplanes and a
-//! packed 4-bit `GQ` nibble plane.
+//! Rare Plane (`k_stripe < 512`) codec: columnar multi-site `< 32 KiB` mini-blocks with
+//! `32`-site checkpoints, Frame-of-Reference delta site keys, 2-bit cardinality codes, flat
+//! little-endian `LocalSubjectId` slices (`k < 16`), and cross-site packed `HOM_ALT` / `PHASE` /
+//! `PASS` bitstreams + 4-bit `GQ` nibble stream.
 //!
-//! Singletons and ultra-rare alleles dominate the site frequency spectrum, so each site stores
-//! its carriers as a sorted `SmallVec<[u16; 4]>` (inline for up to four carriers) instead of a
-//! Roaring bitmap, avoiding per-container header overhead. Attribute bit `i` of every plane
-//! belongs to carrier rank `i`.
+//! Singletons and ultra-rare alleles dominate the site frequency spectrum, so each decoded site
+//! stores its carriers as a sorted `SmallVec<[u16; 4]>` (inline for up to four carriers) instead
+//! of a Roaring bitmap, avoiding per-container header overhead and heap churn on point lookups.
+//! Attribute bit `i` of every plane belongs to carrier rank `i`.
 
+mod miniblock_v2;
+mod planes_v2;
 pub mod witness;
 
 use croaring::Bitmap;
@@ -14,17 +17,18 @@ use smallvec::SmallVec;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};
 
-use crate::wire_ext::{
-    codec_err, expect_tag, read_count, read_u16_gaps, write_len, write_tag, write_u16_gaps,
-};
+use crate::wire_ext::{codec_err, expect_tag, read_count, write_len, write_tag};
+use miniblock_v2::{decode_miniblock, encode_miniblock, lookup_in_miniblock};
+use planes_v2::{CHECKPOINT_STRIDE, PackEstimator};
 
 /// Exclusive upper bound on the encoded size of one rare mini-block (`32 KiB`).
 pub const MAX_RARE_MINIBLOCK_BYTES: usize = 32_768;
 /// Quantization step of the 4-bit `GQ` nibble (`nibble = min(gq / 5, 15)`).
 pub const GQ_NIBBLE_STEP: u8 = 5;
+/// Number of rare sites per checkpoint record inside a [`RareMiniBlock`].
+pub const RARE_CHECKPOINT_STRIDE: usize = CHECKPOINT_STRIDE;
 
 const RARE_PLANE_TAG: [u8; 4] = *b"WRAR";
-const INDEX_RECORD_LEN: usize = 6;
 const DIRECTORY_RECORD_LEN: usize = 16;
 
 /// `(first_key, last_key, offset, len)` of one mini-block in the rare-plane directory.
@@ -61,23 +65,23 @@ pub struct RareCarrierCall {
 /// A rare site: sorted carriers plus rank-aligned packed attribute planes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RareSiteEntry {
-    site_key: u32,
-    carriers: SmallVec<[u16; 4]>,
-    hom_alt: SmallVec<[u8; 4]>,
-    phased: SmallVec<[u8; 4]>,
-    pass: SmallVec<[u8; 4]>,
-    gq_nibbles: SmallVec<[u8; 4]>,
+    pub(super) site_key: u32,
+    pub(super) carriers: SmallVec<[u16; 4]>,
+    pub(super) hom_alt: SmallVec<[u8; 4]>,
+    pub(super) phased: SmallVec<[u8; 4]>,
+    pub(super) pass: SmallVec<[u8; 4]>,
+    pub(super) gq_nibbles: SmallVec<[u8; 4]>,
 }
 
-fn bit_bytes(k: usize) -> usize {
+pub(super) const fn bit_bytes(k: usize) -> usize {
     k.div_ceil(8)
 }
 
-fn nibble_bytes(k: usize) -> usize {
+pub(super) const fn nibble_bytes(k: usize) -> usize {
     k.div_ceil(2)
 }
 
-fn get_bit(plane: &[u8], rank: usize) -> bool {
+pub(super) fn get_bit(plane: &[u8], rank: usize) -> bool {
     plane
         .get(rank / 8)
         .is_some_and(|byte| (byte >> (rank % 8)) & 1 == 1)
@@ -89,13 +93,13 @@ fn set_bit(plane: &mut [u8], rank: usize) {
     }
 }
 
-fn get_nibble(plane: &[u8], rank: usize) -> u8 {
+pub(super) fn get_nibble(plane: &[u8], rank: usize) -> u8 {
     plane
         .get(rank / 2)
         .map_or(0, |byte| (byte >> ((rank % 2) * 4)) & 0x0F)
 }
 
-fn padding_is_zero_bits(plane: &[u8], k: usize) -> bool {
+pub(super) fn padding_is_zero_bits(plane: &[u8], k: usize) -> bool {
     let used = k % 8;
     used == 0 || plane.last().is_none_or(|last| last >> used == 0)
 }
@@ -117,8 +121,8 @@ impl RareSiteEntry {
                 calls.len()
             )));
         }
-        let mut sorted: Vec<RareCarrierCall> = calls.to_vec();
-        sorted.sort_by_key(|c| c.subject);
+        let mut sorted: SmallVec<[RareCarrierCall; 8]> = SmallVec::from_slice(calls);
+        sorted.sort_unstable_by_key(|c| c.subject);
         if sorted
             .windows(2)
             .any(|w| w.first().map(|c| c.subject) == w.get(1).map(|c| c.subject))
@@ -215,138 +219,23 @@ impl RareSiteEntry {
     pub fn carrier_bitmap(&self) -> Bitmap {
         self.carriers.iter().map(|&s| u32::from(s)).collect()
     }
-
-    fn encode_payload(&self, w: &mut WireWriter) -> Result<(), CoreError> {
-        write_u16_gaps(w, &self.carriers)?;
-        w.write_raw(&self.hom_alt);
-        w.write_raw(&self.phased);
-        w.write_raw(&self.pass);
-        w.write_raw(&self.gq_nibbles);
-        Ok(())
-    }
-
-    fn decode_payload(site_key: u32, cur: &mut WireCursor<'_>) -> Result<Self, CoreError> {
-        let carriers = read_u16_gaps(cur)?;
-        let k = carriers.len();
-        if k == 0 || k >= usize::try_from(COMMON_PLANE_THRESHOLD).unwrap_or(usize::MAX) {
-            return Err(codec_err(format!("rare site {site_key} has invalid k {k}")));
-        }
-        let mut planes: [SmallVec<[u8; 4]>; 3] = Default::default();
-        for plane in &mut planes {
-            let raw = cur.read_slice(bit_bytes(k))?;
-            if !padding_is_zero_bits(raw, k) {
-                return Err(codec_err("non-zero padding bits in rare bitplane"));
-            }
-            *plane = SmallVec::from_slice(raw);
-        }
-        let gq_raw = cur.read_slice(nibble_bytes(k))?;
-        if k % 2 == 1 && gq_raw.last().is_some_and(|b| b >> 4 != 0) {
-            return Err(codec_err("non-zero padding nibble in rare GQ plane"));
-        }
-        let [hom_alt, phased, pass] = planes;
-        Ok(Self {
-            site_key,
-            carriers: SmallVec::from_vec(carriers),
-            hom_alt,
-            phased,
-            pass,
-            gq_nibbles: SmallVec::from_slice(gq_raw),
-        })
-    }
-
-    fn payload_len(&self) -> Result<usize, CoreError> {
-        let mut w = WireWriter::new();
-        self.encode_payload(&mut w)?;
-        Ok(w.len())
-    }
 }
 
-/// One offset-indexed mini-block: `u16 count | count × (u32 site_key, u16 offset) | payload`.
+/// Columnar multi-site rare mini-block (`< 32 KiB`) with `32`-site checkpoints.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RareMiniBlock {
     /// Entries in strictly increasing `site_key` order.
     pub entries: Vec<RareSiteEntry>,
 }
 
-fn index_record(index: &[u8], i: usize) -> Option<(u32, usize)> {
-    let start = i.checked_mul(INDEX_RECORD_LEN)?;
-    let rec = index.get(start..start.checked_add(INDEX_RECORD_LEN)?)?;
-    let (key, off) = rec.split_at_checked(4)?;
-    let key = u32::from_le_bytes(<[u8; 4]>::try_from(key).ok()?);
-    let off = u16::from_le_bytes(<[u8; 2]>::try_from(off).ok()?);
-    Some((key, usize::from(off)))
-}
-
 impl RareMiniBlock {
-    /// Encodes the mini-block.
+    /// Encodes the mini-block in columnar multi-site v2 layout.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if keys are not strictly increasing or the encoded size
     /// would reach [`MAX_RARE_MINIBLOCK_BYTES`].
     pub fn encode_wire(&self) -> Result<Vec<u8>, CoreError> {
-        let count = u16::try_from(self.entries.len())
-            .map_err(|_| codec_err("too many entries in rare mini-block"))?;
-        let mut payload = WireWriter::new();
-        let mut index = WireWriter::new();
-        let mut prev: Option<u32> = None;
-        for entry in &self.entries {
-            if prev.is_some_and(|p| entry.site_key <= p) {
-                return Err(codec_err("rare mini-block keys must strictly increase"));
-            }
-            prev = Some(entry.site_key);
-            let offset = u16::try_from(payload.len())
-                .map_err(|_| codec_err("rare mini-block exceeds 32 KiB"))?;
-            index.write_u32(entry.site_key);
-            index.write_u16(offset);
-            entry.encode_payload(&mut payload)?;
-        }
-        let mut w = WireWriter::with_capacity(2 + index.len() + payload.len());
-        w.write_u16(count);
-        w.write_raw(index.as_slice());
-        w.write_raw(payload.as_slice());
-        if w.len() >= MAX_RARE_MINIBLOCK_BYTES {
-            return Err(codec_err(format!(
-                "rare mini-block of {} bytes violates < {MAX_RARE_MINIBLOCK_BYTES} limit",
-                w.len()
-            )));
-        }
-        Ok(w.into_bytes())
-    }
-
-    fn split(bytes: &[u8]) -> Result<(usize, &[u8], &[u8]), CoreError> {
-        if bytes.len() >= MAX_RARE_MINIBLOCK_BYTES {
-            return Err(codec_err("rare mini-block exceeds 32 KiB"));
-        }
-        let mut cur = WireCursor::new(bytes);
-        let count = usize::from(cur.read_u16()?);
-        let index = cur.read_slice(count.saturating_mul(INDEX_RECORD_LEN))?;
-        let payload = cur.read_slice(cur.remaining())?;
-        Ok((count, index, payload))
-    }
-
-    fn entry_at(
-        count: usize,
-        index: &[u8],
-        payload: &[u8],
-        i: usize,
-    ) -> Result<RareSiteEntry, CoreError> {
-        let (key, start) = index_record(index, i).ok_or_else(|| codec_err("bad rare index"))?;
-        let end = if i + 1 < count {
-            index_record(index, i + 1)
-                .ok_or_else(|| codec_err("bad rare index"))?
-                .1
-        } else {
-            payload.len()
-        };
-        let slice = payload
-            .get(start..end)
-            .ok_or_else(|| codec_err("rare index offset out of range"))?;
-        let mut cur = WireCursor::new(slice);
-        let entry = RareSiteEntry::decode_payload(key, &mut cur)?;
-        if !cur.is_eof() {
-            return Err(codec_err("trailing bytes in rare site payload"));
-        }
-        Ok(entry)
+        encode_miniblock(&self.entries)
     }
 
     /// Decodes a mini-block written by [`Self::encode_wire`].
@@ -354,43 +243,17 @@ impl RareMiniBlock {
     /// # Errors
     /// Returns a wire or codec error for malformed input.
     pub fn decode_wire(bytes: &[u8]) -> Result<Self, CoreError> {
-        let (count, index, payload) = Self::split(bytes)?;
-        if count > 0 && index_record(index, 0).map(|(_, off)| off) != Some(0) {
-            return Err(codec_err("first rare index offset must be zero"));
-        }
-        let mut entries: Vec<RareSiteEntry> = Vec::with_capacity(count);
-        for i in 0..count {
-            let entry = Self::entry_at(count, index, payload, i)?;
-            if entries.last().is_some_and(|p| entry.site_key <= p.site_key) {
-                return Err(codec_err("rare mini-block keys must strictly increase"));
-            }
-            entries.push(entry);
-        }
-        if count == 0 && !payload.is_empty() {
-            return Err(codec_err("trailing payload in empty rare mini-block"));
-        }
-        Ok(Self { entries })
+        Ok(Self {
+            entries: decode_miniblock(bytes)?,
+        })
     }
 
-    /// Binary-searches the offset index and decodes only the matching site.
+    /// Binary-searches the `32`-site checkpoint index and decodes only the matching site.
     ///
     /// # Errors
     /// Returns a wire or codec error for malformed input.
     pub fn lookup_in_wire(bytes: &[u8], site_key: u32) -> Result<Option<RareSiteEntry>, CoreError> {
-        let (count, index, payload) = Self::split(bytes)?;
-        let (mut lo, mut hi) = (0_usize, count);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let (key, _) = index_record(index, mid).ok_or_else(|| codec_err("bad rare index"))?;
-            match key.cmp(&site_key) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => {
-                    return Self::entry_at(count, index, payload, mid).map(Some);
-                }
-            }
-        }
-        Ok(None)
+        lookup_in_miniblock(bytes, site_key)
     }
 }
 
@@ -402,28 +265,27 @@ impl RareMiniBlock {
 pub struct RarePlaneCodec;
 
 impl RarePlaneCodec {
-    /// Greedily groups strictly increasing entries into mini-blocks under the size limit.
+    /// Greedily groups strictly increasing entries into `< 32 KiB` columnar mini-blocks.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if keys are not strictly increasing.
     pub fn pack_miniblocks(entries: &[RareSiteEntry]) -> Result<Vec<RareMiniBlock>, CoreError> {
         let mut blocks: Vec<RareMiniBlock> = Vec::new();
         let mut current = RareMiniBlock::default();
-        let mut size: usize = 2;
-        let mut prev: Option<u32> = None;
+        let mut estimator = PackEstimator::default();
+        let mut prev_global: Option<u32> = None;
+        let mut prev_in_block: Option<u32> = None;
         for entry in entries {
-            if prev.is_some_and(|p| entry.site_key <= p) {
+            if prev_global.is_some_and(|p| entry.site_key <= p) {
                 return Err(codec_err("rare plane keys must strictly increase"));
             }
-            prev = Some(entry.site_key);
-            let cost = INDEX_RECORD_LEN + entry.payload_len()?;
-            if !current.entries.is_empty()
-                && (size + cost >= MAX_RARE_MINIBLOCK_BYTES || current.entries.len() == 0xFFFF)
-            {
+            prev_global = Some(entry.site_key);
+            if !estimator.can_accept_and_add(entry, prev_in_block) {
                 blocks.push(std::mem::take(&mut current));
-                size = 2;
+                estimator = PackEstimator::default();
+                let _ = estimator.can_accept_and_add(entry, None);
             }
-            size += cost;
+            prev_in_block = Some(entry.site_key);
             current.entries.push(entry.clone());
         }
         if !current.entries.is_empty() {
@@ -438,7 +300,7 @@ impl RarePlaneCodec {
     /// Returns a validation or framing error.
     pub fn encode(entries: &[RareSiteEntry]) -> Result<Vec<u8>, CoreError> {
         let blocks = Self::pack_miniblocks(entries)?;
-        let mut directory = WireWriter::new();
+        let mut directory = WireWriter::with_capacity(blocks.len() * DIRECTORY_RECORD_LEN);
         let mut data = WireWriter::new();
         for block in &blocks {
             let bytes = block.encode_wire()?;
@@ -458,7 +320,7 @@ impl RarePlaneCodec {
             })?);
             data.write_raw(&bytes);
         }
-        let mut w = WireWriter::new();
+        let mut w = WireWriter::with_capacity(8 + directory.len() + data.len());
         write_tag(&mut w, RARE_PLANE_TAG);
         write_len(&mut w, blocks.len(), "rare mini-block count")?;
         w.write_raw(directory.as_slice());
@@ -518,7 +380,7 @@ impl RarePlaneCodec {
         Ok(out)
     }
 
-    /// Looks up one site via directory and mini-block binary search.
+    /// Looks up one site via directory and mini-block checkpoint binary search.
     ///
     /// # Errors
     /// Returns a wire or codec error for malformed input.

@@ -1,67 +1,70 @@
-//! `Crypt4GH`-compatible segmented AEAD envelope encryption with GDPR crypto-shredding.
+//! `WARPENC1` segmented AEAD envelope encryption with AAD binding and GDPR crypto-shredding.
 //!
-//! Each envelope carries a fresh random 32-byte data-encryption key (DEK) wrapped
-//! under the subject's 32-byte key-encryption key (KEK) with `ChaCha20-Poly1305`.
-//! The plaintext is split into 64-KiB segments that authenticate independently.
-//! Segment `i` uses the nonce `base_nonce XOR le_bytes(i)` (first 8 bytes), so a
-//! random per-envelope base nonce plus a unique DEK guarantees zero nonce reuse.
-//! Each segment's AEAD associated data binds the full envelope header, the
-//! segment index, and a final-segment flag, preventing reordering, splicing, and
-//! truncation.
+//! Warptile uses a 64-KiB segmented `ChaCha20-Poly1305` symmetric envelope format identified by
+//! [`MAGIC_WARPENC_V1`] (`*b"WARPENC1"`). Although inspired by GA4GH `Crypt4GH`'s 64-KiB segmented
+//! data framing, Warptile wraps per-capsule DEKs directly under symmetric per-subject KEKs (for
+//! O(1) biobank GDPR crypto-shredding) rather than X25519 recipient packets; the distinct
+//! `WARPENC1` magic ensures these envelopes never collide with external `crypt4gh` CLI tools.
+//!
+//! Each envelope generates a fresh random 32-byte data-encryption key (DEK) wrapped under the
+//! subject's 32-byte key-encryption key (KEK) with `ChaCha20-Poly1305`. Plaintext is split into
+//! 64-KiB segments that authenticate independently. Segment `i` derives nonce
+//! `base_nonce XOR le_bytes(i)` (first 8 bytes), guaranteeing zero nonce reuse under a unique
+//! per-envelope `(DEK, base_nonce)` pair.
+//!
+//! Both the DEK-wrap AEAD tag and every segment's AEAD tag cryptographically bind the envelope
+//! header, segment index, final-segment flag, and caller-supplied Additional Authenticated Data
+//! (`aad`, e.g. `callset_id || section_id`), preventing segment reordering, truncation, and
+//! cross-section or cross-callset ciphertext splicing.
 //!
 //! Envelope layout (little-endian, 108-byte header):
 //!
 //! | Size | Field |
 //! | --- | --- |
-//! | `8` | magic `crypt4gh` |
+//! | `8` | magic `WARPENC1` ([`MAGIC_WARPENC_V1`]) |
 //! | `4` | version (`1`) |
 //! | `8` | `GlobalSubjectId` |
 //! | `12` | DEK wrap nonce |
-//! | `48` | wrapped DEK (`32` ciphertext + `16` tag) |
+//! | `48` | wrapped DEK (`32` ciphertext + `16` Poly1305 tag) |
 //! | `12` | segment base nonce |
 //! | `8` | plaintext length |
 //! | `4` | segment size (`65536`) |
 //! | `4` | segment count |
 //!
-//! followed by `segment_count` segments of `ciphertext || 16-byte tag`.
+//! followed by `segment_count` segments of `ciphertext || 16-byte Poly1305 tag`.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
-use chacha20poly1305::aead::rand_core::RngCore as _;
-use chacha20poly1305::aead::{Aead as _, KeyInit as _, OsRng, Payload};
+use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+pub use warptile_core::wire::MAGIC_WARPENC_V1;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId};
+use zeroize::{Zeroize as _, Zeroizing};
 
-/// `Crypt4GH` magic prefix.
-pub const CRYPT4GH_MAGIC: [u8; 8] = *b"crypt4gh";
+pub use crate::keyring_file::{FileEnvelopeKeyring, MAGIC_KEYRING_V1};
+
+/// `WARPENC1` envelope magic prefix (`*b"WARPENC1"`).
+pub const WARPENC_MAGIC: [u8; 8] = MAGIC_WARPENC_V1;
 /// Envelope format version.
 pub const ENVELOPE_VERSION: u32 = 1;
-/// Plaintext segment size in bytes (`64 KiB`, matching `Crypt4GH`).
+/// Plaintext segment size in bytes (`64 KiB`).
 pub const ENVELOPE_SEGMENT_SIZE: usize = 65_536;
 /// Poly1305 authentication tag length in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
 /// Fixed envelope header length in bytes.
 pub const ENVELOPE_HEADER_LEN: usize = 108;
 
-/// Byte offset of the wrap nonce (end of the DEK-wrap associated data).
-const WRAP_AAD_LEN: usize = 20;
+/// Byte offset of the wrap nonce (end of the 20-byte header prefix bound into DEK-wrap AAD).
+const WRAP_PREFIX_LEN: usize = 20;
 /// Segment size as a wire `u32`.
 const SEGMENT_SIZE_U32: u32 = 65_536;
 
-/// Fills `buf` with operating-system randomness.
-fn fill_random(buf: &mut [u8]) -> Result<(), CoreError> {
-    OsRng
-        .try_fill_bytes(buf)
-        .map_err(|e| CoreError::Storage(format!("OS randomness unavailable: {e}")))
-}
-
-/// Overwrites key material with zeros in a way the optimizer must preserve.
-fn wipe(key: &mut [u8; 32]) {
-    key.fill(0);
-    std::hint::black_box(&key);
+/// Fills `buf` with operating-system cryptographic randomness.
+pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), CoreError> {
+    getrandom::fill(buf).map_err(|e| CoreError::Storage(format!("OS randomness unavailable: {e}")))
 }
 
 fn cipher_for(key: &[u8; 32]) -> Result<ChaCha20Poly1305, CoreError> {
@@ -78,16 +81,40 @@ fn segment_nonce(base: [u8; 12], index: u32) -> [u8; 12] {
     nonce
 }
 
-/// Builds the associated data for segment `index`.
-fn segment_aad(header: &[u8], index: u32, last: bool) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(header.len().saturating_add(5));
-    aad.extend_from_slice(header);
-    aad.extend_from_slice(&index.to_le_bytes());
-    aad.push(u8::from(last));
+/// Builds the domain-separated AEAD AAD for wrapping/unwrapping the per-envelope DEK.
+fn build_wrap_aad(prefix_20b: &[u8], caller_aad: &[u8]) -> Vec<u8> {
+    let aad_len = u64::try_from(caller_aad.len()).unwrap_or(u64::MAX);
+    let mut aad = Vec::with_capacity(
+        prefix_20b
+            .len()
+            .saturating_add(8)
+            .saturating_add(caller_aad.len()),
+    );
+    aad.extend_from_slice(prefix_20b);
+    aad.extend_from_slice(&aad_len.to_le_bytes());
+    aad.extend_from_slice(caller_aad);
     aad
 }
 
-/// Seals `plaintext` for `subject` under `kek` into a segmented envelope.
+/// Builds the domain-separated AEAD AAD for segment `index`, binding header, segment index,
+/// final-segment marker, and caller AAD (`callset_id || section_id`).
+fn build_segment_aad(header: &[u8], index: u32, last: bool, caller_aad: &[u8]) -> Vec<u8> {
+    let aad_len = u64::try_from(caller_aad.len()).unwrap_or(u64::MAX);
+    let mut aad = Vec::with_capacity(
+        header
+            .len()
+            .saturating_add(13)
+            .saturating_add(caller_aad.len()),
+    );
+    aad.extend_from_slice(header);
+    aad.extend_from_slice(&index.to_le_bytes());
+    aad.push(u8::from(last));
+    aad.extend_from_slice(&aad_len.to_le_bytes());
+    aad.extend_from_slice(caller_aad);
+    aad
+}
+
+/// Seals `plaintext` for `subject` under `kek` into a segmented `WARPENC1` envelope (empty AAD).
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] if randomness is unavailable, [`CoreError::IntegerOverflow`]
@@ -97,15 +124,35 @@ pub fn seal_envelope(
     subject: GlobalSubjectId,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
-    let mut dek = [0_u8; 32];
+    seal_envelope_with_aad(kek, subject, plaintext, &[])
+}
+
+/// Heap-pinned 32-byte key whose allocation is volatile-zeroized in place before deallocation.
+pub(crate) type BoxedKey = Box<Zeroizing<[u8; 32]>>;
+
+pub(crate) fn new_boxed_key() -> BoxedKey {
+    Box::new(Zeroizing::new([0_u8; 32]))
+}
+
+/// Seals `plaintext` for `subject` under `kek` into a segmented `WARPENC1` envelope, binding
+/// explicit Additional Authenticated Data `aad` into both DEK-wrap and per-segment AEAD tags.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] if randomness is unavailable, [`CoreError::IntegerOverflow`]
+/// for oversized inputs, or [`CoreError::DecryptionFailed`] if the AEAD rejects an operation.
+pub fn seal_envelope_with_aad(
+    kek: &[u8; 32],
+    subject: GlobalSubjectId,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let mut dek = new_boxed_key();
     let mut wrap_nonce = [0_u8; 12];
     let mut base_nonce = [0_u8; 12];
-    fill_random(&mut dek)?;
+    fill_random(dek.as_mut_slice())?;
     fill_random(&mut wrap_nonce)?;
     fill_random(&mut base_nonce)?;
-    let result = seal_with_dek(kek, &dek, subject, wrap_nonce, base_nonce, plaintext);
-    wipe(&mut dek);
-    result
+    seal_with_dek(kek, &dek, subject, wrap_nonce, base_nonce, plaintext, aad)
 }
 
 fn seal_with_dek(
@@ -115,6 +162,7 @@ fn seal_with_dek(
     wrap_nonce: [u8; 12],
     base_nonce: [u8; 12],
     plaintext: &[u8],
+    caller_aad: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
     let overflow = |context| CoreError::IntegerOverflow { context };
     let segment_count = plaintext.len().div_ceil(ENVELOPE_SEGMENT_SIZE).max(1);
@@ -128,10 +176,10 @@ fn seal_with_dek(
             .saturating_add(ENVELOPE_HEADER_LEN)
             .saturating_add(segment_count.saturating_mul(AEAD_TAG_LEN)),
     );
-    w.write_raw(&CRYPT4GH_MAGIC);
+    w.write_raw(&WARPENC_MAGIC);
     w.write_u32(ENVELOPE_VERSION);
     w.write_u64(subject.0);
-    let wrap_aad = w.as_slice().to_vec();
+    let wrap_aad = build_wrap_aad(w.as_slice(), caller_aad);
     w.write_raw(&wrap_nonce);
     let wrapped = cipher_for(kek)?
         .encrypt(
@@ -154,12 +202,13 @@ fn seal_with_dek(
     for index in 0..segment_count_u32 {
         let chunk = chunks.next().unwrap_or_default();
         let last = index.saturating_add(1) == segment_count_u32;
+        let seg_aad = build_segment_aad(&header, index, last, caller_aad);
         let sealed = cipher
             .encrypt(
                 &Nonce::from(segment_nonce(base_nonce, index)),
                 Payload {
                     msg: chunk,
-                    aad: &segment_aad(&header, index, last),
+                    aad: &seg_aad,
                 },
             )
             .map_err(|_| CoreError::DecryptionFailed("segment seal failed".to_owned()))?;
@@ -186,7 +235,7 @@ fn parse_header(envelope: &[u8]) -> Result<(EnvelopeHeader<'_>, &[u8]), CoreErro
     }
     let (raw, body) = envelope.split_at(ENVELOPE_HEADER_LEN);
     let mut cur = WireCursor::new(raw);
-    cur.expect_magic(CRYPT4GH_MAGIC)?;
+    cur.expect_magic(WARPENC_MAGIC)?;
     if cur.read_u32()? != ENVELOPE_VERSION {
         return Err(bad("unsupported envelope version"));
     }
@@ -221,7 +270,7 @@ fn parse_header(envelope: &[u8]) -> Result<(EnvelopeHeader<'_>, &[u8]), CoreErro
     Ok((header, body))
 }
 
-/// Returns the subject recorded in an envelope header without decrypting it.
+/// Returns the subject recorded in a `WARPENC1` envelope header without decrypting it.
 ///
 /// # Errors
 /// Returns [`CoreError::DecryptionFailed`] or [`CoreError::InvalidMagic`] for malformed input.
@@ -229,15 +278,29 @@ pub fn envelope_subject(envelope: &[u8]) -> Result<GlobalSubjectId, CoreError> {
     parse_header(envelope).map(|(header, _)| header.subject)
 }
 
-/// Opens an envelope sealed by [`seal_envelope`] for `subject` under `kek`.
+/// Opens a `WARPENC1` envelope sealed by [`seal_envelope`] for `subject` under `kek` (empty AAD).
 ///
 /// # Errors
 /// Returns [`CoreError::DecryptionFailed`] on subject mismatch, malformed framing, or any
-/// authentication failure (tampering, truncation, wrong key).
+/// authentication failure (tampering, truncation, wrong key, or non-empty AAD).
 pub fn open_envelope(
     kek: &[u8; 32],
     subject: GlobalSubjectId,
     envelope: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    open_envelope_with_aad(kek, subject, envelope, &[])
+}
+
+/// Opens a `WARPENC1` envelope sealed by [`seal_envelope_with_aad`], verifying `aad`.
+///
+/// # Errors
+/// Returns [`CoreError::DecryptionFailed`] on subject mismatch, AAD mismatch, malformed framing,
+/// or any AEAD tag authentication failure.
+pub fn open_envelope_with_aad(
+    kek: &[u8; 32],
+    subject: GlobalSubjectId,
+    envelope: &[u8],
+    aad: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
     let (header, body) = parse_header(envelope)?;
     if header.subject != subject {
@@ -246,65 +309,71 @@ pub fn open_envelope(
             header.subject
         )));
     }
-    let wrap_aad = header.raw.get(..WRAP_AAD_LEN).unwrap_or_default();
-    let mut dek_vec = cipher_for(kek)?
-        .decrypt(
-            &Nonce::from(header.wrap_nonce),
-            Payload {
-                msg: header.wrapped_dek,
-                aad: wrap_aad,
-            },
-        )
-        .map_err(|_| CoreError::DecryptionFailed("DEK unwrap authentication failed".to_owned()))?;
-    let mut dek = <[u8; 32]>::try_from(dek_vec.as_slice())
-        .map_err(|_| CoreError::DecryptionFailed("unwrapped DEK has wrong length".to_owned()))?;
-    dek_vec.fill(0);
-    let result = open_segments(&dek, &header, body);
-    wipe(&mut dek);
-    result
+    let wrap_prefix = header.raw.get(..WRAP_PREFIX_LEN).unwrap_or_default();
+    let wrap_aad = build_wrap_aad(wrap_prefix, aad);
+    let dek_vec = Zeroizing::new(
+        cipher_for(kek)?
+            .decrypt(
+                &Nonce::from(header.wrap_nonce),
+                Payload {
+                    msg: header.wrapped_dek,
+                    aad: &wrap_aad,
+                },
+            )
+            .map_err(|_| {
+                CoreError::DecryptionFailed("DEK unwrap authentication failed".to_owned())
+            })?,
+    );
+    if dek_vec.len() != 32 {
+        return Err(CoreError::DecryptionFailed(
+            "unwrapped DEK has wrong length".to_owned(),
+        ));
+    }
+    let mut dek = new_boxed_key();
+    dek.copy_from_slice(&dek_vec);
+    open_segments(&dek, &header, body, aad)
 }
 
 fn open_segments(
     dek: &[u8; 32],
     header: &EnvelopeHeader<'_>,
     body: &[u8],
+    caller_aad: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
     let cipher = cipher_for(dek)?;
-    let mut out = Vec::with_capacity(header.plain_len);
+    let mut out = Zeroizing::new(Vec::with_capacity(header.plain_len));
     let mut sealed_chunks = body.chunks(ENVELOPE_SEGMENT_SIZE.saturating_add(AEAD_TAG_LEN));
     for index in 0..header.segment_count {
         let sealed = sealed_chunks.next().ok_or_else(|| {
             CoreError::DecryptionFailed(format!("envelope segment {index} missing"))
         })?;
         let last = index.saturating_add(1) == header.segment_count;
-        let plain = cipher
-            .decrypt(
-                &Nonce::from(segment_nonce(header.base_nonce, index)),
-                Payload {
-                    msg: sealed,
-                    aad: &segment_aad(header.raw, index, last),
-                },
-            )
-            .map_err(|_| {
-                CoreError::DecryptionFailed(format!("segment {index} authentication failed"))
-            })?;
+        let seg_aad = build_segment_aad(header.raw, index, last, caller_aad);
+        let plain = Zeroizing::new(
+            cipher
+                .decrypt(
+                    &Nonce::from(segment_nonce(header.base_nonce, index)),
+                    Payload {
+                        msg: sealed,
+                        aad: &seg_aad,
+                    },
+                )
+                .map_err(|_| {
+                    CoreError::DecryptionFailed(format!("segment {index} authentication failed"))
+                })?,
+        );
         out.extend_from_slice(&plain);
     }
-    Ok(out)
+    Ok(std::mem::take(&mut *out))
 }
 
-/// One subject's KEK slot: active key material or a permanent shred tombstone.
-enum KekSlot {
-    Active([u8; 32]),
+/// One subject's KEK slot: heap-pinned zeroizing key material or a permanent shred tombstone.
+///
+/// Boxing `Zeroizing<[u8; 32]>` on the heap ensures `HashMap` table resizes move only the 8-byte
+/// heap pointer and never leave unzeroed copies of 32-byte KEKs in old bucket allocations.
+pub(crate) enum KekSlot {
+    Active(BoxedKey),
     Shredded,
-}
-
-impl Drop for KekSlot {
-    fn drop(&mut self) {
-        if let Self::Active(kek) = self {
-            wipe(kek);
-        }
-    }
 }
 
 /// Thread-safe in-memory per-subject KEK store with permanent shred tombstones.
@@ -353,10 +422,9 @@ impl InMemoryEnvelopeKeyring {
             Some(KekSlot::Shredded) => Err(CoreError::CryptoShredded(subject)),
             Some(KekSlot::Active(_)) => Ok(()),
             None => {
-                let mut kek = [0_u8; 32];
-                fill_random(&mut kek)?;
+                let mut kek = new_boxed_key();
+                fill_random(kek.as_mut_slice())?;
                 slots.insert(subject, KekSlot::Active(kek));
-                wipe(&mut kek);
                 Ok(())
             }
         }
@@ -367,16 +435,16 @@ impl InMemoryEnvelopeKeyring {
     /// # Errors
     /// Returns [`CoreError::CryptoShredded`] if the subject was shredded.
     pub fn import_kek(&self, subject: GlobalSubjectId, mut kek: [u8; 32]) -> Result<(), CoreError> {
+        let mut boxed = new_boxed_key();
+        boxed.copy_from_slice(&kek);
+        kek.zeroize();
+
         let mut slots = self.lock()?;
         if matches!(slots.get(&subject), Some(KekSlot::Shredded)) {
-            wipe(&mut kek);
             return Err(CoreError::CryptoShredded(subject));
         }
-        if let Some(KekSlot::Active(old)) = slots.get_mut(&subject) {
-            wipe(old);
-        }
-        slots.insert(subject, KekSlot::Active(kek));
-        wipe(&mut kek);
+        // Replacing an existing `KekSlot::Active` drops and zeroizes the old heap-boxed key.
+        drop(slots.insert(subject, KekSlot::Active(boxed)));
         Ok(())
     }
 
@@ -413,10 +481,7 @@ impl InMemoryEnvelopeKeyring {
     /// Returns [`CoreError::Storage`] if the keyring lock is poisoned.
     pub fn shred(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
         let mut slots = self.lock()?;
-        if let Some(KekSlot::Active(kek)) = slots.get_mut(&subject) {
-            wipe(kek);
-        }
-        slots.insert(subject, KekSlot::Shredded);
+        drop(slots.insert(subject, KekSlot::Shredded));
         Ok(())
     }
 
@@ -465,6 +530,28 @@ impl EnvelopeCryptor for ChaCha20EnvelopeCryptor {
             .with_kek(subject, |kek| open_envelope(kek, subject, envelope))
     }
 
+    fn encrypt_with_aad(
+        &self,
+        subject: GlobalSubjectId,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        self.keyring.with_kek(subject, |kek| {
+            seal_envelope_with_aad(kek, subject, plaintext, aad)
+        })
+    }
+
+    fn decrypt_with_aad(
+        &self,
+        subject: GlobalSubjectId,
+        envelope: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        self.keyring.with_kek(subject, |kek| {
+            open_envelope_with_aad(kek, subject, envelope, aad)
+        })
+    }
+
     fn shred_subject(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
         self.keyring.shred(subject)
     }
@@ -476,7 +563,11 @@ impl EnvelopeCryptor for ChaCha20EnvelopeCryptor {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENVELOPE_HEADER_LEN, segment_nonce};
+    use super::{
+        ENVELOPE_HEADER_LEN, WARPENC_MAGIC, open_envelope_with_aad, seal_envelope_with_aad,
+        segment_nonce,
+    };
+    use warptile_core::GlobalSubjectId;
 
     #[test]
     fn segment_nonces_are_unique_and_header_len_is_fixed() {
@@ -484,5 +575,21 @@ mod tests {
         assert_ne!(segment_nonce(base, 0), segment_nonce(base, 1));
         assert_eq!(segment_nonce(base, 0), base);
         assert_eq!(ENVELOPE_HEADER_LEN, 8 + 4 + 8 + 12 + 48 + 12 + 8 + 4 + 4);
+        assert_eq!(&WARPENC_MAGIC, b"WARPENC1");
+    }
+
+    #[test]
+    fn aad_mismatch_is_rejected() {
+        let kek = [0x5A; 32];
+        let subject = GlobalSubjectId(7);
+        let sealed = seal_envelope_with_aad(&kek, subject, b"genomic-section", b"cs1:sec2")
+            .unwrap_or_default();
+        assert_eq!(
+            open_envelope_with_aad(&kek, subject, &sealed, b"cs1:sec2").ok(),
+            Some(b"genomic-section".to_vec())
+        );
+        assert!(open_envelope_with_aad(&kek, subject, &sealed, b"cs1:sec3").is_err());
+        assert!(open_envelope_with_aad(&kek, subject, &sealed, b"cs9:sec2").is_err());
+        assert!(open_envelope_with_aad(&kek, subject, &sealed, b"").is_err());
     }
 }

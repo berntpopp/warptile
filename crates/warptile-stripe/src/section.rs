@@ -1,19 +1,27 @@
 //! One sparse `(SubjectStripeId, ModalitySlot)` germline section of a `.wtl` Super-Tile.
+//!
+//! Integrates [`CallabilityPlane`] (`WBSI`), Common/Rare site planes (`WCMP` / `WRAR`),
+//! interval-based [`SpanningDeletionPlane`] (`WSDP`) alongside point [`StarEntry`] records,
+//! and compact `allele_idx: u32`-keyed [`warptile_codec::WitnessPlane`] (`WWIT`) witness
+//! compression.
+
+use std::collections::HashSet;
 
 use croaring::Bitmap;
-use warptile_core::wire::{WireCursor, WireWriter};
+pub use warptile_codec::{
+    LocusPloidyMasks, SpanningDeletionBuilder, SpanningDeletionPlane, locus_an_summary,
+    locus_an_summary_masked,
+};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigId, CoreError, LocalSubjectId, LogHeteroplasmy, ModalitySlot,
-    PloidyException, SubjectStripeId, SubthresholdWitness, WindowId,
+    CallabilityBand, CoreError, LocalSubjectId, LogHeteroplasmy, ModalitySlot, PloidyException,
+    SubjectStripeId, SubthresholdWitness, WindowId,
 };
 
-use crate::bitset::StripeBitset;
+use crate::bitset::{EMPTY_STRIPE_BITSET, StripeBitset};
 use crate::callability::CallabilityPlane;
 use crate::cascade::ModalityCallabilityInputs;
-use crate::planes::{SitePlane, decode_sites, encode_sites};
-use crate::wirefmt::{
-    check_local_bitmap, read_bitmap, read_count, read_uid, write_bitmap, write_count, write_uid,
-};
+use crate::cascade_kernel::BorrowedModalityInputs;
+use crate::planes::SitePlane;
 
 /// Spanning-deletion (`*`) carriers at one locus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +54,21 @@ pub struct WitnessEntry {
     pub local: LocalSubjectId,
     /// Witness record.
     pub witness: SubthresholdWitness,
+}
+
+/// Compact 12-byte witness record referencing an allele by Super-Tile `allele_idx: u32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CompactWitness {
+    /// Super-Tile allele directory index.
+    pub allele_idx: u32,
+    /// Stripe-local subject.
+    pub local: LocalSubjectId,
+    /// Supporting alternate read count.
+    pub ad_alt: u16,
+    /// Total read depth.
+    pub dp: u16,
+    /// Variant allele fraction in basis points (`300 == 3.00%`).
+    pub vaf_bps: u16,
 }
 
 /// Targeted-assay resolution pass mask at one probed locus.
@@ -83,11 +106,13 @@ pub struct ModalitySection {
     pub callability: CallabilityPlane,
     /// Common / Rare genotype planes.
     pub sites: Vec<SitePlane>,
-    /// Spanning-deletion planes.
+    /// Interval-based `4 kb`-checkpointed spanning-deletion plane (`WSDP`).
+    pub spanning_deletions: SpanningDeletionPlane,
+    /// Point-locus spanning-deletion entries.
     pub stars: Vec<StarEntry>,
     /// Sparse ploidy exceptions.
     pub ploidy: Vec<PloidyExceptionEntry>,
-    /// Sub-threshold witnesses.
+    /// Sub-threshold witnesses (compressed via `allele_idx: u32` `WitnessPlane` on `.wtl` wire).
     pub witnesses: Vec<WitnessEntry>,
     /// Targeted resolution masks.
     pub targeted: Vec<TargetedResolution>,
@@ -95,14 +120,52 @@ pub struct ModalitySection {
     pub heteroplasmy: Vec<HeteroplasmyEntry>,
 }
 
-fn ploidy_from_u8(value: u8) -> Result<PloidyException, CoreError> {
-    match value {
-        0 => Ok(PloidyException::ZeroCopy),
-        1 => Ok(PloidyException::Haploid),
-        2 => Ok(PloidyException::Diploid),
-        other => Err(CoreError::Codec(format!(
-            "invalid ploidy exception {other}"
-        ))),
+/// Lazy heap-on-demand scratch buffers for single-locus queries (zeroing only populated masks).
+#[derive(Default)]
+pub(crate) struct SparseSectionScratch {
+    pub(crate) modality: Option<ModalitySlot>,
+    pub(crate) tech_pass: bool,
+    pub(crate) scope_mask: Option<Box<StripeBitset>>,
+    pub(crate) ref_pass_mask: Option<Box<StripeBitset>>,
+    pub(crate) targeted_res: Option<Box<StripeBitset>>,
+    pub(crate) het: Option<Box<StripeBitset>>,
+    pub(crate) hom: Option<Box<StripeBitset>>,
+    pub(crate) star_het: Option<Box<StripeBitset>>,
+    pub(crate) star_hom: Option<Box<StripeBitset>>,
+    pub(crate) ploidy_zero: Option<Box<StripeBitset>>,
+    pub(crate) ploidy_haploid: Option<Box<StripeBitset>>,
+    pub(crate) ploidy_diploid: Option<Box<StripeBitset>>,
+    pub(crate) has_ploidy_exc: bool,
+}
+
+impl SparseSectionScratch {
+    pub(crate) fn as_borrowed(&self) -> Option<BorrowedModalityInputs<'_>> {
+        let modality = self.modality?;
+        Some(BorrowedModalityInputs {
+            modality,
+            tech_mappability_and_site_pass: self.tech_pass,
+            assay_scope_mask: self.scope_mask.as_deref().unwrap_or(&EMPTY_STRIPE_BITSET),
+            sample_ref_pass_mask: self
+                .ref_pass_mask
+                .as_deref()
+                .unwrap_or(&EMPTY_STRIPE_BITSET),
+            locus_pass_mask: None,
+            is_targeted_resolution_pass: self.targeted_res.as_deref(),
+            het_carriers: self.het.as_deref().unwrap_or(&EMPTY_STRIPE_BITSET),
+            hom_alt_carriers: self.hom.as_deref().unwrap_or(&EMPTY_STRIPE_BITSET),
+            star_het: self.star_het.as_deref().unwrap_or(&EMPTY_STRIPE_BITSET),
+            star_hom: self.star_hom.as_deref().unwrap_or(&EMPTY_STRIPE_BITSET),
+            ploidy_zero: self.ploidy_zero.as_deref().unwrap_or(&EMPTY_STRIPE_BITSET),
+            ploidy_haploid: self
+                .ploidy_haploid
+                .as_deref()
+                .unwrap_or(&EMPTY_STRIPE_BITSET),
+            ploidy_diploid: self
+                .ploidy_diploid
+                .as_deref()
+                .unwrap_or(&EMPTY_STRIPE_BITSET),
+            known_no_ploidy_exc: !self.has_ploidy_exc,
+        })
     }
 }
 
@@ -121,12 +184,20 @@ impl ModalitySection {
             site_qc_fail: Bitmap::new(),
             callability,
             sites: Vec::new(),
+            spanning_deletions: SpanningDeletionPlane::default(),
             stars: Vec::new(),
             ploidy: Vec::new(),
             witnesses: Vec::new(),
             targeted: Vec::new(),
             heteroplasmy: Vec::new(),
         }
+    }
+
+    /// Attaches a built [`SpanningDeletionPlane`] to this section.
+    #[must_use]
+    pub fn with_spanning_deletions(mut self, plane: SpanningDeletionPlane) -> Self {
+        self.spanning_deletions = plane;
+        self
     }
 
     /// Returns `true` if the clipped `AssayScope` covers `pos_0based`.
@@ -137,10 +208,128 @@ impl ModalitySection {
             .any(|&(s, e)| pos_0based >= s && pos_0based < e)
     }
 
-    /// Site plane for `allele_idx`.
+    /// Site plane for `allele_idx` (uses binary search when `sites` is sorted by `allele_idx`).
     #[must_use]
     pub fn site(&self, allele_idx: u32) -> Option<&SitePlane> {
-        self.sites.iter().find(|s| s.allele_idx() == allele_idx)
+        let is_sorted = self
+            .sites
+            .windows(2)
+            .all(|pair| matches!(pair, [a, b] if a.allele_idx() < b.allele_idx()));
+        if is_sorted {
+            self.sites
+                .binary_search_by_key(&allele_idx, SitePlane::allele_idx)
+                .ok()
+                .and_then(|i| self.sites.get(i))
+        } else {
+            self.sites.iter().find(|s| s.allele_idx() == allele_idx)
+        }
+    }
+
+    /// Populates sparse scratch inputs for `allele_idx` at `pos_0based` without zeroing unused
+    /// `8-KiB` bitsets.
+    pub(crate) fn populate_sparse_at(
+        &self,
+        allele_idx: u32,
+        pos_0based: u32,
+        min_band: CallabilityBand,
+        out: &mut SparseSectionScratch,
+    ) -> Result<(), CoreError> {
+        *out = SparseSectionScratch {
+            modality: Some(self.modality),
+            tech_pass: true,
+            ..SparseSectionScratch::default()
+        };
+        if !self.scope_contains(pos_0based) {
+            return Ok(());
+        }
+        let window = self.callability.window();
+        let offset = u64::from(pos_0based).saturating_sub(window.start_pos_0based());
+        let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+        if self.site_qc_fail.contains(offset_u32) {
+            out.tech_pass = false;
+            return Ok(());
+        }
+        if let Some(t) = self.targeted.iter().find(|t| t.pos_0based == pos_0based) {
+            let mut mask = Box::new(StripeBitset::new());
+            mask.fill_from_roaring(&t.resolved)?;
+            out.targeted_res = Some(mask);
+        } else if self.modality.is_targeted() {
+            return Ok(());
+        }
+        let mut scope_mask = Box::new(StripeBitset::new());
+        scope_mask.fill_from_roaring(self.callability.active())?;
+        let mut ref_pass = Box::new(StripeBitset::new());
+        self.callability
+            .fill_ref_pass_mask(pos_0based, min_band, &mut ref_pass)?;
+        out.scope_mask = Some(scope_mask);
+        out.ref_pass_mask = Some(ref_pass);
+
+        if let Some(site) = self.site(allele_idx)
+            && site.k_stripe() > 0
+        {
+            if !site.hom_alt().is_empty() {
+                let mut hom = Box::new(StripeBitset::new());
+                hom.fill_from_roaring(site.hom_alt())?;
+                out.hom = Some(hom);
+            }
+            let het_bmp = site.het();
+            if !het_bmp.is_empty() {
+                let mut het = Box::new(StripeBitset::new());
+                het.fill_from_roaring(&het_bmp)?;
+                out.het = Some(het);
+            }
+        }
+
+        if !self.spanning_deletions.is_empty()
+            && let Ok(off16) = u16::try_from(offset_u32)
+        {
+            let (s_het, s_hom) = self.spanning_deletions.star_at(off16);
+            if !s_het.is_empty() {
+                let mut b = Box::new(StripeBitset::new());
+                b.fill_from_roaring(&s_het)?;
+                out.star_het = Some(b);
+            }
+            if !s_hom.is_empty() {
+                let mut b = Box::new(StripeBitset::new());
+                b.fill_from_roaring(&s_hom)?;
+                out.star_hom = Some(b);
+            }
+        }
+        if let Some(star) = self.stars.iter().find(|s| s.pos_0based == pos_0based) {
+            if !star.star_het.is_empty() {
+                out.star_het
+                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
+                    .or_from_roaring(&star.star_het)?;
+            }
+            if !star.star_hom.is_empty() {
+                out.star_hom
+                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
+                    .or_from_roaring(&star.star_hom)?;
+            }
+        }
+
+        for p in self
+            .ploidy
+            .iter()
+            .filter(|p| pos_0based >= p.start_0based && pos_0based < p.end_0based_excl)
+        {
+            out.has_ploidy_exc = true;
+            match p.exception {
+                PloidyException::ZeroCopy => out
+                    .ploidy_zero
+                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
+                    .set(p.local),
+                PloidyException::Haploid => out
+                    .ploidy_haploid
+                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
+                    .set(p.local),
+                PloidyException::Diploid => out
+                    .ploidy_diploid
+                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
+                    .set(p.local),
+            }
+        }
+        Ok(())
     }
 
     /// Populates `out` in place with cascade inputs for `allele_idx` at `pos_0based`.
@@ -162,12 +351,12 @@ impl ModalitySection {
         }
         let window = self.callability.window();
         let offset = u64::from(pos_0based).saturating_sub(window.start_pos_0based());
-        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
         out.assay_scope_mask
             .fill_from_roaring(self.callability.active())?;
         self.callability
             .fill_ref_pass_mask(pos_0based, min_band, &mut out.sample_ref_pass_mask)?;
-        out.tech_mappability_and_site_pass = !self.site_qc_fail.contains(offset);
+        out.tech_mappability_and_site_pass = !self.site_qc_fail.contains(offset_u32);
         if let Some(t) = self.targeted.iter().find(|t| t.pos_0based == pos_0based) {
             let mut mask = StripeBitset::new();
             mask.fill_from_roaring(&t.resolved)?;
@@ -177,9 +366,16 @@ impl ModalitySection {
             out.hom_alt_carriers.fill_from_roaring(site.hom_alt())?;
             out.het_carriers.fill_from_roaring(&site.het())?;
         }
+        if !self.spanning_deletions.is_empty()
+            && let Ok(off16) = u16::try_from(offset_u32)
+        {
+            let (s_het, s_hom) = self.spanning_deletions.star_at(off16);
+            out.star_het.fill_from_roaring(&s_het)?;
+            out.star_hom.fill_from_roaring(&s_hom)?;
+        }
         if let Some(star) = self.stars.iter().find(|s| s.pos_0based == pos_0based) {
-            out.star_het.fill_from_roaring(&star.star_het)?;
-            out.star_hom.fill_from_roaring(&star.star_hom)?;
+            out.star_het.or_from_roaring(&star.star_het)?;
+            out.star_hom.or_from_roaring(&star.star_hom)?;
         }
         for p in self
             .ploidy
@@ -210,155 +406,6 @@ impl ModalitySection {
         Ok(inputs)
     }
 
-    /// Appends the section wire form (heteroplasmy only when `with_heteroplasmy`).
-    ///
-    /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] on oversized payloads.
-    pub fn encode_into(
-        &self,
-        w: &mut WireWriter,
-        with_heteroplasmy: bool,
-    ) -> Result<(), CoreError> {
-        w.write_u32(self.stripe.0);
-        w.write_u8(self.modality.as_u8());
-        write_count(w, self.scope.len(), "scope count")?;
-        for &(s, e) in &self.scope {
-            w.write_u32(s);
-            w.write_u32(e);
-        }
-        write_bitmap(w, &self.site_qc_fail)?;
-        self.callability.encode_into(w)?;
-        encode_sites(&self.sites, w)?;
-        write_count(w, self.stars.len(), "star count")?;
-        for star in &self.stars {
-            w.write_u32(star.pos_0based);
-            write_bitmap(w, &star.star_het)?;
-            write_bitmap(w, &star.star_hom)?;
-        }
-        write_count(w, self.ploidy.len(), "ploidy exception count")?;
-        for p in &self.ploidy {
-            w.write_u16(p.local.0);
-            w.write_u32(p.start_0based);
-            w.write_u32(p.end_0based_excl);
-            w.write_u8(p.exception.copy_count());
-        }
-        self.encode_witnesses(w)?;
-        write_count(w, self.targeted.len(), "targeted count")?;
-        for t in &self.targeted {
-            w.write_u32(t.pos_0based);
-            write_bitmap(w, &t.resolved)?;
-        }
-        if with_heteroplasmy {
-            write_count(w, self.heteroplasmy.len(), "heteroplasmy count")?;
-            for h in &self.heteroplasmy {
-                w.write_u32(h.allele_idx);
-                w.write_u16(h.local.0);
-                w.write_u8(h.level.0);
-            }
-        }
-        Ok(())
-    }
-
-    fn encode_witnesses(&self, w: &mut WireWriter) -> Result<(), CoreError> {
-        write_count(w, self.witnesses.len(), "witness count")?;
-        for entry in &self.witnesses {
-            let wit = &entry.witness;
-            w.write_u16(entry.local.0);
-            write_uid(w, wit.allele_uid);
-            w.write_u16(wit.contig.0);
-            w.write_u32(wit.pos_0based);
-            w.write_u16(wit.ad_alt);
-            w.write_u16(wit.dp);
-            w.write_u16(wit.vaf_bps);
-        }
-        Ok(())
-    }
-
-    fn decode_witnesses(cur: &mut WireCursor<'_>) -> Result<Vec<WitnessEntry>, CoreError> {
-        let count = read_count(cur, 78, "witness count")?;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let local = LocalSubjectId(cur.read_u16()?);
-            let allele_uid: AlleleUid = read_uid(cur)?;
-            let witness = SubthresholdWitness {
-                allele_uid,
-                contig: ContigId(cur.read_u16()?),
-                pos_0based: cur.read_u32()?,
-                ad_alt: cur.read_u16()?,
-                dp: cur.read_u16()?,
-                vaf_bps: cur.read_u16()?,
-            };
-            out.push(WitnessEntry { local, witness });
-        }
-        Ok(out)
-    }
-
-    /// Decodes a section written by [`Self::encode_into`].
-    ///
-    /// # Errors
-    /// Returns wire or validation errors.
-    pub fn decode_from(
-        cur: &mut WireCursor<'_>,
-        with_heteroplasmy: bool,
-    ) -> Result<Self, CoreError> {
-        let stripe = SubjectStripeId(cur.read_u32()?);
-        let modality = ModalitySlot::from_u8(cur.read_u8()?)?;
-        let scope_count = read_count(cur, 8, "scope count")?;
-        let scope = (0..scope_count)
-            .map(|_| Ok((cur.read_u32()?, cur.read_u32()?)))
-            .collect::<Result<Vec<_>, CoreError>>()?;
-        let site_qc_fail = read_bitmap(cur)?;
-        let callability = CallabilityPlane::decode_from(cur)?;
-        let mut section = Self::new(stripe, modality, callability);
-        section.scope = scope;
-        section.site_qc_fail = site_qc_fail;
-        section.sites = decode_sites(cur)?;
-        let star_count = read_count(cur, 12, "star count")?;
-        for _ in 0..star_count {
-            let pos_0based = cur.read_u32()?;
-            let star_het = read_bitmap(cur)?;
-            let star_hom = read_bitmap(cur)?;
-            check_local_bitmap(&star_het, "star_het")?;
-            check_local_bitmap(&star_hom, "star_hom")?;
-            section.stars.push(StarEntry {
-                pos_0based,
-                star_het,
-                star_hom,
-            });
-        }
-        let ploidy_count = read_count(cur, 11, "ploidy exception count")?;
-        for _ in 0..ploidy_count {
-            section.ploidy.push(PloidyExceptionEntry {
-                local: LocalSubjectId(cur.read_u16()?),
-                start_0based: cur.read_u32()?,
-                end_0based_excl: cur.read_u32()?,
-                exception: ploidy_from_u8(cur.read_u8()?)?,
-            });
-        }
-        section.witnesses = Self::decode_witnesses(cur)?;
-        let targeted_count = read_count(cur, 8, "targeted count")?;
-        for _ in 0..targeted_count {
-            let pos_0based = cur.read_u32()?;
-            let resolved = read_bitmap(cur)?;
-            check_local_bitmap(&resolved, "targeted resolution")?;
-            section.targeted.push(TargetedResolution {
-                pos_0based,
-                resolved,
-            });
-        }
-        if with_heteroplasmy {
-            let count = read_count(cur, 7, "heteroplasmy count")?;
-            for _ in 0..count {
-                section.heteroplasmy.push(HeteroplasmyEntry {
-                    allele_idx: cur.read_u32()?,
-                    local: LocalSubjectId(cur.read_u16()?),
-                    level: LogHeteroplasmy(cur.read_u8()?),
-                });
-            }
-        }
-        Ok(section)
-    }
-
     /// Validates internal consistency against the host `window` and allele count.
     ///
     /// # Errors
@@ -370,22 +417,23 @@ impl ModalitySection {
             ));
         }
         let in_range = |idx: u32| usize::try_from(idx).is_ok_and(|i| i < allele_count);
-        if let Some(site) = self.sites.iter().find(|s| !in_range(s.allele_idx())) {
-            return Err(CoreError::Codec(format!(
-                "site references unknown allele {}",
-                site.allele_idx()
-            )));
+        let mut seen_sites = HashSet::with_capacity(self.sites.len());
+        for site in &self.sites {
+            if !in_range(site.allele_idx()) {
+                return Err(CoreError::Codec(format!(
+                    "site references unknown allele {}",
+                    site.allele_idx()
+                )));
+            }
+            if !seen_sites.insert(site.allele_idx()) {
+                return Err(CoreError::Codec(
+                    "duplicate site plane for allele".to_owned(),
+                ));
+            }
         }
         if self.heteroplasmy.iter().any(|h| !in_range(h.allele_idx)) {
             return Err(CoreError::Codec(
                 "heteroplasmy references unknown allele".to_owned(),
-            ));
-        }
-        let mut idxs: Vec<u32> = self.sites.iter().map(SitePlane::allele_idx).collect();
-        idxs.sort_unstable();
-        if idxs.windows(2).any(|p| matches!(p, [a, b] if a == b)) {
-            return Err(CoreError::Codec(
-                "duplicate site plane for allele".to_owned(),
             ));
         }
         if let Some(max) = self.site_qc_fail.maximum()

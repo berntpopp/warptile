@@ -1,121 +1,17 @@
 //! Co-partitioned per-window `AlleleAnnotationTable` (`.wtl.ann`) with Roaring consequence
 //! bitmaps for microsecond predicate pushdown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use croaring::Bitmap;
 use warptile_core::wire::{MAGIC_ANNOTATION_V1, WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, FieldId, WindowId};
+pub use warptile_core::{CONSEQUENCE_CLASS_COUNT, ConsequenceClass, ConsequenceSet};
 
 use crate::wirefmt::{
     expect_eof, finish_with_crc, len_u32, read_bitmap, read_count, read_uid, read_window,
     split_verified, write_bitmap, write_count, write_uid, write_window,
 };
-
-/// Number of [`ConsequenceClass`] variants.
-pub const CONSEQUENCE_CLASS_COUNT: usize = 9;
-
-/// Functional consequence class of an allele.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum ConsequenceClass {
-    /// Missense substitution.
-    Missense = 0,
-    /// Predicted loss of function (stop-gain, frameshift, canonical splice).
-    LossOfFunction = 1,
-    /// Synonymous substitution.
-    Synonymous = 2,
-    /// Splice-region variant.
-    Splice = 3,
-    /// Intronic variant.
-    Intronic = 4,
-    /// Intergenic variant.
-    Intergenic = 5,
-    /// Regulatory-region variant.
-    Regulatory = 6,
-    /// Structural variant consequence.
-    Structural = 7,
-    /// Tandem-repeat expansion.
-    RepeatExpansion = 8,
-}
-
-impl ConsequenceClass {
-    /// All classes in discriminant order.
-    pub const ALL: [Self; CONSEQUENCE_CLASS_COUNT] = [
-        Self::Missense,
-        Self::LossOfFunction,
-        Self::Synonymous,
-        Self::Splice,
-        Self::Intronic,
-        Self::Intergenic,
-        Self::Regulatory,
-        Self::Structural,
-        Self::RepeatExpansion,
-    ];
-
-    /// Discriminant.
-    #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    /// Bit inside a [`ConsequenceSet`].
-    #[must_use]
-    pub const fn bit(self) -> u16 {
-        1_u16 << (self as u8)
-    }
-
-    const fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// Compact set of consequence classes (`u16` bitmask).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct ConsequenceSet(u16);
-
-impl ConsequenceSet {
-    /// Mask of all defined classes.
-    pub const VALID_MASK: u16 = (1 << CONSEQUENCE_CLASS_COUNT) - 1;
-
-    /// Builds a set from classes.
-    #[must_use]
-    pub fn of(classes: &[ConsequenceClass]) -> Self {
-        Self(classes.iter().fold(0, |acc, c| acc | c.bit()))
-    }
-
-    /// Parses raw bits.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] if undefined bits are set.
-    pub fn from_bits(bits: u16) -> Result<Self, CoreError> {
-        if bits & !Self::VALID_MASK != 0 {
-            return Err(CoreError::Codec(format!(
-                "invalid consequence bits {bits:#06x}"
-            )));
-        }
-        Ok(Self(bits))
-    }
-
-    /// Raw bits.
-    #[must_use]
-    pub const fn bits(self) -> u16 {
-        self.0
-    }
-
-    /// Returns `true` if `class` is a member.
-    #[must_use]
-    pub const fn contains(self, class: ConsequenceClass) -> bool {
-        self.0 & class.bit() != 0
-    }
-
-    /// Iterates member classes.
-    pub fn iter(self) -> impl Iterator<Item = ConsequenceClass> {
-        ConsequenceClass::ALL
-            .into_iter()
-            .filter(move |c| self.contains(*c))
-    }
-}
 
 /// Detached annotation column (one string per allele row).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,15 +23,27 @@ pub struct AnnotationColumn {
 }
 
 /// One row per unique `AlleleUid` in a `64 kb` window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AlleleAnnotationTable {
     window: WindowId,
     uids: Vec<AlleleUid>,
-    row_of: BTreeMap<AlleleUid, u32>,
+    row_of: HashMap<AlleleUid, u32>,
     consequences: Vec<ConsequenceSet>,
     bitmaps: [Bitmap; CONSEQUENCE_CLASS_COUNT],
     columns: BTreeMap<FieldId, AnnotationColumn>,
 }
+
+impl PartialEq for AlleleAnnotationTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.window == other.window
+            && self.uids == other.uids
+            && self.consequences == other.consequences
+            && self.bitmaps == other.bitmaps
+            && self.columns == other.columns
+    }
+}
+
+impl Eq for AlleleAnnotationTable {}
 
 impl AlleleAnnotationTable {
     /// Creates an empty table for `window`.
@@ -144,7 +52,7 @@ impl AlleleAnnotationTable {
         Self {
             window,
             uids: Vec::new(),
-            row_of: BTreeMap::new(),
+            row_of: HashMap::new(),
             consequences: Vec::new(),
             bitmaps: std::array::from_fn(|_| Bitmap::new()),
             columns: BTreeMap::new(),
@@ -200,7 +108,7 @@ impl AlleleAnnotationTable {
         };
         let idx = crate::wirefmt::to_usize(row, "annotation row")?;
         if let Some(existing) = self.consequences.get_mut(idx) {
-            existing.0 |= set.0;
+            *existing = existing.union(set);
         }
         for class in set.iter() {
             if let Some(bitmap) = self.bitmaps.get_mut(class.index()) {

@@ -23,7 +23,8 @@ use warptile_core::{
 };
 
 use crate::cigar::{AlignmentFormat, AssemblyAlignment, CigarOp, parse_alignment_line};
-use crate::format::ZSTD_LEVEL;
+use crate::format::{MAX_ASSEMBLY_CONTIG_BYTES, ZSTD_LEVEL};
+use crate::section::decompress_zstd_bounded;
 
 /// Minimum insertion/deletion length treated as a structural variant.
 pub const SV_MIN_LEN: u32 = 50;
@@ -46,7 +47,9 @@ pub const fn qv_interval_band(interval: &HaploidQvInterval) -> CallabilityBand {
     }
 }
 
-fn reverse_complement(seq: &[u8]) -> Vec<u8> {
+/// Returns the uppercase Watson-Crick reverse-complement of `seq` (preserving IUPAC/other bytes).
+#[must_use]
+pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
     seq.iter()
         .rev()
         .map(|b| match b.to_ascii_uppercase() {
@@ -106,6 +109,29 @@ impl PafGafAssemblyCapsule {
                 uncompressed_len: crate::wire_ext::len_u64(seq.len())?,
                 zstd_payload,
             });
+        }
+        Self::from_compressed_blocks(haplotype, coord_system, blocks)
+    }
+
+    /// Builds a capsule from pre-compressed [`CompressedContigBlock`]s (rejecting duplicates).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if two blocks share the same `contig_name`.
+    pub fn from_compressed_blocks(
+        haplotype: &str,
+        coord_system: CoordSystemDigest,
+        blocks: Vec<CompressedContigBlock>,
+    ) -> Result<Self, CoreError> {
+        for (idx, block) in blocks.iter().enumerate() {
+            if blocks
+                .get(..idx)
+                .is_some_and(|head| head.iter().any(|b| b.contig_name == block.contig_name))
+            {
+                return Err(CoreError::Codec(format!(
+                    "duplicate assembly contig {}",
+                    block.contig_name
+                )));
+            }
         }
         Ok(Self {
             haplotype: haplotype.to_owned(),
@@ -182,19 +208,18 @@ impl PafGafAssemblyCapsule {
         &self.alignments
     }
 
-    /// Decompresses one assembly contig.
+    /// Decompresses one assembly contig using bounded streaming Zstd decompression.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] or [`CoreError::Codec`].
     pub fn contig_sequence(&self, name: &str) -> Result<Vec<u8>, CoreError> {
         let block = self.block(name)?;
-        let cap = crate::format::to_usize(block.uncompressed_len, "contig length")?;
-        let seq = zstd::bulk::decompress(&block.zstd_payload, cap)
-            .map_err(|e| CoreError::Codec(format!("contig decompression failed: {e}")))?;
-        if seq.len() != cap {
-            return Err(CoreError::Codec(format!("contig {name} length mismatch")));
-        }
-        Ok(seq)
+        decompress_zstd_bounded(
+            &block.zstd_payload,
+            block.uncompressed_len,
+            MAX_ASSEMBLY_CONTIG_BYTES,
+            "assembly contig",
+        )
     }
 
     /// Converts the QV intervals into reference callability blocks (sorted by locus).
@@ -305,7 +330,7 @@ impl Projection<'_> {
         let (mut tpos, mut qpos) = (self.aln.target_start, 0_u32);
         for &op in &self.aln.cigar {
             match op {
-                CigarOp::SeqMatch(_) => {}
+                CigarOp::SeqMatch(_) | CigarOp::SoftClip(_) | CigarOp::HardClip(_) => {}
                 CigarOp::Match(len) | CigarOp::Mismatch(len) => {
                     let check = matches!(op, CigarOp::Match(_));
                     for step in 0..len {
@@ -325,7 +350,15 @@ impl Projection<'_> {
         Ok(())
     }
 
-    fn push(&mut self, pos: u32, ref_len: u32, q: u32, payload: AllelePayload, flags: AlleleFlags) {
+    fn push(
+        &mut self,
+        pos: u32,
+        ref_len: u32,
+        q: u32,
+        q_len: u32,
+        payload: AllelePayload,
+        flags: AlleleFlags,
+    ) {
         let anchor = LocusAnchor::Linear {
             contig: self.contig,
             pos_0based: pos,
@@ -334,7 +367,12 @@ impl Projection<'_> {
         let allele_uid = AlleleUid::compute(self.capsule.coord_system, &anchor, &payload);
         let (gq, filter) = self.capsule.qv_annotation(&self.aln.target_name, pos);
         let query_pos = if self.aln.reverse {
-            self.aln.query_end.saturating_sub(q).saturating_sub(1)
+            // `self.query[q .. q + q_len]` corresponds to `[query_end - q - q_len, query_end - q)`
+            // on the forward assembly contig (`op.query_len() - 1` shift vs single-base SNVs).
+            self.aln
+                .query_end
+                .saturating_sub(q)
+                .saturating_sub(q_len.max(1))
         } else {
             self.aln.query_start.saturating_add(q)
         };
@@ -383,7 +421,7 @@ impl Projection<'_> {
             ref_bases: vec![r],
             alt_bases: vec![a],
         };
-        self.push(t, 1, q, payload, AlleleFlags::IS_SNV);
+        self.push(t, 1, q, 1, payload, AlleleFlags::IS_SNV);
         Ok(())
     }
 
@@ -421,7 +459,7 @@ impl Projection<'_> {
             };
             (payload, AlleleFlags::empty())
         };
-        self.push(pos, 1, q, payload, flags);
+        self.push(pos, 1, q, n, payload, flags);
         Ok(())
     }
 
@@ -467,7 +505,7 @@ impl Projection<'_> {
             };
             (payload, AlleleFlags::empty())
         };
-        self.push(pos, ref_len, q, payload, flags);
+        self.push(pos, ref_len, q, 0, payload, flags);
         if n >= SPANNING_DEL_MIN_LEN {
             let origin_allele =
                 self.records.last().map(|r| r.allele_uid).ok_or_else(|| {

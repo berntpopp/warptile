@@ -1,13 +1,17 @@
-//! Locus-major `.wtl` Super-Tiles, `coitrees` boundary surrogates, detached columns, annotations, and L1 cascade.
+//! Locus-major `.wtl` Super-Tiles, zero-copy [`SuperTileView`], `coitrees` boundary surrogates,
+//! detached columns, annotations, and register-fused L1 `ANDNOT` cascade.
 //!
 //! * [`bitset`] — 8-KiB [`StripeBitset`] covering all `65,536` humans of one stripe.
-//! * [`cascade`] — Three-Factor Callability and the zero-double-counting `ANDNOT` cascade.
-//! * [`mod@bench`] — deterministic synthetic [`StripeCascadeBenchUnit`] for `10^9`-subject runs.
-//! * [`boundary`] — `coitrees`-indexed boundary-crossing surrogates.
+//! * [`cascade`] — Three-Factor Callability and register-fused zero-double-counting `ANDNOT`
+//!   cascade ([`evaluate_stripe_cascade_counts`], [`evaluate_stripe_cascade`]).
+//! * [`mod@bench`] — deterministic synthetic [`StripeCascadeBenchUnit`] (`1T` & `rayon` parallel)
+//!   for `10^9`-subject runs.
+//! * [`boundary`] — `coitrees`-indexed boundary-crossing surrogates with `16 B` tree nodes.
 //! * [`columns`] — detached `FieldId` sub-columns, zero-copy swaps, rank cell overlays.
-//! * [`annotation`] — co-partitioned [`AlleleAnnotationTable`] with consequence bitmaps.
-//! * [`planes`], [`callability`], [`section`], [`somatic`], [`supertile`] — the `.wtl` v1
-//!   Super-Tile format.
+//! * [`annotation`] — co-partitioned [`AlleleAnnotationTable`] with canonical
+//!   [`warptile_core::ConsequenceClass`] Roaring bitmaps.
+//! * [`planes`], [`callability`], [`section`], [`somatic`], [`supertile`], [`supertile_view`] —
+//!   the `.wtl` v1 Super-Tile format delegated to [`warptile_codec`].
 #![forbid(unsafe_code)]
 
 pub mod annotation;
@@ -16,11 +20,17 @@ pub mod bitset;
 pub mod boundary;
 pub mod callability;
 pub mod cascade;
+mod cascade_full;
+mod cascade_kernel;
 pub mod columns;
 pub mod planes;
 pub mod section;
+mod section_wire;
 pub mod somatic;
 pub mod supertile;
+mod supertile_builder;
+mod supertile_toc;
+pub mod supertile_view;
 mod wirefmt;
 
 pub use annotation::{
@@ -28,27 +38,36 @@ pub use annotation::{
     ConsequenceSet,
 };
 pub use bench::{CohortTotals, StripeCascadeBenchUnit};
-pub use bitset::{STRIPE_WORDS, StripeBitset};
+pub use bitset::{EMPTY_STRIPE_BITSET, FULL_STRIPE_BITSET, STRIPE_WORDS, StripeBitset};
 pub use boundary::{BoundaryIndex, BoundarySurrogate, register_spanning_variant};
 pub use callability::{
-    BandDelta, BandInterval, CallabilityPlane, CallabilitySubBlock, PolarBitmap, SUBBLOCK_BP,
-    SUBBLOCKS_PER_WINDOW,
+    BandDelta, BandInterval, CallabilityPlane, CallabilitySubBlock, ComplementBsiBuilder,
+    ComplementBsiWindow, PlaneTransition, PolarBitmap, SUBBLOCK_BP, SUBBLOCKS_PER_WINDOW,
+    clip_interval_to_window, scope_window_ranges,
 };
 pub use cascade::{
-    CascadeConfig, CascadeResult, ConcordanceCell, GenotypeMasks, KaryotypeMasks,
+    CascadeConfig, CascadeCounts, CascadeResult, ConcordanceCell, GenotypeMasks, KaryotypeMasks,
     ModalityCallabilityInputs, PloidyMasks, evaluate_stripe_cascade,
+    evaluate_stripe_cascade_bitsets, evaluate_stripe_cascade_counts,
+    evaluate_stripe_cascade_options, evaluate_stripe_cascade_with_concordance,
 };
 pub use columns::{
     ColumnKey, ColumnValue, ColumnValues, DetachedColumn, DetachedColumnKind, DetachedColumnStore,
     FIRST_CUSTOM_FIELD_ID, MAGIC_OVERLAY_V1, RankCellOverlay, cell_offset,
 };
-pub use planes::{CommonEncoding, PBWT_BLOCK_SITES, PlaneKind, SitePlane, gq_to_bin};
+pub use planes::{
+    CodecWitnessEntry, CommonEncoding, CommonPlaneBlock, CommonSitePosting, EncodedCommonBlock,
+    LD_ANCHOR_WINDOW, PBWT_BLOCK_SITES, PlaneKind, PostingEncoding, RareCarrierCall, RareMiniBlock,
+    RarePlaneCodec, RareSiteEntry, SitePlane, WitnessPlane, dequantize_gq, gq_to_bin, quantize_gq,
+};
 pub use section::{
-    HeteroplasmyEntry, ModalitySection, PloidyExceptionEntry, StarEntry, TargetedResolution,
-    WitnessEntry,
+    CompactWitness, HeteroplasmyEntry, LocusPloidyMasks, ModalitySection, PloidyExceptionEntry,
+    SpanningDeletionBuilder, SpanningDeletionPlane, StarEntry, TargetedResolution, WitnessEntry,
+    locus_an_summary, locus_an_summary_masked,
 };
 pub use somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
 pub use supertile::{
-    FLAG_HETEROPLASMY, FLAG_SOMATIC, LocusQuery, PlaneCensus, SuperTile, SuperTileBuilder,
-    SuperTileHeader, TileAllele, WTL_HEADER_LEN,
+    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_SOMATIC, LocusQuery, PlaneCensus, SectionDirEntry,
+    SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
 };
+pub use supertile_view::SuperTileView;
