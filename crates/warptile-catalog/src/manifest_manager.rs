@@ -1,0 +1,312 @@
+//! [`ManifestManager`]: optimistic-concurrency commits of numbered manifest snapshots.
+//!
+//! Keys (relative to the manager prefix):
+//!
+//! - `manifest/snap/{seq:020}`: immutable binary snapshots created with `put_if_not_exists`;
+//!   creating `seq + 1` is the linearization point of a commit.
+//! - `manifest/head`: best-effort pointer (`u64` LE) advanced by compare-and-swap; readers probe
+//!   forward from it so a lagging pointer never hides a committed snapshot.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use warptile_core::{CoreError, SnapshotSeq};
+
+use crate::kv::{CatalogKvStore, KvVersion};
+use crate::manifest::ManifestSnapshot;
+
+/// Maximum compare-and-swap attempts when advancing the head pointer.
+const HEAD_ADVANCE_ATTEMPTS: u32 = 16;
+
+/// Current wall-clock time in Unix epoch milliseconds (`0` if the clock is before 1970).
+#[must_use]
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Optimistic-concurrency manifest manager over a [`CatalogKvStore`].
+#[derive(Debug)]
+pub struct ManifestManager<K: CatalogKvStore> {
+    kv: K,
+    prefix: String,
+}
+
+impl<K: CatalogKvStore> ManifestManager<K> {
+    /// Creates a manager storing manifests under `prefix`.
+    #[must_use]
+    pub fn new(kv: K, prefix: &str) -> Self {
+        Self {
+            kv,
+            prefix: prefix.trim_matches('/').to_owned(),
+        }
+    }
+
+    /// Borrows the underlying KV store.
+    #[must_use]
+    pub const fn kv(&self) -> &K {
+        &self.kv
+    }
+
+    fn key(&self, tail: &str) -> String {
+        if self.prefix.is_empty() {
+            format!("manifest/{tail}")
+        } else {
+            format!("{}/manifest/{tail}", self.prefix)
+        }
+    }
+
+    fn snap_key(&self, seq: SnapshotSeq) -> String {
+        self.key(&format!("snap/{:020}", seq.0))
+    }
+
+    fn head_key(&self) -> String {
+        self.key("head")
+    }
+
+    /// Writes the bootstrap snapshot (`seq` forced to `0`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::CasConflict`] if the catalog was already bootstrapped.
+    pub async fn bootstrap(
+        &self,
+        mut initial: ManifestSnapshot,
+    ) -> Result<ManifestSnapshot, CoreError> {
+        initial.seq = SnapshotSeq(0);
+        initial.parent_seq = None;
+        let bytes = Bytes::from(initial.encode()?);
+        self.kv
+            .put_if_not_exists(&self.snap_key(initial.seq), bytes)
+            .await?;
+        self.advance_head(initial.seq).await?;
+        Ok(initial)
+    }
+
+    /// Loads snapshot `seq`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if absent, or decoding errors.
+    pub async fn load(&self, seq: SnapshotSeq) -> Result<ManifestSnapshot, CoreError> {
+        let value = self
+            .kv
+            .get(&self.snap_key(seq))
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("manifest snapshot {}", seq.0)))?;
+        let snapshot = ManifestSnapshot::decode(&value.value)?;
+        if snapshot.seq != seq {
+            return Err(CoreError::Codec(format!(
+                "manifest object {} holds snapshot {}",
+                seq.0, snapshot.seq.0
+            )));
+        }
+        Ok(snapshot)
+    }
+
+    async fn exists(&self, seq: SnapshotSeq) -> Result<bool, CoreError> {
+        Ok(self.kv.get(&self.snap_key(seq)).await?.is_some())
+    }
+
+    async fn read_head(&self) -> Result<Option<(u64, KvVersion)>, CoreError> {
+        let Some(value) = self.kv.get(&self.head_key()).await? else {
+            return Ok(None);
+        };
+        let raw: [u8; 8] = value
+            .value
+            .as_ref()
+            .try_into()
+            .map_err(|_| CoreError::Codec("manifest head pointer is not 8 bytes".to_owned()))?;
+        Ok(Some((u64::from_le_bytes(raw), value.version)))
+    }
+
+    /// Returns the latest committed sequence, or `None` before bootstrap.
+    ///
+    /// # Errors
+    /// Returns KV errors.
+    pub async fn latest_seq(&self) -> Result<Option<SnapshotSeq>, CoreError> {
+        let mut seq = match self.read_head().await? {
+            Some((s, _)) => SnapshotSeq(s),
+            None if self.exists(SnapshotSeq(0)).await? => SnapshotSeq(0),
+            None => return Ok(None),
+        };
+        loop {
+            let next = SnapshotSeq(seq.0.saturating_add(1));
+            if next == seq || !self.exists(next).await? {
+                return Ok(Some(seq));
+            }
+            seq = next;
+        }
+    }
+
+    /// Loads the latest committed snapshot, or `None` before bootstrap.
+    ///
+    /// # Errors
+    /// Returns KV or decoding errors.
+    pub async fn load_latest(&self) -> Result<Option<ManifestSnapshot>, CoreError> {
+        match self.latest_seq().await? {
+            Some(seq) => Ok(Some(self.load(seq).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists committed snapshot sequences in ascending order.
+    ///
+    /// # Errors
+    /// Returns KV errors.
+    pub async fn list_snapshots(&self) -> Result<Vec<SnapshotSeq>, CoreError> {
+        let prefix = self.key("snap/");
+        let keys = self.kv.list_prefix(&prefix).await?;
+        Ok(keys
+            .iter()
+            .filter_map(|k| k.strip_prefix(&prefix)?.parse::<u64>().ok())
+            .map(SnapshotSeq)
+            .collect())
+    }
+
+    /// Commits `next` as snapshot `expected + 1` if `expected` is still the latest snapshot.
+    ///
+    /// `seq`, `parent_seq`, and `created_at_epoch_ms` of `next` are stamped by the manager.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::CasConflict`] when `expected` is stale (another writer committed) or
+    /// does not exist, and KV/encoding errors otherwise.
+    pub async fn commit(
+        &self,
+        expected: SnapshotSeq,
+        mut next: ManifestSnapshot,
+    ) -> Result<ManifestSnapshot, CoreError> {
+        if !self.exists(expected).await? {
+            let actual = self.latest_seq().await?.map_or(0, |s| s.0);
+            return Err(CoreError::CasConflict {
+                expected: expected.0,
+                actual,
+            });
+        }
+        let seq = SnapshotSeq(
+            expected
+                .0
+                .checked_add(1)
+                .ok_or(CoreError::IntegerOverflow {
+                    context: "manifest snapshot sequence",
+                })?,
+        );
+        next.seq = seq;
+        next.parent_seq = Some(expected);
+        next.created_at_epoch_ms = now_epoch_ms();
+        let bytes = Bytes::from(next.encode()?);
+        match self.kv.put_if_not_exists(&self.snap_key(seq), bytes).await {
+            Ok(_) => {}
+            Err(CoreError::CasConflict { .. }) => {
+                let actual = self.latest_seq().await?.map_or(0, |s| s.0);
+                return Err(CoreError::CasConflict {
+                    expected: expected.0,
+                    actual,
+                });
+            }
+            Err(e) => return Err(e),
+        }
+        self.advance_head(seq).await?;
+        Ok(next)
+    }
+
+    /// Re-reads the latest snapshot, applies `mutate`, and commits, retrying on conflicts.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::CasConflict`] once `max_retries + 1` attempts all conflicted,
+    /// [`CoreError::NotFound`] before bootstrap, or the first non-conflict error.
+    pub async fn commit_with_retry<F>(
+        &self,
+        max_retries: u32,
+        mut mutate: F,
+    ) -> Result<ManifestSnapshot, CoreError>
+    where
+        F: FnMut(&ManifestSnapshot) -> Result<ManifestSnapshot, CoreError> + Send,
+    {
+        let mut last_conflict = CoreError::CasConflict {
+            expected: 0,
+            actual: 0,
+        };
+        for _ in 0..=max_retries {
+            let base = self
+                .load_latest()
+                .await?
+                .ok_or_else(|| CoreError::NotFound("manifest not bootstrapped".to_owned()))?;
+            let next = mutate(&base)?;
+            match self.commit(base.seq, next).await {
+                Ok(committed) => return Ok(committed),
+                Err(conflict @ CoreError::CasConflict { .. }) => last_conflict = conflict,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_conflict)
+    }
+
+    async fn advance_head(&self, seq: SnapshotSeq) -> Result<(), CoreError> {
+        let value = Bytes::copy_from_slice(&seq.0.to_le_bytes());
+        for _ in 0..HEAD_ADVANCE_ATTEMPTS {
+            let result = match self.read_head().await? {
+                None => {
+                    self.kv
+                        .put_if_not_exists(&self.head_key(), value.clone())
+                        .await
+                }
+                Some((current, _)) if current >= seq.0 => return Ok(()),
+                Some((_, version)) => {
+                    self.kv
+                        .compare_and_swap(&self.head_key(), &version, value.clone())
+                        .await
+                }
+            };
+            match result {
+                Ok(_) => return Ok(()),
+                Err(CoreError::CasConflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // The head pointer is advisory: readers probe forward from it.
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use warptile_core::CatalogEpochId;
+
+    use super::*;
+    use crate::kv::InMemoryCatalogKv;
+
+    #[tokio::test]
+    async fn retry_exhaustion_and_lagging_head_recovery() {
+        let kv = InMemoryCatalogKv::new();
+        let mgr = ManifestManager::new(kv, "t");
+        let boot = mgr
+            .bootstrap(ManifestSnapshot::empty(CatalogEpochId(0), 1))
+            .await
+            .unwrap();
+
+        // Simulate lagging head pointer: write snap 1 directly without moving head.
+        let mut s1 = boot.clone();
+        s1.seq = SnapshotSeq(1);
+        s1.parent_seq = Some(SnapshotSeq(0));
+        mgr.kv()
+            .put_if_not_exists(
+                "t/manifest/snap/00000000000000000001",
+                Bytes::from(s1.encode().unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mgr.latest_seq().await.unwrap(), Some(SnapshotSeq(1)));
+
+        // Exhausting commit_with_retry when base is stale returns CasConflict.
+        let err = mgr
+            .commit_with_retry(2, |_| {
+                Err(CoreError::CasConflict {
+                    expected: 0,
+                    actual: 1,
+                })
+            })
+            .await;
+        assert!(matches!(err, Err(CoreError::CasConflict { .. })));
+    }
+}

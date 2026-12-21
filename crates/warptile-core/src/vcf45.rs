@@ -1,0 +1,303 @@
+//! `VCFv4.5` genotype, phase, and lossless local-allele (`LAA`/`LAD`/`LPL`) algebra.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+
+/// Diploid, haploid, or uncalled genotype using 0-based allele indices (`0 = REF`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GenotypeCall {
+    /// Allele calls (`None` represents `.` missing). Length 1 = haploid, 2 = diploid.
+    pub alleles: Vec<Option<u16>>,
+    /// `true` for phased separator `|`, `false` for unphased `/`.
+    pub phased: bool,
+}
+
+impl GenotypeCall {
+    /// Creates a diploid homozygous reference call (`0/0` or `0|0`).
+    #[must_use]
+    pub fn hom_ref(phased: bool) -> Self {
+        Self {
+            alleles: vec![Some(0), Some(0)],
+            phased,
+        }
+    }
+
+    /// Creates a diploid call from two optional allele indices.
+    #[must_use]
+    pub fn diploid(a: Option<u16>, b: Option<u16>, phased: bool) -> Self {
+        Self {
+            alleles: vec![a, b],
+            phased,
+        }
+    }
+
+    /// Creates a haploid call.
+    #[must_use]
+    pub fn haploid(a: Option<u16>) -> Self {
+        Self {
+            alleles: vec![a],
+            phased: false,
+        }
+    }
+
+    /// Counts occurrences of `allele_1based` in this genotype.
+    #[must_use]
+    pub fn alt_dosage_for(&self, allele_1based: u16) -> u8 {
+        let mut count: u8 = 0;
+        for &a in &self.alleles {
+            if a == Some(allele_1based) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    /// Returns `true` if all alleles are called and equal to `0` (`REF`).
+    #[must_use]
+    pub fn is_hom_ref(&self) -> bool {
+        !self.alleles.is_empty() && self.alleles.iter().all(|&a| a == Some(0))
+    }
+
+    /// Returns `true` if all alleles are called and equal to `allele_1based`.
+    #[must_use]
+    pub fn is_hom_alt(&self, allele_1based: u16) -> bool {
+        !self.alleles.is_empty() && self.alleles.iter().all(|&a| a == Some(allele_1based))
+    }
+
+    /// Counts how many haplotypes carry the spanning deletion `*` allele.
+    #[must_use]
+    pub fn has_spanning_star(&self, star_allele_1based: Option<u16>) -> u8 {
+        match star_allele_1based {
+            Some(star_idx) => self.alt_dosage_for(star_idx),
+            None => 0,
+        }
+    }
+
+    /// Number of called (non-missing) haplotypes in this genotype.
+    #[must_use]
+    pub fn called_ploidy(&self) -> u8 {
+        let mut count: u8 = 0;
+        for a in &self.alleles {
+            if a.is_some() {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+}
+
+/// Extended `VCFv4.5` phasing metadata (`PS`, `PSL`, `PSO`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseInfo {
+    /// Whether the genotype carries explicit phasing.
+    pub phased: bool,
+    /// Optional phase-set identifier (`FORMAT/PS`).
+    pub phase_set: Option<u32>,
+    /// Optional phase-set locus positions (`FORMAT/PSL`).
+    pub psl: Vec<u32>,
+    /// Optional phase-set orientations (`FORMAT/PSO`).
+    pub pso: Vec<u32>,
+}
+
+/// Lossless `VCFv4.5` local-allele projection (`LAA`/`LAD`/`LPL`) plus residual `PL` entries.
+///
+/// Local alt indices are defined canonically as:
+/// `LAA = sort_dedup({a in GT : a >= 1} ∪ {a >= 1 : AD[a] > 0})`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAlleleProjection {
+    /// Sorted unique 1-based global ALT indices retained locally (`VCFv4.5` `LAA`).
+    pub laa: Vec<u16>,
+    /// Local allelic depths (`[REF_depth, AD[laa[0]], ...]`, `VCFv4.5` `LAD`).
+    pub lad: Vec<u32>,
+    /// Local diploid genotype likelihoods indexed by canonical `GL` order (`VCFv4.5` `LPL`).
+    pub lpl: Vec<u16>,
+    /// Any non-zero global `PL` entries outside the `(REF ∪ LAA)` subspace so reconstruction is
+    /// strictly lossless: `(global_gl_index, pl_value)`.
+    pub residual_pl: Vec<(u16, u16)>,
+}
+
+impl LocalAlleleProjection {
+    /// Computes the canonical diploid VCF `GL`/`PL` index `b * (b + 1) / 2 + a` for `a <= b`.
+    #[must_use]
+    pub const fn diploid_pl_index(a: usize, b: usize) -> usize {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        hi * (hi + 1) / 2 + lo
+    }
+
+    /// Derives a lossless [`LocalAlleleProjection`] from global `GT`, `AD`, and diploid `PL`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidVcf45LocalAllele`] if `AD` is empty when `PL` is non-empty or if
+    /// index arithmetic overflows.
+    pub fn derive_from_global(
+        gt: &GenotypeCall,
+        ad: &[u32],
+        pl: &[u16],
+    ) -> Result<Self, CoreError> {
+        let mut laa: Vec<u16> = Vec::new();
+        for &opt_allele in &gt.alleles {
+            if let Some(a) = opt_allele
+                && a >= 1
+            {
+                laa.push(a);
+            }
+        }
+        for (idx, &depth) in ad.iter().enumerate().skip(1) {
+            if depth > 0 {
+                let allele_idx = u16::try_from(idx).map_err(|_| {
+                    CoreError::InvalidVcf45LocalAllele("allele index exceeded u16::MAX".to_owned())
+                })?;
+                laa.push(allele_idx);
+            }
+        }
+        laa.sort_unstable();
+        laa.dedup();
+
+        let mut lad: Vec<u32> = Vec::with_capacity(laa.len().saturating_add(1));
+        if !ad.is_empty() {
+            lad.push(ad.first().copied().unwrap_or(0));
+            for &global_alt in &laa {
+                lad.push(ad.get(usize::from(global_alt)).copied().unwrap_or(0));
+            }
+        }
+
+        let mut local_globals: Vec<usize> = Vec::with_capacity(laa.len().saturating_add(1));
+        local_globals.push(0);
+        for &global_alt in &laa {
+            local_globals.push(usize::from(global_alt));
+        }
+
+        let mut lpl: Vec<u16> = Vec::new();
+        let mut residual_pl: Vec<(u16, u16)> = Vec::new();
+        if !pl.is_empty() {
+            let local_n = local_globals.len();
+            let local_len = local_n
+                .checked_mul(local_n.saturating_add(1))
+                .map(|x| x / 2)
+                .ok_or_else(|| {
+                    CoreError::InvalidVcf45LocalAllele("LPL length overflow".to_owned())
+                })?;
+            lpl.resize(local_len, 0);
+            for (b_local, &b_global) in local_globals.iter().enumerate() {
+                for (a_local, &a_global) in local_globals.iter().enumerate().take(b_local + 1) {
+                    let g_idx = Self::diploid_pl_index(a_global, b_global);
+                    let l_idx = Self::diploid_pl_index(a_local, b_local);
+                    if let (Some(dst), Some(&val)) = (lpl.get_mut(l_idx), pl.get(g_idx)) {
+                        *dst = val;
+                    }
+                }
+            }
+            for (g_idx, &val) in pl.iter().enumerate() {
+                if val == 0 {
+                    continue;
+                }
+                let (a_g, b_g) = decode_diploid_pl_pair(g_idx);
+                let in_local = local_globals.binary_search(&a_g).is_ok()
+                    && local_globals.binary_search(&b_g).is_ok();
+                if !in_local {
+                    let g_u16 = u16::try_from(g_idx).map_err(|_| {
+                        CoreError::InvalidVcf45LocalAllele(
+                            "residual PL global index exceeded u16::MAX".to_owned(),
+                        )
+                    })?;
+                    residual_pl.push((g_u16, val));
+                }
+            }
+        }
+
+        Ok(Self {
+            laa,
+            lad,
+            lpl,
+            residual_pl,
+        })
+    }
+
+    /// Reconstructs exact global `AD` and diploid `PL` arrays for `total_alts` alternate alleles.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidVcf45LocalAllele`] if any local allele exceeds `total_alts`.
+    pub fn reconstruct_global(&self, total_alts: u16) -> Result<(Vec<u32>, Vec<u16>), CoreError> {
+        let total_alleles = usize::from(total_alts).saturating_add(1);
+        for &a in &self.laa {
+            if a == 0 || a > total_alts {
+                return Err(CoreError::InvalidVcf45LocalAllele(format!(
+                    "local allele index {a} out of range 1..={total_alts}"
+                )));
+            }
+        }
+
+        let mut ad = if self.lad.is_empty() {
+            Vec::new()
+        } else {
+            let mut full = vec![0_u32; total_alleles];
+            if let (Some(dst), Some(&ref_depth)) = (full.first_mut(), self.lad.first()) {
+                *dst = ref_depth;
+            }
+            for (pos, &global_alt) in self.laa.iter().enumerate() {
+                if let (Some(dst), Some(&depth)) = (
+                    full.get_mut(usize::from(global_alt)),
+                    self.lad.get(pos.saturating_add(1)),
+                ) {
+                    *dst = depth;
+                }
+            }
+            full
+        };
+
+        let mut pl = if self.lpl.is_empty() && self.residual_pl.is_empty() {
+            Vec::new()
+        } else {
+            let full_len = total_alleles
+                .checked_mul(total_alleles.saturating_add(1))
+                .map(|x| x / 2)
+                .ok_or_else(|| {
+                    CoreError::InvalidVcf45LocalAllele("global PL length overflow".to_owned())
+                })?;
+            let mut full = vec![0_u16; full_len];
+            let mut local_globals: Vec<usize> =
+                Vec::with_capacity(self.laa.len().saturating_add(1));
+            local_globals.push(0);
+            for &g in &self.laa {
+                local_globals.push(usize::from(g));
+            }
+            for (b_local, &b_global) in local_globals.iter().enumerate() {
+                for (a_local, &a_global) in local_globals.iter().enumerate().take(b_local + 1) {
+                    let l_idx = Self::diploid_pl_index(a_local, b_local);
+                    let g_idx = Self::diploid_pl_index(a_global, b_global);
+                    if let (Some(dst), Some(&val)) = (full.get_mut(g_idx), self.lpl.get(l_idx)) {
+                        *dst = val;
+                    }
+                }
+            }
+            for &(g_idx, val) in &self.residual_pl {
+                if let Some(dst) = full.get_mut(usize::from(g_idx)) {
+                    *dst = val;
+                }
+            }
+            full
+        };
+
+        // Ensure deterministic empty/zeroed outputs when global arrays were absent.
+        if self.lad.is_empty() {
+            ad.clear();
+        }
+        if self.lpl.is_empty() && self.residual_pl.is_empty() {
+            pl.clear();
+        }
+        Ok((ad, pl))
+    }
+}
+
+fn decode_diploid_pl_pair(g_idx: usize) -> (usize, usize) {
+    let mut b: usize = 0;
+    loop {
+        let base = b.saturating_mul(b.saturating_add(1)) / 2;
+        let next = b.saturating_add(1).saturating_mul(b.saturating_add(2)) / 2;
+        if g_idx < next {
+            return (g_idx.saturating_sub(base), b);
+        }
+        b = b.saturating_add(1);
+    }
+}

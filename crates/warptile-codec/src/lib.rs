@@ -1,0 +1,46 @@
+//! Coordinate, SNV, pure-Rust FSST, PBWT/LD-difflist, rare mini-block, and Complement-BSI codecs.
+//!
+//! * [`snv`]: 3-byte [`AlleleSnvCodec`] site keys, [`EncodedSiteRecord`], and append-only
+//!   `CatalogEpochId` LEB128 delta coordinate streams.
+//! * [`fsst`]: deterministic pure-Rust FSST ([`FsstSymbolTable`]) and the FSST-backed
+//!   [`IndelDictionaryCodec`] for multi-base escape alleles.
+//! * [`common_plane`]: `k_stripe >= 512` postings with per-site minimum-size selection among
+//!   PBWT run-length, single-hop LD-difflist, and portable Roaring encodings.
+//! * [`rare_plane`]: `k_stripe < 512` offset-indexed `< 32 KiB` mini-blocks and the
+//!   [`WitnessPlane`] of sub-threshold alternate-read witnesses.
+//! * [`callability_bsi`]: `64 kb` window clipping, the Complement-Polarity `Uncallable` BSI,
+//!   and the [`SpanningDeletionPlane`].
+#![forbid(unsafe_code)]
+
+pub mod callability_bsi;
+pub mod common_plane;
+pub mod fsst;
+pub mod rare_plane;
+pub mod snv;
+mod wire_ext;
+
+pub use callability_bsi::spanning::{
+    SpanningDeletionBuilder, SpanningDeletionPlane, locus_an_summary,
+};
+pub use callability_bsi::timeline::{PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW};
+pub use callability_bsi::{
+    ComplementBsiBuilder, ComplementBsiWindow, clip_interval_to_window, scope_window_ranges,
+};
+pub use common_plane::{
+    CommonPlaneBlock, CommonSitePosting, EncodedCommonBlock, LD_ANCHOR_WINDOW, PostingEncoding,
+};
+pub use fsst::indel::{IndelAllele, IndelDictionaryCodec};
+pub use fsst::{
+    FSST_ESCAPE, FSST_MAX_SYMBOL_LEN, FSST_MAX_SYMBOLS, FSST_SAMPLE_BUDGET, FSST_TRAIN_PASSES,
+    FsstSymbolTable,
+};
+pub use rare_plane::witness::{VAF_BPS_SCALE, WitnessEntry, WitnessPlane};
+pub use rare_plane::{
+    GQ_NIBBLE_STEP, MAX_RARE_MINIBLOCK_BYTES, RareCarrierCall, RareMiniBlock, RarePlaneCodec,
+    RareSiteEntry, dequantize_gq, quantize_gq,
+};
+pub use snv::{
+    AlleleSnvCodec, DecodedAllele, EncodedSiteRecord, EpochDeltaStreamDecoder,
+    EpochDeltaStreamEncoder, EscapeTag, Nucleotide, SNV_BLOCK_SPAN_BP, SNV_CANONICAL_CODES,
+    SNV_OFFSET_BITS,
+};

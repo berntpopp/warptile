@@ -1,0 +1,276 @@
+//! `SpanningDeletionPlane`: per-offset `star_het` / `star_hom` bitmaps of subjects whose
+//! upstream deletion spans a window offset (`*` allele), stored as `4 kb` checkpoints plus
+//! sparse `XOR` transitions, and the combined `AN` / `*` locus summary.
+//!
+//! Plane `0` is `star_het` (`*/x`) and plane `1` is `star_hom` (`*/*`); the two are disjoint.
+//! Two overlapping heterozygous deletions in one subject must lie on different haplotypes
+//! (a single haplotype cannot carry overlapping deletions), so their overlap is `*/*`.
+
+use std::collections::BTreeMap;
+
+use croaring::Bitmap;
+use warptile_core::wire::{WireCursor, WireWriter};
+use warptile_core::{
+    CallabilityBand, CoreError, LocalSubjectId, LocusAnSummary, STRIPE_WIDTH,
+    SpanningDeletionInterval, WINDOW_SIZE_BP, WindowId,
+};
+
+use super::timeline::{
+    PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, SubjectSegments, Timeline,
+    apply_transitions, decode_transitions, empty_planes, encode_transitions, subblock_of,
+};
+use super::{ComplementBsiWindow, clip_interval_to_window, resolve_segments};
+use crate::wire_ext::{codec_err, expect_tag, read_subject_bitmap, write_bitmap, write_tag};
+
+const SDP_TAG: [u8; 4] = *b"WSDP";
+const STATE_HET: u8 = 1;
+const STATE_HOM: u8 = 2;
+
+/// Builder collecting per-subject spanning-deletion intervals for one window.
+#[derive(Debug, Clone)]
+pub struct SpanningDeletionBuilder {
+    window: WindowId,
+    pieces: BTreeMap<u16, Vec<(u32, u32, u8)>>,
+}
+
+impl SpanningDeletionBuilder {
+    /// Creates a builder for `window`.
+    #[must_use]
+    pub fn new(window: WindowId) -> Self {
+        Self {
+            window,
+            pieces: BTreeMap::new(),
+        }
+    }
+
+    /// Adds a window-relative `[start, end)` span.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidInterval`] for ranges outside `[0, 65_536]`.
+    pub fn add_offsets(
+        &mut self,
+        subject: LocalSubjectId,
+        start: u32,
+        end: u32,
+        is_hom: bool,
+    ) -> Result<(), CoreError> {
+        if start > end || end > WINDOW_SIZE_BP {
+            return Err(CoreError::InvalidInterval { start, end });
+        }
+        if start < end {
+            let state = if is_hom { STATE_HOM } else { STATE_HET };
+            self.pieces
+                .entry(subject.0)
+                .or_default()
+                .push((start, end, state));
+        }
+        Ok(())
+    }
+
+    /// Adds a genomic spanning-deletion interval; returns `false` if it misses the window.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidInterval`] for `start > end`.
+    pub fn add_interval(
+        &mut self,
+        subject: LocalSubjectId,
+        interval: &SpanningDeletionInterval,
+    ) -> Result<bool, CoreError> {
+        if interval.contig != self.window.contig {
+            return Ok(false);
+        }
+        match clip_interval_to_window(self.window, interval.start_0based, interval.end_0based_excl)?
+        {
+            Some((s, e)) => {
+                self.add_offsets(subject, s, e, interval.is_hom)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Builds the plane.
+    ///
+    /// # Errors
+    /// Returns an error if internal timeline invariants are violated.
+    pub fn build(self) -> Result<SpanningDeletionPlane, CoreError> {
+        let mut segments = SubjectSegments::new();
+        for (subject, pieces) in &self.pieces {
+            let segs = resolve_segments(pieces, |counts| {
+                let het = counts.get(usize::from(STATE_HET)).copied().unwrap_or(0);
+                let hom = counts.get(usize::from(STATE_HOM)).copied().unwrap_or(0);
+                if hom > 0 || het >= 2 {
+                    STATE_HOM
+                } else if het == 1 {
+                    STATE_HET
+                } else {
+                    0
+                }
+            });
+            if !segs.is_empty() {
+                segments.insert(*subject, segs);
+            }
+        }
+        let timeline = Timeline::build(&segments)?;
+        Ok(SpanningDeletionPlane {
+            checkpoints: timeline.checkpoints,
+            transitions: timeline.transitions,
+        })
+    }
+}
+
+/// Decoded spanning-deletion plane for one `64 kb` window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanningDeletionPlane {
+    checkpoints: Vec<[Bitmap; 2]>,
+    transitions: Vec<Vec<PlaneTransition>>,
+}
+
+impl Default for SpanningDeletionPlane {
+    fn default() -> Self {
+        let timeline = Timeline::default();
+        Self {
+            checkpoints: timeline.checkpoints,
+            transitions: timeline.transitions,
+        }
+    }
+}
+
+impl SpanningDeletionPlane {
+    /// Returns `true` if no subject has a spanning deletion anywhere in the window.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.checkpoints
+            .iter()
+            .all(|planes| planes.iter().all(Bitmap::is_empty))
+            && self.transitions.iter().all(Vec::is_empty)
+    }
+
+    /// Returns `(star_het, star_hom)` at window offset `offset`.
+    #[must_use]
+    pub fn star_at(&self, offset: u16) -> (Bitmap, Bitmap) {
+        let idx = subblock_of(offset);
+        let mut state = self
+            .checkpoints
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(empty_planes);
+        if let Some(transitions) = self.transitions.get(idx) {
+            apply_transitions(&mut state, transitions, offset);
+        }
+        let [het, hom] = state;
+        (het, hom)
+    }
+
+    /// Returns the `*/x` subjects at `offset`.
+    #[must_use]
+    pub fn star_het_at(&self, offset: u16) -> Bitmap {
+        self.star_at(offset).0
+    }
+
+    /// Returns the `*/*` subjects at `offset`.
+    #[must_use]
+    pub fn star_hom_at(&self, offset: u16) -> Bitmap {
+        self.star_at(offset).1
+    }
+
+    /// Returns the number of `XOR` transitions stored for `sub_block`.
+    #[must_use]
+    pub fn transition_count(&self, sub_block: usize) -> usize {
+        self.transitions.get(sub_block).map_or(0, Vec::len)
+    }
+
+    /// Serializes the plane; an empty plane produces zero bytes.
+    ///
+    /// # Errors
+    /// Returns a framing error if any length overflows.
+    pub fn encode_wire(&self) -> Result<Vec<u8>, CoreError> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut w = WireWriter::new();
+        write_tag(&mut w, SDP_TAG);
+        let mut start = 0_u32;
+        for (planes, transitions) in self.checkpoints.iter().zip(self.transitions.iter()) {
+            for plane in planes {
+                write_bitmap(&mut w, plane)?;
+            }
+            encode_transitions(&mut w, transitions, start)?;
+            start += SUBBLOCK_SIZE_BP;
+        }
+        Ok(w.into_bytes())
+    }
+
+    /// Parses a plane written by [`Self::encode_wire`] (empty input = empty plane).
+    ///
+    /// # Errors
+    /// Returns a wire or codec error for malformed input or overlapping `het`/`hom` states.
+    pub fn decode_wire(bytes: &[u8]) -> Result<Self, CoreError> {
+        if bytes.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut cur = WireCursor::new(bytes);
+        expect_tag(&mut cur, SDP_TAG)?;
+        let mut checkpoints = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
+        let mut transitions = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
+        let mut start = 0_u32;
+        for _ in 0..SUBBLOCKS_PER_WINDOW {
+            let het = read_subject_bitmap(&mut cur, STRIPE_WIDTH)?;
+            let hom = read_subject_bitmap(&mut cur, STRIPE_WIDTH)?;
+            if het.intersect(&hom) {
+                return Err(codec_err("star_het and star_hom checkpoints overlap"));
+            }
+            checkpoints.push([het, hom]);
+            transitions.push(decode_transitions(&mut cur, start, STRIPE_WIDTH)?);
+            start += SUBBLOCK_SIZE_BP;
+        }
+        if !cur.is_eof() {
+            return Err(codec_err("trailing bytes after spanning-deletion plane"));
+        }
+        let plane = Self {
+            checkpoints,
+            transitions,
+        };
+        if plane.is_empty() {
+            return Err(codec_err("non-canonical empty spanning-deletion plane"));
+        }
+        Ok(plane)
+    }
+}
+
+/// Computes the joint `AN` / `*` summary at `offset` for one stripe window.
+///
+/// Callable subjects come from the BSI under `min_band ∩ active_mask`. Each contributes
+/// `ploidy(subject)` haplotypes to `an_total_with_star`; `star_ac` counts the spanning-deletion
+/// haplotypes among them (`ploidy` for `*/*`, `min(1, ploidy)` for `*/x`), and
+/// `an_non_star = an_total_with_star - star_ac`.
+#[must_use]
+pub fn locus_an_summary(
+    bsi: &ComplementBsiWindow,
+    spanning: Option<&SpanningDeletionPlane>,
+    offset: u16,
+    min_band: CallabilityBand,
+    active_mask: &Bitmap,
+    ploidy: impl Fn(LocalSubjectId) -> u8,
+) -> LocusAnSummary {
+    let callable = bsi.callable_bitmap_at(offset, min_band, active_mask);
+    let (het, hom) = spanning.map_or_else(|| (Bitmap::new(), Bitmap::new()), |p| p.star_at(offset));
+    let mut total: u64 = 0;
+    let mut star: u64 = 0;
+    for raw in callable.iter() {
+        let Ok(id) = u16::try_from(raw) else { continue };
+        let p = u64::from(ploidy(LocalSubjectId(id)));
+        total += p;
+        if hom.contains(raw) {
+            star += p;
+        } else if het.contains(raw) {
+            star += p.min(1);
+        }
+    }
+    LocusAnSummary {
+        an_non_star: total - star,
+        star_ac: star,
+        an_total_with_star: total,
+        callable_subjects: callable.cardinality(),
+    }
+}

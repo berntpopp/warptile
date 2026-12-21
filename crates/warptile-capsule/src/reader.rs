@@ -1,0 +1,318 @@
+//! `.warp` v1 capsule reader with single-contig seekable decompression.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use warptile_core::wire::{WireCursor, verify_crc32};
+use warptile_core::{ContigId, CoreError, EnvelopeCryptor, PartitionKind};
+
+use crate::format::{
+    CapsuleContigData, CapsuleHeader, CapsuleMode, ContigDirectoryEntry, DIRECTORY_ENTRY_LEN,
+    MetadataSection, WARP_FOOTER_LEN, WARP_HEADER_LEN, WarpCapsuleData, WarpFooter, to_usize,
+};
+use crate::group::{DecodedGroup, GroupRecords, decode_group};
+use crate::header_store::CallsetProvenanceDiff;
+use crate::quantize::QuantizedCall;
+use crate::section::{
+    CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, contig_section_id, decode_metadata,
+    open_section,
+};
+
+/// Zero-copy reader over immutable `.warp` v1 capsule bytes.
+pub struct WarpCapsuleReader<'a> {
+    bytes: &'a [u8],
+    cryptor: Option<&'a dyn EnvelopeCryptor>,
+    header: CapsuleHeader,
+    footer: WarpFooter,
+    metadata: CapsuleMetadata,
+    directory: Vec<ContigDirectoryEntry>,
+    groups_decoded: AtomicU64,
+}
+
+impl std::fmt::Debug for WarpCapsuleReader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarpCapsuleReader")
+            .field("len", &self.bytes.len())
+            .field("header", &self.header)
+            .field("footer", &self.footer)
+            .field("directory", &self.directory)
+            .finish_non_exhaustive()
+    }
+}
+
+fn byte_range(bytes: &[u8], offset: u64, len: u32) -> Result<&[u8], CoreError> {
+    let start = to_usize(offset, "section offset")?;
+    let end = start
+        .checked_add(to_usize(u64::from(len), "section length")?)
+        .ok_or(CoreError::IntegerOverflow {
+            context: "section end offset",
+        })?;
+    bytes.get(start..end).ok_or(CoreError::WireEof {
+        needed: end,
+        remaining: bytes.len(),
+    })
+}
+
+impl<'a> WarpCapsuleReader<'a> {
+    /// Opens a capsule: validates header, footer, whole-file CRC32, directory, and metadata.
+    ///
+    /// No contig group is decompressed until requested.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`],
+    /// [`CoreError::WireEof`], [`CoreError::Codec`], [`CoreError::DecryptionFailed`], or
+    /// [`CoreError::CryptoShredded`] when the subject key was destroyed.
+    pub fn open(
+        bytes: &'a [u8],
+        cryptor: Option<&'a dyn EnvelopeCryptor>,
+    ) -> Result<Self, CoreError> {
+        let min_len = WARP_HEADER_LEN + WARP_FOOTER_LEN;
+        if bytes.len() < min_len {
+            return Err(CoreError::WireEof {
+                needed: min_len,
+                remaining: bytes.len(),
+            });
+        }
+        let header = CapsuleHeader::decode(bytes)?;
+        let (body, footer_bytes) = bytes.split_at(bytes.len() - WARP_FOOTER_LEN);
+        let footer = WarpFooter::decode(footer_bytes)?;
+        verify_crc32(body, footer.payload_crc32)?;
+        let dir_bytes = byte_range(body, footer.directory_offset.0, footer.directory_len.0)?;
+        let dir_end = to_usize(footer.directory_offset.0, "directory offset")?
+            .saturating_add(dir_bytes.len());
+        if dir_end != body.len() {
+            return Err(CoreError::Codec(
+                "directory does not end at footer".to_owned(),
+            ));
+        }
+        let (meta_section, directory) = parse_directory(dir_bytes, header.contig_count)?;
+        let ctx = SectionCtx {
+            callset: header.callset_id,
+            subject: header.subject,
+            cryptor,
+        };
+        let stored = byte_range(body, meta_section.offset.0, meta_section.stored_len.0)?;
+        let plain = open_section(
+            ctx,
+            header.is_encrypted(),
+            METADATA_SECTION_ID,
+            stored,
+            meta_section.raw_len.0,
+            meta_section.crc32,
+        )?;
+        let metadata = decode_metadata(&plain)?;
+        if metadata.mode != header.mode() || metadata.partition != header.partition() {
+            return Err(CoreError::Codec(
+                "metadata disagrees with header flags".to_owned(),
+            ));
+        }
+        Ok(Self {
+            bytes,
+            cryptor,
+            header,
+            footer,
+            metadata,
+            directory,
+            groups_decoded: AtomicU64::new(0),
+        })
+    }
+
+    /// Returns the decoded 64-byte file header.
+    #[must_use]
+    pub const fn header(&self) -> &CapsuleHeader {
+        &self.header
+    }
+
+    /// Returns the decoded 32-byte footer.
+    #[must_use]
+    pub const fn footer(&self) -> &WarpFooter {
+        &self.footer
+    }
+
+    /// Returns the capsule fidelity mode.
+    #[must_use]
+    pub const fn mode(&self) -> CapsuleMode {
+        self.metadata.mode
+    }
+
+    /// Returns the capsule partition.
+    #[must_use]
+    pub const fn partition(&self) -> PartitionKind {
+        self.metadata.partition
+    }
+
+    /// Returns the per-callset provenance diff.
+    #[must_use]
+    pub const fn provenance(&self) -> &CallsetProvenanceDiff {
+        &self.metadata.provenance
+    }
+
+    /// Returns the contig directory (ascending `ContigId`).
+    #[must_use]
+    pub fn directory(&self) -> &[ContigDirectoryEntry] {
+        &self.directory
+    }
+
+    /// Lists contigs present in the capsule (ascending).
+    #[must_use]
+    pub fn list_contigs(&self) -> Vec<ContigId> {
+        self.directory.iter().map(|e| e.contig).collect()
+    }
+
+    /// Returns how many contig groups have been decompressed by this reader so far.
+    #[must_use]
+    pub fn groups_decoded(&self) -> u64 {
+        self.groups_decoded.load(Ordering::Relaxed)
+    }
+
+    fn decode_entry(&self, entry: &ContigDirectoryEntry) -> Result<DecodedGroup, CoreError> {
+        let ctx = SectionCtx {
+            callset: self.header.callset_id,
+            subject: self.header.subject,
+            cryptor: self.cryptor,
+        };
+        let stored = byte_range(self.bytes, entry.offset.0, entry.stored_len.0)?;
+        let plain = open_section(
+            ctx,
+            self.header.is_encrypted(),
+            contig_section_id(entry.contig),
+            stored,
+            entry.raw_len.0,
+            entry.crc32,
+        )?;
+        self.groups_decoded.fetch_add(1, Ordering::Relaxed);
+        let group = decode_group(&plain, entry.contig, self.metadata.mode)?;
+        let record_count = match &group.records {
+            GroupRecords::Lossless(r) => r.len(),
+            GroupRecords::Quantized(q) => q.len(),
+        };
+        let counts_match = usize::try_from(entry.record_count).ok() == Some(record_count)
+            && usize::try_from(entry.ref_block_count).ok() == Some(group.ref_blocks.len())
+            && usize::try_from(entry.spanning_count).ok() == Some(group.spanning.len())
+            && usize::try_from(entry.witness_count).ok() == Some(group.witnesses.len());
+        if !counts_match {
+            return Err(CoreError::Codec(
+                "contig group counts disagree with directory".to_owned(),
+            ));
+        }
+        Ok(group)
+    }
+
+    fn entry(&self, contig: ContigId) -> Option<&ContigDirectoryEntry> {
+        self.directory
+            .binary_search_by_key(&contig, |e| e.contig)
+            .ok()
+            .and_then(|idx| self.directory.get(idx))
+    }
+
+    /// Reads a single contig, decompressing only that contig's Zstd group.
+    ///
+    /// Quantized capsules return representative (lossy) records. A contig absent from
+    /// the capsule yields empty data.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ChecksumMismatch`], [`CoreError::Codec`], or envelope errors.
+    pub fn read_contig(&self, contig: ContigId) -> Result<CapsuleContigData, CoreError> {
+        let Some(entry) = self.entry(contig) else {
+            return Ok(CapsuleContigData::empty(contig));
+        };
+        let group = self.decode_entry(entry)?;
+        let records = match group.records {
+            GroupRecords::Lossless(records) => records,
+            GroupRecords::Quantized(calls) => calls
+                .iter()
+                .map(|c| c.to_record(self.metadata.partition))
+                .collect(),
+        };
+        Ok(CapsuleContigData {
+            contig,
+            records,
+            ref_blocks: group.ref_blocks,
+            spanning_deletions: group.spanning,
+            witnesses: group.witnesses,
+        })
+    }
+
+    /// Reads one contig as Quantized Biobank calls (derived on the fly for lossless capsules).
+    ///
+    /// # Errors
+    /// Same as [`Self::read_contig`].
+    pub fn read_quantized_contig(&self, contig: ContigId) -> Result<Vec<QuantizedCall>, CoreError> {
+        let Some(entry) = self.entry(contig) else {
+            return Ok(Vec::new());
+        };
+        Ok(match self.decode_entry(entry)?.records {
+            GroupRecords::Quantized(calls) => calls,
+            GroupRecords::Lossless(records) => {
+                records.iter().map(QuantizedCall::from_record).collect()
+            }
+        })
+    }
+
+    /// Reads the whole capsule (all contig groups, ascending `ContigId`).
+    ///
+    /// # Errors
+    /// Same as [`Self::read_contig`].
+    pub fn read_all(&self) -> Result<WarpCapsuleData, CoreError> {
+        let mut data = WarpCapsuleData::new(
+            self.header.callset_id,
+            self.header.subject,
+            self.header.modality,
+            self.metadata.mode,
+        );
+        data.catalog_epoch = self.header.catalog_epoch;
+        data.partition = self.metadata.partition;
+        data.header_template_sha256 = self.header.header_template_sha256;
+        data.provenance = self.metadata.provenance.clone();
+        for entry in &self.directory {
+            let mut part = self.read_contig(entry.contig)?;
+            data.records.append(&mut part.records);
+            data.ref_blocks.append(&mut part.ref_blocks);
+            data.spanning_deletions.append(&mut part.spanning_deletions);
+            data.witnesses.append(&mut part.witnesses);
+        }
+        let totals_match = usize::try_from(self.footer.record_count).ok()
+            == Some(data.records.len())
+            && usize::try_from(self.footer.ref_block_count).ok() == Some(data.ref_blocks.len())
+            && usize::try_from(self.metadata.spanning_total).ok()
+                == Some(data.spanning_deletions.len())
+            && usize::try_from(self.metadata.witness_total).ok() == Some(data.witnesses.len());
+        if !totals_match {
+            return Err(CoreError::Codec(
+                "capsule totals disagree with footer".to_owned(),
+            ));
+        }
+        Ok(data)
+    }
+}
+
+fn parse_directory(
+    dir: &[u8],
+    contig_count: u32,
+) -> Result<(MetadataSection, Vec<ContigDirectoryEntry>), CoreError> {
+    let mut cur = WireCursor::new(dir);
+    let meta = MetadataSection::decode_from(&mut cur)?;
+    let count = cur.read_u32()?;
+    if count != contig_count {
+        return Err(CoreError::Codec(format!(
+            "directory lists {count} groups, header declares {contig_count}"
+        )));
+    }
+    let n = to_usize(u64::from(count), "directory entry count")?;
+    if n.saturating_mul(DIRECTORY_ENTRY_LEN) != cur.remaining() {
+        return Err(CoreError::Codec("directory length mismatch".to_owned()));
+    }
+    let mut entries: Vec<ContigDirectoryEntry> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let entry = ContigDirectoryEntry::decode_from(&mut cur)?;
+        if entries
+            .last()
+            .is_some_and(|prev| prev.contig >= entry.contig)
+        {
+            return Err(CoreError::Codec(
+                "directory contigs not strictly ascending".to_owned(),
+            ));
+        }
+        entries.push(entry);
+    }
+    Ok((meta, entries))
+}

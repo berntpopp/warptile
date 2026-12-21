@@ -1,0 +1,27 @@
+[package]
+name = "warptile-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Atomic CAS MVCC manifest, .blob pack allocator, Puffin deletion vectors, sharded MemWAL, and single-stripe compactor."
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+crc32fast.workspace = true
+croaring.workspace = true
+object_store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+warptile-codec.workspace = true
+warptile-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

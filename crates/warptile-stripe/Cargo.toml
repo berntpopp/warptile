@@ -1,0 +1,28 @@
+[package]
+name = "warptile-stripe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Locus-major .wtl Super-Tiles, coitrees surrogates, detached FieldId columns, AlleleAnnotationTable, and L1 ANDNOT cascade."
+
+[lints]
+workspace = true
+
+[dependencies]
+coitrees.workspace = true
+crc32fast.workspace = true
+croaring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+warptile-core.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "billion_subject_cascade"
+harness = false

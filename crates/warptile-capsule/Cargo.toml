@@ -1,0 +1,30 @@
+[package]
+name = "warptile-capsule"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Immutable .warp callset/assembly capsules, header dedup, Crypt4GH envelope encryption, and streaming CapsuleDiffer."
+
+[lints]
+workspace = true
+
+[dependencies]
+chacha20poly1305.workspace = true
+crc32fast.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+warptile-core.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "capsule_differ"
+harness = false

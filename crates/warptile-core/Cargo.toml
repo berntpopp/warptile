@@ -1,0 +1,24 @@
+[package]
+name = "warptile-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Core domain types, AlleleUid/VRS digests, VCFv4.5 local-allele algebra, wire framing, and trait boundaries for Warptile."
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+bitflags.workspace = true
+crc32fast.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true

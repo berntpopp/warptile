@@ -1,0 +1,39 @@
+//! Core domain types, universal `AlleleUid`/VRS digests, `VCFv4.5` local-allele algebra,
+//! panic-free wire framing, and shared trait boundaries for Warptile.
+
+pub mod allele;
+pub mod error;
+pub mod ids;
+pub mod modality;
+pub mod ploidy;
+pub mod records;
+pub mod traits;
+pub mod vcf45;
+pub mod wire;
+
+pub use allele::{
+    AlleleFlags, AllelePayload, AlleleUid, CoordSystemDigest, LocusAnchor, OrientedNodeStep,
+    SvClaim, sha512t24u, sha512t24u_b64url,
+};
+pub use error::CoreError;
+pub use ids::{
+    BILLION_SUBJECT_STRIPES, BlobPackId, ByteLen, ByteOffset, CAPSULES_PER_BLOB_PACK,
+    COMMON_PLANE_THRESHOLD, CallsetId, CatalogEpochId, CohortCount, ContigId, FieldId,
+    GlobalSubjectId, LocalSubjectId, MAX_STRIPES_PER_SUPERTILE, PackSlot, STRIPE_WIDTH,
+    SnapshotSeq, SubjectStripeId, SuperTileId, WINDOW_SIZE_BP, WindowId, WindowOffset,
+};
+pub use modality::{
+    AssayScope, LogMicroVaf, ModalitySlot, PartitionKind, PrecedenceOrder, VariantClass,
+};
+pub use ploidy::{
+    CallabilityBand, ContigPloidyKind, LogHeteroplasmy, ParIntervals, PloidyException,
+    SexKaryotype, expected_ploidy,
+};
+pub use records::{
+    CapsuleDeltaEvent, CapsuleVariantRecord, ExtTagValue, LocusAnSummary, ReferenceBlockInterval,
+    SpanningDeletionInterval, SubthresholdWitness,
+};
+pub use traits::{
+    AssemblyCapsule, CompressedContigBlock, EnvelopeCryptor, FlaggerState, HaploidQvInterval,
+};
+pub use vcf45::{GenotypeCall, LocalAlleleProjection, PhaseInfo};

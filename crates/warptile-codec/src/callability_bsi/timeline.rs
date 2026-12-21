@@ -1,0 +1,231 @@
+//! Shared 2-plane `4 kb` checkpoint + sparse `XOR` transition timeline for one `64 kb` window.
+//!
+//! Each subject contributes a piecewise-constant 2-bit state over window offsets. The
+//! timeline stores the exact plane bitmaps at every sub-block start (checkpoints) and, inside
+//! each sub-block, only the offsets where at least one subject's state changes, as per-plane
+//! `XOR` deltas. Reconstructing the planes at any offset therefore touches one checkpoint plus
+//! the transitions of a single sub-block, never the full 65,536-base window.
+
+use std::collections::BTreeMap;
+
+use croaring::Bitmap;
+use warptile_core::wire::{WireCursor, WireWriter};
+use warptile_core::{CoreError, WINDOW_SIZE_BP};
+
+use crate::wire_ext::{
+    codec_err, read_count, read_subject_bitmap, read_varint_u32, write_bitmap, write_len,
+};
+
+/// Width of one checkpointed sub-block in base pairs (`4 kb`).
+pub const SUBBLOCK_SIZE_BP: u32 = 4096;
+/// Number of sub-blocks per `64 kb` window.
+pub const SUBBLOCKS_PER_WINDOW: usize = 16;
+
+/// Disjoint, sorted `(start, end_excl, state)` segments per subject (`state != 0`).
+pub(crate) type SubjectSegments = BTreeMap<u16, Vec<(u32, u32, u8)>>;
+
+/// Sparse per-plane `XOR` delta applied at one window offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaneTransition {
+    /// Window offset at which the delta takes effect (inclusive).
+    pub offset: u16,
+    /// Per-plane symmetric-difference bitmaps.
+    pub delta: [Bitmap; 2],
+}
+
+/// Checkpoints and transitions for all sixteen sub-blocks of one window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Timeline {
+    pub(crate) checkpoints: Vec<[Bitmap; 2]>,
+    pub(crate) transitions: Vec<Vec<PlaneTransition>>,
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Self {
+            checkpoints: vec![empty_planes(); SUBBLOCKS_PER_WINDOW],
+            transitions: vec![Vec::new(); SUBBLOCKS_PER_WINDOW],
+        }
+    }
+}
+
+/// Returns a pair of empty planes.
+#[must_use]
+pub(crate) fn empty_planes() -> [Bitmap; 2] {
+    [Bitmap::new(), Bitmap::new()]
+}
+
+/// Returns the index of the `4 kb` sub-block containing window offset `offset`.
+#[must_use]
+pub(crate) fn subblock_of(offset: u16) -> usize {
+    usize::from(offset) / 4096
+}
+
+type Toggles = BTreeMap<u32, [Vec<u32>; 2]>;
+
+fn toggle(events: &mut Toggles, pos: u32, bits: u8, subject: u16) {
+    if pos >= WINDOW_SIZE_BP || bits == 0 {
+        return;
+    }
+    let slot = events.entry(pos).or_default();
+    for (k, plane) in slot.iter_mut().enumerate() {
+        if (bits >> k) & 1 == 1 {
+            plane.push(u32::from(subject));
+        }
+    }
+}
+
+fn collect_toggles(segments: &SubjectSegments) -> Result<Toggles, CoreError> {
+    let mut events = Toggles::new();
+    for (&subject, segs) in segments {
+        let mut cur: u8 = 0;
+        let mut end: u32 = 0;
+        for &(s, e, st) in segs {
+            if s < end || s >= e || e > WINDOW_SIZE_BP || st == 0 || st > 3 {
+                return Err(codec_err(format!(
+                    "invalid timeline segment [{s}, {e}) state {st} for subject {subject}"
+                )));
+            }
+            if cur != 0 && s > end {
+                toggle(&mut events, end, cur, subject);
+                cur = 0;
+            }
+            if st != cur {
+                toggle(&mut events, s, cur ^ st, subject);
+                cur = st;
+            }
+            end = e;
+        }
+        if cur != 0 {
+            toggle(&mut events, end, cur, subject);
+        }
+    }
+    Ok(events)
+}
+
+fn xor_planes(state: &mut [Bitmap; 2], delta: &[Bitmap; 2]) {
+    for (plane, d) in state.iter_mut().zip(delta.iter()) {
+        plane.xor_inplace(d);
+    }
+}
+
+impl Timeline {
+    /// Builds checkpoints and transitions from per-subject segments.
+    pub(crate) fn build(segments: &SubjectSegments) -> Result<Self, CoreError> {
+        let events = collect_toggles(segments)?;
+        let mut state = empty_planes();
+        let mut iter = events.into_iter().peekable();
+        let mut timeline = Self {
+            checkpoints: Vec::with_capacity(SUBBLOCKS_PER_WINDOW),
+            transitions: Vec::with_capacity(SUBBLOCKS_PER_WINDOW),
+        };
+        let mut start: u32 = 0;
+        for _ in 0..SUBBLOCKS_PER_WINDOW {
+            let end = start + SUBBLOCK_SIZE_BP;
+            while let Some((pos, _)) = iter.peek()
+                && *pos <= start
+            {
+                if let Some((_, toggles)) = iter.next() {
+                    xor_planes(&mut state, &toggles.map(|v| Bitmap::of(&v)));
+                }
+            }
+            timeline.checkpoints.push(state.clone());
+            let mut transitions = Vec::new();
+            while let Some((pos, _)) = iter.peek()
+                && *pos < end
+            {
+                if let Some((pos, toggles)) = iter.next() {
+                    let delta = toggles.map(|v| Bitmap::of(&v));
+                    xor_planes(&mut state, &delta);
+                    let offset = u16::try_from(pos).map_err(|_| CoreError::IntegerOverflow {
+                        context: "timeline offset",
+                    })?;
+                    transitions.push(PlaneTransition { offset, delta });
+                }
+            }
+            timeline.transitions.push(transitions);
+            start = end;
+        }
+        Ok(timeline)
+    }
+}
+
+/// Applies the transitions with `offset <= target` on top of `state`.
+pub(crate) fn apply_transitions(
+    state: &mut [Bitmap; 2],
+    transitions: &[PlaneTransition],
+    target: u16,
+) {
+    let upto = transitions.partition_point(|t| t.offset <= target);
+    for t in transitions.iter().take(upto) {
+        xor_planes(state, &t.delta);
+    }
+}
+
+/// Writes one sub-block's transitions as `count | (gap, plane mask, delta bitmaps)*`.
+pub(crate) fn encode_transitions(
+    w: &mut WireWriter,
+    transitions: &[PlaneTransition],
+    subblock_start: u32,
+) -> Result<(), CoreError> {
+    write_len(w, transitions.len(), "transition count")?;
+    let mut prev = subblock_start;
+    for t in transitions {
+        let offset = u32::from(t.offset);
+        let gap = offset
+            .checked_sub(prev)
+            .filter(|&g| g > 0)
+            .ok_or_else(|| codec_err("transition offsets must strictly increase"))?;
+        w.write_varint_u64(u64::from(gap));
+        let mut mask = 0_u8;
+        for (k, d) in t.delta.iter().enumerate() {
+            if !d.is_empty() {
+                mask |= 1 << k;
+            }
+        }
+        w.write_u8(mask);
+        for d in t.delta.iter().filter(|d| !d.is_empty()) {
+            write_bitmap(w, d)?;
+        }
+        prev = offset;
+    }
+    Ok(())
+}
+
+/// Reads one sub-block's transitions, validating offsets lie in `(start, start + 4096)`.
+pub(crate) fn decode_transitions(
+    cur: &mut WireCursor<'_>,
+    subblock_start: u32,
+    bound: u32,
+) -> Result<Vec<PlaneTransition>, CoreError> {
+    let count = read_count(cur, 2, "transition count")?;
+    let mut out = Vec::with_capacity(count);
+    let mut prev = subblock_start;
+    let end = subblock_start + SUBBLOCK_SIZE_BP;
+    for _ in 0..count {
+        let gap = read_varint_u32(cur, "transition gap")?;
+        let offset = prev
+            .checked_add(gap)
+            .filter(|&o| gap > 0 && o < end)
+            .ok_or_else(|| codec_err("transition offset outside sub-block"))?;
+        let mask = cur.read_u8()?;
+        if mask == 0 || mask > 3 {
+            return Err(codec_err(format!("invalid transition plane mask {mask}")));
+        }
+        let mut delta = empty_planes();
+        for (k, d) in delta.iter_mut().enumerate() {
+            if (mask >> k) & 1 == 1 {
+                *d = read_subject_bitmap(cur, bound)?;
+                if d.is_empty() {
+                    return Err(codec_err("empty delta flagged in transition mask"));
+                }
+            }
+        }
+        let offset = u16::try_from(offset).map_err(|_| CoreError::IntegerOverflow {
+            context: "transition offset",
+        })?;
+        out.push(PlaneTransition { offset, delta });
+        prev = u32::from(offset);
+    }
+    Ok(out)
+}

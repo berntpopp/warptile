@@ -1,0 +1,139 @@
+//! Production-grade differential `proptest` state-machine suite comparing [`WarptileEngine`]
+//! against the brute-force scalar [`oracle_model::oracle::ReferenceOracle`].
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation
+)]
+
+mod oracle_model;
+
+use proptest::prelude::*;
+use tempfile::TempDir;
+use warptile_catalog::WarptileEngine;
+
+use crate::oracle_model::Universe;
+use crate::oracle_model::adversarial_core;
+use crate::oracle_model::adversarial_safety;
+use crate::oracle_model::assertions::assert_full_equivalence;
+use crate::oracle_model::ops::{Op, arb_op_sequence};
+use crate::oracle_model::ops_exec::apply_op;
+use crate::oracle_model::oracle::ReferenceOracle;
+
+fn block_on<F: std::future::Future<Output = ()>>(fut: F) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio current_thread runtime");
+    rt.block_on(fut);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        max_shrink_iters: 2_048,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Multi-step randomized state-machine test asserting 100% bit-exact equality between
+    /// `WarptileEngine` and `ReferenceOracle` after EVERY operation.
+    #[test]
+    fn differential_state_machine_in_memory(ops in arb_op_sequence(15, 38)) {
+        block_on(async move {
+            let universe = Universe::standard();
+            let cfg = universe.engine_config();
+            let mut engine = WarptileEngine::init_in_memory(cfg.clone()).await.unwrap();
+            let mut oracle = ReferenceOracle::new(&cfg);
+            let mut next_callset_id = 1_u64;
+
+            assert_full_equivalence(&engine, &oracle, &universe, "step=0 (init)").await;
+
+            for (idx, op) in ops.iter().enumerate() {
+                apply_op(&mut engine, &mut oracle, op, &universe, &mut next_callset_id).await;
+                let step_ctx = format!("in_memory step={} op={op:?}", idx + 1);
+                assert_full_equivalence(&engine, &oracle, &universe, &step_ctx).await;
+            }
+        });
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        max_shrink_iters: 1_024,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Randomized persistent state-machine test over `LocalFileSystem` (`TempDir`) with mid-run
+    /// and end-of-run `flush()` + drop + `open_local()` recovery checks against `ReferenceOracle`.
+    #[test]
+    fn differential_state_machine_persistent_reopen(ops in arb_op_sequence(12, 24)) {
+        block_on(async move {
+            let dir = TempDir::new().unwrap();
+            let universe = Universe::standard();
+            let cfg = universe.engine_config();
+            let mut engine = WarptileEngine::open_local(dir.path(), cfg.clone()).await.unwrap();
+            let mut oracle = ReferenceOracle::new(&cfg);
+            let mut next_callset_id = 1_u64;
+
+            for (idx, op) in ops.iter().enumerate() {
+                apply_op(&mut engine, &mut oracle, op, &universe, &mut next_callset_id).await;
+                let step_ctx = format!("local step={} op={op:?}", idx + 1);
+                assert_full_equivalence(&engine, &oracle, &universe, &step_ctx).await;
+
+                // Periodically flush, drop, and reopen from disk to verify WAL + compacted recovery.
+                if (idx + 1) % 7 == 0 || matches!(op, Op::Flush) {
+                    engine.flush().await.unwrap();
+                    drop(engine);
+                    engine = WarptileEngine::open_local(dir.path(), cfg.clone()).await.unwrap();
+                    let reopen_ctx = format!("local_reopen step={}", idx + 1);
+                    assert_full_equivalence(&engine, &oracle, &universe, &reopen_ctx).await;
+                }
+            }
+
+            engine.flush().await.unwrap();
+            drop(engine);
+            let reopened = WarptileEngine::open_local(dir.path(), cfg).await.unwrap();
+            assert_full_equivalence(&reopened, &oracle, &universe, "local_final_reopen").await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn adversarial_boundary_crossing_spanning_deletion_window_0_to_1() {
+    adversarial_core::run_boundary_crossing_spanning_deletion().await;
+}
+
+#[tokio::test]
+async fn adversarial_common_rare_promotion_demotion_5pct_compaction_sibling_isolation() {
+    adversarial_core::run_common_rare_promotion_demotion_5pct_compaction().await;
+}
+
+#[tokio::test]
+async fn adversarial_multi_tech_dropout_fallback_and_targeted_gating() {
+    adversarial_core::run_multi_tech_dropout_fallback().await;
+}
+
+#[tokio::test]
+async fn adversarial_somatic_partition_zero_germline_leakage() {
+    adversarial_safety::run_somatic_partition_isolation().await;
+}
+
+#[tokio::test]
+async fn adversarial_chrx_chry_par_nonpar_karyotypes_and_ploidy_exceptions() {
+    adversarial_safety::run_chrx_chry_karyotypes_and_ploidy_exceptions().await;
+}
+
+#[tokio::test]
+async fn adversarial_gdpr_shred_and_v1_v2_replacement_zero_residual() {
+    adversarial_safety::run_gdpr_shred_and_v1_v2_zero_residual().await;
+}
+
+#[tokio::test]
+async fn adversarial_record_edge_cases_and_invalid_allele_rejection() {
+    adversarial_safety::run_record_edge_cases_and_invalid_allele().await;
+}

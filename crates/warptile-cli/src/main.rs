@@ -1,0 +1,69 @@
+//! Command-line interface for Warptile (`warptile`).
+#![forbid(unsafe_code)]
+
+mod args;
+mod cmd_read;
+mod cmd_write;
+mod store_meta;
+
+use std::process::ExitCode;
+
+use clap::Parser as _;
+use tracing_subscriber::EnvFilter;
+use warptile_core::CoreError;
+
+use crate::args::{Cli, Command};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    init_tracing(cli.verbose);
+
+    match dispatch(cli.command).await {
+        Ok(value) => match serde_json::to_string_pretty(&value) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("warptile: failed to format JSON output: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("warptile error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
+    match command {
+        Command::Init(args) => cmd_write::run_init(&args).await,
+        Command::Ingest(args) => cmd_write::run_ingest(&args).await,
+        Command::Replace(args) => cmd_write::run_replace(&args).await,
+        Command::Delete(args) => cmd_write::run_delete(&args).await,
+        Command::Query(args) => cmd_read::run_query(&args).await,
+        Command::An(args) => cmd_read::run_an(&args).await,
+        Command::Annotate(args) => cmd_write::run_annotate(&args).await,
+        Command::Export(args) => cmd_read::run_export(&args).await,
+        Command::Compact(args) => cmd_write::run_compact(&args).await,
+        Command::Inspect(args) => cmd_read::run_inspect(&args).await,
+        Command::Bench(args) => cmd_read::run_bench(&args),
+    }
+}
+
+fn init_tracing(verbosity: u8) {
+    let default_level = match verbosity {
+        0 => "warn",
+        1 => "info",
+        2 => "debug",
+        _ => "trace",
+    };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}

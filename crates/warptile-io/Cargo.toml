@@ -1,0 +1,29 @@
+[package]
+name = "warptile-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "noodles VCF/GVCF/BCF ingest and export, rGFA snarl mapper, Arrow RecordBatch projection, and PLINK 2 PGEN difflist writer."
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+noodles.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+warptile-capsule.workspace = true
+warptile-catalog.workspace = true
+warptile-codec.workspace = true
+warptile-core.workspace = true
+warptile-stripe.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

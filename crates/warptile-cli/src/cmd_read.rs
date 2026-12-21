@@ -1,0 +1,433 @@
+//! Read-path and utility CLI command handlers: `query`, `an`, `export`, `inspect`, `bench`.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::BufWriter;
+use std::time::Instant;
+
+use serde_json::json;
+use warptile_capsule::WarpCapsuleReader;
+use warptile_catalog::{LocusQuery, WarptileEngine};
+use warptile_core::{
+    CallsetId, CoreError, GlobalSubjectId, STRIPE_WIDTH, SexKaryotype, VariantClass,
+};
+use warptile_io::{
+    ArrowColumn, ArrowProjectionConfig, PgenSample, PgenSiteMeta, PgenVariantRecord,
+    VcfExportOptions, decode_uid_hex, encode_uid_hex, export_capsule_bcf, export_capsule_vcf,
+    export_cohort_summary_bcf, export_cohort_summary_vcf, project_capsule_to_record_batch,
+    project_locus_results_to_record_batch, record_batch_to_json_string, write_plink2_fileset,
+};
+use warptile_stripe::StripeCascadeBenchUnit;
+
+use crate::args::{
+    AnArgs, BenchArgs, ExportArgs, ExportFormatArg, InspectArgs, QueryArgs, QueryModeArg,
+};
+use crate::cmd_write::open_store;
+use crate::store_meta::StoreMeta;
+
+/// Executes `warptile query` (`carriers`, `witnesses`, or `consequence`).
+///
+/// # Errors
+/// Returns [`CoreError::NotFound`] or [`CoreError::Codec`] on missing contigs or invalid arguments.
+pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError> {
+    let (engine, meta) = open_store(&args.store).await?;
+    let contig = meta
+        .contigs
+        .id_of(&args.contig)
+        .ok_or_else(|| CoreError::NotFound(format!("contig {}", args.contig)))?;
+    let class = VariantClass::from(args.class);
+
+    match args.mode {
+        QueryModeArg::Carriers => {
+            let alleles = if let Some(hex) = &args.allele {
+                vec![decode_uid_hex(hex)?]
+            } else {
+                meta.sites_at(contig, args.pos)
+                    .into_iter()
+                    .map(|s| s.allele_uid)
+                    .collect()
+            };
+            let mut results = Vec::new();
+            for uid in alleles {
+                let q = LocusQuery::at(contig, args.pos, class).with_allele(uid);
+                let carriers = engine.query_carriers(&q)?;
+                results.push(json!({
+                    "allele_uid": encode_uid_hex(&uid),
+                    "carrier_count": carriers.len(),
+                    "carriers": carriers,
+                }));
+            }
+            Ok(json!({
+                "mode": "carriers",
+                "contig": args.contig,
+                "pos_0based": args.pos,
+                "results": results,
+            }))
+        }
+        QueryModeArg::Witnesses => {
+            let allele = args.allele.as_deref().map(decode_uid_hex).transpose()?;
+            let hits = engine.query_subthreshold_witnesses(contig, args.pos, allele);
+            Ok(json!({
+                "mode": "witnesses",
+                "contig": args.contig,
+                "pos_0based": args.pos,
+                "witness_count": hits.len(),
+                "witnesses": hits,
+            }))
+        }
+        QueryModeArg::Consequence => {
+            let cons = args.consequence.ok_or_else(|| {
+                CoreError::Codec("--mode consequence requires --consequence".to_owned())
+            })?;
+            let alleles = engine.query_alleles_by_consequence(
+                contig,
+                args.start,
+                args.end,
+                cons.to_catalog_consequence(),
+            );
+            let hexes: Vec<String> = alleles.iter().map(encode_uid_hex).collect();
+            Ok(json!({
+                "mode": "consequence",
+                "contig": args.contig,
+                "start_0based": args.start,
+                "end_0based_excl": args.end,
+                "count": hexes.len(),
+                "alleles": hexes,
+            }))
+        }
+    }
+}
+
+/// Executes `warptile an` computing Three-Factor `AN`/`AC`/`*` + cross-technology concordance.
+///
+/// # Errors
+/// Returns [`CoreError::NotFound`] or propagates [`WarptileEngine::query_locus_an`] errors.
+pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
+    let (engine, meta) = open_store(&args.store).await?;
+    let contig = meta
+        .contigs
+        .id_of(&args.contig)
+        .ok_or_else(|| CoreError::NotFound(format!("contig {}", args.contig)))?;
+    let class = VariantClass::from(args.class);
+    let allele = if let Some(hex) = &args.allele {
+        Some(decode_uid_hex(hex)?)
+    } else {
+        meta.sites_at(contig, args.pos)
+            .first()
+            .map(|s| s.allele_uid)
+    };
+    let mut query = LocusQuery::at(contig, args.pos, class);
+    if let Some(uid) = allele {
+        query = query.with_allele(uid);
+    }
+    let result = engine.query_locus_an(&query)?;
+    Ok(json!({
+        "contig": args.contig,
+        "pos_0based": args.pos,
+        "allele_uid": allele.as_ref().map(encode_uid_hex),
+        "ac": result.ac,
+        "ac_pass": result.ac_pass,
+        "an_non_star": result.an.an_non_star,
+        "star_ac": result.an.star_ac,
+        "an_total_with_star": result.an.an_total_with_star,
+        "callable_subjects": result.an.callable_subjects,
+        "hom_alt_subjects": result.hom_alt_subjects,
+        "carrier_subjects": result.carrier_subjects,
+        "zero_ploidy_subjects": result.zero_ploidy_subjects,
+        "resolved_by_modality": result.resolved_by_modality,
+        "somatic_hits": result.somatic,
+        "concordance": result.concordance,
+    }))
+}
+
+/// Executes `warptile export` (`vcf`, `bcf`, `arrow-json`, or `pgen`).
+///
+/// # Errors
+/// Propagates capsule read, header template lookup, export encoding, or file write errors.
+pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreError> {
+    let (engine, meta) = open_store(&args.store).await?;
+    match args.format {
+        ExportFormatArg::Vcf => export_vcf_or_bcf(&engine, &meta, args, false).await,
+        ExportFormatArg::Bcf => export_vcf_or_bcf(&engine, &meta, args, true).await,
+        ExportFormatArg::ArrowJson => export_arrow_json(&engine, &meta, args).await,
+        ExportFormatArg::Pgen => export_pgen(&engine, &meta, args),
+    }
+}
+
+/// Executes `warptile inspect` summarizing manifest sequence, stripes, capsules, and packs.
+///
+/// # Errors
+/// Propagates store open/recovery errors.
+pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreError> {
+    let (engine, meta) = open_store(&args.store).await?;
+    let summary = engine.inspect_summary();
+    let snap = engine.staged_snapshot();
+    let mut stripe_details = Vec::new();
+    for &stripe in snap.stripe_vectors.keys() {
+        if let Some(vec) = engine.stripe_vector(stripe) {
+            stripe_details.push(json!({
+                "stripe_id": stripe.0,
+                "generation": engine.stripe_generation(stripe),
+                "registered": vec.total_registered_slots,
+                "tombstoned": vec.tombstone_count(),
+                "tombstone_ratio": vec.tombstone_ratio(),
+                "needs_compaction": vec.needs_compaction(),
+            }));
+        }
+    }
+    Ok(json!({
+        "committed_seq": summary.committed_seq.map(|s| s.0),
+        "epoch": snap.epoch.0,
+        "active_callsets": summary.active_callsets,
+        "total_callsets": summary.total_callsets,
+        "sealed_packs": summary.sealed_packs,
+        "open_pack_capsules": summary.open_pack_capsules,
+        "wal_entries": summary.wal_entries,
+        "wal_segments": summary.wal_segments,
+        "stripes": summary.stripes,
+        "super_tiles": summary.super_tiles,
+        "tombstoned_subjects": summary.tombstoned_subjects,
+        "shredded_subjects": summary.shredded_subjects,
+        "header_templates": meta.headers.len(),
+        "known_alleles": meta.alleles.len(),
+        "contigs": meta.contigs.len(),
+        "stripe_stats": stripe_details,
+    }))
+}
+
+/// Executes `warptile bench` running an in-process [`StripeCascadeBenchUnit`] cascade workload.
+///
+/// # Errors
+/// Propagates [`StripeCascadeBenchUnit::run_stripes`] errors.
+pub fn run_bench(args: &BenchArgs) -> Result<serde_json::Value, CoreError> {
+    let unit = StripeCascadeBenchUnit::synthetic(args.seed, args.modalities, args.carrier_permille);
+    let started = Instant::now();
+    let totals = unit.run_stripes(args.stripes)?;
+    let elapsed = started.elapsed();
+    let subjects_evaluated = u64::from(args.stripes).saturating_mul(u64::from(STRIPE_WIDTH));
+    let elapsed_ms = elapsed.as_secs_f64() * 1_000.0;
+    Ok(json!({
+        "stripes": totals.stripes,
+        "subjects_evaluated": subjects_evaluated,
+        "modalities": args.modalities.clamp(1, 8),
+        "carrier_permille": args.carrier_permille,
+        "elapsed_ms": elapsed_ms,
+        "ac": totals.ac.0,
+        "an_non_star": totals.an_non_star.0,
+        "callable_subjects": totals.callable_subjects.0,
+    }))
+}
+
+async fn export_vcf_or_bcf(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    args: &ExportArgs,
+    as_bcf: bool,
+) -> Result<serde_json::Value, CoreError> {
+    let file = File::create(&args.output)
+        .map_err(|e| CoreError::Storage(format!("create {}: {e}", args.output.display())))?;
+    let mut writer = BufWriter::new(file);
+    let format_label = if as_bcf { "bcf" } else { "vcf" };
+
+    if let Some(cid) = args.callset_id {
+        let bytes = engine.read_callset_capsule(CallsetId(cid)).await?;
+        let reader = WarpCapsuleReader::open(&bytes, None)?;
+        let data = reader.read_all()?;
+        let template = meta
+            .headers
+            .get(&data.header_template_sha256)
+            .ok_or_else(|| CoreError::NotFound("header template for callset".to_owned()))?;
+        let opts = VcfExportOptions::default();
+        if as_bcf {
+            export_capsule_bcf(&mut writer, &data, template, &meta.contigs, &opts)?;
+        } else {
+            export_capsule_vcf(&mut writer, &data, template, &meta.contigs, &opts)?;
+        }
+        return Ok(json!({
+            "status": "exported",
+            "format": format_label,
+            "scope": "callset",
+            "callset_id": cid,
+            "records": data.records.len(),
+            "ref_blocks": data.ref_blocks.len(),
+            "output": args.output.display().to_string(),
+        }));
+    }
+
+    let sites = meta.sorted_sites();
+    if as_bcf {
+        export_cohort_summary_bcf(&mut writer, engine, &sites, &meta.contigs)?;
+    } else {
+        export_cohort_summary_vcf(&mut writer, engine, &sites, &meta.contigs)?;
+    }
+    Ok(json!({
+        "status": "exported",
+        "format": format_label,
+        "scope": "cohort",
+        "sites": sites.len(),
+        "output": args.output.display().to_string(),
+    }))
+}
+
+async fn export_arrow_json(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    args: &ExportArgs,
+) -> Result<serde_json::Value, CoreError> {
+    let ann_table = meta.load_merged_annotations()?;
+    let ann_opt = (!ann_table.is_empty()).then_some(&ann_table);
+    let mut config = if args.fields.is_empty() {
+        if args.callset_id.is_some() {
+            ArrowProjectionConfig::default_callset()
+        } else {
+            ArrowProjectionConfig::cohort_summary()
+        }
+    } else {
+        ArrowProjectionConfig {
+            columns: parse_arrow_columns(&args.fields)?,
+            consequence_filter: None,
+            require_all_consequences: false,
+        }
+    };
+    if !args.consequence.is_empty() {
+        let classes = args
+            .consequence
+            .iter()
+            .map(|c| c.to_stripe_class())
+            .collect();
+        config = config.with_consequences(classes);
+    }
+
+    let batch = if let Some(cid) = args.callset_id {
+        let bytes = engine.read_callset_capsule(CallsetId(cid)).await?;
+        let data = WarpCapsuleReader::open(&bytes, None)?.read_all()?;
+        project_capsule_to_record_batch(&data, &meta.contigs, ann_opt, &config)?
+    } else {
+        let sites = meta.sorted_sites();
+        let mut rows = Vec::with_capacity(sites.len());
+        for site in sites {
+            let q = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
+                .with_allele(site.allele_uid);
+            let res = engine.query_locus_an(&q)?;
+            rows.push((site, res));
+        }
+        project_locus_results_to_record_batch(&rows, &meta.contigs, ann_opt, &config)?
+    };
+
+    let json_text = record_batch_to_json_string(&batch)?;
+    std::fs::write(&args.output, json_text)
+        .map_err(|e| CoreError::Storage(format!("write {}: {e}", args.output.display())))?;
+    Ok(json!({
+        "status": "exported",
+        "format": "arrow-json",
+        "rows": batch.num_rows(),
+        "columns": batch.num_columns(),
+        "output": args.output.display().to_string(),
+    }))
+}
+
+fn export_pgen(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    args: &ExportArgs,
+) -> Result<serde_json::Value, CoreError> {
+    let mut sample_entries = meta.sorted_samples();
+    if sample_entries.is_empty() {
+        let mut ids: Vec<GlobalSubjectId> = engine
+            .staged_snapshot()
+            .callsets
+            .values()
+            .map(|c| c.subject)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for sid in ids {
+            let k = engine.staged_snapshot().karyotype(sid);
+            sample_entries.push((
+                sid,
+                crate::store_meta::SampleEntry {
+                    subject_id: sid.0,
+                    sample_name: format!("S{}", sid.0),
+                    karyotype: k,
+                },
+            ));
+        }
+    }
+    let mut subject_to_idx: BTreeMap<GlobalSubjectId, u32> = BTreeMap::new();
+    let mut samples: Vec<PgenSample> = Vec::with_capacity(sample_entries.len());
+    for (idx, (sid, entry)) in sample_entries.into_iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
+            context: "PGEN sample index (u32)",
+        })?;
+        subject_to_idx.insert(sid, idx_u32);
+        samples.push(PgenSample::new(entry.sample_name, entry.karyotype));
+    }
+    if samples.is_empty() {
+        samples.push(PgenSample::new("EMPTY", SexKaryotype::Unknown));
+    }
+
+    let sites = meta.sorted_sites();
+    let mut variants = Vec::with_capacity(sites.len());
+    for site in sites {
+        let q = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
+            .with_allele(site.allele_uid);
+        let carriers = engine.query_carriers(&q)?;
+        let pgen_site = PgenSiteMeta::new(
+            meta.contigs.name_or_fallback(site.contig),
+            site.pos_0based.saturating_add(1),
+            site.record_id.unwrap_or_else(|| ".".to_owned()),
+            String::from_utf8_lossy(&site.ref_bases).into_owned(),
+            String::from_utf8_lossy(&site.alt_bases).into_owned(),
+        );
+        variants.push(PgenVariantRecord::from_warptile_carriers(
+            pgen_site,
+            &carriers,
+            Vec::new(),
+            &subject_to_idx,
+        ));
+    }
+    write_plink2_fileset(&args.output, &samples, &variants)?;
+    Ok(json!({
+        "status": "exported",
+        "format": "pgen",
+        "samples": samples.len(),
+        "variants": variants.len(),
+        "output_prefix": args.output.display().to_string(),
+    }))
+}
+
+fn parse_arrow_columns(fields: &[String]) -> Result<Vec<ArrowColumn>, CoreError> {
+    let mut cols = Vec::with_capacity(fields.len());
+    for raw in fields {
+        let col = match raw.trim().to_ascii_lowercase().as_str() {
+            "contig" => ArrowColumn::Contig,
+            "pos" | "pos_0based" => ArrowColumn::Pos0Based,
+            "allele_uid" | "uid" => ArrowColumn::AlleleUidHex,
+            "subject" | "subject_id" => ArrowColumn::SubjectId,
+            "dosage" => ArrowColumn::Dosage,
+            "gt" => ArrowColumn::Gt,
+            "filter" => ArrowColumn::Filter,
+            "pass" => ArrowColumn::Pass,
+            "gq" => ArrowColumn::Gq,
+            "dp" => ArrowColumn::Dp,
+            "vaf" => ArrowColumn::Vaf,
+            "ps" => ArrowColumn::PhaseSet,
+            "m5mc" => ArrowColumn::M5mc,
+            "m5hmc" => ArrowColumn::M5hmc,
+            "ac" => ArrowColumn::Ac,
+            "an_non_star" => ArrowColumn::AnNonStar,
+            "star_ac" => ArrowColumn::StarAc,
+            "hom_alt" => ArrowColumn::HomAlt,
+            "consequence" => ArrowColumn::Consequence,
+            other => {
+                return Err(CoreError::Codec(format!(
+                    "unknown Arrow export field {other:?}"
+                )));
+            }
+        };
+        if !cols.contains(&col) {
+            cols.push(col);
+        }
+    }
+    Ok(cols)
+}

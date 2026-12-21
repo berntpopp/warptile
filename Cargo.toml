@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/warptile-core",
+    "crates/warptile-codec",
+    "crates/warptile-capsule",
+    "crates/warptile-stripe",
+    "crates/warptile-catalog",
+    "crates/warptile-io",
+    "crates/warptile-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/berntpopp/warptile"
+authors = ["Bernt Popp"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "deny"
+indexing_slicing = "deny"
+
+[workspace.dependencies]
+warptile-core = { path = "crates/warptile-core" }
+warptile-codec = { path = "crates/warptile-codec" }
+warptile-capsule = { path = "crates/warptile-capsule" }
+warptile-stripe = { path = "crates/warptile-stripe" }
+warptile-catalog = { path = "crates/warptile-catalog" }
+warptile-io = { path = "crates/warptile-io" }
+
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10.9"
+base64 = "0.22.1"
+chacha20poly1305 = "0.10.1"
+zstd = "0.14.5"
+croaring = "2.9.1"
+coitrees = "0.4.0"
+smallvec = "1.16"
+bitflags = { version = "2.13", features = ["serde"] }
+crc32fast = "1.5"
+bytes = "1.12"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util"] }
+object_store = "0.14.3"
+noodles = { version = "0.122.0", features = ["vcf", "bcf", "bgzf", "core"] }
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+clap = { version = "4.6", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+proptest = "1.12.0"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+tempfile = "3.20"

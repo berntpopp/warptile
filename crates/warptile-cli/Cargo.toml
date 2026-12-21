@@ -1,0 +1,32 @@
+[package]
+name = "warptile-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "CLI frontend for Warptile billion-sample genomic variant and pangenome storage engine."
+
+[[bin]]
+name = "warptile"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+warptile-capsule.workspace = true
+warptile-catalog.workspace = true
+warptile-codec.workspace = true
+warptile-core.workspace = true
+warptile-io.workspace = true
+warptile-stripe.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

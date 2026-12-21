@@ -1,0 +1,26 @@
+[package]
+name = "warptile-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Coordinate, SNV, pure-Rust FSST, PBWT/LD-difflist, Rare mini-block, and Complement-BSI AN codecs for Warptile."
+
+[lints]
+workspace = true
+
+[dependencies]
+croaring.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+warptile-core.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "sfs_postings"
+harness = false

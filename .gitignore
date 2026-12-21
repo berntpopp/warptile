@@ -1,0 +1,13 @@
+/target
+/target-*
+**/*.wtl
+**/*.wtl.col
+**/*.wtl.ann
+**/*.wtl.som
+**/*.warp
+**/*.blob
+**/*.pgen
+**/*.pvar
+**/*.psam
+**/*.puffin
+.DS_Store
