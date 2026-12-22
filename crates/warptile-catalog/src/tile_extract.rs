@@ -1,7 +1,7 @@
 //! Zero-copy `.wtl` [`SuperTileView`] plane lookup and cold-tier fact extraction for hybrid
 //! `.wtl + MemWAL` folding, re-compaction, and post-compaction `v1 -> v2` callset diffing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use croaring::Bitmap;
@@ -211,6 +211,55 @@ pub fn extract_facts_from_tile_view(
     Ok(out)
 }
 
+fn materialize_polar(active: &Bitmap, pb: &warptile_stripe::PolarBitmap) -> Bitmap {
+    if pb.is_complement {
+        active.andnot(&pb.stored)
+    } else {
+        pb.stored.clone()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BsiExtractCtx {
+    stripe: SubjectStripeId,
+    win_start: u32,
+    modality: ModalitySlot,
+}
+
+fn transition_subject_band(
+    ctx: BsiExtractCtx,
+    pos_off: u32,
+    local_u16: u16,
+    new_band_bits: u8,
+    runs: &mut BTreeMap<u16, (u32, u8)>,
+    out: &mut BTreeMap<Fact, i64>,
+) {
+    if let Some(&(start_off, prev_bits)) = runs.get(&local_u16) {
+        if prev_bits == new_band_bits {
+            return;
+        }
+        runs.remove(&local_u16);
+        if start_off < pos_off {
+            out.insert(
+                Fact::Band(BandFact {
+                    subject: GlobalSubjectId::from_stripe_and_local(
+                        ctx.stripe,
+                        LocalSubjectId(local_u16),
+                    ),
+                    modality: ctx.modality,
+                    start_0based: ctx.win_start.saturating_add(start_off),
+                    end_0based_excl: ctx.win_start.saturating_add(pos_off),
+                    band: CallabilityBand::from_bits(prev_bits),
+                }),
+                1,
+            );
+        }
+    }
+    if new_band_bits > 0 {
+        runs.insert(local_u16, (pos_off, new_band_bits));
+    }
+}
+
 fn extract_bsi_band_facts(
     stripe: SubjectStripeId,
     window: WindowId,
@@ -218,83 +267,64 @@ fn extract_bsi_band_facts(
     plane: &CallabilityPlane,
     out: &mut BTreeMap<Fact, i64>,
 ) {
-    if plane.active().is_empty() {
+    let active = plane.active();
+    if active.is_empty() {
         return;
     }
-    let bsi = plane.bsi();
-    let win_start = u32::try_from(window.start_pos_0based()).unwrap_or(0);
-    let mut offsets: BTreeSet<u32> = BTreeSet::new();
-    offsets.insert(0);
-    offsets.insert(warptile_core::WINDOW_SIZE_BP);
+    let ctx = BsiExtractCtx {
+        stripe,
+        win_start: u32::try_from(window.start_pos_0based()).unwrap_or(0),
+        modality,
+    };
+    let mut cur_p0 = Bitmap::new();
+    let mut cur_p1 = Bitmap::new();
+    let mut runs: BTreeMap<u16, (u32, u8)> = BTreeMap::new();
+
     for (blk_idx, block) in plane.blocks().iter().enumerate() {
         let blk_base = u32::try_from(blk_idx)
             .unwrap_or(0)
             .saturating_mul(warptile_stripe::SUBBLOCK_BP);
-        offsets.insert(blk_base);
-        for d in &block.deltas {
-            offsets.insert(blk_base.saturating_add(u32::from(d.offset_in_block)));
+        let next_p0 = materialize_polar(active, &block.slice0);
+        let next_p1 = materialize_polar(active, &block.slice1);
+        let mut changed = cur_p0.xor(&next_p0);
+        changed.or_inplace(&cur_p1.xor(&next_p1));
+        cur_p0 = next_p0;
+        cur_p1 = next_p1;
+        for raw_local in changed.iter() {
+            if let Ok(local_u16) = u16::try_from(raw_local) {
+                let bits = (u8::from(cur_p1.contains(raw_local)) << 1)
+                    | u8::from(cur_p0.contains(raw_local));
+                transition_subject_band(ctx, blk_base, local_u16, bits, &mut runs, out);
+            }
+        }
+        for delta in &block.deltas {
+            let pos_off = blk_base.saturating_add(u32::from(delta.offset_in_block));
+            cur_p0.xor_inplace(&delta.slice0_xor);
+            cur_p1.xor_inplace(&delta.slice1_xor);
+            let flipped = delta.slice0_xor.or(&delta.slice1_xor);
+            for raw_local in flipped.iter() {
+                if let Ok(local_u16) = u16::try_from(raw_local) {
+                    let bits = (u8::from(cur_p1.contains(raw_local)) << 1)
+                        | u8::from(cur_p0.contains(raw_local));
+                    transition_subject_band(ctx, pos_off, local_u16, bits, &mut runs, out);
+                }
+            }
         }
     }
-    let pts: Vec<u32> = offsets.into_iter().collect();
-    for raw_local in plane.active().iter() {
-        let Ok(local_u16) = u16::try_from(raw_local) else {
-            continue;
-        };
-        let local = LocalSubjectId(local_u16);
-        let subject = GlobalSubjectId::from_stripe_and_local(stripe, local);
-        let mut run: Option<(u32, u32, CallabilityBand)> = None;
-        for pair in pts.windows(2) {
-            let &[s_off, e_off] = pair else {
-                continue;
-            };
-            if s_off >= e_off {
-                continue;
-            }
-            let Ok(off16) = u16::try_from(s_off) else {
-                continue;
-            };
-            let band = bsi.band_of(off16, local);
-            if band == CallabilityBand::Band0Uncallable {
-                if let Some((rs, re, rb)) = run.take() {
-                    out.insert(
-                        Fact::Band(BandFact {
-                            subject,
-                            modality,
-                            start_0based: win_start.saturating_add(rs),
-                            end_0based_excl: win_start.saturating_add(re),
-                            band: rb,
-                        }),
-                        1,
-                    );
-                }
-            } else {
-                match &mut run {
-                    Some((_, re, rb)) if *rb == band && *re == s_off => *re = e_off,
-                    Some((rs, re, rb)) => {
-                        out.insert(
-                            Fact::Band(BandFact {
-                                subject,
-                                modality,
-                                start_0based: win_start.saturating_add(*rs),
-                                end_0based_excl: win_start.saturating_add(*re),
-                                band: *rb,
-                            }),
-                            1,
-                        );
-                        run = Some((s_off, e_off, band));
-                    }
-                    None => run = Some((s_off, e_off, band)),
-                }
-            }
-        }
-        if let Some((rs, re, rb)) = run {
+
+    let end_off = warptile_core::WINDOW_SIZE_BP;
+    for (local_u16, (start_off, bits)) in runs {
+        if start_off < end_off {
             out.insert(
                 Fact::Band(BandFact {
-                    subject,
-                    modality,
-                    start_0based: win_start.saturating_add(rs),
-                    end_0based_excl: win_start.saturating_add(re),
-                    band: rb,
+                    subject: GlobalSubjectId::from_stripe_and_local(
+                        ctx.stripe,
+                        LocalSubjectId(local_u16),
+                    ),
+                    modality: ctx.modality,
+                    start_0based: ctx.win_start.saturating_add(start_off),
+                    end_0based_excl: ctx.win_start.saturating_add(end_off),
+                    band: CallabilityBand::from_bits(bits),
                 }),
                 1,
             );
