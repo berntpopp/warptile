@@ -89,10 +89,10 @@ pub fn open_keyring_for_write(
     if access.plaintext {
         return Ok(None);
     }
-    let path = access
-        .keyring
-        .clone()
-        .unwrap_or_else(|| default_keyring_path(&access.store));
+    let path = match &access.keyring {
+        Some(p) => p.clone(),
+        None => default_keyring_path(&access.local_state_root()?),
+    };
     FileEnvelopeKeyring::open(path).map(Arc::new).map(Some)
 }
 
@@ -117,7 +117,7 @@ pub fn open_keyring_for_read(
         }
         return FileEnvelopeKeyring::open(explicit).map(Arc::new).map(Some);
     }
-    let default_path = default_keyring_path(&access.store);
+    let default_path = default_keyring_path(&access.local_state_root()?);
     if default_path.exists() {
         FileEnvelopeKeyring::open(default_path)
             .map(Arc::new)

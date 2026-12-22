@@ -200,12 +200,15 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
 }
 
 /// Executes `warptile bench` running an in-process [`StripeCascadeBenchUnit`] cascade workload
-/// across all `rayon` worker threads by default (or single-threaded with `--single-thread`).
+/// across all `rayon` worker threads by default (or single-threaded with `--single-thread`), or a
+/// Tier D object-store `GetRange` latency benchmark when `--store` is provided.
 ///
 /// # Errors
-/// Propagates [`StripeCascadeBenchUnit::run_cohort_counts_parallel`] or
-/// [`StripeCascadeBenchUnit::run_cohort_counts`] errors.
-pub fn run_bench(args: &BenchArgs) -> Result<serde_json::Value, CoreError> {
+/// Propagates cascade or object-store benchmark errors.
+pub async fn run_bench(args: &BenchArgs) -> Result<serde_json::Value, CoreError> {
+    if let Some(store_uri) = &args.store {
+        return crate::cmd_bench::run_object_store_bench(store_uri, args.gcs_iterations).await;
+    }
     let unit = StripeCascadeBenchUnit::synthetic(args.seed, args.modalities, args.carrier_permille);
     let started = Instant::now();
     let totals = if args.single_thread {

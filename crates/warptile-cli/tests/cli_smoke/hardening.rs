@@ -449,3 +449,48 @@ chr1\t400\tstr_exp\tC\tCCAGCAGCAGCAG\t99\tPASS\t.\tGT:GQ:DP\t0/1:90:35
     assert_eq!(b_par["an_non_star"], b_1t["an_non_star"]);
     assert!(b_par["gelem_per_sec"].as_f64().unwrap() > 0.0);
 }
+
+#[test]
+fn cli_file_uri_and_object_store_getrange_bench() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("uri_store");
+    let state_dir = tmp.path().join("local_state");
+    let store_uri = format!("file://{}", store_dir.display());
+    let state_str = state_dir.to_str().unwrap();
+
+    let init = run_warptile(&[
+        "init",
+        "--store",
+        &store_uri,
+        "--local-state-dir",
+        state_str,
+    ]);
+    assert_eq!(init["status"], "initialized");
+    assert_eq!(init["store"], store_uri);
+    assert!(state_dir.join("warptile_meta/keyring.wkey").exists());
+
+    let insp = run_warptile(&[
+        "inspect",
+        "--store",
+        &store_uri,
+        "--local-state-dir",
+        state_str,
+    ]);
+    assert_eq!(insp["encrypted"], true);
+
+    let bench = run_warptile(&[
+        "bench",
+        "--store",
+        &store_uri,
+        "--gcs-iterations",
+        "4",
+        "--plaintext",
+    ]);
+    assert_eq!(bench["benchmark"], "object_store_getrange");
+    assert_eq!(bench["remote"], false);
+    assert_eq!(bench["iterations"], 4);
+    assert!(bench["blob_range_bytes"].as_u64().unwrap() > 0);
+    assert!(bench["wtl_bytes"].as_u64().unwrap() > 0);
+    assert!(bench["blob_get_range_ms"]["p50"].as_f64().unwrap() >= 0.0);
+    assert!(bench["wtl_get_and_view_ms"]["p99"].as_f64().unwrap() >= 0.0);
+}

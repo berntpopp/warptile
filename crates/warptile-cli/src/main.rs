@@ -3,6 +3,7 @@
 
 mod args;
 mod bed_qc;
+mod cmd_bench;
 mod cmd_read;
 mod cmd_write;
 mod store_lock;
@@ -51,7 +52,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Export(args) => cmd_read::run_export(&args).await,
         Command::Compact(args) => cmd_write::run_compact(&args).await,
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
-        Command::Bench(args) => cmd_read::run_bench(&args),
+        Command::Bench(args) => cmd_read::run_bench(&args).await,
     }
 }
 

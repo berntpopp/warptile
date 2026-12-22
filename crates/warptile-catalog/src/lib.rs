@@ -28,6 +28,7 @@ pub mod partitions;
 pub mod query;
 mod query_cascade;
 mod query_memwal;
+pub mod store_uri;
 pub mod tile_cache;
 pub mod tile_codec;
 mod tile_extract;
@@ -69,5 +70,6 @@ pub use model::{
 };
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
+pub use store_uri::StoreUri;
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};

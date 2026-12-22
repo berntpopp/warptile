@@ -37,19 +37,20 @@ use crate::store_meta::{
 /// Return tuple when opening a local Warptile store (`engine`, `sidecar_meta`, `optional_keyring`).
 pub type OpenedStore = (WarptileEngine, StoreMeta, Option<Arc<FileEnvelopeKeyring>>);
 
-/// Opens a local [`WarptileEngine`], [`StoreMeta`], and persistent [`FileEnvelopeKeyring`] for a
-/// mutating CLI operation.
+/// Opens a [`WarptileEngine`], [`StoreMeta`], and persistent [`FileEnvelopeKeyring`] for a
+/// mutating CLI operation (local path, `file://`, or `gs://`).
 ///
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
-    let meta = StoreMeta::load_or_init(&access.store)?;
+    let state_root = access.local_state_root()?;
+    let meta = StoreMeta::load_or_init(&state_root)?;
     let keyring = open_keyring_for_write(access)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
         ..EngineConfig::default()
     };
-    let mut engine = WarptileEngine::open_local(&access.store, config).await?;
+    let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
@@ -57,19 +58,20 @@ pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStor
     Ok((engine, meta, keyring))
 }
 
-/// Opens a local [`WarptileEngine`], [`StoreMeta`], and existing [`FileEnvelopeKeyring`] (if
-/// present) for a read-only CLI operation.
+/// Opens a [`WarptileEngine`], [`StoreMeta`], and existing [`FileEnvelopeKeyring`] (if present)
+/// for a read-only CLI operation (local path, `file://`, or `gs://`).
 ///
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
-    let meta = StoreMeta::load_or_init(&access.store)?;
+    let state_root = access.local_state_root()?;
+    let meta = StoreMeta::load_or_init(&state_root)?;
     let keyring = open_keyring_for_read(access)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
         ..EngineConfig::default()
     };
-    let mut engine = WarptileEngine::open_local(&access.store, config).await?;
+    let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
@@ -82,28 +84,29 @@ pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore
 /// # Errors
 /// Returns storage, lock, keyring, or catalog bootstrap errors.
 pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
-    let store_dir = &args.access.store;
-    fs::create_dir_all(store_dir)
-        .map_err(|e| CoreError::Storage(format!("create store {}: {e}", store_dir.display())))?;
-    let _lock = acquire_write_lock(store_dir)?;
-    let meta = StoreMeta::load_or_init(store_dir)?;
+    let state_root = args.access.local_state_root()?;
+    fs::create_dir_all(&state_root)
+        .map_err(|e| CoreError::Storage(format!("create state {}: {e}", state_root.display())))?;
+    let _lock = acquire_write_lock(&state_root)?;
+    let meta = StoreMeta::load_or_init(&state_root)?;
     let keyring = open_keyring_for_write(&args.access)?;
     let config = EngineConfig {
         epoch: CatalogEpochId(args.epoch),
         contig_kinds: meta.contigs.ploidy_kind_map(),
         ..EngineConfig::default()
     };
-    let mut engine = WarptileEngine::open_local(store_dir, config).await?;
+    let mut engine = WarptileEngine::open_uri(&args.access.store, config).await?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
     }
     let snapshot = engine.flush().await?;
     meta.save()?;
-    info!(store = %store_dir.display(), seq = snapshot.seq.0, "initialized Warptile store");
+    info!(store = %args.access.store, seq = snapshot.seq.0, "initialized Warptile store");
     Ok(json!({
         "status": "initialized",
-        "store": store_dir.display().to_string(),
+        "store": args.access.store,
+        "local_state_dir": state_root.display().to_string(),
         "epoch": args.epoch,
         "encrypted": keyring.is_some(),
         "committed_seq": snapshot.seq.0,
@@ -124,7 +127,8 @@ struct ResolvedIngestParams {
 /// # Errors
 /// Returns lock, parse, BED/QC, capsule, catalog, or storage errors.
 pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
-    let _lock = acquire_write_lock(&args.access.store)?;
+    let state_root = args.access.local_state_root()?;
+    let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
@@ -153,7 +157,8 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
 /// # Errors
 /// Returns [`CoreError::NotFound`] if `old_callset_id` does not exist or propagates ingest/replace errors.
 pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
-    let _lock = acquire_write_lock(&args.access.store)?;
+    let state_root = args.access.local_state_root()?;
+    let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
@@ -233,7 +238,8 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
             "delete requires --callset-id and/or --shred-subject".to_owned(),
         ));
     }
-    let _lock = acquire_write_lock(&args.access.store)?;
+    let state_root = args.access.local_state_root()?;
+    let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
     let mut deleted_callset = None;
     let mut shredded_subject = None;
@@ -273,7 +279,8 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
 /// # Errors
 /// Returns [`CoreError::Codec`] or [`CoreError::NotFound`] if target alleles cannot be resolved.
 pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
-    let _lock = acquire_write_lock(&args.access.store)?;
+    let state_root = args.access.local_state_root()?;
+    let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
     let targets = resolve_annotation_targets(args, &meta)?;
     let classes: Vec<ConsequenceClass> = args
@@ -304,7 +311,8 @@ pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, Core
 /// # Errors
 /// Propagates compaction or manifest commit errors.
 pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
-    let _lock = acquire_write_lock(&args.access.store)?;
+    let state_root = args.access.local_state_root()?;
+    let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, _meta, _keyring) = open_store_for_write(&args.access).await?;
     let mut results = Vec::new();
     if let Some(stripe_raw) = args.stripe {

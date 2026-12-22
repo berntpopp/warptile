@@ -134,6 +134,17 @@ impl WarptileEngine {
         Self::open_with(store, kv, config).await
     }
 
+    /// Opens (or bootstraps) a catalog from a store URI (local directory, `file://...`, or
+    /// `gs://bucket[/prefix]`).
+    ///
+    /// # Errors
+    /// Returns URI parsing, object-store initialization, decoding, or recovery errors.
+    pub async fn open_uri(uri: &str, config: EngineConfig) -> Result<Self, CoreError> {
+        let parsed = crate::store_uri::StoreUri::parse(uri)?;
+        let (store, kv) = parsed.build_store_and_kv()?;
+        Self::open_with(store, kv, config).await
+    }
+
     /// Opens (or bootstraps) a catalog over `store`, using `kv` for manifest commits.
     ///
     /// `.wtl` Super-Tiles and `.wtl.ann` annotation tables are **never** eagerly downloaded here;

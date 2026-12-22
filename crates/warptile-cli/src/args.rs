@@ -46,20 +46,45 @@ pub enum Command {
     Bench(BenchArgs),
 }
 
-/// Shared store path and `WARPENC1` envelope-keyring flags across store commands.
+/// Shared store URI/path and `WARPENC1` envelope-keyring flags across store commands.
 #[derive(Debug, Clone, Args)]
 pub struct StoreAccessArgs {
-    /// Local Warptile store directory.
+    /// Warptile store location: local directory, `file:///...`, or `gs://bucket[/prefix]`.
     #[arg(long)]
-    pub store: PathBuf,
+    pub store: String,
+    /// Local directory for sidecar metadata (`warptile_meta/`), advisory write lock, and default
+    /// keyring when `--store` is a remote `gs://` URI (defaults to `<store>` for local stores or
+    /// a deterministic cache dir under `$TMPDIR` for `gs://`).
+    #[arg(long)]
+    pub local_state_dir: Option<PathBuf>,
     /// Path to persistent [`warptile_capsule::FileEnvelopeKeyring`] (defaults to
-    /// `<store>/warptile_meta/keyring.wkey`).
+    /// `<local_state_dir>/warptile_meta/keyring.wkey`).
     #[arg(long)]
     pub keyring: Option<PathBuf>,
     /// Opt out of `WARPENC1` envelope encryption (`cryptor: None`); disables cryptographic key
     /// destruction on GDPR shred.
     #[arg(long, default_value_t = false, conflicts_with = "keyring")]
     pub plaintext: bool,
+}
+
+impl StoreAccessArgs {
+    /// Resolves the local filesystem root used for `warptile_meta/`, write locks, and the default
+    /// keyring path.
+    ///
+    /// # Errors
+    /// Returns [`warptile_core::CoreError::Codec`] if `--store` is not a valid [`warptile_catalog::StoreUri`].
+    pub fn local_state_root(&self) -> Result<PathBuf, warptile_core::CoreError> {
+        if let Some(dir) = &self.local_state_dir {
+            return Ok(dir.clone());
+        }
+        match warptile_catalog::StoreUri::parse(&self.store)? {
+            warptile_catalog::StoreUri::Local(path) => Ok(path),
+            remote @ warptile_catalog::StoreUri::Gcs { .. } => {
+                Ok(std::env::temp_dir()
+                    .join(format!("warptile-state-{}", remote.fingerprint_hex())))
+            }
+        }
+    }
 }
 
 /// Arguments for `warptile init`.
@@ -308,6 +333,16 @@ pub struct BenchArgs {
     /// (`run_cohort_counts_parallel`).
     #[arg(long, default_value_t = false)]
     pub single_thread: bool,
+    /// Optional store URI (local directory or `gs://bucket/prefix`) to run a Tier D cold
+    /// object-store `GetRange` latency benchmark on `.blob` packs and `.wtl` Super-Tiles.
+    #[arg(long)]
+    pub store: Option<String>,
+    /// Number of uncached `GetRange` / `Get` iterations when `--store` is provided.
+    #[arg(long, default_value_t = 25)]
+    pub gcs_iterations: usize,
+    /// Accepted for script ergonomics when benchmarking `--store` without envelope encryption.
+    #[arg(long, default_value_t = false)]
+    pub plaintext: bool,
 }
 
 /// Input format selector for `warptile ingest`.

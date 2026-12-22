@@ -225,6 +225,25 @@ cargo bench --locked -p warptile-stripe --bench billion_subject_cascade
   $N = 10^9$) single-threaded & `rayon`-parallel multi-technology `ANDNOT`
   cascade runs.
 
+## Google Cloud Storage (`gs://`) & Spot VM Validation
+
+`warptile-catalog` and `warptile-cli` natively support Google Cloud Storage (`gs://bucket[/prefix]`) via `object_store`'s `gcp` backend (Application Default Credentials / GCE metadata server) with single-RTT `if-generation-match` CAS manifests:
+
+```bash
+# Run Tier D cold GCS GetRange latency benchmark (.blob + .wtl)
+warptile bench --store gs://my-bucket/scratch/tier-d --gcs-iterations 50 --plaintext
+
+# Provision co-located us-central1 bucket + auto-expiring 32-vCPU Spot VM
+GCP_PROJECT=<your-project> ./scripts/gcp/provision_spot_vm.sh
+
+# Execute Tiers A-D (GIAB trio, 1kGP/gnomAD + real C++ plink2 --validate, 10^9 cascade, GCS GetRange)
+gcloud compute ssh warptile-spot-bench --zone=us-central1-a -- \
+  'GCS_BUCKET=warptile-bench-<your-project> AUTO_SHUTDOWN=1 bash -s' < scripts/gcp/run_tiers_a_to_d.sh
+
+# Clean up Spot VM and scratch prefix (keeps gs://<bucket>/reports/)
+GCP_PROJECT=<your-project> ./scripts/gcp/teardown.sh
+```
+
 ## Binary Format Specifications
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
