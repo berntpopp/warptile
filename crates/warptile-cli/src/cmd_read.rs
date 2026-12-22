@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write as _};
+use std::path::Path;
 use std::time::Instant;
 
 use serde_json::json;
 use warptile_capsule::{GRAPH_CONTIG, WarpCapsuleReader};
-use warptile_catalog::{CallsetStatus, LocusQuery, WarptileEngine};
+use warptile_catalog::{CallsetStatus, LocusQuery, RegionSiteSummary, WarptileEngine};
 use warptile_core::{
     CallsetId, ConsequenceClass, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId,
     ModalitySlot, STRIPE_WIDTH, SexKaryotype, VariantClass,
@@ -25,15 +26,15 @@ use crate::args::{
     AnArgs, BenchArgs, ExportArgs, ExportFormatArg, InspectArgs, QueryArgs, QueryModeArg,
 };
 use crate::bed_qc::apply_qc_overrides;
-use crate::cmd_write::open_store_for_read;
+use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::store_meta::{SampleEntry, StoreMeta};
 
-/// Executes `warptile query` (`carriers`, `witnesses`, or `consequence`).
+/// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
 ///
 /// # Errors
 /// Returns [`CoreError::NotFound`] or [`CoreError::Codec`] on missing contigs or invalid arguments.
 pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError> {
-    let (engine, meta, _keyring) = open_store_for_read(&args.access).await?;
+    let (engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     let contig = resolve_query_contig(&args.contig, &meta.contigs)?;
     let class = VariantClass::from(args.class);
 
@@ -42,10 +43,16 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
             let alleles = if let Some(hex) = &args.allele {
                 vec![decode_uid_hex(hex)?]
             } else {
-                meta.sites_at(contig, args.pos)
-                    .into_iter()
-                    .map(|s| s.allele_uid)
-                    .collect()
+                let direct = engine.alleles_at_pos(contig, args.pos)?;
+                if direct.is_empty() {
+                    meta.ensure_alleles_loaded()?;
+                    meta.sites_at(contig, args.pos)
+                        .iter()
+                        .map(|s| s.allele_uid)
+                        .collect()
+                } else {
+                    direct
+                }
             };
             let mut results = Vec::new();
             for uid in alleles {
@@ -95,6 +102,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
                 "alleles": hexes,
             }))
         }
+        QueryModeArg::Summary => run_region_summary(&engine, &mut meta, contig, class, args),
     }
 }
 
@@ -103,7 +111,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
 /// # Errors
 /// Returns [`CoreError::NotFound`] or propagates [`WarptileEngine::query_locus_an`] errors.
 pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
-    let (mut engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
+    let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_ad_hoc_an_qc(&mut engine, &mut meta.contigs, args)?;
     let contig = meta
         .contigs
@@ -113,9 +121,15 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
     let allele = if let Some(hex) = &args.allele {
         Some(decode_uid_hex(hex)?)
     } else {
-        meta.sites_at(contig, args.pos)
-            .first()
-            .map(|s| s.allele_uid)
+        let direct = engine.alleles_at_pos(contig, args.pos)?;
+        if let Some(uid) = direct.into_iter().next() {
+            Some(uid)
+        } else {
+            meta.ensure_alleles_loaded()?;
+            meta.sites_at(contig, args.pos)
+                .first()
+                .map(|s| s.allele_uid)
+        }
     };
     let mut query = LocusQuery::at(contig, args.pos, class);
     if let Some(uid) = allele {
@@ -146,14 +160,37 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
 /// # Errors
 /// Propagates capsule read, header template lookup, export encoding, or file write errors.
 pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreError> {
-    let (engine, meta, keyring) = open_store_for_read(&args.access).await?;
+    let (engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     match args.format {
-        ExportFormatArg::Vcf => export_vcf_or_bcf(&engine, &meta, cryptor_ref, args, false).await,
-        ExportFormatArg::Bcf => export_vcf_or_bcf(&engine, &meta, cryptor_ref, args, true).await,
-        ExportFormatArg::ArrowJson => export_arrow_json(&engine, &meta, cryptor_ref, args).await,
-        ExportFormatArg::Pgen => export_pgen(&engine, &meta, args),
+        ExportFormatArg::Vcf => {
+            if args.callset_id.is_some() {
+                meta.ensure_headers_loaded()?;
+            } else {
+                meta.ensure_alleles_loaded()?;
+            }
+            export_vcf_or_bcf(&engine, &meta, cryptor_ref, args, false).await
+        }
+        ExportFormatArg::Bcf => {
+            if args.callset_id.is_some() {
+                meta.ensure_headers_loaded()?;
+            } else {
+                meta.ensure_alleles_loaded()?;
+            }
+            export_vcf_or_bcf(&engine, &meta, cryptor_ref, args, true).await
+        }
+        ExportFormatArg::ArrowJson => {
+            if args.callset_id.is_none() {
+                meta.ensure_alleles_loaded()?;
+            }
+            export_arrow_json(&engine, &meta, cryptor_ref, args).await
+        }
+        ExportFormatArg::Pgen => {
+            meta.ensure_alleles_loaded()?;
+            meta.ensure_samples_loaded()?;
+            export_pgen(&engine, &meta, args)
+        }
     }
 }
 
@@ -162,7 +199,9 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
 /// # Errors
 /// Propagates store open/recovery errors.
 pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreError> {
-    let (engine, meta, keyring) = open_store_for_read(&args.access).await?;
+    let (engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
+    meta.ensure_headers_loaded()?;
+    meta.ensure_alleles_loaded()?;
     let summary = engine.inspect_summary();
     let snap = engine.staged_snapshot();
     let mut stripe_details = Vec::new();
@@ -193,7 +232,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         "tombstoned_subjects": summary.tombstoned_subjects,
         "shredded_subjects": summary.shredded_subjects,
         "header_templates": meta.headers.len(),
-        "known_alleles": meta.alleles.len(),
+        "known_alleles": meta.allele_count(),
         "contigs": meta.contigs.len(),
         "stripe_stats": stripe_details,
     }))
@@ -240,16 +279,103 @@ pub async fn run_bench(args: &BenchArgs) -> Result<serde_json::Value, CoreError>
     }))
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "reporting throughput telemetry in f64 Gelem/s"
-)]
+fn u64_to_f64_exact(value: u64) -> f64 {
+    let hi = u32::try_from(value >> 32).unwrap_or(0);
+    let lo = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(0);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
 fn compute_gelem_per_sec(subjects_evaluated: u64, elapsed_secs: f64) -> f64 {
     if elapsed_secs > 0.0 {
-        (subjects_evaluated as f64) / (elapsed_secs * 1_000_000_000.0)
+        u64_to_f64_exact(subjects_evaluated) / (elapsed_secs * 1_000_000_000.0)
     } else {
         0.0
     }
+}
+
+fn run_region_summary(
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    contig: ContigId,
+    class: VariantClass,
+    args: &QueryArgs,
+) -> Result<serde_json::Value, CoreError> {
+    let started = Instant::now();
+    let rows = engine.query_region_summary(contig, args.start, args.end, class)?;
+    let mut total_ac: u64 = 0;
+    let mut total_an_non_star: u64 = 0;
+    let mut total_carriers: u64 = 0;
+    let mut total_hom_alt: u64 = 0;
+    for row in &rows {
+        total_ac = total_ac.saturating_add(row.ac);
+        total_an_non_star = total_an_non_star.saturating_add(row.an_non_star);
+        total_carriers = total_carriers.saturating_add(row.carrier_subjects);
+        total_hom_alt = total_hom_alt.saturating_add(row.hom_alt_subjects);
+    }
+    if let Some(out_path) = &args.out {
+        meta.ensure_alleles_loaded()?;
+        write_region_summary_tsv(out_path, contig, meta, &rows)?;
+    }
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    Ok(json!({
+        "mode": "summary",
+        "contig": args.contig,
+        "start_0based": args.start,
+        "end_0based_excl": args.end,
+        "site_count": rows.len(),
+        "total_ac": total_ac,
+        "total_an_non_star": total_an_non_star,
+        "total_carriers": total_carriers,
+        "total_hom_alt": total_hom_alt,
+        "elapsed_ms": elapsed_ms,
+        "out": args.out.as_ref().map(|p| p.display().to_string()),
+    }))
+}
+
+fn write_region_summary_tsv(
+    out_path: &Path,
+    contig: ContigId,
+    meta: &StoreMeta,
+    rows: &[RegionSiteSummary],
+) -> Result<(), CoreError> {
+    let file = File::create(out_path)
+        .map_err(|e| CoreError::Storage(format!("create {}: {e}", out_path.display())))?;
+    let mut writer = BufWriter::new(file);
+    writeln!(
+        writer,
+        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT"
+    )
+    .map_err(|e| CoreError::Storage(format!("write {}: {e}", out_path.display())))?;
+    let chrom = meta.contigs.name_or_fallback(contig);
+    for row in rows {
+        let pos_1based = row.pos_0based.saturating_add(1);
+        let matched = meta
+            .sites_at(contig, row.pos_0based)
+            .iter()
+            .find(|s| s.allele_uid == row.allele_uid);
+        let ref_str = matched.map_or_else(
+            || ".".to_owned(),
+            |s| String::from_utf8_lossy(&s.ref_bases).into_owned(),
+        );
+        let alt_str = matched.map_or_else(
+            || ".".to_owned(),
+            |s| String::from_utf8_lossy(&s.alt_bases).into_owned(),
+        );
+        let af = if row.an_non_star > 0 {
+            u64_to_f64_exact(row.ac) / u64_to_f64_exact(row.an_non_star)
+        } else {
+            0.0
+        };
+        writeln!(
+            writer,
+            "{chrom}\t{pos_1based}\t{ref_str}\t{alt_str}\t{}\t{}\t{af:.6}\t{}\t{}",
+            row.ac, row.an_non_star, row.carrier_subjects, row.hom_alt_subjects
+        )
+        .map_err(|e| CoreError::Storage(format!("write {}: {e}", out_path.display())))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| CoreError::Storage(format!("flush {}: {e}", out_path.display())))
 }
 
 fn resolve_query_contig(name: &str, contigs: &ContigRegistry) -> Result<ContigId, CoreError> {
@@ -330,9 +456,9 @@ async fn export_vcf_or_bcf(
 
     let sites = meta.sorted_sites();
     if as_bcf {
-        export_cohort_summary_bcf(&mut writer, engine, &sites, &meta.contigs)?;
+        export_cohort_summary_bcf(&mut writer, engine, sites, &meta.contigs)?;
     } else {
-        export_cohort_summary_vcf(&mut writer, engine, &sites, &meta.contigs)?;
+        export_cohort_summary_vcf(&mut writer, engine, sites, &meta.contigs)?;
     }
     Ok(json!({
         "status": "exported",
@@ -385,7 +511,7 @@ async fn export_arrow_json(
             let q = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
                 .with_allele(site.allele_uid);
             let res = engine.query_locus_an(&q)?;
-            rows.push((site, res));
+            rows.push((site.clone(), res));
         }
         project_locus_results_to_record_batch(&rows, &meta.contigs, ann_opt, &config)?
     };
@@ -449,7 +575,7 @@ fn export_pgen(
         let pgen_site = PgenSiteMeta::new(
             meta.contigs.name_or_fallback(site.contig),
             site.pos_0based.saturating_add(1),
-            site.record_id.unwrap_or_else(|| ".".to_owned()),
+            site.record_id.clone().unwrap_or_else(|| ".".to_owned()),
             String::from_utf8_lossy(&site.ref_bases).into_owned(),
             String::from_utf8_lossy(&site.alt_bases).into_owned(),
         );

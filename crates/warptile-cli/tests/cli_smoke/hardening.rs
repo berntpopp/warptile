@@ -173,14 +173,20 @@ chr1\t250\trs_bob_private\tC\tT\t99\tPASS\t.\tGT:GQ:DP\t0/1:90:40
         Err(CoreError::CryptoShredded(s)) if s == GlobalSubjectId(2)
     ));
 
-    // 3. Sidecar samples.json & alleles.json scrubbed of Subject 2 and private singleton.
+    // 3. Sidecar samples.json & binary Zstd alleles.wmeta scrubbed of Subject 2 and private
+    //    singleton (with zero legacy alleles.json / allele_owners.json written).
     let samples_text = fs::read_to_string(store.join("warptile_meta/samples.json")).unwrap();
     assert!(samples_text.contains("ALICE"));
     assert!(!samples_text.contains("BOB_SECRET"));
     assert!(!samples_text.contains("\"subject_id\": 2"));
-    let alleles_text = fs::read_to_string(store.join("warptile_meta/alleles.json")).unwrap();
-    assert!(alleles_text.contains("rs_shared"));
-    assert!(!alleles_text.contains("rs_bob_private"));
+    assert!(!store.join("warptile_meta/alleles.json").exists());
+    assert!(!store.join("warptile_meta/allele_owners.json").exists());
+    let wmeta_raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
+    assert!(wmeta_raw.starts_with(b"WMTA\x01\x00\x00\x00"));
+    let wmeta_plain = zstd::stream::decode_all(&wmeta_raw[24..]).unwrap();
+    let wmeta_lossy = String::from_utf8_lossy(&wmeta_plain);
+    assert!(wmeta_lossy.contains("rs_shared"));
+    assert!(!wmeta_lossy.contains("rs_bob_private"));
 
     // 4. CLI export of callset 2 fails cleanly; Subject 1 still exports cleanly.
     let bob_vcf_after = tmp.path().join("bob_after.vcf");

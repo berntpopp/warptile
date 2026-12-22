@@ -2,25 +2,21 @@
 //! `subject -> SmallVec<[CallsetId; 8]>` secondary index, and content-addressed copy-on-write
 //! persistence over [`crate::kv::CatalogKvStore`].
 
+#[path = "partitions_io.rs"]
+mod partitions_io;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use bytes::Bytes;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use smallvec::SmallVec;
 use warptile_core::{
-    BlobPackId, CallsetId, CoreError, GlobalSubjectId, LocalSubjectId, SexKaryotype,
-    SubjectStripeId, SuperTileId, WindowId,
+    BlobPackId, CallsetId, GlobalSubjectId, LocalSubjectId, SexKaryotype, SubjectStripeId,
+    SuperTileId, WindowId,
 };
 
 use crate::blob_pack::BlobPackDescriptor;
-use crate::frame::{
-    MAGIC_KV_PARTITION_V1, decode_json_frame, encode_json_frame, map_as_vec, sha256_hex,
-};
-use crate::kv::CatalogKvStore;
 use crate::manifest::{
-    AnnotationTableRef, CallsetDescriptor, ManifestCounts, ManifestManager, PartitionPointers,
-    StripeStateRef, StripeVectorRecord, SuperTileDescriptor,
+    AnnotationTableRef, CallsetDescriptor, ManifestCounts, StripeStateRef, StripeVectorRecord,
+    SuperTileDescriptor,
 };
 use crate::model::CallsetStatus;
 
@@ -28,26 +24,6 @@ use crate::model::CallsetStatus;
 pub const CS_BUCKET_SHIFT: u32 = 10;
 /// Bucket shift for `pack/` `.blob` pack partition pages (`256` packs per bucket).
 pub const PACK_BUCKET_SHIFT: u32 = 8;
-
-#[derive(Serialize, Deserialize)]
-struct CsBucketPayload {
-    #[serde(with = "map_as_vec")]
-    entries: BTreeMap<CallsetId, CallsetDescriptor>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SubjStripePayload {
-    #[serde(with = "map_as_vec")]
-    entries: BTreeMap<LocalSubjectId, SexKaryotype>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PackBucketPayload {
-    #[serde(with = "map_as_vec")]
-    entries: BTreeMap<BlobPackId, BlobPackDescriptor>,
-}
-
-use serde::Deserialize;
 
 /// Materialized in-memory state of the six partitioned KV namespaces plus secondary indexes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -300,205 +276,4 @@ impl CatalogPartitions {
             }
         }
     }
-
-    /// Loads all six partition namespaces referenced by `ptrs` from `manifests.kv()`.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::NotFound`] on missing partition keys or frame/codec errors.
-    pub async fn load<K: CatalogKvStore>(
-        manifests: &ManifestManager<K>,
-        ptrs: &PartitionPointers,
-    ) -> Result<Self, CoreError> {
-        let mut out = Self::default();
-        for key in ptrs.cs.values() {
-            let p: CsBucketPayload = read_kv_record(manifests.kv(), key).await?;
-            out.callsets.extend(p.entries);
-        }
-        out.rebuild_subject_index();
-        for (&stripe, key) in &ptrs.subj {
-            let p: SubjStripePayload = read_kv_record(manifests.kv(), key).await?;
-            if !p.entries.is_empty() {
-                out.karyotypes.insert(stripe, p.entries);
-            }
-        }
-        for key in ptrs.pack.values() {
-            let p: PackBucketPayload = read_kv_record(manifests.kv(), key).await?;
-            out.blob_packs.extend(p.entries);
-        }
-        for (&tile_id, key) in &ptrs.tile {
-            let desc: SuperTileDescriptor = read_kv_record(manifests.kv(), key).await?;
-            out.super_tiles.insert(tile_id, desc);
-        }
-        for (&stripe, key) in &ptrs.vec {
-            let rec: StripeVectorRecord = read_kv_record(manifests.kv(), key).await?;
-            out.stripe_vectors.insert(stripe, rec);
-        }
-        for (&window, key) in &ptrs.ann {
-            let rec: AnnotationTableRef = read_kv_record(manifests.kv(), key).await?;
-            out.annotations.insert(window, rec);
-        }
-        Ok(out)
-    }
-
-    /// Persists all dirty partition pages as immutable content-addressed KV records (`PutMode::Create`)
-    /// and returns updated [`PartitionPointers`].
-    ///
-    /// # Errors
-    /// Returns encoding or KV storage errors.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "uniform write pass across the 6 partition namespaces"
-    )]
-    pub async fn write_dirty_to_kv<K: CatalogKvStore>(
-        &self,
-        manifests: &ManifestManager<K>,
-        base_ptrs: &PartitionPointers,
-        dirty: &DirtyPartitions,
-    ) -> Result<PartitionPointers, CoreError> {
-        let mut ptrs = base_ptrs.clone();
-
-        for &bucket in &dirty.cs_buckets {
-            let lo = CallsetId(bucket << CS_BUCKET_SHIFT);
-            let hi = CallsetId(
-                bucket
-                    .checked_add(1)
-                    .and_then(|b| b.checked_shl(CS_BUCKET_SHIFT))
-                    .map_or(u64::MAX, |v| v.saturating_sub(1)),
-            );
-            let entries: BTreeMap<CallsetId, CallsetDescriptor> = self
-                .callsets
-                .range(lo..=hi)
-                .map(|(k, v)| (*k, v.clone()))
-                .collect();
-            if entries.is_empty() {
-                ptrs.cs.remove(&bucket);
-            } else {
-                let key = write_kv_record(
-                    manifests,
-                    &format!("cs/b{bucket:08}"),
-                    &CsBucketPayload { entries },
-                )
-                .await?;
-                ptrs.cs.insert(bucket, key);
-            }
-        }
-
-        for &stripe in &dirty.subj_stripes {
-            match self.karyotypes.get(&stripe) {
-                Some(entries) if !entries.is_empty() => {
-                    let key = write_kv_record(
-                        manifests,
-                        &format!("subj/s{:010}", stripe.0),
-                        &SubjStripePayload {
-                            entries: entries.clone(),
-                        },
-                    )
-                    .await?;
-                    ptrs.subj.insert(stripe, key);
-                }
-                _ => {
-                    ptrs.subj.remove(&stripe);
-                }
-            }
-        }
-
-        for &bucket in &dirty.pack_buckets {
-            let lo = BlobPackId(bucket << PACK_BUCKET_SHIFT);
-            let hi = BlobPackId(
-                bucket
-                    .checked_add(1)
-                    .and_then(|b| b.checked_shl(PACK_BUCKET_SHIFT))
-                    .map_or(u64::MAX, |v| v.saturating_sub(1)),
-            );
-            let entries: BTreeMap<BlobPackId, BlobPackDescriptor> = self
-                .blob_packs
-                .range(lo..=hi)
-                .map(|(k, v)| (*k, v.clone()))
-                .collect();
-            if entries.is_empty() {
-                ptrs.pack.remove(&bucket);
-            } else {
-                let key = write_kv_record(
-                    manifests,
-                    &format!("pack/b{bucket:08}"),
-                    &PackBucketPayload { entries },
-                )
-                .await?;
-                ptrs.pack.insert(bucket, key);
-            }
-        }
-
-        for &tile_id in &dirty.tiles {
-            match self.super_tiles.get(&tile_id) {
-                Some(desc) if !desc.stripes.is_empty() => {
-                    let ns = format!(
-                        "tile/c{:05}_w{:010}_g{:010}",
-                        tile_id.window.contig.0, tile_id.window.window_idx, tile_id.stripe_group
-                    );
-                    let key = write_kv_record(manifests, &ns, desc).await?;
-                    ptrs.tile.insert(tile_id, key);
-                }
-                _ => {
-                    ptrs.tile.remove(&tile_id);
-                }
-            }
-        }
-
-        for &stripe in &dirty.vec_stripes {
-            match self.stripe_vectors.get(&stripe) {
-                Some(rec) => {
-                    let key =
-                        write_kv_record(manifests, &format!("vec/s{:010}", stripe.0), rec).await?;
-                    ptrs.vec.insert(stripe, key);
-                }
-                None => {
-                    ptrs.vec.remove(&stripe);
-                }
-            }
-        }
-
-        for &window in &dirty.ann_windows {
-            match self.annotations.get(&window) {
-                Some(rec) => {
-                    let ns = format!("ann/c{:05}_w{:010}", window.contig.0, window.window_idx);
-                    let key = write_kv_record(manifests, &ns, rec).await?;
-                    ptrs.ann.insert(window, key);
-                }
-                None => {
-                    ptrs.ann.remove(&window);
-                }
-            }
-        }
-
-        Ok(ptrs)
-    }
-}
-
-async fn write_kv_record<K: CatalogKvStore, T: Serialize>(
-    manifests: &ManifestManager<K>,
-    namespace: &str,
-    value: &T,
-) -> Result<String, CoreError> {
-    let framed = encode_json_frame(MAGIC_KV_PARTITION_V1, value)?;
-    let hash = sha256_hex(&framed);
-    let key = manifests.prefixed_key(&format!("{namespace}/{hash}.kvp"));
-    match manifests
-        .kv()
-        .put_if_not_exists(&key, Bytes::from(framed))
-        .await
-    {
-        Ok(_) | Err(CoreError::CasConflict { .. }) => Ok(key),
-        Err(e) => Err(e),
-    }
-}
-
-async fn read_kv_record<K: CatalogKvStore, T: DeserializeOwned>(
-    kv: &K,
-    key: &str,
-) -> Result<T, CoreError> {
-    let raw = kv
-        .get(key)
-        .await?
-        .ok_or_else(|| CoreError::NotFound(format!("catalog KV partition {key}")))?;
-    decode_json_frame(MAGIC_KV_PARTITION_V1, &raw.value)
 }

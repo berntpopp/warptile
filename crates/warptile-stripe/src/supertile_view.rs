@@ -247,7 +247,31 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
     /// # Errors
     /// Propagates [`Self::allele`] errors on corrupt `SoA` columns.
     pub fn alleles_at_pos(&self, pos_0based: u32) -> Result<Vec<(u32, TileAllele)>, CoreError> {
-        if self.soa.count == 0 {
+        self.alleles_in_inclusive_range(pos_0based, pos_0based)
+    }
+
+    /// $O(\log A + k)$ zero-copy lookup of all `(allele_idx, TileAllele)` entries anchored in the
+    /// half-open range `[start_0based, end_0based_excl)` in ascending position order.
+    ///
+    /// # Errors
+    /// Propagates [`Self::allele`] errors on corrupt `SoA` columns.
+    pub fn alleles_in_range(
+        &self,
+        start_0based: u32,
+        end_0based_excl: u32,
+    ) -> Result<Vec<(u32, TileAllele)>, CoreError> {
+        if start_0based >= end_0based_excl {
+            return Ok(Vec::new());
+        }
+        self.alleles_in_inclusive_range(start_0based, end_0based_excl - 1)
+    }
+
+    fn alleles_in_inclusive_range(
+        &self,
+        start_0based: u32,
+        end_0based_incl: u32,
+    ) -> Result<Vec<(u32, TileAllele)>, CoreError> {
+        if self.soa.count == 0 || start_0based > end_0based_incl {
             return Ok(Vec::new());
         }
         let mut lo = 0_usize;
@@ -260,7 +284,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
             let p = self
                 .pos_at(cand)
                 .ok_or_else(|| CoreError::Codec("corrupt SoA pos_col".to_owned()))?;
-            if p < pos_0based {
+            if p < start_0based {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -275,7 +299,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
             let p = self
                 .pos_at(cand)
                 .ok_or_else(|| CoreError::Codec("corrupt SoA pos_col".to_owned()))?;
-            if p != pos_0based {
+            if p > end_0based_incl {
                 break;
             }
             let idx_u32 = u32::try_from(cand).map_err(|_| CoreError::IntegerOverflow {

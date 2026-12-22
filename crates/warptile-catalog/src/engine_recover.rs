@@ -7,36 +7,68 @@ use bytes::Bytes;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
+use tokio::task::JoinSet;
 use warptile_core::{
     AlleleUid, CallsetId, ConsequenceSet, CoreError, LocalSubjectId, ModalitySlot, PartitionKind,
     SubjectStripeId, WindowId,
 };
 
 use crate::blob_pack::BlobPackManager;
+use crate::compactor::StripeCompactor;
 use crate::deletion_vectors::StripeMvccVector;
+use crate::engine::{DATA_PREFIX, EngineConfig, WarptileEngine};
 use crate::facts::SlotKind;
 use crate::frame::store_err;
+use crate::kv::ObjectStoreCatalogKv;
 use crate::manifest::{
     CallsetDescriptor, ColumnVersionRef, DetachedColumnDescriptor, HeaderTemplateEntry,
-    ManifestSnapshot, VectorRef,
+    ManifestManager, ManifestSnapshot, VectorRef,
 };
-use crate::memwal::{RetireReason, ShardedMemWal, WalEntry, WalRecord};
+use crate::memwal::{RetireReason, ShardedMemWal, WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord};
 use crate::model::CallsetStatus;
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
+use crate::store_uri::StoreUri;
+use crate::tile_cache::LruSuperTileCache;
+
+/// Maximum concurrent Puffin MVCC vector fetches during catalog open.
+const MAX_CONCURRENT_VECTOR_FETCHES: usize = 16;
 
 pub(crate) async fn load_vectors(
     store: &Arc<dyn ObjectStore>,
     partitions: &CatalogPartitions,
 ) -> Result<BTreeMap<SubjectStripeId, StripeMvccVector>, CoreError> {
     let mut out = BTreeMap::new();
+    let mut puffin_keys: Vec<(SubjectStripeId, String)> = Vec::new();
     for (&stripe, record) in &partitions.stripe_vectors {
-        let vector = match &record.vector {
-            VectorRef::Inline { bytes } => StripeMvccVector::decode(bytes)?,
-            VectorRef::Puffin { object_key, .. } => {
-                let raw = fetch(store, object_key).await?;
-                StripeMvccVector::decode(&raw)?
+        match &record.vector {
+            VectorRef::Inline { bytes } => {
+                out.insert(stripe, StripeMvccVector::decode(bytes)?);
             }
+            VectorRef::Puffin { object_key, .. } => {
+                puffin_keys.push((stripe, object_key.clone()));
+            }
+        }
+    }
+    let mut pending = puffin_keys.into_iter();
+    let mut join_set: JoinSet<Result<(SubjectStripeId, StripeMvccVector), CoreError>> =
+        JoinSet::new();
+    loop {
+        while join_set.len() < MAX_CONCURRENT_VECTOR_FETCHES {
+            let Some((stripe, key)) = pending.next() else {
+                break;
+            };
+            let store_cloned = Arc::clone(store);
+            join_set.spawn(async move {
+                let raw = fetch(&store_cloned, &key).await?;
+                let vector = StripeMvccVector::decode(&raw)?;
+                Ok((stripe, vector))
+            });
+        }
+        let Some(joined) = join_set.join_next().await else {
+            break;
         };
+        let (stripe, vector) =
+            joined.map_err(|e| CoreError::Storage(format!("vector fetch task failed: {e}")))??;
         out.insert(stripe, vector);
     }
     Ok(out)
@@ -48,6 +80,88 @@ pub(crate) async fn fetch(store: &Arc<dyn ObjectStore>, key: &str) -> Result<Byt
         .await
         .map_err(|e| store_err(&e))?;
     result.bytes().await.map_err(|e| store_err(&e))
+}
+
+impl WarptileEngine {
+    /// Opens an existing catalog in read-only fast-query mode without bootstrapping, skipping
+    /// `cs/` and `pack/` KV partitions via [`CatalogPartitions::load_query_minimal`], skipping
+    /// `wal/` crash-tail `LIST` discovery, and avoiding double-cloning partition maps.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if the catalog manifest has not been initialized, or
+    /// storage/decoding errors.
+    pub async fn open_readonly(
+        store: Arc<dyn ObjectStore>,
+        kv: ObjectStoreCatalogKv,
+        config: EngineConfig,
+    ) -> Result<Self, CoreError> {
+        let manifests = ManifestManager::new(kv, "");
+        let snapshot = manifests
+            .load_latest()
+            .await?
+            .ok_or_else(|| CoreError::NotFound("catalog manifest not initialized".to_owned()))?;
+
+        let partitions =
+            CatalogPartitions::load_query_minimal(&manifests, &snapshot.partitions).await?;
+        let vectors = load_vectors(&store, &partitions).await?;
+        let mut wal = if snapshot.wal_segments.is_empty() {
+            ShardedMemWal::new(snapshot.last_lsn.saturating_add(1))
+        } else {
+            let is_folded = |e: &WalEntry| {
+                if e.shard.stripe == WINDOW_GLOBAL_STRIPE {
+                    e.lsn <= snapshot.window_global_folded_lsn
+                } else {
+                    e.lsn <= partitions.folded_lsn(e.shard.stripe)
+                }
+            };
+            ShardedMemWal::recover(&store, &snapshot.wal_segments, is_folded).await?
+        };
+        wal.ensure_next_lsn(snapshot.last_lsn.saturating_add(1));
+
+        let packs =
+            BlobPackManager::with_descriptors(store.clone(), DATA_PREFIX, std::iter::empty());
+        let tile_cache = Arc::new(LruSuperTileCache::new(
+            store.clone(),
+            config.tile_cache_capacity,
+        ));
+        let staged = snapshot.clone();
+        Ok(Self {
+            store,
+            manifests,
+            packs,
+            compactor: StripeCompactor::new(),
+            cryptor: None,
+            committed: Arc::new(snapshot),
+            committed_partitions: CatalogPartitions::default(),
+            staged,
+            partitions,
+            dirty_partitions: DirtyPartitions::default(),
+            vectors,
+            dirty_vectors: BTreeSet::new(),
+            staged_annotations: BTreeMap::new(),
+            tile_cache,
+            wal,
+            config,
+        })
+    }
+
+    /// Opens an existing catalog in read-only fast-query mode from a parsed [`StoreUri`].
+    ///
+    /// # Errors
+    /// Returns object-store initialization, [`CoreError::NotFound`], or decoding errors.
+    pub async fn open_readonly_uri(
+        uri: &StoreUri,
+        config: EngineConfig,
+    ) -> Result<Self, CoreError> {
+        let (store, kv) = uri.build_store_and_kv()?;
+        Self::open_readonly(store, kv, config).await
+    }
+
+    /// Number of cold `.wtl.col` auxiliary sidecar `GET` requests executed since open.
+    #[must_use]
+    pub fn cold_aux_fetches(&self) -> u64 {
+        self.tile_cache.cold_aux_fetches()
+    }
 }
 
 #[expect(

@@ -30,4 +30,5 @@ warptile-codec.workspace = true
 warptile-core.workspace = true
 warptile-io.workspace = true
 warptile-stripe.workspace = true
+zstd.workspace = true
 

@@ -199,7 +199,7 @@ pub struct QueryArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Query mode: `carriers`, `witnesses`, or `consequence`.
+    /// Query mode: `carriers`, `witnesses`, `consequence`, or `summary`.
     #[arg(long, value_enum, default_value_t = QueryModeArg::Carriers)]
     pub mode: QueryModeArg,
     /// Contig name (e.g., `chr1`).
@@ -208,10 +208,10 @@ pub struct QueryArgs {
     /// Zero-based genomic position (for `carriers` and `witnesses`).
     #[arg(long, default_value_t = 0)]
     pub pos: u32,
-    /// Inclusive 0-based start for `consequence` range queries.
+    /// Inclusive 0-based start for `consequence` and `summary` range queries.
     #[arg(long, default_value_t = 0)]
     pub start: u32,
-    /// Exclusive 0-based end for `consequence` range queries.
+    /// Exclusive 0-based end for `consequence` and `summary` range queries.
     #[arg(long, default_value_t = u32::MAX)]
     pub end: u32,
     /// Optional 128-character hex `AlleleUid`.
@@ -223,6 +223,10 @@ pub struct QueryArgs {
     /// Variant class selecting modality precedence.
     #[arg(long, value_enum, default_value_t = VariantClassArg::Snv)]
     pub class: VariantClassArg,
+    /// Optional TSV output file path for `--mode summary`
+    /// (`CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT`, 1-based `POS`).
+    #[arg(long, visible_alias = "output")]
+    pub out: Option<PathBuf>,
 }
 
 /// Arguments for `warptile an`.
@@ -479,6 +483,8 @@ pub enum QueryModeArg {
     Witnesses,
     /// Consequence-filtered alleles in a genomic range.
     Consequence,
+    /// Single-process region-wide `AC`/`AN`/`AF` summary across indexed alleles in `[start, end)`.
+    Summary,
 }
 
 /// Export format selector for `warptile export`.

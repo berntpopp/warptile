@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_core::{
-    AlleleUid, ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind, CoreError,
-    GlobalSubjectId, LocusAnSummary, ModalitySlot, PrecedenceOrder, SubjectStripeId, WindowId,
+    AlleleUid, CallabilityBand, ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind,
+    CoreError, GlobalSubjectId, LocusAnSummary, ModalitySlot, PrecedenceOrder, SubjectStripeId,
+    WindowId,
 };
 use warptile_stripe::{CascadeConfig, KaryotypeMasks, StripeBitset, SuperTile, SuperTileView};
 
@@ -121,6 +122,14 @@ impl QueryContext<'_> {
     /// Returns [`CoreError::InvalidAllele`] if the allele is not anchored at the queried locus,
     /// or `.wtl` storage/codec errors.
     pub fn resolve(&self, query: &LocusQuery) -> Result<LocusResolution, CoreError> {
+        self.resolve_inner(query, true)
+    }
+
+    fn resolve_inner(
+        &self,
+        query: &LocusQuery,
+        need_aux: bool,
+    ) -> Result<LocusResolution, CoreError> {
         if let Some(allele) = &query.allele {
             let anchored = allele_linear_locus(allele)
                 .is_some_and(|(c, p, _)| c == query.contig && p == query.pos_0based);
@@ -141,21 +150,38 @@ impl QueryContext<'_> {
         let mut out = LocusResolution::default();
         let mut discordant = BTreeSet::new();
         let mut scratch: Option<crate::query_cascade::CascadeScratch> = None;
+        let is_band0 = self.manifest.policy.min_ref_band == CallabilityBand::Band0Uncallable;
         for stripe in self.stripes_in_window(window) {
             let has_wal = self.wal.has_entries(window, stripe);
             let tile_ref = self.partitions.tile_stripe_ref(window, stripe);
             if !has_wal && let Some(sref) = tile_ref {
-                let cached = self.tile_cache.get_or_load_tile(sref)?;
                 let sc = scratch.get_or_insert_with(crate::query_cascade::CascadeScratch::new);
-                self.resolve_cold_tile_stripe(
-                    locus,
-                    query.order(),
-                    stripe,
-                    &cached,
-                    sc,
-                    &mut out,
-                    &mut discordant,
-                )?;
+                let load_aux = need_aux || is_band0 || sref.needs_aux_for_an();
+                if load_aux {
+                    let cached = self.tile_cache.get_or_load_tile(sref)?;
+                    self.resolve_cold_tile_stripe(
+                        locus,
+                        query.order(),
+                        stripe,
+                        &cached.view,
+                        cached.aux.as_deref(),
+                        sc,
+                        &mut out,
+                        &mut discordant,
+                    )?;
+                } else {
+                    let view = self.tile_cache.get_or_load_view(sref)?;
+                    self.resolve_cold_tile_stripe(
+                        locus,
+                        query.order(),
+                        stripe,
+                        &view,
+                        None,
+                        sc,
+                        &mut out,
+                        &mut discordant,
+                    )?;
+                }
             } else {
                 let base_counts = if let Some(sref) = tile_ref {
                     let cached = self.tile_cache.get_or_load_tile(sref)?;
@@ -195,7 +221,7 @@ impl QueryContext<'_> {
     /// # Errors
     /// Same as [`QueryContext::resolve`].
     pub fn locus_an(&self, query: &LocusQuery) -> Result<LocusQueryResult, CoreError> {
-        let res = self.resolve(query)?;
+        let res = self.resolve_inner(query, false)?;
         let mut an = LocusAnSummary::default();
         let mut result = LocusQueryResult {
             contig: query.contig,
@@ -246,7 +272,7 @@ impl QueryContext<'_> {
     /// # Errors
     /// Same as [`QueryContext::resolve`].
     pub fn carriers(&self, query: &LocusQuery) -> Result<Vec<CarrierCall>, CoreError> {
-        let res = self.resolve(query)?;
+        let res = self.resolve_inner(query, true)?;
         Ok(res
             .resolved
             .iter()
@@ -290,14 +316,14 @@ impl QueryContext<'_> {
             let tile_ref = self.partitions.tile_stripe_ref(window, stripe);
             if !has_wal
                 && let Some(sref) = tile_ref
-                && let Ok(cached) = self.tile_cache.get_or_load_tile(sref)
-                && let Ok(dir) = cached.view.section_directory()
+                && let Ok(view) = self.tile_cache.get_or_load_view(sref)
+                && let Ok(dir) = view.section_directory()
             {
                 for entry in dir {
                     if entry.stripe != stripe || !mod_passes(entry.modality) {
                         continue;
                     }
-                    if let Ok(Some(sec)) = cached.view.decode_section(stripe, entry.modality) {
+                    if let Ok(Some(sec)) = view.decode_section(stripe, entry.modality) {
                         for w in &sec.witnesses {
                             if vector.is_active(w.local, entry.modality)
                                 && w.witness.contig == contig

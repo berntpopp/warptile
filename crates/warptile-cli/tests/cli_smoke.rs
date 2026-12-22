@@ -376,3 +376,6 @@ fn cli_delete_without_target_fails_visibly() {
 
 #[path = "cli_smoke/hardening.rs"]
 mod hardening;
+
+#[path = "cli_smoke/sidecar_and_summary.rs"]
+mod sidecar_and_summary;

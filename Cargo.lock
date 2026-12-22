@@ -2686,6 +2686,7 @@ dependencies = [
  "warptile-core",
  "warptile-io",
  "warptile-stripe",
+ "zstd",
 ]
 
 [[package]]

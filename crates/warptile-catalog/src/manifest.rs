@@ -40,6 +40,19 @@ pub struct StripeStateRef {
     pub folded_lsn: u64,
     /// `.wtl` object length in bytes.
     pub byte_len: u64,
+    /// Whether `aux_column_key` carries data required for exact `AN`/`AC` queries (`band0`,
+    /// `extra_somatic`, or `zero_dosage_calls`). `None` (legacy manifests) conservatively loads
+    /// `aux`; `Some(false)` allows `query_locus_an` to skip `.wtl.col` completely.
+    #[serde(default)]
+    pub aux_needed_for_an: Option<bool>,
+}
+
+impl StripeStateRef {
+    /// Returns `true` when `query_locus_an` must fetch `aux_column_key` for exact `AN`/`AC`.
+    #[must_use]
+    pub fn needs_aux_for_an(&self) -> bool {
+        self.aux_column_key.is_some() && self.aux_needed_for_an.unwrap_or(true)
+    }
 }
 
 /// Super-Tile descriptor stored under `tile/` in [`crate::kv::CatalogKvStore`].

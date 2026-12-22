@@ -1,0 +1,344 @@
+//! Lazy single-locus section decoding ([`LocusSectionSlice`]) for [`SuperTileView`].
+//!
+//! Decodes ONLY the single `4 kb` `WBSI` sub-block covering `pos_0based`, the requested
+//! `allele_indices` site postings (`WCMP`/`WRAR`), spanning deletions at `pos_0based`, and ploidy
+//! exceptions covering `pos_0based` — skipping the other 15 BSI sub-blocks and all unrelated
+//! sites in the `64 kb` window.
+
+use croaring::{Bitmap, Portable};
+use warptile_codec::{CommonPlaneBlock, RarePlaneCodec, RareSiteEntry, SpanningDeletionPlane};
+use warptile_core::wire::WireCursor;
+use warptile_core::{
+    CallabilityBand, CoreError, LocalSubjectId, ModalitySlot, PloidyException, SubjectStripeId,
+    WindowId,
+};
+
+use crate::bitset::StripeBitset;
+use crate::callability::decode_lazy_callability_at;
+use crate::supertile_view::SuperTileView;
+use crate::wirefmt::{check_local_bitmap, read_count, to_usize};
+
+const SITES_WIRE_TAG: [u8; 4] = *b"WSTP";
+const FLAG_ORDER_ASCENDING: u8 = 1 << 0;
+
+/// One allele's decoded carrier and attribute bitplanes at a single queried locus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SitePosting {
+    /// All `ALT` carriers (`het ∪ hom_alt`).
+    pub carriers: Bitmap,
+    /// Homozygous `ALT` carriers.
+    pub hom_alt: Bitmap,
+    /// Phased carriers.
+    pub phased: Bitmap,
+    /// `FILTER == PASS` carriers.
+    pub pass: Bitmap,
+    /// Rank-aligned 4-bit `GQ` bins (empty for Common-plane sites).
+    pub gq_bins: Vec<u8>,
+}
+
+impl SitePosting {
+    /// Heterozygous carriers (`carriers \ hom_alt`).
+    #[must_use]
+    pub fn het(&self) -> Bitmap {
+        self.carriers.andnot(&self.hom_alt)
+    }
+
+    fn from_rare_entry(entry: &RareSiteEntry) -> Self {
+        let k = entry.carrier_count();
+        let mut carriers = Bitmap::new();
+        let mut hom_alt = Bitmap::new();
+        let mut phased = Bitmap::new();
+        let mut pass = Bitmap::new();
+        let mut gq_bins = Vec::with_capacity(k);
+        for rank in 0..k {
+            if let Some(call) = entry.call_at(rank) {
+                let raw = u32::from(call.subject.0);
+                carriers.add(raw);
+                if call.hom_alt {
+                    hom_alt.add(raw);
+                }
+                if call.phased {
+                    phased.add(raw);
+                }
+                if call.pass {
+                    pass.add(raw);
+                }
+                gq_bins.push(entry.gq_nibble(rank).unwrap_or(0));
+            }
+        }
+        Self {
+            carriers,
+            hom_alt,
+            phased,
+            pass,
+            gq_bins,
+        }
+    }
+}
+
+/// One per-subject ploidy exception covering the queried locus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PloidyEntry {
+    /// Stripe-local subject.
+    pub local: LocalSubjectId,
+    /// Active ploidy override at `pos_0based`.
+    pub exception: PloidyException,
+}
+
+/// Compact single-locus slice lazily decoded from one `(stripe, modality)` section of a `.wtl`
+/// Super-Tile without decoding unrelated `4 kb` BSI sub-blocks or unrelated sites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocusSectionSlice {
+    /// Assayed subjects encoded in the section's callability plane.
+    pub active: StripeBitset,
+    /// Active subjects meeting `min_band` at `pos_0based`.
+    pub ref_pass: StripeBitset,
+    /// Spanning-deletion (`*/x`) carriers at `pos_0based`.
+    pub star_het: Bitmap,
+    /// Spanning-deletion (`*/*`) carriers at `pos_0based`.
+    pub star_hom: Bitmap,
+    /// Per-subject ploidy overrides covering `pos_0based`.
+    pub ploidy: Vec<PloidyEntry>,
+    /// Requested `(allele_idx, SitePosting)` postings present in this section (ascending by index).
+    pub sites: Vec<(u32, SitePosting)>,
+}
+
+impl LocusSectionSlice {
+    /// Looks up a decoded [`SitePosting`] by `allele_idx`.
+    #[must_use]
+    pub fn site(&self, allele_idx: u32) -> Option<&SitePosting> {
+        self.sites
+            .binary_search_by_key(&allele_idx, |&(idx, _)| idx)
+            .ok()
+            .and_then(|pos| self.sites.get(pos))
+            .map(|(_, posting)| posting)
+    }
+}
+
+fn ploidy_from_u8(value: u8) -> Result<PloidyException, CoreError> {
+    match value {
+        0 => Ok(PloidyException::ZeroCopy),
+        1 => Ok(PloidyException::Haploid),
+        2 => Ok(PloidyException::Diploid),
+        other => Err(CoreError::Codec(format!(
+            "invalid ploidy exception {other}"
+        ))),
+    }
+}
+
+fn decode_target_sites(
+    sites_slice: &[u8],
+    wanted: &[u32],
+) -> Result<Vec<(u32, SitePosting)>, CoreError> {
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cur = WireCursor::new(sites_slice);
+    if cur.read_array::<4>()? != SITES_WIRE_TAG {
+        return Err(CoreError::Codec("invalid site section magic".to_owned()));
+    }
+    let flags = cur.read_u8()?;
+    if flags & !FLAG_ORDER_ASCENDING != 0 {
+        return Err(CoreError::Codec(format!("unknown site flags {flags:#04x}")));
+    }
+    if flags & FLAG_ORDER_ASCENDING == 0 {
+        let n = read_count(&mut cur, 4, "site order count")?;
+        let _ = cur.read_slice(n.saturating_mul(4))?;
+    }
+    let empty_count = read_count(&mut cur, 4, "empty site count")?;
+    let _ = cur.read_slice(empty_count.saturating_mul(4))?;
+
+    let common_blocks = read_count(&mut cur, 16, "common block count")?;
+    let mut matched_blocks: Vec<(u32, u32)> = Vec::new();
+    for _ in 0..common_blocks {
+        let first = cur.read_u32()?;
+        let last = cur.read_u32()?;
+        let off = cur.read_u32()?;
+        let len = cur.read_u32()?;
+        if wanted.iter().any(|&idx| first <= idx && idx <= last) {
+            matched_blocks.push((off, len));
+        }
+    }
+    let common_payload = cur.read_bytes_u32()?;
+
+    let mut out: Vec<(u32, SitePosting)> = Vec::with_capacity(wanted.len());
+    for (off, len) in matched_blocks {
+        let start = to_usize(off, "common block offset")?;
+        let end = start
+            .checked_add(to_usize(len, "common block len")?)
+            .ok_or(CoreError::IntegerOverflow {
+                context: "common block end",
+            })?;
+        let slice = common_payload.get(start..end).ok_or_else(|| {
+            CoreError::Codec("common block directory out of payload bounds".to_owned())
+        })?;
+        let block = CommonPlaneBlock::decode_wire(slice)?;
+        for &idx in wanted {
+            if let Some(site) = block.site(idx) {
+                out.push((
+                    idx,
+                    SitePosting {
+                        carriers: site.carriers.clone(),
+                        hom_alt: site.hom_alt.clone(),
+                        phased: site.phased.clone(),
+                        pass: site.pass.clone(),
+                        gq_bins: Vec::new(),
+                    },
+                ));
+            }
+        }
+    }
+
+    let rare_count = read_count(&mut cur, 1, "rare site count")?;
+    if rare_count > 0 && out.len() < wanted.len() {
+        let _ = cur.read_slice(rare_count.div_ceil(8))?;
+        let rare_payload = cur.read_bytes_u32()?;
+        for &idx in wanted {
+            if out.iter().any(|&(found, _)| found == idx) {
+                continue;
+            }
+            if let Some(entry) = RarePlaneCodec::lookup(rare_payload, idx)? {
+                out.push((idx, SitePosting::from_rare_entry(&entry)));
+            }
+        }
+    }
+
+    out.sort_unstable_by_key(|&(idx, _)| idx);
+    Ok(out)
+}
+
+fn decode_locus_slice_from_wire(
+    section_bytes: &[u8],
+    expected_stripe: SubjectStripeId,
+    expected_modality: ModalitySlot,
+    expected_window: WindowId,
+    pos_0based: u32,
+    min_band: CallabilityBand,
+    allele_indices: &[u32],
+) -> Result<LocusSectionSlice, CoreError> {
+    let mut cur = WireCursor::new(section_bytes);
+    let stripe = SubjectStripeId(cur.read_u32()?);
+    if stripe != expected_stripe {
+        return Err(CoreError::Codec(
+            "section directory stripe mismatch".to_owned(),
+        ));
+    }
+    let modality = ModalitySlot::from_u8(cur.read_u8()?)?;
+    if modality != expected_modality {
+        return Err(CoreError::Codec(
+            "section directory modality mismatch".to_owned(),
+        ));
+    }
+
+    let scope_count = read_count(&mut cur, 8, "scope count")?;
+    let _ = cur.read_slice(scope_count.saturating_mul(8))?;
+    let _qc_raw = cur.read_bytes_u32()?;
+    let targeted_count = read_count(&mut cur, 8, "targeted count")?;
+    for _ in 0..targeted_count {
+        let _t_pos = cur.read_u32()?;
+        let _raw_bmp = cur.read_bytes_u32()?;
+    }
+
+    let mut active = StripeBitset::new();
+    let mut ref_pass = StripeBitset::new();
+    decode_lazy_callability_at(
+        &mut cur,
+        expected_window,
+        pos_0based,
+        min_band,
+        &mut active,
+        &mut ref_pass,
+    )?;
+
+    let sites_slice = cur.read_bytes_u32()?;
+    let mut wanted: Vec<u32> = allele_indices.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let sites = decode_target_sites(sites_slice, &wanted)?;
+
+    let offset_u64 = u64::from(pos_0based).saturating_sub(expected_window.start_pos_0based());
+    let mut star_het = Bitmap::new();
+    let mut star_hom = Bitmap::new();
+
+    let sdp_raw = cur.read_bytes_u32()?;
+    if !sdp_raw.is_empty()
+        && let Ok(off16) = u16::try_from(offset_u64)
+    {
+        let sdp = SpanningDeletionPlane::decode_wire(sdp_raw)?;
+        let (s_het, s_hom) = sdp.star_at(off16);
+        star_het.or_inplace(&s_het);
+        star_hom.or_inplace(&s_hom);
+    }
+
+    let star_count = read_count(&mut cur, 12, "star count")?;
+    for _ in 0..star_count {
+        let s_pos = cur.read_u32()?;
+        let het_raw = cur.read_bytes_u32()?;
+        let hom_raw = cur.read_bytes_u32()?;
+        if s_pos == pos_0based {
+            let s_het = Bitmap::try_deserialize::<Portable>(het_raw)
+                .ok_or_else(|| CoreError::Codec("corrupt star_het bitmap".to_owned()))?;
+            let s_hom = Bitmap::try_deserialize::<Portable>(hom_raw)
+                .ok_or_else(|| CoreError::Codec("corrupt star_hom bitmap".to_owned()))?;
+            check_local_bitmap(&s_het, "star_het")?;
+            check_local_bitmap(&s_hom, "star_hom")?;
+            star_het.or_inplace(&s_het);
+            star_hom.or_inplace(&s_hom);
+        }
+    }
+
+    let ploidy_count = read_count(&mut cur, 11, "ploidy exception count")?;
+    let mut ploidy = Vec::new();
+    for _ in 0..ploidy_count {
+        let local = LocalSubjectId(cur.read_u16()?);
+        let start = cur.read_u32()?;
+        let end = cur.read_u32()?;
+        let exception = ploidy_from_u8(cur.read_u8()?)?;
+        if pos_0based >= start && pos_0based < end {
+            ploidy.push(PloidyEntry { local, exception });
+        }
+    }
+
+    Ok(LocusSectionSlice {
+        active,
+        ref_pass,
+        star_het,
+        star_hom,
+        ploidy,
+        sites,
+    })
+}
+
+impl<B: AsRef<[u8]>> SuperTileView<B> {
+    /// Lazily decodes a single-locus [`LocusSectionSlice`] for `(stripe, modality)` at
+    /// `pos_0based`, decoding only the target `4 kb` BSI sub-block, the requested `allele_indices`,
+    /// spanning deletions at `pos_0based`, and ploidy exceptions covering `pos_0based`.
+    ///
+    /// Returns `Ok(None)` if `(stripe, modality)` has no section in this tile.
+    ///
+    /// # Errors
+    /// Returns wire, interval, or codec errors if the section payload is malformed or `pos_0based`
+    /// lies outside this tile's window.
+    pub fn decode_locus_section_slice(
+        &self,
+        stripe: SubjectStripeId,
+        modality: ModalitySlot,
+        pos_0based: u32,
+        min_band: CallabilityBand,
+        allele_indices: &[u32],
+    ) -> Result<Option<LocusSectionSlice>, CoreError> {
+        let Some(slice) = self.section_slice(stripe, modality) else {
+            return Ok(None);
+        };
+        decode_locus_slice_from_wire(
+            slice,
+            stripe,
+            modality,
+            self.window(),
+            pos_0based,
+            min_band,
+            allele_indices,
+        )
+        .map(Some)
+    }
+}

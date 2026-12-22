@@ -1,8 +1,8 @@
-//! Local sidecar metadata (`contigs.json`, `headers.whdr`, `alleles.json`, `allele_owners.json`,
+//! Local sidecar metadata (`contigs.json`, `headers.whdr`, binary Zstd `alleles.wmeta`,
 //! `samples.json`, and `.wtl.ann` windows) and GDPR subject sidecar scrubbing alongside a
 //! [`warptile_catalog::WarptileEngine`] store directory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,21 +10,23 @@ use serde_json::{Value, json};
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData};
 use warptile_catalog::{CallsetStatus, LocusQuery, WarptileEngine};
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, CapsuleVariantRecord, ConsequenceClass, ContigId,
-    CoreError, ExtTagValue, GlobalSubjectId, LocusAnchor, SexKaryotype, SvClaim, VariantClass,
-    WindowId,
+    AlleleUid, ConsequenceClass, ContigId, CoreError, GlobalSubjectId, SexKaryotype, WindowId,
 };
-use warptile_io::vcf_tags::{TAG_ORIG_REF, TAG_SYM_ALT};
-use warptile_io::{CohortVariantSite, ContigRegistry, encode_uid_hex};
+use warptile_io::{CohortVariantSite, ContigRegistry, IngestedCallset};
 use warptile_stripe::AlleleAnnotationTable;
 
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
+use crate::store_meta_bin::{
+    decode_alleles_wmeta, encode_alleles_wmeta, extract_cohort_site, record_is_indexable,
+    record_linear_key, sort_and_dedup_sites,
+};
 
 const CONTIGS_FILE: &str = "contigs.json";
 const HEADERS_FILE: &str = "headers.whdr";
-const ALLELES_FILE: &str = "alleles.json";
-const ALLELE_OWNERS_FILE: &str = "allele_owners.json";
+const ALLELES_WMETA_FILE: &str = "alleles.wmeta";
+const LEGACY_ALLELES_JSON_FILE: &str = "alleles.json";
+const LEGACY_ALLELE_OWNERS_FILE: &str = "allele_owners.json";
 const SAMPLES_FILE: &str = "samples.json";
 const ANNOTATIONS_DIR: &str = "annotations";
 
@@ -47,33 +49,35 @@ pub struct StoreMeta {
     pub contigs: ContigRegistry,
     /// SHA-256 deduplicated `VCF` header templates.
     pub headers: HeaderTemplateStore,
-    /// Known linear/SV/repeat variant sites keyed by hex [`AlleleUid`].
-    pub alleles: BTreeMap<String, CohortVariantSite>,
-    /// Per-allele active carrier `GlobalSubjectId` ownership for exact GDPR singleton pruning.
-    pub allele_owners: BTreeMap<String, BTreeSet<u64>>,
+    /// Known linear/SV/repeat variant sites sorted and deduplicated by
+    /// `(contig, pos_0based, allele_uid)` for `O(log M)` locus and range lookups.
+    sites: Vec<CohortVariantSite>,
     /// Known subjects keyed by `GlobalSubjectId.0`.
     pub samples: BTreeMap<u64, SampleEntry>,
+    headers_loaded: bool,
+    alleles_loaded: bool,
+    samples_loaded: bool,
 }
 
 impl StoreMeta {
-    /// Loads existing sidecar metadata from `store_dir` or initializes fresh defaults.
+    /// Loads all sidecar metadata files from `store_dir` or initializes fresh defaults.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt sidecar files.
     pub fn load_or_init(store_dir: &Path) -> Result<Self, CoreError> {
-        Self::load_inner(store_dir, true)
+        let mut meta = Self::load_minimal(store_dir)?;
+        meta.ensure_headers_loaded()?;
+        meta.ensure_alleles_loaded()?;
+        meta.ensure_samples_loaded()?;
+        Ok(meta)
     }
 
-    /// Loads sidecar metadata for read-only queries, skipping the write-only `allele_owners.json`
-    /// GDPR pruning index to keep cold-start query latency and RAM minimal.
+    /// Loads ONLY `contigs.json` (`< 2 KiB`), deferring `headers.whdr`, `alleles.wmeta`, and
+    /// `samples.json` until explicitly requested by a read command.
     ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt sidecar files.
-    pub fn load_for_read(store_dir: &Path) -> Result<Self, CoreError> {
-        Self::load_inner(store_dir, false)
-    }
-
-    fn load_inner(store_dir: &Path, load_owners: bool) -> Result<Self, CoreError> {
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] if `contigs.json` is corrupt.
+    pub fn load_minimal(store_dir: &Path) -> Result<Self, CoreError> {
         let root = store_dir.join(META_DIR);
         let contigs = if root.join(CONTIGS_FILE).exists() {
             let text = read_text(&root.join(CONTIGS_FILE))?;
@@ -82,51 +86,98 @@ impl StoreMeta {
         } else {
             ContigRegistry::grch38_default()
         };
-        let headers = if root.join(HEADERS_FILE).exists() {
-            let bytes = fs::read(root.join(HEADERS_FILE))
-                .map_err(|e| CoreError::Storage(format!("read headers.whdr: {e}")))?;
-            HeaderTemplateStore::wire_decode(&bytes)?
-        } else {
-            HeaderTemplateStore::new()
-        };
-        let alleles = if root.join(ALLELES_FILE).exists() {
-            let text = read_text(&root.join(ALLELES_FILE))?;
-            serde_json::from_str(&text)
-                .map_err(|e| CoreError::Codec(format!("parse alleles.json: {e}")))?
-        } else {
-            BTreeMap::new()
-        };
-        let allele_owners = if load_owners && root.join(ALLELE_OWNERS_FILE).exists() {
-            let text = read_text(&root.join(ALLELE_OWNERS_FILE))?;
-            serde_json::from_str(&text)
-                .map_err(|e| CoreError::Codec(format!("parse allele_owners.json: {e}")))?
-        } else {
-            BTreeMap::new()
-        };
-        let samples = if root.join(SAMPLES_FILE).exists() {
-            let text = read_text(&root.join(SAMPLES_FILE))?;
-            decode_samples_json(&text)?
-        } else {
-            BTreeMap::new()
-        };
         Ok(Self {
             root,
             contigs,
-            headers,
-            alleles,
-            allele_owners,
-            samples,
+            headers: HeaderTemplateStore::new(),
+            sites: Vec::new(),
+            samples: BTreeMap::new(),
+            headers_loaded: false,
+            alleles_loaded: false,
+            samples_loaded: false,
         })
+    }
+
+    /// Lazily loads `headers.whdr` if it has not been loaded yet.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt header store files.
+    pub fn ensure_headers_loaded(&mut self) -> Result<(), CoreError> {
+        if self.headers_loaded {
+            return Ok(());
+        }
+        let path = self.root.join(HEADERS_FILE);
+        if path.exists() {
+            let bytes = fs::read(&path)
+                .map_err(|e| CoreError::Storage(format!("read headers.whdr: {e}")))?;
+            self.headers = HeaderTemplateStore::wire_decode(&bytes)?;
+        }
+        self.headers_loaded = true;
+        Ok(())
+    }
+
+    /// Lazily loads `alleles.wmeta` (falling back to legacy `alleles.json` for backward
+    /// compatibility) if alleles have not been loaded yet.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt allele sidecar files.
+    pub fn ensure_alleles_loaded(&mut self) -> Result<(), CoreError> {
+        if self.alleles_loaded {
+            return Ok(());
+        }
+        let wmeta_path = self.root.join(ALLELES_WMETA_FILE);
+        let legacy_path = self.root.join(LEGACY_ALLELES_JSON_FILE);
+        if wmeta_path.exists() {
+            let bytes = fs::read(&wmeta_path)
+                .map_err(|e| CoreError::Storage(format!("read alleles.wmeta: {e}")))?;
+            self.sites = decode_alleles_wmeta(&bytes)?;
+        } else if legacy_path.exists() {
+            let text = read_text(&legacy_path)?;
+            let legacy_map: BTreeMap<String, CohortVariantSite> = serde_json::from_str(&text)
+                .map_err(|e| CoreError::Codec(format!("parse alleles.json: {e}")))?;
+            let mut sites: Vec<CohortVariantSite> = legacy_map.into_values().collect();
+            sort_and_dedup_sites(&mut sites);
+            self.sites = sites;
+        }
+        self.alleles_loaded = true;
+        Ok(())
+    }
+
+    /// Lazily loads `samples.json` if it has not been loaded yet.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt `samples.json`.
+    pub fn ensure_samples_loaded(&mut self) -> Result<(), CoreError> {
+        if self.samples_loaded {
+            return Ok(());
+        }
+        let path = self.root.join(SAMPLES_FILE);
+        if path.exists() {
+            let text = read_text(&path)?;
+            self.samples = decode_samples_json(&text)?;
+        }
+        self.samples_loaded = true;
+        Ok(())
     }
 
     /// Atomically persists all sidecar metadata files under `<store>/warptile_meta/` via
     /// [`tempfile::NamedTempFile`] + `sync_all` + `persist` + parent directory `fsync`.
     ///
+    /// Writes compact Zstd-compressed `alleles.wmeta` and cleans up legacy bloated
+    /// `alleles.json` and `allele_owners.json` files if present.
+    ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on serialization/write failures.
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on serialization/write failures or
+    /// if invoked on a partially loaded [`StoreMeta`].
     pub fn save(&self) -> Result<(), CoreError> {
+        if !self.headers_loaded || !self.alleles_loaded || !self.samples_loaded {
+            return Err(CoreError::Storage(
+                "refusing to save partially loaded StoreMeta".to_owned(),
+            ));
+        }
         fs::create_dir_all(&self.root)
             .map_err(|e| CoreError::Storage(format!("create {}: {e}", self.root.display())))?;
+
         let contigs_json = serde_json::to_string_pretty(&self.contigs)
             .map_err(|e| CoreError::Codec(format!("serialize contigs.json: {e}")))?;
         atomic_write_bytes(&self.root.join(CONTIGS_FILE), contigs_json.as_bytes())?;
@@ -134,70 +185,94 @@ impl StoreMeta {
         let hdr_bytes = self.headers.wire_encode()?;
         atomic_write_bytes(&self.root.join(HEADERS_FILE), &hdr_bytes)?;
 
-        let alleles_json = serde_json::to_vec(&self.alleles)
-            .map_err(|e| CoreError::Codec(format!("serialize alleles.json: {e}")))?;
-        atomic_write_bytes(&self.root.join(ALLELES_FILE), &alleles_json)?;
-
-        let owners_json = serde_json::to_vec(&self.allele_owners)
-            .map_err(|e| CoreError::Codec(format!("serialize allele_owners.json: {e}")))?;
-        atomic_write_bytes(&self.root.join(ALLELE_OWNERS_FILE), &owners_json)?;
+        let wmeta_bytes = encode_alleles_wmeta(&self.sites)?;
+        atomic_write_bytes(&self.root.join(ALLELES_WMETA_FILE), &wmeta_bytes)?;
 
         let samples_json = encode_samples_json(&self.samples)?;
         atomic_write_bytes(&self.root.join(SAMPLES_FILE), samples_json.as_bytes())?;
+
+        let removed_legacy_alleles =
+            remove_file_if_exists(&self.root.join(LEGACY_ALLELES_JSON_FILE))?;
+        let removed_legacy_owners =
+            remove_file_if_exists(&self.root.join(LEGACY_ALLELE_OWNERS_FILE))?;
+        if removed_legacy_alleles || removed_legacy_owners {
+            sync_dir(&self.root)?;
+        }
         Ok(())
     }
 
-    /// Records non-reference variant sites, allele subject ownership, and sample identity from an
-    /// ingested capsule.
+    /// Records non-reference variant sites and sample identity from a single ingested capsule.
     pub fn index_capsule(
         &mut self,
         sample_name: &str,
         karyotype: SexKaryotype,
         data: &WarpCapsuleData,
     ) {
-        let resolved_name = if sample_name.is_empty() {
-            format!("S{}", data.subject.0)
-        } else {
-            sample_name.to_owned()
-        };
-        self.samples.insert(
-            data.subject.0,
-            SampleEntry {
-                subject_id: data.subject.0,
-                sample_name: resolved_name,
-                karyotype,
-            },
-        );
+        self.register_sample(data.subject.0, sample_name, karyotype);
+        let mut seen_new: HashSet<AlleleUid> = HashSet::new();
+        let mut new_sites = Vec::new();
         for rec in &data.records {
-            if rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) {
+            if !record_is_indexable(rec) {
                 continue;
             }
-            if rec.gt.is_hom_ref() && rec.somatic_vaf.is_none() && rec.heteroplasmy.is_none() {
+            if let Some((contig, pos_0based)) = record_linear_key(rec)
+                && self
+                    .sites
+                    .binary_search_by(|s| {
+                        s.contig
+                            .cmp(&contig)
+                            .then_with(|| s.pos_0based.cmp(&pos_0based))
+                            .then_with(|| s.allele_uid.cmp(&rec.allele_uid))
+                    })
+                    .is_ok()
+            {
                 continue;
             }
-            let Some(site) = extract_cohort_site(rec) else {
+            if !seen_new.insert(rec.allele_uid) {
                 continue;
-            };
-            let key = encode_uid_hex(&rec.allele_uid);
-            self.allele_owners
-                .entry(key.clone())
-                .or_default()
-                .insert(data.subject.0);
-            self.alleles.entry(key).or_insert(site);
+            }
+            if let Some(site) = extract_cohort_site(rec) {
+                new_sites.push(site);
+            }
+        }
+        if !new_sites.is_empty() {
+            self.sites.extend(new_sites);
+            sort_and_dedup_sites(&mut self.sites);
         }
     }
 
-    /// Removes `subject_id` from `allele_owners` prior to re-indexing a replacement callset when
-    /// no other active callsets remain for that subject.
-    pub fn clear_subject_allele_ownership(&mut self, subject_id: u64) {
-        for owners in self.allele_owners.values_mut() {
-            owners.remove(&subject_id);
+    /// Bulk-indexes a batch of ingested callsets, deduplicating raw 64-byte [`AlleleUid`]s in a
+    /// `HashSet` BEFORE extracting [`CohortVariantSite`] metadata so duplicate alleles across
+    /// thousands of samples incur zero heap allocations.
+    pub fn index_capsules_bulk(&mut self, ingested: &[IngestedCallset], karyotype: SexKaryotype) {
+        let mut seen: HashSet<AlleleUid> = HashSet::with_capacity(self.sites.len().max(1024));
+        for site in &self.sites {
+            seen.insert(site.allele_uid);
+        }
+        let mut added = false;
+        for item in ingested {
+            self.register_sample(item.data.subject.0, &item.sample_name, karyotype);
+            for rec in &item.data.records {
+                if !record_is_indexable(rec) {
+                    continue;
+                }
+                if !seen.insert(rec.allele_uid) {
+                    continue;
+                }
+                if let Some(site) = extract_cohort_site(rec) {
+                    self.sites.push(site);
+                    added = true;
+                }
+            }
+        }
+        if added {
+            sort_and_dedup_sites(&mut self.sites);
         }
     }
 
-    /// Scrubs `subject` from `samples`, removes all allele ownership for `subject`, prunes any
-    /// orphaned `AC=0` / unowned alleles from `alleles` and `.wtl.ann` sidecars, and returns the
-    /// number of pruned allele entries.
+    /// Scrubs `subject` from `samples`, prunes any orphaned `AC=0` / carrier-free alleles from
+    /// `alleles.wmeta` and `.wtl.ann` sidecars by querying live carrier state in `engine`, and
+    /// returns the number of pruned allele entries.
     ///
     /// # Errors
     /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
@@ -210,7 +285,8 @@ impl StoreMeta {
         self.prune_orphaned_alleles(engine, Some(subject.0))
     }
 
-    /// Prunes alleles in `self.alleles` that are no longer owned by any active unshredded subject.
+    /// Prunes alleles in `self.sites` that have no remaining live germline or somatic carriers
+    /// among active unshredded subjects in `engine`.
     ///
     /// # Errors
     /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
@@ -220,67 +296,75 @@ impl StoreMeta {
         force_exclude_subject: Option<u64>,
     ) -> Result<usize, CoreError> {
         let shredded = &engine.staged_snapshot().shredded_subjects;
-        let active_subjects: BTreeSet<u64> = engine
-            .callsets()
-            .filter_map(|(_, desc)| {
-                (desc.status == CallsetStatus::Active
-                    && !shredded.contains(&desc.subject)
-                    && force_exclude_subject != Some(desc.subject.0))
-                .then_some(desc.subject.0)
-            })
-            .collect();
+        let has_active_subjects = engine.callsets().any(|(_, desc)| {
+            desc.status == CallsetStatus::Active
+                && !shredded.contains(&desc.subject)
+                && force_exclude_subject != Some(desc.subject.0)
+        });
+        let unshredded_excluded =
+            force_exclude_subject.filter(|&sid| !shredded.contains(&GlobalSubjectId(sid)));
 
-        let mut pruned_keys = Vec::new();
+        let mut kept = Vec::with_capacity(self.sites.len());
         let mut pruned_uids = BTreeSet::new();
-        for (hex_key, site) in &self.alleles {
-            let keep = if active_subjects.is_empty() {
-                false
-            } else if let Some(owners) = self.allele_owners.get_mut(hex_key) {
-                owners.retain(|sid| active_subjects.contains(sid));
-                !owners.is_empty()
-            } else {
+        for site in self.sites.drain(..) {
+            let keep = if has_active_subjects {
                 let q = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
                     .with_allele(site.allele_uid);
                 let res = engine.query_locus_an(&q)?;
-                res.ac > 0 || !res.somatic.is_empty()
+                if let Some(excluded) = unshredded_excluded {
+                    let has_other_somatic = res.somatic.iter().any(|s| s.subject.0 != excluded);
+                    if has_other_somatic {
+                        true
+                    } else if res.ac == 0 {
+                        false
+                    } else {
+                        engine
+                            .query_carriers(&q)?
+                            .iter()
+                            .any(|c| c.subject.0 != excluded)
+                    }
+                } else {
+                    res.ac > 0 || !res.somatic.is_empty()
+                }
+            } else {
+                false
             };
-            if !keep {
-                pruned_keys.push(hex_key.clone());
+            if keep {
+                kept.push(site);
+            } else {
                 pruned_uids.insert(site.allele_uid);
             }
         }
-        let pruned_count = pruned_keys.len();
-        for key in pruned_keys {
-            self.alleles.remove(&key);
-            self.allele_owners.remove(&key);
-        }
+        self.sites = kept;
+        let pruned_count = pruned_uids.len();
         if !pruned_uids.is_empty() {
             self.scrub_annotations(&pruned_uids)?;
         }
         Ok(pruned_count)
     }
 
-    /// Returns all known sites sorted by `(contig, pos_0based, allele_uid)`.
+    /// Returns the number of loaded variant sites.
     #[must_use]
-    pub fn sorted_sites(&self) -> Vec<CohortVariantSite> {
-        let mut sites: Vec<CohortVariantSite> = self.alleles.values().cloned().collect();
-        sites.sort_by(|a, b| {
-            a.contig
-                .cmp(&b.contig)
-                .then_with(|| a.pos_0based.cmp(&b.pos_0based))
-                .then_with(|| a.allele_uid.cmp(&b.allele_uid))
-        });
-        sites
+    pub const fn allele_count(&self) -> usize {
+        self.sites.len()
     }
 
-    /// Returns all known sites anchored at `(contig, pos_0based)`.
+    /// Returns all loaded sites in canonical `(contig, pos_0based, allele_uid)` sorted order.
     #[must_use]
-    pub fn sites_at(&self, contig: ContigId, pos_0based: u32) -> Vec<CohortVariantSite> {
-        self.alleles
-            .values()
-            .filter(|s| s.contig == contig && s.pos_0based == pos_0based)
-            .cloned()
-            .collect()
+    pub fn sorted_sites(&self) -> &[CohortVariantSite] {
+        &self.sites
+    }
+
+    /// Returns all loaded sites anchored at `(contig, pos_0based)` in `O(log M)` time.
+    #[must_use]
+    pub fn sites_at(&self, contig: ContigId, pos_0based: u32) -> &[CohortVariantSite] {
+        let lo = self
+            .sites
+            .partition_point(|s| (s.contig, s.pos_0based) < (contig, pos_0based));
+        let hi = self
+            .sites
+            .partition_point(|s| (s.contig, s.pos_0based) <= (contig, pos_0based));
+        self.sites.get(lo..hi).unwrap_or(&[])
     }
 
     /// Loads (or creates empty) the `.wtl.ann` [`AlleleAnnotationTable`] for `window`.
@@ -374,6 +458,22 @@ impl StoreMeta {
             .collect()
     }
 
+    fn register_sample(&mut self, subject_id: u64, sample_name: &str, karyotype: SexKaryotype) {
+        let resolved_name = if sample_name.is_empty() {
+            format!("S{subject_id}")
+        } else {
+            sample_name.to_owned()
+        };
+        self.samples.insert(
+            subject_id,
+            SampleEntry {
+                subject_id,
+                sample_name: resolved_name,
+                karyotype,
+            },
+        );
+    }
+
     fn annotation_path(&self, window: WindowId) -> PathBuf {
         self.root.join(ANNOTATIONS_DIR).join(format!(
             "c{:05}_w{:010}.wtl.ann",
@@ -428,99 +528,6 @@ impl StoreMeta {
     }
 }
 
-fn extract_cohort_site(rec: &CapsuleVariantRecord) -> Option<CohortVariantSite> {
-    let (contig, pos_0based) = match rec.anchor {
-        LocusAnchor::Linear {
-            contig, pos_0based, ..
-        } => (contig, pos_0based),
-        LocusAnchor::RegionRepeat {
-            contig,
-            start_0based,
-            ..
-        } => (contig, start_0based),
-        LocusAnchor::GraphSnarl { .. } => return None,
-    };
-    let lookup_str = |key: &str| -> Option<&str> {
-        rec.ext_tags.iter().find_map(|(k, v)| match v {
-            ExtTagValue::Str(s) if k == key => Some(s.as_str()),
-            _ => None,
-        })
-    };
-    let default_ref =
-        || lookup_str(TAG_ORIG_REF).map_or_else(|| b"N".to_vec(), |s| s.as_bytes().to_vec());
-
-    let (ref_bases, alt_bases, default_class) = match &rec.payload {
-        AllelePayload::LinearAlt {
-            ref_bases,
-            alt_bases,
-        } => {
-            let vc = if rec.flags.contains(AlleleFlags::IS_SV) {
-                VariantClass::StructuralVariant
-            } else if rec.flags.contains(AlleleFlags::IS_SNV) {
-                VariantClass::Snv
-            } else {
-                VariantClass::SmallIndel
-            };
-            (ref_bases.clone(), alt_bases.clone(), vc)
-        }
-        AllelePayload::StructuralClaim {
-            claim, length_bp, ..
-        } => {
-            let sym = lookup_str(TAG_SYM_ALT).unwrap_or(if *length_bp < 0 {
-                "<DEL>"
-            } else if *claim == SvClaim::Abundance {
-                "<CNV>"
-            } else {
-                "<DUP>"
-            });
-            (
-                default_ref(),
-                sym.as_bytes().to_vec(),
-                VariantClass::StructuralVariant,
-            )
-        }
-        AllelePayload::NovelAssemblySeq {
-            length_bp,
-            inline_preview,
-            ..
-        } => {
-            let r = default_ref();
-            let alt = if !inline_preview.is_empty()
-                && u32::try_from(inline_preview.len()).ok() == Some(*length_bp)
-            {
-                let mut joined = r.clone();
-                joined.extend_from_slice(inline_preview);
-                joined
-            } else {
-                b"<INS>".to_vec()
-            };
-            (r, alt, VariantClass::StructuralVariant)
-        }
-        AllelePayload::RepeatDiplotype {
-            star_allele_tag, ..
-        } => (
-            default_ref(),
-            star_allele_tag
-                .as_deref()
-                .unwrap_or("<CNV>")
-                .as_bytes()
-                .to_vec(),
-            VariantClass::TandemRepeatVntr,
-        ),
-        AllelePayload::GraphWalk { .. } => return None,
-    };
-
-    Some(CohortVariantSite {
-        contig,
-        pos_0based,
-        ref_bases,
-        alt_bases,
-        allele_uid: rec.allele_uid,
-        variant_class: default_class,
-        record_id: rec.record_id.clone(),
-    })
-}
-
 fn encode_samples_json(samples: &BTreeMap<u64, SampleEntry>) -> Result<String, CoreError> {
     let items: Vec<Value> = samples
         .values()
@@ -572,4 +579,15 @@ fn decode_samples_json(text: &str) -> Result<BTreeMap<u64, SampleEntry>, CoreErr
 fn read_text(path: &Path) -> Result<String, CoreError> {
     fs::read_to_string(path)
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<bool, CoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CoreError::Storage(format!(
+            "remove legacy {}: {err}",
+            path.display()
+        ))),
+    }
 }

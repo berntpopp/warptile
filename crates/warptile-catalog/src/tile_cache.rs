@@ -1,5 +1,6 @@
-//! Bounded lazy LRU cache for `.wtl` [`SuperTileView<Bytes>`]s and `.wtl.ann`
-//! [`AlleleAnnotationTable`]s with zero eager object-store reads on catalog open.
+//! Bounded lazy LRU cache for `.wtl` [`SuperTileView<Bytes>`]s, companion `.wtl.col`
+//! [`TileAuxData`] sidecars, and `.wtl.ann` [`AlleleAnnotationTable`]s with zero eager
+//! object-store reads on catalog open.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +11,7 @@ use bytes::Bytes;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
+use tokio::sync::mpsc as tokio_mpsc;
 use warptile_core::CoreError;
 use warptile_stripe::{AlleleAnnotationTable, SuperTileView};
 
@@ -77,16 +79,32 @@ impl<V: Clone> BoundedLru<V> {
     }
 }
 
-struct FetchRequest {
-    key: String,
-    reply: mpsc::SyncSender<Result<Bytes, CoreError>>,
+enum FetchRequest {
+    Single {
+        key: String,
+        reply: mpsc::SyncSender<Result<Bytes, CoreError>>,
+    },
+    Pair {
+        key_a: String,
+        key_b: String,
+        reply: mpsc::SyncSender<Result<(Bytes, Bytes), CoreError>>,
+    },
+}
+
+async fn fetch_object(store: &Arc<dyn ObjectStore>, key: &str) -> Result<Bytes, CoreError> {
+    let get_res = store
+        .get(&Path::from(key))
+        .await
+        .map_err(|e| store_err(&e))?;
+    get_res.bytes().await.map_err(|e| store_err(&e))
 }
 
 /// Dedicated background I/O bridge executing `ObjectStore::get` safely on its own lightweight
-/// single-threaded Tokio reactor so synchronous queries (`query_locus_an`) lazy-load `.wtl` objects
-/// on cache miss without blocking or panicking inside caller `current_thread` Tokio runtimes.
+/// single-threaded Tokio reactor so synchronous queries (`query_locus_an`, `query_region_summary`)
+/// lazy-load `.wtl` objects concurrently on cache miss without blocking or panicking inside caller
+/// `current_thread` Tokio runtimes.
 struct BackgroundFetcher {
-    tx: mpsc::Sender<FetchRequest>,
+    tx: tokio_mpsc::UnboundedSender<FetchRequest>,
 }
 
 impl std::fmt::Debug for BackgroundFetcher {
@@ -97,7 +115,7 @@ impl std::fmt::Debug for BackgroundFetcher {
 
 impl BackgroundFetcher {
     fn spawn(store: Arc<dyn ObjectStore>) -> Self {
-        let (tx, rx) = mpsc::channel::<FetchRequest>();
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel::<FetchRequest>();
         thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -105,16 +123,30 @@ impl BackgroundFetcher {
             else {
                 return;
             };
-            while let Ok(req) = rx.recv() {
-                let res = rt.block_on(async {
-                    let get_res = store
-                        .get(&Path::from(req.key.as_str()))
-                        .await
-                        .map_err(|e| store_err(&e))?;
-                    get_res.bytes().await.map_err(|e| store_err(&e))
-                });
-                let _ = req.reply.send(res);
-            }
+            rt.block_on(async move {
+                while let Some(req) = rx.recv().await {
+                    let store = Arc::clone(&store);
+                    tokio::spawn(async move {
+                        match req {
+                            FetchRequest::Single { key, reply } => {
+                                let res = fetch_object(&store, &key).await;
+                                let _ = reply.send(res);
+                            }
+                            FetchRequest::Pair {
+                                key_a,
+                                key_b,
+                                reply,
+                            } => {
+                                let res = tokio::try_join!(
+                                    fetch_object(&store, &key_a),
+                                    fetch_object(&store, &key_b),
+                                );
+                                let _ = reply.send(res);
+                            }
+                        }
+                    });
+                }
+            });
         });
         Self { tx }
     }
@@ -122,8 +154,22 @@ impl BackgroundFetcher {
     fn fetch_sync(&self, key: &str) -> Result<Bytes, CoreError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
-            .send(FetchRequest {
+            .send(FetchRequest::Single {
                 key: key.to_owned(),
+                reply: reply_tx,
+            })
+            .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
+    }
+
+    fn fetch_pair_sync(&self, key_a: &str, key_b: &str) -> Result<(Bytes, Bytes), CoreError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(FetchRequest::Pair {
+                key_a: key_a.to_owned(),
+                key_b: key_b.to_owned(),
                 reply: reply_tx,
             })
             .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
@@ -133,13 +179,16 @@ impl BackgroundFetcher {
     }
 }
 
-/// Thread-safe bounded lazy LRU cache of `.wtl` Super-Tiles and `.wtl.ann` annotation tables.
+/// Thread-safe bounded lazy LRU cache of `.wtl` Super-Tiles, `.wtl.col` auxiliary sidecars, and
+/// `.wtl.ann` annotation tables.
 #[derive(Debug)]
 pub struct LruSuperTileCache {
     fetcher: BackgroundFetcher,
-    tiles: Mutex<BoundedLru<CachedSuperTile>>,
+    tiles: Mutex<BoundedLru<SuperTileView<Bytes>>>,
+    aux_cache: Mutex<BoundedLru<Arc<TileAuxData>>>,
     annotations: Mutex<BoundedLru<Arc<AlleleAnnotationTable>>>,
     tile_fetches: AtomicU64,
+    aux_fetches: AtomicU64,
     ann_fetches: AtomicU64,
 }
 
@@ -151,8 +200,10 @@ impl LruSuperTileCache {
         Self {
             fetcher: BackgroundFetcher::spawn(store),
             tiles: Mutex::new(BoundedLru::new(cap)),
+            aux_cache: Mutex::new(BoundedLru::new(cap)),
             annotations: Mutex::new(BoundedLru::new(cap)),
             tile_fetches: AtomicU64::new(0),
+            aux_fetches: AtomicU64::new(0),
             ann_fetches: AtomicU64::new(0),
         }
     }
@@ -169,13 +220,20 @@ impl LruSuperTileCache {
         self.tile_fetches.load(Ordering::Relaxed)
     }
 
+    /// Number of cold `.wtl.col` auxiliary sidecar `GET` requests performed since open.
+    #[must_use]
+    pub fn cold_aux_fetches(&self) -> u64 {
+        self.aux_fetches.load(Ordering::Relaxed)
+    }
+
     /// Number of cold `.wtl.ann` object-store `GET` requests performed since open.
     #[must_use]
     pub fn cold_annotation_fetches(&self) -> u64 {
         self.ann_fetches.load(Ordering::Relaxed)
     }
 
-    /// Inserts a freshly encoded `.wtl` buffer directly into the cache (avoiding a re-read).
+    /// Inserts a freshly encoded `.wtl` buffer (and optional `.wtl.col` sidecar) directly into
+    /// the cache, avoiding an immediate object-store re-read.
     ///
     /// # Errors
     /// Returns `.wtl` header/CRC verification errors.
@@ -186,14 +244,16 @@ impl LruSuperTileCache {
         aux: Option<TileAuxData>,
     ) -> Result<CachedSuperTile, CoreError> {
         let view = SuperTileView::open(wtl_bytes)?;
-        let entry = CachedSuperTile {
-            view,
-            aux: aux.map(Arc::new),
-        };
+        let aux_arc = aux.map(Arc::new);
         if let Ok(mut guard) = self.tiles.lock() {
-            guard.insert(object_key, entry.clone());
+            guard.insert(object_key.clone(), view.clone());
         }
-        Ok(entry)
+        if let Some(a) = &aux_arc
+            && let Ok(mut guard) = self.aux_cache.lock()
+        {
+            guard.insert(object_key, Arc::clone(a));
+        }
+        Ok(CachedSuperTile { view, aux: aux_arc })
     }
 
     /// Inserts a freshly built `.wtl.ann` [`AlleleAnnotationTable`] into the cache.
@@ -203,9 +263,12 @@ impl LruSuperTileCache {
         }
     }
 
-    /// Clears all cached `.wtl` and `.wtl.ann` entries.
+    /// Clears all cached `.wtl`, `.wtl.col`, and `.wtl.ann` entries.
     pub fn clear(&self) {
         if let Ok(mut g) = self.tiles.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.aux_cache.lock() {
             g.clear();
         }
         if let Ok(mut g) = self.annotations.lock() {
@@ -213,14 +276,15 @@ impl LruSuperTileCache {
         }
     }
 
-    /// Lazily loads and CRC-verifies a `.wtl` [`SuperTileView<Bytes>`] on cache miss.
+    /// Lazily loads and CRC-verifies ONLY the `.wtl` [`SuperTileView<Bytes>`] on cache miss,
+    /// without fetching or Zstd-decompressing any companion `.wtl.col` sidecar.
     ///
     /// # Errors
     /// Returns object-store I/O or `.wtl` framing/checksum errors.
-    pub fn get_or_load_tile(
+    pub fn get_or_load_view(
         &self,
         state_ref: &StripeStateRef,
-    ) -> Result<CachedSuperTile, CoreError> {
+    ) -> Result<SuperTileView<Bytes>, CoreError> {
         if let Ok(mut guard) = self.tiles.lock()
             && let Some(hit) = guard.get(&state_ref.object_key)
         {
@@ -229,19 +293,85 @@ impl LruSuperTileCache {
         self.tile_fetches.fetch_add(1, Ordering::Relaxed);
         let raw_wtl = self.fetcher.fetch_sync(&state_ref.object_key)?;
         let view = SuperTileView::open(raw_wtl)?;
-        let aux = if let Some(aux_key) = &state_ref.aux_column_key {
-            let raw_aux = self.fetcher.fetch_sync(aux_key)?;
-            Some(Arc::new(TileAuxData::decode_from_detached_column(
-                &raw_aux,
-            )?))
-        } else {
-            None
-        };
-        let loaded = CachedSuperTile { view, aux };
         if let Ok(mut guard) = self.tiles.lock() {
-            guard.insert(state_ref.object_key.clone(), loaded.clone());
+            guard.insert(state_ref.object_key.clone(), view.clone());
         }
-        Ok(loaded)
+        Ok(view)
+    }
+
+    /// Lazily loads and CRC-verifies a `.wtl` [`SuperTileView<Bytes>`] together with its optional
+    /// `.wtl.col` [`TileAuxData`]. When both miss cache, `.wtl` and `.wtl.col` are fetched
+    /// concurrently via `tokio::try_join!`.
+    ///
+    /// # Errors
+    /// Returns object-store I/O or `.wtl` / `.wtl.col` framing/checksum errors.
+    pub fn get_or_load_tile(
+        &self,
+        state_ref: &StripeStateRef,
+    ) -> Result<CachedSuperTile, CoreError> {
+        let cached_view = self
+            .tiles
+            .lock()
+            .ok()
+            .and_then(|mut g| g.get(&state_ref.object_key));
+        let Some(aux_key) = &state_ref.aux_column_key else {
+            let view = match cached_view {
+                Some(v) => v,
+                None => self.get_or_load_view(state_ref)?,
+            };
+            return Ok(CachedSuperTile { view, aux: None });
+        };
+
+        let cached_aux = self
+            .aux_cache
+            .lock()
+            .ok()
+            .and_then(|mut g| g.get(&state_ref.object_key));
+
+        match (cached_view, cached_aux) {
+            (Some(view), Some(aux)) => Ok(CachedSuperTile {
+                view,
+                aux: Some(aux),
+            }),
+            (Some(view), None) => {
+                self.aux_fetches.fetch_add(1, Ordering::Relaxed);
+                let raw_aux = self.fetcher.fetch_sync(aux_key)?;
+                let aux = Arc::new(TileAuxData::decode_from_detached_column(&raw_aux)?);
+                if let Ok(mut guard) = self.aux_cache.lock() {
+                    guard.insert(state_ref.object_key.clone(), Arc::clone(&aux));
+                }
+                Ok(CachedSuperTile {
+                    view,
+                    aux: Some(aux),
+                })
+            }
+            (None, Some(aux)) => {
+                let view = self.get_or_load_view(state_ref)?;
+                Ok(CachedSuperTile {
+                    view,
+                    aux: Some(aux),
+                })
+            }
+            (None, None) => {
+                self.tile_fetches.fetch_add(1, Ordering::Relaxed);
+                self.aux_fetches.fetch_add(1, Ordering::Relaxed);
+                let (raw_wtl, raw_aux) = self
+                    .fetcher
+                    .fetch_pair_sync(&state_ref.object_key, aux_key)?;
+                let view = SuperTileView::open(raw_wtl)?;
+                let aux = Arc::new(TileAuxData::decode_from_detached_column(&raw_aux)?);
+                if let Ok(mut guard) = self.tiles.lock() {
+                    guard.insert(state_ref.object_key.clone(), view.clone());
+                }
+                if let Ok(mut guard) = self.aux_cache.lock() {
+                    guard.insert(state_ref.object_key.clone(), Arc::clone(&aux));
+                }
+                Ok(CachedSuperTile {
+                    view,
+                    aux: Some(aux),
+                })
+            }
+        }
     }
 
     /// Lazily loads and CRC-verifies a `.wtl.ann` [`AlleleAnnotationTable`] on cache miss.

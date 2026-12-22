@@ -10,6 +10,7 @@ pub mod compactor;
 pub mod deletion_vectors;
 pub mod engine;
 mod engine_admin;
+mod engine_bulk;
 mod engine_commit;
 mod engine_ops;
 mod engine_rebase;
@@ -28,6 +29,7 @@ pub mod partitions;
 pub mod query;
 mod query_cascade;
 mod query_memwal;
+pub mod query_region;
 pub mod store_uri;
 mod tile_aux;
 pub mod tile_cache;
@@ -46,6 +48,7 @@ pub use deletion_vectors::{
     COMPACTION_TOMBSTONE_THRESHOLD, EncodedVector, INLINE_VECTOR_LIMIT, StripeMvccVector,
 };
 pub use engine::{DEFAULT_MAX_SHARD_ENTRIES, DEFAULT_MAX_WAL_BYTES, EngineConfig, WarptileEngine};
+pub use engine_bulk::BulkIngestReport;
 pub use facts::{
     BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
     allele_graph_snarl_node, allele_linear_locus, derive_callset_facts, graph_snarl_window_pos,
@@ -71,6 +74,7 @@ pub use model::{
 };
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
+pub use query_region::RegionSiteSummary;
 pub use store_uri::StoreUri;
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};

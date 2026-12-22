@@ -330,6 +330,11 @@ impl WarptileEngine {
                     None
                 };
 
+                let aux_needed_for_an = encoded.aux_data.as_ref().map(|a| {
+                    !a.band0_intervals.is_empty()
+                        || !a.extra_somatic.is_empty()
+                        || !a.zero_dosage_calls.is_empty()
+                });
                 self.tile_cache.put_encoded_tile(
                     object_key.clone(),
                     wtl_bytes,
@@ -344,6 +349,7 @@ impl WarptileEngine {
                         generation: res.generation,
                         folded_lsn,
                         byte_len,
+                        aux_needed_for_an,
                     },
                 ));
             }

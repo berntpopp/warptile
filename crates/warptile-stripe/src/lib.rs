@@ -29,6 +29,7 @@ mod section_wire;
 pub mod somatic;
 pub mod supertile;
 mod supertile_builder;
+pub mod supertile_locus;
 mod supertile_toc;
 pub mod supertile_view;
 mod wirefmt;
@@ -70,4 +71,5 @@ pub use supertile::{
     AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_SOMATIC, LocusQuery, PlaneCensus, SectionDirEntry,
     SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
 };
+pub use supertile_locus::{LocusSectionSlice, PloidyEntry, SitePosting};
 pub use supertile_view::SuperTileView;

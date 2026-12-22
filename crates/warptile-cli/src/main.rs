@@ -9,6 +9,7 @@ mod cmd_read;
 mod cmd_write;
 mod store_lock;
 mod store_meta;
+mod store_meta_bin;
 
 use std::process::ExitCode;
 

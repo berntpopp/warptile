@@ -8,8 +8,8 @@ use serde_json::json;
 use tracing::info;
 use warptile_capsule::{CapsuleDiffer, CapsuleMode, FileEnvelopeKeyring, WarpCapsuleReader};
 use warptile_catalog::{
-    CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine, allele_graph_snarl_node,
-    allele_linear_locus, graph_snarl_window_pos,
+    CompactionOptions, EngineConfig, WarptileEngine, allele_graph_snarl_node, allele_linear_locus,
+    graph_snarl_window_pos,
 };
 use warptile_core::{
     CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest, CoreError,
@@ -75,20 +75,43 @@ async fn open_store_for_write_mode(
     Ok((engine, meta, keyring))
 }
 
-/// Opens a [`WarptileEngine`], [`StoreMeta`], and existing [`FileEnvelopeKeyring`] (if present)
-/// for a read-only CLI operation (local path, `file://`, or `gs://`).
+/// Opens a [`WarptileEngine`], minimal [`StoreMeta`] (`contigs.json` only; alleles, headers, and
+/// samples are lazily loaded on demand), and existing [`FileEnvelopeKeyring`] (if present) for a
+/// read-only CLI operation (local path, `file://`, or `gs://`).
 ///
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
     let state_root = access.local_state_root()?;
-    let meta = StoreMeta::load_for_read(&state_root)?;
+    let meta = StoreMeta::load_minimal(&state_root)?;
     let keyring = open_keyring_for_read(access)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
         ..EngineConfig::default()
     };
     let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
+    Ok((engine, meta, keyring))
+}
+
+/// Opens a read-only query handle via [`WarptileEngine::open_readonly_uri`] (skipping `cs/`,
+/// `pack/`, and `wal/` discovery) plus minimal [`StoreMeta`] (`contigs.json` only).
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_query(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    let state_root = access.local_state_root()?;
+    let meta = StoreMeta::load_minimal(&state_root)?;
+    let keyring = open_keyring_for_read(access)?;
+    let config = EngineConfig {
+        contig_kinds: meta.contigs.ploidy_kind_map(),
+        ..EngineConfig::default()
+    };
+    let parsed_uri = warptile_catalog::StoreUri::parse(&access.store)?;
+    let mut engine = WarptileEngine::open_readonly_uri(&parsed_uri, config).await?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
@@ -210,18 +233,6 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         .replace_callset(old_id, to_callset_submission(&ingested))
         .await?;
     let karyotype = engine.subject_karyotype(old_desc.subject);
-    let active_for_subject = engine
-        .callsets_for_subject(old_desc.subject)
-        .iter()
-        .filter(|&&cid| {
-            engine
-                .callset(cid)
-                .is_some_and(|d| d.status == CallsetStatus::Active)
-        })
-        .count();
-    if active_for_subject <= 1 {
-        meta.clear_subject_allele_ownership(old_desc.subject.0);
-    }
     meta.index_capsule(&ingested.sample_name, karyotype, &ingested.data);
     let _ = meta.prune_orphaned_alleles(&engine, None)?;
     let snapshot = engine.flush().await?;
@@ -408,7 +419,7 @@ fn resolve_annotation_targets(
         .contigs
         .id_of(contig_name)
         .ok_or_else(|| CoreError::NotFound(format!("contig {contig_name}")))?;
-    let mut sites = meta.sites_at(contig, pos);
+    let mut sites = meta.sites_at(contig, pos).to_vec();
     if let Some(alt_filter) = &args.alt {
         let want = alt_filter.as_bytes().to_ascii_uppercase();
         sites.retain(|s| s.alt_bases.eq_ignore_ascii_case(&want));
