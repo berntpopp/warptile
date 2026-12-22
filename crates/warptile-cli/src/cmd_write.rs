@@ -82,7 +82,7 @@ async fn open_store_for_write_mode(
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
     let state_root = access.local_state_root()?;
-    let meta = StoreMeta::load_or_init(&state_root)?;
+    let meta = StoreMeta::load_for_read(&state_root)?;
     let keyring = open_keyring_for_read(access)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),

@@ -61,6 +61,19 @@ impl StoreMeta {
     /// # Errors
     /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt sidecar files.
     pub fn load_or_init(store_dir: &Path) -> Result<Self, CoreError> {
+        Self::load_inner(store_dir, true)
+    }
+
+    /// Loads sidecar metadata for read-only queries, skipping the write-only `allele_owners.json`
+    /// GDPR pruning index to keep cold-start query latency and RAM minimal.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt sidecar files.
+    pub fn load_for_read(store_dir: &Path) -> Result<Self, CoreError> {
+        Self::load_inner(store_dir, false)
+    }
+
+    fn load_inner(store_dir: &Path, load_owners: bool) -> Result<Self, CoreError> {
         let root = store_dir.join(META_DIR);
         let contigs = if root.join(CONTIGS_FILE).exists() {
             let text = read_text(&root.join(CONTIGS_FILE))?;
@@ -83,7 +96,7 @@ impl StoreMeta {
         } else {
             BTreeMap::new()
         };
-        let allele_owners = if root.join(ALLELE_OWNERS_FILE).exists() {
+        let allele_owners = if load_owners && root.join(ALLELE_OWNERS_FILE).exists() {
             let text = read_text(&root.join(ALLELE_OWNERS_FILE))?;
             serde_json::from_str(&text)
                 .map_err(|e| CoreError::Codec(format!("parse allele_owners.json: {e}")))?

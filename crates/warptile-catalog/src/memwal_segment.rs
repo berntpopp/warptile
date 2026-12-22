@@ -109,6 +109,17 @@ impl ShardedMemWal {
             if known_keys.contains(&key) {
                 continue;
             }
+            if meta.size >= 32 {
+                let hdr = store
+                    .get_range(&meta.location, 0..32)
+                    .await
+                    .map_err(|e| store_err(&e))?;
+                if let Ok((_, _, hdr_last_lsn)) = peek_segment_header(&hdr)
+                    && hdr_last_lsn <= after_lsn
+                {
+                    continue;
+                }
+            }
             let raw = store
                 .get(&meta.location)
                 .await
@@ -137,6 +148,15 @@ impl ShardedMemWal {
         found.sort_by_key(|(s, _)| (s.first_lsn, s.segment_id));
         Ok(found)
     }
+}
+
+fn peek_segment_header(hdr: &[u8]) -> Result<(u64, u64, u64), CoreError> {
+    let mut cur = WireCursor::new(hdr);
+    cur.expect_magic(MAGIC_WAL_V1)?;
+    let segment_id = cur.read_u64()?;
+    let first_lsn = cur.read_u64()?;
+    let last_lsn = cur.read_u64()?;
+    Ok((segment_id, first_lsn, last_lsn))
 }
 
 /// Generates a collision-free object key for WAL segment `segment_id`.

@@ -59,8 +59,25 @@ impl WarptileEngine {
     ) -> Result<Arc<ManifestSnapshot>, CoreError> {
         let mut staged_seal: Option<BlobPackDescriptor> = self.packs.stage_seal_open().await?;
 
+        let compacted_folded: BTreeMap<SubjectStripeId, u64> = compactions
+            .iter()
+            .map(|c| (c.stripe, c.folded_lsn))
+            .collect();
         let mut next_seg_id = self.staged.next_wal_segment;
-        let pending_entries: Vec<_> = self.wal.pending().into_iter().cloned().collect();
+        let pending_entries: Vec<_> = self
+            .wal
+            .pending()
+            .into_iter()
+            .filter(|e| {
+                if e.shard.stripe == WINDOW_GLOBAL_STRIPE {
+                    return false;
+                }
+                compacted_folded
+                    .get(&e.shard.stripe)
+                    .is_none_or(|&folded| e.lsn > folded)
+            })
+            .cloned()
+            .collect();
         let staged_wal_seg: Option<(WalSegmentRef, u64)> = if pending_entries.is_empty() {
             None
         } else {
@@ -195,9 +212,9 @@ impl WarptileEngine {
                     for desc in cand_parts.blob_packs.values() {
                         self.packs.register_descriptor(desc.clone());
                     }
-                    if let Some((_, durable_lsn)) = staged_wal_seg {
-                        self.wal.mark_durable(durable_lsn);
-                    }
+                    let durable_lsn = staged_wal_seg
+                        .map_or(wal_head_lsn, |(_, seg_lsn)| seg_lsn.max(wal_head_lsn));
+                    self.wal.mark_durable(durable_lsn);
                     self.wal
                         .evict_stripe_up_to(WINDOW_GLOBAL_STRIPE, wal_head_lsn);
                     for comp in compactions {

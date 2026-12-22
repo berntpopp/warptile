@@ -95,11 +95,15 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     let t_commit = Instant::now();
     let (committed_seq, compacted_stripes) = if args.bulk_load {
         let stripes: Vec<SubjectStripeId> = touched_stripes.into_iter().collect();
-        let _ = engine.flush().await?;
-        let compacted = engine
-            .compact_stripes_batch(&stripes, CompactionOptions { force: true })
-            .await?;
-        (engine.current_snapshot().seq.0, compacted.len())
+        if stripes.is_empty() {
+            let snapshot = engine.flush().await?;
+            (snapshot.seq.0, 0)
+        } else {
+            let compacted = engine
+                .compact_stripes_batch(&stripes, CompactionOptions { force: true })
+                .await?;
+            (engine.current_snapshot().seq.0, compacted.len())
+        }
     } else {
         let snapshot = engine.flush().await?;
         (snapshot.seq.0, 0)
