@@ -177,6 +177,35 @@ impl StripeCompactor {
                 .map(|e| e.shard.window)
                 .filter(|w| *w != CATALOG_WINDOW),
         );
+        let mut wal_by_window: BTreeMap<WindowId, Vec<&WalEntry>> = BTreeMap::new();
+        for entry in &input.wal_entries {
+            if entry.shard.window != CATALOG_WINDOW {
+                wal_by_window
+                    .entry(entry.shard.window)
+                    .or_default()
+                    .push(entry);
+            }
+        }
+        let window_list: Vec<WindowId> = windows.into_iter().collect();
+        let per_window: Result<Vec<WindowCompactionOutput>, CoreError> = if window_list.len() <= 1 {
+            window_list
+                .into_iter()
+                .map(|w| {
+                    let slice = wal_by_window.get(&w).map_or(&[][..], Vec::as_slice);
+                    compact_window_independent(input, w, slice, generation)
+                })
+                .collect()
+        } else {
+            use rayon::prelude::*;
+            window_list
+                .into_par_iter()
+                .map(|w| {
+                    let slice = wal_by_window.get(&w).map_or(&[][..], Vec::as_slice);
+                    compact_window_independent(input, w, slice, generation)
+                })
+                .collect()
+        };
+
         let mut result = StripeCompactionResult {
             stripe: input.stripe,
             generation,
@@ -191,8 +220,17 @@ impl StripeCompactor {
             facts_before: 0,
             facts_after: 0,
         };
-        for window in windows {
-            compact_window(input, window, generation, &mut result)?;
+        for out in per_window? {
+            result.facts_before = result.facts_before.saturating_add(out.facts_before);
+            result.facts_after = result.facts_after.saturating_add(out.facts_after);
+            if let Some(encoded) = out.encoded {
+                if let Some(prev_planes) = input.previous_planes.get(&out.window) {
+                    record_plane_changes(out.window, prev_planes, &encoded.planes, &mut result);
+                }
+                result.tiles.insert(out.window, encoded);
+            } else {
+                result.removed_windows.push(out.window);
+            }
         }
         let purged = result.vector.purge_tombstones();
         result.purged_subjects = purged
@@ -204,6 +242,13 @@ impl StripeCompactor {
             .collect();
         Ok(Some(result))
     }
+}
+
+struct WindowCompactionOutput {
+    window: WindowId,
+    facts_before: u64,
+    facts_after: u64,
+    encoded: Option<EncodedStripeTile>,
 }
 
 fn validate_input(input: &StripeCompactionInput) -> Result<(), CoreError> {
@@ -225,25 +270,17 @@ fn validate_input(input: &StripeCompactionInput) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn compact_window(
+fn compact_window_independent(
     input: &StripeCompactionInput,
     window: WindowId,
+    wal_entries: &[&WalEntry],
     generation: u64,
-    result: &mut StripeCompactionResult,
-) -> Result<(), CoreError> {
+) -> Result<WindowCompactionOutput, CoreError> {
     let previous_facts = input.base_facts.get(&window);
-    let counts = fold_counts(
-        previous_facts,
-        window,
-        input
-            .wal_entries
-            .iter()
-            .filter(|e| e.shard.window == window),
-    );
-    let before = u64::try_from(counts.len()).map_err(|_| CoreError::IntegerOverflow {
+    let counts = fold_counts(previous_facts, window, wal_entries.iter().copied());
+    let facts_before = u64::try_from(counts.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "compaction fact count",
     })?;
-    result.facts_before = result.facts_before.saturating_add(before);
 
     let live: Vec<Fact> = counts
         .into_iter()
@@ -252,20 +289,24 @@ fn compact_window(
         .collect();
 
     if live.is_empty() {
-        result.removed_windows.push(window);
-        return Ok(());
+        return Ok(WindowCompactionOutput {
+            window,
+            facts_before,
+            facts_after: 0,
+            encoded: None,
+        });
     }
 
     let encoded = build_wtl_supertile(window, input.stripe, generation, &live)?;
-    if let Some(prev_planes) = input.previous_planes.get(&window) {
-        record_plane_changes(window, prev_planes, &encoded.planes, result);
-    }
-    let after = u64::try_from(live.len()).map_err(|_| CoreError::IntegerOverflow {
+    let facts_after = u64::try_from(live.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "compaction fact count",
     })?;
-    result.facts_after = result.facts_after.saturating_add(after);
-    result.tiles.insert(window, encoded);
-    Ok(())
+    Ok(WindowCompactionOutput {
+        window,
+        facts_before,
+        facts_after,
+        encoded: Some(encoded),
+    })
 }
 
 fn record_plane_changes(

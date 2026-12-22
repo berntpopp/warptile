@@ -98,7 +98,7 @@ pub fn extract_facts_from_tile_view(
                 let dosage = if is_hom_plane { 2 } else { 1 };
                 let default_gq = bins.get(rank).copied().map_or(0, dequantize_gq);
                 let (gq, hom) = aux
-                    .and_then(|a| a.exact_call_attrs.get(&(modality, uid, local_u16)).copied())
+                    .and_then(|a| a.get_exact_call_attr(modality, &uid, local_u16))
                     .unwrap_or((default_gq, is_hom_plane));
                 let call = CallFact {
                     allele_uid: uid,

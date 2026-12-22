@@ -29,6 +29,7 @@ pub mod query;
 mod query_cascade;
 mod query_memwal;
 pub mod store_uri;
+mod tile_aux;
 pub mod tile_cache;
 pub mod tile_codec;
 mod tile_extract;

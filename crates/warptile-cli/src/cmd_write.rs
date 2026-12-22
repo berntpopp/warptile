@@ -189,6 +189,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         mode: CapsuleMode::from(args.mode),
         partition: old_desc.partition,
         min_dp: engine.staged_snapshot().policy.min_dp,
+        strip_cohort_info: false,
     };
     let mut ingested_list = ingest_vcf_or_bcf_path(
         &args.input,

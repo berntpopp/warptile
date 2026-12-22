@@ -396,3 +396,101 @@ chr1\t12\t.\tG\tA\t.\tPASS\t.\tGT:GQ:DP:AD\t0/0:50:50:50,0
         "expected MAX_VCF_HEADER_BYTES rejection, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn bulk_vcf_collapsing_missing_holes_and_ac_an_parity() {
+    use warptile_catalog::{CompactionOptions, EngineConfig, LocusQuery, WarptileEngine};
+    use warptile_core::{AllelePayload, LocusAnchor, SubjectStripeId, VariantClass};
+    use warptile_io::ingest_owned_into_engine;
+
+    let cohort_vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr22,length=50818468>
+##FILTER=<ID=PASS,Description=\"All filters passed\">
+##INFO=<ID=AC_afr,Number=A,Type=Integer,Description=\"Cohort AFR AC\">
+##INFO=<ID=VQSLOD,Number=1,Type=Float,Description=\"Cohort VQSLOD\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">
+##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\tS4
+chr22\t100\trs1\tA\tG\t99\tPASS\tAC_afr=1;VQSLOD=5.2\tGT:AD:DP:GQ:PL\t0/0:30,0:30:90:0,90,900\t0/1:15,15:30:99:300,0,300\t./.:0,0:0:0:0,0,0\t0/0:25,0:25:75:0,75,750
+chr22\t150\trs2\tC\tT\t99\tPASS\tAC_afr=2;VQSLOD=4.8\tGT:AD:DP:GQ:PL\t0/0:32,0:32:96:0,96,960\t0/0:28,0:28:84:0,84,840\t0/0:20,0:20:60:0,60,600\t./.:0,0:0:0:0,0,0
+chr22\t200\trs3\tG\tA\t99\tPASS\tAC_afr=3;VQSLOD=6.1\tGT:AD:DP:GQ:PL\t0/0:35,0:35:99:0,99,990\t1/1:0,30:30:90:900,90,0\t0/0:22,0:22:66:0,66,660\t0/0:26,0:26:78:0,78,780
+";
+    let mut hs_full = HeaderTemplateStore::new();
+    let mut reg_full = ContigRegistry::grch38_default();
+    let full_opts = VcfIngestOptions::default();
+    let full_ingested =
+        ingest_vcf_str(cohort_vcf, &full_opts, &mut hs_full, &mut reg_full, None).unwrap();
+
+    let mut hs_bulk = HeaderTemplateStore::new();
+    let mut reg_bulk = ContigRegistry::grch38_default();
+    let bulk_opts = VcfIngestOptions {
+        strip_cohort_info: true,
+        ..VcfIngestOptions::default()
+    };
+    let bulk_ingested =
+        ingest_vcf_str_collapsing(cohort_vcf, &bulk_opts, &mut hs_bulk, &mut reg_bulk, None)
+            .unwrap();
+
+    // S1 is 0/0 at 100, 150, 200 -> coalesced into ONE run `[99, 200)` with 0 variant records!
+    assert_eq!(bulk_ingested[0].data.records.len(), 0);
+    assert_eq!(bulk_ingested[0].data.ref_blocks.len(), 1);
+    assert_eq!(bulk_ingested[0].data.ref_blocks[0].start_0based, 99);
+    assert_eq!(bulk_ingested[0].data.ref_blocks[0].end_0based_excl, 200);
+    // S4 is 0/0 at 100, ./. at 150, 0/0 at 200 -> TWO runs with exact hole at POS 150!
+    assert_eq!(bulk_ingested[3].data.records.len(), 0);
+    assert_eq!(bulk_ingested[3].data.ref_blocks.len(), 2);
+    // Cohort INFO tags stripped on S2's ALT records!
+    assert_eq!(bulk_ingested[1].data.records[0].ext_tags.len(), 0);
+
+    let mut eng_full = WarptileEngine::init_in_memory(EngineConfig::default())
+        .await
+        .unwrap();
+    let mut eng_bulk = WarptileEngine::init_in_memory(EngineConfig::default())
+        .await
+        .unwrap();
+    ingest_owned_into_engine(&mut eng_full, full_ingested)
+        .await
+        .unwrap();
+    ingest_owned_into_engine(&mut eng_bulk, bulk_ingested)
+        .await
+        .unwrap();
+    eng_full
+        .compact_stripe(SubjectStripeId(0), CompactionOptions { force: true })
+        .await
+        .unwrap();
+    eng_bulk
+        .compact_stripe(SubjectStripeId(0), CompactionOptions { force: true })
+        .await
+        .unwrap();
+
+    let chr22 = reg_bulk.id_of("chr22").unwrap();
+    for (pos_0b, ref_b, alt_b, exp_ac, exp_an) in [
+        (99_u32, b"A".as_slice(), b"G".as_slice(), 1_u64, 6_u64),
+        (149_u32, b"C".as_slice(), b"T".as_slice(), 0_u64, 6_u64),
+        (199_u32, b"G".as_slice(), b"A".as_slice(), 2_u64, 8_u64),
+    ] {
+        let uid = warptile_core::AlleleUid::compute(
+            bulk_opts.coord_system,
+            &LocusAnchor::Linear {
+                contig: chr22,
+                pos_0based: pos_0b,
+                ref_len: 1,
+            },
+            &AllelePayload::LinearAlt {
+                ref_bases: ref_b.to_vec(),
+                alt_bases: alt_b.to_vec(),
+            },
+        );
+        let q = LocusQuery::at(chr22, pos_0b, VariantClass::Snv).with_allele(uid);
+        let r_full = eng_full.query_locus_an(&q).unwrap();
+        let r_bulk = eng_bulk.query_locus_an(&q).unwrap();
+        assert_eq!(r_bulk.ac, exp_ac, "pos {pos_0b} AC");
+        assert_eq!(r_bulk.an.an_non_star, exp_an, "pos {pos_0b} AN");
+        assert_eq!(r_bulk.ac, r_full.ac);
+        assert_eq!(r_bulk.an, r_full.an);
+    }
+}

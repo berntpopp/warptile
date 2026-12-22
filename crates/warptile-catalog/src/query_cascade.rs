@@ -209,9 +209,7 @@ impl QueryContext<'_> {
                         let def_gq = bins.get(rank).copied().map_or(0, dequantize_gq);
                         let is_hom_p = site.hom_alt().contains(raw_local);
                         let (gq, orig_hom) = aux
-                            .and_then(|a| {
-                                a.exact_call_attrs.get(&(modality, uid, local_u16)).copied()
-                            })
+                            .and_then(|a| a.get_exact_call_attr(modality, &uid, local_u16))
                             .unwrap_or((def_gq, is_hom_p));
                         slot_meta.calls.insert(
                             local_u16,

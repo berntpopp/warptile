@@ -17,8 +17,10 @@ use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 pub const MAGIC_WAL_SEGMENT_V1: [u8; 8] = MAGIC_WAL_V1;
 /// Magic header for CRC32-framed catalog KV partition blobs (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).
 pub const MAGIC_KV_PARTITION_V1: [u8; 8] = *b"WKVP\x01\x00\x00\x00";
-/// Magic header for optional auxiliary catalog fidelity metadata stored inside a `.wtl.col` cell.
+/// Magic header for optional auxiliary catalog fidelity metadata stored inside a `.wtl.col` cell (v1 JSON).
 pub const MAGIC_TILE_AUX_V1: [u8; 8] = *b"WAUX\x01\x00\x00\x00";
+/// Magic header for compact Zstd-compressed binary `TileAuxData` stored inside a `.wtl.col` cell (v2).
+pub const MAGIC_TILE_AUX_V2: [u8; 8] = *b"WAUX\x02\x00\x00\x00";
 
 /// Converts a `serde_json` failure into [`CoreError::Codec`].
 pub(crate) fn json_err(err: &serde_json::Error) -> CoreError {

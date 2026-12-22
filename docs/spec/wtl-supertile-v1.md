@@ -29,7 +29,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Disjoint Somatic Partition | `WSOM\x01\x00\x00\x00` (`MAGIC_SOMATIC_V1`) | `8 B` | `warptile-stripe/src/somatic.rs` |
 | Detached Sub-Column (`.wtl.col`) | `WCOL\x01\x00\x00\x00` (`MAGIC_COLUMN_V1`) | `8 B` | `warptile-stripe/src/columns.rs` |
 | Sparse Rank Cell Overlay | `WOVL\x01\x00\x00\x00` (`MAGIC_OVERLAY_V1`) | `8 B` | `warptile-stripe/src/columns.rs` |
-| Tile Auxiliary Fidelity Cell | `WAUX\x01\x00\x00\x00` (`MAGIC_TILE_AUX_V1`) | `8 B` | `warptile-catalog/src/{frame,tile_codec}.rs` |
+| Tile Auxiliary Fidelity Cell | `WAUX\x02\x00\x00\x00` (`MAGIC_TILE_AUX_V2`, v1 JSON fallback) | `8 B` | `warptile-catalog/src/{frame,tile_aux}.rs` |
 | Annotation Table (`.wtl.ann`) | `WANN\x01\x00\x00\x00` (`MAGIC_ANNOTATION_V1`) | `8 B` | `warptile-stripe/src/annotation.rs` |
 | Root MVCC Catalog Manifest | `WMNF\x01\x00\x00\x00` (`MAGIC_MANIFEST_V1`) | `8 B` | `warptile-catalog/src/manifest.rs` |
 | Catalog KV Partition (`.kvp`) | `WKVP\x01\x00\x00\x00` (`MAGIC_KV_PARTITION_V1`) | `8 B` | `warptile-catalog/src/{frame,partitions}.rs` |
@@ -376,10 +376,11 @@ is `cell_offset(allele_row, local) = (allele_row << 16) | u32::from(local.0)`
     `WarptileEngine::swap_detached_column` validates pre-framed `.wtl.col`
     payloads and writes them directly (`raw_passthrough = true`, `PutMode::Create`)
     without re-wrapping; raw cell bytes are wrapped once in `CustomBytes`.
-- **`TileAuxData` (`WAUX\x01\x00\x00\x00`)**: Optional lossless compaction
+- **`TileAuxData` (`WAUX\x02\x00\x00\x00`)**: Optional lossless compaction
   fidelity cell stored at offset `0` of a single-framed `.wtl.col`
   (`field_id = FieldId::ANNOTATION_BASE = 1024`, `kind = CustomBytes`), framed as
-  `MAGIC_TILE_AUX_V1 (8 B) | json_len: u64 | UTF-8 JSON TileAuxData | body_crc32: u32`.
+  `MAGIC_TILE_AUX_V2 (8 B) | zstd_len: u64 | Zstd(grouped binary exact_call_attrs + band0_intervals + optional tail) | body_crc32: u32`
+  (decoders retain backward-compatible fallback for v1 JSON `WAUX\x01\x00\x00\x00`).
 - **`RankCellOverlay`**:
   `MAGIC_OVERLAY_V1 (8 B) | field_id: u32 | generation: u64 | coverage: u32-len Portable Roaring | count: u32 | count × u32-len-prefixed bytes | crc32: u32`.
 

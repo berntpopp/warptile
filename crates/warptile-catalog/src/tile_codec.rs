@@ -4,99 +4,30 @@
 //! [`warptile_stripe::SuperTileBuilder`] (`CallabilityPlane` `WBSI`, `CommonPlaneBlock` `WCMP`,
 //! `RarePlaneCodec` `WRAR`, `SpanningDeletionPlane` `WSDP`, `WitnessPlane` `WWIT`, `BoundaryIndex`
 //! `coitrees` surrogates, and `SomaticPlane` `WSOM`), plus an optional single-framed `.wtl.col`
-//! [`DetachedColumn`] sidecar preserving unquantized `GQ`, explicit `Band0` intervals, `origin_allele`
+//! [`warptile_stripe::DetachedColumn`] sidecar preserving unquantized `GQ`, explicit `Band0` intervals, `origin_allele`
 //! tags, and `vaf: None` somatic hits.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use croaring::Bitmap;
-use serde::{Deserialize, Serialize};
 use warptile_core::{
-    AlleleUid, AssayScope, CallabilityBand, CoreError, FieldId, LocalSubjectId, ModalitySlot,
+    AlleleUid, AssayScope, CallabilityBand, CoreError, LocalSubjectId, ModalitySlot,
     SubjectStripeId, SuperTileId, WindowId,
 };
 use warptile_stripe::{
-    BoundaryIndex, BoundarySurrogate, CallabilityPlane, ColumnValue, ComplementBsiBuilder,
-    DetachedColumn, DetachedColumnKind, HeteroplasmyEntry, ModalitySection, PloidyExceptionEntry,
-    SitePlane, SomaticPlane, SpanningDeletionBuilder, SuperTile, SuperTileBuilder, WitnessEntry,
-    dequantize_gq, quantize_gq,
+    BoundaryIndex, BoundarySurrogate, CallabilityPlane, ComplementBsiBuilder, HeteroplasmyEntry,
+    ModalitySection, PloidyExceptionEntry, SitePlane, SomaticPlane, SpanningDeletionBuilder,
+    SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq, quantize_gq,
 };
 
 use crate::facts::{
-    BandFact, CallFact, Fact, SlotKind, StarFact, allele_graph_snarl_node, allele_linear_locus,
+    BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
     copies_to_exception, graph_snarl_window_pos,
 };
-use crate::frame::{
-    MAGIC_TILE_AUX_V1, decode_json_frame, encode_json_frame, fresh_object_uid, map_as_vec,
-};
+use crate::frame::fresh_object_uid;
 use crate::model::{AllelePlane, PlaneEntry};
+pub use crate::tile_aux::TileAuxData;
 pub use crate::tile_extract::{extract_facts_from_tile_view, lookup_allele_plane_in_view};
-
-/// Optional lossless fidelity metadata stored in a companion `.wtl.col` `DetachedColumn` whenever
-/// a tile contains Common-plane `GQ`s, non-multiple-of-5 `GQ`s, explicit `Band0` blocks,
-/// `vaf: None` / germline-slot somatic records, or spanning-deletion `origin_allele` tags.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TileAuxData {
-    /// Exact `(gq, raw_hom_flag)` keyed by `(modality, allele_uid, local_id)`.
-    #[serde(with = "map_as_vec")]
-    pub exact_call_attrs: BTreeMap<(ModalitySlot, AlleleUid, u16), (u8, bool)>,
-    /// Zero-dosage fractional germline calls (e.g. `GT=0/0` `chrM` heteroplasmy).
-    pub zero_dosage_calls: Vec<CallFact>,
-    /// Explicit `Band0Uncallable` intervals `(modality, local, start, end)`.
-    pub band0_intervals: Vec<(ModalitySlot, u16, u32, u32)>,
-    /// Exact `StarFact` records preserving `origin_allele` across post-compaction `v1 -> v2` diffs.
-    pub star_facts: Vec<StarFact>,
-    /// Somatic `CallFact`s that have `somatic_vaf == None`, `SlotKind::Germline`, or zero dosage.
-    pub extra_somatic: Vec<CallFact>,
-}
-
-impl TileAuxData {
-    /// Returns `true` when the `.wtl` `SuperTile` alone carries 100% of facts without sidecar data.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.exact_call_attrs.is_empty()
-            && self.zero_dosage_calls.is_empty()
-            && self.band0_intervals.is_empty()
-            && self.star_facts.is_empty()
-            && self.extra_somatic.is_empty()
-    }
-
-    /// Encodes this metadata inside a genuine single-framed `.wtl.col` [`DetachedColumn`].
-    ///
-    /// # Errors
-    /// Returns framing or column encoding errors.
-    pub fn encode_as_detached_column(
-        &self,
-        window: WindowId,
-        stripe: SubjectStripeId,
-        generation: u64,
-    ) -> Result<Vec<u8>, CoreError> {
-        let cell_bytes = encode_json_frame(MAGIC_TILE_AUX_V1, self)?;
-        let col = DetachedColumn::from_cells(
-            FieldId::ANNOTATION_BASE,
-            DetachedColumnKind::CustomBytes,
-            generation.max(1),
-            window,
-            stripe,
-            &[(0, ColumnValue::Bytes(&cell_bytes))],
-        )?;
-        col.encode()
-    }
-
-    /// Decodes `TileAuxData` from a `.wtl.col` [`DetachedColumn`] payload.
-    ///
-    /// # Errors
-    /// Returns column or frame decoding errors.
-    pub fn decode_from_detached_column(bytes: &[u8]) -> Result<Self, CoreError> {
-        let col = DetachedColumn::decode(bytes)?;
-        let Some(ColumnValue::Bytes(raw)) = col.get(0) else {
-            return Err(CoreError::Codec(
-                "missing auxiliary metadata cell in .wtl.col".to_owned(),
-            ));
-        };
-        decode_json_frame(MAGIC_TILE_AUX_V1, raw)
-    }
-}
 
 /// Encoded `.wtl` Super-Tile artifact produced by single-stripe compaction.
 #[derive(Debug, Clone)]
@@ -429,8 +360,7 @@ pub fn build_wtl_supertile(
                 let q_bin = quantize_gq(c.gq);
                 gq_bins.push(q_bin);
                 if is_common || dequantize_gq(q_bin) != c.gq || c.hom != stored_hom {
-                    aux.exact_call_attrs
-                        .insert((modality, c.allele_uid, local_raw), (c.gq, c.hom));
+                    aux.insert_exact_call_attr(modality, c.allele_uid, local_raw, c.gq, c.hom);
                 }
                 if let Some(level) = c.heteroplasmy {
                     mod_het.push(HeteroplasmyEntry {

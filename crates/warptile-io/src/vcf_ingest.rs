@@ -1,7 +1,11 @@
 //! `noodles` `VCFv4.2`–`v4.5` / `GVCF` / `BCFv2.2` ingestion into immutable `.warp` capsules
 //! and [`WarptileEngine`] submissions.
 
+mod bulk;
+mod bulk_parse;
+mod io_helpers;
 mod record;
+mod site;
 mod sv;
 
 use std::collections::BTreeMap;
@@ -12,7 +16,6 @@ use std::path::Path;
 use noodles::{bcf, bgzf, vcf};
 use warptile_capsule::{
     CallsetProvenanceDiff, CapsuleDiffer, CapsuleMode, HeaderTemplateStore, WarpCapsuleData,
-    WarpCapsuleWriter,
 };
 use warptile_catalog::{CallsetSubmission, IngestReceipt, WarptileEngine};
 use warptile_core::{
@@ -21,7 +24,13 @@ use warptile_core::{
     ReferenceBlockInterval,
 };
 
-use self::record::{IngestStreamState, ingest_record_buf};
+use self::bulk::ingest_vcf_lines_bulk;
+pub(crate) use self::io_helpers::read_bounded_header_string;
+use self::io_helpers::{
+    finalize_capsules, init_sample_capsules, is_bgzf_bcf, read_bcf_header_with_raw,
+};
+use self::record::ingest_record_buf;
+use self::site::IngestStreamState;
 use self::sv::{compute_vaf_bps, push_or_coalesce_ref_block};
 use crate::contig::ContigRegistry;
 
@@ -50,6 +59,10 @@ pub struct VcfIngestOptions {
     pub partition: PartitionKind,
     /// Minimum depth threshold used to assign `CallabilityBand` on reference blocks.
     pub min_dp: u32,
+    /// Strip site-level cohort `INFO` / vendor `FORMAT` `ext_tags` during multi-sample biobank
+    /// cohort ingestion (preventing `N`-way duplication of cohort-wide `INFO` annotations across
+    /// per-human `.warp` capsules while retaining all structural fields).
+    pub strip_cohort_info: bool,
 }
 
 impl Default for VcfIngestOptions {
@@ -64,6 +77,7 @@ impl Default for VcfIngestOptions {
             mode: CapsuleMode::LosslessClinical,
             partition: PartitionKind::GermlineDiploid,
             min_dp: 1,
+            strip_cohort_info: false,
         }
     }
 }
@@ -100,7 +114,7 @@ pub fn ingest_vcf_reader<R: BufRead>(
 
 /// Ingests a `VCFv4.2`–`v4.5` or `GVCF` stream while collapsing pure `0/0` (`ad_alt < 2 &&
 /// vaf_bps < 300`, no somatic/heteroplasmy/methylation) calls directly into coalesced
-/// [`ReferenceBlockInterval`]s during streaming `LosslessClinical` ingestion.
+/// [`ReferenceBlockInterval`]s and skipping uncallable `./.` germline calls.
 ///
 /// # Errors
 /// Propagates [`ingest_vcf_reader`] errors.
@@ -135,16 +149,19 @@ fn ingest_vcf_reader_inner<R: BufRead>(
 
     let mut capsules = init_sample_capsules(&raw_header, &header, options, header_store)?;
     let mut state = IngestStreamState::default();
-    for result in vcf_reader.record_bufs(&header) {
-        let record = result.map_err(|e| CoreError::Codec(format!("VCF record parse: {e}")))?;
-        ingest_record_buf(
-            &record,
+    if collapse_hom_ref {
+        ingest_vcf_lines_bulk(
+            vcf_reader.into_inner(),
             options,
-            collapse_hom_ref,
             &mut state,
             contigs,
             &mut capsules,
         )?;
+    } else {
+        for result in vcf_reader.record_bufs(&header) {
+            let record = result.map_err(|e| CoreError::Codec(format!("VCF record parse: {e}")))?;
+            ingest_record_buf(&record, options, false, &mut state, contigs, &mut capsules)?;
+        }
     }
     finalize_capsules(capsules, cryptor)
 }
@@ -310,7 +327,7 @@ fn ingest_path_inner(
             cryptor,
         )
     } else if is_gzip {
-        let gz = BufReader::new(bgzf::io::Reader::new(file));
+        let gz = BufReader::with_capacity(256 * 1024, bgzf::io::MultithreadedReader::new(file));
         ingest_vcf_reader_inner(
             gz,
             options,
@@ -321,7 +338,7 @@ fn ingest_path_inner(
         )
     } else {
         ingest_vcf_reader_inner(
-            BufReader::new(file),
+            BufReader::with_capacity(256 * 1024, file),
             options,
             collapse_hom_ref,
             header_store,
@@ -420,7 +437,7 @@ pub fn capsule_to_delete_deltas(v1: &WarpCapsuleData) -> Result<Vec<CapsuleDelta
     CapsuleDiffer::diff_delete(v1)
 }
 
-/// Converts an [`IngestedCallset`] into a [`CallsetSubmission`] for [`WarptileEngine`].
+/// Converts an [`IngestedCallset`] into a [`CallsetSubmission`] by borrowing (cloning buffers).
 #[must_use]
 pub fn to_callset_submission(ingested: &IngestedCallset) -> CallsetSubmission {
     let mut sub = CallsetSubmission::new(
@@ -436,6 +453,24 @@ pub fn to_callset_submission(ingested: &IngestedCallset) -> CallsetSubmission {
     sub.spanning_deletions
         .clone_from(&ingested.data.spanning_deletions);
     sub.witnesses.clone_from(&ingested.data.witnesses);
+    sub
+}
+
+/// Converts an owned [`IngestedCallset`] into a [`CallsetSubmission`] with zero buffer clones.
+#[must_use]
+pub fn into_callset_submission(ingested: IngestedCallset) -> CallsetSubmission {
+    let mut sub = CallsetSubmission::new(
+        ingested.data.callset_id,
+        ingested.data.subject,
+        ingested.data.modality,
+        ingested.data.partition,
+    );
+    sub.header_template_sha256 = Some(ingested.header_template_sha256);
+    sub.capsule_bytes = ingested.capsule_bytes;
+    sub.records = ingested.data.records;
+    sub.ref_blocks = ingested.data.ref_blocks;
+    sub.spanning_deletions = ingested.data.spanning_deletions;
+    sub.witnesses = ingested.data.witnesses;
     sub
 }
 
@@ -457,182 +492,21 @@ pub async fn ingest_into_engine(
     Ok(receipts)
 }
 
-pub(crate) fn read_bounded_header_string<R: Read>(
-    reader: R,
-    max_bytes: u64,
-    context: &str,
-) -> Result<String, CoreError> {
-    let limit = max_bytes.saturating_add(1);
-    let mut buf = Vec::new();
-    reader
-        .take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|e| CoreError::Storage(format!("{context} read: {e}")))?;
-    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(CoreError::Codec(format!(
-            "{context} exceeds maximum permitted length ({max_bytes} bytes)"
-        )));
+/// Consumes `ingested` by value and streams each callset into `engine` with zero buffer clones,
+/// freeing each [`IngestedCallset`] immediately after submission.
+///
+/// # Errors
+/// Propagates [`WarptileEngine::ingest_callset`] errors.
+pub async fn ingest_owned_into_engine(
+    engine: &mut WarptileEngine,
+    ingested: Vec<IngestedCallset>,
+) -> Result<Vec<IngestReceipt>, CoreError> {
+    let mut receipts = Vec::with_capacity(ingested.len());
+    for callset in ingested {
+        let receipt = engine
+            .ingest_callset(into_callset_submission(callset))
+            .await?;
+        receipts.push(receipt);
     }
-    String::from_utf8(buf).map_err(|e| CoreError::Codec(format!("{context} invalid UTF-8: {e}")))
-}
-
-fn is_bgzf_bcf(path: &Path) -> Result<bool, CoreError> {
-    let file = File::open(path)
-        .map_err(|e| CoreError::Storage(format!("probe bgzf {}: {e}", path.display())))?;
-    let mut gz = bgzf::io::Reader::new(file);
-    let mut magic = [0_u8; 3];
-    let n = gz
-        .read(&mut magic)
-        .map_err(|e| CoreError::Storage(format!("read bgzf magic {}: {e}", path.display())))?;
-    Ok(n == 3 && &magic == b"BCF")
-}
-
-fn read_bcf_header_with_raw<R: Read>(
-    reader: &mut bcf::io::Reader<R>,
-) -> Result<(String, vcf::Header), CoreError> {
-    let mut hdr_reader = reader.header_reader();
-    let magic = hdr_reader
-        .read_magic_number()
-        .map_err(|e| CoreError::Codec(format!("BCF magic: {e}")))?;
-    if &magic != b"BCF" {
-        return Err(CoreError::Codec(format!("invalid BCF magic: {magic:?}")));
-    }
-    let _version = hdr_reader
-        .read_format_version()
-        .map_err(|e| CoreError::Codec(format!("BCF version: {e}")))?;
-    let mut text_reader = hdr_reader
-        .raw_vcf_header_reader()
-        .map_err(|e| CoreError::Codec(format!("BCF header reader: {e}")))?;
-    let raw_header =
-        read_bounded_header_string(&mut text_reader, MAX_VCF_HEADER_BYTES, "BCF raw header")?;
-    let remaining_budget = MAX_VCF_HEADER_BYTES
-        .saturating_sub(u64::try_from(raw_header.len()).unwrap_or(MAX_VCF_HEADER_BYTES));
-    let mut trailer = Vec::new();
-    (&mut text_reader)
-        .take(remaining_budget.saturating_add(1))
-        .read_to_end(&mut trailer)
-        .map_err(|e| CoreError::Codec(format!("BCF header trailer: {e}")))?;
-    if u64::try_from(trailer.len()).unwrap_or(u64::MAX) > remaining_budget {
-        return Err(CoreError::Codec(format!(
-            "BCF header + trailer exceeds maximum permitted length ({MAX_VCF_HEADER_BYTES} bytes)"
-        )));
-    }
-    let clean = raw_header.trim_end_matches('\0').to_owned();
-    let mut header: vcf::Header = clean
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("BCF VCF header parse: {e}")))?;
-    let string_maps: vcf::header::StringMaps = clean
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("BCF string maps: {e}")))?;
-    *header.string_maps_mut() = string_maps;
-    Ok((clean, header))
-}
-
-fn init_sample_capsules(
-    raw_header: &str,
-    header: &vcf::Header,
-    options: &VcfIngestOptions,
-    header_store: &mut HeaderTemplateStore,
-) -> Result<Vec<(String, WarpCapsuleData)>, CoreError> {
-    let sample_names: Vec<String> = if header.sample_names().is_empty() {
-        vec![String::new()]
-    } else {
-        header.sample_names().iter().cloned().collect()
-    };
-    let is_multi = sample_names.len() > 1;
-    let split_once = is_multi.then(|| split_header_at_chrom(raw_header));
-    let mut out = Vec::with_capacity(sample_names.len());
-    for (idx, sample_name) in sample_names.into_iter().enumerate() {
-        let offset = u64::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
-            context: "sample index",
-        })?;
-        let callset_id = CallsetId(options.base_callset_id.0.saturating_add(offset));
-        let subject = options
-            .subject_overrides
-            .get(&sample_name)
-            .copied()
-            .unwrap_or_else(|| GlobalSubjectId(options.base_subject_id.0.saturating_add(offset)));
-        let single_header = if let Some((meta_prefix, chrom_9_cols)) = &split_once {
-            let mut buf = String::with_capacity(
-                meta_prefix
-                    .len()
-                    .saturating_add(chrom_9_cols.len())
-                    .saturating_add(sample_name.len())
-                    .saturating_add(2),
-            );
-            buf.push_str(meta_prefix);
-            buf.push_str(chrom_9_cols);
-            if !sample_name.is_empty() {
-                buf.push('\t');
-                buf.push_str(&sample_name);
-            }
-            buf.push('\n');
-            buf
-        } else {
-            raw_header.to_owned()
-        };
-        let (template_sha256, provenance) = header_store.ingest_vcf_header(&single_header)?;
-        let mut data = WarpCapsuleData::new(callset_id, subject, options.modality, options.mode);
-        data.catalog_epoch = options.catalog_epoch;
-        data.partition = options.partition;
-        data.header_template_sha256 = template_sha256;
-        data.provenance = provenance;
-        out.push((sample_name, data));
-    }
-    Ok(out)
-}
-
-fn split_header_at_chrom(raw_header: &str) -> (String, String) {
-    let mut meta_prefix = String::with_capacity(raw_header.len());
-    let mut chrom_9_cols = String::new();
-    for line in raw_header.lines() {
-        let clean = line.trim_end_matches('\r');
-        if clean.starts_with("#CHROM") {
-            let fixed: Vec<&str> = clean.split('\t').take(9).collect();
-            chrom_9_cols = fixed.join("\t");
-            break;
-        }
-        meta_prefix.push_str(clean);
-        meta_prefix.push('\n');
-    }
-    (meta_prefix, chrom_9_cols)
-}
-
-fn finalize_capsules(
-    capsules: Vec<(String, WarpCapsuleData)>,
-    cryptor: Option<&dyn EnvelopeCryptor>,
-) -> Result<Vec<IngestedCallset>, CoreError> {
-    use rayon::prelude::*;
-
-    if capsules.len() <= 1 {
-        let mut out = Vec::with_capacity(capsules.len());
-        for (sample_name, data) in capsules {
-            let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
-            let header_template_sha256 = data.header_template_sha256;
-            let provenance = data.provenance.clone();
-            out.push(IngestedCallset {
-                sample_name,
-                data,
-                capsule_bytes,
-                header_template_sha256,
-                provenance,
-            });
-        }
-        return Ok(out);
-    }
-    capsules
-        .into_par_iter()
-        .map(|(sample_name, data)| {
-            let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
-            let header_template_sha256 = data.header_template_sha256;
-            let provenance = data.provenance.clone();
-            Ok(IngestedCallset {
-                sample_name,
-                data,
-                capsule_bytes,
-                header_template_sha256,
-                provenance,
-            })
-        })
-        .collect()
+    Ok(receipts)
 }

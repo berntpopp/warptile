@@ -408,6 +408,12 @@ impl HeaderTemplateStore {
         self.registrations
     }
 
+    /// Records `additional` duplicate callset registrations referencing an already-registered
+    /// shared template in $O(1)$ without reparsing the header text.
+    pub const fn record_duplicate_registrations(&mut self, additional: u64) {
+        self.registrations = self.registrations.saturating_add(additional);
+    }
+
     /// Reconstructs the header of a callset whose template digest is `digest`.
     ///
     /// # Errors
