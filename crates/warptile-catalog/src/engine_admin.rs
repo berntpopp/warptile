@@ -262,7 +262,12 @@ impl WarptileEngine {
             .await
     }
 
-    pub(crate) async fn compact_stripes_batch(
+    /// Compacts the given `stripes` into binary `.wtl` Super-Tiles and commits all rewritten
+    /// tiles and MVCC vectors in a single atomic CAS manifest transaction.
+    ///
+    /// # Errors
+    /// Returns compaction, object-store, or manifest CAS errors.
+    pub async fn compact_stripes_batch(
         &mut self,
         stripes: &[SubjectStripeId],
         options: CompactionOptions,

@@ -2720,6 +2720,7 @@ dependencies = [
  "arrow-schema",
  "noodles",
  "proptest",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",

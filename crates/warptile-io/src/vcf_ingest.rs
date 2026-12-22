@@ -602,18 +602,37 @@ fn finalize_capsules(
     capsules: Vec<(String, WarpCapsuleData)>,
     cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<Vec<IngestedCallset>, CoreError> {
-    let mut out = Vec::with_capacity(capsules.len());
-    for (sample_name, data) in capsules {
-        let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
-        let header_template_sha256 = data.header_template_sha256;
-        let provenance = data.provenance.clone();
-        out.push(IngestedCallset {
-            sample_name,
-            data,
-            capsule_bytes,
-            header_template_sha256,
-            provenance,
-        });
+    use rayon::prelude::*;
+
+    if capsules.len() <= 1 {
+        let mut out = Vec::with_capacity(capsules.len());
+        for (sample_name, data) in capsules {
+            let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
+            let header_template_sha256 = data.header_template_sha256;
+            let provenance = data.provenance.clone();
+            out.push(IngestedCallset {
+                sample_name,
+                data,
+                capsule_bytes,
+                header_template_sha256,
+                provenance,
+            });
+        }
+        return Ok(out);
     }
-    Ok(out)
+    capsules
+        .into_par_iter()
+        .map(|(sample_name, data)| {
+            let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
+            let header_template_sha256 = data.header_template_sha256;
+            let provenance = data.provenance.clone();
+            Ok(IngestedCallset {
+                sample_name,
+                data,
+                capsule_bytes,
+                header_template_sha256,
+                provenance,
+            })
+        })
+        .collect()
 }

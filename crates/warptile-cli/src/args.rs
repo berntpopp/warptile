@@ -146,6 +146,14 @@ pub struct IngestArgs {
     /// marking explicit targeted-assay resolution passes (`targeted-amplicon` / `snp-array`).
     #[arg(long, value_delimiter = ',')]
     pub resolution_pass: Vec<String>,
+    /// Collapse pure `0/0` hom-ref calls (`AD_alt < 2 && VAF < 3%`) into coalesced
+    /// [`warptile_core::ReferenceBlockInterval`]s (`~50-100x` lower RAM on large cohorts).
+    #[arg(long, default_value_t = false)]
+    pub collapse_hom_ref: bool,
+    /// Bulk biobank cohort ingest mode: implies `--collapse-hom-ref`, disables per-sample WAL
+    /// writes during the batch, and executes one single-CAS `.wtl` compaction commit at the end.
+    #[arg(long, default_value_t = false)]
+    pub bulk_load: bool,
 }
 
 /// Arguments for `warptile replace`.

@@ -4,6 +4,7 @@
 mod args;
 mod bed_qc;
 mod cmd_bench;
+mod cmd_ingest;
 mod cmd_read;
 mod cmd_write;
 mod store_lock;

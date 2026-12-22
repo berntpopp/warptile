@@ -121,13 +121,13 @@ impl StoreMeta {
         let hdr_bytes = self.headers.wire_encode()?;
         atomic_write_bytes(&self.root.join(HEADERS_FILE), &hdr_bytes)?;
 
-        let alleles_json = serde_json::to_string_pretty(&self.alleles)
+        let alleles_json = serde_json::to_vec(&self.alleles)
             .map_err(|e| CoreError::Codec(format!("serialize alleles.json: {e}")))?;
-        atomic_write_bytes(&self.root.join(ALLELES_FILE), alleles_json.as_bytes())?;
+        atomic_write_bytes(&self.root.join(ALLELES_FILE), &alleles_json)?;
 
-        let owners_json = serde_json::to_string_pretty(&self.allele_owners)
+        let owners_json = serde_json::to_vec(&self.allele_owners)
             .map_err(|e| CoreError::Codec(format!("serialize allele_owners.json: {e}")))?;
-        atomic_write_bytes(&self.root.join(ALLELE_OWNERS_FILE), owners_json.as_bytes())?;
+        atomic_write_bytes(&self.root.join(ALLELE_OWNERS_FILE), &owners_json)?;
 
         let samples_json = encode_samples_json(&self.samples)?;
         atomic_write_bytes(&self.root.join(SAMPLES_FILE), samples_json.as_bytes())?;
