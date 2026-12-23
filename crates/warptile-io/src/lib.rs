@@ -77,5 +77,5 @@ pub use vcz::{
     VCZ_COMPRESSOR_ZSTD, VCZ_FILTER_BYTE_SHUFFLE, VCZ_MAX_ALLELES, VCZ_MAX_CHUNK_BYTES,
     VCZ_MAX_META_BYTES, VCZ_MAX_PLOIDY, VCZ_MAX_SAMPLES, VCZ_MAX_STRING_WIDTH, VCZ_MAX_TOTAL_CALLS,
     VCZ_MAX_VARIANTS, VCZ_SCHEMA_VERSION, VczDataset, VczExportOptions, VczExportReport,
-    VczVariantRecord, read_vcz_store, write_vcz_store,
+    VczStreamingWriter, VczVariantRecord, read_vcz_store, write_vcz_store,
 };

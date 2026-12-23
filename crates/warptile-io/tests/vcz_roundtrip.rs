@@ -7,7 +7,8 @@ use tempfile::TempDir;
 use warptile_codec::filters::bitround_f32_slice;
 use warptile_core::CoreError;
 use warptile_io::{
-    VCZ_FILTER_BYTE_SHUFFLE, VczExportOptions, VczVariantRecord, read_vcz_store, write_vcz_store,
+    VCZ_FILTER_BYTE_SHUFFLE, VczExportOptions, VczStreamingWriter, VczVariantRecord,
+    read_vcz_store, write_vcz_store,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -316,5 +317,154 @@ fn vcz_reader_enforces_oom_and_integrity_bounds() -> TestResult {
     fs::write(&pos_meta_path, &orig_meta)?;
     fs::write(store.join("variant_position/0"), b"not-a-valid-zstd-frame")?;
     assert!(read_vcz_store(&store).is_err());
+    Ok(())
+}
+
+fn assert_datasets_bit_exact(lhs: &warptile_io::VczDataset, rhs: &warptile_io::VczDataset) {
+    assert_eq!(lhs.contig_ids, rhs.contig_ids);
+    assert_eq!(lhs.sample_ids, rhs.sample_ids);
+    assert_eq!(lhs.ploidy, rhs.ploidy);
+    assert_eq!(lhs.has_dosages, rhs.has_dosages);
+    assert_eq!(lhs.variants.len(), rhs.variants.len());
+    for (a, b) in lhs.variants.iter().zip(&rhs.variants) {
+        assert_eq!(a.contig_index, b.contig_index);
+        assert_eq!(a.position_1based, b.position_1based);
+        assert_eq!(a.alleles, b.alleles);
+        assert_eq!(a.genotypes, b.genotypes);
+        assert_eq!(a.phased, b.phased);
+        match (&a.dosages, &b.dosages) {
+            (Some(da), Some(db)) => {
+                assert_eq!(da.len(), db.len());
+                for (&x, &y) in da.iter().zip(db) {
+                    if x.is_nan() || y.is_nan() {
+                        assert!(x.is_nan() && y.is_nan(), "NaN mismatch: {x} vs {y}");
+                    } else {
+                        assert_eq!(x.to_bits(), y.to_bits(), "dosage bit mismatch: {x} vs {y}");
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => assert_eq!(a.dosages.is_some(), b.dosages.is_some()),
+        }
+    }
+}
+
+#[test]
+fn vcz_streaming_push_record_matches_write_vcz_store_exact() -> TestResult {
+    let (contigs, samples, variants) = build_rich_dataset();
+    let dir = TempDir::new()?;
+
+    for (tag, byte_shuffle, keep_bits) in [
+        ("shuffled_br5", true, Some(5_u8)),
+        ("unshuffled_lossless", false, None),
+    ] {
+        let opts = VczExportOptions {
+            chunk_variants: 2,
+            chunk_samples: 3,
+            zstd_level: 3,
+            byte_shuffle,
+            dosage_bitround_bits: keep_bits,
+        };
+        let batch_dir = dir.path().join(format!("batch_{tag}"));
+        let stream_dir = dir.path().join(format!("stream_{tag}"));
+
+        let batch_rep = write_vcz_store(&batch_dir, &contigs, &samples, &variants, &opts)?;
+        let mut sw = VczStreamingWriter::create(&stream_dir, &contigs, &samples, true, opts)?;
+        for rec in &variants {
+            sw.push_record(rec)?;
+        }
+        let stream_rep = sw.finish()?;
+        assert_eq!(stream_rep, batch_rep);
+
+        let ds_batch = read_vcz_store(&batch_dir)?;
+        let ds_stream = read_vcz_store(&stream_dir)?;
+        assert_datasets_bit_exact(&ds_stream, &ds_batch);
+    }
+    Ok(())
+}
+
+#[test]
+fn vcz_streaming_push_flat_variant_matches_write_vcz_store_exact() -> TestResult {
+    let (contigs, samples, variants) = build_rich_dataset();
+    let dir = TempDir::new()?;
+
+    // Exercise push_flat_variant across multi-chunk slabs (both with and without call_DS).
+    let flat_vars: Vec<VczVariantRecord> = variants
+        .iter()
+        .filter(|v| v.alleles.len() == 2)
+        .map(|v| VczVariantRecord {
+            contig_index: v.contig_index,
+            position_1based: v.position_1based,
+            alleles: v.alleles.clone(),
+            genotypes: v
+                .genotypes
+                .iter()
+                .map(|g| {
+                    if let [only] = g.as_slice() {
+                        vec![*only, -2_i8]
+                    } else {
+                        g.clone()
+                    }
+                })
+                .collect(),
+            phased: v.phased.clone(),
+            dosages: v.dosages.clone(),
+        })
+        .collect();
+    for has_dosages in [true, false] {
+        let opts = VczExportOptions {
+            chunk_variants: 2,
+            chunk_samples: 3,
+            zstd_level: 3,
+            byte_shuffle: true,
+            dosage_bitround_bits: has_dosages.then_some(5_u8),
+        };
+        let ref_vars: Vec<VczVariantRecord> = flat_vars
+            .iter()
+            .map(|v| VczVariantRecord {
+                dosages: if has_dosages { v.dosages.clone() } else { None },
+                ..v.clone()
+            })
+            .collect();
+        let batch_dir = dir.path().join(format!("flat_batch_{has_dosages}"));
+        let stream_dir = dir.path().join(format!("flat_stream_{has_dosages}"));
+        let batch_rep = write_vcz_store(&batch_dir, &contigs, &samples, &ref_vars, &opts)?;
+
+        let mut sw =
+            VczStreamingWriter::create(&stream_dir, &contigs, &samples, has_dosages, opts)?;
+        for rec in &ref_vars {
+            let gt_flat: Vec<i8> = rec
+                .genotypes
+                .iter()
+                .flat_map(|g| g.iter().copied())
+                .collect();
+            let ref_a = rec.alleles.first().map_or("", String::as_str);
+            let alt_a = rec.alleles.get(1).map_or("", String::as_str);
+            sw.push_flat_variant(
+                rec.contig_index,
+                rec.position_1based,
+                ref_a,
+                alt_a,
+                &gt_flat,
+                &rec.phased,
+                rec.dosages.as_deref(),
+            )?;
+        }
+        let stream_rep = sw.finish()?;
+        assert_eq!(stream_rep, batch_rep);
+        assert_datasets_bit_exact(&read_vcz_store(&stream_dir)?, &read_vcz_store(&batch_dir)?);
+    }
+
+    // Empty streaming store matches empty write_vcz_store.
+    let empty_batch = dir.path().join("empty_batch");
+    let empty_stream = dir.path().join("empty_stream");
+    let opts = VczExportOptions::default();
+    let rep_b = write_vcz_store(&empty_batch, &[], &[], &[], &opts)?;
+    let rep_s = VczStreamingWriter::create(&empty_stream, &[], &[], false, opts)?.finish()?;
+    assert_eq!(rep_s, rep_b);
+    assert_datasets_bit_exact(
+        &read_vcz_store(&empty_stream)?,
+        &read_vcz_store(&empty_batch)?,
+    );
     Ok(())
 }

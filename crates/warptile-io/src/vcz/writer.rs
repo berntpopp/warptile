@@ -12,14 +12,14 @@ use super::codec::{
 };
 use super::{VczExportOptions, VczVariantRecord};
 
-fn create_array_dir(root: &Path, name: &str) -> Result<PathBuf, CoreError> {
+pub(super) fn create_array_dir(root: &Path, name: &str) -> Result<PathBuf, CoreError> {
     let p = root.join(name);
     fs::create_dir_all(&p)
         .map_err(|e| CoreError::Storage(format!("create VCZ array {}: {e}", p.display())))?;
     Ok(p)
 }
 
-fn write_array_attrs(
+pub(super) fn write_array_attrs(
     array_dir: &Path,
     dims: &[&str],
     bitround_bits: Option<u8>,
@@ -33,7 +33,7 @@ fn write_array_attrs(
     )
 }
 
-fn copy_fixed_str(dst: &mut [u8], text: &str) {
+pub(super) fn copy_fixed_str(dst: &mut [u8], text: &str) {
     let bytes = text.as_bytes();
     let len = bytes.len().min(dst.len());
     if let (Some(out), Some(src)) = (dst.get_mut(..len), bytes.get(..len)) {

@@ -473,3 +473,159 @@ fn cli_inplace_shred_prunes_orphans_and_an_query_emit_range_telemetry() {
     assert!(samples_text.contains("BOB"));
     assert!(samples_text.contains("CAROL"));
 }
+
+#[test]
+fn cli_export_vcz_streaming_matches_query_carriers_exact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("vcz_parity_store");
+    let store_str = store.to_str().unwrap();
+
+    // Cohort with 4 samples across 2 autosome windows (chr1:100, chr1:200, chr1:70000 -> fast
+    // direct `.wtl` scanner) plus non-PAR chrX (chrX:3000000 -> query_carriers fallback with
+    // haploid XY vs diploid XX).
+    let female_vcf = tmp.path().join("xx.vcf");
+    fs::write(
+        &female_vcf,
+        "\
+##fileformat=VCFv4.5
+##contig=<ID=chr1,length=248956422>
+##contig=<ID=chrX,length=156040895>
+##FILTER=<ID=PASS,Description=\"All filters passed\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_XX1\tS_XX2
+chr1\t100\trs1\tA\tG\t95\tPASS\t.\tGT:GQ:DP\t0/1:80:35\t1/1:90:40
+chr1\t200\trs2\tC\tT\t95\tPASS\t.\tGT:GQ:DP\t0|1:85:35\t0/0:75:30
+chr1\t70000\trs3\tG\tA\t95\tPASS\t.\tGT:GQ:DP\t1|1:90:40\t0/1:80:35
+chrX\t3000000\trsX\tT\tC\t95\tPASS\t.\tGT:GQ:DP\t0/1:85:35\t1/1:90:40
+",
+    )
+    .unwrap();
+
+    let male_vcf = tmp.path().join("xy.vcf");
+    fs::write(
+        &male_vcf,
+        "\
+##fileformat=VCFv4.5
+##contig=<ID=chr1,length=248956422>
+##contig=<ID=chrX,length=156040895>
+##FILTER=<ID=PASS,Description=\"All filters passed\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_XY1\tS_XY2
+chr1\t100\trs1\tA\tG\t95\tPASS\t.\tGT:GQ:DP\t0/0:70:30\t0|1:85:35
+chr1\t200\trs2\tC\tT\t95\tPASS\t.\tGT:GQ:DP\t1/1:90:40\t0/0:75:30
+chr1\t70000\trs3\tG\tA\t95\tPASS\t.\tGT:GQ:DP\t0/0:75:30\t0/1:80:35
+chrX\t3000000\trsX\tT\tC\t95\tPASS\t.\tGT:GQ:DP\t1:90:40\t0:80:35
+",
+    )
+    .unwrap();
+
+    run_warptile(&["init", "--store", store_str, "--plaintext"]);
+    run_warptile(&[
+        "ingest",
+        "--store",
+        store_str,
+        "--plaintext",
+        "--input",
+        female_vcf.to_str().unwrap(),
+        "--bulk-load",
+        "--karyotype",
+        "xx",
+    ]);
+    run_warptile(&[
+        "ingest",
+        "--store",
+        store_str,
+        "--plaintext",
+        "--input",
+        male_vcf.to_str().unwrap(),
+        "--bulk-load",
+        "--subject-id",
+        "3",
+        "--karyotype",
+        "xy",
+    ]);
+
+    let vcz_dir = tmp.path().join("parity.vcz");
+    let report = run_warptile(&[
+        "export",
+        "--store",
+        store_str,
+        "--plaintext",
+        "--format",
+        "vcz",
+        "--output",
+        vcz_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(report["variants"], 4);
+    assert_eq!(report["samples"], 4);
+
+    let ds = read_vcz_store(&vcz_dir).expect("read parity VCZ");
+    assert_eq!(ds.sample_ids, vec!["S_XX1", "S_XX2", "S_XY1", "S_XY2"]);
+
+    // Independently query carriers via CLI `query --mode carriers` for every exported site and
+    // verify 100% parity on genotypes, phasing, and dosages.
+    let sample_to_idx: std::collections::BTreeMap<u64, usize> =
+        [(1, 0), (2, 1), (3, 2), (4, 3)].into_iter().collect();
+    for var in &ds.variants {
+        let contig_name = &ds.contig_ids[usize::try_from(var.contig_index).unwrap()];
+        let pos_0based = (var.position_1based - 1).to_string();
+        let q = run_warptile(&[
+            "query",
+            "--store",
+            store_str,
+            "--plaintext",
+            "--mode",
+            "carriers",
+            "--contig",
+            contig_name,
+            "--pos",
+            &pos_0based,
+        ]);
+        let mut exp_gt = vec![vec![0_i8, 0_i8]; 4];
+        let mut exp_ph = vec![false; 4];
+        let mut exp_ds = vec![0.0_f32; 4];
+        for c in q["results"][0]["carriers"].as_array().unwrap() {
+            let sid = c["subject"].as_u64().unwrap();
+            let idx = sample_to_idx[&sid];
+            let ploidy = u8::try_from(c["ploidy"].as_u64().unwrap()).unwrap();
+            let star = u8::try_from(c["star_dosage"].as_u64().unwrap()).unwrap();
+            let dosage = u8::try_from(c["dosage"].as_u64().unwrap()).unwrap();
+            let hom = c["hom"].as_bool().unwrap();
+            exp_ph[idx] = c["phased"].as_bool().unwrap();
+            let (pair, ds_val) = if ploidy == 0 || star >= ploidy {
+                (vec![-1_i8, -1_i8], f32::NAN)
+            } else if ploidy == 1 {
+                if dosage >= 1 {
+                    (vec![1_i8, -2_i8], 1.0_f32)
+                } else {
+                    (vec![0_i8, -2_i8], 0.0_f32)
+                }
+            } else if hom || dosage >= 2 {
+                (vec![1_i8, 1_i8], f32::from(dosage.max(2)))
+            } else if dosage == 1 {
+                (vec![0_i8, 1_i8], 1.0_f32)
+            } else {
+                (vec![0_i8, 0_i8], 0.0_f32)
+            };
+            exp_gt[idx] = pair;
+            exp_ds[idx] = ds_val;
+        }
+        assert_eq!(
+            var.genotypes, exp_gt,
+            "GT mismatch at {contig_name}:{pos_0based}"
+        );
+        assert_eq!(
+            var.phased, exp_ph,
+            "phased mismatch at {contig_name}:{pos_0based}"
+        );
+        assert_eq!(
+            var.dosages.as_deref(),
+            Some(exp_ds.as_slice()),
+            "DS mismatch at {contig_name}:{pos_0based}"
+        );
+    }
+}

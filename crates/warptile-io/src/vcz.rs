@@ -18,6 +18,8 @@
 
 mod codec;
 mod reader;
+mod stream_chunks;
+mod stream_writer;
 mod writer;
 
 use std::fs;
@@ -30,6 +32,7 @@ pub use self::codec::{
     VCZ_SCHEMA_VERSION,
 };
 pub use self::reader::read_vcz_store;
+pub use self::stream_writer::VczStreamingWriter;
 
 use self::codec::{RootZAttrs, ZGroupMeta, write_json_file};
 use self::writer::{
