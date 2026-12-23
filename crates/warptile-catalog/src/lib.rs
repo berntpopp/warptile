@@ -4,6 +4,7 @@
 //! `EnvelopeCryptor` GDPR crypto-shredding + GC, and unified [`WarptileEngine`] facade.
 #![forbid(unsafe_code)]
 
+pub mod analytics;
 pub mod blob_pack;
 mod blob_pack_manager;
 pub mod compactor;
@@ -36,6 +37,7 @@ pub mod tile_cache;
 pub mod tile_codec;
 mod tile_extract;
 
+pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack,
@@ -48,7 +50,9 @@ pub use deletion_vectors::{
     COMPACTION_TOMBSTONE_THRESHOLD, EncodedVector, INLINE_VECTOR_LIMIT, StripeMvccVector,
 };
 pub use engine::{DEFAULT_MAX_SHARD_ENTRIES, DEFAULT_MAX_WAL_BYTES, EngineConfig, WarptileEngine};
-pub use engine_bulk::BulkIngestReport;
+pub use engine_bulk::{
+    BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport, BulkWindowIngestSession,
+};
 pub use facts::{
     BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
     allele_graph_snarl_node, allele_linear_locus, derive_callset_facts, graph_snarl_window_pos,

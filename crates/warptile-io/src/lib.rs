@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arrow_export;
+pub mod bgen;
 pub mod contig;
 pub mod pgen;
 pub mod rgfa;
@@ -34,6 +35,9 @@ pub use arrow_export::{
     export_carrier_arrow_batches, export_locus_arrow_batches, format_capsule_record_gt,
     format_carrier_gt, project_capsule_to_record_batch, project_carriers_to_record_batch,
     project_locus_results_to_record_batch, record_batch_to_json, record_batch_to_json_string,
+};
+pub use bgen::{
+    BgenFile, BgenGenotypeProb, BgenHeader, BgenVariantRecord, read_bgen_v12, write_bgen_v12,
 };
 pub use contig::{ContigRegistry, canonical_human_contig_id, classify_contig_ploidy};
 pub use pgen::{
@@ -54,10 +58,12 @@ pub use vcf_export::{
     export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
 };
 pub use vcf_ingest::{
-    IngestedCallset, MAX_VCF_HEADER_BYTES, VcfIngestOptions, capsule_to_delete_deltas,
-    capsule_to_insert_deltas, capsule_to_replace_deltas, collapse_hom_ref_blocks,
-    ingest_bcf_reader, ingest_bcf_reader_collapsing, ingest_into_engine, ingest_owned_into_engine,
-    ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing, ingest_vcf_reader,
-    ingest_vcf_reader_collapsing, ingest_vcf_str, ingest_vcf_str_collapsing,
-    into_callset_submission, to_callset_submission,
+    IngestedCallset, MAX_VCF_HEADER_BYTES, StreamedCallsetMeta, StreamedCapsule,
+    StreamingBulkConfig, StreamingBulkOutput, VcfIngestOptions, WindowFactChunk,
+    capsule_to_delete_deltas, capsule_to_insert_deltas, capsule_to_replace_deltas,
+    collapse_hom_ref_blocks, ingest_bcf_reader, ingest_bcf_reader_collapsing, ingest_into_engine,
+    ingest_owned_into_engine, ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing,
+    ingest_vcf_reader, ingest_vcf_reader_collapsing, ingest_vcf_str, ingest_vcf_str_collapsing,
+    into_callset_submission, stream_vcf_bulk_collapsing, stream_vcf_reader_bulk_collapsing,
+    to_callset_submission,
 };

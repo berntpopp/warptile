@@ -209,7 +209,7 @@ impl StoreMeta {
         data: &WarpCapsuleData,
     ) {
         self.register_sample(data.subject.0, sample_name, karyotype);
-        let mut seen_new: HashSet<AlleleUid> = HashSet::new();
+        let mut seen_new = warptile_core::AlleleUidHashSet::default();
         let mut new_sites = Vec::new();
         for rec in &data.records {
             if !record_is_indexable(rec) {
@@ -241,11 +241,13 @@ impl StoreMeta {
         }
     }
 
-    /// Bulk-indexes a batch of ingested callsets, deduplicating raw 64-byte [`AlleleUid`]s in a
-    /// `HashSet` BEFORE extracting [`CohortVariantSite`] metadata so duplicate alleles across
-    /// thousands of samples incur zero heap allocations.
+    /// Bulk-indexes a batch of ingested callsets, deduplicating raw 64-byte [`AlleleUid`]s in an
+    /// [`warptile_core::AlleleUidHashSet`] BEFORE extracting [`CohortVariantSite`] metadata.
     pub fn index_capsules_bulk(&mut self, ingested: &[IngestedCallset], karyotype: SexKaryotype) {
-        let mut seen: HashSet<AlleleUid> = HashSet::with_capacity(self.sites.len().max(1024));
+        let mut seen = warptile_core::AlleleUidHashSet::with_capacity_and_hasher(
+            self.sites.len().max(1024),
+            warptile_core::AlleleUidBuildHasher,
+        );
         for site in &self.sites {
             seen.insert(site.allele_uid);
         }
@@ -266,6 +268,23 @@ impl StoreMeta {
             }
         }
         if added {
+            sort_and_dedup_sites(&mut self.sites);
+        }
+    }
+
+    /// Merges pre-deduplicated sample names and [`CohortVariantSite`]s emitted by streaming bulk
+    /// VCF ingest.
+    pub fn index_streamed_bulk(
+        &mut self,
+        samples: &[(u64, String)],
+        unique_sites: Vec<CohortVariantSite>,
+        karyotype: SexKaryotype,
+    ) {
+        for (sid, name) in samples {
+            self.register_sample(*sid, name, karyotype);
+        }
+        if !unique_sites.is_empty() {
+            self.sites.extend(unique_sites);
             sort_and_dedup_sites(&mut self.sites);
         }
     }

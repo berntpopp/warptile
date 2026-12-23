@@ -7,14 +7,17 @@ use std::time::Instant;
 
 use serde_json::json;
 use warptile_capsule::{CapsuleMode, WarpCapsuleData, WarpCapsuleWriter};
-use warptile_catalog::{BulkIngestReport, CallsetSubmission, WarptileEngine};
+use warptile_catalog::{
+    BulkIngestReport, BulkWindowIngestSession, CallsetSubmission, WarptileEngine,
+};
 use warptile_core::{
     CallsetId, CoordSystemDigest, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
     PartitionKind, SexKaryotype,
 };
 use warptile_io::{
-    IngestedCallset, RgfaGraph, VcfIngestOptions, ingest_gaf_reader, ingest_vcf_or_bcf_path,
-    ingest_vcf_or_bcf_path_collapsing, into_callset_submission,
+    IngestedCallset, RgfaGraph, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig,
+    VcfIngestOptions, ingest_gaf_reader, ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing,
+    into_callset_submission, stream_vcf_bulk_collapsing,
 };
 
 use crate::args::{IngestArgs, IngestFormatArg};
@@ -50,8 +53,11 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         min_dp: engine.staged_snapshot().policy.min_dp,
         strip_cohort_info: args.bulk_load,
     };
-    let t_parse = Instant::now();
-    let ingested = if args.collapse_hom_ref || args.bulk_load {
+    if args.bulk_load {
+        return ingest_vcf_bulk_streaming(engine, meta, cryptor, args, params, &options).await;
+    }
+
+    let ingested = if args.collapse_hom_ref {
         ingest_vcf_or_bcf_path_collapsing(
             &args.input,
             &options,
@@ -68,7 +74,6 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
             cryptor,
         )?
     };
-    let parse_ms = t_parse.elapsed().as_secs_f64() * 1_000.0;
     apply_modality_scope_and_qc(
         engine,
         &mut meta.contigs,
@@ -78,18 +83,6 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         &args.resolution_pass,
     )?;
     sync_contig_ploidy_kinds(engine, meta);
-
-    if args.bulk_load {
-        return ingest_vcf_bulk(
-            engine,
-            meta,
-            ingested,
-            params.karyotype,
-            cryptor.is_some(),
-            parse_ms,
-        )
-        .await;
-    }
 
     let per_callset = stream_ingested_callsets(engine, meta, ingested, params.karyotype).await?;
     let snapshot = engine.flush().await?;
@@ -102,31 +95,119 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     }))
 }
 
-async fn ingest_vcf_bulk(
+async fn ingest_vcf_bulk_streaming(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
-    ingested: Vec<IngestedCallset>,
-    karyotype: SexKaryotype,
-    encrypted: bool,
-    parse_ms: f64,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+    options: &VcfIngestOptions,
 ) -> Result<serde_json::Value, CoreError> {
+    apply_modality_scope_and_qc(
+        engine,
+        &mut meta.contigs,
+        params.modality,
+        args.assay_scope.as_deref(),
+        &args.site_qc_fail,
+        &args.resolution_pass,
+    )?;
+    sync_contig_ploidy_kinds(engine, meta);
+
+    let t_stream = Instant::now();
+    let mut stream_compact_ms = 0.0_f64;
+    let mut session: Option<BulkWindowIngestSession> = None;
+    let handle = tokio::runtime::Handle::current();
+
+    let output = stream_vcf_bulk_collapsing(
+        &args.input,
+        options,
+        &mut meta.headers,
+        &mut meta.contigs,
+        cryptor,
+        StreamingBulkConfig::default(),
+        |chunk| {
+            let t_chunk = Instant::now();
+            tokio::task::block_in_place(|| {
+                handle.block_on(async {
+                    let sess = if let Some(s) = session.as_mut() {
+                        s
+                    } else {
+                        let created = engine.begin_bulk_window_ingest(
+                            chunk
+                                .callsets_meta
+                                .iter()
+                                .flatten()
+                                .map(StreamedCallsetMeta::as_meta_tuple),
+                            params.karyotype,
+                        )?;
+                        session.insert(created)
+                    };
+                    sess.record_counts(chunk.record_count, chunk.ref_block_count);
+                    sess.compact_and_upload_window_chunk(engine, chunk.facts_by_stripe_window)
+                        .await?;
+                    Ok::<(), CoreError>(())
+                })
+            })?;
+            stream_compact_ms += t_chunk.elapsed().as_secs_f64() * 1_000.0;
+            Ok(())
+        },
+    )?;
+    let parse_ms = (t_stream.elapsed().as_secs_f64() * 1_000.0 - stream_compact_ms).max(0.0);
+
+    sync_contig_ploidy_kinds(engine, meta);
     let t_meta_idx = Instant::now();
-    meta.index_capsules_bulk(&ingested, karyotype);
-    let submissions: Vec<CallsetSubmission> =
-        ingested.into_iter().map(into_callset_submission).collect();
+    let sample_pairs: Vec<(u64, String)> = output
+        .callsets_meta
+        .iter()
+        .map(|m| (m.subject.0, m.sample_name.clone()))
+        .collect();
+    meta.index_streamed_bulk(&sample_pairs, output.unique_sites, params.karyotype);
     let meta_index_ms = t_meta_idx.elapsed().as_secs_f64() * 1_000.0;
 
-    let report: BulkIngestReport = engine
-        .ingest_bulk_and_compact(submissions, karyotype)
+    let active_session = if let Some(s) = session {
+        s
+    } else {
+        engine.begin_bulk_window_ingest(
+            output
+                .callsets_meta
+                .iter()
+                .map(StreamedCallsetMeta::as_meta_tuple),
+            params.karyotype,
+        )?
+    };
+    let report: BulkIngestReport = active_session
+        .finish_with_capsules(
+            engine,
+            output
+                .capsules
+                .into_iter()
+                .map(StreamedCapsule::into_payload_tuple),
+        )
         .await?;
 
     let t_meta_save = Instant::now();
     meta.save()?;
     let meta_save_ms = t_meta_save.elapsed().as_secs_f64() * 1_000.0;
 
-    Ok(json!({
+    Ok(format_bulk_streaming_response(
+        &report,
+        output.chunks_emitted,
+        cryptor.is_some(),
+        (parse_ms, stream_compact_ms, meta_index_ms, meta_save_ms),
+    ))
+}
+
+fn format_bulk_streaming_response(
+    report: &BulkIngestReport,
+    streaming_chunks: usize,
+    encrypted: bool,
+    timings_ms: (f64, f64, f64, f64),
+) -> serde_json::Value {
+    let (parse_ms, stream_compact_ms, meta_index_ms, meta_save_ms) = timings_ms;
+    json!({
         "status": "ingested",
         "bulk_load": true,
+        "streaming_chunks": streaming_chunks,
         "encrypted": encrypted,
         "committed_seq": report.committed_seq,
         "callset_count": report.callset_count,
@@ -135,14 +216,15 @@ async fn ingest_vcf_bulk(
         "total_added_events": report.total_added_events,
         "compacted_stripes": report.compacted_stripes,
         "parse_and_compress_ms": parse_ms,
+        "stream_compact_ms": stream_compact_ms,
         "meta_index_ms": meta_index_ms,
         "seal_and_pack_ms": report.seal_and_pack_ms,
         "fact_and_compact_ms": report.fact_and_compact_ms,
         "upload_and_commit_ms": report.upload_and_commit_ms,
         "meta_save_ms": meta_save_ms,
         "catalog_ingest_ms": meta_index_ms + report.seal_and_pack_ms,
-        "compact_and_flush_ms": report.fact_and_compact_ms + report.upload_and_commit_ms + meta_save_ms,
-    }))
+        "compact_and_flush_ms": stream_compact_ms + report.upload_and_commit_ms + meta_save_ms,
+    })
 }
 
 async fn stream_ingested_callsets(

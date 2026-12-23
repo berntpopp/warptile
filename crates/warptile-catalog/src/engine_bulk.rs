@@ -10,9 +10,14 @@
 //! 3. Direct parallel `.wtl` Super-Tile compaction and concurrent `.wtl` / `.wtl.col` object-store
 //!    upload (`JoinSet`, bounded concurrency = 16), committed in a single atomic MVCC CAS snapshot.
 
+#[path = "engine_bulk_stream.rs"]
+mod stream;
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
+
+pub use self::stream::{BulkCallsetMeta, BulkCapsulePayload, BulkWindowIngestSession};
 
 use bytes::Bytes;
 use object_store::path::Path;
@@ -25,20 +30,16 @@ use warptile_core::{
 };
 
 use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
-use crate::compactor::{
-    StripeCompactionResult, aux_needed_for_an, compact_stripe_from_window_facts,
-};
+use crate::compactor::{StripeCompactionResult, compact_stripe_from_window_facts};
 use crate::deletion_vectors::StripeMvccVector;
-use crate::engine::{DATA_PREFIX, WarptileEngine};
+use crate::engine::WarptileEngine;
 use crate::engine_commit::StagedStripeCompaction;
 use crate::facts::{Fact, apply_fact_delta, derive_callset_facts};
-use crate::frame::{fresh_object_uid, len_u64, put_create_bytes, store_err};
+use crate::frame::{len_u64, put_create_bytes, store_err};
 use crate::manifest::{CallsetDescriptor, HeaderTemplateEntry, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::{CallsetStatus, CallsetSubmission, PlaneEntry};
-use crate::tile_codec::{
-    TileAuxData, classify_live_planes, extract_facts_from_tile_view, fresh_wtl_object_key,
-};
+use crate::tile_codec::{TileAuxData, classify_live_planes, extract_facts_from_tile_view};
 
 /// Maximum concurrent `.wtl` / `.wtl.col` uploads during bulk compaction.
 const MAX_CONCURRENT_TILE_UPLOADS: usize = 16;
@@ -165,6 +166,39 @@ impl WarptileEngine {
             fact_and_compact_ms,
             upload_and_commit_ms,
         })
+    }
+
+    /// Starts a stateful window-chunked streaming bulk-ingest session.
+    ///
+    /// # Errors
+    /// Propagates subject validation, slot conflict, or generation overflow errors.
+    pub fn begin_bulk_window_ingest<M: Into<BulkCallsetMeta>>(
+        &self,
+        callsets_meta: impl IntoIterator<Item = M>,
+        karyotype: SexKaryotype,
+    ) -> Result<BulkWindowIngestSession, CoreError> {
+        stream::begin_session(self, callsets_meta, karyotype)
+    }
+
+    /// Streams window chunks and `.warp` capsules through `BulkWindowIngestSession`.
+    ///
+    /// # Errors
+    /// Propagates session validation, compaction, upload, or CAS commit errors.
+    pub async fn ingest_bulk_window_stream<
+        M: Into<BulkCallsetMeta>,
+        P: Into<BulkCapsulePayload>,
+    >(
+        &mut self,
+        callsets_meta: impl IntoIterator<Item = M>,
+        karyotype: SexKaryotype,
+        window_chunks: impl IntoIterator<Item = BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>>,
+        capsules: impl IntoIterator<Item = P>,
+    ) -> Result<BulkIngestReport, CoreError> {
+        let mut session = self.begin_bulk_window_ingest(callsets_meta, karyotype)?;
+        for chunk in window_chunks {
+            let _ = session.compact_and_upload_window_chunk(self, chunk).await?;
+        }
+        session.finish_with_capsules(self, capsules).await
     }
 
     fn validate_bulk_submissions(
@@ -499,33 +533,12 @@ fn prepare_tile_upload_tasks(
             removed_windows: res.removed_windows,
         });
         for (window, encoded) in res.tiles {
-            let object_key = fresh_wtl_object_key(DATA_PREFIX, window, stripe, generation)?;
-            let byte_len = len_u64(encoded.wtl_bytes.len(), ".wtl Super-Tile length")?;
-            let aux_needed = aux_needed_for_an(&encoded);
-            let aux_column_key = if encoded.aux_col_bytes.is_some() {
-                let uid = fresh_object_uid()?;
-                Some(format!(
-                    "{DATA_PREFIX}/tiles/c{:05}_w{:010}_g{:010}/s{:010}_gen{generation:010}_{uid}.wtl.col",
-                    window.contig.0,
-                    window.window_idx,
-                    stripe.stripe_group(),
-                    stripe.0,
-                ))
-            } else {
-                None
-            };
+            let state_ref =
+                stream::build_tile_state_ref(window, stripe, generation, folded_lsn, &encoded)?;
             tasks.push(TileUploadTask {
                 stripe_idx,
                 window,
-                state_ref: StripeStateRef {
-                    stripe,
-                    object_key,
-                    aux_column_key,
-                    generation,
-                    folded_lsn,
-                    byte_len,
-                    aux_needed_for_an: aux_needed,
-                },
+                state_ref,
                 wtl_bytes: Bytes::from(encoded.wtl_bytes),
                 aux_col_bytes: encoded.aux_col_bytes,
                 aux_data: encoded.aux_data,
@@ -544,37 +557,37 @@ async fn upload_tiles_concurrent(
 
     for task in tasks {
         while join_set.len() >= MAX_CONCURRENT_TILE_UPLOADS {
-            collect_one_tile_upload(&mut join_set, &mut results).await?;
+            collect_one_upload(&mut join_set, &mut results).await?;
         }
         let store_ref = Arc::clone(store);
-        join_set.spawn(async move { execute_tile_upload(&store_ref, task).await });
+        join_set.spawn(async move {
+            put_create_shared_bytes(
+                &store_ref,
+                &task.state_ref.object_key,
+                task.wtl_bytes.clone(),
+            )
+            .await?;
+            if let (Some(k), Some(b)) = (&task.state_ref.aux_column_key, task.aux_col_bytes) {
+                put_create_bytes(&store_ref, k, b).await?;
+            }
+            Ok(TileUploadResult {
+                stripe_idx: task.stripe_idx,
+                window: task.window,
+                state_ref: task.state_ref,
+                wtl_bytes: task.wtl_bytes,
+                aux_data: task.aux_data,
+            })
+        });
     }
     while !join_set.is_empty() {
-        collect_one_tile_upload(&mut join_set, &mut results).await?;
+        collect_one_upload(&mut join_set, &mut results).await?;
     }
     Ok(results)
 }
 
-async fn execute_tile_upload(
-    store: &Arc<dyn ObjectStore>,
-    task: TileUploadTask,
-) -> Result<TileUploadResult, CoreError> {
-    put_create_shared_bytes(store, &task.state_ref.object_key, task.wtl_bytes.clone()).await?;
-    if let (Some(aux_key), Some(aux_bytes)) = (&task.state_ref.aux_column_key, task.aux_col_bytes) {
-        put_create_bytes(store, aux_key, aux_bytes).await?;
-    }
-    Ok(TileUploadResult {
-        stripe_idx: task.stripe_idx,
-        window: task.window,
-        state_ref: task.state_ref,
-        wtl_bytes: task.wtl_bytes,
-        aux_data: task.aux_data,
-    })
-}
-
-async fn collect_one_tile_upload(
-    join_set: &mut JoinSet<Result<TileUploadResult, CoreError>>,
-    results: &mut Vec<TileUploadResult>,
+async fn collect_one_upload<T: 'static>(
+    join_set: &mut JoinSet<Result<T, CoreError>>,
+    results: &mut Vec<T>,
 ) -> Result<(), CoreError> {
     let Some(joined) = join_set.join_next().await else {
         return Ok(());

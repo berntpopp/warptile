@@ -142,9 +142,8 @@ impl WireWriter {
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] if `bytes.len()` exceeds `u32::MAX`.
     pub fn write_bytes_u32(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
-        let len = u32::try_from(bytes.len()).map_err(|_| CoreError::IntegerOverflow {
-            context: "wire byte slice length (u32)",
-        })?;
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| err_integer_overflow("wire byte slice length (u32)"))?;
         self.write_u32(len);
         self.buf.extend_from_slice(bytes);
         Ok(())
@@ -201,17 +200,14 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if fewer than `count` bytes remain.
+    #[inline]
     pub fn read_slice(&mut self, count: usize) -> Result<&'a [u8], CoreError> {
-        let end = self
-            .pos
-            .checked_add(count)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "wire cursor advance",
-            })?;
-        let slice = self.data.get(self.pos..end).ok_or(CoreError::WireEof {
-            needed: count,
-            remaining: self.remaining(),
-        })?;
+        let Some(end) = self.pos.checked_add(count) else {
+            return Err(err_integer_overflow("wire cursor advance"));
+        };
+        let Some(slice) = self.data.get(self.pos..end) else {
+            return Err(err_wire_eof(count, self.remaining()));
+        };
         self.pos = end;
         Ok(slice)
     }
@@ -220,22 +216,21 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if fewer than `N` bytes remain.
+    #[inline]
     pub fn read_array<const N: usize>(&mut self) -> Result<[u8; N], CoreError> {
         let slice = self.read_slice(N)?;
-        <[u8; N]>::try_from(slice).map_err(|_| CoreError::WireEof {
-            needed: N,
-            remaining: slice.len(),
-        })
+        <[u8; N]>::try_from(slice).map_err(|_| err_wire_eof(N, slice.len()))
     }
 
     /// Verifies an 8-byte magic header against `expected`.
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] or [`CoreError::InvalidMagic`] on mismatch.
+    #[inline]
     pub fn expect_magic(&mut self, expected: [u8; 8]) -> Result<(), CoreError> {
         let actual = self.read_array::<8>()?;
         if actual != expected {
-            return Err(CoreError::InvalidMagic { expected, actual });
+            return Err(err_invalid_magic(expected, actual));
         }
         Ok(())
     }
@@ -244,8 +239,12 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] at end of buffer.
+    #[inline]
     pub fn read_u8(&mut self) -> Result<u8, CoreError> {
-        let [b] = self.read_array::<1>()?;
+        let Some(&b) = self.data.get(self.pos) else {
+            return Err(err_wire_eof(1, self.remaining()));
+        };
+        self.pos += 1;
         Ok(b)
     }
 
@@ -253,6 +252,7 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if fewer than 2 bytes remain.
+    #[inline]
     pub fn read_u16(&mut self) -> Result<u16, CoreError> {
         Ok(u16::from_le_bytes(self.read_array::<2>()?))
     }
@@ -261,6 +261,7 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if fewer than 4 bytes remain.
+    #[inline]
     pub fn read_u32(&mut self) -> Result<u32, CoreError> {
         Ok(u32::from_le_bytes(self.read_array::<4>()?))
     }
@@ -269,6 +270,7 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if fewer than 8 bytes remain.
+    #[inline]
     pub fn read_u64(&mut self) -> Result<u64, CoreError> {
         Ok(u64::from_le_bytes(self.read_array::<8>()?))
     }
@@ -277,6 +279,7 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if fewer than 4 bytes remain.
+    #[inline]
     pub fn read_i32(&mut self) -> Result<i32, CoreError> {
         Ok(i32::from_le_bytes(self.read_array::<4>()?))
     }
@@ -285,6 +288,7 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if fewer than 8 bytes remain.
+    #[inline]
     pub fn read_i64(&mut self) -> Result<i64, CoreError> {
         Ok(i64::from_le_bytes(self.read_array::<8>()?))
     }
@@ -293,6 +297,7 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if fewer than 4 bytes remain.
+    #[inline]
     pub fn read_f32(&mut self) -> Result<f32, CoreError> {
         Ok(f32::from_le_bytes(self.read_array::<4>()?))
     }
@@ -301,6 +306,7 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if fewer than 8 bytes remain.
+    #[inline]
     pub fn read_f64(&mut self) -> Result<f64, CoreError> {
         Ok(f64::from_le_bytes(self.read_array::<8>()?))
     }
@@ -325,15 +331,18 @@ impl<'a> WireCursor<'a> {
             let byte = self.read_u8()?;
             let payload = u64::from(byte & 0x7f);
             if shift == 63 && payload > 1 {
-                return Err(CoreError::InvalidVarint);
+                return Err(err_invalid_varint());
             }
             result |= payload << shift;
             if (byte & 0x80) == 0 {
                 return Ok(result);
             }
-            shift = shift.checked_add(7).ok_or(CoreError::InvalidVarint)?;
+            let Some(next_shift) = shift.checked_add(7) else {
+                return Err(err_invalid_varint());
+            };
+            shift = next_shift;
             if shift >= 64 {
-                return Err(CoreError::InvalidVarint);
+                return Err(err_invalid_varint());
             }
         }
     }
@@ -342,11 +351,11 @@ impl<'a> WireCursor<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] or [`CoreError::IntegerOverflow`].
+    #[inline]
     pub fn read_bytes_u32(&mut self) -> Result<&'a [u8], CoreError> {
         let len_u32 = self.read_u32()?;
-        let len = usize::try_from(len_u32).map_err(|_| CoreError::IntegerOverflow {
-            context: "wire byte slice length (usize)",
-        })?;
+        let len = usize::try_from(len_u32)
+            .map_err(|_| err_integer_overflow("wire byte slice length (usize)"))?;
         self.read_slice(len)
     }
 
@@ -358,7 +367,7 @@ impl<'a> WireCursor<'a> {
         let raw = self.read_bytes_u32()?;
         std::str::from_utf8(raw)
             .map(ToOwned::to_owned)
-            .map_err(|e| CoreError::Codec(format!("invalid UTF-8 string: {e}")))
+            .map_err(err_invalid_utf8)
     }
 }
 
@@ -366,10 +375,47 @@ impl<'a> WireCursor<'a> {
 ///
 /// # Errors
 /// Returns [`CoreError::ChecksumMismatch`] when the computed CRC32 differs from `expected`.
+#[inline]
 pub fn verify_crc32(payload: &[u8], expected: u32) -> Result<(), CoreError> {
     let actual = crc32fast::hash(payload);
     if actual != expected {
-        return Err(CoreError::ChecksumMismatch { expected, actual });
+        return Err(err_checksum_mismatch(expected, actual));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn err_wire_eof(needed: usize, remaining: usize) -> CoreError {
+    CoreError::WireEof { needed, remaining }
+}
+
+#[cold]
+#[inline(never)]
+fn err_integer_overflow(context: &'static str) -> CoreError {
+    CoreError::IntegerOverflow { context }
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_magic(expected: [u8; 8], actual: [u8; 8]) -> CoreError {
+    CoreError::InvalidMagic { expected, actual }
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_varint() -> CoreError {
+    CoreError::InvalidVarint
+}
+
+#[cold]
+#[inline(never)]
+fn err_checksum_mismatch(expected: u32, actual: u32) -> CoreError {
+    CoreError::ChecksumMismatch { expected, actual }
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_utf8(err: std::str::Utf8Error) -> CoreError {
+    CoreError::Codec(format!("invalid UTF-8 string: {err}"))
 }

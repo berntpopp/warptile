@@ -6,6 +6,7 @@
 //! Decompression uses a streaming `zstd::stream::read::Decoder` bounded by [`MAX_SECTION_BYTES`]
 //! without preallocating untrusted `raw_len` capacities up front.
 
+use std::cell::RefCell;
 use std::io::Read as _;
 
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
@@ -18,6 +19,31 @@ use zeroize::Zeroizing;
 use crate::format::{CapsuleMode, MAX_SECTION_BYTES, MetadataSection, ZSTD_LEVEL, wire_u32};
 use crate::header_store::CallsetProvenanceDiff;
 use crate::record_codec::{decode_partition, partition_byte};
+
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// Compresses `plain` using a thread-local reusable Zstd `CCtx` initialized once at [`ZSTD_LEVEL`].
+pub(crate) fn compress_zstd_tl(plain: &[u8]) -> Result<Vec<u8>, CoreError> {
+    ZSTD_COMPRESSOR.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if guard.is_none() {
+                let created = zstd::bulk::Compressor::new(ZSTD_LEVEL)
+                    .map_err(|e| CoreError::Codec(format!("zstd compressor init failed: {e}")))?;
+                *guard = Some(created);
+            }
+            if let Some(compressor) = guard.as_mut() {
+                return compressor
+                    .compress(plain)
+                    .map_err(|e| CoreError::Codec(format!("zstd compression failed: {e}")));
+            }
+        }
+        zstd::bulk::compress(plain, ZSTD_LEVEL)
+            .map_err(|e| CoreError::Codec(format!("zstd compression failed: {e}")))
+    })
+}
 
 /// Section identifier of the capsule metadata section.
 pub(crate) const METADATA_SECTION_ID: u32 = u32::MAX;
@@ -120,8 +146,7 @@ pub(crate) fn seal_section(
     }
     let raw_len = wire_u32(w.len(), "section raw length")?;
     let plain = Zeroizing::new(w.into_bytes());
-    let compressed = zstd::bulk::compress(&plain, ZSTD_LEVEL)
-        .map_err(|e| CoreError::Codec(format!("zstd compression failed: {e}")))?;
+    let compressed = compress_zstd_tl(&plain)?;
     let aad = section_aad(ctx.callset, section_id);
     let stored = match ctx.cryptor {
         Some(cryptor) => cryptor.encrypt_with_aad(ctx.subject, &compressed, &aad)?,
@@ -179,8 +204,7 @@ pub(crate) fn seal_directory(ctx: SectionCtx<'_>, raw_dir: &[u8]) -> Result<Vec<
     w.write_raw(raw_dir);
     let raw_len = wire_u32(w.len(), "directory raw length")?;
     let plain = Zeroizing::new(w.into_bytes());
-    let compressed = zstd::bulk::compress(&plain, ZSTD_LEVEL)
-        .map_err(|e| CoreError::Codec(format!("directory zstd compression failed: {e}")))?;
+    let compressed = compress_zstd_tl(&plain)?;
     let mut framed = Zeroizing::new(Vec::with_capacity(compressed.len().saturating_add(4)));
     framed.extend_from_slice(&raw_len.to_le_bytes());
     framed.extend_from_slice(&compressed);

@@ -3,10 +3,16 @@
 
 mod bulk;
 mod bulk_parse;
+mod bulk_stream;
 mod io_helpers;
 mod record;
 mod site;
 mod sv;
+
+pub use self::bulk_stream::{
+    StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput,
+    WindowFactChunk, stream_vcf_bulk_collapsing, stream_vcf_reader_bulk_collapsing,
+};
 
 use std::collections::BTreeMap;
 use std::fs::File;

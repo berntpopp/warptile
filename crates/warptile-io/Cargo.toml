@@ -23,6 +23,7 @@ warptile-catalog.workspace = true
 warptile-codec.workspace = true
 warptile-core.workspace = true
 warptile-stripe.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

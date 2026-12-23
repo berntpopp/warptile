@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigId, ContigPloidyKind, CoreError, LocalSubjectId,
-    ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId, VariantClass, WindowId,
+    AlleleUid, AlleleUidBuildHasher, AlleleUidHashMap, CallabilityBand, ContigId, ContigPloidyKind,
+    CoreError, LocalSubjectId, ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId,
+    VariantClass, WindowId,
 };
 use warptile_stripe::{
     CallabilityForwardCursor, KaryotypeMasks, ModalitySection, PloidyMasks, StripeBitset,
@@ -19,78 +19,16 @@ use warptile_stripe::{
 use crate::engine::WarptileEngine;
 use crate::facts::{Fact, allele_linear_locus, covers, fold_counts, live_facts};
 use crate::manifest::StripeStateRef;
-use crate::query::{Locus, LocusResolution, QueryContext, ResolvedSubject};
+use crate::query::{Locus, LocusResolution, QueryContext};
 use crate::query_cascade::{
     CascadeScratch, RegionStripeScratch, accumulate_site_counts, resolve_effective_ploidy,
 };
 use crate::tile_codec::{TileAuxData, extract_facts_from_tile_view};
 
-/// Per-allele summary row produced by [`WarptileEngine::query_region_summary`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegionSiteSummary {
-    /// Zero-based genomic anchor position of the allele.
-    pub pos_0based: u32,
-    /// Canonical allele identifier.
-    pub allele_uid: AlleleUid,
-    /// Germline allele count.
-    pub ac: u64,
-    /// Germline allele count restricted to `FILTER == PASS` calls.
-    pub ac_pass: u64,
-    /// Non-star allele number (`an_total_with_star - star_ac`).
-    pub an_non_star: u64,
-    /// Spanning-deletion (`*`) allele count.
-    pub star_ac: u64,
-    /// Total callable allele number including spanning deletions (`*`).
-    pub an_total_with_star: u64,
-    /// Distinct callable subjects with effective ploidy `> 0`.
-    pub callable_subjects: u64,
-    /// Subjects with clamped allele dosage `> 0`.
-    pub carrier_subjects: u64,
-    /// Subjects with homozygous alternate calls (`dosage >= 2`).
-    pub hom_alt_subjects: u64,
-}
+#[path = "query_region_stats.rs"]
+mod query_region_stats;
 
-impl RegionSiteSummary {
-    const fn empty(pos_0based: u32, allele_uid: AlleleUid) -> Self {
-        Self {
-            pos_0based,
-            allele_uid,
-            ac: 0,
-            ac_pass: 0,
-            an_non_star: 0,
-            star_ac: 0,
-            an_total_with_star: 0,
-            callable_subjects: 0,
-            carrier_subjects: 0,
-            hom_alt_subjects: 0,
-        }
-    }
-
-    fn add_an(&mut self, callable: u64, an_total: u64, star: u64) {
-        self.callable_subjects = self.callable_subjects.saturating_add(callable);
-        self.an_total_with_star = self.an_total_with_star.saturating_add(an_total);
-        self.star_ac = self.star_ac.saturating_add(star);
-        self.an_non_star = self
-            .an_non_star
-            .saturating_add(an_total.saturating_sub(star));
-    }
-
-    fn add_resolved(&mut self, r: &ResolvedSubject) {
-        self.add_an(1, u64::from(r.ploidy), u64::from(r.star));
-        if let Some((call, dosage)) = r.call {
-            self.ac = self.ac.saturating_add(u64::from(dosage));
-            if call.pass {
-                self.ac_pass = self.ac_pass.saturating_add(u64::from(dosage));
-            }
-            if dosage > 0 {
-                self.carrier_subjects = self.carrier_subjects.saturating_add(1);
-                if call.hom && dosage >= 2 {
-                    self.hom_alt_subjects = self.hom_alt_subjects.saturating_add(1);
-                }
-            }
-        }
-    }
-}
+pub use query_region_stats::RegionSiteSummary;
 
 #[derive(Clone, Copy)]
 struct WindowScan<'a> {
@@ -115,7 +53,7 @@ struct LoadedColdStripe {
     view: SuperTileView<Bytes>,
     aux: Option<Arc<TileAuxData>>,
     pos_indices: HashMap<u32, Vec<u32>>,
-    uid_to_idx: HashMap<AlleleUid, u32>,
+    uid_to_idx: AlleleUidHashMap<u32>,
 }
 
 struct DecodedModSection {
@@ -304,7 +242,8 @@ fn summarize_window(
             };
             let alleles = view.alleles_in_range(q_start, q_end)?;
             let mut pos_indices: HashMap<u32, Vec<u32>> = HashMap::new();
-            let mut uid_to_idx: HashMap<AlleleUid, u32> = HashMap::with_capacity(alleles.len());
+            let mut uid_to_idx: AlleleUidHashMap<u32> =
+                AlleleUidHashMap::with_capacity_and_hasher(alleles.len(), AlleleUidBuildHasher);
             for (idx, ta) in alleles {
                 pos_indices.entry(ta.pos_0based).or_default().push(idx);
                 uid_to_idx.insert(ta.uid, idx);
@@ -363,6 +302,9 @@ fn summarize_window(
             &mut wal_scratch,
             &mut totals,
         )?;
+    }
+    for row in totals.values_mut() {
+        row.finalize_popgen();
     }
     Ok(totals.into_values().collect())
 }

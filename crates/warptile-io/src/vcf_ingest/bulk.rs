@@ -9,9 +9,12 @@
 use std::io::BufRead;
 
 use rayon::prelude::*;
-use warptile_capsule::WarpCapsuleData;
+use warptile_capsule::{CapsuleMode, WarpCapsuleData, WarpCapsuleWriter};
+use warptile_catalog::{CallsetSubmission, Fact, derive_callset_facts};
 use warptile_core::{
-    CallabilityBand, ContigId, CoreError, PartitionKind, ReferenceBlockInterval, WINDOW_SIZE_BP,
+    AlleleFlags, AllelePayload, CallabilityBand, CapsuleVariantRecord, ContigId, CoreError,
+    ExtTagValue, LocusAnchor, PartitionKind, ReferenceBlockInterval, SubjectStripeId, SvClaim,
+    VariantClass, WINDOW_SIZE_BP, WindowId,
 };
 
 use super::VcfIngestOptions;
@@ -22,19 +25,20 @@ use super::record::apply_site_to_sample;
 use super::site::{IngestStreamState, SiteContext, partition_gvcf_alts, precompute_site_alts};
 use super::sv::{compute_vaf_bps, is_gvcf_symbolic_alt};
 use crate::contig::ContigRegistry;
-use crate::vcf_tags::ParsedSampleFields;
+use crate::vcf_export::CohortVariantSite;
+use crate::vcf_tags::{ParsedSampleFields, TAG_ORIG_REF, TAG_SYM_ALT};
 
 /// Number of VCF lines batched per `rayon` parallel dispatch.
-const LINE_BATCH_SIZE: usize = 64;
+pub(super) const LINE_BATCH_SIZE: usize = 64;
 /// Number of samples processed per `rayon` chunk.
 const SAMPLE_CHUNK_SIZE: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
-struct SampleCallabilityRun {
+pub(super) struct SampleCallabilityRun {
     contig: ContigId,
     window_idx: u32,
     last_site_ordinal: u32,
-    band: Option<CallabilityBand>,
+    pub(super) band: Option<CallabilityBand>,
 }
 
 impl Default for SampleCallabilityRun {
@@ -48,11 +52,33 @@ impl Default for SampleCallabilityRun {
     }
 }
 
-struct ParsedBulkLine<'a> {
-    site: SiteContext,
+pub(super) struct ParsedBulkLine<'a> {
+    pub(super) site: SiteContext,
     format: FormatLayout,
     samples: Vec<&'a str>,
     fast_eligible: bool,
+}
+
+/// Reads up to [`LINE_BATCH_SIZE`] non-empty, non-header VCF data lines into `raw_batch`.
+pub(super) fn read_vcf_line_batch<R: BufRead>(
+    reader: &mut R,
+    raw_batch: &mut Vec<String>,
+) -> Result<bool, CoreError> {
+    raw_batch.clear();
+    for _ in 0..LINE_BATCH_SIZE {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| CoreError::Storage(format!("VCF line read: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            raw_batch.push(trimmed.to_owned());
+        }
+    }
+    Ok(!raw_batch.is_empty())
 }
 
 /// Streams all data lines after the VCF header from `reader` in parallel batches into `capsules`.
@@ -65,25 +91,7 @@ pub(super) fn ingest_vcf_lines_bulk<R: BufRead>(
 ) -> Result<(), CoreError> {
     let mut run_states = vec![SampleCallabilityRun::default(); capsules.len()];
     let mut raw_batch: Vec<String> = Vec::with_capacity(LINE_BATCH_SIZE);
-    loop {
-        raw_batch.clear();
-        for _ in 0..LINE_BATCH_SIZE {
-            let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| CoreError::Storage(format!("VCF line read: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            raw_batch.push(trimmed.to_owned());
-        }
-        if raw_batch.is_empty() {
-            break;
-        }
+    while read_vcf_line_batch(&mut reader, &mut raw_batch)? {
         let mut parsed_lines = Vec::with_capacity(raw_batch.len());
         for raw in &raw_batch {
             parsed_lines.push(parse_bulk_line(
@@ -99,7 +107,7 @@ pub(super) fn ingest_vcf_lines_bulk<R: BufRead>(
     Ok(())
 }
 
-fn process_batch(
+pub(super) fn process_batch(
     lines: &[ParsedBulkLine<'_>],
     options: &VcfIngestOptions,
     capsules: &mut [(String, WarpCapsuleData)],
@@ -362,7 +370,7 @@ fn ad_has_alt_witness(ad_csv: &str, dp: u32) -> bool {
     false
 }
 
-fn parse_bulk_line<'a>(
+pub(super) fn parse_bulk_line<'a>(
     line: &'a str,
     options: &VcfIngestOptions,
     state: &mut IngestStreamState,
@@ -492,4 +500,136 @@ fn build_bulk_site(
     parse_raw_info(info_str, options.strip_cohort_info, &mut site);
     site.precomputed_alts = precompute_site_alts(&site, options)?;
     Ok(site)
+}
+
+/// Extracts an indexable [`CohortVariantSite`] from a capsule variant record, returning `None`
+/// for spanning-deletion `*`, pure `0/0` non-fractional records, or graph-snarl anchors.
+pub(super) fn extract_cohort_site(rec: &CapsuleVariantRecord) -> Option<CohortVariantSite> {
+    if rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
+        || (rec.gt.is_hom_ref() && rec.somatic_vaf.is_none() && rec.heteroplasmy.is_none())
+    {
+        return None;
+    }
+    let (contig, pos_0based) = match rec.anchor {
+        LocusAnchor::Linear {
+            contig, pos_0based, ..
+        } => (contig, pos_0based),
+        LocusAnchor::RegionRepeat {
+            contig,
+            start_0based,
+            ..
+        } => (contig, start_0based),
+        LocusAnchor::GraphSnarl { .. } => return None,
+    };
+    let tag = |key: &str| {
+        rec.ext_tags.iter().find_map(|(k, v)| match v {
+            ExtTagValue::Str(s) if k == key => Some(s.as_str()),
+            _ => None,
+        })
+    };
+    let orig_ref = || tag(TAG_ORIG_REF).map_or_else(|| b"N".to_vec(), |s| s.as_bytes().to_vec());
+    let (ref_bases, alt_bases, variant_class) = match &rec.payload {
+        AllelePayload::LinearAlt {
+            ref_bases,
+            alt_bases,
+        } => {
+            let vc = if rec.flags.contains(AlleleFlags::IS_SV) {
+                VariantClass::StructuralVariant
+            } else if rec.flags.contains(AlleleFlags::IS_SNV) {
+                VariantClass::Snv
+            } else {
+                VariantClass::SmallIndel
+            };
+            (ref_bases.clone(), alt_bases.clone(), vc)
+        }
+        AllelePayload::StructuralClaim {
+            claim, length_bp, ..
+        } => {
+            let sym = tag(TAG_SYM_ALT).unwrap_or(if *length_bp < 0 {
+                "<DEL>"
+            } else if *claim == SvClaim::Abundance {
+                "<CNV>"
+            } else {
+                "<DUP>"
+            });
+            (
+                orig_ref(),
+                sym.as_bytes().to_vec(),
+                VariantClass::StructuralVariant,
+            )
+        }
+        AllelePayload::NovelAssemblySeq { .. } => (
+            orig_ref(),
+            b"<INS>".to_vec(),
+            VariantClass::StructuralVariant,
+        ),
+        AllelePayload::RepeatDiplotype {
+            star_allele_tag, ..
+        } => (
+            orig_ref(),
+            star_allele_tag
+                .as_deref()
+                .unwrap_or("<CNV>")
+                .as_bytes()
+                .to_vec(),
+            VariantClass::TandemRepeatVntr,
+        ),
+        AllelePayload::GraphWalk { .. } => return None,
+    };
+    Some(CohortVariantSite {
+        contig,
+        pos_0based,
+        ref_bases,
+        alt_bases,
+        allele_uid: rec.allele_uid,
+        variant_class,
+        record_id: rec.record_id.clone(),
+    })
+}
+
+pub(super) type SampleChunkOut = (SubjectStripeId, usize, usize, Vec<(WindowId, Fact)>);
+
+pub(super) fn drain_sample_chunk(
+    cap: &mut WarpCapsuleData,
+    frags: &mut Vec<Vec<u8>>,
+    min_dp: u32,
+) -> Result<SampleChunkOut, CoreError> {
+    let stripe = cap.subject.stripe_id()?;
+    let recs = std::mem::take(&mut cap.records);
+    let rbs = std::mem::take(&mut cap.ref_blocks);
+    let spans = std::mem::take(&mut cap.spanning_deletions);
+    let wits = std::mem::take(&mut cap.witnesses);
+    let (record_count, block_count) = (recs.len(), rbs.len());
+    if recs.is_empty() && rbs.is_empty() && spans.is_empty() && wits.is_empty() {
+        return Ok((stripe, 0, 0, Vec::new()));
+    }
+    let mut sub = CallsetSubmission::new(cap.callset_id, cap.subject, cap.modality, cap.partition);
+    sub.header_template_sha256 = Some(cap.header_template_sha256);
+    sub.records = recs;
+    sub.ref_blocks = rbs;
+    sub.spanning_deletions = spans;
+    sub.witnesses = wits;
+    let derived = derive_callset_facts(&sub, min_dp)?;
+
+    let mut temp = WarpCapsuleData::new(
+        cap.callset_id,
+        cap.subject,
+        cap.modality,
+        CapsuleMode::LosslessClinical,
+    );
+    temp.catalog_epoch = cap.catalog_epoch;
+    temp.partition = cap.partition;
+    temp.header_template_sha256 = cap.header_template_sha256;
+    temp.provenance.clone_from(&cap.provenance);
+    temp.records = sub.records;
+    temp.ref_blocks = sub.ref_blocks;
+    temp.spanning_deletions = sub.spanning_deletions;
+    temp.witnesses = sub.witnesses;
+    frags.push(WarpCapsuleWriter::write(&temp, None)?);
+    Ok((
+        stripe,
+        record_count,
+        block_count,
+        derived.into_iter().collect(),
+    ))
 }

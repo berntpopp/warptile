@@ -24,6 +24,7 @@ pub mod cascade;
 mod cascade_full;
 mod cascade_kernel;
 pub mod columns;
+pub mod dosage_column;
 pub mod planes;
 pub mod section;
 mod section_wire;
@@ -57,6 +58,10 @@ pub use cascade::{
 pub use columns::{
     ColumnKey, ColumnValue, ColumnValues, DetachedColumn, DetachedColumnKind, DetachedColumnStore,
     FIRST_CUSTOM_FIELD_ID, MAGIC_OVERLAY_V1, RankCellOverlay, cell_offset,
+};
+pub use dosage_column::{
+    DOSAGE_MAX_Q100, DOSAGE_MISSING, DosageColumn, DosageEntry, MAGIC_DOSAGE_COL_V1, decode_ds,
+    decode_gp, encode_ds, encode_gp,
 };
 pub use planes::{
     CodecWitnessEntry, CommonEncoding, CommonPlaneBlock, CommonSitePosting, EncodedCommonBlock,

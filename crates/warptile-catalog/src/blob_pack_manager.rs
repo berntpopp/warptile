@@ -12,7 +12,7 @@ use warptile_core::{BlobPackId, CAPSULES_PER_BLOB_PACK, CallsetId, CoreError, Pa
 
 use crate::blob_pack::{
     BLOB_DATA_START, BlobPackBuilder, BlobPackDescriptor, BlobPackReader, BlobSlotEntry,
-    CapsuleLocation, SealedBlobPack, slot_missing,
+    CapsuleLocation, PackDictCache, SealedBlobPack, fetch_verified_slot, slot_missing,
 };
 use crate::frame::{fresh_object_uid, len_u64, put_create_bytes, store_err};
 
@@ -29,6 +29,7 @@ pub struct BlobPackManager {
     open: Option<BlobPackBuilder>,
     next_pack_id: u64,
     sealed: BTreeMap<BlobPackId, BlobPackDescriptor>,
+    dict_cache: PackDictCache,
 }
 
 impl BlobPackManager {
@@ -41,6 +42,7 @@ impl BlobPackManager {
             open: None,
             next_pack_id: 0,
             sealed: BTreeMap::new(),
+            dict_cache: PackDictCache::default(),
         }
     }
 
@@ -191,7 +193,7 @@ impl BlobPackManager {
             return Ok(None);
         }
         let key = self.fresh_object_key(builder.pack_id())?;
-        let sealed = builder.clone().finish(key.clone())?;
+        let sealed = builder.clone().seal_with_dict(key.clone())?;
         put_create_bytes(&self.store, &key, sealed.bytes).await?;
         Ok(Some(sealed.descriptor))
     }
@@ -336,7 +338,7 @@ impl BlobPackManager {
             Vec::with_capacity(pre_sealed.len().saturating_add(full_chunks.len()));
         let mut pending_first_wave: Vec<SealedBlobPack> = Vec::with_capacity(pre_sealed.len());
         for (builder, key) in pre_sealed {
-            pending_first_wave.push(builder.finish(key)?);
+            pending_first_wave.push(builder.seal_with_dict(key)?);
         }
 
         if full_chunks.is_empty() {
@@ -391,11 +393,11 @@ impl BlobPackManager {
             let slot = PackSlot(u8::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
                 context: "pack slot",
             })?);
-            let cap = reader.read_slot(slot)?;
-            builder.append_capsule(entry.callset_id, cap)?;
+            let cap = reader.read_capsule(slot)?;
+            builder.append_capsule(entry.callset_id, &cap)?;
         }
         let new_key = self.fresh_object_key(new_pack_id)?;
-        let sealed = builder.finish(new_key.clone())?;
+        let sealed = builder.seal_with_dict(new_key.clone())?;
         put_create_bytes(&self.store, &new_key, sealed.bytes).await?;
         let _ = self
             .store
@@ -423,7 +425,16 @@ impl BlobPackManager {
         let entry = descriptor
             .entry(location.slot)
             .ok_or_else(|| slot_missing(location.pack, location.slot))?;
-        self.fetch_entry(&descriptor.object_key, entry).await
+        fetch_verified_slot(
+            &self.store,
+            &self.dict_cache,
+            &descriptor.object_key,
+            location.pack,
+            &descriptor.slots,
+            entry,
+            true,
+        )
+        .await
     }
 
     async fn resolve_pack_key(&self, pack_id: BlobPackId) -> Result<String, CoreError> {
@@ -488,17 +499,16 @@ impl BlobPackManager {
         let entry = entries
             .get(usize::from(slot.0))
             .ok_or_else(|| slot_missing(pack_id, slot))?;
-        self.fetch_entry(&key, entry).await
-    }
-
-    async fn fetch_entry(&self, key: &str, entry: &BlobSlotEntry) -> Result<Bytes, CoreError> {
-        let bytes = self
-            .store
-            .get_range(&Path::from(key), entry.byte_range()?)
-            .await
-            .map_err(|e| store_err(&e))?;
-        entry.verify(&bytes)?;
-        Ok(bytes)
+        fetch_verified_slot(
+            &self.store,
+            &self.dict_cache,
+            &key,
+            pack_id,
+            &entries,
+            entry,
+            false,
+        )
+        .await
     }
 }
 
@@ -567,7 +577,7 @@ fn build_one_pack(
             slot,
         });
     }
-    let sealed = builder.finish(key)?;
+    let sealed = builder.seal_with_dict(key)?;
     Ok((sealed, locs))
 }
 

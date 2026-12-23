@@ -343,7 +343,7 @@ fn write_region_summary_tsv(
     let mut writer = BufWriter::new(file);
     writeln!(
         writer,
-        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT"
+        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F"
     )
     .map_err(|e| CoreError::Storage(format!("write {}: {e}", out_path.display())))?;
     let chrom = meta.contigs.name_or_fallback(contig);
@@ -366,10 +366,13 @@ fn write_region_summary_tsv(
         } else {
             0.0
         };
+        let f_str = row
+            .inbreeding_f
+            .map_or_else(|| "NA".to_owned(), |v| format!("{v:.6}"));
         writeln!(
             writer,
-            "{chrom}\t{pos_1based}\t{ref_str}\t{alt_str}\t{}\t{}\t{af:.6}\t{}\t{}",
-            row.ac, row.an_non_star, row.carrier_subjects, row.hom_alt_subjects
+            "{chrom}\t{pos_1based}\t{ref_str}\t{alt_str}\t{}\t{}\t{af:.6}\t{}\t{}\t{:.6e}\t{f_str}",
+            row.ac, row.an_non_star, row.carrier_subjects, row.hom_alt_subjects, row.hwe_mid_p
         )
         .map_err(|e| CoreError::Storage(format!("write {}: {e}", out_path.display())))?;
     }

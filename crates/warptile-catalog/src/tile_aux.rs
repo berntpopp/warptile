@@ -6,6 +6,7 @@
 //! Decoders transparently accept both compact binary+Zstd `WAUX\x02\x00\x00\x00` (`MAGIC_TILE_AUX_V2`)
 //! and legacy JSON `WAUX\x01\x00\x00\x00` (`MAGIC_TILE_AUX_V1`).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,30 @@ use crate::frame::{
 
 /// Zstd compression level for `MAGIC_TILE_AUX_V2` binary payloads.
 const AUX_ZSTD_LEVEL: i32 = 3;
+
+thread_local! {
+    static AUX_ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+fn compress_aux_zstd_tl(plain: &[u8]) -> Result<Vec<u8>, CoreError> {
+    AUX_ZSTD_COMPRESSOR.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if guard.is_none() {
+                let created = zstd::bulk::Compressor::new(AUX_ZSTD_LEVEL)
+                    .map_err(|e| CoreError::Codec(format!("TileAuxData zstd init failed: {e}")))?;
+                *guard = Some(created);
+            }
+            if let Some(compressor) = guard.as_mut() {
+                return compressor
+                    .compress(plain)
+                    .map_err(|e| CoreError::Codec(format!("TileAuxData zstd compress: {e}")));
+            }
+        }
+        zstd::bulk::compress(plain, AUX_ZSTD_LEVEL)
+            .map_err(|e| CoreError::Codec(format!("TileAuxData zstd compress: {e}")))
+    })
+}
 
 /// Grouped exact `(local_id, gq, raw_hom_flag)` attributes keyed by `(ModalitySlot, AlleleUid)`.
 pub type ExactCallAttrMap = BTreeMap<(ModalitySlot, AlleleUid), Vec<(u16, u8, bool)>>;
@@ -131,8 +156,7 @@ impl TileAuxData {
         generation: u64,
     ) -> Result<Vec<u8>, CoreError> {
         let raw_binary = self.encode_binary_v2()?;
-        let compressed = zstd::bulk::compress(&raw_binary, AUX_ZSTD_LEVEL)
-            .map_err(|e| CoreError::Codec(format!("TileAuxData zstd compress: {e}")))?;
+        let compressed = compress_aux_zstd_tl(&raw_binary)?;
         let cell_bytes = encode_frame(MAGIC_TILE_AUX_V2, &compressed)?;
         let col = DetachedColumn::from_cells(
             FieldId::ANNOTATION_BASE,

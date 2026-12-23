@@ -4,9 +4,11 @@
 pub mod allele;
 pub mod consequence;
 pub mod error;
+pub mod hash;
 pub mod ids;
 pub mod modality;
 pub mod ploidy;
+pub mod popgen;
 pub mod records;
 pub mod traits;
 pub mod vcf45;
@@ -18,6 +20,7 @@ pub use allele::{
 };
 pub use consequence::{CONSEQUENCE_CLASS_COUNT, ConsequenceClass, ConsequenceSet};
 pub use error::CoreError;
+pub use hash::{AlleleUidBuildHasher, AlleleUidHashMap, AlleleUidHashSet, AlleleUidHasher};
 pub use ids::{
     BILLION_SUBJECT_STRIPES, BlobPackId, ByteLen, ByteOffset, CAPSULES_PER_BLOB_PACK,
     COMMON_PLANE_THRESHOLD, CallsetId, CatalogEpochId, CohortCount, ContigId, FieldId,
@@ -31,6 +34,7 @@ pub use ploidy::{
     CallabilityBand, ContigPloidyKind, LogHeteroplasmy, ParIntervals, PloidyException,
     SexKaryotype, expected_ploidy,
 };
+pub use popgen::{SitePopgenStats, hwe_exact_p, hwe_mid_p, inbreeding_coeff_f};
 pub use records::{
     CapsuleDeltaEvent, CapsuleVariantRecord, ExtTagValue, LocusAnSummary, ReferenceBlockInterval,
     SpanningDeletionInterval, SubthresholdWitness,

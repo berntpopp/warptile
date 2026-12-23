@@ -2733,6 +2733,7 @@ dependencies = [
  "warptile-codec",
  "warptile-core",
  "warptile-stripe",
+ "zstd",
 ]
 
 [[package]]
@@ -2749,6 +2750,7 @@ dependencies = [
  "serde",
  "warptile-codec",
  "warptile-core",
+ "zstd",
 ]
 
 [[package]]

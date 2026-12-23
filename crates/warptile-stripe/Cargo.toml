@@ -20,6 +20,7 @@ rayon.workspace = true
 serde.workspace = true
 warptile-codec.workspace = true
 warptile-core.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

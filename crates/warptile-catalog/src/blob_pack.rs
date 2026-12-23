@@ -24,7 +24,15 @@ use warptile_core::{
 
 use crate::frame::{len_u32, len_u64, to_usize};
 
+#[path = "blob_pack_dict.rs"]
+mod blob_pack_dict;
+
 pub use crate::blob_pack_manager::BlobPackManager;
+pub use blob_pack_dict::{
+    BLOB_DICT_HEADER_LEN, BLOB_DICT_TARGET_BYTES, MAGIC_BLOB_PACK_V2, MAX_BLOB_DICT_BYTES,
+    MAX_CAPSULE_BYTES, MIN_DICT_PACK_CAPSULES, is_encrypted_warp_capsule,
+};
+pub(crate) use blob_pack_dict::{PackDictCache, decompress_slot_with_dict, fetch_verified_slot};
 
 /// Fixed header length preceding the slot table.
 pub const BLOB_PACK_HEADER_LEN: usize = 24;
@@ -231,7 +239,7 @@ impl BlobPackBuilder {
         find_in_entries(&self.entries, callset_id)
     }
 
-    /// Seals the pack into its binary encoding.
+    /// Seals the pack into its standard v1 binary encoding (no dictionary compression).
     ///
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] if lengths overflow wire widths.
@@ -266,38 +274,98 @@ impl BlobPackBuilder {
             bytes,
         })
     }
+
+    /// Seals the pack using a shared trained Zstd dictionary (v2) when the pack holds at least
+    /// [`MIN_DICT_PACK_CAPSULES`] plaintext capsules and dictionary compression saves more than 5%;
+    /// otherwise transparently falls back to standard v1 [`Self::finish`].
+    ///
+    /// High-entropy encrypted (`WARPENC1` or `.warp` `MODE_FLAG_ENCRYPTED`) capsules bypass
+    /// dictionary training automatically.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] if lengths overflow wire widths.
+    pub fn seal_with_dict(self, object_key: String) -> Result<SealedBlobPack, CoreError> {
+        if self.entries.len() < MIN_DICT_PACK_CAPSULES {
+            return self.finish(object_key);
+        }
+        let mut slices = Vec::with_capacity(self.entries.len());
+        for idx in 0..self.entries.len() {
+            let slot = PackSlot(u8::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
+                context: "blob pack slot index",
+            })?);
+            let Some(slice) = self.get_capsule(slot) else {
+                return self.finish(object_key);
+            };
+            slices.push(slice);
+        }
+        if let Some(sealed) = blob_pack_dict::try_build_dict_pack(
+            self.pack_id,
+            &self.entries,
+            &slices,
+            self.data.len(),
+            &object_key,
+        )? {
+            return Ok(sealed);
+        }
+        self.finish(object_key)
+    }
 }
 
-/// Zero-copy reader over an encoded `.blob` pack (or just its `1560`-byte header region).
+/// Reader over an encoded `.blob` pack (v1 raw or v2 shared-dictionary Zstd).
 #[derive(Debug, Clone)]
 pub struct BlobPackReader<'a> {
     bytes: &'a [u8],
     pack_id: BlobPackId,
     entries: Vec<BlobSlotEntry>,
+    dict: Option<&'a [u8]>,
 }
 
 impl<'a> BlobPackReader<'a> {
-    /// Parses and verifies the header and slot table of `bytes`.
+    /// Parses and verifies the header, slot table, and (for v2 packs) shared Zstd dictionary.
     ///
     /// # Errors
     /// Returns [`CoreError::InvalidMagic`], [`CoreError::WireEof`], [`CoreError::ChecksumMismatch`],
     /// or [`CoreError::Codec`] for out-of-order / out-of-bounds slots.
     pub fn open(bytes: &'a [u8]) -> Result<Self, CoreError> {
-        let (pack_id, entries) = Self::parse_header(bytes)?;
+        let (pack_id, entries, is_v2) = Self::parse_header_internal(bytes)?;
+        let dict = if is_v2 {
+            let first_offset = entries.first().map(|e| e.offset.0);
+            Some(blob_pack_dict::parse_dict_block(bytes, first_offset)?)
+        } else {
+            None
+        };
         Ok(Self {
             bytes,
             pack_id,
             entries,
+            dict,
         })
     }
 
-    /// Parses only the header + slot table (`BLOB_DATA_START` bytes suffice).
+    /// Parses only the header + slot table (`BLOB_DATA_START` bytes suffice for both v1 and v2).
     ///
     /// # Errors
     /// Same as [`BlobPackReader::open`].
     pub fn parse_header(bytes: &[u8]) -> Result<(BlobPackId, Vec<BlobSlotEntry>), CoreError> {
+        let (pack_id, entries, _) = Self::parse_header_internal(bytes)?;
+        Ok((pack_id, entries))
+    }
+
+    fn parse_header_internal(
+        bytes: &[u8],
+    ) -> Result<(BlobPackId, Vec<BlobSlotEntry>, bool), CoreError> {
         let mut cur = WireCursor::new(bytes);
-        cur.expect_magic(MAGIC_BLOB_PACK_V1)?;
+        let magic = cur.read_array::<8>()?;
+        let is_v2 = if magic == MAGIC_BLOB_PACK_V1 {
+            false
+        } else if magic == MAGIC_BLOB_PACK_V2 {
+            true
+        } else {
+            return Err(CoreError::InvalidMagic {
+                expected: MAGIC_BLOB_PACK_V1,
+                actual: magic,
+            });
+        };
         let pack_id = BlobPackId(cur.read_u64()?);
         let count = to_usize(u64::from(cur.read_u32()?), "capsule count")?;
         if count > usize::from(CAPSULES_PER_BLOB_PACK) {
@@ -310,15 +378,31 @@ impl<'a> BlobPackReader<'a> {
         verify_crc32(table, table_crc)?;
         let mut tcur = WireCursor::new(table);
         let mut entries = Vec::with_capacity(count);
-        let mut expected_offset = len_u64(BLOB_DATA_START, "pack data start")?;
-        for _ in 0..count {
+        let data_start = len_u64(BLOB_DATA_START, "pack data start")?;
+        let min_v2_start =
+            data_start.saturating_add(len_u64(BLOB_DICT_HEADER_LEN, "dict header len")?);
+        let mut expected_offset = data_start;
+        for idx in 0..count {
             let entry = BlobSlotEntry {
                 callset_id: CallsetId(tcur.read_u64()?),
                 offset: ByteOffset(tcur.read_u64()?),
                 length: ByteLen(tcur.read_u32()?),
                 crc32: tcur.read_u32()?,
             };
-            if entry.offset.0 != expected_offset {
+            if is_v2 && idx == 0 {
+                if entry.offset.0 < min_v2_start {
+                    return Err(CoreError::Codec(format!(
+                        "blob v2 slot 0 offset {} precedes dictionary end {min_v2_start}",
+                        entry.offset.0
+                    )));
+                }
+                let dict_len = entry.offset.0.saturating_sub(min_v2_start);
+                if dict_len > MAX_BLOB_DICT_BYTES {
+                    return Err(CoreError::Codec(format!(
+                        "blob v2 dictionary length {dict_len} exceeds limit {MAX_BLOB_DICT_BYTES}"
+                    )));
+                }
+            } else if entry.offset.0 != expected_offset {
                 return Err(CoreError::Codec(format!(
                     "blob slot offset {} out of order (expected {expected_offset})",
                     entry.offset.0
@@ -327,7 +411,7 @@ impl<'a> BlobPackReader<'a> {
             expected_offset = entry.byte_range()?.end;
             entries.push(entry);
         }
-        Ok((pack_id, entries))
+        Ok((pack_id, entries, is_v2))
     }
 
     /// Pack identifier.
@@ -342,6 +426,18 @@ impl<'a> BlobPackReader<'a> {
         &self.entries
     }
 
+    /// Returns `true` if this pack uses v2 shared-dictionary Zstd compression.
+    #[must_use]
+    pub const fn is_dict_compressed(&self) -> bool {
+        self.dict.is_some()
+    }
+
+    /// Returns the verified shared Zstd dictionary bytes for v2 packs, or `None` for v1 packs.
+    #[must_use]
+    pub const fn dict_bytes(&self) -> Option<&'a [u8]> {
+        self.dict
+    }
+
     /// Returns the absolute byte range for `slot` (for object-store `GetRange`).
     ///
     /// # Errors
@@ -353,11 +449,7 @@ impl<'a> BlobPackReader<'a> {
             .byte_range()
     }
 
-    /// Reads and CRC-verifies the capsule stored in `slot`.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::NotFound`], [`CoreError::WireEof`], or [`CoreError::ChecksumMismatch`].
-    pub fn read_slot(&self, slot: PackSlot) -> Result<&'a [u8], CoreError> {
+    fn read_verified_raw_slot(&self, slot: PackSlot) -> Result<&'a [u8], CoreError> {
         let entry = self
             .entries
             .get(usize::from(slot.0))
@@ -371,6 +463,36 @@ impl<'a> BlobPackReader<'a> {
         })?;
         entry.verify(bytes)?;
         Ok(bytes)
+    }
+
+    /// Zero-copy reads and CRC-verifies a raw v1 capsule stored in `slot`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`], [`CoreError::WireEof`], [`CoreError::ChecksumMismatch`],
+    /// or [`CoreError::Codec`] if called on a dictionary-compressed v2 pack (use
+    /// [`Self::read_capsule`] instead).
+    pub fn read_slot(&self, slot: PackSlot) -> Result<&'a [u8], CoreError> {
+        if self.dict.is_some() {
+            return Err(CoreError::Codec(
+                "v2 dictionary-compressed blob slot requires BlobPackReader::read_capsule"
+                    .to_owned(),
+            ));
+        }
+        self.read_verified_raw_slot(slot)
+    }
+
+    /// Reads, CRC-verifies, and (for v2 packs) single-slot decompresses the capsule stored in
+    /// `slot`, returning exact original `.warp` bytes.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`], [`CoreError::WireEof`], [`CoreError::ChecksumMismatch`],
+    /// or [`CoreError::Codec`] on bounded decompression failure.
+    pub fn read_capsule(&self, slot: PackSlot) -> Result<Vec<u8>, CoreError> {
+        let stored = self.read_verified_raw_slot(slot)?;
+        match self.dict {
+            Some(dict) => decompress_slot_with_dict(stored, dict),
+            None => Ok(stored.to_vec()),
+        }
     }
 
     /// Finds the slot holding `callset`.
