@@ -13,13 +13,22 @@ use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, WINDOW_SIZE_BP};
 
 use crate::wire_ext::{
-    codec_err, read_count, read_subject_bitmap, read_varint_u32, write_bitmap, write_len,
+    bitmap_to_u16s, codec_err, ensure_subject_bound, read_count, read_subject_bitmap,
+    read_u16_gaps, read_varint_u32, u16s_to_bitmap, write_bitmap, write_len, write_u16_gaps,
 };
+use warptile_core::COMMON_PLANE_THRESHOLD;
 
 /// Width of one checkpointed sub-block in base pairs (`4 kb`).
 pub const SUBBLOCK_SIZE_BP: u32 = 4096;
 /// Number of sub-blocks per `64 kb` window.
 pub const SUBBLOCKS_PER_WINDOW: usize = 16;
+
+/// `WBS3` compact subject-set tag: empty set (0 payload bytes).
+pub const COMPACT_SET_EMPTY: u8 = 0;
+/// `WBS3` compact subject-set tag: sparse `u16` gap-varint list (`1 <= k < 512`).
+pub const COMPACT_SET_SPARSE_U16: u8 = 1;
+/// `WBS3` compact subject-set tag: portable Roaring bitmap (`k >= 512`).
+pub const COMPACT_SET_ROARING: u8 = 2;
 
 /// Disjoint, sorted `(start, end_excl, state)` segments per subject (`state != 0`).
 pub(crate) type SubjectSegments = BTreeMap<u16, Vec<(u32, u32, u8)>>;
@@ -61,22 +70,28 @@ pub(crate) fn subblock_of(offset: u16) -> usize {
     usize::from(offset) / 4096
 }
 
-type Toggles = BTreeMap<u32, [Vec<u32>; 2]>;
-
-fn toggle(events: &mut Toggles, pos: u32, bits: u8, subject: u16) {
+/// Packs `(pos: u16, subject: u16, bits: 1..=3)` into one sortable `u64` key:
+/// `(pos << 18) | (subject << 2) | bits`.
+#[inline]
+fn push_toggle(events: &mut Vec<u64>, pos: u32, bits: u8, subject: u16) {
     if pos >= WINDOW_SIZE_BP || bits == 0 {
         return;
     }
-    let slot = events.entry(pos).or_default();
-    for (k, plane) in slot.iter_mut().enumerate() {
-        if (bits >> k) & 1 == 1 {
-            plane.push(u32::from(subject));
-        }
-    }
+    let key = (u64::from(pos) << 18) | (u64::from(subject) << 2) | u64::from(bits & 0x03);
+    events.push(key);
 }
 
-fn collect_toggles(segments: &SubjectSegments) -> Result<Toggles, CoreError> {
-    let mut events = Toggles::new();
+#[inline]
+fn decode_toggle_key(key: u64) -> (u32, u32, u8) {
+    let pos = u32::try_from(key >> 18).unwrap_or(u32::MAX);
+    let subject = u32::try_from((key >> 2) & 0xFFFF).unwrap_or(0);
+    let bits = u8::try_from(key & 0x03).unwrap_or(0);
+    (pos, subject, bits)
+}
+
+fn collect_toggles(segments: &SubjectSegments) -> Result<Vec<u64>, CoreError> {
+    let total_segs: usize = segments.values().map(Vec::len).sum();
+    let mut events: Vec<u64> = Vec::with_capacity(total_segs.saturating_mul(2));
     for (&subject, segs) in segments {
         let mut cur: u8 = 0;
         let mut end: u32 = 0;
@@ -87,26 +102,65 @@ fn collect_toggles(segments: &SubjectSegments) -> Result<Toggles, CoreError> {
                 )));
             }
             if cur != 0 && s > end {
-                toggle(&mut events, end, cur, subject);
+                push_toggle(&mut events, end, cur, subject);
                 cur = 0;
             }
             if st != cur {
-                toggle(&mut events, s, cur ^ st, subject);
+                push_toggle(&mut events, s, cur ^ st, subject);
                 cur = st;
             }
             end = e;
         }
         if cur != 0 {
-            toggle(&mut events, end, cur, subject);
+            push_toggle(&mut events, end, cur, subject);
         }
     }
+    events.sort_unstable();
     Ok(events)
 }
 
 fn xor_planes(state: &mut [Bitmap; 2], delta: &[Bitmap; 2]) {
     for (plane, d) in state.iter_mut().zip(delta.iter()) {
-        plane.xor_inplace(d);
+        if !d.is_empty() {
+            plane.xor_inplace(d);
+        }
     }
+}
+
+fn drain_pos_group(
+    events: &[u64],
+    idx: &mut usize,
+    buf0: &mut Vec<u32>,
+    buf1: &mut Vec<u32>,
+) -> Option<(u32, [Bitmap; 2])> {
+    let &first = events.get(*idx)?;
+    let (pos, _, _) = decode_toggle_key(first);
+    buf0.clear();
+    buf1.clear();
+    while let Some(&key) = events.get(*idx) {
+        let (p, subj, bits) = decode_toggle_key(key);
+        if p != pos {
+            break;
+        }
+        if bits & 1 != 0 {
+            buf0.push(subj);
+        }
+        if bits & 2 != 0 {
+            buf1.push(subj);
+        }
+        *idx += 1;
+    }
+    let d0 = if buf0.is_empty() {
+        Bitmap::new()
+    } else {
+        Bitmap::of(buf0)
+    };
+    let d1 = if buf1.is_empty() {
+        Bitmap::new()
+    } else {
+        Bitmap::of(buf1)
+    };
+    Some((pos, [d0, d1]))
 }
 
 impl Timeline {
@@ -114,28 +168,35 @@ impl Timeline {
     pub(crate) fn build(segments: &SubjectSegments) -> Result<Self, CoreError> {
         let events = collect_toggles(segments)?;
         let mut state = empty_planes();
-        let mut iter = events.into_iter().peekable();
         let mut timeline = Self {
             checkpoints: Vec::with_capacity(SUBBLOCKS_PER_WINDOW),
             transitions: Vec::with_capacity(SUBBLOCKS_PER_WINDOW),
         };
+        let mut idx = 0_usize;
+        let mut buf0: Vec<u32> = Vec::new();
+        let mut buf1: Vec<u32> = Vec::new();
         let mut start: u32 = 0;
+
         for _ in 0..SUBBLOCKS_PER_WINDOW {
             let end = start + SUBBLOCK_SIZE_BP;
-            while let Some((pos, _)) = iter.peek()
-                && *pos <= start
-            {
-                if let Some((_, toggles)) = iter.next() {
-                    xor_planes(&mut state, &toggles.map(|v| Bitmap::of(&v)));
+            while let Some(&key) = events.get(idx) {
+                let (pos, _, _) = decode_toggle_key(key);
+                if pos > start {
+                    break;
+                }
+                if let Some((_, delta)) = drain_pos_group(&events, &mut idx, &mut buf0, &mut buf1) {
+                    xor_planes(&mut state, &delta);
                 }
             }
             timeline.checkpoints.push(state.clone());
             let mut transitions = Vec::new();
-            while let Some((pos, _)) = iter.peek()
-                && *pos < end
-            {
-                if let Some((pos, toggles)) = iter.next() {
-                    let delta = toggles.map(|v| Bitmap::of(&v));
+            while let Some(&key) = events.get(idx) {
+                let (pos, _, _) = decode_toggle_key(key);
+                if pos >= end {
+                    break;
+                }
+                if let Some((pos, delta)) = drain_pos_group(&events, &mut idx, &mut buf0, &mut buf1)
+                {
                     xor_planes(&mut state, &delta);
                     let offset = u16::try_from(pos).map_err(|_| CoreError::IntegerOverflow {
                         context: "timeline offset",
@@ -179,11 +240,66 @@ pub(crate) fn apply_plane_transitions(
     }
 }
 
-/// Writes one sub-block's transitions as `count | (gap, plane mask, delta bitmaps)*`.
+/// Writes a subject bitmap in `WBS3` compact tagged form:
+/// `0` = empty, `1` = sparse `u16` gap-varint list (`k < 512`), `2` = Portable Roaring (`k >= 512`).
+pub(crate) fn write_compact_subject_set(
+    w: &mut WireWriter,
+    bitmap: &Bitmap,
+) -> Result<(), CoreError> {
+    let card = bitmap.cardinality();
+    if card == 0 {
+        w.write_u8(COMPACT_SET_EMPTY);
+    } else if card < u64::from(COMMON_PLANE_THRESHOLD) {
+        w.write_u8(COMPACT_SET_SPARSE_U16);
+        write_u16_gaps(w, &bitmap_to_u16s(bitmap)?)?;
+    } else {
+        w.write_u8(COMPACT_SET_ROARING);
+        write_bitmap(w, bitmap)?;
+    }
+    Ok(())
+}
+
+/// Reads a subject bitmap written by [`write_compact_subject_set`], checking `< bound`.
+pub(crate) fn read_compact_subject_set(
+    cur: &mut WireCursor<'_>,
+    bound: u32,
+) -> Result<Bitmap, CoreError> {
+    match cur.read_u8()? {
+        COMPACT_SET_EMPTY => Ok(Bitmap::new()),
+        COMPACT_SET_SPARSE_U16 => {
+            let ids = read_u16_gaps(cur)?;
+            let bm = u16s_to_bitmap(&ids);
+            ensure_subject_bound(&bm, bound)?;
+            Ok(bm)
+        }
+        COMPACT_SET_ROARING => read_subject_bitmap(cur, bound),
+        other => Err(codec_err(format!("unknown WBS3 compact set tag {other}"))),
+    }
+}
+
+/// Writes one sub-block's transitions as `count | (gap, plane mask, delta bitmaps)*` (`WBSI`/`WBS2`).
 pub(crate) fn encode_transitions(
     w: &mut WireWriter,
     transitions: &[PlaneTransition],
     subblock_start: u32,
+) -> Result<(), CoreError> {
+    encode_transitions_inner(w, transitions, subblock_start, false)
+}
+
+/// Writes one sub-block's transitions in `WBS3` compact format (`< 512` subjects as `u16` gaps).
+pub(crate) fn encode_transitions_v3(
+    w: &mut WireWriter,
+    transitions: &[PlaneTransition],
+    subblock_start: u32,
+) -> Result<(), CoreError> {
+    encode_transitions_inner(w, transitions, subblock_start, true)
+}
+
+fn encode_transitions_inner(
+    w: &mut WireWriter,
+    transitions: &[PlaneTransition],
+    subblock_start: u32,
+    compact_v3: bool,
 ) -> Result<(), CoreError> {
     write_len(w, transitions.len(), "transition count")?;
     let mut prev = subblock_start;
@@ -202,18 +318,40 @@ pub(crate) fn encode_transitions(
         }
         w.write_u8(mask);
         for d in t.delta.iter().filter(|d| !d.is_empty()) {
-            write_bitmap(w, d)?;
+            if compact_v3 {
+                write_compact_subject_set(w, d)?;
+            } else {
+                write_bitmap(w, d)?;
+            }
         }
         prev = offset;
     }
     Ok(())
 }
 
-/// Reads one sub-block's transitions, validating offsets lie in `(start, start + 4096)`.
+/// Reads one sub-block's transitions (`WBSI`/`WBS2`), validating offsets in `(start, start + 4096)`.
 pub(crate) fn decode_transitions(
     cur: &mut WireCursor<'_>,
     subblock_start: u32,
     bound: u32,
+) -> Result<Vec<PlaneTransition>, CoreError> {
+    decode_transitions_inner(cur, subblock_start, bound, false)
+}
+
+/// Reads one sub-block's transitions (`WBS3`), validating offsets in `(start, start + 4096)`.
+pub(crate) fn decode_transitions_v3(
+    cur: &mut WireCursor<'_>,
+    subblock_start: u32,
+    bound: u32,
+) -> Result<Vec<PlaneTransition>, CoreError> {
+    decode_transitions_inner(cur, subblock_start, bound, true)
+}
+
+fn decode_transitions_inner(
+    cur: &mut WireCursor<'_>,
+    subblock_start: u32,
+    bound: u32,
+    compact_v3: bool,
 ) -> Result<Vec<PlaneTransition>, CoreError> {
     let count = read_count(cur, 2, "transition count")?;
     let mut out = Vec::with_capacity(count);
@@ -232,7 +370,11 @@ pub(crate) fn decode_transitions(
         let mut delta = empty_planes();
         for (k, d) in delta.iter_mut().enumerate() {
             if (mask >> k) & 1 == 1 {
-                *d = read_subject_bitmap(cur, bound)?;
+                *d = if compact_v3 {
+                    read_compact_subject_set(cur, bound)?
+                } else {
+                    read_subject_bitmap(cur, bound)?
+                };
                 if d.is_empty() {
                     return Err(codec_err("empty delta flagged in transition mask"));
                 }

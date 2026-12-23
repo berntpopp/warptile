@@ -10,9 +10,7 @@ use std::io::BufRead;
 
 use rayon::prelude::*;
 use warptile_capsule::WarpCapsuleData;
-use warptile_core::{
-    CallabilityBand, ContigId, CoreError, PartitionKind, ReferenceBlockInterval, WINDOW_SIZE_BP,
-};
+use warptile_core::{AlleleFlags, CallabilityBand, CoreError, PartitionKind};
 
 use super::VcfIngestOptions;
 use super::bulk_fast_alt::{
@@ -20,6 +18,9 @@ use super::bulk_fast_alt::{
 };
 use super::bulk_parse::{
     FormatLayout, parse_raw_info, parse_sample_token, parse_u8_clamped, parse_u32_opt,
+};
+pub(super) use super::bulk_runs::{
+    SampleCallabilityRun, normalize_band_for_profile, push_or_extend_run, try_bridge_active_run,
 };
 use super::record::apply_site_to_sample;
 use super::site::{IngestStreamState, SiteContext, partition_gvcf_alts, precompute_site_alts};
@@ -48,25 +49,6 @@ impl VcfLineBatch {
 
     pub(super) fn as_slice(&self) -> &[String] {
         self.buffers.get(..self.len).unwrap_or(&[])
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SampleCallabilityRun {
-    contig: ContigId,
-    window_idx: u32,
-    last_site_ordinal: u32,
-    pub(super) band: Option<CallabilityBand>,
-}
-
-impl Default for SampleCallabilityRun {
-    fn default() -> Self {
-        Self {
-            contig: ContigId(0),
-            window_idx: 0,
-            last_site_ordinal: 0,
-            band: None,
-        }
     }
 }
 
@@ -230,25 +212,35 @@ pub(super) fn process_full_sample(
     } else {
         parsed
     };
-    let is_called_snv_alt = line.site.ref_bases.len() == 1
+    let has_spanning_star = line
+        .site
+        .precomputed_alts
+        .iter()
+        .any(|a| a.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) || a.is_sym_sv);
+    let spans_before = capsule.spanning_deletions.len();
+    apply_site_to_sample(&line.site, &fields, options, true, capsule)?;
+    let emitted_spanning = capsule.spanning_deletions.len() > spans_before;
+    let is_called_non_spanning_alt = !has_spanning_star
+        && !emitted_spanning
         && line.site.info_end.is_none()
         && options.partition == PartitionKind::GermlineDiploid
         && !line.site.info_somatic
         && !fields.somatic_flag
+        && !line.site.is_mito
         && fields.gt.called_ploidy() > 0
         && !fields.gt.is_hom_ref();
-    apply_site_to_sample(&line.site, &fields, options, true, capsule)?;
-    if is_called_snv_alt {
+    if is_called_non_spanning_alt {
         let effective_dp = if fields.dp > 0 {
             fields.dp
         } else {
             line.site.info_dp.unwrap_or(0)
         };
-        let band = CallabilityBand::from_gq_dp(
+        let raw_band = CallabilityBand::from_gq_dp(
             fields.gq,
             fields.min_dp.unwrap_or(effective_dp),
             options.min_dp,
         );
+        let band = normalize_band_for_profile(raw_band, options.storage_profile);
         try_bridge_active_run(&line.site, band, effective_dp, fields.gq, capsule, run);
     } else if !fields.gt.is_hom_ref() {
         run.band = None;
@@ -268,6 +260,7 @@ pub(super) fn try_fast_sample(
     let Some(gt_idx) = line.format.gt else {
         return false;
     };
+    let gt_only = options.storage_profile.is_gt_only();
     let mut geno_tok = "";
     let mut qual_tok = "";
     let mut depth_tok = "";
@@ -293,6 +286,9 @@ pub(super) fn try_fast_sample(
                     return false;
                 };
                 fast_alt_gt = Some(gt);
+                if gt_only {
+                    break;
+                }
             }
         } else if Some(idx) == line.format.gq {
             qual_tok = field;
@@ -300,18 +296,20 @@ pub(super) fn try_fast_sample(
             depth_tok = field;
         } else if Some(idx) == line.format.min_dp {
             min_depth_tok = field;
-        } else if Some(idx) == line.format.ad {
+        } else if !gt_only && Some(idx) == line.format.ad {
             allelic_depth_tok = field;
-        } else if Some(idx) == line.format.pl {
+        } else if !gt_only && Some(idx) == line.format.pl {
             pl_tok = field;
-        } else if Some(idx) == line.format.laa {
+        } else if !gt_only && Some(idx) == line.format.laa {
             local_alts_tok = field;
-        } else if Some(idx) == line.format.lad {
+        } else if !gt_only && Some(idx) == line.format.lad {
             local_depths_tok = field;
         }
         if !geno_tok.is_empty() {
             let stop_idx = if fast_alt_gt.is_some() {
                 line.format.max_fast_alt_idx
+            } else if gt_only {
+                line.format.max_fast_gt_only_idx
             } else {
                 line.format.max_fast_idx
             };
@@ -340,108 +338,67 @@ pub(super) fn try_fast_sample(
     if geno_tok.is_empty() || !is_hom_ref_gt_tok(geno_tok) {
         return false;
     }
+    emit_fast_hom_ref(
+        &line.site,
+        qual_tok,
+        depth_tok,
+        min_depth_tok,
+        allelic_depth_tok,
+        local_alts_tok,
+        local_depths_tok,
+        options,
+        capsule,
+        run,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn emit_fast_hom_ref(
+    site: &SiteContext,
+    qual_tok: &str,
+    depth_tok: &str,
+    min_depth_tok: &str,
+    allelic_depth_tok: &str,
+    local_alts_tok: &str,
+    local_depths_tok: &str,
+    options: &VcfIngestOptions,
+    capsule: &mut WarpCapsuleData,
+    run: &mut SampleCallabilityRun,
+) -> bool {
     let dp = parse_u32_opt(depth_tok).unwrap_or(0);
     let effective_dp = if dp > 0 {
         dp
     } else {
-        line.site.info_dp.unwrap_or(0)
+        site.info_dp.unwrap_or(0)
     };
     let min_dp = parse_u32_opt(min_depth_tok).unwrap_or(effective_dp);
     let gq = parse_u8_clamped(qual_tok);
 
-    if !allelic_depth_tok.is_empty()
-        && allelic_depth_tok != "."
-        && ad_has_alt_witness(allelic_depth_tok, effective_dp)
-    {
-        return false;
-    }
-    if (!local_alts_tok.is_empty() && local_alts_tok != ".")
-        && (!local_depths_tok.is_empty() && local_depths_tok != ".")
-        && ad_has_alt_witness(local_depths_tok, effective_dp)
-    {
-        return false;
+    if !options.storage_profile.is_gt_only() {
+        if !allelic_depth_tok.is_empty()
+            && allelic_depth_tok != "."
+            && ad_has_alt_witness(allelic_depth_tok, effective_dp)
+        {
+            return false;
+        }
+        if (!local_alts_tok.is_empty() && local_alts_tok != ".")
+            && (!local_depths_tok.is_empty() && local_depths_tok != ".")
+            && ad_has_alt_witness(local_depths_tok, effective_dp)
+        {
+            return false;
+        }
     }
 
-    let band = CallabilityBand::from_gq_dp(gq, min_dp, options.min_dp);
+    let band = normalize_band_for_profile(
+        CallabilityBand::from_gq_dp(gq, min_dp, options.min_dp),
+        options.storage_profile,
+    );
     if band == CallabilityBand::Band0Uncallable {
         run.band = None;
         return true;
     }
-    push_or_extend_run(&line.site, band, min_dp, gq, capsule, run);
+    push_or_extend_run(site, band, min_dp, gq, capsule, run);
     true
-}
-
-fn push_or_extend_run(
-    site: &SiteContext,
-    band: CallabilityBand,
-    min_dp: u32,
-    gq: u8,
-    capsule: &mut WarpCapsuleData,
-    run: &mut SampleCallabilityRun,
-) {
-    let ref_len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(1);
-    let win_idx = site.pos_0based / WINDOW_SIZE_BP;
-    let win_end = win_idx.saturating_add(1).saturating_mul(WINDOW_SIZE_BP);
-    let raw_end = site
-        .info_end
-        .filter(|&end| end > site.pos_0based)
-        .unwrap_or_else(|| site.pos_0based.saturating_add(ref_len));
-    let can_extend = run.band == Some(band)
-        && run.contig == site.contig
-        && run.window_idx == win_idx
-        && raw_end <= win_end
-        && (run.last_site_ordinal == site.site_ordinal
-            || run.last_site_ordinal.saturating_add(1) == site.site_ordinal);
-    if can_extend && let Some(prev) = capsule.ref_blocks.last_mut() {
-        prev.end_0based_excl = prev.end_0based_excl.max(raw_end);
-        prev.min_dp = prev.min_dp.min(min_dp);
-        prev.min_gq = prev.min_gq.min(gq);
-        run.last_site_ordinal = site.site_ordinal;
-        return;
-    }
-    capsule.ref_blocks.push(ReferenceBlockInterval {
-        contig: site.contig,
-        start_0based: site.pos_0based,
-        end_0based_excl: raw_end,
-        band,
-        min_dp,
-        min_gq: gq,
-    });
-    *run = SampleCallabilityRun {
-        contig: site.contig,
-        window_idx: win_idx,
-        last_site_ordinal: site.site_ordinal,
-        band: Some(band),
-    };
-}
-
-pub(super) fn try_bridge_active_run(
-    site: &SiteContext,
-    band: CallabilityBand,
-    min_dp: u32,
-    gq: u8,
-    capsule: &mut WarpCapsuleData,
-    run: &mut SampleCallabilityRun,
-) {
-    let win_idx = site.pos_0based / WINDOW_SIZE_BP;
-    let win_end = win_idx.saturating_add(1).saturating_mul(WINDOW_SIZE_BP);
-    let next_end = site.pos_0based.saturating_add(1);
-    if run.band == Some(band)
-        && run.contig == site.contig
-        && run.window_idx == win_idx
-        && next_end <= win_end
-        && (run.last_site_ordinal == site.site_ordinal
-            || run.last_site_ordinal.saturating_add(1) == site.site_ordinal)
-        && let Some(prev) = capsule.ref_blocks.last_mut()
-    {
-        prev.end_0based_excl = prev.end_0based_excl.max(next_end);
-        prev.min_dp = prev.min_dp.min(min_dp);
-        prev.min_gq = prev.min_gq.min(gq);
-        run.last_site_ordinal = site.site_ordinal;
-    } else {
-        run.band = None;
-    }
 }
 
 pub(super) fn is_missing_gt_tok(gt: &str) -> bool {

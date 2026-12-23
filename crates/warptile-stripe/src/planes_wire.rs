@@ -1,350 +1,103 @@
-//! Wire codec and directory parser for `WSTP` Common (`WCMP`) and Rare (`WRAR` / mini-block)
-//! site planes inside a `.wtl` [`crate::section::ModalitySection`].
+//! Wire codec for `WSTP` Common (`WCMP`) and Rare (`WRAR` / mini-block) site planes inside
+//! a `.wtl` [`crate::section::ModalitySection`].
 //!
-//! Supports both split-directory `WSTP` (`FLAG_SPLIT_DIR`, which places `common_dir` and
-//! `rare_dir` ahead of all bulk payloads for `GetRange` partial reads) and legacy `WSTP` v1.
+//! Uses `FLAG_SPLIT_DIR | FLAG_BLOCK_ZSTD`:
+//! * Tight `CommonPlaneBlock.universe = max_local + 1` computed from active subjects and carriers.
+//! * Zero-clone borrowing via [`CommonSiteRef`] and [`CommonPlaneBlock::encode_refs`].
+//! * Independent per-block Zstd-3 compression (`WZB` envelope when smaller than raw) on each
+//!   `32`-site `WCMP` block and `< 32 KiB` `RareMiniBlock`, preserving single-block `GetRange`
+//!   partial reads and 100% backward compatibility with legacy uncompressed `WSTP` tiles.
 
 use std::collections::HashMap;
 
 use croaring::Bitmap;
 use warptile_codec::{
-    CommonPlaneBlock, CommonSitePosting, RareMiniBlock, RarePlaneCodec, RareSiteEntry,
+    CommonBlockWireRecord, CommonPlaneBlock, CommonSiteRef, RareMiniBlock, RarePlaneCodec,
+    RareSiteEntry, compress_plane_block, is_compressed_plane_block,
 };
-use warptile_core::CoreError;
-use warptile_core::STRIPE_WIDTH;
 use warptile_core::wire::{WireCursor, WireWriter};
+use warptile_core::{CoreError, STRIPE_WIDTH};
 
 use crate::bitset::StripeBitset;
 use crate::planes::{PBWT_BLOCK_SITES, PlaneKind, SitePlane};
-use crate::wirefmt::{len_u32, read_count, to_usize, write_count};
+pub(crate) use crate::planes_wire_dir::{
+    BlockDirEntry, FLAG_BLOCK_ZSTD, FLAG_ORDER_ASCENDING, FLAG_SPLIT_DIR, ParsedWstpDir,
+    SITES_WIRE_TAG, SplitDirInputs, encode_split_dir_bytes, parse_wstp_full,
+    parse_wstp_split_dir_prefix, split_dir_header_len,
+};
+use crate::wirefmt::{len_u32, to_usize};
 
-pub(crate) const SITES_WIRE_TAG: [u8; 4] = *b"WSTP";
-pub(crate) const FLAG_ORDER_ASCENDING: u8 = 1 << 0;
-pub(crate) const FLAG_SPLIT_DIR: u8 = 1 << 1;
-
-/// One block directory entry `(first_allele_idx, last_allele_idx, rel_offset, byte_len)`.
-pub(crate) type BlockDirEntry = (u32, u32, u32, u32);
-
-/// Parsed `WSTP` directory (offsets relative to the start of the `WSTP` payload, after its outer
-/// `u32` byte-length prefix).
-#[derive(Debug, Clone)]
-pub(crate) struct ParsedWstpDir {
-    pub(crate) explicit_order: Option<Vec<u32>>,
-    pub(crate) empty_idxs: Vec<u32>,
-    pub(crate) common_dir: Vec<BlockDirEntry>,
-    pub(crate) common_payload_off: usize,
-    pub(crate) common_payload_len: usize,
-    pub(crate) rare_count: usize,
-    pub(crate) gq_flags: Vec<u8>,
-    pub(crate) rare_dir: Vec<BlockDirEntry>,
-    pub(crate) rare_payload_off: usize,
-    pub(crate) rare_payload_len: usize,
-}
-
-/// Returns the total byte length of the `WSTP` directory header (`4 + 1 + 4 + dir_len`) when
-/// `FLAG_SPLIT_DIR` is set, or `None` if `wstp_bytes` is legacy (non-split).
-pub(crate) fn split_dir_header_len(wstp_bytes: &[u8]) -> Result<Option<usize>, CoreError> {
-    let mut cur = WireCursor::new(wstp_bytes);
-    if cur.read_array::<4>()? != SITES_WIRE_TAG {
-        return Err(CoreError::Codec("invalid site section magic".to_owned()));
-    }
-    let flags = cur.read_u8()?;
-    if flags & !(FLAG_ORDER_ASCENDING | FLAG_SPLIT_DIR) != 0 {
-        return Err(CoreError::Codec(format!("unknown site flags {flags:#04x}")));
-    }
-    if flags & FLAG_SPLIT_DIR == 0 {
-        return Ok(None);
-    }
-    let dir_len = to_usize(cur.read_u32()?, "WSTP dir length")?;
-    let total = 9_usize
-        .checked_add(dir_len)
-        .ok_or(CoreError::IntegerOverflow {
-            context: "WSTP split directory end",
-        })?;
-    Ok(Some(total))
-}
-
-/// Parses the directory prefix of a `FLAG_SPLIT_DIR` `WSTP` payload without requiring the bulk
-/// `common_payload` or `rare_payload` bytes to be present in `wstp_prefix`.
-pub(crate) fn parse_wstp_split_dir_prefix(wstp_prefix: &[u8]) -> Result<ParsedWstpDir, CoreError> {
-    let mut cur = WireCursor::new(wstp_prefix);
-    if cur.read_array::<4>()? != SITES_WIRE_TAG {
-        return Err(CoreError::Codec("invalid site section magic".to_owned()));
-    }
-    let flags = cur.read_u8()?;
-    if flags & !(FLAG_ORDER_ASCENDING | FLAG_SPLIT_DIR) != 0 {
-        return Err(CoreError::Codec(format!("unknown site flags {flags:#04x}")));
-    }
-    if flags & FLAG_SPLIT_DIR == 0 {
+fn check_zstd_allowed(slice: &[u8], block_zstd: bool) -> Result<(), CoreError> {
+    if !block_zstd && is_compressed_plane_block(slice) {
         return Err(CoreError::Codec(
-            "WSTP payload lacks split-directory flag".to_owned(),
+            "compressed site block without FLAG_BLOCK_ZSTD".to_owned(),
         ));
     }
-    let dir_len = to_usize(cur.read_u32()?, "WSTP dir length")?;
-    let dir_bytes = cur.read_slice(dir_len)?;
-    let payload_base = 9_usize
-        .checked_add(dir_len)
-        .ok_or(CoreError::IntegerOverflow {
-            context: "WSTP payload base",
-        })?;
-    parse_split_dir_body(dir_bytes, flags & FLAG_ORDER_ASCENDING != 0, payload_base)
+    Ok(())
 }
 
-fn parse_split_dir_body(
-    dir_bytes: &[u8],
-    is_ascending: bool,
-    payload_base: usize,
-) -> Result<ParsedWstpDir, CoreError> {
-    let mut dcur = WireCursor::new(dir_bytes);
-    let explicit_order = if is_ascending {
-        None
-    } else {
-        let n = read_count(&mut dcur, 4, "site order count")?;
-        let mut ord = Vec::with_capacity(n);
-        for _ in 0..n {
-            ord.push(dcur.read_u32()?);
-        }
-        Some(ord)
-    };
-    let empty_count = read_count(&mut dcur, 4, "empty site count")?;
-    let mut empty_idxs = Vec::with_capacity(empty_count);
-    let mut prev_empty: Option<u32> = None;
-    for _ in 0..empty_count {
-        let idx = dcur.read_u32()?;
-        if prev_empty.is_some_and(|p| idx <= p) {
-            return Err(CoreError::Codec("empty site keys not ascending".to_owned()));
-        }
-        prev_empty = Some(idx);
-        empty_idxs.push(idx);
-    }
-
-    let common_blocks = read_count(&mut dcur, 16, "common block count")?;
-    let mut common_dir = Vec::with_capacity(common_blocks);
-    for _ in 0..common_blocks {
-        common_dir.push((
-            dcur.read_u32()?,
-            dcur.read_u32()?,
-            dcur.read_u32()?,
-            dcur.read_u32()?,
-        ));
-    }
-    let common_payload_len = to_usize(dcur.read_u32()?, "common payload len")?;
-
-    let rare_count = to_usize(dcur.read_u32()?, "rare site count")?;
-    let (gq_flags, rare_dir, rare_payload_len) = if rare_count > 0 {
-        let gq = dcur.read_slice(rare_count.div_ceil(8))?.to_vec();
-        let rb_count = read_count(&mut dcur, 16, "rare mini-block count")?;
-        let mut rdir = Vec::with_capacity(rb_count);
-        for _ in 0..rb_count {
-            rdir.push((
-                dcur.read_u32()?,
-                dcur.read_u32()?,
-                dcur.read_u32()?,
-                dcur.read_u32()?,
-            ));
-        }
-        let rlen = to_usize(dcur.read_u32()?, "rare payload len")?;
-        (gq, rdir, rlen)
-    } else {
-        (Vec::new(), Vec::new(), 0)
-    };
-    if !dcur.is_eof() {
-        return Err(CoreError::Codec(
-            "trailing bytes in WSTP split directory".to_owned(),
-        ));
-    }
-
-    let rare_payload_off =
-        payload_base
-            .checked_add(common_payload_len)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "WSTP rare payload offset",
-            })?;
-    Ok(ParsedWstpDir {
-        explicit_order,
-        empty_idxs,
-        common_dir,
-        common_payload_off: payload_base,
-        common_payload_len,
-        rare_count,
-        gq_flags,
-        rare_dir,
-        rare_payload_off,
-        rare_payload_len,
-    })
+pub(crate) fn decode_common_block(
+    slice: &[u8],
+    block_zstd: bool,
+) -> Result<CommonPlaneBlock, CoreError> {
+    check_zstd_allowed(slice, block_zstd)?;
+    CommonPlaneBlock::decode_wire(slice)
 }
 
-/// Parses a complete `WSTP` payload (either split-directory or legacy v1) into a unified
-/// [`ParsedWstpDir`] whose offsets point directly into `wstp_bytes`.
-pub(crate) fn parse_wstp_full(wstp_bytes: &[u8]) -> Result<ParsedWstpDir, CoreError> {
-    let mut cur = WireCursor::new(wstp_bytes);
-    if cur.read_array::<4>()? != SITES_WIRE_TAG {
-        return Err(CoreError::Codec("invalid site section magic".to_owned()));
-    }
-    let flags = cur.read_u8()?;
-    if flags & !(FLAG_ORDER_ASCENDING | FLAG_SPLIT_DIR) != 0 {
-        return Err(CoreError::Codec(format!("unknown site flags {flags:#04x}")));
-    }
-    let is_ascending = flags & FLAG_ORDER_ASCENDING != 0;
-    if flags & FLAG_SPLIT_DIR != 0 {
-        let dir_len = to_usize(cur.read_u32()?, "WSTP dir length")?;
-        let dir_bytes = cur.read_slice(dir_len)?;
-        let payload_base = cur.position();
-        let parsed = parse_split_dir_body(dir_bytes, is_ascending, payload_base)?;
-        let expected_end = parsed
-            .rare_payload_off
-            .checked_add(parsed.rare_payload_len)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "WSTP payload end",
-            })?;
-        if expected_end != wstp_bytes.len() {
-            return Err(CoreError::Codec(
-                "WSTP split payload length mismatch".to_owned(),
-            ));
-        }
-        return Ok(parsed);
-    }
-    parse_wstp_legacy(&mut cur, is_ascending)
+pub(crate) fn decode_common_records(
+    slice: &[u8],
+    block_zstd: bool,
+) -> Result<(u32, Vec<CommonBlockWireRecord>), CoreError> {
+    check_zstd_allowed(slice, block_zstd)?;
+    CommonPlaneBlock::decode_wire_records(slice)
 }
 
-fn parse_wstp_legacy(
-    cur: &mut WireCursor<'_>,
-    is_ascending: bool,
-) -> Result<ParsedWstpDir, CoreError> {
-    let explicit_order = if is_ascending {
-        None
-    } else {
-        let n = read_count(cur, 4, "site order count")?;
-        let mut ord = Vec::with_capacity(n);
-        for _ in 0..n {
-            ord.push(cur.read_u32()?);
-        }
-        Some(ord)
-    };
-    let empty_count = read_count(cur, 4, "empty site count")?;
-    let mut empty_idxs = Vec::with_capacity(empty_count);
-    let mut prev_empty: Option<u32> = None;
-    for _ in 0..empty_count {
-        let idx = cur.read_u32()?;
-        if prev_empty.is_some_and(|p| idx <= p) {
-            return Err(CoreError::Codec("empty site keys not ascending".to_owned()));
-        }
-        prev_empty = Some(idx);
-        empty_idxs.push(idx);
-    }
-    let common_blocks = read_count(cur, 16, "common block count")?;
-    let mut common_dir = Vec::with_capacity(common_blocks);
-    for _ in 0..common_blocks {
-        common_dir.push((
-            cur.read_u32()?,
-            cur.read_u32()?,
-            cur.read_u32()?,
-            cur.read_u32()?,
-        ));
-    }
-    let common_payload_len = to_usize(cur.read_u32()?, "common payload len")?;
-    let common_payload_off = cur.position();
-    let _ = cur.read_slice(common_payload_len)?;
-
-    let rare_count = read_count(cur, 1, "rare site count")?;
-    let (gq_flags, rare_dir, rare_payload_off, rare_payload_len) = if rare_count > 0 {
-        let gq = cur.read_slice(rare_count.div_ceil(8))?.to_vec();
-        let wrar_len = to_usize(cur.read_u32()?, "rare payload len")?;
-        let wrar_start = cur.position();
-        let wrar_slice = cur.read_slice(wrar_len)?;
-        let (entries, data_slice) = RarePlaneCodec::directory_entries(wrar_slice)?;
-        let data_rel = wrar_len.saturating_sub(data_slice.len());
-        let data_off = wrar_start
-            .checked_add(data_rel)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "legacy rare data offset",
-            })?;
-        let mut rdir = Vec::with_capacity(entries.len());
-        for (first, last, off, len) in entries {
-            rdir.push((
-                first,
-                last,
-                len_u32(off, "rare block offset")?,
-                len_u32(len, "rare block len")?,
-            ));
-        }
-        (gq, rdir, data_off, data_slice.len())
-    } else {
-        (Vec::new(), Vec::new(), cur.position(), 0)
-    };
-    if !cur.is_eof() {
-        return Err(CoreError::Codec("trailing bytes after WSTP".to_owned()));
-    }
-    Ok(ParsedWstpDir {
-        explicit_order,
-        empty_idxs,
-        common_dir,
-        common_payload_off,
-        common_payload_len,
-        rare_count,
-        gq_flags,
-        rare_dir,
-        rare_payload_off,
-        rare_payload_len,
-    })
+pub(crate) fn decode_rare_block(
+    slice: &[u8],
+    block_zstd: bool,
+) -> Result<RareMiniBlock, CoreError> {
+    check_zstd_allowed(slice, block_zstd)?;
+    RareMiniBlock::decode_wire(slice)
 }
 
-struct SplitDirInputs<'a> {
-    sites: &'a [SitePlane],
-    is_ascending: bool,
-    empty_idxs: &'a [u32],
-    common_dir: &'a [BlockDirEntry],
-    common_data_len: usize,
-    rare_has_gq: &'a [bool],
-    rare_dir: &'a [BlockDirEntry],
-    rare_data_len: usize,
+pub(crate) fn lookup_rare_block(
+    slice: &[u8],
+    allele_idx: u32,
+    block_zstd: bool,
+) -> Result<Option<RareSiteEntry>, CoreError> {
+    check_zstd_allowed(slice, block_zstd)?;
+    RareMiniBlock::lookup_in_wire(slice, allele_idx)
 }
 
-fn encode_split_dir_bytes(inp: &SplitDirInputs<'_>) -> Result<Vec<u8>, CoreError> {
-    let mut dir_w = WireWriter::new();
-    if !inp.is_ascending {
-        write_count(&mut dir_w, inp.sites.len(), "site order count")?;
-        for s in inp.sites {
-            dir_w.write_u32(s.allele_idx());
+fn compute_common_universe(active: &Bitmap, common_refs: &[CommonSiteRef<'_>]) -> u32 {
+    let mut max_id = active.maximum();
+    for site in common_refs {
+        if let Some(m) = site.carriers.maximum() {
+            max_id = Some(max_id.map_or(m, |cur| cur.max(m)));
         }
     }
-    write_count(&mut dir_w, inp.empty_idxs.len(), "empty site count")?;
-    for &idx in inp.empty_idxs {
-        dir_w.write_u32(idx);
-    }
-    write_count(&mut dir_w, inp.common_dir.len(), "common block count")?;
-    for &(first, last, off, len) in inp.common_dir {
-        dir_w.write_u32(first);
-        dir_w.write_u32(last);
-        dir_w.write_u32(off);
-        dir_w.write_u32(len);
-    }
-    dir_w.write_u32(len_u32(inp.common_data_len, "common payload len")?);
-
-    write_count(&mut dir_w, inp.rare_has_gq.len(), "rare site count")?;
-    if !inp.rare_has_gq.is_empty() {
-        let mut gq_flags = vec![0_u8; inp.rare_has_gq.len().div_ceil(8)];
-        for (i, &has) in inp.rare_has_gq.iter().enumerate() {
-            if has && let Some(byte) = gq_flags.get_mut(i / 8) {
-                *byte |= 1 << (i % 8);
-            }
-        }
-        dir_w.write_raw(&gq_flags);
-        write_count(&mut dir_w, inp.rare_dir.len(), "rare mini-block count")?;
-        for &(first, last, off, len) in inp.rare_dir {
-            dir_w.write_u32(first);
-            dir_w.write_u32(last);
-            dir_w.write_u32(off);
-            dir_w.write_u32(len);
-        }
-        dir_w.write_u32(len_u32(inp.rare_data_len, "rare payload len")?);
-    }
-    Ok(dir_w.into_bytes())
+    max_id
+        .map_or(1, |m| m.saturating_add(1))
+        .clamp(1, STRIPE_WIDTH)
 }
 
-/// Encodes all site planes of a modality section in `FLAG_SPLIT_DIR` `WSTP` layout via
-/// [`CommonPlaneBlock`] (`32`-site reset chunks) and [`RareMiniBlock`] (`< 32 KiB` mini-blocks).
-pub(crate) fn encode_sites(sites: &[SitePlane], w: &mut WireWriter) -> Result<(), CoreError> {
+/// Encodes all site planes of a modality section in `FLAG_SPLIT_DIR | FLAG_BLOCK_ZSTD` `WSTP`
+/// layout via [`CommonPlaneBlock`] (`32`-site reset chunks, tight `universe`, zero-clone refs)
+/// and [`RareMiniBlock`] (`< 32 KiB` mini-blocks), each independently Zstd-3 compressed.
+pub(crate) fn encode_sites(
+    sites: &[SitePlane],
+    active: &Bitmap,
+    w: &mut WireWriter,
+) -> Result<(), CoreError> {
+    encode_sites_with_options(sites, active, true, w)
+}
+
+pub(crate) fn encode_sites_with_options(
+    sites: &[SitePlane],
+    active: &Bitmap,
+    use_block_zstd: bool,
+    w: &mut WireWriter,
+) -> Result<(), CoreError> {
     let is_ascending = sites
         .windows(2)
         .all(|pair| matches!(pair, [a, b] if a.allele_idx() < b.allele_idx()));
@@ -362,7 +115,7 @@ pub(crate) fn encode_sites(sites: &[SitePlane], w: &mut WireWriter) -> Result<()
     }
 
     let mut empty_idxs: Vec<u32> = Vec::new();
-    let mut common_postings: Vec<CommonSitePosting> = Vec::new();
+    let mut common_refs: Vec<CommonSiteRef<'_>> = Vec::new();
     let mut rare_entries: Vec<RareSiteEntry> = Vec::new();
     let mut rare_has_gq: Vec<bool> = Vec::new();
 
@@ -373,24 +126,32 @@ pub(crate) fn encode_sites(sites: &[SitePlane], w: &mut WireWriter) -> Result<()
                 rare_entries.push(site.to_rare_entry()?);
                 rare_has_gq.push(!site.gq_bins().is_empty());
             }
-            (PlaneKind::Common, _) => common_postings.push(site.to_common_posting()),
+            (PlaneKind::Common, _) => common_refs.push(CommonSiteRef {
+                site_key: site.allele_idx(),
+                carriers: site.carriers(),
+                hom_alt: site.hom_alt(),
+                phased: site.phased(),
+                pass: site.pass(),
+            }),
         }
     }
 
+    let universe = compute_common_universe(active, &common_refs);
     let block_stride = usize::try_from(PBWT_BLOCK_SITES).unwrap_or(32);
     let mut common_data = WireWriter::new();
     let mut common_dir: Vec<BlockDirEntry> = Vec::new();
-    for chunk in common_postings.chunks(block_stride) {
+    for chunk in common_refs.chunks(block_stride) {
         let first = chunk.first().map_or(0, |s| s.site_key);
         let last = chunk.last().map_or(0, |s| s.site_key);
-        let block = CommonPlaneBlock {
-            universe: STRIPE_WIDTH,
-            sites: chunk.to_vec(),
+        let raw = CommonPlaneBlock::encode_refs(universe, chunk)?.bytes;
+        let stored = if use_block_zstd {
+            compress_plane_block(&raw)?
+        } else {
+            raw
         };
-        let bytes = block.encode_wire()?;
         let off = len_u32(common_data.len(), "common block offset")?;
-        let len = len_u32(bytes.len(), "common block len")?;
-        common_data.write_raw(&bytes);
+        let len = len_u32(stored.len(), "common block len")?;
+        common_data.write_raw(&stored);
         common_dir.push((first, last, off, len));
     }
 
@@ -398,12 +159,17 @@ pub(crate) fn encode_sites(sites: &[SitePlane], w: &mut WireWriter) -> Result<()
     let mut rare_dir: Vec<BlockDirEntry> = Vec::new();
     if !rare_entries.is_empty() {
         for block in RarePlaneCodec::pack_miniblocks(&rare_entries)? {
-            let bytes = block.encode_wire()?;
+            let raw = block.encode_wire()?;
+            let stored = if use_block_zstd {
+                compress_plane_block(&raw)?
+            } else {
+                raw
+            };
             let first = block.entries.first().map_or(0, RareSiteEntry::site_key);
             let last = block.entries.last().map_or(0, RareSiteEntry::site_key);
             let off = len_u32(rare_data.len(), "rare mini-block offset")?;
-            let len = len_u32(bytes.len(), "rare mini-block len")?;
-            rare_data.write_raw(&bytes);
+            let len = len_u32(stored.len(), "rare mini-block len")?;
+            rare_data.write_raw(&stored);
             rare_dir.push((first, last, off, len));
         }
     }
@@ -425,7 +191,8 @@ pub(crate) fn encode_sites(sites: &[SitePlane], w: &mut WireWriter) -> Result<()
             FLAG_ORDER_ASCENDING
         } else {
             0
-        };
+        }
+        | if use_block_zstd { FLAG_BLOCK_ZSTD } else { 0 };
     w.write_u8(flags);
     w.write_u32(len_u32(dir_bytes.len(), "WSTP dir length")?);
     w.write_raw(&dir_bytes);
@@ -449,7 +216,7 @@ pub(crate) fn slice_block<'a>(
         .ok_or_else(|| CoreError::Codec(format!("{context} out of payload bounds")))
 }
 
-/// Decodes all sites written by [`encode_sites`] (or legacy `WSTP` v1).
+/// Decodes all sites written by [`encode_sites`] (or legacy `WSTP` v1 / uncompressed split).
 pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, CoreError> {
     let wstp_bytes = cur.read_slice(cur.remaining())?;
     let parsed = parse_wstp_full(wstp_bytes)?;
@@ -477,8 +244,8 @@ pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, C
             ));
         }
         prev_common_last = Some(last);
-        let decoded =
-            CommonPlaneBlock::decode_wire(slice_block(common_payload, off, len, "common block")?)?;
+        let block_slice = slice_block(common_payload, off, len, "common block")?;
+        let decoded = decode_common_block(block_slice, parsed.block_zstd)?;
         if decoded.sites.first().map(|s| s.site_key) != Some(first)
             || decoded.sites.last().map(|s| s.site_key) != Some(last)
         {
@@ -505,12 +272,8 @@ pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, C
             .ok_or_else(|| CoreError::Codec("rare payload out of bounds".to_owned()))?;
         let mut rare_entries = Vec::with_capacity(parsed.rare_count);
         for &(first, last, off, len) in &parsed.rare_dir {
-            let block = RareMiniBlock::decode_wire(slice_block(
-                rare_payload,
-                off,
-                len,
-                "rare mini-block",
-            )?)?;
+            let mb_slice = slice_block(rare_payload, off, len, "rare mini-block")?;
+            let block = decode_rare_block(mb_slice, parsed.block_zstd)?;
             if block.entries.first().map(RareSiteEntry::site_key) != Some(first)
                 || block.entries.last().map(RareSiteEntry::site_key) != Some(last)
             {
@@ -576,8 +339,8 @@ pub(crate) fn lookup_site_carriers_in_wire(
         let common_payload = wstp_bytes
             .get(parsed.common_payload_off..parsed.common_payload_off + parsed.common_payload_len)
             .ok_or_else(|| CoreError::Codec("common payload out of bounds".to_owned()))?;
-        let block =
-            CommonPlaneBlock::decode_wire(slice_block(common_payload, off, len, "common block")?)?;
+        let block_slice = slice_block(common_payload, off, len, "common block")?;
+        let block = decode_common_block(block_slice, parsed.block_zstd)?;
         if let Some(site) = block.site(allele_idx) {
             hom_out.fill_from_roaring(&site.hom_alt)?;
             let het = site.carriers.andnot(&site.hom_alt);
@@ -596,7 +359,7 @@ pub(crate) fn lookup_site_carriers_in_wire(
             .get(parsed.rare_payload_off..parsed.rare_payload_off + parsed.rare_payload_len)
             .ok_or_else(|| CoreError::Codec("rare payload out of bounds".to_owned()))?;
         let mb_slice = slice_block(rare_payload, off, len, "rare mini-block")?;
-        if let Some(entry) = RareMiniBlock::lookup_in_wire(mb_slice, allele_idx)? {
+        if let Some(entry) = lookup_rare_block(mb_slice, allele_idx, parsed.block_zstd)? {
             for rank in 0..entry.carrier_count() {
                 if let Some(&subj) = entry.carriers().get(rank) {
                     let local = warptile_core::LocalSubjectId(subj);

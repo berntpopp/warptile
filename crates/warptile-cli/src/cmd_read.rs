@@ -227,6 +227,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
     Ok(json!({
         "committed_seq": summary.committed_seq.map(|s| s.0),
         "epoch": snap.epoch.0,
+        "storage_profile": engine.storage_profile().as_str(),
         "encrypted": keyring.is_some(),
         "active_callsets": summary.active_callsets,
         "total_callsets": summary.total_callsets,

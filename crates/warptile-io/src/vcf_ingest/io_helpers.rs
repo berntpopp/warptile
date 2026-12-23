@@ -170,6 +170,12 @@ pub(super) fn finalize_capsules(
         }
         return Ok(out);
     }
+    if let Some(cryptor) = cryptor
+        && capsules.len() > 1
+    {
+        let subjects: Vec<GlobalSubjectId> = capsules.iter().map(|(_, d)| d.subject).collect();
+        let _ = cryptor.provision_subjects_batch(&subjects)?;
+    }
     capsules
         .into_par_iter()
         .map(|(sample_name, data)| {

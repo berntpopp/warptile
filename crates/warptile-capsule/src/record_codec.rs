@@ -234,7 +234,7 @@ pub const fn partition_byte(partition: PartitionKind) -> u8 {
     }
 }
 
-fn put_gt(w: &mut WireWriter, gt: &GenotypeCall) -> Result<(), CoreError> {
+pub(crate) fn put_gt(w: &mut WireWriter, gt: &GenotypeCall) -> Result<(), CoreError> {
     put_len(w, gt.alleles.len())?;
     for allele in &gt.alleles {
         w.write_varint_u64(allele.map_or(0, |a| u64::from(a) + 1));
@@ -243,7 +243,7 @@ fn put_gt(w: &mut WireWriter, gt: &GenotypeCall) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn get_gt(cur: &mut WireCursor<'_>) -> Result<GenotypeCall, CoreError> {
+pub(crate) fn get_gt(cur: &mut WireCursor<'_>) -> Result<GenotypeCall, CoreError> {
     let n = get_len(cur, 1)?;
     let mut alleles = Vec::with_capacity(n);
     for _ in 0..n {
@@ -259,7 +259,7 @@ fn get_gt(cur: &mut WireCursor<'_>) -> Result<GenotypeCall, CoreError> {
     Ok(GenotypeCall { alleles, phased })
 }
 
-fn put_phase(w: &mut WireWriter, phase: &PhaseInfo) -> Result<(), CoreError> {
+pub(crate) fn put_phase(w: &mut WireWriter, phase: &PhaseInfo) -> Result<(), CoreError> {
     w.write_u8(u8::from(phase.phased) | (u8::from(phase.phase_set.is_some()) << 1));
     if let Some(ps) = phase.phase_set {
         w.write_varint_u64(u64::from(ps));
@@ -268,7 +268,7 @@ fn put_phase(w: &mut WireWriter, phase: &PhaseInfo) -> Result<(), CoreError> {
     put_u32_list(w, &phase.pso)
 }
 
-fn get_phase(cur: &mut WireCursor<'_>) -> Result<PhaseInfo, CoreError> {
+pub(crate) fn get_phase(cur: &mut WireCursor<'_>) -> Result<PhaseInfo, CoreError> {
     let bits = cur.read_u8()?;
     if bits & !0x03 != 0 {
         return Err(CoreError::Codec(format!("invalid phase bits {bits:#04x}")));
@@ -286,7 +286,10 @@ fn get_phase(cur: &mut WireCursor<'_>) -> Result<PhaseInfo, CoreError> {
     })
 }
 
-fn put_local_alleles(w: &mut WireWriter, la: &LocalAlleleProjection) -> Result<(), CoreError> {
+pub(crate) fn put_local_alleles(
+    w: &mut WireWriter,
+    la: &LocalAlleleProjection,
+) -> Result<(), CoreError> {
     put_u16_list(w, &la.laa)?;
     put_u32_list(w, &la.lad)?;
     put_u16_list(w, &la.lpl)?;
@@ -298,7 +301,9 @@ fn put_local_alleles(w: &mut WireWriter, la: &LocalAlleleProjection) -> Result<(
     Ok(())
 }
 
-fn get_local_alleles(cur: &mut WireCursor<'_>) -> Result<LocalAlleleProjection, CoreError> {
+pub(crate) fn get_local_alleles(
+    cur: &mut WireCursor<'_>,
+) -> Result<LocalAlleleProjection, CoreError> {
     let laa = get_u16_list(cur)?;
     let lad = get_u32_list(cur)?;
     let lpl = get_u16_list(cur)?;
@@ -315,7 +320,7 @@ fn get_local_alleles(cur: &mut WireCursor<'_>) -> Result<LocalAlleleProjection, 
     })
 }
 
-fn decode_ploidy(byte: u8) -> Result<PloidyException, CoreError> {
+pub(crate) fn decode_ploidy(byte: u8) -> Result<PloidyException, CoreError> {
     match byte {
         0 => Ok(PloidyException::ZeroCopy),
         1 => Ok(PloidyException::Haploid),

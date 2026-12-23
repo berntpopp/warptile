@@ -126,4 +126,71 @@ pub trait EnvelopeCryptor: Send + Sync {
 
     /// Returns `true` if `subject`'s key has been permanently shredded.
     fn is_shredded(&self, subject: GlobalSubjectId) -> bool;
+
+    /// Pre-provisions active KEKs for a batch of subjects in one atomic persistence operation,
+    /// eliminating per-subject lock contention and repeated `fsync` storms during bulk ingest.
+    ///
+    /// Returns the number of newly provisioned subjects. Default implementations are a no-op.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::CryptoShredded`] if any subject was permanently shredded, or
+    /// [`CoreError::Storage`] on keyring persistence errors.
+    fn provision_subjects_batch(&self, _subjects: &[GlobalSubjectId]) -> Result<usize, CoreError> {
+        Ok(0)
+    }
+}
+
+/// Storage fidelity and axis-retention profile for a Warptile store or ingest batch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StorageProfile {
+    /// Dual-axis Lossless Clinical mode: encrypted Axis 1 `.warp`/`.blob` capsules plus Axis 2+3
+    /// `.wtl` Super-Tiles and exact `.wtl.col` sidecars.
+    #[default]
+    ClinicalDual,
+    /// Dual-axis Quantized Biobank mode: quantized Axis 1 `.warp`/`.blob` v2 dictionary packs plus
+    /// Axis 2+3 `.wtl` Super-Tiles and `.wtl.col` sidecars.
+    BiobankDual,
+    /// `bcftools`-equivalent locus-major mode: skips Axis 1 `.blob` capsule packs while preserving
+    /// full Axis 2+3 `.wtl` Super-Tiles, 4-band BSI callability, and `.wtl.col` quality attributes.
+    LocusBcf,
+    /// `PLINK 2`-equivalent locus-major GT-only mode: skips Axis 1 `.blob` packs and `.wtl.col`
+    /// sidecars, keeping Axis 2+3 `.wtl` genotypes, phase, and callability masks.
+    LocusGt,
+}
+
+impl StorageProfile {
+    /// Returns `true` if Axis 1 `.warp`/`.blob` sample-major capsules are retained.
+    #[must_use]
+    pub const fn has_axis1_capsules(self) -> bool {
+        matches!(self, Self::ClinicalDual | Self::BiobankDual)
+    }
+
+    /// Returns `true` if detached `.wtl.col` exact-call attribute sidecars should be materialized.
+    #[must_use]
+    pub const fn has_aux_column(self) -> bool {
+        !matches!(self, Self::LocusGt)
+    }
+
+    /// Returns `true` if this profile stores only locus-major Axis 2+3 hardcalls and callability.
+    #[must_use]
+    pub const fn is_gt_only(self) -> bool {
+        matches!(self, Self::LocusGt)
+    }
+
+    /// Returns `true` if this profile skips Axis 1 `.blob` packs (`LocusBcf` or `LocusGt`).
+    #[must_use]
+    pub const fn is_locus_only(self) -> bool {
+        !self.has_axis1_capsules()
+    }
+
+    /// Canonical kebab-case CLI/JSON identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClinicalDual => "clinical-dual",
+            Self::BiobankDual => "biobank-dual",
+            Self::LocusBcf => "locus-bcf",
+            Self::LocusGt => "locus-gt",
+        }
+    }
 }

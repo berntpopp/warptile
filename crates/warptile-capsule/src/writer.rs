@@ -45,6 +45,31 @@ impl WarpCapsuleWriter {
         chunk::stitch_chunks(data, chunks, None, true)
     }
 
+    /// Serializes `data` using legacy contig-group v1 payloads for backward-compatibility testing
+    /// and cross-version compression benchmarking.
+    ///
+    /// # Errors
+    /// Same as [`Self::write`].
+    pub fn write_legacy_v1(
+        data: &WarpCapsuleData,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+    ) -> Result<Vec<u8>, CoreError> {
+        let mut next_chunk_ord = BTreeMap::new();
+        let chunks = chunk::seal_chunks_from_data_v1(data, cryptor, false, &mut next_chunk_ord)?;
+        chunk::stitch_chunks(data, chunks, cryptor, false)
+    }
+
+    /// Serializes `data` with [`crate::MODE_FLAG_RAW_SECTIONS`] using legacy contig-group v1
+    /// payloads for cross-version `.blob` v2 dictionary benchmarking.
+    ///
+    /// # Errors
+    /// Same as [`Self::write_raw_sections`].
+    pub fn write_raw_sections_legacy_v1(data: &WarpCapsuleData) -> Result<Vec<u8>, CoreError> {
+        let mut next_chunk_ord = BTreeMap::new();
+        let chunks = chunk::seal_chunks_from_data_v1(data, None, true, &mut next_chunk_ord)?;
+        chunk::stitch_chunks(data, chunks, None, true)
+    }
+
     /// Groups `data` by contig, encodes each group in `data.mode`, and seals it once into a
     /// [`SealedContigChunk`] without wrapping full capsule headers or footers.
     ///

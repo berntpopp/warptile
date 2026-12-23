@@ -12,7 +12,7 @@ use warptile_catalog::{
 };
 use warptile_core::{
     CallsetId, CoordSystemDigest, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
-    PartitionKind, SexKaryotype,
+    PartitionKind, SexKaryotype, StorageProfile,
 };
 use warptile_io::{
     IngestedCallset, RgfaGraph, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig,
@@ -32,6 +32,7 @@ pub(crate) struct ResolvedIngestParams {
     pub(crate) partition: PartitionKind,
     pub(crate) mode: CapsuleMode,
     pub(crate) karyotype: SexKaryotype,
+    pub(crate) storage_profile: StorageProfile,
 }
 
 pub(crate) async fn ingest_vcf_or_bcf_file(
@@ -52,18 +53,24 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         partition: params.partition,
         min_dp: engine.staged_snapshot().policy.min_dp,
         strip_cohort_info: args.bulk_load,
+        storage_profile: params.storage_profile,
     };
     if args.bulk_load {
         return ingest_vcf_bulk_streaming(engine, meta, cryptor, args, params, &options).await;
     }
 
+    let cap_cryptor = if params.storage_profile.is_locus_only() {
+        None
+    } else {
+        cryptor
+    };
     let ingested = if args.collapse_hom_ref {
         ingest_vcf_or_bcf_path_collapsing(
             &args.input,
             &options,
             &mut meta.headers,
             &mut meta.contigs,
-            cryptor,
+            cap_cryptor,
         )?
     } else {
         ingest_vcf_or_bcf_path(
@@ -71,7 +78,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
             &options,
             &mut meta.headers,
             &mut meta.contigs,
-            cryptor,
+            cap_cryptor,
         )?
     };
     apply_modality_scope_and_qc(
@@ -84,12 +91,13 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     )?;
     sync_contig_ploidy_kinds(engine, meta);
 
-    let per_callset = stream_ingested_callsets(engine, meta, ingested, params.karyotype).await?;
+    let per_callset = stream_ingested_callsets(engine, meta, ingested, params).await?;
     let snapshot = engine.flush().await?;
     meta.save()?;
     Ok(json!({
         "status": "ingested",
-        "encrypted": cryptor.is_some(),
+        "storage_profile": params.storage_profile.as_str(),
+        "encrypted": cap_cryptor.is_some(),
         "committed_seq": snapshot.seq.0,
         "callsets": per_callset,
     }))
@@ -118,13 +126,22 @@ async fn ingest_vcf_bulk_streaming(
     let mut session: Option<BulkWindowIngestSession> = None;
     let handle = tokio::runtime::Handle::current();
 
+    let stream_cfg = StreamingBulkConfig {
+        storage_profile: params.storage_profile,
+        ..StreamingBulkConfig::default()
+    };
+    let cap_cryptor = if params.storage_profile.is_locus_only() {
+        None
+    } else {
+        cryptor
+    };
     let output = stream_vcf_bulk_collapsing(
         &args.input,
         options,
         &mut meta.headers,
         &mut meta.contigs,
-        cryptor,
-        StreamingBulkConfig::default(),
+        cap_cryptor,
+        stream_cfg,
         |chunk| {
             let t_chunk = Instant::now();
             tokio::task::block_in_place(|| {
@@ -175,15 +192,13 @@ async fn ingest_vcf_bulk_streaming(
             params.karyotype,
         )?
     };
-    let report: BulkIngestReport = active_session
-        .finish_with_capsules(
-            engine,
-            output
-                .capsules
-                .into_iter()
-                .map(StreamedCapsule::into_payload_tuple),
-        )
-        .await?;
+    let report = finish_bulk_session(
+        active_session,
+        engine,
+        params.storage_profile,
+        output.capsules,
+    )
+    .await?;
 
     let t_meta_save = Instant::now();
     meta.save()?;
@@ -192,14 +207,36 @@ async fn ingest_vcf_bulk_streaming(
     Ok(format_bulk_streaming_response(
         &report,
         output.chunks_emitted,
-        cryptor.is_some(),
+        params.storage_profile,
+        cap_cryptor.is_some(),
         (parse_ms, stream_compact_ms, meta_index_ms, meta_save_ms),
     ))
+}
+
+async fn finish_bulk_session(
+    session: BulkWindowIngestSession,
+    engine: &mut WarptileEngine,
+    storage_profile: StorageProfile,
+    capsules: Vec<StreamedCapsule>,
+) -> Result<BulkIngestReport, CoreError> {
+    if storage_profile.is_locus_only() {
+        session.finish_locus_only(engine).await
+    } else {
+        session
+            .finish_with_capsules(
+                engine,
+                capsules
+                    .into_iter()
+                    .map(StreamedCapsule::into_payload_tuple),
+            )
+            .await
+    }
 }
 
 fn format_bulk_streaming_response(
     report: &BulkIngestReport,
     streaming_chunks: usize,
+    storage_profile: StorageProfile,
     encrypted: bool,
     timings_ms: (f64, f64, f64, f64),
 ) -> serde_json::Value {
@@ -207,6 +244,7 @@ fn format_bulk_streaming_response(
     json!({
         "status": "ingested",
         "bulk_load": true,
+        "storage_profile": storage_profile.as_str(),
         "streaming_chunks": streaming_chunks,
         "encrypted": encrypted,
         "committed_seq": report.committed_seq,
@@ -231,17 +269,18 @@ async fn stream_ingested_callsets(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
     ingested: Vec<IngestedCallset>,
-    karyotype: SexKaryotype,
+    params: ResolvedIngestParams,
 ) -> Result<Vec<serde_json::Value>, CoreError> {
     let mut per_callset = Vec::with_capacity(ingested.len());
     let bulk_indexed = ingested.len() > 1;
+    let skip_capsules = params.storage_profile.is_locus_only();
     if bulk_indexed {
-        meta.index_capsules_bulk(&ingested, karyotype);
+        meta.index_capsules_bulk(&ingested, params.karyotype);
     }
     for item in ingested {
-        engine.register_subject_karyotype(item.data.subject, karyotype);
+        engine.register_subject_karyotype(item.data.subject, params.karyotype);
         if !bulk_indexed {
-            meta.index_capsule(&item.sample_name, karyotype, &item.data);
+            meta.index_capsule(&item.sample_name, params.karyotype, &item.data);
         }
 
         let variant_ct = item.data.records.len();
@@ -252,7 +291,11 @@ async fn stream_ingested_callsets(
         let sid = item.data.subject.0;
         let sname = item.sample_name.clone();
 
-        let receipt = engine.ingest_callset(into_callset_submission(item)).await?;
+        let mut sub = into_callset_submission(item);
+        if skip_capsules {
+            sub.capsule_bytes.clear();
+        }
+        let receipt = engine.ingest_callset(sub).await?;
         per_callset.push(json!({
             "callset_id": cid,
             "subject_id": sid,
@@ -281,7 +324,11 @@ pub(crate) async fn ingest_rgfa_file(
     let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
     data.partition = params.partition;
     data.records = records;
-    let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
+    let capsule_bytes = if params.storage_profile.is_locus_only() {
+        Vec::new()
+    } else {
+        WarpCapsuleWriter::write(&data, cryptor)?
+    };
     apply_modality_scope_and_qc(
         engine,
         &mut meta.contigs,
@@ -307,7 +354,8 @@ pub(crate) async fn ingest_rgfa_file(
     Ok(json!({
         "status": "ingested",
         "format": "rgfa",
-        "encrypted": cryptor.is_some(),
+        "storage_profile": params.storage_profile.as_str(),
+        "encrypted": !params.storage_profile.is_locus_only() && cryptor.is_some(),
         "callset_id": params.callset_id.0,
         "nodes": graph.node_count(),
         "snarls": snarls.len(),
@@ -336,7 +384,11 @@ pub(crate) async fn ingest_gaf_file(
     let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
     data.partition = params.partition;
     data.records = records;
-    let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
+    let capsule_bytes = if params.storage_profile.is_locus_only() {
+        Vec::new()
+    } else {
+        WarpCapsuleWriter::write(&data, cryptor)?
+    };
     apply_modality_scope_and_qc(
         engine,
         &mut meta.contigs,
@@ -362,7 +414,8 @@ pub(crate) async fn ingest_gaf_file(
     Ok(json!({
         "status": "ingested",
         "format": "gaf",
-        "encrypted": cryptor.is_some(),
+        "storage_profile": params.storage_profile.as_str(),
+        "encrypted": !params.storage_profile.is_locus_only() && cryptor.is_some(),
         "callset_id": params.callset_id.0,
         "nodes_unchanged": graph.node_count(),
         "records": data.records.len(),

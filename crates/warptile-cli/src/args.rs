@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use warptile_capsule::CapsuleMode;
-use warptile_core::{ConsequenceClass, ModalitySlot, PartitionKind, SexKaryotype, VariantClass};
+use warptile_core::{
+    ConsequenceClass, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile, VariantClass,
+};
 
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
 #[derive(Debug, Parser)]
@@ -100,6 +102,9 @@ pub struct InitArgs {
     /// Initial catalog epoch (`0` by default).
     #[arg(long, default_value_t = 0)]
     pub epoch: u16,
+    /// Storage fidelity and axis-retention profile.
+    #[arg(long, value_enum, default_value_t = StorageProfileArg::ClinicalDual)]
+    pub profile: StorageProfileArg,
 }
 
 /// Arguments for `warptile ingest`.
@@ -132,6 +137,9 @@ pub struct IngestArgs {
     /// Capsule fidelity mode.
     #[arg(long, value_enum, default_value_t = CapsuleModeArg::Lossless)]
     pub mode: CapsuleModeArg,
+    /// Optional storage fidelity and axis-retention profile override (defaults to the store's profile).
+    #[arg(long, value_enum)]
+    pub profile: Option<StorageProfileArg>,
     /// Sex karyotype registered for the ingested subject(s).
     #[arg(long, value_enum, default_value_t = KaryotypeArg::Unknown)]
     pub karyotype: KaryotypeArg,
@@ -447,6 +455,30 @@ impl From<CapsuleModeArg> for CapsuleMode {
         match value {
             CapsuleModeArg::Lossless => Self::LosslessClinical,
             CapsuleModeArg::Quantized => Self::QuantizedBiobank,
+        }
+    }
+}
+
+/// Storage fidelity and axis-retention profile CLI enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StorageProfileArg {
+    /// Dual-axis Lossless Clinical mode (Axis 1 `.blob` + Axis 2+3 `.wtl` + `.wtl.col`).
+    ClinicalDual,
+    /// Dual-axis Quantized Biobank mode (quantized `.blob` + `.wtl` + `.wtl.col`).
+    BiobankDual,
+    /// `bcftools`-equivalent locus-major mode (skips Axis 1 `.blob`; keeps `.wtl` + `.wtl.col`).
+    LocusBcf,
+    /// `PLINK 2`-equivalent locus-major GT-only mode (skips Axis 1 `.blob` and `.wtl.col`).
+    LocusGt,
+}
+
+impl From<StorageProfileArg> for StorageProfile {
+    fn from(value: StorageProfileArg) -> Self {
+        match value {
+            StorageProfileArg::ClinicalDual => Self::ClinicalDual,
+            StorageProfileArg::BiobankDual => Self::BiobankDual,
+            StorageProfileArg::LocusBcf => Self::LocusBcf,
+            StorageProfileArg::LocusGt => Self::LocusGt,
         }
     }
 }

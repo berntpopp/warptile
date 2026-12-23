@@ -94,8 +94,10 @@ impl WarptileEngine {
                 });
             }
             let mut d = desc.clone();
-            if let Some(&new_pid) = pack_remap.get(&d.location.pack) {
-                d.location.pack = new_pid;
+            if let Some(loc) = &mut d.location
+                && let Some(&new_pid) = pack_remap.get(&loc.pack)
+            {
+                loc.pack = new_pid;
             }
             merged_parts.upsert_callset(d, &mut merged_dirty);
             merged_dirty.cs_buckets.insert(cid.0 >> CS_BUCKET_SHIFT);
@@ -212,6 +214,9 @@ impl WarptileEngine {
             if self.committed.qc_states.get(&k) != Some(qc) {
                 merged_snap.qc_states.insert(k, qc.clone());
             }
+        }
+        if cow_snap.storage_profile != self.committed.storage_profile {
+            merged_snap.storage_profile = cow_snap.storage_profile;
         }
 
         let known_segs: BTreeSet<String> = merged_snap

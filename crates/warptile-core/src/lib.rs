@@ -41,5 +41,6 @@ pub use records::{
 };
 pub use traits::{
     AssemblyCapsule, CompressedContigBlock, EnvelopeCryptor, FlaggerState, HaploidQvInterval,
+    StorageProfile,
 };
 pub use vcf45::{GenotypeCall, LocalAlleleProjection, PhaseInfo};

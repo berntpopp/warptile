@@ -12,12 +12,15 @@
 
 #[path = "engine_bulk_stream.rs"]
 mod stream;
+#[path = "engine_bulk_types.rs"]
+mod types;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use self::stream::{BulkCallsetMeta, BulkCapsulePayload, BulkWindowIngestSession};
+pub use self::stream::BulkWindowIngestSession;
+pub use self::types::{BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport};
 
 use bytes::Bytes;
 use object_store::path::Path;
@@ -43,29 +46,6 @@ use crate::tile_codec::{TileAuxData, classify_live_planes, extract_facts_from_ti
 
 /// Maximum concurrent `.wtl` / `.wtl.col` uploads during bulk compaction.
 const MAX_CONCURRENT_TILE_UPLOADS: usize = 16;
-
-/// Summary metrics returned by [`WarptileEngine::ingest_bulk_and_compact`].
-#[derive(Debug, Clone, Default)]
-pub struct BulkIngestReport {
-    /// Committed MVCC manifest snapshot sequence number.
-    pub committed_seq: u64,
-    /// Number of callsets ingested in the batch.
-    pub callset_count: usize,
-    /// Total variant records across all submitted callsets.
-    pub total_records: usize,
-    /// Total reference callability blocks across all submitted callsets.
-    pub total_ref_blocks: usize,
-    /// Total derived window facts folded directly into `.wtl` Super-Tiles.
-    pub total_added_events: u64,
-    /// Number of subject stripes compacted in this transaction.
-    pub compacted_stripes: usize,
-    /// Wall-clock milliseconds spent sealing capsules and uploading `.blob` packs.
-    pub seal_and_pack_ms: f64,
-    /// Wall-clock milliseconds spent deriving window facts and building `.wtl` tiles.
-    pub fact_and_compact_ms: f64,
-    /// Wall-clock milliseconds spent uploading `.wtl`/`.wtl.col` objects and committing CAS.
-    pub upload_and_commit_ms: f64,
-}
 
 struct TileUploadTask {
     stripe_idx: usize,
@@ -117,24 +97,31 @@ impl WarptileEngine {
         let (callset_count, total_records, total_ref_blocks) =
             self.validate_bulk_submissions(&submissions)?;
 
-        // Step B: Parallel capsule envelope sealing + concurrent .blob pack assembly & upload.
+        // Step B: Parallel capsule envelope sealing + concurrent .blob pack assembly & upload
+        // (skipped completely in locus-only mode when no capsule bytes are supplied).
         let t_seal = Instant::now();
-        let raw_capsules: Vec<(CallsetId, GlobalSubjectId, Vec<u8>)> = submissions
-            .iter_mut()
-            .map(|sub| {
-                (
-                    sub.callset_id,
-                    sub.subject,
-                    std::mem::take(&mut sub.capsule_bytes),
-                )
-            })
-            .collect();
-        let pack_items = seal_capsules_parallel(self.cryptor.as_ref(), raw_capsules)?;
-        let (locations, mut sealed_packs) = self.packs.append_capsules_batch(pack_items).await?;
-        if let Some(trailing) = self.packs.flush_open_pack().await? {
-            sealed_packs.push(trailing);
-        }
-        let callset_descs = build_callset_descriptors(&submissions, locations)?;
+        let locus_only_no_caps = self.storage_profile().is_locus_only()
+            && submissions.iter().all(|s| s.capsule_bytes.is_empty());
+        let (callset_descs, sealed_packs) = if locus_only_no_caps {
+            (build_locus_only_descriptors(&submissions), Vec::new())
+        } else {
+            let raw_capsules: Vec<(CallsetId, GlobalSubjectId, Vec<u8>)> = submissions
+                .iter_mut()
+                .map(|sub| {
+                    (
+                        sub.callset_id,
+                        sub.subject,
+                        std::mem::take(&mut sub.capsule_bytes),
+                    )
+                })
+                .collect();
+            let pack_items = seal_capsules_parallel(self.cryptor.as_ref(), raw_capsules)?;
+            let (locations, mut packs) = self.packs.append_capsules_batch(pack_items).await?;
+            if let Some(trailing) = self.packs.flush_open_pack().await? {
+                packs.push(trailing);
+            }
+            (build_callset_descriptors(&submissions, locations)?, packs)
+        };
         let seal_and_pack_ms = t_seal.elapsed().as_secs_f64() * 1000.0;
 
         // Step C: Parallel per-window fact derivation + direct .wtl compaction (zero MemWAL).
@@ -301,6 +288,7 @@ impl WarptileEngine {
             let current_generation = self.partitions.generation(stripe);
             let folded_lsn = wal_snap_lsn.max(self.partitions.folded_lsn(stripe));
 
+            let skip_aux = !self.storage_profile().has_aux_column();
             let compacted = compact_stripe_from_window_facts(
                 stripe,
                 current_generation,
@@ -308,6 +296,7 @@ impl WarptileEngine {
                 base_facts,
                 added_by_window,
                 &previous_planes,
+                skip_aux,
             )?;
             results.push((compacted, folded_lsn));
         }
@@ -413,6 +402,21 @@ impl WarptileEngine {
     }
 }
 
+fn build_locus_only_descriptors(submissions: &[CallsetSubmission]) -> Vec<CallsetDescriptor> {
+    submissions
+        .iter()
+        .map(|sub| CallsetDescriptor {
+            callset_id: sub.callset_id,
+            subject: sub.subject,
+            modality: sub.modality,
+            partition: sub.partition,
+            location: None,
+            status: CallsetStatus::Active,
+            header_template_sha256: sub.header_template_sha256,
+        })
+        .collect()
+}
+
 fn build_callset_descriptors(
     submissions: &[CallsetSubmission],
     locations: Vec<CapsuleLocation>,
@@ -432,7 +436,7 @@ fn build_callset_descriptors(
             subject: sub.subject,
             modality: sub.modality,
             partition: sub.partition,
-            location,
+            location: Some(location),
             status: CallsetStatus::Active,
             header_template_sha256: sub.header_template_sha256,
         })
@@ -456,6 +460,8 @@ fn seal_capsules_parallel(
             .map(|(cid, subject, raw)| seal_one_capsule(cryptor.as_ref(), cid, subject, raw))
             .collect()
     } else {
+        let subjects: Vec<GlobalSubjectId> = raw_capsules.iter().map(|&(_, s, _)| s).collect();
+        let _ = cryptor.provision_subjects_batch(&subjects)?;
         raw_capsules
             .into_par_iter()
             .map(|(cid, subject, raw)| seal_one_capsule(cryptor.as_ref(), cid, subject, raw))

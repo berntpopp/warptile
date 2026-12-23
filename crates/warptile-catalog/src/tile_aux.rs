@@ -1,14 +1,17 @@
-//! Compact binary + Zstd auxiliary fidelity metadata (`TileAuxData`, `MAGIC_TILE_AUX_V3`)
+//! Compact binary + Zstd auxiliary fidelity metadata (`TileAuxData`, `MAGIC_TILE_AUX_V4`)
 //! stored in a companion `.wtl.col` [`DetachedColumn`] whenever a tile contains Common-plane
 //! `GQ`s, non-multiple-of-5 `GQ`s, explicit `Band0` intervals, `origin_allele` spanning-deletion
 //! tags, or zero-dosage/`vaf: None` somatic records.
 //!
-//! Decoders transparently accept byte-shuffled columnar `WAUX\x03\x00\x00\x00`
-//! (`MAGIC_TILE_AUX_V3`), binary `WAUX\x02\x00\x00\x00` (`MAGIC_TILE_AUX_V2`), and legacy JSON
-//! `WAUX\x01\x00\x00\x00` (`MAGIC_TILE_AUX_V1`).
+//! Decoders transparently accept compact binary `WAUX\x04\x00\x00\x00` (`MAGIC_TILE_AUX_V4`),
+//! byte-shuffled columnar `WAUX\x03\x00\x00\x00` (`MAGIC_TILE_AUX_V3`), binary
+//! `WAUX\x02\x00\x00\x00` (`MAGIC_TILE_AUX_V2`), and legacy JSON `WAUX\x01\x00\x00\x00`
+//! (`MAGIC_TILE_AUX_V1`).
 
 #[path = "tile_aux_wire.rs"]
 mod wire;
+#[path = "tile_aux_wire_v4.rs"]
+mod wire_v4;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -20,11 +23,11 @@ use warptile_stripe::{ColumnValue, DetachedColumn, DetachedColumnKind};
 
 use crate::facts::{CallFact, StarFact};
 use crate::frame::{
-    MAGIC_TILE_AUX_V1, MAGIC_TILE_AUX_V2, MAGIC_TILE_AUX_V3, decode_frame, decode_json_frame,
-    encode_frame, map_as_vec,
+    MAGIC_TILE_AUX_V1, MAGIC_TILE_AUX_V2, MAGIC_TILE_AUX_V3, MAGIC_TILE_AUX_V4, decode_frame,
+    decode_json_frame, encode_frame, map_as_vec,
 };
 
-/// Zstd compression level for `MAGIC_TILE_AUX_V2`/`V3` binary payloads.
+/// Zstd compression level for `MAGIC_TILE_AUX_V2`/`V3`/`V4` binary payloads.
 const AUX_ZSTD_LEVEL: i32 = 3;
 
 thread_local! {
@@ -164,11 +167,36 @@ impl TileAuxData {
     }
 
     /// Encodes this metadata inside a genuine single-framed `.wtl.col` [`DetachedColumn`] using
-    /// byte-shuffled columnar Zstd-compressed `MAGIC_TILE_AUX_V3`.
+    /// compact binary Zstd-compressed `MAGIC_TILE_AUX_V4`.
     ///
     /// # Errors
     /// Returns framing, compression, or column encoding errors.
     pub fn encode_as_detached_column(
+        &self,
+        window: WindowId,
+        stripe: SubjectStripeId,
+        generation: u64,
+    ) -> Result<Vec<u8>, CoreError> {
+        let raw_binary = wire_v4::encode_binary_v4(self)?;
+        let compressed = compress_aux_zstd_tl(&raw_binary)?;
+        let cell_bytes = encode_frame(MAGIC_TILE_AUX_V4, &compressed)?;
+        let col = DetachedColumn::from_cells(
+            FieldId::ANNOTATION_BASE,
+            DetachedColumnKind::CustomBytes,
+            generation.max(1),
+            window,
+            stripe,
+            &[(0, ColumnValue::Bytes(&cell_bytes))],
+        )?;
+        col.encode()
+    }
+
+    /// Encodes this metadata using legacy `MAGIC_TILE_AUX_V3` framing (retained for backward
+    /// compatibility and compression-ratio verification).
+    ///
+    /// # Errors
+    /// Returns framing, compression, or column encoding errors.
+    pub fn encode_as_detached_column_v3(
         &self,
         window: WindowId,
         stripe: SubjectStripeId,
@@ -188,8 +216,8 @@ impl TileAuxData {
         col.encode()
     }
 
-    /// Decodes `TileAuxData` from a `.wtl.col` [`DetachedColumn`] payload (supporting v3
-    /// byte-shuffled columnar+Zstd, v2 binary+Zstd, and legacy v1 JSON frames).
+    /// Decodes `TileAuxData` from a `.wtl.col` [`DetachedColumn`] payload (supporting v4 compact
+    /// binary+Zstd, v3 byte-shuffled columnar+Zstd, v2 binary+Zstd, and legacy v1 JSON frames).
     ///
     /// # Errors
     /// Returns column, decompression, or frame decoding errors.
@@ -200,7 +228,12 @@ impl TileAuxData {
                 "missing auxiliary metadata cell in .wtl.col".to_owned(),
             ));
         };
-        if raw.starts_with(&MAGIC_TILE_AUX_V3) {
+        if raw.starts_with(&MAGIC_TILE_AUX_V4) {
+            let compressed = decode_frame(MAGIC_TILE_AUX_V4, raw)?;
+            let decompressed = zstd::stream::decode_all(compressed)
+                .map_err(|e| CoreError::Codec(format!("TileAuxData v4 zstd decompress: {e}")))?;
+            wire_v4::decode_binary_v4(&decompressed)
+        } else if raw.starts_with(&MAGIC_TILE_AUX_V3) {
             let compressed = decode_frame(MAGIC_TILE_AUX_V3, raw)?;
             let decompressed = zstd::stream::decode_all(compressed)
                 .map_err(|e| CoreError::Codec(format!("TileAuxData v3 zstd decompress: {e}")))?;
@@ -401,6 +434,52 @@ mod tests {
         assert_eq!(
             from_v2.get_exact_call_attr(ModalitySlot::SrsWgs, &uid, 42),
             Some((88, true))
+        );
+
+        // Verify v3 backward compatibility and v4 compression win over v3.
+        let uid2 = test_uid(20_000_260);
+        let uid3 = test_uid(20_000_270);
+        let uid4 = test_uid(20_000_280);
+        let mut rich = TileAuxData::default();
+        for local in 0_u16..600 {
+            // Const GQ (99) + all hom == false
+            rich.insert_exact_call_attr(ModalitySlot::SrsWgs, uid, local * 2, 99, false);
+            // Const GQ (42) + all hom == true
+            rich.insert_exact_call_attr(ModalitySlot::SrsWgs, uid2, local * 2 + 1, 42, true);
+            // Mixed GQ + mixed hom (1-bit packed)
+            rich.insert_exact_call_attr(
+                ModalitySlot::HiFiWgs,
+                uid3,
+                local,
+                u8::try_from(20 + (local % 79)).unwrap(),
+                local % 5 == 0,
+            );
+        }
+        for local in 0_u16..200 {
+            rich.star_facts.push(StarFact {
+                subject: GlobalSubjectId::from_stripe_and_local(
+                    SubjectStripeId(0),
+                    LocalSubjectId(local),
+                ),
+                modality: ModalitySlot::SrsWgs,
+                start_0based: 20_000_200,
+                end_0based_excl: 20_000_350,
+                is_hom: local % 7 == 0,
+                origin_allele: uid4,
+            });
+        }
+
+        let v3_col = rich.encode_as_detached_column_v3(win, stripe, 1).unwrap();
+        let v4_col = rich.encode_as_detached_column(win, stripe, 1).unwrap();
+        let dec_v3 = TileAuxData::decode_from_detached_column(&v3_col).unwrap();
+        let dec_v4 = TileAuxData::decode_from_detached_column(&v4_col).unwrap();
+        assert_eq!(dec_v3, rich);
+        assert_eq!(dec_v4, rich);
+        assert!(
+            v4_col.len() * 2 < v3_col.len(),
+            "expected WAUX v4 ({} B) to be materially smaller (< 50%) than WAUX v3 ({} B)",
+            v4_col.len(),
+            v3_col.len()
         );
     }
 }

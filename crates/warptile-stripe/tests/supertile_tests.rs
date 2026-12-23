@@ -219,7 +219,7 @@ fn supertile_wire_round_trip_with_full_crc_verification() {
         .section(SubjectStripeId(0), ModalitySlot::HiFiWgs)
         .unwrap();
     assert_eq!(hifi.witnesses.len(), 1);
-    assert_eq!(hifi.sites[1].gq_bins(), &[1, 15, 0, 5, 15]);
+    assert_eq!(hifi.sites[1].gq_bins(), &[5, 15, 0, 5, 15]);
 
     let mut body = bytes.clone();
     body[WTL_HEADER_LEN + 3] ^= 0x01;

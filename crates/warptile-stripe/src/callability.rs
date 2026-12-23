@@ -7,18 +7,22 @@
 
 use std::collections::BTreeMap;
 
-use croaring::{Bitmap, Portable};
+use croaring::Bitmap;
 pub use warptile_codec::{
-    ComplementBsiBuilder, ComplementBsiWindow, PlaneTransition, SUBBLOCKS_PER_WINDOW,
-    clip_interval_to_window, scope_window_ranges,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, ComplementBsiBuilder, ComplementBsiWindow, PlaneTransition,
+    SUBBLOCKS_PER_WINDOW, clip_interval_to_window, scope_window_ranges,
 };
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    AssayScope, CallabilityBand, CoreError, LocalSubjectId, STRIPE_WIDTH, WINDOW_SIZE_BP, WindowId,
+    AssayScope, CallabilityBand, CoreError, LocalSubjectId, WINDOW_SIZE_BP, WindowId,
 };
 
 use crate::bitset::StripeBitset;
-use crate::wirefmt::{check_local_bitmap, expect_eof, read_window, to_usize, write_window};
+pub(crate) use crate::callability_wire::{
+    EMPTY_PORTABLE_ROARING, decode_lazy_callability_at, decode_wbsi_blocks,
+    eval_wbsi_subblock_into, parse_wbsi_tag,
+};
+use crate::wirefmt::{check_local_bitmap, read_window, write_window};
 
 /// Width of one callability sub-block in base pairs (`4 kb`).
 pub const SUBBLOCK_BP: u32 = warptile_codec::SUBBLOCK_SIZE_BP;
@@ -75,7 +79,7 @@ pub struct CallabilityPlane {
     bsi: ComplementBsiWindow,
 }
 
-fn blank_subblock() -> CallabilitySubBlock {
+pub(crate) fn blank_subblock() -> CallabilitySubBlock {
     let empty = PolarBitmap {
         is_complement: false,
         stored: Bitmap::new(),
@@ -342,296 +346,4 @@ impl CallabilityPlane {
         let bsi = ComplementBsiWindow::decode_wire(raw)?;
         Ok(Self { window, bsi })
     }
-}
-
-/// Canonical 8-byte portable Roaring serialization of an empty bitmap.
-pub(crate) const EMPTY_PORTABLE_ROARING: [u8; 8] = [0x3a, 0x30, 0, 0, 0, 0, 0, 0];
-
-fn read_varint_slice<'a>(cur: &mut WireCursor<'a>) -> Result<&'a [u8], CoreError> {
-    let len_u64 = cur.read_varint_u64()?;
-    let len = usize::try_from(len_u64).map_err(|_| CoreError::IntegerOverflow {
-        context: "portable bitmap length",
-    })?;
-    cur.read_slice(len)
-}
-
-fn fill_polar_slice(
-    is_direct: bool,
-    raw_portable: &[u8],
-    active: &StripeBitset,
-    out: &mut StripeBitset,
-) -> Result<(), CoreError> {
-    if raw_portable == EMPTY_PORTABLE_ROARING {
-        if is_direct {
-            out.clear_all();
-        } else {
-            *out = active.clone();
-        }
-        return Ok(());
-    }
-    let bmp = decode_portable_slice(raw_portable)?;
-    if is_direct {
-        out.fill_from_roaring(&bmp)
-    } else {
-        *out = active.clone();
-        out.clear_from_roaring(&bmp)
-    }
-}
-
-fn decode_portable_slice(bytes: &[u8]) -> Result<Bitmap, CoreError> {
-    let bmp = Bitmap::try_deserialize::<Portable>(bytes)
-        .ok_or_else(|| CoreError::Codec("invalid portable Roaring bitmap".to_owned()))?;
-    if bmp.maximum().is_some_and(|m| m >= STRIPE_WIDTH) {
-        return Err(CoreError::Codec(
-            "BSI bitmap subject exceeds stripe width".to_owned(),
-        ));
-    }
-    Ok(bmp)
-}
-
-fn parse_wbsi_tag(tag: [u8; 4]) -> Result<bool, CoreError> {
-    if tag == *b"WBS2" {
-        Ok(true)
-    } else if tag == *b"WBSI" {
-        Ok(false)
-    } else {
-        Err(CoreError::Codec("expected WBSI/WBS2 tag".to_owned()))
-    }
-}
-
-fn read_v2_subblock_lens(
-    cur: &mut WireCursor<'_>,
-    mask: u16,
-    is_v2: bool,
-) -> Result<Vec<usize>, CoreError> {
-    if !is_v2 {
-        return Ok(Vec::new());
-    }
-    let count = usize::try_from(mask.count_ones()).unwrap_or(0);
-    let mut lens = Vec::with_capacity(count);
-    for _ in 0..count {
-        lens.push(to_usize(cur.read_u32()?, "BSI sub-block length")?);
-    }
-    Ok(lens)
-}
-
-/// Lazily extracts `(active, ref_pass)` at `pos_0based` from a serialized [`CallabilityPlane`]
-/// payload (`window | u32_len(WBSI/WBS2)`), skipping the 15 untouched `4 kb` sub-blocks and
-/// evaluating directly on [`StripeBitset`] without intermediate Roaring allocations.
-pub(crate) fn decode_lazy_callability_at(
-    cur: &mut WireCursor<'_>,
-    expected_window: WindowId,
-    pos_0based: u32,
-    min_band: CallabilityBand,
-    active_out: &mut StripeBitset,
-    ref_pass_out: &mut StripeBitset,
-) -> Result<(), CoreError> {
-    let window = read_window(cur)?;
-    if window != expected_window {
-        return Err(CoreError::Codec(
-            "callability plane window mismatch".to_owned(),
-        ));
-    }
-    let offset = window_offset_of(window, pos_0based)?;
-    let raw = cur.read_bytes_u32()?;
-    if raw.is_empty() {
-        active_out.clear_all();
-        ref_pass_out.clear_all();
-        return Ok(());
-    }
-    let mut bcur = WireCursor::new(raw);
-    let is_v2 = parse_wbsi_tag(bcur.read_array::<4>()?)?;
-    let active_bytes = read_varint_slice(&mut bcur)?;
-    if active_bytes == EMPTY_PORTABLE_ROARING {
-        active_out.clear_all();
-        ref_pass_out.clear_all();
-        return Ok(());
-    }
-    let active = decode_portable_slice(active_bytes)?;
-    active_out.fill_from_roaring(&active)?;
-    if min_band == CallabilityBand::Band0Uncallable {
-        *ref_pass_out = active_out.clone();
-        return Ok(());
-    }
-    let mask = bcur.read_u16()?;
-    if mask == 0 {
-        return Err(CoreError::Codec(
-            "in-scope BSI window without present sub-blocks".to_owned(),
-        ));
-    }
-    let mut lens_iter = read_v2_subblock_lens(&mut bcur, mask, is_v2)?.into_iter();
-    let target_idx = usize::from(offset) / 4096;
-    let mut target_body: Option<&[u8]> = None;
-    for i in 0..SUBBLOCKS_PER_WINDOW {
-        if (mask >> i) & 1 == 1 {
-            let body = if is_v2 {
-                let len = lens_iter
-                    .next()
-                    .ok_or_else(|| CoreError::Codec("missing BSI v2 sub-block len".to_owned()))?;
-                bcur.read_slice(len)?
-            } else {
-                bcur.read_bytes_u32()?
-            };
-            if i == target_idx {
-                target_body = Some(body);
-            }
-        }
-    }
-    expect_eof(&bcur, "WBSI payload")?;
-    let Some(body) = target_body else {
-        ref_pass_out.clear_all();
-        return Ok(());
-    };
-    eval_wbsi_subblock_into(body, target_idx, offset, min_band, active_out, ref_pass_out)
-}
-
-pub(crate) fn eval_wbsi_subblock_into(
-    body: &[u8],
-    target_idx: usize,
-    offset: u16,
-    min_band: CallabilityBand,
-    active: &StripeBitset,
-    out: &mut StripeBitset,
-) -> Result<(), CoreError> {
-    let mut sub = WireCursor::new(body);
-    let flags = sub.read_u8()?;
-    if flags > 3 {
-        return Err(CoreError::Codec(format!(
-            "invalid BSI polarity flags {flags}"
-        )));
-    }
-    let s0_bytes = read_varint_slice(&mut sub)?;
-    let s1_bytes = read_varint_slice(&mut sub)?;
-    let need_s0 = min_band != CallabilityBand::Band2Medium;
-    let mut s0 = Box::new(StripeBitset::new());
-    if need_s0 {
-        fill_polar_slice(flags & 1 != 0, s0_bytes, active, &mut s0)?;
-    }
-    fill_polar_slice(flags & 2 != 0, s1_bytes, active, out)?;
-
-    let t_count = to_usize(
-        u32::try_from(sub.read_varint_u64()?).unwrap_or(u32::MAX),
-        "BSI transition count",
-    )?;
-    let mut prev = u32::try_from(target_idx)
-        .unwrap_or(0)
-        .saturating_mul(SUBBLOCK_BP);
-    for _ in 0..t_count {
-        let gap = u32::try_from(sub.read_varint_u64()?).unwrap_or(0);
-        let pos = prev.saturating_add(gap);
-        if pos > u32::from(offset) {
-            break;
-        }
-        let pmask = sub.read_u8()?;
-        if pmask & 1 != 0 {
-            let d0 = read_varint_slice(&mut sub)?;
-            if need_s0 && d0 != EMPTY_PORTABLE_ROARING {
-                s0.xor_from_roaring(&decode_portable_slice(d0)?)?;
-            }
-        }
-        if pmask & 2 != 0 {
-            let d1 = read_varint_slice(&mut sub)?;
-            if d1 != EMPTY_PORTABLE_ROARING {
-                out.xor_from_roaring(&decode_portable_slice(d1)?)?;
-            }
-        }
-        prev = pos;
-    }
-    match min_band {
-        CallabilityBand::Band0Uncallable => *out = active.clone(),
-        CallabilityBand::Band1Low => out.or_inplace(&s0),
-        CallabilityBand::Band2Medium => {}
-        CallabilityBand::Band3HighPass => out.and_inplace(&s0),
-    }
-    out.and_inplace(active);
-    Ok(())
-}
-
-fn read_varint_portable_bitmap(cur: &mut WireCursor<'_>) -> Result<Bitmap, CoreError> {
-    let len = usize::try_from(cur.read_varint_u64()?).map_err(|_| CoreError::IntegerOverflow {
-        context: "portable bitmap length",
-    })?;
-    let bytes = cur.read_slice(len)?;
-    let bmp = decode_portable_slice(bytes)?;
-    if bmp.get_serialized_size_in_bytes::<Portable>() != bytes.len() {
-        return Err(CoreError::Codec(
-            "portable Roaring bitmap length mismatch".to_owned(),
-        ));
-    }
-    Ok(bmp)
-}
-
-fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>, CoreError> {
-    if raw.is_empty() {
-        return Ok(vec![blank_subblock(); SUBBLOCKS_PER_WINDOW]);
-    }
-    let mut cur = WireCursor::new(raw);
-    let is_v2 = parse_wbsi_tag(cur.read_array::<4>()?)?;
-    let active = read_varint_portable_bitmap(&mut cur)?;
-    let active_nonempty = !active.is_empty();
-    let mask = cur.read_u16()?;
-    let mut lens_iter = read_v2_subblock_lens(&mut cur, mask, is_v2)?.into_iter();
-    let mut out = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
-    for i in 0..SUBBLOCKS_PER_WINDOW {
-        if (mask >> i) & 1 == 0 {
-            out.push(blank_subblock());
-            continue;
-        }
-        let sub_bytes = if is_v2 {
-            let len = lens_iter
-                .next()
-                .ok_or_else(|| CoreError::Codec("missing BSI v2 sub-block len".to_owned()))?;
-            cur.read_slice(len)?
-        } else {
-            cur.read_bytes_u32()?
-        };
-        let mut sub = WireCursor::new(sub_bytes);
-        let flags = sub.read_u8()?;
-        let s0_stored = read_varint_portable_bitmap(&mut sub)?;
-        let s1_stored = read_varint_portable_bitmap(&mut sub)?;
-        // In WBSI/WBS2, flag bit k == 1 means stored directly; bit k == 0 means `active \ plane`.
-        let slice0 = PolarBitmap {
-            is_complement: active_nonempty && (flags & 1 == 0),
-            stored: s0_stored,
-        };
-        let slice1 = PolarBitmap {
-            is_complement: active_nonempty && (flags & 2 == 0),
-            stored: s1_stored,
-        };
-        let t_count = to_usize(
-            u32::try_from(sub.read_varint_u64()?).unwrap_or(u32::MAX),
-            "BSI transition count",
-        )?;
-        let block_start = u32::try_from(i).unwrap_or(0).saturating_mul(SUBBLOCK_BP);
-        let mut prev = block_start;
-        let mut deltas = Vec::with_capacity(t_count);
-        for _ in 0..t_count {
-            let gap = u32::try_from(sub.read_varint_u64()?).unwrap_or(0);
-            let pos = prev.saturating_add(gap);
-            let pmask = sub.read_u8()?;
-            let slice0_xor = if pmask & 1 != 0 {
-                read_varint_portable_bitmap(&mut sub)?
-            } else {
-                Bitmap::new()
-            };
-            let slice1_xor = if pmask & 2 != 0 {
-                read_varint_portable_bitmap(&mut sub)?
-            } else {
-                Bitmap::new()
-            };
-            let offset_in_block = u16::try_from(pos.saturating_sub(block_start)).unwrap_or(0);
-            deltas.push(BandDelta {
-                offset_in_block,
-                slice0_xor,
-                slice1_xor,
-            });
-            prev = pos;
-        }
-        out.push(CallabilitySubBlock {
-            slice0,
-            slice1,
-            deltas,
-        });
-    }
-    Ok(out)
 }

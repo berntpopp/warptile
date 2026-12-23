@@ -203,8 +203,8 @@ pub(crate) fn replay_tail_entries(
                             ref_count: 1,
                         });
                 }
-                if let Some(cap_bytes) = &reg.unsealed_capsule {
-                    packs.restore_open_capsule(reg.location, reg.callset_id, cap_bytes)?;
+                if let (Some(loc), Some(cap_bytes)) = (reg.location, &reg.unsealed_capsule) {
+                    packs.restore_open_capsule(loc, reg.callset_id, cap_bytes)?;
                 }
                 partitions.upsert_callset(
                     CallsetDescriptor {

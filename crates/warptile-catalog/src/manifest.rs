@@ -13,7 +13,7 @@ use warptile_core::wire::{MAGIC_MANIFEST_V1, WireCursor, WireWriter, verify_crc3
 use warptile_core::{
     AssayScope, CallabilityBand, CallsetId, CatalogEpochId, ContigId, ContigPloidyKind, CoreError,
     FieldId, GlobalSubjectId, ModalitySlot, ParIntervals, PartitionKind, SnapshotSeq,
-    SubjectStripeId, SuperTileId, WindowId,
+    StorageProfile, SubjectStripeId, SuperTileId, WindowId,
 };
 
 use crate::blob_pack::CapsuleLocation;
@@ -102,8 +102,9 @@ pub struct CallsetDescriptor {
     pub modality: ModalitySlot,
     /// Partition.
     pub partition: PartitionKind,
-    /// Capsule location.
-    pub location: CapsuleLocation,
+    /// Capsule location in the `.blob` tier (`None` for locus-only ingests).
+    #[serde(default)]
+    pub location: Option<CapsuleLocation>,
     /// Lifecycle status.
     pub status: CallsetStatus,
     /// Raw 32-byte SHA-256 of the deduplicated VCF header template (never 64-byte hex `String`).
@@ -290,6 +291,9 @@ pub struct ManifestSnapshot {
     pub next_wal_segment: u64,
     /// Locus query policy.
     pub policy: QueryPolicy,
+    /// Active storage fidelity and axis-retention profile.
+    #[serde(default)]
+    pub storage_profile: StorageProfile,
 }
 
 impl ManifestSnapshot {
@@ -315,6 +319,7 @@ impl ManifestSnapshot {
             last_lsn: 0,
             next_wal_segment: 0,
             policy: QueryPolicy::default(),
+            storage_profile: StorageProfile::default(),
         }
     }
 
@@ -448,5 +453,55 @@ mod tests {
 
         let json = snap.to_json_pretty().unwrap();
         assert_eq!(ManifestSnapshot::from_json(&json).unwrap(), snap);
+    }
+
+    #[test]
+    fn legacy_manifest_and_callset_descriptor_serde_compat() {
+        let snap = ManifestSnapshot::empty(CatalogEpochId(1), 1_700_000_000_000);
+        let mut val: serde_json::Value = serde_json::to_value(&snap).unwrap();
+        val.as_object_mut().unwrap().remove("storage_profile");
+        let legacy_snap: ManifestSnapshot = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy_snap.storage_profile, StorageProfile::ClinicalDual);
+
+        let bare_desc_json = r#"{
+            "callset_id": 7,
+            "subject": 42,
+            "modality": "SrsWgs",
+            "partition": "GermlineDiploid",
+            "location": { "pack": 3, "slot": 11 },
+            "status": "Active",
+            "header_template_sha256": null
+        }"#;
+        let desc: CallsetDescriptor = serde_json::from_str(bare_desc_json).unwrap();
+        assert_eq!(
+            desc.location,
+            Some(CapsuleLocation {
+                pack: warptile_core::BlobPackId(3),
+                slot: warptile_core::PackSlot(11),
+            })
+        );
+
+        let locus_only_json = r#"{
+            "callset_id": 8,
+            "subject": 43,
+            "modality": "SrsWgs",
+            "partition": "GermlineDiploid",
+            "location": null,
+            "status": "Active",
+            "header_template_sha256": null
+        }"#;
+        let locus_desc: CallsetDescriptor = serde_json::from_str(locus_only_json).unwrap();
+        assert_eq!(locus_desc.location, None);
+
+        let omitted_json = r#"{
+            "callset_id": 9,
+            "subject": 44,
+            "modality": "SrsWgs",
+            "partition": "GermlineDiploid",
+            "status": "Active",
+            "header_template_sha256": null
+        }"#;
+        let omitted_desc: CallsetDescriptor = serde_json::from_str(omitted_json).unwrap();
+        assert_eq!(omitted_desc.location, None);
     }
 }

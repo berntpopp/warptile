@@ -23,6 +23,8 @@ pub const MAGIC_TILE_AUX_V1: [u8; 8] = *b"WAUX\x01\x00\x00\x00";
 pub const MAGIC_TILE_AUX_V2: [u8; 8] = *b"WAUX\x02\x00\x00\x00";
 /// Magic header for byte-shuffled columnar Zstd-compressed `TileAuxData` inside `.wtl.col` (v3).
 pub const MAGIC_TILE_AUX_V3: [u8; 8] = *b"WAUX\x03\x00\x00\x00";
+/// Magic header for compact binary `TileAuxData` (per-group flags + 1-bit `hom` + binary `star_facts`) (v4).
+pub const MAGIC_TILE_AUX_V4: [u8; 8] = *b"WAUX\x04\x00\x00\x00";
 
 /// Converts a `serde_json` failure into [`CoreError::Codec`].
 pub(crate) fn json_err(err: &serde_json::Error) -> CoreError {

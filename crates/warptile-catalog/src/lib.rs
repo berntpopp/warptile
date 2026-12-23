@@ -58,11 +58,13 @@ pub use engine::{DEFAULT_MAX_SHARD_ENTRIES, DEFAULT_MAX_WAL_BYTES, EngineConfig,
 pub use engine_bulk::{
     BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport, BulkWindowIngestSession,
 };
+pub use engine_scrub::ShredScrubReport;
 pub use facts::{
     BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
     allele_graph_snarl_node, allele_linear_locus, derive_callset_facts, graph_snarl_window_pos,
     split_by_window,
 };
+pub use frame::MAGIC_TILE_AUX_V4;
 pub use kv::{
     CasStrategy, CatalogKvStore, InMemoryCatalogKv, KvValue, KvVersion, ObjectStoreCatalogKv,
 };

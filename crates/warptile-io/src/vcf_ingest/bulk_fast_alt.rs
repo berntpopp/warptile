@@ -13,9 +13,9 @@ use warptile_core::{
 };
 
 use super::VcfIngestOptions;
-use super::bulk::{SampleCallabilityRun, try_bridge_active_run};
+use super::bulk::{SampleCallabilityRun, normalize_band_for_profile, try_bridge_active_run};
 use super::bulk_parse::{FormatLayout, parse_u8_clamped, parse_u16_clamped, parse_u32_opt};
-use super::site::SiteContext;
+use super::site::{PrecomputedAlt, SiteContext};
 use crate::vcf_tags::TAG_LINE_ID;
 
 /// Raw colon-delimited subfield slices captured for a fast-path biallelic ALT sample.
@@ -36,13 +36,18 @@ enum FastField<T> {
 
 /// Returns `true` when `site` and `format` satisfy all preconditions for the biallelic ALT fast
 /// path (`REF` length 1, single non-symbolic ALT, germline diploid, no `END`/extra/phase/local
-/// tags).
+/// tags; in `StorageProfile::LocusGt`, non-phase extra and local-allele tags are skipped).
 pub(super) fn is_fast_alt_eligible(
     fast_eligible: bool,
     site: &SiteContext,
     format: &FormatLayout,
     options: &VcfIngestOptions,
 ) -> bool {
+    let tags_ok = if options.storage_profile.is_gt_only() {
+        format.has_no_phase_tags
+    } else {
+        format.has_no_extra_tags
+    };
     fast_eligible
         && site.old_to_new_allele.is_none()
         && site.effective_total_alts == 1
@@ -53,7 +58,7 @@ pub(super) fn is_fast_alt_eligible(
         && options.partition == PartitionKind::GermlineDiploid
         && !site.info_somatic
         && format.gt.is_some()
-        && format.has_no_extra_tags
+        && tags_ok
 }
 
 /// Parses standard diploid biallelic ALT `GT` strings without heap-scanning delimiters.
@@ -71,6 +76,10 @@ pub(super) fn parse_fast_biallelic_alt_gt(gt: &str) -> Option<GenotypeCall> {
 
 /// Emits a biallelic ALT [`CapsuleVariantRecord`] directly into `capsule` and bridges `run`.
 ///
+/// In `StorageProfile::LocusGt`, skips parsing and allocating `AD`/`PL`/`LAA`/`LAD`/`LPL`/`FILTER`
+/// (`gq = 99`, `dp = 0`, empty `filter` => `filter_pass = true`) and bridges using
+/// `CallabilityBand::Band3HighPass`.
+///
 /// Returns `false` (without mutating `capsule` or `run`) if `AD` or `PL` has non-standard arity
 /// so the caller falls back cleanly to `process_full_sample`.
 pub(super) fn emit_fast_biallelic_alt(
@@ -83,6 +92,12 @@ pub(super) fn emit_fast_biallelic_alt(
     let Some(alt) = site.precomputed_alts.first() else {
         return false;
     };
+    if options.storage_profile.is_gt_only() {
+        emit_gt_only_biallelic_alt(site, alt, tokens.gt, options.min_dp, capsule, run);
+        return true;
+    }
+    let phased = tokens.gt.phased;
+
     let ad_pair = match parse_fast_ad(tokens.ad) {
         FastField::Absent => None,
         FastField::Value(v) => Some(v),
@@ -94,36 +109,7 @@ pub(super) fn emit_fast_biallelic_alt(
         FastField::Fallback => return false,
     };
 
-    let (local_alleles, alt_depth) = match (ad_pair, pl_triple) {
-        (None, None) => (None, None),
-        (Some((ad0, ad1)), None) => (
-            Some(LocalAlleleProjection {
-                laa: vec![1],
-                lad: vec![ad0, ad1],
-                lpl: Vec::new(),
-                residual_pl: Vec::new(),
-            }),
-            Some(ad1),
-        ),
-        (None, Some([p0, p1, p2])) => (
-            Some(LocalAlleleProjection {
-                laa: vec![1],
-                lad: Vec::new(),
-                lpl: vec![p0, p1, p2],
-                residual_pl: Vec::new(),
-            }),
-            None,
-        ),
-        (Some((ad0, ad1)), Some([p0, p1, p2])) => (
-            Some(LocalAlleleProjection {
-                laa: vec![1],
-                lad: vec![ad0, ad1],
-                lpl: vec![p0, p1, p2],
-                residual_pl: Vec::new(),
-            }),
-            Some(ad1),
-        ),
-    };
+    let (local_alleles, alt_depth) = build_fast_local_projection(ad_pair, pl_triple);
 
     let dp = parse_u32_opt(tokens.dp).unwrap_or(0);
     let effective_dp = if dp > 0 {
@@ -133,7 +119,6 @@ pub(super) fn emit_fast_biallelic_alt(
     };
     let min_dp = parse_u32_opt(tokens.min_dp);
     let gq = parse_u8_clamped(tokens.gq);
-    let phased = tokens.gt.phased;
 
     let ext_tags = if site.info_ext_tags.is_empty() && site.line_tag.is_none() {
         Vec::new()
@@ -179,9 +164,93 @@ pub(super) fn emit_fast_biallelic_alt(
         ext_tags,
     });
 
-    let band = CallabilityBand::from_gq_dp(gq, min_dp.unwrap_or(effective_dp), options.min_dp);
+    let raw_band = CallabilityBand::from_gq_dp(gq, min_dp.unwrap_or(effective_dp), options.min_dp);
+    let band = normalize_band_for_profile(raw_band, options.storage_profile);
     try_bridge_active_run(site, band, effective_dp, gq, capsule, run);
     true
+}
+
+fn emit_gt_only_biallelic_alt(
+    site: &SiteContext,
+    alt: &PrecomputedAlt,
+    gt: GenotypeCall,
+    min_dp: u32,
+    capsule: &mut WarpCapsuleData,
+    run: &mut SampleCallabilityRun,
+) {
+    let phased = gt.phased;
+    capsule.records.push(CapsuleVariantRecord {
+        allele_uid: alt.allele_uid,
+        anchor: alt.anchor.clone(),
+        payload: alt.payload.clone(),
+        flags: alt.flags,
+        partition: PartitionKind::GermlineDiploid,
+        gt,
+        phase: PhaseInfo {
+            phased,
+            phase_set: None,
+            psl: Vec::new(),
+            pso: Vec::new(),
+        },
+        filter: Vec::new(),
+        gq: 99,
+        dp: 0,
+        alt_depth: None,
+        somatic_vaf: None,
+        heteroplasmy: None,
+        local_alleles: None,
+        source_alt_index: alt.alt_idx_1based,
+        record_id: site.record_id.clone(),
+        qual: None,
+        m5mc: None,
+        m5hmc: None,
+        ploidy_override: None,
+        ext_tags: Vec::new(),
+    });
+    try_bridge_active_run(
+        site,
+        CallabilityBand::Band3HighPass,
+        min_dp,
+        99,
+        capsule,
+        run,
+    );
+}
+
+fn build_fast_local_projection(
+    ad_pair: Option<(u32, u32)>,
+    pl_triple: Option<[u16; 3]>,
+) -> (Option<LocalAlleleProjection>, Option<u32>) {
+    match (ad_pair, pl_triple) {
+        (None, None) => (None, None),
+        (Some((ad0, ad1)), None) => (
+            Some(LocalAlleleProjection {
+                laa: vec![1],
+                lad: vec![ad0, ad1],
+                lpl: Vec::new(),
+                residual_pl: Vec::new(),
+            }),
+            Some(ad1),
+        ),
+        (None, Some([p0, p1, p2])) => (
+            Some(LocalAlleleProjection {
+                laa: vec![1],
+                lad: Vec::new(),
+                lpl: vec![p0, p1, p2],
+                residual_pl: Vec::new(),
+            }),
+            None,
+        ),
+        (Some((ad0, ad1)), Some([p0, p1, p2])) => (
+            Some(LocalAlleleProjection {
+                laa: vec![1],
+                lad: vec![ad0, ad1],
+                lpl: vec![p0, p1, p2],
+                residual_pl: Vec::new(),
+            }),
+            Some(ad1),
+        ),
+    }
 }
 
 /// Parses an optional biallelic `AD` subfield (`ref,alt`), falling back on non-biallelic arity.

@@ -10,14 +10,14 @@
 use std::collections::BTreeMap;
 
 use croaring::Bitmap;
-use warptile_codec::{
-    CommonBlockWireRecord, CommonCarriersWire, CommonPlaneBlock, HomAltWire, RareMiniBlock,
-    RareSiteEntry,
-};
+use warptile_codec::{CommonBlockWireRecord, CommonCarriersWire, HomAltWire, RareSiteEntry};
 use warptile_core::wire::WireCursor;
 use warptile_core::{CoreError, ModalitySlot, SubjectStripeId};
 
-use crate::planes_wire::{ParsedWstpDir, parse_wstp_full, slice_block};
+use crate::planes_wire::{
+    ParsedWstpDir, decode_common_records, decode_rare_block, lookup_rare_block, parse_wstp_full,
+    slice_block,
+};
 use crate::range_read::SectionSubToc;
 use crate::section::ModalitySection;
 use crate::supertile::FLAG_SECTION_SUBTOC;
@@ -387,12 +387,13 @@ pub fn score_batch_xw_wire<B: AsRef<[u8]>>(
             continue;
         }
         let block_slice = slice_block(common_payload, off, len, "common block")?;
-        let (_, records) = CommonPlaneBlock::decode_wire_records(block_slice)?;
+        let (universe, records) = decode_common_records(block_slice, parsed.block_zstd)?;
+        let eff_subjects = subject_count.min(usize::try_from(universe).unwrap_or(subject_count));
         score_common_block_compressed(
             &records,
             &weights_by_allele,
             n_traits,
-            subject_count,
+            eff_subjects,
             out_scores,
         )?;
     }
@@ -408,11 +409,11 @@ pub fn score_batch_xw_wire<B: AsRef<[u8]>>(
             };
             let mb = slice_block(rare_payload, off, len, "rare mini-block")?;
             if matched.next().is_none() {
-                if let Some(entry) = RareMiniBlock::lookup_in_wire(mb, first_key)? {
+                if let Some(entry) = lookup_rare_block(mb, first_key, parsed.block_zstd)? {
                     score_rare_entry(&entry, first_w, n_traits, subject_count, out_scores);
                 }
             } else {
-                let decoded = RareMiniBlock::decode_wire(mb)?;
+                let decoded = decode_rare_block(mb, parsed.block_zstd)?;
                 for entry in &decoded.entries {
                     if let Some(w) = weights_by_allele.get(&entry.site_key()) {
                         score_rare_entry(entry, w, n_traits, subject_count, out_scores);
@@ -529,7 +530,7 @@ fn gwas_rare_blocks(
         .ok_or_else(|| CoreError::Codec("rare payload out of bounds".to_owned()))?;
     for &(_, _, off, len) in &parsed.rare_dir {
         let mb = slice_block(rare_payload, off, len, "rare mini-block")?;
-        let block = RareMiniBlock::decode_wire(mb)?;
+        let block = decode_rare_block(mb, parsed.block_zstd)?;
         for entry in &block.entries {
             let mut dot = vec![0.0_f64; n_traits];
             for (rank, &subj) in entry.carriers().iter().enumerate() {
@@ -569,14 +570,18 @@ pub fn gwas_xty_wire<B: AsRef<[u8]>>(
     };
     let parsed = parse_wstp_full(wstp_slice)?;
 
-    let mut y_sum = vec![0.0_f64; n_traits];
-    if n_traits > 0 {
-        for row in phenotypes.chunks_exact(n_traits).take(subject_count) {
-            for (dst, &y) in y_sum.iter_mut().zip(row.iter()) {
-                *dst += y;
+    let sum_prefix = |limit: usize| -> Vec<f64> {
+        let mut s = vec![0.0_f64; n_traits];
+        if n_traits > 0 {
+            for row in phenotypes.chunks_exact(n_traits).take(limit) {
+                for (dst, &y) in s.iter_mut().zip(row.iter()) {
+                    *dst += y;
+                }
             }
         }
-    }
+        s
+    };
+    let y_sum = sum_prefix(subject_count);
 
     let mut out: Vec<(u32, Vec<f64>)> = Vec::with_capacity(
         parsed
@@ -594,13 +599,21 @@ pub fn gwas_xty_wire<B: AsRef<[u8]>>(
         .ok_or_else(|| CoreError::Codec("common payload out of bounds".to_owned()))?;
     for &(_, _, off, len) in &parsed.common_dir {
         let block_slice = slice_block(common_payload, off, len, "common block")?;
-        let (_, records) = CommonPlaneBlock::decode_wire_records(block_slice)?;
+        let (universe, records) = decode_common_records(block_slice, parsed.block_zstd)?;
+        let eff_subjects = subject_count.min(usize::try_from(universe).unwrap_or(subject_count));
+        let narrow_sum;
+        let block_y_sum = if eff_subjects < subject_count {
+            narrow_sum = sum_prefix(eff_subjects);
+            &narrow_sum
+        } else {
+            &y_sum
+        };
         gwas_common_block_compressed(
             &records,
             phenotypes,
-            &y_sum,
+            block_y_sum,
             n_traits,
-            subject_count,
+            eff_subjects,
             &mut out,
         )?;
     }

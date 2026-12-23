@@ -36,6 +36,7 @@ use crate::wire_ext::{
     portable_bytes, read_count, read_u16_gaps, read_varint_u32, read_varint_usize, u16s_to_bitmap,
     write_len, write_tag, write_u16_gaps,
 };
+use crate::zstd_block::{MAX_COMMON_BLOCK_RAW_BYTES, decompress_plane_block};
 use pbwt::{PbwtState, decode_pbwt_runs, encode_subset_plane, pbwt_payload, read_subset_plane};
 
 const COMMON_BLOCK_TAG: [u8; 4] = *b"WCMP";
@@ -90,6 +91,21 @@ pub struct CommonSitePosting {
     pub pass: Bitmap,
 }
 
+/// Borrowed view of one common site for zero-clone block encoding.
+#[derive(Debug, Clone, Copy)]
+pub struct CommonSiteRef<'a> {
+    /// Strictly increasing site key in anchor order (window offset or allele ordinal).
+    pub site_key: u32,
+    /// Carrier `LocalSubjectId`s.
+    pub carriers: &'a Bitmap,
+    /// Homozygous-alternate carriers (subset of `carriers`).
+    pub hom_alt: &'a Bitmap,
+    /// Phased carriers (subset of `carriers`).
+    pub phased: &'a Bitmap,
+    /// `FILTER == PASS` carriers (subset of `carriers`).
+    pub pass: &'a Bitmap,
+}
+
 impl CommonSitePosting {
     /// Creates a site with empty attribute planes.
     #[must_use]
@@ -100,6 +116,18 @@ impl CommonSitePosting {
             hom_alt: Bitmap::new(),
             phased: Bitmap::new(),
             pass: Bitmap::new(),
+        }
+    }
+
+    /// Returns a zero-clone borrowed view of this posting.
+    #[must_use]
+    pub const fn as_site_ref(&self) -> CommonSiteRef<'_> {
+        CommonSiteRef {
+            site_key: self.site_key,
+            carriers: &self.carriers,
+            hom_alt: &self.hom_alt,
+            phased: &self.phased,
+            pass: &self.pass,
         }
     }
 
@@ -146,7 +174,7 @@ fn roaring_payload(carriers: &Bitmap) -> Vec<u8> {
 fn best_anchor(
     index: usize,
     universe: u32,
-    sites: &[CommonSitePosting],
+    sites: &[CommonSiteRef<'_>],
     encodings: &[PostingEncoding],
 ) -> Option<(usize, bool, Bitmap)> {
     let start = index.saturating_sub(LD_ANCHOR_WINDOW);
@@ -157,7 +185,7 @@ fn best_anchor(
             continue;
         }
         let Some(anchor) = sites.get(j) else { continue };
-        let xor_card = site.carriers.xor_cardinality(&anchor.carriers);
+        let xor_card = site.carriers.xor_cardinality(anchor.carriers);
         let comp_card = u64::from(universe).saturating_sub(xor_card);
         let (card, is_comp) = if comp_card < xor_card {
             (comp_card, true)
@@ -172,12 +200,46 @@ fn best_anchor(
     let anchor = sites.get(j)?;
     let diff = if is_comp {
         Bitmap::from_range(0..universe)
-            .andnot(&anchor.carriers)
-            .xor(&site.carriers)
+            .andnot(anchor.carriers)
+            .xor(site.carriers)
     } else {
-        site.carriers.xor(&anchor.carriers)
+        site.carriers.xor(anchor.carriers)
     };
     Some((index - j, is_comp, diff))
+}
+
+fn validate_refs(universe: u32, sites: &[CommonSiteRef<'_>]) -> Result<(), CoreError> {
+    if universe == 0 || universe > STRIPE_WIDTH {
+        return Err(codec_err("common-plane universe outside 1..=65536"));
+    }
+    let mut prev: Option<u32> = None;
+    for site in sites {
+        if prev.is_some_and(|p| site.site_key <= p) {
+            return Err(codec_err("common-plane site keys must strictly increase"));
+        }
+        prev = Some(site.site_key);
+        let count = site.carriers.cardinality();
+        if count < u64::from(COMMON_PLANE_THRESHOLD) {
+            return Err(codec_err(format!(
+                "site {} has k_stripe {count} < {COMMON_PLANE_THRESHOLD}; route to Rare Plane",
+                site.site_key,
+            )));
+        }
+        ensure_subject_bound(site.carriers, universe)?;
+        for (name, plane) in [
+            ("HOM_ALT", site.hom_alt),
+            ("PHASE", site.phased),
+            ("PASS", site.pass),
+        ] {
+            if !plane.is_subset(site.carriers) {
+                return Err(codec_err(format!(
+                    "{name} plane of site {} is not a subset of its carriers",
+                    site.site_key
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl CommonPlaneBlock {
@@ -211,67 +273,43 @@ impl CommonPlaneBlock {
     /// # Errors
     /// Returns [`CoreError::Codec`] describing the first violation.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.universe == 0 || self.universe > STRIPE_WIDTH {
-            return Err(codec_err("common-plane universe outside 1..=65536"));
-        }
-        let mut prev: Option<u32> = None;
-        for site in &self.sites {
-            if prev.is_some_and(|p| site.site_key <= p) {
-                return Err(codec_err("common-plane site keys must strictly increase"));
-            }
-            prev = Some(site.site_key);
-            if site.carrier_count() < u64::from(COMMON_PLANE_THRESHOLD) {
-                return Err(codec_err(format!(
-                    "site {} has k_stripe {} < {COMMON_PLANE_THRESHOLD}; route to Rare Plane",
-                    site.site_key,
-                    site.carrier_count()
-                )));
-            }
-            ensure_subject_bound(&site.carriers, self.universe)?;
-            for (name, plane) in [
-                ("HOM_ALT", &site.hom_alt),
-                ("PHASE", &site.phased),
-                ("PASS", &site.pass),
-            ] {
-                if !plane.is_subset(&site.carriers) {
-                    return Err(codec_err(format!(
-                        "{name} plane of site {} is not a subset of its carriers",
-                        site.site_key
-                    )));
-                }
-            }
-        }
-        Ok(())
+        let refs: Vec<CommonSiteRef<'_>> = self
+            .sites
+            .iter()
+            .map(CommonSitePosting::as_site_ref)
+            .collect();
+        validate_refs(self.universe, &refs)
     }
 
-    /// Encodes the block, auto-selecting the smallest posting encoding per site.
+    /// Encodes a slice of borrowed [`CommonSiteRef`]s over `universe` without cloning bitmaps.
     ///
     /// # Errors
     /// Returns a validation or framing error.
-    pub fn encode(&self) -> Result<EncodedCommonBlock, CoreError> {
-        self.validate()?;
+    pub fn encode_refs(
+        universe: u32,
+        sites: &[CommonSiteRef<'_>],
+    ) -> Result<EncodedCommonBlock, CoreError> {
+        validate_refs(universe, sites)?;
         let mut w = WireWriter::new();
         write_tag(&mut w, COMMON_BLOCK_TAG);
-        w.write_u32(self.universe);
-        write_len(&mut w, self.sites.len(), "common-plane site count")?;
-        let mut pbwt = PbwtState::identity(self.universe)?;
-        let mut encodings: Vec<PostingEncoding> = Vec::with_capacity(self.sites.len());
+        w.write_u32(universe);
+        write_len(&mut w, sites.len(), "common-plane site count")?;
+        let mut pbwt = PbwtState::identity(universe)?;
+        let mut encodings: Vec<PostingEncoding> = Vec::with_capacity(sites.len());
         let mut prev_key: Option<u32> = None;
 
-        for (index, site) in self.sites.iter().enumerate() {
-            let (runs_1w, runs_2w) = pbwt.runs_and_advance(&site.carriers, &site.hom_alt);
-            let hom_bytes = encode_subset_plane(&site.carriers, &site.hom_alt)?;
-            let phased_bytes = encode_subset_plane(&site.carriers, &site.phased)?;
-            let pass_bytes = encode_subset_plane(&site.carriers, &site.pass)?;
+        for (index, site) in sites.iter().enumerate() {
+            let (runs_1w, runs_2w) = pbwt.runs_and_advance(site.carriers, site.hom_alt);
+            let hom_bytes = encode_subset_plane(site.carriers, site.hom_alt)?;
+            let phased_bytes = encode_subset_plane(site.carriers, site.phased)?;
+            let pass_bytes = encode_subset_plane(site.carriers, site.pass)?;
 
             let mut best_enc = PostingEncoding::Roaring;
-            let mut best_payload = roaring_payload(&site.carriers);
+            let mut best_payload = roaring_payload(site.carriers);
             let mut best_inlines_hom = false;
             let mut best_total = best_payload.len() + hom_bytes.len();
 
-            if let Some((back, is_comp, diff)) =
-                best_anchor(index, self.universe, &self.sites, &encodings)
-            {
+            if let Some((back, is_comp, diff)) = best_anchor(index, universe, sites, &encodings) {
                 let candidate = difflist_payload(back, is_comp, &diff)?;
                 let total = candidate.len() + hom_bytes.len();
                 if total < best_total {
@@ -317,6 +355,27 @@ impl CommonPlaneBlock {
         })
     }
 
+    /// Encodes a slice of [`CommonSitePosting`]s over `universe` without cloning bitmaps.
+    ///
+    /// # Errors
+    /// Returns a validation or framing error.
+    pub fn encode_slice(
+        universe: u32,
+        sites: &[CommonSitePosting],
+    ) -> Result<EncodedCommonBlock, CoreError> {
+        let refs: Vec<CommonSiteRef<'_>> =
+            sites.iter().map(CommonSitePosting::as_site_ref).collect();
+        Self::encode_refs(universe, &refs)
+    }
+
+    /// Encodes the block, auto-selecting the smallest posting encoding per site.
+    ///
+    /// # Errors
+    /// Returns a validation or framing error.
+    pub fn encode(&self) -> Result<EncodedCommonBlock, CoreError> {
+        Self::encode_slice(self.universe, &self.sites)
+    }
+
     /// Encodes the block and returns only the bytes.
     ///
     /// # Errors
@@ -325,7 +384,7 @@ impl CommonPlaneBlock {
         self.encode().map(|e| e.bytes)
     }
 
-    /// Decodes a block written by [`Self::encode`].
+    /// Decodes a block written by [`Self::encode`] (or wrapped with `WZB` Zstd compression).
     ///
     /// # Errors
     /// Returns a wire or codec error for malformed input.
@@ -338,7 +397,8 @@ impl CommonPlaneBlock {
     /// # Errors
     /// Returns a wire or codec error for malformed input.
     pub fn decode_with_encodings(bytes: &[u8]) -> Result<(Self, Vec<PostingEncoding>), CoreError> {
-        let mut cur = WireCursor::new(bytes);
+        let raw = decompress_plane_block(bytes, MAX_COMMON_BLOCK_RAW_BYTES)?;
+        let mut cur = WireCursor::new(&raw);
         expect_tag(&mut cur, COMMON_BLOCK_TAG)?;
         let mut block = Self::new(cur.read_u32()?)?;
         let count = read_count(&mut cur, 6, "common-plane site count")?;

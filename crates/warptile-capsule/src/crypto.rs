@@ -33,18 +33,17 @@
 //!
 //! followed by `segment_count` segments of `ciphertext || 16-byte Poly1305 tag`.
 
-use std::collections::HashMap;
-use std::fmt;
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{HashMap, HashSet};
 
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 pub use warptile_core::wire::MAGIC_WARPENC_V1;
 use warptile_core::wire::{WireCursor, WireWriter};
-use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId};
-use zeroize::{Zeroize as _, Zeroizing};
+use warptile_core::{CoreError, GlobalSubjectId};
+use zeroize::Zeroizing;
 
 pub use crate::keyring_file::{FileEnvelopeKeyring, MAGIC_KEYRING_V1};
+pub use crate::keyring_mem::{ChaCha20EnvelopeCryptor, InMemoryEnvelopeKeyring};
 
 /// `WARPENC1` envelope magic prefix (`*b"WARPENC1"`).
 pub const WARPENC_MAGIC: [u8; 8] = MAGIC_WARPENC_V1;
@@ -134,6 +133,22 @@ pub(crate) fn new_boxed_key() -> BoxedKey {
     Box::new(Zeroizing::new([0_u8; 32]))
 }
 
+/// Generates `count` fresh random 32-byte KEKs using a single OS randomness call.
+pub(crate) fn generate_batch_keks(count: usize) -> Result<Vec<BoxedKey>, CoreError> {
+    let total_bytes = count.checked_mul(32).ok_or(CoreError::IntegerOverflow {
+        context: "batch KEK random byte count",
+    })?;
+    let mut rnd = Zeroizing::new(vec![0_u8; total_bytes]);
+    fill_random(rnd.as_mut_slice())?;
+    let mut out = Vec::with_capacity(count);
+    for chunk in rnd.as_chunks::<32>().0 {
+        let mut kek = new_boxed_key();
+        kek.copy_from_slice(chunk);
+        out.push(kek);
+    }
+    Ok(out)
+}
+
 /// Seals `plaintext` for `subject` under `kek` into a segmented `WARPENC1` envelope, binding
 /// explicit Additional Authenticated Data `aad` into both DEK-wrap and per-segment AEAD tags.
 ///
@@ -146,12 +161,16 @@ pub fn seal_envelope_with_aad(
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
+    let mut rnd = Zeroizing::new([0_u8; 56]);
+    fill_random(rnd.as_mut_slice())?;
+    let (dek_src, nonces) = rnd.split_at(32);
+    let (wrap_src, base_src) = nonces.split_at(12);
     let mut dek = new_boxed_key();
+    dek.copy_from_slice(dek_src);
     let mut wrap_nonce = [0_u8; 12];
+    wrap_nonce.copy_from_slice(wrap_src);
     let mut base_nonce = [0_u8; 12];
-    fill_random(dek.as_mut_slice())?;
-    fill_random(&mut wrap_nonce)?;
-    fill_random(&mut base_nonce)?;
+    base_nonce.copy_from_slice(base_src);
     seal_with_dek(kek, &dek, subject, wrap_nonce, base_nonce, plaintext, aad)
 }
 
@@ -376,189 +395,25 @@ pub(crate) enum KekSlot {
     Shredded,
 }
 
-/// Thread-safe in-memory per-subject KEK store with permanent shred tombstones.
-#[derive(Default)]
-pub struct InMemoryEnvelopeKeyring {
-    slots: Mutex<HashMap<GlobalSubjectId, KekSlot>>,
-}
-
-impl fmt::Debug for InMemoryEnvelopeKeyring {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (active, shredded) = self.lock().map_or((0, 0), |slots| {
-            let shredded = slots
-                .values()
-                .filter(|s| matches!(s, KekSlot::Shredded))
-                .count();
-            (slots.len().saturating_sub(shredded), shredded)
-        });
-        f.debug_struct("InMemoryEnvelopeKeyring")
-            .field("active_subjects", &active)
-            .field("shredded_subjects", &shredded)
-            .finish_non_exhaustive()
-    }
-}
-
-impl InMemoryEnvelopeKeyring {
-    /// Creates an empty keyring.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn lock(&self) -> Result<MutexGuard<'_, HashMap<GlobalSubjectId, KekSlot>>, CoreError> {
-        self.slots
-            .lock()
-            .map_err(|_| CoreError::Storage("envelope keyring mutex poisoned".to_owned()))
-    }
-
-    /// Generates a random KEK for `subject` if none exists (idempotent).
-    ///
-    /// # Errors
-    /// Returns [`CoreError::CryptoShredded`] if the subject was shredded, or
-    /// [`CoreError::Storage`] if randomness or the lock is unavailable.
-    pub fn provision_subject(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
-        let mut slots = self.lock()?;
+/// Validates that no subject in `subjects` is shredded and returns deduplicated unprovisioned IDs.
+pub(crate) fn collect_missing_subjects(
+    slots: &HashMap<GlobalSubjectId, KekSlot>,
+    subjects: &[GlobalSubjectId],
+) -> Result<Vec<GlobalSubjectId>, CoreError> {
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for &subject in subjects {
         match slots.get(&subject) {
-            Some(KekSlot::Shredded) => Err(CoreError::CryptoShredded(subject)),
-            Some(KekSlot::Active(_)) => Ok(()),
+            Some(KekSlot::Shredded) => return Err(CoreError::CryptoShredded(subject)),
+            Some(KekSlot::Active(_)) => {}
             None => {
-                let mut kek = new_boxed_key();
-                fill_random(kek.as_mut_slice())?;
-                slots.insert(subject, KekSlot::Active(kek));
-                Ok(())
+                if seen.insert(subject) {
+                    missing.push(subject);
+                }
             }
         }
     }
-
-    /// Imports an externally managed KEK for `subject` (e.g., from an HSM export).
-    ///
-    /// # Errors
-    /// Returns [`CoreError::CryptoShredded`] if the subject was shredded.
-    pub fn import_kek(&self, subject: GlobalSubjectId, mut kek: [u8; 32]) -> Result<(), CoreError> {
-        let mut boxed = new_boxed_key();
-        boxed.copy_from_slice(&kek);
-        kek.zeroize();
-
-        let mut slots = self.lock()?;
-        if matches!(slots.get(&subject), Some(KekSlot::Shredded)) {
-            return Err(CoreError::CryptoShredded(subject));
-        }
-        // Replacing an existing `KekSlot::Active` drops and zeroizes the old heap-boxed key.
-        drop(slots.insert(subject, KekSlot::Active(boxed)));
-        Ok(())
-    }
-
-    /// Returns `true` if `subject` currently has an active KEK.
-    #[must_use]
-    pub fn has_active_kek(&self, subject: GlobalSubjectId) -> bool {
-        self.lock()
-            .is_ok_and(|slots| matches!(slots.get(&subject), Some(KekSlot::Active(_))))
-    }
-
-    /// Runs `f` with the subject's KEK while holding the keyring lock.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::CryptoShredded`] for shredded subjects, [`CoreError::NotFound`]
-    /// for unknown subjects, or any error produced by `f`.
-    pub fn with_kek<R>(
-        &self,
-        subject: GlobalSubjectId,
-        f: impl FnOnce(&[u8; 32]) -> Result<R, CoreError>,
-    ) -> Result<R, CoreError> {
-        let slots = self.lock()?;
-        match slots.get(&subject) {
-            Some(KekSlot::Active(kek)) => f(kek),
-            Some(KekSlot::Shredded) => Err(CoreError::CryptoShredded(subject)),
-            None => Err(CoreError::NotFound(format!(
-                "no envelope KEK provisioned for subject {subject}"
-            ))),
-        }
-    }
-
-    /// Irreversibly zeroes and removes the subject's KEK, leaving a shred tombstone.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] if the keyring lock is poisoned.
-    pub fn shred(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
-        let mut slots = self.lock()?;
-        drop(slots.insert(subject, KekSlot::Shredded));
-        Ok(())
-    }
-
-    /// Returns `true` if the subject has been shredded.
-    #[must_use]
-    pub fn is_shredded(&self, subject: GlobalSubjectId) -> bool {
-        self.lock()
-            .is_ok_and(|slots| matches!(slots.get(&subject), Some(KekSlot::Shredded)))
-    }
-}
-
-/// `ChaCha20-Poly1305` [`EnvelopeCryptor`] backed by an [`InMemoryEnvelopeKeyring`].
-#[derive(Debug, Default)]
-pub struct ChaCha20EnvelopeCryptor {
-    keyring: InMemoryEnvelopeKeyring,
-}
-
-impl ChaCha20EnvelopeCryptor {
-    /// Creates a cryptor with an empty keyring.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a cryptor over an existing keyring.
-    #[must_use]
-    pub const fn with_keyring(keyring: InMemoryEnvelopeKeyring) -> Self {
-        Self { keyring }
-    }
-
-    /// Borrows the underlying keyring (for provisioning and imports).
-    #[must_use]
-    pub const fn keyring(&self) -> &InMemoryEnvelopeKeyring {
-        &self.keyring
-    }
-}
-
-impl EnvelopeCryptor for ChaCha20EnvelopeCryptor {
-    fn encrypt(&self, subject: GlobalSubjectId, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        self.keyring
-            .with_kek(subject, |kek| seal_envelope(kek, subject, plaintext))
-    }
-
-    fn decrypt(&self, subject: GlobalSubjectId, envelope: &[u8]) -> Result<Vec<u8>, CoreError> {
-        self.keyring
-            .with_kek(subject, |kek| open_envelope(kek, subject, envelope))
-    }
-
-    fn encrypt_with_aad(
-        &self,
-        subject: GlobalSubjectId,
-        plaintext: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, CoreError> {
-        self.keyring.with_kek(subject, |kek| {
-            seal_envelope_with_aad(kek, subject, plaintext, aad)
-        })
-    }
-
-    fn decrypt_with_aad(
-        &self,
-        subject: GlobalSubjectId,
-        envelope: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, CoreError> {
-        self.keyring.with_kek(subject, |kek| {
-            open_envelope_with_aad(kek, subject, envelope, aad)
-        })
-    }
-
-    fn shred_subject(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
-        self.keyring.shred(subject)
-    }
-
-    fn is_shredded(&self, subject: GlobalSubjectId) -> bool {
-        self.keyring.is_shredded(subject)
-    }
+    Ok(missing)
 }
 
 #[cfg(test)]

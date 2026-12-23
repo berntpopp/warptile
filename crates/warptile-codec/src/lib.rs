@@ -19,17 +19,22 @@ pub mod fsst;
 pub mod rare_plane;
 pub mod snv;
 mod wire_ext;
+pub mod zstd_block;
 
 pub use callability_bsi::spanning::{
     LocusPloidyMasks, SpanningDeletionBuilder, SpanningDeletionPlane, locus_an_summary,
     locus_an_summary_masked,
 };
-pub use callability_bsi::timeline::{PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW};
+pub use callability_bsi::timeline::{
+    COMPACT_SET_EMPTY, COMPACT_SET_ROARING, COMPACT_SET_SPARSE_U16, PlaneTransition,
+    SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW,
+};
 pub use callability_bsi::{
-    ComplementBsiBuilder, ComplementBsiWindow, clip_interval_to_window, scope_window_ranges,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, ComplementBsiBuilder, ComplementBsiWindow,
+    clip_interval_to_window, scope_window_ranges,
 };
 pub use common_plane::{
-    CommonBlockWireRecord, CommonCarriersWire, CommonPlaneBlock, CommonSitePosting,
+    CommonBlockWireRecord, CommonCarriersWire, CommonPlaneBlock, CommonSitePosting, CommonSiteRef,
     EncodedCommonBlock, HomAltWire, LD_ANCHOR_WINDOW, PostingEncoding,
 };
 pub use filters::{bitround_f32, bitround_f32_slice, byte_shuffle, byte_unshuffle};
@@ -40,11 +45,17 @@ pub use fsst::{
 };
 pub use rare_plane::witness::{VAF_BPS_SCALE, WitnessEntry, WitnessPlane};
 pub use rare_plane::{
-    GQ_NIBBLE_STEP, MAX_RARE_MINIBLOCK_BYTES, RARE_CHECKPOINT_STRIDE, RareCarrierCall,
-    RareMiniBlock, RarePlaneCodec, RareSiteEntry, dequantize_gq, quantize_gq,
+    GQ_BIN_FLOORS, GQ_NIBBLE_STEP, MAX_RARE_MINIBLOCK_BYTES, RARE_CHECKPOINT_STRIDE,
+    RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry, dequantize_gq, quantize_gq,
 };
 pub use snv::{
     AlleleSnvCodec, DecodedAllele, EncodedSiteRecord, EpochDeltaStreamDecoder,
     EpochDeltaStreamEncoder, EscapeTag, Nucleotide, SNV_BLOCK_SPAN_BP, SNV_CANONICAL_CODES,
     SNV_OFFSET_BITS,
+};
+pub use zstd_block::{
+    BLOCK_ZSTD_LEVEL, COMP_FLAG_RAW, COMP_FLAG_ZSTD, MAX_COMMON_BLOCK_RAW_BYTES,
+    MAX_WBS3_SUBBLOCK_RAW_BYTES, PLANE_BLOCK_ZSTD_MAGIC, compress_flagged_zstd,
+    compress_plane_block, decompress_flagged_zstd, decompress_plane_block,
+    is_compressed_plane_block,
 };

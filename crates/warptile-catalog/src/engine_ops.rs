@@ -9,7 +9,7 @@ use warptile_core::{
     ModalitySlot, ParIntervals, PartitionKind, SexKaryotype, SubjectStripeId, WindowId,
 };
 
-use crate::blob_pack::BlobPackDescriptor;
+use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
 use crate::compactor::CompactionOptions;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::{DATA_PREFIX, WarptileEngine};
@@ -99,17 +99,13 @@ impl WarptileEngine {
         let stripe = submission.subject.stripe_id()?;
         let facts = derive_callset_facts(&submission, self.staged.policy.min_dp)?;
         let encoded = encode_fact_deltas(&facts, 1)?;
-        let stored_capsule = self.seal_capsule_if_needed(
-            submission.callset_id,
-            submission.subject,
-            &submission.capsule_bytes,
-        )?;
-        let (location, sealed) = self
-            .packs
-            .append_capsule(submission.callset_id, &stored_capsule)
+        let (location, sealed_pack, unsealed_capsule) = self
+            .append_or_skip_capsule(
+                submission.callset_id,
+                submission.subject,
+                &submission.capsule_bytes,
+            )
             .await?;
-        let is_unsealed = sealed.is_none();
-        let sealed_pack = self.record_sealed_pack(sealed);
         self.record_header_template(submission.callset_id, submission.header_template_sha256);
 
         self.partitions.upsert_callset(
@@ -125,7 +121,6 @@ impl WarptileEngine {
             &mut self.dirty_partitions,
         );
 
-        let unsealed_capsule = (self.config.durable_wal && is_unsealed).then_some(stored_capsule);
         self.wal.append(
             WalShardKey {
                 window: CATALOG_WINDOW,
@@ -171,10 +166,6 @@ impl WarptileEngine {
     /// # Errors
     /// Returns [`CoreError::NotFound`] if `old_callset` is unknown, [`CoreError::CryptoShredded`]
     /// if the subject was shredded, or [`CoreError::Storage`] on inactive/mismatched slots.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "atomic v1 -> v2 diff, capsule append, WAL journal, and backpressure"
-    )]
     pub async fn replace_callset(
         &mut self,
         old_callset: CallsetId,
@@ -207,17 +198,13 @@ impl WarptileEngine {
         let retract_records = encode_fact_deltas(&retract_set, -1)?;
         let add_records = encode_fact_deltas(&add_set, 1)?;
 
-        let stored_capsule = self.seal_capsule_if_needed(
-            new_submission.callset_id,
-            new_submission.subject,
-            &new_submission.capsule_bytes,
-        )?;
-        let (location, sealed) = self
-            .packs
-            .append_capsule(new_submission.callset_id, &stored_capsule)
+        let (location, sealed_pack, unsealed_capsule) = self
+            .append_or_skip_capsule(
+                new_submission.callset_id,
+                new_submission.subject,
+                &new_submission.capsule_bytes,
+            )
             .await?;
-        let is_unsealed = sealed.is_none();
-        let sealed_pack = self.record_sealed_pack(sealed);
         self.record_header_template(
             new_submission.callset_id,
             new_submission.header_template_sha256,
@@ -253,7 +240,6 @@ impl WarptileEngine {
                 reason: RetireReason::Replaced,
             },
         );
-        let unsealed_capsule = (self.config.durable_wal && is_unsealed).then_some(stored_capsule);
         self.wal.append(
             catalog_shard,
             WalRecord::RegisterCallset(CallsetRegistration {
@@ -414,8 +400,8 @@ impl WarptileEngine {
         &mut self,
         subject: GlobalSubjectId,
     ) -> Result<bool, CoreError> {
-        let (newly, _) = self.shred_and_scrub_subject_impl(subject).await?;
-        Ok(newly)
+        let report = self.shred_and_scrub_subject_impl(subject).await?;
+        Ok(report.newly_shredded)
     }
 
     pub(crate) async fn enforce_wal_durability_and_backpressure(
@@ -446,6 +432,26 @@ impl WarptileEngine {
             }
         }
         Ok(())
+    }
+
+    async fn append_or_skip_capsule(
+        &mut self,
+        callset_id: CallsetId,
+        subject: GlobalSubjectId,
+        raw: &[u8],
+    ) -> Result<(Option<CapsuleLocation>, Option<BlobPackId>, Option<Vec<u8>>), CoreError> {
+        if self.storage_profile().is_locus_only() && raw.is_empty() {
+            return Ok((None, None, None));
+        }
+        let stored_capsule = self.seal_capsule_if_needed(callset_id, subject, raw)?;
+        let (location, sealed) = self
+            .packs
+            .append_capsule(callset_id, &stored_capsule)
+            .await?;
+        let is_unsealed = sealed.is_none();
+        let sealed_pack = self.record_sealed_pack(sealed);
+        let unsealed_capsule = (self.config.durable_wal && is_unsealed).then_some(stored_capsule);
+        Ok((Some(location), sealed_pack, unsealed_capsule))
     }
 
     fn seal_capsule_if_needed(

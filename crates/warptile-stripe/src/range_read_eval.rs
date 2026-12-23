@@ -169,9 +169,7 @@ fn eval_callability_leaf(
         return Ok((active_out, ref_pass_out));
     }
     let tag = cur.read_array::<4>()?;
-    if tag != *b"WBS2" && tag != *b"WBSI" {
-        return Err(CoreError::Codec("expected WBSI/WBS2 tag".to_owned()));
-    }
+    let version = crate::callability::parse_wbsi_tag(tag)?;
     let active_len =
         usize::try_from(cur.read_varint_u64()?).map_err(|_| CoreError::IntegerOverflow {
             context: "BSI active bitmap length",
@@ -196,6 +194,7 @@ fn eval_callability_leaf(
         let target_idx = usize::from(offset) / 4096;
         eval_wbsi_subblock_into(
             subblock_bytes,
+            version,
             target_idx,
             offset,
             min_band,

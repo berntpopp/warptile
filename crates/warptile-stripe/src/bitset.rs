@@ -106,6 +106,14 @@ impl StripeBitset {
         }
     }
 
+    /// Toggles (`XOR`s) the bit for `id`.
+    pub fn toggle(&mut self, id: LocalSubjectId) {
+        let (word, bit) = locate(id);
+        if let Some(w) = self.0.get_mut(word) {
+            *w ^= bit;
+        }
+    }
+
     /// Returns `true` if `id` is set.
     #[must_use]
     pub fn contains(&self, id: LocalSubjectId) -> bool {

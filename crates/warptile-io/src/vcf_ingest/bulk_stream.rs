@@ -13,13 +13,11 @@ use std::path::Path;
 
 use noodles::{bcf, bgzf, vcf};
 use rayon::prelude::*;
-use warptile_capsule::{
-    CallsetProvenanceDiff, HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter,
-};
+use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter};
 use warptile_catalog::Fact;
 use warptile_core::{
-    AlleleUidHashSet, CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
-    PartitionKind, SubjectStripeId, WindowId,
+    AlleleUidHashSet, CoreError, EnvelopeCryptor, GlobalSubjectId, StorageProfile, SubjectStripeId,
+    WindowId,
 };
 
 use super::bulk::{
@@ -28,6 +26,9 @@ use super::bulk::{
 };
 use super::bulk_chunks::{
     SampleChunkBuffer, SampleChunkOut, drain_sample_chunk, extract_cohort_site,
+};
+pub use super::bulk_stream_types::{
+    StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput, WindowFactChunk,
 };
 use super::io_helpers::{
     init_sample_capsules, is_bgzf_bcf, read_bcf_header_with_raw, read_bounded_header_string,
@@ -38,122 +39,29 @@ use super::{MAX_VCF_HEADER_BYTES, VcfIngestOptions};
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
 
-/// Configuration for window-chunked streaming bulk `VCF`/`BCF` ingestion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamingBulkConfig {
-    /// Completed `64 kb` windows accumulated per [`WindowFactChunk`]. Defaults to `4` (`256 kb`).
-    pub chunk_windows: usize,
-    /// Emit unencrypted `.warp` capsules with `MODE_FLAG_RAW_SECTIONS` so outer `.blob` v2
-    /// shared-dictionary packing avoids double compression. Automatically forced to `false`
-    /// whenever an [`EnvelopeCryptor`] is supplied. Defaults to `true`.
-    pub raw_sections_for_pack: bool,
-}
-
-impl Default for StreamingBulkConfig {
-    fn default() -> Self {
-        Self {
-            chunk_windows: 4,
-            raw_sections_for_pack: true,
-        }
+const fn resolve_storage_profile(
+    options_profile: StorageProfile,
+    config_profile: StorageProfile,
+) -> StorageProfile {
+    if matches!(config_profile, StorageProfile::ClinicalDual) {
+        options_profile
+    } else {
+        config_profile
     }
 }
 
-/// Header-derived per-sample callset metadata produced before the first data chunk.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamedCallsetMeta {
-    /// Original `VCF` sample column name (empty for sites-only inputs).
-    pub sample_name: String,
-    /// Immutable callset identifier.
-    pub callset_id: CallsetId,
-    /// Pseudonymized subject identifier.
-    pub subject: GlobalSubjectId,
-    /// Sequencing/assay modality slot.
-    pub modality: ModalitySlot,
-    /// Germline vs. somatic callset partition.
-    pub partition: PartitionKind,
-    /// SHA-256 digest of the deduplicated `VcfHeaderTemplate`.
-    pub header_template_sha256: [u8; 32],
-}
-
-impl StreamedCallsetMeta {
-    /// Converts into the 5-tuple accepted by `WarptileEngine::begin_bulk_window_ingest`.
-    #[must_use]
-    pub const fn as_meta_tuple(
-        &self,
-    ) -> (
-        CallsetId,
-        GlobalSubjectId,
-        ModalitySlot,
-        PartitionKind,
-        Option<[u8; 32]>,
-    ) {
-        (
-            self.callset_id,
-            self.subject,
-            self.modality,
-            self.partition,
-            Some(self.header_template_sha256),
-        )
+fn provision_batch_keks_if_needed(
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    storage_profile: StorageProfile,
+    callsets_meta: &[StreamedCallsetMeta],
+) -> Result<(), CoreError> {
+    if let Some(cryptor) = cryptor
+        && !storage_profile.is_locus_only()
+    {
+        let subjects: Vec<GlobalSubjectId> = callsets_meta.iter().map(|m| m.subject).collect();
+        let _ = cryptor.provision_subjects_batch(&subjects)?;
     }
-}
-
-/// Finalized single-file per-human `.warp` v1 capsule payload emitted at end-of-stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamedCapsule {
-    /// Original `VCF` sample column name (empty for sites-only inputs).
-    pub sample_name: String,
-    /// Immutable callset identifier.
-    pub callset_id: CallsetId,
-    /// Pseudonymized subject identifier.
-    pub subject: GlobalSubjectId,
-    /// Serialized immutable `.warp` v1 capsule bytes.
-    pub capsule_bytes: Vec<u8>,
-    /// SHA-256 digest of the deduplicated `VcfHeaderTemplate`.
-    pub header_template_sha256: [u8; 32],
-    /// Per-callset header provenance diff.
-    pub provenance: CallsetProvenanceDiff,
-}
-
-impl StreamedCapsule {
-    /// Converts into the 3-tuple accepted by `BulkWindowIngestSession::finish_with_capsules`.
-    #[must_use]
-    pub fn into_payload_tuple(self) -> (CallsetId, GlobalSubjectId, Vec<u8>) {
-        (self.callset_id, self.subject, self.capsule_bytes)
-    }
-}
-
-/// One completed batch of `64 kb` genomic windows emitted during streaming bulk ingestion.
-#[derive(Debug, Clone)]
-pub struct WindowFactChunk {
-    /// Zero-based sequential chunk index (`0, 1, 2, ...`).
-    pub chunk_index: usize,
-    /// Completed genomic windows covered by this chunk (ascending).
-    pub windows: Vec<WindowId>,
-    /// Derived facts partitioned by `(SubjectStripeId, WindowId)` for immediate compaction.
-    pub facts_by_stripe_window: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
-    /// Number of variant records processed in this chunk across all samples.
-    pub record_count: usize,
-    /// Number of coalesced reference blocks emitted in this chunk across all samples.
-    pub ref_block_count: usize,
-    /// Populated on chunk `0` with header-derived callset metadata.
-    pub callsets_meta: Option<Vec<StreamedCallsetMeta>>,
-}
-
-/// Final summary and `.warp` capsule payloads returned by [`stream_vcf_bulk_collapsing`].
-#[derive(Debug, Clone)]
-pub struct StreamingBulkOutput {
-    /// Header-derived metadata for every sample callset in VCF column order.
-    pub callsets_meta: Vec<StreamedCallsetMeta>,
-    /// Finalized single-file `.warp` v1 capsule payloads (one per sample, in VCF column order).
-    pub capsules: Vec<StreamedCapsule>,
-    /// Deduplicated cohort variant sites collected via [`AlleleUidHashSet`].
-    pub unique_sites: Vec<CohortVariantSite>,
-    /// Total number of [`WindowFactChunk`] callbacks emitted.
-    pub chunks_emitted: usize,
-    /// Total variant records across all samples and windows.
-    pub total_records: usize,
-    /// Total coalesced reference blocks across all samples and windows.
-    pub total_ref_blocks: usize,
+    Ok(())
 }
 
 struct StreamChunkState {
@@ -168,6 +76,7 @@ struct StreamChunkState {
     current_window: Option<WindowId>,
     chunk_windows: usize,
     raw_sections: bool,
+    storage_profile: StorageProfile,
     min_dp: u32,
     chunks_emitted: usize,
     total_records: usize,
@@ -178,6 +87,7 @@ impl StreamChunkState {
     fn new(
         capsules: Vec<(String, WarpCapsuleData)>,
         cfg: StreamingBulkConfig,
+        storage_profile: StorageProfile,
         min_dp: u32,
         encrypted: bool,
     ) -> Self {
@@ -206,6 +116,7 @@ impl StreamChunkState {
             current_window: None,
             chunk_windows: cfg.chunk_windows.max(1),
             raw_sections: cfg.raw_sections_for_pack && !encrypted,
+            storage_profile,
             min_dp,
             chunks_emitted: 0,
             total_records: 0,
@@ -246,17 +157,22 @@ impl StreamChunkState {
         }
         let min_dp = self.min_dp;
         let raw_sections = self.raw_sections;
+        let skip_sealing = self.storage_profile.is_locus_only();
         let outs: Vec<SampleChunkOut> = if self.capsules.len() <= 1 {
             self.capsules
                 .iter_mut()
                 .zip(&mut self.chunk_buffers)
-                .map(|((_, c), b)| drain_sample_chunk(c, b, min_dp, cryptor, raw_sections))
+                .map(|((_, c), b)| {
+                    drain_sample_chunk(c, b, min_dp, cryptor, raw_sections, skip_sealing)
+                })
                 .collect::<Result<_, _>>()?
         } else {
             self.capsules
                 .par_iter_mut()
                 .zip(&mut self.chunk_buffers)
-                .map(|((_, c), b)| drain_sample_chunk(c, b, min_dp, cryptor, raw_sections))
+                .map(|((_, c), b)| {
+                    drain_sample_chunk(c, b, min_dp, cryptor, raw_sections, skip_sealing)
+                })
                 .collect::<Result<_, _>>()?
         };
         for run in &mut self.run_states {
@@ -325,18 +241,22 @@ impl StreamChunkState {
         self.unique_sites
             .sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
         self.unique_sites.dedup_by_key(|s| s.allele_uid);
-        let raw_sections = self.raw_sections;
-        let pairs: Vec<_> = self.capsules.into_iter().zip(self.chunk_buffers).collect();
-        let capsules: Vec<StreamedCapsule> = if pairs.len() <= 1 {
-            pairs
-                .into_iter()
-                .map(|((n, t), b)| assemble_capsule(n, &t, b, cryptor, raw_sections))
-                .collect::<Result<_, _>>()?
+        let capsules: Vec<StreamedCapsule> = if self.storage_profile.is_locus_only() {
+            Vec::new()
         } else {
-            pairs
-                .into_par_iter()
-                .map(|((n, t), b)| assemble_capsule(n, &t, b, cryptor, raw_sections))
-                .collect::<Result<_, _>>()?
+            let raw_sections = self.raw_sections;
+            let pairs: Vec<_> = self.capsules.into_iter().zip(self.chunk_buffers).collect();
+            if pairs.len() <= 1 {
+                pairs
+                    .into_iter()
+                    .map(|((n, t), b)| assemble_capsule(n, &t, b, cryptor, raw_sections))
+                    .collect::<Result<_, _>>()?
+            } else {
+                pairs
+                    .into_par_iter()
+                    .map(|((n, t), b)| assemble_capsule(n, &t, b, cryptor, raw_sections))
+                    .collect::<Result<_, _>>()?
+            }
         };
         Ok(StreamingBulkOutput {
             callsets_meta: self.callsets_meta,
@@ -443,6 +363,11 @@ pub fn stream_vcf_reader_bulk_collapsing<
     config: StreamingBulkConfig,
     mut on_window_chunk: F,
 ) -> Result<StreamingBulkOutput, CoreError> {
+    let effective_profile =
+        resolve_storage_profile(options.storage_profile, config.storage_profile);
+    let mut effective_options = options.clone();
+    effective_options.storage_profile = effective_profile;
+
     let mut vcf_reader = vcf::io::Reader::new(reader);
     let raw_header = read_bounded_header_string(
         vcf_reader.header_reader(),
@@ -453,8 +378,15 @@ pub fn stream_vcf_reader_bulk_collapsing<
         .parse()
         .map_err(|e| CoreError::Codec(format!("VCF header: {e}")))?;
     contigs.register_vcf_header(&header)?;
-    let capsules = init_sample_capsules(&raw_header, &header, options, headers)?;
-    let mut state = StreamChunkState::new(capsules, config, options.min_dp, cryptor.is_some());
+    let capsules = init_sample_capsules(&raw_header, &header, &effective_options, headers)?;
+    let mut state = StreamChunkState::new(
+        capsules,
+        config,
+        effective_profile,
+        effective_options.min_dp,
+        cryptor.is_some(),
+    );
+    provision_batch_keks_if_needed(cryptor, effective_profile, &state.callsets_meta)?;
     let mut stream_state = IngestStreamState::default();
     let mut inner = vcf_reader.into_inner();
     let mut raw_batch = VcfLineBatch::with_capacity(LINE_BATCH_SIZE);
@@ -462,7 +394,7 @@ pub fn stream_vcf_reader_bulk_collapsing<
     while read_vcf_line_batch(&mut inner, &mut raw_batch)? {
         let parsed = parse_bulk_batch(
             raw_batch.as_slice(),
-            options,
+            &effective_options,
             &mut stream_state,
             contigs,
             state.capsules.len(),
@@ -474,7 +406,12 @@ pub fn stream_vcf_reader_bulk_collapsing<
                 if let Some(sub) = parsed.get(start..idx)
                     && !sub.is_empty()
                 {
-                    process_batch(sub, options, &mut state.capsules, &mut state.run_states)?;
+                    process_batch(
+                        sub,
+                        &effective_options,
+                        &mut state.capsules,
+                        &mut state.run_states,
+                    )?;
                 }
                 state.flush_chunk(contig_end, cryptor, &mut on_window_chunk)?;
                 start = idx;
@@ -485,7 +422,12 @@ pub fn stream_vcf_reader_bulk_collapsing<
         if let Some(tail) = parsed.get(start..)
             && !tail.is_empty()
         {
-            process_batch(tail, options, &mut state.capsules, &mut state.run_states)?;
+            process_batch(
+                tail,
+                &effective_options,
+                &mut state.capsules,
+                &mut state.run_states,
+            )?;
         }
     }
     state.flush_chunk(true, cryptor, &mut on_window_chunk)?;
@@ -501,11 +443,23 @@ fn stream_bcf_bulk<R: Read, F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     config: StreamingBulkConfig,
     mut on_window_chunk: F,
 ) -> Result<StreamingBulkOutput, CoreError> {
+    let effective_profile =
+        resolve_storage_profile(options.storage_profile, config.storage_profile);
+    let mut effective_options = options.clone();
+    effective_options.storage_profile = effective_profile;
+
     let mut bcf_reader = bcf::io::Reader::new(reader);
     let (raw_header, header) = read_bcf_header_with_raw(&mut bcf_reader)?;
     contigs.register_vcf_header(&header)?;
-    let capsules = init_sample_capsules(&raw_header, &header, options, headers)?;
-    let mut state = StreamChunkState::new(capsules, config, options.min_dp, cryptor.is_some());
+    let capsules = init_sample_capsules(&raw_header, &header, &effective_options, headers)?;
+    let mut state = StreamChunkState::new(
+        capsules,
+        config,
+        effective_profile,
+        effective_options.min_dp,
+        cryptor.is_some(),
+    );
+    provision_batch_keks_if_needed(cryptor, effective_profile, &state.callsets_meta)?;
     let mut stream_state = IngestStreamState::default();
     for result in bcf_reader.record_bufs(&header) {
         let record = result.map_err(|e| CoreError::Codec(format!("BCF parse: {e}")))?;
@@ -524,7 +478,7 @@ fn stream_bcf_bulk<R: Read, F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         state.current_window = Some(win);
         ingest_record_buf(
             &record,
-            options,
+            &effective_options,
             true,
             &mut stream_state,
             contigs,
@@ -589,6 +543,7 @@ mod tests {
             let scfg = StreamingBulkConfig {
                 chunk_windows: cw,
                 raw_sections_for_pack: raw_pack,
+                ..StreamingBulkConfig::default()
             };
             let out = stream_vcf_bulk_collapsing(path, &opts, &mut sh, &mut sc, None, scfg, |c| {
                 chunks.push(c);

@@ -99,13 +99,22 @@ pub(super) fn encode_binary_v3(aux: &TileAuxData) -> Result<Vec<u8>, CoreError> 
     w.write_raw(&gq_lane);
     w.write_raw(&hom_lane);
 
-    let b0_count = aux.band0_intervals.len();
+    encode_band0_v3(&aux.band0_intervals, &mut w)?;
+    write_tail(aux, &mut w)?;
+    Ok(w.into_bytes())
+}
+
+pub(super) fn encode_band0_v3(
+    band0_intervals: &[(ModalitySlot, u16, u32, u32)],
+    w: &mut WireWriter,
+) -> Result<(), CoreError> {
+    let b0_count = band0_intervals.len();
     w.write_u32(len_u32(b0_count, "aux band0 count")?);
     let mut b0_mods = Vec::with_capacity(b0_count);
     let mut b0_locals = Vec::with_capacity(b0_count.saturating_mul(2));
     let mut b0_starts = Vec::with_capacity(b0_count.saturating_mul(4));
     let mut b0_ends = Vec::with_capacity(b0_count.saturating_mul(4));
-    for &(modality, local, start, end) in &aux.band0_intervals {
+    for &(modality, local, start, end) in band0_intervals {
         b0_mods.push(modality.as_u8());
         b0_locals.extend_from_slice(&local.to_le_bytes());
         b0_starts.extend_from_slice(&start.to_le_bytes());
@@ -115,11 +124,10 @@ pub(super) fn encode_binary_v3(aux: &TileAuxData) -> Result<Vec<u8>, CoreError> 
     w.write_raw(&byte_shuffle(&b0_locals, 2)?);
     w.write_raw(&byte_shuffle(&b0_starts, 4)?);
     w.write_raw(&byte_shuffle(&b0_ends, 4)?);
-    write_tail(aux, &mut w)?;
-    Ok(w.into_bytes())
+    Ok(())
 }
 
-fn decode_band0_v3(
+pub(super) fn decode_band0_v3(
     cur: &mut WireCursor<'_>,
     shuffled: bool,
 ) -> Result<Vec<(ModalitySlot, u16, u32, u32)>, CoreError> {

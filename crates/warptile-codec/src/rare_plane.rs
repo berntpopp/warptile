@@ -23,8 +23,13 @@ use planes_v2::{CHECKPOINT_STRIDE, PackEstimator};
 
 /// Exclusive upper bound on the encoded size of one rare mini-block (`32 KiB`).
 pub const MAX_RARE_MINIBLOCK_BYTES: usize = 32_768;
-/// Quantization step of the 4-bit `GQ` nibble (`nibble = min(gq / 5, 15)`).
+/// Legacy constant retained for API compatibility (`GQ_BIN_FLOORS` is authoritative).
 pub const GQ_NIBBLE_STEP: u8 = 5;
+/// Monotonic 16-bin clinical floor table for 4-bit rare-plane `GQ` quantization.
+///
+/// Preserves `0`, `20` (Band 2), `30` (Band 3), and `99` (the dominant 30× WGS `GQ` value)
+/// exactly so `dequantize_gq(quantize_gq(99)) == 99`.
+pub const GQ_BIN_FLOORS: [u8; 16] = [0, 1, 3, 5, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80, 99];
 /// Number of rare sites per checkpoint record inside a [`RareMiniBlock`].
 pub const RARE_CHECKPOINT_STRIDE: usize = CHECKPOINT_STRIDE;
 
@@ -34,17 +39,54 @@ const DIRECTORY_RECORD_LEN: usize = 16;
 /// `(first_key, last_key, offset, len)` of one mini-block in the rare-plane directory.
 pub type DirectoryRecord = (u32, u32, usize, usize);
 
-/// Quantizes a genotype quality into a 4-bit nibble (`20` and `30` thresholds stay exact).
+/// Quantizes a genotype quality into a 4-bit nibble (`0..=15`) using [`GQ_BIN_FLOORS`].
+///
+/// Returns the largest bin `i` in `0..16` such that `GQ_BIN_FLOORS[i] <= gq`.
+/// Thresholds `0`, `20`, `30`, and `99` round-trip exactly.
 #[must_use]
 pub const fn quantize_gq(gq: u8) -> u8 {
-    let n = gq / GQ_NIBBLE_STEP;
-    if n > 15 { 15 } else { n }
+    match gq {
+        0 => 0,
+        1..=2 => 1,
+        3..=4 => 2,
+        5..=7 => 3,
+        8..=9 => 4,
+        10..=12 => 5,
+        13..=14 => 6,
+        15..=19 => 7,
+        20..=24 => 8,
+        25..=29 => 9,
+        30..=39 => 10,
+        40..=49 => 11,
+        50..=59 => 12,
+        60..=79 => 13,
+        80..=98 => 14,
+        99..=u8::MAX => 15,
+    }
 }
 
-/// Returns the representative (lower-bound) genotype quality of a nibble.
+/// Returns the representative (lower-bound) genotype quality of a 4-bit nibble via
+/// [`GQ_BIN_FLOORS`].
 #[must_use]
 pub const fn dequantize_gq(nibble: u8) -> u8 {
-    (nibble & 0x0F) * GQ_NIBBLE_STEP
+    match nibble & 0x0F {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        3 => 5,
+        4 => 8,
+        5 => 10,
+        6 => 13,
+        7 => 15,
+        8 => 20,
+        9 => 25,
+        10 => 30,
+        11 => 40,
+        12 => 50,
+        13 => 60,
+        14 => 80,
+        _ => 99,
+    }
 }
 
 /// One carrier call at a rare site.
@@ -244,22 +286,25 @@ impl RareMiniBlock {
         encode_miniblock(&self.entries)
     }
 
-    /// Decodes a mini-block written by [`Self::encode_wire`].
+    /// Decodes a mini-block written by [`Self::encode_wire`] (or wrapped with `WZB` Zstd).
     ///
     /// # Errors
     /// Returns a wire or codec error for malformed input.
     pub fn decode_wire(bytes: &[u8]) -> Result<Self, CoreError> {
+        let raw = crate::zstd_block::decompress_plane_block(bytes, MAX_RARE_MINIBLOCK_BYTES)?;
         Ok(Self {
-            entries: decode_miniblock(bytes)?,
+            entries: decode_miniblock(&raw)?,
         })
     }
 
-    /// Binary-searches the `32`-site checkpoint index and decodes only the matching site.
+    /// Binary-searches the `32`-site checkpoint index and decodes only the matching site
+    /// (transparently decompressing `WZB`-wrapped mini-blocks).
     ///
     /// # Errors
     /// Returns a wire or codec error for malformed input.
     pub fn lookup_in_wire(bytes: &[u8], site_key: u32) -> Result<Option<RareSiteEntry>, CoreError> {
-        lookup_in_miniblock(bytes, site_key)
+        let raw = crate::zstd_block::decompress_plane_block(bytes, MAX_RARE_MINIBLOCK_BYTES)?;
+        lookup_in_miniblock(&raw, site_key)
     }
 }
 

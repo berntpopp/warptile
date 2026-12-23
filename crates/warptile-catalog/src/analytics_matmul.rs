@@ -256,39 +256,61 @@ impl WarptileEngine {
         };
         let stripe_mod_members = build_stripe_mod_members(self, &layout, modality, order);
 
-        for window in target_windows {
-            let win_map = partitioned.by_window.get(&window);
-            for stripe in self.partitions.compacted_stripes_in_window(window) {
-                let (Some(sref), Some(s_idx), Some(mod_map)) = (
-                    self.partitions.tile_stripe_ref(window, stripe),
-                    layout.by_stripe.get(&stripe),
-                    stripe_mod_members.get(&stripe),
-                ) else {
-                    continue;
-                };
-                if mod_map.is_empty() {
-                    continue;
+        let work = collect_prs_work(self, &target_windows, &layout, &stripe_mod_members);
+
+        let eval_prs_tile = |(window, stripe, sref): &(
+            WindowId,
+            SubjectStripeId,
+            &StripeStateRef,
+        )|
+         -> Result<Option<TilePrsPartial>, CoreError> {
+            let (Some(s_idx), Some(mod_map)) =
+                (layout.by_stripe.get(stripe), stripe_mod_members.get(stripe))
+            else {
+                return Ok(None);
+            };
+            let view = self.tile_cache.get_or_load_view(sref)?;
+            let win_map = partitioned.by_window.get(window);
+            let (tile_weights, matched_uids) =
+                collect_tile_weights(&view, win_map, &partitioned.fallback);
+            if tile_weights.is_empty() {
+                return Ok(None);
+            }
+            let partial_scores = score_tile_modalities(
+                &view,
+                *stripe,
+                s_idx.subject_count,
+                n_traits,
+                &tile_weights,
+                mod_map,
+            )?;
+            Ok(Some(TilePrsPartial {
+                matched_uids,
+                subject_scores: partial_scores,
+            }))
+        };
+
+        let partials: Vec<Option<TilePrsPartial>> = if work.len() <= 1 {
+            work.iter()
+                .map(eval_prs_tile)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            use rayon::prelude::*;
+            work.par_iter()
+                .map(eval_prs_tile)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        for partial in partials.into_iter().flatten() {
+            for uid in &partial.matched_uids {
+                record_matched_allele(uid, &partitioned.allele_traits, &mut matched_sets);
+            }
+            for (g_idx, delta) in partial.subject_scores {
+                if let Some(dst) = scores.get_mut(g_idx) {
+                    for (d, &s) in dst.iter_mut().zip(delta.iter()) {
+                        *d += s;
+                    }
                 }
-                let view = self.tile_cache.get_or_load_view(sref)?;
-                let tile_weights = collect_tile_weights(
-                    &view,
-                    win_map,
-                    &partitioned.fallback,
-                    &partitioned.allele_traits,
-                    &mut matched_sets,
-                );
-                if tile_weights.is_empty() {
-                    continue;
-                }
-                score_tile_modalities(
-                    &view,
-                    stripe,
-                    s_idx.subject_count,
-                    n_traits,
-                    &tile_weights,
-                    mod_map,
-                    &mut scores,
-                )?;
             }
         }
 
@@ -362,19 +384,24 @@ impl WarptileEngine {
             build_stripe_phenotype_buffers(self, &layout, phenotypes, modality, order)?;
 
         let tiles = collect_filtered_tile_refs(self, contig, start_0based, end_0based_excl);
-        let mut site_totals: BTreeMap<(ContigId, u32, AlleleUid), Vec<f64>> = BTreeMap::new();
-
-        for (window, stripe, sref) in tiles {
+        let eval_gwas_tile = |&(window, stripe, sref): &(
+            WindowId,
+            SubjectStripeId,
+            &StripeStateRef,
+        )|
+         -> Result<Vec<GwasSiteScore>, CoreError> {
             let Some((subject_count, mod_bufs)) = stripe_phenos.get(&stripe) else {
-                continue;
+                return Ok(Vec::new());
             };
             let view = self.tile_cache.get_or_load_view(sref)?;
+            let mut local_sites: Vec<GwasSiteScore> = Vec::new();
             for (&m, pheno_buf) in mod_bufs {
                 if view.section_entry(stripe, m).is_none() {
                     continue;
                 }
                 let raw_dots =
                     gwas_xty_wire(&view, stripe, m, pheno_buf, n_traits, *subject_count)?;
+                local_sites.reserve(raw_dots.len());
                 for (allele_idx, dots) in raw_dots {
                     let Some(allele) = view.allele(allele_idx)? else {
                         continue;
@@ -384,36 +411,96 @@ impl WarptileEngine {
                     {
                         continue;
                     }
-                    let acc = site_totals
-                        .entry((window.contig, allele.pos_0based, allele.uid))
-                        .or_insert_with(|| vec![0.0_f64; n_traits]);
-                    for (dst, &val) in acc.iter_mut().zip(dots.iter()) {
-                        *dst += val;
-                    }
+                    local_sites.push(GwasSiteScore {
+                        contig: window.contig,
+                        pos_0based: allele.pos_0based,
+                        allele_uid: allele.uid,
+                        xty: dots,
+                    });
                 }
             }
-        }
+            Ok(local_sites)
+        };
 
-        Ok(site_totals
-            .into_iter()
-            .map(|((c, pos_0based, allele_uid), xty)| GwasSiteScore {
-                contig: c,
-                pos_0based,
-                allele_uid,
-                xty,
-            })
-            .collect())
+        let per_tile: Vec<Vec<GwasSiteScore>> = if tiles.len() <= 1 {
+            tiles
+                .iter()
+                .map(eval_gwas_tile)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            use rayon::prelude::*;
+            tiles
+                .par_iter()
+                .map(eval_gwas_tile)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        Ok(merge_gwas_site_scores(per_tile))
     }
+}
+
+struct TilePrsPartial {
+    matched_uids: Vec<AlleleUid>,
+    subject_scores: Vec<(usize, Vec<f64>)>,
+}
+
+fn collect_prs_work<'a>(
+    engine: &'a WarptileEngine,
+    target_windows: &BTreeSet<WindowId>,
+    layout: &CohortLayout,
+    stripe_mod_members: &StripeModMembers,
+) -> Vec<(WindowId, SubjectStripeId, &'a StripeStateRef)> {
+    let mut work = Vec::new();
+    for &window in target_windows {
+        for stripe in engine.partitions.compacted_stripes_in_window(window) {
+            if let Some(sref) = engine.partitions.tile_stripe_ref(window, stripe)
+                && layout.by_stripe.contains_key(&stripe)
+                && stripe_mod_members
+                    .get(&stripe)
+                    .is_some_and(|m| !m.is_empty())
+            {
+                work.push((window, stripe, sref));
+            }
+        }
+    }
+    work
+}
+
+fn merge_gwas_site_scores(per_tile: Vec<Vec<GwasSiteScore>>) -> Vec<GwasSiteScore> {
+    let total: usize = per_tile.iter().map(Vec::len).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut flat = Vec::with_capacity(total);
+    for chunk in per_tile {
+        flat.extend(chunk);
+    }
+    // Stable sort preserves deterministic (window, stripe, modality) addition order across duplicates.
+    flat.sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
+    let mut merged: Vec<GwasSiteScore> = Vec::with_capacity(flat.len());
+    for site in flat {
+        if let Some(last) = merged.last_mut()
+            && last.contig == site.contig
+            && last.pos_0based == site.pos_0based
+            && last.allele_uid == site.allele_uid
+        {
+            for (dst, &val) in last.xty.iter_mut().zip(site.xty.iter()) {
+                *dst += val;
+            }
+        } else {
+            merged.push(site);
+        }
+    }
+    merged
 }
 
 fn collect_tile_weights<'a>(
     view: &warptile_stripe::SuperTileView<bytes::Bytes>,
     win_map: Option<&'a BTreeMap<AlleleUid, Vec<f64>>>,
     fallback: &'a BTreeMap<AlleleUid, Vec<f64>>,
-    allele_traits: &BTreeMap<AlleleUid, Vec<usize>>,
-    matched_sets: &mut [BTreeSet<AlleleUid>],
-) -> Vec<TraitWeights<'a>> {
+) -> (Vec<TraitWeights<'a>>, Vec<AlleleUid>) {
     let mut tile_weights = Vec::new();
+    let mut matched = Vec::new();
     if let Some(wm) = win_map {
         for (uid, w_vec) in wm {
             if let Some(a_idx) = view.allele_index(uid) {
@@ -421,7 +508,7 @@ fn collect_tile_weights<'a>(
                     allele_idx: a_idx,
                     weights: w_vec.as_slice(),
                 });
-                record_matched_allele(uid, allele_traits, matched_sets);
+                matched.push(*uid);
             }
         }
     }
@@ -431,10 +518,10 @@ fn collect_tile_weights<'a>(
                 allele_idx: a_idx,
                 weights: w_vec.as_slice(),
             });
-            record_matched_allele(uid, allele_traits, matched_sets);
+            matched.push(*uid);
         }
     }
-    tile_weights
+    (tile_weights, matched)
 }
 
 fn score_tile_modalities(
@@ -444,14 +531,15 @@ fn score_tile_modalities(
     n_traits: usize,
     tile_weights: &[TraitWeights<'_>],
     mod_map: &BTreeMap<ModalitySlot, Vec<(LocalSubjectId, usize)>>,
-    scores: &mut [Vec<f64>],
-) -> Result<(), CoreError> {
+) -> Result<Vec<(usize, Vec<f64>)>, CoreError> {
     let buf_len = subject_count
         .checked_mul(n_traits)
         .ok_or(CoreError::IntegerOverflow {
             context: "batch PRS stripe score buffer",
         })?;
     let mut stripe_buf = vec![0.0_f64; buf_len];
+    let total_members: usize = mod_map.values().map(Vec::len).sum();
+    let mut out: Vec<(usize, Vec<f64>)> = Vec::with_capacity(total_members);
 
     for (&m, members) in mod_map {
         if view.section_entry(stripe, m).is_none() {
@@ -469,17 +557,14 @@ fn score_tile_modalities(
         )?;
         for &(local, g_idx) in members {
             let src_start = usize::from(local.0).saturating_mul(n_traits);
-            if let (Some(src), Some(dst)) = (
-                stripe_buf.get(src_start..src_start.saturating_add(n_traits)),
-                scores.get_mut(g_idx),
-            ) {
-                for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                    *d += s;
-                }
+            if let Some(src) = stripe_buf.get(src_start..src_start.saturating_add(n_traits))
+                && src.iter().any(|&v| v != 0.0)
+            {
+                out.push((g_idx, src.to_vec()));
             }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn record_matched_allele(

@@ -24,7 +24,7 @@ use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{Fact, apply_fact_delta, fold_counts, is_fact_live};
 use crate::memwal::{CATALOG_WINDOW, WalEntry};
 use crate::model::{AllelePlane, PlaneEntry};
-use crate::tile_codec::{EncodedStripeTile, build_wtl_supertile};
+use crate::tile_codec::{EncodedStripeTile, TileBuildOptions, build_wtl_supertile_with_options};
 
 /// Compaction request options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -154,6 +154,20 @@ impl StripeCompactor {
         input: &StripeCompactionInput,
         options: CompactionOptions,
     ) -> Result<Option<StripeCompactionResult>, CoreError> {
+        self.compact_with_skip_aux(input, options, false)
+    }
+
+    /// Compacts one stripe into binary `.wtl` Super-Tiles, optionally skipping `.wtl.col`
+    /// auxiliary sidecar construction (`skip_aux = true` for `StorageProfile::LocusGt`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `input` mixes stripes, or `.wtl` encoding errors.
+    pub fn compact_with_skip_aux(
+        &self,
+        input: &StripeCompactionInput,
+        options: CompactionOptions,
+        skip_aux: bool,
+    ) -> Result<Option<StripeCompactionResult>, CoreError> {
         let CompactionDecision::Compact {
             tombstone_ratio,
             forced,
@@ -186,13 +200,17 @@ impl StripeCompactor {
                     .push(entry);
             }
         }
+        let tile_opts = TileBuildOptions {
+            compute_planes: true,
+            skip_aux,
+        };
         let window_list: Vec<WindowId> = windows.into_iter().collect();
         let per_window: Result<Vec<WindowCompactionOutput>, CoreError> = if window_list.len() <= 1 {
             window_list
                 .into_iter()
                 .map(|w| {
                     let slice = wal_by_window.get(&w).map_or(&[][..], Vec::as_slice);
-                    compact_window_independent(input, w, slice, generation)
+                    compact_window_independent(input, w, slice, generation, tile_opts)
                 })
                 .collect()
         } else {
@@ -201,7 +219,7 @@ impl StripeCompactor {
                 .into_par_iter()
                 .map(|w| {
                     let slice = wal_by_window.get(&w).map_or(&[][..], Vec::as_slice);
-                    compact_window_independent(input, w, slice, generation)
+                    compact_window_independent(input, w, slice, generation, tile_opts)
                 })
                 .collect()
         };
@@ -230,8 +248,8 @@ pub(crate) struct WindowCompactionOutput {
 
 /// Computes `StripeStateRef::aux_needed_for_an` from an encoded tile's optional auxiliary data.
 #[must_use]
-pub(crate) fn aux_needed_for_an(encoded: &EncodedStripeTile) -> Option<bool> {
-    encoded.aux_data.as_ref().map(|a| {
+pub(crate) fn aux_needed_for_an(encoded: &EncodedStripeTile) -> bool {
+    encoded.aux_data.as_ref().is_some_and(|a| {
         !a.band0_intervals.is_empty()
             || !a.extra_somatic.is_empty()
             || !a.zero_dosage_calls.is_empty()
@@ -254,6 +272,7 @@ pub(crate) fn compact_window_direct_facts(
     base_facts: Option<BTreeMap<Fact, i64>>,
     added_facts: Vec<Fact>,
     vector: &StripeMvccVector,
+    opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
     if vector.stripe != stripe {
         return Err(foreign_stripe_err(stripe));
@@ -270,7 +289,7 @@ pub(crate) fn compact_window_direct_facts(
             }
             apply_fact_delta(&mut counts, fact, 1);
         }
-        return compact_window_from_counts(stripe, window, generation, counts, vector);
+        return compact_window_from_counts(stripe, window, generation, counts, vector, opts);
     }
     let mut sorted = added_facts;
     for fact in &sorted {
@@ -284,7 +303,7 @@ pub(crate) fn compact_window_direct_facts(
         context: "compaction fact count",
     })?;
     sorted.retain(|fact| is_fact_live(fact, Some(vector)));
-    encode_window_live_facts(stripe, window, generation, facts_before, &sorted)
+    encode_window_live_facts(stripe, window, generation, facts_before, &sorted, opts)
 }
 
 /// Compacts one stripe directly from pre-partitioned per-window facts (plus any pre-folded
@@ -300,6 +319,7 @@ pub(crate) fn compact_stripe_from_window_facts(
     mut base_facts: BTreeMap<WindowId, BTreeMap<Fact, i64>>,
     mut added_by_window: BTreeMap<WindowId, Vec<Fact>>,
     previous_planes: &BTreeMap<WindowId, BTreeMap<AlleleUid, PlaneEntry>>,
+    skip_aux: bool,
 ) -> Result<StripeCompactionResult, CoreError> {
     if vector.stripe != stripe {
         return Err(foreign_stripe_err(stripe));
@@ -322,17 +342,21 @@ pub(crate) fn compact_stripe_from_window_facts(
         })
         .collect();
 
+    let tile_opts = TileBuildOptions {
+        compute_planes: !previous_planes.is_empty(),
+        skip_aux,
+    };
     let per_window: Result<Vec<WindowCompactionOutput>, CoreError> = if work.len() <= 1 {
         work.into_iter()
             .map(|(w, base, added)| {
-                compact_window_direct_facts(stripe, w, generation, base, added, &vector)
+                compact_window_direct_facts(stripe, w, generation, base, added, &vector, tile_opts)
             })
             .collect()
     } else {
         use rayon::prelude::*;
         work.into_par_iter()
             .map(|(w, base, added)| {
-                compact_window_direct_facts(stripe, w, generation, base, added, &vector)
+                compact_window_direct_facts(stripe, w, generation, base, added, &vector, tile_opts)
             })
             .collect()
     };
@@ -421,10 +445,18 @@ fn compact_window_independent(
     window: WindowId,
     wal_entries: &[&WalEntry],
     generation: u64,
+    opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
     let previous_facts = input.base_facts.get(&window);
     let counts = fold_counts(previous_facts, window, wal_entries.iter().copied());
-    compact_window_from_counts(input.stripe, window, generation, counts, &input.vector)
+    compact_window_from_counts(
+        input.stripe,
+        window,
+        generation,
+        counts,
+        &input.vector,
+        opts,
+    )
 }
 
 fn compact_window_from_counts(
@@ -433,6 +465,7 @@ fn compact_window_from_counts(
     generation: u64,
     counts: BTreeMap<Fact, i64>,
     vector: &StripeMvccVector,
+    opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
     let facts_before = u64::try_from(counts.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "compaction fact count",
@@ -442,7 +475,7 @@ fn compact_window_from_counts(
         .filter(|(fact, count)| *count > 0 && is_fact_live(fact, Some(vector)))
         .map(|(fact, _)| fact)
         .collect();
-    encode_window_live_facts(stripe, window, generation, facts_before, &live)
+    encode_window_live_facts(stripe, window, generation, facts_before, &live, opts)
 }
 
 fn encode_window_live_facts(
@@ -451,6 +484,7 @@ fn encode_window_live_facts(
     generation: u64,
     facts_before: u64,
     live: &[Fact],
+    opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
     if live.is_empty() {
         return Ok(WindowCompactionOutput {
@@ -460,7 +494,7 @@ fn encode_window_live_facts(
             encoded: None,
         });
     }
-    let encoded = build_wtl_supertile(window, stripe, generation, live)?;
+    let encoded = build_wtl_supertile_with_options(window, stripe, generation, live, opts)?;
     let facts_after = u64::try_from(live.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "compaction fact count",
     })?;

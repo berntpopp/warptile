@@ -1,8 +1,8 @@
 //! Partial `GetRange` single-locus cascade bridge for [`QueryContext`].
 //!
-//! Decodes ONLY the single `4 kb` `WBS2` callability sub-block, single Common/Rare site block(s)
-//! covering `pos_0based`, and cached section tail (`WSDP` spanning deletions + ploidy exceptions)
-//! to evaluate `query_locus_an` with 100% bit-exact parity against full-tile
+//! Decodes ONLY the single `4 kb` `WBS2`/`WBS3` callability sub-block, single Common/Rare site
+//! block(s) covering `pos_0based`, and cached section tail (`WSDP` spanning deletions + ploidy
+//! exceptions) to evaluate `query_locus_an` with 100% bit-exact parity against full-tile
 //! [`warptile_stripe::SuperTileView`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,8 +10,11 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use croaring::{Bitmap, Portable};
-use warptile_codec::{CommonPlaneBlock, ComplementBsiWindow, RareMiniBlock, SpanningDeletionPlane};
-use warptile_core::wire::{WireCursor, WireWriter};
+use warptile_codec::{
+    BSI_V2_TAG, BSI_V3_TAG, CommonPlaneBlock, ComplementBsiWindow, RareMiniBlock,
+    SpanningDeletionPlane,
+};
+use warptile_core::wire::WireCursor;
 use warptile_core::{
     CallabilityBand, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, PloidyException,
     PrecedenceOrder, SubjectStripeId, WindowId,
@@ -19,11 +22,11 @@ use warptile_core::{
 use warptile_stripe::{
     FLAG_SOMATIC, ModalityCallabilityInputs, PloidyEntry, SECTION_SUBTOC_LEN_U32, SectionDirEntry,
     SectionSubToc, SiteBlockKind, SiteBlockRange, SitePosting, StripeBitset, WbsiSubblockRange,
-    dequantize_gq, plan_locus_leaf_ranges,
+    dequantize_gq, plan_locus_leaf_ranges, plan_rare_site_block_range,
 };
 
 use crate::facts::covers;
-use crate::frame::{len_u32, to_usize};
+use crate::frame::to_usize;
 use crate::manifest::StripeStateRef;
 use crate::query::{Locus, LocusResolution, QueryContext};
 use crate::query_cascade::{
@@ -170,10 +173,12 @@ impl QueryContext<'_> {
             requests.push(SectionLeafRequest { wbsi, site_blocks });
         }
 
-        let mut fetched = self.tile_cache.fetch_ranges_with_prefetch(
+        let extra_slices = crate::tile_range_cache::collect_wstp_dir_slices(&dir_only, &metas);
+        let mut fetched = self.tile_cache.fetch_ranges_with_cached_slices(
             &sref.object_key,
             unique_ranges,
             prefetch,
+            &extra_slices,
         )?;
 
         // When a Common block's [first, last] allele_idx span overlaps an interleaved Rare site,
@@ -191,24 +196,24 @@ impl QueryContext<'_> {
                 if kind == SiteBlockKind::Common
                     && let Some(bytes) = fetched.get(r_idx)
                     && !crate::tile_range_cache::common_block_contains_allele(bytes, a_idx)?
-                    && let Some(rare_range) =
-                        crate::tile_range_cache::plan_rare_block_range_from_wstp_dir(
-                            u64::from(entry.file_offset),
-                            &meta.subtoc,
-                            &meta.wstp_dir,
-                            a_idx,
-                        )?
+                    && let Some(rare_block) = plan_rare_site_block_range(
+                        u64::from(entry.file_offset),
+                        &meta.subtoc,
+                        &meta.wstp_dir,
+                        a_idx,
+                    )?
                 {
-                    fallback_ranges.push(rare_range);
+                    fallback_ranges.push(rare_block.range);
                     fallback_slots.push((sec_idx, sb_idx));
                 }
             }
         }
         if !fallback_ranges.is_empty() {
-            let rare_chunks = self.tile_cache.fetch_ranges_with_prefetch(
+            let rare_chunks = self.tile_cache.fetch_ranges_with_cached_slices(
                 &sref.object_key,
                 fallback_ranges,
                 prefetch,
+                &extra_slices,
             )?;
             for ((sec_idx, sb_idx), chunk) in fallback_slots.into_iter().zip(rare_chunks) {
                 let new_r_idx = fetched.len();
@@ -241,7 +246,7 @@ impl QueryContext<'_> {
             let ref_pass = match &req.wbsi {
                 Some((wb, r_idx)) => {
                     let sub_bytes = fetched.get(*r_idx).map_or(&[][..], Bytes::as_ref);
-                    decode_ref_pass_from_wbs2_leaf(
+                    decode_ref_pass_from_wbsi_leaf(
                         &meta.subtoc,
                         &meta.header_prefix,
                         wb.subblock_idx,
@@ -335,7 +340,7 @@ impl QueryContext<'_> {
     }
 }
 
-fn decode_ref_pass_from_wbs2_leaf(
+fn decode_ref_pass_from_wbsi_leaf(
     subtoc: &SectionSubToc,
     header_prefix: &[u8],
     subblock_idx: usize,
@@ -373,35 +378,22 @@ fn decode_ref_pass_from_wbs2_leaf(
     if wbsi_len == 0 {
         return Ok(StripeBitset::new());
     }
-    let tag_start = cur.position();
     let tag = cur.read_array::<4>()?;
-    if tag != *b"WBS2" {
+    if tag != BSI_V2_TAG && tag != BSI_V3_TAG {
         return Err(CoreError::Codec(
-            "partial fetch requires WBS2 indexed callability".to_owned(),
+            "partial fetch requires WBS2/WBS3 indexed callability".to_owned(),
         ));
     }
-    let active_len = to_usize(cur.read_varint_u64()?, "WBS2 active bitmap length")?;
-    let _ = cur.read_slice(active_len)?;
-    let active_end = cur.position();
+    let active_len = to_usize(cur.read_varint_u64()?, "WBS2/WBS3 active bitmap length")?;
+    let active_bytes = cur.read_slice(active_len)?;
+    let active_bm = Bitmap::try_deserialize::<Portable>(active_bytes)
+        .ok_or_else(|| CoreError::Codec("corrupt WBS2/WBS3 active bitmap".to_owned()))?;
+    if active_bm.is_empty() {
+        return Ok(StripeBitset::new());
+    }
 
-    let header_and_active = cal_slice
-        .get(tag_start..active_end)
-        .ok_or_else(|| CoreError::Codec("truncated WBS2 active header".to_owned()))?;
-    let mask = 1_u16 << u32::try_from(subblock_idx).unwrap_or(0);
-    let sub_len = len_u32(subblock_bytes.len(), "WBS2 subblock length")?;
-
-    let mut mini = WireWriter::with_capacity(
-        header_and_active
-            .len()
-            .saturating_add(6)
-            .saturating_add(subblock_bytes.len()),
-    );
-    mini.write_raw(header_and_active);
-    mini.write_u16(mask);
-    mini.write_u32(sub_len);
-    mini.write_raw(subblock_bytes);
-
-    let bsi = ComplementBsiWindow::decode_wire(mini.as_slice())?;
+    let bsi =
+        ComplementBsiWindow::decode_subblock_body(tag, active_bm, subblock_idx, subblock_bytes)?;
     let offset_u64 = u64::from(pos_0based)
         .checked_sub(expected_window.start_pos_0based())
         .ok_or(CoreError::InvalidInterval {

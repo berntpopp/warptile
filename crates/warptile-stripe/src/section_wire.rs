@@ -77,7 +77,7 @@ impl ModalitySection {
         let sites_off = len_u32(subtoc_len + body.len(), "WSEC sites_off")?;
         let sites_start = body.len();
         let mut sites_w = WireWriter::new();
-        encode_sites(&self.sites, &mut sites_w)?;
+        encode_sites(&self.sites, self.callability.active(), &mut sites_w)?;
         body.write_bytes_u32(sites_w.as_slice())?;
         let sites_len = len_u32(body.len() - sites_start, "WSEC sites_len")?;
 
@@ -145,7 +145,7 @@ impl ModalitySection {
         self.callability.encode_into(w)?;
 
         let mut sites_w = WireWriter::new();
-        encode_sites(&self.sites, &mut sites_w)?;
+        encode_sites(&self.sites, self.callability.active(), &mut sites_w)?;
         w.write_bytes_u32(sites_w.as_slice())?;
 
         let sdp_bytes = self.spanning_deletions.encode_wire()?;

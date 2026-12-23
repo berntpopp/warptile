@@ -10,9 +10,9 @@
 
 use croaring::Bitmap;
 pub use warptile_codec::{
-    CommonPlaneBlock, CommonSitePosting, EncodedCommonBlock, LD_ANCHOR_WINDOW, PostingEncoding,
-    RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry,
-    WitnessEntry as CodecWitnessEntry, WitnessPlane, dequantize_gq, quantize_gq,
+    CommonPlaneBlock, CommonSitePosting, CommonSiteRef, EncodedCommonBlock, GQ_BIN_FLOORS,
+    LD_ANCHOR_WINDOW, PostingEncoding, RareCarrierCall, RareMiniBlock, RarePlaneCodec,
+    RareSiteEntry, WitnessEntry as CodecWitnessEntry, WitnessPlane, dequantize_gq, quantize_gq,
 };
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};
 
@@ -75,11 +75,10 @@ impl From<CommonEncoding> for PostingEncoding {
     }
 }
 
-/// Maps a `GQ` value into a 4-bit bin (`0..=15`).
+/// Maps a `GQ` value into a 4-bit bin (`0..=15`) using [`GQ_BIN_FLOORS`].
 #[must_use]
 pub const fn gq_to_bin(gq: u8) -> u8 {
-    let bin = gq / 6;
-    if bin > 15 { 15 } else { bin }
+    quantize_gq(gq)
 }
 
 /// Genotype plane of one allele inside one `(stripe, modality)` section.

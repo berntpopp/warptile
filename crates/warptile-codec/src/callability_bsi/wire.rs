@@ -1,0 +1,331 @@
+//! Wire codecs (`WBSI`, `WBS2`, and `WBS3`) for [`ComplementBsiWindow`].
+//!
+//! * `WBSI`: legacy per-sub-block length-prefixed Portable Roaring payloads.
+//! * `WBS2`: upfront sub-block byte-length table + Portable Roaring sub-block bodies.
+//! * `WBS3`: upfront `WBS2` sub-block byte-length table + compact tagged `u16` gap-varint sets
+//!   (`< 512` subjects) + independent per-`4 kb`-sub-block Zstd-3 compression (`0=raw, 1=zstd`).
+
+use croaring::Bitmap;
+use warptile_core::wire::{WireCursor, WireWriter};
+use warptile_core::{CoreError, STRIPE_WIDTH};
+
+use super::timeline::{
+    SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, decode_transitions, decode_transitions_v3,
+    empty_planes, encode_transitions, encode_transitions_v3, read_compact_subject_set, subblock_of,
+    write_compact_subject_set,
+};
+use super::{BsiSubBlock, ComplementBsiWindow};
+use crate::wire_ext::{
+    codec_err, ensure_subject_bound, read_bitmap, read_subject_bitmap, write_bitmap, write_tag,
+};
+use crate::zstd_block::{
+    MAX_WBS3_SUBBLOCK_RAW_BYTES, compress_flagged_zstd, decompress_flagged_zstd,
+};
+
+/// Legacy `WBSI` wire tag.
+pub const BSI_TAG: [u8; 4] = *b"WBSI";
+/// Indexed `WBS2` wire tag (upfront sub-block length table, Portable Roaring bodies).
+pub const BSI_V2_TAG: [u8; 4] = *b"WBS2";
+/// Compact + per-sub-block Zstd `WBS3` wire tag.
+pub const BSI_V3_TAG: [u8; 4] = *b"WBS3";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BsiFormat {
+    V1,
+    V2,
+    V3,
+}
+
+impl BsiFormat {
+    pub(crate) fn from_tag(tag: [u8; 4]) -> Result<Self, CoreError> {
+        match tag {
+            t if t == BSI_V3_TAG => Ok(Self::V3),
+            t if t == BSI_V2_TAG => Ok(Self::V2),
+            t if t == BSI_TAG => Ok(Self::V1),
+            other => Err(codec_err(format!(
+                "BSI tag mismatch: expected WBSI/WBS2/WBS3, found {other:?}"
+            ))),
+        }
+    }
+
+    pub(crate) const fn has_upfront_lens(self) -> bool {
+        matches!(self, Self::V2 | Self::V3)
+    }
+}
+
+fn encode_subblock_v2(block: &BsiSubBlock, start: u32) -> Result<Vec<u8>, CoreError> {
+    let mut body = WireWriter::new();
+    let [c0, c1] = block.is_complement;
+    body.write_u8(u8::from(c0) | (u8::from(c1) << 1));
+    for plane in &block.stored {
+        write_bitmap(&mut body, plane)?;
+    }
+    encode_transitions(&mut body, &block.transitions, start)?;
+    Ok(body.into_bytes())
+}
+
+fn encode_subblock_v3(block: &BsiSubBlock, start: u32) -> Result<Vec<u8>, CoreError> {
+    let mut raw = WireWriter::new();
+    let [c0, c1] = block.is_complement;
+    raw.write_u8(u8::from(c0) | (u8::from(c1) << 1));
+    for plane in &block.stored {
+        write_compact_subject_set(&mut raw, plane)?;
+    }
+    encode_transitions_v3(&mut raw, &block.transitions, start)?;
+    compress_flagged_zstd(raw.as_slice())
+}
+
+fn encode_indexed_window(
+    window: &ComplementBsiWindow,
+    tag: [u8; 4],
+    is_v3: bool,
+) -> Result<Vec<u8>, CoreError> {
+    if !window.in_scope() {
+        return Ok(Vec::new());
+    }
+    let mut mask = 0_u16;
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    let mut start = 0_u32;
+    for (i, block) in window.sub_blocks.iter().enumerate() {
+        if block.present {
+            mask |= 1 << i;
+            let body = if is_v3 {
+                encode_subblock_v3(block, start)?
+            } else {
+                encode_subblock_v2(block, start)?
+            };
+            bodies.push(body);
+        }
+        start += SUBBLOCK_SIZE_BP;
+    }
+    let mut w = WireWriter::new();
+    write_tag(&mut w, tag);
+    write_bitmap(&mut w, &window.active)?;
+    w.write_u16(mask);
+    for body in &bodies {
+        let len = u32::try_from(body.len()).map_err(|_| CoreError::IntegerOverflow {
+            context: "BSI sub-block length",
+        })?;
+        w.write_u32(len);
+    }
+    for body in &bodies {
+        w.write_raw(body);
+    }
+    Ok(w.into_bytes())
+}
+
+fn decode_sub_block_raw(
+    body: &[u8],
+    start: u32,
+    active: &Bitmap,
+    is_v3: bool,
+) -> Result<BsiSubBlock, CoreError> {
+    let mut cur = WireCursor::new(body);
+    let flags = cur.read_u8()?;
+    if flags > 3 {
+        return Err(codec_err(format!("invalid BSI polarity flags {flags}")));
+    }
+    let mut stored = empty_planes();
+    for plane in &mut stored {
+        *plane = if is_v3 {
+            read_compact_subject_set(&mut cur, STRIPE_WIDTH)?
+        } else {
+            read_subject_bitmap(&mut cur, STRIPE_WIDTH)?
+        };
+        if !plane.is_subset(active) {
+            return Err(codec_err("BSI checkpoint plane exceeds active subjects"));
+        }
+    }
+    let transitions = if is_v3 {
+        decode_transitions_v3(&mut cur, start, STRIPE_WIDTH)?
+    } else {
+        decode_transitions(&mut cur, start, STRIPE_WIDTH)?
+    };
+    if transitions
+        .iter()
+        .any(|t| t.delta.iter().any(|d| !d.is_subset(active)))
+    {
+        return Err(codec_err("BSI transition touches inactive subjects"));
+    }
+    if !cur.is_eof() {
+        return Err(codec_err("trailing bytes in BSI sub-block"));
+    }
+    Ok(BsiSubBlock {
+        present: true,
+        is_complement: [flags & 1 == 1, flags & 2 == 2],
+        stored,
+        transitions,
+    })
+}
+
+fn decode_sub_block(
+    body: &[u8],
+    start: u32,
+    active: &Bitmap,
+    format: BsiFormat,
+) -> Result<BsiSubBlock, CoreError> {
+    if format == BsiFormat::V3 {
+        let raw = decompress_flagged_zstd(body, MAX_WBS3_SUBBLOCK_RAW_BYTES)?;
+        decode_sub_block_raw(&raw, start, active, true)
+    } else {
+        decode_sub_block_raw(body, start, active, false)
+    }
+}
+
+fn read_upfront_lens(
+    cur: &mut WireCursor<'_>,
+    mask: u16,
+    format: BsiFormat,
+) -> Result<Vec<usize>, CoreError> {
+    if !format.has_upfront_lens() {
+        return Ok(Vec::new());
+    }
+    let count = usize::try_from(mask.count_ones()).unwrap_or(0);
+    let mut lens = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
+            context: "BSI sub-block length",
+        })?;
+        lens.push(len);
+    }
+    Ok(lens)
+}
+
+impl ComplementBsiWindow {
+    /// Serializes the window in `WBS3` format (upfront sub-block length table, compact `< 512`
+    /// gap-varint transition sets, and independent per-`4 kb`-sub-block Zstd-3); out-of-scope
+    /// windows produce zero bytes.
+    ///
+    /// # Errors
+    /// Returns a framing or compression error if any length overflows or Zstd fails.
+    pub fn encode_wire(&self) -> Result<Vec<u8>, CoreError> {
+        encode_indexed_window(self, BSI_V3_TAG, true)
+    }
+
+    /// Serializes the window in legacy `WBS2` format (upfront sub-block length table with raw
+    /// Portable Roaring sub-blocks); out-of-scope windows produce zero bytes.
+    ///
+    /// # Errors
+    /// Returns a framing error if any length overflows.
+    pub fn encode_wire_v2(&self) -> Result<Vec<u8>, CoreError> {
+        encode_indexed_window(self, BSI_V2_TAG, false)
+    }
+
+    /// Parses a window written by [`Self::encode_wire`] (`WBS3`, `WBS2`, or legacy `WBSI`;
+    /// empty = out of scope).
+    ///
+    /// # Errors
+    /// Returns a wire or codec error for malformed input.
+    pub fn decode_wire(bytes: &[u8]) -> Result<Self, CoreError> {
+        if bytes.is_empty() {
+            return Ok(Self::out_of_scope());
+        }
+        let mut cur = WireCursor::new(bytes);
+        let format = BsiFormat::from_tag(cur.read_array::<4>()?)?;
+        let active = read_bitmap(&mut cur)?;
+        ensure_subject_bound(&active, STRIPE_WIDTH)?;
+        let mask = cur.read_u16()?;
+        if mask == 0 {
+            return Err(codec_err("in-scope BSI window without present sub-blocks"));
+        }
+        let mut lens_iter = read_upfront_lens(&mut cur, mask, format)?.into_iter();
+        let mut sub_blocks = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
+        let mut start = 0_u32;
+        for i in 0..SUBBLOCKS_PER_WINDOW {
+            if (mask >> i) & 1 == 1 {
+                let body = if format.has_upfront_lens() {
+                    let len = lens_iter
+                        .next()
+                        .ok_or_else(|| codec_err("missing BSI sub-block length"))?;
+                    cur.read_slice(len)?
+                } else {
+                    cur.read_bytes_u32()?
+                };
+                sub_blocks.push(decode_sub_block(body, start, &active, format)?);
+            } else {
+                sub_blocks.push(BsiSubBlock::absent());
+            }
+            start += SUBBLOCK_SIZE_BP;
+        }
+        if !cur.is_eof() {
+            return Err(codec_err("trailing bytes after BSI window"));
+        }
+        Ok(Self { active, sub_blocks })
+    }
+
+    /// Lazily decodes ONLY the single `4 kb` sub-block covering `offset` from a serialized
+    /// `WBSI`/`WBS2`/`WBS3` payload, skipping decompression and decoding of the other 15
+    /// sub-blocks.
+    ///
+    /// # Errors
+    /// Returns a wire or codec error for malformed input.
+    pub fn decode_subblock_at(bytes: &[u8], offset: u16) -> Result<Self, CoreError> {
+        if bytes.is_empty() {
+            return Ok(Self::out_of_scope());
+        }
+        let mut cur = WireCursor::new(bytes);
+        let format = BsiFormat::from_tag(cur.read_array::<4>()?)?;
+        let active = read_bitmap(&mut cur)?;
+        ensure_subject_bound(&active, STRIPE_WIDTH)?;
+        let mask = cur.read_u16()?;
+        if mask == 0 {
+            return Err(codec_err("in-scope BSI window without present sub-blocks"));
+        }
+        let mut lens_iter = read_upfront_lens(&mut cur, mask, format)?.into_iter();
+        let target_idx = subblock_of(offset);
+        let mut sub_blocks = vec![BsiSubBlock::absent(); SUBBLOCKS_PER_WINDOW];
+        let mut start = 0_u32;
+        for i in 0..SUBBLOCKS_PER_WINDOW {
+            if (mask >> i) & 1 == 1 {
+                let body = if format.has_upfront_lens() {
+                    let len = lens_iter
+                        .next()
+                        .ok_or_else(|| codec_err("missing BSI sub-block length"))?;
+                    cur.read_slice(len)?
+                } else {
+                    cur.read_bytes_u32()?
+                };
+                if i == target_idx
+                    && let Some(slot) = sub_blocks.get_mut(i)
+                {
+                    *slot = decode_sub_block(body, start, &active, format)?;
+                }
+            }
+            start += SUBBLOCK_SIZE_BP;
+        }
+        if !cur.is_eof() {
+            return Err(codec_err("trailing bytes after BSI window"));
+        }
+        Ok(Self { active, sub_blocks })
+    }
+
+    /// Decodes a single `4 kb` sub-block body fetched via HTTP `GetRange`, given its wire tag
+    /// (`WBSI`/`WBS2`/`WBS3`), active bitmap, and `subblock_idx` (`0..16`).
+    ///
+    /// # Errors
+    /// Returns a wire or codec error if `tag`, `subblock_idx`, `active`, or `body` is invalid.
+    pub fn decode_subblock_body(
+        tag: [u8; 4],
+        active: Bitmap,
+        subblock_idx: usize,
+        body: &[u8],
+    ) -> Result<Self, CoreError> {
+        let format = BsiFormat::from_tag(tag)?;
+        ensure_subject_bound(&active, STRIPE_WIDTH)?;
+        if subblock_idx >= SUBBLOCKS_PER_WINDOW {
+            return Err(codec_err(format!(
+                "BSI sub-block index {subblock_idx} out of range 0..{SUBBLOCKS_PER_WINDOW}"
+            )));
+        }
+        let start = u32::try_from(subblock_idx)
+            .map_err(|_| CoreError::IntegerOverflow {
+                context: "BSI sub-block start",
+            })?
+            .saturating_mul(SUBBLOCK_SIZE_BP);
+        let mut sub_blocks = vec![BsiSubBlock::absent(); SUBBLOCKS_PER_WINDOW];
+        if let Some(slot) = sub_blocks.get_mut(subblock_idx) {
+            *slot = decode_sub_block(body, start, &active, format)?;
+        }
+        Ok(Self { active, sub_blocks })
+    }
+}

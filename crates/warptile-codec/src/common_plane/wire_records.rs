@@ -248,7 +248,11 @@ impl CommonPlaneBlock {
     pub fn decode_wire_records(
         bytes: &[u8],
     ) -> Result<(u32, Vec<CommonBlockWireRecord>), CoreError> {
-        let mut cur = WireCursor::new(bytes);
+        let raw = crate::zstd_block::decompress_plane_block(
+            bytes,
+            crate::zstd_block::MAX_COMMON_BLOCK_RAW_BYTES,
+        )?;
+        let mut cur = WireCursor::new(&raw);
         expect_tag(&mut cur, COMMON_BLOCK_TAG)?;
         let universe = cur.read_u32()?;
         let _ = Self::new(universe)?;

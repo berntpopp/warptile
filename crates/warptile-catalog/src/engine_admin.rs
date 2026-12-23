@@ -331,7 +331,11 @@ impl WarptileEngine {
                 wal_entries,
                 folded_lsn,
             };
-            let Some(res) = self.compactor.compact(&input, options)? else {
+            let skip_aux = !self.storage_profile().has_aux_column();
+            let Some(res) = self
+                .compactor
+                .compact_with_skip_aux(&input, options, skip_aux)?
+            else {
                 continue;
             };
 
@@ -447,7 +451,7 @@ fn collect_stripe_upload_tasks(
         } else {
             None
         };
-        let aux_needed_for_an = aux_needed_for_an(encoded);
+        let aux_needed_for_an = Some(aux_needed_for_an(encoded));
         tasks.push(TileUploadTask {
             stripe_idx,
             window,

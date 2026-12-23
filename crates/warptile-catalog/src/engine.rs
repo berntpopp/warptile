@@ -12,7 +12,7 @@ use warptile_core::wire::{MAGIC_WARP_V1, MAGIC_WARPENC_V1};
 use warptile_core::{
     AlleleUid, CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, ContigId,
     ContigPloidyKind, CoreError, EnvelopeCryptor, GlobalSubjectId, ParIntervals, SexKaryotype,
-    SubjectStripeId, SuperTileId, WindowId,
+    StorageProfile, SubjectStripeId, SuperTileId, WindowId,
 };
 use warptile_stripe::{AlleleAnnotationTable, SuperTileView};
 
@@ -54,6 +54,8 @@ pub struct EngineConfig {
     pub contig_kinds: BTreeMap<ContigId, ContigPloidyKind>,
     /// Query policy.
     pub policy: QueryPolicy,
+    /// Storage fidelity and axis-retention profile persisted on bootstrap.
+    pub storage_profile: StorageProfile,
     /// Manifest commit retries on CAS conflict.
     pub commit_retries: u32,
     /// Persist a durable `MAGIC_WAL_V1` `.wal` segment before returning [`crate::model::IngestReceipt`].
@@ -73,6 +75,7 @@ impl Default for EngineConfig {
             par: ParIntervals::grch38(),
             contig_kinds: BTreeMap::new(),
             policy: QueryPolicy::default(),
+            storage_profile: StorageProfile::ClinicalDual,
             commit_retries: 8,
             durable_wal: true,
             max_wal_bytes: DEFAULT_MAX_WAL_BYTES,
@@ -165,6 +168,7 @@ impl WarptileEngine {
             initial.par = config.par.clone();
             initial.contig_kinds = config.contig_kinds.clone();
             initial.policy = config.policy;
+            initial.storage_profile = config.storage_profile;
             match manifests.bootstrap(initial).await {
                 Ok(s) => s,
                 Err(CoreError::CasConflict { .. }) => manifests
@@ -439,13 +443,25 @@ impl WarptileEngine {
         &self.wal
     }
 
+    /// Active storage fidelity and axis-retention profile of this catalog.
+    #[must_use]
+    pub const fn storage_profile(&self) -> StorageProfile {
+        self.staged.storage_profile
+    }
+
+    /// Updates the catalog's staged [`StorageProfile`] (persisted to the manifest on next commit).
+    pub const fn set_storage_profile(&mut self, profile: StorageProfile) {
+        self.staged.storage_profile = profile;
+    }
+
     /// Reads the immutable capsule bytes of `callset` from its `.blob` pack, enforcing GDPR
     /// crypto-shredding and transparently opening `WARPENC1`-sealed raw payloads when an
     /// [`EnvelopeCryptor`] is attached.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`], [`CoreError::CryptoShredded`], [`CoreError::DecryptionFailed`],
-    /// or storage errors.
+    /// [`CoreError::Codec`] (when ingested in locus-only mode without an Axis 1 capsule), or
+    /// storage errors.
     pub async fn read_callset_capsule(&self, callset: CallsetId) -> Result<Bytes, CoreError> {
         let desc = self
             .partitions
@@ -462,7 +478,13 @@ impl WarptileEngine {
         {
             return Err(CoreError::CryptoShredded(desc.subject));
         }
-        let raw = self.packs.read_capsule(desc.location).await?;
+        let Some(location) = desc.location else {
+            return Err(CoreError::Codec(format!(
+                "callset {} was ingested in locus-only mode without an Axis 1 .warp capsule; single-callset reconstruction is unavailable",
+                callset.0
+            )));
+        };
+        let raw = self.packs.read_capsule(location).await?;
         if raw.starts_with(&MAGIC_WARPENC_V1)
             && !raw.starts_with(&MAGIC_WARP_V1)
             && let Some(cryptor) = &self.cryptor

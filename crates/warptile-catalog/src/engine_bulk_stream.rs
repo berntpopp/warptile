@@ -13,10 +13,10 @@ use bytes::Bytes;
 use object_store::ObjectStore;
 use tokio::task::JoinSet;
 use warptile_core::{
-    CallsetId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype,
-    SubjectStripeId, WindowId,
+    CallsetId, CoreError, GlobalSubjectId, PartitionKind, SexKaryotype, SubjectStripeId, WindowId,
 };
 
+use super::types::{BulkCallsetMeta, BulkCapsulePayload};
 use super::{
     BulkIngestReport, MAX_CONCURRENT_TILE_UPLOADS, collect_one_upload, put_create_shared_bytes,
     seal_capsules_parallel,
@@ -30,82 +30,10 @@ use crate::facts::{Fact, apply_fact_delta};
 use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::{CallsetDescriptor, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
-use crate::model::{CallsetStatus, CallsetSubmission};
-use crate::tile_codec::{EncodedStripeTile, extract_facts_from_tile_view, fresh_wtl_object_key};
-
-/// Lightweight callset registration metadata for [`WarptileEngine::begin_bulk_window_ingest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BulkCallsetMeta {
-    /// Immutable globally unique callset identifier.
-    pub callset_id: CallsetId,
-    /// Pseudonymized subject identifier.
-    pub subject: GlobalSubjectId,
-    /// Technology/assay modality slot.
-    pub modality: ModalitySlot,
-    /// Germline vs. somatic partition.
-    pub partition: PartitionKind,
-    /// Optional 32-byte SHA-256 of the deduplicated VCF header template.
-    pub header_template_sha256: Option<[u8; 32]>,
-}
-
-type MetaTuple = (
-    CallsetId,
-    GlobalSubjectId,
-    ModalitySlot,
-    PartitionKind,
-    Option<[u8; 32]>,
-);
-
-impl From<MetaTuple> for BulkCallsetMeta {
-    fn from((callset_id, subject, modality, partition, header_template_sha256): MetaTuple) -> Self {
-        Self {
-            callset_id,
-            subject,
-            modality,
-            partition,
-            header_template_sha256,
-        }
-    }
-}
-
-impl From<&CallsetSubmission> for BulkCallsetMeta {
-    fn from(s: &CallsetSubmission) -> Self {
-        Self::from((
-            s.callset_id,
-            s.subject,
-            s.modality,
-            s.partition,
-            s.header_template_sha256,
-        ))
-    }
-}
-
-/// Sealed or cleartext `.warp` capsule payload submitted to [`BulkWindowIngestSession`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BulkCapsulePayload {
-    /// Immutable callset identifier matching a registered [`BulkCallsetMeta`].
-    pub callset_id: CallsetId,
-    /// Pseudonymized subject identifier matching the registered metadata.
-    pub subject: GlobalSubjectId,
-    /// Raw or pre-encrypted `.warp` v1 capsule bytes.
-    pub capsule_bytes: Vec<u8>,
-}
-
-impl From<(CallsetId, GlobalSubjectId, Vec<u8>)> for BulkCapsulePayload {
-    fn from((callset_id, subject, capsule_bytes): (CallsetId, GlobalSubjectId, Vec<u8>)) -> Self {
-        Self {
-            callset_id,
-            subject,
-            capsule_bytes,
-        }
-    }
-}
-
-impl From<CallsetSubmission> for BulkCapsulePayload {
-    fn from(s: CallsetSubmission) -> Self {
-        Self::from((s.callset_id, s.subject, s.capsule_bytes))
-    }
-}
+use crate::model::CallsetStatus;
+use crate::tile_codec::{
+    EncodedStripeTile, TileBuildOptions, extract_facts_from_tile_view, fresh_wtl_object_key,
+};
 
 /// Stateful streaming bulk-ingest session compacting and uploading `.wtl` Super-Tiles
 /// window-chunk by window-chunk before committing one atomic MVCC CAS manifest snapshot.
@@ -157,7 +85,7 @@ pub(super) fn build_tile_state_ref(
 ) -> Result<StripeStateRef, CoreError> {
     let object_key = fresh_wtl_object_key(DATA_PREFIX, window, stripe, generation)?;
     let byte_len = len_u64(encoded.wtl_bytes.len(), ".wtl Super-Tile length")?;
-    let aux_needed_for_an = aux_needed_for_an(encoded);
+    let aux_needed_for_an = Some(aux_needed_for_an(encoded));
     let aux_column_key = if encoded.aux_col_bytes.is_some() {
         let uid = fresh_object_uid()?;
         Some(format!(
@@ -331,7 +259,9 @@ impl BulkWindowIngestSession {
                 self.report.total_added_events.saturating_add(added_ct);
             work.push((stripe, window, generation, folded_lsn, base, added));
         }
-        self.compact_and_upload_work(&engine.store, work).await
+        let skip_aux = !engine.storage_profile().has_aux_column();
+        self.compact_and_upload_work(&engine.store, work, skip_aux)
+            .await
     }
 
     /// Seals and uploads a batch of `.warp` capsules into `.blob` packs concurrently, immediately
@@ -424,12 +354,50 @@ impl BulkWindowIngestSession {
                 subject: meta.subject,
                 modality: meta.modality,
                 partition: meta.partition,
-                location,
+                location: Some(location),
                 status: CallsetStatus::Active,
                 header_template_sha256: meta.header_template_sha256,
             });
         }
         self.report.seal_and_pack_ms += t_pack.elapsed().as_secs_f64() * 1000.0;
+        self.finalize_and_commit(engine, descs).await
+    }
+
+    /// Commits MVCC vectors, `.wtl` tiles, karyotypes, and `CallsetDescriptor { location: None }`
+    /// records for a locus-only (`StorageProfile::LocusBcf` / `StorageProfile::LocusGt`) ingest
+    /// session with **zero** `.blob` pack allocation or Axis 1 I/O.
+    ///
+    /// # Errors
+    /// Propagates window compaction, upload, or MVCC CAS commit errors.
+    pub async fn finish_locus_only(
+        mut self,
+        engine: &mut WarptileEngine,
+    ) -> Result<BulkIngestReport, CoreError> {
+        if self.callsets_meta.is_empty() {
+            self.report.committed_seq = engine.committed.seq.0;
+            return Ok(self.report);
+        }
+        let descs: Vec<CallsetDescriptor> = self
+            .callsets_meta
+            .iter()
+            .map(|meta| CallsetDescriptor {
+                callset_id: meta.callset_id,
+                subject: meta.subject,
+                modality: meta.modality,
+                partition: meta.partition,
+                location: None,
+                status: CallsetStatus::Active,
+                header_template_sha256: meta.header_template_sha256,
+            })
+            .collect();
+        self.finalize_and_commit(engine, descs).await
+    }
+
+    async fn finalize_and_commit(
+        mut self,
+        engine: &mut WarptileEngine,
+        descs: Vec<CallsetDescriptor>,
+    ) -> Result<BulkIngestReport, CoreError> {
         self.compact_untouched_incremental_windows(engine).await?;
 
         let t_commit = Instant::now();
@@ -510,7 +478,10 @@ impl BulkWindowIngestSession {
                 }
             }
         }
-        let _ = self.compact_and_upload_work(&engine.store, work).await?;
+        let skip_aux = !engine.storage_profile().has_aux_column();
+        let _ = self
+            .compact_and_upload_work(&engine.store, work, skip_aux)
+            .await?;
         Ok(())
     }
 
@@ -563,17 +534,24 @@ impl BulkWindowIngestSession {
         &mut self,
         store: &Arc<dyn ObjectStore>,
         work: Vec<WindowWork>,
+        skip_aux: bool,
     ) -> Result<usize, CoreError> {
         if work.is_empty() {
             return Ok(0);
         }
         let t_compact = Instant::now();
         let vectors = &self.working_vectors;
+        let tile_opts = TileBuildOptions {
+            compute_planes: false,
+            skip_aux,
+        };
         let compact_one = |(stripe, window, generation, folded_lsn, base, added): WindowWork| {
             let vector = vectors.get(&stripe).ok_or_else(|| {
                 CoreError::Codec(format!("missing MVCC vector for stripe {}", stripe.0))
             })?;
-            let out = compact_window_direct_facts(stripe, window, generation, base, added, vector)?;
+            let out = compact_window_direct_facts(
+                stripe, window, generation, base, added, vector, tile_opts,
+            )?;
             Ok((stripe, window, generation, folded_lsn, out.encoded))
         };
         let compacted: Vec<CompactedWin> = if work.len() <= 1 {

@@ -16,8 +16,8 @@
 
 use tempfile::TempDir;
 use warptile_catalog::{
-    CallsetSubmission, CompactionOptions, EngineConfig, LocusQuery, PloidyInterval, QueryPolicy,
-    StoreUri, WarptileEngine,
+    CallsetSubmission, EngineConfig, LocusQuery, PloidyInterval, QueryPolicy, StoreUri,
+    WarptileEngine,
 };
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
@@ -120,25 +120,28 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
             min_ref_band: CallabilityBand::Band2Medium,
             min_dp: 1,
         },
+        durable_wal: false,
         ..EngineConfig::default()
     };
     let mut eng = WarptileEngine::open_local(dir.path(), cfg.clone())
         .await
         .unwrap();
 
-    // Build a realistic > 300 KiB `.wtl` tile in window 0 (positions 0..65_536):
-    // - 540 subjects so Common sites cross >= 512 carriers,
-    // - 1,400 distinct Rare sites spread across all 16 4-kb sub-blocks (many < 32 KiB rare mini-blocks),
-    // - 16 Common sites with varied carrier patterns,
+    // Build a realistic > 180 KiB compressed (`WBS3` + `FLAG_BLOCK_ZSTD` `WZB`) `.wtl` tile in
+    // window 0 (positions 0..65_536):
+    // - 1,200 subjects so Common sites cross >= 512 carriers and WBS3 callability has realistic density,
+    // - 500 distinct Rare sites spread across all 16 4-kb sub-blocks (compact ~29 KiB allele prefix),
+    // - 64 Common sites with varied carrier patterns across multiple WCMP blocks,
     // - varied per-subject callability transitions across the 16 4-kb BSI sub-blocks,
     // - spanning deletions `*`, ploidy exceptions, and a second modality (HiFiWgs).
-    let n_subjects = 540_u16;
-    let n_rare_sites = 1_400_u32;
-    let n_common_sites = 16_u32;
-    let rare_pos = |i: u32| 100 + i * 45; // 100 .. 63_055 across all 16 sub-blocks
-    let common_pos = |j: u32| 505 + j * 3_800; // 505 .. 57_505
+    let n_subjects = 1_200_u16;
+    let n_rare_sites = 500_u32;
+    let n_common_sites = 64_u32;
+    let rare_pos = |i: u32| 100 + i * 124; // 100 .. 61_976 across all 16 sub-blocks
+    let common_pos = |j: u32| 505 + j * 900; // 505 .. 57_205
 
     let mut next_cid = 1_u64;
+    let mut submissions = Vec::with_capacity(usize::from(n_subjects) + 8);
     for local in 0..n_subjects {
         let mut sub = CallsetSubmission::new(
             CallsetId(next_cid),
@@ -148,7 +151,7 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
         );
         next_cid += 1;
 
-        // Deterministic splitmix-style rare site selection: 80 rare sites/subject (~31 carriers/site)
+        // Deterministic splitmix-style rare site selection: 140 rare sites/subject (~330 carriers/site)
         // plus explicit carriers at rare_pos(450) so that site is always non-trivial.
         let mut used = std::collections::BTreeSet::new();
         if local % 19 == 0 {
@@ -156,7 +159,7 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
         }
         let mut state =
             u64::from(local).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
-        for _ in 0..80_u32 {
+        for _ in 0..140_u32 {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
@@ -174,7 +177,7 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
                 .push(snv_rec(pos, b"C", gt, !u32::from(local).is_multiple_of(11)));
         }
 
-        // Common sites: 520..540 carriers each with per-site variation so LD diff lists are realistic.
+        // Common sites: ~1,150 carriers each with per-site variation so LD diff lists are realistic.
         for j in 0..n_common_sites {
             let mix = u32::from(local)
                 .wrapping_mul(37)
@@ -230,7 +233,7 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
                 exception: PloidyException::Haploid,
             });
         }
-        eng.ingest_callset(sub).await.unwrap();
+        submissions.push(sub);
     }
 
     // Add a second higher-precedence modality (HiFiWgs) for subjects 0..8.
@@ -248,14 +251,13 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
             .push(snv_rec(rare_pos(450), b"C", gt_het(), true));
         hifi.ref_blocks
             .push(ref_block(0, 65_536, CallabilityBand::Band3HighPass));
-        eng.ingest_callset(hifi).await.unwrap();
+        submissions.push(hifi);
     }
 
-    let stripes = eng.known_stripes();
-    eng.compact_stripes_batch(&stripes, CompactionOptions { force: true })
+    let _ = eng
+        .ingest_bulk_and_compact(submissions, warptile_core::SexKaryotype::Unknown)
         .await
         .unwrap();
-    eng.flush().await.unwrap();
 
     let win = WindowId {
         contig: CHR1,
@@ -317,6 +319,14 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
         "partial fetch path must NOT download the full .wtl tile"
     );
     let (range_reqs, range_bytes) = ro_partial.range_fetch_stats();
+    println!(
+        "range_fetch_parity (WBS3+WZB): tile_bytes={}, range_reqs={}, range_bytes_fetched={} ({:.1}% of tile)",
+        sref.byte_len,
+        range_reqs,
+        range_bytes,
+        100.0 * f64::from(u32::try_from(range_bytes).unwrap())
+            / f64::from(u32::try_from(sref.byte_len).unwrap()),
+    );
     assert!(range_reqs > 0, "expected coalesced GetRange calls");
     assert!(
         range_bytes < sref.byte_len / 2,

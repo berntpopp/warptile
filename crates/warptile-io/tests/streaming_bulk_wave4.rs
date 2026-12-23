@@ -141,6 +141,7 @@ async fn verify_streaming_case(
     let scfg = StreamingBulkConfig {
         chunk_windows: 2,
         raw_sections_for_pack: raw_pack,
+        ..StreamingBulkConfig::default()
     };
     let out = stream_vcf_reader_bulk_collapsing(
         Cursor::new(vcf.as_bytes()),

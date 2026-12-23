@@ -20,11 +20,14 @@ use warptile_io::CohortVariantSite;
 use warptile_io::vcf_tags::{TAG_ORIG_REF, TAG_SYM_ALT};
 
 use crate::store_meta::SampleEntry;
+use crate::store_meta_v2::{
+    MAGIC_ALLELES_WMETA_V2, decode_alleles_wmeta_v2_payload, encode_alleles_wmeta_v2,
+};
 
-/// Magic header for binary Zstd-compressed `alleles.wmeta` sidecar files.
+/// Magic header for legacy v1 binary Zstd-compressed `alleles.wmeta` sidecar files.
 pub const MAGIC_ALLELES_WMETA_V1: [u8; 8] = *b"WMTA\x01\x00\x00\x00";
 
-const ALLELES_WMETA_ZSTD_LEVEL: i32 = 3;
+pub(crate) const ALLELES_WMETA_ZSTD_LEVEL: i32 = 3;
 const MAX_WMETA_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 const HAS_RECORD_ID_FLAG: u8 = 0x80;
 const VARIANT_CLASS_MASK: u8 = 0x0f;
@@ -43,12 +46,25 @@ pub fn sort_and_dedup_sites(sites: &mut Vec<CohortVariantSite>) {
 }
 
 /// Encodes `sorted_sites` (which MUST already be sorted by `(contig, pos_0based, allele_uid)`)
-/// into a CRC32-verified, Zstd-compressed `alleles.wmeta` binary payload.
+/// into a compact v2 CRC32-verified, Zstd-compressed `alleles.wmeta` binary payload.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if `sorted_sites` is not monotonically sorted or Zstd compression
 /// fails, or [`CoreError::IntegerOverflow`] if lengths exceed `u32::MAX`.
 pub fn encode_alleles_wmeta(sorted_sites: &[CohortVariantSite]) -> Result<Vec<u8>, CoreError> {
+    encode_alleles_wmeta_v2(sorted_sites)
+}
+
+/// Encodes `sorted_sites` into the legacy v1 `alleles.wmeta` binary format (retained for
+/// backward-compatibility round-trip verification).
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if `sorted_sites` is not monotonically sorted or Zstd compression
+/// fails, or [`CoreError::IntegerOverflow`] if lengths exceed `u32::MAX`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn encode_alleles_wmeta_v1(
+    sorted_sites: &[CohortVariantSite],
+) -> Result<Vec<u8>, CoreError> {
     let entry_count =
         u32::try_from(sorted_sites.len()).map_err(|_| CoreError::IntegerOverflow {
             context: "alleles.wmeta entry_count (u32)",
@@ -113,7 +129,7 @@ pub fn encode_alleles_wmeta(sorted_sites: &[CohortVariantSite]) -> Result<Vec<u8
     Ok(out.into_bytes())
 }
 
-/// Decodes a CRC32-verified, Zstd-compressed `alleles.wmeta` binary payload into a
+/// Decodes a CRC32-verified, Zstd-compressed `alleles.wmeta` binary payload (v1 or v2) into a
 /// `(contig, pos_0based, allele_uid)`-sorted `Vec<CohortVariantSite>`.
 ///
 /// # Errors
@@ -121,7 +137,17 @@ pub fn encode_alleles_wmeta(sorted_sites: &[CohortVariantSite]) -> Result<Vec<u8
 /// [`CoreError::IntegerOverflow`], or [`CoreError::Codec`] on malformed input.
 pub fn decode_alleles_wmeta(bytes: &[u8]) -> Result<Vec<CohortVariantSite>, CoreError> {
     let mut cur = WireCursor::new(bytes);
-    cur.expect_magic(MAGIC_ALLELES_WMETA_V1)?;
+    let magic = cur.read_array::<8>()?;
+    let is_v2 = if magic == MAGIC_ALLELES_WMETA_V2 {
+        true
+    } else if magic == MAGIC_ALLELES_WMETA_V1 {
+        false
+    } else {
+        return Err(CoreError::InvalidMagic {
+            expected: MAGIC_ALLELES_WMETA_V2,
+            actual: magic,
+        });
+    };
     let entry_count = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
         context: "alleles.wmeta entry_count (usize)",
     })?;
@@ -166,7 +192,11 @@ pub fn decode_alleles_wmeta(bytes: &[u8]) -> Result<Vec<CohortVariantSite>, Core
         decoded
     };
     verify_crc32(&plain, expected_crc)?;
-    decode_alleles_payload(&plain, entry_count)
+    if is_v2 {
+        decode_alleles_wmeta_v2_payload(&plain, entry_count)
+    } else {
+        decode_alleles_payload(&plain, entry_count)
+    }
 }
 
 fn decode_alleles_payload(
@@ -240,7 +270,7 @@ fn decode_alleles_payload(
     Ok(sites)
 }
 
-fn write_varint_bytes(writer: &mut WireWriter, bytes: &[u8]) -> Result<(), CoreError> {
+pub(crate) fn write_varint_bytes(writer: &mut WireWriter, bytes: &[u8]) -> Result<(), CoreError> {
     let len = u64::try_from(bytes.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "alleles.wmeta byte slice length (u64)",
     })?;
@@ -249,7 +279,7 @@ fn write_varint_bytes(writer: &mut WireWriter, bytes: &[u8]) -> Result<(), CoreE
     Ok(())
 }
 
-fn read_varint_bytes<'a>(cursor: &mut WireCursor<'a>) -> Result<&'a [u8], CoreError> {
+pub(crate) fn read_varint_bytes<'a>(cursor: &mut WireCursor<'a>) -> Result<&'a [u8], CoreError> {
     let len_u64 = cursor.read_varint_u64()?;
     let len = usize::try_from(len_u64).map_err(|_| CoreError::IntegerOverflow {
         context: "alleles.wmeta byte slice length (usize)",
@@ -257,7 +287,7 @@ fn read_varint_bytes<'a>(cursor: &mut WireCursor<'a>) -> Result<&'a [u8], CoreEr
     cursor.read_slice(len)
 }
 
-const fn variant_class_to_u8(class: VariantClass) -> u8 {
+pub(crate) const fn variant_class_to_u8(class: VariantClass) -> u8 {
     match class {
         VariantClass::Snv => 0,
         VariantClass::SmallIndel => 1,
@@ -268,7 +298,7 @@ const fn variant_class_to_u8(class: VariantClass) -> u8 {
     }
 }
 
-fn variant_class_from_u8(tag: u8) -> Result<VariantClass, CoreError> {
+pub(crate) fn variant_class_from_u8(tag: u8) -> Result<VariantClass, CoreError> {
     match tag {
         0 => Ok(VariantClass::Snv),
         1 => Ok(VariantClass::SmallIndel),
@@ -483,9 +513,13 @@ mod tests {
         let encoded = encode_alleles_wmeta(&[]).ok();
         assert!(encoded.is_some());
         let bytes = encoded.unwrap_or_default();
-        assert!(bytes.starts_with(&MAGIC_ALLELES_WMETA_V1));
+        assert!(bytes.starts_with(&MAGIC_ALLELES_WMETA_V2));
         let decoded = decode_alleles_wmeta(&bytes).ok();
         assert_eq!(decoded, Some(Vec::new()));
+
+        let v1 = encode_alleles_wmeta_v1(&[]).ok().unwrap_or_default();
+        assert!(v1.starts_with(&MAGIC_ALLELES_WMETA_V1));
+        assert_eq!(decode_alleles_wmeta(&v1).ok(), Some(Vec::new()));
     }
 
     #[test]
@@ -515,9 +549,12 @@ mod tests {
         sort_and_dedup_sites(&mut sites);
 
         let bytes = encode_alleles_wmeta(&sites).ok().unwrap_or_default();
-        assert!(bytes.starts_with(&MAGIC_ALLELES_WMETA_V1));
-        let decoded = decode_alleles_wmeta(&bytes).ok();
-        assert_eq!(decoded, Some(sites));
+        assert!(bytes.starts_with(&MAGIC_ALLELES_WMETA_V2));
+        assert_eq!(decode_alleles_wmeta(&bytes).ok(), Some(sites.clone()));
+
+        let v1_bytes = encode_alleles_wmeta_v1(&sites).ok().unwrap_or_default();
+        assert!(v1_bytes.starts_with(&MAGIC_ALLELES_WMETA_V1));
+        assert_eq!(decode_alleles_wmeta(&v1_bytes).ok(), Some(sites));
     }
 
     #[test]
@@ -577,27 +614,16 @@ mod tests {
         }
         sort_and_dedup_sites(&mut sites);
 
-        let t_enc = std::time::Instant::now();
         let wmeta = encode_alleles_wmeta(&sites).ok().unwrap_or_default();
-        let enc_ms = t_enc.elapsed().as_secs_f64() * 1_000.0;
-
-        let t_dec = std::time::Instant::now();
         let decoded = decode_alleles_wmeta(&wmeta).ok().unwrap_or_default();
-        let dec_ms = t_dec.elapsed().as_secs_f64() * 1_000.0;
-
         assert_eq!(decoded.len(), sites.len());
         assert_eq!(decoded.first(), sites.first());
         assert_eq!(decoded.last(), sites.last());
-        // 45,493 sites should compress well under 2.5 MiB (vs ~12 MiB legacy alleles.json).
+        // v2 should compress 45,493 SNVs well under 700 KiB (vs ~2.2 MiB v1 / ~12 MiB legacy JSON).
         assert!(
-            wmeta.len() < 2_500_000,
-            "alleles.wmeta unexpectedly large: {} bytes (enc {enc_ms:.1}ms, dec {dec_ms:.1}ms)",
+            wmeta.len() < 700_000,
+            "alleles.wmeta v2 unexpectedly large: {} bytes",
             wmeta.len()
-        );
-        eprintln!(
-            "alleles.wmeta 45,493 sites: {} bytes ({:.2} MiB), encode={enc_ms:.1} ms, decode={dec_ms:.1} ms",
-            wmeta.len(),
-            f64::from(u32::try_from(wmeta.len()).unwrap_or(0)) / (1024.0 * 1024.0)
         );
     }
 }

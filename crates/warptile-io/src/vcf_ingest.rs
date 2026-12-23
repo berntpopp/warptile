@@ -5,7 +5,9 @@ mod bulk;
 mod bulk_chunks;
 mod bulk_fast_alt;
 mod bulk_parse;
+mod bulk_runs;
 mod bulk_stream;
+mod bulk_stream_types;
 mod io_helpers;
 mod record;
 mod site;
@@ -29,7 +31,7 @@ use warptile_catalog::{CallsetSubmission, IngestReceipt, WarptileEngine};
 use warptile_core::{
     CallabilityBand, CallsetId, CapsuleDeltaEvent, CatalogEpochId, CoordSystemDigest, CoreError,
     EnvelopeCryptor, GlobalSubjectId, LocusAnchor, ModalitySlot, PartitionKind,
-    ReferenceBlockInterval,
+    ReferenceBlockInterval, StorageProfile,
 };
 
 use self::bulk::ingest_vcf_lines_bulk;
@@ -71,6 +73,9 @@ pub struct VcfIngestOptions {
     /// cohort ingestion (preventing `N`-way duplication of cohort-wide `INFO` annotations across
     /// per-human `.warp` capsules while retaining all structural fields).
     pub strip_cohort_info: bool,
+    /// Storage fidelity and axis-retention profile (`ClinicalDual`, `BiobankDual`, `LocusBcf`,
+    /// or `LocusGt`).
+    pub storage_profile: StorageProfile,
 }
 
 impl Default for VcfIngestOptions {
@@ -86,6 +91,7 @@ impl Default for VcfIngestOptions {
             partition: PartitionKind::GermlineDiploid,
             min_dp: 1,
             strip_cohort_info: false,
+            storage_profile: StorageProfile::ClinicalDual,
         }
     }
 }

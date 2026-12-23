@@ -7,8 +7,8 @@
 //! 1. the tile prefix (`TilePrefixIndex`: 64-byte header, `WTOC`, `SoA` allele directory, and
 //!    section directory),
 //! 2. per-section `WSEC` Sub-TOC (`32 B`) + coalesced `(header_prefix, sites_dir, tail)` ranges,
-//! 3. a single coalesced `get_ranges` call for ONLY the `4 kb` `WBS2` callability sub-block and
-//!    the `< 32 KiB` rare mini-block (or common block) covering the queried locus.
+//! 3. a single coalesced `get_ranges` call for ONLY the `4 kb` `WBS2`/`WBS3` callability sub-block
+//!    and the `< 32 KiB` rare mini-block (or common block) covering the queried locus.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -19,18 +19,21 @@ use warptile_stripe::{
     CascadeConfig, CascadeCounts, CascadeResult, LocusQuery as StripeLocusQuery,
     PrefixParseOutcome, SECTION_SUBTOC_LEN_U32, SectionDirEntry, SectionLeafBytes, SectionSubToc,
     SiteBlockKind, TilePrefixIndex, eval_locus_counts_from_leaf_bytes, eval_locus_from_leaf_bytes,
-    parse_tile_prefix, plan_locus_leaf_ranges, plan_section_dir_ranges, wstp_dir_required_range,
+    parse_tile_prefix, plan_locus_leaf_ranges, plan_rare_site_block_range, plan_section_dir_ranges,
+    wstp_dir_required_range,
 };
 
 use crate::manifest::StripeStateRef;
 use crate::tile_cache::LruSuperTileCache;
 
-/// Initial prefix prefetch size (`64 KiB`) for `parse_tile_prefix`.
-const INITIAL_PREFIX_FETCH_BYTES: u64 = 64 * 1024;
+/// Initial prefix prefetch size (`16 KiB`) for `parse_tile_prefix` (avoids over-fetching
+/// unqueried `WBS3` sub-blocks while still resolving `< 300`-allele tiles in a single round-trip
+/// and larger tiles in exactly one exact `16 KiB..required_len` extension with zero wasted bytes).
+const INITIAL_PREFIX_FETCH_BYTES: u64 = 16 * 1024;
 /// Minimum `.wtl` object size (`96 KiB`) below which a single full `GET` is cheaper than ranges.
 pub(crate) const PARTIAL_FETCH_MIN_TILE_BYTES: u64 = 96 * 1024;
 
-/// Cached parsed [`TilePrefixIndex`] plus the initial `0..min(64 KiB, byte_len)` prefetch buffer
+/// Cached parsed [`TilePrefixIndex`] plus the initial `0..min(16 KiB, byte_len)` prefetch buffer
 /// so subsequent sub-TOC / directory / leaf ranges falling inside the initial prefetch are served
 /// zero-copy without issuing duplicate remote `GetRange` calls.
 #[derive(Debug, Clone)]
@@ -67,14 +70,15 @@ struct PartialLeafFetch {
 }
 
 impl LruSuperTileCache {
-    /// Fetches `ranges`, reusing any prefix bytes already present in `prefetch` (`0..prefetch.len()`)
-    /// zero-copy (including ranges that straddle the prefetch boundary) and issuing a single
-    /// coalesced `GetRange` / `GetRanges` call only for the uncached suffix bytes.
-    pub(crate) fn fetch_ranges_with_prefetch(
+    /// Fetches `ranges`, reusing any bytes already present in `prefetch` (`0..prefetch.len()`)
+    /// or `extra_slices` `(file_offset, &Bytes)` (e.g., cached `meta.wstp_dir` buffers) zero-copy,
+    /// and issuing a single coalesced `GetRange` / `GetRanges` call only for uncached byte ranges.
+    pub(crate) fn fetch_ranges_with_cached_slices(
         &self,
         object_key: &str,
         ranges: Vec<Range<u64>>,
         prefetch: &Bytes,
+        extra_slices: &[(u64, &Bytes)],
     ) -> Result<Vec<Bytes>, CoreError> {
         let prefetch_len = u64::try_from(prefetch.len()).unwrap_or(0);
         let mut results: Vec<Option<Bytes>> = vec![None; ranges.len()];
@@ -82,13 +86,9 @@ impl LruSuperTileCache {
         let mut remote_slots: Vec<(usize, Option<Bytes>)> = Vec::new();
 
         for (i, range) in ranges.into_iter().enumerate() {
-            if range.end <= prefetch_len
-                && let (Ok(s), Ok(e)) = (usize::try_from(range.start), usize::try_from(range.end))
-                && s <= e
-                && e <= prefetch.len()
-            {
+            if let Some(hit) = slice_from_cached(&range, prefetch, extra_slices) {
                 if let Some(slot) = results.get_mut(i) {
-                    *slot = Some(prefetch.slice(s..e));
+                    *slot = Some(hit);
                 }
             } else if range.start < prefetch_len
                 && range.end > prefetch_len
@@ -122,6 +122,16 @@ impl LruSuperTileCache {
             }
         }
         Ok(results.into_iter().map(Option::unwrap_or_default).collect())
+    }
+
+    /// Fetches `ranges`, reusing any prefix bytes already present in `prefetch` (`0..prefetch.len()`).
+    pub(crate) fn fetch_ranges_with_prefetch(
+        &self,
+        object_key: &str,
+        ranges: Vec<Range<u64>>,
+        prefetch: &Bytes,
+    ) -> Result<Vec<Bytes>, CoreError> {
+        self.fetch_ranges_with_cached_slices(object_key, ranges, prefetch, &[])
     }
 
     /// Returns the cached [`CachedTilePrefix`] for `state_ref`, or fetches the tile prefix via
@@ -335,8 +345,13 @@ impl LruSuperTileCache {
             });
         }
 
-        let fetched =
-            self.fetch_ranges_with_prefetch(&state_ref.object_key, leaf_ranges, prefetch)?;
+        let extra_slices = collect_wstp_dir_slices(&entries, &metas);
+        let fetched = self.fetch_ranges_with_cached_slices(
+            &state_ref.object_key,
+            leaf_ranges,
+            prefetch,
+            &extra_slices,
+        )?;
         let mut wbsi_bytes = Vec::with_capacity(metas.len());
         let mut site_blocks: Vec<Option<(SiteBlockKind, Bytes)>> = Vec::with_capacity(metas.len());
         let mut rare_fallback_ranges: Vec<Range<u64>> = Vec::new();
@@ -355,14 +370,14 @@ impl LruSuperTileCache {
             let needs_rare_fallback = matches!(sb, Some((SiteBlockKind::Common, ref bytes)) if !common_block_contains_allele(bytes, allele_idx)?);
             if needs_rare_fallback
                 && let (Some(entry), Some(meta)) = (entries.get(sec_idx), metas.get(sec_idx))
-                && let Some(rare_range) = plan_rare_block_range_from_wstp_dir(
+                && let Some(rare_block) = plan_rare_site_block_range(
                     u64::from(entry.file_offset),
                     &meta.subtoc,
                     &meta.wstp_dir,
                     allele_idx,
                 )?
             {
-                rare_fallback_ranges.push(rare_range);
+                rare_fallback_ranges.push(rare_block.range);
                 rare_fallback_targets.push(sec_idx);
             }
             wbsi_bytes.push(wb);
@@ -370,10 +385,11 @@ impl LruSuperTileCache {
         }
 
         if !rare_fallback_ranges.is_empty() {
-            let rare_chunks = self.fetch_ranges_with_prefetch(
+            let rare_chunks = self.fetch_ranges_with_cached_slices(
                 &state_ref.object_key,
                 rare_fallback_ranges,
                 prefetch,
+                &extra_slices,
             )?;
             for (sec_idx, chunk) in rare_fallback_targets.into_iter().zip(rare_chunks) {
                 if let Some(slot) = site_blocks.get_mut(sec_idx) {
@@ -499,6 +515,53 @@ fn build_leaf_slices(leaf: &PartialLeafFetch) -> Vec<SectionLeafBytes<'_>> {
         .collect()
 }
 
+pub(crate) fn collect_wstp_dir_slices<'a>(
+    entries: &[SectionDirEntry],
+    metas: &'a [Arc<CachedSectionMeta>],
+) -> Vec<(u64, &'a Bytes)> {
+    entries
+        .iter()
+        .zip(metas.iter())
+        .filter(|(_, m)| !m.wstp_dir.is_empty())
+        .map(|(e, m)| {
+            (
+                u64::from(e.file_offset).saturating_add(u64::from(m.subtoc.sites_off)),
+                &m.wstp_dir,
+            )
+        })
+        .collect()
+}
+
+fn slice_from_cached(
+    range: &Range<u64>,
+    prefetch: &Bytes,
+    extra_slices: &[(u64, &Bytes)],
+) -> Option<Bytes> {
+    let prefetch_len = u64::try_from(prefetch.len()).unwrap_or(0);
+    if range.end <= prefetch_len
+        && let (Ok(s), Ok(e)) = (usize::try_from(range.start), usize::try_from(range.end))
+        && s <= e
+        && e <= prefetch.len()
+    {
+        return Some(prefetch.slice(s..e));
+    }
+    for &(base, buf) in extra_slices {
+        let end = base.saturating_add(u64::try_from(buf.len()).unwrap_or(0));
+        if range.start >= base
+            && range.end <= end
+            && let (Ok(s), Ok(e)) = (
+                usize::try_from(range.start.saturating_sub(base)),
+                usize::try_from(range.end.saturating_sub(base)),
+            )
+            && s <= e
+            && e <= buf.len()
+        {
+            return Some(buf.slice(s..e));
+        }
+    }
+    None
+}
+
 /// Returns `true` if a decoded `WCMP` Common block contains `allele_idx`.
 pub(crate) fn common_block_contains_allele(
     block_bytes: &[u8],
@@ -506,87 +569,4 @@ pub(crate) fn common_block_contains_allele(
 ) -> Result<bool, CoreError> {
     let block = warptile_codec::CommonPlaneBlock::decode_wire(block_bytes)?;
     Ok(block.site(allele_idx).is_some())
-}
-
-/// Locates the exact file byte range of the Rare mini-block covering `allele_idx` from a cached
-/// `WSTP` `FLAG_SPLIT_DIR` directory prefix (used when a Common block's `[first, last]` span
-/// overlaps an interleaved Rare `allele_idx`).
-pub(crate) fn plan_rare_block_range_from_wstp_dir(
-    section_file_offset: u64,
-    subtoc: &SectionSubToc,
-    wstp_dir_bytes: &[u8],
-    allele_idx: u32,
-) -> Result<Option<Range<u64>>, CoreError> {
-    use warptile_core::wire::WireCursor;
-
-    let Some(wstp_prefix) = wstp_dir_bytes.get(4..) else {
-        return Ok(None);
-    };
-    let mut cur = WireCursor::new(wstp_prefix);
-    if cur.read_array::<4>()? != *b"WSTP" {
-        return Ok(None);
-    }
-    let flags = cur.read_u8()?;
-    if flags & 0x02 == 0 {
-        return Ok(None);
-    }
-    let dir_len = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
-        context: "WSTP split dir length",
-    })?;
-    let dir_bytes = cur.read_slice(dir_len)?;
-    let payload_base = 9_u64.saturating_add(u64::try_from(dir_len).unwrap_or(0));
-
-    let mut dcur = WireCursor::new(dir_bytes);
-    if flags & 0x01 == 0 {
-        let ord_count =
-            usize::try_from(dcur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
-                context: "WSTP site order count",
-            })?;
-        let _ = dcur.read_slice(ord_count.saturating_mul(4))?;
-    }
-    let empty_count =
-        usize::try_from(dcur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
-            context: "WSTP empty site count",
-        })?;
-    let _ = dcur.read_slice(empty_count.saturating_mul(4))?;
-    let common_blocks =
-        usize::try_from(dcur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
-            context: "WSTP common block count",
-        })?;
-    let _ = dcur.read_slice(common_blocks.saturating_mul(16))?;
-    let common_payload_len = u64::from(dcur.read_u32()?);
-
-    let rare_count = usize::try_from(dcur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
-        context: "WSTP rare site count",
-    })?;
-    if rare_count == 0 {
-        return Ok(None);
-    }
-    let _ = dcur.read_slice(rare_count.div_ceil(8))?;
-    let rb_count = usize::try_from(dcur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
-        context: "WSTP rare mini-block count",
-    })?;
-    let mut rare_dir = Vec::with_capacity(rb_count);
-    for _ in 0..rb_count {
-        rare_dir.push((
-            dcur.read_u32()?,
-            dcur.read_u32()?,
-            dcur.read_u32()?,
-            dcur.read_u32()?,
-        ));
-    }
-    let r_idx = rare_dir.partition_point(|&(_, last, _, _)| last < allele_idx);
-    if let Some(&(first, _, off, len)) = rare_dir.get(r_idx)
-        && first <= allele_idx
-    {
-        let wstp_base = section_file_offset
-            .saturating_add(u64::from(subtoc.sites_off))
-            .saturating_add(4);
-        let start = wstp_base
-            .saturating_add(payload_base)
-            .saturating_add(common_payload_len)
-            .saturating_add(u64::from(off));
-        return Ok(Some(start..start.saturating_add(u64::from(len))));
-    }
-    Ok(None)
 }

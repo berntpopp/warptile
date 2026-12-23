@@ -234,15 +234,29 @@ fn random_entry(rng: &mut Lcg, key: u32, max_k: u64) -> RareSiteEntry {
 #[test]
 fn gq_nibble_quantization_preserves_band_thresholds() {
     assert_eq!(quantize_gq(0), 0);
-    assert_eq!(quantize_gq(19), 3);
-    assert_eq!(quantize_gq(20), 4);
+    assert_eq!(dequantize_gq(quantize_gq(0)), 0);
+    assert_eq!(quantize_gq(19), 7);
+    assert_eq!(quantize_gq(20), 8);
+    assert_eq!(dequantize_gq(quantize_gq(20)), 20);
+    assert_eq!(quantize_gq(30), 10);
+    assert_eq!(dequantize_gq(quantize_gq(30)), 30);
     assert_eq!(quantize_gq(99), 15);
+    assert_eq!(dequantize_gq(quantize_gq(99)), 99);
     assert_eq!(quantize_gq(255), 15);
+    assert_eq!(dequantize_gq(quantize_gq(255)), 99);
+    let mut prev = 0_u8;
     for gq in 0..=u8::MAX {
-        let back = dequantize_gq(quantize_gq(gq));
+        let bin = quantize_gq(gq);
+        assert!(bin >= prev, "quantize_gq must be monotonic at {gq}");
+        prev = bin;
+        let back = dequantize_gq(bin);
         assert!(back <= gq);
         assert_eq!(back >= 20, gq >= 20);
         assert_eq!(back >= 30, gq >= 30);
+    }
+    for (i, &floor) in warptile_codec::GQ_BIN_FLOORS.iter().enumerate() {
+        assert_eq!(quantize_gq(floor), i as u8);
+        assert_eq!(dequantize_gq(i as u8), floor);
     }
 }
 
@@ -260,8 +274,11 @@ fn rare_site_entry_sorts_and_exposes_rank_aligned_planes() {
     assert_eq!(entry.call_for(LocalSubjectId(4)), None);
     let c = entry.call_for(LocalSubjectId(900)).unwrap();
     assert!(c.hom_alt && !c.phased && c.pass);
-    assert_eq!(c.gq, 45);
-    assert_eq!(entry.gq_nibble(0), Some(2));
+    assert_eq!(c.gq, 40);
+    let c_hi = entry.call_for(LocalSubjectId(65_535)).unwrap();
+    assert_eq!(c_hi.gq, 99);
+    assert_eq!(entry.gq_nibble(0), Some(5));
+    assert_eq!(entry.gq_nibble(2), Some(15));
     assert_eq!(entry.gq_nibble(3), None);
     assert_eq!(entry.calls().len(), 3);
     assert_eq!(entry.carrier_bitmap().to_vec(), vec![3, 900, 65_535]);

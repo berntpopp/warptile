@@ -17,12 +17,17 @@ pub mod crypto;
 pub mod differ;
 pub mod format;
 mod group;
+mod group_v2;
+mod group_v2_lossless;
+mod group_v2_quant;
 pub mod header_store;
 mod keyring_file;
+mod keyring_mem;
 pub mod quantize;
 pub mod reader;
 pub mod record_codec;
 mod section;
+mod uid_cache;
 mod wire_ext;
 pub mod writer;
 
@@ -51,4 +56,5 @@ pub use header_store::{
 };
 pub use quantize::{GT_FLAG_OTHER_ALT, PackedQuality, QuantizedCall};
 pub use reader::WarpCapsuleReader;
+pub use uid_cache::{UidCacheStats, reset_thread_uid_cache_stats, thread_uid_cache_stats};
 pub use writer::WarpCapsuleWriter;

@@ -31,7 +31,9 @@ pub(super) struct FormatLayout {
     pub(super) extra: Vec<(usize, String)>,
     pub(super) has_special_flags: bool,
     pub(super) has_no_extra_tags: bool,
+    pub(super) has_no_phase_tags: bool,
     pub(super) max_fast_idx: usize,
+    pub(super) max_fast_gt_only_idx: usize,
     pub(super) max_fast_alt_idx: usize,
 }
 
@@ -86,15 +88,20 @@ impl FormatLayout {
                 _ => {}
             }
         }
+        out.has_no_phase_tags = out.ps.is_none() && out.psl.is_none() && out.pso.is_none();
         out.has_no_extra_tags = out.extra.is_empty()
-            && out.ps.is_none()
-            && out.psl.is_none()
-            && out.pso.is_none()
+            && out.has_no_phase_tags
             && out.laa.is_none()
             && out.lad.is_none()
             && out.lpl.is_none();
         let fast_indices = [out.gt, out.gq, out.dp, out.min_dp, out.ad, out.laa, out.lad];
         out.max_fast_idx = fast_indices.into_iter().flatten().max().unwrap_or(0);
+        let fast_gt_only_indices = [out.gt, out.gq, out.dp, out.min_dp];
+        out.max_fast_gt_only_idx = fast_gt_only_indices
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0);
         let fast_alt_indices = [out.gt, out.gq, out.dp, out.min_dp, out.ad, out.pl];
         out.max_fast_alt_idx = fast_alt_indices.into_iter().flatten().max().unwrap_or(0);
         out

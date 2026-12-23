@@ -9,6 +9,7 @@ use warptile_core::{
 };
 
 use super::VcfIngestOptions;
+use super::bulk::normalize_band_for_profile;
 use super::site::{IngestStreamState, PrecomputedAlt, SiteContext, extract_site_context};
 use super::sv::{
     build_witness, compute_spanning_deletion, compute_vaf_bps, is_gvcf_symbolic_alt,
@@ -88,7 +89,8 @@ pub(super) fn apply_site_to_sample(
     if collapse_hom_ref && can_skip_missing_germline(site, fields, partition) {
         return Ok(());
     }
-    if collapse_hom_ref && can_collapse_pure_hom_ref(site, fields, effective_dp, partition) {
+    if collapse_hom_ref && can_collapse_pure_hom_ref(site, fields, options, effective_dp, partition)
+    {
         emit_collapsed_hom_ref(site, fields, options, effective_dp, capsule);
         return Ok(());
     }
@@ -124,11 +126,12 @@ fn emit_pure_ref_block(
         .unwrap_or_else(|| site.pos_0based.saturating_add(ref_len));
     let min_dp = fields.min_dp.unwrap_or(effective_dp);
     let min_gq = fields.gq;
-    let band = if fields.gt.is_hom_ref() {
+    let raw_band = if fields.gt.is_hom_ref() {
         CallabilityBand::from_gq_dp(min_gq, min_dp, options.min_dp)
     } else {
         CallabilityBand::Band0Uncallable
     };
+    let band = normalize_band_for_profile(raw_band, options.storage_profile);
     push_or_coalesce_ref_block(
         &mut capsule.ref_blocks,
         ReferenceBlockInterval {
@@ -156,7 +159,10 @@ fn emit_collapsed_hom_ref(
         .filter(|&end| end > site.pos_0based)
         .unwrap_or_else(|| site.pos_0based.saturating_add(ref_len));
     let min_dp = fields.min_dp.unwrap_or(effective_dp);
-    let band = CallabilityBand::from_gq_dp(fields.gq, min_dp, options.min_dp);
+    let band = normalize_band_for_profile(
+        CallabilityBand::from_gq_dp(fields.gq, min_dp, options.min_dp),
+        options.storage_profile,
+    );
     if band != CallabilityBand::Band0Uncallable {
         push_or_coalesce_ref_block(
             &mut capsule.ref_blocks,
@@ -190,6 +196,7 @@ fn can_skip_missing_germline(
 fn can_collapse_pure_hom_ref(
     site: &SiteContext,
     fields: &ParsedSampleFields,
+    options: &VcfIngestOptions,
     effective_dp: u32,
     partition: PartitionKind,
 ) -> bool {
@@ -205,6 +212,9 @@ fn can_collapse_pure_hom_ref(
     }
     if site.is_mito && (fields.heteroplasmy.is_some() || fields.vaf.is_some()) {
         return false;
+    }
+    if options.storage_profile.is_gt_only() {
+        return true;
     }
     for idx_0 in 0..site.real_alts.len() {
         let Ok(alt_1based) = u16::try_from(idx_0.saturating_add(1)) else {
@@ -313,7 +323,10 @@ fn emit_alt_record(
         || site.info_m5hmc.is_some();
     if !should_emit {
         if fields.gt.is_hom_ref() && alt_idx_1based == 1 {
-            let band = CallabilityBand::from_gq_dp(fields.gq, effective_dp, options.min_dp);
+            let band = normalize_band_for_profile(
+                CallabilityBand::from_gq_dp(fields.gq, effective_dp, options.min_dp),
+                options.storage_profile,
+            );
             if !collapse_hom_ref || band != CallabilityBand::Band0Uncallable {
                 push_or_coalesce_ref_block(
                     &mut capsule.ref_blocks,

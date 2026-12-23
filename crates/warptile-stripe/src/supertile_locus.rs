@@ -6,7 +6,7 @@
 //! sites in the `64 kb` window.
 
 use croaring::{Bitmap, Portable};
-use warptile_codec::{CommonPlaneBlock, RareMiniBlock, RareSiteEntry, SpanningDeletionPlane};
+use warptile_codec::{RareSiteEntry, SpanningDeletionPlane};
 use warptile_core::wire::WireCursor;
 use warptile_core::{
     CallabilityBand, CoreError, LocalSubjectId, ModalitySlot, PloidyException, SubjectStripeId,
@@ -15,7 +15,7 @@ use warptile_core::{
 
 use crate::bitset::StripeBitset;
 use crate::callability::decode_lazy_callability_at;
-use crate::planes_wire::{parse_wstp_full, slice_block};
+use crate::planes_wire::{decode_common_block, lookup_rare_block, parse_wstp_full, slice_block};
 use crate::range_read::strip_section_subtoc;
 use crate::supertile::FLAG_SECTION_SUBTOC;
 use crate::supertile_view::SuperTileView;
@@ -143,8 +143,8 @@ fn decode_target_sites(
         if !wanted.iter().any(|&idx| first <= idx && idx <= last) {
             continue;
         }
-        let block =
-            CommonPlaneBlock::decode_wire(slice_block(common_payload, off, len, "common block")?)?;
+        let block_slice = slice_block(common_payload, off, len, "common block")?;
+        let block = decode_common_block(block_slice, parsed.block_zstd)?;
         for &idx in wanted {
             if let Some(site) = block.site(idx) {
                 out.push((
@@ -176,7 +176,7 @@ fn decode_target_sites(
                 && first <= idx
             {
                 let mb = slice_block(rare_payload, off, len, "rare mini-block")?;
-                if let Some(entry) = RareMiniBlock::lookup_in_wire(mb, idx)? {
+                if let Some(entry) = lookup_rare_block(mb, idx, parsed.block_zstd)? {
                     out.push((idx, SitePosting::from_rare_entry(&entry)));
                 }
             }

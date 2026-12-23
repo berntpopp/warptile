@@ -125,8 +125,8 @@ impl CallsetSubmission {
 pub struct IngestReceipt {
     /// Ingested callset.
     pub callset_id: CallsetId,
-    /// Capsule location in the `.blob` tier.
-    pub location: CapsuleLocation,
+    /// Capsule location in the `.blob` tier (`None` for locus-only ingests).
+    pub location: Option<CapsuleLocation>,
     /// Pack sealed by this ingestion, if any.
     pub sealed_pack: Option<BlobPackId>,
     /// Number of `+` delta events appended to the `MemWAL`.

@@ -19,18 +19,20 @@ use warptile_core::{
 };
 
 use crate::format::CapsuleMode;
+use crate::group_v2::{GROUP_VERSION_V2, decode_group_v2, encode_group_v2};
 use crate::quantize::{PACKED_QUALITY_BYTES, PackedQuality, QuantizedCall};
 use crate::record_codec::{
     SNV_OFFSET_BITS, TAG_GRAPH_SNARL, TAG_LINEAR_INDEL, TAG_LINEAR_OTHER, TAG_REGION_REPEAT,
     decode_lossless_fields, decode_payload, encode_lossless_fields, encode_payload, pack_tag,
     payload_snv_code, snv_bases, unpack_tag,
 };
+use crate::uid_cache::{compute_allele_uid_cached, is_canonical_uid_cached};
 use crate::wire_ext::{
     get_bool, get_bytes, get_delta, get_len, get_uid, get_varint_u16, get_varint_u32, put_bytes,
     put_delta, put_len, put_uid,
 };
 
-const GROUP_VERSION: u8 = 1;
+const GROUP_VERSION_V1: u8 = 1;
 const OFFSET_MASK: u32 = (1 << SNV_OFFSET_BITS) - 1;
 
 /// Borrowed view of everything stored in one contig group.
@@ -162,8 +164,7 @@ fn encode_record<'a>(
     if code >= TAG_LINEAR_INDEL {
         b.write_varint_u64(tables.payload(&rec.payload)?);
     }
-    let computed = AlleleUid::compute(rec.allele_uid.coord_system, &rec.anchor, &rec.payload);
-    if computed == rec.allele_uid {
+    if is_canonical_uid_cached(rec.allele_uid, &rec.anchor, &rec.payload) {
         b.write_u8(0);
     } else {
         b.write_u8(1);
@@ -179,8 +180,16 @@ fn encode_record<'a>(
     }
 }
 
-/// Encodes one contig group's plaintext payload.
+/// Encodes one contig group's plaintext payload using columnar `SoA` `group v2`.
 pub(crate) fn encode_group(
+    input: &GroupInput<'_>,
+    mode: CapsuleMode,
+) -> Result<Vec<u8>, CoreError> {
+    encode_group_v2(input, mode)
+}
+
+/// Encodes one contig group's plaintext payload using legacy `group v1`.
+pub(crate) fn encode_group_v1(
     input: &GroupInput<'_>,
     mode: CapsuleMode,
 ) -> Result<Vec<u8>, CoreError> {
@@ -190,7 +199,7 @@ pub(crate) fn encode_group(
         encode_record(rec, mode, &mut tables, &mut streams)?;
     }
     let mut w = WireWriter::new();
-    w.write_u8(GROUP_VERSION);
+    w.write_u8(GROUP_VERSION_V1);
     w.write_u8(mode_byte(mode));
     put_len(&mut w, input.records.len())?;
     put_len(&mut w, input.ref_blocks.len())?;
@@ -331,7 +340,7 @@ impl RecordDecoder<'_> {
         let uid = if get_bool(b)? {
             get_uid(b)?
         } else {
-            AlleleUid::compute(coord, &anchor, &payload)
+            compute_allele_uid_cached(coord, &anchor, &payload)
         };
         let flags = AlleleFlags::from_bits_retain(get_varint_u16(b)?);
         Ok((uid, anchor, payload, flags))
@@ -379,14 +388,34 @@ impl RecordDecoder<'_> {
     }
 }
 
-/// Decodes one contig group's plaintext payload.
+/// Decodes one contig group's plaintext payload (supports both legacy v1 and columnar `SoA` v2).
 pub(crate) fn decode_group(
     bytes: &[u8],
     contig: ContigId,
     mode: CapsuleMode,
 ) -> Result<DecodedGroup, CoreError> {
+    let Some(&version) = bytes.first() else {
+        return Err(CoreError::WireEof {
+            needed: 1,
+            remaining: 0,
+        });
+    };
+    match version {
+        GROUP_VERSION_V1 => decode_group_v1(bytes, contig, mode),
+        GROUP_VERSION_V2 => decode_group_v2(bytes, contig, mode),
+        _ => Err(CoreError::Codec(
+            "unsupported contig group version".to_owned(),
+        )),
+    }
+}
+
+fn decode_group_v1(
+    bytes: &[u8],
+    contig: ContigId,
+    mode: CapsuleMode,
+) -> Result<DecodedGroup, CoreError> {
     let mut cur = WireCursor::new(bytes);
-    if cur.read_u8()? != GROUP_VERSION {
+    if cur.read_u8()? != GROUP_VERSION_V1 {
         return Err(CoreError::Codec(
             "unsupported contig group version".to_owned(),
         ));

@@ -14,7 +14,7 @@ use warptile_catalog::{
 use warptile_core::{
     AlleleUid, CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest,
     CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype,
-    SubjectStripeId, WindowId,
+    StorageProfile, SubjectStripeId, WindowId,
 };
 use warptile_io::{
     IngestedCallset, VcfIngestOptions, decode_uid_hex, encode_uid_hex, ingest_vcf_or_bcf_path,
@@ -43,16 +43,16 @@ pub type OpenedStore = (WarptileEngine, StoreMeta, Option<Arc<FileEnvelopeKeyrin
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
-    open_store_for_write_mode(access, false).await
+    open_store_for_write_mode(access, false, None).await
 }
 
 async fn open_store_for_write_mode(
     access: &StoreAccessArgs,
     bulk_load: bool,
+    profile_override: Option<StorageProfile>,
 ) -> Result<OpenedStore, CoreError> {
     let state_root = access.local_state_root()?;
     let meta = StoreMeta::load_or_init(&state_root)?;
-    let keyring = open_keyring_for_write(access)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
         durable_wal: !bulk_load,
@@ -69,6 +69,12 @@ async fn open_store_for_write_mode(
         ..EngineConfig::default()
     };
     let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    let effective_profile = profile_override.unwrap_or_else(|| engine.storage_profile());
+    let keyring = if effective_profile.is_locus_only() && access.keyring.is_none() {
+        open_keyring_for_read(access)?
+    } else {
+        open_keyring_for_write(access)?
+    };
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
@@ -130,25 +136,38 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
         .map_err(|e| CoreError::Storage(format!("create state {}: {e}", state_root.display())))?;
     let _lock = acquire_write_lock(&state_root)?;
     let meta = StoreMeta::load_or_init(&state_root)?;
-    let keyring = open_keyring_for_write(&args.access)?;
+    let profile = StorageProfile::from(args.profile);
+    let keyring = if profile.is_locus_only() && args.access.keyring.is_none() {
+        open_keyring_for_read(&args.access)?
+    } else {
+        open_keyring_for_write(&args.access)?
+    };
     let config = EngineConfig {
         epoch: CatalogEpochId(args.epoch),
         contig_kinds: meta.contigs.ploidy_kind_map(),
+        storage_profile: profile,
         ..EngineConfig::default()
     };
     let mut engine = WarptileEngine::open_uri(&args.access.store, config).await?;
+    engine.set_storage_profile(profile);
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
     }
     let snapshot = engine.flush().await?;
     meta.save()?;
-    info!(store = %args.access.store, seq = snapshot.seq.0, "initialized Warptile store");
+    info!(
+        store = %args.access.store,
+        seq = snapshot.seq.0,
+        profile = profile.as_str(),
+        "initialized Warptile store"
+    );
     Ok(json!({
         "status": "initialized",
         "store": args.access.store,
         "local_state_dir": state_root.display().to_string(),
         "epoch": args.epoch,
+        "storage_profile": profile.as_str(),
         "encrypted": keyring.is_some(),
         "committed_seq": snapshot.seq.0,
     }))
@@ -161,8 +180,13 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
 pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
     let state_root = args.access.local_state_root()?;
     let _lock = acquire_write_lock(&state_root)?;
+    let profile_override = args.profile.map(StorageProfile::from);
     let (mut engine, mut meta, keyring) =
-        open_store_for_write_mode(&args.access, args.bulk_load).await?;
+        open_store_for_write_mode(&args.access, args.bulk_load, profile_override).await?;
+    let storage_profile = profile_override.unwrap_or_else(|| engine.storage_profile());
+    if profile_override.is_some() {
+        engine.set_storage_profile(storage_profile);
+    }
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     let params = ResolvedIngestParams {
@@ -171,6 +195,7 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         partition: PartitionKind::from(args.partition),
         mode: CapsuleMode::from(args.mode),
         karyotype: SexKaryotype::from(args.karyotype),
+        storage_profile,
     };
     match resolve_ingest_format(args.format, &args.input) {
         IngestFormatArg::Rgfa => {
@@ -185,7 +210,8 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
     }
 }
 
-/// Executes `warptile replace` (`v1 -> v2`) using streaming [`CapsuleDiffer::diff_readers`].
+/// Executes `warptile replace` (`v1 -> v2`) using streaming [`CapsuleDiffer::diff_readers`] when
+/// Axis 1 capsules are retained, or direct locus-major replacement in locus-only stores.
 ///
 /// # Errors
 /// Returns [`CoreError::NotFound`] if `old_callset_id` does not exist or propagates ingest/replace errors.
@@ -200,8 +226,12 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         .callset(old_id)
         .cloned()
         .ok_or_else(|| CoreError::NotFound(format!("callset {}", old_id.0)))?;
-    let old_bytes = engine.read_callset_capsule(old_id).await?;
-    let old_reader = WarpCapsuleReader::open(&old_bytes, cryptor_ref)?;
+    let storage_profile = engine.storage_profile();
+    let old_capsule_bytes = if old_desc.location.is_some() {
+        Some(engine.read_callset_capsule(old_id).await?)
+    } else {
+        None
+    };
 
     let options = VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(&args.coord_system),
@@ -214,36 +244,58 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         partition: old_desc.partition,
         min_dp: engine.staged_snapshot().policy.min_dp,
         strip_cohort_info: false,
+        storage_profile,
+    };
+    let cap_cryptor = if storage_profile.is_locus_only() {
+        None
+    } else {
+        cryptor_ref
     };
     let mut ingested_list = ingest_vcf_or_bcf_path(
         &args.input,
         &options,
         &mut meta.headers,
         &mut meta.contigs,
-        cryptor_ref,
+        cap_cryptor,
     )?;
     let ingested: IngestedCallset = ingested_list
         .drain(..)
         .next()
         .ok_or_else(|| CoreError::Codec("replacement input produced zero callsets".to_owned()))?;
 
-    let new_reader = WarpCapsuleReader::open(&ingested.capsule_bytes, cryptor_ref)?;
-    let diff_events = CapsuleDiffer::diff_readers(&old_reader, &new_reader)?;
-    let old_uids = collect_reader_allele_uids(&old_reader)?;
+    let (differ_events_opt, old_uids) = if let Some(ref old_bytes) = old_capsule_bytes {
+        let old_reader = WarpCapsuleReader::open(old_bytes, cryptor_ref)?;
+        let new_reader = WarpCapsuleReader::open(&ingested.capsule_bytes, cap_cryptor)?;
+        let diff_events = CapsuleDiffer::diff_readers(&old_reader, &new_reader)?;
+        let uids = collect_reader_allele_uids(&old_reader)?;
+        (
+            Some(u64::try_from(diff_events.len()).unwrap_or(u64::MAX)),
+            Some(uids),
+        )
+    } else {
+        (None, None)
+    };
     sync_contig_ploidy_kinds(&mut engine, &meta);
-    let receipt = engine
-        .replace_callset(old_id, to_callset_submission(&ingested))
-        .await?;
+    let mut sub = to_callset_submission(&ingested);
+    if storage_profile.is_locus_only() {
+        sub.capsule_bytes.clear();
+    }
+    let receipt = engine.replace_callset(old_id, sub).await?;
     let karyotype = engine.subject_karyotype(old_desc.subject);
     meta.index_capsule(&ingested.sample_name, karyotype, &ingested.data);
-    let _ = meta.prune_candidate_alleles(&engine, Some(&old_uids), None)?;
+    let _ = meta.prune_candidate_alleles(&engine, old_uids.as_ref(), None)?;
     let snapshot = engine.flush().await?;
     meta.save()?;
+    let differ_events = differ_events_opt.unwrap_or_else(|| {
+        receipt
+            .added_events
+            .saturating_add(receipt.retracted_events)
+    });
     Ok(json!({
         "status": "replaced",
         "old_callset_id": old_id.0,
         "new_callset_id": ingested.data.callset_id.0,
-        "differ_events": diff_events.len(),
+        "differ_events": differ_events,
         "added_events": receipt.added_events,
         "retracted_events": receipt.retracted_events,
         "committed_seq": snapshot.seq.0,
@@ -292,9 +344,10 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     }
     let pruned_alleles = if let Some(sid) = args.shred_subject {
         let subject = GlobalSubjectId(sid);
-        let (newly, report_pruned) = engine.shred_and_scrub_subject_with_report(subject).await?;
-        newly_shredded = newly;
-        gc_deleted_objects = engine.gc_unreferenced_objects().await?;
+        let report = engine.shred_and_scrub_subject_detailed(subject).await?;
+        newly_shredded = report.newly_shredded;
+        gc_deleted_objects = report.gc_deleted_objects;
+        let report_pruned = report.pruned_alleles;
         shredded_subject = Some(sid);
         if (will_inplace_scrub || !report_pruned.is_empty()) && args.callset_id.is_none() {
             if engine.known_stripes().len() <= 1 || report_pruned.is_empty() {

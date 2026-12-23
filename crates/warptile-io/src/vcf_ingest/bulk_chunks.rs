@@ -24,13 +24,15 @@ pub(super) struct SampleChunkBuffer {
 pub(super) type SampleChunkOut = (SubjectStripeId, usize, usize, Vec<(WindowId, Fact)>);
 
 /// Drains `cap`'s accumulated records/blocks/spanning-deletions/witnesses for a completed window
-/// batch, derives index facts, and seals each contig group once into `buf` using `cap.mode`.
+/// batch, derives index facts, and (unless `skip_capsule_sealing` is set for locus-only
+/// `StorageProfile`s) seals each contig group once into `buf` using `cap.mode`.
 pub(super) fn drain_sample_chunk(
     cap: &mut WarpCapsuleData,
     buf: &mut SampleChunkBuffer,
     min_dp: u32,
     cryptor: Option<&dyn EnvelopeCryptor>,
     raw_sections: bool,
+    skip_capsule_sealing: bool,
 ) -> Result<SampleChunkOut, CoreError> {
     let stripe = cap.subject.stripe_id()?;
     let recs = std::mem::take(&mut cap.records);
@@ -49,22 +51,24 @@ pub(super) fn drain_sample_chunk(
     sub.witnesses = wits;
     let derived = derive_callset_facts(&sub, min_dp)?;
 
-    let mut temp = WarpCapsuleData::new(cap.callset_id, cap.subject, cap.modality, cap.mode);
-    temp.catalog_epoch = cap.catalog_epoch;
-    temp.partition = cap.partition;
-    temp.header_template_sha256 = cap.header_template_sha256;
-    temp.provenance.clone_from(&cap.provenance);
-    temp.records = sub.records;
-    temp.ref_blocks = sub.ref_blocks;
-    temp.spanning_deletions = sub.spanning_deletions;
-    temp.witnesses = sub.witnesses;
-    let sealed = WarpCapsuleWriter::seal_chunks_from_data(
-        &temp,
-        cryptor,
-        raw_sections,
-        &mut buf.next_chunk_ord,
-    )?;
-    buf.chunks.extend(sealed);
+    if !skip_capsule_sealing {
+        let mut temp = WarpCapsuleData::new(cap.callset_id, cap.subject, cap.modality, cap.mode);
+        temp.catalog_epoch = cap.catalog_epoch;
+        temp.partition = cap.partition;
+        temp.header_template_sha256 = cap.header_template_sha256;
+        temp.provenance.clone_from(&cap.provenance);
+        temp.records = sub.records;
+        temp.ref_blocks = sub.ref_blocks;
+        temp.spanning_deletions = sub.spanning_deletions;
+        temp.witnesses = sub.witnesses;
+        let sealed = WarpCapsuleWriter::seal_chunks_from_data(
+            &temp,
+            cryptor,
+            raw_sections,
+            &mut buf.next_chunk_ord,
+        )?;
+        buf.chunks.extend(sealed);
+    }
     Ok((
         stripe,
         record_count,

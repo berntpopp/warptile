@@ -13,6 +13,7 @@ mod cmd_write;
 mod store_lock;
 mod store_meta;
 mod store_meta_bin;
+mod store_meta_v2;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]

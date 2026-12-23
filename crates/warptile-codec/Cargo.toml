@@ -16,6 +16,7 @@ croaring.workspace = true
 serde.workspace = true
 smallvec.workspace = true
 warptile-core.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

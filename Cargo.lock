@@ -2715,6 +2715,7 @@ dependencies = [
  "clap",
  "mimalloc",
  "object_store",
+ "rayon",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2739,6 +2740,7 @@ dependencies = [
  "serde",
  "smallvec",
  "warptile-core",
+ "zstd",
 ]
 
 [[package]]

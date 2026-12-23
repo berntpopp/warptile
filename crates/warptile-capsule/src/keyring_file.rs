@@ -15,15 +15,15 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use warptile_core::wire::{WireCursor, verify_crc32};
 use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::crypto::{
-    BoxedKey, KekSlot, fill_random, new_boxed_key, open_envelope, open_envelope_with_aad,
-    seal_envelope, seal_envelope_with_aad,
+    BoxedKey, KekSlot, collect_missing_subjects, fill_random, generate_batch_keks, new_boxed_key,
+    open_envelope, open_envelope_with_aad, seal_envelope, seal_envelope_with_aad,
 };
 
 /// Binary magic header for [`FileEnvelopeKeyring`] v1 files.
@@ -38,14 +38,17 @@ const MIN_ENTRY_BYTES: usize = 9;
 /// Unlike [`crate::InMemoryEnvelopeKeyring`], [`FileEnvelopeKeyring`] survives process restarts
 /// and auto-provisions unknown (non-shredded) subjects on `encrypt` / `encrypt_with_aad` so
 /// trait-object callers (`&dyn EnvelopeCryptor`) can ingest new subjects seamlessly.
+///
+/// Uses an internal [`RwLock`] and clones the 32-byte zeroizing KEK before running AEAD so
+/// multi-threaded encryption/decryption scales across cores without lock contention.
 pub struct FileEnvelopeKeyring {
     path: PathBuf,
-    slots: Mutex<HashMap<GlobalSubjectId, KekSlot>>,
+    slots: RwLock<HashMap<GlobalSubjectId, KekSlot>>,
 }
 
 impl fmt::Debug for FileEnvelopeKeyring {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (active, shredded) = self.lock().map_or((0, 0), |slots| {
+        let (active, shredded) = self.read_lock().map_or((0, 0), |slots| {
             let shredded = slots
                 .values()
                 .filter(|s| matches!(s, KekSlot::Shredded))
@@ -77,7 +80,7 @@ impl FileEnvelopeKeyring {
                 let slots = decode_keyring_bytes(&raw)?;
                 Ok(Self {
                     path,
-                    slots: Mutex::new(slots),
+                    slots: RwLock::new(slots),
                 })
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -95,7 +98,7 @@ impl FileEnvelopeKeyring {
                 persist_slots(&path, &slots)?;
                 Ok(Self {
                     path,
-                    slots: Mutex::new(slots),
+                    slots: RwLock::new(slots),
                 })
             }
             Err(err) => Err(CoreError::Storage(format!(
@@ -111,10 +114,20 @@ impl FileEnvelopeKeyring {
         &self.path
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, HashMap<GlobalSubjectId, KekSlot>>, CoreError> {
+    fn read_lock(
+        &self,
+    ) -> Result<RwLockReadGuard<'_, HashMap<GlobalSubjectId, KekSlot>>, CoreError> {
         self.slots
-            .lock()
-            .map_err(|_| CoreError::Storage("file envelope keyring mutex poisoned".to_owned()))
+            .read()
+            .map_err(|_| CoreError::Storage("file envelope keyring rwlock poisoned".to_owned()))
+    }
+
+    fn write_lock(
+        &self,
+    ) -> Result<RwLockWriteGuard<'_, HashMap<GlobalSubjectId, KekSlot>>, CoreError> {
+        self.slots
+            .write()
+            .map_err(|_| CoreError::Storage("file envelope keyring rwlock poisoned".to_owned()))
     }
 
     /// Generates and persists a random 32-byte KEK for `subject` if none exists (idempotent).
@@ -123,9 +136,66 @@ impl FileEnvelopeKeyring {
     /// Returns [`CoreError::CryptoShredded`] if `subject` was shredded, or [`CoreError::Storage`]
     /// if randomness or atomic persistence fails.
     pub fn provision_subject(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
-        let mut slots = self.lock()?;
-        let _ = self.ensure_active_locked(&mut slots, subject)?;
+        let _ = self.get_or_provision_kek(subject)?;
         Ok(())
+    }
+
+    /// Pre-provisions active 32-byte KEKs for all unprovisioned subjects in `subjects` in a
+    /// single write-lock acquisition and a single atomic disk write (`persist_slots`).
+    ///
+    /// Returns the count of newly provisioned subjects. Fails atomically without mutating memory
+    /// or disk if any subject in `subjects` was permanently shredded.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::CryptoShredded`] if any subject was shredded, or [`CoreError::Storage`]
+    /// if randomness, lock acquisition, or atomic persistence fails.
+    pub fn provision_subjects_batch(
+        &self,
+        subjects: &[GlobalSubjectId],
+    ) -> Result<usize, CoreError> {
+        if subjects.is_empty() {
+            return Ok(0);
+        }
+        let mut slots = self.write_lock()?;
+        let missing = collect_missing_subjects(&slots, subjects)?;
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let keks = generate_batch_keks(missing.len())?;
+        for (&subject, kek) in missing.iter().zip(keks) {
+            slots.insert(subject, KekSlot::Active(kek));
+        }
+        if let Err(err) = persist_slots(&self.path, &slots) {
+            for subject in &missing {
+                slots.remove(subject);
+            }
+            return Err(err);
+        }
+        Ok(missing.len())
+    }
+
+    fn get_or_provision_kek(&self, subject: GlobalSubjectId) -> Result<BoxedKey, CoreError> {
+        {
+            let slots = self.read_lock()?;
+            match slots.get(&subject) {
+                Some(KekSlot::Active(kek)) => return Ok(kek.clone()),
+                Some(KekSlot::Shredded) => return Err(CoreError::CryptoShredded(subject)),
+                None => {}
+            }
+        }
+        let mut slots = self.write_lock()?;
+        self.ensure_active_locked(&mut slots, subject)
+    }
+
+    fn clone_active_kek(&self, subject: GlobalSubjectId) -> Result<BoxedKey, CoreError> {
+        let slots = self.read_lock()?;
+        match slots.get(&subject) {
+            Some(KekSlot::Active(kek)) => Ok(kek.clone()),
+            Some(KekSlot::Shredded) => Err(CoreError::CryptoShredded(subject)),
+            None => Err(CoreError::NotFound(format!(
+                "no envelope KEK provisioned for subject {subject}"
+            ))),
+        }
     }
 
     fn ensure_active_locked(
@@ -160,7 +230,7 @@ impl FileEnvelopeKeyring {
         boxed.copy_from_slice(&kek);
         kek.zeroize();
 
-        let mut slots = self.lock()?;
+        let mut slots = self.write_lock()?;
         if matches!(slots.get(&subject), Some(KekSlot::Shredded)) {
             return Err(CoreError::CryptoShredded(subject));
         }
@@ -179,11 +249,12 @@ impl FileEnvelopeKeyring {
     /// Returns `true` if `subject` currently has an active KEK.
     #[must_use]
     pub fn has_active_kek(&self, subject: GlobalSubjectId) -> bool {
-        self.lock()
+        self.read_lock()
             .is_ok_and(|slots| matches!(slots.get(&subject), Some(KekSlot::Active(_))))
     }
 
-    /// Runs `f` with the subject's active KEK while holding the keyring lock.
+    /// Runs `f` with a zeroizing copy of `subject`'s active KEK (releasing the keyring read lock
+    /// before invoking `f`).
     ///
     /// # Errors
     /// Returns [`CoreError::CryptoShredded`] for shredded subjects, [`CoreError::NotFound`] for
@@ -193,14 +264,8 @@ impl FileEnvelopeKeyring {
         subject: GlobalSubjectId,
         f: impl FnOnce(&[u8; 32]) -> Result<R, CoreError>,
     ) -> Result<R, CoreError> {
-        let slots = self.lock()?;
-        match slots.get(&subject) {
-            Some(KekSlot::Active(kek)) => f(kek),
-            Some(KekSlot::Shredded) => Err(CoreError::CryptoShredded(subject)),
-            None => Err(CoreError::NotFound(format!(
-                "no envelope KEK provisioned for subject {subject}"
-            ))),
-        }
+        let kek = self.clone_active_kek(subject)?;
+        f(&kek)
     }
 
     /// Permanently destroys `subject`'s KEK in memory and atomically rewrites the keyring file on
@@ -209,7 +274,7 @@ impl FileEnvelopeKeyring {
     /// # Errors
     /// Returns [`CoreError::Storage`] if the lock is poisoned or atomic persistence fails.
     pub fn shred(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
-        let mut slots = self.lock()?;
+        let mut slots = self.write_lock()?;
         // Drop any active KEK immediately (Zeroizing wipes the heap allocation fail-closed).
         drop(slots.insert(subject, KekSlot::Shredded));
         persist_slots(&self.path, &slots)
@@ -218,22 +283,20 @@ impl FileEnvelopeKeyring {
     /// Returns `true` if `subject`'s KEK has been permanently shredded.
     #[must_use]
     pub fn is_shredded(&self, subject: GlobalSubjectId) -> bool {
-        self.lock()
+        self.read_lock()
             .is_ok_and(|slots| matches!(slots.get(&subject), Some(KekSlot::Shredded)))
     }
 }
 
 impl EnvelopeCryptor for FileEnvelopeKeyring {
     fn encrypt(&self, subject: GlobalSubjectId, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        let kek = {
-            let mut slots = self.lock()?;
-            self.ensure_active_locked(&mut slots, subject)?
-        };
+        let kek = self.get_or_provision_kek(subject)?;
         seal_envelope(&kek, subject, plaintext)
     }
 
     fn decrypt(&self, subject: GlobalSubjectId, envelope: &[u8]) -> Result<Vec<u8>, CoreError> {
-        self.with_kek(subject, |kek| open_envelope(kek, subject, envelope))
+        let kek = self.clone_active_kek(subject)?;
+        open_envelope(&kek, subject, envelope)
     }
 
     fn encrypt_with_aad(
@@ -242,10 +305,7 @@ impl EnvelopeCryptor for FileEnvelopeKeyring {
         plaintext: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, CoreError> {
-        let kek = {
-            let mut slots = self.lock()?;
-            self.ensure_active_locked(&mut slots, subject)?
-        };
+        let kek = self.get_or_provision_kek(subject)?;
         seal_envelope_with_aad(&kek, subject, plaintext, aad)
     }
 
@@ -255,9 +315,8 @@ impl EnvelopeCryptor for FileEnvelopeKeyring {
         envelope: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, CoreError> {
-        self.with_kek(subject, |kek| {
-            open_envelope_with_aad(kek, subject, envelope, aad)
-        })
+        let kek = self.clone_active_kek(subject)?;
+        open_envelope_with_aad(&kek, subject, envelope, aad)
     }
 
     fn shred_subject(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
@@ -266,6 +325,10 @@ impl EnvelopeCryptor for FileEnvelopeKeyring {
 
     fn is_shredded(&self, subject: GlobalSubjectId) -> bool {
         Self::is_shredded(self, subject)
+    }
+
+    fn provision_subjects_batch(&self, subjects: &[GlobalSubjectId]) -> Result<usize, CoreError> {
+        Self::provision_subjects_batch(self, subjects)
     }
 }
 
@@ -388,6 +451,17 @@ fn persist_slots(path: &Path, slots: &HashMap<GlobalSubjectId, KekSlot>) -> Resu
                 tmp_path.display()
             ))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    CoreError::Storage(format!(
+                        "failed to enforce 0600 permissions on {}: {e}",
+                        tmp_path.display()
+                    ))
+                })?;
+        }
         file.sync_all().map_err(|e| {
             CoreError::Storage(format!(
                 "failed to fsync keyring temp file {}: {e}",
@@ -410,7 +484,6 @@ fn persist_slots(path: &Path, slots: &HashMap<GlobalSubjectId, KekSlot>) -> Resu
             path.display()
         )));
     }
-    ensure_private_permissions(path)?;
     sync_parent_dir(parent);
     Ok(())
 }

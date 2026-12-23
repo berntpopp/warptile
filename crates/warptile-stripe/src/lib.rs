@@ -20,6 +20,7 @@ pub mod bitset;
 pub mod boundary;
 pub mod callability;
 pub mod callability_cursor;
+mod callability_wire;
 pub mod cascade;
 mod cascade_full;
 mod cascade_kernel;
@@ -28,6 +29,7 @@ pub mod dosage_column;
 pub mod matmul;
 pub mod planes;
 mod planes_wire;
+mod planes_wire_dir;
 pub mod range_read;
 mod range_read_eval;
 mod range_read_prefix;
@@ -50,9 +52,9 @@ pub use bench::{CohortTotals, StripeCascadeBenchUnit};
 pub use bitset::{EMPTY_STRIPE_BITSET, FULL_STRIPE_BITSET, STRIPE_WORDS, StripeBitset};
 pub use boundary::{BoundaryIndex, BoundarySurrogate, register_spanning_variant};
 pub use callability::{
-    BandDelta, BandInterval, CallabilityPlane, CallabilitySubBlock, ComplementBsiBuilder,
-    ComplementBsiWindow, PlaneTransition, PolarBitmap, SUBBLOCK_BP, SUBBLOCKS_PER_WINDOW,
-    clip_interval_to_window, scope_window_ranges,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BandDelta, BandInterval, CallabilityPlane,
+    CallabilitySubBlock, ComplementBsiBuilder, ComplementBsiWindow, PlaneTransition, PolarBitmap,
+    SUBBLOCK_BP, SUBBLOCKS_PER_WINDOW, clip_interval_to_window, scope_window_ranges,
 };
 pub use callability_cursor::CallabilityForwardCursor;
 pub use cascade::{
@@ -71,16 +73,18 @@ pub use dosage_column::{
 };
 pub use matmul::{TraitWeights, gwas_xty_wire, score_batch_xw_section, score_batch_xw_wire};
 pub use planes::{
-    CodecWitnessEntry, CommonEncoding, CommonPlaneBlock, CommonSitePosting, EncodedCommonBlock,
-    LD_ANCHOR_WINDOW, PBWT_BLOCK_SITES, PlaneKind, PostingEncoding, RareCarrierCall, RareMiniBlock,
-    RarePlaneCodec, RareSiteEntry, SitePlane, WitnessPlane, dequantize_gq, gq_to_bin, quantize_gq,
+    CodecWitnessEntry, CommonEncoding, CommonPlaneBlock, CommonSitePosting, CommonSiteRef,
+    EncodedCommonBlock, GQ_BIN_FLOORS, LD_ANCHOR_WINDOW, PBWT_BLOCK_SITES, PlaneKind,
+    PostingEncoding, RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry, SitePlane,
+    WitnessPlane, dequantize_gq, gq_to_bin, quantize_gq,
 };
 pub use range_read::{
     LocusLeafPlan, PrefixParseOutcome, SECTION_SUBTOC_LEN, SECTION_SUBTOC_LEN_U32,
     SECTION_SUBTOC_TAG, SECTION_SUBTOC_VERSION, SectionDirRanges, SectionLeafBytes, SectionSubToc,
     SiteBlockKind, SiteBlockRange, TilePrefixIndex, WbsiSubblockRange,
     eval_locus_counts_from_leaf_bytes, eval_locus_from_leaf_bytes, parse_tile_prefix,
-    plan_locus_leaf_ranges, plan_section_dir_ranges, wstp_dir_required_range,
+    plan_locus_leaf_ranges, plan_rare_site_block_range, plan_section_dir_ranges,
+    wstp_dir_required_range,
 };
 pub use scrub::ScrubReport;
 pub use section::{

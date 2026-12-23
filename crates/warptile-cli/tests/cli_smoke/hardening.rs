@@ -182,7 +182,7 @@ chr1\t250\trs_bob_private\tC\tT\t99\tPASS\t.\tGT:GQ:DP\t0/1:90:40
     assert!(!store.join("warptile_meta/alleles.json").exists());
     assert!(!store.join("warptile_meta/allele_owners.json").exists());
     let wmeta_raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
-    assert!(wmeta_raw.starts_with(b"WMTA\x01\x00\x00\x00"));
+    assert!(wmeta_raw.starts_with(b"WMTA\x02\x00\x00\x00"));
     let wmeta_plain = zstd::stream::decode_all(&wmeta_raw[24..]).unwrap();
     let wmeta_lossy = String::from_utf8_lossy(&wmeta_plain);
     assert!(wmeta_lossy.contains("rs_shared"));

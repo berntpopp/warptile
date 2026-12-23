@@ -16,7 +16,7 @@ use crate::format::{
     MODE_FLAG_RAW_SECTIONS, MODE_FLAG_SOMATIC, MetadataSection, WarpCapsuleData, WarpFooter,
     record_contig, validate_raw_and_encrypted, wire_u32,
 };
-use crate::group::{GroupInput, encode_group};
+use crate::group::{GroupInput, encode_group, encode_group_v1};
 use crate::section::{
     CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, encode_metadata, seal_directory, seal_section,
 };
@@ -125,6 +125,26 @@ pub(crate) fn seal_chunks_from_data(
     raw_sections: bool,
     next_chunk_ord: &mut BTreeMap<ContigId, u16>,
 ) -> Result<Vec<SealedContigChunk>, CoreError> {
+    seal_chunks_with_encoder(data, cryptor, raw_sections, next_chunk_ord, encode_group)
+}
+
+/// Same as [`seal_chunks_from_data`] but encodes each contig group in legacy `group v1` format.
+pub(crate) fn seal_chunks_from_data_v1(
+    data: &WarpCapsuleData,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    raw_sections: bool,
+    next_chunk_ord: &mut BTreeMap<ContigId, u16>,
+) -> Result<Vec<SealedContigChunk>, CoreError> {
+    seal_chunks_with_encoder(data, cryptor, raw_sections, next_chunk_ord, encode_group_v1)
+}
+
+fn seal_chunks_with_encoder(
+    data: &WarpCapsuleData,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    raw_sections: bool,
+    next_chunk_ord: &mut BTreeMap<ContigId, u16>,
+    encoder: fn(&GroupInput<'_>, CapsuleMode) -> Result<Vec<u8>, CoreError>,
+) -> Result<Vec<SealedContigChunk>, CoreError> {
     validate_raw_and_encrypted(raw_sections, cryptor.is_some())?;
     let groups = group_by_contig(data);
     let ctx = SectionCtx {
@@ -137,7 +157,7 @@ pub(crate) fn seal_chunks_from_data(
     for (contig, input) in &groups {
         let chunk_ord = next_chunk_ord.get(contig).copied().unwrap_or(0);
         let section_id = contig_chunk_section_id(*contig, chunk_ord)?;
-        let plain = encode_group(input, data.mode)?;
+        let plain = encoder(input, data.mode)?;
         let sealed = seal_section(ctx, section_id, &plain)?;
         chunks.push(SealedContigChunk {
             contig: *contig,

@@ -51,8 +51,9 @@ pub struct CallsetRegistration {
     pub modality: ModalitySlot,
     /// Partition.
     pub partition: PartitionKind,
-    /// Capsule location.
-    pub location: CapsuleLocation,
+    /// Capsule location (`None` for locus-only ingests).
+    #[serde(default)]
+    pub location: Option<CapsuleLocation>,
     /// Callset retired by this registration (`v1 -> v2`).
     pub replaces: Option<CallsetId>,
     /// Optional 32-byte SHA-256 of the VCF header template.
@@ -418,7 +419,7 @@ impl ShardedMemWal {
         for entries in self.shards.values_mut() {
             for e in entries {
                 if let WalRecord::RegisterCallset(reg) = &mut e.record
-                    && reg.location.pack == pack_id
+                    && reg.location.is_some_and(|loc| loc.pack == pack_id)
                     && let Some(bytes) = reg.unsealed_capsule.take()
                 {
                     let len = u64::try_from(bytes.len()).unwrap_or(0);
@@ -433,9 +434,10 @@ impl ShardedMemWal {
         for entries in self.shards.values_mut() {
             for e in entries {
                 if let WalRecord::RegisterCallset(reg) = &mut e.record
-                    && reg.location.pack == old_pack
+                    && let Some(loc) = &mut reg.location
+                    && loc.pack == old_pack
                 {
-                    reg.location.pack = new_pack;
+                    loc.pack = new_pack;
                 }
             }
         }
