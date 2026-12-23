@@ -281,8 +281,22 @@ impl StoreMeta {
         engine: &WarptileEngine,
         subject: GlobalSubjectId,
     ) -> Result<usize, CoreError> {
+        self.scrub_subject_with_candidates(engine, subject, None)
+    }
+
+    /// Scrubs `subject` from `samples` and prunes orphaned alleles restricted to `candidates`
+    /// (or all indexed sites when `candidates` is `None`).
+    ///
+    /// # Errors
+    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
+    pub fn scrub_subject_with_candidates(
+        &mut self,
+        engine: &WarptileEngine,
+        subject: GlobalSubjectId,
+        candidates: Option<&HashSet<AlleleUid>>,
+    ) -> Result<usize, CoreError> {
         self.samples.remove(&subject.0);
-        self.prune_orphaned_alleles(engine, Some(subject.0))
+        self.prune_candidate_alleles(engine, candidates, Some(subject.0))
     }
 
     /// Prunes alleles in `self.sites` that have no remaining live germline or somatic carriers
@@ -295,19 +309,41 @@ impl StoreMeta {
         engine: &WarptileEngine,
         force_exclude_subject: Option<u64>,
     ) -> Result<usize, CoreError> {
+        self.prune_candidate_alleles(engine, None, force_exclude_subject)
+    }
+
+    /// Prunes orphaned alleles from `self.sites` and `.wtl.ann`, restricting live carrier queries
+    /// to `candidates` when provided (keeping non-candidate sites untouched while active subjects
+    /// remain).
+    ///
+    /// # Errors
+    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
+    pub fn prune_candidate_alleles(
+        &mut self,
+        engine: &WarptileEngine,
+        candidates: Option<&HashSet<AlleleUid>>,
+        force_exclude_subject: Option<u64>,
+    ) -> Result<usize, CoreError> {
         let shredded = &engine.staged_snapshot().shredded_subjects;
         let has_active_subjects = engine.callsets().any(|(_, desc)| {
             desc.status == CallsetStatus::Active
                 && !shredded.contains(&desc.subject)
                 && force_exclude_subject != Some(desc.subject.0)
         });
+        if has_active_subjects && candidates.is_some_and(HashSet::is_empty) {
+            return Ok(0);
+        }
         let unshredded_excluded =
             force_exclude_subject.filter(|&sid| !shredded.contains(&GlobalSubjectId(sid)));
 
         let mut kept = Vec::with_capacity(self.sites.len());
         let mut pruned_uids = BTreeSet::new();
         for site in self.sites.drain(..) {
-            let keep = if has_active_subjects {
+            let keep = if !has_active_subjects {
+                false
+            } else if candidates.is_some_and(|cands| !cands.contains(&site.allele_uid)) {
+                true
+            } else {
                 let q = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
                     .with_allele(site.allele_uid);
                 let res = engine.query_locus_an(&q)?;
@@ -326,8 +362,6 @@ impl StoreMeta {
                 } else {
                     res.ac > 0 || !res.somatic.is_empty()
                 }
-            } else {
-                false
             };
             if keep {
                 kept.push(site);

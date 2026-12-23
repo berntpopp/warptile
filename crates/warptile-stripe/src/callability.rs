@@ -87,7 +87,7 @@ fn blank_subblock() -> CallabilitySubBlock {
     }
 }
 
-fn window_offset_of(window: WindowId, pos_0based: u32) -> Result<u16, CoreError> {
+pub(crate) fn window_offset_of(window: WindowId, pos_0based: u32) -> Result<u16, CoreError> {
     u64::from(pos_0based)
         .checked_sub(window.start_pos_0based())
         .filter(|&r| r < u64::from(WINDOW_SIZE_BP))
@@ -211,13 +211,26 @@ impl CallabilityPlane {
         self.bsi.active()
     }
 
+    /// Decodes the sixteen `4 kb` sub-blocks from the underlying `WBSI`, propagating wire errors.
+    pub(crate) fn decode_blocks(&self) -> Result<Vec<CallabilitySubBlock>, CoreError> {
+        let raw = self.bsi.encode_wire()?;
+        decode_wbsi_blocks(&raw)
+    }
+
+    /// Creates a forward-streaming [`crate::CallabilityForwardCursor`] over this plane's `4 kb`
+    /// sub-blocks, amortizing checkpoint decoding and `XOR` delta replay across sorted loci.
+    ///
+    /// # Errors
+    /// Returns codec or wire errors if the active bitmap or `WBSI` sub-blocks are malformed.
+    pub fn forward_cursor(&self) -> Result<crate::CallabilityForwardCursor, CoreError> {
+        crate::CallabilityForwardCursor::new(self)
+    }
+
     /// Diagnostic view of the sixteen `4 kb` sub-blocks decoded from the underlying `WBSI`.
     #[must_use]
     pub fn blocks(&self) -> Vec<CallabilitySubBlock> {
-        let Ok(raw) = self.bsi.encode_wire() else {
-            return vec![blank_subblock(); SUBBLOCKS_PER_WINDOW];
-        };
-        decode_wbsi_blocks(&raw).unwrap_or_else(|_| vec![blank_subblock(); SUBBLOCKS_PER_WINDOW])
+        self.decode_blocks()
+            .unwrap_or_else(|_| vec![blank_subblock(); SUBBLOCKS_PER_WINDOW])
     }
 
     /// Returns active subjects whose band at `pos_0based` meets `min_band` as a Roaring bitmap.

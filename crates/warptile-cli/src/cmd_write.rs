@@ -1,6 +1,6 @@
 //! Write-path CLI command handlers: `init`, `ingest`, `replace`, `delete`, `annotate`, `compact`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::sync::Arc;
 
@@ -8,13 +8,13 @@ use serde_json::json;
 use tracing::info;
 use warptile_capsule::{CapsuleDiffer, CapsuleMode, FileEnvelopeKeyring, WarpCapsuleReader};
 use warptile_catalog::{
-    CompactionOptions, EngineConfig, WarptileEngine, allele_graph_snarl_node, allele_linear_locus,
-    graph_snarl_window_pos,
+    CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine, allele_graph_snarl_node,
+    allele_linear_locus, graph_snarl_window_pos,
 };
 use warptile_core::{
-    CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest, CoreError,
-    EnvelopeCryptor, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype, SubjectStripeId,
-    WindowId,
+    AlleleUid, CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest,
+    CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype,
+    SubjectStripeId, WindowId,
 };
 use warptile_io::{
     IngestedCallset, VcfIngestOptions, decode_uid_hex, encode_uid_hex, ingest_vcf_or_bcf_path,
@@ -32,6 +32,7 @@ use crate::cmd_ingest::{
 use crate::store_meta::{
     StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
 };
+use crate::store_meta_bin::record_is_indexable;
 
 /// Return tuple when opening a local Warptile store (`engine`, `sidecar_meta`, `optional_keyring`).
 pub type OpenedStore = (WarptileEngine, StoreMeta, Option<Arc<FileEnvelopeKeyring>>);
@@ -228,13 +229,14 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
 
     let new_reader = WarpCapsuleReader::open(&ingested.capsule_bytes, cryptor_ref)?;
     let diff_events = CapsuleDiffer::diff_readers(&old_reader, &new_reader)?;
+    let old_uids = collect_reader_allele_uids(&old_reader)?;
     sync_contig_ploidy_kinds(&mut engine, &meta);
     let receipt = engine
         .replace_callset(old_id, to_callset_submission(&ingested))
         .await?;
     let karyotype = engine.subject_karyotype(old_desc.subject);
     meta.index_capsule(&ingested.sample_name, karyotype, &ingested.data);
-    let _ = meta.prune_orphaned_alleles(&engine, None)?;
+    let _ = meta.prune_candidate_alleles(&engine, Some(&old_uids), None)?;
     let snapshot = engine.flush().await?;
     meta.save()?;
     Ok(json!({
@@ -261,7 +263,11 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     }
     let state_root = args.access.local_state_root()?;
     let _lock = acquire_write_lock(&state_root)?;
-    let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
+    let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
+    let cryptor_ref: Option<&dyn EnvelopeCryptor> =
+        keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
+    let affected_cids = collect_affected_callset_ids(&engine, args);
+    let candidates = collect_callset_allele_uids(&engine, cryptor_ref, &affected_cids).await;
     let mut deleted_callset = None;
     let mut shredded_subject = None;
     let mut newly_shredded = false;
@@ -276,10 +282,16 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         newly_shredded = engine.shred_and_scrub_subject(subject).await?;
         gc_deleted_objects = engine.gc_unreferenced_objects().await?;
         shredded_subject = Some(sid);
-        meta.scrub_subject(&engine, subject)?
+        match candidates.as_ref() {
+            Some(cands) => meta.scrub_subject_with_candidates(&engine, subject, Some(cands))?,
+            None => meta.scrub_subject(&engine, subject)?,
+        }
     } else {
         let _ = engine.flush().await?;
-        meta.prune_orphaned_alleles(&engine, None)?
+        match candidates.as_ref() {
+            Some(cands) => meta.prune_candidate_alleles(&engine, Some(cands), None)?,
+            None => meta.prune_orphaned_alleles(&engine, None)?,
+        }
     };
     meta.save()?;
 
@@ -431,4 +443,60 @@ fn resolve_annotation_targets(
     }
     let (window, _) = WindowId::from_linear_pos(contig, pos);
     Ok(sites.into_iter().map(|s| (s.allele_uid, window)).collect())
+}
+
+fn collect_affected_callset_ids(engine: &WarptileEngine, args: &DeleteArgs) -> Vec<CallsetId> {
+    let mut cids = BTreeSet::new();
+    if let Some(sid) = args.shred_subject {
+        let subject = GlobalSubjectId(sid);
+        for (&cid, desc) in engine.callsets() {
+            if desc.subject == subject
+                && matches!(desc.status, CallsetStatus::Active | CallsetStatus::Shredded)
+            {
+                cids.insert(cid);
+            }
+        }
+    }
+    if let Some(cid) = args.callset_id {
+        cids.insert(CallsetId(cid));
+    }
+    cids.into_iter().collect()
+}
+
+fn collect_reader_allele_uids(
+    reader: &WarpCapsuleReader<'_>,
+) -> Result<HashSet<AlleleUid>, CoreError> {
+    let data = reader.read_all()?;
+    let mut uids = HashSet::new();
+    for rec in &data.records {
+        if record_is_indexable(rec) {
+            uids.insert(rec.allele_uid);
+        }
+    }
+    Ok(uids)
+}
+
+async fn collect_callset_allele_uids(
+    engine: &WarptileEngine,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    callset_ids: &[CallsetId],
+) -> Option<HashSet<AlleleUid>> {
+    let mut uids = HashSet::new();
+    for &cid in callset_ids {
+        let Ok(bytes) = engine.read_callset_capsule(cid).await else {
+            return None;
+        };
+        let Ok(reader) = WarpCapsuleReader::open(&bytes, cryptor) else {
+            return None;
+        };
+        let Ok(data) = reader.read_all() else {
+            return None;
+        };
+        for rec in &data.records {
+            if record_is_indexable(rec) {
+                uids.insert(rec.allele_uid);
+            }
+        }
+    }
+    Some(uids)
 }

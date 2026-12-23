@@ -19,6 +19,7 @@ pub mod bench;
 pub mod bitset;
 pub mod boundary;
 pub mod callability;
+pub mod callability_cursor;
 pub mod cascade;
 mod cascade_full;
 mod cascade_kernel;
@@ -46,6 +47,7 @@ pub use callability::{
     ComplementBsiWindow, PlaneTransition, PolarBitmap, SUBBLOCK_BP, SUBBLOCKS_PER_WINDOW,
     clip_interval_to_window, scope_window_ranges,
 };
+pub use callability_cursor::CallabilityForwardCursor;
 pub use cascade::{
     CascadeConfig, CascadeCounts, CascadeResult, ConcordanceCell, GenotypeMasks, KaryotypeMasks,
     ModalityCallabilityInputs, PloidyMasks, evaluate_stripe_cascade,

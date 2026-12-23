@@ -9,9 +9,12 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_core::{
     AlleleUid, CallabilityBand, ContigId, ContigPloidyKind, CoreError, LocalSubjectId,
-    PrecedenceOrder, SubjectStripeId, SuperTileId, VariantClass, WindowId,
+    ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId, VariantClass, WindowId,
 };
-use warptile_stripe::{KaryotypeMasks, ModalitySection, PloidyMasks, StripeBitset, SuperTileView};
+use warptile_stripe::{
+    CallabilityForwardCursor, KaryotypeMasks, ModalitySection, PloidyMasks, StripeBitset,
+    SuperTileView,
+};
 
 use crate::engine::WarptileEngine;
 use crate::facts::{Fact, allele_linear_locus, covers, fold_counts, live_facts};
@@ -63,13 +66,17 @@ impl RegionSiteSummary {
         }
     }
 
-    fn add_resolved(&mut self, r: &ResolvedSubject) {
+    fn add_an(&mut self, callable: u64, an_total: u64, star: u64) {
+        self.callable_subjects = self.callable_subjects.saturating_add(callable);
+        self.an_total_with_star = self.an_total_with_star.saturating_add(an_total);
+        self.star_ac = self.star_ac.saturating_add(star);
         self.an_non_star = self
             .an_non_star
-            .saturating_add(u64::from(r.ploidy.saturating_sub(r.star)));
-        self.star_ac = self.star_ac.saturating_add(u64::from(r.star));
-        self.an_total_with_star = self.an_total_with_star.saturating_add(u64::from(r.ploidy));
-        self.callable_subjects = self.callable_subjects.saturating_add(1);
+            .saturating_add(an_total.saturating_sub(star));
+    }
+
+    fn add_resolved(&mut self, r: &ResolvedSubject) {
+        self.add_an(1, u64::from(r.ploidy), u64::from(r.star));
         if let Some((call, dosage)) = r.call {
             self.ac = self.ac.saturating_add(u64::from(dosage));
             if call.pass {
@@ -93,6 +100,16 @@ struct WindowScan<'a> {
     order: PrecedenceOrder,
 }
 
+impl WindowScan<'_> {
+    fn locus_passes(&self, modality: ModalitySlot, pos: u32) -> bool {
+        self.ctx
+            .manifest
+            .assay_scope(modality)
+            .contains_locus(self.contig, pos)
+            && self.ctx.manifest.site_passes(self.window, modality, pos)
+    }
+}
+
 struct LoadedColdStripe {
     stripe: SubjectStripeId,
     view: SuperTileView<Bytes>,
@@ -102,9 +119,28 @@ struct LoadedColdStripe {
 }
 
 struct DecodedModSection {
+    modality: ModalitySlot,
     section: ModalitySection,
+    cursor: Box<CallabilityForwardCursor>,
     active_mask: Box<StripeBitset>,
     site_map: HashMap<u32, usize>,
+}
+
+impl DecodedModSection {
+    fn site_at(&self, allele_idx: u32) -> Option<&warptile_stripe::SitePlane> {
+        self.site_map
+            .get(&allele_idx)
+            .and_then(|&s_pos| self.section.sites.get(s_pos))
+    }
+
+    fn or_carriers_at(&self, indices: &[u32], dst: &mut StripeBitset) -> Result<(), CoreError> {
+        for &a_idx in indices {
+            if let Some(sp) = self.site_at(a_idx) {
+                dst.or_from_roaring(sp.carriers())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl WarptileEngine {
@@ -170,24 +206,14 @@ impl WarptileEngine {
         let last_win = WindowId::from_linear_pos(contig, end_0based_excl - 1)
             .0
             .window_idx;
-        let lo = SuperTileId {
-            window: WindowId {
-                contig,
-                window_idx: first_win,
-            },
-            stripe_group: 0,
-        };
-        let hi = SuperTileId {
-            window: WindowId {
-                contig,
-                window_idx: last_win,
-            },
-            stripe_group: u32::MAX,
+        let bound = |window_idx, stripe_group| SuperTileId {
+            window: WindowId { contig, window_idx },
+            stripe_group,
         };
         let mut window_set: BTreeSet<WindowId> = self
             .partitions
             .super_tiles
-            .range(lo..=hi)
+            .range(bound(first_win, 0)..=bound(last_win, u32::MAX))
             .map(|(id, _)| id.window)
             .collect();
         let ctx = self.query_context();
@@ -203,7 +229,7 @@ impl WarptileEngine {
         }
         let touched: Vec<WindowId> = window_set.into_iter().collect();
         let order = PrecedenceOrder::default_for_class(class);
-        let run_one = |window: WindowId| {
+        let run_one = |window| {
             let scan = WindowScan {
                 ctx,
                 window,
@@ -235,16 +261,12 @@ fn load_hot_stripe_facts(
     stripe: SubjectStripeId,
     tile_ref: Option<&StripeStateRef>,
 ) -> Result<Vec<Fact>, CoreError> {
-    let base_counts = if let Some(sref) = tile_ref {
-        let cached = ctx.tile_cache.get_or_load_tile(sref)?;
-        Some(extract_facts_from_tile_view(
-            stripe,
-            &cached.view,
-            cached.aux.as_deref(),
-        )?)
-    } else {
-        None
-    };
+    let base_counts = tile_ref
+        .map(|sref| {
+            let cached = ctx.tile_cache.get_or_load_tile(sref)?;
+            extract_facts_from_tile_view(stripe, &cached.view, cached.aux.as_deref())
+        })
+        .transpose()?;
     let counts = fold_counts(
         base_counts.as_ref(),
         window,
@@ -304,9 +326,8 @@ fn summarize_window(
             });
         } else {
             let facts = load_hot_stripe_facts(scan.ctx, scan.window, stripe, tile_ref)?;
-            for fact in &facts {
-                if let Some(u) = fact_allele_uid(fact)
-                    && let Some((c, p, _)) = allele_linear_locus(&u)
+            for u in facts.iter().filter_map(fact_allele_uid) {
+                if let Some((c, p, _)) = allele_linear_locus(&u)
                     && c == scan.contig
                     && p >= q_start
                     && p < q_end
@@ -332,18 +353,16 @@ fn summarize_window(
     for cold in &cold_stripes {
         accumulate_cold_stripe(scan, cold, &window_alleles, &mut scratch, &mut totals)?;
     }
-    if !hot_stripes.is_empty() {
-        let mut wal_scratch: Option<CascadeScratch> = None;
-        for (stripe, facts) in &hot_stripes {
-            accumulate_hot_stripe(
-                scan,
-                *stripe,
-                facts,
-                &window_alleles,
-                &mut wal_scratch,
-                &mut totals,
-            )?;
-        }
+    let mut wal_scratch = None;
+    for (stripe, facts) in &hot_stripes {
+        accumulate_hot_stripe(
+            scan,
+            *stripe,
+            facts,
+            &window_alleles,
+            &mut wal_scratch,
+            &mut totals,
+        )?;
     }
     Ok(totals.into_values().collect())
 }
@@ -369,6 +388,7 @@ fn decode_cold_sections(
         let Some(section) = cold.view.decode_section(cold.stripe, modality)? else {
             continue;
         };
+        let cursor = Box::new(section.callability.forward_cursor()?);
         let mut active_mask = Box::new(StripeBitset::new());
         active_mask.fill_from_roaring(&active_bmp)?;
         let site_map = section
@@ -379,7 +399,9 @@ fn decode_cold_sections(
             .collect();
         if let Some(slot) = by_slot.get_mut(usize::from(modality.as_u8())) {
             *slot = Some(DecodedModSection {
+                modality,
                 section,
+                cursor,
                 active_mask,
                 site_map,
             });
@@ -387,6 +409,48 @@ fn decode_cold_sections(
         }
     }
     Ok(any.then_some(by_slot))
+}
+
+fn accumulate_single_autosome_stripe(
+    scan: WindowScan<'_>,
+    cold: &LoadedColdStripe,
+    dec: &mut DecodedModSection,
+    window_alleles: &BTreeMap<u32, BTreeSet<AlleleUid>>,
+    sc: &mut RegionStripeScratch,
+    totals: &mut BTreeMap<(u32, AlleleUid), RegionSiteSummary>,
+) -> Result<(), CoreError> {
+    let min_band = scan.ctx.manifest.policy.min_ref_band;
+    let bsi_min_band = min_band.max(CallabilityBand::Band1Low);
+    let exp_ploidy = Box::new(PloidyMasks::uniform_diploid());
+    sc.star_het.clear_all();
+    sc.star_hom.clear_all();
+    sc.star_any.clear_all();
+    for (&pos, uids) in window_alleles {
+        if !scan.locus_passes(dec.modality, pos) {
+            continue;
+        }
+        dec.cursor
+            .advance_and_fill_ref_pass(pos, bsi_min_band, &mut sc.resolved_nz)?;
+        if let Some(indices) = cold.pos_indices.get(&pos) {
+            dec.or_carriers_at(indices, &mut sc.resolved_nz)?;
+        }
+        sc.resolved_nz.and_inplace(&dec.active_mask);
+        let mod_callable = sc.resolved_nz.popcnt();
+        if mod_callable == 0 {
+            continue;
+        }
+        let mod_an = mod_callable.saturating_mul(2);
+        for &uid in uids {
+            let Some(row) = totals.get_mut(&(pos, uid)) else {
+                continue;
+            };
+            row.add_an(mod_callable, mod_an, 0);
+            if let Some(site) = cold.uid_to_idx.get(&uid).and_then(|&idx| dec.site_at(idx)) {
+                accumulate_site_counts(site, &exp_ploidy, false, sc, row)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[expect(
@@ -400,10 +464,28 @@ fn accumulate_cold_stripe(
     sc: &mut RegionStripeScratch,
     totals: &mut BTreeMap<(u32, AlleleUid), RegionSiteSummary>,
 ) -> Result<(), CoreError> {
-    let Some(sections_by_slot) = decode_cold_sections(scan.ctx, cold)? else {
+    let Some(mut sections_by_slot) = decode_cold_sections(scan.ctx, cold)? else {
         return Ok(());
     };
     let contig_kind = scan.ctx.manifest.contig_kind(scan.contig);
+    let min_band = scan.ctx.manifest.policy.min_ref_band;
+    let aux = cold.aux.as_deref();
+    let mut active_slots = scan
+        .order
+        .0
+        .into_iter()
+        .map(|m| usize::from(m.as_u8()))
+        .filter(|&i| sections_by_slot.get(i).is_some_and(Option::is_some));
+    if contig_kind == ContigPloidyKind::Autosome
+        && !(min_band == CallabilityBand::Band0Uncallable && aux.is_some())
+        && let (Some(slot_idx), None) = (active_slots.next(), active_slots.next())
+        && let Some(Some(dec)) = sections_by_slot.get_mut(slot_idx)
+        && dec.section.ploidy.is_empty()
+        && dec.section.spanning_deletions.is_empty()
+        && dec.section.stars.is_empty()
+    {
+        return accumulate_single_autosome_stripe(scan, cold, dec, window_alleles, sc, totals);
+    }
     let karyotypes = match contig_kind {
         ContigPloidyKind::Autosome | ContigPloidyKind::Mitochondrial => KaryotypeMasks::default(),
         ContigPloidyKind::ChrX | ContigPloidyKind::ChrY => scan
@@ -419,14 +501,8 @@ fn accumulate_cold_stripe(
         ContigPloidyKind::Mitochondrial => Some(Box::new(PloidyMasks::uniform_haploid())),
         ContigPloidyKind::ChrX | ContigPloidyKind::ChrY => None,
     };
-    let min_band = scan.ctx.manifest.policy.min_ref_band;
-    let bsi_min_band = if min_band == CallabilityBand::Band0Uncallable {
-        CallabilityBand::Band1Low
-    } else {
-        min_band
-    };
+    let bsi_min_band = min_band.max(CallabilityBand::Band1Low);
     let win_start = scan.window.start_pos_0based();
-    let aux = cold.aux.as_deref();
 
     for (&pos, uids) in window_alleles {
         let dyn_ploidy = const_ploidy.is_none().then(|| {
@@ -440,21 +516,14 @@ fn accumulate_cold_stripe(
         sc.total_claimed.clear_all();
 
         for modality in scan.order.0 {
-            let Some(Some(dec)) = sections_by_slot.get(usize::from(modality.as_u8())) else {
+            let Some(Some(dec)) = sections_by_slot.get_mut(usize::from(modality.as_u8())) else {
                 continue;
             };
-            if !scan
-                .ctx
-                .manifest
-                .assay_scope(modality)
-                .contains_locus(scan.contig, pos)
-                || !scan.ctx.manifest.site_passes(scan.window, modality, pos)
-            {
+            if !scan.locus_passes(modality, pos) {
                 continue;
             }
-            dec.section
-                .callability
-                .fill_ref_pass_mask(pos, bsi_min_band, &mut sc.ref_pass)?;
+            dec.cursor
+                .advance_and_fill_ref_pass(pos, bsi_min_band, &mut sc.ref_pass)?;
             if min_band == CallabilityBand::Band0Uncallable
                 && let Some(a) = aux
             {
@@ -464,13 +533,7 @@ fn accumulate_cold_stripe(
                     }
                 }
             }
-            for &a_idx in tile_pos_indices {
-                if let Some(&s_pos) = dec.site_map.get(&a_idx)
-                    && let Some(sp) = dec.section.sites.get(s_pos)
-                {
-                    sc.ref_pass.or_from_roaring(sp.carriers())?;
-                }
-            }
+            dec.or_carriers_at(tile_pos_indices, &mut sc.ref_pass)?;
             fill_stars_at(&dec.section, offset_u16, pos, sc)?;
             (*sc.star_any).clone_from(&sc.star_het);
             sc.star_any.or_inplace(&sc.star_hom);
@@ -487,13 +550,13 @@ fn accumulate_cold_stripe(
             let use_exc = resolve_effective_ploidy(exp_ploidy, &dec.section, pos, sc);
             (*sc.c_hap).clone_from(&sc.claimed);
             (*sc.c_dip).clone_from(&sc.claimed);
-            if use_exc {
-                sc.c_hap.and_inplace(&sc.eff_hap);
-                sc.c_dip.and_inplace(&sc.eff_dip);
+            let (eff_hap, eff_dip) = if use_exc {
+                (&*sc.eff_hap, &*sc.eff_dip)
             } else {
-                sc.c_hap.and_inplace(&exp_ploidy.haploid);
-                sc.c_dip.and_inplace(&exp_ploidy.diploid);
-            }
+                (&exp_ploidy.haploid, &exp_ploidy.diploid)
+            };
+            sc.c_hap.and_inplace(eff_hap);
+            sc.c_dip.and_inplace(eff_dip);
             (*sc.resolved_nz).clone_from(&sc.c_hap);
             sc.resolved_nz.or_inplace(&sc.c_dip);
 
@@ -507,20 +570,13 @@ fn accumulate_cold_stripe(
                 .resolved_nz
                 .and_popcnt(&sc.star_any)
                 .saturating_add(sc.c_dip.and_popcnt(&sc.star_hom));
-            let mod_an_non_star = mod_an_total.saturating_sub(mod_star);
 
             for &uid in uids {
                 let Some(row) = totals.get_mut(&(pos, uid)) else {
                     continue;
                 };
-                row.callable_subjects = row.callable_subjects.saturating_add(mod_callable);
-                row.an_total_with_star = row.an_total_with_star.saturating_add(mod_an_total);
-                row.star_ac = row.star_ac.saturating_add(mod_star);
-                row.an_non_star = row.an_non_star.saturating_add(mod_an_non_star);
-                if let Some(&a_idx) = cold.uid_to_idx.get(&uid)
-                    && let Some(&s_pos) = dec.site_map.get(&a_idx)
-                    && let Some(site) = dec.section.sites.get(s_pos)
-                {
+                row.add_an(mod_callable, mod_an_total, mod_star);
+                if let Some(site) = cold.uid_to_idx.get(&uid).and_then(|&idx| dec.site_at(idx)) {
                     accumulate_site_counts(site, exp_ploidy, use_exc, sc, row)?;
                 }
             }
@@ -577,22 +633,12 @@ fn fill_stars_at(
     sc.star_hom.clear_all();
     if !section.spanning_deletions.is_empty() {
         let (s_het, s_hom) = section.spanning_deletions.star_at(offset_u16);
-        if !s_het.is_empty() {
-            sc.star_het.fill_from_roaring(&s_het)?;
-        }
-        if !s_hom.is_empty() {
-            sc.star_hom.fill_from_roaring(&s_hom)?;
-        }
+        sc.star_het.or_from_roaring(&s_het)?;
+        sc.star_hom.or_from_roaring(&s_hom)?;
     }
-    for st in &section.stars {
-        if st.pos_0based == pos {
-            if !st.star_het.is_empty() {
-                sc.star_het.or_from_roaring(&st.star_het)?;
-            }
-            if !st.star_hom.is_empty() {
-                sc.star_hom.or_from_roaring(&st.star_hom)?;
-            }
-        }
+    for st in section.stars.iter().filter(|st| st.pos_0based == pos) {
+        sc.star_het.or_from_roaring(&st.star_het)?;
+        sc.star_hom.or_from_roaring(&st.star_hom)?;
     }
     Ok(())
 }
