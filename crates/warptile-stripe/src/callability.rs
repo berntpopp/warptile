@@ -211,6 +211,11 @@ impl CallabilityPlane {
         self.bsi.active()
     }
 
+    /// Removes `shredded` subjects in place from `active`, checkpoints, and transitions.
+    pub fn scrub_subjects(&mut self, shredded: &Bitmap) {
+        self.bsi.scrub_subjects(shredded);
+    }
+
     /// Decodes the sixteen `4 kb` sub-blocks from the underlying `WBSI`, propagating wire errors.
     pub(crate) fn decode_blocks(&self) -> Result<Vec<CallabilitySubBlock>, CoreError> {
         let raw = self.bsi.encode_wire()?;
@@ -384,8 +389,34 @@ fn decode_portable_slice(bytes: &[u8]) -> Result<Bitmap, CoreError> {
     Ok(bmp)
 }
 
+fn parse_wbsi_tag(tag: [u8; 4]) -> Result<bool, CoreError> {
+    if tag == *b"WBS2" {
+        Ok(true)
+    } else if tag == *b"WBSI" {
+        Ok(false)
+    } else {
+        Err(CoreError::Codec("expected WBSI/WBS2 tag".to_owned()))
+    }
+}
+
+fn read_v2_subblock_lens(
+    cur: &mut WireCursor<'_>,
+    mask: u16,
+    is_v2: bool,
+) -> Result<Vec<usize>, CoreError> {
+    if !is_v2 {
+        return Ok(Vec::new());
+    }
+    let count = usize::try_from(mask.count_ones()).unwrap_or(0);
+    let mut lens = Vec::with_capacity(count);
+    for _ in 0..count {
+        lens.push(to_usize(cur.read_u32()?, "BSI sub-block length")?);
+    }
+    Ok(lens)
+}
+
 /// Lazily extracts `(active, ref_pass)` at `pos_0based` from a serialized [`CallabilityPlane`]
-/// payload (`window | u32_len(WBSI)`), skipping the 15 untouched `4 kb` `WBSI` sub-blocks and
+/// payload (`window | u32_len(WBSI/WBS2)`), skipping the 15 untouched `4 kb` sub-blocks and
 /// evaluating directly on [`StripeBitset`] without intermediate Roaring allocations.
 pub(crate) fn decode_lazy_callability_at(
     cur: &mut WireCursor<'_>,
@@ -409,9 +440,7 @@ pub(crate) fn decode_lazy_callability_at(
         return Ok(());
     }
     let mut bcur = WireCursor::new(raw);
-    if bcur.read_array::<4>()? != *b"WBSI" {
-        return Err(CoreError::Codec("expected WBSI tag".to_owned()));
-    }
+    let is_v2 = parse_wbsi_tag(bcur.read_array::<4>()?)?;
     let active_bytes = read_varint_slice(&mut bcur)?;
     if active_bytes == EMPTY_PORTABLE_ROARING {
         active_out.clear_all();
@@ -430,11 +459,19 @@ pub(crate) fn decode_lazy_callability_at(
             "in-scope BSI window without present sub-blocks".to_owned(),
         ));
     }
+    let mut lens_iter = read_v2_subblock_lens(&mut bcur, mask, is_v2)?.into_iter();
     let target_idx = usize::from(offset) / 4096;
     let mut target_body: Option<&[u8]> = None;
     for i in 0..SUBBLOCKS_PER_WINDOW {
         if (mask >> i) & 1 == 1 {
-            let body = bcur.read_bytes_u32()?;
+            let body = if is_v2 {
+                let len = lens_iter
+                    .next()
+                    .ok_or_else(|| CoreError::Codec("missing BSI v2 sub-block len".to_owned()))?;
+                bcur.read_slice(len)?
+            } else {
+                bcur.read_bytes_u32()?
+            };
             if i == target_idx {
                 target_body = Some(body);
             }
@@ -448,7 +485,7 @@ pub(crate) fn decode_lazy_callability_at(
     eval_wbsi_subblock_into(body, target_idx, offset, min_band, active_out, ref_pass_out)
 }
 
-fn eval_wbsi_subblock_into(
+pub(crate) fn eval_wbsi_subblock_into(
     body: &[u8],
     target_idx: usize,
     offset: u16,
@@ -511,21 +548,14 @@ fn eval_wbsi_subblock_into(
 }
 
 fn read_varint_portable_bitmap(cur: &mut WireCursor<'_>) -> Result<Bitmap, CoreError> {
-    let len_u64 = cur.read_varint_u64()?;
-    let len = usize::try_from(len_u64).map_err(|_| CoreError::IntegerOverflow {
+    let len = usize::try_from(cur.read_varint_u64()?).map_err(|_| CoreError::IntegerOverflow {
         context: "portable bitmap length",
     })?;
     let bytes = cur.read_slice(len)?;
-    let bmp = Bitmap::try_deserialize::<Portable>(bytes)
-        .ok_or_else(|| CoreError::Codec("invalid portable Roaring bitmap".to_owned()))?;
+    let bmp = decode_portable_slice(bytes)?;
     if bmp.get_serialized_size_in_bytes::<Portable>() != bytes.len() {
         return Err(CoreError::Codec(
             "portable Roaring bitmap length mismatch".to_owned(),
-        ));
-    }
-    if bmp.maximum().is_some_and(|m| m >= STRIPE_WIDTH) {
-        return Err(CoreError::Codec(
-            "BSI bitmap subject exceeds stripe width".to_owned(),
         ));
     }
     Ok(bmp)
@@ -536,23 +566,30 @@ fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>, CoreError>
         return Ok(vec![blank_subblock(); SUBBLOCKS_PER_WINDOW]);
     }
     let mut cur = WireCursor::new(raw);
-    if cur.read_array::<4>()? != *b"WBSI" {
-        return Err(CoreError::Codec("invalid WBSI magic".to_owned()));
-    }
+    let is_v2 = parse_wbsi_tag(cur.read_array::<4>()?)?;
     let active = read_varint_portable_bitmap(&mut cur)?;
     let active_nonempty = !active.is_empty();
     let mask = cur.read_u16()?;
+    let mut lens_iter = read_v2_subblock_lens(&mut cur, mask, is_v2)?.into_iter();
     let mut out = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
     for i in 0..SUBBLOCKS_PER_WINDOW {
         if (mask >> i) & 1 == 0 {
             out.push(blank_subblock());
             continue;
         }
-        let mut sub = WireCursor::new(cur.read_bytes_u32()?);
+        let sub_bytes = if is_v2 {
+            let len = lens_iter
+                .next()
+                .ok_or_else(|| CoreError::Codec("missing BSI v2 sub-block len".to_owned()))?;
+            cur.read_slice(len)?
+        } else {
+            cur.read_bytes_u32()?
+        };
+        let mut sub = WireCursor::new(sub_bytes);
         let flags = sub.read_u8()?;
         let s0_stored = read_varint_portable_bitmap(&mut sub)?;
         let s1_stored = read_varint_portable_bitmap(&mut sub)?;
-        // In WBSI, flag bit k == 1 means stored directly; bit k == 0 means stored as `active \ plane`.
+        // In WBSI/WBS2, flag bit k == 1 means stored directly; bit k == 0 means `active \ plane`.
         let slice0 = PolarBitmap {
             is_complement: active_nonempty && (flags & 1 == 0),
             stored: s0_stored,

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use serde_json::json;
 use warptile_capsule::{GRAPH_CONTIG, WarpCapsuleReader};
-use warptile_catalog::{CallsetStatus, LocusQuery, RegionSiteSummary, WarptileEngine};
+use warptile_catalog::{LocusQuery, RegionSiteSummary, WarptileEngine};
 use warptile_core::{
     CallsetId, ConsequenceClass, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId,
     ModalitySlot, STRIPE_WIDTH, SexKaryotype, VariantClass,
@@ -26,8 +26,9 @@ use crate::args::{
     AnArgs, BenchArgs, ExportArgs, ExportFormatArg, InspectArgs, QueryArgs, QueryModeArg,
 };
 use crate::bed_qc::apply_qc_overrides;
+use crate::cmd_export_vcz::{resolve_export_samples, run_export_vcz};
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
-use crate::store_meta::{SampleEntry, StoreMeta};
+use crate::store_meta::StoreMeta;
 
 /// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
 ///
@@ -38,7 +39,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
     let contig = resolve_query_contig(&args.contig, &meta.contigs)?;
     let class = VariantClass::from(args.class);
 
-    match args.mode {
+    let mut out = match args.mode {
         QueryModeArg::Carriers => {
             let alleles = if let Some(hex) = &args.allele {
                 vec![decode_uid_hex(hex)?]
@@ -64,23 +65,23 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
                     "carriers": carriers,
                 }));
             }
-            Ok(json!({
+            json!({
                 "mode": "carriers",
                 "contig": args.contig,
                 "pos_0based": args.pos,
                 "results": results,
-            }))
+            })
         }
         QueryModeArg::Witnesses => {
             let allele = args.allele.as_deref().map(decode_uid_hex).transpose()?;
             let hits = engine.query_subthreshold_witnesses(contig, args.pos, allele);
-            Ok(json!({
+            json!({
                 "mode": "witnesses",
                 "contig": args.contig,
                 "pos_0based": args.pos,
                 "witness_count": hits.len(),
                 "witnesses": hits,
-            }))
+            })
         }
         QueryModeArg::Consequence => {
             let cons = args.consequence.ok_or_else(|| {
@@ -93,17 +94,19 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
                 ConsequenceClass::from(cons),
             );
             let hexes: Vec<String> = alleles.iter().map(encode_uid_hex).collect();
-            Ok(json!({
+            json!({
                 "mode": "consequence",
                 "contig": args.contig,
                 "start_0based": args.start,
                 "end_0based_excl": args.end,
                 "count": hexes.len(),
                 "alleles": hexes,
-            }))
+            })
         }
-        QueryModeArg::Summary => run_region_summary(&engine, &mut meta, contig, class, args),
-    }
+        QueryModeArg::Summary => run_region_summary(&engine, &mut meta, contig, class, args)?,
+    };
+    attach_range_fetch_stats(&mut out, &engine);
+    Ok(out)
 }
 
 /// Executes `warptile an` computing Three-Factor `AN`/`AC`/`*` + cross-technology concordance.
@@ -136,6 +139,7 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
         query = query.with_allele(uid);
     }
     let result = engine.query_locus_an(&query)?;
+    let (range_requests, range_bytes_fetched) = engine.range_fetch_stats();
     Ok(json!({
         "contig": args.contig,
         "pos_0based": args.pos,
@@ -152,10 +156,12 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
         "resolved_by_modality": result.resolved_by_modality,
         "somatic_hits": result.somatic,
         "concordance": result.concordance,
+        "range_requests": range_requests,
+        "range_bytes_fetched": range_bytes_fetched,
     }))
 }
 
-/// Executes `warptile export` (`vcf`, `bcf`, `arrow-json`, or `pgen`).
+/// Executes `warptile export` (`vcf`, `bcf`, `arrow-json`, `pgen`, or `vcz`).
 ///
 /// # Errors
 /// Propagates capsule read, header template lookup, export encoding, or file write errors.
@@ -191,6 +197,7 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
             meta.ensure_samples_loaded()?;
             export_pgen(&engine, &meta, args)
         }
+        ExportFormatArg::Vcz => run_export_vcz(&engine, &mut meta, args),
     }
 }
 
@@ -531,31 +538,20 @@ async fn export_arrow_json(
     }))
 }
 
+fn attach_range_fetch_stats(out: &mut serde_json::Value, engine: &WarptileEngine) {
+    let (range_requests, range_bytes_fetched) = engine.range_fetch_stats();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("range_requests".to_owned(), json!(range_requests));
+        obj.insert("range_bytes_fetched".to_owned(), json!(range_bytes_fetched));
+    }
+}
+
 fn export_pgen(
     engine: &WarptileEngine,
     meta: &StoreMeta,
     args: &ExportArgs,
 ) -> Result<serde_json::Value, CoreError> {
-    let mut sample_entries = meta.sorted_samples();
-    if sample_entries.is_empty() {
-        let mut ids: Vec<GlobalSubjectId> = engine
-            .callsets()
-            .filter_map(|(_, c)| (c.status == CallsetStatus::Active).then_some(c.subject))
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        for sid in ids {
-            let k = engine.subject_karyotype(sid);
-            sample_entries.push((
-                sid,
-                SampleEntry {
-                    subject_id: sid.0,
-                    sample_name: format!("S{}", sid.0),
-                    karyotype: k,
-                },
-            ));
-        }
-    }
+    let sample_entries = resolve_export_samples(engine, meta);
     let mut subject_to_idx: BTreeMap<GlobalSubjectId, u32> = BTreeMap::new();
     let mut samples: Vec<PgenSample> = Vec::with_capacity(sample_entries.len());
     for (idx, (sid, entry)) in sample_entries.into_iter().enumerate() {

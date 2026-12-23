@@ -6,7 +6,7 @@
 //! sites in the `64 kb` window.
 
 use croaring::{Bitmap, Portable};
-use warptile_codec::{CommonPlaneBlock, RarePlaneCodec, RareSiteEntry, SpanningDeletionPlane};
+use warptile_codec::{CommonPlaneBlock, RareMiniBlock, RareSiteEntry, SpanningDeletionPlane};
 use warptile_core::wire::WireCursor;
 use warptile_core::{
     CallabilityBand, CoreError, LocalSubjectId, ModalitySlot, PloidyException, SubjectStripeId,
@@ -15,11 +15,11 @@ use warptile_core::{
 
 use crate::bitset::StripeBitset;
 use crate::callability::decode_lazy_callability_at;
+use crate::planes_wire::{parse_wstp_full, slice_block};
+use crate::range_read::strip_section_subtoc;
+use crate::supertile::FLAG_SECTION_SUBTOC;
 use crate::supertile_view::SuperTileView;
-use crate::wirefmt::{check_local_bitmap, read_count, to_usize};
-
-const SITES_WIRE_TAG: [u8; 4] = *b"WSTP";
-const FLAG_ORDER_ASCENDING: u8 = 1 << 0;
+use crate::wirefmt::{check_local_bitmap, read_count};
 
 /// One allele's decoded carrier and attribute bitplanes at a single queried locus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,46 +133,18 @@ fn decode_target_sites(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    let mut cur = WireCursor::new(sites_slice);
-    if cur.read_array::<4>()? != SITES_WIRE_TAG {
-        return Err(CoreError::Codec("invalid site section magic".to_owned()));
-    }
-    let flags = cur.read_u8()?;
-    if flags & !FLAG_ORDER_ASCENDING != 0 {
-        return Err(CoreError::Codec(format!("unknown site flags {flags:#04x}")));
-    }
-    if flags & FLAG_ORDER_ASCENDING == 0 {
-        let n = read_count(&mut cur, 4, "site order count")?;
-        let _ = cur.read_slice(n.saturating_mul(4))?;
-    }
-    let empty_count = read_count(&mut cur, 4, "empty site count")?;
-    let _ = cur.read_slice(empty_count.saturating_mul(4))?;
-
-    let common_blocks = read_count(&mut cur, 16, "common block count")?;
-    let mut matched_blocks: Vec<(u32, u32)> = Vec::new();
-    for _ in 0..common_blocks {
-        let first = cur.read_u32()?;
-        let last = cur.read_u32()?;
-        let off = cur.read_u32()?;
-        let len = cur.read_u32()?;
-        if wanted.iter().any(|&idx| first <= idx && idx <= last) {
-            matched_blocks.push((off, len));
-        }
-    }
-    let common_payload = cur.read_bytes_u32()?;
+    let parsed = parse_wstp_full(sites_slice)?;
+    let common_payload = sites_slice
+        .get(parsed.common_payload_off..parsed.common_payload_off + parsed.common_payload_len)
+        .ok_or_else(|| CoreError::Codec("common payload out of bounds".to_owned()))?;
 
     let mut out: Vec<(u32, SitePosting)> = Vec::with_capacity(wanted.len());
-    for (off, len) in matched_blocks {
-        let start = to_usize(off, "common block offset")?;
-        let end = start
-            .checked_add(to_usize(len, "common block len")?)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "common block end",
-            })?;
-        let slice = common_payload.get(start..end).ok_or_else(|| {
-            CoreError::Codec("common block directory out of payload bounds".to_owned())
-        })?;
-        let block = CommonPlaneBlock::decode_wire(slice)?;
+    for &(first, last, off, len) in &parsed.common_dir {
+        if !wanted.iter().any(|&idx| first <= idx && idx <= last) {
+            continue;
+        }
+        let block =
+            CommonPlaneBlock::decode_wire(slice_block(common_payload, off, len, "common block")?)?;
         for &idx in wanted {
             if let Some(site) = block.site(idx) {
                 out.push((
@@ -189,16 +161,24 @@ fn decode_target_sites(
         }
     }
 
-    let rare_count = read_count(&mut cur, 1, "rare site count")?;
-    if rare_count > 0 && out.len() < wanted.len() {
-        let _ = cur.read_slice(rare_count.div_ceil(8))?;
-        let rare_payload = cur.read_bytes_u32()?;
+    if parsed.rare_count > 0 && out.len() < wanted.len() {
+        let rare_payload = sites_slice
+            .get(parsed.rare_payload_off..parsed.rare_payload_off + parsed.rare_payload_len)
+            .ok_or_else(|| CoreError::Codec("rare payload out of bounds".to_owned()))?;
         for &idx in wanted {
             if out.iter().any(|&(found, _)| found == idx) {
                 continue;
             }
-            if let Some(entry) = RarePlaneCodec::lookup(rare_payload, idx)? {
-                out.push((idx, SitePosting::from_rare_entry(&entry)));
+            let r_idx = parsed
+                .rare_dir
+                .partition_point(|&(_, last, _, _)| last < idx);
+            if let Some(&(first, _, off, len)) = parsed.rare_dir.get(r_idx)
+                && first <= idx
+            {
+                let mb = slice_block(rare_payload, off, len, "rare mini-block")?;
+                if let Some(entry) = RareMiniBlock::lookup_in_wire(mb, idx)? {
+                    out.push((idx, SitePosting::from_rare_entry(&entry)));
+                }
             }
         }
     }
@@ -330,8 +310,9 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         let Some(slice) = self.section_slice(stripe, modality) else {
             return Ok(None);
         };
+        let body = strip_section_subtoc(slice, self.header().flags & FLAG_SECTION_SUBTOC != 0)?;
         decode_locus_slice_from_wire(
-            slice,
+            body,
             stripe,
             modality,
             self.window(),

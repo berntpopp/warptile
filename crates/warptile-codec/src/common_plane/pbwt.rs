@@ -11,11 +11,11 @@ use crate::wire_ext::{
 };
 
 const STRIPE_WORDS: usize = 1024;
-const SUBSET_EMPTY: u8 = 0;
-const SUBSET_FULL: u8 = 1;
-const SUBSET_DEFICIT: u8 = 2;
-const SUBSET_DIRECT: u8 = 3;
-const SUBSET_RANK_BITS: u8 = 4;
+pub(super) const SUBSET_EMPTY: u8 = 0;
+pub(super) const SUBSET_FULL: u8 = 1;
+pub(super) const SUBSET_DEFICIT: u8 = 2;
+pub(super) const SUBSET_DIRECT: u8 = 3;
+pub(super) const SUBSET_RANK_BITS: u8 = 4;
 
 #[inline]
 fn set_word_bit(words: &mut [u64], bit_idx: u32) {
@@ -400,6 +400,56 @@ pub(super) fn read_subset_plane(
                 return Err(codec_err(format!("non-canonical {name} rank plane")));
             }
             Ok(bm)
+        }
+        other => Err(codec_err(format!("invalid {name} subset mode {other}"))),
+    }
+}
+
+pub(super) fn decode_rank_bits_subset(
+    cur: &mut WireCursor<'_>,
+    carriers: &Bitmap,
+    name: &str,
+) -> Result<Bitmap, CoreError> {
+    let k = usize::try_from(carriers.cardinality()).unwrap_or(0);
+    let raw = cur.read_slice(k.div_ceil(8))?;
+    let rem = k % 8;
+    if rem != 0 && raw.last().is_some_and(|&b| (b >> rem) != 0) {
+        return Err(codec_err(format!(
+            "non-zero padding bits in {name} rank plane"
+        )));
+    }
+    let carrier_ids = carriers.to_vec();
+    let mut selected = Vec::with_capacity(k / 2);
+    for (rank, &id) in carrier_ids.iter().enumerate() {
+        if raw
+            .get(rank / 8)
+            .is_some_and(|&b| ((b >> (rank % 8)) & 1) == 1)
+        {
+            selected.push(id);
+        }
+    }
+    let bm = Bitmap::of(&selected);
+    if bm.is_empty() || bm.cardinality() == carriers.cardinality() {
+        return Err(codec_err(format!("non-canonical {name} rank plane")));
+    }
+    Ok(bm)
+}
+
+pub(super) fn skip_subset_plane(
+    cur: &mut WireCursor<'_>,
+    carrier_count: usize,
+    name: &str,
+) -> Result<(), CoreError> {
+    match cur.read_u8()? {
+        SUBSET_EMPTY | SUBSET_FULL => Ok(()),
+        SUBSET_DEFICIT | SUBSET_DIRECT => {
+            let len = read_varint_usize(cur, "subset bitmap length")?;
+            let _ = cur.read_slice(len)?;
+            Ok(())
+        }
+        SUBSET_RANK_BITS => {
+            let _ = cur.read_slice(carrier_count.div_ceil(8))?;
+            Ok(())
         }
         other => Err(codec_err(format!("invalid {name} subset mode {other}"))),
     }

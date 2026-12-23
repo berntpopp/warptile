@@ -36,7 +36,7 @@ pub enum Command {
     An(AnArgs),
     /// Attach or update [`ConsequenceClass`] annotations on `AlleleUid`s.
     Annotate(AnnotateArgs),
-    /// Export `vcf`, `bcf`, `arrow-json`, or `pgen` (`.pgen`/`.pvar`/`.psam`).
+    /// Export `vcf`, `bcf`, `arrow-json`, `pgen` (`.pgen`/`.pvar`/`.psam`), or `vcz` (VCF Zarr v2).
     Export(ExportArgs),
     /// Compact eligible (`>= 5%` tombstone) or explicitly specified stripes.
     Compact(CompactArgs),
@@ -44,6 +44,10 @@ pub enum Command {
     Inspect(InspectArgs),
     /// Run an in-process `StripeCascadeBenchUnit` cascade micro-benchmark.
     Bench(BenchArgs),
+    /// Compute compressive multi-trait batch Polygenic Risk Scores (`X · W`) over `.wtl` tiles.
+    Prs(crate::args_analytics::PrsArgs),
+    /// Compute compressive multi-trait GWAS sufficient statistics (`X^T · Y`) over `.wtl` tiles.
+    Gwas(crate::args_analytics::GwasArgs),
 }
 
 /// Shared store URI/path and `WARPENC1` envelope-keyring flags across store commands.
@@ -287,10 +291,10 @@ pub struct ExportArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Output format (`vcf`, `bcf`, `arrow-json`, `pgen`).
+    /// Output format (`vcf`, `bcf`, `arrow-json`, `pgen`, `vcz`).
     #[arg(long, value_enum)]
     pub format: ExportFormatArg,
-    /// Output file path (or output prefix for `--format pgen`).
+    /// Output file path (output prefix for `--format pgen`, or directory for `--format vcz`).
     #[arg(long, visible_alias = "output-prefix")]
     pub output: PathBuf,
     /// Optional `CallsetId` for lossless single-callset export (omit for cohort export).
@@ -302,6 +306,9 @@ pub struct ExportArgs {
     /// Optional comma-separated column names for `arrow-json` projection.
     #[arg(long, value_delimiter = ',')]
     pub fields: Vec<String>,
+    /// Optional IEEE-754 mantissa `BitRound` kept bits (`1..=23`) for `call_DS` in `--format vcz`.
+    #[arg(long)]
+    pub bitround: Option<u8>,
 }
 
 /// Arguments for `warptile compact`.
@@ -498,6 +505,8 @@ pub enum ExportFormatArg {
     ArrowJson,
     /// PLINK 2 `.pgen` / `.pvar` / `.psam` fileset.
     Pgen,
+    /// VCF Zarr v2 (`vcz`) directory store.
+    Vcz,
 }
 
 /// Variant class selector for precedence order.

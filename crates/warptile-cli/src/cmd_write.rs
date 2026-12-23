@@ -266,8 +266,21 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
-    let affected_cids = collect_affected_callset_ids(&engine, args);
-    let candidates = collect_callset_allele_uids(&engine, cryptor_ref, &affected_cids).await;
+
+    let will_inplace_scrub = args.callset_id.is_none()
+        && args.shred_subject.is_some_and(|sid| {
+            GlobalSubjectId(sid)
+                .stripe_id()
+                .is_ok_and(|st| engine.stripe_vector(st).is_some())
+                && engine.inspect_summary().wal_entries == 0
+        });
+    let candidates = if will_inplace_scrub {
+        None
+    } else {
+        let affected_cids = collect_affected_callset_ids(&engine, args);
+        collect_callset_allele_uids(&engine, cryptor_ref, &affected_cids).await
+    };
+
     let mut deleted_callset = None;
     let mut shredded_subject = None;
     let mut newly_shredded = false;
@@ -279,12 +292,22 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     }
     let pruned_alleles = if let Some(sid) = args.shred_subject {
         let subject = GlobalSubjectId(sid);
-        newly_shredded = engine.shred_and_scrub_subject(subject).await?;
+        let (newly, report_pruned) = engine.shred_and_scrub_subject_with_report(subject).await?;
+        newly_shredded = newly;
         gc_deleted_objects = engine.gc_unreferenced_objects().await?;
         shredded_subject = Some(sid);
-        match candidates.as_ref() {
-            Some(cands) => meta.scrub_subject_with_candidates(&engine, subject, Some(cands))?,
-            None => meta.scrub_subject(&engine, subject)?,
+        if (will_inplace_scrub || !report_pruned.is_empty()) && args.callset_id.is_none() {
+            if engine.known_stripes().len() <= 1 || report_pruned.is_empty() {
+                meta.scrub_subject_with_pruned_alleles(subject, &report_pruned)?
+            } else {
+                let cand_set: HashSet<AlleleUid> = report_pruned.into_iter().collect();
+                meta.scrub_subject_with_candidates(&engine, subject, Some(&cand_set))?
+            }
+        } else {
+            match candidates.as_ref() {
+                Some(cands) => meta.scrub_subject_with_candidates(&engine, subject, Some(cands))?,
+                None => meta.scrub_subject(&engine, subject)?,
+            }
         }
     } else {
         let _ = engine.flush().await?;

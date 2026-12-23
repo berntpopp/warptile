@@ -29,3 +29,7 @@ proptest.workspace = true
 [[bench]]
 name = "billion_subject_cascade"
 harness = false
+
+[[bench]]
+name = "wave4_kernels"
+harness = false

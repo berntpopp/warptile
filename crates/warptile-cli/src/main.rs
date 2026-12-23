@@ -2,14 +2,21 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod args_analytics;
 mod bed_qc;
+mod cmd_analytics;
 mod cmd_bench;
+mod cmd_export_vcz;
 mod cmd_ingest;
 mod cmd_read;
 mod cmd_write;
 mod store_lock;
 mod store_meta;
 mod store_meta_bin;
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::process::ExitCode;
 
@@ -55,6 +62,8 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Compact(args) => cmd_write::run_compact(&args).await,
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
         Command::Bench(args) => cmd_read::run_bench(&args).await,
+        Command::Prs(args) => cmd_analytics::run_prs(&args).await,
+        Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
     }
 }
 

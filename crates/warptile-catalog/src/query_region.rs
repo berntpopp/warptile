@@ -100,8 +100,18 @@ impl WarptileEngine {
             let has_wal = ctx.wal.has_entries(window, stripe);
             let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
             if !has_wal && let Some(sref) = tile_ref {
-                let view = ctx.tile_cache.get_or_load_view(sref)?;
-                for (_, ta) in view.alleles_at_pos(pos_0based)? {
+                let tile_alleles = if let Some(view) =
+                    ctx.tile_cache.get_cached_view(&sref.object_key)
+                {
+                    view.alleles_at_pos(pos_0based)?
+                } else if sref.byte_len > crate::tile_range_cache::PARTIAL_FETCH_MIN_TILE_BYTES {
+                    let cached_prefix = ctx.tile_cache.get_or_fetch_prefix(sref)?;
+                    cached_prefix.index.alleles_at_pos(pos_0based)?
+                } else {
+                    let view = ctx.tile_cache.get_or_load_view(sref)?;
+                    view.alleles_at_pos(pos_0based)?
+                };
+                for (_, ta) in tile_alleles {
                     if allele_linear_locus(&ta.uid)
                         .is_some_and(|(c, p, _)| c == contig && p == pos_0based)
                     {

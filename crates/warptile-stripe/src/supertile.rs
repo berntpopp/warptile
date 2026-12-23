@@ -34,6 +34,8 @@ pub const WTL_HEADER_LEN: usize = 64;
 pub const FLAG_SOMATIC: u16 = 1 << 0;
 /// Header flag: `chrM` heteroplasmy planes present.
 pub const FLAG_HETEROPLASMY: u16 = 1 << 1;
+/// Header flag: every germline section begins with a 32-byte `WSEC` sub-TOC.
+pub const FLAG_SECTION_SUBTOC: u16 = 1 << 2;
 
 pub(crate) const TOC_TAG: [u8; 4] = *b"WTOC";
 pub(crate) const TOC_WIRE_LEN: usize = 32;
@@ -107,7 +109,7 @@ impl SuperTileHeader {
                 "non-zero reserved header bytes".to_owned(),
             ));
         }
-        if header.flags & !(FLAG_SOMATIC | FLAG_HETEROPLASMY) != 0 {
+        if header.flags & !(FLAG_SOMATIC | FLAG_HETEROPLASMY | FLAG_SECTION_SUBTOC) != 0 {
             return Err(CoreError::Codec(format!(
                 "unknown header flags {:#06x}",
                 header.flags
@@ -366,7 +368,7 @@ impl SuperTile {
             .map(|(s, _)| *s)
             .chain(self.somatic.iter().map(SomaticPlane::stripe))
             .collect();
-        let mut flags = 0;
+        let mut flags = FLAG_SECTION_SUBTOC;
         if !self.somatic.is_empty() {
             flags |= FLAG_SOMATIC;
         }

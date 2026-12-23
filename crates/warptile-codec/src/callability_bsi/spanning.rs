@@ -181,6 +181,24 @@ impl SpanningDeletionPlane {
         self.transitions.get(sub_block).map_or(0, Vec::len)
     }
 
+    /// Removes `shredded` subjects in place from all checkpoints and `XOR` transitions.
+    pub fn scrub_subjects(&mut self, shredded: &Bitmap) {
+        if shredded.is_empty() || self.is_empty() {
+            return;
+        }
+        for [het, hom] in &mut self.checkpoints {
+            het.andnot_inplace(shredded);
+            hom.andnot_inplace(shredded);
+        }
+        for block_transitions in &mut self.transitions {
+            for t in block_transitions.iter_mut() {
+                t.delta[0].andnot_inplace(shredded);
+                t.delta[1].andnot_inplace(shredded);
+            }
+            block_transitions.retain(|t| !t.delta[0].is_empty() || !t.delta[1].is_empty());
+        }
+    }
+
     /// Serializes the plane; an empty plane produces zero bytes.
     ///
     /// # Errors

@@ -169,7 +169,15 @@ impl QueryContext<'_> {
                         &mut out,
                         &mut discordant,
                     )?;
-                } else {
+                } else if !self.try_resolve_cold_tile_stripe_partial(
+                    locus,
+                    query.order(),
+                    stripe,
+                    sref,
+                    sc,
+                    &mut out,
+                    &mut discordant,
+                )? {
                     let view = self.tile_cache.get_or_load_view(sref)?;
                     self.resolve_cold_tile_stripe(
                         locus,

@@ -26,129 +26,19 @@ use warptile_core::{
 };
 
 use crate::wire_ext::{
-    codec_err, ensure_subject_bound, expect_tag, read_bitmap, read_subject_bitmap, write_bitmap,
-    write_tag,
+    codec_err, ensure_subject_bound, read_bitmap, read_subject_bitmap, write_bitmap, write_tag,
 };
 use spanning::LocusPloidyMasks;
+pub(crate) use timeline::resolve_segments;
 use timeline::{
     PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, SubjectSegments, Timeline,
     apply_plane_transitions, apply_transitions, decode_transitions, empty_planes,
-    encode_transitions, subblock_of,
+    encode_transitions, intersect_ranges, subblock_of,
 };
+pub use timeline::{clip_interval_to_window, scope_window_ranges};
 
 const BSI_TAG: [u8; 4] = *b"WBSI";
-
-/// Clips a genomic `[start, end)` interval to `window`, returning window-relative offsets.
-///
-/// # Errors
-/// Returns [`CoreError::InvalidInterval`] if `start > end`.
-pub fn clip_interval_to_window(
-    window: WindowId,
-    start_0based: u32,
-    end_0based_excl: u32,
-) -> Result<Option<(u32, u32)>, CoreError> {
-    if start_0based > end_0based_excl {
-        return Err(CoreError::InvalidInterval {
-            start: start_0based,
-            end: end_0based_excl,
-        });
-    }
-    let win_start = window.start_pos_0based();
-    let win_end = window.end_pos_0based();
-    let s = u64::from(start_0based).max(win_start);
-    let e = u64::from(end_0based_excl).min(win_end);
-    if s >= e {
-        return Ok(None);
-    }
-    let rel = |v: u64| {
-        u32::try_from(v - win_start).map_err(|_| CoreError::IntegerOverflow {
-            context: "window-relative offset",
-        })
-    };
-    Ok(Some((rel(s)?, rel(e)?)))
-}
-
-/// Returns the sorted, merged window-relative `[start, end)` ranges covered by `scope`.
-///
-/// # Errors
-/// Returns [`CoreError::InvalidInterval`] for a scope interval with `start > end`.
-pub fn scope_window_ranges(
-    scope: &AssayScope,
-    window: WindowId,
-) -> Result<Vec<(u32, u32)>, CoreError> {
-    let mut ranges = match scope {
-        AssayScope::FullGenome => return Ok(vec![(0, WINDOW_SIZE_BP)]),
-        AssayScope::Empty => return Ok(Vec::new()),
-        AssayScope::Intervals(intervals) => {
-            let mut out = Vec::new();
-            for &(contig, start, end) in intervals {
-                if contig == window.contig
-                    && let Some(r) = clip_interval_to_window(window, start, end)?
-                {
-                    out.push(r);
-                }
-            }
-            out
-        }
-    };
-    ranges.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-    for (s, e) in ranges {
-        match merged.last_mut() {
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            _ => merged.push((s, e)),
-        }
-    }
-    Ok(merged)
-}
-
-/// Resolves overlapping `(start, end, state)` pieces into disjoint segments via `resolve`,
-/// which maps per-state coverage counts (`counts[s]` for state `s`) to the effective state.
-pub(crate) fn resolve_segments(
-    pieces: &[(u32, u32, u8)],
-    resolve: impl Fn(&[u32; 4]) -> u8,
-) -> Vec<(u32, u32, u8)> {
-    let mut events: Vec<(u32, u8, bool)> = Vec::with_capacity(pieces.len() * 2);
-    for &(s, e, st) in pieces {
-        if s < e {
-            events.push((s, st, true));
-            events.push((e, st, false));
-        }
-    }
-    events.sort_unstable();
-    let mut counts = [0_u32; 4];
-    let mut out: Vec<(u32, u32, u8)> = Vec::new();
-    let mut idx = 0;
-    while let Some(&(pos, _, _)) = events.get(idx) {
-        while let Some(&(p, st, open)) = events.get(idx)
-            && p == pos
-        {
-            if let Some(c) = counts.get_mut(usize::from(st)) {
-                *c = if open { *c + 1 } else { c.saturating_sub(1) };
-            }
-            idx += 1;
-        }
-        let state = resolve(&counts);
-        if let Some(&(next, _, _)) = events.get(idx)
-            && state != 0
-        {
-            match out.last_mut() {
-                Some(last) if last.1 == pos && last.2 == state => last.1 = next,
-                _ => out.push((pos, next, state)),
-            }
-        }
-    }
-    out
-}
-
-fn intersect_ranges(s: u32, e: u32, ranges: &[(u32, u32)], mut emit: impl FnMut(u32, u32)) {
-    for &(rs, re) in ranges {
-        let (a, b) = (s.max(rs), e.min(re));
-        if a < b {
-            emit(a, b);
-        }
-    }
-}
+const BSI_V2_TAG: [u8; 4] = *b"WBS2";
 
 /// Builder collecting per-subject reference-block intervals for one window.
 #[derive(Debug, Clone)]
@@ -472,7 +362,51 @@ impl ComplementBsiWindow {
             .sum()
     }
 
-    /// Serializes the window; out-of-scope windows produce zero bytes.
+    /// Removes `shredded` subjects in place from `active`, all `4 kb` complement/direct
+    /// checkpoints (re-balancing polarity if needed), and all sparse `XOR` transitions.
+    pub fn scrub_subjects(&mut self, shredded: &Bitmap) {
+        if shredded.is_empty() || !self.in_scope() {
+            return;
+        }
+        self.active.andnot_inplace(shredded);
+        if self.active.is_empty() {
+            *self = Self::out_of_scope();
+            return;
+        }
+        let active_count = self.active.cardinality();
+        for block in &mut self.sub_blocks {
+            if !block.present {
+                continue;
+            }
+            for (k, plane) in block.stored.iter_mut().enumerate() {
+                plane.andnot_inplace(shredded);
+                let is_direct = block.is_complement.get(k).copied().unwrap_or(false);
+                let raw_count = if is_direct {
+                    plane.cardinality()
+                } else {
+                    active_count.saturating_sub(plane.cardinality())
+                };
+                let deficit_count = active_count.saturating_sub(raw_count);
+                let want_direct = deficit_count.saturating_mul(2) > active_count;
+                if want_direct != is_direct {
+                    *plane = self.active.andnot(plane);
+                    if let Some(flag) = block.is_complement.get_mut(k) {
+                        *flag = want_direct;
+                    }
+                }
+            }
+            for t in &mut block.transitions {
+                t.delta[0].andnot_inplace(shredded);
+                t.delta[1].andnot_inplace(shredded);
+            }
+            block
+                .transitions
+                .retain(|t| !t.delta[0].is_empty() || !t.delta[1].is_empty());
+        }
+    }
+
+    /// Serializes the window (`WBS2` upfront sub-block length table); out-of-scope windows
+    /// produce zero bytes.
     ///
     /// # Errors
     /// Returns a framing error if any length overflows.
@@ -480,35 +414,40 @@ impl ComplementBsiWindow {
         if !self.in_scope() {
             return Ok(Vec::new());
         }
-        let mut w = WireWriter::new();
-        write_tag(&mut w, BSI_TAG);
-        write_bitmap(&mut w, &self.active)?;
         let mut mask = 0_u16;
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        let mut start = 0_u32;
         for (i, block) in self.sub_blocks.iter().enumerate() {
             if block.present {
                 mask |= 1 << i;
-            }
-        }
-        w.write_u16(mask);
-        let mut start = 0_u32;
-        for block in &self.sub_blocks {
-            if block.present {
                 let mut body = WireWriter::new();
                 let [c0, c1] = block.is_complement;
-                let flags = u8::from(c0) | (u8::from(c1) << 1);
-                body.write_u8(flags);
+                body.write_u8(u8::from(c0) | (u8::from(c1) << 1));
                 for plane in &block.stored {
                     write_bitmap(&mut body, plane)?;
                 }
                 encode_transitions(&mut body, &block.transitions, start)?;
-                w.write_bytes_u32(body.as_slice())?;
+                bodies.push(body.into_bytes());
             }
             start += SUBBLOCK_SIZE_BP;
+        }
+        let mut w = WireWriter::new();
+        write_tag(&mut w, BSI_V2_TAG);
+        write_bitmap(&mut w, &self.active)?;
+        w.write_u16(mask);
+        for body in &bodies {
+            let len = u32::try_from(body.len()).map_err(|_| CoreError::IntegerOverflow {
+                context: "BSI sub-block length",
+            })?;
+            w.write_u32(len);
+        }
+        for body in &bodies {
+            w.write_raw(body);
         }
         Ok(w.into_bytes())
     }
 
-    /// Parses a window written by [`Self::encode_wire`] (empty input = out of scope).
+    /// Parses a window written by [`Self::encode_wire`] (`WBS2` or legacy `WBSI`; empty = out of scope).
     ///
     /// # Errors
     /// Returns a wire or codec error for malformed input.
@@ -517,18 +456,47 @@ impl ComplementBsiWindow {
             return Ok(Self::out_of_scope());
         }
         let mut cur = WireCursor::new(bytes);
-        expect_tag(&mut cur, BSI_TAG)?;
+        let tag = cur.read_array::<4>()?;
+        let is_v2 = match tag {
+            t if t == BSI_V2_TAG => true,
+            t if t == BSI_TAG => false,
+            other => {
+                return Err(codec_err(format!(
+                    "BSI tag mismatch: expected WBSI/WBS2, found {other:?}"
+                )));
+            }
+        };
         let active = read_bitmap(&mut cur)?;
         ensure_subject_bound(&active, STRIPE_WIDTH)?;
         let mask = cur.read_u16()?;
         if mask == 0 {
             return Err(codec_err("in-scope BSI window without present sub-blocks"));
         }
+        let mut v2_lens = Vec::new();
+        if is_v2 {
+            let count = usize::try_from(mask.count_ones()).unwrap_or(0);
+            v2_lens.reserve(count);
+            for _ in 0..count {
+                let len =
+                    usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
+                        context: "BSI sub-block length",
+                    })?;
+                v2_lens.push(len);
+            }
+        }
+        let mut lens_iter = v2_lens.into_iter();
         let mut sub_blocks = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
         let mut start = 0_u32;
         for i in 0..SUBBLOCKS_PER_WINDOW {
             if (mask >> i) & 1 == 1 {
-                let body = cur.read_bytes_u32()?;
+                let body = if is_v2 {
+                    let len = lens_iter
+                        .next()
+                        .ok_or_else(|| codec_err("missing BSI v2 sub-block length"))?;
+                    cur.read_slice(len)?
+                } else {
+                    cur.read_bytes_u32()?
+                };
                 sub_blocks.push(Self::decode_sub_block(body, start, &active)?);
             } else {
                 sub_blocks.push(BsiSubBlock::absent());

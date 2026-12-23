@@ -17,7 +17,8 @@ use croaring::Bitmap;
 use warptile_codec::{
     AlleleSnvCodec, CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, ComplementBsiWindow,
     EpochDeltaStreamDecoder, EpochDeltaStreamEncoder, FsstSymbolTable, PostingEncoding,
-    RareCarrierCall, RarePlaneCodec, RareSiteEntry,
+    RareCarrierCall, RarePlaneCodec, RareSiteEntry, bitround_f32_slice, byte_shuffle,
+    byte_unshuffle,
 };
 use warptile_core::{
     AssayScope, CallabilityBand, CatalogEpochId, ContigId, LocalSubjectId, STRIPE_WIDTH,
@@ -165,22 +166,11 @@ fn build_common_dense_block(seed: u64, site_count: usize) -> CommonPlaneBlock {
         let founder = (rng.next_u32(8)) as u8;
         let run_len = 256 + (rng.next_u32(768) as usize);
         let end = (block_pos + run_len).min(STRIPE_WIDTH as usize);
-        for slot in &mut founder_of[block_pos..end] {
-            *slot = founder;
-        }
+        founder_of[block_pos..end].fill(founder);
         block_pos = end;
     }
     // Founder allele masks selecting ~2–3 of 8 founders per site (~16k–24k carriers).
-    let founder_masks: [u8; 8] = [
-        0b0000_0111,
-        0b0000_0111,
-        0b0001_1100,
-        0b0001_1100,
-        0b0010_0110,
-        0b0010_0110,
-        0b1100_0001,
-        0b0101_0100,
-    ];
+    let founder_masks: [u8; 8] = [0x07, 0x07, 0x1C, 0x1C, 0x26, 0x26, 0xC1, 0x54];
     let mut sites = Vec::with_capacity(site_count);
     for site_idx in 0..site_count {
         let mut carriers = Bitmap::new();
@@ -456,15 +446,11 @@ fn build_dna_indels(seed: u64, count: usize) -> Vec<Vec<u8>> {
         let motif = MOTIFS[(rng.next_u32(MOTIFS.len() as u32)) as usize];
         let copies = 4 + (rng.next_u32(16) as usize);
         let mut seq = Vec::with_capacity(motif.len() * copies + 12);
-        for _ in 0..4 {
-            seq.push(bases[(rng.next_u32(4)) as usize]);
-        }
+        seq.extend((0..4).map(|_| bases[(rng.next_u32(4)) as usize]));
         for _ in 0..copies {
             seq.extend_from_slice(motif);
         }
-        for _ in 0..4 {
-            seq.push(bases[(rng.next_u32(4)) as usize]);
-        }
+        seq.extend((0..4).map(|_| bases[(rng.next_u32(4)) as usize]));
         strings.push(seq);
     }
     strings
@@ -606,11 +592,48 @@ fn bench_complement_bsi(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_precompression_filters(c: &mut Criterion) {
+    const N: usize = STRIPE_WIDTH as usize;
+    let mut rng = SplitMix64(0x4001);
+    let u16_bytes: Vec<u8> = (0..N).flat_map(|_| rng.next_u16().to_le_bytes()).collect();
+    let floats: Vec<f32> = (0..N)
+        .map(|_| f32::from(rng.next_u16()) / 32_768.0_f32)
+        .collect();
+    let f32_bytes: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let shuf_2b = byte_shuffle(&u16_bytes, 2).unwrap();
+    let shuf_4b = byte_shuffle(&f32_bytes, 4).unwrap();
+    assert_eq!(byte_unshuffle(&shuf_2b, 2).unwrap(), u16_bytes);
+    assert_eq!(byte_unshuffle(&shuf_4b, 4).unwrap(), f32_bytes);
+
+    let mut group = c.benchmark_group("precompression_filters");
+    for (lane, raw, shuf) in [
+        (2_usize, &u16_bytes, &shuf_2b),
+        (4_usize, &f32_bytes, &shuf_4b),
+    ] {
+        group.throughput(Throughput::Bytes(raw.len() as u64));
+        group.bench_with_input(BenchmarkId::new("byte_shuffle", lane), raw, |b, src| {
+            b.iter(|| byte_shuffle(black_box(src), lane).unwrap());
+        });
+        group.bench_with_input(BenchmarkId::new("byte_unshuffle", lane), shuf, |b, src| {
+            b.iter(|| byte_unshuffle(black_box(src), lane).unwrap());
+        });
+    }
+    group.throughput(Throughput::Bytes(f32_bytes.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("bitround_f32_slice", "keep8_65k"),
+        &floats,
+        |b, vals| b.iter(|| bitround_f32_slice(black_box(vals), 8)),
+    );
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_sfs_postings,
     bench_snv_and_epoch_delta,
     bench_fsst_indels,
     bench_complement_bsi,
+    bench_precompression_filters,
 );
 criterion_main!(benches);

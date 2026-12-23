@@ -15,10 +15,11 @@ use warptile_core::{
     PrecedenceOrder, SubjectStripeId, SubthresholdWitness, SuperTileId, VariantClass, WindowId,
 };
 use warptile_stripe::{
-    BandInterval, BoundaryIndex, CallabilityPlane, CascadeConfig, FLAG_HETEROPLASMY, FLAG_SOMATIC,
-    HeteroplasmyEntry, LocusQuery, ModalitySection, PlaneKind, PloidyExceptionEntry, SitePlane,
-    SomaticPlane, StarEntry, StripeBitset, SuperTile, SuperTileBuilder, SuperTileHeader,
-    TargetedResolution, WTL_HEADER_LEN, WitnessEntry, gq_to_bin, register_spanning_variant,
+    BandInterval, BoundaryIndex, CallabilityPlane, CascadeConfig, FLAG_HETEROPLASMY,
+    FLAG_SECTION_SUBTOC, FLAG_SOMATIC, HeteroplasmyEntry, LocusQuery, ModalitySection, PlaneKind,
+    PloidyExceptionEntry, SitePlane, SomaticPlane, StarEntry, StripeBitset, SuperTile,
+    SuperTileBuilder, SuperTileHeader, TargetedResolution, WTL_HEADER_LEN, WitnessEntry, gq_to_bin,
+    register_spanning_variant,
 };
 
 const WIN_IDX: u32 = 10;
@@ -205,7 +206,7 @@ fn supertile_wire_round_trip_with_full_crc_verification() {
     let fx = fixture(true, true);
     let bytes = fx.tile.encode_wire().unwrap();
     let header = SuperTileHeader::decode(&bytes).unwrap();
-    assert_eq!(header.flags, FLAG_SOMATIC);
+    assert_eq!(header.flags, FLAG_SOMATIC | FLAG_SECTION_SUBTOC);
     assert_eq!(header.stripe_count, 2);
     assert_eq!(header.allele_count, 2);
     assert_eq!(header.boundary_surrogate_count, 1);
@@ -615,7 +616,7 @@ fn chrm_heteroplasmy_plane_round_trips_behind_header_flag() {
     let bytes = tile.encode_wire().unwrap();
     assert_eq!(
         SuperTileHeader::decode(&bytes).unwrap().flags,
-        FLAG_HETEROPLASMY
+        FLAG_HETEROPLASMY | FLAG_SECTION_SUBTOC
     );
     let back = SuperTile::decode_wire(&bytes).unwrap();
     let het = &back

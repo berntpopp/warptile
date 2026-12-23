@@ -2,6 +2,8 @@
 //! and [`WarptileEngine`] submissions.
 
 mod bulk;
+mod bulk_chunks;
+mod bulk_fast_alt;
 mod bulk_parse;
 mod bulk_stream;
 mod io_helpers;

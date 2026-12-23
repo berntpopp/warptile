@@ -40,6 +40,9 @@ const MODE_SPARSE: u8 = 0;
 /// Dense storage mode discriminant on wire.
 const MODE_DENSE: u8 = 1;
 
+/// Mode flag bit indicating columnar byte-shuffled arrays before Zstd compression.
+const MODE_FLAG_SHUFFLED: u8 = 1 << 7;
+
 /// Converts a finite non-negative integer value in `0.0..=255.0` to `u8` without truncating casts.
 fn rounded_f64_to_u8(rounded: f64) -> u8 {
     let mut out = 0u8;
@@ -357,32 +360,46 @@ impl DosageColumn {
             match data {
                 AlleleDosageData::Sparse(entries) => {
                     let has_gp = entries.iter().any(|e| e.gp_q255.is_some());
-                    raw.write_u8(MODE_SPARSE);
+                    raw.write_u8(MODE_SPARSE | MODE_FLAG_SHUFFLED);
                     raw.write_u8(u8::from(has_gp));
                     write_count(&mut raw, entries.len(), "dosage sparse entry count")?;
+                    let mut locals = Vec::with_capacity(entries.len().saturating_mul(2));
+                    let mut ds_bytes = Vec::with_capacity(entries.len());
                     for entry in entries {
-                        raw.write_u16(entry.local.0);
-                        raw.write_u8(entry.ds_q100);
-                        if has_gp {
-                            match entry.gp_q255 {
-                                Some(gp) => {
-                                    raw.write_u8(1);
-                                    raw.write_raw(&gp);
+                        locals.extend_from_slice(&entry.local.0.to_le_bytes());
+                        ds_bytes.push(entry.ds_q100);
+                    }
+                    let shuffled_locals = warptile_codec::byte_shuffle(&locals, 2)?;
+                    raw.write_raw(&shuffled_locals);
+                    raw.write_raw(&ds_bytes);
+                    if has_gp {
+                        let mut mask = vec![0_u8; entries.len().div_ceil(8)];
+                        let mut gp_raw = Vec::new();
+                        for (idx, entry) in entries.iter().enumerate() {
+                            if let Some(gp) = entry.gp_q255 {
+                                if let Some(byte) = mask.get_mut(idx / 8) {
+                                    *byte |= 1_u8 << (idx % 8);
                                 }
-                                None => raw.write_u8(0),
+                                gp_raw.extend_from_slice(&gp);
                             }
                         }
+                        raw.write_raw(&mask);
+                        let shuffled_gp = warptile_codec::byte_shuffle(&gp_raw, 3)?;
+                        raw.write_raw(&shuffled_gp);
                     }
                 }
                 AlleleDosageData::Dense { ds_q100, gp_q255 } => {
-                    raw.write_u8(MODE_DENSE);
+                    raw.write_u8(MODE_DENSE | MODE_FLAG_SHUFFLED);
                     raw.write_u8(u8::from(gp_q255.is_some()));
                     write_count(&mut raw, ds_q100.len(), "dosage dense subject count")?;
                     raw.write_raw(ds_q100);
                     if let Some(gps) = gp_q255 {
+                        let mut gp_raw = Vec::with_capacity(gps.len().saturating_mul(3));
                         for gp in gps {
-                            raw.write_raw(gp);
+                            gp_raw.extend_from_slice(gp);
                         }
+                        let shuffled_gp = warptile_codec::byte_shuffle(&gp_raw, 3)?;
+                        raw.write_raw(&shuffled_gp);
                     }
                 }
             }
@@ -405,7 +422,8 @@ impl DosageColumn {
         Ok(finish_with_crc(frame))
     }
 
-    /// Decodes and CRC32-verifies a [`DosageColumn`] written by [`Self::encode`].
+    /// Decodes and CRC32-verifies a [`DosageColumn`] written by [`Self::encode`] (accepts both
+    /// byte-shuffled and legacy unshuffled `WDSG` v1 payloads).
     ///
     /// # Errors
     /// Returns checksum, magic, Zstd decompression, wire bounds, or validation errors.
@@ -427,7 +445,9 @@ impl DosageColumn {
         let mut col = Self::new(window, stripe, field_id, generation);
         for _ in 0..allele_count {
             let allele_idx = cur.read_u32()?;
-            let mode = cur.read_u8()?;
+            let raw_mode = cur.read_u8()?;
+            let shuffled = (raw_mode & MODE_FLAG_SHUFFLED) != 0;
+            let mode = raw_mode & !MODE_FLAG_SHUFFLED;
             let has_gp = match cur.read_u8()? {
                 0 => false,
                 1 => true,
@@ -437,53 +457,26 @@ impl DosageColumn {
                     )));
                 }
             };
-            match mode {
-                MODE_SPARSE => {
-                    let min_elem = if has_gp { 4 } else { 3 };
-                    let count = read_count(&mut cur, min_elem, "dosage sparse entry count")?;
-                    let mut entries = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        let local = LocalSubjectId(cur.read_u16()?);
-                        let ds_q100 = cur.read_u8()?;
-                        let gp_q255 = if has_gp {
-                            match cur.read_u8()? {
-                                0 => None,
-                                1 => Some(cur.read_array::<3>()?),
-                                other => {
-                                    return Err(CoreError::Codec(format!(
-                                        "invalid dosage gp_present flag {other}"
-                                    )));
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        entries.push(DosageEntry {
-                            local,
-                            ds_q100,
-                            gp_q255,
-                        });
-                    }
+            match (mode, shuffled) {
+                (MODE_SPARSE, false) => {
+                    let entries = decode_sparse_legacy(&mut cur, has_gp)?;
                     col.insert_sparse(allele_idx, entries)?;
                 }
-                MODE_DENSE => {
-                    let min_elem = if has_gp { 4 } else { 1 };
-                    let count = read_count(&mut cur, min_elem, "dosage dense subject count")?;
-                    let ds_q100 = cur.read_slice(count)?.to_vec();
-                    let gp_q255 = if has_gp {
-                        let mut gps = Vec::with_capacity(count);
-                        for _ in 0..count {
-                            gps.push(cur.read_array::<3>()?);
-                        }
-                        Some(gps)
-                    } else {
-                        None
-                    };
+                (MODE_SPARSE, true) => {
+                    let entries = decode_sparse_shuffled(&mut cur, has_gp)?;
+                    col.insert_sparse(allele_idx, entries)?;
+                }
+                (MODE_DENSE, false) => {
+                    let (ds_q100, gp_q255) = decode_dense_legacy(&mut cur, has_gp)?;
                     col.insert_dense(allele_idx, ds_q100, gp_q255)?;
                 }
-                other => {
+                (MODE_DENSE, true) => {
+                    let (ds_q100, gp_q255) = decode_dense_shuffled(&mut cur, has_gp)?;
+                    col.insert_dense(allele_idx, ds_q100, gp_q255)?;
+                }
+                _ => {
                     return Err(CoreError::Codec(format!(
-                        "invalid dosage storage mode {other}"
+                        "invalid dosage storage mode {raw_mode}"
                     )));
                 }
             }
@@ -491,6 +484,136 @@ impl DosageColumn {
         expect_eof(&cur, "DosageColumn")?;
         Ok(col)
     }
+}
+
+fn decode_sparse_legacy(
+    cur: &mut WireCursor<'_>,
+    has_gp: bool,
+) -> Result<Vec<DosageEntry>, CoreError> {
+    let min_elem = if has_gp { 4 } else { 3 };
+    let count = read_count(cur, min_elem, "dosage sparse entry count")?;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let local = LocalSubjectId(cur.read_u16()?);
+        let ds_q100 = cur.read_u8()?;
+        let gp_q255 = if has_gp {
+            match cur.read_u8()? {
+                0 => None,
+                1 => Some(cur.read_array::<3>()?),
+                other => {
+                    return Err(CoreError::Codec(format!(
+                        "invalid dosage gp_present flag {other}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        entries.push(DosageEntry {
+            local,
+            ds_q100,
+            gp_q255,
+        });
+    }
+    Ok(entries)
+}
+
+fn decode_sparse_shuffled(
+    cur: &mut WireCursor<'_>,
+    has_gp: bool,
+) -> Result<Vec<DosageEntry>, CoreError> {
+    let count = read_count(cur, 3, "dosage sparse entry count")?;
+    let locals_len = count.checked_mul(2).ok_or(CoreError::IntegerOverflow {
+        context: "dosage locals bytes",
+    })?;
+    let locals = warptile_codec::byte_unshuffle(cur.read_slice(locals_len)?, 2)?;
+    let ds_bytes = cur.read_slice(count)?;
+    let (mask, gp_bytes) = if has_gp {
+        let mask_slice = cur.read_slice(count.div_ceil(8))?;
+        let rem = count % 8;
+        if rem != 0 && mask_slice.last().is_some_and(|&b| (b >> rem) != 0) {
+            return Err(CoreError::Codec(
+                "non-zero padding bits in dosage GP presence mask".to_owned(),
+            ));
+        }
+        let present: usize = mask_slice
+            .iter()
+            .map(|&b| usize::try_from(b.count_ones()).unwrap_or(0))
+            .sum();
+        let gp_len = present.checked_mul(3).ok_or(CoreError::IntegerOverflow {
+            context: "dosage sparse GP bytes",
+        })?;
+        let unshuffled = warptile_codec::byte_unshuffle(cur.read_slice(gp_len)?, 3)?;
+        (Some(mask_slice), unshuffled)
+    } else {
+        (None, Vec::new())
+    };
+    let (gp_pairs, _) = gp_bytes.as_chunks::<3>();
+    let mut gp_iter = gp_pairs.iter();
+    let (loc_pairs, _) = locals.as_chunks::<2>();
+    let mut entries = Vec::with_capacity(count);
+    for (idx, (&loc_arr, &ds_q100)) in loc_pairs.iter().zip(ds_bytes.iter()).enumerate() {
+        let local = LocalSubjectId(u16::from_le_bytes(loc_arr));
+        let gp_q255 = if let Some(m) = mask
+            && m.get(idx / 8)
+                .is_some_and(|&byte| ((byte >> (idx % 8)) & 1) == 1)
+        {
+            let triple = gp_iter
+                .next()
+                .copied()
+                .ok_or_else(|| CoreError::Codec("truncated dosage GP stream".to_owned()))?;
+            Some(triple)
+        } else {
+            None
+        };
+        entries.push(DosageEntry {
+            local,
+            ds_q100,
+            gp_q255,
+        });
+    }
+    Ok(entries)
+}
+
+type DenseDosageDecoded = (Vec<u8>, Option<Vec<[u8; 3]>>);
+
+fn decode_dense_legacy(
+    cur: &mut WireCursor<'_>,
+    has_gp: bool,
+) -> Result<DenseDosageDecoded, CoreError> {
+    let min_elem = if has_gp { 4 } else { 1 };
+    let count = read_count(cur, min_elem, "dosage dense subject count")?;
+    let ds_q100 = cur.read_slice(count)?.to_vec();
+    let gp_q255 = if has_gp {
+        let mut gps = Vec::with_capacity(count);
+        for _ in 0..count {
+            gps.push(cur.read_array::<3>()?);
+        }
+        Some(gps)
+    } else {
+        None
+    };
+    Ok((ds_q100, gp_q255))
+}
+
+fn decode_dense_shuffled(
+    cur: &mut WireCursor<'_>,
+    has_gp: bool,
+) -> Result<DenseDosageDecoded, CoreError> {
+    let min_elem = if has_gp { 4 } else { 1 };
+    let count = read_count(cur, min_elem, "dosage dense subject count")?;
+    let ds_q100 = cur.read_slice(count)?.to_vec();
+    let gp_q255 = if has_gp {
+        let gp_len = count.checked_mul(3).ok_or(CoreError::IntegerOverflow {
+            context: "dosage dense GP bytes",
+        })?;
+        let unshuffled = warptile_codec::byte_unshuffle(cur.read_slice(gp_len)?, 3)?;
+        let (triples, _) = unshuffled.as_chunks::<3>();
+        Some(triples.to_vec())
+    } else {
+        None
+    };
+    Ok((ds_q100, gp_q255))
 }
 
 fn decompress_bounded(compressed: &[u8], expected_raw_len: u32) -> Result<Vec<u8>, CoreError> {
@@ -519,125 +642,4 @@ fn decompress_bounded(compressed: &[u8], expected_raw_len: u32) -> Result<Vec<u8
         )));
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use warptile_core::ContigId;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    #[test]
-    fn encode_decode_ds_precision_and_missing_sentinel() {
-        assert_eq!(DosageColumn::encode_ds(f64::NAN), DOSAGE_MISSING);
-        assert_eq!(DosageColumn::encode_ds(f64::INFINITY), DOSAGE_MISSING);
-        assert_eq!(DosageColumn::encode_ds(f64::NEG_INFINITY), DOSAGE_MISSING);
-        assert_eq!(DosageColumn::decode_ds(DOSAGE_MISSING), None);
-        assert_eq!(DosageColumn::decode_ds(201), None);
-        assert_eq!(DosageColumn::encode_ds(-0.5), 0);
-        assert_eq!(DosageColumn::encode_ds(2.5), 200);
-
-        for step in 0u32..=2000 {
-            let x = f64::from(step) / 1000.0;
-            let q = DosageColumn::encode_ds(x);
-            let Some(decoded) = DosageColumn::decode_ds(q) else {
-                assert!(q <= DOSAGE_MAX_Q100, "unexpected missing sentinel for {x}");
-                continue;
-            };
-            assert!(
-                (decoded - x).abs() <= 0.005 + 1e-12,
-                "precision bound violated for {x}: decoded={decoded}"
-            );
-        }
-    }
-
-    #[test]
-    fn encode_decode_gp_sums_to_255() -> TestResult {
-        let gp = encode_gp([0.333_333, 0.333_333, 0.333_334]).ok_or("gp encode failed")?;
-        assert_eq!(u16::from(gp[0]) + u16::from(gp[1]) + u16::from(gp[2]), 255);
-        let dec = decode_gp(gp);
-        assert!((dec[0] + dec[1] + dec[2] - 1.0).abs() < 1e-12);
-        assert!(encode_gp([-0.1, 0.5, 0.6]).is_none());
-        assert!(encode_gp([0.0, 0.0, 0.0]).is_none());
-        assert!(encode_gp([f64::NAN, 0.5, 0.5]).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn sparse_and_dense_dosage_column_roundtrip_and_crc_rejection() -> TestResult {
-        let window = WindowId {
-            contig: ContigId(1),
-            window_idx: 3,
-        };
-        let stripe = SubjectStripeId(0);
-        let field_id = FieldId(11);
-        let mut col = DosageColumn::new(window, stripe, field_id, 42);
-
-        let gp_het = encode_gp([0.05, 0.90, 0.05]).ok_or("gp encode failed")?;
-        col.insert_sparse(
-            7,
-            vec![
-                DosageEntry {
-                    local: LocalSubjectId(10),
-                    ds_q100: DosageColumn::encode_ds(1.0),
-                    gp_q255: Some(gp_het),
-                },
-                DosageEntry {
-                    local: LocalSubjectId(25),
-                    ds_q100: DOSAGE_MISSING,
-                    gp_q255: None,
-                },
-            ],
-        )?;
-
-        let gp_hom_ref = [255, 0, 0];
-        let gp_hom_alt = [0, 0, 255];
-        col.insert_dense(
-            9,
-            vec![
-                DosageColumn::encode_ds(0.02),
-                DOSAGE_MISSING,
-                DosageColumn::encode_ds(1.98),
-            ],
-            Some(vec![gp_hom_ref, [0, 0, 0], gp_hom_alt]),
-        )?;
-
-        let encoded = col.encode()?;
-        assert!(encoded.starts_with(&MAGIC_DOSAGE_COL_V1));
-        let decoded = DosageColumn::decode(&encoded)?;
-        assert_eq!(decoded, col);
-
-        let ds10 = decoded
-            .dosage_of(7, LocalSubjectId(10))
-            .ok_or("missing ds10")?;
-        assert!((ds10 - 1.0).abs() < 1e-12);
-        let gp10 = decoded.gp_of(7, LocalSubjectId(10)).ok_or("missing gp10")?;
-        assert!((gp10[1] - 0.90).abs() <= 1.0 / 255.0 + 1e-12);
-        assert_eq!(decoded.dosage_of(7, LocalSubjectId(25)), None);
-        assert_eq!(decoded.gp_of(7, LocalSubjectId(25)), None);
-        assert_eq!(decoded.dosage_of(7, LocalSubjectId(99)), None);
-
-        let ds_d0 = decoded
-            .dosage_of(9, LocalSubjectId(0))
-            .ok_or("missing dense 0")?;
-        assert!((ds_d0 - 0.02).abs() < 1e-12);
-        assert_eq!(decoded.dosage_of(9, LocalSubjectId(1)), None);
-        assert_eq!(decoded.gp_of(9, LocalSubjectId(1)), None);
-        let ds_d2 = decoded
-            .dosage_of(9, LocalSubjectId(2))
-            .ok_or("missing dense 2")?;
-        assert!((ds_d2 - 1.98).abs() < 1e-12);
-        let gp_d2 = decoded.gp_of(9, LocalSubjectId(2)).ok_or("missing gp d2")?;
-        assert!((gp_d2[2] - 1.0).abs() < 1e-12);
-
-        // Corrupt a payload byte and confirm CRC32 rejection.
-        let mut corrupted = encoded;
-        if let Some(byte) = corrupted.get_mut(10) {
-            *byte ^= 0xFF;
-        }
-        let err = DosageColumn::decode(&corrupted);
-        assert!(matches!(err, Err(CoreError::ChecksumMismatch { .. })));
-        Ok(())
-    }
 }

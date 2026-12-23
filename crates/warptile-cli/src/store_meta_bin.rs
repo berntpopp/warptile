@@ -8,13 +8,18 @@
 //!   `contig_delta(varint) | pos_delta(varint) | allele_uid[64] | meta_byte(u8) |
 //!    ref_bases(varint_bytes) | alt_bases(varint_bytes) | [record_id(varint_bytes)]`.
 
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CapsuleVariantRecord, ContigId, CoreError, ExtTagValue,
-    LocusAnchor, SvClaim, VariantClass,
+    LocusAnchor, SexKaryotype, SvClaim, VariantClass,
 };
 use warptile_io::CohortVariantSite;
 use warptile_io::vcf_tags::{TAG_ORIG_REF, TAG_SYM_ALT};
+
+use crate::store_meta::SampleEntry;
 
 /// Magic header for binary Zstd-compressed `alleles.wmeta` sidecar files.
 pub const MAGIC_ALLELES_WMETA_V1: [u8; 8] = *b"WMTA\x01\x00\x00\x00";
@@ -386,6 +391,56 @@ pub fn extract_cohort_site(rec: &CapsuleVariantRecord) -> Option<CohortVariantSi
         variant_class: default_class,
         record_id: rec.record_id.clone(),
     })
+}
+
+pub(crate) fn encode_samples_json(
+    samples: &BTreeMap<u64, SampleEntry>,
+) -> Result<String, CoreError> {
+    let items: Vec<Value> = samples
+        .values()
+        .map(|s| {
+            json!({
+                "subject_id": s.subject_id,
+                "sample_name": s.sample_name,
+                "karyotype": s.karyotype,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&items)
+        .map_err(|e| CoreError::Codec(format!("serialize samples.json: {e}")))
+}
+
+pub(crate) fn decode_samples_json(text: &str) -> Result<BTreeMap<u64, SampleEntry>, CoreError> {
+    let items: Vec<Value> = serde_json::from_str(text)
+        .map_err(|e| CoreError::Codec(format!("parse samples.json: {e}")))?;
+    let mut out = BTreeMap::new();
+    for item in items {
+        let subject_id = item
+            .get("subject_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CoreError::Codec("samples.json entry missing subject_id".to_owned()))?;
+        let sample_name = item
+            .get("sample_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let karyotype: SexKaryotype = item
+            .get("karyotype")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| CoreError::Codec(format!("samples.json invalid karyotype: {e}")))?
+            .unwrap_or(SexKaryotype::Unknown);
+        out.insert(
+            subject_id,
+            SampleEntry {
+                subject_id,
+                sample_name,
+                karyotype,
+            },
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -89,6 +89,15 @@ impl SomaticPlane {
             .map(|(_, v)| *v)
     }
 
+    pub(crate) fn scrub_subjects(&mut self, shredded: &Bitmap) {
+        self.entries
+            .retain(|(local, _)| !shredded.contains(u32::from(local.0)));
+    }
+
+    pub(crate) const fn set_allele_idx(&mut self, new_idx: u32) {
+        self.allele_idx = new_idx;
+    }
+
     /// Appends the wire form.
     ///
     /// # Errors

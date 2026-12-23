@@ -9,13 +9,14 @@
     clippy::cast_possible_truncation
 )]
 
+use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Once;
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use warptile_capsule::{
-    CallsetProvenanceDiff, CapsuleDiffer, CapsuleMode, WarpCapsuleData, WarpCapsuleReader,
-    WarpCapsuleWriter,
+    CallsetProvenanceDiff, CapsuleDiffer, CapsuleMode, SealedContigChunk, WarpCapsuleData,
+    WarpCapsuleReader, WarpCapsuleWriter, record_contig,
 };
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
@@ -430,5 +431,171 @@ fn bench_warp_io(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_capsule_differ, bench_warp_io);
+fn slice_partition<T: Clone>(items: &[T], part_idx: usize, parts: usize) -> Vec<T> {
+    let n = items.len();
+    let start = (n * part_idx) / parts;
+    let end = (n * (part_idx + 1)) / parts;
+    items[start..end].to_vec()
+}
+
+fn split_into_chunk_batches(
+    full: &WarpCapsuleData,
+    contigs: u16,
+    chunks_per_contig: usize,
+) -> (WarpCapsuleData, Vec<WarpCapsuleData>) {
+    let mut template =
+        WarpCapsuleData::new(full.callset_id, full.subject, full.modality, full.mode);
+    template.catalog_epoch = full.catalog_epoch;
+    template.provenance = full.provenance.clone();
+    template.header_template_sha256 = full.header_template_sha256;
+
+    let mut batches: Vec<WarpCapsuleData> =
+        (0..chunks_per_contig).map(|_| template.clone()).collect();
+
+    for c_idx in 1..=contigs {
+        let contig = ContigId(c_idx);
+        let recs: Vec<_> = full
+            .records
+            .iter()
+            .filter(|r| record_contig(r) == contig)
+            .cloned()
+            .collect();
+        let blocks: Vec<_> = full
+            .ref_blocks
+            .iter()
+            .filter(|b| b.contig == contig)
+            .copied()
+            .collect();
+        let spans: Vec<_> = full
+            .spanning_deletions
+            .iter()
+            .filter(|s| s.contig == contig)
+            .copied()
+            .collect();
+        let wits: Vec<_> = full
+            .witnesses
+            .iter()
+            .filter(|w| w.contig == contig)
+            .copied()
+            .collect();
+
+        for (part_idx, batch) in batches.iter_mut().enumerate() {
+            batch
+                .records
+                .extend(slice_partition(&recs, part_idx, chunks_per_contig));
+            batch
+                .ref_blocks
+                .extend(slice_partition(&blocks, part_idx, chunks_per_contig));
+            batch
+                .spanning_deletions
+                .extend(slice_partition(&spans, part_idx, chunks_per_contig));
+            batch
+                .witnesses
+                .extend(slice_partition(&wits, part_idx, chunks_per_contig));
+        }
+    }
+    (template, batches)
+}
+
+fn seal_all_batches(batches: &[WarpCapsuleData], raw_sections: bool) -> Vec<SealedContigChunk> {
+    let mut next_ord = BTreeMap::new();
+    let mut sealed = Vec::with_capacity(batches.len() * 4);
+    for batch in batches {
+        sealed.extend(
+            WarpCapsuleWriter::seal_chunks_from_data(batch, None, raw_sections, &mut next_ord)
+                .unwrap(),
+        );
+    }
+    sealed
+}
+
+fn bench_chunk_seal_stitch(c: &mut Criterion) {
+    static SUMMARY_ONCE: Once = Once::new();
+    const RECORDS: usize = 8_000;
+    const CONTIGS: u16 = 4;
+    const CHUNKS_PER_CONTIG: usize = 4;
+
+    let full = build_synthetic_callset(21, RECORDS, CONTIGS, CapsuleMode::LosslessClinical, 0xC401);
+    let (template, batches) = split_into_chunk_batches(&full, CONTIGS, CHUNKS_PER_CONTIG);
+
+    let full_wire = WarpCapsuleWriter::write(&full, None).unwrap();
+    let sealed_zstd = seal_all_batches(&batches, false);
+    let stitched_zstd =
+        WarpCapsuleWriter::stitch_chunks(&template, sealed_zstd.clone(), None, false).unwrap();
+    let sealed_raw = seal_all_batches(&batches, true);
+    let stitched_raw =
+        WarpCapsuleWriter::stitch_chunks(&template, sealed_raw.clone(), None, true).unwrap();
+
+    // Verify lossless multi-chunk round-trip parity outside timed loops.
+    let roundtrip_zstd = WarpCapsuleReader::open(&stitched_zstd, None)
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let roundtrip_raw = WarpCapsuleReader::open(&stitched_raw, None)
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(roundtrip_zstd.records.len(), full.records.len());
+    assert_eq!(roundtrip_raw.records.len(), full.records.len());
+
+    SUMMARY_ONCE.call_once(|| {
+        eprintln!(
+            "=== Multi-Chunk .warp Seal+Stitch ({RECORDS} recs, {CONTIGS} contigs x {CHUNKS_PER_CONTIG} chunks) ==="
+        );
+        eprintln!(
+            "  full_write_zstd: {:>7} B ({:.2} B/rec) | seal+stitch_zstd: {:>7} B ({:.2} B/rec) | seal+stitch_raw: {:>7} B ({:.2} B/rec)\n",
+            full_wire.len(),
+            ratio_bytes_per_record(full_wire.len(), RECORDS),
+            stitched_zstd.len(),
+            ratio_bytes_per_record(stitched_zstd.len(), RECORDS),
+            stitched_raw.len(),
+            ratio_bytes_per_record(stitched_raw.len(), RECORDS),
+        );
+    });
+
+    let mut group = c.benchmark_group("warp_chunk_seal_stitch");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(RECORDS as u64));
+    group.bench_function("full_write_zstd", |b| {
+        b.iter(|| WarpCapsuleWriter::write(black_box(&full), None).unwrap());
+    });
+    group.bench_function("seal_and_stitch_zstd", |b| {
+        b.iter(|| {
+            let chunks = seal_all_batches(black_box(&batches), false);
+            WarpCapsuleWriter::stitch_chunks(black_box(&template), chunks, None, false).unwrap()
+        });
+    });
+    group.bench_function("seal_and_stitch_raw", |b| {
+        b.iter(|| {
+            let chunks = seal_all_batches(black_box(&batches), true);
+            WarpCapsuleWriter::stitch_chunks(black_box(&template), chunks, None, true).unwrap()
+        });
+    });
+    group.bench_function("stitch_only_zstd", |b| {
+        b.iter_batched(
+            || sealed_zstd.clone(),
+            |chunks| {
+                WarpCapsuleWriter::stitch_chunks(black_box(&template), chunks, None, false).unwrap()
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.bench_function("stitch_only_raw", |b| {
+        b.iter_batched(
+            || sealed_raw.clone(),
+            |chunks| {
+                WarpCapsuleWriter::stitch_chunks(black_box(&template), chunks, None, true).unwrap()
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_capsule_differ,
+    bench_warp_io,
+    bench_chunk_seal_stitch,
+);
 criterion_main!(benches);

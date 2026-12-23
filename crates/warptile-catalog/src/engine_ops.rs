@@ -414,16 +414,7 @@ impl WarptileEngine {
         &mut self,
         subject: GlobalSubjectId,
     ) -> Result<bool, CoreError> {
-        let newly = self.shred_subject(subject)?;
-        let stripe = subject.stripe_id()?;
-        if self.vectors.contains_key(&stripe) {
-            let _ = self
-                .compact_stripe(stripe, CompactionOptions { force: true })
-                .await?;
-        } else {
-            self.flush().await?;
-        }
-        let _ = self.gc_unreferenced_objects().await?;
+        let (newly, _) = self.shred_and_scrub_subject_impl(subject).await?;
         Ok(newly)
     }
 

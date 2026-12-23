@@ -25,7 +25,13 @@ mod cascade_full;
 mod cascade_kernel;
 pub mod columns;
 pub mod dosage_column;
+pub mod matmul;
 pub mod planes;
+mod planes_wire;
+pub mod range_read;
+mod range_read_eval;
+mod range_read_prefix;
+pub mod scrub;
 pub mod section;
 mod section_wire;
 pub mod somatic;
@@ -63,11 +69,20 @@ pub use dosage_column::{
     DOSAGE_MAX_Q100, DOSAGE_MISSING, DosageColumn, DosageEntry, MAGIC_DOSAGE_COL_V1, decode_ds,
     decode_gp, encode_ds, encode_gp,
 };
+pub use matmul::{TraitWeights, gwas_xty_wire, score_batch_xw_section, score_batch_xw_wire};
 pub use planes::{
     CodecWitnessEntry, CommonEncoding, CommonPlaneBlock, CommonSitePosting, EncodedCommonBlock,
     LD_ANCHOR_WINDOW, PBWT_BLOCK_SITES, PlaneKind, PostingEncoding, RareCarrierCall, RareMiniBlock,
     RarePlaneCodec, RareSiteEntry, SitePlane, WitnessPlane, dequantize_gq, gq_to_bin, quantize_gq,
 };
+pub use range_read::{
+    LocusLeafPlan, PrefixParseOutcome, SECTION_SUBTOC_LEN, SECTION_SUBTOC_LEN_U32,
+    SECTION_SUBTOC_TAG, SECTION_SUBTOC_VERSION, SectionDirRanges, SectionLeafBytes, SectionSubToc,
+    SiteBlockKind, SiteBlockRange, TilePrefixIndex, WbsiSubblockRange,
+    eval_locus_counts_from_leaf_bytes, eval_locus_from_leaf_bytes, parse_tile_prefix,
+    plan_locus_leaf_ranges, plan_section_dir_ranges, wstp_dir_required_range,
+};
+pub use scrub::ScrubReport;
 pub use section::{
     CompactWitness, HeteroplasmyEntry, LocusPloidyMasks, ModalitySection, PloidyExceptionEntry,
     SpanningDeletionBuilder, SpanningDeletionPlane, StarEntry, TargetedResolution, WitnessEntry,
@@ -75,8 +90,8 @@ pub use section::{
 };
 pub use somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
 pub use supertile::{
-    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_SOMATIC, LocusQuery, PlaneCensus, SectionDirEntry,
-    SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
+    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_SECTION_SUBTOC, FLAG_SOMATIC, LocusQuery, PlaneCensus,
+    SectionDirEntry, SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
 };
 pub use supertile_locus::{LocusSectionSlice, PloidyEntry, SitePosting};
 pub use supertile_view::SuperTileView;

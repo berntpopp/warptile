@@ -22,6 +22,9 @@
 //! direct Roaring, or a `1 bit/carrier` rank-aligned bitslice.
 
 mod pbwt;
+mod wire_records;
+
+pub use wire_records::{CommonBlockWireRecord, CommonCarriersWire, HomAltWire};
 
 use croaring::Bitmap;
 use serde::{Deserialize, Serialize};

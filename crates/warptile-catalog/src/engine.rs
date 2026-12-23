@@ -360,6 +360,18 @@ impl WarptileEngine {
         self.tile_cache.cold_tile_fetches()
     }
 
+    /// Partial `GetRange` telemetry counters `(range_requests, range_bytes_fetched)` since open.
+    #[must_use]
+    pub fn range_fetch_stats(&self) -> (u64, u64) {
+        self.tile_cache.range_fetch_stats()
+    }
+
+    /// Borrows the bounded lazy LRU `.wtl` Super-Tile and partial-range metadata cache.
+    #[must_use]
+    pub fn tile_cache(&self) -> &LruSuperTileCache {
+        &self.tile_cache
+    }
+
     /// Lazily opens and returns the zero-copy `.wtl` [`SuperTileView<Bytes>`] of compacted `(window, stripe)`.
     ///
     /// # Errors

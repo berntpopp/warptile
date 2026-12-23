@@ -30,7 +30,8 @@ mod blob_pack_dict;
 pub use crate::blob_pack_manager::BlobPackManager;
 pub use blob_pack_dict::{
     BLOB_DICT_HEADER_LEN, BLOB_DICT_TARGET_BYTES, MAGIC_BLOB_PACK_V2, MAX_BLOB_DICT_BYTES,
-    MAX_CAPSULE_BYTES, MIN_DICT_PACK_CAPSULES, is_encrypted_warp_capsule,
+    MAX_CAPSULE_BYTES, MIN_DICT_PACK_CAPSULES, is_already_zstd_warp_capsule,
+    is_encrypted_warp_capsule,
 };
 pub(crate) use blob_pack_dict::{PackDictCache, decompress_slot_with_dict, fetch_verified_slot};
 

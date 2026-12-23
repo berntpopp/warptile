@@ -3,6 +3,7 @@
 //! object-store reads on catalog open.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -18,6 +19,7 @@ use warptile_stripe::{AlleleAnnotationTable, SuperTileView};
 use crate::frame::store_err;
 use crate::manifest::{AnnotationTableRef, StripeStateRef};
 use crate::tile_codec::TileAuxData;
+use crate::tile_range_cache::{CachedSectionMeta, CachedTilePrefix};
 
 /// Default maximum number of `.wtl` Super-Tiles retained in the LRU cache.
 pub const DEFAULT_TILE_CACHE_CAPACITY: usize = 256;
@@ -32,14 +34,14 @@ pub struct CachedSuperTile {
 }
 
 #[derive(Debug)]
-struct BoundedLru<V> {
+pub(crate) struct BoundedLru<V> {
     capacity: usize,
     order: VecDeque<String>,
     entries: HashMap<String, V>,
 }
 
 impl<V: Clone> BoundedLru<V> {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
             capacity: cap,
@@ -48,11 +50,11 @@ impl<V: Clone> BoundedLru<V> {
         }
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    fn get(&mut self, key: &str) -> Option<V> {
+    pub(crate) fn get(&mut self, key: &str) -> Option<V> {
         let val = self.entries.get(key)?.clone();
         if self.order.back().is_none_or(|back| back != key) {
             self.order.retain(|k| k != key);
@@ -61,7 +63,7 @@ impl<V: Clone> BoundedLru<V> {
         Some(val)
     }
 
-    fn insert(&mut self, key: String, value: V) {
+    pub(crate) fn insert(&mut self, key: String, value: V) {
         if self.entries.contains_key(&key) {
             self.order.retain(|k| k != &key);
         } else if self.entries.len() >= self.capacity
@@ -73,7 +75,25 @@ impl<V: Clone> BoundedLru<V> {
         self.entries.insert(key, value);
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn remove(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    pub(crate) fn remove_prefix(&mut self, prefix: &str) {
+        let doomed: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        for key in doomed {
+            self.remove(&key);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
         self.order.clear();
         self.entries.clear();
     }
@@ -89,6 +109,16 @@ enum FetchRequest {
         key_b: String,
         reply: mpsc::SyncSender<Result<(Bytes, Bytes), CoreError>>,
     },
+    Range {
+        key: String,
+        range: Range<u64>,
+        reply: mpsc::SyncSender<Result<Bytes, CoreError>>,
+    },
+    Ranges {
+        key: String,
+        ranges: Vec<Range<u64>>,
+        reply: mpsc::SyncSender<Result<Vec<Bytes>, CoreError>>,
+    },
 }
 
 async fn fetch_object(store: &Arc<dyn ObjectStore>, key: &str) -> Result<Bytes, CoreError> {
@@ -99,10 +129,32 @@ async fn fetch_object(store: &Arc<dyn ObjectStore>, key: &str) -> Result<Bytes, 
     get_res.bytes().await.map_err(|e| store_err(&e))
 }
 
-/// Dedicated background I/O bridge executing `ObjectStore::get` safely on its own lightweight
-/// single-threaded Tokio reactor so synchronous queries (`query_locus_an`, `query_region_summary`)
-/// lazy-load `.wtl` objects concurrently on cache miss without blocking or panicking inside caller
-/// `current_thread` Tokio runtimes.
+async fn fetch_range(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    range: Range<u64>,
+) -> Result<Bytes, CoreError> {
+    store
+        .get_range(&Path::from(key), range)
+        .await
+        .map_err(|e| store_err(&e))
+}
+
+async fn fetch_ranges(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    ranges: &[Range<u64>],
+) -> Result<Vec<Bytes>, CoreError> {
+    store
+        .get_ranges(&Path::from(key), ranges)
+        .await
+        .map_err(|e| store_err(&e))
+}
+
+/// Dedicated background I/O bridge executing `ObjectStore::get`, `get_range`, and `get_ranges`
+/// safely on its own lightweight single-threaded Tokio reactor so synchronous queries
+/// (`query_locus_an`, `query_region_summary`) lazy-load `.wtl` objects concurrently on cache miss
+/// without blocking or panicking inside caller `current_thread` Tokio runtimes.
 struct BackgroundFetcher {
     tx: tokio_mpsc::UnboundedSender<FetchRequest>,
 }
@@ -143,6 +195,14 @@ impl BackgroundFetcher {
                                 );
                                 let _ = reply.send(res);
                             }
+                            FetchRequest::Range { key, range, reply } => {
+                                let res = fetch_range(&store, &key, range).await;
+                                let _ = reply.send(res);
+                            }
+                            FetchRequest::Ranges { key, ranges, reply } => {
+                                let res = fetch_ranges(&store, &key, &ranges).await;
+                                let _ = reply.send(res);
+                            }
                         }
                     });
                 }
@@ -177,19 +237,55 @@ impl BackgroundFetcher {
             .recv()
             .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
     }
+
+    fn fetch_range_sync(&self, key: &str, range: Range<u64>) -> Result<Bytes, CoreError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(FetchRequest::Range {
+                key: key.to_owned(),
+                range,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
+    }
+
+    fn fetch_ranges_sync(
+        &self,
+        key: &str,
+        ranges: Vec<Range<u64>>,
+    ) -> Result<Vec<Bytes>, CoreError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(FetchRequest::Ranges {
+                key: key.to_owned(),
+                ranges,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
+    }
 }
 
-/// Thread-safe bounded lazy LRU cache of `.wtl` Super-Tiles, `.wtl.col` auxiliary sidecars, and
-/// `.wtl.ann` annotation tables.
+/// Thread-safe bounded lazy LRU cache of `.wtl` Super-Tiles, `.wtl.col` auxiliary sidecars,
+/// `.wtl.ann` annotation tables, and partial-read prefix/section metadata.
 #[derive(Debug)]
 pub struct LruSuperTileCache {
     fetcher: BackgroundFetcher,
     tiles: Mutex<BoundedLru<SuperTileView<Bytes>>>,
     aux_cache: Mutex<BoundedLru<Arc<TileAuxData>>>,
     annotations: Mutex<BoundedLru<Arc<AlleleAnnotationTable>>>,
+    pub(crate) prefix_cache: Mutex<BoundedLru<Arc<CachedTilePrefix>>>,
+    pub(crate) section_meta_cache: Mutex<BoundedLru<Arc<CachedSectionMeta>>>,
     tile_fetches: AtomicU64,
     aux_fetches: AtomicU64,
     ann_fetches: AtomicU64,
+    range_requests: AtomicU64,
+    range_bytes_fetched: AtomicU64,
 }
 
 impl LruSuperTileCache {
@@ -202,9 +298,13 @@ impl LruSuperTileCache {
             tiles: Mutex::new(BoundedLru::new(cap)),
             aux_cache: Mutex::new(BoundedLru::new(cap)),
             annotations: Mutex::new(BoundedLru::new(cap)),
+            prefix_cache: Mutex::new(BoundedLru::new(cap.saturating_mul(2))),
+            section_meta_cache: Mutex::new(BoundedLru::new(cap.saturating_mul(4))),
             tile_fetches: AtomicU64::new(0),
             aux_fetches: AtomicU64::new(0),
             ann_fetches: AtomicU64::new(0),
+            range_requests: AtomicU64::new(0),
+            range_bytes_fetched: AtomicU64::new(0),
         }
     }
 
@@ -230,6 +330,73 @@ impl LruSuperTileCache {
     #[must_use]
     pub fn cold_annotation_fetches(&self) -> u64 {
         self.ann_fetches.load(Ordering::Relaxed)
+    }
+
+    /// Partial `GetRange` telemetry counters `(range_requests, range_bytes_fetched)` since open.
+    #[must_use]
+    pub fn range_fetch_stats(&self) -> (u64, u64) {
+        (
+            self.range_requests.load(Ordering::Relaxed),
+            self.range_bytes_fetched.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Returns a full cached `.wtl` view if already resident in RAM without issuing any I/O.
+    pub(crate) fn get_cached_view(&self, object_key: &str) -> Option<SuperTileView<Bytes>> {
+        self.tiles.lock().ok().and_then(|mut g| g.get(object_key))
+    }
+
+    pub(crate) fn fetch_range_tracked(
+        &self,
+        key: &str,
+        range: Range<u64>,
+    ) -> Result<Bytes, CoreError> {
+        if range.start >= range.end {
+            return Ok(Bytes::new());
+        }
+        let bytes = self.fetcher.fetch_range_sync(key, range)?;
+        self.range_requests.fetch_add(1, Ordering::Relaxed);
+        self.range_bytes_fetched.fetch_add(
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        Ok(bytes)
+    }
+
+    pub(crate) fn fetch_ranges_tracked(
+        &self,
+        key: &str,
+        ranges: Vec<Range<u64>>,
+    ) -> Result<Vec<Bytes>, CoreError> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chunks = self.fetcher.fetch_ranges_sync(key, ranges)?;
+        self.range_requests.fetch_add(1, Ordering::Relaxed);
+        let total_bytes: u64 = chunks
+            .iter()
+            .map(|c| u64::try_from(c.len()).unwrap_or(u64::MAX))
+            .sum();
+        self.range_bytes_fetched
+            .fetch_add(total_bytes, Ordering::Relaxed);
+        Ok(chunks)
+    }
+
+    /// Invalidates all cached full-tile, auxiliary, prefix, and section metadata for `object_key`.
+    pub fn invalidate(&self, object_key: &str) {
+        if let Ok(mut g) = self.tiles.lock() {
+            g.remove(object_key);
+        }
+        if let Ok(mut g) = self.aux_cache.lock() {
+            g.remove(object_key);
+        }
+        if let Ok(mut g) = self.prefix_cache.lock() {
+            g.remove(object_key);
+        }
+        let sec_prefix = format!("{object_key}:");
+        if let Ok(mut g) = self.section_meta_cache.lock() {
+            g.remove_prefix(&sec_prefix);
+        }
     }
 
     /// Inserts a freshly encoded `.wtl` buffer (and optional `.wtl.col` sidecar) directly into
@@ -263,7 +430,7 @@ impl LruSuperTileCache {
         }
     }
 
-    /// Clears all cached `.wtl`, `.wtl.col`, and `.wtl.ann` entries.
+    /// Clears all cached `.wtl`, `.wtl.col`, `.wtl.ann`, and partial-range metadata entries.
     pub fn clear(&self) {
         if let Ok(mut g) = self.tiles.lock() {
             g.clear();
@@ -272,6 +439,12 @@ impl LruSuperTileCache {
             g.clear();
         }
         if let Ok(mut g) = self.annotations.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.prefix_cache.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.section_meta_cache.lock() {
             g.clear();
         }
     }

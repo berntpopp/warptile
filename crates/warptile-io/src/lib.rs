@@ -16,7 +16,12 @@
 //!   pushdown, haploid/`*` `GT` formatting, and `JSON` export.
 //! * [`pgen`]: spec-exact PLINK 2 mode `0x10` (`vrtype` `{0, 4, 6, 7}`) `.pgen`/`.pvar`/`.psam`
 //!   writer and OOM-hardened verification reader.
+//! * [`vcz`]: spec-compliant VCF Zarr v2 (`vcz`, Czech et al. *`GigaScience`* 2025) directory store
+//!   exporter with Zstd + lossless byte-shuffle + optional `BitRound` dosages and bounded reader.
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "bgzf-libdeflate")]
+use noodles_bgzf as _;
 
 pub mod arrow_export;
 pub mod bgen;
@@ -26,6 +31,7 @@ pub mod rgfa;
 pub mod vcf_export;
 pub mod vcf_ingest;
 pub mod vcf_tags;
+pub mod vcz;
 
 pub use arrow_export::{
     ArrowColumn, ArrowProjectionConfig, ArrowRecordBatchReader, CapsuleArrowBatchIter,
@@ -66,4 +72,10 @@ pub use vcf_ingest::{
     ingest_vcf_reader, ingest_vcf_reader_collapsing, ingest_vcf_str, ingest_vcf_str_collapsing,
     into_callset_submission, stream_vcf_bulk_collapsing, stream_vcf_reader_bulk_collapsing,
     to_callset_submission,
+};
+pub use vcz::{
+    VCZ_COMPRESSOR_ZSTD, VCZ_FILTER_BYTE_SHUFFLE, VCZ_MAX_ALLELES, VCZ_MAX_CHUNK_BYTES,
+    VCZ_MAX_META_BYTES, VCZ_MAX_PLOIDY, VCZ_MAX_SAMPLES, VCZ_MAX_STRING_WIDTH, VCZ_MAX_TOTAL_CALLS,
+    VCZ_MAX_VARIANTS, VCZ_SCHEMA_VERSION, VczDataset, VczExportOptions, VczExportReport,
+    VczVariantRecord, read_vcz_store, write_vcz_store,
 };

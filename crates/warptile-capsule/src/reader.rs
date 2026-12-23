@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use warptile_core::wire::{WireCursor, verify_crc32};
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor, PartitionKind};
 
+use crate::chunk::contig_chunk_section_id;
 use crate::format::{
     CapsuleContigData, CapsuleHeader, CapsuleMode, ContigDirectoryEntry, DIRECTORY_ENTRY_LEN,
     MetadataSection, WARP_FOOTER_LEN, WARP_HEADER_LEN, WarpCapsuleData, WarpFooter, to_usize,
@@ -13,8 +14,7 @@ use crate::group::{DecodedGroup, GroupRecords, decode_group};
 use crate::header_store::CallsetProvenanceDiff;
 use crate::quantize::QuantizedCall;
 use crate::section::{
-    CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, contig_section_id, decode_metadata,
-    open_directory, open_section,
+    CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, decode_metadata, open_directory, open_section,
 };
 
 /// Zero-copy reader over immutable `.warp` v1 capsule bytes.
@@ -50,6 +50,14 @@ fn byte_range(bytes: &[u8], offset: u64, len: u32) -> Result<&[u8], CoreError> {
         needed: end,
         remaining: bytes.len(),
     })
+}
+
+fn extend_vec<T>(dst: &mut Vec<T>, mut src: Vec<T>) {
+    if dst.is_empty() {
+        *dst = src;
+    } else {
+        dst.append(&mut src);
+    }
 }
 
 impl<'a> WarpCapsuleReader<'a> {
@@ -88,6 +96,7 @@ impl<'a> WarpCapsuleReader<'a> {
             callset: header.callset_id,
             subject: header.subject,
             cryptor,
+            raw_sections: header.is_raw_sections(),
         };
         let dir_plain = open_directory(ctx, header.is_encrypted(), stored_dir)?;
         let expected_contigs = if header.is_encrypted() && header.contig_count == 0 {
@@ -156,35 +165,49 @@ impl<'a> WarpCapsuleReader<'a> {
         &self.metadata.provenance
     }
 
-    /// Returns the contig directory (ascending `ContigId`).
+    /// Returns the contig directory (non-decreasing `ContigId`, one entry per chunk).
     #[must_use]
     pub fn directory(&self) -> &[ContigDirectoryEntry] {
         &self.directory
     }
 
-    /// Lists contigs present in the capsule (ascending).
+    /// Lists unique contigs present in the capsule (strictly ascending).
     #[must_use]
     pub fn list_contigs(&self) -> Vec<ContigId> {
-        self.directory.iter().map(|e| e.contig).collect()
+        let mut out: Vec<ContigId> = self.directory.iter().map(|e| e.contig).collect();
+        out.dedup();
+        out
     }
 
-    /// Returns how many contig groups have been decompressed by this reader so far.
+    /// Lists unique contigs present in the capsule (strictly ascending).
+    #[must_use]
+    pub fn contigs(&self) -> Vec<ContigId> {
+        self.list_contigs()
+    }
+
+    /// Returns how many contig groups/chunks have been decoded by this reader so far.
     #[must_use]
     pub fn groups_decoded(&self) -> u64 {
         self.groups_decoded.load(Ordering::Relaxed)
     }
 
-    fn decode_entry(&self, entry: &ContigDirectoryEntry) -> Result<DecodedGroup, CoreError> {
+    fn decode_entry(
+        &self,
+        entry: &ContigDirectoryEntry,
+        chunk_ord: u16,
+    ) -> Result<DecodedGroup, CoreError> {
         let ctx = SectionCtx {
             callset: self.header.callset_id,
             subject: self.header.subject,
             cryptor: self.cryptor,
+            raw_sections: self.header.is_raw_sections(),
         };
+        let section_id = contig_chunk_section_id(entry.contig, chunk_ord)?;
         let stored = byte_range(self.bytes, entry.offset.0, entry.stored_len.0)?;
         let plain = open_section(
             ctx,
             self.header.is_encrypted(),
-            contig_section_id(entry.contig),
+            section_id,
             stored,
             entry.raw_len.0,
             entry.crc32,
@@ -207,14 +230,13 @@ impl<'a> WarpCapsuleReader<'a> {
         Ok(group)
     }
 
-    fn entry(&self, contig: ContigId) -> Option<&ContigDirectoryEntry> {
-        self.directory
-            .binary_search_by_key(&contig, |e| e.contig)
-            .ok()
-            .and_then(|idx| self.directory.get(idx))
+    fn contig_entries(&self, contig: ContigId) -> &[ContigDirectoryEntry] {
+        let start = self.directory.partition_point(|e| e.contig < contig);
+        let end = self.directory.partition_point(|e| e.contig <= contig);
+        self.directory.get(start..end).unwrap_or_default()
     }
 
-    /// Reads a single contig, decompressing only that contig's Zstd group.
+    /// Reads a single contig, opening only that contig's chunk(s) and merging them in chunk order.
     ///
     /// Quantized capsules return representative (lossy) records. A contig absent from
     /// the capsule yields empty data.
@@ -222,24 +244,28 @@ impl<'a> WarpCapsuleReader<'a> {
     /// # Errors
     /// Returns [`CoreError::ChecksumMismatch`], [`CoreError::Codec`], or envelope errors.
     pub fn read_contig(&self, contig: ContigId) -> Result<CapsuleContigData, CoreError> {
-        let Some(entry) = self.entry(contig) else {
+        let entries = self.contig_entries(contig);
+        if entries.is_empty() {
             return Ok(CapsuleContigData::empty(contig));
-        };
-        let group = self.decode_entry(entry)?;
-        let records = match group.records {
-            GroupRecords::Lossless(records) => records,
-            GroupRecords::Quantized(calls) => calls
-                .iter()
-                .map(|c| c.to_record(self.metadata.partition))
-                .collect(),
-        };
-        Ok(CapsuleContigData {
-            contig,
-            records,
-            ref_blocks: group.ref_blocks,
-            spanning_deletions: group.spanning,
-            witnesses: group.witnesses,
-        })
+        }
+        let mut out = CapsuleContigData::empty(contig);
+        for (idx, entry) in entries.iter().enumerate() {
+            let chunk_ord = u16::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
+                context: "contig chunk ordinal (u16)",
+            })?;
+            let group = self.decode_entry(entry, chunk_ord)?;
+            match group.records {
+                GroupRecords::Lossless(records) => extend_vec(&mut out.records, records),
+                GroupRecords::Quantized(calls) => {
+                    out.records
+                        .extend(calls.iter().map(|c| c.to_record(self.metadata.partition)));
+                }
+            }
+            extend_vec(&mut out.ref_blocks, group.ref_blocks);
+            extend_vec(&mut out.spanning_deletions, group.spanning);
+            extend_vec(&mut out.witnesses, group.witnesses);
+        }
+        Ok(out)
     }
 
     /// Reads one contig as Quantized Biobank calls (derived on the fly for lossless capsules).
@@ -247,18 +273,26 @@ impl<'a> WarpCapsuleReader<'a> {
     /// # Errors
     /// Same as [`Self::read_contig`].
     pub fn read_quantized_contig(&self, contig: ContigId) -> Result<Vec<QuantizedCall>, CoreError> {
-        let Some(entry) = self.entry(contig) else {
+        let entries = self.contig_entries(contig);
+        if entries.is_empty() {
             return Ok(Vec::new());
-        };
-        Ok(match self.decode_entry(entry)?.records {
-            GroupRecords::Quantized(calls) => calls,
-            GroupRecords::Lossless(records) => {
-                records.iter().map(QuantizedCall::from_record).collect()
+        }
+        let mut out = Vec::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            let chunk_ord = u16::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
+                context: "contig chunk ordinal (u16)",
+            })?;
+            match self.decode_entry(entry, chunk_ord)?.records {
+                GroupRecords::Quantized(calls) => extend_vec(&mut out, calls),
+                GroupRecords::Lossless(records) => {
+                    out.extend(records.iter().map(QuantizedCall::from_record));
+                }
             }
-        })
+        }
+        Ok(out)
     }
 
-    /// Reads the whole capsule (all contig groups, ascending `ContigId`).
+    /// Reads the whole capsule (all contig groups/chunks, ascending `ContigId`).
     ///
     /// # Errors
     /// Same as [`Self::read_contig`].
@@ -273,8 +307,8 @@ impl<'a> WarpCapsuleReader<'a> {
         data.partition = self.metadata.partition;
         data.header_template_sha256 = self.header.header_template_sha256;
         data.provenance = self.metadata.provenance.clone();
-        for entry in &self.directory {
-            let mut part = self.read_contig(entry.contig)?;
+        for contig in self.list_contigs() {
+            let mut part = self.read_contig(contig)?;
             data.records.append(&mut part.records);
             data.ref_blocks.append(&mut part.ref_blocks);
             data.spanning_deletions.append(&mut part.spanning_deletions);
@@ -314,15 +348,27 @@ fn parse_directory(
         return Err(CoreError::Codec("directory length mismatch".to_owned()));
     }
     let mut entries: Vec<ContigDirectoryEntry> = Vec::with_capacity(n);
+    let mut contig_run: u32 = 0;
     for _ in 0..n {
         let entry = ContigDirectoryEntry::decode_from(&mut cur)?;
-        if entries
-            .last()
-            .is_some_and(|prev| prev.contig >= entry.contig)
-        {
-            return Err(CoreError::Codec(
-                "directory contigs not strictly ascending".to_owned(),
-            ));
+        if let Some(prev) = entries.last() {
+            if prev.contig > entry.contig {
+                return Err(CoreError::Codec(
+                    "directory contigs not non-decreasing".to_owned(),
+                ));
+            }
+            if prev.contig == entry.contig {
+                contig_run = contig_run.saturating_add(1);
+                if contig_run >= u32::from(u16::MAX) {
+                    return Err(CoreError::Codec(format!(
+                        "contig {:?} exceeds maximum chunk count {}",
+                        entry.contig,
+                        u16::MAX
+                    )));
+                }
+            } else {
+                contig_run = 0;
+            }
         }
         entries.push(entry);
     }

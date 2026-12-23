@@ -181,7 +181,11 @@ impl SuperTile {
                         context: "section file offset",
                     })?;
             let before = section_payload_w.len();
-            section.encode_with_alleles(&mut section_payload_w, with_het, Some(&allele_map))?;
+            section.encode_with_alleles_subtoc(
+                &mut section_payload_w,
+                with_het,
+                Some(&allele_map),
+            )?;
             let byte_len = len_u32(section_payload_w.len() - before, "section byte len")?;
             section_dir_w.write_u32(section.stripe.0);
             section_dir_w.write_u8(section.modality.as_u8());
@@ -269,7 +273,11 @@ impl SuperTile {
             expect_eof(&cur, "SuperTile somatic partition")?;
         }
         let tile = builder.build()?;
-        if tile.header()? != header {
+        let mut expected = tile.header()?;
+        if header.flags & crate::supertile::FLAG_SECTION_SUBTOC == 0 {
+            expected.flags &= !crate::supertile::FLAG_SECTION_SUBTOC;
+        }
+        if expected != header {
             return Err(CoreError::Codec(
                 "header does not match decoded body".to_owned(),
             ));

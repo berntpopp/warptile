@@ -15,9 +15,14 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
+mimalloc = { workspace = true, optional = true }
 object_store.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

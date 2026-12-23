@@ -47,6 +47,82 @@ impl ModalitySection {
         self.encode_with_alleles(w, with_heteroplasmy, None)
     }
 
+    pub(crate) fn encode_with_alleles_subtoc(
+        &self,
+        w: &mut WireWriter,
+        with_heteroplasmy: bool,
+        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+    ) -> Result<(), CoreError> {
+        let mut body = WireWriter::new();
+        body.write_u32(self.stripe.0);
+        body.write_u8(self.modality.as_u8());
+        write_count(&mut body, self.scope.len(), "scope count")?;
+        for &(s, e) in &self.scope {
+            body.write_u32(s);
+            body.write_u32(e);
+        }
+        write_bitmap(&mut body, &self.site_qc_fail)?;
+        write_count(&mut body, self.targeted.len(), "targeted count")?;
+        for t in &self.targeted {
+            body.write_u32(t.pos_0based);
+            write_bitmap(&mut body, &t.resolved)?;
+        }
+
+        let subtoc_len = crate::range_read::SECTION_SUBTOC_LEN;
+        let callability_off = len_u32(subtoc_len + body.len(), "WSEC callability_off")?;
+        let cal_start = body.len();
+        self.callability.encode_into(&mut body)?;
+        let callability_len = len_u32(body.len() - cal_start, "WSEC callability_len")?;
+
+        let sites_off = len_u32(subtoc_len + body.len(), "WSEC sites_off")?;
+        let sites_start = body.len();
+        let mut sites_w = WireWriter::new();
+        encode_sites(&self.sites, &mut sites_w)?;
+        body.write_bytes_u32(sites_w.as_slice())?;
+        let sites_len = len_u32(body.len() - sites_start, "WSEC sites_len")?;
+
+        let tail_off = len_u32(subtoc_len + body.len(), "WSEC tail_off")?;
+        let tail_start = body.len();
+        let sdp_bytes = self.spanning_deletions.encode_wire()?;
+        body.write_bytes_u32(&sdp_bytes)?;
+        write_count(&mut body, self.stars.len(), "star count")?;
+        for star in &self.stars {
+            body.write_u32(star.pos_0based);
+            write_bitmap(&mut body, &star.star_het)?;
+            write_bitmap(&mut body, &star.star_hom)?;
+        }
+        write_count(&mut body, self.ploidy.len(), "ploidy exception count")?;
+        for p in &self.ploidy {
+            body.write_u16(p.local.0);
+            body.write_u32(p.start_0based);
+            body.write_u32(p.end_0based_excl);
+            body.write_u8(p.exception.copy_count());
+        }
+        self.encode_witnesses(&mut body, allele_map)?;
+        if with_heteroplasmy {
+            write_count(&mut body, self.heteroplasmy.len(), "heteroplasmy count")?;
+            for h in &self.heteroplasmy {
+                body.write_u32(h.allele_idx);
+                body.write_u16(h.local.0);
+                body.write_u8(h.level.0);
+            }
+        }
+        let tail_len = len_u32(body.len() - tail_start, "WSEC tail_len")?;
+
+        let subtoc = crate::range_read::SectionSubToc {
+            version: crate::range_read::SECTION_SUBTOC_VERSION,
+            callability_off,
+            callability_len,
+            sites_off,
+            sites_len,
+            tail_off,
+            tail_len,
+        };
+        w.write_raw(&subtoc.encode());
+        w.write_raw(body.as_slice());
+        Ok(())
+    }
+
     pub(crate) fn encode_with_alleles(
         &self,
         w: &mut WireWriter,
@@ -438,7 +514,7 @@ pub(crate) fn decode_sparse_inputs_from_wire(
     decode_wire_stars_and_ploidy(&mut cur, offset_u32, pos_0based, out)
 }
 
-fn decode_wire_stars_and_ploidy(
+pub(crate) fn decode_wire_stars_and_ploidy(
     cur: &mut WireCursor<'_>,
     offset_u32: u32,
     pos_0based: u32,

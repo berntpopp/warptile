@@ -14,6 +14,7 @@
 
 pub mod callability_bsi;
 pub mod common_plane;
+pub mod filters;
 pub mod fsst;
 pub mod rare_plane;
 pub mod snv;
@@ -28,8 +29,10 @@ pub use callability_bsi::{
     ComplementBsiBuilder, ComplementBsiWindow, clip_interval_to_window, scope_window_ranges,
 };
 pub use common_plane::{
-    CommonPlaneBlock, CommonSitePosting, EncodedCommonBlock, LD_ANCHOR_WINDOW, PostingEncoding,
+    CommonBlockWireRecord, CommonCarriersWire, CommonPlaneBlock, CommonSitePosting,
+    EncodedCommonBlock, HomAltWire, LD_ANCHOR_WINDOW, PostingEncoding,
 };
+pub use filters::{bitround_f32, bitround_f32_slice, byte_shuffle, byte_unshuffle};
 pub use fsst::indel::{IndelAllele, IndelDictionaryCodec};
 pub use fsst::{
     FSST_ESCAPE, FSST_MAX_SYMBOL_LEN, FSST_MAX_SYMBOLS, FSST_SAMPLE_BUDGET, FSST_TRAIN_PASSES,

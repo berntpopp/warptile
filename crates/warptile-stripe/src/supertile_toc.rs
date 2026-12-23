@@ -149,7 +149,7 @@ pub(crate) fn parse_toc_and_soa(
     Ok((toc, soa))
 }
 
-fn compute_soa_offsets(
+pub(crate) fn compute_soa_offsets(
     count: usize,
     uniform_coord: bool,
     pos_sorted: bool,

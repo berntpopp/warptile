@@ -9,7 +9,8 @@ use warptile_capsule::{
     WarpCapsuleReader, WarpCapsuleWriter, seal_envelope,
 };
 use warptile_catalog::blob_pack::{
-    BLOB_DATA_START, BLOB_DICT_HEADER_LEN, MAGIC_BLOB_PACK_V2, is_encrypted_warp_capsule,
+    BLOB_DATA_START, BLOB_DICT_HEADER_LEN, MAGIC_BLOB_PACK_V2, is_already_zstd_warp_capsule,
+    is_encrypted_warp_capsule,
 };
 use warptile_catalog::{BlobPackBuilder, BlobPackManager, BlobPackReader};
 use warptile_core::wire::MAGIC_BLOB_PACK_V1;
@@ -22,6 +23,7 @@ use warptile_core::{
 fn build_realistic_warp_capsule(
     idx: u64,
     cryptor: Option<&ChaCha20EnvelopeCryptor>,
+    raw_sections: bool,
 ) -> Result<Vec<u8>, CoreError> {
     let coord = CoordSystemDigest::from_descriptor("GRCh38");
     let callset_id = CallsetId(10_000 + idx);
@@ -100,16 +102,21 @@ fn build_realistic_warp_capsule(
         });
     }
 
-    let dyn_cryptor = cryptor.map(|c| c as &dyn warptile_core::EnvelopeCryptor);
-    WarpCapsuleWriter::write(&data, dyn_cryptor)
+    if raw_sections {
+        WarpCapsuleWriter::write_raw_sections(&data)
+    } else {
+        let dyn_cryptor = cryptor.map(|c| c as &dyn warptile_core::EnvelopeCryptor);
+        WarpCapsuleWriter::write(&data, dyn_cryptor)
+    }
 }
 
 #[tokio::test]
 async fn dict_pack_64_realistic_warp_capsules_roundtrip_and_savings() -> Result<(), CoreError> {
     let mut capsules: Vec<(CallsetId, Vec<u8>)> = Vec::with_capacity(64);
     for i in 0_u64..64_u64 {
-        let bytes = build_realistic_warp_capsule(i, None)?;
+        let bytes = build_realistic_warp_capsule(i, None, true)?;
         assert!(!is_encrypted_warp_capsule(&bytes));
+        assert!(!is_already_zstd_warp_capsule(&bytes));
         capsules.push((CallsetId(10_000 + i), bytes));
     }
 
@@ -197,6 +204,63 @@ async fn dict_pack_64_realistic_warp_capsules_roundtrip_and_savings() -> Result<
 }
 
 #[tokio::test]
+async fn already_zstd_warp_capsules_auto_bypass_dict_to_v1() -> Result<(), CoreError> {
+    let mut zstd_capsules: Vec<(CallsetId, Vec<u8>)> = Vec::with_capacity(64);
+    let mut raw_capsules: Vec<(CallsetId, Vec<u8>)> = Vec::with_capacity(64);
+    for i in 0_u64..64_u64 {
+        let zstd_bytes = build_realistic_warp_capsule(500 + i, None, false)?;
+        let raw_bytes = build_realistic_warp_capsule(500 + i, None, true)?;
+        assert!(is_already_zstd_warp_capsule(&zstd_bytes));
+        assert!(!is_encrypted_warp_capsule(&zstd_bytes));
+        assert!(!is_already_zstd_warp_capsule(&raw_bytes));
+        zstd_capsules.push((CallsetId(10_500 + i), zstd_bytes));
+        raw_capsules.push((CallsetId(10_500 + i), raw_bytes));
+    }
+
+    // Already-Zstd .warp capsules bypass dictionary training cleanly and emit .blob v1.
+    let mut zstd_builder = BlobPackBuilder::new(BlobPackId(10));
+    for (cid, bytes) in &zstd_capsules {
+        zstd_builder.append_capsule(*cid, bytes)?;
+    }
+    let zstd_sealed = zstd_builder.seal_with_dict("packs/zstd_bypass.blob".to_owned())?;
+    assert!(zstd_sealed.bytes.starts_with(&MAGIC_BLOB_PACK_V1));
+    let zstd_reader = BlobPackReader::open(&zstd_sealed.bytes)?;
+    assert!(!zstd_reader.is_dict_compressed());
+    for (idx, (_, expected)) in zstd_capsules.iter().enumerate() {
+        let slot = PackSlot(u8::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
+            context: "slot idx",
+        })?);
+        assert_eq!(zstd_reader.read_slot(slot)?, expected.as_slice());
+    }
+
+    // MODE_FLAG_RAW_SECTIONS capsules pack into .blob v2 with real compression savings.
+    let mut raw_builder = BlobPackBuilder::new(BlobPackId(11));
+    for (cid, bytes) in &raw_capsules {
+        raw_builder.append_capsule(*cid, bytes)?;
+    }
+    let raw_v2 = raw_builder.seal_with_dict("packs/raw_dict.blob".to_owned())?;
+    assert!(raw_v2.bytes.starts_with(&MAGIC_BLOB_PACK_V2));
+    assert!(
+        raw_v2.bytes.len() < zstd_sealed.bytes.len(),
+        "shared dict over raw-section capsules ({}) should beat individually Zstd-compressed pack ({})",
+        raw_v2.bytes.len(),
+        zstd_sealed.bytes.len()
+    );
+    let raw_reader = BlobPackReader::open(&raw_v2.bytes)?;
+    assert!(raw_reader.is_dict_compressed());
+    for (idx, (cid, expected)) in raw_capsules.iter().enumerate() {
+        let slot = PackSlot(u8::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
+            context: "slot idx",
+        })?);
+        let got = raw_reader.read_capsule(slot)?;
+        assert_eq!(&got, expected);
+        let parsed = WarpCapsuleReader::open(&got, None)?;
+        assert_eq!(parsed.header().callset_id, *cid);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn encrypted_capsules_and_warpenc1_auto_bypass_dict_to_v1() -> Result<(), CoreError> {
     let cryptor = ChaCha20EnvelopeCryptor::new();
 
@@ -207,7 +271,7 @@ async fn encrypted_capsules_and_warpenc1_auto_bypass_dict_to_v1() -> Result<(), 
         cryptor
             .keyring()
             .provision_subject(GlobalSubjectId(1_000 + 100 + i))?;
-        let bytes = build_realistic_warp_capsule(100 + i, Some(&cryptor))?;
+        let bytes = build_realistic_warp_capsule(100 + i, Some(&cryptor), false)?;
         assert!(is_encrypted_warp_capsule(&bytes));
         b1.append_capsule(CallsetId(20_000 + i), &bytes)?;
         enc_warp_capsules.push((CallsetId(20_000 + i), bytes));
@@ -263,7 +327,7 @@ fn v1_backward_compat_small_batch_fallback_and_v2_crc32_corruption() -> Result<(
     // Small batch (< 8 capsules) gracefully emits v1.
     let mut small = BlobPackBuilder::new(BlobPackId(3));
     for i in 0_u64..4_u64 {
-        let cap = build_realistic_warp_capsule(200 + i, None)?;
+        let cap = build_realistic_warp_capsule(200 + i, None, true)?;
         small.append_capsule(CallsetId(40_000 + i), &cap)?;
     }
     let small_sealed = small.seal_with_dict("packs/small.blob".to_owned())?;
@@ -279,7 +343,7 @@ fn v1_backward_compat_small_batch_fallback_and_v2_crc32_corruption() -> Result<(
     let mut builder = BlobPackBuilder::new(BlobPackId(4));
     let mut cap0 = Vec::new();
     for i in 0_u64..16_u64 {
-        let cap = build_realistic_warp_capsule(300 + i, None)?;
+        let cap = build_realistic_warp_capsule(300 + i, None, true)?;
         if i == 0 {
             cap0.clone_from(&cap);
         }

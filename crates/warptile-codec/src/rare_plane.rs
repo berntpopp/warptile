@@ -32,7 +32,7 @@ const RARE_PLANE_TAG: [u8; 4] = *b"WRAR";
 const DIRECTORY_RECORD_LEN: usize = 16;
 
 /// `(first_key, last_key, offset, len)` of one mini-block in the rare-plane directory.
-type DirectoryRecord = (u32, u32, usize, usize);
+pub type DirectoryRecord = (u32, u32, usize, usize);
 
 /// Quantizes a genotype quality into a 4-bit nibble (`20` and `30` thresholds stay exact).
 #[must_use]
@@ -214,6 +214,12 @@ impl RareSiteEntry {
         (rank < self.carriers.len()).then(|| get_nibble(&self.gq_nibbles, rank))
     }
 
+    /// Returns `true` if carrier at `rank` is homozygous-alternate (`false` if out of bounds).
+    #[must_use]
+    pub fn is_hom_alt(&self, rank: usize) -> bool {
+        rank < self.carriers.len() && get_bit(&self.hom_alt, rank)
+    }
+
     /// Materializes the carriers as a Roaring bitmap (for cascade algebra).
     #[must_use]
     pub fn carrier_bitmap(&self) -> Bitmap {
@@ -326,6 +332,15 @@ impl RarePlaneCodec {
         w.write_raw(directory.as_slice());
         w.write_raw(data.as_slice());
         Ok(w.into_bytes())
+    }
+
+    /// Parses the `WRAR` directory without decoding any mini-block payloads, returning
+    /// `(first_key, last_key, offset, len)` entries and the concatenated mini-blocks slice.
+    ///
+    /// # Errors
+    /// Returns a wire or codec error for malformed `WRAR` headers.
+    pub fn directory_entries(bytes: &[u8]) -> Result<(Vec<DirectoryRecord>, &[u8]), CoreError> {
+        Self::directory(bytes)
     }
 
     fn directory(bytes: &[u8]) -> Result<(Vec<DirectoryRecord>, &[u8]), CoreError> {

@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData};
 use warptile_catalog::{CallsetStatus, LocusQuery, WarptileEngine};
 use warptile_core::{
@@ -18,8 +17,8 @@ use warptile_stripe::AlleleAnnotationTable;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta_bin::{
-    decode_alleles_wmeta, encode_alleles_wmeta, extract_cohort_site, record_is_indexable,
-    record_linear_key, sort_and_dedup_sites,
+    decode_alleles_wmeta, decode_samples_json, encode_alleles_wmeta, encode_samples_json,
+    extract_cohort_site, record_is_indexable, record_linear_key, sort_and_dedup_sites,
 };
 
 const CONTIGS_FILE: &str = "contigs.json";
@@ -318,6 +317,29 @@ impl StoreMeta {
         self.prune_candidate_alleles(engine, candidates, Some(subject.0))
     }
 
+    /// Removes `subject` from `samples` and directly prunes the exact `pruned_alleles` reported
+    /// by the in-place `.wtl` scrubber from `alleles.wmeta` and `.wtl.ann` without extra tile
+    /// scans.
+    ///
+    /// # Errors
+    /// Propagates `.wtl.ann` sidecar rewrite errors.
+    pub fn scrub_subject_with_pruned_alleles(
+        &mut self,
+        subject: GlobalSubjectId,
+        pruned_alleles: &[AlleleUid],
+    ) -> Result<usize, CoreError> {
+        self.samples.remove(&subject.0);
+        if pruned_alleles.is_empty() {
+            return Ok(0);
+        }
+        let target: BTreeSet<AlleleUid> = pruned_alleles.iter().copied().collect();
+        let before = self.sites.len();
+        self.sites.retain(|s| !target.contains(&s.allele_uid));
+        let pruned_count = before.saturating_sub(self.sites.len());
+        self.scrub_annotations(&target)?;
+        Ok(pruned_count)
+    }
+
     /// Prunes alleles in `self.sites` that have no remaining live germline or somatic carriers
     /// among active unshredded subjects in `engine`.
     ///
@@ -579,54 +601,6 @@ impl StoreMeta {
         }
         Ok(())
     }
-}
-
-fn encode_samples_json(samples: &BTreeMap<u64, SampleEntry>) -> Result<String, CoreError> {
-    let items: Vec<Value> = samples
-        .values()
-        .map(|s| {
-            json!({
-                "subject_id": s.subject_id,
-                "sample_name": s.sample_name,
-                "karyotype": s.karyotype,
-            })
-        })
-        .collect();
-    serde_json::to_string_pretty(&items)
-        .map_err(|e| CoreError::Codec(format!("serialize samples.json: {e}")))
-}
-
-fn decode_samples_json(text: &str) -> Result<BTreeMap<u64, SampleEntry>, CoreError> {
-    let items: Vec<Value> = serde_json::from_str(text)
-        .map_err(|e| CoreError::Codec(format!("parse samples.json: {e}")))?;
-    let mut out = BTreeMap::new();
-    for item in items {
-        let subject_id = item
-            .get("subject_id")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| CoreError::Codec("samples.json entry missing subject_id".to_owned()))?;
-        let sample_name = item
-            .get("sample_name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let karyotype: SexKaryotype = item
-            .get("karyotype")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| CoreError::Codec(format!("samples.json invalid karyotype: {e}")))?
-            .unwrap_or(SexKaryotype::Unknown);
-        out.insert(
-            subject_id,
-            SampleEntry {
-                subject_id,
-                sample_name,
-                karyotype,
-            },
-        );
-    }
-    Ok(out)
 }
 
 fn read_text(path: &Path) -> Result<String, CoreError> {

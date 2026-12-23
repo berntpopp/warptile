@@ -1,5 +1,10 @@
 //! Window-chunked streaming bulk `VCF`/`BCF` ingestion capping peak RAM at
 //! `O(chunk_windows * samples)` instead of `O(whole_chromosome * samples)`.
+//!
+//! Each completed window batch seals per-contig chunks once via
+//! [`WarpCapsuleWriter::seal_chunks_from_data`] and stitches them verbatim at EOF via
+//! [`WarpCapsuleWriter::stitch_chunks`] with zero decompression, zero re-compression, and zero
+//! re-encryption.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -9,8 +14,7 @@ use std::path::Path;
 use noodles::{bcf, bgzf, vcf};
 use rayon::prelude::*;
 use warptile_capsule::{
-    CallsetProvenanceDiff, CapsuleMode, HeaderTemplateStore, WarpCapsuleData, WarpCapsuleReader,
-    WarpCapsuleWriter,
+    CallsetProvenanceDiff, HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter,
 };
 use warptile_catalog::Fact;
 use warptile_core::{
@@ -19,8 +23,11 @@ use warptile_core::{
 };
 
 use super::bulk::{
-    LINE_BATCH_SIZE, SampleCallabilityRun, SampleChunkOut, drain_sample_chunk, extract_cohort_site,
-    parse_bulk_line, process_batch, read_vcf_line_batch,
+    LINE_BATCH_SIZE, SampleCallabilityRun, VcfLineBatch, parse_bulk_batch, process_batch,
+    read_vcf_line_batch,
+};
+use super::bulk_chunks::{
+    SampleChunkBuffer, SampleChunkOut, drain_sample_chunk, extract_cohort_site,
 };
 use super::io_helpers::{
     init_sample_capsules, is_bgzf_bcf, read_bcf_header_with_raw, read_bounded_header_string,
@@ -36,11 +43,18 @@ use crate::vcf_export::CohortVariantSite;
 pub struct StreamingBulkConfig {
     /// Completed `64 kb` windows accumulated per [`WindowFactChunk`]. Defaults to `4` (`256 kb`).
     pub chunk_windows: usize,
+    /// Emit unencrypted `.warp` capsules with `MODE_FLAG_RAW_SECTIONS` so outer `.blob` v2
+    /// shared-dictionary packing avoids double compression. Automatically forced to `false`
+    /// whenever an [`EnvelopeCryptor`] is supplied. Defaults to `true`.
+    pub raw_sections_for_pack: bool,
 }
 
 impl Default for StreamingBulkConfig {
     fn default() -> Self {
-        Self { chunk_windows: 4 }
+        Self {
+            chunk_windows: 4,
+            raw_sections_for_pack: true,
+        }
     }
 }
 
@@ -144,7 +158,7 @@ pub struct StreamingBulkOutput {
 
 struct StreamChunkState {
     capsules: Vec<(String, WarpCapsuleData)>,
-    compressed: Vec<Vec<Vec<u8>>>,
+    chunk_buffers: Vec<SampleChunkBuffer>,
     run_states: Vec<SampleCallabilityRun>,
     callsets_meta: Vec<StreamedCallsetMeta>,
     seen_alleles: AlleleUidHashSet,
@@ -153,6 +167,7 @@ struct StreamChunkState {
     active_windows: BTreeSet<WindowId>,
     current_window: Option<WindowId>,
     chunk_windows: usize,
+    raw_sections: bool,
     min_dp: u32,
     chunks_emitted: usize,
     total_records: usize,
@@ -164,6 +179,7 @@ impl StreamChunkState {
         capsules: Vec<(String, WarpCapsuleData)>,
         cfg: StreamingBulkConfig,
         min_dp: u32,
+        encrypted: bool,
     ) -> Self {
         let n = capsules.len();
         let callsets_meta = capsules
@@ -177,9 +193,10 @@ impl StreamChunkState {
                 header_template_sha256: d.header_template_sha256,
             })
             .collect();
+        let chunk_buffers = (0..n).map(|_| SampleChunkBuffer::default()).collect();
         Self {
             capsules,
-            compressed: vec![Vec::new(); n],
+            chunk_buffers,
             run_states: vec![SampleCallabilityRun::default(); n],
             callsets_meta,
             seen_alleles: AlleleUidHashSet::default(),
@@ -188,6 +205,7 @@ impl StreamChunkState {
             active_windows: BTreeSet::new(),
             current_window: None,
             chunk_windows: cfg.chunk_windows.max(1),
+            raw_sections: cfg.raw_sections_for_pack && !encrypted,
             min_dp,
             chunks_emitted: 0,
             total_records: 0,
@@ -209,6 +227,7 @@ impl StreamChunkState {
     fn flush_chunk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         &mut self,
         contig_end: bool,
+        cryptor: Option<&dyn EnvelopeCryptor>,
         on_chunk: &mut F,
     ) -> Result<(), CoreError> {
         if self.active_windows.is_empty() && (!contig_end || self.spillover.is_empty()) {
@@ -226,17 +245,18 @@ impl StreamChunkState {
             }
         }
         let min_dp = self.min_dp;
+        let raw_sections = self.raw_sections;
         let outs: Vec<SampleChunkOut> = if self.capsules.len() <= 1 {
             self.capsules
                 .iter_mut()
-                .zip(&mut self.compressed)
-                .map(|((_, c), f)| drain_sample_chunk(c, f, min_dp))
+                .zip(&mut self.chunk_buffers)
+                .map(|((_, c), b)| drain_sample_chunk(c, b, min_dp, cryptor, raw_sections))
                 .collect::<Result<_, _>>()?
         } else {
             self.capsules
                 .par_iter_mut()
-                .zip(&mut self.compressed)
-                .map(|((_, c), f)| drain_sample_chunk(c, f, min_dp))
+                .zip(&mut self.chunk_buffers)
+                .map(|((_, c), b)| drain_sample_chunk(c, b, min_dp, cryptor, raw_sections))
                 .collect::<Result<_, _>>()?
         };
         for run in &mut self.run_states {
@@ -305,16 +325,17 @@ impl StreamChunkState {
         self.unique_sites
             .sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
         self.unique_sites.dedup_by_key(|s| s.allele_uid);
-        let pairs: Vec<_> = self.capsules.into_iter().zip(self.compressed).collect();
+        let raw_sections = self.raw_sections;
+        let pairs: Vec<_> = self.capsules.into_iter().zip(self.chunk_buffers).collect();
         let capsules: Vec<StreamedCapsule> = if pairs.len() <= 1 {
             pairs
                 .into_iter()
-                .map(|((n, t), f)| assemble_capsule(n, t, f, cryptor))
+                .map(|((n, t), b)| assemble_capsule(n, &t, b, cryptor, raw_sections))
                 .collect::<Result<_, _>>()?
         } else {
             pairs
                 .into_par_iter()
-                .map(|((n, t), f)| assemble_capsule(n, t, f, cryptor))
+                .map(|((n, t), b)| assemble_capsule(n, &t, b, cryptor, raw_sections))
                 .collect::<Result<_, _>>()?
         };
         Ok(StreamingBulkOutput {
@@ -330,40 +351,19 @@ impl StreamChunkState {
 
 fn assemble_capsule(
     sample_name: String,
-    mut tpl: WarpCapsuleData,
-    frags: Vec<Vec<u8>>,
+    tpl: &WarpCapsuleData,
+    buf: SampleChunkBuffer,
     cryptor: Option<&dyn EnvelopeCryptor>,
+    raw_sections: bool,
 ) -> Result<StreamedCapsule, CoreError> {
-    let (callset_id, subject, header_template_sha256) =
-        (tpl.callset_id, tpl.subject, tpl.header_template_sha256);
-    let provenance = tpl.provenance.clone();
-    let capsule_bytes = if frags.is_empty() {
-        WarpCapsuleWriter::write(&tpl, cryptor)?
-    } else if frags.len() == 1
-        && matches!(tpl.mode, CapsuleMode::LosslessClinical)
-        && cryptor.is_none()
-    {
-        frags
-            .into_iter()
-            .next()
-            .ok_or_else(|| CoreError::Codec("missing fragment".to_owned()))?
-    } else {
-        for frag in frags {
-            let mut d = WarpCapsuleReader::open(&frag, None)?.read_all()?;
-            tpl.records.append(&mut d.records);
-            tpl.ref_blocks.append(&mut d.ref_blocks);
-            tpl.spanning_deletions.append(&mut d.spanning_deletions);
-            tpl.witnesses.append(&mut d.witnesses);
-        }
-        WarpCapsuleWriter::write(&tpl, cryptor)?
-    };
+    let capsule_bytes = WarpCapsuleWriter::stitch_chunks(tpl, buf.chunks, cryptor, raw_sections)?;
     Ok(StreamedCapsule {
         sample_name,
-        callset_id,
-        subject,
+        callset_id: tpl.callset_id,
+        subject: tpl.subject,
         capsule_bytes,
-        header_template_sha256,
-        provenance,
+        header_template_sha256: tpl.header_template_sha256,
+        provenance: tpl.provenance.clone(),
     })
 }
 
@@ -454,22 +454,19 @@ pub fn stream_vcf_reader_bulk_collapsing<
         .map_err(|e| CoreError::Codec(format!("VCF header: {e}")))?;
     contigs.register_vcf_header(&header)?;
     let capsules = init_sample_capsules(&raw_header, &header, options, headers)?;
-    let mut state = StreamChunkState::new(capsules, config, options.min_dp);
+    let mut state = StreamChunkState::new(capsules, config, options.min_dp, cryptor.is_some());
     let mut stream_state = IngestStreamState::default();
     let mut inner = vcf_reader.into_inner();
-    let mut raw_batch: Vec<String> = Vec::with_capacity(LINE_BATCH_SIZE);
+    let mut raw_batch = VcfLineBatch::with_capacity(LINE_BATCH_SIZE);
 
     while read_vcf_line_batch(&mut inner, &mut raw_batch)? {
-        let mut parsed = Vec::with_capacity(raw_batch.len());
-        for raw in &raw_batch {
-            parsed.push(parse_bulk_line(
-                raw,
-                options,
-                &mut stream_state,
-                contigs,
-                state.capsules.len(),
-            )?);
-        }
+        let parsed = parse_bulk_batch(
+            raw_batch.as_slice(),
+            options,
+            &mut stream_state,
+            contigs,
+            state.capsules.len(),
+        )?;
         let mut start = 0_usize;
         for (idx, line) in parsed.iter().enumerate() {
             let win = WindowId::from_linear_pos(line.site.contig, line.site.pos_0based).0;
@@ -479,7 +476,7 @@ pub fn stream_vcf_reader_bulk_collapsing<
                 {
                     process_batch(sub, options, &mut state.capsules, &mut state.run_states)?;
                 }
-                state.flush_chunk(contig_end, &mut on_window_chunk)?;
+                state.flush_chunk(contig_end, cryptor, &mut on_window_chunk)?;
                 start = idx;
             }
             state.active_windows.insert(win);
@@ -491,7 +488,7 @@ pub fn stream_vcf_reader_bulk_collapsing<
             process_batch(tail, options, &mut state.capsules, &mut state.run_states)?;
         }
     }
-    state.flush_chunk(true, &mut on_window_chunk)?;
+    state.flush_chunk(true, cryptor, &mut on_window_chunk)?;
     state.finalize(cryptor)
 }
 
@@ -508,7 +505,7 @@ fn stream_bcf_bulk<R: Read, F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     let (raw_header, header) = read_bcf_header_with_raw(&mut bcf_reader)?;
     contigs.register_vcf_header(&header)?;
     let capsules = init_sample_capsules(&raw_header, &header, options, headers)?;
-    let mut state = StreamChunkState::new(capsules, config, options.min_dp);
+    let mut state = StreamChunkState::new(capsules, config, options.min_dp, cryptor.is_some());
     let mut stream_state = IngestStreamState::default();
     for result in bcf_reader.record_bufs(&header) {
         let record = result.map_err(|e| CoreError::Codec(format!("BCF parse: {e}")))?;
@@ -521,7 +518,7 @@ fn stream_bcf_bulk<R: Read, F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
             .map_err(|_| CoreError::IntegerOverflow { context: "BCF POS" })?;
         let win = WindowId::from_linear_pos(contig_id, pos_0).0;
         if let Some(contig_end) = state.needs_flush_before(win) {
-            state.flush_chunk(contig_end, &mut on_window_chunk)?;
+            state.flush_chunk(contig_end, cryptor, &mut on_window_chunk)?;
         }
         state.active_windows.insert(win);
         state.current_window = Some(win);
@@ -534,7 +531,7 @@ fn stream_bcf_bulk<R: Read, F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
             &mut state.capsules,
         )?;
     }
-    state.flush_chunk(true, &mut on_window_chunk)?;
+    state.flush_chunk(true, cryptor, &mut on_window_chunk)?;
     state.finalize(cryptor)
 }
 
@@ -544,6 +541,7 @@ mod tests {
     use crate::vcf_ingest::{ingest_vcf_or_bcf_path_collapsing, into_callset_submission};
     use std::io::Write;
     use tempfile::TempDir;
+    use warptile_capsule::WarpCapsuleReader;
     use warptile_catalog::{EngineConfig, LocusQuery, WarptileEngine};
     use warptile_core::{SexKaryotype, VariantClass};
 
@@ -575,7 +573,7 @@ mod tests {
         let opts = VcfIngestOptions::default();
         let (mut mh, mut mc) = (HeaderTemplateStore::new(), ContigRegistry::new());
         let mono_in = ingest_vcf_or_bcf_path_collapsing(&plain, &opts, &mut mh, &mut mc, None)?;
-        let mono_caps: Vec<_> = mono_in.iter().map(|c| c.capsule_bytes.clone()).collect();
+        let mono_data: Vec<_> = mono_in.iter().map(|c| c.data.clone()).collect();
         let cfg = EngineConfig {
             durable_wal: false,
             ..EngineConfig::default()
@@ -584,22 +582,24 @@ mod tests {
         let subs = mono_in.into_iter().map(into_callset_submission).collect();
         let _ = mono.ingest_bulk_and_compact(subs, SexKaryotype::XX).await?;
 
-        for (path, cw) in [(&plain, 1_usize), (&gz, 2_usize)] {
+        for (path, cw, raw_pack) in [(&plain, 1_usize, true), (&gz, 2_usize, false)] {
             let mut sh = HeaderTemplateStore::new();
             let mut sc = ContigRegistry::new();
             let mut chunks = Vec::new();
-            let scfg = StreamingBulkConfig { chunk_windows: cw };
+            let scfg = StreamingBulkConfig {
+                chunk_windows: cw,
+                raw_sections_for_pack: raw_pack,
+            };
             let out = stream_vcf_bulk_collapsing(path, &opts, &mut sh, &mut sc, None, scfg, |c| {
                 chunks.push(c);
                 Ok(())
             })?;
             assert!(out.chunks_emitted >= 4 && out.unique_sites.len() == 9);
-            assert!(
-                out.capsules
-                    .iter()
-                    .zip(&mono_caps)
-                    .all(|(a, b)| &a.capsule_bytes == b)
-            );
+            for (streamed, expected) in out.capsules.iter().zip(&mono_data) {
+                let reader = WarpCapsuleReader::open(&streamed.capsule_bytes, None)?;
+                assert_eq!(reader.header().is_raw_sections(), raw_pack);
+                assert_eq!(reader.read_all()?, *expected);
+            }
 
             let mut eng = WarptileEngine::init_in_memory(cfg.clone()).await?;
             let meta = out

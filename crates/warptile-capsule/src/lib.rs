@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
+pub mod chunk;
 pub mod cigar;
 pub mod crypto;
 pub mod differ;
@@ -26,6 +27,7 @@ mod wire_ext;
 pub mod writer;
 
 pub use assembly::{PafGafAssemblyCapsule, qv_interval_band, reverse_complement};
+pub use chunk::{MAX_CHUNK_ORD, SealedContigChunk, contig_chunk_section_id};
 pub use cigar::{
     AlignmentFormat, AssemblyAlignment, CigarOp, parse_alignment_line, parse_cg_cigar,
 };
@@ -40,8 +42,8 @@ pub use differ::{
 };
 pub use format::{
     CapsuleContigData, CapsuleHeader, CapsuleMode, ContigDirectoryEntry, GRAPH_CONTIG,
-    MAX_ASSEMBLY_CONTIG_BYTES, MAX_SECTION_BYTES, MetadataSection, WarpCapsuleData, WarpFooter,
-    record_contig,
+    MAX_ASSEMBLY_CONTIG_BYTES, MAX_SECTION_BYTES, MODE_FLAG_RAW_SECTIONS, MetadataSection,
+    WarpCapsuleData, WarpFooter, record_contig,
 };
 pub use header_store::{
     CallsetProvenanceDiff, HeaderLinePatch, HeaderTemplateStore, VcfHeaderTemplate,

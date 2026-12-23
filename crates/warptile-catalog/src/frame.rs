@@ -21,6 +21,8 @@ pub const MAGIC_KV_PARTITION_V1: [u8; 8] = *b"WKVP\x01\x00\x00\x00";
 pub const MAGIC_TILE_AUX_V1: [u8; 8] = *b"WAUX\x01\x00\x00\x00";
 /// Magic header for compact Zstd-compressed binary `TileAuxData` stored inside a `.wtl.col` cell (v2).
 pub const MAGIC_TILE_AUX_V2: [u8; 8] = *b"WAUX\x02\x00\x00\x00";
+/// Magic header for byte-shuffled columnar Zstd-compressed `TileAuxData` inside `.wtl.col` (v3).
+pub const MAGIC_TILE_AUX_V3: [u8; 8] = *b"WAUX\x03\x00\x00\x00";
 
 /// Converts a `serde_json` failure into [`CoreError::Codec`].
 pub(crate) fn json_err(err: &serde_json::Error) -> CoreError {

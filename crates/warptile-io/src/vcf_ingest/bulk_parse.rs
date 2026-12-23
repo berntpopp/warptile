@@ -30,7 +30,9 @@ pub(super) struct FormatLayout {
     pub(super) somatic: Option<usize>,
     pub(super) extra: Vec<(usize, String)>,
     pub(super) has_special_flags: bool,
+    pub(super) has_no_extra_tags: bool,
     pub(super) max_fast_idx: usize,
+    pub(super) max_fast_alt_idx: usize,
 }
 
 impl FormatLayout {
@@ -84,8 +86,17 @@ impl FormatLayout {
                 _ => {}
             }
         }
+        out.has_no_extra_tags = out.extra.is_empty()
+            && out.ps.is_none()
+            && out.psl.is_none()
+            && out.pso.is_none()
+            && out.laa.is_none()
+            && out.lad.is_none()
+            && out.lpl.is_none();
         let fast_indices = [out.gt, out.gq, out.dp, out.min_dp, out.ad, out.laa, out.lad];
         out.max_fast_idx = fast_indices.into_iter().flatten().max().unwrap_or(0);
+        let fast_alt_indices = [out.gt, out.gq, out.dp, out.min_dp, out.ad, out.pl];
+        out.max_fast_alt_idx = fast_alt_indices.into_iter().flatten().max().unwrap_or(0);
         out
     }
 }
@@ -298,12 +309,12 @@ fn parse_u32_csv(s: &str) -> Vec<u32> {
         .collect()
 }
 
+pub(super) fn parse_u16_clamped(s: &str) -> u16 {
+    s.parse::<u32>().map_or(0, |v| {
+        u16::try_from(v.min(u32::from(u16::MAX))).unwrap_or(u16::MAX)
+    })
+}
+
 fn parse_u16_csv(s: &str) -> Vec<u16> {
-    s.split(',')
-        .map(|p| {
-            p.parse::<u32>().map_or(0, |v| {
-                u16::try_from(v.min(u32::from(u16::MAX))).unwrap_or(u16::MAX)
-            })
-        })
-        .collect()
+    s.split(',').map(parse_u16_clamped).collect()
 }

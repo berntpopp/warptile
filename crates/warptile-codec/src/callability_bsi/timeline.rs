@@ -246,3 +246,120 @@ pub(crate) fn decode_transitions(
     }
     Ok(out)
 }
+
+/// Clips a genomic `[start, end)` interval to `window`, returning window-relative offsets.
+///
+/// # Errors
+/// Returns [`CoreError::InvalidInterval`] if `start > end`.
+pub fn clip_interval_to_window(
+    window: warptile_core::WindowId,
+    start_0based: u32,
+    end_0based_excl: u32,
+) -> Result<Option<(u32, u32)>, CoreError> {
+    if start_0based > end_0based_excl {
+        return Err(CoreError::InvalidInterval {
+            start: start_0based,
+            end: end_0based_excl,
+        });
+    }
+    let win_start = window.start_pos_0based();
+    let win_end = window.end_pos_0based();
+    let s = u64::from(start_0based).max(win_start);
+    let e = u64::from(end_0based_excl).min(win_end);
+    if s >= e {
+        return Ok(None);
+    }
+    let rel = |v: u64| {
+        u32::try_from(v - win_start).map_err(|_| CoreError::IntegerOverflow {
+            context: "window-relative offset",
+        })
+    };
+    Ok(Some((rel(s)?, rel(e)?)))
+}
+
+/// Returns the sorted, merged window-relative `[start, end)` ranges covered by `scope`.
+///
+/// # Errors
+/// Returns [`CoreError::InvalidInterval`] for a scope interval with `start > end`.
+pub fn scope_window_ranges(
+    scope: &warptile_core::AssayScope,
+    window: warptile_core::WindowId,
+) -> Result<Vec<(u32, u32)>, CoreError> {
+    let mut ranges = match scope {
+        warptile_core::AssayScope::FullGenome => return Ok(vec![(0, WINDOW_SIZE_BP)]),
+        warptile_core::AssayScope::Empty => return Ok(Vec::new()),
+        warptile_core::AssayScope::Intervals(intervals) => {
+            let mut out = Vec::new();
+            for &(contig, start, end) in intervals {
+                if contig == window.contig
+                    && let Some(r) = clip_interval_to_window(window, start, end)?
+                {
+                    out.push(r);
+                }
+            }
+            out
+        }
+    };
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    Ok(merged)
+}
+
+/// Resolves overlapping `(start, end, state)` pieces into disjoint segments via `resolve`,
+/// which maps per-state coverage counts (`counts[s]` for state `s`) to the effective state.
+pub(crate) fn resolve_segments(
+    pieces: &[(u32, u32, u8)],
+    resolve: impl Fn(&[u32; 4]) -> u8,
+) -> Vec<(u32, u32, u8)> {
+    let mut events: Vec<(u32, u8, bool)> = Vec::with_capacity(pieces.len() * 2);
+    for &(s, e, st) in pieces {
+        if s < e {
+            events.push((s, st, true));
+            events.push((e, st, false));
+        }
+    }
+    events.sort_unstable();
+    let mut counts = [0_u32; 4];
+    let mut out: Vec<(u32, u32, u8)> = Vec::new();
+    let mut idx = 0;
+    while let Some(&(pos, _, _)) = events.get(idx) {
+        while let Some(&(p, st, open)) = events.get(idx)
+            && p == pos
+        {
+            if let Some(c) = counts.get_mut(usize::from(st)) {
+                *c = if open { *c + 1 } else { c.saturating_sub(1) };
+            }
+            idx += 1;
+        }
+        let state = resolve(&counts);
+        if let Some(&(next, _, _)) = events.get(idx)
+            && state != 0
+        {
+            match out.last_mut() {
+                Some(last) if last.1 == pos && last.2 == state => last.1 = next,
+                _ => out.push((pos, next, state)),
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn intersect_ranges(
+    s: u32,
+    e: u32,
+    ranges: &[(u32, u32)],
+    mut emit: impl FnMut(u32, u32),
+) {
+    for &(rs, re) in ranges {
+        let (a, b) = (s.max(rs), e.min(re));
+        if a < b {
+            emit(a, b);
+        }
+    }
+}

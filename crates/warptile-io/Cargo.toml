@@ -11,10 +11,15 @@ description = "noodles VCF/GVCF/BCF ingest and export, rGFA snarl mapper, Arrow 
 [lints]
 workspace = true
 
+[features]
+default = ["bgzf-libdeflate"]
+bgzf-libdeflate = ["dep:noodles-bgzf"]
+
 [dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
 noodles.workspace = true
+noodles-bgzf = { workspace = true, optional = true }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -26,7 +26,7 @@ use std::sync::{Arc, RwLock};
 use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
-use warptile_capsule::format::MODE_FLAG_ENCRYPTED;
+use warptile_capsule::format::{MODE_FLAG_ENCRYPTED, MODE_FLAG_RAW_SECTIONS};
 use warptile_core::wire::{MAGIC_WARP_V1, MAGIC_WARPENC_V1, WireCursor, WireWriter, verify_crc32};
 use warptile_core::{BlobPackId, ByteLen, ByteOffset, CAPSULES_PER_BLOB_PACK, CoreError};
 
@@ -74,11 +74,27 @@ pub fn is_encrypted_warp_capsule(bytes: &[u8]) -> bool {
     false
 }
 
-/// Attempts to build a v2 dictionary-compressed `.blob` pack from plaintext capsules.
+/// Returns `true` if `bytes` is a `.warp` v1 capsule whose sections are already individually
+/// Zstd-compressed (`MODE_FLAG_RAW_SECTIONS` is clear).
+///
+/// Running outer `.blob` v2 Zstd dictionary training over already-Zstd payloads wastes CPU with
+/// zero compression gain and automatically bypasses training.
+#[must_use]
+pub fn is_already_zstd_warp_capsule(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&MAGIC_WARP_V1)
+        && let Some(&mode_flags) = bytes.get(WARP_MODE_FLAGS_OFFSET)
+    {
+        return (mode_flags & MODE_FLAG_RAW_SECTIONS) == 0;
+    }
+    false
+}
+
+/// Attempts to build a v2 dictionary-compressed `.blob` pack from plaintext raw-section capsules.
 ///
 /// Returns `Ok(None)` when the pack has fewer than [`MIN_DICT_PACK_CAPSULES`] capsules, contains
-/// any encrypted capsule, dictionary training fails, or dictionary packing does not save at least
-/// 5% relative to raw payload bytes (`dict_header + dict + compressed_slots < raw_total * 95 / 100`).
+/// any encrypted or already-Zstd-compressed `.warp` capsule, dictionary training fails, or
+/// dictionary packing does not save at least 5% relative to raw payload bytes
+/// (`dict_header + dict + compressed_slots < raw_total * 95 / 100`).
 pub(crate) fn try_build_dict_pack(
     pack_id: BlobPackId,
     entries: &[BlobSlotEntry],
@@ -88,7 +104,9 @@ pub(crate) fn try_build_dict_pack(
 ) -> Result<Option<SealedBlobPack>, CoreError> {
     if slices.len() < MIN_DICT_PACK_CAPSULES
         || raw_total_bytes == 0
-        || slices.iter().any(|s| is_encrypted_warp_capsule(s))
+        || slices
+            .iter()
+            .any(|s| is_encrypted_warp_capsule(s) || is_already_zstd_warp_capsule(s))
     {
         return Ok(None);
     }

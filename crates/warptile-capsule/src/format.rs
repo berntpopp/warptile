@@ -24,6 +24,9 @@ pub const MODE_FLAG_QUANTIZED: u8 = 0x01;
 pub const MODE_FLAG_SOMATIC: u8 = 0x02;
 /// `mode_flags` bit `2`: sections and contig directory are wrapped in `WARPENC1` AEAD envelopes.
 pub const MODE_FLAG_ENCRYPTED: u8 = 0x04;
+/// `mode_flags` bit `3`: section payloads are stored uncompressed without per-section Zstd
+/// framing (valid only when unencrypted, e.g., for outer `.blob` v2 shared-dictionary packing).
+pub const MODE_FLAG_RAW_SECTIONS: u8 = 0x08;
 /// Zstd compression level used for contig groups and metadata.
 pub const ZSTD_LEVEL: i32 = 9;
 /// Hard upper bound (`128 MiB`) on an uncompressed `.warp` section payload to prevent Zstd bombs.
@@ -190,6 +193,12 @@ impl CapsuleHeader {
         self.mode_flags & MODE_FLAG_ENCRYPTED != 0
     }
 
+    /// Returns `true` if sections are stored uncompressed without per-section Zstd framing.
+    #[must_use]
+    pub const fn is_raw_sections(&self) -> bool {
+        self.mode_flags & MODE_FLAG_RAW_SECTIONS != 0
+    }
+
     /// Encodes the header into exactly [`WARP_HEADER_LEN`] bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -209,7 +218,9 @@ impl CapsuleHeader {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`], [`CoreError::InvalidMagic`],
-    /// [`CoreError::InvalidModality`], or [`CoreError::Codec`] for unknown flag bits.
+    /// [`CoreError::InvalidModality`], or [`CoreError::Codec`] for unknown or mutually
+    /// exclusive flag bits (such as [`MODE_FLAG_RAW_SECTIONS`] combined with
+    /// [`MODE_FLAG_ENCRYPTED`]).
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         let mut cur = WireCursor::new(bytes);
         cur.expect_magic(MAGIC_WARP_V1)?;
@@ -218,11 +229,17 @@ impl CapsuleHeader {
         let catalog_epoch = CatalogEpochId(cur.read_u16()?);
         let modality = ModalitySlot::from_u8(cur.read_u8()?)?;
         let mode_flags = cur.read_u8()?;
-        if mode_flags & !(MODE_FLAG_QUANTIZED | MODE_FLAG_SOMATIC | MODE_FLAG_ENCRYPTED) != 0 {
+        let known_flags =
+            MODE_FLAG_QUANTIZED | MODE_FLAG_SOMATIC | MODE_FLAG_ENCRYPTED | MODE_FLAG_RAW_SECTIONS;
+        if mode_flags & !known_flags != 0 {
             return Err(CoreError::Codec(format!(
                 "unknown .warp mode_flags bits {mode_flags:#04x}"
             )));
         }
+        validate_raw_and_encrypted(
+            mode_flags & MODE_FLAG_RAW_SECTIONS != 0,
+            mode_flags & MODE_FLAG_ENCRYPTED != 0,
+        )?;
         let contig_count = cur.read_u32()?;
         let header_template_sha256 = cur.read_array::<32>()?;
         Ok(Self {
@@ -235,6 +252,19 @@ impl CapsuleHeader {
             header_template_sha256,
         })
     }
+}
+
+/// Rejects combining [`MODE_FLAG_RAW_SECTIONS`] with [`MODE_FLAG_ENCRYPTED`].
+pub(crate) fn validate_raw_and_encrypted(
+    raw_sections: bool,
+    encrypted: bool,
+) -> Result<(), CoreError> {
+    if raw_sections && encrypted {
+        return Err(CoreError::Codec(
+            "invalid .warp mode_flags: raw sections cannot be combined with encryption".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Directory entry locating one seekable Zstd contig group.

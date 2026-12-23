@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analytics;
+mod analytics_matmul;
 pub mod blob_pack;
 mod blob_pack_manager;
 pub mod compactor;
@@ -16,6 +17,7 @@ mod engine_commit;
 mod engine_ops;
 mod engine_rebase;
 mod engine_recover;
+mod engine_scrub;
 pub mod facts;
 mod facts_differ;
 pub mod frame;
@@ -36,11 +38,14 @@ mod tile_aux;
 pub mod tile_cache;
 pub mod tile_codec;
 mod tile_extract;
+mod tile_range_cache;
+mod tile_range_query;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
+pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, GwasSiteScore};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
-    CapsuleLocation, SealedBlobPack,
+    CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
 };
 pub use compactor::{
     CompactionDecision, CompactionOptions, PlaneChange, StripeCompactionInput,
