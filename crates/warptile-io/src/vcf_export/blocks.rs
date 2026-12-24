@@ -4,7 +4,9 @@ use noodles::vcf;
 use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
 use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
 use noodles::vcf::variant::record_buf::{AlternateBases, Info, RecordBuf};
-use warptile_core::{CallabilityBand, CoreError, GenotypeCall, ReferenceBlockInterval};
+use warptile_core::{
+    CallabilityBand, CoreError, GenotypeCall, OneCopy, PloidyException, ReferenceBlockInterval,
+};
 
 use super::record::{HeaderContigNames, to_noodles_pos};
 use super::sample::{FormatFields, push_quality_and_depth};
@@ -50,12 +52,7 @@ pub(super) fn ref_block_to_record_buf(
         .set_alternate_bases(AlternateBases::from(vec![Some(gvcf_sym.to_owned())]))
         .set_info(info);
     if has_sample {
-        let called = block.band != CallabilityBand::Band0Uncallable;
-        let gt = if called {
-            GenotypeCall::hom_ref(block.attrs.phased)
-        } else {
-            GenotypeCall::diploid(None, None, block.attrs.phased)
-        };
+        let gt = block_genotype(block, contigs.is_mitochondrial(block.contig));
         let mut fields = FormatFields::default();
         fields.set("GT", Some(SampleValue::Genotype(call_to_noodles_gt(&gt))));
         // The block keeps the minimum depth, so it belongs in MIN_DP when the header has it.
@@ -77,4 +74,26 @@ pub(super) fn ref_block_to_record_buf(
         builder = builder.set_samples(fields.into_samples());
     }
     Ok(builder.build())
+}
+
+/// The genotype `block` stands for, with as many copies as the source called.
+fn block_genotype(block: &ReferenceBlockInterval, is_mito: bool) -> GenotypeCall {
+    let attrs = &block.attrs;
+    let called = block.band != CallabilityBand::Band0Uncallable;
+    let copies = attrs
+        .ploidy
+        .map_or(if is_mito { 1 } else { 2 }, PloidyException::copy_count);
+    match (copies, attrs.one_copy) {
+        (1, OneCopy::Half) if called => {
+            let (first, second) = if attrs.called_first {
+                (Some(0), None)
+            } else {
+                (None, Some(0))
+            };
+            GenotypeCall::diploid(first, second, attrs.phased)
+        }
+        (1, _) => GenotypeCall::haploid(called.then_some(0)),
+        (2, _) if called => GenotypeCall::hom_ref(attrs.phased),
+        _ => GenotypeCall::diploid(None, None, attrs.phased),
+    }
 }

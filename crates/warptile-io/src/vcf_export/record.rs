@@ -145,6 +145,10 @@ impl<'a> HeaderContigNames<'a> {
             |name| (*name).to_owned(),
         )
     }
+
+    pub(super) fn is_mitochondrial(&self, contig: ContigId) -> bool {
+        self.registry.is_mitochondrial(contig)
+    }
 }
 
 /// Whether two untagged records at one locus with the same `REF` came from one source line.

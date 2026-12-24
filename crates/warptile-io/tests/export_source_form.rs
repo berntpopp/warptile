@@ -6,7 +6,8 @@ use std::io::Cursor;
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleReader};
 use warptile_io::{
     ContigRegistry, StreamingBulkConfig, VcfExportOptions, VcfIngestOptions,
-    export_capsule_vcf_to_string, ingest_vcf_str, stream_vcf_reader_bulk_collapsing,
+    export_capsule_vcf_to_string, ingest_vcf_reader_collapsing, ingest_vcf_str,
+    stream_vcf_reader_bulk_collapsing,
 };
 
 const HEADER: &str = "##fileformat=VCFv4.3\n##contig=<ID=chr1>\n\
@@ -81,4 +82,46 @@ fn bridged_calls_export_their_known_sites_only() {
         rows(&data, &headers, &contigs),
         ["100 N <*> 0/0 END=100", "500 N <*> 0/0 END=500"]
     );
+}
+
+/// Reference blocks keep the number of copies and the spelling of the source genotype.
+#[test]
+fn reference_blocks_export_their_genotype() {
+    let blocks = [
+        ("chr1", "0/0"),
+        ("chr1", "0|0"),
+        ("chr1", "0"),
+        ("chr1", "0/."),
+        ("chr1", "./0"),
+        ("chr1", ".|0"),
+        ("chr1", "./."),
+        ("chrX", "0"),
+        ("chrX", "0/0"),
+        ("chrM", "0"),
+        ("chrM", "0/0"),
+    ];
+    let mut text = HEADER.replace(
+        "##FORMAT",
+        "##contig=<ID=chrX>\n##contig=<ID=chrM>\n##ALT=<ID=NON_REF,Description=\"r\">\n\
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n##FORMAT",
+    );
+    let mut expected = Vec::new();
+    for ((contig, gt), start) in blocks.iter().zip((100_u32..).step_by(100)) {
+        let end = start + 49;
+        text.push_str(&format!(
+            "{contig}\t{start}\t.\tN\t<NON_REF>\t.\t.\tEND={end}\tGT\t{gt}\n"
+        ));
+        expected.push(format!("{start} N <NON_REF> {gt} END={end}"));
+    }
+    let (mut headers, mut contigs) = (HeaderTemplateStore::new(), ContigRegistry::grch38_default());
+    let options = VcfIngestOptions::default();
+    let plain = ingest_vcf_str(&text, &options, &mut headers, &mut contigs, None).unwrap();
+    let source = Cursor::new(text);
+    let collapsed =
+        ingest_vcf_reader_collapsing(source, &options, &mut headers, &mut contigs, None).unwrap();
+    for out in [plain, collapsed] {
+        let stored = WarpCapsuleReader::open(&out[0].capsule_bytes, None).unwrap();
+        let data = stored.read_all().unwrap();
+        assert_eq!(rows(&data, &headers, &contigs), expected);
+    }
 }
