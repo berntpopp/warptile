@@ -208,9 +208,11 @@ that subject to fail closed with `CoreError::CryptoShredded`.
 ## 4. Metadata Section & Header Deduplication
 
 After stripping the 12-byte `(callset_id, METADATA_SECTION_ID)` prefix, the
-metadata plaintext holds (`METADATA_VERSION = 1`):
+metadata plaintext holds (`METADATA_VERSION = 1`, or `2` with site calls, Section 4.1):
 
 `version: u8 (1) | mode: u8 (0=LosslessClinical, 1=QuantizedBiobank) | partition: u8 (0=GermlineDiploid, 1=SomaticDisjoint) | CallsetProvenanceDiff | spanning_total: varint u64 | witness_total: varint u64`
+
+Version `2` appends the site calls. Capsules without them are written as version `1`.
 
 Shared VCF header templates (`VcfHeaderTemplate`) are deduplicated across
 callsets by 32-byte SHA-256 in `HeaderTemplateStore` (`header_store.rs`,
@@ -220,6 +222,52 @@ CRC32). `reconstruct_header` merges the template with `CallsetProvenanceDiff`
 same lines in the same order as the source header, including its one sample
 column. Line endings become `\n`, so CRLF or a missing final newline is not kept
 and the output is not guaranteed to be byte-identical.
+
+### 4.1 Site Calls & Shared Site List
+
+A bulk load stores hom-ref calls as runs, which do not tell the source lines apart.
+Its source lines are stored once in a site list, and each capsule holds the calls of
+its sample by line number (`site_calls.rs`, encrypted with the rest of the capsule):
+
+`list_id: u64 | lines: u32 | stream: length-prefixed bytes`
+
+A line without an entry has its usual hom-ref genotype (`0/0` or `0|0`, given by the
+list). All numbers in the stream are varint. Each entry starts with `v`:
+
+- `v & 3` is `0` (haploid), `1` (unphased diploid) or `2` (phased diploid):
+  `v >> 3` is the genotype and `v & 4` says that a record list follows. Alleles are
+  numbered `. = 0`, `REF = 1`, `ALT n = n + 1`. A pair `(a, b)` is `a*a + a + b` if
+  `a >= b`, else `b*b + a`.
+- `v == 3`: any other genotype, written in full, always with a record list.
+- `v & 3 == 3`, `v >> 2 = n > 0`: the previous entry also applies to the next `n`
+  lines, without records.
+
+All but repeats continue with the lines skipped since the previous entry, the full
+genotype if any, and the record list if any (count, then the `ALT` number of each
+record of the capsule that the line produced). Without a list there is one record per
+distinct `ALT` of the genotype, ascending.
+
+The site list is `warptile_meta/site_lists/<list_id as 16 hex digits>.wslt`
+(`site_list.rs`, integers little-endian):
+
+- `WSLT\x01\x00\x00\x00 | header_len: u32 | header_crc32: u32 | header | blocks`
+- Header: `list_id: u64 | lines: u32 | callset count: varint`, then per callset the
+  varint difference to the previous identifier, ascending.
+- Block: `lines: u32 | raw_len: u32 | packed_len: u32 | packed_crc32: u32 | packed`,
+  a Zstd frame of `numbers_len: u32 | numbers | text`.
+- Numbers of a line: `flags: u8`, contig `u16` (if `0x40`), varint difference to the
+  previous `POS` in the block (`0` at its start and after a contig change), varint
+  `ALT` count, `QUAL` `f32` (if `0x08`), varint `INFO/END` (if `0x20`). Flag `0x02`:
+  the usual genotype is `0|0`.
+- Text of a line: `REF`, each `ALT`, `ID` (if `0x04`), `FILTER` (if `0x10`), each
+  ended by a line feed.
+- An allele that no remaining subject carries is erased when subjects are shredded,
+  deleted or replaced: its `ALT` becomes empty, and a line without `ALT`s left is
+  reduced to flag `0x01`. Lines keep their numbers.
+
+gVCF reference blocks are not listed; they stay blocks of the capsule. A list is
+removed with the last active callset that refers to it. Depth and quality of a listed
+hom-ref call are not stored per line, so exports give them as missing.
 
 ## 5. Seekable Contig Group Payloads & `GT_FLAG_OTHER_ALT`
 
@@ -362,8 +410,8 @@ values per byte, even index in the low half, and unused bits must be `0`.
    `(1, 20)`, `(1, 30)` for bands `0..=3`. If `0x20`, a `lane` of attribute bytes
    follows: a single byte for all blocks, or one per block. Bits `0..=2` say that `GQ`,
    `DP`, `AD` were missing in the source, bits `3..=4` hold the called copies plus one
-   (`0` leaves ploidy to the karyotype), bit `5` is `sites_only`, bits `6..=7` must be
-   `0`. A `sites_only` block bridges consecutive called records of a cohort file: only
+   (`0` leaves ploidy to the karyotype), bit `5` is `sites_only`, bit `6` says
+   that the block is made of calls listed in the site calls, bit `7` must be `0`. A `sites_only` block bridges consecutive called records of a cohort file: only
    its first and last positions are known to be called.
 6. Spanning deletions and witnesses, encoded as in version 1 without a length.
 

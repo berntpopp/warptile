@@ -123,18 +123,7 @@ pub(super) fn for_each_listed_record(
     options: VcfExportOptions,
     sink: &mut dyn FnMut(&[RecordBuf]) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
-    let calls = data
-        .site_calls
-        .as_ref()
-        .filter(|c| (c.list_id(), c.lines()) == (list.list_id(), list.lines()))
-        .filter(|_| list.callsets().contains(&data.callset_id))
-        .ok_or_else(|| {
-            CoreError::Codec(format!(
-                "site list {} does not belong to callset {}",
-                list.list_id(),
-                data.callset_id.0
-            ))
-        })?;
+    let calls = list.check_owner(data)?;
     let mut calls = calls.calls().peekable();
     let mut pending = Pending::new(data);
     let writer = LineWriter {

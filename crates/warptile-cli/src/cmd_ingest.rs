@@ -169,13 +169,10 @@ async fn ingest_vcf_bulk_streaming(
     let stream_cfg = StreamingBulkConfig {
         storage_profile: params.storage_profile,
         columnar: true,
+        site_list: Some(meta.site_lists().next_id()?),
         ..StreamingBulkConfig::default()
     };
-    let cap_cryptor = if params.storage_profile.is_locus_only() {
-        None
-    } else {
-        cryptor
-    };
+    let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
     let output = stream_vcf_bulk_collapsing(
         &args.input,
         options,
@@ -224,6 +221,7 @@ async fn ingest_vcf_bulk_streaming(
     meta.index_sites(output.unique_sites);
     let meta_index_ms = t_meta_idx.elapsed().as_secs_f64() * 1_000.0;
     let t_meta_save = Instant::now();
+    meta.site_lists().save(output.site_list.as_deref())?;
     check_and_register(engine, meta, sample_map, params, &planned)?;
     let meta_save_ms = t_meta_save.elapsed().as_secs_f64() * 1_000.0;
 

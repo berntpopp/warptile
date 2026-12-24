@@ -20,6 +20,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use warptile_capsule::{SiteCalls, WarpCapsuleData};
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 use warptile_core::{CallsetId, ContigId, CoreError, normalize_linear_allele};
 
@@ -361,6 +362,56 @@ impl<'a> SiteList<'a> {
             return Err(CoreError::Codec("site list has excess data".to_owned()));
         }
         Ok(sites)
+    }
+
+    /// Copy of `data`, a capsule of this list, whose hom-ref runs are replaced by one block per
+    /// line, as [`warptile_capsule::CapsuleDiffer`] needs them.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if the list does not belong to the capsule, and decoding errors.
+    pub fn expand_runs(&self, data: &WarpCapsuleData) -> Result<WarpCapsuleData, CoreError> {
+        self.check_owner(data)?;
+        let mut positions = BTreeSet::new();
+        for block in self.blocks() {
+            let sites = block?.into_iter().flatten();
+            positions.extend(sites.map(|s| (s.contig, s.pos_0based)));
+        }
+        let mut out = data.clone();
+        out.site_calls = None;
+        out.ref_blocks.clear();
+        for block in &data.ref_blocks {
+            if !block.attrs.sites_only {
+                out.ref_blocks.push(*block);
+                continue;
+            }
+            // A run ends at every line without a call, so all lines inside it are called.
+            let start = (block.contig, block.start_0based);
+            for &(_, pos) in positions.range(start..(block.contig, block.end_0based_excl)) {
+                let mut site = *block;
+                site.start_0based = pos;
+                site.end_0based_excl = pos.saturating_add(1);
+                site.attrs.sites_only = false;
+                out.ref_blocks.push(site);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Checks that the capsule `data` refers to this list and returns its calls.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if it does not.
+    pub fn check_owner<'d>(&self, data: &'d WarpCapsuleData) -> Result<&'d SiteCalls, CoreError> {
+        data.site_calls
+            .as_ref()
+            .filter(|c| (c.list_id(), c.lines()) == (self.list_id, self.lines))
+            .filter(|_| self.callsets.contains(&data.callset_id))
+            .ok_or_else(|| {
+                CoreError::Codec(format!(
+                    "site list {} does not belong to callset {}",
+                    self.list_id, data.callset_id.0
+                ))
+            })
     }
 
     /// Stored form without the alleles `gone`; `None` if the list has none of them.

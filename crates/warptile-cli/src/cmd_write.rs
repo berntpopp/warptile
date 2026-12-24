@@ -17,8 +17,8 @@ use warptile_core::{
     StorageProfile, SubjectStripeId, WindowId,
 };
 use warptile_io::{
-    IngestedCallset, VcfIngestOptions, decode_uid_hex, encode_uid_hex, ingest_vcf_or_bcf_path,
-    to_callset_submission,
+    IngestedCallset, SiteList, VcfIngestOptions, decode_uid_hex, encode_uid_hex,
+    ingest_vcf_or_bcf_path, to_callset_submission,
 };
 
 use crate::args::{
@@ -227,12 +227,8 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     let (differ_events_opt, old_uids) = if let Some(ref old_bytes) = old_capsule_bytes {
         let old_reader = WarpCapsuleReader::open(old_bytes, cryptor_ref)?;
         let new_reader = WarpCapsuleReader::open(&ingested.capsule_bytes, cap_cryptor)?;
-        let diff_events = CapsuleDiffer::diff_readers(&old_reader, &new_reader)?;
-        let uids = collect_reader_allele_uids(&old_reader)?;
-        (
-            Some(u64::try_from(diff_events.len()).unwrap_or(u64::MAX)),
-            Some(uids),
-        )
+        let diff_events = count_diff_events(&meta, &old_reader, &new_reader)?;
+        (diff_events, Some(collect_reader_allele_uids(&old_reader)?))
     } else {
         (None, None)
     };
@@ -249,6 +245,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     let receipt = engine.replace_callset(old_id, sub).await?;
     let _ = meta.prune_candidate_alleles(&engine, old_uids.as_ref(), None)?;
     let snapshot = engine.flush().await?;
+    meta.site_lists().remove_unused(&engine)?;
     meta.save()?;
     let differ_events = differ_events_opt.unwrap_or_else(|| {
         receipt
@@ -264,6 +261,27 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         "retracted_events": receipt.retracted_events,
         "committed_seq": snapshot.seq.0,
     }))
+}
+
+/// Number of events that turn the old callset into the new one; `None` if the old capsule does not
+/// tell which sites its hom-ref runs apply to.
+fn count_diff_events(
+    meta: &StoreMeta,
+    old: &WarpCapsuleReader<'_>,
+    new: &WarpCapsuleReader<'_>,
+) -> Result<Option<u64>, CoreError> {
+    let events = if let Some(calls) = old.site_calls() {
+        let list = meta.site_lists().read(calls.list_id())?;
+        let old = SiteList::open(&list)?.expand_runs(&old.read_all()?)?;
+        CapsuleDiffer::diff_replace(&old, &new.read_all()?)?
+    } else {
+        let data = old.read_all()?;
+        if data.ref_blocks.iter().any(|b| b.attrs.sites_only) {
+            return Ok(None);
+        }
+        CapsuleDiffer::diff_readers(old, new)?
+    };
+    Ok(Some(u64::try_from(events.len()).unwrap_or(u64::MAX)))
 }
 
 /// Executes `warptile delete` (callset retraction and/or irreversible GDPR subject crypto-shredding,
@@ -341,6 +359,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         }
     };
     meta.retain_active_samples(&engine, &affected_subjects);
+    meta.site_lists().remove_unused(&engine)?;
     meta.save()?;
     if newly_shredded {
         // The rewritten windows lost their summaries.

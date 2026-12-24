@@ -16,6 +16,7 @@ mod cmd_write;
 mod cohort_scan;
 mod ingest_plan;
 mod output;
+mod site_lists;
 mod store_lock;
 mod store_meta;
 mod store_meta_bin;

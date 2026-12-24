@@ -8,13 +8,13 @@ fn site(pos: u32, ref_bases: &str, alts: &[&str]) -> ListedSite {
     ListedSite {
         contig: ContigId(pos_contig(pos)),
         pos_0based: pos % 1_000_000,
-        record_id: (pos % 3 == 0).then(|| format!("rs{pos}")),
+        record_id: pos.is_multiple_of(3).then(|| format!("rs{pos}")),
         ref_bases: ref_bases.to_owned(),
         alts: alts.iter().map(|a| Some((*a).to_owned())).collect(),
-        qual: (pos % 5 == 0).then_some(12.5),
-        filter: (pos % 7 == 0).then(|| "q10;s50".to_owned()),
-        end: (pos % 11 == 0).then_some(pos + 100),
-        phased_ref: pos % 2 == 0,
+        qual: pos.is_multiple_of(5).then_some(12.5),
+        filter: pos.is_multiple_of(7).then(|| "q10;s50".to_owned()),
+        end: pos.is_multiple_of(11).then_some(pos + 100),
+        phased_ref: pos.is_multiple_of(2),
     }
 }
 
