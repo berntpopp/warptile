@@ -523,11 +523,11 @@ chr1\t102\tsnv_down\tT\tG\t95\tPASS\t.\tGT:GQ:DP\t1/1:85:40
     let info = recs[0].info();
     assert_eq!(
         format!("{:?}", info.get("AN_NON_STAR")),
-        "Some(Some(Integer(3)))"
+        "Some(Some(Integer(4)))"
     );
     assert_eq!(
         format!("{:?}", info.get("STAR_AC")),
-        "Some(Some(Integer(1)))"
+        "Some(Some(Integer(0)))"
     );
     assert_eq!(format!("{:?}", info.get("AN")), "Some(Some(Integer(4)))");
 

@@ -43,11 +43,11 @@ pub(super) fn source_form(data: &WarpCapsuleData) -> Cow<'_, WarpCapsuleData> {
         out.ref_blocks.clear();
         for block in &data.ref_blocks {
             if !block.attrs.sites_only {
-                out.ref_blocks.push(block.clone());
+                out.ref_blocks.push(*block);
                 continue;
             }
             for start in [block.start_0based, block.end_0based_excl.saturating_sub(1)] {
-                let mut site = block.clone();
+                let mut site = *block;
                 site.start_0based = start;
                 site.end_0based_excl = start.saturating_add(1);
                 site.attrs.sites_only = false;

@@ -194,9 +194,9 @@ fn assert_three_stripe_popgen(label: &str, rows: &[RegionSiteSummary]) -> TestRe
     assert_rel_close(r4.hwe_mid_p, hwe_mid_p(10, 80, 10), 1e-12, "excess het");
     assert!(r4.inbreeding_f.is_some_and(|f| (f + 0.6).abs() < 1e-12));
 
-    // pos 5000: monomorphic alt (0, 0, 100) -> F = None, hwe_mid_p = 1.0
+    // pos 5000: monomorphic alt (0, 0, 100) -> F = None, hwe_mid_p = 0.5 (as plink2 --hardy midp)
     let r5 = find_row(rows, 5_000)?;
-    assert_rel_close(r5.hwe_mid_p, 1.0, 1e-15, "monomorphic alt");
+    assert_rel_close(r5.hwe_mid_p, 0.5, 1e-15, "monomorphic alt");
     assert!(r5.inbreeding_f.is_none());
 
     // pos 6000: singleton (99, 1, 0) -> hwe_mid_p = 0.5, F = inbreeding_coeff_f(99, 1, 0)
