@@ -120,6 +120,7 @@ mod tests {
             end_0based_excl: 8,
             is_hom: false,
             origin_allele: explicit_star_origin(ContigId(22), 7),
+            written_first: false,
         };
         assert!(is_explicit_star(&star));
         star.origin_allele.coord_system = CoordSystemDigest([0; 24]);
@@ -139,6 +140,7 @@ mod tests {
                 anchor_sort_key: [0; 16],
                 vrs_digest: [0; 24],
             },
+            written_first: false,
         };
         let spans = |holes: &[(u32, u32)]| -> Vec<(u32, u32)> {
             let pieces = cut_star(star, holes);

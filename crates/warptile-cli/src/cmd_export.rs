@@ -11,9 +11,9 @@ use warptile_catalog::{GenotypeCell, LocusQueryResult, WarptileEngine};
 use warptile_core::{CallsetId, ConsequenceClass, CoreError, EnvelopeCryptor, ParIntervals};
 use warptile_io::{
     ArrowColumn, ArrowProjectionConfig, CohortSample, CohortVariantSite, CohortVcfFormat,
-    CohortVcfOptions, CohortVcfWriter, PgenGenotype, PgenIndex, PgenSample, PgenSiteMeta,
-    VcfExportOptions, call_width, encode_pgen_genotypes, export_capsule_bcf, export_capsule_vcf,
-    export_capsule_vcf_bgzf, project_capsule_to_record_batch,
+    CohortVcfOptions, CohortVcfWriter, PgenGenotype, PgenHetPhase, PgenIndex, PgenSample,
+    PgenSiteMeta, VcfExportOptions, call_width, encode_pgen_phased_genotypes, export_capsule_bcf,
+    export_capsule_vcf, export_capsule_vcf_bgzf, project_capsule_to_record_batch,
     project_locus_results_to_record_batch, record_batch_to_json_string, write_psam,
     write_pvar_header, write_pvar_row,
 };
@@ -25,8 +25,9 @@ use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query
 use crate::output::{OutputFile, is_stdout};
 use crate::store_meta::StoreMeta;
 
-/// Stated in every cohort genotype export, because the store cannot reproduce phase.
-pub const PHASE_NOTE: &str = "not stored: genotypes are written unphased";
+/// Stated in every cohort genotype export.
+pub const PHASE_NOTE: &str =
+    "as in the source; data compacted before tiles kept phase is unphased; no phase sets";
 
 /// Executes `warptile export`.
 ///
@@ -285,23 +286,21 @@ fn export_pgen(
             .zip(rows)
             .map(|(site, row)| {
                 let kind = meta.contigs.ploidy_kind(site.contig);
-                let codes: Vec<PgenGenotype> = row
+                let codes: Vec<(PgenGenotype, PgenHetPhase)> = row
                     .iter()
                     .zip(&scope.samples)
                     .map(|(cell, sample)| {
-                        pgen_code(
-                            *cell,
-                            call_width(
-                                sample.karyotype,
-                                kind,
-                                site.pos_0based,
-                                cell.ploidy,
-                                &pseudoautosomal,
-                            ),
-                        )
+                        let width = call_width(
+                            sample.karyotype,
+                            kind,
+                            site.pos_0based,
+                            cell.ploidy,
+                            &pseudoautosomal,
+                        );
+                        (pgen_code(*cell, width), pgen_phase(*cell))
                     })
                     .collect();
-                encode_pgen_genotypes(&codes)
+                encode_pgen_phased_genotypes(&codes)
             })
             .collect::<Result<_, _>>()?;
         for (site, (vrtype, payload)) in sites.iter().zip(records) {
@@ -350,6 +349,16 @@ fn pgen_code(cell: GenotypeCell, width: u8) -> PgenGenotype {
         (ploidy, dosage) if dosage >= ploidy => PgenGenotype::HomAlt,
         (2, _) => PgenGenotype::Het,
         _ => PgenGenotype::Missing,
+    }
+}
+
+const fn pgen_phase(cell: GenotypeCell) -> PgenHetPhase {
+    if !cell.phase.is_phased() {
+        PgenHetPhase::Unphased
+    } else if cell.phase.is_allele_first() {
+        PgenHetPhase::AltFirst
+    } else {
+        PgenHetPhase::RefFirst
     }
 }
 

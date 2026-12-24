@@ -1,8 +1,8 @@
 //! Streaming multi-sample cohort `VCF`/`BCF` writer over resolved [`GenotypeCell`]s.
 //!
-//! The store keeps allele copies per subject but not which haplotype carries them, so genotypes are
-//! written unphased. A subject called on fewer copies than its expected ploidy is a half-call
-//! (`./1`); an uncalled subject is missing (`./.`), never `0/0`.
+//! Genotypes keep the separator and the allele order of the source call. Stores written before tiles
+//! kept phase give unphased genotypes in ascending order. A subject called on fewer copies than its
+//! expected ploidy is a half-call (`./1`); an uncalled subject is missing (`./.`), never `0/0`.
 
 use std::io::Write;
 
@@ -95,6 +95,8 @@ pub(super) struct Calls {
     pub(super) width: usize,
     /// Row-major allele codes (`samples * width`).
     pub(super) alleles: Vec<i16>,
+    /// Whether each sample's genotype is phased.
+    pub(super) phased: Vec<bool>,
     /// `GQ` per sample (`0` = missing); empty when the column is not written.
     pub(super) gq: Vec<u8>,
 }
@@ -254,8 +256,8 @@ impl Layout {
         if let Some(bytes) = self.encode_joint(&members)? {
             return Ok((bytes, 1));
         }
-        // A subject carries more copies than its ploidy: the alleles came from separate source
-        // lines and cannot share one genotype.
+        // A subject carries more copies than its ploidy, or two alleles on one haplotype: they came
+        // from separate source lines and cannot share one genotype.
         let mut out = Vec::new();
         for member in &members {
             let bytes = self
@@ -296,6 +298,7 @@ impl Layout {
         let mut spans: Vec<Vec<i16>> = Vec::new();
         let with_gq = self.options.genotypes && self.options.quality;
         let mut gq = Vec::new();
+        let mut separators = Vec::new();
         let mut width = 1_usize;
         for (column, sample) in self.samples.iter().enumerate() {
             let cells = members.iter().filter_map(|(_, row)| row.get(column));
@@ -324,12 +327,23 @@ impl Layout {
             if !self.options.genotypes {
                 continue;
             }
+            let Some((phased, first)) = joint_phase(&cells, star_code) else {
+                return Ok(None);
+            };
+            // Only a call of several copies can be phased.
+            let expected = expected.max(if phased && ploidy == 0 { 2 } else { 0 });
             let mut call = vec![ALLELE_MISSING; usize::from(expected.saturating_sub(ploidy))];
             call.extend(std::iter::repeat_n(0, usize::from(ploidy - copies - star)));
             for (code, cell) in (1_i16..).zip(cells) {
                 call.extend(std::iter::repeat_n(code, usize::from(cell.dosage)));
             }
             call.extend(std::iter::repeat_n(star_code, usize::from(star)));
+            if let Some(at) = first.and_then(|code| call.iter().position(|&c| c == code))
+                && let Some(head) = call.get_mut(..=at)
+            {
+                head.rotate_right(1);
+            }
+            separators.push(phased);
             width = width.max(call.len());
             spans.push(call);
             if with_gq {
@@ -345,7 +359,12 @@ impl Layout {
                     width.saturating_sub(call.len()),
                 ));
             }
-            Calls { width, alleles, gq }
+            Calls {
+                width,
+                alleles,
+                phased: separators,
+                gq,
+            }
         });
         let sites: Vec<&CohortVariantSite> = members.iter().map(|(site, _)| *site).collect();
         let star_alt = self.options.genotypes && counts.star > 0;
@@ -404,6 +423,37 @@ impl Layout {
             calls,
         })
     }
+}
+
+/// Separator of a sample's genotype and the allele code it starts with, if that is not the first one
+/// in ascending order. `None` when the cells put two alleles on the same haplotype, or when only one
+/// of two carried alleles is phased.
+fn joint_phase<'a>(
+    cells: &(impl Iterator<Item = &'a GenotypeCell> + Clone),
+    star_code: i16,
+) -> Option<(bool, Option<i16>)> {
+    let carried = (1_i16..).zip(cells.clone()).filter(|(_, c)| c.dosage > 0);
+    let Some((_, one)) = carried.clone().next() else {
+        let any = |f: fn(&GenotypeCell) -> bool| cells.clone().any(f);
+        let first = if any(|c| c.phase.is_star_first()) {
+            Some(star_code)
+        } else {
+            any(|c| c.phase.is_called_first()).then_some(0)
+        };
+        return Some((any(|c| c.phase.is_phased()), first));
+    };
+    let phased = one.phase.is_phased();
+    if carried.clone().any(|(_, c)| c.phase.is_phased() != phased) {
+        return None;
+    }
+    let mut firsts = carried.clone().filter(|(_, c)| c.phase.is_allele_first());
+    let first = firsts.next().map(|(code, _)| code);
+    let diploid_pair = one.ploidy == 2 && carried.count() == 2;
+    if phased && (firsts.next().is_some() || (diploid_pair && first.is_none())) {
+        return None;
+    }
+    let star = one.phase.is_star_first().then_some(star_code);
+    Some((phased, first.or(star)))
 }
 
 impl<W: Write> Sink<W> {

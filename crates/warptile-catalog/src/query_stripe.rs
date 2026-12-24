@@ -12,7 +12,8 @@ use warptile_core::{
     SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
-    CallabilityForwardCursor, ModalitySection, SitePlane, StarForwardCursor, SuperTileView,
+    CallabilityForwardCursor, ModalitySection, SectionPhase, SitePlane, StarForwardCursor,
+    SuperTileView,
 };
 
 use crate::facts::{CallFact, Fact, fold_facts, is_fact_live};
@@ -22,6 +23,7 @@ use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
 use crate::query_overlay::{HotOverlay, IntervalSweep, ploidy_kind, wal_subjects};
+use crate::query_phase::{CarrierPhase, PhaseScan, hot_carriers};
 use crate::query_resolve::{EntryPlanes, StripeLocus};
 use crate::tile_codec::{TileAuxData, extract_subject_facts};
 
@@ -33,6 +35,8 @@ pub(crate) struct ScanRequest {
     pub(crate) order: PrecedenceOrder,
     /// Restricts the scan to one modality.
     pub(crate) only: Option<ModalitySlot>,
+    /// Loads the phase and allele order of the genotypes.
+    pub(crate) phase: bool,
 }
 
 struct ColdSection {
@@ -181,7 +185,29 @@ pub(crate) struct StripeScan<'a> {
     expected: ExpectedPloidy,
     pub(crate) state: LocusState,
     pub(crate) dose: AlleleDose,
+    pub(crate) phase: Option<PhaseScan>,
     pos: u32,
+}
+
+fn load_section(
+    view: Option<&SuperTileView<Bytes>>,
+    stripe: SubjectStripeId,
+    modality: ModalitySlot,
+    phase: bool,
+) -> Result<Option<ModalitySection>, CoreError> {
+    match view {
+        Some(view) if phase => view.decode_section_with_phase(stripe, modality),
+        Some(view) => view.decode_section(stripe, modality),
+        None => Ok(None),
+    }
+}
+
+/// All subjects except `excluded`.
+fn mask_without(excluded: &Bitmap, words: usize) -> Bits {
+    let mut mask = Bits::new(words);
+    mask.words_mut().fill(u64::MAX);
+    mask.andnot_bitmap(excluded);
+    mask
 }
 
 impl<'a> StripeScan<'a> {
@@ -217,16 +243,14 @@ impl<'a> StripeScan<'a> {
         let tile = tile_ref
             .map(|sref| load_tile(ctx, sref, !hot_subjects.is_empty()))
             .transpose()?;
-        let mut sections: Vec<Option<ModalitySection>> = Vec::with_capacity(modalities.len());
-        for (modality, _) in &modalities {
-            sections.push(match &tile {
-                Some((view, _)) => view.decode_section(stripe, *modality)?,
-                None => None,
-            });
-        }
+        let tile_view = tile.as_ref().map(|(view, _)| view);
+        let load = |m: &ModalitySlot| load_section(tile_view, stripe, *m, request.phase);
+        let sections = modalities.iter().map(|(modality, _)| load(modality));
+        let sections: Vec<Option<ModalitySection>> = sections.collect::<Result<_, _>>()?;
         let (view, aux) = tile.unzip();
         let aux = aux.flatten();
         let mut hot = None;
+        let mut hot_facts = Vec::new();
         let mut cold_mask = None;
         if !hot_subjects.is_empty() {
             let base = match &view {
@@ -236,10 +260,12 @@ impl<'a> StripeScan<'a> {
                     aux.as_deref(),
                     sections.iter().flatten(),
                     Some(&hot_subjects),
+                    request.phase,
                 )?,
                 None => Vec::new(),
             };
-            let mut facts = fold_facts(base, window, ctx.wal.entries(window, stripe));
+            let mut facts =
+                fold_facts(base, window, ctx.wal.entries(window, stripe), request.phase);
             facts.retain(|f| is_fact_live(f, Some(vector)));
             hot = Some(HotOverlay::new(
                 &facts,
@@ -248,10 +274,8 @@ impl<'a> StripeScan<'a> {
                 &request.range,
                 min_band,
             ));
-            let mut mask = Bits::new(words);
-            mask.words_mut().fill(u64::MAX);
-            mask.andnot(&Bits::from_bitmap(words, &hot_subjects));
-            cold_mask = Some(mask);
+            cold_mask = Some(mask_without(&hot_subjects, words));
+            hot_facts = facts;
         }
         let hot_modalities = hot.as_ref().map_or(0, |h| h.modalities);
         let band0_aux = aux
@@ -271,6 +295,13 @@ impl<'a> StripeScan<'a> {
             let active = Bits::from_bitmap(words, &active);
             evidence.push(ModEvidence::new(modality, active, words));
         }
+        let phase = request.phase.then(|| {
+            let sections = evidence.iter().zip(&cold);
+            let sections = sections.map(|(e, c)| (e.modality, c.as_ref().map(|c| &c.section)));
+            let hot = (!hot_subjects.is_empty()).then_some((&hot_subjects, hot_facts.as_slice()));
+            PhaseScan::new(sections, window, hot, words)
+        });
+        let phase = phase.transpose()?;
         Ok(Some(Self {
             ctx,
             window,
@@ -287,6 +318,7 @@ impl<'a> StripeScan<'a> {
             evidence,
             expected: ExpectedPloidy::new(ctx, request.contig, stripe, words),
             dose: AlleleDose::new(words),
+            phase,
             pos: 0,
         }))
     }
@@ -345,7 +377,58 @@ impl<'a> StripeScan<'a> {
         }
         let par = self.ctx.in_par(self.contig, pos);
         self.state.evaluate(&self.evidence, &self.expected, par);
+        if let Some(phase) = &mut self.phase {
+            let mask = self.cold_mask.as_ref();
+            let cold = self.cold.iter().enumerate().flat_map(|(entry, cold)| {
+                let cold = cold.as_ref();
+                let cold = cold.filter(|c| c.section.phase != SectionPhase::Unknown);
+                let sites = cold
+                    .into_iter()
+                    .flat_map(|c| tile_alleles.iter().filter_map(|&idx| c.site(idx)));
+                sites.map(move |site| CarrierPhase::Cold {
+                    entry,
+                    carriers: site.phased(),
+                    mask,
+                })
+            });
+            let hot = self.hot.as_ref().map_or(&[][..], |h| h.calls_at(pos));
+            let hot = hot_carriers(hot, &self.evidence, |c| c.phased);
+            phase.seek(pos, &self.evidence, &self.state, cold.chain(hot));
+        }
         Ok(())
+    }
+
+    /// Finds out who writes the allele of the last [`Self::load_dose`] first.
+    pub(crate) fn load_order(&mut self, tile_idx: Option<u32>, uid: &AlleleUid) {
+        let Some(phase) = &mut self.phase else {
+            return;
+        };
+        let mask = self.cold_mask.as_ref();
+        let phased = self.cold.iter().enumerate().filter_map(|(entry, cold)| {
+            let cold = cold.as_ref()?;
+            let known = cold.section.phase != SectionPhase::Unknown;
+            let site = tile_idx.filter(|_| known).and_then(|idx| cold.site(idx))?;
+            Some(CarrierPhase::Cold {
+                entry,
+                carriers: site.phased(),
+                mask,
+            })
+        });
+        let cold = self.cold.iter().enumerate().filter_map(|(entry, cold)| {
+            let SectionPhase::Loaded(plane) = &cold.as_ref()?.section.phase else {
+                return None;
+            };
+            Some(CarrierPhase::Cold {
+                entry,
+                carriers: plane.first.get(&tile_idx?)?,
+                mask,
+            })
+        });
+        let hot = self.hot.as_ref();
+        let hot = hot.map_or(&[][..], |h| h.calls_of(self.pos, uid));
+        let hot_phased = hot_carriers(hot, &self.evidence, |c| c.phased);
+        let hot_first = hot_carriers(hot, &self.evidence, |c| c.written_first);
+        phase.set_allele(&self.state, phased.chain(hot_phased), cold.chain(hot_first));
     }
 
     /// Computes [`Self::dose`] for one allele at the position of the last [`Self::seek`].
@@ -488,7 +571,7 @@ pub(crate) fn load_live_facts(
         }
         None => Vec::new(),
     };
-    let mut facts = fold_facts(base, window, ctx.wal.entries(window, stripe));
+    let mut facts = fold_facts(base, window, ctx.wal.entries(window, stripe), true);
     facts.retain(|f| is_fact_live(f, ctx.vectors.get(&stripe)));
     Ok(facts)
 }

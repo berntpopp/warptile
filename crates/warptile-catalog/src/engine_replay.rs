@@ -225,7 +225,9 @@ impl OpenedState {
             WalRecord::CatalogMeta(change) => {
                 change.apply(&mut self.staged);
             }
-            WalRecord::CapsuleDelta { .. } | WalRecord::PloidyDelta { .. } => {}
+            WalRecord::CapsuleDelta { .. }
+            | WalRecord::PloidyDelta { .. }
+            | WalRecord::PhaseDelta { .. } => {}
         }
         Ok(())
     }

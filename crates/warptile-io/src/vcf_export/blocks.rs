@@ -53,9 +53,9 @@ pub(super) fn ref_block_to_record_buf(
     if has_sample {
         let called = block.band != CallabilityBand::Band0Uncallable;
         let gt = if called {
-            GenotypeCall::hom_ref(false)
+            GenotypeCall::hom_ref(block.attrs.phased)
         } else {
-            GenotypeCall::diploid(None, None, false)
+            GenotypeCall::diploid(None, None, block.attrs.phased)
         };
         let mut keys = vec!["GT".to_owned()];
         let mut vals = vec![Some(SampleValue::Genotype(call_to_noodles_gt(&gt)))];

@@ -118,8 +118,7 @@ fn cli_export_vcz_and_read_vcz_store_roundtrip() {
         ds.variants[1].genotypes,
         vec![vec![0, 0], vec![0, 1], vec![1, 1]]
     );
-    // The store does not keep which haplotype carries the allele, so 0|1 is exported unphased.
-    assert_eq!(ds.variants[1].phased, vec![false, false, false]);
+    assert_eq!(ds.variants[1].phased, vec![false, true, false]);
     assert_eq!(
         ds.variants[1].dosages.as_deref(),
         Some(&[0.0_f32, 1.0, 2.0][..])
@@ -400,8 +399,13 @@ chrX\t3000000\trsX\tT\tC\t95\tPASS\t.\tGT:GQ:DP\t1:90:40\t0:80:35
             exp_gt[2] = vec![0, -2];
             exp_gt[3] = vec![0, -2];
         }
-        // Tiles do not keep which haplotype carries the allele, so no call may claim phase.
-        let exp_ph = vec![false; 4];
+        // The three calls written with `|` above.
+        let phased_sample = match (contig_name.as_str(), var.position_1based) {
+            ("chr1", 100) => Some(3),
+            ("chr1", 200 | 70_000) => Some(0),
+            _ => None,
+        };
+        let exp_ph: Vec<bool> = (0..4).map(|i| Some(i) == phased_sample).collect();
         let mut exp_ds = vec![0.0_f32; 4];
         for c in q["results"][0]["carriers"].as_array().unwrap() {
             let sid = c["subject"].as_u64().unwrap();

@@ -7,14 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use warptile_capsule::{GRAPH_CONTIG, linear_spanning_deletion};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUidHashMap, CallabilityBand, CapsuleVariantRecord, ContigId,
-    CoreError, LocusAnchor, PartitionKind, PloidyException, SpanningDeletionInterval,
-    SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
+    CoreError, LocusAnchor, PartitionKind, PloidyException, ReferenceBlockInterval,
+    SpanningDeletionInterval, SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
 };
 
 use crate::facts::{
-    BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
-    allele_linear_locus, explicit_star_origin, record_locus, split_by_window,
+    BandFact, CallFact, Fact, PhaseFact, PhaseKind, PloidyFact, SlotKind, StarFact, WindowFact,
+    WitnessFact, allele_linear_locus, explicit_star_origin, record_locus, split_by_window,
 };
+use crate::facts_phase::settled;
 use crate::facts_star::cut_star;
 use crate::model::{CallsetSubmission, PloidyInterval};
 
@@ -29,17 +30,48 @@ use crate::model::{CallsetSubmission, PloidyInterval};
 /// # Errors
 /// Returns [`CoreError::InvalidInterval`] for empty/inverted intervals or
 /// [`CoreError::InvalidAllele`] if a linear record's `AlleleUid` disagrees with its anchor.
-#[expect(
-    clippy::too_many_lines,
-    reason = "cohesive zero-clone fact derivation over records, ref_blocks, spans, witnesses, ploidy"
-)]
 pub fn derive_callset_facts(
     sub: &CallsetSubmission,
     min_dp: u32,
 ) -> Result<BTreeSet<WindowFact>, CoreError> {
+    let (mut facts, seen) = derive_facts(sub, min_dp)?;
+    let mut by_window: BTreeMap<WindowId, Vec<PhaseFact>> = BTreeMap::new();
+    for (window, phase) in seen {
+        by_window.entry(window).or_default().push(phase);
+    }
+    for (window, seen) in by_window {
+        let runs = settled(window, seen).into_iter();
+        facts.extend(runs.map(|p| (window, Fact::Phase(p))));
+    }
+    Ok(facts)
+}
+
+/// Same as [`derive_callset_facts`] for a part of a callset. The phase of calls without an allele
+/// is returned as observed; [`settle_phase`](crate::facts::settle_phase) must join it when all
+/// facts of a window are known.
+///
+/// # Errors
+/// Same as [`derive_callset_facts`].
+pub fn derive_partial_facts(
+    sub: &CallsetSubmission,
+    min_dp: u32,
+) -> Result<Vec<WindowFact>, CoreError> {
+    let (facts, seen) = derive_facts(sub, min_dp)?;
+    let seen = seen.into_iter().map(|(w, p)| (w, Fact::Phase(p)));
+    Ok(facts.into_iter().chain(seen).collect())
+}
+
+type DerivedFacts = (BTreeSet<WindowFact>, Vec<(WindowId, PhaseFact)>);
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "cohesive zero-clone fact derivation over records, ref_blocks, spans, witnesses, ploidy"
+)]
+fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, CoreError> {
     let slot = SlotKind::of(sub.partition);
     let germline = slot == SlotKind::Germline;
     let mut facts: BTreeSet<WindowFact> = BTreeSet::new();
+    let mut phase = PhaseObservations::new(sub);
     let mut records_by_uid: AlleleUidHashMap<&CapsuleVariantRecord> = AlleleUidHashMap::default();
     let mut ploidy_intervals: Vec<PloidyInterval> = if germline {
         sub.ploidy_exceptions.clone()
@@ -88,6 +120,9 @@ pub fn derive_callset_facts(
                     insert_witness_fact(&mut facts, sub, w);
                 }
             }
+            if germline {
+                phase.add_record(rec, contig, pos, is_star && dosage > 0);
+            }
             if germline && rec.gt.called_ploidy() == 0 {
                 no_calls.push((contig, pos, pos.saturating_add(1)));
             }
@@ -113,7 +148,6 @@ pub fn derive_callset_facts(
                 PartitionKind::SomaticDisjoint
             };
             let is_hom = dosage > 0 && rec.gt.is_hom_alt(alt);
-            let phased = rec.gt.phased || rec.phase.phased;
             let pass = record_passes_filter(&rec.filter);
             let call = CallFact {
                 allele_uid: rec.allele_uid,
@@ -122,7 +156,9 @@ pub fn derive_callset_facts(
                 slot,
                 dosage,
                 hom: is_hom,
-                phased,
+                phased: rec.gt.phased,
+                written_first: partition == PartitionKind::GermlineDiploid
+                    && rec.gt.is_written_first(alt),
                 pass,
                 gq: rec.gq,
                 somatic: partition == PartitionKind::SomaticDisjoint,
@@ -180,6 +216,7 @@ pub fn derive_callset_facts(
                     Fact::Band(band)
                 };
                 facts.insert((w, fact));
+                phase.add_block(block, w, s, e);
             }
             if let Some(exception) = block.attrs.ploidy {
                 ploidy_intervals.push(PloidyInterval {
@@ -226,6 +263,7 @@ pub fn derive_callset_facts(
                     end_0based_excl: e,
                     is_hom: del.is_hom,
                     origin_allele: del.origin_allele,
+                    written_first: false,
                 };
                 facts.extend(
                     cut_star(star, &holes)
@@ -254,7 +292,80 @@ pub fn derive_callset_facts(
             }
         }
     }
-    Ok(facts)
+    Ok((facts, phase.seen))
+}
+
+/// Phase of calls without an allele, as the records and blocks of one callset tell it.
+struct PhaseObservations<'a> {
+    sub: &'a CallsetSubmission,
+    seen: Vec<(WindowId, PhaseFact)>,
+}
+
+impl<'a> PhaseObservations<'a> {
+    const fn new(sub: &'a CallsetSubmission) -> Self {
+        Self {
+            sub,
+            seen: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, window: WindowId, start_0based: u32, end_0based_excl: u32, kind: PhaseKind) {
+        let fact = PhaseFact {
+            subject: self.sub.subject,
+            modality: self.sub.modality,
+            start_0based,
+            end_0based_excl,
+            kind,
+        };
+        self.seen.push((window, fact));
+    }
+
+    /// Adds a record that calls `REF` or `*` only, or nothing at all.
+    fn add_record(&mut self, rec: &CapsuleVariantRecord, contig: ContigId, pos: u32, star: bool) {
+        let gt = &rec.gt;
+        let window = WindowId::from_linear_pos(contig, pos).0;
+        let end = pos.saturating_add(1);
+        let called = gt.called_ploidy();
+        if gt.alleles.len() < 2 {
+            return;
+        }
+        if called == 0 {
+            if gt.phased {
+                self.push(window, pos, end, PhaseKind::PhasedNoCall);
+            }
+        } else if star || gt.is_called_ref_only() {
+            self.push(window, pos, end, called_kind(gt.phased));
+            if gt.is_called_ref_only() && gt.is_written_first(0) {
+                self.push(window, pos, end, PhaseKind::CalledFirst);
+            }
+        }
+    }
+
+    /// Adds the part of `block` in `window`.
+    fn add_block(
+        &mut self,
+        block: &ReferenceBlockInterval,
+        window: WindowId,
+        start: u32,
+        end: u32,
+    ) {
+        if block.band != CallabilityBand::Band0Uncallable {
+            self.push(window, start, end, called_kind(block.attrs.phased));
+        } else if block.attrs.phased {
+            self.push(window, start, end, PhaseKind::PhasedNoCall);
+        }
+        if block.attrs.called_first {
+            self.push(window, start, end, PhaseKind::CalledFirst);
+        }
+    }
+}
+
+const fn called_kind(phased: bool) -> PhaseKind {
+    if phased {
+        PhaseKind::Phased
+    } else {
+        PhaseKind::Unphased
+    }
 }
 
 /// Sorts `(contig, start, end)` intervals and joins the overlapping ones.
@@ -294,6 +405,7 @@ fn insert_explicit_star(
             end_0based_excl: pos.saturating_add(1),
             is_hom: dosage >= 2,
             origin_allele: explicit_star_origin(contig, pos),
+            written_first: rec.gt.is_written_first(alt),
         }),
     ));
 }
@@ -325,6 +437,8 @@ impl<'a> MergedCall<'a> {
             let copies = both.iter().filter(|c| **c).count();
             self.call.dosage = u8::try_from(copies).unwrap_or(u8::MAX);
             self.call.hom = copies > 0 && copies == both.len();
+            self.call.written_first =
+                !self.call.somatic && both.len() > 1 && copies == 1 && both.first() == Some(&true);
             self.haplotypes = Some(both);
         }
     }

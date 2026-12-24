@@ -559,6 +559,7 @@ mod tests {
 
     fn call_fact(stripe: u32, local: u16, allele: AlleleUid) -> Fact {
         Fact::Call(CallFact {
+            written_first: false,
             allele_uid: allele,
             subject: GlobalSubjectId::from_stripe_and_local(
                 SubjectStripeId(stripe),

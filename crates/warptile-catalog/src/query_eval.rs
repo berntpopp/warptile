@@ -276,6 +276,11 @@ impl LocusState {
         }
     }
 
+    /// Subjects with an explicit genotype in an evidence entry.
+    pub(crate) fn explicit(&self, entry: usize) -> Option<&Bits> {
+        self.explicit.get(entry)
+    }
+
     /// Copies of `*` carried by a claimed subject.
     pub(crate) fn star_of(&self, local: u16) -> u8 {
         if !self.has_star {

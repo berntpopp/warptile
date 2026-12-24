@@ -4,7 +4,7 @@
 use warptile_capsule::{CapsuleMode, WarpCapsuleData};
 use warptile_core::{
     AlleleFlags, CallabilityBand, CapsuleVariantRecord, ContigPloidyKind, CoreError, ExtTagValue,
-    LogHeteroplasmy, LogMicroVaf, PartitionKind, PloidyException, RefBlockAttrs,
+    GenotypeCall, LogHeteroplasmy, LogMicroVaf, PartitionKind, PloidyException, RefBlockAttrs,
     ReferenceBlockInterval,
 };
 
@@ -63,7 +63,7 @@ pub(super) fn ref_evidence(
 ) -> Result<RefEvidence, CoreError> {
     let dp = fields.min_depth();
     let ploidy = ploidy_override(site, fields.gt.called_ploidy())?;
-    Ok(RefEvidence::new(fields.gq, dp, ploidy, options))
+    Ok(RefEvidence::new(fields.gq, dp, ploidy, options).with_genotype(&fields.gt))
 }
 
 pub(super) fn apply_site_to_sample(
@@ -85,7 +85,8 @@ pub(super) fn apply_site_to_sample(
     };
     if mode.collapse_hom_ref {
         if can_skip_missing_germline(site, fields, partition) {
-            sink.run.no_call(site, sink.capsule);
+            sink.run
+                .no_call(site, is_phased_no_call(&fields.gt), sink.capsule);
             return Ok(());
         }
         if can_collapse_pure_hom_ref(site, fields, mode.options, partition)? {
@@ -120,7 +121,8 @@ fn emit_call_records(
             });
         }
     } else if germline && !keeps_every_record(mode) {
-        sink.run.no_call(site, sink.capsule);
+        sink.run
+            .no_call(site, is_phased_no_call(&fields.gt), sink.capsule);
     } else {
         sink.run.stop();
     }
@@ -130,6 +132,11 @@ fn emit_call_records(
     }
     sink.run.note_deletions(sink.capsule, deletions);
     Ok(())
+}
+
+/// `true` for `.|.`.
+fn is_phased_no_call(gt: &GenotypeCall) -> bool {
+    gt.phased && gt.alleles.len() > 1 && gt.called_ploidy() == 0
 }
 
 const fn keeps_every_record(mode: EmitMode<'_>) -> bool {
@@ -155,6 +162,7 @@ fn emit_pure_ref_block(
             min_gq: fields.gq.unwrap_or(0),
             attrs: RefBlockAttrs {
                 missing: warptile_core::MissingQuality::of(fields.gq, fields.min_depth()),
+                phased: is_phased_no_call(&fields.gt),
                 ..RefBlockAttrs::default()
             },
         });
@@ -164,7 +172,8 @@ fn emit_pure_ref_block(
     // shorter genotype overrides it.
     let ploidy = ploidy_override(site, fields.gt.called_ploidy())?
         .filter(|&p| p == PloidyException::Haploid || site.is_mito);
-    let evidence = RefEvidence::new(fields.gq, fields.min_depth(), ploidy, options);
+    let evidence =
+        RefEvidence::new(fields.gq, fields.min_depth(), ploidy, options).with_genotype(&fields.gt);
     sink.run
         .push_block(site, end_0based_excl, evidence, sink.capsule);
     Ok(())

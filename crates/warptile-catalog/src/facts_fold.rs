@@ -31,12 +31,18 @@ pub fn fold_counts<'a>(
 
 /// Folds distinct `base` facts with the fact-bearing `wal` entries of `window`, returning the facts
 /// with a positive count in ascending order.
+///
+/// Without `phase`, `base` must have been extracted without phase, and the result has none either.
 pub(crate) fn fold_facts<'a>(
     mut base: Vec<Fact>,
     window: WindowId,
     wal: impl Iterator<Item = &'a WalEntry>,
+    phase: bool,
 ) -> Vec<Fact> {
-    let deltas = window_deltas(window, wal);
+    let mut deltas = window_deltas(window, wal);
+    if !phase {
+        deltas.retain_mut(|(fact, _)| fact.drop_order());
+    }
     expand_run_list(&mut base, &edited_slots(&deltas));
     let mut signed: Vec<(Fact, i64)> = base.into_iter().map(|f| (f, 1)).collect();
     signed.extend(deltas);

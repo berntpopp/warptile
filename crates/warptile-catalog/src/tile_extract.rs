@@ -5,17 +5,18 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use croaring::Bitmap;
+use warptile_codec::PhasePlane;
 use warptile_core::{
     AlleleUid, CallabilityBand, CoreError, GlobalSubjectId, LocalSubjectId, LogHeteroplasmy,
     ModalitySlot, SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
-    CallabilityPlane, CallabilitySubBlock, ModalitySection, SpanningDeletionPlane, SuperTile,
-    SuperTileView, dequantize_gq,
+    CallabilityPlane, CallabilitySubBlock, ModalitySection, SectionPhase, SpanningDeletionPlane,
+    SuperTile, SuperTileView, dequantize_gq,
 };
 
 use crate::facts::{
-    BandFact, CallFact, CoverFact, Fact, PloidyFact, SlotKind, StarFact, WitnessFact,
+    BandFact, CallFact, CoverFact, Fact, PhaseFact, PloidyFact, SlotKind, StarFact, WitnessFact,
     explicit_star_origin,
 };
 use crate::model::{AllelePlane, PlaneEntry};
@@ -68,17 +69,19 @@ pub fn extract_facts_from_tile_view(
     let mut sections = Vec::new();
     for entry in view.section_directory()? {
         if entry.stripe == stripe
-            && let Some(section) = view.decode_section(stripe, entry.modality)?
+            && let Some(section) = view.decode_section_with_phase(stripe, entry.modality)?
         {
             sections.push(section);
         }
     }
-    let facts = extract_subject_facts(stripe, view, aux, &sections, None)?;
+    let facts = extract_subject_facts(stripe, view, aux, &sections, None, true)?;
     Ok(facts.into_iter().map(|f| (f, 1)).collect())
 }
 
 /// Extracts the facts of the subjects in `only` (everybody when `None`) from the already decoded
-/// germline `sections` of `stripe`, plus its somatic calls.
+/// germline `sections` of `stripe`, plus its somatic calls. `sections` must be decoded with phase
+/// if `phase` is set; otherwise the facts do not tell the order of alleles (see
+/// [`Fact::drop_order`]).
 ///
 /// # Errors
 /// Returns wire or section decoding errors.
@@ -88,6 +91,7 @@ pub(crate) fn extract_subject_facts<'s>(
     aux: Option<&TileAuxData>,
     sections: impl IntoIterator<Item = &'s ModalitySection>,
     only: Option<&Bitmap>,
+    phase: bool,
 ) -> Result<Vec<Fact>, CoreError> {
     let mut out = Vec::new();
     let wanted = |local: LocalSubjectId| only.is_none_or(|o| o.contains(u32::from(local.0)));
@@ -95,11 +99,17 @@ pub(crate) fn extract_subject_facts<'s>(
     for section in sections {
         let ctx = SectionCtx::new(stripe, view.window(), section.modality);
         extract_bsi_band_facts(ctx, &section.callability, only, &mut out);
-        extract_site_facts(ctx, view, aux, section, only, &mut out)?;
+        let plane = if phase { section.phase.plane()? } else { None };
+        extract_site_facts(ctx, view, aux, (section, plane), only, &mut out)?;
+        if let Some(plane) = plane {
+            extract_phase_facts(ctx, plane, only, &mut out);
+        }
         if inferred_from_plane {
             extract_inferred_star_facts(ctx, &section.spanning_deletions, only, &mut out);
         }
         for entry in &section.stars {
+            let offset = entry.pos_0based.saturating_sub(ctx.win_start);
+            let first = plane.and_then(|p| p.star_first.get(&offset));
             for (plane, is_hom) in [(&entry.star_het, false), (&entry.star_hom, true)] {
                 for raw in plane.iter() {
                     if let Ok(local) = u16::try_from(raw).map(LocalSubjectId)
@@ -115,6 +125,7 @@ pub(crate) fn extract_subject_facts<'s>(
                                 view.window().contig,
                                 entry.pos_0based,
                             ),
+                            written_first: first.is_some_and(|f| f.contains(raw)),
                         }));
                     }
                 }
@@ -178,10 +189,12 @@ fn extract_site_facts(
     ctx: SectionCtx,
     view: &SuperTileView<Bytes>,
     aux: Option<&TileAuxData>,
-    section: &ModalitySection,
+    (section, plane): (&ModalitySection, Option<&PhasePlane>),
     only: Option<&Bitmap>,
     out: &mut Vec<Fact>,
 ) -> Result<(), CoreError> {
+    // Tiles without phase were written before haplotype order was kept.
+    let order_known = section.phase != SectionPhase::Unknown;
     let het_map: BTreeMap<(u32, u16), LogHeteroplasmy> = section
         .heteroplasmy
         .iter()
@@ -195,6 +208,7 @@ fn extract_site_facts(
             continue;
         };
         let uid = tile_allele.uid;
+        let first = plane.and_then(|p| p.first.get(&site.allele_idx()));
         for (rank, raw_local) in site.carriers().iter().enumerate() {
             let Ok(local_u16) = u16::try_from(raw_local) else {
                 continue;
@@ -207,7 +221,7 @@ fn extract_site_facts(
             let (gq, hom) = aux
                 .and_then(|a| a.get_exact_call_attr(ctx.modality, &uid, local_u16))
                 .unwrap_or((default_gq, two_copies));
-            out.push(Fact::Call(CallFact {
+            let mut call = CallFact {
                 allele_uid: uid,
                 subject: ctx.subject(LocalSubjectId(local_u16)),
                 modality: ctx.modality,
@@ -215,15 +229,41 @@ fn extract_site_facts(
                 dosage: if two_copies { 2 } else { 1 },
                 hom,
                 phased: site.phased().contains(raw_local),
+                written_first: first.is_some_and(|f| f.contains(raw_local)),
                 pass: site.pass().contains(raw_local),
                 gq,
                 somatic: false,
                 somatic_vaf: None,
                 heteroplasmy: het_map.get(&(site.allele_idx(), local_u16)).copied(),
-            }));
+            };
+            if !order_known {
+                call.forget_phase();
+            }
+            out.push(Fact::Call(call));
         }
     }
     Ok(())
+}
+
+fn extract_phase_facts(
+    ctx: SectionCtx,
+    plane: &PhasePlane,
+    only: Option<&Bitmap>,
+    out: &mut Vec<Fact>,
+) {
+    for run in &plane.runs {
+        let locals = run.subjects.iter();
+        let locals = locals.filter(|raw| only.is_none_or(|o| o.contains(*raw)));
+        out.extend(locals.filter_map(|raw| {
+            Some(Fact::Phase(PhaseFact {
+                subject: ctx.subject(LocalSubjectId(u16::try_from(raw).ok()?)),
+                modality: ctx.modality,
+                start_0based: ctx.win_start.saturating_add(run.start),
+                end_0based_excl: ctx.win_start.saturating_add(run.end),
+                kind: run.kind.into(),
+            }))
+        }));
+    }
 }
 
 fn extract_somatic_facts(
@@ -255,6 +295,7 @@ fn extract_somatic_facts(
                 dosage: 1,
                 hom: false,
                 phased: false,
+                written_first: false,
                 pass: true,
                 gq: 40,
                 somatic: true,
@@ -444,6 +485,7 @@ fn extract_inferred_star_facts(
             end_0based_excl: ctx.win_start.saturating_add(end),
             is_hom,
             origin_allele,
+            written_first: false,
         }));
     };
     let mut tracker = RunTracker {

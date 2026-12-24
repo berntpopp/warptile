@@ -151,6 +151,14 @@ impl Bits {
     }
 
     /// Replaces the contents with a Roaring bitmap.
+    pub(crate) fn andnot_bitmap(&mut self, bitmap: &Bitmap) {
+        for raw in bitmap.iter() {
+            if let Ok(local) = u16::try_from(raw) {
+                self.clear(local);
+            }
+        }
+    }
+
     pub(crate) fn load_bitmap(&mut self, bitmap: &Bitmap) {
         self.clear_all();
         self.or_bitmap(bitmap);

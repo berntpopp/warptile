@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::{
     BandFact, CallColumn, Carrier, ColumnarWindow, CoverFact, Fact, StarFact,
-    cut_stars_at_no_calls, explicit_star_origin, is_explicit_star, split_by_window,
+    cut_stars_at_no_calls, explicit_star_origin, is_explicit_star, settle_phase, split_by_window,
 };
 use warptile_core::{
     AlleleFlags, AlleleUidHashMap, AlleleUidHashSet, CallabilityBand, CoreError, GlobalSubjectId,
@@ -19,6 +19,7 @@ use warptile_core::{
 use super::bulk::{LineContext, ParsedLine, process_one_sample};
 use super::bulk_chunks::{SampleChunkBuffer, drain_sample_chunk};
 use super::bulk_runs::CallabilityRun;
+use super::columns_phase::add_phase;
 use super::gt_cells::{GtCell, GtKind};
 use super::site::PrecomputedAlt;
 use super::sv::compute_spanning_deletion;
@@ -33,10 +34,14 @@ pub(super) struct SampleSlots {
     slots: Vec<(usize, LocalSubjectId)>,
     /// Ids grow with the sample index inside every stripe.
     ascending: bool,
-    modality: ModalitySlot,
+    pub(super) modality: ModalitySlot,
 }
 
 impl SampleSlots {
+    pub(super) fn count(&self) -> usize {
+        self.slots.len()
+    }
+
     pub(super) fn new(
         subjects: impl Iterator<Item = GlobalSubjectId>,
         modality: ModalitySlot,
@@ -59,11 +64,11 @@ impl SampleSlots {
         })
     }
 
-    fn get(&self, sample: u32) -> Option<(usize, LocalSubjectId)> {
+    pub(super) fn get(&self, sample: u32) -> Option<(usize, LocalSubjectId)> {
         self.slots.get(usize::try_from(sample).ok()?).copied()
     }
 
-    fn subject(&self, sample: u32) -> Option<GlobalSubjectId> {
+    pub(super) fn subject(&self, sample: u32) -> Option<GlobalSubjectId> {
         let (stripe, local) = self.get(sample)?;
         let stripe = *self.stripes.get(stripe)?;
         Some(GlobalSubjectId::from_stripe_and_local(stripe, local))
@@ -180,9 +185,9 @@ impl Coverage {
 }
 
 /// Output of one stripe under construction.
-struct StripeBuilder {
+pub(super) struct StripeBuilder {
     columns: Vec<CallColumn>,
-    facts: Vec<Fact>,
+    pub(super) facts: Vec<Fact>,
 }
 
 /// Transposes `input`; see the module documentation. `template` returns the empty capsule of a
@@ -234,6 +239,7 @@ pub(super) fn transpose(
         slots,
         &mut build,
     );
+    add_phase(&lines, window, &is_replayed, slots, &mut build);
     let samples = (0_u32..).take(slots.slots.len());
     for sample in samples.filter(|s| is_replayed(*s)) {
         let (Some((index, _)), Some(capsule)) = (slots.get(sample), template(sample)) else {
@@ -253,7 +259,10 @@ pub(super) fn transpose(
     let stripes = slots.stripes.iter().zip(build);
     let stripes = stripes
         .filter_map(|(stripe, b)| {
-            Some((*stripe, finish(*stripe, b, &coverage, slots, any_replayed)?))
+            Some((
+                *stripe,
+                finish(window, *stripe, b, &coverage, slots, any_replayed)?,
+            ))
         })
         .collect();
     Ok(TransposedWindow {
@@ -348,7 +357,8 @@ fn add_replayed(
                     CoreError::Codec("replayed call of an unknown allele".to_owned())
                 })?;
                 let local = call.subject.local_id();
-                let carrier = Carrier::new(local, call.dosage >= 2, call.hom, call.phased);
+                let carrier = Carrier::new(local, call.dosage >= 2, call.hom, call.phased)
+                    .with_written_first(call.written_first);
                 column.carriers.push(carrier);
             }
             fact => builder.facts.push(fact),
@@ -358,6 +368,7 @@ fn add_replayed(
 }
 
 fn finish(
+    window: WindowId,
     stripe: SubjectStripeId,
     builder: StripeBuilder,
     coverage: &Coverage,
@@ -378,6 +389,7 @@ fn finish(
         facts.extend(coverage.facts(stripe, slots.modality));
     }
     cut_stars_at_no_calls(&mut facts);
+    settle_phase(window, &mut facts);
     (!columns.is_empty() || !facts.is_empty()).then_some(ColumnarWindow {
         modality: slots.modality,
         columns,
@@ -385,9 +397,19 @@ fn finish(
     })
 }
 
-/// Sample, number of copies and phase of a plain diploid call that carries allele `alt`.
+/// A plain diploid call that carries the allele in question.
+#[derive(Clone, Copy)]
+struct DiploidCarrier {
+    sample: u32,
+    two_copies: bool,
+    phased: bool,
+    /// The single copy is the first allele.
+    first: bool,
+}
+
+/// The call of `cell` if it is a plain diploid one that carries allele `alt`.
 #[inline]
-fn diploid_carrier(cell: GtCell, alt: u16) -> Option<(u32, u8, bool)> {
+fn diploid_carrier(cell: GtCell, alt: u16) -> Option<DiploidCarrier> {
     let GtKind::Diploid {
         first,
         second,
@@ -396,12 +418,17 @@ fn diploid_carrier(cell: GtCell, alt: u16) -> Option<(u32, u8, bool)> {
     else {
         return None;
     };
-    let copies = u8::from(u16::from(first) == alt) + u8::from(u16::from(second) == alt);
-    (copies > 0).then_some((cell.sample, copies, phased))
+    let (first, second) = (u16::from(first) == alt, u16::from(second) == alt);
+    (first || second).then_some(DiploidCarrier {
+        sample: cell.sample,
+        two_copies: first && second,
+        phased,
+        first: first && !second,
+    })
 }
 
 fn add_carriers(
-    calls: impl Iterator<Item = (u32, u8, bool)>,
+    calls: impl Iterator<Item = DiploidCarrier>,
     line: &ParsedLine<'_>,
     alt: &PrecomputedAlt,
     window: WindowId,
@@ -415,16 +442,18 @@ fn add_carriers(
         None => None,
     };
     let mut count = 0_usize;
-    for (sample, copies, phased) in calls {
+    for call in calls {
+        let sample = call.sample;
         let Some((index, local)) = slots.get(sample) else {
             continue;
         };
         let Some(builder) = build.get_mut(index) else {
             continue;
         };
-        let two = copies == 2;
+        let two = call.two_copies;
         if let Some(column) = builder.columns.last_mut() {
-            column.carriers.push(Carrier::new(local, two, two, phased));
+            let carrier = Carrier::new(local, two, two, call.phased);
+            column.carriers.push(carrier.with_written_first(call.first));
         }
         if let Some((_, start_0based, end_0based_excl)) = star
             && let Some(subject) = slots.subject(sample)
@@ -436,6 +465,7 @@ fn add_carriers(
                 end_0based_excl,
                 is_hom: two,
                 origin_allele: alt.allele_uid,
+                written_first: false,
             }));
         }
         count = count.saturating_add(1);
@@ -444,7 +474,7 @@ fn add_carriers(
 }
 
 fn add_explicit_stars(
-    calls: impl Iterator<Item = (u32, u8, bool)>,
+    calls: impl Iterator<Item = DiploidCarrier>,
     line: &ParsedLine<'_>,
     alt: &PrecomputedAlt,
     slots: &SampleSlots,
@@ -452,16 +482,17 @@ fn add_explicit_stars(
 ) -> usize {
     let start_0based = alt.pos_0based;
     let mut count = 0_usize;
-    for (sample, copies, _) in calls {
-        let builder = slots.get(sample).and_then(|(i, _)| build.get_mut(i));
-        if let (Some(builder), Some(subject)) = (builder, slots.subject(sample)) {
+    for call in calls {
+        let builder = slots.get(call.sample).and_then(|(i, _)| build.get_mut(i));
+        if let (Some(builder), Some(subject)) = (builder, slots.subject(call.sample)) {
             builder.facts.push(Fact::Star(StarFact {
                 subject,
                 modality: slots.modality,
                 start_0based,
                 end_0based_excl: start_0based.saturating_add(1),
-                is_hom: copies == 2,
+                is_hom: call.two_copies,
                 origin_allele: explicit_star_origin(line.site.contig, start_0based),
+                written_first: call.first,
             }));
             count = count.saturating_add(1);
         }
@@ -498,7 +529,7 @@ fn mark_no_calls_in_deletions(
             if let Some(span) = compute_spanning_deletion(&line.site, alt, false) {
                 let cells = line.listed_cells().unwrap_or(&[]).iter();
                 let carriers = cells.filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
-                deletions.extend(carriers.map(|(s, _, _)| (s, idx, span.end_0based_excl)));
+                deletions.extend(carriers.map(|c| (c.sample, idx, span.end_0based_excl)));
             }
         }
     }

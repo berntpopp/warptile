@@ -53,6 +53,15 @@ impl GenotypeCall {
         count
     }
 
+    /// `true` if the genotype holds one copy of `allele_1based` and writes it first, as `1|0` and
+    /// `1/.` do. A haploid call has no order.
+    #[must_use]
+    pub fn is_written_first(&self, allele_1based: u16) -> bool {
+        self.alleles.len() > 1
+            && self.alt_dosage_for(allele_1based) == 1
+            && self.alleles.first() == Some(&Some(allele_1based))
+    }
+
     /// Returns `true` if all alleles are called and equal to `0` (`REF`).
     #[must_use]
     pub fn is_hom_ref(&self) -> bool {

@@ -22,6 +22,7 @@ impl Carrier {
     const PHASED: u32 = 1;
     const TWO_COPIES: u32 = 2;
     const HOM: u32 = 4;
+    const WRITTEN_FIRST: u32 = 8;
     const FLAG_BITS: u32 = 8;
 
     /// Carrier `local` with one or two copies (`two_copies`); `hom` when every allele of the
@@ -35,6 +36,15 @@ impl Carrier {
                 | flag(two_copies, Self::TWO_COPIES)
                 | flag(hom, Self::HOM),
         )
+    }
+
+    /// Marks the single copy as the first allele of the genotype: `1|0`.
+    #[must_use]
+    pub const fn with_written_first(mut self, first: bool) -> Self {
+        if first {
+            self.0 |= Self::WRITTEN_FIRST;
+        }
+        self
     }
 
     /// Stripe-local subject.
@@ -53,6 +63,12 @@ impl Carrier {
     #[must_use]
     pub const fn is_hom(self) -> bool {
         self.0 & Self::HOM != 0
+    }
+
+    /// `true` when the single copy is the first allele of the genotype.
+    #[must_use]
+    pub const fn is_written_first(self) -> bool {
+        self.0 & Self::WRITTEN_FIRST != 0
     }
 
     /// `true` for a phased genotype.
@@ -128,6 +144,7 @@ impl ColumnarWindow {
                     dosage: 1 + u8::from(c.two_copies()),
                     hom: c.is_hom(),
                     phased: c.is_phased(),
+                    written_first: c.is_written_first(),
                     pass: column.pass,
                     gq: 0,
                     somatic: false,
@@ -156,6 +173,7 @@ pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
             Fact::Witness(_) => (3, 0),
             Fact::Ploidy(p) => (4, p.start_0based),
             Fact::Run(r) => (5, r.start_0based),
+            Fact::Phase(p) => (7, p.start_0based),
         };
         let local = u64::from(fact.subject().local_id().0);
         let modality = u64::from(fact.modality().as_u8());
@@ -196,7 +214,7 @@ mod tests {
     use warptile_core::{CallabilityBand, ContigId};
 
     use super::*;
-    use crate::facts::{BandFact, CoverFact, PloidyFact, StarFact};
+    use crate::facts::{BandFact, CoverFact, PhaseFact, PhaseKind, PloidyFact, StarFact};
     use crate::facts_star::explicit_star_origin;
 
     #[test]
@@ -222,7 +240,17 @@ mod tests {
                     _ => CallabilityBand::Band3HighPass,
                 },
             };
-            facts.push(match digit(19, 5) {
+            facts.push(match digit(19, 6) {
+                5 => Fact::Phase(PhaseFact {
+                    subject,
+                    modality,
+                    start_0based,
+                    end_0based_excl,
+                    kind: match digit(23, 2) {
+                        0 => PhaseKind::Phased,
+                        _ => PhaseKind::CalledFirst,
+                    },
+                }),
                 0 => Fact::Band(band),
                 1 => Fact::Run(band),
                 2 => Fact::Cover(CoverFact::new(
@@ -245,6 +273,7 @@ mod tests {
                     end_0based_excl,
                     is_hom: digit(23, 2) == 0,
                     origin_allele: explicit_star_origin(ContigId(1), digit(29, 3)),
+                    written_first: digit(31, 2) == 0,
                 }),
             });
         }

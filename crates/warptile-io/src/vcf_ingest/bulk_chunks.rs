@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use warptile_capsule::{SealedContigChunk, WarpCapsuleData, WarpCapsuleWriter};
-use warptile_catalog::{CallsetSubmission, Fact, derive_callset_facts};
+use warptile_catalog::{CallsetSubmission, Fact, derive_partial_facts};
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor, SubjectStripeId, WindowId};
 
 /// Per-sample accumulator of pre-sealed contig chunks and monotonic chunk ordinals.
@@ -18,7 +18,7 @@ pub(super) struct SampleChunkBuffer {
 pub(super) type SampleChunkOut = (SubjectStripeId, usize, usize, Vec<(WindowId, Fact)>);
 
 /// Drains `cap`'s accumulated records/blocks/spanning-deletions/witnesses for a completed window
-/// batch, derives index facts, and (unless `skip_capsule_sealing` is set for locus-only
+/// batch, derives index facts whose phase is still to be settled, and (unless `skip_capsule_sealing` is set for locus-only
 /// `StorageProfile`s) seals each contig group once into `buf` using `cap.mode`.
 pub(super) fn drain_sample_chunk(
     cap: &mut WarpCapsuleData,
@@ -43,7 +43,7 @@ pub(super) fn drain_sample_chunk(
     sub.ref_blocks = rbs;
     sub.spanning_deletions = spans;
     sub.witnesses = wits;
-    let derived = derive_callset_facts(&sub, min_dp)?;
+    let derived = derive_partial_facts(&sub, min_dp)?;
 
     if !skip_capsule_sealing {
         let mut temp = WarpCapsuleData::new(cap.callset_id, cap.subject, cap.modality, cap.mode);
@@ -63,10 +63,5 @@ pub(super) fn drain_sample_chunk(
         )?;
         buf.chunks.extend(sealed);
     }
-    Ok((
-        stripe,
-        record_count,
-        block_count,
-        derived.into_iter().collect(),
-    ))
+    Ok((stripe, record_count, block_count, derived))
 }

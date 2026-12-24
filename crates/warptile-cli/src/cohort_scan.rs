@@ -16,7 +16,7 @@ use warptile_io::{CohortVariantSite, ContigRegistry};
 use crate::args_export::ExportArgs;
 use crate::store_meta::StoreMeta;
 
-/// Genotype cells held in memory per batch (5 bytes each).
+/// Genotype cells held in memory per batch (6 bytes each).
 const BATCH_CELLS: usize = 1 << 24;
 const MAX_BATCH_SITES: usize = 8_192;
 

@@ -65,9 +65,11 @@ impl PgenIndex {
         let max_len = self.records.iter().map(|&(_, len)| len).max().unwrap_or(0);
         let len_byte_ct = u32_byte_width(max_len);
         let n = u64::from(variant_ct);
+        // Record types above 15 need a whole byte each.
+        let wide_types = self.records.iter().any(|&(vrtype, _)| vrtype > 0x0F);
         let header_len = 12_u64
             .saturating_add(n.div_ceil(65_536).saturating_mul(8))
-            .saturating_add(n.div_ceil(2))
+            .saturating_add(if wide_types { n } else { n.div_ceil(2) })
             .saturating_add(n.saturating_mul(u64::from(len_byte_ct)));
 
         let mut hdr = WireWriter::with_capacity(usize::try_from(header_len).unwrap_or(1024));
@@ -75,7 +77,7 @@ impl PgenIndex {
         hdr.write_u8(PGEN_MODE_VARIABLE);
         hdr.write_u32(variant_ct);
         hdr.write_u32(self.sample_ct);
-        hdr.write_u8(0x40_u8 | len_byte_ct.saturating_sub(1));
+        hdr.write_u8(0x40_u8 | (u8::from(wide_types) << 2) | len_byte_ct.saturating_sub(1));
         let mut offset = header_len;
         for (idx, &(_, len)) in self.records.iter().enumerate() {
             if idx % PGEN_VARIANTS_PER_BLOCK == 0 {
@@ -90,7 +92,12 @@ impl PgenIndex {
         // Per PLINK 2 (`PwcFinish`), each 65,536-variant block holds its packed record types
         // followed by its record lengths.
         for block in self.records.chunks(PGEN_VARIANTS_PER_BLOCK) {
-            for pair in block.chunks(2) {
+            if wide_types {
+                for &(vrtype, _) in block {
+                    hdr.write_u8(vrtype);
+                }
+            }
+            for pair in block.chunks(2).filter(|_| !wide_types) {
                 let nibble = |i: usize| pair.get(i).map_or(0, |&(vrtype, _)| vrtype & 0x0F);
                 hdr.write_u8(nibble(0) | (nibble(1) << 4));
             }

@@ -44,11 +44,15 @@ fn missing_quality_and_block_attributes_survive_both_modes() {
     let all_attrs = [
         RefBlockAttrs::default(),
         RefBlockAttrs {
+            phased: false,
+            called_first: false,
             missing: MissingQuality::GQ | MissingQuality::DP,
             ploidy: Some(PloidyException::Haploid),
             sites_only: true,
         },
         RefBlockAttrs {
+            phased: false,
+            called_first: false,
             missing: MissingQuality::DP,
             ploidy: Some(PloidyException::ZeroCopy),
             sites_only: false,

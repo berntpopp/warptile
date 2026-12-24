@@ -48,10 +48,11 @@ pub use bgen::{
 pub use contig::{ContigRegistry, canonical_human_contig_id, classify_contig_ploidy};
 pub use pgen::{
     PGEN_DIFFLIST_GROUP_SIZE, PGEN_MAGIC, PGEN_MAX_SAMPLE_CT, PGEN_MAX_VARIANT_CT,
-    PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK, PgenGenotype, PgenHeader, PgenIndex, PgenSample,
-    PgenSiteMeta, PgenVariantRecord, decode_pgen_variant_dosages, decode_pgen_variant_sparse,
-    encode_pgen_genotypes, parse_pgen_header, sanitize_plink_token, write_pgen,
-    write_plink2_fileset, write_psam, write_pvar, write_pvar_header, write_pvar_row,
+    PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK, PgenGenotype, PgenHeader, PgenHetPhase, PgenIndex,
+    PgenSample, PgenSiteMeta, PgenVariantRecord, decode_pgen_variant_dosages,
+    decode_pgen_variant_sparse, encode_pgen_genotypes, encode_pgen_phased_genotypes,
+    parse_pgen_header, sanitize_plink_token, write_pgen, write_plink2_fileset, write_psam,
+    write_pvar, write_pvar_header, write_pvar_row,
 };
 pub use rgfa::{
     GafWalkRecord, MAX_RGFA_LINE_BYTES, NOVEL_PREVIEW_MAX_BP, RgfaGraph, RgfaLink, RgfaSegment,

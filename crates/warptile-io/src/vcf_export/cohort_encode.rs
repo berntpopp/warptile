@@ -56,10 +56,7 @@ pub(super) fn header_text<'a>(
     }
     out.push_str(INFO_LINES);
     if options.genotypes {
-        out.push_str(
-            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Unphased genotype (the store does \
-             not keep haplotype order)\">\n",
-        );
+        out.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
         if options.quality {
             out.push_str(
                 "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality of \
@@ -149,12 +146,14 @@ pub(super) fn encode_text(record: &Record<'_>) -> Result<Vec<u8>, CoreError> {
         let mut digits = String::new();
         for (i, call) in calls.alleles.chunks(calls.width.max(1)).enumerate() {
             out.push(b'\t');
+            let phased = calls.phased.get(i).copied().unwrap_or(false);
+            let separator = if phased { b'|' } else { b'/' };
             for (h, &allele) in call.iter().enumerate() {
                 if allele == ALLELE_END {
                     break;
                 }
                 if h > 0 {
-                    out.push(b'/');
+                    out.push(separator);
                 }
                 match u8::try_from(allele) {
                     Ok(a) if a < 10 => out.push(b'0' + a),
@@ -319,15 +318,18 @@ pub(super) fn encode_bcf(record: &Record<'_>, n_samples: usize) -> Result<Vec<u8
 fn encode_bcf_calls(calls: &Calls, n_alts: usize) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
     put_ints(&mut out, &[Key::Gt as i32])?;
-    // GT code: (allele + 1) << 1, so 0 is missing; END is the end-of-vector sentinel.
+    // GT code: (allele + 1) << 1, so 0 is missing; END is the end-of-vector sentinel. Bit 0 says
+    // that the allele is phased with the one before it.
     let wide = n_alts > 60;
     put_descriptor(
         &mut out,
         calls.width,
         if wide { BCF_INT16 } else { BCF_INT8 },
     )?;
-    for &allele in &calls.alleles {
-        let code = allele.saturating_add(1).saturating_mul(2);
+    let width = calls.width.max(1);
+    for (i, &allele) in calls.alleles.iter().enumerate() {
+        let phased = i % width > 0 && calls.phased.get(i / width).copied().unwrap_or(false);
+        let code = allele.saturating_add(1).saturating_mul(2) | i16::from(phased);
         match (wide, allele == ALLELE_END) {
             (true, true) => out.extend_from_slice(&(i16::MIN + 1).to_le_bytes()),
             (true, false) => out.extend_from_slice(&code.to_le_bytes()),
