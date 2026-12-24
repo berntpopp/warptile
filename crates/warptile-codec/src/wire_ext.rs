@@ -240,6 +240,5 @@ pub(crate) fn bitmap_to_u16s(bitmap: &Bitmap) -> Result<Vec<u16>, CoreError> {
 /// Builds a bitmap from sorted `u16` values.
 #[must_use]
 pub(crate) fn u16s_to_bitmap(values: &[u16]) -> Bitmap {
-    let widened: Vec<u32> = values.iter().map(|&v| u32::from(v)).collect();
-    Bitmap::of(&widened)
+    crate::bitmap_from_u16s(values)
 }

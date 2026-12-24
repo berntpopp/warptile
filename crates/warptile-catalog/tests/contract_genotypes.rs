@@ -6,14 +6,14 @@
 use std::collections::BTreeMap;
 
 use warptile_catalog::{
-    CallsetSubmission, CompactionOptions, EngineConfig, GwasRegion, LocusQuery, ModalityQcState,
-    QueryPolicy, WarptileEngine,
+    BatchPrsTraitSpec, CallsetSubmission, CompactionOptions, EngineConfig, GwasRegion, LocusQuery,
+    ModalityQcState, PrsOptions, QueryPolicy, WarptileEngine,
 };
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
-    ContigId, ContigPloidyKind, CoordSystemDigest, GenotypeCall, GlobalSubjectId, LocalSubjectId,
-    LocusAnchor, MissingQuality, ModalitySlot, PartitionKind, PhaseInfo, SexKaryotype,
-    SpanningDeletionInterval, SubjectStripeId, VariantClass, WindowId,
+    ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind, CoordSystemDigest, GenotypeCall,
+    GlobalSubjectId, LocalSubjectId, LocusAnchor, MissingQuality, ModalitySlot, PartitionKind,
+    PhaseInfo, SexKaryotype, SpanningDeletionInterval, SubjectStripeId, VariantClass, WindowId,
 };
 use warptile_stripe::SuperTile;
 
@@ -435,6 +435,64 @@ async fn shredding_removes_a_private_crossing_deletion_from_every_tile() {
     engine.gc_unreferenced_objects().await.unwrap();
     assert_eq!(tiles_naming(dir.path(), &uids[0]), 0);
     assert_eq!(tiles_naming(dir.path(), &uids[1]), 2);
+}
+
+/// A store whose objects disappeared must say so instead of reporting that nobody carries anything.
+#[tokio::test]
+async fn missing_objects_are_errors_in_every_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = snv(gt(0, 1), 50);
+    let allele = rec.allele_uid;
+    let mut engine = WarptileEngine::open_local(dir.path(), EngineConfig::default())
+        .await
+        .unwrap();
+    engine.ingest_callset(wgs(0, vec![rec], &[])).await.unwrap();
+    engine
+        .set_allele_consequence(allele, ConsequenceSet::of(&[ConsequenceClass::Missense]))
+        .unwrap();
+    compact(&mut engine).await;
+    engine.flush().await.unwrap();
+    drop(engine);
+    remove_tiles_and_annotations(dir.path());
+
+    let engine = WarptileEngine::open_local(dir.path(), EngineConfig::default())
+        .await
+        .unwrap();
+    let trait_spec = BatchPrsTraitSpec {
+        name: "t".to_owned(),
+        weights: vec![(allele, 1.0)],
+    };
+    let query = LocusQuery::at(CHR1, SITE, VariantClass::Snv).with_allele(allele);
+    let failures = [
+        engine.query_locus_an(&query).is_err(),
+        engine
+            .query_region_summary(CHR1, 0, 1_000, VariantClass::Snv)
+            .is_err(),
+        engine
+            .query_subthreshold_witnesses(CHR1, SITE, None)
+            .is_err(),
+        engine
+            .query_alleles_by_consequence(CHR1, 0, 1_000, ConsequenceClass::Missense)
+            .is_err(),
+        engine
+            .score_prs_batch_with(&[trait_spec], None, PrsOptions::default())
+            .is_err(),
+    ];
+    assert_eq!(failures, [true; 5]);
+}
+
+fn remove_tiles_and_annotations(root: &std::path::Path) {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "wtl" || e == "ann") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
 }
 
 /// Number of `.wtl` files below `root` whose allele or boundary directory names `uid`.

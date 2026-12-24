@@ -12,6 +12,7 @@
 //!   and the [`SpanningDeletionPlane`].
 #![forbid(unsafe_code)]
 
+mod bitmap_build;
 pub mod callability_bsi;
 pub mod common_plane;
 pub mod filters;
@@ -21,6 +22,7 @@ pub mod snv;
 mod wire_ext;
 pub mod zstd_block;
 
+pub use bitmap_build::{bitmap_from_u16s, is_subset_plane};
 pub use callability_bsi::spanning::{
     LocusPloidyMasks, SpanningDeletionBuilder, SpanningDeletionPlane, locus_an_summary,
     locus_an_summary_masked,

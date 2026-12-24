@@ -14,6 +14,7 @@ pub use warptile_codec::{
     LD_ANCHOR_WINDOW, PostingEncoding, RareCarrierCall, RareMiniBlock, RarePlaneCodec,
     RareSiteEntry, WitnessEntry as CodecWitnessEntry, WitnessPlane, dequantize_gq, quantize_gq,
 };
+use warptile_codec::{bitmap_from_u16s, is_subset_plane};
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};
 
 use crate::wirefmt::{check_local_bitmap, count_u64};
@@ -108,7 +109,7 @@ impl SitePlane {
     ) -> Result<Self, CoreError> {
         check_local_bitmap(&carriers, "site carriers")?;
         for (name, plane) in [("HOM_ALT", &hom_alt), ("PHASE", &phased), ("PASS", &pass)] {
-            if !plane.is_subset(&carriers) {
+            if !is_subset_plane(plane, &carriers) {
                 return Err(CoreError::Codec(format!(
                     "{name} plane is not a subset of carriers"
                 )));
@@ -167,34 +168,39 @@ impl SitePlane {
     /// Propagates [`Self::new`] validation errors.
     pub fn from_rare_entry(entry: &RareSiteEntry, include_gq: bool) -> Result<Self, CoreError> {
         let k = entry.carrier_count();
-        let mut carriers = Bitmap::new();
-        let mut hom_alt = Bitmap::new();
-        let mut phased = Bitmap::new();
-        let mut pass = Bitmap::new();
-        let mut gq_bins = if include_gq {
-            Vec::with_capacity(k)
-        } else {
-            Vec::new()
-        };
-        for rank in 0..k {
-            if let Some(call) = entry.call_at(rank) {
-                let raw = u32::from(call.subject.0);
-                carriers.add(raw);
-                if call.hom_alt {
-                    hom_alt.add(raw);
-                }
-                if call.phased {
-                    phased.add(raw);
-                }
-                if call.pass {
-                    pass.add(raw);
-                }
-                if include_gq {
-                    gq_bins.push(entry.gq_nibble(rank).unwrap_or(0));
+        let mut carriers = Vec::with_capacity(k);
+        let mut attributes = [const { Vec::new() }; 3];
+        let mut gq_bins = Vec::with_capacity(if include_gq { k } else { 0 });
+        for (rank, call) in (0..k).filter_map(|rank| Some((rank, entry.call_at(rank)?))) {
+            carriers.push(call.subject.0);
+            for (ids, set) in attributes
+                .iter_mut()
+                .zip([call.hom_alt, call.phased, call.pass])
+            {
+                if set {
+                    ids.push(call.subject.0);
                 }
             }
+            if include_gq {
+                gq_bins.push(entry.gq_nibble(rank).unwrap_or(0));
+            }
         }
-        Self::new(entry.site_key(), carriers, hom_alt, phased, pass, gq_bins)
+        let carrier_plane = bitmap_from_u16s(&carriers);
+        let [hom_alt, phased, pass] = attributes.map(|ids| {
+            if ids.len() == carriers.len() {
+                carrier_plane.clone()
+            } else {
+                bitmap_from_u16s(&ids)
+            }
+        });
+        Self::new(
+            entry.site_key(),
+            carrier_plane,
+            hom_alt,
+            phased,
+            pass,
+            gq_bins,
+        )
     }
 
     /// Converts a non-empty Rare [`SitePlane`] into a [`RareSiteEntry`].

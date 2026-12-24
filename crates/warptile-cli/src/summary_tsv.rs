@@ -1,5 +1,6 @@
 //! Per-allele cohort summary table written by `warptile query --mode summary --out`.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
@@ -13,6 +14,9 @@ use crate::store_meta::StoreMeta;
 /// Column names. `AN` is the VCF allele number, which includes `*` alleles; `AN_NON_STAR` and
 /// `STAR_AC` split it.
 const HEADER: &str = "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F\tAN_NON_STAR\tSTAR_AC\n";
+
+/// Bound on the formatted count columns kept for reuse.
+const MAX_CACHED_TAILS: usize = 65_536;
 
 /// Alleles left out of the table because the store holds no `REF`/`ALT` for them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +46,8 @@ pub fn write_region_summary_tsv(
     let chrom = meta.contigs.name_or_fallback(contig);
     let mut unresolved = UnresolvedAlleles::default();
     let mut line = String::new();
+    // Most alleles are rare, so the same counts recur many times.
+    let mut tails: HashMap<[u64; 9], String> = HashMap::new();
     // Sites and rows are both sorted by position, so one forward pass pairs them.
     let mut sites = meta.sites_from(contig, rows.first().map_or(0, |r| r.pos_0based));
     for row in rows {
@@ -67,30 +73,58 @@ pub fn write_region_summary_tsv(
         line.push_str(&String::from_utf8_lossy(&site.ref_bases));
         line.push('\t');
         line.push_str(&String::from_utf8_lossy(&site.alt_bases));
-        push_uint(&mut line, row.ac);
-        push_uint(&mut line, row.an_total_with_star);
-        // Formatting into a `String` cannot fail.
-        let _ = write!(line, "\t{:.6}", frequency(row));
-        push_uint(&mut line, row.carrier_subjects);
-        push_uint(&mut line, row.hom_alt_subjects);
-        if row.hwe_hom_ref + row.hwe_het + row.hwe_hom_alt == 0 {
-            line.push_str("\tNA");
-        } else {
-            let _ = write!(line, "\t{:.6e}", row.hwe_mid_p);
+        if tails.len() >= MAX_CACHED_TAILS {
+            tails.clear();
         }
-        match row.inbreeding_f {
-            Some(f) => {
-                let _ = write!(line, "\t{f:.6}");
-            }
-            None => line.push_str("\tNA"),
-        }
-        push_uint(&mut line, row.an_non_star);
-        push_uint(&mut line, row.star_ac);
+        let tail = tails
+            .entry(count_key(row))
+            .or_insert_with(|| count_columns(row));
+        line.push_str(tail);
         line.push('\n');
         writer.write_all(line.as_bytes()).map_err(io_err)?;
     }
     writer.flush().map_err(io_err)?;
     Ok(unresolved)
+}
+
+/// Every count of `row`; the statistics are functions of them.
+const fn count_key(row: &RegionSiteSummary) -> [u64; 9] {
+    [
+        row.ac,
+        row.an_total_with_star,
+        row.carrier_subjects,
+        row.hom_alt_subjects,
+        row.hwe_hom_ref,
+        row.hwe_het,
+        row.hwe_hom_alt,
+        row.an_non_star,
+        row.star_ac,
+    ]
+}
+
+/// The columns from `AC` onwards, each preceded by a tab.
+fn count_columns(row: &RegionSiteSummary) -> String {
+    let mut out = String::with_capacity(80);
+    push_uint(&mut out, row.ac);
+    push_uint(&mut out, row.an_total_with_star);
+    // Formatting into a `String` cannot fail.
+    let _ = write!(out, "\t{:.6}", frequency(row));
+    push_uint(&mut out, row.carrier_subjects);
+    push_uint(&mut out, row.hom_alt_subjects);
+    if row.hwe_hom_ref + row.hwe_het + row.hwe_hom_alt == 0 {
+        out.push_str("\tNA");
+    } else {
+        let _ = write!(out, "\t{:.6e}", row.hwe_mid_p);
+    }
+    match row.inbreeding_f {
+        Some(f) => {
+            let _ = write!(out, "\t{f:.6}");
+        }
+        None => out.push_str("\tNA"),
+    }
+    push_uint(&mut out, row.an_non_star);
+    push_uint(&mut out, row.star_ac);
+    out
 }
 
 fn frequency(row: &RegionSiteSummary) -> f64 {

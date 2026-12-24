@@ -530,8 +530,12 @@ impl AlleleDose {
         self.one.or(&self.raw);
         self.two.or(&self.hom);
         self.raw.or(&self.hom);
-        self.hom.load_bitmap(pass);
-        self.pass.or_and(&self.raw, &self.hom);
+        if pass == carriers {
+            self.pass.or(&self.raw);
+        } else {
+            self.hom.load_bitmap(pass);
+            self.pass.or_and(&self.raw, &self.hom);
+        }
     }
 
     /// Adds one uncompacted call of evidence entry `entry`.
