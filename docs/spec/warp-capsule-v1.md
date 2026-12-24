@@ -412,10 +412,11 @@ values per byte, even index in the low half, and unused bits must be `0`.
    `(1, 20)`, `(1, 30)` for bands `0..=3`. If `0x20`, a `lane` of attribute bytes
    follows: a single byte for all blocks, or one per block. Bits `0..=2` say that `GQ`,
    `DP`, `AD` were missing in the source, bits `3..=4` hold the called copies plus one
-   (`0` leaves ploidy to the karyotype), bit `5` is `sites_only`, bit `6` says
-   that the genotypes behind the block are phased, bit `7` that the called copy of a
-   half-call is written first (`0/.`). If `0x40`, a second such `lane` holds `1` for
-   blocks made of calls listed in the site calls and `0` for source blocks. A `sites_only` block bridges consecutive called records of a cohort file: only
+   (`0` leaves ploidy to the karyotype), bit `5` is `sites_only`, bit `6` says that the
+   genotypes are phased (`0|0`, or `.|.` in band `0`), bit `7` that a half-call is
+   written `0/.`. Readers from before bits `6..=7` reject them. If `0x40`, a second such
+   `lane` holds `1` for blocks made of calls listed in the site calls and `0` for source
+   blocks. A `sites_only` block bridges consecutive called records of a cohort file: only
    its first and last positions are known to be called.
 6. Spanning deletions and witnesses, encoded as in version 1 without a length.
 

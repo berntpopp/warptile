@@ -194,8 +194,10 @@ warptile bench --stripes 15259 --modalities 4
 - Cohort `vcf`/`bcf` contain one column per active germline sample with `GT` (and `GQ` of carriers).
   `--sites-only` writes only the counts. `--regions chr:start-end[,...]` (1-based, inclusive,
   overlap) and `--samples NAME[,...]` restrict the export; counts follow the selected samples.
-- Cohort exports count every called genotype. They are **unphased**, because `.wtl` tiles do not
-  store which haplotype carries an allele, and they have no `DP`. A record's `FILTER` is `PASS` if
+- Cohort exports count every called genotype and have no `DP`. Separator (`|` or `/`) and allele
+  order are those of the source in `vcf`, `bcf` and `vcz`; `pgen` keeps them for heterozygous calls.
+  Data compacted by a version that did not keep phase in tiles is exported unphased. Phase sets
+  (`PS`) are only in capsules. A record's `FILTER` is `PASS` if
   any carrier passed, `WARP_NONPASS` if none did, and `.` without carriers. A source `FILTER` of `.`
   is stored as passing.
 - Uncalled genotypes are missing in every format. A half-call such as `./1` keeps its called allele
@@ -271,3 +273,4 @@ GCP_PROJECT=<your-project> ./scripts/gcp/teardown.sh
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
+- [Phase in `.wtl` Super-Tiles v1](docs/spec/wtl-phase-v1.md)

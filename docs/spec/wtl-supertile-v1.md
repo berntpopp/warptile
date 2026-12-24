@@ -71,7 +71,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | --- | --- | --- | --- |
 | `0` | `8` | `magic` | `MAGIC_WTL_V1` (`WTL1\x01\x00\x00\x00`) |
 | `8` | `2` | `contig_id` | `ContigId(u16)` (`0xFFFF` for `GRAPH_CONTIG`) |
-| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`); bits `3..16` must be `0` |
+| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`), `FLAG_PHASE` (`0x0008`, see [phase](wtl-phase-v1.md)); bits `4..16` must be `0` |
 | `12` | `4` | `window_idx` | `64 kb` window index (`start = window_idx * 65536`) |
 | `16` | `4` | `stripe_group` | `SubjectStripeId / 256` (`u32`) |
 | `20` | `2` | `stripe_count` | Distinct active stripes in this tile (`u16`, `<= 256`) |
@@ -137,7 +137,7 @@ the flag have no sub-TOC and start directly with Section 5.
 | `5` | `3` | `reserved` | `0` |
 | `8` | `8` | `callability_off`, `callability_len` | Item 3 of Section 5; `callability_off >= 32` |
 | `16` | `8` | `sites_off`, `sites_len` | Item 4 of Section 5, length prefix included |
-| `24` | `8` | `tail_off`, `tail_len` | Items 5 to 8 of Section 5 |
+| `24` | `8` | `tail_off`, `tail_len` | Items 5 to 8 of Section 5; a [phase block](wtl-phase-v1.md) may follow |
 
 All fields are `u32`. The three parts are contiguous in this order; items 1 and 2 of
 Section 5 lie between the sub-TOC and `callability_off`.
