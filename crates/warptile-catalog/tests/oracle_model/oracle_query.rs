@@ -229,8 +229,8 @@ impl ReferenceOracle {
         evidence: Evidence,
     ) -> Option<ModalityEval> {
         let cs = subj.germline.get(&modality)?;
-        // Without a record of the allele, of several genotypes at the position the most complete one counts: a recorded single copy
-        // is below the usual number, two recorded copies are not.
+        // Without a record of the allele, of several genotypes at the position the most complete one
+        // counts: a recorded single copy is below the usual number, two recorded copies are not.
         let called = cs
             .called_copies
             .iter()
@@ -246,14 +246,19 @@ impl ReferenceOracle {
             .chain(called)
             .map(PloidyException::copy_count)
             .min();
+        // The karyotype only counts where no genotype tells the copies (contract rule 5).
+        let single = cs.own_copies(allele, (contig, pos)) == Some(1);
         let ploidy = exception.unwrap_or_else(|| {
+            if single {
+                return 1;
+            }
             expected_ploidy(subj.karyotype, self.contig_kind(contig), pos, &self.par)
         });
         if ploidy == 0 {
             return None;
         }
         // The single copy that the record of the allele calls.
-        if cs.own_copies(allele, (contig, pos)) == Some(1) {
+        if single {
             let calls = cs.germline_calls.iter();
             let calls = calls.filter(|c| Some(c.allele_uid) == allele).copied();
             let call = calls.max_by_key(|c| c.dosage).map(|c| (c, c.dosage.min(1)));
