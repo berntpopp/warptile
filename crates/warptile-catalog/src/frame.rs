@@ -2,7 +2,10 @@
 //! error adapters, and serde map adapters shared by catalog formats.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
@@ -83,12 +86,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub(crate) async fn put_create_bytes(
     store: &Arc<dyn ObjectStore>,
     key: &str,
-    bytes: Vec<u8>,
+    bytes: impl Into<PutPayload>,
 ) -> Result<(), CoreError> {
     match store
         .put_opts(
             &Path::from(key),
-            PutPayload::from(bytes),
+            bytes.into(),
             PutOptions::from(PutMode::Create),
         )
         .await
@@ -100,6 +103,69 @@ pub(crate) async fn put_create_bytes(
         }),
         Err(e) => Err(store_err(&e)),
     }
+}
+
+/// Maximum object-store or catalog KV requests kept in flight by [`run_bounded`] callers.
+pub(crate) const MAX_CONCURRENT_IO: usize = 16;
+
+/// Runs one future per item with at most `max_in_flight` active, returning results in completion
+/// order and stopping at the first error.
+pub(crate) async fn run_bounded<'a, I, Fut, T>(
+    items: I,
+    max_in_flight: usize,
+    mut make_fut: impl FnMut(I::Item) -> Fut,
+) -> Result<Vec<T>, CoreError>
+where
+    I: IntoIterator,
+    Fut: Future<Output = Result<T, CoreError>> + 'a,
+{
+    let mut pending = items.into_iter();
+    let limit = max_in_flight.max(1);
+    let mut active: Vec<Pin<Box<Fut>>> = Vec::with_capacity(limit);
+    let mut results = Vec::new();
+    loop {
+        while active.len() < limit {
+            let Some(item) = pending.next() else {
+                break;
+            };
+            active.push(Box::pin(make_fut(item)));
+        }
+        if active.is_empty() {
+            return Ok(results);
+        }
+        let (idx, res) = std::future::poll_fn(|cx| {
+            for (i, fut) in active.iter_mut().enumerate() {
+                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    return Poll::Ready((i, res));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        drop(active.swap_remove(idx));
+        results.push(res?);
+    }
+}
+
+/// Deletes `keys` concurrently, treating already-absent objects as deleted, and returns how many
+/// objects this call removed.
+pub(crate) async fn delete_objects(
+    store: &Arc<dyn ObjectStore>,
+    keys: impl IntoIterator<Item = Path>,
+) -> Result<u64, CoreError> {
+    use object_store::ObjectStoreExt as _;
+    let removed = run_bounded(keys, MAX_CONCURRENT_IO, |key| async move {
+        match store.delete(&key).await {
+            Ok(()) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(store_err(&e)),
+        }
+    })
+    .await?;
+    len_u64(
+        removed.into_iter().filter(|r| *r).count(),
+        "deleted objects",
+    )
 }
 
 /// Wraps raw `body` bytes in a `magic | len | body | crc32` frame.

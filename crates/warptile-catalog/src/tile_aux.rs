@@ -85,6 +85,20 @@ struct LegacyTileAuxV1 {
 }
 
 impl TileAuxData {
+    /// Approximate heap size, for cache accounting.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let grouped: usize = self
+            .exact_call_attrs
+            .iter()
+            .map(|(key, calls)| size_of_val(key).saturating_add(size_of_val(calls.as_slice())))
+            .sum();
+        grouped
+            .saturating_add(size_of_val(self.zero_dosage_calls.as_slice()))
+            .saturating_add(size_of_val(self.band0_intervals.as_slice()))
+            .saturating_add(size_of_val(self.star_facts.as_slice()))
+            .saturating_add(size_of_val(self.extra_somatic.as_slice()))
+    }
+
     /// Returns `true` when the `.wtl` `SuperTile` alone carries 100% of facts without sidecar data.
     #[must_use]
     pub fn is_empty(&self) -> bool {

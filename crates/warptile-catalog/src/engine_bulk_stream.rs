@@ -18,22 +18,20 @@ use warptile_core::{
 
 use super::types::{BulkCallsetMeta, BulkCapsulePayload};
 use super::{
-    BulkIngestReport, MAX_CONCURRENT_TILE_UPLOADS, collect_one_upload, put_create_shared_bytes,
+    BulkIngestReport, MAX_CONCURRENT_TILE_UPLOADS, build_tile_state_ref, collect_one_upload,
     seal_capsules_parallel,
 };
-use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
-use crate::compactor::{aux_needed_for_an, compact_window_direct_facts};
+use crate::blob_pack::{BlobPackDescriptor, BlobPackManager, CapsuleLocation};
+use crate::compactor::compact_window_direct_facts;
 use crate::deletion_vectors::StripeMvccVector;
-use crate::engine::{DATA_PREFIX, WarptileEngine};
-use crate::engine_commit::StagedStripeCompaction;
+use crate::engine::WarptileEngine;
+use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
 use crate::facts::{Fact, apply_fact_delta};
-use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
+use crate::frame::{len_u64, put_create_bytes};
 use crate::manifest::{CallsetDescriptor, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::CallsetStatus;
-use crate::tile_codec::{
-    EncodedStripeTile, TileBuildOptions, extract_facts_from_tile_view, fresh_wtl_object_key,
-};
+use crate::tile_codec::{EncodedStripeTile, TileBuildOptions, extract_facts_from_tile_view};
 
 /// Stateful streaming bulk-ingest session compacting and uploading `.wtl` Super-Tiles
 /// window-chunk by window-chunk before committing one atomic MVCC CAS manifest snapshot.
@@ -44,6 +42,13 @@ pub struct BulkWindowIngestSession {
     karyotype: SexKaryotype,
     wal_snap_lsn: u64,
     working_vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
+    /// Engine vectors at session start, to detect changes that the session's tiles would miss.
+    base_vectors: BTreeMap<SubjectStripeId, Option<StripeMvccVector>>,
+    /// Session-private copy of the pack allocator, so that an abandoned session leaves the engine's
+    /// open pack as it was.
+    packs: BlobPackManager,
+    /// Held while the session is open; see `WarptileEngine::ensure_no_bulk_session`.
+    open_guard: Arc<()>,
     stripe_meta: BTreeMap<SubjectStripeId, (u64, u64)>,
     /// Per-stripe staged window outcomes: `Some(sref)` uploaded tile, `None` removed window.
     staged_windows: BTreeMap<SubjectStripeId, BTreeMap<WindowId, Option<StripeStateRef>>>,
@@ -76,44 +81,12 @@ type UploadTask = (
     Option<Vec<u8>>,
 );
 
-pub(super) fn build_tile_state_ref(
-    window: WindowId,
-    stripe: SubjectStripeId,
-    generation: u64,
-    folded_lsn: u64,
-    encoded: &EncodedStripeTile,
-) -> Result<StripeStateRef, CoreError> {
-    let object_key = fresh_wtl_object_key(DATA_PREFIX, window, stripe, generation)?;
-    let byte_len = len_u64(encoded.wtl_bytes.len(), ".wtl Super-Tile length")?;
-    let aux_needed_for_an = Some(aux_needed_for_an(encoded));
-    let aux_column_key = if encoded.aux_col_bytes.is_some() {
-        let uid = fresh_object_uid()?;
-        Some(format!(
-            "{DATA_PREFIX}/tiles/c{:05}_w{:010}_g{:010}/s{:010}_gen{generation:010}_{uid}.wtl.col",
-            window.contig.0,
-            window.window_idx,
-            stripe.stripe_group(),
-            stripe.0,
-        ))
-    } else {
-        None
-    };
-    Ok(StripeStateRef {
-        stripe,
-        object_key,
-        aux_column_key,
-        generation,
-        folded_lsn,
-        byte_len,
-        aux_needed_for_an,
-    })
-}
-
 pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
     engine: &WarptileEngine,
     callsets_meta: impl IntoIterator<Item = M>,
     karyotype: SexKaryotype,
 ) -> Result<BulkWindowIngestSession, CoreError> {
+    engine.ensure_no_bulk_session()?;
     let meta_list: Vec<BulkCallsetMeta> = callsets_meta.into_iter().map(Into::into).collect();
     let mut seen_callsets = HashSet::with_capacity(meta_list.len());
     let mut seen_slots = HashSet::with_capacity(meta_list.len());
@@ -173,6 +146,10 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         }
     }
 
+    let base_vectors = working_vectors
+        .keys()
+        .map(|&s| (s, engine.vectors.get(&s).cloned()))
+        .collect();
     let wal_snap_lsn = engine.wal.last_lsn();
     let mut stripe_meta = BTreeMap::new();
     for &stripe in working_vectors.keys() {
@@ -196,6 +173,9 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         karyotype,
         wal_snap_lsn,
         working_vectors,
+        base_vectors,
+        packs: engine.packs.clone(),
+        open_guard: Arc::clone(&engine.writer.bulk_sessions),
         stripe_meta,
         staged_windows: BTreeMap::new(),
         capsule_locations: HashMap::new(),
@@ -305,7 +285,7 @@ impl BulkWindowIngestSession {
         }
         let ids: Vec<CallsetId> = raw.iter().map(|(cid, _, _)| *cid).collect();
         let pack_items = seal_capsules_parallel(engine.cryptor.as_ref(), raw)?;
-        let (locations, sealed_packs) = engine.packs.append_capsules_batch(pack_items).await?;
+        let (locations, sealed_packs) = self.packs.append_capsules_batch(pack_items).await?;
         if locations.len() != ids.len() {
             return Err(CoreError::Storage(format!(
                 "blob pack location count {} mismatches chunk count {}",
@@ -338,7 +318,7 @@ impl BulkWindowIngestSession {
             return Ok(self.report);
         }
         let t_pack = Instant::now();
-        if let Some(trailing) = engine.packs.flush_open_pack().await? {
+        if let Some(trailing) = self.packs.flush_open_pack().await? {
             self.sealed_packs.push(trailing);
         }
         let mut descs = Vec::with_capacity(self.callsets_meta.len());
@@ -398,6 +378,17 @@ impl BulkWindowIngestSession {
         engine: &mut WarptileEngine,
         descs: Vec<CallsetDescriptor>,
     ) -> Result<BulkIngestReport, CoreError> {
+        if !Arc::ptr_eq(&self.open_guard, &engine.writer.bulk_sessions)
+            || self
+                .base_vectors
+                .iter()
+                .any(|(stripe, base)| engine.vectors.get(stripe) != base.as_ref())
+        {
+            return Err(CoreError::Storage(
+                "the store changed under this bulk session; nothing was committed, run it again"
+                    .to_owned(),
+            ));
+        }
         self.compact_untouched_incremental_windows(engine).await?;
 
         let t_commit = Instant::now();
@@ -428,8 +419,14 @@ impl BulkWindowIngestSession {
                 removed_windows,
             });
         }
-        engine.register_bulk_metadata(self.sealed_packs, descs, self.karyotype);
-        let snapshot = engine.flush_with_compactions(&staged_batch).await?;
+        let registration = BulkRegistration {
+            sealed_packs: self.sealed_packs,
+            callsets: descs,
+            karyotype: self.karyotype,
+        };
+        let snapshot = engine
+            .flush_with_compactions(&staged_batch, Some(&registration))
+            .await?;
         self.report.upload_and_commit_ms += t_commit.elapsed().as_secs_f64() * 1000.0;
         self.report.committed_seq = snapshot.seq.0;
         self.report.callset_count = self.callsets_meta.len();
@@ -610,7 +607,7 @@ async fn upload_stream_tiles_concurrent(
         }
         let store_ref = Arc::clone(store);
         join_set.spawn(async move {
-            put_create_shared_bytes(&store_ref, &sref.object_key, wtl_bytes).await?;
+            put_create_bytes(&store_ref, &sref.object_key, wtl_bytes).await?;
             if let (Some(k), Some(b)) = (&sref.aux_column_key, aux_bytes) {
                 put_create_bytes(&store_ref, k, b).await?;
             }

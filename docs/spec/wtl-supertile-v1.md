@@ -550,13 +550,16 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
    creating `{prefix}/manifest/snap/{seq:020}` (`put_if_not_exists`), then
    CAS-advancing `{prefix}/manifest/head` (`8 B` `seq: u64 LE`); readers probe
    forward via `HEAD` (`exists`) so a lagging pointer never hides commits.
-3. **Compact Root Manifest (`MAGIC_MANIFEST_V1` = `WMNF\x01\x00\x00\x00`)**:
-   `MAGIC_MANIFEST_V1 (8 B) | seq: u64 | epoch: u16 | reserved: u16 (0) | created_at_epoch_ms: u64 | body_len: u64 | UTF-8 JSON ManifestSnapshot (body_len B) | crc32: u32`
+3. **Compact Root Manifest (`MAGIC_MANIFEST_V2` = `WMNF\x02\x00\x00\x00`)**:
+   `MAGIC_MANIFEST_V2 (8 B) | seq: u64 | epoch: u16 | reserved: u16 (0) | created_at_epoch_ms: u64 | body_len: u64 | UTF-8 JSON ManifestSnapshot (body_len B) | crc32: u32`
    (CRC32 covers bytes `0..len-4`; header `(seq, epoch, created_at_epoch_ms)`
    must match the JSON body). The root JSON holds only $O(\text{partitions})$
    `ManifestCounts`, `PartitionPointers`, `columns`, `shredded_subjects`,
    `assay_scopes`, `qc_states`, `[u8; 32]`-keyed `header_templates`, `par`,
-   `contig_kinds`, `wal_segments`, LSN watermarks, and `QueryPolicy`.
+   `contig_kinds`, `wal_segments`, LSN watermarks, `QueryPolicy`, and the
+   writer fence `writer_epoch`, `writer_id`, `wal_open`, `wal_floor_epoch`
+   (`.planning/ADR-0002-single-writer-fencing.md`). `WMNF\x01` manifests have the
+   same layout without the fence and are read as `wal_open = true`, epochs `0`.
 4. **Six Content-Addressed CoW KV Partitions (`WKVP\x01\x00\x00\x00`)**: Each
    partition record is framed as
    `MAGIC_KV_PARTITION_V1 (8 B) | body_len: u64 | UTF-8 JSON payload | body_crc32: u32`

@@ -522,25 +522,44 @@ saves at least 5%. Otherwise it writes `WPBL\x01`.
   `rebind_pack_id` re-stamps a fresh `{new_pack_id:020}_{uid128_hex}.blob` via
   `PutMode::Create`).
 
-## 9. Durable Sharded WAL Segments (`MAGIC_WAL_V1` / `WWAL\x01\x00\x00\x00`)
+## 9. Durable Sharded WAL Segments (`MAGIC_WAL_V2` / `WWAL\x02\x00\x00\x00`)
 
 Implemented in `crates/warptile-catalog/src/{memwal,memwal_segment,frame}.rs`.
 `ShardedMemWal` shards in-flight mutations by `WalShardKey { window, stripe }`
-and persists LSN-ordered batches to `{prefix}/wal/seg_{segment_id:020}_{uid128_hex}.wal`
-strictly via `PutMode::Create`:
+and persists LSN-ordered batches strictly via `PutMode::Create` under
+`{prefix}/wal/`. The key says when a segment is live:
+
+| Key | Live if |
+| --- | --- |
+| `seg_{segment_id:020}_e{writer_epoch:010}_{uid128_hex}.wal` | referenced by the manifest, or `writer_epoch >= wal_floor_epoch` and `last_lsn > manifest.last_lsn` |
+| `seg_{segment_id:020}_flush_{uid128_hex}.wal` | referenced by the manifest |
+| `seg_{segment_id:020}_{uid128_hex}.wal` (written before V2) | as in the first row, with epoch `0` |
+
+Every segment starts with the same header:
 
 | Offset | Size | Field | Description |
 | --- | --- | --- | --- |
-| `0` | `8` | `magic` | `MAGIC_WAL_V1` (`WWAL\x01\x00\x00\x00`, alias `MAGIC_WAL_SEGMENT_V1`) |
+| `0` | `8` | `magic` | `WWAL\x02\x00\x00\x00`, or `WWAL\x01\x00\x00\x00` for V1 |
 | `8` | `8` | `segment_id` | Monotonic WAL segment identifier (`u64`) |
 | `16` | `8` | `first_lsn` | Lowest `WalEntry.lsn` in segment (`u64`, `0` if empty) |
 | `24` | `8` | `last_lsn` | Highest `WalEntry.lsn` in segment (`u64`, `0` if empty) |
 | `32` | `4` | `entry_count` | Number of serialized `WalEntry` records (`u32`) |
-| `36` | `var` | `entries` | `entry_count × (json_len: u32 | json_bytes: UTF-8 WalEntry | entry_crc32: u32)` |
+| `36` | `8` | `body_len` | Length of the decompressed body (`u64`, V2 only) |
+| `44` | `var` | `body` | V2: Zstd frame of `entry_count × (json_len: u32 \| WalEntry JSON \| has_capsule: u8 \| [capsule_len: u32 \| capsule bytes])` |
+| `36` | `var` | `entries` | V1: `entry_count × (json_len: u32 \| WalEntry JSON \| entry_crc32: u32)`, with capsules as JSON number arrays |
 | `end-4` | `4` | `segment_crc32` | IEEE CRC32 over all preceding bytes `0..(file_len - 4)` |
 
-On decode, both the outer `segment_crc32` and every per-entry `entry_crc32` are
-verified, and any entry with `lsn < first_lsn || lsn > last_lsn` is rejected.
-On engine startup, `ShardedMemWal::discover_unflushed_tail` lists `{prefix}/wal/`
-and replays any committed `.wal` segment with `last_lsn > manifest.last_lsn` so
-mutations acknowledged with `durable_wal = true` survive crashes before `flush()`.
+On decode the `segment_crc32` (and in V1 every `entry_crc32`) is verified, and an
+entry with `lsn < first_lsn || lsn > last_lsn` is rejected. Both versions are
+read; only V2 is written.
+
+A capsule in a pack that is not sealed yet travels inline with its registration.
+When a registration fills the open pack, the pack is uploaded first and the same
+segment carries a `SealPack` record with its descriptor. `CatalogMeta` records
+carry contig kinds, `PAR`, assay scopes, QC states, the storage profile, and the
+query policy.
+
+On startup, live unreferenced segments are listed and replayed in LSN order, so
+mutations acknowledged with `durable_wal = true` survive crashes before
+`flush()`. The writer epochs that make this safe with two processes are described
+in `.planning/ADR-0002-single-writer-fencing.md`.

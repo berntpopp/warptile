@@ -105,6 +105,18 @@ impl CatalogPartitions {
         }
     }
 
+    /// Forgets a callset registration that was never committed or acknowledged.
+    pub(crate) fn remove_callset(&mut self, id: CallsetId) {
+        if let Some(desc) = self.callsets.remove(&id)
+            && let Some(list) = self.subject_callsets.get_mut(&desc.subject)
+        {
+            list.retain(|c| *c != id);
+            if list.is_empty() {
+                self.subject_callsets.remove(&desc.subject);
+            }
+        }
+    }
+
     /// Callsets registered for `subject` in $O(\log N)$ via the `SmallVec<[CallsetId; 8]>` index.
     #[must_use]
     pub fn callsets_of(&self, subject: GlobalSubjectId) -> &[CallsetId] {
