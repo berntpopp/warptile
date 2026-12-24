@@ -11,7 +11,7 @@ use warptile_core::{
 use super::site::{PrecomputedAlt, SiteContext};
 
 /// Minimum deleted base count (`ref_len - alt_len`) triggering a [`SpanningDeletionInterval`].
-const SPANNING_DEL_MIN_BP: usize = 2;
+const SPANNING_DEL_MIN_BP: usize = 1;
 /// Minimum length delta classifying a linear indel as a structural variant (`>= 50 bp`).
 pub(super) const SV_MIN_BP: usize = 50;
 

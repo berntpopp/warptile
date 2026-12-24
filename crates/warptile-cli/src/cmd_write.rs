@@ -34,7 +34,8 @@ use crate::store_meta::{
 };
 use crate::store_meta_bin::record_is_indexable;
 use crate::store_open::{
-    existing_manifest, open_store_for_write, open_store_for_write_mode, require_store,
+    coord_system_of, existing_manifest, open_store_for_write, open_store_for_write_mode,
+    require_store, settle_coord_system,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
 
@@ -86,6 +87,9 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
     };
     let mut engine = WarptileEngine::open_uri(&args.access.store, config).await?;
     engine.set_storage_profile(profile);
+    if args.coord_system.is_some() {
+        settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
+    }
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
@@ -104,6 +108,7 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
         "local_state_dir": state_root.display().to_string(),
         "epoch": epoch,
         "storage_profile": profile.as_str(),
+        "coord_system": engine.coord_system(),
         "encrypted": keyring.is_some(),
         "committed_seq": snapshot.seq.0,
     }))
@@ -132,6 +137,7 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         }
         engine.set_storage_profile(storage_profile);
     }
+    settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     let format = resolve_ingest_format(args.format, &args.input);
     if args.samples.is_some() && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
         return Err(CoreError::Codec(
@@ -173,6 +179,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
+    settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     let old_id = CallsetId(args.old_callset_id);
     let old_desc = engine
         .callset(old_id)
@@ -186,7 +193,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     };
 
     let options = VcfIngestOptions {
-        coord_system: CoordSystemDigest::from_descriptor(&args.coord_system),
+        coord_system: CoordSystemDigest::from_descriptor(coord_system_of(&engine)),
         base_callset_id: CallsetId(args.new_callset_id),
         base_subject_id: old_desc.subject,
         subject_overrides: BTreeMap::new(),

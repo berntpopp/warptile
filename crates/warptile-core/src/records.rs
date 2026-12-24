@@ -126,6 +126,28 @@ impl CapsuleVariantRecord {
     }
 }
 
+/// How a genotype with exactly one called copy is written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum OneCopy {
+    /// Not one called copy, or not recorded.
+    #[default]
+    Unknown = 0,
+    /// Haploid call: `1`.
+    Haploid = 1,
+    /// Half of a longer call: `./1` or `1|.`.
+    Half = 2,
+}
+
+impl OneCopy {
+    /// `true` for the default, which is not serialized.
+    #[must_use]
+    #[expect(clippy::trivially_copy_pass_by_ref, reason = "signature serde expects")]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
 /// Call properties shared by every base of a [`ReferenceBlockInterval`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[allow(
@@ -151,6 +173,9 @@ pub struct RefBlockAttrs {
     /// The called copy of a half-call is written before the missing one: `0/.`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub called_first: bool,
+    /// How the genotypes behind a block with one called copy are written.
+    #[serde(default, skip_serializing_if = "OneCopy::is_unknown")]
+    pub one_copy: OneCopy,
 }
 
 /// Half-open `[start_0based, end_0based_excl)` reblocked `<*>` `FORMAT/LEN` reference interval.
@@ -195,7 +220,7 @@ impl ReferenceBlockInterval {
     }
 }
 
-/// Span covered by an upstream deletion (`>= 2 bp`) overlapping downstream loci (`*`).
+/// Span covered by an upstream deletion of any length overlapping downstream loci (`*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpanningDeletionInterval {
     /// Contig index.

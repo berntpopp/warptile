@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use warptile_capsule::{GRAPH_CONTIG, linear_spanning_deletion};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUidHashMap, CallabilityBand, CapsuleVariantRecord, ContigId,
-    CoreError, LocusAnchor, PartitionKind, PloidyException, ReferenceBlockInterval,
+    CoreError, LocusAnchor, OneCopy, PartitionKind, ReferenceBlockInterval,
     SpanningDeletionInterval, SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
 };
 
@@ -16,6 +16,7 @@ use crate::facts::{
     WitnessFact, allele_linear_locus, explicit_star_origin, record_locus, split_by_window,
 };
 use crate::facts_phase::settled;
+use crate::facts_ploidy::{CalledCopies, most_copies};
 use crate::facts_star::cut_star;
 use crate::model::{CallsetSubmission, PloidyInterval};
 
@@ -82,7 +83,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
     // Germline and somatic calls per allele.
     let mut calls: [AlleleUidHashMap<MergedCall<'_>>; 2] = Default::default();
     let mut no_calls: Vec<(ContigId, u32, u32)> = Vec::new();
-    let mut called_copies: BTreeMap<(ContigId, u32), Option<PloidyException>> = BTreeMap::new();
+    let mut called_copies: Vec<CalledCopies> = Vec::new();
 
     for rec in &sub.records {
         let is_star = rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR);
@@ -127,10 +128,8 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                 no_calls.push((contig, pos, pos.saturating_add(1)));
             }
             if germline && rec.gt.called_ploidy() > 0 {
-                called_copies
-                    .entry((contig, pos))
-                    .and_modify(|copies| *copies = most_copies(*copies, rec.ploidy_override))
-                    .or_insert(rec.ploidy_override);
+                let end = pos.saturating_add(1);
+                called_copies.push((contig, pos, end, rec.ploidy_override));
             }
         }
 
@@ -187,17 +186,6 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
             .flat_map(AlleleUidHashMap::into_values)
             .map(|m| (anchor_window(&m.rec.anchor), Fact::Call(m.call))),
     );
-    for ((contig, pos), copies) in called_copies {
-        if let Some(exception) = copies {
-            ploidy_intervals.push(PloidyInterval {
-                contig,
-                start_0based: pos,
-                end_0based_excl: pos.saturating_add(1),
-                exception,
-            });
-        }
-    }
-
     if germline {
         for block in &sub.ref_blocks {
             for (w, s, e) in
@@ -218,15 +206,12 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                 facts.insert((w, fact));
                 phase.add_block(block, w, s, e);
             }
-            if let Some(exception) = block.attrs.ploidy {
-                ploidy_intervals.push(PloidyInterval {
-                    contig: block.contig,
-                    start_0based: block.start_0based,
-                    end_0based_excl: block.end_0based_excl,
-                    exception,
-                });
+            if block.band != CallabilityBand::Band0Uncallable {
+                let (start, end) = (block.start_0based, block.end_0based_excl);
+                called_copies.push((block.contig, start, end, block.attrs.ploidy));
             }
         }
+        ploidy_intervals.extend(most_copies(&called_copies));
         if !sub.spanning_deletions.is_empty() {
             let blocks = sub.ref_blocks.iter();
             no_calls.extend(
@@ -326,6 +311,9 @@ impl<'a> PhaseObservations<'a> {
         let window = WindowId::from_linear_pos(contig, pos).0;
         let end = pos.saturating_add(1);
         let called = gt.called_ploidy();
+        if let Some(kind) = one_copy_kind(gt.one_copy()) {
+            self.push(window, pos, end, kind);
+        }
         if gt.alleles.len() < 2 {
             return;
         }
@@ -354,9 +342,20 @@ impl<'a> PhaseObservations<'a> {
         } else if block.attrs.phased {
             self.push(window, start, end, PhaseKind::PhasedNoCall);
         }
+        if let Some(kind) = one_copy_kind(block.attrs.one_copy) {
+            self.push(window, start, end, kind);
+        }
         if block.attrs.called_first {
             self.push(window, start, end, PhaseKind::CalledFirst);
         }
+    }
+}
+
+const fn one_copy_kind(written: OneCopy) -> Option<PhaseKind> {
+    match written {
+        OneCopy::Unknown => None,
+        OneCopy::Haploid => Some(PhaseKind::Haploid),
+        OneCopy::Half => Some(PhaseKind::Half),
     }
 }
 
@@ -447,19 +446,6 @@ impl<'a> MergedCall<'a> {
 fn carrier_haplotypes(rec: &CapsuleVariantRecord) -> Vec<bool> {
     let alt = rec.source_alt_index.max(1);
     rec.gt.alleles.iter().map(|a| *a == Some(alt)).collect()
-}
-
-/// Copy number of a position called by several records: a full call (`None` = the expected ploidy)
-/// beats a half-call.
-const fn most_copies(
-    a: Option<PloidyException>,
-    b: Option<PloidyException>,
-) -> Option<PloidyException> {
-    match (a, b) {
-        (Some(x), Some(y)) if x.copy_count() >= y.copy_count() => Some(x),
-        (Some(_), Some(y)) => Some(y),
-        _ => None,
-    }
 }
 
 /// Joins touching or overlapping intervals of equal copy number.

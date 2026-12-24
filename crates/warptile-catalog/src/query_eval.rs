@@ -358,13 +358,13 @@ impl LocusState {
         self.dip.clear_all();
         for (m, claimed) in mods.iter().zip(&mut self.claimed) {
             if m.has_ploidy {
-                // Precedence of exceptions matches the lowest copy number: 0, then 1, then 2.
+                // No copy at all wins; of several calls, the one with more copies does.
                 self.tmp.copy_from(claimed);
                 self.tmp.andnot(&m.ploidy_zero);
-                self.hap.or_and(&self.tmp, &m.ploidy_hap);
-                self.tmp.andnot(&m.ploidy_hap);
                 self.dip.or_and(&self.tmp, &m.ploidy_dip);
                 self.tmp.andnot(&m.ploidy_dip);
+                self.hap.or_and(&self.tmp, &m.ploidy_hap);
+                self.tmp.andnot(&m.ploidy_hap);
             } else {
                 self.tmp.copy_from(claimed);
             }

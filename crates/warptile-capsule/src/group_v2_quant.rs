@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CapsuleVariantRecord, ContigId,
-    CoreError, LocusAnchor, MissingQuality, RefBlockAttrs, ReferenceBlockInterval,
+    CoreError, LocusAnchor, MissingQuality, OneCopy, RefBlockAttrs, ReferenceBlockInterval,
     SpanningDeletionInterval, SubthresholdWitness,
 };
 
@@ -363,6 +363,7 @@ fn decode_ref_attr(byte: u8) -> Result<RefBlockAttrs, CoreError> {
         phased: byte & 0x40 != 0,
         called_first: byte & 0x80 != 0,
         listed: false,
+        one_copy: OneCopy::Unknown,
     })
 }
 
@@ -411,26 +412,30 @@ pub(crate) fn decode_ref_attrs(
     })
 }
 
-/// Writes which blocks are made of listed calls, when the group flags it.
-pub(crate) fn encode_ref_listed(
+/// Writes, when the group flags it, which blocks are made of listed calls (bit `0`) and how their
+/// one-copy genotypes are written (bits `1..=2`).
+pub(crate) fn encode_ref_marks(
     w: &mut WireWriter,
     blocks: &[&ReferenceBlockInterval],
 ) -> Result<(), CoreError> {
-    put_block_lane(w, blocks.iter().map(|b| u8::from(b.attrs.listed)).collect())
+    let mark = |attrs: RefBlockAttrs| u8::from(attrs.listed) | ((attrs.one_copy as u8) << 1);
+    put_block_lane(w, blocks.iter().map(|b| mark(b.attrs)).collect())
 }
 
-/// Applies a lane written by [`encode_ref_listed`].
-pub(crate) fn decode_ref_listed(
+/// Applies a lane written by [`encode_ref_marks`].
+pub(crate) fn decode_ref_marks(
     cur: &mut WireCursor<'_>,
     blocks: &mut [ReferenceBlockInterval],
 ) -> Result<(), CoreError> {
     read_block_lane(cur, blocks, |attrs, byte| {
-        attrs.listed = match byte {
-            0 => false,
-            1 => true,
+        attrs.listed = byte & 1 != 0;
+        attrs.one_copy = match byte >> 1 {
+            0 => OneCopy::Unknown,
+            1 => OneCopy::Haploid,
+            2 => OneCopy::Half,
             _ => {
                 return Err(CoreError::Codec(format!(
-                    "invalid listed mark {byte:#04x} of a ref block"
+                    "invalid call mark {byte:#04x} of a ref block"
                 )));
             }
         };

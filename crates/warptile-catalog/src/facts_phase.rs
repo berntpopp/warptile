@@ -7,6 +7,9 @@
 //! phased run reaches from one unphased hom-ref call to the next, and through the whole window if
 //! there is none. In a phased file every subject therefore has the same single interval per window.
 //! A run says nothing about callability, and calls that carry an allele do not consult it.
+//!
+//! The same facts keep apart `1` and `./1`, which both have one called copy: half-calls are listed
+//! position by position, and all other one-copy calls of a window with a haploid call are haploid.
 
 use serde::{Deserialize, Serialize};
 use warptile_codec::PhaseRunKind;
@@ -25,6 +28,10 @@ pub enum PhaseKind {
     PhasedNoCall,
     /// The called copy of a half-call is written first: `0/.`.
     CalledFirst,
+    /// Genotypes with one called copy are haploid, `1`, except at [`Self::Half`] positions.
+    Haploid,
+    /// Genotypes with one called copy are half-calls: `./1`.
+    Half,
 }
 
 /// Phase of a subject's calls that carry no allele.
@@ -50,6 +57,8 @@ impl PhaseKind {
             Self::Phased => Some(PhaseRunKind::Phased),
             Self::PhasedNoCall => Some(PhaseRunKind::PhasedNoCall),
             Self::CalledFirst => Some(PhaseRunKind::CalledFirst),
+            Self::Haploid => Some(PhaseRunKind::Haploid),
+            Self::Half => Some(PhaseRunKind::Half),
         }
     }
 }
@@ -60,6 +69,8 @@ impl From<PhaseRunKind> for PhaseKind {
             PhaseRunKind::Phased => Self::Phased,
             PhaseRunKind::PhasedNoCall => Self::PhasedNoCall,
             PhaseRunKind::CalledFirst => Self::CalledFirst,
+            PhaseRunKind::Haploid => Self::Haploid,
+            PhaseRunKind::Half => Self::Half,
         }
     }
 }
@@ -94,7 +105,18 @@ pub(crate) fn settled(window: WindowId, mut seen: Vec<PhaseFact>) -> Vec<PhaseFa
     let mut out = Vec::new();
     for group in seen.chunk_by(|a, b| slot(a) == slot(b)) {
         join_runs(group, first, last, &mut out);
-        for kind in [PhaseKind::PhasedNoCall, PhaseKind::CalledFirst] {
+        if let Some(haploid) = group.iter().find(|p| p.kind == PhaseKind::Haploid) {
+            out.push(PhaseFact {
+                start_0based: first,
+                end_0based_excl: last,
+                ..*haploid
+            });
+        }
+        for kind in [
+            PhaseKind::PhasedNoCall,
+            PhaseKind::CalledFirst,
+            PhaseKind::Half,
+        ] {
             join_touching(group.iter().filter(|p| p.kind == kind), &mut out);
         }
     }
@@ -140,7 +162,10 @@ fn join_runs(group: &[PhaseFact], first: u32, last: u32, out: &mut Vec<PhaseFact
                     finished_until = finished_until.max(finish(run, run.end_0based_excl));
                 }
             }
-            PhaseKind::PhasedNoCall | PhaseKind::CalledFirst => {}
+            PhaseKind::PhasedNoCall
+            | PhaseKind::CalledFirst
+            | PhaseKind::Haploid
+            | PhaseKind::Half => {}
         }
     }
     if let Some(run) = open {
@@ -167,7 +192,7 @@ mod tests {
 
     use warptile_core::ContigId;
 
-    use super::PhaseKind::{CalledFirst, Phased, PhasedNoCall, Unphased};
+    use super::PhaseKind::{CalledFirst, Half, Haploid, Phased, PhasedNoCall, Unphased};
     use super::*;
 
     /// Settles `(start, end, kind)` observations of one subject in the window `65536..131072`.
@@ -287,6 +312,18 @@ mod tests {
                 (70_005, 70_006, PhasedNoCall),
                 (70_005, 70_006, CalledFirst),
             ]
+        );
+    }
+
+    #[test]
+    fn half_calls_are_exceptions_in_a_haploid_window() {
+        assert_eq!(
+            settle(&[
+                (70_000, 70_001, Haploid),
+                (70_004, 70_005, Half),
+                (70_009, 70_010, Haploid),
+            ]),
+            [(65_536, 131_072, Haploid), (70_004, 70_005, Half)]
         );
     }
 

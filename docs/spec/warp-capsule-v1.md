@@ -535,7 +535,7 @@ The footer is not encrypted. A reader rejects the file when its `record_count` o
   (`512 MiB` ceiling), `PAF`/`GAF` `cg:Z:` extended CIGAR projection (`SNV`s,
   indels, content-addressed `NovelAssemblySeq` `sha512t24u` sequence digests with
   16-bp inline preview for insertions `>= 50 bp`, `<DEL>` + homozygous
-  `SpanningDeletionInterval`s for deletions `>= 2 bp`), and `Flagger`/`Merqury`
+  `SpanningDeletionInterval`s for deletions of any length), and `Flagger`/`Merqury`
   `HaploidQvInterval` → 4-band `ReferenceBlockInterval` mapping.
 - **`CapsuleDiffer`** (`warptile-capsule/src/differ.rs`): emits deterministically
   sorted, `64 kb` window-clipped `CapsuleDeltaEvent` streams for `diff_insert`,

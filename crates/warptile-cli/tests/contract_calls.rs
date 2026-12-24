@@ -210,7 +210,8 @@ fn expected_counts(batches: &[Vec<String>]) -> Counts {
         .iter()
         .map(|rows| {
             let rows = rows.iter();
-            rows.map(|r| parse(Box::leak(r.clone().into_boxed_str()))).collect()
+            rows.map(|r| parse(Box::leak(r.clone().into_boxed_str())))
+                .collect()
         })
         .collect();
     let mut out = Counts::new();

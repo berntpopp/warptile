@@ -15,7 +15,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use warptile_capsule::{HeaderTemplateStore, SiteCalls, WarpCapsuleData, WarpCapsuleWriter};
-use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls, settle_phase};
+use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls, settle_phase, settle_ploidy};
 use warptile_core::{
     CoreError, EnvelopeCryptor, GlobalSubjectId, PartitionKind, StorageProfile, SubjectStripeId,
     WindowId,
@@ -243,6 +243,8 @@ impl StreamChunkState {
         let ctg = self.active_windows.iter().next().map(|w| w.contig);
         let max_idx = self.active_windows.iter().map(|w| w.window_idx).max();
         let mut by_key: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>> = BTreeMap::new();
+        // Facts of windows that are not complete yet.
+        let mut spilled: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>> = BTreeMap::new();
         let (mut record_count, mut block_count) = (0_usize, 0_usize);
         for (stripe, rec_n, blk_n, facts) in outs {
             record_count = record_count.saturating_add(rec_n);
@@ -251,13 +253,14 @@ impl StreamChunkState {
                 let spill = !contig_end
                     && ctg == Some(win.contig)
                     && max_idx.is_some_and(|m| win.window_idx > m);
-                let dst = if spill {
-                    &mut self.spillover
-                } else {
-                    &mut by_key
-                };
+                let dst = if spill { &mut spilled } else { &mut by_key };
                 dst.entry((stripe, win)).or_default().push(fact);
             }
+        }
+        for (key, mut facts) in spilled {
+            let earlier = self.spillover.entry(key).or_default();
+            settle_ploidy(earlier, &mut facts);
+            earlier.append(&mut facts);
         }
         let ready: Vec<_> = self
             .spillover
@@ -274,6 +277,7 @@ impl StreamChunkState {
         for key in ready {
             if let Some(mut facts) = self.spillover.remove(&key) {
                 let entry = by_key.entry(key).or_default();
+                settle_ploidy(&mut facts, entry);
                 if entry.len() < facts.len() {
                     std::mem::swap(entry, &mut facts);
                 }

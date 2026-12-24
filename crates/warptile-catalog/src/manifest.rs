@@ -317,6 +317,10 @@ pub struct ManifestSnapshot {
     pub header_templates: BTreeMap<[u8; 32], HeaderTemplateEntry>,
     /// Pseudoautosomal regions.
     pub par: ParIntervals,
+    /// Descriptor of the coordinate system of all alleles; empty until the first ingest, and in
+    /// stores from before it was recorded.
+    #[serde(default)]
+    pub coord_system: String,
     /// Contig ploidy kinds (unset = `Autosome`).
     #[serde(with = "map_as_vec")]
     pub contig_kinds: BTreeMap<ContigId, ContigPloidyKind>,
@@ -373,6 +377,7 @@ impl ManifestSnapshot {
             qc_states: BTreeMap::new(),
             header_templates: BTreeMap::new(),
             par: ParIntervals::grch38(),
+            coord_system: String::new(),
             contig_kinds: BTreeMap::new(),
             wal_segments: Vec::new(),
             window_global_folded_lsn: 0,

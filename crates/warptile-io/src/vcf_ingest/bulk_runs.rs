@@ -7,8 +7,8 @@
 
 use warptile_capsule::WarpCapsuleData;
 use warptile_core::{
-    CallabilityBand, ContigId, GenotypeCall, MissingQuality, PloidyException, RefBlockAttrs,
-    ReferenceBlockInterval, StorageProfile, WINDOW_SIZE_BP,
+    CallabilityBand, ContigId, GenotypeCall, MissingQuality, OneCopy, PloidyException,
+    RefBlockAttrs, ReferenceBlockInterval, StorageProfile, WINDOW_SIZE_BP,
 };
 
 use super::VcfIngestOptions;
@@ -25,6 +25,7 @@ pub(super) struct RefEvidence {
     phased: bool,
     /// The genotype is `0/.`.
     called_first: bool,
+    one_copy: OneCopy,
 }
 
 impl RefEvidence {
@@ -43,13 +44,15 @@ impl RefEvidence {
             ploidy,
             phased: false,
             called_first: false,
+            one_copy: OneCopy::Unknown,
         }
     }
 
-    /// Adds what `gt` says about phase.
+    /// Adds what `gt` says about phase and about the way it is written.
     pub(super) fn with_genotype(self, gt: &GenotypeCall) -> Self {
         Self {
             called_first: gt.is_called_ref_only() && gt.is_written_first(0),
+            one_copy: gt.one_copy(),
             ..self.with_phased(gt.phased)
         }
     }
@@ -87,6 +90,7 @@ impl RefEvidence {
                 listed: false,
                 phased: self.phased,
                 called_first: self.called_first,
+                one_copy: self.one_copy,
             },
         }
     }
@@ -343,7 +347,9 @@ fn uncallable_block(
 }
 
 fn matches_phase(prev: &ReferenceBlockInterval, evidence: RefEvidence) -> bool {
-    prev.attrs.phased == evidence.phased && prev.attrs.called_first == evidence.called_first
+    prev.attrs.phased == evidence.phased
+        && prev.attrs.called_first == evidence.called_first
+        && prev.attrs.one_copy == evidence.one_copy
 }
 
 fn widen(prev: &mut ReferenceBlockInterval, end: u32, evidence: RefEvidence) {

@@ -294,7 +294,8 @@ fn export_cohort_summary<W: Write>(
         genotypes: false,
         quality: false,
     };
-    let mut out = CohortVcfWriter::create(writer, contigs, sites, Vec::new(), options)?;
+    let par = engine.par_intervals().clone();
+    let mut out = CohortVcfWriter::create(writer, contigs, sites, Vec::new(), options, par)?;
     for site in sites {
         let query = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
             .with_allele(site.allele_uid);

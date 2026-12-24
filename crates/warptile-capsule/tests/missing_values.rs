@@ -7,8 +7,8 @@ mod common;
 use common::{basic_record, empty_capsule};
 use warptile_capsule::{CapsuleMode, WarpCapsuleReader, WarpCapsuleWriter};
 use warptile_core::{
-    CallabilityBand, ContigId, GenotypeCall, MissingQuality, PloidyException, RefBlockAttrs,
-    ReferenceBlockInterval,
+    CallabilityBand, ContigId, GenotypeCall, MissingQuality, OneCopy, PloidyException,
+    RefBlockAttrs, ReferenceBlockInterval,
 };
 
 fn block(start: u32, attrs: RefBlockAttrs) -> ReferenceBlockInterval {
@@ -50,6 +50,7 @@ fn missing_quality_and_block_attributes_survive_both_modes() {
             ploidy: Some(PloidyException::Haploid),
             sites_only: true,
             listed: true,
+            one_copy: OneCopy::Half,
         },
         RefBlockAttrs {
             phased: false,
@@ -58,6 +59,7 @@ fn missing_quality_and_block_attributes_survive_both_modes() {
             ploidy: Some(PloidyException::ZeroCopy),
             sites_only: false,
             listed: false,
+            one_copy: OneCopy::Haploid,
         },
     ];
     for (i, attrs) in (0_u32..).zip(all_attrs) {
