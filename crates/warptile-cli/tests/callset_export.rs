@@ -223,3 +223,44 @@ fn locus_only_stores_export_a_callset_from_the_tiles() {
     assert_eq!(at("500"), ["chr1 500 . C G 0/1:.:."]);
     assert!(vcf.contains("\tFORMAT\tB\n"));
 }
+
+/// `*` calls: private to A at 600 and 601, shared at 602, and left alone on the line at 603.
+#[test]
+fn shredding_erases_private_star_alleles_only() {
+    let records = "\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC
+chr1\t600\t.\tA\tG,*\t.\tPASS\t.\tGT\t0/2\t0/1\t0/0
+chr1\t601\tstar_id\tA\t*\t.\tPASS\t.\tGT\t0/1\t0/0\t0/0
+chr1\t602\t.\tA\tG,*\t.\tPASS\t.\tGT\t0/2\t0/1\t0/2
+chr1\t603\tprivate_id\tA\tG,*\t.\tPASS\t.\tGT\t0/1\t0/0\t0/2
+";
+    let load = || {
+        let store = Store::init(&["--plaintext"]);
+        let vcf = store.write("in.vcf", &format!("{HEADER}{records}"));
+        store.run("ingest", &["--input", &vcf, "--bulk-load"]);
+        store
+    };
+    let sites = |store: &Store, callset: &str| -> Vec<String> {
+        let all = lines(&export(store, callset).1, 9).into_iter();
+        all.map(|l| l.replace(":.:.", "")).collect()
+    };
+    let store = load();
+    store.run("delete", &["--shred-subject", "1"]);
+    let b = [
+        "chr1 600 . A G 0/1",
+        "chr1 602 . A G,* 0/1",
+        "chr1 603 . A * 0/0",
+    ];
+    let c = [
+        "chr1 600 . A G 0/0",
+        "chr1 602 . A G,* 0/2",
+        "chr1 603 . A * 0/1",
+    ];
+    assert_eq!(sites(&store, "2"), b);
+    assert_eq!(sites(&store, "3"), c);
+    // The same through an ordinary delete.
+    let store = load();
+    store.run("delete", &["--callset-id", "1"]);
+    assert_eq!(sites(&store, "2"), b);
+    assert_eq!(sites(&store, "3"), c);
+}

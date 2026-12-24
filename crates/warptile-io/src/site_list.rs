@@ -17,7 +17,7 @@
 //!   line feed. An erased `ALT` is empty.
 //! - An erased line has only the flag `0x01`. It keeps its number, so other lines keep theirs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use warptile_capsule::{SiteCalls, WarpCapsuleData};
@@ -397,6 +397,40 @@ impl<'a> SiteList<'a> {
         Ok(out)
     }
 
+    /// Sites whose `ALT=*` the capsule `data` of this list calls, or of all `ALT=*` without `data`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if the list does not belong to the capsule, and decoding errors.
+    pub fn star_sites(
+        &self,
+        data: Option<&WarpCapsuleData>,
+    ) -> Result<BTreeSet<(ContigId, u32)>, CoreError> {
+        let mut called = BTreeMap::new();
+        if let Some(data) = data {
+            for call in self.check_owner(data)?.calls() {
+                let call = call?;
+                called.insert(call.line, call.gt);
+            }
+        }
+        let mut out = BTreeSet::new();
+        let mut line = 0_u32;
+        for block in self.blocks() {
+            for slot in block? {
+                if let Some(site) = slot {
+                    let gt = called.get(&line);
+                    let calls = |n: u16| gt.is_some_and(|gt| gt.alleles.contains(&Some(n)));
+                    let mut alts = (1_u16..).zip(&site.alts);
+                    if alts.any(|(n, a)| a.as_deref() == Some("*") && (data.is_none() || calls(n)))
+                    {
+                        out.insert((site.contig, site.pos_0based));
+                    }
+                }
+                line = line.saturating_add(1);
+            }
+        }
+        Ok(out)
+    }
+
     /// Checks that the capsule `data` refers to this list and returns its calls.
     ///
     /// # Errors
@@ -424,6 +458,7 @@ impl<'a> SiteList<'a> {
     pub fn without_alleles(
         &self,
         gone: &[CohortVariantSite],
+        gone_stars: &BTreeSet<(ContigId, u32)>,
     ) -> Result<Option<Vec<u8>>, CoreError> {
         let gone: BTreeSet<AlleleKey> = gone
             .iter()
@@ -437,24 +472,32 @@ impl<'a> SiteList<'a> {
                     let mut hit = false;
                     for alt in &mut site.alts {
                         let bases = alt.as_deref().unwrap_or_default();
-                        let is_gone = !bases.is_empty()
-                            && gone.contains(&allele_key(
-                                site.contig,
-                                site.pos_0based,
-                                site.ref_bases.as_bytes(),
-                                &alt_bytes(bases),
-                            ));
+                        let is_gone = if bases == "*" {
+                            gone_stars.contains(&(site.contig, site.pos_0based))
+                        } else {
+                            !bases.is_empty()
+                                && gone.contains(&allele_key(
+                                    site.contig,
+                                    site.pos_0based,
+                                    site.ref_bases.as_bytes(),
+                                    &alt_bytes(bases),
+                                ))
+                        };
                         if is_gone {
                             *alt = None;
                             hit = true;
                         }
                     }
-                    let names_variant =
-                        |a: &String| !matches!(a.as_str(), "*" | "<*>" | "<NON_REF>");
-                    if hit && !site.alts.iter().flatten().any(names_variant) {
-                        slot = None;
-                    }
                     changed |= hit;
+                    let left = |a: &&String| !matches!(a.as_str(), "<*>" | "<NON_REF>");
+                    let mut left = site.alts.iter().flatten().filter(left);
+                    if hit && left.clone().all(|a| a == "*") {
+                        // `ID` and `END` described the erased allele.
+                        (site.record_id, site.end) = (None, None);
+                        if left.next().is_none() {
+                            slot = None;
+                        }
+                    }
                 }
                 out.push(slot.as_ref())?;
             }

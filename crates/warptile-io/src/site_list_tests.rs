@@ -104,14 +104,37 @@ fn erased_alleles_leave_no_trace() {
         gone(202, "C", "T"),
         gone(300, "A", "C"),
     ];
-    let after = list.without_alleles(&erase).unwrap().unwrap();
+    let after = list
+        .without_alleles(&erase, &BTreeSet::new())
+        .unwrap()
+        .unwrap();
     let mut second = site(200, "GACT", &["", "G"]);
     second.alts = vec![None, Some("G".to_owned())];
+    // `ID` and `END` belonged to the erased allele.
+    let mut star = site(300, "A", &["", "*"]);
+    star.alts = vec![None, Some("*".to_owned())];
+    (star.record_id, star.end) = (None, None);
     assert_eq!(
         decode(&after),
+        [
+            None,
+            Some(second.clone()),
+            Some(star.clone()),
+            Some(site(400, "A", &["T"]))
+        ]
+    );
+    // Nobody calls the `*` at 300 any more either.
+    let stars = BTreeSet::from([(ContigId(0), 300)]);
+    let without_star = list.without_alleles(&erase, &stars).unwrap().unwrap();
+    assert_eq!(
+        decode(&without_star),
         [None, Some(second), None, Some(site(400, "A", &["T"]))]
     );
     let list = SiteList::open(&after).unwrap();
     assert_eq!(list.callsets().len(), 2);
-    assert!(list.without_alleles(&erase).unwrap().is_none());
+    assert!(
+        list.without_alleles(&erase, &BTreeSet::new())
+            .unwrap()
+            .is_none()
+    );
 }

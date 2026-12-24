@@ -5,8 +5,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use warptile_capsule::WarpCapsuleReader;
 use warptile_catalog::{CallsetStatus, WarptileEngine};
-use warptile_core::{CallsetId, CoreError};
+use warptile_core::{CallsetId, ContigId, CoreError, EnvelopeCryptor};
 use warptile_io::{CohortVariantSite, SiteList};
 
 use crate::store_lock::{atomic_write_bytes, sync_dir};
@@ -82,17 +83,64 @@ impl SiteLists {
         fs::read(&path).map_err(|e| io_error("read site list", &path, &e))
     }
 
+    /// Sites at which the callsets call `*`, which may have no other carrier. All sites with `*` if
+    /// a capsule cannot be read, for example because its subject was shredded before.
+    ///
+    /// # Errors
+    /// Returns read or decoding errors of the lists.
+    pub async fn star_sites(
+        &self,
+        engine: &WarptileEngine,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+        callsets: &[CallsetId],
+    ) -> Result<BTreeSet<(ContigId, u32)>, CoreError> {
+        let mut sites = BTreeSet::new();
+        for id in self.ids()? {
+            let bytes = self.read(id)?;
+            let list = SiteList::open(&bytes)?;
+            for callset in callsets.iter().filter(|c| list.callsets().contains(c)) {
+                let capsule = engine.read_callset_capsule(*callset).await;
+                let data = capsule.and_then(|c| WarpCapsuleReader::open(&c, cryptor)?.read_all());
+                sites.extend(list.star_sites(data.ok().as_ref())?);
+            }
+        }
+        Ok(sites)
+    }
+
+    /// Erases `*` at those of the `sites` where no live callset calls it any more.
+    ///
+    /// # Errors
+    /// Returns query, read, decoding, or write errors.
+    pub fn erase_stars(
+        &self,
+        engine: &WarptileEngine,
+        mut sites: BTreeSet<(ContigId, u32)>,
+    ) -> Result<(), CoreError> {
+        for live in engine.sites_with_live_star_calls(&sites)? {
+            sites.remove(&live);
+        }
+        self.erase(&[], &sites)
+    }
+
     /// Erases alleles that no remaining subject carries.
     ///
     /// # Errors
     /// Returns read, decoding, or write errors.
     pub fn erase_alleles(&self, gone: &[CohortVariantSite]) -> Result<(), CoreError> {
-        if gone.is_empty() {
+        self.erase(gone, &BTreeSet::new())
+    }
+
+    fn erase(
+        &self,
+        gone: &[CohortVariantSite],
+        stars: &BTreeSet<(ContigId, u32)>,
+    ) -> Result<(), CoreError> {
+        if gone.is_empty() && stars.is_empty() {
             return Ok(());
         }
         for id in self.ids()? {
             let bytes = self.read(id)?;
-            if let Some(kept) = SiteList::open(&bytes)?.without_alleles(gone)? {
+            if let Some(kept) = SiteList::open(&bytes)?.without_alleles(gone, stars)? {
                 self.save(Some(&kept))?;
             }
         }

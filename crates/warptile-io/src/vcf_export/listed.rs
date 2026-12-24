@@ -149,6 +149,7 @@ pub(super) fn for_each_listed_record(
                 None => Vec::new(),
             };
             let recs: Vec<&CapsuleVariantRecord> = recs.iter().collect();
+            let site = site.map(|site| with_own_star(site, call.as_ref(), &recs));
             if let Some(site) = &site {
                 for block in pending.blocks_before(site.contig, site.pos_0based) {
                     out.push(writer.block(&block)?);
@@ -177,6 +178,23 @@ pub(super) fn for_each_listed_record(
         ));
     }
     sink(&out)
+}
+
+/// Restores an erased `*` that the sample calls itself, which happens if a no-call at the same
+/// position overrode it in the tiles. Alleles with a record are only erased when nobody calls them.
+fn with_own_star(
+    mut site: ListedSite,
+    call: Option<&SiteCall>,
+    recs: &[&CapsuleVariantRecord],
+) -> ListedSite {
+    let called = call.iter().flat_map(|c| c.gt.alleles.iter().flatten());
+    for &n in called.filter(|&&n| recs.iter().all(|r| r.source_alt_index != n)) {
+        let slot = usize::from(n).checked_sub(1);
+        if let Some(alt @ None) = slot.and_then(|n| site.alts.get_mut(n)) {
+            *alt = Some("*".to_owned());
+        }
+    }
+    site
 }
 
 struct LineWriter<'a> {

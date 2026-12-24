@@ -262,8 +262,9 @@ The site list is `warptile_meta/site_lists/<list_id as 16 hex digits>.wslt`
 - Text of a line: `REF`, each `ALT`, `ID` (if `0x04`), `FILTER` (if `0x10`), each
   ended by a line feed.
 - An allele that no remaining subject carries is erased when subjects are shredded,
-  deleted or replaced: its `ALT` becomes empty, and a line without `ALT`s left is
-  reduced to flag `0x01`. Lines keep their numbers.
+  deleted or replaced: its `ALT` becomes empty. The same holds for `*`. A line that is
+  left with `*` only loses its `ID` and `END`, and a line without `ALT`s is reduced to
+  flag `0x01`. Lines keep their numbers.
 
 gVCF reference blocks are not listed; they stay blocks of the capsule. A list is
 removed with the last active callset that refers to it. Depth and quality of a listed

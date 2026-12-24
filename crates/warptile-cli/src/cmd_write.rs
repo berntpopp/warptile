@@ -242,10 +242,13 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     meta.register_sample(old_desc.subject.0, &ingested.sample_name, karyotype);
     meta.index_capsule(&ingested.data);
     meta.save()?;
+    let lists = meta.site_lists();
+    let star_sites = lists.star_sites(&engine, cryptor_ref, &[old_id]).await?;
     let receipt = engine.replace_callset(old_id, sub).await?;
     let _ = meta.prune_candidate_alleles(&engine, old_uids.as_ref(), None)?;
     let snapshot = engine.flush().await?;
-    meta.site_lists().remove_unused(&engine)?;
+    lists.erase_stars(&engine, star_sites)?;
+    lists.remove_unused(&engine)?;
     meta.save()?;
     let differ_events = differ_events_opt.unwrap_or_else(|| {
         receipt
@@ -309,10 +312,14 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
                 .is_ok_and(|st| engine.stripe_vector(st).is_some())
                 && engine.inspect_summary().wal_entries == 0
         });
+    let affected_cids = collect_affected_callset_ids(&engine, args);
+    let lists = meta.site_lists();
+    let star_sites = lists
+        .star_sites(&engine, cryptor_ref, &affected_cids)
+        .await?;
     let candidates = if will_inplace_scrub {
         None
     } else {
-        let affected_cids = collect_affected_callset_ids(&engine, args);
         collect_callset_allele_uids(&engine, cryptor_ref, &affected_cids).await
     };
 
@@ -359,7 +366,8 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         }
     };
     meta.retain_active_samples(&engine, &affected_subjects);
-    meta.site_lists().remove_unused(&engine)?;
+    lists.erase_stars(&engine, star_sites)?;
+    lists.remove_unused(&engine)?;
     meta.save()?;
     if newly_shredded {
         // The rewritten windows lost their summaries.
