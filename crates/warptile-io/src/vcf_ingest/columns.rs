@@ -500,8 +500,8 @@ fn add_explicit_stars(
     count
 }
 
-/// Adds the uncallable positions of no-calls inside an earlier deletion of the same sample, so that
-/// no `*` is inferred there. Returns the end of each subject's deletions from earlier windows.
+/// Adds the uncallable positions of no-calls inside a deletion of the same sample, so that no `*` is
+/// inferred there; same rule as [`CallabilityRun::no_call`]. Returns the end of each subject's deletions from earlier windows.
 fn mark_no_calls_in_deletions(
     lines: &[ParsedLine<'_>],
     no_calls: &[(u32, usize)],
@@ -551,8 +551,11 @@ fn mark_no_calls_in_deletions(
             while let Some(d) = own.next_if(|d| d.0 == sample && d.1 < idx) {
                 end = end.max(d.2);
             }
-            let positions = lines.get(idx).map_or(&[][..], |l| &l.site.call_positions);
-            for &pos in positions.iter().filter(|p| **p < end) {
+            let Some(site) = lines.get(idx).map(|l| &l.site) else {
+                continue;
+            };
+            let is_kept = |pos: u32| pos < end || pos > site.pos_0based;
+            for &pos in site.call_positions.iter().filter(|p| is_kept(**p)) {
                 builder.facts.push(Fact::Band(BandFact {
                     subject,
                     modality: slots.modality,

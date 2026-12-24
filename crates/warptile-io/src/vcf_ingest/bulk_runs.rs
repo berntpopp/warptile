@@ -151,7 +151,8 @@ impl CallabilityRun {
     }
 
     /// Records a no-call. Inside a deletion of the same sample it is stored as an uncallable block,
-    /// because no `*` may be inferred where the file says that the genotype is unknown. A phased
+    /// because no `*` may be inferred where the file says that the genotype is unknown. Right of
+    /// `POS`, that deletion may still follow on a later line. A phased
     /// no-call (`.|.`) is always stored, because nothing else tells it from `./.`.
     pub(super) fn no_call(
         &mut self,
@@ -161,11 +162,11 @@ impl CallabilityRun {
     ) {
         self.stop();
         let end = match self.deleted_until {
-            _ if phased => u32::MAX,
             Some((contig, end)) if contig == site.contig => end,
-            _ => return,
+            _ => 0,
         };
-        for &pos in site.call_positions.iter().filter(|&&p| p < end) {
+        let is_kept = |pos: u32| phased || pos < end || pos > site.pos_0based;
+        for &pos in site.call_positions.iter().filter(|p| is_kept(**p)) {
             let block = uncallable_block(site.contig, pos, pos.saturating_add(1), phased);
             capsule.ref_blocks.push(block);
         }

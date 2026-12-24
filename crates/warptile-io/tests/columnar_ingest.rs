@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::io::Cursor;
 
 use warptile_capsule::HeaderTemplateStore;
-use warptile_catalog::{EngineConfig, LocusQuery, WarptileEngine};
+use warptile_catalog::{CohortColumns, EngineConfig, LocusQuery, WarptileEngine};
 use warptile_core::{
     AlleleUid, CallsetId, ContigId, GlobalSubjectId, SexKaryotype, StorageProfile, VariantClass,
 };
@@ -63,6 +63,7 @@ struct Mix {
     half: usize,
     haploid: usize,
     extra_format: usize,
+    phased: usize,
 }
 
 /// `(REF, ALT, INFO)` of a random record.
@@ -101,7 +102,7 @@ fn alleles(rng: &mut Rng) -> (String, String, String) {
 
 fn cell(rng: &mut Rng, mix: &Mix, alts: usize) -> String {
     let any = |rng: &mut Rng| rng.below(alts + 1);
-    let sep = if rng.chance(70) { '|' } else { '/' };
+    let sep = if rng.chance(mix.phased) { '|' } else { '/' };
     if rng.chance(mix.missing) {
         return rng.pick(&["./.", ".|.", "."]).to_owned();
     }
@@ -130,6 +131,7 @@ fn random_vcf(rng: &mut Rng, samples: usize, contigs: &[&str]) -> String {
         half: small(rng),
         haploid: small(rng),
         extra_format: [0, 0, 5][rng.below(3)],
+        phased: [0, 50, 95, 100][rng.below(4)],
     };
     let mut out = String::from(
         "##fileformat=VCFv4.2\n\
@@ -190,6 +192,7 @@ struct Loader {
     columnar: bool,
     sites: BTreeSet<(ContigId, u32, AlleleUid)>,
     column_calls: usize,
+    subjects: Vec<GlobalSubjectId>,
 }
 
 impl Loader {
@@ -212,6 +215,7 @@ impl Loader {
             columnar,
             sites: BTreeSet::new(),
             column_calls: 0,
+            subjects: Vec::new(),
         }
     }
 
@@ -242,6 +246,8 @@ impl Loader {
             },
         )
         .unwrap();
+        self.subjects
+            .extend((first..).take(out.callsets_meta.len()).map(GlobalSubjectId));
         let meta = out.callsets_meta.iter();
         let mut session = self
             .engine
@@ -271,6 +277,19 @@ impl Loader {
 /// Compares both stores at every allele and at positions around the records.
 fn assert_same(columnar: &Loader, general: &Loader, seed: u64) {
     assert_eq!(columnar.sites, general.sites, "seed {seed}");
+    // Genotypes with separator and allele order.
+    let loci = general
+        .sites
+        .iter()
+        .map(|&(contig, pos, uid)| LocusQuery::at(contig, pos, VariantClass::Snv).with_allele(uid));
+    let loci: Vec<LocusQuery> = loci.collect();
+    let cells = |loader: &Loader| {
+        let columns = CohortColumns::new(&loader.subjects).unwrap();
+        loader.engine.scan_genotypes(&loci, &columns).unwrap()
+    };
+    for ((got, want), locus) in cells(columnar).iter().zip(cells(general)).zip(&loci) {
+        assert_eq!(*got, want, "seed {seed}, {locus:?}");
+    }
     let mut positions = BTreeSet::new();
     for &(contig, pos, uid) in &general.sites {
         let query = LocusQuery::at(contig, pos, VariantClass::Snv).with_allele(uid);

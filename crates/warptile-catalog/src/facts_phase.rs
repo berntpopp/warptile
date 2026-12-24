@@ -106,15 +106,24 @@ fn join_runs(group: &[PhaseFact], first: u32, last: u32, out: &mut Vec<PhaseFact
     // End of the unphased calls and of the finished runs so far, and the run that still grows.
     let (mut unphased_until, mut finished_until) = (first, first);
     let mut open: Option<PhaseFact> = None;
+    // A run that would lie within the one before it is empty.
+    let mut finish = |run: PhaseFact, end: u32| {
+        if run.start_0based < end {
+            out.push(PhaseFact {
+                end_0based_excl: end,
+                ..run
+            });
+        }
+        end
+    };
     for &p in group {
         match p.kind {
             // Inside a phased block.
             PhaseKind::Unphased if open.is_some_and(|r| p.end_0based_excl < r.end_0based_excl) => {}
             PhaseKind::Unphased => {
-                if let Some(mut run) = open.take() {
-                    run.end_0based_excl = run.end_0based_excl.max(p.start_0based);
-                    finished_until = run.end_0based_excl;
-                    out.push(run);
+                if let Some(run) = open.take() {
+                    let end = finish(run, run.end_0based_excl.max(p.start_0based));
+                    finished_until = finished_until.max(end);
                 }
                 unphased_until = unphased_until.max(p.end_0based_excl);
             }
@@ -126,19 +135,17 @@ fn join_runs(group: &[PhaseFact], first: u32, last: u32, out: &mut Vec<PhaseFact
                 run.end_0based_excl = run.end_0based_excl.max(p.end_0based_excl);
                 if unphased_until <= run.end_0based_excl {
                     open = Some(run);
-                } else if run.start_0based < run.end_0based_excl {
+                } else {
                     // An unphased block goes on behind this call.
-                    finished_until = run.end_0based_excl;
-                    out.push(run);
+                    finished_until = finished_until.max(finish(run, run.end_0based_excl));
                 }
             }
             PhaseKind::PhasedNoCall | PhaseKind::CalledFirst => {}
         }
     }
-    out.extend(open.map(|run| PhaseFact {
-        end_0based_excl: run.end_0based_excl.max(last),
-        ..run
-    }));
+    if let Some(run) = open {
+        finish(run, run.end_0based_excl.max(last));
+    }
 }
 
 fn join_touching<'a>(group: impl Iterator<Item = &'a PhaseFact>, out: &mut Vec<PhaseFact>) {
@@ -251,6 +258,7 @@ mod tests {
                 })
                 .collect();
             let runs = settle(&seen);
+            assert!(runs.iter().all(|&(s, e, _)| s < e), "{seen:?} -> {runs:?}");
             for pair in runs.windows(2) {
                 assert!(pair[0].1 <= pair[1].0, "{seen:?} -> {runs:?}");
             }
