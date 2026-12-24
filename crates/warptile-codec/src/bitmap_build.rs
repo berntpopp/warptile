@@ -48,7 +48,9 @@ fn array_bitmap(values: &[u16]) -> Option<Bitmap> {
 /// every carrier) without intersecting the bitmaps.
 #[must_use]
 pub fn is_subset_plane(plane: &Bitmap, carriers: &Bitmap) -> bool {
-    plane.is_empty() || plane == carriers || plane.is_subset(carriers)
+    // Roaring counts an intersection several times faster than it tests a subset.
+    let count = plane.cardinality();
+    count == 0 || (count <= carriers.cardinality() && plane.and_cardinality(carriers) == count)
 }
 
 #[cfg(test)]

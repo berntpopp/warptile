@@ -25,6 +25,7 @@ use warptile_core::{CoreError, STRIPE_WIDTH};
 use self::order::{Coder, HaplotypeOrder, SiteCalls};
 use self::range_coder::{Decoder, Encoder};
 pub use self::scrub::StoredPhase;
+use crate::is_subset_plane;
 use crate::wire_ext::{
     bitmap_to_u16s, codec_err, ensure_subject_bound, expect_tag, read_count, read_subject_bitmap,
     read_u16_gaps, read_varint_u32, read_varint_usize, u16s_to_bitmap, write_bitmap, write_len,
@@ -144,7 +145,7 @@ impl PhasePlane {
             let mut first = Vec::new();
             if let Some(set) = self.first.get(&site.site_key) {
                 known += 1;
-                if !set.is_subset(&site.carriers.andnot(site.hom_alt)) {
+                if !is_subset_plane(set, &site.carriers.andnot(site.hom_alt)) {
                     return Err(codec_err(format!(
                         "haplotype order of allele {} covers other subjects than its carriers",
                         site.site_key

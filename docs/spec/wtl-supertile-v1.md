@@ -638,8 +638,8 @@ summary query returned for one compacted window:
 
 - `inputs` is a SHA-256 over every input of that query (evaluation version, query
   policy, precedence order, contig kind, `PAR`, assay scope, site QC, tile object
-  keys, active subjects, and karyotypes on sex chromosomes). A reader recomputes
-  it and evaluates the genotypes if it differs or the window has WAL entries.
+  keys, WAL records of the window, active subjects, and karyotypes on sex chromosomes).
+  A reader recomputes it and evaluates the genotypes if it differs.
 - `alleles` is the SHA-256 of the rows' `AlleleUid`s, `listed` of those that had to
   have a row without carriers.
 - Any commit that rewrites a tile of the window drops the reference; garbage
