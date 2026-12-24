@@ -13,6 +13,7 @@ mod blob_pack_manager;
 mod blob_pack_rewrite;
 mod catalog_meta;
 pub mod compactor;
+mod conditional_put;
 pub mod deletion_vectors;
 pub mod engine;
 mod engine_admin;

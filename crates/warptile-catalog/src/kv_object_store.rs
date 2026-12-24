@@ -24,10 +24,11 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    ObjectMeta, ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
+    ObjectMeta, ObjectStore, ObjectStoreExt as _, PutMode, PutPayload, UpdateVersion,
 };
 use warptile_core::CoreError;
 
+use crate::conditional_put::put_conditional;
 use crate::frame::{hex_decode, hex_encode, store_err};
 use crate::kv::{CatalogKvStore, KvValue, KvVersion, decode_kv_frame, encode_kv_frame};
 
@@ -258,8 +259,7 @@ impl ObjectStoreCatalogKv {
         expected: u64,
     ) -> Result<KvVersion, CoreError> {
         let payload = PutPayload::from(encode_kv_frame(seq, value));
-        let opts = PutOptions::from(PutMode::Create);
-        match self.store.put_opts(path, payload, opts).await {
+        match put_conditional(&self.store, path, payload, PutMode::Create).await {
             Ok(put) => Ok(KvVersion {
                 seq,
                 e_tag: put.e_tag,
@@ -385,12 +385,8 @@ impl ObjectStoreCatalogKv {
         value: &[u8],
     ) -> Result<KvVersion, CoreError> {
         let payload = PutPayload::from(encode_kv_frame(next, value));
-        let opts = PutOptions::from(PutMode::Update(guard));
-        match self
-            .store
-            .put_opts(&self.key_path(key), payload, opts)
-            .await
-        {
+        let path = self.key_path(key);
+        match put_conditional(&self.store, &path, payload, PutMode::Update(guard)).await {
             Ok(put) => Ok(KvVersion {
                 seq: next,
                 e_tag: put.e_tag,

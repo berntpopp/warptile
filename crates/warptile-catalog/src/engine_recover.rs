@@ -131,6 +131,9 @@ impl WarptileEngine {
                 Ok(state) => {
                     return Ok(Self::from_state(store, manifests, writer, config, state));
                 }
+                // An unreferenced WAL segment was listed and then deleted by the engine that had
+                // already folded it. That may leave no newer snapshot, so just look again.
+                Err(CoreError::NotFound(_)) if attempt < OPEN_ATTEMPTS => attempt += 1,
                 Err(_) if attempt < OPEN_ATTEMPTS && manifests.has_successor(seq).await? => {
                     attempt += 1;
                 }

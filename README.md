@@ -267,6 +267,14 @@ gcloud compute ssh warptile-spot-bench --zone=us-central1-a -- \
 GCP_PROJECT=<your-project> ./scripts/gcp/teardown.sh
 ```
 
+`make gcs-check` runs a store lifecycle against `scripts/gcs/fake_gcs.py`, a local stand-in for the
+Cloud Storage calls Warptile makes. It requires the same results as a local store with a clean
+network, tiny list pages, failed requests and lost replies, then checks recovery after `kill -9` and
+that a GDPR shred removes the subject's objects. The stand-in follows Google's public documentation;
+it does not test authentication, quotas, real latency, or bucket settings such as soft delete and
+object versioning. **Soft delete is on by default for new buckets and keeps deleted objects for
+7 days**, so turn it off (and leave versioning off) if a shred must take effect immediately.
+
 ## Binary Format Specifications
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)

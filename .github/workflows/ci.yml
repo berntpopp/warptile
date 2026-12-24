@@ -39,6 +39,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends bcftools
       - name: Compare allele counts on synthetic VCFs
         run: make parity
+      - name: Compare gs:// with a local store, with injected network faults
+        run: make gcs-check
 
   msrv-check:
     name: MSRV 1.95 Check

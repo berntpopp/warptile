@@ -154,6 +154,9 @@ impl ShardedMemWal {
 
     /// Like [`Self::discover_unflushed_tail`], ignoring segments of fenced-off writers
     /// (`epoch < min_epoch`) and segments staged by `flush()` that no manifest references.
+    ///
+    /// Returns [`CoreError::NotFound`] if a listed segment was deleted before it could be read; the
+    /// caller must then reload the snapshot, because a newer one may contain the segment's entries.
     pub(crate) async fn discover_tail(
         store: &Arc<dyn ObjectStore>,
         prefix: &str,
@@ -176,12 +179,18 @@ impl ShardedMemWal {
             let key = meta.location.as_ref();
             !known_keys.contains(key) && segment_epoch(key).is_some_and(|e| e >= min_epoch)
         });
+        let read_err = |e: &object_store::Error| match e {
+            object_store::Error::NotFound { path, .. } => {
+                CoreError::NotFound(format!("WAL segment {path} was deleted while opening"))
+            }
+            other => store_err(other),
+        };
         let fetched = run_bounded(candidates, MAX_CONCURRENT_IO, |meta| async move {
             if meta.size >= 32 {
                 let hdr = store
                     .get_range(&meta.location, 0..32)
                     .await
-                    .map_err(|e| store_err(&e))?;
+                    .map_err(|e| read_err(&e))?;
                 if let Ok((_, _, hdr_last_lsn)) = peek_segment_header(&hdr)
                     && hdr_last_lsn <= after_lsn
                 {
@@ -189,7 +198,9 @@ impl ShardedMemWal {
                 }
             }
             let object_key = meta.location.as_ref().to_owned();
-            let raw = crate::engine_recover::fetch(store, &object_key).await?;
+            let raw = async { store.get(&meta.location).await?.bytes().await }
+                .await
+                .map_err(|e| read_err(&e))?;
             let (segment_id, entries) = decode_segment(&raw)?;
             let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
                 return Ok(None);
