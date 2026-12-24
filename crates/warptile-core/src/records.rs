@@ -143,7 +143,7 @@ pub struct RefBlockAttrs {
     pub sites_only: bool,
     /// The block stands for calls at lines of the capsule's site list, which holds them exactly.
     /// Blocks without this mark are reference blocks of the source file.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub listed: bool,
     /// The genotypes behind the block are phased: `0|0`, or `.|.` in an uncallable block.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
