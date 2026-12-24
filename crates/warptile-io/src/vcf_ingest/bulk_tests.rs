@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use warptile_capsule::CapsuleMode;
 use warptile_core::{CallsetId, GlobalSubjectId, ModalitySlot, StorageProfile};
@@ -116,6 +116,118 @@ fn fast_paths_match_the_full_parser() {
                 assert_eq!(a.ref_blocks, b.ref_blocks, "{context}");
                 assert_eq!(a.spanning_deletions, b.spanning_deletions, "{context}");
                 assert_eq!(a.witnesses, b.witnesses, "{context}");
+            }
+        }
+    }
+}
+
+/// Pseudo-random genotype-only lines with every feature that may end or join a run.
+fn sparse_text(seed: u64) -> Vec<String> {
+    let mut state = seed;
+    let mut next = |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let mut pos = 65_000_u64;
+    let mut lines = Vec::new();
+    for contig in ["chr1", "chrX"] {
+        for _ in 0..150 {
+            pos += [0, 1, 1, 2, 30, 700][usize::try_from(next(6)).unwrap()];
+            let alleles = [
+                "A\tG",
+                "AT\tGT",
+                "CAG\tC",
+                "TA\tTG",
+                "A\tG,T",
+                "A\t.",
+                "A\t<NON_REF>",
+            ];
+            let allele = alleles[usize::try_from(next(12)).unwrap() % 7];
+            let cells = [
+                "0|0", "0|0", "0|0", "0|0", "0|0", "0/0", "0|1", "1|1", ".|.", "0|.",
+            ];
+            let mut line = format!("{contig}\t{pos}\t.\t{allele}\t.\t.\t.\tGT");
+            let real = !allele.ends_with(['.', '>']);
+            let haploid = next(9) == 0;
+            for sample in 0..8 {
+                let cell = cells[usize::try_from(next(10)).unwrap()];
+                let cell = if real || !cell.contains('1') {
+                    cell
+                } else {
+                    "0/0"
+                };
+                let cell = if haploid && sample == 3 { "0" } else { cell };
+                line.push('\t');
+                line.push_str(cell);
+            }
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Hom-ref stretches applied as runs give the same capsules as one call per cell.
+#[test]
+fn sparse_lines_match_cell_by_cell_conversion() {
+    let header = HeaderInfo::new(&HEADER.parse().unwrap());
+    for seed in 0..60 {
+        let lines: Vec<NumberedLine> = sparse_text(seed)
+            .into_iter()
+            .zip(3..)
+            .map(|(text, number)| NumberedLine { number, text })
+            .collect();
+        for bridge in [false, true] {
+            let options = VcfIngestOptions::default();
+            let ctx = LineContext {
+                options: &options,
+                header: &header,
+                unit: "VCF line",
+            };
+            let convert = |sparse: bool, batch: usize| {
+                let mut state = IngestStreamState::default();
+                let mut contigs = ContigRegistry::new();
+                let mut capsules: Vec<(String, WarpCapsuleData)> = (0..8)
+                    .map(|n| {
+                        let data = WarpCapsuleData::new(
+                            CallsetId(n),
+                            GlobalSubjectId(n),
+                            ModalitySlot::HiFiWgs,
+                            CapsuleMode::LosslessClinical,
+                        );
+                        (n.to_string(), data)
+                    })
+                    .collect();
+                let run = if bridge {
+                    CallabilityRun::bridging()
+                } else {
+                    CallabilityRun::default()
+                };
+                let mut runs = vec![run; 8];
+                let mut sparse_lines = 0;
+                for part in lines.chunks(batch) {
+                    let mut parsed = parse_batch(part, ctx, &mut state, &mut contigs).unwrap();
+                    sparse_lines += parsed.iter().filter(|l| l.sparse.is_some()).count();
+                    if !sparse {
+                        for line in &mut parsed {
+                            line.sparse = None;
+                        }
+                    }
+                    process_batch(&parsed, ctx, true, &mut capsules, &mut runs).unwrap();
+                }
+                assert!(sparse_lines > 100, "{sparse_lines}");
+                capsules
+            };
+            let cells = convert(false, 1000);
+            for batch in [1000, 7] {
+                for (a, b) in convert(true, batch).iter().zip(&cells) {
+                    assert_eq!(
+                        a.1.ref_blocks, b.1.ref_blocks,
+                        "seed={seed} bridge={bridge}"
+                    );
+                    assert_eq!(a.1.records, b.1.records, "seed={seed} bridge={bridge}");
+                }
             }
         }
     }

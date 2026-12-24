@@ -227,6 +227,18 @@ Each `BsiSubBlock` payload contains:
    where offsets accumulate from `subblock_idx * 4096` and lie strictly inside
    `(subblock_start, subblock_start + 4096)`.
 
+#### Covered positions (`WBS4`)
+
+A cohort `VCF` says nothing about the bases between its records, yet storing one callable interval
+per record and subject is very large. Bulk ingest therefore stores bridged runs plus the positions
+that carry a record. `WBS4` is `WBS3` in which every sub-block body starts with one byte:
+
+- `0`: the timeline applies to every position of the sub-block;
+- `1`: a compact set of ascending in-block offsets follows. At any other offset every subject is
+  uncallable (`Band0`), whatever the timeline says.
+
+Writers use `WBS4` only when at least one sub-block is partly covered. Older readers reject the tag.
+
 ### 6.2 `SpanningDeletionPlane` (`WSDP`, `callability_bsi/spanning.rs`)
 
 Empty planes encode to **`0` bytes**. Non-empty planes encode:

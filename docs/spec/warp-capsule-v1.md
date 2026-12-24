@@ -202,6 +202,12 @@ Groups are stored in strictly ascending `ContigId` order (`GRAPH_CONTIG = 0xFFFF
 groups `LocusAnchor::GraphSnarl` records). Single-chromosome reads decrypt and
 decompress only the target contig (`WarpCapsuleReader::read_contig`).
 
+Missing `GQ`/`DP`/`AD` values are recorded in bits that older files leave zero ("reported"), so a
+missing value never reads back as `0`. Groups whose reference blocks carry attributes set group flag
+`0x20` and append one byte per block after the block lanes: bits `0..=2` missing `GQ`/`DP`/`AD`,
+bits `3..=4` called ploidy, bit `5` `sites_only`. A `sites_only` block bridges consecutive called
+records of a cohort file; only its first and last positions are known to be called.
+
 Plaintext layout inside each contig group (`group.rs`, `record_codec.rs`,
 `quantize.rs`):
 

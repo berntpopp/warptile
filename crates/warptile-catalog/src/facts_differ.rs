@@ -2,11 +2,11 @@
 //! algebra identically while avoiding intermediate `CapsuleVariantRecord` clones and canonical
 //! byte-key heap allocations.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_capsule::{GRAPH_CONTIG, linear_spanning_deletion};
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CapsuleVariantRecord, ContigId,
+    AlleleFlags, AllelePayload, AlleleUidHashMap, CallabilityBand, CapsuleVariantRecord, ContigId,
     CoreError, LocusAnchor, PartitionKind, PloidyException, SpanningDeletionInterval,
     SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
 };
@@ -39,19 +39,15 @@ pub fn derive_callset_facts(
     let slot = SlotKind::of(sub.partition);
     let germline = slot == SlotKind::Germline;
     let mut facts: BTreeSet<WindowFact> = BTreeSet::new();
-    let mut records_by_uid: HashMap<AlleleUid, &CapsuleVariantRecord> =
-        if germline && !sub.spanning_deletions.is_empty() {
-            HashMap::with_capacity(sub.records.len())
-        } else {
-            HashMap::new()
-        };
+    let mut records_by_uid: AlleleUidHashMap<&CapsuleVariantRecord> = AlleleUidHashMap::default();
     let mut ploidy_intervals: Vec<PloidyInterval> = if germline {
         sub.ploidy_exceptions.clone()
     } else {
         Vec::new()
     };
 
-    let mut calls: HashMap<(AlleleUid, bool), MergedCall<'_>> = HashMap::new();
+    // Germline and somatic calls per allele.
+    let mut calls: [AlleleUidHashMap<MergedCall<'_>>; 2] = Default::default();
     let mut called_copies: BTreeMap<(ContigId, u32), Option<PloidyException>> = BTreeMap::new();
 
     for rec in &sub.records {
@@ -125,8 +121,14 @@ pub fn derive_callset_facts(
                 somatic_vaf: rec.somatic_vaf,
                 heteroplasmy: rec.heteroplasmy,
             };
-            calls
-                .entry((rec.allele_uid, call.somatic))
+            let [germline_calls, somatic_calls] = &mut calls;
+            let same_kind = if call.somatic {
+                somatic_calls
+            } else {
+                germline_calls
+            };
+            same_kind
+                .entry(rec.allele_uid)
                 .and_modify(|merged| merged.add(call, rec))
                 .or_insert(MergedCall {
                     call,
@@ -137,7 +139,8 @@ pub fn derive_callset_facts(
     }
     facts.extend(
         calls
-            .into_values()
+            .into_iter()
+            .flat_map(AlleleUidHashMap::into_values)
             .map(|m| (anchor_window(&m.rec.anchor), Fact::Call(m.call))),
     );
     for ((contig, pos), copies) in called_copies {
@@ -342,7 +345,7 @@ fn anchor_window(anchor: &LocusAnchor) -> WindowId {
 
 fn normalize_stored_span(
     span: SpanningDeletionInterval,
-    records_by_uid: &HashMap<AlleleUid, &CapsuleVariantRecord>,
+    records_by_uid: &AlleleUidHashMap<&CapsuleVariantRecord>,
 ) -> SpanningDeletionInterval {
     let Some(rec) = records_by_uid.get(&span.origin_allele).copied() else {
         return span;

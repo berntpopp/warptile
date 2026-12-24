@@ -6,6 +6,7 @@ mod bulk_chunks;
 mod bulk_fast_alt;
 mod bulk_parse;
 mod bulk_runs;
+mod bulk_sparse;
 mod bulk_stream;
 mod bulk_stream_types;
 mod collapse;
