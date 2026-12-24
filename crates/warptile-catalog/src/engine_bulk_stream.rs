@@ -31,7 +31,7 @@ use crate::engine::WarptileEngine;
 use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
 use crate::facts::{Fact, apply_wal};
 use crate::frame::{len_u64, put_create_bytes};
-use crate::manifest::{CallsetDescriptor, StripeStateRef};
+use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::CallsetStatus;
 use crate::tile_codec::{EncodedStripeTile, TileBuildOptions, extract_facts_from_tile_view};
@@ -340,6 +340,7 @@ impl BulkWindowIngestSession {
                 location: Some(location),
                 status: CallsetStatus::Active,
                 header_template_sha256: meta.header_template_sha256,
+                ingest_rules: INGEST_RULES_VERSION,
             });
         }
         self.report.seal_and_pack_ms += t_pack.elapsed().as_secs_f64() * 1000.0;
@@ -371,6 +372,7 @@ impl BulkWindowIngestSession {
                 location: None,
                 status: CallsetStatus::Active,
                 header_template_sha256: meta.header_template_sha256,
+                ingest_rules: INGEST_RULES_VERSION,
             })
             .collect();
         self.finalize_and_commit(engine, descs).await

@@ -198,13 +198,16 @@ pub fn check_new_callsets(
 
 /// Registers the planned samples in `meta` and their karyotypes in `engine`. An unknown karyotype
 /// never overwrites one registered by an earlier ingest.
+///
+/// # Errors
+/// Returns the errors of [`WarptileEngine::register_subject_karyotype`].
 pub fn register_samples(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
     map: Option<&SampleMap>,
     default_karyotype: SexKaryotype,
     planned: &[PlannedCallset],
-) {
+) -> Result<(), CoreError> {
     for p in planned {
         let given = map
             .and_then(|m| m.rows.get(&p.sample))
@@ -216,10 +219,11 @@ pub fn register_samples(
             given
         };
         if karyotype != known {
-            engine.register_subject_karyotype(p.subject, karyotype);
+            engine.register_subject_karyotype(p.subject, karyotype)?;
         }
         meta.register_sample(p.subject.0, &p.sample, karyotype);
     }
+    Ok(())
 }
 
 #[cfg(test)]

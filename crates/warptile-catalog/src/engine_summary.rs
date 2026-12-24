@@ -80,7 +80,8 @@ impl WarptileEngine {
         window: WindowId,
         listed: &[AlleleUid],
     ) -> Result<Option<Vec<u8>>, CoreError> {
-        if let Some(current) = self.window_summary(window, VariantClass::Snv)?
+        // A missing or damaged summary is written again.
+        if let Ok(Some(current)) = self.window_summary(window, VariantClass::Snv)
             && current.lists(&allele_list_digest(listed))
         {
             return Ok(None);

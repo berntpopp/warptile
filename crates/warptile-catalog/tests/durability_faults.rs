@@ -211,7 +211,8 @@ const PRELOADED: u64 = 62;
 async fn preloaded(strategy: CasStrategy) -> InMemory {
     let inner = Arc::new(InMemory::new());
     let mut e = open(inner.clone(), strategy).await.unwrap();
-    e.register_subject_karyotype(victim(), SexKaryotype::XXY);
+    e.register_subject_karyotype(victim(), SexKaryotype::XXY)
+        .unwrap();
     for id in 0..PRELOADED {
         e.ingest_callset(sub(id, subject_of(id))).await.unwrap();
         if id == 40 {

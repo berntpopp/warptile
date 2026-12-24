@@ -13,7 +13,7 @@ use warptile_catalog::{
 };
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, ContigId, ContigPloidyKind, CoreError, LocusAnSummary,
-    ModalitySlot, WindowId, expected_ploidy,
+    ModalitySlot, PloidyException, WindowId, expected_ploidy,
 };
 
 use super::oracle::{RawCall, ReferenceOracle, SubjectState, decode_linear_locus};
@@ -202,11 +202,22 @@ impl ReferenceOracle {
         evidence: Evidence,
     ) -> Option<ModalityEval> {
         let cs = subj.germline.get(&modality)?;
+        // Of several genotypes at the position the most complete one counts: a recorded single copy
+        // is below the usual number, two recorded copies are not.
+        let called = cs
+            .called_copies
+            .iter()
+            .filter(|c| c.0 == contig && c.1 <= pos && pos < c.2)
+            .map(|c| c.3)
+            .max_by_key(|e| e.map_or(2, |e| [0, 1, 3][usize::from(e.copy_count())]))
+            .flatten();
         let exception = cs
             .ploidy_exceptions
             .iter()
             .filter(|p| p.contig == contig && p.start_0based <= pos && pos < p.end_0based_excl)
-            .map(|p| p.exception.copy_count())
+            .map(|p| p.exception)
+            .chain(called)
+            .map(PloidyException::copy_count)
             .min();
         let ploidy = exception.unwrap_or_else(|| {
             expected_ploidy(subj.karyotype, self.contig_kind(contig), pos, &self.par)

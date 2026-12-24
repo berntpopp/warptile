@@ -376,6 +376,44 @@ fn scrub_drops_boundary_surrogates_without_a_remaining_carrier() -> TestResult {
     Ok(())
 }
 
+/// A mitochondrial fraction called with `GT=0/0` has no site plane, only a heteroplasmy entry.
+#[test]
+fn scrub_keeps_heteroplasmy_of_other_subjects_without_a_site_plane() -> TestResult {
+    let mut builder =
+        SuperTileBuilder::new(SuperTileId::from_window_and_stripe(WIN, SubjectStripeId(0)));
+    let mut section = ModalitySection::new(
+        SubjectStripeId(0),
+        ModalitySlot::HiFiWgs,
+        build_rich_callability(&Bitmap::new())?,
+    );
+    let mut entries = Vec::new();
+    for (salt, local) in [(1_u8, 7_u16), (2, 20)] {
+        let pos = WS + u32::from(salt);
+        entries.push(HeteroplasmyEntry {
+            allele_idx: builder.add_allele(uid(pos, salt), pos)?,
+            local: LocalSubjectId(local),
+            level: LogHeteroplasmy::from_fraction(0.25),
+        });
+    }
+    section.heteroplasmy = entries;
+    builder.add_section(section, &AssayScope::FullGenome)?;
+    let mut tile = builder.build()?;
+
+    let report = tile.scrub_subjects(&Bitmap::of(&[7]))?;
+    assert_eq!(report.pruned_alleles, vec![uid(WS + 1, 1)]);
+    let kept = tile.allele_index(&uid(WS + 2, 2)).ok_or("allele lost")?;
+    let section = tile
+        .section(SubjectStripeId(0), ModalitySlot::HiFiWgs)
+        .ok_or("section lost")?;
+    let left: Vec<_> = section
+        .heteroplasmy
+        .iter()
+        .map(|h| (h.local.0, h.allele_idx))
+        .collect();
+    assert_eq!(left, [(20, kept)]);
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn prop_scrub_matches_rebuild_on_bsi_and_sites(

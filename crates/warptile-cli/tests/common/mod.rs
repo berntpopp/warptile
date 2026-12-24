@@ -1,7 +1,9 @@
 //! Runs the `warptile` binary against a temporary store.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -32,6 +34,37 @@ pub fn warptile(args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Every file below `dir` with its content, by relative path.
+pub fn files_below(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(next) = dirs.pop() {
+        for entry in fs::read_dir(next).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let name = path.strip_prefix(dir).unwrap().to_str().unwrap();
+                out.insert(name.to_owned(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
 pub struct Store {
     dir: TempDir,
     flags: Vec<String>,
@@ -58,12 +91,41 @@ impl Store {
         path
     }
 
+    fn command(&self, command: &str, args: &[&str]) -> Command {
+        let mut out = Command::new(env!("CARGO_BIN_EXE_warptile"));
+        out.args([command, "--store", &self.path("store")]);
+        out.args(&self.flags).args(args);
+        out
+    }
+
     pub fn output(&self, command: &str, args: &[&str]) -> Output {
-        let store = self.path("store");
-        let mut all = vec![command, "--store", &store];
-        all.extend(self.flags.iter().map(String::as_str));
-        all.extend_from_slice(args);
-        warptile(&all)
+        self.command(command, args).output().unwrap()
+    }
+
+    /// Runs a command that aborts at the `point`-th crash point. Returns `false` if it finished
+    /// before.
+    pub fn crash(&self, command: &str, args: &[&str], point: u64) -> bool {
+        let out = self
+            .command(command, args)
+            .env("WARPTILE_TEST_CRASH_AT", point.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() || out.status.code().is_none(),
+            "{command} at point {point}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        !out.status.success()
+    }
+
+    /// A copy of the store in a directory of its own.
+    pub fn duplicate(&self) -> Self {
+        let copy = Self {
+            dir: tempfile::tempdir().unwrap(),
+            flags: self.flags.clone(),
+        };
+        copy_dir(self.dir.path(), copy.dir.path());
+        copy
     }
 
     pub fn run(&self, command: &str, args: &[&str]) -> Value {

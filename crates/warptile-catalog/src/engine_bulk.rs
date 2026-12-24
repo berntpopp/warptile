@@ -40,7 +40,7 @@ use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
 use crate::facts::{Fact, apply_wal, derive_callset_facts};
 use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
-use crate::manifest::{CallsetDescriptor, StripeStateRef};
+use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::{CallsetStatus, CallsetSubmission, PlaneEntry};
 use crate::tile_codec::{
@@ -388,6 +388,7 @@ fn build_locus_only_descriptors(submissions: &[CallsetSubmission]) -> Vec<Callse
             location: None,
             status: CallsetStatus::Active,
             header_template_sha256: sub.header_template_sha256,
+            ingest_rules: INGEST_RULES_VERSION,
         })
         .collect()
 }
@@ -414,6 +415,7 @@ fn build_callset_descriptors(
             location: Some(location),
             status: CallsetStatus::Active,
             header_template_sha256: sub.header_template_sha256,
+            ingest_rules: INGEST_RULES_VERSION,
         })
         .collect())
 }

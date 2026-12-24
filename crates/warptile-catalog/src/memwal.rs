@@ -63,6 +63,9 @@ pub struct CallsetRegistration {
     /// Inline durability journal of capsule bytes when the `.blob` pack was not yet sealed.
     #[serde(default)]
     pub unsealed_capsule: Option<Vec<u8>>,
+    /// See [`crate::manifest::CallsetDescriptor::ingest_rules`].
+    #[serde(default)]
+    pub ingest_rules: u16,
 }
 
 /// Reason a callset stopped contributing.

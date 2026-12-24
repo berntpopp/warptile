@@ -15,8 +15,8 @@ use warptile_core::{
 
 use crate::blob_pack::BlobPackDescriptor;
 use crate::manifest::{
-    AnnotationTableRef, CallsetDescriptor, ManifestCounts, StripeStateRef, StripeVectorRecord,
-    SuperTileDescriptor, WindowSummaryRef,
+    AnnotationTableRef, CallsetDescriptor, INGEST_RULES_VERSION, ManifestCounts, StripeStateRef,
+    StripeVectorRecord, SuperTileDescriptor, WindowSummaryRef,
 };
 use crate::model::CallsetStatus;
 
@@ -95,6 +95,13 @@ impl CatalogPartitions {
             stripes: count(self.stripe_vectors.len()),
             super_tiles: count(self.super_tiles.len()),
             annotated_windows: count(self.annotations.len()),
+            oldest_ingest_rules: self
+                .callsets
+                .values()
+                .filter(|c| c.status == CallsetStatus::Active)
+                .map(|c| c.ingest_rules)
+                .min()
+                .unwrap_or(INGEST_RULES_VERSION),
         }
     }
 

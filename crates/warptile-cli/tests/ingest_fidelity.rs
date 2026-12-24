@@ -272,9 +272,14 @@ fn shredding_needs_a_known_subject() {
     for flags in [&["--plaintext"][..], &[]] {
         let store = Store::init(flags);
         let row = "chr1 100 . A C . PASS . GT 0/1".to_owned();
-        load(&store, &vcf(1, &[row]), &[]);
+        load(&store, &vcf(2, &[row + " 0/1"]), &[]);
         let error = store.fail("delete", &["--shred-subject", "77"]);
         assert!(error.contains("not found"), "{error}");
+        // A subject without active callsets still has data to erase.
+        store.run("delete", &["--callset-id", "2"]);
+        store.run("compact", &["--force"]);
+        let report = store.run("delete", &["--shred-subject", "2"]);
+        assert_eq!(report["newly_shredded"], true);
         for new in [true, false] {
             let report = store.run("delete", &["--shred-subject", "1"]);
             assert_eq!(report["newly_shredded"], new);

@@ -14,6 +14,7 @@ use warptile_stripe::StripeCascadeBenchUnit;
 use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
+use crate::count_basis::{state_basis, warn_about_basis};
 use crate::store_meta::StoreMeta;
 use crate::summary_tsv::{SummaryRegion, summarize_region};
 
@@ -24,6 +25,10 @@ use crate::summary_tsv::{SummaryRegion, summarize_region};
 pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError> {
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
+    let summary = args.mode == QueryModeArg::Summary;
+    if summary {
+        warn_about_basis(&engine, args.min_gq.is_some());
+    }
     let contig = resolve_query_contig(&args.contig, &meta.contigs)?;
     let class = VariantClass::from(args.class);
 
@@ -93,6 +98,9 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
         }
         QueryModeArg::Summary => run_region_summary(&engine, &mut meta, contig, class, args)?,
     };
+    if summary {
+        state_basis(&engine, &mut out);
+    }
     attach_range_fetch_stats(&mut out, &engine);
     Ok(out)
 }
@@ -104,6 +112,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
 pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
+    warn_about_basis(&engine, args.min_gq.is_some());
     apply_ad_hoc_an_qc(&mut engine, &mut meta.contigs, args)?;
     let contig = meta
         .contigs
@@ -147,6 +156,7 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
         map.insert("allele_count".to_owned(), json!(rows.len()));
         map.insert("alleles".to_owned(), json!(rows));
     }
+    state_basis(&engine, &mut out);
     attach_range_fetch_stats(&mut out, &engine);
     Ok(out)
 }

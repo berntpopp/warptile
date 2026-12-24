@@ -16,7 +16,7 @@ use crate::engine::WarptileEngine;
 use crate::facts::{SlotKind, WindowFact, derive_callset_facts, fold_counts};
 use crate::facts_runs::exact_slot_facts;
 use crate::frame::len_u64;
-use crate::manifest::{CallsetDescriptor, HeaderTemplateEntry};
+use crate::manifest::{CallsetDescriptor, HeaderTemplateEntry, INGEST_RULES_VERSION};
 use crate::memwal::{CATALOG_WINDOW, CallsetRegistration, RetireReason, WalRecord, WalShardKey};
 use crate::model::{CallsetStatus, CallsetSubmission, IngestReceipt};
 use crate::tile_codec::extract_facts_from_tile_view;
@@ -34,22 +34,27 @@ struct IngestUndo {
 
 impl WarptileEngine {
     /// Registers or updates the sex karyotype of `subject` for `PAR`/`non-PAR` ploidy calculation.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::CryptoShredded`] if the subject was shredded, and
+    /// [`CoreError::IntegerOverflow`] for a subject without a valid stripe.
     pub fn register_subject_karyotype(
         &mut self,
         subject: GlobalSubjectId,
         karyotype: SexKaryotype,
-    ) {
+    ) -> Result<(), CoreError> {
+        self.ensure_not_shredded(subject)?;
+        let stripe = subject.stripe_id()?;
         self.partitions
             .set_karyotype(subject, karyotype, &mut self.dirty_partitions);
-        if let Ok(stripe) = subject.stripe_id() {
-            self.wal.append(
-                WalShardKey {
-                    window: CATALOG_WINDOW,
-                    stripe,
-                },
-                WalRecord::SetKaryotype { subject, karyotype },
-            );
-        }
+        self.wal.append(
+            WalShardKey {
+                window: CATALOG_WINDOW,
+                stripe,
+            },
+            WalRecord::SetKaryotype { subject, karyotype },
+        );
+        Ok(())
     }
 
     /// Ingests an immutable callset: optionally seals capsule bytes under [`WarptileEngine::cryptor`],
@@ -208,6 +213,7 @@ impl WarptileEngine {
                 location,
                 status: CallsetStatus::Active,
                 header_template_sha256: submission.header_template_sha256,
+                ingest_rules: INGEST_RULES_VERSION,
             },
             &mut self.dirty_partitions,
         );
@@ -221,6 +227,7 @@ impl WarptileEngine {
                 location,
                 replaces: retired_id,
                 header_template_sha256: submission.header_template_sha256,
+                ingest_rules: INGEST_RULES_VERSION,
                 unsealed_capsule,
             }),
         );
