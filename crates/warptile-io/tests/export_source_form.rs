@@ -1,6 +1,7 @@
 //! Exports keep the source spelling of trimmed alleles and claim nothing between bridged calls.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use std::fmt::Write as _;
 use std::io::Cursor;
 
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleReader};
@@ -108,9 +109,11 @@ fn reference_blocks_export_their_genotype() {
     let mut expected = Vec::new();
     for ((contig, gt), start) in blocks.iter().zip((100_u32..).step_by(100)) {
         let end = start + 49;
-        text.push_str(&format!(
-            "{contig}\t{start}\t.\tN\t<NON_REF>\t.\t.\tEND={end}\tGT\t{gt}\n"
-        ));
+        writeln!(
+            text,
+            "{contig}\t{start}\t.\tN\t<NON_REF>\t.\t.\tEND={end}\tGT\t{gt}"
+        )
+        .unwrap();
         expected.push(format!("{start} N <NON_REF> {gt} END={end}"));
     }
     let (mut headers, mut contigs) = (HeaderTemplateStore::new(), ContigRegistry::grch38_default());

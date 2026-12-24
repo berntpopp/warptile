@@ -135,7 +135,9 @@ Run `cargo run -p warptile-cli -- <subcommand> --help` for full option details.
 All store subcommands encrypt `.warp` capsules by default with `<store>/warptile_meta/keyring.wkey`
 (override with `--keyring <PATH>` or opt out with `--plaintext`) and serialize local mutations
 with an advisory lock on `<store>/warptile_meta/.write.lock`. Writing an encrypted `gs://` store
-requires `--keyring` or `--local-state-dir`. Only `init` and `ingest` create a store; every other
+requires `--keyring` or `--local-state-dir`. For a `gs://` store, sample names, VCF headers and the
+list of sites are kept only in that local directory: other machines need a copy of it to use names,
+and after `delete --shred-subject` every copy must be replaced, since it still names the subject. Only `init` and `ingest` create a store; every other
 command fails when `--store` does not exist.
 
 | Subcommand | Purpose |
