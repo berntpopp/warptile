@@ -16,6 +16,7 @@ use super::bulk_parse::{
     FormatLayout, HeaderInfo, parse_gq, parse_raw_info, parse_sample_token, parse_u32_opt,
 };
 use super::bulk_runs::{CallabilityRun, RefEvidence};
+use super::bulk_sparse::{RefPlan, SampleCells, SparseLine, scan_fixed_cells};
 use super::fields::SampleFields;
 use super::record::{
     EmitMode, SampleSink, apply_site_to_sample, is_witness_depth, ploidy_override,
@@ -33,7 +34,8 @@ pub(super) struct ParsedLine<'a> {
     /// Raw `INFO` column.
     pub(super) info: &'a str,
     format: FormatLayout,
-    samples: Vec<&'a str>,
+    pub(super) sparse: Option<SparseLine>,
+    samples: SampleCells<'a>,
     fast_eligible: bool,
     fast_alt_eligible: bool,
 }
@@ -92,16 +94,6 @@ fn finish_line<'a>(
         |f| FormatLayout::parse(f, options.strip_cohort_info, ctx.header),
     )?;
     let expected = ctx.header.sample_count;
-    let mut samples = Vec::with_capacity(expected);
-    if let Some(tail) = sample_tail {
-        samples.extend(tail.split('\t'));
-    }
-    if samples.len() != expected {
-        return Err(CoreError::Codec(format!(
-            "{} sample columns, but the header names {expected}",
-            samples.len()
-        )));
-    }
     let fast_eligible = !site.is_reference_only()
         && options.partition == PartitionKind::GermlineDiploid
         && !site.info_somatic
@@ -111,11 +103,33 @@ fn finish_line<'a>(
         && !format.has_special_flags
         && site.old_to_new_allele.is_none();
     let fast_alt_eligible = fast_eligible && is_fast_alt_eligible(&site, &format, options);
+    let fixed = sample_tail
+        .filter(|_| fast_eligible && format.gt == Some(0) && format.keys == 1)
+        .and_then(|tail| Some((tail, scan_fixed_cells(tail, expected)?)));
+    let (samples, sparse) = if let Some((tail, others)) = fixed {
+        let ploidy = ploidy_override(&site, 2)?;
+        let evidence = RefEvidence::new(None, site.info_dp, ploidy, options);
+        let sparse = SparseLine { evidence, others };
+        (SampleCells::Fixed(tail), Some(sparse))
+    } else {
+        let mut cells = Vec::with_capacity(expected);
+        if let Some(tail) = sample_tail {
+            cells.extend(tail.split('\t'));
+        }
+        if cells.len() != expected {
+            return Err(CoreError::Codec(format!(
+                "{} sample columns, but the header names {expected}",
+                cells.len()
+            )));
+        }
+        (SampleCells::Split(cells), None)
+    };
     Ok(ParsedLine {
         number,
         site,
         info: info_str,
         format,
+        sparse,
         samples,
         fast_eligible,
         fast_alt_eligible,
@@ -134,22 +148,48 @@ pub(super) fn process_batch(
         options: ctx.options,
         collapse_hom_ref,
     };
+    let plan = RefPlan::new(lines, run_states.first().is_some_and(|r| r.bridge));
     capsules
         .par_chunks_mut(SAMPLE_CHUNK_SIZE)
         .zip(run_states.par_chunks_mut(SAMPLE_CHUNK_SIZE))
         .enumerate()
         .try_for_each(|(chunk_idx, (cap_chunk, run_chunk))| {
             let base = chunk_idx.saturating_mul(SAMPLE_CHUNK_SIZE);
-            for line in lines {
-                for (offset, ((name, capsule), run)) in
-                    cap_chunk.iter_mut().zip(run_chunk.iter_mut()).enumerate()
-                {
+            // Lines applied so far, per sample. Skipped lines are hom-ref for that sample.
+            let count = cap_chunk.len();
+            let mut done = vec![0_usize; count];
+            for (idx, line) in lines.iter().enumerate() {
+                let mut apply = |sample: usize| {
+                    let offset = sample.saturating_sub(base);
+                    let (Some((name, capsule)), Some(run), Some(done)) = (
+                        cap_chunk.get_mut(offset),
+                        run_chunk.get_mut(offset),
+                        done.get_mut(offset),
+                    ) else {
+                        return Ok(());
+                    };
+                    plan.extend(lines, *done..idx, capsule, run);
+                    *done = idx.saturating_add(1);
                     let mut sink = SampleSink { capsule, run };
-                    let tok = line.samples.get(base.saturating_add(offset)).copied();
-                    process_sample(line, tok, mode, &mut sink).map_err(|e| {
+                    process_sample(line, line.samples.get(sample), mode, &mut sink).map_err(|e| {
                         at_line(e, &format!("{} {}, sample", ctx.unit, line.number), name)
-                    })?;
+                    })
+                };
+                let samples = base..base.saturating_add(count);
+                match &line.sparse {
+                    Some(sparse) if collapse_hom_ref => {
+                        let index = |s: &u32| usize::try_from(*s).unwrap_or(usize::MAX);
+                        let from = sparse.others.partition_point(|s| index(s) < samples.start);
+                        let others = sparse.others.iter().skip(from).map(index);
+                        others
+                            .take_while(|s| *s < samples.end)
+                            .try_for_each(&mut apply)?;
+                    }
+                    _ => samples.into_iter().try_for_each(&mut apply)?,
                 }
+            }
+            for (((_, capsule), run), done) in cap_chunk.iter_mut().zip(run_chunk).zip(done) {
+                plan.extend(lines, done..lines.len(), capsule, run);
             }
             Ok(())
         })
