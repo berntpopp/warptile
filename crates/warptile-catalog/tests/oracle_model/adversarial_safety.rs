@@ -176,7 +176,7 @@ async fn seed_karyotype_matrix(
     ];
     for (idx, &k) in karyotypes.iter().enumerate() {
         let s = subj(0, idx as u16);
-        eng.register_subject_karyotype(s, k);
+        eng.register_subject_karyotype(s, k).unwrap();
         orc.register_subject_karyotype(s, k);
 
         let mut sub = CallsetSubmission::new(

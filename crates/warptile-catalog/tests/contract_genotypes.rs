@@ -364,7 +364,9 @@ async fn sex_chromosomes_score_and_test_one_copy_per_chromosome() {
         (SexKaryotype::XY, None),
     ];
     for (local, (karyotype, genotype)) in (0_u16..).zip(genotypes) {
-        engine.register_subject_karyotype(subject(local), karyotype);
+        engine
+            .register_subject_karyotype(subject(local), karyotype)
+            .unwrap();
         let records = genotype.map(|g| record(CHRX, SITE, b"A", b"G", g, 50));
         engine
             .ingest_callset(wgs(local, records.into_iter().collect(), &[]))

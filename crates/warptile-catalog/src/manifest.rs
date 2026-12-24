@@ -121,7 +121,18 @@ pub struct CallsetDescriptor {
     pub status: CallsetStatus,
     /// Raw 32-byte SHA-256 of the deduplicated VCF header template (never 64-byte hex `String`).
     pub header_template_sha256: Option<[u8; 32]>,
+    /// [`INGEST_RULES_VERSION`] of the release that read the input (`0` if it recorded none).
+    #[serde(default)]
+    pub ingest_rules: u16,
 }
+
+/// Version of the rules that turn input records into stored genotypes. Increase it when a release
+/// stores a genotype differently.
+///
+/// - `0`: releases that recorded no version. A hom-ref genotype without `GQ` or `DP` was stored as
+///   not called.
+/// - `1`: every called genotype is stored as called.
+pub const INGEST_RULES_VERSION: u16 = 1;
 
 /// Header template hash index entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +227,10 @@ pub struct ManifestCounts {
     pub super_tiles: u64,
     /// Windows with persisted `.wtl.ann` annotation tables.
     pub annotated_windows: u64,
+    /// Lowest [`CallsetDescriptor::ingest_rules`] of the active callsets. `0` in snapshots of
+    /// releases that recorded no version.
+    #[serde(default)]
+    pub oldest_ingest_rules: u16,
 }
 
 /// Hierarchical KV partition root pointers (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).

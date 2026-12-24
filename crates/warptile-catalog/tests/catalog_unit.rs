@@ -453,7 +453,7 @@ async fn engine_end_to_end_cascade_ploidy_star_somatic_replace_delete_annotation
 
     let (u1, u2, u3, u5) = (subj(0, 1), subj(0, 2), subj(0, 3), subj(0, 5));
     for u in [u1, u2, u3] {
-        eng.register_subject_karyotype(u, SexKaryotype::XX);
+        eng.register_subject_karyotype(u, SexKaryotype::XX).unwrap();
     }
 
     let (p0, p1) = (65_530_u32, 65_538_u32);

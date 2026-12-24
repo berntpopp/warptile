@@ -195,7 +195,7 @@ async fn populate_and_compact(eng: &mut WarptileEngine, loc: &FixtureLoci, shred
         } else {
             SexKaryotype::XY
         };
-        eng.register_subject_karyotype(s, karyotype);
+        eng.register_subject_karyotype(s, karyotype).unwrap();
 
         let mut sub = CallsetSubmission::new(
             CallsetId(next_cid),

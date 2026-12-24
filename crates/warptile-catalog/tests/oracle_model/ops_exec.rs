@@ -94,8 +94,11 @@ fn apply_sync_op(
             karyotype,
         } => {
             let subject = universe.subjects[*subject_idx % universe.subjects.len()];
-            engine.register_subject_karyotype(subject, *karyotype);
-            oracle.register_subject_karyotype(subject, *karyotype);
+            let result = engine.register_subject_karyotype(subject, *karyotype);
+            assert_eq!(result.is_err(), oracle.shredded.contains(&subject));
+            if result.is_ok() {
+                oracle.register_subject_karyotype(subject, *karyotype);
+            }
         }
         Op::DeleteCallset {
             subject_idx,

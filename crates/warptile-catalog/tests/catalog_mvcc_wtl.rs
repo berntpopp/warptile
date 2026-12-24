@@ -343,7 +343,7 @@ async fn partitioned_kv_manifest_compact_root_and_single_cas_batched_compaction(
     for (stripe, count) in [(0_u32, 20_u16), (1, 20), (2, 5)] {
         for local in 0..count {
             let s = subj(stripe, local);
-            eng.register_subject_karyotype(s, SexKaryotype::XX);
+            eng.register_subject_karyotype(s, SexKaryotype::XX).unwrap();
             let mut sub = CallsetSubmission::new(
                 CallsetId(cid),
                 s,

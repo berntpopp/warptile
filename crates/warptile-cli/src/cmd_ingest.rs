@@ -50,7 +50,7 @@ fn check_and_register(
     planned: &[PlannedCallset],
 ) -> Result<(), CoreError> {
     check_new_callsets(engine, map, planned, params.modality, params.partition)?;
-    register_samples(engine, meta, map, params.karyotype, planned);
+    register_samples(engine, meta, map, params.karyotype, planned)?;
     meta.save()
 }
 

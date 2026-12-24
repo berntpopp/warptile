@@ -120,10 +120,10 @@ async fn build_prs_cohort_engine() -> Result<WarptileEngine, Box<dyn std::error:
     let s1 = subj(1); // XY
     let s2 = subj(2); // XX
     let s3 = subj(3); // XY (missing at multiallelic site chr1:20_000!)
-    engine.register_subject_karyotype(s0, SexKaryotype::XX);
-    engine.register_subject_karyotype(s1, SexKaryotype::XY);
-    engine.register_subject_karyotype(s2, SexKaryotype::XX);
-    engine.register_subject_karyotype(s3, SexKaryotype::XY);
+    engine.register_subject_karyotype(s0, SexKaryotype::XX)?;
+    engine.register_subject_karyotype(s1, SexKaryotype::XY)?;
+    engine.register_subject_karyotype(s2, SexKaryotype::XX)?;
+    engine.register_subject_karyotype(s3, SexKaryotype::XY)?;
 
     let het = GenotypeCall::diploid(Some(0), Some(1), false);
     let hom = GenotypeCall::diploid(Some(1), Some(1), false);
