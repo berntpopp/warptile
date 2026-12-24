@@ -61,6 +61,10 @@ impl RefEvidence {
         Self { phased, ..self }
     }
 
+    pub(super) const fn with_one_copy(self, one_copy: OneCopy) -> Self {
+        Self { one_copy, ..self }
+    }
+
     pub(super) const fn is_phased(self) -> bool {
         self.phased
     }

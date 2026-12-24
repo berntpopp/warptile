@@ -6,7 +6,7 @@
 
 use rayon::prelude::*;
 use warptile_capsule::WarpCapsuleData;
-use warptile_core::{CoreError, PartitionKind};
+use warptile_core::{CoreError, OneCopy, PartitionKind};
 
 use super::VcfIngestOptions;
 use super::bulk_fast_alt::{
@@ -512,7 +512,12 @@ fn try_fast_sample(
         ploidy_override(site, hom_ref_copies)?,
         mode.options,
     )
-    .with_phased(tokens.gt == "0|0");
+    .with_phased(tokens.gt == "0|0")
+    .with_one_copy(if tokens.gt == "0" {
+        OneCopy::Haploid
+    } else {
+        OneCopy::Unknown
+    });
     sink.run.push_call(site, evidence, sink.capsule, |_| false);
     Ok(true)
 }
