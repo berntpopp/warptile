@@ -20,6 +20,7 @@ use crate::engine_writer::WriterState;
 use crate::frame::store_err;
 use crate::kv::ObjectStoreCatalogKv;
 use crate::manifest::{ManifestManager, ManifestSnapshot, VectorRef};
+use crate::memwal::WalSegmentRef;
 use crate::memwal::{ShardedMemWal, WINDOW_GLOBAL_STRIPE, WalEntry};
 use crate::memwal_segment::fetch_segments;
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
@@ -106,6 +107,26 @@ async fn load_referenced_wal(
     Ok((live, unapplied))
 }
 
+/// Segments acknowledged since `snapshot`, which must have an open writer.
+async fn unreferenced_tail(
+    store: &Arc<dyn ObjectStore>,
+    snapshot: &ManifestSnapshot,
+) -> Result<Vec<(WalSegmentRef, Vec<WalEntry>)>, CoreError> {
+    let known: BTreeSet<String> = snapshot
+        .wal_segments
+        .iter()
+        .map(|s| s.object_key.clone())
+        .collect();
+    ShardedMemWal::discover_tail(
+        store,
+        DATA_PREFIX,
+        snapshot.last_lsn,
+        snapshot.wal_floor_epoch,
+        &known,
+    )
+    .await
+}
+
 fn wal_after(snapshot: &ManifestSnapshot, live: Vec<WalEntry>) -> ShardedMemWal {
     let mut wal = ShardedMemWal::new(1);
     wal.restore(live);
@@ -171,20 +192,7 @@ impl WarptileEngine {
 
         // Segments acknowledged since the snapshot. Without an open writer there are none.
         if state.committed.wal_open {
-            let known: BTreeSet<String> = state
-                .committed
-                .wal_segments
-                .iter()
-                .map(|s| s.object_key.clone())
-                .collect();
-            let tail = ShardedMemWal::discover_tail(
-                store,
-                DATA_PREFIX,
-                state.committed.last_lsn,
-                state.committed.wal_floor_epoch,
-                &known,
-            )
-            .await?;
+            let tail = unreferenced_tail(store, &state.committed).await?;
             for (seg, entries) in tail {
                 state.staged.next_wal_segment = state
                     .staged
@@ -275,7 +283,7 @@ impl WarptileEngine {
         manifests: &ManifestManager<ObjectStoreCatalogKv>,
         snapshot: ManifestSnapshot,
     ) -> Result<OpenedState, CoreError> {
-        if snapshot.wal_open {
+        if snapshot.wal_open && !unreferenced_tail(store, &snapshot).await?.is_empty() {
             return Self::load_state(store, manifests, snapshot).await;
         }
         let partitions =
