@@ -132,7 +132,7 @@ pub struct CallsetDescriptor {
 /// - `0`: releases that recorded no version. A hom-ref genotype without `GQ` or `DP` was stored as
 ///   not called, a deletion of one base left no inferred `*`, and the ploidy of the genotype behind
 ///   an inferred `*` was not recorded.
-/// - `1`: every called genotype is stored as called.
+/// - `1`: every called genotype is stored as called, for each allele as on its own record.
 pub const INGEST_RULES_VERSION: u16 = 1;
 
 /// Header template hash index entry.

@@ -5,6 +5,8 @@
 //! `*`, ploidy) stays a [`Fact`]. [`ColumnarWindow::into_facts`] gives the equivalent fact list for
 //! windows that have to be merged with stored data.
 
+use std::collections::BTreeSet;
+
 use croaring::Bitmap;
 use warptile_codec::bitmap_from_u16s;
 use warptile_core::{
@@ -214,6 +216,24 @@ pub(crate) fn carrier_set(columns: &[CallColumn]) -> Bitmap {
     bitmap_from_u16s(&ids)
 }
 
+/// All alleles with calls in ascending order if some have own calls, else nothing.
+///
+/// An allele without a carrier would otherwise come last in the tile, which costs four bytes for
+/// each allele because the directory is no longer sorted.
+pub(crate) fn alleles_with_own_calls(columns: &[CallColumn], live: &[Fact]) -> BTreeSet<AlleleUid> {
+    if !live.iter().any(|f| matches!(f, Fact::Own(_))) {
+        return BTreeSet::new();
+    }
+    let in_facts = live.iter().filter_map(|f| match f {
+        Fact::Call(c) => Some(c.allele_uid),
+        Fact::Own(o) => Some(o.allele_uid),
+        _ => None,
+    });
+    in_facts
+        .chain(columns.iter().map(|c| c.allele_uid))
+        .collect()
+}
+
 /// Site plane of one column, as built from the equivalent [`CallFact`]s.
 pub(crate) fn column_plane(allele_idx: u32, column: &CallColumn) -> Result<SitePlane, CoreError> {
     let count = column.carriers.len();
@@ -261,11 +281,47 @@ pub(crate) fn add_column_attrs(aux: &mut TileAuxData, modality: ModalitySlot, co
 
 #[cfg(test)]
 mod tests {
-    use warptile_core::{CallabilityBand, ContigId};
+    use warptile_core::{
+        AllelePayload, AlleleUid, CallabilityBand, ContigId, CoordSystemDigest, LocusAnchor,
+    };
 
     use super::*;
-    use crate::facts::{BandFact, CoverFact, PhaseFact, PhaseKind, PloidyFact, StarFact};
+    use crate::facts::{BandFact, CoverFact, OwnFact, PhaseFact, PhaseKind, PloidyFact, StarFact};
     use crate::facts_star::explicit_star_origin;
+
+    /// The directory of a tile stores an index per allele unless the alleles ascend.
+    #[test]
+    fn an_allele_without_carriers_keeps_its_place() {
+        let uid = |pos_0based: u32| {
+            let anchor = LocusAnchor::Linear {
+                contig: ContigId(1),
+                pos_0based,
+                ref_len: 1,
+            };
+            let payload = AllelePayload::LinearAlt {
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"C".to_vec(),
+            };
+            AlleleUid::compute(CoordSystemDigest([0; 24]), &anchor, &payload)
+        };
+        let column = |pos| CallColumn {
+            allele_uid: uid(pos),
+            carriers: Vec::new(),
+            pass: true,
+        };
+        let columns = [column(3), column(9)];
+        assert!(alleles_with_own_calls(&columns, &[]).is_empty());
+        let own = Fact::Own(OwnFact {
+            subject: GlobalSubjectId(1),
+            modality: ModalitySlot::SrsWgs,
+            allele_uid: uid(5),
+            copies: 0,
+        });
+        let all: Vec<AlleleUid> = alleles_with_own_calls(&columns, &[own])
+            .into_iter()
+            .collect();
+        assert_eq!(all, [uid(3), uid(5), uid(9)]);
+    }
 
     #[test]
     fn keys_sort_like_facts() {
@@ -290,7 +346,24 @@ mod tests {
                     _ => CallabilityBand::Band3HighPass,
                 },
             };
-            facts.push(match digit(19, 6) {
+            facts.push(match digit(19, 7) {
+                6 => Fact::Own(OwnFact {
+                    subject,
+                    modality,
+                    allele_uid: AlleleUid::compute(
+                        CoordSystemDigest([u8::from(digit(23, 2) == 0); 24]),
+                        &LocusAnchor::Linear {
+                            contig: ContigId(1),
+                            pos_0based: start_0based,
+                            ref_len: 1,
+                        },
+                        &AllelePayload::LinearAlt {
+                            ref_bases: b"A".to_vec(),
+                            alt_bases: b"C".to_vec(),
+                        },
+                    ),
+                    copies: u8::from(digit(17, 2) == 0),
+                }),
                 5 => Fact::Phase(PhaseFact {
                     subject,
                     modality,

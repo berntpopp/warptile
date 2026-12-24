@@ -23,7 +23,8 @@ use warptile_stripe::{
 };
 
 use crate::columns::{
-    CallColumn, ColumnarWindow, add_column_attrs, carrier_set, column_plane, in_fact_order,
+    CallColumn, ColumnarWindow, add_column_attrs, alleles_with_own_calls, carrier_set,
+    column_plane, in_fact_order,
 };
 use crate::facts::{
     BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
@@ -292,6 +293,9 @@ fn build_tile(
     let mut buckets: [ModalityBucket<'_>; 8] = std::array::from_fn(|_| ModalityBucket::default());
     let mut som_groups: BTreeMap<(ModalitySlot, u32), BTreeMap<u16, CallFact>> = BTreeMap::new();
 
+    for uid in alleles_with_own_calls(columns.map_or(&[], |c| c.1), live) {
+        builder.add_allele(uid, allele_window_pos(window, &uid)?)?;
+    }
     if let Some((modality, columns)) = columns
         && let Some(bucket) = buckets.get_mut(usize::from(modality.as_u8()))
     {

@@ -146,3 +146,57 @@ pub fn add_own_record(list: &mut Vec<OwnCalls>, allele_idx: u32, single: bool, s
         set.or_inplace(subjects);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn every_kind_of_entry_survives_the_round_trip() {
+        let entry = |local, exception| PloidyExceptionEntry {
+            local: LocalSubjectId(local),
+            start_0based: 5,
+            end_0based_excl: 9,
+            exception,
+        };
+        let all = [entry(1, PloidyException::Haploid)];
+        let stars = [entry(2, PloidyException::Diploid)];
+        let own = [
+            OwnCalls {
+                allele_idx: 3,
+                missing: Bitmap::of(&[7, 65_535]),
+                single: Bitmap::of(&[8]),
+            },
+            OwnCalls {
+                allele_idx: 4,
+                missing: Bitmap::new(),
+                single: Bitmap::of(&[7]),
+            },
+        ];
+        let mut w = WireWriter::with_capacity(0);
+        write_ploidy(&mut w, &all, &stars, &own).unwrap();
+        let bytes = w.into_bytes();
+        let (mut got_all, mut got_stars, mut got_own) = (Vec::new(), Vec::new(), Vec::new());
+        let mut cur = WireCursor::new(&bytes);
+        read_ploidy(&mut cur, |item| match item {
+            PloidyItem::All(e) => got_all.push(e),
+            PloidyItem::InferredStar(e) => got_stars.push(e),
+            PloidyItem::OwnRecord {
+                allele_idx,
+                single,
+                subjects,
+            } => add_own_record(&mut got_own, allele_idx, single, &subjects),
+        })
+        .unwrap();
+        assert!(cur.is_eof());
+        assert_eq!(got_all, all);
+        assert_eq!(got_stars, stars);
+        assert_eq!(got_own, own);
+        for len in 0..bytes.len() {
+            let mut cur = WireCursor::new(bytes.get(..len).unwrap());
+            assert!(read_ploidy(&mut cur, |_| {}).is_err(), "{len}");
+        }
+    }
+}

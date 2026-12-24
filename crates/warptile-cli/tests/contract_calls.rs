@@ -186,6 +186,55 @@ fn only_two_copies_count_as_homozygous() {
     });
 }
 
+/// Another line at the position changes neither scores nor association of an allele, and erasing a
+/// sample leaves the calls of the others.
+#[test]
+fn analytics_and_erasure_follow_the_line_of_the_allele() {
+    let line = "chr1 100 A C 0/1 ./. 1/1 0/0 1/. 0/1 0/0 1/1";
+    let other = "chr1 100 A G 0/0 0/0 0/0 0/1 0/0 ./. 0/0 0/0";
+    let analytics = |rows: Vec<&str>, mode: &[&str], compact: bool| {
+        let store = load(&[rows], mode);
+        if compact {
+            store.run("compact", &["--force"]);
+        }
+        let weights = "TRAIT\tCHROM\tPOS_1BASED\tREF\tALT\tWEIGHT\nT\tchr1\t100\tA\tC\t1.5\n";
+        let weights = store.write("weights.tsv", weights);
+        let traits =
+            "ID\tY\nS100\t1\nS101\t9\nS102\t4\nS103\t2\nS104\t3\nS105\t1\nS106\t5\nS107\t2\n";
+        let traits = store.write("traits.tsv", traits);
+        let (scores, tests) = (store.path("prs.tsv"), store.path("gwas.tsv"));
+        store.run("prs", &["--weights", &weights, "--out", &scores]);
+        let args = ["--phenotypes", &traits, "--contig", "chr1", "--out", &tests];
+        store.run("gwas", &args);
+        let tests = fs::read_to_string(&tests).unwrap();
+        let tested: Vec<String> = tests
+            .lines()
+            .filter(|l| l.contains("\tA\tC\t"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(tested.len(), 1, "{tests}");
+        (fs::read_to_string(&scores).unwrap(), tested, store)
+    };
+    for mode in MODES {
+        for compact in [false, true] {
+            let alone = analytics(vec![line], mode, compact);
+            let (scores, tested, store) = analytics(vec![line, other], mode, compact);
+            assert_eq!((scores, tested), (alone.0, alone.1), "{mode:?} {compact}");
+            assert_eq!(summary(&store)["chr1 100 A C"], (7, 13, 0), "{mode:?}");
+            // 101 has no call for A>C, 105 none for A>G, and 104 a single one for A>C.
+            for (subject, a_c, a_g) in [
+                ("101", (7, 13, 0), (1, 12, 0)),
+                ("104", (6, 12, 0), (1, 10, 0)),
+            ] {
+                store.run("delete", &["--shred-subject", subject]);
+                let counts = summary(&store);
+                assert_eq!(counts["chr1 100 A C"], a_c, "{mode:?} without {subject}");
+                assert_eq!(counts["chr1 100 A G"], a_g, "{mode:?} without {subject}");
+            }
+        }
+    }
+}
+
 /// Alleles of one position with different calls cannot share a line.
 #[test]
 fn a_sample_is_exported_as_called_on_each_line() {

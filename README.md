@@ -223,7 +223,7 @@ the pseudoautosomal regions therefore has dosage 0 or 1. `plink2 --score` counts
 ### Stores of older releases
 
 Stores of releases that recorded no ingest rules can still be read and extended, but their counts
-differ from those of a new store in three ways:
+differ from those of a new store in four ways:
 
 - **Data.** Hom-ref genotypes without `GQ` or without `DP` were stored as not called. `AN` is too low
   where the source files have such genotypes, and they are reported as missing. No option corrects
@@ -232,6 +232,8 @@ differ from those of a new store in three ways:
 - **Spanning deletions.** Deletions of one base left no `*` on other files' alleles at that base, and
   the `*` of longer ones has the ploidy of the karyotype, not of the genotype with the deletion.
   Only a new store corrects this.
+- **Several records at one position.** `AN` of each allele rests on the most complete call of a sample at
+  the position, not on the record of that allele. Only a new store corrects this.
 - **Policy.** The store keeps its saved policy, which leaves hom-ref genotypes with `GQ` below 20 out of
   `AN`. `query` and `an` count them with `--min-gq 0`. `prs` and `gwas` always use the saved policy, so
   they need a new store. The policy also applies to data

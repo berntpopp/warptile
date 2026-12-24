@@ -13,9 +13,10 @@ use warptile_stripe::StripeCascadeBenchUnit;
 
 use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
-use crate::cmd_write::{open_store_for_locus, open_store_for_query, open_store_for_read};
+use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::store_meta::StoreMeta;
+use crate::store_open::open_store_for_locus;
 use crate::summary_tsv::{SummaryRegion, summarize_region};
 
 /// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
