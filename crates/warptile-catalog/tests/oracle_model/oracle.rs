@@ -55,6 +55,9 @@ pub struct ActiveGermlineCallset {
     pub explicit_stars: BTreeMap<(ContigId, u32), u8>,
     pub witnesses: Vec<SubthresholdWitness>,
     pub ploidy_exceptions: Vec<PloidyInterval>,
+    /// Copies called by each record and reference block on `[start, end)`; `None` is the usual
+    /// number of the contig.
+    pub called_copies: Vec<(ContigId, u32, u32, Option<PloidyException>)>,
 }
 
 /// One active somatic (`PartitionKind::SomaticDisjoint`) callset for `(subject, modality)`.
@@ -361,10 +364,8 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
     let mut callability_intervals = Vec::new();
     let mut no_calls = Vec::new();
     let mut witnesses: BTreeSet<(ContigId, u32, AlleleUid, u16, u16, u16)> = BTreeSet::new();
-    let mut ploidy_exceptions = sub.ploidy_exceptions.clone();
     let mut explicit_stars: BTreeMap<(ContigId, u32), u8> = BTreeMap::new();
-    let mut called_overrides: BTreeMap<(ContigId, u32), Vec<Option<PloidyException>>> =
-        BTreeMap::new();
+    let mut called_copies = Vec::new();
 
     for rec in &sub.records {
         let Some((contig, pos, _)) = record_linear_locus(rec) else {
@@ -402,25 +403,9 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
         if rec.gt.alleles.iter().flatten().count() == 0 {
             no_calls.push((contig, pos, pos + 1));
         } else {
-            let overrides = called_overrides.entry((contig, pos)).or_default();
-            overrides.push(rec.ploidy_override);
+            called_copies.push((contig, pos, pos + 1, rec.ploidy_override));
         }
     }
-    // A genotype's copy number holds at its own position only, and the fullest call there wins.
-    for ((contig, pos), overrides) in called_overrides {
-        let all: Option<Vec<_>> = overrides.into_iter().collect();
-        if let Some(exception) =
-            all.and_then(|list| list.into_iter().max_by_key(|e| e.copy_count()))
-        {
-            ploidy_exceptions.push(PloidyInterval {
-                contig,
-                start_0based: pos,
-                end_0based_excl: pos + 1,
-                exception,
-            });
-        }
-    }
-
     for block in &sub.ref_blocks {
         callability_intervals.push(RawBandInterval {
             contig: block.contig,
@@ -430,6 +415,9 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
         });
         if block.band == CallabilityBand::Band0Uncallable {
             no_calls.push((block.contig, block.start_0based, block.end_0based_excl));
+        } else {
+            let (start, end) = (block.start_0based, block.end_0based_excl);
+            called_copies.push((block.contig, start, end, block.attrs.ploidy));
         }
     }
     for wit in &sub.witnesses {
@@ -468,7 +456,8 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
         no_calls,
         explicit_stars,
         witnesses: witness_vec,
-        ploidy_exceptions,
+        ploidy_exceptions: sub.ploidy_exceptions.clone(),
+        called_copies,
     }
 }
 

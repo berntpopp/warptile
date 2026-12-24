@@ -144,7 +144,7 @@ pub(super) fn emit_fast_biallelic_alt(
         missing: MissingQuality::of(gq, dp),
         ext_tags,
     });
-    let evidence = RefEvidence::new(gq, min_dp, ploidy, options).with_genotype(tokens.gt);
+    let evidence = RefEvidence::new(gq, min_dp, ploidy, options).with_genotype(&tokens.gt);
     sink.run.push_call(site, evidence, sink.capsule, |_| true);
     Ok(true)
 }
