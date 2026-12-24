@@ -352,3 +352,28 @@ fn random_cohorts_survive_every_operation() {
         }
     }
 }
+
+/// Trimmed alleles of one line have different `REF`s, so they go to separate records. There the
+/// other allele counts as `REF`, in its place.
+#[test]
+fn alleles_in_separate_records_keep_their_places() {
+    let calls = ["1|.", "./1", "2|1", "1/2", "2/.", "0|2"];
+    let mut l = line("chr1", 100, &["GAT", "A"], &calls);
+    l.reference = "AAT";
+    for mode in MODES {
+        let store = new_store(std::slice::from_ref(&l), mode, false);
+        let text = text_of(&store, "vcf");
+        let rows: Vec<Vec<&str>> = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split('\t').collect())
+            .collect();
+        let calls_of = |alt: &str| {
+            let row = rows.iter().find(|r| r[4] == alt).unwrap();
+            let gts = row[9..].iter().map(|c| c.split(':').next().unwrap());
+            gts.collect::<Vec<_>>()
+        };
+        assert_eq!(calls_of("G"), ["1|.", "./1", "0|1", "1/0", "0/.", "0|0"]);
+        assert_eq!(calls_of("A"), ["0|.", "./0", "1|0", "0/1", "1/.", "0|1"]);
+    }
+}

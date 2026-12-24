@@ -245,13 +245,15 @@ impl PhaseScan {
         })
     }
 
-    /// Moves to `pos`. `phased_carriers` lists the phased calls of all alleles there.
+    /// Moves to `pos`. `phased_carriers` lists the phased calls of all alleles there, and
+    /// `first_carriers` those that write their allele first.
     pub(crate) fn seek<'a>(
         &mut self,
         pos: u32,
         evidence: &[ModEvidence],
         state: &LocusState,
         phased_carriers: impl Iterator<Item = CarrierPhase<'a>>,
+        first_carriers: impl Iterator<Item = CarrierPhase<'a>>,
     ) {
         for bits in [
             &mut self.phased,
@@ -272,8 +274,9 @@ impl PhaseScan {
                 self.tmp.and(explicit);
             }
             self.phased.or_and(&self.tmp, claimed);
-            self.called_first
-                .or_and(entry.called_first.seek(pos), claimed);
+            self.tmp.copy_from(entry.called_first.seek(pos));
+            self.tmp.andnot(&ev.carriers);
+            self.called_first.or_and(&self.tmp, claimed);
             self.phased_no_call
                 .or_and(entry.phased_no_call.seek(pos), &ev.active);
             if let Some(set) = entry.star_first.get(&pos) {
@@ -283,6 +286,8 @@ impl PhaseScan {
         }
         self.phased_no_call.andnot(&state.taken);
         add_carriers(phased_carriers, state, &mut self.tmp, &mut self.phased);
+        // The record of another allele shows `1/.` as `0/.`.
+        add_carriers(first_carriers, state, &mut self.tmp, &mut self.called_first);
     }
 
     /// Sets the carriers with a phased call of the queried allele, and those that write it first.

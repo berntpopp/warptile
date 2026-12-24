@@ -392,8 +392,21 @@ impl<'a> StripeScan<'a> {
                 })
             });
             let hot = self.hot.as_ref().map_or(&[][..], |h| h.calls_at(pos));
-            let hot = hot_carriers(hot, &self.evidence, |c| c.phased);
-            phase.seek(pos, &self.evidence, &self.state, cold.chain(hot));
+            let phased = cold.chain(hot_carriers(hot, &self.evidence, |c| c.phased));
+            let cold = self.cold.iter().enumerate().flat_map(|(entry, cold)| {
+                let planes = cold.iter().filter_map(|c| match &c.section.phase {
+                    SectionPhase::Loaded(plane) => Some(plane),
+                    _ => None,
+                });
+                let sets = planes.flat_map(|p| tile_alleles.iter().filter_map(|i| p.first.get(i)));
+                sets.map(move |carriers| CarrierPhase::Cold {
+                    entry,
+                    carriers,
+                    mask,
+                })
+            });
+            let first = cold.chain(hot_carriers(hot, &self.evidence, |c| c.written_first));
+            phase.seek(pos, &self.evidence, &self.state, phased, first);
         }
         Ok(())
     }
