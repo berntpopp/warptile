@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use croaring::Bitmap;
+use warptile_codec::bitmap_from_u16s;
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, CoreError, LocalSubjectId, ModalitySlot,
     SubjectStripeId, SuperTileId, WindowId,
@@ -20,6 +21,7 @@ use warptile_stripe::{
     StarEntry, SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq, quantize_gq,
 };
 
+use crate::columns::{CallColumn, Carrier, ColumnarWindow, carrier_set};
 use crate::facts::{
     BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
     copies_to_exception, graph_snarl_window_pos, is_explicit_star,
@@ -136,9 +138,28 @@ impl Default for TileBuildOptions {
     }
 }
 
+/// Surrogate of a called allele that reaches beyond the end of its window.
+fn call_surrogate(window: WindowId, uid: &AlleleUid) -> Option<BoundarySurrogate> {
+    let (contig, start_0based, span) = allele_linear_locus(uid)?;
+    let end_0based_excl = start_0based.saturating_add(span);
+    let crosses = contig == window.contig
+        && span > 1
+        && u64::from(end_0based_excl) > window.end_pos_0based()
+        && i32::try_from(end_0based_excl.saturating_sub(1)).is_ok();
+    crosses.then(|| BoundarySurrogate {
+        start_0based,
+        end_0based_excl,
+        origin_window: WindowId::from_linear_pos(contig, start_0based).0,
+        allele_uid: *uid,
+        is_spanning_del: false,
+    })
+}
+
 #[derive(Default)]
-struct ModalityBucket {
+struct ModalityBucket<'a> {
     active: Bitmap,
+    /// Calls without quality, by allele index. An allele is either here or in `calls`.
+    columns: Vec<(u32, &'a CallColumn)>,
     calls: BTreeMap<u32, Vec<CallFact>>,
     bands: Vec<BandFact>,
     /// Bands that count at `covered` positions only.
@@ -179,14 +200,48 @@ pub fn build_wtl_supertile(
 ///
 /// # Errors
 /// Returns builder, interval, or wire encoding errors.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass SuperTile section assembly"
-)]
 pub(crate) fn build_wtl_supertile_with_options(
     window: WindowId,
     stripe: SubjectStripeId,
     generation: u64,
+    live: &[Fact],
+    opts: TileBuildOptions,
+) -> Result<EncodedStripeTile, CoreError> {
+    build_tile(window, stripe, generation, None, live, opts)
+}
+
+/// Builds the tile of a fresh columnar window; same result as for its
+/// [`ColumnarWindow::into_facts`].
+///
+/// # Errors
+/// Returns builder, interval, or wire encoding errors.
+pub(crate) fn build_columnar_supertile(
+    window: WindowId,
+    stripe: SubjectStripeId,
+    generation: u64,
+    mut input: ColumnarWindow,
+    skip_aux: bool,
+) -> Result<EncodedStripeTile, CoreError> {
+    input.normalize()?;
+    input.facts.sort_unstable();
+    input.facts.dedup();
+    let columns = Some((input.modality, input.columns.as_slice()));
+    let opts = TileBuildOptions {
+        compute_planes: false,
+        skip_aux,
+    };
+    build_tile(window, stripe, generation, columns, &input.facts, opts)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass SuperTile section assembly"
+)]
+fn build_tile(
+    window: WindowId,
+    stripe: SubjectStripeId,
+    generation: u64,
+    columns: Option<(ModalitySlot, &[CallColumn])>,
     live: &[Fact],
     opts: TileBuildOptions,
 ) -> Result<EncodedStripeTile, CoreError> {
@@ -197,8 +252,20 @@ pub(crate) fn build_wtl_supertile_with_options(
     let win_end = window.end_pos_0based();
 
     let mut surrogates = Vec::new();
-    let mut buckets: [ModalityBucket; 8] = std::array::from_fn(|_| ModalityBucket::default());
+    let mut buckets: [ModalityBucket<'_>; 8] = std::array::from_fn(|_| ModalityBucket::default());
     let mut som_groups: BTreeMap<(ModalitySlot, u32), BTreeMap<u16, CallFact>> = BTreeMap::new();
+
+    if let Some((modality, columns)) = columns
+        && let Some(bucket) = buckets.get_mut(usize::from(modality.as_u8()))
+    {
+        for column in columns {
+            let uid = &column.allele_uid;
+            let a_idx = builder.add_allele(*uid, allele_window_pos(window, uid)?)?;
+            surrogates.extend(call_surrogate(window, uid));
+            bucket.columns.push((a_idx, column));
+        }
+        bucket.active = carrier_set(columns);
+    }
 
     // Single pass over `live`: register alleles/surrogates, route germline facts directly into
     // per-modality buckets, and collect somatic calls.
@@ -207,21 +274,7 @@ pub(crate) fn build_wtl_supertile_with_options(
             Fact::Call(c) => {
                 let pos = allele_window_pos(window, &c.allele_uid)?;
                 let a_idx = builder.add_allele(c.allele_uid, pos)?;
-                if let Some((ct, p, span)) = allele_linear_locus(&c.allele_uid)
-                    && ct == window.contig
-                    && span > 1
-                {
-                    let end = p.saturating_add(span);
-                    if u64::from(end) > win_end && i32::try_from(end.saturating_sub(1)).is_ok() {
-                        surrogates.push(BoundarySurrogate {
-                            start_0based: p,
-                            end_0based_excl: end,
-                            origin_window: WindowId::from_linear_pos(ct, p).0,
-                            allele_uid: c.allele_uid,
-                            is_spanning_del: false,
-                        });
-                    }
-                }
+                surrogates.extend(call_surrogate(window, &c.allele_uid));
                 if c.somatic {
                     if c.slot == SlotKind::Somatic
                         && c.dosage > 0
@@ -402,7 +455,13 @@ pub(crate) fn build_wtl_supertile_with_options(
             }
         }
 
-        let mut sites = Vec::with_capacity(bucket.calls.len());
+        let mut sites = Vec::with_capacity(bucket.calls.len() + bucket.columns.len());
+        for (a_idx, column) in bucket.columns {
+            sites.push(column_plane(a_idx, column)?);
+            if !opts.skip_aux {
+                add_column_attrs(&mut aux, modality, column);
+            }
+        }
         for (a_idx, mut calls) in bucket.calls {
             calls.sort_by_key(|c| (c.subject.local_id().0, c.dosage));
             let mut by_local: BTreeMap<u16, CallFact> = BTreeMap::new();
@@ -491,4 +550,42 @@ pub(crate) fn build_wtl_supertile_with_options(
         aux_data,
         planes,
     })
+}
+
+/// Site plane of one column, as built from the equivalent [`CallFact`]s.
+fn column_plane(allele_idx: u32, column: &CallColumn) -> Result<SitePlane, CoreError> {
+    let ids: Vec<u16> = column.carriers.iter().map(|c| c.local().0).collect();
+    let carriers = bitmap_from_u16s(&ids);
+    let subset = |has: fn(Carrier) -> bool| {
+        let ids: Vec<u16> = column
+            .carriers
+            .iter()
+            .filter(|c| has(**c))
+            .map(|c| c.local().0)
+            .collect();
+        if ids.len() == column.carriers.len() {
+            carriers.clone()
+        } else {
+            bitmap_from_u16s(&ids)
+        }
+    };
+    let hom_alt = subset(Carrier::two_copies);
+    let phased = subset(Carrier::is_phased);
+    let pass = if column.pass {
+        carriers.clone()
+    } else {
+        Bitmap::new()
+    };
+    let gq_bins = vec![quantize_gq(0); ids.len()];
+    SitePlane::new(allele_idx, carriers, hom_alt, phased, pass, gq_bins)
+}
+
+/// Keeps what the site plane of `column` does not store, by the same rule as for single calls.
+fn add_column_attrs(aux: &mut TileAuxData, modality: ModalitySlot, column: &CallColumn) {
+    let is_common = column.carriers.len() >= 512;
+    for c in &column.carriers {
+        if is_common || c.is_hom() != c.two_copies() {
+            aux.insert_exact_call_attr(modality, column.allele_uid, c.local().0, 0, c.is_hom());
+        }
+    }
 }

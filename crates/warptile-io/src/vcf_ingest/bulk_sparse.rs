@@ -11,6 +11,7 @@ use warptile_core::WINDOW_SIZE_BP;
 
 use super::bulk::ParsedLine;
 use super::bulk_runs::{CallabilityRun, RefEvidence};
+use super::gt_cells::GtCell;
 use super::site::SiteContext;
 
 /// Bytes of one `a|b` cell with its tab.
@@ -23,15 +24,27 @@ pub(super) enum SampleCells<'a> {
     Split(Vec<&'a str>),
     /// Every column has exactly three bytes.
     Fixed(&'a str),
+    /// Cells that are not listed are `0|0` or `0/0`.
+    Listed(Vec<GtCell>),
 }
 
-impl<'a> SampleCells<'a> {
-    pub(super) fn get(&self, sample: usize) -> Option<&'a str> {
+impl SampleCells<'_> {
+    pub(super) fn get(&self, sample: usize) -> Option<&str> {
         match self {
             Self::Split(cells) => cells.get(sample).copied(),
             Self::Fixed(tail) => {
                 let start = sample.checked_mul(CELL)?;
                 tail.get(start..start.checked_add(CELL - 1)?)
+            }
+            Self::Listed(cells) => {
+                let sample = u32::try_from(sample).ok()?;
+                let found = cells.binary_search_by_key(&sample, |c| c.sample);
+                Some(
+                    found
+                        .ok()
+                        .and_then(|i| cells.get(i))
+                        .map_or("0|0", GtCell::text),
+                )
             }
         }
     }

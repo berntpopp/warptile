@@ -110,6 +110,7 @@ impl SpooledCallsets {
             options,
             header: &header,
             unit: source.unit(),
+            list_cells: false,
         };
         while source.next_batch(&mut batch)? {
             let mut lines = parse_batch(batch.lines(), ctx, &mut state, contigs)?;

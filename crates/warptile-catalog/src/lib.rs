@@ -10,6 +10,7 @@ mod analytics_sites;
 mod analytics_stats;
 pub mod blob_pack;
 mod blob_pack_manager;
+mod columns;
 pub mod compactor;
 pub mod deletion_vectors;
 pub mod engine;
@@ -59,6 +60,7 @@ pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
 };
+pub use columns::{CallColumn, Carrier, ColumnarWindow};
 pub use compactor::{
     CompactionDecision, CompactionOptions, PlaneChange, StripeCompactionInput,
     StripeCompactionResult, StripeCompactor,

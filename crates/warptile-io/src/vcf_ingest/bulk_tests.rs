@@ -34,6 +34,7 @@ fn run(
         options: &options,
         header: &header,
         unit: "VCF line",
+        list_cells: false,
     };
     let lines: Vec<NumberedLine> = LINES
         .iter()
@@ -184,6 +185,7 @@ fn sparse_lines_match_cell_by_cell_conversion() {
                 options: &options,
                 header: &header,
                 unit: "VCF line",
+                list_cells: false,
             };
             let convert = |sparse: bool, batch: usize| {
                 let mut state = IngestStreamState::default();

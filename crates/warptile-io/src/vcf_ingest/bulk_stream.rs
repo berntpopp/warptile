@@ -6,6 +6,9 @@
 //! [`WarpCapsuleWriter::stitch_chunks`] with zero decompression, zero re-compression, and zero
 //! re-encryption.
 
+#[path = "bulk_stream_columns.rs"]
+mod columns;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 use std::path::Path;
@@ -14,12 +17,13 @@ use rayon::prelude::*;
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter};
 use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls};
 use warptile_core::{
-    AlleleUidHashSet, CoreError, EnvelopeCryptor, GlobalSubjectId, StorageProfile, SubjectStripeId,
-    WindowId,
+    AlleleUidHashSet, CoreError, EnvelopeCryptor, GlobalSubjectId, PartitionKind, StorageProfile,
+    SubjectStripeId, WindowId,
 };
 
+use self::columns::ColumnQueue;
 use super::VcfIngestOptions;
-use super::bulk::{LineContext, ParsedLine, parse_batch, process_batch};
+use super::bulk::{LineContext, ParsedLine, parse_batch};
 use super::bulk_chunks::{
     SampleChunkBuffer, SampleChunkOut, drain_sample_chunk, extract_cohort_site,
 };
@@ -28,6 +32,7 @@ use super::bulk_runs::CallabilityRun;
 pub use super::bulk_stream_types::{
     StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput, WindowFactChunk,
 };
+use super::columns::SampleSlots;
 use super::io_helpers::init_sample_capsules;
 use super::site::IngestStreamState;
 use super::source::{LineBatch, VariantSource};
@@ -78,6 +83,7 @@ struct StreamChunkState {
     chunks_emitted: usize,
     total_records: usize,
     total_ref_blocks: usize,
+    columns: ColumnQueue,
 }
 
 impl StreamChunkState {
@@ -119,7 +125,19 @@ impl StreamChunkState {
             chunks_emitted: 0,
             total_records: 0,
             total_ref_blocks: 0,
+            columns: ColumnQueue::default(),
         }
+    }
+
+    /// Allows windows of genotype-only lines to be stored as columns.
+    fn enable_columns(&mut self) -> Result<(), CoreError> {
+        if let Some(first) = self.callsets_meta.first() {
+            let subjects = self.callsets_meta.iter().map(|m| m.subject);
+            self.columns.slots = Some(SampleSlots::new(subjects, first.modality)?);
+            // The columnar path handles one window at a time.
+            self.chunk_windows = 1;
+        }
+        Ok(())
     }
 
     fn needs_flush_before(&self, next: WindowId) -> Option<bool> {
@@ -180,9 +198,13 @@ impl StreamChunkState {
     fn flush_chunk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         &mut self,
         contig_end: bool,
+        ctx: LineContext<'_>,
         cryptor: Option<&dyn EnvelopeCryptor>,
         on_chunk: &mut F,
     ) -> Result<(), CoreError> {
+        if self.queue_window(contig_end, ctx)? {
+            return self.emit_queued(false, ctx, on_chunk);
+        }
         if self.active_windows.is_empty() && (!contig_end || self.spillover.is_empty()) {
             return Ok(());
         }
@@ -264,18 +286,34 @@ impl StreamChunkState {
         let mut wins = std::mem::take(&mut self.active_windows);
         wins.extend(by_key.keys().map(|&(_, w)| w));
         self.attach_coverage(&mut by_key, &wins);
-        let chunk_index = self.chunks_emitted;
+        self.emit_chunk(
+            WindowFactChunk {
+                chunk_index: 0,
+                windows: wins.into_iter().collect(),
+                facts_by_stripe_window: by_key,
+                columns_by_stripe_window: BTreeMap::new(),
+                record_count,
+                ref_block_count: block_count,
+                callsets_meta: None,
+            },
+            on_chunk,
+        )
+    }
+
+    /// Numbers `chunk`, adds it to the totals, and passes it on.
+    fn emit_chunk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
+        &mut self,
+        mut chunk: WindowFactChunk,
+        on_chunk: &mut F,
+    ) -> Result<(), CoreError> {
+        chunk.chunk_index = self.chunks_emitted;
+        if chunk.chunk_index == 0 {
+            chunk.callsets_meta = Some(self.callsets_meta.clone());
+        }
         self.chunks_emitted = self.chunks_emitted.saturating_add(1);
-        self.total_records = self.total_records.saturating_add(record_count);
-        self.total_ref_blocks = self.total_ref_blocks.saturating_add(block_count);
-        on_chunk(WindowFactChunk {
-            chunk_index,
-            windows: wins.into_iter().collect(),
-            facts_by_stripe_window: by_key,
-            record_count,
-            ref_block_count: block_count,
-            callsets_meta: (chunk_index == 0).then(|| self.callsets_meta.clone()),
-        })
+        self.total_records = self.total_records.saturating_add(chunk.record_count);
+        self.total_ref_blocks = self.total_ref_blocks.saturating_add(chunk.ref_block_count);
+        on_chunk(chunk)
     }
 
     fn finalize(
@@ -407,32 +445,39 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     let mut state =
         StreamChunkState::new(capsules, config, profile, options.min_dp, cryptor.is_some());
     provision_batch_keks_if_needed(cryptor, profile, &state.callsets_meta)?;
+    let list_cells = config.columnar
+        && profile.is_locus_only()
+        && options.partition == PartitionKind::GermlineDiploid
+        && header.sample_count > 0;
+    if list_cells {
+        state.enable_columns()?;
+    }
     let ctx = LineContext {
         options: &options,
         header: &header,
         unit: source.unit(),
+        list_cells,
     };
     let mut stream_state = IngestStreamState::default();
     let mut batch = LineBatch::new();
     while source.next_batch(&mut batch)? {
-        let parsed = parse_batch(batch.lines(), ctx, &mut stream_state, contigs)?;
-        let mut rest = parsed.as_slice();
+        let mut rest = parse_batch(batch.lines(), ctx, &mut stream_state, contigs)?;
         while let Some(first) = rest.first() {
             let window = line_window(first);
             if let Some(contig_end) = state.needs_flush_before(window) {
-                state.flush_chunk(contig_end, cryptor, &mut on_window_chunk)?;
+                state.flush_chunk(contig_end, ctx, cryptor, &mut on_window_chunk)?;
             }
             // All lines up to the next window go to the samples in one pass.
             let count = rest.iter().take_while(|l| line_window(l) == window).count();
-            let (now, later) = rest.split_at(count);
+            let later = rest.split_off(count);
             state.active_windows.insert(window);
             state.current_window = Some(window);
-            state.note_coverage(now);
-            process_batch(now, ctx, true, &mut state.capsules, &mut state.run_states)?;
+            state.add_lines(rest, ctx)?;
             rest = later;
         }
     }
-    state.flush_chunk(true, cryptor, &mut on_window_chunk)?;
+    state.flush_chunk(true, ctx, cryptor, &mut on_window_chunk)?;
+    state.emit_queued(true, ctx, &mut on_window_chunk)?;
     state.finalize(cryptor)
 }
 

@@ -4,7 +4,7 @@
 use warptile_capsule::{CapsuleMode, WarpCapsuleData};
 use warptile_core::{
     AlleleFlags, CallabilityBand, CapsuleVariantRecord, ContigPloidyKind, CoreError, ExtTagValue,
-    LogHeteroplasmy, LogMicroVaf, PartitionKind, PloidyException, RefBlockAttrs,
+    GenotypeCall, LogHeteroplasmy, LogMicroVaf, PartitionKind, PloidyException, RefBlockAttrs,
     ReferenceBlockInterval,
 };
 
@@ -342,4 +342,30 @@ fn emit_alt_record(
 
 fn depth_fraction(alt_depth: Option<u32>, dp: u32) -> Option<f64> {
     (dp > 0).then(|| alt_depth.map(|ad| f64::from(ad) / f64::from(dp)))?
+}
+
+/// Record of a homozygous call of `alt` without sample values, which describes the allele itself.
+pub(super) fn allele_record(
+    site: &SiteContext,
+    alt: &PrecomputedAlt,
+    options: &VcfIngestOptions,
+) -> Result<Option<CapsuleVariantRecord>, CoreError> {
+    let copies = Some(alt.alt_idx_1based);
+    let fields = SampleFields {
+        gt: GenotypeCall::diploid(copies, copies, false),
+        ..SampleFields::default()
+    };
+    let mode = EmitMode {
+        options,
+        collapse_hom_ref: true,
+    };
+    let mut capsule = WarpCapsuleData::new(
+        options.base_callset_id,
+        options.base_subject_id,
+        options.modality,
+        options.mode,
+    );
+    let partition = PartitionKind::GermlineDiploid;
+    emit_alt_record(site, &fields, mode, alt, partition, &mut capsule)?;
+    Ok(capsule.records.pop())
 }

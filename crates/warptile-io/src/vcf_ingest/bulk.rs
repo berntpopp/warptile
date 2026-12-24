@@ -18,6 +18,7 @@ use super::bulk_parse::{
 use super::bulk_runs::{CallabilityRun, RefEvidence};
 use super::bulk_sparse::{RefPlan, SampleCells, SparseLine, scan_fixed_cells};
 use super::fields::SampleFields;
+use super::gt_cells::{GtCell, scan_gt_cells};
 use super::record::{
     EmitMode, SampleSink, apply_site_to_sample, is_witness_depth, ploidy_override,
 };
@@ -47,6 +48,42 @@ pub(super) struct LineContext<'a> {
     pub(super) header: &'a HeaderInfo,
     /// Word used in front of line numbers in errors.
     pub(super) unit: &'static str,
+    /// Keep genotype-only lines as [`SampleCells::Listed`] where possible.
+    pub(super) list_cells: bool,
+}
+
+impl ParsedLine<'_> {
+    /// Listed cells of a genotype-only line in compact form.
+    pub(super) fn listed_cells(&self) -> Option<&[GtCell]> {
+        match &self.samples {
+            SampleCells::Listed(cells) => Some(cells),
+            _ => None,
+        }
+    }
+
+    /// Detaches a line in compact form from its input buffer. `INFO` is dropped.
+    pub(super) fn detach(self) -> Option<ParsedLine<'static>> {
+        let SampleCells::Listed(cells) = self.samples else {
+            return None;
+        };
+        Some(ParsedLine {
+            number: self.number,
+            site: self.site,
+            info: "",
+            format: self.format,
+            sparse: self.sparse,
+            samples: SampleCells::Listed(cells),
+            fast_eligible: self.fast_eligible,
+            fast_alt_eligible: self.fast_alt_eligible,
+        })
+    }
+
+    /// Prepares a line in compact form for [`process_batch`].
+    pub(super) fn index_listed_cells(&mut self) {
+        if let (SampleCells::Listed(cells), Some(sparse)) = (&self.samples, &mut self.sparse) {
+            sparse.others = cells.iter().map(|c| c.sample).collect();
+        }
+    }
 }
 
 /// Parses a batch of lines: contig and ordering state sequentially, everything else in parallel.
@@ -103,8 +140,25 @@ fn finish_line<'a>(
         && !format.has_special_flags
         && site.old_to_new_allele.is_none();
     let fast_alt_eligible = fast_eligible && is_fast_alt_eligible(&site, &format, options);
+    let gt_only = fast_eligible && format.gt == Some(0) && format.keys == 1;
+    if gt_only
+        && ctx.list_cells
+        && let Some(tail) = sample_tail
+        && let Some((samples, sparse)) = list_cells(&site, tail, expected, options)?
+    {
+        return Ok(ParsedLine {
+            number,
+            site,
+            info: info_str,
+            format,
+            sparse: Some(sparse),
+            samples,
+            fast_eligible,
+            fast_alt_eligible,
+        });
+    }
     let fixed = sample_tail
-        .filter(|_| fast_eligible && format.gt == Some(0) && format.keys == 1)
+        .filter(|_| gt_only)
         .and_then(|tail| Some((tail, scan_fixed_cells(tail, expected)?)));
     let (samples, sparse) = if let Some((tail, others)) = fixed {
         let ploidy = ploidy_override(&site, 2)?;
@@ -134,6 +188,47 @@ fn finish_line<'a>(
         fast_eligible,
         fast_alt_eligible,
     })
+}
+
+/// Compact cells of a line whose plain diploid calls follow the standard ploidy and pass every
+/// quality filter; `None` for all other lines.
+fn list_cells(
+    site: &SiteContext,
+    tail: &str,
+    expected: usize,
+    options: &VcfIngestOptions,
+) -> Result<Option<(SampleCells<'static>, SparseLine)>, CoreError> {
+    let ploidy = ploidy_override(site, 2)?;
+    let evidence = RefEvidence::new(None, site.info_dp, ploidy, options);
+    if ploidy.is_some() || site.gvcf_non_ref.is_some() || !evidence.is_high_pass() {
+        return Ok(None);
+    }
+    let sparse = SparseLine {
+        evidence,
+        others: Vec::new(),
+    };
+    let cells = scan_gt_cells(tail, expected, site.alts.len());
+    Ok(cells.map(|cells| (SampleCells::Listed(cells), sparse)))
+}
+
+/// Applies `lines` to one sample, as [`process_batch`] does for all of them.
+pub(super) fn process_one_sample(
+    lines: &[ParsedLine<'_>],
+    ctx: LineContext<'_>,
+    sample: usize,
+    capsule: &mut WarpCapsuleData,
+    run: &mut CallabilityRun,
+) -> Result<(), CoreError> {
+    let mode = EmitMode {
+        options: ctx.options,
+        collapse_hom_ref: true,
+    };
+    let mut sink = SampleSink { capsule, run };
+    for line in lines {
+        process_sample(line, line.samples.get(sample), mode, &mut sink)
+            .map_err(|e| at_line(e, ctx.unit, line.number))?;
+    }
+    Ok(())
 }
 
 /// Converts `lines` into every sample's capsule and run state.

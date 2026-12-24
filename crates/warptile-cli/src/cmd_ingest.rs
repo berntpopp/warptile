@@ -130,6 +130,7 @@ async fn ingest_vcf_bulk_streaming(
 
     let stream_cfg = StreamingBulkConfig {
         storage_profile: params.storage_profile,
+        columnar: true,
         ..StreamingBulkConfig::default()
     };
     let cap_cryptor = if params.storage_profile.is_locus_only() {
@@ -162,8 +163,12 @@ async fn ingest_vcf_bulk_streaming(
                         session.insert(created)
                     };
                     sess.record_counts(chunk.record_count, chunk.ref_block_count);
-                    sess.compact_and_upload_window_chunk(engine, chunk.facts_by_stripe_window)
-                        .await?;
+                    sess.compact_and_upload_columns(
+                        engine,
+                        chunk.columns_by_stripe_window,
+                        chunk.facts_by_stripe_window,
+                    )
+                    .await?;
                     Ok::<(), CoreError>(())
                 })
             })?;

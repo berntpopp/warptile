@@ -422,7 +422,7 @@ fn parse_mod_u8(s: &str) -> Option<u8> {
 }
 
 /// Parses a `GT` string; `VCFv4.4+` allows a leading phasing separator.
-fn parse_gt_str(s: &str) -> Result<GenotypeCall, CoreError> {
+pub(super) fn parse_gt_str(s: &str) -> Result<GenotypeCall, CoreError> {
     let body = s.strip_prefix(['/', '|']).unwrap_or(s);
     let alleles = body
         .split(['/', '|'])

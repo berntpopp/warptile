@@ -5,6 +5,9 @@
 //! chunk facts and `.wtl` byte buffers while deferring the atomic MVCC CAS manifest commit until
 //! all windows and `.warp` capsules finish.
 
+#[path = "engine_bulk_columns.rs"]
+mod columns;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -559,7 +562,14 @@ impl BulkWindowIngestSession {
                 .collect::<Result<_, _>>()?
         };
         self.report.fact_and_compact_ms += t_compact.elapsed().as_secs_f64() * 1000.0;
+        self.upload_compacted(store, compacted).await
+    }
 
+    async fn upload_compacted(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+        compacted: Vec<CompactedWin>,
+    ) -> Result<usize, CoreError> {
         let t_upload = Instant::now();
         let mut tasks = Vec::with_capacity(compacted.len());
         for (stripe, window, generation, folded_lsn, encoded) in compacted {

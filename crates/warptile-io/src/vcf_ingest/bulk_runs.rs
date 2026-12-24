@@ -41,6 +41,11 @@ impl RefEvidence {
         }
     }
 
+    /// `true` for evidence of the highest band.
+    pub(super) const fn is_high_pass(self) -> bool {
+        matches!(self.band, CallabilityBand::Band3HighPass)
+    }
+
     pub(super) fn block(
         self,
         contig: ContigId,
@@ -113,12 +118,17 @@ impl CallabilityRun {
     /// Notes the deletions `capsule` gained since it held `before` of them.
     pub(super) fn note_deletions(&mut self, capsule: &WarpCapsuleData, before: usize) {
         for del in capsule.spanning_deletions.iter().skip(before) {
-            let end = match self.deleted_until {
-                Some((contig, end)) if contig == del.contig => end.max(del.end_0based_excl),
-                _ => del.end_0based_excl,
-            };
-            self.deleted_until = Some((del.contig, end));
+            self.note_deletion(del.contig, del.end_0based_excl);
         }
+    }
+
+    /// Notes a deletion of the sample that ends at `end`.
+    pub(super) fn note_deletion(&mut self, contig: ContigId, end: u32) {
+        let end = match self.deleted_until {
+            Some((old, until)) if old == contig => until.max(end),
+            _ => end,
+        };
+        self.deleted_until = Some((contig, end));
     }
 
     /// Records a no-call. Inside a deletion of the same sample it is stored as an uncallable block,
