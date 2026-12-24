@@ -54,6 +54,7 @@ fn scrub_section(section: &mut ModalitySection, shredded: &Bitmap, touched: &mut
     }
 
     section.spanning_deletions.scrub_subjects(shredded);
+    section.phase.scrub_subjects(shredded);
 
     for star in &mut section.stars {
         let het_hit = star.star_het.and(shredded);
@@ -159,6 +160,7 @@ fn compact_alleles(tile: &mut SuperTile) -> Result<(Vec<AlleleUid>, u32), CoreEr
                 false
             }
         });
+        section.phase.remap_alleles(lookup_new);
         section.heteroplasmy.retain_mut(|h| {
             if let Some(new_idx) = lookup_new(h.allele_idx) {
                 h.allele_idx = new_idx;

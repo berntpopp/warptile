@@ -36,6 +36,7 @@ mod range_read_eval;
 mod range_read_prefix;
 pub mod scrub;
 pub mod section;
+pub mod section_phase;
 mod section_wire;
 pub mod somatic;
 pub mod supertile;
@@ -93,10 +94,12 @@ pub use section::{
     SpanningDeletionBuilder, SpanningDeletionPlane, StarEntry, TargetedResolution, WitnessEntry,
     locus_an_summary, locus_an_summary_masked,
 };
+pub use section_phase::SectionPhase;
 pub use somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
 pub use supertile::{
-    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_SECTION_SUBTOC, FLAG_SOMATIC, LocusQuery, PlaneCensus,
-    SectionDirEntry, SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
+    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_PHASE, FLAG_SECTION_SUBTOC, FLAG_SOMATIC, LocusQuery,
+    PlaneCensus, SectionDirEntry, SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele,
+    WTL_HEADER_LEN,
 };
 pub use supertile_locus::{LocusSectionSlice, PloidyEntry, SitePosting};
 pub use supertile_view::SuperTileView;

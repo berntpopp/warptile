@@ -15,12 +15,10 @@ use crate::cascade::{CascadeConfig, CascadeCounts, CascadeResult, validate_prece
 use crate::cascade_full::evaluate_borrowed_full;
 use crate::cascade_kernel::{BorrowedModalityInputs, evaluate_borrowed_counts};
 use crate::inferred_stars::settle_and_borrow;
-use crate::range_read::strip_section_subtoc;
-use crate::section::{ModalitySection, SparseSectionScratch};
+use crate::section::SparseSectionScratch;
 use crate::section_wire::decode_sparse_inputs_from_wire;
 use crate::supertile::{
-    FLAG_HETEROPLASMY, FLAG_SECTION_SUBTOC, FLAG_SOMATIC, LocusQuery, SECTION_DIR_ENTRY_LEN,
-    SectionDirEntry, SuperTileHeader, TileAllele,
+    FLAG_SOMATIC, LocusQuery, SECTION_DIR_ENTRY_LEN, SectionDirEntry, SuperTileHeader, TileAllele,
 };
 use crate::supertile_toc::{ParsedToc, SoaOffsets, parse_toc_and_soa, read_chunk, read_le_u32};
 use crate::wirefmt::{expect_eof, to_usize};
@@ -425,29 +423,6 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
             .flatten()
     }
 
-    /// Lazily decodes a single `(stripe, modality)` [`ModalitySection`] on demand.
-    ///
-    /// # Errors
-    /// Returns wire or codec errors if the section payload is malformed.
-    pub fn decode_section(
-        &self,
-        stripe: SubjectStripeId,
-        modality: ModalitySlot,
-    ) -> Result<Option<ModalitySection>, CoreError> {
-        let Some(slice) = self.section_slice(stripe, modality) else {
-            return Ok(None);
-        };
-        let with_het = self.header.flags & FLAG_HETEROPLASMY != 0;
-        let body = strip_section_subtoc(slice, self.header.flags & FLAG_SECTION_SUBTOC != 0)?;
-        let mut cur = WireCursor::new(body);
-        let section = ModalitySection::decode_with_alleles(&mut cur, with_het, |idx| {
-            let a = self.allele(idx).ok().flatten()?;
-            Some((a.uid, a.pos_0based))
-        })?;
-        expect_eof(&cur, "ModalitySection")?;
-        Ok(Some(section))
-    }
-
     /// Lazily decodes the [`BoundaryIndex`] surrogate directory on demand.
     ///
     /// # Errors
@@ -525,7 +500,6 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
 
         let start_rank = self.first_section_rank_for(query.stripe)?;
         let window = self.window();
-        let has_subtoc = self.header.flags & FLAG_SECTION_SUBTOC != 0;
         let mut count = 0_usize;
         let mut rank = start_rank;
         while rank < self.toc.section_count && count < 8 {
@@ -543,7 +517,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
                 .as_bytes()
                 .get(s_off..s_end)
                 .ok_or_else(|| CoreError::Codec("section slice out of bounds".to_owned()))?;
-            let body = strip_section_subtoc(slice, has_subtoc)?;
+            let (body, _) = self.split_section(slice)?;
             if let Some(dst) = scratch.get_mut(count) {
                 decode_sparse_inputs_from_wire(
                     body,

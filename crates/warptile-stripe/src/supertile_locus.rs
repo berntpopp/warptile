@@ -16,8 +16,6 @@ use warptile_core::{
 use crate::bitset::StripeBitset;
 use crate::callability::decode_lazy_callability_at;
 use crate::planes_wire::{decode_common_block, lookup_rare_block, parse_wstp_full, slice_block};
-use crate::range_read::strip_section_subtoc;
-use crate::supertile::FLAG_SECTION_SUBTOC;
 use crate::supertile_view::SuperTileView;
 use crate::wirefmt::{check_local_bitmap, read_count};
 
@@ -330,7 +328,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         let Some(slice) = self.section_slice(stripe, modality) else {
             return Ok(None);
         };
-        let body = strip_section_subtoc(slice, self.header().flags & FLAG_SECTION_SUBTOC != 0)?;
+        let (body, _) = self.split_section(slice)?;
         decode_locus_slice_from_wire(
             body,
             stripe,
