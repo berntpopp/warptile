@@ -66,7 +66,7 @@ type Counts = BTreeMap<String, (u64, u64, u64)>;
 
 fn summary(store: &Store) -> Counts {
     let mut out = Counts::new();
-    for contig in ["chr1", "chrX", "chrM"] {
+    for contig in ["chr1", "chrX", "chrY", "chrM"] {
         let path = store.path("summary.tsv");
         let args = ["--mode", "summary", "--contig", contig, "--out", &path];
         store.run("query", &args);
@@ -107,6 +107,26 @@ fn exported(store: &Store) -> Vec<String> {
         format!("{} {} {} {}", f[1], f[3], f[4], gts.join(" "))
     };
     records.map(row).collect()
+}
+
+/// A genotype tells the ploidy, whatever the karyotype and the other record at the position say.
+#[test]
+fn the_karyotype_does_not_change_called_copies() {
+    let rows = ["chrY 5000000 A C 0 1 0/1", "chrY 5000000 A G 0/1 ./. 1"];
+    for karyotype in ["xx", "xo", "xy"] {
+        for mode in MODES {
+            let mode = [mode, &["--karyotype", karyotype]].concat();
+            let store = load(&[rows.to_vec()], &mode);
+            for context in ["loaded", "compacted"] {
+                let counts = summary(&store);
+                let context = format!("{mode:?} {context}");
+                // bcftools +fill-tags: 1 + 1 + 2 and 2 + 0 + 1 called alleles.
+                assert_eq!(counts["chrY 5000000 A C"], (2, 4, 0), "{context}");
+                assert_eq!(counts["chrY 5000000 A G"], (2, 3, 0), "{context}");
+                store.run("compact", &["--force"]);
+            }
+        }
+    }
 }
 
 /// Four samples delete 201..=204 with 2, 2, 1 and 0 called or deleted copies.
