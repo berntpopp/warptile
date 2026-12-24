@@ -135,10 +135,10 @@ impl WindowSummary {
         let raw = zstd::bulk::decompress(packed, raw_len)
             .map_err(|e| CoreError::Codec(format!("decompress window summary: {e}")))?;
         let mut r = WireCursor::new(&raw);
-        // Every element takes at least one byte, which bounds the allocations below.
-        let read_len = |r: &mut WireCursor<'_>| -> Result<usize, CoreError> {
+        // The least size of an element bounds the allocations below.
+        let read_len = |r: &mut WireCursor<'_>, min_bytes: usize| -> Result<usize, CoreError> {
             let len = to_usize(r.read_varint_u64()?, "window summary count")?;
-            if len > r.remaining() {
+            if len > r.remaining() / min_bytes {
                 return Err(CoreError::Codec("window summary is truncated".to_owned()));
             }
             Ok(len)
@@ -148,23 +148,25 @@ impl WindowSummary {
         let listed = r.read_array()?;
         let modalities = r.read_u8()?;
         let mut subjects = Vec::new();
-        for _ in 0..read_len(&mut r)? {
+        for _ in 0..read_len(&mut r, 5)? {
             let stripe = SubjectStripeId(r.read_u32()?);
-            let words = (0..read_len(&mut r)?)
+            let words = (0..read_len(&mut r, 8)?)
                 .map(|_| r.read_u64())
                 .collect::<Result<_, _>>()?;
             subjects.push(StripeSubjects { stripe, words });
         }
-        let mut distinct = Vec::with_capacity(read_len(&mut r)?);
-        for _ in 0..distinct.capacity() {
+        let distinct_count = read_len(&mut r, SiteCounts::FIELDS + 8)?;
+        let mut distinct = Vec::with_capacity(distinct_count);
+        for _ in 0..distinct_count {
             let mut counts = [0_u64; SiteCounts::FIELDS];
             for value in &mut counts {
                 *value = r.read_varint_u64()?;
             }
             distinct.push(SiteCounts::new(counts, f64::from_bits(r.read_u64()?)));
         }
-        let mut row_of = Vec::with_capacity(read_len(&mut r)?);
-        for _ in 0..row_of.capacity() {
+        let row_count = read_len(&mut r, 1)?;
+        let mut row_of = Vec::with_capacity(row_count);
+        for _ in 0..row_count {
             let row = r.read_varint_u64()?;
             let known = usize::try_from(row).is_ok_and(|i| i < distinct.len());
             row_of.push(u32::try_from(row).ok().filter(|_| known).ok_or_else(|| {
@@ -395,5 +397,41 @@ const fn karyotype_code(karyotype: SexKaryotype) -> u8 {
         SexKaryotype::XXY => 4,
         SexKaryotype::XYY => 5,
         SexKaryotype::Unknown => 0,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The encoded summary whose body ends with `counts` claimed distinct counts and `padding`.
+    fn claiming(counts: u64, padding: usize) -> Vec<u8> {
+        let mut raw = WireWriter::new();
+        raw.write_raw(&[0; 97]);
+        raw.write_varint_u64(0);
+        raw.write_varint_u64(counts);
+        raw.write_raw(&vec![0; padding]);
+        let raw = raw.into_bytes();
+        let mut body = WireWriter::new();
+        body.write_u64(len_u64(raw.len(), "test").unwrap());
+        body.write_raw(&zstd::bulk::compress(&raw, 1).unwrap());
+        encode_frame(MAGIC_WINDOW_SUMMARY_V1, body.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn counts_beyond_the_data_are_refused_before_allocating() {
+        let entry = SiteCounts::FIELDS + 8;
+        // Three entries and the empty row list.
+        assert_eq!(
+            WindowSummary::decode(&claiming(3, 3 * entry + 1))
+                .unwrap()
+                .distinct
+                .len(),
+            3
+        );
+        // As many entries as bytes used to be accepted, at about a hundred bytes of memory each.
+        let err = WindowSummary::decode(&claiming(1000, 1000)).unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
     }
 }
