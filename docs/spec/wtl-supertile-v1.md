@@ -9,7 +9,7 @@ cross-platform **portable Roaring** format:
 - **Container & sidecar fields** (`warptile-stripe/src/wirefmt.rs`,
   `warptile-catalog/src/deletion_vectors.rs`) prefix each portable Roaring
   payload with a **`u32` LE byte length**.
-- **Embedded `warptile-codec` bitplanes** (`WBSI`, `WSDP`, `WCMP` subset planes;
+- **Embedded `warptile-codec` bitplanes** (`WBS*`, `WSDP`, `WCMP` subset planes;
   `warptile-codec/src/wire_ext.rs`) run-optimize and prefix each portable
   Roaring payload with an **unsigned LEB128 varint byte length**.
 
@@ -29,13 +29,16 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Disjoint Somatic Partition | `WSOM\x01\x00\x00\x00` (`MAGIC_SOMATIC_V1`) | `8 B` | `warptile-stripe/src/somatic.rs` |
 | Detached Sub-Column (`.wtl.col`) | `WCOL\x01\x00\x00\x00` (`MAGIC_COLUMN_V1`) | `8 B` | `warptile-stripe/src/columns.rs` |
 | Sparse Rank Cell Overlay | `WOVL\x01\x00\x00\x00` (`MAGIC_OVERLAY_V1`) | `8 B` | `warptile-stripe/src/columns.rs` |
-| Tile Auxiliary Fidelity Cell | `WAUX\x02\x00\x00\x00` (`MAGIC_TILE_AUX_V2`, v1 JSON fallback) | `8 B` | `warptile-catalog/src/{frame,tile_aux}.rs` |
+| Tile Auxiliary Fidelity Cell | `WAUX\x04\x00\x00\x00` (`MAGIC_TILE_AUX_V4`; `\x01`..`\x03` read only) | `8 B` | `warptile-catalog/src/{tile_aux,tile_aux_wire,tile_aux_wire_v4}.rs` |
+| Detached Dosage Column | `WDSG\x01\x00\x00\x00` (`MAGIC_DOSAGE_COL_V1`) | `8 B` | `warptile-stripe/src/dosage_column.rs` |
+| Section Sub-TOC | `WSEC` (`SECTION_SUBTOC_TAG`) | `4 B` | `warptile-stripe/src/range_read.rs` |
+| Compressed Plane Block | `WZB\x01` (`PLANE_BLOCK_ZSTD_MAGIC` + version) | `4 B` | `warptile-codec/src/zstd_block.rs` |
 | Annotation Table (`.wtl.ann`) | `WANN\x01\x00\x00\x00` (`MAGIC_ANNOTATION_V1`) | `8 B` | `warptile-stripe/src/annotation.rs` |
 | Root MVCC Catalog Manifest | `WMNF\x01\x00\x00\x00` (`MAGIC_MANIFEST_V1`) | `8 B` | `warptile-catalog/src/manifest.rs` |
 | Catalog KV Partition (`.kvp`) | `WKVP\x01\x00\x00\x00` (`MAGIC_KV_PARTITION_V1`) | `8 B` | `warptile-catalog/src/{frame,partitions}.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
-| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBSI` / `WSDP` / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
+| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` (`WBS2`, `WBSI` read only) / `WSDP` / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
 
 ## 2. `.wtl` Layout, `WTOC` Directory & Zero-Copy `SuperTileView<B>`
 
@@ -66,7 +69,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | --- | --- | --- | --- |
 | `0` | `8` | `magic` | `MAGIC_WTL_V1` (`WTL1\x01\x00\x00\x00`) |
 | `8` | `2` | `contig_id` | `ContigId(u16)` (`0xFFFF` for `GRAPH_CONTIG`) |
-| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`); bits `2..16` must be `0` |
+| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`); bits `3..16` must be `0` |
 | `12` | `4` | `window_idx` | `64 kb` window index (`start = window_idx * 65536`) |
 | `16` | `4` | `stripe_group` | `SubjectStripeId / 256` (`u32`) |
 | `20` | `2` | `stripe_count` | Distinct active stripes in this tile (`u16`, `<= 256`) |
@@ -115,8 +118,27 @@ Section payloads begin contiguously at
 without allocating directory vectors. Single-locus queries (`query_locus_counts`,
 `query_locus_an`) binary-search the on-wire `SoA` columns in $O(\log A)$ and the
 16-byte section directory in $O(\log S)$, slicing only the queried stripe's
-modalities and lazily decoding only the touched `4 kb` `WBSI` sub-block and
+modalities and lazily decoding only the touched `4 kb` `WBS3` sub-block and
 target `WCMP`/`WRAR` genotype block.
+
+### 2.4 Section Sub-TOC (`WSEC`)
+
+When `FLAG_SECTION_SUBTOC` is set, which the writer always does, every germline
+section starts with these 32 bytes, so that a range reader can fetch single parts.
+Offsets are relative to the start of the section, sub-TOC included. Tiles without
+the flag have no sub-TOC and start directly with Section 5.
+
+| Offset | Size | Field | Description |
+| --- | --- | --- | --- |
+| `0` | `4` | `tag` | `WSEC` |
+| `4` | `1` | `version` | `1` |
+| `5` | `3` | `reserved` | `0` |
+| `8` | `8` | `callability_off`, `callability_len` | Item 3 of Section 5; `callability_off >= 32` |
+| `16` | `8` | `sites_off`, `sites_len` | Item 4 of Section 5, length prefix included |
+| `24` | `8` | `tail_off`, `tail_len` | Items 5 to 8 of Section 5 |
+
+All fields are `u32`. The three parts are contiguous in this order; items 1 and 2 of
+Section 5 lie between the sub-TOC and `callability_off`.
 
 ## 3. Slim `16 B` `COITree` Boundary Surrogate Directory (`BoundaryIndex`)
 
@@ -157,7 +179,7 @@ from `(A, toc_flags)`):
 | --- | --- | --- | --- |
 | `1` | `coord_col` | `24` if `TOC_UNIFORM_COORD`, else `24 * A` | Hoisted single 24-byte `CoordSystemDigest` when uniform across the tile, or per-allele `[u8; 24]` |
 | `2` | `pos_col` | `4 * A` | `pos_0based` (`u32 LE`) per allele index `0..A` |
-| `3` | `vrs_col` | `24 * A` | GA4GH VRS `sha512t24u` `vrs_digest` (`[u8; 24]`) per allele |
+| `3` | `vrs_col` | `24 * A` | `digest` part of the `AlleleUid` (`[u8; 24]`) per allele. Uses the GA4GH `sha512t24u` function on Warptile's own preimage, so it is not a VRS identifier (`warp-capsule-v1.md`, Section 5.2) |
 | `4` | `skey_col` | `16 * A` | Big-endian `LocusAnchor::sort_key` (`[u8; 16]`) per allele |
 | `5` | `pos_perm` | `0` if `TOC_POS_SORTED`, else `4 * A` | `u32 LE` allele indices sorted by `(pos_0based, allele_idx)` for `alleles_at_pos` |
 | `6` | `vrs_perm` | `0` if `TOC_VRS_SORTED`, else `4 * A` | `u32 LE` allele indices sorted by `(vrs_digest, anchor_sort_key, coord_system)` for `allele_index` |
@@ -172,22 +194,10 @@ exact sequence:
    (window-relative offsets `0..65536` failing mappability or site QC).
 2. **Targeted Resolution Masks**:
    `targeted_count: u32 | targeted_count × (pos_0based: u32, resolved: u32-len Portable Roaring)`.
-3. **Complement-Polarity BSI `CallabilityPlane` (`WBSI`)**:
-   `window (contig: u16, window_idx: u32) | u32-len WBSI payload` (see Section 6.1).
-4. **Site Planes Container (`WSTP`)**:
-   `u32-len` payload starting with `"WSTP"` (`4 B`):
-   - `order_flags: u8` (`bit 0 = FLAG_ORDER_ASCENDING = 0x01`; bits `1..8` must be `0`).
-     When `FLAG_ORDER_ASCENDING == 0`, followed by
-     `site_order_count: u32 | site_order_count × allele_idx: u32`.
-   - `empty_count: u32 | empty_count × allele_idx: u32` (strictly ascending
-     zero-carrier sites).
-   - `common_block_count: u32 | common_block_count × (first_key: u32, last_key: u32, offset: u32, len: u32) | u32-len common_payload`
-     (concatenated `WCMP` `CommonPlaneBlock`s chunked every
-     `PBWT_BLOCK_SITES = 32` common sites; see Section 6.3).
-   - `rare_site_count: u32`, followed (iff `rare_site_count > 0`) by
-     `ceil(rare_site_count / 8)` bytes of `gq_presence` flags (bit `i % 8` of
-     byte `i / 8` is `1` when rare site `i` carries `GQ` bins) and
-     `u32-len rare_payload` (`WRAR` stream; see Section 6.4).
+3. **Complement-Polarity BSI `CallabilityPlane` (`WBS3`)**:
+   `window (contig: u16, window_idx: u32) | u32-len WBS3, WBS2 or WBSI payload`
+   (see Section 6.1).
+4. **Site Planes Container (`WSTP`)**: `u32-len` payload, see Section 5.1.
 5. **Spanning Deletions (`WSDP` + Point `StarEntry`s)**:
    `u32-len WSDP payload` (Section 6.2) followed by
    `star_count: u32 | star_count × (pos_0based: u32, star_het: u32-len Portable Roaring, star_hom: u32-len Portable Roaring)`.
@@ -200,17 +210,71 @@ exact sequence:
    in `SuperTileHeader`):
    `count: u32 | count × (allele_idx: u32, local: u16, LogHeteroplasmy: u8)` (`7 B` each).
 
+### 5.1 Site Planes Container (`WSTP`)
+
+`"WSTP" | flags: u8 | dir_len: u32 | dir | common_payload | rare_payload`, where
+`flags` has these bits and all others must be `0`:
+
+- `0x01` (`FLAG_ORDER_ASCENDING`): sites are in ascending `allele_idx` order.
+- `0x02` (`FLAG_SPLIT_DIR`): the layout above. Always written now.
+- `0x04` (`FLAG_BLOCK_ZSTD`, needs `0x02`): blocks may use the `WZB` envelope, and
+  rare `GQ` nibbles use the bin table of Section 6.4. Without it no block may be
+  compressed and nibbles use the older linear scale.
+
+The writer sets `0x04`, except when it rewrites a section read from a tile without
+it: the old `GQ` values have no exact bin in the new table, so the section stays in
+the old scale. One section never mixes both.
+
+`dir` holds, in order (a block entry is `first_key: u32, last_key: u32, offset: u32,
+len: u32`, with offsets relative to the payload and keys being `allele_idx`):
+
+1. If not `0x01`: `site_order_count: u32 | count × allele_idx: u32`.
+2. `empty_count: u32 | count × allele_idx: u32`: sites without carriers, ascending.
+3. `common_block_count: u32 | count × block entry | common_payload_len: u32`. Each
+   block is a `WCMP` `CommonPlaneBlock` (Section 6.3) of at most
+   `PBWT_BLOCK_SITES = 32` sites. Its `universe` is the highest active or carrier
+   local ID of the section plus one (at least `1`); older files use `65536`. Readers
+   take it from the block.
+4. `rare_site_count: u32`. If it is not `0`: `ceil(rare_site_count / 8)` bytes of
+   `gq_presence` (bit `i % 8` of byte `i / 8` is set when rare site `i` has `GQ`),
+   `rare_block_count: u32 | count × block entry | rare_payload_len: u32`. Each block
+   is one bare `RareMiniBlock` (Section 6.4) without the `WRAR` wrapper.
+
+**`WZB` envelope** (`zstd_block.rs`): `"WZB" | 1: u8 | raw_len: u32 | Zstd frame`,
+used per block only when it is smaller than the plain block. `raw_len` is at most
+`16 MiB` for a common block and `32 KiB` for a rare one. A plain block cannot start
+with `WZB`: a common block starts with `WCMP`, and a rare block with a `u16` site
+count far below `WZ`.
+
+**Without `FLAG_SPLIT_DIR`** (first version, read only) the payload is
+`"WSTP" | flags: u8`, item 1 if needed, item 2, `common_block_count: u32 | block
+entries | u32-len common_payload`, then `rare_site_count: u32` and, if not `0`,
+`gq_presence` and a `u32-len` `WRAR` stream.
+
 ## 6. Embedded `warptile-codec` Plane Formats
 
-### 6.1 `ComplementBsiWindow` (`WBSI`, `callability_bsi.rs`)
+### 6.1 `ComplementBsiWindow` (`WBS3`, `WBS2`, `WBSI`, `callability_bsi/`)
 
 Encodes 2-bit `CallabilityBand` (`0..=3`, `plane0 = band & 1`, `plane1 = band >> 1`)
 across `SUBBLOCKS_PER_WINDOW = 16` sub-blocks of `SUBBLOCK_SIZE_BP = 4096` bp.
-Out-of-scope windows encode to **`0` bytes**; in-scope windows encode:
+Out-of-scope windows encode to **`0` bytes**. In-scope windows encode as below,
+where `N = popcnt(present_mask)`:
 
-`"WBSI" (4 B) | active (varint-len Portable Roaring) | present_mask (u16, nonzero, bit i = sub-block i in scope) | popcnt(present_mask) × u32-len BsiSubBlock`
+| Tag | Layout | Status |
+| --- | --- | --- |
+| `WBS3` | `"WBS3" \| active \| present_mask \| N × len: u32 \| N × enveloped body` | written |
+| `WBS2` | `"WBS2" \| active \| present_mask \| N × len: u32 \| N × body` | read only |
+| `WBSI` | `"WBSI" \| active \| present_mask \| N × (len: u32 \| body)` | read only |
 
-Each `BsiSubBlock` payload contains:
+`active` is a varint-len Portable Roaring bitmap and `present_mask` a nonzero `u16`
+whose bit `i` says that sub-block `i` is in scope. A `WBS3` body is wrapped in
+`0: u8 | raw` or, when smaller, `1: u8 | raw_len: u32 | Zstd frame` (`raw_len` at
+most `64 MiB`).
+
+A body has the same three items in every version. `WBSI` and `WBS2` store each
+subject set as varint-len Portable Roaring; `WBS3` stores it as a tagged set:
+`0` empty; `1 | varint count | count × varint gap` (first absolute, others `> 0`,
+used below `512` subjects); `2 | varint-len Portable Roaring`.
 
 1. `polarity_flags: u8` (`0..=3`; bit `0` = `is_complement[0]`, bit `1` = `is_complement[1]`):
    - Checkpoints default to **uncallable deficit polarity** (`bit k == 0`):
@@ -220,12 +284,12 @@ Each `BsiSubBlock` payload contains:
      written directly (`raw_k = stored[k]` if `bit k == 1`, else
      `active XOR stored[k]`), keeping both high-coverage and low-mappability
      regions sparse.
-2. `stored[0]` (varint-len Portable Roaring) | `stored[1]` (varint-len Portable Roaring),
-   each verified `⊆ active`.
+2. `stored[0] | stored[1]` (subject sets), each verified `⊆ active`.
 3. `transitions` (`timeline.rs`):
-   `transition_count: varint | transition_count × (gap: varint > 0, plane_mask: u8 ∈ 1..=3, [delta0: varint-len Portable Roaring if mask & 1], [delta1: varint-len Portable Roaring if mask & 2])`,
+   `transition_count: varint | transition_count × (gap: varint > 0, plane_mask: u8 ∈ 1..=3, [delta0: subject set if mask & 1], [delta1: subject set if mask & 2])`,
    where offsets accumulate from `subblock_idx * 4096` and lie strictly inside
-   `(subblock_start, subblock_start + 4096)`.
+   `(subblock_start, subblock_start + 4096)`. A delta is XORed onto the plane from
+   that position on, and is `⊆ active`.
 
 ### 6.2 `SpanningDeletionPlane` (`WSDP`, `callability_bsi/spanning.rs`)
 
@@ -233,8 +297,9 @@ Empty planes encode to **`0` bytes**. Non-empty planes encode:
 
 `"WSDP" (4 B) | 16 × (star_het_checkpoint: varint-len Portable Roaring, star_hom_checkpoint: varint-len Portable Roaring, transitions)`
 
-using the exact Section 6.1 `transitions` wire encoding. Checkpoints enforce
-`star_het ∩ star_hom == ∅` (two overlapping heterozygous deletions on distinct
+using the Section 6.1 `transitions` encoding with Portable Roaring sets (as in
+`WBSI`). `star_het ∩ star_hom == ∅` must hold for every checkpoint and after every
+transition; decoding fails otherwise, since `AN` would count a subject twice (two overlapping heterozygous deletions on distinct
 haplotypes coalesce to `star_hom` `*/*`).
 
 ### 6.3 `CommonPlaneBlock` (`WCMP`, `k_stripe >= 512`, `common_plane.rs`)
@@ -283,6 +348,8 @@ with a 1-byte mode tag choosing the smallest representation:
 Implemented in `crates/warptile-codec/src/rare_plane/{mod,miniblock_v2,planes_v2}.rs`.
 Top-level container:
 
+(first `WSTP` version only; the split layout stores the mini-blocks directly)
+
 `"WRAR" (4 B) | block_count: varint | block_count × (first_key: u32, last_key: u32, offset: u32, len: u32) (16 B) | concatenated RareMiniBlock v2 payloads`
 
 Each `RareMiniBlock` v2 is strictly `< 32 KiB` (`MAX_RARE_MINIBLOCK_BYTES = 32_768`;
@@ -325,9 +392,10 @@ padding across attribute planes):
    global carrier rank `0..total_carriers`): per 2-bit mode in `attr_flags`,
    `0 = AllFalse` (`0 B`), `1 = AllTrue` (`0 B`), `2 = Packed`
    (`ceil(total_carriers / 8) B`, trailing bits `0`).
-6. **`gq`** cross-site nibble stream (`GQ_NIBBLE_STEP = 5`,
-   `nibble = min(gq / 5, 15)`, `dequantize = nibble * 5`, keeping `GQ = 20` and
-   `GQ = 30` exact): `gq_mode == 1` writes `1` constant nibble byte `0..=15`
+6. **`gq`** cross-site nibble stream. With `FLAG_BLOCK_ZSTD` (Section 5.1) nibble
+   `i` means `GQ_BIN_FLOORS[i]` of `[0, 1, 3, 5, 8, 10, 13, 15, 20, 25, 30, 40, 50,
+   60, 80, 99]`, the largest floor not above `GQ`. Without the flag it means `5 * i`
+   (written as `min(GQ / 5, 15)`). `gq_mode == 1` writes `1` constant nibble byte `0..=15`
    (used when `total_carriers >= 3` and uniform); `gq_mode == 0` writes
    `ceil(total_carriers / 2)` packed bytes (low nibble = even rank, high nibble
    = odd rank, odd padding nibble `0`).
@@ -376,13 +444,65 @@ is `cell_offset(allele_row, local) = (allele_row << 16) | u32::from(local.0)`
     `WarptileEngine::swap_detached_column` validates pre-framed `.wtl.col`
     payloads and writes them directly (`raw_passthrough = true`, `PutMode::Create`)
     without re-wrapping; raw cell bytes are wrapped once in `CustomBytes`.
-- **`TileAuxData` (`WAUX\x02\x00\x00\x00`)**: Optional lossless compaction
-  fidelity cell stored at offset `0` of a single-framed `.wtl.col`
-  (`field_id = FieldId::ANNOTATION_BASE = 1024`, `kind = CustomBytes`), framed as
-  `MAGIC_TILE_AUX_V2 (8 B) | zstd_len: u64 | Zstd(grouped binary exact_call_attrs + band0_intervals + optional tail) | body_crc32: u32`
-  (decoders retain backward-compatible fallback for v1 JSON `WAUX\x01\x00\x00\x00`).
+- **`TileAuxData` (`WAUX`)**: exact values that the tile itself quantizes or drops,
+  stored at offset `0` of a `.wtl.col` with `field_id = 1024` and
+  `kind = CustomBytes`. See Section 8.1.
+- **`DosageColumn` (`WDSG`)**: imputed `DS`/`GP`. See Section 8.2.
 - **`RankCellOverlay`**:
   `MAGIC_OVERLAY_V1 (8 B) | field_id: u32 | generation: u64 | coverage: u32-len Portable Roaring | count: u32 | count × u32-len-prefixed bytes | crc32: u32`.
+
+### 8.1 `TileAuxData` Versions
+
+The cell is `"WAUX" | version: u8 | 0 0 0 | body_len: u64 | body | crc32(body): u32`.
+Version 4 is written; versions 1 to 3 are read. In versions 2 to 4 the body is one
+Zstd frame of the content below, in version 1 it is JSON. `shuffled` means that all
+first bytes of the elements come first, then all second bytes, and so on.
+
+**Version 4** (`tile_aux_wire_v4.rs`):
+
+1. `flags: u8` (`0x01` = multi-byte lanes are shuffled; always set by the writer)
+   `| group_count: u32 | total_calls: u32`.
+2. `group_count ×` header, ascending by `(modality, allele_uid)`:
+   `modality: u8 | allele_uid: 64 B | count: u32 | gflags: u8 | [gq: u8 if 0x01]`.
+   `gflags`: `0x01` all calls share `gq`, `0x02` all heterozygous, `0x04` all
+   homozygous ALT.
+3. `total_calls × u16` shuffled `local` deltas; each group starts again from `0`.
+4. `u32-len` bytes of `gq`, one per call of the groups without `0x01`.
+5. `u32-len` homozygous bits of the groups without `0x02` and `0x04`: bit `i % 8` of
+   byte `i / 8`, each group starting at a new byte.
+6. Uncallable intervals: `count: u32 | count × modality: u8`, then lanes `local: u16`,
+   `start: u32`, `end: u32`, all shuffled.
+7. Spanning deletion facts: `count: u32`, and if not `0`:
+   `dict_count: u32 | dict_count × allele_uid: 64 B`, then lanes `subject: u64`
+   (shuffled), `modality | hom << 7: u8`, `start: u32`, `end: u32`, `dict index: u32`
+   (shuffled).
+8. `u32-len` JSON object `{zero_dosage_calls, extra_somatic}`, length `0` if both are
+   empty.
+
+**Version 3** has items 1 and 2 without `gflags` and `gq`, item 3, `total_calls`
+bytes `gq`, `total_calls` bytes `hom`, item 6, and a JSON tail that also has
+`star_facts`. **Version 2** is unshuffled: `group_count: u32`, per group
+`modality: u8 | allele_uid | count: u32 | count × (varint local delta, gq: u8, hom:
+u8)`, then `count: u32 | count × (modality: u8, local: u16, start: u32, end: u32)`,
+and the tail of version 3.
+
+### 8.2 `DosageColumn`
+
+`MAGIC_DOSAGE_COL_V1 (8 B) | raw_len: u32 (<= 128 MiB) | Zstd frame | crc32: u32`,
+the checksum covering everything before it. The content is `window: 6 B | stripe: u32
+| field_id: u32 | generation: u64 | allele_count: u32`, then per allele
+`allele_idx: u32 | mode: u8 | has_gp: u8 | count: u32` and:
+
+- `mode = 0x80` (sparse): `count × local: u16` (shuffled), `count × ds: u8`, and if
+  `has_gp` a `ceil(count / 8)`-byte mask of the entries with `GP`, followed by their
+  `GP` triples `3 × u8` (shuffled);
+- `mode = 0x81` (dense): `count × ds: u8` for local IDs `0..count`, and if `has_gp`
+  `count` triples (shuffled); a triple of zeros is missing.
+
+`ds` is `DS * 100` (`0..=200`) or `255` for missing; a triple sums to `255`. Modes
+`0` and `1` are older unshuffled forms: sparse entries are
+`local: u16 | ds: u8 | [has: u8 if has_gp] | [3 × u8 if has]`, and dense ones
+equal `0x81` with plain triples. They are read only.
 
 ## 9. Co-Partitioned `AlleleAnnotationTable` (`.wtl.ann`, `WANN\x01`)
 
@@ -413,7 +533,7 @@ $$\text{Callable}(m) = \text{AssayScope}_m \land \text{SampleRefPass}_m \land \t
 
 $$\text{effective}_m = (\text{Callable}(m) \land \text{cohort\_mask}) \land \neg\text{claimed}, \qquad \text{claimed} \leftarrow \text{claimed} \lor \text{effective}_m$$
 
-Standalone `WBSI` + `WSDP` queries (`locus_an_summary_masked`) evaluate `AN` and
+Standalone callability + `WSDP` queries (`locus_an_summary_masked`) evaluate `AN` and
 `*` allele counts via vectorized Roaring `Bitmap::and_cardinality` intersections
 against precompiled `LocusPloidyMasks` (`UniformDiploid`, `UniformHaploid`, or
 `Masked { haploid, diploid, extra }`), guaranteeing $\le 1$ genotype per human
