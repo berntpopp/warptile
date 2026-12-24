@@ -1,6 +1,6 @@
 //! End-to-end Wave 5 CLI integration tests:
 //! - `--profile locus-bcf`: `init`, `ingest --bulk-load`, `inspect`, `an`, `query --mode summary`,
-//!   `prs`, `gwas`, `export --format vcz`, `export --callset-id` locus-only error, and
+//!   `prs`, `gwas`, `export --format vcz`, `export --callset-id` from tiles, and
 //!   `delete --shred-subject` (`gc_deleted_objects > 0`, 0 `.blob` files under `data/packs/`).
 //! - `--profile locus-gt`: 0 `.blob` files AND 0 `.wtl.col` files, with exact `AN`/`AC` parity
 //!   against `clinical-dual`.
@@ -217,9 +217,9 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
     let ds = read_vcz_store(&vcz_dir).expect("read exported VCZ");
     assert_eq!(ds.variants.len(), 3);
 
-    // 8. export --callset-id fails with a clear locus-only error.
-    let bad_vcf = tmp.path().join("single.vcf");
-    let err_msg = run_warptile_err(&[
+    // 8. export --callset-id reads the genotypes of that sample from the tiles.
+    let single = tmp.path().join("single.vcf");
+    let single_args = [
         "export",
         "--store",
         store_str,
@@ -228,11 +228,27 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
         "--callset-id",
         "1",
         "--output",
-        bad_vcf.to_str().unwrap(),
-    ]);
-    assert!(
-        err_msg.contains("locus-only") && err_msg.contains(".warp capsule"),
-        "expected clear locus-only error message, got: {err_msg}"
+        single.to_str().unwrap(),
+    ];
+    let single_out = run_warptile(&single_args);
+    assert!(single_out["source"].as_str().unwrap().starts_with("tiles"));
+    let text = fs::read_to_string(&single).unwrap();
+    let alice: Vec<(&str, &str)> = text
+        .lines()
+        .filter(|l| !l.starts_with("##"))
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f[1], f[9].split(':').next().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        alice,
+        [
+            ("POS", "ALICE"),
+            ("100", "0/1"),
+            ("200", "0/0"),
+            ("70000", "0/1")
+        ]
     );
 
     // 9. delete --shred-subject 1 reports gc_deleted_objects > 0 and prunes S1 singleton.
@@ -240,6 +256,8 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
     assert_eq!(del_out["status"], "deleted");
     assert_eq!(del_out["newly_shredded"], true);
     assert_eq!(del_out["pruned_alleles"], 1);
+    let err_msg = run_warptile_err(&single_args);
+    assert!(err_msg.contains("active callset 1"), "{err_msg}");
     assert!(
         del_out["gc_deleted_objects"].as_u64().unwrap() > 0,
         "expected gc_deleted_objects > 0 from shred_and_scrub_subject_detailed, got: {del_out}"

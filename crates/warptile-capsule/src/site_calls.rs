@@ -371,7 +371,7 @@ mod tests {
         }
         calls.finish(100_000).unwrap();
         assert!(calls.stream.len() < 10);
-        assert_eq!(calls.calls().filter(Result::is_ok).count(), 100_000);
+        assert_eq!(calls.calls().flatten().count(), 100_000);
     }
 
     #[test]
