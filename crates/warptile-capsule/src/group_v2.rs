@@ -16,15 +16,16 @@ use std::collections::HashMap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, LocusAnchor,
+    RefBlockAttrs,
 };
 
 use crate::format::CapsuleMode;
 use crate::group::{DecodedGroup, GroupInput, GroupRecords};
 use crate::group_v2_lossless::{decode_lossless_lanes, encode_lossless_lanes};
 use crate::group_v2_quant::{
-    decode_quantized_lanes, decode_ref_blocks_v2, decode_spanning_and_witnesses,
-    encode_quantized_lanes, encode_ref_blocks_v2, encode_spanning_and_witnesses, pack_nibbles,
-    unpack_nibbles,
+    decode_quantized_lanes, decode_ref_attrs, decode_ref_blocks_v2, decode_spanning_and_witnesses,
+    encode_quantized_lanes, encode_ref_attrs, encode_ref_blocks_v2, encode_spanning_and_witnesses,
+    pack_nibbles, unpack_nibbles,
 };
 use crate::record_codec::{
     TAG_GRAPH_SNARL, TAG_LINEAR_INDEL, TAG_LINEAR_OTHER, TAG_REGION_REPEAT, decode_payload,
@@ -44,11 +45,14 @@ const GFLAG_SINGLE_COORD: u8 = 0x02;
 const GFLAG_HAS_EXPLICIT_UIDS: u8 = 0x04;
 const GFLAG_UNIFORM_FLAGS: u8 = 0x08;
 const GFLAG_REF_UNSIGNED: u8 = 0x10;
+/// A ref-block attribute lane (missing quality, ploidy, evidence scope) follows the block lanes.
+const GFLAG_REF_ATTRS: u8 = 0x20;
 const GFLAG_KNOWN_MASK: u8 = GFLAG_POS_UNSIGNED
     | GFLAG_SINGLE_COORD
     | GFLAG_HAS_EXPLICIT_UIDS
     | GFLAG_UNIFORM_FLAGS
-    | GFLAG_REF_UNSIGNED;
+    | GFLAG_REF_UNSIGNED
+    | GFLAG_REF_ATTRS;
 
 const fn mode_byte(mode: CapsuleMode) -> u8 {
     match mode {
@@ -199,6 +203,13 @@ pub(crate) fn encode_group_v2(
     if ref_unsigned {
         gflags |= GFLAG_REF_UNSIGNED;
     }
+    let has_ref_attrs = input
+        .ref_blocks
+        .iter()
+        .any(|b| b.attrs != RefBlockAttrs::default());
+    if has_ref_attrs {
+        gflags |= GFLAG_REF_ATTRS;
+    }
 
     let mut w = WireWriter::new();
     w.write_u8(GROUP_VERSION_V2);
@@ -266,6 +277,9 @@ pub(crate) fn encode_group_v2(
     }
 
     encode_ref_blocks_v2(&mut w, &input.ref_blocks, mode, ref_unsigned)?;
+    if has_ref_attrs {
+        encode_ref_attrs(&mut w, &input.ref_blocks)?;
+    }
     if !input.spanning.is_empty() || !input.witnesses.is_empty() {
         let mut uid_index: HashMap<AlleleUid, u64> = HashMap::with_capacity(n_records);
         for (idx, rec) in (1_u64..).zip(input.records.iter()) {
@@ -484,7 +498,10 @@ pub(crate) fn decode_group_v2(
         }
     };
 
-    let ref_blocks = decode_ref_blocks_v2(&mut cur, contig, n_blocks, mode, ref_unsigned)?;
+    let mut ref_blocks = decode_ref_blocks_v2(&mut cur, contig, n_blocks, mode, ref_unsigned)?;
+    if gflags & GFLAG_REF_ATTRS != 0 {
+        decode_ref_attrs(&mut cur, &mut ref_blocks)?;
+    }
     let (spanning, witnesses) = if n_spans == 0 && n_witnesses == 0 {
         (Vec::new(), Vec::new())
     } else {

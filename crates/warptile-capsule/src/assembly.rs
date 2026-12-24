@@ -235,6 +235,7 @@ impl PafGafAssemblyCapsule {
                 band: qv_interval_band(iv),
                 min_dp: 1,
                 min_gq: iv.merqury_qv,
+                attrs: warptile_core::RefBlockAttrs::default(),
             });
         }
         out.sort_by_key(|b| (b.contig, b.start_0based, b.end_0based_excl));
@@ -396,6 +397,7 @@ impl Projection<'_> {
             m5mc: None,
             m5hmc: None,
             ploidy_override: Some(PloidyException::Haploid),
+            missing: warptile_core::MissingQuality::empty(),
             ext_tags: vec![
                 (
                     "ASM_CONTIG".to_owned(),

@@ -4,8 +4,8 @@
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AllelePayload, CapsuleVariantRecord, CoreError, GenotypeCall, LocalAlleleProjection,
-    LogHeteroplasmy, LogMicroVaf, OrientedNodeStep, PartitionKind, PhaseInfo, PloidyException,
-    SvClaim,
+    LogHeteroplasmy, LogMicroVaf, MissingQuality, OrientedNodeStep, PartitionKind, PhaseInfo,
+    PloidyException, SvClaim,
 };
 
 use crate::wire_ext::{
@@ -331,6 +331,21 @@ pub(crate) fn decode_ploidy(byte: u8) -> Result<PloidyException, CoreError> {
     }
 }
 
+/// Presence-mask bits `shift` (`GQ` missing) and `shift + 1` (`DP` missing). They are zero in
+/// files written before missing values were recorded, which decode to "reported".
+pub(crate) fn missing_presence_bits(missing: MissingQuality, shift: u16) -> u16 {
+    (u16::from(missing.contains(MissingQuality::GQ)) << shift)
+        | (u16::from(missing.contains(MissingQuality::DP)) << (shift + 1))
+}
+
+/// Inverse of [`missing_presence_bits`].
+pub(crate) fn missing_from_presence(presence: u16, shift: u16) -> MissingQuality {
+    let mut out = MissingQuality::empty();
+    out.set(MissingQuality::GQ, presence & (1 << shift) != 0);
+    out.set(MissingQuality::DP, presence & (1 << (shift + 1)) != 0);
+    out
+}
+
 /// Lossless clinical fields of a record (everything except allele identity and flags).
 pub(crate) type LosslessFields = CapsuleVariantRecord;
 
@@ -356,7 +371,8 @@ pub fn encode_lossless_fields(
         | (u16::from(rec.qual.is_some()) << 5)
         | (u16::from(rec.m5mc.is_some()) << 6)
         | (u16::from(rec.m5hmc.is_some()) << 7)
-        | (u16::from(rec.ploidy_override.is_some()) << 8);
+        | (u16::from(rec.ploidy_override.is_some()) << 8)
+        | missing_presence_bits(rec.missing, 9);
     w.write_varint_u64(u64::from(presence));
     if let Some(ad) = rec.alt_depth {
         w.write_varint_u64(u64::from(ad));
@@ -404,7 +420,7 @@ pub fn decode_lossless_fields(
     rec.gq = cur.read_u8()?;
     rec.dp = get_varint_u32(cur)?;
     let presence = get_varint_u16(cur)?;
-    if presence >> 9 != 0 {
+    if presence >> 11 != 0 {
         return Err(CoreError::Codec(format!(
             "invalid presence mask {presence:#x}"
         )));
@@ -439,6 +455,7 @@ pub fn decode_lossless_fields(
     } else {
         None
     };
+    rec.missing = missing_from_presence(presence, 9);
     rec.source_alt_index = get_varint_u16(cur)?;
     rec.ext_tags = get_ext_tags(cur)?;
     Ok(())

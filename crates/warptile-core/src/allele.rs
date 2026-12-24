@@ -30,12 +30,22 @@ pub fn sha512t24u_b64url(bytes: &[u8]) -> String {
 /// Applies Tan et al. (2015) parsimony normalization (shared suffix trim + shared prefix trim)
 /// to a linear `(pos_0based, ref_bases, alt_bases)` allele without requiring a full reference
 /// FASTA. Preserves at least one anchor base for indels and returns uppercase bytes.
+///
+/// Breakends (`G]chr2:7]`, `G.`, `.G`) are returned as they are: their brackets and mate contig are
+/// not sequence, and trimming `POS` would move the breakpoint.
 #[must_use]
 pub fn normalize_linear_allele(
     pos_0based: u32,
     ref_bases: &[u8],
     alt_bases: &[u8],
 ) -> (u32, Vec<u8>, Vec<u8>) {
+    if alt_bases.iter().any(|b| matches!(b, b'[' | b']' | b'.')) {
+        return (
+            pos_0based,
+            ref_bases.to_ascii_uppercase(),
+            alt_bases.to_vec(),
+        );
+    }
     let mut r: Vec<u8> = ref_bases.iter().map(u8::to_ascii_uppercase).collect();
     let mut a: Vec<u8> = alt_bases.iter().map(u8::to_ascii_uppercase).collect();
     if r.is_empty() || a.is_empty() || a == b"*" || a.first() == Some(&b'<') {
