@@ -51,6 +51,7 @@ fn run(
     let mode = EmitMode {
         options: &options,
         collapse_hom_ref: true,
+        kept: &[],
     };
     let mut out = Vec::new();
     for sample in 0..8 {
@@ -121,6 +122,29 @@ fn fast_paths_match_the_full_parser() {
             }
         }
     }
+}
+
+/// Batches of at least `batch` lines that, as [`VariantSource`] promises, never split the lines whose
+/// alleles can share a position. No `REF` is longer than three bases.
+///
+/// [`VariantSource`]: super::source::VariantSource
+fn whole_positions(lines: &[NumberedLine], batch: usize) -> Vec<&[NumberedLine]> {
+    let place = |line: &NumberedLine| {
+        let mut cols = line.text.split('\t');
+        let contig = cols.next().unwrap().to_owned();
+        (contig, cols.next().unwrap().parse::<u64>().unwrap())
+    };
+    let mut out = Vec::new();
+    let mut start = 0;
+    for at in 1..lines.len() {
+        let (before, here) = (place(&lines[at - 1]), place(&lines[at]));
+        if at - start >= batch && (before.0 != here.0 || here.1 > before.1 + 2) {
+            out.push(&lines[start..at]);
+            start = at;
+        }
+    }
+    out.push(&lines[start..]);
+    out
 }
 
 /// Pseudo-random genotype-only lines with every feature that may end or join a run.
@@ -210,7 +234,7 @@ fn sparse_lines_match_cell_by_cell_conversion() {
                 };
                 let mut runs = vec![run; 8];
                 let mut sparse_lines = 0;
-                for part in lines.chunks(batch) {
+                for part in whole_positions(&lines, batch) {
                     let mut parsed = parse_batch(part, ctx, &mut state, &mut contigs).unwrap();
                     sparse_lines += parsed.iter().filter(|l| l.sparse.is_some()).count();
                     if !sparse {

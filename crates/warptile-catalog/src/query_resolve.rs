@@ -82,7 +82,7 @@ pub(crate) struct LocusCollector {
 }
 
 impl StripeLocus<'_> {
-    fn dose_of(&self, state: &LocusState, entries: Range<usize>) -> AlleleDose {
+    fn dose_of(&self, state: &mut LocusState, entries: Range<usize>) -> AlleleDose {
         let mut dose = AlleleDose::new(self.words);
         for (slot, entry) in entries.clone().enumerate() {
             if let Some(Some(p)) = self.planes.get(entry) {
@@ -92,13 +92,14 @@ impl StripeLocus<'_> {
         if let Some(evidence) = self.evidence.get(entries) {
             add_hot_calls(self.hot_calls, evidence, state, &mut dose);
         }
+        state.fit_stars(&dose, self.expected, self.par);
         dose
     }
 
     pub(crate) fn collect(&self, out: &mut LocusCollector) {
         let mut state = LocusState::new(self.evidence.len(), self.words);
         state.evaluate(self.evidence, self.expected, self.par);
-        let dose = self.dose_of(&state, 0..self.evidence.len());
+        let dose = self.dose_of(&mut state, 0..self.evidence.len());
         let totals = &mut out.totals;
         add(&mut totals.an.an_total_with_star, state.an_total);
         add(&mut totals.an.star_ac, state.star_ac);
@@ -136,7 +137,7 @@ impl StripeLocus<'_> {
                 let range = entry..entry.saturating_add(1);
                 let mut state = LocusState::new(1, self.words);
                 state.evaluate(self.evidence.get(range.clone())?, self.expected, self.par);
-                let dose = self.dose_of(&state, range);
+                let dose = self.dose_of(&mut state, range);
                 Some((state, dose))
             })
             .collect();
@@ -347,6 +348,8 @@ impl QueryContext<'_> {
         let indices: Vec<u32> = indices.into_iter().map(|(idx, _)| idx).collect();
         scan.seek(locus.pos, &indices)?;
         if let Some(uid) = locus.allele {
+            let target = scan.view.as_ref().and_then(|v| v.allele_index(&uid));
+            scan.select(target, &uid);
             scan.somatic_hits(&uid, &mut out.resolution.somatic)?;
         }
         scan.stripe_locus(locus.allele).collect(out);
@@ -417,12 +420,16 @@ impl QueryContext<'_> {
                     }
                 }
             }
+            let site = target.and_then(|idx| slice.site(idx));
+            if let Some(own) = slice
+                .own_calls
+                .iter()
+                .find(|o| Some(o.allele_idx) == target)
+            {
+                ev.apply_own_calls(Some(own), None, &[]);
+            }
             evidence.push(ev);
-            planes.push(
-                target
-                    .and_then(|idx| slice.site(idx))
-                    .map(EntryPlanes::from),
-            );
+            planes.push(site.map(EntryPlanes::from));
         }
         let expected = ExpectedPloidy::new(*self, locus.contig, stripe, words);
         StripeLocus {

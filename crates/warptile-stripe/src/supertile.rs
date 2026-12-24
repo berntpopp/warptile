@@ -43,6 +43,9 @@ pub const FLAG_PHASE: u16 = 1 << 3;
 /// Header flag: the ploidy list of some germline sections also has the called ploidy of inferred
 /// `*`.
 pub const FLAG_STAR_PLOIDY: u16 = 1 << 4;
+/// Header flag: the ploidy list of some germline sections also has subjects whose call on the record
+/// of an allele is less complete than their call at its position.
+pub const FLAG_OWN_CALLS: u16 = 1 << 5;
 
 pub(crate) const TOC_TAG: [u8; 4] = *b"WTOC";
 pub(crate) const TOC_WIRE_LEN: usize = 32;
@@ -121,7 +124,8 @@ impl SuperTileHeader {
                 | FLAG_HETEROPLASMY
                 | FLAG_SECTION_SUBTOC
                 | FLAG_PHASE
-                | FLAG_STAR_PLOIDY)
+                | FLAG_STAR_PLOIDY
+                | FLAG_OWN_CALLS)
             != 0
         {
             return Err(CoreError::Codec(format!(
@@ -398,6 +402,9 @@ impl SuperTile {
         }
         if self.sections.values().any(|s| !s.star_ploidy.is_empty()) {
             flags |= FLAG_STAR_PLOIDY;
+        }
+        if self.sections.values().any(|s| !s.own_calls.is_empty()) {
+            flags |= FLAG_OWN_CALLS;
         }
         let overflow = |context| CoreError::IntegerOverflow { context };
         Ok(SuperTileHeader {

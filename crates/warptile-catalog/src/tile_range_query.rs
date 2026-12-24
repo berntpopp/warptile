@@ -19,9 +19,10 @@ use warptile_core::{
     CallabilityBand, ContigId, CoreError, ModalitySlot, SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
-    FLAG_SOMATIC, LocusSectionSlice, PloidyEntry, SECTION_SUBTOC_LEN_U32, SectionDirEntry,
-    SectionSubToc, SiteBlockKind, SiteBlockRange, SitePosting, StripeBitset, WbsiSubblockRange,
-    plan_locus_leaf_ranges, plan_rare_site_block_range, read_ploidy,
+    FLAG_SOMATIC, LocusSectionSlice, OwnCalls, PloidyEntry, PloidyItem, SECTION_SUBTOC_LEN_U32,
+    SectionDirEntry, SectionSubToc, SiteBlockKind, SiteBlockRange, SitePosting, StripeBitset,
+    WbsiSubblockRange, add_own_record, plan_locus_leaf_ranges, plan_rare_site_block_range,
+    read_ploidy,
 };
 
 use crate::facts::covers;
@@ -244,7 +245,8 @@ impl QueryContext<'_> {
                 ),
                 None => Ok(StripeBitset::new()),
             };
-            let tail = decode_tail_stars_and_ploidy(&meta.tail, locus.window, locus.pos)?;
+            let tail =
+                decode_tail_stars_and_ploidy(&meta.tail, locus.window, locus.pos, target_idx)?;
             let slice = LocusSectionSlice {
                 active: StripeBitset::new(),
                 ref_pass: band_mask(min_band)?,
@@ -255,6 +257,7 @@ impl QueryContext<'_> {
                 inferred_hom: tail.inferred_hom,
                 ploidy: tail.ploidy,
                 star_ploidy: tail.star_ploidy,
+                own_calls: tail.own_calls,
                 sites: decode_site_postings_from_blocks(&req.site_blocks, &fetched)?,
             };
             slices.push((entry.modality, slice));
@@ -412,12 +415,15 @@ struct TailEvidence {
     inferred_hom: Bitmap,
     ploidy: Vec<PloidyEntry>,
     star_ploidy: Vec<PloidyEntry>,
+    /// Own calls of the queried allele.
+    own_calls: Vec<OwnCalls>,
 }
 
 fn decode_tail_stars_and_ploidy(
     tail: &[u8],
     window: WindowId,
     pos_0based: u32,
+    target_idx: Option<u32>,
 ) -> Result<TailEvidence, CoreError> {
     let mut cur = WireCursor::new(tail);
     let offset_u64 = u64::from(pos_0based).saturating_sub(window.start_pos_0based());
@@ -446,14 +452,23 @@ fn decode_tail_stars_and_ploidy(
         }
     }
 
-    read_ploidy(&mut cur, |p, stars_only| {
+    read_ploidy(&mut cur, |item| {
+        let (list, p) = match item {
+            PloidyItem::All(p) => (&mut out.ploidy, p),
+            PloidyItem::InferredStar(p) => (&mut out.star_ploidy, p),
+            PloidyItem::OwnRecord {
+                allele_idx,
+                single,
+                subjects,
+            } => {
+                if target_idx == Some(allele_idx) {
+                    add_own_record(&mut out.own_calls, allele_idx, single, &subjects);
+                }
+                return;
+            }
+        };
         if covers(p.start_0based, p.end_0based_excl, pos_0based) {
             let (local, exception) = (p.local, p.exception);
-            let list = if stars_only {
-                &mut out.star_ploidy
-            } else {
-                &mut out.ploidy
-            };
             list.push(PloidyEntry { local, exception });
         }
     })?;

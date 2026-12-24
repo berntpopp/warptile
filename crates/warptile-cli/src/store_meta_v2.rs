@@ -336,7 +336,8 @@ fn decode_v2_pending_site<'a>(
     })
 }
 
-fn materialize_site(entry: &PendingSite<'_>) -> Result<CohortVariantSite, CoreError> {
+/// Computes the identifier of `entry`.
+pub(crate) fn materialize_site(entry: &PendingSite<'_>) -> Result<CohortVariantSite, CoreError> {
     let allele_uid = match entry.uid {
         PendingUid::Exact(allele_uid) => allele_uid,
         PendingUid::Computed(coord_system) => {

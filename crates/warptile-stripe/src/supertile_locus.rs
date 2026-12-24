@@ -15,8 +15,9 @@ use warptile_core::{
 
 use crate::bitset::StripeBitset;
 use crate::callability::decode_lazy_callability_at;
+use crate::own_calls::OwnCalls;
 use crate::planes_wire::{decode_common_block, lookup_rare_block, parse_wstp_full, slice_block};
-use crate::ploidy_wire::read_ploidy;
+use crate::ploidy_wire::{PloidyItem, add_own_record, read_ploidy};
 use crate::supertile_view::SuperTileView;
 use crate::wirefmt::{check_local_bitmap, read_count};
 
@@ -107,6 +108,9 @@ pub struct LocusSectionSlice {
     /// Called ploidy of the deletions behind the inferred `*` at `pos_0based`, where the karyotype
     /// does not already say it. Meaningless for a subject that is not an inferred `*` here.
     pub star_ploidy: Vec<PloidyEntry>,
+    /// Calls on the records of the requested alleles that differ from the call at the position,
+    /// ascending by allele.
+    pub own_calls: Vec<OwnCalls>,
     /// Requested `(allele_idx, SitePosting)` postings present in this section (ascending by index).
     pub sites: Vec<(u32, SitePosting)>,
 }
@@ -275,16 +279,25 @@ fn decode_locus_slice_from_wire(
         }
     }
 
-    let (mut ploidy, mut star_ploidy) = (Vec::new(), Vec::new());
-    read_ploidy(&mut cur, |p, stars_only| {
+    let (mut ploidy, mut star_ploidy, mut own_calls) = (Vec::new(), Vec::new(), Vec::new());
+    read_ploidy(&mut cur, |item| {
+        let (list, p) = match item {
+            PloidyItem::All(p) => (&mut ploidy, p),
+            PloidyItem::InferredStar(p) => (&mut star_ploidy, p),
+            PloidyItem::OwnRecord {
+                allele_idx,
+                single,
+                subjects,
+            } => {
+                if wanted.contains(&allele_idx) {
+                    add_own_record(&mut own_calls, allele_idx, single, &subjects);
+                }
+                return;
+            }
+        };
         if pos_0based >= p.start_0based && pos_0based < p.end_0based_excl {
             let (local, exception) = (p.local, p.exception);
-            if stars_only {
-                &mut star_ploidy
-            } else {
-                &mut ploidy
-            }
-            .push(PloidyEntry { local, exception });
+            list.push(PloidyEntry { local, exception });
         }
     })?;
 
@@ -298,6 +311,7 @@ fn decode_locus_slice_from_wire(
         inferred_hom,
         ploidy,
         star_ploidy,
+        own_calls,
         sites,
     })
 }

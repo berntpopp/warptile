@@ -41,6 +41,20 @@ pub struct ParIntervals {
     pub y_par: Vec<(u32, u32)>,
 }
 
+/// Spellings of the human assemblies that have several common names, the canonical one first.
+const ASSEMBLY_NAMES: [&[&str]; 2] = [
+    &["GRCh38", "grch38", "hg38"],
+    &["GRCh37", "grch37", "hg19", "b37"],
+];
+
+/// All spellings of the assembly `descriptor`, the canonical one first. Empty unless it is the plain
+/// name of an assembly with several names; case does not matter.
+#[must_use]
+pub fn assembly_names(descriptor: &str) -> &'static [&'static str] {
+    let is_known = |names: &&&[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(descriptor));
+    ASSEMBLY_NAMES.iter().find(is_known).copied().unwrap_or(&[])
+}
+
 impl ParIntervals {
     /// Returns `GRCh38` `PAR1` and `PAR2` coordinates for `chrX` and `chrY`.
     #[must_use]

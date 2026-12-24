@@ -133,19 +133,122 @@ fn a_one_base_deletion_leaves_a_star_too() {
 
 /// The third sample is called on two copies by the first line and not at all by the second.
 #[test]
-fn lines_at_one_position_count_the_most_complete_call() {
-    let rows = vec!["chr1 100 A C 1/. 1/1 0/1", "chr1 100 A G ./1 ./0 ./."];
-    in_every_mode(&[rows], |store, context| {
+fn an_allele_counts_the_calls_of_its_own_line() {
+    let rows = vec![
+        "chr1 100 A C 1/. 1/1 0/1 ./.",
+        "chr1 100 A G ./1 ./0 ./. .|.",
+        "chr1 100 AT A 0/0 0/0 ./. 0/1",
+    ];
+    // The other file has no line for A>G and A>C: its calls at the position count for both.
+    let other = vec!["chr1 100 A T 0/1 0/0 ./. ./0"];
+    in_every_mode(&[rows, other], |store, context| {
         let counts = summary(store);
-        assert_eq!(counts["chr1 100 A C"], (4, 5, 0), "{context}");
-        assert_eq!(counts["chr1 100 A G"], (1, 5, 0), "{context}");
+        assert_eq!(counts["chr1 100 A C"], (4, 5 + 5, 0), "{context}");
+        assert_eq!(counts["chr1 100 A G"], (1, 2 + 5, 0), "{context}");
+        // The deleted base is 101, where only the first file has a line.
+        assert_eq!(counts["chr1 100 AT A"], (1, 6 + 5, 0), "{context}");
+        assert_eq!(counts["chr1 100 A T"], (1, 8 + 5, 0), "{context}");
     });
     // On chrM a single copy is the default, so the diploid call is the exception.
     let rows = vec!["chrM 100 A C 1 0/1", "chrM 100 A G 0 1"];
     in_every_mode(&[rows], |store, context| {
         let counts = summary(store);
         assert_eq!(counts["chrM 100 A C"], (2, 3, 0), "{context}");
-        assert_eq!(counts["chrM 100 A G"], (1, 3, 0), "{context}");
+        assert_eq!(counts["chrM 100 A G"], (1, 2, 0), "{context}");
+    });
+}
+
+/// The two alleles of the line lie at different positions once they are trimmed.
+#[test]
+fn a_half_call_keeps_its_order_where_it_carries_an_allele_of_another_position() {
+    let rows = vec!["chr1 200 CCAA C,CAAA 1|. .|1 2|. .|2 1/. ./2"];
+    in_every_mode(&[rows], |store, context| {
+        let expected = [
+            "200 CCAA C 1|. .|1 0|. .|0 1/. ./0",
+            "201 C A 0|. .|0 1|. .|1 0/. ./1",
+        ];
+        assert_eq!(exported(store), expected, "{context}");
+    });
+}
+
+/// A haploid call of an allele is not homozygous.
+#[test]
+fn only_two_copies_count_as_homozygous() {
+    in_every_mode(&[vec!["chr1 100 A C 1 0/1 1/1"]], |store, context| {
+        let out = store.path("out.vcf");
+        store.run("export", &["--format", "vcf", "--output", &out]);
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains(";HOM_ALT=1;"), "{context}: {text}");
+        let out = store.path("hom.tsv");
+        let region = ["--mode", "summary", "--contig", "chr1", "--out", &out];
+        let status = store.run("query", &region);
+        assert_eq!(status["total_hom_alt"], 1, "{context}");
+    });
+}
+
+/// Another line at the position changes neither scores nor association of an allele, and erasing a
+/// sample leaves the calls of the others.
+#[test]
+fn analytics_and_erasure_follow_the_line_of_the_allele() {
+    let line = "chr1 100 A C 0/1 ./. 1/1 0/0 1/. 0/1 0/0 1/1";
+    let other = "chr1 100 A G 0/0 0/0 0/0 0/1 0/0 ./. 0/0 0/0";
+    let analytics = |rows: Vec<&str>, mode: &[&str], compact: bool| {
+        let store = load(&[rows], mode);
+        if compact {
+            store.run("compact", &["--force"]);
+        }
+        let weights = "TRAIT\tCHROM\tPOS_1BASED\tREF\tALT\tWEIGHT\nT\tchr1\t100\tA\tC\t1.5\n";
+        let weights = store.write("weights.tsv", weights);
+        let traits =
+            "ID\tY\nS100\t1\nS101\t9\nS102\t4\nS103\t2\nS104\t3\nS105\t1\nS106\t5\nS107\t2\n";
+        let traits = store.write("traits.tsv", traits);
+        let (scores, tests) = (store.path("prs.tsv"), store.path("gwas.tsv"));
+        store.run("prs", &["--weights", &weights, "--out", &scores]);
+        let args = ["--phenotypes", &traits, "--contig", "chr1", "--out", &tests];
+        store.run("gwas", &args);
+        let tests = fs::read_to_string(&tests).unwrap();
+        let tested: Vec<String> = tests
+            .lines()
+            .filter(|l| l.contains("\tA\tC\t"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(tested.len(), 1, "{tests}");
+        (fs::read_to_string(&scores).unwrap(), tested, store)
+    };
+    for mode in MODES {
+        for compact in [false, true] {
+            let alone = analytics(vec![line], mode, compact);
+            let (scores, tested, store) = analytics(vec![line, other], mode, compact);
+            assert_eq!((scores, tested), (alone.0, alone.1), "{mode:?} {compact}");
+            assert_eq!(summary(&store)["chr1 100 A C"], (7, 13, 0), "{mode:?}");
+            // 101 has no call for A>C, 105 none for A>G, and 104 a single one for A>C.
+            for (subject, a_c, a_g) in [
+                ("101", (7, 13, 0), (1, 12, 0)),
+                ("104", (6, 12, 0), (1, 10, 0)),
+            ] {
+                store.run("delete", &["--shred-subject", subject]);
+                let counts = summary(&store);
+                assert_eq!(counts["chr1 100 A C"], a_c, "{mode:?} without {subject}");
+                assert_eq!(counts["chr1 100 A G"], a_g, "{mode:?} without {subject}");
+            }
+        }
+    }
+}
+
+/// Alleles of one position with different calls cannot share a line.
+#[test]
+fn a_sample_is_exported_as_called_on_each_line() {
+    let rows = vec![
+        "chr1 100 A C 0/1 ./. 0/0 1/. .|.",
+        "chr1 100 A G ./. 0/1 ./1 0/0 .|.",
+        "chr1 101 A C 0/1 ./. 1/1 0/0 0/1",
+    ];
+    let mut expected: Vec<&str> = rows.iter().map(|r| r.split_once(' ').unwrap().1).collect();
+    expected.sort_unstable();
+    in_every_mode(&[rows], |store, context| {
+        let mut got = exported(store);
+        got.sort_unstable();
+        assert_eq!(got, expected, "{context}");
     });
 }
 
@@ -244,7 +347,11 @@ fn a_store_has_one_coordinate_system_and_its_pseudoautosomal_regions() {
     let text = vcf(1, &["chrX 2750000 A C 0/1 0/1 1/1"]);
     let map = "sample\tsubject_id\tsex\nS1\t1\tM\nS2\t2\tM\nS3\t3\tF\n";
     let mut hwe = Vec::new();
-    for build in ["GRCh37", "hg19", "GRCh38"] {
+    for (build, name) in [
+        ("GRCh37", "GRCh37"),
+        ("hg19", "GRCh37"),
+        ("GRCh38", "GRCh38"),
+    ] {
         for in_init in [true, false] {
             let store = Store::init(&["--plaintext"]);
             let (input, map) = (store.write("in.vcf", &text), store.write("map.tsv", map));
@@ -273,7 +380,7 @@ fn a_store_has_one_coordinate_system_and_its_pseudoautosomal_regions() {
             let args = ["--input", &more, "--subject-id", "10", "--coord-system"];
             let error = store.fail("ingest", &[&args[..], &["T2T-CHM13v2.0"]].concat());
             assert!(
-                error.contains(build) && error.contains("T2T-CHM13v2.0"),
+                error.contains(name) && error.contains("T2T-CHM13v2.0"),
                 "{error}"
             );
         }
@@ -281,6 +388,32 @@ fn a_store_has_one_coordinate_system_and_its_pseudoautosomal_regions() {
     assert_eq!(hwe[0], hwe[1]);
     assert_eq!(hwe[0], hwe[2]);
     assert_ne!(hwe[0], hwe[4], "{}", hwe[0]);
+}
+
+/// Input of an assembly under any of its names gives the same alleles.
+#[test]
+fn the_names_of_an_assembly_are_one_coordinate_system() {
+    for (names, other) in [
+        (["hg38", "GRCh38", "grch38"], "hg19"),
+        (["b37", "hg19", "GRCh37"], "hg38"),
+    ] {
+        let store = Store::init(&["--plaintext"]);
+        for (i, name) in (1..).zip(names) {
+            let input = store.write("in.vcf", &vcf(i, &["chr1 100 A C 0/1"]));
+            let id = i.to_string();
+            let args = [
+                "--input",
+                &input,
+                "--subject-id",
+                &id,
+                "--coord-system",
+                name,
+            ];
+            store.run("ingest", &args);
+        }
+        assert_eq!(summary(&store)["chr1 100 A C"], (3, 6, 0), "{names:?}");
+        store.fail("init", &["--coord-system", other]);
+    }
 }
 
 /// Copies written and copies of allele `allele` in `gt`; `.` is not called.
@@ -293,8 +426,9 @@ fn copies(gt: &str, allele: &str) -> (u64, u64) {
     )
 }
 
-/// Model of the contract for biallelic lines: a subject counts with its most complete call at the
-/// position. Without a line of its own file there, it has `*` where it carries a deletion, with as
+/// Model of the contract for biallelic lines: a subject counts with its call on the line of the
+/// allele, or with its most complete call at the position if its file has no such line. Without a
+/// line of its file there, it has `*` where it carries a deletion, with as
 /// many copies as the genotypes of the deletions call.
 fn expected_counts(batches: &[Vec<String>]) -> Counts {
     type Line<'a> = (&'a str, usize, &'a str, &'a str, Vec<&'a str>);
@@ -318,10 +452,14 @@ fn expected_counts(batches: &[Vec<String>]) -> Counts {
             for sample in 0..lines[0].4.len() {
                 let here = lines.iter().filter(|l| (l.0, l.1) == (*contig, *pos));
                 if here.clone().next().is_some() {
-                    let calls = here.clone().map(|l| copies(l.4[sample], "1").0);
-                    an += calls.max().unwrap();
-                    let same = here.filter(|l| (l.2, l.3) == (*reference, *alt));
-                    ac += same.map(|l| copies(l.4[sample], "1").1).sum::<u64>();
+                    let of = |l: &Line<'_>| copies(l.4[sample], "1");
+                    let same = here
+                        .clone()
+                        .filter(|l| (l.2, l.3) == (*reference, *alt))
+                        .map(of);
+                    let own = same.clone().map(|c| c.0).max();
+                    an += own.unwrap_or_else(|| here.map(|l| of(l).0).max().unwrap());
+                    ac += same.map(|c| c.1).sum::<u64>();
                     continue;
                 }
                 let deletions = lines.iter().filter(|l| {
@@ -356,6 +494,12 @@ fn random_batch(rng: &mut u64) -> Vec<String> {
             if next(rng, 2) == 0 {
                 let len = 2 + next(rng, 7);
                 alleles.push((reference[..len].to_owned(), reference[..1].to_owned()));
+            }
+            for alt in ["A", "C", "G", "T"] {
+                // Also a second line of the same allele.
+                if next(rng, 4) == 0 && alt != &reference[..1] {
+                    alleles.push((reference[..1].to_owned(), alt.to_owned()));
+                }
             }
             let mut taken = vec![[false; 2]; samples];
             for (reference, alt) in alleles {

@@ -63,6 +63,13 @@ impl GenotypeCall {
             && self.alleles.first() == Some(&Some(allele_1based))
     }
 
+    /// `true` for a half-call that writes its called copy before the missing one, as `0/.` and
+    /// `1|.` do.
+    #[must_use]
+    pub fn is_called_first(&self) -> bool {
+        self.one_copy() == OneCopy::Half && self.alleles.first().is_some_and(Option::is_some)
+    }
+
     /// How the genotype is written if exactly one copy is called.
     #[must_use]
     pub fn one_copy(&self) -> OneCopy {

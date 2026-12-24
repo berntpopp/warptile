@@ -33,7 +33,7 @@ const INFO_LINES: &str = "\
 ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Called alleles, including spanning deletions\">
 ##INFO=<ID=AN_NON_STAR,Number=1,Type=Integer,Description=\"Called alleles, excluding spanning deletions\">
 ##INFO=<ID=STAR_AC,Number=1,Type=Integer,Description=\"Spanning deletion (*) allele count\">
-##INFO=<ID=HOM_ALT,Number=A,Type=Integer,Description=\"Subjects homozygous (or haploid) for the allele\">
+##INFO=<ID=HOM_ALT,Number=A,Type=Integer,Description=\"Subjects with two copies of the allele\">
 ##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele frequency (AC / AN)\">
 ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position of a symbolic allele\">
 ";

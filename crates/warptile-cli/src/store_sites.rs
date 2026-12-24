@@ -24,7 +24,7 @@ use warptile_io::CohortVariantSite;
 use crate::store_meta_bin::ALLELES_WMETA_ZSTD_LEVEL;
 use crate::store_meta_v2::{
     PendingSite, decode_alleles_wmeta_v2_payload, decode_v2_pending, encode_v2_payload,
-    is_canonical_linear_uid,
+    is_canonical_linear_uid, materialize_site,
 };
 
 /// Magic of `alleles.wmeta` v3.
@@ -97,6 +97,16 @@ impl SiteBlock {
     /// Returns decoding errors.
     pub fn labels(&self) -> Result<Vec<PendingSite<'_>>, CoreError> {
         decode_v2_pending(self.payload(), self.count)
+    }
+
+    /// The complete sites at one position.
+    ///
+    /// # Errors
+    /// Returns decoding errors.
+    fn sites_at(&self, pos_0based: u32) -> Result<Vec<CohortVariantSite>, CoreError> {
+        let labels = self.labels()?;
+        let here = labels.iter().filter(|s| s.pos_0based == pos_0based);
+        here.map(materialize_site).collect()
     }
 
     /// The complete sites in order.
@@ -399,6 +409,21 @@ impl<'a> RegionSites<'a> {
                 windows
             }
         }
+    }
+
+    /// Sites at `pos` of `contig`, read from the block of its window alone.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on I/O errors, and checksum or decoding errors.
+    pub fn at(&mut self, contig: ContigId, pos: u32) -> Result<Vec<CohortVariantSite>, CoreError> {
+        let window = WindowId::from_linear_pos(contig, pos).0;
+        if self
+            .windows(contig, &(pos..pos.saturating_add(1)))
+            .is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        self.read(window, window)?.window(window)?.sites_at(pos)
     }
 
     /// Reads the sites of all windows from `first` to `last` of one contig.

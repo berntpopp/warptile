@@ -154,7 +154,7 @@ fn populate_scratch_from_leaf(
     }
 
     let mut tail_cur = WireCursor::new(leaf.tail);
-    decode_wire_stars_and_ploidy(&mut tail_cur, offset_u32, pos_0based, out)
+    decode_wire_stars_and_ploidy(&mut tail_cur, offset_u32, (allele_idx, pos_0based), out)
 }
 
 fn eval_callability_leaf(

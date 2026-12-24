@@ -1,7 +1,5 @@
 //! Window-scoped logical facts, coordinate decoders, and `MemWAL` event conversion.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_core::{
@@ -10,10 +8,10 @@ use warptile_core::{
     PloidyException, SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
 };
 
-use crate::deletion_vectors::StripeMvccVector;
 pub use crate::facts_differ::{derive_callset_facts, derive_partial_facts};
-pub use crate::facts_fold::{apply_fact_delta, fold_counts};
+pub use crate::facts_fold::{apply_fact_delta, fold_counts, is_fact_live, live_facts};
 pub(crate) use crate::facts_fold::{apply_wal, fold_facts};
+pub use crate::facts_own::OwnFact;
 pub use crate::facts_phase::{PhaseFact, PhaseKind, settle_phase};
 pub use crate::facts_runs::CoverFact;
 pub use crate::facts_star::{
@@ -294,6 +292,8 @@ pub enum Fact {
     Cover(CoverFact),
     /// Phase of calls without an allele.
     Phase(PhaseFact),
+    /// Call on the record of an allele that is less complete than the one at its position.
+    Own(OwnFact),
 }
 
 /// A fact paired with its enclosing window.
@@ -330,6 +330,7 @@ impl Fact {
             Self::Ploidy(f) => f.subject,
             Self::Cover(f) => f.subject,
             Self::Phase(f) => f.subject,
+            Self::Own(f) => f.subject,
         }
     }
 
@@ -344,6 +345,7 @@ impl Fact {
             Self::Ploidy(f) => f.modality,
             Self::Cover(f) => f.modality,
             Self::Phase(f) => f.modality,
+            Self::Own(f) => f.modality,
         }
     }
 
@@ -455,6 +457,7 @@ impl Fact {
                 fact: f,
                 sign,
             },
+            Self::Own(fact) => WalRecord::OwnCallDelta { window, fact, sign },
             Self::Run(_) | Self::Cover(_) | Self::Phase(_) => {
                 return Err(CoreError::Codec(
                     "facts that exist in memory only cannot be written to the WAL".to_owned(),
@@ -489,6 +492,9 @@ impl Fact {
             )),
             WalRecord::PhaseDelta { window, fact, sign } => {
                 Some((*window, Self::Phase(*fact), i64::from(sign.signum())))
+            }
+            WalRecord::OwnCallDelta { window, fact, sign } => {
+                Some((*window, Self::Own(*fact), i64::from(sign.signum())))
             }
             _ => None,
         }
@@ -617,33 +623,4 @@ pub(crate) fn from_event(
             i64::from(sign.signum()),
         ),
     }
-}
-
-/// Returns `true` if `fact` is visible under the stripe MVCC vector.
-#[must_use]
-pub fn is_fact_live(fact: &Fact, vector: Option<&StripeMvccVector>) -> bool {
-    let Some(vector) = vector else {
-        return false;
-    };
-    if matches!(fact, Fact::Cover(_)) {
-        return true;
-    }
-    let local = fact.subject().local_id();
-    if vector.is_tombstoned(local) {
-        return false;
-    }
-    match fact.slot() {
-        SlotKind::Germline => vector.is_active(local, fact.modality()),
-        SlotKind::Somatic => true,
-    }
-}
-
-/// Effective live facts: positive folded count and visible under `vector`.
-#[must_use]
-pub fn live_facts(counts: &BTreeMap<Fact, i64>, vector: Option<&StripeMvccVector>) -> Vec<Fact> {
-    counts
-        .iter()
-        .filter(|(f, c)| **c > 0 && is_fact_live(f, vector))
-        .map(|(f, _)| *f)
-        .collect()
 }

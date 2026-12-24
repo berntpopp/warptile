@@ -308,6 +308,12 @@ impl Layout {
             let cells = members.iter().filter_map(|(_, row)| row.get(column));
             let (mut ploidy, mut star, mut copies, mut quality) = (0_u8, 0_u8, 0_u8, None);
             let mut written = OneCopy::Unknown;
+            // Records of one position can call a sample on different numbers of copies.
+            let mut called = cells.clone().map(|c| c.ploidy);
+            let of_first = called.next();
+            if called.any(|p| Some(p) != of_first) {
+                return Ok(None);
+            }
             for cell in cells.clone() {
                 if cell.ploidy >= ploidy {
                     ploidy = cell.ploidy;
@@ -334,8 +340,7 @@ impl Layout {
             counts.star = counts.star.saturating_add(u64::from(star));
             for (slot, cell) in counts.alts.iter_mut().zip(cells.clone()) {
                 slot.0 = slot.0.saturating_add(u64::from(cell.dosage));
-                let hom = cell.dosage > 0 && cell.dosage >= expected;
-                slot.1 = slot.1.saturating_add(u64::from(hom));
+                slot.1 = slot.1.saturating_add(u64::from(cell.dosage >= 2));
             }
             if !self.options.genotypes {
                 continue;

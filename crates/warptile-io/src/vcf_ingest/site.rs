@@ -10,6 +10,7 @@ use warptile_core::{
 
 use super::VcfIngestOptions;
 use super::notes::RepeatedAlleles;
+use super::own_calls::OpenBlocks;
 use super::sv::{
     SymbolicSvInput, build_symbolic_sv_allele, compute_linear_allele_flags, is_gvcf_symbolic_alt,
     is_symbolic_sv_alt, normalize_alt_bytes,
@@ -28,6 +29,7 @@ pub(super) struct IngestStreamState {
     /// `(contig, end)` of the furthest trimmed call position seen beyond its line's `POS`.
     shifted_end: Option<(ContigId, u32)>,
     pub(super) repeated: RepeatedAlleles,
+    pub(super) open_blocks: OpenBlocks,
 }
 
 impl IngestStreamState {

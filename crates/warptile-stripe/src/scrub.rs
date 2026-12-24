@@ -88,6 +88,11 @@ fn scrub_section(
         });
     }
 
+    for own in &mut section.own_calls {
+        own.scrub_subjects(shredded, touched);
+    }
+    section.own_calls.retain(|o| !o.is_empty());
+
     section.witnesses.retain(|w| {
         let id = u32::from(w.local.0);
         if shredded.contains(id) {
@@ -122,8 +127,13 @@ fn compact_alleles(tile: &mut SuperTile) -> Result<(Vec<AlleleUid>, u32), CoreEr
             }
         }
         // Heteroplasmy may name an allele that has no site plane in this tile.
-        for entry in &section.heteroplasmy {
-            if let Ok(idx) = usize::try_from(entry.allele_idx)
+        // So may calls of subjects without the allele, but an allele that lost its last carrier goes.
+        let emptied = |idx: u32| section.sites.iter().any(|s| s.allele_idx() == idx);
+        let own = section.own_calls.iter().map(|o| o.allele_idx);
+        let own = own.filter(|idx| !emptied(*idx));
+        let named = section.heteroplasmy.iter().map(|h| h.allele_idx);
+        for allele_idx in named.chain(own) {
+            if let Ok(idx) = usize::try_from(allele_idx)
                 && let Some(flag) = alive.get_mut(idx)
             {
                 *flag = true;
@@ -176,6 +186,15 @@ fn compact_alleles(tile: &mut SuperTile) -> Result<(Vec<AlleleUid>, u32), CoreEr
             }
         });
         section.phase.remap_alleles(lookup_new);
+        section
+            .own_calls
+            .retain_mut(|own| match lookup_new(own.allele_idx) {
+                Some(new_idx) => {
+                    own.allele_idx = new_idx;
+                    true
+                }
+                None => false,
+            });
         section.heteroplasmy.retain_mut(|h| {
             if let Some(new_idx) = lookup_new(h.allele_idx) {
                 h.allele_idx = new_idx;

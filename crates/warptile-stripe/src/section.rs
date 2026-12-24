@@ -21,6 +21,7 @@ use crate::bitset::{EMPTY_STRIPE_BITSET, StripeBitset};
 use crate::callability::CallabilityPlane;
 use crate::cascade::ModalityCallabilityInputs;
 use crate::cascade_kernel::BorrowedModalityInputs;
+use crate::own_calls::OwnCalls;
 use crate::planes::SitePlane;
 use crate::section_phase::SectionPhase;
 
@@ -116,6 +117,9 @@ pub struct ModalitySection {
     /// Called ploidy of the deletions behind inferred `*`, where the karyotype does not already
     /// say it. Counts only for a subject that is an inferred `*` at the position.
     pub star_ploidy: Vec<PloidyExceptionEntry>,
+    /// Calls on the record of an allele that differ from the call at its position, ascending by
+    /// allele.
+    pub own_calls: Vec<OwnCalls>,
     /// Sub-threshold witnesses (compressed via `allele_idx: u32` `WitnessPlane` on `.wtl` wire).
     pub witnesses: Vec<WitnessEntry>,
     /// Targeted resolution masks.
@@ -219,6 +223,7 @@ impl ModalitySection {
             stars: Vec::new(),
             ploidy: Vec::new(),
             star_ploidy: Vec::new(),
+            own_calls: Vec::new(),
             witnesses: Vec::new(),
             targeted: Vec::new(),
             heteroplasmy: Vec::new(),
@@ -357,6 +362,9 @@ impl ModalitySection {
                     .set(p.local),
             }
         }
+        if let Some(own) = self.own_calls_of(allele_idx) {
+            own.apply_sparse(out)?;
+        }
         Ok(())
     }
 
@@ -423,6 +431,9 @@ impl ModalitySection {
                 PloidyException::Diploid => out.ploidy_diploid.set(p.local),
             }
         }
+        if let Some(own) = self.own_calls_of(allele_idx) {
+            own.apply(out)?;
+        }
         Ok(())
     }
 
@@ -471,6 +482,7 @@ impl ModalitySection {
                 "heteroplasmy references unknown allele".to_owned(),
             ));
         }
+        self.validate_own_calls(allele_count)?;
         if let Some(max) = self.site_qc_fail.maximum()
             && max > u32::from(u16::MAX)
         {

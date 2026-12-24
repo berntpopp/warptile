@@ -72,7 +72,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | --- | --- | --- | --- |
 | `0` | `8` | `magic` | `MAGIC_WTL_V1` (`WTL1\x01\x00\x00\x00`) |
 | `8` | `2` | `contig_id` | `ContigId(u16)` (`0xFFFF` for `GRAPH_CONTIG`) |
-| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`), `FLAG_PHASE` (`0x0008`, see [phase](wtl-phase-v1.md)), `FLAG_STAR_PLOIDY` (`0x0010`); bits `5..16` must be `0` |
+| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`), `FLAG_PHASE` (`0x0008`, see [phase](wtl-phase-v1.md)), `FLAG_STAR_PLOIDY` (`0x0010`), `FLAG_OWN_CALLS` (`0x0020`); bits `6..16` must be `0` |
 | `12` | `4` | `window_idx` | `64 kb` window index (`start = window_idx * 65536`) |
 | `16` | `4` | `stripe_group` | `SubjectStripeId / 256` (`u32`) |
 | `20` | `2` | `stripe_count` | Distinct active stripes in this tile (`u16`, `<= 256`) |
@@ -213,6 +213,10 @@ exact sequence:
    genotype of an upstream deletion and applies only where the subject is an
    inferred `*`; it does not change the ploidy of other calls. Without such an
    entry the karyotype decides, as in tiles written before the flag existed.
+   With bit `0x20`, which only tiles with `FLAG_OWN_CALLS` have, the entry is
+   `0: u16 | allele_idx: u32 | 0: u32 | 0x20 + copies: u8 | subjects: u32-len Portable Roaring`:
+   the records of the allele call these subjects on `copies` (`0` or `1`) alleles, fewer
+   than another record at the position. For this allele the entry replaces their call.
 7. **Compact `allele_idx: u32` `WitnessPlane` (`WWIT`) & Fallback Stream**:
    `is_canonical_compact: u8 (0|1) | u32-len WWIT payload | fallback_count: u32 | fallback_count × 78 B raw witness | [if !is_canonical_compact: (compact_count + fallback_count) × orig_rank: u32]`
    (see Section 6.5).

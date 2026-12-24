@@ -542,7 +542,7 @@ fn star_reads_do_not_create_a_witness() {
 
 /// Lines at one position may call different numbers of copies: the most complete call counts.
 #[tokio::test]
-async fn the_most_complete_call_at_a_position_sets_the_ploidy() {
+async fn the_call_on_the_line_of_an_allele_sets_the_ploidy() {
     let lines = [
         "chr1 90 . A C . PASS . GT 0/0 0/0 0/0 0/0",
         "chr1 100 . A C . PASS . GT 1/. 1/1 0/1 0/0",
@@ -560,16 +560,17 @@ async fn the_most_complete_call_at_a_position_sets_the_ploidy() {
         let store = load(&vcf(4, &lines), path, SexKaryotype::XX).await.unwrap();
         for (contig, pos, alt, want) in [
             ("chr1", 90, "C", (0, 8)),
-            // 1 + 2 + 1 copies of C; 1 + 2 + 2 + 2 called copies.
+            // 1 + 2 + 1 copies of C; 1 + 2 + 2 + 2 called copies on its line, 1 + 1 + 0 + 1 on that
+            // of G.
             ("chr1", 100, "C", (4, 7)),
-            ("chr1", 100, "G", (1, 7)),
-            // 2 + 2 + 2 + 1.
-            ("chr1", 110, "C", (2, 7)),
-            ("chr1", 110, "G", (1, 7)),
+            ("chr1", 100, "G", (1, 3)),
+            // 1 + 1 + 2 + 1 and 2 + 2 + 0 + 1.
+            ("chr1", 110, "C", (2, 5)),
+            ("chr1", 110, "G", (1, 5)),
             ("chr1", 130, "C", (1, 8)),
-            // 1 + 2 + 2 + 2.
-            ("chrM", 200, "C", (2, 7)),
-            ("chrM", 200, "G", (1, 7)),
+            // 1 + 2 + 1 + 2 and 1 + 1 + 2 + 1.
+            ("chrM", 200, "C", (2, 6)),
+            ("chrM", 200, "G", (1, 5)),
         ] {
             assert_eq!(
                 store.counts(contig, pos, "A", alt),
@@ -577,7 +578,8 @@ async fn the_most_complete_call_at_a_position_sets_the_ploidy() {
                 "{path:?} {contig}:{pos}{alt}"
             );
         }
-        // 2 + 2 + 1 + 2.
-        assert_eq!(store.counts("chr1", 121, "T", "C"), (2, 7), "{path:?} 121");
+        // 2 + 1 + 1 + 2 and 1 + 2 + 1 + 2.
+        assert_eq!(store.counts("chr1", 121, "T", "C"), (2, 6), "{path:?} 121");
+        assert_eq!(store.counts("chr1", 121, "T", "G"), (0, 6), "{path:?} 121");
     }
 }

@@ -16,8 +16,8 @@ use warptile_stripe::{
 };
 
 use crate::facts::{
-    BandFact, CallFact, CoverFact, Fact, PhaseFact, PloidyFact, SlotKind, StarFact, WitnessFact,
-    explicit_star_origin,
+    BandFact, CallFact, CoverFact, Fact, OwnFact, PhaseFact, PloidyFact, SlotKind, StarFact,
+    WitnessFact, explicit_star_origin,
 };
 use crate::facts_star::with_star_ploidy;
 use crate::model::{AllelePlane, PlaneEntry};
@@ -131,6 +131,23 @@ pub(crate) fn extract_subject_facts<'s>(
                         }));
                     }
                 }
+            }
+        }
+        for own in &section.own_calls {
+            let Some(allele) = view.allele(own.allele_idx)? else {
+                continue;
+            };
+            for (set, copies) in [(&own.missing, 0), (&own.single, 1)] {
+                let locals = set.iter().filter_map(|raw| u16::try_from(raw).ok());
+                let locals = locals.map(LocalSubjectId).filter(|l| wanted(*l));
+                out.extend(locals.map(|local| {
+                    Fact::Own(OwnFact {
+                        subject: ctx.subject(local),
+                        modality: ctx.modality,
+                        allele_uid: allele.uid,
+                        copies,
+                    })
+                }));
             }
         }
         for w in section.witnesses.iter().filter(|w| wanted(w.local)) {

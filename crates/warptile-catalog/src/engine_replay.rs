@@ -228,7 +228,8 @@ impl OpenedState {
             }
             WalRecord::CapsuleDelta { .. }
             | WalRecord::PloidyDelta { .. }
-            | WalRecord::PhaseDelta { .. } => {}
+            | WalRecord::PhaseDelta { .. }
+            | WalRecord::OwnCallDelta { .. } => {}
         }
         Ok(())
     }

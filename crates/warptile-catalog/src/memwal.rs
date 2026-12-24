@@ -18,7 +18,7 @@ use warptile_core::{
 
 use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
 pub use crate::catalog_meta::CatalogMetaChange;
-use crate::facts::{PhaseFact, SlotKind};
+use crate::facts::{OwnFact, PhaseFact, SlotKind};
 pub use crate::memwal_segment::{decode_segment, encode_segment, fresh_segment_key};
 
 /// Pseudo-window hosting catalog-level entries of a stripe.
@@ -125,6 +125,15 @@ pub enum WalRecord {
         /// Sign (`+1` / `-1`).
         sign: i8,
     },
+    /// Signed call on the record of an allele, see [`OwnFact`].
+    OwnCallDelta {
+        /// Window.
+        window: WindowId,
+        /// Call.
+        fact: OwnFact,
+        /// Sign (`+1` / `-1`).
+        sign: i8,
+    },
     /// Callset retirement.
     RetireCallset {
         /// Callset.
@@ -201,6 +210,7 @@ impl WalRecord {
             | Self::PloidyDelta { subject, .. }
             | Self::TombstoneSubject { subject, .. } => Some(*subject),
             Self::PhaseDelta { fact, .. } => Some(fact.subject),
+            Self::OwnCallDelta { fact, .. } => Some(fact.subject),
             Self::CapsuleDelta { event, .. } => match event {
                 CapsuleDeltaEvent::AlleleCountDelta { subject, .. }
                 | CapsuleDeltaEvent::CallabilityBandDelta { subject, .. }

@@ -16,7 +16,9 @@ use warptile_core::{
     ModalitySlot, PloidyException, WindowId, expected_ploidy,
 };
 
-use super::oracle::{RawCall, ReferenceOracle, SubjectState, decode_linear_locus};
+use super::oracle::{
+    ActiveGermlineCallset, RawCall, ReferenceOracle, SubjectState, decode_linear_locus,
+};
 
 impl ReferenceOracle {
     fn assay_scope(&self, modality: ModalitySlot) -> &AssayScope {
@@ -52,10 +54,14 @@ impl ReferenceOracle {
         &self,
         subj: &SubjectState,
         modality: ModalitySlot,
-        contig: ContigId,
-        pos: u32,
+        (contig, pos): (ContigId, u32),
+        allele: Option<AlleleUid>,
     ) -> Option<Evidence> {
         let cs = subj.germline.get(&modality)?;
+        // The record of the allele does not call it, whatever other records say.
+        if cs.own_copies(allele, (contig, pos)) == Some(0) {
+            return None;
+        }
         if !self.assay_scope(modality).contains_locus(contig, pos) {
             return None;
         }
@@ -158,7 +164,7 @@ impl ReferenceOracle {
                     .0
                     .into_iter()
                     .filter(|m| only.is_none_or(|o| o == *m))
-                    .find(|&m| self.evidence(subj, m, locus.0, locus.1) == Some(kind))
+                    .find(|&m| self.evidence(subj, m, locus, query.allele) == Some(kind))
                     .map(|m| (m, kind))
             })?;
         let eval = self.eval_modality(subj, modality, locus, query.allele, kind);
@@ -191,6 +197,28 @@ impl ReferenceOracle {
         expected_ploidy(karyotype, self.contig_kind(contig), pos, &self.par)
     }
 
+    /// `*` copies at a position.
+    fn star_copies(
+        &self,
+        cs: &ActiveGermlineCallset,
+        (contig, pos): (ContigId, u32),
+        evidence: Evidence,
+    ) -> u8 {
+        match evidence {
+            Evidence::Explicit => cs.explicit_stars.get(&(contig, pos)).copied().unwrap_or(0),
+            // Heterozygous deletions of different origin lie on different haplotypes.
+            Evidence::InferredStar => cs
+                .spanning_deletions
+                .iter()
+                .filter(|d| d.contig == contig && d.start_0based <= pos && pos < d.end_0based_excl)
+                .map(|d| (d.origin_allele, d.is_hom))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|(_, is_hom)| if is_hom { 2 } else { 1 })
+                .sum(),
+        }
+    }
+
     /// Scalar evaluation of `(ploidy, star_dosage, optional (call, clamped_dosage))`.
     /// Returns `None` when effective ploidy is `0`.
     fn eval_modality(
@@ -202,7 +230,7 @@ impl ReferenceOracle {
         evidence: Evidence,
     ) -> Option<ModalityEval> {
         let cs = subj.germline.get(&modality)?;
-        // Of several genotypes at the position the most complete one counts: a recorded single copy
+        // Without a record of the allele, of several genotypes at the position the most complete one counts: a recorded single copy
         // is below the usual number, two recorded copies are not.
         let called = cs
             .called_copies
@@ -225,29 +253,30 @@ impl ReferenceOracle {
         if ploidy == 0 {
             return None;
         }
-        let star = match evidence {
-            Evidence::Explicit => cs.explicit_stars.get(&(contig, pos)).copied().unwrap_or(0),
-            // Heterozygous deletions of different origin lie on different haplotypes.
-            Evidence::InferredStar => cs
-                .spanning_deletions
-                .iter()
-                .filter(|d| d.contig == contig && d.start_0based <= pos && pos < d.end_0based_excl)
-                .map(|d| (d.origin_allele, d.is_hom))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .map(|(_, is_hom)| if is_hom { 2 } else { 1 })
-                .sum(),
+        // The single copy that the record of the allele calls.
+        if cs.own_copies(allele, (contig, pos)) == Some(1) {
+            let calls = cs.germline_calls.iter();
+            let calls = calls.filter(|c| Some(c.allele_uid) == allele).copied();
+            let call = calls.max_by_key(|c| c.dosage).map(|c| (c, c.dosage.min(1)));
+            let room = 1 - call.map_or(0, |c| c.1);
+            let star = self.star_copies(cs, (contig, pos), evidence).min(room);
+            return Some(ModalityEval {
+                ploidy: 1,
+                star,
+                call,
+            });
         }
-        .min(ploidy);
-        let non_star = ploidy.saturating_sub(star);
         let call = allele.and_then(|target| {
             cs.germline_calls
                 .iter()
                 .filter(|c| c.allele_uid == target)
                 .copied()
                 .max_by_key(|c| c.dosage)
-                .map(|c| (c, c.dosage.min(non_star)))
+                .map(|c| (c, c.dosage.min(ploidy)))
         });
+        // `*` of another record only has the copies that the allele leaves.
+        let room = ploidy - call.map_or(0, |c| c.1);
+        let star = self.star_copies(cs, (contig, pos), evidence).min(room);
         Some(ModalityEval { ploidy, star, call })
     }
 
@@ -266,7 +295,7 @@ impl ReferenceOracle {
         let find = |kind| {
             order
                 .into_iter()
-                .find(|&m| self.evidence(subj, m, contig, pos) == Some(kind))
+                .find(|&m| self.evidence(subj, m, (contig, pos), allele) == Some(kind))
                 .map(|m| (m, kind))
         };
         if let Some((win_mod, kind)) =
@@ -308,7 +337,7 @@ impl ReferenceOracle {
         }
         let mut per_mod_states: Vec<(u8, u8)> = Vec::new();
         for m in ModalitySlot::ALL {
-            if let Some(kind) = self.evidence(subj, m, contig, pos)
+            if let Some(kind) = self.evidence(subj, m, (contig, pos), allele)
                 && let Some(ev) = self.eval_modality(subj, m, (contig, pos), allele, kind)
             {
                 let d = ev.call.map_or(0, |(_, dosage)| dosage);

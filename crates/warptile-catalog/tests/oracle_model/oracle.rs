@@ -58,6 +58,35 @@ pub struct ActiveGermlineCallset {
     /// Copies called by each record and reference block on `[start, end)`; `None` is the usual
     /// number of the contig.
     pub called_copies: Vec<(ContigId, u32, u32, Option<PloidyException>)>,
+    /// Reference blocks among [`Self::called_copies`].
+    pub blocks: Vec<(ContigId, u32, u32, Option<PloidyException>)>,
+    /// Called copies (at most two) of each record that names an allele other than `*`.
+    pub record_copies: Vec<RecordCopies>,
+}
+
+/// Copies called by one record.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordCopies {
+    pub locus: (ContigId, u32),
+    pub allele: Option<AlleleUid>,
+    pub copies: u8,
+    pub flagged: bool,
+}
+
+impl ActiveGermlineCallset {
+    /// Copies called on the records of `allele`, if the position has a call of more copies.
+    #[must_use]
+    pub fn own_copies(&self, allele: Option<AlleleUid>, locus: (ContigId, u32)) -> Option<u8> {
+        let here = || self.record_copies.iter().filter(|r| r.locus == locus);
+        let own = here().filter(|r| r.allele.is_some() && r.allele == allele);
+        let (own, flagged) = own.map(|r| (r.copies, r.flagged)).max()?;
+        let by_record = here().any(|r| r.copies > own);
+        let by_block = self.blocks.iter().any(|&(contig, start, end, exception)| {
+            let covers = contig == locus.0 && start <= locus.1 && locus.1 < end;
+            covers && exception.map_or(own == 0 || flagged, |e| e.copy_count() > own)
+        });
+        (own < 2 && (by_record || by_block)).then_some(own)
+    }
 }
 
 /// One active somatic (`PartitionKind::SomaticDisjoint`) callset for `(subject, modality)`.
@@ -366,6 +395,8 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
     let mut witnesses: BTreeSet<(ContigId, u32, AlleleUid, u16, u16, u16)> = BTreeSet::new();
     let mut explicit_stars: BTreeMap<(ContigId, u32), u8> = BTreeMap::new();
     let mut called_copies = Vec::new();
+    let mut record_copies = Vec::new();
+    let mut blocks = Vec::new();
 
     for rec in &sub.records {
         let Some((contig, pos, _)) = record_linear_locus(rec) else {
@@ -400,6 +431,20 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
                 witnesses.insert(w);
             }
         }
+        if rec.partition == PartitionKind::GermlineDiploid {
+            record_copies.push(RecordCopies {
+                locus: (contig, pos),
+                allele: (!is_star).then_some(rec.allele_uid),
+                copies: rec
+                    .gt
+                    .alleles
+                    .iter()
+                    .flatten()
+                    .take(2)
+                    .fold(0, |n, _| n + 1),
+                flagged: rec.ploidy_override == Some(PloidyException::Haploid),
+            });
+        }
         if rec.gt.alleles.iter().flatten().count() == 0 {
             no_calls.push((contig, pos, pos + 1));
         } else {
@@ -418,6 +463,7 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
         } else {
             let (start, end) = (block.start_0based, block.end_0based_excl);
             called_copies.push((block.contig, start, end, block.attrs.ploidy));
+            blocks.push((block.contig, start, end, block.attrs.ploidy));
         }
     }
     for wit in &sub.witnesses {
@@ -458,6 +504,8 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
         witnesses: witness_vec,
         ploidy_exceptions: sub.ploidy_exceptions.clone(),
         called_copies,
+        blocks,
+        record_copies,
     }
 }
 

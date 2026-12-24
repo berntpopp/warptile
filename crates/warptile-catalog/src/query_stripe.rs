@@ -25,6 +25,7 @@ use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
 use crate::query_overlay::{
     HotOverlay, IntervalSweep, ploidy_kind, star_ploidy_kind, wal_subjects,
 };
+use crate::query_own::SharedLocus;
 use crate::query_phase::{CarrierPhase, PhaseScan, hot_carriers};
 use crate::query_resolve::{EntryPlanes, StripeLocus};
 use crate::tile_codec::{TileAuxData, extract_subject_facts};
@@ -41,8 +42,8 @@ pub(crate) struct ScanRequest {
     pub(crate) phase: bool,
 }
 
-struct ColdSection {
-    section: ModalitySection,
+pub(crate) struct ColdSection {
+    pub(crate) section: ModalitySection,
     cursor: CallabilityForwardCursor,
     stars: StarForwardCursor,
     star_entries: HashMap<u32, usize>,
@@ -114,7 +115,7 @@ impl ColdSection {
         })
     }
 
-    fn site(&self, allele_idx: u32) -> Option<&SitePlane> {
+    pub(crate) fn site(&self, allele_idx: u32) -> Option<&SitePlane> {
         let rank = *self.site_of.get(usize::try_from(allele_idx).ok()?)?;
         self.section.sites.get(usize::try_from(rank).ok()?)
     }
@@ -174,26 +175,30 @@ fn copy_words(dst: &mut Bits, src: &[u64]) {
 
 /// Scan state of one `(window, stripe)`.
 pub(crate) struct StripeScan<'a> {
-    ctx: QueryContext<'a>,
+    pub(crate) ctx: QueryContext<'a>,
     window: WindowId,
-    contig: ContigId,
+    pub(crate) contig: ContigId,
     pub(crate) stripe: SubjectStripeId,
     pub(crate) words: usize,
     /// Compacted tile, when one contributes.
     pub(crate) view: Option<SuperTileView<Bytes>>,
     pub(crate) aux: Option<Arc<TileAuxData>>,
-    cold: Vec<Option<ColdSection>>,
-    hot: Option<HotOverlay>,
+    pub(crate) cold: Vec<Option<ColdSection>>,
+    pub(crate) hot: Option<HotOverlay>,
     /// Subjects with uncompacted deltas, answered from facts.
     pub(crate) hot_subjects: Option<Bitmap>,
     /// Subjects still answered by the compacted planes (`None` = all).
-    cold_mask: Option<Bits>,
+    pub(crate) cold_mask: Option<Bits>,
+    /// Evidence for the last allele of [`Self::load_dose`].
     pub(crate) evidence: Vec<ModEvidence>,
-    expected: ExpectedPloidy,
+    pub(crate) expected: ExpectedPloidy,
+    /// Genotypes at the position, as the record of that allele has them.
     pub(crate) state: LocusState,
+    /// Evidence of the position while that of the allele differs.
+    pub(crate) shared: Option<SharedLocus>,
     pub(crate) dose: AlleleDose,
     pub(crate) phase: Option<PhaseScan>,
-    pos: u32,
+    pub(crate) pos: u32,
 }
 
 fn load_section(
@@ -326,6 +331,7 @@ impl<'a> StripeScan<'a> {
             expected: ExpectedPloidy::new(ctx, request.contig, stripe, words),
             dose: AlleleDose::new(words),
             phase,
+            shared: None,
             pos: 0,
         }))
     }
@@ -364,6 +370,7 @@ impl<'a> StripeScan<'a> {
     /// Returns [`CoreError::InvalidInterval`] if `pos` lies outside the window.
     pub(crate) fn seek(&mut self, pos: u32, tile_alleles: &[u32]) -> Result<(), CoreError> {
         self.pos = pos;
+        self.shared = None;
         let win_start = u32::try_from(self.window.start_pos_0based()).unwrap_or(0);
         let min_band = self.ctx.policy.min_ref_band;
         for (ev, cold) in self.evidence.iter_mut().zip(&mut self.cold) {
@@ -451,8 +458,10 @@ impl<'a> StripeScan<'a> {
         phase.set_allele(&self.state, phased.chain(hot_phased), cold.chain(hot_first));
     }
 
-    /// Computes [`Self::dose`] for one allele at the position of the last [`Self::seek`].
+    /// Computes [`Self::dose`] and [`Self::state`] for one allele at the position of the last
+    /// [`Self::seek`].
     pub(crate) fn load_dose(&mut self, tile_idx: Option<u32>, uid: &AlleleUid) {
+        self.select(tile_idx, uid);
         self.dose.reset();
         if let Some(idx) = tile_idx {
             for (entry, cold) in self.cold.iter().enumerate() {
@@ -476,9 +485,10 @@ impl<'a> StripeScan<'a> {
                 &mut self.dose,
             );
         }
+        self.fit_stars();
     }
 
-    /// Evidence at the position of the last [`Self::seek`], for listing and concordance.
+    /// Evidence for the last selected allele, for listing and concordance.
     pub(crate) fn stripe_locus(&self, allele: Option<AlleleUid>) -> StripeLocus<'_> {
         let target = allele.and_then(|uid| self.view.as_ref()?.allele_index(&uid));
         StripeLocus {

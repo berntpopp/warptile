@@ -192,7 +192,8 @@ warptile bench --stripes 15259 --modalities 4
   (`M`, `F`, `unknown`). A row without a matching sample, or a sample without a row, is an error.
 - A store holds one coordinate system, fixed by `init --coord-system` or the first ingest (default
   `GRCh38`). Input declared with another `--coord-system` is refused; the build of a file is not
-  detected. `GRCh38`/`hg38`, `GRCh37`/`hg19`/`b37` and `T2T-CHM13` set the pseudoautosomal regions
+  detected. `hg38` is stored as `GRCh38`, and `hg19` and `b37` as `GRCh37`; the `chrM` of UCSC
+  `hg19` differs from the others. `GRCh38`, `GRCh37` and `T2T-CHM13` set the pseudoautosomal regions
   of `chrX` and `chrY`; other names have none.
 - A modality has one assay scope for all its callsets. `--assay-scope` is refused when active
   callsets of that modality use a different scope or none.
@@ -222,7 +223,7 @@ the pseudoautosomal regions therefore has dosage 0 or 1. `plink2 --score` counts
 ### Stores of older releases
 
 Stores of releases that recorded no ingest rules can still be read and extended, but their counts
-differ from those of a new store in three ways:
+differ from those of a new store in four ways:
 
 - **Data.** Hom-ref genotypes without `GQ` or without `DP` were stored as not called. `AN` is too low
   where the source files have such genotypes, and they are reported as missing. No option corrects
@@ -231,6 +232,8 @@ differ from those of a new store in three ways:
 - **Spanning deletions.** Deletions of one base left no `*` on other files' alleles at that base, and
   the `*` of longer ones has the ploidy of the karyotype, not of the genotype with the deletion.
   Only a new store corrects this.
+- **Several records at one position.** `AN` of each allele rests on the most complete call of a sample at
+  the position, not on the record of that allele. Only a new store corrects this.
 - **Policy.** The store keeps its saved policy, which leaves hom-ref genotypes with `GQ` below 20 out of
   `AN`. `query` and `an` count them with `--min-gq 0`. `prs` and `gwas` always use the saved policy, so
   they need a new store. The policy also applies to data

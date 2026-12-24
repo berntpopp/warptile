@@ -9,7 +9,9 @@ use std::ops::Range;
 use croaring::Bitmap;
 use warptile_core::{AlleleUid, CallabilityBand, ContigId, ModalitySlot};
 
-use crate::facts::{CallFact, Fact, SlotKind, WitnessFact, allele_scan_locus, is_explicit_star};
+use crate::facts::{
+    CallFact, Fact, OwnFact, SlotKind, WitnessFact, allele_scan_locus, is_explicit_star,
+};
 use crate::facts_runs::CoverIndex;
 use crate::query_bits::Bits;
 use crate::query_eval::ModEvidence;
@@ -237,6 +239,8 @@ pub(crate) struct HotOverlay {
     /// Germline carrier calls, ascending by `(position, allele)`.
     calls: Vec<(u32, CallFact)>,
     pub(crate) somatic: Vec<CallFact>,
+    /// Calls that differ on the record of their allele, ascending by `(position, allele)`.
+    own: Vec<(u32, OwnFact)>,
     /// Every `(position, allele)` mentioned by a call or witness, ascending.
     alleles: Vec<(u32, AlleleUid)>,
     /// Positions at which the runs of each modality count.
@@ -262,12 +266,16 @@ impl HotOverlay {
         let clip = |start: u32, end: u32| start.max(range.start)..end.min(range.end);
         for fact in facts {
             if let Fact::Call(CallFact { allele_uid, .. })
-            | Fact::Witness(WitnessFact { allele_uid, .. }) = fact
+            | Fact::Witness(WitnessFact { allele_uid, .. })
+            | Fact::Own(OwnFact { allele_uid, .. }) = fact
                 && let Some((c, pos)) = allele_scan_locus(allele_uid)
                 && c == contig
                 && range.contains(&pos)
             {
                 out.alleles.push((pos, *allele_uid));
+                if let Fact::Own(own) = fact {
+                    out.own.push((pos, *own));
+                }
             }
             let group = fact.modality().as_u8();
             let local = fact.subject().local_id().0;
@@ -323,10 +331,12 @@ impl HotOverlay {
                         clip(p.start_0based, p.end_0based_excl),
                     );
                 }
-                Fact::Witness(_) | Fact::Cover(_) | Fact::Phase(_) => continue,
+                Fact::Witness(_) | Fact::Cover(_) | Fact::Phase(_) | Fact::Own(_) => continue,
             }
             out.modalities |= fact.modality().bit();
         }
+        out.own
+            .sort_unstable_by_key(|&(pos, o)| (pos, o.allele_uid));
         out.alleles.sort_unstable();
         out.alleles.dedup();
         sweep.finish();
@@ -352,6 +362,14 @@ impl HotOverlay {
             .calls
             .partition_point(|(p, c)| (*p, &c.allele_uid) <= (pos, uid));
         self.calls.get(lo..hi).unwrap_or_default()
+    }
+
+    /// Uncompacted calls that differ on the record of `(pos, uid)`.
+    pub(crate) fn own_of(&self, pos: u32, uid: &AlleleUid) -> &[(u32, OwnFact)] {
+        let key = |(p, o): &(u32, OwnFact)| (*p, o.allele_uid);
+        let lo = self.own.partition_point(|o| key(o) < (pos, *uid));
+        let hi = self.own.partition_point(|o| key(o) <= (pos, *uid));
+        self.own.get(lo..hi).unwrap_or_default()
     }
 
     /// Uncompacted germline carrier calls of all alleles at `pos`.
