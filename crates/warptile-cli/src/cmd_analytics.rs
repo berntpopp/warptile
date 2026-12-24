@@ -15,6 +15,7 @@ use warptile_io::encode_uid_hex;
 use crate::analytics_input::{parse_covariates_tsv, parse_phenotypes_tsv, parse_prs_weights_tsv};
 use crate::args_analytics::{GwasArgs, PrsArgs};
 use crate::cmd_write::open_store_for_query;
+use crate::count_basis::{state_basis, warn_about_basis};
 use crate::store_meta::StoreMeta;
 
 /// Maximum site rows returned inline in `warptile gwas` JSON preview when `--out` is omitted.
@@ -28,6 +29,7 @@ const GWAS_JSON_PREVIEW_LIMIT: usize = 50;
 pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let (engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
+    warn_about_basis(&engine, false);
     let weights = parse_prs_weights_tsv(&args.weights, &mut meta)?;
     meta.ensure_samples_loaded()?;
     let options = PrsOptions {
@@ -64,6 +66,7 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
             .collect();
         set(&mut result, "scores", json!(scores));
     }
+    state_basis(&engine, &mut result);
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
@@ -76,6 +79,7 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
 pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let (engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
+    warn_about_basis(&engine, false);
     let contig = args
         .contig
         .as_ref()
@@ -152,6 +156,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
             .collect();
         set(&mut result, "preview", json!(preview));
     }
+    state_basis(&engine, &mut result);
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 

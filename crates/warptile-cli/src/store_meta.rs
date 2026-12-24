@@ -267,109 +267,38 @@ impl StoreMeta {
         }
     }
 
-    /// Scrubs `subject` from `samples`, prunes any orphaned `AC=0` / carrier-free alleles from
-    /// `alleles.wmeta` and `.wtl.ann` sidecars by querying live carrier state in `engine`, and
-    /// returns the number of pruned allele entries.
-    ///
-    /// # Errors
-    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
-    pub fn scrub_subject(
-        &mut self,
-        engine: &WarptileEngine,
-        subject: GlobalSubjectId,
-    ) -> Result<usize, CoreError> {
-        self.scrub_subject_with_candidates(engine, subject, None)
+    /// Those of `alleles` that the store lists, in site order.
+    #[must_use]
+    pub fn listed_among(&self, alleles: &BTreeSet<AlleleUid>) -> Vec<AlleleUid> {
+        let uids = self.sites.iter().map(|site| site.allele_uid);
+        uids.filter(|uid| alleles.contains(uid)).collect()
     }
 
-    /// Scrubs `subject` from `samples` and prunes orphaned alleles restricted to `candidates`
-    /// (or all indexed sites when `candidates` is `None`).
+    /// Erases those of `alleles` that no live callset carries, from the site index, the site lists
+    /// and the annotations. Erases all alleles when no subject is left. Returns their number.
     ///
     /// # Errors
-    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
-    pub fn scrub_subject_with_candidates(
+    /// Propagates tile, site list, or `.wtl.ann` errors.
+    pub fn prune_alleles(
         &mut self,
         engine: &WarptileEngine,
-        subject: GlobalSubjectId,
-        candidates: Option<&HashSet<AlleleUid>>,
+        alleles: &HashSet<AlleleUid>,
     ) -> Result<usize, CoreError> {
-        self.samples.remove(&subject.0);
-        self.prune_candidate_alleles(engine, candidates, Some(subject.0))
-    }
-
-    /// Removes `subject` from `samples` and directly prunes the exact `pruned_alleles` reported
-    /// by the in-place `.wtl` scrubber from `alleles.wmeta` and `.wtl.ann` without extra tile
-    /// scans.
-    ///
-    /// # Errors
-    /// Propagates `.wtl.ann` sidecar rewrite errors.
-    pub fn scrub_subject_with_pruned_alleles(
-        &mut self,
-        subject: GlobalSubjectId,
-        pruned_alleles: &[AlleleUid],
-    ) -> Result<usize, CoreError> {
-        self.samples.remove(&subject.0);
-        if pruned_alleles.is_empty() {
-            return Ok(0);
-        }
-        let target: BTreeSet<AlleleUid> = pruned_alleles.iter().copied().collect();
-        self.drop_sites(&target)
-    }
-
-    /// Prunes alleles in `self.sites` that have no remaining live germline or somatic carriers
-    /// among active unshredded subjects in `engine`.
-    ///
-    /// # Errors
-    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
-    pub fn prune_orphaned_alleles(
-        &mut self,
-        engine: &WarptileEngine,
-        force_exclude_subject: Option<u64>,
-    ) -> Result<usize, CoreError> {
-        self.prune_candidate_alleles(engine, None, force_exclude_subject)
-    }
-
-    /// Prunes orphaned alleles from `self.sites` and `.wtl.ann`, restricting live carrier queries
-    /// to `candidates` when provided (keeping non-candidate sites untouched while active subjects
-    /// remain).
-    ///
-    /// # Errors
-    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
-    pub fn prune_candidate_alleles(
-        &mut self,
-        engine: &WarptileEngine,
-        candidates: Option<&HashSet<AlleleUid>>,
-        force_exclude_subject: Option<u64>,
-    ) -> Result<usize, CoreError> {
-        let excluded = force_exclude_subject.map(GlobalSubjectId);
-        let has_active_subjects = active_subjects(engine, None)
-            .iter()
-            .any(|&subject| Some(subject) != excluded);
-        let suspects: Vec<AlleleUid> = self
-            .sites
-            .iter()
-            .map(|site| site.allele_uid)
-            .filter(|uid| candidates.is_none_or(|c| c.contains(uid)))
-            .collect();
-        let live = if has_active_subjects {
-            if suspects.is_empty() {
-                return Ok(0);
-            }
-            engine.alleles_with_live_calls(&suspects, excluded)?
+        let uids = self.sites.iter().map(|site| site.allele_uid);
+        let gone: BTreeSet<AlleleUid> = if active_subjects(engine, None).is_empty() {
+            uids.collect()
         } else {
-            HashSet::new()
-        };
-        let pruned_uids: BTreeSet<AlleleUid> = if has_active_subjects {
-            suspects
+            let listed: Vec<AlleleUid> = uids.filter(|uid| alleles.contains(uid)).collect();
+            let live = engine.alleles_with_live_calls(&listed, None)?;
+            listed
                 .into_iter()
                 .filter(|uid| !live.contains(uid))
                 .collect()
-        } else {
-            self.sites.iter().map(|s| s.allele_uid).collect()
         };
-        if !pruned_uids.is_empty() {
-            self.drop_sites(&pruned_uids)?;
+        if gone.is_empty() {
+            return Ok(0);
         }
-        Ok(pruned_uids.len())
+        self.drop_sites(&gone)
     }
 
     /// Returns the number of loaded variant sites.

@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use rayon::prelude::*;
+use tracing::{debug, warn};
 use warptile_catalog::{SiteCounts, WarptileEngine};
 use warptile_core::{AlleleUid, ContigId, CoreError, VariantClass, WindowId};
 
@@ -40,6 +41,8 @@ pub struct SummaryTotals {
     pub unresolved: u64,
     /// Those among them with at least one carrier.
     pub unresolved_carried: u64,
+    /// Windows whose stored summary is missing or damaged, so that genotypes were evaluated.
+    pub unreadable_summaries: u64,
 }
 
 impl SummaryTotals {
@@ -65,6 +68,7 @@ impl SummaryTotals {
             (&mut self.hom_alt, other.hom_alt),
             (&mut self.unresolved, other.unresolved),
             (&mut self.unresolved_carried, other.unresolved_carried),
+            (&mut self.unreadable_summaries, other.unreadable_summaries),
         ] {
             *slot = slot.saturating_add(value);
         }
@@ -136,6 +140,13 @@ pub fn summarize_region(
     if let Some((_, writer)) = output {
         writer.commit()?;
     }
+    if totals.unreadable_summaries > 0 {
+        warn!(
+            "{} stored window summaries are missing or damaged; their counts were computed from the \
+             genotypes instead, which is slower. `warptile compact` writes them again",
+            totals.unreadable_summaries
+        );
+    }
     Ok(totals)
 }
 
@@ -164,7 +175,15 @@ impl<'a> Table<'a> {
         sites: &SiteBlock,
     ) -> Result<(), CoreError> {
         // Counts repeat, so each distinct set is formatted once.
-        if let Some(summary) = engine.window_summary(window, region.class)?
+        let stored = engine.window_summary(window, region.class);
+        if let Err(e) = &stored {
+            self.totals.unreadable_summaries += 1;
+            debug!(
+                "stored summary of a window at {}: {e}",
+                window.start_pos_0based()
+            );
+        }
+        if let Ok(Some(summary)) = stored
             && summary.covers(sites.digest())
         {
             let distinct = summary.distinct();

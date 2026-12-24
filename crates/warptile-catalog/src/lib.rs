@@ -21,6 +21,7 @@ pub mod deletion_vectors;
 pub mod engine;
 mod engine_admin;
 mod engine_bulk;
+mod engine_carried;
 mod engine_commit;
 mod engine_gc;
 mod engine_ops;
@@ -102,9 +103,9 @@ pub use kv::{
 };
 pub use manifest::{
     AnnotationTableRef, CallsetDescriptor, ColumnVersionRef, DetachedColumnDescriptor,
-    HeaderTemplateEntry, ManifestCounts, ManifestManager, ManifestSnapshot, ModalityQcState,
-    PartitionPointers, QueryPolicy, StripeStateRef, StripeVectorRecord, SuperTileDescriptor,
-    VectorRef, WindowSummaryRef,
+    HeaderTemplateEntry, INGEST_RULES_VERSION, ManifestCounts, ManifestManager, ManifestSnapshot,
+    ModalityQcState, PartitionPointers, QueryPolicy, StripeStateRef, StripeVectorRecord,
+    SuperTileDescriptor, VectorRef, WindowSummaryRef,
 };
 pub use memwal::{
     CATALOG_WINDOW, CallsetRegistration, MemWalView, RetireReason, ShardedMemWal,

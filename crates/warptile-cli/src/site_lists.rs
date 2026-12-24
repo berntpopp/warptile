@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use warptile_capsule::WarpCapsuleReader;
 use warptile_catalog::{CallsetStatus, WarptileEngine};
-use warptile_core::{CallsetId, ContigId, CoreError, EnvelopeCryptor};
+use warptile_core::{CallsetId, ContigId, CoreError, EnvelopeCryptor, crash_point};
 use warptile_io::{CohortVariantSite, SiteList};
 
 use crate::store_lock::{atomic_write_bytes, sync_dir};
@@ -165,6 +165,7 @@ impl SiteLists {
                 .is_disjoint(&active)
             {
                 let path = self.path(id);
+                crash_point();
                 fs::remove_file(&path).map_err(|e| io_error("remove", &path, &e))?;
                 removed = true;
             }

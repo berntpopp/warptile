@@ -25,6 +25,10 @@ use crate::memwal::{CallsetRegistration, ShardedMemWal, WalEntry, WalRecord, Wal
 pub const MAGIC_WAL_V2: [u8; 8] = *b"WWAL\x02\x00\x00\x00";
 /// Zstd level of `.wal` segment bodies (written once per acknowledged ingest).
 const WAL_ZSTD_LEVEL: i32 = 1;
+/// Largest entry metadata a V2 segment may hold. The largest legitimate one is an assay scope.
+const MAX_ENTRY_JSON_BYTES: u64 = 256 << 20;
+/// Largest capsule a V2 segment may hold.
+const MAX_JOURNALED_CAPSULE_BYTES: u64 = 1 << 30;
 /// Marks a key segment written by `flush()`, which is live only while a manifest references it.
 const FLUSH_MARKER: &str = "flush";
 
@@ -293,9 +297,13 @@ pub fn encode_segment(segment_id: u64, entries: &[&WalEntry]) -> Result<Vec<u8>,
     for entry in entries {
         let (meta, capsule) = split_capsule(entry);
         let json = serde_json::to_vec(meta.as_ref()).map_err(|e| json_err(&e))?;
+        let json_len = len_u64(json.len(), "WAL entry length")?;
+        check_entry_len(json_len, MAX_ENTRY_JSON_BYTES, "WAL entry")?;
         body.write_bytes_u32(&json)?;
         body.write_u8(u8::from(capsule.is_some()));
         if let Some(capsule) = capsule {
+            let capsule_len = len_u64(capsule.len(), "WAL capsule length")?;
+            check_entry_len(capsule_len, MAX_JOURNALED_CAPSULE_BYTES, "WAL capsule")?;
             body.write_bytes_u32(capsule)?;
         }
     }
@@ -321,38 +329,89 @@ fn read_v1_entry(cur: &mut WireCursor<'_>) -> Result<WalEntry, CoreError> {
     serde_json::from_slice(json).map_err(|e| json_err(&e))
 }
 
-fn read_v2_entry(cur: &mut WireCursor<'_>) -> Result<WalEntry, CoreError> {
-    let mut entry: WalEntry =
-        serde_json::from_slice(cur.read_bytes_u32()?).map_err(|e| json_err(&e))?;
-    if cur.read_u8()? != 0 {
-        let capsule = cur.read_bytes_u32()?.to_vec();
-        let WalRecord::RegisterCallset(reg) = &mut entry.record else {
-            return Err(CoreError::Codec(
-                "WAL capsule bytes on a non-registration entry".to_owned(),
-            ));
-        };
-        reg.unsealed_capsule = Some(capsule);
-    }
-    Ok(entry)
+/// Decompresses a V2 body entry by entry, so that a damaged segment cannot demand more memory than
+/// its entries may take.
+struct BodyReader<'a> {
+    zstd: zstd::stream::read::Decoder<'a, std::io::BufReader<&'a [u8]>>,
+    /// Bytes that the header promises and that were not read yet.
+    remaining: u64,
 }
 
-fn inflate_body(cur: &mut WireCursor<'_>) -> Result<Vec<u8>, CoreError> {
-    let raw_len = cur.read_u64()?;
-    let packed = cur.read_slice(cur.remaining())?;
-    let codec = |e: std::io::Error| CoreError::Codec(format!("WAL segment body: {e}"));
-    let mut out = Vec::new();
-    zstd::stream::read::Decoder::new(packed)
-        .map_err(codec)?
-        .take(raw_len.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(codec)?;
-    if len_u64(out.len(), "WAL segment body length")? != raw_len {
+impl<'a> BodyReader<'a> {
+    fn new(cur: &mut WireCursor<'a>) -> Result<Self, CoreError> {
+        let remaining = cur.read_u64()?;
+        let packed = cur.read_slice(cur.remaining())?;
+        Ok(Self {
+            zstd: zstd::stream::read::Decoder::new(packed).map_err(|e| body_err(&e))?,
+            remaining,
+        })
+    }
+
+    fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], CoreError> {
+        let mut out = [0_u8; N];
+        self.zstd.read_exact(&mut out).map_err(|e| body_err(&e))?;
+        self.consume(len_u64(N, "WAL segment field")?)?;
+        Ok(out)
+    }
+
+    fn consume(&mut self, bytes: u64) -> Result<(), CoreError> {
+        self.remaining = self.remaining.checked_sub(bytes).ok_or_else(|| {
+            CoreError::Codec("WAL segment body is longer than its header states".to_owned())
+        })?;
+        Ok(())
+    }
+
+    fn read_bytes(&mut self, limit: u64, what: &'static str) -> Result<Vec<u8>, CoreError> {
+        let len = u64::from(u32::from_le_bytes(self.read_exact()?));
+        check_entry_len(len, limit, what)?;
+        self.consume(len)?;
+        let mut out = Vec::new();
+        (&mut self.zstd)
+            .take(len)
+            .read_to_end(&mut out)
+            .map_err(|e| body_err(&e))?;
+        if len_u64(out.len(), what)? != len {
+            return Err(CoreError::Codec(format!("{what} is truncated")));
+        }
+        Ok(out)
+    }
+
+    fn read_entry(&mut self) -> Result<WalEntry, CoreError> {
+        let json = self.read_bytes(MAX_ENTRY_JSON_BYTES, "WAL entry")?;
+        let mut entry: WalEntry = serde_json::from_slice(&json).map_err(|e| json_err(&e))?;
+        let [has_capsule] = self.read_exact()?;
+        if has_capsule != 0 {
+            let WalRecord::RegisterCallset(reg) = &mut entry.record else {
+                return Err(CoreError::Codec(
+                    "WAL capsule bytes on a non-registration entry".to_owned(),
+                ));
+            };
+            reg.unsealed_capsule =
+                Some(self.read_bytes(MAX_JOURNALED_CAPSULE_BYTES, "WAL capsule")?);
+        }
+        Ok(entry)
+    }
+
+    fn finish(mut self) -> Result<(), CoreError> {
+        let mut extra = [0_u8; 1];
+        if self.remaining != 0 || self.zstd.read(&mut extra).map_err(|e| body_err(&e))? != 0 {
+            return Err(CoreError::Codec("trailing bytes in WAL segment".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+fn body_err(e: &std::io::Error) -> CoreError {
+    CoreError::Codec(format!("WAL segment body: {e}"))
+}
+
+fn check_entry_len(len: u64, limit: u64, what: &str) -> Result<(), CoreError> {
+    if len > limit {
         return Err(CoreError::Codec(format!(
-            "WAL segment body is {} bytes, expected {raw_len}",
-            out.len()
+            "{what} of {len} bytes exceeds the limit of {limit}"
         )));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Decodes and verifies a [`MAGIC_WAL_V2`] or `MAGIC_WAL_V1` segment into `(segment_id, entries)`.
@@ -374,20 +433,12 @@ pub fn decode_segment(bytes: &[u8]) -> Result<(u64, Vec<WalEntry>), CoreError> {
     let first_lsn = cur.read_u64()?;
     let last_lsn = cur.read_u64()?;
     let count = to_usize(u64::from(cur.read_u32()?), "WAL segment entry count")?;
-    let inflated = if is_v2 {
-        inflate_body(&mut cur)?
-    } else {
-        Vec::new()
-    };
-    if is_v2 {
-        cur = WireCursor::new(&inflated);
-    }
+    let mut v2 = is_v2.then(|| BodyReader::new(&mut cur)).transpose()?;
     let mut entries = Vec::with_capacity(count.min(1 << 16));
     for _ in 0..count {
-        let entry = if is_v2 {
-            read_v2_entry(&mut cur)?
-        } else {
-            read_v1_entry(&mut cur)?
+        let entry = match &mut v2 {
+            Some(body) => body.read_entry()?,
+            None => read_v1_entry(&mut cur)?,
         };
         if entry.lsn < first_lsn || entry.lsn > last_lsn {
             return Err(CoreError::Codec(format!(
@@ -396,6 +447,9 @@ pub fn decode_segment(bytes: &[u8]) -> Result<(u64, Vec<WalEntry>), CoreError> {
             )));
         }
         entries.push(entry);
+    }
+    if let Some(body) = v2 {
+        body.finish()?;
     }
     if !cur.is_eof() {
         return Err(CoreError::Codec("trailing bytes in WAL segment".to_owned()));
@@ -448,5 +502,45 @@ mod tests {
             decode_segment(&bad),
             Err(CoreError::ChecksumMismatch { .. })
         ));
+    }
+
+    /// A V2 segment with one entry whose body is `body`, declared as `raw_len` bytes long.
+    fn segment_with_body(raw_len: u64, packed: &[u8]) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_raw(&MAGIC_WAL_V2);
+        for value in [1, 1, 1] {
+            w.write_u64(value);
+        }
+        w.write_u32(1);
+        w.write_u64(raw_len);
+        w.write_raw(packed);
+        let crc = w.crc32();
+        w.write_u32(crc);
+        w.into_bytes()
+    }
+
+    #[test]
+    fn a_segment_cannot_demand_unbounded_memory() {
+        // One entry of 4 GiB of zeros, a few hundred kilobytes when compressed.
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        std::io::Write::write_all(&mut encoder, &u32::MAX.to_le_bytes()).unwrap();
+        std::io::copy(
+            &mut std::io::repeat(0).take(u64::from(u32::MAX)),
+            &mut encoder,
+        )
+        .unwrap();
+        let packed = encoder.finish().unwrap();
+        let raw = segment_with_body(u64::from(u32::MAX) + 4, &packed);
+        let err = decode_segment(&raw).unwrap_err().to_string();
+        assert!(err.contains("exceeds the limit"), "{err}");
+
+        // An entry longer than the declared body, and a body shorter than declared.
+        let small = |body: &[u8]| zstd::bulk::compress(body, 1).unwrap();
+        for raw in [
+            segment_with_body(8, &small(&[9, 0, 0, 0, b'{', b'}', 0, 0, 0, 0, 0, 0, 0])),
+            segment_with_body(400, &small(&[200, 0, 0, 0, b'{'])),
+        ] {
+            assert!(matches!(decode_segment(&raw), Err(CoreError::Codec(_))));
+        }
     }
 }

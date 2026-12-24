@@ -1,6 +1,6 @@
 //! Write-path CLI command handlers: `init`, `ingest`, `replace`, `delete`, `annotate`, `compact`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::Arc;
 
@@ -12,9 +12,9 @@ use warptile_catalog::{
     allele_linear_locus, graph_snarl_window_pos,
 };
 use warptile_core::{
-    AlleleUid, CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest,
-    CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype,
-    StorageProfile, SubjectStripeId, WindowId,
+    CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest, CoreError,
+    EnvelopeCryptor, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile,
+    SubjectStripeId, WindowId,
 };
 use warptile_io::{
     IngestedCallset, SiteList, VcfIngestOptions, decode_uid_hex, encode_uid_hex,
@@ -29,12 +29,14 @@ use crate::cmd_ingest::{
     ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file,
     resolve_ingest_format,
 };
+use crate::count_basis::warn_before_ingest;
+use crate::erasure::{self, PendingErasure};
 use crate::store_meta::{
     StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
 };
-use crate::store_meta_bin::record_is_indexable;
 use crate::store_open::{
-    existing_manifest, open_store_for_write, open_store_for_write_mode, require_store,
+    existing_manifest, finish_pending_erasure, open_store_for_write, open_store_for_write_mode,
+    require_store,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
 
@@ -72,6 +74,9 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
     fs::create_dir_all(&state_root)
         .map_err(|e| CoreError::Storage(format!("create state {}: {e}", state_root.display())))?;
     let _lock = acquire_write_lock(&state_root)?;
+    if existing.is_some() {
+        finish_pending_erasure(&args.access).await?;
+    }
     let meta = StoreMeta::load_or_init(&state_root)?;
     let keyring = if profile.is_locus_only() && args.access.keyring.is_none() {
         open_keyring_for_read(&args.access)?
@@ -132,6 +137,7 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         }
         engine.set_storage_profile(storage_profile);
     }
+    warn_before_ingest(&engine);
     let format = resolve_ingest_format(args.format, &args.input);
     if args.samples.is_some() && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
         return Err(CoreError::Codec(
@@ -224,13 +230,13 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         )));
     }
 
-    let (differ_events_opt, old_uids) = if let Some(ref old_bytes) = old_capsule_bytes {
+    warn_before_ingest(&engine);
+    let differ_events_opt = if let Some(ref old_bytes) = old_capsule_bytes {
         let old_reader = WarpCapsuleReader::open(old_bytes, cryptor_ref)?;
         let new_reader = WarpCapsuleReader::open(&ingested.capsule_bytes, cap_cryptor)?;
-        let diff_events = count_diff_events(&meta, &old_reader, &new_reader)?;
-        (diff_events, Some(collect_reader_allele_uids(&old_reader)?))
+        count_diff_events(&meta, &old_reader, &new_reader)?
     } else {
-        (None, None)
+        None
     };
     sync_contig_ploidy_kinds(&mut engine, &meta);
     let mut sub = to_callset_submission(&ingested);
@@ -242,14 +248,15 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     meta.register_sample(old_desc.subject.0, &ingested.sample_name, karyotype);
     meta.index_capsule(&ingested.data);
     meta.save()?;
-    let lists = meta.site_lists();
-    let star_sites = lists.star_sites(&engine, cryptor_ref, &[old_id]).await?;
+    let stars = meta
+        .site_lists()
+        .star_sites(&engine, cryptor_ref, &[old_id])
+        .await?;
+    let erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
+    erasure.save(&state_root)?;
     let receipt = engine.replace_callset(old_id, sub).await?;
-    let _ = meta.prune_candidate_alleles(&engine, old_uids.as_ref(), None)?;
     let snapshot = engine.flush().await?;
-    lists.erase_stars(&engine, star_sites)?;
-    lists.remove_unused(&engine)?;
-    meta.save()?;
+    erasure.finish(&args.access, &engine, &mut meta)?;
     let differ_events = differ_events_opt.unwrap_or_else(|| {
         receipt
             .added_events
@@ -305,70 +312,38 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
 
-    let will_inplace_scrub = args.callset_id.is_none()
-        && args.shred_subject.is_some_and(|sid| {
-            GlobalSubjectId(sid)
-                .stripe_id()
-                .is_ok_and(|st| engine.stripe_vector(st).is_some())
-                && engine.inspect_summary().wal_entries == 0
-        });
     let affected_cids = collect_affected_callset_ids(&engine, args);
-    let lists = meta.site_lists();
-    let star_sites = lists
+    let stars = meta
+        .site_lists()
         .star_sites(&engine, cryptor_ref, &affected_cids)
         .await?;
-    let candidates = if will_inplace_scrub {
-        None
-    } else {
-        collect_callset_allele_uids(&engine, cryptor_ref, &affected_cids).await
-    };
-
-    let mut deleted_callset = None;
-    let mut shredded_subject = None;
-    let mut newly_shredded = false;
-    let mut gc_deleted_objects = 0_u64;
-
-    let affected_subjects: Vec<GlobalSubjectId> = args
-        .callset_id
-        .and_then(|cid| engine.callset(CallsetId(cid)))
+    let shred = args.shred_subject.map(GlobalSubjectId);
+    let subjects = affected_cids
+        .iter()
+        .filter_map(|&cid| engine.callset(cid))
         .map(|c| c.subject)
-        .into_iter()
+        .chain(shred)
         .collect();
-    if let Some(cid) = args.callset_id {
-        engine.delete_callset(CallsetId(cid))?;
-        deleted_callset = Some(cid);
-    }
-    let pruned_alleles = if let Some(sid) = args.shred_subject {
-        let subject = GlobalSubjectId(sid);
-        let report = engine.shred_and_scrub_subject_detailed(subject).await?;
-        newly_shredded = report.newly_shredded;
-        gc_deleted_objects = report.gc_deleted_objects;
-        let report_pruned = report.pruned_alleles;
-        shredded_subject = Some(sid);
-        if (will_inplace_scrub || !report_pruned.is_empty()) && args.callset_id.is_none() {
-            if engine.known_stripes().len() <= 1 || report_pruned.is_empty() {
-                meta.scrub_subject_with_pruned_alleles(subject, &report_pruned)?
-            } else {
-                let cand_set: HashSet<AlleleUid> = report_pruned.into_iter().collect();
-                meta.scrub_subject_with_candidates(&engine, subject, Some(&cand_set))?
-            }
-        } else {
-            match candidates.as_ref() {
-                Some(cands) => meta.scrub_subject_with_candidates(&engine, subject, Some(cands))?,
-                None => meta.scrub_subject(&engine, subject)?,
-            }
-        }
-    } else {
-        let _ = engine.flush().await?;
-        match candidates.as_ref() {
-            Some(cands) => meta.prune_candidate_alleles(&engine, Some(cands), None)?,
-            None => meta.prune_orphaned_alleles(&engine, None)?,
-        }
+    let erasure = PendingErasure::plan(&engine, &meta, subjects, shred, stars)?;
+    erasure.save(&state_root)?;
+
+    let removal_state = |engine: &WarptileEngine| {
+        let status = |cid: &CallsetId| engine.callset(*cid).map(|c| c.status);
+        let shredded = &engine.staged_snapshot().shredded_subjects;
+        (
+            affected_cids.iter().map(status).collect::<Vec<_>>(),
+            shred.is_some_and(|s| shredded.contains(&s)),
+        )
     };
-    meta.retain_active_samples(&engine, &affected_subjects);
-    lists.erase_stars(&engine, star_sites)?;
-    lists.remove_unused(&engine)?;
-    meta.save()?;
+    let before = removal_state(&engine);
+    let removed = remove_from_engine(&mut engine, args, &erasure).await;
+    if removed.is_err() && removal_state(&engine) == before {
+        // The engine refused before it removed anything. After any later error the removal may be in
+        // the log or in a manifest, so the record stays.
+        erasure::clear(&state_root)?;
+    }
+    let (newly_shredded, gc_deleted_objects) = removed?;
+    let pruned_alleles = erasure.finish(&args.access, &engine, &mut meta)?;
     if newly_shredded {
         // The rewritten windows lost their summaries.
         refresh_summaries(&mut engine, &meta).await;
@@ -376,13 +351,32 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
 
     Ok(json!({
         "status": "deleted",
-        "deleted_callset_id": deleted_callset,
-        "shredded_subject_id": shredded_subject,
+        "deleted_callset_id": args.callset_id,
+        "shredded_subject_id": args.shred_subject,
         "newly_shredded": newly_shredded,
         "pruned_alleles": pruned_alleles,
         "gc_deleted_objects": gc_deleted_objects,
         "committed_seq": engine.current_snapshot().seq.0,
     }))
+}
+
+/// Removes the callset and the subject named by `args` and commits. Returns whether the subject was
+/// newly shredded, and the number of deleted objects.
+async fn remove_from_engine(
+    engine: &mut WarptileEngine,
+    args: &DeleteArgs,
+    erasure: &PendingErasure,
+) -> Result<(bool, u64), CoreError> {
+    if let Some(cid) = args.callset_id {
+        engine.delete_callset(CallsetId(cid))?;
+    }
+    let Some(subject) = erasure.shred else {
+        engine.flush().await?;
+        return Ok((false, 0));
+    };
+    erasure.stage_annotation_removal(engine)?;
+    let report = engine.shred_and_scrub_subject_detailed(subject).await?;
+    Ok((report.newly_shredded, report.gc_deleted_objects))
 }
 
 /// Executes `warptile annotate`, attaching canonical [`ConsequenceClass`] values 1:1 onto both
@@ -556,42 +550,4 @@ fn collect_affected_callset_ids(engine: &WarptileEngine, args: &DeleteArgs) -> V
         cids.insert(CallsetId(cid));
     }
     cids.into_iter().collect()
-}
-
-fn collect_reader_allele_uids(
-    reader: &WarpCapsuleReader<'_>,
-) -> Result<HashSet<AlleleUid>, CoreError> {
-    let data = reader.read_all()?;
-    let mut uids = HashSet::new();
-    for rec in &data.records {
-        if record_is_indexable(rec) {
-            uids.insert(rec.allele_uid);
-        }
-    }
-    Ok(uids)
-}
-
-async fn collect_callset_allele_uids(
-    engine: &WarptileEngine,
-    cryptor: Option<&dyn EnvelopeCryptor>,
-    callset_ids: &[CallsetId],
-) -> Option<HashSet<AlleleUid>> {
-    let mut uids = HashSet::new();
-    for &cid in callset_ids {
-        let Ok(bytes) = engine.read_callset_capsule(cid).await else {
-            return None;
-        };
-        let Ok(reader) = WarpCapsuleReader::open(&bytes, cryptor) else {
-            return None;
-        };
-        let Ok(data) = reader.read_all() else {
-            return None;
-        };
-        for rec in &data.records {
-            if record_is_indexable(rec) {
-                uids.insert(rec.allele_uid);
-            }
-        }
-    }
-    Some(uids)
 }

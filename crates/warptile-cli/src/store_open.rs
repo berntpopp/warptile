@@ -7,6 +7,7 @@ use warptile_catalog::{EngineConfig, ManifestManager, ManifestSnapshot, StoreUri
 use warptile_core::{CoreError, EnvelopeCryptor, StorageProfile};
 
 use crate::args::StoreAccessArgs;
+use crate::erasure::{self, PendingErasure};
 use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta::StoreMeta;
 
@@ -65,9 +66,32 @@ pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStor
 
 /// Like [`open_store_for_write`], for a bulk load or with a storage profile override.
 ///
+/// Finishes an interrupted erasure first, so the caller must hold the write lock.
+///
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_write_mode(
+    access: &StoreAccessArgs,
+    bulk_load: bool,
+    profile_override: Option<StorageProfile>,
+) -> Result<OpenedStore, CoreError> {
+    finish_pending_erasure(access).await?;
+    open_for_write(access, bulk_load, profile_override).await
+}
+
+/// Finishes an erasure that a crashed command left behind. The caller must hold the write lock.
+///
+/// # Errors
+/// Propagates the errors of opening the store and of the erasure.
+pub async fn finish_pending_erasure(access: &StoreAccessArgs) -> Result<(), CoreError> {
+    if let Some(pending) = PendingErasure::load(&access.local_state_root()?)? {
+        let (mut engine, mut meta, _keyring) = open_for_write(access, false, None).await?;
+        erasure::complete(pending, access, &mut engine, &mut meta).await?;
+    }
+    Ok(())
+}
+
+async fn open_for_write(
     access: &StoreAccessArgs,
     bulk_load: bool,
     profile_override: Option<StorageProfile>,
@@ -119,6 +143,7 @@ pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore
         ..EngineConfig::default()
     };
     let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    erasure::ensure_none_pending(&state_root, &engine)?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
@@ -147,6 +172,7 @@ pub async fn open_store_for_query(access: &StoreAccessArgs) -> Result<OpenedStor
             CoreError::NotFound(_) => no_store(access),
             other => other,
         })?;
+    erasure::ensure_none_pending(&state_root, &engine)?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));

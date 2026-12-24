@@ -1,6 +1,6 @@
 //! Phase of a [`ModalitySection`]: the `WPHS` block behind the section payload.
 //!
-//! Tiles with [`FLAG_PHASE`](crate::supertile::FLAG_PHASE) append the block to every section that
+//! Tiles with [`FLAG_PHASE`] append the block to every section that
 //! has phase to keep. The `WSEC` sub-TOC does not describe it, so readers that only count never
 //! fetch or parse it.
 

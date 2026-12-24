@@ -148,7 +148,9 @@ async fn load(text: &str, path: Path, karyotype: SexKaryotype) -> Result<Store, 
         let callsets =
             ingest(text, &options, &mut headers, &mut contigs, None).map_err(|e| e.to_string())?;
         for c in &callsets {
-            engine.register_subject_karyotype(c.data.subject, karyotype);
+            engine
+                .register_subject_karyotype(c.data.subject, karyotype)
+                .unwrap();
         }
         ingest_owned_into_engine(&mut engine, callsets)
             .await

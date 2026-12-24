@@ -563,7 +563,7 @@ async fn region_summary_2000_dense_sites_multimodality_stars_ploidy_and_chrx_par
         } else {
             SexKaryotype::XY
         };
-        eng.register_subject_karyotype(subj(0, local), k);
+        eng.register_subject_karyotype(subj(0, local), k)?;
     }
 
     let auto_sites: Vec<u32> = (0_u32..2_u32)

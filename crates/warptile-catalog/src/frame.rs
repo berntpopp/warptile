@@ -12,9 +12,9 @@ use object_store::{ObjectStore, PutMode, PutPayload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
-use warptile_core::CoreError;
 pub use warptile_core::wire::MAGIC_WAL_V1;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
+use warptile_core::{CoreError, crash_point};
 
 use crate::conditional_put::put_conditional;
 
@@ -150,6 +150,7 @@ pub(crate) async fn delete_objects(
 ) -> Result<u64, CoreError> {
     use object_store::ObjectStoreExt as _;
     let removed = run_bounded(keys, MAX_CONCURRENT_IO, |key| async move {
+        crash_point();
         match store.delete(&key).await {
             Ok(()) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),

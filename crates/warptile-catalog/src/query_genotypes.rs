@@ -12,6 +12,7 @@ use warptile_core::{
 };
 
 use crate::engine::WarptileEngine;
+use crate::engine_carried::is_carrier_call;
 use crate::facts::{Fact, allele_linear_locus, is_explicit_star};
 use crate::model::LocusQuery;
 use crate::query::{QueryContext, collect_cold_somatic};
@@ -341,6 +342,14 @@ fn live_in_window(
                         live.insert(allele.uid);
                     }
                 }
+                for fraction in &section.heteroplasmy {
+                    if active.contains(u32::from(fraction.local.0))
+                        && let Some(allele) = cached.view.allele(fraction.allele_idx)?
+                        && uids.contains(&allele.uid)
+                    {
+                        live.insert(allele.uid);
+                    }
+                }
             }
             for uid in uids {
                 if live.contains(uid) {
@@ -362,7 +371,7 @@ fn live_in_window(
         } else {
             for fact in load_live_facts(ctx, window, stripe)? {
                 if let Fact::Call(c) = fact
-                    && (c.dosage > 0 || c.somatic)
+                    && is_carrier_call(&c)
                     && Some(c.subject) != exclude
                     && uids.contains(&c.allele_uid)
                 {
