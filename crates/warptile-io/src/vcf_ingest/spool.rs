@@ -33,6 +33,9 @@ use crate::vcf_export::CohortVariantSite;
 const SPOOL_ROWS: usize = 250_000;
 /// Callsets rebuilt together, to use the available cores.
 const REBUILD_BATCH: usize = 16;
+/// Total `INFO` text up to which the parsed form is kept for all samples to copy. It takes several
+/// times as much memory.
+const MAX_PARSED_INFO: usize = 16 * 1024 * 1024;
 /// Placeholder tag naming the site whose `INFO` text a spooled record refers to.
 const TAG_SITE: &str = "WARP:SITE";
 
@@ -44,9 +47,13 @@ pub struct SpooledCallsets {
     ready: VecDeque<IngestedCallset>,
     /// `INFO` column per parsed site; empty when `INFO` is not kept.
     site_info: Vec<Box<str>>,
+    /// Parsed form of `site_info`, unless that is too large.
+    parsed_info: Vec<InfoTags>,
     header: HeaderInfo,
     sites: Vec<CohortVariantSite>,
 }
+
+type InfoTags = Vec<(String, ExtTagValue)>;
 
 struct SpooledSample {
     name: String,
@@ -154,10 +161,18 @@ impl SpooledCallsets {
                 next_chunk_ord,
             })
             .collect();
+        let info_len: usize = site_info.iter().map(|info| info.len()).sum();
+        let parsed_info = if info_len <= MAX_PARSED_INFO {
+            let info = site_info.par_iter();
+            info.map(|info| info_tags(info, &header)).collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             pending,
             ready: VecDeque::new(),
             site_info,
+            parsed_info,
             header,
             sites: sites.into_sites(),
         })
@@ -224,6 +239,11 @@ impl SpooledCallsets {
         Ok(out)
     }
 
+    fn info_of(&self, site: usize) -> Option<InfoTags> {
+        let parse = || Some(info_tags(self.site_info.get(site)?, &self.header));
+        self.parsed_info.get(site).cloned().or_else(parse)
+    }
+
     fn rebuild(
         &self,
         sample: SpooledSample,
@@ -249,13 +269,11 @@ impl SpooledCallsets {
                 let (_, ExtTagValue::Int(idx)) = rec.ext_tags.get(at)? else {
                     return None;
                 };
-                Some((at, self.site_info.get(usize::try_from(*idx).ok()?)?))
+                Some((at, self.info_of(usize::try_from(*idx).ok()?)?))
             }) else {
                 continue;
             };
-            rec.ext_tags
-                .splice(at..=at, info_tags(info, &self.header))
-                .for_each(drop);
+            rec.ext_tags.splice(at..=at, info).for_each(drop);
         }
         let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
         Ok(IngestedCallset {

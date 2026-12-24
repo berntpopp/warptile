@@ -6,13 +6,13 @@
 //! `coord_system`) | fixed-stride `(stripe, modality)` section-offset directory + section
 //! payloads | optional disjoint somatic partition | body CRC32 (over bytes `64..len-4`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use warptile_core::wire::{MAGIC_WTL_V1, WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigId, CoordSystemDigest, CoreError, ModalitySlot,
-    SubjectStripeId, SuperTileId,
+    AlleleUid, AlleleUidHashMap, CallabilityBand, ContigId, CoordSystemDigest, CoreError,
+    ModalitySlot, SubjectStripeId, SuperTileId,
 };
 
 use crate::bitset::StripeBitset;
@@ -224,7 +224,7 @@ pub struct SuperTile {
     pub(crate) id: SuperTileId,
     pub(crate) boundary: BoundaryIndex,
     pub(crate) alleles: Vec<TileAllele>,
-    pub(crate) uid_to_idx: HashMap<AlleleUid, u32>,
+    pub(crate) uid_to_idx: AlleleUidHashMap<u32>,
     pub(crate) soa: AlleleSoaIndex,
     pub(crate) sections: BTreeMap<(SubjectStripeId, ModalitySlot), ModalitySection>,
     pub(crate) somatic: Vec<SomaticPlane>,

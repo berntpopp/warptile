@@ -1,11 +1,12 @@
 //! $O(1)$-indexed [`SuperTileBuilder`], `.wtl` wire serializer/deserializer, and on-wire
 //! Structure-of-Arrays (`SoA`) allele encoder.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    AlleleUid, AssayScope, CoreError, ModalitySlot, SubjectStripeId, SuperTileId, WindowId,
+    AlleleUid, AlleleUidBuildHasher, AlleleUidHashMap, AssayScope, CoreError, ModalitySlot,
+    SubjectStripeId, SuperTileId, WindowId,
 };
 
 use crate::boundary::BoundaryIndex;
@@ -133,7 +134,7 @@ impl SuperTile {
         let mut bw = WireWriter::new();
         self.boundary.encode_into(&mut bw)?;
         let (allele_bytes, mut toc_flags) = encode_soa_alleles(&self.alleles);
-        let allele_map: HashMap<AlleleUid, (u32, u32)> = self
+        let allele_map: AlleleUidHashMap<(u32, u32)> = self
             .alleles
             .iter()
             .enumerate()
@@ -308,7 +309,10 @@ impl SuperTileBuilder {
                 id,
                 boundary: BoundaryIndex::empty(id.window),
                 alleles: Vec::with_capacity(allele_capacity),
-                uid_to_idx: HashMap::with_capacity(allele_capacity),
+                uid_to_idx: AlleleUidHashMap::with_capacity_and_hasher(
+                    allele_capacity,
+                    AlleleUidBuildHasher,
+                ),
                 soa: AlleleSoaIndex::default(),
                 sections: BTreeMap::new(),
                 somatic: Vec::new(),

@@ -1,14 +1,14 @@
 //! Wire codec, compact `allele_idx: u32` [`WitnessPlane`] serialization, and lazy zero-copy
 //! section extraction for [`ModalitySection`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use croaring::{Bitmap, Portable};
 use warptile_codec::{SpanningDeletionPlane, WitnessEntry as CodecWitnessEntry, WitnessPlane};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigId, CoreError, LocalSubjectId, LogHeteroplasmy, ModalitySlot,
-    PloidyException, SubjectStripeId, SubthresholdWitness, WindowId,
+    AlleleUid, AlleleUidHashMap, CallabilityBand, ContigId, CoreError, LocalSubjectId,
+    LogHeteroplasmy, ModalitySlot, PloidyException, SubjectStripeId, SubthresholdWitness, WindowId,
 };
 
 use crate::bitset::StripeBitset;
@@ -51,7 +51,7 @@ impl ModalitySection {
         &self,
         w: &mut WireWriter,
         with_heteroplasmy: bool,
-        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+        allele_map: Option<&AlleleUidHashMap<(u32, u32)>>,
     ) -> Result<(), CoreError> {
         let mut body = WireWriter::new();
         body.write_u32(self.stripe.0);
@@ -127,7 +127,7 @@ impl ModalitySection {
         &self,
         w: &mut WireWriter,
         with_heteroplasmy: bool,
-        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+        allele_map: Option<&AlleleUidHashMap<(u32, u32)>>,
     ) -> Result<(), CoreError> {
         w.write_u32(self.stripe.0);
         w.write_u8(self.modality.as_u8());
@@ -178,7 +178,7 @@ impl ModalitySection {
     fn encode_witnesses(
         &self,
         w: &mut WireWriter,
-        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+        allele_map: Option<&AlleleUidHashMap<(u32, u32)>>,
     ) -> Result<(), CoreError> {
         let host_contig = self.callability.window().contig;
         let mut compact: Vec<(usize, CodecWitnessEntry)> = Vec::new();

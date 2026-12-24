@@ -165,8 +165,8 @@ struct ModalityBucket<'a> {
     /// Bands that count at `covered` positions only.
     runs: Vec<BandFact>,
     covered: Bitmap,
-    /// Inferred `*` pieces per subject.
-    stars: BTreeMap<u16, Vec<(u32, u32, bool)>>,
+    /// Inferred `*` pieces.
+    stars: Vec<(LocalSubjectId, u32, u32, bool)>,
     /// Explicit `*` genotypes per position: `(*/x, */*)` subjects.
     explicit_stars: BTreeMap<u32, (Bitmap, Bitmap)>,
     witnesses: Vec<(u32, WitnessEntry)>,
@@ -365,11 +365,7 @@ fn build_tile(
                     if st < en {
                         let s_off = u32::try_from(st - win_start).unwrap_or(0);
                         let e_off = u32::try_from(en - win_start).unwrap_or(0);
-                        bucket
-                            .stars
-                            .entry(local.0)
-                            .or_default()
-                            .push((s_off, e_off, s.is_hom));
+                        bucket.stars.push((local, s_off, e_off, s.is_hom));
                     }
                 }
             }
@@ -449,10 +445,8 @@ fn build_tile(
         let callability = CallabilityPlane::from_bsi(window, bsi_builder.build()?);
 
         let mut sdp_builder = SpanningDeletionBuilder::new(window);
-        for (local_raw, pieces) in bucket.stars {
-            for (s_off, e_off, is_hom) in pieces {
-                sdp_builder.add_offsets(LocalSubjectId(local_raw), s_off, e_off, is_hom)?;
-            }
+        for (local, s_off, e_off, is_hom) in bucket.stars {
+            sdp_builder.add_offsets(local, s_off, e_off, is_hom)?;
         }
 
         let mut sites = Vec::with_capacity(bucket.calls.len() + bucket.columns.len());

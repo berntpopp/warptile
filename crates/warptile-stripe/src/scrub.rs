@@ -6,10 +6,12 @@
 //! witnesses, heteroplasmy entries, and somatic planes in place, then compacts orphaned alleles
 //! and rebuilds the `SoA` allele directory.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use croaring::Bitmap;
-use warptile_core::{AlleleUid, CoreError, SubjectStripeId};
+use warptile_core::{
+    AlleleUid, AlleleUidBuildHasher, AlleleUidHashMap, CoreError, SubjectStripeId,
+};
 
 use crate::boundary::{BoundaryIndex, BoundarySurrogate};
 use crate::section::ModalitySection;
@@ -123,7 +125,8 @@ fn compact_alleles(tile: &mut SuperTile) -> Result<(Vec<AlleleUid>, u32), CoreEr
 
     let mut remap: Vec<Option<u32>> = Vec::with_capacity(tile.alleles.len());
     let mut new_alleles: Vec<TileAllele> = Vec::with_capacity(tile.alleles.len());
-    let mut new_uid_to_idx: HashMap<AlleleUid, u32> = HashMap::with_capacity(tile.alleles.len());
+    let mut new_uid_to_idx: AlleleUidHashMap<u32> =
+        AlleleUidHashMap::with_capacity_and_hasher(tile.alleles.len(), AlleleUidBuildHasher);
     let mut pruned_alleles: Vec<AlleleUid> = Vec::new();
 
     for (old_idx, &allele) in tile.alleles.iter().enumerate() {
