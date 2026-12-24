@@ -92,7 +92,7 @@ struct ScoreAcc {
 
 impl WarptileEngine {
     /// Evaluates an exact `f64` VRS-keyed Polygenic Risk Score across `subjects` (or all live
-    /// cohort subjects when `subjects` is `None`), grouping weights by `64 kb` [`WindowId`].
+    /// cohort subjects when `subjects` is `None`), grouping weights by `64 kb` window.
     ///
     /// * Called subjects accumulate `weight * dosage` (respecting ploidy, multiallelics, `*` alleles
     ///   and modality precedence).
