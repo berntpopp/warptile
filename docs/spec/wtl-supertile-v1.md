@@ -450,7 +450,7 @@ Entries are strictly ascending by `LocalSubjectId` (`LogMicroVaf` log-scales
 ## 8. Single-Framed `.wtl.col` `DetachedColumn`, `WAUX` & `RankCellOverlay`
 
 Implemented in `crates/warptile-stripe/src/columns.rs` and
-`crates/warptile-catalog/src/{engine_admin,tile_codec}.rs`. Canonical cell offset
+`crates/warptile-catalog/src/{engine_compact,tile_codec}.rs`. Canonical cell offset
 is `cell_offset(allele_row, local) = (allele_row << 16) | u32::from(local.0)`
 (`allele_row <= 65_535`), resolved via `values[coverage.rank(offset) - 1]`:
 

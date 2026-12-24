@@ -307,7 +307,7 @@ impl WarptileEngine {
             let compacted = compact_stripe_from_window_facts(
                 stripe,
                 current_generation,
-                working_vec,
+                &working_vec,
                 base_facts,
                 added_by_window,
                 &previous_planes,

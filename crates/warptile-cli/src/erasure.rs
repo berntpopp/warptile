@@ -52,15 +52,14 @@ impl PendingErasure {
     ) -> Result<Self, CoreError> {
         let mut alleles = BTreeSet::new();
         for &subject in &subjects {
-            let carried = meta.listed_among(&engine.alleles_carried_by(subject)?);
             // `finish` checks again who carries an allele, so listing too many is harmless. What two
             // of the subjects share must be listed.
-            let others = if subjects.len() == 1 {
-                engine.alleles_with_live_calls(&carried, Some(subject))?
+            let going = if subjects.len() == 1 {
+                engine.alleles_carried_only_by(subject)?
             } else {
-                HashSet::new()
+                engine.alleles_carried_by(subject)?
             };
-            alleles.extend(carried.into_iter().filter(|uid| !others.contains(uid)));
+            alleles.extend(meta.listed_among(&going));
         }
         Ok(Self {
             shred,
