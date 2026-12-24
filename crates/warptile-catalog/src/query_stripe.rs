@@ -1,0 +1,476 @@
+//! Evaluates one `(window, stripe)` at a sequence of loci, combining compacted `.wtl` planes with
+//! the `MemWAL` overlay through the shared evaluator in [`crate::query_eval`].
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use croaring::Bitmap;
+use warptile_core::{
+    AlleleUid, CallabilityBand, ContigId, CoreError, ModalitySlot, PrecedenceOrder,
+    SubjectStripeId, WindowId,
+};
+use warptile_stripe::{
+    CallabilityForwardCursor, ModalitySection, SitePlane, StarForwardCursor, SuperTileView,
+};
+
+use crate::facts::{CallFact, Fact, fold_facts, is_fact_live};
+use crate::manifest::StripeStateRef;
+use crate::model::SomaticHit;
+use crate::query::{QueryContext, collect_cold_somatic};
+use crate::query_bits::{Bits, words_for};
+use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
+use crate::query_overlay::{HotOverlay, IntervalSweep, ploidy_kind, wal_subjects};
+use crate::query_resolve::{EntryPlanes, StripeLocus};
+use crate::tile_codec::{TileAuxData, extract_subject_facts};
+
+/// Which loci and modalities a scan covers.
+#[derive(Debug, Clone)]
+pub(crate) struct ScanRequest {
+    pub(crate) contig: ContigId,
+    pub(crate) range: Range<u32>,
+    pub(crate) order: PrecedenceOrder,
+    /// Restricts the scan to one modality.
+    pub(crate) only: Option<ModalitySlot>,
+}
+
+struct ColdSection {
+    section: ModalitySection,
+    cursor: CallabilityForwardCursor,
+    stars: StarForwardCursor,
+    star_entries: HashMap<u32, usize>,
+    ploidy: Option<IntervalSweep>,
+    /// Position of each allele's site plane, indexed by tile allele index.
+    site_of: Vec<u32>,
+    band0: Option<IntervalSweep>,
+}
+
+const NO_SITE: u32 = u32::MAX;
+
+impl ColdSection {
+    fn new(
+        section: ModalitySection,
+        words: usize,
+        aux_band0: Option<&TileAuxData>,
+    ) -> Result<Self, CoreError> {
+        let cursor = section.callability.forward_cursor()?;
+        let group = section.modality.as_u8();
+        let ploidy = (!section.ploidy.is_empty()).then(|| {
+            let mut sweep = IntervalSweep::new(words);
+            for p in &section.ploidy {
+                let kind = ploidy_kind(p.exception.copy_count());
+                sweep.push(group, kind, p.local.0, p.start_0based..p.end_0based_excl);
+            }
+            sweep.finish();
+            sweep
+        });
+        let band0 = aux_band0.map(|aux| {
+            let mut sweep = IntervalSweep::new(words);
+            for &(modality, local, start, end) in &aux.band0_intervals {
+                if modality == section.modality {
+                    let kind = crate::query_overlay::PlaneKind::RefPass;
+                    sweep.push(group, kind, local, start..end);
+                }
+            }
+            sweep.finish();
+            sweep
+        });
+        let mut site_of = Vec::new();
+        for (site, rank) in section.sites.iter().zip(0_u32..) {
+            let idx = usize::try_from(site.allele_idx()).unwrap_or(usize::MAX);
+            if idx >= site_of.len() {
+                site_of.resize(idx.saturating_add(1), NO_SITE);
+            }
+            if let Some(slot) = site_of.get_mut(idx) {
+                *slot = rank;
+            }
+        }
+        let star_entries = section
+            .stars
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.pos_0based, i))
+            .collect();
+        Ok(Self {
+            cursor,
+            stars: StarForwardCursor::new(words),
+            star_entries,
+            ploidy,
+            site_of,
+            band0,
+            section,
+        })
+    }
+
+    fn site(&self, allele_idx: u32) -> Option<&SitePlane> {
+        let rank = *self.site_of.get(usize::try_from(allele_idx).ok()?)?;
+        self.section.sites.get(usize::try_from(rank).ok()?)
+    }
+
+    fn add_to(
+        &mut self,
+        pos: u32,
+        win_start: u32,
+        min_band: CallabilityBand,
+        alleles: &[u32],
+        ev: &mut ModEvidence,
+    ) -> Result<(), CoreError> {
+        self.cursor.seek(pos)?;
+        let floor = min_band.max(CallabilityBand::Band1Low);
+        self.cursor.fill_words(floor, ev.ref_pass.words_mut());
+        for &idx in alleles {
+            if let Some(site) = self.site(idx) {
+                ev.carriers.or_bitmap(site.carriers());
+            }
+        }
+        if !self.section.spanning_deletions.is_empty()
+            && let Ok(offset) = u16::try_from(pos.saturating_sub(win_start))
+            && self.stars.seek(&self.section.spanning_deletions, offset)
+        {
+            copy_words(&mut ev.inferred_het, self.stars.het_words());
+            copy_words(&mut ev.inferred_hom, self.stars.hom_words());
+            ev.has_inferred = true;
+        }
+        if ev.has_inferred && floor > CallabilityBand::Band1Low {
+            self.cursor
+                .fill_words(CallabilityBand::Band1Low, ev.called.words_mut());
+        } else {
+            ev.called.copy_from(&ev.ref_pass);
+        }
+        if let Some(entry) = self
+            .star_entries
+            .get(&pos)
+            .and_then(|&i| self.section.stars.get(i))
+        {
+            ev.star_het.or_bitmap(&entry.star_het);
+            ev.star_hom.or_bitmap(&entry.star_hom);
+            ev.has_star = true;
+        }
+        for sweep in [&mut self.ploidy, &mut self.band0].into_iter().flatten() {
+            sweep.seek(pos);
+            sweep.add_to(ev.modality.as_u8(), ev);
+        }
+        Ok(())
+    }
+}
+
+fn copy_words(dst: &mut Bits, src: &[u64]) {
+    for (d, s) in dst.words_mut().iter_mut().zip(src) {
+        *d = *s;
+    }
+}
+
+/// Scan state of one `(window, stripe)`.
+pub(crate) struct StripeScan<'a> {
+    ctx: QueryContext<'a>,
+    window: WindowId,
+    contig: ContigId,
+    pub(crate) stripe: SubjectStripeId,
+    pub(crate) words: usize,
+    /// Compacted tile, when one contributes.
+    pub(crate) view: Option<SuperTileView<Bytes>>,
+    pub(crate) aux: Option<Arc<TileAuxData>>,
+    cold: Vec<Option<ColdSection>>,
+    hot: Option<HotOverlay>,
+    /// Subjects with uncompacted deltas, answered from facts.
+    pub(crate) hot_subjects: Option<Bitmap>,
+    /// Subjects still answered by the compacted planes (`None` = all).
+    cold_mask: Option<Bits>,
+    pub(crate) evidence: Vec<ModEvidence>,
+    expected: ExpectedPloidy,
+    pub(crate) state: LocusState,
+    pub(crate) dose: AlleleDose,
+    pos: u32,
+}
+
+impl<'a> StripeScan<'a> {
+    /// Loads everything `request` needs from `(window, stripe)`; `None` for an unknown stripe.
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors.
+    pub(crate) fn load(
+        ctx: QueryContext<'a>,
+        window: WindowId,
+        stripe: SubjectStripeId,
+        request: &ScanRequest,
+    ) -> Result<Option<Self>, CoreError> {
+        let Some(vector) = ctx.vectors.get(&stripe) else {
+            return Ok(None);
+        };
+        let modalities: Vec<(ModalitySlot, Bitmap)> = request
+            .order
+            .0
+            .into_iter()
+            .filter(|m| request.only.is_none_or(|o| o == *m))
+            .map(|m| (m, vector.effective_active(m)))
+            .filter(|(_, active)| !active.is_empty())
+            .collect();
+        let words = modalities
+            .iter()
+            .map(|(_, active)| words_for(active))
+            .max()
+            .unwrap_or(0);
+        let min_band = ctx.policy.min_ref_band;
+        let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
+        let hot_subjects = wal_subjects(window, ctx.wal.entries(window, stripe));
+        let tile = tile_ref
+            .map(|sref| load_tile(ctx, sref, !hot_subjects.is_empty()))
+            .transpose()?;
+        let mut sections: Vec<Option<ModalitySection>> = Vec::with_capacity(modalities.len());
+        for (modality, _) in &modalities {
+            sections.push(match &tile {
+                Some((view, _)) => view.decode_section(stripe, *modality)?,
+                None => None,
+            });
+        }
+        let (view, aux) = tile.unzip();
+        let aux = aux.flatten();
+        let mut hot = None;
+        let mut cold_mask = None;
+        if !hot_subjects.is_empty() {
+            let base = match &view {
+                Some(v) => extract_subject_facts(
+                    stripe,
+                    v,
+                    aux.as_deref(),
+                    sections.iter().flatten(),
+                    Some(&hot_subjects),
+                )?,
+                None => Vec::new(),
+            };
+            let mut facts = fold_facts(base, window, ctx.wal.entries(window, stripe));
+            facts.retain(|f| is_fact_live(f, Some(vector)));
+            hot = Some(HotOverlay::new(
+                &facts,
+                words,
+                request.contig,
+                &request.range,
+                min_band,
+            ));
+            let mut mask = Bits::new(words);
+            mask.words_mut().fill(u64::MAX);
+            mask.andnot(&Bits::from_bitmap(words, &hot_subjects));
+            cold_mask = Some(mask);
+        }
+        let hot_modalities = hot.as_ref().map_or(0, |h| h.modalities);
+        let band0_aux = aux
+            .as_deref()
+            .filter(|_| min_band == CallabilityBand::Band0Uncallable);
+        let mut cold = Vec::new();
+        let mut evidence = Vec::new();
+        for ((modality, active), section) in modalities.into_iter().zip(sections) {
+            if section.is_none() && hot_modalities & modality.bit() == 0 {
+                continue;
+            }
+            cold.push(
+                section
+                    .map(|s| ColdSection::new(s, words, band0_aux))
+                    .transpose()?,
+            );
+            let active = Bits::from_bitmap(words, &active);
+            evidence.push(ModEvidence::new(modality, active, words));
+        }
+        Ok(Some(Self {
+            ctx,
+            window,
+            contig: request.contig,
+            stripe,
+            words,
+            view,
+            aux,
+            state: LocusState::new(evidence.len(), words),
+            cold,
+            hot,
+            hot_subjects: (!hot_subjects.is_empty()).then_some(hot_subjects),
+            cold_mask,
+            evidence,
+            expected: ExpectedPloidy::new(ctx, request.contig, stripe, words),
+            dose: AlleleDose::new(words),
+            pos: 0,
+        }))
+    }
+
+    /// Distinct uncompacted `(position, allele)` pairs in the requested range, ascending.
+    pub(crate) fn hot_alleles(&self) -> &[(u32, AlleleUid)] {
+        self.hot.as_ref().map_or(&[], HotOverlay::alleles)
+    }
+
+    /// Compacted germline sections in precedence order.
+    pub(crate) fn sections(&self) -> impl Iterator<Item = &ModalitySection> {
+        self.cold.iter().flatten().map(|c| &c.section)
+    }
+
+    /// Resolves the genotypes at `pos`. `tile_alleles` are the tile indices anchored there.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidInterval`] if `pos` lies outside the window.
+    pub(crate) fn seek(&mut self, pos: u32, tile_alleles: &[u32]) -> Result<(), CoreError> {
+        self.pos = pos;
+        let win_start = u32::try_from(self.window.start_pos_0based()).unwrap_or(0);
+        let min_band = self.ctx.policy.min_ref_band;
+        for (ev, cold) in self.evidence.iter_mut().zip(&mut self.cold) {
+            ev.reset();
+            ev.in_scope = self.ctx.locus_in_scope(ev.modality, self.contig, pos);
+            if !ev.in_scope {
+                continue;
+            }
+            if let Some(cold) = cold {
+                cold.add_to(pos, win_start, min_band, tile_alleles, ev)?;
+                if let Some(mask) = &self.cold_mask {
+                    ev.retain(mask);
+                }
+            }
+            if let Some(hot) = &mut self.hot {
+                hot.add_to(pos, ev.modality, ev);
+            }
+        }
+        let par = self.ctx.in_par(self.contig, pos);
+        self.state.evaluate(&self.evidence, &self.expected, par);
+        Ok(())
+    }
+
+    /// Computes [`Self::dose`] for one allele at the position of the last [`Self::seek`].
+    pub(crate) fn load_dose(&mut self, tile_idx: Option<u32>, uid: &AlleleUid) {
+        self.dose.reset();
+        if let Some(idx) = tile_idx {
+            for (entry, cold) in self.cold.iter().enumerate() {
+                if let Some(site) = cold.as_ref().and_then(|c| c.site(idx)) {
+                    self.dose.add_carriers(
+                        &self.state,
+                        entry,
+                        self.cold_mask.as_ref(),
+                        site.carriers(),
+                        site.hom_alt(),
+                        site.pass(),
+                    );
+                }
+            }
+        }
+        if let Some(hot) = &self.hot {
+            add_hot_calls(
+                hot.calls_of(self.pos, uid),
+                &self.evidence,
+                &self.state,
+                &mut self.dose,
+            );
+        }
+    }
+
+    /// Evidence at the position of the last [`Self::seek`], for listing and concordance.
+    pub(crate) fn stripe_locus(&self, allele: Option<AlleleUid>) -> StripeLocus<'_> {
+        let target = allele.and_then(|uid| self.view.as_ref()?.allele_index(&uid));
+        StripeLocus {
+            stripe: self.stripe,
+            words: self.words,
+            par: self.ctx.in_par(self.contig, self.pos),
+            allele,
+            expected: &self.expected,
+            evidence: &self.evidence,
+            planes: self
+                .cold
+                .iter()
+                .map(|c| c.as_ref()?.site(target?).map(EntryPlanes::from))
+                .collect(),
+            cold_mask: self.cold_mask.as_ref(),
+            hot_calls: match (&self.hot, &allele) {
+                (Some(hot), Some(uid)) => hot.calls_of(self.pos, uid),
+                _ => &[],
+            },
+            aux: self.aux.as_deref(),
+        }
+    }
+
+    /// Adds the live somatic hits of `uid`.
+    ///
+    /// # Errors
+    /// Returns `.wtl` decoding errors.
+    pub(crate) fn somatic_hits(
+        &self,
+        uid: &AlleleUid,
+        out: &mut Vec<SomaticHit>,
+    ) -> Result<(), CoreError> {
+        if let (Some(view), Some(vector)) = (&self.view, self.ctx.vectors.get(&self.stripe)) {
+            let mut cold = Vec::new();
+            collect_cold_somatic(
+                self.stripe,
+                *uid,
+                view,
+                self.aux.as_deref(),
+                vector,
+                &mut cold,
+            )?;
+            cold.retain(|hit| {
+                self.hot_subjects
+                    .as_ref()
+                    .is_none_or(|h| !h.contains(u32::from(hit.subject.local_id().0)))
+            });
+            out.append(&mut cold);
+        }
+        if let Some(hot) = &self.hot {
+            let hits = hot.somatic.iter().filter(|c| c.allele_uid == *uid);
+            out.extend(hits.map(|c| SomaticHit {
+                subject: c.subject,
+                modality: c.modality,
+                vaf: c.somatic_vaf,
+            }));
+        }
+        Ok(())
+    }
+}
+
+/// Adds uncompacted calls to `dose`, attributing each to the evidence entry of its modality.
+pub(crate) fn add_hot_calls(
+    calls: &[(u32, CallFact)],
+    evidence: &[ModEvidence],
+    state: &LocusState,
+    dose: &mut AlleleDose,
+) {
+    for (_, call) in calls {
+        if let Some(entry) = evidence.iter().position(|ev| ev.modality == call.modality) {
+            let local = call.subject.local_id().0;
+            dose.add_call(state, entry, local, call.dosage, call.pass);
+        }
+    }
+}
+
+fn load_tile(
+    ctx: QueryContext<'_>,
+    sref: &StripeStateRef,
+    has_wal: bool,
+) -> Result<(SuperTileView<Bytes>, Option<Arc<TileAuxData>>), CoreError> {
+    let band0 = ctx.policy.min_ref_band == CallabilityBand::Band0Uncallable;
+    if sref.aux_column_key.is_some() && (band0 || has_wal) {
+        let cached = ctx.tile_cache.get_or_load_tile(sref)?;
+        Ok((cached.view, cached.aux))
+    } else {
+        Ok((ctx.tile_cache.get_or_load_view(sref)?, None))
+    }
+}
+
+/// Live facts of `(window, stripe)` after folding the `MemWAL` onto the compacted tile.
+///
+/// # Errors
+/// Returns `.wtl` storage or decoding errors.
+pub(crate) fn load_live_facts(
+    ctx: QueryContext<'_>,
+    window: WindowId,
+    stripe: SubjectStripeId,
+) -> Result<Vec<Fact>, CoreError> {
+    let base = match ctx.partitions.tile_stripe_ref(window, stripe) {
+        Some(sref) => {
+            let cached = ctx.tile_cache.get_or_load_tile(sref)?;
+            crate::tile_codec::extract_facts_from_tile_view(
+                stripe,
+                &cached.view,
+                cached.aux.as_deref(),
+            )?
+            .into_keys()
+            .collect()
+        }
+        None => Vec::new(),
+    };
+    let mut facts = fold_facts(base, window, ctx.wal.entries(window, stripe));
+    facts.retain(|f| is_fact_live(f, ctx.vectors.get(&stripe)));
+    Ok(facts)
+}

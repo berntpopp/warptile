@@ -48,6 +48,8 @@ pub struct ActiveGermlineCallset {
     pub somatic_calls: Vec<RawCall>,
     pub callability_intervals: Vec<RawBandInterval>,
     pub spanning_deletions: Vec<SpanningDeletionInterval>,
+    /// `*` copies written in a genotype, by position.
+    pub explicit_stars: BTreeMap<(ContigId, u32), u8>,
     pub witnesses: Vec<SubthresholdWitness>,
     pub ploidy_exceptions: Vec<PloidyInterval>,
 }
@@ -355,17 +357,19 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
     let mut callability_intervals = Vec::new();
     let mut witnesses: BTreeSet<(ContigId, u32, AlleleUid, u16, u16, u16)> = BTreeSet::new();
     let mut ploidy_exceptions = sub.ploidy_exceptions.clone();
+    let mut explicit_stars: BTreeMap<(ContigId, u32), u8> = BTreeMap::new();
 
     for rec in &sub.records {
         let Some((contig, pos, span)) = record_linear_locus(rec) else {
             continue;
         };
-        if rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) {
-            continue;
-        }
+        let is_star = rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR);
         let idx = rec.source_alt_index.max(1);
         let dosage = rec.gt.alt_dosage_for(idx);
-        if dosage > 0 {
+        if dosage > 0 && is_star {
+            let copies = explicit_stars.entry((contig, pos)).or_default();
+            *copies = (*copies).max(dosage);
+        } else if dosage > 0 {
             let call = build_raw_call(rec, contig, pos, idx, dosage);
             if rec.partition == PartitionKind::SomaticDisjoint {
                 somatic_calls.insert(call);
@@ -382,7 +386,7 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
                 end_0based_excl: pos + 1,
                 band,
             });
-            if let Some(w) = derive_record_witness(rec, contig, pos) {
+            if !is_star && let Some(w) = derive_record_witness(rec, contig, pos) {
                 witnesses.insert(w);
             }
         }
@@ -438,6 +442,7 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
         somatic_calls: somatic_calls.into_iter().collect(),
         callability_intervals,
         spanning_deletions: sub.spanning_deletions.clone(),
+        explicit_stars,
         witnesses: witness_vec,
         ploidy_exceptions,
     }

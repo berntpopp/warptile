@@ -1,21 +1,18 @@
 //! AF-parameterized 2-state log-space Viterbi Runs of Homozygosity (ROH) caller over `.wtl`
 //! Super-Tiles and hot `MemWAL` shards.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::LN_10;
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigId, CoreError, GlobalSubjectId, PrecedenceOrder,
-    VariantClass, WindowId,
+    ContigId, CoreError, GlobalSubjectId, PrecedenceOrder, VariantClass, WindowId,
 };
 
 use crate::analytics::u64_to_f64;
+use crate::analytics_sites::{SubjectIndex, for_each_site, map_windows_in_order};
 use crate::engine::WarptileEngine;
-use crate::facts::{fold_counts, live_facts};
-use crate::query::{Locus, LocusResolution};
-use crate::query_cascade::CascadeScratch;
-use crate::tile_codec::extract_facts_from_tile_view;
+use crate::query::QueryContext;
+use crate::query_window::{RegionRequest, windows_in_range};
 
 /// Probability floor preventing `ln(0)` under extreme genetic distances.
 const MIN_PROB: f64 = 1e-300;
@@ -264,145 +261,58 @@ impl WarptileEngine {
             return Ok(Vec::new());
         }
 
-        let summaries =
-            self.query_region_summary(contig, start_0based, end_0based_excl, VariantClass::Snv)?;
-        let by_window = group_polymorphic_by_window(contig, summaries, params.default_error_rate);
-        if by_window.is_empty() {
-            return Ok(Vec::new());
-        }
-        let observed = self.extract_subject_sites_in_windows(subject, contig, by_window)?;
+        let index = SubjectIndex::new([subject].into())?;
+        let ctx = self.query_context();
+        let request = RegionRequest {
+            contig,
+            range: start_0based..end_0based_excl,
+            order: PrecedenceOrder::default_for_class(VariantClass::Snv),
+            only: None,
+            alleles: None,
+        };
+        let windows = windows_in_range(ctx, contig, &request.range);
+        let mut observed: Vec<ObservedSite> = Vec::new();
+        map_windows_in_order(
+            &windows,
+            |&window| observe_window(ctx, &index, window, &request, params.default_error_rate),
+            |part| observed.extend(part),
+        )?;
         Ok(run_viterbi_roh(contig, &observed, params))
     }
-
-    fn extract_subject_sites_in_windows(
-        &self,
-        subject: GlobalSubjectId,
-        contig: ContigId,
-        by_window: BTreeMap<WindowId, Vec<(u32, AlleleUid, f64)>>,
-    ) -> Result<Vec<ObservedSite>, CoreError> {
-        let stripe = subject.stripe_id()?;
-        let ctx = self.query_context();
-        let order = PrecedenceOrder::default_for_class(VariantClass::Snv);
-        let is_band0 = ctx.manifest.policy.min_ref_band == CallabilityBand::Band0Uncallable;
-        let mut scratch = CascadeScratch::new();
-        let mut wal_scratch: Option<CascadeScratch> = None;
-        let mut discordant = BTreeSet::new();
-        let mut observed: Vec<ObservedSite> = Vec::new();
-
-        for (window, win_sites) in by_window {
-            let has_wal = ctx.wal.has_entries(window, stripe);
-            let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
-            if !has_wal && let Some(sref) = tile_ref {
-                let load_aux = is_band0 || sref.needs_aux_for_an();
-                let (view, aux) = if load_aux {
-                    let cached = ctx.tile_cache.get_or_load_tile(sref)?;
-                    (cached.view, cached.aux)
-                } else {
-                    (ctx.tile_cache.get_or_load_view(sref)?, None)
-                };
-                for (pos, uid, af) in win_sites {
-                    let mut res = LocusResolution::default();
-                    discordant.clear();
-                    let locus = Locus {
-                        contig,
-                        pos,
-                        window,
-                        allele: Some(uid),
-                    };
-                    ctx.resolve_cold_tile_stripe(
-                        locus,
-                        order,
-                        stripe,
-                        &view,
-                        aux.as_deref(),
-                        &mut scratch,
-                        &mut res,
-                        &mut discordant,
-                    )?;
-                    record_subject_diploid_call(&res, subject, pos, af, &mut observed);
-                }
-            } else if has_wal || tile_ref.is_some() {
-                let base_counts = tile_ref
-                    .map(|sref| {
-                        let cached = ctx.tile_cache.get_or_load_tile(sref)?;
-                        extract_facts_from_tile_view(stripe, &cached.view, cached.aux.as_deref())
-                    })
-                    .transpose()?;
-                let counts = fold_counts(
-                    base_counts.as_ref(),
-                    window,
-                    ctx.wal.entries(window, stripe),
-                );
-                let facts = live_facts(&counts, ctx.vectors.get(&stripe));
-                for (pos, uid, af) in win_sites {
-                    let mut res = LocusResolution::default();
-                    discordant.clear();
-                    let locus = Locus {
-                        contig,
-                        pos,
-                        window,
-                        allele: Some(uid),
-                    };
-                    ctx.resolve_facts_stripe(
-                        locus,
-                        order,
-                        stripe,
-                        &facts,
-                        &mut wal_scratch,
-                        &mut res,
-                        &mut discordant,
-                    )?;
-                    record_subject_diploid_call(&res, subject, pos, af, &mut observed);
-                }
-            }
-        }
-        Ok(observed)
-    }
 }
 
-fn group_polymorphic_by_window(
-    contig: ContigId,
-    summaries: Vec<crate::query_region::RegionSiteSummary>,
+/// The subject's diploid, `*`-free genotypes at the polymorphic positions of one window, using the
+/// most frequent allele of each position.
+fn observe_window(
+    ctx: QueryContext<'_>,
+    index: &SubjectIndex,
+    window: WindowId,
+    request: &RegionRequest<'_>,
     eps: f64,
-) -> BTreeMap<WindowId, Vec<(u32, AlleleUid, f64)>> {
-    let mut by_pos: BTreeMap<u32, (AlleleUid, u64, u64)> = BTreeMap::new();
-    for row in summaries {
-        if row.ac == 0 || row.an_non_star == 0 {
-            continue;
+) -> Result<Vec<ObservedSite>, CoreError> {
+    let mut out = Vec::new();
+    let mut best: Option<(u32, u64, Option<ObservedSite>)> = None;
+    for_each_site(ctx, index, window, request, |site| {
+        let an_non_star = site.an.saturating_sub(site.star_ac);
+        if site.ac == 0 || an_non_star == 0 {
+            return Ok(());
         }
-        match by_pos.get(&row.pos_0based) {
-            Some(&(_, prev_ac, _)) if prev_ac >= row.ac => {}
-            _ => {
-                by_pos.insert(row.pos_0based, (row.allele_uid, row.ac, row.an_non_star));
-            }
+        match best {
+            Some((pos, ac, _)) if pos == site.pos && ac >= site.ac => return Ok(()),
+            Some((pos, _, observed)) if pos != site.pos => out.extend(observed),
+            _ => {}
         }
-    }
-    let mut by_window: BTreeMap<WindowId, Vec<(u32, AlleleUid, f64)>> = BTreeMap::new();
-    for (pos, (uid, ac, an_non_star)) in by_pos {
-        let af = (u64_to_f64(ac) / u64_to_f64(an_non_star)).clamp(eps, 1.0 - eps);
-        let (win, _) = WindowId::from_linear_pos(contig, pos);
-        by_window.entry(win).or_default().push((pos, uid, af));
-    }
-    by_window
-}
-
-fn record_subject_diploid_call(
-    res: &LocusResolution,
-    subject: GlobalSubjectId,
-    pos_0based: u32,
-    af: f64,
-    out: &mut Vec<ObservedSite>,
-) {
-    let Some(resolved) = res.resolved.iter().find(|r| r.subject == subject) else {
-        return;
-    };
-    if resolved.ploidy != 2 || resolved.star > 0 {
-        return;
-    }
-    let dosage = resolved.call.map_or(0u8, |(_, d)| d.min(2));
-    out.push(ObservedSite {
-        pos_0based,
-        af,
-        dosage,
-    });
+        let usable = [&site.missing, &site.absent, &site.haploid, &site.star]
+            .iter()
+            .all(|list| list.is_empty());
+        let observed = usable.then(|| ObservedSite {
+            pos_0based: site.pos,
+            af: (u64_to_f64(site.ac) / u64_to_f64(an_non_star)).clamp(eps, 1.0 - eps),
+            dosage: site.carriers.first().map_or(0, |&(_, dosage)| dosage),
+        });
+        best = Some((site.pos, site.ac, observed));
+        Ok(())
+    })?;
+    out.extend(best.and_then(|(_, _, observed)| observed));
+    Ok(out)
 }

@@ -14,6 +14,7 @@ use warptile_core::{
     SpanningDeletionInterval, SubjectStripeId, SubthresholdWitness, VariantClass,
 };
 
+use super::adversarial_core::{ingest_both, rblock};
 use super::assertions::assert_locus_query_eq;
 use super::oracle::ReferenceOracle;
 use super::{
@@ -41,22 +42,6 @@ fn snv(
         somatic_vaf: None,
         ploidy_override: None,
     })
-}
-
-fn rblock(contig: ContigId, start: u32, end: u32, band: CallabilityBand) -> ReferenceBlockInterval {
-    ReferenceBlockInterval {
-        contig,
-        start_0based: start,
-        end_0based_excl: end,
-        band,
-        min_dp: 20,
-        min_gq: 30,
-    }
-}
-
-async fn ingest_both(eng: &mut WarptileEngine, orc: &mut ReferenceOracle, sub: CallsetSubmission) {
-    eng.ingest_callset(sub.clone()).await.unwrap();
-    orc.ingest_callset(&sub);
 }
 
 /// 4. Somatic partition isolation: zero leakage into germline `AC`, `AN`, `*`, or witnesses.
@@ -125,7 +110,12 @@ pub async fn run_somatic_partition_isolation() {
         (0, 0, 0, 0, 0, 1)
     );
     assert_eq!(eng.query_carriers(&q).unwrap().len(), 0);
-    assert_eq!(eng.query_subthreshold_witnesses(CHR1, pos, None).len(), 0);
+    assert_eq!(
+        eng.query_subthreshold_witnesses(CHR1, pos, None)
+            .unwrap()
+            .len(),
+        0
+    );
     assert_locus_query_eq(&eng, &orc, &q, "somatic_only_zero_leakage");
 
     // Subject holding BOTH germline hom-ref AND somatic call on same (subject, modality).
@@ -370,7 +360,12 @@ async fn run_v1_v2_v3_replacement_phase(
     assert_eq!(eng.query_locus_an(&q0).unwrap().an.callable_subjects, 0);
     assert_eq!(eng.query_locus_an(&q1).unwrap().an.star_ac, 0);
     assert_eq!(eng.query_locus_an(&q1).unwrap().ac, 2);
-    assert_eq!(eng.query_subthreshold_witnesses(CHR1, p1, None).len(), 0);
+    assert_eq!(
+        eng.query_subthreshold_witnesses(CHR1, p1, None)
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(
         eng.callset(CallsetId(1)).unwrap().status,
         CallsetStatus::Replaced { by: CallsetId(2) }
@@ -480,7 +475,7 @@ pub async fn run_gdpr_shred_and_v1_v2_zero_residual() {
     );
 }
 
-/// 7. Record edge cases: `GraphSnarl` skip, `IS_SPANNING_DEL_STAR` skip, `RegionRepeat` anchor,
+/// 7. Record edge cases: `GraphSnarl` skip, explicit `*` record, `RegionRepeat` anchor,
 ///    multi-allelic `source_alt_index = 2`, embedded somatic record inside germline callset, and
 ///    `CoreError::InvalidAllele` rejection on mis-anchored locus queries.
 pub async fn run_record_edge_cases_and_invalid_allele() {
@@ -521,7 +516,7 @@ pub async fn run_record_edge_cases_and_invalid_allele() {
     let a_som_in_germ = som_in_germ.allele_uid;
     sub.records.push(som_in_germ);
 
-    // 3) IS_SPANNING_DEL_STAR record -> must be skipped.
+    // 3) IS_SPANNING_DEL_STAR record -> counted as an explicit `*`, never as an ALT carrier.
     let mut star_rec = snv(
         CHR1,
         p_snv,
@@ -621,7 +616,8 @@ pub async fn run_record_edge_cases_and_invalid_allele() {
         ),
         (0, 1)
     );
-    assert_eq!(eng.query_locus_an(&q_star).unwrap().ac, 0);
+    let star = eng.query_locus_an(&q_star).unwrap();
+    assert_eq!((star.ac, star.an.star_ac), (0, 1));
     assert_eq!(eng.query_locus_an(&q_vntr).unwrap().ac, 1);
 
     for q in [&q_multi, &q_som, &q_star, &q_vntr] {

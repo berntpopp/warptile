@@ -142,6 +142,7 @@ impl WarptileEngine {
             tile_cache,
             wal,
             config,
+            query_override: None,
         })
     }
 

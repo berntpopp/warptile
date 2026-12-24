@@ -239,11 +239,38 @@ pub struct QueryPolicy {
 }
 
 impl Default for QueryPolicy {
+    /// Every called genotype counts, whatever its quality; filtering is opt-in.
     fn default() -> Self {
         Self {
-            min_ref_band: CallabilityBand::Band2Medium,
-            min_dp: 1,
+            min_ref_band: CallabilityBand::Band1Low,
+            min_dp: 0,
         }
+    }
+}
+
+impl QueryPolicy {
+    /// Policy counting only homozygous-reference genotypes with `GQ >= min_gq`.
+    ///
+    /// Reference quality is stored in bands, so only their edges (`0`, `20`, `30`) are exact.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] for a threshold between band edges.
+    pub fn from_min_gq(min_gq: u8) -> Result<Self, CoreError> {
+        let min_ref_band = match min_gq {
+            0 => CallabilityBand::Band1Low,
+            20 => CallabilityBand::Band2Medium,
+            30 => CallabilityBand::Band3HighPass,
+            other => {
+                return Err(CoreError::Codec(format!(
+                    "minimum GQ {other} is not available: reference genotypes are stored in GQ \
+                     bands, use 0, 20 or 30"
+                )));
+            }
+        };
+        Ok(Self {
+            min_ref_band,
+            min_dp: 0,
+        })
     }
 }
 

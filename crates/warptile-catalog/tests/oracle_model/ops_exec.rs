@@ -7,9 +7,9 @@ use warptile_catalog::{
     QueryPolicy, WarptileEngine,
 };
 use warptile_core::{
-    AssayScope, CallabilityBand, CallsetId, CoreError, GenotypeCall, GlobalSubjectId, LogMicroVaf,
-    ModalitySlot, PartitionKind, PloidyException, ReferenceBlockInterval, SpanningDeletionInterval,
-    SubthresholdWitness, WindowId,
+    AlleleFlags, AssayScope, CallabilityBand, CallsetId, CoreError, GenotypeCall, GlobalSubjectId,
+    LogMicroVaf, ModalitySlot, PartitionKind, PloidyException, ReferenceBlockInterval,
+    SpanningDeletionInterval, SubthresholdWitness, WindowId,
 };
 
 use super::ops::{GermlinePayloadGen, Op, QcToggleGen, SomaticCallGen};
@@ -315,15 +315,20 @@ fn build_germline_submission(
     let mut seen_alleles = BTreeSet::new();
     for r in &payload.records {
         let locus = universe.loci[r.locus_idx % universe.loci.len()];
-        let alt_idx = r.alt_idx % 2;
+        let alt_idx = r.alt_idx % 3;
         if !seen_alleles.insert((locus.contig, locus.pos_0based, alt_idx)) {
             continue;
         }
         let (gt, dp, alt_depth) = r.gt.to_genotype_and_depth();
-        sub.records.push(build_snv_record(&SnvRecordSpec {
+        let is_star = alt_idx == 2;
+        let mut record = build_snv_record(&SnvRecordSpec {
             contig: locus.contig,
             pos_0based: locus.pos_0based,
-            alt: ProbeLocus::alt_bases(alt_idx),
+            alt: if is_star {
+                b"*"
+            } else {
+                ProbeLocus::alt_bases(alt_idx)
+            },
             gt,
             partition: PartitionKind::GermlineDiploid,
             pass: r.pass,
@@ -332,7 +337,11 @@ fn build_germline_submission(
             alt_depth,
             somatic_vaf: None,
             ploidy_override: r.ploidy_override,
-        }));
+        });
+        if is_star {
+            record.flags = AlleleFlags::IS_SPANNING_DEL_STAR;
+        }
+        sub.records.push(record);
     }
 
     let contigs = [CHR1, CHRX, CHRY];

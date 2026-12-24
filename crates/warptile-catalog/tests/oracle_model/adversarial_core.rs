@@ -38,7 +38,12 @@ fn snv(
     })
 }
 
-fn rblock(contig: ContigId, start: u32, end: u32, band: CallabilityBand) -> ReferenceBlockInterval {
+pub fn rblock(
+    contig: ContigId,
+    start: u32,
+    end: u32,
+    band: CallabilityBand,
+) -> ReferenceBlockInterval {
     ReferenceBlockInterval {
         contig,
         start_0based: start,
@@ -49,7 +54,11 @@ fn rblock(contig: ContigId, start: u32, end: u32, band: CallabilityBand) -> Refe
     }
 }
 
-async fn ingest_both(eng: &mut WarptileEngine, orc: &mut ReferenceOracle, sub: CallsetSubmission) {
+pub async fn ingest_both(
+    eng: &mut WarptileEngine,
+    orc: &mut ReferenceOracle,
+    sub: CallsetSubmission,
+) {
     eng.ingest_callset(sub.clone()).await.unwrap();
     orc.ingest_callset(&sub);
 }
@@ -61,7 +70,7 @@ async fn seed_boundary_star_cohort(
     p_w2: u32,
 ) {
     // Subject A: het deletion crossing window 0 -> 1 ([65_531, 65_545)) + hom-alt call at p_w1
-    // (dosage MUST clamp to non_star = 1, hom = false).
+    // (the explicit 1/1 call wins over the inferred `*`: dosage 2, no star).
     let mut c1 = CallsetSubmission::new(
         CallsetId(1),
         subj(0, 0),
@@ -85,7 +94,7 @@ async fn seed_boundary_star_cohort(
     ingest_both(eng, orc, c1).await;
 
     // Subject B: hom deletion spanning windows 0 -> 1 -> 2 ([65_531, 131_080)) + het SNV at p_w2
-    // (non_star = 0 -> dosage clamps to 0).
+    // (inferred `*/*` at p_w1, explicit 0/1 at p_w2).
     let mut c2 = CallsetSubmission::new(
         CallsetId(2),
         subj(0, u16::MAX),
@@ -163,7 +172,7 @@ pub async fn run_boundary_crossing_spanning_deletion() {
             r1.ac,
             r1.hom_alt_subjects
         ),
-        (3, 3, 6, 3, 2, 0)
+        (4, 2, 6, 3, 3, 1)
     );
     let r2 = eng.query_locus_an(&q2).unwrap();
     assert_eq!(
@@ -173,7 +182,7 @@ pub async fn run_boundary_crossing_spanning_deletion() {
             r2.an.an_total_with_star,
             r2.ac
         ),
-        (2, 2, 4, 1)
+        (4, 0, 4, 2)
     );
     for q in [&q0, &q1, &q2] {
         assert_locus_query_eq(&eng, &orc, q, "boundary_star_pre_compact");

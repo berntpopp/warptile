@@ -6,6 +6,8 @@
 
 pub mod analytics;
 mod analytics_matmul;
+mod analytics_sites;
+mod analytics_stats;
 pub mod blob_pack;
 mod blob_pack_manager;
 pub mod compactor;
@@ -20,6 +22,7 @@ mod engine_recover;
 mod engine_scrub;
 pub mod facts;
 mod facts_differ;
+mod facts_star;
 pub mod frame;
 pub mod kv;
 mod kv_object_store;
@@ -30,9 +33,13 @@ mod memwal_segment;
 pub mod model;
 pub mod partitions;
 pub mod query;
-mod query_cascade;
-mod query_memwal;
+mod query_bits;
+mod query_eval;
+mod query_overlay;
 pub mod query_region;
+mod query_resolve;
+mod query_stripe;
+mod query_window;
 pub mod store_uri;
 mod tile_aux;
 pub mod tile_cache;
@@ -42,7 +49,10 @@ mod tile_range_cache;
 mod tile_range_query;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
-pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, GwasSiteScore};
+pub use analytics_matmul::{
+    BatchPrsOutput, BatchPrsTraitSpec, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult,
+    PrsOptions,
+};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
@@ -61,8 +71,8 @@ pub use engine_bulk::{
 pub use engine_scrub::ShredScrubReport;
 pub use facts::{
     BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
-    allele_graph_snarl_node, allele_linear_locus, derive_callset_facts, graph_snarl_window_pos,
-    split_by_window,
+    allele_graph_snarl_node, allele_linear_locus, derive_callset_facts, explicit_star_origin,
+    graph_snarl_window_pos, is_explicit_star, split_by_window,
 };
 pub use frame::MAGIC_TILE_AUX_V4;
 pub use kv::{

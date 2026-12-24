@@ -279,8 +279,10 @@ async fn assert_engines_identical(
 
     let witness_uid = snv_uid(CHR1, WIN1_INSIDE_STAR_POS, b"T");
     assert_eq!(
-        bulk.query_subthreshold_witnesses(CHR1, WIN1_INSIDE_STAR_POS, Some(witness_uid)),
-        seq.query_subthreshold_witnesses(CHR1, WIN1_INSIDE_STAR_POS, Some(witness_uid)),
+        bulk.query_subthreshold_witnesses(CHR1, WIN1_INSIDE_STAR_POS, Some(witness_uid))
+            .unwrap(),
+        seq.query_subthreshold_witnesses(CHR1, WIN1_INSIDE_STAR_POS, Some(witness_uid))
+            .unwrap(),
         "query_subthreshold_witnesses mismatch"
     );
 

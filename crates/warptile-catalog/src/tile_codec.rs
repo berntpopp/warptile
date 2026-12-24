@@ -17,16 +17,17 @@ use warptile_core::{
 use warptile_stripe::{
     BoundaryIndex, BoundarySurrogate, CallabilityPlane, ComplementBsiBuilder, HeteroplasmyEntry,
     ModalitySection, PloidyExceptionEntry, SitePlane, SomaticPlane, SpanningDeletionBuilder,
-    SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq, quantize_gq,
+    StarEntry, SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq, quantize_gq,
 };
 
 use crate::facts::{
     BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
-    copies_to_exception, graph_snarl_window_pos,
+    copies_to_exception, graph_snarl_window_pos, is_explicit_star,
 };
 use crate::frame::fresh_object_uid;
 use crate::model::{AllelePlane, PlaneEntry};
 pub use crate::tile_aux::TileAuxData;
+pub(crate) use crate::tile_extract::extract_subject_facts;
 pub use crate::tile_extract::{extract_facts_from_tile_view, lookup_allele_plane_in_view};
 
 /// Encoded `.wtl` Super-Tile artifact produced by single-stripe compaction.
@@ -116,46 +117,6 @@ pub fn classify_live_planes(live: &[Fact]) -> BTreeMap<AlleleUid, PlaneEntry> {
         .collect()
 }
 
-/// Coalesces per-subject `(start_off, end_off, is_hom)` star intervals using `max(is_hom)` so two
-/// overlapping `het` intervals in one callset stay `het` (matching `ReferenceOracle`).
-fn coalesce_star_offsets(pieces: &[(u32, u32, bool)]) -> Vec<(u32, u32, bool)> {
-    let mut events: Vec<(u32, bool, bool)> = Vec::with_capacity(pieces.len().saturating_mul(2));
-    for &(s, e, is_hom) in pieces {
-        if s < e {
-            events.push((s, is_hom, true));
-            events.push((e, is_hom, false));
-        }
-    }
-    events.sort_unstable();
-    let mut het_cnt = 0_u32;
-    let mut hom_cnt = 0_u32;
-    let mut out: Vec<(u32, u32, bool)> = Vec::new();
-    let mut idx = 0_usize;
-    while let Some(&(pos, _, _)) = events.get(idx) {
-        while let Some(&(p, is_hom, open)) = events.get(idx)
-            && p == pos
-        {
-            let counter = if is_hom { &mut hom_cnt } else { &mut het_cnt };
-            *counter = if open {
-                counter.saturating_add(1)
-            } else {
-                counter.saturating_sub(1)
-            };
-            idx += 1;
-        }
-        if let Some(&(next, _, _)) = events.get(idx)
-            && (hom_cnt > 0 || het_cnt > 0)
-        {
-            let state_hom = hom_cnt > 0;
-            match out.last_mut() {
-                Some(last) if last.1 == pos && last.2 == state_hom => last.1 = next,
-                _ => out.push((pos, next, state_hom)),
-            }
-        }
-    }
-    out
-}
-
 /// Internal options controlling `.wtl` Super-Tile compaction work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TileBuildOptions {
@@ -179,7 +140,10 @@ struct ModalityBucket {
     active: Bitmap,
     calls: BTreeMap<u32, Vec<CallFact>>,
     bands: Vec<BandFact>,
+    /// Inferred `*` pieces per subject.
     stars: BTreeMap<u16, Vec<(u32, u32, bool)>>,
+    /// Explicit `*` genotypes per position: `(*/x, */*)` subjects.
+    explicit_stars: BTreeMap<u32, (Bitmap, Bitmap)>,
     witnesses: Vec<(u32, WitnessEntry)>,
     ploidy: Vec<PloidyExceptionEntry>,
     het: Vec<HeteroplasmyEntry>,
@@ -305,6 +269,14 @@ pub(crate) fn build_wtl_supertile_with_options(
                     ));
                 }
             }
+            Fact::Star(s) if is_explicit_star(&s) => {
+                if let Some(bucket) = buckets.get_mut(usize::from(s.modality.as_u8())) {
+                    let local = u32::from(s.subject.local_id().0);
+                    bucket.active.add(local);
+                    let (het, hom) = bucket.explicit_stars.entry(s.start_0based).or_default();
+                    if s.is_hom { hom } else { het }.add(local);
+                }
+            }
             Fact::Star(s) => {
                 if !opts.skip_aux {
                     aux.star_facts.push(s);
@@ -408,7 +380,7 @@ pub(crate) fn build_wtl_supertile_with_options(
 
         let mut sdp_builder = SpanningDeletionBuilder::new(window);
         for (local_raw, pieces) in bucket.stars {
-            for (s_off, e_off, is_hom) in coalesce_star_offsets(&pieces) {
+            for (s_off, e_off, is_hom) in pieces {
                 sdp_builder.add_offsets(LocalSubjectId(local_raw), s_off, e_off, is_hom)?;
             }
         }
@@ -429,7 +401,8 @@ pub(crate) fn build_wtl_supertile_with_options(
 
             for (&local_raw, c) in &by_local {
                 carriers.add(u32::from(local_raw));
-                let stored_hom = c.hom && c.dosage >= 2;
+                // Two copies are stored whatever the total ploidy, so `0/1/1` keeps its count.
+                let stored_hom = c.dosage >= 2;
                 if stored_hom {
                     hom_alt.add(u32::from(local_raw));
                 }
@@ -463,6 +436,15 @@ pub(crate) fn build_wtl_supertile_with_options(
         let mut section = ModalitySection::new(stripe, modality, callability)
             .with_spanning_deletions(sdp_builder.build()?);
         section.sites = sites;
+        section.stars = bucket
+            .explicit_stars
+            .into_iter()
+            .map(|(pos_0based, (star_het, star_hom))| StarEntry {
+                pos_0based,
+                star_het,
+                star_hom,
+            })
+            .collect();
         section.ploidy = bucket.ploidy;
         section.witnesses = bucket.witnesses.into_iter().map(|(_, w)| w).collect();
         section.heteroplasmy = bucket.het;

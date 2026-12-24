@@ -377,8 +377,10 @@ async fn assert_engines_exact_parity(
     }
     let w_uid = snv_uid(CHR1, CHR1_W1_STAR_POS, b"T");
     assert_eq!(
-        lhs.query_subthreshold_witnesses(CHR1, CHR1_W1_STAR_POS, Some(w_uid)),
-        rhs.query_subthreshold_witnesses(CHR1, CHR1_W1_STAR_POS, Some(w_uid)),
+        lhs.query_subthreshold_witnesses(CHR1, CHR1_W1_STAR_POS, Some(w_uid))
+            .unwrap(),
+        rhs.query_subthreshold_witnesses(CHR1, CHR1_W1_STAR_POS, Some(w_uid))
+            .unwrap(),
         "{label}: witnesses"
     );
     for &cid in active_callsets {

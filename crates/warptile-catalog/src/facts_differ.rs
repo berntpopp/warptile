@@ -13,7 +13,7 @@ use warptile_core::{
 
 use crate::facts::{
     BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
-    allele_linear_locus, record_locus, split_by_window,
+    allele_linear_locus, explicit_star_origin, record_locus, split_by_window,
 };
 use crate::model::{CallsetSubmission, PloidyInterval};
 
@@ -48,9 +48,7 @@ pub fn derive_callset_facts(
     };
 
     for rec in &sub.records {
-        if rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) {
-            continue;
-        }
+        let is_star = rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR);
         if !sub.spanning_deletions.is_empty() && germline {
             records_by_uid.entry(rec.allele_uid).or_insert(rec);
         }
@@ -82,7 +80,7 @@ pub fn derive_callset_facts(
                         }),
                     ));
                 }
-                if let Some(w) = synthesize_record_witness(rec, contig, pos) {
+                if !is_star && let Some(w) = synthesize_record_witness(rec, contig, pos) {
                     insert_witness_fact(&mut facts, sub, w);
                 }
             }
@@ -97,6 +95,12 @@ pub fn derive_callset_facts(
             }
         }
 
+        if is_star {
+            if germline {
+                insert_explicit_star(&mut facts, sub, rec);
+            }
+            continue;
+        }
         let has_fractional_signal = rec.somatic_vaf.is_some() || rec.heteroplasmy.is_some();
         if dosage > 0 || has_fractional_signal {
             let partition = if germline {
@@ -188,6 +192,34 @@ pub fn derive_callset_facts(
         }
     }
     Ok(facts)
+}
+
+/// Records the `*` copies written in a genotype. They are observed alleles, so they are kept apart
+/// from the `*` inferred from an upstream deletion.
+fn insert_explicit_star(
+    facts: &mut BTreeSet<WindowFact>,
+    sub: &CallsetSubmission,
+    rec: &CapsuleVariantRecord,
+) {
+    let alt = rec.source_alt_index.max(1);
+    let dosage = rec.gt.alt_dosage_for(alt);
+    let Some((contig, pos, _)) = record_locus(rec) else {
+        return;
+    };
+    if dosage == 0 {
+        return;
+    }
+    facts.insert((
+        WindowId::from_linear_pos(contig, pos).0,
+        Fact::Star(StarFact {
+            subject: sub.subject,
+            modality: sub.modality,
+            start_0based: pos,
+            end_0based_excl: pos.saturating_add(1),
+            is_hom: dosage >= 2,
+            origin_allele: explicit_star_origin(contig, pos),
+        }),
+    ));
 }
 
 fn insert_witness_fact(

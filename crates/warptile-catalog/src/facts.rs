@@ -12,6 +12,7 @@ use warptile_core::{
 
 use crate::deletion_vectors::StripeMvccVector;
 pub use crate::facts_differ::derive_callset_facts;
+pub use crate::facts_star::{explicit_star_origin, is_explicit_star};
 use crate::memwal::{WalEntry, WalRecord};
 
 /// Window size in base pairs (`64 kb`).
@@ -89,6 +90,17 @@ pub fn graph_snarl_window_pos(start_node_id: u64) -> (WindowId, u32) {
     let rem = u32::try_from(start_node_id % u64::from(WINDOW_SIZE_BP)).unwrap_or(0);
     let base = u32::try_from(win.start_pos_0based()).unwrap_or(0);
     (win, base.saturating_add(rem))
+}
+
+/// Contig and coordinate under which tiles index an allele: its linear anchor, or the
+/// pseudo-coordinate of its graph snarl.
+#[must_use]
+pub(crate) fn allele_scan_locus(uid: &AlleleUid) -> Option<(ContigId, u32)> {
+    if let Some((contig, pos, _)) = allele_linear_locus(uid) {
+        return Some((contig, pos));
+    }
+    let (window, pos) = graph_snarl_window_pos(allele_graph_snarl_node(uid)?);
+    Some((window.contig, pos))
 }
 
 /// Linear `(contig, start, span)` of a record anchor (`None` for graph snarls).
@@ -575,6 +587,26 @@ pub fn fold_counts<'a>(
         }
     }
     counts
+}
+
+/// Folds distinct `base` facts with the fact-bearing `wal` entries of `window`, returning the facts
+/// with a positive count in ascending order.
+pub(crate) fn fold_facts<'a>(
+    base: Vec<Fact>,
+    window: WindowId,
+    wal: impl Iterator<Item = &'a WalEntry>,
+) -> Vec<Fact> {
+    let mut signed: Vec<(Fact, i64)> = base.into_iter().map(|f| (f, 1)).collect();
+    signed.extend(wal.filter_map(|entry| {
+        let (w, fact, sign) = Fact::from_record(&entry.record)?;
+        (w == window).then_some((fact, sign))
+    }));
+    signed.sort_unstable_by_key(|&(fact, _)| fact);
+    signed
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|run| run.iter().map(|(_, sign)| sign).sum::<i64>() > 0)
+        .filter_map(|run| run.first().map(|(fact, _)| *fact))
+        .collect()
 }
 
 /// Returns `true` if `fact` is visible under the stripe MVCC vector.

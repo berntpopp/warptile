@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use warptile_core::AlleleUid;
 use warptile_core::popgen::SitePopgenStats;
 
-use crate::query::ResolvedSubject;
+use crate::query_eval::{AlleleDose, LocusState};
 
 /// Per-allele summary row produced by [`crate::WarptileEngine::query_region_summary`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -30,20 +30,29 @@ pub struct RegionSiteSummary {
     pub carrier_subjects: u64,
     /// Subjects with homozygous alternate calls (`dosage >= 2`).
     pub hom_alt_subjects: u64,
-    /// Exact two-sided Hardy-Weinberg equilibrium mid-p value across the global cohort.
+    /// Subjects without the allele among those eligible for Hardy-Weinberg statistics: called
+    /// diploid without `*`, and not known to be male on non-pseudoautosomal chrX.
+    pub hwe_hom_ref: u64,
+    /// Eligible subjects with one copy.
+    pub hwe_het: u64,
+    /// Eligible subjects with two copies.
+    pub hwe_hom_alt: u64,
+    /// Exact two-sided Hardy-Weinberg equilibrium mid-p value over the eligible subjects (`1.0` if
+    /// there are none).
     pub hwe_mid_p: f64,
-    /// Wright's inbreeding coefficient `F` across the global cohort (`None` if empty/monomorphic).
+    /// Wright's inbreeding coefficient `F` over the eligible subjects (`None` if there are
+    /// none or the site is monomorphic).
     pub inbreeding_f: Option<f64>,
 }
 
 impl RegionSiteSummary {
-    /// Derives diploid genotype sufficient statistics from the aggregated cohort counts.
+    /// Genotype counts of the subjects eligible for Hardy-Weinberg statistics.
     #[must_use]
     pub const fn popgen_stats(&self) -> SitePopgenStats {
         SitePopgenStats {
-            n_hom_ref: self.callable_subjects.saturating_sub(self.carrier_subjects),
-            n_het: self.carrier_subjects.saturating_sub(self.hom_alt_subjects),
-            n_hom_alt: self.hom_alt_subjects,
+            n_hom_ref: self.hwe_hom_ref,
+            n_het: self.hwe_het,
+            n_hom_alt: self.hwe_hom_alt,
             ab_het_alt_sum: 0,
             ab_het_dp_sum: 0,
         }
@@ -61,39 +70,39 @@ impl RegionSiteSummary {
             callable_subjects: 0,
             carrier_subjects: 0,
             hom_alt_subjects: 0,
+            hwe_hom_ref: 0,
+            hwe_het: 0,
+            hwe_hom_alt: 0,
             hwe_mid_p: 1.0,
             inbreeding_f: None,
         }
     }
 
-    pub(super) fn add_an(&mut self, callable: u64, an_total: u64, star: u64) {
-        self.callable_subjects = self.callable_subjects.saturating_add(callable);
-        self.an_total_with_star = self.an_total_with_star.saturating_add(an_total);
-        self.star_ac = self.star_ac.saturating_add(star);
-        self.an_non_star = self
-            .an_non_star
-            .saturating_add(an_total.saturating_sub(star));
-    }
-
-    pub(super) fn add_resolved(&mut self, r: &ResolvedSubject) {
-        self.add_an(1, u64::from(r.ploidy), u64::from(r.star));
-        if let Some((call, dosage)) = r.call {
-            self.ac = self.ac.saturating_add(u64::from(dosage));
-            if call.pass {
-                self.ac_pass = self.ac_pass.saturating_add(u64::from(dosage));
-            }
-            if dosage > 0 {
-                self.carrier_subjects = self.carrier_subjects.saturating_add(1);
-                if call.hom && dosage >= 2 {
-                    self.hom_alt_subjects = self.hom_alt_subjects.saturating_add(1);
-                }
-            }
+    /// Adds the counts of one stripe.
+    pub(super) fn add_stripe(&mut self, state: &LocusState, dose: &AlleleDose) {
+        let add = |slot: &mut u64, value: u64| *slot = slot.saturating_add(value);
+        add(&mut self.callable_subjects, state.callable);
+        add(&mut self.an_total_with_star, state.an_total);
+        add(&mut self.star_ac, state.star_ac);
+        add(
+            &mut self.an_non_star,
+            state.an_total.saturating_sub(state.star_ac),
+        );
+        let counts = dose.counts();
+        let (mut het, mut hom) = (0, 0);
+        if counts.carriers > 0 {
+            add(&mut self.ac, counts.ac);
+            add(&mut self.ac_pass, counts.ac_pass);
+            add(&mut self.carrier_subjects, counts.carriers);
+            add(&mut self.hom_alt_subjects, counts.hom_alt);
+            het = dose.one.and_popcnt(&state.hwe);
+            hom = dose.two.and_popcnt(&state.hwe);
         }
-    }
-
-    pub(super) fn finalize_popgen(&mut self) {
-        let stats = self.popgen_stats();
-        self.hwe_mid_p = stats.hwe_mid_p();
-        self.inbreeding_f = stats.inbreeding_f();
+        add(&mut self.hwe_het, het);
+        add(&mut self.hwe_hom_alt, hom);
+        add(
+            &mut self.hwe_hom_ref,
+            state.hwe_subjects.saturating_sub(het).saturating_sub(hom),
+        );
     }
 }
