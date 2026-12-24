@@ -31,6 +31,7 @@ pub mod model;
 pub mod partitions;
 pub mod query;
 mod query_cascade;
+mod query_genotypes;
 mod query_memwal;
 pub mod query_region;
 pub mod store_uri;
@@ -85,6 +86,7 @@ pub use model::{
 };
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
+pub use query_genotypes::{CohortColumns, GenotypeCell};
 pub use query_region::RegionSiteSummary;
 pub use store_uri::StoreUri;
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
