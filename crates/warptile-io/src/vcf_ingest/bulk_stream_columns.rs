@@ -15,8 +15,9 @@ use warptile_core::{CoreError, SubjectStripeId, WindowId};
 use super::super::bulk::{LineContext, ParsedLine, process_batch};
 use super::super::bulk_stream_types::WindowFactChunk;
 use super::super::columns::{
-    ListedWindow, SampleSlots, TransposedWindow, can_transpose, crossing_deletions, transpose,
+    ListedWindow, TransposedWindow, can_transpose, crossing_deletions, transpose,
 };
+use super::super::sample_slots::SampleSlots;
 use super::StreamChunkState;
 
 /// Listed cells and lines queued before the waiting windows are transposed.

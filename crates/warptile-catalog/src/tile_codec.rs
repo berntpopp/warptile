@@ -538,10 +538,9 @@ fn build_tile(
                 }
                 let q_bin = quantize_gq(c.gq);
                 gq_bins.push(q_bin);
-                if !opts.skip_aux
-                    && (is_common || dequantize_gq(q_bin) != c.gq || c.hom != stored_hom)
-                {
-                    aux.insert_exact_call_attr(modality, c.allele_uid, local_raw, c.gq, c.hom);
+                if !opts.skip_aux {
+                    let inexact = dequantize_gq(q_bin) != c.gq || c.hom != stored_hom;
+                    aux.add_call(c, is_common || inexact);
                 }
                 if let Some(level) = c.heteroplasmy {
                     bucket.het.push(HeteroplasmyEntry {

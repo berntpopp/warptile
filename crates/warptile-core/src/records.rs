@@ -302,8 +302,11 @@ pub enum CapsuleDeltaEvent {
         written_first: Option<bool>,
         /// Whether the added/removed call passed `FILTER`.
         pass: bool,
-        /// Genotype quality (`0..=255`).
+        /// Genotype quality (`0..=255`), `0` also when missing.
         gq: u8,
+        /// Whether the source gives the quality `0`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        zero_gq: bool,
         /// Germline vs. somatic partition.
         partition: PartitionKind,
         /// Optional somatic micro-VAF.

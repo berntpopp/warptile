@@ -194,12 +194,12 @@ impl StripeLocus<'_> {
         }
     }
 
-    /// Reports `(subject, GQ, PASS)` of the queried allele for every subject resolved by the
+    /// Reports `(subject, GQ if given, PASS)` of the queried allele for every subject resolved by the
     /// modality that made the call.
     pub(crate) fn for_each_call(
         &self,
         state: &LocusState,
-        mut visit: impl FnMut(LocalSubjectId, u8, bool),
+        mut visit: impl FnMut(LocalSubjectId, Option<u8>, bool),
     ) {
         for (entry, (ev, claimed)) in self.evidence.iter().zip(&state.claimed).enumerate() {
             if let (Some(uid), Some(Some(p))) = (self.allele, self.planes.get(entry)) {
@@ -220,6 +220,11 @@ impl StripeLocus<'_> {
                             || p.gq_bins.get(rank).copied().map_or(0, dequantize_gq),
                             |(gq, _)| gq,
                         );
+                    let zero = || {
+                        let key = (ev.modality, uid);
+                        self.aux.is_some_and(|a| a.is_zero_gq(key, local))
+                    };
+                    let gq = (gq > 0 || zero()).then_some(gq);
                     visit(LocalSubjectId(local), gq, all_pass || p.pass.contains(raw));
                 }
             }
@@ -227,7 +232,7 @@ impl StripeLocus<'_> {
             self.add_hot(ev.modality, &mut hot);
             for (local, call) in hot {
                 if claimed.contains(local) {
-                    visit(LocalSubjectId(local), call.gq, call.pass);
+                    visit(LocalSubjectId(local), call.gq_opt(), call.pass);
                 }
             }
         }
@@ -283,6 +288,7 @@ impl StripeLocus<'_> {
                         written_first: false,
                         pass: p.pass.contains(raw),
                         gq,
+                        zero_gq: false,
                         somatic: false,
                         somatic_vaf: None,
                         heteroplasmy: None,

@@ -29,6 +29,9 @@ use crate::frame::{json_err, len_u32};
 /// Global v4 header flag bit indicating `byte_shuffle` on fixed-width multi-byte lanes.
 const AUX_V4_FLAG_BYTE_SHUFFLE: u8 = 0x01;
 
+/// Global v4 header flag bit: the calls with a given `GQ` of `0` follow the rare tail.
+const AUX_V4_FLAG_ZERO_GQ: u8 = 0x02;
+
 /// Per-group flag: every entry in the group has the same `gq` (1 scalar byte stored in header).
 const GROUP_FLAG_CONST_GQ: u8 = 0x01;
 /// Per-group flag: every entry in the group has `hom == false` (0 bytes in `hom` lane).
@@ -50,6 +53,8 @@ struct OwnedAuxV4RareTail {
     zero_dosage_calls: Vec<CallFact>,
     extra_somatic: Vec<CallFact>,
 }
+
+type ZeroGqMap = BTreeMap<(ModalitySlot, AlleleUid), Vec<u16>>;
 
 struct GroupHeaderV4 {
     modality: ModalitySlot,
@@ -283,7 +288,8 @@ pub(super) fn encode_binary_v4(aux: &TileAuxData) -> Result<Vec<u8>, CoreError> 
             .saturating_add(aux.star_facts.len().saturating_mul(22))
             .saturating_add(256),
     );
-    w.write_u8(AUX_V4_FLAG_BYTE_SHUFFLE);
+    let has_zero_gq = !aux.zero_gq.is_empty();
+    w.write_u8(AUX_V4_FLAG_BYTE_SHUFFLE | u8::from(has_zero_gq) * AUX_V4_FLAG_ZERO_GQ);
     w.write_u32(len_u32(aux.exact_call_attrs.len(), "aux v4 group count")?);
     w.write_u32(len_u32(total_calls, "aux v4 total call count")?);
 
@@ -334,7 +340,43 @@ pub(super) fn encode_binary_v4(aux: &TileAuxData) -> Result<Vec<u8>, CoreError> 
     encode_band0_v3(&aux.band0_intervals, &mut w)?;
     encode_star_facts_v4(&aux.star_facts, &mut w)?;
     write_rare_tail_v4(aux, &mut w)?;
+    if has_zero_gq {
+        write_zero_gq(&aux.zero_gq, &mut w)?;
+    }
     Ok(w.into_bytes())
+}
+
+/// Local ids per modality and allele: `u32` count of lists, then per list the modality, the allele,
+/// a `u32` count and the ascending `u16` ids.
+fn write_zero_gq(lists: &ZeroGqMap, w: &mut WireWriter) -> Result<(), CoreError> {
+    w.write_u32(len_u32(lists.len(), "aux v4 zero GQ lists")?);
+    for ((modality, allele_uid), locals) in lists {
+        w.write_u8(modality.as_u8());
+        w.write_raw(&allele_uid.to_bytes());
+        w.write_u32(len_u32(locals.len(), "aux v4 zero GQ calls")?);
+        locals.iter().for_each(|local| w.write_u16(*local));
+    }
+    Ok(())
+}
+
+fn read_zero_gq(cur: &mut WireCursor<'_>) -> Result<ZeroGqMap, CoreError> {
+    let mut out = ZeroGqMap::new();
+    for _ in 0..cur.read_u32()? {
+        let modality = ModalitySlot::from_u8(cur.read_u8()?)?;
+        let allele_uid = AlleleUid::from_bytes(cur.read_array::<{ AlleleUid::WIRE_LEN }>()?)?;
+        let count = cur.read_u32()?;
+        let mut locals = Vec::new();
+        for _ in 0..count {
+            locals.push(cur.read_u16()?);
+        }
+        if locals.is_empty() || !locals.is_sorted_by(|a, b| a < b) {
+            return Err(CoreError::Codec(
+                "TileAuxData v4 zero GQ calls are empty or not ascending".to_owned(),
+            ));
+        }
+        out.insert((modality, allele_uid), locals);
+    }
+    Ok(out)
 }
 
 struct DecodedGroupHeadersV4 {
@@ -482,7 +524,7 @@ fn decode_exact_call_attrs_v4(
 pub(super) fn decode_binary_v4(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
     let mut cur = WireCursor::new(bytes);
     let flags = cur.read_u8()?;
-    if flags & !AUX_V4_FLAG_BYTE_SHUFFLE != 0 {
+    if flags & !(AUX_V4_FLAG_BYTE_SHUFFLE | AUX_V4_FLAG_ZERO_GQ) != 0 {
         return Err(CoreError::Codec(format!(
             "unknown TileAuxData v4 flags {flags:#04x}"
         )));
@@ -537,6 +579,11 @@ pub(super) fn decode_binary_v4(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
     let band0_intervals = decode_band0_v3(&mut cur, shuffled)?;
     let star_facts = decode_star_facts_v4(&mut cur, shuffled)?;
     let tail = read_rare_tail_v4(&mut cur)?;
+    let zero_gq = if flags & AUX_V4_FLAG_ZERO_GQ != 0 {
+        read_zero_gq(&mut cur)?
+    } else {
+        ZeroGqMap::new()
+    };
     if !cur.is_eof() {
         return Err(CoreError::Codec(format!(
             "{} trailing bytes in TileAuxData v4 payload",
@@ -549,6 +596,7 @@ pub(super) fn decode_binary_v4(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
         band0_intervals,
         star_facts,
         extra_somatic: tail.extra_somatic,
+        zero_gq,
     })
 }
 

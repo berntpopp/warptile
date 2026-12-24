@@ -146,6 +146,7 @@ fn build_multi_window_facts(
                     pass: true,
                     // Non-quantized GQ (43) triggers .wtl.col creation in LocusBcf, skipped in LocusGt.
                     gq: 43,
+                    zero_gq: false,
                     somatic: false,
                     somatic_vaf: None,
                     heteroplasmy: None,
@@ -182,6 +183,7 @@ fn build_multi_window_facts(
             phased: false,
             pass: true,
             gq: 61,
+            zero_gq: false,
             somatic: false,
             somatic_vaf: None,
             heteroplasmy: None,

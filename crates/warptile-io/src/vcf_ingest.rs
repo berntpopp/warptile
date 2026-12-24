@@ -17,6 +17,7 @@ mod gt_cells;
 mod io_helpers;
 mod pipeline;
 mod record;
+mod sample_slots;
 mod site;
 mod site_index;
 mod source;

@@ -71,6 +71,8 @@ pub struct TileAuxData {
     pub star_facts: Vec<StarFact>,
     /// Somatic `CallFact`s that have `somatic_vaf == None`, `SlotKind::Germline`, or zero dosage.
     pub extra_somatic: Vec<CallFact>,
+    /// Sorted local ids of the calls whose source gives `GQ` as `0`, as opposed to no `GQ`.
+    pub zero_gq: BTreeMap<(ModalitySlot, AlleleUid), Vec<u16>>,
 }
 
 /// Legacy v1 JSON serde layout preserved for backward-compatible decoding of `MAGIC_TILE_AUX_V1`.
@@ -97,6 +99,12 @@ impl TileAuxData {
             .saturating_add(size_of_val(self.band0_intervals.as_slice()))
             .saturating_add(size_of_val(self.star_facts.as_slice()))
             .saturating_add(size_of_val(self.extra_somatic.as_slice()))
+            .saturating_add(
+                self.zero_gq
+                    .values()
+                    .map(|v| size_of_val(v.as_slice()))
+                    .sum(),
+            )
     }
 
     /// Returns `true` when the `.wtl` `SuperTile` alone carries 100% of facts without sidecar data.
@@ -107,6 +115,7 @@ impl TileAuxData {
             && self.band0_intervals.is_empty()
             && self.star_facts.is_empty()
             && self.extra_somatic.is_empty()
+            && self.zero_gq.is_empty()
     }
 
     /// Returns `true` when this sidecar carries data required for exact `AN`/`AC` queries
@@ -137,6 +146,28 @@ impl TileAuxData {
             .retain(|s| !shredded.contains(u32::from(s.subject.local_id().0)));
         self.extra_somatic
             .retain(|c| !shredded.contains(u32::from(c.subject.local_id().0)));
+        for locals in self.zero_gq.values_mut() {
+            locals.retain(|local| !shredded.contains(u32::from(*local)));
+        }
+        self.zero_gq.retain(|_, v| !v.is_empty());
+    }
+
+    /// Adds what the tile itself does not tell about the attributes of `call`. Calls of an allele
+    /// come in the order of their subjects.
+    pub(crate) fn add_call(&mut self, call: &CallFact, exact: bool) {
+        let (key, local) = ((call.modality, call.allele_uid), call.subject.local_id().0);
+        if exact {
+            self.insert_exact_call_attr(key.0, key.1, local, call.gq, call.hom);
+        }
+        if call.zero_gq {
+            self.zero_gq.entry(key).or_default().push(local);
+        }
+    }
+
+    /// Whether the source of a call gives `GQ` as `0`.
+    pub(crate) fn is_zero_gq(&self, key: (ModalitySlot, AlleleUid), local: u16) -> bool {
+        let locals = self.zero_gq.get(&key);
+        locals.is_some_and(|l| l.binary_search(&local).is_ok())
     }
 
     /// Inserts an exact `(gq, raw_hom_flag)` override for `(modality, allele_uid, local)`.
@@ -265,6 +296,7 @@ impl TileAuxData {
                 band0_intervals: legacy.band0_intervals,
                 star_facts: legacy.star_facts,
                 extra_somatic: legacy.extra_somatic,
+                zero_gq: BTreeMap::new(),
             };
             for ((modality, allele_uid, local), (gq, hom)) in legacy.exact_call_attrs {
                 out.insert_exact_call_attr(modality, allele_uid, local, gq, hom);
@@ -347,6 +379,7 @@ mod tests {
             phased: false,
             pass: true,
             gq: 30,
+            zero_gq: false,
             somatic: false,
             somatic_vaf: None,
             heteroplasmy: None,

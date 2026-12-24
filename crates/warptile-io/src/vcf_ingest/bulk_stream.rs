@@ -30,9 +30,9 @@ use super::bulk_runs::CallabilityRun;
 pub use super::bulk_stream_types::{
     StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput, WindowFactChunk,
 };
-use super::columns::SampleSlots;
 use super::io_helpers::init_sample_capsules;
 use super::pipeline::{for_each_batch, produce_ahead};
+use super::sample_slots::SampleSlots;
 use super::site::IngestStreamState;
 use super::site_index::SiteIndex;
 use super::source::VariantSource;
