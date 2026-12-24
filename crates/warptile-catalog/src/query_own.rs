@@ -33,7 +33,7 @@ impl ModEvidence {
         if own.single.is_empty() {
             return;
         }
-        self.ploidy_zero.andnot(&own.single);
+        // A recorded absence of the locus stays.
         self.ploidy_dip.andnot(&own.single);
         self.ploidy_hap.or(&own.single);
         self.has_ploidy = true;

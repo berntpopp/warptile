@@ -6,7 +6,7 @@
 //! which [`Fact::Own`](warptile_catalog::Fact::Own) follows. Only positions with several lines, or
 //! with a line inside a reference block, are looked at.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rayon::prelude::*;
 use warptile_core::{AlleleFlags, AlleleUid, ContigId};
@@ -189,38 +189,45 @@ fn own_calls_at(
     lines: &[ParsedLine<'_>],
     samples: usize,
 ) -> Vec<(usize, OwnCall)> {
-    let mut low: BTreeMap<usize, Vec<(u32, u8)>> = BTreeMap::new();
-    let mut alleles: BTreeMap<AlleleUid, Vec<(usize, u16)>> = BTreeMap::new();
+    // Called copies by sample, one row per line. Most samples of a position can be incomplete, so
+    // rows are cheaper than lists.
+    let mut rows: Vec<Vec<u8>> = Vec::with_capacity(position.lines.len());
+    let mut alleles: BTreeMap<AlleleUid, Vec<(usize, usize, u16)>> = BTreeMap::new();
     for &index in &position.lines {
         let Some(line) = lines.get(index) else {
             continue;
         };
-        low.insert(index, line.incomplete_calls(samples));
+        let mut row = vec![COMPLETE; samples];
+        for (sample, copies) in line.incomplete_calls(samples) {
+            let slot = usize::try_from(sample).ok().and_then(|at| row.get_mut(at));
+            if let Some(slot) = slot {
+                *slot = copies;
+            }
+        }
         for alt in &line.site.precomputed_alts {
             let is_star = alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR);
             if alt.pos_0based == position.pos && !is_star {
                 let named = alleles.entry(alt.allele_uid).or_default();
-                named.push((index, alt.alt_idx_1based));
+                named.push((rows.len(), index, alt.alt_idx_1based));
             }
         }
+        rows.push(row);
     }
-    let copies_on = |index: usize, sample: u32| {
-        let calls = low.get(&index).map_or(&[][..], Vec::as_slice);
-        let at = calls.binary_search_by_key(&sample, |c| c.0).ok();
-        at.and_then(|at| calls.get(at)).map_or(COMPLETE, |c| c.1)
-    };
+    let most = highest(rows.iter(), samples);
     let mut out = Vec::new();
     for named in alleles.values() {
-        let candidates = named.iter().filter_map(|(index, _)| low.get(index));
-        let candidates: BTreeSet<u32> = candidates.flatten().map(|c| c.0).collect();
-        for sample in candidates {
-            let own = named.iter().map(|&(index, _)| copies_on(index, sample));
-            let own = own.max().unwrap_or(COMPLETE);
-            let elsewhere = position.lines.iter().map(|&l| copies_on(l, sample));
-            let blocks = position.blocks.iter();
-            let blocks = blocks.map(|b| b.copies(sample, position.pos));
-            if own == COMPLETE || elsewhere.chain(blocks).any(|c| c > own) {
-                out.extend(named.iter().enumerate().map(|(n, &(index, alt))| {
+        let named_rows = || named.iter().filter_map(|n| rows.get(n.0));
+        let own = highest(named_rows(), samples);
+        for ((sample, &own), &most) in (0_u32..).zip(&own).zip(&most) {
+            let at = usize::try_from(sample).unwrap_or(usize::MAX);
+            let differs = if own == COMPLETE {
+                named.len() > 1 && named_rows().any(|row| row.get(at) != Some(&own))
+            } else {
+                let mut blocks = position.blocks.iter();
+                most > own || blocks.any(|b| b.copies(sample, position.pos) > own)
+            };
+            if differs {
+                out.extend(named.iter().enumerate().map(|(n, &(_, index, alt))| {
                     let call = OwnCall {
                         sample,
                         alt,
@@ -230,6 +237,17 @@ fn own_calls_at(
                     (index, call)
                 }));
             }
+        }
+    }
+    out
+}
+
+/// Highest value of each sample over `rows`.
+fn highest<'r>(rows: impl Iterator<Item = &'r Vec<u8>>, samples: usize) -> Vec<u8> {
+    let mut out = vec![0; samples];
+    for row in rows {
+        for (max, &copies) in out.iter_mut().zip(row) {
+            *max = copies.max(*max);
         }
     }
     out

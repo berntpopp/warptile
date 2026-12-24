@@ -71,10 +71,8 @@ impl OwnCalls {
                 mask.andnot_inplace(&both);
             }
         }
-        for mask in [&mut out.ploidy_zero, &mut out.ploidy_diploid]
-            .into_iter()
-            .flatten()
-        {
+        // A recorded absence of the locus stays.
+        if let Some(mask) = &mut out.ploidy_diploid {
             mask.clear_from_roaring(&self.single)?;
         }
         out.has_ploidy_exc = true;
@@ -110,7 +108,6 @@ impl OwnCalls {
         {
             mask.andnot_inplace(&both);
         }
-        out.ploidy_zero.clear_from_roaring(&self.single)?;
         out.ploidy_diploid.clear_from_roaring(&self.single)?;
         out.ploidy_haploid.or_from_roaring(&self.single)
     }

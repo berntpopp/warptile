@@ -212,6 +212,16 @@ fn field<'a>(row: &'a [String], column: usize, key: &str) -> Option<&'a str> {
     row[column].split(':').nth(at)
 }
 
+/// `GQ` as quantized capsules store it, see `docs/spec/warp-capsule-v1.md`.
+fn gq_floor(stored: &str) -> String {
+    let floors = [0, 1, 3, 5, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80, 99];
+    let Ok(gq) = stored.parse::<u8>() else {
+        return stored.to_owned();
+    };
+    let floor = floors.iter().rev().find(|f| **f <= gq);
+    floor.unwrap().to_string()
+}
+
 #[test]
 fn every_line_is_exported_with_its_genotype() {
     let samples = 12;
@@ -242,8 +252,11 @@ fn every_line_is_exported_with_its_genotype() {
                             let ok = got == "." || same.clone().all(|(g, s)| g == "." || g == s);
                             assert!(ok && same.count() > 0, "{context} {got} {stored}");
                         } else if !has_alt {
-                            // Hom-ref lines with alternate reads keep a record.
-                            assert!(got == "." || got == stored, "{context} {key} {got}");
+                            // Hom-ref lines with alternate reads keep a record, and so do half-calls
+                            // where another line of the position calls more.
+                            let binned = mode == CapsuleMode::QuantizedBiobank && key == "GQ";
+                            let same = got == stored || (binned && got == gq_floor(stored));
+                            assert!(got == "." || same, "{context} {key} {got}");
                         }
                     }
                 }
