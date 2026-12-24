@@ -8,8 +8,8 @@ use serde_json::json;
 use tracing::{info, warn};
 use warptile_capsule::{CapsuleDiffer, FileEnvelopeKeyring, WarpCapsuleReader};
 use warptile_catalog::{
-    CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine, allele_graph_snarl_node,
-    allele_linear_locus, graph_snarl_window_pos,
+    CallsetDescriptor, CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine,
+    allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos,
 };
 use warptile_core::{
     CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest, CoreError,
@@ -26,7 +26,7 @@ use crate::args::{
     ReplaceArgs,
 };
 use crate::cmd_ingest::{
-    ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file,
+    ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file, report_notes,
     resolve_ingest_format,
 };
 use crate::count_basis::warn_before_ingest;
@@ -35,8 +35,8 @@ use crate::store_meta::{
     StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
 };
 use crate::store_open::{
-    existing_manifest, finish_pending_erasure, open_store_for_write, open_store_for_write_mode,
-    require_store,
+    coord_system_of, existing_manifest, finish_pending_erasure, open_store_for_write,
+    open_store_for_write_mode, require_store, settle_coord_system,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
 
@@ -91,6 +91,9 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
     };
     let mut engine = WarptileEngine::open_uri(&args.access.store, config).await?;
     engine.set_storage_profile(profile);
+    if args.coord_system.is_some() {
+        settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
+    }
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
@@ -109,6 +112,7 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
         "local_state_dir": state_root.display().to_string(),
         "epoch": epoch,
         "storage_profile": profile.as_str(),
+        "coord_system": engine.coord_system(),
         "encrypted": keyring.is_some(),
         "committed_seq": snapshot.seq.0,
     }))
@@ -137,6 +141,7 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         }
         engine.set_storage_profile(storage_profile);
     }
+    settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     warn_before_ingest(&engine);
     let format = resolve_ingest_format(args.format, &args.input);
     if args.samples.is_some() && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
@@ -179,6 +184,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
+    settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     let old_id = CallsetId(args.old_callset_id);
     let old_desc = engine
         .callset(old_id)
@@ -192,7 +198,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     };
 
     let options = VcfIngestOptions {
-        coord_system: CoordSystemDigest::from_descriptor(&args.coord_system),
+        coord_system: CoordSystemDigest::from_descriptor(coord_system_of(&engine)),
         base_callset_id: CallsetId(args.new_callset_id),
         base_subject_id: old_desc.subject,
         subject_overrides: BTreeMap::new(),
@@ -203,12 +209,9 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         min_dp: engine.staged_snapshot().policy.min_dp,
         strip_cohort_info: false,
         storage_profile,
+        notes: Arc::default(),
     };
-    let cap_cryptor = if storage_profile.is_locus_only() {
-        None
-    } else {
-        cryptor_ref
-    };
+    let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
     let ingested_list = ingest_vcf_or_bcf_path(
         &args.input,
         &options,
@@ -229,6 +232,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
             args.new_callset_id
         )));
     }
+    check_sample_name(&mut meta, &old_desc, &ingested, args)?;
 
     warn_before_ingest(&engine);
     let differ_events_opt = if let Some(ref old_bytes) = old_capsule_bytes {
@@ -262,7 +266,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
             .added_events
             .saturating_add(receipt.retracted_events)
     });
-    Ok(json!({
+    let mut report = json!({
         "status": "replaced",
         "old_callset_id": old_id.0,
         "new_callset_id": ingested.data.callset_id.0,
@@ -270,7 +274,34 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         "added_events": receipt.added_events,
         "retracted_events": receipt.retracted_events,
         "committed_seq": snapshot.seq.0,
-    }))
+    });
+    report_notes(&options, &mut report);
+    Ok(report)
+}
+
+/// Refuses to replace a callset by one of another sample, unless `args` allow it.
+fn check_sample_name(
+    meta: &mut StoreMeta,
+    old: &CallsetDescriptor,
+    new: &IngestedCallset,
+    args: &ReplaceArgs,
+) -> Result<(), CoreError> {
+    meta.ensure_samples_loaded()?;
+    let known = meta.samples.get(&old.subject.0);
+    let Some(known) = known.filter(|k| k.sample_name != new.sample_name) else {
+        return Ok(());
+    };
+    if args.allow_sample_rename {
+        return Ok(());
+    }
+    Err(CoreError::Codec(format!(
+        "callset {} is of sample {:?}, but {} has sample {:?}; nothing was replaced. Give \
+         --allow-sample-rename if this is the same person",
+        args.old_callset_id,
+        known.sample_name,
+        args.input.display(),
+        new.sample_name
+    )))
 }
 
 /// Number of events that turn the old callset into the new one; `None` if the old capsule does not
@@ -311,6 +342,17 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
+    if let Some(subject) = args.shred_subject.map(GlobalSubjectId) {
+        // Shredding again is allowed, for example after an interrupted run.
+        let shredded = engine
+            .staged_snapshot()
+            .shredded_subjects
+            .contains(&subject)
+            || cryptor_ref.is_some_and(|c| c.is_shredded(subject));
+        if !shredded && engine.callsets().all(|(_, c)| c.subject != subject) {
+            return Err(CoreError::NotFound(format!("subject {}", subject.0)));
+        }
+    }
 
     let affected_cids = collect_affected_callset_ids(&engine, args);
     let stars = meta

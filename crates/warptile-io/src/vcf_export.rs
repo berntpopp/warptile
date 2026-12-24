@@ -24,7 +24,7 @@ pub use self::cohort::{
     CohortSample, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, call_width,
 };
 use self::listed::for_each_listed_record;
-use self::record::{build_capsule_record_bufs, ensure_bcf_header_definitions};
+use self::record::{build_capsule_record_bufs, ensure_header_definitions};
 use crate::contig::ContigRegistry;
 use crate::site_list::SiteList;
 
@@ -112,32 +112,40 @@ impl CallsetExport<'_> {
         Ok((text, parsed))
     }
 
-    /// Passes all records to `sink` in order, in batches.
-    fn for_each_batch(
-        &self,
-        header: &vcf::Header,
-        sink: &mut dyn FnMut(&[RecordBuf]) -> Result<(), CoreError>,
-    ) -> Result<(), CoreError> {
-        let (data, contigs) = (self.data, self.contigs);
-        if let Some(list) = self.sites {
-            return for_each_listed_record(data, list, header, contigs, self.options, sink);
-        }
-        sink(&build_capsule_record_bufs(
-            data,
-            header,
-            contigs,
-            self.options,
-        )?)
+    /// Header of the source, completed with the definitions that the records use, and the records.
+    fn records(&self) -> Result<(String, vcf::Header, Records<'_>), CoreError> {
+        let (text, source) = self.header()?;
+        let built = match self.sites {
+            Some(_) => None,
+            None => Some(build_capsule_record_bufs(
+                self.data,
+                &source,
+                self.contigs,
+                self.options,
+            )?),
+        };
+        let records = Records {
+            export: self,
+            source,
+            built,
+        };
+        let mut header = records.source.clone();
+        records.for_each_batch(&mut |batch| {
+            ensure_header_definitions(&mut header, batch);
+            Ok(())
+        })?;
+        Ok((text, header, records))
     }
 
     fn write_vcf<W: Write>(&self, mut writer: W) -> Result<(), CoreError> {
-        let (text, header) = self.header()?;
+        let (text, header, records) = self.records()?;
+        let text = with_added_definitions(text, &records.source, &header)?;
         writer
             .write_all(text.as_bytes())
             .map_err(|e| CoreError::Storage(format!("write VCF header: {e}")))?;
         let mut out = vcf::io::Writer::new(writer);
-        self.for_each_batch(&header, &mut |records| {
-            for rec in records {
+        records.for_each_batch(&mut |batch| {
+            for rec in batch {
                 out.write_variant_record(&header, rec)
                     .map_err(|e| CoreError::Storage(format!("write VCF record: {e}")))?;
             }
@@ -146,18 +154,12 @@ impl CallsetExport<'_> {
     }
 
     fn write_bcf<W: Write>(&self, writer: W) -> Result<(), CoreError> {
-        let (_, source) = self.header()?;
-        // The header comes first and must define everything the records use.
-        let mut header = source.clone();
-        self.for_each_batch(&source, &mut |records| {
-            ensure_bcf_header_definitions(&mut header, records);
-            Ok(())
-        })?;
+        let (_, header, records) = self.records()?;
         let mut out = bcf::io::Writer::new(writer);
         out.write_header(&header)
             .map_err(|e| CoreError::Storage(format!("write BCF header: {e}")))?;
-        self.for_each_batch(&source, &mut |records| {
-            for rec in records {
+        records.for_each_batch(&mut |batch| {
+            for rec in batch {
                 out.write_variant_record(&header, rec)
                     .map_err(|e| CoreError::Storage(format!("write BCF record: {e}")))?;
             }
@@ -166,6 +168,72 @@ impl CallsetExport<'_> {
         out.try_finish()
             .map_err(|e| CoreError::Storage(format!("finish BCF stream: {e}")))
     }
+}
+
+/// Records of one export. Those of a site list are built block by block, each time they are read.
+struct Records<'a> {
+    export: &'a CallsetExport<'a>,
+    /// Header as in the source file, which decides about the fields that are written.
+    source: vcf::Header,
+    built: Option<Vec<RecordBuf>>,
+}
+
+impl Records<'_> {
+    /// Passes all records to `sink` in order, in batches.
+    fn for_each_batch(
+        &self,
+        sink: &mut dyn FnMut(&[RecordBuf]) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let CallsetExport {
+            data,
+            contigs,
+            options,
+            sites,
+            ..
+        } = *self.export;
+        if let Some(list) = sites {
+            return for_each_listed_record(data, list, &self.source, contigs, options, sink);
+        }
+        sink(self.built.as_deref().unwrap_or_default())
+    }
+}
+
+/// `text`, the form of `source`, with the lines that only `complete` has before `#CHROM`.
+fn with_added_definitions(
+    text: String,
+    source: &vcf::Header,
+    complete: &vcf::Header,
+) -> Result<String, CoreError> {
+    let mut added = complete.clone();
+    added
+        .infos_mut()
+        .retain(|k, _| !source.infos().contains_key(k));
+    added
+        .formats_mut()
+        .retain(|k, _| !source.formats().contains_key(k));
+    added
+        .filters_mut()
+        .retain(|k, _| !source.filters().contains_key(k));
+    added
+        .contigs_mut()
+        .retain(|k, _| !source.contigs().contains_key(k));
+    added.alternative_alleles_mut().clear();
+    added.other_records_mut().clear();
+    let mut lines = Vec::new();
+    vcf::io::Writer::new(&mut lines)
+        .write_header(&added)
+        .map_err(|e| CoreError::Storage(format!("write VCF header: {e}")))?;
+    let lines =
+        String::from_utf8(lines).map_err(|e| CoreError::Codec(format!("VCF header: {e}")))?;
+    let added = lines
+        .lines()
+        .filter(|l| l.starts_with("##") && !l.starts_with("##fileformat="));
+    let added: String = added.flat_map(|l| [l, "\n"]).collect();
+    let Some(at) = text.find("#CHROM\t").filter(|_| !added.is_empty()) else {
+        return Ok(text);
+    };
+    let (meta, columns) = text.split_at(at);
+    Ok(format!("{meta}{added}{columns}"))
 }
 
 /// Losslessly reconstructs a single-callset `VCFv4.2`–`v4.5` text stream from a `.warp` capsule
@@ -294,7 +362,8 @@ fn export_cohort_summary<W: Write>(
         genotypes: false,
         quality: false,
     };
-    let mut out = CohortVcfWriter::create(writer, contigs, sites, Vec::new(), options)?;
+    let par = engine.par_intervals().clone();
+    let mut out = CohortVcfWriter::create(writer, contigs, sites, Vec::new(), options, par)?;
     for site in sites {
         let query = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
             .with_allele(site.allele_uid);

@@ -150,6 +150,7 @@ async fn wtl_supertile_lazy_lru_single_framed_col_graph_snarl_ann_and_witness_ga
         end_0based_excl: 65_545,
         is_hom: false,
         origin_allele: del_uid,
+        called_ploidy: None,
     });
     let wit_uid = snv_uid(CHR1, p0, b"G");
     sub.witnesses.push(SubthresholdWitness {

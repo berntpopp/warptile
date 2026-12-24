@@ -147,6 +147,7 @@ impl ColumnarWindow {
                     written_first: c.is_written_first(),
                     pass: column.pass,
                     gq: 0,
+                    zero_gq: false,
                     somatic: false,
                     somatic_vaf: None,
                     heteroplasmy: None,
@@ -274,6 +275,7 @@ mod tests {
                     is_hom: digit(23, 2) == 0,
                     origin_allele: explicit_star_origin(ContigId(1), digit(29, 3)),
                     written_first: digit(31, 2) == 0,
+                    called_ploidy: None,
                 }),
             });
         }

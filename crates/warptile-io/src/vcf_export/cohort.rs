@@ -1,8 +1,8 @@
 //! Streaming multi-sample cohort `VCF`/`BCF` writer over resolved [`GenotypeCell`]s.
 //!
 //! Genotypes keep the separator and the allele order of the source call. Stores written before tiles
-//! kept phase give unphased genotypes in ascending order. A subject called on fewer copies than its
-//! expected ploidy is a half-call (`./1`); an uncalled subject is missing (`./.`), never `0/0`.
+//! kept phase give unphased genotypes in ascending order. Haploid calls (`1`) and half-calls (`./1`)
+//! are written as they were called, see [`call_width`]; an uncalled subject is missing (`./.`), never `0/0`.
 
 use std::io::Write;
 
@@ -10,7 +10,7 @@ use noodles::bgzf;
 use rayon::prelude::*;
 use warptile_catalog::{GenotypeCell, LocusQueryResult, allele_linear_locus};
 use warptile_core::{
-    ContigId, ContigPloidyKind, CoreError, ParIntervals, SexKaryotype, expected_ploidy,
+    ContigId, ContigPloidyKind, CoreError, OneCopy, ParIntervals, SexKaryotype, expected_ploidy,
 };
 
 use super::CohortVariantSite;
@@ -98,7 +98,7 @@ pub(super) struct Calls {
     /// Whether each sample's genotype is phased.
     pub(super) phased: Vec<bool>,
     /// `GQ` per sample (`0` = missing); empty when the column is not written.
-    pub(super) gq: Vec<u8>,
+    pub(super) gq: Vec<Option<u8>>,
 }
 
 enum Sink<W: Write> {
@@ -122,7 +122,8 @@ struct Layout {
 }
 
 impl<W: Write> CohortVcfWriter<W> {
-    /// Writes the header for the contigs of `sites` and the given samples.
+    /// Writes the header for the contigs of `sites` and the given samples. `par` are the
+    /// pseudoautosomal regions of the store.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] on write failure.
@@ -132,6 +133,7 @@ impl<W: Write> CohortVcfWriter<W> {
         sites: &[CohortVariantSite],
         samples: Vec<CohortSample>,
         options: CohortVcfOptions,
+        par: ParIntervals,
     ) -> Result<Self, CoreError> {
         let mut used: Vec<ContigId> = sites.iter().map(|s| s.contig).collect();
         used.sort_unstable();
@@ -166,7 +168,7 @@ impl<W: Write> CohortVcfWriter<W> {
                 contigs: used,
                 samples,
                 options,
-                par: ParIntervals::grch38(),
+                par,
             },
             records: 0,
         })
@@ -295,16 +297,22 @@ impl Layout {
                 context: "cohort ALT count (i16)",
             }
         })?;
-        let mut spans: Vec<Vec<i16>> = Vec::new();
+        // Allele codes of all samples in a row, and where each sample ends.
+        let mut codes: Vec<i16> = Vec::with_capacity(self.samples.len().saturating_mul(2));
+        let mut ends: Vec<usize> = Vec::with_capacity(self.samples.len());
         let with_gq = self.options.genotypes && self.options.quality;
         let mut gq = Vec::new();
         let mut separators = Vec::new();
         let mut width = 1_usize;
         for (column, sample) in self.samples.iter().enumerate() {
             let cells = members.iter().filter_map(|(_, row)| row.get(column));
-            let (mut ploidy, mut star, mut copies, mut quality) = (0_u8, 0_u8, 0_u8, 0_u8);
+            let (mut ploidy, mut star, mut copies, mut quality) = (0_u8, 0_u8, 0_u8, None);
+            let mut written = OneCopy::Unknown;
             for cell in cells.clone() {
-                ploidy = ploidy.max(cell.ploidy);
+                if cell.ploidy >= ploidy {
+                    ploidy = cell.ploidy;
+                    written = cell.phase.one_copy();
+                }
                 star = star.max(cell.star);
                 copies = copies.saturating_add(cell.dosage);
                 quality = quality.max(cell.gq);
@@ -316,7 +324,12 @@ impl Layout {
                 return Ok(None);
             }
             let star = star.min(ploidy - copies);
-            let expected = call_width(sample.karyotype, kind, first.pos_0based, ploidy, &self.par);
+            let expected = call_width(
+                (sample.karyotype, kind),
+                first.pos_0based,
+                (ploidy, written),
+                &self.par,
+            );
             counts.an = counts.an.saturating_add(u64::from(ploidy));
             counts.star = counts.star.saturating_add(u64::from(star));
             for (slot, cell) in counts.alts.iter_mut().zip(cells.clone()) {
@@ -332,39 +345,35 @@ impl Layout {
             };
             // Only a call of several copies can be phased.
             let expected = expected.max(if phased && ploidy == 0 { 2 } else { 0 });
-            let mut call = vec![ALLELE_MISSING; usize::from(expected.saturating_sub(ploidy))];
-            call.extend(std::iter::repeat_n(0, usize::from(ploidy - copies - star)));
+            let start = codes.len();
+            let mut push = |code: i16, copies: u8| {
+                codes.extend(std::iter::repeat_n(code, usize::from(copies)));
+            };
+            push(ALLELE_MISSING, expected.saturating_sub(ploidy));
+            push(0, ploidy - copies - star);
             for (code, cell) in (1_i16..).zip(cells) {
-                call.extend(std::iter::repeat_n(code, usize::from(cell.dosage)));
+                push(code, cell.dosage);
             }
-            call.extend(std::iter::repeat_n(star_code, usize::from(star)));
-            if let Some(at) = first.and_then(|code| call.iter().position(|&c| c == code))
+            push(star_code, star);
+            if let Some(code) = first
+                && let Some(call) = codes.get_mut(start..)
+                && let Some(at) = call.iter().position(|&c| c == code)
                 && let Some(head) = call.get_mut(..=at)
             {
                 head.rotate_right(1);
             }
             separators.push(phased);
-            width = width.max(call.len());
-            spans.push(call);
+            width = width.max(codes.len().saturating_sub(start));
+            ends.push(codes.len());
             if with_gq {
                 gq.push(quality);
             }
         }
-        let calls = self.options.genotypes.then(|| {
-            let mut alleles = Vec::with_capacity(spans.len().saturating_mul(width));
-            for call in &spans {
-                alleles.extend_from_slice(call);
-                alleles.extend(std::iter::repeat_n(
-                    ALLELE_END,
-                    width.saturating_sub(call.len()),
-                ));
-            }
-            Calls {
-                width,
-                alleles,
-                phased: separators,
-                gq,
-            }
+        let calls = self.options.genotypes.then(|| Calls {
+            width,
+            alleles: pad_calls(codes, &ends, width),
+            phased: separators,
+            gq,
         });
         let sites: Vec<&CohortVariantSite> = members.iter().map(|(site, _)| *site).collect();
         let star_alt = self.options.genotypes && counts.star > 0;
@@ -425,6 +434,21 @@ impl Layout {
     }
 }
 
+/// Fills the calls of `codes`, which stop at `ends`, up to `width`.
+fn pad_calls(codes: Vec<i16>, ends: &[usize], width: usize) -> Vec<i16> {
+    if codes.len() == ends.len().saturating_mul(width) {
+        return codes;
+    }
+    let mut out = Vec::with_capacity(ends.len().saturating_mul(width));
+    let mut start = 0;
+    for (row, &end) in (1_usize..).zip(ends) {
+        out.extend_from_slice(codes.get(start..end).unwrap_or_default());
+        out.resize(row.saturating_mul(width), ALLELE_END);
+        start = end;
+    }
+    out
+}
+
 /// Separator of a sample's genotype and the allele code it starts with, if that is not the first one
 /// in ascending order. `None` when the cells put two alleles on the same haplotype, or when only one
 /// of two carried alleles is phased.
@@ -470,16 +494,21 @@ fn write_err(e: &std::io::Error) -> CoreError {
     CoreError::Storage(format!("write cohort export: {e}"))
 }
 
-/// Copies a genotype is written with. Ploidy comes from the call; the karyotype only decides
-/// whether a single called copy is a haploid call or half of a diploid one.
+/// Copies a genotype with `ploidy` called ones is written with. A store records whether a single
+/// called copy was a haploid call or half of a diploid one. Only where it does not, as in older
+/// stores, does the karyotype decide.
 #[must_use]
 pub fn call_width(
-    karyotype: SexKaryotype,
-    kind: ContigPloidyKind,
+    (karyotype, kind): (SexKaryotype, ContigPloidyKind),
     pos_0based: u32,
-    ploidy: u8,
+    (ploidy, written): (u8, OneCopy),
     par: &ParIntervals,
 ) -> u8 {
+    match (ploidy, written) {
+        (1, OneCopy::Haploid) => return 1,
+        (1, OneCopy::Half) => return 2,
+        _ => {}
+    }
     let expected = expected_ploidy(karyotype, kind, pos_0based, par);
     // Outside the PAR one called copy of a subject of unknown sex is a haploid call.
     let haploid = ploidy == 1

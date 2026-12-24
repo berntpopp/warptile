@@ -7,6 +7,9 @@ use clap::Args;
 use crate::args::{ModalityArg, StoreAccessArgs};
 
 /// Arguments for `warptile prs` (multi-trait polygenic scores).
+///
+/// The dosage is the number of called copies, so a haploid call of a male on `chrX` counts 0 or 1,
+/// not 0 or 2 as in `plink2 --score`.
 #[derive(Debug, Args)]
 pub struct PrsArgs {
     /// Store location and keyring options.

@@ -120,6 +120,7 @@ fn callset(
             end_0based_excl: 120,
             origin_allele: rec.allele_uid,
             is_hom,
+            called_ploidy: None,
         });
         sub.records.push(rec);
     }
@@ -425,6 +426,7 @@ async fn shredding_removes_a_private_crossing_deletion_from_every_tile() {
             end_0based_excl: 65_530 + len,
             origin_allele: rec.allele_uid,
             is_hom: false,
+            called_ploidy: None,
         });
         uids.push(rec.allele_uid);
         sub.records.push(rec);

@@ -3,9 +3,9 @@
 
 use warptile_capsule::{CapsuleMode, WarpCapsuleData};
 use warptile_core::{
-    AlleleFlags, CallabilityBand, CapsuleVariantRecord, ContigPloidyKind, CoreError, ExtTagValue,
-    GenotypeCall, LogHeteroplasmy, LogMicroVaf, PartitionKind, PloidyException, RefBlockAttrs,
-    ReferenceBlockInterval,
+    AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CapsuleVariantRecord, ContigPloidyKind,
+    CoreError, ExtTagValue, GenotypeCall, LocusAnchor, LogHeteroplasmy, LogMicroVaf, PartitionKind,
+    PloidyException, RefBlockAttrs, ReferenceBlockInterval,
 };
 
 use super::VcfIngestOptions;
@@ -73,7 +73,7 @@ pub(super) fn apply_site_to_sample(
     sink: &mut SampleSink<'_>,
 ) -> Result<(), CoreError> {
     if site.is_reference_only() {
-        return emit_pure_ref_block(site, fields, mode.options, sink);
+        return emit_reference_site(site, fields, mode, sink);
     }
     let is_somatic = mode.options.partition == PartitionKind::SomaticDisjoint
         || site.info_somatic
@@ -143,6 +143,63 @@ const fn keeps_every_record(mode: EmitMode<'_>) -> bool {
     !mode.collapse_hom_ref && matches!(mode.options.mode, CapsuleMode::LosslessClinical)
 }
 
+/// Stores the call of a line without `ALT` as a reference block. If every record is kept, one with
+/// the columns of the line is added, and the block is marked as made of it.
+fn emit_reference_site(
+    site: &SiteContext,
+    fields: &SampleFields,
+    mode: EmitMode<'_>,
+    sink: &mut SampleSink<'_>,
+) -> Result<(), CoreError> {
+    let keeps_line = keeps_every_record(mode) && !site.is_block_record();
+    if keeps_line {
+        // The next block may continue one of another kind.
+        sink.run.stop();
+    }
+    let before = sink.capsule.ref_blocks.len();
+    emit_pure_ref_block(site, fields, mode.options, sink)?;
+    if keeps_line {
+        for block in sink.capsule.ref_blocks.iter_mut().skip(before) {
+            block.attrs.listed = true;
+        }
+        let anchor = LocusAnchor::Linear {
+            contig: site.contig,
+            pos_0based: site.pos_0based,
+            ref_len: u32::try_from(site.ref_bases.len()).unwrap_or(u32::MAX),
+        };
+        let payload = AllelePayload::LinearAlt {
+            ref_bases: site.ref_bases.clone(),
+            alt_bases: site.ref_bases.clone(),
+        };
+        let line = PrecomputedAlt {
+            alt_str: String::new(),
+            alt_idx_1based: 1,
+            is_sym_sv: false,
+            allele_uid: AlleleUid::compute(mode.options.coord_system, &anchor, &payload),
+            anchor,
+            payload,
+            flags: AlleleFlags::empty(),
+            pos_0based: site.pos_0based,
+            source_tag: None,
+        };
+        let partition = mode.options.partition;
+        emit_alt_record(site, fields, mode, &line, partition, sink.capsule)?;
+        if let Some(record) = sink.capsule.records.last_mut() {
+            record.ploidy_override = usual_block_ploidy(site, record.ploidy_override);
+        }
+    }
+    Ok(())
+}
+
+/// Callers write diploid `0/0` blocks on sex chromosomes whatever the karyotype, so only a shorter
+/// genotype overrides it.
+fn usual_block_ploidy(
+    site: &SiteContext,
+    called: Option<PloidyException>,
+) -> Option<PloidyException> {
+    called.filter(|&p| p == PloidyException::Haploid || site.is_mito)
+}
+
 fn emit_pure_ref_block(
     site: &SiteContext,
     fields: &SampleFields,
@@ -172,10 +229,7 @@ fn emit_pure_ref_block(
         sink.capsule.ref_blocks.push(block);
         return Ok(());
     }
-    // Callers write diploid `0/0` blocks on sex chromosomes whatever the karyotype, so only a
-    // shorter genotype overrides it.
-    let ploidy = ploidy_override(site, fields.gt.called_ploidy())?
-        .filter(|&p| p == PloidyException::Haploid || site.is_mito);
+    let ploidy = usual_block_ploidy(site, ploidy_override(site, fields.gt.called_ploidy())?);
     let evidence =
         RefEvidence::new(fields.gq, fields.min_depth(), ploidy, options).with_genotype(&fields.gt);
     sink.run
@@ -296,7 +350,12 @@ fn emit_alt_record(
     }
     if dosage > 0
         && partition == PartitionKind::GermlineDiploid
-        && let Some(span) = compute_spanning_deletion(site, alt, fields.gt.is_hom_alt(alt_idx))
+        && let Some(span) = compute_spanning_deletion(
+            site,
+            alt,
+            fields.gt.is_hom_alt(alt_idx),
+            fields.gt.called_ploidy(),
+        )
     {
         capsule.spanning_deletions.push(span);
     }

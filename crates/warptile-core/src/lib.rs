@@ -38,7 +38,7 @@ pub use ploidy::{
 };
 pub use popgen::{SitePopgenStats, hwe_exact_p, hwe_mid_p, inbreeding_coeff_f};
 pub use records::{
-    CapsuleDeltaEvent, CapsuleVariantRecord, ExtTagValue, LocusAnSummary, MissingQuality,
+    CapsuleDeltaEvent, CapsuleVariantRecord, ExtTagValue, LocusAnSummary, MissingQuality, OneCopy,
     RefBlockAttrs, ReferenceBlockInterval, SpanningDeletionInterval, SubthresholdWitness,
 };
 pub use traits::{

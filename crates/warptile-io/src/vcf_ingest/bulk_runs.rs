@@ -7,8 +7,8 @@
 
 use warptile_capsule::WarpCapsuleData;
 use warptile_core::{
-    CallabilityBand, ContigId, GenotypeCall, MissingQuality, PloidyException, RefBlockAttrs,
-    ReferenceBlockInterval, StorageProfile, WINDOW_SIZE_BP,
+    CallabilityBand, ContigId, GenotypeCall, MissingQuality, OneCopy, PloidyException,
+    RefBlockAttrs, ReferenceBlockInterval, StorageProfile, WINDOW_SIZE_BP,
 };
 
 use super::VcfIngestOptions;
@@ -25,6 +25,7 @@ pub(super) struct RefEvidence {
     phased: bool,
     /// The genotype is `0/.`.
     called_first: bool,
+    one_copy: OneCopy,
 }
 
 impl RefEvidence {
@@ -43,19 +44,25 @@ impl RefEvidence {
             ploidy,
             phased: false,
             called_first: false,
+            one_copy: OneCopy::Unknown,
         }
     }
 
-    /// Adds what `gt` says about phase.
+    /// Adds what `gt` says about phase and about the way it is written.
     pub(super) fn with_genotype(self, gt: &GenotypeCall) -> Self {
         Self {
             called_first: gt.is_called_ref_only() && gt.is_written_first(0),
+            one_copy: gt.one_copy(),
             ..self.with_phased(gt.phased)
         }
     }
 
     pub(super) const fn with_phased(self, phased: bool) -> Self {
         Self { phased, ..self }
+    }
+
+    pub(super) const fn with_one_copy(self, one_copy: OneCopy) -> Self {
+        Self { one_copy, ..self }
     }
 
     pub(super) const fn is_phased(self) -> bool {
@@ -87,6 +94,7 @@ impl RefEvidence {
                 listed: false,
                 phased: self.phased,
                 called_first: self.called_first,
+                one_copy: self.one_copy,
             },
         }
     }
@@ -165,7 +173,8 @@ impl CallabilityRun {
     }
 
     /// Records a no-call. Inside a deletion of the same sample it is stored as an uncallable block,
-    /// because no `*` may be inferred where the file says that the genotype is unknown. A phased
+    /// because no `*` may be inferred where the file says that the genotype is unknown. Right of
+    /// `POS`, that deletion may still follow on a later line. A phased
     /// no-call (`.|.`) is always stored, because nothing else tells it from `./.`.
     pub(super) fn no_call(
         &mut self,
@@ -175,11 +184,11 @@ impl CallabilityRun {
     ) {
         self.stop();
         let end = match self.deleted_until {
-            _ if phased => u32::MAX,
             Some((contig, end)) if contig == site.contig => end,
-            _ => return,
+            _ => 0,
         };
-        for &pos in site.call_positions.iter().filter(|&&p| p < end) {
+        let is_kept = |pos: u32| phased || pos < end || pos > site.pos_0based;
+        for &pos in site.call_positions.iter().filter(|p| is_kept(**p)) {
             let block = uncallable_block(site.contig, pos, pos.saturating_add(1), phased);
             capsule.ref_blocks.push(self.marked(block));
         }
@@ -235,8 +244,18 @@ impl CallabilityRun {
         }
     }
 
+    /// Whether a bridged gap after `block` would give an unusual ploidy to bases that a deletion of
+    /// the sample covers. The `*` there has the ploidy of the deletion.
+    fn hides_star_ploidy(&self, block: &ReferenceBlockInterval) -> bool {
+        block.attrs.ploidy.is_some()
+            && self
+                .deleted_until
+                .is_some_and(|(contig, end)| contig == block.contig && end > block.end_0based_excl)
+    }
+
     /// Extends a run that ends at a record site through every site up to `site`, all known to
-    /// continue it. Returns `false`, changing nothing, when the run ends in a reference block.
+    /// continue it. Returns `false`, changing nothing, when the run ends in a reference block or in a
+    /// deletion that matters for the ploidy.
     pub(super) fn jump(
         &mut self,
         site: &SiteContext,
@@ -246,6 +265,9 @@ impl CallabilityRun {
         let (RunState::Sites(_), Some(prev)) = (self.state, capsule.ref_blocks.last_mut()) else {
             return false;
         };
+        if gap && self.hides_star_ploidy(prev) {
+            return false;
+        }
         prev.end_0based_excl = site.pos_0based.saturating_add(1);
         prev.attrs.sites_only |= gap;
         self.state = RunState::Sites(site.site_ordinal);
@@ -282,7 +304,7 @@ impl CallabilityRun {
     }
 
     /// The phase of a call that carries an allele is kept with the allele, so only a call of `REF`
-    /// must have the phase of the run.
+    /// must have the phase of the run. How a single copy is written is kept in the run for both.
     fn try_extend(
         self,
         site: &SiteContext,
@@ -296,6 +318,7 @@ impl CallabilityRun {
         if self.state == RunState::Stopped
             || prev.attrs.listed != self.listed
             || !matches_evidence(prev, site, evidence)
+            || prev.attrs.one_copy != evidence.one_copy
             || (is_ref && !matches_phase(prev, evidence))
         {
             return false;
@@ -307,6 +330,7 @@ impl CallabilityRun {
             let window = |pos: u32| pos / WINDOW_SIZE_BP;
             if !self.bridge
                 || !consecutive
+                || self.hides_star_ploidy(prev)
                 || prev.end_0based_excl < site.bridge_floor
                 || window(prev.end_0based_excl.saturating_sub(1)) != window(site.pos_0based)
             {
@@ -342,7 +366,9 @@ fn uncallable_block(
 }
 
 fn matches_phase(prev: &ReferenceBlockInterval, evidence: RefEvidence) -> bool {
-    prev.attrs.phased == evidence.phased && prev.attrs.called_first == evidence.called_first
+    prev.attrs.phased == evidence.phased
+        && prev.attrs.called_first == evidence.called_first
+        && prev.attrs.one_copy == evidence.one_copy
 }
 
 fn widen(prev: &mut ReferenceBlockInterval, end: u32, evidence: RefEvidence) {

@@ -105,6 +105,13 @@ pub struct CapsuleVariantRecord {
 }
 
 impl CapsuleVariantRecord {
+    /// Whether this is a source line without `ALT`, stored as an allele that equals `REF`.
+    #[must_use]
+    pub fn is_reference_site(&self) -> bool {
+        matches!(&self.payload, AllelePayload::LinearAlt { ref_bases, alt_bases }
+            if ref_bases == alt_bases)
+    }
+
     /// Reported genotype quality, `None` when missing.
     #[must_use]
     pub const fn gq_opt(&self) -> Option<u8> {
@@ -126,6 +133,27 @@ impl CapsuleVariantRecord {
     }
 }
 
+/// How a genotype with exactly one called copy is written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum OneCopy {
+    /// Not one called copy, or not recorded.
+    #[default]
+    Unknown = 0,
+    /// Haploid call: `1`.
+    Haploid = 1,
+    /// Half of a longer call: `./1` or `1|.`.
+    Half = 2,
+}
+
+impl OneCopy {
+    /// `true` for the default, which is not serialized.
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
 /// Call properties shared by every base of a [`ReferenceBlockInterval`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[allow(
@@ -141,9 +169,10 @@ pub struct RefBlockAttrs {
     /// The block asserts callability only at positions that carry a record in the source cohort
     /// `VCF`; the bases between those records are unknown, not reference.
     pub sites_only: bool,
-    /// The block stands for calls at lines of the capsule's site list, which holds them exactly.
+    /// The block stands for calls that the capsule also holds exactly: at lines of its site list,
+    /// or without one, as records.
     /// Blocks without this mark are reference blocks of the source file.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub listed: bool,
     /// The genotypes behind the block are phased: `0|0`, or `.|.` in an uncallable block.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -151,6 +180,9 @@ pub struct RefBlockAttrs {
     /// The called copy of a half-call is written before the missing one: `0/.`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub called_first: bool,
+    /// How the genotypes behind a block with one called copy are written.
+    #[serde(default, skip_serializing_if = "OneCopy::is_unknown")]
+    pub one_copy: OneCopy,
 }
 
 /// Half-open `[start_0based, end_0based_excl)` reblocked `<*>` `FORMAT/LEN` reference interval.
@@ -195,7 +227,7 @@ impl ReferenceBlockInterval {
     }
 }
 
-/// Span covered by an upstream deletion (`>= 2 bp`) overlapping downstream loci (`*`).
+/// Span covered by an upstream deletion of any length overlapping downstream loci (`*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpanningDeletionInterval {
     /// Contig index.
@@ -208,6 +240,10 @@ pub struct SpanningDeletionInterval {
     pub is_hom: bool,
     /// `AlleleUid` of the originating deletion record.
     pub origin_allele: AlleleUid,
+    /// Alleles called in the deletion's genotype, if that is not what the contig implies: always
+    /// told on `chrX` and `chrY`. `None` leaves the ploidy to the karyotype.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called_ploidy: Option<u8>,
 }
 
 /// Sub-threshold alternate-read witness on a `0/0` hom-ref call (`AD_alt >= 2` or `VAF >= 3%`).
@@ -273,8 +309,11 @@ pub enum CapsuleDeltaEvent {
         written_first: Option<bool>,
         /// Whether the added/removed call passed `FILTER`.
         pass: bool,
-        /// Genotype quality (`0..=255`).
+        /// Genotype quality (`0..=255`), `0` also when missing.
         gq: u8,
+        /// Whether the source gives the quality `0`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        zero_gq: bool,
         /// Germline vs. somatic partition.
         partition: PartitionKind,
         /// Optional somatic micro-VAF.
@@ -318,6 +357,9 @@ pub enum CapsuleDeltaEvent {
         /// Whether a single explicit `*` is the first allele of the genotype (`*/1`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         written_first: bool,
+        /// See [`SpanningDeletionInterval::called_ploidy`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        called_ploidy: Option<u8>,
         /// Sign (`+1` for insert, `-1` for retract).
         sign: i8,
     },

@@ -30,8 +30,8 @@ pub struct GenotypeCell {
     pub star: u8,
     /// Copies of the queried allele.
     pub dosage: u8,
-    /// Genotype quality of a carrier (`0` when absent, always `0` for non-carriers).
-    pub gq: u8,
+    /// Genotype quality of a carrier, `None` when missing.
+    pub gq: Option<u8>,
     /// `FILTER` pass flag of a carrier.
     pub pass: bool,
     /// Phase and allele order. A missing genotype can be phased, too (`.|.`).
@@ -280,7 +280,7 @@ fn fill_row(scan: &StripeScan<'_>, uid: AlleleUid, columns: &[u32], row: &mut [G
             cell.star = state.star_of(local.0);
             cell.dosage = scan.dose.dosage_of(local.0);
             if let Some(phase) = &scan.phase {
-                cell.phase = phase.cell(local.0, cell.dosage > 0);
+                cell.phase = phase.cell(local.0, ploidy, cell.dosage > 0);
             }
         }
     }

@@ -7,6 +7,9 @@
 //! phased run reaches from one unphased hom-ref call to the next, and through the whole window if
 //! there is none. In a phased file every subject therefore has the same single interval per window.
 //! A run says nothing about callability, and calls that carry an allele do not consult it.
+//!
+//! The same facts keep apart `1` and `./1`, which both have one called copy: half-calls are listed
+//! position by position, and all other one-copy calls of a window with a haploid call are haploid.
 
 use serde::{Deserialize, Serialize};
 use warptile_codec::PhaseRunKind;
@@ -25,6 +28,10 @@ pub enum PhaseKind {
     PhasedNoCall,
     /// The called copy of a half-call is written first: `0/.`.
     CalledFirst,
+    /// Genotypes with one called copy are haploid, `1`, except at [`Self::Half`] positions.
+    Haploid,
+    /// Genotypes with one called copy are half-calls: `./1`.
+    Half,
 }
 
 /// Phase of a subject's calls that carry no allele.
@@ -50,6 +57,8 @@ impl PhaseKind {
             Self::Phased => Some(PhaseRunKind::Phased),
             Self::PhasedNoCall => Some(PhaseRunKind::PhasedNoCall),
             Self::CalledFirst => Some(PhaseRunKind::CalledFirst),
+            Self::Haploid => Some(PhaseRunKind::Haploid),
+            Self::Half => Some(PhaseRunKind::Half),
         }
     }
 }
@@ -60,6 +69,8 @@ impl From<PhaseRunKind> for PhaseKind {
             PhaseRunKind::Phased => Self::Phased,
             PhaseRunKind::PhasedNoCall => Self::PhasedNoCall,
             PhaseRunKind::CalledFirst => Self::CalledFirst,
+            PhaseRunKind::Haploid => Self::Haploid,
+            PhaseRunKind::Half => Self::Half,
         }
     }
 }
@@ -94,56 +105,72 @@ pub(crate) fn settled(window: WindowId, mut seen: Vec<PhaseFact>) -> Vec<PhaseFa
     let mut out = Vec::new();
     for group in seen.chunk_by(|a, b| slot(a) == slot(b)) {
         join_runs(group, first, last, &mut out);
-        for kind in [PhaseKind::PhasedNoCall, PhaseKind::CalledFirst] {
+        if let Some(haploid) = group.iter().find(|p| p.kind == PhaseKind::Haploid) {
+            out.push(PhaseFact {
+                start_0based: first,
+                end_0based_excl: last,
+                ..*haploid
+            });
+        }
+        for kind in [
+            PhaseKind::PhasedNoCall,
+            PhaseKind::CalledFirst,
+            PhaseKind::Half,
+        ] {
             join_touching(group.iter().filter(|p| p.kind == kind), &mut out);
         }
     }
     out
 }
 
-/// Phased runs of one subject. `group` is sorted by position.
+/// Phased runs of one subject, which never overlap. `group` is sorted by position.
 fn join_runs(group: &[PhaseFact], first: u32, last: u32, out: &mut Vec<PhaseFact>) {
-    // End of the unphased calls so far, and the run that is still growing.
-    let mut unphased_until = first;
+    // End of the unphased calls and of the finished runs so far, and the run that still grows.
+    let (mut unphased_until, mut finished_until) = (first, first);
     let mut open: Option<PhaseFact> = None;
+    // A run that would lie within the one before it is empty.
+    let mut finish = |run: PhaseFact, end: u32| {
+        if run.start_0based < end {
+            out.push(PhaseFact {
+                end_0based_excl: end,
+                ..run
+            });
+        }
+        end
+    };
     for &p in group {
         match p.kind {
             // Inside a phased block.
             PhaseKind::Unphased if open.is_some_and(|r| p.end_0based_excl < r.end_0based_excl) => {}
             PhaseKind::Unphased => {
                 if let Some(run) = open.take() {
-                    out.push(PhaseFact {
-                        end_0based_excl: run.end_0based_excl.max(p.start_0based),
-                        ..run
-                    });
+                    let end = finish(run, run.end_0based_excl.max(p.start_0based));
+                    finished_until = finished_until.max(end);
                 }
                 unphased_until = unphased_until.max(p.end_0based_excl);
             }
             PhaseKind::Phased => {
-                let start = open.map_or(unphased_until.min(p.start_0based), |r| r.start_0based);
-                let end = open.map_or(p.end_0based_excl, |r| {
-                    r.end_0based_excl.max(p.end_0based_excl)
-                });
-                let run = PhaseFact {
-                    start_0based: start,
-                    end_0based_excl: end,
+                let mut run = open.take().unwrap_or(PhaseFact {
+                    start_0based: unphased_until.min(p.start_0based).max(finished_until),
                     ..p
-                };
-                // An unphased block goes on behind this call.
-                if unphased_until > end {
-                    out.push(run);
-                    open = None;
-                } else {
+                });
+                run.end_0based_excl = run.end_0based_excl.max(p.end_0based_excl);
+                if unphased_until <= run.end_0based_excl {
                     open = Some(run);
+                } else {
+                    // An unphased block goes on behind this call.
+                    finished_until = finished_until.max(finish(run, run.end_0based_excl));
                 }
             }
-            PhaseKind::PhasedNoCall | PhaseKind::CalledFirst => {}
+            PhaseKind::PhasedNoCall
+            | PhaseKind::CalledFirst
+            | PhaseKind::Haploid
+            | PhaseKind::Half => {}
         }
     }
-    out.extend(open.map(|run| PhaseFact {
-        end_0based_excl: run.end_0based_excl.max(last),
-        ..run
-    }));
+    if let Some(run) = open {
+        finish(run, run.end_0based_excl.max(last));
+    }
 }
 
 fn join_touching<'a>(group: impl Iterator<Item = &'a PhaseFact>, out: &mut Vec<PhaseFact>) {
@@ -161,9 +188,11 @@ fn join_touching<'a>(group: impl Iterator<Item = &'a PhaseFact>, out: &mut Vec<P
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
     use warptile_core::ContigId;
 
-    use super::PhaseKind::{CalledFirst, Phased, PhasedNoCall, Unphased};
+    use super::PhaseKind::{CalledFirst, Half, Haploid, Phased, PhasedNoCall, Unphased};
     use super::*;
 
     /// Settles `(start, end, kind)` observations of one subject in the window `65536..131072`.
@@ -233,6 +262,43 @@ mod tests {
     }
 
     #[test]
+    fn runs_of_a_subject_never_overlap() {
+        // Four lines at 70,000 that disagree.
+        assert_eq!(
+            settle(&[
+                (69_000, 70_001, Phased),
+                (70_000, 70_001, Unphased),
+                (70_000, 70_020, Phased),
+                (80_000, 80_001, Unphased),
+            ]),
+            [(65_536, 70_001, Phased), (70_001, 80_000, Phased)]
+        );
+        let mut rng = fastrand::Rng::with_seed(3);
+        for _ in 0..2_000 {
+            let seen: Vec<_> = (0..rng.usize(1..9))
+                .map(|_| {
+                    let start = 70_000 + rng.u32(0..12);
+                    let kind = if rng.bool() { Phased } else { Unphased };
+                    (start, start + rng.u32(1..6), kind)
+                })
+                .collect();
+            let runs = settle(&seen);
+            assert!(runs.iter().all(|&(s, e, _)| s < e), "{seen:?} -> {runs:?}");
+            for pair in runs.windows(2) {
+                assert!(pair[0].1 <= pair[1].0, "{seen:?} -> {runs:?}");
+            }
+            for pos in 70_000..70_018 {
+                let covers = |s: u32, e: u32| s <= pos && pos < e;
+                let any = |k| seen.iter().any(|&(s, e, kind)| kind == k && covers(s, e));
+                let phased = runs.iter().any(|&(s, e, _)| covers(s, e));
+                if any(Phased) || any(Unphased) {
+                    assert_eq!(phased, any(Phased), "{pos}: {seen:?} -> {runs:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn no_calls_and_half_calls_stay_exact() {
         assert_eq!(
             settle(&[
@@ -247,5 +313,62 @@ mod tests {
                 (70_005, 70_006, CalledFirst),
             ]
         );
+    }
+
+    #[test]
+    fn half_calls_are_exceptions_in_a_haploid_window() {
+        assert_eq!(
+            settle(&[
+                (70_000, 70_001, Haploid),
+                (70_004, 70_005, Half),
+                (70_009, 70_010, Haploid),
+            ]),
+            [(65_536, 131_072, Haploid), (70_004, 70_005, Half)]
+        );
+    }
+
+    /// A log written before haplotype order was kept does not say which allele comes first, so its
+    /// calls become unphased, like those of tiles from that time.
+    #[test]
+    fn calls_of_old_logs_are_unphased() {
+        use crate::facts::{SlotKind, from_event};
+        use warptile_core::{
+            AllelePayload, AlleleUid, CapsuleDeltaEvent, CoordSystemDigest, LocusAnchor,
+        };
+
+        let stored = |written_first: &str| {
+            let uid = serde_json::to_string(&AlleleUid::compute(
+                CoordSystemDigest::from_descriptor("GRCh38"),
+                &LocusAnchor::Linear {
+                    contig: ContigId(2),
+                    pos_0based: 70_000,
+                    ref_len: 1,
+                },
+                &AllelePayload::LinearAlt {
+                    ref_bases: b"A".to_vec(),
+                    alt_bases: b"C".to_vec(),
+                },
+            ));
+            format!(
+                r#"{{"AlleleCountDelta":{{"window":{{"contig":2,"window_idx":1}},"allele_uid":{},
+                "subject":5,"modality":"SrsWgs","delta_ac":1,"delta_hom":0,"phased":true,
+                {written_first}"pass":true,"gq":50,"partition":"GermlineDiploid",
+                "somatic_vaf":null,"heteroplasmy":null}}}}"#,
+                uid.unwrap()
+            )
+        };
+        for (field, expected) in [
+            ("", (false, false)),
+            (r#""written_first":true,"#, (true, true)),
+            (r#""written_first":false,"#, (true, false)),
+        ] {
+            let event: CapsuleDeltaEvent = serde_json::from_str(&stored(field)).unwrap();
+            let (_, fact, sign) = from_event(SlotKind::Germline, 1, &event);
+            let Fact::Call(call) = fact else {
+                panic!("{fact:?}")
+            };
+            assert_eq!((call.phased, call.written_first), expected);
+            assert_eq!((call.dosage, sign), (1, 1));
+        }
     }
 }

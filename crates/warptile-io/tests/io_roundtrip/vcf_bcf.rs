@@ -190,7 +190,9 @@ fn vcf42_gvcf_warp_vcf_and_bcf_lossless_roundtrip() {
     let exported_vcf =
         export_capsule_vcf_to_string(&decoded, template, &contigs, &VcfExportOptions::default())
             .unwrap();
-    assert!(exported_vcf.starts_with(&orig_header));
+    // The source does not define `HF`, which the export writes for chrM.
+    let hf = "##FORMAT=<ID=HF,Number=1,Type=Float,Description=\"Format float\">\n#CHROM";
+    assert!(exported_vcf.starts_with(&orig_header.replace("#CHROM", hf)));
 
     let mut hs2 = HeaderTemplateStore::new();
     let mut c2 = ContigRegistry::new();

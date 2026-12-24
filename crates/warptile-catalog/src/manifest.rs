@@ -130,7 +130,8 @@ pub struct CallsetDescriptor {
 /// stores a genotype differently.
 ///
 /// - `0`: releases that recorded no version. A hom-ref genotype without `GQ` or `DP` was stored as
-///   not called.
+///   not called, a deletion of one base left no inferred `*`, and the ploidy of the genotype behind
+///   an inferred `*` was not recorded.
 /// - `1`: every called genotype is stored as called.
 pub const INGEST_RULES_VERSION: u16 = 1;
 
@@ -332,6 +333,10 @@ pub struct ManifestSnapshot {
     pub header_templates: BTreeMap<[u8; 32], HeaderTemplateEntry>,
     /// Pseudoautosomal regions.
     pub par: ParIntervals,
+    /// Descriptor of the coordinate system of all alleles; empty until the first ingest, and in
+    /// stores from before it was recorded.
+    #[serde(default)]
+    pub coord_system: String,
     /// Contig ploidy kinds (unset = `Autosome`).
     #[serde(with = "map_as_vec")]
     pub contig_kinds: BTreeMap<ContigId, ContigPloidyKind>,
@@ -388,6 +393,7 @@ impl ManifestSnapshot {
             qc_states: BTreeMap::new(),
             header_templates: BTreeMap::new(),
             par: ParIntervals::grch38(),
+            coord_system: String::new(),
             contig_kinds: BTreeMap::new(),
             wal_segments: Vec::new(),
             window_global_folded_lsn: 0,

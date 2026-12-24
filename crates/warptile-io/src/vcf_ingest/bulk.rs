@@ -6,7 +6,7 @@
 
 use rayon::prelude::*;
 use warptile_capsule::WarpCapsuleData;
-use warptile_core::{CoreError, PartitionKind};
+use warptile_core::{CoreError, OneCopy, PartitionKind};
 
 use super::VcfIngestOptions;
 use super::bulk_fast_alt::{
@@ -61,6 +61,13 @@ pub(super) struct LineContext<'a> {
 }
 
 impl ParsedLine<'_> {
+    /// Genotype text of a sample column, `.` without one.
+    pub(super) fn gt_text(&self, sample: usize) -> Option<&str> {
+        let cell = self.samples.get(sample)?;
+        let gt = self.format.gt.and_then(|at| cell.split(':').nth(at));
+        Some(gt.filter(|gt| !gt.is_empty()).unwrap_or("."))
+    }
+
     /// Listed cells of a genotype-only line in compact form.
     pub(super) fn listed_cells(&self) -> Option<&[GtCell]> {
         match &self.samples {
@@ -120,21 +127,15 @@ impl ParsedLine<'_> {
         else {
             return Ok(());
         };
-        let text = self.format.gt.map_or(".", |at| {
-            tok.split(':')
-                .nth(at)
-                .filter(|gt| !gt.is_empty())
-                .unwrap_or(".")
-        });
+        let text = self.format.gt.and_then(|at| tok.split(':').nth(at));
+        let text = text.filter(|gt| !gt.is_empty()).unwrap_or(".");
         let new = capsule.records.get(first_record..).unwrap_or_default();
         if new.is_empty() && text == usual_ref(self.phased_ref) {
             return Ok(());
         }
         let mut gt = parse_gt_str(text)?;
-        if let Some(remap) = &self.site.old_to_new_allele {
-            for allele in gt.alleles.iter_mut().flatten() {
-                *allele = remap.get(usize::from(*allele)).copied().unwrap_or(*allele);
-            }
+        for allele in gt.alleles.iter_mut().flatten() {
+            *allele = self.site.stored_allele(*allele);
         }
         let records: Vec<u16> = new.iter().map(|r| r.source_alt_index).collect();
         calls.push(line, &gt, &records)
@@ -171,6 +172,9 @@ pub(super) fn parse_batch<'a>(
     for line in &mut parsed {
         state.note_call_positions(&mut line.site);
     }
+    state
+        .repeated
+        .check(&parsed, ctx.header.sample_count, &ctx.options.notes);
     Ok(parsed)
 }
 
@@ -403,7 +407,7 @@ fn process_full_sample(
     sink: &mut SampleSink<'_>,
 ) -> Result<(), CoreError> {
     let site = &line.site;
-    let mut fields = parse_sample_token(tok, &line.format)?;
+    let mut fields = parse_sample_token(tok, &line.format, &mode.options.notes)?;
     let allele_count = site.alts.len();
     let too_large = |a: &u16| usize::from(*a) > allele_count;
     if let Some(bad) = fields.gt.alleles.iter().flatten().find(|a| too_large(a)) {
@@ -503,12 +507,17 @@ fn try_fast_sample(
     };
     let min_dp = parse_u32_opt("FORMAT/MIN_DP", tokens.min_dp)?.or(dp);
     let evidence = RefEvidence::new(
-        parse_gq(tokens.gq)?,
+        parse_gq(tokens.gq, &mode.options.notes)?,
         min_dp,
         ploidy_override(site, hom_ref_copies)?,
         mode.options,
     )
-    .with_phased(tokens.gt == "0|0");
+    .with_phased(tokens.gt == "0|0")
+    .with_one_copy(if tokens.gt == "0" {
+        OneCopy::Haploid
+    } else {
+        OneCopy::Unknown
+    });
     sink.run.push_call(site, evidence, sink.capsule, |_| false);
     Ok(true)
 }

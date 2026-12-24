@@ -227,6 +227,14 @@ impl WarptileEngine {
             merged.par = v;
         }
         if let Some(v) = merge_setting(
+            Some(&base.coord_system),
+            Some(&fresh.coord_system),
+            &ours.coord_system,
+            conflict,
+        )? {
+            merged.coord_system = v;
+        }
+        if let Some(v) = merge_setting(
             Some(&base.policy),
             Some(&fresh.policy),
             &ours.policy,

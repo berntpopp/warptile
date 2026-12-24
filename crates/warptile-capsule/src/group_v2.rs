@@ -23,9 +23,9 @@ use crate::format::CapsuleMode;
 use crate::group::{DecodedGroup, GroupInput, GroupRecords, table_ref};
 use crate::group_v2_lossless::{decode_lossless_lanes, encode_lossless_lanes};
 use crate::group_v2_quant::{
-    decode_quantized_lanes, decode_ref_attrs, decode_ref_blocks_v2, decode_ref_listed,
+    decode_quantized_lanes, decode_ref_attrs, decode_ref_blocks_v2, decode_ref_marks,
     decode_spanning_and_witnesses, encode_quantized_lanes, encode_ref_attrs, encode_ref_blocks_v2,
-    encode_ref_listed, encode_spanning_and_witnesses, pack_nibbles, ref_attr_byte, unpack_nibbles,
+    encode_ref_marks, encode_spanning_and_witnesses, pack_nibbles, ref_attr_byte, unpack_nibbles,
 };
 use crate::record_codec::{
     TAG_GRAPH_SNARL, TAG_LINEAR_INDEL, TAG_LINEAR_OTHER, TAG_REGION_REPEAT, decode_payload,
@@ -47,15 +47,15 @@ const GFLAG_UNIFORM_FLAGS: u8 = 0x08;
 const GFLAG_REF_UNSIGNED: u8 = 0x10;
 /// A ref-block attribute lane (missing quality, ploidy, evidence scope) follows the block lanes.
 const GFLAG_REF_ATTRS: u8 = 0x20;
-/// A lane follows that tells which reference blocks are made of listed calls.
-const GFLAG_REF_LISTED: u8 = 0x40;
+/// A lane follows that marks reference blocks made of listed calls or of one-copy calls.
+const GFLAG_REF_MARKS: u8 = 0x40;
 const GFLAG_KNOWN_MASK: u8 = GFLAG_POS_UNSIGNED
     | GFLAG_SINGLE_COORD
     | GFLAG_HAS_EXPLICIT_UIDS
     | GFLAG_UNIFORM_FLAGS
     | GFLAG_REF_UNSIGNED
     | GFLAG_REF_ATTRS
-    | GFLAG_REF_LISTED;
+    | GFLAG_REF_MARKS;
 
 const fn mode_byte(mode: CapsuleMode) -> u8 {
     match mode {
@@ -210,9 +210,12 @@ pub(crate) fn encode_group_v2(
     if has_ref_attrs {
         gflags |= GFLAG_REF_ATTRS;
     }
-    let has_listed = input.ref_blocks.iter().any(|b| b.attrs.listed);
-    if has_listed {
-        gflags |= GFLAG_REF_LISTED;
+    let has_marks = input
+        .ref_blocks
+        .iter()
+        .any(|b| b.attrs.listed || !b.attrs.one_copy.is_unknown());
+    if has_marks {
+        gflags |= GFLAG_REF_MARKS;
     }
 
     let mut w = WireWriter::new();
@@ -284,8 +287,8 @@ pub(crate) fn encode_group_v2(
     if has_ref_attrs {
         encode_ref_attrs(&mut w, &input.ref_blocks)?;
     }
-    if has_listed {
-        encode_ref_listed(&mut w, &input.ref_blocks)?;
+    if has_marks {
+        encode_ref_marks(&mut w, &input.ref_blocks)?;
     }
     if !input.spanning.is_empty() || !input.witnesses.is_empty() {
         let mut uid_index: HashMap<AlleleUid, u64> = HashMap::with_capacity(n_records);
@@ -502,8 +505,8 @@ pub(crate) fn decode_group_v2(
     if gflags & GFLAG_REF_ATTRS != 0 {
         decode_ref_attrs(&mut cur, &mut ref_blocks)?;
     }
-    if gflags & GFLAG_REF_LISTED != 0 {
-        decode_ref_listed(&mut cur, &mut ref_blocks)?;
+    if gflags & GFLAG_REF_MARKS != 0 {
+        decode_ref_marks(&mut cur, &mut ref_blocks)?;
     }
     let (spanning, witnesses) = if n_spans == 0 && n_witnesses == 0 {
         (Vec::new(), Vec::new())

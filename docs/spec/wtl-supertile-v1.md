@@ -72,7 +72,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | --- | --- | --- | --- |
 | `0` | `8` | `magic` | `MAGIC_WTL_V1` (`WTL1\x01\x00\x00\x00`) |
 | `8` | `2` | `contig_id` | `ContigId(u16)` (`0xFFFF` for `GRAPH_CONTIG`) |
-| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`), `FLAG_PHASE` (`0x0008`); bits `4..16` must be `0` |
+| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`), `FLAG_PHASE` (`0x0008`, see [phase](wtl-phase-v1.md)), `FLAG_STAR_PLOIDY` (`0x0010`); bits `5..16` must be `0` |
 | `12` | `4` | `window_idx` | `64 kb` window index (`start = window_idx * 65536`) |
 | `16` | `4` | `stripe_group` | `SubjectStripeId / 256` (`u32`) |
 | `20` | `2` | `stripe_count` | Distinct active stripes in this tile (`u16`, `<= 256`) |
@@ -138,7 +138,7 @@ the flag have no sub-TOC and start directly with Section 5.
 | `5` | `3` | `reserved` | `0` |
 | `8` | `8` | `callability_off`, `callability_len` | Item 3 of Section 5; `callability_off >= 32` |
 | `16` | `8` | `sites_off`, `sites_len` | Item 4 of Section 5, length prefix included |
-| `24` | `8` | `tail_off`, `tail_len` | Items 5 to 8 of Section 5 |
+| `24` | `8` | `tail_off`, `tail_len` | Items 5 to 8 of Section 5; a [phase block](wtl-phase-v1.md) may follow |
 
 All fields are `u32`. The three parts are contiguous in this order; items 1 and 2 of
 Section 5 lie between the sub-TOC and `callability_off`. If `FLAG_PHASE` is set, the bytes
@@ -207,7 +207,12 @@ exact sequence:
    `u32-len WSDP payload` (Section 6.2) followed by
    `star_count: u32 | star_count × (pos_0based: u32, star_het: u32-len Portable Roaring, star_hom: u32-len Portable Roaring)`.
 6. **Ploidy Exceptions**:
-   `ploidy_count: u32 | ploidy_count × (local: u16, start_0based: u32, end_0based_excl: u32, copy_count: u8 ∈ {0, 1, 2})` (`11 B` each).
+   `ploidy_count: u32 | ploidy_count × (local: u16, start_0based: u32, end_0based_excl: u32, copies: u8)` (`11 B` each).
+   `copies` is `0`, `1` or `2`. With bit `0x10` added, which only tiles with
+   `FLAG_STAR_PLOIDY` have, the entry gives the number of alleles called in the
+   genotype of an upstream deletion and applies only where the subject is an
+   inferred `*`; it does not change the ploidy of other calls. Without such an
+   entry the karyotype decides, as in tiles written before the flag existed.
 7. **Compact `allele_idx: u32` `WitnessPlane` (`WWIT`) & Fallback Stream**:
    `is_canonical_compact: u8 (0|1) | u32-len WWIT payload | fallback_count: u32 | fallback_count × 78 B raw witness | [if !is_canonical_compact: (compact_count + fallback_count) × orig_rank: u32]`
    (see Section 6.5).
@@ -478,7 +483,8 @@ first bytes of the elements come first, then all second bytes, and so on.
 
 **Version 4** (`tile_aux_wire_v4.rs`):
 
-1. `flags: u8` (`0x01` = multi-byte lanes are shuffled; always set by the writer)
+1. `flags: u8` (`0x01` = multi-byte lanes are shuffled; always set by the writer;
+   `0x02` = item 9 is present; readers from before reject it)
    `| group_count: u32 | total_calls: u32`.
 2. `group_count ×` header, ascending by `(modality, allele_uid)`:
    `modality: u8 | allele_uid: 64 B | count: u32 | gflags: u8 | [gq: u8 if 0x01]`.
@@ -492,10 +498,13 @@ first bytes of the elements come first, then all second bytes, and so on.
    `start: u32`, `end: u32`, all shuffled.
 7. Spanning deletion facts: `count: u32`, and if not `0`:
    `dict_count: u32 | dict_count × allele_uid: 64 B`, then lanes `subject: u64`
-   (shuffled), `modality | hom << 7: u8`, `start: u32`, `end: u32`, `dict index: u32`
+   (shuffled), `modality | (called ploidy + 1) << 3 | hom << 7: u8` (ploidy bits `0` if not recorded), `start: u32`, `end: u32`, `dict index: u32`
    (shuffled).
 8. `u32-len` JSON object `{zero_dosage_calls, extra_somatic}`, length `0` if both are
    empty.
+9. If `0x02`, the calls whose source gives `GQ` as `0`: `count: u32 | count ×
+   (modality: u8 | allele_uid: 64 B | n: u32 | n × ascending local: u16)`. Any other
+   call with `GQ` `0` has no quality, or comes from a store that did not record it.
 
 **Version 3** has items 1 and 2 without `gflags` and `gq`, item 3, `total_calls`
 bytes `gq`, `total_calls` bytes `hom`, item 6, and a JSON tail that also has

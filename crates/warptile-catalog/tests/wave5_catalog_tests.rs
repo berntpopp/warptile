@@ -146,6 +146,7 @@ fn build_multi_window_facts(
                     pass: true,
                     // Non-quantized GQ (43) triggers .wtl.col creation in LocusBcf, skipped in LocusGt.
                     gq: 43,
+                    zero_gq: false,
                     somatic: false,
                     somatic_vaf: None,
                     heteroplasmy: None,
@@ -160,6 +161,7 @@ fn build_multi_window_facts(
                     end_0based_excl: pos.saturating_add(120),
                     is_hom: false,
                     origin_allele: del_origin,
+                    called_ploidy: None,
                 }));
             }
         }
@@ -181,6 +183,7 @@ fn build_multi_window_facts(
             phased: false,
             pass: true,
             gq: 61,
+            zero_gq: false,
             somatic: false,
             somatic_vaf: None,
             heteroplasmy: None,
@@ -493,6 +496,7 @@ fn waux_v4_lossless_roundtrip_and_compression_vs_v3() {
             end_0based_excl: 655_950,
             is_hom: local % 9 == 0,
             origin_allele: uid_del,
+            called_ploidy: None,
         });
     }
     aux.band0_intervals

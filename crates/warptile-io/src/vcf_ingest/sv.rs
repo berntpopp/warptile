@@ -4,14 +4,15 @@
 use warptile_capsule::linear_spanning_deletion;
 use warptile_core::wire::WireWriter;
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, ContigId, LocusAnchor, SpanningDeletionInterval,
-    SubthresholdWitness, SvClaim, WINDOW_SIZE_BP, sha512t24u,
+    AlleleFlags, AllelePayload, AlleleUid, ContigId, LocusAnchor, PloidyException,
+    SpanningDeletionInterval, SubthresholdWitness, SvClaim, WINDOW_SIZE_BP, sha512t24u,
 };
 
+use super::record::ploidy_override;
 use super::site::{PrecomputedAlt, SiteContext};
 
 /// Minimum deleted base count (`ref_len - alt_len`) triggering a [`SpanningDeletionInterval`].
-const SPANNING_DEL_MIN_BP: usize = 2;
+const SPANNING_DEL_MIN_BP: usize = 1;
 /// Minimum length delta classifying a linear indel as a structural variant (`>= 50 bp`).
 pub(super) const SV_MIN_BP: usize = 50;
 
@@ -203,12 +204,22 @@ pub(super) fn build_witness(
     })
 }
 
-/// Spanning deletion implied by a called deletion allele (linear or symbolic `<DEL>`).
+/// `called` as [`SpanningDeletionInterval::called_ploidy`]. Unsupported ploidies are reported where
+/// the genotype itself is stored.
+pub(super) fn called_ploidy(site: &SiteContext, called: u8) -> Option<u8> {
+    let exception = ploidy_override(site, called).ok().flatten();
+    exception.map(PloidyException::copy_count)
+}
+
+/// Spanning deletion implied by a called deletion allele (linear or symbolic `<DEL>`). `called` is
+/// the number of alleles the genotype calls.
 pub(super) fn compute_spanning_deletion(
     site: &SiteContext,
     alt: &PrecomputedAlt,
     is_hom: bool,
+    called: u8,
 ) -> Option<SpanningDeletionInterval> {
+    let called_ploidy = called_ploidy(site, called);
     let alt_str = alt.alt_str.as_str();
     let start = site.pos_0based.saturating_add(1);
     if alt_str.eq_ignore_ascii_case("<DEL>") || alt_str.starts_with("<DEL:") {
@@ -226,6 +237,7 @@ pub(super) fn compute_spanning_deletion(
             end_0based_excl: start.saturating_add(del_bp),
             is_hom,
             origin_allele: alt.allele_uid,
+            called_ploidy,
         });
     }
     if alt_str.starts_with('<') || alt_str == "*" || alt_str.contains(['[', ']']) {
@@ -246,6 +258,10 @@ pub(super) fn compute_spanning_deletion(
         is_hom,
         alt.allele_uid,
     )
+    .map(|span| SpanningDeletionInterval {
+        called_ploidy,
+        ..span
+    })
 }
 
 fn default_sv_claim(svtype_upper: &str) -> SvClaim {

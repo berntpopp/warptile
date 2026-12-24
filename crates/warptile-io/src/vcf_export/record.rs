@@ -12,7 +12,7 @@ use noodles::vcf::header::record::value::map::{Contig, Filter, Info as HeaderInf
 use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
 use noodles::vcf::variant::record_buf::info::field::value::Array as InfoArray;
 use noodles::vcf::variant::record_buf::{AlternateBases, Filters, Ids, Info, RecordBuf};
-use warptile_capsule::WarpCapsuleData;
+use warptile_capsule::{CapsuleMode, WarpCapsuleData};
 use warptile_core::{
     AllelePayload, CapsuleVariantRecord, ContigId, CoreError, ExtTagValue, LocusAnchor,
     PartitionKind, ReferenceBlockInterval, SvClaim,
@@ -81,7 +81,10 @@ pub(super) fn build_capsule_record_bufs(
         recs.sort_by_key(|r| r.source_alt_index);
         timeline.push((contig, pos, 0, ExportEvent::VariantGroup(recs)));
     }
-    for block in &data.ref_blocks {
+    // Blocks made of calls stand for lines that are there as records.
+    let lines = data.site_calls.is_none();
+    let blocks = data.ref_blocks.iter();
+    for block in blocks.filter(|b| !(lines && b.attrs.listed)) {
         timeline.push((
             block.contig,
             block.start_0based,
@@ -98,7 +101,8 @@ pub(super) fn build_capsule_record_bufs(
     for (_, _, _, event) in timeline {
         let rec_buf = match event {
             ExportEvent::VariantGroup(recs) => {
-                variant_group_to_record_buf(&recs, header, &names, options, has_sample)?
+                let sample = has_sample.then(|| is_quantized(data));
+                variant_group_to_record_buf(&recs, header, &names, options, sample)?
             }
             ExportEvent::RefBlock(block) => {
                 ref_block_to_record_buf(block, header, &names, is_vcf45, has_sample)?
@@ -107,6 +111,11 @@ pub(super) fn build_capsule_record_bufs(
         out.push(rec_buf);
     }
     Ok(out)
+}
+
+/// Whether `data` holds rounded or capped quality values.
+pub(super) fn is_quantized(data: &WarpCapsuleData) -> bool {
+    data.mode == CapsuleMode::QuantizedBiobank
 }
 
 /// Whether reference blocks are written with `FORMAT/LEN`.
@@ -178,12 +187,14 @@ pub(super) fn linear_locus_of(anchor: &LocusAnchor) -> Option<(ContigId, u32, u3
     }
 }
 
+/// One line of `recs`, with a sample column if `sample_quantized` tells whether its values are
+/// quantized.
 pub(super) fn variant_group_to_record_buf(
     recs: &[&CapsuleVariantRecord],
     header: &vcf::Header,
     contigs: &HeaderContigNames<'_>,
     options: VcfExportOptions,
-    has_sample: bool,
+    sample_quantized: Option<bool>,
 ) -> Result<RecordBuf, CoreError> {
     let primary = recs
         .first()
@@ -198,7 +209,11 @@ pub(super) fn variant_group_to_record_buf(
     let total_alts = u16::try_from(alts.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "VCF ALT count (u16)",
     })?;
-    let alt_map = AltMap::new(recs, has_gvcf_alt);
+    let alt_map = if primary.is_reference_site() {
+        AltMap::of_sources(Vec::new())
+    } else {
+        AltMap::new(recs, has_gvcf_alt)
+    };
     if alt_map.len() != alts.len() {
         return Err(CoreError::Codec(
             "VCF ALT list and allele map disagree".to_owned(),
@@ -228,7 +243,7 @@ pub(super) fn variant_group_to_record_buf(
     builder = builder.set_info(build_variant_info(
         primary, pos_0based, ref_len, header, &alt_map,
     ));
-    if has_sample {
+    if let Some(quantized) = sample_quantized {
         let samples = build_variant_sample(
             recs,
             primary,
@@ -238,6 +253,7 @@ pub(super) fn variant_group_to_record_buf(
                 alts: &alt_map,
                 total_alts,
                 lists_all_alts: false,
+                quantized,
             },
         )?;
         builder = builder.set_samples(samples);
@@ -257,7 +273,7 @@ fn collect_ref_and_alts(
 
     let mut alts = Vec::with_capacity(recs.len().saturating_add(1));
     let mut gvcf_trailing: Option<String> = None;
-    for rec in recs {
+    for rec in recs.iter().filter(|r| !r.is_reference_site()) {
         if gvcf_trailing.is_none()
             && let Some(tok) = lookup_ext_str(rec, TAG_GVCF_ALT)
         {
@@ -497,7 +513,7 @@ fn lookup_ext_int(rec: &CapsuleVariantRecord, key: &str) -> Option<i64> {
     })
 }
 
-pub(super) fn ensure_bcf_header_definitions(header: &mut vcf::Header, records: &[RecordBuf]) {
+pub(super) fn ensure_header_definitions(header: &mut vcf::Header, records: &[RecordBuf]) {
     for rec in records {
         let chrom = rec.reference_sequence_name();
         if !header.contigs().contains_key(chrom) {

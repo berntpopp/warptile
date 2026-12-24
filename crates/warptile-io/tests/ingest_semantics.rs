@@ -16,7 +16,7 @@ use warptile_capsule::HeaderTemplateStore;
 use warptile_catalog::{CompactionOptions, EngineConfig, LocusQuery, WarptileEngine};
 use warptile_core::{
     AlleleUid, CallsetId, LocusAnchor, SexKaryotype, StorageProfile, SubjectStripeId, VariantClass,
-    normalize_linear_allele,
+    WindowId, normalize_linear_allele,
 };
 use warptile_io::{
     ContigRegistry, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, VcfIngestOptions,
@@ -203,6 +203,61 @@ async fn all_paths(text: &str, karyotype: SexKaryotype, check: impl Fn(&Store, P
         let store = load(text, path, karyotype).await.unwrap();
         check(&store, path);
     }
+}
+
+/// `(sample, first base, last base, copies)` of the called ploidies that tiles keep for inferred
+/// `*`, 1-based. The subject ids of these stores start at 1.
+fn star_ploidies(store: &Store, contig: &str, pos: u32) -> Vec<(u16, u32, u32, u8)> {
+    let contig = store.contigs.id_of(contig).unwrap();
+    let window = WindowId::from_linear_pos(contig, pos - 1).0;
+    let stripe = SubjectStripeId(0);
+    let view = store.engine.load_super_tile_view(window, stripe).unwrap();
+    let view = view.unwrap();
+    let modality = view.section_directory().unwrap()[0].modality;
+    let section = view.decode_section(stripe, modality).unwrap().unwrap();
+    let entries = section.star_ploidy.iter();
+    entries
+        .map(|p| {
+            let copies = p.exception.copy_count();
+            (p.local.0 - 1, p.start_0based + 1, p.end_0based_excl, copies)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn deletions_keep_the_ploidy_of_their_genotype() {
+    // Deleted bases: chr1 101-104 and, across a window border, 65,535-65,540; chrX 5,000,001-3.
+    // Only what the contig does not imply is recorded, so nothing for diploid calls on chr1.
+    let text = vcf(
+        5,
+        &[
+            "chr1 100 . CAAAA C . . . GT 1 ./1 0/1 1/1 0",
+            "chr1 65534 . CAAAAAA C . . . GT 0/1 1 .|1 0/0 ./.",
+            "chrX 5000000 . CAAA C . . . GT 1 0/1 0 1/1 .",
+        ],
+    );
+    all_paths(&text, SexKaryotype::XX, |store, path| {
+        if matches!(path, Path::Default | Path::Collapsed) {
+            return;
+        }
+        let at = |contig, pos| star_ploidies(store, contig, pos);
+        let first = [
+            (0, 101, 104, 1),
+            (1, 101, 104, 1),
+            (1, 65_535, 65_536, 1),
+            (2, 65_535, 65_536, 1),
+        ];
+        assert_eq!(at("chr1", 100), first, "{path:?}");
+        let second = [(1, 65_537, 65_540, 1), (2, 65_537, 65_540, 1)];
+        assert_eq!(at("chr1", 65_537), second, "{path:?}");
+        let x = [
+            (0, 5_000_001, 5_000_003, 1),
+            (1, 5_000_001, 5_000_003, 2),
+            (3, 5_000_001, 5_000_003, 2),
+        ];
+        assert_eq!(at("chrX", 5_000_001), x, "{path:?}");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -483,4 +538,46 @@ fn star_reads_do_not_create_a_witness() {
         .map(|w| w.ad_alt)
         .collect();
     assert_eq!(depths, [3]);
+}
+
+/// Lines at one position may call different numbers of copies: the most complete call counts.
+#[tokio::test]
+async fn the_most_complete_call_at_a_position_sets_the_ploidy() {
+    let lines = [
+        "chr1 90 . A C . PASS . GT 0/0 0/0 0/0 0/0",
+        "chr1 100 . A C . PASS . GT 1/. 1/1 0/1 0/0",
+        "chr1 100 . A G . PASS . GT ./1 ./0 ./. 0/.",
+        "chr1 110 . A C . PASS . GT 0/. 0/. 0/1 1/.",
+        "chr1 110 . A G . PASS . GT 0/1 0/0 ./. 0",
+        // Trimmed, this line is at 121 like the next one.
+        "chr1 120 . AT AG . PASS . GT 0/. 0/0 0/. 0/0",
+        "chr1 121 . T C . PASS . GT 0/1 1/. 0/. 0/0",
+        "chr1 130 . A C . PASS . GT 0/1 0/0 0/0 0/0",
+        "chrM 200 . A C . PASS . GT 1 0/1 0 0/0",
+        "chrM 200 . A G . PASS . GT 0 1 0/0 0",
+    ];
+    for path in PATHS {
+        let store = load(&vcf(4, &lines), path, SexKaryotype::XX).await.unwrap();
+        for (contig, pos, alt, want) in [
+            ("chr1", 90, "C", (0, 8)),
+            // 1 + 2 + 1 copies of C; 1 + 2 + 2 + 2 called copies.
+            ("chr1", 100, "C", (4, 7)),
+            ("chr1", 100, "G", (1, 7)),
+            // 2 + 2 + 2 + 1.
+            ("chr1", 110, "C", (2, 7)),
+            ("chr1", 110, "G", (1, 7)),
+            ("chr1", 130, "C", (1, 8)),
+            // 1 + 2 + 2 + 2.
+            ("chrM", 200, "C", (2, 7)),
+            ("chrM", 200, "G", (1, 7)),
+        ] {
+            assert_eq!(
+                store.counts(contig, pos, "A", alt),
+                want,
+                "{path:?} {contig}:{pos}{alt}"
+            );
+        }
+        // 2 + 2 + 1 + 2.
+        assert_eq!(store.counts("chr1", 121, "T", "C"), (2, 7), "{path:?} 121");
+    }
 }

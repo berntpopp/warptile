@@ -441,6 +441,7 @@ fn add_stars_and_ploidy(sub: &mut CallsetSubmission, local: u16, par_base: u32, 
             end_0based_excl,
             is_hom,
             origin_allele,
+            called_ploidy: None,
         });
     };
     let mut push_ploidy = |contig, start_0based, end_0based_excl, exception| {

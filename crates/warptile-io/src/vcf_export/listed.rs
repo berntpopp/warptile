@@ -9,9 +9,8 @@ use std::iter::Peekable;
 use std::vec::IntoIter;
 
 use noodles::vcf;
-use noodles::vcf::variant::record_buf::samples::Keys as SampleKeys;
 use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
-use noodles::vcf::variant::record_buf::{AlternateBases, Filters, Ids, Info, RecordBuf, Samples};
+use noodles::vcf::variant::record_buf::{AlternateBases, Filters, Ids, Info, RecordBuf};
 use warptile_capsule::{SiteCall, WarpCapsuleData};
 use warptile_core::{
     CapsuleVariantRecord, ContigId, CoreError, GenotypeCall, ReferenceBlockInterval,
@@ -21,10 +20,10 @@ use super::VcfExportOptions;
 use super::alleles::AltMap;
 use super::blocks::ref_block_to_record_buf;
 use super::record::{
-    HeaderContigNames, build_variant_info, end_info_value, is_vcf45, linear_locus_of,
+    HeaderContigNames, build_variant_info, end_info_value, is_quantized, is_vcf45, linear_locus_of,
     to_noodles_pos, variant_group_to_record_buf,
 };
-use super::sample::{SampleContext, build_variant_sample, push_quality_and_depth};
+use super::sample::{FormatFields, SampleContext, build_variant_sample, push_quality_and_depth};
 use super::source_form::source_form;
 use crate::contig::ContigRegistry;
 use crate::site_list::{ListedSite, SiteList};
@@ -132,6 +131,7 @@ pub(super) fn for_each_listed_record(
         options,
         is_vcf45: is_vcf45(header),
         has_sample: !header.sample_names().is_empty(),
+        quantized: is_quantized(data),
     };
     let mut contig = None;
     let mut line = 0_u32;
@@ -162,7 +162,7 @@ pub(super) fn for_each_listed_record(
                     header,
                     &writer.names,
                     options,
-                    writer.has_sample,
+                    writer.has_sample.then_some(writer.quantized),
                 )?);
             }
         }
@@ -203,6 +203,7 @@ struct LineWriter<'a> {
     options: VcfExportOptions,
     is_vcf45: bool,
     has_sample: bool,
+    quantized: bool,
 }
 
 impl LineWriter<'_> {
@@ -264,15 +265,16 @@ impl LineWriter<'_> {
                 alts: &alt_map,
                 total_alts,
                 lists_all_alts: true,
+                quantized: self.quantized,
             };
             build_variant_sample(recs, primary, &ctx)?
         } else {
             let usual = GenotypeCall::hom_ref(site.phased_ref);
             let gt = alt_map.genotype(gt.unwrap_or(&usual))?;
-            let mut keys = vec!["GT".to_owned()];
-            let mut vals = vec![Some(SampleValue::Genotype(call_to_noodles_gt(&gt)))];
-            push_quality_and_depth(self.header, None, ("DP", None), &mut keys, &mut vals);
-            Samples::new(keys.into_iter().collect::<SampleKeys>(), vec![vals])
+            let mut fields = FormatFields::default();
+            fields.set("GT", Some(SampleValue::Genotype(call_to_noodles_gt(&gt))));
+            push_quality_and_depth(self.header, None, ("DP", None), &mut fields);
+            fields.into_samples()
         };
         Ok(builder.set_samples(samples).build())
     }

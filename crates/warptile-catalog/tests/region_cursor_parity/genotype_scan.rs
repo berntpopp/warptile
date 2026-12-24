@@ -53,7 +53,16 @@ pub(super) fn assert_scan_parity(
         carriers.sort_by_key(|c| c.0);
         let expected: Vec<_> = expected
             .iter()
-            .map(|c| (c.subject, c.dosage, c.gq, c.pass, c.ploidy, c.star_dosage))
+            .map(|c| {
+                (
+                    c.subject,
+                    c.dosage,
+                    Some(c.gq),
+                    c.pass,
+                    c.ploidy,
+                    c.star_dosage,
+                )
+            })
             .collect();
         assert_eq!(carriers, expected, "carriers at {pos}");
         if !expected.is_empty() {

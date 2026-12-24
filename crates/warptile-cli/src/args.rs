@@ -115,6 +115,10 @@ pub struct InitArgs {
     /// Initial catalog epoch (default `0`). Fixed once the store exists.
     #[arg(long)]
     pub epoch: Option<u16>,
+    /// Coordinate system of all alleles, see `ingest`. It decides the pseudoautosomal regions. Name
+    /// it here to record it for a store written before coordinate systems were recorded.
+    #[arg(long)]
+    pub coord_system: Option<String>,
     /// Storage fidelity and axis-retention profile (default `clinical-dual`). Fixed once the store
     /// exists.
     #[arg(long, value_enum)]
@@ -162,9 +166,11 @@ pub struct IngestArgs {
     /// Sex karyotype registered for the ingested subject(s).
     #[arg(long, value_enum, default_value_t = KaryotypeArg::Unknown)]
     pub karyotype: KaryotypeArg,
-    /// Coordinate system descriptor (`seqcol` / `pggname`).
-    #[arg(long, default_value = "GRCh38")]
-    pub coord_system: String,
+    /// Coordinate system of the input (`GRCh38`, `GRCh37`, `T2T-CHM13v2.0` or another `seqcol` /
+    /// `pggname` descriptor). Fixed by the first ingest (default `GRCh38`); input of another one is
+    /// rejected.
+    #[arg(long)]
+    pub coord_system: Option<String>,
     /// Optional 0-based `BED` file defining the static [`warptile_core::AssayScope`] intervals
     /// for `--modality` (e.g., exome capture kit or targeted amplicon panel).
     #[arg(long)]
@@ -205,9 +211,14 @@ pub struct ReplaceArgs {
     /// Capsule fidelity mode (default: `quantized` for `biobank-dual`, otherwise `lossless`).
     #[arg(long, value_enum)]
     pub mode: Option<CapsuleModeArg>,
-    /// Coordinate system descriptor (`seqcol` / `pggname`).
-    #[arg(long, default_value = "GRCh38")]
-    pub coord_system: String,
+    /// Coordinate system of the input (`GRCh38`, `GRCh37`, `T2T-CHM13v2.0` or another `seqcol` /
+    /// `pggname` descriptor). Fixed by the first ingest (default `GRCh38`); input of another one is
+    /// rejected.
+    #[arg(long)]
+    pub coord_system: Option<String>,
+    /// Accept an input whose sample has another name than the replaced callset's.
+    #[arg(long)]
+    pub allow_sample_rename: bool,
 }
 
 /// Arguments for `warptile delete`.

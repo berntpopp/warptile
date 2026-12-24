@@ -172,6 +172,7 @@ fn make_multi_contig_sub(
             end_0based_excl: CHR1_W0_BOUNDARY_POS + 25,
             is_hom: idx.is_multiple_of(12),
             origin_allele: allele_uid(CHR1, CHR1_W0_BOUNDARY_POS, vec![b'A'; 25], b"A".to_vec()),
+            called_ploidy: None,
         });
     }
     if idx.is_multiple_of(7) {

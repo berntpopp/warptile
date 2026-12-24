@@ -229,6 +229,7 @@ fn tile_is_empty(tile: &SuperTile, aux: Option<&TileAuxData>) -> bool {
             && sec.sites.is_empty()
             && sec.stars.is_empty()
             && sec.ploidy.is_empty()
+            && sec.star_ploidy.is_empty()
             && sec.witnesses.is_empty()
             && sec.targeted.is_empty()
             && sec.heteroplasmy.is_empty()

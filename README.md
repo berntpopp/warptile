@@ -190,30 +190,47 @@ warptile bench --stripes 15259 --modalities 4
 
 - `--samples` takes a tab-separated table with the header columns `sample`, `subject_id` and `sex`
   (`M`, `F`, `unknown`). A row without a matching sample, or a sample without a row, is an error.
+- A store holds one coordinate system, fixed by `init --coord-system` or the first ingest (default
+  `GRCh38`). Input declared with another `--coord-system` is refused; the build of a file is not
+  detected. `GRCh38`/`hg38`, `GRCh37`/`hg19`/`b37` and `T2T-CHM13` set the pseudoautosomal regions
+  of `chrX` and `chrY`; other names have none.
 - A modality has one assay scope for all its callsets. `--assay-scope` is refused when active
   callsets of that modality use a different scope or none.
 - Capsules default to `--mode quantized` in a `biobank-dual` store and to `lossless` otherwise.
 - Cohort `vcf`/`bcf` contain one column per active germline sample with `GT` (and `GQ` of carriers).
   `--sites-only` writes only the counts. `--regions chr:start-end[,...]` (1-based, inclusive,
   overlap) and `--samples NAME[,...]` restrict the export; counts follow the selected samples.
-- Cohort exports count every called genotype. They are **unphased**, because `.wtl` tiles do not
-  store which haplotype carries an allele, and they have no `DP`. A record's `FILTER` is `PASS` if
+- Cohort exports count every called genotype and have no `DP`. Separator (`|` or `/`) and allele
+  order are those of the source in `vcf`, `bcf` and `vcz`; `pgen` keeps them for heterozygous calls.
+  Data compacted by a version that did not keep phase in tiles is exported unphased. Phase sets
+  (`PS`) are only in capsules. A record's `FILTER` is `PASS` if
   any carrier passed, `WARP_NONPASS` if none did, and `.` without carriers. A source `FILTER` of `.`
   is stored as passing.
+- A haploid call is exported as `1` and a half-call as `./1` or `1|.`, as in the source. For data
+  compacted by a version that did not record this, the karyotype decides.
 - Uncalled genotypes are missing in every format. A half-call such as `./1` keeps its called allele
   in `vcf`, `bcf` and `vcz`; a `pgen` hardcall cannot express it and is written as missing.
 - Output files are replaced only after the export succeeded. `--output -` streams `vcf`, `bcf` and
   `arrow-json` to standard output and prints the JSON status to standard error.
 
+### Polygenic scores (`prs`)
+
+The dosage of an allele is its number of called copies. A male with a haploid call on `chrX` outside
+the pseudoautosomal regions therefore has dosage 0 or 1. `plink2 --score` counts such a call as 0 or
+2 by default, so `chrX` contributions of males are half of those from `plink2`.
+
 ### Stores of older releases
 
 Stores of releases that recorded no ingest rules can still be read and extended, but their counts
-differ from those of a new store in two ways:
+differ from those of a new store in three ways:
 
 - **Data.** Hom-ref genotypes without `GQ` or without `DP` were stored as not called. `AN` is too low
   where the source files have such genotypes, and they are reported as missing. No option corrects
   this. Ingest the source files into a new store:
   `warptile init --store NEW`, then `warptile ingest --store NEW --input FILE ...`.
+- **Spanning deletions.** Deletions of one base left no `*` on other files' alleles at that base, and
+  the `*` of longer ones has the ploidy of the karyotype, not of the genotype with the deletion.
+  Only a new store corrects this.
 - **Policy.** The store keeps its saved policy, which leaves hom-ref genotypes with `GQ` below 20 out of
   `AN`. `query` and `an` count them with `--min-gq 0`. `prs` and `gwas` always use the saved policy, so
   they need a new store. The policy also applies to data

@@ -31,9 +31,15 @@ pub(crate) enum PlaneKind {
     RunPass = 10,
     /// Like `Called`, at covered positions only.
     RunCalled = 11,
+    /// Inferred `*` of a deletion called on one copy.
+    StarHap = 12,
+    /// Inferred `*` of a deletion called on two copies.
+    StarDip = 13,
+    /// Inferred `*` of a deletion whose ploidy is the usual one, or not recorded.
+    StarUsual = 14,
 }
 
-const PLANE_KINDS: usize = 12;
+const PLANE_KINDS: usize = 15;
 
 #[derive(Debug, Clone, Default)]
 struct CountedPlane {
@@ -193,6 +199,12 @@ impl IntervalSweep {
         ev.has_ploidy |= merge(PlaneKind::PloidyZero, &mut ev.ploidy_zero);
         ev.has_ploidy |= merge(PlaneKind::PloidyHap, &mut ev.ploidy_hap);
         ev.has_ploidy |= merge(PlaneKind::PloidyDip, &mut ev.ploidy_dip);
+        ev.has_star_ploidy |= merge(PlaneKind::StarHap, &mut ev.star_hap);
+        ev.has_star_ploidy |= merge(PlaneKind::StarDip, &mut ev.star_dip);
+        if let Some(usual) = bits(PlaneKind::StarUsual) {
+            // One copy is never more than the usual number.
+            ev.star_hap.andnot(usual);
+        }
         if let Some(p) = self.plane(group, PlaneKind::InferredHet) {
             // Two overlapping deletions of one subject leave no reference haplotype.
             ev.inferred_hom.or(&p.twice);
@@ -206,6 +218,15 @@ pub(crate) const fn ploidy_kind(copies: u8) -> PlaneKind {
         0 => PlaneKind::PloidyZero,
         1 => PlaneKind::PloidyHap,
         _ => PlaneKind::PloidyDip,
+    }
+}
+
+/// Plane of an inferred `*` whose deletion was called on `copies` copies.
+pub(crate) const fn star_ploidy_kind(copies: Option<u8>) -> PlaneKind {
+    match copies {
+        None | Some(0) => PlaneKind::StarUsual,
+        Some(1) => PlaneKind::StarHap,
+        Some(_) => PlaneKind::StarDip,
     }
 }
 
@@ -290,7 +311,11 @@ impl HotOverlay {
                         (false, true) => PlaneKind::InferredHom,
                         (false, false) => PlaneKind::InferredHet,
                     };
-                    push(kind, clip(s.start_0based, s.end_0based_excl));
+                    let span = clip(s.start_0based, s.end_0based_excl);
+                    push(kind, span.clone());
+                    if !is_explicit_star(&s) {
+                        push(star_ploidy_kind(s.called_ploidy), span);
+                    }
                 }
                 Fact::Ploidy(p) => {
                     push(

@@ -4,11 +4,12 @@
 use std::collections::BTreeSet;
 
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, ContigId, ContigPloidyKind, CoreError, ExtTagValue,
-    LocusAnchor, SvClaim, normalize_linear_allele,
+    AlleleFlags, AllelePayload, AlleleUid, AlleleUidHashSet, ContigId, ContigPloidyKind, CoreError,
+    ExtTagValue, LocusAnchor, SvClaim, normalize_linear_allele,
 };
 
 use super::VcfIngestOptions;
+use super::notes::RepeatedAlleles;
 use super::sv::{
     SymbolicSvInput, build_symbolic_sv_allele, compute_linear_allele_flags, is_gvcf_symbolic_alt,
     is_symbolic_sv_alt, normalize_alt_bytes,
@@ -26,6 +27,7 @@ pub(super) struct IngestStreamState {
     site_ordinal: u32,
     /// `(contig, end)` of the furthest trimmed call position seen beyond its line's `POS`.
     shifted_end: Option<(ContigId, u32)>,
+    pub(super) repeated: RepeatedAlleles,
 }
 
 impl IngestStreamState {
@@ -158,6 +160,13 @@ impl SiteContext {
             end: self.info_end,
             phased_ref,
         }
+    }
+
+    /// Number that the allele with source number `n` has in records.
+    pub(super) fn stored_allele(&self, n: u16) -> u16 {
+        let map = self.old_to_new_allele.as_ref();
+        map.and_then(|m| m.get(usize::from(n)).copied())
+            .unwrap_or(n)
     }
 
     /// `SVLEN` of the 1-based allele `alt`; a single value applies to every allele.
@@ -322,6 +331,15 @@ pub(super) fn precompute_site_alts(
                 context: "VCF ALT index (u16)",
             })?;
         out.push(resolve_alt_allele(site, alt_str, alt_idx_1based, options)?);
+    }
+    let mut names = AlleleUidHashSet::default();
+    if out.len() > 1
+        && let Some(twice) = out.iter().find(|a| !names.insert(a.allele_uid))
+    {
+        return Err(CoreError::Codec(format!(
+            "ALT lists the allele '{}' twice",
+            twice.alt_str
+        )));
     }
     let mut positions: Vec<u32> = out.iter().map(|a| a.pos_0based).collect();
     if positions.is_empty() {

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::json;
@@ -25,6 +26,7 @@ use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::store_meta::StoreMeta;
+use crate::store_open::coord_system_of;
 
 /// Callsets held uncompressed at a time during default ingest.
 const CALLSET_BATCH: usize = 16;
@@ -63,7 +65,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
 ) -> Result<serde_json::Value, CoreError> {
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let options = VcfIngestOptions {
-        coord_system: CoordSystemDigest::from_descriptor(&args.coord_system),
+        coord_system: CoordSystemDigest::from_descriptor(coord_system_of(engine)),
         base_callset_id: params.callset_id,
         base_subject_id: GlobalSubjectId(args.subject_id),
         subject_overrides: sample_map
@@ -77,19 +79,51 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         min_dp: engine.staged_snapshot().policy.min_dp,
         strip_cohort_info: args.bulk_load,
         storage_profile: params.storage_profile,
+        notes: Arc::default(),
     };
-    if args.bulk_load {
-        return ingest_vcf_bulk_streaming(
-            engine,
-            meta,
-            cryptor,
-            args,
-            params,
-            (&options, sample_map.as_ref()),
-        )
-        .await;
-    }
+    let how = (&options, sample_map.as_ref());
+    let mut report = if args.bulk_load {
+        ingest_vcf_bulk_streaming(engine, meta, cryptor, args, params, how).await?
+    } else {
+        ingest_vcf_by_callset(engine, meta, cryptor, args, params, how).await?
+    };
+    report_notes(&options, &mut report);
+    Ok(report)
+}
 
+/// Warns about values that were not stored as written, and adds their number to `report`.
+pub(crate) fn report_notes(options: &VcfIngestOptions, report: &mut serde_json::Value) {
+    // Without quality fields there is nothing to cap.
+    let capped = if options.storage_profile.is_gt_only() {
+        0
+    } else {
+        options.notes.capped_gq()
+    };
+    let conflicting = options.notes.conflicting_calls();
+    if capped > 0 {
+        eprintln!("warning: {capped} calls have GQ above 255, which is stored as 255");
+    }
+    if conflicting > 0 {
+        eprintln!(
+            "warning: {conflicting} calls differ from the call of the same sample and allele on \
+             an earlier line; their copies were added up"
+        );
+    }
+    if let Some(report) = report.as_object_mut() {
+        report.insert("capped_gq_calls".to_owned(), capped.into());
+        report.insert("conflicting_duplicate_calls".to_owned(), conflicting.into());
+    }
+}
+
+/// Default ingest: every sample gets its capsule and its facts one after the other.
+async fn ingest_vcf_by_callset(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+    (options, sample_map): (&VcfIngestOptions, Option<&SampleMap>),
+) -> Result<serde_json::Value, CoreError> {
     let cap_cryptor = if params.storage_profile.is_locus_only() {
         None
     } else {
@@ -97,7 +131,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     };
     let mut callsets = spool_vcf_or_bcf_path(
         &args.input,
-        &options,
+        options,
         args.collapse_hom_ref,
         &mut meta.headers,
         &mut meta.contigs,
@@ -121,7 +155,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         })
         .collect();
     meta.index_sites(callsets.take_sites());
-    check_and_register(engine, meta, sample_map.as_ref(), params, &planned)?;
+    check_and_register(engine, meta, sample_map, params, &planned)?;
     commit_scope_first(engine, args).await?;
     let mut per_callset = Vec::with_capacity(callsets.len());
     while !callsets.is_empty() {
@@ -376,7 +410,7 @@ pub(crate) async fn ingest_rgfa_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
-    let graph = RgfaGraph::from_path(&args.input, &args.coord_system)?;
+    let graph = RgfaGraph::from_path(&args.input, coord_system_of(engine))?;
     let snarls = graph.detect_snarls();
     let records = graph.walks_to_records();
     let subject = GlobalSubjectId(args.subject_id);
@@ -437,9 +471,9 @@ pub(crate) async fn ingest_gaf_file(
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
     let graph = if let Some(rgfa_path) = &args.rgfa {
-        RgfaGraph::from_path(rgfa_path, &args.coord_system)?
+        RgfaGraph::from_path(rgfa_path, coord_system_of(engine))?
     } else {
-        RgfaGraph::parse_str("", &args.coord_system)?
+        RgfaGraph::parse_str("", coord_system_of(engine))?
     };
     let gaf_file = File::open(&args.input)
         .map_err(|e| CoreError::Storage(format!("open GAF {}: {e}", args.input.display())))?;

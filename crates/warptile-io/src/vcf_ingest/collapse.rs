@@ -47,6 +47,7 @@ pub fn collapse_hom_ref_blocks(data: &mut WarpCapsuleData, min_dp: u32) -> usize
                         listed: false,
                         phased: rec.gt.phased,
                         called_first: rec.gt.is_written_first(0),
+                        one_copy: rec.gt.one_copy(),
                     },
                 },
             );

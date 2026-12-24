@@ -590,14 +590,18 @@ proptest! {
             }
             CapsuleMode::QuantizedBiobank => {
                 for c in rd_v2.list_contigs() {
-                    prop_assert_eq!(
-                        rd_v2.read_quantized_contig(c).unwrap(),
-                        rd_v1.read_quantized_contig(c).unwrap()
-                    );
+                    // Version 1 cannot store the source line of a quantized record.
+                    let mut calls = rd_v2.read_quantized_contig(c).unwrap();
+                    for call in &mut calls { call.source = None; }
+                    prop_assert_eq!(calls, rd_v1.read_quantized_contig(c).unwrap());
                 }
             }
         }
-        prop_assert!(CapsuleDiffer::diff_readers(&rd_v2, &rd_v1).unwrap().is_empty());
+        // The packed genotype of version 1 has no room for more than two alleles.
+        let fits = data.records.iter().all(|r| r.gt.alleles.len() <= 2);
+        if mode == CapsuleMode::LosslessClinical || fits {
+            prop_assert!(CapsuleDiffer::diff_readers(&rd_v2, &rd_v1).unwrap().is_empty());
+        }
 
         // Also test multi-chunk split & stitch equivalence.
         let mid = data.records.len() / 2;

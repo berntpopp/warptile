@@ -9,7 +9,7 @@ use serde_json::json;
 use tracing::warn;
 use warptile_capsule::WarpCapsuleReader;
 use warptile_catalog::{CallsetStatus, GenotypeCell, LocusQueryResult, WarptileEngine};
-use warptile_core::{CallsetId, ConsequenceClass, CoreError, EnvelopeCryptor, ParIntervals};
+use warptile_core::{CallsetId, ConsequenceClass, CoreError, EnvelopeCryptor};
 use warptile_io::{
     ArrowColumn, ArrowProjectionConfig, CallsetExport, CohortSample, CohortVariantSite,
     CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, PgenGenotype, PgenHetPhase, PgenIndex,
@@ -249,7 +249,14 @@ fn write_cohort(
         })
         .collect();
     let out = OutputFile::create(&args.output)?;
-    let mut writer = CohortVcfWriter::create(out, &meta.contigs, &scope.sites, columns, options)?;
+    let mut writer = CohortVcfWriter::create(
+        out,
+        &meta.contigs,
+        &scope.sites,
+        columns,
+        options,
+        engine.par_intervals().clone(),
+    )?;
     scope.for_each_batch(engine, |sites, rows| writer.write_sites(sites, rows))?;
     let (out, records) = writer.finish()?;
     out.commit()?;
@@ -363,7 +370,7 @@ fn export_pgen(
         .collect();
     write_psam(&mut psam, &samples)?;
     write_pvar_header(&mut pvar)?;
-    let pseudoautosomal = ParIntervals::grch38();
+    let pseudoautosomal = engine.par_intervals().clone();
     scope.for_each_batch(engine, |sites, rows| {
         let records: Vec<(u8, Vec<u8>)> = sites
             .par_iter()
@@ -375,10 +382,9 @@ fn export_pgen(
                     .zip(&scope.samples)
                     .map(|(cell, sample)| {
                         let width = call_width(
-                            sample.karyotype,
-                            kind,
+                            (sample.karyotype, kind),
                             site.pos_0based,
-                            cell.ploidy,
+                            (cell.ploidy, cell.phase.one_copy()),
                             &pseudoautosomal,
                         );
                         (pgen_code(*cell, width), pgen_phase(*cell))

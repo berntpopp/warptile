@@ -22,7 +22,9 @@ use crate::model::SomaticHit;
 use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
-use crate::query_overlay::{HotOverlay, IntervalSweep, ploidy_kind, wal_subjects};
+use crate::query_overlay::{
+    HotOverlay, IntervalSweep, ploidy_kind, star_ploidy_kind, wal_subjects,
+};
 use crate::query_phase::{CarrierPhase, PhaseScan, hot_carriers};
 use crate::query_resolve::{EntryPlanes, StripeLocus};
 use crate::tile_codec::{TileAuxData, extract_subject_facts};
@@ -60,10 +62,15 @@ impl ColdSection {
     ) -> Result<Self, CoreError> {
         let cursor = section.callability.forward_cursor()?;
         let group = section.modality.as_u8();
-        let ploidy = (!section.ploidy.is_empty()).then(|| {
+        let has_ploidy = !section.ploidy.is_empty() || !section.star_ploidy.is_empty();
+        let ploidy = has_ploidy.then(|| {
             let mut sweep = IntervalSweep::new(words);
             for p in &section.ploidy {
                 let kind = ploidy_kind(p.exception.copy_count());
+                sweep.push(group, kind, p.local.0, p.start_0based..p.end_0based_excl);
+            }
+            for p in &section.star_ploidy {
+                let kind = star_ploidy_kind(Some(p.exception.copy_count()));
                 sweep.push(group, kind, p.local.0, p.start_0based..p.end_0based_excl);
             }
             sweep.finish();
@@ -392,8 +399,21 @@ impl<'a> StripeScan<'a> {
                 })
             });
             let hot = self.hot.as_ref().map_or(&[][..], |h| h.calls_at(pos));
-            let hot = hot_carriers(hot, &self.evidence, |c| c.phased);
-            phase.seek(pos, &self.evidence, &self.state, cold.chain(hot));
+            let phased = cold.chain(hot_carriers(hot, &self.evidence, |c| c.phased));
+            let cold = self.cold.iter().enumerate().flat_map(|(entry, cold)| {
+                let planes = cold.iter().filter_map(|c| match &c.section.phase {
+                    SectionPhase::Loaded(plane) => Some(plane),
+                    _ => None,
+                });
+                let sets = planes.flat_map(|p| tile_alleles.iter().filter_map(|i| p.first.get(i)));
+                sets.map(move |carriers| CarrierPhase::Cold {
+                    entry,
+                    carriers,
+                    mask,
+                })
+            });
+            let first = cold.chain(hot_carriers(hot, &self.evidence, |c| c.written_first));
+            phase.seek(pos, &self.evidence, &self.state, phased, first);
         }
         Ok(())
     }

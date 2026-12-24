@@ -4,7 +4,7 @@
 //! callability runs. A sample with a haploid call or a half-call in the window is replayed through
 //! the general per-sample code instead, and its facts join the columns.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::{
@@ -13,7 +13,7 @@ use warptile_catalog::{
 };
 use warptile_core::{
     AlleleFlags, AlleleUidHashMap, AlleleUidHashSet, CallabilityBand, CoreError, GlobalSubjectId,
-    LocalSubjectId, ModalitySlot, SpanningDeletionInterval, SubjectStripeId, WindowId,
+    ModalitySlot, SpanningDeletionInterval, SubjectStripeId, WindowId,
 };
 
 use super::bulk::{LineContext, ParsedLine, process_one_sample};
@@ -21,59 +21,12 @@ use super::bulk_chunks::{SampleChunkBuffer, drain_sample_chunk};
 use super::bulk_runs::CallabilityRun;
 use super::columns_phase::add_phase;
 use super::gt_cells::{GtCell, GtKind};
+use super::sample_slots::SampleSlots;
 use super::site::PrecomputedAlt;
-use super::sv::compute_spanning_deletion;
+use super::sv::{called_ploidy, compute_spanning_deletion};
 
 /// Facts of windows that are still being read, by stripe.
 pub(super) type StripeFacts = BTreeMap<SubjectStripeId, Vec<Fact>>;
-
-/// Where the samples of a file are stored.
-pub(super) struct SampleSlots {
-    stripes: Vec<SubjectStripeId>,
-    /// Index into `stripes` and local id, per sample.
-    slots: Vec<(usize, LocalSubjectId)>,
-    /// Ids grow with the sample index inside every stripe.
-    ascending: bool,
-    pub(super) modality: ModalitySlot,
-}
-
-impl SampleSlots {
-    pub(super) fn count(&self) -> usize {
-        self.slots.len()
-    }
-
-    pub(super) fn new(
-        subjects: impl Iterator<Item = GlobalSubjectId>,
-        modality: ModalitySlot,
-    ) -> Result<Self, CoreError> {
-        let subjects: Vec<GlobalSubjectId> = subjects.collect();
-        let ids = subjects.iter().map(|s| s.stripe_id());
-        let stripes: BTreeSet<SubjectStripeId> = ids.collect::<Result<_, _>>()?;
-        let stripes: Vec<SubjectStripeId> = stripes.into_iter().collect();
-        let mut slots = Vec::with_capacity(subjects.len());
-        for subject in &subjects {
-            let stripe = subject.stripe_id()?;
-            let index = stripes.partition_point(|s| *s < stripe);
-            slots.push((index, subject.local_id()));
-        }
-        Ok(Self {
-            ascending: subjects.is_sorted(),
-            stripes,
-            slots,
-            modality,
-        })
-    }
-
-    pub(super) fn get(&self, sample: u32) -> Option<(usize, LocalSubjectId)> {
-        self.slots.get(usize::try_from(sample).ok()?).copied()
-    }
-
-    pub(super) fn subject(&self, sample: u32) -> Option<GlobalSubjectId> {
-        let (stripe, local) = self.get(sample)?;
-        let stripe = *self.stripes.get(stripe)?;
-        Some(GlobalSubjectId::from_stripe_and_local(stripe, local))
-    }
-}
 
 /// All lines of one window, ready to be transposed.
 pub(super) struct ListedWindow {
@@ -115,7 +68,7 @@ pub(super) fn crossing_deletions(
     let mut out = Vec::new();
     for line in lines {
         for alt in &line.site.precomputed_alts {
-            let Some(span) = compute_spanning_deletion(&line.site, alt, false) else {
+            let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) else {
                 continue;
             };
             if u64::from(span.end_0based_excl) <= window.end_pos_0based() {
@@ -124,8 +77,10 @@ pub(super) fn crossing_deletions(
             for cell in line.listed_cells().unwrap_or(&[]) {
                 let gt = super::bulk_parse::parse_gt_str(cell.text())?;
                 if gt.alt_dosage_for(alt.alt_idx_1based) > 0 {
-                    let is_hom = gt.is_hom_alt(alt.alt_idx_1based);
-                    out.push((cell.sample, SpanningDeletionInterval { is_hom, ..span }));
+                    let mut span = span;
+                    span.is_hom = gt.is_hom_alt(alt.alt_idx_1based);
+                    span.called_ploidy = called_ploidy(&line.site, gt.called_ploidy());
+                    out.push((cell.sample, span));
                 }
             }
         }
@@ -211,7 +166,7 @@ pub(super) fn transpose(
         });
     }
 
-    let (replayed, mut no_calls) = sort_samples(&lines, slots.slots.len());
+    let (replayed, mut no_calls) = sort_samples(&lines, slots.count());
     let is_replayed = |sample: u32| {
         let index = usize::try_from(sample).unwrap_or(usize::MAX);
         replayed.get(index).copied().unwrap_or(false)
@@ -240,7 +195,7 @@ pub(super) fn transpose(
         &mut build,
     );
     add_phase(&lines, window, &is_replayed, slots, &mut build);
-    let samples = (0_u32..).take(slots.slots.len());
+    let samples = (0_u32..).take(slots.count());
     for sample in samples.filter(|s| is_replayed(*s)) {
         let (Some((index, _)), Some(capsule)) = (slots.get(sample), template(sample)) else {
             continue;
@@ -435,7 +390,8 @@ fn add_carriers(
     slots: &SampleSlots,
     build: &mut [StripeBuilder],
 ) -> Result<usize, CoreError> {
-    let star = match compute_spanning_deletion(&line.site, alt, false) {
+    let ploidy = called_ploidy(&line.site, 2);
+    let star = match compute_spanning_deletion(&line.site, alt, false, 2) {
         Some(d) => split_by_window(d.contig, d.start_0based, d.end_0based_excl)?
             .into_iter()
             .find(|(w, _, _)| *w == window),
@@ -466,6 +422,7 @@ fn add_carriers(
                 is_hom: two,
                 origin_allele: alt.allele_uid,
                 written_first: false,
+                called_ploidy: ploidy,
             }));
         }
         count = count.saturating_add(1);
@@ -493,6 +450,7 @@ fn add_explicit_stars(
                 is_hom: call.two_copies,
                 origin_allele: explicit_star_origin(line.site.contig, start_0based),
                 written_first: call.first,
+                called_ploidy: None,
             }));
             count = count.saturating_add(1);
         }
@@ -500,8 +458,8 @@ fn add_explicit_stars(
     count
 }
 
-/// Adds the uncallable positions of no-calls inside an earlier deletion of the same sample, so that
-/// no `*` is inferred there. Returns the end of each subject's deletions from earlier windows.
+/// Adds the uncallable positions of no-calls inside a deletion of the same sample, so that no `*` is
+/// inferred there; same rule as [`CallabilityRun::no_call`]. Returns the end of each subject's deletions from earlier windows.
 fn mark_no_calls_in_deletions(
     lines: &[ParsedLine<'_>],
     no_calls: &[(u32, usize)],
@@ -526,7 +484,7 @@ fn mark_no_calls_in_deletions(
     let mut deletions: Vec<(u32, usize, u32)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         for alt in &line.site.precomputed_alts {
-            if let Some(span) = compute_spanning_deletion(&line.site, alt, false) {
+            if let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) {
                 let cells = line.listed_cells().unwrap_or(&[]).iter();
                 let carriers = cells.filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
                 deletions.extend(carriers.map(|c| (c.sample, idx, span.end_0based_excl)));
@@ -551,8 +509,11 @@ fn mark_no_calls_in_deletions(
             while let Some(d) = own.next_if(|d| d.0 == sample && d.1 < idx) {
                 end = end.max(d.2);
             }
-            let positions = lines.get(idx).map_or(&[][..], |l| &l.site.call_positions);
-            for &pos in positions.iter().filter(|p| **p < end) {
+            let Some(site) = lines.get(idx).map(|l| &l.site) else {
+                continue;
+            };
+            let is_kept = |pos: u32| pos < end || pos > site.pos_0based;
+            for &pos in site.call_positions.iter().filter(|p| is_kept(**p)) {
                 builder.facts.push(Fact::Band(BandFact {
                     subject,
                     modality: slots.modality,
@@ -579,7 +540,7 @@ fn add_runs(
     let mut count = 0_usize;
     let mut rest = no_calls;
     let mut missing: Vec<u32> = Vec::new();
-    for sample in (0_u32..).take(slots.slots.len()) {
+    for sample in (0_u32..).take(slots.count()) {
         let own = rest.iter().take_while(|n| n.0 == sample).count();
         let (own, later) = rest.split_at_checked(own).unwrap_or((rest, &[]));
         rest = later;

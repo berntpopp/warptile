@@ -1,8 +1,11 @@
 //! `CohortVcfWriter` text for hand-made genotype cells.
 
-use warptile_catalog::GenotypeCell;
+use std::io::Read as _;
+
+use warptile_catalog::{CellPhase, GenotypeCell};
 use warptile_core::{
-    AllelePayload, AlleleUid, ContigId, CoordSystemDigest, LocusAnchor, SexKaryotype, VariantClass,
+    AllelePayload, AlleleUid, ContigId, CoordSystemDigest, LocusAnchor, OneCopy, ParIntervals,
+    SexKaryotype, VariantClass,
 };
 use warptile_io::{
     CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter,
@@ -42,7 +45,7 @@ fn cells(calls: &[(u8, u8, u8)]) -> Vec<GenotypeCell> {
             ploidy,
             star,
             dosage,
-            gq: if dosage > 0 { 50 } else { 0 },
+            gq: if dosage > 0 { Some(50) } else { None },
             pass: dosage > 0,
             ..GenotypeCell::default()
         })
@@ -79,8 +82,15 @@ fn text_rows_match_the_cells() {
         genotypes: true,
         quality: true,
     };
-    let mut writer =
-        CohortVcfWriter::create(Vec::new(), &contigs, &sites, samples, options).unwrap();
+    let mut writer = CohortVcfWriter::create(
+        Vec::new(),
+        &contigs,
+        &sites,
+        samples,
+        options,
+        ParIntervals::grch38(),
+    )
+    .unwrap();
     writer.write_sites(&sites, &rows).unwrap();
     let (bytes, records) = writer.finish().unwrap();
     assert_eq!(records, 2);
@@ -109,4 +119,55 @@ fn text_rows_match_the_cells() {
     assert_eq!(&lines[1][..5], ["chrX", "50000000", ".", "C", "T"]);
     assert_eq!(gts(&lines[1]), ["0/1", "1", "./."]);
     assert!(lines[1][7].contains("AN=3"));
+}
+
+/// Codes `htslib` 1.25 writes for the same text: bit 0 of the first allele is set where the whole
+/// genotype is phased and in haploid calls, and `0x81` ends a shorter genotype.
+#[test]
+fn bcf_marks_the_first_allele_as_phased_like_htslib() {
+    let contigs = ContigRegistry::grch38_default();
+    let sites = [site(ContigId(1), 99, b"A", b"C")];
+    let cell = |ploidy, dosage, phase| GenotypeCell {
+        ploidy,
+        dosage,
+        phase,
+        ..GenotypeCell::default()
+    };
+    let plain = CellPhase::default;
+    // 1, ./., .|., 0/1, 1|1, ./1
+    let row = vec![
+        cell(1, 1, plain().with_one_copy(OneCopy::Haploid)),
+        cell(0, 0, plain()),
+        cell(0, 0, plain().with_phased(true)),
+        cell(2, 1, plain()),
+        cell(2, 2, plain().with_phased(true)),
+        cell(1, 1, plain().with_one_copy(OneCopy::Half)),
+    ];
+    let samples = (0..row.len()).map(|i| CohortSample {
+        name: format!("s{i}"),
+        karyotype: SexKaryotype::Unknown,
+    });
+    let options = CohortVcfOptions {
+        format: CohortVcfFormat::Bcf,
+        genotypes: true,
+        quality: false,
+    };
+    let par = ParIntervals::grch38();
+    let mut writer = CohortVcfWriter::create(
+        Vec::new(),
+        &contigs,
+        &sites,
+        samples.collect(),
+        options,
+        par,
+    )
+    .unwrap();
+    writer.write_sites(&sites, &[row]).unwrap();
+    let (bytes, _) = writer.finish().unwrap();
+    let mut raw = Vec::new();
+    noodles::bgzf::io::Reader::new(&bytes[..])
+        .read_to_end(&mut raw)
+        .unwrap();
+    let codes = [5, 0x81, 0, 0, 1, 1, 2, 4, 5, 5, 0, 4];
+    assert!(raw.ends_with(&codes), "{:x?}", &raw[raw.len() - 16..]);
 }

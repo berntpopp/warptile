@@ -497,6 +497,7 @@ async fn engine_end_to_end_cascade_ploidy_star_somatic_replace_delete_annotation
         end_0based_excl: 65_542,
         is_hom: false,
         origin_allele: del,
+        called_ploidy: None,
     });
     eng.ingest_callset(c3).await.unwrap();
 

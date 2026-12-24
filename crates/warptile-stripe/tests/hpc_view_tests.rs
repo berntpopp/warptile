@@ -257,6 +257,7 @@ fn build_test_sdp(
                     end_0based_excl: ws + end_off,
                     is_hom,
                     origin_allele,
+                    called_ploidy: None,
                 },
             )
             .unwrap();

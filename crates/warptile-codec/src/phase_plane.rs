@@ -45,6 +45,10 @@ pub enum PhaseRunKind {
     PhasedNoCall = 2,
     /// The called copy of a half-call is written first: `0/.`.
     CalledFirst = 3,
+    /// Genotypes with one called copy are haploid, `1`, except where [`Self::Half`] applies.
+    Haploid = 4,
+    /// Genotypes with one called copy are half-calls: `./1`.
+    Half = 5,
 }
 
 impl PhaseRunKind {
@@ -57,6 +61,8 @@ impl PhaseRunKind {
             1 => Ok(Self::Phased),
             2 => Ok(Self::PhasedNoCall),
             3 => Ok(Self::CalledFirst),
+            4 => Ok(Self::Haploid),
+            5 => Ok(Self::Half),
             other => Err(codec_err(format!("unknown phase run kind {other}"))),
         }
     }

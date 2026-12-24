@@ -68,8 +68,8 @@ pub use vcf_export::{
     export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
 };
 pub use vcf_ingest::{
-    IngestedCallset, MAX_VCF_HEADER_BYTES, SpooledCallsets, StreamedCallsetMeta, StreamedCapsule,
-    StreamingBulkConfig, StreamingBulkOutput, VcfIngestOptions, WindowFactChunk,
+    IngestNotes, IngestedCallset, MAX_VCF_HEADER_BYTES, SpooledCallsets, StreamedCallsetMeta,
+    StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput, VcfIngestOptions, WindowFactChunk,
     capsule_to_delete_deltas, capsule_to_insert_deltas, capsule_to_replace_deltas,
     collapse_hom_ref_blocks, ingest_bcf_reader, ingest_bcf_reader_collapsing, ingest_into_engine,
     ingest_owned_into_engine, ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing,

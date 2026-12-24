@@ -441,6 +441,7 @@ fn star_case(seed: u64, n: u16) -> (Vec<Vec<u8>>, SpanningDeletionPlane) {
                 end_0based_excl: end,
                 is_hom,
                 origin_allele: origin,
+                called_ploidy: None,
             };
             builder.add_interval(LocalSubjectId(s), &iv).unwrap();
             let other = SpanningDeletionInterval {

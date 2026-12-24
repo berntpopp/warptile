@@ -572,6 +572,7 @@ mod tests {
             phased: false,
             pass: true,
             gq: 40,
+            zero_gq: false,
             somatic: false,
             somatic_vaf: None,
             heteroplasmy: None,

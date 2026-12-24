@@ -35,6 +35,14 @@ Integers are little-endian; `varint` is unsigned LEB128.
 | `2` | Uncalled genotypes are phased (`.\|.`) |
 | `3` | The called copy of a half-call is written first (`0/.`) |
 
+  Two more kinds tell how genotypes with exactly one called copy are written, whether or not that
+  copy is a stored allele. Without them, as in older tiles, the karyotype decides:
+
+| `kind` | Meaning |
+| --- | --- |
+| `4` | Haploid (`1`). Ingest covers the whole window with one run |
+| `5` | Half of a longer genotype (`./1`), at exact positions; overrides kind `4` |
+
 - `sets`: `count: varint | count x (key_gap: varint | n: varint | n x subject_gap: varint)`. Keys
   ascend; `key_gap` is the key for the first set, then `key - previous key - 1`. Subjects ascend; the
   first is absolute, then the difference to the previous one (`> 0`). No set is empty.
@@ -79,3 +87,13 @@ more than 4 unread bytes.
 A reader rejects an unknown version or run kind, empty runs or sets, trailing bytes, subjects outside
 the stripe, and `unphased_first` entries for unknown alleles or for calls that are not unphased
 heterozygotes. Scrubbing a subject removes it from all lists and codes the order bits again.
+
+## 5. What Is Not Kept
+
+- Phase sets (`PS`, `PSL`) are only in capsules, so profiles without capsules drop them. Two phased
+  calls of a subject in different phase sets are both written with `|`.
+- A `*` inferred from an upstream deletion has no haplotype.
+- There is one state per subject and position. If two lines at a position disagree about a subject
+  without either allele, as with `0|0` and `0/0`, phased wins.
+- Of three or more copies only "this allele is written first" is kept.
+- `.` and `./.` are the same no-call; the exported number of copies follows the karyotype.

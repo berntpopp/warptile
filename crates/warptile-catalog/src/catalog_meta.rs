@@ -4,7 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
-    AssayScope, ContigId, ContigPloidyKind, ModalitySlot, ParIntervals, StorageProfile, WindowId,
+    AssayScope, ContigId, ContigPloidyKind, CoreError, ModalitySlot, ParIntervals, StorageProfile,
+    WindowId,
 };
 
 use crate::engine::WarptileEngine;
@@ -23,6 +24,13 @@ pub enum CatalogMetaChange {
     },
     /// Pseudoautosomal regions.
     Par(ParIntervals),
+    /// Coordinate system and its pseudoautosomal regions.
+    CoordSystem {
+        /// Descriptor.
+        name: String,
+        /// Pseudoautosomal regions.
+        par: ParIntervals,
+    },
     /// Locus query policy.
     Policy(QueryPolicy),
     /// Static assay scope of a modality.
@@ -60,6 +68,10 @@ impl CatalogMetaChange {
                 snapshot.contig_kinds.insert(*contig, *kind) != Some(*kind)
             }
             Self::Par(par) => set(&mut snapshot.par, par),
+            Self::CoordSystem { name, par } => {
+                let renamed = set(&mut snapshot.coord_system, name);
+                set(&mut snapshot.par, par) || renamed
+            }
             Self::Policy(policy) => set(&mut snapshot.policy, policy),
             Self::AssayScope { modality, scope } => {
                 snapshot
@@ -108,6 +120,51 @@ impl WarptileEngine {
     /// Replaces the pseudoautosomal region (`PAR`) definitions.
     pub fn set_par_intervals(&mut self, par: ParIntervals) {
         self.change_catalog_meta(CatalogMetaChange::Par(par));
+    }
+
+    /// Pseudoautosomal regions of the store.
+    #[must_use]
+    pub const fn par_intervals(&self) -> &ParIntervals {
+        &self.staged.par
+    }
+
+    /// Descriptor of the store's coordinate system, `None` while it is not recorded.
+    #[must_use]
+    pub fn coord_system(&self) -> Option<&str> {
+        Some(self.staged.coord_system.as_str()).filter(|name| !name.is_empty())
+    }
+
+    /// Records the coordinate system of all alleles in the store and takes over its
+    /// pseudoautosomal regions. An assembly this crate does not know has none, unless they were set
+    /// with [`Self::set_par_intervals`] before.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if the store already has another coordinate system: alleles of
+    /// two assemblies cannot be compared.
+    pub fn set_coord_system(&mut self, descriptor: &str) -> Result<(), CoreError> {
+        if descriptor.is_empty() {
+            return Err(CoreError::Codec("empty coordinate system name".to_owned()));
+        }
+        match self.coord_system() {
+            Some(current) if current == descriptor => return Ok(()),
+            Some(current) => {
+                return Err(CoreError::Codec(format!(
+                    "the store uses coordinate system {current}; data of {descriptor} needs a store \
+                     of its own"
+                )));
+            }
+            None => {}
+        }
+        let par = if self.staged.par == ParIntervals::grch38() {
+            ParIntervals::of_assembly(descriptor).unwrap_or_default()
+        } else {
+            self.staged.par.clone()
+        };
+        self.change_catalog_meta(CatalogMetaChange::CoordSystem {
+            name: descriptor.to_owned(),
+            par,
+        });
+        Ok(())
     }
 
     /// Updates the locus query policy (`min_ref_band`, `min_dp`).

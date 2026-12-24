@@ -7,6 +7,7 @@ use noodles::vcf::header::record::value::map::{format, info};
 use warptile_core::{CoreError, ExtTagValue, GenotypeCall};
 
 use super::fields::{IntList, SampleFields};
+use super::notes::IngestNotes;
 use super::site::SiteContext;
 use crate::vcf_tags::{
     FORMAT_EXT_PREFIX, INFO_EXT_PREFIX, STANDARD_INFO_KEYS, fraction_to_u8, parse_svclaim_str,
@@ -188,19 +189,25 @@ pub(super) fn parse_u32_opt(key: &str, s: &str) -> Result<Option<u32>, CoreError
 }
 
 /// Parses `GQ`. Fractional values are rounded to the nearest integer and values above `255`
-/// saturate, because capsules store `GQ` in one byte.
+/// saturate, which `notes` counts, because capsules store `GQ` in one byte.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] for negative or non-numeric text.
-pub(super) fn parse_gq(s: &str) -> Result<Option<u8>, CoreError> {
+pub(super) fn parse_gq(s: &str, notes: &IngestNotes) -> Result<Option<u8>, CoreError> {
     if s.is_empty() || s == "." {
         return Ok(None);
     }
     if let Ok(v) = s.parse::<u32>() {
+        if v > u32::from(u8::MAX) {
+            notes.add_capped_gq();
+        }
         return Ok(Some(u8::try_from(v).unwrap_or(u8::MAX)));
     }
     match s.parse::<f64>() {
         Ok(f) if f.is_finite() && f >= 0.0 => {
+            if f.round() > 255.0 {
+                notes.add_capped_gq();
+            }
             let rounded = f.min(255.0).round();
             Ok(format!("{rounded:.0}").parse::<u8>().ok())
         }
@@ -299,7 +306,11 @@ fn info_entries(info_str: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] for malformed values or more subfields than `FORMAT` keys.
-pub(super) fn parse_sample_token(tok: &str, fmt: &FormatLayout) -> Result<SampleFields, CoreError> {
+pub(super) fn parse_sample_token(
+    tok: &str,
+    fmt: &FormatLayout,
+    notes: &IngestNotes,
+) -> Result<SampleFields, CoreError> {
     let mut out = SampleFields::default();
     for (idx, val) in tok.split(':').enumerate() {
         let Some(kind) = fmt.kinds.get(idx) else {
@@ -313,7 +324,7 @@ pub(super) fn parse_sample_token(tok: &str, fmt: &FormatLayout) -> Result<Sample
             }
             continue;
         }
-        apply_sample_subfield(&mut out, kind, val)?;
+        apply_sample_subfield(&mut out, kind, val, notes)?;
     }
     if out.gt.alleles.is_empty() {
         out.gt = GenotypeCall::diploid(None, None, false);
@@ -322,10 +333,15 @@ pub(super) fn parse_sample_token(tok: &str, fmt: &FormatLayout) -> Result<Sample
     Ok(out)
 }
 
-fn apply_sample_subfield(out: &mut SampleFields, kind: &Field, val: &str) -> Result<(), CoreError> {
+fn apply_sample_subfield(
+    out: &mut SampleFields,
+    kind: &Field,
+    val: &str,
+    notes: &IngestNotes,
+) -> Result<(), CoreError> {
     match kind {
         Field::Gt => out.gt = parse_gt_str(val)?,
-        Field::Gq => out.gq = parse_gq(val)?,
+        Field::Gq => out.gq = parse_gq(val, notes)?,
         Field::Dp => out.dp = parse_u32_opt("FORMAT/DP", val)?,
         Field::MinDp => out.min_dp = parse_u32_opt("FORMAT/MIN_DP", val)?,
         Field::Len => out.ref_block_len = parse_u32_opt("FORMAT/LEN", val)?,
