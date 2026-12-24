@@ -1,8 +1,11 @@
-//! Deterministic synthetic workload for benchmarking the billion-subject cascade.
+//! Deterministic synthetic workload for a micro-benchmark of the cascade kernel.
 //!
-//! One [`StripeCascadeBenchUnit`] models a single `65,536`-subject stripe; evaluating it
-//! [`warptile_core::BILLION_SUBJECT_STRIPES`] (`15,259`) times covers `1,000,013,824` (`~10^9`)
-//! humans across single-threaded and `rayon`-parallel execution modes.
+//! One [`StripeCascadeBenchUnit`] holds the prepared bitsets of a single random `65,536`-subject
+//! stripe at one locus. Every `run_*` method evaluates that same in-memory stripe repeatedly, so
+//! the numbers describe the `ANDNOT` kernel on warm caches only. They include no storage, decoding,
+//! or distinct cohort data and are not a measurement of a query over that many people;
+//! [`warptile_core::BILLION_SUBJECT_STRIPES`] repetitions merely process as many bitset slots as
+//! `10^9` subjects would need.
 
 use std::hint::black_box;
 
@@ -43,11 +46,11 @@ impl SplitMix64 {
     }
 }
 
-/// Aggregate counts over many evaluated stripes.
+/// Counts summed over repeated evaluations of one stripe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CohortTotals {
-    /// Number of stripes evaluated.
-    pub stripes: u64,
+    /// Number of evaluations of the synthetic stripe (not of distinct stripes).
+    pub stripe_evaluations: u64,
     /// Summed `ALT` allele count.
     pub ac: CohortCount,
     /// Summed non-star allele number.
@@ -59,7 +62,7 @@ pub struct CohortTotals {
 impl Default for CohortTotals {
     fn default() -> Self {
         Self {
-            stripes: 0,
+            stripe_evaluations: 0,
             ac: CohortCount(0),
             an_non_star: CohortCount(0),
             callable_subjects: CohortCount(0),
@@ -69,7 +72,7 @@ impl Default for CohortTotals {
 
 impl CohortTotals {
     fn absorb_counts(&mut self, counts: CascadeCounts) -> Result<(), CoreError> {
-        self.stripes = self.stripes.saturating_add(1);
+        self.stripe_evaluations = self.stripe_evaluations.saturating_add(1);
         self.ac = add(self.ac, counts.ac)?;
         self.an_non_star = add(self.an_non_star, counts.an_non_star)?;
         self.callable_subjects = add(self.callable_subjects, counts.callable_subjects)?;
@@ -78,7 +81,9 @@ impl CohortTotals {
 
     fn combine(self, other: Self) -> Result<Self, CoreError> {
         Ok(Self {
-            stripes: self.stripes.saturating_add(other.stripes),
+            stripe_evaluations: self
+                .stripe_evaluations
+                .saturating_add(other.stripe_evaluations),
             ac: add(self.ac, other.ac.0)?,
             an_non_star: add(self.an_non_star, other.an_non_star.0)?,
             callable_subjects: add(self.callable_subjects, other.callable_subjects.0)?,
@@ -86,7 +91,7 @@ impl CohortTotals {
     }
 }
 
-/// A self-contained synthetic stripe workload (config + per-modality inputs).
+/// One synthetic stripe at one locus (config + per-modality inputs), evaluated repeatedly.
 #[derive(Debug, Clone)]
 pub struct StripeCascadeBenchUnit {
     /// Locus configuration.
@@ -140,7 +145,7 @@ impl StripeCascadeBenchUnit {
         evaluate_stripe_cascade(&self.config, &self.inputs)
     }
 
-    /// Single-threaded register-fused scalar cohort run over `stripes` stripes.
+    /// Evaluates the stripe `stripes` times on one thread with the register-fused scalar kernel.
     ///
     /// # Errors
     /// Propagates [`evaluate_stripe_cascade_counts`] errors or [`CoreError::IntegerOverflow`].
@@ -154,7 +159,8 @@ impl StripeCascadeBenchUnit {
         Ok(totals)
     }
 
-    /// Data-parallel (`rayon`) register-fused scalar cohort run over `stripes` stripes.
+    /// Evaluates the stripe `stripes` times across `rayon` threads with the register-fused scalar
+    /// kernel.
     ///
     /// # Errors
     /// Propagates [`evaluate_stripe_cascade_counts`] errors or [`CoreError::IntegerOverflow`].
@@ -172,8 +178,7 @@ impl StripeCascadeBenchUnit {
             .try_reduce(CohortTotals::default, CohortTotals::combine)
     }
 
-    /// Evaluates the cohort over `stripes` stripes (accelerated via the register-fused counts
-    /// kernel).
+    /// Alias of [`Self::run_cohort_counts`].
     ///
     /// # Errors
     /// Propagates [`Self::run_cohort_counts`] errors.
@@ -189,7 +194,7 @@ impl StripeCascadeBenchUnit {
         self.run_cohort_counts(stripes)
     }
 
-    /// Evaluates the full `10^9`-subject workload (`15,259` stripes) on one thread.
+    /// Repeats the stripe `15,259` times on one thread (as many bitset slots as `10^9` subjects).
     ///
     /// # Errors
     /// Propagates [`Self::run_cohort_counts`] errors.
@@ -197,7 +202,7 @@ impl StripeCascadeBenchUnit {
         self.run_cohort_counts(BILLION_SUBJECT_STRIPES)
     }
 
-    /// Evaluates the full `10^9`-subject workload (`15,259` stripes) across all `rayon` threads.
+    /// Repeats the stripe `15,259` times across all `rayon` threads.
     ///
     /// # Errors
     /// Propagates [`Self::run_cohort_counts_parallel`] errors.

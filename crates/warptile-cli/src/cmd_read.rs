@@ -246,8 +246,8 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
     }))
 }
 
-/// Executes `warptile bench` running an in-process [`StripeCascadeBenchUnit`] cascade workload
-/// across all `rayon` worker threads by default (or single-threaded with `--single-thread`), or a
+/// Executes `warptile bench`: a cascade-kernel micro-benchmark that repeats one synthetic
+/// in-memory stripe ([`StripeCascadeBenchUnit`]) across all `rayon` worker threads by default (or single-threaded with `--single-thread`), or a
 /// Tier D object-store `GetRange` latency benchmark when `--store` is provided.
 ///
 /// # Errors
@@ -264,19 +264,22 @@ pub async fn run_bench(args: &BenchArgs) -> Result<serde_json::Value, CoreError>
         unit.run_cohort_counts_parallel(args.stripes)?
     };
     let elapsed = started.elapsed();
-    let subjects_evaluated = u64::from(args.stripes).saturating_mul(u64::from(STRIPE_WIDTH));
+    let subject_slots = u64::from(args.stripes).saturating_mul(u64::from(STRIPE_WIDTH));
     let elapsed_secs = elapsed.as_secs_f64();
     let elapsed_ms = elapsed_secs * 1_000.0;
-    let gelem_per_sec = compute_gelem_per_sec(subjects_evaluated, elapsed_secs);
+    let gelem_per_sec = compute_gelem_per_sec(subject_slots, elapsed_secs);
     let execution_mode = if args.single_thread {
         "single_thread"
     } else {
         "rayon_parallel"
     };
     Ok(json!({
+        "benchmark": "cascade_kernel_micro",
+        "description": "repeats one synthetic in-memory stripe; not a query over a real cohort",
         "execution_mode": execution_mode,
-        "stripes": totals.stripes,
-        "subjects_evaluated": subjects_evaluated,
+        "distinct_stripes": 1,
+        "stripe_evaluations": totals.stripe_evaluations,
+        "subject_slots_processed": subject_slots,
         "modalities": args.modalities.clamp(1, 8),
         "carrier_permille": args.carrier_permille,
         "elapsed_ms": elapsed_ms,

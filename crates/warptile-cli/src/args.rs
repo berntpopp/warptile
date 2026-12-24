@@ -44,7 +44,7 @@ pub enum Command {
     Compact(CompactArgs),
     /// Inspect manifest snapshot sequence, stripe stats, capsule count, and `.blob` packs.
     Inspect(InspectArgs),
-    /// Run an in-process `StripeCascadeBenchUnit` cascade micro-benchmark.
+    /// Run a cascade-kernel micro-benchmark that repeats one synthetic in-memory stripe.
     Bench(BenchArgs),
     /// Compute compressive multi-trait batch Polygenic Risk Scores (`X · W`) over `.wtl` tiles.
     Prs(crate::args_analytics::PrsArgs),
@@ -344,7 +344,7 @@ pub struct InspectArgs {
 /// Arguments for `warptile bench`.
 #[derive(Debug, Args)]
 pub struct BenchArgs {
-    /// Number of 65,536-subject stripes to evaluate (`15259` = `10^9` humans).
+    /// How often to evaluate the synthetic 65,536-subject stripe (`15259` = `10^9` slots).
     #[arg(long, default_value_t = 100)]
     pub stripes: u32,
     /// Number of whole-genome modalities (`1..=8`).
