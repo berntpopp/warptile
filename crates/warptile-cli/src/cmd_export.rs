@@ -22,6 +22,7 @@ use crate::args_export::{ExportArgs, ExportFormatArg};
 use crate::cmd_export_vcz::run_export_vcz;
 use crate::cmd_write::open_store_for_read;
 use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query};
+use crate::count_basis::{state_basis, warn_about_basis};
 use crate::output::{OutputFile, is_stdout};
 use crate::store_meta::StoreMeta;
 
@@ -45,6 +46,7 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
     check_options(args)?;
     let (mut engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
     count_every_call(&mut engine);
+    warn_about_basis(&engine, false);
     let cryptor: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     if args.callset_id.is_some() && !engine.storage_profile().is_locus_only() {
@@ -53,7 +55,7 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
         meta.ensure_alleles_loaded()?;
         meta.ensure_samples_loaded()?;
     }
-    match (args.format, args.callset_id) {
+    let mut status = match (args.format, args.callset_id) {
         (ExportFormatArg::Vcf | ExportFormatArg::Bcf, Some(cid)) => {
             export_callset(&engine, &meta, cryptor, args, CallsetId(cid)).await
         }
@@ -61,7 +63,9 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
         (ExportFormatArg::ArrowJson, _) => export_arrow_json(&engine, &meta, cryptor, args).await,
         (ExportFormatArg::Pgen, _) => export_pgen(&engine, &meta, args),
         (ExportFormatArg::Vcz, _) => run_export_vcz(&engine, &meta, args),
-    }
+    }?;
+    state_basis(&engine, &mut status);
+    Ok(status)
 }
 
 /// Rejects options that the chosen format would otherwise ignore.

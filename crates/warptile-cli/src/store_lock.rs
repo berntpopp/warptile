@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use tempfile::NamedTempFile;
 use warptile_capsule::FileEnvelopeKeyring;
-use warptile_core::CoreError;
+use warptile_core::{CoreError, crash_point};
 
 use crate::args::StoreAccessArgs;
 
@@ -45,7 +45,6 @@ pub fn acquire_write_lock(store_dir: &Path) -> Result<StoreWriteLock, CoreError>
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] on unexpected OS lock errors.
-#[allow(dead_code)]
 pub fn try_acquire_write_lock(store_dir: &Path) -> Result<Option<StoreWriteLock>, CoreError> {
     let file = open_write_lock_file(store_dir)?;
     match file.try_lock() {
@@ -154,6 +153,7 @@ pub fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> Result<(), CoreEr
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|e| CoreError::Storage(format!("create {}: {e}", parent.display())))?;
+    crash_point();
     let mut tmp = NamedTempFile::new_in(parent).map_err(|e| {
         CoreError::Storage(format!("create temp file in {}: {e}", parent.display()))
     })?;
@@ -169,6 +169,7 @@ pub fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> Result<(), CoreEr
             target_path.display()
         ))
     })?;
+    crash_point();
     tmp.persist(target_path).map_err(|e| {
         CoreError::Storage(format!("persist {}: {}", target_path.display(), e.error))
     })?;
