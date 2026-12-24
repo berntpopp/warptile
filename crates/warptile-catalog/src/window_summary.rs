@@ -1,0 +1,399 @@
+//! Stored per-allele counts of one window (`.wsum`), so that summarizing a compacted region needs
+//! no genotypes.
+//!
+//! A summary holds what [`WarptileEngine::query_window_summary`] returned when it was written. It
+//! never changes an answer: it carries a digest of every input of that query, and a reader whose
+//! inputs differ evaluates the genotypes instead. The layout is specified in
+//! `docs/spec/wtl-supertile-v1.md`.
+
+use std::collections::HashMap;
+
+use sha2::{Digest as _, Sha256};
+use warptile_core::wire::{WireCursor, WireWriter};
+use warptile_core::{
+    AlleleUid, AssayScope, ContigPloidyKind, CoreError, ModalitySlot, PrecedenceOrder,
+    SexKaryotype, SubjectStripeId, VariantClass, WindowId,
+};
+
+use crate::engine::WarptileEngine;
+use crate::frame::{decode_frame, encode_frame, len_u64, sha256_bytes, to_usize};
+use crate::manifest::WindowSummaryRef;
+use crate::query::QueryContext;
+use crate::query_bits::{Bits, words_for};
+use crate::query_region::{RegionSiteSummary, SiteCounts};
+
+/// Frame magic of a window summary.
+pub const MAGIC_WINDOW_SUMMARY_V1: [u8; 8] = *b"WSUM\x01\x00\x00\x00";
+/// Version of the genotype evaluation. Increase it whenever a count or statistic changes for the
+/// same stored data; summaries of other versions are ignored.
+const EVALUATION_VERSION: u32 = 1;
+const ZSTD_LEVEL: i32 = 3;
+const MAX_BODY_BYTES: usize = 1 << 28;
+
+/// Digest identifying a list of alleles, in order.
+#[must_use]
+pub fn allele_list_digest<'a>(alleles: impl IntoIterator<Item = &'a AlleleUid>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for uid in alleles {
+        hasher.update(uid.to_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// The subjects registered in one stripe when the summary was written, as a bit mask. Subjects
+/// registered later have no data in the summarized tiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StripeSubjects {
+    stripe: SubjectStripeId,
+    words: Vec<u64>,
+}
+
+/// Counts of every allele of one window; see the module documentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSummary {
+    inputs: [u8; 32],
+    alleles: [u8; 32],
+    /// Digest of the alleles that were to be listed even without carriers.
+    listed: [u8; 32],
+    /// Bit per modality present in the summarized tiles.
+    modalities: u8,
+    subjects: Vec<StripeSubjects>,
+    /// Distinct counts; most alleles are rare and share them with others.
+    distinct: Vec<SiteCounts>,
+    /// Index into `distinct` per allele.
+    row_of: Vec<u32>,
+}
+
+impl WindowSummary {
+    /// Whether the summary covers exactly the alleles behind `digest`, see
+    /// [`allele_list_digest`]. Alleles are ordered by position, then identifier.
+    #[must_use]
+    pub fn covers(&self, digest: &[u8; 32]) -> bool {
+        self.alleles == *digest
+    }
+
+    /// Whether the summary was written for the listed alleles behind `digest`.
+    pub(crate) fn lists(&self, digest: &[u8; 32]) -> bool {
+        self.listed == *digest
+    }
+
+    /// The distinct counts, referred to by [`WindowSummary::rows`].
+    #[must_use]
+    pub fn distinct(&self) -> &[SiteCounts] {
+        &self.distinct
+    }
+
+    /// Index into [`WindowSummary::distinct`] of each allele.
+    #[must_use]
+    pub fn rows(&self) -> &[u32] {
+        &self.row_of
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        let mut w = WireWriter::with_capacity(256 + self.row_of.len().saturating_mul(2));
+        w.write_raw(&self.inputs);
+        w.write_raw(&self.alleles);
+        w.write_raw(&self.listed);
+        w.write_u8(self.modalities);
+        w.write_varint_u64(len_u64(self.subjects.len(), "summary stripes")?);
+        for s in &self.subjects {
+            w.write_u32(s.stripe.0);
+            w.write_varint_u64(len_u64(s.words.len(), "summary subject words")?);
+            for &word in &s.words {
+                w.write_u64(word);
+            }
+        }
+        w.write_varint_u64(len_u64(self.distinct.len(), "summary distinct counts")?);
+        for counts in &self.distinct {
+            for value in counts.counts() {
+                w.write_varint_u64(value);
+            }
+            w.write_u64(counts.hwe_mid_p.to_bits());
+        }
+        w.write_varint_u64(len_u64(self.row_of.len(), "summary alleles")?);
+        for &row in &self.row_of {
+            w.write_varint_u64(u64::from(row));
+        }
+        let raw = w.into_bytes();
+        let packed = zstd::bulk::compress(&raw, ZSTD_LEVEL)
+            .map_err(|e| CoreError::Codec(format!("compress window summary: {e}")))?;
+        let mut body = WireWriter::with_capacity(packed.len().saturating_add(8));
+        body.write_u64(len_u64(raw.len(), "window summary length")?);
+        body.write_raw(&packed);
+        encode_frame(MAGIC_WINDOW_SUMMARY_V1, body.as_slice())
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let mut body = WireCursor::new(decode_frame(MAGIC_WINDOW_SUMMARY_V1, bytes)?);
+        let raw_len = to_usize(body.read_u64()?, "window summary length")?;
+        if raw_len > MAX_BODY_BYTES {
+            return Err(CoreError::Codec(format!(
+                "window summary of {raw_len} bytes exceeds the limit of {MAX_BODY_BYTES}"
+            )));
+        }
+        let packed = body.read_slice(body.remaining())?;
+        let raw = zstd::bulk::decompress(packed, raw_len)
+            .map_err(|e| CoreError::Codec(format!("decompress window summary: {e}")))?;
+        let mut r = WireCursor::new(&raw);
+        // Every element takes at least one byte, which bounds the allocations below.
+        let read_len = |r: &mut WireCursor<'_>| -> Result<usize, CoreError> {
+            let len = to_usize(r.read_varint_u64()?, "window summary count")?;
+            if len > r.remaining() {
+                return Err(CoreError::Codec("window summary is truncated".to_owned()));
+            }
+            Ok(len)
+        };
+        let inputs = r.read_array()?;
+        let alleles = r.read_array()?;
+        let listed = r.read_array()?;
+        let modalities = r.read_u8()?;
+        let mut subjects = Vec::new();
+        for _ in 0..read_len(&mut r)? {
+            let stripe = SubjectStripeId(r.read_u32()?);
+            let words = (0..read_len(&mut r)?)
+                .map(|_| r.read_u64())
+                .collect::<Result<_, _>>()?;
+            subjects.push(StripeSubjects { stripe, words });
+        }
+        let mut distinct = Vec::with_capacity(read_len(&mut r)?);
+        for _ in 0..distinct.capacity() {
+            let mut counts = [0_u64; SiteCounts::FIELDS];
+            for value in &mut counts {
+                *value = r.read_varint_u64()?;
+            }
+            distinct.push(SiteCounts::new(counts, f64::from_bits(r.read_u64()?)));
+        }
+        let mut row_of = Vec::with_capacity(read_len(&mut r)?);
+        for _ in 0..row_of.capacity() {
+            let row = r.read_varint_u64()?;
+            let known = usize::try_from(row).is_ok_and(|i| i < distinct.len());
+            row_of.push(u32::try_from(row).ok().filter(|_| known).ok_or_else(|| {
+                CoreError::Codec(format!("window summary refers to missing counts {row}"))
+            })?);
+        }
+        if !r.is_eof() {
+            return Err(CoreError::Codec(
+                "window summary has trailing bytes".to_owned(),
+            ));
+        }
+        Ok(Self {
+            inputs,
+            alleles,
+            listed,
+            modalities,
+            subjects,
+            distinct,
+            row_of,
+        })
+    }
+}
+
+impl WarptileEngine {
+    /// The stored summary of `window`, if there is one and it still equals what
+    /// [`WarptileEngine::query_window_summary`] would return for `class`.
+    ///
+    /// # Errors
+    /// Returns object-store or decoding errors.
+    pub fn window_summary(
+        &self,
+        window: WindowId,
+        class: VariantClass,
+    ) -> Result<Option<WindowSummary>, CoreError> {
+        let ctx = self.query_context();
+        let Some(WindowSummaryRef {
+            object_key,
+            byte_len,
+        }) = ctx.partitions.window_summary(window)
+        else {
+            return Ok(None);
+        };
+        let bytes = ctx
+            .tile_cache
+            .fetch_range_tracked(object_key, 0..*byte_len)?;
+        let summary = WindowSummary::decode(&bytes)?;
+        let order = PrecedenceOrder::default_for_class(class);
+        let now = inputs_digest(ctx, window, order, summary.modalities, &summary.subjects)?;
+        Ok((now == Some(summary.inputs)).then_some(summary))
+    }
+
+    /// Evaluates `window` and encodes its summary; `None` while the window has uncompacted data.
+    pub(crate) fn build_window_summary(
+        &self,
+        window: WindowId,
+        listed: &[AlleleUid],
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        let ctx = self.query_context();
+        let mut modalities = 0_u8;
+        let mut subjects = Vec::new();
+        for stripe in ctx.stripes_in_window(window) {
+            let (Some(vector), Some(tile)) = (
+                ctx.vectors.get(&stripe),
+                ctx.partitions.tile_stripe_ref(window, stripe),
+            ) else {
+                return Ok(None);
+            };
+            let mut known = vector.registered_subjects.clone();
+            for active in &vector.active_by_modality {
+                known.or_inplace(active);
+            }
+            let words = Bits::from_bitmap(words_for(&known), &known)
+                .as_words()
+                .to_vec();
+            subjects.push(StripeSubjects { stripe, words });
+            for entry in ctx.tile_cache.get_or_load_view(tile)?.section_directory()? {
+                modalities |= entry.modality.bit();
+            }
+        }
+        let class = VariantClass::Snv;
+        let order = PrecedenceOrder::default_for_class(class);
+        let Some(inputs) = inputs_digest(ctx, window, order, modalities, &subjects)? else {
+            return Ok(None);
+        };
+        let rows = self.query_window_summary(window, &(0..u32::MAX), class, listed)?;
+        let mut index: HashMap<([u64; SiteCounts::FIELDS], u64), u32> = HashMap::new();
+        let mut distinct = Vec::new();
+        let mut row_of = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let counts = row.site_counts();
+            let next = u32::try_from(distinct.len()).unwrap_or(u32::MAX);
+            let key = (counts.counts(), counts.hwe_mid_p.to_bits());
+            row_of.push(*index.entry(key).or_insert_with(|| {
+                distinct.push(counts);
+                next
+            }));
+        }
+        let summary = WindowSummary {
+            inputs,
+            alleles: allele_list_digest(rows.iter().map(|r: &RegionSiteSummary| &r.allele_uid)),
+            listed: allele_list_digest(listed),
+            modalities,
+            subjects,
+            distinct,
+            row_of,
+        };
+        summary.encode().map(Some)
+    }
+}
+
+/// Digest of everything that the counts of `window` depend on, for a scan of `modalities` with
+/// `order`. `None` if a summary cannot apply: some data is uncompacted, or a stripe is not in
+/// `subjects`.
+fn inputs_digest(
+    ctx: QueryContext<'_>,
+    window: WindowId,
+    order: PrecedenceOrder,
+    modalities: u8,
+    subjects: &[StripeSubjects],
+) -> Result<Option<[u8; 32]>, CoreError> {
+    let mut w = WireWriter::with_capacity(1024);
+    w.write_u32(EVALUATION_VERSION);
+    w.write_u16(window.contig.0);
+    w.write_u32(window.window_idx);
+    w.write_u8(ctx.policy.min_ref_band as u8);
+    w.write_u32(ctx.policy.min_dp);
+    let (kind, sex_regions) = match ctx.manifest.contig_kind(window.contig) {
+        ContigPloidyKind::Autosome => (0, None),
+        ContigPloidyKind::ChrX => (1, Some(&ctx.manifest.par.x_par)),
+        ContigPloidyKind::ChrY => (2, Some(&ctx.manifest.par.y_par)),
+        ContigPloidyKind::Mitochondrial => (3, None),
+    };
+    w.write_u8(kind);
+    write_intervals(&mut w, sex_regions.into_iter().flatten().copied())?;
+    for modality in order.0 {
+        if modalities & modality.bit() != 0 {
+            write_modality_filters(&mut w, ctx, window, modality)?;
+        }
+    }
+    let stripes = ctx.stripes_in_window(window);
+    if stripes.len() != subjects.len() {
+        return Ok(None);
+    }
+    for (stripe, known) in stripes.into_iter().zip(subjects) {
+        let (Some(vector), Some(tile)) = (
+            ctx.vectors.get(&stripe),
+            ctx.partitions.tile_stripe_ref(window, stripe),
+        ) else {
+            return Ok(None);
+        };
+        if stripe != known.stripe || ctx.wal.has_entries(window, stripe) {
+            return Ok(None);
+        }
+        w.write_u32(stripe.0);
+        w.write_str_u32(&tile.object_key)?;
+        for modality in ModalitySlot::ALL {
+            let active = vector.effective_active(modality);
+            let active = Bits::from_bitmap(known.words.len(), &active);
+            for (&now, &then) in active.as_words().iter().zip(&known.words) {
+                w.write_u64(now & then);
+            }
+        }
+        if sex_regions.is_some()
+            && let Some(karyotypes) = ctx.partitions.stripe_karyotypes(stripe)
+        {
+            for (local, &karyotype) in karyotypes {
+                let word = known.words.get(usize::from(local.0 >> 6));
+                if word.is_some_and(|w| w >> (local.0 & 63) & 1 == 1) {
+                    w.write_u16(local.0);
+                    w.write_u8(karyotype_code(karyotype));
+                }
+            }
+        }
+    }
+    Ok(Some(sha256_bytes(w.as_slice())))
+}
+
+/// Assay scope and site filters of `modality` as far as they concern `window`.
+fn write_modality_filters(
+    w: &mut WireWriter,
+    ctx: QueryContext<'_>,
+    window: WindowId,
+    modality: ModalitySlot,
+) -> Result<(), CoreError> {
+    w.write_u8(modality.as_u8());
+    match ctx.manifest.assay_scope(modality) {
+        AssayScope::FullGenome => w.write_u8(0),
+        AssayScope::Empty => w.write_u8(1),
+        AssayScope::Intervals(intervals) => {
+            w.write_u8(2);
+            let (start, end) = (window.start_pos_0based(), window.end_pos_0based());
+            let here = intervals.iter().filter(|&&(contig, s, e)| {
+                contig == window.contig && u64::from(s) < end && u64::from(e) > start
+            });
+            write_intervals(w, here.map(|&(_, s, e)| (s, e)))?;
+        }
+    }
+    let Some(qc) = ctx.manifest.qc_states.get(&(window, modality)) else {
+        w.write_u8(0);
+        return Ok(());
+    };
+    w.write_u8(1);
+    write_intervals(w, qc.mappability_fail.iter().copied())?;
+    for positions in [&qc.site_fail, &qc.resolution_pass] {
+        write_intervals(w, positions.iter().map(|&p| (p, p)))?;
+    }
+    Ok(())
+}
+
+fn write_intervals(
+    w: &mut WireWriter,
+    intervals: impl Iterator<Item = (u32, u32)>,
+) -> Result<(), CoreError> {
+    let intervals: Vec<(u32, u32)> = intervals.collect();
+    w.write_u64(len_u64(intervals.len(), "summary input intervals")?);
+    for (start, end) in intervals {
+        w.write_u32(start);
+        w.write_u32(end);
+    }
+    Ok(())
+}
+
+const fn karyotype_code(karyotype: SexKaryotype) -> u8 {
+    match karyotype {
+        SexKaryotype::XX => 1,
+        SexKaryotype::XY => 2,
+        SexKaryotype::XO => 3,
+        SexKaryotype::XXY => 4,
+        SexKaryotype::XYY => 5,
+        SexKaryotype::Unknown => 0,
+    }
+}

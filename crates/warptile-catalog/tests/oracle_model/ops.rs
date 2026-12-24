@@ -172,6 +172,8 @@ pub enum Op {
         stripe_idx: usize,
         force: bool,
     },
+    /// Compacts every stripe and stores window summaries, which later operations may outdate.
+    WriteSummaries,
     Flush,
 }
 
@@ -396,6 +398,7 @@ pub fn arb_op() -> impl Strategy<Value = Op> {
             stripe_idx,
             force,
         }),
+        2 => Just(Op::WriteSummaries),
         2 => Just(Op::Flush),
     ]
 }

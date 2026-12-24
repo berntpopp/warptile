@@ -526,6 +526,7 @@ fn build_tile_state_ref(
         folded_lsn,
         byte_len,
         aux_needed_for_an,
+        window_summary: None,
     })
 }
 

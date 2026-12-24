@@ -20,7 +20,15 @@ use crate::partitions::CatalogPartitions;
 /// Default minimum age before an object this engine did not supersede may be deleted.
 pub const DEFAULT_GC_GRACE: Duration = Duration::from_hours(24);
 
-const DATA_KINDS: [&str; 6] = ["tiles", "columns", "annotations", "vectors", "wal", "packs"];
+const DATA_KINDS: [&str; 7] = [
+    "tiles",
+    "summaries",
+    "columns",
+    "annotations",
+    "vectors",
+    "wal",
+    "packs",
+];
 
 impl WarptileEngine {
     /// Deletes unreferenced objects under `data/`.

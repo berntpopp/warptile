@@ -362,6 +362,7 @@ fn scrub_one_loaded_tile(
                 folded_lsn,
                 byte_len,
                 aux_needed_for_an,
+                window_summary: None,
             },
             wtl_bytes: Bytes::from(wtl_vec),
             aux_col_bytes,

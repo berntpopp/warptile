@@ -28,6 +28,7 @@ pub async fn assert_full_equivalence(
     assert_loci_and_witnesses(engine, oracle, universe, step_ctx);
     assert_consequences(engine, oracle, step_ctx);
     super::assert_analytics::assert_region_summaries(engine, oracle, universe, step_ctx);
+    super::assert_analytics::assert_window_summaries(engine, universe, step_ctx);
     assert_detached_columns(engine, oracle, universe, step_ctx).await;
     assert_stripes_and_callsets(engine, oracle, universe, step_ctx).await;
 }

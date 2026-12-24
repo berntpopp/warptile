@@ -45,6 +45,18 @@ pub struct StripeStateRef {
     /// `aux`; `Some(false)` allows `query_locus_an` to skip `.wtl.col` completely.
     #[serde(default)]
     pub aux_needed_for_an: Option<bool>,
+    /// Stored summary of the whole window, kept by one of its stripes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_summary: Option<WindowSummaryRef>,
+}
+
+/// Reference to a stored `.wsum` summary, see [`crate::WindowSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSummaryRef {
+    /// Object key.
+    pub object_key: String,
+    /// Object length in bytes.
+    pub byte_len: u64,
 }
 
 impl StripeStateRef {
