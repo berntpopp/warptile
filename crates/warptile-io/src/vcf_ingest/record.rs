@@ -296,7 +296,12 @@ fn emit_alt_record(
     }
     if dosage > 0
         && partition == PartitionKind::GermlineDiploid
-        && let Some(span) = compute_spanning_deletion(site, alt, fields.gt.is_hom_alt(alt_idx))
+        && let Some(span) = compute_spanning_deletion(
+            site,
+            alt,
+            fields.gt.is_hom_alt(alt_idx),
+            fields.gt.called_ploidy(),
+        )
     {
         capsule.spanning_deletions.push(span);
     }

@@ -225,6 +225,7 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
                 end_0based_excl: rare_pos(450) + 15,
                 is_hom: local == 0,
                 origin_allele: snv_uid(rare_pos(450) - 10, b"T"),
+                called_ploidy: None,
             });
         }
         if local == 3 {

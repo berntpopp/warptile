@@ -16,13 +16,12 @@ use warptile_codec::{
 };
 use warptile_core::wire::WireCursor;
 use warptile_core::{
-    CallabilityBand, ContigId, CoreError, LocalSubjectId, ModalitySlot, PloidyException,
-    SubjectStripeId, WindowId,
+    CallabilityBand, ContigId, CoreError, ModalitySlot, SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
     FLAG_SOMATIC, LocusSectionSlice, PloidyEntry, SECTION_SUBTOC_LEN_U32, SectionDirEntry,
     SectionSubToc, SiteBlockKind, SiteBlockRange, SitePosting, StripeBitset, WbsiSubblockRange,
-    plan_locus_leaf_ranges, plan_rare_site_block_range,
+    plan_locus_leaf_ranges, plan_rare_site_block_range, read_ploidy,
 };
 
 use crate::facts::covers;
@@ -255,6 +254,7 @@ impl QueryContext<'_> {
                 inferred_het: tail.inferred_het,
                 inferred_hom: tail.inferred_hom,
                 ploidy: tail.ploidy,
+                star_ploidy: tail.star_ploidy,
                 sites: decode_site_postings_from_blocks(&req.site_blocks, &fetched)?,
             };
             slices.push((entry.modality, slice));
@@ -411,6 +411,7 @@ struct TailEvidence {
     inferred_het: Bitmap,
     inferred_hom: Bitmap,
     ploidy: Vec<PloidyEntry>,
+    star_ploidy: Vec<PloidyEntry>,
 }
 
 fn decode_tail_stars_and_ploidy(
@@ -445,24 +446,16 @@ fn decode_tail_stars_and_ploidy(
         }
     }
 
-    let ploidy_count = to_usize(u64::from(cur.read_u32()?), "ploidy exception count")?;
-    for _ in 0..ploidy_count {
-        let local = LocalSubjectId(cur.read_u16()?);
-        let start = cur.read_u32()?;
-        let end = cur.read_u32()?;
-        let exception = match cur.read_u8()? {
-            0 => PloidyException::ZeroCopy,
-            1 => PloidyException::Haploid,
-            2 => PloidyException::Diploid,
-            other => {
-                return Err(CoreError::Codec(format!(
-                    "invalid ploidy exception {other}"
-                )));
-            }
-        };
-        if covers(start, end, pos_0based) {
-            out.ploidy.push(PloidyEntry { local, exception });
+    read_ploidy(&mut cur, |p, stars_only| {
+        if covers(p.start_0based, p.end_0based_excl, pos_0based) {
+            let (local, exception) = (p.local, p.exception);
+            let list = if stars_only {
+                &mut out.star_ploidy
+            } else {
+                &mut out.ploidy
+            };
+            list.push(PloidyEntry { local, exception });
         }
-    }
+    })?;
     Ok(out)
 }

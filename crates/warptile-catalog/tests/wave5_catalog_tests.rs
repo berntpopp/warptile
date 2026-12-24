@@ -160,6 +160,7 @@ fn build_multi_window_facts(
                     end_0based_excl: pos.saturating_add(120),
                     is_hom: false,
                     origin_allele: del_origin,
+                    called_ploidy: None,
                 }));
             }
         }
@@ -493,6 +494,7 @@ fn waux_v4_lossless_roundtrip_and_compression_vs_v3() {
             end_0based_excl: 655_950,
             is_hom: local % 9 == 0,
             origin_allele: uid_del,
+            called_ploidy: None,
         });
     }
     aux.band0_intervals

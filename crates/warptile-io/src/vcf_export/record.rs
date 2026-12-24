@@ -12,7 +12,7 @@ use noodles::vcf::header::record::value::map::{Contig, Filter, Info as HeaderInf
 use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
 use noodles::vcf::variant::record_buf::info::field::value::Array as InfoArray;
 use noodles::vcf::variant::record_buf::{AlternateBases, Filters, Ids, Info, RecordBuf};
-use warptile_capsule::WarpCapsuleData;
+use warptile_capsule::{CapsuleMode, WarpCapsuleData};
 use warptile_core::{
     AllelePayload, CapsuleVariantRecord, ContigId, CoreError, ExtTagValue, LocusAnchor,
     PartitionKind, ReferenceBlockInterval, SvClaim,
@@ -98,7 +98,8 @@ pub(super) fn build_capsule_record_bufs(
     for (_, _, _, event) in timeline {
         let rec_buf = match event {
             ExportEvent::VariantGroup(recs) => {
-                variant_group_to_record_buf(&recs, header, &names, options, has_sample)?
+                let sample = has_sample.then(|| is_quantized(data));
+                variant_group_to_record_buf(&recs, header, &names, options, sample)?
             }
             ExportEvent::RefBlock(block) => {
                 ref_block_to_record_buf(block, header, &names, is_vcf45, has_sample)?
@@ -107,6 +108,11 @@ pub(super) fn build_capsule_record_bufs(
         out.push(rec_buf);
     }
     Ok(out)
+}
+
+/// Whether `data` holds rounded or capped quality values.
+pub(super) fn is_quantized(data: &WarpCapsuleData) -> bool {
+    data.mode == CapsuleMode::QuantizedBiobank
 }
 
 /// Whether reference blocks are written with `FORMAT/LEN`.
@@ -178,12 +184,14 @@ pub(super) fn linear_locus_of(anchor: &LocusAnchor) -> Option<(ContigId, u32, u3
     }
 }
 
+/// One line of `recs`, with a sample column if `sample_quantized` tells whether its values are
+/// quantized.
 pub(super) fn variant_group_to_record_buf(
     recs: &[&CapsuleVariantRecord],
     header: &vcf::Header,
     contigs: &HeaderContigNames<'_>,
     options: VcfExportOptions,
-    has_sample: bool,
+    sample_quantized: Option<bool>,
 ) -> Result<RecordBuf, CoreError> {
     let primary = recs
         .first()
@@ -228,7 +236,7 @@ pub(super) fn variant_group_to_record_buf(
     builder = builder.set_info(build_variant_info(
         primary, pos_0based, ref_len, header, &alt_map,
     ));
-    if has_sample {
+    if let Some(quantized) = sample_quantized {
         let samples = build_variant_sample(
             recs,
             primary,
@@ -238,6 +246,7 @@ pub(super) fn variant_group_to_record_buf(
                 alts: &alt_map,
                 total_alts,
                 lists_all_alts: false,
+                quantized,
             },
         )?;
         builder = builder.set_samples(samples);

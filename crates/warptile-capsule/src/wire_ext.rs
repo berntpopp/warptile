@@ -4,7 +4,7 @@
 //! integers use unsigned LEB128; signed deltas use `ZigZag` mapping.
 
 use warptile_core::wire::{WireCursor, WireWriter};
-use warptile_core::{AlleleUid, CoreError, ExtTagValue};
+use warptile_core::{AlleleUid, CoreError, ExtTagValue, SpanningDeletionInterval};
 
 /// Converts a `usize` length to `u64` for varint framing.
 pub(crate) fn len_u64(len: usize) -> Result<u64, CoreError> {
@@ -211,6 +211,23 @@ pub(crate) fn get_bool(cur: &mut WireCursor<'_>) -> Result<bool, CoreError> {
         0 => Ok(false),
         1 => Ok(true),
         other => Err(CoreError::Codec(format!("invalid boolean byte {other}"))),
+    }
+}
+
+/// Writes the genotype byte of a spanning deletion: bit 0 for `*/*`, and above it one more than the
+/// called ploidy, or 0 without one. Earlier capsules have 0 or 1 here.
+pub(crate) fn put_span_genotype(w: &mut WireWriter, span: &SpanningDeletionInterval) {
+    let ploidy = span.called_ploidy.map_or(0, |c| c.min(2).saturating_add(1));
+    w.write_u8(u8::from(span.is_hom) | ploidy << 1);
+}
+
+/// Reads what [`put_span_genotype`] writes.
+pub(crate) fn get_span_genotype(cur: &mut WireCursor<'_>) -> Result<(bool, Option<u8>), CoreError> {
+    match cur.read_u8()? {
+        byte @ 0..=7 => Ok((byte & 1 == 1, (byte >> 1).checked_sub(1))),
+        other => Err(CoreError::Codec(format!(
+            "invalid spanning-deletion genotype {other}"
+        ))),
     }
 }
 

@@ -40,6 +40,9 @@ pub const FLAG_HETEROPLASMY: u16 = 1 << 1;
 pub const FLAG_SECTION_SUBTOC: u16 = 1 << 2;
 /// Header flag: a `WPHS` phase block follows the payload of some germline sections.
 pub const FLAG_PHASE: u16 = 1 << 3;
+/// Header flag: the ploidy list of some germline sections also has the called ploidy of inferred
+/// `*`.
+pub const FLAG_STAR_PLOIDY: u16 = 1 << 4;
 
 pub(crate) const TOC_TAG: [u8; 4] = *b"WTOC";
 pub(crate) const TOC_WIRE_LEN: usize = 32;
@@ -113,7 +116,12 @@ impl SuperTileHeader {
                 "non-zero reserved header bytes".to_owned(),
             ));
         }
-        if header.flags & !(FLAG_SOMATIC | FLAG_HETEROPLASMY | FLAG_SECTION_SUBTOC | FLAG_PHASE)
+        if header.flags
+            & !(FLAG_SOMATIC
+                | FLAG_HETEROPLASMY
+                | FLAG_SECTION_SUBTOC
+                | FLAG_PHASE
+                | FLAG_STAR_PLOIDY)
             != 0
         {
             return Err(CoreError::Codec(format!(
@@ -387,6 +395,9 @@ impl SuperTile {
             .any(|s| s.phase != SectionPhase::Unknown)
         {
             flags |= FLAG_PHASE;
+        }
+        if self.sections.values().any(|s| !s.star_ploidy.is_empty()) {
+            flags |= FLAG_STAR_PLOIDY;
         }
         let overflow = |context| CoreError::IntegerOverflow { context };
         Ok(SuperTileHeader {

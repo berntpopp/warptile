@@ -16,6 +16,7 @@ use warptile_core::{
 use crate::bitset::StripeBitset;
 use crate::callability::decode_lazy_callability_at;
 use crate::planes_wire::{decode_common_block, lookup_rare_block, parse_wstp_full, slice_block};
+use crate::ploidy_wire::read_ploidy;
 use crate::supertile_view::SuperTileView;
 use crate::wirefmt::{check_local_bitmap, read_count};
 
@@ -103,6 +104,9 @@ pub struct LocusSectionSlice {
     pub inferred_hom: Bitmap,
     /// Per-subject ploidy overrides covering `pos_0based`.
     pub ploidy: Vec<PloidyEntry>,
+    /// Called ploidy of the deletions behind the inferred `*` at `pos_0based`, where the karyotype
+    /// does not already say it. Meaningless for a subject that is not an inferred `*` here.
+    pub star_ploidy: Vec<PloidyEntry>,
     /// Requested `(allele_idx, SitePosting)` postings present in this section (ascending by index).
     pub sites: Vec<(u32, SitePosting)>,
 }
@@ -116,17 +120,6 @@ impl LocusSectionSlice {
             .ok()
             .and_then(|pos| self.sites.get(pos))
             .map(|(_, posting)| posting)
-    }
-}
-
-fn ploidy_from_u8(value: u8) -> Result<PloidyException, CoreError> {
-    match value {
-        0 => Ok(PloidyException::ZeroCopy),
-        1 => Ok(PloidyException::Haploid),
-        2 => Ok(PloidyException::Diploid),
-        other => Err(CoreError::Codec(format!(
-            "invalid ploidy exception {other}"
-        ))),
     }
 }
 
@@ -282,17 +275,18 @@ fn decode_locus_slice_from_wire(
         }
     }
 
-    let ploidy_count = read_count(&mut cur, 11, "ploidy exception count")?;
-    let mut ploidy = Vec::new();
-    for _ in 0..ploidy_count {
-        let local = LocalSubjectId(cur.read_u16()?);
-        let start = cur.read_u32()?;
-        let end = cur.read_u32()?;
-        let exception = ploidy_from_u8(cur.read_u8()?)?;
-        if pos_0based >= start && pos_0based < end {
-            ploidy.push(PloidyEntry { local, exception });
+    let (mut ploidy, mut star_ploidy) = (Vec::new(), Vec::new());
+    read_ploidy(&mut cur, |p, stars_only| {
+        if pos_0based >= p.start_0based && pos_0based < p.end_0based_excl {
+            let (local, exception) = (p.local, p.exception);
+            if stars_only {
+                &mut star_ploidy
+            } else {
+                &mut ploidy
+            }
+            .push(PloidyEntry { local, exception });
         }
-    }
+    })?;
 
     Ok(LocusSectionSlice {
         active,
@@ -303,6 +297,7 @@ fn decode_locus_slice_from_wire(
         inferred_het,
         inferred_hom,
         ploidy,
+        star_ploidy,
         sites,
     })
 }

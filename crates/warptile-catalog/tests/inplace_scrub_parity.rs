@@ -277,6 +277,7 @@ async fn populate_and_compact(eng: &mut WarptileEngine, loc: &FixtureLoci, shred
                 end_0based_excl: loc.pos_rare_shared + 15,
                 is_hom: local == shredded_local,
                 origin_allele: snv_uid(CHR1, loc.pos_rare_shared - 10, b"C"),
+                called_ploidy: None,
             });
         }
         if local == shredded_local || local == 4 {

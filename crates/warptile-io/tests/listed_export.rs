@@ -112,7 +112,13 @@ fn random_vcf(seed: u64, samples: usize) -> String {
                     }
                 };
                 let (dp, gq) = (rng.below(40), rng.below(99));
-                let depths = vec!["3"; alleles + 1].join(",");
+                let depths: Vec<String> = (0..=alleles)
+                    .map(|_| match rng.below(9) {
+                        0 => ".".to_owned(),
+                        n => (n * 5 % 23).to_string(),
+                    })
+                    .collect();
+                let depths = depths.join(",");
                 match format {
                     "GT" => write!(text, "\t{gt}"),
                     "GT:DP:GQ" => write!(text, "\t{gt}:{dp}:{gq}"),
@@ -224,12 +230,17 @@ fn every_line_is_exported_with_its_genotype() {
                     let gt = field(want, 9 + sample, "GT").unwrap();
                     assert_eq!(field(got, 9, "GT"), Some(gt), "{context}");
                     let has_alt = gt.split(['/', '|']).any(|a| !matches!(a, "0" | "."));
-                    for key in ["DP", "GQ"] {
+                    for key in ["DP", "GQ", "AD"] {
                         let stored = field(want, 9 + sample, key).unwrap_or(".");
                         let got = field(got, 9, key).unwrap_or(".");
                         if has_alt && mode == CapsuleMode::LosslessClinical {
                             assert_eq!(got, stored, "{context} {key}");
                             carried += 1;
+                        } else if key == "AD" {
+                            // Only the depths of called alleles may be known.
+                            let same = got.split(',').zip(stored.split(','));
+                            let ok = got == "." || same.clone().all(|(g, s)| g == "." || g == s);
+                            assert!(ok && same.count() > 0, "{context} {got} {stored}");
                         } else if !has_alt {
                             // Hom-ref lines with alternate reads keep a record.
                             assert!(got == "." || got == stored, "{context} {key} {got}");

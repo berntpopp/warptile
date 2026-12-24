@@ -340,6 +340,7 @@ async fn region_summary_matches_locus_an_across_windows_modalities_stripes_stars
                 end_0based_excl: p_w0_a + 10,
                 is_hom: local == 0,
                 origin_allele: snv_uid(CHR1, p_w0_a - 5, b"G"),
+                called_ploidy: None,
             });
         }
         if local < 6 {

@@ -29,8 +29,8 @@ use crate::record_codec::{
 };
 use crate::uid_cache::{compute_allele_uid_cached, is_canonical_uid_cached};
 use crate::wire_ext::{
-    get_bool, get_bytes, get_delta, get_len, get_uid, get_varint_u16, get_varint_u32, put_bytes,
-    put_delta, put_len, put_uid,
+    get_bool, get_bytes, get_delta, get_len, get_span_genotype, get_uid, get_varint_u16,
+    get_varint_u32, put_bytes, put_delta, put_len, put_span_genotype, put_uid,
 };
 
 const GROUP_VERSION_V1: u8 = 1;
@@ -281,7 +281,7 @@ fn encode_intervals(w: &mut WireWriter, input: &GroupInput<'_>, uids: &HashMap<A
     for span in &input.spanning {
         put_delta(w, prev, span.start_0based);
         put_delta(w, span.start_0based, span.end_0based_excl);
-        w.write_u8(u8::from(span.is_hom));
+        put_span_genotype(w, span);
         put_uid_ref(w, span.origin_allele, uids);
         prev = span.start_0based;
     }
@@ -420,6 +420,7 @@ impl RecordDecoder<'_> {
             payload,
             flags,
             quality: PackedQuality::from_bytes(packed)?,
+            source: None,
         })
     }
 }
@@ -584,7 +585,7 @@ fn decode_spanning(
     for _ in 0..n {
         let start = get_delta(cur, prev)?;
         let end = get_delta(cur, start)?;
-        let is_hom = get_bool(cur)?;
+        let (is_hom, called_ploidy) = get_span_genotype(cur)?;
         let origin_allele = get_uid_ref(cur, uids)?;
         out.push(SpanningDeletionInterval {
             contig,
@@ -592,6 +593,7 @@ fn decode_spanning(
             end_0based_excl: end,
             is_hom,
             origin_allele,
+            called_ploidy,
         });
         prev = start;
     }

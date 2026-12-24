@@ -199,6 +199,7 @@ fn make_sub(
             end_0based_excl: WIN0_BOUNDARY_POS + 25,
             is_hom: idx.is_multiple_of(12),
             origin_allele,
+            called_ploidy: None,
         });
     }
     if idx.is_multiple_of(7) {

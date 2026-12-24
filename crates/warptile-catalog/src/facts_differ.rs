@@ -249,6 +249,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                     is_hom: del.is_hom,
                     origin_allele: del.origin_allele,
                     written_first: false,
+                    called_ploidy: del.called_ploidy,
                 };
                 facts.extend(
                     cut_star(star, &holes)
@@ -405,6 +406,7 @@ fn insert_explicit_star(
             is_hom: dosage >= 2,
             origin_allele: explicit_star_origin(contig, pos),
             written_first: rec.gt.is_written_first(alt),
+            called_ploidy: None,
         }),
     ));
 }
@@ -550,7 +552,10 @@ fn normalize_stored_span(
         span.is_hom,
         span.origin_allele,
     )
-    .unwrap_or(span)
+    .map_or(span, |trimmed| SpanningDeletionInterval {
+        called_ploidy: span.called_ploidy,
+        ..trimmed
+    })
 }
 
 fn synthesize_record_witness(

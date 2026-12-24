@@ -16,6 +16,8 @@ use warptile_core::{
     LocusAnchor, MissingQuality, PartitionKind, PhaseInfo,
 };
 
+use crate::quantized_source::QuantizedSource;
+
 /// Bytes of packed quality/likelihood fields (`GQ`, `DP`, `VAF`, `LPL`).
 pub const QUALITY_BYTES: usize = 6;
 /// Total packed bytes including the genotype/phase/`PASS`/`OTHER_ALT` byte.
@@ -202,7 +204,9 @@ impl PackedQuality {
             .and_then(|la| la.lpl.first().copied())
             .unwrap_or(0);
         let mut missing = record.missing;
-        missing.set(MissingQuality::AD, record_alt_depth(record).is_none());
+        // A depth above `DP` has no fraction that would give it back.
+        let depth = record_alt_depth(record).filter(|&ad| ad <= record.dp);
+        missing.set(MissingQuality::AD, depth.is_none());
         Self {
             gq_bin: gq_to_bin(record.gq),
             dp: u8::try_from(record.dp).unwrap_or(u8::MAX),
@@ -293,7 +297,7 @@ impl PackedQuality {
 }
 
 /// One Quantized Biobank call: full allele identity plus [`PackedQuality`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuantizedCall {
     /// Universal allele identifier.
     pub allele_uid: AlleleUid,
@@ -305,18 +309,23 @@ pub struct QuantizedCall {
     pub flags: AlleleFlags,
     /// Packed quality/genotype state.
     pub quality: PackedQuality,
+    /// Source line and alleles, where they are not the plain ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Box<QuantizedSource>>,
 }
 
 impl QuantizedCall {
     /// Quantizes a lossless record.
     #[must_use]
     pub fn from_record(record: &CapsuleVariantRecord) -> Self {
+        let quality = PackedQuality::from_record(record);
         Self {
             allele_uid: record.allele_uid,
             anchor: record.anchor.clone(),
             payload: record.payload.clone(),
             flags: record.flags,
-            quality: PackedQuality::from_record(record),
+            quality,
+            source: QuantizedSource::of(record, quality).map(Box::new),
         }
     }
 
@@ -332,13 +341,16 @@ impl QuantizedCall {
         let q = self.quality;
         let dp = u32::from(q.dp);
         let alt_depth = (u64::from(q.vaf) * u64::from(dp) + 32_767) / 65_535;
+        // Only the fraction of the depth is stored, which says nothing without a depth.
+        let has_alt_depth = dp > 0 && !q.missing.contains(MissingQuality::AD);
+        let source = self.source.as_deref();
         CapsuleVariantRecord {
             allele_uid: self.allele_uid,
             anchor: self.anchor.clone(),
             payload: self.payload.clone(),
             flags: self.flags,
             partition,
-            gt: q.genotype(),
+            gt: source.map_or_else(|| q.genotype(), |s| s.gt.clone()),
             phase: PhaseInfo {
                 phased: q.phased,
                 ..PhaseInfo::default()
@@ -350,19 +362,18 @@ impl QuantizedCall {
             },
             gq: q.gq(),
             dp,
-            alt_depth: (!q.missing.contains(MissingQuality::AD))
-                .then(|| u32::try_from(alt_depth).unwrap_or(dp)),
+            alt_depth: has_alt_depth.then(|| u32::try_from(alt_depth).unwrap_or(dp)),
             somatic_vaf: None,
             heteroplasmy: None,
             local_alleles: None,
-            source_alt_index: 1,
+            source_alt_index: source.map_or(1, |s| s.source_alt_index),
             record_id: None,
             qual: None,
             m5mc: None,
             m5hmc: None,
             ploidy_override: None,
             missing: q.missing - MissingQuality::AD,
-            ext_tags: Vec::new(),
+            ext_tags: source.map(|s| s.tags.clone()).unwrap_or_default(),
         }
     }
 }

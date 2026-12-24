@@ -518,6 +518,7 @@ impl Projection<'_> {
                 end_0based_excl: t.saturating_add(n),
                 is_hom: true,
                 origin_allele,
+                called_ploidy: None,
             });
         }
         Ok(())

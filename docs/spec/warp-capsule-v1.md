@@ -341,9 +341,12 @@ than `REF` `Some(0)` (`gt_code 1 -> 2|1`, `3 -> 1|2`, `2 -> 2/.`, `6 -> ./2`,
      `0`), ZigZag delta `end` (from `start`), `band: u8 (0..=3)`,
      `min_dp: varint u32`, `min_gq: u8`.
    - `SpanningDeletionInterval`s: ZigZag delta `start` (from previous `start`,
-     init `0`), ZigZag delta `end` (from `start`), `is_hom: u8 (0|1)`,
+     init `0`), ZigZag delta `end` (from `start`), `genotype: u8`,
      `origin_allele` (varint `1`-based back-reference into group records, or
-     `0` + literal 64-byte `AlleleUid`).
+     `0` + literal 64-byte `AlleleUid`). `genotype` has bit `0` for `*/*` and in
+     bits `1..3` one more than the number of alleles called in the deletion's
+     genotype, or `0` if that number is not recorded; it is recorded where it
+     differs from what the contig implies, and always on `chrX` and `chrY`.
    - `SubthresholdWitness`es (`GT == 0/0`, `AD_alt >= 2 || VAF >= 300 bps`):
      `allele_uid` back-ref (`1`-based varint or `0` + 64 B), ZigZag delta `pos`
      (from previous `pos`, init `0`), `ad_alt: varint u16`, `dp: varint u16`,
@@ -412,11 +415,11 @@ values per byte, even index in the low half, and unused bits must be `0`.
    `(1, 20)`, `(1, 30)` for bands `0..=3`. If `0x20`, a `lane` of attribute bytes
    follows: a single byte for all blocks, or one per block. Bits `0..=2` say that `GQ`,
    `DP`, `AD` were missing in the source, bits `3..=4` hold the called copies plus one
-   (`0` leaves ploidy to the karyotype), bit `5` is `sites_only`, bit `6` says
-   that the genotypes behind the block are phased, bit `7` that the called copy of a
-   half-call is written first (`0/.`); readers from before bits `6..=7` reject them. If `0x40`, a second such `lane` holds `1` for
-   blocks made of calls listed in the site calls and `0` for source blocks. A
-   `sites_only` block bridges consecutive called records of a cohort file: only
+   (`0` leaves ploidy to the karyotype), bit `5` is `sites_only`, bit `6` says that the
+   genotypes are phased (`0|0`, or `.|.` in band `0`), bit `7` that a half-call is
+   written `0/.`. Readers from before bits `6..=7` reject them. If `0x40`, a second such
+   `lane` holds `1` for blocks made of calls listed in the site calls and `0` for source
+   blocks. A `sites_only` block bridges consecutive called records of a cohort file: only
    its first and last positions are known to be called.
 6. Spanning deletions and witnesses, encoded as in version 1 without a length.
 
@@ -456,6 +459,13 @@ of GQ bins, `n` bytes `DP`, if `0x08` a nibble lane with bits `0..=2` for a miss
 (varint index delta, u16 VAF)), and `LPL` low bytes and high bytes as far as the
 flags require (`n` bytes each). Without an exception,
 `VAF = (min(AD, DP) * 65535 + DP / 2) / DP` in integer division, `0` if `DP = 0`.
+
+If `qflags` has `0x10`, a list follows for the records whose packed genotype (own
+allele `1`, any other `2`) does not tell the source genotype, whose `ALT` index is not
+`1`, or that have `WARP:` tags (source line and spelling): varint count, then per record
+the varint distance from the previous one, varint `source_alt_index`, the genotype as in
+lossless records with the allele indices of the source line, and the `WARP:` tags.
+The bit for a missing `AD` is also set if `AD` exceeds `DP`.
 
 #### 5.3.3 Missing Quality
 

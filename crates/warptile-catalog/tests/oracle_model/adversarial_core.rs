@@ -84,6 +84,7 @@ async fn seed_boundary_star_cohort(
         end_0based_excl: 65_545,
         is_hom: false,
         origin_allele: make_del_uid(CHR1, 65_530, 15),
+        called_ploidy: None,
     });
     c1.records.push(snv(
         CHR1,
@@ -108,6 +109,7 @@ async fn seed_boundary_star_cohort(
         end_0based_excl: 131_080,
         is_hom: true,
         origin_allele: make_del_uid(CHR1, 65_530, 65_550),
+        called_ploidy: None,
     });
     c2.records.push(snv(
         CHR1,

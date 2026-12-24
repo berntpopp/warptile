@@ -72,15 +72,17 @@ fn scrub_section(section: &mut ModalitySection, shredded: &Bitmap, touched: &mut
         .stars
         .retain(|s| !s.star_het.is_empty() || !s.star_hom.is_empty());
 
-    section.ploidy.retain(|p| {
-        let id = u32::from(p.local.0);
-        if shredded.contains(id) {
-            touched.add(id);
-            false
-        } else {
-            true
-        }
-    });
+    for ploidy in [&mut section.ploidy, &mut section.star_ploidy] {
+        ploidy.retain(|p| {
+            let id = u32::from(p.local.0);
+            if shredded.contains(id) {
+                touched.add(id);
+                false
+            } else {
+                true
+            }
+        });
+    }
 
     section.witnesses.retain(|w| {
         let id = u32::from(w.local.0);

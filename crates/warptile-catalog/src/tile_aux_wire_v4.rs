@@ -113,7 +113,9 @@ fn encode_star_facts_v4(stars: &[StarFact], w: &mut WireWriter) -> Result<(), Co
             idx
         };
         subjects.extend_from_slice(&star.subject.0.to_le_bytes());
-        let mh = (star.modality.as_u8() & 0x07) | (u8::from(star.is_hom) << 7);
+        // Bits 3 to 5: one more than the called ploidy, or 0 without one, as in earlier tiles.
+        let ploidy = star.called_ploidy.map_or(0, |c| c.min(2).saturating_add(1));
+        let mh = (star.modality.as_u8() & 0x07) | ploidy << 3 | (u8::from(star.is_hom) << 7);
         mods_hom.push(mh);
         start_coords.extend_from_slice(&star.start_0based.to_le_bytes());
         end_coords.extend_from_slice(&star.end_0based_excl.to_le_bytes());
@@ -194,7 +196,8 @@ fn decode_star_facts_v4(
         let subject = GlobalSubjectId(u64::from_le_bytes(subj_arr));
 
         let mh = mods_hom.get(i).copied().unwrap_or(0);
-        if mh & 0x78 != 0 {
+        let ploidy = (mh >> 3) & 0x0f;
+        if ploidy > 3 {
             return Err(CoreError::Codec(format!(
                 "invalid aux v4 star modality/hom byte {mh:#04x}"
             )));
@@ -230,6 +233,7 @@ fn decode_star_facts_v4(
             is_hom,
             origin_allele,
             written_first: false,
+            called_ploidy: ploidy.checked_sub(1),
         });
     }
     Ok(out)

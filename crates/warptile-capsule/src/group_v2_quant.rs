@@ -11,10 +11,11 @@ use warptile_core::{
 
 use crate::format::CapsuleMode;
 use crate::quantize::{PackedQuality, QuantizedCall};
+use crate::quantized_source::{QuantizedSource, decode_sources, encode_sources};
 use crate::record_codec::decode_ploidy;
 use crate::wire_ext::{
-    get_bool, get_bytes, get_delta, get_len, get_uid, get_varint_u16, get_varint_u32, put_bytes,
-    put_delta, put_len, put_uid,
+    get_bytes, get_delta, get_len, get_span_genotype, get_uid, get_varint_u16, get_varint_u32,
+    put_bytes, put_delta, put_len, put_span_genotype, put_uid,
 };
 
 const QFLAG_ALL_LPL_ZERO: u8 = 0x01;
@@ -22,8 +23,13 @@ const QFLAG_LPL_FITS_U8: u8 = 0x02;
 const QFLAG_HAS_VAF_EXCEPTIONS: u8 = 0x04;
 /// A nibble lane of `MissingQuality` bits follows the depth lane.
 const QFLAG_HAS_MISSING: u8 = 0x08;
-const QFLAG_KNOWN_MASK: u8 =
-    QFLAG_ALL_LPL_ZERO | QFLAG_LPL_FITS_U8 | QFLAG_HAS_VAF_EXCEPTIONS | QFLAG_HAS_MISSING;
+/// The lanes are followed by the [`QuantizedSource`]s of some records.
+const QFLAG_HAS_SOURCES: u8 = 0x10;
+const QFLAG_KNOWN_MASK: u8 = QFLAG_ALL_LPL_ZERO
+    | QFLAG_LPL_FITS_U8
+    | QFLAG_HAS_VAF_EXCEPTIONS
+    | QFLAG_HAS_MISSING
+    | QFLAG_HAS_SOURCES;
 
 /// Reconstructs scaled `vaf` (`0..=65535`) from quantized `ad_alt` and `dp`.
 #[must_use]
@@ -145,11 +151,13 @@ pub(crate) fn encode_quantized_lanes(
     let mut lpl_hi = Vec::with_capacity(n);
     let mut missing_lane = Vec::with_capacity(n);
     let mut vaf_exceptions: Vec<(usize, u16)> = Vec::new();
+    let mut sources: Vec<(usize, QuantizedSource)> = Vec::new();
     let mut all_lpl_zero = true;
     let mut all_lpl_u8 = true;
 
     for (idx, rec) in records.iter().enumerate() {
         let pq = PackedQuality::from_record(rec);
+        sources.extend(QuantizedSource::of(rec, pq).map(|source| (idx, source)));
         let wire = pq.to_bytes();
         gt_lane.push(wire[6]);
         gq_bins.push(pq.gq_bin);
@@ -184,6 +192,9 @@ pub(crate) fn encode_quantized_lanes(
     if has_missing {
         qflags |= QFLAG_HAS_MISSING;
     }
+    if !sources.is_empty() {
+        qflags |= QFLAG_HAS_SOURCES;
+    }
     w.write_u8(qflags);
     w.write_raw(&gt_lane);
     w.write_raw(&pack_nibbles(&gq_bins));
@@ -206,6 +217,9 @@ pub(crate) fn encode_quantized_lanes(
         if !all_lpl_u8 {
             w.write_raw(&lpl_hi);
         }
+    }
+    if !sources.is_empty() {
+        encode_sources(w, &sources)?;
     }
     Ok(())
 }
@@ -291,7 +305,11 @@ pub(crate) fn decode_quantized_lanes(
             payload,
             flags,
             quality,
+            source: None,
         });
+    }
+    if qflags & QFLAG_HAS_SOURCES != 0 {
+        decode_sources(cur, &mut out)?;
     }
     Ok(out)
 }
@@ -540,7 +558,7 @@ pub(crate) fn encode_spanning_and_witnesses(
     for span in spanning {
         put_delta(w, prev, span.start_0based);
         put_delta(w, span.start_0based, span.end_0based_excl);
-        w.write_u8(u8::from(span.is_hom));
+        put_span_genotype(w, span);
         put_uid_ref(w, span.origin_allele, uids);
         prev = span.start_0based;
     }
@@ -568,7 +586,7 @@ pub(crate) fn decode_spanning_and_witnesses(
     for _ in 0..n_spans {
         let start = get_delta(cur, prev)?;
         let end = get_delta(cur, start)?;
-        let is_hom = get_bool(cur)?;
+        let (is_hom, called_ploidy) = get_span_genotype(cur)?;
         let origin_allele = get_uid_ref(cur, uids)?;
         spanning.push(SpanningDeletionInterval {
             contig,
@@ -576,6 +594,7 @@ pub(crate) fn decode_spanning_and_witnesses(
             end_0based_excl: end,
             is_hom,
             origin_allele,
+            called_ploidy,
         });
         prev = start;
     }

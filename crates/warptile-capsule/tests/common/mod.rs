@@ -132,6 +132,7 @@ pub fn span(contig: u16, start: u32, end: u32, origin: AlleleUid) -> SpanningDel
         end_0based_excl: end,
         is_hom: false,
         origin_allele: origin,
+        called_ploidy: None,
     }
 }
 
