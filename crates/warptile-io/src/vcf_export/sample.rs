@@ -14,140 +14,65 @@ use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
 use noodles::vcf::variant::record_buf::samples::sample::value::Array as SampleArray;
 use warptile_core::{CapsuleVariantRecord, CoreError, GenotypeCall, LocalAlleleProjection};
 
+use super::alleles::{AlleleArity, AltMap};
 use super::{AdPlMode, VcfExportOptions};
 use crate::vcf_tags::{FORMAT_EXT_PREFIX, call_to_noodles_gt, ext_to_sample_val, f64_to_f32};
+
+/// Read-only inputs shared by every `FORMAT` field of one exported line.
+pub(super) struct SampleContext<'a> {
+    pub(super) header: &'a vcf::Header,
+    pub(super) options: VcfExportOptions,
+    pub(super) alts: &'a AltMap,
+    pub(super) total_alts: u16,
+}
 
 pub(super) fn build_variant_sample(
     recs: &[&CapsuleVariantRecord],
     primary: &CapsuleVariantRecord,
-    total_alts: u16,
-    header: &vcf::Header,
-    options: VcfExportOptions,
+    ctx: &SampleContext<'_>,
 ) -> Result<Samples, CoreError> {
     let mut keys: Vec<String> = Vec::new();
     let mut vals: Vec<Option<SampleValue>> = Vec::new();
 
-    let merged_gt = merge_group_genotype(recs, primary, total_alts);
-    let max_gq = recs.iter().map(|r| r.gq).max().unwrap_or(primary.gq);
-    let max_dp = recs.iter().map(|r| r.dp).max().unwrap_or(primary.dp);
-
+    let merged_gt = ctx.alts.genotype(&primary.gt)?;
     keys.push("GT".to_owned());
     vals.push(Some(SampleValue::Genotype(call_to_noodles_gt(&merged_gt))));
-    keys.push("GQ".to_owned());
-    vals.push(Some(SampleValue::Integer(i32::from(max_gq))));
-    keys.push("DP".to_owned());
-    vals.push(Some(SampleValue::Integer(
-        i32::try_from(max_dp).unwrap_or(i32::MAX),
-    )));
+    push_quality_and_depth(
+        ctx.header,
+        u32::from(primary.gq),
+        "DP",
+        primary.dp,
+        &mut keys,
+        &mut vals,
+    );
 
     if let Some(proj) = &primary.local_alleles {
-        append_ad_pl_fields(
-            proj, &merged_gt, total_alts, header, options, &mut keys, &mut vals,
-        )?;
+        append_ad_pl_fields(proj, &merged_gt, ctx, &mut keys, &mut vals)?;
     } else {
-        append_fallback_ad_or_local_laa(
-            recs, &merged_gt, total_alts, max_dp, header, options, &mut keys, &mut vals,
-        );
+        append_fallback_ad_or_local_laa(recs, &merged_gt, primary.dp, ctx, &mut keys, &mut vals);
     }
 
-    append_phase_and_extra_sample_fields(primary, &mut keys, &mut vals);
+    append_phase_and_extra_sample_fields(primary, ctx, &mut keys, &mut vals);
     let sample_keys: SampleKeys = keys.into_iter().collect();
     Ok(Samples::new(sample_keys, vec![vals]))
 }
 
-fn merge_group_genotype(
-    recs: &[&CapsuleVariantRecord],
-    primary: &CapsuleVariantRecord,
-    total_alts: u16,
-) -> GenotypeCall {
-    if recs.len() <= 1 || primary.local_alleles.is_some() {
-        let mut gt = primary.gt.clone();
-        for slot in &mut gt.alleles {
-            if let Some(a) = *slot
-                && a > total_alts
-            {
-                *slot = Some(0);
-            }
-        }
-        return gt;
-    }
-
-    let is_haploid = recs.iter().all(|r| r.gt.alleles.len() == 1);
-    if is_haploid {
-        for (idx, rec) in recs.iter().enumerate() {
-            let own_alt = rec.source_alt_index.max(1);
-            if rec.gt.alt_dosage_for(own_alt) >= 1 {
-                let merged_alt = u16::try_from(idx.saturating_add(1)).unwrap_or(1);
-                return GenotypeCall::haploid(Some(merged_alt.min(total_alts)));
-            }
-        }
-        let any_called = recs.iter().any(|r| r.gt.called_ploidy() > 0);
-        return GenotypeCall::haploid(any_called.then_some(0));
-    }
-
-    let phased = recs.iter().any(|r| r.gt.phased || r.phase.phased);
-    if phased {
-        let mut slots: [Option<u16>; 2] = [None, None];
-        let mut assigned = [false; 2];
-        for (idx, rec) in recs.iter().enumerate() {
-            let own_alt = rec.source_alt_index.max(1);
-            let merged_alt = u16::try_from(idx.saturating_add(1))
-                .unwrap_or(1)
-                .min(total_alts);
-            for h in 0..2 {
-                if !assigned.get(h).copied().unwrap_or(true)
-                    && rec.gt.alleles.get(h).copied() == Some(Some(own_alt))
-                {
-                    if let Some(dst) = slots.get_mut(h) {
-                        *dst = Some(merged_alt);
-                    }
-                    if let Some(flag) = assigned.get_mut(h) {
-                        *flag = true;
-                    }
-                }
-            }
-        }
-        let all_missing = recs.iter().all(|r| r.gt.called_ploidy() == 0);
-        for h in 0..2 {
-            if !assigned.get(h).copied().unwrap_or(true) && !all_missing {
-                let has_call_at_h = recs
-                    .iter()
-                    .any(|r| r.gt.alleles.get(h).copied().flatten().is_some());
-                if has_call_at_h && let Some(dst) = slots.get_mut(h) {
-                    *dst = Some(0);
-                }
-            }
-        }
-        return GenotypeCall::diploid(slots[0], slots[1], true);
-    }
-
-    let mut called_alts: Vec<u16> = Vec::new();
-    for (idx, rec) in recs.iter().enumerate() {
-        let own_alt = rec.source_alt_index.max(1);
-        let merged_alt = u16::try_from(idx.saturating_add(1))
-            .unwrap_or(1)
-            .min(total_alts);
-        let dosage = rec.gt.alt_dosage_for(own_alt);
-        for _ in 0..dosage {
-            called_alts.push(merged_alt);
-        }
-    }
-    match called_alts.as_slice() {
-        [a1, a2, ..] => GenotypeCall::diploid(Some(*a1), Some(*a2), false),
-        [a1] => {
-            let has_missing = recs
-                .iter()
-                .any(|r| r.gt.alleles.iter().any(Option::is_none));
-            let first = if has_missing { None } else { Some(0) };
-            GenotypeCall::diploid(first, Some(*a1), false)
-        }
-        [] => {
-            let all_missing = recs.iter().all(|r| r.gt.called_ploidy() == 0);
-            if all_missing {
-                GenotypeCall::diploid(None, None, false)
-            } else {
-                GenotypeCall::hom_ref(false)
-            }
+/// Appends `GQ` and a depth field. Capsules store an absent value as `0`, so `0` is written as
+/// missing, and a field the source header never declared is left out.
+pub(super) fn push_quality_and_depth(
+    header: &vcf::Header,
+    gq: u32,
+    depth_key: &str,
+    depth: u32,
+    keys: &mut Vec<String>,
+    vals: &mut Vec<Option<SampleValue>>,
+) {
+    for (key, value) in [("GQ", gq), (depth_key, depth)] {
+        if value > 0 || header.formats().contains_key(key) {
+            keys.push(key.to_owned());
+            vals.push(
+                (value > 0).then(|| SampleValue::Integer(i32::try_from(value).unwrap_or(i32::MAX))),
+            );
         }
     }
 }
@@ -155,12 +80,11 @@ fn merge_group_genotype(
 fn append_ad_pl_fields(
     raw_proj: &LocalAlleleProjection,
     gt: &GenotypeCall,
-    total_alts: u16,
-    header: &vcf::Header,
-    options: VcfExportOptions,
+    ctx: &SampleContext<'_>,
     keys: &mut Vec<String>,
     vals: &mut Vec<Option<SampleValue>>,
 ) -> Result<(), CoreError> {
+    let (header, options, total_alts) = (ctx.header, ctx.options, ctx.total_alts);
     let header_has_local = header.formats().contains_key("LAA")
         || header.formats().contains_key("LAD")
         || header.formats().contains_key("LPL");
@@ -178,7 +102,7 @@ fn append_ad_pl_fields(
     };
 
     let ploidy = infer_projection_ploidy(raw_proj, gt, total_alts);
-    let proj = clip_projection_to_total_alts(raw_proj, total_alts, ploidy);
+    let proj = ctx.alts.projection(raw_proj, ploidy);
 
     if emit_global {
         let (ad, pl) = proj.reconstruct_global_with_ploidy(total_alts, ploidy)?;
@@ -216,17 +140,15 @@ fn append_ad_pl_fields(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_fallback_ad_or_local_laa(
     recs: &[&CapsuleVariantRecord],
     gt: &GenotypeCall,
-    total_alts: u16,
-    max_dp: u32,
-    header: &vcf::Header,
-    options: VcfExportOptions,
+    dp: u32,
+    ctx: &SampleContext<'_>,
     keys: &mut Vec<String>,
     vals: &mut Vec<Option<SampleValue>>,
 ) {
+    let (header, options, total_alts) = (ctx.header, ctx.options, ctx.total_alts);
     let header_has_local = header.formats().contains_key("LAA")
         || header.formats().contains_key("LAD")
         || header.formats().contains_key("LPL");
@@ -259,7 +181,7 @@ fn append_fallback_ad_or_local_laa(
             }
         }
         if let Some(ref_slot) = ad.first_mut() {
-            *ref_slot = max_dp.saturating_sub(alt_sum);
+            *ref_slot = dp.saturating_sub(alt_sum);
         }
         keys.push("AD".to_owned());
         vals.push(Some(int_vec_sample_val(&ad)));
@@ -296,90 +218,6 @@ fn infer_projection_ploidy(proj: &LocalAlleleProjection, gt: &GenotypeCall, tota
     }
 }
 
-/// Safely filters out-of-range local allele or residual `PL` entries (e.g., if a co-listed
-/// `<NON_REF>`/`<*>` allele was stripped in quantized/custom records) so `reconstruct_global`
-/// never errors on export.
-fn clip_projection_to_total_alts(
-    proj: &LocalAlleleProjection,
-    total_alts: u16,
-    ploidy: u8,
-) -> LocalAlleleProjection {
-    let total_alleles = usize::from(total_alts).saturating_add(1);
-    let max_pl_len = if ploidy == 1 {
-        total_alleles
-    } else {
-        total_alleles.saturating_mul(total_alleles.saturating_add(1)) / 2
-    };
-    let all_laa_in_range = proj.laa.iter().all(|&a| a >= 1 && a <= total_alts);
-    let all_res_in_range = proj
-        .residual_pl
-        .iter()
-        .all(|&(idx, _)| usize::from(idx) < max_pl_len);
-    if all_laa_in_range && all_res_in_range {
-        return proj.clone();
-    }
-
-    let mut kept_positions: Vec<usize> = Vec::new();
-    let mut clipped_alleles: Vec<u16> = Vec::new();
-    for (pos, &a) in proj.laa.iter().enumerate() {
-        if a >= 1 && a <= total_alts {
-            kept_positions.push(pos);
-            clipped_alleles.push(a);
-        }
-    }
-
-    let mut clipped_depths = Vec::new();
-    if !proj.lad.is_empty() {
-        clipped_depths.push(proj.lad.first().copied().unwrap_or(0));
-        for &pos in &kept_positions {
-            clipped_depths.push(proj.lad.get(pos.saturating_add(1)).copied().unwrap_or(0));
-        }
-    }
-
-    let mut kept_local_indices = Vec::with_capacity(kept_positions.len().saturating_add(1));
-    kept_local_indices.push(0_usize);
-    for &pos in &kept_positions {
-        kept_local_indices.push(pos.saturating_add(1));
-    }
-
-    let mut clipped_likelihoods = Vec::new();
-    if !proj.lpl.is_empty() {
-        if ploidy == 1 {
-            for &old_l in &kept_local_indices {
-                clipped_likelihoods.push(proj.lpl.get(old_l).copied().unwrap_or(0));
-            }
-        } else {
-            let n = kept_local_indices.len();
-            clipped_likelihoods.resize(n.saturating_mul(n.saturating_add(1)) / 2, 0);
-            for (new_b, &old_b) in kept_local_indices.iter().enumerate() {
-                for (new_a, &old_a) in kept_local_indices.iter().enumerate().take(new_b + 1) {
-                    let old_idx = LocalAlleleProjection::diploid_pl_index(old_a, old_b);
-                    let new_idx = LocalAlleleProjection::diploid_pl_index(new_a, new_b);
-                    if let (Some(dst), Some(&val)) =
-                        (clipped_likelihoods.get_mut(new_idx), proj.lpl.get(old_idx))
-                    {
-                        *dst = val;
-                    }
-                }
-            }
-        }
-    }
-
-    let new_residual: Vec<(u16, u16)> = proj
-        .residual_pl
-        .iter()
-        .copied()
-        .filter(|&(idx, _)| usize::from(idx) < max_pl_len)
-        .collect();
-
-    LocalAlleleProjection {
-        laa: clipped_alleles,
-        lad: clipped_depths,
-        lpl: clipped_likelihoods,
-        residual_pl: new_residual,
-    }
-}
-
 fn int_vec_sample_val(xs: &[u32]) -> SampleValue {
     SampleValue::Array(SampleArray::Integer(
         xs.iter()
@@ -396,6 +234,7 @@ fn u16_vec_sample_val(xs: &[u16]) -> SampleValue {
 
 fn append_phase_and_extra_sample_fields(
     rec: &CapsuleVariantRecord,
+    ctx: &SampleContext<'_>,
     keys: &mut Vec<String>,
     vals: &mut Vec<Option<SampleValue>>,
 ) {
@@ -433,10 +272,42 @@ fn append_phase_and_extra_sample_fields(
     }
     for (raw_key, val) in &rec.ext_tags {
         if let Some(fmt_key) = raw_key.strip_prefix(FORMAT_EXT_PREFIX) {
-            keys.push(fmt_key.to_owned());
-            vals.push(Some(ext_to_sample_val(val)));
+            let arity = match ctx.header.formats().get(fmt_key).map(Map::number) {
+                Some(FormatNumber::AlternateBases) => Some(AlleleArity::Alt),
+                Some(FormatNumber::ReferenceAlternateBases) => Some(AlleleArity::RefAlt),
+                Some(FormatNumber::Samples) => Some(AlleleArity::Genotype),
+                _ => None,
+            };
+            let value = ext_to_sample_val(val);
+            let value = match arity {
+                Some(arity) => select_sample_array(value, arity, rec, ctx),
+                None => Some(value),
+            };
+            if let Some(value) = value {
+                keys.push(fmt_key.to_owned());
+                vals.push(Some(value));
+            }
         }
     }
+}
+
+/// Reduces an allele-indexed value to the exported alleles (`None` = not representable).
+fn select_sample_array(
+    value: SampleValue,
+    arity: AlleleArity,
+    rec: &CapsuleVariantRecord,
+    ctx: &SampleContext<'_>,
+) -> Option<SampleValue> {
+    let ploidy = if rec.gt.alleles.len() == 1 { 1 } else { 2 };
+    let SampleValue::Array(array) = value else {
+        return ctx.alts.select(&[value], arity, ploidy)?.into_iter().next();
+    };
+    Some(SampleValue::Array(match array {
+        SampleArray::Integer(v) => SampleArray::Integer(ctx.alts.select(&v, arity, ploidy)?),
+        SampleArray::Float(v) => SampleArray::Float(ctx.alts.select(&v, arity, ploidy)?),
+        SampleArray::Character(v) => SampleArray::Character(ctx.alts.select(&v, arity, ploidy)?),
+        SampleArray::String(v) => SampleArray::String(ctx.alts.select(&v, arity, ploidy)?),
+    }))
 }
 
 pub(super) fn default_format_header_map(key: &str, opt_val: Option<&SampleValue>) -> Map<Format> {

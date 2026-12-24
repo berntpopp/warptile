@@ -11,6 +11,8 @@
     clippy::too_many_lines
 )]
 
+#[path = "io_roundtrip/collapsed_alleles.rs"]
+mod collapsed_alleles;
 #[path = "io_roundtrip/gvcf_sv_roundtrip.rs"]
 mod gvcf_sv_roundtrip;
 #[path = "io_roundtrip/pangenome_arrow_pgen.rs"]

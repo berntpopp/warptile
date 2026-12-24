@@ -1,6 +1,8 @@
 //! Lossless single-callset `VCFv4.2`–`v4.5` & `BCFv2.2` export and cohort summary `VCFv4.5`
 //! export from `.warp` capsules and [`WarptileEngine`].
 
+mod alleles;
+mod blocks;
 mod record;
 mod sample;
 

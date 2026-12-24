@@ -11,28 +11,29 @@ use noodles::vcf::header::record::value::map::info::{Number as InfoNumber, Type 
 use noodles::vcf::header::record::value::map::{Contig, Filter, Info as HeaderInfo};
 use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
 use noodles::vcf::variant::record_buf::info::field::value::Array as InfoArray;
-use noodles::vcf::variant::record_buf::samples::Keys as SampleKeys;
-use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
-use noodles::vcf::variant::record_buf::{AlternateBases, Filters, Ids, Info, RecordBuf, Samples};
+use noodles::vcf::variant::record_buf::{AlternateBases, Filters, Ids, Info, RecordBuf};
 use warptile_capsule::WarpCapsuleData;
 use warptile_core::{
-    AllelePayload, CallabilityBand, CapsuleVariantRecord, ContigId, CoreError, ExtTagValue,
-    LocusAnchor, PartitionKind, ReferenceBlockInterval, SvClaim,
+    AllelePayload, CapsuleVariantRecord, ContigId, CoreError, ExtTagValue, LocusAnchor,
+    PartitionKind, ReferenceBlockInterval, SvClaim,
 };
 
 use super::VcfExportOptions;
-use super::sample::{build_variant_sample, default_format_header_map};
+use super::alleles::{AlleleArity, AltMap};
+use super::blocks::ref_block_to_record_buf;
+use super::sample::{SampleContext, build_variant_sample, default_format_header_map};
 use crate::contig::ContigRegistry;
 use crate::vcf_tags::{
     FORMAT_EXT_PREFIX, INFO_EXT_PREFIX, INTERNAL_EXT_PREFIX, TAG_GVCF_ALT, TAG_LINE_ID,
-    TAG_ORIG_REF, TAG_SYM_ALT, call_to_noodles_gt, ext_to_info_val,
+    TAG_ORIG_REF, TAG_SYM_ALT, ext_to_info_val,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum GroupIdentity {
-    ExplicitLine(i64),
+    // Ingest tags every line at a locus except the first, so untagged records sort first.
     ImplicitLinearRef(Vec<u8>),
     Standalone(usize),
+    ExplicitLine(i64),
 }
 
 enum ExportEvent<'a> {
@@ -54,29 +55,15 @@ pub(super) fn build_capsule_record_bufs(
         };
         let identity = if let Some(line_id) = lookup_ext_int(rec, TAG_LINE_ID) {
             GroupIdentity::ExplicitLine(line_id)
-        } else if let AllelePayload::LinearAlt {
-            ref_bases,
-            alt_bases,
-        } = &rec.payload
-        {
+        } else if let AllelePayload::LinearAlt { ref_bases, .. } = &rec.payload {
             let candidate = GroupIdentity::ImplicitLinearRef(ref_bases.clone());
-            let collides = grouped
+            let same_line = grouped
                 .get(&(contig, pos_0based, candidate.clone()))
-                .is_some_and(|existing| {
-                    existing.iter().any(|prev| {
-                        matches!(
-                            &prev.payload,
-                            AllelePayload::LinearAlt {
-                                alt_bases: prev_alt,
-                                ..
-                            } if prev_alt == alt_bases
-                        )
-                    })
-                });
-            if collides {
-                GroupIdentity::Standalone(rec_idx)
-            } else {
+                .is_none_or(|line| line.iter().all(|prev| from_same_line(prev, rec)));
+            if same_line {
                 candidate
+            } else {
+                GroupIdentity::Standalone(rec_idx)
             }
         } else {
             GroupIdentity::Standalone(rec_idx)
@@ -105,19 +92,63 @@ pub(super) fn build_capsule_record_bufs(
     let is_vcf45 =
         header.file_format() >= FileFormat::new(4, 5) || header.formats().contains_key("LEN");
     let has_sample = !header.sample_names().is_empty();
+    let names = HeaderContigNames::new(header, contigs);
     let mut out = Vec::with_capacity(timeline.len());
     for (_, _, _, event) in timeline {
         let rec_buf = match event {
             ExportEvent::VariantGroup(recs) => {
-                variant_group_to_record_buf(&recs, header, contigs, options, has_sample)?
+                variant_group_to_record_buf(&recs, header, &names, options, has_sample)?
             }
             ExportEvent::RefBlock(block) => {
-                ref_block_to_record_buf(block, header, contigs, is_vcf45, has_sample)?
+                ref_block_to_record_buf(block, header, &names, is_vcf45, has_sample)?
             }
         };
         out.push(rec_buf);
     }
     Ok(out)
+}
+
+/// Contig spelling of the exported header (`1` vs `chr1`), falling back to the registry name.
+pub(super) struct HeaderContigNames<'a> {
+    by_id: BTreeMap<ContigId, &'a str>,
+    registry: &'a ContigRegistry,
+}
+
+impl<'a> HeaderContigNames<'a> {
+    fn new(header: &'a vcf::Header, registry: &'a ContigRegistry) -> Self {
+        let by_id = header
+            .contigs()
+            .keys()
+            .filter_map(|name| Some((registry.id_of(name)?, name.as_str())))
+            .collect();
+        Self { by_id, registry }
+    }
+
+    pub(super) fn name(&self, contig: ContigId) -> String {
+        self.by_id.get(&contig).map_or_else(
+            || self.registry.name_or_fallback(contig),
+            |name| (*name).to_owned(),
+        )
+    }
+}
+
+/// Whether two untagged records at one locus with the same `REF` came from one source line.
+///
+/// Lossless records of a line repeat its genotype under different `ALT` indices. Quantized records
+/// renumber the genotype per record (own allele `1`, companion allele `2`), so the two records of
+/// a `1/2` call mirror each other. Anything else came from separate lines.
+fn from_same_line(a: &CapsuleVariantRecord, b: &CapsuleVariantRecord) -> bool {
+    if a.source_alt_index != b.source_alt_index {
+        return a.gt == b.gt;
+    }
+    let mirrored = a.gt.alleles.iter().map(|&slot| match slot {
+        Some(1) => Some(2),
+        Some(2) => Some(1),
+        other => other,
+    });
+    a.gt.alleles.contains(&Some(2))
+        && a.gt.phased == b.gt.phased
+        && mirrored.eq(b.gt.alleles.iter().copied())
 }
 
 fn linear_locus_of(anchor: &LocusAnchor) -> Option<(ContigId, u32, u32)> {
@@ -144,7 +175,7 @@ fn linear_locus_of(anchor: &LocusAnchor) -> Option<(ContigId, u32, u32)> {
 fn variant_group_to_record_buf(
     recs: &[&CapsuleVariantRecord],
     header: &vcf::Header,
-    contigs: &ContigRegistry,
+    contigs: &HeaderContigNames<'_>,
     options: VcfExportOptions,
     has_sample: bool,
 ) -> Result<RecordBuf, CoreError> {
@@ -155,12 +186,18 @@ fn variant_group_to_record_buf(
     let (contig, pos_0based, ref_len) = linear_locus_of(&primary.anchor).ok_or_else(|| {
         CoreError::InvalidAllele("expected linear anchor for VCF export".to_owned())
     })?;
-    let chrom = contigs.name_or_fallback(contig);
+    let chrom = contigs.name(contig);
     let pos = to_noodles_pos(pos_0based)?;
-    let (ref_str, alts) = collect_ref_and_alts(recs, primary)?;
+    let (ref_str, alts, has_gvcf_alt) = collect_ref_and_alts(recs, primary)?;
     let total_alts = u16::try_from(alts.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "VCF ALT count (u16)",
     })?;
+    let alt_map = AltMap::new(recs, has_gvcf_alt);
+    if alt_map.len() != alts.len() {
+        return Err(CoreError::Codec(
+            "VCF ALT list and allele map disagree".to_owned(),
+        ));
+    }
 
     let mut builder = RecordBuf::builder()
         .set_reference_sequence_name(chrom)
@@ -182,9 +219,20 @@ fn variant_group_to_record_buf(
         builder = builder.set_filters(filters);
     }
 
-    builder = builder.set_info(build_variant_info(primary, pos_0based, ref_len, header));
+    builder = builder.set_info(build_variant_info(
+        primary, pos_0based, ref_len, header, &alt_map,
+    ));
     if has_sample {
-        let samples = build_variant_sample(recs, primary, total_alts, header, options)?;
+        let samples = build_variant_sample(
+            recs,
+            primary,
+            &SampleContext {
+                header,
+                options,
+                alts: &alt_map,
+                total_alts,
+            },
+        )?;
         builder = builder.set_samples(samples);
     }
     Ok(builder.build())
@@ -193,7 +241,7 @@ fn variant_group_to_record_buf(
 fn collect_ref_and_alts(
     recs: &[&CapsuleVariantRecord],
     primary: &CapsuleVariantRecord,
-) -> Result<(String, Vec<Option<String>>), CoreError> {
+) -> Result<(String, Vec<Option<String>>, bool), CoreError> {
     let ref_str = match &primary.payload {
         AllelePayload::LinearAlt { ref_bases, .. } => String::from_utf8(ref_bases.clone())
             .map_err(|e| CoreError::Codec(format!("non-UTF8 REF: {e}")))?,
@@ -250,12 +298,11 @@ fn collect_ref_and_alts(
         alts.push(Some(alt_str));
     }
 
-    if let Some(tok) = gvcf_trailing
-        && !alts.iter().any(|a| a.as_deref() == Some(tok.as_str()))
-    {
+    let has_gvcf_alt = gvcf_trailing.is_some();
+    if let Some(tok) = gvcf_trailing {
         alts.push(Some(tok));
     }
-    Ok((ref_str, alts))
+    Ok((ref_str, alts, has_gvcf_alt))
 }
 
 fn build_variant_info(
@@ -263,6 +310,7 @@ fn build_variant_info(
     pos_0based: u32,
     ref_len: u32,
     header: &vcf::Header,
+    alts: &AltMap,
 ) -> Info {
     let mut info = Info::default();
     if rec.partition == PartitionKind::SomaticDisjoint {
@@ -274,7 +322,19 @@ fn build_variant_info(
         }
         let info_key = raw_key.strip_prefix(INFO_EXT_PREFIX).unwrap_or(raw_key);
         let coerced = coerce_info_value_for_header(info_key, ext_to_info_val(val), header);
-        info.insert(info_key.to_owned(), Some(coerced));
+        let arity = match header.infos().get(info_key).map(Map::number) {
+            Some(InfoNumber::AlternateBases) => Some(AlleleArity::Alt),
+            Some(InfoNumber::ReferenceAlternateBases) => Some(AlleleArity::RefAlt),
+            Some(InfoNumber::Samples) => Some(AlleleArity::Genotype),
+            _ => None,
+        };
+        let value = match arity {
+            Some(arity) => select_info_array(coerced, arity, alts),
+            None => Some(coerced),
+        };
+        if let Some(value) = value {
+            info.insert(info_key.to_owned(), Some(value));
+        }
     }
 
     match &rec.payload {
@@ -338,6 +398,19 @@ fn build_variant_info(
         _ => {}
     }
     info
+}
+
+/// Reduces an allele-indexed `INFO` value to the exported alleles (`None` = not representable).
+fn select_info_array(value: InfoValue, arity: AlleleArity, alts: &AltMap) -> Option<InfoValue> {
+    let InfoValue::Array(array) = value else {
+        return alts.select(&[value], arity, 2)?.into_iter().next();
+    };
+    Some(InfoValue::Array(match array {
+        InfoArray::Integer(v) => InfoArray::Integer(alts.select(&v, arity, 2)?),
+        InfoArray::Float(v) => InfoArray::Float(alts.select(&v, arity, 2)?),
+        InfoArray::Character(v) => InfoArray::Character(alts.select(&v, arity, 2)?),
+        InfoArray::String(v) => InfoArray::String(alts.select(&v, arity, 2)?),
+    }))
 }
 
 fn svlen_info_value(svlen: i32, header: &vcf::Header) -> InfoValue {
@@ -409,81 +482,6 @@ fn lookup_ext_int(rec: &CapsuleVariantRecord, key: &str) -> Option<i64> {
             None
         }
     })
-}
-
-fn ref_block_to_record_buf(
-    block: &ReferenceBlockInterval,
-    header: &vcf::Header,
-    contigs: &ContigRegistry,
-    is_vcf45: bool,
-    has_sample: bool,
-) -> Result<RecordBuf, CoreError> {
-    let chrom = contigs.name_or_fallback(block.contig);
-    let pos = to_noodles_pos(block.start_0based)?;
-    let block_len = block
-        .end_0based_excl
-        .saturating_sub(block.start_0based)
-        .max(1);
-    let mut info = Info::default();
-    if !is_vcf45 {
-        info.insert(
-            "END".to_owned(),
-            Some(InfoValue::Integer(
-                i32::try_from(block.end_0based_excl).unwrap_or(i32::MAX),
-            )),
-        );
-    }
-
-    let gvcf_sym = if !is_vcf45
-        && (header.alternative_alleles().contains_key("NON_REF")
-            || header.alternative_alleles().contains_key("<NON_REF>"))
-    {
-        "<NON_REF>"
-    } else {
-        "<*>"
-    };
-
-    let mut builder = RecordBuf::builder()
-        .set_reference_sequence_name(chrom)
-        .set_variant_start(pos)
-        .set_reference_bases("N")
-        .set_alternate_bases(AlternateBases::from(vec![Some(gvcf_sym.to_owned())]))
-        .set_info(info);
-    if block.band != CallabilityBand::Band0Uncallable {
-        builder = builder.set_filters(Filters::pass());
-    }
-    if has_sample {
-        let gt = if block.band == CallabilityBand::Band0Uncallable
-            && block.min_gq == 0
-            && block.min_dp == 0
-        {
-            warptile_core::GenotypeCall::diploid(None, None, false)
-        } else {
-            warptile_core::GenotypeCall::hom_ref(false)
-        };
-        let mut keys = vec!["GT".to_owned(), "GQ".to_owned(), "DP".to_owned()];
-        let mut vals = vec![
-            Some(SampleValue::Genotype(call_to_noodles_gt(&gt))),
-            Some(SampleValue::Integer(i32::from(block.min_gq))),
-            Some(SampleValue::Integer(
-                i32::try_from(block.min_dp).unwrap_or(i32::MAX),
-            )),
-        ];
-        if is_vcf45 {
-            keys.push("LEN".to_owned());
-            vals.push(Some(SampleValue::Integer(
-                i32::try_from(block_len).unwrap_or(i32::MAX),
-            )));
-        } else {
-            keys.push("MIN_DP".to_owned());
-            vals.push(Some(SampleValue::Integer(
-                i32::try_from(block.min_dp).unwrap_or(i32::MAX),
-            )));
-        }
-        let sample_keys: SampleKeys = keys.into_iter().collect();
-        builder = builder.set_samples(Samples::new(sample_keys, vec![vals]));
-    }
-    Ok(builder.build())
 }
 
 pub(super) fn ensure_bcf_header_definitions(header: &mut vcf::Header, records: &[RecordBuf]) {
