@@ -54,7 +54,7 @@ pub(super) fn encode_pgen_variant_record(
 }
 
 /// Encodes one genotype per sample into `(vrtype, payload_bytes)`, choosing the same sparse or
-/// dense form as [`encode_pgen_variant_record`].
+/// dense form as `write_pgen`.
 ///
 /// # Errors
 /// Returns [`CoreError::IntegerOverflow`] when the sample count exceeds `u32`.
