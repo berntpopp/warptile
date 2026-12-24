@@ -8,6 +8,7 @@
 //!   PBWT run-length, single-hop LD-difflist, and portable Roaring encodings.
 //! * [`rare_plane`]: `k_stripe < 512` offset-indexed `< 32 KiB` mini-blocks and the
 //!   [`WitnessPlane`] of sub-threshold alternate-read witnesses.
+//! * [`phase_plane`]: haplotype order of heterozygous calls and phased hom-ref runs.
 //! * [`callability_bsi`]: `64 kb` window clipping, the Complement-Polarity `Uncallable` BSI,
 //!   and the [`SpanningDeletionPlane`].
 #![forbid(unsafe_code)]
@@ -17,6 +18,7 @@ pub mod callability_bsi;
 pub mod common_plane;
 pub mod filters;
 pub mod fsst;
+pub mod phase_plane;
 pub mod rare_plane;
 pub mod snv;
 mod wire_ext;
@@ -45,6 +47,7 @@ pub use fsst::{
     FSST_ESCAPE, FSST_MAX_SYMBOL_LEN, FSST_MAX_SYMBOLS, FSST_SAMPLE_BUDGET, FSST_TRAIN_PASSES,
     FsstSymbolTable,
 };
+pub use phase_plane::{PhasePlane, PhaseRun, PhaseRunKind, PhaseSiteRef};
 pub use rare_plane::witness::{VAF_BPS_SCALE, WitnessEntry, WitnessPlane};
 pub use rare_plane::{
     GQ_BIN_FLOORS, GQ_NIBBLE_STEP, LEGACY_GQ_BIN_BASE, MAX_RARE_MINIBLOCK_BYTES,
