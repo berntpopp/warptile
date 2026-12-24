@@ -2,13 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufWriter, Write as _};
-use std::path::Path;
+use std::io::BufWriter;
 use std::time::Instant;
 
 use serde_json::json;
 use warptile_capsule::{GRAPH_CONTIG, WarpCapsuleReader};
-use warptile_catalog::{LocusQuery, RegionSiteSummary, WarptileEngine};
+use warptile_catalog::{LocusQuery, WarptileEngine};
 use warptile_core::{
     CallsetId, ConsequenceClass, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId,
     ModalitySlot, STRIPE_WIDTH, SexKaryotype, VariantClass,
@@ -29,6 +28,7 @@ use crate::bed_qc::apply_qc_overrides;
 use crate::cmd_export_vcz::{resolve_export_samples, run_export_vcz};
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::store_meta::StoreMeta;
+use crate::summary_tsv::{UnresolvedAlleles, write_region_summary_tsv};
 
 /// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
 ///
@@ -74,7 +74,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
         }
         QueryModeArg::Witnesses => {
             let allele = args.allele.as_deref().map(decode_uid_hex).transpose()?;
-            let hits = engine.query_subthreshold_witnesses(contig, args.pos, allele);
+            let hits = engine.query_subthreshold_witnesses(contig, args.pos, allele)?;
             json!({
                 "mode": "witnesses",
                 "contig": args.contig,
@@ -92,7 +92,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
                 args.start,
                 args.end,
                 ConsequenceClass::from(cons),
-            );
+            )?;
             let hexes: Vec<String> = alleles.iter().map(encode_uid_hex).collect();
             json!({
                 "mode": "consequence",
@@ -311,19 +311,23 @@ fn run_region_summary(
     let started = Instant::now();
     let rows = engine.query_region_summary(contig, args.start, args.end, class)?;
     let mut total_ac: u64 = 0;
+    let mut total_an: u64 = 0;
     let mut total_an_non_star: u64 = 0;
     let mut total_carriers: u64 = 0;
     let mut total_hom_alt: u64 = 0;
     for row in &rows {
         total_ac = total_ac.saturating_add(row.ac);
+        total_an = total_an.saturating_add(row.an_total_with_star);
         total_an_non_star = total_an_non_star.saturating_add(row.an_non_star);
         total_carriers = total_carriers.saturating_add(row.carrier_subjects);
         total_hom_alt = total_hom_alt.saturating_add(row.hom_alt_subjects);
     }
-    if let Some(out_path) = &args.out {
+    let unresolved = if let Some(out_path) = &args.out {
         meta.ensure_alleles_loaded()?;
-        write_region_summary_tsv(out_path, contig, meta, &rows)?;
-    }
+        write_region_summary_tsv(out_path, contig, meta, &rows)?
+    } else {
+        UnresolvedAlleles::default()
+    };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     Ok(json!({
         "mode": "summary",
@@ -332,61 +336,15 @@ fn run_region_summary(
         "end_0based_excl": args.end,
         "site_count": rows.len(),
         "total_ac": total_ac,
+        "total_an": total_an,
         "total_an_non_star": total_an_non_star,
         "total_carriers": total_carriers,
         "total_hom_alt": total_hom_alt,
         "elapsed_ms": elapsed_ms,
         "out": args.out.as_ref().map(|p| p.display().to_string()),
+        "alleles_without_ref_alt": unresolved.total,
+        "carried_alleles_without_ref_alt": unresolved.carried,
     }))
-}
-
-fn write_region_summary_tsv(
-    out_path: &Path,
-    contig: ContigId,
-    meta: &StoreMeta,
-    rows: &[RegionSiteSummary],
-) -> Result<(), CoreError> {
-    let file = File::create(out_path)
-        .map_err(|e| CoreError::Storage(format!("create {}: {e}", out_path.display())))?;
-    let mut writer = BufWriter::new(file);
-    writeln!(
-        writer,
-        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F"
-    )
-    .map_err(|e| CoreError::Storage(format!("write {}: {e}", out_path.display())))?;
-    let chrom = meta.contigs.name_or_fallback(contig);
-    for row in rows {
-        let pos_1based = row.pos_0based.saturating_add(1);
-        let matched = meta
-            .sites_at(contig, row.pos_0based)
-            .iter()
-            .find(|s| s.allele_uid == row.allele_uid);
-        let ref_str = matched.map_or_else(
-            || ".".to_owned(),
-            |s| String::from_utf8_lossy(&s.ref_bases).into_owned(),
-        );
-        let alt_str = matched.map_or_else(
-            || ".".to_owned(),
-            |s| String::from_utf8_lossy(&s.alt_bases).into_owned(),
-        );
-        let af = if row.an_non_star > 0 {
-            u64_to_f64_exact(row.ac) / u64_to_f64_exact(row.an_non_star)
-        } else {
-            0.0
-        };
-        let f_str = row
-            .inbreeding_f
-            .map_or_else(|| "NA".to_owned(), |v| format!("{v:.6}"));
-        writeln!(
-            writer,
-            "{chrom}\t{pos_1based}\t{ref_str}\t{alt_str}\t{}\t{}\t{af:.6}\t{}\t{}\t{:.6e}\t{f_str}",
-            row.ac, row.an_non_star, row.carrier_subjects, row.hom_alt_subjects, row.hwe_mid_p
-        )
-        .map_err(|e| CoreError::Storage(format!("write {}: {e}", out_path.display())))?;
-    }
-    writer
-        .flush()
-        .map_err(|e| CoreError::Storage(format!("flush {}: {e}", out_path.display())))
 }
 
 fn resolve_query_contig(name: &str, contigs: &ContigRegistry) -> Result<ContigId, CoreError> {

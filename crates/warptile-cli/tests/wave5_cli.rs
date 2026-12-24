@@ -185,7 +185,11 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
 
     // 6. gwas.
     let pheno_path = tmp.path().join("pheno.tsv");
-    fs::write(&pheno_path, "SUBJECT_ID\tY1\n1\t1.0\n2\t2.0\n3\t3.0\n").unwrap();
+    fs::write(
+        &pheno_path,
+        "SUBJECT_ID\tY1\nid:1\t1.0\nid:2\t2.0\nid:3\t3.0\n",
+    )
+    .unwrap();
     let gwas_out = run_warptile(&[
         "gwas",
         "--store",

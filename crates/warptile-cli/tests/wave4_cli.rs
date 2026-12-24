@@ -256,12 +256,15 @@ fn cli_prs_and_gwas_end_to_end() {
         .map(ToOwned::to_owned)
         .collect();
     assert_eq!(prs_lines.len(), 4);
-    assert_eq!(prs_lines[0], "SUBJECT_ID\tT1\tT2");
-    assert_eq!(prs_lines[1], "1\t1.5\t5");
-    assert_eq!(prs_lines[2], "2\t2.5\t4");
-    assert_eq!(prs_lines[3], "3\t-1\t0");
+    assert_eq!(
+        prs_lines[0],
+        "SUBJECT_ID\tSAMPLE\tMISSING_GENOTYPES\tT1\tT2"
+    );
+    assert_eq!(prs_lines[1], "1\tALICE\t0\t1.5\t5");
+    assert_eq!(prs_lines[2], "2\tBOB\t0\t2.5\t4");
+    assert_eq!(prs_lines[3], "3\tCAROL\t0\t-1\t0");
 
-    // Phenotype TSV mixing numeric SubjectId and sample name:
+    // Phenotype TSV mixing the explicit numeric form and sample names:
     //   Subject 1 (ALICE): y0 = 1.0, y1 = -2.0
     //   Subject 2 (BOB):   y0 = 3.0, y1 =  4.0
     //   Subject 3 (CAROL): y0 = 5.0, y1 =  0.5
@@ -274,9 +277,9 @@ fn cli_prs_and_gwas_end_to_end() {
         &pheno_path,
         "\
 SUBJECT_ID\tHEIGHT\tBMI
-1\t1.0\t-2.0
+id:1\t1.0\t-2.0
 BOB\t3.0\t4.0
-3\t5.0\t0.5
+CAROL\t5.0\t0.5
 ",
     )
     .unwrap();
@@ -304,23 +307,67 @@ BOB\t3.0\t4.0
         .lines()
         .map(ToOwned::to_owned)
         .collect();
-    assert_eq!(gwas_lines.len(), 4);
-    assert_eq!(gwas_lines[0], "CHROM\tPOS\tALLELE_UID\tXTY_0\tXTY_1");
-    let cols1: Vec<&str> = gwas_lines[1].split('\t').collect();
+    assert_eq!(gwas_lines.len(), 7);
     assert_eq!(
-        (cols1[0], cols1[1], cols1[3], cols1[4]),
-        ("chr1", "100", "7", "6")
+        gwas_lines[0],
+        "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tAN\tBETA\tSE\tT_STAT\tP\tXTY"
     );
-    let cols2: Vec<&str> = gwas_lines[2].split('\t').collect();
+    // Slopes by hand: Sxy / Sxx with Sxx = 2, 2 and 2/3.
+    let expected = [
+        ("100", "A", "G", "HEIGHT", "3", -1.0, "7"),
+        ("100", "A", "G", "BMI", "3", 1.75, "6"),
+        ("200", "C", "T", "HEIGHT", "3", 2.0, "13"),
+        ("200", "C", "T", "BMI", "3", 1.25, "5"),
+        ("70000", "G", "A", "HEIGHT", "1", -3.0, "1"),
+        ("70000", "G", "A", "BMI", "1", -4.25, "-2"),
+    ];
+    for (line, (pos, reference, alt, name, ac, beta, xty)) in gwas_lines[1..].iter().zip(expected) {
+        let c: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            [c[0], c[1], c[2], c[3], c[5], c[6], c[7], c[8], c[13]],
+            ["chr1", pos, reference, alt, name, "3", ac, "6", xty]
+        );
+        assert!(
+            (c[9].parse::<f64>().unwrap() - beta).abs() < 1e-12,
+            "{line}"
+        );
+    }
+
+    // A sample the store does not know is an error that names it; so is a bare numeric ID.
+    fs::write(&pheno_path, "ID\tY\nALICE\t1\nMALLORY\t2\n1\t3\n").unwrap();
+    let unknown = Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .args(["gwas", "--store", store_str, "--plaintext", "--phenotypes"])
+        .arg(&pheno_path)
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    let message = String::from_utf8_lossy(&unknown.stderr);
+    assert!(
+        message.contains("MALLORY") && message.contains("line 4"),
+        "{message}"
+    );
+    // BOB has no phenotype value and CAROL no row: one subject is left.
+    fs::write(&pheno_path, "ID\tHEIGHT\tBMI\nALICE\t1\t2\nBOB\tNA\t3\n").unwrap();
+    let partial = run_warptile(&[
+        "gwas",
+        "--store",
+        store_str,
+        "--plaintext",
+        "--phenotypes",
+        pheno_path.to_str().unwrap(),
+    ]);
+    let results = &partial["preview"][0]["results"];
     assert_eq!(
-        (cols2[0], cols2[1], cols2[3], cols2[4]),
-        ("chr1", "200", "13", "5")
+        (&results[0]["n"], &results[1]["n"]),
+        (&serde_json::json!(1), &serde_json::json!(2))
     );
-    let cols3: Vec<&str> = gwas_lines[3].split('\t').collect();
-    assert_eq!(
-        (cols3[0], cols3[1], cols3[3], cols3[4]),
-        ("chr1", "70000", "1", "-2")
-    );
+    assert!(results[0]["beta"].is_null());
+
+    fs::write(
+        &pheno_path,
+        "ID\tHEIGHT\tBMI\nALICE\t1\t-2\nBOB\t3\t4\nCAROL\t5\t0.5\n",
+    )
+    .unwrap();
 
     // Verify region filtering (--start / --end) + inline preview mode (no --out).
     let gwas_win0 = run_warptile(&[
@@ -341,9 +388,9 @@ BOB\t3.0\t4.0
     let preview = gwas_win0["preview"].as_array().unwrap();
     assert_eq!(preview.len(), 2);
     assert_eq!(preview[0]["pos_1based"], 100);
-    assert!((preview[0]["xty"][0].as_f64().unwrap() - 7.0).abs() < 1e-12);
+    assert!((preview[0]["results"][0]["xty"].as_f64().unwrap() - 7.0).abs() < 1e-12);
     assert_eq!(preview[1]["pos_1based"], 200);
-    assert!((preview[1]["xty"][1].as_f64().unwrap() - 5.0).abs() < 1e-12);
+    assert!((preview[1]["results"][1]["xty"].as_f64().unwrap() - 5.0).abs() < 1e-12);
 }
 
 #[test]

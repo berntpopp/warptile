@@ -442,6 +442,15 @@ impl StoreMeta {
         self.sites.get(lo..hi).unwrap_or(&[])
     }
 
+    /// Returns all loaded sites from `(contig, pos_0based)` onwards, in sorted order.
+    #[must_use]
+    pub fn sites_from(&self, contig: ContigId, pos_0based: u32) -> &[CohortVariantSite] {
+        let lo = self
+            .sites
+            .partition_point(|s| (s.contig, s.pos_0based) < (contig, pos_0based));
+        self.sites.get(lo..).unwrap_or(&[])
+    }
+
     /// Loads (or creates empty) the `.wtl.ann` [`AlleleAnnotationTable`] for `window`.
     ///
     /// # Errors

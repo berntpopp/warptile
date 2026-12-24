@@ -1,4 +1,4 @@
-//! `clap` argument definitions for compressive analytics subcommands (`prs` and `gwas`).
+//! `clap` argument definitions for analytics subcommands (`prs` and `gwas`).
 
 use std::path::PathBuf;
 
@@ -6,7 +6,7 @@ use clap::Args;
 
 use crate::args::{ModalityArg, StoreAccessArgs};
 
-/// Arguments for `warptile prs` (compressive multi-trait batch Polygenic Risk Scoring).
+/// Arguments for `warptile prs` (multi-trait polygenic scores).
 #[derive(Debug, Args)]
 pub struct PrsArgs {
     /// Store location and keyring options.
@@ -16,21 +16,29 @@ pub struct PrsArgs {
     /// `TRAIT\tALLELE_UID_HEX\tWEIGHT`).
     #[arg(long)]
     pub weights: PathBuf,
-    /// Optional sequencing/assay modality filter (omit to use highest-precedence active modality).
+    /// Optional sequencing/assay modality filter (omit to use, at each locus, the highest-precedence modality
+    /// that called it).
     #[arg(long, value_enum)]
     pub modality: Option<ModalityArg>,
-    /// Optional TSV output file path (`SUBJECT_ID\t<trait1>\t...`).
+    /// Count missing genotypes as zero copies. By default they count as the mean dosage of the
+    /// subjects that have a genotype.
+    #[arg(long)]
+    pub no_mean_imputation: bool,
+    /// Optional TSV output file path (`SUBJECT_ID\tSAMPLE\tMISSING_GENOTYPES\t<trait1>...`).
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
 }
 
-/// Arguments for `warptile gwas` (compressive multi-trait GWAS `X^T · Y` sufficient statistics).
+/// Arguments for `warptile gwas` (linear regression of each trait on each allele).
 #[derive(Debug, Args)]
 pub struct GwasArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Path to phenotype TSV (`SUBJECT_ID\t<pheno1>[\t<pheno2>...]`).
+    /// Path to phenotype TSV (`SAMPLE\t<pheno1>[\t<pheno2>...]`).
+    ///
+    /// Samples are matched by name; write `id:<number>` to select a subject by its numeric
+    /// identifier. `NA`, `nan`, `.` and empty cells are missing, as are samples without a row.
     #[arg(long)]
     pub phenotypes: PathBuf,
     /// Optional contig name filter (e.g., `chr1`).
@@ -42,10 +50,12 @@ pub struct GwasArgs {
     /// Optional exclusive 0-based end coordinate filter.
     #[arg(long)]
     pub end: Option<u32>,
-    /// Optional sequencing/assay modality filter (omit to use highest-precedence active modality).
+    /// Optional sequencing/assay modality filter (omit to use, at each locus, the highest-precedence modality
+    /// that called it).
     #[arg(long, value_enum)]
     pub modality: Option<ModalityArg>,
-    /// Optional TSV output file path (`CHROM\tPOS\tALLELE_UID\tXTY_0...`, 1-based `POS`).
+    /// Optional TSV output file path: one line per allele and trait with N, AC, AN, BETA, SE,
+    /// `T_STAT` and P (1-based `POS`).
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
 }

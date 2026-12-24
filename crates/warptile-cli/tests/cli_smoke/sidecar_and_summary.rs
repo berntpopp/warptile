@@ -97,10 +97,11 @@ chr22\t140000\trs_w2\tC\tT\t99\tPASS\t.\tGT:GQ:DP\t1/1:90:40\t1/1:90:40\t0/1:85:
     assert_eq!(lines.len(), 5);
     assert_eq!(
         lines[0],
-        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F"
+        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F\tAN_NON_STAR\tSTAR_AC"
     );
     assert!(lines[1].starts_with("chr22\t100\tA\tG\t3\t6\t0.500000\t2\t1\t"));
-    assert_eq!(lines[1].split('\t').count(), 11);
+    assert_eq!(lines[1].split('\t').count(), 13);
+    assert!(lines[1].ends_with("\t6\t0"));
     assert!(lines[4].starts_with("chr22\t140000\tC\tT\t5\t6\t0.833333\t3\t2\t"));
     // Multiallelic window 1 has two rows at POS=70000 (A->G and A->T), each AC=1, AN=6, AF=0.166667.
     let w1_rows: Vec<&str> = lines[2..4].to_vec();
@@ -155,7 +156,7 @@ chr22\t140000\trs_w2\tC\tT\t99\tPASS\t.\tGT:GQ:DP\t1/1:90:40\t1/1:90:40\t0/1:85:
     assert_eq!(sum_empty["site_count"], 0);
     assert_eq!(
         fs::read_to_string(&empty_tsv).unwrap(),
-        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F\n"
+        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F\tAN_NON_STAR\tSTAR_AC\n"
     );
 
     // Verify `warptile an --allele <hex>` truly uses minimal load (skips alleles.wmeta,

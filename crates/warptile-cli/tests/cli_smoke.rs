@@ -193,13 +193,13 @@ W\tHG002\t1\tchr1\t0\t15\t>s1>s3>s4
     ]);
     assert_eq!(cons_out["count"], 1);
 
-    // 6. an (before replace: S1=0/1 (+1), S2=0/0 with upstream het del -> star_ac=1, an_non_star=3)
+    // 6. an (before replace: S1=0/1 (+1), S2=0/0 called, which wins over the upstream het del)
     let an_out = run_warptile(&[
         "an", "--store", store_str, "--contig", "chr1", "--pos", "101",
     ]);
     assert_eq!(an_out["ac"], 1);
-    assert_eq!(an_out["star_ac"], 1);
-    assert_eq!(an_out["an_non_star"], 3);
+    assert_eq!(an_out["star_ac"], 0);
+    assert_eq!(an_out["an_non_star"], 4);
     assert_eq!(an_out["an_total_with_star"], 4);
 
     // 7. replace (S1 callset 1 -> 3: upgrade 0/1 -> 1/1)
@@ -268,8 +268,8 @@ chr1\t102\trs102\tT\tG\t95\tPASS\t.\tGT:GQ:DP:AD\t1/1:85:40:0,40
         vcf_cohort_out.to_str().unwrap(),
     ]);
     let cohort_text = fs::read_to_string(&vcf_cohort_out).unwrap();
-    assert!(cohort_text.contains("AN_NON_STAR=3"));
-    assert!(cohort_text.contains("STAR_AC=1"));
+    assert!(cohort_text.contains("AN_NON_STAR=4"));
+    assert!(cohort_text.contains("STAR_AC=0"));
 
     let bcf_out = tmp.path().join("cohort.bcf");
     run_warptile(&[
