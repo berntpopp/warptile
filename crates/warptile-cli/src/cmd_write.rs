@@ -26,7 +26,7 @@ use crate::args::{
     ReplaceArgs,
 };
 use crate::cmd_ingest::{
-    ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file,
+    ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file, report_notes,
     resolve_ingest_format,
 };
 use crate::store_meta::{
@@ -204,6 +204,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         min_dp: engine.staged_snapshot().policy.min_dp,
         strip_cohort_info: false,
         storage_profile,
+        notes: Arc::default(),
     };
     let cap_cryptor = if storage_profile.is_locus_only() {
         None
@@ -228,6 +229,20 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         return Err(CoreError::Storage(format!(
             "callset {} is already registered; nothing was replaced",
             args.new_callset_id
+        )));
+    }
+    meta.ensure_samples_loaded()?;
+    if let Some(known) = meta.samples.get(&old_desc.subject.0)
+        && known.sample_name != ingested.sample_name
+        && !args.allow_sample_rename
+    {
+        return Err(CoreError::Codec(format!(
+            "callset {} is of sample {:?}, but {} has sample {:?}; nothing was replaced. Give \
+             --allow-sample-rename if this is the same person",
+            old_id.0,
+            known.sample_name,
+            args.input.display(),
+            ingested.sample_name
         )));
     }
 
@@ -262,7 +277,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
             .added_events
             .saturating_add(receipt.retracted_events)
     });
-    Ok(json!({
+    let mut report = json!({
         "status": "replaced",
         "old_callset_id": old_id.0,
         "new_callset_id": ingested.data.callset_id.0,
@@ -270,7 +285,9 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         "added_events": receipt.added_events,
         "retracted_events": receipt.retracted_events,
         "committed_seq": snapshot.seq.0,
-    }))
+    });
+    report_notes(&options, &mut report);
+    Ok(report)
 }
 
 /// Number of events that turn the old callset into the new one; `None` if the old capsule does not
@@ -311,6 +328,17 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
+    if let Some(subject) = args.shred_subject.map(GlobalSubjectId) {
+        // Shredding again is allowed, for example after an interrupted run.
+        let shredded = engine
+            .staged_snapshot()
+            .shredded_subjects
+            .contains(&subject)
+            || cryptor_ref.is_some_and(|c| c.is_shredded(subject));
+        if !shredded && engine.callsets().all(|(_, c)| c.subject != subject) {
+            return Err(CoreError::NotFound(format!("subject {}", subject.0)));
+        }
+    }
 
     let will_inplace_scrub = args.callset_id.is_none()
         && args.shred_subject.is_some_and(|sid| {

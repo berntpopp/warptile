@@ -15,6 +15,7 @@ mod columns_phase;
 mod fields;
 mod gt_cells;
 mod io_helpers;
+mod notes;
 mod pipeline;
 mod record;
 mod sample_slots;
@@ -29,12 +30,14 @@ pub use self::bulk_stream::{
     WindowFactChunk, stream_vcf_bulk_collapsing, stream_vcf_reader_bulk_collapsing,
 };
 pub use self::collapse::collapse_hom_ref_blocks;
+pub use self::notes::IngestNotes;
 pub use self::spool::{SpooledCallsets, spool_vcf_or_bcf_path};
 pub(crate) use self::sv::normalize_alt_bytes;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Cursor, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use noodles::bgzf;
 use warptile_capsule::{
@@ -81,6 +84,8 @@ pub struct VcfIngestOptions {
     /// Storage fidelity and axis-retention profile (`ClinicalDual`, `BiobankDual`, `LocusBcf`,
     /// or `LocusGt`).
     pub storage_profile: StorageProfile,
+    /// Counts what could not be stored as written; clones of the options share the counters.
+    pub notes: Arc<IngestNotes>,
 }
 
 impl Default for VcfIngestOptions {
@@ -97,6 +102,7 @@ impl Default for VcfIngestOptions {
             min_dp: 1,
             strip_cohort_info: false,
             storage_profile: StorageProfile::ClinicalDual,
+            notes: Arc::default(),
         }
     }
 }

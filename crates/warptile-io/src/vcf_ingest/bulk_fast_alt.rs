@@ -77,7 +77,6 @@ pub(super) fn emit_fast_biallelic_alt(
         return Ok(false);
     };
     let gt_only = options.storage_profile.is_gt_only();
-    let gq = parse_gq(tokens.gq)?;
     let dp = if format.dp.is_none() {
         site.info_dp
     } else {
@@ -116,6 +115,7 @@ pub(super) fn emit_fast_biallelic_alt(
             ));
         }
     }
+    let gq = parse_gq(tokens.gq, &options.notes)?;
     let ploidy = ploidy_override(site, 2)?;
     sink.capsule.records.push(CapsuleVariantRecord {
         allele_uid: alt.allele_uid,

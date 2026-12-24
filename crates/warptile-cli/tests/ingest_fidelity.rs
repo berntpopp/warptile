@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::fs;
 
 use common::{HEADER, Store};
+use serde_json::Value;
 
 /// Modes that keep exact qualities.
 const EXACT: [&[&str]; 5] = [
@@ -81,6 +82,202 @@ fn a_quality_of_zero_is_not_a_missing_one() {
                     assert_eq!(*got, format!("{}:{gq}", want[0]), "{mode:?} {compacted}");
                 }
             }
+        }
+    }
+}
+
+/// Lines without `ALT` keep their columns in lossless mode, and count like before.
+#[test]
+fn a_line_without_alt_keeps_its_columns() {
+    let rows = [
+        "chr1 100 rs1 C . 31.5 PASS DP=7 GT:GQ:DP 0/0:40:7 ./.:.:. 0:3:.",
+        "chr1 101 . CA . . LowQual . GT:GQ:DP 0/0:0:0 0/0:9:1 0|0:.:.",
+        "chr1 102 . A . 3 PASS . GT 0/0 0/0 0/0",
+        "chr1 102 . A G . PASS . GT:GQ:DP 0/1:40:7 0/0:.:. ./.:.:.",
+        "chr1 104 . T . 5 . DP=1 GT:GQ:DP 0/0:40:7 0/0:40:7 0/0:40:7",
+        "chrX 50000000 . T . 5 . DP=1 GT:GQ:DP 0/0:40:7 0:40:7 ./.:.:7",
+    ]
+    .map(str::to_owned);
+    let info = "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n#CHROM";
+    let text = vcf(3, &rows).replace("#CHROM", info);
+    let store = Store::init(&["--plaintext"]);
+    let input = store.write("in.vcf", &text);
+    let args = ["--input", &input, "--subject-id", "1", "--callset-id", "1"];
+    store.run("ingest", &args);
+    for sample in 0..3 {
+        let id = (sample + 1).to_string();
+        let got = exported(&store, &["--callset-id", &id]);
+        assert_eq!(got.len(), rows.len(), "{got:#?}");
+        for (got, row) in got.iter().zip(&rows) {
+            let f: Vec<&str> = row.split(' ').collect();
+            let mut want = f[..9].join(" ");
+            want.push(' ');
+            want.push_str(f[9 + sample]);
+            if f[8] == "GT" {
+                // Declared quality fields are always written.
+                want = want.replacen(" GT ", " GT:GQ:DP ", 1) + ":.:.";
+            }
+            assert_eq!(*got, want);
+        }
+    }
+}
+
+/// Collapsed reference calls come back as blocks with `INFO/END`, which the source does not define.
+#[test]
+fn every_exported_field_is_defined_in_the_header() {
+    let rows = [
+        "chr1 100 . A C . PASS . GT 0/1",
+        "chr1 101 . A C . q1 . GT 0/0",
+    ]
+    .map(str::to_owned);
+    let text = vcf(1, &rows);
+    for mode in EXACT {
+        let store = Store::init(&["--plaintext"]);
+        let input = store.write("in.vcf", &text);
+        let mut args = vec!["--input", &input, "--callset-id", "1", "--subject-id", "1"];
+        args.extend_from_slice(mode);
+        store.run("ingest", &args);
+        let lines = exported(&store, &["--callset-id", "1"]);
+        let header = fs::read_to_string(store.path("out.vcf")).unwrap();
+        for line in &lines {
+            let f: Vec<&str> = line.split(' ').collect();
+            let info = f[7].split(';').filter(|k| *k != ".");
+            let info = info.map(|k| ("INFO", k.split('=').next().unwrap()));
+            let format = f[8].split(':').map(|k| ("FORMAT", k));
+            let filter = f[6].split(';').filter(|k| !matches!(*k, "." | "PASS"));
+            for (kind, key) in info.chain(format).chain(filter.map(|k| ("FILTER", k))) {
+                let count = header.matches(&format!("##{kind}=<ID={key},")).count();
+                assert_eq!(count, 1, "{mode:?} {kind}/{key}\n{header}");
+            }
+        }
+        assert_eq!(header.matches("#CHROM").count(), 1);
+    }
+}
+
+/// Every mode, those without exact qualities included.
+const ALL: [&[&str]; 7] = [
+    EXACT[0],
+    EXACT[1],
+    EXACT[2],
+    EXACT[3],
+    EXACT[4],
+    &["--profile", "locus-bcf"],
+    &["--bulk-load", "--profile", "locus-gt"],
+];
+
+/// Report and warnings of a load of `text`.
+fn load(store: &Store, text: &str, mode: &[&str]) -> (Value, String) {
+    let input = store.write("in.vcf", text);
+    let mut args = vec!["--input", &input, "--subject-id", "1", "--callset-id", "1"];
+    args.extend_from_slice(mode);
+    let out = store.output("ingest", &args);
+    let warnings = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{warnings}");
+    (serde_json::from_slice(&out.stdout).unwrap(), warnings)
+}
+
+#[test]
+fn a_quality_above_255_is_reported() {
+    // Three values above 255; 255.4 rounds to 255.
+    let rows = [
+        "chr1 100 . A C . PASS . GT:GQ:DP 0/1:256:9 0/0:999:9 0/1:255:9",
+        "chr1 200 . A C . PASS . GT:GQ:DP 1/1:255.4:9 0/1:300.5:9 ./.:.:9",
+    ]
+    .map(str::to_owned);
+    for mode in ALL {
+        let store = Store::init(&["--plaintext"]);
+        let (report, warnings) = load(&store, &vcf(3, &rows), mode);
+        let want = if mode.contains(&"locus-gt") { 0 } else { 3 };
+        assert_eq!(report["capped_gq_calls"], want, "{mode:?}");
+        let warned = warnings.contains("3 calls have GQ above 255");
+        assert_eq!(warned, want > 0, "{mode:?} {warnings}");
+    }
+}
+
+#[test]
+fn contradicting_calls_of_one_allele_are_reported() {
+    let rows = [
+        "chr1 100 . A C . PASS . GT 0/1 0/1 0|1 ./. 0/0 0/.",
+        // Copies differ in the first and fifth, the haplotype in the third.
+        "chr1 100 . A C . PASS . GT 1/1 0/1 1|0 0/1 0/1 0/0",
+        // The first allele is that of the next line: one contradiction in the second sample.
+        "chr1 200 . AT AG,A . PASS . GT 1/2 0/1 0/0 0/0 0/2 ./.",
+        "chr1 201 . T G . PASS . GT 0/1 0/0 0/0 0/0 0/0 0/1",
+        "chr1 300 . A C . PASS . GT 0/1 0/1 0/1 0/1 0/1 0/1",
+        "chr1 300 . A G . PASS . GT 0/0 0/0 0/0 0/0 0/0 0/0",
+    ]
+    .map(str::to_owned);
+    for mode in ALL {
+        let store = Store::init(&["--plaintext"]);
+        let (report, warnings) = load(&store, &vcf(6, &rows), mode);
+        assert_eq!(report["conflicting_duplicate_calls"], 4, "{mode:?}");
+        assert!(warnings.contains("4 calls differ"), "{mode:?} {warnings}");
+    }
+}
+
+#[test]
+fn an_alt_listed_twice_is_rejected() {
+    for alt in ["C,G,C", "c,C", "C,<NON_REF>,C"] {
+        let row = format!("chr1 100 . A {alt} . PASS . GT 0/1");
+        for mode in ALL {
+            let store = Store::init(&["--plaintext"]);
+            let input = store.write("in.vcf", &vcf(1, &[row.clone()]));
+            let mut args = vec!["--input", &input];
+            args.extend_from_slice(mode);
+            let error = store.fail("ingest", &args);
+            assert!(error.contains("twice"), "{mode:?} {error}");
+        }
+    }
+}
+
+#[test]
+fn replace_needs_the_same_sample_name() {
+    let store = Store::init(&["--plaintext"]);
+    let text = vcf(1, &["chr1 100 . A C . PASS . GT 0/1".to_owned()]);
+    load(&store, &text, &[]);
+    let input = store.write("other.vcf", &text.replace("FORMAT\tS1", "FORMAT\tT1"));
+    let args = |new| {
+        [
+            "--old-callset-id",
+            "1",
+            "--new-callset-id",
+            new,
+            "--input",
+            &input,
+        ]
+        .map(str::to_owned)
+    };
+    let args: Vec<String> = args("2").into();
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let error = store.fail("replace", &args);
+    assert!(error.contains("S1") && error.contains("T1"), "{error}");
+    assert_eq!(exported(&store, &["--callset-id", "1"]).len(), 1);
+    args.push("--allow-sample-rename");
+    store.run("replace", &args);
+    // Without the option, the new name is the one to match.
+    let input = store.write("same.vcf", &text.replace("FORMAT\tS1", "FORMAT\tT1"));
+    let same = [
+        "--old-callset-id",
+        "2",
+        "--new-callset-id",
+        "3",
+        "--input",
+        &input,
+    ];
+    store.run("replace", &same);
+}
+
+#[test]
+fn shredding_needs_a_known_subject() {
+    for flags in [&["--plaintext"][..], &[]] {
+        let store = Store::init(flags);
+        let row = "chr1 100 . A C . PASS . GT 0/1".to_owned();
+        load(&store, &vcf(1, &[row]), &[]);
+        let error = store.fail("delete", &["--shred-subject", "77"]);
+        assert!(error.contains("not found"), "{error}");
+        for new in [true, false] {
+            let report = store.run("delete", &["--shred-subject", "1"]);
+            assert_eq!(report["newly_shredded"], new);
         }
     }
 }

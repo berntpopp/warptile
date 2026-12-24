@@ -216,6 +216,9 @@ pub struct ReplaceArgs {
     /// rejected.
     #[arg(long)]
     pub coord_system: Option<String>,
+    /// Accept an input whose sample has another name than the replaced callset's.
+    #[arg(long)]
+    pub allow_sample_rename: bool,
 }
 
 /// Arguments for `warptile delete`.
