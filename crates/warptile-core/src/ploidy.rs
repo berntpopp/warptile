@@ -227,10 +227,9 @@ impl CallabilityBand {
             return Self::Band1Low;
         }
         match gq {
-            None => Self::Band3HighPass,
             Some(q) if q < 20 => Self::Band1Low,
             Some(q) if q < 30 => Self::Band2Medium,
-            Some(_) => Self::Band3HighPass,
+            None | Some(_) => Self::Band3HighPass,
         }
     }
 

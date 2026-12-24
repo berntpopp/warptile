@@ -51,6 +51,8 @@ pub(crate) fn compress_zstd_tl(plain: &[u8]) -> Result<Vec<u8>, CoreError> {
 pub(crate) const METADATA_SECTION_ID: u32 = u32::MAX;
 /// Section identifier of the encrypted capsule contig directory.
 pub(crate) const DIRECTORY_SECTION_ID: u32 = u32::MAX - 1;
+/// Length of the `callset_id || section_id` plaintext prefix.
+pub(crate) const SECTION_PREFIX_LEN: usize = 12;
 const METADATA_VERSION: u8 = 1;
 const INIT_DECOMPRESS_CAP_MAX: usize = 64 * 1024;
 
@@ -117,6 +119,22 @@ pub(crate) struct SectionCtx<'a> {
     pub subject: GlobalSubjectId,
     pub cryptor: Option<&'a dyn EnvelopeCryptor>,
     pub raw_sections: bool,
+    /// Stored header bytes when [`crate::MODE_FLAG_HEADER_BOUND`] is set.
+    pub bound_header: Option<&'a [u8]>,
+}
+
+impl SectionCtx<'_> {
+    /// Returns the AAD of `section_id`. Contig groups are sealed before the header exists, so
+    /// only the metadata and directory envelopes bind it.
+    fn aad(&self, section_id: u32) -> Vec<u8> {
+        let mut aad = section_aad(self.callset, section_id).to_vec();
+        if matches!(section_id, METADATA_SECTION_ID | DIRECTORY_SECTION_ID)
+            && let Some(header) = self.bound_header
+        {
+            aad.extend_from_slice(header);
+        }
+        aad
+    }
 }
 
 /// Stored section bytes plus their uncompressed length and CRC32.
@@ -150,7 +168,7 @@ pub(crate) fn seal_section(
     } else {
         let plain = Zeroizing::new(w.into_bytes());
         let compressed = compress_zstd_tl(&plain)?;
-        let aad = section_aad(ctx.callset, section_id);
+        let aad = ctx.aad(section_id);
         match ctx.cryptor {
             Some(cryptor) => cryptor.encrypt_with_aad(ctx.subject, &compressed, &aad)?,
             None => compressed,
@@ -195,7 +213,7 @@ pub(crate) fn open_section(
         }
         return strip_section_prefix(stored, ctx.callset, section_id);
     }
-    let aad = section_aad(ctx.callset, section_id);
+    let aad = ctx.aad(section_id);
     let decrypted;
     let compressed = if encrypted {
         let cryptor = ctx.cryptor.ok_or_else(|| {
@@ -233,7 +251,7 @@ pub(crate) fn seal_directory(ctx: SectionCtx<'_>, raw_dir: &[u8]) -> Result<Vec<
     let mut framed = Zeroizing::new(Vec::with_capacity(compressed.len().saturating_add(4)));
     framed.extend_from_slice(&raw_len.to_le_bytes());
     framed.extend_from_slice(&compressed);
-    let aad = section_aad(ctx.callset, DIRECTORY_SECTION_ID);
+    let aad = ctx.aad(DIRECTORY_SECTION_ID);
     cryptor.encrypt_with_aad(ctx.subject, &framed, &aad)
 }
 
@@ -250,7 +268,7 @@ pub(crate) fn open_directory(
     let cryptor = ctx.cryptor.ok_or_else(|| {
         CoreError::DecryptionFailed("capsule is encrypted but no cryptor was supplied".into())
     })?;
-    let aad = section_aad(ctx.callset, DIRECTORY_SECTION_ID);
+    let aad = ctx.aad(DIRECTORY_SECTION_ID);
     let framed = Zeroizing::new(cryptor.decrypt_with_aad(ctx.subject, stored_dir, &aad)?);
     let mut cur = WireCursor::new(&framed);
     let raw_len = cur.read_u32()?;

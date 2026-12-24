@@ -8,6 +8,7 @@ use warptile_core::{
     LocusAnchor, LogHeteroplasmy, LogMicroVaf, PhaseInfo,
 };
 
+use crate::decode_limit::DecodeBudget;
 use crate::record_codec::{
     decode_partition, decode_ploidy, get_gt, get_local_alleles, get_phase, partition_byte, put_gt,
     put_local_alleles, put_phase,
@@ -364,6 +365,7 @@ fn encode_optional_lanes(
 pub(crate) fn decode_lossless_lanes(
     cur: &mut WireCursor<'_>,
     identities: Vec<(AlleleUid, LocusAnchor, AllelePayload, AlleleFlags)>,
+    budget: &mut DecodeBudget,
 ) -> Result<Vec<CapsuleVariantRecord>, CoreError> {
     let n = identities.len();
     let lflags = cur.read_u8()?;
@@ -479,10 +481,11 @@ pub(crate) fn decode_lossless_lanes(
             }
             None => 0,
         };
-        let filter = filter_table
+        let shared_filter = filter_table
             .get(flt_idx)
-            .cloned()
             .ok_or_else(|| CoreError::Codec(format!("filter index {flt_idx} out of range")))?;
+        budget.charge_filter(shared_filter)?;
+        let filter = shared_filter.clone();
         let gq = gq_lane.get(i).copied().unwrap_or(0);
         let dp = get_varint_u32(&mut dp_cur)?;
         let source_alt_index = match uniform_src_alt {

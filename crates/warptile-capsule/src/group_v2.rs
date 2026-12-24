@@ -18,8 +18,9 @@ use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, LocusAnchor,
 };
 
+use crate::decode_limit::DecodeBudget;
 use crate::format::CapsuleMode;
-use crate::group::{DecodedGroup, GroupInput, GroupRecords};
+use crate::group::{DecodedGroup, GroupInput, GroupRecords, table_ref};
 use crate::group_v2_lossless::{decode_lossless_lanes, encode_lossless_lanes};
 use crate::group_v2_quant::{
     decode_quantized_lanes, decode_ref_blocks_v2, decode_spanning_and_witnesses,
@@ -276,20 +277,13 @@ pub(crate) fn encode_group_v2(
     Ok(w.into_bytes())
 }
 
-fn table_get<T: Clone>(table: &[T], idx: u64, what: &str) -> Result<T, CoreError> {
-    usize::try_from(idx)
-        .ok()
-        .and_then(|i| table.get(i))
-        .cloned()
-        .ok_or_else(|| CoreError::Codec(format!("{what} index {idx} out of range")))
-}
-
 /// Decodes one contig group's plaintext payload encoded by [`encode_group_v2`].
 #[allow(clippy::too_many_lines)]
 pub(crate) fn decode_group_v2(
     bytes: &[u8],
     contig: ContigId,
     mode: CapsuleMode,
+    budget: &mut DecodeBudget,
 ) -> Result<DecodedGroup, CoreError> {
     let mut cur = WireCursor::new(bytes);
     if cur.read_u8()? != GROUP_VERSION_V2 {
@@ -316,6 +310,7 @@ pub(crate) fn decode_group_v2(
     let n_blocks = get_len(&mut cur, 0)?;
     let n_spans = get_len(&mut cur, 0)?;
     let n_witnesses = get_len(&mut cur, 0)?;
+    budget.charge_counts(n_records, n_blocks, n_spans, n_witnesses)?;
 
     let n_coords = get_len(&mut cur, 24)?;
     let mut coords = Vec::with_capacity(n_coords);
@@ -395,7 +390,7 @@ pub(crate) fn decode_group_v2(
                 Some(c) => c.read_varint_u64()?,
                 None => 0,
             };
-            let coord = table_get(&coords, coord_i, "coordinate system")?;
+            let coord = *table_ref(&coords, coord_i, "coordinate system")?;
             let anchor = match code {
                 TAG_REGION_REPEAT => LocusAnchor::RegionRepeat {
                     contig,
@@ -431,11 +426,10 @@ pub(crate) fn decode_group_v2(
                 },
             };
             let payload = if code >= TAG_LINEAR_INDEL {
-                table_get(
-                    &payloads,
-                    payload_idx_cur.read_varint_u64()?,
-                    "allele payload",
-                )?
+                let idx = payload_idx_cur.read_varint_u64()?;
+                let shared = table_ref(&payloads, idx, "allele payload")?;
+                budget.charge_payload(shared)?;
+                shared.clone()
             } else {
                 let (r, a) =
                     snv_bases(code).ok_or_else(|| CoreError::Codec("bad SNV code".into()))?;
@@ -476,7 +470,7 @@ pub(crate) fn decode_group_v2(
 
         match mode {
             CapsuleMode::LosslessClinical => {
-                GroupRecords::Lossless(decode_lossless_lanes(&mut cur, identities)?)
+                GroupRecords::Lossless(decode_lossless_lanes(&mut cur, identities, budget)?)
             }
             CapsuleMode::QuantizedBiobank => {
                 GroupRecords::Quantized(decode_quantized_lanes(&mut cur, identities)?)
