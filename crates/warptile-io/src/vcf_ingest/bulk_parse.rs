@@ -1,215 +1,333 @@
-//! Raw `VCF` `FORMAT`, `INFO`, and per-sample token parsers for parallel bulk ingestion.
+//! Raw `VCF` `FORMAT`, `INFO`, and per-sample token parsers.
 
+use std::collections::HashMap;
+
+use noodles::vcf;
+use noodles::vcf::header::record::value::map::{format, info};
 use warptile_core::{CoreError, ExtTagValue, GenotypeCall};
 
+use super::fields::{IntList, SampleFields};
+use super::notes::IngestNotes;
 use super::site::SiteContext;
 use crate::vcf_tags::{
-    FORMAT_EXT_PREFIX, INFO_EXT_PREFIX, ParsedSampleFields, STANDARD_INFO_KEYS, parse_svclaim_str,
+    FORMAT_EXT_PREFIX, INFO_EXT_PREFIX, STANDARD_INFO_KEYS, fraction_to_u8, parse_svclaim_str,
 };
+
+/// Declared value type of an `INFO`/`FORMAT` key, deciding how its text is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagType {
+    Integer,
+    Float,
+    Text,
+}
+
+/// Header facts the line parsers need.
+#[derive(Debug, Default)]
+pub(super) struct HeaderInfo {
+    /// Number of genotype columns (`0` for sites-only files).
+    pub(super) sample_count: usize,
+    info_types: HashMap<String, TagType>,
+    format_types: HashMap<String, TagType>,
+}
+
+impl HeaderInfo {
+    pub(super) fn new(header: &vcf::Header) -> Self {
+        let info_types = header.infos().iter().map(|(k, m)| {
+            let ty = match m.ty() {
+                info::Type::Integer => TagType::Integer,
+                info::Type::Float => TagType::Float,
+                _ => TagType::Text,
+            };
+            (k.clone(), ty)
+        });
+        let format_types = header.formats().iter().map(|(k, m)| {
+            let ty = match m.ty() {
+                format::Type::Integer => TagType::Integer,
+                format::Type::Float => TagType::Float,
+                _ => TagType::Text,
+            };
+            (k.clone(), ty)
+        });
+        Self {
+            sample_count: header.sample_names().len(),
+            info_types: info_types.collect(),
+            format_types: format_types.collect(),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct FormatLayout {
+    pub(super) keys: usize,
     pub(super) gt: Option<usize>,
     pub(super) gq: Option<usize>,
     pub(super) dp: Option<usize>,
     pub(super) min_dp: Option<usize>,
-    pub(super) len: Option<usize>,
     pub(super) ad: Option<usize>,
     pub(super) pl: Option<usize>,
-    pub(super) laa: Option<usize>,
-    pub(super) lad: Option<usize>,
-    pub(super) lpl: Option<usize>,
-    pub(super) ps: Option<usize>,
-    pub(super) psl: Option<usize>,
-    pub(super) pso: Option<usize>,
-    pub(super) vaf: Option<usize>,
-    pub(super) af: Option<usize>,
-    pub(super) hf: Option<usize>,
-    pub(super) m5mc: Option<usize>,
-    pub(super) m5hmc: Option<usize>,
-    pub(super) somatic: Option<usize>,
-    pub(super) extra: Vec<(usize, String)>,
+    /// `LEN`, the length of a reference block.
+    pub(super) len: Option<usize>,
+    kinds: Vec<Field>,
     pub(super) has_special_flags: bool,
     pub(super) has_no_extra_tags: bool,
     pub(super) has_no_phase_tags: bool,
-    pub(super) max_fast_idx: usize,
-    pub(super) max_fast_gt_only_idx: usize,
-    pub(super) max_fast_alt_idx: usize,
+}
+
+/// What a `FORMAT` column holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Field {
+    Gt,
+    Gq,
+    Dp,
+    MinDp,
+    Len,
+    Ad,
+    Pl,
+    Laa,
+    Lad,
+    Lpl,
+    PhaseSet,
+    PhaseSetList,
+    PhaseSetOrdinal,
+    Vaf,
+    Heteroplasmy,
+    M5mc,
+    M5hmc,
+    Somatic,
+    Extra(String, Option<TagType>),
+    Ignored,
 }
 
 impl FormatLayout {
-    pub(super) fn parse(fmt: &str, strip_vendor_format: bool) -> Self {
+    /// Parses a `FORMAT` column.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] for empty or repeated keys.
+    pub(super) fn parse(
+        fmt: &str,
+        strip_vendor_format: bool,
+        header: &HeaderInfo,
+    ) -> Result<Self, CoreError> {
         let mut out = Self::default();
+        let mut seen: Vec<&str> = Vec::new();
+        if fmt == "." {
+            out.keys = 1;
+            out.kinds.push(Field::Ignored);
+            return Ok(out);
+        }
         for (idx, key) in fmt.split(':').enumerate() {
-            match key {
-                "GT" => out.gt = Some(idx),
-                "GQ" => out.gq = Some(idx),
-                "DP" => out.dp = Some(idx),
-                "MIN_DP" => out.min_dp = Some(idx),
-                "LEN" => {
-                    out.len = Some(idx);
-                    out.has_special_flags = true;
-                }
-                "AD" => out.ad = Some(idx),
-                "PL" => out.pl = Some(idx),
-                "LAA" => out.laa = Some(idx),
-                "LAD" => out.lad = Some(idx),
-                "LPL" => out.lpl = Some(idx),
-                "PS" => out.ps = Some(idx),
-                "PSL" => out.psl = Some(idx),
-                "PSO" => out.pso = Some(idx),
-                "VAF" => {
-                    out.vaf = Some(idx);
-                    out.has_special_flags = true;
-                }
-                "AF" => {
-                    out.af = Some(idx);
-                    out.has_special_flags = true;
-                }
-                "HF" => {
-                    out.hf = Some(idx);
-                    out.has_special_flags = true;
-                }
-                "M5mC" | "M5MC" => {
-                    out.m5mc = Some(idx);
-                    out.has_special_flags = true;
-                }
-                "M5hmC" | "M5HMC" => {
-                    out.m5hmc = Some(idx);
-                    out.has_special_flags = true;
-                }
-                "SOMATIC" => {
-                    out.somatic = Some(idx);
-                    out.has_special_flags = true;
-                }
-                _ if !strip_vendor_format && !key.is_empty() && key != "." => {
-                    out.extra.push((idx, format!("{FORMAT_EXT_PREFIX}{key}")));
-                }
+            if key.is_empty() || seen.contains(&key) {
+                return Err(CoreError::Codec(format!(
+                    "empty or repeated key in FORMAT '{fmt}'"
+                )));
+            }
+            seen.push(key);
+            let kind = match key {
+                "GT" => Field::Gt,
+                "GQ" => Field::Gq,
+                "DP" => Field::Dp,
+                "MIN_DP" => Field::MinDp,
+                "LEN" => Field::Len,
+                "AD" => Field::Ad,
+                "PL" => Field::Pl,
+                "LAA" => Field::Laa,
+                "LAD" => Field::Lad,
+                "LPL" => Field::Lpl,
+                "PS" => Field::PhaseSet,
+                "PSL" => Field::PhaseSetList,
+                "PSO" => Field::PhaseSetOrdinal,
+                "VAF" | "AF" => Field::Vaf,
+                "HF" => Field::Heteroplasmy,
+                "M5mC" | "M5MC" => Field::M5mc,
+                "M5hmC" | "M5HMC" => Field::M5hmc,
+                "SOMATIC" => Field::Somatic,
+                _ if strip_vendor_format => Field::Ignored,
+                _ => Field::Extra(
+                    format!("{FORMAT_EXT_PREFIX}{key}"),
+                    header.format_types.get(key).copied(),
+                ),
+            };
+            match kind {
+                Field::Gt => out.gt = Some(idx),
+                Field::Gq => out.gq = Some(idx),
+                Field::Dp => out.dp = Some(idx),
+                Field::MinDp => out.min_dp = Some(idx),
+                Field::Ad => out.ad = Some(idx),
+                Field::Pl => out.pl = Some(idx),
+                Field::Len => out.len = Some(idx),
                 _ => {}
             }
+            out.kinds.push(kind);
         }
-        out.has_no_phase_tags = out.ps.is_none() && out.psl.is_none() && out.pso.is_none();
-        out.has_no_extra_tags = out.extra.is_empty()
-            && out.has_no_phase_tags
-            && out.laa.is_none()
-            && out.lad.is_none()
-            && out.lpl.is_none();
-        let fast_indices = [out.gt, out.gq, out.dp, out.min_dp, out.ad, out.laa, out.lad];
-        out.max_fast_idx = fast_indices.into_iter().flatten().max().unwrap_or(0);
-        let fast_gt_only_indices = [out.gt, out.gq, out.dp, out.min_dp];
-        out.max_fast_gt_only_idx = fast_gt_only_indices
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(0);
-        let fast_alt_indices = [out.gt, out.gq, out.dp, out.min_dp, out.ad, out.pl];
-        out.max_fast_alt_idx = fast_alt_indices.into_iter().flatten().max().unwrap_or(0);
-        out
+        out.keys = out.kinds.len();
+        let has = |wanted: &[Field]| out.kinds.iter().any(|k| wanted.contains(k));
+        out.has_special_flags = has(&[
+            Field::Len,
+            Field::Vaf,
+            Field::Heteroplasmy,
+            Field::M5mc,
+            Field::M5hmc,
+            Field::Somatic,
+        ]);
+        out.has_no_phase_tags =
+            !has(&[Field::PhaseSet, Field::PhaseSetList, Field::PhaseSetOrdinal]);
+        out.has_no_extra_tags = out.has_no_phase_tags
+            && !has(&[Field::Laa, Field::Lad, Field::Lpl])
+            && !out.kinds.iter().any(|k| matches!(k, Field::Extra(..)));
+        Ok(out)
     }
 }
 
-pub(super) fn parse_u32_opt(s: &str) -> Option<u32> {
+/// Parses a non-negative integer; `.` and an empty field are missing.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for any other text.
+pub(super) fn parse_u32_opt(key: &str, s: &str) -> Result<Option<u32>, CoreError> {
     if s.is_empty() || s == "." {
-        None
-    } else {
-        s.parse::<u32>().ok()
+        return Ok(None);
     }
+    s.parse()
+        .map(Some)
+        .map_err(|_| CoreError::Codec(format!("{key} '{s}' is not a non-negative integer")))
 }
 
-pub(super) fn parse_u8_clamped(s: &str) -> u8 {
-    parse_u32_opt(s).map_or(0, |v| u8::try_from(v.min(255)).unwrap_or(255))
-}
-
-pub(super) fn parse_raw_info(info_str: &str, strip_cohort_info: bool, ctx: &mut SiteContext) {
-    if info_str.is_empty() || info_str == "." {
-        return;
+/// Parses `GQ`. Fractional values are rounded to the nearest integer and values above `255`
+/// saturate, which `notes` counts, because capsules store `GQ` in one byte.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for negative or non-numeric text.
+pub(super) fn parse_gq(s: &str, notes: &IngestNotes) -> Result<Option<u8>, CoreError> {
+    if s.is_empty() || s == "." {
+        return Ok(None);
     }
-    let keep_ext = !strip_cohort_info;
-    for entry in info_str.split(';') {
-        if entry.is_empty() {
-            continue;
+    if let Ok(v) = s.parse::<u32>() {
+        if v > u32::from(u8::MAX) {
+            notes.add_capped_gq();
         }
-        let (k, opt_v) = match entry.split_once('=') {
-            Some((k, v)) => (k, Some(v)),
-            None => (entry, None),
-        };
+        return Ok(Some(u8::try_from(v).unwrap_or(u8::MAX)));
+    }
+    match s.parse::<f64>() {
+        Ok(f) if f.is_finite() && f >= 0.0 => {
+            if f.round() > 255.0 {
+                notes.add_capped_gq();
+            }
+            let rounded = f.min(255.0).round();
+            Ok(format!("{rounded:.0}").parse::<u8>().ok())
+        }
+        _ => Err(CoreError::Codec(format!(
+            "FORMAT/GQ '{s}' is not a non-negative number"
+        ))),
+    }
+}
+
+/// Parses `INFO`; `sample_count` decides whether `DP` can describe a sample.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] when a structural key (`END`, `SVLEN`) is not an integer.
+pub(super) fn parse_raw_info(
+    info_str: &str,
+    strip_cohort_info: bool,
+    header: &HeaderInfo,
+    ctx: &mut SiteContext,
+) -> Result<(), CoreError> {
+    for (k, opt_v) in site_info_entries(info_str) {
+        let present = opt_v.filter(|v| *v != ".");
         match k {
             "END" => {
-                ctx.info_end = opt_v.and_then(|v| v.parse::<u32>().ok());
-                if keep_ext && let Some(v) = opt_v {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}END"), raw_to_ext(v)));
-                }
+                ctx.info_end = present
+                    .map(|v| parse_u32_opt("INFO/END", v))
+                    .transpose()?
+                    .flatten();
             }
-            "DP" => {
-                ctx.info_dp = opt_v.and_then(|v| v.parse::<u32>().ok());
-                if keep_ext && let Some(v) = opt_v {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}DP"), raw_to_ext(v)));
-                }
+            "DP" if header.sample_count == 1 => {
+                ctx.info_dp = present
+                    .map(|v| parse_u32_opt("INFO/DP", v))
+                    .transpose()?
+                    .flatten();
             }
             "SVLEN" => {
-                ctx.info_svlen = opt_v
-                    .and_then(|v| v.split(',').next())
-                    .and_then(|v| v.parse::<i32>().ok());
-                if keep_ext && let Some(v) = opt_v {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}SVLEN"), raw_to_ext(v)));
-                }
+                let parse = |v: &str| {
+                    if v == "." {
+                        return Ok(None);
+                    }
+                    v.parse::<i32>().map(Some).map_err(|_| {
+                        CoreError::Codec(format!("INFO/SVLEN '{v}' is not an integer"))
+                    })
+                };
+                ctx.info_svlen = present
+                    .map(|v| v.split(',').map(parse).collect::<Result<_, _>>())
+                    .transpose()?
+                    .unwrap_or_default();
             }
-            "AF" => {
-                ctx.info_af = opt_v
-                    .and_then(|v| v.split(',').next())
-                    .and_then(|v| v.parse::<f64>().ok());
-                if keep_ext && let Some(v) = opt_v {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}AF"), raw_to_ext(v)));
-                }
-            }
-            "SVTYPE" => {
-                ctx.info_svtype = opt_v.map(str::to_owned);
-                if keep_ext && let Some(v) = opt_v {
-                    ctx.info_ext_tags.push((
-                        format!("{INFO_EXT_PREFIX}SVTYPE"),
-                        ExtTagValue::Str(v.to_owned()),
-                    ));
-                }
-            }
-            "SVCLAIM" => {
-                ctx.info_svclaim = opt_v.and_then(parse_svclaim_str);
-                if keep_ext && let Some(v) = opt_v {
-                    ctx.info_ext_tags.push((
-                        format!("{INFO_EXT_PREFIX}SVCLAIM"),
-                        ExtTagValue::Str(v.to_owned()),
-                    ));
-                }
-            }
+            "SVTYPE" => ctx.info_svtype = present.map(str::to_owned),
+            "SVCLAIM" => ctx.info_svclaim = present.and_then(parse_svclaim_str),
             "SOMATIC" => ctx.info_somatic = true,
-            "M5mC" | "M5MC" => ctx.info_m5mc = opt_v.and_then(parse_mod_u8),
-            "M5hmC" | "M5HMC" => ctx.info_m5hmc = opt_v.and_then(parse_mod_u8),
-            _ if keep_ext && !STANDARD_INFO_KEYS.contains(&k) => {
-                let ext = opt_v.map_or(ExtTagValue::Flag, raw_to_ext);
-                ctx.info_ext_tags
-                    .push((format!("{INFO_EXT_PREFIX}{k}"), ext));
-            }
+            "M5mC" | "M5MC" => ctx.info_m5mc = present.and_then(parse_mod_u8),
+            "M5hmC" | "M5HMC" => ctx.info_m5hmc = present.and_then(parse_mod_u8),
             _ => {}
         }
     }
+    if !strip_cohort_info {
+        ctx.info_ext_tags = info_tags(info_str, header);
+    }
+    Ok(())
 }
 
+/// `INFO` entries preserved verbatim for export.
+pub(super) fn info_tags(info_str: &str, header: &HeaderInfo) -> Vec<(String, ExtTagValue)> {
+    info_entries(info_str)
+        .filter(|(k, _)| !STANDARD_INFO_KEYS.contains(k))
+        .map(|(k, v)| {
+            let val = v.map_or(ExtTagValue::Flag, |v| {
+                raw_to_ext(v, header.info_types.get(k).copied())
+            });
+            (format!("{INFO_EXT_PREFIX}{k}"), val)
+        })
+        .collect()
+}
+
+/// The entries that [`parse_raw_info`] may use, found by their first letter.
+fn site_info_entries(info_str: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let bytes = info_str.as_bytes();
+    let ends = bytes.iter().enumerate().filter(|(_, b)| **b == b';');
+    let starts = std::iter::once(0).chain(ends.map(|(at, _)| at.saturating_add(1)));
+    let wanted = |at: &usize| matches!(bytes.get(*at), Some(b'D' | b'E' | b'M' | b'S'));
+    starts.filter(wanted).filter_map(|at| {
+        let rest = info_str.get(at..)?;
+        info_entries(rest.split_once(';').map_or(rest, |(entry, _)| entry)).next()
+    })
+}
+
+fn info_entries(info_str: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    info_str
+        .split(';')
+        .filter(|e| !e.is_empty() && *e != ".")
+        .map(|e| e.split_once('=').map_or((e, None), |(k, v)| (k, Some(v))))
+}
+
+/// Parses one sample column.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for malformed values or more subfields than `FORMAT` keys.
 pub(super) fn parse_sample_token(
     tok: &str,
     fmt: &FormatLayout,
-) -> Result<ParsedSampleFields, CoreError> {
-    let mut out = ParsedSampleFields::default();
+    notes: &IngestNotes,
+) -> Result<SampleFields, CoreError> {
+    let mut out = SampleFields::default();
     for (idx, val) in tok.split(':').enumerate() {
+        let Some(kind) = fmt.kinds.get(idx) else {
+            return Err(CoreError::Codec(format!(
+                "sample value '{tok}' has more subfields than FORMAT"
+            )));
+        };
         if val.is_empty() || val == "." {
-            if Some(idx) == fmt.laa || Some(idx) == fmt.lad || Some(idx) == fmt.lpl {
+            if matches!(kind, Field::Laa | Field::Lad | Field::Lpl) {
                 out.has_local_fields = true;
             }
             continue;
         }
-        apply_sample_subfield(&mut out, idx, val, fmt)?;
+        apply_sample_subfield(&mut out, kind, val, notes)?;
     }
     if out.gt.alleles.is_empty() {
         out.gt = GenotypeCall::diploid(None, None, false);
@@ -219,109 +337,166 @@ pub(super) fn parse_sample_token(
 }
 
 fn apply_sample_subfield(
-    out: &mut ParsedSampleFields,
-    idx: usize,
+    out: &mut SampleFields,
+    kind: &Field,
     val: &str,
-    fmt: &FormatLayout,
+    notes: &IngestNotes,
 ) -> Result<(), CoreError> {
-    if Some(idx) == fmt.gt {
-        out.gt = parse_gt_str(val)?;
-    } else if Some(idx) == fmt.gq {
-        out.gq = parse_u8_clamped(val);
-    } else if Some(idx) == fmt.dp {
-        out.dp = val.parse::<u32>().unwrap_or(0);
-    } else if Some(idx) == fmt.min_dp {
-        out.min_dp = val.parse::<u32>().ok();
-    } else if Some(idx) == fmt.len {
-        out.ref_block_len = val.parse::<u32>().ok();
-    } else if Some(idx) == fmt.ad {
-        out.ad = parse_u32_csv(val);
-    } else if Some(idx) == fmt.pl {
-        out.pl = parse_u16_csv(val);
-    } else if Some(idx) == fmt.laa {
-        out.has_local_fields = true;
-        out.laa = parse_u16_csv(val);
-    } else if Some(idx) == fmt.lad {
-        out.has_local_fields = true;
-        out.lad = parse_u32_csv(val);
-    } else if Some(idx) == fmt.lpl {
-        out.has_local_fields = true;
-        out.lpl = parse_u16_csv(val);
-    } else if Some(idx) == fmt.ps {
-        out.phase.phase_set = val.parse::<u32>().ok();
-    } else if Some(idx) == fmt.psl {
-        out.phase.psl = parse_u32_csv(val);
-    } else if Some(idx) == fmt.pso {
-        out.phase.pso = parse_u32_csv(val);
-    } else if Some(idx) == fmt.vaf || Some(idx) == fmt.af {
-        let f = val.split(',').next().and_then(|s| s.parse::<f64>().ok());
-        out.vaf = f;
-        if out.heteroplasmy.is_none() {
-            out.heteroplasmy = f;
+    match kind {
+        Field::Gt => out.gt = parse_gt_str(val)?,
+        Field::Gq => out.gq = parse_gq(val, notes)?,
+        Field::Dp => out.dp = parse_u32_opt("FORMAT/DP", val)?,
+        Field::MinDp => out.min_dp = parse_u32_opt("FORMAT/MIN_DP", val)?,
+        Field::Len => out.ref_block_len = parse_u32_opt("FORMAT/LEN", val)?,
+        Field::Ad => out.ad = parse_int_list("FORMAT/AD", val)?,
+        Field::Pl => out.pl = parse_int_list("FORMAT/PL", val)?,
+        Field::Laa => {
+            out.has_local_fields = true;
+            out.laa = parse_int_list("FORMAT/LAA", val)?;
         }
-    } else if Some(idx) == fmt.hf {
-        out.heteroplasmy = val.split(',').next().and_then(|s| s.parse::<f64>().ok());
-    } else if Some(idx) == fmt.m5mc {
-        out.m5mc = parse_mod_u8(val);
-    } else if Some(idx) == fmt.m5hmc {
-        out.m5hmc = parse_mod_u8(val);
-    } else if Some(idx) == fmt.somatic {
-        out.somatic_flag = val != "0" && !val.eq_ignore_ascii_case("false");
-    } else if let Some((_, key)) = fmt.extra.iter().find(|(i, _)| *i == idx) {
-        out.ext_tags.push((key.clone(), raw_to_ext(val)));
+        Field::Lad => {
+            out.has_local_fields = true;
+            out.lad = parse_int_list("FORMAT/LAD", val)?;
+        }
+        Field::Lpl => {
+            out.has_local_fields = true;
+            out.lpl = parse_int_list("FORMAT/LPL", val)?;
+        }
+        // Some tools write text phase-set names; those are kept verbatim.
+        Field::PhaseSet => match val.parse::<u32>() {
+            Ok(ps) => out.phase.phase_set = Some(ps),
+            Err(_) => out
+                .ext_tags
+                .push(("FORMAT:PS".to_owned(), ExtTagValue::Str(val.to_owned()))),
+        },
+        Field::PhaseSetList => out.phase.psl = parse_phase_list("FORMAT/PSL", val)?,
+        Field::PhaseSetOrdinal => out.phase.pso = parse_phase_list("FORMAT/PSO", val)?,
+        Field::Vaf => out.vaf = parse_fractions("FORMAT/AF", val)?,
+        Field::Heteroplasmy => out.heteroplasmy = parse_fractions("FORMAT/HF", val)?,
+        Field::M5mc => out.m5mc = parse_mod_u8(val),
+        Field::M5hmc => out.m5hmc = parse_mod_u8(val),
+        Field::Somatic => {
+            out.somatic_flag = val != "0" && !val.eq_ignore_ascii_case("false");
+        }
+        Field::Extra(key, ty) => out.ext_tags.push((key.clone(), raw_to_ext(val, *ty))),
+        Field::Ignored => {}
     }
     Ok(())
 }
 
-fn raw_to_ext(v: &str) -> ExtTagValue {
-    if let Ok(i) = v.parse::<i64>() {
-        ExtTagValue::Int(i)
-    } else if let Ok(f) = v.parse::<f64>() {
-        ExtTagValue::Float(f)
-    } else {
-        ExtTagValue::Str(v.to_owned())
+/// Stores a value as a number only when it is declared as one, or undeclared, and formatting the
+/// number gives the source text back (`007` and `1e400` stay text). Lists with missing entries
+/// stay text too, so no entry shifts.
+fn raw_to_ext(v: &str, ty: Option<TagType>) -> ExtTagValue {
+    if ty == Some(TagType::Text) {
+        return text_to_ext(v);
     }
+    let int = |t: &str| t.parse::<i32>().ok().filter(|i| i.to_string() == t);
+    let float = |t: &str| {
+        let wide = t.parse::<f64>().ok()?;
+        let narrow = t.parse::<f32>().ok()?;
+        let exact = narrow.is_finite() && (narrow != 0.0 || wide == 0.0);
+        let faithful = ty == Some(TagType::Float) || narrow.to_string() == t;
+        (exact && faithful).then_some((wide, narrow))
+    };
+    if v.contains(',') {
+        if let Some(xs) = v.split(',').map(|t| int(t).map(i64::from)).collect() {
+            return ExtTagValue::IntVec(xs);
+        }
+        if let Some(xs) = v.split(',').map(|t| float(t).map(|(_, n)| n)).collect() {
+            return ExtTagValue::FloatVec(xs);
+        }
+    } else if let Some(i) = int(v) {
+        return ExtTagValue::Int(i64::from(i));
+    } else if let Some((f, _)) = float(v) {
+        return ExtTagValue::Float(f);
+    }
+    text_to_ext(v)
+}
+
+fn text_to_ext(v: &str) -> ExtTagValue {
+    if v.contains('%') {
+        // An escaped comma stays escaped: decoded, it would read as a list separator.
+        let decoded = percent_decode(v);
+        if decoded.matches(',').count() == v.matches(',').count() {
+            return ExtTagValue::Str(decoded);
+        }
+    }
+    ExtTagValue::Str(v.to_owned())
+}
+
+/// Decodes the `%XX` escapes of `VCFv4.3+`; malformed escapes are kept.
+fn percent_decode(v: &str) -> String {
+    let mut out = Vec::with_capacity(v.len());
+    let mut rest = v.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        let hex = tail.get(..2).and_then(|h| std::str::from_utf8(h).ok());
+        if b == b'%'
+            && let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(byte);
+            rest = tail.get(2..).unwrap_or(&[]);
+        } else {
+            out.push(b);
+            rest = tail;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| v.to_owned())
 }
 
 fn parse_mod_u8(s: &str) -> Option<u8> {
     let tok = s.split(',').next()?;
     if let Ok(v) = tok.parse::<u32>() {
-        return Some(u8::try_from(v.min(255)).unwrap_or(255));
+        return Some(u8::try_from(v).unwrap_or(u8::MAX));
     }
-    let f = tok.parse::<f64>().ok()?;
-    Some(crate::vcf_tags::fraction_to_u8(f))
+    tok.parse::<f64>().ok().map(fraction_to_u8)
 }
 
-fn parse_gt_str(s: &str) -> Result<GenotypeCall, CoreError> {
-    let mut alleles = Vec::with_capacity(2);
-    for part in s.split(['/', '|']) {
-        if part == "." || part.is_empty() {
-            alleles.push(None);
-        } else {
-            let idx: u16 = part.parse().map_err(|e| {
-                CoreError::Codec(format!("invalid GT allele '{part}' in '{s}': {e}"))
-            })?;
-            alleles.push(Some(idx));
-        }
-    }
+/// Parses a `GT` string; `VCFv4.4+` allows a leading phasing separator.
+pub(super) fn parse_gt_str(s: &str) -> Result<GenotypeCall, CoreError> {
+    let body = s.strip_prefix(['/', '|']).unwrap_or(s);
+    let alleles = body
+        .split(['/', '|'])
+        .map(|part| {
+            if part == "." {
+                return Ok(None);
+            }
+            part.parse::<u16>()
+                .map(Some)
+                .map_err(|_| CoreError::Codec(format!("invalid genotype '{s}'")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(GenotypeCall {
         alleles,
-        phased: s.contains('|'),
+        phased: body.contains('|'),
     })
 }
 
-fn parse_u32_csv(s: &str) -> Vec<u32> {
+fn parse_int_list(key: &str, s: &str) -> Result<IntList, CoreError> {
+    s.split(',').map(|p| parse_u32_opt(key, p)).collect()
+}
+
+fn parse_phase_list(key: &str, s: &str) -> Result<Vec<u32>, CoreError> {
     s.split(',')
-        .map(|p| p.parse::<u32>().unwrap_or(0))
+        .map(|p| {
+            parse_u32_opt(key, p)?.ok_or_else(|| {
+                CoreError::Codec(format!(
+                    "{key} '{s}' has a missing entry, which is unsupported"
+                ))
+            })
+        })
         .collect()
 }
 
-pub(super) fn parse_u16_clamped(s: &str) -> u16 {
-    s.parse::<u32>().map_or(0, |v| {
-        u16::try_from(v.min(u32::from(u16::MAX))).unwrap_or(u16::MAX)
-    })
-}
-
-fn parse_u16_csv(s: &str) -> Vec<u16> {
-    s.split(',').map(parse_u16_clamped).collect()
+fn parse_fractions(key: &str, s: &str) -> Result<Vec<Option<f64>>, CoreError> {
+    s.split(',')
+        .map(|p| {
+            if p == "." {
+                return Ok(None);
+            }
+            p.parse::<f64>()
+                .map(Some)
+                .map_err(|_| CoreError::Codec(format!("{key} '{s}' is not numeric")))
+        })
+        .collect()
 }

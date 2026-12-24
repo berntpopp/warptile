@@ -15,8 +15,8 @@ use warptile_core::{
 
 use crate::blob_pack::BlobPackDescriptor;
 use crate::manifest::{
-    AnnotationTableRef, CallsetDescriptor, ManifestCounts, StripeStateRef, StripeVectorRecord,
-    SuperTileDescriptor,
+    AnnotationTableRef, CallsetDescriptor, INGEST_RULES_VERSION, ManifestCounts, StripeStateRef,
+    StripeVectorRecord, SuperTileDescriptor, WindowSummaryRef,
 };
 use crate::model::CallsetStatus;
 
@@ -42,6 +42,14 @@ pub struct CatalogPartitions {
     pub stripe_vectors: BTreeMap<SubjectStripeId, StripeVectorRecord>,
     /// Co-partitioned `.wtl.ann` window annotation references (`ann/`).
     pub annotations: BTreeMap<WindowId, AnnotationTableRef>,
+}
+
+fn super_tiles_of(window: WindowId) -> std::ops::RangeInclusive<SuperTileId> {
+    let id = |stripe_group| SuperTileId {
+        window,
+        stripe_group,
+    };
+    id(0)..=id(u32::MAX)
 }
 
 /// Tracks which KV partition buckets/keys were mutated since the last committed snapshot.
@@ -87,6 +95,13 @@ impl CatalogPartitions {
             stripes: count(self.stripe_vectors.len()),
             super_tiles: count(self.super_tiles.len()),
             annotated_windows: count(self.annotations.len()),
+            oldest_ingest_rules: self
+                .callsets
+                .values()
+                .filter(|c| c.status == CallsetStatus::Active)
+                .map(|c| c.ingest_rules)
+                .min()
+                .unwrap_or(INGEST_RULES_VERSION),
         }
     }
 
@@ -102,6 +117,18 @@ impl CatalogPartitions {
         dirty.cs_buckets.insert(id.0 >> CS_BUCKET_SHIFT);
         if let Ok(stripe) = subject.stripe_id() {
             dirty.touched_stripes.insert(stripe);
+        }
+    }
+
+    /// Forgets a callset registration that was never committed or acknowledged.
+    pub(crate) fn remove_callset(&mut self, id: CallsetId) {
+        if let Some(desc) = self.callsets.remove(&id)
+            && let Some(list) = self.subject_callsets.get_mut(&desc.subject)
+        {
+            list.retain(|c| *c != id);
+            if list.is_empty() {
+                self.subject_callsets.remove(&desc.subject);
+            }
         }
     }
 
@@ -186,6 +213,52 @@ impl CatalogPartitions {
         self.stripe_vectors.get(&stripe).map_or(0, |r| r.folded_lsn)
     }
 
+    /// Tiles of every stripe in `window`, ascending by stripe.
+    pub(crate) fn tiles_of_window(
+        &self,
+        window: WindowId,
+    ) -> impl Iterator<Item = &StripeStateRef> {
+        self.super_tiles
+            .range(super_tiles_of(window))
+            .flat_map(|(_, tile)| tile.stripes.values())
+    }
+
+    /// Stored summary of `window`, which may be outdated.
+    pub(crate) fn window_summary(&self, window: WindowId) -> Option<&WindowSummaryRef> {
+        self.tiles_of_window(window)
+            .find_map(|tile| tile.window_summary.as_ref())
+    }
+
+    /// Replaces the summary of a compacted `window`.
+    pub(crate) fn set_window_summary(
+        &mut self,
+        window: WindowId,
+        summary: WindowSummaryRef,
+        dirty: &mut DirtyPartitions,
+    ) {
+        self.clear_window_summary(window, dirty);
+        let first = self
+            .super_tiles
+            .range_mut(super_tiles_of(window))
+            .find_map(|(&id, tile)| Some((id, tile.stripes.values_mut().next()?)));
+        if let Some((id, tile)) = first {
+            tile.window_summary = Some(summary);
+            dirty.tiles.insert(id);
+            dirty.touched_stripes.insert(tile.stripe);
+        }
+    }
+
+    /// Drops the summary of `window`, whose data is changing.
+    pub(crate) fn clear_window_summary(&mut self, window: WindowId, dirty: &mut DirtyPartitions) {
+        for (&id, tile) in self.super_tiles.range_mut(super_tiles_of(window)) {
+            for sref in tile.stripes.values_mut() {
+                if sref.window_summary.take().is_some() {
+                    dirty.tiles.insert(id);
+                }
+            }
+        }
+    }
+
     /// Compacted `.wtl` [`StripeStateRef`] of `(window, stripe)`, if any.
     #[must_use]
     pub fn tile_stripe_ref(
@@ -203,21 +276,7 @@ impl CatalogPartitions {
     /// Stripes having a compacted `.wtl` state in `window` via $O(\log T + k)$ `BTree` range query.
     #[must_use]
     pub fn compacted_stripes_in_window(&self, window: WindowId) -> BTreeSet<SubjectStripeId> {
-        let lo = SuperTileId {
-            window,
-            stripe_group: 0,
-        };
-        let hi = SuperTileId {
-            window,
-            stripe_group: u32::MAX,
-        };
-        let mut out = BTreeSet::new();
-        for (_, desc) in self.super_tiles.range(lo..=hi) {
-            for r in desc.stripes.values() {
-                out.insert(r.stripe);
-            }
-        }
-        out
+        self.tiles_of_window(window).map(|r| r.stripe).collect()
     }
 
     /// Windows having a compacted `.wtl` state for `stripe`.

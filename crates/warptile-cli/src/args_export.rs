@@ -1,0 +1,63 @@
+//! `clap` arguments of `warptile export`.
+
+use std::path::PathBuf;
+
+use clap::{Args, ValueEnum};
+
+use crate::args::{ConsequenceArg, StoreAccessArgs};
+
+/// Arguments for `warptile export`.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// Output format (`vcf`, `bcf`, `arrow-json`, `pgen`, `vcz`).
+    #[arg(long, value_enum)]
+    pub format: ExportFormatArg,
+    /// Output file path (output prefix for `--format pgen`, or directory for `--format vcz`).
+    /// `-` streams `vcf`, `bcf` or `arrow-json` to standard output and the status to standard
+    /// error. A `.gz`/`.bgz` path makes `vcf` output `BGZF`-compressed.
+    #[arg(long, visible_alias = "output-prefix")]
+    pub output: PathBuf,
+    /// Optional `CallsetId` for single-callset `vcf`, `bcf` or `arrow-json` export (omit for
+    /// cohort export).
+    #[arg(long)]
+    pub callset_id: Option<u64>,
+    /// Write only the per-allele summary rows (`AC`, `AN`, ...) without genotype columns, for
+    /// cohort `vcf` and `bcf`.
+    #[arg(long, default_value_t = false, conflicts_with = "callset_id")]
+    pub sites_only: bool,
+    /// Restrict a cohort export to records overlapping these comma-separated regions: `chr`,
+    /// `chr:pos`, or `chr:start-end` (1-based, inclusive, as in `bcftools -r`).
+    #[arg(long, value_delimiter = ',', conflicts_with = "callset_id")]
+    pub regions: Vec<String>,
+    /// Restrict a cohort export to these comma-separated sample names, in this order. Counts are
+    /// computed over the selected samples.
+    #[arg(long, value_delimiter = ',', conflicts_with = "callset_id")]
+    pub samples: Vec<String>,
+    /// Optional consequence filter pushed down onto `AlleleAnnotationTable` for `arrow-json`.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub consequence: Vec<ConsequenceArg>,
+    /// Optional comma-separated column names for `arrow-json` projection.
+    #[arg(long, value_delimiter = ',')]
+    pub fields: Vec<String>,
+    /// Optional IEEE-754 mantissa `BitRound` kept bits (`1..=23`) for `call_DS` in `--format vcz`.
+    #[arg(long)]
+    pub bitround: Option<u8>,
+}
+
+/// Export format selector for `warptile export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExportFormatArg {
+    /// Single-callset `VCF`, or a multi-sample cohort `VCF`.
+    Vcf,
+    /// `BCFv2.2`.
+    Bcf,
+    /// Apache Arrow `RecordBatch` serialized as JSON rows.
+    ArrowJson,
+    /// PLINK 2 `.pgen` / `.pvar` / `.psam` fileset.
+    Pgen,
+    /// VCF Zarr v2 (`vcz`) directory store.
+    Vcz,
+}

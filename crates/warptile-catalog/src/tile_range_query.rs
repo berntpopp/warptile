@@ -5,35 +5,38 @@
 //! exceptions) to evaluate `query_locus_an` with 100% bit-exact parity against full-tile
 //! [`warptile_stripe::SuperTileView`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use bytes::Bytes;
 use croaring::{Bitmap, Portable};
 use warptile_codec::{
-    BSI_V2_TAG, BSI_V3_TAG, CommonPlaneBlock, ComplementBsiWindow, RareMiniBlock,
+    BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, CommonPlaneBlock, ComplementBsiWindow, RareMiniBlock,
     SpanningDeletionPlane,
 };
 use warptile_core::wire::WireCursor;
 use warptile_core::{
-    CallabilityBand, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, PloidyException,
-    PrecedenceOrder, SubjectStripeId, WindowId,
+    CallabilityBand, ContigId, CoreError, ModalitySlot, SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
-    FLAG_SOMATIC, ModalityCallabilityInputs, PloidyEntry, SECTION_SUBTOC_LEN_U32, SectionDirEntry,
-    SectionSubToc, SiteBlockKind, SiteBlockRange, SitePosting, StripeBitset, WbsiSubblockRange,
-    dequantize_gq, plan_locus_leaf_ranges, plan_rare_site_block_range,
+    FLAG_SOMATIC, LocusSectionSlice, OwnCalls, PloidyEntry, PloidyItem, SECTION_SUBTOC_LEN_U32,
+    SectionDirEntry, SectionSubToc, SiteBlockKind, SiteBlockRange, SitePosting, StripeBitset,
+    WbsiSubblockRange, add_own_record, plan_locus_leaf_ranges, plan_rare_site_block_range,
+    read_ploidy,
 };
 
 use crate::facts::covers;
 use crate::frame::to_usize;
 use crate::manifest::StripeStateRef;
-use crate::query::{Locus, LocusResolution, QueryContext};
-use crate::query_cascade::{
-    CascadeScratch, accumulate_stripe_cascade, clamp_and_callable_inplace,
-    populate_effective_ploidy,
-};
+use crate::query::{Locus, QueryContext};
 use crate::tile_range_cache::PARTIAL_FETCH_MIN_TILE_BYTES;
+
+/// Per-modality section slices of one compacted stripe at one locus.
+pub(crate) struct ColdLocusSlices {
+    pub(crate) slices: Vec<(ModalitySlot, LocusSectionSlice)>,
+    /// Tile index of the queried allele.
+    pub(crate) target_idx: Option<u32>,
+}
 
 struct SectionLeafRequest {
     wbsi: Option<(WbsiSubblockRange, usize)>,
@@ -41,44 +44,41 @@ struct SectionLeafRequest {
 }
 
 impl QueryContext<'_> {
-    /// Attempts to resolve a cold `.wtl` stripe for `query_locus_an` via coalesced `GetRange`
+    /// Attempts to read the sections of a cold `.wtl` stripe at one locus via coalesced `GetRange`
     /// partial reads without fetching the full `.wtl` object.
     ///
-    /// Returns `Ok(true)` if resolved via partial range fetches, or `Ok(false)` to signal a clean
-    /// fallback to full-tile [`crate::tile_cache::LruSuperTileCache::get_or_load_view`] (cached
+    /// Returns `Ok(None)` to signal a clean fallback to full-tile [`crate::tile_cache::LruSuperTileCache::get_or_load_view`] (cached
     /// tile, `<= 96 KiB` tile, legacy tile without `WSEC`, or somatic tile with a matching allele).
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "coalesced partial-range section resolution mirroring resolve_cold_tile_stripe"
+        reason = "one coalesced plan -> fetch -> decode pass over all sections"
     )]
-    pub(crate) fn try_resolve_cold_tile_stripe_partial(
+    pub(crate) fn fetch_locus_slices_partial(
         &self,
         locus: Locus,
-        order: PrecedenceOrder,
         stripe: SubjectStripeId,
         sref: &StripeStateRef,
-        scratch: &mut CascadeScratch,
-        out: &mut LocusResolution,
-        discordant: &mut BTreeSet<GlobalSubjectId>,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<Option<ColdLocusSlices>, CoreError> {
         if self.tile_cache.get_cached_view(&sref.object_key).is_some()
             || sref.byte_len <= PARTIAL_FETCH_MIN_TILE_BYTES
         {
-            return Ok(false);
+            return Ok(None);
         }
         let cached_prefix = self.tile_cache.get_or_fetch_prefix(sref)?;
         let prefix = &cached_prefix.index;
         let prefetch = &cached_prefix.initial_bytes;
         if !prefix.has_section_subtoc() {
-            return Ok(false);
+            return Ok(None);
         }
         let target_idx = locus.allele.and_then(|u| prefix.allele_index(&u));
         if prefix.header().flags & FLAG_SOMATIC != 0 && target_idx.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(vector) = self.vectors.get(&stripe) else {
-            return Ok(true);
+            return Ok(Some(ColdLocusSlices {
+                slices: Vec::new(),
+                target_idx,
+            }));
         };
         let alleles_at_locus = prefix.alleles_at_pos(locus.pos)?;
         let mut allele_indices: Vec<u32> = alleles_at_locus.iter().map(|&(idx, _)| idx).collect();
@@ -95,11 +95,7 @@ impl QueryContext<'_> {
             .into_iter()
             .filter_map(|entry| {
                 let m = entry.modality;
-                let site_ok = self
-                    .manifest
-                    .assay_scope(m)
-                    .contains_locus(locus.contig, locus.pos)
-                    && self.manifest.site_passes(locus.window, m, locus.pos);
+                let site_ok = self.locus_in_scope(m, locus.contig, locus.pos);
                 if !site_ok {
                     return None;
                 }
@@ -108,7 +104,10 @@ impl QueryContext<'_> {
             })
             .collect();
         if passing_entries.is_empty() {
-            return Ok(true);
+            return Ok(Some(ColdLocusSlices {
+                slices: Vec::new(),
+                target_idx,
+            }));
         }
 
         let dir_only: Vec<SectionDirEntry> = passing_entries.iter().map(|(e, _)| *e).collect();
@@ -185,7 +184,7 @@ impl QueryContext<'_> {
         // plan_locus_leaf_ranges returns the Common block; check whether the allele is actually
         // present there and fetch its Rare mini-block if not.
         let mut fallback_ranges: Vec<Range<u64>> = Vec::new();
-        let mut fallback_slots: Vec<(usize, usize)> = Vec::new();
+        let mut fallback_slots: Vec<(usize, usize, SiteBlockKind)> = Vec::new();
         for (sec_idx, (((entry, _), meta), req)) in passing_entries
             .iter()
             .zip(metas.iter())
@@ -204,7 +203,7 @@ impl QueryContext<'_> {
                     )?
                 {
                     fallback_ranges.push(rare_block.range);
-                    fallback_slots.push((sec_idx, sb_idx));
+                    fallback_slots.push((sec_idx, sb_idx, rare_block.kind));
                 }
             }
         }
@@ -215,128 +214,55 @@ impl QueryContext<'_> {
                 prefetch,
                 &extra_slices,
             )?;
-            for ((sec_idx, sb_idx), chunk) in fallback_slots.into_iter().zip(rare_chunks) {
+            for ((sec_idx, sb_idx, kind), chunk) in fallback_slots.into_iter().zip(rare_chunks) {
                 let new_r_idx = fetched.len();
                 fetched.push(chunk);
                 if let Some(req) = requests.get_mut(sec_idx)
                     && let Some(slot) = req.site_blocks.get_mut(sb_idx)
                 {
-                    slot.1 = SiteBlockKind::Rare;
+                    slot.1 = kind;
                     slot.2 = new_r_idx;
                 }
             }
         }
 
-        scratch.reset_stripe();
-        let cfg = self.build_cascade_config(locus, stripe, order);
-        let exp_ploidy = Box::new(cfg.expected_ploidy_masks());
-        let min_band = self.manifest.policy.min_ref_band;
-        let bsi_min_band = if min_band == CallabilityBand::Band0Uncallable {
-            CallabilityBand::Band1Low
-        } else {
-            min_band
-        };
-
-        for (((entry, active_bmp), meta), req) in passing_entries
+        let min_band = self.policy.min_ref_band.max(CallabilityBand::Band1Low);
+        let mut slices = Vec::with_capacity(passing_entries.len());
+        for (((entry, _), meta), req) in passing_entries
             .iter()
             .zip(metas.iter())
             .zip(requests.iter())
         {
-            let modality = entry.modality;
-            let ref_pass = match &req.wbsi {
-                Some((wb, r_idx)) => {
-                    let sub_bytes = fetched.get(*r_idx).map_or(&[][..], Bytes::as_ref);
-                    decode_ref_pass_from_wbsi_leaf(
-                        &meta.subtoc,
-                        &meta.header_prefix,
-                        wb.subblock_idx,
-                        sub_bytes,
-                        locus.window,
-                        locus.pos,
-                        bsi_min_band,
-                    )?
-                }
-                None => StripeBitset::new(),
+            let band_mask = |band| match &req.wbsi {
+                Some((wb, r_idx)) => decode_ref_pass_from_wbsi_leaf(
+                    &meta.subtoc,
+                    &meta.header_prefix,
+                    wb.subblock_idx,
+                    fetched.get(*r_idx).map_or(&[][..], Bytes::as_ref),
+                    locus.window,
+                    locus.pos,
+                    band,
+                ),
+                None => Ok(StripeBitset::new()),
             };
-            let (star_het, star_hom, ploidy) =
-                decode_tail_stars_and_ploidy(&meta.tail, locus.window, locus.pos)?;
-            let sites = decode_site_postings_from_blocks(&req.site_blocks, &fetched)?;
-
-            scratch
-                .inputs
-                .push(ModalityCallabilityInputs::new(modality));
-            let (Some(inp), Some(slot_meta)) = (
-                scratch.inputs.last_mut(),
-                scratch.metas.get_mut(usize::from(modality.as_u8())),
-            ) else {
-                continue;
+            let tail =
+                decode_tail_stars_and_ploidy(&meta.tail, locus.window, locus.pos, target_idx)?;
+            let slice = LocusSectionSlice {
+                active: StripeBitset::new(),
+                ref_pass: band_mask(min_band)?,
+                called: band_mask(CallabilityBand::Band1Low)?,
+                star_het: tail.star_het,
+                star_hom: tail.star_hom,
+                inferred_het: tail.inferred_het,
+                inferred_hom: tail.inferred_hom,
+                ploidy: tail.ploidy,
+                star_ploidy: tail.star_ploidy,
+                own_calls: tail.own_calls,
+                sites: decode_site_postings_from_blocks(&req.site_blocks, &fetched)?,
             };
-            inp.assay_scope_mask.fill_from_roaring(active_bmp)?;
-            if modality.is_targeted() {
-                inp.is_targeted_resolution_pass = Some(inp.assay_scope_mask.clone());
-            }
-            inp.sample_ref_pass_mask = ref_pass;
-            for (_, sp) in &sites {
-                inp.sample_ref_pass_mask.or_from_roaring(&sp.carriers)?;
-            }
-            if !star_het.is_empty() {
-                inp.star_het.fill_from_roaring(&star_het)?;
-            }
-            if !star_hom.is_empty() {
-                inp.star_hom.fill_from_roaring(&star_hom)?;
-            }
-            for p in &ploidy {
-                match p.exception {
-                    PloidyException::ZeroCopy => inp.ploidy_zero.set(p.local),
-                    PloidyException::Haploid => inp.ploidy_haploid.set(p.local),
-                    PloidyException::Diploid => inp.ploidy_diploid.set(p.local),
-                }
-            }
-            populate_effective_ploidy(
-                &exp_ploidy,
-                inp,
-                &mut scratch.any_exc,
-                &mut scratch.tmp,
-                slot_meta,
-            );
-            scratch.raw_het.clear_all();
-            scratch.raw_hom.clear_all();
-
-            if let Some(a_idx) = target_idx
-                && let Ok(pos_idx) = sites.binary_search_by_key(&a_idx, |&(idx, _)| idx)
-                && let Some((_, site)) = sites.get(pos_idx)
-            {
-                scratch.raw_hom.fill_from_roaring(&site.hom_alt)?;
-                scratch.raw_het.fill_from_roaring(&site.het())?;
-                for (rank, raw_local) in site.carriers.iter().enumerate() {
-                    if let Ok(local_u16) = u16::try_from(raw_local) {
-                        let def_gq = site.gq_bins.get(rank).copied().map_or(0, dequantize_gq);
-                        let is_hom_p = site.hom_alt.contains(raw_local);
-                        slot_meta.calls.insert(
-                            local_u16,
-                            (
-                                site.phased.contains(raw_local),
-                                site.pass.contains(raw_local),
-                                def_gq,
-                                is_hom_p,
-                            ),
-                        );
-                    }
-                }
-            }
-            clamp_and_callable_inplace(
-                &scratch.raw_het,
-                &scratch.raw_hom,
-                &mut scratch.no_star,
-                &mut scratch.any_carrier,
-                &mut scratch.tmp,
-                inp,
-                slot_meta,
-            );
+            slices.push((entry.modality, slice));
         }
-
-        accumulate_stripe_cascade(locus, stripe, &cfg, scratch, out, discordant)?;
-        Ok(true)
+        Ok(Some(ColdLocusSlices { slices, target_idx }))
     }
 }
 
@@ -379,9 +305,9 @@ fn decode_ref_pass_from_wbsi_leaf(
         return Ok(StripeBitset::new());
     }
     let tag = cur.read_array::<4>()?;
-    if tag != BSI_V2_TAG && tag != BSI_V3_TAG {
+    if ![BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG].contains(&tag) {
         return Err(CoreError::Codec(
-            "partial fetch requires WBS2/WBS3 indexed callability".to_owned(),
+            "partial fetch requires WBS2/WBS3/WBS4 indexed callability".to_owned(),
         ));
     }
     let active_len = to_usize(cur.read_varint_u64()?, "WBS2/WBS3 active bitmap length")?;
@@ -435,8 +361,11 @@ fn decode_site_postings_from_blocks(
                     ));
                 }
             }
-            SiteBlockKind::Rare => {
-                if let Some(entry) = RareMiniBlock::lookup_in_wire(bytes, allele_idx)? {
+            SiteBlockKind::Rare | SiteBlockKind::RareLegacyGq => {
+                if let Some(mut entry) = RareMiniBlock::lookup_in_wire(bytes, allele_idx)? {
+                    if kind == SiteBlockKind::RareLegacyGq {
+                        entry = entry.into_legacy_gq();
+                    }
                     let k = entry.carrier_count();
                     let mut carriers = Bitmap::new();
                     let mut hom_alt = Bitmap::new();
@@ -477,24 +406,35 @@ fn decode_site_postings_from_blocks(
     Ok(out)
 }
 
+/// Locus-specific part of a section tail: explicit and inferred stars, and ploidy exceptions.
+#[derive(Default)]
+struct TailEvidence {
+    star_het: Bitmap,
+    star_hom: Bitmap,
+    inferred_het: Bitmap,
+    inferred_hom: Bitmap,
+    ploidy: Vec<PloidyEntry>,
+    star_ploidy: Vec<PloidyEntry>,
+    /// Own calls of the queried allele.
+    own_calls: Vec<OwnCalls>,
+}
+
 fn decode_tail_stars_and_ploidy(
     tail: &[u8],
     window: WindowId,
     pos_0based: u32,
-) -> Result<(Bitmap, Bitmap, Vec<PloidyEntry>), CoreError> {
+    target_idx: Option<u32>,
+) -> Result<TailEvidence, CoreError> {
     let mut cur = WireCursor::new(tail);
     let offset_u64 = u64::from(pos_0based).saturating_sub(window.start_pos_0based());
-    let mut star_het = Bitmap::new();
-    let mut star_hom = Bitmap::new();
+    let mut out = TailEvidence::default();
 
     let sdp_raw = cur.read_bytes_u32()?;
     if !sdp_raw.is_empty()
         && let Ok(off16) = u16::try_from(offset_u64)
     {
-        let sdp = SpanningDeletionPlane::decode_wire(sdp_raw)?;
-        let (s_het, s_hom) = sdp.star_at(off16);
-        star_het.or_inplace(&s_het);
-        star_hom.or_inplace(&s_hom);
+        (out.inferred_het, out.inferred_hom) =
+            SpanningDeletionPlane::decode_wire(sdp_raw)?.star_at(off16);
     }
 
     let star_count = to_usize(u64::from(cur.read_u32()?), "star count")?;
@@ -507,30 +447,30 @@ fn decode_tail_stars_and_ploidy(
                 .ok_or_else(|| CoreError::Codec("corrupt star_het bitmap".to_owned()))?;
             let s_hom = Bitmap::try_deserialize::<Portable>(hom_raw)
                 .ok_or_else(|| CoreError::Codec("corrupt star_hom bitmap".to_owned()))?;
-            star_het.or_inplace(&s_het);
-            star_hom.or_inplace(&s_hom);
+            out.star_het.or_inplace(&s_het);
+            out.star_hom.or_inplace(&s_hom);
         }
     }
 
-    let ploidy_count = to_usize(u64::from(cur.read_u32()?), "ploidy exception count")?;
-    let mut ploidy = Vec::new();
-    for _ in 0..ploidy_count {
-        let local = LocalSubjectId(cur.read_u16()?);
-        let start = cur.read_u32()?;
-        let end = cur.read_u32()?;
-        let exception = match cur.read_u8()? {
-            0 => PloidyException::ZeroCopy,
-            1 => PloidyException::Haploid,
-            2 => PloidyException::Diploid,
-            other => {
-                return Err(CoreError::Codec(format!(
-                    "invalid ploidy exception {other}"
-                )));
+    read_ploidy(&mut cur, |item| {
+        let (list, p) = match item {
+            PloidyItem::All(p) => (&mut out.ploidy, p),
+            PloidyItem::InferredStar(p) => (&mut out.star_ploidy, p),
+            PloidyItem::OwnRecord {
+                allele_idx,
+                single,
+                subjects,
+            } => {
+                if target_idx == Some(allele_idx) {
+                    add_own_record(&mut out.own_calls, allele_idx, single, &subjects);
+                }
+                return;
             }
         };
-        if covers(start, end, pos_0based) {
-            ploidy.push(PloidyEntry { local, exception });
+        if covers(p.start_0based, p.end_0based_excl, pos_0based) {
+            let (local, exception) = (p.local, p.exception);
+            list.push(PloidyEntry { local, exception });
         }
-    }
-    Ok((star_het, star_hom, ploidy))
+    })?;
+    Ok(out)
 }

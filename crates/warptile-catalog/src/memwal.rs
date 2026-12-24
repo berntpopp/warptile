@@ -16,8 +16,9 @@ use warptile_core::{
     SuperTileId, WindowId,
 };
 
-use crate::blob_pack::CapsuleLocation;
-use crate::facts::SlotKind;
+use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
+pub use crate::catalog_meta::CatalogMetaChange;
+use crate::facts::{OwnFact, PhaseFact, SlotKind};
 pub use crate::memwal_segment::{decode_segment, encode_segment, fresh_segment_key};
 
 /// Pseudo-window hosting catalog-level entries of a stripe.
@@ -62,6 +63,9 @@ pub struct CallsetRegistration {
     /// Inline durability journal of capsule bytes when the `.blob` pack was not yet sealed.
     #[serde(default)]
     pub unsealed_capsule: Option<Vec<u8>>,
+    /// See [`crate::manifest::CallsetDescriptor::ingest_rules`].
+    #[serde(default)]
+    pub ingest_rules: u16,
 }
 
 /// Reason a callset stopped contributing.
@@ -112,6 +116,24 @@ pub enum WalRecord {
         /// Sign (`+1` / `-1`).
         sign: i8,
     },
+    /// Signed phase of calls that carry no allele.
+    PhaseDelta {
+        /// Window.
+        window: WindowId,
+        /// Phase.
+        fact: PhaseFact,
+        /// Sign (`+1` / `-1`).
+        sign: i8,
+    },
+    /// Signed call on the record of an allele, see [`OwnFact`].
+    OwnCallDelta {
+        /// Window.
+        window: WindowId,
+        /// Call.
+        fact: OwnFact,
+        /// Sign (`+1` / `-1`).
+        sign: i8,
+    },
     /// Callset retirement.
     RetireCallset {
         /// Callset.
@@ -155,6 +177,10 @@ pub enum WalRecord {
         /// Consequences.
         consequences: ConsequenceSet,
     },
+    /// A `.blob` pack reached 64 capsules and was uploaded.
+    SealPack(BlobPackDescriptor),
+    /// Catalog-global setting change.
+    CatalogMeta(CatalogMetaChange),
 }
 
 impl WalRecord {
@@ -169,6 +195,8 @@ impl WalRecord {
                 name, object_key, ..
             } => ENTRY_BASE_BYTES
                 .saturating_add(u64::try_from(name.len() + object_key.len()).unwrap_or(0)),
+            Self::SealPack(d) => ENTRY_BASE_BYTES
+                .saturating_add(u64::try_from(d.slots.len().saturating_mul(32)).unwrap_or(0)),
             _ => ENTRY_BASE_BYTES,
         }
     }
@@ -181,16 +209,28 @@ impl WalRecord {
             Self::SetKaryotype { subject, .. }
             | Self::PloidyDelta { subject, .. }
             | Self::TombstoneSubject { subject, .. } => Some(*subject),
+            Self::PhaseDelta { fact, .. } => Some(fact.subject),
+            Self::OwnCallDelta { fact, .. } => Some(fact.subject),
             Self::CapsuleDelta { event, .. } => match event {
                 CapsuleDeltaEvent::AlleleCountDelta { subject, .. }
                 | CapsuleDeltaEvent::CallabilityBandDelta { subject, .. }
                 | CapsuleDeltaEvent::SpanningDeletionDelta { subject, .. }
                 | CapsuleDeltaEvent::SubthresholdWitnessDelta { subject, .. } => Some(*subject),
             },
-            Self::RetireCallset { .. } | Self::FieldSwap { .. } | Self::AlleleAnnotation { .. } => {
-                None
-            }
+            Self::RetireCallset { .. }
+            | Self::FieldSwap { .. }
+            | Self::AlleleAnnotation { .. }
+            | Self::SealPack(_)
+            | Self::CatalogMeta(_) => None,
         }
+    }
+
+    /// Returns `true` if GDPR shredding of `subject` must erase this record (everything about the
+    /// subject except the shred marker itself).
+    #[must_use]
+    pub fn is_erased_by_shred(&self, subject: GlobalSubjectId) -> bool {
+        !matches!(self, Self::TombstoneSubject { shredded: true, .. })
+            && self.subject() == Some(subject)
     }
 }
 
@@ -232,6 +272,8 @@ pub struct ShardedMemWal {
     pub(crate) estimated_bytes: u64,
     pub(crate) shards: BTreeMap<WalShardKey, Vec<WalEntry>>,
     pub(crate) windows_by_stripe: BTreeMap<SubjectStripeId, BTreeSet<WindowId>>,
+    /// Fencing epoch stamped into the keys of persisted segments.
+    pub(crate) writer_epoch: u64,
 }
 
 /// Snapshot-isolated read view bounded by an upper LSN.
@@ -317,7 +359,20 @@ impl ShardedMemWal {
             estimated_bytes: 0,
             shards: BTreeMap::new(),
             windows_by_stripe: BTreeMap::new(),
+            writer_epoch: 0,
         }
+    }
+
+    /// Drops every entry with `lsn >= first_lsn` and reuses their LSNs. Only valid for entries that
+    /// were never acknowledged as durable.
+    pub(crate) fn truncate_from(&mut self, first_lsn: u64) {
+        self.shards.retain(|_, list| {
+            list.retain(|e| e.lsn < first_lsn);
+            !list.is_empty()
+        });
+        self.next_lsn = self.next_lsn.min(first_lsn);
+        self.durable_lsn = self.durable_lsn.min(first_lsn.saturating_sub(1));
+        self.recompute_indexes();
     }
 
     /// Appends `record` to `shard`, returning its LSN.
@@ -501,14 +556,7 @@ impl ShardedMemWal {
             if let Some(list) = self.shards.remove(&key) {
                 let mut keep = Vec::with_capacity(list.len());
                 for entry in list {
-                    let drop_it = match &entry.record {
-                        WalRecord::TombstoneSubject {
-                            subject: s,
-                            shredded: true,
-                        } if *s == subject => false,
-                        other => other.subject() == Some(subject),
-                    };
-                    if drop_it {
+                    if entry.record.is_erased_by_shred(subject) {
                         self.estimated_bytes = self
                             .estimated_bytes
                             .saturating_sub(entry.record.estimated_bytes());
@@ -548,7 +596,7 @@ impl ShardedMemWal {
         }
     }
 
-    /// Restores recovered durable entries (LSNs must be unique).
+    /// Restores recovered durable entries (LSNs must be unique), indexing once at the end.
     pub fn restore(&mut self, entries: impl IntoIterator<Item = WalEntry>) {
         for entry in entries {
             self.next_lsn = self.next_lsn.max(entry.lsn.saturating_add(1));

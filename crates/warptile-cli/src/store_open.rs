@@ -1,0 +1,313 @@
+//! Opening a store for reading, querying or writing.
+
+use std::sync::Arc;
+
+use tracing::warn;
+use warptile_capsule::FileEnvelopeKeyring;
+use warptile_catalog::{EngineConfig, ManifestManager, ManifestSnapshot, StoreUri, WarptileEngine};
+use warptile_core::{
+    CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile, WindowId,
+    assembly_names,
+};
+
+use crate::args::StoreAccessArgs;
+use crate::erasure::{self, PendingErasure};
+use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
+use crate::store_meta::StoreMeta;
+
+fn no_store(access: &StoreAccessArgs) -> CoreError {
+    CoreError::NotFound(format!(
+        "no Warptile store at {}; check the path or create one with `warptile init`",
+        access.store
+    ))
+}
+
+/// Opening an object store creates a missing local directory, so look first.
+fn require_local_dir(access: &StoreAccessArgs) -> Result<(), CoreError> {
+    match StoreUri::parse(&access.store)? {
+        StoreUri::Local(path) if !path.is_dir() => Err(no_store(access)),
+        StoreUri::Local(_) | StoreUri::Gcs { .. } => Ok(()),
+    }
+}
+
+/// Latest committed manifest of the store, or `None` when there is no store. Creates nothing.
+///
+/// # Errors
+/// Returns storage and decoding errors.
+pub async fn existing_manifest(
+    access: &StoreAccessArgs,
+) -> Result<Option<ManifestSnapshot>, CoreError> {
+    if require_local_dir(access).is_err() {
+        return Ok(None);
+    }
+    let (_store, kv) = StoreUri::parse(&access.store)?.build_store_and_kv()?;
+    ManifestManager::new(kv, "").load_latest().await
+}
+
+/// Fails with [`CoreError::NotFound`] unless the store exists. Commands that change a store call
+/// this before taking the write lock, which would create the directory.
+///
+/// # Errors
+/// Returns [`CoreError::NotFound`], or storage and decoding errors.
+pub async fn require_store(access: &StoreAccessArgs) -> Result<(), CoreError> {
+    existing_manifest(access)
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| no_store(access))
+}
+
+/// Return tuple when opening a local Warptile store (`engine`, `sidecar_meta`, `optional_keyring`).
+pub type OpenedStore = (WarptileEngine, StoreMeta, Option<Arc<FileEnvelopeKeyring>>);
+
+/// Opens a [`WarptileEngine`], [`StoreMeta`], and persistent [`FileEnvelopeKeyring`] for a
+/// mutating CLI operation (local path, `file://`, or `gs://`).
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    open_store_for_write_mode(access, false, None).await
+}
+
+/// Like [`open_store_for_write`], for a bulk load or with a storage profile override.
+///
+/// Finishes an interrupted erasure first, so the caller must hold the write lock.
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_write_mode(
+    access: &StoreAccessArgs,
+    bulk_load: bool,
+    profile_override: Option<StorageProfile>,
+) -> Result<OpenedStore, CoreError> {
+    finish_pending_erasure(access).await?;
+    open_for_write(access, bulk_load, profile_override).await
+}
+
+/// Finishes an erasure that a crashed command left behind. The caller must hold the write lock.
+///
+/// # Errors
+/// Propagates the errors of opening the store and of the erasure.
+pub async fn finish_pending_erasure(access: &StoreAccessArgs) -> Result<(), CoreError> {
+    if let Some(pending) = PendingErasure::load(&access.local_state_root()?)? {
+        let (mut engine, mut meta, _keyring) = open_for_write(access, false, None).await?;
+        erasure::complete(pending, access, &mut engine, &mut meta).await?;
+    }
+    Ok(())
+}
+
+async fn open_for_write(
+    access: &StoreAccessArgs,
+    bulk_load: bool,
+    profile_override: Option<StorageProfile>,
+) -> Result<OpenedStore, CoreError> {
+    let state_root = access.local_state_root()?;
+    let meta = StoreMeta::load_or_init(&state_root)?;
+    let config = EngineConfig {
+        contig_kinds: meta.contigs.ploidy_kind_map(),
+        durable_wal: !bulk_load,
+        max_wal_bytes: if bulk_load {
+            u64::MAX
+        } else {
+            EngineConfig::default().max_wal_bytes
+        },
+        max_shard_entries: if bulk_load {
+            usize::MAX
+        } else {
+            EngineConfig::default().max_shard_entries
+        },
+        ..EngineConfig::default()
+    };
+    let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    let effective_profile = profile_override.unwrap_or_else(|| engine.storage_profile());
+    let keyring = if effective_profile.is_locus_only() && access.keyring.is_none() {
+        open_keyring_for_read(access)?
+    } else {
+        open_keyring_for_write(access)?
+    };
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
+    Ok((engine, meta, keyring))
+}
+
+/// Opens a [`WarptileEngine`], minimal [`StoreMeta`] (`contigs.json` only; alleles, headers, and
+/// samples are lazily loaded on demand), and existing [`FileEnvelopeKeyring`] (if present) for a
+/// read-only CLI operation (local path, `file://`, or `gs://`).
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    require_store(access).await?;
+    let state_root = access.local_state_root()?;
+    let meta = StoreMeta::load_minimal(&state_root)?;
+    let keyring = open_keyring_for_read(access)?;
+    let config = EngineConfig {
+        contig_kinds: meta.contigs.ploidy_kind_map(),
+        ..EngineConfig::default()
+    };
+    let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    erasure::ensure_none_pending(&state_root, &engine)?;
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
+    Ok((engine, meta, keyring))
+}
+
+/// Opens a read-only query handle via [`WarptileEngine::open_readonly_uri`] (skipping `cs/`
+/// and `pack/`) plus minimal [`StoreMeta`] (`contigs.json` only).
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_query(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    open_for_query(access, None).await
+}
+
+/// Like [`open_store_for_query`], but only for the position `pos` of `contig`.
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_locus(
+    access: &StoreAccessArgs,
+    contig: &str,
+    pos: u32,
+) -> Result<OpenedStore, CoreError> {
+    open_for_query(access, Some((contig, pos))).await
+}
+
+async fn open_for_query(
+    access: &StoreAccessArgs,
+    locus: Option<(&str, u32)>,
+) -> Result<OpenedStore, CoreError> {
+    require_local_dir(access)?;
+    let state_root = access.local_state_root()?;
+    let meta = StoreMeta::load_minimal(&state_root)?;
+    let keyring = open_keyring_for_read(access)?;
+    let config = EngineConfig {
+        contig_kinds: meta.contigs.ploidy_kind_map(),
+        ..EngineConfig::default()
+    };
+    let parsed_uri = warptile_catalog::StoreUri::parse(&access.store)?;
+    let window = locus.and_then(|(name, pos)| {
+        let id = meta.contigs.id_of(name)?;
+        Some(WindowId::from_linear_pos(id, pos).0)
+    });
+    let opened = match window {
+        Some(window) => WarptileEngine::open_readonly_window(&parsed_uri, config, window).await,
+        None => WarptileEngine::open_readonly_uri(&parsed_uri, config).await,
+    };
+    let mut engine = opened.map_err(|e| match e {
+        CoreError::NotFound(_) => no_store(access),
+        other => other,
+    })?;
+    erasure::ensure_none_pending(&state_root, &engine)?;
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
+    Ok((engine, meta, keyring))
+}
+
+/// Coordinate system of a store that names none, and of input that names none either.
+const DEFAULT_COORD_SYSTEM: &str = "GRCh38";
+
+/// Coordinate system of the alleles in `engine`.
+#[must_use]
+pub fn coord_system_of(engine: &WarptileEngine) -> &str {
+    engine.coord_system().unwrap_or(DEFAULT_COORD_SYSTEM)
+}
+
+/// Records the coordinate system of a store that has none yet, or checks `requested` against it.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if `requested` is not the coordinate system of the store, or if an
+/// older store holds alleles of another one than its first new input.
+pub fn settle_coord_system(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    requested: Option<&str>,
+) -> Result<(), CoreError> {
+    let requested = requested
+        .unwrap_or_else(|| coord_system_of(engine))
+        .to_owned();
+    let mut name = requested.as_str();
+    if engine.coord_system().is_none() {
+        // Older releases kept each spelling apart. The alleles tell which one the store has.
+        let mut spellings = assembly_names(name).to_vec();
+        spellings.push(name);
+        let fits = |name: &&str| {
+            let digest = CoordSystemDigest::from_descriptor(name);
+            let mut sites = meta.sorted_sites().iter();
+            sites.all(|s| s.allele_uid.coord_system == digest)
+        };
+        name = spellings.into_iter().find(fits).ok_or_else(|| {
+            CoreError::Codec(format!(
+                "the store holds alleles of another coordinate system than {name}; name it with \
+                 --coord-system"
+            ))
+        })?;
+    }
+    let is_new = engine.coord_system().is_none();
+    engine.set_coord_system(name)?;
+    if is_new && ParIntervals::of_assembly(name).is_none() {
+        warn!(
+            coord_system = %name,
+            "unknown assembly: chrX is treated as if it had no pseudoautosomal regions"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use warptile_core::{AllelePayload, AlleleUid, ContigId, LocusAnchor, VariantClass};
+    use warptile_io::CohortVariantSite;
+
+    use super::*;
+
+    /// Settles an older store, which has one allele of the coordinate system `held`.
+    async fn settle(held: &str, requested: Option<&str>) -> Result<String, CoreError> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = StoreMeta::load_or_init(&dir.path().join("meta")).unwrap();
+        let anchor = LocusAnchor::Linear {
+            contig: ContigId(1),
+            pos_0based: 5,
+            ref_len: 1,
+        };
+        let payload = AllelePayload::LinearAlt {
+            ref_bases: b"A".to_vec(),
+            alt_bases: b"C".to_vec(),
+        };
+        let digest = CoordSystemDigest::from_descriptor(held);
+        meta.index_sites(vec![CohortVariantSite {
+            contig: ContigId(1),
+            pos_0based: 5,
+            ref_bases: b"A".to_vec(),
+            alt_bases: b"C".to_vec(),
+            allele_uid: AlleleUid::compute(digest, &anchor, &payload),
+            variant_class: VariantClass::Snv,
+            record_id: None,
+        }]);
+        let uri = dir.path().join("store").display().to_string();
+        let mut engine = WarptileEngine::open_uri(&uri, EngineConfig::default()).await?;
+        settle_coord_system(&mut engine, &meta, requested)?;
+        // Later input may use any name.
+        for name in ["GRCh38", "hg38"] {
+            settle_coord_system(&mut engine, &meta, Some(name))?;
+        }
+        Ok(coord_system_of(&engine).to_owned())
+    }
+
+    #[tokio::test]
+    async fn an_older_store_keeps_the_name_that_its_alleles_contain() {
+        for requested in [None, Some("hg38"), Some("GRCh38")] {
+            assert_eq!(settle("hg38", requested).await.unwrap(), "hg38");
+            assert_eq!(settle("GRCh38", requested).await.unwrap(), "GRCh38");
+        }
+        assert!(settle("hg19", None).await.is_err());
+        assert!(settle("GRCh38", Some("hg19")).await.is_err());
+    }
+}

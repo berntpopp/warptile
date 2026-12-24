@@ -67,6 +67,12 @@ impl StripeBitset {
         &self.0
     }
 
+    /// Mutably borrows the raw bit words.
+    #[must_use]
+    pub const fn words_mut(&mut self) -> &mut [u64; STRIPE_WORDS] {
+        &mut self.0
+    }
+
     /// Builds a bitset from an iterator of subject ids.
     #[must_use]
     pub fn from_ids<I: IntoIterator<Item = LocalSubjectId>>(ids: I) -> Self {

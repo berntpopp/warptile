@@ -1,35 +1,107 @@
-//! Per-sample reference-block callability run state, gapless consecutive-site band-transition
-//! bridging, and `StorageProfile::LocusGt` 1-bit band collapsing for parallel bulk `VCF` ingest.
+//! Per-sample reference-block run state.
+//!
+//! Touching blocks of equal quality are merged. Streaming bulk ingest also bridges the gap between
+//! consecutive record sites a sample is called at. Such a block is flagged
+//! [`RefBlockAttrs::sites_only`]: it says nothing about the bases between the records, and readers
+//! intersect it with the positions the file covered.
 
 use warptile_capsule::WarpCapsuleData;
 use warptile_core::{
-    CallabilityBand, ContigId, ReferenceBlockInterval, StorageProfile, WINDOW_SIZE_BP,
+    CallabilityBand, ContigId, GenotypeCall, MissingQuality, OneCopy, PloidyException,
+    RefBlockAttrs, ReferenceBlockInterval, StorageProfile, WINDOW_SIZE_BP,
 };
 
+use super::VcfIngestOptions;
 use super::site::SiteContext;
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SampleCallabilityRun {
-    contig: ContigId,
-    window_idx: u32,
-    last_site_ordinal: u32,
-    pub(super) band: Option<CallabilityBand>,
+/// Quality, ploidy and phase of one called-reference observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RefEvidence {
+    band: CallabilityBand,
+    min_dp: u32,
+    min_gq: u8,
+    missing: MissingQuality,
+    ploidy: Option<PloidyException>,
+    phased: bool,
+    /// The genotype is `0/.`.
+    called_first: bool,
+    one_copy: OneCopy,
 }
 
-impl Default for SampleCallabilityRun {
-    fn default() -> Self {
+impl RefEvidence {
+    pub(super) fn new(
+        gq: Option<u8>,
+        dp: Option<u32>,
+        ploidy: Option<PloidyException>,
+        options: &VcfIngestOptions,
+    ) -> Self {
+        let band = CallabilityBand::from_call(gq, dp, options.min_dp);
         Self {
-            contig: ContigId(0),
-            window_idx: 0,
-            last_site_ordinal: 0,
-            band: None,
+            band: normalize_band_for_profile(band, options.storage_profile),
+            min_dp: dp.unwrap_or(0),
+            min_gq: gq.unwrap_or(0),
+            missing: MissingQuality::of(gq, dp),
+            ploidy,
+            phased: false,
+            called_first: false,
+            one_copy: OneCopy::Unknown,
+        }
+    }
+
+    /// Adds what `gt` says about phase and about the way it is written.
+    pub(super) fn with_genotype(self, gt: &GenotypeCall) -> Self {
+        Self {
+            called_first: gt.is_called_first(),
+            one_copy: gt.one_copy(),
+            ..self.with_phased(gt.phased)
+        }
+    }
+
+    pub(super) const fn with_phased(self, phased: bool) -> Self {
+        Self { phased, ..self }
+    }
+
+    pub(super) const fn with_one_copy(self, one_copy: OneCopy) -> Self {
+        Self { one_copy, ..self }
+    }
+
+    pub(super) const fn is_phased(self) -> bool {
+        self.phased
+    }
+
+    /// `true` for evidence of the highest band.
+    pub(super) const fn is_high_pass(self) -> bool {
+        matches!(self.band, CallabilityBand::Band3HighPass)
+    }
+
+    pub(super) fn block(
+        self,
+        contig: ContigId,
+        start_0based: u32,
+        end_0based_excl: u32,
+    ) -> ReferenceBlockInterval {
+        ReferenceBlockInterval {
+            contig,
+            start_0based,
+            end_0based_excl,
+            band: self.band,
+            min_dp: self.min_dp,
+            min_gq: self.min_gq,
+            attrs: RefBlockAttrs {
+                missing: self.missing,
+                ploidy: self.ploidy,
+                sites_only: false,
+                listed: false,
+                phased: self.phased,
+                called_first: self.called_first,
+                one_copy: self.one_copy,
+            },
         }
     }
 }
 
-/// Collapses all callable bands (`Band1Low`, `Band2Medium`, `Band3HighPass`) to
-/// [`CallabilityBand::Band3HighPass`] in [`StorageProfile::LocusGt`] mode while keeping
-/// [`CallabilityBand::Band0Uncallable`] strictly uncallable.
+/// Collapses all callable bands to [`CallabilityBand::Band3HighPass`] in
+/// [`StorageProfile::LocusGt`] mode, which stores no qualities.
 pub(super) const fn normalize_band_for_profile(
     band: CallabilityBand,
     profile: StorageProfile,
@@ -41,120 +113,278 @@ pub(super) const fn normalize_band_for_profile(
     }
 }
 
-/// Extends the previous callable reference block right up to `site.pos_0based` (clamped to
-/// `win_end`) when transitioning between two distinct non-`Band0` callability bands on
-/// immediately consecutive VCF sites in the same `(contig, window_idx)`, eliminating artificial
-/// inter-site `Band0` holes in `WBS3` bitplanes without ever bridging across `./.` or `Band0`.
-fn close_inter_site_gap(
-    site: &SiteContext,
-    win_idx: u32,
-    win_end: u32,
-    next_band: CallabilityBand,
-    capsule: &mut WarpCapsuleData,
-    run: SampleCallabilityRun,
-) {
-    if let Some(prev_band) = run.band
-        && prev_band != CallabilityBand::Band0Uncallable
-        && next_band != CallabilityBand::Band0Uncallable
-        && prev_band != next_band
-        && run.contig == site.contig
-        && run.window_idx == win_idx
-        && run.last_site_ordinal.saturating_add(1) == site.site_ordinal
-        && let Some(prev) = capsule.ref_blocks.last_mut()
-        && prev.contig == site.contig
-        && prev.band == prev_band
-    {
-        let gap_end = site.pos_0based.min(win_end);
-        if prev.end_0based_excl < gap_end {
-            prev.end_0based_excl = gap_end;
+/// State of the last reference block written for one sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RunState {
+    /// The next observation starts a new block.
+    #[default]
+    Stopped,
+    /// The last block ends in a true reference block: only touching observations may extend it.
+    Contiguous,
+    /// The last block ends at the record site with this ordinal and may bridge to the next one.
+    Sites(u32),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CallabilityRun {
+    /// Whether gaps between consecutive record sites may be bridged.
+    pub(super) bridge: bool,
+    /// Whether the lines are numbered in a site list, so that blocks made of calls are marked.
+    listed: bool,
+    state: RunState,
+    /// Contig and exclusive end of the sample's furthest reaching deletion so far.
+    deleted_until: Option<(ContigId, u32)>,
+}
+
+impl CallabilityRun {
+    pub(super) const fn bridging(listed: bool) -> Self {
+        Self {
+            bridge: true,
+            listed,
+            state: RunState::Stopped,
+            deleted_until: None,
         }
     }
+
+    /// Marks a block made of calls, see [`RefBlockAttrs::listed`].
+    pub(super) const fn marked(self, mut block: ReferenceBlockInterval) -> ReferenceBlockInterval {
+        block.attrs.listed = self.listed;
+        block
+    }
+
+    pub(super) const fn stop(&mut self) {
+        self.state = RunState::Stopped;
+    }
+
+    /// Notes the deletions `capsule` gained since it held `before` of them.
+    pub(super) fn note_deletions(&mut self, capsule: &WarpCapsuleData, before: usize) {
+        for del in capsule.spanning_deletions.iter().skip(before) {
+            self.note_deletion(del.contig, del.end_0based_excl);
+        }
+    }
+
+    /// Notes a deletion of the sample that ends at `end`.
+    pub(super) fn note_deletion(&mut self, contig: ContigId, end: u32) {
+        let end = match self.deleted_until {
+            Some((old, until)) if old == contig => until.max(end),
+            _ => end,
+        };
+        self.deleted_until = Some((contig, end));
+    }
+
+    /// Records a no-call. Inside a deletion of the same sample it is stored as an uncallable block,
+    /// because no `*` may be inferred where the file says that the genotype is unknown. Right of
+    /// `POS`, that deletion may still follow on a later line. A phased
+    /// no-call (`.|.`) is always stored, because nothing else tells it from `./.`.
+    pub(super) fn no_call(
+        &mut self,
+        site: &SiteContext,
+        phased: bool,
+        capsule: &mut WarpCapsuleData,
+    ) {
+        self.stop();
+        let end = match self.deleted_until {
+            Some((contig, end)) if contig == site.contig => end,
+            _ => 0,
+        };
+        let is_kept = |pos: u32| phased || pos < end || pos > site.pos_0based;
+        for &pos in site.call_positions.iter().filter(|p| is_kept(**p)) {
+            let block = uncallable_block(site.contig, pos, pos.saturating_add(1), phased);
+            capsule.ref_blocks.push(self.marked(block));
+        }
+    }
+
+    /// Records a called genotype at every call position of `site`.
+    ///
+    /// Where `carries_alt` holds, the call itself makes the position callable: an open run
+    /// continues through it, but no block is started for it.
+    pub(super) fn push_call(
+        &mut self,
+        site: &SiteContext,
+        evidence: RefEvidence,
+        capsule: &mut WarpCapsuleData,
+        carries_alt: impl Fn(u32) -> bool,
+    ) {
+        for &pos in &site.call_positions {
+            if pos == site.pos_0based {
+                self.push_site(site, evidence, capsule, !carries_alt(pos));
+                continue;
+            }
+            // Trimmed positions right of `POS` can interleave with later lines, so they stay
+            // separate blocks.
+            self.stop();
+            if !carries_alt(pos) {
+                let end = pos.saturating_add(1);
+                capsule
+                    .ref_blocks
+                    .push(self.marked(evidence.block(site.contig, pos, end)));
+            }
+        }
+    }
+
+    fn push_site(
+        &mut self,
+        site: &SiteContext,
+        evidence: RefEvidence,
+        capsule: &mut WarpCapsuleData,
+        start_block: bool,
+    ) {
+        if (start_block || self.bridge) && self.try_extend(site, evidence, start_block, capsule) {
+            if self.state != RunState::Contiguous {
+                self.state = RunState::Sites(site.site_ordinal);
+            }
+        } else if start_block {
+            let end = site.pos_0based.saturating_add(1);
+            capsule
+                .ref_blocks
+                .push(self.marked(evidence.block(site.contig, site.pos_0based, end)));
+            self.state = RunState::Sites(site.site_ordinal);
+        } else {
+            self.stop();
+        }
+    }
+
+    /// Whether a bridged gap after `block` would give an unusual ploidy to bases that a deletion of
+    /// the sample covers. The `*` there has the ploidy of the deletion.
+    fn hides_star_ploidy(&self, block: &ReferenceBlockInterval) -> bool {
+        block.attrs.ploidy.is_some()
+            && self
+                .deleted_until
+                .is_some_and(|(contig, end)| contig == block.contig && end > block.end_0based_excl)
+    }
+
+    /// Extends a run that ends at a record site through every site up to `site`, all known to
+    /// continue it. Returns `false`, changing nothing, when the run ends in a reference block or in a
+    /// deletion that matters for the ploidy.
+    pub(super) fn jump(
+        &mut self,
+        site: &SiteContext,
+        gap: bool,
+        capsule: &mut WarpCapsuleData,
+    ) -> bool {
+        let (RunState::Sites(_), Some(prev)) = (self.state, capsule.ref_blocks.last_mut()) else {
+            return false;
+        };
+        if gap && self.hides_star_ploidy(prev) {
+            return false;
+        }
+        prev.end_0based_excl = site.pos_0based.saturating_add(1);
+        prev.attrs.sites_only |= gap;
+        self.state = RunState::Sites(site.site_ordinal);
+        true
+    }
+
+    /// Records a reference block `[POS, end)`.
+    pub(super) fn push_block(
+        &mut self,
+        site: &SiteContext,
+        end: u32,
+        evidence: RefEvidence,
+        capsule: &mut WarpCapsuleData,
+    ) {
+        // Blocks of a multi-sample or all-sites file merge when they touch; the blocks of a gVCF
+        // are kept as written.
+        let is_block_record = site.is_block_record();
+        if !is_block_record
+            && self.state != RunState::Stopped
+            && let Some(prev) = capsule.ref_blocks.last_mut()
+            && matches_evidence(prev, site, evidence)
+            && matches_phase(prev, evidence)
+            && !prev.attrs.sites_only
+            && prev.attrs.listed == self.listed
+            && prev.end_0based_excl >= site.pos_0based
+        {
+            widen(prev, end, evidence);
+        } else {
+            let mut block = evidence.block(site.contig, site.pos_0based, end);
+            block.attrs.listed = self.listed && !is_block_record;
+            capsule.ref_blocks.push(block);
+        }
+        self.state = RunState::Contiguous;
+    }
+
+    /// The phase of a call that carries an allele is kept with the allele, so only a call of `REF`
+    /// must have the phase of the run. How a single copy is written is kept in the run for both.
+    fn try_extend(
+        self,
+        site: &SiteContext,
+        evidence: RefEvidence,
+        is_ref: bool,
+        capsule: &mut WarpCapsuleData,
+    ) -> bool {
+        let Some(prev) = capsule.ref_blocks.last_mut() else {
+            return false;
+        };
+        if self.state == RunState::Stopped
+            || prev.attrs.listed != self.listed
+            || !matches_evidence(prev, site, evidence)
+            || prev.attrs.one_copy != evidence.one_copy
+            || (is_ref && !matches_phase(prev, evidence))
+        {
+            return false;
+        }
+        let gap = site.pos_0based > prev.end_0based_excl;
+        if gap {
+            let consecutive = matches!(self.state, RunState::Sites(last)
+                if last == site.site_ordinal || last.saturating_add(1) == site.site_ordinal);
+            let window = |pos: u32| pos / WINDOW_SIZE_BP;
+            if !self.bridge
+                || !consecutive
+                || self.hides_star_ploidy(prev)
+                || prev.end_0based_excl < site.bridge_floor
+                || window(prev.end_0based_excl.saturating_sub(1)) != window(site.pos_0based)
+            {
+                return false;
+            }
+            prev.attrs.sites_only = true;
+        }
+        widen(prev, site.pos_0based.saturating_add(1), evidence);
+        true
+    }
 }
 
-pub(super) fn push_or_extend_run(
-    site: &SiteContext,
-    band: CallabilityBand,
-    min_dp: u32,
-    gq: u8,
-    capsule: &mut WarpCapsuleData,
-    run: &mut SampleCallabilityRun,
-) {
-    if band == CallabilityBand::Band0Uncallable {
-        run.band = None;
-        return;
+/// Block without any evidence.
+fn uncallable_block(
+    contig: ContigId,
+    start_0based: u32,
+    end_0based_excl: u32,
+    phased: bool,
+) -> ReferenceBlockInterval {
+    ReferenceBlockInterval {
+        contig,
+        start_0based,
+        end_0based_excl,
+        band: CallabilityBand::Band0Uncallable,
+        min_dp: 0,
+        min_gq: 0,
+        attrs: RefBlockAttrs {
+            missing: MissingQuality::of(None, None),
+            phased,
+            ..RefBlockAttrs::default()
+        },
     }
-    let ref_len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(1);
-    let win_idx = site.pos_0based / WINDOW_SIZE_BP;
-    let win_end = win_idx.saturating_add(1).saturating_mul(WINDOW_SIZE_BP);
-    let raw_end = site
-        .info_end
-        .filter(|&end| end > site.pos_0based)
-        .unwrap_or_else(|| site.pos_0based.saturating_add(ref_len));
-    let can_extend = run.band == Some(band)
-        && run.contig == site.contig
-        && run.window_idx == win_idx
-        && raw_end <= win_end
-        && (run.last_site_ordinal == site.site_ordinal
-            || run.last_site_ordinal.saturating_add(1) == site.site_ordinal);
-    if can_extend
-        && let Some(prev) = capsule.ref_blocks.last_mut()
-        && prev.contig == site.contig
-        && prev.band == band
-    {
-        prev.end_0based_excl = prev.end_0based_excl.max(raw_end);
-        prev.min_dp = prev.min_dp.min(min_dp);
-        prev.min_gq = prev.min_gq.min(gq);
-        run.last_site_ordinal = site.site_ordinal;
-        return;
-    }
-    close_inter_site_gap(site, win_idx, win_end, band, capsule, *run);
-    capsule.ref_blocks.push(ReferenceBlockInterval {
-        contig: site.contig,
-        start_0based: site.pos_0based,
-        end_0based_excl: raw_end,
-        band,
-        min_dp,
-        min_gq: gq,
-    });
-    *run = SampleCallabilityRun {
-        contig: site.contig,
-        window_idx: win_idx,
-        last_site_ordinal: site.site_ordinal,
-        band: Some(band),
-    };
 }
 
-pub(super) fn try_bridge_active_run(
+fn matches_phase(prev: &ReferenceBlockInterval, evidence: RefEvidence) -> bool {
+    prev.attrs.phased == evidence.phased
+        && prev.attrs.called_first == evidence.called_first
+        && prev.attrs.one_copy == evidence.one_copy
+}
+
+fn widen(prev: &mut ReferenceBlockInterval, end: u32, evidence: RefEvidence) {
+    prev.end_0based_excl = prev.end_0based_excl.max(end);
+    prev.min_dp = prev.min_dp.min(evidence.min_dp);
+    prev.min_gq = prev.min_gq.min(evidence.min_gq);
+}
+
+fn matches_evidence(
+    prev: &ReferenceBlockInterval,
     site: &SiteContext,
-    band: CallabilityBand,
-    min_dp: u32,
-    gq: u8,
-    capsule: &mut WarpCapsuleData,
-    run: &mut SampleCallabilityRun,
-) {
-    if band == CallabilityBand::Band0Uncallable {
-        run.band = None;
-        return;
-    }
-    let win_idx = site.pos_0based / WINDOW_SIZE_BP;
-    let win_end = win_idx.saturating_add(1).saturating_mul(WINDOW_SIZE_BP);
-    let next_end = site.pos_0based.saturating_add(1);
-    if run.band == Some(band)
-        && run.contig == site.contig
-        && run.window_idx == win_idx
-        && next_end <= win_end
-        && (run.last_site_ordinal == site.site_ordinal
-            || run.last_site_ordinal.saturating_add(1) == site.site_ordinal)
-        && let Some(prev) = capsule.ref_blocks.last_mut()
-        && prev.contig == site.contig
-        && prev.band == band
-    {
-        prev.end_0based_excl = prev.end_0based_excl.max(next_end);
-        prev.min_dp = prev.min_dp.min(min_dp);
-        prev.min_gq = prev.min_gq.min(gq);
-        run.last_site_ordinal = site.site_ordinal;
-    } else {
-        close_inter_site_gap(site, win_idx, win_end, band, capsule, *run);
-        run.band = None;
-    }
+    evidence: RefEvidence,
+) -> bool {
+    prev.contig == site.contig
+        && prev.start_0based <= site.pos_0based
+        && prev.band == evidence.band
+        && prev.attrs.missing == evidence.missing
+        && prev.attrs.ploidy == evidence.ploidy
 }

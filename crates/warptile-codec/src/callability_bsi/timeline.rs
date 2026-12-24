@@ -119,7 +119,7 @@ fn collect_toggles(segments: &SubjectSegments) -> Result<Vec<u64>, CoreError> {
     Ok(events)
 }
 
-fn xor_planes(state: &mut [Bitmap; 2], delta: &[Bitmap; 2]) {
+pub(crate) fn xor_planes(state: &mut [Bitmap; 2], delta: &[Bitmap; 2]) {
     for (plane, d) in state.iter_mut().zip(delta.iter()) {
         if !d.is_empty() {
             plane.xor_inplace(d);

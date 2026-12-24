@@ -1,28 +1,32 @@
 //! Lossless single-callset `VCFv4.2`–`v4.5` & `BCFv2.2` export and cohort summary `VCFv4.5`
 //! export from `.warp` capsules and [`WarptileEngine`].
 
+mod alleles;
+mod blocks;
+mod cohort;
+mod cohort_encode;
+mod listed;
 mod record;
 mod sample;
+mod source_form;
 
 use std::io::Write;
 
-use noodles::vcf::header::FileFormat;
-use noodles::vcf::header::record::value::Map;
-use noodles::vcf::header::record::value::map::info::{Number as InfoNumber, Type as InfoType};
-use noodles::vcf::header::record::value::map::{Contig, Info as HeaderInfo};
+use noodles::vcf::variant::RecordBuf;
 use noodles::vcf::variant::io::Write as _;
-use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
-use noodles::vcf::variant::record_buf::info::field::value::Array as InfoArray;
-use noodles::vcf::variant::record_buf::{AlternateBases, Filters, Ids, Info, RecordBuf};
 use noodles::{bcf, vcf};
 use serde::{Deserialize, Serialize};
 use warptile_capsule::{VcfHeaderTemplate, WarpCapsuleData, reconstruct_header};
-use warptile_catalog::{LocusQuery, LocusQueryResult, WarptileEngine};
+use warptile_catalog::{LocusQuery, WarptileEngine};
 use warptile_core::{AlleleUid, ContigId, CoreError, VariantClass};
 
-use self::record::{build_capsule_record_bufs, ensure_bcf_header_definitions, to_noodles_pos};
+pub use self::cohort::{
+    CohortSample, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, call_width,
+};
+use self::listed::for_each_listed_record;
+use self::record::{build_capsule_record_bufs, ensure_header_definitions};
 use crate::contig::ContigRegistry;
-use crate::vcf_tags::f64_to_f32;
+use crate::site_list::SiteList;
 
 /// Controls whether single-callset export emits global `AD`/`PL`, `VCFv4.5` `LAA`/`LAD`/`LPL`,
 /// or automatically matches the source header.
@@ -64,34 +68,216 @@ pub struct CohortVariantSite {
     pub record_id: Option<String>,
 }
 
+/// Source and layout of a single-callset export.
+#[derive(Debug, Clone, Copy)]
+pub struct CallsetExport<'a> {
+    /// Capsule content.
+    pub data: &'a WarpCapsuleData,
+    /// Header of the source file.
+    pub template: &'a VcfHeaderTemplate,
+    /// Contig names.
+    pub contigs: &'a ContigRegistry,
+    /// `FORMAT` layout.
+    pub options: VcfExportOptions,
+    /// Source lines of a bulk load, which [`WarpCapsuleData::site_calls`] refers to. Without them,
+    /// the export of such a capsule lacks the lines inside hom-ref runs.
+    pub sites: Option<&'a SiteList<'a>>,
+}
+
+impl CallsetExport<'_> {
+    /// Writes the callset in `format`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if the site list does not belong to the capsule and for header
+    /// or record failures, and [`CoreError::Storage`] on I/O errors.
+    pub fn write<W: Write>(&self, writer: W, format: CohortVcfFormat) -> Result<(), CoreError> {
+        match format {
+            CohortVcfFormat::Vcf => self.write_vcf(writer),
+            CohortVcfFormat::VcfGz => {
+                let mut bgzf = noodles::bgzf::io::Writer::new(writer);
+                self.write_vcf(&mut bgzf)?;
+                bgzf.finish()
+                    .map(|_| ())
+                    .map_err(|e| CoreError::Storage(format!("finish BGZF stream: {e}")))
+            }
+            CohortVcfFormat::Bcf => self.write_bcf(writer),
+        }
+    }
+
+    fn header(&self) -> Result<(String, vcf::Header), CoreError> {
+        let text = reconstruct_header(self.template, &self.data.provenance);
+        let parsed = text
+            .parse()
+            .map_err(|e| CoreError::Codec(format!("reconstructed header parse: {e}")))?;
+        Ok((text, parsed))
+    }
+
+    /// Header of the source, completed with the definitions that the records use, and the records.
+    fn records(&self) -> Result<(String, vcf::Header, Records<'_>), CoreError> {
+        let (text, source) = self.header()?;
+        let built = match self.sites {
+            Some(_) => None,
+            None => Some(build_capsule_record_bufs(
+                self.data,
+                &source,
+                self.contigs,
+                self.options,
+            )?),
+        };
+        let records = Records {
+            export: self,
+            source,
+            built,
+        };
+        let mut header = records.source.clone();
+        records.for_each_batch(&mut |batch| {
+            ensure_header_definitions(&mut header, batch);
+            Ok(())
+        })?;
+        Ok((text, header, records))
+    }
+
+    fn write_vcf<W: Write>(&self, mut writer: W) -> Result<(), CoreError> {
+        let (text, header, records) = self.records()?;
+        let text = with_added_definitions(text, &records.source, &header)?;
+        writer
+            .write_all(text.as_bytes())
+            .map_err(|e| CoreError::Storage(format!("write VCF header: {e}")))?;
+        let mut out = vcf::io::Writer::new(writer);
+        records.for_each_batch(&mut |batch| {
+            for rec in batch {
+                out.write_variant_record(&header, rec)
+                    .map_err(|e| CoreError::Storage(format!("write VCF record: {e}")))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_bcf<W: Write>(&self, writer: W) -> Result<(), CoreError> {
+        let (_, header, records) = self.records()?;
+        let mut out = bcf::io::Writer::new(writer);
+        out.write_header(&header)
+            .map_err(|e| CoreError::Storage(format!("write BCF header: {e}")))?;
+        records.for_each_batch(&mut |batch| {
+            for rec in batch {
+                out.write_variant_record(&header, rec)
+                    .map_err(|e| CoreError::Storage(format!("write BCF record: {e}")))?;
+            }
+            Ok(())
+        })?;
+        out.try_finish()
+            .map_err(|e| CoreError::Storage(format!("finish BCF stream: {e}")))
+    }
+}
+
+/// Records of one export. Those of a site list are built block by block, each time they are read.
+struct Records<'a> {
+    export: &'a CallsetExport<'a>,
+    /// Header as in the source file, which decides about the fields that are written.
+    source: vcf::Header,
+    built: Option<Vec<RecordBuf>>,
+}
+
+impl Records<'_> {
+    /// Passes all records to `sink` in order, in batches.
+    fn for_each_batch(
+        &self,
+        sink: &mut dyn FnMut(&[RecordBuf]) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let CallsetExport {
+            data,
+            contigs,
+            options,
+            sites,
+            ..
+        } = *self.export;
+        if let Some(list) = sites {
+            return for_each_listed_record(data, list, &self.source, contigs, options, sink);
+        }
+        sink(self.built.as_deref().unwrap_or_default())
+    }
+}
+
+/// `text`, the form of `source`, with the lines that only `complete` has before `#CHROM`.
+fn with_added_definitions(
+    text: String,
+    source: &vcf::Header,
+    complete: &vcf::Header,
+) -> Result<String, CoreError> {
+    let mut added = complete.clone();
+    added
+        .infos_mut()
+        .retain(|k, _| !source.infos().contains_key(k));
+    added
+        .formats_mut()
+        .retain(|k, _| !source.formats().contains_key(k));
+    added
+        .filters_mut()
+        .retain(|k, _| !source.filters().contains_key(k));
+    added
+        .contigs_mut()
+        .retain(|k, _| !source.contigs().contains_key(k));
+    added.alternative_alleles_mut().clear();
+    added.other_records_mut().clear();
+    let mut lines = Vec::new();
+    vcf::io::Writer::new(&mut lines)
+        .write_header(&added)
+        .map_err(|e| CoreError::Storage(format!("write VCF header: {e}")))?;
+    let lines =
+        String::from_utf8(lines).map_err(|e| CoreError::Codec(format!("VCF header: {e}")))?;
+    let added = lines
+        .lines()
+        .filter(|l| l.starts_with("##") && !l.starts_with("##fileformat="));
+    let added: String = added.flat_map(|l| [l, "\n"]).collect();
+    let Some(at) = text.find("#CHROM\t").filter(|_| !added.is_empty()) else {
+        return Ok(text);
+    };
+    let (meta, columns) = text.split_at(at);
+    Ok(format!("{meta}{added}{columns}"))
+}
+
 /// Losslessly reconstructs a single-callset `VCFv4.2`–`v4.5` text stream from a `.warp` capsule
-/// and its deduplicated [`VcfHeaderTemplate`].
+/// and its deduplicated [`VcfHeaderTemplate`]. See [`CallsetExport`] for bulk-loaded capsules.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on header, record, or I/O failures.
 pub fn export_capsule_vcf<W: Write>(
-    mut writer: W,
+    writer: W,
     data: &WarpCapsuleData,
     template: &VcfHeaderTemplate,
     contigs: &ContigRegistry,
     options: &VcfExportOptions,
 ) -> Result<(), CoreError> {
-    let header_text = reconstruct_header(template, &data.provenance);
-    let parsed_header: vcf::Header = header_text
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("reconstructed VCF header parse: {e}")))?;
-    writer
-        .write_all(header_text.as_bytes())
-        .map_err(|e| CoreError::Storage(format!("write VCF header: {e}")))?;
+    unlisted(data, template, contigs, *options).write(writer, CohortVcfFormat::Vcf)
+}
 
-    let records = build_capsule_record_bufs(data, &parsed_header, contigs, *options)?;
-    let mut vcf_writer = vcf::io::Writer::new(writer);
-    for rec in &records {
-        vcf_writer
-            .write_variant_record(&parsed_header, rec)
-            .map_err(|e| CoreError::Storage(format!("write VCF record: {e}")))?;
+const fn unlisted<'a>(
+    data: &'a WarpCapsuleData,
+    template: &'a VcfHeaderTemplate,
+    contigs: &'a ContigRegistry,
+    options: VcfExportOptions,
+) -> CallsetExport<'a> {
+    CallsetExport {
+        data,
+        template,
+        contigs,
+        options,
+        sites: None,
     }
-    Ok(())
+}
+
+/// `BGZF`-compressed form of [`export_capsule_vcf`].
+///
+/// # Errors
+/// Propagates [`export_capsule_vcf`] and compression errors.
+pub fn export_capsule_vcf_bgzf<W: Write>(
+    writer: W,
+    data: &WarpCapsuleData,
+    template: &VcfHeaderTemplate,
+    contigs: &ContigRegistry,
+    options: &VcfExportOptions,
+) -> Result<(), CoreError> {
+    unlisted(data, template, contigs, *options).write(writer, CohortVcfFormat::VcfGz)
 }
 
 /// Convenience wrapper exporting a single-callset capsule into a `VCF` [`String`].
@@ -120,26 +306,7 @@ pub fn export_capsule_bcf<W: Write>(
     contigs: &ContigRegistry,
     options: &VcfExportOptions,
 ) -> Result<(), CoreError> {
-    let header_text = reconstruct_header(template, &data.provenance);
-    let mut header: vcf::Header = header_text
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("reconstructed BCF header parse: {e}")))?;
-    let records = build_capsule_record_bufs(data, &header, contigs, *options)?;
-    ensure_bcf_header_definitions(&mut header, &records);
-
-    let mut bcf_writer = bcf::io::Writer::new(writer);
-    bcf_writer
-        .write_header(&header)
-        .map_err(|e| CoreError::Storage(format!("write BCF header: {e}")))?;
-    for rec in &records {
-        bcf_writer
-            .write_variant_record(&header, rec)
-            .map_err(|e| CoreError::Storage(format!("write BCF record: {e}")))?;
-    }
-    bcf_writer
-        .try_finish()
-        .map_err(|e| CoreError::Storage(format!("finish BCF stream: {e}")))?;
-    Ok(())
+    unlisted(data, template, contigs, *options).write(writer, CohortVcfFormat::Bcf)
 }
 
 /// Exports a cohort summary `VCFv4.5` with `AC`, `AN`, `AN_NON_STAR`, `STAR_AC`, `HOM_ALT`, and
@@ -153,8 +320,7 @@ pub fn export_cohort_summary_vcf<W: Write>(
     sites: &[CohortVariantSite],
     contigs: &ContigRegistry,
 ) -> Result<(), CoreError> {
-    let pairs = query_cohort_sites(engine, sites)?;
-    export_cohort_summary_from_results(writer, &pairs, contigs)
+    export_cohort_summary(writer, engine, sites, contigs, CohortVcfFormat::Vcf)
 }
 
 /// Convenience wrapper exporting a cohort summary `VCFv4.5` into a [`String`].
@@ -171,28 +337,6 @@ pub fn export_cohort_summary_vcf_to_string(
     String::from_utf8(buf).map_err(|e| CoreError::Codec(format!("cohort VCF UTF-8: {e}")))
 }
 
-/// Exports pre-computed `(CohortVariantSite, LocusQueryResult)` rows as a cohort summary `VCFv4.5`.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on formatting or write errors.
-pub fn export_cohort_summary_from_results<W: Write>(
-    writer: W,
-    rows: &[(CohortVariantSite, LocusQueryResult)],
-    contigs: &ContigRegistry,
-) -> Result<(), CoreError> {
-    let (header, records) = build_cohort_summary_records(rows, contigs)?;
-    let mut vcf_writer = vcf::io::Writer::new(writer);
-    vcf_writer
-        .write_header(&header)
-        .map_err(|e| CoreError::Storage(format!("write cohort VCF header: {e}")))?;
-    for rec in &records {
-        vcf_writer
-            .write_variant_record(&header, rec)
-            .map_err(|e| CoreError::Storage(format!("write cohort VCF record: {e}")))?;
-    }
-    Ok(())
-}
-
 /// Exports a cohort summary `BCFv2.2` directly from [`WarptileEngine::query_locus_an`].
 ///
 /// # Errors
@@ -203,178 +347,27 @@ pub fn export_cohort_summary_bcf<W: Write>(
     sites: &[CohortVariantSite],
     contigs: &ContigRegistry,
 ) -> Result<(), CoreError> {
-    let pairs = query_cohort_sites(engine, sites)?;
-    let (mut header, records) = build_cohort_summary_records(&pairs, contigs)?;
-    ensure_bcf_header_definitions(&mut header, &records);
-
-    let mut bcf_writer = bcf::io::Writer::new(writer);
-    bcf_writer
-        .write_header(&header)
-        .map_err(|e| CoreError::Storage(format!("write cohort BCF header: {e}")))?;
-    for rec in &records {
-        bcf_writer
-            .write_variant_record(&header, rec)
-            .map_err(|e| CoreError::Storage(format!("write cohort BCF record: {e}")))?;
-    }
-    bcf_writer
-        .try_finish()
-        .map_err(|e| CoreError::Storage(format!("finish cohort BCF stream: {e}")))?;
-    Ok(())
+    export_cohort_summary(writer, engine, sites, contigs, CohortVcfFormat::Bcf)
 }
 
-fn query_cohort_sites(
+fn export_cohort_summary<W: Write>(
+    writer: W,
     engine: &WarptileEngine,
     sites: &[CohortVariantSite],
-) -> Result<Vec<(CohortVariantSite, LocusQueryResult)>, CoreError> {
-    let mut pairs = Vec::with_capacity(sites.len());
-    for site in sites {
-        let q = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
-            .with_allele(site.allele_uid);
-        let res = engine.query_locus_an(&q)?;
-        pairs.push((site.clone(), res));
-    }
-    Ok(pairs)
-}
-
-fn build_cohort_summary_records(
-    rows: &[(CohortVariantSite, LocusQueryResult)],
     contigs: &ContigRegistry,
-) -> Result<(vcf::Header, Vec<RecordBuf>), CoreError> {
-    let mut header_builder = cohort_summary_header_builder();
-    let mut seen_contigs = Vec::new();
-    let mut records = Vec::with_capacity(rows.len());
-    for (site, res) in rows {
-        let chrom = contigs.name_or_fallback(site.contig);
-        if !seen_contigs.contains(&chrom) {
-            seen_contigs.push(chrom.clone());
-        }
-        records.push(cohort_row_to_record_buf(site, res, chrom)?);
-    }
-    for chrom in seen_contigs {
-        header_builder = header_builder.add_contig(chrom, Map::<Contig>::new());
-    }
-    Ok((header_builder.build(), records))
-}
-
-fn cohort_summary_header_builder() -> vcf::header::Builder {
-    vcf::Header::builder()
-        .set_file_format(FileFormat::new(4, 5))
-        .add_info(
-            "AC",
-            Map::<HeaderInfo>::new(
-                InfoNumber::AlternateBases,
-                InfoType::Integer,
-                "Germline alternate allele count",
-            ),
-        )
-        .add_info(
-            "AN",
-            Map::<HeaderInfo>::new(
-                InfoNumber::Count(1),
-                InfoType::Integer,
-                "Total callable allele number including spanning deletions",
-            ),
-        )
-        .add_info(
-            "AN_NON_STAR",
-            Map::<HeaderInfo>::new(
-                InfoNumber::Count(1),
-                InfoType::Integer,
-                "Callable non-star allele number excluding spanning deletions",
-            ),
-        )
-        .add_info(
-            "STAR_AC",
-            Map::<HeaderInfo>::new(
-                InfoNumber::Count(1),
-                InfoType::Integer,
-                "Spanning deletion (*) allele count overlapping the locus",
-            ),
-        )
-        .add_info(
-            "HOM_ALT",
-            Map::<HeaderInfo>::new(
-                InfoNumber::AlternateBases,
-                InfoType::Integer,
-                "Homozygous alternate carrier count",
-            ),
-        )
-        .add_info(
-            "AF",
-            Map::<HeaderInfo>::new(
-                InfoNumber::AlternateBases,
-                InfoType::Float,
-                "Germline allele frequency (AC / AN_NON_STAR)",
-            ),
-        )
-}
-
-fn cohort_row_to_record_buf(
-    site: &CohortVariantSite,
-    res: &LocusQueryResult,
-    chrom: String,
-) -> Result<RecordBuf, CoreError> {
-    let pos = to_noodles_pos(site.pos_0based)?;
-    let ref_str = String::from_utf8(site.ref_bases.clone())
-        .map_err(|e| CoreError::Codec(format!("cohort REF UTF-8: {e}")))?;
-    let alt_str = String::from_utf8(site.alt_bases.clone())
-        .map_err(|e| CoreError::Codec(format!("cohort ALT UTF-8: {e}")))?;
-
-    let allele_count = i32::try_from(res.ac).unwrap_or(i32::MAX);
-    let total_allele_number = i32::try_from(res.an.an_total_with_star).unwrap_or(i32::MAX);
-    let non_star_allele_number = i32::try_from(res.an.an_non_star).unwrap_or(i32::MAX);
-    let star_allele_count = i32::try_from(res.an.star_ac).unwrap_or(i32::MAX);
-    let hom_alt_count = i32::try_from(res.hom_alt_subjects).unwrap_or(i32::MAX);
-    let allele_freq = if res.an.an_non_star > 0 {
-        let alt_f64 = u32::try_from(res.ac).map_or(f64::MAX, f64::from);
-        let denom_f64 = u32::try_from(res.an.an_non_star).map_or(f64::MAX, f64::from);
-        f64_to_f32(alt_f64 / denom_f64)
-    } else {
-        0.0
+    format: CohortVcfFormat,
+) -> Result<(), CoreError> {
+    let options = CohortVcfOptions {
+        format,
+        genotypes: false,
+        quality: false,
     };
-
-    let mut info = Info::default();
-    info.insert(
-        "AC".to_owned(),
-        Some(InfoValue::Array(InfoArray::Integer(vec![Some(
-            allele_count,
-        )]))),
-    );
-    info.insert(
-        "AN".to_owned(),
-        Some(InfoValue::Integer(total_allele_number)),
-    );
-    info.insert(
-        "AN_NON_STAR".to_owned(),
-        Some(InfoValue::Integer(non_star_allele_number)),
-    );
-    info.insert(
-        "STAR_AC".to_owned(),
-        Some(InfoValue::Integer(star_allele_count)),
-    );
-    info.insert(
-        "HOM_ALT".to_owned(),
-        Some(InfoValue::Array(InfoArray::Integer(vec![Some(
-            hom_alt_count,
-        )]))),
-    );
-    info.insert(
-        "AF".to_owned(),
-        Some(InfoValue::Array(InfoArray::Float(vec![Some(allele_freq)]))),
-    );
-
-    let mut builder = RecordBuf::builder()
-        .set_reference_sequence_name(chrom)
-        .set_variant_start(pos)
-        .set_reference_bases(ref_str)
-        .set_alternate_bases(AlternateBases::from(vec![Some(alt_str)]))
-        .set_filters(Filters::pass())
-        .set_info(info);
-    if let Some(id_str) = &site.record_id
-        && !id_str.is_empty()
-    {
-        let ids: Ids = id_str.split(';').map(str::to_owned).collect();
-        builder = builder.set_ids(ids);
+    let par = engine.par_intervals().clone();
+    let mut out = CohortVcfWriter::create(writer, contigs, sites, Vec::new(), options, par)?;
+    for site in sites {
+        let query = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
+            .with_allele(site.allele_uid);
+        out.write_summary(site, &engine.query_locus_an(&query)?)?;
     }
-    Ok(builder.build())
+    out.finish().map(|_| ())
 }

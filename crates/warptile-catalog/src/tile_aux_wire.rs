@@ -204,7 +204,7 @@ pub(super) fn decode_binary_v3(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
     let total_calls = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
         context: "aux total call count",
     })?;
-    let mut headers = Vec::with_capacity(group_count);
+    let mut headers = Vec::with_capacity(group_count.min(cur.remaining() / AlleleUid::WIRE_LEN));
     let mut sum_counts = 0_usize;
     for _ in 0..group_count {
         let modality = ModalitySlot::from_u8(cur.read_u8()?)?;
@@ -286,6 +286,7 @@ pub(super) fn decode_binary_v3(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
         band0_intervals,
         star_facts: tail.star_facts,
         extra_somatic: tail.extra_somatic,
+        zero_gq: std::collections::BTreeMap::new(),
     })
 }
 
@@ -302,7 +303,7 @@ pub(super) fn decode_binary_v2(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
         let count = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
             context: "aux entry count",
         })?;
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = Vec::with_capacity(count.min(cur.remaining()));
         let mut prev_local = 0_u16;
         for idx in 0..count {
             let delta_u64 = cur.read_varint_u64()?;
@@ -328,7 +329,7 @@ pub(super) fn decode_binary_v2(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
     let band0_count = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
         context: "aux band0 count",
     })?;
-    let mut band0_intervals = Vec::with_capacity(band0_count);
+    let mut band0_intervals = Vec::with_capacity(band0_count.min(cur.remaining()));
     for _ in 0..band0_count {
         let modality = ModalitySlot::from_u8(cur.read_u8()?)?;
         let local = cur.read_u16()?;
@@ -349,5 +350,6 @@ pub(super) fn decode_binary_v2(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
         band0_intervals,
         star_facts: tail.star_facts,
         extra_somatic: tail.extra_somatic,
+        zero_gq: std::collections::BTreeMap::new(),
     })
 }

@@ -1,16 +1,18 @@
 //! Symbolic structural variant (`<DEL>`, `<DUP>`, `<INV>`, `<CNV>`, `<INS>`) `AlleleUid`
-//! construction, `BND` mate-contig case preservation, spanning-deletion helpers, and reference
-//! block coalescing.
+//! construction, `BND` mate-contig case preservation, and spanning-deletion helpers.
 
 use warptile_capsule::linear_spanning_deletion;
 use warptile_core::wire::WireWriter;
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, ContigId, LocusAnchor, ReferenceBlockInterval,
+    AlleleFlags, AllelePayload, AlleleUid, ContigId, LocusAnchor, PloidyException,
     SpanningDeletionInterval, SubthresholdWitness, SvClaim, WINDOW_SIZE_BP, sha512t24u,
 };
 
+use super::record::ploidy_override;
+use super::site::{PrecomputedAlt, SiteContext};
+
 /// Minimum deleted base count (`ref_len - alt_len`) triggering a [`SpanningDeletionInterval`].
-const SPANNING_DEL_MIN_BP: usize = 2;
+const SPANNING_DEL_MIN_BP: usize = 1;
 /// Minimum length delta classifying a linear indel as a structural variant (`>= 50 bp`).
 pub(super) const SV_MIN_BP: usize = 50;
 
@@ -28,7 +30,7 @@ pub(super) fn is_symbolic_sv_alt(alt: &str) -> bool {
 /// Normalizes a `VCF` `ALT` token to canonical bytes while preserving exact mate-contig name
 /// casing inside `VCFv4.2`–`v4.5` breakend (`BND`) brackets (e.g., `g]chr1_Alt:100]` ->
 /// `G]chr1_Alt:100]`).
-pub(super) fn normalize_alt_bytes(alt_str: &str) -> Vec<u8> {
+pub(crate) fn normalize_alt_bytes(alt_str: &str) -> Vec<u8> {
     if alt_str.starts_with('<') || alt_str == "*" {
         return alt_str.as_bytes().to_vec();
     }
@@ -202,66 +204,64 @@ pub(super) fn build_witness(
     })
 }
 
-pub(super) fn push_or_coalesce_ref_block(
-    blocks: &mut Vec<ReferenceBlockInterval>,
-    next: ReferenceBlockInterval,
-    coalesce_adjacent: bool,
-) {
-    if coalesce_adjacent
-        && let Some(prev) = blocks.last_mut()
-        && prev.contig == next.contig
-        && prev.band == next.band
-        && prev.end_0based_excl >= next.start_0based
-        && next.start_0based >= prev.start_0based
-    {
-        prev.end_0based_excl = prev.end_0based_excl.max(next.end_0based_excl);
-        prev.min_dp = prev.min_dp.min(next.min_dp);
-        prev.min_gq = prev.min_gq.min(next.min_gq);
-        return;
-    }
-    blocks.push(next);
+/// `called` as [`SpanningDeletionInterval::called_ploidy`]. Unsupported ploidies are reported where
+/// the genotype itself is stored.
+pub(super) fn called_ploidy(site: &SiteContext, called: u8) -> Option<u8> {
+    let exception = ploidy_override(site, called).ok().flatten();
+    exception.map(PloidyException::copy_count)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Spanning deletion implied by a called deletion allele (linear or symbolic `<DEL>`). `called` is
+/// the number of alleles the genotype calls.
 pub(super) fn compute_spanning_deletion(
-    contig: ContigId,
-    pos_0based: u32,
-    ref_bases: &[u8],
-    alt_bases: &[u8],
-    alt_str: &str,
-    info_end: Option<u32>,
-    info_svlen: Option<i32>,
-    origin_allele: AlleleUid,
+    site: &SiteContext,
+    alt: &PrecomputedAlt,
     is_hom: bool,
+    called: u8,
 ) -> Option<SpanningDeletionInterval> {
+    let called_ploidy = called_ploidy(site, called);
+    let alt_str = alt.alt_str.as_str();
+    let start = site.pos_0based.saturating_add(1);
     if alt_str.eq_ignore_ascii_case("<DEL>") || alt_str.starts_with("<DEL:") {
-        let del_bp = info_svlen
+        let del_bp = site
+            .svlen(alt.alt_idx_1based)
             .filter(|&len| len != 0)
             .map(i32::unsigned_abs)
-            .or_else(|| info_end.and_then(|end| end.checked_sub(pos_0based.saturating_add(1))))?;
+            .or_else(|| site.info_end.and_then(|end| end.checked_sub(start)))?;
         if usize::try_from(del_bp).unwrap_or(usize::MAX) < SPANNING_DEL_MIN_BP {
             return None;
         }
-        let start = pos_0based.saturating_add(1);
         return Some(SpanningDeletionInterval {
-            contig,
+            contig: site.contig,
             start_0based: start,
             end_0based_excl: start.saturating_add(del_bp),
             is_hom,
-            origin_allele,
+            origin_allele: alt.allele_uid,
+            called_ploidy,
         });
     }
     if alt_str.starts_with('<') || alt_str == "*" || alt_str.contains(['[', ']']) {
         return None;
     }
+    let AllelePayload::LinearAlt {
+        ref_bases,
+        alt_bases,
+    } = &alt.payload
+    else {
+        return None;
+    };
     linear_spanning_deletion(
-        contig,
-        pos_0based,
+        site.contig,
+        alt.pos_0based,
         ref_bases,
         alt_bases,
         is_hom,
-        origin_allele,
+        alt.allele_uid,
     )
+    .map(|span| SpanningDeletionInterval {
+        called_ploidy,
+        ..span
+    })
 }
 
 fn default_sv_claim(svtype_upper: &str) -> SvClaim {

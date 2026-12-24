@@ -341,7 +341,7 @@ pub fn project_capsule_to_record_batch(
         .iter()
         .map(|&col| ColumnAcc::with_capacity(col, data.records.len()))
         .collect();
-    for rec in &data.records {
+    for rec in data.records.iter().filter(|r| !r.is_reference_site()) {
         if let Some(set) = &allowed
             && !set.contains(&rec.allele_uid)
         {

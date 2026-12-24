@@ -77,6 +77,7 @@ fn variant_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -89,6 +90,7 @@ fn ref_block(contig: ContigId, start_0based: u32, end_0based_excl: u32) -> Refer
         band: CallabilityBand::Band3HighPass,
         min_dp: 25,
         min_gq: 40,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 
@@ -118,10 +120,10 @@ async fn build_prs_cohort_engine() -> Result<WarptileEngine, Box<dyn std::error:
     let s1 = subj(1); // XY
     let s2 = subj(2); // XX
     let s3 = subj(3); // XY (missing at multiallelic site chr1:20_000!)
-    engine.register_subject_karyotype(s0, SexKaryotype::XX);
-    engine.register_subject_karyotype(s1, SexKaryotype::XY);
-    engine.register_subject_karyotype(s2, SexKaryotype::XX);
-    engine.register_subject_karyotype(s3, SexKaryotype::XY);
+    engine.register_subject_karyotype(s0, SexKaryotype::XX)?;
+    engine.register_subject_karyotype(s1, SexKaryotype::XY)?;
+    engine.register_subject_karyotype(s2, SexKaryotype::XX)?;
+    engine.register_subject_karyotype(s3, SexKaryotype::XY)?;
 
     let het = GenotypeCall::diploid(Some(0), Some(1), false);
     let hom = GenotypeCall::diploid(Some(1), Some(1), false);

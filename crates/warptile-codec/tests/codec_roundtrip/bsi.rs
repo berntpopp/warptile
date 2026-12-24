@@ -134,6 +134,7 @@ fn build_case(seed: u64, n_subjects: usize, scope_kind: u64, mean_len: u64) -> B
                 band,
                 min_dp: 10,
                 min_gq: 20,
+                attrs: warptile_core::RefBlockAttrs::default(),
             };
             builder
                 .add_interval(LocalSubjectId(subject), &rb(2))
@@ -440,6 +441,7 @@ fn star_case(seed: u64, n: u16) -> (Vec<Vec<u8>>, SpanningDeletionPlane) {
                 end_0based_excl: end,
                 is_hom,
                 origin_allele: origin,
+                called_ploidy: None,
             };
             builder.add_interval(LocalSubjectId(s), &iv).unwrap();
             let other = SpanningDeletionInterval {
@@ -568,4 +570,28 @@ fn locus_an_summary_combines_bsi_and_spanning_deletions() {
         );
     }
     let _ = CoordSystemDigest::from_descriptor("unused");
+}
+
+/// Two subjects start different deletions at offset 100. Renumbering the `*/*` subject in the
+/// first transition to the `*/x` subject used to decode and then underflow `AN - *`.
+#[test]
+fn spanning_plane_rejects_het_hom_overlap_created_by_a_transition() {
+    let window = WindowId::from_linear_pos(ContigId(1), 0).0;
+    let mut builder = SpanningDeletionBuilder::new(window);
+    builder
+        .add_offsets(LocalSubjectId(0x0101), 100, 200, false)
+        .unwrap();
+    builder
+        .add_offsets(LocalSubjectId(0x0202), 100, 200, true)
+        .unwrap();
+    let mut bytes = builder.build().unwrap().encode_wire().unwrap();
+    assert!(SpanningDeletionPlane::decode_wire(&bytes).is_ok());
+    let hom_ids: Vec<usize> = (0..bytes.len() - 1)
+        .filter(|&i| bytes[i..i + 2] == [0x02, 0x02])
+        .collect();
+    assert_eq!(hom_ids.len(), 2, "one start and one end delta");
+    for i in hom_ids {
+        bytes[i..i + 2].copy_from_slice(&[0x01, 0x01]);
+    }
+    assert!(SpanningDeletionPlane::decode_wire(&bytes).is_err());
 }

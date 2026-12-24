@@ -21,7 +21,9 @@ use crate::bitset::{EMPTY_STRIPE_BITSET, StripeBitset};
 use crate::callability::CallabilityPlane;
 use crate::cascade::ModalityCallabilityInputs;
 use crate::cascade_kernel::BorrowedModalityInputs;
+use crate::own_calls::OwnCalls;
 use crate::planes::SitePlane;
+use crate::section_phase::SectionPhase;
 
 /// Spanning-deletion (`*`) carriers at one locus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,12 +114,20 @@ pub struct ModalitySection {
     pub stars: Vec<StarEntry>,
     /// Sparse ploidy exceptions.
     pub ploidy: Vec<PloidyExceptionEntry>,
+    /// Called ploidy of the deletions behind inferred `*`, where the karyotype does not already
+    /// say it. Counts only for a subject that is an inferred `*` at the position.
+    pub star_ploidy: Vec<PloidyExceptionEntry>,
+    /// Calls on the record of an allele that differ from the call at its position, ascending by
+    /// allele.
+    pub own_calls: Vec<OwnCalls>,
     /// Sub-threshold witnesses (compressed via `allele_idx: u32` `WitnessPlane` on `.wtl` wire).
     pub witnesses: Vec<WitnessEntry>,
     /// Targeted resolution masks.
     pub targeted: Vec<TargetedResolution>,
     /// Optional `chrM` heteroplasmy entries.
     pub heteroplasmy: Vec<HeteroplasmyEntry>,
+    /// Phase and allele order of the genotypes.
+    pub phase: SectionPhase,
 }
 
 /// Lazy heap-on-demand scratch buffers for single-locus queries (zeroing only populated masks).
@@ -130,15 +140,40 @@ pub(crate) struct SparseSectionScratch {
     pub(crate) targeted_res: Option<Box<StripeBitset>>,
     pub(crate) het: Option<Box<StripeBitset>>,
     pub(crate) hom: Option<Box<StripeBitset>>,
+    /// Subjects with a called genotype of any quality (needed only next to inferred stars).
+    pub(crate) called: Option<Box<StripeBitset>>,
     pub(crate) star_het: Option<Box<StripeBitset>>,
     pub(crate) star_hom: Option<Box<StripeBitset>>,
+    pub(crate) inferred_het: Option<Box<StripeBitset>>,
+    pub(crate) inferred_hom: Option<Box<StripeBitset>>,
     pub(crate) ploidy_zero: Option<Box<StripeBitset>>,
     pub(crate) ploidy_haploid: Option<Box<StripeBitset>>,
     pub(crate) ploidy_diploid: Option<Box<StripeBitset>>,
     pub(crate) has_ploidy_exc: bool,
 }
 
+/// Heap mask of `bitmap`, `None` when it is empty.
+fn boxed_mask(bitmap: &Bitmap) -> Result<Option<Box<StripeBitset>>, CoreError> {
+    if bitmap.is_empty() {
+        return Ok(None);
+    }
+    let mut mask = Box::new(StripeBitset::new());
+    mask.fill_from_roaring(bitmap)?;
+    Ok(Some(mask))
+}
+
 impl SparseSectionScratch {
+    /// Records the stars that follow from upstream deletions, kept apart from explicit ones.
+    pub(crate) fn set_inferred_stars(
+        &mut self,
+        het: &Bitmap,
+        hom: &Bitmap,
+    ) -> Result<(), CoreError> {
+        self.inferred_het = boxed_mask(het)?;
+        self.inferred_hom = boxed_mask(hom)?;
+        Ok(())
+    }
+
     pub(crate) fn as_borrowed(&self) -> Option<BorrowedModalityInputs<'_>> {
         let modality = self.modality?;
         Some(BorrowedModalityInputs {
@@ -187,9 +222,12 @@ impl ModalitySection {
             spanning_deletions: SpanningDeletionPlane::default(),
             stars: Vec::new(),
             ploidy: Vec::new(),
+            star_ploidy: Vec::new(),
+            own_calls: Vec::new(),
             witnesses: Vec::new(),
             targeted: Vec::new(),
             heteroplasmy: Vec::new(),
+            phase: SectionPhase::Unknown,
         }
     }
 
@@ -263,6 +301,10 @@ impl ModalitySection {
             .fill_ref_pass_mask(pos_0based, min_band, &mut ref_pass)?;
         out.scope_mask = Some(scope_mask);
         out.ref_pass_mask = Some(ref_pass);
+        let mut called = Box::new(StripeBitset::new());
+        self.callability
+            .fill_ref_pass_mask(pos_0based, CallabilityBand::Band1Low, &mut called)?;
+        out.called = Some(called);
 
         if let Some(site) = self.site(allele_idx)
             && site.k_stripe() > 0
@@ -284,16 +326,7 @@ impl ModalitySection {
             && let Ok(off16) = u16::try_from(offset_u32)
         {
             let (s_het, s_hom) = self.spanning_deletions.star_at(off16);
-            if !s_het.is_empty() {
-                let mut b = Box::new(StripeBitset::new());
-                b.fill_from_roaring(&s_het)?;
-                out.star_het = Some(b);
-            }
-            if !s_hom.is_empty() {
-                let mut b = Box::new(StripeBitset::new());
-                b.fill_from_roaring(&s_hom)?;
-                out.star_hom = Some(b);
-            }
+            out.set_inferred_stars(&s_het, &s_hom)?;
         }
         if let Some(star) = self.stars.iter().find(|s| s.pos_0based == pos_0based) {
             if !star.star_het.is_empty() {
@@ -328,6 +361,9 @@ impl ModalitySection {
                     .get_or_insert_with(|| Box::new(StripeBitset::new()))
                     .set(p.local),
             }
+        }
+        if let Some(own) = self.own_calls_of(allele_idx) {
+            own.apply_sparse(out)?;
         }
         Ok(())
     }
@@ -370,8 +406,15 @@ impl ModalitySection {
             && let Ok(off16) = u16::try_from(offset_u32)
         {
             let (s_het, s_hom) = self.spanning_deletions.star_at(off16);
-            out.star_het.fill_from_roaring(&s_het)?;
-            out.star_hom.fill_from_roaring(&s_hom)?;
+            out.inferred_star_het = boxed_mask(&s_het)?;
+            out.inferred_star_hom = boxed_mask(&s_hom)?;
+            let mut called = Box::new(StripeBitset::new());
+            self.callability.fill_ref_pass_mask(
+                pos_0based,
+                CallabilityBand::Band1Low,
+                &mut called,
+            )?;
+            out.called_mask = Some(called);
         }
         if let Some(star) = self.stars.iter().find(|s| s.pos_0based == pos_0based) {
             out.star_het.or_from_roaring(&star.star_het)?;
@@ -387,6 +430,9 @@ impl ModalitySection {
                 PloidyException::Haploid => out.ploidy_haploid.set(p.local),
                 PloidyException::Diploid => out.ploidy_diploid.set(p.local),
             }
+        }
+        if let Some(own) = self.own_calls_of(allele_idx) {
+            own.apply(out)?;
         }
         Ok(())
     }
@@ -436,6 +482,7 @@ impl ModalitySection {
                 "heteroplasmy references unknown allele".to_owned(),
             ));
         }
+        self.validate_own_calls(allele_count)?;
         if let Some(max) = self.site_qc_fail.maximum()
             && max > u32::from(u16::MAX)
         {
@@ -444,6 +491,7 @@ impl ModalitySection {
         if let Some(p) = self
             .ploidy
             .iter()
+            .chain(&self.star_ploidy)
             .find(|p| p.end_0based_excl <= p.start_0based)
         {
             return Err(CoreError::InvalidInterval {

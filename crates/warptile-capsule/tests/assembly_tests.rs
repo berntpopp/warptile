@@ -193,10 +193,15 @@ fn cigar_projection_emits_snv_indel_novel_and_spanning_deletions() {
         .collect();
     assert_eq!(
         span_bounds,
-        vec![(1_200, 1_205, true), (1_500, 1_560, true)]
+        vec![
+            (1_000, 1_001, true),
+            (1_200, 1_205, true),
+            (1_500, 1_560, true)
+        ]
     );
-    assert_eq!(spans[0].origin_allele, records[4].allele_uid);
-    assert_eq!(spans[1].origin_allele, records[6].allele_uid);
+    assert_eq!(spans[0].origin_allele, records[3].allele_uid);
+    assert_eq!(spans[1].origin_allele, records[4].allele_uid);
+    assert_eq!(spans[2].origin_allele, records[6].allele_uid);
     for rec in &records {
         let recomputed = warptile_core::AlleleUid::compute(coord(), &rec.anchor, &rec.payload);
         assert_eq!(rec.allele_uid, recomputed);

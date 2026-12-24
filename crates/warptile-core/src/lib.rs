@@ -3,6 +3,7 @@
 
 pub mod allele;
 pub mod consequence;
+pub mod crash;
 pub mod error;
 pub mod hash;
 pub mod ids;
@@ -19,6 +20,7 @@ pub use allele::{
     SvClaim, normalize_linear_allele, sha512t24u, sha512t24u_b64url,
 };
 pub use consequence::{CONSEQUENCE_CLASS_COUNT, ConsequenceClass, ConsequenceSet};
+pub use crash::crash_point;
 pub use error::CoreError;
 pub use hash::{AlleleUidBuildHasher, AlleleUidHashMap, AlleleUidHashSet, AlleleUidHasher};
 pub use ids::{
@@ -32,12 +34,12 @@ pub use modality::{
 };
 pub use ploidy::{
     CallabilityBand, ContigPloidyKind, LogHeteroplasmy, ParIntervals, PloidyException,
-    SexKaryotype, expected_ploidy,
+    SexKaryotype, assembly_names, expected_ploidy,
 };
 pub use popgen::{SitePopgenStats, hwe_exact_p, hwe_mid_p, inbreeding_coeff_f};
 pub use records::{
-    CapsuleDeltaEvent, CapsuleVariantRecord, ExtTagValue, LocusAnSummary, ReferenceBlockInterval,
-    SpanningDeletionInterval, SubthresholdWitness,
+    CapsuleDeltaEvent, CapsuleVariantRecord, ExtTagValue, LocusAnSummary, MissingQuality, OneCopy,
+    RefBlockAttrs, ReferenceBlockInterval, SpanningDeletionInterval, SubthresholdWitness,
 };
 pub use traits::{
     AssemblyCapsule, CompressedContigBlock, EnvelopeCryptor, FlaggerState, HaploidQvInterval,

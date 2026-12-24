@@ -7,19 +7,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData};
-use warptile_catalog::{CallsetStatus, LocusQuery, WarptileEngine};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{
     AlleleUid, ConsequenceClass, ContigId, CoreError, GlobalSubjectId, SexKaryotype, WindowId,
 };
-use warptile_io::{CohortVariantSite, ContigRegistry, IngestedCallset};
+use warptile_io::{CohortVariantSite, ContigRegistry};
 use warptile_stripe::AlleleAnnotationTable;
 
+use crate::cohort_scan::active_subjects;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta_bin::{
     decode_alleles_wmeta, decode_samples_json, encode_alleles_wmeta, encode_samples_json,
     extract_cohort_site, record_is_indexable, record_linear_key, sort_and_dedup_sites,
 };
+
+use crate::site_lists::SiteLists;
+use crate::store_sites::{RegionSites, SiteFile, sites_of};
 
 const CONTIGS_FILE: &str = "contigs.json";
 const HEADERS_FILE: &str = "headers.whdr";
@@ -95,6 +99,23 @@ impl StoreMeta {
             alleles_loaded: false,
             samples_loaded: false,
         })
+    }
+
+    /// Site lists of the bulk loads.
+    #[must_use]
+    pub fn site_lists(&self) -> SiteLists {
+        SiteLists::new(&self.root)
+    }
+
+    /// Drops the sites whose allele is in `gone`, from every sidecar file that names them.
+    fn drop_sites(&mut self, gone: &BTreeSet<AlleleUid>) -> Result<usize, CoreError> {
+        let (dropped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sites)
+            .into_iter()
+            .partition(|site| gone.contains(&site.allele_uid));
+        self.sites = kept;
+        self.site_lists().erase_alleles(&dropped)?;
+        self.scrub_annotations(gone)?;
+        Ok(dropped.len())
     }
 
     /// Lazily loads `headers.whdr` if it has not been loaded yet.
@@ -200,14 +221,8 @@ impl StoreMeta {
         Ok(())
     }
 
-    /// Records non-reference variant sites and sample identity from a single ingested capsule.
-    pub fn index_capsule(
-        &mut self,
-        sample_name: &str,
-        karyotype: SexKaryotype,
-        data: &WarpCapsuleData,
-    ) {
-        self.register_sample(data.subject.0, sample_name, karyotype);
+    /// Records the non-reference variant sites of a single ingested capsule.
+    pub fn index_capsule(&mut self, data: &WarpCapsuleData) {
         let mut seen_new = warptile_core::AlleleUidHashSet::default();
         let mut new_sites = Vec::new();
         for rec in &data.records {
@@ -240,182 +255,50 @@ impl StoreMeta {
         }
     }
 
-    /// Bulk-indexes a batch of ingested callsets, deduplicating raw 64-byte [`AlleleUid`]s in an
-    /// [`warptile_core::AlleleUidHashSet`] BEFORE extracting [`CohortVariantSite`] metadata.
-    pub fn index_capsules_bulk(&mut self, ingested: &[IngestedCallset], karyotype: SexKaryotype) {
-        let mut seen = warptile_core::AlleleUidHashSet::with_capacity_and_hasher(
-            self.sites.len().max(1024),
-            warptile_core::AlleleUidBuildHasher,
-        );
-        for site in &self.sites {
-            seen.insert(site.allele_uid);
-        }
-        let mut added = false;
-        for item in ingested {
-            self.register_sample(item.data.subject.0, &item.sample_name, karyotype);
-            for rec in &item.data.records {
-                if !record_is_indexable(rec) {
-                    continue;
-                }
-                if !seen.insert(rec.allele_uid) {
-                    continue;
-                }
-                if let Some(site) = extract_cohort_site(rec) {
-                    self.sites.push(site);
-                    added = true;
-                }
-            }
-        }
-        if added {
-            sort_and_dedup_sites(&mut self.sites);
-        }
-    }
-
-    /// Merges pre-deduplicated sample names and [`CohortVariantSite`]s emitted by streaming bulk
-    /// VCF ingest.
-    pub fn index_streamed_bulk(
-        &mut self,
-        samples: &[(u64, String)],
-        unique_sites: Vec<CohortVariantSite>,
-        karyotype: SexKaryotype,
-    ) {
-        for (sid, name) in samples {
-            self.register_sample(*sid, name, karyotype);
-        }
+    /// Merges the distinct sites found by an ingest.
+    pub fn index_sites(&mut self, unique_sites: Vec<CohortVariantSite>) {
         if !unique_sites.is_empty() {
-            self.sites.extend(unique_sites);
+            if self.sites.is_empty() {
+                self.sites = unique_sites;
+            } else {
+                self.sites.extend(unique_sites);
+            }
             sort_and_dedup_sites(&mut self.sites);
         }
     }
 
-    /// Scrubs `subject` from `samples`, prunes any orphaned `AC=0` / carrier-free alleles from
-    /// `alleles.wmeta` and `.wtl.ann` sidecars by querying live carrier state in `engine`, and
-    /// returns the number of pruned allele entries.
-    ///
-    /// # Errors
-    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
-    pub fn scrub_subject(
-        &mut self,
-        engine: &WarptileEngine,
-        subject: GlobalSubjectId,
-    ) -> Result<usize, CoreError> {
-        self.scrub_subject_with_candidates(engine, subject, None)
+    /// Those of `alleles` that the store lists, in site order.
+    #[must_use]
+    pub fn listed_among(&self, alleles: &BTreeSet<AlleleUid>) -> Vec<AlleleUid> {
+        let uids = self.sites.iter().map(|site| site.allele_uid);
+        uids.filter(|uid| alleles.contains(uid)).collect()
     }
 
-    /// Scrubs `subject` from `samples` and prunes orphaned alleles restricted to `candidates`
-    /// (or all indexed sites when `candidates` is `None`).
+    /// Erases those of `alleles` that no live callset carries, from the site index, the site lists
+    /// and the annotations. Erases all alleles when no subject is left. Returns their number.
     ///
     /// # Errors
-    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
-    pub fn scrub_subject_with_candidates(
+    /// Propagates tile, site list, or `.wtl.ann` errors.
+    pub fn prune_alleles(
         &mut self,
         engine: &WarptileEngine,
-        subject: GlobalSubjectId,
-        candidates: Option<&HashSet<AlleleUid>>,
+        alleles: &HashSet<AlleleUid>,
     ) -> Result<usize, CoreError> {
-        self.samples.remove(&subject.0);
-        self.prune_candidate_alleles(engine, candidates, Some(subject.0))
-    }
-
-    /// Removes `subject` from `samples` and directly prunes the exact `pruned_alleles` reported
-    /// by the in-place `.wtl` scrubber from `alleles.wmeta` and `.wtl.ann` without extra tile
-    /// scans.
-    ///
-    /// # Errors
-    /// Propagates `.wtl.ann` sidecar rewrite errors.
-    pub fn scrub_subject_with_pruned_alleles(
-        &mut self,
-        subject: GlobalSubjectId,
-        pruned_alleles: &[AlleleUid],
-    ) -> Result<usize, CoreError> {
-        self.samples.remove(&subject.0);
-        if pruned_alleles.is_empty() {
+        let uids = self.sites.iter().map(|site| site.allele_uid);
+        let gone: BTreeSet<AlleleUid> = if active_subjects(engine, None).is_empty() {
+            uids.collect()
+        } else {
+            let listed: Vec<AlleleUid> = uids.filter(|uid| alleles.contains(uid)).collect();
+            let live = engine.alleles_with_live_calls(&listed, None)?;
+            listed
+                .into_iter()
+                .filter(|uid| !live.contains(uid))
+                .collect()
+        };
+        if gone.is_empty() {
             return Ok(0);
         }
-        let target: BTreeSet<AlleleUid> = pruned_alleles.iter().copied().collect();
-        let before = self.sites.len();
-        self.sites.retain(|s| !target.contains(&s.allele_uid));
-        let pruned_count = before.saturating_sub(self.sites.len());
-        self.scrub_annotations(&target)?;
-        Ok(pruned_count)
-    }
-
-    /// Prunes alleles in `self.sites` that have no remaining live germline or somatic carriers
-    /// among active unshredded subjects in `engine`.
-    ///
-    /// # Errors
-    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
-    pub fn prune_orphaned_alleles(
-        &mut self,
-        engine: &WarptileEngine,
-        force_exclude_subject: Option<u64>,
-    ) -> Result<usize, CoreError> {
-        self.prune_candidate_alleles(engine, None, force_exclude_subject)
-    }
-
-    /// Prunes orphaned alleles from `self.sites` and `.wtl.ann`, restricting live carrier queries
-    /// to `candidates` when provided (keeping non-candidate sites untouched while active subjects
-    /// remain).
-    ///
-    /// # Errors
-    /// Propagates locus query or `.wtl.ann` sidecar rewrite errors.
-    pub fn prune_candidate_alleles(
-        &mut self,
-        engine: &WarptileEngine,
-        candidates: Option<&HashSet<AlleleUid>>,
-        force_exclude_subject: Option<u64>,
-    ) -> Result<usize, CoreError> {
-        let shredded = &engine.staged_snapshot().shredded_subjects;
-        let has_active_subjects = engine.callsets().any(|(_, desc)| {
-            desc.status == CallsetStatus::Active
-                && !shredded.contains(&desc.subject)
-                && force_exclude_subject != Some(desc.subject.0)
-        });
-        if has_active_subjects && candidates.is_some_and(HashSet::is_empty) {
-            return Ok(0);
-        }
-        let unshredded_excluded =
-            force_exclude_subject.filter(|&sid| !shredded.contains(&GlobalSubjectId(sid)));
-
-        let mut kept = Vec::with_capacity(self.sites.len());
-        let mut pruned_uids = BTreeSet::new();
-        for site in self.sites.drain(..) {
-            let keep = if !has_active_subjects {
-                false
-            } else if candidates.is_some_and(|cands| !cands.contains(&site.allele_uid)) {
-                true
-            } else {
-                let q = LocusQuery::at(site.contig, site.pos_0based, site.variant_class)
-                    .with_allele(site.allele_uid);
-                let res = engine.query_locus_an(&q)?;
-                if let Some(excluded) = unshredded_excluded {
-                    let has_other_somatic = res.somatic.iter().any(|s| s.subject.0 != excluded);
-                    if has_other_somatic {
-                        true
-                    } else if res.ac == 0 {
-                        false
-                    } else {
-                        engine
-                            .query_carriers(&q)?
-                            .iter()
-                            .any(|c| c.subject.0 != excluded)
-                    }
-                } else {
-                    res.ac > 0 || !res.somatic.is_empty()
-                }
-            };
-            if keep {
-                kept.push(site);
-            } else {
-                pruned_uids.insert(site.allele_uid);
-            }
-        }
-        self.sites = kept;
-        let pruned_count = pruned_uids.len();
-        if !pruned_uids.is_empty() {
-            self.scrub_annotations(&pruned_uids)?;
-        }
-        Ok(pruned_count)
+        self.drop_sites(&gone)
     }
 
     /// Returns the number of loaded variant sites.
@@ -440,6 +323,30 @@ impl StoreMeta {
             .sites
             .partition_point(|s| (s.contig, s.pos_0based) <= (contig, pos_0based));
         self.sites.get(lo..hi).unwrap_or(&[])
+    }
+
+    /// Sites for reading window by window. Stays on disk unless the sites are loaded already or
+    /// the file has a format that must be read as a whole.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt allele sidecar files.
+    pub fn region_sites(&mut self) -> Result<RegionSites<'_>, CoreError> {
+        if !self.alleles_loaded
+            && let Some(file) = SiteFile::open(&self.root.join(ALLELES_WMETA_FILE))?
+        {
+            return Ok(RegionSites::File(file));
+        }
+        self.ensure_alleles_loaded()?;
+        Ok(RegionSites::Loaded(&self.sites))
+    }
+
+    /// Loaded alleles of `window`, by position and identifier.
+    #[must_use]
+    pub fn alleles_in(&self, window: WindowId) -> Vec<AlleleUid> {
+        sites_of(&self.sites, window)
+            .iter()
+            .map(|s| s.allele_uid)
+            .collect()
     }
 
     /// Loads (or creates empty) the `.wtl.ann` [`AlleleAnnotationTable`] for `window`.
@@ -524,16 +431,22 @@ impl StoreMeta {
         Ok(row)
     }
 
-    /// Resolves a sorted `(GlobalSubjectId, SampleEntry)` list for `.psam` export.
-    #[must_use]
-    pub fn sorted_samples(&self) -> Vec<(GlobalSubjectId, SampleEntry)> {
-        self.samples
-            .iter()
-            .map(|(&id, entry)| (GlobalSubjectId(id), entry.clone()))
-            .collect()
+    /// Forgets the subjects among `candidates` that have no active callset left.
+    pub fn retain_active_samples(
+        &mut self,
+        engine: &WarptileEngine,
+        candidates: &[GlobalSubjectId],
+    ) {
+        let active = active_subjects(engine, None);
+        for subject in candidates {
+            if !active.contains(subject) {
+                self.samples.remove(&subject.0);
+            }
+        }
     }
 
-    fn register_sample(&mut self, subject_id: u64, sample_name: &str, karyotype: SexKaryotype) {
+    /// Records the name and karyotype of a subject.
+    pub fn register_sample(&mut self, subject_id: u64, sample_name: &str, karyotype: SexKaryotype) {
         let resolved_name = if sample_name.is_empty() {
             format!("S{subject_id}")
         } else {

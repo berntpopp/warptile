@@ -21,7 +21,9 @@ use warptile_core::{
 };
 
 use crate::deletion_vectors::StripeMvccVector;
-use crate::facts::{Fact, apply_fact_delta, fold_counts, is_fact_live};
+use crate::facts::{Fact, apply_fact_delta, is_fact_live};
+use crate::facts_fold::apply_wal;
+use crate::facts_runs::separate_covers;
 use crate::memwal::{CATALOG_WINDOW, WalEntry};
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::tile_codec::{EncodedStripeTile, TileBuildOptions, build_wtl_supertile_with_options};
@@ -95,7 +97,8 @@ pub struct StripeCompactionResult {
     pub forced: bool,
     /// Purged MVCC vector.
     pub vector: StripeMvccVector,
-    /// Newly encoded binary `.wtl` Super-Tile payloads by window.
+    /// Newly encoded binary `.wtl` Super-Tile payloads by window. The engine stores each tile as
+    /// soon as it is encoded and leaves this empty.
     pub tiles: BTreeMap<WindowId, EncodedStripeTile>,
     /// Windows whose state became empty after purging.
     pub removed_windows: Vec<WindowId>,
@@ -168,71 +171,35 @@ impl StripeCompactor {
         options: CompactionOptions,
         skip_aux: bool,
     ) -> Result<Option<StripeCompactionResult>, CoreError> {
-        let CompactionDecision::Compact {
-            tombstone_ratio,
-            forced,
-        } = self.decide(&input.vector, options)
-        else {
+        let CompactionDecision::Compact { forced, .. } = self.decide(&input.vector, options) else {
             return Ok(None);
         };
         validate_input(input)?;
-        let generation =
-            input
-                .current_generation
-                .checked_add(1)
-                .ok_or(CoreError::IntegerOverflow {
-                    context: "compaction generation",
-                })?;
-        let mut windows: BTreeSet<WindowId> = input.base_facts.keys().copied().collect();
-        windows.extend(
-            input
-                .wal_entries
-                .iter()
-                .map(|e| e.shard.window)
-                .filter(|w| *w != CATALOG_WINDOW),
-        );
-        let mut wal_by_window: BTreeMap<WindowId, Vec<&WalEntry>> = BTreeMap::new();
+        let mut result = empty_stripe_result(&input.vector, input.current_generation, forced)?;
+        let mut wal: BTreeMap<WindowId, Vec<WalEntry>> = BTreeMap::new();
         for entry in &input.wal_entries {
             if entry.shard.window != CATALOG_WINDOW {
-                wal_by_window
-                    .entry(entry.shard.window)
-                    .or_default()
-                    .push(entry);
+                let entries = wal.entry(entry.shard.window).or_default();
+                entries.push(entry.clone());
             }
         }
-        let tile_opts = TileBuildOptions {
-            compute_planes: true,
-            skip_aux,
-        };
-        let window_list: Vec<WindowId> = windows.into_iter().collect();
-        let per_window: Result<Vec<WindowCompactionOutput>, CoreError> = if window_list.len() <= 1 {
-            window_list
-                .into_iter()
-                .map(|w| {
-                    let slice = wal_by_window.get(&w).map_or(&[][..], Vec::as_slice);
-                    compact_window_independent(input, w, slice, generation, tile_opts)
-                })
-                .collect()
-        } else {
-            use rayon::prelude::*;
-            window_list
-                .into_par_iter()
-                .map(|w| {
-                    let slice = wal_by_window.get(&w).map_or(&[][..], Vec::as_slice);
-                    compact_window_independent(input, w, slice, generation, tile_opts)
-                })
-                .collect()
-        };
-
-        Ok(Some(assemble_stripe_result(
-            input.stripe,
-            generation,
-            tombstone_ratio,
-            forced,
-            input.vector.clone(),
-            &input.previous_planes,
-            per_window?,
-        )))
+        let mut windows: BTreeSet<WindowId> = input.base_facts.keys().copied().collect();
+        windows.extend(wal.keys());
+        let windows = windows
+            .into_iter()
+            .map(|window| {
+                let window_input = WindowInput {
+                    stripe: input.stripe,
+                    window,
+                    generation: result.generation,
+                    base: input.base_facts.get(&window).cloned().unwrap_or_default(),
+                    wal: wal.get(&window).map_or(&[], Vec::as_slice),
+                };
+                compact_window(window_input, &input.vector, skip_aux)
+            })
+            .collect::<Result<_, _>>()?;
+        result.add_encoded_windows(&input.previous_planes, windows);
+        Ok(Some(result))
     }
 }
 
@@ -270,7 +237,7 @@ pub(crate) fn compact_window_direct_facts(
     window: WindowId,
     generation: u64,
     base_facts: Option<BTreeMap<Fact, i64>>,
-    added_facts: Vec<Fact>,
+    mut added_facts: Vec<Fact>,
     vector: &StripeMvccVector,
     opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
@@ -283,6 +250,7 @@ pub(crate) fn compact_window_direct_facts(
                 return Err(foreign_stripe_err(stripe));
             }
         }
+        separate_covers(&mut counts, &mut added_facts);
         for fact in added_facts {
             if fact.subject().stripe_id().ok() != Some(stripe) {
                 return Err(foreign_stripe_err(stripe));
@@ -315,7 +283,7 @@ pub(crate) fn compact_window_direct_facts(
 pub(crate) fn compact_stripe_from_window_facts(
     stripe: SubjectStripeId,
     current_generation: u64,
-    vector: StripeMvccVector,
+    vector: &StripeMvccVector,
     mut base_facts: BTreeMap<WindowId, BTreeMap<Fact, i64>>,
     mut added_by_window: BTreeMap<WindowId, Vec<Fact>>,
     previous_planes: &BTreeMap<WindowId, BTreeMap<AlleleUid, PlaneEntry>>,
@@ -324,12 +292,8 @@ pub(crate) fn compact_stripe_from_window_facts(
     if vector.stripe != stripe {
         return Err(foreign_stripe_err(stripe));
     }
-    let generation = current_generation
-        .checked_add(1)
-        .ok_or(CoreError::IntegerOverflow {
-            context: "compaction generation",
-        })?;
-    let tombstone_ratio = vector.tombstone_ratio();
+    let mut result = empty_stripe_result(vector, current_generation, true)?;
+    let generation = result.generation;
     let mut windows: BTreeSet<WindowId> = base_facts.keys().copied().collect();
     windows.extend(added_by_window.keys().copied());
 
@@ -349,27 +313,20 @@ pub(crate) fn compact_stripe_from_window_facts(
     let per_window: Result<Vec<WindowCompactionOutput>, CoreError> = if work.len() <= 1 {
         work.into_iter()
             .map(|(w, base, added)| {
-                compact_window_direct_facts(stripe, w, generation, base, added, &vector, tile_opts)
+                compact_window_direct_facts(stripe, w, generation, base, added, vector, tile_opts)
             })
             .collect()
     } else {
         use rayon::prelude::*;
         work.into_par_iter()
             .map(|(w, base, added)| {
-                compact_window_direct_facts(stripe, w, generation, base, added, &vector, tile_opts)
+                compact_window_direct_facts(stripe, w, generation, base, added, vector, tile_opts)
             })
             .collect()
     };
 
-    Ok(assemble_stripe_result(
-        stripe,
-        generation,
-        tombstone_ratio,
-        true,
-        vector,
-        previous_planes,
-        per_window?,
-    ))
+    result.add_encoded_windows(previous_planes, per_window?);
+    Ok(result)
 }
 
 fn foreign_stripe_err(stripe: SubjectStripeId) -> CoreError {
@@ -379,49 +336,74 @@ fn foreign_stripe_err(stripe: SubjectStripeId) -> CoreError {
     ))
 }
 
-fn assemble_stripe_result(
-    stripe: SubjectStripeId,
-    generation: u64,
-    tombstone_ratio_before: f64,
+/// Result of compacting the stripe of `vector` before any window was added.
+///
+/// # Errors
+/// Returns [`CoreError::IntegerOverflow`] if there is no next generation.
+pub(crate) fn empty_stripe_result(
+    vector: &StripeMvccVector,
+    current_generation: u64,
     forced: bool,
-    mut vector: StripeMvccVector,
-    previous_planes: &BTreeMap<WindowId, BTreeMap<AlleleUid, PlaneEntry>>,
-    per_window: Vec<WindowCompactionOutput>,
-) -> StripeCompactionResult {
-    let mut result = StripeCompactionResult {
+) -> Result<StripeCompactionResult, CoreError> {
+    let generation = current_generation
+        .checked_add(1)
+        .ok_or(CoreError::IntegerOverflow {
+            context: "compaction generation",
+        })?;
+    let tombstone_ratio_before = vector.tombstone_ratio();
+    let mut vector = vector.clone();
+    let stripe = vector.stripe;
+    let purged = vector.purge_tombstones();
+    Ok(StripeCompactionResult {
         stripe,
         generation,
         tombstone_ratio_before,
         forced,
-        vector: StripeMvccVector::new(stripe),
+        vector,
         tiles: BTreeMap::new(),
         removed_windows: Vec::new(),
-        purged_subjects: Vec::new(),
+        purged_subjects: purged
+            .iter()
+            .filter_map(|raw| u16::try_from(raw).ok())
+            .map(|local| GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(local)))
+            .collect(),
         promoted: Vec::new(),
         demoted: Vec::new(),
         facts_before: 0,
         facts_after: 0,
-    };
-    for out in per_window {
-        result.facts_before = result.facts_before.saturating_add(out.facts_before);
-        result.facts_after = result.facts_after.saturating_add(out.facts_after);
-        if let Some(encoded) = out.encoded {
-            if let Some(prev_planes) = previous_planes.get(&out.window) {
-                record_plane_changes(out.window, prev_planes, &encoded.planes, &mut result);
+    })
+}
+
+impl StripeCompactionResult {
+    pub(crate) fn add_window(&mut self, before: u64, after: u64, changes: Vec<PlaneChange>) {
+        self.facts_before = self.facts_before.saturating_add(before);
+        self.facts_after = self.facts_after.saturating_add(after);
+        let (promoted, demoted): (Vec<_>, Vec<_>) = changes
+            .into_iter()
+            .partition(|change| change.after.plane == AllelePlane::Common);
+        self.promoted.extend(promoted);
+        self.demoted.extend(demoted);
+    }
+
+    fn add_encoded_windows(
+        &mut self,
+        previous_planes: &BTreeMap<WindowId, BTreeMap<AlleleUid, PlaneEntry>>,
+        windows: Vec<WindowCompactionOutput>,
+    ) {
+        for out in windows {
+            let previous = previous_planes.get(&out.window);
+            let changes = match (previous, &out.encoded) {
+                (Some(before), Some(after)) => plane_changes(out.window, before, &after.planes),
+                _ => Vec::new(),
+            };
+            self.add_window(out.facts_before, out.facts_after, changes);
+            if let Some(encoded) = out.encoded {
+                self.tiles.insert(out.window, encoded);
+            } else {
+                self.removed_windows.push(out.window);
             }
-            result.tiles.insert(out.window, encoded);
-        } else {
-            result.removed_windows.push(out.window);
         }
     }
-    let purged = vector.purge_tombstones();
-    result.purged_subjects = purged
-        .iter()
-        .filter_map(|raw| u16::try_from(raw).ok())
-        .map(|local| GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(local)))
-        .collect();
-    result.vector = vector;
-    result
 }
 
 fn validate_input(input: &StripeCompactionInput) -> Result<(), CoreError> {
@@ -440,23 +422,35 @@ fn validate_input(input: &StripeCompactionInput) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn compact_window_independent(
-    input: &StripeCompactionInput,
-    window: WindowId,
-    wal_entries: &[&WalEntry],
-    generation: u64,
-    opts: TileBuildOptions,
+/// One window of a stripe to be compacted.
+pub(crate) struct WindowInput<'a> {
+    pub(crate) stripe: SubjectStripeId,
+    pub(crate) window: WindowId,
+    /// Generation of the new tile.
+    pub(crate) generation: u64,
+    /// Facts of the current tile.
+    pub(crate) base: BTreeMap<Fact, i64>,
+    /// Log entries of the window and stripe to fold in, in log order.
+    pub(crate) wal: &'a [WalEntry],
+}
+
+/// Folds the log entries of one window into its facts and encodes what `vector` keeps.
+///
+/// # Errors
+/// Returns `.wtl` encoding errors.
+pub(crate) fn compact_window(
+    input: WindowInput<'_>,
+    vector: &StripeMvccVector,
+    skip_aux: bool,
 ) -> Result<WindowCompactionOutput, CoreError> {
-    let previous_facts = input.base_facts.get(&window);
-    let counts = fold_counts(previous_facts, window, wal_entries.iter().copied());
-    compact_window_from_counts(
-        input.stripe,
-        window,
-        generation,
-        counts,
-        &input.vector,
-        opts,
-    )
+    let mut counts = input.base;
+    apply_wal(&mut counts, input.window, input.wal.iter());
+    let opts = TileBuildOptions {
+        compute_planes: true,
+        skip_aux,
+    };
+    let (stripe, window) = (input.stripe, input.window);
+    compact_window_from_counts(stripe, window, input.generation, counts, vector, opts)
 }
 
 fn compact_window_from_counts(
@@ -486,7 +480,7 @@ fn encode_window_live_facts(
     live: &[Fact],
     opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
-    if live.is_empty() {
+    if live.iter().all(|f| matches!(f, Fact::Cover(_))) {
         return Ok(WindowCompactionOutput {
             window,
             facts_before,
@@ -506,28 +500,22 @@ fn encode_window_live_facts(
     })
 }
 
-fn record_plane_changes(
+/// Alleles that moved between the rare and the common plane.
+pub(crate) fn plane_changes(
     window: WindowId,
     before: &BTreeMap<AlleleUid, PlaneEntry>,
     after: &BTreeMap<AlleleUid, PlaneEntry>,
-    result: &mut StripeCompactionResult,
-) {
-    for (allele, old) in before {
-        let Some(new) = after.get(allele) else {
-            continue;
-        };
-        let change = PlaneChange {
+) -> Vec<PlaneChange> {
+    let moved = before.iter().filter_map(|(allele, old)| {
+        let new = after.get(allele)?;
+        (old.plane != new.plane).then_some(PlaneChange {
             window,
             allele_uid: *allele,
             before: *old,
             after: *new,
-        };
-        match (old.plane, new.plane) {
-            (AllelePlane::Rare, AllelePlane::Common) => result.promoted.push(change),
-            (AllelePlane::Common, AllelePlane::Rare) => result.demoted.push(change),
-            _ => {}
-        }
-    }
+        })
+    });
+    moved.collect()
 }
 
 #[cfg(test)]
@@ -557,6 +545,7 @@ mod tests {
 
     fn call_fact(stripe: u32, local: u16, allele: AlleleUid) -> Fact {
         Fact::Call(CallFact {
+            written_first: false,
             allele_uid: allele,
             subject: GlobalSubjectId::from_stripe_and_local(
                 SubjectStripeId(stripe),
@@ -569,6 +558,7 @@ mod tests {
             phased: false,
             pass: true,
             gq: 40,
+            zero_gq: false,
             somatic: false,
             somatic_vaf: None,
             heteroplasmy: None,

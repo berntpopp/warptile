@@ -231,7 +231,7 @@ fn validate_refs(universe: u32, sites: &[CommonSiteRef<'_>]) -> Result<(), CoreE
             ("PHASE", site.phased),
             ("PASS", site.pass),
         ] {
-            if !plane.is_subset(site.carriers) {
+            if !crate::is_subset_plane(plane, site.carriers) {
                 return Err(codec_err(format!(
                     "{name} plane of site {} is not a subset of its carriers",
                     site.site_key
@@ -473,7 +473,8 @@ impl CommonPlaneBlock {
                 }
                 let (inline_hom_alt, runs) = decode_pbwt_runs(payload, self.universe)?;
                 if inline_hom_alt {
-                    let (carriers, hom_alt) = state.decode_2w(&runs)?;
+                    let (carriers, hom_alt) = state.decode_2w_and_advance(&runs)?;
+                    *applied += 1;
                     Ok((carriers, Some(hom_alt)))
                 } else {
                     Ok((state.decode_1w(&runs)?, None))

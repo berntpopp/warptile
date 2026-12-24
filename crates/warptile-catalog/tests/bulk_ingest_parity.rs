@@ -115,6 +115,7 @@ fn snv_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -150,6 +151,7 @@ fn make_sub(
         band,
         min_gq: 30,
         min_dp: 20,
+        attrs: warptile_core::RefBlockAttrs::default(),
     });
     sub.ref_blocks.push(ReferenceBlockInterval {
         contig: CHR1,
@@ -158,6 +160,7 @@ fn make_sub(
         band: CallabilityBand::Band3HighPass,
         min_gq: 30,
         min_dp: 20,
+        attrs: warptile_core::RefBlockAttrs::default(),
     });
 
     let gt0 = match idx % 4 {
@@ -196,6 +199,7 @@ fn make_sub(
             end_0based_excl: WIN0_BOUNDARY_POS + 25,
             is_hom: idx.is_multiple_of(12),
             origin_allele,
+            called_ploidy: None,
         });
     }
     if idx.is_multiple_of(7) {
@@ -279,8 +283,10 @@ async fn assert_engines_identical(
 
     let witness_uid = snv_uid(CHR1, WIN1_INSIDE_STAR_POS, b"T");
     assert_eq!(
-        bulk.query_subthreshold_witnesses(CHR1, WIN1_INSIDE_STAR_POS, Some(witness_uid)),
-        seq.query_subthreshold_witnesses(CHR1, WIN1_INSIDE_STAR_POS, Some(witness_uid)),
+        bulk.query_subthreshold_witnesses(CHR1, WIN1_INSIDE_STAR_POS, Some(witness_uid))
+            .unwrap(),
+        seq.query_subthreshold_witnesses(CHR1, WIN1_INSIDE_STAR_POS, Some(witness_uid))
+            .unwrap(),
         "query_subthreshold_witnesses mismatch"
     );
 
@@ -301,7 +307,9 @@ async fn ingest_sequential_and_compact(
         let stripe = sub.subject.stripe_id().unwrap();
         touched.insert(stripe);
         if karyotype != SexKaryotype::Unknown {
-            engine.register_subject_karyotype(sub.subject, karyotype);
+            engine
+                .register_subject_karyotype(sub.subject, karyotype)
+                .unwrap();
         }
         engine.ingest_callset(sub).await.unwrap();
     }

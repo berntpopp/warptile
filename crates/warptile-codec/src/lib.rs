@@ -8,19 +8,23 @@
 //!   PBWT run-length, single-hop LD-difflist, and portable Roaring encodings.
 //! * [`rare_plane`]: `k_stripe < 512` offset-indexed `< 32 KiB` mini-blocks and the
 //!   [`WitnessPlane`] of sub-threshold alternate-read witnesses.
+//! * [`phase_plane`]: haplotype order of heterozygous calls and phased hom-ref runs.
 //! * [`callability_bsi`]: `64 kb` window clipping, the Complement-Polarity `Uncallable` BSI,
 //!   and the [`SpanningDeletionPlane`].
 #![forbid(unsafe_code)]
 
+mod bitmap_build;
 pub mod callability_bsi;
 pub mod common_plane;
 pub mod filters;
 pub mod fsst;
+pub mod phase_plane;
 pub mod rare_plane;
 pub mod snv;
 mod wire_ext;
 pub mod zstd_block;
 
+pub use bitmap_build::{bitmap_from_u16s, is_subset_plane};
 pub use callability_bsi::spanning::{
     LocusPloidyMasks, SpanningDeletionBuilder, SpanningDeletionPlane, locus_an_summary,
     locus_an_summary_masked,
@@ -30,7 +34,7 @@ pub use callability_bsi::timeline::{
     SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW,
 };
 pub use callability_bsi::{
-    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, ComplementBsiBuilder, ComplementBsiWindow,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, ComplementBsiBuilder, ComplementBsiWindow,
     clip_interval_to_window, scope_window_ranges,
 };
 pub use common_plane::{
@@ -43,10 +47,12 @@ pub use fsst::{
     FSST_ESCAPE, FSST_MAX_SYMBOL_LEN, FSST_MAX_SYMBOLS, FSST_SAMPLE_BUDGET, FSST_TRAIN_PASSES,
     FsstSymbolTable,
 };
+pub use phase_plane::{PhasePlane, PhaseRun, PhaseRunKind, PhaseSiteRef, StoredPhase};
 pub use rare_plane::witness::{VAF_BPS_SCALE, WitnessEntry, WitnessPlane};
 pub use rare_plane::{
-    GQ_BIN_FLOORS, GQ_NIBBLE_STEP, MAX_RARE_MINIBLOCK_BYTES, RARE_CHECKPOINT_STRIDE,
-    RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry, dequantize_gq, quantize_gq,
+    GQ_BIN_FLOORS, GQ_NIBBLE_STEP, LEGACY_GQ_BIN_BASE, MAX_RARE_MINIBLOCK_BYTES,
+    RARE_CHECKPOINT_STRIDE, RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry,
+    dequantize_gq, quantize_gq,
 };
 pub use snv::{
     AlleleSnvCodec, DecodedAllele, EncodedSiteRecord, EpochDeltaStreamDecoder,

@@ -17,6 +17,7 @@ use warptile_catalog::WarptileEngine;
 use crate::oracle_model::Universe;
 use crate::oracle_model::adversarial_core;
 use crate::oracle_model::adversarial_safety;
+use crate::oracle_model::assert_analytics::assert_scores_and_associations;
 use crate::oracle_model::assertions::assert_full_equivalence;
 use crate::oracle_model::ops::{Op, arb_op_sequence};
 use crate::oracle_model::ops_exec::apply_op;
@@ -55,6 +56,10 @@ proptest! {
                 apply_op(&mut engine, &mut oracle, op, &universe, &mut next_callset_id).await;
                 let step_ctx = format!("in_memory step={} op={op:?}", idx + 1);
                 assert_full_equivalence(&engine, &oracle, &universe, &step_ctx).await;
+                // The slowest checks run on every fourth state.
+                if idx % 4 == 3 {
+                    assert_scores_and_associations(&engine, &oracle, &universe, &step_ctx);
+                }
             }
         });
     }
@@ -85,6 +90,7 @@ proptest! {
                 let step_ctx = format!("local step={} op={op:?}", idx + 1);
                 assert_full_equivalence(&engine, &oracle, &universe, &step_ctx).await;
 
+                assert_scores_and_associations(&engine, &oracle, &universe, &step_ctx);
                 // Periodically flush, drop, and reopen from disk to verify WAL + compacted recovery.
                 if (idx + 1) % 7 == 0 || matches!(op, Op::Flush) {
                     engine.flush().await.unwrap();

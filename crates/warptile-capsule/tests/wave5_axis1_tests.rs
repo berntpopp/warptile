@@ -121,6 +121,7 @@ fn build_cohort_capsule(sample_idx: u64, mode: CapsuleMode, n_sites: u32) -> War
                     band,
                     min_dp: u32::try_from(15 + ((br >> 8) % 25)).unwrap(),
                     min_gq: u8::try_from(20 + ((br >> 16) % 60)).unwrap(),
+                    attrs: warptile_core::RefBlockAttrs::default(),
                 });
             }
             ref_cursor = pos + 1;
@@ -318,10 +319,17 @@ fn group_v2_round_trips_and_beats_legacy_v1_in_standalone_and_dict_modes() {
                             assert_eq!(rb1.start_0based, rb2.start_0based);
                             assert_eq!(rb1.end_0based_excl, rb2.end_0based_excl);
                             assert_eq!(rb1.band, rb2.band);
-                            assert_eq!(
-                                CallabilityBand::from_gq_dp(rb2.min_gq, rb2.min_dp, 1),
-                                rb2.band
-                            );
+                            // `Band0` blocks are not called, so no quality maps to them.
+                            if rb2.band != CallabilityBand::Band0Uncallable {
+                                assert_eq!(
+                                    CallabilityBand::from_call(
+                                        rb2.min_gq_opt(),
+                                        rb2.min_dp_opt(),
+                                        1
+                                    ),
+                                    rb2.band
+                                );
+                            }
                         }
                     }
                 }
@@ -582,14 +590,18 @@ proptest! {
             }
             CapsuleMode::QuantizedBiobank => {
                 for c in rd_v2.list_contigs() {
-                    prop_assert_eq!(
-                        rd_v2.read_quantized_contig(c).unwrap(),
-                        rd_v1.read_quantized_contig(c).unwrap()
-                    );
+                    // Version 1 cannot store the source line of a quantized record.
+                    let mut calls = rd_v2.read_quantized_contig(c).unwrap();
+                    for call in &mut calls { call.source = None; }
+                    prop_assert_eq!(calls, rd_v1.read_quantized_contig(c).unwrap());
                 }
             }
         }
-        prop_assert!(CapsuleDiffer::diff_readers(&rd_v2, &rd_v1).unwrap().is_empty());
+        // The packed genotype of version 1 has no room for more than two alleles.
+        let fits = data.records.iter().all(|r| r.gt.alleles.len() <= 2);
+        if mode == CapsuleMode::LosslessClinical || fits {
+            prop_assert!(CapsuleDiffer::diff_readers(&rd_v2, &rd_v1).unwrap().is_empty());
+        }
 
         // Also test multi-chunk split & stitch equivalence.
         let mid = data.records.len() / 2;

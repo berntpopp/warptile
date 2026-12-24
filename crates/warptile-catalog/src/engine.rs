@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FsPath;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use object_store::ObjectStore;
@@ -19,20 +20,25 @@ use warptile_stripe::{AlleleAnnotationTable, SuperTileView};
 use crate::blob_pack::BlobPackManager;
 use crate::compactor::StripeCompactor;
 use crate::deletion_vectors::StripeMvccVector;
-pub(crate) use crate::engine_recover::{fetch, load_vectors, replay_tail_entries};
+use crate::engine_gc::DEFAULT_GC_GRACE;
+pub(crate) use crate::engine_recover::{fetch, load_vectors};
+use crate::engine_shred::Redactions;
+use crate::engine_writer::WriterState;
 use crate::kv::{CasStrategy, ObjectStoreCatalogKv};
 use crate::manifest::{
     CallsetDescriptor, ManifestManager, ManifestSnapshot, QueryPolicy, SuperTileDescriptor,
     VectorRef,
 };
 use crate::manifest_manager::now_epoch_ms;
-use crate::memwal::{ShardedMemWal, WINDOW_GLOBAL_STRIPE, WalEntry};
+use crate::memwal::ShardedMemWal;
 use crate::model::{
     CallsetStatus, CarrierCall, EngineSummary, LocusQuery, LocusQueryResult, PlaneEntry, WitnessHit,
 };
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
 use crate::query::QueryContext;
-use crate::tile_cache::{DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
+use crate::tile_cache::{
+    DEFAULT_TILE_CACHE_CAPACITY, DEFAULT_TILE_CACHE_MAX_BYTES, LruSuperTileCache,
+};
 use crate::tile_codec::lookup_allele_plane_in_view;
 
 /// Object-store prefix for catalog data objects (packs, WAL, `.wtl` tiles, vectors, columns, annotations).
@@ -66,6 +72,11 @@ pub struct EngineConfig {
     pub max_shard_entries: usize,
     /// Maximum number of `.wtl` `SuperTileView<Bytes>` instances cached in RAM.
     pub tile_cache_capacity: usize,
+    /// Maximum total size of the cached `.wtl` tiles, and separately of their decoded sidecars.
+    pub tile_cache_max_bytes: usize,
+    /// Minimum age before garbage collection deletes an unreferenced object that this engine did
+    /// not itself supersede. Must exceed the duration of the longest concurrent bulk load.
+    pub gc_grace: Duration,
 }
 
 impl Default for EngineConfig {
@@ -81,6 +92,8 @@ impl Default for EngineConfig {
             max_wal_bytes: DEFAULT_MAX_WAL_BYTES,
             max_shard_entries: DEFAULT_MAX_SHARD_ENTRIES,
             tile_cache_capacity: DEFAULT_TILE_CACHE_CAPACITY,
+            tile_cache_max_bytes: DEFAULT_TILE_CACHE_MAX_BYTES,
+            gc_grace: DEFAULT_GC_GRACE,
         }
     }
 }
@@ -103,6 +116,10 @@ pub struct WarptileEngine {
     pub(crate) tile_cache: Arc<LruSuperTileCache>,
     pub(crate) wal: ShardedMemWal,
     pub(crate) config: EngineConfig,
+    /// Policy used by queries instead of the stored one; never persisted.
+    pub(crate) query_override: Option<QueryPolicy>,
+    pub(crate) writer: WriterState,
+    pub(crate) redactions: Option<Redactions>,
 }
 
 impl std::fmt::Debug for WarptileEngine {
@@ -161,102 +178,45 @@ impl WarptileEngine {
         config: EngineConfig,
     ) -> Result<Self, CoreError> {
         let manifests = ManifestManager::new(kv, "");
-        let snapshot = if let Some(s) = manifests.load_latest().await? {
-            s
-        } else {
+        let mut writer = WriterState::new()?;
+        if manifests.load_latest().await?.is_none() {
             let mut initial = ManifestSnapshot::empty(config.epoch, now_epoch_ms());
             initial.par = config.par.clone();
             initial.contig_kinds = config.contig_kinds.clone();
             initial.policy = config.policy;
             initial.storage_profile = config.storage_profile;
+            writer.stamp_bootstrap(&mut initial, config.durable_wal);
             match manifests.bootstrap(initial).await {
-                Ok(s) => s,
-                Err(CoreError::CasConflict { .. }) => manifests
-                    .load_latest()
-                    .await?
-                    .ok_or_else(|| CoreError::NotFound("manifest after bootstrap".to_owned()))?,
+                Ok(_) => writer.mark_bootstrapped(config.durable_wal),
+                Err(CoreError::CasConflict { .. }) => {}
                 Err(e) => return Err(e),
             }
-        };
-
-        let committed_partitions =
-            CatalogPartitions::load(&manifests, &snapshot.partitions).await?;
-        let mut vectors = load_vectors(&store, &committed_partitions).await?;
-        let is_folded = |e: &WalEntry| {
-            if e.shard.stripe == WINDOW_GLOBAL_STRIPE {
-                e.lsn <= snapshot.window_global_folded_lsn
-            } else {
-                e.lsn <= committed_partitions.folded_lsn(e.shard.stripe)
-            }
-        };
-        let mut wal = ShardedMemWal::recover(&store, &snapshot.wal_segments, is_folded).await?;
-        wal.ensure_next_lsn(snapshot.last_lsn.saturating_add(1));
-
-        let mut packs = BlobPackManager::with_descriptors(
-            store.clone(),
-            DATA_PREFIX,
-            committed_partitions.blob_packs.values().cloned(),
-        );
-        let tile_cache = Arc::new(LruSuperTileCache::new(
-            store.clone(),
-            config.tile_cache_capacity,
-        ));
-
-        let mut staged = snapshot.clone();
-        let mut partitions = committed_partitions.clone();
-        let mut dirty_partitions = DirtyPartitions::default();
-        let mut dirty_vectors = BTreeSet::new();
-        let mut staged_annotations: BTreeMap<WindowId, BTreeMap<AlleleUid, ConsequenceSet>> =
-            BTreeMap::new();
-
-        let known_seg_keys: BTreeSet<String> = snapshot
-            .wal_segments
-            .iter()
-            .map(|s| s.object_key.clone())
-            .collect();
-        let tail_segments = ShardedMemWal::discover_unflushed_tail(
-            &store,
-            DATA_PREFIX,
-            snapshot.last_lsn,
-            &known_seg_keys,
-        )
-        .await?;
-        for (seg_ref, entries) in tail_segments {
-            staged.next_wal_segment = staged
-                .next_wal_segment
-                .max(seg_ref.segment_id.saturating_add(1));
-            staged.wal_segments.push(seg_ref);
-            replay_tail_entries(
-                &entries,
-                &mut staged,
-                &mut partitions,
-                &mut dirty_partitions,
-                &mut vectors,
-                &mut dirty_vectors,
-                &mut staged_annotations,
-                &mut packs,
-                &mut wal,
-            )?;
         }
+        Self::open_latest(store, manifests, writer, config).await
+    }
 
-        Ok(Self {
-            store,
-            manifests,
-            packs,
-            compactor: StripeCompactor::new(),
-            cryptor: None,
-            committed: Arc::new(snapshot),
-            committed_partitions,
-            staged,
-            partitions,
-            dirty_partitions,
-            vectors,
-            dirty_vectors,
-            staged_annotations,
-            tile_cache,
-            wal,
-            config,
-        })
+    /// Opens an existing catalog, never creating one.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if the location holds no catalog, and otherwise the errors
+    /// of [`Self::open_with`].
+    pub async fn open_existing_with(
+        store: Arc<dyn ObjectStore>,
+        kv: ObjectStoreCatalogKv,
+        config: EngineConfig,
+    ) -> Result<Self, CoreError> {
+        let manifests = ManifestManager::new(kv, "");
+        Self::open_latest(store, manifests, WriterState::new()?, config).await
+    }
+
+    /// Opens an existing catalog from a store URI. Unlike [`Self::open_uri`], a mistyped path is
+    /// reported as [`CoreError::NotFound`] and nothing is created.
+    ///
+    /// # Errors
+    /// Returns URI parsing errors and the errors of [`Self::open_existing_with`].
+    pub async fn open_existing(uri: &str, config: EngineConfig) -> Result<Self, CoreError> {
+        let (store, kv) = crate::store_uri::StoreUri::parse(uri)?.build_existing()?;
+        Self::open_existing_with(store, kv, config).await
     }
 
     /// Attaches an [`EnvelopeCryptor`] (`ChaCha20EnvelopeCryptor` or `FileEnvelopeKeyring`).
@@ -449,11 +409,6 @@ impl WarptileEngine {
         self.staged.storage_profile
     }
 
-    /// Updates the catalog's staged [`StorageProfile`] (persisted to the manifest on next commit).
-    pub const fn set_storage_profile(&mut self, profile: StorageProfile) {
-        self.staged.storage_profile = profile;
-    }
-
     /// Reads the immutable capsule bytes of `callset` from its `.blob` pack, enforcing GDPR
     /// crypto-shredding and transparently opening `WARPENC1`-sealed raw payloads when an
     /// [`EnvelopeCryptor`] is attached.
@@ -484,7 +439,7 @@ impl WarptileEngine {
                 callset.0
             )));
         };
-        let raw = self.packs.read_capsule(location).await?;
+        let raw = self.packs.read_callset_capsule(location, callset).await?;
         if raw.starts_with(&MAGIC_WARPENC_V1)
             && !raw.starts_with(&MAGIC_WARP_V1)
             && let Some(cryptor) = &self.cryptor
@@ -498,6 +453,7 @@ impl WarptileEngine {
     pub(crate) fn query_context(&self) -> QueryContext<'_> {
         QueryContext {
             manifest: &self.staged,
+            policy: self.query_override.unwrap_or(self.staged.policy),
             partitions: &self.partitions,
             vectors: &self.vectors,
             tile_cache: &self.tile_cache,
@@ -523,25 +479,29 @@ impl WarptileEngine {
     }
 
     /// Live sub-threshold witnesses at `(contig, pos)`, respecting `AssayScope` and `site_passes`.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors.
     pub fn query_subthreshold_witnesses(
         &self,
         contig: ContigId,
         pos_0based: u32,
         allele: Option<AlleleUid>,
-    ) -> Vec<WitnessHit> {
+    ) -> Result<Vec<WitnessHit>, CoreError> {
         self.query_context().witnesses(contig, pos_0based, allele)
     }
 
     /// Alleles annotated with `consequence` whose anchor lies in `[start, end)` on `contig`.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns annotation table storage or decoding errors.
     pub fn query_alleles_by_consequence(
         &self,
         contig: ContigId,
         start_0based: u32,
         end_0based_excl: u32,
         consequence: ConsequenceClass,
-    ) -> Vec<AlleleUid> {
+    ) -> Result<Vec<AlleleUid>, CoreError> {
         self.query_context().alleles_by_consequence(
             contig,
             start_0based,

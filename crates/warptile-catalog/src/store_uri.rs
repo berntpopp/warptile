@@ -107,8 +107,24 @@ impl StoreUri {
         match self {
             Self::Local(dir) => {
                 let kv = ObjectStoreCatalogKv::local(dir)?;
-                let store = kv.store().clone();
-                Ok((store, kv))
+                Ok((kv.store().clone(), kv))
+            }
+            Self::Gcs { .. } => self.build_existing(),
+        }
+    }
+
+    /// Like [`Self::build_store_and_kv`], but never creates a local store directory.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if a local directory does not exist, or
+    /// [`CoreError::Storage`] if initializing the object store backend fails.
+    pub fn build_existing(
+        &self,
+    ) -> Result<(Arc<dyn ObjectStore>, ObjectStoreCatalogKv), CoreError> {
+        match self {
+            Self::Local(dir) => {
+                let kv = ObjectStoreCatalogKv::local_existing(dir)?;
+                Ok((kv.store().clone(), kv))
             }
             Self::Gcs { bucket, prefix } => {
                 let gcs = GoogleCloudStorageBuilder::from_env()

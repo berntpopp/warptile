@@ -39,16 +39,16 @@ pub enum Command {
     /// Attach or update [`ConsequenceClass`] annotations on `AlleleUid`s.
     Annotate(AnnotateArgs),
     /// Export `vcf`, `bcf`, `arrow-json`, `pgen` (`.pgen`/`.pvar`/`.psam`), or `vcz` (VCF Zarr v2).
-    Export(ExportArgs),
+    Export(crate::args_export::ExportArgs),
     /// Compact eligible (`>= 5%` tombstone) or explicitly specified stripes.
     Compact(CompactArgs),
     /// Inspect manifest snapshot sequence, stripe stats, capsule count, and `.blob` packs.
     Inspect(InspectArgs),
-    /// Run an in-process `StripeCascadeBenchUnit` cascade micro-benchmark.
+    /// Run a cascade-kernel micro-benchmark that repeats one synthetic in-memory stripe.
     Bench(BenchArgs),
     /// Compute compressive multi-trait batch Polygenic Risk Scores (`X · W`) over `.wtl` tiles.
     Prs(crate::args_analytics::PrsArgs),
-    /// Compute compressive multi-trait GWAS sufficient statistics (`X^T · Y`) over `.wtl` tiles.
+    /// Regress quantitative traits on the dosage of every allele, optionally with covariates.
     Gwas(crate::args_analytics::GwasArgs),
 }
 
@@ -60,7 +60,9 @@ pub struct StoreAccessArgs {
     pub store: String,
     /// Local directory for sidecar metadata (`warptile_meta/`), advisory write lock, and default
     /// keyring when `--store` is a remote `gs://` URI (defaults to `<store>` for local stores or
-    /// a deterministic cache dir under `$TMPDIR` for `gs://`).
+    /// a deterministic cache dir under `$TMPDIR` for `gs://`). Writing an encrypted `gs://` store
+    /// requires this option or `--keyring`, because a key lost with a temporary directory makes
+    /// the data unreadable.
     #[arg(long)]
     pub local_state_dir: Option<PathBuf>,
     /// Path to persistent [`warptile_capsule::FileEnvelopeKeyring`] (defaults to
@@ -74,6 +76,17 @@ pub struct StoreAccessArgs {
 }
 
 impl StoreAccessArgs {
+    /// Returns `true` when `--store` is not a local directory.
+    ///
+    /// # Errors
+    /// Returns [`warptile_core::CoreError::Codec`] for an invalid `--store`.
+    pub fn is_remote(&self) -> Result<bool, warptile_core::CoreError> {
+        Ok(!matches!(
+            warptile_catalog::StoreUri::parse(&self.store)?,
+            warptile_catalog::StoreUri::Local(_)
+        ))
+    }
+
     /// Resolves the local filesystem root used for `warptile_meta/`, write locks, and the default
     /// keyring path.
     ///
@@ -99,12 +112,17 @@ pub struct InitArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Initial catalog epoch (`0` by default).
-    #[arg(long, default_value_t = 0)]
-    pub epoch: u16,
-    /// Storage fidelity and axis-retention profile.
-    #[arg(long, value_enum, default_value_t = StorageProfileArg::ClinicalDual)]
-    pub profile: StorageProfileArg,
+    /// Initial catalog epoch (default `0`). Fixed once the store exists.
+    #[arg(long)]
+    pub epoch: Option<u16>,
+    /// Coordinate system of all alleles, see `ingest`. It decides the pseudoautosomal regions. Name
+    /// it here to record it for a store written before coordinate systems were recorded.
+    #[arg(long)]
+    pub coord_system: Option<String>,
+    /// Storage fidelity and axis-retention profile (default `clinical-dual`). Fixed once the store
+    /// exists.
+    #[arg(long, value_enum)]
+    pub profile: Option<StorageProfileArg>,
 }
 
 /// Arguments for `warptile ingest`.
@@ -125,6 +143,11 @@ pub struct IngestArgs {
     /// Starting `CallsetId` (multi-sample inputs increment sequentially).
     #[arg(long)]
     pub callset_id: Option<u64>,
+    /// Tab-separated table with the header columns `sample`, `subject_id` and `sex` (`M`, `F` or
+    /// `unknown`) assigning a subject and karyotype to every sample of a `VCF`/`BCF` input. A row
+    /// without a matching sample, or a sample without a row, is an error.
+    #[arg(long, conflicts_with_all = ["subject_id", "karyotype"])]
+    pub samples: Option<PathBuf>,
     /// Starting `GlobalSubjectId` (multi-sample inputs increment sequentially).
     #[arg(long, default_value_t = 1)]
     pub subject_id: u64,
@@ -134,18 +157,20 @@ pub struct IngestArgs {
     /// Germline vs. somatic partition routing.
     #[arg(long, value_enum, default_value_t = PartitionArg::Germline)]
     pub partition: PartitionArg,
-    /// Capsule fidelity mode.
-    #[arg(long, value_enum, default_value_t = CapsuleModeArg::Lossless)]
-    pub mode: CapsuleModeArg,
+    /// Capsule fidelity mode (default: `quantized` for `biobank-dual`, otherwise `lossless`).
+    #[arg(long, value_enum)]
+    pub mode: Option<CapsuleModeArg>,
     /// Optional storage fidelity and axis-retention profile override (defaults to the store's profile).
     #[arg(long, value_enum)]
     pub profile: Option<StorageProfileArg>,
     /// Sex karyotype registered for the ingested subject(s).
     #[arg(long, value_enum, default_value_t = KaryotypeArg::Unknown)]
     pub karyotype: KaryotypeArg,
-    /// Coordinate system descriptor (`seqcol` / `pggname`).
-    #[arg(long, default_value = "GRCh38")]
-    pub coord_system: String,
+    /// Coordinate system of the input (`GRCh38`, `GRCh37`, `T2T-CHM13v2.0` or another `seqcol` /
+    /// `pggname` descriptor). Fixed by the first ingest (default `GRCh38`); input of another one is
+    /// rejected.
+    #[arg(long)]
+    pub coord_system: Option<String>,
     /// Optional 0-based `BED` file defining the static [`warptile_core::AssayScope`] intervals
     /// for `--modality` (e.g., exome capture kit or targeted amplicon panel).
     #[arg(long)]
@@ -183,12 +208,17 @@ pub struct ReplaceArgs {
     /// Replacement `VCF`/`GVCF`/`BCF` input path.
     #[arg(long)]
     pub input: PathBuf,
-    /// Capsule fidelity mode.
-    #[arg(long, value_enum, default_value_t = CapsuleModeArg::Lossless)]
-    pub mode: CapsuleModeArg,
-    /// Coordinate system descriptor (`seqcol` / `pggname`).
-    #[arg(long, default_value = "GRCh38")]
-    pub coord_system: String,
+    /// Capsule fidelity mode (default: `quantized` for `biobank-dual`, otherwise `lossless`).
+    #[arg(long, value_enum)]
+    pub mode: Option<CapsuleModeArg>,
+    /// Coordinate system of the input (`GRCh38`, `GRCh37`, `T2T-CHM13v2.0` or another `seqcol` /
+    /// `pggname` descriptor). Fixed by the first ingest (default `GRCh38`); input of another one is
+    /// rejected.
+    #[arg(long)]
+    pub coord_system: Option<String>,
+    /// Accept an input whose sample has another name than the replaced callset's.
+    #[arg(long)]
+    pub allow_sample_rename: bool,
 }
 
 /// Arguments for `warptile delete`.
@@ -239,6 +269,11 @@ pub struct QueryArgs {
     /// (`CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT`, 1-based `POS`).
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
+    /// Count only homozygous-reference calls of at least this genotype quality: `0` (every call),
+    /// `20` or `30`, the thresholds the store keeps. Calls without a reported quality always count,
+    /// and calls carrying an `ALT` allele are never filtered. Defaults to the store's policy.
+    #[arg(long, value_parser = ["0", "20", "30"])]
+    pub min_gq: Option<String>,
 }
 
 /// Arguments for `warptile an`.
@@ -268,6 +303,11 @@ pub struct AnArgs {
     /// Ad-hoc 0-based locus/range specs or `BED` path(s) marking targeted resolution passes.
     #[arg(long, value_delimiter = ',')]
     pub resolution_pass: Vec<String>,
+    /// Count only homozygous-reference calls of at least this genotype quality: `0` (every call),
+    /// `20` or `30`, the thresholds the store keeps. Calls without a reported quality always count,
+    /// and calls carrying an `ALT` allele are never filtered. Defaults to the store's policy.
+    #[arg(long, value_parser = ["0", "20", "30"])]
+    pub min_gq: Option<String>,
 }
 
 /// Arguments for `warptile annotate`.
@@ -291,32 +331,6 @@ pub struct AnnotateArgs {
     /// Functional consequence class(es) to attach.
     #[arg(long, value_enum, value_delimiter = ',', required = true)]
     pub consequence: Vec<ConsequenceArg>,
-}
-
-/// Arguments for `warptile export`.
-#[derive(Debug, Args)]
-pub struct ExportArgs {
-    /// Store location and keyring options.
-    #[command(flatten)]
-    pub access: StoreAccessArgs,
-    /// Output format (`vcf`, `bcf`, `arrow-json`, `pgen`, `vcz`).
-    #[arg(long, value_enum)]
-    pub format: ExportFormatArg,
-    /// Output file path (output prefix for `--format pgen`, or directory for `--format vcz`).
-    #[arg(long, visible_alias = "output-prefix")]
-    pub output: PathBuf,
-    /// Optional `CallsetId` for lossless single-callset export (omit for cohort export).
-    #[arg(long)]
-    pub callset_id: Option<u64>,
-    /// Optional consequence filter pushed down onto `AlleleAnnotationTable` for `arrow-json`.
-    #[arg(long, value_enum, value_delimiter = ',')]
-    pub consequence: Vec<ConsequenceArg>,
-    /// Optional comma-separated column names for `arrow-json` projection.
-    #[arg(long, value_delimiter = ',')]
-    pub fields: Vec<String>,
-    /// Optional IEEE-754 mantissa `BitRound` kept bits (`1..=23`) for `call_DS` in `--format vcz`.
-    #[arg(long)]
-    pub bitround: Option<u8>,
 }
 
 /// Arguments for `warptile compact`.
@@ -344,7 +358,7 @@ pub struct InspectArgs {
 /// Arguments for `warptile bench`.
 #[derive(Debug, Args)]
 pub struct BenchArgs {
-    /// Number of 65,536-subject stripes to evaluate (`15259` = `10^9` humans).
+    /// How often to evaluate the synthetic 65,536-subject stripe (`15259` = `10^9` slots).
     #[arg(long, default_value_t = 100)]
     pub stripes: u32,
     /// Number of whole-genome modalities (`1..=8`).
@@ -450,6 +464,18 @@ pub enum CapsuleModeArg {
     Quantized,
 }
 
+impl CapsuleModeArg {
+    /// Mode given on the command line, or the one `profile` stands for.
+    #[must_use]
+    pub fn resolve(given: Option<Self>, profile: StorageProfile) -> CapsuleMode {
+        match given {
+            Some(mode) => mode.into(),
+            None if profile == StorageProfile::BiobankDual => CapsuleMode::QuantizedBiobank,
+            None => CapsuleMode::LosslessClinical,
+        }
+    }
+}
+
 impl From<CapsuleModeArg> for CapsuleMode {
     fn from(value: CapsuleModeArg) -> Self {
         match value {
@@ -524,21 +550,6 @@ pub enum QueryModeArg {
     Consequence,
     /// Single-process region-wide `AC`/`AN`/`AF` summary across indexed alleles in `[start, end)`.
     Summary,
-}
-
-/// Export format selector for `warptile export`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ExportFormatArg {
-    /// `VCFv4.2`–`v4.5`.
-    Vcf,
-    /// `BCFv2.2`.
-    Bcf,
-    /// Apache Arrow `RecordBatch` serialized as JSON rows.
-    ArrowJson,
-    /// PLINK 2 `.pgen` / `.pvar` / `.psam` fileset.
-    Pgen,
-    /// VCF Zarr v2 (`vcz`) directory store.
-    Vcz,
 }
 
 /// Variant class selector for precedence order.

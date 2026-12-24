@@ -2,9 +2,6 @@
 //! [`CatalogPartitions`].
 
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::task::Poll;
 
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
@@ -16,7 +13,8 @@ use warptile_core::{
 
 use crate::blob_pack::BlobPackDescriptor;
 use crate::frame::{
-    MAGIC_KV_PARTITION_V1, decode_json_frame, encode_json_frame, map_as_vec, sha256_hex,
+    MAGIC_KV_PARTITION_V1, MAX_CONCURRENT_IO, decode_json_frame, encode_json_frame, map_as_vec,
+    run_bounded, sha256_hex,
 };
 use crate::kv::CatalogKvStore;
 use crate::manifest::{
@@ -24,9 +22,6 @@ use crate::manifest::{
     SuperTileDescriptor,
 };
 use crate::partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
-
-/// Maximum concurrent KV partition page fetches during catalog open.
-const MAX_CONCURRENT_KV_FETCHES: usize = 16;
 
 #[derive(Serialize, Deserialize)]
 struct CsBucketPayload {
@@ -62,43 +57,6 @@ enum KvLoadedRecord {
     Tile(SuperTileId, SuperTileDescriptor),
     Vec(SubjectStripeId, StripeVectorRecord),
     Ann(WindowId, AnnotationTableRef),
-}
-
-async fn fetch_all_bounded<'a, I, Fut, T>(
-    items: I,
-    max_in_flight: usize,
-    mut make_fut: impl FnMut(I::Item) -> Fut,
-) -> Result<Vec<T>, CoreError>
-where
-    I: IntoIterator,
-    Fut: Future<Output = Result<T, CoreError>> + 'a,
-{
-    let mut pending = items.into_iter();
-    let limit = max_in_flight.max(1);
-    let mut active: Vec<Pin<Box<Fut>>> = Vec::with_capacity(limit);
-    let mut results = Vec::new();
-    loop {
-        while active.len() < limit {
-            let Some(item) = pending.next() else {
-                break;
-            };
-            active.push(Box::pin(make_fut(item)));
-        }
-        if active.is_empty() {
-            return Ok(results);
-        }
-        let (idx, res) = std::future::poll_fn(|cx| {
-            for (i, fut) in active.iter_mut().enumerate() {
-                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-                    return Poll::Ready((i, res));
-                }
-            }
-            Poll::Pending
-        })
-        .await;
-        drop(active.swap_remove(idx));
-        results.push(res?);
-    }
 }
 
 impl CatalogPartitions {
@@ -165,7 +123,7 @@ impl CatalogPartitions {
         }
 
         let kv = manifests.kv();
-        let loaded = fetch_all_bounded(jobs, MAX_CONCURRENT_KV_FETCHES, |job| async move {
+        let loaded = run_bounded(jobs, MAX_CONCURRENT_IO, |job| async move {
             match job {
                 KvLoadJob::Cs(key) => {
                     let p: CsBucketPayload = read_kv_record(kv, key).await?;
@@ -222,146 +180,158 @@ impl CatalogPartitions {
         Ok(out)
     }
 
-    /// Persists all dirty partition pages as immutable content-addressed KV records (`PutMode::Create`)
-    /// and returns updated [`PartitionPointers`].
+    /// Persists all dirty partition pages as immutable content-addressed KV records (`PutMode::Create`,
+    /// bounded to 16 in flight) and returns updated [`PartitionPointers`].
     ///
     /// # Errors
     /// Returns encoding or KV storage errors.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "uniform write pass across the 6 partition namespaces"
-    )]
     pub async fn write_dirty_to_kv<K: CatalogKvStore>(
         &self,
         manifests: &ManifestManager<K>,
         base_ptrs: &PartitionPointers,
         dirty: &DirtyPartitions,
     ) -> Result<PartitionPointers, CoreError> {
+        let mut jobs: Vec<PageId> = Vec::new();
+        jobs.extend(dirty.cs_buckets.iter().copied().map(PageId::Cs));
+        jobs.extend(dirty.subj_stripes.iter().copied().map(PageId::Subj));
+        jobs.extend(dirty.pack_buckets.iter().copied().map(PageId::Pack));
+        jobs.extend(dirty.tiles.iter().copied().map(PageId::Tile));
+        jobs.extend(dirty.vec_stripes.iter().copied().map(PageId::Vec));
+        jobs.extend(dirty.ann_windows.iter().copied().map(PageId::Ann));
+
+        let written = run_bounded(jobs, MAX_CONCURRENT_IO, |page| async move {
+            let key = match self.encode_page(page)? {
+                Some((namespace, framed)) => {
+                    Some(write_kv_page(manifests, &namespace, framed).await?)
+                }
+                None => None,
+            };
+            Ok((page, key))
+        })
+        .await?;
+
         let mut ptrs = base_ptrs.clone();
-
-        for &bucket in &dirty.cs_buckets {
-            let lo = CallsetId(bucket << CS_BUCKET_SHIFT);
-            let hi = CallsetId(
-                bucket
-                    .checked_add(1)
-                    .and_then(|b| b.checked_shl(CS_BUCKET_SHIFT))
-                    .map_or(u64::MAX, |v| v.saturating_sub(1)),
-            );
-            let entries: BTreeMap<CallsetId, CallsetDescriptor> = self
-                .callsets
-                .range(lo..=hi)
-                .map(|(k, v)| (*k, v.clone()))
-                .collect();
-            if entries.is_empty() {
-                ptrs.cs.remove(&bucket);
-            } else {
-                let key = write_kv_record(
-                    manifests,
-                    &format!("cs/b{bucket:08}"),
-                    &CsBucketPayload { entries },
-                )
-                .await?;
-                ptrs.cs.insert(bucket, key);
+        for (page, key) in written {
+            match page {
+                PageId::Cs(b) => set_pointer(&mut ptrs.cs, b, key),
+                PageId::Subj(s) => set_pointer(&mut ptrs.subj, s, key),
+                PageId::Pack(b) => set_pointer(&mut ptrs.pack, b, key),
+                PageId::Tile(t) => set_pointer(&mut ptrs.tile, t, key),
+                PageId::Vec(s) => set_pointer(&mut ptrs.vec, s, key),
+                PageId::Ann(w) => set_pointer(&mut ptrs.ann, w, key),
             }
         }
-
-        for &stripe in &dirty.subj_stripes {
-            match self.karyotypes.get(&stripe) {
-                Some(entries) if !entries.is_empty() => {
-                    let key = write_kv_record(
-                        manifests,
-                        &format!("subj/s{:010}", stripe.0),
-                        &SubjStripePayload {
-                            entries: entries.clone(),
-                        },
-                    )
-                    .await?;
-                    ptrs.subj.insert(stripe, key);
-                }
-                _ => {
-                    ptrs.subj.remove(&stripe);
-                }
-            }
-        }
-
-        for &bucket in &dirty.pack_buckets {
-            let lo = BlobPackId(bucket << PACK_BUCKET_SHIFT);
-            let hi = BlobPackId(
-                bucket
-                    .checked_add(1)
-                    .and_then(|b| b.checked_shl(PACK_BUCKET_SHIFT))
-                    .map_or(u64::MAX, |v| v.saturating_sub(1)),
-            );
-            let entries: BTreeMap<BlobPackId, BlobPackDescriptor> = self
-                .blob_packs
-                .range(lo..=hi)
-                .map(|(k, v)| (*k, v.clone()))
-                .collect();
-            if entries.is_empty() {
-                ptrs.pack.remove(&bucket);
-            } else {
-                let key = write_kv_record(
-                    manifests,
-                    &format!("pack/b{bucket:08}"),
-                    &PackBucketPayload { entries },
-                )
-                .await?;
-                ptrs.pack.insert(bucket, key);
-            }
-        }
-
-        for &tile_id in &dirty.tiles {
-            match self.super_tiles.get(&tile_id) {
-                Some(desc) if !desc.stripes.is_empty() => {
-                    let ns = format!(
-                        "tile/c{:05}_w{:010}_g{:010}",
-                        tile_id.window.contig.0, tile_id.window.window_idx, tile_id.stripe_group
-                    );
-                    let key = write_kv_record(manifests, &ns, desc).await?;
-                    ptrs.tile.insert(tile_id, key);
-                }
-                _ => {
-                    ptrs.tile.remove(&tile_id);
-                }
-            }
-        }
-
-        for &stripe in &dirty.vec_stripes {
-            match self.stripe_vectors.get(&stripe) {
-                Some(rec) => {
-                    let key =
-                        write_kv_record(manifests, &format!("vec/s{:010}", stripe.0), rec).await?;
-                    ptrs.vec.insert(stripe, key);
-                }
-                None => {
-                    ptrs.vec.remove(&stripe);
-                }
-            }
-        }
-
-        for &window in &dirty.ann_windows {
-            match self.annotations.get(&window) {
-                Some(rec) => {
-                    let ns = format!("ann/c{:05}_w{:010}", window.contig.0, window.window_idx);
-                    let key = write_kv_record(manifests, &ns, rec).await?;
-                    ptrs.ann.insert(window, key);
-                }
-                None => {
-                    ptrs.ann.remove(&window);
-                }
-            }
-        }
-
         Ok(ptrs)
+    }
+
+    /// Encodes the current content of `page` as `(namespace, frame)`, or `None` if it is empty.
+    fn encode_page(&self, page: PageId) -> Result<Option<(String, Vec<u8>)>, CoreError> {
+        let frame = |ns: String, framed: Result<Vec<u8>, CoreError>| framed.map(|f| Some((ns, f)));
+        match page {
+            PageId::Cs(bucket) => {
+                let (lo, hi) = bucket_bounds(bucket, CS_BUCKET_SHIFT);
+                let entries: BTreeMap<CallsetId, CallsetDescriptor> = self
+                    .callsets
+                    .range(CallsetId(lo)..=CallsetId(hi))
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect();
+                if entries.is_empty() {
+                    return Ok(None);
+                }
+                frame(
+                    format!("cs/b{bucket:08}"),
+                    encode_json_frame(MAGIC_KV_PARTITION_V1, &CsBucketPayload { entries }),
+                )
+            }
+            PageId::Pack(bucket) => {
+                let (lo, hi) = bucket_bounds(bucket, PACK_BUCKET_SHIFT);
+                let entries: BTreeMap<BlobPackId, BlobPackDescriptor> = self
+                    .blob_packs
+                    .range(BlobPackId(lo)..=BlobPackId(hi))
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect();
+                if entries.is_empty() {
+                    return Ok(None);
+                }
+                frame(
+                    format!("pack/b{bucket:08}"),
+                    encode_json_frame(MAGIC_KV_PARTITION_V1, &PackBucketPayload { entries }),
+                )
+            }
+            PageId::Subj(stripe) => match self.karyotypes.get(&stripe) {
+                Some(entries) if !entries.is_empty() => {
+                    let entries = entries.clone();
+                    frame(
+                        format!("subj/s{:010}", stripe.0),
+                        encode_json_frame(MAGIC_KV_PARTITION_V1, &SubjStripePayload { entries }),
+                    )
+                }
+                _ => Ok(None),
+            },
+            PageId::Tile(id) => match self.super_tiles.get(&id) {
+                Some(desc) if !desc.stripes.is_empty() => frame(
+                    format!(
+                        "tile/c{:05}_w{:010}_g{:010}",
+                        id.window.contig.0, id.window.window_idx, id.stripe_group
+                    ),
+                    encode_json_frame(MAGIC_KV_PARTITION_V1, desc),
+                ),
+                _ => Ok(None),
+            },
+            PageId::Vec(stripe) => match self.stripe_vectors.get(&stripe) {
+                Some(rec) => frame(
+                    format!("vec/s{:010}", stripe.0),
+                    encode_json_frame(MAGIC_KV_PARTITION_V1, rec),
+                ),
+                None => Ok(None),
+            },
+            PageId::Ann(window) => match self.annotations.get(&window) {
+                Some(rec) => frame(
+                    format!("ann/c{:05}_w{:010}", window.contig.0, window.window_idx),
+                    encode_json_frame(MAGIC_KV_PARTITION_V1, rec),
+                ),
+                None => Ok(None),
+            },
+        }
     }
 }
 
-async fn write_kv_record<K: CatalogKvStore, T: Serialize>(
+/// One dirty catalog page.
+#[derive(Debug, Clone, Copy)]
+enum PageId {
+    Cs(u64),
+    Subj(SubjectStripeId),
+    Pack(u64),
+    Tile(SuperTileId),
+    Vec(SubjectStripeId),
+    Ann(WindowId),
+}
+
+/// Inclusive id range covered by page `bucket`.
+fn bucket_bounds(bucket: u64, shift: u32) -> (u64, u64) {
+    let hi = bucket
+        .checked_add(1)
+        .and_then(|b| b.checked_mul(1_u64 << shift))
+        .map_or(u64::MAX, |v| v.saturating_sub(1));
+    (bucket << shift, hi)
+}
+
+fn set_pointer<P: Ord>(map: &mut BTreeMap<P, String>, page: P, key: Option<String>) {
+    match key {
+        Some(key) => {
+            map.insert(page, key);
+        }
+        None => {
+            map.remove(&page);
+        }
+    }
+}
+
+async fn write_kv_page<K: CatalogKvStore>(
     manifests: &ManifestManager<K>,
     namespace: &str,
-    value: &T,
+    framed: Vec<u8>,
 ) -> Result<String, CoreError> {
-    let framed = encode_json_frame(MAGIC_KV_PARTITION_V1, value)?;
     let hash = sha256_hex(&framed);
     let key = manifests.prefixed_key(&format!("{namespace}/{hash}.kvp"));
     match manifests

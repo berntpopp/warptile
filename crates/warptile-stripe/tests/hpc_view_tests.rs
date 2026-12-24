@@ -143,7 +143,7 @@ fn bench_unit_1t_and_rayon_parallel_produce_identical_totals() {
         let legacy = unit.run_cohort(128).unwrap();
         assert_eq!(seq, par);
         assert_eq!(seq, legacy);
-        assert_eq!(seq.stripes, 128);
+        assert_eq!(seq.stripe_evaluations, 128);
         assert_eq!(seq.ac.0, 128 * counts.ac);
         assert_eq!(seq.an_non_star.0, 128 * counts.an_non_star);
         assert_eq!(seq.callable_subjects.0, 128 * counts.callable_subjects);
@@ -257,6 +257,7 @@ fn build_test_sdp(
                     end_0based_excl: ws + end_off,
                     is_hom,
                     origin_allele,
+                    called_ploidy: None,
                 },
             )
             .unwrap();

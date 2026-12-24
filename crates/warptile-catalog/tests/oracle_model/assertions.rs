@@ -27,6 +27,8 @@ pub async fn assert_full_equivalence(
 ) {
     assert_loci_and_witnesses(engine, oracle, universe, step_ctx);
     assert_consequences(engine, oracle, step_ctx);
+    super::assert_analytics::assert_region_summaries(engine, oracle, universe, step_ctx);
+    super::assert_analytics::assert_window_summaries(engine, universe, step_ctx);
     assert_detached_columns(engine, oracle, universe, step_ctx).await;
     assert_stripes_and_callsets(engine, oracle, universe, step_ctx).await;
 }
@@ -91,7 +93,9 @@ fn assert_loci_and_witnesses(
         q_custom.precedence = Some(CUSTOM_ORDER);
         assert_locus_query_eq(engine, oracle, &q_custom, step_ctx);
 
-        let eng_w_all = engine.query_subthreshold_witnesses(locus.contig, locus.pos_0based, None);
+        let eng_w_all = engine
+            .query_subthreshold_witnesses(locus.contig, locus.pos_0based, None)
+            .unwrap();
         let orc_w_all = oracle.query_subthreshold_witnesses(locus.contig, locus.pos_0based, None);
         assert_eq!(
             eng_w_all, orc_w_all,
@@ -99,8 +103,9 @@ fn assert_loci_and_witnesses(
             locus.contig.0, locus.pos_0based
         );
 
-        let eng_w_c =
-            engine.query_subthreshold_witnesses(locus.contig, locus.pos_0based, Some(locus.alt_c));
+        let eng_w_c = engine
+            .query_subthreshold_witnesses(locus.contig, locus.pos_0based, Some(locus.alt_c))
+            .unwrap();
         let orc_w_c =
             oracle.query_subthreshold_witnesses(locus.contig, locus.pos_0based, Some(locus.alt_c));
         assert_eq!(
@@ -121,7 +126,9 @@ fn assert_consequences(engine: &WarptileEngine, oracle: &ReferenceOracle, step_c
     for contig in [CHR1, CHRX, CHRY] {
         for (start, end) in ranges {
             for consequence in ALL_CONSEQUENCES {
-                let eng = engine.query_alleles_by_consequence(contig, start, end, consequence);
+                let eng = engine
+                    .query_alleles_by_consequence(contig, start, end, consequence)
+                    .unwrap();
                 let orc = oracle.query_alleles_by_consequence(contig, start, end, consequence);
                 assert_eq!(
                     eng, orc,

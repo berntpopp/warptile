@@ -1,7 +1,5 @@
-//! Differential parity tests comparing window-chunked streaming bulk ingest
-//! (`begin_bulk_window_ingest` / `ingest_bulk_window_stream`) at `chunk_windows = 1` and
-//! `chunk_windows = 2` against monolithic `ingest_bulk_and_compact` AND sequential
-//! `ingest_callset` + `compact_stripes_batch`.
+//! Parity of window-chunked streaming bulk ingest (`chunk_windows` 1 and 2) with monolithic
+//! `ingest_bulk_and_compact` and with sequential `ingest_callset` + `compact_stripes_batch`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -15,9 +13,9 @@ use warptile_catalog::{
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
     ContigId, CoordSystemDigest, CoreError, GenotypeCall, GlobalSubjectId, LocalSubjectId,
-    LocusAnchor, LogMicroVaf, ModalitySlot, PartitionKind, PhaseInfo, PloidyException,
-    ReferenceBlockInterval, SexKaryotype, SpanningDeletionInterval, SubjectStripeId,
-    SubthresholdWitness, VariantClass, WindowId,
+    LocusAnchor, LogMicroVaf, MissingQuality, ModalitySlot, PartitionKind, PhaseInfo,
+    PloidyException, RefBlockAttrs, ReferenceBlockInterval, SexKaryotype, SpanningDeletionInterval,
+    SubjectStripeId, SubthresholdWitness, VariantClass, WindowId,
 };
 
 const CHR1: ContigId = ContigId(1);
@@ -103,6 +101,7 @@ fn snv_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -140,6 +139,7 @@ fn make_multi_contig_sub(
             band: b,
             min_gq,
             min_dp,
+            attrs: RefBlockAttrs::default(),
         });
     }
     let gt0 = match idx % 4 {
@@ -172,6 +172,7 @@ fn make_multi_contig_sub(
             end_0based_excl: CHR1_W0_BOUNDARY_POS + 25,
             is_hom: idx.is_multiple_of(12),
             origin_allele: allele_uid(CHR1, CHR1_W0_BOUNDARY_POS, vec![b'A'; 25], b"A".to_vec()),
+            called_ploidy: None,
         });
     }
     if idx.is_multiple_of(7) {
@@ -298,7 +299,7 @@ async fn ingest_sequential_and_compact(
     for sub in submissions {
         touched.insert(sub.subject.stripe_id()?);
         if karyotype != SexKaryotype::Unknown {
-            engine.register_subject_karyotype(sub.subject, karyotype);
+            engine.register_subject_karyotype(sub.subject, karyotype)?;
         }
         let _ = engine.ingest_callset(sub).await?;
     }
@@ -377,8 +378,8 @@ async fn assert_engines_exact_parity(
     }
     let w_uid = snv_uid(CHR1, CHR1_W1_STAR_POS, b"T");
     assert_eq!(
-        lhs.query_subthreshold_witnesses(CHR1, CHR1_W1_STAR_POS, Some(w_uid)),
-        rhs.query_subthreshold_witnesses(CHR1, CHR1_W1_STAR_POS, Some(w_uid)),
+        lhs.query_subthreshold_witnesses(CHR1, CHR1_W1_STAR_POS, Some(w_uid))?,
+        rhs.query_subthreshold_witnesses(CHR1, CHR1_W1_STAR_POS, Some(w_uid))?,
         "{label}: witnesses"
     );
     for &cid in active_callsets {
@@ -636,10 +637,7 @@ async fn streaming_bulk_validation_rejects_errors_cleanly() -> Result<(), CoreEr
         .into_iter()
         .map(|(_, f)| f)
         .collect();
-    let win = WindowId {
-        contig: CHR1,
-        window_idx: 0,
-    };
+    let win = WindowId::from_linear_pos(CHR1, 0).0;
     let bad = BTreeMap::from([((SubjectStripeId(5), win), facts)]);
     assert!(matches!(
         sess.compact_and_upload_window_chunk(&mut engine, bad).await,

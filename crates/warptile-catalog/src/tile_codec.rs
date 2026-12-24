@@ -10,23 +10,32 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use croaring::Bitmap;
+use warptile_codec::{PhasePlane, PhaseRun, PhaseRunKind, bitmap_from_u16s};
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, CoreError, LocalSubjectId, ModalitySlot,
     SubjectStripeId, SuperTileId, WindowId,
 };
 use warptile_stripe::{
     BoundaryIndex, BoundarySurrogate, CallabilityPlane, ComplementBsiBuilder, HeteroplasmyEntry,
-    ModalitySection, PloidyExceptionEntry, SitePlane, SomaticPlane, SpanningDeletionBuilder,
-    SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq, quantize_gq,
+    ModalitySection, OwnCalls, PloidyExceptionEntry, SitePlane, SomaticPlane,
+    SpanningDeletionBuilder, StarEntry, SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq,
+    quantize_gq,
 };
 
+use crate::columns::{
+    CallColumn, ColumnarWindow, add_column_attrs, alleles_with_own_calls, carrier_set,
+    column_plane, in_fact_order,
+};
 use crate::facts::{
     BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
-    copies_to_exception, graph_snarl_window_pos,
+    copies_to_exception, graph_snarl_window_pos, is_explicit_star,
 };
+use crate::facts_runs::combine_bands;
+use crate::facts_star::{StarSpan, star_ploidy_entries};
 use crate::frame::fresh_object_uid;
 use crate::model::{AllelePlane, PlaneEntry};
 pub use crate::tile_aux::TileAuxData;
+pub(crate) use crate::tile_extract::extract_subject_facts;
 pub use crate::tile_extract::{extract_facts_from_tile_view, lookup_allele_plane_in_view};
 
 /// Encoded `.wtl` Super-Tile artifact produced by single-stripe compaction.
@@ -116,46 +125,6 @@ pub fn classify_live_planes(live: &[Fact]) -> BTreeMap<AlleleUid, PlaneEntry> {
         .collect()
 }
 
-/// Coalesces per-subject `(start_off, end_off, is_hom)` star intervals using `max(is_hom)` so two
-/// overlapping `het` intervals in one callset stay `het` (matching `ReferenceOracle`).
-fn coalesce_star_offsets(pieces: &[(u32, u32, bool)]) -> Vec<(u32, u32, bool)> {
-    let mut events: Vec<(u32, bool, bool)> = Vec::with_capacity(pieces.len().saturating_mul(2));
-    for &(s, e, is_hom) in pieces {
-        if s < e {
-            events.push((s, is_hom, true));
-            events.push((e, is_hom, false));
-        }
-    }
-    events.sort_unstable();
-    let mut het_cnt = 0_u32;
-    let mut hom_cnt = 0_u32;
-    let mut out: Vec<(u32, u32, bool)> = Vec::new();
-    let mut idx = 0_usize;
-    while let Some(&(pos, _, _)) = events.get(idx) {
-        while let Some(&(p, is_hom, open)) = events.get(idx)
-            && p == pos
-        {
-            let counter = if is_hom { &mut hom_cnt } else { &mut het_cnt };
-            *counter = if open {
-                counter.saturating_add(1)
-            } else {
-                counter.saturating_sub(1)
-            };
-            idx += 1;
-        }
-        if let Some(&(next, _, _)) = events.get(idx)
-            && (hom_cnt > 0 || het_cnt > 0)
-        {
-            let state_hom = hom_cnt > 0;
-            match out.last_mut() {
-                Some(last) if last.1 == pos && last.2 == state_hom => last.1 = next,
-                _ => out.push((pos, next, state_hom)),
-            }
-        }
-    }
-    out
-}
-
 /// Internal options controlling `.wtl` Super-Tile compaction work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TileBuildOptions {
@@ -174,15 +143,72 @@ impl Default for TileBuildOptions {
     }
 }
 
+/// Surrogate of a called allele that reaches beyond the end of its window.
+fn call_surrogate(window: WindowId, uid: &AlleleUid) -> Option<BoundarySurrogate> {
+    let (contig, start_0based, span) = allele_linear_locus(uid)?;
+    let end_0based_excl = start_0based.saturating_add(span);
+    let crosses = contig == window.contig
+        && span > 1
+        && u64::from(end_0based_excl) > window.end_pos_0based()
+        && i32::try_from(end_0based_excl.saturating_sub(1)).is_ok();
+    crosses.then(|| BoundarySurrogate {
+        start_0based,
+        end_0based_excl,
+        origin_window: WindowId::from_linear_pos(contig, start_0based).0,
+        allele_uid: *uid,
+        is_spanning_del: false,
+    })
+}
+
 #[derive(Default)]
-struct ModalityBucket {
+struct ModalityBucket<'a> {
     active: Bitmap,
+    /// Calls without quality, by allele index. An allele is either here or in `calls`.
+    columns: Vec<(u32, &'a CallColumn)>,
     calls: BTreeMap<u32, Vec<CallFact>>,
     bands: Vec<BandFact>,
-    stars: BTreeMap<u16, Vec<(u32, u32, bool)>>,
+    /// Bands that count at `covered` positions only.
+    runs: Vec<BandFact>,
+    covered: Bitmap,
+    /// Inferred `*` pieces.
+    stars: Vec<(StarSpan, bool)>,
+    /// Explicit `*` genotypes per position: `(*/x, */*)` subjects.
+    explicit_stars: BTreeMap<u32, (Bitmap, Bitmap)>,
     witnesses: Vec<(u32, WitnessEntry)>,
     ploidy: Vec<PloidyExceptionEntry>,
     het: Vec<HeteroplasmyEntry>,
+    phase: PhaseBuilder,
+    /// Subjects called on no / one copy on the record of an allele, by allele index.
+    own: BTreeMap<u32, [Vec<u16>; 2]>,
+}
+
+/// Phase of one section under construction.
+#[derive(Default)]
+struct PhaseBuilder {
+    first: BTreeMap<u32, Vec<u16>>,
+    star_first: BTreeMap<u32, Vec<u16>>,
+    runs: BTreeMap<(PhaseRunKind, u32, u32), Vec<u16>>,
+}
+
+impl PhaseBuilder {
+    fn build(self) -> PhasePlane {
+        let sets = |map: BTreeMap<u32, Vec<u16>>| {
+            let sets = map.into_iter().filter(|(_, ids)| !ids.is_empty());
+            sets.map(|(key, ids)| (key, bitmap_from_u16s(&ids)))
+                .collect()
+        };
+        let run = |((kind, start, end), ids): (_, Vec<u16>)| PhaseRun {
+            kind,
+            start,
+            end,
+            subjects: bitmap_from_u16s(&ids),
+        };
+        PhasePlane {
+            first: sets(self.first),
+            star_first: sets(self.star_first),
+            runs: self.runs.into_iter().map(run).collect(),
+        }
+    }
 }
 
 /// Builds a binary `.wtl` [`SuperTile`] (and optional `.wtl.col` sidecar) from the live facts of
@@ -211,14 +237,48 @@ pub fn build_wtl_supertile(
 ///
 /// # Errors
 /// Returns builder, interval, or wire encoding errors.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass SuperTile section assembly"
-)]
 pub(crate) fn build_wtl_supertile_with_options(
     window: WindowId,
     stripe: SubjectStripeId,
     generation: u64,
+    live: &[Fact],
+    opts: TileBuildOptions,
+) -> Result<EncodedStripeTile, CoreError> {
+    build_tile(window, stripe, generation, None, live, opts)
+}
+
+/// Builds the tile of a fresh columnar window; same result as for its
+/// [`ColumnarWindow::into_facts`].
+///
+/// # Errors
+/// Returns builder, interval, or wire encoding errors.
+pub(crate) fn build_columnar_supertile(
+    window: WindowId,
+    stripe: SubjectStripeId,
+    generation: u64,
+    mut input: ColumnarWindow,
+    skip_aux: bool,
+) -> Result<EncodedStripeTile, CoreError> {
+    input.normalize()?;
+    let mut facts = in_fact_order(&input.facts);
+    facts.dedup();
+    let columns = Some((input.modality, input.columns.as_slice()));
+    let opts = TileBuildOptions {
+        compute_planes: false,
+        skip_aux,
+    };
+    build_tile(window, stripe, generation, columns, &facts, opts)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass SuperTile section assembly"
+)]
+fn build_tile(
+    window: WindowId,
+    stripe: SubjectStripeId,
+    generation: u64,
+    columns: Option<(ModalitySlot, &[CallColumn])>,
     live: &[Fact],
     opts: TileBuildOptions,
 ) -> Result<EncodedStripeTile, CoreError> {
@@ -227,10 +287,26 @@ pub(crate) fn build_wtl_supertile_with_options(
     let mut aux = TileAuxData::default();
     let win_start = window.start_pos_0based();
     let win_end = window.end_pos_0based();
+    let offset = |pos: u32| u32::try_from(u64::from(pos).saturating_sub(win_start)).unwrap_or(0);
 
     let mut surrogates = Vec::new();
-    let mut buckets: [ModalityBucket; 8] = std::array::from_fn(|_| ModalityBucket::default());
+    let mut buckets: [ModalityBucket<'_>; 8] = std::array::from_fn(|_| ModalityBucket::default());
     let mut som_groups: BTreeMap<(ModalitySlot, u32), BTreeMap<u16, CallFact>> = BTreeMap::new();
+
+    for uid in alleles_with_own_calls(columns.map_or(&[], |c| c.1), live) {
+        builder.add_allele(uid, allele_window_pos(window, &uid)?)?;
+    }
+    if let Some((modality, columns)) = columns
+        && let Some(bucket) = buckets.get_mut(usize::from(modality.as_u8()))
+    {
+        for column in columns {
+            let uid = &column.allele_uid;
+            let a_idx = builder.add_allele(*uid, allele_window_pos(window, uid)?)?;
+            surrogates.extend(call_surrogate(window, uid));
+            bucket.columns.push((a_idx, column));
+        }
+        bucket.active = carrier_set(columns);
+    }
 
     // Single pass over `live`: register alleles/surrogates, route germline facts directly into
     // per-modality buckets, and collect somatic calls.
@@ -239,21 +315,7 @@ pub(crate) fn build_wtl_supertile_with_options(
             Fact::Call(c) => {
                 let pos = allele_window_pos(window, &c.allele_uid)?;
                 let a_idx = builder.add_allele(c.allele_uid, pos)?;
-                if let Some((ct, p, span)) = allele_linear_locus(&c.allele_uid)
-                    && ct == window.contig
-                    && span > 1
-                {
-                    let end = p.saturating_add(span);
-                    if u64::from(end) > win_end && i32::try_from(end.saturating_sub(1)).is_ok() {
-                        surrogates.push(BoundarySurrogate {
-                            start_0based: p,
-                            end_0based_excl: end,
-                            origin_window: WindowId::from_linear_pos(ct, p).0,
-                            allele_uid: c.allele_uid,
-                            is_spanning_del: false,
-                        });
-                    }
-                }
+                surrogates.extend(call_surrogate(window, &c.allele_uid));
                 if c.somatic {
                     if c.slot == SlotKind::Somatic
                         && c.dosage > 0
@@ -305,6 +367,18 @@ pub(crate) fn build_wtl_supertile_with_options(
                     ));
                 }
             }
+            Fact::Star(s) if is_explicit_star(&s) => {
+                if let Some(bucket) = buckets.get_mut(usize::from(s.modality.as_u8())) {
+                    let local = u32::from(s.subject.local_id().0);
+                    bucket.active.add(local);
+                    let (het, hom) = bucket.explicit_stars.entry(s.start_0based).or_default();
+                    if s.is_hom { hom } else { het }.add(local);
+                    if s.written_first && !s.is_hom {
+                        let set = bucket.phase.star_first.entry(offset(s.start_0based));
+                        set.or_default().push(s.subject.local_id().0);
+                    }
+                }
+            }
             Fact::Star(s) => {
                 if !opts.skip_aux {
                     aux.star_facts.push(s);
@@ -336,11 +410,8 @@ pub(crate) fn build_wtl_supertile_with_options(
                     if st < en {
                         let s_off = u32::try_from(st - win_start).unwrap_or(0);
                         let e_off = u32::try_from(en - win_start).unwrap_or(0);
-                        bucket
-                            .stars
-                            .entry(local.0)
-                            .or_default()
-                            .push((s_off, e_off, s.is_hom));
+                        let span = (local, s_off, e_off, s.called_ploidy);
+                        bucket.stars.push((span, s.is_hom));
                     }
                 }
             }
@@ -349,6 +420,37 @@ pub(crate) fn build_wtl_supertile_with_options(
                     let local = b.subject.local_id();
                     bucket.active.add(u32::from(local.0));
                     bucket.bands.push(b);
+                }
+            }
+            Fact::Run(r) => {
+                if let Some(bucket) = buckets.get_mut(usize::from(r.modality.as_u8())) {
+                    bucket.active.add(u32::from(r.subject.local_id().0));
+                    bucket.runs.push(r);
+                }
+            }
+            Fact::Cover(c) => {
+                if let Some(bucket) = buckets.get_mut(usize::from(c.modality.as_u8())) {
+                    bucket.covered.add_range(c.start_0based..c.end_0based_excl);
+                }
+            }
+            Fact::Phase(p) => {
+                if let Some(kind) = p.kind.stored()
+                    && let Some(bucket) = buckets.get_mut(usize::from(p.modality.as_u8()))
+                {
+                    let local = p.subject.local_id().0;
+                    bucket.active.add(u32::from(local));
+                    let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
+                    bucket.phase.runs.entry(run).or_default().push(local);
+                }
+            }
+            Fact::Own(own) => {
+                let pos = allele_window_pos(window, &own.allele_uid)?;
+                let a_idx = builder.add_allele(own.allele_uid, pos)?;
+                if let Some(bucket) = buckets.get_mut(usize::from(own.modality.as_u8())) {
+                    let local = own.subject.local_id().0;
+                    bucket.active.add(u32::from(local));
+                    let [missing, single] = bucket.own.entry(a_idx).or_default();
+                    if own.copies == 0 { missing } else { single }.push(local);
                 }
             }
             Fact::Ploidy(p) => {
@@ -383,37 +485,46 @@ pub(crate) fn build_wtl_supertile_with_options(
 
         let mut bsi_builder =
             ComplementBsiBuilder::new(window, &AssayScope::FullGenome, bucket.active)?;
-        for b in bucket.bands {
-            let local = b.subject.local_id();
-            if b.band == CallabilityBand::Band0Uncallable {
-                if !opts.skip_aux {
-                    aux.band0_intervals.push((
-                        modality,
-                        local.0,
-                        b.start_0based,
-                        b.end_0based_excl,
-                    ));
-                }
-            } else {
-                let st = u64::from(b.start_0based).max(win_start);
-                let en = u64::from(b.end_0based_excl).min(win_end);
-                if st < en {
-                    let s_off = u32::try_from(st - win_start).unwrap_or(0);
-                    let e_off = u32::try_from(en - win_start).unwrap_or(0);
-                    bsi_builder.add_offsets(local, s_off, e_off, b.band)?;
-                }
+        bucket.bands.retain(|b| {
+            let called = b.band != CallabilityBand::Band0Uncallable;
+            if !called && !opts.skip_aux {
+                let local = b.subject.local_id().0;
+                aux.band0_intervals
+                    .push((modality, local, b.start_0based, b.end_0based_excl));
+            }
+            called
+        });
+        let combined = combine_bands(bucket.bands, &bucket.runs, &bucket.covered);
+        if let Some(coverage) = combined.coverage {
+            let offset = i64::try_from(win_start).unwrap_or(0);
+            bsi_builder = bsi_builder.with_coverage(coverage.add_offset(-offset));
+        }
+        for b in combined.bands {
+            let st = u64::from(b.start_0based).max(win_start);
+            let en = u64::from(b.end_0based_excl).min(win_end);
+            if st < en {
+                let s_off = u32::try_from(st - win_start).unwrap_or(0);
+                let e_off = u32::try_from(en - win_start).unwrap_or(0);
+                bsi_builder.add_offsets(b.subject.local_id(), s_off, e_off, b.band)?;
             }
         }
         let callability = CallabilityPlane::from_bsi(window, bsi_builder.build()?);
 
         let mut sdp_builder = SpanningDeletionBuilder::new(window);
-        for (local_raw, pieces) in bucket.stars {
-            for (s_off, e_off, is_hom) in coalesce_star_offsets(&pieces) {
-                sdp_builder.add_offsets(LocalSubjectId(local_raw), s_off, e_off, is_hom)?;
-            }
+        for ((local, s_off, e_off, _), is_hom) in &bucket.stars {
+            sdp_builder.add_offsets(*local, *s_off, *e_off, *is_hom)?;
         }
 
-        let mut sites = Vec::with_capacity(bucket.calls.len());
+        let mut sites = Vec::with_capacity(bucket.calls.len() + bucket.columns.len());
+        for (a_idx, column) in bucket.columns {
+            sites.push(column_plane(a_idx, column)?);
+            let first = column.carriers.iter().filter(|c| c.is_written_first());
+            let first: Vec<u16> = first.map(|c| c.local().0).collect();
+            bucket.phase.first.insert(a_idx, first);
+            if !opts.skip_aux {
+                add_column_attrs(&mut aux, modality, column);
+            }
+        }
         for (a_idx, mut calls) in bucket.calls {
             calls.sort_by_key(|c| (c.subject.local_id().0, c.dosage));
             let mut by_local: BTreeMap<u16, CallFact> = BTreeMap::new();
@@ -429,22 +540,26 @@ pub(crate) fn build_wtl_supertile_with_options(
 
             for (&local_raw, c) in &by_local {
                 carriers.add(u32::from(local_raw));
-                let stored_hom = c.hom && c.dosage >= 2;
+                // Two copies are stored whatever the total ploidy, so `0/1/1` keeps its count.
+                let stored_hom = c.dosage >= 2;
                 if stored_hom {
                     hom_alt.add(u32::from(local_raw));
                 }
                 if c.phased {
                     phased.add(u32::from(local_raw));
                 }
+                if c.written_first && !stored_hom {
+                    let set = bucket.phase.first.entry(a_idx);
+                    set.or_default().push(local_raw);
+                }
                 if c.pass {
                     pass.add(u32::from(local_raw));
                 }
                 let q_bin = quantize_gq(c.gq);
                 gq_bins.push(q_bin);
-                if !opts.skip_aux
-                    && (is_common || dequantize_gq(q_bin) != c.gq || c.hom != stored_hom)
-                {
-                    aux.insert_exact_call_attr(modality, c.allele_uid, local_raw, c.gq, c.hom);
+                if !opts.skip_aux {
+                    let inexact = dequantize_gq(q_bin) != c.gq || c.hom != stored_hom;
+                    aux.add_call(c, is_common || inexact);
                 }
                 if let Some(level) = c.heteroplasmy {
                     bucket.het.push(HeteroplasmyEntry {
@@ -463,9 +578,29 @@ pub(crate) fn build_wtl_supertile_with_options(
         let mut section = ModalitySection::new(stripe, modality, callability)
             .with_spanning_deletions(sdp_builder.build()?);
         section.sites = sites;
+        section.stars = bucket
+            .explicit_stars
+            .into_iter()
+            .map(|(pos_0based, (star_het, star_hom))| StarEntry {
+                pos_0based,
+                star_het,
+                star_hom,
+            })
+            .collect();
         section.ploidy = bucket.ploidy;
+        let spans = bucket.stars.into_iter().map(|(span, _)| span).collect();
+        section.star_ploidy = star_ploidy_entries(spans, u32::try_from(win_start).unwrap_or(0))?;
         section.witnesses = bucket.witnesses.into_iter().map(|(_, w)| w).collect();
         section.heteroplasmy = bucket.het;
+        let own = bucket.own.into_iter();
+        section.own_calls = own
+            .map(|(allele_idx, [missing, single])| OwnCalls {
+                allele_idx,
+                missing: bitmap_from_u16s(&missing),
+                single: bitmap_from_u16s(&single),
+            })
+            .collect();
+        let section = section.with_phase(bucket.phase.build());
         builder.add_section(section, &AssayScope::FullGenome)?;
     }
 

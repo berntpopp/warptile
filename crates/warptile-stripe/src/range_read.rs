@@ -18,7 +18,9 @@ use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 
 use crate::callability::{SUBBLOCKS_PER_WINDOW, window_offset_of};
-use crate::planes_wire::{parse_wstp_split_dir_prefix, split_dir_header_len};
+use crate::planes_wire::{
+    ParsedWstpDir, parse_wstp_split_dir_prefix, split_dir_header_len, uses_legacy_gq,
+};
 use crate::wirefmt::to_usize;
 
 pub use crate::range_read_eval::{
@@ -151,28 +153,38 @@ impl SectionSubToc {
         out
     }
 
-    /// Total byte length of the section payload described by this Sub-TOC.
+    /// Total byte length of the section payload described by this Sub-TOC. A phase block may follow.
     #[must_use]
     pub const fn section_byte_len(&self) -> u64 {
         (self.tail_off as u64) + (self.tail_len as u64)
     }
 }
 
-/// Validates and strips the 32-byte `WSEC` prefix when `has_subtoc` is `true`, returning the
-/// legacy-compatible section body starting at `stripe: u32`.
-pub(crate) fn strip_section_subtoc(slice: &[u8], has_subtoc: bool) -> Result<&[u8], CoreError> {
+/// Validates and strips the 32-byte `WSEC` prefix when `has_subtoc` is `true`. Returns the
+/// legacy-compatible section body starting at `stripe: u32`, and the bytes behind the payload,
+/// which only sections of tiles with phase (`has_phase`) may have.
+pub(crate) fn split_section_subtoc(
+    slice: &[u8],
+    has_subtoc: bool,
+    has_phase: bool,
+) -> Result<(&[u8], &[u8]), CoreError> {
     if !has_subtoc {
-        return Ok(slice);
+        return Ok((slice, &[]));
     }
     let subtoc = SectionSubToc::parse(slice)?;
-    if subtoc.section_byte_len() != u64::try_from(slice.len()).unwrap_or(u64::MAX) {
+    let payload = usize::try_from(subtoc.section_byte_len())
+        .ok()
+        .and_then(|len| slice.split_at_checked(len))
+        .filter(|(_, rest)| has_phase || rest.is_empty());
+    let Some((payload, rest)) = payload else {
         return Err(CoreError::Codec(
             "WSEC section byte length mismatch".to_owned(),
         ));
-    }
-    slice
+    };
+    let body = payload
         .get(SECTION_SUBTOC_LEN..)
-        .ok_or_else(|| CoreError::Codec("truncated WSEC section payload".to_owned()))
+        .ok_or_else(|| CoreError::Codec("truncated WSEC section payload".to_owned()))?;
+    Ok((body, rest))
 }
 
 /// File byte ranges planned for round-trip 2 of a single-section partial read.
@@ -256,6 +268,9 @@ pub enum SiteBlockKind {
     Common,
     /// `< 32 KiB` columnar v2 Rare-plane mini-block (`k_stripe < 512`).
     Rare,
+    /// Like [`Self::Rare`], from a tile that stores `GQ` on the legacy linear scale: apply
+    /// [`warptile_codec::RareSiteEntry::into_legacy_gq`] after decoding.
+    RareLegacyGq,
 }
 
 /// Exact file byte range of the single `4 kb` `WBS2` callability sub-block covering a locus.
@@ -342,9 +357,9 @@ fn plan_wbsi_subblock_range(
         return Ok(None);
     }
     let tag = cur.read_array::<4>()?;
-    if tag != *b"WBS2" && tag != *b"WBS3" {
+    if ![*b"WBS2", *b"WBS3", *b"WBS4"].contains(&tag) {
         return Err(CoreError::Codec(
-            "range planner requires WBS2/WBS3 indexed callability header".to_owned(),
+            "range planner requires WBS2/WBS3/WBS4 indexed callability header".to_owned(),
         ));
     }
     let active_len =
@@ -386,6 +401,14 @@ fn plan_wbsi_subblock_range(
     }))
 }
 
+const fn rare_block_kind(parsed: &ParsedWstpDir) -> SiteBlockKind {
+    if uses_legacy_gq(parsed.block_zstd) {
+        SiteBlockKind::RareLegacyGq
+    } else {
+        SiteBlockKind::Rare
+    }
+}
+
 fn plan_site_block_range(
     sites_file_off: u64,
     wstp_dir_bytes: &[u8],
@@ -425,7 +448,7 @@ fn plan_site_block_range(
             .saturating_add(u64::try_from(parsed.rare_payload_off).unwrap_or(0))
             .saturating_add(u64::from(off));
         return Ok(Some(SiteBlockRange {
-            kind: SiteBlockKind::Rare,
+            kind: rare_block_kind(&parsed),
             range: start..start.saturating_add(u64::from(len)),
         }));
     }
@@ -464,7 +487,7 @@ pub fn plan_rare_site_block_range(
             .saturating_add(u64::try_from(parsed.rare_payload_off).unwrap_or(0))
             .saturating_add(u64::from(off));
         return Ok(Some(SiteBlockRange {
-            kind: SiteBlockKind::Rare,
+            kind: rare_block_kind(&parsed),
             range: start..start.saturating_add(u64::from(len)),
         }));
     }

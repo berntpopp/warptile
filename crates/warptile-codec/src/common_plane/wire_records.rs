@@ -186,7 +186,8 @@ fn decode_site_carriers(
             }
             let (inline_hom_alt, runs) = decode_pbwt_runs(payload, universe)?;
             if inline_hom_alt {
-                let (c_bm, h_bm) = state.decode_2w(&runs)?;
+                let (c_bm, h_bm) = state.decode_2w_and_advance(&runs)?;
+                *applied += 1;
                 ensure_subject_bound(&c_bm, universe)?;
                 ensure_subject_bound(&h_bm, universe)?;
                 let k = usize::try_from(c_bm.cardinality()).unwrap_or(0);

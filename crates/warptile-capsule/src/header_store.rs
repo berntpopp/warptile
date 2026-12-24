@@ -5,7 +5,10 @@
 //! lines (`##fileDate`, `##commandline`, tool versions). The shared part is stored
 //! once as a [`VcfHeaderTemplate`] keyed by its canonical SHA-256 digest, while the
 //! per-callset remainder is kept in a compact [`CallsetProvenanceDiff`]. The pair
-//! reconstructs the original header text byte-for-byte via [`reconstruct_header`].
+//! reconstructs every header line exactly and in order via [`reconstruct_header`].
+//!
+//! Line framing is normalized, not preserved: output always uses `\n` terminators (also after the
+//! last line), so `\r\n` input, blank lines, and a missing final newline are not reproduced.
 
 use std::collections::BTreeMap;
 
@@ -232,7 +235,7 @@ pub fn is_volatile_meta_line(line: &str) -> bool {
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if the `#CHROM` line is missing, carries more than one
-/// sample column, or the template is invalid.
+/// sample column or an empty sample name, or the template is invalid.
 pub fn split_vcf_header(
     text: &str,
 ) -> Result<(VcfHeaderTemplate, CallsetProvenanceDiff), CoreError> {
@@ -287,6 +290,11 @@ pub fn split_vcf_header(
         .map(|c| (*c).to_owned())
         .collect();
     let samples: Vec<&&str> = columns.iter().skip(fixed_len).collect();
+    if samples.iter().any(|name| name.is_empty()) {
+        return Err(CoreError::Codec(
+            "VCF header has an empty sample name".to_owned(),
+        ));
+    }
     match samples.as_slice() {
         [] => {}
         [one] => (**one).clone_into(&mut diff.sample_name),
@@ -300,10 +308,11 @@ pub fn split_vcf_header(
     Ok((VcfHeaderTemplate::new(template_lines, fixed)?, diff))
 }
 
-/// Losslessly reconstructs the original header text from a template and its diff.
+/// Reconstructs every original header line, in order, from a template and its diff.
 ///
 /// Overrides replace template lines by template index; extra lines are then inserted at
-/// their final meta-line positions in ascending order. Each line ends with `\n`.
+/// their final meta-line positions in ascending order. Each line ends with `\n`, whatever
+/// terminators the source used.
 #[must_use]
 pub fn reconstruct_header(template: &VcfHeaderTemplate, diff: &CallsetProvenanceDiff) -> String {
     let mut lines: Vec<&str> = template.meta_lines.iter().map(String::as_str).collect();
@@ -477,5 +486,23 @@ impl HeaderTemplateStore {
             templates,
             registrations,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reconstruct_header, split_vcf_header};
+
+    #[test]
+    fn lines_are_exact_and_framing_is_normalized() {
+        let lf = "##fileformat=VCFv4.5\n##source=x\n##FILTER=<ID=q,Description=\" \">\n\
+                  ##fileDate=1\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS 1\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let blank_line = lf.replacen('\n', "\n\n", 1);
+        for text in [lf, crlf.as_str(), lf.trim_end(), blank_line.as_str()] {
+            let rebuilt = split_vcf_header(text).map(|(t, d)| reconstruct_header(&t, &d));
+            assert_eq!(rebuilt.ok().as_deref(), Some(lf), "{text:?}");
+        }
+        assert!(split_vcf_header(&lf.replace("S 1", "")).is_err());
     }
 }

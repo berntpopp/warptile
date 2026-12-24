@@ -10,6 +10,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Without these the test binaries fill the runner's disk and the linker dies with a bus error.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  # The randomised tests take half an hour unoptimised. Assertions and overflow checks stay on.
+  CARGO_PROFILE_DEV_OPT_LEVEL: "1"
   RUST_BACKTRACE: "1"
 
 jobs:
@@ -20,10 +25,27 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run full CI check (fmt, clippy, <650 lines, tests, docs)
         run: make ci-check
+
+  parity:
+    name: Genotype parity with bcftools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install bcftools
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends bcftools
+      - name: Compare allele counts on synthetic VCFs
+        run: make parity
+      - name: Compare gs:// with a local store, with injected network faults
+        run: make gcs-check
 
   msrv-check:
     name: MSRV 1.95 Check
@@ -44,4 +66,5 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
+          rust-version: "1.100.1"
           command: check

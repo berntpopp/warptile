@@ -6,13 +6,13 @@
 //! `coord_system`) | fixed-stride `(stripe, modality)` section-offset directory + section
 //! payloads | optional disjoint somatic partition | body CRC32 (over bytes `64..len-4`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use warptile_core::wire::{MAGIC_WTL_V1, WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigId, CoordSystemDigest, CoreError, ModalitySlot,
-    SubjectStripeId, SuperTileId,
+    AlleleUid, AlleleUidHashMap, CallabilityBand, ContigId, CoordSystemDigest, CoreError,
+    ModalitySlot, SubjectStripeId, SuperTileId,
 };
 
 use crate::bitset::StripeBitset;
@@ -22,8 +22,10 @@ use crate::cascade::{
 };
 use crate::cascade_full::evaluate_borrowed_full;
 use crate::cascade_kernel::{BorrowedModalityInputs, evaluate_borrowed_counts};
+use crate::inferred_stars::settle_and_borrow;
 use crate::planes::PlaneKind;
 use crate::section::{ModalitySection, SparseSectionScratch};
+use crate::section_phase::SectionPhase;
 use crate::somatic::SomaticPlane;
 pub use crate::supertile_builder::SuperTileBuilder;
 use crate::wirefmt::to_usize;
@@ -36,6 +38,14 @@ pub const FLAG_SOMATIC: u16 = 1 << 0;
 pub const FLAG_HETEROPLASMY: u16 = 1 << 1;
 /// Header flag: every germline section begins with a 32-byte `WSEC` sub-TOC.
 pub const FLAG_SECTION_SUBTOC: u16 = 1 << 2;
+/// Header flag: a `WPHS` phase block follows the payload of some germline sections.
+pub const FLAG_PHASE: u16 = 1 << 3;
+/// Header flag: the ploidy list of some germline sections also has the called ploidy of inferred
+/// `*`.
+pub const FLAG_STAR_PLOIDY: u16 = 1 << 4;
+/// Header flag: the ploidy list of some germline sections also has subjects whose call on the record
+/// of an allele is less complete than their call at its position.
+pub const FLAG_OWN_CALLS: u16 = 1 << 5;
 
 pub(crate) const TOC_TAG: [u8; 4] = *b"WTOC";
 pub(crate) const TOC_WIRE_LEN: usize = 32;
@@ -109,7 +119,15 @@ impl SuperTileHeader {
                 "non-zero reserved header bytes".to_owned(),
             ));
         }
-        if header.flags & !(FLAG_SOMATIC | FLAG_HETEROPLASMY | FLAG_SECTION_SUBTOC) != 0 {
+        if header.flags
+            & !(FLAG_SOMATIC
+                | FLAG_HETEROPLASMY
+                | FLAG_SECTION_SUBTOC
+                | FLAG_PHASE
+                | FLAG_STAR_PLOIDY
+                | FLAG_OWN_CALLS)
+            != 0
+        {
             return Err(CoreError::Codec(format!(
                 "unknown header flags {:#06x}",
                 header.flags
@@ -223,7 +241,7 @@ pub struct SuperTile {
     pub(crate) id: SuperTileId,
     pub(crate) boundary: BoundaryIndex,
     pub(crate) alleles: Vec<TileAllele>,
-    pub(crate) uid_to_idx: HashMap<AlleleUid, u32>,
+    pub(crate) uid_to_idx: AlleleUidHashMap<u32>,
     pub(crate) soa: AlleleSoaIndex,
     pub(crate) sections: BTreeMap<(SubjectStripeId, ModalitySlot), ModalitySection>,
     pub(crate) somatic: Vec<SomaticPlane>,
@@ -375,6 +393,19 @@ impl SuperTile {
         if self.sections.values().any(|s| !s.heteroplasmy.is_empty()) {
             flags |= FLAG_HETEROPLASMY;
         }
+        if self
+            .sections
+            .values()
+            .any(|s| s.phase != SectionPhase::Unknown)
+        {
+            flags |= FLAG_PHASE;
+        }
+        if self.sections.values().any(|s| !s.star_ploidy.is_empty()) {
+            flags |= FLAG_STAR_PLOIDY;
+        }
+        if self.sections.values().any(|s| !s.own_calls.is_empty()) {
+            flags |= FLAG_OWN_CALLS;
+        }
         let overflow = |context| CoreError::IntegerOverflow { context };
         Ok(SuperTileHeader {
             contig: self.id.window.contig,
@@ -429,14 +460,7 @@ impl SuperTile {
                 count += 1;
             }
         }
-        let mut borrowed = [BorrowedModalityInputs::empty(ModalitySlot::HiFiWgs); 8];
-        let mut b_len = 0_usize;
-        for item in scratch.iter().take(count) {
-            if let (Some(b), Some(dst)) = (item.as_borrowed(), borrowed.get_mut(b_len)) {
-                *dst = b;
-                b_len += 1;
-            }
-        }
+        let (borrowed, b_len) = settle_and_borrow(scratch.get_mut(..count).unwrap_or_default());
         Ok((pos, cohort, borrowed, b_len))
     }
 

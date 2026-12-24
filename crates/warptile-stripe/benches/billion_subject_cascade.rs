@@ -1,4 +1,5 @@
-//! Criterion benchmarks for the billion-subject (`N = 10^9`) multi-technology
+//! Criterion kernel micro-benchmarks: the `billion_subject_cascade` group repeats one synthetic
+//! stripe `15,259` times (the slot count of `N = 10^9`), not a real cohort. Covers the
 //! Complement-BSI `AN` + register-fused L1-cache bitwise `ANDNOT` precedence cascade
 //! (`1T` & `rayon` parallel) and zero-copy `SuperTileView` `32,768`-allele point queries.
 
@@ -260,11 +261,17 @@ fn bench_billion_subject_cascade(c: &mut Criterion) {
             .unwrap();
         assert_eq!(totals_4m_1t, totals_4m_par);
         assert_eq!(totals_8m_1t, totals_8m_par);
-        assert_eq!(totals_4m_1t.stripes, u64::from(BILLION_SUBJECT_STRIPES));
-        assert_eq!(totals_8m_1t.stripes, u64::from(BILLION_SUBJECT_STRIPES));
+        assert_eq!(
+            totals_4m_1t.stripe_evaluations,
+            u64::from(BILLION_SUBJECT_STRIPES)
+        );
+        assert_eq!(
+            totals_8m_1t.stripe_evaluations,
+            u64::from(BILLION_SUBJECT_STRIPES)
+        );
         eprintln!(
-            "\n=== Billion-Subject Cascade Verification ({BILLION_SUBJECT_STRIPES} stripes x \
-             {STRIPE_WIDTH} = {BILLION_SUBJECTS} humans) ==="
+            "\n=== Cascade kernel: one synthetic stripe repeated {BILLION_SUBJECT_STRIPES} times \
+             ({BILLION_SUBJECTS} subject slots) ==="
         );
         eprintln!(
             "  4 modalities: callable_subjects={}, AC={}, AN_non_star={}",

@@ -1,0 +1,251 @@
+//! Sample, region and policy selection shared by every cohort export, and the batched genotype
+//! scan that feeds them.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use warptile_catalog::{
+    CallsetStatus, CohortColumns, GenotypeCell, LocusQuery, QueryPolicy, WarptileEngine,
+    allele_linear_locus,
+};
+use warptile_core::{
+    CallabilityBand, ContigId, CoreError, GlobalSubjectId, PartitionKind, SexKaryotype,
+};
+use warptile_io::{CohortVariantSite, ContigRegistry};
+
+use crate::args_export::ExportArgs;
+use crate::store_meta::StoreMeta;
+
+/// Genotype cells held in memory per batch (6 bytes each).
+const BATCH_CELLS: usize = 1 << 24;
+const MAX_BATCH_SITES: usize = 8_192;
+
+/// One exported subject.
+#[derive(Debug, Clone)]
+pub struct ScopeSample {
+    /// Subject identifier.
+    pub subject: GlobalSubjectId,
+    /// Unique output name.
+    pub name: String,
+    /// Registered karyotype.
+    pub karyotype: SexKaryotype,
+}
+
+/// Samples and sites selected for a cohort export.
+pub struct CohortScope<'a> {
+    /// Output columns in order.
+    pub samples: Vec<ScopeSample>,
+    /// Sites in `(contig, position)` order.
+    pub sites: Cow<'a, [CohortVariantSite]>,
+}
+
+/// Makes `engine` count every called genotype, whatever quality threshold the store was created
+/// with. Exports state calls; they do not filter them.
+pub fn count_every_call(engine: &mut WarptileEngine) {
+    let policy = QueryPolicy {
+        min_ref_band: CallabilityBand::Band1Low,
+        ..engine.effective_query_policy()
+    };
+    engine.set_query_override(Some(policy));
+}
+
+/// Subjects with an active, unshredded callset in `partition`.
+pub fn active_subjects(
+    engine: &WarptileEngine,
+    partition: Option<PartitionKind>,
+) -> BTreeSet<GlobalSubjectId> {
+    let shredded = &engine.staged_snapshot().shredded_subjects;
+    engine
+        .callsets()
+        .filter(|(_, c)| {
+            c.status == CallsetStatus::Active
+                && partition.is_none_or(|p| c.partition == p)
+                && !shredded.contains(&c.subject)
+        })
+        .map(|(_, c)| c.subject)
+        .collect()
+}
+
+impl<'a> CohortScope<'a> {
+    /// Resolves `--samples` and `--regions` against the store.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] for an unknown sample or contig and [`CoreError::Codec`] for
+    /// a malformed region or a store without active germline samples.
+    pub fn resolve(
+        engine: &WarptileEngine,
+        meta: &'a StoreMeta,
+        args: &ExportArgs,
+    ) -> Result<Self, CoreError> {
+        let mut samples: Vec<ScopeSample> =
+            active_subjects(engine, Some(PartitionKind::GermlineDiploid))
+                .into_iter()
+                .map(|subject| ScopeSample {
+                    subject,
+                    name: meta
+                        .samples
+                        .get(&subject.0)
+                        .map_or_else(|| format!("S{}", subject.0), |s| s.sample_name.clone()),
+                    karyotype: engine.subject_karyotype(subject),
+                })
+                .collect();
+        make_names_unique(&mut samples);
+        if !args.samples.is_empty() {
+            samples = select_samples(&samples, &args.samples)?;
+        }
+        if samples.is_empty() {
+            return Err(CoreError::NotFound(
+                "the store has no active germline samples to export".to_owned(),
+            ));
+        }
+        Ok(Self {
+            samples,
+            sites: select_sites(meta, &args.regions)?,
+        })
+    }
+
+    /// Scans the scope in batches; `visit` gets consecutive sites with one row of cells per site.
+    /// Sites sharing a position always arrive in the same batch.
+    ///
+    /// # Errors
+    /// Propagates scan errors and errors returned by `visit`.
+    pub fn for_each_batch(
+        &self,
+        engine: &WarptileEngine,
+        mut visit: impl FnMut(&[CohortVariantSite], &[Vec<GenotypeCell>]) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let subjects: Vec<GlobalSubjectId> = self.samples.iter().map(|s| s.subject).collect();
+        let columns = CohortColumns::new(&subjects)?;
+        let batch = (BATCH_CELLS / subjects.len().max(1)).clamp(1, MAX_BATCH_SITES);
+        let mut rest: &[CohortVariantSite] = &self.sites;
+        while !rest.is_empty() {
+            let mut end = batch.min(rest.len());
+            while let (Some(last), Some(next)) = (rest.get(end - 1), rest.get(end))
+                && (last.contig, last.pos_0based) == (next.contig, next.pos_0based)
+            {
+                end += 1;
+            }
+            let (sites, tail) = rest.split_at(end);
+            let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
+            visit(sites, &engine.scan_genotypes(&loci, &columns)?)?;
+            rest = tail;
+        }
+        Ok(())
+    }
+}
+
+/// Query for one site at its allele's own anchor, which differs from the source `POS` when the
+/// source spelling was padded.
+pub fn site_query(site: &CohortVariantSite) -> LocusQuery {
+    let (contig, pos) = allele_linear_locus(&site.allele_uid)
+        .map_or((site.contig, site.pos_0based), |(c, p, _)| (c, p));
+    LocusQuery::at(contig, pos, site.variant_class).with_allele(site.allele_uid)
+}
+
+/// `VCF` forbids repeated sample names; two subjects may share one, so all bearers get a suffix.
+fn make_names_unique(samples: &mut [ScopeSample]) {
+    let mut uses: BTreeMap<String, usize> = BTreeMap::new();
+    for sample in samples.iter() {
+        *uses.entry(sample.name.clone()).or_default() += 1;
+    }
+    for sample in samples {
+        if uses.get(&sample.name).is_some_and(|&n| n > 1) {
+            sample.name = format!("{}.S{}", sample.name, sample.subject.0);
+        }
+    }
+}
+
+fn select_samples(
+    samples: &[ScopeSample],
+    wanted: &[String],
+) -> Result<Vec<ScopeSample>, CoreError> {
+    let by_name: BTreeMap<&str, &ScopeSample> =
+        samples.iter().map(|s| (s.name.as_str(), s)).collect();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(wanted.len());
+    for raw in wanted {
+        let name = raw.trim();
+        let sample = by_name.get(name).ok_or_else(|| {
+            CoreError::NotFound(format!("--samples: no active sample named {name:?}"))
+        })?;
+        if !seen.insert(name) {
+            return Err(CoreError::Codec(format!(
+                "--samples: {name:?} is listed twice"
+            )));
+        }
+        out.push((*sample).clone());
+    }
+    Ok(out)
+}
+
+/// Selects the indexed sites overlapping `regions` (all sites when empty).
+///
+/// # Errors
+/// Returns [`CoreError::NotFound`] or [`CoreError::Codec`] for an unknown contig or bad syntax.
+pub fn select_sites<'a>(
+    meta: &'a StoreMeta,
+    regions: &[String],
+) -> Result<Cow<'a, [CohortVariantSite]>, CoreError> {
+    if regions.is_empty() {
+        return Ok(Cow::Borrowed(meta.sorted_sites()));
+    }
+    let parsed: Vec<(ContigId, u32, u32)> = regions
+        .iter()
+        .map(|r| parse_region(r.trim(), &meta.contigs))
+        .collect::<Result<_, _>>()?;
+    Ok(meta
+        .sorted_sites()
+        .iter()
+        .filter(|site| {
+            let len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(u32::MAX);
+            let end = site.pos_0based.saturating_add(len);
+            parsed
+                .iter()
+                .any(|&(c, lo, hi)| c == site.contig && site.pos_0based < hi && end > lo)
+        })
+        .cloned()
+        .collect())
+}
+
+/// Parses `chr`, `chr:pos` or `chr:start-end` (1-based inclusive) into a 0-based half-open range.
+fn parse_region(text: &str, contigs: &ContigRegistry) -> Result<(ContigId, u32, u32), CoreError> {
+    if let Some(contig) = contigs.id_of(text) {
+        return Ok((contig, 0, u32::MAX));
+    }
+    let bad = || CoreError::Codec(format!("--regions: expected chr:start-end, got {text:?}"));
+    let (name, span) = text
+        .rsplit_once(':')
+        .ok_or_else(|| CoreError::NotFound(format!("--regions: contig {text:?}")))?;
+    let contig = contigs
+        .id_of(name)
+        .ok_or_else(|| CoreError::NotFound(format!("--regions: contig {name:?}")))?;
+    let (start, end) = span.split_once('-').unwrap_or((span, span));
+    let start: u32 = start.parse().map_err(|_| bad())?;
+    let end: u32 = if end.is_empty() {
+        u32::MAX
+    } else {
+        end.parse().map_err(|_| bad())?
+    };
+    if start == 0 || end < start {
+        return Err(bad());
+    }
+    Ok((contig, start - 1, end))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regions_are_one_based_and_inclusive() {
+        let contigs = ContigRegistry::grch38_default();
+        let chr1 = ContigId(1);
+        assert_eq!(parse_region("chr1:5-9", &contigs).unwrap(), (chr1, 4, 9));
+        assert_eq!(parse_region("1:5", &contigs).unwrap(), (chr1, 4, 5));
+        assert_eq!(parse_region("chr1", &contigs).unwrap(), (chr1, 0, u32::MAX));
+        for bad in ["chr1:0-4", "chr1:9-5", "chr1:x", "nope:1-2", "nope"] {
+            assert!(parse_region(bad, &contigs).is_err(), "{bad}");
+        }
+    }
+}

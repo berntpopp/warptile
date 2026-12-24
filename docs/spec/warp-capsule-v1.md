@@ -12,7 +12,10 @@ when encrypted, `ChaCha20-Poly1305` AEAD authentication tags.
 
 ## 1. Overall `.warp` File Layout
 
-Implemented in `crates/warptile-capsule/src/{format,writer,reader,section,group,record_codec,quantize,crypto,keyring_file,assembly,differ,header_store}.rs`:
+Implemented in `crates/warptile-capsule/src/` (`format`, `writer`, `reader`, `chunk`,
+`section`, `decode_limit`, `group`, `group_v2*`, `record_codec`, `quantize`, `crypto`,
+`keyring_file`, `header_store`, `assembly`, `differ`). `tests/golden/` holds files of every
+older layout that must stay readable.
 
 ```text
 +-------------------------------------------------------------------+
@@ -20,12 +23,12 @@ Implemented in `crates/warptile-capsule/src/{format,writer,reader,section,group,
 |   (contig_count == 0 when MODE_FLAG_ENCRYPTED = 0x04 is set)      |
 +-------------------------------------------------------------------+
 | Sealed Metadata Section (METADATA_SECTION_ID = 0xFFFF_FFFF,       |
-|   12 B prefix + Zstd level 9 + optional WARPENC1 AEAD envelope)   |
+|   12 B prefix, Zstd level 9 or raw, optional WARPENC1 envelope)   |
 +-------------------------------------------------------------------+
-| Sealed Contig Group 0 (section_id = u32::from(contig.0),          |
-|   strictly ascending ContigId, Zstd level 9 + optional WARPENC1)  |
+| Sealed Contig Chunk 0 (sorted by (ContigId, chunk_ord),           |
+|   Zstd level 9 or raw, optional WARPENC1)                         |
 | ...                                                               |
-| Sealed Contig Group N-1 (GRAPH_CONTIG = 0xFFFF for graph snarls)  |
+| Sealed Contig Chunk N-1 (GRAPH_CONTIG = 0xFFFF for graph snarls)  |
 +-------------------------------------------------------------------+
 | Contig Directory:                                                 |
 |   - Unencrypted: MetadataSection (20 B) | contig_count (4 B) |    |
@@ -46,14 +49,24 @@ Implemented in `crates/warptile-capsule/src/{format,writer,reader,section,group,
 | `16` | `8` | `subject_id` | Pseudonymized `GlobalSubjectId(u64)` |
 | `24` | `2` | `catalog_epoch` | Append-only `CatalogEpochId(u16)` |
 | `26` | `1` | `modality` | `ModalitySlot(u8)` (`0..=7`, see discriminants below) |
-| `27` | `1` | `mode_flags` | `MODE_FLAG_QUANTIZED` (`0x01`), `MODE_FLAG_SOMATIC` (`0x02`), `MODE_FLAG_ENCRYPTED` (`0x04`); bits `3..=7` must be `0` |
-| `28` | `4` | `contig_count` | Seekable contig group count (`u32`), or **`0` when `MODE_FLAG_ENCRYPTED` is set** |
+| `27` | `1` | `mode_flags` | `MODE_FLAG_QUANTIZED` (`0x01`), `MODE_FLAG_SOMATIC` (`0x02`), `MODE_FLAG_ENCRYPTED` (`0x04`), `MODE_FLAG_RAW_SECTIONS` (`0x08`), `MODE_FLAG_HEADER_BOUND` (`0x10`); bits `5..=7` must be `0` |
+| `28` | `4` | `contig_count` | Contig chunk count (`u32`), or **`0` when `MODE_FLAG_ENCRYPTED` is set** |
 | `32` | `32` | `header_template_sha256` | Raw 32-byte SHA-256 of canonical deduplicated `VcfHeaderTemplate` |
 
 - **`ModalitySlot` discriminants**: `0 = HiFiWgs`, `1 = OntWgs`, `2 = SrsWgs`,
   `3 = SrsWes`, `4 = TargetedAmplicon`, `5 = SnpArray`, `6 = DeNovoAssembly`,
-  `7 = GraphGiraffe`. Unknown `mode_flags` bits (`mode_flags & !0x07 != 0`) or
-  `modality > 7` fail header decoding immediately.
+  `7 = GraphGiraffe`. Unknown `mode_flags` bits (`mode_flags & !0x1F != 0`) or
+  `modality > 7` fail header decoding.
+- **`MODE_FLAG_RAW_SECTIONS` (`0x08`)**: sections are stored without Zstd, so that
+  an outer `.blob` dictionary can compress them (Section 8). The writer sets it on
+  unencrypted capsules only; together with `0x04` it is invalid.
+- **`MODE_FLAG_HEADER_BOUND` (`0x10`)**: the metadata and directory envelopes
+  authenticate the whole 64-byte header (Section 3.1). Every encrypted capsule
+  written now has it; without `0x04` it is invalid. Encrypted capsules written
+  before the flag existed lack it and still open, but their subject, modality,
+  epoch, mode bits and template digest are not authenticated. A caller that
+  expects encryption should open with `CapsuleOpenOptions::require_encrypted`,
+  because clearing `0x04` turns a file into a different, unencrypted one.
 - **Karyotype concealment**: When `MODE_FLAG_ENCRYPTED` (`0x04`) is set,
   `WarpCapsuleWriter` writes `contig_count = 0` in the cleartext 64-byte header
   so `XX` (`23` contigs) vs. `XY` (`24` contigs, `chrY` present) is concealed
@@ -67,13 +80,16 @@ Implemented in `crates/warptile-capsule/src/{format,writer,reader,section,group,
 
 Every stored section carries a `u32` section identifier:
 
-- **Contig group**: `section_id = u32::from(contig.0)` (`0..=0xFFFF`;
-  `GRAPH_CONTIG = ContigId(0xFFFF)`).
+- **Contig chunk**: `section_id = (chunk_ord << 16) | contig` with
+  `chunk_ord <= 65,534` (`GRAPH_CONTIG = ContigId(0xFFFF)`). The first chunk of a
+  contig has `chunk_ord = 0`. A contig may have several chunks: the streaming
+  writer appends them as input arrives, and a group is split when it would exceed
+  `MAX_SECTION_BYTES` or the decode limits of Section 5.4.
 - **Encrypted contig directory**: `DIRECTORY_SECTION_ID = u32::MAX - 1`
   (`0xFFFF_FFFE`).
 - **Capsule metadata section**: `METADATA_SECTION_ID = u32::MAX` (`0xFFFF_FFFF`).
 
-Metadata and contig group sections are sealed (`section.rs`) in four steps:
+Metadata and contig chunk sections are sealed (`section.rs`) in four steps:
 
 1. **12-byte splice-protection prefix**:
    `plain = callset_id (u64 LE) || section_id (u32 LE) || payload`.
@@ -81,10 +97,13 @@ Metadata and contig group sections are sealed (`section.rs`) in four steps:
    Plaintext buffers are wrapped in `Zeroizing<Vec<u8>>` so sensitive genomic
    bytes are wiped on drop.
 2. **Zstd compression**: `compressed = zstd::bulk::compress(&plain, ZSTD_LEVEL)`
-   with `ZSTD_LEVEL = 9`.
+   with `ZSTD_LEVEL = 9`. With `MODE_FLAG_RAW_SECTIONS` this step is skipped and
+   `stored = plain`, so `stored_len == raw_len`.
 3. **Optional `WARPENC1` AEAD envelope** (iff `mode_flags & 0x04 != 0`):
-   `stored = cryptor.encrypt_with_aad(subject_id, &compressed, &section_aad)`,
-   where `section_aad = callset_id (u64 LE) || section_id (u32 LE)` (`12` bytes).
+   `stored = cryptor.encrypt_with_aad(subject_id, &compressed, &aad)`, where
+   `aad = callset_id (u64 LE) || section_id (u32 LE)` (`12` bytes). With
+   `MODE_FLAG_HEADER_BOUND`, the metadata section and the directory append the 64
+   header bytes exactly as stored, giving `76` bytes; contig chunks keep `12`.
 4. **Checksum**: `crc32 = crc32fast::hash(&stored)`, recorded in
    `MetadataSection` / `ContigDirectoryEntry` and verified before decryption.
 
@@ -142,9 +161,8 @@ authenticated empty segment of `16` bytes):
 - **Segment `segment_idx` AAD** (`build_segment_aad`):
   `header[0..108] || segment_idx (u32 LE) || last (u8) || u64_le(caller_aad.len()) || caller_aad`,
   where `last = 1` iff `segment_idx + 1 == segment_count` (else `0`).
-- **Capsule binding**: For `.warp` sections and directories, `caller_aad` is
-  `callset_id (u64 LE) || section_id (u32 LE)` (`12` bytes), cryptographically
-  binding `(callset_id, section_id, segment_idx, last)` into every Poly1305 tag
+- **Capsule binding**: For `.warp` sections and directories, `caller_aad` is the
+  AAD of Section 3.1 step 3, cryptographically binding `(callset_id, section_id, segment_idx, last)` into every Poly1305 tag
   to prevent segment reordering, truncation, and cross-contig or cross-callset
   ciphertext splicing. (Standalone `seal_envelope` passes empty `caller_aad`
   with `aad_len = 0_u64`.)
@@ -174,33 +192,95 @@ Each slot record begins with `subject_id: u64` (`8 B`) + `slot_state: u8` (`1 B`
   `9 B` total).
 
 Every mutation (`provision_subject`, `import_kek`, `shred`, or lazy first-write
-auto-provisioning inside `FileEnvelopeKeyring::encrypt_with_aad`) serializes
+auto-provisioning inside `FileEnvelopeKeyring::encrypt_with_aad`) takes an
+exclusive lock on the sibling file `.{name}.lock` (mode `0600`, never deleted),
+re-reads the keyring and merges it with the in-memory state, so an instance opened
+earlier cannot undo another's change: a tombstone on either side always wins. It
+also removes `.{name}.tmp.*` files left by a crash, which may contain keys. It
+then serializes
 into a `Zeroizing<Vec<u8>>`, writes a sibling `.{name}.tmp.{nonce64_hex}` file
 created with `O_CREAT | O_EXCL` and Unix permissions `0600`, `sync_all()`s the
 temp file, atomically `rename`s it over the target path, enforces `0600`, and
-`sync_all()`s the parent directory. Shredding immediately drops/zeroizes the KEK
+`sync_all()`s the parent directory; a failure of any step is returned. Shredding immediately drops/zeroizes the KEK
 and commits `SLOT_SHREDDED`, causing all future `encrypt`/`decrypt` calls for
 that subject to fail closed with `CoreError::CryptoShredded`.
 
 ## 4. Metadata Section & Header Deduplication
 
 After stripping the 12-byte `(callset_id, METADATA_SECTION_ID)` prefix, the
-metadata plaintext holds (`METADATA_VERSION = 1`):
+metadata plaintext holds (`METADATA_VERSION = 1`, or `2` with site calls, Section 4.1):
 
 `version: u8 (1) | mode: u8 (0=LosslessClinical, 1=QuantizedBiobank) | partition: u8 (0=GermlineDiploid, 1=SomaticDisjoint) | CallsetProvenanceDiff | spanning_total: varint u64 | witness_total: varint u64`
+
+Version `2` appends the site calls. Capsules without them are written as version `1`.
 
 Shared VCF header templates (`VcfHeaderTemplate`) are deduplicated across
 callsets by 32-byte SHA-256 in `HeaderTemplateStore` (`header_store.rs`,
 persisted with `MAGIC_HEADER_STORE_V1` = `WHDR\x01\x00\x00\x00` + trailing
 CRC32). `reconstruct_header` merges the template with `CallsetProvenanceDiff`
-(sample name, header version, line patches, caller metadata) for lossless VCF
-export.
+(sample name, header version, line patches, caller metadata). The result has the
+same lines in the same order as the source header, including its one sample
+column. Line endings become `\n`, so CRLF or a missing final newline is not kept
+and the output is not guaranteed to be byte-identical.
+
+### 4.1 Site Calls & Shared Site List
+
+A bulk load stores hom-ref calls as runs, which do not tell the source lines apart.
+Its source lines are stored once in a site list, and each capsule holds the calls of
+its sample by line number (`site_calls.rs`, encrypted with the rest of the capsule):
+
+`list_id: u64 | lines: u32 | stream: length-prefixed bytes`
+
+A line without an entry has its usual hom-ref genotype (`0/0` or `0|0`, given by the
+list). All numbers in the stream are varint. Each entry starts with `v`:
+
+- `v & 3` is `0` (haploid), `1` (unphased diploid) or `2` (phased diploid):
+  `v >> 3` is the genotype and `v & 4` says that a record list follows. Alleles are
+  numbered `. = 0`, `REF = 1`, `ALT n = n + 1`. A pair `(a, b)` is `a*a + a + b` if
+  `a >= b`, else `b*b + a`.
+- `v == 3`: any other genotype, written in full, always with a record list.
+- `v & 3 == 3`, `v >> 2 = n > 0`: the previous entry also applies to the next `n`
+  lines, without records.
+
+All but repeats continue with the lines skipped since the previous entry, the full
+genotype if any, and the record list if any (count, then the `ALT` number of each
+record of the capsule that the line produced). Without a list there is one record per
+distinct `ALT` of the genotype, ascending.
+
+The site list is `warptile_meta/site_lists/<list_id as 16 hex digits>.wslt`
+(`site_list.rs`, integers little-endian):
+
+- `WSLT\x01\x00\x00\x00 | header_len: u32 | header_crc32: u32 | header | blocks`
+- Header: `list_id: u64 | lines: u32 | callset count: varint`, then per callset the
+  varint difference to the previous identifier, ascending.
+- Block: `lines: u32 | raw_len: u32 | packed_len: u32 | packed_crc32: u32 | packed`,
+  a Zstd frame of `numbers_len: u32 | numbers | text`.
+- Numbers of a line: `flags: u8`, contig `u16` (if `0x40`), varint difference to the
+  previous `POS` in the block (`0` at its start and after a contig change), varint
+  `ALT` count, `QUAL` `f32` (if `0x08`), varint `INFO/END` (if `0x20`). Flag `0x02`:
+  the usual genotype is `0|0`.
+- Text of a line: `REF`, each `ALT`, `ID` (if `0x04`), `FILTER` (if `0x10`), each
+  ended by a line feed.
+- An allele that no remaining subject carries is erased when subjects are shredded,
+  deleted or replaced: its `ALT` becomes empty. The same holds for `*`. A line that is
+  left with `*` only loses its `ID` and `END`, and a line without `ALT`s is reduced to
+  flag `0x01`. Lines keep their numbers.
+
+Capsules without a list may have records whose `ALT` equals `REF`: these are source lines
+without `ALT`, and the blocks made of them are marked as listed, too.
+gVCF reference blocks are not listed; they stay blocks of the capsule. A list is
+removed with the last active callset that refers to it. Depth and quality of a listed
+hom-ref call are not stored per line, so exports give them as missing.
 
 ## 5. Seekable Contig Group Payloads & `GT_FLAG_OTHER_ALT`
 
-Groups are stored in strictly ascending `ContigId` order (`GRAPH_CONTIG = 0xFFFF`
-groups `LocusAnchor::GraphSnarl` records). Single-chromosome reads decrypt and
-decompress only the target contig (`WarpCapsuleReader::read_contig`).
+Chunks are stored in ascending `(ContigId, chunk_ord)` order (`GRAPH_CONTIG =
+0xFFFF` groups `LocusAnchor::GraphSnarl` records). Single-chromosome reads decrypt
+and decompress only the target contig (`WarpCapsuleReader::read_contig`) and
+concatenate its chunks in order. Each chunk payload is self-contained and starts
+with a version byte: `1` (Section 5.1, read only) or `2` (Section 5.3, written).
+
+### 5.1 Group Version 1
 
 Plaintext layout inside each contig group (`group.rs`, `record_codec.rs`,
 `quantize.rs`):
@@ -228,24 +308,25 @@ Plaintext layout inside each contig group (`group.rs`, `record_codec.rs`,
      varint for `12|13`; ZigZag `end - start` + `8 B` `motif_digest` for `14`;
      `start_node_id` varint + `end_node_id` varint + `2-bit` orientation byte
      for `15`), `payload_idx` varint (for `code >= 12`), `AlleleUid` override
-     byte (`0` recomputes 64-byte VRS `AlleleUid`; `1` stores literal 64 bytes),
+     byte (`0` recomputes the 64-byte `AlleleUid` of Section 5.2; `1` stores literal 64 bytes),
      `AlleleFlags` (`u16` as varint), and mode-specific fields:
      - **Lossless Clinical (`CapsuleMode::LosslessClinical`)**: `partition (u8)`,
        `GT` (`ploidy` varint, `allele + 1` varints with `0 = missing`,
        `phased: u8`), `PhaseInfo` (`2-bit` flags, optional `PS` varint, `PSL`
        and `PSO` `u32` varint lists), `FILTER` string list, `gq (u8)`,
-       `dp (varint u32)`, 9-bit `presence` varint (`bit 0: alt_depth`,
+       `dp (varint u32)`, 11-bit `presence` varint (`bit 0: alt_depth`,
        `bit 1: somatic_vaf`, `bit 2: heteroplasmy`, `bit 3: LocalAlleleProjection`
        `LAA`/`LAD`/`LPL` + `residual_pl`, `bit 4: record_id`,
        `bit 5: qual (f32)`, `bit 6: m5mc (u8)`, `bit 7: m5hmc (u8)`,
-       `bit 8: ploidy_override (u8 ∈ 0..=2)`), `source_alt_index (varint u16)`,
+       `bit 8: ploidy_override (u8 ∈ 0..=2)`; `bit 9: GQ missing`,
+       `bit 10: DP missing`, both without a value), `source_alt_index (varint u16)`,
        and typed `ext_tags` sidecar.
      - **Quantized Biobank (`CapsuleMode::QuantizedBiobank`)**: fixed 7-byte
        `PackedQuality` (`PACKED_QUALITY_BYTES = 7`, `QUALITY_BYTES = 6`):
 
 | Byte | Content |
 | --- | --- |
-| `0` | bits `4..8`: `gq_bin (0..=15)` into `GQ_BIN_FLOORS = [0,1,3,5,8,10,13,15,20,25,30,40,50,60,80,99]`; bits `0..4`: reserved (`0`, non-zero rejected) |
+| `0` | bits `4..8`: `gq_bin (0..=15)` into `GQ_BIN_FLOORS = [0,1,3,5,8,10,13,15,20,25,30,40,50,60,80,99]`; bits `0..3`: `GQ`, `DP`, `AD` missing in the source (`0` in files written before the bits existed); bit `3`: reserved (`0`, non-zero rejected) |
 | `1` | saturating read depth `dp (0..=255)` |
 | `2..4` | `vaf` scaled to `0..=65535` (`u16 LE`, from `alt_depth` or `LAD[1]` over `dp`) |
 | `4..6` | hom-ref local likelihood `LPL[0]` (`u16 LE`, `0` if absent) |
@@ -262,13 +343,154 @@ than `REF` `Some(0)` (`gt_code 1 -> 2|1`, `3 -> 1|2`, `2 -> 2/.`, `6 -> ./2`,
      `0`), ZigZag delta `end` (from `start`), `band: u8 (0..=3)`,
      `min_dp: varint u32`, `min_gq: u8`.
    - `SpanningDeletionInterval`s: ZigZag delta `start` (from previous `start`,
-     init `0`), ZigZag delta `end` (from `start`), `is_hom: u8 (0|1)`,
+     init `0`), ZigZag delta `end` (from `start`), `genotype: u8`,
      `origin_allele` (varint `1`-based back-reference into group records, or
-     `0` + literal 64-byte `AlleleUid`).
+     `0` + literal 64-byte `AlleleUid`). `genotype` has bit `0` for `*/*` and in
+     bits `1..3` one more than the number of alleles called in the deletion's
+     genotype, or `0` if that number is not recorded; it is recorded where it
+     differs from what the contig implies, and always on `chrX` and `chrY`.
    - `SubthresholdWitness`es (`GT == 0/0`, `AD_alt >= 2 || VAF >= 300 bps`):
      `allele_uid` back-ref (`1`-based varint or `0` + 64 B), ZigZag delta `pos`
      (from previous `pos`, init `0`), `ad_alt: varint u16`, `dp: varint u16`,
      `vaf_bps: varint u16`.
+
+### 5.2 `AlleleUid`
+
+`AlleleUid` (64 bytes) is `coord_system (24) || anchor_sort_key (16) || digest (24)`.
+`digest = sha512t24u(preimage)`, the first 24 bytes of SHA-512. Only this digest
+function comes from GA4GH VRS. The preimage is Warptile's own, so **an `AlleleUid`
+is not a VRS identifier** and does not match `ga4gh:VA.` digests. The preimage is
+`coord_system || anchor || payload`, little-endian:
+
+- anchor: `1 | contig u16 | pos u32 | ref_len u32` (linear);
+  `2 | start_node u64 | start_rev u8 | end_node u64 | end_rev u8` (snarl);
+  `3 | contig u16 | start u32 | end u32 | motif_digest (8)` (repeat);
+- payload: `1 | varint len | REF | varint len | ALT`;
+  `2 | varint n | n × (node u64, reverse u8)`; `3 | sequence digest (24) | length u32`;
+  `4 | claim u8 | sv_cluster_id u64 | length i32`;
+  `5 | varint n | n × count u16 | 0` or `... | 1 | varint len | tag`.
+
+`anchor_sort_key` is big-endian, unused bytes `0`: `1 | contig u16 | 0 | pos u32 |
+ref_len u32`; `2 | start_rev + 2 * end_rev (u8) | start_node u64 | low 32 bits of
+end_node`; `3 | contig u16 | start u32 | end u32 | first 5 bytes of motif_digest`.
+
+### 5.3 Group Version 2 (Columnar)
+
+Implemented in `group_v2.rs`, `group_v2_lossless.rs`, `group_v2_quant.rs`. In this
+section `varint` is unsigned LEB128, `zz` a ZigZag varint, `str` and `bytes` are a
+varint length plus content, and `lane` is a `bytes` holding one value per item. All
+`lane`s must be consumed exactly. `n` is the record count. A nibble lane packs two
+values per byte, even index in the low half, and unused bits must be `0`.
+
+1. `version u8 = 2 | mode u8 | gflags u8`, then varint counts of records,
+   reference blocks, spanning deletions and witnesses. `gflags`, others must be `0`:
+   `0x01` positions ascend, `0x02` at most one coordinate system, `0x04` explicit
+   UIDs present, `0x08` all records share `AlleleFlags`, `0x10` reference blocks
+   ascend without overlap, `0x20` reference blocks carry attributes, `0x40`
+   some reference blocks are made of listed calls (Section 4.1) or of one-copy calls.
+2. `varint count` × 24-byte coordinate digests, then `varint count` × payload
+   dictionary entries: `1 | bytes REF | bytes ALT`;
+   `2 | varint n | n × (varint node, u8 reverse)`;
+   `3 | digest (24) | varint length | bytes preview`;
+   `4 | u8 claim | u64 sv_cluster_id | i32 length`;
+   `5 | varint n | n × varint count | u8 has_tag | [str tag]`.
+3. Identity lanes, only if `n > 0`, in this order:
+   - `lane` of position deltas from the previous record (first from `0`): varint if
+     `0x01`, else zz. A snarl has position `0`.
+   - `ceil(n / 2)` bytes of nibble codes: `0..=11` are single-base substitutions,
+     `code = 3 * REF + slot` with `A,C,G,T = 0..3` and `slot` the index of ALT among
+     the three other bases; `12` other linear REF/ALT; `13` other linear anchor;
+     `14` region repeat; `15` graph snarl. Codes `0..=11` have `ref_len = 1`.
+   - `lane` for codes `>= 12`: `12`, `13` varint `ref_len`; `14` zz `end - start` and
+     8 bytes `motif_digest`; `15` varint start node, varint end node, u8 orientation.
+   - `lane` for codes `>= 12`: varint payload dictionary index.
+   - If not `0x02`: `lane` of varint coordinate system indices (else index `0`).
+   - If `0x08`: one varint of `AlleleFlags`; else a `lane` of them.
+   - If `0x04`: varint count × (varint record index delta, 64-byte UID), strictly
+     ascending. Every other UID is computed as in Section 5.2.
+4. Record lanes, only if `n > 0`: Section 5.3.1 or 5.3.2 by mode.
+5. Reference blocks, only if any: `lane` of starts relative to the previous end
+   (first from `0`), `lane` of `end - start` (both varint if `0x10`, else zz),
+   `ceil(count / 4)` bytes of 2-bit bands (lowest bits first). Lossless mode adds a
+   `lane` of varint `min_dp` and `count` bytes `min_gq`. Quantized mode does not
+   store them, and a reader reports `(min_dp, min_gq)` = `(0, 0)`, `(1, 1)`,
+   `(1, 20)`, `(1, 30)` for bands `0..=3`. If `0x20`, a `lane` of attribute bytes
+   follows: a single byte for all blocks, or one per block. Bits `0..=2` say that `GQ`,
+   `DP`, `AD` were missing in the source, bits `3..=4` hold the called copies plus one
+   (`0` leaves ploidy to the karyotype), bit `5` is `sites_only`, bit `6` says that the
+   genotypes are phased (`0|0`, or `.|.` in band `0`), bit `7` that a half-call is
+   written `0/.`. Readers from before bits `6..=7` reject them. If `0x40`, a second such
+   `lane` has bit `0` set for blocks made of calls listed in the site calls, not for source
+   blocks. Its bits `1..=2` tell how genotypes with one called copy are written: `1` haploid
+   (`0`), `2` half-call (`./0`), `0` neither or not recorded. A `sites_only` block bridges consecutive called records of a cohort file: only
+   its first and last positions are known to be called.
+6. Spanning deletions and witnesses, encoded as in version 1 without a length.
+
+#### 5.3.1 Lossless Record Lanes
+
+`lflags u8`: `0x01` one partition, `0x02` no phase information, `0x04` at most one
+distinct `FILTER` list, `0x08` one presence mask, `0x10` one `source_alt_index`.
+Then in order:
+
+- partition: one byte if `0x01`, else `n` bytes;
+- `n` bytes of genotype codes, then a `lane` with a version 1 `GT` per code `255`.
+  With `c(.) = 0` and `c(a) = a + 1` for `a <= 3`: diploid `5 * c(a) + c(b)`, plus
+  `25` if phased; haploid `50 + c(a)`, plus `5` if phased; no alleles `60`, or `61`
+  if phased; anything else `255`;
+- if not `0x02`: `n` bytes (`0` none, `1` phased only, `2` full) and a `lane` with a
+  version 1 `PhaseInfo` per `2`;
+- varint count × `FILTER` list (varint count × `str`), then if not `0x04` a `lane`
+  of varint list indices;
+- `n` bytes `GQ`, then a `lane` of varint `DP`;
+- `source_alt_index`: one varint if `0x10`, else a `lane`;
+- presence mask: one varint if `0x08`, else a `lane`. Bits `0..=8` are those of
+  version 1, bit `9` marks `ext_tags`, and bits `10` and `11`, which have no value lane,
+  say that `GQ` and `DP` were missing in the source (stored as `0`);
+- for each bit set in any record, in bit order, a `lane` with the values of the
+  records that have it, encoded as in version 1.
+
+One `ext_tags` value is varint count × (`str` key, u8 type, value) with types
+`0` zz integer, `1` f64, `2` `str`, `3` flag (no value), `4` varint count × zz,
+`5` varint count × f32.
+
+#### 5.3.2 Quantized Record Lanes
+
+`qflags u8`: `0x01` every `LPL` is `0`, `0x02` every `LPL` fits a byte, `0x04` VAF
+exceptions present, `0x08` missing values present. Then `n` bytes `GT` (byte `6` of `PackedQuality`), a nibble lane
+of GQ bins, `n` bytes `DP`, if `0x08` a nibble lane with bits `0..=2` for a missing `GQ`,
+`DP`, `AD`, `n` bytes `AD`, the exceptions if `0x04` (varint count ×
+(varint index delta, u16 VAF)), and `LPL` low bytes and high bytes as far as the
+flags require (`n` bytes each). Without an exception,
+`VAF = (min(AD, DP) * 65535 + DP / 2) / DP` in integer division, `0` if `DP = 0`.
+
+If `qflags` has `0x10`, a list follows for the records whose packed genotype (own
+allele `1`, any other `2`) does not tell the source genotype, whose `ALT` index is not
+`1`, or that have `WARP:` tags (source line and spelling): varint count, then per record
+the varint distance from the previous one, varint `source_alt_index`, the genotype as in
+lossless records with the allele indices of the source line, and the `WARP:` tags.
+The bit for a missing `AD` is also set if `AD` exceeds `DP`.
+
+#### 5.3.3 Missing Quality
+
+A missing `GQ`, `DP` or `AD` is stored as `0` plus its missing bit, never as a plain `0`. Files
+written before these bits existed have them all `0`, so a missing value in such a file reads as a
+reported `0`. Readers that do not know the bits reject the file.
+
+### 5.4 Decode Limits
+
+A few payload bytes can reference a long shared allele or `FILTER` list, so
+`MAX_SECTION_BYTES` alone does not bound memory. The reader tracks two costs and
+stops with an error before it allocates beyond them (`decode_limit.rs`):
+
+| Cost | Per chunk | Per read call, all chunks together |
+| --- | --- | --- |
+| In-memory size of records and intervals | `1 GiB` | `32 MiB + 512 ×` uncompressed payload bytes |
+| Copied dictionary entries, beyond `64` bytes per copy | `256 MiB` | `32 MiB + 32 ×` uncompressed payload bytes |
+
+The writer splits a group until every chunk satisfies this on its own.
+`CapsuleOpenOptions::max_decoded_group_bytes` replaces the per-chunk limits and
+removes the per-call ones. Files written before the limits existed can exceed them
+only with such repeated long entries; open those with the option.
 
 ## 6. Contig Directory (Cleartext & `DIRECTORY_SECTION_ID` Encrypted) & Footer
 
@@ -278,12 +500,12 @@ The raw directory plaintext (`raw_dir`) consists of:
    `offset: u64 | stored_len: u32 | raw_len: u32 | crc32: u32`.
 2. `contig_count: u32` (`N`, authoritative when `MODE_FLAG_ENCRYPTED` zeroes the
    cleartext file header's `contig_count`).
-3. `N × ContigDirectoryEntry` (`DIRECTORY_ENTRY_LEN = 38` bytes each, strictly
-   ascending `contig`):
+3. `N × ContigDirectoryEntry` (`DIRECTORY_ENTRY_LEN = 38` bytes each, ascending
+   `contig`; the `i`-th consecutive entry of a contig is its chunk `i`):
 
 | Offset | Size | Field | Description |
 | --- | --- | --- | --- |
-| `0` | `2` | `contig` | Strictly ascending `ContigId(u16)` |
+| `0` | `2` | `contig` | `ContigId(u16)`, not descending |
 | `2` | `4` | `record_count` | Variant records in group (`u32`) |
 | `6` | `4` | `ref_block_count` | Reference block intervals in group (`u32`) |
 | `10` | `4` | `spanning_count` | Spanning deletion intervals in group (`u32`) |
@@ -298,7 +520,7 @@ The raw directory plaintext (`raw_dir`) consists of:
   `plain = callset_id (u64 LE) || DIRECTORY_SECTION_ID (0xFFFF_FFFE, u32 LE) || raw_dir`
   (`raw_len = plain.len() as u32`), compressed with Zstd level `9`, framed as
   `framed = raw_len (u32 LE) || compressed`, and wrapped in a `WARPENC1`
-  envelope with `caller_aad = callset_id (u64 LE) || DIRECTORY_SECTION_ID (u32 LE)`.
+  envelope with the AAD of Section 3.1 step 3 for `DIRECTORY_SECTION_ID`.
   `open_directory` decrypts the envelope, reads `raw_len`, runs
   `decompress_zstd_bounded(..., MAX_SECTION_BYTES)`, and verifies the 12-byte
   `(callset_id, DIRECTORY_SECTION_ID)` prefix.
@@ -315,15 +537,18 @@ followed by the fixed 32-byte `WarpFooter` (`WARP_FOOTER_LEN = 32`):
 | `20` | `4` | `payload_crc32` | IEEE CRC32 over bytes `0..(file_len - 32)` |
 | `24` | `8` | `magic_end` | `MAGIC_WARP_END_V1` (`WARPEND1`) |
 
+The footer is not encrypted. A reader rejects the file when its `record_count` or
+`ref_block_count` differs from the sums over the directory.
+
 ## 7. Assembly Capsules & Streaming `CapsuleDiffer`
 
 - **`PafGafAssemblyCapsule`** (`warptile-capsule/src/assembly.rs`): implements
   `warptile_core::AssemblyCapsule` with `ragc`-style Zstd level-9 contig blocks
   decompressed via `decompress_zstd_bounded(..., MAX_ASSEMBLY_CONTIG_BYTES)`
   (`512 MiB` ceiling), `PAF`/`GAF` `cg:Z:` extended CIGAR projection (`SNV`s,
-  indels, content-addressed `NovelAssemblySeq` VRS `sha512t24u` digests with
+  indels, content-addressed `NovelAssemblySeq` `sha512t24u` sequence digests with
   16-bp inline preview for insertions `>= 50 bp`, `<DEL>` + homozygous
-  `SpanningDeletionInterval`s for deletions `>= 2 bp`), and `Flagger`/`Merqury`
+  `SpanningDeletionInterval`s for deletions of any length), and `Flagger`/`Merqury`
   `HaploidQvInterval` → 4-band `ReferenceBlockInterval` mapping.
 - **`CapsuleDiffer`** (`warptile-capsule/src/differ.rs`): emits deterministically
   sorted, `64 kb` window-clipped `CapsuleDeltaEvent` streams for `diff_insert`,
@@ -351,6 +576,21 @@ into one `.blob` object for single-IOP `object_store::GetRange` reads
 Each 24-byte `BlobSlotEntry` encodes
 `callset_id: u64 | offset: u64 | length: u32 | crc32: u32`.
 
+**Dictionary packs (`WPBL\x02\x00\x00\x00`, `blob_pack_dict.rs`)** have the same
+header and slot table, followed by a shared Zstd dictionary:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| `1560` | `4` | `dict_len` (`u32`, at most `1 MiB`) |
+| `1564` | `4` | `dict_crc32` (`u32`, over the dictionary bytes) |
+| `1568` | `dict_len` | Zstd dictionary |
+| `1568 + dict_len` | `var` | Per slot: `raw_len: u32` + one Zstd frame using the dictionary |
+
+Slot `offset`, `length` and `crc32` describe the stored slot, `raw_len` prefix
+included; `raw_len <= 256 MiB`. The writer uses this layout only for `8` or more
+capsules that are all unencrypted with `MODE_FLAG_RAW_SECTIONS`, and only if it
+saves at least 5%. Otherwise it writes `WPBL\x01`.
+
 - **Collision-free `PutMode::Create` persistence**: `BlobPackManager` names every
   sealed pack `{prefix}/packs/{pack_id:020}_{uid128_hex}.blob`, where
   `uid128_hex` is a 32-char lowercase hex token from 128 bits of OS CSPRNG
@@ -362,25 +602,45 @@ Each 24-byte `BlobSlotEntry` encodes
   `rebind_pack_id` re-stamps a fresh `{new_pack_id:020}_{uid128_hex}.blob` via
   `PutMode::Create`).
 
-## 9. Durable Sharded WAL Segments (`MAGIC_WAL_V1` / `WWAL\x01\x00\x00\x00`)
+## 9. Durable Sharded WAL Segments (`MAGIC_WAL_V2` / `WWAL\x02\x00\x00\x00`)
 
 Implemented in `crates/warptile-catalog/src/{memwal,memwal_segment,frame}.rs`.
 `ShardedMemWal` shards in-flight mutations by `WalShardKey { window, stripe }`
-and persists LSN-ordered batches to `{prefix}/wal/seg_{segment_id:020}_{uid128_hex}.wal`
-strictly via `PutMode::Create`:
+and persists LSN-ordered batches strictly via `PutMode::Create` under
+`{prefix}/wal/`. The key says when a segment is live:
+
+| Key | Live if |
+| --- | --- |
+| `seg_{segment_id:020}_e{writer_epoch:010}_{uid128_hex}.wal` | referenced by the manifest, or `writer_epoch >= wal_floor_epoch` and `last_lsn > manifest.last_lsn` |
+| `seg_{segment_id:020}_flush_{uid128_hex}.wal` | referenced by the manifest |
+| `seg_{segment_id:020}_{uid128_hex}.wal` (written before V2) | as in the first row, with epoch `0` |
+
+Every segment starts with the same header:
 
 | Offset | Size | Field | Description |
 | --- | --- | --- | --- |
-| `0` | `8` | `magic` | `MAGIC_WAL_V1` (`WWAL\x01\x00\x00\x00`, alias `MAGIC_WAL_SEGMENT_V1`) |
+| `0` | `8` | `magic` | `WWAL\x02\x00\x00\x00`, or `WWAL\x01\x00\x00\x00` for V1 |
 | `8` | `8` | `segment_id` | Monotonic WAL segment identifier (`u64`) |
 | `16` | `8` | `first_lsn` | Lowest `WalEntry.lsn` in segment (`u64`, `0` if empty) |
 | `24` | `8` | `last_lsn` | Highest `WalEntry.lsn` in segment (`u64`, `0` if empty) |
 | `32` | `4` | `entry_count` | Number of serialized `WalEntry` records (`u32`) |
-| `36` | `var` | `entries` | `entry_count × (json_len: u32 | json_bytes: UTF-8 WalEntry | entry_crc32: u32)` |
+| `36` | `8` | `body_len` | Length of the decompressed body (`u64`, V2 only) |
+| `44` | `var` | `body` | V2: Zstd frame of `entry_count × (json_len: u32 \| WalEntry JSON \| has_capsule: u8 \| [capsule_len: u32 \| capsule bytes])` |
+| `36` | `var` | `entries` | V1: `entry_count × (json_len: u32 \| WalEntry JSON \| entry_crc32: u32)`, with capsules as JSON number arrays |
 | `end-4` | `4` | `segment_crc32` | IEEE CRC32 over all preceding bytes `0..(file_len - 4)` |
 
-On decode, both the outer `segment_crc32` and every per-entry `entry_crc32` are
-verified, and any entry with `lsn < first_lsn || lsn > last_lsn` is rejected.
-On engine startup, `ShardedMemWal::discover_unflushed_tail` lists `{prefix}/wal/`
-and replays any committed `.wal` segment with `last_lsn > manifest.last_lsn` so
-mutations acknowledged with `durable_wal = true` survive crashes before `flush()`.
+A `json_len` over 256 MiB or a `capsule_len` over 1 GiB is an error for writers
+and readers. On decode the `segment_crc32` (and in V1 every `entry_crc32`) is verified, and an
+entry with `lsn < first_lsn || lsn > last_lsn` is rejected. Both versions are
+read; only V2 is written.
+
+A capsule in a pack that is not sealed yet travels inline with its registration.
+When a registration fills the open pack, the pack is uploaded first and the same
+segment carries a `SealPack` record with its descriptor. `CatalogMeta` records
+carry contig kinds, `PAR`, assay scopes, QC states, the storage profile, and the
+query policy.
+
+On startup, live unreferenced segments are listed and replayed in LSN order, so
+mutations acknowledged with `durable_wal = true` survive crashes before
+`flush()`. The writer epochs that make this safe with two processes are described
+in `.planning/ADR-0002-single-writer-fencing.md`.

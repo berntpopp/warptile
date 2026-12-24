@@ -4,7 +4,7 @@
 //!
 //! | Byte | Content |
 //! | --- | --- |
-//! | `0` | high nibble: `GQ` bin (`0..=15`), low nibble: reserved (`0`) |
+//! | `0` | high nibble: `GQ` bin (`0..=15`), low nibble: `MissingQuality` bits (`GQ`, `DP`, `AD`), bit `3` reserved |
 //! | `1` | saturating `DP` (`0..=255`) |
 //! | `2..4` | `VAF` scaled to `0..=65535` (LE) |
 //! | `4..6` | hom-ref `LPL` (`LPL[0]`, LE) |
@@ -13,8 +13,10 @@
 use serde::{Deserialize, Serialize};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CapsuleVariantRecord, CoreError, GenotypeCall,
-    LocusAnchor, PartitionKind, PhaseInfo,
+    LocusAnchor, MissingQuality, PartitionKind, PhaseInfo,
 };
+
+use crate::quantized_source::QuantizedSource;
 
 /// Bytes of packed quality/likelihood fields (`GQ`, `DP`, `VAF`, `LPL`).
 pub const QUALITY_BYTES: usize = 6;
@@ -60,6 +62,8 @@ pub struct PackedQuality {
     /// Whether a distinct secondary non-reference ALT allele (`!= alt` and `!= 0`) was called
     /// (preserving multi-allelic `1/2` calls instead of degrading to `1/0`).
     pub other_alt: bool,
+    /// `GQ`, `DP`, and allele depth not reported by the source.
+    pub missing: MissingQuality,
 }
 
 /// Returns the 1-based ALT index a capsule record's `GT` refers to (`max(source_alt_index, 1)`).
@@ -170,15 +174,18 @@ pub fn decode_gt_code_with_other_alt(code: u8, other_alt: bool) -> Vec<Option<u1
     }
 }
 
-/// Computes the record's `VAF` from `alt_depth` (or `LAD`) over `DP`, scaled to `u16`.
-fn record_vaf(record: &CapsuleVariantRecord) -> u16 {
-    let alt_depth = record.alt_depth.or_else(|| {
+fn record_alt_depth(record: &CapsuleVariantRecord) -> Option<u32> {
+    record.alt_depth.or_else(|| {
         record
             .local_alleles
             .as_ref()
             .and_then(|la| la.lad.get(1).copied())
-    });
-    let (Some(ad), true) = (alt_depth, record.dp > 0) else {
+    })
+}
+
+/// Computes the record's `VAF` from `alt_depth` (or `LAD`) over `DP`, scaled to `u16`.
+fn record_vaf(record: &CapsuleVariantRecord) -> u16 {
+    let (Some(ad), true) = (record_alt_depth(record), record.dp > 0) else {
         return 0;
     };
     let scaled =
@@ -196,6 +203,10 @@ impl PackedQuality {
             .as_ref()
             .and_then(|la| la.lpl.first().copied())
             .unwrap_or(0);
+        let mut missing = record.missing;
+        // A depth above `DP` has no fraction that would give it back.
+        let depth = record_alt_depth(record).filter(|&ad| ad <= record.dp);
+        missing.set(MissingQuality::AD, depth.is_none());
         Self {
             gq_bin: gq_to_bin(record.gq),
             dp: u8::try_from(record.dp).unwrap_or(u8::MAX),
@@ -205,6 +216,7 @@ impl PackedQuality {
             phased: record.gt.phased || record.phase.phased,
             pass: record_passes(record),
             other_alt: has_secondary_alt(&record.gt, alt),
+            missing,
         }
     }
 
@@ -223,7 +235,8 @@ impl PackedQuality {
         if self.other_alt {
             gt_byte |= GT_FLAG_OTHER_ALT;
         }
-        [(self.gq_bin & 0x0F) << 4, self.dp, v0, v1, l0, l1, gt_byte]
+        let q0 = ((self.gq_bin & 0x0F) << 4) | (self.missing.bits() & 0x07);
+        [q0, self.dp, v0, v1, l0, l1, gt_byte]
     }
 
     /// Parses [`PACKED_QUALITY_BYTES`] bytes.
@@ -232,7 +245,7 @@ impl PackedQuality {
     /// Returns [`CoreError::Codec`] if reserved bits are set or the genotype code is invalid.
     pub fn from_bytes(bytes: [u8; PACKED_QUALITY_BYTES]) -> Result<Self, CoreError> {
         let [q0, dp, v0, v1, l0, l1, gt_byte] = bytes;
-        if q0 & 0x0F != 0 || gt_byte & 0x80 != 0 {
+        if q0 & 0x08 != 0 || gt_byte & 0x80 != 0 {
             return Err(CoreError::Codec("reserved quantized bits set".to_owned()));
         }
         let gt_code = gt_byte & 0x0F;
@@ -250,6 +263,7 @@ impl PackedQuality {
             phased: gt_byte & GT_FLAG_PHASED != 0,
             pass: gt_byte & GT_FLAG_PASS != 0,
             other_alt: gt_byte & GT_FLAG_OTHER_ALT != 0,
+            missing: MissingQuality::from_bits_truncate(q0 & 0x07),
         })
     }
 
@@ -283,7 +297,7 @@ impl PackedQuality {
 }
 
 /// One Quantized Biobank call: full allele identity plus [`PackedQuality`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuantizedCall {
     /// Universal allele identifier.
     pub allele_uid: AlleleUid,
@@ -295,18 +309,23 @@ pub struct QuantizedCall {
     pub flags: AlleleFlags,
     /// Packed quality/genotype state.
     pub quality: PackedQuality,
+    /// Source line and alleles, where they are not the plain ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Box<QuantizedSource>>,
 }
 
 impl QuantizedCall {
     /// Quantizes a lossless record.
     #[must_use]
     pub fn from_record(record: &CapsuleVariantRecord) -> Self {
+        let quality = PackedQuality::from_record(record);
         Self {
             allele_uid: record.allele_uid,
             anchor: record.anchor.clone(),
             payload: record.payload.clone(),
             flags: record.flags,
-            quality: PackedQuality::from_record(record),
+            quality,
+            source: QuantizedSource::of(record, quality).map(Box::new),
         }
     }
 
@@ -322,13 +341,16 @@ impl QuantizedCall {
         let q = self.quality;
         let dp = u32::from(q.dp);
         let alt_depth = (u64::from(q.vaf) * u64::from(dp) + 32_767) / 65_535;
+        // Only the fraction of the depth is stored, which says nothing without a depth.
+        let has_alt_depth = dp > 0 && !q.missing.contains(MissingQuality::AD);
+        let source = self.source.as_deref();
         CapsuleVariantRecord {
             allele_uid: self.allele_uid,
             anchor: self.anchor.clone(),
             payload: self.payload.clone(),
             flags: self.flags,
             partition,
-            gt: q.genotype(),
+            gt: source.map_or_else(|| q.genotype(), |s| s.gt.clone()),
             phase: PhaseInfo {
                 phased: q.phased,
                 ..PhaseInfo::default()
@@ -340,17 +362,18 @@ impl QuantizedCall {
             },
             gq: q.gq(),
             dp,
-            alt_depth: Some(u32::try_from(alt_depth).unwrap_or(dp)),
+            alt_depth: has_alt_depth.then(|| u32::try_from(alt_depth).unwrap_or(dp)),
             somatic_vaf: None,
             heteroplasmy: None,
             local_alleles: None,
-            source_alt_index: 1,
+            source_alt_index: source.map_or(1, |s| s.source_alt_index),
             record_id: None,
             qual: None,
             m5mc: None,
             m5hmc: None,
             ploidy_override: None,
-            ext_tags: Vec::new(),
+            missing: q.missing - MissingQuality::AD,
+            ext_tags: source.map(|s| s.tags.clone()).unwrap_or_default(),
         }
     }
 }
@@ -361,7 +384,7 @@ mod tests {
         GT_FLAG_OTHER_ALT, PackedQuality, bin_to_gq, decode_gt_code, decode_gt_code_with_other_alt,
         encode_gt_code, gq_to_bin, has_secondary_alt,
     };
-    use warptile_core::GenotypeCall;
+    use warptile_core::{GenotypeCall, MissingQuality};
 
     #[test]
     fn gq_bins_preserve_band_thresholds() {
@@ -397,6 +420,7 @@ mod tests {
             phased: true,
             pass: true,
             other_alt: true,
+            missing: MissingQuality::empty(),
         };
         let wire = pq.to_bytes();
         assert_ne!(wire[6] & GT_FLAG_OTHER_ALT, 0);

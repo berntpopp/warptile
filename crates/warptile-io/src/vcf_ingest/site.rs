@@ -1,83 +1,132 @@
-//! Site-level `VCF`/`BCF` context extraction, `GVCF` `<NON_REF>`/`<*>` ALT partitioning, and
-//! once-per-site `AlleleUid` precomputation shared between `RecordBuf` and parallel bulk ingest.
+//! Site-level `VCF` line staging: strict fixed-column validation, `GVCF` `<NON_REF>`/`<*>` ALT
+//! partitioning, allele trimming, and once-per-site `AlleleUid` precomputation.
 
-use noodles::vcf;
+use std::collections::BTreeSet;
+
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, ContigId, CoreError, ExtTagValue, LocusAnchor, SvClaim,
+    AlleleFlags, AllelePayload, AlleleUid, AlleleUidHashSet, ContigId, ContigPloidyKind, CoreError,
+    ExtTagValue, LocusAnchor, SvClaim, normalize_linear_allele,
 };
 
 use super::VcfIngestOptions;
+use super::notes::RepeatedAlleles;
+use super::own_calls::OpenBlocks;
 use super::sv::{
     SymbolicSvInput, build_symbolic_sv_allele, compute_linear_allele_flags, is_gvcf_symbolic_alt,
     is_symbolic_sv_alt, normalize_alt_bytes,
 };
 use crate::contig::ContigRegistry;
-use crate::vcf_tags::{
-    INFO_EXT_PREFIX, STANDARD_INFO_KEYS, info_val_f64, info_val_i32, info_val_mod_u8, info_val_str,
-    info_val_to_ext, info_val_u32, parse_svclaim_str,
-};
+use crate::site_list::ListedSite;
 
-/// Tracks the previous locus seen during streaming ingest so co-located VCF lines receive distinct
-/// `WARP:LINE_ID` tags and monotonic site ordinals without inflating single-line biallelic records.
+/// Sequential state across the lines of one file: contig order, co-located line tagging, and the
+/// furthest position covered so far.
 #[derive(Debug, Default)]
 pub(super) struct IngestStreamState {
     last_locus: Option<(ContigId, u32)>,
+    finished_contigs: BTreeSet<ContigId>,
     next_line_id: i64,
     site_ordinal: u32,
+    /// `(contig, end)` of the furthest trimmed call position seen beyond its line's `POS`.
+    shifted_end: Option<(ContigId, u32)>,
+    pub(super) repeated: RepeatedAlleles,
+    pub(super) open_blocks: OpenBlocks,
 }
 
 impl IngestStreamState {
-    pub(super) fn tag_for_locus(
+    /// Fills [`SiteContext::bridge_floor`]; call once per line in file order.
+    pub(super) fn note_call_positions(&mut self, site: &mut SiteContext) {
+        let prior = self
+            .shifted_end
+            .filter(|(contig, _)| *contig == site.contig)
+            .map_or(0, |(_, end)| end);
+        site.bridge_floor = prior;
+        if let Some(&last) = site.call_positions.last()
+            && last > site.pos_0based
+        {
+            self.shifted_end = Some((site.contig, prior.max(last.saturating_add(1))));
+        }
+    }
+
+    /// Checks coordinate order and returns the `WARP:LINE_ID` tag and site ordinal of a line.
+    ///
+    /// Co-located lines receive distinct tags; single-line biallelic records need none.
+    fn advance(
         &mut self,
         contig: ContigId,
         pos_0based: u32,
         real_alt_count: usize,
-    ) -> (Option<i64>, u32) {
+    ) -> Result<(Option<i64>, u32), CoreError> {
         self.next_line_id = self.next_line_id.saturating_add(1);
         let same_as_prev = self.last_locus == Some((contig, pos_0based));
+        if let Some((last_contig, last_pos)) = self.last_locus {
+            if last_contig == contig && pos_0based < last_pos {
+                return Err(unsorted(&format!(
+                    "POS {} follows POS {}",
+                    u64::from(pos_0based) + 1,
+                    u64::from(last_pos) + 1
+                )));
+            }
+            if last_contig != contig {
+                self.finished_contigs.insert(last_contig);
+                if self.finished_contigs.contains(&contig) {
+                    return Err(unsorted("the contig's records are not contiguous"));
+                }
+            }
+        }
         if !same_as_prev {
             self.site_ordinal = self.site_ordinal.saturating_add(1);
             self.last_locus = Some((contig, pos_0based));
         }
-        let tag = if same_as_prev || real_alt_count > 1 {
-            Some(self.next_line_id)
-        } else {
-            None
-        };
-        (tag, self.site_ordinal)
+        let tag = (same_as_prev || real_alt_count > 1).then_some(self.next_line_id);
+        Ok((tag, self.site_ordinal))
     }
+}
+
+fn unsorted(what: &str) -> CoreError {
+    CoreError::Codec(format!(
+        "file is not coordinate-sorted ({what}); sort it with `bcftools sort`"
+    ))
 }
 
 pub(super) struct PrecomputedAlt {
     pub(super) alt_str: String,
     pub(super) alt_idx_1based: u16,
     pub(super) is_sym_sv: bool,
-    pub(super) alt_bases: Vec<u8>,
     pub(super) anchor: LocusAnchor,
     pub(super) payload: AllelePayload,
     pub(super) flags: AlleleFlags,
     pub(super) allele_uid: AlleleUid,
+    /// Trimmed 0-based position, where the allele is counted.
+    pub(super) pos_0based: u32,
+    /// `POS:REF:ALT` of the source line when trimming changed the allele.
+    pub(super) source_tag: Option<String>,
 }
 
 pub(super) struct SiteContext {
     pub(super) contig: ContigId,
+    pub(super) contig_kind: ContigPloidyKind,
     pub(super) pos_0based: u32,
     pub(super) site_ordinal: u32,
     pub(super) ref_bases: Vec<u8>,
     pub(super) alts: Vec<String>,
     pub(super) real_alts: Vec<String>,
     pub(super) precomputed_alts: Vec<PrecomputedAlt>,
+    /// Runs that end before this position must not be bridged: an earlier line was evidence at a
+    /// trimmed position beyond its own `POS`.
+    pub(super) bridge_floor: u32,
+    /// Ascending trimmed positions of the line's alleles: where its genotypes are evidence.
+    pub(super) call_positions: Vec<u32>,
     pub(super) gvcf_non_ref: Option<String>,
-    pub(super) old_to_new_allele: Option<Vec<Option<u16>>>,
+    pub(super) old_to_new_allele: Option<Vec<u16>>,
     pub(super) effective_total_alts: u16,
     pub(super) line_tag: Option<i64>,
     pub(super) filter: Vec<String>,
     pub(super) record_id: Option<String>,
     pub(super) qual: Option<f32>,
     pub(super) info_end: Option<u32>,
+    /// `INFO/DP`, kept only when the file has a single sample it can describe.
     pub(super) info_dp: Option<u32>,
-    pub(super) info_svlen: Option<i32>,
-    pub(super) info_af: Option<f64>,
+    pub(super) info_svlen: Vec<Option<i32>>,
     pub(super) info_svtype: Option<String>,
     pub(super) info_svclaim: Option<SvClaim>,
     pub(super) info_somatic: bool,
@@ -87,256 +136,325 @@ pub(super) struct SiteContext {
     pub(super) is_mito: bool,
 }
 
-pub(super) fn extract_site_context(
-    record: &vcf::variant::RecordBuf,
-    options: &VcfIngestOptions,
+impl SiteContext {
+    /// `true` when the line only asserts reference (`ALT=.` or nothing but `<NON_REF>`/`<*>`).
+    pub(super) fn is_reference_only(&self) -> bool {
+        self.real_alts.is_empty()
+    }
+
+    /// `true` for the reference block of a gVCF, as opposed to a single site without `ALT`.
+    pub(super) const fn is_block_record(&self) -> bool {
+        self.real_alts.is_empty() && (self.info_end.is_some() || !self.alts.is_empty())
+    }
+
+    /// The fixed columns for the site list, with the alleles in the order their numbers have in
+    /// records.
+    pub(super) fn listed(&self, phased_ref: bool) -> ListedSite {
+        let alts = self.real_alts.iter().chain(&self.gvcf_non_ref);
+        ListedSite {
+            contig: self.contig,
+            pos_0based: self.pos_0based,
+            record_id: self.record_id.clone(),
+            ref_bases: String::from_utf8_lossy(&self.ref_bases).into_owned(),
+            alts: alts.cloned().map(Some).collect(),
+            qual: self.qual,
+            filter: (!self.filter.is_empty()).then(|| self.filter.join(";")),
+            end: self.info_end,
+            phased_ref,
+        }
+    }
+
+    /// Number that the allele with source number `n` has in records.
+    pub(super) fn stored_allele(&self, n: u16) -> u16 {
+        let map = self.old_to_new_allele.as_ref();
+        map.and_then(|m| m.get(usize::from(n)).copied())
+            .unwrap_or(n)
+    }
+
+    /// `SVLEN` of the 1-based allele `alt`; a single value applies to every allele.
+    pub(super) fn svlen(&self, alt_1based: u16) -> Option<i32> {
+        match self.info_svlen.as_slice() {
+            [one] => *one,
+            many => many
+                .get(usize::from(alt_1based).saturating_sub(1))
+                .copied()
+                .flatten(),
+        }
+    }
+
+    /// Exclusive end of the reference block a reference-only line describes.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] when `INFO/END` precedes `POS`.
+    pub(super) fn ref_block_end(&self, format_len: Option<u32>) -> Result<u32, CoreError> {
+        if let Some(len) = format_len.filter(|&l| l > 0) {
+            return Ok(self.pos_0based.saturating_add(len));
+        }
+        if let Some(end) = self.info_end {
+            if end <= self.pos_0based {
+                return Err(CoreError::Codec(format!(
+                    "INFO/END {end} precedes POS {}",
+                    u64::from(self.pos_0based) + 1
+                )));
+            }
+            return Ok(end);
+        }
+        let ref_len = u32::try_from(self.ref_bases.len()).unwrap_or(u32::MAX);
+        Ok(self.pos_0based.saturating_add(ref_len))
+    }
+}
+
+/// The unparsed remainder of a staged line.
+pub(super) struct StagedLine<'a> {
+    pub(super) site: SiteContext,
+    pub(super) info_str: &'a str,
+    pub(super) format_str: Option<&'a str>,
+    pub(super) sample_tail: Option<&'a str>,
+}
+
+/// Validates the fixed columns of one data line and advances the sequential contig/site state.
+pub(super) fn stage_line<'a>(
+    line: &'a str,
     state: &mut IngestStreamState,
     contigs: &mut ContigRegistry,
-) -> Result<SiteContext, CoreError> {
-    let contig = contigs.register(record.reference_sequence_name())?;
-    let is_mito = contigs.is_mitochondrial(contig);
-    let pos_1based = record
-        .variant_start()
-        .map(usize::from)
-        .ok_or_else(|| CoreError::Codec("VCF record missing POS".to_owned()))?;
-    let pos_0based =
-        u32::try_from(pos_1based.saturating_sub(1)).map_err(|_| CoreError::IntegerOverflow {
-            context: "VCF POS (u32)",
-        })?;
-    let ref_bases = record.reference_bases().as_bytes().to_ascii_uppercase();
-    let alts: Vec<String> = record
-        .alternate_bases()
-        .as_ref()
-        .iter()
-        .filter_map(Clone::clone)
-        .collect();
+) -> Result<StagedLine<'a>, CoreError> {
+    let mut cols = line.splitn(10, '\t');
+    let chrom = next_col(&mut cols, "CHROM")?;
+    let pos_str = next_col(&mut cols, "POS")?;
+    let id_str = next_col(&mut cols, "ID")?;
+    let ref_str = next_col(&mut cols, "REF")?;
+    let alt_str = next_col(&mut cols, "ALT")?;
+    let qual_str = next_col(&mut cols, "QUAL")?;
+    let filter_str = next_col(&mut cols, "FILTER")?;
+    let info_str = next_col(&mut cols, "INFO")?;
+    let format_str = cols.next();
+    let sample_tail = cols.next();
+
+    if chrom.contains(' ') {
+        return Err(CoreError::Codec(format!("invalid CHROM '{chrom}'")));
+    }
+    let pos_1based: u32 = pos_str
+        .parse()
+        .map_err(|e| CoreError::Codec(format!("invalid POS '{pos_str}': {e}")))?;
+    let pos_0based = pos_1based
+        .checked_sub(1)
+        .ok_or_else(|| CoreError::Codec("POS 0 (telomere) records are not supported".to_owned()))?;
+    if !ref_str.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(CoreError::Codec(format!("invalid REF '{ref_str}'")));
+    }
+    let contig = contigs.register(chrom)?;
+    let ref_bases = ref_str.as_bytes().to_ascii_uppercase();
+    let alts = parse_alts(alt_str)?;
     let (real_alts, gvcf_non_ref, old_to_new_allele, effective_total_alts) =
         partition_gvcf_alts(&alts)?;
-    let (line_tag, site_ordinal) = state.tag_for_locus(contig, pos_0based, real_alts.len());
+    let (line_tag, site_ordinal) = state.advance(contig, pos_0based, real_alts.len())?;
 
-    let filter: Vec<String> = if record.filters().is_pass() {
-        vec!["PASS".to_owned()]
+    let filter: Vec<String> = if filter_str == "." {
+        Vec::new()
     } else {
-        record.filters().as_ref().iter().cloned().collect()
+        filter_str.split(';').map(str::to_owned).collect()
     };
-    let record_id = if record.ids().as_ref().is_empty() {
+    let qual = if qual_str == "." {
         None
     } else {
         Some(
-            record
-                .ids()
-                .as_ref()
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(";"),
+            qual_str
+                .parse::<f32>()
+                .map_err(|e| CoreError::Codec(format!("invalid QUAL '{qual_str}': {e}")))?,
         )
     };
-    let mut ctx = SiteContext {
+    let site = SiteContext {
         contig,
+        contig_kind: contigs.ploidy_kind(contig),
         pos_0based,
         site_ordinal,
         ref_bases,
         alts,
         real_alts,
         precomputed_alts: Vec::new(),
+        bridge_floor: 0,
+        call_positions: Vec::new(),
         gvcf_non_ref,
         old_to_new_allele,
         effective_total_alts,
         line_tag,
         filter,
-        record_id,
-        qual: record.quality_score(),
+        record_id: (id_str != ".").then(|| id_str.to_owned()),
+        qual,
         info_end: None,
         info_dp: None,
-        info_svlen: None,
-        info_af: None,
+        info_svlen: Vec::new(),
         info_svtype: None,
         info_svclaim: None,
         info_somatic: false,
         info_m5mc: None,
         info_m5hmc: None,
         info_ext_tags: Vec::new(),
-        is_mito,
+        is_mito: contigs.is_mitochondrial(contig),
     };
-    parse_site_info(record.info(), options.strip_cohort_info, &mut ctx);
-    ctx.precomputed_alts = precompute_site_alts(&ctx, options)?;
-    Ok(ctx)
+    Ok(StagedLine {
+        site,
+        info_str,
+        format_str,
+        sample_tail,
+    })
 }
 
+fn next_col<'a>(cols: &mut std::str::SplitN<'a, char>, name: &str) -> Result<&'a str, CoreError> {
+    cols.next()
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| CoreError::Codec(format!("missing {name} column")))
+}
+
+/// Parses `ALT`; a missing allele (`.`) means the line has no alternate allele.
+fn parse_alts(alt_str: &str) -> Result<Vec<String>, CoreError> {
+    if alt_str == "." {
+        return Ok(Vec::new());
+    }
+    let alts: Vec<String> = alt_str.split(',').map(str::to_owned).collect();
+    let bad = |a: &String| {
+        a.is_empty() || a == "." || a.bytes().any(|b| b.is_ascii_whitespace() || !b.is_ascii())
+    };
+    if alts.iter().any(bad) {
+        return Err(CoreError::Codec(format!("invalid ALT '{alt_str}'")));
+    }
+    Ok(alts)
+}
+
+/// Resolves every real `ALT` to its trimmed allele and fills `call_positions`.
 pub(super) fn precompute_site_alts(
-    site: &SiteContext,
+    site: &mut SiteContext,
     options: &VcfIngestOptions,
-) -> Result<Vec<PrecomputedAlt>, CoreError> {
+) -> Result<(), CoreError> {
     let mut out = Vec::with_capacity(site.real_alts.len());
     for (idx_0, alt_str) in site.real_alts.iter().enumerate() {
         let alt_idx_1based =
             u16::try_from(idx_0.saturating_add(1)).map_err(|_| CoreError::IntegerOverflow {
                 context: "VCF ALT index (u16)",
             })?;
-        let (is_sym_sv, alt_bases, anchor, payload, flags) = resolve_alt_allele(site, alt_str)?;
-        let allele_uid = AlleleUid::compute(options.coord_system, &anchor, &payload);
-        out.push(PrecomputedAlt {
-            alt_str: alt_str.clone(),
-            alt_idx_1based,
-            is_sym_sv,
-            alt_bases,
-            anchor,
-            payload,
-            flags,
-            allele_uid,
-        });
+        out.push(resolve_alt_allele(site, alt_str, alt_idx_1based, options)?);
     }
-    Ok(out)
+    let mut names = AlleleUidHashSet::default();
+    if out.len() > 1
+        && let Some(twice) = out.iter().find(|a| !names.insert(a.allele_uid))
+    {
+        return Err(CoreError::Codec(format!(
+            "ALT lists the allele '{}' twice",
+            twice.alt_str
+        )));
+    }
+    let mut positions: Vec<u32> = out.iter().map(|a| a.pos_0based).collect();
+    if positions.is_empty() {
+        positions.push(site.pos_0based);
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    site.call_positions = positions;
+    site.precomputed_alts = out;
+    Ok(())
 }
 
-pub(super) type PartitionedAlts = (Vec<String>, Option<String>, Option<Vec<Option<u16>>>, u16);
+type PartitionedAlts = (Vec<String>, Option<String>, Option<Vec<u16>>, u16);
 
-pub(super) fn partition_gvcf_alts(alts: &[String]) -> Result<PartitionedAlts, CoreError> {
-    let mut real_alts = Vec::with_capacity(alts.len());
-    let mut gvcf_non_ref: Option<String> = None;
-    let mut gvcf_positions = Vec::new();
-    for (idx, alt) in alts.iter().enumerate() {
-        if is_gvcf_symbolic_alt(alt) {
-            if gvcf_non_ref.is_none() {
-                gvcf_non_ref = Some(alt.clone());
-            }
-            gvcf_positions.push(idx);
-        } else {
-            real_alts.push(alt.clone());
-        }
-    }
-    let real_ct = u16::try_from(real_alts.len()).map_err(|_| CoreError::IntegerOverflow {
+/// Splits off `<NON_REF>`/`<*>` and, when it is not last, maps source allele numbers to an order
+/// with the real alleles first.
+fn partition_gvcf_alts(alts: &[String]) -> Result<PartitionedAlts, CoreError> {
+    let overflow = |_| CoreError::IntegerOverflow {
         context: "VCF ALT count (u16)",
-    })?;
-    let gvcf_slot = u16::from(!real_alts.is_empty() && gvcf_non_ref.is_some());
-    let effective_total_alts =
-        real_ct
-            .checked_add(gvcf_slot)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "VCF effective ALT count (u16)",
-            })?;
-
-    let needs_remap = !real_alts.is_empty()
-        && !gvcf_positions.is_empty()
-        && (gvcf_positions.len() > 1 || gvcf_positions.first().copied() != Some(alts.len() - 1));
-    let remap = if needs_remap {
-        let mut map = Vec::with_capacity(alts.len().saturating_add(1));
-        map.push(Some(0));
-        let mut next_real: u16 = 1;
-        let trailing_gvcf_idx = real_ct.saturating_add(1);
-        for alt in alts {
-            if is_gvcf_symbolic_alt(alt) {
-                map.push(Some(trailing_gvcf_idx));
-            } else {
-                map.push(Some(next_real));
-                next_real = next_real.saturating_add(1);
-            }
-        }
-        Some(map)
-    } else {
-        None
     };
-    Ok((real_alts, gvcf_non_ref, remap, effective_total_alts))
-}
-
-fn parse_site_info(
-    info: &vcf::variant::record_buf::Info,
-    strip_cohort_info: bool,
-    ctx: &mut SiteContext,
-) {
-    let keep_ext = !strip_cohort_info;
-    for (key, opt_val) in info.keys().zip(info.values()) {
-        let k = key.as_str();
-        let Some(val) = opt_val else {
-            continue;
-        };
-        match k {
-            "END" => {
-                ctx.info_end = info_val_u32(val);
-                if keep_ext {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}END"), info_val_to_ext(val)));
-                }
-            }
-            "DP" => {
-                ctx.info_dp = info_val_u32(val);
-                if keep_ext {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}DP"), info_val_to_ext(val)));
-                }
-            }
-            "SVLEN" => {
-                ctx.info_svlen = info_val_i32(val);
-                if keep_ext {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}SVLEN"), info_val_to_ext(val)));
-                }
-            }
-            "AF" => {
-                ctx.info_af = info_val_f64(val);
-                if keep_ext {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}AF"), info_val_to_ext(val)));
-                }
-            }
-            "SVTYPE" => {
-                ctx.info_svtype = info_val_str(val);
-                if keep_ext {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}SVTYPE"), info_val_to_ext(val)));
-                }
-            }
-            "SVCLAIM" => {
-                ctx.info_svclaim = info_val_str(val).as_deref().and_then(parse_svclaim_str);
-                if keep_ext {
-                    ctx.info_ext_tags
-                        .push((format!("{INFO_EXT_PREFIX}SVCLAIM"), info_val_to_ext(val)));
-                }
-            }
-            "SOMATIC" => ctx.info_somatic = true,
-            "M5mC" | "M5MC" => ctx.info_m5mc = info_val_mod_u8(val),
-            "M5hmC" | "M5HMC" => ctx.info_m5hmc = info_val_mod_u8(val),
-            _ if keep_ext && !STANDARD_INFO_KEYS.contains(&k) => {
-                ctx.info_ext_tags
-                    .push((format!("{INFO_EXT_PREFIX}{k}"), info_val_to_ext(val)));
-            }
-            _ => {}
-        }
+    let real_alts: Vec<String> = alts
+        .iter()
+        .filter(|a| !is_gvcf_symbolic_alt(a))
+        .cloned()
+        .collect();
+    let symbolic: Vec<&String> = alts.iter().filter(|a| is_gvcf_symbolic_alt(a)).collect();
+    if symbolic.len() > 1 {
+        return Err(CoreError::Codec(
+            "ALT lists more than one of <NON_REF> and <*>".to_owned(),
+        ));
     }
+    let gvcf_non_ref = symbolic.first().map(|a| (*a).clone());
+    let real_ct = u16::try_from(real_alts.len()).map_err(overflow)?;
+    let has_trailing = !real_alts.is_empty() && gvcf_non_ref.is_some();
+    let total = u16::try_from(real_alts.len() + usize::from(has_trailing)).map_err(overflow)?;
+    let is_last = alts.last().is_some_and(|a| is_gvcf_symbolic_alt(a));
+    let remap = (has_trailing && !is_last).then(|| {
+        let mut next_real = 0_u16;
+        std::iter::once(0)
+            .chain(alts.iter().map(|alt| {
+                if is_gvcf_symbolic_alt(alt) {
+                    real_ct.saturating_add(1)
+                } else {
+                    next_real = next_real.saturating_add(1);
+                    next_real
+                }
+            }))
+            .collect()
+    });
+    Ok((real_alts, gvcf_non_ref, remap, total))
 }
 
 fn resolve_alt_allele(
     site: &SiteContext,
     alt_str: &str,
-) -> Result<(bool, Vec<u8>, LocusAnchor, AllelePayload, AlleleFlags), CoreError> {
+    alt_idx_1based: u16,
+    options: &VcfIngestOptions,
+) -> Result<PrecomputedAlt, CoreError> {
+    let source_bases = normalize_alt_bytes(alt_str);
     let is_sym_sv = is_symbolic_sv_alt(alt_str);
-    let alt_bases = normalize_alt_bytes(alt_str);
-    if is_sym_sv {
+    let (pos_0based, anchor, payload, flags) = if is_sym_sv {
         let (anchor, payload, flags) = build_symbolic_sv_allele(&SymbolicSvInput {
             contig: site.contig,
             pos_0based: site.pos_0based,
             ref_bases: &site.ref_bases,
             alt_str,
             info_end: site.info_end,
-            info_svlen: site.info_svlen,
+            info_svlen: site.svlen(alt_idx_1based),
             info_svtype: site.info_svtype.as_deref(),
             info_svclaim: site.info_svclaim,
         });
-        return Ok((true, alt_bases, anchor, payload, flags));
-    }
-    let ref_len = u32::try_from(site.ref_bases.len()).map_err(|_| CoreError::IntegerOverflow {
-        context: "VCF REF length (u32)",
-    })?;
-    let anchor = LocusAnchor::Linear {
-        contig: site.contig,
-        pos_0based: site.pos_0based,
-        ref_len,
+        (site.pos_0based, anchor, payload, flags)
+    } else {
+        let (pos, ref_bases, alt_bases) =
+            normalize_linear_allele(site.pos_0based, &site.ref_bases, &source_bases);
+        if ref_bases == alt_bases {
+            return Err(CoreError::Codec(format!(
+                "ALT '{alt_str}' is identical to REF"
+            )));
+        }
+        let ref_len = u32::try_from(ref_bases.len()).map_err(|_| CoreError::IntegerOverflow {
+            context: "VCF REF length (u32)",
+        })?;
+        let anchor = LocusAnchor::Linear {
+            contig: site.contig,
+            pos_0based: pos,
+            ref_len,
+        };
+        let flags = compute_linear_allele_flags(pos, &ref_bases, &alt_bases, alt_str);
+        let payload = AllelePayload::LinearAlt {
+            ref_bases,
+            alt_bases,
+        };
+        (pos, anchor, payload, flags)
     };
-    let payload = AllelePayload::LinearAlt {
-        ref_bases: site.ref_bases.clone(),
-        alt_bases: alt_bases.clone(),
-    };
-    let flags = compute_linear_allele_flags(site.pos_0based, &site.ref_bases, &alt_bases, alt_str);
-    Ok((false, alt_bases, anchor, payload, flags))
+    let trimmed = matches!(&payload, AllelePayload::LinearAlt { ref_bases, .. }
+        if ref_bases.len() != site.ref_bases.len());
+    let source_tag = trimmed.then(|| {
+        format!(
+            "{}:{}:{alt_str}",
+            u64::from(site.pos_0based) + 1,
+            String::from_utf8_lossy(&site.ref_bases)
+        )
+    });
+    Ok(PrecomputedAlt {
+        alt_str: alt_str.to_owned(),
+        alt_idx_1based,
+        is_sym_sv,
+        allele_uid: AlleleUid::compute(options.coord_system, &anchor, &payload),
+        anchor,
+        payload,
+        flags,
+        pos_0based,
+        source_tag,
+    })
 }

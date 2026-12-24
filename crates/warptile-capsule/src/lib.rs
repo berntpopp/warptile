@@ -14,6 +14,7 @@ pub mod assembly;
 pub mod chunk;
 pub mod cigar;
 pub mod crypto;
+mod decode_limit;
 pub mod differ;
 pub mod format;
 mod group;
@@ -21,12 +22,17 @@ mod group_v2;
 mod group_v2_lossless;
 mod group_v2_quant;
 pub mod header_store;
+mod keyring_disk;
 mod keyring_file;
 mod keyring_mem;
+#[cfg(test)]
+mod mutation_tests;
 pub mod quantize;
+mod quantized_source;
 pub mod reader;
 pub mod record_codec;
 mod section;
+mod site_calls;
 mod uid_cache;
 mod wire_ext;
 pub mod writer;
@@ -41,20 +47,26 @@ pub use crypto::{
     MAGIC_WARPENC_V1, WARPENC_MAGIC, open_envelope, open_envelope_with_aad, seal_envelope,
     seal_envelope_with_aad,
 };
+pub use decode_limit::{
+    COPY_RATIO, DECODE_FLOOR_BYTES, DECODE_RATIO, FREE_COPY_BYTES, MAX_COPIED_GROUP_BYTES,
+    MAX_DECODED_GROUP_BYTES,
+};
 pub use differ::{
     CapsuleDiffer, MIN_SPANNING_DELETION_BP, canonical_event_key, clip_to_windows,
     linear_spanning_deletion, record_spanning_deletion,
 };
 pub use format::{
     CapsuleContigData, CapsuleHeader, CapsuleMode, ContigDirectoryEntry, GRAPH_CONTIG,
-    MAX_ASSEMBLY_CONTIG_BYTES, MAX_SECTION_BYTES, MODE_FLAG_RAW_SECTIONS, MetadataSection,
-    WarpCapsuleData, WarpFooter, record_contig,
+    MAX_ASSEMBLY_CONTIG_BYTES, MAX_SECTION_BYTES, MODE_FLAG_ENCRYPTED, MODE_FLAG_HEADER_BOUND,
+    MODE_FLAG_RAW_SECTIONS, MetadataSection, WarpCapsuleData, WarpFooter, record_contig,
 };
 pub use header_store::{
     CallsetProvenanceDiff, HeaderLinePatch, HeaderTemplateStore, VcfHeaderTemplate,
     reconstruct_header, split_vcf_header,
 };
 pub use quantize::{GT_FLAG_OTHER_ALT, PackedQuality, QuantizedCall};
-pub use reader::WarpCapsuleReader;
+pub use quantized_source::QuantizedSource;
+pub use reader::{CapsuleOpenOptions, WarpCapsuleReader};
+pub use site_calls::{SiteCall, SiteCallIter, SiteCalls};
 pub use uid_cache::{UidCacheStats, reset_thread_uid_cache_stats, thread_uid_cache_stats};
 pub use writer::WarpCapsuleWriter;

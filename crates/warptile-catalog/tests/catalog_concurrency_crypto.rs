@@ -89,6 +89,7 @@ fn snv_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -139,7 +140,9 @@ async fn concurrent_two_engine_writers_disjoint_stripes_cas_rebase_and_same_stri
 
     // Engine A mutates Stripe 0 (local pack_id = 0, SuperTile group 0 offset 0).
     let sa = subj(0, 11);
-    eng_a.register_subject_karyotype(sa, SexKaryotype::XY);
+    eng_a
+        .register_subject_karyotype(sa, SexKaryotype::XY)
+        .unwrap();
     let mut sub_a = CallsetSubmission::new(
         CallsetId(101),
         sa,
@@ -158,7 +161,9 @@ async fn concurrent_two_engine_writers_disjoint_stripes_cas_rebase_and_same_stri
 
     // Engine B mutates Stripe 1 (ALSO initially local pack_id = 0, SAME SuperTile group 0 offset 1!).
     let sb = subj(1, 22);
-    eng_b.register_subject_karyotype(sb, SexKaryotype::XX);
+    eng_b
+        .register_subject_karyotype(sb, SexKaryotype::XX)
+        .unwrap();
     let mut sub_b = CallsetSubmission::new(
         CallsetId(202),
         sb,
@@ -271,7 +276,7 @@ async fn durable_wal_crash_recovery_reopen_before_explicit_flush() {
         let mut eng = WarptileEngine::open_local(dir.path(), EngineConfig::default())
             .await
             .unwrap();
-        eng.register_subject_karyotype(s, SexKaryotype::XY);
+        eng.register_subject_karyotype(s, SexKaryotype::XY).unwrap();
 
         let mut v1 = CallsetSubmission::new(
             CallsetId(10),
@@ -390,8 +395,10 @@ async fn envelope_cryptor_gdpr_shred_scrubs_wal_wtl_karyotypes_and_gc_cleans_blo
     let victim_allele = snv_uid(CHR1, pos, b"C");
     let keeper_allele = snv_uid(CHR1, pos, b"G");
 
-    eng.register_subject_karyotype(victim, SexKaryotype::XY);
-    eng.register_subject_karyotype(keeper, SexKaryotype::XX);
+    eng.register_subject_karyotype(victim, SexKaryotype::XY)
+        .unwrap();
+    eng.register_subject_karyotype(keeper, SexKaryotype::XX)
+        .unwrap();
 
     let secret_marker = b"PLAINTEXT_PATIENT_42_GENOMIC_CAPSULE_MARKER";
     let mut cv = CallsetSubmission::new(
@@ -553,6 +560,7 @@ async fn header_dedup_delete_reingest_and_mappability_qc() {
         band: CallabilityBand::Band3HighPass,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     });
     eng.ingest_callset(c2).await.unwrap();
     assert!(

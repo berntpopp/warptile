@@ -11,3 +11,4 @@
 **/*.psam
 **/*.puffin
 .DS_Store
+__pycache__/

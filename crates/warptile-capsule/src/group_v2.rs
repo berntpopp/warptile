@@ -18,13 +18,14 @@ use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, LocusAnchor,
 };
 
+use crate::decode_limit::DecodeBudget;
 use crate::format::CapsuleMode;
-use crate::group::{DecodedGroup, GroupInput, GroupRecords};
+use crate::group::{DecodedGroup, GroupInput, GroupRecords, table_ref};
 use crate::group_v2_lossless::{decode_lossless_lanes, encode_lossless_lanes};
 use crate::group_v2_quant::{
-    decode_quantized_lanes, decode_ref_blocks_v2, decode_spanning_and_witnesses,
-    encode_quantized_lanes, encode_ref_blocks_v2, encode_spanning_and_witnesses, pack_nibbles,
-    unpack_nibbles,
+    decode_quantized_lanes, decode_ref_attrs, decode_ref_blocks_v2, decode_ref_marks,
+    decode_spanning_and_witnesses, encode_quantized_lanes, encode_ref_attrs, encode_ref_blocks_v2,
+    encode_ref_marks, encode_spanning_and_witnesses, pack_nibbles, ref_attr_byte, unpack_nibbles,
 };
 use crate::record_codec::{
     TAG_GRAPH_SNARL, TAG_LINEAR_INDEL, TAG_LINEAR_OTHER, TAG_REGION_REPEAT, decode_payload,
@@ -44,11 +45,17 @@ const GFLAG_SINGLE_COORD: u8 = 0x02;
 const GFLAG_HAS_EXPLICIT_UIDS: u8 = 0x04;
 const GFLAG_UNIFORM_FLAGS: u8 = 0x08;
 const GFLAG_REF_UNSIGNED: u8 = 0x10;
+/// A ref-block attribute lane (missing quality, ploidy, evidence scope) follows the block lanes.
+const GFLAG_REF_ATTRS: u8 = 0x20;
+/// A lane follows that marks reference blocks made of listed calls or of one-copy calls.
+const GFLAG_REF_MARKS: u8 = 0x40;
 const GFLAG_KNOWN_MASK: u8 = GFLAG_POS_UNSIGNED
     | GFLAG_SINGLE_COORD
     | GFLAG_HAS_EXPLICIT_UIDS
     | GFLAG_UNIFORM_FLAGS
-    | GFLAG_REF_UNSIGNED;
+    | GFLAG_REF_UNSIGNED
+    | GFLAG_REF_ATTRS
+    | GFLAG_REF_MARKS;
 
 const fn mode_byte(mode: CapsuleMode) -> u8 {
     match mode {
@@ -199,6 +206,17 @@ pub(crate) fn encode_group_v2(
     if ref_unsigned {
         gflags |= GFLAG_REF_UNSIGNED;
     }
+    let has_ref_attrs = input.ref_blocks.iter().any(|b| ref_attr_byte(b.attrs) != 0);
+    if has_ref_attrs {
+        gflags |= GFLAG_REF_ATTRS;
+    }
+    let has_marks = input
+        .ref_blocks
+        .iter()
+        .any(|b| b.attrs.listed || !b.attrs.one_copy.is_unknown());
+    if has_marks {
+        gflags |= GFLAG_REF_MARKS;
+    }
 
     let mut w = WireWriter::new();
     w.write_u8(GROUP_VERSION_V2);
@@ -266,6 +284,12 @@ pub(crate) fn encode_group_v2(
     }
 
     encode_ref_blocks_v2(&mut w, &input.ref_blocks, mode, ref_unsigned)?;
+    if has_ref_attrs {
+        encode_ref_attrs(&mut w, &input.ref_blocks)?;
+    }
+    if has_marks {
+        encode_ref_marks(&mut w, &input.ref_blocks)?;
+    }
     if !input.spanning.is_empty() || !input.witnesses.is_empty() {
         let mut uid_index: HashMap<AlleleUid, u64> = HashMap::with_capacity(n_records);
         for (idx, rec) in (1_u64..).zip(input.records.iter()) {
@@ -276,20 +300,13 @@ pub(crate) fn encode_group_v2(
     Ok(w.into_bytes())
 }
 
-fn table_get<T: Clone>(table: &[T], idx: u64, what: &str) -> Result<T, CoreError> {
-    usize::try_from(idx)
-        .ok()
-        .and_then(|i| table.get(i))
-        .cloned()
-        .ok_or_else(|| CoreError::Codec(format!("{what} index {idx} out of range")))
-}
-
 /// Decodes one contig group's plaintext payload encoded by [`encode_group_v2`].
 #[allow(clippy::too_many_lines)]
 pub(crate) fn decode_group_v2(
     bytes: &[u8],
     contig: ContigId,
     mode: CapsuleMode,
+    budget: &mut DecodeBudget,
 ) -> Result<DecodedGroup, CoreError> {
     let mut cur = WireCursor::new(bytes);
     if cur.read_u8()? != GROUP_VERSION_V2 {
@@ -316,6 +333,7 @@ pub(crate) fn decode_group_v2(
     let n_blocks = get_len(&mut cur, 0)?;
     let n_spans = get_len(&mut cur, 0)?;
     let n_witnesses = get_len(&mut cur, 0)?;
+    budget.charge_counts(n_records, n_blocks, n_spans, n_witnesses)?;
 
     let n_coords = get_len(&mut cur, 24)?;
     let mut coords = Vec::with_capacity(n_coords);
@@ -395,7 +413,7 @@ pub(crate) fn decode_group_v2(
                 Some(c) => c.read_varint_u64()?,
                 None => 0,
             };
-            let coord = table_get(&coords, coord_i, "coordinate system")?;
+            let coord = *table_ref(&coords, coord_i, "coordinate system")?;
             let anchor = match code {
                 TAG_REGION_REPEAT => LocusAnchor::RegionRepeat {
                     contig,
@@ -431,11 +449,10 @@ pub(crate) fn decode_group_v2(
                 },
             };
             let payload = if code >= TAG_LINEAR_INDEL {
-                table_get(
-                    &payloads,
-                    payload_idx_cur.read_varint_u64()?,
-                    "allele payload",
-                )?
+                let idx = payload_idx_cur.read_varint_u64()?;
+                let shared = table_ref(&payloads, idx, "allele payload")?;
+                budget.charge_payload(shared)?;
+                shared.clone()
             } else {
                 let (r, a) =
                     snv_bases(code).ok_or_else(|| CoreError::Codec("bad SNV code".into()))?;
@@ -476,7 +493,7 @@ pub(crate) fn decode_group_v2(
 
         match mode {
             CapsuleMode::LosslessClinical => {
-                GroupRecords::Lossless(decode_lossless_lanes(&mut cur, identities)?)
+                GroupRecords::Lossless(decode_lossless_lanes(&mut cur, identities, budget)?)
             }
             CapsuleMode::QuantizedBiobank => {
                 GroupRecords::Quantized(decode_quantized_lanes(&mut cur, identities)?)
@@ -484,7 +501,13 @@ pub(crate) fn decode_group_v2(
         }
     };
 
-    let ref_blocks = decode_ref_blocks_v2(&mut cur, contig, n_blocks, mode, ref_unsigned)?;
+    let mut ref_blocks = decode_ref_blocks_v2(&mut cur, contig, n_blocks, mode, ref_unsigned)?;
+    if gflags & GFLAG_REF_ATTRS != 0 {
+        decode_ref_attrs(&mut cur, &mut ref_blocks)?;
+    }
+    if gflags & GFLAG_REF_MARKS != 0 {
+        decode_ref_marks(&mut cur, &mut ref_blocks)?;
+    }
     let (spanning, witnesses) = if n_spans == 0 && n_witnesses == 0 {
         (Vec::new(), Vec::new())
     } else {

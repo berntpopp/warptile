@@ -10,10 +10,11 @@ use warptile_catalog::{
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, ContigId, ContigPloidyKind,
     CoreError, GenotypeCall, LocusAnchor, LogMicroVaf, ModalitySlot, OrientedNodeStep,
-    PartitionKind, PhaseInfo, PloidyException, ReferenceBlockInterval, SexKaryotype,
-    SpanningDeletionInterval, SubjectStripeId, SubthresholdWitness, VariantClass,
+    PartitionKind, PhaseInfo, PloidyException, SexKaryotype, SpanningDeletionInterval,
+    SubjectStripeId, SubthresholdWitness, VariantClass,
 };
 
+use super::adversarial_core::{ingest_both, rblock};
 use super::assertions::assert_locus_query_eq;
 use super::oracle::ReferenceOracle;
 use super::{
@@ -43,23 +44,8 @@ fn snv(
     })
 }
 
-fn rblock(contig: ContigId, start: u32, end: u32, band: CallabilityBand) -> ReferenceBlockInterval {
-    ReferenceBlockInterval {
-        contig,
-        start_0based: start,
-        end_0based_excl: end,
-        band,
-        min_dp: 20,
-        min_gq: 30,
-    }
-}
-
-async fn ingest_both(eng: &mut WarptileEngine, orc: &mut ReferenceOracle, sub: CallsetSubmission) {
-    eng.ingest_callset(sub.clone()).await.unwrap();
-    orc.ingest_callset(&sub);
-}
-
 /// 4. Somatic partition isolation: zero leakage into germline `AC`, `AN`, `*`, or witnesses.
+#[allow(clippy::too_many_lines)]
 pub async fn run_somatic_partition_isolation() {
     let cfg = EngineConfig::default();
     let mut eng = WarptileEngine::init_in_memory(cfg.clone()).await.unwrap();
@@ -94,6 +80,7 @@ pub async fn run_somatic_partition_isolation() {
         end_0based_excl: pos + 10,
         is_hom: true,
         origin_allele: make_del_uid(CHR1, pos - 1, 11),
+        called_ploidy: None,
     });
     cs1.witnesses.push(SubthresholdWitness {
         allele_uid: a_som,
@@ -125,7 +112,12 @@ pub async fn run_somatic_partition_isolation() {
         (0, 0, 0, 0, 0, 1)
     );
     assert_eq!(eng.query_carriers(&q).unwrap().len(), 0);
-    assert_eq!(eng.query_subthreshold_witnesses(CHR1, pos, None).len(), 0);
+    assert_eq!(
+        eng.query_subthreshold_witnesses(CHR1, pos, None)
+            .unwrap()
+            .len(),
+        0
+    );
     assert_locus_query_eq(&eng, &orc, &q, "somatic_only_zero_leakage");
 
     // Subject holding BOTH germline hom-ref AND somatic call on same (subject, modality).
@@ -185,7 +177,7 @@ async fn seed_karyotype_matrix(
     ];
     for (idx, &k) in karyotypes.iter().enumerate() {
         let s = subj(0, idx as u16);
-        eng.register_subject_karyotype(s, k);
+        eng.register_subject_karyotype(s, k).unwrap();
         orc.register_subject_karyotype(s, k);
 
         let mut sub = CallsetSubmission::new(
@@ -269,7 +261,8 @@ pub async fn run_chrx_chry_karyotypes_and_ploidy_exceptions() {
         (9, 9, 3)
     );
 
-    // chrY non-PAR: XX(0), XY(1), XO(0), XXY(1), XYY(2), Unknown(0) => zero_ploidy=3, callable=3, AN=4, hom=1.
+    // chrY non-PAR: XX(0), XY(1), XO(0), XXY(1), XYY(2), Unknown(1: the chrY
+    // genotype itself is the evidence) => zero_ploidy=2, callable=4, AN=5, hom=1.
     let y_male_q = LocusQuery::at(CHRY, 10_000_000, VariantClass::Snv)
         .with_allele(make_snv_uid(CHRY, 10_000_000, b"C"));
     let y_male_res = eng.query_locus_an(&y_male_q).unwrap();
@@ -280,7 +273,7 @@ pub async fn run_chrx_chry_karyotypes_and_ploidy_exceptions() {
             y_male_res.an.an_non_star,
             y_male_res.hom_alt_subjects
         ),
-        (3, 3, 4, 1)
+        (2, 4, 5, 1)
     );
 
     // chrX PAR1: XO overridden to ZeroCopy => zero_ploidy=1, callable=5, AN=10.
@@ -327,6 +320,7 @@ async fn run_v1_v2_v3_replacement_phase(
         end_0based_excl: 65_545,
         is_hom: false,
         origin_allele: make_del_uid(CHR1, 65_530, 15),
+        called_ploidy: None,
     });
     v1.witnesses.push(SubthresholdWitness {
         allele_uid: a1,
@@ -370,7 +364,12 @@ async fn run_v1_v2_v3_replacement_phase(
     assert_eq!(eng.query_locus_an(&q0).unwrap().an.callable_subjects, 0);
     assert_eq!(eng.query_locus_an(&q1).unwrap().an.star_ac, 0);
     assert_eq!(eng.query_locus_an(&q1).unwrap().ac, 2);
-    assert_eq!(eng.query_subthreshold_witnesses(CHR1, p1, None).len(), 0);
+    assert_eq!(
+        eng.query_subthreshold_witnesses(CHR1, p1, None)
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(
         eng.callset(CallsetId(1)).unwrap().status,
         CallsetStatus::Replaced { by: CallsetId(2) }
@@ -480,7 +479,7 @@ pub async fn run_gdpr_shred_and_v1_v2_zero_residual() {
     );
 }
 
-/// 7. Record edge cases: `GraphSnarl` skip, `IS_SPANNING_DEL_STAR` skip, `RegionRepeat` anchor,
+/// 7. Record edge cases: `GraphSnarl` skip, explicit `*` record, `RegionRepeat` anchor,
 ///    multi-allelic `source_alt_index = 2`, embedded somatic record inside germline callset, and
 ///    `CoreError::InvalidAllele` rejection on mis-anchored locus queries.
 pub async fn run_record_edge_cases_and_invalid_allele() {
@@ -521,7 +520,7 @@ pub async fn run_record_edge_cases_and_invalid_allele() {
     let a_som_in_germ = som_in_germ.allele_uid;
     sub.records.push(som_in_germ);
 
-    // 3) IS_SPANNING_DEL_STAR record -> must be skipped.
+    // 3) IS_SPANNING_DEL_STAR record -> counted as an explicit `*`, never as an ALT carrier.
     let mut star_rec = snv(
         CHR1,
         p_snv,
@@ -567,6 +566,7 @@ pub async fn run_record_edge_cases_and_invalid_allele() {
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     });
 
@@ -603,6 +603,7 @@ pub async fn run_record_edge_cases_and_invalid_allele() {
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     });
 
@@ -621,7 +622,8 @@ pub async fn run_record_edge_cases_and_invalid_allele() {
         ),
         (0, 1)
     );
-    assert_eq!(eng.query_locus_an(&q_star).unwrap().ac, 0);
+    let star = eng.query_locus_an(&q_star).unwrap();
+    assert_eq!((star.ac, star.an.star_ac), (0, 1));
     assert_eq!(eng.query_locus_an(&q_vntr).unwrap().ac, 1);
 
     for q in [&q_multi, &q_som, &q_star, &q_vntr] {

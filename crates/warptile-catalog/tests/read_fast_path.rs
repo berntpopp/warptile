@@ -105,6 +105,7 @@ fn snv_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -117,6 +118,7 @@ fn ref_block(c: ContigId, start: u32, end: u32, band: CallabilityBand) -> Refere
         band,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 
@@ -338,6 +340,7 @@ async fn region_summary_matches_locus_an_across_windows_modalities_stripes_stars
                 end_0based_excl: p_w0_a + 10,
                 is_hom: local == 0,
                 origin_allele: snv_uid(CHR1, p_w0_a - 5, b"G"),
+                called_ploidy: None,
             });
         }
         if local < 6 {
@@ -516,9 +519,12 @@ async fn region_summary_and_locus_an_parity_for_band0_and_chrx_karyotypes() {
     let pos_non_par = 5_000_000_u32;
     let pos_par = 100_000_u32;
 
-    eng.register_subject_karyotype(subj(0, 1), SexKaryotype::XX);
-    eng.register_subject_karyotype(subj(0, 2), SexKaryotype::XY);
-    eng.register_subject_karyotype(subj(0, 3), SexKaryotype::XY);
+    eng.register_subject_karyotype(subj(0, 1), SexKaryotype::XX)
+        .unwrap();
+    eng.register_subject_karyotype(subj(0, 2), SexKaryotype::XY)
+        .unwrap();
+    eng.register_subject_karyotype(subj(0, 3), SexKaryotype::XY)
+        .unwrap();
 
     // Subject 1 (XX): Band0 explicit interval at pos_non_par, Het at pos_par.
     let mut s1 = CallsetSubmission::new(

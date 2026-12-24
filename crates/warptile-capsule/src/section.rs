@@ -21,6 +21,7 @@ use crate::format::{
 };
 use crate::header_store::CallsetProvenanceDiff;
 use crate::record_codec::{decode_partition, partition_byte};
+use crate::site_calls::SiteCalls;
 
 thread_local! {
     static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
@@ -51,7 +52,11 @@ pub(crate) fn compress_zstd_tl(plain: &[u8]) -> Result<Vec<u8>, CoreError> {
 pub(crate) const METADATA_SECTION_ID: u32 = u32::MAX;
 /// Section identifier of the encrypted capsule contig directory.
 pub(crate) const DIRECTORY_SECTION_ID: u32 = u32::MAX - 1;
+/// Length of the `callset_id || section_id` plaintext prefix.
+pub(crate) const SECTION_PREFIX_LEN: usize = 12;
 const METADATA_VERSION: u8 = 1;
+/// Version 1 followed by the [`SiteCalls`]. Written only if there are any.
+const METADATA_VERSION_SITE_CALLS: u8 = 2;
 const INIT_DECOMPRESS_CAP_MAX: usize = 64 * 1024;
 
 /// Encodes canonical 12-byte section AAD: `callset_id (u64 LE) || section_id (u32 LE)`.
@@ -117,6 +122,22 @@ pub(crate) struct SectionCtx<'a> {
     pub subject: GlobalSubjectId,
     pub cryptor: Option<&'a dyn EnvelopeCryptor>,
     pub raw_sections: bool,
+    /// Stored header bytes when [`crate::MODE_FLAG_HEADER_BOUND`] is set.
+    pub bound_header: Option<&'a [u8]>,
+}
+
+impl SectionCtx<'_> {
+    /// Returns the AAD of `section_id`. Contig groups are sealed before the header exists, so
+    /// only the metadata and directory envelopes bind it.
+    fn aad(&self, section_id: u32) -> Vec<u8> {
+        let mut aad = section_aad(self.callset, section_id).to_vec();
+        if matches!(section_id, METADATA_SECTION_ID | DIRECTORY_SECTION_ID)
+            && let Some(header) = self.bound_header
+        {
+            aad.extend_from_slice(header);
+        }
+        aad
+    }
 }
 
 /// Stored section bytes plus their uncompressed length and CRC32.
@@ -150,7 +171,7 @@ pub(crate) fn seal_section(
     } else {
         let plain = Zeroizing::new(w.into_bytes());
         let compressed = compress_zstd_tl(&plain)?;
-        let aad = section_aad(ctx.callset, section_id);
+        let aad = ctx.aad(section_id);
         match ctx.cryptor {
             Some(cryptor) => cryptor.encrypt_with_aad(ctx.subject, &compressed, &aad)?,
             None => compressed,
@@ -195,7 +216,7 @@ pub(crate) fn open_section(
         }
         return strip_section_prefix(stored, ctx.callset, section_id);
     }
-    let aad = section_aad(ctx.callset, section_id);
+    let aad = ctx.aad(section_id);
     let decrypted;
     let compressed = if encrypted {
         let cryptor = ctx.cryptor.ok_or_else(|| {
@@ -233,7 +254,7 @@ pub(crate) fn seal_directory(ctx: SectionCtx<'_>, raw_dir: &[u8]) -> Result<Vec<
     let mut framed = Zeroizing::new(Vec::with_capacity(compressed.len().saturating_add(4)));
     framed.extend_from_slice(&raw_len.to_le_bytes());
     framed.extend_from_slice(&compressed);
-    let aad = section_aad(ctx.callset, DIRECTORY_SECTION_ID);
+    let aad = ctx.aad(DIRECTORY_SECTION_ID);
     cryptor.encrypt_with_aad(ctx.subject, &framed, &aad)
 }
 
@@ -250,7 +271,7 @@ pub(crate) fn open_directory(
     let cryptor = ctx.cryptor.ok_or_else(|| {
         CoreError::DecryptionFailed("capsule is encrypted but no cryptor was supplied".into())
     })?;
-    let aad = section_aad(ctx.callset, DIRECTORY_SECTION_ID);
+    let aad = ctx.aad(DIRECTORY_SECTION_ID);
     let framed = Zeroizing::new(cryptor.decrypt_with_aad(ctx.subject, stored_dir, &aad)?);
     let mut cur = WireCursor::new(&framed);
     let raw_len = cur.read_u32()?;
@@ -294,12 +315,17 @@ pub(crate) struct CapsuleMetadata {
     pub provenance: CallsetProvenanceDiff,
     pub spanning_total: u64,
     pub witness_total: u64,
+    pub site_calls: Option<SiteCalls>,
 }
 
 /// Encodes the metadata section plaintext.
 pub(crate) fn encode_metadata(meta: &CapsuleMetadata) -> Result<Vec<u8>, CoreError> {
     let mut w = WireWriter::new();
-    w.write_u8(METADATA_VERSION);
+    w.write_u8(if meta.site_calls.is_some() {
+        METADATA_VERSION_SITE_CALLS
+    } else {
+        METADATA_VERSION
+    });
     w.write_u8(match meta.mode {
         CapsuleMode::LosslessClinical => 0,
         CapsuleMode::QuantizedBiobank => 1,
@@ -308,13 +334,17 @@ pub(crate) fn encode_metadata(meta: &CapsuleMetadata) -> Result<Vec<u8>, CoreErr
     meta.provenance.wire_encode_into(&mut w)?;
     w.write_varint_u64(meta.spanning_total);
     w.write_varint_u64(meta.witness_total);
+    if let Some(calls) = &meta.site_calls {
+        calls.encode_into(&mut w)?;
+    }
     Ok(w.into_bytes())
 }
 
 /// Decodes the metadata section plaintext.
 pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<CapsuleMetadata, CoreError> {
     let mut cur = WireCursor::new(bytes);
-    if cur.read_u8()? != METADATA_VERSION {
+    let version = cur.read_u8()?;
+    if !matches!(version, METADATA_VERSION | METADATA_VERSION_SITE_CALLS) {
         return Err(CoreError::Codec(
             "unsupported capsule metadata version".to_owned(),
         ));
@@ -328,6 +358,11 @@ pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<CapsuleMetadata, CoreError
     let provenance = CallsetProvenanceDiff::wire_decode_from(&mut cur)?;
     let spanning_total = cur.read_varint_u64()?;
     let witness_total = cur.read_varint_u64()?;
+    let site_calls = if version == METADATA_VERSION_SITE_CALLS {
+        Some(SiteCalls::decode_from(&mut cur)?)
+    } else {
+        None
+    };
     if !cur.is_eof() {
         return Err(CoreError::Codec(
             "trailing bytes in capsule metadata".to_owned(),
@@ -339,6 +374,7 @@ pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<CapsuleMetadata, CoreError
         provenance,
         spanning_total,
         witness_total,
+        site_calls,
     })
 }
 

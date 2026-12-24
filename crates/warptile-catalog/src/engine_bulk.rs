@@ -23,8 +23,7 @@ pub use self::stream::BulkWindowIngestSession;
 pub use self::types::{BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport};
 
 use bytes::Bytes;
-use object_store::path::Path;
-use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
+use object_store::ObjectStore;
 use tokio::task::JoinSet;
 use warptile_core::wire::{MAGIC_WARP_V1, MAGIC_WARPENC_V1};
 use warptile_core::{
@@ -32,17 +31,22 @@ use warptile_core::{
     SubjectStripeId, WindowId,
 };
 
-use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
-use crate::compactor::{StripeCompactionResult, compact_stripe_from_window_facts};
+use crate::blob_pack::CapsuleLocation;
+use crate::compactor::{
+    StripeCompactionResult, aux_needed_for_an, compact_stripe_from_window_facts,
+};
 use crate::deletion_vectors::StripeMvccVector;
-use crate::engine::WarptileEngine;
-use crate::engine_commit::StagedStripeCompaction;
-use crate::facts::{Fact, apply_fact_delta, derive_callset_facts};
-use crate::frame::{len_u64, put_create_bytes, store_err};
-use crate::manifest::{CallsetDescriptor, HeaderTemplateEntry, StripeStateRef};
+use crate::engine::{DATA_PREFIX, WarptileEngine};
+use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
+use crate::facts::{Fact, apply_wal, derive_callset_facts};
+use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
+use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::{CallsetStatus, CallsetSubmission, PlaneEntry};
-use crate::tile_codec::{TileAuxData, classify_live_planes, extract_facts_from_tile_view};
+use crate::tile_codec::{
+    EncodedStripeTile, TileAuxData, classify_live_planes, extract_facts_from_tile_view,
+    fresh_wtl_object_key,
+};
 
 /// Maximum concurrent `.wtl` / `.wtl.col` uploads during bulk compaction.
 const MAX_CONCURRENT_TILE_UPLOADS: usize = 16;
@@ -94,6 +98,7 @@ impl WarptileEngine {
             });
         }
 
+        self.ensure_no_bulk_session()?;
         let (callset_count, total_records, total_ref_blocks) =
             self.validate_bulk_submissions(&submissions)?;
 
@@ -116,8 +121,9 @@ impl WarptileEngine {
                 })
                 .collect();
             let pack_items = seal_capsules_parallel(self.cryptor.as_ref(), raw_capsules)?;
-            let (locations, mut packs) = self.packs.append_capsules_batch(pack_items).await?;
-            if let Some(trailing) = self.packs.flush_open_pack().await? {
+            let mut bulk_packs = self.packs.clone();
+            let (locations, mut packs) = bulk_packs.append_capsules_batch(pack_items).await?;
+            if let Some(trailing) = bulk_packs.flush_open_pack().await? {
                 packs.push(trailing);
             }
             (build_callset_descriptors(&submissions, locations)?, packs)
@@ -138,8 +144,14 @@ impl WarptileEngine {
         let uploaded = upload_tiles_concurrent(&self.store, upload_tasks).await?;
         let staged_batch = self.finish_uploaded_tiles(staged_batch, uploaded)?;
 
-        self.register_bulk_metadata(sealed_packs, callset_descs, karyotype);
-        let snapshot = self.flush_with_compactions(&staged_batch).await?;
+        let registration = BulkRegistration {
+            sealed_packs,
+            callsets: callset_descs,
+            karyotype,
+        };
+        let snapshot = self
+            .flush_with_compactions(&staged_batch, Some(&registration))
+            .await?;
         let upload_and_commit_ms = t_upload.elapsed().as_secs_f64() * 1000.0;
 
         Ok(BulkIngestReport {
@@ -157,8 +169,11 @@ impl WarptileEngine {
 
     /// Starts a stateful window-chunked streaming bulk-ingest session.
     ///
+    /// Until the session is finished or dropped, other ingests, deletions, shreds, and
+    /// compactions on this engine fail, because the session's commit would overwrite them.
+    ///
     /// # Errors
-    /// Propagates subject validation, slot conflict, or generation overflow errors.
+    /// Returns [`CoreError::Storage`] if another session is open. Propagates subject validation, slot conflict, or generation overflow errors.
     pub fn begin_bulk_window_ingest<M: Into<BulkCallsetMeta>>(
         &self,
         callsets_meta: impl IntoIterator<Item = M>,
@@ -292,7 +307,7 @@ impl WarptileEngine {
             let compacted = compact_stripe_from_window_facts(
                 stripe,
                 current_generation,
-                working_vec,
+                &working_vec,
                 base_facts,
                 added_by_window,
                 &previous_planes,
@@ -333,13 +348,7 @@ impl WarptileEngine {
                 continue;
             }
             let counts = base_facts.entry(window).or_default();
-            for entry in wal_view.entries(window, stripe) {
-                if let Some((w, fact, sign)) = Fact::from_record(&entry.record)
-                    && w == window
-                {
-                    apply_fact_delta(counts, fact, sign);
-                }
-            }
+            apply_wal(counts, window, wal_view.entries(window, stripe));
         }
         Ok((base_facts, prev_planes))
     }
@@ -366,40 +375,6 @@ impl WarptileEngine {
         }
         Ok(staged)
     }
-
-    fn register_bulk_metadata(
-        &mut self,
-        sealed_packs: Vec<BlobPackDescriptor>,
-        callset_descs: Vec<CallsetDescriptor>,
-        karyotype: SexKaryotype,
-    ) {
-        for desc in sealed_packs {
-            let pid = desc.pack_id;
-            self.partitions
-                .insert_pack(desc, &mut self.dirty_partitions);
-            self.wal.clear_sealed_capsule_journals(pid);
-        }
-        for desc in callset_descs {
-            if let Some(digest) = desc.header_template_sha256 {
-                let cid = desc.callset_id;
-                self.staged
-                    .header_templates
-                    .entry(digest)
-                    .and_modify(|e| e.ref_count = e.ref_count.saturating_add(1))
-                    .or_insert(HeaderTemplateEntry {
-                        first_callset: cid,
-                        ref_count: 1,
-                    });
-            }
-            let subject = desc.subject;
-            self.partitions
-                .upsert_callset(desc, &mut self.dirty_partitions);
-            if karyotype != SexKaryotype::Unknown {
-                self.partitions
-                    .set_karyotype(subject, karyotype, &mut self.dirty_partitions);
-            }
-        }
-    }
 }
 
 fn build_locus_only_descriptors(submissions: &[CallsetSubmission]) -> Vec<CallsetDescriptor> {
@@ -413,6 +388,7 @@ fn build_locus_only_descriptors(submissions: &[CallsetSubmission]) -> Vec<Callse
             location: None,
             status: CallsetStatus::Active,
             header_template_sha256: sub.header_template_sha256,
+            ingest_rules: INGEST_RULES_VERSION,
         })
         .collect()
 }
@@ -439,6 +415,7 @@ fn build_callset_descriptors(
             location: Some(location),
             status: CallsetStatus::Active,
             header_template_sha256: sub.header_template_sha256,
+            ingest_rules: INGEST_RULES_VERSION,
         })
         .collect())
 }
@@ -521,6 +498,40 @@ fn derive_stripe_window_facts_parallel(
         )
 }
 
+fn build_tile_state_ref(
+    window: WindowId,
+    stripe: SubjectStripeId,
+    generation: u64,
+    folded_lsn: u64,
+    encoded: &EncodedStripeTile,
+) -> Result<StripeStateRef, CoreError> {
+    let object_key = fresh_wtl_object_key(DATA_PREFIX, window, stripe, generation)?;
+    let byte_len = len_u64(encoded.wtl_bytes.len(), ".wtl Super-Tile length")?;
+    let aux_needed_for_an = Some(aux_needed_for_an(encoded));
+    let aux_column_key = if encoded.aux_col_bytes.is_some() {
+        let uid = fresh_object_uid()?;
+        Some(format!(
+            "{DATA_PREFIX}/tiles/c{:05}_w{:010}_g{:010}/s{:010}_gen{generation:010}_{uid}.wtl.col",
+            window.contig.0,
+            window.window_idx,
+            stripe.stripe_group(),
+            stripe.0,
+        ))
+    } else {
+        None
+    };
+    Ok(StripeStateRef {
+        stripe,
+        object_key,
+        aux_column_key,
+        generation,
+        folded_lsn,
+        byte_len,
+        aux_needed_for_an,
+        window_summary: None,
+    })
+}
+
 fn prepare_tile_upload_tasks(
     compacted_results: Vec<(StripeCompactionResult, u64)>,
 ) -> Result<(Vec<StagedStripeCompaction>, Vec<TileUploadTask>), CoreError> {
@@ -539,8 +550,7 @@ fn prepare_tile_upload_tasks(
             removed_windows: res.removed_windows,
         });
         for (window, encoded) in res.tiles {
-            let state_ref =
-                stream::build_tile_state_ref(window, stripe, generation, folded_lsn, &encoded)?;
+            let state_ref = build_tile_state_ref(window, stripe, generation, folded_lsn, &encoded)?;
             tasks.push(TileUploadTask {
                 stripe_idx,
                 window,
@@ -567,7 +577,7 @@ async fn upload_tiles_concurrent(
         }
         let store_ref = Arc::clone(store);
         join_set.spawn(async move {
-            put_create_shared_bytes(
+            put_create_bytes(
                 &store_ref,
                 &task.state_ref.object_key,
                 task.wtl_bytes.clone(),
@@ -613,27 +623,5 @@ async fn collect_one_upload<T: 'static>(
                 "super-tile upload task failed: {join_err}"
             )))
         }
-    }
-}
-
-async fn put_create_shared_bytes(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    bytes: Bytes,
-) -> Result<(), CoreError> {
-    match store
-        .put_opts(
-            &Path::from(key),
-            PutPayload::from(bytes),
-            PutOptions::from(PutMode::Create),
-        )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(object_store::Error::AlreadyExists { .. }) => Err(CoreError::CasConflict {
-            expected: 0,
-            actual: 1,
-        }),
-        Err(e) => Err(store_err(&e)),
     }
 }

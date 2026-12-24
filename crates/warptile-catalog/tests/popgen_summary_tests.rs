@@ -67,6 +67,7 @@ fn snv_rec(pos_0based: u32, alt: &[u8], gt: GenotypeCall) -> CapsuleVariantRecor
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -79,6 +80,7 @@ fn ref_block_full(end_0based_excl: u32) -> ReferenceBlockInterval {
         band: CallabilityBand::Band3HighPass,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 
@@ -192,9 +194,9 @@ fn assert_three_stripe_popgen(label: &str, rows: &[RegionSiteSummary]) -> TestRe
     assert_rel_close(r4.hwe_mid_p, hwe_mid_p(10, 80, 10), 1e-12, "excess het");
     assert!(r4.inbreeding_f.is_some_and(|f| (f + 0.6).abs() < 1e-12));
 
-    // pos 5000: monomorphic alt (0, 0, 100) -> F = None, hwe_mid_p = 1.0
+    // pos 5000: monomorphic alt (0, 0, 100) -> F = None, hwe_mid_p = 0.5 (as plink2 --hardy midp)
     let r5 = find_row(rows, 5_000)?;
-    assert_rel_close(r5.hwe_mid_p, 1.0, 1e-15, "monomorphic alt");
+    assert_rel_close(r5.hwe_mid_p, 0.5, 1e-15, "monomorphic alt");
     assert!(r5.inbreeding_f.is_none());
 
     // pos 6000: singleton (99, 1, 0) -> hwe_mid_p = 0.5, F = inbreeding_coeff_f(99, 1, 0)

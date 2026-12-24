@@ -3,6 +3,8 @@
 //! reader.
 
 mod encode;
+mod index;
+mod phase;
 mod reader;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,15 +13,15 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use warptile_catalog::CarrierCall;
-use warptile_core::wire::WireWriter;
 use warptile_core::{
     ContigPloidyKind, CoreError, GenotypeCall, GlobalSubjectId, ParIntervals, SexKaryotype,
     expected_ploidy,
 };
 
-use self::encode::{
-    encode_pgen_variant_record, sample_id_byte_width, u32_byte_width, write_le_u32_n,
-};
+pub use self::encode::encode_pgen_genotypes;
+use self::encode::{encode_pgen_variant_record, sample_id_byte_width};
+pub use self::index::PgenIndex;
+pub use self::phase::{PgenHetPhase, encode_pgen_phased_genotypes};
 pub use self::reader::{
     decode_pgen_variant_dosages, decode_pgen_variant_sparse, parse_pgen_header,
 };
@@ -422,106 +424,17 @@ pub fn write_pgen<W: Write>(
     sample_ct: u32,
     variants: &[PgenVariantRecord],
 ) -> Result<(), CoreError> {
-    if sample_ct > PGEN_MAX_SAMPLE_CT {
-        return Err(CoreError::Codec(format!(
-            "PGEN sample_ct {sample_ct} exceeds PGEN_MAX_SAMPLE_CT ({PGEN_MAX_SAMPLE_CT})"
-        )));
-    }
-    let variant_ct = u32::try_from(variants.len()).map_err(|_| CoreError::IntegerOverflow {
-        context: "PGEN variant_ct (u32)",
-    })?;
-    if variant_ct > PGEN_MAX_VARIANT_CT {
-        return Err(CoreError::Codec(format!(
-            "PGEN variant_ct {variant_ct} exceeds PGEN_MAX_VARIANT_CT ({PGEN_MAX_VARIANT_CT})"
-        )));
-    }
-
-    let mut encoded_records: Vec<(u8, Vec<u8>)> = Vec::with_capacity(variants.len());
-    let mut max_len: u32 = 0;
+    let mut index = PgenIndex::new(sample_ct)?;
+    let mut body = Vec::new();
     for var in variants {
         let (vrtype, payload) = encode_pgen_variant_record(sample_ct, var)?;
-        let len = u32::try_from(payload.len()).map_err(|_| CoreError::IntegerOverflow {
-            context: "PGEN variant record length (u32)",
-        })?;
-        max_len = max_len.max(len);
-        encoded_records.push((vrtype, payload));
+        index.push(vrtype, payload.len())?;
+        body.extend_from_slice(&payload);
     }
-
-    let len_byte_ct = u32_byte_width(max_len);
-    let header_flags = 0x40_u8 | len_byte_ct.saturating_sub(1);
-    let block_ct = variants.len().div_ceil(PGEN_VARIANTS_PER_BLOCK);
-    let vrtype_bytes_len = variants.len().div_ceil(2);
-    let len_table_bytes =
-        variants
-            .len()
-            .checked_mul(usize::from(len_byte_ct))
-            .ok_or(CoreError::IntegerOverflow {
-                context: "PGEN header length table",
-            })?;
-    let header_len = 12_u64
-        .saturating_add(
-            u64::try_from(block_ct)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(8),
-        )
-        .saturating_add(u64::try_from(vrtype_bytes_len).unwrap_or(u64::MAX))
-        .saturating_add(u64::try_from(len_table_bytes).unwrap_or(u64::MAX));
-
-    let mut block_offsets = Vec::with_capacity(block_ct);
-    let mut cursor_offset = header_len;
-    for (idx, (_, payload)) in encoded_records.iter().enumerate() {
-        if idx % PGEN_VARIANTS_PER_BLOCK == 0 {
-            block_offsets.push(cursor_offset);
-        }
-        let step = u64::try_from(payload.len()).map_err(|_| CoreError::IntegerOverflow {
-            context: "PGEN record offset",
-        })?;
-        cursor_offset = cursor_offset
-            .checked_add(step)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "PGEN file byte offset",
-            })?;
-    }
-
-    let mut hdr = WireWriter::with_capacity(usize::try_from(header_len).unwrap_or(1024));
-    hdr.write_raw(&PGEN_MAGIC);
-    hdr.write_u8(PGEN_MODE_VARIABLE);
-    hdr.write_u32(variant_ct);
-    hdr.write_u32(sample_ct);
-    hdr.write_u8(header_flags);
-    for offset in block_offsets {
-        hdr.write_u64(offset);
-    }
-
-    // Per PLINK 2 spec (`PwcFinish`), each 65,536-variant block interleaves its packed vrtype
-    // array followed by its variant record length array.
-    for block in encoded_records.chunks(PGEN_VARIANTS_PER_BLOCK) {
-        let mut packed_vrtypes = vec![0_u8; block.len().div_ceil(2)];
-        for (local_idx, &(vrtype, _)) in block.iter().enumerate() {
-            if let Some(slot) = packed_vrtypes.get_mut(local_idx / 2) {
-                if local_idx % 2 == 0 {
-                    *slot |= vrtype & 0x0F;
-                } else {
-                    *slot |= (vrtype & 0x0F) << 4;
-                }
-            }
-        }
-        hdr.write_raw(&packed_vrtypes);
-        for (_, payload) in block {
-            let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-            write_le_u32_n(&mut hdr, len, len_byte_ct);
-        }
-    }
-
     writer
-        .write_all(hdr.as_slice())
-        .map_err(|e| CoreError::Storage(format!("write PGEN header: {e}")))?;
-    for (_, payload) in &encoded_records {
-        writer
-            .write_all(payload)
-            .map_err(|e| CoreError::Storage(format!("write PGEN record: {e}")))?;
-    }
-    Ok(())
+        .write_all(&index.header()?)
+        .and_then(|()| writer.write_all(&body))
+        .map_err(|e| CoreError::Storage(format!("write PGEN: {e}")))
 }
 
 /// Writes a companion PLINK 2 `.pvar` variant table with sanitized TSV tokens.
@@ -532,21 +445,36 @@ pub fn write_pvar<W: Write>(
     mut writer: W,
     variants: &[PgenVariantRecord],
 ) -> Result<(), CoreError> {
+    write_pvar_header(&mut writer)?;
+    variants
+        .iter()
+        .try_for_each(|var| write_pvar_row(&mut writer, &var.site))
+}
+
+/// Writes the `.pvar` column header.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O failure.
+pub fn write_pvar_header<W: Write>(mut writer: W) -> Result<(), CoreError> {
     writeln!(writer, "#CHROM\tPOS\tID\tREF\tALT")
-        .map_err(|e| CoreError::Storage(format!("write .pvar header: {e}")))?;
-    for var in variants {
-        let chrom = sanitize_plink_token(&var.site.contig, "chrUn");
-        let id = sanitize_plink_token(&var.site.id, ".");
-        let ref_a = sanitize_plink_token(&var.site.ref_allele, "N");
-        let alt_a = sanitize_plink_token(&var.site.alt_allele, ".");
-        writeln!(
-            writer,
-            "{chrom}\t{}\t{id}\t{ref_a}\t{alt_a}",
-            var.site.pos_1based.max(1)
-        )
-        .map_err(|e| CoreError::Storage(format!("write .pvar row: {e}")))?;
-    }
-    Ok(())
+        .map_err(|e| CoreError::Storage(format!("write .pvar header: {e}")))
+}
+
+/// Writes one `.pvar` row with sanitized TSV tokens.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O failure.
+pub fn write_pvar_row<W: Write>(mut writer: W, site: &PgenSiteMeta) -> Result<(), CoreError> {
+    writeln!(
+        writer,
+        "{}\t{}\t{}\t{}\t{}",
+        sanitize_plink_token(&site.contig, "chrUn"),
+        site.pos_1based.max(1),
+        sanitize_plink_token(&site.id, "."),
+        sanitize_plink_token(&site.ref_allele, "N"),
+        sanitize_plink_token(&site.alt_allele, "."),
+    )
+    .map_err(|e| CoreError::Storage(format!("write .pvar row: {e}")))
 }
 
 /// Writes a companion PLINK 2 `.psam` sample table with sanitized `#IID` tokens.
@@ -578,7 +506,8 @@ pub fn write_plink2_fileset(
     let sample_ct = u32::try_from(samples.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "PGEN sample_ct (u32)",
     })?;
-    let par = ParIntervals::grch38();
+    // The copies of chrY do not depend on the pseudoautosomal regions.
+    let par = ParIntervals::default();
     let masked_variants: Vec<PgenVariantRecord> = variants
         .iter()
         .map(|v| v.with_zero_ploidy_masked(samples, &par))

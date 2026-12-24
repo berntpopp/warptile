@@ -122,6 +122,7 @@ fn make_record(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -163,6 +164,7 @@ fn build_synthetic_callset(
                     end_0based_excl: pos + 500,
                     is_hom: false,
                     origin_allele: rec.allele_uid,
+                    called_ploidy: None,
                 });
             }
             if i.is_multiple_of(50) {
@@ -194,6 +196,7 @@ fn build_synthetic_callset(
                 band,
                 min_dp: 25,
                 min_gq: 30,
+                attrs: warptile_core::RefBlockAttrs::default(),
             });
             r_pos += len + 100;
         }

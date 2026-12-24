@@ -3,37 +3,46 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use warptile_core::{BlobPackId, CoreError, SnapshotSeq, SubjectStripeId};
+use warptile_core::{BlobPackId, CoreError, SubjectStripeId};
 
-use crate::blob_pack::BlobPackDescriptor;
-use crate::engine::WarptileEngine;
+use crate::engine::{WarptileEngine, load_vectors};
+use crate::engine_commit::StagedCommit;
 use crate::manifest::{DetachedColumnDescriptor, HeaderTemplateEntry, ManifestSnapshot, VectorRef};
 use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalSegmentRef};
 use crate::partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 
-pub(crate) type RebasedCommit = (
-    SnapshotSeq,
-    ManifestSnapshot,
-    CatalogPartitions,
-    DirtyPartitions,
-);
+/// Three-way merge of one setting: takes this engine's value if it changed it since `base`.
+fn merge_setting<T: PartialEq + Clone>(
+    base: Option<&T>,
+    fresh: Option<&T>,
+    ours: &T,
+    conflict: impl Fn() -> CoreError,
+) -> Result<Option<T>, CoreError> {
+    if base == Some(ours) || fresh == Some(ours) {
+        return Ok(None);
+    }
+    if fresh != base {
+        return Err(conflict());
+    }
+    Ok(Some(ours.clone()))
+}
 
 impl WarptileEngine {
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "stripe-disjoint multi-writer CAS rebase across all catalog namespaces"
     )]
     pub(crate) async fn rebase_onto_fresh(
         &self,
         fresh_snap: &ManifestSnapshot,
-        fresh_parts: &CatalogPartitions,
-        cow_snap: &ManifestSnapshot,
-        cow_parts: &CatalogPartitions,
-        cow_dirty: &DirtyPartitions,
-        staged_seal: &mut Option<BlobPackDescriptor>,
-        pack_rebind: &mut Option<(BlobPackId, BlobPackDescriptor)>,
-    ) -> Result<RebasedCommit, CoreError> {
+        cow: &StagedCommit,
+    ) -> Result<StagedCommit, CoreError> {
+        let conflict = || CoreError::CasConflict {
+            expected: self.committed.seq.0,
+            actual: fresh_snap.seq.0,
+        };
+        let (cow_snap, cow_parts, cow_dirty) = (&cow.snap, &cow.parts, &cow.dirty);
+        let fresh_parts = &CatalogPartitions::load(&self.manifests, &fresh_snap.partitions).await?;
         let ext_stripes = changed_stripes_between(
             &self.committed_partitions,
             fresh_parts,
@@ -41,10 +50,7 @@ impl WarptileEngine {
             fresh_snap,
         );
         if !cow_dirty.touched_stripes.is_disjoint(&ext_stripes) {
-            return Err(CoreError::CasConflict {
-                expected: self.committed.seq.0,
-                actual: fresh_snap.seq.0,
-            });
+            return Err(conflict());
         }
 
         let mut merged_snap = fresh_snap.clone();
@@ -61,18 +67,19 @@ impl WarptileEngine {
             .unwrap_or(0);
 
         for (&pid, desc) in &cow_parts.blob_packs {
-            if self.committed_partitions.blob_packs.contains_key(&pid) {
+            let base = self.committed_partitions.blob_packs.get(&pid);
+            if base == Some(desc) {
                 continue;
             }
-            if let Some(existing) = fresh_parts.blob_packs.get(&pid) {
+            let existing = fresh_parts.blob_packs.get(&pid);
+            if base.is_some() && existing != base {
+                return Err(conflict());
+            }
+            if let (None, Some(existing)) = (base, existing) {
                 if existing.object_key != desc.object_key {
                     let new_pid = BlobPackId(next_free_pack);
                     next_free_pack = next_free_pack.saturating_add(1);
                     let rebound = self.packs.rebind_pack_id(desc, new_pid).await?;
-                    if staged_seal.as_ref().is_some_and(|s| s.pack_id == pid) {
-                        *staged_seal = Some(rebound.clone());
-                        *pack_rebind = Some((pid, rebound.clone()));
-                    }
                     pack_remap.insert(pid, new_pid);
                     merged_parts.insert_pack(rebound, &mut merged_dirty);
                 }
@@ -88,10 +95,7 @@ impl WarptileEngine {
             if fresh_parts.callsets.contains_key(&cid)
                 && fresh_parts.callsets.get(&cid) != self.committed_partitions.callsets.get(&cid)
             {
-                return Err(CoreError::CasConflict {
-                    expected: self.committed.seq.0,
-                    actual: fresh_snap.seq.0,
-                });
+                return Err(conflict());
             }
             let mut d = desc.clone();
             if let Some(loc) = &mut d.location
@@ -138,10 +142,7 @@ impl WarptileEngine {
         for &win in &cow_dirty.ann_windows {
             if fresh_parts.annotations.get(&win) != self.committed_partitions.annotations.get(&win)
             {
-                return Err(CoreError::CasConflict {
-                    expected: self.committed.seq.0,
-                    actual: fresh_snap.seq.0,
-                });
+                return Err(conflict());
             }
             match cow_parts.annotations.get(&win) {
                 Some(aref) => {
@@ -165,10 +166,7 @@ impl WarptileEngine {
                     .get(&field)
                     .and_then(|d| d.versions.get(&tile_id));
                 if fresh_ver != base_vers.and_then(|m| m.get(&tile_id)) {
-                    return Err(CoreError::CasConflict {
-                        expected: self.committed.seq.0,
-                        actual: fresh_snap.seq.0,
-                    });
+                    return Err(conflict());
                 }
                 let entry =
                     merged_snap
@@ -205,18 +203,52 @@ impl WarptileEngine {
         merged_snap
             .shredded_subjects
             .extend(cow_snap.shredded_subjects.iter().copied());
-        for (&m, scope) in &cow_snap.assay_scopes {
-            if self.committed.assay_scopes.get(&m) != Some(scope) {
-                merged_snap.assay_scopes.insert(m, scope.clone());
+        let (base, merged) = (&self.committed, &mut merged_snap);
+        for (k, v) in &cow_snap.contig_kinds {
+            let fresh = fresh_snap.contig_kinds.get(k);
+            if let Some(v) = merge_setting(base.contig_kinds.get(k), fresh, v, conflict)? {
+                merged.contig_kinds.insert(*k, v);
             }
         }
-        for (&k, qc) in &cow_snap.qc_states {
-            if self.committed.qc_states.get(&k) != Some(qc) {
-                merged_snap.qc_states.insert(k, qc.clone());
+        for (k, v) in &cow_snap.assay_scopes {
+            let fresh = fresh_snap.assay_scopes.get(k);
+            if let Some(v) = merge_setting(base.assay_scopes.get(k), fresh, v, conflict)? {
+                merged.assay_scopes.insert(*k, v);
             }
         }
-        if cow_snap.storage_profile != self.committed.storage_profile {
-            merged_snap.storage_profile = cow_snap.storage_profile;
+        for (k, v) in &cow_snap.qc_states {
+            let fresh = fresh_snap.qc_states.get(k);
+            if let Some(v) = merge_setting(base.qc_states.get(k), fresh, v, conflict)? {
+                merged.qc_states.insert(*k, v);
+            }
+        }
+        let (ours, fresh) = (cow_snap, fresh_snap);
+        if let Some(v) = merge_setting(Some(&base.par), Some(&fresh.par), &ours.par, conflict)? {
+            merged.par = v;
+        }
+        if let Some(v) = merge_setting(
+            Some(&base.coord_system),
+            Some(&fresh.coord_system),
+            &ours.coord_system,
+            conflict,
+        )? {
+            merged.coord_system = v;
+        }
+        if let Some(v) = merge_setting(
+            Some(&base.policy),
+            Some(&fresh.policy),
+            &ours.policy,
+            conflict,
+        )? {
+            merged.policy = v;
+        }
+        if let Some(v) = merge_setting(
+            Some(&base.storage_profile),
+            Some(&fresh.storage_profile),
+            &ours.storage_profile,
+            conflict,
+        )? {
+            merged.storage_profile = v;
         }
 
         let known_segs: BTreeSet<String> = merged_snap
@@ -244,7 +276,14 @@ impl WarptileEngine {
                 .map(|p| p.0 >> PACK_BUCKET_SHIFT),
         );
 
-        Ok((fresh_snap.seq, merged_snap, merged_parts, merged_dirty))
+        let vectors = load_vectors(&self.store, &merged_parts).await?;
+        Ok(StagedCommit {
+            snap: merged_snap,
+            parts: merged_parts,
+            dirty: merged_dirty,
+            vectors,
+            own_segments: cow.own_segments.clone(),
+        })
     }
 }
 
@@ -261,6 +300,9 @@ pub(crate) fn collect_referenced_keys(
             out.insert(sref.object_key.clone());
             if let Some(aux) = &sref.aux_column_key {
                 out.insert(aux.clone());
+            }
+            if let Some(summary) = &sref.window_summary {
+                out.insert(summary.object_key.clone());
             }
         }
     }

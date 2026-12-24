@@ -81,6 +81,7 @@ fn make_snv_record(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -134,6 +135,7 @@ fn build_multi_window_facts(
             if s % 2 == 0 {
                 let hom = s % 4 == 0;
                 bucket.push(Fact::Call(CallFact {
+                    written_first: false,
                     allele_uid: uid,
                     subject,
                     modality: ModalitySlot::SrsWgs,
@@ -144,6 +146,7 @@ fn build_multi_window_facts(
                     pass: true,
                     // Non-quantized GQ (43) triggers .wtl.col creation in LocusBcf, skipped in LocusGt.
                     gq: 43,
+                    zero_gq: false,
                     somatic: false,
                     somatic_vaf: None,
                     heteroplasmy: None,
@@ -151,12 +154,14 @@ fn build_multi_window_facts(
             }
             if win == shared_alleles[0].0 && s % 3 == 0 {
                 bucket.push(Fact::Star(StarFact {
+                    written_first: false,
                     subject,
                     modality: ModalitySlot::SrsWgs,
                     start_0based: pos.saturating_add(50),
                     end_0based_excl: pos.saturating_add(120),
                     is_hom: false,
                     origin_allele: del_origin,
+                    called_ploidy: None,
                 }));
             }
         }
@@ -168,6 +173,7 @@ fn build_multi_window_facts(
         .entry((stripe, singleton_win))
         .or_default()
         .push(Fact::Call(CallFact {
+            written_first: false,
             allele_uid: singleton_allele,
             subject: subj0,
             modality: ModalitySlot::SrsWgs,
@@ -177,6 +183,7 @@ fn build_multi_window_facts(
             phased: false,
             pass: true,
             gq: 61,
+            zero_gq: false,
             somatic: false,
             somatic_vaf: None,
             heteroplasmy: None,
@@ -482,12 +489,14 @@ fn waux_v4_lossless_roundtrip_and_compression_vs_v3() {
     }
     for local in 0_u16..250 {
         aux.star_facts.push(StarFact {
+            written_first: false,
             subject: GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(local)),
             modality: ModalitySlot::SrsWgs,
             start_0based: 655_800,
             end_0based_excl: 655_950,
             is_hom: local % 9 == 0,
             origin_allele: uid_del,
+            called_ploidy: None,
         });
     }
     aux.band0_intervals
@@ -567,6 +576,7 @@ async fn locus_only_single_callset_ingest_and_replace_skip_blob_packs() {
         min_dp: 30,
         min_gq: 40,
         band: CallabilityBand::Band3HighPass,
+        attrs: warptile_core::RefBlockAttrs::default(),
     });
 
     let r1 = engine.ingest_callset(sub1).await.unwrap();
@@ -593,6 +603,7 @@ async fn locus_only_single_callset_ingest_and_replace_skip_blob_packs() {
         min_dp: 30,
         min_gq: 40,
         band: CallabilityBand::Band3HighPass,
+        attrs: warptile_core::RefBlockAttrs::default(),
     });
 
     let r2 = engine.replace_callset(CallsetId(100), sub2).await.unwrap();

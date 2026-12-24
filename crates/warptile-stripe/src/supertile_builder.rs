@@ -1,11 +1,12 @@
 //! $O(1)$-indexed [`SuperTileBuilder`], `.wtl` wire serializer/deserializer, and on-wire
 //! Structure-of-Arrays (`SoA`) allele encoder.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    AlleleUid, AssayScope, CoreError, ModalitySlot, SubjectStripeId, SuperTileId, WindowId,
+    AlleleUid, AlleleUidBuildHasher, AlleleUidHashMap, AssayScope, CoreError, ModalitySlot,
+    SubjectStripeId, SuperTileId, WindowId,
 };
 
 use crate::boundary::BoundaryIndex;
@@ -133,7 +134,7 @@ impl SuperTile {
         let mut bw = WireWriter::new();
         self.boundary.encode_into(&mut bw)?;
         let (allele_bytes, mut toc_flags) = encode_soa_alleles(&self.alleles);
-        let allele_map: HashMap<AlleleUid, (u32, u32)> = self
+        let allele_map: AlleleUidHashMap<(u32, u32)> = self
             .alleles
             .iter()
             .enumerate()
@@ -238,6 +239,32 @@ impl SuperTile {
     /// # Errors
     /// Returns wire, magic, checksum, or structural validation errors.
     pub fn decode_wire(bytes: &[u8]) -> Result<Self, CoreError> {
+        Self::decode_sections(bytes, |view, stripe, modality| {
+            view.decode_section_with_phase(stripe, modality)
+        })
+    }
+
+    /// Same as [`Self::decode_wire`] without decoding the haplotype order, which takes longer than
+    /// the rest. The tile can be scrubbed and written again, see [`SectionPhase::Stored`].
+    ///
+    /// [`SectionPhase::Stored`]: crate::SectionPhase::Stored
+    ///
+    /// # Errors
+    /// Same as [`Self::decode_wire`].
+    pub fn decode_for_rewrite(bytes: &[u8]) -> Result<Self, CoreError> {
+        Self::decode_sections(bytes, |view, stripe, modality| {
+            view.decode_section_for_rewrite(stripe, modality)
+        })
+    }
+
+    fn decode_sections<'a>(
+        bytes: &'a [u8],
+        decode: impl Fn(
+            &SuperTileView<&'a [u8]>,
+            SubjectStripeId,
+            ModalitySlot,
+        ) -> Result<Option<ModalitySection>, CoreError>,
+    ) -> Result<Self, CoreError> {
         let view = SuperTileView::open(bytes)?;
         let header = view.header();
         let mut builder = SuperTileBuilder::with_allele_capacity(
@@ -258,8 +285,7 @@ impl SuperTile {
             }
         }
         for entry in view.section_directory()? {
-            let section = view
-                .decode_section(entry.stripe, entry.modality)?
+            let section = decode(&view, entry.stripe, entry.modality)?
                 .ok_or_else(|| CoreError::Codec("missing section payload".to_owned()))?;
             builder.insert_section(section)?;
         }
@@ -308,7 +334,10 @@ impl SuperTileBuilder {
                 id,
                 boundary: BoundaryIndex::empty(id.window),
                 alleles: Vec::with_capacity(allele_capacity),
-                uid_to_idx: HashMap::with_capacity(allele_capacity),
+                uid_to_idx: AlleleUidHashMap::with_capacity_and_hasher(
+                    allele_capacity,
+                    AlleleUidBuildHasher,
+                ),
                 soa: AlleleSoaIndex::default(),
                 sections: BTreeMap::new(),
                 somatic: Vec::new(),

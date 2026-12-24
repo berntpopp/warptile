@@ -3,9 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::records::OneCopy;
 
 /// Diploid, haploid, or uncalled genotype using 0-based allele indices (`0 = REF`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GenotypeCall {
     /// Allele calls (`None` represents `.` missing). Length 1 = haploid, 2 = diploid.
     pub alleles: Vec<Option<u16>>,
@@ -53,10 +54,43 @@ impl GenotypeCall {
         count
     }
 
+    /// `true` if the genotype holds one copy of `allele_1based` and writes it first, as `1|0` and
+    /// `1/.` do. A haploid call has no order.
+    #[must_use]
+    pub fn is_written_first(&self, allele_1based: u16) -> bool {
+        self.alleles.len() > 1
+            && self.alt_dosage_for(allele_1based) == 1
+            && self.alleles.first() == Some(&Some(allele_1based))
+    }
+
+    /// `true` for a half-call that writes its called copy before the missing one, as `0/.` and
+    /// `1|.` do.
+    #[must_use]
+    pub fn is_called_first(&self) -> bool {
+        self.one_copy() == OneCopy::Half && self.alleles.first().is_some_and(Option::is_some)
+    }
+
+    /// How the genotype is written if exactly one copy is called.
+    #[must_use]
+    pub fn one_copy(&self) -> OneCopy {
+        match (self.called_ploidy(), self.alleles.len()) {
+            (1, 1) => OneCopy::Haploid,
+            (1, _) => OneCopy::Half,
+            _ => OneCopy::Unknown,
+        }
+    }
+
     /// Returns `true` if all alleles are called and equal to `0` (`REF`).
     #[must_use]
     pub fn is_hom_ref(&self) -> bool {
         !self.alleles.is_empty() && self.alleles.iter().all(|&a| a == Some(0))
+    }
+
+    /// Returns `true` if at least one allele is called and every called allele is `REF` (`0/0`,
+    /// `0`, or a half-call `0/.`).
+    #[must_use]
+    pub fn is_called_ref_only(&self) -> bool {
+        self.called_ploidy() > 0 && self.alleles.iter().flatten().all(|&a| a == 0)
     }
 
     /// Returns `true` if all alleles are called and equal to `allele_1based`.

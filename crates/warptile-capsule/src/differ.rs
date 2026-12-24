@@ -22,7 +22,7 @@ use crate::format::{GRAPH_CONTIG, WarpCapsuleData};
 use crate::quantize::{record_alt_index, record_passes};
 
 /// Minimum deleted base-pair count emitting a downstream spanning deletion (`*`) interval.
-pub const MIN_SPANNING_DELETION_BP: usize = 2;
+pub const MIN_SPANNING_DELETION_BP: usize = 1;
 
 /// Stateless streaming capsule differ.
 #[derive(Debug, Clone, Copy, Default)]
@@ -59,8 +59,10 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             delta_ac,
             delta_hom,
             phased,
+            written_first,
             pass,
             gq,
+            zero_gq,
             partition,
             somatic_vaf,
             heteroplasmy,
@@ -72,7 +74,9 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             key.push(modality.as_u8());
             key.extend_from_slice(&[delta_ac.unsigned_abs(), delta_hom.unsigned_abs()]);
             key.extend_from_slice(&[u8::from(*phased), u8::from(*pass), *gq]);
+            key.push(u8::from(*zero_gq));
             key.push(crate::record_codec::partition_byte(*partition));
+            put_opt(&mut key, written_first.map(u8::from));
             put_opt(&mut key, somatic_vaf.map(|v| v.0));
             put_opt(&mut key, heteroplasmy.map(|h| h.0));
             if *delta_ac != 0 {
@@ -106,6 +110,8 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             end_0based_excl,
             is_hom,
             origin_allele,
+            written_first,
+            called_ploidy,
             sign,
         } => {
             put_window(&mut key, *window);
@@ -114,6 +120,8 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             key.extend_from_slice(&end_0based_excl.to_be_bytes());
             key.extend_from_slice(&subject.0.to_be_bytes());
             key.extend_from_slice(&[modality.as_u8(), u8::from(*is_hom)]);
+            key.push(u8::from(*written_first));
+            key.push(called_ploidy.map_or(0, |c| c.saturating_add(1)));
             key.extend_from_slice(&origin_allele.to_bytes());
             sign.signum()
         }
@@ -141,7 +149,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
 }
 
 /// Computes a parsimony-normalized [`SpanningDeletionInterval`] for a linear `(pos, REF, ALT)`
-/// deletion allele (`>= 2 bp` net deleted bases).
+/// deletion allele (at least one net deleted base).
 ///
 /// Trims shared suffix and prefix bases via [`normalize_linear_allele`] before computing the
 /// deleted span so redundant context padding never over-extends `[pos + 1, pos + ref_len)`, and
@@ -186,11 +194,12 @@ pub fn linear_spanning_deletion(
         end_0based_excl,
         is_hom,
         origin_allele,
+        called_ploidy: None,
     })
 }
 
 /// Derives the parsimony-normalized [`SpanningDeletionInterval`] for a linear deletion record
-/// when its primary ALT allele has `dosage > 0` and deletes `>= 2 bp`.
+/// when its primary ALT allele has `dosage > 0` and deletes at least one base.
 #[must_use]
 pub fn record_spanning_deletion(record: &CapsuleVariantRecord) -> Option<SpanningDeletionInterval> {
     let LocusAnchor::Linear {
@@ -218,6 +227,12 @@ pub fn record_spanning_deletion(record: &CapsuleVariantRecord) -> Option<Spannin
         record.gt.is_hom_alt(alt),
         record.allele_uid,
     )
+    .map(|span| SpanningDeletionInterval {
+        called_ploidy: record
+            .ploidy_override
+            .map(warptile_core::PloidyException::copy_count),
+        ..span
+    })
 }
 
 /// Normalizes a stored `SpanningDeletionInterval` if its `origin_allele` corresponds to an
@@ -259,7 +274,10 @@ fn normalize_stored_span(
         span.is_hom,
         span.origin_allele,
     )
-    .unwrap_or(span)
+    .map_or(span, |trimmed| SpanningDeletionInterval {
+        called_ploidy: span.called_ploidy,
+        ..trimmed
+    })
 }
 
 /// Window of a record anchor (graph snarls map onto [`GRAPH_CONTIG`] node-id windows).
@@ -352,8 +370,10 @@ fn expand_parts(
             delta_ac: signed(dosage, sign)?,
             delta_hom: sign * i8::from(is_hom),
             phased: rec.gt.phased,
+            written_first: Some(rec.gt.is_written_first(alt)),
             pass: record_passes(rec),
             gq: rec.gq,
+            zero_gq: rec.gq_opt() == Some(0),
             partition: rec.partition,
             somatic_vaf: rec.somatic_vaf,
             heteroplasmy: rec.heteroplasmy,
@@ -387,6 +407,8 @@ fn expand_parts(
                 end_0based_excl: end,
                 is_hom: span.is_hom,
                 origin_allele: span.origin_allele,
+                written_first: false,
+                called_ploidy: span.called_ploidy,
                 sign,
             });
         }
@@ -409,7 +431,17 @@ fn expand_parts(
 }
 
 /// Expands `data` into keyed, signed events sorted by canonical key.
+///
+/// Sites-only reference blocks are rejected: the capsule does not list the sites they apply to, so
+/// their deltas would claim evidence between records.
 fn expand(data: &WarpCapsuleData, sign: i8) -> Result<Vec<Keyed>, CoreError> {
+    if data.ref_blocks.iter().any(|b| b.attrs.sites_only) {
+        return Err(CoreError::Codec(
+            "a bulk-ingested capsule has sites-only reference blocks and cannot be turned into \
+             callability deltas; ingest the source VCF instead"
+                .to_owned(),
+        ));
+    }
     expand_parts(
         data.subject,
         data.modality,

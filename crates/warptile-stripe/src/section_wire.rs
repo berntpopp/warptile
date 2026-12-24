@@ -1,49 +1,46 @@
 //! Wire codec, compact `allele_idx: u32` [`WitnessPlane`] serialization, and lazy zero-copy
 //! section extraction for [`ModalitySection`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use croaring::{Bitmap, Portable};
 use warptile_codec::{SpanningDeletionPlane, WitnessEntry as CodecWitnessEntry, WitnessPlane};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigId, CoreError, LocalSubjectId, LogHeteroplasmy, ModalitySlot,
-    PloidyException, SubjectStripeId, SubthresholdWitness, WindowId,
+    AlleleUid, AlleleUidHashMap, CallabilityBand, ContigId, CoreError, LocalSubjectId,
+    LogHeteroplasmy, ModalitySlot, PloidyException, SubjectStripeId, SubthresholdWitness, WindowId,
 };
 
 use crate::bitset::StripeBitset;
 use crate::callability::{CallabilityPlane, decode_lazy_callability_at};
 use crate::planes::{decode_sites, encode_sites, lookup_site_carriers_in_wire};
+use crate::ploidy_wire::{PloidyItem, add_own_record, read_ploidy, write_ploidy};
 use crate::section::{
-    HeteroplasmyEntry, ModalitySection, PloidyExceptionEntry, SparseSectionScratch, StarEntry,
-    TargetedResolution, WitnessEntry,
+    HeteroplasmyEntry, ModalitySection, SparseSectionScratch, StarEntry, TargetedResolution,
+    WitnessEntry,
 };
+use crate::section_phase::SectionPhase;
 use crate::wirefmt::{
     check_local_bitmap, expect_eof, len_u32, read_bitmap, read_bool, read_count, read_uid,
     to_usize, write_bitmap, write_count, write_uid,
 };
 
-fn ploidy_from_u8(value: u8) -> Result<PloidyException, CoreError> {
-    match value {
-        0 => Ok(PloidyException::ZeroCopy),
-        1 => Ok(PloidyException::Haploid),
-        2 => Ok(PloidyException::Diploid),
-        other => Err(CoreError::Codec(format!(
-            "invalid ploidy exception {other}"
-        ))),
-    }
-}
-
 impl ModalitySection {
     /// Appends the section wire form (heteroplasmy only when `with_heteroplasmy`).
     ///
     /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] on oversized payloads.
+    /// Returns [`CoreError::IntegerOverflow`] on oversized payloads, and [`CoreError::Codec`] for
+    /// a section with phase, which only a tile can store.
     pub fn encode_into(
         &self,
         w: &mut WireWriter,
         with_heteroplasmy: bool,
     ) -> Result<(), CoreError> {
+        if self.phase != SectionPhase::Unknown {
+            return Err(CoreError::Codec(
+                "the plain section form has no phase".to_owned(),
+            ));
+        }
         self.encode_with_alleles(w, with_heteroplasmy, None)
     }
 
@@ -51,7 +48,7 @@ impl ModalitySection {
         &self,
         w: &mut WireWriter,
         with_heteroplasmy: bool,
-        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+        allele_map: Option<&AlleleUidHashMap<(u32, u32)>>,
     ) -> Result<(), CoreError> {
         let mut body = WireWriter::new();
         body.write_u32(self.stripe.0);
@@ -91,13 +88,7 @@ impl ModalitySection {
             write_bitmap(&mut body, &star.star_het)?;
             write_bitmap(&mut body, &star.star_hom)?;
         }
-        write_count(&mut body, self.ploidy.len(), "ploidy exception count")?;
-        for p in &self.ploidy {
-            body.write_u16(p.local.0);
-            body.write_u32(p.start_0based);
-            body.write_u32(p.end_0based_excl);
-            body.write_u8(p.exception.copy_count());
-        }
+        write_ploidy(&mut body, &self.ploidy, &self.star_ploidy, &self.own_calls)?;
         self.encode_witnesses(&mut body, allele_map)?;
         if with_heteroplasmy {
             write_count(&mut body, self.heteroplasmy.len(), "heteroplasmy count")?;
@@ -120,14 +111,14 @@ impl ModalitySection {
         };
         w.write_raw(&subtoc.encode());
         w.write_raw(body.as_slice());
-        Ok(())
+        self.encode_phase(w)
     }
 
     pub(crate) fn encode_with_alleles(
         &self,
         w: &mut WireWriter,
         with_heteroplasmy: bool,
-        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+        allele_map: Option<&AlleleUidHashMap<(u32, u32)>>,
     ) -> Result<(), CoreError> {
         w.write_u32(self.stripe.0);
         w.write_u8(self.modality.as_u8());
@@ -156,13 +147,7 @@ impl ModalitySection {
             write_bitmap(w, &star.star_het)?;
             write_bitmap(w, &star.star_hom)?;
         }
-        write_count(w, self.ploidy.len(), "ploidy exception count")?;
-        for p in &self.ploidy {
-            w.write_u16(p.local.0);
-            w.write_u32(p.start_0based);
-            w.write_u32(p.end_0based_excl);
-            w.write_u8(p.exception.copy_count());
-        }
+        write_ploidy(w, &self.ploidy, &self.star_ploidy, &self.own_calls)?;
         self.encode_witnesses(w, allele_map)?;
         if with_heteroplasmy {
             write_count(w, self.heteroplasmy.len(), "heteroplasmy count")?;
@@ -178,7 +163,7 @@ impl ModalitySection {
     fn encode_witnesses(
         &self,
         w: &mut WireWriter,
-        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+        allele_map: Option<&AlleleUidHashMap<(u32, u32)>>,
     ) -> Result<(), CoreError> {
         let host_contig = self.callability.window().contig;
         let mut compact: Vec<(usize, CodecWitnessEntry)> = Vec::new();
@@ -388,15 +373,15 @@ impl ModalitySection {
                 star_hom,
             });
         }
-        let ploidy_count = read_count(cur, 11, "ploidy exception count")?;
-        for _ in 0..ploidy_count {
-            section.ploidy.push(PloidyExceptionEntry {
-                local: LocalSubjectId(cur.read_u16()?),
-                start_0based: cur.read_u32()?,
-                end_0based_excl: cur.read_u32()?,
-                exception: ploidy_from_u8(cur.read_u8()?)?,
-            });
-        }
+        read_ploidy(cur, |item| match item {
+            PloidyItem::All(entry) => section.ploidy.push(entry),
+            PloidyItem::InferredStar(entry) => section.star_ploidy.push(entry),
+            PloidyItem::OwnRecord {
+                allele_idx,
+                single,
+                subjects,
+            } => add_own_record(&mut section.own_calls, allele_idx, single, &subjects),
+        })?;
         section.witnesses = Self::decode_witnesses(cur, host_contig, resolve_allele)?;
         if with_heteroplasmy {
             let count = read_count(cur, 7, "heteroplasmy count")?;
@@ -487,6 +472,17 @@ pub(crate) fn decode_sparse_inputs_from_wire(
 
     let mut scope_mask = Box::new(StripeBitset::new());
     let mut ref_pass = Box::new(StripeBitset::new());
+    let mut called = Box::new(StripeBitset::new());
+    decode_lazy_callability_at(
+        &mut cur.clone(),
+        expected_window,
+        pos_0based,
+        CallabilityBand::Band1Low,
+        &mut scope_mask,
+        &mut called,
+    )?;
+    out.called = Some(called);
+    scope_mask.clear_all();
     decode_lazy_callability_at(
         &mut cur,
         expected_window,
@@ -511,13 +507,13 @@ pub(crate) fn decode_sparse_inputs_from_wire(
         }
     }
 
-    decode_wire_stars_and_ploidy(&mut cur, offset_u32, pos_0based, out)
+    decode_wire_stars_and_ploidy(&mut cur, offset_u32, (allele_idx, pos_0based), out)
 }
 
 pub(crate) fn decode_wire_stars_and_ploidy(
     cur: &mut WireCursor<'_>,
     offset_u32: u32,
-    pos_0based: u32,
+    (target, pos_0based): (u32, u32),
     out: &mut SparseSectionScratch,
 ) -> Result<(), CoreError> {
     let sdp_raw = cur.read_bytes_u32()?;
@@ -526,16 +522,7 @@ pub(crate) fn decode_wire_stars_and_ploidy(
     {
         let sdp = SpanningDeletionPlane::decode_wire(sdp_raw)?;
         let (s_het, s_hom) = sdp.star_at(off16);
-        if !s_het.is_empty() {
-            let mut b = Box::new(StripeBitset::new());
-            b.fill_from_roaring(&s_het)?;
-            out.star_het = Some(b);
-        }
-        if !s_hom.is_empty() {
-            let mut b = Box::new(StripeBitset::new());
-            b.fill_from_roaring(&s_hom)?;
-            out.star_hom = Some(b);
-        }
+        out.set_inferred_stars(&s_het, &s_hom)?;
     }
 
     let star_count = read_count(cur, 12, "star count")?;
@@ -561,29 +548,31 @@ pub(crate) fn decode_wire_stars_and_ploidy(
         }
     }
 
-    let ploidy_count = read_count(cur, 11, "ploidy exception count")?;
-    for _ in 0..ploidy_count {
-        let local = LocalSubjectId(cur.read_u16()?);
-        let start = cur.read_u32()?;
-        let end = cur.read_u32()?;
-        let exc = ploidy_from_u8(cur.read_u8()?)?;
-        if pos_0based >= start && pos_0based < end {
-            out.has_ploidy_exc = true;
-            match exc {
-                PloidyException::ZeroCopy => out
-                    .ploidy_zero
-                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
-                    .set(local),
-                PloidyException::Haploid => out
-                    .ploidy_haploid
-                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
-                    .set(local),
-                PloidyException::Diploid => out
-                    .ploidy_diploid
-                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
-                    .set(local),
+    let mut own = Vec::new();
+    read_ploidy(cur, |item| {
+        let p = match item {
+            PloidyItem::All(p) => p,
+            PloidyItem::OwnRecord {
+                allele_idx,
+                single,
+                subjects,
+            } if allele_idx == target => {
+                return add_own_record(&mut own, allele_idx, single, &subjects);
             }
+            _ => return,
+        };
+        if pos_0based < p.start_0based || pos_0based >= p.end_0based_excl {
+            return;
         }
-    }
-    Ok(())
+        out.has_ploidy_exc = true;
+        let plane = match p.exception {
+            PloidyException::ZeroCopy => &mut out.ploidy_zero,
+            PloidyException::Haploid => &mut out.ploidy_haploid,
+            PloidyException::Diploid => &mut out.ploidy_diploid,
+        };
+        plane
+            .get_or_insert_with(|| Box::new(StripeBitset::new()))
+            .set(p.local);
+    })?;
+    own.iter().try_for_each(|o| o.apply_sparse(out))
 }

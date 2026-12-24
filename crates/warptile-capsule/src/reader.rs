@@ -6,6 +6,7 @@ use warptile_core::wire::{WireCursor, verify_crc32};
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor, PartitionKind};
 
 use crate::chunk::contig_chunk_section_id;
+use crate::decode_limit::DecodeBudget;
 use crate::format::{
     CapsuleContigData, CapsuleHeader, CapsuleMode, ContigDirectoryEntry, DIRECTORY_ENTRY_LEN,
     MetadataSection, WARP_FOOTER_LEN, WARP_HEADER_LEN, WarpCapsuleData, WarpFooter, to_usize,
@@ -16,6 +17,23 @@ use crate::quantize::QuantizedCall;
 use crate::section::{
     CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, decode_metadata, open_directory, open_section,
 };
+use crate::site_calls::SiteCalls;
+
+/// Policy applied while opening and decoding a capsule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapsuleOpenOptions {
+    /// Reject capsules that are not envelope-encrypted.
+    ///
+    /// A plaintext capsule is only CRC-protected, so without this anyone able to write the file
+    /// could replace an encrypted capsule with a forged plaintext one unnoticed.
+    pub require_encrypted: bool,
+    /// Decoded-memory limit per contig group, replacing the default rule described at
+    /// [`crate::MAX_DECODED_GROUP_BYTES`]. Raise it only for trusted capsules.
+    pub max_decoded_group_bytes: Option<u64>,
+    /// Drops the preserved `INFO` and `FORMAT` extras of every chunk after decoding it, for callers
+    /// that need only genotypes. They can take most of the memory.
+    pub skip_ext_tags: bool,
+}
 
 /// Zero-copy reader over immutable `.warp` v1 capsule bytes.
 pub struct WarpCapsuleReader<'a> {
@@ -25,6 +43,7 @@ pub struct WarpCapsuleReader<'a> {
     footer: WarpFooter,
     metadata: CapsuleMetadata,
     directory: Vec<ContigDirectoryEntry>,
+    options: CapsuleOpenOptions,
     groups_decoded: AtomicU64,
 }
 
@@ -73,6 +92,19 @@ impl<'a> WarpCapsuleReader<'a> {
         bytes: &'a [u8],
         cryptor: Option<&'a dyn EnvelopeCryptor>,
     ) -> Result<Self, CoreError> {
+        Self::open_with(bytes, cryptor, CapsuleOpenOptions::default())
+    }
+
+    /// Opens a capsule like [`Self::open`] under an explicit [`CapsuleOpenOptions`] policy.
+    ///
+    /// # Errors
+    /// As [`Self::open`], plus [`CoreError::DecryptionFailed`] if `options.require_encrypted` is
+    /// set and the capsule is not encrypted.
+    pub fn open_with(
+        bytes: &'a [u8],
+        cryptor: Option<&'a dyn EnvelopeCryptor>,
+        options: CapsuleOpenOptions,
+    ) -> Result<Self, CoreError> {
         let min_len = WARP_HEADER_LEN + WARP_FOOTER_LEN;
         if bytes.len() < min_len {
             return Err(CoreError::WireEof {
@@ -81,6 +113,11 @@ impl<'a> WarpCapsuleReader<'a> {
             });
         }
         let mut header = CapsuleHeader::decode(bytes)?;
+        if options.require_encrypted && !header.is_encrypted() {
+            return Err(CoreError::DecryptionFailed(
+                "capsule is not encrypted but encryption is required".to_owned(),
+            ));
+        }
         let (body, footer_bytes) = bytes.split_at(bytes.len() - WARP_FOOTER_LEN);
         let footer = WarpFooter::decode(footer_bytes)?;
         verify_crc32(body, footer.payload_crc32)?;
@@ -97,6 +134,10 @@ impl<'a> WarpCapsuleReader<'a> {
             subject: header.subject,
             cryptor,
             raw_sections: header.is_raw_sections(),
+            bound_header: header
+                .is_header_bound()
+                .then(|| bytes.get(..WARP_HEADER_LEN))
+                .flatten(),
         };
         let dir_plain = open_directory(ctx, header.is_encrypted(), stored_dir)?;
         let expected_contigs = if header.is_encrypted() && header.contig_count == 0 {
@@ -105,6 +146,7 @@ impl<'a> WarpCapsuleReader<'a> {
             Some(header.contig_count)
         };
         let (meta_section, directory) = parse_directory(&dir_plain, expected_contigs)?;
+        verify_footer_totals(&footer, &directory)?;
         header.contig_count =
             u32::try_from(directory.len()).map_err(|_| CoreError::IntegerOverflow {
                 context: "directory contig count (u32)",
@@ -131,6 +173,7 @@ impl<'a> WarpCapsuleReader<'a> {
             footer,
             metadata,
             directory,
+            options,
             groups_decoded: AtomicU64::new(0),
         })
     }
@@ -165,6 +208,12 @@ impl<'a> WarpCapsuleReader<'a> {
         &self.metadata.provenance
     }
 
+    /// Returns the genotypes by source line, if the capsule has them.
+    #[must_use]
+    pub const fn site_calls(&self) -> Option<&SiteCalls> {
+        self.metadata.site_calls.as_ref()
+    }
+
     /// Returns the contig directory (non-decreasing `ContigId`, one entry per chunk).
     #[must_use]
     pub fn directory(&self) -> &[ContigDirectoryEntry] {
@@ -195,12 +244,14 @@ impl<'a> WarpCapsuleReader<'a> {
         &self,
         entry: &ContigDirectoryEntry,
         chunk_ord: u16,
+        budget: &mut DecodeBudget,
     ) -> Result<DecodedGroup, CoreError> {
         let ctx = SectionCtx {
             callset: self.header.callset_id,
             subject: self.header.subject,
             cryptor: self.cryptor,
             raw_sections: self.header.is_raw_sections(),
+            bound_header: None,
         };
         let section_id = contig_chunk_section_id(entry.contig, chunk_ord)?;
         let stored = byte_range(self.bytes, entry.offset.0, entry.stored_len.0)?;
@@ -213,7 +264,7 @@ impl<'a> WarpCapsuleReader<'a> {
             entry.crc32,
         )?;
         self.groups_decoded.fetch_add(1, Ordering::Relaxed);
-        let group = decode_group(&plain, entry.contig, self.metadata.mode)?;
+        let group = decode_group(&plain, entry.contig, self.metadata.mode, budget)?;
         let record_count = match &group.records {
             GroupRecords::Lossless(r) => r.len(),
             GroupRecords::Quantized(q) => q.len(),
@@ -244,6 +295,18 @@ impl<'a> WarpCapsuleReader<'a> {
     /// # Errors
     /// Returns [`CoreError::ChecksumMismatch`], [`CoreError::Codec`], or envelope errors.
     pub fn read_contig(&self, contig: ContigId) -> Result<CapsuleContigData, CoreError> {
+        self.read_contig_within(contig, &mut self.decode_budget())
+    }
+
+    fn decode_budget(&self) -> DecodeBudget {
+        DecodeBudget::new(self.options.max_decoded_group_bytes)
+    }
+
+    fn read_contig_within(
+        &self,
+        contig: ContigId,
+        budget: &mut DecodeBudget,
+    ) -> Result<CapsuleContigData, CoreError> {
         let entries = self.contig_entries(contig);
         if entries.is_empty() {
             return Ok(CapsuleContigData::empty(contig));
@@ -253,9 +316,16 @@ impl<'a> WarpCapsuleReader<'a> {
             let chunk_ord = u16::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
                 context: "contig chunk ordinal (u16)",
             })?;
-            let group = self.decode_entry(entry, chunk_ord)?;
+            let group = self.decode_entry(entry, chunk_ord, budget)?;
             match group.records {
-                GroupRecords::Lossless(records) => extend_vec(&mut out.records, records),
+                GroupRecords::Lossless(mut records) => {
+                    if self.options.skip_ext_tags {
+                        for rec in &mut records {
+                            rec.ext_tags = Vec::new();
+                        }
+                    }
+                    extend_vec(&mut out.records, records);
+                }
                 GroupRecords::Quantized(calls) => {
                     out.records
                         .extend(calls.iter().map(|c| c.to_record(self.metadata.partition)));
@@ -277,12 +347,13 @@ impl<'a> WarpCapsuleReader<'a> {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
+        let mut budget = self.decode_budget();
         let mut out = Vec::new();
         for (idx, entry) in entries.iter().enumerate() {
             let chunk_ord = u16::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
                 context: "contig chunk ordinal (u16)",
             })?;
-            match self.decode_entry(entry, chunk_ord)?.records {
+            match self.decode_entry(entry, chunk_ord, &mut budget)?.records {
                 GroupRecords::Quantized(calls) => extend_vec(&mut out, calls),
                 GroupRecords::Lossless(records) => {
                     out.extend(records.iter().map(QuantizedCall::from_record));
@@ -307,8 +378,10 @@ impl<'a> WarpCapsuleReader<'a> {
         data.partition = self.metadata.partition;
         data.header_template_sha256 = self.header.header_template_sha256;
         data.provenance = self.metadata.provenance.clone();
+        data.site_calls.clone_from(&self.metadata.site_calls);
+        let mut budget = self.decode_budget();
         for contig in self.list_contigs() {
-            let mut part = self.read_contig(contig)?;
+            let mut part = self.read_contig_within(contig, &mut budget)?;
             data.records.append(&mut part.records);
             data.ref_blocks.append(&mut part.ref_blocks);
             data.spanning_deletions.append(&mut part.spanning_deletions);
@@ -327,6 +400,24 @@ impl<'a> WarpCapsuleReader<'a> {
         }
         Ok(data)
     }
+}
+
+/// Checks the unauthenticated footer totals against the directory.
+fn verify_footer_totals(
+    footer: &WarpFooter,
+    directory: &[ContigDirectoryEntry],
+) -> Result<(), CoreError> {
+    let sum = |field: fn(&ContigDirectoryEntry) -> u32| -> u64 {
+        directory.iter().map(|e| u64::from(field(e))).sum()
+    };
+    if sum(|e| e.record_count) != u64::from(footer.record_count)
+        || sum(|e| e.ref_block_count) != u64::from(footer.ref_block_count)
+    {
+        return Err(CoreError::Codec(
+            "footer totals disagree with directory".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_directory(

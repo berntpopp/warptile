@@ -83,6 +83,7 @@ fn snv(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -95,6 +96,7 @@ fn rblock(c: ContigId, s: u32, e: u32) -> ReferenceBlockInterval {
         band: CallabilityBand::Band3HighPass,
         min_dp: 25,
         min_gq: 35,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 
@@ -451,7 +453,7 @@ async fn engine_end_to_end_cascade_ploidy_star_somatic_replace_delete_annotation
 
     let (u1, u2, u3, u5) = (subj(0, 1), subj(0, 2), subj(0, 3), subj(0, 5));
     for u in [u1, u2, u3] {
-        eng.register_subject_karyotype(u, SexKaryotype::XX);
+        eng.register_subject_karyotype(u, SexKaryotype::XX).unwrap();
     }
 
     let (p0, p1) = (65_530_u32, 65_538_u32);
@@ -495,6 +497,7 @@ async fn engine_end_to_end_cascade_ploidy_star_somatic_replace_delete_annotation
         end_0based_excl: 65_542,
         is_hom: false,
         origin_allele: del,
+        called_ploidy: None,
     });
     eng.ingest_callset(c3).await.unwrap();
 
@@ -544,7 +547,9 @@ async fn engine_end_to_end_cascade_ploidy_star_somatic_replace_delete_annotation
         (r1.an.star_ac, r1.an.an_non_star, r1.an.an_total_with_star),
         (1, 3, 4)
     );
-    let wits = eng.query_subthreshold_witnesses(autosome, p1, Some(a1));
+    let wits = eng
+        .query_subthreshold_witnesses(autosome, p1, Some(a1))
+        .unwrap();
     assert_eq!(
         (wits.len(), wits[0].subject, wits[0].witness.ad_alt),
         (1, u1, 3)
@@ -612,7 +617,8 @@ async fn engine_end_to_end_cascade_ploidy_star_somatic_replace_delete_annotation
             .as_ref(),
         b"u2-srs"
     );
-    let hits =
-        re.query_alleles_by_consequence(autosome, 65_000, 66_000, ConsequenceClass::Missense);
+    let hits = re
+        .query_alleles_by_consequence(autosome, 65_000, 66_000, ConsequenceClass::Missense)
+        .unwrap();
     assert_eq!(hits, vec![a0]);
 }

@@ -1,7 +1,5 @@
 //! Window-scoped logical facts, coordinate decoders, and `MemWAL` event conversion.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_core::{
@@ -10,9 +8,16 @@ use warptile_core::{
     PloidyException, SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
 };
 
-use crate::deletion_vectors::StripeMvccVector;
-pub use crate::facts_differ::derive_callset_facts;
-use crate::memwal::{WalEntry, WalRecord};
+pub use crate::facts_differ::{derive_callset_facts, derive_partial_facts};
+pub use crate::facts_fold::{apply_fact_delta, fold_counts, is_fact_live, live_facts};
+pub(crate) use crate::facts_fold::{apply_wal, fold_facts};
+pub use crate::facts_own::OwnFact;
+pub use crate::facts_phase::{PhaseFact, PhaseKind, settle_phase};
+pub use crate::facts_runs::CoverFact;
+pub use crate::facts_star::{
+    StarFact, cut_stars_at_no_calls, explicit_star_origin, is_explicit_star,
+};
+use crate::memwal::WalRecord;
 
 /// Window size in base pairs (`64 kb`).
 pub const WINDOW_BP: u32 = WINDOW_SIZE_BP;
@@ -91,6 +96,17 @@ pub fn graph_snarl_window_pos(start_node_id: u64) -> (WindowId, u32) {
     (win, base.saturating_add(rem))
 }
 
+/// Contig and coordinate under which tiles index an allele: its linear anchor, or the
+/// pseudo-coordinate of its graph snarl.
+#[must_use]
+pub(crate) fn allele_scan_locus(uid: &AlleleUid) -> Option<(ContigId, u32)> {
+    if let Some((contig, pos, _)) = allele_linear_locus(uid) {
+        return Some((contig, pos));
+    }
+    let (window, pos) = graph_snarl_window_pos(allele_graph_snarl_node(uid)?);
+    Some((window.contig, pos))
+}
+
 /// Linear `(contig, start, span)` of a record anchor (`None` for graph snarls).
 #[must_use]
 pub const fn record_locus(record: &CapsuleVariantRecord) -> Option<(ContigId, u32, u32)> {
@@ -156,16 +172,39 @@ pub struct CallFact {
     pub hom: bool,
     /// Phased genotype.
     pub phased: bool,
+    /// The single copy is the first allele of the genotype: `1|0` instead of `0|1`.
+    pub written_first: bool,
     /// `FILTER == PASS`.
     pub pass: bool,
-    /// Genotype quality.
+    /// Genotype quality, `0` also when missing.
     pub gq: u8,
+    /// The source gives the quality `0`; older data does not record this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_gq: bool,
     /// Record routed to the somatic partition.
     pub somatic: bool,
     /// Somatic micro-VAF.
     pub somatic_vaf: Option<LogMicroVaf>,
     /// Mitochondrial heteroplasmy.
     pub heteroplasmy: Option<LogHeteroplasmy>,
+}
+
+impl CallFact {
+    /// Genotype quality, `None` when missing.
+    pub(crate) const fn gq_opt(&self) -> Option<u8> {
+        match (self.gq, self.zero_gq) {
+            (0, false) => None,
+            (gq, _) => Some(gq),
+        }
+    }
+
+    /// Drops the phase of a germline call from data written before haplotype order was kept. Tiles
+    /// and `MemWAL` records follow the same rule, so removals still match.
+    pub(crate) const fn forget_phase(&mut self) {
+        if self.dosage > 0 && !self.somatic {
+            self.phased = false;
+        }
+    }
 }
 
 /// Window-clipped reference callability band (`[start, end)`).
@@ -181,23 +220,6 @@ pub struct BandFact {
     pub end_0based_excl: u32,
     /// Callability band.
     pub band: CallabilityBand,
-}
-
-/// Window-clipped spanning deletion (`*`) interval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct StarFact {
-    /// Subject.
-    pub subject: GlobalSubjectId,
-    /// Modality.
-    pub modality: ModalitySlot,
-    /// Inclusive start.
-    pub start_0based: u32,
-    /// Exclusive end.
-    pub end_0based_excl: u32,
-    /// `*/*` (hom) vs. `*/x` (het).
-    pub is_hom: bool,
-    /// Originating deletion allele.
-    pub origin_allele: AlleleUid,
 }
 
 /// Qualifying sub-threshold alternate-read witness.
@@ -264,6 +286,14 @@ pub enum Fact {
     Witness(WitnessFact),
     /// Ploidy exception.
     Ploidy(PloidyFact),
+    /// Band that counts at [`Fact::Cover`] positions only (in memory, never in the `MemWAL`).
+    Run(BandFact),
+    /// Positions at which runs count (in memory, never in the `MemWAL`).
+    Cover(CoverFact),
+    /// Phase of calls without an allele.
+    Phase(PhaseFact),
+    /// Call on the record of an allele that is less complete than the one at its position.
+    Own(OwnFact),
 }
 
 /// A fact paired with its enclosing window.
@@ -294,10 +324,13 @@ impl Fact {
     pub const fn subject(&self) -> GlobalSubjectId {
         match self {
             Self::Call(f) => f.subject,
-            Self::Band(f) => f.subject,
+            Self::Band(f) | Self::Run(f) => f.subject,
             Self::Star(f) => f.subject,
             Self::Witness(f) => f.subject,
             Self::Ploidy(f) => f.subject,
+            Self::Cover(f) => f.subject,
+            Self::Phase(f) => f.subject,
+            Self::Own(f) => f.subject,
         }
     }
 
@@ -306,10 +339,13 @@ impl Fact {
     pub const fn modality(&self) -> ModalitySlot {
         match self {
             Self::Call(f) => f.modality,
-            Self::Band(f) => f.modality,
+            Self::Band(f) | Self::Run(f) => f.modality,
             Self::Star(f) => f.modality,
             Self::Witness(f) => f.modality,
             Self::Ploidy(f) => f.modality,
+            Self::Cover(f) => f.modality,
+            Self::Phase(f) => f.modality,
+            Self::Own(f) => f.modality,
         }
     }
 
@@ -318,16 +354,27 @@ impl Fact {
     pub const fn slot(&self) -> SlotKind {
         match self {
             Self::Call(f) => f.slot,
-            Self::Band(_) | Self::Star(_) | Self::Witness(_) | Self::Ploidy(_) => {
-                SlotKind::Germline
-            }
+            _ => SlotKind::Germline,
         }
+    }
+
+    /// Forgets the order of the alleles in a genotype. Returns `false` for a fact that says nothing
+    /// else.
+    pub(crate) const fn drop_order(&mut self) -> bool {
+        match self {
+            Self::Call(call) => call.written_first = false,
+            Self::Star(star) => star.written_first = false,
+            Self::Phase(_) => return false,
+            _ => {}
+        }
+        true
     }
 
     /// Encodes `sign * fact` (`sign` in `{-1, +1}`) in `window` as a `MemWAL` record.
     ///
     /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] if a signed dosage does not fit `i8`.
+    /// Returns [`CoreError::IntegerOverflow`] if a signed dosage does not fit `i8`, and
+    /// [`CoreError::Codec`] for facts that only exist in memory.
     pub fn to_record(&self, window: WindowId, sign: i8) -> Result<WalRecord, CoreError> {
         let overflow = || CoreError::IntegerOverflow {
             context: "signed fact dosage (i8)",
@@ -346,8 +393,10 @@ impl Fact {
                         delta_ac: dosage.checked_mul(sign).ok_or_else(overflow)?,
                         delta_hom: if f.hom { sign } else { 0 },
                         phased: f.phased,
+                        written_first: Some(f.written_first),
                         pass: f.pass,
                         gq: f.gq,
+                        zero_gq: f.zero_gq,
                         partition: partition_of(f.somatic),
                         somatic_vaf: f.somatic_vaf,
                         heteroplasmy: f.heteroplasmy,
@@ -378,6 +427,8 @@ impl Fact {
                     end_0based_excl: f.end_0based_excl,
                     is_hom: f.is_hom,
                     origin_allele: f.origin_allele,
+                    written_first: f.written_first,
+                    called_ploidy: f.called_ploidy,
                     sign,
                 },
             },
@@ -401,6 +452,17 @@ impl Fact {
                 exception: copies_to_exception(f.copies)?,
                 sign,
             },
+            Self::Phase(f) if f.kind != PhaseKind::Unphased => WalRecord::PhaseDelta {
+                window,
+                fact: f,
+                sign,
+            },
+            Self::Own(fact) => WalRecord::OwnCallDelta { window, fact, sign },
+            Self::Run(_) | Self::Cover(_) | Self::Phase(_) => {
+                return Err(CoreError::Codec(
+                    "facts that exist in memory only cannot be written to the WAL".to_owned(),
+                ));
+            }
         })
     }
 
@@ -428,6 +490,12 @@ impl Fact {
                 }),
                 i64::from(sign.signum()),
             )),
+            WalRecord::PhaseDelta { window, fact, sign } => {
+                Some((*window, Self::Phase(*fact), i64::from(sign.signum())))
+            }
+            WalRecord::OwnCallDelta { window, fact, sign } => {
+                Some((*window, Self::Own(*fact), i64::from(sign.signum())))
+            }
             _ => None,
         }
     }
@@ -451,8 +519,10 @@ pub(crate) fn from_event(
             delta_ac,
             delta_hom,
             phased,
+            written_first,
             pass,
             gq,
+            zero_gq,
             partition,
             somatic_vaf,
             heteroplasmy,
@@ -467,25 +537,26 @@ pub(crate) fn from_event(
             } else {
                 delta_hom.signum()
             };
-            (
-                window,
-                Fact::Call(CallFact {
-                    allele_uid,
-                    subject,
-                    modality,
-                    slot,
-                    dosage: delta_ac.unsigned_abs(),
-                    hom: delta_hom != 0,
-                    phased,
-                    pass,
-                    gq,
-                    somatic: slot == SlotKind::Somatic
-                        || partition == PartitionKind::SomaticDisjoint,
-                    somatic_vaf,
-                    heteroplasmy,
-                }),
-                i64::from(effective_sign),
-            )
+            let mut call = CallFact {
+                allele_uid,
+                subject,
+                modality,
+                slot,
+                dosage: delta_ac.unsigned_abs(),
+                hom: delta_hom != 0,
+                phased,
+                written_first: written_first.unwrap_or(false),
+                pass,
+                gq,
+                zero_gq,
+                somatic: slot == SlotKind::Somatic || partition == PartitionKind::SomaticDisjoint,
+                somatic_vaf,
+                heteroplasmy,
+            };
+            if written_first.is_none() {
+                call.forget_phase();
+            }
+            (window, Fact::Call(call), i64::from(effective_sign))
         }
         CapsuleDeltaEvent::CallabilityBandDelta {
             window,
@@ -514,6 +585,8 @@ pub(crate) fn from_event(
             end_0based_excl,
             is_hom,
             origin_allele,
+            written_first,
+            called_ploidy,
             sign,
         } => (
             window,
@@ -524,6 +597,8 @@ pub(crate) fn from_event(
                 end_0based_excl,
                 is_hom,
                 origin_allele,
+                written_first,
+                called_ploidy,
             }),
             i64::from(sign.signum()),
         ),
@@ -548,57 +623,4 @@ pub(crate) fn from_event(
             i64::from(sign.signum()),
         ),
     }
-}
-
-/// Adds `sign` to the count of `fact`, removing zero counts.
-pub fn apply_fact_delta(counts: &mut BTreeMap<Fact, i64>, fact: Fact, sign: i64) {
-    let entry = counts.entry(fact).or_insert(0);
-    *entry = entry.saturating_add(sign);
-    if *entry == 0 {
-        counts.remove(&fact);
-    }
-}
-
-/// Folds `base` counts with the fact-bearing `wal` entries of `window`.
-#[must_use]
-pub fn fold_counts<'a>(
-    base: Option<&BTreeMap<Fact, i64>>,
-    window: WindowId,
-    wal: impl Iterator<Item = &'a WalEntry>,
-) -> BTreeMap<Fact, i64> {
-    let mut counts = base.cloned().unwrap_or_default();
-    for entry in wal {
-        if let Some((w, fact, sign)) = Fact::from_record(&entry.record)
-            && w == window
-        {
-            apply_fact_delta(&mut counts, fact, sign);
-        }
-    }
-    counts
-}
-
-/// Returns `true` if `fact` is visible under the stripe MVCC vector.
-#[must_use]
-pub fn is_fact_live(fact: &Fact, vector: Option<&StripeMvccVector>) -> bool {
-    let Some(vector) = vector else {
-        return false;
-    };
-    let local = fact.subject().local_id();
-    if vector.is_tombstoned(local) {
-        return false;
-    }
-    match fact.slot() {
-        SlotKind::Germline => vector.is_active(local, fact.modality()),
-        SlotKind::Somatic => true,
-    }
-}
-
-/// Effective live facts: positive folded count and visible under `vector`.
-#[must_use]
-pub fn live_facts(counts: &BTreeMap<Fact, i64>, vector: Option<&StripeMvccVector>) -> Vec<Fact> {
-    counts
-        .iter()
-        .filter(|(f, c)| **c > 0 && is_fact_live(f, vector))
-        .map(|(f, _)| *f)
-        .collect()
 }

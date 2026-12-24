@@ -97,6 +97,7 @@ fn snv_rec(pos: u32, alt: &[u8], gt: GenotypeCall, pass: bool) -> CapsuleVariant
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -109,6 +110,7 @@ fn ref_block(start: u32, end: u32, band: CallabilityBand) -> ReferenceBlockInter
         band,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 
@@ -223,6 +225,7 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
                 end_0based_excl: rare_pos(450) + 15,
                 is_hom: local == 0,
                 origin_allele: snv_uid(rare_pos(450) - 10, b"T"),
+                called_ploidy: None,
             });
         }
         if local == 3 {

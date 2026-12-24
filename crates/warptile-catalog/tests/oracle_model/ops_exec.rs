@@ -7,9 +7,9 @@ use warptile_catalog::{
     QueryPolicy, WarptileEngine,
 };
 use warptile_core::{
-    AssayScope, CallabilityBand, CallsetId, CoreError, GenotypeCall, GlobalSubjectId, LogMicroVaf,
-    ModalitySlot, PartitionKind, PloidyException, ReferenceBlockInterval, SpanningDeletionInterval,
-    SubthresholdWitness, WindowId,
+    AlleleFlags, AssayScope, CallabilityBand, CallsetId, CoreError, GenotypeCall, GlobalSubjectId,
+    LogMicroVaf, ModalitySlot, PartitionKind, PloidyException, ReferenceBlockInterval,
+    SpanningDeletionInterval, SubthresholdWitness, WindowId,
 };
 
 use super::ops::{GermlinePayloadGen, Op, QcToggleGen, SomaticCallGen};
@@ -66,6 +66,15 @@ pub async fn apply_op(
         Op::CompactStripe { stripe_idx, force } => {
             exec_compact_stripe(engine, oracle, universe, *stripe_idx, *force).await;
         }
+        Op::WriteSummaries => {
+            for stripe_idx in 0..universe.stripes.len() {
+                exec_compact_stripe(engine, oracle, universe, stripe_idx, true).await;
+            }
+            engine
+                .refresh_window_summaries(&|window| universe.listed_alleles(window))
+                .await
+                .expect("refresh_window_summaries");
+        }
         Op::Flush => {
             engine.flush().await.expect("flush");
         }
@@ -85,8 +94,11 @@ fn apply_sync_op(
             karyotype,
         } => {
             let subject = universe.subjects[*subject_idx % universe.subjects.len()];
-            engine.register_subject_karyotype(subject, *karyotype);
-            oracle.register_subject_karyotype(subject, *karyotype);
+            let result = engine.register_subject_karyotype(subject, *karyotype);
+            assert_eq!(result.is_err(), oracle.shredded.contains(&subject));
+            if result.is_ok() {
+                oracle.register_subject_karyotype(subject, *karyotype);
+            }
         }
         Op::DeleteCallset {
             subject_idx,
@@ -315,15 +327,20 @@ fn build_germline_submission(
     let mut seen_alleles = BTreeSet::new();
     for r in &payload.records {
         let locus = universe.loci[r.locus_idx % universe.loci.len()];
-        let alt_idx = r.alt_idx % 2;
+        let alt_idx = r.alt_idx % 3;
         if !seen_alleles.insert((locus.contig, locus.pos_0based, alt_idx)) {
             continue;
         }
         let (gt, dp, alt_depth) = r.gt.to_genotype_and_depth();
-        sub.records.push(build_snv_record(&SnvRecordSpec {
+        let is_star = alt_idx == 2;
+        let mut record = build_snv_record(&SnvRecordSpec {
             contig: locus.contig,
             pos_0based: locus.pos_0based,
-            alt: ProbeLocus::alt_bases(alt_idx),
+            alt: if is_star {
+                b"*"
+            } else {
+                ProbeLocus::alt_bases(alt_idx)
+            },
             gt,
             partition: PartitionKind::GermlineDiploid,
             pass: r.pass,
@@ -332,7 +349,11 @@ fn build_germline_submission(
             alt_depth,
             somatic_vaf: None,
             ploidy_override: r.ploidy_override,
-        }));
+        });
+        if is_star {
+            record.flags = AlleleFlags::IS_SPANNING_DEL_STAR;
+        }
+        sub.records.push(record);
     }
 
     let contigs = [CHR1, CHRX, CHRY];
@@ -346,6 +367,7 @@ fn build_germline_submission(
             band: b.band,
             min_dp: 20,
             min_gq: 30,
+            attrs: warptile_core::RefBlockAttrs::default(),
         });
     }
 
@@ -360,6 +382,7 @@ fn build_germline_submission(
             end_0based_excl,
             is_hom: s.is_hom,
             origin_allele: make_del_uid(contig, anchor_pos, ref_len),
+            called_ploidy: None,
         });
     }
 
@@ -441,6 +464,7 @@ fn build_somatic_submission(
             band: CallabilityBand::Band3HighPass,
             min_dp: 50,
             min_gq: 50,
+            attrs: warptile_core::RefBlockAttrs::default(),
         });
         sub.spanning_deletions.push(SpanningDeletionInterval {
             contig: CHR1,
@@ -448,6 +472,7 @@ fn build_somatic_submission(
             end_0based_excl: 65_545,
             is_hom: true,
             origin_allele: make_del_uid(CHR1, 65_529, 16),
+            called_ploidy: None,
         });
         sub.witnesses.push(SubthresholdWitness {
             allele_uid: locus.alt_c,
