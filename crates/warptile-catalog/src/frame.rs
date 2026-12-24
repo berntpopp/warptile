@@ -8,13 +8,15 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use object_store::path::Path;
-use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
+use object_store::{ObjectStore, PutMode, PutPayload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 use warptile_core::CoreError;
 pub use warptile_core::wire::MAGIC_WAL_V1;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
+
+use crate::conditional_put::put_conditional;
 
 /// Backward-compatible alias for [`MAGIC_WAL_V1`].
 pub const MAGIC_WAL_SEGMENT_V1: [u8; 8] = MAGIC_WAL_V1;
@@ -88,14 +90,7 @@ pub(crate) async fn put_create_bytes(
     key: &str,
     bytes: impl Into<PutPayload>,
 ) -> Result<(), CoreError> {
-    match store
-        .put_opts(
-            &Path::from(key),
-            bytes.into(),
-            PutOptions::from(PutMode::Create),
-        )
-        .await
-    {
+    match put_conditional(store, &Path::from(key), bytes.into(), PutMode::Create).await {
         Ok(_) => Ok(()),
         Err(object_store::Error::AlreadyExists { .. }) => Err(CoreError::CasConflict {
             expected: 0,

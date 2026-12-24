@@ -1,4 +1,4 @@
-.PHONY: dev quality test-fast ci-check parity bench
+.PHONY: dev quality test-fast ci-check parity gcs-check bench
 
 dev:
 	rustc --version
@@ -21,6 +21,10 @@ ci-check: quality
 parity:
 	cargo build --locked --release -p warptile-cli
 	./scripts/parity/run_synthetic.sh "$${CARGO_TARGET_DIR:-target}/release/warptile" "$${CARGO_TARGET_DIR:-target}/parity"
+
+gcs-check:
+	cargo build --locked --release -p warptile-cli
+	./scripts/gcs/run.sh "$${CARGO_TARGET_DIR:-target}/release/warptile"
 
 bench:
 	cargo bench --locked -p warptile-codec --bench sfs_postings -- --quick
