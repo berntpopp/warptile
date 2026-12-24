@@ -221,7 +221,7 @@ fn an_alt_listed_twice_is_rejected() {
         let row = format!("chr1 100 . A {alt} . PASS . GT 0/1");
         for mode in ALL {
             let store = Store::init(&["--plaintext"]);
-            let input = store.write("in.vcf", &vcf(1, &[row.clone()]));
+            let input = store.write("in.vcf", &vcf(1, std::slice::from_ref(&row)));
             let mut args = vec!["--input", &input];
             args.extend_from_slice(mode);
             let error = store.fail("ingest", &args);

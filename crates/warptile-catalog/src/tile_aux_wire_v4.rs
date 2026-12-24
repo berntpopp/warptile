@@ -289,7 +289,7 @@ pub(super) fn encode_binary_v4(aux: &TileAuxData) -> Result<Vec<u8>, CoreError> 
             .saturating_add(256),
     );
     let has_zero_gq = !aux.zero_gq.is_empty();
-    w.write_u8(AUX_V4_FLAG_BYTE_SHUFFLE | u8::from(has_zero_gq) * AUX_V4_FLAG_ZERO_GQ);
+    w.write_u8(AUX_V4_FLAG_BYTE_SHUFFLE | (u8::from(has_zero_gq) * AUX_V4_FLAG_ZERO_GQ));
     w.write_u32(len_u32(aux.exact_call_attrs.len(), "aux v4 group count")?);
     w.write_u32(len_u32(total_calls, "aux v4 total call count")?);
 
@@ -354,7 +354,9 @@ fn write_zero_gq(lists: &ZeroGqMap, w: &mut WireWriter) -> Result<(), CoreError>
         w.write_u8(modality.as_u8());
         w.write_raw(&allele_uid.to_bytes());
         w.write_u32(len_u32(locals.len(), "aux v4 zero GQ calls")?);
-        locals.iter().for_each(|local| w.write_u16(*local));
+        for local in locals {
+            w.write_u16(*local);
+        }
     }
     Ok(())
 }

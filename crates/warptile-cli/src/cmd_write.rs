@@ -8,8 +8,8 @@ use serde_json::json;
 use tracing::{info, warn};
 use warptile_capsule::{CapsuleDiffer, FileEnvelopeKeyring, WarpCapsuleReader};
 use warptile_catalog::{
-    CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine, allele_graph_snarl_node,
-    allele_linear_locus, graph_snarl_window_pos,
+    CallsetDescriptor, CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine,
+    allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos,
 };
 use warptile_core::{
     AlleleUid, CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest,
@@ -206,11 +206,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         storage_profile,
         notes: Arc::default(),
     };
-    let cap_cryptor = if storage_profile.is_locus_only() {
-        None
-    } else {
-        cryptor_ref
-    };
+    let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
     let ingested_list = ingest_vcf_or_bcf_path(
         &args.input,
         &options,
@@ -231,20 +227,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
             args.new_callset_id
         )));
     }
-    meta.ensure_samples_loaded()?;
-    if let Some(known) = meta.samples.get(&old_desc.subject.0)
-        && known.sample_name != ingested.sample_name
-        && !args.allow_sample_rename
-    {
-        return Err(CoreError::Codec(format!(
-            "callset {} is of sample {:?}, but {} has sample {:?}; nothing was replaced. Give \
-             --allow-sample-rename if this is the same person",
-            old_id.0,
-            known.sample_name,
-            args.input.display(),
-            ingested.sample_name
-        )));
-    }
+    check_sample_name(&mut meta, &old_desc, &ingested, args)?;
 
     let (differ_events_opt, old_uids) = if let Some(ref old_bytes) = old_capsule_bytes {
         let old_reader = WarpCapsuleReader::open(old_bytes, cryptor_ref)?;
@@ -288,6 +271,31 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     });
     report_notes(&options, &mut report);
     Ok(report)
+}
+
+/// Refuses to replace a callset by one of another sample, unless `args` allow it.
+fn check_sample_name(
+    meta: &mut StoreMeta,
+    old: &CallsetDescriptor,
+    new: &IngestedCallset,
+    args: &ReplaceArgs,
+) -> Result<(), CoreError> {
+    meta.ensure_samples_loaded()?;
+    let known = meta.samples.get(&old.subject.0);
+    let Some(known) = known.filter(|k| k.sample_name != new.sample_name) else {
+        return Ok(());
+    };
+    if args.allow_sample_rename {
+        return Ok(());
+    }
+    Err(CoreError::Codec(format!(
+        "callset {} is of sample {:?}, but {} has sample {:?}; nothing was replaced. Give \
+         --allow-sample-rename if this is the same person",
+        args.old_callset_id,
+        known.sample_name,
+        args.input.display(),
+        new.sample_name
+    )))
 }
 
 /// Number of events that turn the old callset into the new one; `None` if the old capsule does not

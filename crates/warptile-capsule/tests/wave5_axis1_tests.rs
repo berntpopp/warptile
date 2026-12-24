@@ -592,7 +592,7 @@ proptest! {
                 for c in rd_v2.list_contigs() {
                     // Version 1 cannot store the source line of a quantized record.
                     let mut calls = rd_v2.read_quantized_contig(c).unwrap();
-                    calls.iter_mut().for_each(|call| call.source = None);
+                    for call in &mut calls { call.source = None; }
                     prop_assert_eq!(calls, rd_v1.read_quantized_contig(c).unwrap());
                 }
             }

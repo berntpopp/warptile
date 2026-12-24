@@ -341,7 +341,7 @@ fn random_batch(rng: &mut u64) -> Vec<String> {
 fn random_batches_of_mixed_ploidy_and_deletions_match_the_model() {
     let mut rng = 5;
     for round in 0..6 {
-        let batches: Vec<Vec<String>> = (0..1 + next(&mut rng, 3))
+        let batches: Vec<Vec<String>> = (0..=next(&mut rng, 3))
             .map(|_| random_batch(&mut rng))
             .collect();
         let expected = expected_counts(&batches);
