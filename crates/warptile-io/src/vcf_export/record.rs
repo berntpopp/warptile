@@ -26,7 +26,7 @@ use super::source_form::source_form;
 use crate::contig::ContigRegistry;
 use crate::vcf_tags::{
     FORMAT_EXT_PREFIX, INFO_EXT_PREFIX, INTERNAL_EXT_PREFIX, TAG_GVCF_ALT, TAG_LINE_ID,
-    TAG_ORIG_REF, TAG_SYM_ALT, ext_to_info_val,
+    TAG_ORIG_REF, TAG_SYM_ALT, ext_to_info_val, typed_info_list,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -440,6 +440,7 @@ fn coerce_info_value_for_header(key: &str, val: InfoValue, header: &vcf::Header)
     let Some(hdr_info) = header.infos().get(key) else {
         return val;
     };
+    let val = typed_info_list(val, hdr_info.ty());
     match hdr_info.number() {
         InfoNumber::Count(0) => InfoValue::Flag,
         InfoNumber::Count(1) => match val {

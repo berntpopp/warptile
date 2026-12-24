@@ -133,10 +133,15 @@ struct Loaded {
 }
 
 fn load(text: &str, mode: CapsuleMode) -> Loaded {
+    load_with(text, mode, true)
+}
+
+/// `strip` leaves out `INFO` and vendor `FORMAT` tags, as `--bulk-load` does.
+fn load_with(text: &str, mode: CapsuleMode, strip: bool) -> Loaded {
     let (mut headers, mut contigs) = (HeaderTemplateStore::new(), ContigRegistry::grch38_default());
     let options = VcfIngestOptions {
         mode,
-        strip_cohort_info: true,
+        strip_cohort_info: strip,
         base_callset_id: CallsetId(100),
         ..VcfIngestOptions::default()
     };
@@ -348,4 +353,47 @@ fn a_foreign_site_list_is_refused() {
     other.callset_id = data.callset_id;
     other.site_calls = None;
     assert!(export(&other).is_err());
+}
+
+/// Lists with missing items keep the type of the header, which `BCF` needs.
+#[test]
+fn lists_with_missing_items_are_exported_as_bcf() {
+    let head = header(1).replace(
+        "#CHROM",
+        "##INFO=<ID=XI,Number=.,Type=Integer,Description=\"i\">\n\
+         ##INFO=<ID=XF,Number=A,Type=Float,Description=\"f\">\n\
+         ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"p\">\n\
+         ##FORMAT=<ID=YF,Number=A,Type=Float,Description=\"y\">\n#CHROM",
+    );
+    let line = "chr1\t100\t.\tA\tG,T\t.\t.\tXI=3,.;XF=0.5,.\tGT:PL:YF\t0/1:28,0,51,.,.,.:.,0.25\n";
+    let loaded = load_with(
+        &format!("{head}{line}"),
+        CapsuleMode::LosslessClinical,
+        false,
+    );
+    let data = loaded.capsule(0);
+    let list = SiteList::open(loaded.list()).unwrap();
+    for sites in [Some(&list), None] {
+        let mut out = Vec::new();
+        CallsetExport {
+            data: &data,
+            template: loaded.headers.get(&data.header_template_sha256).unwrap(),
+            contigs: &loaded.contigs,
+            options: VcfExportOptions::default(),
+            sites,
+        }
+        .write(&mut out, CohortVcfFormat::Bcf)
+        .unwrap();
+        let mut reader = noodles::bcf::io::Reader::new(out.as_slice());
+        let header = reader.read_header().unwrap();
+        let record = reader.record_bufs(&header).next().unwrap().unwrap();
+        let text = format!("{record:?}");
+        if sites.is_some() {
+            let pl = "Integer([Some(28), Some(0), Some(51), None, None, None])";
+            assert!(text.contains(pl), "{text}");
+            assert!(text.contains("Float([None, Some(0.25)])"), "{text}");
+            assert!(text.contains("Integer([Some(3), None])"), "{text}");
+            assert!(text.contains("Float([Some(0.5), None])"), "{text}");
+        }
+    }
 }

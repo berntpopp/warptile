@@ -16,7 +16,9 @@ use warptile_core::{CapsuleVariantRecord, CoreError, GenotypeCall, LocalAllelePr
 
 use super::alleles::{AlleleArity, AltMap};
 use super::{AdPlMode, VcfExportOptions};
-use crate::vcf_tags::{FORMAT_EXT_PREFIX, call_to_noodles_gt, ext_to_sample_val, f64_to_f32};
+use crate::vcf_tags::{
+    FORMAT_EXT_PREFIX, call_to_noodles_gt, ext_to_sample_val, f64_to_f32, typed_sample_list,
+};
 
 /// Read-only inputs shared by every `FORMAT` field of one exported line.
 pub(super) struct SampleContext<'a> {
@@ -277,13 +279,18 @@ fn append_phase_and_extra_sample_fields(
     }
     for (raw_key, val) in &rec.ext_tags {
         if let Some(fmt_key) = raw_key.strip_prefix(FORMAT_EXT_PREFIX) {
-            let arity = match ctx.header.formats().get(fmt_key).map(Map::number) {
+            let declared = ctx.header.formats().get(fmt_key);
+            let arity = match declared.map(Map::number) {
                 Some(FormatNumber::AlternateBases) => Some(AlleleArity::Alt),
                 Some(FormatNumber::ReferenceAlternateBases) => Some(AlleleArity::RefAlt),
                 Some(FormatNumber::Samples) => Some(AlleleArity::Genotype),
                 _ => None,
             };
             let value = ext_to_sample_val(val);
+            let value = match declared {
+                Some(map) => typed_sample_list(value, map.ty()),
+                None => value,
+            };
             let value = match arity {
                 Some(arity) => select_sample_array(value, arity, rec, ctx),
                 None => Some(value),
