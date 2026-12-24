@@ -304,7 +304,7 @@ impl CallabilityRun {
     }
 
     /// The phase of a call that carries an allele is kept with the allele, so only a call of `REF`
-    /// must have the phase of the run.
+    /// must have the phase of the run. How a single copy is written is kept in the run for both.
     fn try_extend(
         self,
         site: &SiteContext,
@@ -318,6 +318,7 @@ impl CallabilityRun {
         if self.state == RunState::Stopped
             || prev.attrs.listed != self.listed
             || !matches_evidence(prev, site, evidence)
+            || prev.attrs.one_copy != evidence.one_copy
             || (is_ref && !matches_phase(prev, evidence))
         {
             return false;
