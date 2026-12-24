@@ -7,12 +7,12 @@ use std::ops::Range;
 use std::path::Path;
 
 use rayon::prelude::*;
-use warptile_catalog::{RegionSiteSummary, WarptileEngine};
+use warptile_catalog::{SiteCounts, WarptileEngine};
 use warptile_core::{AlleleUid, ContigId, CoreError, VariantClass, WindowId};
-use warptile_io::CohortVariantSite;
 
 use crate::output::OutputFile;
 use crate::store_meta::StoreMeta;
+use crate::store_sites::SiteBlock;
 
 /// Column names. `AN` is the VCF allele number, which includes `*` alleles; `AN_NON_STAR` and
 /// `STAR_AC` split it.
@@ -43,11 +43,11 @@ pub struct SummaryTotals {
 }
 
 impl SummaryTotals {
-    fn add_row(&mut self, row: &RegionSiteSummary) {
+    fn add_row(&mut self, row: &SiteCounts) {
         self.add(&Self {
             sites: 1,
             ac: row.ac,
-            an: row.an_total_with_star,
+            an: row.an(),
             an_non_star: row.an_non_star,
             carriers: row.carrier_subjects,
             hom_alt: row.hom_alt_subjects,
@@ -91,7 +91,7 @@ pub struct SummaryRegion {
 /// Returns query errors and [`CoreError::Storage`] when the file cannot be written.
 pub fn summarize_region(
     engine: &WarptileEngine,
-    meta: &StoreMeta,
+    meta: &mut StoreMeta,
     region: &SummaryRegion,
     out_path: Option<&Path>,
 ) -> Result<SummaryTotals, CoreError> {
@@ -105,30 +105,32 @@ pub fn summarize_region(
         None => Ok(()),
     };
     write(HEADER)?;
-    let sites = meta.sites_in(region.contig, &region.range);
+    let chrom = meta.contigs.name_or_fallback(region.contig);
+    let mut sites = meta.region_sites()?;
     let windows: BTreeSet<WindowId> = engine
         .region_windows(region.contig, &region.range)
         .into_iter()
-        .chain(sites.iter().map(window_of))
+        .chain(sites.windows(region.contig, &region.range))
         .collect();
     let windows: Vec<WindowId> = windows.into_iter().collect();
-    let chrom = meta.contigs.name_or_fallback(region.contig);
     let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
     let mut totals = SummaryTotals::default();
     for windows in windows.chunks(batch.max(1)) {
-        let parts: Vec<(String, SummaryTotals)> = windows
+        let (Some(&first), Some(&last)) = (windows.first(), windows.last()) else {
+            continue;
+        };
+        let sites = sites.read(first, last)?;
+        let parts: Vec<Table> = windows
             .par_iter()
             .map(|&window| {
-                let lo = sites.partition_point(|s| window_of(s) < window);
-                let hi = sites.partition_point(|s| window_of(s) <= window);
-                let listed = sites.get(lo..hi).unwrap_or_default();
-                let rows = window_rows(engine, region, window, listed)?;
-                Ok(format_window(&chrom, listed, &rows, out_path.is_some()))
+                let mut table = Table::new(out_path.map(|_| chrom.as_str()));
+                table.add_window(engine, region, window, &sites.window(window)?)?;
+                Ok(table)
             })
             .collect::<Result<_, CoreError>>()?;
-        for (text, part) in &parts {
-            write(text)?;
-            totals.add(part);
+        for part in &parts {
+            write(&part.text)?;
+            totals.add(&part.totals);
         }
     }
     if let Some((_, writer)) = output {
@@ -137,128 +139,118 @@ pub fn summarize_region(
     Ok(totals)
 }
 
-fn window_of(site: &CohortVariantSite) -> WindowId {
-    WindowId::from_linear_pos(site.contig, site.pos_0based).0
+/// Rows of one window.
+struct Table<'a> {
+    /// `None` if only the totals are wanted.
+    chrom: Option<&'a str>,
+    text: String,
+    totals: SummaryTotals,
 }
 
-/// Rows of the alleles in the data plus those of `listed` that nobody carries, by position.
-fn window_rows(
-    engine: &WarptileEngine,
-    region: &SummaryRegion,
-    window: WindowId,
-    listed: &[CohortVariantSite],
-) -> Result<Vec<RegionSiteSummary>, CoreError> {
-    let summary =
-        |alleles| engine.query_window_summary(window, &region.range, region.class, alleles);
-    let mut rows = summary(None)?;
-    // Both lists are sorted by position and allele.
-    let mut known = rows.iter().map(|r| (r.pos_0based, r.allele_uid)).peekable();
-    let uncarried: BTreeSet<AlleleUid> = listed
-        .iter()
-        .filter(|site| {
-            let key = (site.pos_0based, site.allele_uid);
-            while known.next_if(|k| *k < key).is_some() {}
-            known.peek() != Some(&key)
-        })
-        .map(|site| site.allele_uid)
-        .collect();
-    if !uncarried.is_empty() {
-        rows.extend(summary(Some(&uncarried))?);
-        rows.sort_unstable_by_key(|r| (r.pos_0based, r.allele_uid));
+impl<'a> Table<'a> {
+    fn new(chrom: Option<&'a str>) -> Self {
+        Self {
+            chrom,
+            text: String::new(),
+            totals: SummaryTotals::default(),
+        }
     }
-    Ok(rows)
-}
 
-fn format_window(
-    chrom: &str,
-    mut sites: &[CohortVariantSite],
-    rows: &[RegionSiteSummary],
-    want_text: bool,
-) -> (String, SummaryTotals) {
-    let mut totals = SummaryTotals::default();
-    let mut text = String::new();
-    // Most alleles are rare, so the same counts recur many times.
-    let mut tails: HashMap<[u64; 9], String> = HashMap::new();
-    for row in rows {
-        totals.add_row(row);
-        let key = (row.pos_0based, row.allele_uid);
-        while let Some((first, rest)) = sites.split_first()
-            && (first.pos_0based, first.allele_uid) < key
+    fn add_window(
+        &mut self,
+        engine: &WarptileEngine,
+        region: &SummaryRegion,
+        window: WindowId,
+        sites: &SiteBlock,
+    ) -> Result<(), CoreError> {
+        // Counts repeat, so each distinct set is formatted once.
+        if let Some(summary) = engine.window_summary(window, region.class)?
+            && summary.covers(sites.digest())
         {
-            sites = rest;
+            let distinct = summary.distinct();
+            let mut tails: Vec<Option<String>> = vec![None; distinct.len()];
+            for (site, &row) in sites.labels()?.iter().zip(summary.rows()) {
+                let row = usize::try_from(row).unwrap_or(usize::MAX);
+                if region.range.contains(&site.pos_0based)
+                    && let (Some(counts), Some(tail)) = (distinct.get(row), tails.get_mut(row))
+                {
+                    self.totals.add_row(counts);
+                    let tail = tail.get_or_insert_with(|| count_columns(counts));
+                    self.push_line(site.pos_0based, site.ref_bases, site.alt_bases, tail);
+                }
+            }
+            return Ok(());
         }
-        let Some(site) = sites
-            .first()
-            .filter(|s| (s.pos_0based, s.allele_uid) == key)
-        else {
-            totals.unresolved += 1;
-            totals.unresolved_carried += u64::from(row.ac > 0);
-            continue;
-        };
-        if !want_text {
-            continue;
+        let sites = sites.sites()?;
+        let listed: Vec<AlleleUid> = sites.iter().map(|s| s.allele_uid).collect();
+        let rows = engine.query_window_summary(window, &region.range, region.class, &listed)?;
+        // Both lists are sorted by position and allele.
+        let mut sites = sites.iter().peekable();
+        let mut tails: HashMap<([u64; SiteCounts::FIELDS], u64), String> = HashMap::new();
+        for row in &rows {
+            let counts = row.site_counts();
+            self.totals.add_row(&counts);
+            let key = (row.pos_0based, row.allele_uid);
+            while sites
+                .next_if(|s| (s.pos_0based, s.allele_uid) < key)
+                .is_some()
+            {}
+            let Some(site) = sites.next_if(|s| (s.pos_0based, s.allele_uid) == key) else {
+                self.totals.unresolved += 1;
+                self.totals.unresolved_carried += u64::from(row.ac > 0);
+                continue;
+            };
+            let tail = tails
+                .entry((counts.counts(), counts.hwe_mid_p.to_bits()))
+                .or_insert_with(|| count_columns(&counts));
+            self.push_line(row.pos_0based, &site.ref_bases, &site.alt_bases, tail);
         }
-        text.push_str(chrom);
-        push_uint(&mut text, u64::from(row.pos_0based) + 1);
-        text.push('\t');
-        text.push_str(&String::from_utf8_lossy(&site.ref_bases));
-        text.push('\t');
-        text.push_str(&String::from_utf8_lossy(&site.alt_bases));
-        text.push_str(
-            tails
-                .entry(count_key(row))
-                .or_insert_with(|| count_columns(row)),
-        );
-        text.push('\n');
+        Ok(())
     }
-    (text, totals)
-}
 
-/// Every count of `row`; the statistics are functions of them.
-const fn count_key(row: &RegionSiteSummary) -> [u64; 9] {
-    [
-        row.ac,
-        row.an_total_with_star,
-        row.carrier_subjects,
-        row.hom_alt_subjects,
-        row.hwe_hom_ref,
-        row.hwe_het,
-        row.hwe_hom_alt,
-        row.an_non_star,
-        row.star_ac,
-    ]
+    fn push_line(&mut self, pos_0based: u32, ref_bases: &[u8], alt_bases: &[u8], tail: &str) {
+        let Some(chrom) = self.chrom else { return };
+        self.text.push_str(chrom);
+        push_uint(&mut self.text, u64::from(pos_0based) + 1);
+        for bases in [ref_bases, alt_bases] {
+            self.text.push('\t');
+            self.text.push_str(&String::from_utf8_lossy(bases));
+        }
+        self.text.push_str(tail);
+        self.text.push('\n');
+    }
 }
 
 /// The columns from `AC` onwards, each preceded by a tab.
-fn count_columns(row: &RegionSiteSummary) -> String {
+fn count_columns(counts: &SiteCounts) -> String {
     let mut out = String::with_capacity(80);
-    push_uint(&mut out, row.ac);
-    push_uint(&mut out, row.an_total_with_star);
+    push_uint(&mut out, counts.ac);
+    push_uint(&mut out, counts.an());
     // Formatting into a `String` cannot fail.
-    let _ = write!(out, "\t{:.6}", frequency(row));
-    push_uint(&mut out, row.carrier_subjects);
-    push_uint(&mut out, row.hom_alt_subjects);
-    if row.hwe_hom_ref + row.hwe_het + row.hwe_hom_alt == 0 {
+    let _ = write!(out, "\t{:.6}", frequency(counts));
+    push_uint(&mut out, counts.carrier_subjects);
+    push_uint(&mut out, counts.hom_alt_subjects);
+    if counts.hwe == [0; 3] {
         out.push_str("\tNA");
     } else {
-        let _ = write!(out, "\t{:.6e}", row.hwe_mid_p);
+        let _ = write!(out, "\t{:.6e}", counts.hwe_mid_p);
     }
-    match row.inbreeding_f {
+    match counts.inbreeding_f() {
         Some(f) => {
             let _ = write!(out, "\t{f:.6}");
         }
         None => out.push_str("\tNA"),
     }
-    push_uint(&mut out, row.an_non_star);
-    push_uint(&mut out, row.star_ac);
+    push_uint(&mut out, counts.an_non_star);
+    push_uint(&mut out, counts.star_ac);
     out
 }
 
-fn frequency(row: &RegionSiteSummary) -> f64 {
-    if row.an_total_with_star == 0 {
+fn frequency(counts: &SiteCounts) -> f64 {
+    if counts.an() == 0 {
         return 0.0;
     }
-    count_to_f64(row.ac) / count_to_f64(row.an_total_with_star)
+    count_to_f64(counts.ac) / count_to_f64(counts.an())
 }
 
 /// Exact for every count below 2^53.

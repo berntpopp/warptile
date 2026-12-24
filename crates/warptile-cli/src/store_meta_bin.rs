@@ -20,9 +20,8 @@ use warptile_io::CohortVariantSite;
 use warptile_io::vcf_tags::{TAG_ORIG_REF, TAG_SYM_ALT};
 
 use crate::store_meta::SampleEntry;
-use crate::store_meta_v2::{
-    MAGIC_ALLELES_WMETA_V2, decode_alleles_wmeta_v2_payload, encode_alleles_wmeta_v2,
-};
+use crate::store_meta_v2::{MAGIC_ALLELES_WMETA_V2, decode_alleles_wmeta_v2_payload};
+use crate::store_sites::{self, MAGIC_ALLELES_WMETA_V3};
 
 /// Magic header for legacy v1 binary Zstd-compressed `alleles.wmeta` sidecar files.
 pub const MAGIC_ALLELES_WMETA_V1: [u8; 8] = *b"WMTA\x01\x00\x00\x00";
@@ -46,13 +45,13 @@ pub fn sort_and_dedup_sites(sites: &mut Vec<CohortVariantSite>) {
 }
 
 /// Encodes `sorted_sites` (which MUST already be sorted by `(contig, pos_0based, allele_uid)`)
-/// into a compact v2 CRC32-verified, Zstd-compressed `alleles.wmeta` binary payload.
+/// into the current `alleles.wmeta` format, see [`crate::store_sites`].
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if `sorted_sites` is not monotonically sorted or Zstd compression
 /// fails, or [`CoreError::IntegerOverflow`] if lengths exceed `u32::MAX`.
 pub fn encode_alleles_wmeta(sorted_sites: &[CohortVariantSite]) -> Result<Vec<u8>, CoreError> {
-    encode_alleles_wmeta_v2(sorted_sites)
+    store_sites::encode(sorted_sites)
 }
 
 /// Encodes `sorted_sites` into the legacy v1 `alleles.wmeta` binary format (retained for
@@ -129,7 +128,7 @@ pub(crate) fn encode_alleles_wmeta_v1(
     Ok(out.into_bytes())
 }
 
-/// Decodes a CRC32-verified, Zstd-compressed `alleles.wmeta` binary payload (v1 or v2) into a
+/// Decodes a CRC32-verified, Zstd-compressed `alleles.wmeta` binary payload (v1, v2 or v3) into a
 /// `(contig, pos_0based, allele_uid)`-sorted `Vec<CohortVariantSite>`.
 ///
 /// # Errors
@@ -138,13 +137,16 @@ pub(crate) fn encode_alleles_wmeta_v1(
 pub fn decode_alleles_wmeta(bytes: &[u8]) -> Result<Vec<CohortVariantSite>, CoreError> {
     let mut cur = WireCursor::new(bytes);
     let magic = cur.read_array::<8>()?;
+    if magic == MAGIC_ALLELES_WMETA_V3 {
+        return store_sites::decode(bytes);
+    }
     let is_v2 = if magic == MAGIC_ALLELES_WMETA_V2 {
         true
     } else if magic == MAGIC_ALLELES_WMETA_V1 {
         false
     } else {
         return Err(CoreError::InvalidMagic {
-            expected: MAGIC_ALLELES_WMETA_V2,
+            expected: MAGIC_ALLELES_WMETA_V3,
             actual: magic,
         });
     };
@@ -474,6 +476,7 @@ pub(crate) fn decode_samples_json(text: &str) -> Result<BTreeMap<u64, SampleEntr
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use warptile_core::{AllelePayload, CoordSystemDigest, LocusAnchor};
 
@@ -513,7 +516,7 @@ mod tests {
         let encoded = encode_alleles_wmeta(&[]).ok();
         assert!(encoded.is_some());
         let bytes = encoded.unwrap_or_default();
-        assert!(bytes.starts_with(&MAGIC_ALLELES_WMETA_V2));
+        assert!(bytes.starts_with(&MAGIC_ALLELES_WMETA_V3));
         let decoded = decode_alleles_wmeta(&bytes).ok();
         assert_eq!(decoded, Some(Vec::new()));
 
@@ -549,7 +552,7 @@ mod tests {
         sort_and_dedup_sites(&mut sites);
 
         let bytes = encode_alleles_wmeta(&sites).ok().unwrap_or_default();
-        assert!(bytes.starts_with(&MAGIC_ALLELES_WMETA_V2));
+        assert!(bytes.starts_with(&MAGIC_ALLELES_WMETA_V3));
         assert_eq!(decode_alleles_wmeta(&bytes).ok(), Some(sites.clone()));
 
         let v1_bytes = encode_alleles_wmeta_v1(&sites).ok().unwrap_or_default();
@@ -569,12 +572,13 @@ mod tests {
         )];
         sort_and_dedup_sites(&mut sites);
         let mut bytes = encode_alleles_wmeta(&sites).ok().unwrap_or_default();
-        // Flip a bit in the payload_crc32 field (bytes 20..24).
-        if let Some(b) = bytes.get_mut(20) {
-            *b ^= 0x01;
+        // Damage in the directory (from byte 16) or in a block (at the end) is detected.
+        for at in [16, bytes.len() - 1] {
+            bytes[at] ^= 0x01;
+            let err = decode_alleles_wmeta(&bytes);
+            assert!(matches!(err, Err(CoreError::ChecksumMismatch { .. })));
+            bytes[at] ^= 0x01;
         }
-        let err = decode_alleles_wmeta(&bytes);
-        assert!(matches!(err, Err(CoreError::ChecksumMismatch { .. })));
     }
 
     #[test]

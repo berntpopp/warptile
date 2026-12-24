@@ -291,7 +291,6 @@ fn run_region_summary(
     args: &QueryArgs,
 ) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
-    meta.ensure_alleles_loaded()?;
     let region = SummaryRegion {
         contig,
         range: args.start..args.end,

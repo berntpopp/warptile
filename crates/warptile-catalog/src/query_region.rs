@@ -68,7 +68,7 @@ impl WarptileEngine {
         let per_window: Vec<Vec<RegionSiteSummary>> = self
             .region_windows(contig, &range)
             .into_par_iter()
-            .map(|window| self.query_window_summary(window, &range, class, &[]))
+            .map(|window| self.window_rows(window, &range, class, &[]))
             .collect::<Result<_, _>>()?;
         Ok(per_window.into_iter().flatten().collect())
     }
@@ -82,9 +82,21 @@ impl WarptileEngine {
     /// [`WarptileEngine::query_region_summary`] of one window, plus a row for each allele of
     /// `listed` in `range` that the data does not mention. Rows are ordered by position and allele.
     ///
+    /// Meant for passes over many windows: tiles that were not cached before are not kept.
+    ///
     /// # Errors
     /// Returns `.wtl` storage or decoding errors.
     pub fn query_window_summary(
+        &self,
+        window: WindowId,
+        range: &Range<u32>,
+        class: VariantClass,
+        listed: &[AlleleUid],
+    ) -> Result<Vec<RegionSiteSummary>, CoreError> {
+        self.leaving_tile_cache(window, || self.window_rows(window, range, class, listed))
+    }
+
+    fn window_rows(
         &self,
         window: WindowId,
         range: &Range<u32>,

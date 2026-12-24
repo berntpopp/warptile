@@ -85,17 +85,23 @@ impl WarptileEngine {
         {
             return Ok(None);
         }
-        // Keep only what other queries had already cached: this pass visits the whole store.
+        self.leaving_tile_cache(window, || self.build_window_summary(window, listed))
+    }
+
+    /// Runs `scan`, which reads the tiles of `window`, and evicts those that were not cached
+    /// before. For passes over many windows, which would otherwise fill the cache with tiles they
+    /// need only once.
+    pub(crate) fn leaving_tile_cache<T>(&self, window: WindowId, scan: impl FnOnce() -> T) -> T {
         let tiles: Vec<&String> = self
             .partitions
             .tiles_of_window(window)
             .map(|tile| &tile.object_key)
             .filter(|key| self.tile_cache.get_cached_view(key).is_none())
             .collect();
-        let built = self.build_window_summary(window, listed);
+        let result = scan();
         for key in tiles {
             self.tile_cache.invalidate(key);
         }
-        built
+        result
     }
 }

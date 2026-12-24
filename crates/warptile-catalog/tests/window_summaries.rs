@@ -167,7 +167,7 @@ async fn shredding_deletes_summaries_that_count_the_subject() {
     for victim in [subj(0, 0), subj(1, 1)] {
         let dir = TempDir::new().unwrap();
         let mut e = summarized(dir.path()).await;
-        assert!(!summary_files(dir.path()).is_empty());
+        assert_ne!(summary_files(dir.path()), Vec::<std::path::PathBuf>::new());
         e.shred_and_scrub_subject(victim).await.unwrap();
         assert_eq!(summary_files(dir.path()), Vec::<std::path::PathBuf>::new());
         assert!(!is_used(&e));

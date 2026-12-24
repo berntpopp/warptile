@@ -8,6 +8,7 @@
 )]
 
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
@@ -26,6 +27,15 @@ pub(crate) fn run_warptile(args: &[&str]) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).expect("parse warptile JSON stdout")
+}
+
+/// The decompressed blocks of the store's v3 `alleles.wmeta`, which follow the directory.
+pub(crate) fn wmeta_text(store: &Path) -> String {
+    let raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
+    assert!(raw.starts_with(b"WMTA\x03\x00\x00\x00"));
+    let directory_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let blocks = zstd::stream::decode_all(&raw[16 + directory_len..]).unwrap();
+    String::from_utf8_lossy(&blocks).into_owned()
 }
 
 #[test]

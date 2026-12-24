@@ -21,6 +21,7 @@ mod store_meta;
 mod store_meta_bin;
 mod store_meta_v2;
 mod store_open;
+mod store_sites;
 mod summary_tsv;
 
 #[cfg(feature = "mimalloc")]

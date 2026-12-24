@@ -1,4 +1,5 @@
-//! Compact v2 binary sidecar codec (`alleles.wmeta`) for [`CohortVariantSite`]s.
+//! Compact v2 binary sidecar codec (`alleles.wmeta`) for [`CohortVariantSite`]s. Files are now
+//! written as v3, whose blocks hold the same payload, see [`crate::store_sites`].
 //!
 //! Layout (`MAGIC_ALLELES_WMETA_V2 = b"WMTA\x02\x00\x00\x00"`):
 //! - Envelope (24 bytes): `magic[8] | entry_count(u32) | uncompressed_len(u32) |
@@ -24,9 +25,10 @@ use warptile_core::{
 };
 use warptile_io::CohortVariantSite;
 
+#[cfg(test)]
+use crate::store_meta_bin::ALLELES_WMETA_ZSTD_LEVEL;
 use crate::store_meta_bin::{
-    ALLELES_WMETA_ZSTD_LEVEL, read_varint_bytes, variant_class_from_u8, variant_class_to_u8,
-    write_varint_bytes,
+    read_varint_bytes, variant_class_from_u8, variant_class_to_u8, write_varint_bytes,
 };
 
 /// Binary format version byte for `alleles.wmeta` v2.
@@ -47,14 +49,15 @@ enum PendingUid {
     Exact(AlleleUid),
 }
 
-struct PendingSite {
+/// One decoded record whose identifier is not computed yet.
+pub(crate) struct PendingSite<'a> {
     contig: ContigId,
-    pos_0based: u32,
-    ref_bases: Vec<u8>,
-    alt_bases: Vec<u8>,
+    pub(crate) pos_0based: u32,
+    pub(crate) ref_bases: &'a [u8],
+    pub(crate) alt_bases: &'a [u8],
     uid: PendingUid,
     variant_class: VariantClass,
-    record_id: Option<String>,
+    record_id: Option<&'a str>,
 }
 
 /// Encodes `sorted_sites` (sorted by `(contig, pos_0based, allele_uid)`) into a compact v2
@@ -67,7 +70,10 @@ struct PendingSite {
 /// # Errors
 /// Returns [`CoreError::Codec`] if `sorted_sites` is not monotonically sorted or Zstd compression
 /// fails, or [`CoreError::IntegerOverflow`] if lengths exceed `u32::MAX`.
-pub fn encode_alleles_wmeta_v2(sorted_sites: &[CohortVariantSite]) -> Result<Vec<u8>, CoreError> {
+#[cfg(test)]
+pub(crate) fn encode_alleles_wmeta_v2(
+    sorted_sites: &[CohortVariantSite],
+) -> Result<Vec<u8>, CoreError> {
     let entry_count =
         u32::try_from(sorted_sites.len()).map_err(|_| CoreError::IntegerOverflow {
             context: "alleles.wmeta v2 entry_count (u32)",
@@ -75,7 +81,10 @@ pub fn encode_alleles_wmeta_v2(sorted_sites: &[CohortVariantSite]) -> Result<Vec
     let plain = if sorted_sites.is_empty() {
         WireWriter::with_capacity(0)
     } else {
-        encode_v2_payload(sorted_sites)?
+        {
+            let computed: Vec<bool> = sorted_sites.iter().map(is_canonical_linear_uid).collect();
+            encode_v2_payload(sorted_sites, &computed)?
+        }
     };
 
     let uncompressed_len = u32::try_from(plain.len()).map_err(|_| CoreError::IntegerOverflow {
@@ -103,19 +112,15 @@ pub fn encode_alleles_wmeta_v2(sorted_sites: &[CohortVariantSite]) -> Result<Vec
     Ok(out.into_bytes())
 }
 
-fn encode_v2_payload(sorted_sites: &[CohortVariantSite]) -> Result<WireWriter, CoreError> {
-    let is_computed: Vec<bool> = if sorted_sites.len() >= PARALLEL_UID_THRESHOLD {
-        sorted_sites
-            .par_iter()
-            .map(is_canonical_linear_uid)
-            .collect()
-    } else {
-        sorted_sites.iter().map(is_canonical_linear_uid).collect()
-    };
-
+/// Encodes sites as described in the module documentation. `is_computed` tells for each site
+/// whether its identifier may be omitted, see [`is_canonical_linear_uid`].
+pub(crate) fn encode_v2_payload(
+    sorted_sites: &[CohortVariantSite],
+    is_computed: &[bool],
+) -> Result<WireWriter, CoreError> {
     let mut coord_table: Vec<CoordSystemDigest> = Vec::with_capacity(1);
     let mut coord_indices: Vec<Option<u64>> = Vec::with_capacity(sorted_sites.len());
-    for (site, &computed) in sorted_sites.iter().zip(&is_computed) {
+    for (site, &computed) in sorted_sites.iter().zip(is_computed) {
         if computed {
             let idx = intern_coord_system(&mut coord_table, site.allele_uid.coord_system)?;
             coord_indices.push(Some(idx));
@@ -192,6 +197,22 @@ pub fn decode_alleles_wmeta_v2_payload(
     plain: &[u8],
     entry_count: usize,
 ) -> Result<Vec<CohortVariantSite>, CoreError> {
+    let pending = decode_v2_pending(plain, entry_count)?;
+    if pending.len() >= PARALLEL_UID_THRESHOLD {
+        pending.par_iter().map(materialize_site).collect()
+    } else {
+        pending.iter().map(materialize_site).collect()
+    }
+}
+
+/// Decodes the records of a v2 payload without computing identifiers.
+///
+/// # Errors
+/// Same as [`decode_alleles_wmeta_v2_payload`].
+pub(crate) fn decode_v2_pending(
+    plain: &[u8],
+    entry_count: usize,
+) -> Result<Vec<PendingSite<'_>>, CoreError> {
     if entry_count == 0 {
         if !plain.is_empty() {
             return Err(CoreError::Codec(format!(
@@ -207,12 +228,12 @@ pub fn decode_alleles_wmeta_v2_payload(
         usize::try_from(payload.read_varint_u64()?).map_err(|_| CoreError::IntegerOverflow {
             context: "alleles.wmeta v2 coord_table_count (usize)",
         })?;
-    let mut coord_table = Vec::with_capacity(coord_count);
+    let mut coord_table = Vec::new();
     for _ in 0..coord_count {
         coord_table.push(CoordSystemDigest(payload.read_array::<24>()?));
     }
 
-    let mut pending = Vec::with_capacity(entry_count);
+    let mut pending = Vec::with_capacity(entry_count.min(plain.len()));
     let mut prev_contig: u16 = 0;
     let mut prev_pos: u32 = 0;
 
@@ -231,20 +252,15 @@ pub fn decode_alleles_wmeta_v2_payload(
             payload.remaining()
         )));
     }
-
-    if pending.len() >= PARALLEL_UID_THRESHOLD {
-        pending.into_par_iter().map(materialize_site).collect()
-    } else {
-        pending.into_iter().map(materialize_site).collect()
-    }
+    Ok(pending)
 }
 
-fn decode_v2_pending_site(
-    payload: &mut WireCursor<'_>,
+fn decode_v2_pending_site<'a>(
+    payload: &mut WireCursor<'a>,
     coord_table: &[CoordSystemDigest],
     prev_contig: &mut u16,
     prev_pos: &mut u32,
-) -> Result<PendingSite, CoreError> {
+) -> Result<PendingSite<'a>, CoreError> {
     let contig_delta =
         u16::try_from(payload.read_varint_u64()?).map_err(|_| CoreError::IntegerOverflow {
             context: "alleles.wmeta v2 contig_delta (u16)",
@@ -295,14 +311,14 @@ fn decode_v2_pending_site(
         PendingUid::Exact(AlleleUid::from_bytes(uid_bytes)?)
     };
 
-    let ref_bases = read_varint_bytes(payload)?.to_vec();
-    let alt_bases = read_varint_bytes(payload)?.to_vec();
+    let ref_bases = read_varint_bytes(payload)?;
+    let alt_bases = read_varint_bytes(payload)?;
     let record_id = if has_record_id {
         let raw = read_varint_bytes(payload)?;
         let text = std::str::from_utf8(raw).map_err(|e| {
             CoreError::Codec(format!("alleles.wmeta v2 invalid UTF-8 record_id: {e}"))
         })?;
-        Some(text.to_owned())
+        Some(text)
     } else {
         None
     };
@@ -320,17 +336,9 @@ fn decode_v2_pending_site(
     })
 }
 
-fn materialize_site(entry: PendingSite) -> Result<CohortVariantSite, CoreError> {
-    match entry.uid {
-        PendingUid::Exact(allele_uid) => Ok(CohortVariantSite {
-            contig: entry.contig,
-            pos_0based: entry.pos_0based,
-            ref_bases: entry.ref_bases,
-            alt_bases: entry.alt_bases,
-            allele_uid,
-            variant_class: entry.variant_class,
-            record_id: entry.record_id,
-        }),
+fn materialize_site(entry: &PendingSite<'_>) -> Result<CohortVariantSite, CoreError> {
+    let allele_uid = match entry.uid {
+        PendingUid::Exact(allele_uid) => allele_uid,
         PendingUid::Computed(coord_system) => {
             let ref_len =
                 u32::try_from(entry.ref_bases.len()).map_err(|_| CoreError::IntegerOverflow {
@@ -342,31 +350,25 @@ fn materialize_site(entry: PendingSite) -> Result<CohortVariantSite, CoreError> 
                 ref_len,
             };
             let payload = AllelePayload::LinearAlt {
-                ref_bases: entry.ref_bases,
-                alt_bases: entry.alt_bases,
+                ref_bases: entry.ref_bases.to_vec(),
+                alt_bases: entry.alt_bases.to_vec(),
             };
-            let allele_uid = AlleleUid::compute(coord_system, &anchor, &payload);
-            let (ref_bases, alt_bases) = match payload {
-                AllelePayload::LinearAlt {
-                    ref_bases,
-                    alt_bases,
-                } => (ref_bases, alt_bases),
-                _ => (Vec::new(), Vec::new()),
-            };
-            Ok(CohortVariantSite {
-                contig: entry.contig,
-                pos_0based: entry.pos_0based,
-                ref_bases,
-                alt_bases,
-                allele_uid,
-                variant_class: entry.variant_class,
-                record_id: entry.record_id,
-            })
+            AlleleUid::compute(coord_system, &anchor, &payload)
         }
-    }
+    };
+    Ok(CohortVariantSite {
+        contig: entry.contig,
+        pos_0based: entry.pos_0based,
+        ref_bases: entry.ref_bases.to_vec(),
+        alt_bases: entry.alt_bases.to_vec(),
+        allele_uid,
+        variant_class: entry.variant_class,
+        record_id: entry.record_id.map(str::to_owned),
+    })
 }
 
-fn is_canonical_linear_uid(site: &CohortVariantSite) -> bool {
+/// Whether the identifier of `site` can be recomputed from its position and alleles.
+pub(crate) fn is_canonical_linear_uid(site: &CohortVariantSite) -> bool {
     let Ok(ref_len) = u32::try_from(site.ref_bases.len()) else {
         return false;
     };
