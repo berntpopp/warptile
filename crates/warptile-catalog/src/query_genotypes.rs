@@ -12,12 +12,12 @@ use warptile_core::{
 };
 
 use crate::engine::WarptileEngine;
-use crate::engine_carried::is_carrier_call;
-use crate::facts::{Fact, allele_linear_locus, is_explicit_star};
+use crate::facts::allele_linear_locus;
 use crate::model::LocusQuery;
-use crate::query::{QueryContext, collect_cold_somatic};
+use crate::query::QueryContext;
 use crate::query_phase::CellPhase;
-use crate::query_stripe::{ScanRequest, StripeScan, load_live_facts};
+use crate::query_stripe::{ScanRequest, StripeScan};
+use crate::subject_facts::{live_in_window, live_stars_in_window};
 
 const NO_COLUMN: u32 = u32::MAX;
 
@@ -184,22 +184,9 @@ impl WarptileEngine {
             by_window.entry(window).or_default().insert(pos);
         }
         let work: Vec<(WindowId, BTreeSet<u32>)> = by_window.into_iter().collect();
-        let live: Vec<Vec<(ContigId, u32)>> = work
+        let live: Vec<BTreeSet<(ContigId, u32)>> = work
             .par_iter()
-            .map(|(window, positions)| {
-                let mut live = Vec::new();
-                for stripe in ctx.stripes_in_window(*window) {
-                    for fact in load_live_facts(ctx, *window, stripe)? {
-                        if let Fact::Star(star) = fact
-                            && is_explicit_star(&star)
-                        {
-                            let called = positions.range(star.start_0based..star.end_0based_excl);
-                            live.extend(called.map(|&pos| (window.contig, pos)));
-                        }
-                    }
-                }
-                Ok(live)
-            })
+            .map(|(window, positions)| live_stars_in_window(ctx, *window, positions))
             .collect::<Result<_, CoreError>>()?;
         Ok(live.into_iter().flatten().collect())
     }
@@ -299,91 +286,4 @@ fn fill_row(scan: &StripeScan<'_>, uid: AlleleUid, columns: &[u32], row: &mut [G
                 cell.pass = pass;
             }
         });
-}
-
-fn live_in_window(
-    ctx: QueryContext<'_>,
-    window: WindowId,
-    uids: &HashSet<AlleleUid>,
-    exclude: Option<GlobalSubjectId>,
-) -> Result<HashSet<AlleleUid>, CoreError> {
-    let mut live = HashSet::new();
-    for stripe in ctx.stripes_in_window(window) {
-        if live.len() == uids.len() {
-            break;
-        }
-        let Some(vector) = ctx.vectors.get(&stripe) else {
-            continue;
-        };
-        let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
-        if !ctx.wal.has_entries(window, stripe)
-            && let Some(sref) = tile_ref
-        {
-            let cached = ctx.tile_cache.get_or_load_tile(sref)?;
-            // An erased allele is no longer in the tile.
-            let mut named = uids.iter().map(|uid| cached.view.allele_index(uid));
-            if cached.aux.is_none() && named.all(|index| index.is_none()) {
-                continue;
-            }
-            let excluded_local = exclude
-                .filter(|s| s.stripe_id().is_ok_and(|x| x == stripe))
-                .map(|s| u32::from(s.local_id().0));
-            for entry in cached.view.section_directory()? {
-                if entry.stripe != stripe {
-                    continue;
-                }
-                let mut active = vector.effective_active(entry.modality);
-                if let Some(local) = excluded_local {
-                    active.remove(local);
-                }
-                let Some(section) = cached.view.decode_section(stripe, entry.modality)? else {
-                    continue;
-                };
-                for site in &section.sites {
-                    if site.carriers().intersect(&active)
-                        && let Some(allele) = cached.view.allele(site.allele_idx())?
-                        && uids.contains(&allele.uid)
-                    {
-                        live.insert(allele.uid);
-                    }
-                }
-                for fraction in &section.heteroplasmy {
-                    if active.contains(u32::from(fraction.local.0))
-                        && let Some(allele) = cached.view.allele(fraction.allele_idx)?
-                        && uids.contains(&allele.uid)
-                    {
-                        live.insert(allele.uid);
-                    }
-                }
-            }
-            for uid in uids {
-                if live.contains(uid) {
-                    continue;
-                }
-                let mut hits = Vec::new();
-                collect_cold_somatic(
-                    stripe,
-                    *uid,
-                    &cached.view,
-                    cached.aux.as_deref(),
-                    vector,
-                    &mut hits,
-                )?;
-                if hits.iter().any(|h| Some(h.subject) != exclude) {
-                    live.insert(*uid);
-                }
-            }
-        } else {
-            for fact in load_live_facts(ctx, window, stripe)? {
-                if let Fact::Call(c) = fact
-                    && is_carrier_call(&c)
-                    && Some(c.subject) != exclude
-                    && uids.contains(&c.allele_uid)
-                {
-                    live.insert(c.allele_uid);
-                }
-            }
-        }
-    }
-    Ok(live)
 }

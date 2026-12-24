@@ -77,7 +77,8 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         mode: params.mode,
         partition: params.partition,
         min_dp: engine.staged_snapshot().policy.min_dp,
-        strip_cohort_info: args.bulk_load,
+        // Stores without capsules have no place for it.
+        strip_cohort_info: args.bulk_load || params.storage_profile.is_locus_only(),
         storage_profile: params.storage_profile,
         notes: Arc::default(),
     };

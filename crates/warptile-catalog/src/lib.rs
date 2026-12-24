@@ -63,6 +63,7 @@ mod query_resolve;
 mod query_stripe;
 mod query_window;
 pub mod store_uri;
+mod subject_facts;
 mod tile_aux;
 pub mod tile_cache;
 pub mod tile_codec;

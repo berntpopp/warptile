@@ -18,7 +18,7 @@ use warptile_core::{
 };
 use warptile_io::{
     IngestedCallset, SiteList, VcfIngestOptions, decode_uid_hex, encode_uid_hex,
-    ingest_vcf_or_bcf_path, to_callset_submission,
+    ingest_vcf_or_bcf_path, into_callset_submission,
 };
 
 use crate::args::{
@@ -30,7 +30,7 @@ use crate::cmd_ingest::{
     resolve_ingest_format,
 };
 use crate::count_basis::warn_before_ingest;
-use crate::erasure::{self, PendingErasure};
+use crate::erasure::{self, PendingErasure, Replacement};
 use crate::store_meta::{
     StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
 };
@@ -207,7 +207,8 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         mode: CapsuleModeArg::resolve(args.mode, storage_profile),
         partition: old_desc.partition,
         min_dp: engine.staged_snapshot().policy.min_dp,
-        strip_cohort_info: false,
+        // Only capsules keep it.
+        strip_cohort_info: storage_profile.is_locus_only(),
         storage_profile,
         notes: Arc::default(),
     };
@@ -232,7 +233,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
             args.new_callset_id
         )));
     }
-    check_sample_name(&mut meta, &old_desc, &ingested, args)?;
+    let renames = check_sample_name(&mut meta, &old_desc, &ingested, args)?;
 
     warn_before_ingest(&engine);
     let differ_events_opt = if let Some(ref old_bytes) = old_capsule_bytes {
@@ -243,21 +244,23 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         None
     };
     sync_contig_ploidy_kinds(&mut engine, &meta);
-    let mut sub = to_callset_submission(&ingested);
-    if storage_profile.is_locus_only() {
-        sub.capsule_bytes.clear();
-    }
-    // Contig ids, header and sites go to disk before the engine commits the callset using them.
-    let karyotype = engine.subject_karyotype(old_desc.subject);
-    meta.register_sample(old_desc.subject.0, &ingested.sample_name, karyotype);
-    meta.index_capsule(&ingested.data);
-    meta.save()?;
+    drop(old_capsule_bytes);
     let stars = meta
         .site_lists()
         .star_sites(&engine, cryptor_ref, &[old_id])
         .await?;
-    let erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
+    let mut erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
+    erasure.replacement = Some(plan_replacement(&meta, &ingested, renames));
     erasure.save(&state_root)?;
+    // Contig ids, header and sites go to disk before the engine commits the callset using them, the
+    // sample name after it.
+    meta.index_capsule(&ingested.data);
+    meta.save()?;
+    let new_id = ingested.data.callset_id;
+    let mut sub = into_callset_submission(ingested);
+    if storage_profile.is_locus_only() {
+        sub.capsule_bytes = Vec::new();
+    }
     let receipt = engine.replace_callset(old_id, sub).await?;
     let snapshot = engine.flush().await?;
     erasure.finish(&args.access, &engine, &mut meta)?;
@@ -269,7 +272,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     let mut report = json!({
         "status": "replaced",
         "old_callset_id": old_id.0,
-        "new_callset_id": ingested.data.callset_id.0,
+        "new_callset_id": new_id.0,
         "differ_events": differ_events,
         "added_events": receipt.added_events,
         "retracted_events": receipt.retracted_events,
@@ -279,20 +282,36 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     Ok(report)
 }
 
-/// Refuses to replace a callset by one of another sample, unless `args` allow it.
+/// What changes in the metadata files once `new` is committed.
+fn plan_replacement(meta: &StoreMeta, new: &IngestedCallset, renames: bool) -> Replacement {
+    let mut added: BTreeSet<_> = new.data.records.iter().map(|r| r.allele_uid).collect();
+    for listed in meta.listed_among(&added) {
+        added.remove(&listed);
+    }
+    Replacement {
+        callset: new.data.callset_id,
+        subject: new.data.subject,
+        sample_name: new.sample_name.clone(),
+        renames,
+        added,
+    }
+}
+
+/// Refuses to replace a callset by one of another sample, unless `args` allow it. Returns whether
+/// the sample gets another name.
 fn check_sample_name(
     meta: &mut StoreMeta,
     old: &CallsetDescriptor,
     new: &IngestedCallset,
     args: &ReplaceArgs,
-) -> Result<(), CoreError> {
+) -> Result<bool, CoreError> {
     meta.ensure_samples_loaded()?;
     let known = meta.samples.get(&old.subject.0);
     let Some(known) = known.filter(|k| k.sample_name != new.sample_name) else {
-        return Ok(());
+        return Ok(false);
     };
     if args.allow_sample_rename {
-        return Ok(());
+        return Ok(true);
     }
     Err(CoreError::Codec(format!(
         "callset {} is of sample {:?}, but {} has sample {:?}; nothing was replaced. Give \

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use croaring::Bitmap;
 use rayon::prelude::*;
 use warptile_core::{
     AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, SubjectStripeId, WindowId,
@@ -12,7 +13,7 @@ use warptile_stripe::SuperTile;
 use crate::engine::WarptileEngine;
 use crate::facts::{CallFact, Fact};
 use crate::query::QueryContext;
-use crate::query_stripe::load_live_facts;
+use crate::subject_facts::load_live_facts_of;
 
 /// Whether a call says that its subject has the allele: as a genotype, a somatic observation, or a
 /// mitochondrial fraction.
@@ -137,6 +138,7 @@ fn carried_in_window(
     stripe: SubjectStripeId,
     subject: GlobalSubjectId,
 ) -> Result<Vec<AlleleUid>, CoreError> {
+    let only = Bitmap::of(&[u32::from(subject.local_id().0)]);
     match ctx.partitions.tile_stripe_ref(window, stripe) {
         Some(sref) if !ctx.wal.has_entries(window, stripe) => {
             let cached = ctx.tile_cache.get_or_load_tile(sref)?;
@@ -152,7 +154,7 @@ fn carried_in_window(
             }
             Ok(carried)
         }
-        _ => Ok(load_live_facts(ctx, window, stripe)?
+        _ => Ok(load_live_facts_of(ctx, window, stripe, &only)?
             .into_iter()
             .filter_map(|fact| match fact {
                 Fact::Call(c) if c.subject == subject && is_carrier_call(&c) => Some(c.allele_uid),

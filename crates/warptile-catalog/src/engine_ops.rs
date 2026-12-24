@@ -13,13 +13,11 @@ use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
 use crate::blob_pack_rewrite::PackMark;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
-use crate::facts::{SlotKind, WindowFact, derive_callset_facts, fold_counts};
-use crate::facts_runs::exact_slot_facts;
+use crate::facts::{SlotKind, WindowFact, derive_callset_facts};
 use crate::frame::len_u64;
 use crate::manifest::{CallsetDescriptor, HeaderTemplateEntry, INGEST_RULES_VERSION};
 use crate::memwal::{CATALOG_WINDOW, CallsetRegistration, RetireReason, WalRecord, WalShardKey};
 use crate::model::{CallsetStatus, CallsetSubmission, IngestReceipt};
-use crate::tile_codec::extract_facts_from_tile_view;
 
 /// State needed to undo one failed callset registration.
 struct IngestUndo {
@@ -493,35 +491,6 @@ impl WarptileEngine {
             self.wal.append(WalShardKey { window, stripe }, record);
         }
         Ok(count)
-    }
-
-    fn collect_slot_facts(
-        &self,
-        stripe: SubjectStripeId,
-        subject: GlobalSubjectId,
-        modality: ModalitySlot,
-        slot: SlotKind,
-    ) -> Result<BTreeSet<WindowFact>, CoreError> {
-        let view = self.wal.view();
-        let mut windows = view.windows_of_stripe(stripe);
-        windows.extend(self.partitions.compacted_windows_of_stripe(stripe));
-        let mut active = BTreeSet::new();
-        for window in windows {
-            let base = if let Some(sref) = self.partitions.tile_stripe_ref(window, stripe) {
-                let cached = self.tile_cache.get_or_load_tile(sref)?;
-                Some(extract_facts_from_tile_view(
-                    stripe,
-                    &cached.view,
-                    cached.aux.as_deref(),
-                )?)
-            } else {
-                None
-            };
-            let counts = fold_counts(base.as_ref(), window, view.entries(window, stripe));
-            let facts = exact_slot_facts(&counts, subject, modality, slot);
-            active.extend(facts.into_iter().map(|fact| (window, fact)));
-        }
-        Ok(active)
     }
 }
 

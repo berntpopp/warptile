@@ -14,7 +14,8 @@ use warptile_catalog::frame::{decode_frame, encode_frame};
 use warptile_catalog::{StoreUri, WarptileEngine};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    AlleleUid, ConsequenceSet, ContigId, CoreError, GlobalSubjectId, WindowId, crash_point,
+    AlleleUid, CallsetId, ConsequenceSet, ContigId, CoreError, GlobalSubjectId, WindowId,
+    crash_point,
 };
 
 use crate::args::StoreAccessArgs;
@@ -35,6 +36,24 @@ pub struct PendingErasure {
     pub alleles: BTreeSet<AlleleUid>,
     /// Sites at which these subjects call `*`.
     pub stars: BTreeSet<(ContigId, u32)>,
+    /// The callset that replaces the one of the only subject.
+    pub replacement: Option<Replacement>,
+}
+
+/// What a replacement changes in the metadata files, so that the sample name and the listed alleles
+/// always belong to the genotypes that the engine has committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    /// New callset. The engine knows it only if the replacement was committed.
+    pub callset: CallsetId,
+    /// Subject of both callsets.
+    pub subject: GlobalSubjectId,
+    /// Sample name of the new callset.
+    pub sample_name: String,
+    /// Whether the subject had another name before.
+    pub renames: bool,
+    /// Alleles that the store did not list before, to be erased if the engine did not commit.
+    pub added: BTreeSet<AlleleUid>,
 }
 
 impl PendingErasure {
@@ -66,6 +85,7 @@ impl PendingErasure {
             subjects,
             alleles,
             stars,
+            replacement: None,
         })
     }
 
@@ -116,11 +136,19 @@ impl PendingErasure {
     /// # Errors
     /// Returns query, read, or write errors; the record then stays for the next writer.
     pub fn finish(
-        self,
+        mut self,
         access: &StoreAccessArgs,
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
     ) -> Result<usize, CoreError> {
+        if let Some(new) = self.replacement.take() {
+            if engine.callset(new.callset).is_some() {
+                let karyotype = engine.subject_karyotype(new.subject);
+                meta.register_sample(new.subject.0, &new.sample_name, karyotype);
+            } else {
+                self.alleles.extend(new.added);
+            }
+        }
         let alleles: HashSet<AlleleUid> = self.alleles.into_iter().collect();
         let erased = meta.prune_alleles(engine, &alleles)?;
         let subjects: Vec<GlobalSubjectId> = self.subjects.into_iter().collect();
@@ -153,6 +181,18 @@ impl PendingErasure {
         for uid in &self.alleles {
             w.write_raw(&uid.to_bytes());
         }
+        w.write_u8(u8::from(self.replacement.is_some()));
+        if let Some(new) = &self.replacement {
+            w.write_u64(new.callset.0);
+            w.write_u64(new.subject.0);
+            w.write_u8(u8::from(new.renames));
+            w.write_varint_u64(count(new.sample_name.len())?);
+            w.write_raw(new.sample_name.as_bytes());
+            w.write_varint_u64(count(new.added.len())?);
+            for uid in &new.added {
+                w.write_raw(&uid.to_bytes());
+            }
+        }
         encode_frame(MAGIC, w.as_slice())
     }
 
@@ -172,6 +212,28 @@ impl PendingErasure {
         }
         for _ in 0..r.read_varint_u64()? {
             out.alleles.insert(AlleleUid::from_bytes(r.read_array()?)?);
+        }
+        if r.read_u8()? != 0 {
+            let callset = CallsetId(r.read_u64()?);
+            let subject = GlobalSubjectId(r.read_u64()?);
+            let renames = r.read_u8()? != 0;
+            let mut name = Vec::new();
+            for _ in 0..r.read_varint_u64()? {
+                name.push(r.read_u8()?);
+            }
+            let sample_name = String::from_utf8(name)
+                .map_err(|e| CoreError::Codec(format!("pending sample name: {e}")))?;
+            let mut added = BTreeSet::new();
+            for _ in 0..r.read_varint_u64()? {
+                added.insert(AlleleUid::from_bytes(r.read_array()?)?);
+            }
+            out.replacement = Some(Replacement {
+                callset,
+                subject,
+                sample_name,
+                renames,
+                added,
+            });
         }
         Ok(out)
     }
@@ -228,34 +290,37 @@ pub async fn complete(
     Ok(())
 }
 
-/// Refuses to read a store whose metadata files still name data of an erased subject. Call this
-/// after opening `engine`: a snapshot from before the erasure is complete in itself while the
-/// erasing command is still running.
+/// Refuses to read a store whose metadata files still name data of an erased subject, or may give a
+/// sample another name than its genotypes have. Call this after opening `engine`: a snapshot from
+/// before the change is complete in itself while the command making it is still running.
 ///
 /// # Errors
-/// Returns [`CoreError::Storage`] if an erasure is unfinished.
+/// Returns [`CoreError::Storage`] if such a change is unfinished.
 pub fn ensure_none_pending(state_root: &Path, engine: &WarptileEngine) -> Result<(), CoreError> {
-    let Some(subject) = PendingErasure::load(state_root)?.and_then(|p| p.shred) else {
+    let Some(pending) = PendingErasure::load(state_root)? else {
         return Ok(());
     };
-    let committed = engine
-        .staged_snapshot()
-        .shredded_subjects
-        .contains(&subject);
+    let renamed = pending.replacement.filter(|new| new.renames);
+    let (committed, change) = if let Some(subject) = pending.shred {
+        let shredded = &engine.staged_snapshot().shredded_subjects;
+        (shredded.contains(&subject), "the erasure of a subject")
+    } else if let Some(new) = renamed {
+        let known = engine.callset(new.callset).is_some();
+        (known, "the replacement of a renamed sample")
+    } else {
+        return Ok(());
+    };
     let running = matches!(try_acquire_write_lock(state_root), Ok(None));
     match (running, committed) {
         (true, false) => Ok(()),
-        (true, true) => Err(CoreError::Storage(
-            "a subject is being erased from this store right now; try again when that command has \
-             finished"
-                .to_owned(),
-        )),
+        (true, true) => Err(CoreError::Storage(format!(
+            "{change} is running on this store right now; try again when that command has finished"
+        ))),
         (false, _) if PendingErasure::load(state_root)?.is_none() => Ok(()),
-        (false, _) => Err(CoreError::Storage(
-            "the erasure of a subject was interrupted and the store may still name its data; run \
+        (false, _) => Err(CoreError::Storage(format!(
+            "{change} was interrupted and the store may still name the old data; run \
              `warptile compact` on this store to finish it, then repeat this command"
-                .to_owned(),
-        )),
+        ))),
     }
 }
 
@@ -313,6 +378,13 @@ mod tests {
             subjects: [GlobalSubjectId(9), GlobalSubjectId(1 << 40)].into(),
             alleles: [AlleleUid::from_bytes(bytes).unwrap()].into(),
             stars: [(ContigId(3), 77)].into(),
+            replacement: Some(Replacement {
+                callset: CallsetId(12),
+                subject: GlobalSubjectId(9),
+                sample_name: "Zoë".to_owned(),
+                renames: true,
+                added: [AlleleUid::from_bytes(bytes).unwrap()].into(),
+            }),
         };
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(PendingErasure::load(dir.path()).unwrap(), None);
