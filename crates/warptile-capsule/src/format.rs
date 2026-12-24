@@ -27,6 +27,10 @@ pub const MODE_FLAG_ENCRYPTED: u8 = 0x04;
 /// `mode_flags` bit `3`: section payloads are stored uncompressed without per-section Zstd
 /// framing (valid only when unencrypted, e.g., for outer `.blob` v2 shared-dictionary packing).
 pub const MODE_FLAG_RAW_SECTIONS: u8 = 0x08;
+/// `mode_flags` bit `4`: the metadata and directory envelopes also authenticate the complete
+/// 64-byte cleartext header (valid only when encrypted). Encrypted capsules without this bit use
+/// the original AAD, which covers only `callset_id || section_id`.
+pub const MODE_FLAG_HEADER_BOUND: u8 = 0x10;
 /// Zstd compression level used for contig groups and metadata.
 pub const ZSTD_LEVEL: i32 = 9;
 /// Hard upper bound (`128 MiB`) on an uncompressed `.warp` section payload to prevent Zstd bombs.
@@ -199,6 +203,12 @@ impl CapsuleHeader {
         self.mode_flags & MODE_FLAG_RAW_SECTIONS != 0
     }
 
+    /// Returns `true` if the AEAD envelopes authenticate the complete cleartext header.
+    #[must_use]
+    pub const fn is_header_bound(&self) -> bool {
+        self.mode_flags & MODE_FLAG_HEADER_BOUND != 0
+    }
+
     /// Encodes the header into exactly [`WARP_HEADER_LEN`] bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -229,8 +239,11 @@ impl CapsuleHeader {
         let catalog_epoch = CatalogEpochId(cur.read_u16()?);
         let modality = ModalitySlot::from_u8(cur.read_u8()?)?;
         let mode_flags = cur.read_u8()?;
-        let known_flags =
-            MODE_FLAG_QUANTIZED | MODE_FLAG_SOMATIC | MODE_FLAG_ENCRYPTED | MODE_FLAG_RAW_SECTIONS;
+        let known_flags = MODE_FLAG_QUANTIZED
+            | MODE_FLAG_SOMATIC
+            | MODE_FLAG_ENCRYPTED
+            | MODE_FLAG_RAW_SECTIONS
+            | MODE_FLAG_HEADER_BOUND;
         if mode_flags & !known_flags != 0 {
             return Err(CoreError::Codec(format!(
                 "unknown .warp mode_flags bits {mode_flags:#04x}"
@@ -240,6 +253,11 @@ impl CapsuleHeader {
             mode_flags & MODE_FLAG_RAW_SECTIONS != 0,
             mode_flags & MODE_FLAG_ENCRYPTED != 0,
         )?;
+        if mode_flags & (MODE_FLAG_HEADER_BOUND | MODE_FLAG_ENCRYPTED) == MODE_FLAG_HEADER_BOUND {
+            return Err(CoreError::Codec(
+                "invalid .warp mode_flags: header binding requires encryption".to_owned(),
+            ));
+        }
         let contig_count = cur.read_u32()?;
         let header_template_sha256 = cur.read_array::<32>()?;
         Ok(Self {

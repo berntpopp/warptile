@@ -337,8 +337,8 @@ chr1\t102\trs102\tT\tG\t95\tPASS\t.\tGT:GQ:DP:AD\t1/1:85:40:0,40
 
     // 11. bench
     let bench_out = run_warptile(&["bench", "--stripes", "10", "--modalities", "4"]);
-    assert_eq!(bench_out["stripes"], 10);
-    assert_eq!(bench_out["subjects_evaluated"], 655_360);
+    assert_eq!(bench_out["stripe_evaluations"], 10);
+    assert_eq!(bench_out["subject_slots_processed"], 655_360);
     assert!(bench_out["an_non_star"].as_u64().unwrap() > 0);
 
     // Verify exporting a GDPR-shredded callset fails visibly (non-zero exit).

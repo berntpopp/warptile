@@ -11,14 +11,17 @@ use std::collections::BTreeMap;
 use warptile_core::wire::WireWriter;
 use warptile_core::{ByteLen, ByteOffset, ContigId, CoreError, EnvelopeCryptor, PartitionKind};
 
+use crate::decode_limit::fits_default_limits;
 use crate::format::{
-    CapsuleHeader, CapsuleMode, ContigDirectoryEntry, MODE_FLAG_ENCRYPTED, MODE_FLAG_QUANTIZED,
-    MODE_FLAG_RAW_SECTIONS, MODE_FLAG_SOMATIC, MetadataSection, WarpCapsuleData, WarpFooter,
-    record_contig, validate_raw_and_encrypted, wire_u32,
+    CapsuleHeader, CapsuleMode, ContigDirectoryEntry, MAX_SECTION_BYTES, MODE_FLAG_ENCRYPTED,
+    MODE_FLAG_HEADER_BOUND, MODE_FLAG_QUANTIZED, MODE_FLAG_RAW_SECTIONS, MODE_FLAG_SOMATIC,
+    MetadataSection, WarpCapsuleData, WarpFooter, record_contig, to_usize,
+    validate_raw_and_encrypted, wire_u32,
 };
 use crate::group::{GroupInput, encode_group, encode_group_v1};
 use crate::section::{
-    CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, encode_metadata, seal_directory, seal_section,
+    CapsuleMetadata, METADATA_SECTION_ID, SECTION_PREFIX_LEN, SectionCtx, encode_metadata,
+    seal_directory, seal_section,
 };
 use crate::wire_ext::len_u64;
 
@@ -109,7 +112,7 @@ pub(crate) const fn mode_flags(data: &WarpCapsuleData, encrypted: bool, raw_sect
         flags |= MODE_FLAG_SOMATIC;
     }
     if encrypted {
-        flags |= MODE_FLAG_ENCRYPTED;
+        flags |= MODE_FLAG_ENCRYPTED | MODE_FLAG_HEADER_BOUND;
     }
     if raw_sections {
         flags |= MODE_FLAG_RAW_SECTIONS;
@@ -138,6 +141,42 @@ pub(crate) fn seal_chunks_from_data_v1(
     seal_chunks_with_encoder(data, cryptor, raw_sections, next_chunk_ord, encode_group_v1)
 }
 
+/// One encoded chunk of a contig group before sealing.
+struct EncodedPart<'a> {
+    contig: ContigId,
+    chunk_ord: u16,
+    input: GroupInput<'a>,
+    plain: Vec<u8>,
+}
+
+/// Encodes `input`, halving it until every part respects the section and decode limits, so the
+/// writer never emits a capsule that the default reader would reject.
+fn encode_within_limits<'a>(
+    contig: ContigId,
+    mut input: GroupInput<'a>,
+    mode: CapsuleMode,
+    encoder: fn(&GroupInput<'_>, CapsuleMode) -> Result<Vec<u8>, CoreError>,
+    out: &mut Vec<EncodedPart<'a>>,
+) -> Result<(), CoreError> {
+    let plain = encoder(&input, mode)?;
+    let max_plain =
+        to_usize(MAX_SECTION_BYTES, "section limit")?.saturating_sub(SECTION_PREFIX_LEN);
+    let fits = plain.len() <= max_plain && fits_default_limits(&input, mode, plain.len());
+    if fits || !input.is_divisible() {
+        out.push(EncodedPart {
+            contig,
+            chunk_ord: 0,
+            input,
+            plain,
+        });
+        return Ok(());
+    }
+    drop(plain);
+    let tail = input.split_off_half();
+    encode_within_limits(contig, input, mode, encoder, out)?;
+    encode_within_limits(contig, tail, mode, encoder, out)
+}
+
 fn seal_chunks_with_encoder(
     data: &WarpCapsuleData,
     cryptor: Option<&dyn EnvelopeCryptor>,
@@ -152,15 +191,30 @@ fn seal_chunks_with_encoder(
         subject: data.subject,
         cryptor,
         raw_sections,
+        bound_header: None,
     };
-    let mut chunks = Vec::with_capacity(groups.len());
-    for (contig, input) in &groups {
-        let chunk_ord = next_chunk_ord.get(contig).copied().unwrap_or(0);
-        let section_id = contig_chunk_section_id(*contig, chunk_ord)?;
-        let plain = encoder(input, data.mode)?;
+    let mut parts = Vec::with_capacity(groups.len());
+    for (contig, input) in groups {
+        let mut chunk_ord = next_chunk_ord.get(&contig).copied().unwrap_or(0);
+        let first = parts.len();
+        encode_within_limits(contig, input, data.mode, encoder, &mut parts)?;
+        for part in parts.iter_mut().skip(first) {
+            part.chunk_ord = chunk_ord;
+            chunk_ord = chunk_ord.saturating_add(1);
+        }
+    }
+    let mut chunks = Vec::with_capacity(parts.len());
+    for EncodedPart {
+        contig,
+        chunk_ord,
+        input,
+        plain,
+    } in parts
+    {
+        let section_id = contig_chunk_section_id(contig, chunk_ord)?;
         let sealed = seal_section(ctx, section_id, &plain)?;
         chunks.push(SealedContigChunk {
-            contig: *contig,
+            contig,
             chunk_ord,
             record_count: wire_u32(input.records.len(), "group record count")?,
             ref_block_count: wire_u32(input.ref_blocks.len(), "group ref block count")?,
@@ -252,12 +306,6 @@ pub(crate) fn stitch_chunks(
     let (total_records, total_ref_blocks, total_spanning, total_witnesses) =
         validate_and_sum_chunks(&chunks)?;
     let group_count = wire_u32(chunks.len(), "contig group count")?;
-    let ctx = SectionCtx {
-        callset: template.callset_id,
-        subject: template.subject,
-        cryptor,
-        raw_sections,
-    };
     let header = CapsuleHeader {
         callset_id: template.callset_id,
         subject: template.subject,
@@ -269,8 +317,16 @@ pub(crate) fn stitch_chunks(
         contig_count: if encrypted { 0 } else { group_count },
         header_template_sha256: template.header_template_sha256,
     };
+    let header_bytes = header.encode();
+    let ctx = SectionCtx {
+        callset: template.callset_id,
+        subject: template.subject,
+        cryptor,
+        raw_sections,
+        bound_header: header.is_header_bound().then_some(header_bytes.as_slice()),
+    };
     let mut out = WireWriter::new();
-    out.write_raw(&header.encode());
+    out.write_raw(&header_bytes);
 
     let metadata = CapsuleMetadata {
         mode: template.mode,

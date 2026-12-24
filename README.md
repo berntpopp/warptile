@@ -12,7 +12,7 @@ flowchart TB
     subgraph Ingest["Open-Standards Ingest (warptile-io)"]
         VCF["VCFv4.2-v4.5 / GVCF / BCFv2.2 (noodles, bounded headers)"]
         ASM["PAF / GAF de novo Assemblies (-strand revcomp, S/H clips)"]
-        RGFA["rGFA Bidirected Per-Contig Snarls & Novel Seq (VRS)"]
+        RGFA["rGFA Bidirected Per-Contig Snarls & Novel Seq (sha512t24u)"]
     end
 
     subgraph Axis1["Axis 1 — Immutable Capsules (.warp / .blob, WiscKey Tier)"]
@@ -121,7 +121,7 @@ flowchart TB
 
 | Crate | Responsibility |
 | --- | --- |
-| `warptile-core` | Fixed-width wire newtypes, GA4GH VRS `sha512t24u` `AlleleUid`, unified `ConsequenceClass`/`ConsequenceSet`, `VCFv4.5` `LAA`/`LAD`/`LPL`, panic-free `WireWriter`/`WireCursor`, core traits |
+| `warptile-core` | Fixed-width wire newtypes, `AlleleUid` hashed with the GA4GH `sha512t24u` function (Warptile's own identifiers, not VRS IDs), unified `ConsequenceClass`/`ConsequenceSet`, `VCFv4.5` `LAA`/`LAD`/`LPL`, panic-free `WireWriter`/`WireCursor`, core traits |
 | `warptile-codec` | 3-byte LUT `AlleleSnvCodec`, `EpochDeltaStream`, L1d-resident `14.5 KiB` `FsstSymbolTable` (`> 1.1 GiB/s` decompress), `2W` PBWT / 16-hop LD `CommonPlaneBlock`, columnar `RareMiniBlock` v2 + `WitnessPlane`, vectorized `ComplementBsiWindow` & `SpanningDeletionPlane` |
 | `warptile-capsule` | `.warp` v1 reader/writer, `HeaderTemplateStore`, `WARPENC1` AEAD + AAD `ChaCha20EnvelopeCryptor` & `0600` `FileEnvelopeKeyring` (`zeroize`), bounded Zstd decoder, `PafGafAssemblyCapsule`, streaming `CapsuleDiffer` |
 | `warptile-stripe` | `.wtl` `SuperTile` & zero-copy `SuperTileView<B>`, slim `coitrees` `BoundaryIndex`, single-framed `.wtl.col` `DetachedColumn` + `RankCellOverlay`, `.wtl.ann` `AlleleAnnotationTable`, `SomaticPlane`, register-fused `rayon` cascade & `StripeCascadeBenchUnit` |
@@ -134,21 +134,23 @@ flowchart TB
 Run `cargo run -p warptile-cli -- <subcommand> --help` for full option details.
 All store subcommands encrypt `.warp` capsules by default with `<store>/warptile_meta/keyring.wkey`
 (override with `--keyring <PATH>` or opt out with `--plaintext`) and serialize local mutations
-with an advisory lock on `<store>/warptile_meta/.write.lock`.
+with an advisory lock on `<store>/warptile_meta/.write.lock`. Writing an encrypted `gs://` store
+requires `--keyring` or `--local-state-dir`. Only `init` and `ingest` create a store; every other
+command fails when `--store` does not exist.
 
 | Subcommand | Purpose |
 | --- | --- |
-| `init` | Bootstrap a local Warptile MVCC store directory and `0600` `keyring.wkey` |
-| `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags) |
-| `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer` |
+| `init` | Bootstrap a local Warptile MVCC store directory and `0600` `keyring.wkey`; an existing store keeps its profile and epoch |
+| `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags); `--samples map.tsv` assigns subjects and sex per sample; all ids are checked before anything is stored |
+| `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer`; the input must have exactly one sample |
 | `delete` | Retract a callset (`--callset-id`) or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
-| `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, or `consequence`-filtered alleles |
-| `an` | Compute Three-Factor `AC` / `AN_NON_STAR` / `STAR_AC` summary and cross-technology concordance |
+| `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, `consequence`-filtered alleles, or a region `summary` (`--min-gq` as in `an`) |
+| `an` | Compute Three-Factor `AC` / `AN_NON_STAR` / `STAR_AC` for every allele at a position (`alleles` array) and cross-technology concordance; `--min-gq 0\|20\|30` filters hom-ref calls |
 | `annotate` | Attach canonical 9-class `ConsequenceClass` annotations (`structural`, `repeat-expansion`, `loss-of-function`, etc.) |
-| `export` | Export single-callset or cohort `vcf`, `bcf`, `arrow-json`, or PLINK 2 `pgen` (`.pgen`/`.pvar`/`.psam`) |
+| `export` | Export a single callset (`vcf`, `bcf`, `arrow-json`) or the cohort (`vcf`, `bcf`, `arrow-json`, PLINK 2 `pgen`, VCF Zarr `vcz`) |
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
-| `bench` | Execute an in-process `StripeCascadeBenchUnit` `rayon`-parallel (or `--single-thread`) cascade benchmark |
+| `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
 Copy-paste runnable workflow:
 
@@ -170,16 +172,36 @@ warptile query --store "$STORE" --mode consequence --contig chr1 --start 0 --end
 
 # 3. Export single-callset and cohort views (VCF, BCF, Arrow JSON, PLINK 2 .pgen)
 warptile export --store "$STORE" --format vcf --callset-id 3 --output single_s1.vcf
-warptile export --store "$STORE" --format vcf --output cohort.vcf
+warptile export --store "$STORE" --format vcf --output cohort.vcf.gz
+warptile export --store "$STORE" --format vcf --sites-only --regions chr1:1-100000 --output -
 warptile export --store "$STORE" --format bcf --output cohort.bcf
 warptile export --store "$STORE" --format arrow-json --consequence missense --output cohort.arrow.json
 warptile export --store "$STORE" --format pgen --output-prefix cohort_plink
 
-# 4. GDPR crypto-shred + sidecar scrub, .wtl stripe compaction, and 10^9-human cascade benchmark
+# 4. GDPR crypto-shred + sidecar scrub, .wtl stripe compaction, and cascade kernel micro-benchmark
 warptile delete --store "$STORE" --callset-id 2 --shred-subject 2
 warptile compact --store "$STORE" --force
 warptile bench --stripes 15259 --modalities 4
 ```
+
+### Ingest and export behaviour
+
+- `--samples` takes a tab-separated table with the header columns `sample`, `subject_id` and `sex`
+  (`M`, `F`, `unknown`). A row without a matching sample, or a sample without a row, is an error.
+- A modality has one assay scope for all its callsets. `--assay-scope` is refused when active
+  callsets of that modality use a different scope or none.
+- Capsules default to `--mode quantized` in a `biobank-dual` store and to `lossless` otherwise.
+- Cohort `vcf`/`bcf` contain one column per active germline sample with `GT` (and `GQ` of carriers).
+  `--sites-only` writes only the counts. `--regions chr:start-end[,...]` (1-based, inclusive,
+  overlap) and `--samples NAME[,...]` restrict the export; counts follow the selected samples.
+- Cohort exports count every called genotype. They are **unphased**, because `.wtl` tiles do not
+  store which haplotype carries an allele, and they have no `DP`. A record's `FILTER` is `PASS` if
+  any carrier passed, `WARP_NONPASS` if none did, and `.` without carriers. A source `FILTER` of `.`
+  is stored as passing.
+- Uncalled genotypes are missing in every format. A half-call such as `./1` keeps its called allele
+  in `vcf`, `bcf` and `vcz`; a `pgen` hardcall cannot express it and is written as missing.
+- Output files are replaced only after the export succeeded. `--output -` streams `vcf`, `bcf` and
+  `arrow-json` to standard output and prints the JSON status to standard error.
 
 ## Verification Contract
 
@@ -219,11 +241,12 @@ cargo bench --locked -p warptile-stripe --bench billion_subject_cascade
 - `capsule_differ`: $O(|E_{v1}| + |E_{v2}|)$ `CapsuleDiffer::diff_replace`,
   `diff_delete`, and streaming `diff_readers` at `1,000` and `10,000` records
   (`1%` mutated) plus `.warp` v1 `LosslessClinical` vs. `QuantizedBiobank` I/O.
-- `billion_subject_cascade`: single-stripe (`65,536` humans) register-fused L1
-  cascade (`~27 µs` 4-mod), zero-copy `SuperTileView<Bytes>` `32,768`-allele
-  point query (`~66 µs`), and full `15,259`-stripe (**`1,000,013,824` humans**,
-  $N = 10^9$) single-threaded & `rayon`-parallel multi-technology `ANDNOT`
-  cascade runs.
+- `billion_subject_cascade`: single-stripe (`65,536` subject slots) L1 cascade
+  (`~27 µs` 4-mod), zero-copy `SuperTileView<Bytes>` `32,768`-allele point query
+  (`~66 µs`), and a kernel micro-benchmark that evaluates **one synthetic stripe
+  `15,259` times** (as many slots as $10^9$ humans would need), single-threaded and
+  `rayon`-parallel. It reads no store and no distinct subjects, so it says nothing
+  about query time on a cohort of that size.
 
 ## Google Cloud Storage (`gs://`) & Spot VM Validation
 

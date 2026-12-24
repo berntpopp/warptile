@@ -118,7 +118,8 @@ fn cli_export_vcz_and_read_vcz_store_roundtrip() {
         ds.variants[1].genotypes,
         vec![vec![0, 0], vec![0, 1], vec![1, 1]]
     );
-    assert_eq!(ds.variants[1].phased, vec![false, true, false]);
+    // The store does not keep which haplotype carries the allele, so 0|1 is exported unphased.
+    assert_eq!(ds.variants[1].phased, vec![false, false, false]);
     assert_eq!(
         ds.variants[1].dosages.as_deref(),
         Some(&[0.0_f32, 1.0, 2.0][..])
@@ -394,7 +395,13 @@ chrX\t3000000\trsX\tT\tC\t95\tPASS\t.\tGT:GQ:DP\t1:90:40\t0:80:35
             &pos_0based,
         ]);
         let mut exp_gt = vec![vec![0_i8, 0_i8]; 4];
-        let mut exp_ph = vec![false; 4];
+        if contig_name == "chrX" {
+            // The last two samples are male and have one copy outside the PAR.
+            exp_gt[2] = vec![0, -2];
+            exp_gt[3] = vec![0, -2];
+        }
+        // Tiles do not keep which haplotype carries the allele, so no call may claim phase.
+        let exp_ph = vec![false; 4];
         let mut exp_ds = vec![0.0_f32; 4];
         for c in q["results"][0]["carriers"].as_array().unwrap() {
             let sid = c["subject"].as_u64().unwrap();
@@ -403,7 +410,6 @@ chrX\t3000000\trsX\tT\tC\t95\tPASS\t.\tGT:GQ:DP\t1:90:40\t0:80:35
             let star = u8::try_from(c["star_dosage"].as_u64().unwrap()).unwrap();
             let dosage = u8::try_from(c["dosage"].as_u64().unwrap()).unwrap();
             let hom = c["hom"].as_bool().unwrap();
-            exp_ph[idx] = c["phased"].as_bool().unwrap();
             let (pair, ds_val) = if ploidy == 0 || star >= ploidy {
                 (vec![-1_i8, -1_i8], f32::NAN)
             } else if ploidy == 1 {

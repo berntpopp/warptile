@@ -23,6 +23,8 @@ use crate::tile_range_cache::{CachedSectionMeta, CachedTilePrefix};
 
 /// Default maximum number of `.wtl` Super-Tiles retained in the LRU cache.
 pub const DEFAULT_TILE_CACHE_CAPACITY: usize = 256;
+/// Default byte bound of the cached `.wtl` tiles, and separately of the decoded sidecars.
+pub const DEFAULT_TILE_CACHE_MAX_BYTES: usize = 1 << 30;
 
 /// Cached zero-copy `.wtl` view plus its optional decoded `.wtl.col` fidelity sidecar.
 #[derive(Debug, Clone)]
@@ -36,8 +38,11 @@ pub struct CachedSuperTile {
 #[derive(Debug)]
 pub(crate) struct BoundedLru<V> {
     capacity: usize,
+    max_bytes: usize,
+    bytes: usize,
     order: VecDeque<String>,
-    entries: HashMap<String, V>,
+    /// Values with the byte size they were inserted with.
+    entries: HashMap<String, (V, usize)>,
 }
 
 impl<V: Clone> BoundedLru<V> {
@@ -45,6 +50,8 @@ impl<V: Clone> BoundedLru<V> {
         let cap = capacity.max(1);
         Self {
             capacity: cap,
+            max_bytes: usize::MAX,
+            bytes: 0,
             order: VecDeque::with_capacity(cap),
             entries: HashMap::with_capacity(cap),
         }
@@ -55,7 +62,7 @@ impl<V: Clone> BoundedLru<V> {
     }
 
     pub(crate) fn get(&mut self, key: &str) -> Option<V> {
-        let val = self.entries.get(key)?.clone();
+        let val = self.entries.get(key)?.0.clone();
         if self.order.back().is_none_or(|back| back != key) {
             self.order.retain(|k| k != key);
             self.order.push_back(key.to_owned());
@@ -64,19 +71,34 @@ impl<V: Clone> BoundedLru<V> {
     }
 
     pub(crate) fn insert(&mut self, key: String, value: V) {
-        if self.entries.contains_key(&key) {
-            self.order.retain(|k| k != &key);
-        } else if self.entries.len() >= self.capacity
+        self.insert_sized(key, value, 0);
+    }
+
+    /// Inserts `value`, then evicts the least recently used entries until both the count and the
+    /// byte bound hold. The new entry itself always stays, even if it alone exceeds the bound.
+    pub(crate) fn insert_sized(&mut self, key: String, value: V, bytes: usize) {
+        self.remove(&key);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (value, bytes));
+        self.bytes = self.bytes.saturating_add(bytes);
+        while self.entries.len() > 1
+            && (self.entries.len() > self.capacity || self.bytes > self.max_bytes)
             && let Some(evicted) = self.order.pop_front()
         {
-            self.entries.remove(&evicted);
+            self.forget(&evicted);
         }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, value);
+    }
+
+    fn forget(&mut self, key: &str) -> bool {
+        let Some((_, bytes)) = self.entries.remove(key) else {
+            return false;
+        };
+        self.bytes = self.bytes.saturating_sub(bytes);
+        true
     }
 
     pub(crate) fn remove(&mut self, key: &str) {
-        if self.entries.remove(key).is_some() {
+        if self.forget(key) {
             self.order.retain(|k| k != key);
         }
     }
@@ -96,6 +118,7 @@ impl<V: Clone> BoundedLru<V> {
     pub(crate) fn clear(&mut self) {
         self.order.clear();
         self.entries.clear();
+        self.bytes = 0;
     }
 }
 
@@ -308,6 +331,18 @@ impl LruSuperTileCache {
         }
     }
 
+    /// Bounds the cached `.wtl` tiles, and separately their decoded sidecars, to `max_bytes`.
+    #[must_use]
+    pub fn with_max_bytes(self, max_bytes: usize) -> Self {
+        if let Ok(mut g) = self.tiles.lock() {
+            g.max_bytes = max_bytes;
+        }
+        if let Ok(mut g) = self.aux_cache.lock() {
+            g.max_bytes = max_bytes;
+        }
+        self
+    }
+
     /// Number of `.wtl` Super-Tiles currently resident in the LRU cache.
     #[must_use]
     pub fn cached_tile_count(&self) -> usize {
@@ -413,12 +448,12 @@ impl LruSuperTileCache {
         let view = SuperTileView::open(wtl_bytes)?;
         let aux_arc = aux.map(Arc::new);
         if let Ok(mut guard) = self.tiles.lock() {
-            guard.insert(object_key.clone(), view.clone());
+            guard.insert_sized(object_key.clone(), view.clone(), view.as_bytes().len());
         }
         if let Some(a) = &aux_arc
             && let Ok(mut guard) = self.aux_cache.lock()
         {
-            guard.insert(object_key, Arc::clone(a));
+            guard.insert_sized(object_key, Arc::clone(a), a.approx_bytes());
         }
         Ok(CachedSuperTile { view, aux: aux_arc })
     }
@@ -467,7 +502,11 @@ impl LruSuperTileCache {
         let raw_wtl = self.fetcher.fetch_sync(&state_ref.object_key)?;
         let view = SuperTileView::open(raw_wtl)?;
         if let Ok(mut guard) = self.tiles.lock() {
-            guard.insert(state_ref.object_key.clone(), view.clone());
+            guard.insert_sized(
+                state_ref.object_key.clone(),
+                view.clone(),
+                view.as_bytes().len(),
+            );
         }
         Ok(view)
     }
@@ -511,7 +550,11 @@ impl LruSuperTileCache {
                 let raw_aux = self.fetcher.fetch_sync(aux_key)?;
                 let aux = Arc::new(TileAuxData::decode_from_detached_column(&raw_aux)?);
                 if let Ok(mut guard) = self.aux_cache.lock() {
-                    guard.insert(state_ref.object_key.clone(), Arc::clone(&aux));
+                    guard.insert_sized(
+                        state_ref.object_key.clone(),
+                        Arc::clone(&aux),
+                        aux.approx_bytes(),
+                    );
                 }
                 Ok(CachedSuperTile {
                     view,
@@ -534,10 +577,18 @@ impl LruSuperTileCache {
                 let view = SuperTileView::open(raw_wtl)?;
                 let aux = Arc::new(TileAuxData::decode_from_detached_column(&raw_aux)?);
                 if let Ok(mut guard) = self.tiles.lock() {
-                    guard.insert(state_ref.object_key.clone(), view.clone());
+                    guard.insert_sized(
+                        state_ref.object_key.clone(),
+                        view.clone(),
+                        view.as_bytes().len(),
+                    );
                 }
                 if let Ok(mut guard) = self.aux_cache.lock() {
-                    guard.insert(state_ref.object_key.clone(), Arc::clone(&aux));
+                    guard.insert_sized(
+                        state_ref.object_key.clone(),
+                        Arc::clone(&aux),
+                        aux.approx_bytes(),
+                    );
                 }
                 Ok(CachedSuperTile {
                     view,
@@ -567,5 +618,31 @@ impl LruSuperTileCache {
             guard.insert(ann_ref.object_key.clone(), Arc::clone(&table));
         }
         Ok(table)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BoundedLru;
+
+    #[test]
+    fn lru_is_bounded_by_bytes_and_count() {
+        let mut lru = BoundedLru::new(3);
+        lru.max_bytes = 100;
+        lru.insert_sized("a".to_owned(), 1, 40);
+        lru.insert_sized("b".to_owned(), 2, 40);
+        assert_eq!(lru.get("a"), Some(1));
+        lru.insert_sized("c".to_owned(), 3, 40);
+        assert_eq!((lru.get("b"), lru.bytes), (None, 80));
+        // Replacing an entry does not count it twice.
+        lru.insert_sized("c".to_owned(), 4, 50);
+        assert_eq!((lru.len(), lru.bytes), (2, 90));
+        lru.insert_sized("huge".to_owned(), 5, 500);
+        assert_eq!((lru.len(), lru.get("huge")), (1, Some(5)));
+        lru.remove("huge");
+        for key in ["d", "e", "f", "g"] {
+            lru.insert(key.to_owned(), 0);
+        }
+        assert_eq!((lru.len(), lru.bytes, lru.get("d")), (3, 0, None));
     }
 }

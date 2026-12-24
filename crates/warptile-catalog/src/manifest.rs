@@ -274,7 +274,7 @@ impl QueryPolicy {
     }
 }
 
-/// Compact root CAS manifest snapshot (`MAGIC_MANIFEST_V1`).
+/// Compact root CAS manifest snapshot ([`MAGIC_MANIFEST_V2`]; `V1` is still readable).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestSnapshot {
     /// Snapshot sequence number.
@@ -321,7 +321,28 @@ pub struct ManifestSnapshot {
     /// Active storage fidelity and axis-retention profile.
     #[serde(default)]
     pub storage_profile: StorageProfile,
+    /// Fencing epoch of the writer that committed this snapshot (`0` for legacy stores).
+    #[serde(default)]
+    pub writer_epoch: u64,
+    /// Random identity of the committing engine, distinguishing otherwise identical commits.
+    #[serde(default)]
+    pub writer_id: String,
+    /// `true` while a writer may append `.wal` segments that this snapshot does not reference, so
+    /// the next writer must claim the store and check the tail before committing.
+    #[serde(default = "legacy_wal_open")]
+    pub wal_open: bool,
+    /// Unreferenced `.wal` segments of writer epochs below this are dead.
+    #[serde(default)]
+    pub wal_floor_epoch: u64,
 }
+
+const fn legacy_wal_open() -> bool {
+    true
+}
+
+/// Magic of manifests carrying writer-fencing fields. Releases that predate fencing reject it, so
+/// they cannot commit to a fenced store.
+pub const MAGIC_MANIFEST_V2: [u8; 8] = *b"WMNF\x02\x00\x00\x00";
 
 impl ManifestSnapshot {
     /// Creates an empty bootstrap snapshot (`seq = 0`).
@@ -347,6 +368,10 @@ impl ManifestSnapshot {
             next_wal_segment: 0,
             policy: QueryPolicy::default(),
             storage_profile: StorageProfile::default(),
+            writer_epoch: 0,
+            writer_id: String::new(),
+            wal_open: false,
+            wal_floor_epoch: 0,
         }
     }
 
@@ -400,7 +425,7 @@ impl ManifestSnapshot {
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let body = serde_json::to_vec(self).map_err(|e| json_err(&e))?;
         let mut w = WireWriter::with_capacity(body.len().saturating_add(48));
-        w.write_raw(&MAGIC_MANIFEST_V1);
+        w.write_raw(&MAGIC_MANIFEST_V2);
         w.write_u64(self.seq.0);
         w.write_u16(self.epoch.0);
         w.write_u16(0);
@@ -426,7 +451,13 @@ impl ManifestSnapshot {
         let mut tail = WireCursor::new(bytes.get(framed_len..).unwrap_or_default());
         verify_crc32(framed, tail.read_u32()?)?;
         let mut cur = WireCursor::new(framed);
-        cur.expect_magic(MAGIC_MANIFEST_V1)?;
+        let magic = cur.read_array::<8>()?;
+        if magic != MAGIC_MANIFEST_V1 && magic != MAGIC_MANIFEST_V2 {
+            return Err(CoreError::InvalidMagic {
+                expected: MAGIC_MANIFEST_V2,
+                actual: magic,
+            });
+        }
         let seq = cur.read_u64()?;
         let epoch = cur.read_u16()?;
         let _reserved = cur.read_u16()?;

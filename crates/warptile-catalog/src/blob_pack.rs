@@ -14,6 +14,7 @@
 //! Unused slot-table entries are zero-filled. Offsets are absolute within the pack object so a
 //! capsule is fetched with exactly one `object_store` `get_range` once the slot table is cached.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -160,6 +161,10 @@ impl BlobPackBuilder {
         }
     }
 
+    pub(crate) fn entries(&self) -> &[BlobSlotEntry] {
+        &self.entries
+    }
+
     /// Pack identifier being built.
     #[must_use]
     pub const fn pack_id(&self) -> BlobPackId {
@@ -221,6 +226,37 @@ impl BlobPackBuilder {
         });
         self.data.extend_from_slice(capsule);
         Ok(PackSlot(slot))
+    }
+
+    /// Drops every capsule appended after the first `len`.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+        let end = self.entries.last().map_or(0, |e| {
+            let end = e.offset.0.saturating_add(u64::from(e.length.0));
+            usize::try_from(end)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(BLOB_DATA_START)
+        });
+        self.data.truncate(end);
+    }
+
+    /// Returns a copy of this pack whose `erased` capsules are empty. Every slot keeps its number,
+    /// so the locations of all other capsules stay valid.
+    pub(crate) fn without_capsules(&self, erased: &BTreeSet<CallsetId>) -> Result<Self, CoreError> {
+        let mut out = Self::new(self.pack_id);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let slot = PackSlot(u8::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
+                context: "blob pack slot index",
+            })?);
+            let capsule = if erased.contains(&entry.callset_id) {
+                &[]
+            } else {
+                self.get_capsule(slot)
+                    .ok_or_else(|| slot_missing(self.pack_id, slot))?
+            };
+            out.append_capsule(entry.callset_id, capsule)?;
+        }
+        Ok(out)
     }
 
     /// Borrows an appended (not yet sealed) capsule.

@@ -1,0 +1,169 @@
+//! Garbage collection of unreferenced objects on [`WarptileEngine`].
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use object_store::path::Path;
+use object_store::{ObjectMeta, ObjectStoreExt as _};
+use warptile_core::{CoreError, SubjectStripeId};
+
+use crate::engine::{DATA_PREFIX, WarptileEngine};
+use crate::engine_rebase::collect_referenced_keys;
+use crate::frame::{MAX_CONCURRENT_IO, delete_objects, run_bounded, store_err};
+use crate::kv::ObjectStoreCatalogKv;
+use crate::manifest::PartitionPointers;
+use crate::manifest_manager::now_epoch_ms;
+use crate::memwal::ShardedMemWal;
+use crate::memwal_segment::{is_segment_key, segment_epoch};
+use crate::partitions::CatalogPartitions;
+
+/// Default minimum age before an object this engine did not supersede may be deleted.
+pub const DEFAULT_GC_GRACE: Duration = Duration::from_hours(24);
+
+const DATA_KINDS: [&str; 6] = ["tiles", "columns", "annotations", "vectors", "wal", "packs"];
+
+impl WarptileEngine {
+    /// Deletes unreferenced objects under `data/`.
+    ///
+    /// An unreferenced object may belong to another writer's commit in progress (a bulk load
+    /// uploads tiles long before its manifest). It is deleted only if that is impossible: this
+    /// engine's own commits superseded it, its stripe was compacted past its generation, its WAL
+    /// epoch is fenced off, or it is older than `EngineConfig::gc_grace`.
+    ///
+    /// Returns the number of deleted objects.
+    ///
+    /// # Errors
+    /// Returns object-store listing or deletion errors.
+    pub async fn gc_unreferenced_objects(&self) -> Result<u64, CoreError> {
+        self.collect_garbage(self.config.gc_grace).await
+    }
+
+    pub(crate) async fn collect_garbage(&self, grace: Duration) -> Result<u64, CoreError> {
+        // List before loading the manifest: whatever is committed in between is seen as live.
+        let mut objects: Vec<ObjectMeta> = Vec::new();
+        for kind in DATA_KINDS {
+            let root = Path::from(format!("{DATA_PREFIX}/{kind}"));
+            objects.extend(list_all(&self.store, &root).await?);
+        }
+
+        let mut live = BTreeSet::new();
+        collect_referenced_keys(&self.committed, &self.committed_partitions, &mut live);
+        collect_referenced_keys(&self.staged, &self.partitions, &mut live);
+        let latest = self
+            .manifests
+            .load_latest()
+            .await?
+            .ok_or_else(|| CoreError::NotFound("manifest disappeared".to_owned()))?;
+        let latest_parts = CatalogPartitions::load(&self.manifests, &latest.partitions).await?;
+        collect_referenced_keys(&latest, &latest_parts, &mut live);
+        let tail = ShardedMemWal::discover_tail(
+            &self.store,
+            DATA_PREFIX,
+            latest.last_lsn,
+            latest.wal_floor_epoch,
+            &live,
+        )
+        .await?;
+        live.extend(tail.into_iter().map(|(seg, _)| seg.object_key));
+
+        let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        let cutoff = i64::try_from(now_epoch_ms().saturating_sub(grace_ms)).unwrap_or(0);
+        let doomed = objects.into_iter().filter(|obj| {
+            let key = obj.location.as_ref();
+            if live.contains(key) {
+                return false;
+            }
+            self.writer.superseded.contains(key)
+                || grace.is_zero()
+                || obj.last_modified.timestamp_millis() < cutoff
+                || tile_stripe_generation(key).is_some_and(|(stripe, generation)| {
+                    generation <= latest_parts.generation(stripe)
+                })
+                || (is_segment_key(key)
+                    && segment_epoch(key).is_some_and(|e| e < latest.wal_floor_epoch))
+        });
+        delete_objects(&self.store, doomed.map(|obj| obj.location)).await
+    }
+
+    /// Fails unless every key exists. Guards a commit against objects that another engine's
+    /// garbage collection removed while the commit was being prepared.
+    pub(crate) async fn verify_objects_exist<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a String>,
+    ) -> Result<(), CoreError> {
+        run_bounded(keys, MAX_CONCURRENT_IO, |key| async move {
+            match self.store.head(&Path::from(key.as_str())).await {
+                Ok(_) => Ok(()),
+                Err(object_store::Error::NotFound { .. }) => Err(CoreError::NotFound(format!(
+                    "object {key} disappeared before its commit; nothing was committed"
+                ))),
+                Err(e) => Err(store_err(&e)),
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Deletes every catalog page that the current snapshot does not reference. Older snapshots
+    /// can then no longer be loaded, which is the point after a GDPR shred: their pages still
+    /// describe the erased subject.
+    pub(crate) async fn purge_catalog_history(&self) -> Result<u64, CoreError> {
+        let kv: &ObjectStoreCatalogKv = self.manifests.kv();
+        let live = page_keys(&self.committed.partitions);
+        let mut doomed = Vec::new();
+        for namespace in ["cs/", "subj/", "pack/", "tile/", "vec/", "ann/"] {
+            let prefix = self.manifests.prefixed_key(namespace);
+            for (key, meta) in kv.list_objects(&prefix).await? {
+                if !live.contains(key.as_str()) {
+                    doomed.push(meta.location);
+                }
+            }
+        }
+        delete_objects(&self.store, doomed).await
+    }
+}
+
+fn page_keys(ptrs: &PartitionPointers) -> BTreeSet<&str> {
+    ptrs.cs
+        .values()
+        .chain(ptrs.subj.values())
+        .chain(ptrs.pack.values())
+        .chain(ptrs.tile.values())
+        .chain(ptrs.vec.values())
+        .chain(ptrs.ann.values())
+        .map(String::as_str)
+        .collect()
+}
+
+/// Parses `(stripe, generation)` from a `.../s{stripe}_gen{generation}_{uid}.wtl[.col]` key.
+///
+/// Compactions of one stripe are serialized by the manifest, so a tile that is unreferenced and
+/// not newer than the stripe's committed generation can never be committed.
+fn tile_stripe_generation(key: &str) -> Option<(SubjectStripeId, u64)> {
+    let name = key.rsplit('/').next()?;
+    let (stripe, rest) = name.strip_prefix('s')?.split_once("_gen")?;
+    let (generation, _) = rest.split_once('_')?;
+    Some((
+        SubjectStripeId(stripe.parse().ok()?),
+        generation.parse().ok()?,
+    ))
+}
+
+async fn list_all(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    root: &Path,
+) -> Result<Vec<ObjectMeta>, CoreError> {
+    let mut out = Vec::new();
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        match store.list_with_delimiter(Some(&dir)).await {
+            Ok(listing) => {
+                dirs.extend(listing.common_prefixes);
+                out.extend(listing.objects);
+            }
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(store_err(&e)),
+        }
+    }
+    Ok(out)
+}

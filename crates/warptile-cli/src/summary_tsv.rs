@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{BufWriter, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 
 use warptile_catalog::RegionSiteSummary;
 use warptile_core::{ContigId, CoreError};
 
+use crate::output::OutputFile;
 use crate::store_meta::StoreMeta;
 
 /// Column names. `AN` is the VCF allele number, which includes `*` alleles; `AN_NON_STAR` and
@@ -41,7 +41,7 @@ pub fn write_region_summary_tsv(
 ) -> Result<UnresolvedAlleles, CoreError> {
     let io_err =
         |e: std::io::Error| CoreError::Storage(format!("write {}: {e}", out_path.display()));
-    let mut writer = BufWriter::with_capacity(1 << 20, File::create(out_path).map_err(io_err)?);
+    let mut writer = OutputFile::create(out_path)?;
     writer.write_all(HEADER.as_bytes()).map_err(io_err)?;
     let chrom = meta.contigs.name_or_fallback(contig);
     let mut unresolved = UnresolvedAlleles::default();
@@ -83,7 +83,7 @@ pub fn write_region_summary_tsv(
         line.push('\n');
         writer.write_all(line.as_bytes()).map_err(io_err)?;
     }
-    writer.flush().map_err(io_err)?;
+    writer.commit()?;
     Ok(unresolved)
 }
 

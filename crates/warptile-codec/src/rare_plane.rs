@@ -23,8 +23,13 @@ use planes_v2::{CHECKPOINT_STRIDE, PackEstimator};
 
 /// Exclusive upper bound on the encoded size of one rare mini-block (`32 KiB`).
 pub const MAX_RARE_MINIBLOCK_BYTES: usize = 32_768;
-/// Legacy constant retained for API compatibility (`GQ_BIN_FLOORS` is authoritative).
+/// Step of the linear `GQ` scale (`bin = min(gq / 5, 15)`) that tiles used before
+/// [`GQ_BIN_FLOORS`]; see [`LEGACY_GQ_BIN_BASE`].
 pub const GQ_NIBBLE_STEP: u8 = 5;
+/// In memory, bins `16..=31` stand for bins `0..=15` of the legacy linear scale, so that a bin
+/// always carries its own meaning. On the wire both are 4-bit nibbles and the containing `WSTP`
+/// flags select the scale.
+pub const LEGACY_GQ_BIN_BASE: u8 = 16;
 /// Monotonic 16-bin clinical floor table for 4-bit rare-plane `GQ` quantization.
 ///
 /// Preserves `0`, `20` (Band 2), `30` (Band 3), and `99` (the dominant 30× WGS `GQ` value)
@@ -65,11 +70,14 @@ pub const fn quantize_gq(gq: u8) -> u8 {
     }
 }
 
-/// Returns the representative (lower-bound) genotype quality of a 4-bit nibble via
-/// [`GQ_BIN_FLOORS`].
+/// Returns the representative (lower-bound) genotype quality of a bin, via [`GQ_BIN_FLOORS`] or,
+/// for bins at or above [`LEGACY_GQ_BIN_BASE`], the legacy linear scale.
 #[must_use]
-pub const fn dequantize_gq(nibble: u8) -> u8 {
-    match nibble & 0x0F {
+pub const fn dequantize_gq(bin: u8) -> u8 {
+    if bin >= LEGACY_GQ_BIN_BASE {
+        return (bin & 0x0F) * GQ_NIBBLE_STEP;
+    }
+    match bin {
         0 => 0,
         1 => 1,
         2 => 3,
@@ -113,6 +121,8 @@ pub struct RareSiteEntry {
     pub(super) phased: SmallVec<[u8; 4]>,
     pub(super) pass: SmallVec<[u8; 4]>,
     pub(super) gq_nibbles: SmallVec<[u8; 4]>,
+    /// `gq_nibbles` use the legacy linear scale.
+    pub(super) legacy_gq: bool,
 }
 
 pub(super) const fn bit_bytes(k: usize) -> usize {
@@ -153,6 +163,23 @@ impl RareSiteEntry {
     /// Returns [`CoreError::Codec`] if there are no calls, `512` or more calls (Common Plane
     /// territory), or duplicate subjects.
     pub fn new(site_key: u32, calls: &[RareCarrierCall]) -> Result<Self, CoreError> {
+        Self::with_scale(site_key, calls, false)
+    }
+
+    /// Like [`Self::new`], but stores `GQ` on the legacy linear scale, for rewriting tiles that
+    /// already use it without losing precision.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_legacy_gq(site_key: u32, calls: &[RareCarrierCall]) -> Result<Self, CoreError> {
+        Self::with_scale(site_key, calls, true)
+    }
+
+    fn with_scale(
+        site_key: u32,
+        calls: &[RareCarrierCall],
+        legacy_gq: bool,
+    ) -> Result<Self, CoreError> {
         if calls.is_empty() {
             return Err(codec_err("rare site requires at least one carrier"));
         }
@@ -181,6 +208,7 @@ impl RareSiteEntry {
             phased: SmallVec::from_elem(0, bit_bytes(k)),
             pass: SmallVec::from_elem(0, bit_bytes(k)),
             gq_nibbles: SmallVec::from_elem(0, nibble_bytes(k)),
+            legacy_gq,
         };
         for (rank, call) in sorted.iter().enumerate() {
             if call.hom_alt {
@@ -193,7 +221,12 @@ impl RareSiteEntry {
                 set_bit(&mut entry.pass, rank);
             }
             if let Some(byte) = entry.gq_nibbles.get_mut(rank / 2) {
-                *byte |= quantize_gq(call.gq) << ((rank % 2) * 4);
+                let nibble = if legacy_gq {
+                    (call.gq / GQ_NIBBLE_STEP).min(0x0F)
+                } else {
+                    quantize_gq(call.gq)
+                };
+                *byte |= nibble << ((rank % 2) * 4);
             }
         }
         Ok(entry)
@@ -232,7 +265,7 @@ impl RareSiteEntry {
             hom_alt: get_bit(&self.hom_alt, rank),
             phased: get_bit(&self.phased, rank),
             pass: get_bit(&self.pass, rank),
-            gq: dequantize_gq(get_nibble(&self.gq_nibbles, rank)),
+            gq: self.gq_nibble(rank).map_or(0, dequantize_gq),
         })
     }
 
@@ -250,10 +283,29 @@ impl RareSiteEntry {
             .collect()
     }
 
-    /// Returns the raw 4-bit `GQ` nibble of carrier rank `rank`.
+    /// Returns the `GQ` bin of carrier rank `rank` as accepted by [`dequantize_gq`]: `0..=15`, or
+    /// `16..=31` for an entry on the legacy scale.
     #[must_use]
     pub fn gq_nibble(&self, rank: usize) -> Option<u8> {
-        (rank < self.carriers.len()).then(|| get_nibble(&self.gq_nibbles, rank))
+        let base = if self.legacy_gq {
+            LEGACY_GQ_BIN_BASE
+        } else {
+            0
+        };
+        (rank < self.carriers.len()).then(|| base + get_nibble(&self.gq_nibbles, rank))
+    }
+
+    /// Returns `true` if the stored `GQ` nibbles use the legacy linear scale.
+    #[must_use]
+    pub const fn has_legacy_gq(&self) -> bool {
+        self.legacy_gq
+    }
+
+    /// Declares that this entry was decoded from a tile that used the legacy linear scale.
+    #[must_use]
+    pub const fn into_legacy_gq(mut self) -> Self {
+        self.legacy_gq = true;
+        self
     }
 
     /// Returns `true` if carrier at `rank` is homozygous-alternate (`false` if out of bounds).

@@ -184,7 +184,7 @@ impl QueryContext<'_> {
         // plan_locus_leaf_ranges returns the Common block; check whether the allele is actually
         // present there and fetch its Rare mini-block if not.
         let mut fallback_ranges: Vec<Range<u64>> = Vec::new();
-        let mut fallback_slots: Vec<(usize, usize)> = Vec::new();
+        let mut fallback_slots: Vec<(usize, usize, SiteBlockKind)> = Vec::new();
         for (sec_idx, (((entry, _), meta), req)) in passing_entries
             .iter()
             .zip(metas.iter())
@@ -203,7 +203,7 @@ impl QueryContext<'_> {
                     )?
                 {
                     fallback_ranges.push(rare_block.range);
-                    fallback_slots.push((sec_idx, sb_idx));
+                    fallback_slots.push((sec_idx, sb_idx, rare_block.kind));
                 }
             }
         }
@@ -214,13 +214,13 @@ impl QueryContext<'_> {
                 prefetch,
                 &extra_slices,
             )?;
-            for ((sec_idx, sb_idx), chunk) in fallback_slots.into_iter().zip(rare_chunks) {
+            for ((sec_idx, sb_idx, kind), chunk) in fallback_slots.into_iter().zip(rare_chunks) {
                 let new_r_idx = fetched.len();
                 fetched.push(chunk);
                 if let Some(req) = requests.get_mut(sec_idx)
                     && let Some(slot) = req.site_blocks.get_mut(sb_idx)
                 {
-                    slot.1 = SiteBlockKind::Rare;
+                    slot.1 = kind;
                     slot.2 = new_r_idx;
                 }
             }
@@ -358,8 +358,11 @@ fn decode_site_postings_from_blocks(
                     ));
                 }
             }
-            SiteBlockKind::Rare => {
-                if let Some(entry) = RareMiniBlock::lookup_in_wire(bytes, allele_idx)? {
+            SiteBlockKind::Rare | SiteBlockKind::RareLegacyGq => {
+                if let Some(mut entry) = RareMiniBlock::lookup_in_wire(bytes, allele_idx)? {
+                    if kind == SiteBlockKind::RareLegacyGq {
+                        entry = entry.into_legacy_gq();
+                    }
                     let k = entry.carrier_count();
                     let mut carriers = Bitmap::new();
                     let mut hom_alt = Bitmap::new();

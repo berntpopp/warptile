@@ -24,6 +24,10 @@ use warptile_stripe::{
     StripeBitset,
 };
 
+#[path = "region_cursor_parity/genotype_scan.rs"]
+mod genotype_scan;
+use genotype_scan::assert_scan_parity;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const CHR1: ContigId = ContigId(1);
@@ -573,7 +577,10 @@ async fn region_summary_2000_dense_sites_multimodality_stars_ploidy_and_chrx_par
         .collect();
 
     ingest_multimodality_cohort(&mut eng, &auto_sites, &sex_sites, par_base, nonpar_base).await?;
+    assert_scan_parity(&eng, (CHR1, b"T"), &auto_sites, 16)?;
     let ro = compact_and_reopen(&mut eng, dir.path(), cfg).await?;
+    assert_scan_parity(&ro, (CHR1, b"T"), &auto_sites, 16)?;
+    assert_scan_parity(&ro, (CHRX, b"G"), &sex_sites, 16)?;
 
     let auto_rows = ro.query_region_summary(CHR1, 0, 2 * WINDOW_SIZE_BP, VariantClass::Snv)?;
     let sex_rows =
@@ -624,6 +631,8 @@ async fn single_modality_autosome_common_plane_fast_path_parity() -> TestResult 
     }
 
     let ro = compact_and_reopen(&mut eng, dir.path(), cfg).await?;
+    assert_scan_parity(&ro, (CHR1, b"T"), &[4_096], 530)?;
+    assert_scan_parity(&ro, (CHR1, b"C"), &[8_192], 530)?;
     let rows = ro.query_region_summary(CHR1, 0, 16_384, VariantClass::Snv)?;
     assert_eq!(rows.len(), 2);
     for row in &rows {

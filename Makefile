@@ -1,4 +1,4 @@
-.PHONY: dev quality test-fast ci-check bench
+.PHONY: dev quality test-fast ci-check parity bench
 
 dev:
 	rustc --version
@@ -16,6 +16,11 @@ test-fast:
 ci-check: quality
 	cargo test --locked --workspace
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+
+# Needs bcftools with the fill-tags plugin.
+parity:
+	cargo build --locked --release -p warptile-cli
+	./scripts/parity/run_synthetic.sh "$${CARGO_TARGET_DIR:-target}/release/warptile" "$${CARGO_TARGET_DIR:-target}/parity"
 
 bench:
 	cargo bench --locked -p warptile-codec --bench sfs_postings -- --quick

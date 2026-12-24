@@ -91,10 +91,8 @@ impl<K: CatalogKvStore> ManifestManager<K> {
         initial.seq = SnapshotSeq(0);
         initial.parent_seq = None;
         let bytes = Bytes::from(initial.encode()?);
-        self.kv
-            .put_if_not_exists(&self.snap_key(initial.seq), bytes)
-            .await?;
-        self.advance_head(initial.seq).await?;
+        self.create_snapshot(initial.seq, bytes).await?;
+        let _ = self.advance_head(initial.seq).await;
         Ok(initial)
     }
 
@@ -116,6 +114,28 @@ impl<K: CatalogKvStore> ManifestManager<K> {
             )));
         }
         Ok(snapshot)
+    }
+
+    /// Creates snapshot `seq`. If the backend reports a failure, the object is read back first: a
+    /// lost response must not turn a durable commit into a reported error.
+    async fn create_snapshot(&self, seq: SnapshotSeq, bytes: Bytes) -> Result<(), CoreError> {
+        let key = self.snap_key(seq);
+        let Err(err) = self.kv.put_if_not_exists(&key, bytes.clone()).await else {
+            return Ok(());
+        };
+        match self.kv.get(&key).await {
+            Ok(Some(stored)) if stored.value == bytes => Ok(()),
+            _ => Err(err),
+        }
+    }
+
+    /// Returns `true` if a snapshot newer than `seq` was committed. Snapshots are never deleted,
+    /// so this one request is a reliable fence check.
+    ///
+    /// # Errors
+    /// Returns KV errors.
+    pub async fn has_successor(&self, seq: SnapshotSeq) -> Result<bool, CoreError> {
+        self.exists(SnapshotSeq(seq.0.saturating_add(1))).await
     }
 
     async fn exists(&self, seq: SnapshotSeq) -> Result<bool, CoreError> {
@@ -209,8 +229,8 @@ impl<K: CatalogKvStore> ManifestManager<K> {
         next.parent_seq = Some(expected);
         next.created_at_epoch_ms = now_epoch_ms();
         let bytes = Bytes::from(next.encode()?);
-        match self.kv.put_if_not_exists(&self.snap_key(seq), bytes).await {
-            Ok(_) => {}
+        match self.create_snapshot(seq, bytes).await {
+            Ok(()) => {}
             Err(CoreError::CasConflict { .. }) => {
                 let actual = self.latest_seq().await?.map_or(0, |s| s.0);
                 return Err(CoreError::CasConflict {
@@ -220,7 +240,8 @@ impl<K: CatalogKvStore> ManifestManager<K> {
             }
             Err(e) => return Err(e),
         }
-        self.advance_head(seq).await?;
+        // The snapshot is committed; the head pointer is only a hint that readers probe past.
+        let _ = self.advance_head(seq).await;
         Ok(next)
     }
 

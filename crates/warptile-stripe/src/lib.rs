@@ -4,8 +4,8 @@
 //! * [`bitset`] — 8-KiB [`StripeBitset`] covering all `65,536` humans of one stripe.
 //! * [`cascade`] — Three-Factor Callability and register-fused zero-double-counting `ANDNOT`
 //!   cascade ([`evaluate_stripe_cascade_counts`], [`evaluate_stripe_cascade`]).
-//! * [`mod@bench`] — deterministic synthetic [`StripeCascadeBenchUnit`] (`1T` & `rayon` parallel)
-//!   for `10^9`-subject runs.
+//! * [`mod@bench`] — cascade-kernel micro-benchmark that repeats one synthetic stripe
+//!   ([`StripeCascadeBenchUnit`], `1T` & `rayon` parallel).
 //! * [`boundary`] — `coitrees`-indexed boundary-crossing surrogates with `16 B` tree nodes.
 //! * [`columns`] — detached `FieldId` sub-columns, zero-copy swaps, rank cell overlays.
 //! * [`annotation`] — co-partitioned [`AlleleAnnotationTable`] with canonical

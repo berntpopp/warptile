@@ -19,6 +19,7 @@ use warptile_core::{
 use super::timeline::{
     PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, SubjectSegments, Timeline,
     apply_transitions, decode_transitions, empty_planes, encode_transitions, subblock_of,
+    xor_planes,
 };
 use super::{ComplementBsiWindow, clip_interval_to_window, resolve_segments};
 use crate::wire_ext::{codec_err, expect_tag, read_subject_bitmap, write_bitmap, write_tag};
@@ -248,11 +249,11 @@ impl SpanningDeletionPlane {
         for _ in 0..SUBBLOCKS_PER_WINDOW {
             let het = read_subject_bitmap(&mut cur, STRIPE_WIDTH)?;
             let hom = read_subject_bitmap(&mut cur, STRIPE_WIDTH)?;
-            if het.intersect(&hom) {
-                return Err(codec_err("star_het and star_hom checkpoints overlap"));
-            }
-            checkpoints.push([het, hom]);
-            transitions.push(decode_transitions(&mut cur, start, STRIPE_WIDTH)?);
+            let checkpoint = [het, hom];
+            let block_transitions = decode_transitions(&mut cur, start, STRIPE_WIDTH)?;
+            ensure_disjoint_states(&checkpoint, &block_transitions)?;
+            checkpoints.push(checkpoint);
+            transitions.push(block_transitions);
             start += SUBBLOCK_SIZE_BP;
         }
         if !cur.is_eof() {
@@ -266,6 +267,41 @@ impl SpanningDeletionPlane {
             return Err(codec_err("non-canonical empty spanning-deletion plane"));
         }
         Ok(plane)
+    }
+}
+
+/// Rejects a sub-block in which any subject is ever `*/x` and `*/*` at once.
+///
+/// A subject in both planes would contribute more `*` copies than its ploidy and make the
+/// star-free `AN` negative, so every state reachable through the transitions is checked.
+fn ensure_disjoint_states(
+    checkpoint: &[Bitmap; 2],
+    transitions: &[PlaneTransition],
+) -> Result<(), CoreError> {
+    let overlap = |[het, hom]: &[Bitmap; 2]| het.intersect(hom);
+    let mut state = checkpoint.clone();
+    let mut bad = overlap(&state);
+    for t in transitions {
+        xor_planes(&mut state, &t.delta);
+        bad |= overlap(&state);
+    }
+    if bad {
+        return Err(codec_err("star_het and star_hom states overlap"));
+    }
+    Ok(())
+}
+
+/// Builds the summary from allele totals.
+///
+/// Decoder and builder keep the star planes disjoint, which implies `star <= total`; the
+/// saturation only keeps a future violation from wrapping to a huge `AN`.
+fn summary_from_totals(total: u64, star: u64, callable_subjects: u64) -> LocusAnSummary {
+    debug_assert!(star <= total, "star alleles exceed AN");
+    LocusAnSummary {
+        an_non_star: total.saturating_sub(star),
+        star_ac: star.min(total),
+        an_total_with_star: total,
+        callable_subjects,
     }
 }
 
@@ -503,12 +539,7 @@ pub fn locus_an_summary_masked(
         }
     };
 
-    LocusAnSummary {
-        an_non_star: total - star,
-        star_ac: star,
-        an_total_with_star: total,
-        callable_subjects,
-    }
+    summary_from_totals(total, star, callable_subjects)
 }
 
 /// Computes the joint `AN` / `*` summary at `offset` for one stripe window.
@@ -559,10 +590,5 @@ pub fn locus_an_summary(
         };
         hom_star + het_star
     });
-    LocusAnSummary {
-        an_non_star: total - star,
-        star_ac: star,
-        an_total_with_star: total,
-        callable_subjects,
-    }
+    summary_from_totals(total, star, callable_subjects)
 }
