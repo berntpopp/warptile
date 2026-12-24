@@ -25,6 +25,8 @@ pub mod header_store;
 mod keyring_disk;
 mod keyring_file;
 mod keyring_mem;
+#[cfg(test)]
+mod mutation_tests;
 pub mod quantize;
 pub mod reader;
 pub mod record_codec;

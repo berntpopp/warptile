@@ -11,8 +11,9 @@
 use croaring::Bitmap;
 pub use warptile_codec::{
     CommonPlaneBlock, CommonSitePosting, CommonSiteRef, EncodedCommonBlock, GQ_BIN_FLOORS,
-    LD_ANCHOR_WINDOW, PostingEncoding, RareCarrierCall, RareMiniBlock, RarePlaneCodec,
-    RareSiteEntry, WitnessEntry as CodecWitnessEntry, WitnessPlane, dequantize_gq, quantize_gq,
+    LD_ANCHOR_WINDOW, LEGACY_GQ_BIN_BASE, PostingEncoding, RareCarrierCall, RareMiniBlock,
+    RarePlaneCodec, RareSiteEntry, WitnessEntry as CodecWitnessEntry, WitnessPlane, dequantize_gq,
+    quantize_gq,
 };
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};
 
@@ -94,7 +95,7 @@ pub struct SitePlane {
 
 impl SitePlane {
     /// Creates a validated site plane. `gq_bins` must be empty or rank-aligned with `carriers`
-    /// (values `0..=15`); bins are dropped for Common sites, which do not store `GQ`.
+    /// (all `0..=15`, or all `16..=31` for the legacy `GQ` scale); bins are dropped for Common sites, which do not store `GQ`.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] on out-of-stripe ids, non-subset bitplanes, or bad bins.
@@ -118,8 +119,14 @@ impl SitePlane {
         if !gq_bins.is_empty() && count_u64(gq_bins.len()) != n {
             return Err(CoreError::Codec("GQ bins are not rank-aligned".to_owned()));
         }
-        if gq_bins.iter().any(|&b| b > 15) {
-            return Err(CoreError::Codec("GQ bin exceeds 4 bits".to_owned()));
+        let legacy = gq_bins.first().is_some_and(|&b| b >= LEGACY_GQ_BIN_BASE);
+        if gq_bins
+            .iter()
+            .any(|&b| b >= 2 * LEGACY_GQ_BIN_BASE || (b >= LEGACY_GQ_BIN_BASE) != legacy)
+        {
+            return Err(CoreError::Codec(
+                "GQ bin exceeds 4 bits or mixes scales".to_owned(),
+            ));
         }
         if PlaneKind::classify(n) == PlaneKind::Common {
             gq_bins.clear();
@@ -215,7 +222,15 @@ impl SitePlane {
                 gq: dequantize_gq(bin),
             });
         }
-        RareSiteEntry::new(self.allele_idx, &calls)
+        if self
+            .gq_bins
+            .first()
+            .is_some_and(|&b| b >= LEGACY_GQ_BIN_BASE)
+        {
+            RareSiteEntry::new_legacy_gq(self.allele_idx, &calls)
+        } else {
+            RareSiteEntry::new(self.allele_idx, &calls)
+        }
     }
 
     /// Index of the allele in the Super-Tile allele directory.
@@ -248,7 +263,7 @@ impl SitePlane {
         &self.pass
     }
 
-    /// Rank-aligned 4-bit `GQ` bins (Rare sites only).
+    /// Rank-aligned `GQ` bins (Rare sites only), to be read with [`dequantize_gq`].
     #[must_use]
     pub fn gq_bins(&self) -> &[u8] {
         &self.gq_bins

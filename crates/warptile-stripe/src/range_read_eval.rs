@@ -222,7 +222,7 @@ fn populate_site_leaf(
                 het.fill_from_roaring(&het_bm)?;
             }
         }
-        SiteBlockKind::Rare => {
+        SiteBlockKind::Rare | SiteBlockKind::RareLegacyGq => {
             if let Some(entry) = RareMiniBlock::lookup_in_wire(site_bytes, allele_idx)? {
                 for rank in 0..entry.carrier_count() {
                     if let Some(&subj) = entry.carriers().get(rank) {

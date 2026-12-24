@@ -36,6 +36,12 @@ fn check_zstd_allowed(slice: &[u8], block_zstd: bool) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// `FLAG_BLOCK_ZSTD` and the current `GQ` scale were introduced together, so a payload without the
+/// flag stores `GQ` on the legacy linear scale.
+pub(crate) const fn uses_legacy_gq(block_zstd: bool) -> bool {
+    !block_zstd
+}
+
 pub(crate) fn decode_common_block(
     slice: &[u8],
     block_zstd: bool,
@@ -57,7 +63,15 @@ pub(crate) fn decode_rare_block(
     block_zstd: bool,
 ) -> Result<RareMiniBlock, CoreError> {
     check_zstd_allowed(slice, block_zstd)?;
-    RareMiniBlock::decode_wire(slice)
+    let mut block = RareMiniBlock::decode_wire(slice)?;
+    if uses_legacy_gq(block_zstd) {
+        block.entries = block
+            .entries
+            .into_iter()
+            .map(RareSiteEntry::into_legacy_gq)
+            .collect();
+    }
+    Ok(block)
 }
 
 pub(crate) fn lookup_rare_block(
@@ -66,7 +80,12 @@ pub(crate) fn lookup_rare_block(
     block_zstd: bool,
 ) -> Result<Option<RareSiteEntry>, CoreError> {
     check_zstd_allowed(slice, block_zstd)?;
-    RareMiniBlock::lookup_in_wire(slice, allele_idx)
+    let entry = RareMiniBlock::lookup_in_wire(slice, allele_idx)?;
+    Ok(if uses_legacy_gq(block_zstd) {
+        entry.map(RareSiteEntry::into_legacy_gq)
+    } else {
+        entry
+    })
 }
 
 fn compute_common_universe(active: &Bitmap, common_refs: &[CommonSiteRef<'_>]) -> u32 {
@@ -81,21 +100,27 @@ fn compute_common_universe(active: &Bitmap, common_refs: &[CommonSiteRef<'_>]) -
         .clamp(1, STRIPE_WIDTH)
 }
 
+/// Returns whether the section stores `GQ` on the legacy scale; the two scales cannot be mixed.
+fn section_uses_legacy_gq(entries: &[RareSiteEntry], has_gq: &[bool]) -> Result<bool, CoreError> {
+    let legacy = entries.iter().any(RareSiteEntry::has_legacy_gq);
+    let mut with_gq = entries.iter().zip(has_gq).filter(|&(_, &has)| has);
+    if legacy && with_gq.any(|(entry, _)| !entry.has_legacy_gq()) {
+        return Err(CoreError::Codec(
+            "section mixes legacy and current GQ scales".to_owned(),
+        ));
+    }
+    Ok(legacy)
+}
+
 /// Encodes all site planes of a modality section in `FLAG_SPLIT_DIR | FLAG_BLOCK_ZSTD` `WSTP`
 /// layout via [`CommonPlaneBlock`] (`32`-site reset chunks, tight `universe`, zero-clone refs)
 /// and [`RareMiniBlock`] (`< 32 KiB` mini-blocks), each independently Zstd-3 compressed.
+///
+/// Sections decoded from a tile with the legacy `GQ` scale are written back without
+/// `FLAG_BLOCK_ZSTD`, which keeps their `GQ` values exact.
 pub(crate) fn encode_sites(
     sites: &[SitePlane],
     active: &Bitmap,
-    w: &mut WireWriter,
-) -> Result<(), CoreError> {
-    encode_sites_with_options(sites, active, true, w)
-}
-
-pub(crate) fn encode_sites_with_options(
-    sites: &[SitePlane],
-    active: &Bitmap,
-    use_block_zstd: bool,
     w: &mut WireWriter,
 ) -> Result<(), CoreError> {
     let is_ascending = sites
@@ -135,6 +160,8 @@ pub(crate) fn encode_sites_with_options(
             }),
         }
     }
+
+    let use_block_zstd = !section_uses_legacy_gq(&rare_entries, &rare_has_gq)?;
 
     let universe = compute_common_universe(active, &common_refs);
     let block_stride = usize::try_from(PBWT_BLOCK_SITES).unwrap_or(32);

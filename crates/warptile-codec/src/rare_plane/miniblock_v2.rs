@@ -343,6 +343,7 @@ impl ParsedMiniBlock<'_> {
             phased: self.phased.extract(rank, k),
             pass: self.pass.extract(rank, k),
             gq_nibbles: self.gq.extract(rank, k),
+            legacy_gq: false,
         }
     }
 }
