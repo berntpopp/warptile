@@ -15,6 +15,7 @@ use noodles::vcf::variant::record_buf::samples::sample::value::Array as SampleAr
 use warptile_core::{CapsuleVariantRecord, CoreError, GenotypeCall, LocalAlleleProjection};
 
 use super::alleles::{AlleleArity, AltMap};
+use super::quality::{record_dp, record_gq};
 use super::{AdPlMode, VcfExportOptions};
 use crate::vcf_tags::{FORMAT_EXT_PREFIX, call_to_noodles_gt, ext_to_sample_val, f64_to_f32};
 
@@ -39,9 +40,8 @@ pub(super) fn build_variant_sample(
     vals.push(Some(SampleValue::Genotype(call_to_noodles_gt(&merged_gt))));
     push_quality_and_depth(
         ctx.header,
-        u32::from(primary.gq),
-        "DP",
-        primary.dp,
+        record_gq(primary),
+        ("DP", record_dp(primary)),
         &mut keys,
         &mut vals,
     );
@@ -57,22 +57,18 @@ pub(super) fn build_variant_sample(
     Ok(Samples::new(sample_keys, vec![vals]))
 }
 
-/// Appends `GQ` and a depth field. Capsules store an absent value as `0`, so `0` is written as
-/// missing, and a field the source header never declared is left out.
+/// Appends `GQ` and a depth field, leaving out a missing field the source header never declared.
 pub(super) fn push_quality_and_depth(
     header: &vcf::Header,
-    gq: u32,
-    depth_key: &str,
-    depth: u32,
+    gq: Option<u8>,
+    depth: (&str, Option<u32>),
     keys: &mut Vec<String>,
     vals: &mut Vec<Option<SampleValue>>,
 ) {
-    for (key, value) in [("GQ", gq), (depth_key, depth)] {
-        if value > 0 || header.formats().contains_key(key) {
+    for (key, value) in [("GQ", gq.map(u32::from)), depth] {
+        if value.is_some() || header.formats().contains_key(key) {
             keys.push(key.to_owned());
-            vals.push(
-                (value > 0).then(|| SampleValue::Integer(i32::try_from(value).unwrap_or(i32::MAX))),
-            );
+            vals.push(value.map(|v| SampleValue::Integer(i32::try_from(v).unwrap_or(i32::MAX))));
         }
     }
 }

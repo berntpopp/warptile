@@ -48,10 +48,10 @@ pub use bgen::{
 pub use contig::{ContigRegistry, canonical_human_contig_id, classify_contig_ploidy};
 pub use pgen::{
     PGEN_DIFFLIST_GROUP_SIZE, PGEN_MAGIC, PGEN_MAX_SAMPLE_CT, PGEN_MAX_VARIANT_CT,
-    PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK, PgenGenotype, PgenHeader, PgenSample,
+    PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK, PgenGenotype, PgenHeader, PgenIndex, PgenSample,
     PgenSiteMeta, PgenVariantRecord, decode_pgen_variant_dosages, decode_pgen_variant_sparse,
-    parse_pgen_header, sanitize_plink_token, write_pgen, write_plink2_fileset, write_psam,
-    write_pvar,
+    encode_pgen_genotypes, parse_pgen_header, sanitize_plink_token, write_pgen,
+    write_plink2_fileset, write_psam, write_pvar, write_pvar_header, write_pvar_row,
 };
 pub use rgfa::{
     GafWalkRecord, MAX_RGFA_LINE_BYTES, NOVEL_PREVIEW_MAX_BP, RgfaGraph, RgfaLink, RgfaSegment,
@@ -59,9 +59,10 @@ pub use rgfa::{
     parse_gaf_line, parse_gaf_path,
 };
 pub use vcf_export::{
-    AdPlMode, CohortVariantSite, VcfExportOptions, export_capsule_bcf, export_capsule_vcf,
-    export_capsule_vcf_to_string, export_cohort_summary_bcf, export_cohort_summary_from_results,
-    export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
+    AdPlMode, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter,
+    VcfExportOptions, call_width, export_capsule_bcf, export_capsule_vcf, export_capsule_vcf_bgzf,
+    export_capsule_vcf_to_string, export_cohort_summary_bcf, export_cohort_summary_vcf,
+    export_cohort_summary_vcf_to_string,
 };
 pub use vcf_ingest::{
     IngestedCallset, MAX_VCF_HEADER_BYTES, StreamedCallsetMeta, StreamedCapsule,

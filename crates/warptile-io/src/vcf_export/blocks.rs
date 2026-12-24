@@ -7,6 +7,7 @@ use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
 use noodles::vcf::variant::record_buf::{AlternateBases, Info, RecordBuf, Samples};
 use warptile_core::{CallabilityBand, CoreError, GenotypeCall, ReferenceBlockInterval};
 
+use super::quality::{block_dp, block_gq};
 use super::record::{HeaderContigNames, to_noodles_pos};
 use super::sample::push_quality_and_depth;
 use crate::vcf_tags::call_to_noodles_gt;
@@ -65,18 +66,13 @@ pub(super) fn ref_block_to_record_buf(
         } else {
             "DP"
         };
-        let gq = u32::from(block.min_gq);
-        push_quality_and_depth(header, gq, depth_key, block.min_dp, &mut keys, &mut vals);
-        if block.band == CallabilityBand::Band1Low && block.min_gq == 0 {
-            // A low band with GQ 0 is a stored zero; a missing GQ is classed as high.
-            if let Some(slot) = keys
-                .iter()
-                .position(|k| k == "GQ")
-                .and_then(|i| vals.get_mut(i))
-            {
-                *slot = Some(SampleValue::Integer(0));
-            }
-        }
+        push_quality_and_depth(
+            header,
+            block_gq(block),
+            (depth_key, block_dp(block)),
+            &mut keys,
+            &mut vals,
+        );
         if is_vcf45 {
             keys.push("LEN".to_owned());
             vals.push(Some(SampleValue::Integer(

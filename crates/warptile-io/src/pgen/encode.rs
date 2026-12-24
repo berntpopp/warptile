@@ -53,6 +53,45 @@ pub(super) fn encode_pgen_variant_record(
     Ok((0, payload))
 }
 
+/// Encodes one genotype per sample into `(vrtype, payload_bytes)`, choosing the same sparse or
+/// dense form as [`encode_pgen_variant_record`].
+///
+/// # Errors
+/// Returns [`CoreError::IntegerOverflow`] when the sample count exceeds `u32`.
+pub fn encode_pgen_genotypes(genotypes: &[PgenGenotype]) -> Result<(u8, Vec<u8>), CoreError> {
+    let sample_ct = u32::try_from(genotypes.len()).map_err(|_| CoreError::IntegerOverflow {
+        context: "PGEN sample_ct (u32)",
+    })?;
+    if let Some((majority, vrtype)) = [
+        PgenGenotype::HomRef,
+        PgenGenotype::HomAlt,
+        PgenGenotype::Missing,
+    ]
+    .into_iter()
+    .filter_map(|g| Some((g, g.difflist_vrtype()?)))
+    .find(|&(g, _)| {
+        let exceptions = genotypes.iter().filter(|&&x| x != g).count();
+        sample_ct >= PGEN_MAX_DIFFLIST_DIVISOR
+            && u32::try_from(exceptions).is_ok_and(|n| n <= sample_ct / PGEN_MAX_DIFFLIST_DIVISOR)
+    }) {
+        let exceptions: Vec<(u32, PgenGenotype)> = (0_u32..)
+            .zip(genotypes)
+            .filter(|&(_, &g)| g != majority)
+            .map(|(i, &g)| (i, g))
+            .collect();
+        return Ok((vrtype, encode_difflist_record(sample_ct, &exceptions)?));
+    }
+    let dense = genotypes
+        .chunks(4)
+        .map(|quad| {
+            quad.iter()
+                .rev()
+                .fold(0_u8, |byte, &g| (byte << 2) | (g as u8))
+        })
+        .collect();
+    Ok((0, dense))
+}
+
 fn choose_sparse_majority(
     sample_ct: u32,
     base_majority: PgenGenotype,
