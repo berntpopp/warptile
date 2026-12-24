@@ -72,20 +72,21 @@ pub(super) fn scan_gt_cells(tail: &str, expected: usize, max_allele: usize) -> O
 /// [`scan_gt_cells`] when every cell has three bytes.
 fn scan_fixed(bytes: &[u8], last: u8) -> Option<Vec<GtCell>> {
     const REF: [&[u8; CELL]; 2] = [b"0|0\t", b"0/0\t"];
-    let ref_block = |cell: &[u8; CELL]| {
-        let mut block = [0_u8; BLOCK];
-        for (slot, b) in block.iter_mut().zip(cell.iter().cycle()) {
-            *slot = *b;
-        }
-        block
-    };
-    let plain = REF.map(ref_block);
     let plain_words = REF.map(|c| u32::from_le_bytes(*c));
+    // Compares all cells before looking at the result, which vectorises.
+    let all_plain = |block: &[u8; BLOCK]| {
+        let cells = block.as_chunks::<CELL>().0;
+        let other = |plain: u32| {
+            let words = cells.iter().map(|c| u32::from_le_bytes(*c));
+            words.fold(0, |other, word| other | (word ^ plain))
+        };
+        plain_words.iter().any(|w| other(*w) == 0)
+    };
     let mut cells = Vec::new();
     let (blocks, rest) = bytes.as_chunks::<BLOCK>();
     let mut sample = 0_u32;
     for block in blocks {
-        if !plain.contains(block) {
+        if !all_plain(block) {
             for (at, cell) in (sample..).zip(block.as_chunks::<CELL>().0) {
                 if plain_words.contains(&u32::from_le_bytes(*cell)) {
                     continue;

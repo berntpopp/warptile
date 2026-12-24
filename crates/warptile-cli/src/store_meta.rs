@@ -238,7 +238,11 @@ impl StoreMeta {
     /// Merges the distinct sites found by an ingest.
     pub fn index_sites(&mut self, unique_sites: Vec<CohortVariantSite>) {
         if !unique_sites.is_empty() {
-            self.sites.extend(unique_sites);
+            if self.sites.is_empty() {
+                self.sites = unique_sites;
+            } else {
+                self.sites.extend(unique_sites);
+            }
             sort_and_dedup_sites(&mut self.sites);
         }
     }

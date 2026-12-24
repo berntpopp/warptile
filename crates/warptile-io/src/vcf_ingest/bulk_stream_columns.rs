@@ -18,9 +18,9 @@ use super::super::columns::{
 use super::StreamChunkState;
 
 /// Listed cells and lines queued before the waiting windows are transposed.
-const MAX_QUEUED_CELLS: usize = 4_000_000;
+const MAX_QUEUED_CELLS: usize = 3_000_000;
 /// Number of windows transposed at once.
-const MAX_QUEUED_WINDOWS: usize = 32;
+const MAX_QUEUED_WINDOWS: usize = 16;
 
 type FactMap = BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>;
 
@@ -214,11 +214,15 @@ impl StreamChunkState {
             windows.push(item.window);
             record_count = record_count.saturating_add(item.record_count);
             ref_block_count = ref_block_count.saturating_add(item.ref_block_count);
-            for site in item.sites {
-                if self.seen_alleles.insert(site.allele_uid) {
-                    self.unique_sites.push(site);
-                }
-            }
+            // No later line can name an allele of this window: positions only grow, and trimming
+            // an allele moves it to the right.
+            let seen = &self.seen_alleles;
+            let sites = item.sites.into_iter();
+            self.unique_sites
+                .extend(sites.filter(|s| !seen.contains_key(&s.allele_uid)));
+            self.seen_alleles.retain(|_, w| {
+                w.contig != item.window.contig || w.window_idx > item.window.window_idx
+            });
             let stripes = item.stripes.into_iter();
             columns.extend(stripes.map(|(stripe, c)| ((stripe, item.window), c)));
         }

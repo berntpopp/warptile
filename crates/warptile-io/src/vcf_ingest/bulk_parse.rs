@@ -220,7 +220,7 @@ pub(super) fn parse_raw_info(
     header: &HeaderInfo,
     ctx: &mut SiteContext,
 ) -> Result<(), CoreError> {
-    for (k, opt_v) in info_entries(info_str) {
+    for (k, opt_v) in site_info_entries(info_str) {
         let present = opt_v.filter(|v| *v != ".");
         match k {
             "END" => {
@@ -274,6 +274,18 @@ pub(super) fn info_tags(info_str: &str, header: &HeaderInfo) -> Vec<(String, Ext
             (format!("{INFO_EXT_PREFIX}{k}"), val)
         })
         .collect()
+}
+
+/// The entries that [`parse_raw_info`] may use, found by their first letter.
+fn site_info_entries(info_str: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let bytes = info_str.as_bytes();
+    let ends = bytes.iter().enumerate().filter(|(_, b)| **b == b';');
+    let starts = std::iter::once(0).chain(ends.map(|(at, _)| at.saturating_add(1)));
+    let wanted = |at: &usize| matches!(bytes.get(*at), Some(b'D' | b'E' | b'M' | b'S'));
+    starts.filter(wanted).filter_map(|at| {
+        let rest = info_str.get(at..)?;
+        info_entries(rest.split_once(';').map_or(rest, |(entry, _)| entry)).next()
+    })
 }
 
 fn info_entries(info_str: &str) -> impl Iterator<Item = (&str, Option<&str>)> {

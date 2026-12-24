@@ -17,7 +17,7 @@ use rayon::prelude::*;
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter};
 use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls};
 use warptile_core::{
-    AlleleUidHashSet, CoreError, EnvelopeCryptor, GlobalSubjectId, PartitionKind, StorageProfile,
+    AlleleUidHashMap, CoreError, EnvelopeCryptor, GlobalSubjectId, PartitionKind, StorageProfile,
     SubjectStripeId, WindowId,
 };
 
@@ -70,7 +70,8 @@ struct StreamChunkState {
     chunk_buffers: Vec<SampleChunkBuffer>,
     run_states: Vec<CallabilityRun>,
     callsets_meta: Vec<StreamedCallsetMeta>,
-    seen_alleles: AlleleUidHashSet,
+    /// Alleles in `unique_sites` that a later window may name again, and their own window.
+    seen_alleles: AlleleUidHashMap<WindowId>,
     unique_sites: Vec<CohortVariantSite>,
     spillover: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
     active_windows: BTreeSet<WindowId>,
@@ -113,7 +114,7 @@ impl StreamChunkState {
             chunk_buffers,
             run_states: vec![CallabilityRun::bridging(); n],
             callsets_meta,
-            seen_alleles: AlleleUidHashSet::default(),
+            seen_alleles: AlleleUidHashMap::default(),
             unique_sites: Vec::new(),
             spillover: BTreeMap::new(),
             active_windows: BTreeSet::new(),
@@ -211,11 +212,12 @@ impl StreamChunkState {
         }
         for (_, cap) in &self.capsules {
             for rec in &cap.records {
-                if self.seen_alleles.contains(&rec.allele_uid) {
+                if self.seen_alleles.contains_key(&rec.allele_uid) {
                     continue;
                 }
                 if let Some(site) = extract_cohort_site(rec) {
-                    self.seen_alleles.insert(rec.allele_uid);
+                    let (window, _) = WindowId::from_linear_pos(site.contig, site.pos_0based);
+                    self.seen_alleles.insert(rec.allele_uid, window);
                     self.unique_sites.push(site);
                 }
             }
