@@ -35,16 +35,22 @@ impl RegressionSums {
         if sxx <= 1e-12 * self.xx || syy <= 1e-12 * self.yy {
             return None;
         }
-        let beta = sxy / sxx;
-        let residual = beta.mul_add(-sxy, syy).max(0.0);
-        let se = (residual / df / sxx).sqrt();
-        let t = beta / se;
-        Some(Slope {
-            beta,
-            se,
-            t,
-            p: student_t_two_sided_p(t, df),
-        })
+        Some(slope_of(sxx, sxy, syy, df))
+    }
+}
+
+/// Slope from sums of squares and products left after removing all other predictors, with `df`
+/// residual degrees of freedom.
+pub(crate) fn slope_of(sxx: f64, sxy: f64, syy: f64, df: f64) -> Slope {
+    let beta = sxy / sxx;
+    let residual = beta.mul_add(-sxy, syy).max(0.0);
+    let se = (residual / df / sxx).sqrt();
+    let t = beta / se;
+    Slope {
+        beta,
+        se,
+        t,
+        p: student_t_two_sided_p(t, df),
     }
 }
 

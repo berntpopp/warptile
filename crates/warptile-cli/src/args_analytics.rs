@@ -41,6 +41,16 @@ pub struct GwasArgs {
     /// identifier. `NA`, `nan`, `.` and empty cells are missing, as are samples without a row.
     #[arg(long)]
     pub phenotypes: PathBuf,
+    /// Covariate TSV (`SAMPLE\t<covariate1>[\t<covariate2>...]`) to adjust for, with the sample and
+    /// missing-value rules of `--phenotypes`.
+    ///
+    /// Subjects with a missing covariate are excluded. Values must be numeric. Statistics equal
+    /// `plink2 --glm hide-covar` for quantitative traits.
+    #[arg(long)]
+    pub covariates: Option<PathBuf>,
+    /// Comma-separated covariate columns to use (default: all).
+    #[arg(long, value_delimiter = ',', requires = "covariates")]
+    pub covar_names: Option<Vec<String>>,
     /// Optional contig name filter (e.g., `chr1`).
     #[arg(long)]
     pub contig: Option<String>,
