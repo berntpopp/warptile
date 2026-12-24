@@ -101,8 +101,9 @@ fn vcf_bgzf_and_bcf_give_the_same_callsets() {
     let files = Files::new();
     let plain = ingest(&files.write("a.vcf", VCF.as_bytes())).unwrap();
     let records: Vec<usize> = plain.iter().map(|c| c.data.records.len()).collect();
-    // Default ingest keeps one record per ALT and sample, no-calls included; the `ALT=.` line becomes a reference block.
-    assert_eq!(records, [3, 3]);
+    // Default ingest keeps one record per ALT and sample, no-calls included, and one for the
+    // `ALT=.` line.
+    assert_eq!(records, [4, 4]);
     for (name, bytes) in [
         ("a.vcf.gz", bgzip(VCF.as_bytes())),
         ("a.bcf", bgzip(&raw_bcf())),

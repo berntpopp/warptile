@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use warptile_core::{AlleleUid, ContigId, CoreError};
+use warptile_core::{AlleleUid, ContigId};
 
 use super::bulk::ParsedLine;
 use super::bulk_parse::parse_gt_str;
@@ -44,25 +44,27 @@ struct AlleleCall {
 }
 
 impl AlleleCall {
-    fn of(line: &ParsedLine<'_>, sample: usize, alt: u16) -> Option<Result<Self, CoreError>> {
+    fn of(line: &ParsedLine<'_>, sample: usize, alt: u16) -> Option<Self> {
         let text = line.gt_text(sample)?;
-        Some(parse_gt_str(text).map(|gt| {
-            let own: Vec<bool> = gt
-                .alleles
-                .iter()
-                .map(|a| a.map(|n| line.site.stored_allele(n)) == Some(alt))
-                .collect();
-            let bits = own.iter().rev();
-            let bits = bits.fold(0_u8, |bits, own| (bits << 1) | u8::from(*own));
-            Self {
-                called: gt.alleles.iter().flatten().count(),
-                copies: own.iter().filter(|own| **own).count(),
-                haplotypes: (gt.phased && own.len() > 1).then_some(bits),
-            }
-        }))
+        // The lines are parsed afterwards, which reports malformed genotypes with their place.
+        let Ok(gt) = parse_gt_str(text) else {
+            return Some(Self::default());
+        };
+        let own: Vec<bool> = gt
+            .alleles
+            .iter()
+            .map(|a| a.map(|n| line.site.stored_allele(n)) == Some(alt))
+            .collect();
+        let bits = own.iter().rev();
+        let bits = bits.fold(0_u8, |bits, own| (bits << 1) | u8::from(*own));
+        Some(Self {
+            called: gt.alleles.iter().flatten().count(),
+            copies: own.iter().filter(|own| **own).count(),
+            haplotypes: (gt.phased && own.len() > 1).then_some(bits),
+        })
     }
 
-    fn all(line: &ParsedLine<'_>, alt: u16, samples: usize) -> Result<Vec<Self>, CoreError> {
+    fn all(line: &ParsedLine<'_>, alt: u16, samples: usize) -> Vec<Self> {
         let calls = (0..samples).map_while(|sample| Self::of(line, sample, alt));
         calls.collect()
     }
@@ -84,24 +86,19 @@ pub(super) struct RepeatedAlleles {
 
 impl RepeatedAlleles {
     /// Counts the contradicting calls among `lines`, the next ones of the file, and those before.
-    pub(super) fn check(
-        &mut self,
-        lines: &[ParsedLine<'_>],
-        samples: usize,
-        notes: &IngestNotes,
-    ) -> Result<(), CoreError> {
+    pub(super) fn check(&mut self, lines: &[ParsedLine<'_>], samples: usize, notes: &IngestNotes) {
         let mut seen: HashMap<AlleleUid, (&ParsedLine<'_>, u16)> = HashMap::new();
         for line in lines {
             for alt in &line.site.precomputed_alts {
                 let index = alt.alt_idx_1based;
                 let earlier = match seen.insert(alt.allele_uid, (line, index)) {
-                    Some((line, index)) => AlleleCall::all(line, index, samples)?,
+                    Some((line, index)) => AlleleCall::all(line, index, samples),
                     None => match self.open.remove(&alt.allele_uid) {
                         Some(calls) => calls,
                         None => continue,
                     },
                 };
-                let calls = AlleleCall::all(line, index, samples)?;
+                let calls = AlleleCall::all(line, index, samples);
                 let pairs = calls.iter().zip(&earlier);
                 let count = pairs.filter(|(a, b)| a.contradicts(**b)).count();
                 let count = u64::try_from(count).unwrap_or(u64::MAX);
@@ -110,7 +107,7 @@ impl RepeatedAlleles {
         }
         // Alleles left of the last `POS` cannot come again.
         let Some(last) = lines.last().map(|l| (l.site.contig, l.site.pos_0based)) else {
-            return Ok(());
+            return;
         };
         let reaches = |contig: ContigId, pos: u32| contig == last.0 && pos >= last.1;
         self.open.clear();
@@ -120,10 +117,8 @@ impl RepeatedAlleles {
                 .filter(|a| a.alt_idx_1based == index)
                 .any(|a| reaches(line.site.contig, a.pos_0based))
             {
-                self.open
-                    .insert(uid, AlleleCall::all(line, index, samples)?);
+                self.open.insert(uid, AlleleCall::all(line, index, samples));
             }
         }
-        Ok(())
     }
 }

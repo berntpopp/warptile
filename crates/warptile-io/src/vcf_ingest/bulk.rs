@@ -174,7 +174,7 @@ pub(super) fn parse_batch<'a>(
     }
     state
         .repeated
-        .check(&parsed, ctx.header.sample_count, &ctx.options.notes)?;
+        .check(&parsed, ctx.header.sample_count, &ctx.options.notes);
     Ok(parsed)
 }
 
