@@ -14,6 +14,7 @@ mod fields;
 mod io_helpers;
 mod record;
 mod site;
+mod site_index;
 mod source;
 mod spool;
 mod sv;

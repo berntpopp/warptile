@@ -1,6 +1,7 @@
 //! Region summaries (`AC`/`AN`/`star_ac`/carriers/Hardy-Weinberg) and allele discovery.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 
 use rayon::prelude::*;
 use warptile_core::popgen::SitePopgenStats;
@@ -62,20 +63,43 @@ impl WarptileEngine {
         end_0based_excl: u32,
         class: VariantClass,
     ) -> Result<Vec<RegionSiteSummary>, CoreError> {
-        let ctx = self.query_context();
-        let request = RegionRequest {
-            contig,
-            range: start_0based..end_0based_excl,
-            order: PrecedenceOrder::default_for_class(class),
-            only: None,
-            alleles: None,
-        };
-        let windows = windows_in_range(ctx, contig, &request.range);
-        let per_window: Vec<Vec<RegionSiteSummary>> = windows
+        let range = start_0based..end_0based_excl;
+        let per_window: Vec<Vec<RegionSiteSummary>> = self
+            .region_windows(contig, &range)
             .into_par_iter()
-            .map(|window| summarize_window(ctx, window, &request))
+            .map(|window| self.query_window_summary(window, &range, class, None))
             .collect::<Result<_, _>>()?;
         Ok(per_window.into_iter().flatten().collect())
+    }
+
+    /// Windows of `contig` overlapping `range` that hold data, ascending.
+    #[must_use]
+    pub fn region_windows(&self, contig: ContigId, range: &Range<u32>) -> Vec<WindowId> {
+        windows_in_range(self.query_context(), contig, range)
+    }
+
+    /// [`WarptileEngine::query_region_summary`] of one window, for callers that stream a region.
+    ///
+    /// With `alleles`, reports exactly these alleles, including those nobody carries, instead of
+    /// the alleles found in the data.
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors.
+    pub fn query_window_summary(
+        &self,
+        window: WindowId,
+        range: &Range<u32>,
+        class: VariantClass,
+        alleles: Option<&BTreeSet<AlleleUid>>,
+    ) -> Result<Vec<RegionSiteSummary>, CoreError> {
+        let request = RegionRequest {
+            contig: window.contig,
+            range: range.clone(),
+            order: PrecedenceOrder::default_for_class(class),
+            only: None,
+            alleles,
+        };
+        summarize_window(self.query_context(), window, &request)
     }
 }
 

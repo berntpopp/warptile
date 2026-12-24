@@ -14,15 +14,15 @@ use warptile_capsule::{
     WarpCapsuleWriter,
 };
 use warptile_core::{
-    AlleleUidHashSet, CallsetId, ContigId, CoreError, EnvelopeCryptor, ExtTagValue, GlobalSubjectId,
+    CallsetId, ContigId, CoreError, EnvelopeCryptor, ExtTagValue, GlobalSubjectId,
 };
 
 use super::bulk::{LineContext, parse_batch, process_batch};
-use super::bulk_chunks::extract_cohort_site;
 use super::bulk_parse::{HeaderInfo, info_tags};
 use super::bulk_runs::CallabilityRun;
 use super::io_helpers::init_sample_capsules;
 use super::site::IngestStreamState;
+use super::site_index::SiteIndex;
 use super::source::{LineBatch, VariantSource};
 use super::{IngestedCallset, VcfIngestOptions};
 use crate::contig::ContigRegistry;
@@ -108,8 +108,7 @@ impl SpooledCallsets {
             capsules.iter().map(|_| Default::default()).collect();
         let mut runs = vec![CallabilityRun::default(); capsules.len()];
         let mut state = IngestStreamState::default();
-        let mut seen = AlleleUidHashSet::default();
-        let mut sites = Vec::new();
+        let mut sites = SiteIndex::default();
         let mut batch = LineBatch::new();
         let ctx = LineContext {
             options,
@@ -125,13 +124,13 @@ impl SpooledCallsets {
                     site_info.push(line.info.into());
                 }
             }
+            sites.add_lines(&lines);
             process_batch(&lines, ctx, collapse_hom_ref, &mut capsules, &mut runs)?;
             let rows: usize = capsules
                 .iter()
                 .map(|(_, d)| d.records.len().saturating_add(d.ref_blocks.len()))
                 .sum();
             if rows >= max_rows {
-                index_sites(&capsules, &mut seen, &mut sites);
                 capsules.par_iter_mut().zip(&mut spools).try_for_each(
                     |((_, data), (chunks, ords))| {
                         // The last block may still grow with the next line.
@@ -143,7 +142,6 @@ impl SpooledCallsets {
                 )?;
             }
         }
-        index_sites(&capsules, &mut seen, &mut sites);
         let pending = capsules
             .into_iter()
             .zip(spools)
@@ -159,11 +157,11 @@ impl SpooledCallsets {
             ready: VecDeque::new(),
             site_info,
             header,
-            sites,
+            sites: sites.into_sites(),
         })
     }
 
-    /// Takes every distinct carried allele of the file, in no particular order.
+    /// Takes every distinct allele the file lists, in no particular order.
     pub fn take_sites(&mut self) -> Vec<CohortVariantSite> {
         std::mem::take(&mut self.sites)
     }
@@ -265,22 +263,6 @@ impl SpooledCallsets {
             data,
             capsule_bytes,
         })
-    }
-}
-
-/// Adds the alleles of the buffered rows that `seen` does not hold yet.
-fn index_sites(
-    capsules: &[(String, WarpCapsuleData)],
-    seen: &mut AlleleUidHashSet,
-    sites: &mut Vec<CohortVariantSite>,
-) {
-    for rec in capsules.iter().flat_map(|(_, data)| &data.records) {
-        if !seen.contains(&rec.allele_uid)
-            && let Some(site) = extract_cohort_site(rec)
-        {
-            seen.insert(rec.allele_uid);
-            sites.push(site);
-        }
     }
 }
 

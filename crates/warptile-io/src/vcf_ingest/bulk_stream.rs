@@ -14,15 +14,12 @@ use rayon::prelude::*;
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter};
 use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls};
 use warptile_core::{
-    AlleleUidHashSet, CoreError, EnvelopeCryptor, GlobalSubjectId, StorageProfile, SubjectStripeId,
-    WindowId,
+    CoreError, EnvelopeCryptor, GlobalSubjectId, StorageProfile, SubjectStripeId, WindowId,
 };
 
 use super::VcfIngestOptions;
 use super::bulk::{LineContext, ParsedLine, parse_batch, process_batch};
-use super::bulk_chunks::{
-    SampleChunkBuffer, SampleChunkOut, drain_sample_chunk, extract_cohort_site,
-};
+use super::bulk_chunks::{SampleChunkBuffer, SampleChunkOut, drain_sample_chunk};
 use super::bulk_parse::HeaderInfo;
 use super::bulk_runs::CallabilityRun;
 pub use super::bulk_stream_types::{
@@ -30,9 +27,9 @@ pub use super::bulk_stream_types::{
 };
 use super::io_helpers::init_sample_capsules;
 use super::site::IngestStreamState;
+use super::site_index::SiteIndex;
 use super::source::{LineBatch, VariantSource};
 use crate::contig::ContigRegistry;
-use crate::vcf_export::CohortVariantSite;
 
 const fn resolve_storage_profile(
     options_profile: StorageProfile,
@@ -64,8 +61,7 @@ struct StreamChunkState {
     chunk_buffers: Vec<SampleChunkBuffer>,
     run_states: Vec<CallabilityRun>,
     callsets_meta: Vec<StreamedCallsetMeta>,
-    seen_alleles: AlleleUidHashSet,
-    unique_sites: Vec<CohortVariantSite>,
+    sites: SiteIndex,
     spillover: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
     active_windows: BTreeSet<WindowId>,
     current_window: Option<WindowId>,
@@ -106,8 +102,7 @@ impl StreamChunkState {
             chunk_buffers,
             run_states: vec![CallabilityRun::bridging(); n],
             callsets_meta,
-            seen_alleles: AlleleUidHashSet::default(),
-            unique_sites: Vec::new(),
+            sites: SiteIndex::default(),
             spillover: BTreeMap::new(),
             active_windows: BTreeSet::new(),
             current_window: None,
@@ -185,17 +180,6 @@ impl StreamChunkState {
     ) -> Result<(), CoreError> {
         if self.active_windows.is_empty() && (!contig_end || self.spillover.is_empty()) {
             return Ok(());
-        }
-        for (_, cap) in &self.capsules {
-            for rec in &cap.records {
-                if self.seen_alleles.contains(&rec.allele_uid) {
-                    continue;
-                }
-                if let Some(site) = extract_cohort_site(rec) {
-                    self.seen_alleles.insert(rec.allele_uid);
-                    self.unique_sites.push(site);
-                }
-            }
         }
         let min_dp = self.min_dp;
         let raw_sections = self.raw_sections;
@@ -279,12 +263,11 @@ impl StreamChunkState {
     }
 
     fn finalize(
-        mut self,
+        self,
         cryptor: Option<&dyn EnvelopeCryptor>,
     ) -> Result<StreamingBulkOutput, CoreError> {
-        self.unique_sites
-            .sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
-        self.unique_sites.dedup_by_key(|s| s.allele_uid);
+        let mut unique_sites = self.sites.into_sites();
+        unique_sites.sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
         let capsules: Vec<StreamedCapsule> = if self.storage_profile.is_locus_only() {
             Vec::new()
         } else {
@@ -305,7 +288,7 @@ impl StreamChunkState {
         Ok(StreamingBulkOutput {
             callsets_meta: self.callsets_meta,
             capsules,
-            unique_sites: self.unique_sites,
+            unique_sites,
             chunks_emitted: self.chunks_emitted,
             total_records: self.total_records,
             total_ref_blocks: self.total_ref_blocks,
@@ -428,6 +411,7 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
             state.active_windows.insert(window);
             state.current_window = Some(window);
             state.note_coverage(now);
+            state.sites.add_lines(now);
             process_batch(now, ctx, true, &mut state.capsules, &mut state.run_states)?;
             rest = later;
         }
