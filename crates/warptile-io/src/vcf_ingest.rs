@@ -11,6 +11,7 @@ mod bulk_stream;
 mod bulk_stream_types;
 mod collapse;
 mod columns;
+mod columns_phase;
 mod fields;
 mod gt_cells;
 mod io_helpers;

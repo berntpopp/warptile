@@ -153,6 +153,8 @@ impl<'a> Decoder<'a> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
     use super::*;
 
     #[test]
@@ -168,7 +170,7 @@ mod tests {
             let bits: Vec<bool> = (0..count)
                 .map(|_| {
                     state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    (state >> 8) % skew == 0
+                    (state >> 8).is_multiple_of(skew)
                 })
                 .collect();
             let mut enc = Encoder::new();

@@ -229,6 +229,7 @@ fn decode_star_facts_v4(
             end_0based_excl,
             is_hom,
             origin_allele,
+            written_first: false,
         });
     }
     Ok(out)

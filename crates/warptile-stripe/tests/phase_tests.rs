@@ -134,7 +134,7 @@ fn scrubbing_removes_subjects_and_renumbers_alleles() {
     let back = SuperTile::decode_wire(&bytes).unwrap();
     let section = back.sections().next().unwrap();
     let plane = section.phase.plane().unwrap().unwrap();
-    assert!(plane.runs.is_empty());
+    assert_eq!(plane.runs, []);
     assert_eq!(plane.first.keys().collect::<Vec<_>>(), [&1]);
 
     // Now the first allele loses all carriers, so the second one becomes number 0.

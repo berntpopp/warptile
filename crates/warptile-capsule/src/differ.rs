@@ -59,6 +59,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             delta_ac,
             delta_hom,
             phased,
+            written_first,
             pass,
             gq,
             partition,
@@ -73,6 +74,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             key.extend_from_slice(&[delta_ac.unsigned_abs(), delta_hom.unsigned_abs()]);
             key.extend_from_slice(&[u8::from(*phased), u8::from(*pass), *gq]);
             key.push(crate::record_codec::partition_byte(*partition));
+            put_opt(&mut key, written_first.map(u8::from));
             put_opt(&mut key, somatic_vaf.map(|v| v.0));
             put_opt(&mut key, heteroplasmy.map(|h| h.0));
             if *delta_ac != 0 {
@@ -106,6 +108,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             end_0based_excl,
             is_hom,
             origin_allele,
+            written_first,
             sign,
         } => {
             put_window(&mut key, *window);
@@ -114,6 +117,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             key.extend_from_slice(&end_0based_excl.to_be_bytes());
             key.extend_from_slice(&subject.0.to_be_bytes());
             key.extend_from_slice(&[modality.as_u8(), u8::from(*is_hom)]);
+            key.push(u8::from(*written_first));
             key.extend_from_slice(&origin_allele.to_bytes());
             sign.signum()
         }
@@ -352,6 +356,7 @@ fn expand_parts(
             delta_ac: signed(dosage, sign)?,
             delta_hom: sign * i8::from(is_hom),
             phased: rec.gt.phased,
+            written_first: Some(rec.gt.is_written_first(alt)),
             pass: record_passes(rec),
             gq: rec.gq,
             partition: rec.partition,
@@ -387,6 +392,7 @@ fn expand_parts(
                 end_0based_excl: end,
                 is_hom: span.is_hom,
                 origin_allele: span.origin_allele,
+                written_first: false,
                 sign,
             });
         }

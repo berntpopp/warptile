@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use croaring::Bitmap;
-use warptile_codec::bitmap_from_u16s;
+use warptile_codec::{PhasePlane, PhaseRun, PhaseRunKind, bitmap_from_u16s};
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, CoreError, LocalSubjectId, ModalitySlot,
     SubjectStripeId, SuperTileId, WindowId,
@@ -172,6 +172,36 @@ struct ModalityBucket<'a> {
     witnesses: Vec<(u32, WitnessEntry)>,
     ploidy: Vec<PloidyExceptionEntry>,
     het: Vec<HeteroplasmyEntry>,
+    phase: PhaseBuilder,
+}
+
+/// Phase of one section under construction.
+#[derive(Default)]
+struct PhaseBuilder {
+    first: BTreeMap<u32, Vec<u16>>,
+    star_first: BTreeMap<u32, Vec<u16>>,
+    runs: BTreeMap<(PhaseRunKind, u32, u32), Vec<u16>>,
+}
+
+impl PhaseBuilder {
+    fn build(self) -> PhasePlane {
+        let sets = |map: BTreeMap<u32, Vec<u16>>| {
+            let sets = map.into_iter().filter(|(_, ids)| !ids.is_empty());
+            sets.map(|(key, ids)| (key, bitmap_from_u16s(&ids)))
+                .collect()
+        };
+        let run = |((kind, start, end), ids): (_, Vec<u16>)| PhaseRun {
+            kind,
+            start,
+            end,
+            subjects: bitmap_from_u16s(&ids),
+        };
+        PhasePlane {
+            first: sets(self.first),
+            star_first: sets(self.star_first),
+            runs: self.runs.into_iter().map(run).collect(),
+        }
+    }
 }
 
 /// Builds a binary `.wtl` [`SuperTile`] (and optional `.wtl.col` sidecar) from the live facts of
@@ -250,6 +280,7 @@ fn build_tile(
     let mut aux = TileAuxData::default();
     let win_start = window.start_pos_0based();
     let win_end = window.end_pos_0based();
+    let offset = |pos: u32| u32::try_from(u64::from(pos).saturating_sub(win_start)).unwrap_or(0);
 
     let mut surrogates = Vec::new();
     let mut buckets: [ModalityBucket<'_>; 8] = std::array::from_fn(|_| ModalityBucket::default());
@@ -332,6 +363,10 @@ fn build_tile(
                     bucket.active.add(local);
                     let (het, hom) = bucket.explicit_stars.entry(s.start_0based).or_default();
                     if s.is_hom { hom } else { het }.add(local);
+                    if s.written_first && !s.is_hom {
+                        let set = bucket.phase.star_first.entry(offset(s.start_0based));
+                        set.or_default().push(s.subject.local_id().0);
+                    }
                 }
             }
             Fact::Star(s) => {
@@ -385,6 +420,16 @@ fn build_tile(
             Fact::Cover(c) => {
                 if let Some(bucket) = buckets.get_mut(usize::from(c.modality.as_u8())) {
                     bucket.covered.add_range(c.start_0based..c.end_0based_excl);
+                }
+            }
+            Fact::Phase(p) => {
+                if let Some(kind) = p.kind.stored()
+                    && let Some(bucket) = buckets.get_mut(usize::from(p.modality.as_u8()))
+                {
+                    let local = p.subject.local_id().0;
+                    bucket.active.add(u32::from(local));
+                    let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
+                    bucket.phase.runs.entry(run).or_default().push(local);
                 }
             }
             Fact::Ploidy(p) => {
@@ -452,6 +497,9 @@ fn build_tile(
         let mut sites = Vec::with_capacity(bucket.calls.len() + bucket.columns.len());
         for (a_idx, column) in bucket.columns {
             sites.push(column_plane(a_idx, column)?);
+            let first = column.carriers.iter().filter(|c| c.is_written_first());
+            let first: Vec<u16> = first.map(|c| c.local().0).collect();
+            bucket.phase.first.insert(a_idx, first);
             if !opts.skip_aux {
                 add_column_attrs(&mut aux, modality, column);
             }
@@ -478,6 +526,10 @@ fn build_tile(
                 }
                 if c.phased {
                     phased.add(u32::from(local_raw));
+                }
+                if c.written_first && !stored_hom {
+                    let set = bucket.phase.first.entry(a_idx);
+                    set.or_default().push(local_raw);
                 }
                 if c.pass {
                     pass.add(u32::from(local_raw));
@@ -518,6 +570,7 @@ fn build_tile(
         section.ploidy = bucket.ploidy;
         section.witnesses = bucket.witnesses.into_iter().map(|(_, w)| w).collect();
         section.heteroplasmy = bucket.het;
+        let section = section.with_phase(bucket.phase.build());
         builder.add_section(section, &AssayScope::FullGenome)?;
     }
 

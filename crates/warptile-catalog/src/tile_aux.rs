@@ -327,6 +327,7 @@ mod tests {
         aux.band0_intervals
             .push((ModalitySlot::SrsWgs, 42, 20_000_020, 20_000_030));
         aux.star_facts.push(StarFact {
+            written_first: false,
             subject: GlobalSubjectId::from_stripe_and_local(SubjectStripeId(0), LocalSubjectId(42)),
             modality: ModalitySlot::SrsWgs,
             start_0based: 20_000_230,
@@ -335,6 +336,7 @@ mod tests {
             origin_allele: uid,
         });
         aux.zero_dosage_calls.push(CallFact {
+            written_first: false,
             allele_uid: uid,
             subject: GlobalSubjectId::from_stripe_and_local(SubjectStripeId(0), LocalSubjectId(42)),
             modality: ModalitySlot::SrsWgs,
@@ -386,6 +388,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn tile_aux_legacy_v1_and_v2_backward_compat() {
         let uid = test_uid(20_000_240);
         let win = WindowId::from_linear_pos(ContigId(22), 20_000_240).0;
@@ -471,6 +474,7 @@ mod tests {
         }
         for local in 0_u16..200 {
             rich.star_facts.push(StarFact {
+                written_first: false,
                 subject: GlobalSubjectId::from_stripe_and_local(
                     SubjectStripeId(0),
                     LocalSubjectId(local),

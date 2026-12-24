@@ -15,7 +15,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use warptile_capsule::{HeaderTemplateStore, SiteCalls, WarpCapsuleData, WarpCapsuleWriter};
-use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls};
+use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls, settle_phase};
 use warptile_core::{
     CoreError, EnvelopeCryptor, GlobalSubjectId, PartitionKind, StorageProfile, SubjectStripeId,
     WindowId,
@@ -281,6 +281,9 @@ impl StreamChunkState {
                 cut_stars_at_no_calls(entry);
             }
         }
+        by_key
+            .par_iter_mut()
+            .for_each(|((_, window), facts)| settle_phase(*window, facts));
         let mut wins = std::mem::take(&mut self.active_windows);
         wins.extend(by_key.keys().map(|&(_, w)| w));
         self.attach_coverage(&mut by_key, &wins);

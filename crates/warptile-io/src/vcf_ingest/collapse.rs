@@ -45,6 +45,8 @@ pub fn collapse_hom_ref_blocks(data: &mut WarpCapsuleData, min_dp: u32) -> usize
                         ploidy: rec.ploidy_override,
                         sites_only: false,
                         listed: false,
+                        phased: rec.gt.phased,
+                        called_first: rec.gt.is_written_first(0),
                     },
                 },
             );

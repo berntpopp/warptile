@@ -31,6 +31,7 @@ mod engine_writer;
 pub mod facts;
 mod facts_differ;
 mod facts_fold;
+mod facts_phase;
 mod facts_runs;
 mod facts_star;
 pub mod frame;
@@ -47,6 +48,7 @@ mod query_bits;
 mod query_eval;
 mod query_genotypes;
 mod query_overlay;
+mod query_phase;
 pub mod query_region;
 mod query_resolve;
 mod query_stripe;
@@ -85,9 +87,10 @@ pub use engine_bulk::{
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
 pub use facts::{
-    BandFact, CallFact, CoverFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
-    allele_graph_snarl_node, allele_linear_locus, cut_stars_at_no_calls, derive_callset_facts,
-    explicit_star_origin, graph_snarl_window_pos, is_explicit_star, split_by_window,
+    BandFact, CallFact, CoverFact, Fact, PhaseFact, PhaseKind, PloidyFact, SlotKind, StarFact,
+    WindowFact, WitnessFact, allele_graph_snarl_node, allele_linear_locus, cut_stars_at_no_calls,
+    derive_callset_facts, derive_partial_facts, explicit_star_origin, graph_snarl_window_pos,
+    is_explicit_star, settle_phase, split_by_window,
 };
 pub use frame::MAGIC_TILE_AUX_V4;
 pub use kv::{
@@ -112,6 +115,7 @@ pub use model::{
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
 pub use query_genotypes::{CohortColumns, GenotypeCell};
+pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use store_uri::StoreUri;
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};

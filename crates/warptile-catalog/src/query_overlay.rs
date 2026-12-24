@@ -298,7 +298,7 @@ impl HotOverlay {
                         clip(p.start_0based, p.end_0based_excl),
                     );
                 }
-                Fact::Witness(_) | Fact::Cover(_) => continue,
+                Fact::Witness(_) | Fact::Cover(_) | Fact::Phase(_) => continue,
             }
             out.modalities |= fact.modality().bit();
         }
@@ -326,6 +326,13 @@ impl HotOverlay {
         let hi = self
             .calls
             .partition_point(|(p, c)| (*p, &c.allele_uid) <= (pos, uid));
+        self.calls.get(lo..hi).unwrap_or_default()
+    }
+
+    /// Uncompacted germline carrier calls of all alleles at `pos`.
+    pub(crate) fn calls_at(&self, pos: u32) -> &[(u32, CallFact)] {
+        let lo = self.calls.partition_point(|(p, _)| *p < pos);
+        let hi = self.calls.partition_point(|(p, _)| *p <= pos);
         self.calls.get(lo..hi).unwrap_or_default()
     }
 

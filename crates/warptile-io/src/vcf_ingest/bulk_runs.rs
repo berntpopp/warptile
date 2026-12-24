@@ -7,14 +7,14 @@
 
 use warptile_capsule::WarpCapsuleData;
 use warptile_core::{
-    CallabilityBand, ContigId, MissingQuality, PloidyException, RefBlockAttrs,
+    CallabilityBand, ContigId, GenotypeCall, MissingQuality, PloidyException, RefBlockAttrs,
     ReferenceBlockInterval, StorageProfile, WINDOW_SIZE_BP,
 };
 
 use super::VcfIngestOptions;
 use super::site::SiteContext;
 
-/// Quality and ploidy of one called-reference observation.
+/// Quality, ploidy and phase of one called-reference observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RefEvidence {
     band: CallabilityBand,
@@ -22,6 +22,9 @@ pub(super) struct RefEvidence {
     min_gq: u8,
     missing: MissingQuality,
     ploidy: Option<PloidyException>,
+    phased: bool,
+    /// The genotype is `0/.`.
+    called_first: bool,
 }
 
 impl RefEvidence {
@@ -38,7 +41,25 @@ impl RefEvidence {
             min_gq: gq.unwrap_or(0),
             missing: MissingQuality::of(gq, dp),
             ploidy,
+            phased: false,
+            called_first: false,
         }
+    }
+
+    /// Adds what `gt` says about phase.
+    pub(super) fn with_genotype(self, gt: &GenotypeCall) -> Self {
+        Self {
+            called_first: gt.is_called_ref_only() && gt.is_written_first(0),
+            ..self.with_phased(gt.phased)
+        }
+    }
+
+    pub(super) const fn with_phased(self, phased: bool) -> Self {
+        Self { phased, ..self }
+    }
+
+    pub(super) const fn is_phased(self) -> bool {
+        self.phased
     }
 
     /// `true` for evidence of the highest band.
@@ -64,6 +85,8 @@ impl RefEvidence {
                 ploidy: self.ploidy,
                 sites_only: false,
                 listed: false,
+                phased: self.phased,
+                called_first: self.called_first,
             },
         }
     }
@@ -142,20 +165,23 @@ impl CallabilityRun {
     }
 
     /// Records a no-call. Inside a deletion of the same sample it is stored as an uncallable block,
-    /// because no `*` may be inferred where the file says that the genotype is unknown.
-    pub(super) fn no_call(&mut self, site: &SiteContext, capsule: &mut WarpCapsuleData) {
+    /// because no `*` may be inferred where the file says that the genotype is unknown. A phased
+    /// no-call (`.|.`) is always stored, because nothing else tells it from `./.`.
+    pub(super) fn no_call(
+        &mut self,
+        site: &SiteContext,
+        phased: bool,
+        capsule: &mut WarpCapsuleData,
+    ) {
         self.stop();
-        let Some((contig, end)) = self.deleted_until else {
-            return;
+        let end = match self.deleted_until {
+            _ if phased => u32::MAX,
+            Some((contig, end)) if contig == site.contig => end,
+            _ => return,
         };
         for &pos in site.call_positions.iter().filter(|&&p| p < end) {
-            if contig == site.contig {
-                capsule.ref_blocks.push(self.marked(uncallable_block(
-                    contig,
-                    pos,
-                    pos.saturating_add(1),
-                )));
-            }
+            let block = uncallable_block(site.contig, pos, pos.saturating_add(1), phased);
+            capsule.ref_blocks.push(self.marked(block));
         }
     }
 
@@ -194,7 +220,7 @@ impl CallabilityRun {
         capsule: &mut WarpCapsuleData,
         start_block: bool,
     ) {
-        if (start_block || self.bridge) && self.try_extend(site, evidence, capsule) {
+        if (start_block || self.bridge) && self.try_extend(site, evidence, start_block, capsule) {
             if self.state != RunState::Contiguous {
                 self.state = RunState::Sites(site.site_ordinal);
             }
@@ -241,6 +267,7 @@ impl CallabilityRun {
             && self.state != RunState::Stopped
             && let Some(prev) = capsule.ref_blocks.last_mut()
             && matches_evidence(prev, site, evidence)
+            && matches_phase(prev, evidence)
             && !prev.attrs.sites_only
             && prev.attrs.listed == self.listed
             && prev.end_0based_excl >= site.pos_0based
@@ -254,10 +281,13 @@ impl CallabilityRun {
         self.state = RunState::Contiguous;
     }
 
+    /// The phase of a call that carries an allele is kept with the allele, so only a call of `REF`
+    /// must have the phase of the run.
     fn try_extend(
         self,
         site: &SiteContext,
         evidence: RefEvidence,
+        is_ref: bool,
         capsule: &mut WarpCapsuleData,
     ) -> bool {
         let Some(prev) = capsule.ref_blocks.last_mut() else {
@@ -266,6 +296,7 @@ impl CallabilityRun {
         if self.state == RunState::Stopped
             || prev.attrs.listed != self.listed
             || !matches_evidence(prev, site, evidence)
+            || (is_ref && !matches_phase(prev, evidence))
         {
             return false;
         }
@@ -293,6 +324,7 @@ fn uncallable_block(
     contig: ContigId,
     start_0based: u32,
     end_0based_excl: u32,
+    phased: bool,
 ) -> ReferenceBlockInterval {
     ReferenceBlockInterval {
         contig,
@@ -303,9 +335,14 @@ fn uncallable_block(
         min_gq: 0,
         attrs: RefBlockAttrs {
             missing: MissingQuality::of(None, None),
+            phased,
             ..RefBlockAttrs::default()
         },
     }
+}
+
+fn matches_phase(prev: &ReferenceBlockInterval, evidence: RefEvidence) -> bool {
+    prev.attrs.phased == evidence.phased && prev.attrs.called_first == evidence.called_first
 }
 
 fn widen(prev: &mut ReferenceBlockInterval, end: u32, evidence: RefEvidence) {

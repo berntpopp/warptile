@@ -11,9 +11,10 @@ use warptile_core::{
 };
 
 use crate::deletion_vectors::StripeMvccVector;
-pub use crate::facts_differ::derive_callset_facts;
+pub use crate::facts_differ::{derive_callset_facts, derive_partial_facts};
 pub use crate::facts_fold::{apply_fact_delta, fold_counts};
 pub(crate) use crate::facts_fold::{apply_wal, fold_facts};
+pub use crate::facts_phase::{PhaseFact, PhaseKind, settle_phase};
 pub use crate::facts_runs::CoverFact;
 pub use crate::facts_star::{cut_stars_at_no_calls, explicit_star_origin, is_explicit_star};
 use crate::memwal::WalRecord;
@@ -171,6 +172,8 @@ pub struct CallFact {
     pub hom: bool,
     /// Phased genotype.
     pub phased: bool,
+    /// The single copy is the first allele of the genotype: `1|0` instead of `0|1`.
+    pub written_first: bool,
     /// `FILTER == PASS`.
     pub pass: bool,
     /// Genotype quality.
@@ -181,6 +184,16 @@ pub struct CallFact {
     pub somatic_vaf: Option<LogMicroVaf>,
     /// Mitochondrial heteroplasmy.
     pub heteroplasmy: Option<LogHeteroplasmy>,
+}
+
+impl CallFact {
+    /// Drops the phase of a germline call from data written before haplotype order was kept. Tiles
+    /// and `MemWAL` records follow the same rule, so removals still match.
+    pub(crate) const fn forget_phase(&mut self) {
+        if self.dosage > 0 && !self.somatic {
+            self.phased = false;
+        }
+    }
 }
 
 /// Window-clipped reference callability band (`[start, end)`).
@@ -213,6 +226,8 @@ pub struct StarFact {
     pub is_hom: bool,
     /// Originating deletion allele.
     pub origin_allele: AlleleUid,
+    /// The single `*` of an explicit genotype is written first: `*/1`.
+    pub written_first: bool,
 }
 
 /// Qualifying sub-threshold alternate-read witness.
@@ -283,6 +298,8 @@ pub enum Fact {
     Run(BandFact),
     /// Positions at which runs count (in memory, never in the `MemWAL`).
     Cover(CoverFact),
+    /// Phase of calls without an allele.
+    Phase(PhaseFact),
 }
 
 /// A fact paired with its enclosing window.
@@ -318,6 +335,7 @@ impl Fact {
             Self::Witness(f) => f.subject,
             Self::Ploidy(f) => f.subject,
             Self::Cover(f) => f.subject,
+            Self::Phase(f) => f.subject,
         }
     }
 
@@ -331,6 +349,7 @@ impl Fact {
             Self::Witness(f) => f.modality,
             Self::Ploidy(f) => f.modality,
             Self::Cover(f) => f.modality,
+            Self::Phase(f) => f.modality,
         }
     }
 
@@ -343,11 +362,23 @@ impl Fact {
         }
     }
 
+    /// Forgets the order of the alleles in a genotype. Returns `false` for a fact that says nothing
+    /// else.
+    pub(crate) const fn drop_order(&mut self) -> bool {
+        match self {
+            Self::Call(call) => call.written_first = false,
+            Self::Star(star) => star.written_first = false,
+            Self::Phase(_) => return false,
+            _ => {}
+        }
+        true
+    }
+
     /// Encodes `sign * fact` (`sign` in `{-1, +1}`) in `window` as a `MemWAL` record.
     ///
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] if a signed dosage does not fit `i8`, and
-    /// [`CoreError::Codec`] for runs and covers, which only exist in memory.
+    /// [`CoreError::Codec`] for facts that only exist in memory.
     pub fn to_record(&self, window: WindowId, sign: i8) -> Result<WalRecord, CoreError> {
         let overflow = || CoreError::IntegerOverflow {
             context: "signed fact dosage (i8)",
@@ -366,6 +397,7 @@ impl Fact {
                         delta_ac: dosage.checked_mul(sign).ok_or_else(overflow)?,
                         delta_hom: if f.hom { sign } else { 0 },
                         phased: f.phased,
+                        written_first: Some(f.written_first),
                         pass: f.pass,
                         gq: f.gq,
                         partition: partition_of(f.somatic),
@@ -398,6 +430,7 @@ impl Fact {
                     end_0based_excl: f.end_0based_excl,
                     is_hom: f.is_hom,
                     origin_allele: f.origin_allele,
+                    written_first: f.written_first,
                     sign,
                 },
             },
@@ -421,9 +454,14 @@ impl Fact {
                 exception: copies_to_exception(f.copies)?,
                 sign,
             },
-            Self::Run(_) | Self::Cover(_) => {
+            Self::Phase(f) if f.kind != PhaseKind::Unphased => WalRecord::PhaseDelta {
+                window,
+                fact: f,
+                sign,
+            },
+            Self::Run(_) | Self::Cover(_) | Self::Phase(_) => {
                 return Err(CoreError::Codec(
-                    "sites-only callability runs cannot be written to the WAL".to_owned(),
+                    "facts that exist in memory only cannot be written to the WAL".to_owned(),
                 ));
             }
         })
@@ -453,6 +491,9 @@ impl Fact {
                 }),
                 i64::from(sign.signum()),
             )),
+            WalRecord::PhaseDelta { window, fact, sign } => {
+                Some((*window, Self::Phase(*fact), i64::from(sign.signum())))
+            }
             _ => None,
         }
     }
@@ -476,6 +517,7 @@ pub(crate) fn from_event(
             delta_ac,
             delta_hom,
             phased,
+            written_first,
             pass,
             gq,
             partition,
@@ -492,25 +534,25 @@ pub(crate) fn from_event(
             } else {
                 delta_hom.signum()
             };
-            (
-                window,
-                Fact::Call(CallFact {
-                    allele_uid,
-                    subject,
-                    modality,
-                    slot,
-                    dosage: delta_ac.unsigned_abs(),
-                    hom: delta_hom != 0,
-                    phased,
-                    pass,
-                    gq,
-                    somatic: slot == SlotKind::Somatic
-                        || partition == PartitionKind::SomaticDisjoint,
-                    somatic_vaf,
-                    heteroplasmy,
-                }),
-                i64::from(effective_sign),
-            )
+            let mut call = CallFact {
+                allele_uid,
+                subject,
+                modality,
+                slot,
+                dosage: delta_ac.unsigned_abs(),
+                hom: delta_hom != 0,
+                phased,
+                written_first: written_first.unwrap_or(false),
+                pass,
+                gq,
+                somatic: slot == SlotKind::Somatic || partition == PartitionKind::SomaticDisjoint,
+                somatic_vaf,
+                heteroplasmy,
+            };
+            if written_first.is_none() {
+                call.forget_phase();
+            }
+            (window, Fact::Call(call), i64::from(effective_sign))
         }
         CapsuleDeltaEvent::CallabilityBandDelta {
             window,
@@ -539,6 +581,7 @@ pub(crate) fn from_event(
             end_0based_excl,
             is_hom,
             origin_allele,
+            written_first,
             sign,
         } => (
             window,
@@ -549,6 +592,7 @@ pub(crate) fn from_event(
                 end_0based_excl,
                 is_hom,
                 origin_allele,
+                written_first,
             }),
             i64::from(sign.signum()),
         ),

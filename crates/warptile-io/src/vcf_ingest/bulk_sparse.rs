@@ -24,8 +24,11 @@ pub(super) enum SampleCells<'a> {
     Split(Vec<&'a str>),
     /// Every column has exactly three bytes.
     Fixed(&'a str),
-    /// Cells that are not listed are `0|0` or `0/0`.
-    Listed(Vec<GtCell>),
+    /// Cells that are not listed are `0|0` if `ref_phased` is set, else `0/0`.
+    Listed {
+        cells: Vec<GtCell>,
+        ref_phased: bool,
+    },
 }
 
 impl SampleCells<'_> {
@@ -36,51 +39,59 @@ impl SampleCells<'_> {
                 let start = sample.checked_mul(CELL)?;
                 tail.get(start..start.checked_add(CELL - 1)?)
             }
-            Self::Listed(cells) => {
+            Self::Listed { cells, ref_phased } => {
                 let sample = u32::try_from(sample).ok()?;
                 let found = cells.binary_search_by_key(&sample, |c| c.sample);
-                Some(
-                    found
-                        .ok()
-                        .and_then(|i| cells.get(i))
-                        .map_or("0|0", GtCell::text),
-                )
+                let cell = found.ok().and_then(|i| cells.get(i));
+                Some(cell.map_or(if *ref_phased { "0|0" } else { "0/0" }, GtCell::text))
             }
         }
     }
 }
 
-/// A line whose unlisted cells are all plain diploid hom-ref calls of equal evidence.
+/// A line whose unlisted cells are all plain diploid hom-ref calls of equal evidence and phase.
 pub(super) struct SparseLine {
     pub(super) evidence: RefEvidence,
     /// Ascending sample indices of all other cells.
     pub(super) others: Vec<u32>,
 }
 
-/// Samples whose cell is not `0|0` or `0/0`, or `None` unless `tail` is `expected` three-byte cells.
-pub(super) fn scan_fixed_cells(tail: &str, expected: usize) -> Option<Vec<u32>> {
+/// Whether the first diploid hom-ref cell is `0|0`. Cells with the other separator are listed.
+pub(super) fn first_ref_phased(mut cells: impl Iterator<Item = [u8; 3]>) -> bool {
+    cells.find_map(|cell| match cell {
+        [b'0', sep @ (b'|' | b'/'), b'0'] => Some(sep == b'|'),
+        _ => None,
+    }) != Some(false)
+}
+
+/// Samples whose cell is not the usual hom-ref call, and whether that is `0|0` rather than `0/0`.
+/// `None` unless `tail` is `expected` three-byte cells.
+pub(super) fn scan_fixed_cells(tail: &str, expected: usize) -> Option<(Vec<u32>, bool)> {
     let bytes = tail.as_bytes();
     if expected == 0 || bytes.len() != expected.checked_mul(CELL)?.checked_sub(1)? {
         return None;
     }
-    let blocks = [*b"0|0\t", *b"0/0\t"].map(|cell| cell.repeat(BLOCK));
+    let texts = bytes.chunks(CELL).map(|c| c.first_chunk::<3>());
+    let phased = first_ref_phased(texts.map_while(Option::<&[u8; 3]>::copied));
+    let separator = if phased { b'|' } else { b'/' };
+    let plain = [b'0', separator, b'0', b'\t'].repeat(BLOCK);
     let mut others = Vec::new();
     let mut sample = 0_u32;
     for block in bytes.chunks(CELL * BLOCK) {
-        if blocks.iter().any(|b| b.as_slice() == block) {
+        if plain.as_slice() == block {
             sample = sample.checked_add(u32::try_from(BLOCK).ok()?)?;
             continue;
         }
         for cell in block.chunks(CELL) {
             match cell {
-                [b'0', b'|' | b'/', b'0'] | [b'0', b'|' | b'/', b'0', b'\t'] => {}
+                [b'0', sep, b'0'] | [b'0', sep, b'0', b'\t'] if *sep == separator => {}
                 [a, b, c] | [a, b, c, b'\t'] if ![a, b, c].contains(&&b'\t') => others.push(sample),
                 _ => return None,
             }
             sample = sample.checked_add(1)?;
         }
     }
-    Some(others)
+    Some((others, phased))
 }
 
 /// How the hom-ref runs of consecutive sparse lines join.

@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 
 use rayon::prelude::*;
-use warptile_catalog::{ColumnarWindow, Fact, StarFact, cut_stars_at_no_calls, split_by_window};
+use warptile_catalog::{
+    ColumnarWindow, Fact, StarFact, cut_stars_at_no_calls, settle_phase, split_by_window,
+};
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
 
 use super::super::bulk::{LineContext, ParsedLine, process_batch};
@@ -89,7 +91,10 @@ impl StreamChunkState {
         };
         debug_assert!(!was_general);
         let has_calls = |(key, facts): (&(SubjectStripeId, WindowId), &Vec<Fact>)| {
-            key.1 == window && facts.iter().any(|f| matches!(f, Fact::Call(_)))
+            key.1 == window
+                && facts
+                    .iter()
+                    .any(|f| matches!(f, Fact::Call(_) | Fact::Phase(_)))
         };
         if !can_transpose(&self.columns.current, window) || self.spillover.iter().any(has_calls) {
             self.leave_columns(ctx)?;
@@ -168,6 +173,7 @@ impl StreamChunkState {
                         end_0based_excl,
                         is_hom: del.is_hom,
                         origin_allele: del.origin_allele,
+                        written_first: false,
                     }));
                 }
             }
@@ -196,7 +202,10 @@ impl StreamChunkState {
         queue.waiting_cells = 0;
         let waiting = std::mem::take(&mut queue.waiting);
         let mut facts = std::mem::take(&mut queue.facts);
-        facts.values_mut().for_each(cut_stars_at_no_calls);
+        for ((_, window), facts) in &mut facts {
+            cut_stars_at_no_calls(facts);
+            settle_phase(*window, facts);
+        }
         let capsules = &self.capsules;
         let template = |sample: u32| {
             let (_, capsule) = capsules.get(usize::try_from(sample).ok()?)?;

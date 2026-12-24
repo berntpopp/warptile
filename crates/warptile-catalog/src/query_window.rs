@@ -124,6 +124,7 @@ impl<'a> WindowScan<'a> {
             range: range.clone(),
             order: request.order,
             only: request.only,
+            phase: false,
         };
         for stripe in ctx.stripes_in_window(window) {
             if let Some(scan) = StripeScan::load(ctx, window, stripe, &scan_request)? {
@@ -277,9 +278,14 @@ impl StripeScan<'_> {
             );
         }
         let others = hot.flip(0..=u32::from(u16::MAX));
-        for fact in
-            extract_subject_facts(self.stripe, view, self.aux.as_deref(), [], Some(&others))?
-        {
+        for fact in extract_subject_facts(
+            self.stripe,
+            view,
+            self.aux.as_deref(),
+            [],
+            Some(&others),
+            false,
+        )? {
             if let Fact::Call(call) = fact {
                 uids.insert(call.allele_uid);
             }

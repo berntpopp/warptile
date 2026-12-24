@@ -128,6 +128,10 @@ impl CapsuleVariantRecord {
 
 /// Call properties shared by every base of a [`ReferenceBlockInterval`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent marks that are stored as bits"
+)]
 pub struct RefBlockAttrs {
     /// Quality fields the source did not report.
     pub missing: MissingQuality,
@@ -141,6 +145,12 @@ pub struct RefBlockAttrs {
     /// Blocks without this mark are reference blocks of the source file.
     #[serde(default)]
     pub listed: bool,
+    /// The genotypes behind the block are phased: `0|0`, or `.|.` in an uncallable block.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub phased: bool,
+    /// The called copy of a half-call is written before the missing one: `0/.`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub called_first: bool,
 }
 
 /// Half-open `[start_0based, end_0based_excl)` reblocked `<*>` `FORMAT/LEN` reference interval.
@@ -257,6 +267,10 @@ pub enum CapsuleDeltaEvent {
         delta_hom: i8,
         /// Whether the added/removed call is phased.
         phased: bool,
+        /// Whether a single copy is the first allele of the genotype (`1|0`). Events stored before
+        /// haplotype order was kept have none.
+        #[serde(default)]
+        written_first: Option<bool>,
         /// Whether the added/removed call passed `FILTER`.
         pass: bool,
         /// Genotype quality (`0..=255`).
@@ -301,6 +315,9 @@ pub enum CapsuleDeltaEvent {
         is_hom: bool,
         /// Originating deletion allele identifier.
         origin_allele: AlleleUid,
+        /// Whether a single explicit `*` is the first allele of the genotype (`*/1`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        written_first: bool,
         /// Sign (`+1` for insert, `-1` for retract).
         sign: i8,
     },

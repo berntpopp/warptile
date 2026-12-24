@@ -15,6 +15,7 @@ use crate::engine::WarptileEngine;
 use crate::facts::{Fact, allele_linear_locus, is_explicit_star};
 use crate::model::LocusQuery;
 use crate::query::{QueryContext, collect_cold_somatic};
+use crate::query_phase::CellPhase;
 use crate::query_stripe::{ScanRequest, StripeScan, load_live_facts};
 
 const NO_COLUMN: u32 = u32::MAX;
@@ -32,6 +33,8 @@ pub struct GenotypeCell {
     pub gq: u8,
     /// `FILTER` pass flag of a carrier.
     pub pass: bool,
+    /// Phase and allele order. A missing genotype can be phased, too (`.|.`).
+    pub phase: CellPhase,
 }
 
 /// Maps subjects onto dense output columns.
@@ -218,6 +221,7 @@ fn scan_group(
         range: first.pos_0based..last.pos_0based.saturating_add(1),
         order: first.order(),
         only: None,
+        phase: true,
     };
     let window = window_of(first);
     let mut rows: Vec<(usize, Vec<GenotypeCell>)> = group
@@ -249,6 +253,7 @@ fn scan_group(
             }
             scan.seek(query.pos_0based, &indices)?;
             scan.load_dose(target, &uid);
+            scan.load_order(target, &uid);
             fill_row(&scan, uid, stripe_columns, row);
         }
     }
@@ -273,6 +278,15 @@ fn fill_row(scan: &StripeScan<'_>, uid: AlleleUid, columns: &[u32], row: &mut [G
             cell.ploidy = ploidy;
             cell.star = state.star_of(local.0);
             cell.dosage = scan.dose.dosage_of(local.0);
+            if let Some(phase) = &scan.phase {
+                cell.phase = phase.cell(local.0, cell.dosage > 0);
+            }
+        }
+    }
+    let no_calls = scan.phase.iter().flat_map(|p| p.phased_no_calls().iter());
+    for local in no_calls {
+        if let Some(cell) = column_of(columns, local).and_then(|c| row.get_mut(c)) {
+            cell.phase = CellPhase::default().with_phased(true);
         }
     }
     scan.stripe_locus(Some(uid))

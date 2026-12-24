@@ -64,14 +64,25 @@ impl ParsedLine<'_> {
     /// Listed cells of a genotype-only line in compact form.
     pub(super) fn listed_cells(&self) -> Option<&[GtCell]> {
         match &self.samples {
-            SampleCells::Listed(cells) => Some(cells),
+            SampleCells::Listed { cells, .. } => Some(cells),
             _ => None,
         }
     }
 
+    /// Whether the cells that are not listed are phased.
+    pub(super) const fn unlisted_phased(&self) -> bool {
+        matches!(
+            self.samples,
+            SampleCells::Listed {
+                ref_phased: true,
+                ..
+            }
+        )
+    }
+
     /// Detaches a line in compact form from its input buffer. `INFO` is dropped.
     pub(super) fn detach(self) -> Option<ParsedLine<'static>> {
-        let SampleCells::Listed(cells) = self.samples else {
+        let SampleCells::Listed { cells, ref_phased } = self.samples else {
             return None;
         };
         Some(ParsedLine {
@@ -80,7 +91,7 @@ impl ParsedLine<'_> {
             info: "",
             format: self.format,
             sparse: self.sparse,
-            samples: SampleCells::Listed(cells),
+            samples: SampleCells::Listed { cells, ref_phased },
             fast_eligible: self.fast_eligible,
             fast_alt_eligible: self.fast_alt_eligible,
             phased_ref: self.phased_ref,
@@ -131,7 +142,8 @@ impl ParsedLine<'_> {
 
     /// Prepares a line in compact form for [`process_batch`].
     pub(super) fn index_listed_cells(&mut self) {
-        if let (SampleCells::Listed(cells), Some(sparse)) = (&self.samples, &mut self.sparse) {
+        if let (SampleCells::Listed { cells, .. }, Some(sparse)) = (&self.samples, &mut self.sparse)
+        {
             sparse.others = cells.iter().map(|c| c.sample).collect();
         }
     }
@@ -213,9 +225,9 @@ fn finish_line<'a>(
     let fixed = sample_tail
         .filter(|_| gt_only)
         .and_then(|tail| Some((tail, scan_fixed_cells(tail, expected)?)));
-    let (samples, mut sparse) = if let Some((tail, others)) = fixed {
+    let (samples, sparse) = if let Some((tail, (others, phased))) = fixed {
         let ploidy = ploidy_override(&site, 2)?;
-        let evidence = RefEvidence::new(None, site.info_dp, ploidy, options);
+        let evidence = RefEvidence::new(None, site.info_dp, ploidy, options).with_phased(phased);
         let sparse = SparseLine { evidence, others };
         (SampleCells::Fixed(tail), Some(sparse))
     } else {
@@ -231,7 +243,7 @@ fn finish_line<'a>(
         }
         (SampleCells::Split(cells), None)
     };
-    let phased_ref = ctx.list_sites && usual_phase(&samples, sparse.as_mut());
+    let phased_ref = ctx.list_sites && usual_phase(&samples, sparse.as_ref());
     Ok(ParsedLine {
         number,
         site,
@@ -250,31 +262,15 @@ const fn usual_ref(phased: bool) -> &'static str {
     if phased { "0|0" } else { "0/0" }
 }
 
-/// Whether most plain hom-ref cells are `0|0`. Fixed cells that are spelled the other way are added
-/// to `sparse`, whose samples are looked at one by one.
-fn usual_phase(samples: &SampleCells<'_>, sparse: Option<&mut SparseLine>) -> bool {
-    match samples {
-        SampleCells::Split(cells) => {
+/// Whether the plain hom-ref cells of a line, as far as they are not listed in `sparse`, are `0|0`.
+fn usual_phase(samples: &SampleCells<'_>, sparse: Option<&SparseLine>) -> bool {
+    match (samples, sparse) {
+        (_, Some(sparse)) => sparse.evidence.is_phased(),
+        (SampleCells::Split(cells), None) => {
             let count = |gt: &str| cells.iter().filter(|c| c.starts_with(gt)).count();
             count("0|0") > count("0/0")
         }
-        SampleCells::Fixed(tail) => {
-            let cells = || tail.as_bytes().chunks(4);
-            let is = |cell: &[u8], gt: &str| cell.starts_with(gt.as_bytes());
-            let phased = cells().filter(|c| is(c, "0|0")).count();
-            let unphased = cells().filter(|c| is(c, "0/0")).count();
-            if phased > 0
-                && unphased > 0
-                && let Some(sparse) = sparse
-            {
-                let rare = usual_ref(phased <= unphased);
-                let odd = (0_u32..).zip(cells()).filter(|(_, c)| is(c, rare));
-                sparse.others.extend(odd.map(|(sample, _)| sample));
-                sparse.others.sort_unstable();
-            }
-            phased > unphased
-        }
-        SampleCells::Listed(_) => false,
+        _ => false,
     }
 }
 
@@ -291,12 +287,14 @@ fn list_cells(
     if ploidy.is_some() || site.gvcf_non_ref.is_some() || !evidence.is_high_pass() {
         return Ok(None);
     }
+    let Some((cells, ref_phased)) = scan_gt_cells(tail, expected, site.alts.len()) else {
+        return Ok(None);
+    };
     let sparse = SparseLine {
-        evidence,
+        evidence: evidence.with_phased(ref_phased),
         others: Vec::new(),
     };
-    let cells = scan_gt_cells(tail, expected, site.alts.len());
-    Ok(cells.map(|cells| (SampleCells::Listed(cells), sparse)))
+    Ok(Some((SampleCells::Listed { cells, ref_phased }, sparse)))
 }
 
 /// Applies `lines` to one sample, as [`process_batch`] does for all of them.
@@ -473,7 +471,8 @@ fn try_fast_sample(
 
     let hom_ref_copies = match tokens.gt {
         "." | "./." | ".|." => {
-            sink.run.no_call(site, sink.capsule);
+            let phased = tokens.gt == ".|.";
+            sink.run.no_call(site, phased, sink.capsule);
             return Ok(true);
         }
         "0/0" | "0|0" => 2,
@@ -508,7 +507,8 @@ fn try_fast_sample(
         min_dp,
         ploidy_override(site, hom_ref_copies)?,
         mode.options,
-    );
+    )
+    .with_phased(tokens.gt == "0|0");
     sink.run.push_call(site, evidence, sink.capsule, |_| false);
     Ok(true)
 }

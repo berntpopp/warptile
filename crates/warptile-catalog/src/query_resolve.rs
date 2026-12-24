@@ -280,6 +280,7 @@ impl StripeLocus<'_> {
                         dosage: if two_copies { 2 } else { 1 },
                         hom,
                         phased: p.phased.contains(raw),
+                        written_first: false,
                         pass: p.pass.contains(raw),
                         gq,
                         somatic: false,
@@ -328,6 +329,7 @@ impl QueryContext<'_> {
             range: locus.pos..locus.pos.saturating_add(1),
             order,
             only: None,
+            phase: false,
         };
         let Some(mut scan) = StripeScan::load(*self, locus.window, stripe, &request)? else {
             return Ok(());

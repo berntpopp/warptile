@@ -4,6 +4,7 @@
 
 mod encode;
 mod index;
+mod phase;
 mod reader;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,7 @@ use warptile_core::{
 pub use self::encode::encode_pgen_genotypes;
 use self::encode::{encode_pgen_variant_record, sample_id_byte_width};
 pub use self::index::PgenIndex;
+pub use self::phase::{PgenHetPhase, encode_pgen_phased_genotypes};
 pub use self::reader::{
     decode_pgen_variant_dosages, decode_pgen_variant_sparse, parse_pgen_header,
 };
