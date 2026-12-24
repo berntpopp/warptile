@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 pub mod analytics;
+mod analytics_covariates;
+mod analytics_linalg;
 mod analytics_matmul;
 mod analytics_sites;
 mod analytics_stats;
@@ -14,6 +16,7 @@ mod blob_pack_rewrite;
 mod catalog_meta;
 mod columns;
 pub mod compactor;
+mod conditional_put;
 pub mod deletion_vectors;
 pub mod engine;
 mod engine_admin;
@@ -63,6 +66,7 @@ mod tile_range_query;
 mod window_summary;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
+pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_matmul::{
     BatchPrsOutput, BatchPrsTraitSpec, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult,
     PrsOptions,

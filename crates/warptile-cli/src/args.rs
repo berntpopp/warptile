@@ -48,7 +48,7 @@ pub enum Command {
     Bench(BenchArgs),
     /// Compute compressive multi-trait batch Polygenic Risk Scores (`X · W`) over `.wtl` tiles.
     Prs(crate::args_analytics::PrsArgs),
-    /// Compute compressive multi-trait GWAS sufficient statistics (`X^T · Y`) over `.wtl` tiles.
+    /// Regress quantitative traits on the dosage of every allele, optionally with covariates.
     Gwas(crate::args_analytics::GwasArgs),
 }
 
