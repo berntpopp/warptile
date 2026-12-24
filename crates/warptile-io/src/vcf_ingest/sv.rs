@@ -29,7 +29,7 @@ pub(super) fn is_symbolic_sv_alt(alt: &str) -> bool {
 /// Normalizes a `VCF` `ALT` token to canonical bytes while preserving exact mate-contig name
 /// casing inside `VCFv4.2`–`v4.5` breakend (`BND`) brackets (e.g., `g]chr1_Alt:100]` ->
 /// `G]chr1_Alt:100]`).
-pub(super) fn normalize_alt_bytes(alt_str: &str) -> Vec<u8> {
+pub(crate) fn normalize_alt_bytes(alt_str: &str) -> Vec<u8> {
     if alt_str.starts_with('<') || alt_str == "*" {
         return alt_str.as_bytes().to_vec();
     }

@@ -14,6 +14,7 @@ use super::sv::{
     is_symbolic_sv_alt, normalize_alt_bytes,
 };
 use crate::contig::ContigRegistry;
+use crate::site_list::ListedSite;
 
 /// Sequential state across the lines of one file: contig order, co-located line tagging, and the
 /// furthest position covered so far.
@@ -135,6 +136,28 @@ impl SiteContext {
     /// `true` when the line only asserts reference (`ALT=.` or nothing but `<NON_REF>`/`<*>`).
     pub(super) fn is_reference_only(&self) -> bool {
         self.real_alts.is_empty()
+    }
+
+    /// `true` for the reference block of a gVCF, as opposed to a single site without `ALT`.
+    pub(super) const fn is_block_record(&self) -> bool {
+        self.real_alts.is_empty() && (self.info_end.is_some() || !self.alts.is_empty())
+    }
+
+    /// The fixed columns for the site list, with the alleles in the order their numbers have in
+    /// records.
+    pub(super) fn listed(&self, phased_ref: bool) -> ListedSite {
+        let alts = self.real_alts.iter().chain(&self.gvcf_non_ref);
+        ListedSite {
+            contig: self.contig,
+            pos_0based: self.pos_0based,
+            record_id: self.record_id.clone(),
+            ref_bases: String::from_utf8_lossy(&self.ref_bases).into_owned(),
+            alts: alts.cloned().map(Some).collect(),
+            qual: self.qual,
+            filter: (!self.filter.is_empty()).then(|| self.filter.join(";")),
+            end: self.info_end,
+            phased_ref,
+        }
     }
 
     /// `SVLEN` of the 1-based allele `alt`; a single value applies to every allele.

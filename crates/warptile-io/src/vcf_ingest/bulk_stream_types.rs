@@ -27,6 +27,10 @@ pub struct StreamingBulkConfig {
     /// Emit windows of genotype-only lines as [`WindowFactChunk::columns_by_stripe_window`].
     /// Applies to germline autosomal data in profiles without capsules. Defaults to `false`.
     pub columnar: bool,
+    /// Identifier for a shared list of the file's lines ([`StreamingBulkOutput::site_list`]).
+    /// Capsules then hold the exact genotype of their sample at every line. Has no effect in
+    /// profiles without capsules. Defaults to `None`.
+    pub site_list: Option<u64>,
 }
 
 impl Default for StreamingBulkConfig {
@@ -36,6 +40,7 @@ impl Default for StreamingBulkConfig {
             raw_sections_for_pack: true,
             storage_profile: StorageProfile::ClinicalDual,
             columnar: false,
+            site_list: None,
         }
     }
 }
@@ -134,6 +139,8 @@ pub struct StreamingBulkOutput {
     pub capsules: Vec<StreamedCapsule>,
     /// Deduplicated cohort variant sites collected via [`warptile_core::AlleleUidHashSet`].
     pub unique_sites: Vec<CohortVariantSite>,
+    /// Encoded [`crate::SiteList`] of the file, if one was asked for.
+    pub site_list: Option<Vec<u8>>,
     /// Total number of [`WindowFactChunk`] callbacks emitted.
     pub chunks_emitted: usize,
     /// Total variant records across all samples and windows.

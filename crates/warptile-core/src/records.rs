@@ -137,6 +137,10 @@ pub struct RefBlockAttrs {
     /// The block asserts callability only at positions that carry a record in the source cohort
     /// `VCF`; the bases between those records are unknown, not reference.
     pub sites_only: bool,
+    /// The block stands for calls at lines of the capsule's site list, which holds them exactly.
+    /// Blocks without this mark are reference blocks of the source file.
+    #[serde(default)]
+    pub listed: bool,
 }
 
 /// Half-open `[start_0based, end_0based_excl)` reblocked `<*>` `FORMAT/LEN` reference interval.

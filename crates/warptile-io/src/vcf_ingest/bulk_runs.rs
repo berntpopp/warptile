@@ -63,6 +63,7 @@ impl RefEvidence {
                 missing: self.missing,
                 ploidy: self.ploidy,
                 sites_only: false,
+                listed: false,
             },
         }
     }
@@ -97,18 +98,27 @@ enum RunState {
 pub(super) struct CallabilityRun {
     /// Whether gaps between consecutive record sites may be bridged.
     pub(super) bridge: bool,
+    /// Whether the lines are numbered in a site list, so that blocks made of calls are marked.
+    listed: bool,
     state: RunState,
     /// Contig and exclusive end of the sample's furthest reaching deletion so far.
     deleted_until: Option<(ContigId, u32)>,
 }
 
 impl CallabilityRun {
-    pub(super) const fn bridging() -> Self {
+    pub(super) const fn bridging(listed: bool) -> Self {
         Self {
             bridge: true,
+            listed,
             state: RunState::Stopped,
             deleted_until: None,
         }
+    }
+
+    /// Marks a block made of calls, see [`RefBlockAttrs::listed`].
+    pub(super) const fn marked(self, mut block: ReferenceBlockInterval) -> ReferenceBlockInterval {
+        block.attrs.listed = self.listed;
+        block
     }
 
     pub(super) const fn stop(&mut self) {
@@ -140,9 +150,11 @@ impl CallabilityRun {
         };
         for &pos in site.call_positions.iter().filter(|&&p| p < end) {
             if contig == site.contig {
-                capsule
-                    .ref_blocks
-                    .push(uncallable_block(contig, pos, pos.saturating_add(1)));
+                capsule.ref_blocks.push(self.marked(uncallable_block(
+                    contig,
+                    pos,
+                    pos.saturating_add(1),
+                )));
             }
         }
     }
@@ -170,7 +182,7 @@ impl CallabilityRun {
                 let end = pos.saturating_add(1);
                 capsule
                     .ref_blocks
-                    .push(evidence.block(site.contig, pos, end));
+                    .push(self.marked(evidence.block(site.contig, pos, end)));
             }
         }
     }
@@ -190,7 +202,7 @@ impl CallabilityRun {
             let end = site.pos_0based.saturating_add(1);
             capsule
                 .ref_blocks
-                .push(evidence.block(site.contig, site.pos_0based, end));
+                .push(self.marked(evidence.block(site.contig, site.pos_0based, end)));
             self.state = RunState::Sites(site.site_ordinal);
         } else {
             self.stop();
@@ -224,19 +236,20 @@ impl CallabilityRun {
     ) {
         // Blocks of a multi-sample or all-sites file merge when they touch; the blocks of a gVCF
         // are kept as written.
-        let is_block_record = site.info_end.is_some() || !site.alts.is_empty();
+        let is_block_record = site.is_block_record();
         if !is_block_record
             && self.state != RunState::Stopped
             && let Some(prev) = capsule.ref_blocks.last_mut()
             && matches_evidence(prev, site, evidence)
             && !prev.attrs.sites_only
+            && prev.attrs.listed == self.listed
             && prev.end_0based_excl >= site.pos_0based
         {
             widen(prev, end, evidence);
         } else {
-            capsule
-                .ref_blocks
-                .push(evidence.block(site.contig, site.pos_0based, end));
+            let mut block = evidence.block(site.contig, site.pos_0based, end);
+            block.attrs.listed = self.listed && !is_block_record;
+            capsule.ref_blocks.push(block);
         }
         self.state = RunState::Contiguous;
     }
@@ -250,7 +263,10 @@ impl CallabilityRun {
         let Some(prev) = capsule.ref_blocks.last_mut() else {
             return false;
         };
-        if self.state == RunState::Stopped || !matches_evidence(prev, site, evidence) {
+        if self.state == RunState::Stopped
+            || prev.attrs.listed != self.listed
+            || !matches_evidence(prev, site, evidence)
+        {
             return false;
         }
         let gap = site.pos_0based > prev.end_0based_excl;

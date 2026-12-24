@@ -338,17 +338,20 @@ pub(crate) fn encode_ref_blocks_v2(
 }
 
 /// Packs block attributes: bits `0..=2` missing quality, `3..=4` ploidy (`0` = unset, else
-/// copies + 1), `5` evidence only at source records.
+/// copies + 1), `5` evidence only at source records, `6` made of listed lines.
 const fn ref_attr_byte(attrs: RefBlockAttrs) -> u8 {
     let ploidy = match attrs.ploidy {
         None => 0,
         Some(p) => p.copy_count() + 1,
     };
-    attrs.missing.bits() | (ploidy << 3) | ((attrs.sites_only as u8) << 5)
+    attrs.missing.bits()
+        | (ploidy << 3)
+        | ((attrs.sites_only as u8) << 5)
+        | ((attrs.listed as u8) << 6)
 }
 
 fn decode_ref_attr(byte: u8) -> Result<RefBlockAttrs, CoreError> {
-    if byte & 0xC0 != 0 {
+    if byte & 0x80 != 0 {
         return Err(CoreError::Codec(format!(
             "invalid ref-block attributes {byte:#04x}"
         )));
@@ -361,6 +364,7 @@ fn decode_ref_attr(byte: u8) -> Result<RefBlockAttrs, CoreError> {
         missing: MissingQuality::from_bits_truncate(byte & 0x07),
         ploidy,
         sites_only: byte & 0x20 != 0,
+        listed: byte & 0x40 != 0,
     })
 }
 

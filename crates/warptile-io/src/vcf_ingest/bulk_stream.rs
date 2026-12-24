@@ -14,7 +14,7 @@ use std::io::BufRead;
 use std::path::Path;
 
 use rayon::prelude::*;
-use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter};
+use warptile_capsule::{HeaderTemplateStore, SiteCalls, WarpCapsuleData, WarpCapsuleWriter};
 use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls};
 use warptile_core::{
     CoreError, EnvelopeCryptor, GlobalSubjectId, PartitionKind, StorageProfile, SubjectStripeId,
@@ -37,6 +37,7 @@ use super::site::IngestStreamState;
 use super::site_index::SiteIndex;
 use super::source::VariantSource;
 use crate::contig::ContigRegistry;
+use crate::site_list::SiteListBuilder;
 
 const fn resolve_storage_profile(
     options_profile: StorageProfile,
@@ -82,6 +83,7 @@ struct StreamChunkState {
     total_records: usize,
     total_ref_blocks: usize,
     columns: ColumnQueue,
+    site_list: Option<SiteListBuilder>,
 }
 
 impl StreamChunkState {
@@ -108,7 +110,7 @@ impl StreamChunkState {
         Self {
             capsules,
             chunk_buffers,
-            run_states: vec![CallabilityRun::bridging(); n],
+            run_states: vec![CallabilityRun::bridging(false); n],
             callsets_meta,
             sites: SiteIndex::default(),
             spillover: BTreeMap::new(),
@@ -123,6 +125,16 @@ impl StreamChunkState {
             total_records: 0,
             total_ref_blocks: 0,
             columns: ColumnQueue::default(),
+            site_list: None,
+        }
+    }
+
+    /// Numbers the lines of the file, and lets the capsules refer to them.
+    fn enable_site_list(&mut self, list_id: u64) {
+        self.site_list = Some(SiteListBuilder::new(list_id));
+        self.run_states.fill(CallabilityRun::bridging(true));
+        for (_, capsule) in &mut self.capsules {
+            capsule.site_calls = Some(SiteCalls::new(list_id));
         }
     }
 
@@ -303,10 +315,21 @@ impl StreamChunkState {
     }
 
     fn finalize(
-        self,
+        mut self,
         cryptor: Option<&dyn EnvelopeCryptor>,
     ) -> Result<StreamingBulkOutput, CoreError> {
         let unique_sites = self.sites.into_sites();
+        let site_list = if let Some(list) = self.site_list {
+            for (_, capsule) in &mut self.capsules {
+                if let Some(calls) = &mut capsule.site_calls {
+                    calls.finish(list.lines())?;
+                }
+            }
+            let callsets = self.callsets_meta.iter().map(|m| m.callset_id).collect();
+            Some(list.finish(&callsets)?)
+        } else {
+            None
+        };
         let capsules: Vec<StreamedCapsule> = if self.storage_profile.is_locus_only() {
             Vec::new()
         } else {
@@ -328,6 +351,7 @@ impl StreamChunkState {
             callsets_meta: self.callsets_meta,
             capsules,
             unique_sites,
+            site_list,
             chunks_emitted: self.chunks_emitted,
             total_records: self.total_records,
             total_ref_blocks: self.total_ref_blocks,
@@ -436,11 +460,16 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     if list_cells {
         state.enable_columns()?;
     }
+    let list_sites = config.site_list.filter(|_| !profile.is_locus_only());
+    if let Some(list_id) = list_sites {
+        state.enable_site_list(list_id);
+    }
     let ctx = LineContext {
         options: &options,
         header: &header,
         unit: source.unit(),
         list_cells,
+        list_sites: list_sites.is_some(),
     };
     let run = |on_chunk: &mut dyn FnMut(WindowFactChunk) -> Result<(), CoreError>| {
         run_stream(source, state, ctx, contigs, cryptor, on_chunk)
@@ -463,6 +492,9 @@ fn run_stream(
     let mut stream_state = IngestStreamState::default();
     for_each_batch(source, |batch| {
         let mut rest = parse_batch(batch.lines(), ctx, &mut stream_state, contigs)?;
+        if let Some(list) = &mut state.site_list {
+            rest.iter_mut().try_for_each(|line| line.list_in(list))?;
+        }
         while let Some(first) = rest.first() {
             let window = line_window(first);
             if let Some(contig_end) = state.needs_flush_before(window) {

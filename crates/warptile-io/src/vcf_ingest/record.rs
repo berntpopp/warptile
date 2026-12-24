@@ -146,7 +146,7 @@ fn emit_pure_ref_block(
     if !fields.gt.is_called_ref_only() {
         // Kept in the capsule so an export reproduces the no-call block.
         sink.run.stop();
-        sink.capsule.ref_blocks.push(ReferenceBlockInterval {
+        let mut block = ReferenceBlockInterval {
             contig: site.contig,
             start_0based: site.pos_0based,
             end_0based_excl,
@@ -157,7 +157,11 @@ fn emit_pure_ref_block(
                 missing: warptile_core::MissingQuality::of(fields.gq, fields.min_depth()),
                 ..RefBlockAttrs::default()
             },
-        });
+        };
+        if !site.is_block_record() {
+            block = sink.run.marked(block);
+        }
+        sink.capsule.ref_blocks.push(block);
         return Ok(());
     }
     // Callers write diploid `0/0` blocks on sex chromosomes whatever the karyotype, so only a

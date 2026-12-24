@@ -47,11 +47,13 @@ fn missing_quality_and_block_attributes_survive_both_modes() {
             missing: MissingQuality::GQ | MissingQuality::DP,
             ploidy: Some(PloidyException::Haploid),
             sites_only: true,
+            listed: true,
         },
         RefBlockAttrs {
             missing: MissingQuality::DP,
             ploidy: Some(PloidyException::ZeroCopy),
             sites_only: false,
+            listed: false,
         },
     ];
     for (i, attrs) in (0_u32..).zip(all_attrs) {

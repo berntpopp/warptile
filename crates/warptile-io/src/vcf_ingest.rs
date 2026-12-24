@@ -28,6 +28,7 @@ pub use self::bulk_stream::{
 };
 pub use self::collapse::collapse_hom_ref_blocks;
 pub use self::spool::{SpooledCallsets, spool_vcf_or_bcf_path};
+pub(crate) use self::sv::normalize_alt_bytes;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Cursor, Read};
