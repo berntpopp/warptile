@@ -94,6 +94,13 @@ pub struct SitePlane {
     gq_bins: Vec<u8>,
 }
 
+/// Tests members of a set of `count` carriers for membership in its subset `plane`.
+fn membership(plane: &Bitmap, count: u64) -> impl Fn(u32) -> bool {
+    let all = plane.cardinality() == count;
+    let none = plane.is_empty();
+    move |raw| all || (!none && plane.contains(raw))
+}
+
 impl SitePlane {
     /// Creates a validated site plane. `gq_bins` must be empty or rank-aligned with `carriers`
     /// (all `0..=15`, or all `16..=31` for the legacy `GQ` scale); bins are dropped for Common sites, which do not store `GQ`.
@@ -215,16 +222,24 @@ impl SitePlane {
     /// # Errors
     /// Returns [`CoreError::Codec`] if the site is empty or has `>= 512` carriers.
     pub fn to_rare_entry(&self) -> Result<RareSiteEntry, CoreError> {
-        let mut calls = Vec::with_capacity(usize::try_from(self.k_stripe()).unwrap_or(0));
-        for (rank, raw) in self.carriers.iter().enumerate() {
+        let members = self.carriers.to_vec();
+        // Most planes hold all carriers or none, which needs no lookup per carrier.
+        let count = self.k_stripe();
+        let (hom_alt, phased, pass) = (
+            membership(&self.hom_alt, count),
+            membership(&self.phased, count),
+            membership(&self.pass, count),
+        );
+        let mut calls = Vec::with_capacity(members.len());
+        for (rank, raw) in members.into_iter().enumerate() {
             let id = u16::try_from(raw)
                 .map_err(|_| CoreError::Codec("rare subject id overflow".to_owned()))?;
             let bin = self.gq_bins.get(rank).copied().unwrap_or(0);
             calls.push(RareCarrierCall {
                 subject: LocalSubjectId(id),
-                hom_alt: self.hom_alt.contains(raw),
-                phased: self.phased.contains(raw),
-                pass: self.pass.contains(raw),
+                hom_alt: hom_alt(raw),
+                phased: phased(raw),
+                pass: pass(raw),
                 gq: dequantize_gq(bin),
             });
         }

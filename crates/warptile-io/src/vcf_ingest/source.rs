@@ -3,7 +3,8 @@
 
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
+use std::num::NonZero;
 use std::path::Path;
 
 use noodles::vcf::variant::RecordBuf;
@@ -19,8 +20,10 @@ use warptile_core::CoreError;
 use super::MAX_VCF_HEADER_BYTES;
 use super::io_helpers::{read_bcf_header_with_raw, read_bounded_header_string};
 
-/// Number of data lines batched per `rayon` parallel dispatch.
-pub(super) const LINE_BATCH_SIZE: usize = 64;
+/// Number of data lines batched per `rayon` parallel dispatch, unless they are long.
+const LINE_BATCH_SIZE: usize = 256;
+/// Text size at which a batch is complete with fewer lines.
+const LINE_BATCH_BYTES: usize = 1024 * 1024;
 
 /// Longest accepted `VCF` line or `BCF` record (`1 GiB`, about 10 million genotype columns).
 /// Buffers grow with the bytes actually read, so a forged length does not allocate this much.
@@ -84,8 +87,8 @@ pub(super) struct VariantSource<'r> {
 }
 
 enum Body<'r> {
-    Text(Box<dyn BufRead + 'r>),
-    Bcf(Box<dyn Read + 'r>),
+    Text(Box<dyn BufRead + Send + 'r>),
+    Bcf(Box<dyn Read + Send + 'r>),
 }
 
 impl<'r> VariantSource<'r> {
@@ -138,11 +141,14 @@ impl<'r> VariantSource<'r> {
             .read_to_end(&mut magic)
             .map_err(io_err)?;
         file.rewind().map_err(io_err)?;
-        let inner = bgzf::io::MultithreadedReader::new(file);
+        // One worker inflates about 1 GB of text per second, which the parser can outrun.
+        let cores = std::thread::available_parallelism().map_or(1, NonZero::get);
+        let workers = NonZero::new(cores.div_ceil(2).min(4)).unwrap_or(NonZero::<usize>::MIN);
+        let inner = bgzf::io::MultithreadedReader::with_worker_count(workers, file);
         if magic == b"BCF" {
             Self::from_bcf(inner)
         } else {
-            Self::from_vcf(BufReader::with_capacity(256 * 1024, inner))
+            Self::from_vcf(inner)
         }
     }
 
@@ -150,7 +156,7 @@ impl<'r> VariantSource<'r> {
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for an oversized or malformed header.
-    pub(super) fn from_vcf<R: BufRead + 'r>(reader: R) -> Result<Self, CoreError> {
+    pub(super) fn from_vcf<R: BufRead + Send + 'r>(reader: R) -> Result<Self, CoreError> {
         let mut vcf_reader = vcf::io::Reader::new(reader);
         let raw_header = read_bounded_header_string(
             vcf_reader.header_reader(),
@@ -173,7 +179,7 @@ impl<'r> VariantSource<'r> {
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for an oversized or malformed header.
-    pub(super) fn from_bcf<R: Read + 'r>(reader: R) -> Result<Self, CoreError> {
+    pub(super) fn from_bcf<R: Read + Send + 'r>(reader: R) -> Result<Self, CoreError> {
         let mut bcf_reader = bcf::io::Reader::from(reader);
         let (raw_header, header) = read_bcf_header_with_raw(&mut bcf_reader)?;
         Ok(Self {
@@ -199,7 +205,8 @@ impl<'r> VariantSource<'r> {
     pub(super) fn next_batch(&mut self, batch: &mut LineBatch) -> Result<bool, CoreError> {
         batch.len = 0;
         let unit = self.unit();
-        while batch.len < LINE_BATCH_SIZE {
+        let mut bytes = 0_usize;
+        while batch.len < LINE_BATCH_SIZE && bytes < LINE_BATCH_BYTES {
             let Some(slot) = batch.next_slot() else {
                 break;
             };
@@ -215,6 +222,7 @@ impl<'r> VariantSource<'r> {
                 break;
             }
             if !slot.text.is_empty() {
+                bytes = bytes.saturating_add(slot.text.len());
                 batch.len = batch.len.saturating_add(1);
             }
         }
@@ -223,25 +231,51 @@ impl<'r> VariantSource<'r> {
 }
 
 fn read_text_line(reader: &mut dyn BufRead, line: &mut String) -> Result<bool, CoreError> {
-    let n = reader
-        .take(MAX_RECORD_BYTES)
-        .read_line(line)
-        .map_err(|e| CoreError::Codec(format!("cannot read line: {e}")))?;
-    if n == 0 {
+    let failed = |e: &dyn std::fmt::Display| CoreError::Codec(format!("cannot read line: {e}"));
+    let mut bytes = std::mem::take(line).into_bytes();
+    bytes.clear();
+    loop {
+        let input = match reader.fill_buf() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            input => input.map_err(|e| failed(&e))?,
+        };
+        let end = newline_end(input);
+        let taken = input.get(..end.unwrap_or(input.len())).unwrap_or(input);
+        bytes.extend_from_slice(taken);
+        let count = taken.len();
+        reader.consume(count);
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) >= MAX_RECORD_BYTES {
+            return Err(CoreError::Codec(format!(
+                "line exceeds {MAX_RECORD_BYTES} bytes"
+            )));
+        }
+        if end.is_some() || count == 0 {
+            break;
+        }
+    }
+    if bytes.is_empty() {
         return Ok(false);
     }
-    if u64::try_from(n).unwrap_or(u64::MAX) >= MAX_RECORD_BYTES {
-        return Err(CoreError::Codec(format!(
-            "line exceeds {MAX_RECORD_BYTES} bytes"
-        )));
-    }
-    line.truncate(line.trim_end_matches(['\r', '\n']).len());
+    while bytes.pop_if(|b| matches!(b, b'\r' | b'\n')).is_some() {}
+    *line = String::from_utf8(bytes).map_err(|e| failed(&e.utf8_error()))?;
     if line.starts_with('#') {
         return Err(CoreError::Codec(
             "header line after the first record".to_owned(),
         ));
     }
     Ok(true)
+}
+
+/// Position after the first newline. Whole blocks are compared at once, which vectorises.
+fn newline_end(bytes: &[u8]) -> Option<usize> {
+    let has_newline = |block: &[u8; 64]| {
+        let any = block.iter().fold(0, |any, b| any | u8::from(*b == b'\n'));
+        any != 0
+    };
+    let skipped = bytes.as_chunks().0.iter().take_while(|b| !has_newline(b));
+    let skipped = skipped.count() * 64;
+    let at = bytes.get(skipped..)?.iter().position(|b| *b == b'\n')?;
+    Some(skipped + at + 1)
 }
 
 /// Reads one `BCF` record and renders it as a `VCF` line.
@@ -441,5 +475,34 @@ fn push_genotype(out: &mut String, gt: &Genotype) {
             });
         }
         push_opt(out, allele.position().as_ref());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_are_split_at_every_length_and_buffer_size() {
+        let lengths = [1_usize, 2, 63, 64, 65, 127, 128, 129, 300];
+        let text: String = lengths
+            .iter()
+            .map(|n| "x".repeat(*n) + if n % 2 == 0 { "\n" } else { "\r\n" })
+            .collect();
+        for capacity in [1, 7, 64, 100, 4096] {
+            for text in [text.as_str(), text.trim_end()] {
+                let mut reader = BufReader::with_capacity(capacity, text.as_bytes());
+                let mut line = String::from("old");
+                for n in lengths {
+                    assert!(read_text_line(&mut reader, &mut line).unwrap());
+                    assert_eq!(line, "x".repeat(n), "buffer {capacity}");
+                }
+                assert!(!read_text_line(&mut reader, &mut line).unwrap());
+            }
+        }
+        let mut invalid = &b"ab\xff\n"[..];
+        let err = read_text_line(&mut invalid, &mut String::new()).unwrap_err();
+        assert!(err.to_string().contains("cannot read line"), "{err}");
     }
 }

@@ -123,6 +123,7 @@ fn push_cell(cells: &mut Vec<GtCell>, sample: u32, cell: &[u8], last: u8) -> Opt
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

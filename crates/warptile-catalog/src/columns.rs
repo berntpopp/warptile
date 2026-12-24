@@ -140,6 +140,32 @@ impl ColumnarWindow {
     }
 }
 
+/// `facts` of one stripe in their natural order.
+///
+/// Facts are large, so small keys are sorted in their place; whole facts are compared only where
+/// the keys are equal.
+pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
+    // Kind, subject, modality and start, in the order in which `Fact` compares them.
+    let key = |fact: &Fact| {
+        let (kind, start) = match fact {
+            // These two do not start with a subject.
+            Fact::Call(_) => return 0,
+            Fact::Cover(_) => return 6 << 60,
+            Fact::Band(b) => (1_u64, b.start_0based),
+            Fact::Star(s) => (2, s.start_0based),
+            Fact::Witness(_) => (3, 0),
+            Fact::Ploidy(p) => (4, p.start_0based),
+            Fact::Run(r) => (5, r.start_0based),
+        };
+        let local = u64::from(fact.subject().local_id().0);
+        let modality = u64::from(fact.modality().as_u8());
+        kind << 60 | local << 40 | modality << 32 | u64::from(start)
+    };
+    let mut order: Vec<(u64, &Fact)> = facts.iter().map(|f| (key(f), f)).collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, f)| *f).collect()
+}
+
 /// Local ids of everybody who carries an allele of `columns`.
 pub(crate) fn carrier_set(columns: &[CallColumn]) -> Bitmap {
     let mut words = vec![0_u64; 1024];
@@ -152,10 +178,96 @@ pub(crate) fn carrier_set(columns: &[CallColumn]) -> Bitmap {
             *word |= 1 << (id & 63);
         }
     }
-    let has = |id: &u16| {
-        let word = words.get(usize::from(id >> 6)).copied().unwrap_or(0);
-        (word >> (id & 63)) & 1 == 1
-    };
-    let ids: Vec<u16> = (0..=u16::MAX).filter(has).collect();
+    let mut ids: Vec<u16> = Vec::new();
+    for (base, word) in (0..=u16::MAX).step_by(64).zip(words) {
+        if word != 0 {
+            ids.extend(
+                (0..64)
+                    .filter(|bit| (word >> bit) & 1 == 1)
+                    .map(|bit| base | bit),
+            );
+        }
+    }
     bitmap_from_u16s(&ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use warptile_core::{CallabilityBand, ContigId};
+
+    use super::*;
+    use crate::facts::{BandFact, CoverFact, PloidyFact, StarFact};
+    use crate::facts_star::explicit_star_origin;
+
+    #[test]
+    fn keys_sort_like_facts() {
+        let mut facts = Vec::new();
+        for n in 0..4_000_u32 {
+            // Few distinct values, so that all fields get to decide.
+            let digit =
+                |step: u32, base: u32| n.wrapping_mul(2_654_435_761).rotate_left(step) % base;
+            let subject = GlobalSubjectId(u64::from(digit(3, 5)) + (7 << 16));
+            let modality = match digit(7, 2) {
+                0 => ModalitySlot::HiFiWgs,
+                _ => ModalitySlot::SrsWgs,
+            };
+            let (start_0based, end_0based_excl) = (digit(11, 4), 10 + digit(13, 3));
+            let band = BandFact {
+                subject,
+                modality,
+                start_0based,
+                end_0based_excl,
+                band: match digit(17, 2) {
+                    0 => CallabilityBand::Band0Uncallable,
+                    _ => CallabilityBand::Band3HighPass,
+                },
+            };
+            facts.push(match digit(19, 5) {
+                0 => Fact::Band(band),
+                1 => Fact::Run(band),
+                2 => Fact::Cover(CoverFact::new(
+                    SubjectStripeId(7),
+                    modality,
+                    start_0based,
+                    end_0based_excl,
+                )),
+                3 => Fact::Ploidy(PloidyFact {
+                    subject,
+                    modality,
+                    start_0based,
+                    end_0based_excl,
+                    copies: 1,
+                }),
+                _ => Fact::Star(StarFact {
+                    subject,
+                    modality,
+                    start_0based,
+                    end_0based_excl,
+                    is_hom: digit(23, 2) == 0,
+                    origin_allele: explicit_star_origin(ContigId(1), digit(29, 3)),
+                }),
+            });
+        }
+        let keyed = in_fact_order(&facts);
+        facts.sort_unstable();
+        assert_eq!(keyed, facts);
+    }
+
+    #[test]
+    fn carriers_of_all_columns_are_found() {
+        let column = |ids: &[u16]| CallColumn {
+            allele_uid: explicit_star_origin(ContigId(1), 1),
+            pass: true,
+            carriers: ids
+                .iter()
+                .map(|id| Carrier::new(LocalSubjectId(*id), false, false, true))
+                .collect(),
+        };
+        let set = carrier_set(&[
+            column(&[0, 63, 64, 65_535]),
+            column(&[63, 1_000]),
+            column(&[]),
+        ]);
+        assert_eq!(set.to_vec(), [0, 63, 64, 1_000, 65_535]);
+    }
 }

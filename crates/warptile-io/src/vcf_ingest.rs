@@ -14,6 +14,7 @@ mod columns;
 mod fields;
 mod gt_cells;
 mod io_helpers;
+mod pipeline;
 mod record;
 mod site;
 mod source;
@@ -116,7 +117,7 @@ pub struct IngestedCallset {
 /// # Errors
 /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on parse, bounded header, or
 /// serialization failures.
-pub fn ingest_vcf_reader<R: BufRead>(
+pub fn ingest_vcf_reader<R: BufRead + Send>(
     reader: R,
     options: &VcfIngestOptions,
     header_store: &mut HeaderTemplateStore,
@@ -132,7 +133,7 @@ pub fn ingest_vcf_reader<R: BufRead>(
 ///
 /// # Errors
 /// Propagates [`ingest_vcf_reader`] errors.
-pub fn ingest_vcf_reader_collapsing<R: BufRead>(
+pub fn ingest_vcf_reader_collapsing<R: BufRead + Send>(
     reader: R,
     options: &VcfIngestOptions,
     header_store: &mut HeaderTemplateStore,
@@ -142,7 +143,7 @@ pub fn ingest_vcf_reader_collapsing<R: BufRead>(
     ingest_vcf_reader_inner(reader, options, true, header_store, contigs, cryptor)
 }
 
-fn ingest_vcf_reader_inner<R: BufRead>(
+fn ingest_vcf_reader_inner<R: BufRead + Send>(
     reader: R,
     options: &VcfIngestOptions,
     collapse_hom_ref: bool,
@@ -201,7 +202,7 @@ pub fn ingest_vcf_str_collapsing(
 /// # Errors
 /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on `BCF` header/record parse or
 /// serialization failures.
-pub fn ingest_bcf_reader<R: Read>(
+pub fn ingest_bcf_reader<R: Read + Send>(
     reader: R,
     options: &VcfIngestOptions,
     header_store: &mut HeaderTemplateStore,
@@ -216,7 +217,7 @@ pub fn ingest_bcf_reader<R: Read>(
 ///
 /// # Errors
 /// Propagates [`ingest_bcf_reader`] errors.
-pub fn ingest_bcf_reader_collapsing<R: Read>(
+pub fn ingest_bcf_reader_collapsing<R: Read + Send>(
     reader: R,
     options: &VcfIngestOptions,
     header_store: &mut HeaderTemplateStore,
@@ -226,7 +227,7 @@ pub fn ingest_bcf_reader_collapsing<R: Read>(
     ingest_bcf_reader_inner(reader, options, true, header_store, contigs, cryptor)
 }
 
-fn ingest_bcf_reader_inner<R: Read>(
+fn ingest_bcf_reader_inner<R: Read + Send>(
     reader: R,
     options: &VcfIngestOptions,
     collapse_hom_ref: bool,

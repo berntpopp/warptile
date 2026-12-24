@@ -76,12 +76,12 @@ impl PbwtState {
 
     fn load_site(&mut self, carriers: &Bitmap, hom_alt: &Bitmap) {
         self.bits.fill(0);
-        for s in carriers.iter() {
+        for s in carriers.to_vec() {
             if s < self.universe {
                 set_word_bit(&mut self.bits, s);
             }
         }
-        for s in hom_alt.iter() {
+        for s in hom_alt.to_vec() {
             if s < self.universe {
                 set_word_bit(&mut self.bits, self.universe + s);
             }
@@ -316,7 +316,7 @@ pub(super) fn decode_pbwt_runs(
 
 fn pack_rank_subset(carriers: &Bitmap, plane: &Bitmap, carrier_count: usize) -> Vec<u8> {
     let mut plane_words = [0_u64; STRIPE_WORDS];
-    for s in plane.iter() {
+    for s in plane.to_vec() {
         set_word_bit(&mut plane_words, s);
     }
     let rank_bytes = carrier_count.div_ceil(8);
@@ -324,7 +324,7 @@ fn pack_rank_subset(carriers: &Bitmap, plane: &Bitmap, carrier_count: usize) -> 
     out.push(SUBSET_RANK_BITS);
     out.resize(1 + rank_bytes, 0);
     if let Some(packed) = out.get_mut(1..) {
-        for (rank, s) in carriers.iter().enumerate() {
+        for (rank, s) in carriers.to_vec().into_iter().enumerate() {
             if get_word_bit(&plane_words, s)
                 && let Some(byte) = packed.get_mut(rank / 8)
             {

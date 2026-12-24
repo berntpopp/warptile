@@ -21,7 +21,7 @@ use warptile_stripe::{
     StarEntry, SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq, quantize_gq,
 };
 
-use crate::columns::{CallColumn, Carrier, ColumnarWindow, carrier_set};
+use crate::columns::{CallColumn, ColumnarWindow, carrier_set, in_fact_order};
 use crate::facts::{
     BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
     copies_to_exception, graph_snarl_window_pos, is_explicit_star,
@@ -223,14 +223,14 @@ pub(crate) fn build_columnar_supertile(
     skip_aux: bool,
 ) -> Result<EncodedStripeTile, CoreError> {
     input.normalize()?;
-    input.facts.sort_unstable();
-    input.facts.dedup();
+    let mut facts = in_fact_order(&input.facts);
+    facts.dedup();
     let columns = Some((input.modality, input.columns.as_slice()));
     let opts = TileBuildOptions {
         compute_planes: false,
         skip_aux,
     };
-    build_tile(window, stripe, generation, columns, &input.facts, opts)
+    build_tile(window, stripe, generation, columns, &facts, opts)
 }
 
 #[expect(
@@ -554,29 +554,36 @@ fn build_tile(
 
 /// Site plane of one column, as built from the equivalent [`CallFact`]s.
 fn column_plane(allele_idx: u32, column: &CallColumn) -> Result<SitePlane, CoreError> {
-    let ids: Vec<u16> = column.carriers.iter().map(|c| c.local().0).collect();
+    let count = column.carriers.len();
+    let mut ids: Vec<u16> = Vec::with_capacity(count);
+    let mut two_copies: Vec<u16> = Vec::new();
+    let mut is_phased: Vec<u16> = Vec::with_capacity(count);
+    for c in &column.carriers {
+        let id = c.local().0;
+        ids.push(id);
+        if c.two_copies() {
+            two_copies.push(id);
+        }
+        if c.is_phased() {
+            is_phased.push(id);
+        }
+    }
     let carriers = bitmap_from_u16s(&ids);
-    let subset = |has: fn(Carrier) -> bool| {
-        let ids: Vec<u16> = column
-            .carriers
-            .iter()
-            .filter(|c| has(**c))
-            .map(|c| c.local().0)
-            .collect();
-        if ids.len() == column.carriers.len() {
+    let subset = |part: &[u16]| {
+        if part.len() == count {
             carriers.clone()
         } else {
-            bitmap_from_u16s(&ids)
+            bitmap_from_u16s(part)
         }
     };
-    let hom_alt = subset(Carrier::two_copies);
-    let phased = subset(Carrier::is_phased);
+    let hom_alt = subset(&two_copies);
+    let phased = subset(&is_phased);
     let pass = if column.pass {
         carriers.clone()
     } else {
         Bitmap::new()
     };
-    let gq_bins = vec![quantize_gq(0); ids.len()];
+    let gq_bins = vec![quantize_gq(0); count];
     SitePlane::new(allele_idx, carriers, hom_alt, phased, pass, gq_bins)
 }
 

@@ -22,8 +22,9 @@ use super::bulk_chunks::extract_cohort_site;
 use super::bulk_parse::{HeaderInfo, info_tags};
 use super::bulk_runs::CallabilityRun;
 use super::io_helpers::init_sample_capsules;
+use super::pipeline::for_each_batch;
 use super::site::IngestStreamState;
-use super::source::{LineBatch, VariantSource};
+use super::source::VariantSource;
 use super::{IngestedCallset, VcfIngestOptions};
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
@@ -91,7 +92,7 @@ impl SpooledCallsets {
     }
 
     fn parse_with_limit(
-        mut source: VariantSource<'_>,
+        source: VariantSource<'_>,
         options: &VcfIngestOptions,
         collapse_hom_ref: bool,
         header_store: &mut HeaderTemplateStore,
@@ -110,14 +111,13 @@ impl SpooledCallsets {
         let mut state = IngestStreamState::default();
         let mut seen = AlleleUidHashSet::default();
         let mut sites = Vec::new();
-        let mut batch = LineBatch::new();
         let ctx = LineContext {
             options,
             header: &header,
             unit: source.unit(),
             list_cells: false,
         };
-        while source.next_batch(&mut batch)? {
+        for_each_batch(source, |batch| {
             let mut lines = parse_batch(batch.lines(), ctx, &mut state, contigs)?;
             if keep_info {
                 for line in &mut lines {
@@ -143,7 +143,8 @@ impl SpooledCallsets {
                     },
                 )?;
             }
-        }
+            Ok(())
+        })?;
         index_sites(&capsules, &mut seen, &mut sites);
         let pending = capsules
             .into_iter()

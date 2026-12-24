@@ -197,23 +197,18 @@ async fn ingest_vcf_bulk_streaming(
                             params.modality,
                             params.partition,
                         )?;
+                        let metas = chunk.callsets_meta.iter().flatten();
                         let created = engine.begin_bulk_window_ingest(
-                            chunk
-                                .callsets_meta
-                                .iter()
-                                .flatten()
-                                .map(StreamedCallsetMeta::as_meta_tuple),
+                            metas.map(StreamedCallsetMeta::as_meta_tuple),
                             SexKaryotype::Unknown,
                         )?;
                         session.insert(created)
                     };
                     sess.record_counts(chunk.record_count, chunk.ref_block_count);
-                    sess.compact_and_upload_columns(
-                        engine,
-                        chunk.columns_by_stripe_window,
-                        chunk.facts_by_stripe_window,
-                    )
-                    .await?;
+                    let columns = chunk.columns_by_stripe_window;
+                    let facts = chunk.facts_by_stripe_window;
+                    sess.compact_and_upload_columns(engine, columns, facts)
+                        .await?;
                     Ok::<(), CoreError>(())
                 })
             })?;

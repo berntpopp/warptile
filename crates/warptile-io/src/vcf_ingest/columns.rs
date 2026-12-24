@@ -210,25 +210,7 @@ pub(super) fn transpose(
         });
     }
 
-    // Samples by the way their calls are stored.
-    let mut replayed = vec![false; slots.slots.len()];
-    let mut no_calls: Vec<(u32, usize)> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        for cell in line.listed_cells().unwrap_or(&[]) {
-            match cell.kind() {
-                GtKind::Diploid { .. } => {}
-                GtKind::Missing => no_calls.push((cell.sample, idx)),
-                GtKind::Other => {
-                    if let Some(slot) = usize::try_from(cell.sample)
-                        .ok()
-                        .and_then(|s| replayed.get_mut(s))
-                    {
-                        *slot = true;
-                    }
-                }
-            }
-        }
-    }
+    let (replayed, mut no_calls) = sort_samples(&lines, slots.slots.len());
     let is_replayed = |sample: u32| {
         let index = usize::try_from(sample).unwrap_or(usize::MAX);
         replayed.get(index).copied().unwrap_or(false)
@@ -240,38 +222,15 @@ pub(super) fn transpose(
     no_calls.sort_unstable();
     let deleted = mark_no_calls_in_deletions(&lines, &no_calls, slots, &mut build);
 
-    let mut record_count = 0_usize;
-    let mut column_of: AlleleUidHashMap<usize> = AlleleUidHashMap::default();
-    let mut has_carrier = AlleleUidHashSet::default();
+    let mut out = Totals::default();
     for line in &lines {
-        for alt in &line.site.precomputed_alts {
-            let pass = line.site.filter.iter().all(|f| f == "PASS");
-            column_of.insert(alt.allele_uid, column_of.len());
-            for b in &mut build {
-                b.columns.push(CallColumn {
-                    allele_uid: alt.allele_uid,
-                    pass,
-                    carriers: Vec::new(),
-                });
-            }
-            let cells = line.listed_cells().unwrap_or(&[]).iter();
-            let calls = cells
-                .filter(|c| !any_replayed || !is_replayed(c.sample))
-                .filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
-            let count = if alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) {
-                add_explicit_stars(calls, line, alt, slots, &mut build)
-            } else {
-                add_carriers(calls, line, alt, window, slots, &mut build)?
-            };
-            record_count = record_count.saturating_add(count);
-            if count > 0 {
-                has_carrier.insert(alt.allele_uid);
-            }
-        }
+        let listed = line.listed_cells().unwrap_or(&[]).iter();
+        let listed = listed.filter(|c| !any_replayed || !is_replayed(c.sample));
+        add_line(line, &listed, window, slots, &mut build, &mut out)?;
     }
 
     let coverage = Coverage::new(&lines);
-    let mut runs = add_runs(
+    out.runs = add_runs(
         &lines,
         &coverage,
         &no_calls,
@@ -279,10 +238,8 @@ pub(super) fn transpose(
         slots,
         &mut build,
     );
-    for sample in (0_u32..)
-        .take(slots.slots.len())
-        .filter(|s| is_replayed(*s))
-    {
+    let samples = (0_u32..).take(slots.slots.len());
+    for sample in samples.filter(|s| is_replayed(*s)) {
         let (Some((index, _)), Some(capsule)) = (slots.get(sample), template(sample)) else {
             continue;
         };
@@ -293,34 +250,14 @@ pub(super) fn transpose(
         if let Some(end) = deleted.get(&(index, capsule.subject)) {
             run.note_deletion(window.contig, *end);
         }
-        let facts = replay(&lines, ctx, sample, capsule, run)?;
-        record_count = record_count.saturating_add(facts.0);
-        runs = runs.saturating_add(facts.1);
-        for (at, fact) in facts.2 {
-            match fact {
-                // Deletions that leave the window were passed on when it was completed.
-                _ if at != window => {}
-                Fact::Call(call) => {
-                    has_carrier.insert(call.allele_uid);
-                    let column = column_of.get(&call.allele_uid);
-                    let column = column.and_then(|c| builder.columns.get_mut(*c));
-                    let column = column.ok_or_else(|| {
-                        CoreError::Codec("replayed call of an unknown allele".to_owned())
-                    })?;
-                    let local = call.subject.local_id();
-                    let copies = call.dosage >= 2;
-                    let carrier = Carrier::new(local, copies, call.hom, call.phased);
-                    column.carriers.push(carrier);
-                }
-                fact => builder.facts.push(fact),
-            }
-        }
+        let replayed = replay(&lines, ctx, sample, capsule, run)?;
+        add_replayed(replayed, window, builder, &mut out)?;
     }
 
     let mut sites = Vec::new();
     for line in &lines {
         for alt in &line.site.precomputed_alts {
-            if has_carrier.contains(&alt.allele_uid) {
+            if out.has_carrier.contains(&alt.allele_uid) {
                 let record = allele_record(&line.site, alt, ctx.options)?;
                 sites.extend(record.as_ref().and_then(extract_cohort_site));
             }
@@ -336,9 +273,104 @@ pub(super) fn transpose(
         window,
         stripes,
         sites,
-        record_count,
-        ref_block_count: runs,
+        record_count: out.records,
+        ref_block_count: out.runs,
     })
+}
+
+/// Counts and alleles collected by [`transpose`].
+#[derive(Default)]
+struct Totals {
+    records: usize,
+    runs: usize,
+    /// Index of every allele's column.
+    column_of: AlleleUidHashMap<usize>,
+    has_carrier: AlleleUidHashSet,
+}
+
+/// Finds the samples to replay and the no-calls, as sample and line, of all samples.
+fn sort_samples(lines: &[ParsedLine<'_>], samples: usize) -> (Vec<bool>, Vec<(u32, usize)>) {
+    let mut replayed = vec![false; samples];
+    let mut no_calls = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        for cell in line.listed_cells().unwrap_or(&[]) {
+            match cell.kind() {
+                GtKind::Diploid { .. } => {}
+                GtKind::Missing => no_calls.push((cell.sample, idx)),
+                GtKind::Other => {
+                    let index = usize::try_from(cell.sample).unwrap_or(usize::MAX);
+                    if let Some(slot) = replayed.get_mut(index) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+    (replayed, no_calls)
+}
+
+/// Adds the plain diploid calls among `listed` for all alleles of `line`.
+fn add_line<'c>(
+    line: &ParsedLine<'_>,
+    listed: &(impl Iterator<Item = &'c GtCell> + Clone),
+    window: WindowId,
+    slots: &SampleSlots,
+    build: &mut [StripeBuilder],
+    out: &mut Totals,
+) -> Result<(), CoreError> {
+    let pass = line.site.filter.iter().all(|f| f == "PASS");
+    for alt in &line.site.precomputed_alts {
+        out.column_of.insert(alt.allele_uid, out.column_of.len());
+        for b in build.iter_mut() {
+            b.columns.push(CallColumn {
+                allele_uid: alt.allele_uid,
+                pass,
+                carriers: Vec::new(),
+            });
+        }
+        let calls = listed.clone();
+        let calls = calls.filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
+        let count = if alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) {
+            add_explicit_stars(calls, line, alt, slots, build)
+        } else {
+            add_carriers(calls, line, alt, window, slots, build)?
+        };
+        out.records = out.records.saturating_add(count);
+        if count > 0 {
+            out.has_carrier.insert(alt.allele_uid);
+        }
+    }
+    Ok(())
+}
+
+/// Moves the facts of a replayed sample to the columns.
+fn add_replayed(
+    replayed: Replayed,
+    window: WindowId,
+    builder: &mut StripeBuilder,
+    out: &mut Totals,
+) -> Result<(), CoreError> {
+    out.records = out.records.saturating_add(replayed.records);
+    out.runs = out.runs.saturating_add(replayed.blocks);
+    for (at, fact) in replayed.facts {
+        match fact {
+            // Deletions that leave the window were passed on when it was completed.
+            _ if at != window => {}
+            Fact::Call(call) => {
+                out.has_carrier.insert(call.allele_uid);
+                let column = out.column_of.get(&call.allele_uid);
+                let column = column.and_then(|c| builder.columns.get_mut(*c));
+                let column = column.ok_or_else(|| {
+                    CoreError::Codec("replayed call of an unknown allele".to_owned())
+                })?;
+                let local = call.subject.local_id();
+                let carrier = Carrier::new(local, call.dosage >= 2, call.hom, call.phased);
+                column.carriers.push(carrier);
+            }
+            fact => builder.facts.push(fact),
+        }
+    }
+    Ok(())
 }
 
 fn finish(
@@ -568,19 +600,29 @@ fn add_runs(
     count
 }
 
-/// Record count, block count and facts of one sample from the general per-sample code.
+/// What the general per-sample code makes of one sample.
+struct Replayed {
+    records: usize,
+    blocks: usize,
+    facts: Vec<(WindowId, Fact)>,
+}
+
 fn replay(
     lines: &[ParsedLine<'_>],
     ctx: LineContext<'_>,
     sample: u32,
     mut capsule: WarpCapsuleData,
     mut run: CallabilityRun,
-) -> Result<(usize, usize, Vec<(WindowId, Fact)>), CoreError> {
+) -> Result<Replayed, CoreError> {
     let index = usize::try_from(sample).unwrap_or(usize::MAX);
     process_one_sample(lines, ctx, index, &mut capsule, &mut run)?;
     let mut unused = SampleChunkBuffer::default();
     let min_dp = ctx.options.min_dp;
     let (_, records, blocks, facts) =
         drain_sample_chunk(&mut capsule, &mut unused, min_dp, None, false, true)?;
-    Ok((records, blocks, facts))
+    Ok(Replayed {
+        records,
+        blocks,
+        facts,
+    })
 }

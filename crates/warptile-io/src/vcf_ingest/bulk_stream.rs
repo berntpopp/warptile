@@ -34,8 +34,9 @@ pub use super::bulk_stream_types::{
 };
 use super::columns::SampleSlots;
 use super::io_helpers::init_sample_capsules;
+use super::pipeline::{for_each_batch, produce_ahead};
 use super::site::IngestStreamState;
-use super::source::{LineBatch, VariantSource};
+use super::source::VariantSource;
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
 
@@ -402,7 +403,7 @@ pub fn stream_vcf_bulk_collapsing<F: FnMut(WindowFactChunk) -> Result<(), CoreEr
 /// # Errors
 /// Same as [`stream_vcf_bulk_collapsing`].
 pub fn stream_vcf_reader_bulk_collapsing<
-    R: BufRead,
+    R: BufRead + Send,
     F: FnMut(WindowFactChunk) -> Result<(), CoreError>,
 >(
     reader: R,
@@ -426,7 +427,7 @@ pub fn stream_vcf_reader_bulk_collapsing<
 }
 
 fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
-    mut source: VariantSource<'_>,
+    source: VariantSource<'_>,
     options: &VcfIngestOptions,
     headers: &mut HeaderTemplateStore,
     contigs: &mut ContigRegistry,
@@ -458,14 +459,31 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         unit: source.unit(),
         list_cells,
     };
+    let run = |on_chunk: &mut dyn FnMut(WindowFactChunk) -> Result<(), CoreError>| {
+        run_stream(source, state, ctx, contigs, cryptor, on_chunk)
+    };
+    if list_cells {
+        produce_ahead(run, on_window_chunk)
+    } else {
+        run(&mut on_window_chunk)
+    }
+}
+
+fn run_stream(
+    source: VariantSource<'_>,
+    mut state: StreamChunkState,
+    ctx: LineContext<'_>,
+    contigs: &mut ContigRegistry,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    mut on_chunk: &mut dyn FnMut(WindowFactChunk) -> Result<(), CoreError>,
+) -> Result<StreamingBulkOutput, CoreError> {
     let mut stream_state = IngestStreamState::default();
-    let mut batch = LineBatch::new();
-    while source.next_batch(&mut batch)? {
+    for_each_batch(source, |batch| {
         let mut rest = parse_batch(batch.lines(), ctx, &mut stream_state, contigs)?;
         while let Some(first) = rest.first() {
             let window = line_window(first);
             if let Some(contig_end) = state.needs_flush_before(window) {
-                state.flush_chunk(contig_end, ctx, cryptor, &mut on_window_chunk)?;
+                state.flush_chunk(contig_end, ctx, cryptor, &mut on_chunk)?;
             }
             // All lines up to the next window go to the samples in one pass.
             let count = rest.iter().take_while(|l| line_window(l) == window).count();
@@ -475,9 +493,10 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
             state.add_lines(rest, ctx)?;
             rest = later;
         }
-    }
-    state.flush_chunk(true, ctx, cryptor, &mut on_window_chunk)?;
-    state.emit_queued(true, ctx, &mut on_window_chunk)?;
+        Ok(())
+    })?;
+    state.flush_chunk(true, ctx, cryptor, &mut on_chunk)?;
+    state.emit_queued(true, ctx, &mut on_chunk)?;
     state.finalize(cryptor)
 }
 
