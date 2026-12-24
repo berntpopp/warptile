@@ -178,8 +178,11 @@ pub struct CallFact {
     pub written_first: bool,
     /// `FILTER == PASS`.
     pub pass: bool,
-    /// Genotype quality.
+    /// Genotype quality, `0` also when missing.
     pub gq: u8,
+    /// The source gives the quality `0`; older data does not record this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_gq: bool,
     /// Record routed to the somatic partition.
     pub somatic: bool,
     /// Somatic micro-VAF.
@@ -189,6 +192,14 @@ pub struct CallFact {
 }
 
 impl CallFact {
+    /// Genotype quality, `None` when missing.
+    pub(crate) const fn gq_opt(&self) -> Option<u8> {
+        match (self.gq, self.zero_gq) {
+            (0, false) => None,
+            (gq, _) => Some(gq),
+        }
+    }
+
     /// Drops the phase of a germline call from data written before haplotype order was kept. Tiles
     /// and `MemWAL` records follow the same rule, so removals still match.
     pub(crate) const fn forget_phase(&mut self) {
@@ -383,6 +394,7 @@ impl Fact {
                         written_first: Some(f.written_first),
                         pass: f.pass,
                         gq: f.gq,
+                        zero_gq: f.zero_gq,
                         partition: partition_of(f.somatic),
                         somatic_vaf: f.somatic_vaf,
                         heteroplasmy: f.heteroplasmy,
@@ -504,6 +516,7 @@ pub(crate) fn from_event(
             written_first,
             pass,
             gq,
+            zero_gq,
             partition,
             somatic_vaf,
             heteroplasmy,
@@ -529,6 +542,7 @@ pub(crate) fn from_event(
                 written_first: written_first.unwrap_or(false),
                 pass,
                 gq,
+                zero_gq,
                 somatic: slot == SlotKind::Somatic || partition == PartitionKind::SomaticDisjoint,
                 somatic_vaf,
                 heteroplasmy,

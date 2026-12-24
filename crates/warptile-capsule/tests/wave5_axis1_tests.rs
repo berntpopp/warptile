@@ -597,7 +597,11 @@ proptest! {
                 }
             }
         }
-        prop_assert!(CapsuleDiffer::diff_readers(&rd_v2, &rd_v1).unwrap().is_empty());
+        // The packed genotype of version 1 has no room for more than two alleles.
+        let fits = data.records.iter().all(|r| r.gt.alleles.len() <= 2);
+        if mode == CapsuleMode::LosslessClinical || fits {
+            prop_assert!(CapsuleDiffer::diff_readers(&rd_v2, &rd_v1).unwrap().is_empty());
+        }
 
         // Also test multi-chunk split & stitch equivalence.
         let mid = data.records.len() / 2;

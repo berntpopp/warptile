@@ -480,7 +480,8 @@ first bytes of the elements come first, then all second bytes, and so on.
 
 **Version 4** (`tile_aux_wire_v4.rs`):
 
-1. `flags: u8` (`0x01` = multi-byte lanes are shuffled; always set by the writer)
+1. `flags: u8` (`0x01` = multi-byte lanes are shuffled; always set by the writer;
+   `0x02` = item 9 is present; readers from before reject it)
    `| group_count: u32 | total_calls: u32`.
 2. `group_count ×` header, ascending by `(modality, allele_uid)`:
    `modality: u8 | allele_uid: 64 B | count: u32 | gflags: u8 | [gq: u8 if 0x01]`.
@@ -498,6 +499,9 @@ first bytes of the elements come first, then all second bytes, and so on.
    (shuffled).
 8. `u32-len` JSON object `{zero_dosage_calls, extra_somatic}`, length `0` if both are
    empty.
+9. If `0x02`, the calls whose source gives `GQ` as `0`: `count: u32 | count ×
+   (modality: u8 | allele_uid: 64 B | n: u32 | n × ascending local: u16)`. Any other
+   call with `GQ` `0` has no quality, or comes from a store that did not record it.
 
 **Version 3** has items 1 and 2 without `gflags` and `gq`, item 3, `total_calls`
 bytes `gq`, `total_calls` bytes `hom`, item 6, and a JSON tail that also has

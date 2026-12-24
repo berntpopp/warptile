@@ -163,10 +163,9 @@ pub(super) fn encode_text(record: &Record<'_>) -> Result<Vec<u8>, CoreError> {
             }
             if let Some(&gq) = calls.gq.get(i) {
                 out.push(b':');
-                if gq == 0 {
-                    out.push(b'.');
-                } else {
-                    push_number(&mut out, &mut digits, gq);
+                match gq {
+                    Some(gq) => push_number(&mut out, &mut digits, gq),
+                    None => out.push(b'.'),
                 }
             }
         }
@@ -350,18 +349,18 @@ fn encode_bcf_calls(calls: &Calls, n_alts: usize) -> Result<Vec<u8>, CoreError> 
         return Ok(out);
     }
     put_ints(&mut out, &[Key::Gq as i32])?;
-    if calls.gq.iter().any(|&g| g > 127) {
+    if calls.gq.iter().any(|g| *g > Some(127)) {
         put_descriptor(&mut out, 1, BCF_INT16)?;
         out.extend(
             calls
                 .gq
                 .iter()
-                .map(|&g| if g == 0 { i16::MIN } else { i16::from(g) })
+                .map(|g| g.map_or(i16::MIN, i16::from))
                 .flat_map(i16::to_le_bytes),
         );
     } else {
         put_descriptor(&mut out, 1, BCF_INT8)?;
-        out.extend(calls.gq.iter().map(|&g| if g == 0 { 0x80 } else { g }));
+        out.extend(calls.gq.iter().map(|g| g.unwrap_or(0x80)));
     }
     Ok(out)
 }

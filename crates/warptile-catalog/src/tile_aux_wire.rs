@@ -286,6 +286,7 @@ pub(super) fn decode_binary_v3(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
         band0_intervals,
         star_facts: tail.star_facts,
         extra_somatic: tail.extra_somatic,
+        zero_gq: std::collections::BTreeMap::new(),
     })
 }
 
@@ -349,5 +350,6 @@ pub(super) fn decode_binary_v2(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
         band0_intervals,
         star_facts: tail.star_facts,
         extra_somatic: tail.extra_somatic,
+        zero_gq: std::collections::BTreeMap::new(),
     })
 }

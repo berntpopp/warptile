@@ -147,6 +147,7 @@ impl ColumnarWindow {
                     written_first: c.is_written_first(),
                     pass: column.pass,
                     gq: 0,
+                    zero_gq: false,
                     somatic: false,
                     somatic_vaf: None,
                     heteroplasmy: None,

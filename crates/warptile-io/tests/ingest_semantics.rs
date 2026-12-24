@@ -537,3 +537,45 @@ fn star_reads_do_not_create_a_witness() {
         .collect();
     assert_eq!(depths, [3]);
 }
+
+/// Lines at one position may call different numbers of copies: the most complete call counts.
+#[tokio::test]
+async fn the_most_complete_call_at_a_position_sets_the_ploidy() {
+    let lines = [
+        "chr1 90 . A C . PASS . GT 0/0 0/0 0/0 0/0",
+        "chr1 100 . A C . PASS . GT 1/. 1/1 0/1 0/0",
+        "chr1 100 . A G . PASS . GT ./1 ./0 ./. 0/.",
+        "chr1 110 . A C . PASS . GT 0/. 0/. 0/1 1/.",
+        "chr1 110 . A G . PASS . GT 0/1 0/0 ./. 0",
+        // Trimmed, this line is at 121 like the next one.
+        "chr1 120 . AT AG . PASS . GT 0/. 0/0 0/. 0/0",
+        "chr1 121 . T C . PASS . GT 0/1 1/. 0/. 0/0",
+        "chr1 130 . A C . PASS . GT 0/1 0/0 0/0 0/0",
+        "chrM 200 . A C . PASS . GT 1 0/1 0 0/0",
+        "chrM 200 . A G . PASS . GT 0 1 0/0 0",
+    ];
+    for path in PATHS {
+        let store = load(&vcf(4, &lines), path, SexKaryotype::XX).await.unwrap();
+        for (contig, pos, alt, want) in [
+            ("chr1", 90, "C", (0, 8)),
+            // 1 + 2 + 1 copies of C; 1 + 2 + 2 + 2 called copies.
+            ("chr1", 100, "C", (4, 7)),
+            ("chr1", 100, "G", (1, 7)),
+            // 2 + 2 + 2 + 1.
+            ("chr1", 110, "C", (2, 7)),
+            ("chr1", 110, "G", (1, 7)),
+            ("chr1", 130, "C", (1, 8)),
+            // 1 + 2 + 2 + 2.
+            ("chrM", 200, "C", (2, 7)),
+            ("chrM", 200, "G", (1, 7)),
+        ] {
+            assert_eq!(
+                store.counts(contig, pos, "A", alt),
+                want,
+                "{path:?} {contig}:{pos}{alt}"
+            );
+        }
+        // 2 + 2 + 1 + 2.
+        assert_eq!(store.counts("chr1", 121, "T", "C"), (2, 7), "{path:?} 121");
+    }
+}

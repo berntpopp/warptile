@@ -29,8 +29,8 @@ pub struct GenotypeCell {
     pub star: u8,
     /// Copies of the queried allele.
     pub dosage: u8,
-    /// Genotype quality of a carrier (`0` when absent, always `0` for non-carriers).
-    pub gq: u8,
+    /// Genotype quality of a carrier, `None` when missing.
+    pub gq: Option<u8>,
     /// `FILTER` pass flag of a carrier.
     pub pass: bool,
     /// Phase and allele order. A missing genotype can be phased, too (`.|.`).

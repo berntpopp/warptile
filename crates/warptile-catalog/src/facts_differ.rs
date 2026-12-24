@@ -160,6 +160,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                     && rec.gt.is_written_first(alt),
                 pass,
                 gq: rec.gq,
+                zero_gq: rec.gq_opt() == Some(0),
                 somatic: partition == PartitionKind::SomaticDisjoint,
                 somatic_vaf: rec.somatic_vaf,
                 heteroplasmy: rec.heteroplasmy,

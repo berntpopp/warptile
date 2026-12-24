@@ -4,7 +4,7 @@
 //! callability runs. A sample with a haploid call or a half-call in the window is replayed through
 //! the general per-sample code instead, and its facts join the columns.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::{
@@ -13,7 +13,7 @@ use warptile_catalog::{
 };
 use warptile_core::{
     AlleleFlags, AlleleUidHashMap, AlleleUidHashSet, CallabilityBand, CoreError, GlobalSubjectId,
-    LocalSubjectId, ModalitySlot, SpanningDeletionInterval, SubjectStripeId, WindowId,
+    ModalitySlot, SpanningDeletionInterval, SubjectStripeId, WindowId,
 };
 
 use super::bulk::{LineContext, ParsedLine, process_one_sample};
@@ -21,59 +21,12 @@ use super::bulk_chunks::{SampleChunkBuffer, drain_sample_chunk};
 use super::bulk_runs::CallabilityRun;
 use super::columns_phase::add_phase;
 use super::gt_cells::{GtCell, GtKind};
+use super::sample_slots::SampleSlots;
 use super::site::PrecomputedAlt;
 use super::sv::{called_ploidy, compute_spanning_deletion};
 
 /// Facts of windows that are still being read, by stripe.
 pub(super) type StripeFacts = BTreeMap<SubjectStripeId, Vec<Fact>>;
-
-/// Where the samples of a file are stored.
-pub(super) struct SampleSlots {
-    stripes: Vec<SubjectStripeId>,
-    /// Index into `stripes` and local id, per sample.
-    slots: Vec<(usize, LocalSubjectId)>,
-    /// Ids grow with the sample index inside every stripe.
-    ascending: bool,
-    pub(super) modality: ModalitySlot,
-}
-
-impl SampleSlots {
-    pub(super) fn count(&self) -> usize {
-        self.slots.len()
-    }
-
-    pub(super) fn new(
-        subjects: impl Iterator<Item = GlobalSubjectId>,
-        modality: ModalitySlot,
-    ) -> Result<Self, CoreError> {
-        let subjects: Vec<GlobalSubjectId> = subjects.collect();
-        let ids = subjects.iter().map(|s| s.stripe_id());
-        let stripes: BTreeSet<SubjectStripeId> = ids.collect::<Result<_, _>>()?;
-        let stripes: Vec<SubjectStripeId> = stripes.into_iter().collect();
-        let mut slots = Vec::with_capacity(subjects.len());
-        for subject in &subjects {
-            let stripe = subject.stripe_id()?;
-            let index = stripes.partition_point(|s| *s < stripe);
-            slots.push((index, subject.local_id()));
-        }
-        Ok(Self {
-            ascending: subjects.is_sorted(),
-            stripes,
-            slots,
-            modality,
-        })
-    }
-
-    pub(super) fn get(&self, sample: u32) -> Option<(usize, LocalSubjectId)> {
-        self.slots.get(usize::try_from(sample).ok()?).copied()
-    }
-
-    pub(super) fn subject(&self, sample: u32) -> Option<GlobalSubjectId> {
-        let (stripe, local) = self.get(sample)?;
-        let stripe = *self.stripes.get(stripe)?;
-        Some(GlobalSubjectId::from_stripe_and_local(stripe, local))
-    }
-}
 
 /// All lines of one window, ready to be transposed.
 pub(super) struct ListedWindow {
@@ -213,7 +166,7 @@ pub(super) fn transpose(
         });
     }
 
-    let (replayed, mut no_calls) = sort_samples(&lines, slots.slots.len());
+    let (replayed, mut no_calls) = sort_samples(&lines, slots.count());
     let is_replayed = |sample: u32| {
         let index = usize::try_from(sample).unwrap_or(usize::MAX);
         replayed.get(index).copied().unwrap_or(false)
@@ -242,7 +195,7 @@ pub(super) fn transpose(
         &mut build,
     );
     add_phase(&lines, window, &is_replayed, slots, &mut build);
-    let samples = (0_u32..).take(slots.slots.len());
+    let samples = (0_u32..).take(slots.count());
     for sample in samples.filter(|s| is_replayed(*s)) {
         let (Some((index, _)), Some(capsule)) = (slots.get(sample), template(sample)) else {
             continue;
@@ -587,7 +540,7 @@ fn add_runs(
     let mut count = 0_usize;
     let mut rest = no_calls;
     let mut missing: Vec<u32> = Vec::new();
-    for sample in (0_u32..).take(slots.slots.len()) {
+    for sample in (0_u32..).take(slots.count()) {
         let own = rest.iter().take_while(|n| n.0 == sample).count();
         let (own, later) = rest.split_at_checked(own).unwrap_or((rest, &[]));
         rest = later;

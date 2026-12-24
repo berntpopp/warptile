@@ -62,6 +62,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             written_first,
             pass,
             gq,
+            zero_gq,
             partition,
             somatic_vaf,
             heteroplasmy,
@@ -73,6 +74,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             key.push(modality.as_u8());
             key.extend_from_slice(&[delta_ac.unsigned_abs(), delta_hom.unsigned_abs()]);
             key.extend_from_slice(&[u8::from(*phased), u8::from(*pass), *gq]);
+            key.push(u8::from(*zero_gq));
             key.push(crate::record_codec::partition_byte(*partition));
             put_opt(&mut key, written_first.map(u8::from));
             put_opt(&mut key, somatic_vaf.map(|v| v.0));
@@ -371,6 +373,7 @@ fn expand_parts(
             written_first: Some(rec.gt.is_written_first(alt)),
             pass: record_passes(rec),
             gq: rec.gq,
+            zero_gq: rec.gq_opt() == Some(0),
             partition: rec.partition,
             somatic_vaf: rec.somatic_vaf,
             heteroplasmy: rec.heteroplasmy,

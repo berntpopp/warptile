@@ -98,7 +98,7 @@ pub(super) struct Calls {
     /// Whether each sample's genotype is phased.
     pub(super) phased: Vec<bool>,
     /// `GQ` per sample (`0` = missing); empty when the column is not written.
-    pub(super) gq: Vec<u8>,
+    pub(super) gq: Vec<Option<u8>>,
 }
 
 enum Sink<W: Write> {
@@ -306,7 +306,7 @@ impl Layout {
         let mut width = 1_usize;
         for (column, sample) in self.samples.iter().enumerate() {
             let cells = members.iter().filter_map(|(_, row)| row.get(column));
-            let (mut ploidy, mut star, mut copies, mut quality) = (0_u8, 0_u8, 0_u8, 0_u8);
+            let (mut ploidy, mut star, mut copies, mut quality) = (0_u8, 0_u8, 0_u8, None);
             let mut written = OneCopy::Unknown;
             for cell in cells.clone() {
                 if cell.ploidy >= ploidy {

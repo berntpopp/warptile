@@ -45,7 +45,7 @@ fn cells(calls: &[(u8, u8, u8)]) -> Vec<GenotypeCell> {
             ploidy,
             star,
             dosage,
-            gq: if dosage > 0 { 50 } else { 0 },
+            gq: if dosage > 0 { Some(50) } else { None },
             pass: dosage > 0,
             ..GenotypeCell::default()
         })

@@ -4,8 +4,9 @@ use warptile_catalog::{Fact, PhaseFact, PhaseKind};
 use warptile_core::{AlleleFlags, WindowId};
 
 use super::bulk::ParsedLine;
-use super::columns::{SampleSlots, StripeBuilder};
+use super::columns::StripeBuilder;
 use super::gt_cells::{GtCell, GtKind};
+use super::sample_slots::SampleSlots;
 
 /// Adds the phase observations of all samples that are not replayed.
 ///
