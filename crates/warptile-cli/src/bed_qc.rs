@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use warptile_catalog::{ModalityQcState, WarptileEngine};
+use warptile_catalog::{CallsetStatus, ModalityQcState, WarptileEngine};
 use warptile_core::{AssayScope, ContigId, CoreError, ModalitySlot, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 
@@ -115,9 +115,55 @@ pub fn apply_modality_scope_and_qc(
         } else {
             AssayScope::Intervals(intervals)
         };
-        engine.set_assay_scope(modality, scope);
+        set_assay_scope_once(engine, modality, scope)?;
     }
     apply_qc_overrides(engine, contigs, modality, site_qc_fail, resolution_pass)
+}
+
+/// Sets the assay scope of `modality` unless active callsets already rely on a different one.
+///
+/// A modality has a single scope that applies to all its callsets, also retroactively: replacing it
+/// would hide calls outside the new scope, and widening it would claim the earlier samples were
+/// assayed there.
+fn set_assay_scope_once(
+    engine: &mut WarptileEngine,
+    modality: ModalitySlot,
+    scope: AssayScope,
+) -> Result<(), CoreError> {
+    let in_use = engine
+        .callsets()
+        .filter(|(_, c)| c.status == CallsetStatus::Active && c.modality == modality)
+        .count();
+    let current = engine.staged_snapshot().assay_scope(modality);
+    if in_use > 0 && normalized(current) != normalized(&scope) {
+        let has = match current {
+            AssayScope::FullGenome => "were ingested without --assay-scope",
+            AssayScope::Intervals(_) | AssayScope::Empty => "use a different assay scope",
+        };
+        return Err(CoreError::Codec(format!(
+            "--assay-scope: {in_use} active callsets of modality {modality:?} {has}, and a modality has one scope for all callsets; ingest this capture design under another --modality or into another store"
+        )));
+    }
+    engine.set_assay_scope(modality, scope);
+    Ok(())
+}
+
+/// Sorted, merged intervals (`None` for the whole genome).
+fn normalized(scope: &AssayScope) -> Option<Vec<(ContigId, u32, u32)>> {
+    let mut intervals = match scope {
+        AssayScope::FullGenome => return None,
+        AssayScope::Empty => Vec::new(),
+        AssayScope::Intervals(list) => list.clone(),
+    };
+    intervals.sort_unstable();
+    let mut merged: Vec<(ContigId, u32, u32)> = Vec::with_capacity(intervals.len());
+    for (contig, start, end) in intervals {
+        match merged.last_mut() {
+            Some(last) if last.0 == contig && start <= last.2 => last.2 = last.2.max(end),
+            _ => merged.push((contig, start, end)),
+        }
+    }
+    Some(merged)
 }
 
 /// Parses and merges `--site-qc-fail` and `--resolution-pass` entries (accepting `chrom:pos`,

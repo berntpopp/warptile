@@ -1,0 +1,260 @@
+//! Cohort exports state exactly the genotypes that were ingested. Expected values are read off the
+//! input `VCF` by hand.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+mod common;
+
+use std::fs;
+
+use common::{HEADER, Store};
+use warptile_io::{decode_pgen_variant_dosages, parse_pgen_header, read_vcz_store};
+
+/// Samples: female A, male B, unknown C. Rows cover missing, multi-allelic and hemizygous calls.
+const RECORDS: &str = "\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC
+chr1\t100\trs1\tA\tG\t.\tPASS\t.\tGT:GQ:DP\t0/1:50:30\t./.:.:.\t0/0:40:20
+chr1\t200\t.\tC\tT,G\t.\tPASS\t.\tGT:GQ:DP\t1/2:60:30\t0/2:45:22\t0/1:33:9
+chr1\t300\t.\tG\tA\t.\tLowQual\t.\tGT:GQ:DP\t1/1:70:31\t0/0:99:30\t0/0:5:3
+chrX\t50000000\t.\tT\tC\t.\tPASS\t.\tGT:GQ:DP\t0/1:50:30\t1:50:15\t0/0:50:30
+";
+
+fn store_with_records(extra: &[&str]) -> Store {
+    let store = Store::init(&["--plaintext"]);
+    let vcf = store.write("in.vcf", &format!("{HEADER}{RECORDS}"));
+    let map = store.write(
+        "map.tsv",
+        "sample\tsubject_id\tsex\nC\t30\tunknown\nA\t10\tF\nB\t20\tM\n",
+    );
+    let mut args = vec!["--input", &vcf, "--samples", &map];
+    args.extend_from_slice(extra);
+    store.run("ingest", &args);
+    store
+}
+
+/// `(CHROM, POS, REF, ALT, FILTER, genotypes)` of each record.
+fn rows(vcf: &str) -> Vec<(String, String, String, String, String, Vec<String>)> {
+    vcf.lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let gts = f[9..]
+                .iter()
+                .map(|s| s.split(':').next().unwrap().to_owned())
+                .collect();
+            (
+                f[0].to_owned(),
+                f[1].to_owned(),
+                f[3].to_owned(),
+                f[4].to_owned(),
+                f[6].to_owned(),
+                gts,
+            )
+        })
+        .collect()
+}
+
+fn info(vcf: &str, pos: &str, key: &str) -> String {
+    let line = vcf
+        .lines()
+        .find(|l| l.split('\t').nth(1) == Some(pos))
+        .unwrap();
+    line.split('\t')
+        .nth(7)
+        .unwrap()
+        .split(';')
+        .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn cohort_vcf_keeps_missing_multiallelic_and_haploid_calls() {
+    for extra in [&[][..], &["--collapse-hom-ref"][..], &["--bulk-load"][..]] {
+        let store = store_with_records(extra);
+        let out = store.path("cohort.vcf");
+        let status = store.run("export", &["--format", "vcf", "--output", &out]);
+        assert_eq!(status["samples"], 3);
+        assert!(status["phase"].as_str().unwrap().contains("unphased"));
+        let vcf = fs::read_to_string(&out).unwrap();
+        assert!(vcf.contains("\tFORMAT\tA\tB\tC\n"), "{extra:?}: {vcf}");
+        let got = rows(&vcf);
+        // ALT order within a joint record is by allele identity, so index the calls by base.
+        assert_eq!(got.len(), 4, "{extra:?}: {vcf}");
+        assert_eq!(got[0].5, ["0/1", "./.", "0/0"], "{extra:?}");
+        assert_eq!(got[2].5, ["1/1", "0/0", "0/0"], "{extra:?}");
+        assert_eq!(got[3].5, ["0/1", "1", "0/0"], "{extra:?}");
+        let alts: Vec<&str> = got[1].3.split(',').collect();
+        let index = |base: &str| alts.iter().position(|a| *a == base).unwrap() + 1;
+        assert_eq!(alts.len(), 2);
+        assert_eq!(got[1].5[0], "1/2", "{extra:?}");
+        assert_eq!(got[1].5[1], format!("0/{}", index("G")), "{extra:?}");
+        assert_eq!(got[1].5[2], format!("0/{}", index("T")), "{extra:?}");
+        // Called alleles: 4 at chr1:100, 6 at chr1:200, 6 at chr1:300, 2 + 1 + 2 on chrX.
+        for (pos, an) in [("100", "4"), ("200", "6"), ("300", "6"), ("50000000", "5")] {
+            assert_eq!(info(&vcf, pos, "AN"), an, "{extra:?} AN at {pos}");
+        }
+        assert_eq!(info(&vcf, "300", "AC"), "2");
+        assert_eq!(info(&vcf, "200", "AC"), "2,2");
+        // The only carrier at chr1:300 failed its filter.
+        assert_eq!(got[2].4, "WARP_NONPASS", "{extra:?}");
+        assert_eq!(got[0].4, "PASS");
+    }
+}
+
+#[test]
+fn pgen_marks_missing_calls_missing() {
+    let store = store_with_records(&[]);
+    let prefix = store.path("cohort");
+    let status = store.run("export", &["--format", "pgen", "--output", &prefix]);
+    assert_eq!(status["variants"], 5);
+    let bytes = fs::read(format!("{prefix}.pgen")).unwrap();
+    let header = parse_pgen_header(&bytes).unwrap();
+    let pvar = fs::read_to_string(format!("{prefix}.pvar")).unwrap();
+    let mut seen = Vec::new();
+    for (idx, line) in pvar.lines().skip(1).enumerate() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let codes = decode_pgen_variant_dosages(&bytes, &header, idx).unwrap();
+        seen.push((format!("{}:{}", f[1], f[4]), codes));
+    }
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    let (r, h, a, m) = (Some(0), Some(1), Some(2), None);
+    let expected = [
+        ("100:G", vec![h, m, r]),
+        ("200:G", vec![h, h, r]),
+        ("200:T", vec![h, r, h]),
+        ("300:A", vec![a, r, r]),
+        ("50000000:C", vec![h, a, r]),
+    ];
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+    assert_eq!(seen, expected);
+    let psam = fs::read_to_string(format!("{prefix}.psam")).unwrap();
+    let sexes: Vec<&str> = psam
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').next_back().unwrap())
+        .collect();
+    assert_eq!(sexes, ["2", "1", "NA"], "{psam}");
+}
+
+#[test]
+fn vcz_marks_missing_calls() {
+    let store = store_with_records(&[]);
+    let out = store.path("cohort.vcz");
+    store.run("export", &["--format", "vcz", "--output", &out]);
+    let ds = read_vcz_store(std::path::Path::new(&out)).unwrap();
+    let find = |pos: i32, alt: &str| {
+        ds.variants
+            .iter()
+            .find(|v| v.position_1based == pos && v.alleles[1] == alt)
+            .unwrap()
+    };
+    let v = find(100, "G");
+    assert_eq!(v.genotypes, [vec![0, 1], vec![-1, -1], vec![0, 0]]);
+    let dosages = v.dosages.as_ref().unwrap();
+    assert!(dosages[1].is_nan());
+    assert_eq!((dosages[0], dosages[2]), (1.0, 0.0));
+    assert_eq!(
+        find(200, "T").genotypes,
+        [vec![0, 1], vec![0, 0], vec![0, 1]]
+    );
+    assert_eq!(
+        find(50_000_000, "C").genotypes,
+        [vec![0, 1], vec![1, -2], vec![0, 0]]
+    );
+    // A second export replaces the first one.
+    store.run("export", &["--format", "vcz", "--output", &out]);
+}
+
+#[test]
+fn sites_only_samples_and_regions_filters() {
+    let store = store_with_records(&[]);
+    let out = store.path("sites.vcf");
+    store.run(
+        "export",
+        &["--format", "vcf", "--output", &out, "--sites-only"],
+    );
+    let vcf = fs::read_to_string(&out).unwrap();
+    assert!(vcf.contains("\tFILTER\tINFO\n"), "{vcf}");
+    assert_eq!(info(&vcf, "100", "AN"), "4");
+
+    store.run(
+        "export",
+        &[
+            "--format",
+            "vcf",
+            "--output",
+            &out,
+            "--samples",
+            "C,A",
+            "--regions",
+            "chr1:101-300,chrX",
+        ],
+    );
+    let vcf = fs::read_to_string(&out).unwrap();
+    assert!(vcf.contains("\tFORMAT\tC\tA\n"));
+    let got = rows(&vcf);
+    let positions: Vec<&str> = got.iter().map(|r| r.1.as_str()).collect();
+    assert_eq!(positions, ["200", "300", "50000000"]);
+    assert_eq!(got[1].5, ["0/0", "1/1"]);
+    assert_eq!(info(&vcf, "200", "AN"), "4", "counts follow the selection");
+
+    for (option, value) in [("--samples", "nobody"), ("--regions", "chr9999:1-2")] {
+        let err = store.fail(
+            "export",
+            &["--format", "vcf", "--output", &out, option, value],
+        );
+        assert!(err.contains(option), "{err}");
+    }
+}
+
+#[test]
+fn deleted_callsets_leave_the_cohort() {
+    let store = store_with_records(&[]);
+    store.run("delete", &["--callset-id", "1"]);
+    let out = store.path("cohort.vcf");
+    let status = store.run("export", &["--format", "vcf", "--output", &out]);
+    assert_eq!(status["samples"], 2);
+    let vcf = fs::read_to_string(&out).unwrap();
+    assert!(vcf.contains("\tFORMAT\tB\tC\n"));
+    // A was the only carrier at chr1:100 and chr1:300.
+    let got = rows(&vcf);
+    let positions: Vec<&str> = got.iter().map(|r| r.1.as_str()).collect();
+    assert_eq!(positions, ["200", "50000000"]);
+    let samples = fs::read_to_string(store.path("store/warptile_meta/samples.json")).unwrap();
+    assert!(!samples.contains("\"A\""), "{samples}");
+}
+
+#[test]
+fn an_reports_every_allele_of_a_multiallelic_site() {
+    let store = store_with_records(&[]);
+    let out = store.run("an", &["--contig", "chr1", "--pos", "199"]);
+    let alleles = out["alleles"].as_array().unwrap();
+    assert_eq!(alleles.len(), 2);
+    assert!(out.get("ac").is_none(), "no single AC exists: {out}");
+    for allele in alleles {
+        assert_eq!(allele["ac"], 2);
+        assert_eq!(allele["an_total_with_star"], 6);
+    }
+    let single = store.run("an", &["--contig", "chr1", "--pos", "99"]);
+    assert_eq!(single["ac"], 1);
+    assert_eq!(single["alleles"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn min_gq_filters_reference_calls_only_when_asked() {
+    let store = store_with_records(&[]);
+    // chr1:300: A is 1/1 (GQ 70), B 0/0 (GQ 99), C 0/0 (GQ 5).
+    let an = |gq: &str| {
+        let out = store.run("an", &["--contig", "chr1", "--pos", "299", "--min-gq", gq]);
+        out["an_total_with_star"].as_u64().unwrap()
+    };
+    assert_eq!(an("0"), 6);
+    assert_eq!(an("20"), 4);
+    store.fail(
+        "an",
+        &["--contig", "chr1", "--pos", "299", "--min-gq", "25"],
+    );
+}

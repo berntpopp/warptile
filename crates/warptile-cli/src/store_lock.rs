@@ -82,7 +82,8 @@ pub fn default_keyring_path(store_dir: &Path) -> PathBuf {
 /// command unless `--plaintext` was explicitly requested.
 ///
 /// # Errors
-/// Propagates [`FileEnvelopeKeyring::open`] errors.
+/// Returns [`CoreError::Codec`] for a remote store without `--keyring` or `--local-state-dir`, and
+/// propagates [`FileEnvelopeKeyring::open`] errors.
 pub fn open_keyring_for_write(
     access: &StoreAccessArgs,
 ) -> Result<Option<Arc<FileEnvelopeKeyring>>, CoreError> {
@@ -93,6 +94,20 @@ pub fn open_keyring_for_write(
         Some(p) => p.clone(),
         None => default_keyring_path(&access.local_state_root()?),
     };
+    if access.keyring.is_none() && access.local_state_dir.is_none() && access.is_remote()? {
+        // The default location is a temporary directory; losing the keys loses the data.
+        let earlier = if path.exists() {
+            format!(
+                " An earlier version left this store's keys in {}: move that file to a permanent place first.",
+                path.display()
+            )
+        } else {
+            String::new()
+        };
+        return Err(CoreError::Codec(format!(
+            "writing an encrypted gs:// store needs a permanent key location: pass --keyring FILE or --local-state-dir DIR (or --plaintext to store unencrypted).{earlier}"
+        )));
+    }
     FileEnvelopeKeyring::open(path).map(Arc::new).map(Some)
 }
 
@@ -182,7 +197,33 @@ pub fn sync_dir(_dir: &Path) -> Result<(), CoreError> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{acquire_write_lock, atomic_write_bytes, try_acquire_write_lock};
+    use super::{
+        StoreAccessArgs, acquire_write_lock, atomic_write_bytes, open_keyring_for_write,
+        try_acquire_write_lock,
+    };
+
+    #[test]
+    fn remote_encryption_needs_a_permanent_key_location() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut access = StoreAccessArgs {
+            store: "gs://bucket/keyring-test".to_owned(),
+            local_state_dir: None,
+            keyring: None,
+            plaintext: false,
+        };
+        let err = open_keyring_for_write(&access).unwrap_err().to_string();
+        assert!(err.contains("--keyring") && err.contains("--local-state-dir"));
+        assert!(!access.local_state_root().unwrap().exists());
+
+        access.keyring = Some(tmp.path().join("k.wkey"));
+        assert!(open_keyring_for_write(&access).unwrap().is_some());
+        access.keyring = None;
+        access.local_state_dir = Some(tmp.path().to_owned());
+        assert!(open_keyring_for_write(&access).unwrap().is_some());
+        access.local_state_dir = None;
+        access.plaintext = true;
+        assert!(open_keyring_for_write(&access).unwrap().is_none());
+    }
 
     #[test]
     fn exclusive_write_lock_blocks_concurrent_try_lock() {

@@ -3,17 +3,23 @@
 
 mod args;
 mod args_analytics;
+mod args_export;
 mod bed_qc;
 mod cmd_analytics;
 mod cmd_bench;
+mod cmd_export;
 mod cmd_export_vcz;
 mod cmd_ingest;
 mod cmd_read;
 mod cmd_write;
+mod cohort_scan;
+mod ingest_plan;
+mod output;
 mod store_lock;
 mod store_meta;
 mod store_meta_bin;
 mod store_meta_v2;
+mod store_open;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -31,9 +37,19 @@ use crate::args::{Cli, Command};
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing(cli.verbose);
+    // `--output -` owns standard output, so the JSON status moves to standard error.
+    let status_to_stderr = match &cli.command {
+        Command::Export(args) => output::is_stdout(&args.output),
+        Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
+        _ => false,
+    };
 
     match dispatch(cli.command).await {
         Ok(value) => match serde_json::to_string_pretty(&value) {
+            Ok(text) if status_to_stderr => {
+                eprintln!("{text}");
+                ExitCode::SUCCESS
+            }
             Ok(text) => {
                 println!("{text}");
                 ExitCode::SUCCESS
@@ -59,7 +75,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Query(args) => cmd_read::run_query(&args).await,
         Command::An(args) => cmd_read::run_an(&args).await,
         Command::Annotate(args) => cmd_write::run_annotate(&args).await,
-        Command::Export(args) => cmd_read::run_export(&args).await,
+        Command::Export(args) => cmd_export::run_export(&args).await,
         Command::Compact(args) => cmd_write::run_compact(&args).await,
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
         Command::Bench(args) => cmd_read::run_bench(&args).await,
