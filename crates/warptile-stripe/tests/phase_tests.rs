@@ -129,8 +129,16 @@ fn scrubbing_removes_subjects_and_renumbers_alleles() {
     };
     // Subjects 1, 3 and 4 carry the first allele, subject 2 both.
     let mut scrubbed = tile(&[1, 2, 3], &[(0, &[4]), (1, &[2])], vec![run]);
+    let stored = scrubbed.encode_wire().unwrap();
     scrubbed.scrub_subjects(&Bitmap::of(&[1, 3, 4, 5])).unwrap();
     let bytes = scrubbed.encode_wire().unwrap();
+    // The same without decoding the phase.
+    let mut undecoded = SuperTile::decode_for_rewrite(&stored).unwrap();
+    assert_eq!(undecoded.encode_wire().unwrap(), stored);
+    undecoded
+        .scrub_subjects(&Bitmap::of(&[1, 3, 4, 5]))
+        .unwrap();
+    assert_eq!(undecoded.encode_wire().unwrap(), bytes);
     let back = SuperTile::decode_wire(&bytes).unwrap();
     let section = back.sections().next().unwrap();
     let plane = section.phase.plane().unwrap().unwrap();

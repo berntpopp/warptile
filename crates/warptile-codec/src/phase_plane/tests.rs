@@ -166,3 +166,58 @@ fn scrubbing_leaves_no_trace_of_a_subject() {
     plane.scrub_subjects(&Bitmap::of(&[65_535]));
     assert!(plane.is_empty());
 }
+
+/// Scrubbing the encoded block gives the bytes that a plane without the subjects encodes to.
+#[test]
+fn an_encoded_block_is_scrubbed_exactly() {
+    let mut recoded = 0;
+    for (subjects, sites, founders, unphased_in) in [
+        (60, 300, 9, 1_000),
+        (40, 200, 40, 5),
+        (700, 60, 12, 1_000_000),
+        (18, 150, 30, 7),
+    ] {
+        let sites = cohort(subjects, sites, founders, unphased_in);
+        let refs = refs(&sites);
+        let bytes = plane(&sites).encode_wire(&refs).unwrap();
+        for removed in [
+            vec![0],
+            vec![subjects / 2],
+            vec![subjects - 2],
+            vec![subjects - 1],
+            vec![1, 2, 7, subjects / 3 + 4],
+            (0..subjects - 1).step_by(3).collect(),
+            vec![60_000],
+        ] {
+            let removed = Bitmap::of(&removed);
+            let mut stored = StoredPhase::parse(&bytes).unwrap();
+            assert_eq!(stored.encode_wire().unwrap(), bytes);
+            stored.scrub_subjects(&removed, &refs).unwrap();
+            recoded += u32::from(
+                StoredPhase::parse(&bytes)
+                    .unwrap()
+                    .scrub_order(&removed, &refs)
+                    .unwrap()
+                    .is_some(),
+            );
+
+            let kept: Vec<Site> = sites
+                .iter()
+                .map(|s| Site {
+                    carriers: s.carriers.andnot(&removed),
+                    hom: s.hom.andnot(&removed),
+                    phased: s.phased.andnot(&removed),
+                    first: s.first.andnot(&removed),
+                })
+                .collect();
+            let mut want = plane(&kept);
+            want.scrub_subjects(&removed);
+            let want = want.encode_wire(&self::refs(&kept)).unwrap();
+            assert!(
+                stored.encode_wire().unwrap() == want,
+                "{subjects} {removed:?}"
+            );
+        }
+    }
+    assert!(recoded >= 8, "only {recoded} blocks were recoded directly");
+}

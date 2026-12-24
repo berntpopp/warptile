@@ -320,6 +320,11 @@ fn live_in_window(
             && let Some(sref) = tile_ref
         {
             let cached = ctx.tile_cache.get_or_load_tile(sref)?;
+            // An erased allele is no longer in the tile.
+            let mut named = uids.iter().map(|uid| cached.view.allele_index(uid));
+            if cached.aux.is_none() && named.all(|index| index.is_none()) {
+                continue;
+            }
             let excluded_local = exclude
                 .filter(|s| s.stripe_id().is_ok_and(|x| x == stripe))
                 .map(|s| u32::from(s.local_id().0));

@@ -77,5 +77,12 @@ pub(super) fn assert_scan_parity(
     assert!(live.is_subset(&found), "a resolved carrier is a live call");
     let found = eng.alleles_with_live_calls(&uids, Some(subj(0, 0)))?;
     assert!(live_without_subject_0.is_subset(&found));
+    let mut only_subject_0 = eng.alleles_carried_by(subj(0, 0))?;
+    let shared = eng.alleles_with_live_calls(
+        &only_subject_0.iter().copied().collect::<Vec<_>>(),
+        Some(subj(0, 0)),
+    )?;
+    only_subject_0.retain(|uid| !shared.contains(uid));
+    assert_eq!(eng.alleles_carried_only_by(subj(0, 0))?, only_subject_0);
     Ok(())
 }

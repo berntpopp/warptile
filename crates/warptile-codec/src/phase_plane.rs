@@ -14,6 +14,7 @@
 
 mod order;
 mod range_coder;
+mod scrub;
 
 use std::collections::BTreeMap;
 
@@ -23,6 +24,7 @@ use warptile_core::{CoreError, STRIPE_WIDTH};
 
 use self::order::{Coder, HaplotypeOrder, SiteCalls};
 use self::range_coder::{Decoder, Encoder};
+pub use self::scrub::StoredPhase;
 use crate::wire_ext::{
     bitmap_to_u16s, codec_err, ensure_subject_bound, expect_tag, read_count, read_subject_bitmap,
     read_u16_gaps, read_varint_u32, read_varint_usize, u16s_to_bitmap, write_bitmap, write_len,
@@ -120,13 +122,9 @@ impl PhasePlane {
 
     /// Removes `subjects`.
     pub fn scrub_subjects(&mut self, subjects: &Bitmap) {
-        let keep = |set: &mut Bitmap| {
-            set.andnot_inplace(subjects);
-            !set.is_empty()
-        };
-        self.first.retain(|_, set| keep(set));
-        self.star_first.retain(|_, set| keep(set));
-        self.runs.retain_mut(|run| keep(&mut run.subjects));
+        scrub_sets(&mut self.first, subjects);
+        scrub_sets(&mut self.star_first, subjects);
+        scrub_runs(&mut self.runs, subjects);
     }
 
     /// Encodes the plane next to the genotypes of `sites`.
@@ -139,7 +137,7 @@ impl PhasePlane {
         let mut order = HaplotypeOrder::new(subjects)?;
         let mut coder = Coder::Write(Encoder::new());
         // Order of calls that are not phased, so nothing predicts it.
-        let mut unphased: Vec<(u32, Bitmap)> = Vec::new();
+        let mut unphased: BTreeMap<u32, Bitmap> = BTreeMap::new();
         let mut known = 0_usize;
         for site in sites {
             let phased_het = site.phased.andnot(site.hom_alt);
@@ -155,7 +153,7 @@ impl PhasePlane {
                 first = bitmap_to_u16s(&set.and(&phased_het))?;
                 let rest = set.andnot(&phased_het);
                 if !rest.is_empty() {
-                    unphased.push((site.site_key, rest));
+                    unphased.insert(site.site_key, rest);
                 }
             }
             order.code_site(&site_calls(site, &phased_het), &mut first, &mut coder);
@@ -164,33 +162,11 @@ impl PhasePlane {
             return Err(codec_err("haplotype order of an unknown allele"));
         }
 
-        let mut lists = WireWriter::new();
-        write_len(&mut lists, self.runs.len(), "phase run count")?;
-        for run in &self.runs {
-            if run.start >= run.end || run.subjects.is_empty() {
-                return Err(codec_err("empty phase run"));
-            }
-            lists.write_u8(run.kind.as_u8());
-            lists.write_varint_u64(u64::from(run.start));
-            lists.write_varint_u64(u64::from(run.end - run.start));
-            write_bitmap(&mut lists, &run.subjects)?;
-        }
-        write_sets(&mut lists, unphased.iter().map(|(key, set)| (*key, set)))?;
-        write_sets(
-            &mut lists,
-            self.star_first.iter().map(|(at, set)| (*at, set)),
-        )?;
-
-        let mut w = WireWriter::new();
-        write_tag(&mut w, PHASE_TAG);
-        w.write_u8(PHASE_VERSION);
-        let lists = compress_flagged_zstd(lists.as_slice())?;
-        write_len(&mut w, lists.len(), "phase list length")?;
-        w.write_raw(&lists);
-        if let Coder::Write(encoder) = coder {
-            w.write_raw(&encoder.finish());
-        }
-        Ok(w.into_bytes())
+        let order_bits = match coder {
+            Coder::Write(encoder) => encoder.finish(),
+            Coder::Read(_) => Vec::new(),
+        };
+        encode_block(&self.runs, &unphased, &self.star_first, &order_bits)
     }
 
     /// Decodes a plane written by [`Self::encode_wire`] for the same genotypes.
@@ -198,45 +174,13 @@ impl PhasePlane {
     /// # Errors
     /// Returns wire errors, or [`CoreError::Codec`] for an unknown version or invalid content.
     pub fn decode_wire(bytes: &[u8], sites: &[PhaseSiteRef<'_>]) -> Result<Self, CoreError> {
-        let mut cur = WireCursor::new(bytes);
-        expect_tag(&mut cur, PHASE_TAG)?;
-        let version = cur.read_u8()?;
-        if version != PHASE_VERSION {
-            return Err(codec_err(format!(
-                "unsupported phase plane version {version}"
-            )));
-        }
-        let len = read_varint_usize(&mut cur, "phase list length")?;
-        let lists = decompress_flagged_zstd(cur.read_slice(len)?, MAX_LISTS_RAW_BYTES)?;
-        let order_bits = cur.read_slice(cur.remaining())?;
-
-        let mut cur = WireCursor::new(&lists);
-        let run_count = read_count(&mut cur, 4, "phase run count")?;
-        let mut runs = Vec::with_capacity(run_count);
-        for _ in 0..run_count {
-            let kind = PhaseRunKind::from_u8(cur.read_u8()?)?;
-            let start = read_varint_u32(&mut cur, "phase run start")?;
-            let len = read_varint_u32(&mut cur, "phase run length")?;
-            let end = start.checked_add(len).ok_or(CoreError::IntegerOverflow {
-                context: "phase run end",
-            })?;
-            let subjects = read_subject_bitmap(&mut cur, STRIPE_WIDTH)?;
-            if len == 0 || subjects.is_empty() {
-                return Err(codec_err("empty phase run"));
-            }
-            runs.push(PhaseRun {
-                kind,
-                start,
-                end,
-                subjects,
-            });
-        }
-        let mut unphased = read_sets(&mut cur)?;
-        let star_first = read_sets(&mut cur)?;
-        if !cur.is_eof() {
-            return Err(codec_err("trailing bytes after phase lists"));
-        }
-
+        let (stored, order_bits) = parse_block(bytes)?;
+        let StoredPhase {
+            runs,
+            mut unphased,
+            star_first,
+            ..
+        } = stored;
         let mut order = HaplotypeOrder::new(subject_bound(sites)?)?;
         let mut coder = Coder::Read(Decoder::new(order_bits));
         let mut first = BTreeMap::new();
@@ -270,6 +214,98 @@ impl PhasePlane {
     }
 }
 
+fn scrub_set(set: &mut Bitmap, subjects: &Bitmap) -> bool {
+    set.andnot_inplace(subjects);
+    !set.is_empty()
+}
+
+fn scrub_sets(sets: &mut BTreeMap<u32, Bitmap>, subjects: &Bitmap) {
+    sets.retain(|_, set| scrub_set(set, subjects));
+}
+
+fn scrub_runs(runs: &mut Vec<PhaseRun>, subjects: &Bitmap) {
+    runs.retain_mut(|run| scrub_set(&mut run.subjects, subjects));
+}
+
+fn encode_block(
+    runs: &[PhaseRun],
+    unphased: &BTreeMap<u32, Bitmap>,
+    star_first: &BTreeMap<u32, Bitmap>,
+    order_bits: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let mut lists = WireWriter::new();
+    write_len(&mut lists, runs.len(), "phase run count")?;
+    for run in runs {
+        if run.start >= run.end || run.subjects.is_empty() {
+            return Err(codec_err("empty phase run"));
+        }
+        lists.write_u8(run.kind.as_u8());
+        lists.write_varint_u64(u64::from(run.start));
+        lists.write_varint_u64(u64::from(run.end - run.start));
+        write_bitmap(&mut lists, &run.subjects)?;
+    }
+    write_sets(&mut lists, unphased)?;
+    write_sets(&mut lists, star_first)?;
+
+    let mut w = WireWriter::new();
+    write_tag(&mut w, PHASE_TAG);
+    w.write_u8(PHASE_VERSION);
+    let lists = compress_flagged_zstd(lists.as_slice())?;
+    write_len(&mut w, lists.len(), "phase list length")?;
+    w.write_raw(&lists);
+    w.write_raw(order_bits);
+    Ok(w.into_bytes())
+}
+
+/// Splits a block into its lists and its encoded order bits.
+fn parse_block(bytes: &[u8]) -> Result<(StoredPhase, &[u8]), CoreError> {
+    let mut cur = WireCursor::new(bytes);
+    expect_tag(&mut cur, PHASE_TAG)?;
+    let version = cur.read_u8()?;
+    if version != PHASE_VERSION {
+        return Err(codec_err(format!(
+            "unsupported phase plane version {version}"
+        )));
+    }
+    let len = read_varint_usize(&mut cur, "phase list length")?;
+    let lists = decompress_flagged_zstd(cur.read_slice(len)?, MAX_LISTS_RAW_BYTES)?;
+    let order_bits = cur.read_slice(cur.remaining())?;
+
+    let mut cur = WireCursor::new(&lists);
+    let run_count = read_count(&mut cur, 4, "phase run count")?;
+    let mut runs = Vec::with_capacity(run_count);
+    for _ in 0..run_count {
+        let kind = PhaseRunKind::from_u8(cur.read_u8()?)?;
+        let start = read_varint_u32(&mut cur, "phase run start")?;
+        let len = read_varint_u32(&mut cur, "phase run length")?;
+        let end = start.checked_add(len).ok_or(CoreError::IntegerOverflow {
+            context: "phase run end",
+        })?;
+        let subjects = read_subject_bitmap(&mut cur, STRIPE_WIDTH)?;
+        if len == 0 || subjects.is_empty() {
+            return Err(codec_err("empty phase run"));
+        }
+        runs.push(PhaseRun {
+            kind,
+            start,
+            end,
+            subjects,
+        });
+    }
+    let unphased = read_sets(&mut cur)?;
+    let star_first = read_sets(&mut cur)?;
+    if !cur.is_eof() {
+        return Err(codec_err("trailing bytes after phase lists"));
+    }
+    let stored = StoredPhase {
+        runs,
+        unphased,
+        star_first,
+        order_bits: Vec::new(),
+    };
+    Ok((stored, order_bits))
+}
+
 const fn site_calls<'a>(site: &PhaseSiteRef<'a>, phased_het: &'a Bitmap) -> SiteCalls<'a> {
     SiteCalls {
         carriers: site.carriers,
@@ -291,13 +327,10 @@ fn subject_bound(sites: &[PhaseSiteRef<'_>]) -> Result<u32, CoreError> {
     Ok(bound)
 }
 
-fn write_sets<'a>(
-    w: &mut WireWriter,
-    sets: impl ExactSizeIterator<Item = (u32, &'a Bitmap)>,
-) -> Result<(), CoreError> {
+fn write_sets(w: &mut WireWriter, sets: &BTreeMap<u32, Bitmap>) -> Result<(), CoreError> {
     write_len(w, sets.len(), "haplotype order set count")?;
     let mut next = 0_u32;
-    for (key, set) in sets {
+    for (&key, set) in sets {
         w.write_varint_u64(u64::from(key.saturating_sub(next)));
         next = key.saturating_add(1);
         write_u16_gaps(w, &bitmap_to_u16s(set)?)?;
