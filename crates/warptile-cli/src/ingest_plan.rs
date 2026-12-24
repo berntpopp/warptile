@@ -176,8 +176,10 @@ pub fn check_new_callsets(
         p.subject.stripe_id()?;
         if engine.callset(p.callset).is_some() || !callsets.insert(p.callset) {
             return Err(CoreError::Storage(format!(
-                "callset {} (sample {}) is already registered; nothing was ingested",
-                p.callset.0, p.sample
+                "callset {} (sample {}) is already registered; nothing was ingested{}",
+                p.callset.0,
+                p.sample,
+                partly_stored(engine, planned)
             )));
         }
         if let Some(active) = taken.get(&p.subject) {
@@ -194,6 +196,26 @@ pub fn check_new_callsets(
         }
     }
     Ok(())
+}
+
+/// Tells which part of a multi-sample input an interrupted ingest already stored.
+fn partly_stored(engine: &WarptileEngine, planned: &[PlannedCallset]) -> String {
+    let stored = |p: &&PlannedCallset| {
+        engine
+            .callset(p.callset)
+            .is_some_and(|c| c.status == CallsetStatus::Active && c.subject == p.subject)
+    };
+    let count = planned.iter().filter(stored).count();
+    match planned.iter().find(|p| !stored(p)) {
+        Some(missing) if count > 0 => format!(
+            "; {count} of its {} samples are already stored, the first one missing is {} (callset {}): \
+             ingest a file with only the missing samples, or start again with a new store",
+            planned.len(),
+            missing.sample,
+            missing.callset.0
+        ),
+        _ => String::new(),
+    }
 }
 
 /// Registers the planned samples in `meta` and their karyotypes in `engine`. An unknown karyotype

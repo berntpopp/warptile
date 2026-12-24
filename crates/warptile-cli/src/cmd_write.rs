@@ -464,6 +464,8 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
     let state_root = args.access.local_state_root()?;
     let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
+    // Changes replayed from the WAL of an interrupted writer become part of the snapshot.
+    engine.flush().await?;
     let mut results = Vec::new();
     if let Some(stripe_raw) = args.stripe {
         let stripe = SubjectStripeId(stripe_raw);

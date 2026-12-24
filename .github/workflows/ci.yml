@@ -13,6 +13,8 @@ env:
   # Without these the test binaries fill the runner's disk and the linker dies with a bus error.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
+  # The randomised tests take half an hour unoptimised. Assertions and overflow checks stay on.
+  CARGO_PROFILE_DEV_OPT_LEVEL: "1"
   RUST_BACKTRACE: "1"
 
 jobs:

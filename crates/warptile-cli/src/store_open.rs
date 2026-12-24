@@ -152,8 +152,8 @@ pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore
     Ok((engine, meta, keyring))
 }
 
-/// Opens a read-only query handle via [`WarptileEngine::open_readonly_uri`] (skipping `cs/`,
-/// `pack/`, and `wal/` discovery) plus minimal [`StoreMeta`] (`contigs.json` only).
+/// Opens a read-only query handle via [`WarptileEngine::open_readonly_uri`] (skipping `cs/`
+/// and `pack/`) plus minimal [`StoreMeta`] (`contigs.json` only).
 ///
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
