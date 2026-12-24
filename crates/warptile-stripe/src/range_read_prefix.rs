@@ -4,16 +4,14 @@
 use std::cmp::Ordering;
 
 use warptile_core::wire::WireCursor;
-use warptile_core::{
-    AlleleUid, CoordSystemDigest, CoreError, ModalitySlot, SubjectStripeId, WindowId,
-};
+use warptile_core::{AlleleUid, CoreError, ModalitySlot, SubjectStripeId, WindowId};
 
+use crate::allele_directory::AlleleDirectory;
 use crate::supertile::{
     FLAG_SECTION_SUBTOC, FLAG_SOMATIC, SECTION_DIR_ENTRY_LEN, SectionDirEntry, SuperTileHeader,
-    TOC_POS_SORTED, TOC_TAG, TOC_UNIFORM_COORD, TOC_VRS_SORTED, TOC_WIRE_LEN, TileAllele,
-    WTL_HEADER_LEN,
+    TOC_TAG, TOC_WIRE_LEN, TileAllele, WTL_HEADER_LEN,
 };
-use crate::supertile_toc::{SoaOffsets, compute_soa_offsets, read_chunk, read_le_u32};
+use crate::supertile_toc::{check_toc_flags, parse_allele_directory};
 use crate::wirefmt::to_usize;
 
 /// Outcome of parsing a `.wtl` prefix byte range via [`parse_tile_prefix`].
@@ -36,7 +34,7 @@ pub struct TilePrefixIndex {
     header: SuperTileHeader,
     section_count: usize,
     section_dir_offset: usize,
-    soa: SoaOffsets,
+    alleles: AlleleDirectory,
 }
 
 impl TilePrefixIndex {
@@ -67,161 +65,33 @@ impl TilePrefixIndex {
         self.header.allele_count
     }
 
-    fn coord_at(&self, idx: usize) -> Option<&[u8; 24]> {
-        let bytes = self.prefix.get(self.soa.coord_start..)?;
-        if self.soa.uniform_coord {
-            read_chunk::<24>(bytes, 0)
-        } else {
-            read_chunk::<24>(bytes, idx)
-        }
-    }
-
-    fn pos_at(&self, idx: usize) -> Option<u32> {
-        read_le_u32(self.prefix.get(self.soa.pos_start..)?, idx)
-    }
-
-    fn vrs_at(&self, idx: usize) -> Option<&[u8; 24]> {
-        read_chunk::<24>(self.prefix.get(self.soa.vrs_start..)?, idx)
-    }
-
-    fn skey_at(&self, idx: usize) -> Option<&[u8; 16]> {
-        read_chunk::<16>(self.prefix.get(self.soa.skey_start..)?, idx)
-    }
-
-    fn pos_perm_at(&self, rank: usize) -> Option<usize> {
-        if self.soa.pos_sorted {
-            Some(rank)
-        } else {
-            let raw = read_le_u32(self.prefix.get(self.soa.pos_perm_start..)?, rank)?;
-            usize::try_from(raw).ok()
-        }
-    }
-
-    fn vrs_perm_at(&self, rank: usize) -> Option<usize> {
-        if self.soa.vrs_sorted {
-            Some(rank)
-        } else {
-            let raw = read_le_u32(self.prefix.get(self.soa.vrs_perm_start..)?, rank)?;
-            usize::try_from(raw).ok()
-        }
-    }
-
-    /// $O(1)$ zero-copy read of `pos_0based` for `allele_idx`.
+    /// Position of `allele_idx`.
     #[must_use]
     pub fn allele_pos(&self, allele_idx: u32) -> Option<u32> {
-        let idx = usize::try_from(allele_idx).ok()?;
-        (idx < self.soa.count).then(|| self.pos_at(idx)).flatten()
+        self.alleles.allele_pos(&self.prefix, allele_idx)
     }
 
-    /// $O(1)$ zero-copy reconstruction of [`TileAllele`] at `allele_idx`.
+    /// Identifier and position of `allele_idx`.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if the on-wire `SoA` entry is corrupt.
     pub fn allele(&self, allele_idx: u32) -> Result<Option<TileAllele>, CoreError> {
-        let Ok(idx) = usize::try_from(allele_idx) else {
-            return Ok(None);
-        };
-        if idx >= self.soa.count {
-            return Ok(None);
-        }
-        let (Some(&coord), Some(pos_0based), Some(&vrs_digest), Some(&anchor_sort_key)) = (
-            self.coord_at(idx),
-            self.pos_at(idx),
-            self.vrs_at(idx),
-            self.skey_at(idx),
-        ) else {
-            return Err(CoreError::Codec("truncated SoA allele column".to_owned()));
-        };
-        Ok(Some(TileAllele {
-            uid: AlleleUid {
-                coord_system: CoordSystemDigest(coord),
-                anchor_sort_key,
-                vrs_digest,
-            },
-            pos_0based,
-        }))
+        self.alleles.allele(&self.prefix, allele_idx)
     }
 
-    /// $O(\log A)$ zero-copy binary search of `uid` over the prefix `SoA` columns.
+    /// $O(\log A)$ search for `uid`.
     #[must_use]
     pub fn allele_index(&self, uid: &AlleleUid) -> Option<u32> {
-        if self.soa.count == 0 {
-            return None;
-        }
-        if self.soa.uniform_coord && self.coord_at(0) != Some(&uid.coord_system.0) {
-            return None;
-        }
-        let mut lo = 0_usize;
-        let mut hi = self.soa.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let cand = self.vrs_perm_at(mid)?;
-            let cmp = self
-                .vrs_at(cand)?
-                .cmp(&uid.vrs_digest)
-                .then_with(|| {
-                    self.skey_at(cand)
-                        .map_or(Ordering::Less, |sk| sk.cmp(&uid.anchor_sort_key))
-                })
-                .then_with(|| {
-                    self.coord_at(cand)
-                        .map_or(Ordering::Less, |c| c.cmp(&uid.coord_system.0))
-                });
-            match cmp {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return u32::try_from(cand).ok(),
-            }
-        }
-        None
+        self.alleles.allele_index(&self.prefix, uid)
     }
 
-    /// $O(\log A)$ zero-copy lookup of all `(allele_idx, TileAllele)` entries anchored at
-    /// `pos_0based`.
+    /// $O(\log A)$ lookup of all `(allele_idx, TileAllele)` entries anchored at `pos_0based`.
     ///
     /// # Errors
-    /// Propagates `SoA` decoding errors.
+    /// Propagates [`Self::allele`] errors on corrupt `SoA` columns.
     pub fn alleles_at_pos(&self, pos_0based: u32) -> Result<Vec<(u32, TileAllele)>, CoreError> {
-        if self.soa.count == 0 {
-            return Ok(Vec::new());
-        }
-        let mut lo = 0_usize;
-        let mut hi = self.soa.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let cand = self
-                .pos_perm_at(mid)
-                .ok_or_else(|| CoreError::Codec("corrupt SoA pos_perm".to_owned()))?;
-            let p = self
-                .pos_at(cand)
-                .ok_or_else(|| CoreError::Codec("corrupt SoA pos_col".to_owned()))?;
-            if p < pos_0based {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut out = Vec::new();
-        let mut rank = lo;
-        while rank < self.soa.count {
-            let cand = self
-                .pos_perm_at(rank)
-                .ok_or_else(|| CoreError::Codec("corrupt SoA pos_perm".to_owned()))?;
-            let p = self
-                .pos_at(cand)
-                .ok_or_else(|| CoreError::Codec("corrupt SoA pos_col".to_owned()))?;
-            if p > pos_0based {
-                break;
-            }
-            let idx_u32 = u32::try_from(cand).map_err(|_| CoreError::IntegerOverflow {
-                context: "SoA allele index",
-            })?;
-            if let Some(entry) = self.allele(idx_u32)? {
-                out.push((idx_u32, entry));
-            }
-            rank += 1;
-        }
-        Ok(out)
+        self.alleles
+            .alleles_between(&self.prefix, pos_0based, pos_0based)
     }
 
     fn read_dir_entry(&self, rank: usize) -> Result<SectionDirEntry, CoreError> {
@@ -318,9 +188,7 @@ fn parse_prefix_toc(
         return Err(CoreError::Codec("missing WTOC body directory".to_owned()));
     }
     let flags = cur.read_u16()?;
-    if flags & !(TOC_UNIFORM_COORD | TOC_POS_SORTED | TOC_VRS_SORTED) != 0 {
-        return Err(CoreError::Codec(format!("unknown WTOC flags {flags:#06x}")));
-    }
+    check_toc_flags(flags)?;
     let section_count = usize::from(cur.read_u16()?);
     let boundary_offset = to_usize(cur.read_u32()?, "boundary offset")?;
     let boundary_len = to_usize(cur.read_u32()?, "boundary len")?;
@@ -428,14 +296,11 @@ pub fn parse_tile_prefix(prefix: &[u8], file_len: u64) -> Result<PrefixParseOutc
         });
     }
 
-    let count = to_usize(header.allele_count, "allele count")?;
-    let soa = compute_soa_offsets(
-        count,
-        info.flags & TOC_UNIFORM_COORD != 0,
-        info.flags & TOC_POS_SORTED != 0,
-        info.flags & TOC_VRS_SORTED != 0,
-        info.allele_dir_offset,
-        info.allele_dir_len,
+    let alleles = parse_allele_directory(
+        prefix,
+        &header,
+        info.flags,
+        info.allele_dir_offset..info.allele_dir_offset.saturating_add(info.allele_dir_len),
     )?;
 
     let kept = prefix
@@ -450,6 +315,6 @@ pub fn parse_tile_prefix(prefix: &[u8], file_len: u64) -> Result<PrefixParseOutc
         header,
         section_count: info.section_count,
         section_dir_offset: info.section_dir_offset,
-        soa,
+        alleles,
     }))
 }

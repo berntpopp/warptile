@@ -21,7 +21,7 @@ use super::timeline::{
     apply_transitions, decode_transitions, empty_planes, encode_transitions, subblock_of,
     xor_planes,
 };
-use super::{ComplementBsiWindow, clip_interval_to_window, resolve_segments};
+use super::{ComplementBsiWindow, clip_interval_to_window, resolve_segments, spanning_wire};
 use crate::wire_ext::{codec_err, expect_tag, read_subject_bitmap, write_bitmap, write_tag};
 
 const SDP_TAG: [u8; 4] = *b"WSDP";
@@ -124,8 +124,8 @@ impl SpanningDeletionBuilder {
 /// Decoded spanning-deletion plane for one `64 kb` window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpanningDeletionPlane {
-    checkpoints: Vec<[Bitmap; 2]>,
-    transitions: Vec<Vec<PlaneTransition>>,
+    pub(super) checkpoints: Vec<[Bitmap; 2]>,
+    pub(super) transitions: Vec<Vec<PlaneTransition>>,
 }
 
 impl Default for SpanningDeletionPlane {
@@ -220,6 +220,17 @@ impl SpanningDeletionPlane {
         if self.is_empty() {
             return Ok(Vec::new());
         }
+        spanning_wire::encode(self)
+    }
+
+    /// Serializes the plane in the older `WSDP` form, which [`Self::decode_wire`] still reads.
+    ///
+    /// # Errors
+    /// Returns a framing error if any length overflows.
+    pub fn encode_wire_v1(&self) -> Result<Vec<u8>, CoreError> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut w = WireWriter::new();
         write_tag(&mut w, SDP_TAG);
         let mut start = 0_u32;
@@ -233,7 +244,7 @@ impl SpanningDeletionPlane {
         Ok(w.into_bytes())
     }
 
-    /// Parses a plane written by [`Self::encode_wire`] (empty input = empty plane).
+    /// Parses a plane written by [`Self::encode_wire`] or [`Self::encode_wire_v1`] (empty input = empty plane).
     ///
     /// # Errors
     /// Returns a wire or codec error for malformed input or overlapping `het`/`hom` states.
@@ -242,6 +253,10 @@ impl SpanningDeletionPlane {
             return Ok(Self::default());
         }
         let mut cur = WireCursor::new(bytes);
+        if bytes.starts_with(&spanning_wire::SD2_TAG) {
+            cur.read_array::<4>()?;
+            return spanning_wire::decode(&mut cur);
+        }
         expect_tag(&mut cur, SDP_TAG)?;
         let mut checkpoints = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
         let mut transitions = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);

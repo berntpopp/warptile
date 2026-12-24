@@ -13,6 +13,7 @@
 //!   and the [`SpanningDeletionPlane`].
 #![forbid(unsafe_code)]
 
+pub mod bit_io;
 mod bitmap_build;
 pub mod callability_bsi;
 pub mod common_plane;

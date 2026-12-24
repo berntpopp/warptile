@@ -481,6 +481,8 @@ fn spanning_deletion_plane_matches_brute_force_everywhere() {
         let bytes = plane.encode_wire().unwrap();
         let decoded = SpanningDeletionPlane::decode_wire(&bytes).unwrap();
         assert_eq!(decoded, plane);
+        let old = plane.encode_wire_v1().unwrap();
+        assert_eq!(SpanningDeletionPlane::decode_wire(&old).unwrap(), plane);
         for off in 0..=u16::MAX {
             let (het, hom) = decoded.star_at(off);
             assert!(!het.intersect(&hom));
@@ -513,6 +515,30 @@ fn spanning_deletion_plane_matches_brute_force_everywhere() {
     assert_eq!(p.transition_count(0), 1);
     assert_eq!(p.star_het_at(4096).to_vec(), vec![0]);
     assert!(p.star_het_at(4097).is_empty());
+}
+
+/// Changes on sub-block borders, repeated carrier sets and a cohort where most subjects change.
+#[test]
+fn spanning_plane_round_trips_repeats_borders_and_dense_sets() {
+    let mut b = SpanningDeletionBuilder::new(WIN);
+    for s in 0..3_000_u16 {
+        let id = LocalSubjectId(s);
+        if s % 10 != 0 {
+            b.add_offsets(id, 0, 4_096, false).unwrap();
+            b.add_offsets(id, 8_192, 65_536, s % 3 == 0).unwrap();
+        }
+        if s % 7 == 0 {
+            b.add_offsets(id, 1_000, 1_010, false).unwrap();
+            b.add_offsets(id, 5_000, 5_001, false).unwrap();
+            b.add_offsets(id, 65_535, 65_536, false).unwrap();
+        }
+    }
+    let plane = b.build().unwrap();
+    let new = plane.encode_wire().unwrap();
+    let old = plane.encode_wire_v1().unwrap();
+    assert_eq!(SpanningDeletionPlane::decode_wire(&new).unwrap(), plane);
+    assert_eq!(SpanningDeletionPlane::decode_wire(&old).unwrap(), plane);
+    assert!(new.len() * 5 < old.len(), "{} of {}", new.len(), old.len());
 }
 
 #[test]
@@ -584,7 +610,7 @@ fn spanning_plane_rejects_het_hom_overlap_created_by_a_transition() {
     builder
         .add_offsets(LocalSubjectId(0x0202), 100, 200, true)
         .unwrap();
-    let mut bytes = builder.build().unwrap().encode_wire().unwrap();
+    let mut bytes = builder.build().unwrap().encode_wire_v1().unwrap();
     assert!(SpanningDeletionPlane::decode_wire(&bytes).is_ok());
     let hom_ids: Vec<usize> = (0..bytes.len() - 1)
         .filter(|&i| bytes[i..i + 2] == [0x02, 0x02])

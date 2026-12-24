@@ -296,6 +296,32 @@ impl AlleleUid {
         }
     }
 
+    /// Same as [`Self::compute`] for a [`LocusAnchor::Linear`] spanning `ref_bases` and an
+    /// [`AllelePayload::LinearAlt`], without building either.
+    #[must_use]
+    pub fn compute_linear(
+        coord_system: CoordSystemDigest,
+        contig: ContigId,
+        pos_0based: u32,
+        ref_bases: &[u8],
+        alt_bases: &[u8],
+    ) -> Self {
+        let anchor = LocusAnchor::Linear {
+            contig,
+            pos_0based,
+            ref_len: u32::try_from(ref_bases.len()).unwrap_or(u32::MAX),
+        };
+        let mut w = WireWriter::with_capacity(64);
+        w.write_raw(&coord_system.0);
+        encode_anchor_for_hash(&mut w, &anchor);
+        encode_linear_alt_for_hash(&mut w, ref_bases, alt_bases);
+        Self {
+            coord_system,
+            anchor_sort_key: anchor.sort_key(),
+            vrs_digest: sha512t24u(w.as_slice()),
+        }
+    }
+
     /// Serializes this identifier into exactly 64 bytes.
     #[must_use]
     pub fn to_bytes(self) -> [u8; Self::WIRE_LEN] {
@@ -368,18 +394,20 @@ fn encode_anchor_for_hash(w: &mut WireWriter, anchor: &LocusAnchor) {
     }
 }
 
+fn encode_linear_alt_for_hash(w: &mut WireWriter, ref_bases: &[u8], alt_bases: &[u8]) {
+    w.write_u8(1);
+    w.write_varint_u64(u64::try_from(ref_bases.len()).unwrap_or(u64::MAX));
+    w.write_raw(ref_bases);
+    w.write_varint_u64(u64::try_from(alt_bases.len()).unwrap_or(u64::MAX));
+    w.write_raw(alt_bases);
+}
+
 fn encode_payload_for_hash(w: &mut WireWriter, payload: &AllelePayload) {
     match payload {
         AllelePayload::LinearAlt {
             ref_bases,
             alt_bases,
-        } => {
-            w.write_u8(1);
-            w.write_varint_u64(u64::try_from(ref_bases.len()).unwrap_or(u64::MAX));
-            w.write_raw(ref_bases);
-            w.write_varint_u64(u64::try_from(alt_bases.len()).unwrap_or(u64::MAX));
-            w.write_raw(alt_bases);
-        }
+        } => encode_linear_alt_for_hash(w, ref_bases, alt_bases),
         AllelePayload::GraphWalk { steps } => {
             w.write_u8(2);
             w.write_varint_u64(u64::try_from(steps.len()).unwrap_or(u64::MAX));

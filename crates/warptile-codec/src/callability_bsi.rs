@@ -20,6 +20,7 @@
 //! Sub-blocks (and whole windows) outside the [`AssayScope`] are written as zero bytes.
 
 pub mod spanning;
+mod spanning_wire;
 pub mod timeline;
 mod wire;
 

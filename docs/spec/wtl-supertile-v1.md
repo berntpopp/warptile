@@ -41,7 +41,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | CLI Site Table (`alleles.wmeta`) | `WMTA\x03\x00\x00\x00` (`\x01`, `\x02` read only) | `8 B` | `warptile-cli/src/store_sites.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
-| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` (`WBS2`, `WBSI` read only) / `WSDP` / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
+| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` (`WBS2`, `WBSI` read only) / `WSD2` (`WSDP` read only) / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
 
 ## 2. `.wtl` Layout, `WTOC` Directory & Zero-Copy `SuperTileView<B>`
 
@@ -86,7 +86,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Rel. Offset | File Offset | Size | Field | Description |
 | --- | --- | --- | --- | --- |
 | `0` | `64` | `4` | `toc_tag` | `WTOC` (`TOC_TAG`) |
-| `4` | `68` | `2` | `toc_flags` | `TOC_UNIFORM_COORD` (`0x0001`), `TOC_POS_SORTED` (`0x0002`), `TOC_VRS_SORTED` (`0x0004`); bits `3..16` must be `0` |
+| `4` | `68` | `2` | `toc_flags` | `TOC_UNIFORM_COORD` (`0x0001`), `TOC_POS_SORTED` (`0x0002`), `TOC_VRS_SORTED` (`0x0004`), `TOC_PACKED_ALLELES` (`0x0008`); bits `4..16` must be `0` |
 | `6` | `70` | `2` | `section_count` | Number of sparse `(stripe, modality)` germline sections (`u16`) |
 | `8` | `72` | `4` | `boundary_offset` | Absolute file offset of `BoundaryIndex` (`96_u32`) |
 | `12` | `76` | `4` | `boundary_len` | Byte length of `BoundaryIndex` (`u32`) |
@@ -176,7 +176,8 @@ interval metadata, keeping each implicit van Emde Boas tree node at **`16` bytes
 Implemented in `crates/warptile-stripe/src/{supertile_builder,supertile_toc,supertile_view}.rs`.
 When `allele_count == 0`, `allele_dir_len == 0` and
 `toc_flags = 0x0007` (`TOC_UNIFORM_COORD | TOC_POS_SORTED | TOC_VRS_SORTED`).
-For `A = header.allele_count > 0`, the directory stores up to six contiguous
+With `TOC_PACKED_ALLELES` it has the [packed form](wtl-packed-v1.md). Otherwise,
+for `A = header.allele_count > 0`, the directory stores up to six contiguous
 columnar arrays (no per-column headers; offsets are derived deterministically
 from `(A, toc_flags)`):
 
@@ -320,7 +321,7 @@ Writers use `WBS4` only when at least one sub-block is partly covered. Older rea
 
 ### 6.2 `SpanningDeletionPlane` (`WSDP`, `callability_bsi/spanning.rs`)
 
-Empty planes encode to **`0` bytes**. Non-empty planes encode:
+Empty planes encode to **`0` bytes**. Others are written as [`WSD2`](wtl-packed-v1.md); older tiles have:
 
 `"WSDP" (4 B) | 16 × (star_het_checkpoint: varint-len Portable Roaring, star_hom_checkpoint: varint-len Portable Roaring, transitions)`
 

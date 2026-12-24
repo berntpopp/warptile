@@ -14,6 +14,7 @@
 //!   the `.wtl` v1 Super-Tile format delegated to [`warptile_codec`].
 #![forbid(unsafe_code)]
 
+mod allele_directory;
 pub mod annotation;
 pub mod bench;
 pub mod bitset;

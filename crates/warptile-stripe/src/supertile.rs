@@ -53,6 +53,10 @@ pub(crate) const SECTION_DIR_ENTRY_LEN: usize = 16;
 pub(crate) const TOC_UNIFORM_COORD: u16 = 1 << 0;
 pub(crate) const TOC_POS_SORTED: u16 = 1 << 1;
 pub(crate) const TOC_VRS_SORTED: u16 = 1 << 2;
+/// The allele directory has the packed form.
+pub(crate) const TOC_PACKED_ALLELES: u16 = 1 << 3;
+/// Flags of a tile with a packed allele directory.
+pub(crate) const TOC_PACKED_FLAGS: u16 = TOC_PACKED_ALLELES | TOC_UNIFORM_COORD | TOC_POS_SORTED;
 
 /// Parsed 64-byte Super-Tile header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
