@@ -1,0 +1,156 @@
+//! Small dense triangular systems and the collinearity checks of `plink2 --glm`.
+
+/// Largest absolute correlation of two predictors (`plink2 --max-corr` default).
+pub(crate) const MAX_CORRELATION: f64 = 0.999;
+/// Largest variance inflation factor of a predictor (`plink2 --vif` default).
+pub(crate) const MAX_INFLATION: f64 = 50.0;
+
+pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// Lower Cholesky factor by rows of a symmetric matrix given by its lower rows. `None` when a
+/// pivot is below `min_pivot`.
+pub(crate) fn cholesky(rows: &[Vec<f64>], min_pivot: f64) -> Option<Vec<Vec<f64>>> {
+    let mut lower: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (&diagonal, rest) = row.split_last()?;
+        let mut out: Vec<f64> = Vec::with_capacity(row.len());
+        for (v, earlier) in rest.iter().zip(&lower) {
+            out.push((v - dot(&out, earlier)) / earlier.last()?);
+        }
+        let pivot = diagonal - dot(&out, &out);
+        if pivot.is_nan() || pivot < min_pivot {
+            return None;
+        }
+        out.push(pivot.sqrt());
+        lower.push(out);
+    }
+    Some(lower)
+}
+
+/// Solves `L x = b`.
+pub(crate) fn solve_lower(lower: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
+    let mut x: Vec<f64> = Vec::with_capacity(b.len());
+    for (row, b) in lower.iter().zip(b) {
+        let pivot = row.last().copied().unwrap_or(f64::NAN);
+        x.push((b - dot(&x, row)) / pivot);
+    }
+    x
+}
+
+/// Predictors that carry almost the same information.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Collinear {
+    /// Two covariates and their correlation.
+    Correlated(usize, usize, f64),
+    /// A covariate and its variance inflation factor.
+    Inflated(usize, f64),
+}
+
+impl Collinear {
+    /// Replaces positions within a fit by the covariate columns they stand for.
+    pub(crate) fn rename(self, columns: &[usize]) -> Self {
+        let column = |i: usize| columns.get(i).copied().unwrap_or(i);
+        match self {
+            Self::Correlated(a, b, r) => Self::Correlated(column(a), column(b), r),
+            Self::Inflated(c, vif) => Self::Inflated(column(c), vif),
+        }
+    }
+}
+
+/// Upper triangular `R` with `[1, C] = Q R` and orthonormal `Q`, for covariates `C` that passed
+/// the collinearity checks.
+pub(crate) struct Factor {
+    /// Columns down to the diagonal; the first belongs to the intercept.
+    columns: Vec<Vec<f64>>,
+    /// Centred sum of squares of each covariate.
+    squares: Vec<f64>,
+    /// Rows from the diagonal of the inverse of `R` without the intercept.
+    inverse: Vec<Vec<f64>>,
+}
+
+impl Factor {
+    pub(crate) fn new(columns: Vec<Vec<f64>>) -> Result<Self, Collinear> {
+        let k = columns.len().saturating_sub(1);
+        let mut out = Self {
+            columns,
+            squares: Vec::with_capacity(k),
+            inverse: Vec::with_capacity(k),
+        };
+        out.squares = out.covariates().map(|c| dot(c, c)).collect();
+        for (j, (b, b_squares)) in out.covariates().zip(&out.squares).enumerate() {
+            for (i, (a, a_squares)) in out.covariates().zip(&out.squares).take(j).enumerate() {
+                let r = dot(a, b) / (a_squares * b_squares).sqrt();
+                if r.is_nan() || r.abs() > MAX_CORRELATION {
+                    return Err(Collinear::Correlated(i, j, r));
+                }
+            }
+        }
+        // Row r of the inverse W solves W R = I from the diagonal rightwards.
+        out.inverse = (0..k)
+            .map(|r| {
+                let mut row: Vec<f64> = Vec::with_capacity(k.saturating_sub(r));
+                for column in out.covariates().skip(r) {
+                    let below = column.get(r..).unwrap_or_default();
+                    let pivot = below.last().copied().unwrap_or(f64::NAN);
+                    let sum = if row.is_empty() {
+                        1.0
+                    } else {
+                        -dot(&row, below)
+                    };
+                    row.push(sum / pivot);
+                }
+                row
+            })
+            .collect();
+        for (c, (row, squares)) in out.inverse.iter().zip(&out.squares).enumerate() {
+            let inflation = squares * dot(row, row);
+            if inflation.is_nan() || inflation > MAX_INFLATION {
+                return Err(Collinear::Inflated(c, inflation));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Covariate columns without the intercept row.
+    fn covariates(&self) -> impl Iterator<Item = &[f64]> {
+        self.columns
+            .iter()
+            .skip(1)
+            .map(|c| c.get(1..).unwrap_or_default())
+    }
+
+    /// The factor `L'R` over a subset of rows whose `Q` rows have the Gram matrix `LL'`.
+    pub(crate) fn times_lower(&self, lower: &[Vec<f64>]) -> Result<Self, Collinear> {
+        let product = |column: &Vec<f64>| {
+            (0..column.len())
+                .map(|i| {
+                    let terms = lower.iter().zip(column).skip(i);
+                    terms.filter_map(|(row, v)| Some(row.get(i)? * v)).sum()
+                })
+                .collect()
+        };
+        Self::new(self.columns.iter().map(product).collect())
+    }
+
+    /// Whether a genotype passes the collinearity checks together with the covariates. `along` is
+    /// its projection onto the basis without the intercept, `total` its centred sum of squares
+    /// and `left` what the covariates leave of it.
+    pub(crate) fn admits(&self, along: &[f64], total: f64, left: f64) -> bool {
+        let inflated = |v: f64| v.is_nan() || v > MAX_INFLATION;
+        if left <= 0.0 || inflated(total / left) {
+            return false;
+        }
+        let covariates = self.covariates().zip(&self.squares).zip(&self.inverse);
+        for (r, ((column, squares), inverse)) in covariates.enumerate() {
+            let correlation = dot(column, along) / (squares * total).sqrt();
+            let coefficient = dot(inverse, along.get(r..).unwrap_or_default());
+            let inflation = squares * (dot(inverse, inverse) + coefficient * coefficient / left);
+            if correlation.abs() > MAX_CORRELATION || inflated(inflation) {
+                return false;
+            }
+        }
+        true
+    }
+}

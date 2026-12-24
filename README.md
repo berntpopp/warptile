@@ -127,9 +127,9 @@ flowchart TB
 | `warptile-stripe` | `.wtl` `SuperTile` & zero-copy `SuperTileView<B>`, slim `coitrees` `BoundaryIndex`, single-framed `.wtl.col` `DetachedColumn` + `RankCellOverlay`, `.wtl.ann` `AlleleAnnotationTable`, `SomaticPlane`, register-fused `rayon` cascade & `StripeCascadeBenchUnit` |
 | `warptile-catalog` | Compact CAS `ManifestSnapshot` + partitioned KV (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`), `PutMode::Create` `.blob`/`.wtl` objects, durable `WWAL` `ShardedMemWal` with L0 backpressure, batched 5%-tombstone `StripeCompactor`, lazy LRU `SuperTileView` cache, GDPR shred scrub & GC |
 | `warptile-io` | `noodles` VCFv4.2–v4.5 / GVCF (`<NON_REF>`/`<*>`, haploid `PL`, `LAA=.`, `0/0` collapsing, symbolic SV `StructuralClaim`) / BCFv2.2 I/O, streaming bidirected per-contig `rGFA` & `-`-strand `GAF`, `8,192`-row streaming Arrow `RecordBatchReader`, C++ `plink2`-conformant `.pgen` (`vrtype` `{0, 4, 6, 7}`) |
-| `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all 11 subcommands |
+| `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all 13 subcommands |
 
-## CLI Quickstart (11 Subcommands)
+## CLI Quickstart (13 Subcommands)
 
 Run `cargo run -p warptile-cli -- <subcommand> --help` for full option details.
 All store subcommands encrypt `.warp` capsules by default with `<store>/warptile_meta/keyring.wkey`
@@ -150,6 +150,8 @@ command fails when `--store` does not exist.
 | `export` | Export a single callset (`vcf`, `bcf`, `arrow-json`) or the cohort (`vcf`, `bcf`, `arrow-json`, PLINK 2 `pgen`, VCF Zarr `vcz`) |
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
+| `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
+| `gwas` | Linear regression of quantitative traits (`--phenotypes`) on every allele, optionally adjusted for `--covariates` |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
 Copy-paste runnable workflow:
@@ -202,6 +204,31 @@ warptile bench --stripes 15259 --modalities 4
   in `vcf`, `bcf` and `vcz`; a `pgen` hardcall cannot express it and is written as missing.
 - Output files are replaced only after the export succeeded. `--output -` streams `vcf`, `bcf` and
   `arrow-json` to standard output and prints the JSON status to standard error.
+
+### Association tests (`gwas`)
+
+```bash
+warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates covariates.tsv \
+  --covar-names AGE,SEX,PC1,PC2 --out gwas.tsv
+```
+
+- Each trait is regressed on the dosage of each allele with an intercept and the covariates. For
+  quantitative traits, `N`, `AC`, `AN`, `BETA`, `SE`, `T_STAT` and `P` equal those of
+  `plink2 --glm hide-covar omit-ref` (or `allow-no-covars` without `--covariates`) at biallelic
+  autosomal sites. A multi-allelic site is tested one allele at a time; `plink2` fits its alleles
+  jointly.
+- Both tables have the sample name (or `id:<number>`) first and then numeric columns. `NA`, `nan`,
+  `.` and empty cells are missing. `-9` is a number. `--covar-names` picks covariate columns; the
+  default is all of them.
+- A subject takes part if it has the trait, every covariate and a genotype at the site. The t
+  distribution has `N - k - 2` degrees of freedom for `k` covariates.
+- A covariate with one value among the subjects of a trait is ignored for that trait and listed in
+  `constant_covariates_ignored`. Covariates that correlate above 0.999, or whose variance inflation
+  factor exceeds 50, are an error. If the genotype or the missing genotypes of a site push the
+  predictors over these limits, its statistics are `NA`. The limits are the `plink2` defaults.
+  Covariates need no rescaling.
+- Every trait is treated as quantitative, including one with only two values. There is no logistic
+  regression, categorical covariates must be recoded as numbers, and sex is not added on `chrX`.
 
 ## Verification Contract
 

@@ -6,11 +6,13 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::json;
-use warptile_catalog::{BatchPrsOutput, GwasRegion, GwasSite, GwasTraitResult, PrsOptions};
+use warptile_catalog::{
+    BatchPrsOutput, GwasCovariates, GwasRegion, GwasSite, GwasTraitResult, PrsOptions,
+};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 use warptile_io::encode_uid_hex;
 
-use crate::analytics_input::{parse_phenotypes_tsv, parse_prs_weights_tsv};
+use crate::analytics_input::{parse_covariates_tsv, parse_phenotypes_tsv, parse_prs_weights_tsv};
 use crate::args_analytics::{GwasArgs, PrsArgs};
 use crate::cmd_write::open_store_for_query;
 use crate::store_meta::StoreMeta;
@@ -65,11 +67,12 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
-/// Executes `warptile gwas`: ordinary least squares of each trait on the dosage of each allele.
+/// Executes `warptile gwas`: ordinary least squares of each trait on the dosage of each allele,
+/// with an intercept and optional covariates.
 ///
 /// # Errors
 /// Returns [`CoreError::NotFound`] on unknown `--contig`, [`CoreError::Codec`] on malformed
-/// phenotype TSV input, or propagates engine/output write errors.
+/// phenotype or covariate TSV input or collinear covariates, or propagates engine/output write errors.
 pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let (engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
@@ -92,23 +95,60 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         start_0based: args.start,
         end_0based_excl: args.end,
     };
-    let sites = engine.gwas_linear(&parsed.phenotypes, region, modality)?;
+    let covariates = args
+        .covariates
+        .as_ref()
+        .map(|path| parse_covariates_tsv(path, &live_subjects, &meta, args.covar_names.as_deref()))
+        .transpose()?;
+    let mut covariate_report = Vec::new();
+    let sites = if let Some(table) = covariates {
+        let complete = (0..live_subjects.len())
+            .filter(|&s| {
+                table
+                    .columns
+                    .iter()
+                    .all(|c| matches!(c.get(s), Some(Some(_))))
+            })
+            .count();
+        covariate_report.push(("covariates", json!(table.names)));
+        covariate_report.push(("subjects_with_all_covariates", json!(complete)));
+        let covariates = GwasCovariates {
+            names: table.names,
+            columns: table.columns,
+        };
+        let adjusted =
+            engine.gwas_linear_covariates(&parsed.columns, &covariates, region, modality)?;
+        let constant: serde_json::Map<String, serde_json::Value> = parsed
+            .names
+            .iter()
+            .zip(adjusted.constant_covariates)
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(name, names)| (name.clone(), json!(names)))
+            .collect();
+        covariate_report.push(("constant_covariates_ignored", json!(constant)));
+        adjusted.sites
+    } else {
+        engine.gwas_linear(&parsed.columns, region, modality)?
+    };
     let mut result = json!({
         "sites": sites.len(),
-        "traits": parsed.trait_names,
+        "traits": parsed.names,
         "subjects": live_subjects.len(),
         "matched_subjects": parsed.matched_subjects,
         "phenotyped_without_genotypes": parsed.without_genotypes,
     });
+    for (key, value) in covariate_report {
+        set(&mut result, key, value);
+    }
     if let Some(out_path) = &args.out {
-        write_gwas_tsv(out_path, &meta, &parsed.trait_names, &sites)
+        write_gwas_tsv(out_path, &meta, &parsed.names, &sites)
             .map_err(|e| write_error(out_path, &e))?;
         set(&mut result, "out", json!(out_path.display().to_string()));
     } else {
         let preview: Vec<serde_json::Value> = sites
             .iter()
             .take(GWAS_JSON_PREVIEW_LIMIT)
-            .map(|site| gwas_site_json(&meta, &parsed.trait_names, site))
+            .map(|site| gwas_site_json(&meta, &parsed.names, site))
             .collect();
         set(&mut result, "preview", json!(preview));
     }
