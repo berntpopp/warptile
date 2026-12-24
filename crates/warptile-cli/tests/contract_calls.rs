@@ -156,6 +156,11 @@ fn haploid_calls_and_half_calls_stay_apart() {
         "chr1 100 A C 1 ./1 1/.",
         "chr1 200 A C 0 1 0/.",
         "chr1 300 A C 0/1 0 ./0",
+        "chr1 400 A C ./0 ./0 1",
+        "chr1 500 A C 1 ./0 ./1",
+        "chr1 600 A C ./0 1 0",
+        "chr1 700 A C 0 0 ./1",
+        "chr1 800 A C ./1 ./1 0",
         "chrX 50000000 A C ./1 1/. 1",
         "chrX 50000100 A C 1 ./1 0",
         "chrX 50000200 A C 0/1 0 ./1",
@@ -175,6 +180,51 @@ fn haploid_calls_and_half_calls_stay_apart() {
         store.run("compact", &["--force"]);
         assert_eq!(exported(&store), expected, "{mode:?} compacted");
     }
+}
+
+/// Every way to write a genotype, at random. `.` and `./.` are the same no-call.
+#[test]
+fn random_genotypes_are_exported_as_written() {
+    const CALLS: [&str; 18] = [
+        "0/0", "0|0", "0/1", "1/0", "0|1", "1|0", "1/1", "1|1", "1", "0", "./.", ".|.", "./1",
+        "1/.", ".|1", "1|.", "./0", "0|.",
+    ];
+    let mut rng = 11;
+    let mut rows = Vec::new();
+    for (contig, first) in [("chr1", 65_100), ("chrX", 50_000_000), ("chrM", 100)] {
+        let mut pos = first;
+        for _ in 0..60 {
+            pos += 1 + next(&mut rng, 20);
+            let mut row = format!("{contig} {pos} A C");
+            for _ in 0..8 {
+                let common = next(&mut rng, 2) == 0;
+                let call = if common {
+                    0
+                } else {
+                    next(&mut rng, CALLS.len())
+                };
+                let _ = write!(row, " {}", CALLS[call]);
+            }
+            // Alleles nobody carries need not be exported.
+            row.push_str(" 0/1");
+            rows.push(row);
+        }
+    }
+    let expected: Vec<&str> = rows.iter().map(|r| r.split_once(' ').unwrap().1).collect();
+    let batch = rows.iter().map(String::as_str).collect();
+    in_every_mode(&[batch], |store, context| {
+        let got: Vec<String> = exported(store)
+            .iter()
+            .map(|row| {
+                let cells = row.split(' ').map(|c| if c == "." { "./." } else { c });
+                cells.collect::<Vec<_>>().join(" ")
+            })
+            .collect();
+        for (got, want) in got.iter().zip(&expected) {
+            assert_eq!(got, want, "{context}");
+        }
+        assert_eq!(got.len(), expected.len(), "{context}");
+    });
 }
 
 /// `1|.` is `0|.` on the line of the other allele, which has its own `REF`.
