@@ -1,9 +1,8 @@
 //! Counts of values that ingest could not store as written, for the caller to report.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use warptile_core::{AlleleUid, ContigId};
+use warptile_core::{AlleleUidHashMap, ContigId};
 
 use super::bulk::ParsedLine;
 use super::bulk_parse::parse_gt_str;
@@ -46,6 +45,13 @@ struct AlleleCall {
 impl AlleleCall {
     fn of(line: &ParsedLine<'_>, sample: usize, alt: u16) -> Option<Self> {
         let text = line.gt_text(sample)?;
+        if matches!(text, "0|0" | "0/0") {
+            return Some(Self {
+                called: 2,
+                copies: 0,
+                haplotypes: (text == "0|0").then_some(0),
+            });
+        }
         // The lines are parsed afterwards, which reports malformed genotypes with their place.
         let Ok(gt) = parse_gt_str(text) else {
             return Some(Self::default());
@@ -81,13 +87,13 @@ impl AlleleCall {
 #[derive(Debug, Default)]
 pub(super) struct RepeatedAlleles {
     /// Calls of the last lines of the previous batch, which the next lines may repeat.
-    open: HashMap<AlleleUid, Vec<AlleleCall>>,
+    open: AlleleUidHashMap<Vec<AlleleCall>>,
 }
 
 impl RepeatedAlleles {
     /// Counts the contradicting calls among `lines`, the next ones of the file, and those before.
     pub(super) fn check(&mut self, lines: &[ParsedLine<'_>], samples: usize, notes: &IngestNotes) {
-        let mut seen: HashMap<AlleleUid, (&ParsedLine<'_>, u16)> = HashMap::new();
+        let mut seen: AlleleUidHashMap<(&ParsedLine<'_>, u16)> = AlleleUidHashMap::default();
         for line in lines {
             for alt in &line.site.precomputed_alts {
                 let index = alt.alt_idx_1based;

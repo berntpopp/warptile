@@ -333,7 +333,9 @@ pub(super) fn precompute_site_alts(
         out.push(resolve_alt_allele(site, alt_str, alt_idx_1based, options)?);
     }
     let mut names = AlleleUidHashSet::default();
-    if let Some(twice) = out.iter().find(|a| !names.insert(a.allele_uid)) {
+    if out.len() > 1
+        && let Some(twice) = out.iter().find(|a| !names.insert(a.allele_uid))
+    {
         return Err(CoreError::Codec(format!(
             "ALT lists the allele '{}' twice",
             twice.alt_str
