@@ -63,7 +63,7 @@ chr22\t140000\trs_w2\tC\tT\t99\tPASS\t.\tGT:GQ:DP\t1/1:90:40\t1/1:90:40\t0/1:85:
     assert!(!meta_dir.join("alleles.json").exists());
     assert!(!meta_dir.join("allele_owners.json").exists());
     let wmeta_bytes = fs::read(meta_dir.join("alleles.wmeta")).unwrap();
-    assert!(wmeta_bytes.starts_with(b"WMTA\x02\x00\x00\x00"));
+    assert!(wmeta_bytes.starts_with(b"WMTA\x03\x00\x00\x00"));
 
     // Query full region summary across all 3 windows with TSV output.
     let tsv_path = tmp.path().join("region_summary.tsv");
@@ -417,10 +417,7 @@ chr22\t140000\trs_shared_w2\tC\tA\t99\tPASS\t.\tGT:GQ:DP\t1/1:90:40\t0/1:85:38\t
     assert_eq!(del1["pruned_alleles"], 2);
 
     // Verify alleles.wmeta retained shared + S2-private alleles and pruned S1 singletons.
-    let wmeta_raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
-    assert!(wmeta_raw.starts_with(b"WMTA\x02\x00\x00\x00"));
-    let wmeta_plain = zstd::stream::decode_all(&wmeta_raw[24..]).unwrap();
-    let wmeta_text = String::from_utf8_lossy(&wmeta_plain);
+    let wmeta_text = crate::wmeta_text(&store);
     assert!(wmeta_text.contains("rs_shared_w0"));
     assert!(wmeta_text.contains("rs_s2_priv_w1"));
     assert!(wmeta_text.contains("rs_shared_w2"));

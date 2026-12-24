@@ -72,10 +72,11 @@ impl Eq for SiteCounts {}
 
 impl SiteCounts {
     /// Number of integer fields.
-    pub(crate) const FIELDS: usize = 10;
+    pub const FIELDS: usize = 10;
 
     /// The integer fields in declaration order.
-    pub(crate) const fn counts(&self) -> [u64; Self::FIELDS] {
+    #[must_use]
+    pub const fn counts(&self) -> [u64; Self::FIELDS] {
         let [hom_ref, het, hom_alt] = self.hwe;
         [
             self.ac,

@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData};
@@ -22,6 +21,8 @@ use crate::store_meta_bin::{
     decode_alleles_wmeta, decode_samples_json, encode_alleles_wmeta, encode_samples_json,
     extract_cohort_site, record_is_indexable, record_linear_key, sort_and_dedup_sites,
 };
+
+use crate::store_sites::{RegionSites, SiteFile, sites_of};
 
 const CONTIGS_FILE: &str = "contigs.json";
 const HEADERS_FILE: &str = "headers.whdr";
@@ -380,16 +381,28 @@ impl StoreMeta {
         self.sites.get(lo..hi).unwrap_or(&[])
     }
 
-    /// Returns all loaded sites of `contig` within the 0-based half-open `range`, sorted.
+    /// Sites for reading window by window. Stays on disk unless the sites are loaded already or
+    /// the file has a format that must be read as a whole.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt allele sidecar files.
+    pub fn region_sites(&mut self) -> Result<RegionSites<'_>, CoreError> {
+        if !self.alleles_loaded
+            && let Some(file) = SiteFile::open(&self.root.join(ALLELES_WMETA_FILE))?
+        {
+            return Ok(RegionSites::File(file));
+        }
+        self.ensure_alleles_loaded()?;
+        Ok(RegionSites::Loaded(&self.sites))
+    }
+
+    /// Loaded alleles of `window`, by position and identifier.
     #[must_use]
-    pub fn sites_in(&self, contig: ContigId, range: &Range<u32>) -> &[CohortVariantSite] {
-        let before = |pos: u32| {
-            self.sites
-                .partition_point(|s| (s.contig, s.pos_0based) < (contig, pos))
-        };
-        self.sites
-            .get(before(range.start)..before(range.end))
-            .unwrap_or(&[])
+    pub fn alleles_in(&self, window: WindowId) -> Vec<AlleleUid> {
+        sites_of(&self.sites, window)
+            .iter()
+            .map(|s| s.allele_uid)
+            .collect()
     }
 
     /// Loads (or creates empty) the `.wtl.ann` [`AlleleAnnotationTable`] for `window`.

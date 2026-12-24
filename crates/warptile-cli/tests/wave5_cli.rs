@@ -4,7 +4,7 @@
 //!   `delete --shred-subject` (`gc_deleted_objects > 0`, 0 `.blob` files under `data/packs/`).
 //! - `--profile locus-gt`: 0 `.blob` files AND 0 `.wtl.col` files, with exact `AN`/`AC` parity
 //!   against `clinical-dual`.
-//! - `alleles.wmeta` v2 (`WMTA\x02\x00\x00\x00`) lossless round-trip for canonical linear and
+//! - `alleles.wmeta` v3 (`WMTA\x03\x00\x00\x00`) lossless round-trip for canonical linear and
 //!   non-canonical SV alleles, plus non-bulk locus-only `ingest` and `replace`.
 #![allow(
     clippy::unwrap_used,
@@ -131,7 +131,7 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
     assert_eq!(ingest_out["storage_profile"], "locus-bcf");
     assert_eq!(ingest_out["callset_count"], 3);
 
-    // Verify 0 .blob files under data/packs/, .wtl tiles & .wtl.col sidecars exist, and v2 alleles.wmeta.
+    // Verify 0 .blob files under data/packs/, .wtl tiles & .wtl.col sidecars exist, and v3 alleles.wmeta.
     assert_eq!(
         count_files_with_suffix(&store.join("data/packs"), ".blob"),
         0
@@ -140,7 +140,7 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
     assert!(count_files_with_suffix(&store, ".wtl") >= 2);
     assert!(count_files_with_suffix(&store, ".wtl.col") >= 2);
     let wmeta_raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
-    assert!(wmeta_raw.starts_with(b"WMTA\x02\x00\x00\x00"));
+    assert!(wmeta_raw.starts_with(b"WMTA\x03\x00\x00\x00"));
 
     // 3. inspect reports storage_profile = "locus-bcf".
     let inspect_out = run_warptile(&["inspect", "--store", store_str]);
@@ -363,7 +363,7 @@ fn cli_locus_gt_zero_blobs_zero_aux_and_exact_an_ac_parity_with_clinical_dual() 
 }
 
 #[test]
-fn cli_locus_only_non_bulk_ingest_replace_and_v2_wmeta_mixed_uids() {
+fn cli_locus_only_non_bulk_ingest_replace_and_wmeta_mixed_uids() {
     let tmp = tempfile::tempdir().unwrap();
     let store = tmp.path().join("non_bulk_locus_store");
     let store_str = store.to_str().unwrap();
@@ -410,9 +410,9 @@ chr1\t500\tsv_del\tC\t<DEL>\t95\tPASS\tSVTYPE=DEL;END=1500\tGT:DP\t0/1:30
     assert_eq!(ing["storage_profile"], "locus-bcf");
     assert_eq!(count_files_with_suffix(&store, ".blob"), 0);
 
-    // Verify alleles.wmeta v2 persisted both canonical linear SNV and non-canonical SV losslessly.
+    // Verify alleles.wmeta v3 persisted both canonical linear SNV and non-canonical SV losslessly.
     let wmeta_raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
-    assert!(wmeta_raw.starts_with(b"WMTA\x02\x00\x00\x00"));
+    assert!(wmeta_raw.starts_with(b"WMTA\x03\x00\x00\x00"));
     let an_snv = run_warptile(&[
         "an",
         "--store",

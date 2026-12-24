@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_catalog::{
-    BatchPrsTraitSpec, GwasRegion, LocusQuery, PrsOptions, SiteCounts, WarptileEngine,
-    allele_list_digest,
+    BatchPrsTraitSpec, GwasRegion, LocusQuery, PrsOptions, RegionSiteSummary, SiteCounts,
+    WarptileEngine, allele_list_digest,
 };
 use warptile_core::popgen::{hwe_mid_p, inbreeding_coeff_f};
 use warptile_core::{
@@ -116,7 +116,8 @@ pub fn assert_window_summaries(engine: &WarptileEngine, universe: &Universe, ctx
                 .iter()
                 .map(|&i| summary.distinct()[i as usize])
                 .collect();
-            let expected: Vec<SiteCounts> = rows.iter().map(|r| r.site_counts()).collect();
+            let expected: Vec<SiteCounts> =
+                rows.iter().map(RegionSiteSummary::site_counts).collect();
             assert_eq!(stored, expected, "[{ctx}] {window:?} {class:?}");
         }
     }

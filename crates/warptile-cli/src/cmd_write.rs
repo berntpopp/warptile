@@ -5,7 +5,7 @@ use std::fs;
 use std::sync::Arc;
 
 use serde_json::json;
-use tracing::info;
+use tracing::{info, warn};
 use warptile_capsule::{CapsuleDiffer, FileEnvelopeKeyring, WarpCapsuleReader};
 use warptile_catalog::{
     CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine, allele_graph_snarl_node,
@@ -342,6 +342,10 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     };
     meta.retain_active_samples(&engine, &affected_subjects);
     meta.save()?;
+    if newly_shredded {
+        // The rewritten windows lost their summaries.
+        refresh_summaries(&mut engine, &meta).await;
+    }
 
     Ok(json!({
         "status": "deleted",
@@ -396,7 +400,7 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
     require_store(&args.access).await?;
     let state_root = args.access.local_state_root()?;
     let _lock = acquire_write_lock(&state_root)?;
-    let (mut engine, _meta, _keyring) = open_store_for_write(&args.access).await?;
+    let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
     let mut results = Vec::new();
     if let Some(stripe_raw) = args.stripe {
         let stripe = SubjectStripeId(stripe_raw);
@@ -418,6 +422,9 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
     } else {
         results = engine.compact_eligible_stripes().await?;
     }
+    // Stores of older versions get summaries, and the site format these are matched with.
+    meta.save()?;
+    refresh_summaries(&mut engine, &meta).await;
     let summary: Vec<serde_json::Value> = results
         .iter()
         .map(|r| {
@@ -437,6 +444,17 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
         "compacted_stripes": summary,
         "committed_seq": engine.current_snapshot().seq.0,
     }))
+}
+
+/// Stores the summaries that `query --mode summary` reads instead of genotypes. They only save time
+/// and the change before them is committed, so a failure is a warning.
+pub(crate) async fn refresh_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) {
+    if let Err(e) = engine
+        .refresh_window_summaries(&|window| meta.alleles_in(window))
+        .await
+    {
+        warn!("window summaries were not written, region summaries will be slower: {e}");
+    }
 }
 
 pub(crate) fn sync_contig_ploidy_kinds(engine: &mut WarptileEngine, meta: &StoreMeta) {

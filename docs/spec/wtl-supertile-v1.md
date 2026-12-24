@@ -36,6 +36,8 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Annotation Table (`.wtl.ann`) | `WANN\x01\x00\x00\x00` (`MAGIC_ANNOTATION_V1`) | `8 B` | `warptile-stripe/src/annotation.rs` |
 | Root MVCC Catalog Manifest | `WMNF\x01\x00\x00\x00` (`MAGIC_MANIFEST_V1`) | `8 B` | `warptile-catalog/src/manifest.rs` |
 | Catalog KV Partition (`.kvp`) | `WKVP\x01\x00\x00\x00` (`MAGIC_KV_PARTITION_V1`) | `8 B` | `warptile-catalog/src/{frame,partitions}.rs` |
+| Window Count Summary (`.wsum`) | `WSUM\x01\x00\x00\x00` (`MAGIC_WINDOW_SUMMARY_V1`) | `8 B` | `warptile-catalog/src/window_summary.rs` |
+| CLI Site Table (`alleles.wmeta`) | `WMTA\x03\x00\x00\x00` (`\x01`, `\x02` read only) | `8 B` | `warptile-cli/src/store_sites.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
 | Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` (`WBS2`, `WBSI` read only) / `WSDP` / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
@@ -588,7 +590,8 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
    - `tile/c{contig:05}_w{window_idx:010}_g{stripe_group:010}/{sha256}.kvp`:
      `SuperTileDescriptor` mapping stripe offsets `0..256` to `.wtl`
      `StripeStateRef`s (`object_key`, optional `aux_column_key`, `generation`,
-     `folded_lsn`, `byte_len`).
+     `folded_lsn`, `byte_len`). The lowest stripe of a window may carry
+     `window_summary` (`object_key`, `byte_len`), see section 12.
    - `vec/s{stripe:010}/{sha256}.kvp`: `StripeVectorRecord` (`stripe`,
      `generation`, `folded_lsn`, `VectorRef`).
    - `ann/c{contig:05}_w{window_idx:010}/{sha256}.kvp`: `AnnotationTableRef`
@@ -606,3 +609,20 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
    (`COMPACTION_TOMBSTONE_THRESHOLD = 0.05`), `StripeCompactor` rewrites only
    the target stripe, purges tombstones, and re-classifies Common (`>= 512`) vs.
    Rare (`< 512`) alleles.
+
+## 12. Window Count Summaries (`.wsum`)
+
+`data/summaries/c{contig:05}_w{window_idx:010}/{uid}.wsum` stores what the region
+summary query returned for one compacted window:
+`magic (8 B) | body_len: u64 | body | body_crc32: u32`, where `body` is
+`raw_len: u64 | Zstd frame` of
+`inputs: [u8; 32] | alleles: [u8; 32] | listed: [u8; 32] | modalities: u8 | varint n × (stripe: u32 | varint m × subject_mask: u64) | varint d × (10 × varint count | hwe_mid_p: f64 bits) | varint a × varint index into the d counts`.
+
+- `inputs` is a SHA-256 over every input of that query (evaluation version, query
+  policy, precedence order, contig kind, `PAR`, assay scope, site QC, tile object
+  keys, active subjects, and karyotypes on sex chromosomes). A reader recomputes
+  it and evaluates the genotypes if it differs or the window has WAL entries.
+- `alleles` is the SHA-256 of the rows' `AlleleUid`s, `listed` of those that had to
+  have a row without carriers.
+- Any commit that rewrites a tile of the window drops the reference; garbage
+  collection, which a GDPR shred runs at once, then deletes the object.

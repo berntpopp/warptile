@@ -22,7 +22,7 @@ use warptile_io::{
 
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
-use crate::cmd_write::sync_contig_ploidy_kinds;
+use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::store_meta::StoreMeta;
 
@@ -245,6 +245,7 @@ async fn ingest_vcf_bulk_streaming(
         output.capsules,
     )
     .await?;
+    refresh_summaries(engine, meta).await;
 
     Ok(format_bulk_streaming_response(
         &report,

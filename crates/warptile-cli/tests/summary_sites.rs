@@ -85,3 +85,45 @@ fn shredding_the_only_carrier_removes_its_allele() {
         assert!(rows.contains(&"200 C T 1 2".to_owned()), "{rows:?}");
     }
 }
+
+/// Files of the store's stored window summaries.
+fn summary_objects(store: &Store) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from(store.path("store/data/summaries"))];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// The rows of a bulk load or a compaction come from stored summaries: damage to those is noticed.
+#[test]
+fn stored_summaries_answer_after_bulk_loads_and_compaction() {
+    let bulk = store(&["--bulk-load"]);
+    let compacted = store(&[]);
+    let expected = summary(&compacted, "0", "10000000");
+    assert_eq!(summary_objects(&compacted).len(), 0);
+    compacted.run("compact", &["--force"]);
+    for store in [bulk, compacted] {
+        let objects = summary_objects(&store);
+        assert_ne!(objects.len(), 0);
+        assert_eq!(summary(&store, "0", "10000000"), expected);
+        for path in objects {
+            let mut bytes = fs::read(&path).unwrap();
+            let last = bytes.len() - 1;
+            bytes[last] ^= 1;
+            fs::write(&path, bytes).unwrap();
+        }
+        let query = [
+            "--mode", "summary", "--contig", "chr1", "--start", "0", "--end", "1000",
+        ];
+        store.fail("query", &query);
+    }
+}
