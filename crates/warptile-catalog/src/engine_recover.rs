@@ -239,9 +239,9 @@ impl WarptileEngine {
     }
 
     /// Opens an existing catalog in read-only fast-query mode without bootstrapping, skipping
-    /// `cs/` and `pack/` KV partitions via [`CatalogPartitions::load_query_minimal`], skipping
-    /// `wal/` crash-tail `LIST` discovery, and avoiding double-cloning partition maps. Callsets
-    /// that were acknowledged but not yet flushed are therefore not visible.
+    /// `cs/` and `pack/` KV partitions via [`CatalogPartitions::load_query_minimal`] and avoiding
+    /// double-cloning partition maps. While a writer is active, or after one was interrupted, the
+    /// acknowledged changes that no snapshot holds yet are replayed as in a normal open.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if the catalog manifest has not been initialized, or
@@ -261,6 +261,7 @@ impl WarptileEngine {
                     let writer = WriterState::new()?;
                     return Ok(Self::from_state(store, manifests, writer, config, state));
                 }
+                Err(CoreError::NotFound(_)) if attempt < OPEN_ATTEMPTS => attempt += 1,
                 Err(_) if attempt < OPEN_ATTEMPTS && manifests.has_successor(seq).await? => {
                     attempt += 1;
                 }
@@ -274,10 +275,16 @@ impl WarptileEngine {
         manifests: &ManifestManager<ObjectStoreCatalogKv>,
         snapshot: ManifestSnapshot,
     ) -> Result<OpenedState, CoreError> {
+        if snapshot.wal_open {
+            return Self::load_state(store, manifests, snapshot).await;
+        }
         let partitions =
             CatalogPartitions::load_query_minimal(manifests, &snapshot.partitions).await?;
         let vectors = load_vectors(store, &partitions).await?;
-        let (live, _) = load_referenced_wal(store, &snapshot, &partitions).await?;
+        let (live, unapplied) = load_referenced_wal(store, &snapshot, &partitions).await?;
+        if !unapplied.is_empty() {
+            return Self::load_state(store, manifests, snapshot).await;
+        }
         Ok(OpenedState {
             wal: wal_after(&snapshot, live),
             packs: BlobPackManager::with_descriptors(
