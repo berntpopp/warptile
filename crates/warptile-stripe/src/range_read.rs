@@ -153,28 +153,38 @@ impl SectionSubToc {
         out
     }
 
-    /// Total byte length of the section payload described by this Sub-TOC.
+    /// Total byte length of the section payload described by this Sub-TOC. A phase block may follow.
     #[must_use]
     pub const fn section_byte_len(&self) -> u64 {
         (self.tail_off as u64) + (self.tail_len as u64)
     }
 }
 
-/// Validates and strips the 32-byte `WSEC` prefix when `has_subtoc` is `true`, returning the
-/// legacy-compatible section body starting at `stripe: u32`.
-pub(crate) fn strip_section_subtoc(slice: &[u8], has_subtoc: bool) -> Result<&[u8], CoreError> {
+/// Validates and strips the 32-byte `WSEC` prefix when `has_subtoc` is `true`. Returns the
+/// legacy-compatible section body starting at `stripe: u32`, and the bytes behind the payload,
+/// which only sections of tiles with phase (`has_phase`) may have.
+pub(crate) fn split_section_subtoc(
+    slice: &[u8],
+    has_subtoc: bool,
+    has_phase: bool,
+) -> Result<(&[u8], &[u8]), CoreError> {
     if !has_subtoc {
-        return Ok(slice);
+        return Ok((slice, &[]));
     }
     let subtoc = SectionSubToc::parse(slice)?;
-    if subtoc.section_byte_len() != u64::try_from(slice.len()).unwrap_or(u64::MAX) {
+    let payload = usize::try_from(subtoc.section_byte_len())
+        .ok()
+        .and_then(|len| slice.split_at_checked(len))
+        .filter(|(_, rest)| has_phase || rest.is_empty());
+    let Some((payload, rest)) = payload else {
         return Err(CoreError::Codec(
             "WSEC section byte length mismatch".to_owned(),
         ));
-    }
-    slice
+    };
+    let body = payload
         .get(SECTION_SUBTOC_LEN..)
-        .ok_or_else(|| CoreError::Codec("truncated WSEC section payload".to_owned()))
+        .ok_or_else(|| CoreError::Codec("truncated WSEC section payload".to_owned()))?;
+    Ok((body, rest))
 }
 
 /// File byte ranges planned for round-trip 2 of a single-section partial read.

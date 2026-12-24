@@ -260,7 +260,7 @@ impl SuperTile {
         }
         for entry in view.section_directory()? {
             let section = view
-                .decode_section(entry.stripe, entry.modality)?
+                .decode_section_with_phase(entry.stripe, entry.modality)?
                 .ok_or_else(|| CoreError::Codec("missing section payload".to_owned()))?;
             builder.insert_section(section)?;
         }

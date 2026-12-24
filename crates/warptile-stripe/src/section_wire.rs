@@ -18,6 +18,7 @@ use crate::section::{
     HeteroplasmyEntry, ModalitySection, PloidyExceptionEntry, SparseSectionScratch, StarEntry,
     TargetedResolution, WitnessEntry,
 };
+use crate::section_phase::SectionPhase;
 use crate::wirefmt::{
     check_local_bitmap, expect_eof, len_u32, read_bitmap, read_bool, read_count, read_uid,
     to_usize, write_bitmap, write_count, write_uid,
@@ -38,12 +39,18 @@ impl ModalitySection {
     /// Appends the section wire form (heteroplasmy only when `with_heteroplasmy`).
     ///
     /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] on oversized payloads.
+    /// Returns [`CoreError::IntegerOverflow`] on oversized payloads, and [`CoreError::Codec`] for
+    /// a section with phase, which only a tile can store.
     pub fn encode_into(
         &self,
         w: &mut WireWriter,
         with_heteroplasmy: bool,
     ) -> Result<(), CoreError> {
+        if self.phase != SectionPhase::Unknown {
+            return Err(CoreError::Codec(
+                "the plain section form has no phase".to_owned(),
+            ));
+        }
         self.encode_with_alleles(w, with_heteroplasmy, None)
     }
 
@@ -120,7 +127,7 @@ impl ModalitySection {
         };
         w.write_raw(&subtoc.encode());
         w.write_raw(body.as_slice());
-        Ok(())
+        self.encode_phase(w)
     }
 
     pub(crate) fn encode_with_alleles(

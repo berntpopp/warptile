@@ -22,6 +22,7 @@ use crate::callability::CallabilityPlane;
 use crate::cascade::ModalityCallabilityInputs;
 use crate::cascade_kernel::BorrowedModalityInputs;
 use crate::planes::SitePlane;
+use crate::section_phase::SectionPhase;
 
 /// Spanning-deletion (`*`) carriers at one locus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +119,8 @@ pub struct ModalitySection {
     pub targeted: Vec<TargetedResolution>,
     /// Optional `chrM` heteroplasmy entries.
     pub heteroplasmy: Vec<HeteroplasmyEntry>,
+    /// Phase and allele order of the genotypes.
+    pub phase: SectionPhase,
 }
 
 /// Lazy heap-on-demand scratch buffers for single-locus queries (zeroing only populated masks).
@@ -215,6 +218,7 @@ impl ModalitySection {
             witnesses: Vec::new(),
             targeted: Vec::new(),
             heteroplasmy: Vec::new(),
+            phase: SectionPhase::Unknown,
         }
     }
 

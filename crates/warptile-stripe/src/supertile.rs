@@ -25,6 +25,7 @@ use crate::cascade_kernel::{BorrowedModalityInputs, evaluate_borrowed_counts};
 use crate::inferred_stars::settle_and_borrow;
 use crate::planes::PlaneKind;
 use crate::section::{ModalitySection, SparseSectionScratch};
+use crate::section_phase::SectionPhase;
 use crate::somatic::SomaticPlane;
 pub use crate::supertile_builder::SuperTileBuilder;
 use crate::wirefmt::to_usize;
@@ -37,6 +38,8 @@ pub const FLAG_SOMATIC: u16 = 1 << 0;
 pub const FLAG_HETEROPLASMY: u16 = 1 << 1;
 /// Header flag: every germline section begins with a 32-byte `WSEC` sub-TOC.
 pub const FLAG_SECTION_SUBTOC: u16 = 1 << 2;
+/// Header flag: a `WPHS` phase block follows the payload of some germline sections.
+pub const FLAG_PHASE: u16 = 1 << 3;
 
 pub(crate) const TOC_TAG: [u8; 4] = *b"WTOC";
 pub(crate) const TOC_WIRE_LEN: usize = 32;
@@ -110,7 +113,9 @@ impl SuperTileHeader {
                 "non-zero reserved header bytes".to_owned(),
             ));
         }
-        if header.flags & !(FLAG_SOMATIC | FLAG_HETEROPLASMY | FLAG_SECTION_SUBTOC) != 0 {
+        if header.flags & !(FLAG_SOMATIC | FLAG_HETEROPLASMY | FLAG_SECTION_SUBTOC | FLAG_PHASE)
+            != 0
+        {
             return Err(CoreError::Codec(format!(
                 "unknown header flags {:#06x}",
                 header.flags
@@ -375,6 +380,13 @@ impl SuperTile {
         }
         if self.sections.values().any(|s| !s.heteroplasmy.is_empty()) {
             flags |= FLAG_HETEROPLASMY;
+        }
+        if self
+            .sections
+            .values()
+            .any(|s| s.phase != SectionPhase::Unknown)
+        {
+            flags |= FLAG_PHASE;
         }
         let overflow = |context| CoreError::IntegerOverflow { context };
         Ok(SuperTileHeader {

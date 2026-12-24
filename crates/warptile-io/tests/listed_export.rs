@@ -302,7 +302,7 @@ fn erased_alleles_disappear_from_every_export() {
     );
     let loaded = load(&text, CapsuleMode::LosslessClinical);
     // The first sample is shredded: only it carries `100 A>G` and `200 A>G`.
-    let private: Vec<_> = loaded.output.unique_sites.to_vec();
+    let private: Vec<_> = loaded.output.unique_sites.clone();
     let private: Vec<_> = private
         .into_iter()
         .filter(|s| {
