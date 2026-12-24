@@ -203,7 +203,7 @@ fn fact_allele_uid(fact: &Fact) -> Option<AlleleUid> {
     }
 }
 
-fn load_hot_stripe_facts(
+pub(crate) fn load_hot_stripe_facts(
     ctx: QueryContext<'_>,
     window: WindowId,
     stripe: SubjectStripeId,
