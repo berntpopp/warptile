@@ -22,6 +22,7 @@ use crate::store_meta_bin::{
     extract_cohort_site, record_is_indexable, record_linear_key, sort_and_dedup_sites,
 };
 
+use crate::site_lists::SiteLists;
 use crate::store_sites::{RegionSites, SiteFile, sites_of};
 
 const CONTIGS_FILE: &str = "contigs.json";
@@ -98,6 +99,23 @@ impl StoreMeta {
             alleles_loaded: false,
             samples_loaded: false,
         })
+    }
+
+    /// Site lists of the bulk loads.
+    #[must_use]
+    pub fn site_lists(&self) -> SiteLists {
+        SiteLists::new(&self.root)
+    }
+
+    /// Drops the sites whose allele is in `gone`, from every sidecar file that names them.
+    fn drop_sites(&mut self, gone: &BTreeSet<AlleleUid>) -> Result<usize, CoreError> {
+        let (dropped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sites)
+            .into_iter()
+            .partition(|site| gone.contains(&site.allele_uid));
+        self.sites = kept;
+        self.site_lists().erase_alleles(&dropped)?;
+        self.scrub_annotations(gone)?;
+        Ok(dropped.len())
     }
 
     /// Lazily loads `headers.whdr` if it has not been loaded yet.
@@ -294,11 +312,7 @@ impl StoreMeta {
             return Ok(0);
         }
         let target: BTreeSet<AlleleUid> = pruned_alleles.iter().copied().collect();
-        let before = self.sites.len();
-        self.sites.retain(|s| !target.contains(&s.allele_uid));
-        let pruned_count = before.saturating_sub(self.sites.len());
-        self.scrub_annotations(&target)?;
-        Ok(pruned_count)
+        self.drop_sites(&target)
     }
 
     /// Prunes alleles in `self.sites` that have no remaining live germline or somatic carriers
@@ -352,13 +366,10 @@ impl StoreMeta {
         } else {
             self.sites.iter().map(|s| s.allele_uid).collect()
         };
-        self.sites
-            .retain(|site| !pruned_uids.contains(&site.allele_uid));
-        let pruned_count = pruned_uids.len();
         if !pruned_uids.is_empty() {
-            self.scrub_annotations(&pruned_uids)?;
+            self.drop_sites(&pruned_uids)?;
         }
-        Ok(pruned_count)
+        Ok(pruned_uids.len())
     }
 
     /// Returns the number of loaded variant sites.

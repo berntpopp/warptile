@@ -21,6 +21,7 @@ use crate::format::{
 };
 use crate::header_store::CallsetProvenanceDiff;
 use crate::record_codec::{decode_partition, partition_byte};
+use crate::site_calls::SiteCalls;
 
 thread_local! {
     static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
@@ -54,6 +55,8 @@ pub(crate) const DIRECTORY_SECTION_ID: u32 = u32::MAX - 1;
 /// Length of the `callset_id || section_id` plaintext prefix.
 pub(crate) const SECTION_PREFIX_LEN: usize = 12;
 const METADATA_VERSION: u8 = 1;
+/// Version 1 followed by the [`SiteCalls`]. Written only if there are any.
+const METADATA_VERSION_SITE_CALLS: u8 = 2;
 const INIT_DECOMPRESS_CAP_MAX: usize = 64 * 1024;
 
 /// Encodes canonical 12-byte section AAD: `callset_id (u64 LE) || section_id (u32 LE)`.
@@ -312,12 +315,17 @@ pub(crate) struct CapsuleMetadata {
     pub provenance: CallsetProvenanceDiff,
     pub spanning_total: u64,
     pub witness_total: u64,
+    pub site_calls: Option<SiteCalls>,
 }
 
 /// Encodes the metadata section plaintext.
 pub(crate) fn encode_metadata(meta: &CapsuleMetadata) -> Result<Vec<u8>, CoreError> {
     let mut w = WireWriter::new();
-    w.write_u8(METADATA_VERSION);
+    w.write_u8(if meta.site_calls.is_some() {
+        METADATA_VERSION_SITE_CALLS
+    } else {
+        METADATA_VERSION
+    });
     w.write_u8(match meta.mode {
         CapsuleMode::LosslessClinical => 0,
         CapsuleMode::QuantizedBiobank => 1,
@@ -326,13 +334,17 @@ pub(crate) fn encode_metadata(meta: &CapsuleMetadata) -> Result<Vec<u8>, CoreErr
     meta.provenance.wire_encode_into(&mut w)?;
     w.write_varint_u64(meta.spanning_total);
     w.write_varint_u64(meta.witness_total);
+    if let Some(calls) = &meta.site_calls {
+        calls.encode_into(&mut w)?;
+    }
     Ok(w.into_bytes())
 }
 
 /// Decodes the metadata section plaintext.
 pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<CapsuleMetadata, CoreError> {
     let mut cur = WireCursor::new(bytes);
-    if cur.read_u8()? != METADATA_VERSION {
+    let version = cur.read_u8()?;
+    if !matches!(version, METADATA_VERSION | METADATA_VERSION_SITE_CALLS) {
         return Err(CoreError::Codec(
             "unsupported capsule metadata version".to_owned(),
         ));
@@ -346,6 +358,11 @@ pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<CapsuleMetadata, CoreError
     let provenance = CallsetProvenanceDiff::wire_decode_from(&mut cur)?;
     let spanning_total = cur.read_varint_u64()?;
     let witness_total = cur.read_varint_u64()?;
+    let site_calls = if version == METADATA_VERSION_SITE_CALLS {
+        Some(SiteCalls::decode_from(&mut cur)?)
+    } else {
+        None
+    };
     if !cur.is_eof() {
         return Err(CoreError::Codec(
             "trailing bytes in capsule metadata".to_owned(),
@@ -357,6 +374,7 @@ pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<CapsuleMetadata, CoreError
         provenance,
         spanning_total,
         witness_total,
+        site_calls,
     })
 }
 

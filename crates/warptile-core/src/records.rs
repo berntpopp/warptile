@@ -128,6 +128,10 @@ impl CapsuleVariantRecord {
 
 /// Call properties shared by every base of a [`ReferenceBlockInterval`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent marks that are stored as bits"
+)]
 pub struct RefBlockAttrs {
     /// Quality fields the source did not report.
     pub missing: MissingQuality,
@@ -137,6 +141,10 @@ pub struct RefBlockAttrs {
     /// The block asserts callability only at positions that carry a record in the source cohort
     /// `VCF`; the bases between those records are unknown, not reference.
     pub sites_only: bool,
+    /// The block stands for calls at lines of the capsule's site list, which holds them exactly.
+    /// Blocks without this mark are reference blocks of the source file.
+    #[serde(default)]
+    pub listed: bool,
     /// The genotypes behind the block are phased: `0|0`, or `.|.` in an uncallable block.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub phased: bool,

@@ -26,7 +26,7 @@ use super::source_form::source_form;
 use crate::contig::ContigRegistry;
 use crate::vcf_tags::{
     FORMAT_EXT_PREFIX, INFO_EXT_PREFIX, INTERNAL_EXT_PREFIX, TAG_GVCF_ALT, TAG_LINE_ID,
-    TAG_ORIG_REF, TAG_SYM_ALT, ext_to_info_val,
+    TAG_ORIG_REF, TAG_SYM_ALT, ext_to_info_val, typed_info_list,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,8 +91,7 @@ pub(super) fn build_capsule_record_bufs(
     }
     timeline.sort_by_key(|(contig, pos, ord, _)| (*contig, *pos, *ord));
 
-    let is_vcf45 =
-        header.file_format() >= FileFormat::new(4, 5) || header.formats().contains_key("LEN");
+    let is_vcf45 = is_vcf45(header);
     let has_sample = !header.sample_names().is_empty();
     let names = HeaderContigNames::new(header, contigs);
     let mut out = Vec::with_capacity(timeline.len());
@@ -110,6 +109,11 @@ pub(super) fn build_capsule_record_bufs(
     Ok(out)
 }
 
+/// Whether reference blocks are written with `FORMAT/LEN`.
+pub(super) fn is_vcf45(header: &vcf::Header) -> bool {
+    header.file_format() >= FileFormat::new(4, 5) || header.formats().contains_key("LEN")
+}
+
 /// Contig spelling of the exported header (`1` vs `chr1`), falling back to the registry name.
 pub(super) struct HeaderContigNames<'a> {
     by_id: BTreeMap<ContigId, &'a str>,
@@ -117,7 +121,7 @@ pub(super) struct HeaderContigNames<'a> {
 }
 
 impl<'a> HeaderContigNames<'a> {
-    fn new(header: &'a vcf::Header, registry: &'a ContigRegistry) -> Self {
+    pub(super) fn new(header: &'a vcf::Header, registry: &'a ContigRegistry) -> Self {
         let by_id = header
             .contigs()
             .keys()
@@ -153,7 +157,7 @@ fn from_same_line(a: &CapsuleVariantRecord, b: &CapsuleVariantRecord) -> bool {
         && mirrored.eq(b.gt.alleles.iter().copied())
 }
 
-fn linear_locus_of(anchor: &LocusAnchor) -> Option<(ContigId, u32, u32)> {
+pub(super) fn linear_locus_of(anchor: &LocusAnchor) -> Option<(ContigId, u32, u32)> {
     match *anchor {
         LocusAnchor::Linear {
             contig,
@@ -174,7 +178,7 @@ fn linear_locus_of(anchor: &LocusAnchor) -> Option<(ContigId, u32, u32)> {
     }
 }
 
-fn variant_group_to_record_buf(
+pub(super) fn variant_group_to_record_buf(
     recs: &[&CapsuleVariantRecord],
     header: &vcf::Header,
     contigs: &HeaderContigNames<'_>,
@@ -233,6 +237,7 @@ fn variant_group_to_record_buf(
                 options,
                 alts: &alt_map,
                 total_alts,
+                lists_all_alts: false,
             },
         )?;
         builder = builder.set_samples(samples);
@@ -307,7 +312,7 @@ fn collect_ref_and_alts(
     Ok((ref_str, alts, has_gvcf_alt))
 }
 
-fn build_variant_info(
+pub(super) fn build_variant_info(
     rec: &CapsuleVariantRecord,
     pos_0based: u32,
     ref_len: u32,
@@ -426,10 +431,16 @@ fn svlen_info_value(svlen: i32, header: &vcf::Header) -> InfoValue {
     }
 }
 
+pub(super) fn end_info_value(end: u32, header: &vcf::Header) -> InfoValue {
+    let end = InfoValue::Integer(i32::try_from(end).unwrap_or(i32::MAX));
+    coerce_info_value_for_header("END", end, header)
+}
+
 fn coerce_info_value_for_header(key: &str, val: InfoValue, header: &vcf::Header) -> InfoValue {
     let Some(hdr_info) = header.infos().get(key) else {
         return val;
     };
+    let val = typed_info_list(val, hdr_info.ty());
     match hdr_info.number() {
         InfoNumber::Count(0) => InfoValue::Flag,
         InfoNumber::Count(1) => match val {

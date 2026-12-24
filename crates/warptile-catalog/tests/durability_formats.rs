@@ -79,7 +79,8 @@ async fn wal_segment_stores_capsules_as_bytes() {
         .unwrap();
     let raw = std::fs::read(segment.path()).unwrap();
     assert!(raw.starts_with(&MAGIC_WAL_V2));
-    assert!(raw.len() < 101_000, "{} bytes for 100 kB", raw.len());
+    // The rest of the entry takes about 1 kB; a capsule written as JSON would take over 300 kB.
+    assert!(raw.len() < 110_000, "{} bytes for 100 kB", raw.len());
     assert_eq!(decode_segment(&raw).unwrap().0, 0, "first segment");
     drop(e);
     let e = open(dir.path(), true).await;

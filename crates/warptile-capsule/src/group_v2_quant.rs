@@ -339,7 +339,7 @@ pub(crate) fn encode_ref_blocks_v2(
 
 /// Packs block attributes: bits `0..=2` missing quality, `3..=4` ploidy (`0` = unset, else
 /// copies + 1), `5` evidence only at source records, `6` phased, `7` called copy written first.
-const fn ref_attr_byte(attrs: RefBlockAttrs) -> u8 {
+pub(crate) const fn ref_attr_byte(attrs: RefBlockAttrs) -> u8 {
     let ploidy = match attrs.ploidy {
         None => 0,
         Some(p) => p.copy_count() + 1,
@@ -362,20 +362,42 @@ fn decode_ref_attr(byte: u8) -> Result<RefBlockAttrs, CoreError> {
         sites_only: byte & 0x20 != 0,
         phased: byte & 0x40 != 0,
         called_first: byte & 0x80 != 0,
+        listed: false,
     })
 }
 
-/// Writes the attribute lane that follows the block lanes when the group flags it: one byte if
-/// uniform, else one per block.
-pub(crate) fn encode_ref_attrs(
-    w: &mut WireWriter,
-    blocks: &[&ReferenceBlockInterval],
-) -> Result<(), CoreError> {
-    let mut lane: Vec<u8> = blocks.iter().map(|b| ref_attr_byte(b.attrs)).collect();
+/// Writes one byte if all values are equal, else one per block.
+fn put_block_lane(w: &mut WireWriter, mut lane: Vec<u8>) -> Result<(), CoreError> {
     if lane.windows(2).all(|p| p.first() == p.last()) {
         lane.truncate(1);
     }
     put_bytes(w, &lane)
+}
+
+/// Passes each block and its value of a lane written by [`put_block_lane`] to `apply`.
+fn read_block_lane(
+    cur: &mut WireCursor<'_>,
+    blocks: &mut [ReferenceBlockInterval],
+    apply: impl Fn(&mut RefBlockAttrs, u8) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let lane = get_bytes(cur)?;
+    if lane.len() != 1 && lane.len() != blocks.len() {
+        return Err(CoreError::Codec(
+            "ref-block attribute lane length mismatch".to_owned(),
+        ));
+    }
+    for (block, &byte) in blocks.iter_mut().zip(lane.iter().cycle()) {
+        apply(&mut block.attrs, byte)?;
+    }
+    Ok(())
+}
+
+/// Writes the attribute lane that follows the block lanes when the group flags it.
+pub(crate) fn encode_ref_attrs(
+    w: &mut WireWriter,
+    blocks: &[&ReferenceBlockInterval],
+) -> Result<(), CoreError> {
+    put_block_lane(w, blocks.iter().map(|b| ref_attr_byte(b.attrs)).collect())
 }
 
 /// Applies a lane written by [`encode_ref_attrs`].
@@ -383,26 +405,37 @@ pub(crate) fn decode_ref_attrs(
     cur: &mut WireCursor<'_>,
     blocks: &mut [ReferenceBlockInterval],
 ) -> Result<(), CoreError> {
-    let lane = get_bytes(cur)?;
-    match lane {
-        [one] => {
-            let attrs = decode_ref_attr(*one)?;
-            for b in blocks.iter_mut() {
-                b.attrs = attrs;
+    read_block_lane(cur, blocks, |attrs, byte| {
+        *attrs = decode_ref_attr(byte)?;
+        Ok(())
+    })
+}
+
+/// Writes which blocks are made of listed calls, when the group flags it.
+pub(crate) fn encode_ref_listed(
+    w: &mut WireWriter,
+    blocks: &[&ReferenceBlockInterval],
+) -> Result<(), CoreError> {
+    put_block_lane(w, blocks.iter().map(|b| u8::from(b.attrs.listed)).collect())
+}
+
+/// Applies a lane written by [`encode_ref_listed`].
+pub(crate) fn decode_ref_listed(
+    cur: &mut WireCursor<'_>,
+    blocks: &mut [ReferenceBlockInterval],
+) -> Result<(), CoreError> {
+    read_block_lane(cur, blocks, |attrs, byte| {
+        attrs.listed = match byte {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(CoreError::Codec(format!(
+                    "invalid listed mark {byte:#04x} of a ref block"
+                )));
             }
-        }
-        _ if lane.len() == blocks.len() => {
-            for (block, &byte) in blocks.iter_mut().zip(lane) {
-                block.attrs = decode_ref_attr(byte)?;
-            }
-        }
-        _ => {
-            return Err(CoreError::Codec(
-                "ref-block attribute lane length mismatch".to_owned(),
-            ));
-        }
-    }
-    Ok(())
+        };
+        Ok(())
+    })
 }
 
 /// Decodes reference blocks encoded by [`encode_ref_blocks_v2`].

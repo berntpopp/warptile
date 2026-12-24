@@ -35,6 +35,7 @@ fn run(
         header: &header,
         unit: "VCF line",
         list_cells: false,
+        list_sites: false,
     };
     let lines: Vec<NumberedLine> = LINES
         .iter()
@@ -60,7 +61,7 @@ fn run(
             CapsuleMode::LosslessClinical,
         );
         let mut state = if bridge {
-            CallabilityRun::bridging()
+            CallabilityRun::bridging(false)
         } else {
             CallabilityRun::default()
         };
@@ -186,6 +187,7 @@ fn sparse_lines_match_cell_by_cell_conversion() {
                 header: &header,
                 unit: "VCF line",
                 list_cells: false,
+                list_sites: false,
             };
             let convert = |sparse: bool, batch: usize| {
                 let mut state = IngestStreamState::default();
@@ -202,7 +204,7 @@ fn sparse_lines_match_cell_by_cell_conversion() {
                     })
                     .collect();
                 let run = if bridge {
-                    CallabilityRun::bridging()
+                    CallabilityRun::bridging(false)
                 } else {
                     CallabilityRun::default()
                 };

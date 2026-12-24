@@ -1,6 +1,10 @@
 //! Low-level `noodles` `INFO`/`FORMAT` value conversion helpers (`ExtTagValue`, `SVCLAIM`, and
 //! truncation-free float conversions).
 
+use std::str::FromStr;
+
+use noodles::vcf::header::record::value::map::format::Type as FormatType;
+use noodles::vcf::header::record::value::map::info::Type as InfoType;
 use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
 use noodles::vcf::variant::record_buf::info::field::value::Array as InfoArray;
 use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
@@ -87,6 +91,41 @@ pub fn f64_to_f32(val: f64) -> f32 {
         return 0.0;
     }
     format!("{val}").parse::<f32>().unwrap_or(0.0)
+}
+
+/// Gives a list that was kept as text, because items are missing, the type its header declares.
+pub fn typed_info_list(val: InfoValue, ty: InfoType) -> InfoValue {
+    let InfoValue::Array(InfoArray::String(items)) = &val else {
+        return val;
+    };
+    let typed = match ty {
+        InfoType::Integer => parse_items(items).map(InfoArray::Integer),
+        InfoType::Float => parse_items(items).map(InfoArray::Float),
+        _ => None,
+    };
+    typed.map_or(val, InfoValue::Array)
+}
+
+/// `FORMAT` counterpart of [`typed_info_list`].
+pub fn typed_sample_list(val: SampleValue, ty: FormatType) -> SampleValue {
+    let SampleValue::Array(SampleArray::String(items)) = &val else {
+        return val;
+    };
+    let typed = match ty {
+        FormatType::Integer => parse_items(items).map(SampleArray::Integer),
+        FormatType::Float => parse_items(items).map(SampleArray::Float),
+        _ => None,
+    };
+    typed.map_or(val, SampleValue::Array)
+}
+
+/// `None` if an item is not of type `T`.
+fn parse_items<T: FromStr>(items: &[Option<String>]) -> Option<Vec<Option<T>>> {
+    let parse = |item: &Option<String>| match item {
+        Some(text) => text.parse().ok().map(Some),
+        None => Some(None),
+    };
+    items.iter().map(parse).collect()
 }
 
 /// Elements of a comma-separated text list; `.` entries are missing.

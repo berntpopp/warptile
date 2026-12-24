@@ -248,7 +248,7 @@ pub(super) fn transpose(
         let Some(builder) = build.get_mut(index) else {
             continue;
         };
-        let mut run = CallabilityRun::bridging();
+        let mut run = CallabilityRun::bridging(false);
         if let Some(end) = deleted.get(&(index, capsule.subject)) {
             run.note_deletion(window.contig, *end);
         }

@@ -13,6 +13,7 @@ use warptile_core::{
 };
 
 use crate::analytics::u64_to_f64;
+use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
 use crate::analytics_sites::{
     SiteGenotypes, SubjectIndex, expected_copies, for_each_site, map_windows_in_order,
 };
@@ -90,8 +91,8 @@ pub struct GwasSite {
 
 /// Linear regression of one trait on the allele dosage, with an intercept.
 ///
-/// Only subjects with both a genotype and a phenotype take part.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Only subjects with a genotype, a phenotype and every covariate take part.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct GwasTraitResult {
     /// Subjects in the regression.
     pub n: u64,
@@ -101,11 +102,12 @@ pub struct GwasTraitResult {
     pub an: u64,
     /// `sum_i x_i * y_i`.
     pub xty: f64,
-    /// Effect per allele copy; `None` when genotype or phenotype is constant, or `n < 3`.
+    /// Effect per allele copy; `None` when it is undefined: a constant genotype or phenotype, a
+    /// genotype collinear with the covariates, or no residual degree of freedom.
     pub beta: Option<f64>,
     /// Standard error of `beta`.
     pub se: Option<f64>,
-    /// `beta / se`, Student-t distributed with `n - 2` degrees of freedom.
+    /// `beta / se`, Student-t distributed with `n - 2` degrees of freedom, less one per covariate.
     pub t_stat: Option<f64>,
     /// Two-sided p-value of `t_stat`.
     pub p_value: Option<f64>,
@@ -320,6 +322,48 @@ impl WarptileEngine {
         if traits.is_empty() || index.subjects.is_empty() {
             return Ok(Vec::new());
         }
+        let regress = |site: &_| traits.iter().map(|t| t.regress(site)).collect();
+        self.scan_gwas(&index, region, modality, regress)
+    }
+
+    /// [`Self::gwas_linear`] with covariates, the model of `plink2 --glm hide-covar`.
+    ///
+    /// Subjects without a value for every covariate are excluded. A covariate with one value among
+    /// the subjects of a trait is left out for that trait. Statistics are undefined where the
+    /// predictors at a site exceed the `plink2` collinearity limits (absolute correlation 0.999,
+    /// variance inflation factor 50).
+    ///
+    /// # Errors
+    /// Same as [`Self::gwas_linear`], and [`CoreError::Codec`] on covariates of the wrong length,
+    /// with non-finite values, or exceeding the collinearity limits among themselves.
+    pub fn gwas_linear_covariates(
+        &self,
+        phenotypes: &[Vec<Option<f64>>],
+        covariates: &GwasCovariates,
+        region: GwasRegion,
+        modality: Option<ModalitySlot>,
+    ) -> Result<AdjustedGwas, CoreError> {
+        let index = SubjectIndex::live(self, modality)?;
+        let model = AdjustedModel::new(phenotypes, covariates, index.subjects.len())?;
+        let sites = if phenotypes.is_empty() || index.subjects.is_empty() {
+            Vec::new()
+        } else {
+            self.scan_gwas(&index, region, modality, |site| model.regress(site))?
+        };
+        Ok(AdjustedGwas {
+            sites,
+            constant_covariates: model.constant_covariates,
+        })
+    }
+
+    /// Applies `regress` to every allele of `region`.
+    fn scan_gwas(
+        &self,
+        index: &SubjectIndex,
+        region: GwasRegion,
+        modality: Option<ModalitySlot>,
+        regress: impl Fn(&SiteGenotypes) -> Vec<GwasTraitResult> + Sync,
+    ) -> Result<Vec<GwasSite>, CoreError> {
         let ctx = self.query_context();
         let range = region.start_0based.unwrap_or(0)..region.end_0based_excl.unwrap_or(u32::MAX);
         let windows: Vec<WindowId> = match region.contig {
@@ -333,7 +377,7 @@ impl WarptileEngine {
         let mut out = Vec::new();
         map_windows_in_order(
             &windows,
-            |&window| regress_window(ctx, &index, window, &range, &traits, modality),
+            |&window| regress_window(ctx, index, window, &range, modality, &regress),
             |part| out.extend(part),
         )?;
         Ok(out)
@@ -530,8 +574,8 @@ fn regress_window(
     index: &SubjectIndex,
     window: WindowId,
     range: &Range<u32>,
-    traits: &[TraitColumn],
     modality: Option<ModalitySlot>,
+    regress: &impl Fn(&SiteGenotypes) -> Vec<GwasTraitResult>,
 ) -> Result<Vec<GwasSite>, CoreError> {
     let request = RegionRequest {
         contig: window.contig,
@@ -547,7 +591,7 @@ fn regress_window(
                 contig: window.contig,
                 pos_0based: site.pos,
                 allele_uid,
-                traits: traits.iter().map(|t| t.regress(site)).collect(),
+                traits: regress(site),
             });
         }
         Ok(())

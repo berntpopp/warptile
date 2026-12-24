@@ -287,3 +287,90 @@ CAROL\t5.0\t0.5
     assert_eq!(preview[1]["pos_1based"], 200);
     assert!((preview[1]["results"][1]["xty"].as_f64().unwrap() - 5.0).abs() < 1e-12);
 }
+
+/// `tests/fixtures/gwas_covariates/plink2.tsv` holds both results of `plink2 --glm hide-covar
+/// omit-ref cols=chrom,pos,ref,alt,a1count,totallele,nobs,beta,se,tz,p,err` (v2.0.0-b.1.4) with
+/// `--covar-name AGE,BATCH,PC1,CHIP --no-input-missing-phenotype`, after a column for the trait.
+/// The nine sites include missing genotypes, a covariate that is constant among the genotyped
+/// subjects, and a genotype equal to a covariate.
+#[test]
+fn gwas_with_covariates_equals_plink2() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("gwas_covariates");
+    let file = |name: &str| fixtures.join(name).to_str().unwrap().to_owned();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store").to_str().unwrap().to_owned();
+    let out = tmp.path().join("out.tsv").to_str().unwrap().to_owned();
+    run_warptile(&["init", "--store", &store, "--plaintext"]);
+    let vcf = file("cohort.vcf");
+    let ingest = ["--input", &vcf, "--bulk-load"];
+    run_warptile(&[&["ingest", "--store", &store, "--plaintext"][..], &ingest].concat());
+    let (phenotypes, covariates) = (file("phenotypes.tsv"), file("covariates.tsv"));
+    let base = [
+        "gwas",
+        "--store",
+        &store,
+        "--plaintext",
+        "--phenotypes",
+        &phenotypes,
+        "--covariates",
+        &covariates,
+    ];
+    let json = run_warptile(
+        &[
+            &base[..],
+            &["--covar-names", "AGE,BATCH,PC1,CHIP", "--out", &out],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        json["covariates"],
+        serde_json::json!(["AGE", "BATCH", "PC1", "CHIP"])
+    );
+    assert_eq!(json["subjects_with_all_covariates"], 38);
+    assert_eq!(
+        json["constant_covariates_ignored"],
+        serde_json::json!({"Y1": ["CHIP"], "Y2": ["CHIP"]})
+    );
+
+    let table = |path: &str| -> Vec<Vec<String>> {
+        let text = fs::read_to_string(path).unwrap();
+        let rows = text.lines().skip(1);
+        rows.map(|l| l.split('\t').map(ToOwned::to_owned).collect())
+            .collect()
+    };
+    let ours = table(&out);
+    let plink = table(&file("plink2.tsv"));
+    assert_eq!((ours.len(), plink.len()), (18, 18));
+    let mut undefined = 0;
+    for p in &plink {
+        let o = ours.iter().find(|o| (&o[1], &o[5]) == (&p[2], &p[0]));
+        let o = o.unwrap();
+        // AC, AN, N.
+        assert_eq!([&o[7], &o[8], &o[6]], [&p[7], &p[8], &p[9]], "{p:?}");
+        for (ours, plink) in o[9..13].iter().zip(&p[10..14]) {
+            if plink == "NA" || ours == "NA" {
+                assert_eq!(ours, plink, "{p:?}");
+                undefined += 1;
+                continue;
+            }
+            let (ours, plink) = (ours.parse::<f64>().unwrap(), plink.parse::<f64>().unwrap());
+            // plink2 prints six significant digits.
+            assert!(
+                (ours - plink).abs() <= 5.1e-6 * plink.abs(),
+                "{p:?}: {ours}"
+            );
+        }
+    }
+    assert_eq!(undefined, 8 * 4);
+
+    // The text column LAB is only an error when it is used.
+    let all = Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .args(base)
+        .output()
+        .unwrap();
+    assert!(!all.status.success());
+    assert!(String::from_utf8_lossy(&all.stderr).contains("covariates TSV line 2"));
+}

@@ -28,6 +28,7 @@ pub mod bgen;
 pub mod contig;
 pub mod pgen;
 pub mod rgfa;
+pub mod site_list;
 pub mod vcf_export;
 pub mod vcf_ingest;
 pub mod vcf_tags;
@@ -59,11 +60,12 @@ pub use rgfa::{
     RgfaWalk, SnarlSite, ingest_gaf_reader, ingest_gaf_walks, novel_assembly_record,
     parse_gaf_line, parse_gaf_path,
 };
+pub use site_list::{ListedSite, MAGIC_SITE_LIST_V1, SiteList, SiteListBuilder};
 pub use vcf_export::{
-    AdPlMode, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter,
-    VcfExportOptions, call_width, export_capsule_bcf, export_capsule_vcf, export_capsule_vcf_bgzf,
-    export_capsule_vcf_to_string, export_cohort_summary_bcf, export_cohort_summary_vcf,
-    export_cohort_summary_vcf_to_string,
+    AdPlMode, CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,
+    CohortVcfWriter, VcfExportOptions, call_width, export_capsule_bcf, export_capsule_vcf,
+    export_capsule_vcf_bgzf, export_capsule_vcf_to_string, export_cohort_summary_bcf,
+    export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
 };
 pub use vcf_ingest::{
     IngestedCallset, MAX_VCF_HEADER_BYTES, SpooledCallsets, StreamedCallsetMeta, StreamedCapsule,

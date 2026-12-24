@@ -1,4 +1,5 @@
-//! Input tables of `warptile prs` and `warptile gwas`: allele weights and phenotypes.
+//! Input tables of `warptile prs` and `warptile gwas`: allele weights, phenotypes and
+//! covariates.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -164,11 +165,11 @@ fn resolve_locus_allele(
     Ok((Some(AlleleUid::compute(coord, &anchor, &payload)), false))
 }
 
-/// Phenotype columns aligned to the subject order of the engine; `None` is a missing value.
+/// Numeric columns aligned to the subject order of the engine; `None` is a missing value.
 #[derive(Debug)]
-pub struct ParsedPhenotypes {
-    pub trait_names: Vec<String>,
-    pub phenotypes: Vec<Vec<Option<f64>>>,
+pub struct SubjectTable {
+    pub names: Vec<String>,
+    pub columns: Vec<Vec<Option<f64>>>,
     /// Rows that name a subject with genotypes in the tested modality.
     pub matched_subjects: usize,
     /// Rows that name a known sample without genotypes in the tested modality.
@@ -187,39 +188,121 @@ pub fn parse_phenotypes_tsv(
     path: &Path,
     live_subjects: &[GlobalSubjectId],
     meta: &StoreMeta,
-) -> Result<ParsedPhenotypes, CoreError> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| CoreError::Storage(format!("read phenotypes TSV {}: {e}", path.display())))?;
-    parse_phenotypes(
-        &text,
-        live_subjects,
-        &SampleLookup::new(meta, live_subjects),
-    )
+) -> Result<SubjectTable, CoreError> {
+    read_subject_table(path, live_subjects, meta, &TableKind::Phenotypes)
 }
 
-fn parse_phenotypes(
+/// Reads a covariate table by the rules of [`parse_phenotypes_tsv`]. With `selected` names, only
+/// those columns are read, in that order; the others may hold text.
+///
+/// # Errors
+/// Same as [`parse_phenotypes_tsv`], and [`CoreError::Codec`] on a selected column that the header
+/// lacks, on repeated names, and on a table without rows.
+pub fn parse_covariates_tsv(
+    path: &Path,
+    live_subjects: &[GlobalSubjectId],
+    meta: &StoreMeta,
+    selected: Option<&[String]>,
+) -> Result<SubjectTable, CoreError> {
+    let table = read_subject_table(path, live_subjects, meta, &TableKind::Covariates(selected))?;
+    if table.names.is_empty() {
+        return Err(CoreError::Codec("covariates TSV: no data rows".to_owned()));
+    }
+    Ok(table)
+}
+
+/// Which input a table is, for messages and the names of columns without a header.
+#[derive(Clone, Copy)]
+enum TableKind<'a> {
+    Phenotypes,
+    /// Covariates, optionally limited to some columns.
+    Covariates(Option<&'a [String]>),
+}
+
+impl TableKind<'_> {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Phenotypes => "phenotypes TSV",
+            Self::Covariates(_) => "covariates TSV",
+        }
+    }
+
+    fn singular(&self) -> &'static str {
+        match self {
+            Self::Phenotypes => "phenotype",
+            Self::Covariates(_) => "covariate",
+        }
+    }
+
+    fn default_name(&self, column: usize) -> String {
+        match self {
+            Self::Phenotypes => format!("PHENO_{column}"),
+            Self::Covariates(_) => format!("COVAR_{column}"),
+        }
+    }
+
+    /// Positions of the columns to read.
+    fn choose(&self, header: &[String]) -> Result<Vec<usize>, String> {
+        let Self::Covariates(selected) = self else {
+            return Ok((0..header.len()).collect());
+        };
+        let wanted = selected.unwrap_or(header);
+        let mut seen = HashSet::new();
+        let position = |name: &String| {
+            let mut matches = header.iter().enumerate().filter(|(_, h)| *h == name);
+            match (matches.next(), matches.next()) {
+                (Some((i, _)), None) if seen.insert(i) => Ok(i),
+                (Some(_), _) => Err(format!("covariate {name:?} occurs more than once")),
+                (None, _) => Err(format!(
+                    "no covariate column {name:?}; the table has {}",
+                    header.join(", ")
+                )),
+            }
+        };
+        wanted.iter().map(position).collect()
+    }
+}
+
+fn read_subject_table(
+    path: &Path,
+    live_subjects: &[GlobalSubjectId],
+    meta: &StoreMeta,
+    kind: &TableKind<'_>,
+) -> Result<SubjectTable, CoreError> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        CoreError::Storage(format!("read {} {}: {e}", kind.label(), path.display()))
+    })?;
+    let samples = SampleLookup::new(meta, live_subjects);
+    parse_subject_table(&text, live_subjects, &samples, kind)
+}
+
+fn parse_subject_table(
     text: &str,
     live_subjects: &[GlobalSubjectId],
     samples: &SampleLookup<'_>,
-) -> Result<ParsedPhenotypes, CoreError> {
+    kind: &TableKind<'_>,
+) -> Result<SubjectTable, CoreError> {
     let positions: HashMap<GlobalSubjectId, usize> = live_subjects
         .iter()
         .enumerate()
         .map(|(i, &s)| (s, i))
         .collect();
-    let mut out = ParsedPhenotypes {
-        trait_names: Vec::new(),
-        phenotypes: Vec::new(),
+    let mut out = SubjectTable {
+        names: Vec::new(),
+        columns: Vec::new(),
         matched_subjects: 0,
         without_genotypes: 0,
     };
+    let label = kind.label();
+    let mut width = 0_usize;
+    let mut chosen: Vec<usize> = Vec::new();
     let mut seen: HashSet<GlobalSubjectId> = HashSet::new();
     let mut unknown: Vec<String> = Vec::new();
     for (i, raw_line) in text.lines().enumerate() {
         let line_no = i.saturating_add(1);
-        let bad = |what: String| CoreError::Codec(format!("phenotypes TSV line {line_no}: {what}"));
+        let bad = |what: String| CoreError::Codec(format!("{label} line {line_no}: {what}"));
         let line = raw_line.trim_end_matches('\r');
-        let first_row = out.trait_names.is_empty();
+        let first_row = width == 0;
         let plink_header = first_row && line.starts_with("#IID\t");
         if line.trim().is_empty() || (line.starts_with('#') && !plink_header) {
             continue;
@@ -235,27 +318,37 @@ fn parse_phenotypes(
                 || values
                     .iter()
                     .any(|v| !is_missing(v) && v.parse::<f64>().is_err());
-            out.phenotypes = vec![vec![None; live_subjects.len()]; values.len()];
+            width = values.len();
+            let header: Vec<String> = if is_header {
+                values.iter().map(|v| (*v).to_owned()).collect()
+            } else {
+                (0..width).map(|c| kind.default_name(c)).collect()
+            };
+            chosen = kind.choose(&header).map_err(bad)?;
+            out.names = chosen
+                .iter()
+                .filter_map(|&c| header.get(c).cloned())
+                .collect();
+            out.columns = vec![vec![None; live_subjects.len()]; chosen.len()];
             if is_header {
-                out.trait_names = values.iter().map(|v| (*v).to_owned()).collect();
                 continue;
             }
-            out.trait_names = (0..values.len()).map(|t| format!("PHENO_{t}")).collect();
         }
-        if values.len() != out.trait_names.len() {
+        if values.len() != width {
             return Err(bad(format!(
-                "expected {} phenotype columns, found {}",
-                out.trait_names.len(),
+                "expected {width} {} columns, found {}",
+                kind.singular(),
                 values.len()
             )));
         }
-        let parsed: Vec<Option<f64>> = values
+        let parsed: Vec<Option<f64>> = chosen
             .iter()
+            .filter_map(|&c| values.get(c))
             .map(|v| {
                 if is_missing(v) {
                     Ok(None)
                 } else {
-                    parse_finite_f64(v, "phenotypes TSV", line_no).map(Some)
+                    parse_finite_f64(v, label, line_no).map(Some)
                 }
             })
             .collect::<Result<_, _>>()?;
@@ -271,30 +364,35 @@ fn parse_phenotypes(
             continue;
         };
         out.matched_subjects = out.matched_subjects.saturating_add(1);
-        for (column, value) in out.phenotypes.iter_mut().zip(parsed) {
+        for (column, value) in out.columns.iter_mut().zip(parsed) {
             if let Some(slot) = column.get_mut(idx) {
                 *slot = value;
             }
         }
     }
     if !unknown.is_empty() {
-        let listed = unknown
-            .iter()
-            .take(LISTED_ROWS)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let more = match unknown.len().saturating_sub(LISTED_ROWS) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
-        return Err(CoreError::Codec(format!(
-            "phenotypes TSV: {} rows match no sample name in this store: {listed}{more}. To select \
-             a subject by number, write {NUMERIC_ID_PREFIX}<number>",
-            unknown.len()
-        )));
+        return Err(unknown_samples(label, &unknown));
     }
     Ok(out)
+}
+
+/// Error that lists the first rows whose sample the store does not know.
+fn unknown_samples(label: &str, unknown: &[String]) -> CoreError {
+    let listed = unknown
+        .iter()
+        .take(LISTED_ROWS)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match unknown.len().saturating_sub(LISTED_ROWS) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    CoreError::Codec(format!(
+        "{label}: {} rows match no sample name in this store: {listed}{more}. To select \
+             a subject by number, write {NUMERIC_ID_PREFIX}<number>",
+        unknown.len()
+    ))
 }
 
 fn is_missing(cell: &str) -> bool {
@@ -370,13 +468,17 @@ mod tests {
 
     const LIVE: [GlobalSubjectId; 3] = [GlobalSubjectId(1), GlobalSubjectId(2), GlobalSubjectId(3)];
 
+    fn parse(text: &str, kind: TableKind<'_>) -> Result<SubjectTable, CoreError> {
+        parse_subject_table(text, &LIVE, &lookup(), &kind)
+    }
+
     #[test]
     fn sample_names_win_over_numeric_ids_and_missing_values_stay_missing() {
         let text = "#IID\tY1\tY2\n2\t1.5\tNA\nid:3\t.\t-9\nid:9\t1\t1\n";
-        let got = parse_phenotypes(text, &LIVE, &lookup()).unwrap();
-        assert_eq!(got.trait_names, ["Y1", "Y2"]);
+        let got = parse(text, TableKind::Phenotypes).unwrap();
+        assert_eq!(got.names, ["Y1", "Y2"]);
         assert_eq!(
-            got.phenotypes,
+            got.columns,
             vec![vec![Some(1.5), None, None], vec![None, None, Some(-9.0)]]
         );
         assert_eq!((got.matched_subjects, got.without_genotypes), (2, 1));
@@ -384,21 +486,46 @@ mod tests {
 
     #[test]
     fn a_missing_value_in_the_first_row_is_not_a_header() {
-        let got = parse_phenotypes("BOB\tNA\n2\t3\n", &LIVE, &lookup()).unwrap();
-        assert_eq!(got.phenotypes, vec![vec![Some(3.0), None, None]]);
+        let got = parse("BOB\tNA\n2\t3\n", TableKind::Phenotypes).unwrap();
+        assert_eq!(got.columns, vec![vec![Some(3.0), None, None]]);
     }
 
     #[test]
     fn unknown_ambiguous_and_repeated_samples_are_errors() {
-        let err = |text: &str| {
-            parse_phenotypes(text, &LIVE, &lookup())
-                .unwrap_err()
-                .to_string()
-        };
+        let err = |text: &str| parse(text, TableKind::Phenotypes).unwrap_err().to_string();
         let unknown = err("ID\tY\n1\t1\nBOB\t2\nid:44\t3\n");
         assert!(unknown.contains("2 rows") && unknown.contains("\"1\" (line 2)"));
         assert!(unknown.contains("\"id:44\" (line 4)"));
         assert!(err("TWIN\t1\n").contains("several subjects"));
         assert!(err("BOB\t1\nid:2\t1\n").contains("more than once"));
+    }
+
+    #[test]
+    fn covariate_columns_are_chosen_by_name() {
+        let text = "ID\tAGE\tSITE\tPC1\nBOB\t40\tlab-a\t0.5\nid:3\tNA\tlab-b\t-1\n";
+        let names = ["PC1".to_owned(), "AGE".to_owned()];
+        let got = parse(text, TableKind::Covariates(Some(&names))).unwrap();
+        assert_eq!(got.names, names);
+        assert_eq!(
+            got.columns,
+            vec![
+                vec![None, Some(0.5), Some(-1.0)],
+                vec![None, Some(40.0), None]
+            ]
+        );
+
+        let err = |text: &str, names: Option<&[String]>| {
+            let got = parse(text, TableKind::Covariates(names));
+            got.unwrap_err().to_string()
+        };
+        // All columns are read by default, so the text column is an error.
+        assert!(
+            err(text, None).contains("covariates TSV line 2") && err(text, None).contains("lab-a")
+        );
+        let missing = err(text, Some(&["BMI".to_owned()]));
+        assert!(missing.contains("\"BMI\"") && missing.contains("AGE, SITE, PC1"));
+        let twice = ["AGE".to_owned(), "AGE".to_owned()];
+        assert!(err(text, Some(&twice)).contains("more than once"));
+        assert!(err("ID\tA\tA\nBOB\t1\t2\n", None).contains("more than once"));
     }
 }

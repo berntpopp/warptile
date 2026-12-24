@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use serde_json::json;
+use tracing::warn;
 use warptile_capsule::WarpCapsuleReader;
-use warptile_catalog::{GenotypeCell, LocusQueryResult, WarptileEngine};
+use warptile_catalog::{CallsetStatus, GenotypeCell, LocusQueryResult, WarptileEngine};
 use warptile_core::{CallsetId, ConsequenceClass, CoreError, EnvelopeCryptor, ParIntervals};
 use warptile_io::{
-    ArrowColumn, ArrowProjectionConfig, CohortSample, CohortVariantSite, CohortVcfFormat,
-    CohortVcfOptions, CohortVcfWriter, PgenGenotype, PgenHetPhase, PgenIndex, PgenSample,
-    PgenSiteMeta, VcfExportOptions, call_width, encode_pgen_phased_genotypes, export_capsule_bcf,
-    export_capsule_vcf, export_capsule_vcf_bgzf, project_capsule_to_record_batch,
-    project_locus_results_to_record_batch, record_batch_to_json_string, write_psam,
-    write_pvar_header, write_pvar_row,
+    ArrowColumn, ArrowProjectionConfig, CallsetExport, CohortSample, CohortVariantSite,
+    CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, PgenGenotype, PgenHetPhase, PgenIndex,
+    PgenSample, PgenSiteMeta, SiteList, VcfExportOptions, call_width, encode_pgen_phased_genotypes,
+    project_capsule_to_record_batch, project_locus_results_to_record_batch,
+    record_batch_to_json_string, write_psam, write_pvar_header, write_pvar_row,
 };
 
 use crate::args_export::{ExportArgs, ExportFormatArg};
@@ -29,6 +29,13 @@ use crate::store_meta::StoreMeta;
 pub const PHASE_NOTE: &str =
     "as in the source; data compacted before tiles kept phase is unphased; no phase sets";
 
+/// Stated for callsets of bulk loads made before site lists existed.
+const RUNS_NOTE: &str = "the sites inside hom-ref runs are not listed, because the store was \
+    bulk-loaded by an older version; load the source file again for a complete export";
+
+/// Stated when a store without capsules exports a single callset.
+const TILES_NOTE: &str = "tiles: one record per allele, only fields kept by the storage profile";
+
 /// Executes `warptile export`.
 ///
 /// # Errors
@@ -40,7 +47,7 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
     count_every_call(&mut engine);
     let cryptor: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
-    if args.callset_id.is_some() {
+    if args.callset_id.is_some() && !engine.storage_profile().is_locus_only() {
         meta.ensure_headers_loaded()?;
     } else {
         meta.ensure_alleles_loaded()?;
@@ -116,24 +123,37 @@ async fn export_callset(
     args: &ExportArgs,
     callset: CallsetId,
 ) -> Result<serde_json::Value, CoreError> {
+    if engine.storage_profile().is_locus_only() {
+        return export_callset_from_tiles(engine, meta, args, callset);
+    }
     let bytes = engine.read_callset_capsule(callset).await?;
     let data = WarpCapsuleReader::open(&bytes, cryptor)?.read_all()?;
     let template = meta
         .headers
         .get(&data.header_template_sha256)
         .ok_or_else(|| CoreError::NotFound("header template for callset".to_owned()))?;
-    let opts = VcfExportOptions::default();
     let format = vcf_format(args);
+    let list = data
+        .site_calls
+        .as_ref()
+        .map(|calls| meta.site_lists().read(calls.list_id()))
+        .transpose()?;
+    let sites = list.as_deref().map(SiteList::open).transpose()?;
+    let lacks_sites = sites.is_none() && data.ref_blocks.iter().any(|b| b.attrs.sites_only);
+    if lacks_sites {
+        warn!("callset {}: {RUNS_NOTE}", callset.0);
+    }
     let mut out = OutputFile::create(&args.output)?;
-    match format {
-        CohortVcfFormat::Vcf => export_capsule_vcf(&mut out, &data, template, &meta.contigs, &opts),
-        CohortVcfFormat::VcfGz => {
-            export_capsule_vcf_bgzf(&mut out, &data, template, &meta.contigs, &opts)
-        }
-        CohortVcfFormat::Bcf => export_capsule_bcf(&mut out, &data, template, &meta.contigs, &opts),
-    }?;
+    CallsetExport {
+        data: &data,
+        template,
+        contigs: &meta.contigs,
+        options: VcfExportOptions::default(),
+        sites: sites.as_ref(),
+    }
+    .write(&mut out, format)?;
     out.commit()?;
-    Ok(json!({
+    let mut status = json!({
         "status": "exported",
         "format": format_label(format),
         "scope": "callset",
@@ -141,7 +161,54 @@ async fn export_callset(
         "records": data.records.len(),
         "ref_blocks": data.ref_blocks.len(),
         "output": args.output.display().to_string(),
-    }))
+    });
+    if let Some(map) = status.as_object_mut() {
+        if let Some(sites) = &sites {
+            map.insert("sites".to_owned(), json!(sites.lines()));
+        }
+        if lacks_sites {
+            map.insert("warning".to_owned(), json!(RUNS_NOTE));
+        }
+    }
+    Ok(status)
+}
+
+/// Exports the subject of `callset` from the tiles, for stores without capsules.
+fn export_callset_from_tiles(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    args: &ExportArgs,
+    callset: CallsetId,
+) -> Result<serde_json::Value, CoreError> {
+    let subject = engine
+        .callset(callset)
+        .filter(|c| c.status == CallsetStatus::Active)
+        .ok_or_else(|| CoreError::NotFound(format!("active callset {}", callset.0)))?
+        .subject;
+    let others = engine
+        .callsets()
+        .filter(|(_, c)| c.subject == subject && c.status == CallsetStatus::Active);
+    if others.count() > 1 {
+        return Err(CoreError::Codec(format!(
+            "subject {} has several callsets, which a store without capsules cannot tell apart; \
+             export the subject with --samples instead of --callset-id",
+            subject.0
+        )));
+    }
+    let mut scope = CohortScope::resolve(engine, meta, args)?;
+    scope.samples.retain(|s| s.subject == subject);
+    if scope.samples.is_empty() {
+        return Err(CoreError::NotFound(format!(
+            "germline genotypes of callset {}",
+            callset.0
+        )));
+    }
+    let mut status = write_cohort(engine, meta, args, &scope)?;
+    if let Some(map) = status.as_object_mut() {
+        map.insert("callset_id".to_owned(), json!(callset.0));
+        map.insert("source".to_owned(), json!(TILES_NOTE));
+    }
+    Ok(status)
 }
 
 fn export_cohort(
@@ -149,7 +216,20 @@ fn export_cohort(
     meta: &StoreMeta,
     args: &ExportArgs,
 ) -> Result<serde_json::Value, CoreError> {
-    let scope = CohortScope::resolve(engine, meta, args)?;
+    write_cohort(
+        engine,
+        meta,
+        args,
+        &CohortScope::resolve(engine, meta, args)?,
+    )
+}
+
+fn write_cohort(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    args: &ExportArgs,
+    scope: &CohortScope<'_>,
+) -> Result<serde_json::Value, CoreError> {
     let options = CohortVcfOptions {
         format: vcf_format(args),
         genotypes: !args.sites_only,

@@ -13,7 +13,8 @@ use super::bulk_fast_alt::{
     FastAltTokens, emit_fast_biallelic_alt, is_fast_alt_eligible, parse_fast_biallelic_alt_gt,
 };
 use super::bulk_parse::{
-    FormatLayout, HeaderInfo, parse_gq, parse_raw_info, parse_sample_token, parse_u32_opt,
+    FormatLayout, HeaderInfo, parse_gq, parse_gt_str, parse_raw_info, parse_sample_token,
+    parse_u32_opt,
 };
 use super::bulk_runs::{CallabilityRun, RefEvidence};
 use super::bulk_sparse::{RefPlan, SampleCells, SparseLine, scan_fixed_cells};
@@ -25,6 +26,7 @@ use super::record::{
 use super::site::{IngestStreamState, SiteContext, StagedLine, precompute_site_alts, stage_line};
 use super::source::{NumberedLine, at_line};
 use crate::contig::ContigRegistry;
+use crate::site_list::SiteListBuilder;
 
 /// Number of samples processed per `rayon` chunk.
 const SAMPLE_CHUNK_SIZE: usize = 256;
@@ -39,6 +41,10 @@ pub(super) struct ParsedLine<'a> {
     samples: SampleCells<'a>,
     fast_eligible: bool,
     fast_alt_eligible: bool,
+    /// Usual hom-ref genotype of the line, for lines of a site list.
+    phased_ref: bool,
+    /// Number of the line in the site list.
+    listed: Option<u32>,
 }
 
 /// Parsing context of one input file.
@@ -50,6 +56,8 @@ pub(super) struct LineContext<'a> {
     pub(super) unit: &'static str,
     /// Keep genotype-only lines as [`SampleCells::Listed`] where possible.
     pub(super) list_cells: bool,
+    /// Number the lines in a site list.
+    pub(super) list_sites: bool,
 }
 
 impl ParsedLine<'_> {
@@ -86,7 +94,50 @@ impl ParsedLine<'_> {
             samples: SampleCells::Listed { cells, ref_phased },
             fast_eligible: self.fast_eligible,
             fast_alt_eligible: self.fast_alt_eligible,
+            phased_ref: self.phased_ref,
+            listed: self.listed,
         })
+    }
+
+    /// Adds the line to `list`, unless it is a reference block, which capsules keep themselves.
+    pub(super) fn list_in(&mut self, list: &mut SiteListBuilder) -> Result<(), CoreError> {
+        if !self.site.is_block_record() {
+            let site = self.site.listed(self.phased_ref);
+            self.listed = Some(list.push(Some(&site))?);
+        }
+        Ok(())
+    }
+
+    /// Notes the genotype of `tok` and the records from `first_record` on, which it produced, in
+    /// the capsule. Plain calls of the usual hom-ref genotype are left out.
+    fn note_site_call(
+        &self,
+        tok: Option<&str>,
+        first_record: usize,
+        capsule: &mut WarpCapsuleData,
+    ) -> Result<(), CoreError> {
+        let (Some(line), Some(tok), Some(calls)) = (self.listed, tok, &mut capsule.site_calls)
+        else {
+            return Ok(());
+        };
+        let text = self.format.gt.map_or(".", |at| {
+            tok.split(':')
+                .nth(at)
+                .filter(|gt| !gt.is_empty())
+                .unwrap_or(".")
+        });
+        let new = capsule.records.get(first_record..).unwrap_or_default();
+        if new.is_empty() && text == usual_ref(self.phased_ref) {
+            return Ok(());
+        }
+        let mut gt = parse_gt_str(text)?;
+        if let Some(remap) = &self.site.old_to_new_allele {
+            for allele in gt.alleles.iter_mut().flatten() {
+                *allele = remap.get(usize::from(*allele)).copied().unwrap_or(*allele);
+            }
+        }
+        let records: Vec<u16> = new.iter().map(|r| r.source_alt_index).collect();
+        calls.push(line, &gt, &records)
     }
 
     /// Prepares a line in compact form for [`process_batch`].
@@ -167,6 +218,8 @@ fn finish_line<'a>(
             samples,
             fast_eligible,
             fast_alt_eligible,
+            phased_ref: false,
+            listed: None,
         });
     }
     let fixed = sample_tail
@@ -190,6 +243,7 @@ fn finish_line<'a>(
         }
         (SampleCells::Split(cells), None)
     };
+    let phased_ref = ctx.list_sites && usual_phase(&samples, sparse.as_ref());
     Ok(ParsedLine {
         number,
         site,
@@ -199,7 +253,25 @@ fn finish_line<'a>(
         samples,
         fast_eligible,
         fast_alt_eligible,
+        phased_ref,
+        listed: None,
     })
+}
+
+const fn usual_ref(phased: bool) -> &'static str {
+    if phased { "0|0" } else { "0/0" }
+}
+
+/// Whether the plain hom-ref cells of a line, as far as they are not listed in `sparse`, are `0|0`.
+fn usual_phase(samples: &SampleCells<'_>, sparse: Option<&SparseLine>) -> bool {
+    match (samples, sparse) {
+        (_, Some(sparse)) => sparse.evidence.is_phased(),
+        (SampleCells::Split(cells), None) => {
+            let count = |gt: &str| cells.iter().filter(|c| c.starts_with(gt)).count();
+            count("0|0") > count("0/0")
+        }
+        _ => false,
+    }
 }
 
 /// Compact cells of a line whose plain diploid calls follow the standard ploidy and pass every
@@ -279,10 +351,14 @@ pub(super) fn process_batch(
                     };
                     plan.extend(lines, *done..idx, capsule, run);
                     *done = idx.saturating_add(1);
+                    let tok = line.samples.get(sample);
+                    let first_record = capsule.records.len();
                     let mut sink = SampleSink { capsule, run };
-                    process_sample(line, line.samples.get(sample), mode, &mut sink).map_err(|e| {
-                        at_line(e, &format!("{} {}, sample", ctx.unit, line.number), name)
-                    })
+                    process_sample(line, tok, mode, &mut sink)
+                        .and_then(|()| line.note_site_call(tok, first_record, capsule))
+                        .map_err(|e| {
+                            at_line(e, &format!("{} {}, sample", ctx.unit, line.number), name)
+                        })
                 };
                 let samples = base..base.saturating_add(count);
                 match &line.sparse {

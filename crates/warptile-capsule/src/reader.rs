@@ -17,6 +17,7 @@ use crate::quantize::QuantizedCall;
 use crate::section::{
     CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, decode_metadata, open_directory, open_section,
 };
+use crate::site_calls::SiteCalls;
 
 /// Policy applied while opening and decoding a capsule.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -204,6 +205,12 @@ impl<'a> WarpCapsuleReader<'a> {
         &self.metadata.provenance
     }
 
+    /// Returns the genotypes by source line, if the capsule has them.
+    #[must_use]
+    pub const fn site_calls(&self) -> Option<&SiteCalls> {
+        self.metadata.site_calls.as_ref()
+    }
+
     /// Returns the contig directory (non-decreasing `ContigId`, one entry per chunk).
     #[must_use]
     pub fn directory(&self) -> &[ContigDirectoryEntry] {
@@ -361,6 +368,7 @@ impl<'a> WarpCapsuleReader<'a> {
         data.partition = self.metadata.partition;
         data.header_template_sha256 = self.header.header_template_sha256;
         data.provenance = self.metadata.provenance.clone();
+        data.site_calls.clone_from(&self.metadata.site_calls);
         let mut budget = self.decode_budget();
         for contig in self.list_contigs() {
             let mut part = self.read_contig_within(contig, &mut budget)?;

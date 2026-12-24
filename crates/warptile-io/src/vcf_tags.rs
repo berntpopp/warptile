@@ -10,6 +10,7 @@ use warptile_core::{CapsuleVariantRecord, ExtTagValue, GenotypeCall};
 pub use self::values::{
     ext_to_info_val, ext_to_sample_val, f64_to_f32, fraction_to_u8, parse_svclaim_str,
 };
+pub(crate) use self::values::{typed_info_list, typed_sample_list};
 
 /// Prefix used in `ext_tags` to preserve `INFO` tags distinctly from `FORMAT` tags.
 pub const INFO_EXT_PREFIX: &str = "INFO:";

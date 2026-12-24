@@ -52,6 +52,11 @@ impl AltMap {
         Self { sources }
     }
 
+    /// Builds the map from ascending source indices.
+    pub(super) const fn of_sources(sources: Vec<u16>) -> Self {
+        Self { sources }
+    }
+
     /// Number of exported `ALT` alleles.
     pub(super) const fn len(&self) -> usize {
         self.sources.len()
@@ -63,7 +68,7 @@ impl AltMap {
     }
 
     /// Exported index of source allele `a` (`0` = `REF`).
-    fn exported(&self, a: u16) -> Option<u16> {
+    pub(super) fn exported(&self, a: u16) -> Option<u16> {
         if a == 0 {
             return Some(0);
         }

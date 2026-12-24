@@ -16,7 +16,9 @@ use warptile_core::{CapsuleVariantRecord, CoreError, GenotypeCall, LocalAllelePr
 
 use super::alleles::{AlleleArity, AltMap};
 use super::{AdPlMode, VcfExportOptions};
-use crate::vcf_tags::{FORMAT_EXT_PREFIX, call_to_noodles_gt, ext_to_sample_val, f64_to_f32};
+use crate::vcf_tags::{
+    FORMAT_EXT_PREFIX, call_to_noodles_gt, ext_to_sample_val, f64_to_f32, typed_sample_list,
+};
 
 /// Read-only inputs shared by every `FORMAT` field of one exported line.
 pub(super) struct SampleContext<'a> {
@@ -24,6 +26,8 @@ pub(super) struct SampleContext<'a> {
     pub(super) options: VcfExportOptions,
     pub(super) alts: &'a AltMap,
     pub(super) total_alts: u16,
+    /// The line keeps every source `ALT`, also those without a record.
+    pub(super) lists_all_alts: bool,
 }
 
 pub(super) fn build_variant_sample(
@@ -159,8 +163,11 @@ fn append_fallback_ad_or_local_laa(
     };
 
     let any_alt_depth = recs.iter().any(|r| r.alt_depth.is_some());
+    // The depth of an allele without a record is not known.
+    let depths_known = !ctx.lists_all_alts || recs.len() == usize::from(total_alts);
     if emit_global
         && any_alt_depth
+        && depths_known
         && (header.formats().contains_key("AD")
             || options.ad_pl_mode == AdPlMode::GlobalAdPl
             || recs.len() > 1)
@@ -171,7 +178,12 @@ fn append_fallback_ad_or_local_laa(
         for (idx, rec) in recs.iter().enumerate() {
             let d = rec.alt_depth.unwrap_or(0);
             alt_sum = alt_sum.saturating_add(d);
-            if let Some(slot) = ad.get_mut(idx.saturating_add(1)) {
+            let exported = if ctx.lists_all_alts {
+                ctx.alts.exported(rec.source_alt_index).map(usize::from)
+            } else {
+                Some(idx.saturating_add(1))
+            };
+            if let Some(slot) = exported.and_then(|at| ad.get_mut(at)) {
                 *slot = d;
             }
         }
@@ -267,13 +279,18 @@ fn append_phase_and_extra_sample_fields(
     }
     for (raw_key, val) in &rec.ext_tags {
         if let Some(fmt_key) = raw_key.strip_prefix(FORMAT_EXT_PREFIX) {
-            let arity = match ctx.header.formats().get(fmt_key).map(Map::number) {
+            let declared = ctx.header.formats().get(fmt_key);
+            let arity = match declared.map(Map::number) {
                 Some(FormatNumber::AlternateBases) => Some(AlleleArity::Alt),
                 Some(FormatNumber::ReferenceAlternateBases) => Some(AlleleArity::RefAlt),
                 Some(FormatNumber::Samples) => Some(AlleleArity::Genotype),
                 _ => None,
             };
             let value = ext_to_sample_val(val);
+            let value = match declared {
+                Some(map) => typed_sample_list(value, map.ty()),
+                None => value,
+            };
             let value = match arity {
                 Some(arity) => select_sample_array(value, arity, rec, ctx),
                 None => Some(value),

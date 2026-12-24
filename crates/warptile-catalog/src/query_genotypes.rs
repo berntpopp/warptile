@@ -3,15 +3,16 @@
 //!
 //! Genotypes come from the same [`StripeScan`] as region summaries, so exports and counts agree.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rayon::prelude::*;
 use warptile_core::{
-    AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId, WindowId,
+    AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId,
+    WindowId,
 };
 
 use crate::engine::WarptileEngine;
-use crate::facts::{Fact, allele_linear_locus};
+use crate::facts::{Fact, allele_linear_locus, is_explicit_star};
 use crate::model::LocusQuery;
 use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_phase::CellPhase;
@@ -163,6 +164,42 @@ impl WarptileEngine {
             .par_iter()
             .map(|(window, uids)| live_in_window(ctx, *window, uids, exclude))
             .collect::<Result<_, _>>()?;
+        Ok(live.into_iter().flatten().collect())
+    }
+
+    /// Returns those of the `sites` (contig, 0-based position) at which a live callset calls `*`
+    /// explicitly.
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors.
+    pub fn sites_with_live_star_calls(
+        &self,
+        sites: &BTreeSet<(ContigId, u32)>,
+    ) -> Result<BTreeSet<(ContigId, u32)>, CoreError> {
+        let ctx = self.query_context();
+        let mut by_window: BTreeMap<WindowId, BTreeSet<u32>> = BTreeMap::new();
+        for &(contig, pos) in sites {
+            let window = WindowId::from_linear_pos(contig, pos).0;
+            by_window.entry(window).or_default().insert(pos);
+        }
+        let work: Vec<(WindowId, BTreeSet<u32>)> = by_window.into_iter().collect();
+        let live: Vec<Vec<(ContigId, u32)>> = work
+            .par_iter()
+            .map(|(window, positions)| {
+                let mut live = Vec::new();
+                for stripe in ctx.stripes_in_window(*window) {
+                    for fact in load_live_facts(ctx, *window, stripe)? {
+                        if let Fact::Star(star) = fact
+                            && is_explicit_star(&star)
+                        {
+                            let called = positions.range(star.start_0based..star.end_0based_excl);
+                            live.extend(called.map(|&pos| (window.contig, pos)));
+                        }
+                    }
+                }
+                Ok(live)
+            })
+            .collect::<Result<_, CoreError>>()?;
         Ok(live.into_iter().flatten().collect())
     }
 }
