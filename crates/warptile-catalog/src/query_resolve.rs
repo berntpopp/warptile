@@ -484,6 +484,9 @@ fn slice_evidence(slice: &LocusSectionSlice, ev: &mut ModEvidence) {
     for p in &slice.ploidy {
         ev.set_ploidy(ploidy_kind(p.exception.copy_count()), p.local.0);
     }
+    for p in &slice.star_ploidy {
+        ev.set_star_ploidy(p.exception.copy_count(), p.local.0);
+    }
 }
 
 impl LocusCollector {

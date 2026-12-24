@@ -240,8 +240,18 @@ impl CallabilityRun {
         }
     }
 
+    /// Whether a bridged gap after `block` would give an unusual ploidy to bases that a deletion of
+    /// the sample covers. The `*` there has the ploidy of the deletion.
+    fn hides_star_ploidy(&self, block: &ReferenceBlockInterval) -> bool {
+        block.attrs.ploidy.is_some()
+            && self
+                .deleted_until
+                .is_some_and(|(contig, end)| contig == block.contig && end > block.end_0based_excl)
+    }
+
     /// Extends a run that ends at a record site through every site up to `site`, all known to
-    /// continue it. Returns `false`, changing nothing, when the run ends in a reference block.
+    /// continue it. Returns `false`, changing nothing, when the run ends in a reference block or in a
+    /// deletion that matters for the ploidy.
     pub(super) fn jump(
         &mut self,
         site: &SiteContext,
@@ -251,6 +261,9 @@ impl CallabilityRun {
         let (RunState::Sites(_), Some(prev)) = (self.state, capsule.ref_blocks.last_mut()) else {
             return false;
         };
+        if gap && self.hides_star_ploidy(prev) {
+            return false;
+        }
         prev.end_0based_excl = site.pos_0based.saturating_add(1);
         prev.attrs.sites_only |= gap;
         self.state = RunState::Sites(site.site_ordinal);
@@ -312,6 +325,7 @@ impl CallabilityRun {
             let window = |pos: u32| pos / WINDOW_SIZE_BP;
             if !self.bridge
                 || !consecutive
+                || self.hides_star_ploidy(prev)
                 || prev.end_0based_excl < site.bridge_floor
                 || window(prev.end_0based_excl.saturating_sub(1)) != window(site.pos_0based)
             {
