@@ -149,7 +149,6 @@ pub enum OneCopy {
 impl OneCopy {
     /// `true` for the default, which is not serialized.
     #[must_use]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "signature serde expects")]
     pub const fn is_unknown(&self) -> bool {
         matches!(self, Self::Unknown)
     }
