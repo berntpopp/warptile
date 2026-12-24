@@ -3,6 +3,7 @@
 
 pub mod allele;
 pub mod consequence;
+pub mod crash;
 pub mod error;
 pub mod hash;
 pub mod ids;
@@ -19,6 +20,7 @@ pub use allele::{
     SvClaim, normalize_linear_allele, sha512t24u, sha512t24u_b64url,
 };
 pub use consequence::{CONSEQUENCE_CLASS_COUNT, ConsequenceClass, ConsequenceSet};
+pub use crash::crash_point;
 pub use error::CoreError;
 pub use hash::{AlleleUidBuildHasher, AlleleUidHashMap, AlleleUidHashSet, AlleleUidHasher};
 pub use ids::{

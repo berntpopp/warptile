@@ -627,7 +627,8 @@ Every segment starts with the same header:
 | `36` | `var` | `entries` | V1: `entry_count × (json_len: u32 \| WalEntry JSON \| entry_crc32: u32)`, with capsules as JSON number arrays |
 | `end-4` | `4` | `segment_crc32` | IEEE CRC32 over all preceding bytes `0..(file_len - 4)` |
 
-On decode the `segment_crc32` (and in V1 every `entry_crc32`) is verified, and an
+A `json_len` over 256 MiB or a `capsule_len` over 1 GiB is an error for writers
+and readers. On decode the `segment_crc32` (and in V1 every `entry_crc32`) is verified, and an
 entry with `lsn < first_lsn || lsn > last_lsn` is rejected. Both versions are
 read; only V2 is written.
 

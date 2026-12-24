@@ -31,6 +31,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Sparse Rank Cell Overlay | `WOVL\x01\x00\x00\x00` (`MAGIC_OVERLAY_V1`) | `8 B` | `warptile-stripe/src/columns.rs` |
 | Tile Auxiliary Fidelity Cell | `WAUX\x04\x00\x00\x00` (`MAGIC_TILE_AUX_V4`; `\x01`..`\x03` read only) | `8 B` | `warptile-catalog/src/{tile_aux,tile_aux_wire,tile_aux_wire_v4}.rs` |
 | Detached Dosage Column | `WDSG\x01\x00\x00\x00` (`MAGIC_DOSAGE_COL_V1`) | `8 B` | `warptile-stripe/src/dosage_column.rs` |
+| Phase Block | `WPHS` ([separate document](wtl-phase-v1.md)) | `4 B` | `warptile-codec/src/phase_plane.rs` |
 | Section Sub-TOC | `WSEC` (`SECTION_SUBTOC_TAG`) | `4 B` | `warptile-stripe/src/range_read.rs` |
 | Compressed Plane Block | `WZB\x01` (`PLANE_BLOCK_ZSTD_MAGIC` + version) | `4 B` | `warptile-codec/src/zstd_block.rs` |
 | Annotation Table (`.wtl.ann`) | `WANN\x01\x00\x00\x00` (`MAGIC_ANNOTATION_V1`) | `8 B` | `warptile-stripe/src/annotation.rs` |
@@ -140,7 +141,9 @@ the flag have no sub-TOC and start directly with Section 5.
 | `24` | `8` | `tail_off`, `tail_len` | Items 5 to 8 of Section 5; a [phase block](wtl-phase-v1.md) may follow |
 
 All fields are `u32`. The three parts are contiguous in this order; items 1 and 2 of
-Section 5 lie between the sub-TOC and `callability_off`.
+Section 5 lie between the sub-TOC and `callability_off`. If `FLAG_PHASE` is set, the bytes
+of the section after `tail_off + tail_len`, if any, are a [`WPHS` block](wtl-phase-v1.md);
+without the flag there must be none. `byte_len` of the section directory includes them.
 
 ## 3. Slim `16 B` `COITree` Boundary Surrogate Directory (`BoundaryIndex`)
 

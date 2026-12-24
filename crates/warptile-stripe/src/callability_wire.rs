@@ -434,6 +434,14 @@ pub(crate) fn eval_wbsi_subblock_into(
     Ok(())
 }
 
+fn read_set(cur: &mut WireCursor<'_>, compact: bool) -> Result<Bitmap, CoreError> {
+    if compact {
+        read_compact_set_bitmap(cur)
+    } else {
+        read_varint_portable_bitmap(cur)
+    }
+}
+
 pub(crate) fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>, CoreError> {
     if raw.is_empty() {
         return Ok(vec![blank_subblock(); SUBBLOCKS_PER_WINDOW]);
@@ -472,16 +480,8 @@ pub(crate) fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>,
             None
         };
         let flags = sub.read_u8()?;
-        let s0_stored = if is_v3 {
-            read_compact_set_bitmap(&mut sub)?
-        } else {
-            read_varint_portable_bitmap(&mut sub)?
-        };
-        let s1_stored = if is_v3 {
-            read_compact_set_bitmap(&mut sub)?
-        } else {
-            read_varint_portable_bitmap(&mut sub)?
-        };
+        let s0_stored = read_set(&mut sub, is_v3)?;
+        let s1_stored = read_set(&mut sub, is_v3)?;
         // In WBSI/WBS2/WBS3, flag bit k == 1 means stored directly; bit k == 0 means `active \ plane`.
         let slice0 = PolarBitmap {
             is_complement: active_nonempty && (flags & 1 == 0),
@@ -497,26 +497,25 @@ pub(crate) fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>,
         )?;
         let block_start = u32::try_from(i).unwrap_or(0).saturating_mul(SUBBLOCK_BP);
         let mut prev = block_start;
+        // A transition takes at least two bytes: its gap and its plane mask.
+        if t_count > sub.remaining() / 2 {
+            return Err(CoreError::Codec(format!(
+                "BSI sub-block of {} bytes cannot hold {t_count} transitions",
+                sub.remaining()
+            )));
+        }
         let mut deltas = Vec::with_capacity(t_count);
         for _ in 0..t_count {
             let gap = u32::try_from(sub.read_varint_u64()?).unwrap_or(0);
             let pos = prev.saturating_add(gap);
             let pmask = sub.read_u8()?;
             let slice0_xor = if pmask & 1 != 0 {
-                if is_v3 {
-                    read_compact_set_bitmap(&mut sub)?
-                } else {
-                    read_varint_portable_bitmap(&mut sub)?
-                }
+                read_set(&mut sub, is_v3)?
             } else {
                 Bitmap::new()
             };
             let slice1_xor = if pmask & 2 != 0 {
-                if is_v3 {
-                    read_compact_set_bitmap(&mut sub)?
-                } else {
-                    read_varint_portable_bitmap(&mut sub)?
-                }
+                read_set(&mut sub, is_v3)?
             } else {
                 Bitmap::new()
             };
@@ -536,4 +535,32 @@ pub(crate) fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>,
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use warptile_core::wire::WireWriter;
+
+    use super::*;
+
+    #[test]
+    fn a_transition_count_beyond_the_data_is_refused() {
+        let empty = |w: &mut WireWriter| {
+            w.write_varint_u64(8);
+            w.write_raw(&EMPTY_PORTABLE_ROARING);
+        };
+        let mut block = WireWriter::new();
+        block.write_u8(0);
+        empty(&mut block);
+        empty(&mut block);
+        block.write_varint_u64(u64::from(u32::MAX));
+        let mut w = WireWriter::new();
+        w.write_raw(&BSI_TAG);
+        empty(&mut w);
+        w.write_u16(1);
+        w.write_bytes_u32(block.as_slice()).unwrap();
+        let err = decode_wbsi_blocks(w.as_slice()).unwrap_err().to_string();
+        assert!(err.contains("cannot hold"), "{err}");
+    }
 }

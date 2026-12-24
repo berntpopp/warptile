@@ -519,9 +519,12 @@ async fn region_summary_and_locus_an_parity_for_band0_and_chrx_karyotypes() {
     let pos_non_par = 5_000_000_u32;
     let pos_par = 100_000_u32;
 
-    eng.register_subject_karyotype(subj(0, 1), SexKaryotype::XX);
-    eng.register_subject_karyotype(subj(0, 2), SexKaryotype::XY);
-    eng.register_subject_karyotype(subj(0, 3), SexKaryotype::XY);
+    eng.register_subject_karyotype(subj(0, 1), SexKaryotype::XX)
+        .unwrap();
+    eng.register_subject_karyotype(subj(0, 2), SexKaryotype::XY)
+        .unwrap();
+    eng.register_subject_karyotype(subj(0, 3), SexKaryotype::XY)
+        .unwrap();
 
     // Subject 1 (XX): Band0 explicit interval at pos_non_par, Het at pos_par.
     let mut s1 = CallsetSubmission::new(

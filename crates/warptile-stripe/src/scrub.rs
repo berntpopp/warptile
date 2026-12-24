@@ -116,6 +116,14 @@ fn compact_alleles(tile: &mut SuperTile) -> Result<(Vec<AlleleUid>, u32), CoreEr
                 *flag = true;
             }
         }
+        // Heteroplasmy may name an allele that has no site plane in this tile.
+        for entry in &section.heteroplasmy {
+            if let Ok(idx) = usize::try_from(entry.allele_idx)
+                && let Some(flag) = alive.get_mut(idx)
+            {
+                *flag = true;
+            }
+        }
     }
     for som in &tile.somatic {
         if !som.entries().is_empty()

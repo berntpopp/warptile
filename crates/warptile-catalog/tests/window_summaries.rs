@@ -156,7 +156,8 @@ async fn karyotypes_outdate_sex_chromosome_summaries_only() {
         e.set_contig_ploidy_kind(CHR1, kind);
         refresh(&mut e).await;
         assert!(is_used(&e));
-        e.register_subject_karyotype(subj(0, 0), SexKaryotype::XY);
+        e.register_subject_karyotype(subj(0, 0), SexKaryotype::XY)
+            .unwrap();
         assert_eq!(is_used(&e), used, "{kind:?}");
     }
 }
@@ -202,4 +203,16 @@ async fn outdated_summaries_are_garbage_and_damaged_ones_are_errors() {
         e.window_summary(window(&e), VariantClass::Snv),
         Err(CoreError::ChecksumMismatch { .. })
     ));
+    // The next pass over the summaries writes damaged and missing ones again.
+    assert_eq!(refresh(&mut e).await, 1);
+    assert!(is_used(&e));
+    std::fs::remove_file(&summary_files(dir.path())[0]).unwrap();
+    e.gc_unreferenced_objects().await.unwrap();
+    for file in summary_files(dir.path()) {
+        std::fs::remove_file(file).unwrap();
+    }
+    let mut e = open(dir.path(), true).await;
+    assert!(e.window_summary(window(&e), VariantClass::Snv).is_err());
+    assert_eq!(refresh(&mut e).await, 1);
+    assert!(is_used(&e));
 }

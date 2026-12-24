@@ -307,7 +307,9 @@ async fn ingest_sequential_and_compact(
         let stripe = sub.subject.stripe_id().unwrap();
         touched.insert(stripe);
         if karyotype != SexKaryotype::Unknown {
-            engine.register_subject_karyotype(sub.subject, karyotype);
+            engine
+                .register_subject_karyotype(sub.subject, karyotype)
+                .unwrap();
         }
         engine.ingest_callset(sub).await.unwrap();
     }

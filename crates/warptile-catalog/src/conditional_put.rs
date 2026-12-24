@@ -15,6 +15,8 @@ use object_store::{
     PutResult,
 };
 
+use warptile_core::crash_point;
+
 use crate::frame::fresh_object_uid;
 
 const WRITE_ID: Attribute = Attribute::Metadata(std::borrow::Cow::Borrowed("warptile-write-id"));
@@ -37,6 +39,7 @@ pub(crate) async fn put_conditional(
     tagged
         .attributes
         .insert(WRITE_ID, AttributeValue::from(id.clone()));
+    crash_point();
     match store.put_opts(path, payload.clone(), tagged).await {
         // Local file systems store no metadata; they also cannot lose an acknowledgement.
         Err(Error::NotImplemented { .. } | Error::NotSupported { .. }) => {

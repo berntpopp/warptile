@@ -124,6 +124,23 @@ fn stored_summaries_answer_after_bulk_loads_and_compaction() {
         let query = [
             "--mode", "summary", "--contig", "chr1", "--start", "0", "--end", "1000",
         ];
-        store.fail("query", &query);
+        // The genotypes still answer, and compaction writes the summaries again.
+        let warned = store.output("query", &query);
+        assert!(warned.status.success());
+        let stderr = String::from_utf8(warned.stderr).unwrap();
+        assert!(stderr.contains("missing or damaged"), "{stderr}");
+        assert!(stderr.contains("warptile compact"), "{stderr}");
+        assert_eq!(summary(&store, "0", "10000000"), expected);
+        store.run("compact", &[]);
+        let repaired = store.output("query", &query);
+        assert!(!String::from_utf8_lossy(&repaired.stderr).contains("damaged"));
+        assert_eq!(summary(&store, "0", "10000000"), expected);
+
+        for path in summary_objects(&store) {
+            fs::remove_file(path).unwrap();
+        }
+        let warned = store.output("query", &query);
+        assert!(String::from_utf8_lossy(&warned.stderr).contains("missing or damaged"));
+        assert_eq!(summary(&store, "0", "10000000"), expected);
     }
 }

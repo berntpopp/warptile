@@ -56,7 +56,8 @@ async fn assert_others_intact(e: &WarptileEngine, others: &[u64]) {
 /// 20 callsets (enough for a shared pack dictionary) in two stripes; callset 7 is the victim.
 async fn populate(e: &mut WarptileEngine) -> (GlobalSubjectId, Vec<u64>) {
     let victim = subj(0, 777);
-    e.register_subject_karyotype(victim, SexKaryotype::XXY);
+    e.register_subject_karyotype(victim, SexKaryotype::XXY)
+        .unwrap();
     for id in 0..20_u64 {
         let s = if id == 7 {
             victim
@@ -107,6 +108,11 @@ async fn shred_erases_every_copy() {
                 r.ingest_callset(sub(51, victim)).await,
                 Err(CoreError::CryptoShredded(_))
             ));
+            assert!(matches!(
+                r.register_subject_karyotype(victim, SexKaryotype::XY),
+                Err(CoreError::CryptoShredded(_))
+            ));
+            assert_eq!(r.subject_karyotype(victim), SexKaryotype::Unknown);
         }
     }
 }

@@ -219,6 +219,43 @@ The dosage of an allele is its number of called copies. A male with a haploid ca
 the pseudoautosomal regions therefore has dosage 0 or 1. `plink2 --score` counts such a call as 0 or
 2 by default, so `chrX` contributions of males are half of those from `plink2`.
 
+### Stores of older releases
+
+Stores of releases that recorded no ingest rules can still be read and extended, but their counts
+differ from those of a new store in three ways:
+
+- **Data.** Hom-ref genotypes without `GQ` or without `DP` were stored as not called. `AN` is too low
+  where the source files have such genotypes, and they are reported as missing. No option corrects
+  this. Ingest the source files into a new store:
+  `warptile init --store NEW`, then `warptile ingest --store NEW --input FILE ...`.
+- **Spanning deletions.** Deletions of one base left no `*` on other files' alleles at that base, and
+  the `*` of longer ones has the ploidy of the karyotype, not of the genotype with the deletion.
+  Only a new store corrects this.
+- **Policy.** The store keeps its saved policy, which leaves hom-ref genotypes with `GQ` below 20 out of
+  `AN`. `query` and `an` count them with `--min-gq 0`. `prs` and `gwas` always use the saved policy, so
+  they need a new store. The policy also applies to data
+  added later, and stores its hom-ref genotypes with `DP=0` as not called.
+
+Commands that report `AN` or hom-ref genotypes, and commands that add data, warn about this. Their
+JSON status has the `policy` used and `ingest_rules_version`, the lowest version among the active
+callsets (`0` for older releases).
+
+### Erasing a subject (`delete --shred-subject`)
+
+- The subject's genotypes, capsules, key, sample name and annotations of its private alleles are
+  erased, and with them every listed allele that only this subject carried. Alleles that nobody
+  carried before stay listed. `delete --callset-id` and `replace` treat the list of alleles alike.
+- If the command is interrupted, the store refuses to be read until the erasure is finished. Any
+  command that writes to the store finishes it first, for example `warptile compact`.
+- An older release that was interrupted during a shred may have left private alleles in the lists.
+  Ingest such a store again without the subject.
+- **Capsules of other people can still name a private allele.** Without `--bulk-load`, a lossless capsule keeps
+  the source line of every record of its sample. If the subject was ingested from a multi-sample file,
+  the capsules of the others hold that line with its `ALT` alleles and `INFO`, for example `AC=1`,
+  although not with the subject's genotype or name. They are not rewritten. With `--bulk-load`, sites
+  that a sample does not carry are kept in one site list per file instead, from which the allele is
+  erased. To remove the rest, ingest the others again from a file without the subject.
+
 ### Association tests (`gwas`)
 
 ```bash
@@ -320,4 +357,4 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
-- [Phase in `.wtl` Super-Tiles v1](docs/spec/wtl-phase-v1.md)
+- [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)

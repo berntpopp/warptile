@@ -299,7 +299,7 @@ async fn ingest_sequential_and_compact(
     for sub in submissions {
         touched.insert(sub.subject.stripe_id()?);
         if karyotype != SexKaryotype::Unknown {
-            engine.register_subject_karyotype(sub.subject, karyotype);
+            engine.register_subject_karyotype(sub.subject, karyotype)?;
         }
         let _ = engine.ingest_callset(sub).await?;
     }

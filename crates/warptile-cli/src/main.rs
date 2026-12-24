@@ -14,6 +14,8 @@ mod cmd_ingest;
 mod cmd_read;
 mod cmd_write;
 mod cohort_scan;
+mod count_basis;
+mod erasure;
 mod ingest_plan;
 mod output;
 mod site_lists;
