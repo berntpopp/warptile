@@ -199,7 +199,6 @@ impl ReferenceOracle {
 
     /// `*` copies at a position.
     fn star_copies(
-        &self,
         cs: &ActiveGermlineCallset,
         (contig, pos): (ContigId, u32),
         evidence: Evidence,
@@ -259,7 +258,7 @@ impl ReferenceOracle {
             let calls = calls.filter(|c| Some(c.allele_uid) == allele).copied();
             let call = calls.max_by_key(|c| c.dosage).map(|c| (c, c.dosage.min(1)));
             let room = 1 - call.map_or(0, |c| c.1);
-            let star = self.star_copies(cs, (contig, pos), evidence).min(room);
+            let star = Self::star_copies(cs, (contig, pos), evidence).min(room);
             return Some(ModalityEval {
                 ploidy: 1,
                 star,
@@ -276,7 +275,7 @@ impl ReferenceOracle {
         });
         // `*` of another record only has the copies that the allele leaves.
         let room = ploidy - call.map_or(0, |c| c.1);
-        let star = self.star_copies(cs, (contig, pos), evidence).min(room);
+        let star = Self::star_copies(cs, (contig, pos), evidence).min(room);
         Some(ModalityEval { ploidy, star, call })
     }
 

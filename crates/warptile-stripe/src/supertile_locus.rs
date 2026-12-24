@@ -188,6 +188,24 @@ fn decode_target_sites(
     Ok(out)
 }
 
+/// Reads the list of explicit `*` calls and returns the one-copy and two-copy subjects at a position.
+fn read_stars_at(cur: &mut WireCursor<'_>, pos_0based: u32) -> Result<(Bitmap, Bitmap), CoreError> {
+    let (mut het, mut hom) = (Bitmap::new(), Bitmap::new());
+    for _ in 0..read_count(cur, 12, "star count")? {
+        let here = cur.read_u32()? == pos_0based;
+        for (set, name) in [(&mut het, "star_het"), (&mut hom, "star_hom")] {
+            let raw = cur.read_bytes_u32()?;
+            if here {
+                let subjects = Bitmap::try_deserialize::<Portable>(raw)
+                    .ok_or_else(|| CoreError::Codec(format!("corrupt {name} bitmap")))?;
+                check_local_bitmap(&subjects, name)?;
+                set.or_inplace(&subjects);
+            }
+        }
+    }
+    Ok((het, hom))
+}
+
 fn decode_locus_slice_from_wire(
     section_bytes: &[u8],
     expected_stripe: SubjectStripeId,
@@ -250,8 +268,6 @@ fn decode_locus_slice_from_wire(
     let sites = decode_target_sites(sites_slice, &wanted)?;
 
     let offset_u64 = u64::from(pos_0based).saturating_sub(expected_window.start_pos_0based());
-    let mut star_het = Bitmap::new();
-    let mut star_hom = Bitmap::new();
     let mut inferred_het = Bitmap::new();
     let mut inferred_hom = Bitmap::new();
 
@@ -262,22 +278,7 @@ fn decode_locus_slice_from_wire(
         (inferred_het, inferred_hom) = SpanningDeletionPlane::decode_wire(sdp_raw)?.star_at(off16);
     }
 
-    let star_count = read_count(&mut cur, 12, "star count")?;
-    for _ in 0..star_count {
-        let s_pos = cur.read_u32()?;
-        let het_raw = cur.read_bytes_u32()?;
-        let hom_raw = cur.read_bytes_u32()?;
-        if s_pos == pos_0based {
-            let s_het = Bitmap::try_deserialize::<Portable>(het_raw)
-                .ok_or_else(|| CoreError::Codec("corrupt star_het bitmap".to_owned()))?;
-            let s_hom = Bitmap::try_deserialize::<Portable>(hom_raw)
-                .ok_or_else(|| CoreError::Codec("corrupt star_hom bitmap".to_owned()))?;
-            check_local_bitmap(&s_het, "star_het")?;
-            check_local_bitmap(&s_hom, "star_hom")?;
-            star_het.or_inplace(&s_het);
-            star_hom.or_inplace(&s_hom);
-        }
-    }
+    let (star_het, star_hom) = read_stars_at(&mut cur, pos_0based)?;
 
     let (mut ploidy, mut star_ploidy, mut own_calls) = (Vec::new(), Vec::new(), Vec::new());
     read_ploidy(&mut cur, |item| {

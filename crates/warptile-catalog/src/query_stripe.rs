@@ -313,7 +313,6 @@ impl<'a> StripeScan<'a> {
             let hot = (!hot_subjects.is_empty()).then_some((&hot_subjects, hot_facts.as_slice()));
             PhaseScan::new(sections, window, hot, words)
         });
-        let phase = phase.transpose()?;
         Ok(Some(Self {
             ctx,
             window,
@@ -330,7 +329,7 @@ impl<'a> StripeScan<'a> {
             evidence,
             expected: ExpectedPloidy::new(ctx, request.contig, stripe, words),
             dose: AlleleDose::new(words),
-            phase,
+            phase: phase.transpose()?,
             shared: None,
             pos: 0,
         }))

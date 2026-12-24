@@ -46,8 +46,8 @@ pub(super) struct ParsedLine<'a> {
     phased_ref: bool,
     /// Number of the line in the site list.
     listed: Option<u32>,
-    /// Whether the line belongs to the germline partition.
-    germline: bool,
+    /// Partition of all calls of the line.
+    partition: PartitionKind,
     /// Calls that are less complete than others at the position of the allele, by sample.
     pub(super) own: Vec<OwnCall>,
 }
@@ -73,8 +73,8 @@ impl ParsedLine<'_> {
         Some(gt.filter(|gt| !gt.is_empty()).unwrap_or("."))
     }
 
-    pub(super) const fn is_germline(&self) -> bool {
-        self.germline
+    pub(super) fn is_germline(&self) -> bool {
+        self.partition == PartitionKind::GermlineDiploid
     }
 
     /// Ascending samples whose genotype has fewer than two called copies, and their number.
@@ -162,7 +162,7 @@ impl ParsedLine<'_> {
             fast_alt_eligible: self.fast_alt_eligible,
             phased_ref: self.phased_ref,
             listed: self.listed,
-            germline: self.germline,
+            partition: self.partition,
             own: Vec::new(),
         })
     }
@@ -261,7 +261,11 @@ fn finish_line<'a>(
         |f| FormatLayout::parse(f, options.strip_cohort_info, ctx.header),
     )?;
     let expected = ctx.header.sample_count;
-    let germline = options.partition == PartitionKind::GermlineDiploid && !site.info_somatic;
+    let partition = if site.info_somatic {
+        PartitionKind::SomaticDisjoint
+    } else {
+        options.partition
+    };
     let fast_eligible = !site.is_reference_only()
         && options.partition == PartitionKind::GermlineDiploid
         && !site.info_somatic
@@ -288,7 +292,7 @@ fn finish_line<'a>(
             fast_alt_eligible,
             phased_ref: false,
             listed: None,
-            germline,
+            partition,
             own: Vec::new(),
         });
     }
@@ -325,7 +329,7 @@ fn finish_line<'a>(
         fast_alt_eligible,
         phased_ref,
         listed: None,
-        germline,
+        partition,
         own: Vec::new(),
     })
 }
