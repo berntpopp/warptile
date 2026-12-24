@@ -431,3 +431,20 @@ fn missing_and_large_list_entries_do_not_shift_or_saturate() {
     let alt1 = rec.iter().find(|r| r.source_alt_index == 1).unwrap();
     assert_eq!(alt1.alt_depth, None);
 }
+
+/// Reads supporting `*` belong to the upstream deletion, so they are no evidence for an allele here.
+#[test]
+fn star_reads_do_not_create_a_witness() {
+    let mut contigs = ContigRegistry::grch38_default();
+    let mut headers = HeaderTemplateStore::new();
+    let text = vcf(1, &["chr1 100 . A G,* . . . GT:AD:DP 0/0:20,3,9:32"]);
+    let options = VcfIngestOptions::default();
+    let callsets = ingest_vcf_str(&text, &options, &mut headers, &mut contigs, None).unwrap();
+    let depths: Vec<_> = callsets[0]
+        .data
+        .witnesses
+        .iter()
+        .map(|w| w.ad_alt)
+        .collect();
+    assert_eq!(depths, [3]);
+}

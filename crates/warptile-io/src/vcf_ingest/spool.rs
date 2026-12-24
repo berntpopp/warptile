@@ -13,7 +13,9 @@ use warptile_capsule::{
     CapsuleMode, HeaderTemplateStore, SealedContigChunk, WarpCapsuleData, WarpCapsuleReader,
     WarpCapsuleWriter,
 };
-use warptile_core::{ContigId, CoreError, EnvelopeCryptor, ExtTagValue, GlobalSubjectId};
+use warptile_core::{
+    CallsetId, ContigId, CoreError, EnvelopeCryptor, ExtTagValue, GlobalSubjectId,
+};
 
 use super::bulk::{LineContext, parse_batch, process_batch};
 use super::bulk_parse::{HeaderInfo, info_tags};
@@ -157,6 +159,15 @@ impl SpooledCallsets {
     #[must_use]
     pub fn len(&self) -> usize {
         self.pending.len().saturating_add(self.ready.len())
+    }
+
+    /// Sample name, callset, and subject of every callset not taken yet, in order.
+    pub fn planned(&self) -> impl Iterator<Item = (&str, CallsetId, GlobalSubjectId)> {
+        let ready = self.ready.iter().map(|c| (c.sample_name.as_str(), &c.data));
+        let pending = self.pending.iter().map(|s| (s.name.as_str(), &s.data));
+        ready
+            .chain(pending)
+            .map(|(name, data)| (name, data.callset_id, data.subject))
     }
 
     /// `true` once every callset has been taken.

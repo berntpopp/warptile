@@ -3,6 +3,7 @@
 
 mod record;
 mod sample;
+mod source_form;
 
 use std::io::Write;
 

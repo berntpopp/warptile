@@ -22,6 +22,7 @@ use warptile_core::{
 
 use super::VcfExportOptions;
 use super::sample::{build_variant_sample, default_format_header_map};
+use super::source_form::source_form;
 use crate::contig::ContigRegistry;
 use crate::vcf_tags::{
     FORMAT_EXT_PREFIX, INFO_EXT_PREFIX, INTERNAL_EXT_PREFIX, TAG_GVCF_ALT, TAG_LINE_ID,
@@ -47,6 +48,7 @@ pub(super) fn build_capsule_record_bufs(
     options: VcfExportOptions,
 ) -> Result<Vec<RecordBuf>, CoreError> {
     type SiteGroupKey = (ContigId, u32, GroupIdentity);
+    let data = &*source_form(data);
     let mut grouped: BTreeMap<SiteGroupKey, Vec<&CapsuleVariantRecord>> = BTreeMap::new();
     for (rec_idx, rec) in data.records.iter().enumerate() {
         let Some((contig, pos_0based, _)) = linear_locus_of(&rec.anchor) else {

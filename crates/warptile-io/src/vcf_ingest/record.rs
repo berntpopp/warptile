@@ -270,6 +270,7 @@ fn emit_alt_record(
     let depth = fields.dp.unwrap_or(0);
 
     if ref_only
+        && !alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
         && let Some(ad_alt) = alt_depth
         && let Some(witness) =
             build_witness(alt.allele_uid, site.contig, alt.pos_0based, ad_alt, depth)
