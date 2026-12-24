@@ -17,6 +17,7 @@ mod io_helpers;
 mod pipeline;
 mod record;
 mod site;
+mod site_index;
 mod source;
 mod spool;
 mod sv;

@@ -75,6 +75,18 @@ pub struct Universe {
 }
 
 impl Universe {
+    /// Every probed allele of `window`, carried or not, by position and allele.
+    pub fn listed_alleles(&self, window: WindowId) -> Vec<AlleleUid> {
+        let mut alleles: Vec<(u32, AlleleUid)> = self
+            .loci
+            .iter()
+            .filter(|l| WindowId::from_linear_pos(l.contig, l.pos_0based).0 == window)
+            .flat_map(|l| [(l.pos_0based, l.alt_c), (l.pos_0based, l.alt_g)])
+            .collect();
+        alleles.sort_unstable();
+        alleles.into_iter().map(|(_, uid)| uid).collect()
+    }
+
     /// Constructs the default state-machine universe spanning:
     /// - stripes `0` and `1` with `LocalSubjectId` edge cases `0` and `65_535`,
     /// - windows `0`, `1`, and `2` (`64 kb` boundaries at `65_536` and `131_072`),

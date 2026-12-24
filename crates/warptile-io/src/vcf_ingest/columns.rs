@@ -17,13 +17,11 @@ use warptile_core::{
 };
 
 use super::bulk::{LineContext, ParsedLine, process_one_sample};
-use super::bulk_chunks::{SampleChunkBuffer, drain_sample_chunk, extract_cohort_site};
+use super::bulk_chunks::{SampleChunkBuffer, drain_sample_chunk};
 use super::bulk_runs::CallabilityRun;
 use super::gt_cells::{GtCell, GtKind};
-use super::record::allele_record;
 use super::site::PrecomputedAlt;
 use super::sv::compute_spanning_deletion;
-use crate::vcf_export::CohortVariantSite;
 
 /// Facts of windows that are still being read, by stripe.
 pub(super) type StripeFacts = BTreeMap<SubjectStripeId, Vec<Fact>>;
@@ -84,8 +82,6 @@ pub(super) struct ListedWindow {
 pub(super) struct TransposedWindow {
     pub(super) window: WindowId,
     pub(super) stripes: Vec<(SubjectStripeId, ColumnarWindow)>,
-    /// Alleles with at least one carrier.
-    pub(super) sites: Vec<CohortVariantSite>,
     pub(super) record_count: usize,
     pub(super) ref_block_count: usize,
 }
@@ -254,15 +250,6 @@ pub(super) fn transpose(
         add_replayed(replayed, window, builder, &mut out)?;
     }
 
-    let mut sites = Vec::new();
-    for line in &lines {
-        for alt in &line.site.precomputed_alts {
-            if out.has_carrier.contains(&alt.allele_uid) {
-                let record = allele_record(&line.site, alt, ctx.options)?;
-                sites.extend(record.as_ref().and_then(extract_cohort_site));
-            }
-        }
-    }
     let stripes = slots.stripes.iter().zip(build);
     let stripes = stripes
         .filter_map(|(stripe, b)| {
@@ -272,7 +259,6 @@ pub(super) fn transpose(
     Ok(TransposedWindow {
         window,
         stripes,
-        sites,
         record_count: out.records,
         ref_block_count: out.runs,
     })
@@ -285,7 +271,6 @@ struct Totals {
     runs: usize,
     /// Index of every allele's column.
     column_of: AlleleUidHashMap<usize>,
-    has_carrier: AlleleUidHashSet,
 }
 
 /// Finds the samples to replay and the no-calls, as sample and line, of all samples.
@@ -319,13 +304,16 @@ fn add_line<'c>(
     out: &mut Totals,
 ) -> Result<(), CoreError> {
     let pass = line.site.filter.iter().all(|f| f == "PASS");
+    // Usually exact, and at most what the line itself takes.
+    let shares = build.len().saturating_mul(line.site.precomputed_alts.len());
+    let expected = line.listed_cells().map_or(0, <[_]>::len) / shares.max(1);
     for alt in &line.site.precomputed_alts {
         out.column_of.insert(alt.allele_uid, out.column_of.len());
         for b in build.iter_mut() {
             b.columns.push(CallColumn {
                 allele_uid: alt.allele_uid,
                 pass,
-                carriers: Vec::new(),
+                carriers: Vec::with_capacity(expected),
             });
         }
         let calls = listed.clone();
@@ -336,9 +324,6 @@ fn add_line<'c>(
             add_carriers(calls, line, alt, window, slots, build)?
         };
         out.records = out.records.saturating_add(count);
-        if count > 0 {
-            out.has_carrier.insert(alt.allele_uid);
-        }
     }
     Ok(())
 }
@@ -357,7 +342,6 @@ fn add_replayed(
             // Deletions that leave the window were passed on when it was completed.
             _ if at != window => {}
             Fact::Call(call) => {
-                out.has_carrier.insert(call.allele_uid);
                 let column = out.column_of.get(&call.allele_uid);
                 let column = column.and_then(|c| builder.columns.get_mut(*c));
                 let column = column.ok_or_else(|| {

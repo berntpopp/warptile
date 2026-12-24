@@ -1,11 +1,16 @@
 //! Region summaries, polygenic scores and association tests checked against naive per-subject loops
 //! over [`ReferenceOracle::genotype`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use warptile_catalog::{BatchPrsTraitSpec, GwasRegion, LocusQuery, PrsOptions, WarptileEngine};
+use warptile_catalog::{
+    BatchPrsTraitSpec, GwasRegion, LocusQuery, PrsOptions, SiteCounts, WarptileEngine,
+    allele_list_digest,
+};
 use warptile_core::popgen::{hwe_mid_p, inbreeding_coeff_f};
-use warptile_core::{ContigPloidyKind, GlobalSubjectId, ModalitySlot, SexKaryotype, VariantClass};
+use warptile_core::{
+    ContigPloidyKind, GlobalSubjectId, ModalitySlot, SexKaryotype, VariantClass, WindowId,
+};
 
 use super::oracle::ReferenceOracle;
 use super::oracle_query::OracleGenotype;
@@ -83,6 +88,39 @@ pub fn assert_region_summaries(
             );
         }
     }
+}
+
+/// Every stored window summary that the engine still accepts equals an evaluation of the genotypes.
+/// Returns the number of accepted summaries.
+pub fn assert_window_summaries(engine: &WarptileEngine, universe: &Universe, ctx: &str) -> usize {
+    let mut accepted = 0;
+    let windows: BTreeSet<WindowId> = universe.windows.iter().copied().collect();
+    for window in windows {
+        let listed = universe.listed_alleles(window);
+        for class in [
+            VariantClass::Snv,
+            VariantClass::StructuralVariant,
+            VariantClass::GraphSnarlAllele,
+        ] {
+            let Some(summary) = engine.window_summary(window, class).unwrap() else {
+                continue;
+            };
+            accepted += 1;
+            let rows = engine
+                .query_window_summary(window, &(0..u32::MAX), class, &listed)
+                .unwrap();
+            let digest = allele_list_digest(rows.iter().map(|r| &r.allele_uid));
+            assert!(summary.covers(&digest), "[{ctx}] alleles of {window:?}");
+            let stored: Vec<SiteCounts> = summary
+                .rows()
+                .iter()
+                .map(|&i| summary.distinct()[i as usize])
+                .collect();
+            let expected: Vec<SiteCounts> = rows.iter().map(|r| r.site_counts()).collect();
+            assert_eq!(stored, expected, "[{ctx}] {window:?} {class:?}");
+        }
+    }
+    accepted
 }
 
 fn hwe_counts(oracle: &ReferenceOracle, universe: &Universe, q: &LocusQuery) -> [u64; 3] {

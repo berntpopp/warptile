@@ -15,7 +15,7 @@ use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::store_meta::StoreMeta;
-use crate::summary_tsv::{UnresolvedAlleles, write_region_summary_tsv};
+use crate::summary_tsv::{SummaryRegion, summarize_region};
 
 /// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
 ///
@@ -114,13 +114,12 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
         vec![Some(decode_uid_hex(hex)?)]
     } else {
         let mut found = engine.alleles_at_pos(contig, args.pos)?;
-        if found.is_empty() {
-            meta.ensure_alleles_loaded()?;
-            found = meta
-                .sites_at(contig, args.pos)
-                .iter()
-                .map(|s| s.allele_uid)
-                .collect();
+        // The data names carried alleles only.
+        meta.ensure_alleles_loaded()?;
+        for site in meta.sites_at(contig, args.pos) {
+            if !found.contains(&site.allele_uid) {
+                found.push(site.allele_uid);
+            }
         }
         if found.is_empty() {
             vec![None]
@@ -292,41 +291,29 @@ fn run_region_summary(
     args: &QueryArgs,
 ) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
-    let rows = engine.query_region_summary(contig, args.start, args.end, class)?;
-    let mut alt_copies: u64 = 0;
-    let mut total_an: u64 = 0;
-    let mut non_star_alleles: u64 = 0;
-    let mut total_carriers: u64 = 0;
-    let mut total_hom_alt: u64 = 0;
-    for row in &rows {
-        alt_copies = alt_copies.saturating_add(row.ac);
-        total_an = total_an.saturating_add(row.an_total_with_star);
-        non_star_alleles = non_star_alleles.saturating_add(row.an_non_star);
-        total_carriers = total_carriers.saturating_add(row.carrier_subjects);
-        total_hom_alt = total_hom_alt.saturating_add(row.hom_alt_subjects);
-    }
-    let unresolved = if let Some(out_path) = &args.out {
-        meta.ensure_alleles_loaded()?;
-        write_region_summary_tsv(out_path, contig, meta, &rows)?
-    } else {
-        UnresolvedAlleles::default()
+    meta.ensure_alleles_loaded()?;
+    let region = SummaryRegion {
+        contig,
+        range: args.start..args.end,
+        class,
     };
+    let totals = summarize_region(engine, meta, &region, args.out.as_deref())?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     Ok(json!({
         "mode": "summary",
         "contig": args.contig,
         "start_0based": args.start,
         "end_0based_excl": args.end,
-        "site_count": rows.len(),
-        "total_ac": alt_copies,
-        "total_an": total_an,
-        "total_an_non_star": non_star_alleles,
-        "total_carriers": total_carriers,
-        "total_hom_alt": total_hom_alt,
+        "site_count": totals.sites,
+        "total_ac": totals.ac,
+        "total_an": totals.an,
+        "total_an_non_star": totals.an_non_star,
+        "total_carriers": totals.carriers,
+        "total_hom_alt": totals.hom_alt,
         "elapsed_ms": elapsed_ms,
         "out": args.out.as_ref().map(|p| p.display().to_string()),
-        "alleles_without_ref_alt": unresolved.total,
-        "carried_alleles_without_ref_alt": unresolved.carried,
+        "alleles_without_ref_alt": totals.unresolved,
+        "carried_alleles_without_ref_alt": totals.unresolved_carried,
     }))
 }
 

@@ -214,15 +214,6 @@ impl StreamChunkState {
             windows.push(item.window);
             record_count = record_count.saturating_add(item.record_count);
             ref_block_count = ref_block_count.saturating_add(item.ref_block_count);
-            // No later line can name an allele of this window: positions only grow, and trimming
-            // an allele moves it to the right.
-            let seen = &self.seen_alleles;
-            let sites = item.sites.into_iter();
-            self.unique_sites
-                .extend(sites.filter(|s| !seen.contains_key(&s.allele_uid)));
-            self.seen_alleles.retain(|_, w| {
-                w.contig != item.window.contig || w.window_idx > item.window.window_idx
-            });
             let stripes = item.stripes.into_iter();
             columns.extend(stripes.map(|(stripe, c)| ((stripe, item.window), c)));
         }

@@ -82,7 +82,7 @@ fn scan_fixed(bytes: &[u8], last: u8) -> Option<Vec<GtCell>> {
         };
         plain_words.iter().any(|w| other(*w) == 0)
     };
-    let mut cells = Vec::new();
+    let mut cells = Vec::with_capacity(16);
     let (blocks, rest) = bytes.as_chunks::<BLOCK>();
     let mut sample = 0_u32;
     for block in blocks {

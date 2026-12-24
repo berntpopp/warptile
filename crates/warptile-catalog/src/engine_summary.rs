@@ -1,0 +1,101 @@
+//! Writes the stored window summaries of [`crate::window_summary`].
+
+use std::collections::BTreeSet;
+
+use bytes::Bytes;
+use rayon::prelude::*;
+use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
+
+use crate::engine::{DATA_PREFIX, WarptileEngine};
+use crate::frame::{MAX_CONCURRENT_IO, fresh_object_uid, len_u64, put_create_bytes, run_bounded};
+use crate::manifest::WindowSummaryRef;
+use crate::window_summary::allele_list_digest;
+
+/// Windows evaluated between two uploads, per worker thread.
+const WINDOWS_PER_THREAD: usize = 4;
+
+impl WarptileEngine {
+    /// Writes a summary for every fully compacted window that has no current one, and commits.
+    /// Returns the number of summaries written.
+    ///
+    /// `listed` names the alleles of a window that must have a row even if nobody carries them,
+    /// ordered by position and identifier.
+    ///
+    /// Call this after compaction. Summaries only save time: queries evaluate the genotypes of
+    /// windows without one.
+    ///
+    /// # Errors
+    /// Returns query, object-store, or commit errors. Data already committed is not affected.
+    pub async fn refresh_window_summaries(
+        &mut self,
+        listed: &(dyn Fn(WindowId) -> Vec<AlleleUid> + Sync),
+    ) -> Result<u64, CoreError> {
+        self.ensure_no_bulk_session()?;
+        let windows: BTreeSet<WindowId> = self
+            .partitions
+            .super_tiles
+            .keys()
+            .map(|id| id.window)
+            .collect();
+        let windows: Vec<WindowId> = windows.into_iter().collect();
+        let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
+        let mut written = 0_u64;
+        for windows in windows.chunks(batch.max(1)) {
+            let built: Vec<(WindowId, Option<Vec<u8>>)> = windows
+                .par_iter()
+                .map(|&window| Ok((window, self.build_if_outdated(window, &listed(window))?)))
+                .collect::<Result<_, CoreError>>()?;
+            let mut uploads = Vec::new();
+            for (window, bytes) in built {
+                let Some(bytes) = bytes else { continue };
+                let summary = WindowSummaryRef {
+                    object_key: format!(
+                        "{DATA_PREFIX}/summaries/c{:05}_w{:010}/{}.wsum",
+                        window.contig.0,
+                        window.window_idx,
+                        fresh_object_uid()?
+                    ),
+                    byte_len: len_u64(bytes.len(), "window summary length")?,
+                };
+                uploads.push((window, summary, Bytes::from(bytes)));
+            }
+            run_bounded(&uploads, MAX_CONCURRENT_IO, |(_, summary, bytes)| {
+                put_create_bytes(&self.store, &summary.object_key, bytes.clone())
+            })
+            .await?;
+            for (window, summary, _) in uploads {
+                self.partitions
+                    .set_window_summary(window, summary, &mut self.dirty_partitions);
+                written = written.saturating_add(1);
+            }
+        }
+        if written > 0 {
+            self.flush().await?;
+        }
+        Ok(written)
+    }
+
+    fn build_if_outdated(
+        &self,
+        window: WindowId,
+        listed: &[AlleleUid],
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        if let Some(current) = self.window_summary(window, VariantClass::Snv)?
+            && current.lists(&allele_list_digest(listed))
+        {
+            return Ok(None);
+        }
+        // Keep only what other queries had already cached: this pass visits the whole store.
+        let tiles: Vec<&String> = self
+            .partitions
+            .tiles_of_window(window)
+            .map(|tile| &tile.object_key)
+            .filter(|key| self.tile_cache.get_cached_view(key).is_none())
+            .collect();
+        let built = self.build_window_summary(window, listed);
+        for key in tiles {
+            self.tile_cache.invalidate(key);
+        }
+        built
+    }
+}

@@ -45,7 +45,117 @@ pub struct RegionSiteSummary {
     pub inbreeding_f: Option<f64>,
 }
 
+/// Counts and Hardy-Weinberg test of one allele, without its identity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SiteCounts {
+    /// Allele copies.
+    pub ac: u64,
+    /// Allele copies in `FILTER == PASS` calls.
+    pub ac_pass: u64,
+    /// Allele number without `*`.
+    pub an_non_star: u64,
+    /// Copies of `*`.
+    pub star_ac: u64,
+    /// Callable subjects.
+    pub callable_subjects: u64,
+    /// Subjects with at least one copy.
+    pub carrier_subjects: u64,
+    /// Subjects with at least two copies.
+    pub hom_alt_subjects: u64,
+    /// Eligible subjects without, with one, and with two copies.
+    pub hwe: [u64; 3],
+    /// See [`RegionSiteSummary::hwe_mid_p`].
+    pub hwe_mid_p: f64,
+}
+
+impl Eq for SiteCounts {}
+
+impl SiteCounts {
+    /// Number of integer fields.
+    pub(crate) const FIELDS: usize = 10;
+
+    /// The integer fields in declaration order.
+    pub(crate) const fn counts(&self) -> [u64; Self::FIELDS] {
+        let [hom_ref, het, hom_alt] = self.hwe;
+        [
+            self.ac,
+            self.ac_pass,
+            self.an_non_star,
+            self.star_ac,
+            self.callable_subjects,
+            self.carrier_subjects,
+            self.hom_alt_subjects,
+            hom_ref,
+            het,
+            hom_alt,
+        ]
+    }
+
+    /// Inverse of [`SiteCounts::counts`].
+    pub(crate) const fn new(counts: [u64; Self::FIELDS], hwe_mid_p: f64) -> Self {
+        let [
+            ac,
+            ac_pass,
+            an_non_star,
+            star_ac,
+            callable_subjects,
+            carrier_subjects,
+            hom_alt_subjects,
+            hom_ref,
+            het,
+            hom_alt,
+        ] = counts;
+        Self {
+            ac,
+            ac_pass,
+            an_non_star,
+            star_ac,
+            callable_subjects,
+            carrier_subjects,
+            hom_alt_subjects,
+            hwe: [hom_ref, het, hom_alt],
+            hwe_mid_p,
+        }
+    }
+
+    /// Allele number including `*`.
+    #[must_use]
+    pub const fn an(&self) -> u64 {
+        self.an_non_star.saturating_add(self.star_ac)
+    }
+
+    /// Wright's inbreeding coefficient, see [`RegionSiteSummary::inbreeding_f`].
+    #[must_use]
+    pub fn inbreeding_f(&self) -> Option<f64> {
+        let [n_hom_ref, n_het, n_hom_alt] = self.hwe;
+        SitePopgenStats {
+            n_hom_ref,
+            n_het,
+            n_hom_alt,
+            ab_het_alt_sum: 0,
+            ab_het_dp_sum: 0,
+        }
+        .inbreeding_f()
+    }
+}
+
 impl RegionSiteSummary {
+    /// The counts without the allele.
+    #[must_use]
+    pub const fn site_counts(&self) -> SiteCounts {
+        SiteCounts {
+            ac: self.ac,
+            ac_pass: self.ac_pass,
+            an_non_star: self.an_non_star,
+            star_ac: self.star_ac,
+            callable_subjects: self.callable_subjects,
+            carrier_subjects: self.carrier_subjects,
+            hom_alt_subjects: self.hom_alt_subjects,
+            hwe: [self.hwe_hom_ref, self.hwe_het, self.hwe_hom_alt],
+            hwe_mid_p: self.hwe_mid_p,
+        }
+    }
+
     /// Genotype counts of the subjects eligible for Hardy-Weinberg statistics.
     #[must_use]
     pub const fn popgen_stats(&self) -> SitePopgenStats {

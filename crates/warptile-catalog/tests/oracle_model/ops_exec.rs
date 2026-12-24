@@ -66,6 +66,15 @@ pub async fn apply_op(
         Op::CompactStripe { stripe_idx, force } => {
             exec_compact_stripe(engine, oracle, universe, *stripe_idx, *force).await;
         }
+        Op::WriteSummaries => {
+            for stripe_idx in 0..universe.stripes.len() {
+                exec_compact_stripe(engine, oracle, universe, stripe_idx, true).await;
+            }
+            engine
+                .refresh_window_summaries(&|window| universe.listed_alleles(window))
+                .await
+                .expect("refresh_window_summaries");
+        }
         Op::Flush => {
             engine.flush().await.expect("flush");
         }

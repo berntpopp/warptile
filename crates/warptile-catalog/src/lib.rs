@@ -26,6 +26,7 @@ mod engine_recover;
 mod engine_replay;
 mod engine_scrub;
 mod engine_shred;
+mod engine_summary;
 mod engine_writer;
 pub mod facts;
 mod facts_differ;
@@ -57,6 +58,7 @@ pub mod tile_codec;
 mod tile_extract;
 mod tile_range_cache;
 mod tile_range_query;
+mod window_summary;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
 pub use analytics_matmul::{
@@ -95,7 +97,7 @@ pub use manifest::{
     AnnotationTableRef, CallsetDescriptor, ColumnVersionRef, DetachedColumnDescriptor,
     HeaderTemplateEntry, ManifestCounts, ManifestManager, ManifestSnapshot, ModalityQcState,
     PartitionPointers, QueryPolicy, StripeStateRef, StripeVectorRecord, SuperTileDescriptor,
-    VectorRef,
+    VectorRef, WindowSummaryRef,
 };
 pub use memwal::{
     CATALOG_WINDOW, CallsetRegistration, MemWalView, RetireReason, ShardedMemWal,
@@ -110,7 +112,8 @@ pub use model::{
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
 pub use query_genotypes::{CohortColumns, GenotypeCell};
-pub use query_region::RegionSiteSummary;
+pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use store_uri::StoreUri;
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};
+pub use window_summary::{MAGIC_WINDOW_SUMMARY_V1, WindowSummary, allele_list_digest};
