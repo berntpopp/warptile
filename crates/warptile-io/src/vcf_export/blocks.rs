@@ -2,13 +2,12 @@
 
 use noodles::vcf;
 use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
-use noodles::vcf::variant::record_buf::samples::Keys as SampleKeys;
 use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
-use noodles::vcf::variant::record_buf::{AlternateBases, Info, RecordBuf, Samples};
+use noodles::vcf::variant::record_buf::{AlternateBases, Info, RecordBuf};
 use warptile_core::{CallabilityBand, CoreError, GenotypeCall, ReferenceBlockInterval};
 
 use super::record::{HeaderContigNames, to_noodles_pos};
-use super::sample::push_quality_and_depth;
+use super::sample::{FormatFields, push_quality_and_depth};
 use crate::vcf_tags::call_to_noodles_gt;
 
 pub(super) fn ref_block_to_record_buf(
@@ -57,8 +56,8 @@ pub(super) fn ref_block_to_record_buf(
         } else {
             GenotypeCall::diploid(None, None, block.attrs.phased)
         };
-        let mut keys = vec!["GT".to_owned()];
-        let mut vals = vec![Some(SampleValue::Genotype(call_to_noodles_gt(&gt)))];
+        let mut fields = FormatFields::default();
+        fields.set("GT", Some(SampleValue::Genotype(call_to_noodles_gt(&gt))));
         // The block keeps the minimum depth, so it belongs in MIN_DP when the header has it.
         let depth_key = if header.formats().contains_key("MIN_DP") {
             "MIN_DP"
@@ -69,17 +68,13 @@ pub(super) fn ref_block_to_record_buf(
             header,
             block.min_gq_opt(),
             (depth_key, block.min_dp_opt()),
-            &mut keys,
-            &mut vals,
+            &mut fields,
         );
         if is_vcf45 {
-            keys.push("LEN".to_owned());
-            vals.push(Some(SampleValue::Integer(
-                i32::try_from(block_len).unwrap_or(i32::MAX),
-            )));
+            let len = i32::try_from(block_len).unwrap_or(i32::MAX);
+            fields.set("LEN", Some(SampleValue::Integer(len)));
         }
-        let sample_keys: SampleKeys = keys.into_iter().collect();
-        builder = builder.set_samples(Samples::new(sample_keys, vec![vals]));
+        builder = builder.set_samples(fields.into_samples());
     }
     Ok(builder.build())
 }

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1e1cd1cbc37efd708a80f9af6d79db7e7db07d1038692e514029b0c2c1af7180 # shrinks to mode_bit = true, encrypted = false, unsorted_positions = false, overlapping_blocks = false, specs = [(1, 1, 2, 0, 0, 0)], block_lens = []

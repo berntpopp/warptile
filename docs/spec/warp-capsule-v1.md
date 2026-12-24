@@ -460,6 +460,13 @@ of GQ bins, `n` bytes `DP`, if `0x08` a nibble lane with bits `0..=2` for a miss
 flags require (`n` bytes each). Without an exception,
 `VAF = (min(AD, DP) * 65535 + DP / 2) / DP` in integer division, `0` if `DP = 0`.
 
+If `qflags` has `0x10`, a list follows for the records whose packed genotype (own
+allele `1`, any other `2`) does not tell the source genotype, whose `ALT` index is not
+`1`, or that have `WARP:` tags (source line and spelling): varint count, then per record
+the varint distance from the previous one, varint `source_alt_index`, the genotype as in
+lossless records with the allele indices of the source line, and the `WARP:` tags.
+The bit for a missing `AD` is also set if `AD` exceeds `DP`.
+
 #### 5.3.3 Missing Quality
 
 A missing `GQ`, `DP` or `AD` is stored as `0` plus its missing bit, never as a plain `0`. Files

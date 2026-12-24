@@ -28,6 +28,7 @@ mod keyring_mem;
 #[cfg(test)]
 mod mutation_tests;
 pub mod quantize;
+mod quantized_source;
 pub mod reader;
 pub mod record_codec;
 mod section;
@@ -64,6 +65,7 @@ pub use header_store::{
     reconstruct_header, split_vcf_header,
 };
 pub use quantize::{GT_FLAG_OTHER_ALT, PackedQuality, QuantizedCall};
+pub use quantized_source::QuantizedSource;
 pub use reader::{CapsuleOpenOptions, WarpCapsuleReader};
 pub use site_calls::{SiteCall, SiteCallIter, SiteCalls};
 pub use uid_cache::{UidCacheStats, reset_thread_uid_cache_stats, thread_uid_cache_stats};

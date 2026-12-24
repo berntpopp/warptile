@@ -19,8 +19,9 @@ use warptile_capsule::{
     WarpCapsuleData, WarpCapsuleReader, WarpCapsuleWriter, reconstruct_header, split_vcf_header,
 };
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, ContigId, CoreError, EnvelopeCryptor,
-    GenotypeCall, GlobalSubjectId, LocusAnchor, OrientedNodeStep, PartitionKind, sha512t24u,
+    AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CapsuleVariantRecord, ContigId,
+    CoreError, EnvelopeCryptor, GenotypeCall, GlobalSubjectId, LocusAnchor, OrientedNodeStep,
+    PartitionKind, sha512t24u,
 };
 
 fn lossless_fixture() -> WarpCapsuleData {
@@ -209,17 +210,16 @@ fn quantized_biobank_round_trip_is_smaller_than_lossless() {
     assert_eq!(reader.header().mode_flags & 0x01, 0x01);
     for contig in reader.list_contigs() {
         let calls = reader.read_quantized_contig(contig).unwrap();
-        let expected: Vec<QuantizedCall> = lossless
-            .records
-            .iter()
-            .filter(|r| warptile_capsule::record_contig(r) == contig)
-            .map(QuantizedCall::from_record)
-            .collect();
+        let here = |r: &&CapsuleVariantRecord| warptile_capsule::record_contig(r) == contig;
+        let sources = lossless.records.iter().filter(here);
+        let expected: Vec<QuantizedCall> =
+            sources.clone().map(QuantizedCall::from_record).collect();
         assert_eq!(calls, expected);
         let records = reader.read_contig(contig).unwrap().records;
-        for (call, rec) in calls.iter().zip(&records) {
+        for ((call, rec), source) in calls.iter().zip(&records).zip(sources) {
             assert_eq!(rec.allele_uid, call.allele_uid);
-            assert_eq!(rec.gt, call.quality.genotype());
+            assert_eq!(rec.gt.alleles, source.gt.alleles);
+            assert_eq!(rec.source_alt_index, source.source_alt_index);
             assert_eq!(rec.dp, u32::from(call.quality.dp));
         }
     }
@@ -502,7 +502,8 @@ fn quantized_biobank_preserves_multiallelic_other_alt_and_crlf_headers_dedup() {
     );
     let recs = reader.read_contig(ContigId(1)).unwrap().records;
     assert_eq!(recs[0].gt, GenotypeCall::diploid(Some(1), Some(2), false));
-    assert_eq!(recs[1].gt, GenotypeCall::diploid(Some(2), Some(1), true));
+    assert_eq!(recs[1].gt, GenotypeCall::diploid(Some(1), Some(2), true));
+    assert_eq!(recs[1].source_alt_index, 2);
 
     // 2) Windows CRLF VCF headers deduplicate identically to Unix LF headers.
     let mut store = HeaderTemplateStore::new();

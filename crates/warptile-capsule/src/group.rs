@@ -420,6 +420,7 @@ impl RecordDecoder<'_> {
             payload,
             flags,
             quality: PackedQuality::from_bytes(packed)?,
+            source: None,
         })
     }
 }

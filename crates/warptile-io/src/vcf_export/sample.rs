@@ -20,6 +20,34 @@ use crate::vcf_tags::{
     FORMAT_EXT_PREFIX, call_to_noodles_gt, ext_to_sample_val, f64_to_f32, typed_sample_list,
 };
 
+/// `FORMAT` keys of one sample with their values.
+#[derive(Default)]
+pub(super) struct FormatFields {
+    keys: Vec<String>,
+    values: Vec<Option<SampleValue>>,
+}
+
+impl FormatFields {
+    /// Sets `key`. A second value replaces the first, so every key occurs once and a value kept
+    /// from the source wins over a reconstructed one.
+    pub(super) fn set(&mut self, key: &str, value: Option<SampleValue>) {
+        let mut slots = self.keys.iter().zip(&mut self.values);
+        if let Some((_, slot)) = slots.find(|(k, _)| *k == key) {
+            *slot = value;
+        } else {
+            self.keys.push(key.to_owned());
+            self.values.push(value);
+        }
+    }
+
+    pub(super) fn into_samples(self) -> Samples {
+        Samples::new(
+            self.keys.into_iter().collect::<SampleKeys>(),
+            vec![self.values],
+        )
+    }
+}
+
 /// Read-only inputs shared by every `FORMAT` field of one exported line.
 pub(super) struct SampleContext<'a> {
     pub(super) header: &'a vcf::Header,
@@ -28,6 +56,8 @@ pub(super) struct SampleContext<'a> {
     pub(super) total_alts: u16,
     /// The line keeps every source `ALT`, also those without a record.
     pub(super) lists_all_alts: bool,
+    /// The capsule holds rounded or capped quality values.
+    pub(super) quantized: bool,
 }
 
 pub(super) fn build_variant_sample(
@@ -35,29 +65,27 @@ pub(super) fn build_variant_sample(
     primary: &CapsuleVariantRecord,
     ctx: &SampleContext<'_>,
 ) -> Result<Samples, CoreError> {
-    let mut keys: Vec<String> = Vec::new();
-    let mut vals: Vec<Option<SampleValue>> = Vec::new();
-
+    let mut fields = FormatFields::default();
     let merged_gt = ctx.alts.genotype(&primary.gt)?;
-    keys.push("GT".to_owned());
-    vals.push(Some(SampleValue::Genotype(call_to_noodles_gt(&merged_gt))));
+    fields.set(
+        "GT",
+        Some(SampleValue::Genotype(call_to_noodles_gt(&merged_gt))),
+    );
     push_quality_and_depth(
         ctx.header,
         primary.gq_opt(),
         ("DP", primary.dp_opt()),
-        &mut keys,
-        &mut vals,
+        &mut fields,
     );
 
     if let Some(proj) = &primary.local_alleles {
-        append_ad_pl_fields(proj, &merged_gt, ctx, &mut keys, &mut vals)?;
+        append_ad_pl_fields(proj, &merged_gt, ctx, &mut fields)?;
     } else {
-        append_fallback_ad_or_local_laa(recs, &merged_gt, primary.dp, ctx, &mut keys, &mut vals);
+        append_alt_depths_or_local_laa(recs, &merged_gt, ctx, &mut fields);
     }
 
-    append_phase_and_extra_sample_fields(primary, ctx, &mut keys, &mut vals);
-    let sample_keys: SampleKeys = keys.into_iter().collect();
-    Ok(Samples::new(sample_keys, vec![vals]))
+    append_phase_and_extra_sample_fields(primary, ctx, &mut fields);
+    Ok(fields.into_samples())
 }
 
 /// Appends `GQ` and a depth field, leaving out a missing field the source header never declared.
@@ -65,13 +93,14 @@ pub(super) fn push_quality_and_depth(
     header: &vcf::Header,
     gq: Option<u8>,
     depth: (&str, Option<u32>),
-    keys: &mut Vec<String>,
-    vals: &mut Vec<Option<SampleValue>>,
+    fields: &mut FormatFields,
 ) {
     for (key, value) in [("GQ", gq.map(u32::from)), depth] {
         if value.is_some() || header.formats().contains_key(key) {
-            keys.push(key.to_owned());
-            vals.push(value.map(|v| SampleValue::Integer(i32::try_from(v).unwrap_or(i32::MAX))));
+            fields.set(
+                key,
+                value.map(|v| SampleValue::Integer(i32::try_from(v).unwrap_or(i32::MAX))),
+            );
         }
     }
 }
@@ -80,8 +109,7 @@ fn append_ad_pl_fields(
     raw_proj: &LocalAlleleProjection,
     gt: &GenotypeCall,
     ctx: &SampleContext<'_>,
-    keys: &mut Vec<String>,
-    vals: &mut Vec<Option<SampleValue>>,
+    fields: &mut FormatFields,
 ) -> Result<(), CoreError> {
     let (header, options, total_alts) = (ctx.header, ctx.options, ctx.total_alts);
     let header_has_local = header.formats().contains_key("LAA")
@@ -106,97 +134,69 @@ fn append_ad_pl_fields(
     if emit_global {
         let (ad, pl) = proj.reconstruct_global_with_ploidy(total_alts, ploidy)?;
         if !ad.is_empty() {
-            keys.push("AD".to_owned());
-            vals.push(Some(int_vec_sample_val(&ad)));
+            fields.set("AD", Some(int_vec_sample_val(&ad)));
         }
         if !pl.is_empty() {
-            keys.push("PL".to_owned());
-            vals.push(Some(u16_vec_sample_val(&pl)));
+            fields.set("PL", Some(u16_vec_sample_val(&pl)));
         }
     }
     if emit_local {
         if !proj.laa.is_empty() {
-            keys.push("LAA".to_owned());
-            vals.push(Some(u16_vec_sample_val(&proj.laa)));
+            fields.set("LAA", Some(u16_vec_sample_val(&proj.laa)));
         } else if options.ad_pl_mode == AdPlMode::LocalVcf45
             || header.formats().contains_key("LAA")
             || !proj.lad.is_empty()
             || !proj.lpl.is_empty()
         {
             // VCFv4.5 §1.6.2: `0/0` (empty local alt set) MUST emit `LAA=.` when local tags are present.
-            keys.push("LAA".to_owned());
-            vals.push(None);
+            fields.set("LAA", None);
         }
         if !proj.lad.is_empty() {
-            keys.push("LAD".to_owned());
-            vals.push(Some(int_vec_sample_val(&proj.lad)));
+            fields.set("LAD", Some(int_vec_sample_val(&proj.lad)));
         }
         if !proj.lpl.is_empty() {
-            keys.push("LPL".to_owned());
-            vals.push(Some(u16_vec_sample_val(&proj.lpl)));
+            fields.set("LPL", Some(u16_vec_sample_val(&proj.lpl)));
         }
     }
     Ok(())
 }
 
-fn append_fallback_ad_or_local_laa(
+/// Fields of a call without a stored projection: the source had no complete `AD` and `PL`, or the
+/// capsule is quantized. Only the depths of called alternate alleles are known then, so all others,
+/// the reference among them, are missing.
+fn append_alt_depths_or_local_laa(
     recs: &[&CapsuleVariantRecord],
     gt: &GenotypeCall,
-    dp: u32,
     ctx: &SampleContext<'_>,
-    keys: &mut Vec<String>,
-    vals: &mut Vec<Option<SampleValue>>,
+    fields: &mut FormatFields,
 ) {
-    let (header, options, total_alts) = (ctx.header, ctx.options, ctx.total_alts);
-    let header_has_local = header.formats().contains_key("LAA")
-        || header.formats().contains_key("LAD")
-        || header.formats().contains_key("LPL");
-    let emit_local = match options.ad_pl_mode {
-        AdPlMode::LocalVcf45 => true,
-        AdPlMode::GlobalAdPl => false,
-        AdPlMode::Auto => header_has_local,
-    };
-    let emit_global = match options.ad_pl_mode {
-        AdPlMode::GlobalAdPl => true,
+    let (header, mode) = (ctx.header, ctx.options.ad_pl_mode);
+    let wanted = match mode {
         AdPlMode::LocalVcf45 => false,
-        AdPlMode::Auto => header.formats().contains_key("AD") || !header_has_local,
+        AdPlMode::GlobalAdPl => true,
+        AdPlMode::Auto => header.formats().contains_key("AD"),
     };
-
-    let any_alt_depth = recs.iter().any(|r| r.alt_depth.is_some());
-    // The depth of an allele without a record is not known.
-    let depths_known = !ctx.lists_all_alts || recs.len() == usize::from(total_alts);
-    if emit_global
-        && any_alt_depth
-        && depths_known
-        && (header.formats().contains_key("AD")
-            || options.ad_pl_mode == AdPlMode::GlobalAdPl
-            || recs.len() > 1)
-    {
-        let total_alleles = usize::from(total_alts).saturating_add(1);
-        let mut ad = vec![0_u32; total_alleles];
-        let mut alt_sum = 0_u32;
-        for (idx, rec) in recs.iter().enumerate() {
-            let d = rec.alt_depth.unwrap_or(0);
-            alt_sum = alt_sum.saturating_add(d);
+    // A quantized depth is capped, and the allele depth is stored as a fraction of it.
+    let exact = |rec: &CapsuleVariantRecord| !ctx.quantized || rec.dp < u32::from(u8::MAX);
+    if wanted {
+        let mut ad: Vec<Option<i32>> = vec![None; usize::from(ctx.total_alts).saturating_add(1)];
+        for (rec, nth) in recs.iter().zip(1_u16..) {
             let exported = if ctx.lists_all_alts {
-                ctx.alts.exported(rec.source_alt_index).map(usize::from)
+                ctx.alts.exported(rec.source_alt_index)
             } else {
-                Some(idx.saturating_add(1))
+                Some(nth)
             };
-            if let Some(slot) = exported.and_then(|at| ad.get_mut(at)) {
-                *slot = d;
+            if let Some(slot) = exported.and_then(|at| ad.get_mut(usize::from(at))) {
+                let depth = rec.alt_depth.filter(|_| exact(rec));
+                *slot = depth.and_then(|d| i32::try_from(d).ok());
             }
         }
-        if let Some(ref_slot) = ad.first_mut() {
-            *ref_slot = dp.saturating_sub(alt_sum);
+        if ad.iter().any(Option::is_some) {
+            fields.set("AD", Some(SampleValue::Array(SampleArray::Integer(ad))));
         }
-        keys.push("AD".to_owned());
-        vals.push(Some(int_vec_sample_val(&ad)));
     }
-
-    if emit_local && gt.is_hom_ref() && options.ad_pl_mode == AdPlMode::LocalVcf45 {
-        keys.push("LAA".to_owned());
-        vals.push(None);
+    if mode == AdPlMode::LocalVcf45 && gt.is_hom_ref() {
+        fields.set("LAA", None);
     }
 }
 
@@ -242,40 +242,39 @@ fn u16_vec_sample_val(xs: &[u16]) -> SampleValue {
 fn append_phase_and_extra_sample_fields(
     rec: &CapsuleVariantRecord,
     ctx: &SampleContext<'_>,
-    keys: &mut Vec<String>,
-    vals: &mut Vec<Option<SampleValue>>,
+    fields: &mut FormatFields,
 ) {
     if let Some(ps) = rec.phase.phase_set {
-        keys.push("PS".to_owned());
-        vals.push(Some(SampleValue::Integer(
-            i32::try_from(ps).unwrap_or(i32::MAX),
-        )));
+        fields.set(
+            "PS",
+            Some(SampleValue::Integer(i32::try_from(ps).unwrap_or(i32::MAX))),
+        );
     }
     if !rec.phase.psl.is_empty() {
-        keys.push("PSL".to_owned());
-        vals.push(Some(SampleValue::Array(SampleArray::String(
-            rec.phase.psl.iter().map(|v| Some(v.to_string())).collect(),
-        ))));
+        fields.set(
+            "PSL",
+            Some(SampleValue::Array(SampleArray::String(
+                rec.phase.psl.iter().map(|v| Some(v.to_string())).collect(),
+            ))),
+        );
     }
     if !rec.phase.pso.is_empty() {
-        keys.push("PSO".to_owned());
-        vals.push(Some(int_vec_sample_val(&rec.phase.pso)));
+        fields.set("PSO", Some(int_vec_sample_val(&rec.phase.pso)));
     }
     if let Some(m) = rec.m5mc {
-        keys.push("M5mC".to_owned());
-        vals.push(Some(SampleValue::Integer(i32::from(m))));
+        fields.set("M5mC", Some(SampleValue::Integer(i32::from(m))));
     }
     if let Some(m) = rec.m5hmc {
-        keys.push("M5hmC".to_owned());
-        vals.push(Some(SampleValue::Integer(i32::from(m))));
+        fields.set("M5hmC", Some(SampleValue::Integer(i32::from(m))));
     }
     if let Some(vaf) = rec.somatic_vaf {
-        keys.push("VAF".to_owned());
-        vals.push(Some(SampleValue::Float(f64_to_f32(vaf.to_fraction()))));
+        fields.set(
+            "VAF",
+            Some(SampleValue::Float(f64_to_f32(vaf.to_fraction()))),
+        );
     }
     if let Some(hf) = rec.heteroplasmy {
-        keys.push("HF".to_owned());
-        vals.push(Some(SampleValue::Float(f64_to_f32(hf.to_fraction()))));
+        fields.set("HF", Some(SampleValue::Float(f64_to_f32(hf.to_fraction()))));
     }
     for (raw_key, val) in &rec.ext_tags {
         if let Some(fmt_key) = raw_key.strip_prefix(FORMAT_EXT_PREFIX) {
@@ -296,8 +295,7 @@ fn append_phase_and_extra_sample_fields(
                 None => Some(value),
             };
             if let Some(value) = value {
-                keys.push(fmt_key.to_owned());
-                vals.push(Some(value));
+                fields.set(fmt_key, Some(value));
             }
         }
     }
