@@ -67,6 +67,7 @@ fn snv_rec(pos_0based: u32, alt: &[u8], gt: GenotypeCall) -> CapsuleVariantRecor
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -79,6 +80,7 @@ fn ref_block_full(end_0based_excl: u32) -> ReferenceBlockInterval {
         band: CallabilityBand::Band3HighPass,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 

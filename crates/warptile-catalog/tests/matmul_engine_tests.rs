@@ -86,6 +86,7 @@ fn snv_rec(c: ContigId, pos: u32, alt: &[u8], gt: GenotypeCall) -> CapsuleVarian
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -98,6 +99,7 @@ fn ref_block(c: ContigId, start: u32, end: u32) -> ReferenceBlockInterval {
         band: CallabilityBand::Band3HighPass,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 

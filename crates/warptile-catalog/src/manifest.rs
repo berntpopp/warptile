@@ -239,10 +239,11 @@ pub struct QueryPolicy {
 }
 
 impl Default for QueryPolicy {
+    /// Every called genotype counts, whatever its quality; filtering is opt-in.
     fn default() -> Self {
         Self {
-            min_ref_band: CallabilityBand::Band2Medium,
-            min_dp: 1,
+            min_ref_band: CallabilityBand::Band1Low,
+            min_dp: 0,
         }
     }
 }

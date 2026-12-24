@@ -199,7 +199,7 @@ fn fact_allele_uid(fact: &Fact) -> Option<AlleleUid> {
     match fact {
         Fact::Call(c) => Some(c.allele_uid),
         Fact::Witness(w) => Some(w.allele_uid),
-        Fact::Band(_) | Fact::Star(_) | Fact::Ploidy(_) => None,
+        _ => None,
     }
 }
 

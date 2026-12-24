@@ -77,6 +77,7 @@ fn variant_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -89,6 +90,7 @@ fn ref_block(contig: ContigId, start_0based: u32, end_0based_excl: u32) -> Refer
         band: CallabilityBand::Band3HighPass,
         min_dp: 25,
         min_gq: 40,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 

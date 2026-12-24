@@ -346,6 +346,7 @@ fn build_germline_submission(
             band: b.band,
             min_dp: 20,
             min_gq: 30,
+            attrs: warptile_core::RefBlockAttrs::default(),
         });
     }
 
@@ -441,6 +442,7 @@ fn build_somatic_submission(
             band: CallabilityBand::Band3HighPass,
             min_dp: 50,
             min_gq: 50,
+            attrs: warptile_core::RefBlockAttrs::default(),
         });
         sub.spanning_deletions.push(SpanningDeletionInterval {
             contig: CHR1,

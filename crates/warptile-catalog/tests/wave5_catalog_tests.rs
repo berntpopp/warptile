@@ -81,6 +81,7 @@ fn make_snv_record(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -567,6 +568,7 @@ async fn locus_only_single_callset_ingest_and_replace_skip_blob_packs() {
         min_dp: 30,
         min_gq: 40,
         band: CallabilityBand::Band3HighPass,
+        attrs: warptile_core::RefBlockAttrs::default(),
     });
 
     let r1 = engine.ingest_callset(sub1).await.unwrap();
@@ -593,6 +595,7 @@ async fn locus_only_single_callset_ingest_and_replace_skip_blob_packs() {
         min_dp: 30,
         min_gq: 40,
         band: CallabilityBand::Band3HighPass,
+        attrs: warptile_core::RefBlockAttrs::default(),
     });
 
     let r2 = engine.replace_callset(CallsetId(100), sub2).await.unwrap();

@@ -12,6 +12,7 @@ use warptile_core::{
 use warptile_stripe::ModalityCallabilityInputs;
 
 use crate::facts::{CallFact, Fact, SlotKind, allele_linear_locus, covers};
+use crate::facts_runs::CoverIndex;
 use crate::model::SomaticHit;
 use crate::query::{Locus, LocusResolution, QueryContext, ResolvedSubject};
 use crate::query_cascade::{
@@ -72,7 +73,11 @@ impl QueryContext<'_> {
 
         let mut by_subj: BTreeMap<GlobalSubjectId, [ModCell; 8]> = BTreeMap::new();
 
+        let run_cover = CoverIndex::new(facts);
         for fact in facts {
+            if matches!(fact, Fact::Cover(_)) {
+                continue;
+            }
             if let Fact::Call(c) = fact
                 && c.somatic
             {
@@ -135,7 +140,12 @@ impl QueryContext<'_> {
                         cell.1 = Some(cell.1.map_or(p.copies, |cur| cur.min(p.copies)));
                     }
                 }
-                Fact::Witness(_) => {}
+                Fact::Run(r) => {
+                    if r.band.meets(min_band) && run_cover.run_covers(&r, locus.pos) {
+                        cell.0 = true;
+                    }
+                }
+                Fact::Witness(_) | Fact::Cover(_) => {}
             }
         }
 
@@ -270,6 +280,7 @@ impl QueryContext<'_> {
             }
         }
 
+        let run_cover = CoverIndex::new(facts);
         for fact in facts {
             if fact.slot() != SlotKind::Germline {
                 continue;
@@ -322,7 +333,12 @@ impl QueryContext<'_> {
                         }
                     }
                 }
-                Fact::Witness(_) => {}
+                Fact::Run(r) => {
+                    if r.band.meets(min_band) && run_cover.run_covers(&r, locus.pos) {
+                        inp.sample_ref_pass_mask.set(local);
+                    }
+                }
+                Fact::Witness(_) | Fact::Cover(_) => {}
             }
         }
 

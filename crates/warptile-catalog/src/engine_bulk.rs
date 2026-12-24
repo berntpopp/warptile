@@ -37,7 +37,7 @@ use crate::compactor::{StripeCompactionResult, compact_stripe_from_window_facts}
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::engine_commit::StagedStripeCompaction;
-use crate::facts::{Fact, apply_fact_delta, derive_callset_facts};
+use crate::facts::{Fact, apply_wal, derive_callset_facts};
 use crate::frame::{len_u64, put_create_bytes, store_err};
 use crate::manifest::{CallsetDescriptor, HeaderTemplateEntry, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
@@ -333,13 +333,7 @@ impl WarptileEngine {
                 continue;
             }
             let counts = base_facts.entry(window).or_default();
-            for entry in wal_view.entries(window, stripe) {
-                if let Some((w, fact, sign)) = Fact::from_record(&entry.record)
-                    && w == window
-                {
-                    apply_fact_delta(counts, fact, sign);
-                }
-            }
+            apply_wal(counts, window, wal_view.entries(window, stripe));
         }
         Ok((base_facts, prev_planes))
     }

@@ -1,6 +1,6 @@
 //! Window-scoped logical facts, coordinate decoders, and `MemWAL` event conversion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use warptile_capsule::GRAPH_CONTIG;
@@ -12,6 +12,8 @@ use warptile_core::{
 
 use crate::deletion_vectors::StripeMvccVector;
 pub use crate::facts_differ::derive_callset_facts;
+pub use crate::facts_runs::CoverFact;
+use crate::facts_runs::expand_runs;
 use crate::memwal::{WalEntry, WalRecord};
 
 /// Window size in base pairs (`64 kb`).
@@ -264,6 +266,10 @@ pub enum Fact {
     Witness(WitnessFact),
     /// Ploidy exception.
     Ploidy(PloidyFact),
+    /// Band that counts at [`Fact::Cover`] positions only (in memory, never in the `MemWAL`).
+    Run(BandFact),
+    /// Positions at which runs count (in memory, never in the `MemWAL`).
+    Cover(CoverFact),
 }
 
 /// A fact paired with its enclosing window.
@@ -294,10 +300,11 @@ impl Fact {
     pub const fn subject(&self) -> GlobalSubjectId {
         match self {
             Self::Call(f) => f.subject,
-            Self::Band(f) => f.subject,
+            Self::Band(f) | Self::Run(f) => f.subject,
             Self::Star(f) => f.subject,
             Self::Witness(f) => f.subject,
             Self::Ploidy(f) => f.subject,
+            Self::Cover(f) => f.subject,
         }
     }
 
@@ -306,10 +313,11 @@ impl Fact {
     pub const fn modality(&self) -> ModalitySlot {
         match self {
             Self::Call(f) => f.modality,
-            Self::Band(f) => f.modality,
+            Self::Band(f) | Self::Run(f) => f.modality,
             Self::Star(f) => f.modality,
             Self::Witness(f) => f.modality,
             Self::Ploidy(f) => f.modality,
+            Self::Cover(f) => f.modality,
         }
     }
 
@@ -318,16 +326,15 @@ impl Fact {
     pub const fn slot(&self) -> SlotKind {
         match self {
             Self::Call(f) => f.slot,
-            Self::Band(_) | Self::Star(_) | Self::Witness(_) | Self::Ploidy(_) => {
-                SlotKind::Germline
-            }
+            _ => SlotKind::Germline,
         }
     }
 
     /// Encodes `sign * fact` (`sign` in `{-1, +1}`) in `window` as a `MemWAL` record.
     ///
     /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] if a signed dosage does not fit `i8`.
+    /// Returns [`CoreError::IntegerOverflow`] if a signed dosage does not fit `i8`, and
+    /// [`CoreError::Codec`] for runs and covers, which only exist in memory.
     pub fn to_record(&self, window: WindowId, sign: i8) -> Result<WalRecord, CoreError> {
         let overflow = || CoreError::IntegerOverflow {
             context: "signed fact dosage (i8)",
@@ -401,6 +408,11 @@ impl Fact {
                 exception: copies_to_exception(f.copies)?,
                 sign,
             },
+            Self::Run(_) | Self::Cover(_) => {
+                return Err(CoreError::Codec(
+                    "sites-only callability runs cannot be written to the WAL".to_owned(),
+                ));
+            }
         })
     }
 
@@ -567,14 +579,29 @@ pub fn fold_counts<'a>(
     wal: impl Iterator<Item = &'a WalEntry>,
 ) -> BTreeMap<Fact, i64> {
     let mut counts = base.cloned().unwrap_or_default();
-    for entry in wal {
-        if let Some((w, fact, sign)) = Fact::from_record(&entry.record)
-            && w == window
-        {
-            apply_fact_delta(&mut counts, fact, sign);
-        }
-    }
+    apply_wal(&mut counts, window, wal);
     counts
+}
+
+/// Applies the fact-bearing `wal` entries of `window` to `counts` in place.
+pub(crate) fn apply_wal<'a>(
+    counts: &mut BTreeMap<Fact, i64>,
+    window: WindowId,
+    wal: impl Iterator<Item = &'a WalEntry>,
+) {
+    let deltas: Vec<(Fact, i64)> = wal
+        .filter_map(|entry| Fact::from_record(&entry.record))
+        .filter_map(|(w, fact, sign)| (w == window).then_some((fact, sign)))
+        .collect();
+    let edited: BTreeSet<_> = deltas
+        .iter()
+        .filter(|(fact, sign)| *sign < 0 && matches!(fact, Fact::Band(_)))
+        .map(|(fact, _)| (fact.subject(), fact.modality()))
+        .collect();
+    expand_runs(counts, &edited);
+    for (fact, sign) in deltas {
+        apply_fact_delta(counts, fact, sign);
+    }
 }
 
 /// Returns `true` if `fact` is visible under the stripe MVCC vector.
@@ -583,6 +610,9 @@ pub fn is_fact_live(fact: &Fact, vector: Option<&StripeMvccVector>) -> bool {
     let Some(vector) = vector else {
         return false;
     };
+    if matches!(fact, Fact::Cover(_)) {
+        return true;
+    }
     let local = fact.subject().local_id();
     if vector.is_tombstoned(local) {
         return false;

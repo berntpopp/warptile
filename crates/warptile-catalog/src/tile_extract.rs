@@ -9,9 +9,13 @@ use warptile_core::{
     AlleleUid, CallabilityBand, CoreError, GlobalSubjectId, LocalSubjectId, LogHeteroplasmy,
     ModalitySlot, SubjectStripeId, WindowId,
 };
-use warptile_stripe::{CallabilityPlane, SuperTile, SuperTileView, dequantize_gq};
+use warptile_stripe::{
+    CallabilityPlane, CallabilitySubBlock, SuperTile, SuperTileView, dequantize_gq,
+};
 
-use crate::facts::{BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WitnessFact};
+use crate::facts::{
+    BandFact, CallFact, CoverFact, Fact, PloidyFact, SlotKind, StarFact, WitnessFact,
+};
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::tile_codec::TileAuxData;
 
@@ -224,6 +228,60 @@ struct BsiExtractCtx {
     stripe: SubjectStripeId,
     win_start: u32,
     modality: ModalitySlot,
+    /// Bands count at the plane's covered positions only.
+    partly_covered: bool,
+}
+
+impl BsiExtractCtx {
+    fn band_fact(self, local: u16, start_off: u32, end_off: u32, bits: u8) -> Fact {
+        let band = BandFact {
+            subject: GlobalSubjectId::from_stripe_and_local(self.stripe, LocalSubjectId(local)),
+            modality: self.modality,
+            start_0based: self.win_start.saturating_add(start_off),
+            end_0based_excl: self.win_start.saturating_add(end_off),
+            band: CallabilityBand::from_bits(bits),
+        };
+        if self.partly_covered {
+            Fact::Run(band)
+        } else {
+            Fact::Band(band)
+        }
+    }
+}
+
+/// Emits the covered positions of a partly covered plane.
+fn extract_covers(
+    ctx: BsiExtractCtx,
+    blocks: &[CallabilitySubBlock],
+    out: &mut BTreeMap<Fact, i64>,
+) {
+    let mut covered = Bitmap::new();
+    for (block, base) in blocks.iter().zip((ctx.win_start..).step_by(4096)) {
+        match &block.covered {
+            Some(offsets) => covered.or_inplace(&offsets.add_offset(i64::from(base))),
+            None => covered.add_range(base..base.saturating_add(warptile_stripe::SUBBLOCK_BP)),
+        }
+    }
+    let mut open: Option<(u32, u32)> = None;
+    let mut emit = |(start, end): (u32, u32)| {
+        out.insert(
+            Fact::Cover(CoverFact::new(ctx.stripe, ctx.modality, start, end)),
+            1,
+        );
+    };
+    for pos in covered.iter() {
+        match &mut open {
+            Some((_, end)) if *end == pos => *end = pos.saturating_add(1),
+            _ => {
+                if let Some(range) = open.replace((pos, pos.saturating_add(1))) {
+                    emit(range);
+                }
+            }
+        }
+    }
+    if let Some(range) = open {
+        emit(range);
+    }
 }
 
 fn transition_subject_band(
@@ -240,19 +298,7 @@ fn transition_subject_band(
         }
         runs.remove(&local_u16);
         if start_off < pos_off {
-            out.insert(
-                Fact::Band(BandFact {
-                    subject: GlobalSubjectId::from_stripe_and_local(
-                        ctx.stripe,
-                        LocalSubjectId(local_u16),
-                    ),
-                    modality: ctx.modality,
-                    start_0based: ctx.win_start.saturating_add(start_off),
-                    end_0based_excl: ctx.win_start.saturating_add(pos_off),
-                    band: CallabilityBand::from_bits(prev_bits),
-                }),
-                1,
-            );
+            out.insert(ctx.band_fact(local_u16, start_off, pos_off, prev_bits), 1);
         }
     }
     if new_band_bits > 0 {
@@ -271,16 +317,21 @@ fn extract_bsi_band_facts(
     if active.is_empty() {
         return;
     }
+    let blocks = plane.blocks();
     let ctx = BsiExtractCtx {
+        partly_covered: blocks.iter().any(|b| b.covered.is_some()),
         stripe,
         win_start: u32::try_from(window.start_pos_0based()).unwrap_or(0),
         modality,
     };
+    if ctx.partly_covered {
+        extract_covers(ctx, &blocks, out);
+    }
     let mut cur_p0 = Bitmap::new();
     let mut cur_p1 = Bitmap::new();
     let mut runs: BTreeMap<u16, (u32, u8)> = BTreeMap::new();
 
-    for (blk_idx, block) in plane.blocks().iter().enumerate() {
+    for (blk_idx, block) in blocks.iter().enumerate() {
         let blk_base = u32::try_from(blk_idx)
             .unwrap_or(0)
             .saturating_mul(warptile_stripe::SUBBLOCK_BP);
@@ -315,19 +366,7 @@ fn extract_bsi_band_facts(
     let end_off = warptile_core::WINDOW_SIZE_BP;
     for (local_u16, (start_off, bits)) in runs {
         if start_off < end_off {
-            out.insert(
-                Fact::Band(BandFact {
-                    subject: GlobalSubjectId::from_stripe_and_local(
-                        ctx.stripe,
-                        LocalSubjectId(local_u16),
-                    ),
-                    modality: ctx.modality,
-                    start_0based: ctx.win_start.saturating_add(start_off),
-                    end_0based_excl: ctx.win_start.saturating_add(end_off),
-                    band: CallabilityBand::from_bits(bits),
-                }),
-                1,
-            );
+            out.insert(ctx.band_fact(local_u16, start_off, end_off, bits), 1);
         }
     }
 }

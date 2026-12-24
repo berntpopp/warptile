@@ -83,6 +83,7 @@ fn snv(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -95,6 +96,7 @@ fn rblock(c: ContigId, s: u32, e: u32) -> ReferenceBlockInterval {
         band: CallabilityBand::Band3HighPass,
         min_dp: 25,
         min_gq: 35,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 

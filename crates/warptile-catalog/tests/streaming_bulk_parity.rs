@@ -1,7 +1,5 @@
-//! Differential parity tests comparing window-chunked streaming bulk ingest
-//! (`begin_bulk_window_ingest` / `ingest_bulk_window_stream`) at `chunk_windows = 1` and
-//! `chunk_windows = 2` against monolithic `ingest_bulk_and_compact` AND sequential
-//! `ingest_callset` + `compact_stripes_batch`.
+//! Parity of window-chunked streaming bulk ingest (`chunk_windows` 1 and 2) with monolithic
+//! `ingest_bulk_and_compact` and with sequential `ingest_callset` + `compact_stripes_batch`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -15,9 +13,9 @@ use warptile_catalog::{
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
     ContigId, CoordSystemDigest, CoreError, GenotypeCall, GlobalSubjectId, LocalSubjectId,
-    LocusAnchor, LogMicroVaf, ModalitySlot, PartitionKind, PhaseInfo, PloidyException,
-    ReferenceBlockInterval, SexKaryotype, SpanningDeletionInterval, SubjectStripeId,
-    SubthresholdWitness, VariantClass, WindowId,
+    LocusAnchor, LogMicroVaf, MissingQuality, ModalitySlot, PartitionKind, PhaseInfo,
+    PloidyException, RefBlockAttrs, ReferenceBlockInterval, SexKaryotype, SpanningDeletionInterval,
+    SubjectStripeId, SubthresholdWitness, VariantClass, WindowId,
 };
 
 const CHR1: ContigId = ContigId(1);
@@ -103,6 +101,7 @@ fn snv_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -140,6 +139,7 @@ fn make_multi_contig_sub(
             band: b,
             min_gq,
             min_dp,
+            attrs: RefBlockAttrs::default(),
         });
     }
     let gt0 = match idx % 4 {
