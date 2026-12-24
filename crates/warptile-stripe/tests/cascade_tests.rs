@@ -268,7 +268,7 @@ fn bench_unit_is_deterministic_and_scales_linearly() {
         .unwrap();
     assert_eq!(once, again);
     let totals = unit.run_stripes(3).unwrap();
-    assert_eq!(totals.stripes, 3);
+    assert_eq!(totals.stripe_evaluations, 3);
     assert_eq!(totals.ac.0, 3 * once.ac);
     assert_eq!(totals.an_non_star.0, 3 * once.an_non_star);
     let all = StripeCascadeBenchUnit::synthetic(7, 8, 5);

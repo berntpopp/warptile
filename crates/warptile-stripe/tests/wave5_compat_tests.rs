@@ -12,7 +12,8 @@
 
 use croaring::Bitmap;
 use warptile_codec::{
-    BSI_TAG, BSI_V2_TAG, CommonPlaneBlock, ComplementBsiBuilder, RareMiniBlock, quantize_gq,
+    BSI_TAG, BSI_V2_TAG, CommonPlaneBlock, ComplementBsiBuilder, RareMiniBlock, RareSiteEntry,
+    quantize_gq,
 };
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
@@ -215,7 +216,7 @@ fn backward_compat_legacy_wbsi_wbs2_and_uncompressed_wstp() {
             Bitmap::of(&[50]),
             r_carriers.clone(),
             r_carriers,
-            vec![quantize_gq(99), quantize_gq(30), quantize_gq(20)],
+            vec![quantize_gq(60), quantize_gq(30), quantize_gq(20)],
         )
         .unwrap(),
     );
@@ -256,7 +257,11 @@ fn backward_compat_legacy_wbsi_wbs2_and_uncompressed_wstp() {
     .encode_wire()
     .unwrap();
     let rare_raw = RareMiniBlock {
-        entries: vec![sec.sites[1].to_rare_entry().unwrap()],
+        // Writers without `FLAG_BLOCK_ZSTD` stored `GQ` as `gq / 5`.
+        entries: vec![
+            RareSiteEntry::new_legacy_gq(r_idx, &sec.sites[1].to_rare_entry().unwrap().calls())
+                .unwrap(),
+        ],
     }
     .encode_wire()
     .unwrap();
@@ -323,7 +328,15 @@ fn backward_compat_legacy_wbsi_wbs2_and_uncompressed_wstp() {
     legacy_tile_bytes[body_end..].copy_from_slice(&body_crc.to_le_bytes());
 
     let decoded_legacy = SuperTile::decode_wire(&legacy_tile_bytes).unwrap();
-    assert_eq!(decoded_legacy, modern_tile);
+    let sections = |t: &SuperTile| t.sections().cloned().collect::<Vec<_>>();
+    let (mut got, mut want) = (sections(&decoded_legacy), sections(&modern_tile));
+    let gq = |s: &SitePlane| s.to_rare_entry().unwrap().calls();
+    assert_eq!(gq(&got[0].sites[1]), gq(&want[0].sites[1]));
+    // Equal values on different `GQ` scales; everything else must match exactly.
+    got[0].sites.pop();
+    want[0].sites.pop();
+    assert_eq!(got, want);
+    assert_eq!(decoded_legacy.alleles(), modern_tile.alleles());
     let legacy_view = SuperTileView::open(legacy_tile_bytes.as_slice()).unwrap();
     for (uid, idx, pos) in [
         (uid_c, c_idx, WIN_START + 100),

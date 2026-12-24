@@ -23,6 +23,7 @@ use warptile_io::{
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_write::sync_contig_ploidy_kinds;
+use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::store_meta::StoreMeta;
 
 /// Callsets held uncompressed at a time during default ingest.
@@ -38,6 +39,21 @@ pub(crate) struct ResolvedIngestParams {
     pub(crate) storage_profile: StorageProfile,
 }
 
+/// Validates and registers the planned callsets, then persists the sidecar files. Everything a
+/// reader needs to interpret the callsets (contig ids, headers, names, sites) is therefore on disk
+/// before the engine commits the first of them.
+fn check_and_register(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    map: Option<&SampleMap>,
+    params: ResolvedIngestParams,
+    planned: &[PlannedCallset],
+) -> Result<(), CoreError> {
+    check_new_callsets(engine, map, planned, params.modality, params.partition)?;
+    register_samples(engine, meta, map, params.karyotype, planned);
+    meta.save()
+}
+
 pub(crate) async fn ingest_vcf_or_bcf_file(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
@@ -45,11 +61,15 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
+    let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let options = VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(&args.coord_system),
         base_callset_id: params.callset_id,
         base_subject_id: GlobalSubjectId(args.subject_id),
-        subject_overrides: BTreeMap::new(),
+        subject_overrides: sample_map
+            .as_ref()
+            .map(SampleMap::subjects)
+            .unwrap_or_default(),
         catalog_epoch: engine.staged_snapshot().epoch,
         modality: params.modality,
         mode: params.mode,
@@ -59,7 +79,15 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         storage_profile: params.storage_profile,
     };
     if args.bulk_load {
-        return ingest_vcf_bulk_streaming(engine, meta, cryptor, args, params, &options).await;
+        return ingest_vcf_bulk_streaming(
+            engine,
+            meta,
+            cryptor,
+            args,
+            params,
+            (&options, sample_map.as_ref()),
+        )
+        .await;
     }
 
     let cap_cryptor = if params.storage_profile.is_locus_only() {
@@ -84,6 +112,17 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     )?;
     sync_contig_ploidy_kinds(engine, meta);
 
+    let planned: Vec<PlannedCallset> = callsets
+        .planned()
+        .map(|(sample, callset, subject)| PlannedCallset {
+            sample: sample.to_owned(),
+            callset,
+            subject,
+        })
+        .collect();
+    meta.index_sites(callsets.take_sites());
+    check_and_register(engine, meta, sample_map.as_ref(), params, &planned)?;
+    commit_scope_first(engine, args).await?;
     let mut per_callset = Vec::with_capacity(callsets.len());
     while !callsets.is_empty() {
         let mut batch = Vec::new();
@@ -92,10 +131,9 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         {
             batch.push(callset);
         }
-        per_callset.extend(stream_ingested_callsets(engine, meta, batch, params).await?);
+        per_callset.extend(stream_ingested_callsets(engine, batch, params).await?);
     }
     let snapshot = engine.flush().await?;
-    meta.save()?;
     Ok(json!({
         "status": "ingested",
         "storage_profile": params.storage_profile.as_str(),
@@ -111,7 +149,7 @@ async fn ingest_vcf_bulk_streaming(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    options: &VcfIngestOptions,
+    (options, sample_map): (&VcfIngestOptions, Option<&SampleMap>),
 ) -> Result<serde_json::Value, CoreError> {
     apply_modality_scope_and_qc(
         engine,
@@ -152,13 +190,20 @@ async fn ingest_vcf_bulk_streaming(
                     let sess = if let Some(s) = session.as_mut() {
                         s
                     } else {
+                        check_new_callsets(
+                            engine,
+                            sample_map,
+                            &planned_from_stream(chunk.callsets_meta.iter().flatten()),
+                            params.modality,
+                            params.partition,
+                        )?;
                         let created = engine.begin_bulk_window_ingest(
                             chunk
                                 .callsets_meta
                                 .iter()
                                 .flatten()
                                 .map(StreamedCallsetMeta::as_meta_tuple),
-                            params.karyotype,
+                            SexKaryotype::Unknown,
                         )?;
                         session.insert(created)
                     };
@@ -180,13 +225,12 @@ async fn ingest_vcf_bulk_streaming(
 
     sync_contig_ploidy_kinds(engine, meta);
     let t_meta_idx = Instant::now();
-    let sample_pairs: Vec<(u64, String)> = output
-        .callsets_meta
-        .iter()
-        .map(|m| (m.subject.0, m.sample_name.clone()))
-        .collect();
-    meta.index_streamed_bulk(&sample_pairs, output.unique_sites, params.karyotype);
+    let planned = planned_from_stream(&output.callsets_meta);
+    meta.index_sites(output.unique_sites);
     let meta_index_ms = t_meta_idx.elapsed().as_secs_f64() * 1_000.0;
+    let t_meta_save = Instant::now();
+    check_and_register(engine, meta, sample_map, params, &planned)?;
+    let meta_save_ms = t_meta_save.elapsed().as_secs_f64() * 1_000.0;
 
     let active_session = if let Some(s) = session {
         s
@@ -196,7 +240,7 @@ async fn ingest_vcf_bulk_streaming(
                 .callsets_meta
                 .iter()
                 .map(StreamedCallsetMeta::as_meta_tuple),
-            params.karyotype,
+            SexKaryotype::Unknown,
         )?
     };
     let report = finish_bulk_session(
@@ -207,10 +251,6 @@ async fn ingest_vcf_bulk_streaming(
     )
     .await?;
 
-    let t_meta_save = Instant::now();
-    meta.save()?;
-    let meta_save_ms = t_meta_save.elapsed().as_secs_f64() * 1_000.0;
-
     Ok(format_bulk_streaming_response(
         &report,
         output.chunks_emitted,
@@ -218,6 +258,34 @@ async fn ingest_vcf_bulk_streaming(
         cap_cryptor.is_some(),
         (parse_ms, stream_compact_ms, meta_index_ms, meta_save_ms),
     ))
+}
+
+fn planned_from_stream<'a>(
+    callsets: impl IntoIterator<Item = &'a StreamedCallsetMeta>,
+) -> Vec<PlannedCallset> {
+    callsets
+        .into_iter()
+        .map(|m| PlannedCallset {
+            sample: m.sample_name.clone(),
+            callset: m.callset_id,
+            subject: m.subject,
+        })
+        .collect()
+}
+
+/// Commits a scope or `QC` change before the callsets it applies to: callsets reach the write-ahead
+/// log one by one, and a crash must not leave them readable without their scope.
+async fn commit_scope_first(
+    engine: &mut WarptileEngine,
+    args: &IngestArgs,
+) -> Result<(), CoreError> {
+    if args.assay_scope.is_some()
+        || !args.site_qc_fail.is_empty()
+        || !args.resolution_pass.is_empty()
+    {
+        engine.flush().await?;
+    }
+    Ok(())
 }
 
 async fn finish_bulk_session(
@@ -274,22 +342,12 @@ fn format_bulk_streaming_response(
 
 async fn stream_ingested_callsets(
     engine: &mut WarptileEngine,
-    meta: &mut StoreMeta,
     ingested: Vec<IngestedCallset>,
     params: ResolvedIngestParams,
 ) -> Result<Vec<serde_json::Value>, CoreError> {
     let mut per_callset = Vec::with_capacity(ingested.len());
-    let bulk_indexed = ingested.len() > 1;
     let skip_capsules = params.storage_profile.is_locus_only();
-    if bulk_indexed {
-        meta.index_capsules_bulk(&ingested, params.karyotype);
-    }
     for item in ingested {
-        engine.register_subject_karyotype(item.data.subject, params.karyotype);
-        if !bulk_indexed {
-            meta.index_capsule(&item.sample_name, params.karyotype, &item.data);
-        }
-
         let variant_ct = item.data.records.len();
         let block_ct = item.data.ref_blocks.len();
         let star_ct = item.data.spanning_deletions.len();
@@ -353,11 +411,16 @@ pub(crate) async fn ingest_rgfa_file(
     );
     sub.capsule_bytes = capsule_bytes;
     sub.records.clone_from(&data.records);
-    engine.register_subject_karyotype(subject, params.karyotype);
+    meta.index_capsule(&data);
+    let planned = PlannedCallset {
+        sample: format!("rgfa_{}", subject.0),
+        callset: params.callset_id,
+        subject,
+    };
+    check_and_register(engine, meta, None, params, &[planned])?;
+    commit_scope_first(engine, args).await?;
     let receipt = engine.ingest_callset(sub).await?;
-    meta.index_capsule(&format!("rgfa_{}", subject.0), params.karyotype, &data);
     let snapshot = engine.flush().await?;
-    meta.save()?;
     Ok(json!({
         "status": "ingested",
         "format": "rgfa",
@@ -413,11 +476,16 @@ pub(crate) async fn ingest_gaf_file(
     );
     sub.capsule_bytes = capsule_bytes;
     sub.records.clone_from(&data.records);
-    engine.register_subject_karyotype(subject, params.karyotype);
+    meta.index_capsule(&data);
+    let planned = PlannedCallset {
+        sample: format!("gaf_{}", subject.0),
+        callset: params.callset_id,
+        subject,
+    };
+    check_and_register(engine, meta, None, params, &[planned])?;
+    commit_scope_first(engine, args).await?;
     let receipt = engine.ingest_callset(sub).await?;
-    meta.index_capsule(&format!("gaf_{}", subject.0), params.karyotype, &data);
     let snapshot = engine.flush().await?;
-    meta.save()?;
     Ok(json!({
         "status": "ingested",
         "format": "gaf",

@@ -24,11 +24,11 @@ const PACK_BUILD_WAVE_SIZE: usize = 32;
 /// Allocates capsules into `.blob` packs and fetches them by `(BlobPackId, PackSlot)`.
 #[derive(Debug, Clone)]
 pub struct BlobPackManager {
-    store: Arc<dyn ObjectStore>,
+    pub(super) store: Arc<dyn ObjectStore>,
     prefix: String,
-    open: Option<BlobPackBuilder>,
-    next_pack_id: u64,
-    sealed: BTreeMap<BlobPackId, BlobPackDescriptor>,
+    pub(super) open: Option<BlobPackBuilder>,
+    pub(super) next_pack_id: u64,
+    pub(super) sealed: BTreeMap<BlobPackId, BlobPackDescriptor>,
     dict_cache: PackDictCache,
 }
 
@@ -95,7 +95,13 @@ impl BlobPackManager {
         self.next_pack_id = self
             .next_pack_id
             .max(descriptor.pack_id.0.saturating_add(1));
-        self.sealed.insert(descriptor.pack_id, descriptor);
+        let pack_id = descriptor.pack_id;
+        let key = descriptor.object_key.clone();
+        if let Some(old) = self.sealed.insert(pack_id, descriptor)
+            && old.object_key != key
+        {
+            self.dict_cache.remove(pack_id);
+        }
     }
 
     /// Number of capsules buffered in the open (unsealed) pack.
@@ -122,25 +128,28 @@ impl BlobPackManager {
         if self.open.as_ref().is_some_and(BlobPackBuilder::is_full) {
             self.seal_open().await?;
         }
-        let mut builder = if let Some(b) = self.open.take() {
-            b
-        } else {
-            let id = BlobPackId(self.next_pack_id);
-            self.next_pack_id =
-                self.next_pack_id
-                    .checked_add(1)
-                    .ok_or(CoreError::IntegerOverflow {
-                        context: "blob pack id",
-                    })?;
-            BlobPackBuilder::new(id)
-        };
-        let appended = builder.append_capsule(callset_id, capsule);
-        let pack = builder.pack_id();
-        let full = builder.is_full();
-        self.open = Some(builder);
-        let slot = appended?;
+        let (location, full) = self.append_unsealed(callset_id, capsule)?;
         let sealed = if full { self.seal_open().await? } else { None };
-        Ok((CapsuleLocation { pack, slot }, sealed))
+        Ok((location, sealed))
+    }
+
+    /// Appends a capsule to the open pack in memory, returning its location and whether the pack is
+    /// now full and must be sealed by the caller.
+    pub(crate) fn append_unsealed(
+        &mut self,
+        callset_id: CallsetId,
+        capsule: &[u8],
+    ) -> Result<(CapsuleLocation, bool), CoreError> {
+        if self.open.is_none() {
+            self.open = Some(BlobPackBuilder::new(alloc_pack_id(&mut self.next_pack_id)?));
+        }
+        let builder = self
+            .open
+            .as_mut()
+            .ok_or_else(|| CoreError::Storage("no open blob pack".to_owned()))?;
+        let slot = builder.append_capsule(callset_id, capsule)?;
+        let pack = builder.pack_id();
+        Ok((CapsuleLocation { pack, slot }, builder.is_full()))
     }
 
     /// Restores an unsealed capsule recovered from a durable `.wal` segment before `flush()`.
@@ -157,12 +166,15 @@ impl BlobPackManager {
             return Ok(());
         }
         self.next_pack_id = self.next_pack_id.max(location.pack.0.saturating_add(1));
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|b| b.pack_id() != location.pack)
+        if let Some(open) = &self.open
+            && open.pack_id() != location.pack
         {
-            self.open = None;
+            return Err(CoreError::Codec(format!(
+                "WAL registers callset {} in blob pack {} while pack {} was never sealed",
+                callset_id.0,
+                location.pack.0,
+                open.pack_id().0
+            )));
         }
         let builder = self
             .open
@@ -369,41 +381,34 @@ impl BlobPackManager {
         Ok(sealed_descriptors)
     }
 
-    /// Re-stamps a newly sealed pack under `new_pack_id` (used during concurrent multi-writer CAS
-    /// rebase when another writer already claimed `old_desc.pack_id`).
+    /// Reads the capsule at `location`, verifying that the slot belongs to `callset_id`, so a stale
+    /// or reused slot can never return another subject's capsule.
     ///
     /// # Errors
-    /// Returns storage or decoding errors.
-    pub async fn rebind_pack_id(
+    /// Returns [`CoreError::Codec`] if the slot holds a different callset, and otherwise the errors
+    /// of [`Self::read_capsule`].
+    pub async fn read_callset_capsule(
         &self,
-        old_desc: &BlobPackDescriptor,
-        new_pack_id: BlobPackId,
-    ) -> Result<BlobPackDescriptor, CoreError> {
-        let raw = self
-            .store
-            .get(&Path::from(old_desc.object_key.as_str()))
-            .await
-            .map_err(|e| store_err(&e))?
-            .bytes()
-            .await
-            .map_err(|e| store_err(&e))?;
-        let reader = BlobPackReader::open(&raw)?;
-        let mut builder = BlobPackBuilder::new(new_pack_id);
-        for (idx, entry) in reader.entries().iter().enumerate() {
-            let slot = PackSlot(u8::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
-                context: "pack slot",
-            })?);
-            let cap = reader.read_capsule(slot)?;
-            builder.append_capsule(entry.callset_id, &cap)?;
+        location: CapsuleLocation,
+        callset_id: CallsetId,
+    ) -> Result<Bytes, CoreError> {
+        let slot = usize::from(location.slot.0);
+        let entry = match &self.open {
+            Some(open) if open.pack_id() == location.pack => open.entries().get(slot),
+            _ => self
+                .sealed
+                .get(&location.pack)
+                .and_then(|d| d.slots.get(slot)),
+        };
+        if let Some(found) = entry
+            && found.callset_id != callset_id
+        {
+            return Err(CoreError::Codec(format!(
+                "blob pack {} slot {slot} holds callset {}, expected {}",
+                location.pack.0, found.callset_id.0, callset_id.0
+            )));
         }
-        let new_key = self.fresh_object_key(new_pack_id)?;
-        let sealed = builder.seal_with_dict(new_key.clone())?;
-        put_create_bytes(&self.store, &new_key, sealed.bytes).await?;
-        let _ = self
-            .store
-            .delete(&Path::from(old_desc.object_key.as_str()))
-            .await;
-        Ok(sealed.descriptor)
+        self.read_capsule(location).await
     }
 
     /// Reads one capsule with a single `get_range` (or from the open pack buffer).
@@ -437,7 +442,7 @@ impl BlobPackManager {
         .await
     }
 
-    async fn resolve_pack_key(&self, pack_id: BlobPackId) -> Result<String, CoreError> {
+    pub(super) async fn resolve_pack_key(&self, pack_id: BlobPackId) -> Result<String, CoreError> {
         if let Some(d) = self.sealed.get(&pack_id) {
             return Ok(d.object_key.clone());
         }

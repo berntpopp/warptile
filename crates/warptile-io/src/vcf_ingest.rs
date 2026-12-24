@@ -128,7 +128,7 @@ pub fn ingest_vcf_reader<R: BufRead>(
 
 /// Ingests a `VCFv4.2`–`v4.5` or `GVCF` stream while collapsing pure `0/0` (`ad_alt < 2 &&
 /// vaf_bps < 300`, no somatic/heteroplasmy/methylation) calls directly into coalesced
-/// [`ReferenceBlockInterval`]s and skipping uncallable `./.` germline calls.
+/// [`ReferenceBlockInterval`](warptile_core::ReferenceBlockInterval)s and skipping uncallable `./.` germline calls.
 ///
 /// # Errors
 /// Propagates [`ingest_vcf_reader`] errors.
@@ -176,7 +176,7 @@ pub fn ingest_vcf_str(
 }
 
 /// Convenience wrapper ingesting a `VCF`/`GVCF` string slice while collapsing pure `0/0` calls
-/// into coalesced [`ReferenceBlockInterval`]s.
+/// into coalesced [`ReferenceBlockInterval`](warptile_core::ReferenceBlockInterval)s.
 ///
 /// # Errors
 /// Propagates [`ingest_vcf_reader_collapsing`] errors.
@@ -212,7 +212,7 @@ pub fn ingest_bcf_reader<R: Read>(
 }
 
 /// Ingests a `BCFv2.2` stream while collapsing pure `0/0` calls into coalesced
-/// [`ReferenceBlockInterval`]s.
+/// [`ReferenceBlockInterval`](warptile_core::ReferenceBlockInterval)s.
 ///
 /// # Errors
 /// Propagates [`ingest_bcf_reader`] errors.
@@ -255,7 +255,7 @@ pub fn ingest_vcf_or_bcf_path(
 }
 
 /// Auto-detects `VCF`, `.vcf.gz`, or `.bcf` and ingests while collapsing pure `0/0` calls into
-/// coalesced [`ReferenceBlockInterval`]s.
+/// coalesced [`ReferenceBlockInterval`](warptile_core::ReferenceBlockInterval)s.
 ///
 /// # Errors
 /// Propagates [`ingest_vcf_or_bcf_path`] errors.

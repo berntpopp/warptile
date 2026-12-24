@@ -1,7 +1,12 @@
-//! Durable `MAGIC_WAL_V1` `.wal` segment encoding, `PutMode::Create` persistence, and crash-tail
-//! discovery for [`ShardedMemWal`].
+//! Durable `.wal` segment encoding, `PutMode::Create` persistence, and crash-tail discovery for
+//! [`ShardedMemWal`].
+//!
+//! Segments are written as [`MAGIC_WAL_V2`]: one Zstd body holding each entry's metadata followed
+//! by its raw capsule bytes. `MAGIC_WAL_V1` segments (JSON byte arrays) remain readable.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::io::Read as _;
 use std::sync::Arc;
 
 use object_store::ObjectStore;
@@ -11,9 +16,87 @@ use warptile_core::CoreError;
 use warptile_core::wire::{MAGIC_WAL_V1, WireCursor, WireWriter, verify_crc32};
 
 use crate::frame::{
-    fresh_object_uid, json_err, len_u32, len_u64, put_create_bytes, store_err, to_usize,
+    MAX_CONCURRENT_IO, fresh_object_uid, json_err, len_u32, len_u64, put_create_bytes, run_bounded,
+    store_err, to_usize,
 };
-use crate::memwal::{ShardedMemWal, WalEntry, WalSegmentRef};
+use crate::memwal::{CallsetRegistration, ShardedMemWal, WalEntry, WalRecord, WalSegmentRef};
+
+/// Magic of binary Zstd `.wal` segments.
+pub const MAGIC_WAL_V2: [u8; 8] = *b"WWAL\x02\x00\x00\x00";
+/// Zstd level of `.wal` segment bodies (written once per acknowledged ingest).
+const WAL_ZSTD_LEVEL: i32 = 1;
+/// Marks a key segment written by `flush()`, which is live only while a manifest references it.
+const FLUSH_MARKER: &str = "flush";
+
+/// Uploads `entries` as one immutable segment and returns its manifest reference.
+///
+/// `epoch` is `Some` for segments that acknowledge a write by themselves and are therefore
+/// recovered from the unreferenced tail, and `None` for segments staged for a manifest commit.
+pub(crate) async fn write_segment(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    segment_id: u64,
+    epoch: Option<u64>,
+    entries: &[&WalEntry],
+) -> Result<Option<WalSegmentRef>, CoreError> {
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+        return Ok(None);
+    };
+    let marker = epoch.map_or_else(|| FLUSH_MARKER.to_owned(), |e| format!("e{e:010}"));
+    let object_key = segment_key(prefix, &format!("{segment_id:020}_{marker}"))?;
+    let bytes = encode_segment(segment_id, entries)?;
+    let seg = WalSegmentRef {
+        segment_id,
+        object_key,
+        first_lsn: first.lsn,
+        last_lsn: last.lsn,
+        entry_count: len_u32(entries.len(), "WAL segment entry count")?,
+        stripes: entries.iter().map(|e| e.shard.stripe).collect(),
+        byte_len: len_u64(bytes.len(), "WAL segment length")?,
+    };
+    put_create_bytes(store, &seg.object_key, bytes).await?;
+    Ok(Some(seg))
+}
+
+pub(crate) fn is_segment_key(object_key: &str) -> bool {
+    object_key.contains("wal/seg_")
+}
+
+/// Fencing epoch of an acknowledged segment key (`0` for legacy keys), or `None` for segments
+/// staged by `flush()`.
+pub(crate) fn segment_epoch(object_key: &str) -> Option<u64> {
+    let name = object_key.rsplit('/').next().unwrap_or(object_key);
+    let parts: Vec<&str> = name.split('_').collect();
+    match parts.as_slice() {
+        ["seg", _, marker, _] => marker.strip_prefix('e')?.parse().ok(),
+        _ => Some(0),
+    }
+}
+
+/// Fetches and decodes `segments` concurrently, returning them in input order.
+pub(crate) async fn fetch_segments(
+    store: &Arc<dyn ObjectStore>,
+    segments: &[WalSegmentRef],
+) -> Result<Vec<Vec<WalEntry>>, CoreError> {
+    let mut loaded = run_bounded(
+        segments.iter().enumerate(),
+        MAX_CONCURRENT_IO,
+        |(idx, seg)| async move {
+            let raw = crate::engine_recover::fetch(store, &seg.object_key).await?;
+            let (segment_id, entries) = decode_segment(&raw)?;
+            if segment_id != seg.segment_id {
+                return Err(CoreError::Codec(format!(
+                    "WAL segment object {} declares id {segment_id}",
+                    seg.object_key
+                )));
+            }
+            Ok((idx, entries))
+        },
+    )
+    .await?;
+    loaded.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok(loaded.into_iter().map(|(_, entries)| entries).collect())
+}
 
 impl ShardedMemWal {
     /// Persists pending entries as an immutable `.wal` segment (`MAGIC_WAL_V1`, `PutMode::Create`)
@@ -28,26 +111,12 @@ impl ShardedMemWal {
         segment_id: u64,
     ) -> Result<Option<WalSegmentRef>, CoreError> {
         let pending = self.pending();
-        let (Some(first), Some(last)) = (pending.first(), pending.last()) else {
-            return Ok(None);
-        };
-        let (first_lsn, last_lsn) = (first.lsn, last.lsn);
-        let stripes = pending.iter().map(|e| e.shard.stripe).collect();
-        let bytes = encode_segment(segment_id, &pending)?;
-        let entry_count = len_u32(pending.len(), "WAL segment entry count")?;
-        let object_key = fresh_segment_key(prefix, segment_id)?;
-        let byte_len = len_u64(bytes.len(), "WAL segment length")?;
-        put_create_bytes(store, &object_key, bytes).await?;
-        self.durable_lsn = self.durable_lsn.max(last_lsn);
-        Ok(Some(WalSegmentRef {
-            segment_id,
-            object_key,
-            first_lsn,
-            last_lsn,
-            entry_count,
-            stripes,
-            byte_len,
-        }))
+        let epoch = Some(self.writer_epoch);
+        let seg = write_segment(store, prefix, segment_id, epoch, &pending).await?;
+        if let Some(seg) = &seg {
+            self.durable_lsn = self.durable_lsn.max(seg.last_lsn);
+        }
+        Ok(seg)
     }
 
     /// Recovers a WAL from durable segments, skipping entries already folded into compacted `.wtl`
@@ -61,22 +130,10 @@ impl ShardedMemWal {
         is_folded: impl Fn(&WalEntry) -> bool,
     ) -> Result<Self, CoreError> {
         let mut wal = Self::new(1);
-        for seg in segments {
-            let result = store
-                .get(&Path::from(seg.object_key.as_str()))
-                .await
-                .map_err(|e| store_err(&e))?;
-            let raw = result.bytes().await.map_err(|e| store_err(&e))?;
-            let (segment_id, entries) = decode_segment(&raw)?;
-            if segment_id != seg.segment_id {
-                return Err(CoreError::Codec(format!(
-                    "WAL segment object {} declares id {segment_id}",
-                    seg.object_key
-                )));
-            }
-            wal.next_lsn = wal.next_lsn.max(seg.last_lsn.saturating_add(1));
-            wal.durable_lsn = wal.durable_lsn.max(seg.last_lsn);
-            wal.restore(entries.into_iter().filter(|e| !is_folded(e)));
+        let loaded = fetch_segments(store, segments).await?;
+        wal.restore(loaded.into_iter().flatten().filter(|e| !is_folded(e)));
+        if let Some(last) = segments.iter().map(|s| s.last_lsn).max() {
+            wal.ensure_next_lsn(last.saturating_add(1));
         }
         Ok(wal)
     }
@@ -92,6 +149,18 @@ impl ShardedMemWal {
         after_lsn: u64,
         known_keys: &BTreeSet<String>,
     ) -> Result<Vec<(WalSegmentRef, Vec<WalEntry>)>, CoreError> {
+        Self::discover_tail(store, prefix, after_lsn, 0, known_keys).await
+    }
+
+    /// Like [`Self::discover_unflushed_tail`], ignoring segments of fenced-off writers
+    /// (`epoch < min_epoch`) and segments staged by `flush()` that no manifest references.
+    pub(crate) async fn discover_tail(
+        store: &Arc<dyn ObjectStore>,
+        prefix: &str,
+        after_lsn: u64,
+        min_epoch: u64,
+        known_keys: &BTreeSet<String>,
+    ) -> Result<Vec<(WalSegmentRef, Vec<WalEntry>)>, CoreError> {
         let clean = prefix.trim_matches('/');
         let wal_dir = if clean.is_empty() {
             Path::from("wal")
@@ -103,12 +172,11 @@ impl ShardedMemWal {
             Err(object_store::Error::NotFound { .. }) => return Ok(Vec::new()),
             Err(e) => return Err(store_err(&e)),
         };
-        let mut found = Vec::new();
-        for meta in listing.objects {
-            let key = meta.location.as_ref().to_owned();
-            if known_keys.contains(&key) {
-                continue;
-            }
+        let candidates = listing.objects.into_iter().filter(|meta| {
+            let key = meta.location.as_ref();
+            !known_keys.contains(key) && segment_epoch(key).is_some_and(|e| e >= min_epoch)
+        });
+        let fetched = run_bounded(candidates, MAX_CONCURRENT_IO, |meta| async move {
             if meta.size >= 32 {
                 let hdr = store
                     .get_range(&meta.location, 0..32)
@@ -117,34 +185,31 @@ impl ShardedMemWal {
                 if let Ok((_, _, hdr_last_lsn)) = peek_segment_header(&hdr)
                     && hdr_last_lsn <= after_lsn
                 {
-                    continue;
+                    return Ok(None);
                 }
             }
-            let raw = store
-                .get(&meta.location)
-                .await
-                .map_err(|e| store_err(&e))?
-                .bytes()
-                .await
-                .map_err(|e| store_err(&e))?;
+            let object_key = meta.location.as_ref().to_owned();
+            let raw = crate::engine_recover::fetch(store, &object_key).await?;
             let (segment_id, entries) = decode_segment(&raw)?;
             let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
-                continue;
+                return Ok(None);
             };
             if last.lsn <= after_lsn {
-                continue;
+                return Ok(None);
             }
             let seg_ref = WalSegmentRef {
                 segment_id,
-                object_key: key,
+                object_key,
                 first_lsn: first.lsn,
                 last_lsn: last.lsn,
                 entry_count: len_u32(entries.len(), "recovered WAL entry count")?,
                 stripes: entries.iter().map(|e| e.shard.stripe).collect(),
                 byte_len: meta.size,
             };
-            found.push((seg_ref, entries));
-        }
+            Ok(Some((seg_ref, entries)))
+        })
+        .await?;
+        let mut found: Vec<_> = fetched.into_iter().flatten().collect();
         found.sort_by_key(|(s, _)| (s.first_lsn, s.segment_id));
         Ok(found)
     }
@@ -152,7 +217,7 @@ impl ShardedMemWal {
 
 fn peek_segment_header(hdr: &[u8]) -> Result<(u64, u64, u64), CoreError> {
     let mut cur = WireCursor::new(hdr);
-    cur.expect_magic(MAGIC_WAL_V1)?;
+    let _ = read_magic(&mut cur)?;
     let segment_id = cur.read_u64()?;
     let first_lsn = cur.read_u64()?;
     let last_lsn = cur.read_u64()?;
@@ -164,37 +229,122 @@ fn peek_segment_header(hdr: &[u8]) -> Result<(u64, u64, u64), CoreError> {
 /// # Errors
 /// Returns [`CoreError::Storage`] if CSPRNG generation fails.
 pub fn fresh_segment_key(prefix: &str, segment_id: u64) -> Result<String, CoreError> {
+    segment_key(prefix, &format!("{segment_id:020}"))
+}
+
+fn segment_key(prefix: &str, stem: &str) -> Result<String, CoreError> {
     let uid = fresh_object_uid()?;
     let prefix = prefix.trim_matches('/');
-    if prefix.is_empty() {
-        Ok(format!("wal/seg_{segment_id:020}_{uid}.wal"))
-    } else {
-        Ok(format!("{prefix}/wal/seg_{segment_id:020}_{uid}.wal"))
+    let sep = if prefix.is_empty() { "" } else { "/" };
+    Ok(format!("{prefix}{sep}wal/seg_{stem}_{uid}.wal"))
+}
+
+/// Returns `true` for [`MAGIC_WAL_V2`] and `false` for `MAGIC_WAL_V1`.
+fn read_magic(cur: &mut WireCursor<'_>) -> Result<bool, CoreError> {
+    match cur.read_array::<8>()? {
+        MAGIC_WAL_V1 => Ok(false),
+        MAGIC_WAL_V2 => Ok(true),
+        actual => Err(CoreError::InvalidMagic {
+            expected: MAGIC_WAL_V2,
+            actual,
+        }),
     }
 }
 
-/// Encodes `entries` (LSN-ordered) as a CRC32-framed `MAGIC_WAL_V1` segment.
+/// Splits the raw capsule journal out of `entry` so that it is not serialized as JSON.
+fn split_capsule(entry: &WalEntry) -> (Cow<'_, WalEntry>, Option<&[u8]>) {
+    if let WalRecord::RegisterCallset(reg) = &entry.record
+        && let Some(capsule) = &reg.unsealed_capsule
+    {
+        let meta = WalEntry {
+            lsn: entry.lsn,
+            shard: entry.shard,
+            record: WalRecord::RegisterCallset(CallsetRegistration {
+                unsealed_capsule: None,
+                ..*reg
+            }),
+        };
+        return (Cow::Owned(meta), Some(capsule));
+    }
+    (Cow::Borrowed(entry), None)
+}
+
+/// Encodes `entries` (LSN-ordered) as a CRC32-framed [`MAGIC_WAL_V2`] segment.
+///
+/// Layout: magic, `segment_id`, `first_lsn`, `last_lsn` (`u64`), entry count (`u32`), raw body
+/// length (`u64`), Zstd body, CRC32. The body repeats `(len: u32, entry metadata JSON,
+/// has_capsule: u8, [len: u32, capsule bytes])`.
 ///
 /// # Errors
-/// Returns [`CoreError::Codec`] on JSON failure or [`CoreError::IntegerOverflow`].
+/// Returns [`CoreError::Codec`] on JSON or Zstd failure or [`CoreError::IntegerOverflow`].
 pub fn encode_segment(segment_id: u64, entries: &[&WalEntry]) -> Result<Vec<u8>, CoreError> {
-    let mut w = WireWriter::new();
-    w.write_raw(&MAGIC_WAL_V1);
+    let mut body = WireWriter::new();
+    for entry in entries {
+        let (meta, capsule) = split_capsule(entry);
+        let json = serde_json::to_vec(meta.as_ref()).map_err(|e| json_err(&e))?;
+        body.write_bytes_u32(&json)?;
+        body.write_u8(u8::from(capsule.is_some()));
+        if let Some(capsule) = capsule {
+            body.write_bytes_u32(capsule)?;
+        }
+    }
+    let body = body.into_bytes();
+    let packed = zstd::bulk::compress(&body, WAL_ZSTD_LEVEL)
+        .map_err(|e| CoreError::Codec(format!("WAL segment compression failed: {e}")))?;
+    let mut w = WireWriter::with_capacity(packed.len().saturating_add(64));
+    w.write_raw(&MAGIC_WAL_V2);
     w.write_u64(segment_id);
     w.write_u64(entries.first().map_or(0, |e| e.lsn));
     w.write_u64(entries.last().map_or(0, |e| e.lsn));
     w.write_u32(len_u32(entries.len(), "WAL segment entry count")?);
-    for entry in entries {
-        let json = serde_json::to_vec(entry).map_err(|e| json_err(&e))?;
-        w.write_bytes_u32(&json)?;
-        w.write_u32(crc32fast::hash(&json));
-    }
+    w.write_u64(len_u64(body.len(), "WAL segment body length")?);
+    w.write_raw(&packed);
     let crc = w.crc32();
     w.write_u32(crc);
     Ok(w.into_bytes())
 }
 
-/// Decodes and verifies a `MAGIC_WAL_V1` segment into `(segment_id, entries)`.
+fn read_v1_entry(cur: &mut WireCursor<'_>) -> Result<WalEntry, CoreError> {
+    let json = cur.read_bytes_u32()?;
+    verify_crc32(json, cur.read_u32()?)?;
+    serde_json::from_slice(json).map_err(|e| json_err(&e))
+}
+
+fn read_v2_entry(cur: &mut WireCursor<'_>) -> Result<WalEntry, CoreError> {
+    let mut entry: WalEntry =
+        serde_json::from_slice(cur.read_bytes_u32()?).map_err(|e| json_err(&e))?;
+    if cur.read_u8()? != 0 {
+        let capsule = cur.read_bytes_u32()?.to_vec();
+        let WalRecord::RegisterCallset(reg) = &mut entry.record else {
+            return Err(CoreError::Codec(
+                "WAL capsule bytes on a non-registration entry".to_owned(),
+            ));
+        };
+        reg.unsealed_capsule = Some(capsule);
+    }
+    Ok(entry)
+}
+
+fn inflate_body(cur: &mut WireCursor<'_>) -> Result<Vec<u8>, CoreError> {
+    let raw_len = cur.read_u64()?;
+    let packed = cur.read_slice(cur.remaining())?;
+    let codec = |e: std::io::Error| CoreError::Codec(format!("WAL segment body: {e}"));
+    let mut out = Vec::new();
+    zstd::stream::read::Decoder::new(packed)
+        .map_err(codec)?
+        .take(raw_len.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(codec)?;
+    if len_u64(out.len(), "WAL segment body length")? != raw_len {
+        return Err(CoreError::Codec(format!(
+            "WAL segment body is {} bytes, expected {raw_len}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// Decodes and verifies a [`MAGIC_WAL_V2`] or `MAGIC_WAL_V1` segment into `(segment_id, entries)`.
 ///
 /// # Errors
 /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], [`CoreError::WireEof`],
@@ -208,16 +358,26 @@ pub fn decode_segment(bytes: &[u8]) -> Result<(u64, Vec<WalEntry>), CoreError> {
     let mut tail = WireCursor::new(bytes.get(body_len..).unwrap_or_default());
     verify_crc32(body, tail.read_u32()?)?;
     let mut cur = WireCursor::new(body);
-    cur.expect_magic(MAGIC_WAL_V1)?;
+    let is_v2 = read_magic(&mut cur)?;
     let segment_id = cur.read_u64()?;
     let first_lsn = cur.read_u64()?;
     let last_lsn = cur.read_u64()?;
     let count = to_usize(u64::from(cur.read_u32()?), "WAL segment entry count")?;
+    let inflated = if is_v2 {
+        inflate_body(&mut cur)?
+    } else {
+        Vec::new()
+    };
+    if is_v2 {
+        cur = WireCursor::new(&inflated);
+    }
     let mut entries = Vec::with_capacity(count.min(1 << 16));
     for _ in 0..count {
-        let json = cur.read_bytes_u32()?;
-        verify_crc32(json, cur.read_u32()?)?;
-        let entry: WalEntry = serde_json::from_slice(json).map_err(|e| json_err(&e))?;
+        let entry = if is_v2 {
+            read_v2_entry(&mut cur)?
+        } else {
+            read_v1_entry(&mut cur)?
+        };
         if entry.lsn < first_lsn || entry.lsn > last_lsn {
             return Err(CoreError::Codec(format!(
                 "WAL entry lsn {} outside segment range {first_lsn}..={last_lsn}",

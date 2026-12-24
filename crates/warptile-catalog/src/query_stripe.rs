@@ -291,6 +291,24 @@ impl<'a> StripeScan<'a> {
         }))
     }
 
+    /// Loads the exact per-call qualities the tile keeps beside its planes, if it has any.
+    ///
+    /// # Errors
+    /// Returns storage or decoding errors.
+    pub(crate) fn load_exact_quality(&mut self) -> Result<(), CoreError> {
+        let tile_ref = self
+            .ctx
+            .partitions
+            .tile_stripe_ref(self.window, self.stripe);
+        if self.aux.is_none()
+            && let Some(sref) = tile_ref
+            && sref.aux_column_key.is_some()
+        {
+            self.aux = self.ctx.tile_cache.get_or_load_tile(sref)?.aux;
+        }
+        Ok(())
+    }
+
     /// Distinct uncompacted `(position, allele)` pairs in the requested range, ascending.
     pub(crate) fn hot_alleles(&self) -> &[(u32, AlleleUid)] {
         self.hot.as_ref().map_or(&[], HotOverlay::alleles)

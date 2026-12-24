@@ -194,6 +194,59 @@ impl StripeLocus<'_> {
         }
     }
 
+    /// Reports `(subject, GQ, PASS)` of the queried allele for every subject resolved by the
+    /// modality that made the call.
+    pub(crate) fn for_each_call(
+        &self,
+        state: &LocusState,
+        mut visit: impl FnMut(LocalSubjectId, u8, bool),
+    ) {
+        for (entry, (ev, claimed)) in self.evidence.iter().zip(&state.claimed).enumerate() {
+            if let (Some(uid), Some(Some(p))) = (self.allele, self.planes.get(entry)) {
+                let all_pass = p.pass == p.carriers;
+                for (rank, raw) in p.carriers.iter().enumerate() {
+                    let Ok(local) = u16::try_from(raw) else {
+                        continue;
+                    };
+                    if !claimed.contains(local)
+                        || self.cold_mask.is_some_and(|m| !m.contains(local))
+                    {
+                        continue;
+                    }
+                    let gq = self
+                        .aux
+                        .and_then(|a| a.get_exact_call_attr(ev.modality, &uid, local))
+                        .map_or_else(
+                            || p.gq_bins.get(rank).copied().map_or(0, dequantize_gq),
+                            |(gq, _)| gq,
+                        );
+                    visit(LocalSubjectId(local), gq, all_pass || p.pass.contains(raw));
+                }
+            }
+            let mut hot = BTreeMap::new();
+            self.add_hot(ev.modality, &mut hot);
+            for (local, call) in hot {
+                if claimed.contains(local) {
+                    visit(LocalSubjectId(local), call.gq, call.pass);
+                }
+            }
+        }
+    }
+
+    /// Adds the uncompacted calls of `modality`, keeping the highest dosage per subject.
+    fn add_hot(&self, modality: ModalitySlot, out: &mut BTreeMap<u16, CallFact>) {
+        for (_, call) in self
+            .hot_calls
+            .iter()
+            .filter(|(_, c)| c.modality == modality)
+        {
+            let slot = out.entry(call.subject.local_id().0).or_insert(*call);
+            if call.dosage >= slot.dosage {
+                *slot = *call;
+            }
+        }
+    }
+
     /// Calls of the queried allele with their attributes, keyed by stripe-local subject.
     fn calls_of(&self, entry: usize, modality: ModalitySlot) -> BTreeMap<u16, CallFact> {
         let mut out = BTreeMap::new();
@@ -236,16 +289,7 @@ impl StripeLocus<'_> {
                 );
             }
         }
-        for (_, call) in self
-            .hot_calls
-            .iter()
-            .filter(|(_, c)| c.modality == modality)
-        {
-            let slot = out.entry(call.subject.local_id().0).or_insert(*call);
-            if call.dosage >= slot.dosage {
-                *slot = *call;
-            }
-        }
+        self.add_hot(modality, &mut out);
         out
     }
 }

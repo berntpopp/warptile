@@ -1,0 +1,253 @@
+//! Checks made before an ingest writes anything: sample map, identifiers, and karyotypes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use warptile_catalog::{CallsetStatus, WarptileEngine};
+use warptile_core::{
+    CallsetId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype,
+};
+
+use crate::store_meta::StoreMeta;
+
+const MAP_COLUMNS: [&str; 3] = ["sample", "subject_id", "sex"];
+
+/// One callset an ingest is about to create.
+#[derive(Debug, Clone)]
+pub struct PlannedCallset {
+    /// `VCF` sample name.
+    pub sample: String,
+    /// New callset.
+    pub callset: CallsetId,
+    /// Target subject.
+    pub subject: GlobalSubjectId,
+}
+
+/// Parsed `--samples` table.
+#[derive(Debug, Clone, Default)]
+pub struct SampleMap {
+    rows: BTreeMap<String, (GlobalSubjectId, SexKaryotype)>,
+}
+
+impl SampleMap {
+    /// Reads a tab-separated file whose header names the columns `sample`, `subject_id` and `sex`
+    /// (`M`, `F` or `unknown`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the file is unreadable and [`CoreError::Codec`] for a
+    /// missing column, bad value, or repeated sample or subject.
+    pub fn read(path: &Path) -> Result<Self, CoreError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+        Self::parse(&text).map_err(|e| match e {
+            CoreError::Codec(msg) => CoreError::Codec(format!("{}: {msg}", path.display())),
+            other => other,
+        })
+    }
+
+    fn parse(text: &str) -> Result<Self, CoreError> {
+        let mut lines = text
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty());
+        let header: Vec<&str> = lines
+            .next()
+            .map(|(_, l)| {
+                l.trim_start_matches('#')
+                    .split('\t')
+                    .map(str::trim)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut columns = [0_usize; 3];
+        for (slot, name) in columns.iter_mut().zip(MAP_COLUMNS) {
+            *slot = header.iter().position(|h| *h == name).ok_or_else(|| {
+                CoreError::Codec(format!(
+                    "sample map needs a header line with the tab-separated columns {}; {name:?} is missing",
+                    MAP_COLUMNS.join(", ")
+                ))
+            })?;
+        }
+        let mut rows = BTreeMap::new();
+        let mut subjects = BTreeSet::new();
+        for (idx, line) in lines {
+            let bad = |what: String| CoreError::Codec(format!("line {}: {what}", idx + 1));
+            let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
+            let [sample, subject, sex] = columns.map(|c| fields.get(c).copied().unwrap_or(""));
+            if sample.is_empty() {
+                return Err(bad("empty sample name".to_owned()));
+            }
+            let subject = subject
+                .parse()
+                .map(GlobalSubjectId)
+                .map_err(|_| bad(format!("invalid subject_id {subject:?}")))?;
+            let karyotype = match sex {
+                "M" | "m" => SexKaryotype::XY,
+                "F" | "f" => SexKaryotype::XX,
+                s if s.eq_ignore_ascii_case("unknown") => SexKaryotype::Unknown,
+                other => {
+                    return Err(bad(format!(
+                        "invalid sex {other:?} (expected M, F or unknown)"
+                    )));
+                }
+            };
+            if !subjects.insert(subject) {
+                return Err(bad(format!("subject {} is listed twice", subject.0)));
+            }
+            if rows
+                .insert(sample.to_owned(), (subject, karyotype))
+                .is_some()
+            {
+                return Err(bad(format!("sample {sample:?} is listed twice")));
+            }
+        }
+        Ok(Self { rows })
+    }
+
+    /// Subject per sample name, for the parsers.
+    #[must_use]
+    pub fn subjects(&self) -> BTreeMap<String, GlobalSubjectId> {
+        self.rows
+            .iter()
+            .map(|(name, &(subject, _))| (name.clone(), subject))
+            .collect()
+    }
+
+    fn check_matches(&self, planned: &[PlannedCallset]) -> Result<(), CoreError> {
+        let present: BTreeSet<&str> = planned.iter().map(|p| p.sample.as_str()).collect();
+        let absent: Vec<&str> = self
+            .rows
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !present.contains(name))
+            .collect();
+        if !absent.is_empty() {
+            return Err(CoreError::Codec(format!(
+                "--samples lists samples that are not in the input: {}",
+                absent.join(", ")
+            )));
+        }
+        let unmapped: Vec<&str> = present
+            .into_iter()
+            .filter(|name| !self.rows.contains_key(*name))
+            .collect();
+        if !unmapped.is_empty() {
+            return Err(CoreError::Codec(format!(
+                "input samples without a --samples row: {}",
+                unmapped.join(", ")
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Fails if any planned callset could not be stored, so that no part of the batch is.
+///
+/// # Errors
+/// Returns [`CoreError::CryptoShredded`] for an erased subject and [`CoreError::Storage`] or
+/// [`CoreError::Codec`] for used, repeated or unmapped identifiers.
+pub fn check_new_callsets(
+    engine: &WarptileEngine,
+    map: Option<&SampleMap>,
+    planned: &[PlannedCallset],
+    modality: ModalitySlot,
+    partition: PartitionKind,
+) -> Result<(), CoreError> {
+    if let Some(map) = map {
+        map.check_matches(planned)?;
+    }
+    let taken: BTreeMap<GlobalSubjectId, CallsetId> = engine
+        .callsets()
+        .filter(|(_, c)| {
+            c.status == CallsetStatus::Active && c.modality == modality && c.partition == partition
+        })
+        .map(|(&id, c)| (c.subject, id))
+        .collect();
+    let mut callsets = BTreeSet::new();
+    let mut subjects = BTreeSet::new();
+    for p in planned {
+        if engine
+            .staged_snapshot()
+            .shredded_subjects
+            .contains(&p.subject)
+        {
+            return Err(CoreError::CryptoShredded(p.subject));
+        }
+        p.subject.stripe_id()?;
+        if engine.callset(p.callset).is_some() || !callsets.insert(p.callset) {
+            return Err(CoreError::Storage(format!(
+                "callset {} (sample {}) is already registered; nothing was ingested",
+                p.callset.0, p.sample
+            )));
+        }
+        if let Some(active) = taken.get(&p.subject) {
+            return Err(CoreError::Storage(format!(
+                "active {partition:?} callset {} already exists for subject {} (sample {}) modality {modality:?}; use replace; nothing was ingested",
+                active.0, p.subject.0, p.sample
+            )));
+        }
+        if !subjects.insert(p.subject) {
+            return Err(CoreError::Storage(format!(
+                "subject {} is assigned to more than one input sample; nothing was ingested",
+                p.subject.0
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Registers the planned samples in `meta` and their karyotypes in `engine`. An unknown karyotype
+/// never overwrites one registered by an earlier ingest.
+pub fn register_samples(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    map: Option<&SampleMap>,
+    default_karyotype: SexKaryotype,
+    planned: &[PlannedCallset],
+) {
+    for p in planned {
+        let given = map
+            .and_then(|m| m.rows.get(&p.sample))
+            .map_or(default_karyotype, |&(_, karyotype)| karyotype);
+        let known = engine.subject_karyotype(p.subject);
+        let karyotype = if given == SexKaryotype::Unknown {
+            known
+        } else {
+            given
+        };
+        if karyotype != known {
+            engine.register_subject_karyotype(p.subject, karyotype);
+        }
+        meta.register_sample(p.subject.0, &p.sample, karyotype);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_map_reads_named_columns_and_rejects_bad_rows() {
+        let map = SampleMap::parse("#sex\tsample\tsubject_id\nM\ta\t7\nunknown\tb\t3\nF\tc\t4\n")
+            .unwrap();
+        assert_eq!(
+            map.rows.get("a"),
+            Some(&(GlobalSubjectId(7), SexKaryotype::XY))
+        );
+        assert_eq!(
+            map.rows.get("c"),
+            Some(&(GlobalSubjectId(4), SexKaryotype::XX))
+        );
+        for bad in [
+            "",
+            "sample\tsubject_id\na\t1\n",
+            "sample\tsubject_id\tsex\na\t1\tmale?\n",
+            "sample\tsubject_id\tsex\na\tx\tM\n",
+            "sample\tsubject_id\tsex\na\t1\tM\na\t2\tM\n",
+            "sample\tsubject_id\tsex\na\t1\tM\nb\t1\tM\n",
+        ] {
+            assert!(SampleMap::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+}

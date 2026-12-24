@@ -1,0 +1,155 @@
+//! Opening a store for reading, querying or writing.
+
+use std::sync::Arc;
+
+use warptile_capsule::FileEnvelopeKeyring;
+use warptile_catalog::{EngineConfig, ManifestManager, ManifestSnapshot, StoreUri, WarptileEngine};
+use warptile_core::{CoreError, EnvelopeCryptor, StorageProfile};
+
+use crate::args::StoreAccessArgs;
+use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
+use crate::store_meta::StoreMeta;
+
+fn no_store(access: &StoreAccessArgs) -> CoreError {
+    CoreError::NotFound(format!(
+        "no Warptile store at {}; check the path or create one with `warptile init`",
+        access.store
+    ))
+}
+
+/// Opening an object store creates a missing local directory, so look first.
+fn require_local_dir(access: &StoreAccessArgs) -> Result<(), CoreError> {
+    match StoreUri::parse(&access.store)? {
+        StoreUri::Local(path) if !path.is_dir() => Err(no_store(access)),
+        StoreUri::Local(_) | StoreUri::Gcs { .. } => Ok(()),
+    }
+}
+
+/// Latest committed manifest of the store, or `None` when there is no store. Creates nothing.
+///
+/// # Errors
+/// Returns storage and decoding errors.
+pub async fn existing_manifest(
+    access: &StoreAccessArgs,
+) -> Result<Option<ManifestSnapshot>, CoreError> {
+    if require_local_dir(access).is_err() {
+        return Ok(None);
+    }
+    let (_store, kv) = StoreUri::parse(&access.store)?.build_store_and_kv()?;
+    ManifestManager::new(kv, "").load_latest().await
+}
+
+/// Fails with [`CoreError::NotFound`] unless the store exists. Commands that change a store call
+/// this before taking the write lock, which would create the directory.
+///
+/// # Errors
+/// Returns [`CoreError::NotFound`], or storage and decoding errors.
+pub async fn require_store(access: &StoreAccessArgs) -> Result<(), CoreError> {
+    existing_manifest(access)
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| no_store(access))
+}
+
+/// Return tuple when opening a local Warptile store (`engine`, `sidecar_meta`, `optional_keyring`).
+pub type OpenedStore = (WarptileEngine, StoreMeta, Option<Arc<FileEnvelopeKeyring>>);
+
+/// Opens a [`WarptileEngine`], [`StoreMeta`], and persistent [`FileEnvelopeKeyring`] for a
+/// mutating CLI operation (local path, `file://`, or `gs://`).
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    open_store_for_write_mode(access, false, None).await
+}
+
+/// Like [`open_store_for_write`], for a bulk load or with a storage profile override.
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_write_mode(
+    access: &StoreAccessArgs,
+    bulk_load: bool,
+    profile_override: Option<StorageProfile>,
+) -> Result<OpenedStore, CoreError> {
+    let state_root = access.local_state_root()?;
+    let meta = StoreMeta::load_or_init(&state_root)?;
+    let config = EngineConfig {
+        contig_kinds: meta.contigs.ploidy_kind_map(),
+        durable_wal: !bulk_load,
+        max_wal_bytes: if bulk_load {
+            u64::MAX
+        } else {
+            EngineConfig::default().max_wal_bytes
+        },
+        max_shard_entries: if bulk_load {
+            usize::MAX
+        } else {
+            EngineConfig::default().max_shard_entries
+        },
+        ..EngineConfig::default()
+    };
+    let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    let effective_profile = profile_override.unwrap_or_else(|| engine.storage_profile());
+    let keyring = if effective_profile.is_locus_only() && access.keyring.is_none() {
+        open_keyring_for_read(access)?
+    } else {
+        open_keyring_for_write(access)?
+    };
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
+    Ok((engine, meta, keyring))
+}
+
+/// Opens a [`WarptileEngine`], minimal [`StoreMeta`] (`contigs.json` only; alleles, headers, and
+/// samples are lazily loaded on demand), and existing [`FileEnvelopeKeyring`] (if present) for a
+/// read-only CLI operation (local path, `file://`, or `gs://`).
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    require_store(access).await?;
+    let state_root = access.local_state_root()?;
+    let meta = StoreMeta::load_minimal(&state_root)?;
+    let keyring = open_keyring_for_read(access)?;
+    let config = EngineConfig {
+        contig_kinds: meta.contigs.ploidy_kind_map(),
+        ..EngineConfig::default()
+    };
+    let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
+    Ok((engine, meta, keyring))
+}
+
+/// Opens a read-only query handle via [`WarptileEngine::open_readonly_uri`] (skipping `cs/`,
+/// `pack/`, and `wal/` discovery) plus minimal [`StoreMeta`] (`contigs.json` only).
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_query(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    require_local_dir(access)?;
+    let state_root = access.local_state_root()?;
+    let meta = StoreMeta::load_minimal(&state_root)?;
+    let keyring = open_keyring_for_read(access)?;
+    let config = EngineConfig {
+        contig_kinds: meta.contigs.ploidy_kind_map(),
+        ..EngineConfig::default()
+    };
+    let parsed_uri = warptile_catalog::StoreUri::parse(&access.store)?;
+    let mut engine = WarptileEngine::open_readonly_uri(&parsed_uri, config)
+        .await
+        .map_err(|e| match e {
+            CoreError::NotFound(_) => no_store(access),
+            other => other,
+        })?;
+    if let Some(ref kr) = keyring {
+        let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
+        engine.set_cryptor(Some(dyn_cryptor));
+    }
+    Ok((engine, meta, keyring))
+}

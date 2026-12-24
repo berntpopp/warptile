@@ -7,24 +7,20 @@
 //! objects via `PutMode::Create`, invalidates stale cache entries, and commits an atomic MVCC CAS
 //! manifest snapshot — avoiding full `Fact` re-extraction and `BTreeMap` compaction overhead.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use croaring::Bitmap;
-use object_store::path::Path;
-use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
+use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
-use warptile_core::{
-    AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, SubjectStripeId, WindowId,
-};
-use warptile_stripe::SuperTile;
+use warptile_core::{AlleleUid, CoreError, LocalSubjectId, SubjectStripeId, WindowId};
+use warptile_stripe::{BoundaryIndex, SuperTile};
 
-use crate::compactor::CompactionOptions;
 use crate::engine::{DATA_PREFIX, WarptileEngine, fetch};
 use crate::engine_commit::StagedStripeCompaction;
-use crate::frame::{fresh_object_uid, len_u64, put_create_bytes, store_err};
+use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::StripeStateRef;
 use crate::memwal::{CATALOG_WINDOW, WalRecord};
 use crate::tile_codec::{TileAuxData, fresh_wtl_object_key};
@@ -212,71 +208,13 @@ pub(crate) async fn shred_and_scrub_stripe_inplace(
         uploaded_tiles: uploaded_refs,
         removed_windows,
     };
-    engine.flush_with_compactions(&[staged]).await?;
+    engine.flush_with_compactions(&[staged], None).await?;
 
     for old_key in old_keys_to_invalidate {
         engine.tile_cache.invalidate(&old_key);
     }
 
     Ok(pruned_set.into_iter().collect())
-}
-
-impl WarptileEngine {
-    pub(crate) async fn shred_and_scrub_subject_impl(
-        &mut self,
-        subject: GlobalSubjectId,
-    ) -> Result<ShredScrubReport, CoreError> {
-        let newly_shredded = self.shred_subject(subject)?;
-        let stripe = subject.stripe_id()?;
-        let local = subject.local_id();
-        let pruned_alleles = if can_scrub_stripe_inplace(self, stripe) {
-            shred_and_scrub_stripe_inplace(self, stripe, local).await?
-        } else if self.vectors.contains_key(&stripe) {
-            let _ = self
-                .compact_stripe(stripe, CompactionOptions { force: true })
-                .await?;
-            Vec::new()
-        } else {
-            self.flush().await?;
-            Vec::new()
-        };
-        let gc_deleted_objects = self.gc_unreferenced_objects().await?;
-        Ok(ShredScrubReport {
-            newly_shredded,
-            pruned_alleles,
-            gc_deleted_objects,
-        })
-    }
-
-    /// Executes [`Self::shred_subject`], immediately scrubs `subject` from its stripe's `.wtl`
-    /// Super-Tiles (using bounded 2-window in-place scrubbing when no pending WAL deltas exist,
-    /// or full stripe compaction otherwise), commits a clean manifest snapshot, runs
-    /// [`Self::gc_unreferenced_objects`], and returns a [`ShredScrubReport`] including the exact
-    /// `gc_deleted_objects` count (avoiding a redundant second GC scan by callers).
-    ///
-    /// # Errors
-    /// Propagates shred, scrub/compaction, manifest commit, or GC errors.
-    pub async fn shred_and_scrub_subject_detailed(
-        &mut self,
-        subject: GlobalSubjectId,
-    ) -> Result<ShredScrubReport, CoreError> {
-        self.shred_and_scrub_subject_impl(subject).await
-    }
-
-    /// Executes [`Self::shred_subject`], immediately scrubs `subject` from its stripe's `.wtl`
-    /// Super-Tiles (using the direct in-place `.wtl` scrubber when no pending WAL deltas exist,
-    /// or full stripe compaction otherwise), commits a clean manifest snapshot, runs
-    /// [`Self::gc_unreferenced_objects`], and returns `(newly_shredded, pruned_alleles)`.
-    ///
-    /// # Errors
-    /// Propagates shred, scrub/compaction, manifest commit, or GC errors.
-    pub async fn shred_and_scrub_subject_with_report(
-        &mut self,
-        subject: GlobalSubjectId,
-    ) -> Result<(bool, Vec<AlleleUid>), CoreError> {
-        let report = self.shred_and_scrub_subject_impl(subject).await?;
-        Ok((report.newly_shredded, report.pruned_alleles))
-    }
 }
 
 fn tile_is_empty(tile: &SuperTile, aux: Option<&TileAuxData>) -> bool {
@@ -298,32 +236,44 @@ fn tile_is_empty(tile: &SuperTile, aux: Option<&TileAuxData>) -> bool {
     })
 }
 
-fn restore_surviving_witness_alleles(
+/// Re-adds alleles that surviving witnesses still need and drops boundary surrogates whose allele
+/// no surviving fact refers to (it may have been carried only by the shredded subject).
+fn rebuild_scrubbed_tile(
     tile: SuperTile,
+    star_origins: &BTreeSet<AlleleUid>,
     pruned_alleles: &mut Vec<AlleleUid>,
 ) -> Result<SuperTile, CoreError> {
-    let mut missing: Vec<(AlleleUid, u32)> = Vec::new();
+    let mut missing: BTreeMap<AlleleUid, u32> = BTreeMap::new();
     for sec in tile.sections() {
         for w in &sec.witnesses {
             if tile.allele_index(&w.witness.allele_uid).is_none() {
-                missing.push((w.witness.allele_uid, w.witness.pos_0based));
+                missing.insert(w.witness.allele_uid, w.witness.pos_0based);
             }
         }
     }
-    if missing.is_empty() {
+    let surrogates: Vec<_> = tile
+        .boundary()
+        .surrogates()
+        .iter()
+        .filter(|s| {
+            tile.allele_index(&s.allele_uid).is_some()
+                || missing.contains_key(&s.allele_uid)
+                || star_origins.contains(&s.allele_uid)
+        })
+        .copied()
+        .collect();
+    if missing.is_empty() && surrogates.len() == tile.boundary().len() {
         return Ok(tile);
     }
     let mut builder = warptile_stripe::SuperTileBuilder::new(tile.id());
-    if !tile.boundary().is_empty() {
-        builder.set_boundary(tile.boundary().clone())?;
+    if !surrogates.is_empty() {
+        builder.set_boundary(BoundaryIndex::build(tile.id().window, surrogates)?)?;
     }
     for allele in tile.alleles() {
         builder.add_allele(allele.uid, allele.pos_0based)?;
     }
-    let mut restored_set: BTreeSet<AlleleUid> = BTreeSet::new();
-    for (uid, pos) in missing {
+    for (&uid, &pos) in &missing {
         builder.add_allele(uid, pos)?;
-        restored_set.insert(uid);
     }
     for sec in tile.sections() {
         builder.add_section(sec.clone(), &warptile_core::AssayScope::FullGenome)?;
@@ -331,7 +281,7 @@ fn restore_surviving_witness_alleles(
     for som in tile.somatic() {
         builder.add_somatic(som.clone())?;
     }
-    pruned_alleles.retain(|uid| !restored_set.contains(uid));
+    pruned_alleles.retain(|uid| !missing.contains_key(uid));
     builder.build()
 }
 
@@ -346,7 +296,6 @@ fn scrub_one_loaded_tile(
     let mut tile = SuperTile::decode_wire(&loaded.raw_wtl)?;
     drop(loaded.raw_wtl);
     let mut report = tile.scrub_subjects(shred_bm)?;
-    tile = restore_surviving_witness_alleles(tile, &mut report.pruned_alleles)?;
 
     let scrubbed_aux = match loaded.raw_aux {
         Some(raw) if !skip_aux => {
@@ -364,6 +313,11 @@ fn scrub_one_loaded_tile(
         }
         _ => None,
     };
+    let star_origins = scrubbed_aux
+        .iter()
+        .flat_map(|aux| aux.star_facts.iter().map(|s| s.origin_allele))
+        .collect();
+    tile = rebuild_scrubbed_tile(tile, &star_origins, &mut report.pruned_alleles)?;
 
     if tile_is_empty(&tile, scrubbed_aux.as_ref()) {
         return Ok(ScrubbedWindow::Removed {
@@ -512,7 +466,7 @@ async fn upload_scrubbed_tiles_concurrent(
         }
         let store_ref = Arc::clone(store);
         join_set.spawn(async move {
-            put_create_shared_bytes(&store_ref, &item.state_ref.object_key, item.wtl_bytes).await?;
+            put_create_bytes(&store_ref, &item.state_ref.object_key, item.wtl_bytes).await?;
             if let (Some(aux_key), Some(aux_bytes)) =
                 (&item.state_ref.aux_column_key, item.aux_col_bytes)
             {
@@ -553,27 +507,5 @@ async fn collect_one_upload(
                 "scrub tile upload task failed: {join_err}"
             )))
         }
-    }
-}
-
-async fn put_create_shared_bytes(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    bytes: Bytes,
-) -> Result<(), CoreError> {
-    match store
-        .put_opts(
-            &Path::from(key),
-            PutPayload::from(bytes),
-            PutOptions::from(PutMode::Create),
-        )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(object_store::Error::AlreadyExists { .. }) => Err(CoreError::CasConflict {
-            expected: 0,
-            actual: 1,
-        }),
-        Err(e) => Err(store_err(&e)),
     }
 }

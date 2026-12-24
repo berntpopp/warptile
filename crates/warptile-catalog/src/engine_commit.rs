@@ -1,27 +1,29 @@
-//! Copy-on-write `flush()`, post-CAS in-memory mutation, and `gc_unreferenced_objects()` on
-//! [`WarptileEngine`]. Stripe-disjoint CAS conflict rebase lives in [`crate::engine_rebase`].
+//! Copy-on-write `flush()` on [`WarptileEngine`]: stage the complete next state, commit it with one
+//! compare-and-swap, then switch the in-memory state over. Stripe-disjoint rebase lives in
+//! [`crate::engine_rebase`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use warptile_core::{
-    AlleleUid, BlobPackId, ConsequenceClass, ConsequenceSet, CoreError, SubjectStripeId, WindowId,
+    AlleleUid, ConsequenceClass, ConsequenceSet, CoreError, SexKaryotype, SubjectStripeId, WindowId,
 };
 use warptile_stripe::AlleleAnnotationTable;
 
-use crate::blob_pack::BlobPackDescriptor;
+use crate::blob_pack::{BlobPackBuilder, BlobPackDescriptor};
 use crate::deletion_vectors::{EncodedVector, StripeMvccVector};
-use crate::engine::{DATA_PREFIX, WarptileEngine, load_vectors};
+use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::engine_rebase::{collect_referenced_keys, partition_obsolete_segments};
-use crate::frame::{fresh_object_uid, len_u64, put_create_bytes, store_err};
+use crate::frame::{delete_objects, fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::{
-    AnnotationTableRef, ManifestSnapshot, StripeStateRef, StripeVectorRecord, VectorRef,
+    AnnotationTableRef, CallsetDescriptor, HeaderTemplateEntry, ManifestSnapshot, StripeStateRef,
+    StripeVectorRecord, VectorRef,
 };
 use crate::manifest_manager::jittered_backoff;
-use crate::memwal::{ShardedMemWal, WINDOW_GLOBAL_STRIPE, WalSegmentRef};
-use crate::partitions::CatalogPartitions;
+use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalEntry, WalSegmentRef};
+use crate::memwal_segment::{fetch_segments, is_segment_key, write_segment};
+use crate::partitions::{CatalogPartitions, DirtyPartitions};
 
 /// Pre-uploaded immutable artifacts for a batch of compacted stripes, applied atomically in one CAS.
 pub(crate) struct StagedStripeCompaction {
@@ -33,211 +35,247 @@ pub(crate) struct StagedStripeCompaction {
     pub(crate) removed_windows: Vec<WindowId>,
 }
 
-struct BuiltAnnotation {
+pub(crate) struct BuiltAnnotation {
     reference: AnnotationTableRef,
     table: Arc<AlleleAnnotationTable>,
 }
 
+/// Registrations of a bulk load, applied to the commit candidate only, so that a failed commit
+/// leaves no trace in the engine.
+#[derive(Debug)]
+pub(crate) struct BulkRegistration {
+    pub(crate) sealed_packs: Vec<BlobPackDescriptor>,
+    pub(crate) callsets: Vec<CallsetDescriptor>,
+    pub(crate) karyotype: SexKaryotype,
+}
+
+impl BulkRegistration {
+    fn apply(
+        &self,
+        snap: &mut ManifestSnapshot,
+        parts: &mut CatalogPartitions,
+        dirty: &mut DirtyPartitions,
+    ) {
+        for desc in &self.sealed_packs {
+            parts.insert_pack(desc.clone(), dirty);
+        }
+        for desc in &self.callsets {
+            if let Some(digest) = desc.header_template_sha256 {
+                snap.header_templates
+                    .entry(digest)
+                    .and_modify(|e| e.ref_count = e.ref_count.saturating_add(1))
+                    .or_insert(HeaderTemplateEntry {
+                        first_callset: desc.callset_id,
+                        ref_count: 1,
+                    });
+            }
+            parts.upsert_callset(desc.clone(), dirty);
+            if self.karyotype != SexKaryotype::Unknown {
+                parts.set_karyotype(desc.subject, self.karyotype, dirty);
+            }
+        }
+    }
+}
+
+/// A complete catalog state that is ready to be committed.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedCommit {
+    pub(crate) snap: ManifestSnapshot,
+    pub(crate) parts: CatalogPartitions,
+    pub(crate) dirty: DirtyPartitions,
+    pub(crate) vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
+    /// Keys of WAL segments whose entries are already in this engine's memory.
+    pub(crate) own_segments: BTreeSet<String>,
+}
+
 impl WarptileEngine {
     /// Seals the open `.blob` pack, persists pending `MemWAL` entries, dirty `.wtl.ann` annotation
-    /// tables, and dirty MVCC vectors via `PutMode::Create`, and commits a new snapshot with
-    /// stripe-disjoint CAS rebase — mutating in-memory `wal` and dirty sets **only after** CAS succeeds.
+    /// tables, and dirty MVCC vectors via `PutMode::Create`, and commits a new snapshot — mutating
+    /// in-memory state **only after** the commit succeeds.
+    ///
+    /// An engine without durable WAL rebases onto snapshots that touched other stripes. An engine
+    /// that claimed the store never rebases: a newer snapshot means it was fenced off.
     ///
     /// # Errors
-    /// Returns storage errors or [`CoreError::CasConflict`] on non-rebaseable write-write conflicts.
+    /// Returns storage errors, [`CoreError::CasConflict`] on non-rebaseable write-write conflicts,
+    /// or [`CoreError::Storage`] if another writer took over the store.
     pub async fn flush(&mut self) -> Result<Arc<ManifestSnapshot>, CoreError> {
-        self.flush_with_compactions(&[]).await
+        self.flush_with_compactions(&[], None).await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "atomic two-phase copy-on-write stage -> CAS rebase -> commit"
-    )]
-    pub(crate) async fn flush_with_compactions(
-        &mut self,
+    /// Uploads the pending `MemWAL` entries that `compactions` do not fold, as a segment that is
+    /// live only once the manifest references it.
+    async fn stage_pending_segment(
+        &self,
         compactions: &[StagedStripeCompaction],
-    ) -> Result<Arc<ManifestSnapshot>, CoreError> {
-        let mut staged_seal: Option<BlobPackDescriptor> = self.packs.stage_seal_open().await?;
-
-        let compacted_folded: BTreeMap<SubjectStripeId, u64> = compactions
+    ) -> Result<Option<WalSegmentRef>, CoreError> {
+        let folded: BTreeMap<SubjectStripeId, u64> = compactions
             .iter()
             .map(|c| (c.stripe, c.folded_lsn))
             .collect();
-        let mut next_seg_id = self.staged.next_wal_segment;
-        let pending_entries: Vec<_> = self
+        let pending: Vec<_> = self
             .wal
             .pending()
             .into_iter()
             .filter(|e| {
-                if e.shard.stripe == WINDOW_GLOBAL_STRIPE {
-                    return false;
-                }
-                compacted_folded
-                    .get(&e.shard.stripe)
-                    .is_none_or(|&folded| e.lsn > folded)
+                e.shard.stripe != WINDOW_GLOBAL_STRIPE
+                    && folded.get(&e.shard.stripe).is_none_or(|&lsn| e.lsn > lsn)
             })
-            .cloned()
             .collect();
-        let staged_wal_seg: Option<(WalSegmentRef, u64)> = if pending_entries.is_empty() {
-            None
-        } else {
-            let refs: Vec<&_> = pending_entries.iter().collect();
-            let first_lsn = pending_entries.first().map_or(0, |e| e.lsn);
-            let last_lsn = pending_entries.last().map_or(0, |e| e.lsn);
-            let stripes = pending_entries.iter().map(|e| e.shard.stripe).collect();
-            let raw = crate::memwal::encode_segment(next_seg_id, &refs)?;
-            let object_key = crate::memwal::fresh_segment_key(DATA_PREFIX, next_seg_id)?;
-            let byte_len = len_u64(raw.len(), "WAL segment length")?;
-            let entry_count = crate::frame::len_u32(pending_entries.len(), "WAL entry count")?;
-            put_create_bytes(&self.store, &object_key, raw).await?;
-            let seg = WalSegmentRef {
-                segment_id: next_seg_id,
-                object_key,
-                first_lsn,
-                last_lsn,
-                entry_count,
-                stripes,
-                byte_len,
-            };
-            next_seg_id = next_seg_id.saturating_add(1);
-            Some((seg, last_lsn))
-        };
+        let segment_id = self.staged.next_wal_segment;
+        write_segment(&self.store, DATA_PREFIX, segment_id, None, &pending).await
+    }
 
-        let built_annotations = self.stage_dirty_annotations().await?;
+    /// Builds the complete next catalog state without touching the engine.
+    async fn stage_commit(
+        &self,
+        compactions: &[StagedStripeCompaction],
+        bulk: Option<&BulkRegistration>,
+        staged_seal: Option<&BlobPackDescriptor>,
+        annotations: &BTreeMap<WindowId, Option<BuiltAnnotation>>,
+    ) -> Result<StagedCommit, CoreError> {
+        let mut vectors = self.vectors.clone();
+        let mut parts = self.partitions.clone();
+        let mut dirty = self.dirty_partitions.clone();
+        let mut dirty_vectors = self.dirty_vectors.clone();
+        let mut snap = self.staged.clone();
 
-        let mut cow_vectors = self.vectors.clone();
-        let mut cow_parts = self.partitions.clone();
-        let mut cow_dirty = self.dirty_partitions.clone();
-        let mut cow_dirty_vecs = self.dirty_vectors.clone();
-        let mut cow_snap = self.staged.clone();
-
-        if let Some(ref sealed) = staged_seal {
-            cow_parts.insert_pack(sealed.clone(), &mut cow_dirty);
+        if let Some(bulk) = bulk {
+            bulk.apply(&mut snap, &mut parts, &mut dirty);
         }
-        if let Some((ref seg, _)) = staged_wal_seg {
-            cow_snap.wal_segments.push(seg.clone());
-            cow_snap.next_wal_segment = next_seg_id;
+        if let Some(redactions) = &self.redactions {
+            redactions.apply(&mut snap, &mut parts, &mut dirty);
+        }
+        if let Some(sealed) = staged_seal {
+            parts.insert_pack(sealed.clone(), &mut dirty);
+        }
+        if let Some(seg) = self.stage_pending_segment(compactions).await? {
+            snap.next_wal_segment = seg.segment_id.saturating_add(1);
+            snap.wal_segments.push(seg);
         }
         for comp in compactions {
-            cow_vectors.insert(comp.stripe, comp.purged_vector.clone());
-            cow_dirty_vecs.insert(comp.stripe);
-            cow_dirty.touched_stripes.insert(comp.stripe);
-            for &rem_win in &comp.removed_windows {
-                cow_parts.set_tile_stripe(rem_win, comp.stripe, None, &mut cow_dirty);
+            vectors.insert(comp.stripe, comp.purged_vector.clone());
+            dirty_vectors.insert(comp.stripe);
+            dirty.touched_stripes.insert(comp.stripe);
+            for &window in &comp.removed_windows {
+                parts.set_tile_stripe(window, comp.stripe, None, &mut dirty);
             }
-            for (win, sref) in &comp.uploaded_tiles {
-                cow_parts.set_tile_stripe(*win, comp.stripe, Some(sref.clone()), &mut cow_dirty);
+            for (window, sref) in &comp.uploaded_tiles {
+                parts.set_tile_stripe(*window, comp.stripe, Some(sref.clone()), &mut dirty);
             }
         }
-        for (&window, built) in &built_annotations {
+        for (&window, built) in annotations {
             if let Some(b) = built {
-                cow_parts.annotations.insert(window, b.reference.clone());
+                parts.annotations.insert(window, b.reference.clone());
             } else {
-                cow_parts.annotations.remove(&window);
+                parts.annotations.remove(&window);
             }
-            cow_dirty.ann_windows.insert(window);
+            dirty.ann_windows.insert(window);
         }
-
-        let staged_vec_refs = self
-            .stage_vector_records(&cow_vectors, &cow_parts, &cow_dirty_vecs, compactions)
+        let records = self
+            .stage_vector_records(&vectors, &parts, &dirty_vectors, compactions)
             .await?;
-        for (stripe, rec) in &staged_vec_refs {
-            cow_parts.stripe_vectors.insert(*stripe, rec.clone());
-            cow_dirty.vec_stripes.insert(*stripe);
-            cow_dirty.touched_stripes.insert(*stripe);
+        for (stripe, rec) in records {
+            parts.stripe_vectors.insert(stripe, rec);
+            dirty.vec_stripes.insert(stripe);
+            dirty.touched_stripes.insert(stripe);
         }
 
-        let wal_head_lsn = self.wal.last_lsn();
-        cow_snap.window_global_folded_lsn = wal_head_lsn;
-        cow_snap.last_lsn = cow_snap.last_lsn.max(wal_head_lsn);
-        let (_, live_segs) = partition_obsolete_segments(&cow_snap, &cow_parts);
-        cow_snap.wal_segments = live_segs;
+        let head_lsn = self.wal.last_lsn();
+        snap.window_global_folded_lsn = head_lsn;
+        snap.last_lsn = snap.last_lsn.max(head_lsn);
+        snap.wal_segments = partition_obsolete_segments(&snap, &parts).1;
+        let own_segments = snap
+            .wal_segments
+            .iter()
+            .map(|s| s.object_key.clone())
+            .collect();
+        Ok(StagedCommit {
+            snap,
+            parts,
+            dirty,
+            vectors,
+            own_segments,
+        })
+    }
+
+    pub(crate) async fn flush_with_compactions(
+        &mut self,
+        compactions: &[StagedStripeCompaction],
+        bulk: Option<&BulkRegistration>,
+    ) -> Result<Arc<ManifestSnapshot>, CoreError> {
+        if self.writer.lost {
+            return Err(self.lost_store_err());
+        }
+        if self.committed.wal_open {
+            // Unreferenced segments may exist; own the tail before committing past it.
+            self.ensure_writer().await?;
+        }
+        let open_pack = self.packs.open_builder().map(BlobPackBuilder::pack_id);
+        let staged_seal = match (open_pack, bulk) {
+            // The bulk load continued a copy of the open pack and sealed it.
+            (Some(id), Some(bulk)) if bulk.sealed_packs.iter().any(|d| d.pack_id == id) => None,
+            _ => self.packs.stage_seal_open().await?,
+        };
+        let annotations = self.stage_dirty_annotations().await?;
+        let cow = self
+            .stage_commit(compactions, bulk, staged_seal.as_ref(), &annotations)
+            .await?;
+
+        let mut old_refs = BTreeSet::new();
+        collect_referenced_keys(&self.committed, &self.committed_partitions, &mut old_refs);
 
         let base_seq = self.committed.seq;
         let mut last_err = CoreError::CasConflict {
             expected: base_seq.0,
             actual: base_seq.0,
         };
-        let mut pack_rebind: Option<(BlobPackId, BlobPackDescriptor)> = None;
-
         for attempt in 0..=self.config.commit_retries {
             if attempt > 0 {
                 tokio::time::sleep(jittered_backoff(attempt - 1)).await;
             }
-            let latest_snap = self
+            let latest = self
                 .manifests
                 .load_latest()
                 .await?
                 .ok_or_else(|| CoreError::NotFound("manifest disappeared".to_owned()))?;
-
-            let rebased = latest_snap.seq != base_seq;
-            let (target_seq, mut cand_snap, mut cand_parts, cand_dirty) = if rebased {
-                let fresh_parts =
-                    CatalogPartitions::load(&self.manifests, &latest_snap.partitions).await?;
-                self.rebase_onto_fresh(
-                    &latest_snap,
-                    &fresh_parts,
-                    &cow_snap,
-                    &cow_parts,
-                    &cow_dirty,
-                    &mut staged_seal,
-                    &mut pack_rebind,
-                )
-                .await?
+            let rebased = latest.seq != base_seq;
+            if rebased && (self.writer.claimed || latest.wal_open) {
+                return Err(self.lost_store_err());
+            }
+            let mut cand = if rebased {
+                self.rebase_onto_fresh(&latest, &cow).await?
             } else {
-                (
-                    base_seq,
-                    cow_snap.clone(),
-                    cow_parts.clone(),
-                    cow_dirty.clone(),
-                )
+                cow.clone()
             };
+            // Read everything the new state needs now: after the commit nothing may fail.
+            let foreign_wal = self.load_foreign_wal(&cand).await?;
 
-            cand_parts.rebuild_subject_index();
-            cand_snap.partitions = cand_parts
-                .write_dirty_to_kv(&self.manifests, &cand_snap.partitions, &cand_dirty)
+            cand.parts.rebuild_subject_index();
+            cand.snap.partitions = cand
+                .parts
+                .write_dirty_to_kv(&self.manifests, &cand.snap.partitions, &cand.dirty)
                 .await?;
-            cand_snap.counts = cand_parts.counts();
+            cand.snap.counts = cand.parts.counts();
+            cand.snap.wal_open = self.writer.claimed && self.config.durable_wal;
 
-            match self.manifests.commit(target_seq, cand_snap).await {
-                Ok(committed_snap) => {
-                    if let Some((old_pid, ref new_desc)) = pack_rebind {
-                        self.wal.rebind_pack_id(old_pid, new_desc.pack_id);
-                    }
-                    if let Some(sealed_desc) = staged_seal {
-                        let pid = sealed_desc.pack_id;
-                        self.packs.commit_staged_seal(sealed_desc);
-                        self.wal.clear_sealed_capsule_journals(pid);
-                    }
-                    for desc in cand_parts.blob_packs.values() {
-                        self.packs.register_descriptor(desc.clone());
-                    }
-                    let durable_lsn = staged_wal_seg
-                        .map_or(wal_head_lsn, |(_, seg_lsn)| seg_lsn.max(wal_head_lsn));
-                    self.wal.mark_durable(durable_lsn);
-                    self.wal
-                        .evict_stripe_up_to(WINDOW_GLOBAL_STRIPE, wal_head_lsn);
-                    for comp in compactions {
-                        self.wal.evict_stripe_up_to(comp.stripe, comp.folded_lsn);
-                    }
-                    for (win, built) in built_annotations {
-                        if let Some(b) = built {
-                            self.tile_cache
-                                .put_annotation(b.reference.object_key, b.table);
-                        }
-                        self.staged_annotations.remove(&win);
-                    }
-                    if rebased {
-                        self.vectors = load_vectors(&self.store, &cand_parts).await?;
-                    } else {
-                        self.vectors = cow_vectors;
-                    }
-                    self.dirty_vectors.clear();
-                    self.dirty_partitions.clear();
-                    self.committed_partitions = cand_parts.clone();
-                    self.partitions = cand_parts;
-                    self.committed = Arc::new(committed_snap.clone());
-                    self.staged = committed_snap;
+            let mut new_refs = BTreeSet::new();
+            collect_referenced_keys(&cand.snap, &cand.parts, &mut new_refs);
+            self.verify_objects_exist(new_refs.difference(&old_refs))
+                .await?;
+
+            match self.manifests.commit(latest.seq, cand.snap).await {
+                Ok(snap) => {
+                    old_refs.extend(
+                        self.staged
+                            .wal_segments
+                            .iter()
+                            .map(|s| s.object_key.clone()),
+                    );
+                    let dropped = old_refs.difference(&new_refs).cloned().collect();
+                    let next = StagedCommit { snap, ..cand };
+                    self.install_commit(next, compactions, annotations, foreign_wal);
+                    self.delete_superseded_segments(dropped).await;
                     return Ok(Arc::clone(&self.committed));
                 }
                 Err(conflict @ CoreError::CasConflict { .. }) => last_err = conflict,
@@ -245,6 +283,85 @@ impl WarptileEngine {
             }
         }
         Err(last_err)
+    }
+
+    /// Loads the entries of WAL segments that another writer committed and this engine never saw.
+    async fn load_foreign_wal(&self, cand: &StagedCommit) -> Result<Vec<WalEntry>, CoreError> {
+        let foreign: Vec<WalSegmentRef> = cand
+            .snap
+            .wal_segments
+            .iter()
+            .filter(|s| !cand.own_segments.contains(&s.object_key))
+            .cloned()
+            .collect();
+        let loaded = fetch_segments(&self.store, &foreign).await?;
+        Ok(loaded
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                e.shard.stripe != WINDOW_GLOBAL_STRIPE
+                    && e.lsn > cand.parts.folded_lsn(e.shard.stripe)
+            })
+            .collect())
+    }
+
+    /// Switches the in-memory state to a committed snapshot. Infallible by design.
+    fn install_commit(
+        &mut self,
+        next: StagedCommit,
+        compactions: &[StagedStripeCompaction],
+        annotations: BTreeMap<WindowId, Option<BuiltAnnotation>>,
+        foreign_wal: Vec<WalEntry>,
+    ) {
+        // Every capsule is in a committed pack now.
+        if let Some(open) = self.packs.open_builder() {
+            self.wal.clear_sealed_capsule_journals(open.pack_id());
+        }
+        self.packs.discard_open();
+        for desc in next.parts.blob_packs.values() {
+            self.packs.register_descriptor(desc.clone());
+        }
+        let head_lsn = self.wal.last_lsn();
+        self.wal.mark_durable(head_lsn);
+        self.wal.evict_stripe_up_to(WINDOW_GLOBAL_STRIPE, head_lsn);
+        for comp in compactions {
+            self.wal.evict_stripe_up_to(comp.stripe, comp.folded_lsn);
+        }
+        if !foreign_wal.is_empty() {
+            self.wal.restore(foreign_wal);
+        }
+        self.wal
+            .ensure_next_lsn(next.snap.last_lsn.saturating_add(1));
+        for (window, built) in annotations {
+            if let Some(b) = built {
+                self.tile_cache
+                    .put_annotation(b.reference.object_key, b.table);
+            }
+            self.staged_annotations.remove(&window);
+        }
+        if !next.snap.wal_open {
+            self.writer.claimed = false;
+        }
+        self.vectors = next.vectors;
+        self.dirty_vectors.clear();
+        self.dirty_partitions.clear();
+        self.committed_partitions = next.parts.clone();
+        self.partitions = next.parts;
+        self.staged = next.snap.clone();
+        self.committed = Arc::new(next.snap);
+    }
+
+    /// Deletes WAL segments that the last commit folded, and remembers the other superseded
+    /// objects for [`Self::gc_unreferenced_objects`]. Readers that still need a deleted segment
+    /// retry from the new snapshot, so failure here is harmless and ignored.
+    async fn delete_superseded_segments(&mut self, dropped: BTreeSet<String>) {
+        let (segments, others): (BTreeSet<String>, BTreeSet<String>) =
+            dropped.into_iter().partition(|key| is_segment_key(key));
+        let paths = segments.iter().map(|k| Path::from(k.as_str()));
+        if delete_objects(&self.store, paths).await.is_err() {
+            self.writer.superseded.extend(segments);
+        }
+        self.writer.superseded.extend(others);
     }
 
     async fn stage_dirty_annotations(
@@ -350,59 +467,5 @@ impl WarptileEngine {
             );
         }
         Ok(out)
-    }
-
-    /// Garbage-collects superseded unreferenced `.wtl`, `.wtl.col`, `.wtl.ann`, `.wal`, and
-    /// `.puffin` objects under `data/`, protecting all objects referenced by the latest committed
-    /// snapshot, the local committed snapshot, and any uncommitted staged state.
-    ///
-    /// Returns the number of deleted objects.
-    ///
-    /// # Errors
-    /// Returns object-store listing or deletion errors.
-    pub async fn gc_unreferenced_objects(&self) -> Result<u64, CoreError> {
-        let mut live_keys = BTreeSet::new();
-        collect_referenced_keys(&self.committed, &self.committed_partitions, &mut live_keys);
-        collect_referenced_keys(&self.staged, &self.partitions, &mut live_keys);
-        if let Some(latest) = self.manifests.load_latest().await? {
-            let latest_parts = CatalogPartitions::load(&self.manifests, &latest.partitions).await?;
-            collect_referenced_keys(&latest, &latest_parts, &mut live_keys);
-        }
-        let tail = ShardedMemWal::discover_unflushed_tail(
-            &self.store,
-            DATA_PREFIX,
-            self.committed.last_lsn,
-            &live_keys,
-        )
-        .await?;
-        for (seg, _) in tail {
-            live_keys.insert(seg.object_key);
-        }
-
-        let mut deleted = 0_u64;
-        for subdir in ["tiles", "columns", "annotations", "vectors", "wal"] {
-            let root = Path::from(format!("{DATA_PREFIX}/{subdir}").as_str());
-            let mut queue = VecDeque::from([root]);
-            while let Some(dir) = queue.pop_front() {
-                let listing = match self.store.list_with_delimiter(Some(&dir)).await {
-                    Ok(l) => l,
-                    Err(object_store::Error::NotFound { .. }) => continue,
-                    Err(e) => return Err(store_err(&e)),
-                };
-                for sub in listing.common_prefixes {
-                    queue.push_back(sub);
-                }
-                for obj in listing.objects {
-                    if !live_keys.contains(obj.location.as_ref()) {
-                        self.store
-                            .delete(&obj.location)
-                            .await
-                            .map_err(|e| store_err(&e))?;
-                        deleted = deleted.saturating_add(1);
-                    }
-                }
-            }
-        }
-        Ok(deleted)
     }
 }

@@ -18,6 +18,7 @@ use warptile_core::{
     ReferenceBlockInterval, SpanningDeletionInterval, SubthresholdWitness,
 };
 
+use crate::decode_limit::DecodeBudget;
 use crate::format::CapsuleMode;
 use crate::group_v2::{GROUP_VERSION_V2, decode_group_v2, encode_group_v2};
 use crate::quantize::{PACKED_QUALITY_BYTES, PackedQuality, QuantizedCall};
@@ -42,6 +43,29 @@ pub(crate) struct GroupInput<'a> {
     pub ref_blocks: Vec<&'a ReferenceBlockInterval>,
     pub spanning: Vec<&'a SpanningDeletionInterval>,
     pub witnesses: Vec<&'a SubthresholdWitness>,
+}
+
+impl GroupInput<'_> {
+    /// Returns `true` if [`Self::split_off_half`] would leave entries on both sides.
+    pub(crate) fn is_divisible(&self) -> bool {
+        self.records.len() > 1
+            || self.ref_blocks.len() > 1
+            || self.spanning.len() > 1
+            || self.witnesses.len() > 1
+    }
+
+    /// Moves the second half of every list into a new group, preserving order.
+    pub(crate) fn split_off_half(&mut self) -> Self {
+        fn half<T>(list: &mut Vec<T>) -> Vec<T> {
+            list.split_off(list.len().div_ceil(2))
+        }
+        Self {
+            records: half(&mut self.records),
+            ref_blocks: half(&mut self.ref_blocks),
+            spanning: half(&mut self.spanning),
+            witnesses: half(&mut self.witnesses),
+        }
+    }
 }
 
 /// Decoded record column of a group.
@@ -281,13 +305,13 @@ struct RecordDecoder<'a> {
     tags: WireCursor<'a>,
     body: WireCursor<'a>,
     prev_block: u32,
+    budget: &'a mut DecodeBudget,
 }
 
-fn table_get<T: Clone>(table: &[T], idx: u64, what: &str) -> Result<T, CoreError> {
+pub(crate) fn table_ref<'t, T>(table: &'t [T], idx: u64, what: &str) -> Result<&'t T, CoreError> {
     usize::try_from(idx)
         .ok()
         .and_then(|i| table.get(i))
-        .cloned()
         .ok_or_else(|| CoreError::Codec(format!("{what} index {idx} out of range")))
 }
 
@@ -306,7 +330,7 @@ impl RecordDecoder<'_> {
             })?
             | offset;
         let b = &mut self.body;
-        let coord = table_get(&self.coords, b.read_varint_u64()?, "coordinate system")?;
+        let coord = *table_ref(&self.coords, b.read_varint_u64()?, "coordinate system")?;
         let contig = self.contig;
         let anchor = match code {
             TAG_REGION_REPEAT => LocusAnchor::RegionRepeat {
@@ -338,7 +362,9 @@ impl RecordDecoder<'_> {
             },
         };
         let payload = if code >= TAG_LINEAR_INDEL {
-            table_get(&self.payloads, b.read_varint_u64()?, "allele payload")?
+            let shared = table_ref(&self.payloads, b.read_varint_u64()?, "allele payload")?;
+            self.budget.charge_payload(shared)?;
+            shared.clone()
         } else {
             let (r, a) = snv_bases(code).ok_or_else(|| CoreError::Codec("bad SNV code".into()))?;
             AllelePayload::LinearAlt {
@@ -403,7 +429,9 @@ pub(crate) fn decode_group(
     bytes: &[u8],
     contig: ContigId,
     mode: CapsuleMode,
+    budget: &mut DecodeBudget,
 ) -> Result<DecodedGroup, CoreError> {
+    budget.begin_group(bytes.len());
     let Some(&version) = bytes.first() else {
         return Err(CoreError::WireEof {
             needed: 1,
@@ -411,8 +439,8 @@ pub(crate) fn decode_group(
         });
     };
     match version {
-        GROUP_VERSION_V1 => decode_group_v1(bytes, contig, mode),
-        GROUP_VERSION_V2 => decode_group_v2(bytes, contig, mode),
+        GROUP_VERSION_V1 => decode_group_v1(bytes, contig, mode, budget),
+        GROUP_VERSION_V2 => decode_group_v2(bytes, contig, mode, budget),
         _ => Err(CoreError::Codec(
             "unsupported contig group version".to_owned(),
         )),
@@ -423,6 +451,7 @@ fn decode_group_v1(
     bytes: &[u8],
     contig: ContigId,
     mode: CapsuleMode,
+    budget: &mut DecodeBudget,
 ) -> Result<DecodedGroup, CoreError> {
     let mut cur = WireCursor::new(bytes);
     if cur.read_u8()? != GROUP_VERSION_V1 {
@@ -437,6 +466,7 @@ fn decode_group_v1(
     let n_blocks = get_len(&mut cur, 0)?;
     let n_spans = get_len(&mut cur, 0)?;
     let n_witnesses = get_len(&mut cur, 0)?;
+    budget.charge_counts(n_records, n_blocks, n_spans, n_witnesses)?;
     let n_coords = get_len(&mut cur, 24)?;
     let mut coords = Vec::with_capacity(n_coords);
     for _ in 0..n_coords {
@@ -467,6 +497,7 @@ fn decode_group_v1(
         tags: WireCursor::new(tags_bytes),
         body: WireCursor::new(body_bytes),
         prev_block: 0,
+        budget,
     };
     let records = match mode {
         CapsuleMode::LosslessClinical => GroupRecords::Lossless(
@@ -507,7 +538,7 @@ fn decode_group_v1(
 
 fn get_uid_ref(cur: &mut WireCursor<'_>, uids: &[AlleleUid]) -> Result<AlleleUid, CoreError> {
     match cur.read_varint_u64()?.checked_sub(1) {
-        Some(idx) => table_get(uids, idx, "allele UID back-reference"),
+        Some(idx) => table_ref(uids, idx, "allele UID back-reference").copied(),
         None => get_uid(cur),
     }
 }

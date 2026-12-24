@@ -18,7 +18,9 @@ use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 
 use crate::callability::{SUBBLOCKS_PER_WINDOW, window_offset_of};
-use crate::planes_wire::{parse_wstp_split_dir_prefix, split_dir_header_len};
+use crate::planes_wire::{
+    ParsedWstpDir, parse_wstp_split_dir_prefix, split_dir_header_len, uses_legacy_gq,
+};
 use crate::wirefmt::to_usize;
 
 pub use crate::range_read_eval::{
@@ -256,6 +258,9 @@ pub enum SiteBlockKind {
     Common,
     /// `< 32 KiB` columnar v2 Rare-plane mini-block (`k_stripe < 512`).
     Rare,
+    /// Like [`Self::Rare`], from a tile that stores `GQ` on the legacy linear scale: apply
+    /// [`warptile_codec::RareSiteEntry::into_legacy_gq`] after decoding.
+    RareLegacyGq,
 }
 
 /// Exact file byte range of the single `4 kb` `WBS2` callability sub-block covering a locus.
@@ -386,6 +391,14 @@ fn plan_wbsi_subblock_range(
     }))
 }
 
+const fn rare_block_kind(parsed: &ParsedWstpDir) -> SiteBlockKind {
+    if uses_legacy_gq(parsed.block_zstd) {
+        SiteBlockKind::RareLegacyGq
+    } else {
+        SiteBlockKind::Rare
+    }
+}
+
 fn plan_site_block_range(
     sites_file_off: u64,
     wstp_dir_bytes: &[u8],
@@ -425,7 +438,7 @@ fn plan_site_block_range(
             .saturating_add(u64::try_from(parsed.rare_payload_off).unwrap_or(0))
             .saturating_add(u64::from(off));
         return Ok(Some(SiteBlockRange {
-            kind: SiteBlockKind::Rare,
+            kind: rare_block_kind(&parsed),
             range: start..start.saturating_add(u64::from(len)),
         }));
     }
@@ -464,7 +477,7 @@ pub fn plan_rare_site_block_range(
             .saturating_add(u64::try_from(parsed.rare_payload_off).unwrap_or(0))
             .saturating_add(u64::from(off));
         return Ok(Some(SiteBlockRange {
-            kind: SiteBlockKind::Rare,
+            kind: rare_block_kind(&parsed),
             range: start..start.saturating_add(u64::from(len)),
         }));
     }
