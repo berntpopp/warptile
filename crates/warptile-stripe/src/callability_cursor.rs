@@ -11,11 +11,11 @@ use warptile_core::{CallabilityBand, CoreError, WindowId};
 
 use crate::bitset::{STRIPE_WORDS, StripeBitset};
 use crate::callability::{
-    CallabilityPlane, CallabilitySubBlock, PolarBitmap, SUBBLOCK_BP, window_offset_of,
+    CallabilityPlane, CallabilitySubBlock, PolarBitmap, SUBBLOCK_BP, SUBBLOCK_BP_U16,
+    window_offset_of,
 };
 use crate::wirefmt::check_local_bitmap;
 
-const SUBBLOCK_BP_U16: u16 = 4096;
 const _: () = assert!(SUBBLOCK_BP == 4096);
 /// Cardinality up to which toggling bits one by one beats a word-range transfer.
 const SPARSE_LIMIT: u64 = 64;
@@ -82,7 +82,7 @@ impl CallabilityForwardCursor {
         let mut blocks = Vec::new();
         if width > 0 {
             active_bmp.word_range_to_bitset(0, &mut active);
-            blocks = plane.decode_blocks()?;
+            blocks = plane.blocks();
         }
         Ok(Self {
             window: plane.window(),

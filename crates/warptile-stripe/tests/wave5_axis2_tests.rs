@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use croaring::Bitmap;
 use warptile_codec::{
-    BSI_V2_TAG, BSI_V3_TAG, CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder,
+    BSI_V2_TAG, BSI_V3_TAG, BSI_V5_TAG, CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder,
     GQ_BIN_FLOORS, PostingEncoding, RarePlaneCodec, SUBBLOCKS_PER_WINDOW, compress_plane_block,
     dequantize_gq, quantize_gq,
 };
@@ -295,9 +295,12 @@ fn wave5_4096_subjects_1024_sites_compression_speed_and_full_parity() {
         .unwrap();
 
     // 1. Quantitative WBS3 vs WBS2 comparison (dense random 1,024 transitions/subject + sparse WGS dips).
-    let wbs3_bytes = sec.callability.bsi().encode_wire().unwrap();
+    let wbs3_bytes = sec.callability.bsi().encode_wire_unpacked().unwrap();
+    let wbs5_bytes = sec.callability.bsi().encode_wire().unwrap();
     let wbs2_bytes = sec.callability.bsi().encode_wire_v2().unwrap();
     assert_eq!(&wbs3_bytes[..4], &BSI_V3_TAG);
+    assert_eq!(&wbs5_bytes[..4], &BSI_V5_TAG);
+    assert!(wbs5_bytes.len() < wbs3_bytes.len());
     assert_eq!(&wbs2_bytes[..4], &BSI_V2_TAG);
     assert!(wbs3_bytes.len() * 2 < wbs2_bytes.len());
 

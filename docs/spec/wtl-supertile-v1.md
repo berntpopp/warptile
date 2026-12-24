@@ -41,7 +41,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | CLI Site Table (`alleles.wmeta`) | `WMTA\x03\x00\x00\x00` (`\x01`, `\x02` read only) | `8 B` | `warptile-cli/src/store_sites.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
-| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` (`WBS2`, `WBSI` read only) / `WSD2` (`WSDP` read only) / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
+| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` / `WBS5` (`WBS2`, `WBSI` read only) / `WSD2` (`WSDP` read only) / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
 
 ## 2. `.wtl` Layout, `WTOC` Directory & Zero-Copy `SuperTileView<B>`
 
@@ -268,7 +268,7 @@ entries | u32-len common_payload`, then `rare_site_count: u32` and, if not `0`,
 
 ## 6. Embedded `warptile-codec` Plane Formats
 
-### 6.1 `ComplementBsiWindow` (`WBS4`, `WBS3`, `WBS2`, `WBSI`, `callability_bsi/`)
+### 6.1 `ComplementBsiWindow` (`WBS5`, `WBS4`, `WBS3`, `WBS2`, `WBSI`, `callability_bsi/`)
 
 Encodes 2-bit `CallabilityBand` (`0..=3`, `plane0 = band & 1`, `plane1 = band >> 1`)
 across `SUBBLOCKS_PER_WINDOW = 16` sub-blocks of `SUBBLOCK_SIZE_BP = 4096` bp.
@@ -277,6 +277,7 @@ where `N = popcnt(present_mask)`:
 
 | Tag | Layout | Status |
 | --- | --- | --- |
+| `WBS5` | as `WBS4`, with [packed bodies](wtl-packed-v1.md) | written if that is smaller |
 | `WBS4` | as `WBS3`, each body starting with its covered positions (below) | written if a sub-block is partly covered |
 | `WBS3` | `"WBS3" \| active \| present_mask \| N × len: u32 \| N × enveloped body` | written otherwise |
 | `WBS2` | `"WBS2" \| active \| present_mask \| N × len: u32 \| N × body` | read only |

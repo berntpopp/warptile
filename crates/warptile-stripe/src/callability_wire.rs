@@ -3,17 +3,14 @@
 
 use croaring::{Bitmap, Portable};
 use warptile_codec::{
-    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, COMPACT_SET_EMPTY, COMPACT_SET_ROARING,
-    COMPACT_SET_SPARSE_U16, MAX_WBS3_SUBBLOCK_RAW_BYTES, SUBBLOCKS_PER_WINDOW,
-    decompress_flagged_zstd,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG, COMPACT_SET_EMPTY,
+    COMPACT_SET_ROARING, COMPACT_SET_SPARSE_U16, SUBBLOCKS_PER_WINDOW, open_bsi_body,
 };
 use warptile_core::wire::WireCursor;
 use warptile_core::{CallabilityBand, CoreError, LocalSubjectId, STRIPE_WIDTH, WindowId};
 
 use crate::bitset::StripeBitset;
-use crate::callability::{
-    BandDelta, CallabilitySubBlock, PolarBitmap, SUBBLOCK_BP, blank_subblock, window_offset_of,
-};
+use crate::callability::{SUBBLOCK_BP, window_offset_of};
 use crate::wirefmt::{expect_eof, read_window, to_usize};
 
 /// Canonical 8-byte portable Roaring serialization of an empty bitmap.
@@ -30,20 +27,38 @@ pub(crate) enum BsiWireVersion {
     V3,
     /// `WBS3` whose sub-block bodies start with their covered offsets (`WBS4`).
     V4,
+    /// `WBS4` whose sub-block bodies may be packed (`WBS5`).
+    V5,
 }
 
 impl BsiWireVersion {
     pub(crate) const fn has_upfront_lens(self) -> bool {
-        matches!(self, Self::V2 | Self::V3 | Self::V4)
+        !matches!(self, Self::V1)
     }
 
     const fn is_compact(self) -> bool {
-        matches!(self, Self::V3 | Self::V4)
+        matches!(self, Self::V3 | Self::V4 | Self::V5)
+    }
+
+    const fn has_coverage(self) -> bool {
+        matches!(self, Self::V4 | Self::V5)
+    }
+
+    const fn tag(self) -> [u8; 4] {
+        match self {
+            Self::V1 => BSI_TAG,
+            Self::V2 => BSI_V2_TAG,
+            Self::V3 => BSI_V3_TAG,
+            Self::V4 => BSI_V4_TAG,
+            Self::V5 => BSI_V5_TAG,
+        }
     }
 }
 
 pub(crate) fn parse_wbsi_tag(tag: [u8; 4]) -> Result<BsiWireVersion, CoreError> {
-    if tag == BSI_V4_TAG {
+    if tag == BSI_V5_TAG {
+        Ok(BsiWireVersion::V5)
+    } else if tag == BSI_V4_TAG {
         Ok(BsiWireVersion::V4)
     } else if tag == BSI_V3_TAG {
         Ok(BsiWireVersion::V3)
@@ -53,7 +68,7 @@ pub(crate) fn parse_wbsi_tag(tag: [u8; 4]) -> Result<BsiWireVersion, CoreError> 
         Ok(BsiWireVersion::V1)
     } else {
         Err(CoreError::Codec(
-            "expected WBSI/WBS2/WBS3/WBS4 tag".to_owned(),
+            "expected WBSI or WBS2 to WBS5 tag".to_owned(),
         ))
     }
 }
@@ -355,13 +370,13 @@ pub(crate) fn eval_wbsi_subblock_into(
     out: &mut StripeBitset,
 ) -> Result<(), CoreError> {
     let raw_cow = if version.is_compact() {
-        decompress_flagged_zstd(body, MAX_WBS3_SUBBLOCK_RAW_BYTES)?
+        open_bsi_body(version.tag(), body)?
     } else {
         std::borrow::Cow::Borrowed(body)
     };
     let is_v3 = version.is_compact();
     let mut sub = WireCursor::new(&raw_cow);
-    if version == BsiWireVersion::V4
+    if version.has_coverage()
         && let Some(covered) = read_covered_offsets(&mut sub)?
         && !covered.contains(u32::from(offset) % SUBBLOCK_BP)
     {
@@ -432,135 +447,4 @@ pub(crate) fn eval_wbsi_subblock_into(
     }
     out.and_inplace(active);
     Ok(())
-}
-
-fn read_set(cur: &mut WireCursor<'_>, compact: bool) -> Result<Bitmap, CoreError> {
-    if compact {
-        read_compact_set_bitmap(cur)
-    } else {
-        read_varint_portable_bitmap(cur)
-    }
-}
-
-pub(crate) fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>, CoreError> {
-    if raw.is_empty() {
-        return Ok(vec![blank_subblock(); SUBBLOCKS_PER_WINDOW]);
-    }
-    let mut cur = WireCursor::new(raw);
-    let version = parse_wbsi_tag(cur.read_array::<4>()?)?;
-    let active = read_varint_portable_bitmap(&mut cur)?;
-    let active_nonempty = !active.is_empty();
-    let mask = cur.read_u16()?;
-    let mut lens_iter = read_upfront_subblock_lens(&mut cur, mask, version)?.into_iter();
-    let mut out = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
-    let is_v3 = version.is_compact();
-
-    for i in 0..SUBBLOCKS_PER_WINDOW {
-        if (mask >> i) & 1 == 0 {
-            out.push(blank_subblock());
-            continue;
-        }
-        let sub_bytes = if version.has_upfront_lens() {
-            let len = lens_iter
-                .next()
-                .ok_or_else(|| CoreError::Codec("missing BSI sub-block len".to_owned()))?;
-            cur.read_slice(len)?
-        } else {
-            cur.read_bytes_u32()?
-        };
-        let raw_sub = if is_v3 {
-            decompress_flagged_zstd(sub_bytes, MAX_WBS3_SUBBLOCK_RAW_BYTES)?
-        } else {
-            std::borrow::Cow::Borrowed(sub_bytes)
-        };
-        let mut sub = WireCursor::new(&raw_sub);
-        let covered = if version == BsiWireVersion::V4 {
-            read_covered_offsets(&mut sub)?
-        } else {
-            None
-        };
-        let flags = sub.read_u8()?;
-        let s0_stored = read_set(&mut sub, is_v3)?;
-        let s1_stored = read_set(&mut sub, is_v3)?;
-        // In WBSI/WBS2/WBS3, flag bit k == 1 means stored directly; bit k == 0 means `active \ plane`.
-        let slice0 = PolarBitmap {
-            is_complement: active_nonempty && (flags & 1 == 0),
-            stored: s0_stored,
-        };
-        let slice1 = PolarBitmap {
-            is_complement: active_nonempty && (flags & 2 == 0),
-            stored: s1_stored,
-        };
-        let t_count = to_usize(
-            u32::try_from(sub.read_varint_u64()?).unwrap_or(u32::MAX),
-            "BSI transition count",
-        )?;
-        let block_start = u32::try_from(i).unwrap_or(0).saturating_mul(SUBBLOCK_BP);
-        let mut prev = block_start;
-        // A transition takes at least two bytes: its gap and its plane mask.
-        if t_count > sub.remaining() / 2 {
-            return Err(CoreError::Codec(format!(
-                "BSI sub-block of {} bytes cannot hold {t_count} transitions",
-                sub.remaining()
-            )));
-        }
-        let mut deltas = Vec::with_capacity(t_count);
-        for _ in 0..t_count {
-            let gap = u32::try_from(sub.read_varint_u64()?).unwrap_or(0);
-            let pos = prev.saturating_add(gap);
-            let pmask = sub.read_u8()?;
-            let slice0_xor = if pmask & 1 != 0 {
-                read_set(&mut sub, is_v3)?
-            } else {
-                Bitmap::new()
-            };
-            let slice1_xor = if pmask & 2 != 0 {
-                read_set(&mut sub, is_v3)?
-            } else {
-                Bitmap::new()
-            };
-            let offset_in_block = u16::try_from(pos.saturating_sub(block_start)).unwrap_or(0);
-            deltas.push(BandDelta {
-                offset_in_block,
-                slice0_xor,
-                slice1_xor,
-            });
-            prev = pos;
-        }
-        out.push(CallabilitySubBlock {
-            slice0,
-            slice1,
-            deltas,
-            covered,
-        });
-    }
-    Ok(out)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use warptile_core::wire::WireWriter;
-
-    use super::*;
-
-    #[test]
-    fn a_transition_count_beyond_the_data_is_refused() {
-        let empty = |w: &mut WireWriter| {
-            w.write_varint_u64(8);
-            w.write_raw(&EMPTY_PORTABLE_ROARING);
-        };
-        let mut block = WireWriter::new();
-        block.write_u8(0);
-        empty(&mut block);
-        empty(&mut block);
-        block.write_varint_u64(u64::from(u32::MAX));
-        let mut w = WireWriter::new();
-        w.write_raw(&BSI_TAG);
-        empty(&mut w);
-        w.write_u16(1);
-        w.write_bytes_u32(block.as_slice()).unwrap();
-        let err = decode_wbsi_blocks(w.as_slice()).unwrap_err().to_string();
-        assert!(err.contains("cannot hold"), "{err}");
-    }
 }

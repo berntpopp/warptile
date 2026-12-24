@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 
 use croaring::Bitmap;
 pub use warptile_codec::{
-    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, ComplementBsiBuilder, ComplementBsiWindow,
-    PlaneTransition, SUBBLOCKS_PER_WINDOW, clip_interval_to_window, scope_window_ranges,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG, ComplementBsiBuilder,
+    ComplementBsiWindow, PlaneTransition, SUBBLOCKS_PER_WINDOW, clip_interval_to_window,
+    scope_window_ranges,
 };
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
@@ -19,13 +20,13 @@ use warptile_core::{
 
 use crate::bitset::StripeBitset;
 pub(crate) use crate::callability_wire::{
-    EMPTY_PORTABLE_ROARING, decode_lazy_callability_at, decode_wbsi_blocks,
-    eval_wbsi_subblock_into, parse_wbsi_tag,
+    EMPTY_PORTABLE_ROARING, decode_lazy_callability_at, eval_wbsi_subblock_into, parse_wbsi_tag,
 };
 use crate::wirefmt::{check_local_bitmap, read_window, write_window};
 
 /// Width of one callability sub-block in base pairs (`4 kb`).
 pub const SUBBLOCK_BP: u32 = warptile_codec::SUBBLOCK_SIZE_BP;
+pub(crate) const SUBBLOCK_BP_U16: u16 = 4096;
 
 /// One subject's reblocked reference callability interval (absolute coordinates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,12 +235,6 @@ impl CallabilityPlane {
         self.bsi.scrub_subjects(shredded);
     }
 
-    /// Decodes the sixteen `4 kb` sub-blocks from the underlying `WBSI`, propagating wire errors.
-    pub(crate) fn decode_blocks(&self) -> Result<Vec<CallabilitySubBlock>, CoreError> {
-        let raw = self.bsi.encode_wire()?;
-        decode_wbsi_blocks(&raw)
-    }
-
     /// Creates a forward-streaming [`crate::CallabilityForwardCursor`] over this plane's `4 kb`
     /// sub-blocks, amortizing checkpoint decoding and `XOR` delta replay across sorted loci.
     ///
@@ -249,11 +244,35 @@ impl CallabilityPlane {
         crate::CallabilityForwardCursor::new(self)
     }
 
-    /// Diagnostic view of the sixteen `4 kb` sub-blocks decoded from the underlying `WBSI`.
+    /// The sixteen `4 kb` sub-blocks.
     #[must_use]
     pub fn blocks(&self) -> Vec<CallabilitySubBlock> {
-        self.decode_blocks()
-            .unwrap_or_else(|_| vec![blank_subblock(); SUBBLOCKS_PER_WINDOW])
+        let has_active = !self.active().is_empty();
+        let block = |index| {
+            let Some(view) = self.bsi.sub_block(index) else {
+                return blank_subblock();
+            };
+            let slice = |is_direct: bool, stored: &Bitmap| PolarBitmap {
+                is_complement: has_active && !is_direct,
+                stored: stored.clone(),
+            };
+            let ([low_direct, high_direct], [low, high]) = (view.is_direct, view.stored);
+            let deltas = view.transitions.iter().map(|t| {
+                let [slice0_xor, slice1_xor] = t.delta.clone();
+                BandDelta {
+                    offset_in_block: t.offset % SUBBLOCK_BP_U16,
+                    slice0_xor,
+                    slice1_xor,
+                }
+            });
+            CallabilitySubBlock {
+                slice0: slice(low_direct, low),
+                slice1: slice(high_direct, high),
+                deltas: deltas.collect(),
+                covered: view.covered.cloned(),
+            }
+        };
+        (0..SUBBLOCKS_PER_WINDOW).map(block).collect()
     }
 
     /// Returns active subjects whose band at `pos_0based` meets `min_band` as a Roaring bitmap.

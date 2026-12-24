@@ -357,9 +357,9 @@ fn plan_wbsi_subblock_range(
         return Ok(None);
     }
     let tag = cur.read_array::<4>()?;
-    if ![*b"WBS2", *b"WBS3", *b"WBS4"].contains(&tag) {
+    if ![*b"WBS2", *b"WBS3", *b"WBS4", *b"WBS5"].contains(&tag) {
         return Err(CoreError::Codec(
-            "range planner requires WBS2/WBS3/WBS4 indexed callability header".to_owned(),
+            "range planner requires indexed (WBS2 to WBS5) callability header".to_owned(),
         ));
     }
     let active_len =

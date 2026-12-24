@@ -19,6 +19,7 @@ warptile-core.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+fastrand.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 

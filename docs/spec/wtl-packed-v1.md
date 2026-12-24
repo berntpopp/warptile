@@ -1,8 +1,8 @@
-# Packed Allele Directory and `WSD2` Star Plane
+# Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability
 
 Part of the [`.wtl` Super-Tile format](wtl-supertile-v1.md). Tiles written before these forms
 existed stay readable. Releases without support for them reject new tiles: the directory by its
-`WTOC` flag, the star plane by its tag.
+`WTOC` flag, the planes by their tags.
 
 ## 1. Bit Streams
 
@@ -56,3 +56,24 @@ difference to the `reference`-th most recent present set, at most the 64th. No p
 
 The carriers of a deletion flip at its start and again at its end, so most sets refer to an earlier
 one. A subject may never be in both planes, as in `WSDP`.
+
+## 4. `WBS5` Callability
+
+`WBS5` is `WBS4` with a third kind of sub-block body: `2: u8 | bit stream`. The writer uses the tag
+only if at least one body gets smaller that way; in other tags a body starting with `2` is invalid.
+
+```text
+partly_covered: u(1) | covered offsets: set(4096) if partly_covered |
+is_complement[0]: u(1) | is_complement[1]: u(1) | U: eg (0..=65536) | n: eg (0..=4095) |
+state | n x (gap - 1: eg | state)
+state = plane 1 | same: u(1) | plane 0 if not same
+plane = reference: eg | set(U)
+```
+
+The first state is `stored[0]`, `stored[1]` of [`WBS4`](wtl-supertile-v1.md). The state after a
+transition is the one before it with the deltas XORed on, in the same polarity. With `reference = 0` a
+plane is the set itself, otherwise its symmetric difference to the same plane `reference` states
+earlier, at most 8. Every transition must change the state, and offsets must stay in the sub-block.
+
+`WBS4` stores the change between neighbouring sites, which lists the no-calls of both. If no-calls
+differ from site to site, the set itself is about half as long.

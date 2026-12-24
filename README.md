@@ -363,4 +363,4 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
-- [Packed Allele Directory and `WSD2` Star Plane](docs/spec/wtl-packed-v1.md)
+- [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)
