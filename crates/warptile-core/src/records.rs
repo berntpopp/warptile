@@ -105,6 +105,13 @@ pub struct CapsuleVariantRecord {
 }
 
 impl CapsuleVariantRecord {
+    /// Whether this is a source line without `ALT`, stored as an allele that equals `REF`.
+    #[must_use]
+    pub fn is_reference_site(&self) -> bool {
+        matches!(&self.payload, AllelePayload::LinearAlt { ref_bases, alt_bases }
+            if ref_bases == alt_bases)
+    }
+
     /// Reported genotype quality, `None` when missing.
     #[must_use]
     pub const fn gq_opt(&self) -> Option<u8> {
@@ -163,7 +170,8 @@ pub struct RefBlockAttrs {
     /// The block asserts callability only at positions that carry a record in the source cohort
     /// `VCF`; the bases between those records are unknown, not reference.
     pub sites_only: bool,
-    /// The block stands for calls at lines of the capsule's site list, which holds them exactly.
+    /// The block stands for calls that the capsule also holds exactly: at lines of its site list,
+    /// or without one, as records.
     /// Blocks without this mark are reference blocks of the source file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub listed: bool,

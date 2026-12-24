@@ -81,7 +81,10 @@ pub(super) fn build_capsule_record_bufs(
         recs.sort_by_key(|r| r.source_alt_index);
         timeline.push((contig, pos, 0, ExportEvent::VariantGroup(recs)));
     }
-    for block in &data.ref_blocks {
+    // Blocks made of calls stand for lines that are there as records.
+    let lines = data.site_calls.is_none();
+    let blocks = data.ref_blocks.iter();
+    for block in blocks.filter(|b| !(lines && b.attrs.listed)) {
         timeline.push((
             block.contig,
             block.start_0based,
@@ -206,7 +209,11 @@ pub(super) fn variant_group_to_record_buf(
     let total_alts = u16::try_from(alts.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "VCF ALT count (u16)",
     })?;
-    let alt_map = AltMap::new(recs, has_gvcf_alt);
+    let alt_map = if primary.is_reference_site() {
+        AltMap::of_sources(Vec::new())
+    } else {
+        AltMap::new(recs, has_gvcf_alt)
+    };
     if alt_map.len() != alts.len() {
         return Err(CoreError::Codec(
             "VCF ALT list and allele map disagree".to_owned(),
@@ -266,7 +273,7 @@ fn collect_ref_and_alts(
 
     let mut alts = Vec::with_capacity(recs.len().saturating_add(1));
     let mut gvcf_trailing: Option<String> = None;
-    for rec in recs {
+    for rec in recs.iter().filter(|r| !r.is_reference_site()) {
         if gvcf_trailing.is_none()
             && let Some(tok) = lookup_ext_str(rec, TAG_GVCF_ALT)
         {
@@ -506,7 +513,7 @@ fn lookup_ext_int(rec: &CapsuleVariantRecord, key: &str) -> Option<i64> {
     })
 }
 
-pub(super) fn ensure_bcf_header_definitions(header: &mut vcf::Header, records: &[RecordBuf]) {
+pub(super) fn ensure_header_definitions(header: &mut vcf::Header, records: &[RecordBuf]) {
     for rec in records {
         let chrom = rec.reference_sequence_name();
         if !header.contigs().contains_key(chrom) {

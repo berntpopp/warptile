@@ -318,7 +318,7 @@ pub(crate) fn variant_class_from_u8(tag: u8) -> Result<VariantClass, CoreError> 
 /// in `alleles.wmeta`.
 #[must_use]
 pub fn record_is_indexable(rec: &CapsuleVariantRecord) -> bool {
-    if rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) {
+    if rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) || rec.is_reference_site() {
         return false;
     }
     !(rec.gt.is_hom_ref() && rec.somatic_vaf.is_none() && rec.heteroplasmy.is_none())

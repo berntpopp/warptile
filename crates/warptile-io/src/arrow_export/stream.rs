@@ -391,6 +391,9 @@ impl Iterator for CapsuleArrowBatchIter<'_> {
                 break;
             };
             self.cursor = self.cursor.saturating_add(1);
+            if rec.is_reference_site() {
+                continue;
+            }
             if let Some(set) = &self.allowed
                 && !set.contains(&rec.allele_uid)
             {
