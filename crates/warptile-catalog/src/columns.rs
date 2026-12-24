@@ -11,7 +11,10 @@ use warptile_core::{
     AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId,
 };
 
+use warptile_stripe::{SitePlane, quantize_gq};
+
 use crate::facts::{CallFact, Fact, SlotKind};
+use crate::tile_codec::TileAuxData;
 
 /// One germline carrier of an allele: its stripe-local id and genotype flags in one word, so
 /// carriers sort by id.
@@ -175,6 +178,7 @@ pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
             Fact::Ploidy(p) => (4, p.start_0based),
             Fact::Run(r) => (5, r.start_0based),
             Fact::Phase(p) => (7, p.start_0based),
+            Fact::Own(_) => (8, 0),
         };
         let local = u64::from(fact.subject().local_id().0);
         let modality = u64::from(fact.modality().as_u8());
@@ -208,6 +212,51 @@ pub(crate) fn carrier_set(columns: &[CallColumn]) -> Bitmap {
         }
     }
     bitmap_from_u16s(&ids)
+}
+
+/// Site plane of one column, as built from the equivalent [`CallFact`]s.
+pub(crate) fn column_plane(allele_idx: u32, column: &CallColumn) -> Result<SitePlane, CoreError> {
+    let count = column.carriers.len();
+    let mut ids: Vec<u16> = Vec::with_capacity(count);
+    let mut two_copies: Vec<u16> = Vec::new();
+    let mut is_phased: Vec<u16> = Vec::with_capacity(count);
+    for c in &column.carriers {
+        let id = c.local().0;
+        ids.push(id);
+        if c.two_copies() {
+            two_copies.push(id);
+        }
+        if c.is_phased() {
+            is_phased.push(id);
+        }
+    }
+    let carriers = bitmap_from_u16s(&ids);
+    let subset = |part: &[u16]| {
+        if part.len() == count {
+            carriers.clone()
+        } else {
+            bitmap_from_u16s(part)
+        }
+    };
+    let hom_alt = subset(&two_copies);
+    let phased = subset(&is_phased);
+    let pass = if column.pass {
+        carriers.clone()
+    } else {
+        Bitmap::new()
+    };
+    let gq_bins = vec![quantize_gq(0); count];
+    SitePlane::new(allele_idx, carriers, hom_alt, phased, pass, gq_bins)
+}
+
+/// Keeps what the site plane of `column` does not store, by the same rule as for single calls.
+pub(crate) fn add_column_attrs(aux: &mut TileAuxData, modality: ModalitySlot, column: &CallColumn) {
+    let is_common = column.carriers.len() >= 512;
+    for c in &column.carriers {
+        if is_common || c.is_hom() != c.two_copies() {
+            aux.insert_exact_call_attr(modality, column.allele_uid, c.local().0, 0, c.is_hom());
+        }
+    }
 }
 
 #[cfg(test)]

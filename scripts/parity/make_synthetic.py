@@ -131,8 +131,26 @@ def sparse_sites(rng):
             yield from rows(rng, contig, [20000001 + i * 7000013], snv, call)
 
 
+def shared_positions(rng):
+    """Several records per position with calls of their own, also at the trimmed place of an allele."""
+    def call(r, s, n):
+        # Haploid, half-called and missing calls that differ between the records of a position.
+        return genotype(r, n, r.pick((1, 2, 2, 2)), missing=25, half=20, alt_percent=30)
+    for pos in range(3000001, 3000001 + 65536 * 2, 1499):
+        shapes = [("A", "C"), ("A", "G"), ("A", "T"), ("AT", "A"), ("ATT", "A"), ("A", "AG,AGG"),
+                  ("ATTC", "ATTG,A")]
+        shapes = [shape for shape in shapes if rng.below(2)] or shapes[:2]
+        if ("ATT", "A") in shapes and ("ATTC", "ATTG,A") in shapes:
+            shapes.append(("ATTCA", "ACA"))
+        for shape in shapes:
+            yield from rows(rng, "chr2", [pos], lambda r, shape=shape: shape, call)
+        for shape in [("T", "G"), ("T", "A")][rng.below(3):]:
+            yield from rows(rng, "chr2", [pos + 1], lambda r, shape=shape: shape, call)
+        yield from rows(rng, "chr2", [pos + 3], lambda r: ("C", rng.pick("AT")), call)
+
+
 CASES = (gt_only, haploid, half_call, star, multi_allelic_padding, missing_values,
-         sex_chromosomes, sparse_sites)
+         sex_chromosomes, sparse_sites, shared_positions)
 
 
 def render(index, case):

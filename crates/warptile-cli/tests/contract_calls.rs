@@ -133,19 +133,45 @@ fn a_one_base_deletion_leaves_a_star_too() {
 
 /// The third sample is called on two copies by the first line and not at all by the second.
 #[test]
-fn lines_at_one_position_count_the_most_complete_call() {
-    let rows = vec!["chr1 100 A C 1/. 1/1 0/1", "chr1 100 A G ./1 ./0 ./."];
-    in_every_mode(&[rows], |store, context| {
+fn an_allele_counts_the_calls_of_its_own_line() {
+    let rows = vec![
+        "chr1 100 A C 1/. 1/1 0/1 ./.",
+        "chr1 100 A G ./1 ./0 ./. .|.",
+        "chr1 100 AT A 0/0 0/0 ./. 0/1",
+    ];
+    // The other file has no line for A>G and A>C: its calls at the position count for both.
+    let other = vec!["chr1 100 A T 0/1 0/0 ./. ./0"];
+    in_every_mode(&[rows, other], |store, context| {
         let counts = summary(store);
-        assert_eq!(counts["chr1 100 A C"], (4, 5, 0), "{context}");
-        assert_eq!(counts["chr1 100 A G"], (1, 5, 0), "{context}");
+        assert_eq!(counts["chr1 100 A C"], (4, 5 + 5, 0), "{context}");
+        assert_eq!(counts["chr1 100 A G"], (1, 2 + 5, 0), "{context}");
+        // The deleted base is 101, where only the first file has a line.
+        assert_eq!(counts["chr1 100 AT A"], (1, 6 + 5, 0), "{context}");
+        assert_eq!(counts["chr1 100 A T"], (1, 8 + 5, 0), "{context}");
     });
     // On chrM a single copy is the default, so the diploid call is the exception.
     let rows = vec!["chrM 100 A C 1 0/1", "chrM 100 A G 0 1"];
     in_every_mode(&[rows], |store, context| {
         let counts = summary(store);
         assert_eq!(counts["chrM 100 A C"], (2, 3, 0), "{context}");
-        assert_eq!(counts["chrM 100 A G"], (1, 3, 0), "{context}");
+        assert_eq!(counts["chrM 100 A G"], (1, 2, 0), "{context}");
+    });
+}
+
+/// Alleles of one position with different calls cannot share a line.
+#[test]
+fn a_sample_is_exported_as_called_on_each_line() {
+    let rows = vec![
+        "chr1 100 A C 0/1 ./. 0/0 1/. .|.",
+        "chr1 100 A G ./. 0/1 ./1 0/0 .|.",
+        "chr1 101 A C 0/1 ./. 1/1 0/0 0/1",
+    ];
+    let mut expected: Vec<&str> = rows.iter().map(|r| r.split_once(' ').unwrap().1).collect();
+    expected.sort_unstable();
+    in_every_mode(&[rows], |store, context| {
+        let mut got = exported(store);
+        got.sort_unstable();
+        assert_eq!(got, expected, "{context}");
     });
 }
 
@@ -293,8 +319,9 @@ fn copies(gt: &str, allele: &str) -> (u64, u64) {
     )
 }
 
-/// Model of the contract for biallelic lines: a subject counts with its most complete call at the
-/// position. Without a line of its own file there, it has `*` where it carries a deletion, with as
+/// Model of the contract for biallelic lines: a subject counts with its call on the line of the
+/// allele, or with its most complete call at the position if its file has no such line. Without a
+/// line of its file there, it has `*` where it carries a deletion, with as
 /// many copies as the genotypes of the deletions call.
 fn expected_counts(batches: &[Vec<String>]) -> Counts {
     type Line<'a> = (&'a str, usize, &'a str, &'a str, Vec<&'a str>);
@@ -318,10 +345,14 @@ fn expected_counts(batches: &[Vec<String>]) -> Counts {
             for sample in 0..lines[0].4.len() {
                 let here = lines.iter().filter(|l| (l.0, l.1) == (*contig, *pos));
                 if here.clone().next().is_some() {
-                    let calls = here.clone().map(|l| copies(l.4[sample], "1").0);
-                    an += calls.max().unwrap();
-                    let same = here.filter(|l| (l.2, l.3) == (*reference, *alt));
-                    ac += same.map(|l| copies(l.4[sample], "1").1).sum::<u64>();
+                    let of = |l: &Line<'_>| copies(l.4[sample], "1");
+                    let same = here
+                        .clone()
+                        .filter(|l| (l.2, l.3) == (*reference, *alt))
+                        .map(of);
+                    let own = same.clone().map(|c| c.0).max();
+                    an += own.unwrap_or_else(|| here.map(|l| of(l).0).max().unwrap());
+                    ac += same.map(|c| c.1).sum::<u64>();
                     continue;
                 }
                 let deletions = lines.iter().filter(|l| {
@@ -356,6 +387,12 @@ fn random_batch(rng: &mut u64) -> Vec<String> {
             if next(rng, 2) == 0 {
                 let len = 2 + next(rng, 7);
                 alleles.push((reference[..len].to_owned(), reference[..1].to_owned()));
+            }
+            for alt in ["A", "C", "G", "T"] {
+                // Also a second line of the same allele.
+                if next(rng, 4) == 0 && alt != &reference[..1] {
+                    alleles.push((reference[..1].to_owned(), alt.to_owned()));
+                }
             }
             let mut taken = vec![[false; 2]; samples];
             for (reference, alt) in alleles {

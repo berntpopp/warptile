@@ -17,11 +17,14 @@ use warptile_core::{
 };
 use warptile_stripe::{
     BoundaryIndex, BoundarySurrogate, CallabilityPlane, ComplementBsiBuilder, HeteroplasmyEntry,
-    ModalitySection, PloidyExceptionEntry, SitePlane, SomaticPlane, SpanningDeletionBuilder,
-    StarEntry, SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq, quantize_gq,
+    ModalitySection, OwnCalls, PloidyExceptionEntry, SitePlane, SomaticPlane,
+    SpanningDeletionBuilder, StarEntry, SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq,
+    quantize_gq,
 };
 
-use crate::columns::{CallColumn, ColumnarWindow, carrier_set, in_fact_order};
+use crate::columns::{
+    CallColumn, ColumnarWindow, add_column_attrs, carrier_set, column_plane, in_fact_order,
+};
 use crate::facts::{
     BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
     copies_to_exception, graph_snarl_window_pos, is_explicit_star,
@@ -174,6 +177,8 @@ struct ModalityBucket<'a> {
     ploidy: Vec<PloidyExceptionEntry>,
     het: Vec<HeteroplasmyEntry>,
     phase: PhaseBuilder,
+    /// Subjects called on no / one copy on the record of an allele, by allele index.
+    own: BTreeMap<u32, [Vec<u16>; 2]>,
 }
 
 /// Phase of one section under construction.
@@ -434,6 +439,16 @@ fn build_tile(
                     bucket.phase.runs.entry(run).or_default().push(local);
                 }
             }
+            Fact::Own(own) => {
+                let pos = allele_window_pos(window, &own.allele_uid)?;
+                let a_idx = builder.add_allele(own.allele_uid, pos)?;
+                if let Some(bucket) = buckets.get_mut(usize::from(own.modality.as_u8())) {
+                    let local = own.subject.local_id().0;
+                    bucket.active.add(u32::from(local));
+                    let [missing, single] = bucket.own.entry(a_idx).or_default();
+                    if own.copies == 0 { missing } else { single }.push(local);
+                }
+            }
             Fact::Ploidy(p) => {
                 if let Some(bucket) = buckets.get_mut(usize::from(p.modality.as_u8())) {
                     let local = p.subject.local_id();
@@ -573,6 +588,14 @@ fn build_tile(
         section.star_ploidy = star_ploidy_entries(spans, u32::try_from(win_start).unwrap_or(0))?;
         section.witnesses = bucket.witnesses.into_iter().map(|(_, w)| w).collect();
         section.heteroplasmy = bucket.het;
+        let own = bucket.own.into_iter();
+        section.own_calls = own
+            .map(|(allele_idx, [missing, single])| OwnCalls {
+                allele_idx,
+                missing: bitmap_from_u16s(&missing),
+                single: bitmap_from_u16s(&single),
+            })
+            .collect();
         let section = section.with_phase(bucket.phase.build());
         builder.add_section(section, &AssayScope::FullGenome)?;
     }
@@ -600,49 +623,4 @@ fn build_tile(
         aux_data,
         planes,
     })
-}
-
-/// Site plane of one column, as built from the equivalent [`CallFact`]s.
-fn column_plane(allele_idx: u32, column: &CallColumn) -> Result<SitePlane, CoreError> {
-    let count = column.carriers.len();
-    let mut ids: Vec<u16> = Vec::with_capacity(count);
-    let mut two_copies: Vec<u16> = Vec::new();
-    let mut is_phased: Vec<u16> = Vec::with_capacity(count);
-    for c in &column.carriers {
-        let id = c.local().0;
-        ids.push(id);
-        if c.two_copies() {
-            two_copies.push(id);
-        }
-        if c.is_phased() {
-            is_phased.push(id);
-        }
-    }
-    let carriers = bitmap_from_u16s(&ids);
-    let subset = |part: &[u16]| {
-        if part.len() == count {
-            carriers.clone()
-        } else {
-            bitmap_from_u16s(part)
-        }
-    };
-    let hom_alt = subset(&two_copies);
-    let phased = subset(&is_phased);
-    let pass = if column.pass {
-        carriers.clone()
-    } else {
-        Bitmap::new()
-    };
-    let gq_bins = vec![quantize_gq(0); count];
-    SitePlane::new(allele_idx, carriers, hom_alt, phased, pass, gq_bins)
-}
-
-/// Keeps what the site plane of `column` does not store, by the same rule as for single calls.
-fn add_column_attrs(aux: &mut TileAuxData, modality: ModalitySlot, column: &CallColumn) {
-    let is_common = column.carriers.len() >= 512;
-    for c in &column.carriers {
-        if is_common || c.is_hom() != c.two_copies() {
-            aux.insert_exact_call_attr(modality, column.allele_uid, c.local().0, 0, c.is_hom());
-        }
-    }
 }

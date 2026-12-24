@@ -15,6 +15,7 @@ use crate::facts::{
     BandFact, CallFact, Fact, PhaseFact, PhaseKind, PloidyFact, SlotKind, StarFact, WindowFact,
     WitnessFact, allele_linear_locus, explicit_star_origin, record_locus, split_by_window,
 };
+use crate::facts_own::own_facts;
 use crate::facts_phase::settled;
 use crate::facts_ploidy::{CalledCopies, most_copies};
 use crate::facts_star::cut_star;
@@ -44,12 +45,13 @@ pub fn derive_callset_facts(
         let runs = settled(window, seen).into_iter();
         facts.extend(runs.map(|p| (window, Fact::Phase(p))));
     }
+    facts.extend(own_facts(sub));
     Ok(facts)
 }
 
 /// Same as [`derive_callset_facts`] for a part of a callset. The phase of calls without an allele
 /// is returned as observed; [`settle_phase`](crate::facts::settle_phase) must join it when all
-/// facts of a window are known.
+/// facts of a window are known. [`Fact::Own`]s are left out, as they need all records of a position.
 ///
 /// # Errors
 /// Same as [`derive_callset_facts`].

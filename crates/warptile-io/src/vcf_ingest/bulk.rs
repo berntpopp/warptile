@@ -20,6 +20,7 @@ use super::bulk_runs::{CallabilityRun, RefEvidence};
 use super::bulk_sparse::{RefPlan, SampleCells, SparseLine, scan_fixed_cells};
 use super::fields::SampleFields;
 use super::gt_cells::{GtCell, scan_gt_cells};
+use super::own_calls::{OwnCall, called_copies};
 use super::record::{
     EmitMode, SampleSink, apply_site_to_sample, is_witness_depth, ploidy_override,
 };
@@ -45,6 +46,10 @@ pub(super) struct ParsedLine<'a> {
     phased_ref: bool,
     /// Number of the line in the site list.
     listed: Option<u32>,
+    /// Whether the line belongs to the germline partition.
+    germline: bool,
+    /// Calls that are less complete than others at the position of the allele, by sample.
+    pub(super) own: Vec<OwnCall>,
 }
 
 /// Parsing context of one input file.
@@ -66,6 +71,60 @@ impl ParsedLine<'_> {
         let cell = self.samples.get(sample)?;
         let gt = self.format.gt.and_then(|at| cell.split(':').nth(at));
         Some(gt.filter(|gt| !gt.is_empty()).unwrap_or("."))
+    }
+
+    pub(super) const fn is_germline(&self) -> bool {
+        self.germline
+    }
+
+    /// Ascending samples whose genotype has fewer than two called copies, and their number.
+    pub(super) fn incomplete_calls(&self, samples: usize) -> Vec<(u32, u8)> {
+        let copies = |sample: u32| {
+            let text = self.gt_text(usize::try_from(sample).ok()?)?;
+            Some((sample, called_copies(text))).filter(|(_, copies)| *copies < 2)
+        };
+        match (&self.samples, &self.sparse) {
+            (SampleCells::Listed { cells, .. }, _) => {
+                let calls = cells.iter().map(|c| (c.sample, called_copies(c.text())));
+                calls.filter(|(_, copies)| *copies < 2).collect()
+            }
+            (_, Some(sparse)) => sparse.others.iter().filter_map(|s| copies(*s)).collect(),
+            _ => (0_u32..).take(samples).filter_map(copies).collect(),
+        }
+    }
+
+    /// Whether the samples of a reference block have lengths of their own.
+    pub(super) const fn has_block_lengths(&self) -> bool {
+        self.format.len.is_some()
+    }
+
+    /// Exclusive end of a reference block for `sample`; just `POS` where the end is malformed.
+    pub(super) fn block_end(&self, sample: usize) -> u32 {
+        let len = self.format.len.and_then(|at| {
+            let value = self.samples.get(sample)?.split(':').nth(at)?;
+            value.parse().ok()
+        });
+        let end = self.site.ref_block_end(len);
+        end.unwrap_or_else(|_| self.site.pos_0based.saturating_add(1))
+    }
+
+    /// Makes [`process_batch`] look at the cell of `sample`, even if it is the usual one.
+    pub(super) fn list_sample(&mut self, sample: u32) {
+        if let Some(sparse) = &mut self.sparse
+            && let Err(at) = sparse.others.binary_search(&sample)
+        {
+            sparse.others.insert(at, sample);
+        }
+    }
+
+    /// Entries of [`Self::own`] of one sample.
+    fn own_of(&self, sample: usize) -> &[OwnCall] {
+        let Ok(sample) = u32::try_from(sample) else {
+            return &[];
+        };
+        let start = self.own.partition_point(|o| o.sample < sample);
+        let end = self.own.partition_point(|o| o.sample <= sample);
+        self.own.get(start..end).unwrap_or_default()
     }
 
     /// Listed cells of a genotype-only line in compact form.
@@ -103,6 +162,8 @@ impl ParsedLine<'_> {
             fast_alt_eligible: self.fast_alt_eligible,
             phased_ref: self.phased_ref,
             listed: self.listed,
+            germline: self.germline,
+            own: Vec::new(),
         })
     }
 
@@ -175,6 +236,8 @@ pub(super) fn parse_batch<'a>(
     state
         .repeated
         .check(&parsed, ctx.header.sample_count, &ctx.options.notes);
+    let samples = ctx.header.sample_count;
+    state.open_blocks.note_own_calls(&mut parsed, samples);
     Ok(parsed)
 }
 
@@ -198,6 +261,7 @@ fn finish_line<'a>(
         |f| FormatLayout::parse(f, options.strip_cohort_info, ctx.header),
     )?;
     let expected = ctx.header.sample_count;
+    let germline = options.partition == PartitionKind::GermlineDiploid && !site.info_somatic;
     let fast_eligible = !site.is_reference_only()
         && options.partition == PartitionKind::GermlineDiploid
         && !site.info_somatic
@@ -224,6 +288,8 @@ fn finish_line<'a>(
             fast_alt_eligible,
             phased_ref: false,
             listed: None,
+            germline,
+            own: Vec::new(),
         });
     }
     let fixed = sample_tail
@@ -259,6 +325,8 @@ fn finish_line<'a>(
         fast_alt_eligible,
         phased_ref,
         listed: None,
+        germline,
+        own: Vec::new(),
     })
 }
 
@@ -312,10 +380,11 @@ pub(super) fn process_one_sample(
     let mode = EmitMode {
         options: ctx.options,
         collapse_hom_ref: true,
+        kept: &[],
     };
     let mut sink = SampleSink { capsule, run };
     for line in lines {
-        process_sample(line, line.samples.get(sample), mode, &mut sink)
+        process_sample(line, sample, mode, &mut sink)
             .map_err(|e| at_line(e, ctx.unit, line.number))?;
     }
     Ok(())
@@ -332,6 +401,7 @@ pub(super) fn process_batch(
     let mode = EmitMode {
         options: ctx.options,
         collapse_hom_ref,
+        kept: &[],
     };
     let plan = RefPlan::new(lines, run_states.first().is_some_and(|r| r.bridge));
     capsules
@@ -358,7 +428,7 @@ pub(super) fn process_batch(
                     let tok = line.samples.get(sample);
                     let first_record = capsule.records.len();
                     let mut sink = SampleSink { capsule, run };
-                    process_sample(line, tok, mode, &mut sink)
+                    process_sample(line, sample, mode, &mut sink)
                         .and_then(|()| line.note_site_call(tok, first_record, capsule))
                         .map_err(|e| {
                             at_line(e, &format!("{} {}, sample", ctx.unit, line.number), name)
@@ -386,15 +456,18 @@ pub(super) fn process_batch(
 
 fn process_sample(
     line: &ParsedLine<'_>,
-    tok: Option<&str>,
+    sample: usize,
     mode: EmitMode<'_>,
     sink: &mut SampleSink<'_>,
 ) -> Result<(), CoreError> {
+    let kept = line.own_of(sample);
+    let mode = EmitMode { kept, ..mode };
     // A sites-only file has one placeholder capsule and no genotype columns.
-    let Some(tok) = tok else {
+    let Some(tok) = line.samples.get(sample) else {
         return apply_site_to_sample(&line.site, &SampleFields::missing_call(), mode, sink);
     };
-    if mode.collapse_hom_ref && line.fast_eligible && try_fast_sample(line, tok, mode, sink)? {
+    let fast = mode.collapse_hom_ref && line.fast_eligible && kept.is_empty();
+    if fast && try_fast_sample(line, tok, mode, sink)? {
         return Ok(());
     }
     process_full_sample(line, tok, mode, sink)

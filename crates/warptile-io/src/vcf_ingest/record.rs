@@ -11,6 +11,7 @@ use warptile_core::{
 use super::VcfIngestOptions;
 use super::bulk_runs::{CallabilityRun, RefEvidence};
 use super::fields::{Projection, SampleFields, fraction_for_alt};
+use super::own_calls::OwnCall;
 use super::site::{PrecomputedAlt, SiteContext};
 use super::sv::{build_witness, compute_spanning_deletion, compute_vaf_bps};
 use crate::vcf_tags::{TAG_GVCF_ALT, TAG_LINE_ID, TAG_ORIG_REF, TAG_SOURCE_ALLELE, TAG_SYM_ALT};
@@ -27,6 +28,8 @@ pub(super) struct EmitMode<'a> {
     pub(super) options: &'a VcfIngestOptions,
     /// Store plain hom-ref calls as reference blocks instead of per-site records.
     pub(super) collapse_hom_ref: bool,
+    /// Alleles of the line whose record the sample needs, whatever it calls.
+    pub(super) kept: &'a [OwnCall],
 }
 
 /// Number of called copies when the genotype must override the karyotype-derived ploidy.
@@ -83,7 +86,7 @@ pub(super) fn apply_site_to_sample(
     } else {
         PartitionKind::GermlineDiploid
     };
-    if mode.collapse_hom_ref {
+    if mode.collapse_hom_ref && mode.kept.is_empty() {
         if can_skip_missing_germline(site, fields, partition) {
             sink.run
                 .no_call(site, is_phased_no_call(&fields.gt), sink.capsule);
@@ -372,6 +375,7 @@ fn emit_alt_record(
 
     let should_emit = keeps_every_record(mode)
         || dosage > 0
+        || mode.kept.iter().any(|o| o.alt == alt_idx)
         || somatic_vaf.is_some()
         || heteroplasmy.is_some()
         || (ref_only && alt_depth.is_some_and(|ad| is_witness_depth(ad, fields.dp)))

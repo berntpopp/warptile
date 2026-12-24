@@ -14,7 +14,7 @@ use warptile_core::{
 use crate::bitset::StripeBitset;
 use crate::callability::{CallabilityPlane, decode_lazy_callability_at};
 use crate::planes::{decode_sites, encode_sites, lookup_site_carriers_in_wire};
-use crate::ploidy_wire::{read_ploidy, write_ploidy};
+use crate::ploidy_wire::{PloidyItem, add_own_record, read_ploidy, write_ploidy};
 use crate::section::{
     HeteroplasmyEntry, ModalitySection, SparseSectionScratch, StarEntry, TargetedResolution,
     WitnessEntry,
@@ -88,7 +88,7 @@ impl ModalitySection {
             write_bitmap(&mut body, &star.star_het)?;
             write_bitmap(&mut body, &star.star_hom)?;
         }
-        write_ploidy(&mut body, &self.ploidy, &self.star_ploidy)?;
+        write_ploidy(&mut body, &self.ploidy, &self.star_ploidy, &self.own_calls)?;
         self.encode_witnesses(&mut body, allele_map)?;
         if with_heteroplasmy {
             write_count(&mut body, self.heteroplasmy.len(), "heteroplasmy count")?;
@@ -147,7 +147,7 @@ impl ModalitySection {
             write_bitmap(w, &star.star_het)?;
             write_bitmap(w, &star.star_hom)?;
         }
-        write_ploidy(w, &self.ploidy, &self.star_ploidy)?;
+        write_ploidy(w, &self.ploidy, &self.star_ploidy, &self.own_calls)?;
         self.encode_witnesses(w, allele_map)?;
         if with_heteroplasmy {
             write_count(w, self.heteroplasmy.len(), "heteroplasmy count")?;
@@ -373,14 +373,14 @@ impl ModalitySection {
                 star_hom,
             });
         }
-        let (ploidy, star_ploidy) = (&mut section.ploidy, &mut section.star_ploidy);
-        read_ploidy(cur, |entry, stars_only| {
-            if stars_only {
-                &mut *star_ploidy
-            } else {
-                &mut *ploidy
-            }
-            .push(entry);
+        read_ploidy(cur, |item| match item {
+            PloidyItem::All(entry) => section.ploidy.push(entry),
+            PloidyItem::InferredStar(entry) => section.star_ploidy.push(entry),
+            PloidyItem::OwnRecord {
+                allele_idx,
+                single,
+                subjects,
+            } => add_own_record(&mut section.own_calls, allele_idx, single, &subjects),
         })?;
         section.witnesses = Self::decode_witnesses(cur, host_contig, resolve_allele)?;
         if with_heteroplasmy {
@@ -507,13 +507,13 @@ pub(crate) fn decode_sparse_inputs_from_wire(
         }
     }
 
-    decode_wire_stars_and_ploidy(&mut cur, offset_u32, pos_0based, out)
+    decode_wire_stars_and_ploidy(&mut cur, offset_u32, (allele_idx, pos_0based), out)
 }
 
 pub(crate) fn decode_wire_stars_and_ploidy(
     cur: &mut WireCursor<'_>,
     offset_u32: u32,
-    pos_0based: u32,
+    (target, pos_0based): (u32, u32),
     out: &mut SparseSectionScratch,
 ) -> Result<(), CoreError> {
     let sdp_raw = cur.read_bytes_u32()?;
@@ -548,8 +548,20 @@ pub(crate) fn decode_wire_stars_and_ploidy(
         }
     }
 
-    read_ploidy(cur, |p, stars_only| {
-        if stars_only || pos_0based < p.start_0based || pos_0based >= p.end_0based_excl {
+    let mut own = Vec::new();
+    read_ploidy(cur, |item| {
+        let p = match item {
+            PloidyItem::All(p) => p,
+            PloidyItem::OwnRecord {
+                allele_idx,
+                single,
+                subjects,
+            } if allele_idx == target => {
+                return add_own_record(&mut own, allele_idx, single, &subjects);
+            }
+            _ => return,
+        };
+        if pos_0based < p.start_0based || pos_0based >= p.end_0based_excl {
             return;
         }
         out.has_ploidy_exc = true;
@@ -561,5 +573,6 @@ pub(crate) fn decode_wire_stars_and_ploidy(
         plane
             .get_or_insert_with(|| Box::new(StripeBitset::new()))
             .set(p.local);
-    })
+    })?;
+    own.iter().try_for_each(|o| o.apply_sparse(out))
 }

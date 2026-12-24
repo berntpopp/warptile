@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Whole-file parity gate: every allele Warptile reports must match bcftools.
+"""Whole-file parity gate: every allele Warptile reports must match bcftools, also when compacted.
 
 Usage: parity.py --warptile BIN --vcf FILE.vcf.gz [--profile P] [--mode bulk|default] [--work DIR]
 Needs `bcftools` (with the fill-tags plugin) on PATH. Exits 1 on any difference.
@@ -54,10 +54,18 @@ def main():
             if k in truth:
                 collide.add(k)
             truth[k] = (int(ac), int(an))
+    failed = compare(a.warptile, store, truth, collide, star, work)
+    run([a.warptile, "compact", "--store", store, "--force"])
+    failed |= compare(a.warptile, store, truth, collide, star, work)
+    print("PARITY FAILED" if failed else "PARITY OK")
+    sys.exit(failed)
+
+
+def compare(warptile, store, truth, collide, star, work):
     got = {}
     for c in sorted({k[0] for k in truth}):
         out = os.path.join(work, f"{c}.tsv")
-        run([a.warptile, "query", "--store", store, "--mode", "summary", "--contig", c, "--out", out])
+        run([warptile, "query", "--store", store, "--mode", "summary", "--contig", c, "--out", out])
         rows = open(out).read().splitlines()
         col = {n: i for i, n in enumerate(rows[0].split("\t"))}
         for line in rows[1:]:
@@ -83,8 +91,7 @@ def main():
         for x in bad[name][:5]:
             print("   ", str(x)[:300])
         failed |= bool(bad[name])
-    print("PARITY FAILED" if failed else "PARITY OK")
-    sys.exit(failed)
+    return failed
 
 
 if __name__ == "__main__":

@@ -156,6 +156,7 @@ fn fact_allele_uid(fact: &Fact) -> Option<AlleleUid> {
     match fact {
         Fact::Call(c) => Some(c.allele_uid),
         Fact::Witness(w) => Some(w.allele_uid),
+        Fact::Own(o) => Some(o.allele_uid),
         _ => None,
     }
 }

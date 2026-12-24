@@ -308,6 +308,12 @@ impl Layout {
             let cells = members.iter().filter_map(|(_, row)| row.get(column));
             let (mut ploidy, mut star, mut copies, mut quality) = (0_u8, 0_u8, 0_u8, None);
             let mut written = OneCopy::Unknown;
+            // Records of one position can call a sample on different numbers of copies.
+            let mut called = cells.clone().map(|c| c.ploidy);
+            let of_first = called.next();
+            if called.any(|p| Some(p) != of_first) {
+                return Ok(None);
+            }
             for cell in cells.clone() {
                 if cell.ploidy >= ploidy {
                     ploidy = cell.ploidy;

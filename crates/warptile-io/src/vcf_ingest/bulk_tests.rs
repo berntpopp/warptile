@@ -51,6 +51,7 @@ fn run(
     let mode = EmitMode {
         options: &options,
         collapse_hom_ref: true,
+        kept: &[],
     };
     let mut out = Vec::new();
     for sample in 0..8 {

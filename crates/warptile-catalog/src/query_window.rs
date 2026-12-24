@@ -181,7 +181,10 @@ impl<'a> WindowScan<'a> {
                     let allele = own.next_if(|a| a.uid == *uid);
                     match allele {
                         Some(allele) => stripe.scan.load_dose(allele.tile_idx, uid),
-                        None => stripe.scan.dose.reset(),
+                        None => {
+                            stripe.scan.deselect();
+                            stripe.scan.dose.reset();
+                        }
                     }
                     visit(Visit::Stripe {
                         site: site_idx,
@@ -267,6 +270,11 @@ impl StripeScan<'_> {
             for site in &section.sites {
                 if site.carriers().andnot_cardinality(hot) > 0 {
                     sites.add(site.allele_idx());
+                }
+            }
+            for own in &section.own_calls {
+                if own.missing.or(&own.single).andnot_cardinality(hot) > 0 {
+                    sites.add(own.allele_idx);
                 }
             }
             uids.extend(

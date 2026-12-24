@@ -1,19 +1,32 @@
 //! Post-hoc conversion of plain hom-ref records into reference blocks.
 
+use std::collections::BTreeMap;
+
 use warptile_capsule::WarpCapsuleData;
 use warptile_core::{
-    CallabilityBand, LocusAnchor, PartitionKind, RefBlockAttrs, ReferenceBlockInterval,
+    CallabilityBand, ContigId, LocusAnchor, PartitionKind, RefBlockAttrs, ReferenceBlockInterval,
 };
 
 use super::record::is_witness_depth;
 
 /// Collapses pure `0/0` (`ad_alt < 2 && vaf_bps < 300`, germline diploid, no somatic VAF,
 /// heteroplasmy, or methylation) [`warptile_core::CapsuleVariantRecord`]s in `data` into coalesced
-/// [`ReferenceBlockInterval`]s, returning the number of variant records collapsed.
+/// [`ReferenceBlockInterval`]s, returning the number of variant records collapsed. A half-call stays
+/// where another record of the position calls more copies, because a block belongs to no allele.
 pub fn collapse_hom_ref_blocks(data: &mut WarpCapsuleData, min_dp: u32) -> usize {
     let mut kept = Vec::with_capacity(data.records.len());
     let mut collapsed = 0_usize;
     let mut new_blocks = Vec::new();
+    let mut most_copies: BTreeMap<(ContigId, u32), u8> = BTreeMap::new();
+    for rec in &data.records {
+        if let LocusAnchor::Linear {
+            contig, pos_0based, ..
+        } = rec.anchor
+        {
+            let most = most_copies.entry((contig, pos_0based)).or_default();
+            *most = rec.gt.called_ploidy().max(*most);
+        }
+    }
     for rec in data.records.drain(..) {
         let LocusAnchor::Linear {
             contig, pos_0based, ..
@@ -22,7 +35,9 @@ pub fn collapse_hom_ref_blocks(data: &mut WarpCapsuleData, min_dp: u32) -> usize
             kept.push(rec);
             continue;
         };
+        let most = most_copies.get(&(contig, pos_0based)).copied();
         let eligible = rec.gt.is_called_ref_only()
+            && most.is_none_or(|most| rec.gt.called_ploidy() >= most)
             && rec.partition == PartitionKind::GermlineDiploid
             && rec.somatic_vaf.is_none()
             && rec.heteroplasmy.is_none()

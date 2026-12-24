@@ -65,6 +65,8 @@ pub(super) struct FormatLayout {
     pub(super) min_dp: Option<usize>,
     pub(super) ad: Option<usize>,
     pub(super) pl: Option<usize>,
+    /// `LEN`, the length of a reference block.
+    pub(super) len: Option<usize>,
     kinds: Vec<Field>,
     pub(super) has_special_flags: bool,
     pub(super) has_no_extra_tags: bool,
@@ -152,6 +154,7 @@ impl FormatLayout {
                 Field::MinDp => out.min_dp = Some(idx),
                 Field::Ad => out.ad = Some(idx),
                 Field::Pl => out.pl = Some(idx),
+                Field::Len => out.len = Some(idx),
                 _ => {}
             }
             out.kinds.push(kind);

@@ -222,8 +222,10 @@ impl EntryPhase {
 pub(crate) struct PhaseScan {
     entries: Vec<EntryPhase>,
     phased: Bits,
-    /// Phased genotypes without a called copy.
+    /// Positions called without any copy and phased.
     phased_no_call: Bits,
+    /// Those of [`Self::phased_no_call`] without a genotype on the record of the queried allele.
+    allele_no_call: Bits,
     called_first: Bits,
     haploid: Bits,
     half: Bits,
@@ -264,6 +266,7 @@ impl PhaseScan {
             entries,
             phased: Bits::new(words),
             phased_no_call: Bits::new(words),
+            allele_no_call: Bits::new(words),
             called_first: Bits::new(words),
             haploid: Bits::new(words),
             half: Bits::new(words),
@@ -317,7 +320,6 @@ impl PhaseScan {
                 self.star_first.or_and(&self.tmp, claimed);
             }
         }
-        self.phased_no_call.andnot(&state.taken);
         add_carriers(phased_carriers, state, &mut self.tmp, &mut self.phased);
         // The record of another allele shows `1/.` as `0/.`.
         add_carriers(first_carriers, state, &mut self.tmp, &mut self.called_first);
@@ -330,6 +332,8 @@ impl PhaseScan {
         phased: impl Iterator<Item = CarrierPhase<'a>>,
         first: impl Iterator<Item = CarrierPhase<'a>>,
     ) {
+        self.allele_no_call.copy_from(&self.phased_no_call);
+        self.allele_no_call.andnot(&state.taken);
         self.allele_phased.clear_all();
         self.allele_first.clear_all();
         add_carriers(phased, state, &mut self.tmp, &mut self.allele_phased);
@@ -361,9 +365,9 @@ impl PhaseScan {
             .with_called_first(self.called_first.contains(local))
     }
 
-    /// Subjects without a genotype whose no-call is phased.
+    /// Subjects without a genotype for the queried allele whose no-call is phased.
     pub(crate) const fn phased_no_calls(&self) -> &Bits {
-        &self.phased_no_call
+        &self.allele_no_call
     }
 }
 

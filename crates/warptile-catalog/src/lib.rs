@@ -35,6 +35,7 @@ mod engine_writer;
 pub mod facts;
 mod facts_differ;
 mod facts_fold;
+mod facts_own;
 mod facts_phase;
 mod facts_ploidy;
 mod facts_runs;
@@ -53,6 +54,7 @@ mod query_bits;
 mod query_eval;
 mod query_genotypes;
 mod query_overlay;
+mod query_own;
 mod query_phase;
 pub mod query_region;
 mod query_resolve;
@@ -93,10 +95,10 @@ pub use engine_bulk::{
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
 pub use facts::{
-    BandFact, CallFact, CoverFact, Fact, PhaseFact, PhaseKind, PloidyFact, SlotKind, StarFact,
-    WindowFact, WitnessFact, allele_graph_snarl_node, allele_linear_locus, cut_stars_at_no_calls,
-    derive_callset_facts, derive_partial_facts, explicit_star_origin, graph_snarl_window_pos,
-    is_explicit_star, settle_phase, split_by_window,
+    BandFact, CallFact, CoverFact, Fact, OwnFact, PhaseFact, PhaseKind, PloidyFact, SlotKind,
+    StarFact, WindowFact, WitnessFact, allele_graph_snarl_node, allele_linear_locus,
+    cut_stars_at_no_calls, derive_callset_facts, derive_partial_facts, explicit_star_origin,
+    graph_snarl_window_pos, is_explicit_star, settle_phase, split_by_window,
 };
 pub use facts_ploidy::settle_ploidy;
 pub use frame::MAGIC_TILE_AUX_V4;

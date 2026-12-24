@@ -347,6 +347,8 @@ impl QueryContext<'_> {
         let indices: Vec<u32> = indices.into_iter().map(|(idx, _)| idx).collect();
         scan.seek(locus.pos, &indices)?;
         if let Some(uid) = locus.allele {
+            let target = scan.view.as_ref().and_then(|v| v.allele_index(&uid));
+            scan.select(target, &uid);
             scan.somatic_hits(&uid, &mut out.resolution.somatic)?;
         }
         scan.stripe_locus(locus.allele).collect(out);
@@ -417,12 +419,20 @@ impl QueryContext<'_> {
                     }
                 }
             }
+            let site = target.and_then(|idx| slice.site(idx));
+            if let Some(own) = slice
+                .own_calls
+                .iter()
+                .find(|o| Some(o.allele_idx) == target)
+            {
+                let carriers = site.map_or_else(
+                    || Bits::new(words),
+                    |s| Bits::from_bitmap(words, &s.carriers),
+                );
+                ev.apply_own_calls(Some(own), None, &[], carriers);
+            }
             evidence.push(ev);
-            planes.push(
-                target
-                    .and_then(|idx| slice.site(idx))
-                    .map(EntryPlanes::from),
-            );
+            planes.push(site.map(EntryPlanes::from));
         }
         let expected = ExpectedPloidy::new(*self, locus.contig, stripe, words);
         StripeLocus {

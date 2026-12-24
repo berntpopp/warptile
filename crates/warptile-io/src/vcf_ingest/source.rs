@@ -84,6 +84,8 @@ pub(super) struct VariantSource<'r> {
     pub(super) header: vcf::Header,
     body: Body<'r>,
     number: u64,
+    /// Line read beyond the end of the last batch.
+    pending: Option<NumberedLine>,
 }
 
 enum Body<'r> {
@@ -172,6 +174,7 @@ impl<'r> VariantSource<'r> {
             header,
             body: Body::Text(Box::new(vcf_reader.into_inner())),
             number,
+            pending: None,
         })
     }
 
@@ -187,6 +190,7 @@ impl<'r> VariantSource<'r> {
             header,
             body: Body::Bcf(Box::new(bcf_reader.into_inner())),
             number: 0,
+            pending: None,
         })
     }
 
@@ -198,18 +202,48 @@ impl<'r> VariantSource<'r> {
         }
     }
 
-    /// Fills `batch` with up to [`LINE_BATCH_SIZE`] data lines; `false` at end of input.
+    /// Fills `batch` with about [`LINE_BATCH_SIZE`] data lines; `false` at end of input. Lines whose
+    /// alleles can share a position are never split between batches.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for overlong, truncated, or malformed records.
     pub(super) fn next_batch(&mut self, batch: &mut LineBatch) -> Result<bool, CoreError> {
         batch.len = 0;
-        let unit = self.unit();
         let mut bytes = 0_usize;
         while batch.len < LINE_BATCH_SIZE && bytes < LINE_BATCH_BYTES {
             let Some(slot) = batch.next_slot() else {
                 break;
             };
+            if !self.next_line(slot)? {
+                return Ok(batch.len > 0);
+            }
+            bytes = bytes.saturating_add(slot.text.len());
+            batch.len = batch.len.saturating_add(1);
+        }
+        let mut reach = Reach::default();
+        batch.lines().iter().for_each(|l| reach.add(&l.text));
+        while let Some(slot) = batch.next_slot() {
+            if !self.next_line(slot)? {
+                break;
+            }
+            if !reach.meets(&slot.text) {
+                self.pending = Some(std::mem::take(slot));
+                break;
+            }
+            reach.add(&slot.text);
+            batch.len = batch.len.saturating_add(1);
+        }
+        Ok(batch.len > 0)
+    }
+
+    /// Reads the next line that is not empty into `slot`; `false` at end of input.
+    fn next_line(&mut self, slot: &mut NumberedLine) -> Result<bool, CoreError> {
+        if let Some(line) = self.pending.take() {
+            *slot = line;
+            return Ok(true);
+        }
+        let unit = self.unit();
+        loop {
             slot.text.clear();
             self.number = self.number.saturating_add(1);
             slot.number = self.number;
@@ -219,14 +253,48 @@ impl<'r> VariantSource<'r> {
             }
             .map_err(|e| at_line(e, unit, self.number))?;
             if !more {
-                break;
+                return Ok(false);
             }
             if !slot.text.is_empty() {
-                bytes = bytes.saturating_add(slot.text.len());
-                batch.len = batch.len.saturating_add(1);
+                return Ok(true);
             }
         }
-        Ok(batch.len > 0)
+    }
+}
+
+/// Last position on a contig that an allele of the lines so far can have.
+#[derive(Default)]
+struct Reach {
+    contig: String,
+    last: u64,
+}
+
+impl Reach {
+    /// Contig, `POS`, and the last `POS` that trimming can give an allele, of a well-formed line.
+    fn of(line: &str) -> Option<(&str, u64, u64)> {
+        let mut cols = line.split('\t');
+        let contig = cols.next()?;
+        let pos: u64 = cols.next()?.parse().ok()?;
+        let reference = cols.nth(1)?.len();
+        let longest = cols.next()?.split(',').map(str::len).max()?;
+        let shared = u64::try_from(reference.min(longest)).ok()?;
+        Some((contig, pos, pos.saturating_add(shared.saturating_sub(1))))
+    }
+
+    fn add(&mut self, line: &str) {
+        let Some((contig, _, last)) = Self::of(line) else {
+            return;
+        };
+        if self.contig == contig {
+            self.last = self.last.max(last);
+        } else {
+            contig.clone_into(&mut self.contig);
+            self.last = last;
+        }
+    }
+
+    fn meets(&self, line: &str) -> bool {
+        Self::of(line).is_some_and(|(contig, pos, _)| self.contig == contig && pos <= self.last)
     }
 }
 

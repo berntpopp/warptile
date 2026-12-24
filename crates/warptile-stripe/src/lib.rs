@@ -28,6 +28,7 @@ pub mod columns;
 pub mod dosage_column;
 mod inferred_stars;
 pub mod matmul;
+mod own_calls;
 pub mod planes;
 mod planes_wire;
 mod planes_wire_dir;
@@ -75,13 +76,14 @@ pub use dosage_column::{
     decode_gp, encode_ds, encode_gp,
 };
 pub use matmul::{TraitWeights, gwas_xty_wire, score_batch_xw_section, score_batch_xw_wire};
+pub use own_calls::OwnCalls;
 pub use planes::{
     CodecWitnessEntry, CommonEncoding, CommonPlaneBlock, CommonSitePosting, CommonSiteRef,
     EncodedCommonBlock, GQ_BIN_FLOORS, LD_ANCHOR_WINDOW, PBWT_BLOCK_SITES, PlaneKind,
     PostingEncoding, RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry, SitePlane,
     WitnessPlane, dequantize_gq, gq_to_bin, quantize_gq,
 };
-pub use ploidy_wire::read_ploidy;
+pub use ploidy_wire::{PloidyItem, add_own_record, read_ploidy};
 pub use range_read::{
     LocusLeafPlan, PrefixParseOutcome, SECTION_SUBTOC_LEN, SECTION_SUBTOC_LEN_U32,
     SECTION_SUBTOC_TAG, SECTION_SUBTOC_VERSION, SectionDirRanges, SectionLeafBytes, SectionSubToc,
@@ -99,9 +101,9 @@ pub use section::{
 pub use section_phase::SectionPhase;
 pub use somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
 pub use supertile::{
-    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_PHASE, FLAG_SECTION_SUBTOC, FLAG_SOMATIC,
-    FLAG_STAR_PLOIDY, LocusQuery, PlaneCensus, SectionDirEntry, SuperTile, SuperTileBuilder,
-    SuperTileHeader, TileAllele, WTL_HEADER_LEN,
+    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_OWN_CALLS, FLAG_PHASE, FLAG_SECTION_SUBTOC,
+    FLAG_SOMATIC, FLAG_STAR_PLOIDY, LocusQuery, PlaneCensus, SectionDirEntry, SuperTile,
+    SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
 };
 pub use supertile_locus::{LocusSectionSlice, PloidyEntry, SitePosting};
 pub use supertile_view::SuperTileView;

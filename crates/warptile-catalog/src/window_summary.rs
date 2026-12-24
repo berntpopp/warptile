@@ -26,7 +26,7 @@ use crate::query_region::{RegionSiteSummary, SiteCounts};
 pub const MAGIC_WINDOW_SUMMARY_V1: [u8; 8] = *b"WSUM\x01\x00\x00\x00";
 /// Version of the genotype evaluation. Increase it whenever a count or statistic changes for the
 /// same stored data; summaries of other versions are ignored.
-const EVALUATION_VERSION: u32 = 2;
+const EVALUATION_VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 3;
 const MAX_BODY_BYTES: usize = 1 << 28;
 

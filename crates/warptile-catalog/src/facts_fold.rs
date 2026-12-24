@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_core::{GlobalSubjectId, ModalitySlot, WindowId};
 
-use crate::facts::Fact;
+use crate::deletion_vectors::StripeMvccVector;
+use crate::facts::{Fact, SlotKind};
 use crate::facts_runs::{expand_run_list, expand_runs};
 use crate::memwal::WalEntry;
 
@@ -83,5 +84,34 @@ fn edited_slots(deltas: &[(Fact, i64)]) -> BTreeSet<(GlobalSubjectId, ModalitySl
         .iter()
         .filter(|(fact, sign)| *sign < 0 && matches!(fact, Fact::Band(_)))
         .map(|(fact, _)| (fact.subject(), fact.modality()))
+        .collect()
+}
+
+/// Returns `true` if `fact` is visible under the stripe MVCC vector.
+#[must_use]
+pub fn is_fact_live(fact: &Fact, vector: Option<&StripeMvccVector>) -> bool {
+    let Some(vector) = vector else {
+        return false;
+    };
+    if matches!(fact, Fact::Cover(_)) {
+        return true;
+    }
+    let local = fact.subject().local_id();
+    if vector.is_tombstoned(local) {
+        return false;
+    }
+    match fact.slot() {
+        SlotKind::Germline => vector.is_active(local, fact.modality()),
+        SlotKind::Somatic => true,
+    }
+}
+
+/// Effective live facts: positive folded count and visible under `vector`.
+#[must_use]
+pub fn live_facts(counts: &BTreeMap<Fact, i64>, vector: Option<&StripeMvccVector>) -> Vec<Fact> {
+    counts
+        .iter()
+        .filter(|(f, c)| **c > 0 && is_fact_live(f, vector))
+        .map(|(f, _)| *f)
         .collect()
 }

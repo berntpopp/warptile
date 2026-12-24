@@ -1,0 +1,257 @@
+//! Finds samples that are called on fewer copies on the line of an allele than elsewhere at its
+//! position.
+//!
+//! Evidence is kept per position, where the most complete call counts, but the line of an allele
+//! decides who was called for that allele. The samples listed here keep a record of that line, from
+//! which [`Fact::Own`](warptile_catalog::Fact::Own) follows. Only positions with several lines, or
+//! with a line inside a reference block, are looked at.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rayon::prelude::*;
+use warptile_core::{AlleleFlags, AlleleUid, ContigId};
+
+use super::bulk::ParsedLine;
+
+/// Copies from which on a genotype counts as complete.
+pub(super) const COMPLETE: u8 = 2;
+
+/// Call of one sample for one allele of a line, where the position has a call of more copies, or
+/// where other lines name the allele too and do not agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct OwnCall {
+    pub(super) sample: u32,
+    /// 1-based allele of the line.
+    pub(super) alt: u16,
+    /// Called copies on the lines of the allele. With [`COMPLETE`] ones nothing differs from the
+    /// position, but all records are needed to tell.
+    pub(super) copies: u8,
+    /// No earlier line lists this call for the same allele.
+    pub(super) first: bool,
+}
+
+/// Reference block of an earlier batch that reaches beyond it.
+#[derive(Debug)]
+struct OpenBlock {
+    contig: ContigId,
+    start: u32,
+    end: u32,
+    /// Called copies and end, per sample.
+    samples: Vec<(u8, u32)>,
+}
+
+/// Reference blocks that later lines may lie in.
+#[derive(Debug, Default)]
+pub(super) struct OpenBlocks(Vec<OpenBlock>);
+
+#[derive(Clone, Copy)]
+enum Block<'b, 'l> {
+    Open(&'b OpenBlock),
+    Line(&'b ParsedLine<'l>),
+}
+
+impl Block<'_, '_> {
+    /// Copies called by the block for `sample` at `pos`.
+    fn copies(self, sample: u32, pos: u32) -> u8 {
+        let index = usize::try_from(sample).unwrap_or(usize::MAX);
+        let call = match self {
+            Self::Open(block) => block.samples.get(index).copied(),
+            Self::Line(line) => block_call(line, index),
+        };
+        call.filter(|&(_, end)| pos < end).map_or(0, |c| c.0)
+    }
+}
+
+/// Copies and end that the reference block `line` gives a sample.
+fn block_call(line: &ParsedLine<'_>, sample: usize) -> Option<(u8, u32)> {
+    let copies = called_copies(line.gt_text(sample)?);
+    Some((copies, line.block_end(sample)))
+}
+
+/// Called copies of a genotype, at most [`COMPLETE`]. The parser reports malformed ones later.
+pub(super) fn called_copies(gt: &str) -> u8 {
+    let called = gt.split(['/', '|']).filter(|a| !matches!(*a, "" | "."));
+    called.take(2).fold(0, |n, _| n + 1)
+}
+
+/// All that a batch says about one position.
+struct Position<'b, 'l> {
+    pos: u32,
+    /// Ascending line indices.
+    lines: Vec<usize>,
+    blocks: Vec<Block<'b, 'l>>,
+}
+
+impl OpenBlocks {
+    /// Fills [`ParsedLine::own`]. `lines` must hold all lines of a position, except for the blocks
+    /// that began before.
+    pub(super) fn note_own_calls(&mut self, lines: &mut [ParsedLine<'_>], samples: usize) {
+        if samples == 0 {
+            return;
+        }
+        let found: Vec<(usize, OwnCall)> = shared_positions(lines, &self.0, samples)
+            .par_iter()
+            .flat_map_iter(|position| own_calls_at(position, lines, samples))
+            .collect();
+        for (index, own) in found {
+            if let Some(line) = lines.get_mut(index) {
+                line.own.push(own);
+                line.list_sample(own.sample);
+            }
+        }
+        for line in &mut *lines {
+            line.own.sort_unstable();
+        }
+        self.carry_over(lines, samples);
+    }
+
+    /// Keeps the blocks that reach beyond the last line.
+    fn carry_over(&mut self, lines: &[ParsedLine<'_>], samples: usize) {
+        let Some(last) = lines.last().map(|l| (l.site.contig, l.site.pos_0based)) else {
+            return;
+        };
+        self.0.retain(|b| b.contig == last.0 && b.end > last.1);
+        for line in lines.iter().filter(|l| is_block(l)) {
+            let site = &line.site;
+            let end = longest_end(line, samples);
+            if site.contig == last.0 && end > last.1 {
+                let calls = (0..samples).map(|s| block_call(line, s).unwrap_or_default());
+                self.0.push(OpenBlock {
+                    contig: site.contig,
+                    start: site.pos_0based,
+                    end,
+                    samples: calls.collect(),
+                });
+            }
+        }
+    }
+}
+
+fn is_block(line: &ParsedLine<'_>) -> bool {
+    line.is_germline() && line.site.is_reference_only()
+}
+
+fn longest_end(line: &ParsedLine<'_>, samples: usize) -> u32 {
+    // Without a length per sample all ends are equal.
+    let samples = if line.has_block_lengths() { samples } else { 1 };
+    let ends = (0..samples).map(|s| line.block_end(s));
+    ends.max().unwrap_or(0)
+}
+
+/// Positions of alleles at which more than one line or block is evidence.
+fn shared_positions<'b, 'l>(
+    lines: &'b [ParsedLine<'l>],
+    open: &'b [OpenBlock],
+    samples: usize,
+) -> Vec<Position<'b, 'l>> {
+    let mut calls: Vec<(ContigId, u32, usize)> = Vec::new();
+    let earlier = open.iter();
+    let mut blocks: Vec<(ContigId, u32, u32, Block<'b, 'l>)> = earlier
+        .map(|b| (b.contig, b.start, b.end, Block::Open(b)))
+        .collect();
+    for (index, line) in lines.iter().enumerate() {
+        let site = &line.site;
+        if is_block(line) {
+            let end = longest_end(line, samples);
+            blocks.push((site.contig, site.pos_0based, end, Block::Line(line)));
+        } else if line.is_germline() {
+            let positions = site.call_positions.iter();
+            calls.extend(positions.map(|&pos| (site.contig, pos, index)));
+        }
+    }
+    calls.sort_unstable();
+    blocks.sort_by_key(|b| (b.0, b.1));
+    let mut waiting = blocks.into_iter().peekable();
+    let mut covering: Vec<(ContigId, u32, u32, Block<'b, 'l>)> = Vec::new();
+    let mut out = Vec::new();
+    for group in calls.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let Some(&(contig, pos, _)) = group.first() else {
+            continue;
+        };
+        while let Some(block) = waiting.next_if(|b| (b.0, b.1) <= (contig, pos)) {
+            covering.push(block);
+        }
+        covering.retain(|b| b.0 == contig && b.2 > pos);
+        if group.len() > 1 || !covering.is_empty() {
+            out.push(Position {
+                pos,
+                lines: group.iter().map(|c| c.2).collect(),
+                blocks: covering.iter().map(|b| b.3).collect(),
+            });
+        }
+    }
+    out
+}
+
+/// Compares the calls of every allele at `position` with the most complete ones there.
+fn own_calls_at(
+    position: &Position<'_, '_>,
+    lines: &[ParsedLine<'_>],
+    samples: usize,
+) -> Vec<(usize, OwnCall)> {
+    let mut low: BTreeMap<usize, Vec<(u32, u8)>> = BTreeMap::new();
+    let mut alleles: BTreeMap<AlleleUid, Vec<(usize, u16)>> = BTreeMap::new();
+    for &index in &position.lines {
+        let Some(line) = lines.get(index) else {
+            continue;
+        };
+        low.insert(index, line.incomplete_calls(samples));
+        for alt in &line.site.precomputed_alts {
+            let is_star = alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR);
+            if alt.pos_0based == position.pos && !is_star {
+                let named = alleles.entry(alt.allele_uid).or_default();
+                named.push((index, alt.alt_idx_1based));
+            }
+        }
+    }
+    let copies_on = |index: usize, sample: u32| {
+        let calls = low.get(&index).map_or(&[][..], Vec::as_slice);
+        let at = calls.binary_search_by_key(&sample, |c| c.0).ok();
+        at.and_then(|at| calls.get(at)).map_or(COMPLETE, |c| c.1)
+    };
+    let mut out = Vec::new();
+    for named in alleles.values() {
+        let candidates = named.iter().filter_map(|(index, _)| low.get(index));
+        let candidates: BTreeSet<u32> = candidates.flatten().map(|c| c.0).collect();
+        for sample in candidates {
+            let own = named.iter().map(|&(index, _)| copies_on(index, sample));
+            let own = own.max().unwrap_or(COMPLETE);
+            let elsewhere = position.lines.iter().map(|&l| copies_on(l, sample));
+            let blocks = position.blocks.iter();
+            let blocks = blocks.map(|b| b.copies(sample, position.pos));
+            if own == COMPLETE || elsewhere.chain(blocks).any(|c| c > own) {
+                out.extend(named.iter().enumerate().map(|(n, &(index, alt))| {
+                    let call = OwnCall {
+                        sample,
+                        alt,
+                        copies: own,
+                        first: n == 0,
+                    };
+                    (index, call)
+                }));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::called_copies;
+
+    #[test]
+    fn copies() {
+        for (gt, copies) in [
+            (".", 0),
+            ("./.", 0),
+            ("0", 1),
+            ("./1", 1),
+            ("1|.", 1),
+            ("0/12", 2),
+            ("/0/1", 2),
+            ("0/1/1", 2),
+        ] {
+            assert_eq!(called_copies(gt), copies, "{gt}");
+        }
+    }
+}
