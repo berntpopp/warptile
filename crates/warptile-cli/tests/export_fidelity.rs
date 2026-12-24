@@ -265,3 +265,35 @@ fn min_gq_filters_reference_calls_only_when_asked() {
         &["--contig", "chr1", "--pos", "299", "--min-gq", "25"],
     );
 }
+
+/// The allele `GTC>GTT` changes the base two positions right of its `POS`, inside the deletion of
+/// the next line. Sample A has no call there, so the deletion must not imply `*`.
+#[test]
+fn a_no_call_before_the_line_of_its_deletion_stays_missing() {
+    for mode in [
+        &[][..],
+        &["--collapse-hom-ref"],
+        &["--bulk-load"],
+        &["--bulk-load", "--profile", "locus-gt"],
+    ] {
+        for no_call in ["./.", ".|."] {
+            let store = Store::init(&["--plaintext"]);
+            let vcf = format!(
+                "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\n\
+                 chr1\t100\t.\tGTC\tGTT\t.\tPASS\t.\tGT\t{no_call}\t0/1\n\
+                 chr1\t101\t.\tTCAG\tT\t.\tPASS\t.\tGT\t1/1\t0/0\n"
+            );
+            let input = store.write("in.vcf", &vcf);
+            let mut args = vec!["--input", &input];
+            args.extend_from_slice(mode);
+            store.run("ingest", &args);
+            let out = store.path("out.vcf");
+            store.run("export", &["--format", "vcf", "--output", &out]);
+            let text = fs::read_to_string(&out).unwrap();
+            let got = rows(&text);
+            let snv = got.iter().find(|r| r.2 != "TCAG").unwrap();
+            assert_eq!(snv.5, [no_call, "0/1"], "{mode:?}: {text}");
+            assert_eq!(snv.3, "T", "{mode:?}: {text}");
+        }
+    }
+}
