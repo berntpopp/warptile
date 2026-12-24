@@ -29,7 +29,12 @@ pub struct ScrubReport {
     pub remaining_alleles: u32,
 }
 
-fn scrub_section(section: &mut ModalitySection, shredded: &Bitmap, touched: &mut Bitmap) {
+fn scrub_section(
+    section: &mut ModalitySection,
+    shredded: &Bitmap,
+    touched: &mut Bitmap,
+) -> Result<(), CoreError> {
+    section.phase.scrub_subjects(shredded, &section.sites)?;
     let active_hit = section.callability.active().and(shredded);
     if !active_hit.is_empty() {
         touched.or_inplace(&active_hit);
@@ -54,7 +59,6 @@ fn scrub_section(section: &mut ModalitySection, shredded: &Bitmap, touched: &mut
     }
 
     section.spanning_deletions.scrub_subjects(shredded);
-    section.phase.scrub_subjects(shredded);
 
     for star in &mut section.stars {
         let het_hit = star.star_het.and(shredded);
@@ -103,6 +107,7 @@ fn scrub_section(section: &mut ModalitySection, shredded: &Bitmap, touched: &mut
             true
         }
     });
+    Ok(())
 }
 
 fn compact_alleles(tile: &mut SuperTile) -> Result<(Vec<AlleleUid>, u32), CoreError> {
@@ -268,7 +273,7 @@ impl SuperTile {
         let mut touched_by_stripe: BTreeMap<SubjectStripeId, Bitmap> = BTreeMap::new();
         for section in self.sections.values_mut() {
             let touched = touched_by_stripe.entry(section.stripe).or_default();
-            scrub_section(section, shredded, touched);
+            scrub_section(section, shredded, touched)?;
         }
         for som in &mut self.somatic {
             let touched = touched_by_stripe.entry(som.stripe()).or_default();

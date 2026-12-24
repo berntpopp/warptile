@@ -47,7 +47,7 @@ pub use fsst::{
     FSST_ESCAPE, FSST_MAX_SYMBOL_LEN, FSST_MAX_SYMBOLS, FSST_SAMPLE_BUDGET, FSST_TRAIN_PASSES,
     FsstSymbolTable,
 };
-pub use phase_plane::{PhasePlane, PhaseRun, PhaseRunKind, PhaseSiteRef};
+pub use phase_plane::{PhasePlane, PhaseRun, PhaseRunKind, PhaseSiteRef, StoredPhase};
 pub use rare_plane::witness::{VAF_BPS_SCALE, WitnessEntry, WitnessPlane};
 pub use rare_plane::{
     GQ_BIN_FLOORS, GQ_NIBBLE_STEP, LEGACY_GQ_BIN_BASE, MAX_RARE_MINIBLOCK_BYTES,

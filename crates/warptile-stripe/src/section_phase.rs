@@ -5,7 +5,7 @@
 //! fetch or parse it.
 
 use croaring::Bitmap;
-use warptile_codec::{PhasePlane, PhaseSiteRef};
+use warptile_codec::{PhasePlane, PhaseSiteRef, StoredPhase};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, ModalitySlot, SubjectStripeId};
 
@@ -25,6 +25,10 @@ pub enum SectionPhase {
     Unknown,
     /// The tile stores phase, but this section was decoded without it.
     NotLoaded,
+    /// As [`Self::NotLoaded`], with the stored block at hand to remove subjects and to write it
+    /// again. It fits the genotypes of the section only as long as they change by
+    /// [`SuperTile::scrub_subjects`](crate::SuperTile::scrub_subjects).
+    Stored(StoredPhase),
     /// Phase and allele order of all genotypes.
     Loaded(PhasePlane),
 }
@@ -37,22 +41,34 @@ impl SectionPhase {
     pub fn plane(&self) -> Result<Option<&PhasePlane>, CoreError> {
         match self {
             Self::Unknown => Ok(None),
-            Self::NotLoaded => Err(CoreError::Codec(
+            Self::NotLoaded | Self::Stored(_) => Err(CoreError::Codec(
                 "section was decoded without its phase".to_owned(),
             )),
             Self::Loaded(plane) => Ok(Some(plane)),
         }
     }
 
-    pub(crate) fn scrub_subjects(&mut self, shredded: &Bitmap) {
-        if let Self::Loaded(plane) = self {
-            plane.scrub_subjects(shredded);
+    /// Call this before removing `shredded` from `sites`.
+    pub(crate) fn scrub_subjects(
+        &mut self,
+        shredded: &Bitmap,
+        sites: &[SitePlane],
+    ) -> Result<(), CoreError> {
+        match self {
+            Self::Unknown | Self::NotLoaded => Ok(()),
+            Self::Stored(stored) => stored.scrub_subjects(shredded, &phase_sites(sites)),
+            Self::Loaded(plane) => {
+                plane.scrub_subjects(shredded);
+                Ok(())
+            }
         }
     }
 
     /// Renumbers alleles; alleles without a new number must have lost all carriers.
     pub(crate) fn remap_alleles(&mut self, new_index: impl Fn(u32) -> Option<u32>) {
-        if let Self::Loaded(plane) = self {
+        if let Self::Stored(stored) = self {
+            stored.remap_alleles(new_index);
+        } else if let Self::Loaded(plane) = self {
             let old = std::mem::take(&mut plane.first);
             plane.first = old
                 .into_iter()
@@ -92,7 +108,9 @@ impl ModalitySection {
     }
 
     pub(crate) fn encode_phase(&self, w: &mut WireWriter) -> Result<(), CoreError> {
-        if let Some(plane) = self.phase.plane()? {
+        if let SectionPhase::Stored(stored) = &self.phase {
+            w.write_raw(&stored.encode_wire()?);
+        } else if let Some(plane) = self.phase.plane()? {
             w.write_raw(&plane.encode_wire(&phase_sites(&self.sites))?);
         }
         Ok(())
@@ -138,6 +156,22 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         if !phase.is_empty() {
             let plane = PhasePlane::decode_wire(phase, &phase_sites(&section.sites))?;
             section.phase = SectionPhase::Loaded(plane);
+        }
+        Ok(Some(section))
+    }
+
+    /// Same as [`Self::decode_section`], keeping the phase as [`SectionPhase::Stored`].
+    pub(crate) fn decode_section_for_rewrite(
+        &self,
+        stripe: SubjectStripeId,
+        modality: ModalitySlot,
+    ) -> Result<Option<ModalitySection>, CoreError> {
+        let Some(slice) = self.section_slice(stripe, modality) else {
+            return Ok(None);
+        };
+        let (mut section, phase) = self.decode_section_slice(slice)?;
+        if !phase.is_empty() {
+            section.phase = SectionPhase::Stored(StoredPhase::parse(phase)?);
         }
         Ok(Some(section))
     }
