@@ -26,6 +26,8 @@ use crate::partitions::{CatalogPartitions, DirtyPartitions};
 use crate::store_uri::StoreUri;
 use crate::tile_cache::LruSuperTileCache;
 
+mod window;
+
 /// Maximum concurrent Puffin MVCC vector fetches during catalog open.
 const MAX_CONCURRENT_VECTOR_FETCHES: usize = 16;
 

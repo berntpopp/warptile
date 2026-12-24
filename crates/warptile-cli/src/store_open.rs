@@ -6,7 +6,8 @@ use tracing::warn;
 use warptile_capsule::FileEnvelopeKeyring;
 use warptile_catalog::{EngineConfig, ManifestManager, ManifestSnapshot, StoreUri, WarptileEngine};
 use warptile_core::{
-    CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile, assembly_names,
+    CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile, WindowId,
+    assembly_names,
 };
 
 use crate::args::StoreAccessArgs;
@@ -160,6 +161,25 @@ pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_query(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    open_for_query(access, None).await
+}
+
+/// Like [`open_store_for_query`], but only for the position `pos` of `contig`.
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_locus(
+    access: &StoreAccessArgs,
+    contig: &str,
+    pos: u32,
+) -> Result<OpenedStore, CoreError> {
+    open_for_query(access, Some((contig, pos))).await
+}
+
+async fn open_for_query(
+    access: &StoreAccessArgs,
+    locus: Option<(&str, u32)>,
+) -> Result<OpenedStore, CoreError> {
     require_local_dir(access)?;
     let state_root = access.local_state_root()?;
     let meta = StoreMeta::load_minimal(&state_root)?;
@@ -169,12 +189,18 @@ pub async fn open_store_for_query(access: &StoreAccessArgs) -> Result<OpenedStor
         ..EngineConfig::default()
     };
     let parsed_uri = warptile_catalog::StoreUri::parse(&access.store)?;
-    let mut engine = WarptileEngine::open_readonly_uri(&parsed_uri, config)
-        .await
-        .map_err(|e| match e {
-            CoreError::NotFound(_) => no_store(access),
-            other => other,
-        })?;
+    let window = locus.and_then(|(name, pos)| {
+        let contig = meta.contigs.id_of(name)?;
+        Some(WindowId::from_linear_pos(contig, pos).0)
+    });
+    let opened = match window {
+        Some(window) => WarptileEngine::open_readonly_window(&parsed_uri, config, window).await,
+        None => WarptileEngine::open_readonly_uri(&parsed_uri, config).await,
+    };
+    let mut engine = opened.map_err(|e| match e {
+        CoreError::NotFound(_) => no_store(access),
+        other => other,
+    })?;
     erasure::ensure_none_pending(&state_root, &engine)?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
