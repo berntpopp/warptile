@@ -14,7 +14,8 @@ use warptile_capsule::{
     WarpCapsuleWriter,
 };
 use warptile_core::{
-    CallsetId, ContigId, CoreError, EnvelopeCryptor, ExtTagValue, GlobalSubjectId,
+    CallsetId, CapsuleVariantRecord, ContigId, CoreError, EnvelopeCryptor, ExtTagValue,
+    GlobalSubjectId,
 };
 
 use super::bulk::{LineContext, parse_batch, process_batch};
@@ -36,6 +37,8 @@ const REBUILD_BATCH: usize = 16;
 /// Total `INFO` text up to which the parsed form is kept for all samples to copy. It takes several
 /// times as much memory.
 const MAX_PARSED_INFO: usize = 16 * 1024 * 1024;
+/// `INFO` text after which the rows of a capsule are encoded as a chunk of their own.
+const CHUNK_INFO: usize = 4 * 1024 * 1024;
 /// Placeholder tag naming the site whose `INFO` text a spooled record refers to.
 const TAG_SITE: &str = "WARP:SITE";
 
@@ -51,6 +54,9 @@ pub struct SpooledCallsets {
     parsed_info: Vec<InfoTags>,
     header: HeaderInfo,
     sites: Vec<CohortVariantSite>,
+    info_in_rows: bool,
+    /// See [`CHUNK_INFO`].
+    chunk_info: usize,
 }
 
 type InfoTags = Vec<(String, ExtTagValue)>;
@@ -176,7 +182,17 @@ impl SpooledCallsets {
             parsed_info,
             header,
             sites: sites.into_sites(),
+            info_in_rows: true,
+            chunk_info: CHUNK_INFO,
         })
+    }
+
+    /// Leaves `INFO` out of [`IngestedCallset::data`], where it takes many times the memory of the
+    /// genotypes. The capsules still have it.
+    #[must_use]
+    pub const fn without_info_in_rows(mut self) -> Self {
+        self.info_in_rows = false;
+        self
     }
 
     /// Takes every distinct allele the file lists, in no particular order.
@@ -264,19 +280,13 @@ impl SpooledCallsets {
             data = WarpCapsuleReader::open(&bytes, None)?.read_all()?;
             data.mode = mode;
         }
+        let capsule_bytes = self.write_capsule(&mut data, cryptor)?;
         for rec in &mut data.records {
-            let site = rec.ext_tags.iter().position(|(k, _)| k == TAG_SITE);
-            let Some((at, info)) = site.and_then(|at| {
-                let (_, ExtTagValue::Int(idx)) = rec.ext_tags.get(at)? else {
-                    return None;
-                };
-                Some((at, self.info_of(usize::try_from(*idx).ok()?)?))
-            }) else {
-                continue;
-            };
-            rec.ext_tags.splice(at..=at, info).for_each(drop);
+            let info = self.take_site(rec);
+            if self.info_in_rows {
+                self.add_info(rec, info);
+            }
         }
-        let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
         Ok(IngestedCallset {
             sample_name: name,
             header_template_sha256: data.header_template_sha256,
@@ -285,6 +295,72 @@ impl SpooledCallsets {
             capsule_bytes,
         })
     }
+}
+
+impl SpooledCallsets {
+    /// Encodes the capsule of `data` with the `INFO` its rows refer to, a chunk of rows at a time.
+    fn write_capsule(
+        &self,
+        data: &mut WarpCapsuleData,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+    ) -> Result<Vec<u8>, CoreError> {
+        if self.site_info.is_empty() {
+            return WarpCapsuleWriter::write(data, cryptor);
+        }
+        let records = std::mem::take(&mut data.records);
+        let mut part = data.clone();
+        let mut ords = BTreeMap::new();
+        let mut chunks = Vec::new();
+        let mut buffered = 0_usize;
+        for rec in &records {
+            let mut rec = rec.clone();
+            let info = self.take_site(&mut rec);
+            let text = info.and_then(|(_, site)| self.site_info.get(site));
+            buffered = buffered.saturating_add(text.map_or(0, |t| t.len()));
+            self.add_info(&mut rec, info);
+            part.records.push(rec);
+            if buffered >= self.chunk_info {
+                chunks.extend(WarpCapsuleWriter::seal_chunks_from_data(
+                    &part, cryptor, false, &mut ords,
+                )?);
+                clear_rows(&mut part);
+                buffered = 0;
+            }
+        }
+        chunks.extend(WarpCapsuleWriter::seal_chunks_from_data(
+            &part, cryptor, false, &mut ords,
+        )?);
+        data.records = records;
+        WarpCapsuleWriter::stitch_chunks(data, chunks, cryptor, false)
+    }
+
+    /// Removes the placeholder of the `INFO` of `rec`. Returns its place and the site.
+    fn take_site(&self, rec: &mut CapsuleVariantRecord) -> Option<(usize, usize)> {
+        let at = rec.ext_tags.iter().position(|(k, _)| k == TAG_SITE)?;
+        let (_, ExtTagValue::Int(site)) = rec.ext_tags.get(at)? else {
+            return None;
+        };
+        let site = usize::try_from(*site).ok()?;
+        self.site_info.get(site)?;
+        rec.ext_tags.remove(at);
+        Some((at, site))
+    }
+
+    /// Inserts the `INFO` of the site that [`Self::take_site`] returned.
+    fn add_info(&self, rec: &mut CapsuleVariantRecord, place: Option<(usize, usize)>) {
+        if let Some((at, site)) = place
+            && let Some(info) = self.info_of(site)
+        {
+            rec.ext_tags.splice(at..at, info).for_each(drop);
+        }
+    }
+}
+
+fn clear_rows(data: &mut WarpCapsuleData) {
+    data.records.clear();
+    data.ref_blocks.clear();
+    data.spanning_deletions.clear();
+    data.witnesses.clear();
 }
 
 /// Moves the buffered rows of `data` into a compressed lossless chunk.
@@ -301,10 +377,7 @@ fn seal(
         next_chunk_ord,
     )?);
     data.mode = mode;
-    data.records.clear();
-    data.ref_blocks.clear();
-    data.spanning_deletions.clear();
-    data.witnesses.clear();
+    clear_rows(data);
     Ok(())
 }
 

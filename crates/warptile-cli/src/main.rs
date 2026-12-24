@@ -12,6 +12,7 @@ mod cmd_export;
 mod cmd_export_vcz;
 mod cmd_ingest;
 mod cmd_read;
+mod cmd_replace;
 mod cmd_write;
 mod cohort_scan;
 mod count_basis;
@@ -76,7 +77,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
     match command {
         Command::Init(args) => cmd_write::run_init(&args).await,
         Command::Ingest(args) => cmd_write::run_ingest(&args).await,
-        Command::Replace(args) => cmd_write::run_replace(&args).await,
+        Command::Replace(args) => cmd_replace::run_replace(&args).await,
         Command::Delete(args) => cmd_write::run_delete(&args).await,
         Command::Query(args) => cmd_read::run_query(&args).await,
         Command::An(args) => cmd_read::run_an(&args).await,

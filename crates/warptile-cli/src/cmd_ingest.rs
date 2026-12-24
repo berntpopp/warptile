@@ -136,7 +136,8 @@ async fn ingest_vcf_by_callset(
         args.collapse_hom_ref,
         &mut meta.headers,
         &mut meta.contigs,
-    )?;
+    )?
+    .without_info_in_rows();
     apply_modality_scope_and_qc(
         engine,
         &mut meta.contigs,

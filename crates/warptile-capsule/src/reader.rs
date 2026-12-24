@@ -30,6 +30,9 @@ pub struct CapsuleOpenOptions {
     /// Decoded-memory limit per contig group, replacing the default rule described at
     /// [`crate::MAX_DECODED_GROUP_BYTES`]. Raise it only for trusted capsules.
     pub max_decoded_group_bytes: Option<u64>,
+    /// Drops the preserved `INFO` and `FORMAT` extras of every chunk after decoding it, for callers
+    /// that need only genotypes. They can take most of the memory.
+    pub skip_ext_tags: bool,
 }
 
 /// Zero-copy reader over immutable `.warp` v1 capsule bytes.
@@ -315,7 +318,14 @@ impl<'a> WarpCapsuleReader<'a> {
             })?;
             let group = self.decode_entry(entry, chunk_ord, budget)?;
             match group.records {
-                GroupRecords::Lossless(records) => extend_vec(&mut out.records, records),
+                GroupRecords::Lossless(mut records) => {
+                    if self.options.skip_ext_tags {
+                        for rec in &mut records {
+                            rec.ext_tags = Vec::new();
+                        }
+                    }
+                    extend_vec(&mut out.records, records);
+                }
                 GroupRecords::Quantized(calls) => {
                     out.records
                         .extend(calls.iter().map(|c| c.to_record(self.metadata.partition)));

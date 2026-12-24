@@ -1,42 +1,38 @@
 //! Write-path CLI command handlers: `init`, `ingest`, `replace`, `delete`, `annotate`, `compact`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::sync::Arc;
 
 use serde_json::json;
 use tracing::{info, warn};
-use warptile_capsule::{CapsuleDiffer, FileEnvelopeKeyring, WarpCapsuleReader};
+use warptile_capsule::FileEnvelopeKeyring;
 use warptile_catalog::{
-    CallsetDescriptor, CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine,
-    allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos,
+    CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine, allele_graph_snarl_node,
+    allele_linear_locus, graph_snarl_window_pos,
 };
 use warptile_core::{
-    CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoordSystemDigest, CoreError,
-    EnvelopeCryptor, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile,
-    SubjectStripeId, WindowId,
+    CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoreError, EnvelopeCryptor,
+    GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId,
+    WindowId,
 };
-use warptile_io::{
-    IngestedCallset, SiteList, VcfIngestOptions, decode_uid_hex, encode_uid_hex,
-    ingest_vcf_or_bcf_path, into_callset_submission,
-};
+use warptile_io::{decode_uid_hex, encode_uid_hex};
 
 use crate::args::{
     AnnotateArgs, CapsuleModeArg, CompactArgs, DeleteArgs, IngestArgs, IngestFormatArg, InitArgs,
-    ReplaceArgs,
 };
 use crate::cmd_ingest::{
-    ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file, report_notes,
+    ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file,
     resolve_ingest_format,
 };
 use crate::count_basis::warn_before_ingest;
-use crate::erasure::{self, PendingErasure, Replacement};
+use crate::erasure::{self, PendingErasure};
 use crate::store_meta::{
     StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
 };
 use crate::store_open::{
-    coord_system_of, existing_manifest, finish_pending_erasure, open_store_for_write,
-    open_store_for_write_mode, require_store, settle_coord_system,
+    existing_manifest, finish_pending_erasure, open_store_for_write, open_store_for_write_mode,
+    require_store, settle_coord_system,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
 
@@ -170,178 +166,6 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
             ingest_vcf_or_bcf_file(&mut engine, &mut meta, cryptor_ref, args, params).await
         }
     }
-}
-
-/// Executes `warptile replace` (`v1 -> v2`) using streaming [`CapsuleDiffer::diff_readers`] when
-/// Axis 1 capsules are retained, or direct locus-major replacement in locus-only stores.
-///
-/// # Errors
-/// Returns [`CoreError::NotFound`] if `old_callset_id` does not exist or propagates ingest/replace errors.
-pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
-    require_store(&args.access).await?;
-    let state_root = args.access.local_state_root()?;
-    let _lock = acquire_write_lock(&state_root)?;
-    let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
-    let cryptor_ref: Option<&dyn EnvelopeCryptor> =
-        keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
-    settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
-    let old_id = CallsetId(args.old_callset_id);
-    let old_desc = engine
-        .callset(old_id)
-        .cloned()
-        .ok_or_else(|| CoreError::NotFound(format!("callset {}", old_id.0)))?;
-    let storage_profile = engine.storage_profile();
-    let old_capsule_bytes = if old_desc.location.is_some() {
-        Some(engine.read_callset_capsule(old_id).await?)
-    } else {
-        None
-    };
-
-    let options = VcfIngestOptions {
-        coord_system: CoordSystemDigest::from_descriptor(coord_system_of(&engine)),
-        base_callset_id: CallsetId(args.new_callset_id),
-        base_subject_id: old_desc.subject,
-        subject_overrides: BTreeMap::new(),
-        catalog_epoch: engine.staged_snapshot().epoch,
-        modality: old_desc.modality,
-        mode: CapsuleModeArg::resolve(args.mode, storage_profile),
-        partition: old_desc.partition,
-        min_dp: engine.staged_snapshot().policy.min_dp,
-        // Only capsules keep it.
-        strip_cohort_info: storage_profile.is_locus_only(),
-        storage_profile,
-        notes: Arc::default(),
-    };
-    let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
-    let ingested_list = ingest_vcf_or_bcf_path(
-        &args.input,
-        &options,
-        &mut meta.headers,
-        &mut meta.contigs,
-        cap_cryptor,
-    )?;
-    let [ingested]: [IngestedCallset; 1] = ingested_list.try_into().map_err(|list: Vec<_>| {
-        CoreError::Codec(format!(
-            "replace needs an input with exactly one sample, {} has {}",
-            args.input.display(),
-            list.len()
-        ))
-    })?;
-    if engine.callset(ingested.data.callset_id).is_some() {
-        return Err(CoreError::Storage(format!(
-            "callset {} is already registered; nothing was replaced",
-            args.new_callset_id
-        )));
-    }
-    let renames = check_sample_name(&mut meta, &old_desc, &ingested, args)?;
-
-    warn_before_ingest(&engine);
-    let differ_events_opt = if let Some(ref old_bytes) = old_capsule_bytes {
-        let old_reader = WarpCapsuleReader::open(old_bytes, cryptor_ref)?;
-        let new_reader = WarpCapsuleReader::open(&ingested.capsule_bytes, cap_cryptor)?;
-        count_diff_events(&meta, &old_reader, &new_reader)?
-    } else {
-        None
-    };
-    sync_contig_ploidy_kinds(&mut engine, &meta);
-    drop(old_capsule_bytes);
-    let stars = meta
-        .site_lists()
-        .star_sites(&engine, cryptor_ref, &[old_id])
-        .await?;
-    let mut erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
-    erasure.replacement = Some(plan_replacement(&meta, &ingested, renames));
-    erasure.save(&state_root)?;
-    // Contig ids, header and sites go to disk before the engine commits the callset using them, the
-    // sample name after it.
-    meta.index_capsule(&ingested.data);
-    meta.save()?;
-    let new_id = ingested.data.callset_id;
-    let mut sub = into_callset_submission(ingested);
-    if storage_profile.is_locus_only() {
-        sub.capsule_bytes = Vec::new();
-    }
-    let receipt = engine.replace_callset(old_id, sub).await?;
-    let snapshot = engine.flush().await?;
-    erasure.finish(&args.access, &engine, &mut meta)?;
-    let differ_events = differ_events_opt.unwrap_or_else(|| {
-        receipt
-            .added_events
-            .saturating_add(receipt.retracted_events)
-    });
-    let mut report = json!({
-        "status": "replaced",
-        "old_callset_id": old_id.0,
-        "new_callset_id": new_id.0,
-        "differ_events": differ_events,
-        "added_events": receipt.added_events,
-        "retracted_events": receipt.retracted_events,
-        "committed_seq": snapshot.seq.0,
-    });
-    report_notes(&options, &mut report);
-    Ok(report)
-}
-
-/// What changes in the metadata files once `new` is committed.
-fn plan_replacement(meta: &StoreMeta, new: &IngestedCallset, renames: bool) -> Replacement {
-    let mut added: BTreeSet<_> = new.data.records.iter().map(|r| r.allele_uid).collect();
-    for listed in meta.listed_among(&added) {
-        added.remove(&listed);
-    }
-    Replacement {
-        callset: new.data.callset_id,
-        subject: new.data.subject,
-        sample_name: new.sample_name.clone(),
-        renames,
-        added,
-    }
-}
-
-/// Refuses to replace a callset by one of another sample, unless `args` allow it. Returns whether
-/// the sample gets another name.
-fn check_sample_name(
-    meta: &mut StoreMeta,
-    old: &CallsetDescriptor,
-    new: &IngestedCallset,
-    args: &ReplaceArgs,
-) -> Result<bool, CoreError> {
-    meta.ensure_samples_loaded()?;
-    let known = meta.samples.get(&old.subject.0);
-    let Some(known) = known.filter(|k| k.sample_name != new.sample_name) else {
-        return Ok(false);
-    };
-    if args.allow_sample_rename {
-        return Ok(true);
-    }
-    Err(CoreError::Codec(format!(
-        "callset {} is of sample {:?}, but {} has sample {:?}; nothing was replaced. Give \
-         --allow-sample-rename if this is the same person",
-        args.old_callset_id,
-        known.sample_name,
-        args.input.display(),
-        new.sample_name
-    )))
-}
-
-/// Number of events that turn the old callset into the new one; `None` if the old capsule does not
-/// tell which sites its hom-ref runs apply to.
-fn count_diff_events(
-    meta: &StoreMeta,
-    old: &WarpCapsuleReader<'_>,
-    new: &WarpCapsuleReader<'_>,
-) -> Result<Option<u64>, CoreError> {
-    let events = if let Some(calls) = old.site_calls() {
-        let list = meta.site_lists().read(calls.list_id())?;
-        let old = SiteList::open(&list)?.expand_runs(&old.read_all()?)?;
-        CapsuleDiffer::diff_replace(&old, &new.read_all()?)?
-    } else {
-        let data = old.read_all()?;
-        if data.ref_blocks.iter().any(|b| b.attrs.sites_only) {
-            return Ok(None);
-        }
-        CapsuleDiffer::diff_readers(old, new)?
-    };
-    Ok(Some(u64::try_from(events.len()).unwrap_or(u64::MAX)))
 }
 
 /// Executes `warptile delete` (callset retraction and/or irreversible GDPR subject crypto-shredding,

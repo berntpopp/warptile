@@ -91,3 +91,37 @@ fn kept_and_repeated_info_parsing_are_equal() {
     }));
     assert_eq!(kept, run(false));
 }
+
+/// Encoding a capsule in several chunks, and leaving `INFO` out of the rows, loses nothing.
+#[test]
+fn capsules_keep_info_that_the_rows_leave_out() {
+    let text = vcf(300);
+    let run = |chunk_info: usize, info_in_rows: bool| {
+        let source = VariantSource::from_vcf(text.as_bytes()).unwrap();
+        let options = VcfIngestOptions::default();
+        let mut headers = HeaderTemplateStore::new();
+        let mut contigs = ContigRegistry::grch38_default();
+        let mut spool =
+            SpooledCallsets::parse(source, &options, false, &mut headers, &mut contigs).unwrap();
+        spool.chunk_info = chunk_info;
+        if !info_in_rows {
+            spool = spool.without_info_in_rows();
+        }
+        spool.collect(None).unwrap()
+    };
+    let whole = run(CHUNK_INFO, true);
+    for (chunk_info, info_in_rows) in [(1, true), (1000, false), (CHUNK_INFO, false)] {
+        for (a, b) in whole.iter().zip(&run(chunk_info, info_in_rows)) {
+            let stored = WarpCapsuleReader::open(&b.capsule_bytes, None).unwrap();
+            assert_eq!(stored.read_all().unwrap(), a.data);
+            assert_eq!(stored.directory().len() > 2, chunk_info < CHUNK_INFO);
+            let mut expected = a.data.clone();
+            if !info_in_rows {
+                for rec in &mut expected.records {
+                    rec.ext_tags.retain(|(k, _)| !k.starts_with("INFO:"));
+                }
+            }
+            assert_eq!(b.data, expected);
+        }
+    }
+}
