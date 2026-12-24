@@ -156,6 +156,8 @@ fn join_touching<'a>(group: impl Iterator<Item = &'a PhaseFact>, out: &mut Vec<P
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
     use warptile_core::ContigId;
 
     use super::PhaseKind::{CalledFirst, Phased, PhasedNoCall, Unphased};
