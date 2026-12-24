@@ -59,12 +59,13 @@ pub fn run_export_vcz(
     let pseudoautosomal = ParIntervals::grch38();
     let mut genotypes: Vec<i8> = Vec::new();
     let mut dosages: Vec<f32> = Vec::new();
-    let phased = vec![false; sample_ids.len()];
+    let mut phased: Vec<bool> = Vec::with_capacity(sample_ids.len());
     scope.for_each_batch(engine, |sites, rows| {
         for (site, row) in sites.iter().zip(rows) {
             let kind = meta.contigs.ploidy_kind(site.contig);
             genotypes.clear();
             dosages.clear();
+            phased.clear();
             for (cell, sample) in row.iter().zip(&scope.samples) {
                 let width = call_width(sample.karyotype, kind, site.pos_0based, cell.ploidy, &pseudoautosomal);
                 let (pair, dosage) = vcz_call(*cell, width).ok_or_else(|| {
@@ -77,6 +78,7 @@ pub fn run_export_vcz(
                 })?;
                 genotypes.extend_from_slice(&pair);
                 dosages.push(dosage);
+                phased.push(cell.phase.is_phased());
             }
             let position = i32::try_from(site.pos_0based.saturating_add(1)).map_err(|_| {
                 CoreError::IntegerOverflow {
@@ -128,8 +130,19 @@ fn vcz_call(cell: GenotypeCell, width: u8) -> Option<([i8; 2], f32)> {
         1 if missing => [MISSING, PAD],
         1 => [i8::from(cell.dosage > 0), PAD],
         2 if missing => [MISSING, MISSING],
-        2 if cell.ploidy == 1 => [MISSING, i8::from(cell.dosage > 0)],
-        2 => [i8::from(cell.dosage > 1), i8::from(cell.dosage > 0)],
+        2 => {
+            let carried = i8::from(cell.dosage > 0);
+            let other = match cell.ploidy {
+                1 => MISSING,
+                _ => i8::from(cell.dosage > 1),
+            };
+            let called_first = cell.dosage == 0 && cell.phase.is_called_first();
+            if cell.phase.is_allele_first() || called_first {
+                [carried, other]
+            } else {
+                [other, carried]
+            }
+        }
         _ => return None,
     };
     Some((pair, dosage))

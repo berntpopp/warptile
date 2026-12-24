@@ -5,12 +5,14 @@ mod alleles;
 mod blocks;
 mod cohort;
 mod cohort_encode;
-mod quality;
+mod listed;
 mod record;
 mod sample;
+mod source_form;
 
 use std::io::Write;
 
+use noodles::vcf::variant::RecordBuf;
 use noodles::vcf::variant::io::Write as _;
 use noodles::{bcf, vcf};
 use serde::{Deserialize, Serialize};
@@ -21,8 +23,10 @@ use warptile_core::{AlleleUid, ContigId, CoreError, VariantClass};
 pub use self::cohort::{
     CohortSample, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, call_width,
 };
+use self::listed::for_each_listed_record;
 use self::record::{build_capsule_record_bufs, ensure_bcf_header_definitions};
 use crate::contig::ContigRegistry;
+use crate::site_list::SiteList;
 
 /// Controls whether single-callset export emits global `AD`/`PL`, `VCFv4.5` `LAA`/`LAD`/`LPL`,
 /// or automatically matches the source header.
@@ -64,34 +68,134 @@ pub struct CohortVariantSite {
     pub record_id: Option<String>,
 }
 
+/// Source and layout of a single-callset export.
+#[derive(Debug, Clone, Copy)]
+pub struct CallsetExport<'a> {
+    /// Capsule content.
+    pub data: &'a WarpCapsuleData,
+    /// Header of the source file.
+    pub template: &'a VcfHeaderTemplate,
+    /// Contig names.
+    pub contigs: &'a ContigRegistry,
+    /// `FORMAT` layout.
+    pub options: VcfExportOptions,
+    /// Source lines of a bulk load, which [`WarpCapsuleData::site_calls`] refers to. Without them,
+    /// the export of such a capsule lacks the lines inside hom-ref runs.
+    pub sites: Option<&'a SiteList<'a>>,
+}
+
+impl CallsetExport<'_> {
+    /// Writes the callset in `format`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if the site list does not belong to the capsule and for header
+    /// or record failures, and [`CoreError::Storage`] on I/O errors.
+    pub fn write<W: Write>(&self, writer: W, format: CohortVcfFormat) -> Result<(), CoreError> {
+        match format {
+            CohortVcfFormat::Vcf => self.write_vcf(writer),
+            CohortVcfFormat::VcfGz => {
+                let mut bgzf = noodles::bgzf::io::Writer::new(writer);
+                self.write_vcf(&mut bgzf)?;
+                bgzf.finish()
+                    .map(|_| ())
+                    .map_err(|e| CoreError::Storage(format!("finish BGZF stream: {e}")))
+            }
+            CohortVcfFormat::Bcf => self.write_bcf(writer),
+        }
+    }
+
+    fn header(&self) -> Result<(String, vcf::Header), CoreError> {
+        let text = reconstruct_header(self.template, &self.data.provenance);
+        let parsed = text
+            .parse()
+            .map_err(|e| CoreError::Codec(format!("reconstructed header parse: {e}")))?;
+        Ok((text, parsed))
+    }
+
+    /// Passes all records to `sink` in order, in batches.
+    fn for_each_batch(
+        &self,
+        header: &vcf::Header,
+        sink: &mut dyn FnMut(&[RecordBuf]) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let (data, contigs) = (self.data, self.contigs);
+        if let Some(list) = self.sites {
+            return for_each_listed_record(data, list, header, contigs, self.options, sink);
+        }
+        sink(&build_capsule_record_bufs(
+            data,
+            header,
+            contigs,
+            self.options,
+        )?)
+    }
+
+    fn write_vcf<W: Write>(&self, mut writer: W) -> Result<(), CoreError> {
+        let (text, header) = self.header()?;
+        writer
+            .write_all(text.as_bytes())
+            .map_err(|e| CoreError::Storage(format!("write VCF header: {e}")))?;
+        let mut out = vcf::io::Writer::new(writer);
+        self.for_each_batch(&header, &mut |records| {
+            for rec in records {
+                out.write_variant_record(&header, rec)
+                    .map_err(|e| CoreError::Storage(format!("write VCF record: {e}")))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_bcf<W: Write>(&self, writer: W) -> Result<(), CoreError> {
+        let (_, source) = self.header()?;
+        // The header comes first and must define everything the records use.
+        let mut header = source.clone();
+        self.for_each_batch(&source, &mut |records| {
+            ensure_bcf_header_definitions(&mut header, records);
+            Ok(())
+        })?;
+        let mut out = bcf::io::Writer::new(writer);
+        out.write_header(&header)
+            .map_err(|e| CoreError::Storage(format!("write BCF header: {e}")))?;
+        self.for_each_batch(&source, &mut |records| {
+            for rec in records {
+                out.write_variant_record(&header, rec)
+                    .map_err(|e| CoreError::Storage(format!("write BCF record: {e}")))?;
+            }
+            Ok(())
+        })?;
+        out.try_finish()
+            .map_err(|e| CoreError::Storage(format!("finish BCF stream: {e}")))
+    }
+}
+
 /// Losslessly reconstructs a single-callset `VCFv4.2`–`v4.5` text stream from a `.warp` capsule
-/// and its deduplicated [`VcfHeaderTemplate`].
+/// and its deduplicated [`VcfHeaderTemplate`]. See [`CallsetExport`] for bulk-loaded capsules.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on header, record, or I/O failures.
 pub fn export_capsule_vcf<W: Write>(
-    mut writer: W,
+    writer: W,
     data: &WarpCapsuleData,
     template: &VcfHeaderTemplate,
     contigs: &ContigRegistry,
     options: &VcfExportOptions,
 ) -> Result<(), CoreError> {
-    let header_text = reconstruct_header(template, &data.provenance);
-    let parsed_header: vcf::Header = header_text
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("reconstructed VCF header parse: {e}")))?;
-    writer
-        .write_all(header_text.as_bytes())
-        .map_err(|e| CoreError::Storage(format!("write VCF header: {e}")))?;
+    unlisted(data, template, contigs, *options).write(writer, CohortVcfFormat::Vcf)
+}
 
-    let records = build_capsule_record_bufs(data, &parsed_header, contigs, *options)?;
-    let mut vcf_writer = vcf::io::Writer::new(writer);
-    for rec in &records {
-        vcf_writer
-            .write_variant_record(&parsed_header, rec)
-            .map_err(|e| CoreError::Storage(format!("write VCF record: {e}")))?;
+const fn unlisted<'a>(
+    data: &'a WarpCapsuleData,
+    template: &'a VcfHeaderTemplate,
+    contigs: &'a ContigRegistry,
+    options: VcfExportOptions,
+) -> CallsetExport<'a> {
+    CallsetExport {
+        data,
+        template,
+        contigs,
+        options,
+        sites: None,
     }
-    Ok(())
 }
 
 /// `BGZF`-compressed form of [`export_capsule_vcf`].
@@ -105,11 +209,7 @@ pub fn export_capsule_vcf_bgzf<W: Write>(
     contigs: &ContigRegistry,
     options: &VcfExportOptions,
 ) -> Result<(), CoreError> {
-    let mut bgzf = noodles::bgzf::io::Writer::new(writer);
-    export_capsule_vcf(&mut bgzf, data, template, contigs, options)?;
-    bgzf.finish()
-        .map(|_| ())
-        .map_err(|e| CoreError::Storage(format!("finish BGZF stream: {e}")))
+    unlisted(data, template, contigs, *options).write(writer, CohortVcfFormat::VcfGz)
 }
 
 /// Convenience wrapper exporting a single-callset capsule into a `VCF` [`String`].
@@ -138,26 +238,7 @@ pub fn export_capsule_bcf<W: Write>(
     contigs: &ContigRegistry,
     options: &VcfExportOptions,
 ) -> Result<(), CoreError> {
-    let header_text = reconstruct_header(template, &data.provenance);
-    let mut header: vcf::Header = header_text
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("reconstructed BCF header parse: {e}")))?;
-    let records = build_capsule_record_bufs(data, &header, contigs, *options)?;
-    ensure_bcf_header_definitions(&mut header, &records);
-
-    let mut bcf_writer = bcf::io::Writer::new(writer);
-    bcf_writer
-        .write_header(&header)
-        .map_err(|e| CoreError::Storage(format!("write BCF header: {e}")))?;
-    for rec in &records {
-        bcf_writer
-            .write_variant_record(&header, rec)
-            .map_err(|e| CoreError::Storage(format!("write BCF record: {e}")))?;
-    }
-    bcf_writer
-        .try_finish()
-        .map_err(|e| CoreError::Storage(format!("finish BCF stream: {e}")))?;
-    Ok(())
+    unlisted(data, template, contigs, *options).write(writer, CohortVcfFormat::Bcf)
 }
 
 /// Exports a cohort summary `VCFv4.5` with `AC`, `AN`, `AN_NON_STAR`, `STAR_AC`, `HOM_ALT`, and

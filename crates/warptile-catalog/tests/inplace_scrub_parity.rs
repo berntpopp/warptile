@@ -106,6 +106,7 @@ fn snv_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -118,6 +119,7 @@ fn ref_block(c: ContigId, start: u32, end: u32, band: CallabilityBand) -> Refere
         band,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 
@@ -443,8 +445,12 @@ fn assert_engines_match(
     }
 
     // Witnesses must match identically and exclude the shredded subject.
-    let w_a = inplace.query_subthreshold_witnesses(CHR1, loc.pos_witness, Some(loc.uid_witness));
-    let w_b = oracle.query_subthreshold_witnesses(CHR1, loc.pos_witness, Some(loc.uid_witness));
+    let w_a = inplace
+        .query_subthreshold_witnesses(CHR1, loc.pos_witness, Some(loc.uid_witness))
+        .unwrap();
+    let w_b = oracle
+        .query_subthreshold_witnesses(CHR1, loc.pos_witness, Some(loc.uid_witness))
+        .unwrap();
     assert_eq!(w_a, w_b);
     assert_eq!(w_a.len(), 1);
     assert_eq!(w_a[0].subject, subj(4));

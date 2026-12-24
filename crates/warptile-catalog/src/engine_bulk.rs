@@ -38,7 +38,7 @@ use crate::compactor::{
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
-use crate::facts::{Fact, apply_fact_delta, derive_callset_facts};
+use crate::facts::{Fact, apply_wal, derive_callset_facts};
 use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::{CallsetDescriptor, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
@@ -348,13 +348,7 @@ impl WarptileEngine {
                 continue;
             }
             let counts = base_facts.entry(window).or_default();
-            for entry in wal_view.entries(window, stripe) {
-                if let Some((w, fact, sign)) = Fact::from_record(&entry.record)
-                    && w == window
-                {
-                    apply_fact_delta(counts, fact, sign);
-                }
-            }
+            apply_wal(counts, window, wal_view.entries(window, stripe));
         }
         Ok((base_facts, prev_planes))
     }
@@ -532,6 +526,7 @@ fn build_tile_state_ref(
         folded_lsn,
         byte_len,
         aux_needed_for_an,
+        window_summary: None,
     })
 }
 

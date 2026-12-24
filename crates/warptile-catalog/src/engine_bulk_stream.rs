@@ -5,6 +5,9 @@
 //! chunk facts and `.wtl` byte buffers while deferring the atomic MVCC CAS manifest commit until
 //! all windows and `.warp` capsules finish.
 
+#[path = "engine_bulk_columns.rs"]
+mod columns;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,7 +29,7 @@ use crate::compactor::compact_window_direct_facts;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
-use crate::facts::{Fact, apply_fact_delta};
+use crate::facts::{Fact, apply_wal};
 use crate::frame::{len_u64, put_create_bytes};
 use crate::manifest::{CallsetDescriptor, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
@@ -517,13 +520,7 @@ impl BulkWindowIngestSession {
         } else {
             BTreeMap::new()
         };
-        for entry in wal_entries {
-            if let Some((w, fact, sign)) = Fact::from_record(&entry.record)
-                && w == window
-            {
-                apply_fact_delta(&mut counts, fact, sign);
-            }
-        }
+        apply_wal(&mut counts, window, wal_entries);
         Ok(Some(counts))
     }
 
@@ -562,7 +559,14 @@ impl BulkWindowIngestSession {
                 .collect::<Result<_, _>>()?
         };
         self.report.fact_and_compact_ms += t_compact.elapsed().as_secs_f64() * 1000.0;
+        self.upload_compacted(store, compacted).await
+    }
 
+    async fn upload_compacted(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+        compacted: Vec<CompactedWin>,
+    ) -> Result<usize, CoreError> {
         let t_upload = Instant::now();
         let mut tasks = Vec::with_capacity(compacted.len());
         for (stripe, window, generation, folded_lsn, encoded) in compacted {

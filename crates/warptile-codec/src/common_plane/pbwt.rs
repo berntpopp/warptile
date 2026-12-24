@@ -5,6 +5,7 @@ use croaring::Bitmap;
 use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 
+use crate::bitmap_from_u16s;
 use crate::wire_ext::{
     codec_err, portable_bytes, read_subject_bitmap, read_varint_u32, read_varint_usize,
     varint_len_u64, write_len,
@@ -33,17 +34,79 @@ fn get_word_bit(words: &[u64], bit_idx: u32) -> bool {
     words.get(w).is_some_and(|&word| ((word >> s) & 1) == 1)
 }
 
-fn words_to_bitmap(words: &[u64; STRIPE_WORDS], scratch: &mut Vec<u32>) -> Bitmap {
+fn words_to_bitmap(words: &[u64; STRIPE_WORDS], scratch: &mut Vec<u16>) -> Bitmap {
     scratch.clear();
-    for (w_idx, &word_init) in words.iter().enumerate() {
+    for (base, &word_init) in (0..=u16::MAX).step_by(64).zip(words) {
         let mut word = word_init;
-        let base = u32::try_from(w_idx * 64).unwrap_or(0);
         while word != 0 {
-            scratch.push(base + word.trailing_zeros());
+            // Below 64, so the sum stays inside the stripe.
+            let bit = u16::try_from(word.trailing_zeros()).unwrap_or(0);
+            scratch.push(base | bit);
             word &= word - 1;
         }
     }
-    Bitmap::of(scratch)
+    bitmap_from_u16s(scratch)
+}
+
+/// Lengths of the alternating runs of a bit sequence that starts with a (possibly empty) run of
+/// zeros. Bits are gathered in a word and the word is searched for changes.
+struct RunCounter {
+    runs: Vec<u32>,
+    word: u64,
+    used: u32,
+    last: u64,
+    len: u32,
+}
+
+impl RunCounter {
+    fn new(capacity: usize) -> Self {
+        Self {
+            runs: Vec::with_capacity(capacity),
+            word: 0,
+            used: 0,
+            last: 0,
+            len: 0,
+        }
+    }
+
+    /// Appends `bit` if `take` is set.
+    #[inline]
+    fn push(&mut self, bit: bool, take: bool) {
+        self.word |= u64::from(bit && take) << self.used;
+        self.used += u32::from(take);
+        if self.used == 64 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        let valid = if self.used == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << self.used) - 1
+        };
+        let mut changes = (self.word ^ ((self.word << 1) | self.last)) & valid;
+        let mut done = 0;
+        while changes != 0 {
+            let at = changes.trailing_zeros();
+            self.runs.push(self.len + at - done);
+            self.len = 0;
+            done = at;
+            changes &= changes - 1;
+        }
+        self.len += self.used - done;
+        if self.used > 0 {
+            self.last = (self.word >> (self.used - 1)) & 1;
+        }
+        self.word = 0;
+        self.used = 0;
+    }
+
+    fn finish(mut self) -> Vec<u32> {
+        self.flush();
+        self.runs.push(self.len);
+        self.runs
+    }
 }
 
 /// `2W` (`2 × universe`, up to `131,072`) haplotype positional prefix order for PBWT RLE.
@@ -52,7 +115,7 @@ pub(super) struct PbwtState {
     perm: Vec<u32>,
     ones_scratch: Vec<u32>,
     bits: Vec<u64>,
-    decode_ids: Vec<u32>,
+    decode_ids: Vec<u16>,
 }
 
 impl PbwtState {
@@ -74,12 +137,12 @@ impl PbwtState {
 
     fn load_site(&mut self, carriers: &Bitmap, hom_alt: &Bitmap) {
         self.bits.fill(0);
-        for s in carriers.iter() {
+        for s in carriers.to_vec() {
             if s < self.universe {
                 set_word_bit(&mut self.bits, s);
             }
         }
-        for s in hom_alt.iter() {
+        for s in hom_alt.to_vec() {
             if s < self.universe {
                 set_word_bit(&mut self.bits, self.universe + s);
             }
@@ -88,64 +151,41 @@ impl PbwtState {
 
     /// Single-pass fused PBWT step: computes `(runs_1w, runs_2w)` AND advances the `2W`
     /// haplotype permutation in place with zero heap allocations for the permutation.
+    ///
+    /// Bits and first haplotypes come in no predictable order, so the loop does not branch on them.
     pub(super) fn runs_and_advance(
         &mut self,
         carriers: &Bitmap,
         hom_alt: &Bitmap,
     ) -> (Vec<u32>, Vec<u32>) {
         self.load_site(carriers, hom_alt);
-        let mut runs_1w = Vec::with_capacity(64);
-        let mut runs_2w = Vec::with_capacity(128);
-        let mut cur_1w = false;
-        let mut len_1w = 0_u32;
-        let mut cur_2w = false;
-        let mut len_2w = 0_u32;
+        let mut runs_1w = RunCounter::new(64);
+        let mut runs_2w = RunCounter::new(128);
         let mut zero_pos = 0_usize;
         let mut ones_pos = 0_usize;
 
         for read_pos in 0..self.perm.len() {
             let col = self.perm.get(read_pos).copied().unwrap_or(0);
             let bit = get_word_bit(&self.bits, col);
-
-            if bit == cur_2w {
-                len_2w += 1;
-            } else {
-                runs_2w.push(len_2w);
-                cur_2w = bit;
-                len_2w = 1;
+            runs_2w.push(bit, true);
+            runs_1w.push(bit, col < self.universe);
+            if let Some(dst) = self.ones_scratch.get_mut(ones_pos) {
+                *dst = col;
             }
-
-            if col < self.universe {
-                if bit == cur_1w {
-                    len_1w += 1;
-                } else {
-                    runs_1w.push(len_1w);
-                    cur_1w = bit;
-                    len_1w = 1;
-                }
+            // Never ahead of `read_pos`, so this overwrites only what has been read.
+            if let Some(dst) = self.perm.get_mut(zero_pos) {
+                *dst = col;
             }
-
-            if bit {
-                if let Some(dst) = self.ones_scratch.get_mut(ones_pos) {
-                    *dst = col;
-                }
-                ones_pos += 1;
-            } else {
-                if let Some(dst) = self.perm.get_mut(zero_pos) {
-                    *dst = col;
-                }
-                zero_pos += 1;
-            }
+            ones_pos += usize::from(bit);
+            zero_pos += usize::from(!bit);
         }
-        runs_1w.push(len_1w);
-        runs_2w.push(len_2w);
         if let (Some(tail), Some(ones)) = (
             self.perm.get_mut(zero_pos..zero_pos + ones_pos),
             self.ones_scratch.get(..ones_pos),
         ) {
             tail.copy_from_slice(ones);
         }
-        (runs_1w, runs_2w)
+        (runs_1w.finish(), runs_2w.finish())
     }
 
     pub(super) fn advance(&mut self, carriers: &Bitmap, hom_alt: &Bitmap) {
@@ -174,28 +214,44 @@ impl PbwtState {
         }
     }
 
-    pub(super) fn decode_2w(&mut self, runs: &[u32]) -> Result<(Bitmap, Bitmap), CoreError> {
+    /// Decodes `(carriers, hom_alt)` from the alternating runs of a site and advances the
+    /// permutation past that site, so [`Self::advance`] must not be called for it.
+    pub(super) fn decode_2w_and_advance(
+        &mut self,
+        runs: &[u32],
+    ) -> Result<(Bitmap, Bitmap), CoreError> {
         let mut car_words = [0_u64; STRIPE_WORDS];
         let mut hom_words = [0_u64; STRIPE_WORDS];
-        let mut iter = self.perm.iter();
-        let mut bit = false;
-        for &len in runs {
-            for _ in 0..len {
-                let &col = iter
-                    .next()
-                    .ok_or_else(|| codec_err("2W PBWT runs exceed haplotype universe"))?;
-                if bit {
-                    if col < self.universe {
-                        set_word_bit(&mut car_words, col);
-                    } else {
-                        set_word_bit(&mut hom_words, col - self.universe);
+        let (mut start, mut zeros, mut ones) = (0_usize, 0_usize, 0_usize);
+        for (&len, bit) in runs.iter().zip([false, true].into_iter().cycle()) {
+            let exceeded = || codec_err("2W PBWT runs exceed haplotype universe");
+            let len = usize::try_from(len).map_err(|_| exceeded())?;
+            let end = start.checked_add(len).ok_or_else(exceeded)?;
+            let run = self.perm.get(start..end).ok_or_else(exceeded)?;
+            if bit {
+                for &col in run {
+                    match col.checked_sub(self.universe) {
+                        None => set_word_bit(&mut car_words, col),
+                        Some(subject) => set_word_bit(&mut hom_words, subject),
                     }
                 }
+                if let Some(dst) = self.ones_scratch.get_mut(ones..ones + len) {
+                    dst.copy_from_slice(run);
+                }
+                ones += len;
+            } else {
+                self.perm.copy_within(start..end, zeros);
+                zeros += len;
             }
-            bit = !bit;
+            start = end;
         }
-        if iter.next().is_some() {
+        if start != self.perm.len() {
             return Err(codec_err("2W PBWT runs do not cover haplotype universe"));
+        }
+        if let (Some(tail), Some(moved)) =
+            (self.perm.get_mut(zeros..), self.ones_scratch.get(..ones))
+        {
+            tail.copy_from_slice(moved);
         }
         if hom_words
             .iter()
@@ -298,7 +354,7 @@ pub(super) fn decode_pbwt_runs(
 
 fn pack_rank_subset(carriers: &Bitmap, plane: &Bitmap, carrier_count: usize) -> Vec<u8> {
     let mut plane_words = [0_u64; STRIPE_WORDS];
-    for s in plane.iter() {
+    for s in plane.to_vec() {
         set_word_bit(&mut plane_words, s);
     }
     let rank_bytes = carrier_count.div_ceil(8);
@@ -306,7 +362,7 @@ fn pack_rank_subset(carriers: &Bitmap, plane: &Bitmap, carrier_count: usize) -> 
     out.push(SUBSET_RANK_BITS);
     out.resize(1 + rank_bytes, 0);
     if let Some(packed) = out.get_mut(1..) {
-        for (rank, s) in carriers.iter().enumerate() {
+        for (rank, s) in carriers.to_vec().into_iter().enumerate() {
             if get_word_bit(&plane_words, s)
                 && let Some(byte) = packed.get_mut(rank / 8)
             {
@@ -452,5 +508,67 @@ pub(super) fn skip_subset_plane(
             Ok(())
         }
         other => Err(codec_err(format!("invalid {name} subset mode {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// The decoder must follow the encoder's permutation site by site.
+    #[test]
+    fn runs_match_a_bit_by_bit_count() {
+        let mut state = 1_u64;
+        for len in [0, 1, 63, 64, 65, 127, 128, 129, 1_000] {
+            for sparse in [1, 2, 9, 200, u64::MAX] {
+                let mut counter = RunCounter::new(0);
+                let (mut want, mut cur) = (vec![0_u32], false);
+                for _ in 0..len {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    let bit = (state >> 33).is_multiple_of(sparse);
+                    let take = !(state >> 21).is_multiple_of(3);
+                    counter.push(bit, take);
+                    if !take {
+                        continue;
+                    }
+                    if bit != cur {
+                        want.push(0);
+                        cur = bit;
+                    }
+                    *want.last_mut().unwrap() += 1;
+                }
+                assert_eq!(counter.finish(), want, "{len} {sparse}");
+            }
+        }
+    }
+
+    #[test]
+    fn decoding_a_site_advances_like_the_encoder() {
+        const UNIVERSE: u32 = 700;
+        let mut encoder = PbwtState::identity(UNIVERSE).unwrap();
+        let mut decoder = PbwtState::identity(UNIVERSE).unwrap();
+        for step in 1..40_u32 {
+            let carriers: Vec<u32> = (0..UNIVERSE)
+                .filter(|s| (s * s + 7 * step) % (step + 1) < 2)
+                .collect();
+            let homs: Vec<u32> = carriers.iter().copied().step_by(3).collect();
+            let (carriers, homs) = (Bitmap::of(&carriers), Bitmap::of(&homs));
+            let (_, runs) = encoder.runs_and_advance(&carriers, &homs);
+            let planes = decoder.decode_2w_and_advance(&runs).unwrap();
+            assert_eq!(planes, (carriers, homs));
+            assert_eq!(decoder.perm, encoder.perm, "after site {step}");
+        }
+    }
+
+    #[test]
+    fn runs_must_cover_the_universe_exactly() {
+        for runs in [&[3_u32][..], &[2, 2, 5], &[0, 9], &[u32::MAX, 1]] {
+            let mut state = PbwtState::identity(4).unwrap();
+            assert!(state.decode_2w_and_advance(runs).is_err(), "{runs:?}");
+        }
     }
 }

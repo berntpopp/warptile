@@ -88,9 +88,10 @@ fn tiles_of_every_version_decode_to_the_documented_content() {
             );
         }
 
-        // AN by hand: 600 callable diploids; at 5000 subject 7 carries one `*`.
+        // AN by hand: 600 callable diploids. The `*` of subject 7 is inferred from an upstream
+        // deletion, so its own Band 3 call at 5000 wins and it keeps both reference copies.
         let view = SuperTileView::open(bytes).expect(name);
-        for (allele, an, ac) in [(0, 1200, 650), (1, 1199, 4)] {
+        for (allele, an, ac) in [(0, 1200, 650), (1, 1200, 4)] {
             let got = counts(&view, allele, CallabilityBand::Band3HighPass)
                 .expect(name)
                 .expect(name);

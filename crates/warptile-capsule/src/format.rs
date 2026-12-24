@@ -9,6 +9,7 @@ use warptile_core::{
 };
 
 use crate::header_store::CallsetProvenanceDiff;
+use crate::site_calls::SiteCalls;
 
 /// Fixed `.warp` file header length in bytes.
 pub const WARP_HEADER_LEN: usize = 64;
@@ -74,6 +75,9 @@ pub struct WarpCapsuleData {
     pub spanning_deletions: Vec<SpanningDeletionInterval>,
     /// Sub-threshold alternate-read witnesses.
     pub witnesses: Vec<SubthresholdWitness>,
+    /// Genotypes by source line, for samples of a bulk load whose lines are stored once.
+    #[serde(default)]
+    pub site_calls: Option<SiteCalls>,
 }
 
 impl WarpCapsuleData {
@@ -98,6 +102,7 @@ impl WarpCapsuleData {
             ref_blocks: Vec::new(),
             spanning_deletions: Vec::new(),
             witnesses: Vec::new(),
+            site_calls: None,
         }
     }
 

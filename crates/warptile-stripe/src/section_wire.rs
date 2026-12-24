@@ -1,14 +1,14 @@
 //! Wire codec, compact `allele_idx: u32` [`WitnessPlane`] serialization, and lazy zero-copy
 //! section extraction for [`ModalitySection`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use croaring::{Bitmap, Portable};
 use warptile_codec::{SpanningDeletionPlane, WitnessEntry as CodecWitnessEntry, WitnessPlane};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigId, CoreError, LocalSubjectId, LogHeteroplasmy, ModalitySlot,
-    PloidyException, SubjectStripeId, SubthresholdWitness, WindowId,
+    AlleleUid, AlleleUidHashMap, CallabilityBand, ContigId, CoreError, LocalSubjectId,
+    LogHeteroplasmy, ModalitySlot, PloidyException, SubjectStripeId, SubthresholdWitness, WindowId,
 };
 
 use crate::bitset::StripeBitset;
@@ -18,6 +18,7 @@ use crate::section::{
     HeteroplasmyEntry, ModalitySection, PloidyExceptionEntry, SparseSectionScratch, StarEntry,
     TargetedResolution, WitnessEntry,
 };
+use crate::section_phase::SectionPhase;
 use crate::wirefmt::{
     check_local_bitmap, expect_eof, len_u32, read_bitmap, read_bool, read_count, read_uid,
     to_usize, write_bitmap, write_count, write_uid,
@@ -38,12 +39,18 @@ impl ModalitySection {
     /// Appends the section wire form (heteroplasmy only when `with_heteroplasmy`).
     ///
     /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] on oversized payloads.
+    /// Returns [`CoreError::IntegerOverflow`] on oversized payloads, and [`CoreError::Codec`] for
+    /// a section with phase, which only a tile can store.
     pub fn encode_into(
         &self,
         w: &mut WireWriter,
         with_heteroplasmy: bool,
     ) -> Result<(), CoreError> {
+        if self.phase != SectionPhase::Unknown {
+            return Err(CoreError::Codec(
+                "the plain section form has no phase".to_owned(),
+            ));
+        }
         self.encode_with_alleles(w, with_heteroplasmy, None)
     }
 
@@ -51,7 +58,7 @@ impl ModalitySection {
         &self,
         w: &mut WireWriter,
         with_heteroplasmy: bool,
-        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+        allele_map: Option<&AlleleUidHashMap<(u32, u32)>>,
     ) -> Result<(), CoreError> {
         let mut body = WireWriter::new();
         body.write_u32(self.stripe.0);
@@ -120,14 +127,14 @@ impl ModalitySection {
         };
         w.write_raw(&subtoc.encode());
         w.write_raw(body.as_slice());
-        Ok(())
+        self.encode_phase(w)
     }
 
     pub(crate) fn encode_with_alleles(
         &self,
         w: &mut WireWriter,
         with_heteroplasmy: bool,
-        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+        allele_map: Option<&AlleleUidHashMap<(u32, u32)>>,
     ) -> Result<(), CoreError> {
         w.write_u32(self.stripe.0);
         w.write_u8(self.modality.as_u8());
@@ -178,7 +185,7 @@ impl ModalitySection {
     fn encode_witnesses(
         &self,
         w: &mut WireWriter,
-        allele_map: Option<&HashMap<AlleleUid, (u32, u32)>>,
+        allele_map: Option<&AlleleUidHashMap<(u32, u32)>>,
     ) -> Result<(), CoreError> {
         let host_contig = self.callability.window().contig;
         let mut compact: Vec<(usize, CodecWitnessEntry)> = Vec::new();
@@ -487,6 +494,17 @@ pub(crate) fn decode_sparse_inputs_from_wire(
 
     let mut scope_mask = Box::new(StripeBitset::new());
     let mut ref_pass = Box::new(StripeBitset::new());
+    let mut called = Box::new(StripeBitset::new());
+    decode_lazy_callability_at(
+        &mut cur.clone(),
+        expected_window,
+        pos_0based,
+        CallabilityBand::Band1Low,
+        &mut scope_mask,
+        &mut called,
+    )?;
+    out.called = Some(called);
+    scope_mask.clear_all();
     decode_lazy_callability_at(
         &mut cur,
         expected_window,
@@ -526,16 +544,7 @@ pub(crate) fn decode_wire_stars_and_ploidy(
     {
         let sdp = SpanningDeletionPlane::decode_wire(sdp_raw)?;
         let (s_het, s_hom) = sdp.star_at(off16);
-        if !s_het.is_empty() {
-            let mut b = Box::new(StripeBitset::new());
-            b.fill_from_roaring(&s_het)?;
-            out.star_het = Some(b);
-        }
-        if !s_hom.is_empty() {
-            let mut b = Box::new(StripeBitset::new());
-            b.fill_from_roaring(&s_hom)?;
-            out.star_hom = Some(b);
-        }
+        out.set_inferred_stars(&s_het, &s_hom)?;
     }
 
     let star_count = read_count(cur, 12, "star count")?;

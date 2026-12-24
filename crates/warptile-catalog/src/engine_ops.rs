@@ -14,6 +14,7 @@ use crate::blob_pack_rewrite::PackMark;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::facts::{SlotKind, WindowFact, derive_callset_facts, fold_counts};
+use crate::facts_runs::exact_slot_facts;
 use crate::frame::len_u64;
 use crate::manifest::{CallsetDescriptor, HeaderTemplateEntry};
 use crate::memwal::{CATALOG_WINDOW, CallsetRegistration, RetireReason, WalRecord, WalShardKey};
@@ -510,15 +511,8 @@ impl WarptileEngine {
                 None
             };
             let counts = fold_counts(base.as_ref(), window, view.entries(window, stripe));
-            for (fact, count) in counts {
-                if count > 0
-                    && fact.subject() == subject
-                    && fact.modality() == modality
-                    && fact.slot() == slot
-                {
-                    active.insert((window, fact));
-                }
-            }
+            let facts = exact_slot_facts(&counts, subject, modality, slot);
+            active.extend(facts.into_iter().map(|fact| (window, fact)));
         }
         Ok(active)
     }

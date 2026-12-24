@@ -12,11 +12,32 @@ use warptile_capsule::{
     CapsuleMode, ChaCha20EnvelopeCryptor, HeaderTemplateStore, WarpCapsuleReader,
 };
 use warptile_catalog::{EngineConfig, LocusQuery, WarptileEngine};
-use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId, SexKaryotype, VariantClass};
+use warptile_core::{
+    CoreError, EnvelopeCryptor, GlobalSubjectId, ReferenceBlockInterval, SexKaryotype, VariantClass,
+};
 use warptile_io::{
     ContigRegistry, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, VcfIngestOptions,
     ingest_vcf_str_collapsing, into_callset_submission, stream_vcf_reader_bulk_collapsing,
 };
+
+/// A streamed capsule bridges the gaps between records, so its blocks are fewer and longer: every
+/// exact block must lie inside a streamed one of equal quality.
+fn assert_blocks_cover(streamed: &[ReferenceBlockInterval], exact: &[ReferenceBlockInterval]) {
+    assert!(streamed.len() <= exact.len());
+    for want in exact {
+        assert!(
+            streamed.iter().any(|b| {
+                b.contig == want.contig
+                    && b.start_0based <= want.start_0based
+                    && b.end_0based_excl >= want.end_0based_excl
+                    && b.band == want.band
+                    && b.attrs.missing == want.attrs.missing
+                    && b.attrs.ploidy == want.attrs.ploidy
+            }),
+            "{want:?} is lost"
+        );
+    }
+}
 
 fn build_multi_batch_vcf(n_samples: usize, n_sites_per_contig: usize) -> String {
     let mut out = String::from(
@@ -164,10 +185,11 @@ async fn verify_streaming_case(
         let reader = WarpCapsuleReader::open(&streamed.capsule_bytes, crypt_opt)?;
         assert_eq!(reader.header().is_raw_sections(), expected_raw);
         assert_eq!(reader.header().is_encrypted(), encrypted);
-        let decoded = reader.read_all()?;
+        let mut decoded = reader.read_all()?;
         assert_eq!(decoded.mode, mode);
         assert_eq!(decoded.records, expected.records);
-        assert_eq!(decoded.ref_blocks, expected.ref_blocks);
+        assert_blocks_cover(&decoded.ref_blocks, &expected.ref_blocks);
+        decoded.ref_blocks.clone_from(&expected.ref_blocks);
         assert_eq!(decoded.spanning_deletions, expected.spanning_deletions);
         assert_eq!(decoded.witnesses, expected.witnesses);
         assert_eq!(decoded, *expected);

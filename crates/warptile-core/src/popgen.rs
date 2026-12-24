@@ -258,10 +258,8 @@ fn hwe_exact_and_mid_p(n_hom_ref: u64, n_het: u64, n_hom_alt: u64) -> (f64, f64)
     };
     let n_rare = 2 * min_hom + obs_het;
     let n_common = 2 * max_hom + obs_het;
-    if n_rare == 0 {
-        return (1.0, 1.0);
-    }
-    if n_rare == 1 {
+    // Only one genotype configuration is possible, so P_obs is 1 and the mid-p correction is 1/2.
+    if n_rare <= 1 {
         return (1.0, 0.5);
     }
 
@@ -286,8 +284,8 @@ pub fn hwe_exact_p(n_hom_ref: u64, n_het: u64, n_hom_alt: u64) -> f64 {
 /// Computes the exact two-sided Hardy-Weinberg equilibrium mid-p value (subtracting `0.5 * P_obs`
 /// from the exact two-sided p-value, per Graffelman & Moreno 2013).
 ///
-/// Returns `1.0` for empty (`N == 0`) or monomorphic (`n_rare == 0`) sites, and always clamps the
-/// result cleanly to `[0.0, 1.0]`.
+/// Returns `1.0` for empty sites (`N == 0`) and, as `plink2 --hardy midp`, `0.5` for monomorphic
+/// ones. The result is clamped to `[0.0, 1.0]`.
 #[must_use]
 pub fn hwe_mid_p(n_hom_ref: u64, n_het: u64, n_hom_alt: u64) -> f64 {
     hwe_exact_and_mid_p(n_hom_ref, n_het, n_hom_alt).1
@@ -437,10 +435,10 @@ mod tests {
         assert_rel_close(p_mid, 0.920_708_637_335_242, 1e-12, "(25,50,25) mid");
         assert!(p_mid < p_ex);
 
-        // (100, 0, 0) & (0, 0, 100) & (0, 0, 0): monomorphic / empty -> 1.0
-        for (a, b, c) in [(100, 0, 0), (0, 0, 100), (0, 0, 0)] {
+        // Monomorphic: the observed configuration is the only one, so mid-p = 1 - 1/2.
+        for (a, b, c, mid) in [(100, 0, 0, 0.5), (0, 0, 100, 0.5), (0, 0, 0, 1.0)] {
             assert_rel_close(hwe_exact_p(a, b, c), 1.0, 1e-15, "mono exact");
-            assert_rel_close(hwe_mid_p(a, b, c), 1.0, 1e-15, "mono mid");
+            assert_rel_close(hwe_mid_p(a, b, c), mid, 1e-15, "mono mid");
         }
 
         // (0, 100, 0): 100% heterozygotes

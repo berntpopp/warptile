@@ -134,6 +134,7 @@ fn build_case(seed: u64, n_subjects: usize, scope_kind: u64, mean_len: u64) -> B
                 band,
                 min_dp: 10,
                 min_gq: 20,
+                attrs: warptile_core::RefBlockAttrs::default(),
             };
             builder
                 .add_interval(LocalSubjectId(subject), &rb(2))

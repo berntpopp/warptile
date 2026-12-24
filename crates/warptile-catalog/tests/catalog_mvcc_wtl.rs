@@ -91,6 +91,7 @@ fn snv_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -284,11 +285,13 @@ async fn wtl_supertile_lazy_lru_single_framed_col_graph_snarl_ann_and_witness_ga
     assert_eq!(decoded_ann.len(), 2);
 
     // GraphSnarl alleles are preserved in `query_alleles_by_consequence` on both GRAPH_CONTIG and w0!
-    let graph_hits =
-        re.query_alleles_by_consequence(GRAPH_CONTIG, 0, 10_000, ConsequenceClass::LossOfFunction);
+    let graph_hits = re
+        .query_alleles_by_consequence(GRAPH_CONTIG, 0, 10_000, ConsequenceClass::LossOfFunction)
+        .unwrap();
     assert_eq!(graph_hits, vec![snarl_uid]);
-    let chr1_hits =
-        re.query_alleles_by_consequence(CHR1, 65_000, 66_000, ConsequenceClass::LossOfFunction);
+    let chr1_hits = re
+        .query_alleles_by_consequence(CHR1, 65_000, 66_000, ConsequenceClass::LossOfFunction)
+        .unwrap();
     assert!(chr1_hits.contains(&lin_uid) && chr1_hits.contains(&snarl_uid));
 
     // Querying 3 distinct windows lazily populates and evicts from the capacity-2 LRU cache!
@@ -303,12 +306,14 @@ async fn wtl_supertile_lazy_lru_single_framed_col_graph_snarl_ann_and_witness_ga
     // Witness gating: `query_subthreshold_witnesses` respects `AssayScope` and `site_passes`.
     assert_eq!(
         re.query_subthreshold_witnesses(CHR1, p0, Some(wit_uid))
+            .unwrap()
             .len(),
         1
     );
     re.set_assay_scope(ModalitySlot::HiFiWgs, AssayScope::Empty);
     assert_eq!(
         re.query_subthreshold_witnesses(CHR1, p0, Some(wit_uid))
+            .unwrap()
             .len(),
         0
     );
@@ -318,6 +323,7 @@ async fn wtl_supertile_lazy_lru_single_framed_col_graph_snarl_ann_and_witness_ga
     re.set_modality_site_qc(w0, ModalitySlot::HiFiWgs, bad_qc);
     assert_eq!(
         re.query_subthreshold_witnesses(CHR1, p0, Some(wit_uid))
+            .unwrap()
             .len(),
         0
     );

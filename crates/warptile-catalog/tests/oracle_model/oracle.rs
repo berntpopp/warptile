@@ -12,8 +12,9 @@ use warptile_catalog::{
 use warptile_core::{
     AlleleFlags, AlleleUid, AssayScope, CallabilityBand, CallsetId, CapsuleVariantRecord, ContigId,
     ContigPloidyKind, FieldId, GlobalSubjectId, LocalSubjectId, LocusAnchor, LogHeteroplasmy,
-    LogMicroVaf, ModalitySlot, ParIntervals, PartitionKind, SexKaryotype, SpanningDeletionInterval,
-    SubjectStripeId, SubthresholdWitness, SuperTileId, WindowId,
+    LogMicroVaf, MissingQuality, ModalitySlot, ParIntervals, PartitionKind, PloidyException,
+    SexKaryotype, SpanningDeletionInterval, SubjectStripeId, SubthresholdWitness, SuperTileId,
+    WindowId,
 };
 
 /// Scalar alt-allele call stored directly inside an active callset.
@@ -48,6 +49,10 @@ pub struct ActiveGermlineCallset {
     pub somatic_calls: Vec<RawCall>,
     pub callability_intervals: Vec<RawBandInterval>,
     pub spanning_deletions: Vec<SpanningDeletionInterval>,
+    /// `[start, end)` where the submission says that the genotype is unknown.
+    pub no_calls: Vec<(ContigId, u32, u32)>,
+    /// `*` copies written in a genotype, by position.
+    pub explicit_stars: BTreeMap<(ContigId, u32), u8>,
     pub witnesses: Vec<SubthresholdWitness>,
     pub ploidy_exceptions: Vec<PloidyInterval>,
 }
@@ -349,23 +354,29 @@ impl ReferenceOracle {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGermlineCallset {
     let mut germline_calls = BTreeSet::new();
     let mut somatic_calls = BTreeSet::new();
     let mut callability_intervals = Vec::new();
+    let mut no_calls = Vec::new();
     let mut witnesses: BTreeSet<(ContigId, u32, AlleleUid, u16, u16, u16)> = BTreeSet::new();
     let mut ploidy_exceptions = sub.ploidy_exceptions.clone();
+    let mut explicit_stars: BTreeMap<(ContigId, u32), u8> = BTreeMap::new();
+    let mut called_overrides: BTreeMap<(ContigId, u32), Vec<Option<PloidyException>>> =
+        BTreeMap::new();
 
     for rec in &sub.records {
-        let Some((contig, pos, span)) = record_linear_locus(rec) else {
+        let Some((contig, pos, _)) = record_linear_locus(rec) else {
             continue;
         };
-        if rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) {
-            continue;
-        }
+        let is_star = rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR);
         let idx = rec.source_alt_index.max(1);
         let dosage = rec.gt.alt_dosage_for(idx);
-        if dosage > 0 {
+        if dosage > 0 && is_star {
+            let copies = explicit_stars.entry((contig, pos)).or_default();
+            *copies = (*copies).max(dosage);
+        } else if dosage > 0 {
             let call = build_raw_call(rec, contig, pos, idx, dosage);
             if rec.partition == PartitionKind::SomaticDisjoint {
                 somatic_calls.insert(call);
@@ -373,25 +384,38 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
                 germline_calls.insert(call);
             }
         }
-        let fully_called = usize::from(rec.gt.called_ploidy()) == rec.gt.alleles.len();
-        if dosage == 0 && fully_called && rec.gt.is_hom_ref() {
-            let band = CallabilityBand::from_gq_dp(rec.gq, rec.dp, min_dp);
+        let called = rec.gt.alleles.iter().flatten();
+        if called.clone().count() > 0 && called.clone().all(|a| *a == 0) {
+            let gq = (!rec.missing.contains(MissingQuality::GQ)).then_some(rec.gq);
+            let dp = (!rec.missing.contains(MissingQuality::DP)).then_some(rec.dp);
+            let band = CallabilityBand::from_call(gq, dp, min_dp);
             callability_intervals.push(RawBandInterval {
                 contig,
                 start_0based: pos,
                 end_0based_excl: pos + 1,
                 band,
             });
-            if let Some(w) = derive_record_witness(rec, contig, pos) {
+            if !is_star && let Some(w) = derive_record_witness(rec, contig, pos) {
                 witnesses.insert(w);
             }
         }
-        if let Some(exception) = rec.ploidy_override {
-            let end = pos.saturating_add(span.max(1)).max(pos.saturating_add(1));
+        if rec.gt.alleles.iter().flatten().count() == 0 {
+            no_calls.push((contig, pos, pos + 1));
+        } else {
+            let overrides = called_overrides.entry((contig, pos)).or_default();
+            overrides.push(rec.ploidy_override);
+        }
+    }
+    // A genotype's copy number holds at its own position only, and the fullest call there wins.
+    for ((contig, pos), overrides) in called_overrides {
+        let all: Option<Vec<_>> = overrides.into_iter().collect();
+        if let Some(exception) =
+            all.and_then(|list| list.into_iter().max_by_key(|e| e.copy_count()))
+        {
             ploidy_exceptions.push(PloidyInterval {
                 contig,
                 start_0based: pos,
-                end_0based_excl: end,
+                end_0based_excl: pos + 1,
                 exception,
             });
         }
@@ -404,6 +428,9 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
             end_0based_excl: block.end_0based_excl,
             band: block.band,
         });
+        if block.band == CallabilityBand::Band0Uncallable {
+            no_calls.push((block.contig, block.start_0based, block.end_0based_excl));
+        }
     }
     for wit in &sub.witnesses {
         if SubthresholdWitness::qualifies(wit.ad_alt, wit.vaf_bps) {
@@ -438,6 +465,8 @@ fn parse_germline_submission(sub: &CallsetSubmission, min_dp: u32) -> ActiveGerm
         somatic_calls: somatic_calls.into_iter().collect(),
         callability_intervals,
         spanning_deletions: sub.spanning_deletions.clone(),
+        no_calls,
+        explicit_stars,
         witnesses: witness_vec,
         ploidy_exceptions,
     }

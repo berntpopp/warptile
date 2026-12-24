@@ -55,6 +55,7 @@ pub fn sub(id: u64, subject: GlobalSubjectId) -> CallsetSubmission {
     );
     c.capsule_bytes = capsule(id);
     c.records.push(CapsuleVariantRecord {
+        missing: warptile_core::MissingQuality::empty(),
         allele_uid: snv(),
         anchor: anchor(),
         payload: payload(),

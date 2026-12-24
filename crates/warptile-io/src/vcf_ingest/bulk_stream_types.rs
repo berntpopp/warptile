@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use warptile_capsule::CallsetProvenanceDiff;
-use warptile_catalog::Fact;
+use warptile_catalog::{ColumnarWindow, Fact};
 use warptile_core::{
     CallsetId, GlobalSubjectId, ModalitySlot, PartitionKind, StorageProfile, SubjectStripeId,
     WindowId,
@@ -24,6 +24,13 @@ pub struct StreamingBulkConfig {
     /// `true` (`LocusBcf` / `LocusGt`), Axis 1 `.warp` chunk sealing and capsule stitching are
     /// skipped completely and [`StreamingBulkOutput::capsules`] is returned empty.
     pub storage_profile: StorageProfile,
+    /// Emit windows of genotype-only lines as [`WindowFactChunk::columns_by_stripe_window`].
+    /// Applies to germline autosomal data in profiles without capsules. Defaults to `false`.
+    pub columnar: bool,
+    /// Identifier for a shared list of the file's lines ([`StreamingBulkOutput::site_list`]).
+    /// Capsules then hold the exact genotype of their sample at every line. Has no effect in
+    /// profiles without capsules. Defaults to `None`.
+    pub site_list: Option<u64>,
 }
 
 impl Default for StreamingBulkConfig {
@@ -32,6 +39,8 @@ impl Default for StreamingBulkConfig {
             chunk_windows: 1,
             raw_sections_for_pack: true,
             storage_profile: StorageProfile::ClinicalDual,
+            columnar: false,
+            site_list: None,
         }
     }
 }
@@ -109,6 +118,8 @@ pub struct WindowFactChunk {
     pub windows: Vec<WindowId>,
     /// Derived facts partitioned by `(SubjectStripeId, WindowId)` for immediate compaction.
     pub facts_by_stripe_window: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
+    /// Windows stored as columns instead of facts, when [`StreamingBulkConfig::columnar`] is set.
+    pub columns_by_stripe_window: BTreeMap<(SubjectStripeId, WindowId), ColumnarWindow>,
     /// Number of variant records processed in this chunk across all samples.
     pub record_count: usize,
     /// Number of coalesced reference blocks emitted in this chunk across all samples.
@@ -128,6 +139,8 @@ pub struct StreamingBulkOutput {
     pub capsules: Vec<StreamedCapsule>,
     /// Deduplicated cohort variant sites collected via [`warptile_core::AlleleUidHashSet`].
     pub unique_sites: Vec<CohortVariantSite>,
+    /// Encoded [`crate::SiteList`] of the file, if one was asked for.
+    pub site_list: Option<Vec<u8>>,
     /// Total number of [`WindowFactChunk`] callbacks emitted.
     pub chunks_emitted: usize,
     /// Total variant records across all samples and windows.

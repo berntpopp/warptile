@@ -6,42 +6,46 @@ mod bulk_chunks;
 mod bulk_fast_alt;
 mod bulk_parse;
 mod bulk_runs;
+mod bulk_sparse;
 mod bulk_stream;
 mod bulk_stream_types;
+mod collapse;
+mod columns;
+mod columns_phase;
+mod fields;
+mod gt_cells;
 mod io_helpers;
+mod pipeline;
 mod record;
 mod site;
+mod site_index;
+mod source;
+mod spool;
 mod sv;
 
 pub use self::bulk_stream::{
     StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput,
     WindowFactChunk, stream_vcf_bulk_collapsing, stream_vcf_reader_bulk_collapsing,
 };
+pub use self::collapse::collapse_hom_ref_blocks;
+pub use self::spool::{SpooledCallsets, spool_vcf_or_bcf_path};
+pub(crate) use self::sv::normalize_alt_bytes;
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{BufRead, Cursor, Read};
 use std::path::Path;
 
-use noodles::{bcf, bgzf, vcf};
+use noodles::bgzf;
 use warptile_capsule::{
     CallsetProvenanceDiff, CapsuleDiffer, CapsuleMode, HeaderTemplateStore, WarpCapsuleData,
 };
 use warptile_catalog::{CallsetSubmission, IngestReceipt, WarptileEngine};
 use warptile_core::{
-    CallabilityBand, CallsetId, CapsuleDeltaEvent, CatalogEpochId, CoordSystemDigest, CoreError,
-    EnvelopeCryptor, GlobalSubjectId, LocusAnchor, ModalitySlot, PartitionKind,
-    ReferenceBlockInterval, StorageProfile,
+    CallsetId, CapsuleDeltaEvent, CatalogEpochId, CoordSystemDigest, CoreError, EnvelopeCryptor,
+    GlobalSubjectId, ModalitySlot, PartitionKind, StorageProfile,
 };
 
-use self::bulk::ingest_vcf_lines_bulk;
-pub(crate) use self::io_helpers::read_bounded_header_string;
-use self::io_helpers::{
-    finalize_capsules, init_sample_capsules, is_bgzf_bcf, read_bcf_header_with_raw,
-};
-use self::record::ingest_record_buf;
-use self::site::IngestStreamState;
-use self::sv::{compute_vaf_bps, push_or_coalesce_ref_block};
+use self::source::VariantSource;
 use crate::contig::ContigRegistry;
 
 /// Maximum permitted raw `VCF`/`BCF`/`BGZF` header byte length (`64 MiB`) preventing header OOM
@@ -116,7 +120,7 @@ pub struct IngestedCallset {
 /// # Errors
 /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on parse, bounded header, or
 /// serialization failures.
-pub fn ingest_vcf_reader<R: BufRead>(
+pub fn ingest_vcf_reader<R: BufRead + Send>(
     reader: R,
     options: &VcfIngestOptions,
     header_store: &mut HeaderTemplateStore,
@@ -128,11 +132,11 @@ pub fn ingest_vcf_reader<R: BufRead>(
 
 /// Ingests a `VCFv4.2`–`v4.5` or `GVCF` stream while collapsing pure `0/0` (`ad_alt < 2 &&
 /// vaf_bps < 300`, no somatic/heteroplasmy/methylation) calls directly into coalesced
-/// [`ReferenceBlockInterval`]s and skipping uncallable `./.` germline calls.
+/// [`ReferenceBlockInterval`](warptile_core::ReferenceBlockInterval)s and skipping uncallable `./.` germline calls.
 ///
 /// # Errors
 /// Propagates [`ingest_vcf_reader`] errors.
-pub fn ingest_vcf_reader_collapsing<R: BufRead>(
+pub fn ingest_vcf_reader_collapsing<R: BufRead + Send>(
     reader: R,
     options: &VcfIngestOptions,
     header_store: &mut HeaderTemplateStore,
@@ -142,7 +146,7 @@ pub fn ingest_vcf_reader_collapsing<R: BufRead>(
     ingest_vcf_reader_inner(reader, options, true, header_store, contigs, cryptor)
 }
 
-fn ingest_vcf_reader_inner<R: BufRead>(
+fn ingest_vcf_reader_inner<R: BufRead + Send>(
     reader: R,
     options: &VcfIngestOptions,
     collapse_hom_ref: bool,
@@ -150,34 +154,9 @@ fn ingest_vcf_reader_inner<R: BufRead>(
     contigs: &mut ContigRegistry,
     cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<Vec<IngestedCallset>, CoreError> {
-    let mut vcf_reader = vcf::io::Reader::new(reader);
-    let raw_header = read_bounded_header_string(
-        vcf_reader.header_reader(),
-        MAX_VCF_HEADER_BYTES,
-        "VCF header",
-    )?;
-    let header: vcf::Header = raw_header
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("VCF header parse: {e}")))?;
-    contigs.register_vcf_header(&header)?;
-
-    let mut capsules = init_sample_capsules(&raw_header, &header, options, header_store)?;
-    let mut state = IngestStreamState::default();
-    if collapse_hom_ref {
-        ingest_vcf_lines_bulk(
-            vcf_reader.into_inner(),
-            options,
-            &mut state,
-            contigs,
-            &mut capsules,
-        )?;
-    } else {
-        for result in vcf_reader.record_bufs(&header) {
-            let record = result.map_err(|e| CoreError::Codec(format!("VCF record parse: {e}")))?;
-            ingest_record_buf(&record, options, false, &mut state, contigs, &mut capsules)?;
-        }
-    }
-    finalize_capsules(capsules, cryptor)
+    let source = VariantSource::from_vcf(reader)?;
+    SpooledCallsets::parse(source, options, collapse_hom_ref, header_store, contigs)?
+        .collect(cryptor)
 }
 
 /// Convenience wrapper ingesting a `VCF`/`GVCF` string slice.
@@ -201,7 +180,7 @@ pub fn ingest_vcf_str(
 }
 
 /// Convenience wrapper ingesting a `VCF`/`GVCF` string slice while collapsing pure `0/0` calls
-/// into coalesced [`ReferenceBlockInterval`]s.
+/// into coalesced [`ReferenceBlockInterval`](warptile_core::ReferenceBlockInterval)s.
 ///
 /// # Errors
 /// Propagates [`ingest_vcf_reader_collapsing`] errors.
@@ -226,7 +205,7 @@ pub fn ingest_vcf_str_collapsing(
 /// # Errors
 /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on `BCF` header/record parse or
 /// serialization failures.
-pub fn ingest_bcf_reader<R: Read>(
+pub fn ingest_bcf_reader<R: Read + Send>(
     reader: R,
     options: &VcfIngestOptions,
     header_store: &mut HeaderTemplateStore,
@@ -237,11 +216,11 @@ pub fn ingest_bcf_reader<R: Read>(
 }
 
 /// Ingests a `BCFv2.2` stream while collapsing pure `0/0` calls into coalesced
-/// [`ReferenceBlockInterval`]s.
+/// [`ReferenceBlockInterval`](warptile_core::ReferenceBlockInterval)s.
 ///
 /// # Errors
 /// Propagates [`ingest_bcf_reader`] errors.
-pub fn ingest_bcf_reader_collapsing<R: Read>(
+pub fn ingest_bcf_reader_collapsing<R: Read + Send>(
     reader: R,
     options: &VcfIngestOptions,
     header_store: &mut HeaderTemplateStore,
@@ -251,7 +230,7 @@ pub fn ingest_bcf_reader_collapsing<R: Read>(
     ingest_bcf_reader_inner(reader, options, true, header_store, contigs, cryptor)
 }
 
-fn ingest_bcf_reader_inner<R: Read>(
+fn ingest_bcf_reader_inner<R: Read + Send>(
     reader: R,
     options: &VcfIngestOptions,
     collapse_hom_ref: bool,
@@ -259,28 +238,13 @@ fn ingest_bcf_reader_inner<R: Read>(
     contigs: &mut ContigRegistry,
     cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<Vec<IngestedCallset>, CoreError> {
-    let mut bcf_reader = bcf::io::Reader::new(reader);
-    let (raw_header, header) = read_bcf_header_with_raw(&mut bcf_reader)?;
-    contigs.register_vcf_header(&header)?;
-
-    let mut capsules = init_sample_capsules(&raw_header, &header, options, header_store)?;
-    let mut state = IngestStreamState::default();
-    for result in bcf_reader.record_bufs(&header) {
-        let record = result.map_err(|e| CoreError::Codec(format!("BCF record parse: {e}")))?;
-        ingest_record_buf(
-            &record,
-            options,
-            collapse_hom_ref,
-            &mut state,
-            contigs,
-            &mut capsules,
-        )?;
-    }
-    finalize_capsules(capsules, cryptor)
+    let source = VariantSource::from_bcf(bgzf::io::Reader::new(reader))?;
+    SpooledCallsets::parse(source, options, collapse_hom_ref, header_store, contigs)?
+        .collect(cryptor)
 }
 
-/// Auto-detects plain `VCF`, `BGZF`-compressed `VCF` (`.vcf.gz`), or `BCFv2.2` (`.bcf`) by
-/// magic bytes and path extension and ingests the file.
+/// Detects plain `VCF`, `BGZF`-compressed `VCF` (`.vcf.gz`), or `BCFv2.2` (`.bcf`) by content and
+/// ingests the file. Prefer [`spool_vcf_or_bcf_path`] for large multi-sample files.
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] on I/O errors or propagates reader errors.
@@ -295,7 +259,7 @@ pub fn ingest_vcf_or_bcf_path(
 }
 
 /// Auto-detects `VCF`, `.vcf.gz`, or `.bcf` and ingests while collapsing pure `0/0` calls into
-/// coalesced [`ReferenceBlockInterval`]s.
+/// coalesced [`ReferenceBlockInterval`](warptile_core::ReferenceBlockInterval)s.
 ///
 /// # Errors
 /// Propagates [`ingest_vcf_or_bcf_path`] errors.
@@ -317,109 +281,7 @@ fn ingest_path_inner(
     contigs: &mut ContigRegistry,
     cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<Vec<IngestedCallset>, CoreError> {
-    let mut probe = [0_u8; 4];
-    let mut f = File::open(path)
-        .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
-    let n = f
-        .read(&mut probe)
-        .map_err(|e| CoreError::Storage(format!("probe {}: {e}", path.display())))?;
-    let is_gzip = n >= 2 && probe.first() == Some(&0x1f) && probe.get(1) == Some(&0x8b);
-    let ext_is_bcf = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("bcf"));
-
-    let file = File::open(path)
-        .map_err(|e| CoreError::Storage(format!("reopen {}: {e}", path.display())))?;
-    if ext_is_bcf || (is_gzip && is_bgzf_bcf(path)?) {
-        ingest_bcf_reader_inner(
-            file,
-            options,
-            collapse_hom_ref,
-            header_store,
-            contigs,
-            cryptor,
-        )
-    } else if is_gzip {
-        let gz = BufReader::with_capacity(256 * 1024, bgzf::io::MultithreadedReader::new(file));
-        ingest_vcf_reader_inner(
-            gz,
-            options,
-            collapse_hom_ref,
-            header_store,
-            contigs,
-            cryptor,
-        )
-    } else {
-        ingest_vcf_reader_inner(
-            BufReader::with_capacity(256 * 1024, file),
-            options,
-            collapse_hom_ref,
-            header_store,
-            contigs,
-            cryptor,
-        )
-    }
-}
-
-/// Collapses pure `0/0` (`ad_alt < 2 && vaf_bps < 300`, germline diploid, no somatic VAF,
-/// heteroplasmy, or methylation) [`warptile_core::CapsuleVariantRecord`]s in `data` into coalesced
-/// [`ReferenceBlockInterval`]s, returning the number of variant records collapsed.
-pub fn collapse_hom_ref_blocks(data: &mut WarpCapsuleData, min_dp: u32) -> usize {
-    let mut kept = Vec::with_capacity(data.records.len());
-    let mut collapsed = 0_usize;
-    let mut new_blocks = Vec::new();
-    for rec in data.records.drain(..) {
-        let LocusAnchor::Linear {
-            contig,
-            pos_0based,
-            ref_len,
-        } = rec.anchor
-        else {
-            kept.push(rec);
-            continue;
-        };
-        let ad_alt = rec.alt_depth.unwrap_or(0);
-        let vaf_bps = compute_vaf_bps(ad_alt, rec.dp);
-        let eligible = rec.gt.is_hom_ref()
-            && rec.partition == PartitionKind::GermlineDiploid
-            && rec.somatic_vaf.is_none()
-            && rec.heteroplasmy.is_none()
-            && rec.m5mc.is_none()
-            && rec.m5hmc.is_none()
-            && ad_alt < 2
-            && vaf_bps < 300;
-        if eligible {
-            collapsed = collapsed.saturating_add(1);
-            let band = CallabilityBand::from_gq_dp(rec.gq, rec.dp, min_dp);
-            push_or_coalesce_ref_block(
-                &mut new_blocks,
-                ReferenceBlockInterval {
-                    contig,
-                    start_0based: pos_0based,
-                    end_0based_excl: pos_0based.saturating_add(ref_len.max(1)),
-                    band,
-                    min_dp: rec.dp,
-                    min_gq: rec.gq,
-                },
-                true,
-            );
-        } else {
-            kept.push(rec);
-        }
-    }
-    data.records = kept;
-    if !new_blocks.is_empty() {
-        let mut all_blocks = std::mem::take(&mut data.ref_blocks);
-        all_blocks.extend(new_blocks);
-        all_blocks.sort_by_key(|b| (b.contig, b.start_0based, b.end_0based_excl));
-        let mut merged = Vec::with_capacity(all_blocks.len());
-        for b in all_blocks {
-            push_or_coalesce_ref_block(&mut merged, b, true);
-        }
-        data.ref_blocks = merged;
-    }
-    collapsed
+    spool_vcf_or_bcf_path(path, options, collapse_hom_ref, header_store, contigs)?.collect(cryptor)
 }
 
 /// Converts a [`WarpCapsuleData`] into sorted `+1` insertion [`CapsuleDeltaEvent`]s.

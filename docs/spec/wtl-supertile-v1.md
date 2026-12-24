@@ -36,9 +36,11 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Annotation Table (`.wtl.ann`) | `WANN\x01\x00\x00\x00` (`MAGIC_ANNOTATION_V1`) | `8 B` | `warptile-stripe/src/annotation.rs` |
 | Root MVCC Catalog Manifest | `WMNF\x01\x00\x00\x00` (`MAGIC_MANIFEST_V1`) | `8 B` | `warptile-catalog/src/manifest.rs` |
 | Catalog KV Partition (`.kvp`) | `WKVP\x01\x00\x00\x00` (`MAGIC_KV_PARTITION_V1`) | `8 B` | `warptile-catalog/src/{frame,partitions}.rs` |
+| Window Count Summary (`.wsum`) | `WSUM\x01\x00\x00\x00` (`MAGIC_WINDOW_SUMMARY_V1`) | `8 B` | `warptile-catalog/src/window_summary.rs` |
+| CLI Site Table (`alleles.wmeta`) | `WMTA\x03\x00\x00\x00` (`\x01`, `\x02` read only) | `8 B` | `warptile-cli/src/store_sites.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
-| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` (`WBS2`, `WBSI` read only) / `WSDP` / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
+| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` (`WBS2`, `WBSI` read only) / `WSDP` / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
 
 ## 2. `.wtl` Layout, `WTOC` Directory & Zero-Copy `SuperTileView<B>`
 
@@ -118,7 +120,7 @@ Section payloads begin contiguously at
 without allocating directory vectors. Single-locus queries (`query_locus_counts`,
 `query_locus_an`) binary-search the on-wire `SoA` columns in $O(\log A)$ and the
 16-byte section directory in $O(\log S)$, slicing only the queried stripe's
-modalities and lazily decoding only the touched `4 kb` `WBS3` sub-block and
+modalities and lazily decoding only the touched `4 kb` callability sub-block and
 target `WCMP`/`WRAR` genotype block.
 
 ### 2.4 Section Sub-TOC (`WSEC`)
@@ -194,8 +196,8 @@ exact sequence:
    (window-relative offsets `0..65536` failing mappability or site QC).
 2. **Targeted Resolution Masks**:
    `targeted_count: u32 | targeted_count × (pos_0based: u32, resolved: u32-len Portable Roaring)`.
-3. **Complement-Polarity BSI `CallabilityPlane` (`WBS3`)**:
-   `window (contig: u16, window_idx: u32) | u32-len WBS3, WBS2 or WBSI payload`
+3. **Complement-Polarity BSI `CallabilityPlane` (`WBS3`, `WBS4`)**:
+   `window (contig: u16, window_idx: u32) | u32-len WBS4, WBS3, WBS2 or WBSI payload`
    (see Section 6.1).
 4. **Site Planes Container (`WSTP`)**: `u32-len` payload, see Section 5.1.
 5. **Spanning Deletions (`WSDP` + Point `StarEntry`s)**:
@@ -253,7 +255,7 @@ entries | u32-len common_payload`, then `rare_site_count: u32` and, if not `0`,
 
 ## 6. Embedded `warptile-codec` Plane Formats
 
-### 6.1 `ComplementBsiWindow` (`WBS3`, `WBS2`, `WBSI`, `callability_bsi/`)
+### 6.1 `ComplementBsiWindow` (`WBS4`, `WBS3`, `WBS2`, `WBSI`, `callability_bsi/`)
 
 Encodes 2-bit `CallabilityBand` (`0..=3`, `plane0 = band & 1`, `plane1 = band >> 1`)
 across `SUBBLOCKS_PER_WINDOW = 16` sub-blocks of `SUBBLOCK_SIZE_BP = 4096` bp.
@@ -262,17 +264,18 @@ where `N = popcnt(present_mask)`:
 
 | Tag | Layout | Status |
 | --- | --- | --- |
-| `WBS3` | `"WBS3" \| active \| present_mask \| N × len: u32 \| N × enveloped body` | written |
+| `WBS4` | as `WBS3`, each body starting with its covered positions (below) | written if a sub-block is partly covered |
+| `WBS3` | `"WBS3" \| active \| present_mask \| N × len: u32 \| N × enveloped body` | written otherwise |
 | `WBS2` | `"WBS2" \| active \| present_mask \| N × len: u32 \| N × body` | read only |
 | `WBSI` | `"WBSI" \| active \| present_mask \| N × (len: u32 \| body)` | read only |
 
 `active` is a varint-len Portable Roaring bitmap and `present_mask` a nonzero `u16`
-whose bit `i` says that sub-block `i` is in scope. A `WBS3` body is wrapped in
+whose bit `i` says that sub-block `i` is in scope. A `WBS3` or `WBS4` body is wrapped in
 `0: u8 | raw` or, when smaller, `1: u8 | raw_len: u32 | Zstd frame` (`raw_len` at
 most `64 MiB`).
 
-A body has the same three items in every version. `WBSI` and `WBS2` store each
-subject set as varint-len Portable Roaring; `WBS3` stores it as a tagged set:
+A body has the same three items in every version, after the coverage of `WBS4`. `WBSI` and `WBS2` store each
+subject set as varint-len Portable Roaring; `WBS3` and `WBS4` store it as a tagged set:
 `0` empty; `1 | varint count | count × varint gap` (first absolute, others `> 0`,
 used below `512` subjects); `2 | varint-len Portable Roaring`.
 
@@ -290,6 +293,18 @@ used below `512` subjects); `2 | varint-len Portable Roaring`.
    where offsets accumulate from `subblock_idx * 4096` and lie strictly inside
    `(subblock_start, subblock_start + 4096)`. A delta is XORed onto the plane from
    that position on, and is `⊆ active`.
+
+#### Covered positions (`WBS4`)
+
+A cohort `VCF` says nothing about the bases between its records, yet storing one callable interval
+per record and subject is very large. Bulk ingest therefore stores bridged runs plus the positions
+that carry a record. `WBS4` is `WBS3` in which every sub-block body starts with one byte:
+
+- `0`: the timeline applies to every position of the sub-block;
+- `1`: a tagged set of ascending in-block offsets (`0..4096`) follows. At any other offset every subject is
+  uncallable (`Band0`), whatever the timeline says.
+
+Writers use `WBS4` only when at least one sub-block is partly covered. Older readers reject the tag.
 
 ### 6.2 `SpanningDeletionPlane` (`WSDP`, `callability_bsi/spanning.rs`)
 
@@ -575,7 +590,8 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
    - `tile/c{contig:05}_w{window_idx:010}_g{stripe_group:010}/{sha256}.kvp`:
      `SuperTileDescriptor` mapping stripe offsets `0..256` to `.wtl`
      `StripeStateRef`s (`object_key`, optional `aux_column_key`, `generation`,
-     `folded_lsn`, `byte_len`).
+     `folded_lsn`, `byte_len`). The lowest stripe of a window may carry
+     `window_summary` (`object_key`, `byte_len`), see section 12.
    - `vec/s{stripe:010}/{sha256}.kvp`: `StripeVectorRecord` (`stripe`,
      `generation`, `folded_lsn`, `VectorRef`).
    - `ann/c{contig:05}_w{window_idx:010}/{sha256}.kvp`: `AnnotationTableRef`
@@ -593,3 +609,20 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
    (`COMPACTION_TOMBSTONE_THRESHOLD = 0.05`), `StripeCompactor` rewrites only
    the target stripe, purges tombstones, and re-classifies Common (`>= 512`) vs.
    Rare (`< 512`) alleles.
+
+## 12. Window Count Summaries (`.wsum`)
+
+`data/summaries/c{contig:05}_w{window_idx:010}/{uid}.wsum` stores what the region
+summary query returned for one compacted window:
+`magic (8 B) | body_len: u64 | body | body_crc32: u32`, where `body` is
+`raw_len: u64 | Zstd frame` of
+`inputs: [u8; 32] | alleles: [u8; 32] | listed: [u8; 32] | modalities: u8 | varint n × (stripe: u32 | varint m × subject_mask: u64) | varint d × (10 × varint count | hwe_mid_p: f64 bits) | varint a × varint index into the d counts`.
+
+- `inputs` is a SHA-256 over every input of that query (evaluation version, query
+  policy, precedence order, contig kind, `PAR`, assay scope, site QC, tile object
+  keys, active subjects, and karyotypes on sex chromosomes). A reader recomputes
+  it and evaluates the genotypes if it differs or the window has WAL entries.
+- `alleles` is the SHA-256 of the rows' `AlleleUid`s, `listed` of those that had to
+  have a row without carriers.
+- Any commit that rewrites a tile of the window drops the reference; garbage
+  collection, which a GDPR shred runs at once, then deletes the object.

@@ -6,10 +6,13 @@
 
 pub mod analytics;
 mod analytics_matmul;
+mod analytics_sites;
+mod analytics_stats;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
 mod catalog_meta;
+mod columns;
 pub mod compactor;
 pub mod deletion_vectors;
 pub mod engine;
@@ -23,9 +26,14 @@ mod engine_recover;
 mod engine_replay;
 mod engine_scrub;
 mod engine_shred;
+mod engine_summary;
 mod engine_writer;
 pub mod facts;
 mod facts_differ;
+mod facts_fold;
+mod facts_phase;
+mod facts_runs;
+mod facts_star;
 pub mod frame;
 pub mod kv;
 mod kv_object_store;
@@ -36,10 +44,15 @@ mod memwal_segment;
 pub mod model;
 pub mod partitions;
 pub mod query;
-mod query_cascade;
+mod query_bits;
+mod query_eval;
 mod query_genotypes;
-mod query_memwal;
+mod query_overlay;
+mod query_phase;
 pub mod query_region;
+mod query_resolve;
+mod query_stripe;
+mod query_window;
 pub mod store_uri;
 mod tile_aux;
 pub mod tile_cache;
@@ -47,14 +60,19 @@ pub mod tile_codec;
 mod tile_extract;
 mod tile_range_cache;
 mod tile_range_query;
+mod window_summary;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
-pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, GwasSiteScore};
+pub use analytics_matmul::{
+    BatchPrsOutput, BatchPrsTraitSpec, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult,
+    PrsOptions,
+};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
 };
 pub use catalog_meta::CatalogMetaChange;
+pub use columns::{CallColumn, Carrier, ColumnarWindow};
 pub use compactor::{
     CompactionDecision, CompactionOptions, PlaneChange, StripeCompactionInput,
     StripeCompactionResult, StripeCompactor,
@@ -69,9 +87,10 @@ pub use engine_bulk::{
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
 pub use facts::{
-    BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
-    allele_graph_snarl_node, allele_linear_locus, derive_callset_facts, graph_snarl_window_pos,
-    split_by_window,
+    BandFact, CallFact, CoverFact, Fact, PhaseFact, PhaseKind, PloidyFact, SlotKind, StarFact,
+    WindowFact, WitnessFact, allele_graph_snarl_node, allele_linear_locus, cut_stars_at_no_calls,
+    derive_callset_facts, derive_partial_facts, explicit_star_origin, graph_snarl_window_pos,
+    is_explicit_star, settle_phase, split_by_window,
 };
 pub use frame::MAGIC_TILE_AUX_V4;
 pub use kv::{
@@ -81,7 +100,7 @@ pub use manifest::{
     AnnotationTableRef, CallsetDescriptor, ColumnVersionRef, DetachedColumnDescriptor,
     HeaderTemplateEntry, ManifestCounts, ManifestManager, ManifestSnapshot, ModalityQcState,
     PartitionPointers, QueryPolicy, StripeStateRef, StripeVectorRecord, SuperTileDescriptor,
-    VectorRef,
+    VectorRef, WindowSummaryRef,
 };
 pub use memwal::{
     CATALOG_WINDOW, CallsetRegistration, MemWalView, RetireReason, ShardedMemWal,
@@ -96,7 +115,9 @@ pub use model::{
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
 pub use query_genotypes::{CohortColumns, GenotypeCell};
-pub use query_region::RegionSiteSummary;
+pub use query_phase::CellPhase;
+pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use store_uri::StoreUri;
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};
+pub use window_summary::{MAGIC_WINDOW_SUMMARY_V1, WindowSummary, allele_list_digest};

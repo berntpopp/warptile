@@ -4,19 +4,23 @@
 #[path = "analytics_roh.rs"]
 mod roh;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use croaring::Bitmap;
 use serde::{Deserialize, Serialize};
 use warptile_core::{
-    AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, VariantClass, WindowId,
+    AlleleUid, ContigId, CoreError, GlobalSubjectId, PrecedenceOrder, VariantClass,
 };
 
+use crate::analytics_matmul::{allele_frequency, group_by_window};
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::engine::WarptileEngine;
-use crate::model::LocusQuery;
-use crate::query::ResolvedSubject;
+use crate::facts::allele_linear_locus;
+use crate::query_window::RegionRequest;
 
-pub use crate::analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, GwasSiteScore};
+pub use crate::analytics_matmul::{
+    BatchPrsOutput, BatchPrsTraitSpec, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult,
+    PrsOptions,
+};
 pub use roh::{RohParams, RohSegment};
 
 /// One weighted allele entry for Polygenic Risk Score evaluation keyed by canonical [`AlleleUid`].
@@ -41,15 +45,15 @@ pub struct SubjectPrsScore {
     pub subject: GlobalSubjectId,
     /// Sum of `weight * dosage` over callable (non-missing) weight sites.
     pub raw_score: f64,
-    /// `raw_score` plus `weight * 2.0 * cohort_af` (`2p` mean-dosage imputation) at missing sites.
+    /// `raw_score` plus `weight * copies * AC / AN` (mean imputation) at missing sites.
     pub imputed_score: f64,
     /// `imputed_score / (2.0 * (valid_sites + missing_sites))`, or `0.0` when zero sites were scored.
     pub mean_score: f64,
     /// Cohort Z-score `(imputed_score - cohort_mean) / cohort_std_dev` when `cohort_std_dev > 0.0`.
     pub z_score: Option<f64>,
-    /// Number of matched weight sites where the subject had a callable non-star genotype.
+    /// Number of matched weight sites where the subject had a genotype.
     pub valid_sites: u64,
-    /// Number of matched weight sites where the subject was uncallable/missing (`2p`-imputed).
+    /// Number of matched weight sites where the subject had no genotype (mean-imputed).
     pub missing_sites: u64,
 }
 
@@ -88,12 +92,13 @@ struct ScoreAcc {
 
 impl WarptileEngine {
     /// Evaluates an exact `f64` VRS-keyed Polygenic Risk Score across `subjects` (or all live
-    /// cohort subjects when `subjects` is `None`), grouping weights by `64 kb` [`WindowId`].
+    /// cohort subjects when `subjects` is `None`), grouping weights by `64 kb` window.
     ///
-    /// * Callable subjects accumulate `weight * f64::from(dosage)` (respecting diploid autosomes,
-    ///   multiallelics, haploid `chrX` non-PAR, spanning deletions `*`, and modality precedence).
-    /// * Uncallable / missing subjects at a matched weight site accumulate `weight * 2.0 * cohort_af`
-    ///   (`2p` mean-dosage imputation) into `imputed_score` and increment `missing_sites`.
+    /// * Called subjects accumulate `weight * dosage` (respecting ploidy, multiallelics, `*` alleles
+    ///   and modality precedence).
+    /// * Subjects without a genotype at a matched site accumulate `weight * copies * AC / AN` into
+    ///   `imputed_score`, with the copies expected from their karyotype, and count it in
+    ///   `missing_sites`.
     /// * `mean_score` is guaranteed finite (`0.0` when `valid_sites + missing_sites == 0`).
     ///
     /// # Errors
@@ -114,111 +119,96 @@ impl WarptileEngine {
             }
         }
 
-        let target_subjects = self.collect_target_subjects(subjects);
-        let mut accumulators: BTreeMap<GlobalSubjectId, ScoreAcc> = target_subjects
-            .into_iter()
-            .map(|s| (s, ScoreAcc::default()))
-            .collect();
-
-        // Group weights by 64 kb WindowId so touched `.wtl` tiles stay hot in the LRU cache.
-        let mut by_window: BTreeMap<WindowId, Vec<&PrsWeightEntry>> = BTreeMap::new();
-        for entry in weights {
-            let (win, _) = WindowId::from_linear_pos(entry.contig, entry.pos_0based);
-            by_window.entry(win).or_default().push(entry);
-        }
-
-        let ctx = self.query_context();
+        let index = match subjects {
+            Some(list) => SubjectIndex::new(list.iter().copied().collect())?,
+            None => SubjectIndex::live(self, None)?,
+        };
+        let mut accumulators = vec![ScoreAcc::default(); index.subjects.len()];
         let mut matched_weights: usize = 0;
-
-        for window_entries in by_window.values() {
-            for entry in window_entries {
-                let query = LocusQuery {
-                    contig: entry.contig,
-                    pos_0based: entry.pos_0based,
-                    allele: Some(entry.allele_uid),
-                    class: entry.class,
-                    precedence: None,
+        let ctx = self.query_context();
+        let mut by_class: Vec<(PrecedenceOrder, Vec<&PrsWeightEntry>)> = Vec::new();
+        for entry in weights {
+            let anchored = allele_linear_locus(&entry.allele_uid)
+                .is_some_and(|(c, p, _)| c == entry.contig && p == entry.pos_0based);
+            if !anchored {
+                return Err(CoreError::InvalidAllele(format!(
+                    "allele is not anchored at {}:{}",
+                    entry.contig.0, entry.pos_0based
+                )));
+            }
+            let order = PrecedenceOrder::default_for_class(entry.class);
+            match by_class.iter_mut().find(|(o, _)| *o == order) {
+                Some((_, entries)) => entries.push(entry),
+                None => by_class.push((order, vec![entry])),
+            }
+        }
+        for (order, entries) in by_class {
+            let mut weight_of: BTreeMap<AlleleUid, Vec<f64>> = BTreeMap::new();
+            for entry in entries {
+                weight_of
+                    .entry(entry.allele_uid)
+                    .or_default()
+                    .push(entry.weight);
+            }
+            for (window, alleles) in group_by_window(weight_of.keys()) {
+                let request = RegionRequest {
+                    contig: window.contig,
+                    range: 0..u32::MAX,
+                    order,
+                    only: None,
+                    alleles: Some(&alleles),
                 };
-                let res = ctx.resolve(&query)?;
-                if accumulate_prs_locus(entry, &res.resolved, &mut accumulators) {
-                    matched_weights = matched_weights.saturating_add(1);
-                }
-            }
-        }
-
-        Ok(finalize_prs_report(accumulators, matched_weights))
-    }
-
-    fn collect_target_subjects(
-        &self,
-        subjects: Option<&[GlobalSubjectId]>,
-    ) -> Vec<GlobalSubjectId> {
-        if let Some(list) = subjects {
-            let unique: BTreeSet<GlobalSubjectId> = list.iter().copied().collect();
-            return unique.into_iter().collect();
-        }
-        let mut out = BTreeSet::new();
-        for (&stripe, vector) in &self.vectors {
-            let mut active = Bitmap::new();
-            for plane in &vector.active_by_modality {
-                active.or_inplace(plane);
-            }
-            active.andnot_inplace(&vector.tombstoned_subjects);
-            for raw_local in active.iter() {
-                if let Ok(local) = u16::try_from(raw_local) {
-                    let sid = GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(local));
-                    if !self.staged.shredded_subjects.contains(&sid) {
-                        out.insert(sid);
+                for_each_site(ctx, &index, window, &request, |site| {
+                    if site.an <= site.star_ac {
+                        return Ok(());
                     }
-                }
+                    let copies_of = |idx: usize| {
+                        index.subjects.get(idx).map_or(0, |&subject| {
+                            expected_copies(ctx, window, site.pos, subject)
+                        })
+                    };
+                    let entries = site.uid.and_then(|uid| weight_of.get(&uid));
+                    for &weight in entries.into_iter().flatten() {
+                        matched_weights = matched_weights.saturating_add(1);
+                        accumulate_site(site, weight, &copies_of, &mut accumulators);
+                    }
+                    Ok(())
+                })?;
             }
         }
-        out.into_iter().collect()
+        let scored = index.subjects.into_iter().zip(accumulators).collect();
+        Ok(finalize_prs_report(scored, matched_weights))
     }
 }
 
-fn accumulate_prs_locus(
-    entry: &PrsWeightEntry,
-    resolved: &[ResolvedSubject],
-    accumulators: &mut BTreeMap<GlobalSubjectId, ScoreAcc>,
-) -> bool {
-    let mut ac: u64 = 0;
-    let mut an_non_star: u64 = 0;
-    for r in resolved {
-        an_non_star = an_non_star.saturating_add(u64::from(r.ploidy.saturating_sub(r.star)));
-        if let Some((_, dosage)) = r.call {
-            ac = ac.saturating_add(u64::from(dosage));
+fn accumulate_site(
+    site: &SiteGenotypes,
+    weight: f64,
+    copies_of: &impl Fn(usize) -> u8,
+    accumulators: &mut [ScoreAcc],
+) {
+    for acc in accumulators.iter_mut() {
+        acc.valid_sites = acc.valid_sites.saturating_add(1);
+    }
+    let slot = |idx: u32| usize::try_from(idx).unwrap_or(usize::MAX);
+    for &(subject, dosage) in &site.carriers {
+        if let Some(acc) = accumulators.get_mut(slot(subject)) {
+            acc.raw_score += weight * f64::from(dosage);
+            acc.imputed_score += weight * f64::from(dosage);
         }
     }
-    if an_non_star == 0 {
-        return false;
-    }
-    let cohort_af = u64_to_f64(ac) / u64_to_f64(an_non_star);
-    let imputed_delta = entry.weight * 2.0 * cohort_af;
-
-    for (&subj, acc) in accumulators {
-        let callable = resolved
-            .binary_search_by_key(&subj, |r| r.subject)
-            .ok()
-            .and_then(|idx| resolved.get(idx))
-            .filter(|r| r.ploidy > r.star);
-
-        if let Some(res) = callable {
-            let dosage = res.call.map_or(0u8, |(_, d)| d);
-            let delta = entry.weight * f64::from(dosage);
-            acc.raw_score += delta;
-            acc.imputed_score += delta;
-            acc.valid_sites = acc.valid_sites.saturating_add(1);
-        } else {
-            acc.imputed_score += imputed_delta;
+    let frequency = allele_frequency(site);
+    for &subject in &site.missing {
+        if let Some(acc) = accumulators.get_mut(slot(subject)) {
+            acc.imputed_score += weight * f64::from(copies_of(slot(subject))) * frequency;
+            acc.valid_sites = acc.valid_sites.saturating_sub(1);
             acc.missing_sites = acc.missing_sites.saturating_add(1);
         }
     }
-    true
 }
 
 fn finalize_prs_report(
-    accumulators: BTreeMap<GlobalSubjectId, ScoreAcc>,
+    accumulators: Vec<(GlobalSubjectId, ScoreAcc)>,
     matched_weights: usize,
 ) -> PrsCohortReport {
     let mut scores: Vec<SubjectPrsScore> = Vec::with_capacity(accumulators.len());

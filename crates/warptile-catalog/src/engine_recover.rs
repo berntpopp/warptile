@@ -211,6 +211,7 @@ impl WarptileEngine {
         let tile_cache = LruSuperTileCache::new(store.clone(), config.tile_cache_capacity)
             .with_max_bytes(config.tile_cache_max_bytes);
         Self {
+            query_override: None,
             store,
             manifests,
             packs: state.packs,

@@ -26,6 +26,7 @@ mod cascade_full;
 mod cascade_kernel;
 pub mod columns;
 pub mod dosage_column;
+mod inferred_stars;
 pub mod matmul;
 pub mod planes;
 mod planes_wire;
@@ -35,6 +36,7 @@ mod range_read_eval;
 mod range_read_prefix;
 pub mod scrub;
 pub mod section;
+pub mod section_phase;
 mod section_wire;
 pub mod somatic;
 pub mod supertile;
@@ -52,11 +54,11 @@ pub use bench::{CohortTotals, StripeCascadeBenchUnit};
 pub use bitset::{EMPTY_STRIPE_BITSET, FULL_STRIPE_BITSET, STRIPE_WORDS, StripeBitset};
 pub use boundary::{BoundaryIndex, BoundarySurrogate, register_spanning_variant};
 pub use callability::{
-    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BandDelta, BandInterval, CallabilityPlane,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BandDelta, BandInterval, CallabilityPlane,
     CallabilitySubBlock, ComplementBsiBuilder, ComplementBsiWindow, PlaneTransition, PolarBitmap,
     SUBBLOCK_BP, SUBBLOCKS_PER_WINDOW, clip_interval_to_window, scope_window_ranges,
 };
-pub use callability_cursor::CallabilityForwardCursor;
+pub use callability_cursor::{CallabilityForwardCursor, StarForwardCursor};
 pub use cascade::{
     CascadeConfig, CascadeCounts, CascadeResult, ConcordanceCell, GenotypeMasks, KaryotypeMasks,
     ModalityCallabilityInputs, PloidyMasks, evaluate_stripe_cascade,
@@ -92,10 +94,12 @@ pub use section::{
     SpanningDeletionBuilder, SpanningDeletionPlane, StarEntry, TargetedResolution, WitnessEntry,
     locus_an_summary, locus_an_summary_masked,
 };
+pub use section_phase::SectionPhase;
 pub use somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
 pub use supertile::{
-    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_SECTION_SUBTOC, FLAG_SOMATIC, LocusQuery, PlaneCensus,
-    SectionDirEntry, SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
+    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_PHASE, FLAG_SECTION_SUBTOC, FLAG_SOMATIC, LocusQuery,
+    PlaneCensus, SectionDirEntry, SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele,
+    WTL_HEADER_LEN,
 };
 pub use supertile_locus::{LocusSectionSlice, PloidyEntry, SitePosting};
 pub use supertile_view::SuperTileView;

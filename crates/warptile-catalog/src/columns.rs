@@ -1,0 +1,302 @@
+//! Calls of one `(stripe, window)` stored per allele instead of per call.
+//!
+//! Bulk ingest of genotype-only files transposes its lines into a [`ColumnarWindow`], so a call
+//! costs four bytes and no [`Fact`]. Everything that is not a plain germline call (callability,
+//! `*`, ploidy) stays a [`Fact`]. [`ColumnarWindow::into_facts`] gives the equivalent fact list for
+//! windows that have to be merged with stored data.
+
+use croaring::Bitmap;
+use warptile_codec::bitmap_from_u16s;
+use warptile_core::{
+    AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId,
+};
+
+use crate::facts::{CallFact, Fact, SlotKind};
+
+/// One germline carrier of an allele: its stripe-local id and genotype flags in one word, so
+/// carriers sort by id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Carrier(u32);
+
+impl Carrier {
+    const PHASED: u32 = 1;
+    const TWO_COPIES: u32 = 2;
+    const HOM: u32 = 4;
+    const WRITTEN_FIRST: u32 = 8;
+    const FLAG_BITS: u32 = 8;
+
+    /// Carrier `local` with one or two copies (`two_copies`); `hom` when every allele of the
+    /// genotype is this one, which also holds for a haploid call.
+    #[must_use]
+    pub fn new(local: LocalSubjectId, two_copies: bool, hom: bool, phased: bool) -> Self {
+        let flag = |set: bool, bit: u32| if set { bit } else { 0 };
+        Self(
+            (u32::from(local.0) << Self::FLAG_BITS)
+                | flag(phased, Self::PHASED)
+                | flag(two_copies, Self::TWO_COPIES)
+                | flag(hom, Self::HOM),
+        )
+    }
+
+    /// Marks the single copy as the first allele of the genotype: `1|0`.
+    #[must_use]
+    pub const fn with_written_first(mut self, first: bool) -> Self {
+        if first {
+            self.0 |= Self::WRITTEN_FIRST;
+        }
+        self
+    }
+
+    /// Stripe-local subject.
+    #[must_use]
+    pub fn local(self) -> LocalSubjectId {
+        LocalSubjectId(u16::try_from(self.0 >> Self::FLAG_BITS).unwrap_or(u16::MAX))
+    }
+
+    /// `true` for two copies of the allele.
+    #[must_use]
+    pub const fn two_copies(self) -> bool {
+        self.0 & Self::TWO_COPIES != 0
+    }
+
+    /// `true` when every allele of the genotype is this one.
+    #[must_use]
+    pub const fn is_hom(self) -> bool {
+        self.0 & Self::HOM != 0
+    }
+
+    /// `true` when the single copy is the first allele of the genotype.
+    #[must_use]
+    pub const fn is_written_first(self) -> bool {
+        self.0 & Self::WRITTEN_FIRST != 0
+    }
+
+    /// `true` for a phased genotype.
+    #[must_use]
+    pub const fn is_phased(self) -> bool {
+        self.0 & Self::PHASED != 0
+    }
+}
+
+/// All carriers of one allele in one stripe, without genotype quality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallColumn {
+    /// Called allele.
+    pub allele_uid: AlleleUid,
+    /// `FILTER == PASS` (or no filter) on the allele's record.
+    pub pass: bool,
+    /// Carriers in strictly ascending order of their local id.
+    pub carriers: Vec<Carrier>,
+}
+
+/// Calls and other facts of one fresh `(stripe, window)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnarWindow {
+    /// Modality of all columns.
+    pub modality: ModalitySlot,
+    /// Germline calls, at most one column per allele.
+    pub columns: Vec<CallColumn>,
+    /// Everything else. Holds no [`Fact::Call`].
+    pub facts: Vec<Fact>,
+}
+
+impl ColumnarWindow {
+    /// Sorts the columns by allele and checks the documented invariants.
+    pub(crate) fn normalize(&mut self) -> Result<(), CoreError> {
+        self.columns.sort_unstable_by_key(|c| c.allele_uid);
+        let repeated = |pair: &[CallColumn]| matches!(pair, [a, b] if a.allele_uid == b.allele_uid);
+        let unsorted = |c: &CallColumn| {
+            let mut pairs = c.carriers.windows(2);
+            pairs.any(|p| matches!(p, [a, b] if a.local() >= b.local()))
+        };
+        if self.columns.windows(2).any(repeated) || self.columns.iter().any(unsorted) {
+            return Err(CoreError::Codec(
+                "call columns repeat an allele or a carrier".to_owned(),
+            ));
+        }
+        if self.facts.iter().any(|f| matches!(f, Fact::Call(_))) {
+            return Err(CoreError::Codec(
+                "columnar window holds single calls".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Number of calls and facts.
+    #[must_use]
+    pub fn event_count(&self) -> usize {
+        let calls = self.columns.iter().map(|c| c.carriers.len());
+        calls.sum::<usize>().saturating_add(self.facts.len())
+    }
+
+    /// The same window as single facts of `stripe`.
+    #[must_use]
+    pub fn into_facts(self, stripe: SubjectStripeId) -> Vec<Fact> {
+        let modality = self.modality;
+        let mut facts = self.facts;
+        for column in self.columns {
+            facts.extend(column.carriers.iter().map(|c| {
+                Fact::Call(CallFact {
+                    allele_uid: column.allele_uid,
+                    subject: GlobalSubjectId::from_stripe_and_local(stripe, c.local()),
+                    modality,
+                    slot: SlotKind::Germline,
+                    dosage: 1 + u8::from(c.two_copies()),
+                    hom: c.is_hom(),
+                    phased: c.is_phased(),
+                    written_first: c.is_written_first(),
+                    pass: column.pass,
+                    gq: 0,
+                    somatic: false,
+                    somatic_vaf: None,
+                    heteroplasmy: None,
+                })
+            }));
+        }
+        facts
+    }
+}
+
+/// `facts` of one stripe in their natural order.
+///
+/// Facts are large, so small keys are sorted in their place; whole facts are compared only where
+/// the keys are equal.
+pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
+    // Kind, subject, modality and start, in the order in which `Fact` compares them.
+    let key = |fact: &Fact| {
+        let (kind, start) = match fact {
+            // These two do not start with a subject.
+            Fact::Call(_) => return 0,
+            Fact::Cover(_) => return 6 << 60,
+            Fact::Band(b) => (1_u64, b.start_0based),
+            Fact::Star(s) => (2, s.start_0based),
+            Fact::Witness(_) => (3, 0),
+            Fact::Ploidy(p) => (4, p.start_0based),
+            Fact::Run(r) => (5, r.start_0based),
+            Fact::Phase(p) => (7, p.start_0based),
+        };
+        let local = u64::from(fact.subject().local_id().0);
+        let modality = u64::from(fact.modality().as_u8());
+        kind << 60 | local << 40 | modality << 32 | u64::from(start)
+    };
+    let mut order: Vec<(u64, &Fact)> = facts.iter().map(|f| (key(f), f)).collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, f)| *f).collect()
+}
+
+/// Local ids of everybody who carries an allele of `columns`.
+pub(crate) fn carrier_set(columns: &[CallColumn]) -> Bitmap {
+    let mut words = vec![0_u64; 1024];
+    for id in columns
+        .iter()
+        .flat_map(|c| &c.carriers)
+        .map(|c| c.local().0)
+    {
+        if let Some(word) = words.get_mut(usize::from(id >> 6)) {
+            *word |= 1 << (id & 63);
+        }
+    }
+    let mut ids: Vec<u16> = Vec::new();
+    for (base, word) in (0..=u16::MAX).step_by(64).zip(words) {
+        if word != 0 {
+            ids.extend(
+                (0..64)
+                    .filter(|bit| (word >> bit) & 1 == 1)
+                    .map(|bit| base | bit),
+            );
+        }
+    }
+    bitmap_from_u16s(&ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use warptile_core::{CallabilityBand, ContigId};
+
+    use super::*;
+    use crate::facts::{BandFact, CoverFact, PhaseFact, PhaseKind, PloidyFact, StarFact};
+    use crate::facts_star::explicit_star_origin;
+
+    #[test]
+    fn keys_sort_like_facts() {
+        let mut facts = Vec::new();
+        for n in 0..4_000_u32 {
+            // Few distinct values, so that all fields get to decide.
+            let digit =
+                |step: u32, base: u32| n.wrapping_mul(2_654_435_761).rotate_left(step) % base;
+            let subject = GlobalSubjectId(u64::from(digit(3, 5)) + (7 << 16));
+            let modality = match digit(7, 2) {
+                0 => ModalitySlot::HiFiWgs,
+                _ => ModalitySlot::SrsWgs,
+            };
+            let (start_0based, end_0based_excl) = (digit(11, 4), 10 + digit(13, 3));
+            let band = BandFact {
+                subject,
+                modality,
+                start_0based,
+                end_0based_excl,
+                band: match digit(17, 2) {
+                    0 => CallabilityBand::Band0Uncallable,
+                    _ => CallabilityBand::Band3HighPass,
+                },
+            };
+            facts.push(match digit(19, 6) {
+                5 => Fact::Phase(PhaseFact {
+                    subject,
+                    modality,
+                    start_0based,
+                    end_0based_excl,
+                    kind: match digit(23, 2) {
+                        0 => PhaseKind::Phased,
+                        _ => PhaseKind::CalledFirst,
+                    },
+                }),
+                0 => Fact::Band(band),
+                1 => Fact::Run(band),
+                2 => Fact::Cover(CoverFact::new(
+                    SubjectStripeId(7),
+                    modality,
+                    start_0based,
+                    end_0based_excl,
+                )),
+                3 => Fact::Ploidy(PloidyFact {
+                    subject,
+                    modality,
+                    start_0based,
+                    end_0based_excl,
+                    copies: 1,
+                }),
+                _ => Fact::Star(StarFact {
+                    subject,
+                    modality,
+                    start_0based,
+                    end_0based_excl,
+                    is_hom: digit(23, 2) == 0,
+                    origin_allele: explicit_star_origin(ContigId(1), digit(29, 3)),
+                    written_first: digit(31, 2) == 0,
+                }),
+            });
+        }
+        let keyed = in_fact_order(&facts);
+        facts.sort_unstable();
+        assert_eq!(keyed, facts);
+    }
+
+    #[test]
+    fn carriers_of_all_columns_are_found() {
+        let column = |ids: &[u16]| CallColumn {
+            allele_uid: explicit_star_origin(ContigId(1), 1),
+            pass: true,
+            carriers: ids
+                .iter()
+                .map(|id| Carrier::new(LocalSubjectId(*id), false, false, true))
+                .collect(),
+        };
+        let set = carrier_set(&[
+            column(&[0, 63, 64, 65_535]),
+            column(&[63, 1_000]),
+            column(&[]),
+        ]);
+        assert_eq!(set.to_vec(), [0, 63, 64, 1_000, 65_535]);
+    }
+}

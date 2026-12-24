@@ -1,10 +1,10 @@
 //! End-to-end Wave 5 CLI integration tests:
 //! - `--profile locus-bcf`: `init`, `ingest --bulk-load`, `inspect`, `an`, `query --mode summary`,
-//!   `prs`, `gwas`, `export --format vcz`, `export --callset-id` locus-only error, and
+//!   `prs`, `gwas`, `export --format vcz`, `export --callset-id` from tiles, and
 //!   `delete --shred-subject` (`gc_deleted_objects > 0`, 0 `.blob` files under `data/packs/`).
 //! - `--profile locus-gt`: 0 `.blob` files AND 0 `.wtl.col` files, with exact `AN`/`AC` parity
 //!   against `clinical-dual`.
-//! - `alleles.wmeta` v2 (`WMTA\x02\x00\x00\x00`) lossless round-trip for canonical linear and
+//! - `alleles.wmeta` v3 (`WMTA\x03\x00\x00\x00`) lossless round-trip for canonical linear and
 //!   non-canonical SV alleles, plus non-bulk locus-only `ingest` and `replace`.
 #![allow(
     clippy::unwrap_used,
@@ -131,7 +131,7 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
     assert_eq!(ingest_out["storage_profile"], "locus-bcf");
     assert_eq!(ingest_out["callset_count"], 3);
 
-    // Verify 0 .blob files under data/packs/, .wtl tiles & .wtl.col sidecars exist, and v2 alleles.wmeta.
+    // Verify 0 .blob files under data/packs/, .wtl tiles & .wtl.col sidecars exist, and v3 alleles.wmeta.
     assert_eq!(
         count_files_with_suffix(&store.join("data/packs"), ".blob"),
         0
@@ -140,7 +140,7 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
     assert!(count_files_with_suffix(&store, ".wtl") >= 2);
     assert!(count_files_with_suffix(&store, ".wtl.col") >= 2);
     let wmeta_raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
-    assert!(wmeta_raw.starts_with(b"WMTA\x02\x00\x00\x00"));
+    assert!(wmeta_raw.starts_with(b"WMTA\x03\x00\x00\x00"));
 
     // 3. inspect reports storage_profile = "locus-bcf".
     let inspect_out = run_warptile(&["inspect", "--store", store_str]);
@@ -185,7 +185,11 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
 
     // 6. gwas.
     let pheno_path = tmp.path().join("pheno.tsv");
-    fs::write(&pheno_path, "SUBJECT_ID\tY1\n1\t1.0\n2\t2.0\n3\t3.0\n").unwrap();
+    fs::write(
+        &pheno_path,
+        "SUBJECT_ID\tY1\nid:1\t1.0\nid:2\t2.0\nid:3\t3.0\n",
+    )
+    .unwrap();
     let gwas_out = run_warptile(&[
         "gwas",
         "--store",
@@ -213,9 +217,9 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
     let ds = read_vcz_store(&vcz_dir).expect("read exported VCZ");
     assert_eq!(ds.variants.len(), 3);
 
-    // 8. export --callset-id fails with a clear locus-only error.
-    let bad_vcf = tmp.path().join("single.vcf");
-    let err_msg = run_warptile_err(&[
+    // 8. export --callset-id reads the genotypes of that sample from the tiles.
+    let single = tmp.path().join("single.vcf");
+    let single_args = [
         "export",
         "--store",
         store_str,
@@ -224,11 +228,27 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
         "--callset-id",
         "1",
         "--output",
-        bad_vcf.to_str().unwrap(),
-    ]);
-    assert!(
-        err_msg.contains("locus-only") && err_msg.contains(".warp capsule"),
-        "expected clear locus-only error message, got: {err_msg}"
+        single.to_str().unwrap(),
+    ];
+    let single_out = run_warptile(&single_args);
+    assert!(single_out["source"].as_str().unwrap().starts_with("tiles"));
+    let text = fs::read_to_string(&single).unwrap();
+    let alice: Vec<(&str, &str)> = text
+        .lines()
+        .filter(|l| !l.starts_with("##"))
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f[1], f[9].split(':').next().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        alice,
+        [
+            ("POS", "ALICE"),
+            ("100", "0/1"),
+            ("200", "0/0"),
+            ("70000", "0/1")
+        ]
     );
 
     // 9. delete --shred-subject 1 reports gc_deleted_objects > 0 and prunes S1 singleton.
@@ -236,6 +256,8 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
     assert_eq!(del_out["status"], "deleted");
     assert_eq!(del_out["newly_shredded"], true);
     assert_eq!(del_out["pruned_alleles"], 1);
+    let err_msg = run_warptile_err(&single_args);
+    assert!(err_msg.contains("active callset 1"), "{err_msg}");
     assert!(
         del_out["gc_deleted_objects"].as_u64().unwrap() > 0,
         "expected gc_deleted_objects > 0 from shred_and_scrub_subject_detailed, got: {del_out}"
@@ -359,7 +381,7 @@ fn cli_locus_gt_zero_blobs_zero_aux_and_exact_an_ac_parity_with_clinical_dual() 
 }
 
 #[test]
-fn cli_locus_only_non_bulk_ingest_replace_and_v2_wmeta_mixed_uids() {
+fn cli_locus_only_non_bulk_ingest_replace_and_wmeta_mixed_uids() {
     let tmp = tempfile::tempdir().unwrap();
     let store = tmp.path().join("non_bulk_locus_store");
     let store_str = store.to_str().unwrap();
@@ -406,9 +428,9 @@ chr1\t500\tsv_del\tC\t<DEL>\t95\tPASS\tSVTYPE=DEL;END=1500\tGT:DP\t0/1:30
     assert_eq!(ing["storage_profile"], "locus-bcf");
     assert_eq!(count_files_with_suffix(&store, ".blob"), 0);
 
-    // Verify alleles.wmeta v2 persisted both canonical linear SNV and non-canonical SV losslessly.
+    // Verify alleles.wmeta v3 persisted both canonical linear SNV and non-canonical SV losslessly.
     let wmeta_raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
-    assert!(wmeta_raw.starts_with(b"WMTA\x02\x00\x00\x00"));
+    assert!(wmeta_raw.starts_with(b"WMTA\x03\x00\x00\x00"));
     let an_snv = run_warptile(&[
         "an",
         "--store",

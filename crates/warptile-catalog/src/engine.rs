@@ -116,6 +116,8 @@ pub struct WarptileEngine {
     pub(crate) tile_cache: Arc<LruSuperTileCache>,
     pub(crate) wal: ShardedMemWal,
     pub(crate) config: EngineConfig,
+    /// Policy used by queries instead of the stored one; never persisted.
+    pub(crate) query_override: Option<QueryPolicy>,
     pub(crate) writer: WriterState,
     pub(crate) redactions: Option<Redactions>,
 }
@@ -451,6 +453,7 @@ impl WarptileEngine {
     pub(crate) fn query_context(&self) -> QueryContext<'_> {
         QueryContext {
             manifest: &self.staged,
+            policy: self.query_override.unwrap_or(self.staged.policy),
             partitions: &self.partitions,
             vectors: &self.vectors,
             tile_cache: &self.tile_cache,
@@ -476,25 +479,29 @@ impl WarptileEngine {
     }
 
     /// Live sub-threshold witnesses at `(contig, pos)`, respecting `AssayScope` and `site_passes`.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors.
     pub fn query_subthreshold_witnesses(
         &self,
         contig: ContigId,
         pos_0based: u32,
         allele: Option<AlleleUid>,
-    ) -> Vec<WitnessHit> {
+    ) -> Result<Vec<WitnessHit>, CoreError> {
         self.query_context().witnesses(contig, pos_0based, allele)
     }
 
     /// Alleles annotated with `consequence` whose anchor lies in `[start, end)` on `contig`.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns annotation table storage or decoding errors.
     pub fn query_alleles_by_consequence(
         &self,
         contig: ContigId,
         start_0based: u32,
         end_0based_excl: u32,
         consequence: ConsequenceClass,
-    ) -> Vec<AlleleUid> {
+    ) -> Result<Vec<AlleleUid>, CoreError> {
         self.query_context().alleles_by_consequence(
             contig,
             start_0based,

@@ -191,6 +191,7 @@ fn build_synthetic_capsule() -> Result<Vec<u8>, CoreError> {
             m5mc: None,
             m5hmc: None,
             ploidy_override: None,
+            missing: warptile_core::MissingQuality::empty(),
             ext_tags: Vec::new(),
         });
     }
@@ -201,6 +202,7 @@ fn build_synthetic_capsule() -> Result<Vec<u8>, CoreError> {
         band: CallabilityBand::Band3HighPass,
         min_dp: 30,
         min_gq: 99,
+        attrs: warptile_core::RefBlockAttrs::default(),
     });
     WarpCapsuleWriter::write(&data, None)
 }

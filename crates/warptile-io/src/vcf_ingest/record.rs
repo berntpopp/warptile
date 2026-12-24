@@ -1,83 +1,81 @@
-//! Per-record `VCF`/`GVCF`/`BCF` conversion into `.warp` records, reference blocks, spanning
+//! Conversion of one sample's call at one site into capsule records, reference blocks, spanning
 //! deletions, and sub-threshold witnesses.
 
-use noodles::vcf;
 use warptile_capsule::{CapsuleMode, WarpCapsuleData};
 use warptile_core::{
-    CallabilityBand, CapsuleVariantRecord, CoreError, ExtTagValue, LogHeteroplasmy, LogMicroVaf,
-    PartitionKind, ReferenceBlockInterval,
+    AlleleFlags, CallabilityBand, CapsuleVariantRecord, ContigPloidyKind, CoreError, ExtTagValue,
+    GenotypeCall, LogHeteroplasmy, LogMicroVaf, PartitionKind, PloidyException, RefBlockAttrs,
+    ReferenceBlockInterval,
 };
 
 use super::VcfIngestOptions;
-use super::bulk::normalize_band_for_profile;
-use super::site::{IngestStreamState, PrecomputedAlt, SiteContext, extract_site_context};
-use super::sv::{
-    build_witness, compute_spanning_deletion, compute_vaf_bps, is_gvcf_symbolic_alt,
-    push_or_coalesce_ref_block,
-};
-use crate::contig::ContigRegistry;
-use crate::vcf_tags::{ParsedSampleFields, TAG_GVCF_ALT, TAG_LINE_ID, TAG_ORIG_REF, TAG_SYM_ALT};
+use super::bulk_runs::{CallabilityRun, RefEvidence};
+use super::fields::{Projection, SampleFields, fraction_for_alt};
+use super::site::{PrecomputedAlt, SiteContext};
+use super::sv::{build_witness, compute_spanning_deletion, compute_vaf_bps};
+use crate::vcf_tags::{TAG_GVCF_ALT, TAG_LINE_ID, TAG_ORIG_REF, TAG_SOURCE_ALLELE, TAG_SYM_ALT};
 
-pub(super) fn ingest_record_buf(
-    record: &vcf::variant::RecordBuf,
-    options: &VcfIngestOptions,
-    collapse_hom_ref: bool,
-    state: &mut IngestStreamState,
-    contigs: &mut ContigRegistry,
-    capsules: &mut [(String, WarpCapsuleData)],
-) -> Result<(), CoreError> {
-    let site = extract_site_context(record, options, state, contigs)?;
-    let sample_count = record.samples().values().count();
-    if sample_count == 0 {
-        if let Some((_, capsule)) = capsules.first_mut() {
-            let empty = ParsedSampleFields::default();
-            apply_site_to_sample(&site, &empty, options, collapse_hom_ref, capsule)?;
-        }
-        return Ok(());
-    }
-    for (sample_idx, sample) in record.samples().values().enumerate() {
-        let Some((_, capsule)) = capsules.get_mut(sample_idx) else {
-            break;
-        };
-        let parsed = ParsedSampleFields::parse(&sample)?;
-        let fields = if let Some(remap) = &site.old_to_new_allele {
-            parsed.remap_allele_order(remap, site.effective_total_alts)
-        } else {
-            parsed
-        };
-        apply_site_to_sample(&site, &fields, options, collapse_hom_ref, capsule)?;
-    }
-    Ok(())
+/// Destination of one sample's converted calls.
+pub(super) struct SampleSink<'a> {
+    pub(super) capsule: &'a mut WarpCapsuleData,
+    pub(super) run: &'a mut CallabilityRun,
 }
 
-pub(super) fn is_pure_ref_block(site: &SiteContext, fields: &ParsedSampleFields) -> bool {
-    let only_ref_alt = site.alts.is_empty()
-        || site
-            .alts
-            .iter()
-            .all(|a| is_gvcf_symbolic_alt(a) || a == ".");
-    only_ref_alt
-        && (fields.ref_block_len.is_some() || site.info_end.is_some() || !site.alts.is_empty())
+/// How calls are stored.
+#[derive(Clone, Copy)]
+pub(super) struct EmitMode<'a> {
+    pub(super) options: &'a VcfIngestOptions,
+    /// Store plain hom-ref calls as reference blocks instead of per-site records.
+    pub(super) collapse_hom_ref: bool,
+}
+
+/// Number of called copies when the genotype must override the karyotype-derived ploidy.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for more than two called copies, which a tile cannot represent.
+pub(super) fn ploidy_override(
+    site: &SiteContext,
+    called: u8,
+) -> Result<Option<PloidyException>, CoreError> {
+    let exception = match called {
+        0 => return Ok(None),
+        1 => PloidyException::Haploid,
+        2 => PloidyException::Diploid,
+        n => {
+            return Err(CoreError::Codec(format!(
+                "genotype calls {n} alleles; ploidy above 2 is not supported"
+            )));
+        }
+    };
+    let implied = match site.contig_kind {
+        ContigPloidyKind::Autosome => called == 2,
+        ContigPloidyKind::Mitochondrial => called == 1,
+        ContigPloidyKind::ChrX | ContigPloidyKind::ChrY => false,
+    };
+    Ok((!implied).then_some(exception))
+}
+
+/// Quality of `fields` as reference evidence at `site`.
+pub(super) fn ref_evidence(
+    site: &SiteContext,
+    fields: &SampleFields,
+    options: &VcfIngestOptions,
+) -> Result<RefEvidence, CoreError> {
+    let dp = fields.min_depth();
+    let ploidy = ploidy_override(site, fields.gt.called_ploidy())?;
+    Ok(RefEvidence::new(fields.gq, dp, ploidy, options).with_genotype(&fields.gt))
 }
 
 pub(super) fn apply_site_to_sample(
     site: &SiteContext,
-    fields: &ParsedSampleFields,
-    options: &VcfIngestOptions,
-    collapse_hom_ref: bool,
-    capsule: &mut WarpCapsuleData,
+    fields: &SampleFields,
+    mode: EmitMode<'_>,
+    sink: &mut SampleSink<'_>,
 ) -> Result<(), CoreError> {
-    let effective_dp = if fields.dp > 0 {
-        fields.dp
-    } else {
-        site.info_dp.unwrap_or(0)
-    };
-    if is_pure_ref_block(site, fields) {
-        emit_pure_ref_block(site, fields, options, effective_dp, capsule);
-        return Ok(());
+    if site.is_reference_only() {
+        return emit_pure_ref_block(site, fields, mode.options, sink);
     }
-
-    let is_somatic = options.partition == PartitionKind::SomaticDisjoint
+    let is_somatic = mode.options.partition == PartitionKind::SomaticDisjoint
         || site.info_somatic
         || fields.somatic_flag;
     let partition = if is_somatic {
@@ -85,169 +83,163 @@ pub(super) fn apply_site_to_sample(
     } else {
         PartitionKind::GermlineDiploid
     };
-
-    if collapse_hom_ref && can_skip_missing_germline(site, fields, partition) {
-        return Ok(());
+    if mode.collapse_hom_ref {
+        if can_skip_missing_germline(site, fields, partition) {
+            sink.run
+                .no_call(site, is_phased_no_call(&fields.gt), sink.capsule);
+            return Ok(());
+        }
+        if can_collapse_pure_hom_ref(site, fields, mode.options, partition)? {
+            let evidence = ref_evidence(site, fields, mode.options)?;
+            sink.run.push_call(site, evidence, sink.capsule, |_| false);
+            return Ok(());
+        }
     }
-    if collapse_hom_ref && can_collapse_pure_hom_ref(site, fields, options, effective_dp, partition)
-    {
-        emit_collapsed_hom_ref(site, fields, options, effective_dp, capsule);
-        return Ok(());
-    }
+    emit_call_records(site, fields, mode, partition, sink)
+}
 
+/// Stores the per-allele records of a call plus its evidence at positions no record marks.
+fn emit_call_records(
+    site: &SiteContext,
+    fields: &SampleFields,
+    mode: EmitMode<'_>,
+    partition: PartitionKind,
+    sink: &mut SampleSink<'_>,
+) -> Result<(), CoreError> {
+    let germline = partition == PartitionKind::GermlineDiploid;
+    let called = fields.gt.called_ploidy();
+    if germline && called > 0 {
+        // Kept hom-ref records say "called reference" themselves.
+        if !(fields.gt.is_called_ref_only() && keeps_every_record(mode)) {
+            let evidence = ref_evidence(site, fields, mode.options)?;
+            sink.run.push_call(site, evidence, sink.capsule, |pos| {
+                site.precomputed_alts.iter().any(|a| {
+                    a.pos_0based == pos
+                        && !a.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
+                        && fields.gt.alt_dosage_for(a.alt_idx_1based) > 0
+                })
+            });
+        }
+    } else if germline && !keeps_every_record(mode) {
+        sink.run
+            .no_call(site, is_phased_no_call(&fields.gt), sink.capsule);
+    } else {
+        sink.run.stop();
+    }
+    let deletions = sink.capsule.spanning_deletions.len();
     for alt in &site.precomputed_alts {
-        emit_alt_record(
-            site,
-            fields,
-            options,
-            collapse_hom_ref,
-            alt,
-            effective_dp,
-            partition,
-            capsule,
-        )?;
+        emit_alt_record(site, fields, mode, alt, partition, sink.capsule)?;
     }
+    sink.run.note_deletions(sink.capsule, deletions);
     Ok(())
+}
+
+/// `true` for `.|.`.
+fn is_phased_no_call(gt: &GenotypeCall) -> bool {
+    gt.phased && gt.alleles.len() > 1 && gt.called_ploidy() == 0
+}
+
+const fn keeps_every_record(mode: EmitMode<'_>) -> bool {
+    !mode.collapse_hom_ref && matches!(mode.options.mode, CapsuleMode::LosslessClinical)
 }
 
 fn emit_pure_ref_block(
     site: &SiteContext,
-    fields: &ParsedSampleFields,
+    fields: &SampleFields,
     options: &VcfIngestOptions,
-    effective_dp: u32,
-    capsule: &mut WarpCapsuleData,
-) {
-    let ref_len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(1);
-    let end_0based_excl = fields
-        .ref_block_len
-        .filter(|&len| len > 0)
-        .map(|len| site.pos_0based.saturating_add(len))
-        .or_else(|| site.info_end.filter(|&end| end > site.pos_0based))
-        .unwrap_or_else(|| site.pos_0based.saturating_add(ref_len));
-    let min_dp = fields.min_dp.unwrap_or(effective_dp);
-    let min_gq = fields.gq;
-    let raw_band = if fields.gt.is_hom_ref() {
-        CallabilityBand::from_gq_dp(min_gq, min_dp, options.min_dp)
-    } else {
-        CallabilityBand::Band0Uncallable
-    };
-    let band = normalize_band_for_profile(raw_band, options.storage_profile);
-    push_or_coalesce_ref_block(
-        &mut capsule.ref_blocks,
-        ReferenceBlockInterval {
+    sink: &mut SampleSink<'_>,
+) -> Result<(), CoreError> {
+    let end_0based_excl = site.ref_block_end(fields.ref_block_len)?;
+    if !fields.gt.is_called_ref_only() {
+        // Kept in the capsule so an export reproduces the no-call block.
+        sink.run.stop();
+        let mut block = ReferenceBlockInterval {
             contig: site.contig,
             start_0based: site.pos_0based,
             end_0based_excl,
-            band,
-            min_dp,
-            min_gq,
-        },
-        false,
-    );
-}
-
-fn emit_collapsed_hom_ref(
-    site: &SiteContext,
-    fields: &ParsedSampleFields,
-    options: &VcfIngestOptions,
-    effective_dp: u32,
-    capsule: &mut WarpCapsuleData,
-) {
-    let ref_len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(1);
-    let end_0based_excl = site
-        .info_end
-        .filter(|&end| end > site.pos_0based)
-        .unwrap_or_else(|| site.pos_0based.saturating_add(ref_len));
-    let min_dp = fields.min_dp.unwrap_or(effective_dp);
-    let band = normalize_band_for_profile(
-        CallabilityBand::from_gq_dp(fields.gq, min_dp, options.min_dp),
-        options.storage_profile,
-    );
-    if band != CallabilityBand::Band0Uncallable {
-        push_or_coalesce_ref_block(
-            &mut capsule.ref_blocks,
-            ReferenceBlockInterval {
-                contig: site.contig,
-                start_0based: site.pos_0based,
-                end_0based_excl,
-                band,
-                min_dp,
-                min_gq: fields.gq,
+            band: CallabilityBand::Band0Uncallable,
+            min_dp: fields.min_depth().unwrap_or(0),
+            min_gq: fields.gq.unwrap_or(0),
+            attrs: RefBlockAttrs {
+                missing: warptile_core::MissingQuality::of(fields.gq, fields.min_depth()),
+                phased: is_phased_no_call(&fields.gt),
+                ..RefBlockAttrs::default()
             },
-            true,
-        );
+        };
+        if !site.is_block_record() {
+            block = sink.run.marked(block);
+        }
+        sink.capsule.ref_blocks.push(block);
+        return Ok(());
     }
+    // Callers write diploid `0/0` blocks on sex chromosomes whatever the karyotype, so only a
+    // shorter genotype overrides it.
+    let ploidy = ploidy_override(site, fields.gt.called_ploidy())?
+        .filter(|&p| p == PloidyException::Haploid || site.is_mito);
+    let evidence =
+        RefEvidence::new(fields.gq, fields.min_depth(), ploidy, options).with_genotype(&fields.gt);
+    sink.run
+        .push_block(site, end_0based_excl, evidence, sink.capsule);
+    Ok(())
 }
 
 fn can_skip_missing_germline(
     site: &SiteContext,
-    fields: &ParsedSampleFields,
+    fields: &SampleFields,
     partition: PartitionKind,
 ) -> bool {
     fields.gt.called_ploidy() == 0
         && partition == PartitionKind::GermlineDiploid
-        && fields.m5mc.is_none()
-        && site.info_m5mc.is_none()
-        && fields.m5hmc.is_none()
-        && site.info_m5hmc.is_none()
-        && !(site.is_mito && (fields.heteroplasmy.is_some() || fields.vaf.is_some()))
+        && !has_extra_signal(site, fields)
+}
+
+/// Methylation or mitochondrial heteroplasmy, which only a record can carry.
+fn has_extra_signal(site: &SiteContext, fields: &SampleFields) -> bool {
+    fields.m5mc.or(site.info_m5mc).is_some()
+        || fields.m5hmc.or(site.info_m5hmc).is_some()
+        || (site.is_mito && !(fields.heteroplasmy.is_empty() && fields.vaf.is_empty()))
 }
 
 fn can_collapse_pure_hom_ref(
     site: &SiteContext,
-    fields: &ParsedSampleFields,
+    fields: &SampleFields,
     options: &VcfIngestOptions,
-    effective_dp: u32,
     partition: PartitionKind,
-) -> bool {
-    if !fields.gt.is_hom_ref() || partition != PartitionKind::GermlineDiploid {
-        return false;
-    }
-    if fields.m5mc.is_some()
-        || site.info_m5mc.is_some()
-        || fields.m5hmc.is_some()
-        || site.info_m5hmc.is_some()
+) -> Result<bool, CoreError> {
+    if !fields.gt.is_called_ref_only()
+        || partition != PartitionKind::GermlineDiploid
+        || has_extra_signal(site, fields)
     {
-        return false;
-    }
-    if site.is_mito && (fields.heteroplasmy.is_some() || fields.vaf.is_some()) {
-        return false;
+        return Ok(false);
     }
     if options.storage_profile.is_gt_only() {
-        return true;
+        return Ok(true);
     }
-    for idx_0 in 0..site.real_alts.len() {
-        let Ok(alt_1based) = u16::try_from(idx_0.saturating_add(1)) else {
-            return false;
-        };
-        let ad_alt = if fields.has_local_fields {
-            fields
-                .laa
-                .iter()
-                .position(|&a| a == alt_1based)
-                .and_then(|p| fields.lad.get(p.saturating_add(1)).copied())
-                .unwrap_or(0)
-        } else {
-            fields.ad.get(usize::from(alt_1based)).copied().unwrap_or(0)
-        };
-        let vaf_bps = compute_vaf_bps(ad_alt, effective_dp);
-        if ad_alt >= 2 || vaf_bps >= 300 {
-            return false;
-        }
-        if site.is_mito && ad_alt > 0 {
-            return false;
+    for alt in &site.precomputed_alts {
+        let depth = fields
+            .project(alt.alt_idx_1based, site.effective_total_alts)?
+            .alt_depth
+            .unwrap_or(0);
+        if is_witness_depth(depth, fields.dp) || (site.is_mito && depth > 0) {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
+}
+
+/// Alternate-read support strong enough to keep a hom-ref record (`>= 2` reads or `>= 3%`).
+pub(super) fn is_witness_depth(alt_depth: u32, dp: Option<u32>) -> bool {
+    alt_depth >= 2 || compute_vaf_bps(alt_depth, dp.unwrap_or(0)) >= 300
 }
 
 fn build_record_ext_tags(
     site: &SiteContext,
-    fields: &ParsedSampleFields,
-    alt_str: &str,
-    is_sym_sv: bool,
+    fields: &SampleFields,
+    alt: &PrecomputedAlt,
+    raw: Vec<(String, ExtTagValue)>,
 ) -> Vec<(String, ExtTagValue)> {
     let mut ext_tags = site.info_ext_tags.clone();
+    ext_tags.extend(raw);
     ext_tags.extend(fields.ext_tags.iter().cloned());
     if let Some(line_id) = site.line_tag {
         ext_tags.push((TAG_LINE_ID.to_owned(), ExtTagValue::Int(line_id)));
@@ -255,8 +247,17 @@ fn build_record_ext_tags(
     if let Some(gvcf_tok) = &site.gvcf_non_ref {
         ext_tags.push((TAG_GVCF_ALT.to_owned(), ExtTagValue::Str(gvcf_tok.clone())));
     }
-    if is_sym_sv {
-        ext_tags.push((TAG_SYM_ALT.to_owned(), ExtTagValue::Str(alt_str.to_owned())));
+    if let Some(source) = &alt.source_tag {
+        ext_tags.push((
+            TAG_SOURCE_ALLELE.to_owned(),
+            ExtTagValue::Str(source.clone()),
+        ));
+    }
+    if alt.is_sym_sv {
+        ext_tags.push((
+            TAG_SYM_ALT.to_owned(),
+            ExtTagValue::Str(alt.alt_str.clone()),
+        ));
         if let Ok(orig_ref) = std::str::from_utf8(&site.ref_bases) {
             ext_tags.push((
                 TAG_ORIG_REF.to_owned(),
@@ -267,87 +268,66 @@ fn build_record_ext_tags(
     ext_tags
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_alt_record(
     site: &SiteContext,
-    fields: &ParsedSampleFields,
-    options: &VcfIngestOptions,
-    collapse_hom_ref: bool,
+    fields: &SampleFields,
+    mode: EmitMode<'_>,
     alt: &PrecomputedAlt,
-    effective_dp: u32,
     partition: PartitionKind,
     capsule: &mut WarpCapsuleData,
 ) -> Result<(), CoreError> {
-    let alt_idx_1based = alt.alt_idx_1based;
-    let allele_uid = alt.allele_uid;
-    let (local_alleles, alt_depth) =
-        fields.resolve_local_projection_with_alts(alt_idx_1based, site.effective_total_alts)?;
-    let dosage = fields.gt.alt_dosage_for(alt_idx_1based);
-
-    record_side_observations(
-        site,
-        fields,
-        alt,
-        dosage,
+    let alt_idx = alt.alt_idx_1based;
+    let Projection {
+        local: local_alleles,
         alt_depth,
-        effective_dp,
-        partition,
-        capsule,
-    );
+        raw,
+    } = fields.project(alt_idx, site.effective_total_alts)?;
+    let dosage = fields.gt.alt_dosage_for(alt_idx);
+    let ref_only = fields.gt.is_called_ref_only();
+    let depth = fields.dp.unwrap_or(0);
 
-    let derived_vaf = derive_vaf(fields.vaf.or(site.info_af), alt_depth, effective_dp);
-    let somatic_vaf = (partition == PartitionKind::SomaticDisjoint)
-        .then(|| derived_vaf.map(LogMicroVaf::from_fraction))
-        .flatten();
-    let heteroplasmy = site
-        .is_mito
-        .then(|| {
-            fields
-                .heteroplasmy
-                .or(derived_vaf)
-                .filter(|&f| f > 0.0)
-                .map(LogHeteroplasmy::from_fraction)
-        })
-        .flatten();
+    if ref_only
+        && !alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
+        && let Some(ad_alt) = alt_depth
+        && let Some(witness) =
+            build_witness(alt.allele_uid, site.contig, alt.pos_0based, ad_alt, depth)
+    {
+        capsule.witnesses.push(witness);
+    }
+    if dosage > 0
+        && partition == PartitionKind::GermlineDiploid
+        && let Some(span) = compute_spanning_deletion(site, alt, fields.gt.is_hom_alt(alt_idx))
+    {
+        capsule.spanning_deletions.push(span);
+    }
 
-    let is_hom_ref_witness = fields.gt.is_hom_ref()
-        && alt_depth.is_some_and(|ad| ad >= 2 || compute_vaf_bps(ad, effective_dp) >= 300);
-    let should_emit = (!collapse_hom_ref && matches!(options.mode, CapsuleMode::LosslessClinical))
+    let derived_vaf =
+        fraction_for_alt(&fields.vaf, alt_idx).or_else(|| depth_fraction(alt_depth, depth));
+    let somatic_vaf = derived_vaf
+        .filter(|_| partition == PartitionKind::SomaticDisjoint)
+        .map(LogMicroVaf::from_fraction);
+    let heteroplasmy = fraction_for_alt(&fields.heteroplasmy, alt_idx)
+        .or(derived_vaf)
+        .filter(|&f| site.is_mito && f > 0.0)
+        .map(LogHeteroplasmy::from_fraction);
+
+    let should_emit = keeps_every_record(mode)
         || dosage > 0
         || somatic_vaf.is_some()
         || heteroplasmy.is_some()
-        || is_hom_ref_witness
-        || fields.m5mc.is_some()
-        || fields.m5hmc.is_some()
-        || site.info_m5mc.is_some()
-        || site.info_m5hmc.is_some();
+        || (ref_only && alt_depth.is_some_and(|ad| is_witness_depth(ad, fields.dp)))
+        || fields.m5mc.or(site.info_m5mc).is_some()
+        || fields.m5hmc.or(site.info_m5hmc).is_some();
     if !should_emit {
-        if fields.gt.is_hom_ref() && alt_idx_1based == 1 {
-            let band = normalize_band_for_profile(
-                CallabilityBand::from_gq_dp(fields.gq, effective_dp, options.min_dp),
-                options.storage_profile,
-            );
-            if !collapse_hom_ref || band != CallabilityBand::Band0Uncallable {
-                push_or_coalesce_ref_block(
-                    &mut capsule.ref_blocks,
-                    ReferenceBlockInterval {
-                        contig: site.contig,
-                        start_0based: site.pos_0based,
-                        end_0based_excl: site.pos_0based.saturating_add(1),
-                        band,
-                        min_dp: effective_dp,
-                        min_gq: fields.gq,
-                    },
-                    true,
-                );
-            }
-        }
         return Ok(());
     }
-
-    let ext_tags = build_record_ext_tags(site, fields, &alt.alt_str, alt.is_sym_sv);
+    let ploidy_override = if partition == PartitionKind::GermlineDiploid {
+        ploidy_override(site, fields.gt.called_ploidy())?
+    } else {
+        None
+    };
     capsule.records.push(CapsuleVariantRecord {
-        allele_uid,
+        allele_uid: alt.allele_uid,
         anchor: alt.anchor.clone(),
         payload: alt.payload.clone(),
         flags: alt.flags,
@@ -355,72 +335,24 @@ fn emit_alt_record(
         gt: fields.gt.clone(),
         phase: fields.phase.clone(),
         filter: site.filter.clone(),
-        gq: fields.gq,
-        dp: effective_dp,
+        gq: fields.gq.unwrap_or(0),
+        dp: depth,
         alt_depth,
         somatic_vaf,
         heteroplasmy,
         local_alleles,
-        source_alt_index: alt_idx_1based,
+        source_alt_index: alt_idx,
         record_id: site.record_id.clone(),
         qual: site.qual,
         m5mc: fields.m5mc.or(site.info_m5mc),
         m5hmc: fields.m5hmc.or(site.info_m5hmc),
-        ploidy_override: None,
-        ext_tags,
+        ploidy_override,
+        missing: fields.missing(),
+        ext_tags: build_record_ext_tags(site, fields, alt, raw),
     });
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_side_observations(
-    site: &SiteContext,
-    fields: &ParsedSampleFields,
-    alt: &PrecomputedAlt,
-    dosage: u8,
-    alt_depth: Option<u32>,
-    effective_dp: u32,
-    partition: PartitionKind,
-    capsule: &mut WarpCapsuleData,
-) {
-    if fields.gt.is_hom_ref()
-        && let Some(ad_alt) = alt_depth
-        && let Some(witness) = build_witness(
-            alt.allele_uid,
-            site.contig,
-            site.pos_0based,
-            ad_alt,
-            effective_dp,
-        )
-    {
-        capsule.witnesses.push(witness);
-    }
-
-    if dosage > 0
-        && partition == PartitionKind::GermlineDiploid
-        && let Some(span) = compute_spanning_deletion(
-            site.contig,
-            site.pos_0based,
-            &site.ref_bases,
-            &alt.alt_bases,
-            &alt.alt_str,
-            site.info_end,
-            site.info_svlen,
-            alt.allele_uid,
-            fields.gt.is_hom_alt(alt.alt_idx_1based),
-        )
-    {
-        capsule.spanning_deletions.push(span);
-    }
-}
-
-fn derive_vaf(explicit: Option<f64>, alt_depth: Option<u32>, dp: u32) -> Option<f64> {
-    if let Some(v) = explicit {
-        return Some(v);
-    }
-    let ad = alt_depth?;
-    if dp == 0 {
-        return None;
-    }
-    Some(f64::from(ad) / f64::from(dp))
+fn depth_fraction(alt_depth: Option<u32>, dp: u32) -> Option<f64> {
+    (dp > 0).then(|| alt_depth.map(|ad| f64::from(ad) / f64::from(dp)))?
 }

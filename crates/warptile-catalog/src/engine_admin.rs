@@ -463,6 +463,7 @@ fn collect_stripe_upload_tasks(
                 folded_lsn,
                 byte_len,
                 aux_needed_for_an,
+                window_summary: None,
             },
             wtl_bytes: Bytes::from(encoded.wtl_bytes.clone()),
             aux_col_bytes: encoded.aux_col_bytes.clone(),

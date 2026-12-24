@@ -22,6 +22,7 @@ use warptile_core::{
 
 use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{Fact, apply_fact_delta, fold_counts, is_fact_live};
+use crate::facts_runs::separate_covers;
 use crate::memwal::{CATALOG_WINDOW, WalEntry};
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::tile_codec::{EncodedStripeTile, TileBuildOptions, build_wtl_supertile_with_options};
@@ -270,7 +271,7 @@ pub(crate) fn compact_window_direct_facts(
     window: WindowId,
     generation: u64,
     base_facts: Option<BTreeMap<Fact, i64>>,
-    added_facts: Vec<Fact>,
+    mut added_facts: Vec<Fact>,
     vector: &StripeMvccVector,
     opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
@@ -283,6 +284,7 @@ pub(crate) fn compact_window_direct_facts(
                 return Err(foreign_stripe_err(stripe));
             }
         }
+        separate_covers(&mut counts, &mut added_facts);
         for fact in added_facts {
             if fact.subject().stripe_id().ok() != Some(stripe) {
                 return Err(foreign_stripe_err(stripe));
@@ -486,7 +488,7 @@ fn encode_window_live_facts(
     live: &[Fact],
     opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
-    if live.is_empty() {
+    if live.iter().all(|f| matches!(f, Fact::Cover(_))) {
         return Ok(WindowCompactionOutput {
             window,
             facts_before,
@@ -557,6 +559,7 @@ mod tests {
 
     fn call_fact(stripe: u32, local: u16, allele: AlleleUid) -> Fact {
         Fact::Call(CallFact {
+            written_first: false,
             allele_uid: allele,
             subject: GlobalSubjectId::from_stripe_and_local(
                 SubjectStripeId(stripe),

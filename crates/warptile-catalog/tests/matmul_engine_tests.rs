@@ -14,7 +14,8 @@
 use std::collections::BTreeMap;
 
 use warptile_catalog::{
-    BatchPrsTraitSpec, CallsetSubmission, CompactionOptions, EngineConfig, WarptileEngine,
+    BatchPrsTraitSpec, CallsetSubmission, CompactionOptions, EngineConfig, PrsOptions,
+    WarptileEngine,
 };
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
@@ -86,6 +87,7 @@ fn snv_rec(c: ContigId, pos: u32, alt: &[u8], gt: GenotypeCall) -> CapsuleVarian
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -98,6 +100,7 @@ fn ref_block(c: ContigId, start: u32, end: u32) -> ReferenceBlockInterval {
         band: CallabilityBand::Band3HighPass,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 
@@ -297,16 +300,29 @@ async fn batch_prs_and_gwas_xty_match_dense_f64_oracle_across_rare_common_stripe
 
     // Check BOTH modality = Some(SrsWgs) AND modality = None (precedence-resolved HiFiWgs > SrsWgs)!
     for modality in [Some(ModalitySlot::SrsWgs), None] {
-        let prs = eng.score_prs_batch(&traits, modality).unwrap();
+        // Stripe 1 has no genotype at CHR1:70_000; the dense matrix holds 0 there.
+        let options = PrsOptions {
+            mean_imputation: false,
+        };
+        let prs = eng
+            .score_prs_batch_with(&traits, modality, options)
+            .unwrap();
+        // One missing genotype for each of the ten stripe-1 subjects.
+        assert_eq!(prs.missing_genotypes.iter().sum::<u64>(), 10);
         assert_eq!(prs.trait_names, vec!["BMI", "HDL", "CAD"]);
         assert_eq!(prs.subjects.len(), 539 + 10);
         assert!(!prs.subjects.contains(&shredded));
         assert_eq!(prs.matched_alleles_per_trait, vec![3, 3, 4]);
 
-        let winning_mod = |s: GlobalSubjectId| -> ModalitySlot {
+        // HiFi outranks short reads where it has calls: the four sites within CHR1:900-1500.
+        let winning_mod = |s: GlobalSubjectId, uid: AlleleUid| -> ModalitySlot {
             if let Some(m) = modality {
                 m
-            } else if s.stripe_id().unwrap() == SubjectStripeId(0) && s.local_id().0 < 5 {
+            } else if s.stripe_id().unwrap() == SubjectStripeId(0)
+                && s.local_id().0 < 5
+                && uid != u_win1_rare
+                && uid != u_chr2
+            {
                 ModalitySlot::HiFiWgs
             } else {
                 ModalitySlot::SrsWgs
@@ -314,13 +330,15 @@ async fn batch_prs_and_gwas_xty_match_dense_f64_oracle_across_rare_common_stripe
         };
 
         for (s_idx, &s) in prs.subjects.iter().enumerate() {
-            let wm = winning_mod(s);
             for (t_idx, spec) in traits.iter().enumerate() {
                 let expected: f64 = spec
                     .weights
                     .iter()
                     .map(|&(uid, w)| {
-                        let d = dense_by_mod.get(&(s, wm, uid)).copied().unwrap_or(0.0);
+                        let d = dense_by_mod
+                            .get(&(s, winning_mod(s, uid), uid))
+                            .copied()
+                            .unwrap_or(0.0);
                         d * w
                     })
                     .sum();
@@ -358,7 +376,7 @@ async fn batch_prs_and_gwas_xty_match_dense_f64_oracle_across_rare_common_stripe
                     .iter()
                     .enumerate()
                     .map(|(s_idx, &s)| {
-                        let wm = winning_mod(s);
+                        let wm = winning_mod(s, site.allele_uid);
                         let d = dense_by_mod
                             .get(&(s, wm, site.allele_uid))
                             .copied()

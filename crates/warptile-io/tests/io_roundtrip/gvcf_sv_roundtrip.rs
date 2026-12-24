@@ -351,11 +351,12 @@ fn lossless_hom_ref_collapsing_contig_aliasing_and_header_cap() {
 
     let collapsed_stream =
         ingest_vcf_str_collapsing(dense_homref_vcf, &opts, &mut hs, &mut reg, None).unwrap();
-    // POS 100 collapsed (`ad_alt=0, vaf=0`); POS 101 (`vaf_bps=357 >= 300`), POS 102 (`ad_alt=3`), POS 103 (`0/1`) kept!
+    // The called reference covers 100, 101 and 102; the last two also stay as records because of
+    // their ALT reads. POS 100 collapsed (`ad_alt=0, vaf=0`); POS 101 (`vaf_bps=357 >= 300`), POS 102 (`ad_alt=3`), POS 103 (`0/1`) kept!
     assert_eq!(collapsed_stream[0].data.records.len(), 3);
     assert_eq!(collapsed_stream[0].data.ref_blocks.len(), 1);
     assert_eq!(collapsed_stream[0].data.ref_blocks[0].start_0based, 99);
-    assert_eq!(collapsed_stream[0].data.ref_blocks[0].end_0based_excl, 100);
+    assert_eq!(collapsed_stream[0].data.ref_blocks[0].end_0based_excl, 102);
     assert_eq!(
         collapsed_stream[0].data.ref_blocks[0].band,
         CallabilityBand::Band3HighPass
@@ -435,12 +436,15 @@ chr22\t200\trs3\tG\tA\t99\tPASS\tAC_afr=3;VQSLOD=6.1\tGT:AD:DP:GQ:PL\t0/0:35,0:3
         ingest_vcf_str_collapsing(cohort_vcf, &bulk_opts, &mut hs_bulk, &mut reg_bulk, None)
             .unwrap();
 
-    // S1 is 0/0 at 100, 150, 200 -> coalesced into ONE run `[99, 200)` with 0 variant records!
+    let starts = |sample: usize| -> Vec<(u32, u32)> {
+        let blocks = &bulk_ingested[sample].data.ref_blocks;
+        let span = |b: &warptile_core::ReferenceBlockInterval| (b.start_0based, b.end_0based_excl);
+        blocks.iter().map(span).collect()
+    };
+    // S1 is 0/0 at 100, 150 and 200, S4 is ./. at 150. Nothing is known between the records.
     assert_eq!(bulk_ingested[0].data.records.len(), 0);
-    assert_eq!(bulk_ingested[0].data.ref_blocks.len(), 1);
-    assert_eq!(bulk_ingested[0].data.ref_blocks[0].start_0based, 99);
-    assert_eq!(bulk_ingested[0].data.ref_blocks[0].end_0based_excl, 200);
-    // S4 is 0/0 at 100, ./. at 150, 0/0 at 200 -> TWO runs with exact hole at POS 150!
+    assert_eq!(starts(0), [(99, 100), (149, 150), (199, 200)]);
+    assert_eq!(starts(3), [(99, 100), (199, 200)]);
     assert_eq!(bulk_ingested[3].data.records.len(), 0);
     assert_eq!(bulk_ingested[3].data.ref_blocks.len(), 2);
     // Cohort INFO tags stripped on S2's ALT records!

@@ -22,6 +22,7 @@ use crate::callability::CallabilityPlane;
 use crate::cascade::ModalityCallabilityInputs;
 use crate::cascade_kernel::BorrowedModalityInputs;
 use crate::planes::SitePlane;
+use crate::section_phase::SectionPhase;
 
 /// Spanning-deletion (`*`) carriers at one locus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +119,8 @@ pub struct ModalitySection {
     pub targeted: Vec<TargetedResolution>,
     /// Optional `chrM` heteroplasmy entries.
     pub heteroplasmy: Vec<HeteroplasmyEntry>,
+    /// Phase and allele order of the genotypes.
+    pub phase: SectionPhase,
 }
 
 /// Lazy heap-on-demand scratch buffers for single-locus queries (zeroing only populated masks).
@@ -130,15 +133,40 @@ pub(crate) struct SparseSectionScratch {
     pub(crate) targeted_res: Option<Box<StripeBitset>>,
     pub(crate) het: Option<Box<StripeBitset>>,
     pub(crate) hom: Option<Box<StripeBitset>>,
+    /// Subjects with a called genotype of any quality (needed only next to inferred stars).
+    pub(crate) called: Option<Box<StripeBitset>>,
     pub(crate) star_het: Option<Box<StripeBitset>>,
     pub(crate) star_hom: Option<Box<StripeBitset>>,
+    pub(crate) inferred_het: Option<Box<StripeBitset>>,
+    pub(crate) inferred_hom: Option<Box<StripeBitset>>,
     pub(crate) ploidy_zero: Option<Box<StripeBitset>>,
     pub(crate) ploidy_haploid: Option<Box<StripeBitset>>,
     pub(crate) ploidy_diploid: Option<Box<StripeBitset>>,
     pub(crate) has_ploidy_exc: bool,
 }
 
+/// Heap mask of `bitmap`, `None` when it is empty.
+fn boxed_mask(bitmap: &Bitmap) -> Result<Option<Box<StripeBitset>>, CoreError> {
+    if bitmap.is_empty() {
+        return Ok(None);
+    }
+    let mut mask = Box::new(StripeBitset::new());
+    mask.fill_from_roaring(bitmap)?;
+    Ok(Some(mask))
+}
+
 impl SparseSectionScratch {
+    /// Records the stars that follow from upstream deletions, kept apart from explicit ones.
+    pub(crate) fn set_inferred_stars(
+        &mut self,
+        het: &Bitmap,
+        hom: &Bitmap,
+    ) -> Result<(), CoreError> {
+        self.inferred_het = boxed_mask(het)?;
+        self.inferred_hom = boxed_mask(hom)?;
+        Ok(())
+    }
+
     pub(crate) fn as_borrowed(&self) -> Option<BorrowedModalityInputs<'_>> {
         let modality = self.modality?;
         Some(BorrowedModalityInputs {
@@ -190,6 +218,7 @@ impl ModalitySection {
             witnesses: Vec::new(),
             targeted: Vec::new(),
             heteroplasmy: Vec::new(),
+            phase: SectionPhase::Unknown,
         }
     }
 
@@ -263,6 +292,10 @@ impl ModalitySection {
             .fill_ref_pass_mask(pos_0based, min_band, &mut ref_pass)?;
         out.scope_mask = Some(scope_mask);
         out.ref_pass_mask = Some(ref_pass);
+        let mut called = Box::new(StripeBitset::new());
+        self.callability
+            .fill_ref_pass_mask(pos_0based, CallabilityBand::Band1Low, &mut called)?;
+        out.called = Some(called);
 
         if let Some(site) = self.site(allele_idx)
             && site.k_stripe() > 0
@@ -284,16 +317,7 @@ impl ModalitySection {
             && let Ok(off16) = u16::try_from(offset_u32)
         {
             let (s_het, s_hom) = self.spanning_deletions.star_at(off16);
-            if !s_het.is_empty() {
-                let mut b = Box::new(StripeBitset::new());
-                b.fill_from_roaring(&s_het)?;
-                out.star_het = Some(b);
-            }
-            if !s_hom.is_empty() {
-                let mut b = Box::new(StripeBitset::new());
-                b.fill_from_roaring(&s_hom)?;
-                out.star_hom = Some(b);
-            }
+            out.set_inferred_stars(&s_het, &s_hom)?;
         }
         if let Some(star) = self.stars.iter().find(|s| s.pos_0based == pos_0based) {
             if !star.star_het.is_empty() {
@@ -370,8 +394,15 @@ impl ModalitySection {
             && let Ok(off16) = u16::try_from(offset_u32)
         {
             let (s_het, s_hom) = self.spanning_deletions.star_at(off16);
-            out.star_het.fill_from_roaring(&s_het)?;
-            out.star_hom.fill_from_roaring(&s_hom)?;
+            out.inferred_star_het = boxed_mask(&s_het)?;
+            out.inferred_star_hom = boxed_mask(&s_hom)?;
+            let mut called = Box::new(StripeBitset::new());
+            self.callability.fill_ref_pass_mask(
+                pos_0based,
+                CallabilityBand::Band1Low,
+                &mut called,
+            )?;
+            out.called_mask = Some(called);
         }
         if let Some(star) = self.stars.iter().find(|s| s.pos_0based == pos_0based) {
             out.star_het.or_from_roaring(&star.star_het)?;

@@ -293,6 +293,9 @@ pub(crate) fn collect_referenced_keys(
             if let Some(aux) = &sref.aux_column_key {
                 out.insert(aux.clone());
             }
+            if let Some(summary) = &sref.window_summary {
+                out.insert(summary.object_key.clone());
+            }
         }
     }
     for rec in parts.stripe_vectors.values() {

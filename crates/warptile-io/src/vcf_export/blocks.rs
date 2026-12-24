@@ -7,7 +7,6 @@ use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
 use noodles::vcf::variant::record_buf::{AlternateBases, Info, RecordBuf, Samples};
 use warptile_core::{CallabilityBand, CoreError, GenotypeCall, ReferenceBlockInterval};
 
-use super::quality::{block_dp, block_gq};
 use super::record::{HeaderContigNames, to_noodles_pos};
 use super::sample::push_quality_and_depth;
 use crate::vcf_tags::call_to_noodles_gt;
@@ -54,9 +53,9 @@ pub(super) fn ref_block_to_record_buf(
     if has_sample {
         let called = block.band != CallabilityBand::Band0Uncallable;
         let gt = if called {
-            GenotypeCall::hom_ref(false)
+            GenotypeCall::hom_ref(block.attrs.phased)
         } else {
-            GenotypeCall::diploid(None, None, false)
+            GenotypeCall::diploid(None, None, block.attrs.phased)
         };
         let mut keys = vec!["GT".to_owned()];
         let mut vals = vec![Some(SampleValue::Genotype(call_to_noodles_gt(&gt)))];
@@ -68,8 +67,8 @@ pub(super) fn ref_block_to_record_buf(
         };
         push_quality_and_depth(
             header,
-            block_gq(block),
-            (depth_key, block_dp(block)),
+            block.min_gq_opt(),
+            (depth_key, block.min_dp_opt()),
             &mut keys,
             &mut vals,
         );

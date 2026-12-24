@@ -11,7 +11,7 @@ use warptile_catalog::WarptileEngine;
 use warptile_core::{
     AlleleUid, ConsequenceClass, ContigId, CoreError, GlobalSubjectId, SexKaryotype, WindowId,
 };
-use warptile_io::{CohortVariantSite, ContigRegistry, IngestedCallset};
+use warptile_io::{CohortVariantSite, ContigRegistry};
 use warptile_stripe::AlleleAnnotationTable;
 
 use crate::cohort_scan::active_subjects;
@@ -21,6 +21,9 @@ use crate::store_meta_bin::{
     decode_alleles_wmeta, decode_samples_json, encode_alleles_wmeta, encode_samples_json,
     extract_cohort_site, record_is_indexable, record_linear_key, sort_and_dedup_sites,
 };
+
+use crate::site_lists::SiteLists;
+use crate::store_sites::{RegionSites, SiteFile, sites_of};
 
 const CONTIGS_FILE: &str = "contigs.json";
 const HEADERS_FILE: &str = "headers.whdr";
@@ -96,6 +99,23 @@ impl StoreMeta {
             alleles_loaded: false,
             samples_loaded: false,
         })
+    }
+
+    /// Site lists of the bulk loads.
+    #[must_use]
+    pub fn site_lists(&self) -> SiteLists {
+        SiteLists::new(&self.root)
+    }
+
+    /// Drops the sites whose allele is in `gone`, from every sidecar file that names them.
+    fn drop_sites(&mut self, gone: &BTreeSet<AlleleUid>) -> Result<usize, CoreError> {
+        let (dropped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sites)
+            .into_iter()
+            .partition(|site| gone.contains(&site.allele_uid));
+        self.sites = kept;
+        self.site_lists().erase_alleles(&dropped)?;
+        self.scrub_annotations(gone)?;
+        Ok(dropped.len())
     }
 
     /// Lazily loads `headers.whdr` if it has not been loaded yet.
@@ -235,40 +255,14 @@ impl StoreMeta {
         }
     }
 
-    /// Bulk-indexes a batch of ingested callsets, deduplicating raw 64-byte [`AlleleUid`]s in an
-    /// [`warptile_core::AlleleUidHashSet`] BEFORE extracting [`CohortVariantSite`] metadata.
-    pub fn index_capsules_bulk(&mut self, ingested: &[IngestedCallset]) {
-        let mut seen = warptile_core::AlleleUidHashSet::with_capacity_and_hasher(
-            self.sites.len().max(1024),
-            warptile_core::AlleleUidBuildHasher,
-        );
-        for site in &self.sites {
-            seen.insert(site.allele_uid);
-        }
-        let mut added = false;
-        for item in ingested {
-            for rec in &item.data.records {
-                if !record_is_indexable(rec) {
-                    continue;
-                }
-                if !seen.insert(rec.allele_uid) {
-                    continue;
-                }
-                if let Some(site) = extract_cohort_site(rec) {
-                    self.sites.push(site);
-                    added = true;
-                }
-            }
-        }
-        if added {
-            sort_and_dedup_sites(&mut self.sites);
-        }
-    }
-
-    /// Merges the deduplicated sites emitted by streaming bulk ingest.
+    /// Merges the distinct sites found by an ingest.
     pub fn index_sites(&mut self, unique_sites: Vec<CohortVariantSite>) {
         if !unique_sites.is_empty() {
-            self.sites.extend(unique_sites);
+            if self.sites.is_empty() {
+                self.sites = unique_sites;
+            } else {
+                self.sites.extend(unique_sites);
+            }
             sort_and_dedup_sites(&mut self.sites);
         }
     }
@@ -318,11 +312,7 @@ impl StoreMeta {
             return Ok(0);
         }
         let target: BTreeSet<AlleleUid> = pruned_alleles.iter().copied().collect();
-        let before = self.sites.len();
-        self.sites.retain(|s| !target.contains(&s.allele_uid));
-        let pruned_count = before.saturating_sub(self.sites.len());
-        self.scrub_annotations(&target)?;
-        Ok(pruned_count)
+        self.drop_sites(&target)
     }
 
     /// Prunes alleles in `self.sites` that have no remaining live germline or somatic carriers
@@ -376,13 +366,10 @@ impl StoreMeta {
         } else {
             self.sites.iter().map(|s| s.allele_uid).collect()
         };
-        self.sites
-            .retain(|site| !pruned_uids.contains(&site.allele_uid));
-        let pruned_count = pruned_uids.len();
         if !pruned_uids.is_empty() {
-            self.scrub_annotations(&pruned_uids)?;
+            self.drop_sites(&pruned_uids)?;
         }
-        Ok(pruned_count)
+        Ok(pruned_uids.len())
     }
 
     /// Returns the number of loaded variant sites.
@@ -407,6 +394,30 @@ impl StoreMeta {
             .sites
             .partition_point(|s| (s.contig, s.pos_0based) <= (contig, pos_0based));
         self.sites.get(lo..hi).unwrap_or(&[])
+    }
+
+    /// Sites for reading window by window. Stays on disk unless the sites are loaded already or
+    /// the file has a format that must be read as a whole.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt allele sidecar files.
+    pub fn region_sites(&mut self) -> Result<RegionSites<'_>, CoreError> {
+        if !self.alleles_loaded
+            && let Some(file) = SiteFile::open(&self.root.join(ALLELES_WMETA_FILE))?
+        {
+            return Ok(RegionSites::File(file));
+        }
+        self.ensure_alleles_loaded()?;
+        Ok(RegionSites::Loaded(&self.sites))
+    }
+
+    /// Loaded alleles of `window`, by position and identifier.
+    #[must_use]
+    pub fn alleles_in(&self, window: WindowId) -> Vec<AlleleUid> {
+        sites_of(&self.sites, window)
+            .iter()
+            .map(|s| s.allele_uid)
+            .collect()
     }
 
     /// Loads (or creates empty) the `.wtl.ann` [`AlleleAnnotationTable`] for `window`.

@@ -1,17 +1,12 @@
 //! Read-path and utility CLI command handlers: `query`, `an`, `inspect`, `bench`.
 
-use std::io::Write as _;
-use std::path::Path;
 use std::time::Instant;
 
 use serde_json::json;
 use warptile_capsule::GRAPH_CONTIG;
-use warptile_catalog::{
-    LocusQuery, LocusQueryResult, QueryPolicy, RegionSiteSummary, WarptileEngine,
-};
+use warptile_catalog::{LocusQuery, LocusQueryResult, QueryPolicy, WarptileEngine};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ConsequenceClass, ContigId, CoreError, ModalitySlot, STRIPE_WIDTH,
-    VariantClass,
+    AlleleUid, ConsequenceClass, ContigId, CoreError, ModalitySlot, STRIPE_WIDTH, VariantClass,
 };
 use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
@@ -19,8 +14,8 @@ use warptile_stripe::StripeCascadeBenchUnit;
 use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
-use crate::output::OutputFile;
 use crate::store_meta::StoreMeta;
+use crate::summary_tsv::{SummaryRegion, summarize_region};
 
 /// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
 ///
@@ -67,7 +62,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
         }
         QueryModeArg::Witnesses => {
             let allele = args.allele.as_deref().map(decode_uid_hex).transpose()?;
-            let hits = engine.query_subthreshold_witnesses(contig, args.pos, allele);
+            let hits = engine.query_subthreshold_witnesses(contig, args.pos, allele)?;
             json!({
                 "mode": "witnesses",
                 "contig": args.contig,
@@ -85,7 +80,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
                 args.start,
                 args.end,
                 ConsequenceClass::from(cons),
-            );
+            )?;
             let hexes: Vec<String> = alleles.iter().map(encode_uid_hex).collect();
             json!({
                 "mode": "consequence",
@@ -119,13 +114,12 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
         vec![Some(decode_uid_hex(hex)?)]
     } else {
         let mut found = engine.alleles_at_pos(contig, args.pos)?;
-        if found.is_empty() {
-            meta.ensure_alleles_loaded()?;
-            found = meta
-                .sites_at(contig, args.pos)
-                .iter()
-                .map(|s| s.allele_uid)
-                .collect();
+        // The data names carried alleles only.
+        meta.ensure_alleles_loaded()?;
+        for site in meta.sites_at(contig, args.pos) {
+            if !found.contains(&site.allele_uid) {
+                found.push(site.allele_uid);
+            }
         }
         if found.is_empty() {
             vec![None]
@@ -175,29 +169,14 @@ fn an_row(allele: Option<&AlleleUid>, result: &LocusQueryResult) -> serde_json::
     })
 }
 
-/// Applies `--min-gq` as the reference-band floor of this query.
-///
-/// MERGE NOTE: this is the only place that maps the option to the engine. When the engine offers a
-/// per-query quality override, call it here instead of replacing the whole policy.
+/// Applies `--min-gq` to this query only; the policy stored in the catalog is untouched.
 fn apply_min_gq(engine: &mut WarptileEngine, min_gq: Option<&str>) -> Result<(), CoreError> {
-    let Some(text) = min_gq else {
-        return Ok(());
-    };
-    let min_ref_band = match text {
-        "0" => CallabilityBand::Band1Low,
-        "20" => CallabilityBand::Band2Medium,
-        "30" => CallabilityBand::Band3HighPass,
-        other => {
-            return Err(CoreError::Codec(format!(
-                "--min-gq must be 0, 20 or 30, got {other}"
-            )));
-        }
-    };
-    let policy = QueryPolicy {
-        min_ref_band,
-        ..engine.staged_snapshot().policy
-    };
-    engine.set_query_policy(policy);
+    if let Some(text) = min_gq {
+        let value = text
+            .parse()
+            .map_err(|_| CoreError::Codec(format!("invalid --min-gq {text:?}")))?;
+        engine.set_query_override(Some(QueryPolicy::from_min_gq(value)?));
+    }
     Ok(())
 }
 
@@ -312,80 +291,29 @@ fn run_region_summary(
     args: &QueryArgs,
 ) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
-    let rows = engine.query_region_summary(contig, args.start, args.end, class)?;
-    let mut total_ac: u64 = 0;
-    let mut total_an_non_star: u64 = 0;
-    let mut total_carriers: u64 = 0;
-    let mut total_hom_alt: u64 = 0;
-    for row in &rows {
-        total_ac = total_ac.saturating_add(row.ac);
-        total_an_non_star = total_an_non_star.saturating_add(row.an_non_star);
-        total_carriers = total_carriers.saturating_add(row.carrier_subjects);
-        total_hom_alt = total_hom_alt.saturating_add(row.hom_alt_subjects);
-    }
-    if let Some(out_path) = &args.out {
-        meta.ensure_alleles_loaded()?;
-        write_region_summary_tsv(out_path, contig, meta, &rows)?;
-    }
+    let region = SummaryRegion {
+        contig,
+        range: args.start..args.end,
+        class,
+    };
+    let totals = summarize_region(engine, meta, &region, args.out.as_deref())?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     Ok(json!({
         "mode": "summary",
         "contig": args.contig,
         "start_0based": args.start,
         "end_0based_excl": args.end,
-        "site_count": rows.len(),
-        "total_ac": total_ac,
-        "total_an_non_star": total_an_non_star,
-        "total_carriers": total_carriers,
-        "total_hom_alt": total_hom_alt,
+        "site_count": totals.sites,
+        "total_ac": totals.ac,
+        "total_an": totals.an,
+        "total_an_non_star": totals.an_non_star,
+        "total_carriers": totals.carriers,
+        "total_hom_alt": totals.hom_alt,
         "elapsed_ms": elapsed_ms,
         "out": args.out.as_ref().map(|p| p.display().to_string()),
+        "alleles_without_ref_alt": totals.unresolved,
+        "carried_alleles_without_ref_alt": totals.unresolved_carried,
     }))
-}
-
-fn write_region_summary_tsv(
-    out_path: &Path,
-    contig: ContigId,
-    meta: &StoreMeta,
-    rows: &[RegionSiteSummary],
-) -> Result<(), CoreError> {
-    let mut writer = OutputFile::create(out_path)?;
-    writeln!(
-        writer,
-        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F"
-    )
-    .map_err(|e| CoreError::Storage(format!("write {}: {e}", out_path.display())))?;
-    let chrom = meta.contigs.name_or_fallback(contig);
-    for row in rows {
-        let pos_1based = row.pos_0based.saturating_add(1);
-        let matched = meta
-            .sites_at(contig, row.pos_0based)
-            .iter()
-            .find(|s| s.allele_uid == row.allele_uid);
-        let ref_str = matched.map_or_else(
-            || ".".to_owned(),
-            |s| String::from_utf8_lossy(&s.ref_bases).into_owned(),
-        );
-        let alt_str = matched.map_or_else(
-            || ".".to_owned(),
-            |s| String::from_utf8_lossy(&s.alt_bases).into_owned(),
-        );
-        let af = if row.an_non_star > 0 {
-            u64_to_f64_exact(row.ac) / u64_to_f64_exact(row.an_non_star)
-        } else {
-            0.0
-        };
-        let f_str = row
-            .inbreeding_f
-            .map_or_else(|| "NA".to_owned(), |v| format!("{v:.6}"));
-        writeln!(
-            writer,
-            "{chrom}\t{pos_1based}\t{ref_str}\t{alt_str}\t{}\t{}\t{af:.6}\t{}\t{}\t{:.6e}\t{f_str}",
-            row.ac, row.an_non_star, row.carrier_subjects, row.hom_alt_subjects, row.hwe_mid_p
-        )
-        .map_err(|e| CoreError::Storage(format!("write {}: {e}", out_path.display())))?;
-    }
-    writer.commit()
 }
 
 fn resolve_query_contig(name: &str, contigs: &ContigRegistry) -> Result<ContigId, CoreError> {

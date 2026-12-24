@@ -143,6 +143,7 @@ async fn arrow_record_batch_projection_and_consequence_pushdown() {
             m5mc: None,
             m5hmc: None,
             ploidy_override: None,
+            missing: warptile_core::MissingQuality::empty(),
             ext_tags: Vec::new(),
         }
     };

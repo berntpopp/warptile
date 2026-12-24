@@ -9,9 +9,10 @@ use warptile_core::{
     SubthresholdWitness, SuperTileId, VariantClass, WINDOW_SIZE_BP, WindowId,
 };
 use warptile_stripe::{
-    BandInterval, CallabilityPlane, CascadeConfig, HeteroplasmyEntry, LocusQuery, ModalitySection,
-    PlaneKind, PloidyExceptionEntry, SitePlane, SomaticPlane, SpanningDeletionBuilder, StarEntry,
-    SuperTile, SuperTileBuilder, SuperTileView, TargetedResolution, WitnessEntry,
+    BandInterval, BoundaryIndex, BoundarySurrogate, CallabilityPlane, CascadeConfig,
+    HeteroplasmyEntry, LocusQuery, ModalitySection, PlaneKind, PloidyExceptionEntry, SitePlane,
+    SomaticPlane, SpanningDeletionBuilder, StarEntry, SuperTile, SuperTileBuilder, SuperTileView,
+    TargetedResolution, WitnessEntry,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -331,6 +332,47 @@ fn scrub_subjects_matches_full_rebuild_across_all_planes() -> TestResult {
     let empty_wire = tile.encode_wire()?;
     let empty_back = SuperTile::decode_wire(&empty_wire)?;
     assert_eq!(empty_back.alleles().len(), 0);
+    Ok(())
+}
+
+#[test]
+fn scrub_drops_boundary_surrogates_without_a_remaining_carrier() -> TestResult {
+    // Subject 1 alone carries deletion A (window offsets 0..50), subject 2 deletion B (0..90).
+    // Both deletions start in the previous window.
+    let mut stars = SpanningDeletionBuilder::new(WIN);
+    stars.add_offsets(LocalSubjectId(1), 0, 50, false)?;
+    stars.add_offsets(LocalSubjectId(2), 60, 90, false)?;
+    let section = ModalitySection::new(
+        SubjectStripeId(0),
+        ModalitySlot::HiFiWgs,
+        build_rich_callability(&Bitmap::new())?,
+    )
+    .with_spanning_deletions(stars.build()?);
+    let surrogate = |salt, start, end| BoundarySurrogate {
+        start_0based: start,
+        end_0based_excl: end,
+        origin_window: WindowId {
+            contig: WIN.contig,
+            window_idx: 1,
+        },
+        allele_uid: uid(start, salt),
+        is_spanning_del: true,
+    };
+    let (a, b) = (
+        surrogate(1, WS - 10, WS + 50),
+        surrogate(2, WS + 59, WS + 90),
+    );
+    let mut builder =
+        SuperTileBuilder::new(SuperTileId::from_window_and_stripe(WIN, SubjectStripeId(0)));
+    builder.add_section(section, &AssayScope::FullGenome)?;
+    builder.set_boundary(BoundaryIndex::build(WIN, vec![a, b])?)?;
+    let mut tile = builder.build()?;
+
+    tile.scrub_subjects(&Bitmap::of(&[1]))?;
+    assert_eq!(tile.boundary().surrogates(), &[b]);
+    let needle = a.allele_uid.to_bytes();
+    let wire = tile.encode_wire()?;
+    assert!(!wire.windows(needle.len()).any(|w| w == needle));
     Ok(())
 }
 

@@ -12,8 +12,8 @@ use warptile_catalog::{
     WitnessHit,
 };
 use warptile_core::{
-    AlleleUid, AssayScope, ContigId, ContigPloidyKind, CoreError, LocusAnSummary, ModalitySlot,
-    WindowId, expected_ploidy,
+    AlleleUid, AssayScope, CallabilityBand, ContigId, ContigPloidyKind, CoreError, LocusAnSummary,
+    ModalitySlot, WindowId, expected_ploidy,
 };
 
 use super::oracle::{RawCall, ReferenceOracle, SubjectState, decode_linear_locus};
@@ -48,39 +48,65 @@ impl ReferenceOracle {
 
     /// Evaluates Three-Factor Callability for `(subject, modality)` at `(contig, pos)`:
     /// `AssayScope ∧ TechMappabilityAndSitePass ∧ SampleEvidence`.
-    fn is_callable(
+    fn evidence(
         &self,
         subj: &SubjectState,
         modality: ModalitySlot,
         contig: ContigId,
         pos: u32,
-    ) -> bool {
-        let Some(cs) = subj.germline.get(&modality) else {
-            return false;
-        };
+    ) -> Option<Evidence> {
+        let cs = subj.germline.get(&modality)?;
         if !self.assay_scope(modality).contains_locus(contig, pos) {
-            return false;
+            return None;
         }
         let (window, _) = WindowId::from_linear_pos(contig, pos);
         if !self.site_passes(window, modality, pos) {
-            return false;
+            return None;
         }
-        let has_ref_band = cs.callability_intervals.iter().any(|b| {
-            b.contig == contig
-                && b.start_0based <= pos
-                && pos < b.end_0based_excl
-                && b.band.meets(self.policy.min_ref_band)
-        });
-        let has_star = cs
-            .spanning_deletions
-            .iter()
-            .any(|d| d.contig == contig && d.start_0based <= pos && pos < d.end_0based_excl);
+        let has_band = |min| {
+            cs.callability_intervals.iter().any(|b| {
+                b.contig == contig
+                    && b.start_0based <= pos
+                    && pos < b.end_0based_excl
+                    && b.band.meets(min)
+            })
+        };
         let has_call = cs
             .germline_calls
             .iter()
             .any(|c| c.contig == contig && c.pos_0based == pos);
-        has_ref_band || has_star || has_call
+        if has_band(self.policy.min_ref_band)
+            || has_call
+            || cs.explicit_stars.contains_key(&(contig, pos))
+        {
+            return Some(Evidence::Explicit);
+        }
+        // A genotype below the quality filter is still a call: no `*` may be inferred over it.
+        if has_band(CallabilityBand::Band1Low) {
+            return None;
+        }
+        // `./.` says that the genotype is unknown, not that it is `*`.
+        if cs
+            .no_calls
+            .iter()
+            .any(|&(c, start, end)| c == contig && start <= pos && pos < end)
+        {
+            return None;
+        }
+        cs.spanning_deletions
+            .iter()
+            .any(|d| d.contig == contig && d.start_0based <= pos && pos < d.end_0based_excl)
+            .then_some(Evidence::InferredStar)
     }
+}
+
+/// How a modality knows the genotype at a locus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    /// Reference band, carrier call or explicit `*`.
+    Explicit,
+    /// Only an upstream deletion covers the locus.
+    InferredStar,
 }
 
 struct ModalityEval {
@@ -104,16 +130,76 @@ struct LocusAcc {
     discordant_subjects: BTreeSet<warptile_core::GlobalSubjectId>,
 }
 
+/// Resolved genotype of one subject at one locus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OracleGenotype {
+    pub ploidy: u8,
+    pub star: u8,
+    pub dosage: u8,
+}
+
 impl ReferenceOracle {
+    /// Genotype of `subject` using `order`, `None` when there is no call. Ploidy `0` means that the
+    /// subject has no copy of the locus.
+    #[must_use]
+    pub fn genotype(
+        &self,
+        subject: warptile_core::GlobalSubjectId,
+        query: &LocusQuery,
+        only: Option<ModalitySlot>,
+    ) -> Option<OracleGenotype> {
+        let subj = self.subjects.get(&subject)?;
+        let locus = (query.contig, query.pos_0based);
+        let (modality, kind) = [Evidence::Explicit, Evidence::InferredStar]
+            .into_iter()
+            .find_map(|kind| {
+                query
+                    .order()
+                    .0
+                    .into_iter()
+                    .filter(|m| only.is_none_or(|o| o == *m))
+                    .find(|&m| self.evidence(subj, m, locus.0, locus.1) == Some(kind))
+                    .map(|m| (m, kind))
+            })?;
+        let eval = self.eval_modality(subj, modality, locus, query.allele, kind);
+        Some(eval.map_or(
+            OracleGenotype {
+                ploidy: 0,
+                star: 0,
+                dosage: 0,
+            },
+            |ev| OracleGenotype {
+                ploidy: ev.ploidy,
+                star: ev.star,
+                dosage: ev.call.map_or(0, |(_, dosage)| dosage),
+            },
+        ))
+    }
+
+    /// Copies of the locus expected from the karyotype alone.
+    #[must_use]
+    pub fn expected_copies(
+        &self,
+        subject: warptile_core::GlobalSubjectId,
+        contig: ContigId,
+        pos: u32,
+    ) -> u8 {
+        let karyotype = self
+            .subjects
+            .get(&subject)
+            .map_or(warptile_core::SexKaryotype::Unknown, |s| s.karyotype);
+        expected_ploidy(karyotype, self.contig_kind(contig), pos, &self.par)
+    }
+
     /// Scalar evaluation of `(ploidy, star_dosage, optional (call, clamped_dosage))`.
     /// Returns `None` when effective ploidy is `0`.
     fn eval_modality(
         &self,
         subj: &SubjectState,
         modality: ModalitySlot,
-        contig: ContigId,
-        pos: u32,
+        (contig, pos): (ContigId, u32),
         allele: Option<AlleleUid>,
+        evidence: Evidence,
     ) -> Option<ModalityEval> {
         let cs = subj.germline.get(&modality)?;
         let exception = cs
@@ -128,14 +214,20 @@ impl ReferenceOracle {
         if ploidy == 0 {
             return None;
         }
-        let star = cs
-            .spanning_deletions
-            .iter()
-            .filter(|d| d.contig == contig && d.start_0based <= pos && pos < d.end_0based_excl)
-            .map(|d| if d.is_hom { ploidy } else { 1 })
-            .max()
-            .unwrap_or(0)
-            .min(ploidy);
+        let star = match evidence {
+            Evidence::Explicit => cs.explicit_stars.get(&(contig, pos)).copied().unwrap_or(0),
+            // Heterozygous deletions of different origin lie on different haplotypes.
+            Evidence::InferredStar => cs
+                .spanning_deletions
+                .iter()
+                .filter(|d| d.contig == contig && d.start_0based <= pos && pos < d.end_0based_excl)
+                .map(|d| (d.origin_allele, d.is_hom))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|(_, is_hom)| if is_hom { 2 } else { 1 })
+                .sum(),
+        }
+        .min(ploidy);
         let non_star = ploidy.saturating_sub(star);
         let call = allele.and_then(|target| {
             cs.germline_calls
@@ -160,11 +252,16 @@ impl ReferenceOracle {
         if let Some(target) = allele {
             collect_subject_somatic(subject, subj, target, &mut acc.somatic);
         }
-        if let Some(win_mod) = order
-            .into_iter()
-            .find(|&m| self.is_callable(subj, m, contig, pos))
+        let find = |kind| {
+            order
+                .into_iter()
+                .find(|&m| self.evidence(subj, m, contig, pos) == Some(kind))
+                .map(|m| (m, kind))
+        };
+        if let Some((win_mod, kind)) =
+            find(Evidence::Explicit).or_else(|| find(Evidence::InferredStar))
         {
-            if let Some(ev) = self.eval_modality(subj, win_mod, contig, pos, allele) {
+            if let Some(ev) = self.eval_modality(subj, win_mod, (contig, pos), allele, kind) {
                 acc.an.an_non_star += u64::from(ev.ploidy.saturating_sub(ev.star));
                 acc.an.star_ac += u64::from(ev.star);
                 acc.an.an_total_with_star += u64::from(ev.ploidy);
@@ -177,7 +274,7 @@ impl ReferenceOracle {
                     }
                     if dosage > 0 {
                         acc.carrier_subjects += 1;
-                        let hom = c.hom && dosage >= 2;
+                        let hom = dosage >= 2;
                         if hom {
                             acc.hom_alt_subjects += 1;
                         }
@@ -200,8 +297,8 @@ impl ReferenceOracle {
         }
         let mut per_mod_states: Vec<(u8, u8)> = Vec::new();
         for m in ModalitySlot::ALL {
-            if self.is_callable(subj, m, contig, pos)
-                && let Some(ev) = self.eval_modality(subj, m, contig, pos, allele)
+            if let Some(kind) = self.evidence(subj, m, contig, pos)
+                && let Some(ev) = self.eval_modality(subj, m, (contig, pos), allele, kind)
             {
                 let d = ev.call.map_or(0, |(_, dosage)| dosage);
                 per_mod_states.push((d, ev.star));

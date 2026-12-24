@@ -16,8 +16,6 @@ use warptile_core::{
 use crate::bitset::StripeBitset;
 use crate::callability::decode_lazy_callability_at;
 use crate::planes_wire::{decode_common_block, lookup_rare_block, parse_wstp_full, slice_block};
-use crate::range_read::strip_section_subtoc;
-use crate::supertile::FLAG_SECTION_SUBTOC;
 use crate::supertile_view::SuperTileView;
 use crate::wirefmt::{check_local_bitmap, read_count};
 
@@ -93,10 +91,16 @@ pub struct LocusSectionSlice {
     pub active: StripeBitset,
     /// Active subjects meeting `min_band` at `pos_0based`.
     pub ref_pass: StripeBitset,
-    /// Spanning-deletion (`*/x`) carriers at `pos_0based`.
+    /// Active subjects called at any band (`>= Band1Low`), whatever `min_band` is.
+    pub called: StripeBitset,
+    /// Explicit `*/x` genotypes at `pos_0based`.
     pub star_het: Bitmap,
-    /// Spanning-deletion (`*/*`) carriers at `pos_0based`.
+    /// Explicit `*/*` genotypes at `pos_0based`.
     pub star_hom: Bitmap,
+    /// `*/x` inferred from an upstream deletion covering `pos_0based`.
+    pub inferred_het: Bitmap,
+    /// `*/*` inferred from upstream deletions covering `pos_0based`.
+    pub inferred_hom: Bitmap,
     /// Per-subject ploidy overrides covering `pos_0based`.
     pub ploidy: Vec<PloidyEntry>,
     /// Requested `(allele_idx, SitePosting)` postings present in this section (ascending by index).
@@ -221,6 +225,7 @@ fn decode_locus_slice_from_wire(
 
     let mut active = StripeBitset::new();
     let mut ref_pass = StripeBitset::new();
+    let mut callability_start = cur.clone();
     decode_lazy_callability_at(
         &mut cur,
         expected_window,
@@ -229,6 +234,17 @@ fn decode_locus_slice_from_wire(
         &mut active,
         &mut ref_pass,
     )?;
+    let mut called = ref_pass.clone();
+    if min_band != CallabilityBand::Band1Low {
+        decode_lazy_callability_at(
+            &mut callability_start,
+            expected_window,
+            pos_0based,
+            CallabilityBand::Band1Low,
+            &mut active,
+            &mut called,
+        )?;
+    }
 
     let sites_slice = cur.read_bytes_u32()?;
     let mut wanted: Vec<u32> = allele_indices.to_vec();
@@ -239,15 +255,14 @@ fn decode_locus_slice_from_wire(
     let offset_u64 = u64::from(pos_0based).saturating_sub(expected_window.start_pos_0based());
     let mut star_het = Bitmap::new();
     let mut star_hom = Bitmap::new();
+    let mut inferred_het = Bitmap::new();
+    let mut inferred_hom = Bitmap::new();
 
     let sdp_raw = cur.read_bytes_u32()?;
     if !sdp_raw.is_empty()
         && let Ok(off16) = u16::try_from(offset_u64)
     {
-        let sdp = SpanningDeletionPlane::decode_wire(sdp_raw)?;
-        let (s_het, s_hom) = sdp.star_at(off16);
-        star_het.or_inplace(&s_het);
-        star_hom.or_inplace(&s_hom);
+        (inferred_het, inferred_hom) = SpanningDeletionPlane::decode_wire(sdp_raw)?.star_at(off16);
     }
 
     let star_count = read_count(&mut cur, 12, "star count")?;
@@ -282,8 +297,11 @@ fn decode_locus_slice_from_wire(
     Ok(LocusSectionSlice {
         active,
         ref_pass,
+        called,
         star_het,
         star_hom,
+        inferred_het,
+        inferred_hom,
         ploidy,
         sites,
     })
@@ -310,7 +328,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         let Some(slice) = self.section_slice(stripe, modality) else {
             return Ok(None);
         };
-        let body = strip_section_subtoc(slice, self.header().flags & FLAG_SECTION_SUBTOC != 0)?;
+        let (body, _) = self.split_section(slice)?;
         decode_locus_slice_from_wire(
             body,
             stripe,

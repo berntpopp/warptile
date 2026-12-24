@@ -16,7 +16,7 @@ use warptile_io::{CohortVariantSite, ContigRegistry};
 use crate::args_export::ExportArgs;
 use crate::store_meta::StoreMeta;
 
-/// Genotype cells held in memory per batch (5 bytes each).
+/// Genotype cells held in memory per batch (6 bytes each).
 const BATCH_CELLS: usize = 1 << 24;
 const MAX_BATCH_SITES: usize = 8_192;
 
@@ -44,9 +44,9 @@ pub struct CohortScope<'a> {
 pub fn count_every_call(engine: &mut WarptileEngine) {
     let policy = QueryPolicy {
         min_ref_band: CallabilityBand::Band1Low,
-        ..engine.staged_snapshot().policy
+        ..engine.effective_query_policy()
     };
-    engine.set_query_policy(policy);
+    engine.set_query_override(Some(policy));
 }
 
 /// Subjects with an active, unshredded callset in `partition`.

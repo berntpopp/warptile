@@ -1,529 +1,200 @@
-//! Parallel zero-allocation bulk `VCF` line parser for cohort-scale `--collapse-hom-ref` /
-//! `--bulk-load` ingestion (`10^3`–`10^5+` samples).
+//! Parallel `VCF` line processing shared by every ingest path.
 //!
-//! Reads raw `VCF` lines into reusable preallocated buffers in 64-line batches, updates sequential
-//! site/contig state once per site, splits sample columns and precomputes `AlleleUid`s in parallel
-//! via `rayon`, and processes sample chunks in parallel with allocation-free fast paths for `./.`
-//! missing calls, pure `0/0` hom-ref calls, and standard diploid biallelic ALT calls.
-
-use std::io::BufRead;
+//! Lines arrive in batches. Sequential contig/site state is updated once per line, sample columns
+//! are split and `AlleleUid`s computed in parallel, and sample chunks are converted in parallel
+//! with allocation-free fast paths for no-calls, plain hom-ref calls, and biallelic ALT calls.
 
 use rayon::prelude::*;
 use warptile_capsule::WarpCapsuleData;
-use warptile_core::{AlleleFlags, CallabilityBand, CoreError, PartitionKind};
+use warptile_core::{CoreError, PartitionKind};
 
 use super::VcfIngestOptions;
 use super::bulk_fast_alt::{
     FastAltTokens, emit_fast_biallelic_alt, is_fast_alt_eligible, parse_fast_biallelic_alt_gt,
 };
 use super::bulk_parse::{
-    FormatLayout, parse_raw_info, parse_sample_token, parse_u8_clamped, parse_u32_opt,
+    FormatLayout, HeaderInfo, parse_gq, parse_gt_str, parse_raw_info, parse_sample_token,
+    parse_u32_opt,
 };
-pub(super) use super::bulk_runs::{
-    SampleCallabilityRun, normalize_band_for_profile, push_or_extend_run, try_bridge_active_run,
+use super::bulk_runs::{CallabilityRun, RefEvidence};
+use super::bulk_sparse::{RefPlan, SampleCells, SparseLine, scan_fixed_cells};
+use super::fields::SampleFields;
+use super::gt_cells::{GtCell, scan_gt_cells};
+use super::record::{
+    EmitMode, SampleSink, apply_site_to_sample, is_witness_depth, ploidy_override,
 };
-use super::record::apply_site_to_sample;
-use super::site::{IngestStreamState, SiteContext, partition_gvcf_alts, precompute_site_alts};
-use super::sv::{compute_vaf_bps, is_gvcf_symbolic_alt};
+use super::site::{IngestStreamState, SiteContext, StagedLine, precompute_site_alts, stage_line};
+use super::source::{NumberedLine, at_line};
 use crate::contig::ContigRegistry;
-use crate::vcf_tags::ParsedSampleFields;
+use crate::site_list::SiteListBuilder;
 
-/// Number of VCF lines batched per `rayon` parallel dispatch.
-pub(super) const LINE_BATCH_SIZE: usize = 64;
 /// Number of samples processed per `rayon` chunk.
 const SAMPLE_CHUNK_SIZE: usize = 256;
 
-/// Reusable pool of preallocated VCF line buffers eliminating per-line heap churn across batches.
-pub(super) struct VcfLineBatch {
-    buffers: Vec<String>,
-    len: usize,
-}
-
-impl VcfLineBatch {
-    pub(super) fn with_capacity(cap: usize) -> Self {
-        Self {
-            buffers: (0..cap).map(|_| String::new()).collect(),
-            len: 0,
-        }
-    }
-
-    pub(super) fn as_slice(&self) -> &[String] {
-        self.buffers.get(..self.len).unwrap_or(&[])
-    }
-}
-
-pub(super) struct ParsedBulkLine<'a> {
+pub(super) struct ParsedLine<'a> {
+    pub(super) number: u64,
     pub(super) site: SiteContext,
+    /// Raw `INFO` column.
+    pub(super) info: &'a str,
     format: FormatLayout,
-    pub(super) samples: Vec<&'a str>,
-    pub(super) fast_eligible: bool,
-    pub(super) fast_alt_eligible: bool,
+    pub(super) sparse: Option<SparseLine>,
+    samples: SampleCells<'a>,
+    fast_eligible: bool,
+    fast_alt_eligible: bool,
+    /// Usual hom-ref genotype of the line, for lines of a site list.
+    phased_ref: bool,
+    /// Number of the line in the site list.
+    listed: Option<u32>,
 }
 
-struct StagedBulkLine<'a> {
-    site: SiteContext,
-    info_str: &'a str,
-    format_str: Option<&'a str>,
-    sample_tail: Option<&'a str>,
+/// Parsing context of one input file.
+#[derive(Clone, Copy)]
+pub(super) struct LineContext<'a> {
+    pub(super) options: &'a VcfIngestOptions,
+    pub(super) header: &'a HeaderInfo,
+    /// Word used in front of line numbers in errors.
+    pub(super) unit: &'static str,
+    /// Keep genotype-only lines as [`SampleCells::Listed`] where possible.
+    pub(super) list_cells: bool,
+    /// Number the lines in a site list.
+    pub(super) list_sites: bool,
 }
 
-/// Reads up to [`LINE_BATCH_SIZE`] non-empty, non-header VCF data lines into `batch`, reusing
-/// existing `String` capacities and stripping trailing `\r`/`\n` in place.
-pub(super) fn read_vcf_line_batch<R: BufRead>(
-    reader: &mut R,
-    batch: &mut VcfLineBatch,
-) -> Result<bool, CoreError> {
-    batch.len = 0;
-    while batch.len < LINE_BATCH_SIZE {
-        if batch.buffers.len() <= batch.len {
-            batch.buffers.push(String::new());
+impl ParsedLine<'_> {
+    /// Listed cells of a genotype-only line in compact form.
+    pub(super) fn listed_cells(&self) -> Option<&[GtCell]> {
+        match &self.samples {
+            SampleCells::Listed { cells, .. } => Some(cells),
+            _ => None,
         }
-        let Some(buf) = batch.buffers.get_mut(batch.len) else {
-            break;
+    }
+
+    /// Whether the cells that are not listed are phased.
+    pub(super) const fn unlisted_phased(&self) -> bool {
+        matches!(
+            self.samples,
+            SampleCells::Listed {
+                ref_phased: true,
+                ..
+            }
+        )
+    }
+
+    /// Detaches a line in compact form from its input buffer. `INFO` is dropped.
+    pub(super) fn detach(self) -> Option<ParsedLine<'static>> {
+        let SampleCells::Listed { cells, ref_phased } = self.samples else {
+            return None;
         };
-        buf.clear();
-        let n = reader
-            .read_line(buf)
-            .map_err(|e| CoreError::Storage(format!("VCF line read: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        let trimmed_len = buf.trim_end_matches(['\r', '\n']).len();
-        buf.truncate(trimmed_len);
-        if !buf.is_empty() && !buf.starts_with('#') {
-            batch.len = batch.len.saturating_add(1);
-        }
-    }
-    Ok(batch.len > 0)
-}
-
-/// Parses a batch of raw VCF lines: updates sequential contig/site state across the 8 fixed
-/// columns first, then runs `INFO` parsing, `AlleleUid` precomputation, `FORMAT` layout parsing,
-/// and sample-column tab splitting in parallel via `rayon`.
-pub(super) fn parse_bulk_batch<'a>(
-    raw_lines: &'a [String],
-    options: &VcfIngestOptions,
-    state: &mut IngestStreamState,
-    contigs: &mut ContigRegistry,
-    expected_samples: usize,
-) -> Result<Vec<ParsedBulkLine<'a>>, CoreError> {
-    let mut staged = Vec::with_capacity(raw_lines.len());
-    for raw in raw_lines {
-        staged.push(stage_bulk_line(raw, state, contigs)?);
-    }
-    if staged.len() <= 1 {
-        staged
-            .into_iter()
-            .map(|item| finish_staged_line(item, options, expected_samples))
-            .collect()
-    } else {
-        staged
-            .into_par_iter()
-            .map(|item| finish_staged_line(item, options, expected_samples))
-            .collect()
-    }
-}
-
-/// Streams all data lines after the VCF header from `reader` in parallel batches into `capsules`.
-pub(super) fn ingest_vcf_lines_bulk<R: BufRead>(
-    mut reader: R,
-    options: &VcfIngestOptions,
-    state: &mut IngestStreamState,
-    contigs: &mut ContigRegistry,
-    capsules: &mut [(String, WarpCapsuleData)],
-) -> Result<(), CoreError> {
-    let mut run_states = vec![SampleCallabilityRun::default(); capsules.len()];
-    let mut raw_batch = VcfLineBatch::with_capacity(LINE_BATCH_SIZE);
-    while read_vcf_line_batch(&mut reader, &mut raw_batch)? {
-        let parsed_lines = parse_bulk_batch(
-            raw_batch.as_slice(),
-            options,
-            state,
-            contigs,
-            capsules.len(),
-        )?;
-        process_batch(&parsed_lines, options, capsules, &mut run_states)?;
-    }
-    Ok(())
-}
-
-pub(super) fn process_batch(
-    lines: &[ParsedBulkLine<'_>],
-    options: &VcfIngestOptions,
-    capsules: &mut [(String, WarpCapsuleData)],
-    run_states: &mut [SampleCallabilityRun],
-) -> Result<(), CoreError> {
-    if capsules.len() <= SAMPLE_CHUNK_SIZE {
-        return process_sample_chunk(lines, options, 0, capsules, run_states);
-    }
-    capsules
-        .par_chunks_mut(SAMPLE_CHUNK_SIZE)
-        .zip(run_states.par_chunks_mut(SAMPLE_CHUNK_SIZE))
-        .enumerate()
-        .try_for_each(|(chunk_idx, (cap_chunk, run_chunk))| {
-            let base = chunk_idx.saturating_mul(SAMPLE_CHUNK_SIZE);
-            process_sample_chunk(lines, options, base, cap_chunk, run_chunk)
+        Some(ParsedLine {
+            number: self.number,
+            site: self.site,
+            info: "",
+            format: self.format,
+            sparse: self.sparse,
+            samples: SampleCells::Listed { cells, ref_phased },
+            fast_eligible: self.fast_eligible,
+            fast_alt_eligible: self.fast_alt_eligible,
+            phased_ref: self.phased_ref,
+            listed: self.listed,
         })
-}
-
-fn process_sample_chunk(
-    lines: &[ParsedBulkLine<'_>],
-    options: &VcfIngestOptions,
-    sample_base: usize,
-    capsules: &mut [(String, WarpCapsuleData)],
-    run_states: &mut [SampleCallabilityRun],
-) -> Result<(), CoreError> {
-    for line in lines {
-        if line.samples.is_empty() {
-            if sample_base == 0
-                && let Some((_, capsule)) = capsules.first_mut()
-            {
-                let empty = ParsedSampleFields::default();
-                apply_site_to_sample(&line.site, &empty, options, true, capsule)?;
-            }
-            continue;
-        }
-        for (offset, ((_, capsule), run)) in
-            capsules.iter_mut().zip(run_states.iter_mut()).enumerate()
-        {
-            let sample_idx = sample_base.saturating_add(offset);
-            let Some(&tok) = line.samples.get(sample_idx) else {
-                break;
-            };
-            if line.fast_eligible && try_fast_sample(line, tok, options, capsule, run) {
-                continue;
-            }
-            process_full_sample(line, tok, options, capsule, run)?;
-        }
     }
-    Ok(())
-}
 
-pub(super) fn process_full_sample(
-    line: &ParsedBulkLine<'_>,
-    tok: &str,
-    options: &VcfIngestOptions,
-    capsule: &mut WarpCapsuleData,
-    run: &mut SampleCallabilityRun,
-) -> Result<(), CoreError> {
-    let parsed = parse_sample_token(tok, &line.format)?;
-    let fields = if let Some(remap) = &line.site.old_to_new_allele {
-        parsed.remap_allele_order(remap, line.site.effective_total_alts)
-    } else {
-        parsed
-    };
-    let has_spanning_star = line
-        .site
-        .precomputed_alts
-        .iter()
-        .any(|a| a.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) || a.is_sym_sv);
-    let spans_before = capsule.spanning_deletions.len();
-    apply_site_to_sample(&line.site, &fields, options, true, capsule)?;
-    let emitted_spanning = capsule.spanning_deletions.len() > spans_before;
-    let is_called_non_spanning_alt = !has_spanning_star
-        && !emitted_spanning
-        && line.site.info_end.is_none()
-        && options.partition == PartitionKind::GermlineDiploid
-        && !line.site.info_somatic
-        && !fields.somatic_flag
-        && !line.site.is_mito
-        && fields.gt.called_ploidy() > 0
-        && !fields.gt.is_hom_ref();
-    if is_called_non_spanning_alt {
-        let effective_dp = if fields.dp > 0 {
-            fields.dp
-        } else {
-            line.site.info_dp.unwrap_or(0)
+    /// Adds the line to `list`, unless it is a reference block, which capsules keep themselves.
+    pub(super) fn list_in(&mut self, list: &mut SiteListBuilder) -> Result<(), CoreError> {
+        if !self.site.is_block_record() {
+            let site = self.site.listed(self.phased_ref);
+            self.listed = Some(list.push(Some(&site))?);
+        }
+        Ok(())
+    }
+
+    /// Notes the genotype of `tok` and the records from `first_record` on, which it produced, in
+    /// the capsule. Plain calls of the usual hom-ref genotype are left out.
+    fn note_site_call(
+        &self,
+        tok: Option<&str>,
+        first_record: usize,
+        capsule: &mut WarpCapsuleData,
+    ) -> Result<(), CoreError> {
+        let (Some(line), Some(tok), Some(calls)) = (self.listed, tok, &mut capsule.site_calls)
+        else {
+            return Ok(());
         };
-        let raw_band = CallabilityBand::from_gq_dp(
-            fields.gq,
-            fields.min_dp.unwrap_or(effective_dp),
-            options.min_dp,
-        );
-        let band = normalize_band_for_profile(raw_band, options.storage_profile);
-        try_bridge_active_run(&line.site, band, effective_dp, fields.gq, capsule, run);
-    } else if !fields.gt.is_hom_ref() {
-        run.band = None;
-    }
-    Ok(())
-}
-
-/// Fast zero-allocation handler for `./.` missing calls, pure `0/0` hom-ref calls, and standard
-/// diploid biallelic ALT calls (`0/1`, `1/0`, `1/1`, `0|1`, `1|0`, `1|1`).
-pub(super) fn try_fast_sample(
-    line: &ParsedBulkLine<'_>,
-    tok: &str,
-    options: &VcfIngestOptions,
-    capsule: &mut WarpCapsuleData,
-    run: &mut SampleCallabilityRun,
-) -> bool {
-    let Some(gt_idx) = line.format.gt else {
-        return false;
-    };
-    let gt_only = options.storage_profile.is_gt_only();
-    let mut geno_tok = "";
-    let mut qual_tok = "";
-    let mut depth_tok = "";
-    let mut min_depth_tok = "";
-    let mut allelic_depth_tok = "";
-    let mut pl_tok = "";
-    let mut local_alts_tok = "";
-    let mut local_depths_tok = "";
-    let mut fast_alt_gt = None;
-
-    for (idx, field) in tok.split(':').enumerate() {
-        if idx == gt_idx {
-            geno_tok = field;
-            if is_missing_gt_tok(geno_tok) {
-                run.band = None;
-                return true;
-            }
-            if !is_hom_ref_gt_tok(geno_tok) {
-                if !line.fast_alt_eligible {
-                    return false;
-                }
-                let Some(gt) = parse_fast_biallelic_alt_gt(geno_tok) else {
-                    return false;
-                };
-                fast_alt_gt = Some(gt);
-                if gt_only {
-                    break;
-                }
-            }
-        } else if Some(idx) == line.format.gq {
-            qual_tok = field;
-        } else if Some(idx) == line.format.dp {
-            depth_tok = field;
-        } else if Some(idx) == line.format.min_dp {
-            min_depth_tok = field;
-        } else if !gt_only && Some(idx) == line.format.ad {
-            allelic_depth_tok = field;
-        } else if !gt_only && Some(idx) == line.format.pl {
-            pl_tok = field;
-        } else if !gt_only && Some(idx) == line.format.laa {
-            local_alts_tok = field;
-        } else if !gt_only && Some(idx) == line.format.lad {
-            local_depths_tok = field;
+        let text = self.format.gt.map_or(".", |at| {
+            tok.split(':')
+                .nth(at)
+                .filter(|gt| !gt.is_empty())
+                .unwrap_or(".")
+        });
+        let new = capsule.records.get(first_record..).unwrap_or_default();
+        if new.is_empty() && text == usual_ref(self.phased_ref) {
+            return Ok(());
         }
-        if !geno_tok.is_empty() {
-            let stop_idx = if fast_alt_gt.is_some() {
-                line.format.max_fast_alt_idx
-            } else if gt_only {
-                line.format.max_fast_gt_only_idx
-            } else {
-                line.format.max_fast_idx
-            };
-            if idx >= stop_idx {
-                break;
+        let mut gt = parse_gt_str(text)?;
+        if let Some(remap) = &self.site.old_to_new_allele {
+            for allele in gt.alleles.iter_mut().flatten() {
+                *allele = remap.get(usize::from(*allele)).copied().unwrap_or(*allele);
             }
         }
+        let records: Vec<u16> = new.iter().map(|r| r.source_alt_index).collect();
+        calls.push(line, &gt, &records)
     }
 
-    if let Some(gt) = fast_alt_gt {
-        return emit_fast_biallelic_alt(
-            &line.site,
-            FastAltTokens {
-                gt,
-                gq: qual_tok,
-                dp: depth_tok,
-                min_dp: min_depth_tok,
-                ad: allelic_depth_tok,
-                pl: pl_tok,
-            },
-            options,
-            capsule,
-            run,
-        );
-    }
-    if geno_tok.is_empty() || !is_hom_ref_gt_tok(geno_tok) {
-        return false;
-    }
-    emit_fast_hom_ref(
-        &line.site,
-        qual_tok,
-        depth_tok,
-        min_depth_tok,
-        allelic_depth_tok,
-        local_alts_tok,
-        local_depths_tok,
-        options,
-        capsule,
-        run,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_fast_hom_ref(
-    site: &SiteContext,
-    qual_tok: &str,
-    depth_tok: &str,
-    min_depth_tok: &str,
-    allelic_depth_tok: &str,
-    local_alts_tok: &str,
-    local_depths_tok: &str,
-    options: &VcfIngestOptions,
-    capsule: &mut WarpCapsuleData,
-    run: &mut SampleCallabilityRun,
-) -> bool {
-    let dp = parse_u32_opt(depth_tok).unwrap_or(0);
-    let effective_dp = if dp > 0 {
-        dp
-    } else {
-        site.info_dp.unwrap_or(0)
-    };
-    let min_dp = parse_u32_opt(min_depth_tok).unwrap_or(effective_dp);
-    let gq = parse_u8_clamped(qual_tok);
-
-    if !options.storage_profile.is_gt_only() {
-        if !allelic_depth_tok.is_empty()
-            && allelic_depth_tok != "."
-            && ad_has_alt_witness(allelic_depth_tok, effective_dp)
+    /// Prepares a line in compact form for [`process_batch`].
+    pub(super) fn index_listed_cells(&mut self) {
+        if let (SampleCells::Listed { cells, .. }, Some(sparse)) = (&self.samples, &mut self.sparse)
         {
-            return false;
-        }
-        if (!local_alts_tok.is_empty() && local_alts_tok != ".")
-            && (!local_depths_tok.is_empty() && local_depths_tok != ".")
-            && ad_has_alt_witness(local_depths_tok, effective_dp)
-        {
-            return false;
+            sparse.others = cells.iter().map(|c| c.sample).collect();
         }
     }
-
-    let band = normalize_band_for_profile(
-        CallabilityBand::from_gq_dp(gq, min_dp, options.min_dp),
-        options.storage_profile,
-    );
-    if band == CallabilityBand::Band0Uncallable {
-        run.band = None;
-        return true;
-    }
-    push_or_extend_run(site, band, min_dp, gq, capsule, run);
-    true
 }
 
-pub(super) fn is_missing_gt_tok(gt: &str) -> bool {
-    matches!(gt, "." | "./." | ".|.")
-}
-
-pub(super) fn is_hom_ref_gt_tok(gt: &str) -> bool {
-    matches!(gt, "0/0" | "0|0" | "0")
-}
-
-fn ad_has_alt_witness(ad_csv: &str, dp: u32) -> bool {
-    for tok in ad_csv.split(',').skip(1) {
-        if let Some(ad_alt) = parse_u32_opt(tok)
-            && (ad_alt >= 2 || compute_vaf_bps(ad_alt, dp) >= 300)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn stage_bulk_line<'a>(
-    line: &'a str,
+/// Parses a batch of lines: contig and ordering state sequentially, everything else in parallel.
+pub(super) fn parse_batch<'a>(
+    lines: &'a [NumberedLine],
+    ctx: LineContext<'_>,
     state: &mut IngestStreamState,
     contigs: &mut ContigRegistry,
-) -> Result<StagedBulkLine<'a>, CoreError> {
-    let mut cols = line.splitn(10, '\t');
-    let chrom = next_col(&mut cols, "CHROM")?;
-    let pos_str = next_col(&mut cols, "POS")?;
-    let id_str = next_col(&mut cols, "ID")?;
-    let ref_str = next_col(&mut cols, "REF")?;
-    let alt_str = next_col(&mut cols, "ALT")?;
-    let qual_str = next_col(&mut cols, "QUAL")?;
-    let filter_str = next_col(&mut cols, "FILTER")?;
-    let info_str = next_col(&mut cols, "INFO")?;
-    let format_str = cols.next();
-    let sample_tail = cols.next();
+) -> Result<Vec<ParsedLine<'a>>, CoreError> {
+    let mut staged = Vec::with_capacity(lines.len());
+    for line in lines {
+        let item = stage_line(&line.text, state, contigs)
+            .map_err(|e| at_line(e, ctx.unit, line.number))?;
+        staged.push((line.number, item));
+    }
+    let mut parsed = staged
+        .into_par_iter()
+        .map(|(number, item)| {
+            finish_line(number, item, ctx).map_err(|e| at_line(e, ctx.unit, number))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for line in &mut parsed {
+        state.note_call_positions(&mut line.site);
+    }
+    Ok(parsed)
+}
 
-    let contig = contigs.register(chrom)?;
-    let is_mito = contigs.is_mitochondrial(contig);
-    let pos_1based: u32 = pos_str
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("VCF POS '{pos_str}': {e}")))?;
-    let pos_0based = pos_1based.saturating_sub(1);
-    let ref_bases = ref_str.as_bytes().to_ascii_uppercase();
-    let alts: Vec<String> = if alt_str.is_empty() || alt_str == "." {
-        Vec::new()
-    } else {
-        alt_str.split(',').map(str::to_owned).collect()
-    };
-    let (real_alts, gvcf_non_ref, old_to_new_allele, effective_total_alts) =
-        partition_gvcf_alts(&alts)?;
-    let (line_tag, site_ordinal) = state.tag_for_locus(contig, pos_0based, real_alts.len());
-
-    let filter: Vec<String> = if filter_str.is_empty() || filter_str == "." {
-        Vec::new()
-    } else if filter_str == "PASS" {
-        vec!["PASS".to_owned()]
-    } else {
-        filter_str.split(';').map(str::to_owned).collect()
-    };
-    let record_id = (!id_str.is_empty() && id_str != ".").then(|| id_str.to_owned());
-    let qual = (!qual_str.is_empty() && qual_str != ".")
-        .then(|| qual_str.parse::<f32>().ok())
-        .flatten();
-
-    let site = SiteContext {
-        contig,
-        pos_0based,
-        site_ordinal,
-        ref_bases,
-        alts,
-        real_alts,
-        precomputed_alts: Vec::new(),
-        gvcf_non_ref,
-        old_to_new_allele,
-        effective_total_alts,
-        line_tag,
-        filter,
-        record_id,
-        qual,
-        info_end: None,
-        info_dp: None,
-        info_svlen: None,
-        info_af: None,
-        info_svtype: None,
-        info_svclaim: None,
-        info_somatic: false,
-        info_m5mc: None,
-        info_m5hmc: None,
-        info_ext_tags: Vec::new(),
-        is_mito,
-    };
-
-    Ok(StagedBulkLine {
-        site,
+fn finish_line<'a>(
+    number: u64,
+    staged: StagedLine<'a>,
+    ctx: LineContext<'_>,
+) -> Result<ParsedLine<'a>, CoreError> {
+    let StagedLine {
+        mut site,
         info_str,
         format_str,
         sample_tail,
-    })
-}
+    } = staged;
+    let options = ctx.options;
+    parse_raw_info(info_str, options.strip_cohort_info, ctx.header, &mut site)?;
+    precompute_site_alts(&mut site, options)?;
 
-fn finish_staged_line<'a>(
-    staged: StagedBulkLine<'a>,
-    options: &VcfIngestOptions,
-    expected_samples: usize,
-) -> Result<ParsedBulkLine<'a>, CoreError> {
-    let mut site = staged.site;
-    parse_raw_info(staged.info_str, options.strip_cohort_info, &mut site);
-    site.precomputed_alts = precompute_site_alts(&site, options)?;
-
-    let format = staged.format_str.map_or_else(FormatLayout::default, |f| {
-        FormatLayout::parse(f, options.strip_cohort_info)
-    });
-    let mut samples = Vec::with_capacity(expected_samples);
-    if let Some(tail) = staged.sample_tail {
-        samples.extend(tail.split('\t'));
-    }
-
-    let only_ref_alt = site.alts.is_empty()
-        || site
-            .alts
-            .iter()
-            .all(|a| is_gvcf_symbolic_alt(a) || a == ".");
-    let fast_eligible = !only_ref_alt
+    let format = format_str.map_or_else(
+        || Ok(FormatLayout::default()),
+        |f| FormatLayout::parse(f, options.strip_cohort_info, ctx.header),
+    )?;
+    let expected = ctx.header.sample_count;
+    let fast_eligible = !site.is_reference_only()
         && options.partition == PartitionKind::GermlineDiploid
         && !site.info_somatic
         && !site.is_mito
@@ -531,18 +202,333 @@ fn finish_staged_line<'a>(
         && site.info_m5hmc.is_none()
         && !format.has_special_flags
         && site.old_to_new_allele.is_none();
-    let fast_alt_eligible = is_fast_alt_eligible(fast_eligible, &site, &format, options);
-
-    Ok(ParsedBulkLine {
+    let fast_alt_eligible = fast_eligible && is_fast_alt_eligible(&site, &format, options);
+    let gt_only = fast_eligible && format.gt == Some(0) && format.keys == 1;
+    if gt_only
+        && ctx.list_cells
+        && let Some(tail) = sample_tail
+        && let Some((samples, sparse)) = list_cells(&site, tail, expected, options)?
+    {
+        return Ok(ParsedLine {
+            number,
+            site,
+            info: info_str,
+            format,
+            sparse: Some(sparse),
+            samples,
+            fast_eligible,
+            fast_alt_eligible,
+            phased_ref: false,
+            listed: None,
+        });
+    }
+    let fixed = sample_tail
+        .filter(|_| gt_only)
+        .and_then(|tail| Some((tail, scan_fixed_cells(tail, expected)?)));
+    let (samples, sparse) = if let Some((tail, (others, phased))) = fixed {
+        let ploidy = ploidy_override(&site, 2)?;
+        let evidence = RefEvidence::new(None, site.info_dp, ploidy, options).with_phased(phased);
+        let sparse = SparseLine { evidence, others };
+        (SampleCells::Fixed(tail), Some(sparse))
+    } else {
+        let mut cells = Vec::with_capacity(expected);
+        if let Some(tail) = sample_tail {
+            cells.extend(tail.split('\t'));
+        }
+        if cells.len() != expected {
+            return Err(CoreError::Codec(format!(
+                "{} sample columns, but the header names {expected}",
+                cells.len()
+            )));
+        }
+        (SampleCells::Split(cells), None)
+    };
+    let phased_ref = ctx.list_sites && usual_phase(&samples, sparse.as_ref());
+    Ok(ParsedLine {
+        number,
         site,
+        info: info_str,
         format,
+        sparse,
         samples,
         fast_eligible,
         fast_alt_eligible,
+        phased_ref,
+        listed: None,
     })
 }
 
-fn next_col<'a>(cols: &mut std::str::SplitN<'a, char>, name: &str) -> Result<&'a str, CoreError> {
-    cols.next()
-        .ok_or_else(|| CoreError::Codec(format!("VCF line missing {name}")))
+const fn usual_ref(phased: bool) -> &'static str {
+    if phased { "0|0" } else { "0/0" }
 }
+
+/// Whether the plain hom-ref cells of a line, as far as they are not listed in `sparse`, are `0|0`.
+fn usual_phase(samples: &SampleCells<'_>, sparse: Option<&SparseLine>) -> bool {
+    match (samples, sparse) {
+        (_, Some(sparse)) => sparse.evidence.is_phased(),
+        (SampleCells::Split(cells), None) => {
+            let count = |gt: &str| cells.iter().filter(|c| c.starts_with(gt)).count();
+            count("0|0") > count("0/0")
+        }
+        _ => false,
+    }
+}
+
+/// Compact cells of a line whose plain diploid calls follow the standard ploidy and pass every
+/// quality filter; `None` for all other lines.
+fn list_cells(
+    site: &SiteContext,
+    tail: &str,
+    expected: usize,
+    options: &VcfIngestOptions,
+) -> Result<Option<(SampleCells<'static>, SparseLine)>, CoreError> {
+    let ploidy = ploidy_override(site, 2)?;
+    let evidence = RefEvidence::new(None, site.info_dp, ploidy, options);
+    if ploidy.is_some() || site.gvcf_non_ref.is_some() || !evidence.is_high_pass() {
+        return Ok(None);
+    }
+    let Some((cells, ref_phased)) = scan_gt_cells(tail, expected, site.alts.len()) else {
+        return Ok(None);
+    };
+    let sparse = SparseLine {
+        evidence: evidence.with_phased(ref_phased),
+        others: Vec::new(),
+    };
+    Ok(Some((SampleCells::Listed { cells, ref_phased }, sparse)))
+}
+
+/// Applies `lines` to one sample, as [`process_batch`] does for all of them.
+pub(super) fn process_one_sample(
+    lines: &[ParsedLine<'_>],
+    ctx: LineContext<'_>,
+    sample: usize,
+    capsule: &mut WarpCapsuleData,
+    run: &mut CallabilityRun,
+) -> Result<(), CoreError> {
+    let mode = EmitMode {
+        options: ctx.options,
+        collapse_hom_ref: true,
+    };
+    let mut sink = SampleSink { capsule, run };
+    for line in lines {
+        process_sample(line, line.samples.get(sample), mode, &mut sink)
+            .map_err(|e| at_line(e, ctx.unit, line.number))?;
+    }
+    Ok(())
+}
+
+/// Converts `lines` into every sample's capsule and run state.
+pub(super) fn process_batch(
+    lines: &[ParsedLine<'_>],
+    ctx: LineContext<'_>,
+    collapse_hom_ref: bool,
+    capsules: &mut [(String, WarpCapsuleData)],
+    run_states: &mut [CallabilityRun],
+) -> Result<(), CoreError> {
+    let mode = EmitMode {
+        options: ctx.options,
+        collapse_hom_ref,
+    };
+    let plan = RefPlan::new(lines, run_states.first().is_some_and(|r| r.bridge));
+    capsules
+        .par_chunks_mut(SAMPLE_CHUNK_SIZE)
+        .zip(run_states.par_chunks_mut(SAMPLE_CHUNK_SIZE))
+        .enumerate()
+        .try_for_each(|(chunk_idx, (cap_chunk, run_chunk))| {
+            let base = chunk_idx.saturating_mul(SAMPLE_CHUNK_SIZE);
+            // Lines applied so far, per sample. Skipped lines are hom-ref for that sample.
+            let count = cap_chunk.len();
+            let mut done = vec![0_usize; count];
+            for (idx, line) in lines.iter().enumerate() {
+                let mut apply = |sample: usize| {
+                    let offset = sample.saturating_sub(base);
+                    let (Some((name, capsule)), Some(run), Some(done)) = (
+                        cap_chunk.get_mut(offset),
+                        run_chunk.get_mut(offset),
+                        done.get_mut(offset),
+                    ) else {
+                        return Ok(());
+                    };
+                    plan.extend(lines, *done..idx, capsule, run);
+                    *done = idx.saturating_add(1);
+                    let tok = line.samples.get(sample);
+                    let first_record = capsule.records.len();
+                    let mut sink = SampleSink { capsule, run };
+                    process_sample(line, tok, mode, &mut sink)
+                        .and_then(|()| line.note_site_call(tok, first_record, capsule))
+                        .map_err(|e| {
+                            at_line(e, &format!("{} {}, sample", ctx.unit, line.number), name)
+                        })
+                };
+                let samples = base..base.saturating_add(count);
+                match &line.sparse {
+                    Some(sparse) if collapse_hom_ref => {
+                        let index = |s: &u32| usize::try_from(*s).unwrap_or(usize::MAX);
+                        let from = sparse.others.partition_point(|s| index(s) < samples.start);
+                        let others = sparse.others.iter().skip(from).map(index);
+                        others
+                            .take_while(|s| *s < samples.end)
+                            .try_for_each(&mut apply)?;
+                    }
+                    _ => samples.into_iter().try_for_each(&mut apply)?,
+                }
+            }
+            for (((_, capsule), run), done) in cap_chunk.iter_mut().zip(run_chunk).zip(done) {
+                plan.extend(lines, done..lines.len(), capsule, run);
+            }
+            Ok(())
+        })
+}
+
+fn process_sample(
+    line: &ParsedLine<'_>,
+    tok: Option<&str>,
+    mode: EmitMode<'_>,
+    sink: &mut SampleSink<'_>,
+) -> Result<(), CoreError> {
+    // A sites-only file has one placeholder capsule and no genotype columns.
+    let Some(tok) = tok else {
+        return apply_site_to_sample(&line.site, &SampleFields::missing_call(), mode, sink);
+    };
+    if mode.collapse_hom_ref && line.fast_eligible && try_fast_sample(line, tok, mode, sink)? {
+        return Ok(());
+    }
+    process_full_sample(line, tok, mode, sink)
+}
+
+fn process_full_sample(
+    line: &ParsedLine<'_>,
+    tok: &str,
+    mode: EmitMode<'_>,
+    sink: &mut SampleSink<'_>,
+) -> Result<(), CoreError> {
+    let site = &line.site;
+    let mut fields = parse_sample_token(tok, &line.format)?;
+    let allele_count = site.alts.len();
+    let too_large = |a: &u16| usize::from(*a) > allele_count;
+    if let Some(bad) = fields.gt.alleles.iter().flatten().find(|a| too_large(a)) {
+        return Err(CoreError::Codec(format!(
+            "genotype allele {bad} exceeds the {allele_count} ALT alleles"
+        )));
+    }
+    if line.format.dp.is_none() {
+        fields.dp = site.info_dp;
+    }
+    if let Some(remap) = &site.old_to_new_allele {
+        fields.remap_alleles(remap)?;
+    }
+    apply_site_to_sample(site, &fields, mode, sink)
+}
+
+/// Raw values of the `FORMAT` fields the fast paths use.
+#[derive(Default)]
+struct FastTokens<'a> {
+    gt: &'a str,
+    gq: &'a str,
+    dp: &'a str,
+    min_dp: &'a str,
+    ad: &'a str,
+    pl: &'a str,
+}
+
+/// Handles no-calls, hom-ref calls, and biallelic ALT calls without building [`SampleFields`].
+///
+/// Returns `Ok(false)`, leaving `sink` untouched, when the sample needs the full parser.
+fn try_fast_sample(
+    line: &ParsedLine<'_>,
+    tok: &str,
+    mode: EmitMode<'_>,
+    sink: &mut SampleSink<'_>,
+) -> Result<bool, CoreError> {
+    let format = &line.format;
+    let site = &line.site;
+    if format.gt != Some(0) {
+        return Ok(false);
+    }
+    let gt_only = mode.options.storage_profile.is_gt_only();
+    let mut tokens = FastTokens::default();
+    if format.keys == 1 {
+        tokens.gt = tok;
+    } else {
+        let mut count = 0_usize;
+        for (idx, field) in tok.split(':').enumerate() {
+            count = idx.saturating_add(1);
+            let slot = match Some(idx) {
+                i if i == format.gt => &mut tokens.gt,
+                i if i == format.gq => &mut tokens.gq,
+                i if i == format.dp => &mut tokens.dp,
+                i if i == format.min_dp => &mut tokens.min_dp,
+                i if i == format.ad => &mut tokens.ad,
+                i if i == format.pl => &mut tokens.pl,
+                _ => continue,
+            };
+            *slot = field;
+        }
+        if count > format.keys {
+            return Ok(false);
+        }
+    }
+
+    let hom_ref_copies = match tokens.gt {
+        "." | "./." | ".|." => {
+            let phased = tokens.gt == ".|.";
+            sink.run.no_call(site, phased, sink.capsule);
+            return Ok(true);
+        }
+        "0/0" | "0|0" => 2,
+        "0" => 1,
+        gt => {
+            let Some(gt) = parse_fast_biallelic_alt_gt(gt).filter(|_| line.fast_alt_eligible)
+            else {
+                return Ok(false);
+            };
+            let fast = FastAltTokens {
+                gt,
+                gq: tokens.gq,
+                dp: tokens.dp,
+                min_dp: tokens.min_dp,
+                ad: tokens.ad,
+                pl: tokens.pl,
+            };
+            return emit_fast_biallelic_alt(site, format, &fast, mode.options, sink);
+        }
+    };
+    if !gt_only && (!format.has_no_extra_tags || has_alt_witness(tokens.ad, tokens.dp)?) {
+        return Ok(false);
+    }
+    let dp = if format.dp.is_none() {
+        site.info_dp
+    } else {
+        parse_u32_opt("FORMAT/DP", tokens.dp)?
+    };
+    let min_dp = parse_u32_opt("FORMAT/MIN_DP", tokens.min_dp)?.or(dp);
+    let evidence = RefEvidence::new(
+        parse_gq(tokens.gq)?,
+        min_dp,
+        ploidy_override(site, hom_ref_copies)?,
+        mode.options,
+    )
+    .with_phased(tokens.gt == "0|0");
+    sink.run.push_call(site, evidence, sink.capsule, |_| false);
+    Ok(true)
+}
+
+/// `true` when `AD` may support an alternate allele, so the full parser must decide.
+fn has_alt_witness(ad: &str, dp: &str) -> Result<bool, CoreError> {
+    let mut alts = ad.split(',');
+    if ad.is_empty() || ad == "." {
+        return Ok(false);
+    }
+    parse_u32_opt("FORMAT/AD", alts.next().unwrap_or(""))?;
+    let dp = parse_u32_opt("FORMAT/DP", dp)?;
+    for tok in alts {
+        if parse_u32_opt("FORMAT/AD", tok)?.is_some_and(|d| is_witness_depth(d, dp)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+#[path = "bulk_tests.rs"]
+mod tests;

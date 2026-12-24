@@ -35,6 +35,13 @@ pub(crate) struct StagedStripeCompaction {
     pub(crate) removed_windows: Vec<WindowId>,
 }
 
+impl StagedStripeCompaction {
+    fn changed_windows(&self) -> impl Iterator<Item = WindowId> + '_ {
+        let uploaded = self.uploaded_tiles.iter().map(|&(window, _)| window);
+        uploaded.chain(self.removed_windows.iter().copied())
+    }
+}
+
 pub(crate) struct BuiltAnnotation {
     reference: AnnotationTableRef,
     table: Arc<AlleleAnnotationTable>,
@@ -157,6 +164,9 @@ impl WarptileEngine {
             vectors.insert(comp.stripe, comp.purged_vector.clone());
             dirty_vectors.insert(comp.stripe);
             dirty.touched_stripes.insert(comp.stripe);
+            for window in comp.changed_windows() {
+                parts.clear_window_summary(window, &mut dirty);
+            }
             for &window in &comp.removed_windows {
                 parts.set_tile_stripe(window, comp.stripe, None, &mut dirty);
             }

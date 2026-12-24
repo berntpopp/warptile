@@ -208,9 +208,11 @@ that subject to fail closed with `CoreError::CryptoShredded`.
 ## 4. Metadata Section & Header Deduplication
 
 After stripping the 12-byte `(callset_id, METADATA_SECTION_ID)` prefix, the
-metadata plaintext holds (`METADATA_VERSION = 1`):
+metadata plaintext holds (`METADATA_VERSION = 1`, or `2` with site calls, Section 4.1):
 
 `version: u8 (1) | mode: u8 (0=LosslessClinical, 1=QuantizedBiobank) | partition: u8 (0=GermlineDiploid, 1=SomaticDisjoint) | CallsetProvenanceDiff | spanning_total: varint u64 | witness_total: varint u64`
+
+Version `2` appends the site calls. Capsules without them are written as version `1`.
 
 Shared VCF header templates (`VcfHeaderTemplate`) are deduplicated across
 callsets by 32-byte SHA-256 in `HeaderTemplateStore` (`header_store.rs`,
@@ -220,6 +222,53 @@ CRC32). `reconstruct_header` merges the template with `CallsetProvenanceDiff`
 same lines in the same order as the source header, including its one sample
 column. Line endings become `\n`, so CRLF or a missing final newline is not kept
 and the output is not guaranteed to be byte-identical.
+
+### 4.1 Site Calls & Shared Site List
+
+A bulk load stores hom-ref calls as runs, which do not tell the source lines apart.
+Its source lines are stored once in a site list, and each capsule holds the calls of
+its sample by line number (`site_calls.rs`, encrypted with the rest of the capsule):
+
+`list_id: u64 | lines: u32 | stream: length-prefixed bytes`
+
+A line without an entry has its usual hom-ref genotype (`0/0` or `0|0`, given by the
+list). All numbers in the stream are varint. Each entry starts with `v`:
+
+- `v & 3` is `0` (haploid), `1` (unphased diploid) or `2` (phased diploid):
+  `v >> 3` is the genotype and `v & 4` says that a record list follows. Alleles are
+  numbered `. = 0`, `REF = 1`, `ALT n = n + 1`. A pair `(a, b)` is `a*a + a + b` if
+  `a >= b`, else `b*b + a`.
+- `v == 3`: any other genotype, written in full, always with a record list.
+- `v & 3 == 3`, `v >> 2 = n > 0`: the previous entry also applies to the next `n`
+  lines, without records.
+
+All but repeats continue with the lines skipped since the previous entry, the full
+genotype if any, and the record list if any (count, then the `ALT` number of each
+record of the capsule that the line produced). Without a list there is one record per
+distinct `ALT` of the genotype, ascending.
+
+The site list is `warptile_meta/site_lists/<list_id as 16 hex digits>.wslt`
+(`site_list.rs`, integers little-endian):
+
+- `WSLT\x01\x00\x00\x00 | header_len: u32 | header_crc32: u32 | header | blocks`
+- Header: `list_id: u64 | lines: u32 | callset count: varint`, then per callset the
+  varint difference to the previous identifier, ascending.
+- Block: `lines: u32 | raw_len: u32 | packed_len: u32 | packed_crc32: u32 | packed`,
+  a Zstd frame of `numbers_len: u32 | numbers | text`.
+- Numbers of a line: `flags: u8`, contig `u16` (if `0x40`), varint difference to the
+  previous `POS` in the block (`0` at its start and after a contig change), varint
+  `ALT` count, `QUAL` `f32` (if `0x08`), varint `INFO/END` (if `0x20`). Flag `0x02`:
+  the usual genotype is `0|0`.
+- Text of a line: `REF`, each `ALT`, `ID` (if `0x04`), `FILTER` (if `0x10`), each
+  ended by a line feed.
+- An allele that no remaining subject carries is erased when subjects are shredded,
+  deleted or replaced: its `ALT` becomes empty. The same holds for `*`. A line that is
+  left with `*` only loses its `ID` and `END`, and a line without `ALT`s is reduced to
+  flag `0x01`. Lines keep their numbers.
+
+gVCF reference blocks are not listed; they stay blocks of the capsule. A list is
+removed with the last active callset that refers to it. Depth and quality of a listed
+hom-ref call are not stored per line, so exports give them as missing.
 
 ## 5. Seekable Contig Group Payloads & `GT_FLAG_OTHER_ALT`
 
@@ -263,18 +312,19 @@ Plaintext layout inside each contig group (`group.rs`, `record_codec.rs`,
        `GT` (`ploidy` varint, `allele + 1` varints with `0 = missing`,
        `phased: u8`), `PhaseInfo` (`2-bit` flags, optional `PS` varint, `PSL`
        and `PSO` `u32` varint lists), `FILTER` string list, `gq (u8)`,
-       `dp (varint u32)`, 9-bit `presence` varint (`bit 0: alt_depth`,
+       `dp (varint u32)`, 11-bit `presence` varint (`bit 0: alt_depth`,
        `bit 1: somatic_vaf`, `bit 2: heteroplasmy`, `bit 3: LocalAlleleProjection`
        `LAA`/`LAD`/`LPL` + `residual_pl`, `bit 4: record_id`,
        `bit 5: qual (f32)`, `bit 6: m5mc (u8)`, `bit 7: m5hmc (u8)`,
-       `bit 8: ploidy_override (u8 ∈ 0..=2)`), `source_alt_index (varint u16)`,
+       `bit 8: ploidy_override (u8 ∈ 0..=2)`; `bit 9: GQ missing`,
+       `bit 10: DP missing`, both without a value), `source_alt_index (varint u16)`,
        and typed `ext_tags` sidecar.
      - **Quantized Biobank (`CapsuleMode::QuantizedBiobank`)**: fixed 7-byte
        `PackedQuality` (`PACKED_QUALITY_BYTES = 7`, `QUALITY_BYTES = 6`):
 
 | Byte | Content |
 | --- | --- |
-| `0` | bits `4..8`: `gq_bin (0..=15)` into `GQ_BIN_FLOORS = [0,1,3,5,8,10,13,15,20,25,30,40,50,60,80,99]`; bits `0..4`: reserved (`0`, non-zero rejected) |
+| `0` | bits `4..8`: `gq_bin (0..=15)` into `GQ_BIN_FLOORS = [0,1,3,5,8,10,13,15,20,25,30,40,50,60,80,99]`; bits `0..3`: `GQ`, `DP`, `AD` missing in the source (`0` in files written before the bits existed); bit `3`: reserved (`0`, non-zero rejected) |
 | `1` | saturating read depth `dp (0..=255)` |
 | `2..4` | `vaf` scaled to `0..=65535` (`u16 LE`, from `alt_depth` or `LAD[1]` over `dp`) |
 | `4..6` | hom-ref local likelihood `LPL[0]` (`u16 LE`, `0` if absent) |
@@ -331,7 +381,8 @@ values per byte, even index in the low half, and unused bits must be `0`.
    reference blocks, spanning deletions and witnesses. `gflags`, others must be `0`:
    `0x01` positions ascend, `0x02` at most one coordinate system, `0x04` explicit
    UIDs present, `0x08` all records share `AlleleFlags`, `0x10` reference blocks
-   ascend without overlap.
+   ascend without overlap, `0x20` reference blocks carry attributes, `0x40`
+   some reference blocks are made of listed calls (Section 4.1).
 2. `varint count` × 24-byte coordinate digests, then `varint count` × payload
    dictionary entries: `1 | bytes REF | bytes ALT`;
    `2 | varint n | n × (varint node, u8 reverse)`;
@@ -358,7 +409,14 @@ values per byte, even index in the low half, and unused bits must be `0`.
    `ceil(count / 4)` bytes of 2-bit bands (lowest bits first). Lossless mode adds a
    `lane` of varint `min_dp` and `count` bytes `min_gq`. Quantized mode does not
    store them, and a reader reports `(min_dp, min_gq)` = `(0, 0)`, `(1, 1)`,
-   `(1, 20)`, `(1, 30)` for bands `0..=3`.
+   `(1, 20)`, `(1, 30)` for bands `0..=3`. If `0x20`, a `lane` of attribute bytes
+   follows: a single byte for all blocks, or one per block. Bits `0..=2` say that `GQ`,
+   `DP`, `AD` were missing in the source, bits `3..=4` hold the called copies plus one
+   (`0` leaves ploidy to the karyotype), bit `5` is `sites_only`, bit `6` says
+   that the genotypes behind the block are phased, bit `7` that the called copy of a
+   half-call is written first (`0/.`). If `0x40`, a second such `lane` holds `1` for
+   blocks made of calls listed in the site calls and `0` for source blocks. A `sites_only` block bridges consecutive called records of a cohort file: only
+   its first and last positions are known to be called.
 6. Spanning deletions and witnesses, encoded as in version 1 without a length.
 
 #### 5.3.1 Lossless Record Lanes
@@ -379,7 +437,8 @@ Then in order:
 - `n` bytes `GQ`, then a `lane` of varint `DP`;
 - `source_alt_index`: one varint if `0x10`, else a `lane`;
 - presence mask: one varint if `0x08`, else a `lane`. Bits `0..=8` are those of
-  version 1 and bit `9` marks `ext_tags`;
+  version 1, bit `9` marks `ext_tags`, and bits `10` and `11`, which have no value lane,
+  say that `GQ` and `DP` were missing in the source (stored as `0`);
 - for each bit set in any record, in bit order, a `lane` with the values of the
   records that have it, encoded as in version 1.
 
@@ -390,11 +449,18 @@ One `ext_tags` value is varint count × (`str` key, u8 type, value) with types
 #### 5.3.2 Quantized Record Lanes
 
 `qflags u8`: `0x01` every `LPL` is `0`, `0x02` every `LPL` fits a byte, `0x04` VAF
-exceptions present. Then `n` bytes `GT` (byte `6` of `PackedQuality`), a nibble lane
-of GQ bins, `n` bytes `DP`, `n` bytes `AD`, the exceptions if `0x04` (varint count ×
+exceptions present, `0x08` missing values present. Then `n` bytes `GT` (byte `6` of `PackedQuality`), a nibble lane
+of GQ bins, `n` bytes `DP`, if `0x08` a nibble lane with bits `0..=2` for a missing `GQ`,
+`DP`, `AD`, `n` bytes `AD`, the exceptions if `0x04` (varint count ×
 (varint index delta, u16 VAF)), and `LPL` low bytes and high bytes as far as the
 flags require (`n` bytes each). Without an exception,
 `VAF = (min(AD, DP) * 65535 + DP / 2) / DP` in integer division, `0` if `DP = 0`.
+
+#### 5.3.3 Missing Quality
+
+A missing `GQ`, `DP` or `AD` is stored as `0` plus its missing bit, never as a plain `0`. Files
+written before these bits existed have them all `0`, so a missing value in such a file reads as a
+reported `0`. Readers that do not know the bits reject the file.
 
 ### 5.4 Decode Limits
 

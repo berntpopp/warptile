@@ -89,6 +89,7 @@ fn snv_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -553,6 +554,7 @@ async fn header_dedup_delete_reingest_and_mappability_qc() {
         band: CallabilityBand::Band3HighPass,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     });
     eng.ingest_callset(c2).await.unwrap();
     assert!(

@@ -15,6 +15,7 @@ pub use warptile_codec::{
     RarePlaneCodec, RareSiteEntry, WitnessEntry as CodecWitnessEntry, WitnessPlane, dequantize_gq,
     quantize_gq,
 };
+use warptile_codec::{bitmap_from_u16s, is_subset_plane};
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};
 
 use crate::wirefmt::{check_local_bitmap, count_u64};
@@ -93,6 +94,13 @@ pub struct SitePlane {
     gq_bins: Vec<u8>,
 }
 
+/// Tests members of a set of `count` carriers for membership in its subset `plane`.
+fn membership(plane: &Bitmap, count: u64) -> impl Fn(u32) -> bool {
+    let all = plane.cardinality() == count;
+    let none = plane.is_empty();
+    move |raw| all || (!none && plane.contains(raw))
+}
+
 impl SitePlane {
     /// Creates a validated site plane. `gq_bins` must be empty or rank-aligned with `carriers`
     /// (all `0..=15`, or all `16..=31` for the legacy `GQ` scale); bins are dropped for Common sites, which do not store `GQ`.
@@ -109,7 +117,7 @@ impl SitePlane {
     ) -> Result<Self, CoreError> {
         check_local_bitmap(&carriers, "site carriers")?;
         for (name, plane) in [("HOM_ALT", &hom_alt), ("PHASE", &phased), ("PASS", &pass)] {
-            if !plane.is_subset(&carriers) {
+            if !is_subset_plane(plane, &carriers) {
                 return Err(CoreError::Codec(format!(
                     "{name} plane is not a subset of carriers"
                 )));
@@ -174,34 +182,39 @@ impl SitePlane {
     /// Propagates [`Self::new`] validation errors.
     pub fn from_rare_entry(entry: &RareSiteEntry, include_gq: bool) -> Result<Self, CoreError> {
         let k = entry.carrier_count();
-        let mut carriers = Bitmap::new();
-        let mut hom_alt = Bitmap::new();
-        let mut phased = Bitmap::new();
-        let mut pass = Bitmap::new();
-        let mut gq_bins = if include_gq {
-            Vec::with_capacity(k)
-        } else {
-            Vec::new()
-        };
-        for rank in 0..k {
-            if let Some(call) = entry.call_at(rank) {
-                let raw = u32::from(call.subject.0);
-                carriers.add(raw);
-                if call.hom_alt {
-                    hom_alt.add(raw);
-                }
-                if call.phased {
-                    phased.add(raw);
-                }
-                if call.pass {
-                    pass.add(raw);
-                }
-                if include_gq {
-                    gq_bins.push(entry.gq_nibble(rank).unwrap_or(0));
+        let mut carriers = Vec::with_capacity(k);
+        let mut attributes = [const { Vec::new() }; 3];
+        let mut gq_bins = Vec::with_capacity(if include_gq { k } else { 0 });
+        for (rank, call) in (0..k).filter_map(|rank| Some((rank, entry.call_at(rank)?))) {
+            carriers.push(call.subject.0);
+            for (ids, set) in attributes
+                .iter_mut()
+                .zip([call.hom_alt, call.phased, call.pass])
+            {
+                if set {
+                    ids.push(call.subject.0);
                 }
             }
+            if include_gq {
+                gq_bins.push(entry.gq_nibble(rank).unwrap_or(0));
+            }
         }
-        Self::new(entry.site_key(), carriers, hom_alt, phased, pass, gq_bins)
+        let carrier_plane = bitmap_from_u16s(&carriers);
+        let [hom_alt, phased, pass] = attributes.map(|ids| {
+            if ids.len() == carriers.len() {
+                carrier_plane.clone()
+            } else {
+                bitmap_from_u16s(&ids)
+            }
+        });
+        Self::new(
+            entry.site_key(),
+            carrier_plane,
+            hom_alt,
+            phased,
+            pass,
+            gq_bins,
+        )
     }
 
     /// Converts a non-empty Rare [`SitePlane`] into a [`RareSiteEntry`].
@@ -209,16 +222,24 @@ impl SitePlane {
     /// # Errors
     /// Returns [`CoreError::Codec`] if the site is empty or has `>= 512` carriers.
     pub fn to_rare_entry(&self) -> Result<RareSiteEntry, CoreError> {
-        let mut calls = Vec::with_capacity(usize::try_from(self.k_stripe()).unwrap_or(0));
-        for (rank, raw) in self.carriers.iter().enumerate() {
+        let members = self.carriers.to_vec();
+        // Most planes hold all carriers or none, which needs no lookup per carrier.
+        let count = self.k_stripe();
+        let (hom_alt, phased, pass) = (
+            membership(&self.hom_alt, count),
+            membership(&self.phased, count),
+            membership(&self.pass, count),
+        );
+        let mut calls = Vec::with_capacity(members.len());
+        for (rank, raw) in members.into_iter().enumerate() {
             let id = u16::try_from(raw)
                 .map_err(|_| CoreError::Codec("rare subject id overflow".to_owned()))?;
             let bin = self.gq_bins.get(rank).copied().unwrap_or(0);
             calls.push(RareCarrierCall {
                 subject: LocalSubjectId(id),
-                hom_alt: self.hom_alt.contains(raw),
-                phased: self.phased.contains(raw),
-                pass: self.pass.contains(raw),
+                hom_alt: hom_alt(raw),
+                phased: phased(raw),
+                pass: pass(raw),
                 gq: dequantize_gq(bin),
             });
         }

@@ -228,7 +228,8 @@ pub(crate) fn read_u16_gaps(cur: &mut WireCursor<'_>) -> Result<Vec<u16>, CoreEr
 /// Converts a bitmap whose members are known to be `< 65_536` into sorted `u16` values.
 pub(crate) fn bitmap_to_u16s(bitmap: &Bitmap) -> Result<Vec<u16>, CoreError> {
     bitmap
-        .iter()
+        .to_vec()
+        .into_iter()
         .map(|v| {
             u16::try_from(v).map_err(|_| CoreError::IntegerOverflow {
                 context: "bitmap member to LocalSubjectId",
@@ -240,6 +241,5 @@ pub(crate) fn bitmap_to_u16s(bitmap: &Bitmap) -> Result<Vec<u16>, CoreError> {
 /// Builds a bitmap from sorted `u16` values.
 #[must_use]
 pub(crate) fn u16s_to_bitmap(values: &[u16]) -> Bitmap {
-    let widened: Vec<u32> = values.iter().map(|&v| u32::from(v)).collect();
-    Bitmap::of(&widened)
+    crate::bitmap_from_u16s(values)
 }

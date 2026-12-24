@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use croaring::Bitmap;
 pub use warptile_codec::{
-    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, ComplementBsiBuilder, ComplementBsiWindow, PlaneTransition,
-    SUBBLOCKS_PER_WINDOW, clip_interval_to_window, scope_window_ranges,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, ComplementBsiBuilder, ComplementBsiWindow,
+    PlaneTransition, SUBBLOCKS_PER_WINDOW, clip_interval_to_window, scope_window_ranges,
 };
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
@@ -69,6 +69,19 @@ pub struct CallabilitySubBlock {
     pub slice1: PolarBitmap,
     /// Ascending deltas inside the sub-block.
     pub deltas: Vec<BandDelta>,
+    /// Offsets inside the sub-block that carry evidence (`None` = all). Nobody is callable at the
+    /// others, whatever the slices say.
+    pub covered: Option<Bitmap>,
+}
+
+impl CallabilitySubBlock {
+    /// `true` when `offset_in_block` carries evidence.
+    #[must_use]
+    pub fn is_covered(&self, offset_in_block: u16) -> bool {
+        self.covered
+            .as_ref()
+            .is_none_or(|c| c.contains(u32::from(offset_in_block)))
+    }
 }
 
 /// Window-clipped `BSI` callability plane delegating storage and evaluation to
@@ -88,6 +101,7 @@ pub(crate) fn blank_subblock() -> CallabilitySubBlock {
         slice0: empty.clone(),
         slice1: empty,
         deltas: Vec::new(),
+        covered: None,
     }
 }
 

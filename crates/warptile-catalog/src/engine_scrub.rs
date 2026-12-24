@@ -302,6 +302,13 @@ fn scrub_one_loaded_tile(
             let mut aux = TileAuxData::decode_from_detached_column(&raw)?;
             drop(raw);
             aux.scrub_subjects(shred_bm);
+            // The sidecar names the deletion behind every remaining `*`, so the index can be exact.
+            let origins: BTreeSet<AlleleUid> =
+                aux.star_facts.iter().map(|s| s.origin_allele).collect();
+            let alleles: BTreeSet<AlleleUid> = tile.alleles().iter().map(|a| a.uid).collect();
+            tile.retain_boundary(|s| {
+                alleles.contains(&s.allele_uid) || origins.contains(&s.allele_uid)
+            })?;
             (!aux.is_empty()).then_some(aux)
         }
         _ => None,
@@ -355,6 +362,7 @@ fn scrub_one_loaded_tile(
                 folded_lsn,
                 byte_len,
                 aux_needed_for_an,
+                window_summary: None,
             },
             wtl_bytes: Bytes::from(wtl_vec),
             aux_col_bytes,

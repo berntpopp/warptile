@@ -13,8 +13,13 @@ pub enum GtPattern {
     HomAltUnphased,
     HomAltPhased,
     HaploidAlt,
-    HomRefWithAltDepth { alt_depth: u8, dp: u16 },
+    HomRefWithAltDepth {
+        alt_depth: u8,
+        dp: u16,
+    },
     HaploidRef,
+    /// `0/1/1`: two copies in a triploid genotype.
+    TriploidTwoAlt,
     Missing,
 }
 
@@ -34,6 +39,11 @@ impl GtPattern {
                 Some(u32::from(alt_depth)),
             ),
             Self::HaploidRef => (GenotypeCall::haploid(Some(0)), 25, None),
+            Self::TriploidTwoAlt => {
+                let mut gt = GenotypeCall::diploid(Some(1), Some(1), false);
+                gt.alleles.insert(0, Some(0));
+                (gt, 30, None)
+            }
             Self::Missing => (GenotypeCall::diploid(None, None, false), 0, None),
         }
     }
@@ -43,6 +53,7 @@ impl GtPattern {
 #[derive(Debug, Clone)]
 pub struct RecordGen {
     pub locus_idx: usize,
+    /// `0` and `1` select an `ALT` base, `2` an explicit `*` allele.
     pub alt_idx: u8,
     pub gt: GtPattern,
     pub pass: bool,
@@ -161,6 +172,8 @@ pub enum Op {
         stripe_idx: usize,
         force: bool,
     },
+    /// Compacts every stripe and stores window summaries, which later operations may outdate.
+    WriteSummaries,
     Flush,
 }
 
@@ -202,6 +215,7 @@ fn arb_gt_pattern() -> impl Strategy<Value = GtPattern> {
         2 => (0_u8..=4, prop_oneof![Just(10_u16), Just(30), Just(100)])
             .prop_map(|(alt_depth, dp)| GtPattern::HomRefWithAltDepth { alt_depth, dp }),
         1 => Just(GtPattern::HaploidRef),
+        1 => Just(GtPattern::TriploidTwoAlt),
         1 => Just(GtPattern::Missing),
     ]
 }
@@ -209,7 +223,7 @@ fn arb_gt_pattern() -> impl Strategy<Value = GtPattern> {
 fn arb_record_gen() -> impl Strategy<Value = RecordGen> {
     (
         0_usize..12,
-        0_u8..2,
+        0_u8..3,
         arb_gt_pattern(),
         any::<bool>(),
         prop_oneof![Just(0_u8), Just(15), Just(25), Just(40)],
@@ -384,6 +398,7 @@ pub fn arb_op() -> impl Strategy<Value = Op> {
             stripe_idx,
             force,
         }),
+        2 => Just(Op::WriteSummaries),
         2 => Just(Op::Flush),
     ]
 }

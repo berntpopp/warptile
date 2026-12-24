@@ -44,6 +44,7 @@ fn cells(calls: &[(u8, u8, u8)]) -> Vec<GenotypeCell> {
             dosage,
             gq: if dosage > 0 { 50 } else { 0 },
             pass: dosage > 0,
+            ..GenotypeCell::default()
         })
         .collect()
 }

@@ -1,6 +1,7 @@
 //! Command-line interface for Warptile (`warptile`).
 #![forbid(unsafe_code)]
 
+mod analytics_input;
 mod args;
 mod args_analytics;
 mod args_export;
@@ -15,11 +16,14 @@ mod cmd_write;
 mod cohort_scan;
 mod ingest_plan;
 mod output;
+mod site_lists;
 mod store_lock;
 mod store_meta;
 mod store_meta_bin;
 mod store_meta_v2;
 mod store_open;
+mod store_sites;
+mod summary_tsv;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]

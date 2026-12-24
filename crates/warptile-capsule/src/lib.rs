@@ -31,6 +31,7 @@ pub mod quantize;
 pub mod reader;
 pub mod record_codec;
 mod section;
+mod site_calls;
 mod uid_cache;
 mod wire_ext;
 pub mod writer;
@@ -64,5 +65,6 @@ pub use header_store::{
 };
 pub use quantize::{GT_FLAG_OTHER_ALT, PackedQuality, QuantizedCall};
 pub use reader::{CapsuleOpenOptions, WarpCapsuleReader};
+pub use site_calls::{SiteCall, SiteCallIter, SiteCalls};
 pub use uid_cache::{UidCacheStats, reset_thread_uid_cache_stats, thread_uid_cache_stats};
 pub use writer::WarpCapsuleWriter;

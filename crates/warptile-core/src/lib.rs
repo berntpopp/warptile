@@ -36,8 +36,8 @@ pub use ploidy::{
 };
 pub use popgen::{SitePopgenStats, hwe_exact_p, hwe_mid_p, inbreeding_coeff_f};
 pub use records::{
-    CapsuleDeltaEvent, CapsuleVariantRecord, ExtTagValue, LocusAnSummary, ReferenceBlockInterval,
-    SpanningDeletionInterval, SubthresholdWitness,
+    CapsuleDeltaEvent, CapsuleVariantRecord, ExtTagValue, LocusAnSummary, MissingQuality,
+    RefBlockAttrs, ReferenceBlockInterval, SpanningDeletionInterval, SubthresholdWitness,
 };
 pub use traits::{
     AssemblyCapsule, CompressedContigBlock, EnvelopeCryptor, FlaggerState, HaploidQvInterval,

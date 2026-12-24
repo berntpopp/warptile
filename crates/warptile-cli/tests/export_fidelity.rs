@@ -74,7 +74,12 @@ fn cohort_vcf_keeps_missing_multiallelic_and_haploid_calls() {
         let out = store.path("cohort.vcf");
         let status = store.run("export", &["--format", "vcf", "--output", &out]);
         assert_eq!(status["samples"], 3);
-        assert!(status["phase"].as_str().unwrap().contains("unphased"));
+        assert!(
+            status["phase"]
+                .as_str()
+                .unwrap()
+                .contains("as in the source")
+        );
         let vcf = fs::read_to_string(&out).unwrap();
         assert!(vcf.contains("\tFORMAT\tA\tB\tC\n"), "{extra:?}: {vcf}");
         let got = rows(&vcf);
@@ -86,7 +91,8 @@ fn cohort_vcf_keeps_missing_multiallelic_and_haploid_calls() {
         let alts: Vec<&str> = got[1].3.split(',').collect();
         let index = |base: &str| alts.iter().position(|a| *a == base).unwrap() + 1;
         assert_eq!(alts.len(), 2);
-        assert_eq!(got[1].5[0], "1/2", "{extra:?}");
+        let both = format!("{}/{}", index("T"), index("G"));
+        assert_eq!(got[1].5[0], both, "{extra:?}: source order T/G");
         assert_eq!(got[1].5[1], format!("0/{}", index("G")), "{extra:?}");
         assert_eq!(got[1].5[2], format!("0/{}", index("T")), "{extra:?}");
         // Called alleles: 4 at chr1:100, 6 at chr1:200, 6 at chr1:300, 2 + 1 + 2 on chrX.
@@ -158,7 +164,8 @@ fn vcz_marks_missing_calls() {
     assert_eq!((dosages[0], dosages[2]), (1.0, 0.0));
     assert_eq!(
         find(200, "T").genotypes,
-        [vec![0, 1], vec![0, 0], vec![0, 1]]
+        [vec![1, 0], vec![0, 0], vec![0, 1]],
+        "the source writes T first in T/G"
     );
     assert_eq!(
         find(50_000_000, "C").genotypes,

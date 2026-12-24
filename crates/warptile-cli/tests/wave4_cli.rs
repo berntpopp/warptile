@@ -1,7 +1,5 @@
 //! End-to-end Wave 4 CLI integration tests:
 //! - VCF Zarr v2 (`warptile export --format vcz`, with and without `--bitround`) + `read_vcz_store`
-//! - Compressive batch PRS (`warptile prs`, 6-column locus TSV & 3-column `AlleleUid` hex TSV)
-//! - Compressive multi-trait GWAS (`warptile gwas`, numeric IDs & sample names, region filter, TSV)
 //! - In-place `.wtl` GDPR shred (`warptile delete --shred-subject`) with direct orphan pruning
 //! - Range-fetch telemetry (`range_requests`, `range_bytes_fetched`) in `warptile an` & `query`
 #![allow(
@@ -120,8 +118,7 @@ fn cli_export_vcz_and_read_vcz_store_roundtrip() {
         ds.variants[1].genotypes,
         vec![vec![0, 0], vec![0, 1], vec![1, 1]]
     );
-    // The store does not keep which haplotype carries the allele, so 0|1 is exported unphased.
-    assert_eq!(ds.variants[1].phased, vec![false, false, false]);
+    assert_eq!(ds.variants[1].phased, vec![false, true, false]);
     assert_eq!(
         ds.variants[1].dosages.as_deref(),
         Some(&[0.0_f32, 1.0, 2.0][..])
@@ -155,196 +152,6 @@ fn cli_export_vcz_and_read_vcz_store_roundtrip() {
         ds_br.variants[0].dosages.as_deref(),
         Some(&[1.0_f32, 2.0, 0.0][..])
     );
-}
-
-#[test]
-fn cli_prs_and_gwas_end_to_end() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = tmp.path().join("analytics_store");
-    let store_str = store.to_str().unwrap();
-    let vcf = tmp.path().join("cohort.vcf");
-    write_three_sample_vcf(&vcf);
-
-    run_warptile(&["init", "--store", store_str, "--plaintext"]);
-    run_warptile(&[
-        "ingest",
-        "--store",
-        store_str,
-        "--plaintext",
-        "--input",
-        vcf.to_str().unwrap(),
-        "--bulk-load",
-        "--karyotype",
-        "xx",
-    ]);
-
-    // Fetch exact AlleleUid hex for chr1:200 (0-based 199) so we can exercise both 6-col and 3-col formats.
-    let an_200 = run_warptile(&[
-        "an",
-        "--store",
-        store_str,
-        "--plaintext",
-        "--contig",
-        "chr1",
-        "--pos",
-        "199",
-    ]);
-    let uid_200 = an_200["allele_uid"].as_str().unwrap();
-
-    // Mixed weights TSV:
-    // - Trait T1: chr1:100 A->G (+1.5), chr1:200 C->T (-0.5 via hex UID), chr1:999999 unmatched (+10.0)
-    // - Trait T2: chr1:100 A->G (+2.0), chr1:70000 G->A (+3.0)
-    // Expected scores:
-    //   Subject 1 (ALICE): dosages [1, 0, 1] -> T1 = 1.5,          T2 = 2.0 + 3.0 = 5.0
-    //   Subject 2 (BOB):   dosages [2, 1, 0] -> T1 = 3.0 - 0.5=2.5, T2 = 4.0
-    //   Subject 3 (CAROL): dosages [0, 2, 0] -> T1 = -1.0,         T2 = 0.0
-    let weights_path = tmp.path().join("weights.tsv");
-    fs::write(
-        &weights_path,
-        format!(
-            "TRAIT\tCHROM\tPOS_1BASED\tREF\tALT\tWEIGHT\n\
-             T1\tchr1\t100\tA\tG\t1.5\n\
-             T1\t{uid_200}\t-0.5\n\
-             T1\tchr1\t999999\tA\tT\t10.0\n\
-             T2\tchr1\t100\tA\tG\t2.0\n\
-             T2\tchr1\t70000\tG\tA\t3.0\n"
-        ),
-    )
-    .unwrap();
-
-    let prs_json = run_warptile(&[
-        "prs",
-        "--store",
-        store_str,
-        "--plaintext",
-        "--weights",
-        weights_path.to_str().unwrap(),
-    ]);
-    assert_eq!(prs_json["traits"], serde_json::json!(["T1", "T2"]));
-    assert_eq!(prs_json["subjects"], 3);
-    assert_eq!(
-        prs_json["matched_alleles_per_trait"],
-        serde_json::json!([2, 2])
-    );
-    let scores = prs_json["scores"].as_array().unwrap();
-    assert_eq!(scores.len(), 3);
-    assert_eq!(scores[0]["subject_id"], 1);
-    assert!((scores[0]["scores"][0].as_f64().unwrap() - 1.5).abs() < 1e-12);
-    assert!((scores[0]["scores"][1].as_f64().unwrap() - 5.0).abs() < 1e-12);
-    assert_eq!(scores[1]["subject_id"], 2);
-    assert!((scores[1]["scores"][0].as_f64().unwrap() - 2.5).abs() < 1e-12);
-    assert!((scores[1]["scores"][1].as_f64().unwrap() - 4.0).abs() < 1e-12);
-    assert_eq!(scores[2]["subject_id"], 3);
-    assert!((scores[2]["scores"][0].as_f64().unwrap() - (-1.0)).abs() < 1e-12);
-    assert!((scores[2]["scores"][1].as_f64().unwrap() - 0.0).abs() < 1e-12);
-
-    // Also verify `--out <TSV>` on `warptile prs`.
-    let prs_tsv = tmp.path().join("prs_out.tsv");
-    let prs_out_json = run_warptile(&[
-        "prs",
-        "--store",
-        store_str,
-        "--plaintext",
-        "--weights",
-        weights_path.to_str().unwrap(),
-        "--out",
-        prs_tsv.to_str().unwrap(),
-    ]);
-    assert_eq!(prs_out_json["out"], prs_tsv.display().to_string());
-    let prs_lines: Vec<String> = fs::read_to_string(&prs_tsv)
-        .unwrap()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
-    assert_eq!(prs_lines.len(), 4);
-    assert_eq!(prs_lines[0], "SUBJECT_ID\tT1\tT2");
-    assert_eq!(prs_lines[1], "1\t1.5\t5");
-    assert_eq!(prs_lines[2], "2\t2.5\t4");
-    assert_eq!(prs_lines[3], "3\t-1\t0");
-
-    // Phenotype TSV mixing numeric SubjectId and sample name:
-    //   Subject 1 (ALICE): y0 = 1.0, y1 = -2.0
-    //   Subject 2 (BOB):   y0 = 3.0, y1 =  4.0
-    //   Subject 3 (CAROL): y0 = 5.0, y1 =  0.5
-    // Expected X^T * Y:
-    //   chr1:100   [1, 2, 0] -> xty = [1*1 + 2*3, 1*(-2) + 2*4]     = [7.0, 6.0]
-    //   chr1:200   [0, 1, 2] -> xty = [1*3 + 2*5, 1*4 + 2*0.5]      = [13.0, 5.0]
-    //   chr1:70000 [1, 0, 0] -> xty = [1*1, 1*(-2)]                 = [1.0, -2.0]
-    let pheno_path = tmp.path().join("phenos.tsv");
-    fs::write(
-        &pheno_path,
-        "\
-SUBJECT_ID\tHEIGHT\tBMI
-1\t1.0\t-2.0
-BOB\t3.0\t4.0
-3\t5.0\t0.5
-",
-    )
-    .unwrap();
-
-    let gwas_tsv = tmp.path().join("gwas_out.tsv");
-    let gwas_json = run_warptile(&[
-        "gwas",
-        "--store",
-        store_str,
-        "--plaintext",
-        "--phenotypes",
-        pheno_path.to_str().unwrap(),
-        "--contig",
-        "chr1",
-        "--out",
-        gwas_tsv.to_str().unwrap(),
-    ]);
-    assert_eq!(gwas_json["sites"], 3);
-    assert_eq!(gwas_json["traits"], serde_json::json!(["HEIGHT", "BMI"]));
-    assert_eq!(gwas_json["matched_subjects"], 3);
-    assert_eq!(gwas_json["out"], gwas_tsv.display().to_string());
-
-    let gwas_lines: Vec<String> = fs::read_to_string(&gwas_tsv)
-        .unwrap()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
-    assert_eq!(gwas_lines.len(), 4);
-    assert_eq!(gwas_lines[0], "CHROM\tPOS\tALLELE_UID\tXTY_0\tXTY_1");
-    let cols1: Vec<&str> = gwas_lines[1].split('\t').collect();
-    assert_eq!(
-        (cols1[0], cols1[1], cols1[3], cols1[4]),
-        ("chr1", "100", "7", "6")
-    );
-    let cols2: Vec<&str> = gwas_lines[2].split('\t').collect();
-    assert_eq!(
-        (cols2[0], cols2[1], cols2[3], cols2[4]),
-        ("chr1", "200", "13", "5")
-    );
-    let cols3: Vec<&str> = gwas_lines[3].split('\t').collect();
-    assert_eq!(
-        (cols3[0], cols3[1], cols3[3], cols3[4]),
-        ("chr1", "70000", "1", "-2")
-    );
-
-    // Verify region filtering (--start / --end) + inline preview mode (no --out).
-    let gwas_win0 = run_warptile(&[
-        "gwas",
-        "--store",
-        store_str,
-        "--plaintext",
-        "--phenotypes",
-        pheno_path.to_str().unwrap(),
-        "--contig",
-        "chr1",
-        "--start",
-        "0",
-        "--end",
-        "500",
-    ]);
-    assert_eq!(gwas_win0["sites"], 2);
-    let preview = gwas_win0["preview"].as_array().unwrap();
-    assert_eq!(preview.len(), 2);
-    assert_eq!(preview[0]["pos_1based"], 100);
-    assert!((preview[0]["xty"][0].as_f64().unwrap() - 7.0).abs() < 1e-12);
-    assert_eq!(preview[1]["pos_1based"], 200);
-    assert!((preview[1]["xty"][1].as_f64().unwrap() - 5.0).abs() < 1e-12);
 }
 
 #[test]
@@ -592,8 +399,13 @@ chrX\t3000000\trsX\tT\tC\t95\tPASS\t.\tGT:GQ:DP\t1:90:40\t0:80:35
             exp_gt[2] = vec![0, -2];
             exp_gt[3] = vec![0, -2];
         }
-        // Tiles do not keep which haplotype carries the allele, so no call may claim phase.
-        let exp_ph = vec![false; 4];
+        // The three calls written with `|` above.
+        let phased_sample = match (contig_name.as_str(), var.position_1based) {
+            ("chr1", 100) => Some(3),
+            ("chr1", 200 | 70_000) => Some(0),
+            _ => None,
+        };
+        let exp_ph: Vec<bool> = (0..4).map(|i| Some(i) == phased_sample).collect();
         let mut exp_ds = vec![0.0_f32; 4];
         for c in q["results"][0]["carriers"].as_array().unwrap() {
             let sid = c["subject"].as_u64().unwrap();

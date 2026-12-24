@@ -1,33 +1,23 @@
 //! Batched per-subject genotype scan for matrix exports (`VCF`, `BCF`, `PGEN`, `VCZ`) and the
 //! window-batched live-carrier check used to prune orphaned alleles after a deletion.
 //!
-//! Each touched `(window, stripe)` is loaded once. Loci with one active modality, uniform diploid
-//! ploidy and no spanning deletion are read straight from the planes; every other locus goes
-//! through the same per-stripe resolvers as [`WarptileEngine::query_locus_an`].
+//! Genotypes come from the same [`StripeScan`] as region summaries, so exports and counts agree.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
 
-use bytes::Bytes;
 use rayon::prelude::*;
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigPloidyKind, CoreError, GlobalSubjectId, LocalSubjectId,
-    ModalitySlot, SubjectStripeId, WindowId,
-};
-use warptile_stripe::{
-    CallabilityForwardCursor, ModalitySection, StripeBitset, SuperTileView, dequantize_gq,
+    AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId,
+    WindowId,
 };
 
 use crate::engine::WarptileEngine;
-use crate::facts::{Fact, allele_linear_locus, covers};
+use crate::facts::{Fact, allele_linear_locus, is_explicit_star};
 use crate::model::LocusQuery;
-use crate::query::{Locus, LocusResolution, QueryContext, collect_cold_somatic};
-use crate::query_cascade::CascadeScratch;
-use crate::query_region::load_hot_stripe_facts;
-use crate::tile_codec::TileAuxData;
+use crate::query::{QueryContext, collect_cold_somatic};
+use crate::query_phase::CellPhase;
+use crate::query_stripe::{ScanRequest, StripeScan, load_live_facts};
 
-/// Loci evaluated per parallel work item (each owns one forward callability cursor per section).
-const LOCI_PER_TASK: usize = 64;
 const NO_COLUMN: u32 = u32::MAX;
 
 /// Resolved genotype of one subject for one allele. The default value means "not called".
@@ -43,6 +33,8 @@ pub struct GenotypeCell {
     pub gq: u8,
     /// `FILTER` pass flag of a carrier.
     pub pass: bool,
+    /// Phase and allele order. A missing genotype can be phased, too (`.|.`).
+    pub phase: CellPhase,
 }
 
 /// Maps subjects onto dense output columns.
@@ -98,61 +90,8 @@ fn column_of(columns: &[u32], local: LocalSubjectId) -> Option<usize> {
         .flatten()
 }
 
-struct ColdSection {
-    modality: ModalitySlot,
-    section: ModalitySection,
-    active: Box<StripeBitset>,
-}
-
-struct ColdStripe<'a> {
-    stripe: SubjectStripeId,
-    columns: &'a [u32],
-    view: SuperTileView<Bytes>,
-    aux: Option<Arc<TileAuxData>>,
-    sections: Vec<ColdSection>,
-}
-
-struct HotStripe<'a> {
-    stripe: SubjectStripeId,
-    columns: &'a [u32],
-    facts: Vec<Fact>,
-}
-
-struct WindowState<'a> {
-    cold: Vec<ColdStripe<'a>>,
-    hot: Vec<HotStripe<'a>>,
-}
-
-impl ColdStripe<'_> {
-    /// The only active section, when every subject is diploid and no `*` applies at `pos`.
-    fn simple_section(&self, ctx: QueryContext<'_>, locus: Locus) -> Option<&ColdSection> {
-        let [only] = self.sections.as_slice() else {
-            return None;
-        };
-        let band0_aux = ctx.manifest.policy.min_ref_band == CallabilityBand::Band0Uncallable
-            && self.aux.is_some();
-        if band0_aux || ctx.manifest.contig_kind(locus.contig) != ContigPloidyKind::Autosome {
-            return None;
-        }
-        let sec = &only.section;
-        if sec
-            .ploidy
-            .iter()
-            .any(|p| covers(p.start_0based, p.end_0based_excl, locus.pos))
-            || sec.stars.iter().any(|s| s.pos_0based == locus.pos)
-        {
-            return None;
-        }
-        if !sec.spanning_deletions.is_empty() {
-            let offset = u64::from(locus.pos).saturating_sub(locus.window.start_pos_0based());
-            let (het, hom) = sec.spanning_deletions.star_at(u16::try_from(offset).ok()?);
-            if !het.is_empty() || !hom.is_empty() {
-                return None;
-            }
-        }
-        Some(only)
-    }
-}
+/// Input index and query of the loci answered by one set of stripe scans.
+type LocusGroup<'a> = [(usize, &'a LocusQuery)];
 
 impl WarptileEngine {
     /// Resolves every subject of `columns` at each locus, returning one row of
@@ -169,7 +108,6 @@ impl WarptileEngine {
         columns: &CohortColumns,
     ) -> Result<Vec<Vec<GenotypeCell>>, CoreError> {
         let ctx = self.query_context();
-        let mut resolved = Vec::with_capacity(loci.len());
         for query in loci {
             let anchored = query
                 .allele
@@ -182,31 +120,23 @@ impl WarptileEngine {
                     query.contig.0, query.pos_0based
                 )));
             }
-            resolved.push(Locus {
-                contig: query.contig,
-                pos: query.pos_0based,
-                window: WindowId::from_linear_pos(query.contig, query.pos_0based).0,
-                allele: query.allele,
-            });
         }
-        let pairs: Vec<(Locus, &LocusQuery)> = resolved.into_iter().zip(loci).collect();
-        let groups: Vec<&[(Locus, &LocusQuery)]> =
-            pairs.chunk_by(|a, b| a.0.window == b.0.window).collect();
-        let states: Vec<WindowState<'_>> = groups
-            .par_iter()
-            .filter_map(|group| group.first())
-            .map(|(locus, _)| load_window(ctx, locus.window, columns))
-            .collect::<Result<_, _>>()?;
-        let tasks: Vec<(&WindowState<'_>, &[(Locus, &LocusQuery)])> = states
-            .iter()
-            .zip(&groups)
-            .flat_map(|(state, group)| group.chunks(LOCI_PER_TASK).map(move |c| (state, c)))
+        // One stripe scan moves forward through one window with one modality precedence.
+        let scan_key = |q: &LocusQuery| (window_of(q), q.order().0.map(ModalitySlot::as_u8));
+        let mut sorted: Vec<(usize, &LocusQuery)> = loci.iter().enumerate().collect();
+        sorted.sort_by_key(|&(_, q)| (scan_key(q), q.pos_0based));
+        let groups: Vec<&LocusGroup<'_>> = sorted
+            .chunk_by(|a, b| scan_key(a.1) == scan_key(b.1))
             .collect();
-        let rows: Vec<Vec<Vec<GenotypeCell>>> = tasks
+        let mut rows: Vec<(usize, Vec<GenotypeCell>)> = groups
             .par_iter()
-            .map(|(state, chunk)| scan_chunk(ctx, state, chunk, columns.len()))
-            .collect::<Result<_, _>>()?;
-        Ok(rows.into_iter().flatten().collect())
+            .map(|group| scan_group(ctx, group, columns))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        rows.sort_unstable_by_key(|&(index, _)| index);
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 
     /// Returns the subset of `candidates` that still have a live germline carrier or somatic call,
@@ -236,246 +166,138 @@ impl WarptileEngine {
             .collect::<Result<_, _>>()?;
         Ok(live.into_iter().flatten().collect())
     }
+
+    /// Returns those of the `sites` (contig, 0-based position) at which a live callset calls `*`
+    /// explicitly.
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors.
+    pub fn sites_with_live_star_calls(
+        &self,
+        sites: &BTreeSet<(ContigId, u32)>,
+    ) -> Result<BTreeSet<(ContigId, u32)>, CoreError> {
+        let ctx = self.query_context();
+        let mut by_window: BTreeMap<WindowId, BTreeSet<u32>> = BTreeMap::new();
+        for &(contig, pos) in sites {
+            let window = WindowId::from_linear_pos(contig, pos).0;
+            by_window.entry(window).or_default().insert(pos);
+        }
+        let work: Vec<(WindowId, BTreeSet<u32>)> = by_window.into_iter().collect();
+        let live: Vec<Vec<(ContigId, u32)>> = work
+            .par_iter()
+            .map(|(window, positions)| {
+                let mut live = Vec::new();
+                for stripe in ctx.stripes_in_window(*window) {
+                    for fact in load_live_facts(ctx, *window, stripe)? {
+                        if let Fact::Star(star) = fact
+                            && is_explicit_star(&star)
+                        {
+                            let called = positions.range(star.start_0based..star.end_0based_excl);
+                            live.extend(called.map(|&pos| (window.contig, pos)));
+                        }
+                    }
+                }
+                Ok(live)
+            })
+            .collect::<Result<_, CoreError>>()?;
+        Ok(live.into_iter().flatten().collect())
+    }
 }
 
-fn load_window<'a>(
+fn window_of(query: &LocusQuery) -> WindowId {
+    WindowId::from_linear_pos(query.contig, query.pos_0based).0
+}
+
+fn scan_group(
     ctx: QueryContext<'_>,
-    window: WindowId,
-    columns: &'a CohortColumns,
-) -> Result<WindowState<'a>, CoreError> {
-    let mut state = WindowState {
-        cold: Vec::new(),
-        hot: Vec::new(),
+    group: &LocusGroup<'_>,
+    columns: &CohortColumns,
+) -> Result<Vec<(usize, Vec<GenotypeCell>)>, CoreError> {
+    let (Some((_, first)), Some((_, last))) = (group.first(), group.last()) else {
+        return Ok(Vec::new());
     };
+    let request = ScanRequest {
+        contig: first.contig,
+        range: first.pos_0based..last.pos_0based.saturating_add(1),
+        order: first.order(),
+        only: None,
+        phase: true,
+    };
+    let window = window_of(first);
+    let mut rows: Vec<(usize, Vec<GenotypeCell>)> = group
+        .iter()
+        .map(|&(index, _)| (index, vec![GenotypeCell::default(); columns.len()]))
+        .collect();
     for stripe in ctx.stripes_in_window(window) {
-        let (Some(stripe_columns), Some(vector)) =
-            (columns.by_stripe.get(&stripe), ctx.vectors.get(&stripe))
-        else {
+        let Some(stripe_columns) = columns.by_stripe.get(&stripe) else {
             continue;
         };
-        let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
-        if !ctx.wal.has_entries(window, stripe)
-            && let Some(sref) = tile_ref
-        {
-            let cached = ctx.tile_cache.get_or_load_tile(sref)?;
-            let mut sections = Vec::new();
-            for entry in cached.view.section_directory()? {
-                if entry.stripe != stripe {
-                    continue;
-                }
-                let active_bitmap = vector.effective_active(entry.modality);
-                if active_bitmap.is_empty() {
-                    continue;
-                }
-                if let Some(section) = cached.view.decode_section(stripe, entry.modality)? {
-                    let mut active = Box::new(StripeBitset::new());
-                    active.fill_from_roaring(&active_bitmap)?;
-                    sections.push(ColdSection {
-                        modality: entry.modality,
-                        section,
-                        active,
-                    });
-                }
-            }
-            state.cold.push(ColdStripe {
-                stripe,
-                columns: stripe_columns,
-                view: cached.view,
-                aux: cached.aux,
-                sections,
-            });
-        } else {
-            state.hot.push(HotStripe {
-                stripe,
-                columns: stripe_columns,
-                facts: load_hot_stripe_facts(ctx, window, stripe, tile_ref)?,
-            });
-        }
-    }
-    Ok(state)
-}
-
-/// Facts of `facts` that can affect each requested position (ascending `positions`).
-fn facts_by_position(facts: &[Fact], positions: &[u32]) -> Vec<Vec<Fact>> {
-    let mut out: Vec<Vec<Fact>> = positions.iter().map(|_| Vec::new()).collect();
-    for fact in facts {
-        let (start, end) = match fact {
-            Fact::Call(c) => match allele_linear_locus(&c.allele_uid) {
-                Some((_, pos, _)) => (pos, pos.saturating_add(1)),
-                None => continue,
-            },
-            Fact::Band(b) => (b.start_0based, b.end_0based_excl),
-            Fact::Star(s) => (s.start_0based, s.end_0based_excl),
-            Fact::Ploidy(p) => (p.start_0based, p.end_0based_excl),
-            Fact::Witness(_) => continue,
+        let Some(mut scan) = StripeScan::load(ctx, window, stripe, &request)? else {
+            continue;
         };
-        let lo = positions.partition_point(|&p| p < start);
-        let hi = positions.partition_point(|&p| p < end);
-        for bucket in out.get_mut(lo..hi).into_iter().flatten() {
-            bucket.push(*fact);
-        }
-    }
-    out
-}
-
-fn scan_chunk(
-    ctx: QueryContext<'_>,
-    state: &WindowState<'_>,
-    chunk: &[(Locus, &LocusQuery)],
-    n_columns: usize,
-) -> Result<Vec<Vec<GenotypeCell>>, CoreError> {
-    let mut positions: Vec<u32> = chunk.iter().map(|(l, _)| l.pos).collect();
-    positions.sort_unstable();
-    positions.dedup();
-    let hot_facts: Vec<Vec<Vec<Fact>>> = state
-        .hot
-        .iter()
-        .map(|h| facts_by_position(&h.facts, &positions))
-        .collect();
-    let mut cursors: Vec<Option<Box<CallabilityForwardCursor>>> =
-        state.cold.iter().map(|_| None).collect();
-    let mut mask = Box::new(StripeBitset::new());
-    let mut scratch: Option<CascadeScratch> = None;
-    let mut discordant = BTreeSet::new();
-    let mut rows = Vec::with_capacity(chunk.len());
-
-    for (locus, query) in chunk {
-        let mut row = vec![GenotypeCell::default(); n_columns];
-        for (cold, cursor) in state.cold.iter().zip(&mut cursors) {
-            if let Some(sec) = cold.simple_section(ctx, *locus) {
-                scan_simple(ctx, cold, sec, *locus, cursor, &mut mask, &mut row)?;
-            } else {
-                let mut out = LocusResolution::default();
-                ctx.resolve_cold_tile_stripe(
-                    *locus,
-                    query.order(),
-                    cold.stripe,
-                    &cold.view,
-                    cold.aux.as_deref(),
-                    scratch.get_or_insert_with(CascadeScratch::new),
-                    &mut out,
-                    &mut discordant,
-                )?;
-                scatter(&out, cold.columns, &mut row);
-            }
-        }
-        let pos_idx = positions.partition_point(|&p| p < locus.pos);
-        for (hot, buckets) in state.hot.iter().zip(&hot_facts) {
-            let facts = buckets.get(pos_idx).map_or(&[][..], Vec::as_slice);
-            if facts.is_empty() {
+        scan.load_exact_quality()?;
+        let mut indices: Vec<u32> = Vec::new();
+        for ((_, query), (_, row)) in group.iter().zip(&mut rows) {
+            let Some(uid) = query.allele else {
                 continue;
+            };
+            indices.clear();
+            let mut target = None;
+            if let Some(view) = &scan.view {
+                for (idx, allele) in view.alleles_at_pos(query.pos_0based)? {
+                    indices.push(idx);
+                    if allele.uid == uid {
+                        target = Some(idx);
+                    }
+                }
             }
-            let mut out = LocusResolution::default();
-            ctx.resolve_facts_stripe(
-                *locus,
-                query.order(),
-                hot.stripe,
-                facts,
-                &mut scratch,
-                &mut out,
-                &mut discordant,
-            )?;
-            scatter(&out, hot.columns, &mut row);
+            scan.seek(query.pos_0based, &indices)?;
+            scan.load_dose(target, &uid);
+            scan.load_order(target, &uid);
+            fill_row(&scan, uid, stripe_columns, row);
         }
-        rows.push(row);
     }
     Ok(rows)
 }
 
-fn scatter(resolution: &LocusResolution, columns: &[u32], row: &mut [GenotypeCell]) {
-    for r in &resolution.resolved {
-        if let Some(cell) =
-            column_of(columns, r.subject.local_id()).and_then(|column| row.get_mut(column))
-        {
-            *cell = GenotypeCell {
-                ploidy: r.ploidy,
-                star: r.star,
-                ..GenotypeCell::default()
-            };
-            if let Some((call, dosage)) = r.call
-                && dosage > 0
-            {
-                cell.dosage = dosage;
-                cell.gq = call.gq;
-                cell.pass = call.pass;
+/// Writes the genotypes at the scan's position into the columns of its stripe.
+fn fill_row(scan: &StripeScan<'_>, uid: AlleleUid, columns: &[u32], row: &mut [GenotypeCell]) {
+    let state = &scan.state;
+    let haploid = state
+        .has_hap
+        .then(|| state.hap.iter())
+        .into_iter()
+        .flatten();
+    let called = state
+        .dip
+        .iter()
+        .map(|l| (l, 2))
+        .chain(haploid.map(|l| (l, 1)));
+    for (local, ploidy) in called {
+        if let Some(cell) = column_of(columns, local).and_then(|c| row.get_mut(c)) {
+            cell.ploidy = ploidy;
+            cell.star = state.star_of(local.0);
+            cell.dosage = scan.dose.dosage_of(local.0);
+            if let Some(phase) = &scan.phase {
+                cell.phase = phase.cell(local.0, cell.dosage > 0);
             }
         }
     }
-}
-
-fn scan_simple(
-    ctx: QueryContext<'_>,
-    cold: &ColdStripe<'_>,
-    sec: &ColdSection,
-    locus: Locus,
-    cursor: &mut Option<Box<CallabilityForwardCursor>>,
-    mask: &mut StripeBitset,
-    row: &mut [GenotypeCell],
-) -> Result<(), CoreError> {
-    let Some(uid) = locus.allele else {
-        return Ok(());
-    };
-    if !ctx
-        .manifest
-        .assay_scope(sec.modality)
-        .contains_locus(locus.contig, locus.pos)
-        || !ctx
-            .manifest
-            .site_passes(locus.window, sec.modality, locus.pos)
-    {
-        return Ok(());
-    }
-    let min_band = ctx
-        .manifest
-        .policy
-        .min_ref_band
-        .max(CallabilityBand::Band1Low);
-    let cursor = match cursor {
-        Some(c) => c,
-        None => cursor.insert(Box::new(sec.section.callability.forward_cursor()?)),
-    };
-    cursor.advance_and_fill_ref_pass(locus.pos, min_band, mask)?;
-    let site_of = |allele_idx: u32| {
-        sec.section
-            .sites
-            .iter()
-            .find(|s| s.allele_idx() == allele_idx)
-    };
-    for (allele_idx, _) in cold.view.alleles_at_pos(locus.pos)? {
-        if let Some(site) = site_of(allele_idx) {
-            mask.or_from_roaring(site.carriers())?;
+    let no_calls = scan.phase.iter().flat_map(|p| p.phased_no_calls().iter());
+    for local in no_calls {
+        if let Some(cell) = column_of(columns, local).and_then(|c| row.get_mut(c)) {
+            cell.phase = CellPhase::default().with_phased(true);
         }
     }
-    mask.and_inplace(&sec.active);
-    for local in mask.iter_ones() {
-        if let Some(cell) = column_of(cold.columns, local).and_then(|c| row.get_mut(c)) {
-            cell.ploidy = 2;
-        }
-    }
-    let Some(site) = cold.view.allele_index(&uid).and_then(site_of) else {
-        return Ok(());
-    };
-    for (rank, raw) in site.carriers().iter().enumerate() {
-        let Ok(local) = u16::try_from(raw).map(LocalSubjectId) else {
-            continue;
-        };
-        if !mask.contains(local) {
-            continue;
-        }
-        if let Some(cell) = column_of(cold.columns, local).and_then(|c| row.get_mut(c)) {
-            cell.dosage = if site.hom_alt().contains(raw) { 2 } else { 1 };
-            cell.pass = site.pass().contains(raw);
-            cell.gq = cold
-                .aux
-                .as_ref()
-                .and_then(|a| a.get_exact_call_attr(sec.modality, &uid, local.0))
-                .map_or_else(
-                    || site.gq_bins().get(rank).copied().map_or(0, dequantize_gq),
-                    |(gq, _)| gq,
-                );
-        }
-    }
-    Ok(())
+    scan.stripe_locus(Some(uid))
+        .for_each_call(state, |local, gq, pass| {
+            if let Some(cell) = column_of(columns, local).and_then(|c| row.get_mut(c))
+                && cell.dosage > 0
+            {
+                cell.gq = gq;
+                cell.pass = pass;
+            }
+        });
 }
 
 fn live_in_window(
@@ -538,7 +360,7 @@ fn live_in_window(
                 }
             }
         } else {
-            for fact in load_hot_stripe_facts(ctx, window, stripe, tile_ref)? {
+            for fact in load_live_facts(ctx, window, stripe)? {
                 if let Fact::Call(c) = fact
                     && (c.dosage > 0 || c.somatic)
                     && Some(c.subject) != exclude

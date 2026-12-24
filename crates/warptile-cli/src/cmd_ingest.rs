@@ -16,15 +16,18 @@ use warptile_core::{
 };
 use warptile_io::{
     IngestedCallset, RgfaGraph, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig,
-    VcfIngestOptions, ingest_gaf_reader, ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing,
-    into_callset_submission, stream_vcf_bulk_collapsing,
+    VcfIngestOptions, ingest_gaf_reader, into_callset_submission, spool_vcf_or_bcf_path,
+    stream_vcf_bulk_collapsing,
 };
 
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
-use crate::cmd_write::sync_contig_ploidy_kinds;
+use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::store_meta::StoreMeta;
+
+/// Callsets held uncompressed at a time during default ingest.
+const CALLSET_BATCH: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResolvedIngestParams {
@@ -92,23 +95,13 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     } else {
         cryptor
     };
-    let ingested = if args.collapse_hom_ref {
-        ingest_vcf_or_bcf_path_collapsing(
-            &args.input,
-            &options,
-            &mut meta.headers,
-            &mut meta.contigs,
-            cap_cryptor,
-        )?
-    } else {
-        ingest_vcf_or_bcf_path(
-            &args.input,
-            &options,
-            &mut meta.headers,
-            &mut meta.contigs,
-            cap_cryptor,
-        )?
-    };
+    let mut callsets = spool_vcf_or_bcf_path(
+        &args.input,
+        &options,
+        args.collapse_hom_ref,
+        &mut meta.headers,
+        &mut meta.contigs,
+    )?;
     apply_modality_scope_and_qc(
         engine,
         &mut meta.contigs,
@@ -119,18 +112,27 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     )?;
     sync_contig_ploidy_kinds(engine, meta);
 
-    let planned: Vec<PlannedCallset> = ingested
-        .iter()
-        .map(|item| PlannedCallset {
-            sample: item.sample_name.clone(),
-            callset: item.data.callset_id,
-            subject: item.data.subject,
+    let planned: Vec<PlannedCallset> = callsets
+        .planned()
+        .map(|(sample, callset, subject)| PlannedCallset {
+            sample: sample.to_owned(),
+            callset,
+            subject,
         })
         .collect();
-    meta.index_capsules_bulk(&ingested);
+    meta.index_sites(callsets.take_sites());
     check_and_register(engine, meta, sample_map.as_ref(), params, &planned)?;
     commit_scope_first(engine, args).await?;
-    let per_callset = stream_ingested_callsets(engine, ingested, params).await?;
+    let mut per_callset = Vec::with_capacity(callsets.len());
+    while !callsets.is_empty() {
+        let mut batch = Vec::new();
+        while batch.len() < CALLSET_BATCH
+            && let Some(callset) = callsets.next_callset(cap_cryptor)?
+        {
+            batch.push(callset);
+        }
+        per_callset.extend(stream_ingested_callsets(engine, batch, params).await?);
+    }
     let snapshot = engine.flush().await?;
     Ok(json!({
         "status": "ingested",
@@ -166,13 +168,11 @@ async fn ingest_vcf_bulk_streaming(
 
     let stream_cfg = StreamingBulkConfig {
         storage_profile: params.storage_profile,
+        columnar: true,
+        site_list: Some(meta.site_lists().next_id()?),
         ..StreamingBulkConfig::default()
     };
-    let cap_cryptor = if params.storage_profile.is_locus_only() {
-        None
-    } else {
-        cryptor
-    };
+    let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
     let output = stream_vcf_bulk_collapsing(
         &args.input,
         options,
@@ -194,18 +194,17 @@ async fn ingest_vcf_bulk_streaming(
                             params.modality,
                             params.partition,
                         )?;
+                        let metas = chunk.callsets_meta.iter().flatten();
                         let created = engine.begin_bulk_window_ingest(
-                            chunk
-                                .callsets_meta
-                                .iter()
-                                .flatten()
-                                .map(StreamedCallsetMeta::as_meta_tuple),
+                            metas.map(StreamedCallsetMeta::as_meta_tuple),
                             SexKaryotype::Unknown,
                         )?;
                         session.insert(created)
                     };
                     sess.record_counts(chunk.record_count, chunk.ref_block_count);
-                    sess.compact_and_upload_window_chunk(engine, chunk.facts_by_stripe_window)
+                    let columns = chunk.columns_by_stripe_window;
+                    let facts = chunk.facts_by_stripe_window;
+                    sess.compact_and_upload_columns(engine, columns, facts)
                         .await?;
                     Ok::<(), CoreError>(())
                 })
@@ -222,6 +221,7 @@ async fn ingest_vcf_bulk_streaming(
     meta.index_sites(output.unique_sites);
     let meta_index_ms = t_meta_idx.elapsed().as_secs_f64() * 1_000.0;
     let t_meta_save = Instant::now();
+    meta.site_lists().save(output.site_list.as_deref())?;
     check_and_register(engine, meta, sample_map, params, &planned)?;
     let meta_save_ms = t_meta_save.elapsed().as_secs_f64() * 1_000.0;
 
@@ -243,6 +243,7 @@ async fn ingest_vcf_bulk_streaming(
         output.capsules,
     )
     .await?;
+    refresh_summaries(engine, meta).await;
 
     Ok(format_bulk_streaming_response(
         &report,
