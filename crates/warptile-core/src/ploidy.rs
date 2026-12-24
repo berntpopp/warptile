@@ -215,6 +215,25 @@ impl CallabilityBand {
         }
     }
 
+    /// Classifies an explicitly **called** genotype, keeping missing quality distinct from zero.
+    ///
+    /// A called genotype is never [`Self::Band0Uncallable`]: missing `GQ` is full confidence in the
+    /// caller, while a reported `GQ == 0` or `DP < min_dp` is [`Self::Band1Low`].
+    #[must_use]
+    pub const fn from_call(gq: Option<u8>, dp: Option<u32>, min_dp: u32) -> Self {
+        if let Some(depth) = dp
+            && depth < min_dp
+        {
+            return Self::Band1Low;
+        }
+        match gq {
+            None => Self::Band3HighPass,
+            Some(q) if q < 20 => Self::Band1Low,
+            Some(q) if q < 30 => Self::Band2Medium,
+            Some(_) => Self::Band3HighPass,
+        }
+    }
+
     /// Returns `true` if this band qualifies as `SampleRefPass` under `min_band`.
     #[must_use]
     pub const fn meets(self, min_band: Self) -> bool {
