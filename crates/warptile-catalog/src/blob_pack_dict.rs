@@ -374,6 +374,12 @@ impl PackDictCache {
             .and_then(|guard| guard.get(&pack_id).cloned())
     }
 
+    pub(crate) fn remove(&self, pack_id: BlobPackId) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.remove(&pack_id);
+        }
+    }
+
     pub(crate) fn insert(&self, pack_id: BlobPackId, dict: Arc<[u8]>) {
         if let Ok(mut guard) = self.entries.write() {
             guard.insert(pack_id, dict);

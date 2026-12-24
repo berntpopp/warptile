@@ -24,7 +24,7 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
+    ObjectMeta, ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
 };
 use warptile_core::CoreError;
 
@@ -77,7 +77,26 @@ impl ObjectStoreCatalogKv {
     pub fn local(dir: &FsPath) -> Result<Self, CoreError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| CoreError::Storage(format!("create {}: {e}", dir.display())))?;
-        let fs = LocalFileSystem::new_with_prefix(dir).map_err(|e| store_err(&e))?;
+        Self::local_existing(dir)
+    }
+
+    /// Opens a `LocalFileSystem` backend rooted at an existing `dir` without creating anything.
+    ///
+    /// Every write is fsynced (file and parent directories) before it is acknowledged, matching
+    /// the durability of remote object stores.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if `dir` does not exist.
+    pub fn local_existing(dir: &FsPath) -> Result<Self, CoreError> {
+        if !dir.is_dir() {
+            return Err(CoreError::NotFound(format!(
+                "store directory {}",
+                dir.display()
+            )));
+        }
+        let fs = LocalFileSystem::new_with_prefix(dir)
+            .map_err(|e| store_err(&e))?
+            .with_fsync(true);
         Ok(Self::new(
             Arc::new(fs),
             "catalog",
@@ -142,7 +161,11 @@ impl ObjectStoreCatalogKv {
     async fn exists_impl(&self, key: &str) -> Result<bool, CoreError> {
         match self.strategy {
             CasStrategy::ConditionalUpdate => self.head_exists(&self.key_path(key)).await,
-            CasStrategy::VersionedCreate => self.head_exists(&self.version_path(key, 1)).await,
+            CasStrategy::VersionedCreate => {
+                // Version 1 is never pruned by this release; older releases did prune it.
+                Ok(self.head_exists(&self.version_path(key, 1)).await?
+                    || self.latest_chain_seq(key).await?.is_some())
+            }
         }
     }
 
@@ -260,6 +283,12 @@ impl ObjectStoreCatalogKv {
                 self.create_at(key, &self.key_path(key), 1, &value, 0).await
             }
             CasStrategy::VersionedCreate => {
+                if let Some(actual) = self.latest_chain_seq(key).await? {
+                    return Err(CoreError::CasConflict {
+                        expected: 0,
+                        actual,
+                    });
+                }
                 self.create_at(key, &self.version_path(key, 1), 1, &value, 0)
                     .await
             }
@@ -304,8 +333,9 @@ impl ObjectStoreCatalogKv {
                         expected.seq,
                     )
                     .await?;
-                // Prune older chain link best-effort to keep `kvv/` directory bounded.
-                if let Some(old_seq) = expected.seq.checked_sub(2).filter(|&s| s >= 1) {
+                // Prune older chain links best-effort to keep `kvv/` bounded. Version 1 stays as the
+                // atomic creation marker, so a key can never be created twice.
+                if let Some(old_seq) = expected.seq.checked_sub(2).filter(|&s| s >= 2) {
                     let _ = self.store.delete(&self.version_path(key, old_seq)).await;
                 }
                 Ok(ver)
@@ -376,13 +406,35 @@ impl ObjectStoreCatalogKv {
         }
     }
 
+    /// Lists every stored object under `prefix` with its logical key.
+    pub(crate) async fn list_objects(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, ObjectMeta)>, CoreError> {
+        let mut out = Vec::new();
+        self.walk(prefix, |key, meta| out.push((key, meta))).await?;
+        Ok(out)
+    }
+
     async fn list_impl(&self, prefix: &str) -> Result<Vec<String>, CoreError> {
+        let mut keys = BTreeSet::new();
+        self.walk(prefix, |key, _| {
+            keys.insert(key);
+        })
+        .await?;
+        Ok(keys.into_iter().collect())
+    }
+
+    async fn walk(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(String, ObjectMeta),
+    ) -> Result<(), CoreError> {
         let base = self.base_dir();
         let base_prefix = format!("{}/", base.as_ref());
         let start_dir = self.prefix_dir_path(prefix);
         let mut queue = VecDeque::new();
         queue.push_back(start_dir);
-        let mut keys = BTreeSet::new();
 
         while let Some(dir) = queue.pop_front() {
             let listing = match self.store.list_with_delimiter(Some(&dir)).await {
@@ -411,11 +463,11 @@ impl ObjectStoreCatalogKv {
                 };
                 let key = decode_path_segments(encoded_key)?;
                 if key.starts_with(prefix) {
-                    keys.insert(key);
+                    visit(key, obj);
                 }
             }
         }
-        Ok(keys.into_iter().collect())
+        Ok(())
     }
 }
 

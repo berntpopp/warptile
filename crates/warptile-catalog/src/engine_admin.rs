@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use object_store::path::Path;
-use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
+use object_store::ObjectStore;
 use tokio::task::JoinSet;
 use warptile_core::{
     AlleleUid, ConsequenceSet, CoreError, FieldId, SubjectStripeId, SuperTileId, WindowId,
@@ -19,7 +18,7 @@ use crate::compactor::{
 use crate::engine::{DATA_PREFIX, WarptileEngine, fetch};
 use crate::engine_commit::StagedStripeCompaction;
 use crate::facts::{Fact, allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos};
-use crate::frame::{fresh_object_uid, len_u64, put_create_bytes, store_err};
+use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::{ColumnVersionRef, DetachedColumnDescriptor, StripeStateRef};
 use crate::memwal::{CATALOG_WINDOW, WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalShardKey};
 use crate::model::PlaneEntry;
@@ -303,6 +302,7 @@ impl WarptileEngine {
         if stripes.is_empty() {
             return Ok(Vec::new());
         }
+        self.ensure_no_bulk_session()?;
         let wal_snap_lsn = self.wal.last_lsn();
         let mut staged_batch: Vec<StagedStripeCompaction> = Vec::with_capacity(stripes.len());
         let mut upload_tasks: Vec<TileUploadTask> = Vec::new();
@@ -370,7 +370,7 @@ impl WarptileEngine {
             for (comp, tiles_map) in staged_batch.iter_mut().zip(by_stripe) {
                 comp.uploaded_tiles = tiles_map.into_iter().collect();
             }
-            self.flush_with_compactions(&staged_batch).await?;
+            self.flush_with_compactions(&staged_batch, None).await?;
         }
         Ok(results)
     }
@@ -496,7 +496,7 @@ async fn execute_tile_upload(
     store: &Arc<dyn ObjectStore>,
     task: TileUploadTask,
 ) -> Result<TileUploadResult, CoreError> {
-    put_create_shared_bytes(store, &task.state_ref.object_key, task.wtl_bytes.clone()).await?;
+    put_create_bytes(store, &task.state_ref.object_key, task.wtl_bytes.clone()).await?;
     if let (Some(aux_key), Some(aux_bytes)) = (&task.state_ref.aux_column_key, task.aux_col_bytes) {
         put_create_bytes(store, aux_key, aux_bytes).await?;
     }
@@ -531,27 +531,5 @@ async fn collect_one_tile_upload(
                 "super-tile upload task failed: {join_err}"
             )))
         }
-    }
-}
-
-async fn put_create_shared_bytes(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    bytes: Bytes,
-) -> Result<(), CoreError> {
-    match store
-        .put_opts(
-            &Path::from(key),
-            PutPayload::from(bytes),
-            PutOptions::from(PutMode::Create),
-        )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(object_store::Error::AlreadyExists { .. }) => Err(CoreError::CasConflict {
-            expected: 0,
-            actual: 1,
-        }),
-        Err(e) => Err(store_err(&e)),
     }
 }

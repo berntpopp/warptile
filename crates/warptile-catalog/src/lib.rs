@@ -8,16 +8,22 @@ pub mod analytics;
 mod analytics_matmul;
 pub mod blob_pack;
 mod blob_pack_manager;
+mod blob_pack_rewrite;
+mod catalog_meta;
 pub mod compactor;
 pub mod deletion_vectors;
 pub mod engine;
 mod engine_admin;
 mod engine_bulk;
 mod engine_commit;
+mod engine_gc;
 mod engine_ops;
 mod engine_rebase;
 mod engine_recover;
+mod engine_replay;
 mod engine_scrub;
+mod engine_shred;
+mod engine_writer;
 pub mod facts;
 mod facts_differ;
 pub mod frame;
@@ -47,6 +53,7 @@ pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
 };
+pub use catalog_meta::CatalogMetaChange;
 pub use compactor::{
     CompactionDecision, CompactionOptions, PlaneChange, StripeCompactionInput,
     StripeCompactionResult, StripeCompactor,
@@ -58,6 +65,7 @@ pub use engine::{DEFAULT_MAX_SHARD_ENTRIES, DEFAULT_MAX_WAL_BYTES, EngineConfig,
 pub use engine_bulk::{
     BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport, BulkWindowIngestSession,
 };
+pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
 pub use facts::{
     BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
@@ -78,6 +86,7 @@ pub use memwal::{
     CATALOG_WINDOW, CallsetRegistration, MemWalView, RetireReason, ShardedMemWal,
     WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalSegmentRef, WalShardKey,
 };
+pub use memwal_segment::MAGIC_WAL_V2;
 pub use model::{
     AllelePlane, CONSEQUENCE_CLASS_COUNT, CallsetStatus, CallsetSubmission, CarrierCall,
     ConsequenceClass, ConsequenceSet, EngineSummary, IngestReceipt, LocusQuery, LocusQueryResult,
