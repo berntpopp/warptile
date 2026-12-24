@@ -14,6 +14,7 @@ use crate::boundary::BoundaryIndex;
 use crate::cascade::{CascadeConfig, CascadeCounts, CascadeResult, validate_precedence};
 use crate::cascade_full::evaluate_borrowed_full;
 use crate::cascade_kernel::{BorrowedModalityInputs, evaluate_borrowed_counts};
+use crate::inferred_stars::settle_and_borrow;
 use crate::range_read::strip_section_subtoc;
 use crate::section::{ModalitySection, SparseSectionScratch};
 use crate::section_wire::decode_sparse_inputs_from_wire;
@@ -558,14 +559,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
             rank += 1;
         }
 
-        let mut borrowed = [BorrowedModalityInputs::empty(ModalitySlot::HiFiWgs); 8];
-        let mut b_len = 0_usize;
-        for item in scratch.iter().take(count) {
-            if let (Some(b), Some(dst)) = (item.as_borrowed(), borrowed.get_mut(b_len)) {
-                *dst = b;
-                b_len += 1;
-            }
-        }
+        let (borrowed, b_len) = settle_and_borrow(scratch.get_mut(..count).unwrap_or_default());
         Ok((pos, cohort, borrowed, b_len))
     }
 

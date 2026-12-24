@@ -21,6 +21,7 @@ pub use crate::bench::{CohortTotals, StripeCascadeBenchUnit};
 pub use crate::bitset::{STRIPE_WORDS, StripeBitset};
 use crate::cascade_full::evaluate_borrowed_full;
 use crate::cascade_kernel::{BorrowedModalityInputs, evaluate_borrowed_counts};
+use crate::inferred_stars::settle_owned;
 
 /// Per-subject sex-karyotype membership masks for one stripe.
 ///
@@ -150,10 +151,18 @@ pub struct ModalityCallabilityInputs {
     pub het_carriers: StripeBitset,
     /// Homozygous `ALT` carriers.
     pub hom_alt_carriers: StripeBitset,
-    /// Heterozygous spanning-deletion (`*`) carriers.
+    /// Subjects with an explicit genotype of any quality; overrides inferred `*` alleles even
+    /// where the genotype fails `sample_ref_pass_mask`.
+    pub called_mask: Option<Box<StripeBitset>>,
+    /// Heterozygous explicit spanning-deletion (`*`) carriers.
     pub star_het: StripeBitset,
-    /// Homozygous spanning-deletion (`*/*`) carriers.
+    /// Homozygous explicit spanning-deletion (`*/*`) carriers.
     pub star_hom: StripeBitset,
+    /// Subjects with one `*` inferred from an upstream deletion. The cascade uses it only for
+    /// subjects without an explicit genotype in any modality.
+    pub inferred_star_het: Option<Box<StripeBitset>>,
+    /// Subjects with `*/*` inferred from upstream deletions, used like `inferred_star_het`.
+    pub inferred_star_hom: Option<Box<StripeBitset>>,
     /// `PloidyException::ZeroCopy` subjects.
     pub ploidy_zero: StripeBitset,
     /// `PloidyException::Haploid` subjects.
@@ -212,8 +221,11 @@ impl ModalityCallabilityInputs {
             is_targeted_resolution_pass: None,
             het_carriers: StripeBitset::new(),
             hom_alt_carriers: StripeBitset::new(),
+            called_mask: None,
             star_het: StripeBitset::new(),
             star_hom: StripeBitset::new(),
+            inferred_star_het: None,
+            inferred_star_hom: None,
             ploidy_zero: StripeBitset::new(),
             ploidy_haploid: StripeBitset::new(),
             ploidy_diploid: StripeBitset::new(),
@@ -487,7 +499,8 @@ pub fn evaluate_stripe_cascade_counts(
     config: &CascadeConfig,
     inputs: &[ModalityCallabilityInputs],
 ) -> Result<CascadeCounts, CoreError> {
-    let slots = validate_owned(config, inputs)?;
+    let inputs = settle_owned(inputs);
+    let slots = validate_owned(config, &inputs)?;
     let packed = pack_borrowed(&slots, inputs.len());
     let slice = packed.get(..inputs.len()).unwrap_or_default();
     Ok(evaluate_borrowed_counts(
@@ -511,7 +524,8 @@ pub fn evaluate_stripe_cascade_options(
     inputs: &[ModalityCallabilityInputs],
     compute_concordance: bool,
 ) -> Result<CascadeResult, CoreError> {
-    let slots = validate_owned(config, inputs)?;
+    let inputs = settle_owned(inputs);
+    let slots = validate_owned(config, &inputs)?;
     let packed = pack_borrowed(&slots, inputs.len());
     let slice = packed.get(..inputs.len()).unwrap_or_default();
     Ok(evaluate_borrowed_full(

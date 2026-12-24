@@ -26,6 +26,7 @@ mod cascade_full;
 mod cascade_kernel;
 pub mod columns;
 pub mod dosage_column;
+mod inferred_stars;
 pub mod matmul;
 pub mod planes;
 mod planes_wire;
@@ -56,7 +57,7 @@ pub use callability::{
     CallabilitySubBlock, ComplementBsiBuilder, ComplementBsiWindow, PlaneTransition, PolarBitmap,
     SUBBLOCK_BP, SUBBLOCKS_PER_WINDOW, clip_interval_to_window, scope_window_ranges,
 };
-pub use callability_cursor::CallabilityForwardCursor;
+pub use callability_cursor::{CallabilityForwardCursor, StarForwardCursor};
 pub use cascade::{
     CascadeConfig, CascadeCounts, CascadeResult, ConcordanceCell, GenotypeMasks, KaryotypeMasks,
     ModalityCallabilityInputs, PloidyMasks, evaluate_stripe_cascade,

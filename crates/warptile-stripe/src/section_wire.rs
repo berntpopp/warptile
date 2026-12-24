@@ -487,6 +487,17 @@ pub(crate) fn decode_sparse_inputs_from_wire(
 
     let mut scope_mask = Box::new(StripeBitset::new());
     let mut ref_pass = Box::new(StripeBitset::new());
+    let mut called = Box::new(StripeBitset::new());
+    decode_lazy_callability_at(
+        &mut cur.clone(),
+        expected_window,
+        pos_0based,
+        CallabilityBand::Band1Low,
+        &mut scope_mask,
+        &mut called,
+    )?;
+    out.called = Some(called);
+    scope_mask.clear_all();
     decode_lazy_callability_at(
         &mut cur,
         expected_window,
@@ -526,16 +537,7 @@ pub(crate) fn decode_wire_stars_and_ploidy(
     {
         let sdp = SpanningDeletionPlane::decode_wire(sdp_raw)?;
         let (s_het, s_hom) = sdp.star_at(off16);
-        if !s_het.is_empty() {
-            let mut b = Box::new(StripeBitset::new());
-            b.fill_from_roaring(&s_het)?;
-            out.star_het = Some(b);
-        }
-        if !s_hom.is_empty() {
-            let mut b = Box::new(StripeBitset::new());
-            b.fill_from_roaring(&s_hom)?;
-            out.star_hom = Some(b);
-        }
+        out.set_inferred_stars(&s_het, &s_hom)?;
     }
 
     let star_count = read_count(cur, 12, "star count")?;

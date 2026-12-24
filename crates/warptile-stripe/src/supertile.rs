@@ -22,6 +22,7 @@ use crate::cascade::{
 };
 use crate::cascade_full::evaluate_borrowed_full;
 use crate::cascade_kernel::{BorrowedModalityInputs, evaluate_borrowed_counts};
+use crate::inferred_stars::settle_and_borrow;
 use crate::planes::PlaneKind;
 use crate::section::{ModalitySection, SparseSectionScratch};
 use crate::somatic::SomaticPlane;
@@ -429,14 +430,7 @@ impl SuperTile {
                 count += 1;
             }
         }
-        let mut borrowed = [BorrowedModalityInputs::empty(ModalitySlot::HiFiWgs); 8];
-        let mut b_len = 0_usize;
-        for item in scratch.iter().take(count) {
-            if let (Some(b), Some(dst)) = (item.as_borrowed(), borrowed.get_mut(b_len)) {
-                *dst = b;
-                b_len += 1;
-            }
-        }
+        let (borrowed, b_len) = settle_and_borrow(scratch.get_mut(..count).unwrap_or_default());
         Ok((pos, cohort, borrowed, b_len))
     }
 

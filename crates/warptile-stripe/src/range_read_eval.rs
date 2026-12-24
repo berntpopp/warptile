@@ -18,6 +18,7 @@ use crate::callability::{EMPTY_PORTABLE_ROARING, eval_wbsi_subblock_into, window
 use crate::cascade::{CascadeConfig, CascadeCounts, CascadeResult, validate_precedence};
 use crate::cascade_full::evaluate_borrowed_full;
 use crate::cascade_kernel::{BorrowedModalityInputs, evaluate_borrowed_counts};
+use crate::inferred_stars::settle_and_borrow;
 use crate::range_read::{SECTION_SUBTOC_LEN_U32, SectionSubToc, SiteBlockKind};
 use crate::section::SparseSectionScratch;
 use crate::section_wire::decode_wire_stars_and_ploidy;
@@ -137,6 +138,14 @@ fn populate_scratch_from_leaf(
         offset_u16,
         min_band,
     )?;
+    let (_, called) = eval_callability_leaf(
+        cal_slice,
+        leaf.wbsi_subblock,
+        expected_window,
+        offset_u16,
+        CallabilityBand::Band1Low,
+    )?;
+    out.called = Some(called);
     out.scope_mask = Some(scope_mask);
     out.ref_pass_mask = Some(ref_pass);
 
@@ -286,14 +295,7 @@ fn prepare_leaf_borrowed<'a>(
             count += 1;
         }
     }
-    let mut borrowed = [BorrowedModalityInputs::empty(ModalitySlot::HiFiWgs); 8];
-    let mut b_len = 0_usize;
-    for item in scratch.iter().take(count) {
-        if let (Some(b), Some(dst)) = (item.as_borrowed(), borrowed.get_mut(b_len)) {
-            *dst = b;
-            b_len += 1;
-        }
-    }
+    let (borrowed, b_len) = settle_and_borrow(scratch.get_mut(..count).unwrap_or_default());
     Ok((cohort, borrowed, b_len))
 }
 

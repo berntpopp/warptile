@@ -175,6 +175,18 @@ impl SpanningDeletionPlane {
         self.star_at(offset).1
     }
 
+    /// Borrows the `[star_het, star_hom]` checkpoint and ascending `XOR` transitions of
+    /// `sub_block`, so forward scans need not rebuild the state at every locus.
+    #[must_use]
+    pub fn sub_block(&self, sub_block: usize) -> Option<(&[Bitmap; 2], &[PlaneTransition])> {
+        let planes = self.checkpoints.get(sub_block)?;
+        let transitions = self
+            .transitions
+            .get(sub_block)
+            .map_or(&[][..], Vec::as_slice);
+        Some((planes, transitions))
+    }
+
     /// Returns the number of `XOR` transitions stored for `sub_block`.
     #[must_use]
     pub fn transition_count(&self, sub_block: usize) -> usize {

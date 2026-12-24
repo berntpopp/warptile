@@ -6,11 +6,12 @@
 //! witnesses, heteroplasmy entries, and somatic planes in place, then compacts orphaned alleles
 //! and rebuilds the `SoA` allele directory.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use croaring::Bitmap;
 use warptile_core::{AlleleUid, CoreError, SubjectStripeId};
 
+use crate::boundary::{BoundaryIndex, BoundarySurrogate};
 use crate::section::ModalitySection;
 use crate::supertile::{AlleleSoaIndex, SuperTile, TileAllele};
 use crate::wirefmt::len_u32;
@@ -185,15 +186,61 @@ fn compact_alleles(tile: &mut SuperTile) -> Result<(Vec<AlleleUid>, u32), CoreEr
     Ok((pruned_alleles, remaining_alleles))
 }
 
+/// Returns `true` if a subject still carries a `*` across the part of `surrogate` that lies in
+/// `window`.
+fn has_star_across(tile: &SuperTile, surrogate: &BoundarySurrogate) -> bool {
+    let window = tile.boundary.window();
+    let start = u64::from(surrogate.start_0based)
+        .saturating_add(1)
+        .max(window.start_pos_0based());
+    let last = u64::from(surrogate.end_0based_excl)
+        .min(window.end_pos_0based())
+        .saturating_sub(1);
+    let offset = |pos: u64| u16::try_from(pos.saturating_sub(window.start_pos_0based())).ok();
+    let (Some(first), Some(last)) = (offset(start.min(last)), offset(last)) else {
+        return false;
+    };
+    tile.sections.values().any(|section| {
+        let carriers = |off| {
+            let (het, hom) = section.spanning_deletions.star_at(off);
+            het.or(&hom)
+        };
+        carriers(first).intersect(&carriers(last))
+    })
+}
+
 impl SuperTile {
+    /// Keeps only the boundary surrogates for which `keep` returns `true`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidInterval`] if a kept surrogate is invalid.
+    pub fn retain_boundary<F>(&mut self, mut keep: F) -> Result<(), CoreError>
+    where
+        F: FnMut(&BoundarySurrogate) -> bool,
+    {
+        let kept: Vec<BoundarySurrogate> = self
+            .boundary
+            .surrogates()
+            .iter()
+            .filter(|s| keep(s))
+            .copied()
+            .collect();
+        if kept.len() < self.boundary.len() {
+            self.boundary = BoundaryIndex::build(self.boundary.window(), kept)?;
+        }
+        Ok(())
+    }
+
     /// Scrubs all stripe-local subjects in `shredded` from every germline section and somatic
     /// plane in place, then prunes orphaned alleles with zero surviving carriers and rebuilds
     /// the allele directory and `SoA` index.
     ///
-    /// Position-keyed metadata (`site_qc_fail`, `scope`, `boundary`) is preserved intact.
+    /// Boundary surrogates stay only for alleles that still have a carrier here or whose deletion
+    /// a remaining subject still spans; `site_qc_fail` and `scope` are preserved intact.
     ///
     /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] if remaining allele counts overflow `u32`.
+    /// Returns [`CoreError::IntegerOverflow`] if remaining allele counts overflow `u32`, or the
+    /// errors of [`Self::retain_boundary`].
     pub fn scrub_subjects(&mut self, shredded: &Bitmap) -> Result<ScrubReport, CoreError> {
         if shredded.is_empty() {
             return Ok(ScrubReport {
@@ -220,6 +267,17 @@ impl SuperTile {
         }
 
         let (pruned_alleles, remaining_alleles) = compact_alleles(self)?;
+        let supported: HashSet<AlleleUid> = self
+            .boundary
+            .surrogates()
+            .iter()
+            .filter(|s| {
+                self.uid_to_idx.contains_key(&s.allele_uid)
+                    || (s.is_spanning_del && has_star_across(self, s))
+            })
+            .map(|s| s.allele_uid)
+            .collect();
+        self.retain_boundary(|s| supported.contains(&s.allele_uid))?;
         let scrubbed_subjects: u64 = touched_by_stripe.values().map(Bitmap::cardinality).sum();
         Ok(ScrubReport {
             scrubbed_subjects,
