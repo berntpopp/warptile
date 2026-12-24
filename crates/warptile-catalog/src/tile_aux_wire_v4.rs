@@ -145,7 +145,8 @@ fn decode_star_facts_v4(
     let dict_count = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
         context: "aux v4 star origin dict count",
     })?;
-    let mut dict = Vec::with_capacity(dict_count);
+    // Counts come from the file: allocate no more than the remaining bytes can hold.
+    let mut dict = Vec::with_capacity(dict_count.min(cur.remaining() / AlleleUid::WIRE_LEN));
     for _ in 0..dict_count {
         let raw = cur.read_array::<{ AlleleUid::WIRE_LEN }>()?;
         dict.push(AlleleUid::from_bytes(raw)?);
@@ -342,7 +343,7 @@ fn decode_group_headers_v4(
     group_count: usize,
     total_calls: usize,
 ) -> Result<DecodedGroupHeadersV4, CoreError> {
-    let mut headers = Vec::with_capacity(group_count);
+    let mut headers = Vec::with_capacity(group_count.min(cur.remaining() / AlleleUid::WIRE_LEN));
     let mut sum_counts = 0_usize;
     let mut expected_gq_len = 0_usize;
     let mut expected_hom_bytes = 0_usize;
@@ -544,4 +545,23 @@ pub(super) fn decode_binary_v4(bytes: &[u8]) -> Result<TileAuxData, CoreError> {
         star_facts,
         extra_somatic: tail.extra_somatic,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_counts_are_wire_errors_not_allocations() {
+        // Flags, then u32::MAX groups or star-origin alleles in a payload of a few bytes.
+        let mut groups = vec![0_u8];
+        groups.extend_from_slice(&u32::MAX.to_le_bytes());
+        groups.extend_from_slice(&[0; 4]);
+        assert!(decode_binary_v4(&groups).is_err());
+        let mut stars = Vec::new();
+        stars.extend_from_slice(&u32::MAX.to_le_bytes());
+        stars.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_star_facts_v4(&mut WireCursor::new(&stars), false).is_err());
+    }
 }
