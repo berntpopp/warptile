@@ -35,6 +35,7 @@ pub mod facts;
 mod facts_differ;
 mod facts_fold;
 mod facts_phase;
+mod facts_ploidy;
 mod facts_runs;
 mod facts_star;
 pub mod frame;
@@ -96,6 +97,7 @@ pub use facts::{
     derive_callset_facts, derive_partial_facts, explicit_star_origin, graph_snarl_window_pos,
     is_explicit_star, settle_phase, split_by_window,
 };
+pub use facts_ploidy::settle_ploidy;
 pub use frame::MAGIC_TILE_AUX_V4;
 pub use kv::{
     CasStrategy, CatalogKvStore, InMemoryCatalogKv, KvValue, KvVersion, ObjectStoreCatalogKv,

@@ -69,6 +69,29 @@ impl ParIntervals {
         }
     }
 
+    /// Regions of the human assembly that `descriptor` names, such as `GRCh38.p14`, `hg19` or
+    /// `T2T-CHM13v2.0`. `None` for any other coordinate system.
+    #[must_use]
+    pub fn of_assembly(descriptor: &str) -> Option<Self> {
+        let name = descriptor.to_ascii_lowercase();
+        let is_one_of = |names: &[&str]| {
+            names.iter().any(|known| {
+                // `hg19` does not name `hg190`.
+                name.strip_prefix(known)
+                    .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        };
+        if is_one_of(&["grch38", "hg38", "hs38"]) {
+            Some(Self::grch38())
+        } else if is_one_of(&["grch37", "hg19", "hs37", "b37"]) {
+            Some(Self::grch37())
+        } else if is_one_of(&["t2t-chm13", "chm13", "hs1"]) {
+            Some(Self::t2t_chm13v2())
+        } else {
+            None
+        }
+    }
+
     /// Returns `true` if `pos_0based` falls within `x_par`.
     #[must_use]
     pub fn is_x_par(&self, pos_0based: u32) -> bool {

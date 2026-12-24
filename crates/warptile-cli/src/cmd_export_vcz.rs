@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 use warptile_catalog::{GenotypeCell, WarptileEngine};
-use warptile_core::{ContigId, CoreError, ParIntervals};
+use warptile_core::{ContigId, CoreError};
 use warptile_io::{VczExportOptions, VczExportReport, VczStreamingWriter, call_width};
 
 use crate::args_export::ExportArgs;
@@ -56,7 +56,7 @@ pub fn run_export_vcz(
         options,
     )?;
 
-    let pseudoautosomal = ParIntervals::grch38();
+    let pseudoautosomal = engine.par_intervals().clone();
     let mut genotypes: Vec<i8> = Vec::new();
     let mut dosages: Vec<f32> = Vec::new();
     let mut phased: Vec<bool> = Vec::with_capacity(sample_ids.len());
@@ -67,7 +67,12 @@ pub fn run_export_vcz(
             dosages.clear();
             phased.clear();
             for (cell, sample) in row.iter().zip(&scope.samples) {
-                let width = call_width(sample.karyotype, kind, site.pos_0based, cell.ploidy, &pseudoautosomal);
+                let width = call_width(
+                    (sample.karyotype, kind),
+                    site.pos_0based,
+                    (cell.ploidy, cell.phase.one_copy()),
+                    &pseudoautosomal,
+                );
                 let (pair, dosage) = vcz_call(*cell, width).ok_or_else(|| {
                     CoreError::Codec(format!(
                         "sample {} has {width} copies at contig {} position {}; VCZ export holds at most 2",

@@ -22,7 +22,9 @@ use crate::model::SomaticHit;
 use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
-use crate::query_overlay::{HotOverlay, IntervalSweep, ploidy_kind, wal_subjects};
+use crate::query_overlay::{
+    HotOverlay, IntervalSweep, ploidy_kind, star_ploidy_kind, wal_subjects,
+};
 use crate::query_phase::{CarrierPhase, PhaseScan, hot_carriers};
 use crate::query_resolve::{EntryPlanes, StripeLocus};
 use crate::tile_codec::{TileAuxData, extract_subject_facts};
@@ -60,10 +62,15 @@ impl ColdSection {
     ) -> Result<Self, CoreError> {
         let cursor = section.callability.forward_cursor()?;
         let group = section.modality.as_u8();
-        let ploidy = (!section.ploidy.is_empty()).then(|| {
+        let has_ploidy = !section.ploidy.is_empty() || !section.star_ploidy.is_empty();
+        let ploidy = has_ploidy.then(|| {
             let mut sweep = IntervalSweep::new(words);
             for p in &section.ploidy {
                 let kind = ploidy_kind(p.exception.copy_count());
+                sweep.push(group, kind, p.local.0, p.start_0based..p.end_0based_excl);
+            }
+            for p in &section.star_ploidy {
+                let kind = star_ploidy_kind(Some(p.exception.copy_count()));
                 sweep.push(group, kind, p.local.0, p.start_0based..p.end_0based_excl);
             }
             sweep.finish();

@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use tracing::warn;
 use warptile_capsule::FileEnvelopeKeyring;
 use warptile_catalog::{EngineConfig, ManifestManager, ManifestSnapshot, StoreUri, WarptileEngine};
-use warptile_core::{CoreError, EnvelopeCryptor, StorageProfile};
+use warptile_core::{CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile};
 
 use crate::args::StoreAccessArgs;
 use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
@@ -152,4 +153,50 @@ pub async fn open_store_for_query(access: &StoreAccessArgs) -> Result<OpenedStor
         engine.set_cryptor(Some(dyn_cryptor));
     }
     Ok((engine, meta, keyring))
+}
+
+/// Coordinate system of a store that names none, and of input that names none either.
+const DEFAULT_COORD_SYSTEM: &str = "GRCh38";
+
+/// Coordinate system of the alleles in `engine`.
+#[must_use]
+pub fn coord_system_of(engine: &WarptileEngine) -> &str {
+    engine.coord_system().unwrap_or(DEFAULT_COORD_SYSTEM)
+}
+
+/// Records the coordinate system of a store that has none yet, or checks `requested` against it.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if `requested` is not the coordinate system of the store, or if an
+/// older store holds alleles of another one than its first new input.
+pub fn settle_coord_system(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    requested: Option<&str>,
+) -> Result<(), CoreError> {
+    let name = requested
+        .unwrap_or_else(|| coord_system_of(engine))
+        .to_owned();
+    if engine.coord_system().is_none() {
+        let digest = CoordSystemDigest::from_descriptor(&name);
+        if meta
+            .sorted_sites()
+            .iter()
+            .any(|s| s.allele_uid.coord_system != digest)
+        {
+            return Err(CoreError::Codec(format!(
+                "the store holds alleles of another coordinate system than {name}; name it with \
+                 --coord-system"
+            )));
+        }
+    }
+    let is_new = engine.coord_system().is_none();
+    engine.set_coord_system(&name)?;
+    if is_new && ParIntervals::of_assembly(&name).is_none() {
+        warn!(
+            coord_system = %name,
+            "unknown assembly: chrX is treated as if it had no pseudoautosomal regions"
+        );
+    }
+    Ok(())
 }

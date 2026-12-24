@@ -8,7 +8,7 @@
 //! - `I` becomes a left-anchored insertion, or a content-addressed `NovelAssemblySeq`
 //!   (VRS `sha512t24u` digest) when the insertion is `>= 50 bp`.
 //! - `D` becomes a left-anchored deletion (symbolic `<DEL>` when `>= 50 bp`) and, for
-//!   deletions `>= 2 bp`, a [`SpanningDeletionInterval`] over the deleted bases.
+//!   deletions, a [`SpanningDeletionInterval`] over the deleted bases.
 //!
 //! The capsule is haploid: projected calls carry `GT = 1` with a `Haploid` ploidy override,
 //! and spanning deletions are flagged `is_hom` because the sole haplotype carries `*`.
@@ -29,7 +29,7 @@ use crate::section::{compress_zstd_tl, decompress_zstd_bounded};
 /// Minimum insertion/deletion length treated as a structural variant.
 pub const SV_MIN_LEN: u32 = 50;
 /// Minimum deletion length emitting a spanning deletion interval.
-pub const SPANNING_DEL_MIN_LEN: u32 = 2;
+pub const SPANNING_DEL_MIN_LEN: u32 = 1;
 /// Bases of a novel insertion kept inline as a diagnostic preview.
 pub const NOVEL_PREVIEW_LEN: usize = 16;
 

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::records::OneCopy;
 
 /// Diploid, haploid, or uncalled genotype using 0-based allele indices (`0 = REF`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,6 +61,16 @@ impl GenotypeCall {
         self.alleles.len() > 1
             && self.alt_dosage_for(allele_1based) == 1
             && self.alleles.first() == Some(&Some(allele_1based))
+    }
+
+    /// How the genotype is written if exactly one copy is called.
+    #[must_use]
+    pub fn one_copy(&self) -> OneCopy {
+        match (self.called_ploidy(), self.alleles.len()) {
+            (1, 1) => OneCopy::Haploid,
+            (1, _) => OneCopy::Half,
+            _ => OneCopy::Unknown,
+        }
     }
 
     /// Returns `true` if all alleles are called and equal to `0` (`REF`).

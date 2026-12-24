@@ -66,7 +66,7 @@ type Counts = BTreeMap<String, (u64, u64, u64)>;
 
 fn summary(store: &Store) -> Counts {
     let mut out = Counts::new();
-    for contig in ["chr1", "chrM"] {
+    for contig in ["chr1", "chrX", "chrM"] {
         let path = store.path("summary.tsv");
         let args = ["--mode", "summary", "--contig", contig, "--out", &path];
         store.run("query", &args);
@@ -112,7 +112,7 @@ fn exported(store: &Store) -> Vec<String> {
 /// Four samples delete 201..=204 with 2, 2, 1 and 0 called or deleted copies.
 #[test]
 fn an_inferred_star_has_the_ploidy_of_its_deletion() {
-    for contig in ["chr1", "chrM"] {
+    for contig in ["chr1", "chrX", "chrM"] {
         let first = format!("{contig} 200 ATTTT A 0/1 1/1 1 0");
         let second = format!("{contig} 203 T C 0/1");
         in_every_mode(&[vec![&first], vec![&second]], |store, context| {
@@ -247,7 +247,7 @@ fn expected_counts(batches: &[Vec<String>]) -> Counts {
 fn random_batch(rng: &mut u64) -> Vec<String> {
     let samples = 1 + next(rng, 4);
     let mut rows = Vec::new();
-    for contig in ["chr1", "chrM"] {
+    for contig in ["chr1", "chrX", "chrM"] {
         // Close to the end of a window on chr1, so that deletions cross it.
         let mut pos = if contig == "chr1" { 65_505 } else { 100 };
         for _ in 0..10 {

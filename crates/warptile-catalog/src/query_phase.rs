@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use croaring::Bitmap;
-use warptile_core::{CoreError, ModalitySlot, WindowId};
+use warptile_core::{CoreError, ModalitySlot, OneCopy, WindowId};
 use warptile_stripe::ModalitySection;
 
 use crate::facts::{CallFact, Fact, PhaseKind, is_explicit_star};
@@ -25,6 +25,8 @@ impl CellPhase {
     const ALLELE_FIRST: u8 = 2;
     const STAR_FIRST: u8 = 4;
     const CALLED_FIRST: u8 = 8;
+    const HAPLOID: u8 = 16;
+    const HALF: u8 = 32;
 
     const fn with(self, flag: u8, set: bool) -> Self {
         if set { Self(self.0 | flag) } else { self }
@@ -52,6 +54,25 @@ impl CellPhase {
     #[must_use]
     pub const fn with_called_first(self, set: bool) -> Self {
         self.with(Self::CALLED_FIRST, set)
+    }
+
+    /// Says how a genotype with one called copy is written.
+    #[must_use]
+    pub const fn with_one_copy(self, written: OneCopy) -> Self {
+        self.with(Self::HAPLOID, matches!(written, OneCopy::Haploid))
+            .with(Self::HALF, matches!(written, OneCopy::Half))
+    }
+
+    /// See [`Self::with_one_copy`].
+    #[must_use]
+    pub const fn one_copy(self) -> OneCopy {
+        if self.0 & Self::HALF != 0 {
+            OneCopy::Half
+        } else if self.0 & Self::HAPLOID != 0 {
+            OneCopy::Haploid
+        } else {
+            OneCopy::Unknown
+        }
     }
 
     /// `true` for `|`, whatever the genotype carries at the position.
@@ -137,6 +158,8 @@ struct EntryPhase {
     phased: SetSweep,
     phased_no_call: SetSweep,
     called_first: SetSweep,
+    haploid: SetSweep,
+    half: SetSweep,
     /// Subjects whose single explicit `*` is written first, by position.
     star_first: BTreeMap<u32, Bitmap>,
 }
@@ -188,6 +211,8 @@ impl EntryPhase {
             phased: sweep(PhaseKind::Phased),
             phased_no_call: sweep(PhaseKind::PhasedNoCall),
             called_first: sweep(PhaseKind::CalledFirst),
+            haploid: sweep(PhaseKind::Haploid),
+            half: sweep(PhaseKind::Half),
             star_first,
         })
     }
@@ -200,6 +225,8 @@ pub(crate) struct PhaseScan {
     /// Phased genotypes without a called copy.
     phased_no_call: Bits,
     called_first: Bits,
+    haploid: Bits,
+    half: Bits,
     star_first: Bits,
     /// Carriers of the queried allele whose call of it is phased.
     allele_phased: Bits,
@@ -238,6 +265,8 @@ impl PhaseScan {
             phased: Bits::new(words),
             phased_no_call: Bits::new(words),
             called_first: Bits::new(words),
+            haploid: Bits::new(words),
+            half: Bits::new(words),
             star_first: Bits::new(words),
             allele_phased: Bits::new(words),
             allele_first: Bits::new(words),
@@ -259,6 +288,8 @@ impl PhaseScan {
             &mut self.phased,
             &mut self.phased_no_call,
             &mut self.called_first,
+            &mut self.haploid,
+            &mut self.half,
             &mut self.star_first,
         ] {
             bits.clear_all();
@@ -277,6 +308,8 @@ impl PhaseScan {
             self.tmp.copy_from(entry.called_first.seek(pos));
             self.tmp.andnot(&ev.carriers);
             self.called_first.or_and(&self.tmp, claimed);
+            self.haploid.or_and(entry.haploid.seek(pos), claimed);
+            self.half.or_and(entry.half.seek(pos), claimed);
             self.phased_no_call
                 .or_and(entry.phased_no_call.seek(pos), &ev.active);
             if let Some(set) = entry.star_first.get(&pos) {
@@ -303,15 +336,25 @@ impl PhaseScan {
         add_carriers(first, state, &mut self.tmp, &mut self.allele_first);
     }
 
-    /// Phase of the called genotype of `local`, which `carries` the queried allele or not.
-    pub(crate) fn cell(&self, local: u16, carries: bool) -> CellPhase {
+    /// Phase of the genotype of `local`, called on `ploidy` copies, which `carries` the queried allele or not.
+    pub(crate) fn cell(&self, local: u16, ploidy: u8, carries: bool) -> CellPhase {
         // Two source lines at one position can disagree, so the line of the allele decides.
         let phased = if carries {
             &self.allele_phased
         } else {
             &self.phased
         };
+        let one_copy = if ploidy != 1 {
+            OneCopy::Unknown
+        } else if self.half.contains(local) {
+            OneCopy::Half
+        } else if self.haploid.contains(local) {
+            OneCopy::Haploid
+        } else {
+            OneCopy::Unknown
+        };
         CellPhase::default()
+            .with_one_copy(one_copy)
             .with_phased(phased.contains(local))
             .with_allele_first(self.allele_first.contains(local))
             .with_star_first(self.star_first.contains(local))

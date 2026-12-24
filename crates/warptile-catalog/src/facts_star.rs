@@ -73,8 +73,9 @@ pub(crate) type StarSpan = (LocalSubjectId, u32, u32, Option<u8>);
 
 /// Ploidy entries of the inferred stars `spans` of one section, in absolute coordinates.
 ///
-/// Where deletions of one subject overlap, the highest ploidy counts. A deletion without a recorded
-/// ploidy leaves it to the karyotype, so there is no entry where one covers.
+/// Where deletions of one subject overlap, the highest ploidy counts. One without a recorded ploidy
+/// has the usual one of the contig, which is at least one copy and at most two: it leaves no entry
+/// unless a deletion called on two copies covers the same position.
 pub(crate) fn star_ploidy_entries(
     mut spans: Vec<StarSpan>,
     win_start: u32,
@@ -100,10 +101,9 @@ pub(crate) fn star_ploidy_entries(
         let mut from = 0_u32;
         for (at, begins, slot) in edges {
             let copies = match open {
-                [0, 0, 0, 0] => None,
-                [0, _, 0, 0] => Some(0),
-                [0, _, _, 0] => Some(1),
-                [0, ..] => Some(2),
+                [_, _, _, two] if two > 0 => Some(2),
+                [0, _, one, _] if one > 0 => Some(1),
+                [0, zero, ..] if zero > 0 => Some(0),
                 _ => None,
             };
             if let Some(copies) = copies.filter(|_| from < at) {
@@ -273,6 +273,9 @@ mod tests {
             (2, 20, 30, None),
             (3, 0, 9, None),
             (4, 5, 6, Some(0)),
+            // Two copies are never fewer than the usual number, which is one on chrM.
+            (5, 10, 40, None),
+            (5, 20, 30, Some(2)),
         ];
         let spans = spans.map(|(id, start, end, copies)| (LocalSubjectId(id), start, end, copies));
         let entries = star_ploidy_entries(spans.to_vec(), 1000).unwrap();
@@ -293,6 +296,7 @@ mod tests {
             (2, 1010, 1020, 1),
             (2, 1030, 1040, 1),
             (4, 1005, 1006, 0),
+            (5, 1020, 1030, 2),
         ];
         assert_eq!(got, want);
 

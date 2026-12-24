@@ -11,6 +11,7 @@
 //! * an inferred `*` applies only where the subject has no usable explicit call, and never where
 //!   the same modality called the site below the quality policy;
 //! * two overlapping heterozygous deletions of one subject are `*/*`;
+//! * an inferred `*` has the ploidy called with its deletion, if that is recorded;
 //! * explicit ploidy exceptions win over the karyotype-derived ploidy.
 
 use croaring::Bitmap;
@@ -47,9 +48,13 @@ pub(crate) struct ModEvidence {
     pub(crate) ploidy_zero: Bits,
     pub(crate) ploidy_hap: Bits,
     pub(crate) ploidy_dip: Bits,
+    /// Subjects whose inferred `*` comes from a deletion called on one / two copies.
+    pub(crate) star_hap: Bits,
+    pub(crate) star_dip: Bits,
     pub(crate) has_star: bool,
     pub(crate) has_inferred: bool,
     pub(crate) has_ploidy: bool,
+    pub(crate) has_star_ploidy: bool,
 }
 
 impl ModEvidence {
@@ -69,9 +74,12 @@ impl ModEvidence {
             ploidy_zero: empty(),
             ploidy_hap: empty(),
             ploidy_dip: empty(),
+            star_hap: empty(),
+            star_dip: empty(),
             has_star: false,
             has_inferred: false,
             has_ploidy: false,
+            has_star_ploidy: false,
         }
     }
 
@@ -93,6 +101,10 @@ impl ModEvidence {
             self.ploidy_hap.clear_all();
             self.ploidy_dip.clear_all();
         }
+        if std::mem::take(&mut self.has_star_ploidy) {
+            self.star_hap.clear_all();
+            self.star_dip.clear_all();
+        }
     }
 
     /// Drops every subject outside `mask` from the locus evidence.
@@ -113,6 +125,10 @@ impl ModEvidence {
             self.ploidy_hap.and(mask);
             self.ploidy_dip.and(mask);
         }
+        if self.has_star_ploidy {
+            self.star_hap.and(mask);
+            self.star_dip.and(mask);
+        }
     }
 
     /// Records a ploidy exception of one subject.
@@ -123,6 +139,16 @@ impl ModEvidence {
             _ => self.ploidy_dip.set(local),
         }
         self.has_ploidy = true;
+    }
+
+    /// Records the called ploidy of the deletions behind the inferred `*` of one subject.
+    pub(crate) fn set_star_ploidy(&mut self, copies: u8, local: u16) {
+        match copies {
+            0 => return,
+            1 => self.star_hap.set(local),
+            _ => self.star_dip.set(local),
+        }
+        self.has_star_ploidy = true;
     }
 
     fn explicit(&self, out: &mut Bits) {
@@ -235,6 +261,9 @@ pub(crate) struct LocusState {
     /// Subjects with exactly one / two `*` copies.
     pub(crate) star_one: Bits,
     pub(crate) star_two: Bits,
+    /// Subjects whose inferred `*` has a called ploidy of one / two copies.
+    inferred_hap: Bits,
+    inferred_dip: Bits,
     pub(crate) has_star: bool,
     pub(crate) has_hap: bool,
     pub(crate) callable: u64,
@@ -261,6 +290,8 @@ impl LocusState {
             dip: empty(),
             star_one: empty(),
             star_two: empty(),
+            inferred_hap: empty(),
+            inferred_dip: empty(),
             has_star: false,
             has_hap: false,
             callable: 0,
@@ -326,6 +357,11 @@ impl LocusState {
                 self.star_one.or_and(claimed, &m.star_het);
             }
         }
+        let has_star_ploidy = mods.iter().any(|m| m.has_star_ploidy);
+        if has_star_ploidy {
+            self.inferred_hap.clear_all();
+            self.inferred_dip.clear_all();
+        }
         for ((m, claimed), explicit) in mods.iter().zip(&mut self.claimed).zip(&self.explicit) {
             if !m.in_scope || !m.has_inferred {
                 continue;
@@ -336,6 +372,11 @@ impl LocusState {
             claimed.or(&self.tmp);
             self.star_two.or_and(&self.tmp, &m.inferred_hom);
             self.star_one.or_and(&self.tmp, &m.inferred_het);
+            if m.has_star_ploidy {
+                self.inferred_dip.or_and(&self.tmp, &m.star_dip);
+                self.inferred_hap.or_and(&self.tmp, &m.star_hap);
+                self.inferred_hap.andnot(&m.star_dip);
+            }
         }
         self.apply_ploidy(mods, expected, par);
         self.finish_counts(expected, par);
@@ -348,7 +389,7 @@ impl LocusState {
             &expected.non_par
         };
         self.has_hap = !matches!(expected.kind, ContigPloidyKind::Autosome)
-            || mods.iter().any(|m| m.has_ploidy);
+            || mods.iter().any(|m| m.has_ploidy || m.has_star_ploidy);
         if !self.has_hap {
             self.dip.copy_from(&self.taken);
             self.zero_ploidy = 0;
@@ -357,16 +398,22 @@ impl LocusState {
         self.hap.clear_all();
         self.dip.clear_all();
         for (m, claimed) in mods.iter().zip(&mut self.claimed) {
+            self.tmp.copy_from(claimed);
             if m.has_ploidy {
-                // Precedence of exceptions matches the lowest copy number: 0, then 1, then 2.
-                self.tmp.copy_from(claimed);
                 self.tmp.andnot(&m.ploidy_zero);
-                self.hap.or_and(&self.tmp, &m.ploidy_hap);
-                self.tmp.andnot(&m.ploidy_hap);
+            }
+            if m.has_star_ploidy {
+                self.dip.or_and(&self.tmp, &self.inferred_dip);
+                self.tmp.andnot(&self.inferred_dip);
+                self.hap.or_and(&self.tmp, &self.inferred_hap);
+                self.tmp.andnot(&self.inferred_hap);
+            }
+            if m.has_ploidy {
+                // Of several calls, the one with more copies wins.
                 self.dip.or_and(&self.tmp, &m.ploidy_dip);
                 self.tmp.andnot(&m.ploidy_dip);
-            } else {
-                self.tmp.copy_from(claimed);
+                self.hap.or_and(&self.tmp, &m.ploidy_hap);
+                self.tmp.andnot(&m.ploidy_hap);
             }
             self.hap.or_and(&self.tmp, &table.hap);
             self.dip.or_and(&self.tmp, &table.dip);

@@ -25,6 +25,7 @@ use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::store_meta::StoreMeta;
+use crate::store_open::coord_system_of;
 
 /// Callsets held uncompressed at a time during default ingest.
 const CALLSET_BATCH: usize = 16;
@@ -63,7 +64,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
 ) -> Result<serde_json::Value, CoreError> {
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let options = VcfIngestOptions {
-        coord_system: CoordSystemDigest::from_descriptor(&args.coord_system),
+        coord_system: CoordSystemDigest::from_descriptor(coord_system_of(engine)),
         base_callset_id: params.callset_id,
         base_subject_id: GlobalSubjectId(args.subject_id),
         subject_overrides: sample_map
@@ -376,7 +377,7 @@ pub(crate) async fn ingest_rgfa_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
-    let graph = RgfaGraph::from_path(&args.input, &args.coord_system)?;
+    let graph = RgfaGraph::from_path(&args.input, coord_system_of(engine))?;
     let snarls = graph.detect_snarls();
     let records = graph.walks_to_records();
     let subject = GlobalSubjectId(args.subject_id);
@@ -437,9 +438,9 @@ pub(crate) async fn ingest_gaf_file(
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
     let graph = if let Some(rgfa_path) = &args.rgfa {
-        RgfaGraph::from_path(rgfa_path, &args.coord_system)?
+        RgfaGraph::from_path(rgfa_path, coord_system_of(engine))?
     } else {
-        RgfaGraph::parse_str("", &args.coord_system)?
+        RgfaGraph::parse_str("", coord_system_of(engine))?
     };
     let gaf_file = File::open(&args.input)
         .map_err(|e| CoreError::Storage(format!("open GAF {}: {e}", args.input.display())))?;

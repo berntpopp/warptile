@@ -319,7 +319,8 @@ fn encode_bcf_calls(calls: &Calls, n_alts: usize) -> Result<Vec<u8>, CoreError> 
     let mut out = Vec::new();
     put_ints(&mut out, &[Key::Gt as i32])?;
     // GT code: (allele + 1) << 1, so 0 is missing; END is the end-of-vector sentinel. Bit 0 says
-    // that the allele is phased with the one before it.
+    // that the allele is phased. For the first allele it repeats what the others say, as VCF 4.4
+    // implies; a haploid call is phased, and a haploid no-call is not. htslib writes the same codes.
     let wide = n_alts > 60;
     put_descriptor(
         &mut out,
@@ -328,7 +329,13 @@ fn encode_bcf_calls(calls: &Calls, n_alts: usize) -> Result<Vec<u8>, CoreError> 
     )?;
     let width = calls.width.max(1);
     for (i, &allele) in calls.alleles.iter().enumerate() {
-        let phased = i % width > 0 && calls.phased.get(i / width).copied().unwrap_or(false);
+        let next = calls.alleles.get(i.saturating_add(1));
+        let is_haploid = i % width == 0 && (width == 1 || next == Some(&ALLELE_END));
+        let phased = if is_haploid {
+            allele != ALLELE_MISSING
+        } else {
+            calls.phased.get(i / width).copied().unwrap_or(false)
+        };
         let code = allele.saturating_add(1).saturating_mul(2) | i16::from(phased);
         match (wide, allele == ALLELE_END) {
             (true, true) => out.extend_from_slice(&(i16::MIN + 1).to_le_bytes()),

@@ -1,8 +1,8 @@
 //! Streaming multi-sample cohort `VCF`/`BCF` writer over resolved [`GenotypeCell`]s.
 //!
 //! Genotypes keep the separator and the allele order of the source call. Stores written before tiles
-//! kept phase give unphased genotypes in ascending order. A subject called on fewer copies than its
-//! expected ploidy is a half-call (`./1`); an uncalled subject is missing (`./.`), never `0/0`.
+//! kept phase give unphased genotypes in ascending order. Haploid calls (`1`) and half-calls (`./1`)
+//! are written as they were called, see [`call_width`]; an uncalled subject is missing (`./.`), never `0/0`.
 
 use std::io::Write;
 
@@ -10,7 +10,7 @@ use noodles::bgzf;
 use rayon::prelude::*;
 use warptile_catalog::{GenotypeCell, LocusQueryResult, allele_linear_locus};
 use warptile_core::{
-    ContigId, ContigPloidyKind, CoreError, ParIntervals, SexKaryotype, expected_ploidy,
+    ContigId, ContigPloidyKind, CoreError, OneCopy, ParIntervals, SexKaryotype, expected_ploidy,
 };
 
 use super::CohortVariantSite;
@@ -122,7 +122,8 @@ struct Layout {
 }
 
 impl<W: Write> CohortVcfWriter<W> {
-    /// Writes the header for the contigs of `sites` and the given samples.
+    /// Writes the header for the contigs of `sites` and the given samples. `par` are the
+    /// pseudoautosomal regions of the store.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] on write failure.
@@ -132,6 +133,7 @@ impl<W: Write> CohortVcfWriter<W> {
         sites: &[CohortVariantSite],
         samples: Vec<CohortSample>,
         options: CohortVcfOptions,
+        par: ParIntervals,
     ) -> Result<Self, CoreError> {
         let mut used: Vec<ContigId> = sites.iter().map(|s| s.contig).collect();
         used.sort_unstable();
@@ -166,7 +168,7 @@ impl<W: Write> CohortVcfWriter<W> {
                 contigs: used,
                 samples,
                 options,
-                par: ParIntervals::grch38(),
+                par,
             },
             records: 0,
         })
@@ -305,8 +307,12 @@ impl Layout {
         for (column, sample) in self.samples.iter().enumerate() {
             let cells = members.iter().filter_map(|(_, row)| row.get(column));
             let (mut ploidy, mut star, mut copies, mut quality) = (0_u8, 0_u8, 0_u8, 0_u8);
+            let mut written = OneCopy::Unknown;
             for cell in cells.clone() {
-                ploidy = ploidy.max(cell.ploidy);
+                if cell.ploidy >= ploidy {
+                    ploidy = cell.ploidy;
+                    written = cell.phase.one_copy();
+                }
                 star = star.max(cell.star);
                 copies = copies.saturating_add(cell.dosage);
                 quality = quality.max(cell.gq);
@@ -318,7 +324,12 @@ impl Layout {
                 return Ok(None);
             }
             let star = star.min(ploidy - copies);
-            let expected = call_width(sample.karyotype, kind, first.pos_0based, ploidy, &self.par);
+            let expected = call_width(
+                (sample.karyotype, kind),
+                first.pos_0based,
+                (ploidy, written),
+                &self.par,
+            );
             counts.an = counts.an.saturating_add(u64::from(ploidy));
             counts.star = counts.star.saturating_add(u64::from(star));
             for (slot, cell) in counts.alts.iter_mut().zip(cells.clone()) {
@@ -483,16 +494,21 @@ fn write_err(e: &std::io::Error) -> CoreError {
     CoreError::Storage(format!("write cohort export: {e}"))
 }
 
-/// Copies a genotype is written with. Ploidy comes from the call; the karyotype only decides
-/// whether a single called copy is a haploid call or half of a diploid one.
+/// Copies a genotype with `ploidy` called ones is written with. A store records whether a single
+/// called copy was a haploid call or half of a diploid one. Only where it does not, as in older
+/// stores, does the karyotype decide.
 #[must_use]
 pub fn call_width(
-    karyotype: SexKaryotype,
-    kind: ContigPloidyKind,
+    (karyotype, kind): (SexKaryotype, ContigPloidyKind),
     pos_0based: u32,
-    ploidy: u8,
+    (ploidy, written): (u8, OneCopy),
     par: &ParIntervals,
 ) -> u8 {
+    match (ploidy, written) {
+        (1, OneCopy::Haploid) => return 1,
+        (1, OneCopy::Half) => return 2,
+        _ => {}
+    }
     let expected = expected_ploidy(karyotype, kind, pos_0based, par);
     // Outside the PAR one called copy of a subject of unknown sex is a haploid call.
     let haploid = ploidy == 1

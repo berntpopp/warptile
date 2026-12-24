@@ -506,7 +506,8 @@ pub fn write_plink2_fileset(
     let sample_ct = u32::try_from(samples.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "PGEN sample_ct (u32)",
     })?;
-    let par = ParIntervals::grch38();
+    // The copies of chrY do not depend on the pseudoautosomal regions.
+    let par = ParIntervals::default();
     let masked_variants: Vec<PgenVariantRecord> = variants
         .iter()
         .map(|v| v.with_zero_ploidy_masked(samples, &par))

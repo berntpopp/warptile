@@ -22,7 +22,7 @@ use crate::format::{GRAPH_CONTIG, WarpCapsuleData};
 use crate::quantize::{record_alt_index, record_passes};
 
 /// Minimum deleted base-pair count emitting a downstream spanning deletion (`*`) interval.
-pub const MIN_SPANNING_DELETION_BP: usize = 2;
+pub const MIN_SPANNING_DELETION_BP: usize = 1;
 
 /// Stateless streaming capsule differ.
 #[derive(Debug, Clone, Copy, Default)]
@@ -147,7 +147,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
 }
 
 /// Computes a parsimony-normalized [`SpanningDeletionInterval`] for a linear `(pos, REF, ALT)`
-/// deletion allele (`>= 2 bp` net deleted bases).
+/// deletion allele (at least one net deleted base).
 ///
 /// Trims shared suffix and prefix bases via [`normalize_linear_allele`] before computing the
 /// deleted span so redundant context padding never over-extends `[pos + 1, pos + ref_len)`, and
@@ -197,7 +197,7 @@ pub fn linear_spanning_deletion(
 }
 
 /// Derives the parsimony-normalized [`SpanningDeletionInterval`] for a linear deletion record
-/// when its primary ALT allele has `dosage > 0` and deletes `>= 2 bp`.
+/// when its primary ALT allele has `dosage > 0` and deletes at least one base.
 #[must_use]
 pub fn record_spanning_deletion(record: &CapsuleVariantRecord) -> Option<SpanningDeletionInterval> {
     let LocusAnchor::Linear {
