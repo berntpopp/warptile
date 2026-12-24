@@ -24,7 +24,7 @@ while IFS= read -r -d '' file; do
 done < <(git ls-files -z --cached --others --exclude-standard)
 
 echo "=== File size gate (max ${MAX_LINES} physical lines) — Top 10 largest files ==="
-sort -rn "$TMP_REPORT" | head -n 10
+sort -rn "$TMP_REPORT" | sed -n "1,10p"
 
 if (( FAILED != 0 )); then
     echo "File size gate FAILED." >&2
