@@ -63,6 +63,7 @@ pub fn basic_record(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -120,6 +121,7 @@ pub fn ref_block(
         band,
         min_dp: 12,
         min_gq: 35,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 

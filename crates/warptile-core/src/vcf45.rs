@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 
 /// Diploid, haploid, or uncalled genotype using 0-based allele indices (`0 = REF`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GenotypeCall {
     /// Allele calls (`None` represents `.` missing). Length 1 = haploid, 2 = diploid.
     pub alleles: Vec<Option<u16>>,
@@ -57,6 +57,13 @@ impl GenotypeCall {
     #[must_use]
     pub fn is_hom_ref(&self) -> bool {
         !self.alleles.is_empty() && self.alleles.iter().all(|&a| a == Some(0))
+    }
+
+    /// Returns `true` if at least one allele is called and every called allele is `REF` (`0/0`,
+    /// `0`, or a half-call `0/.`).
+    #[must_use]
+    pub fn is_called_ref_only(&self) -> bool {
+        self.called_ploidy() > 0 && self.alleles.iter().flatten().all(|&a| a == 0)
     }
 
     /// Returns `true` if all alleles are called and equal to `allele_1based`.

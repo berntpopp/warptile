@@ -10,8 +10,8 @@ use warptile_catalog::{
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, ContigId, ContigPloidyKind,
     CoreError, GenotypeCall, LocusAnchor, LogMicroVaf, ModalitySlot, OrientedNodeStep,
-    PartitionKind, PhaseInfo, PloidyException, ReferenceBlockInterval, SexKaryotype,
-    SpanningDeletionInterval, SubjectStripeId, SubthresholdWitness, VariantClass,
+    PartitionKind, PhaseInfo, PloidyException, SexKaryotype, SpanningDeletionInterval,
+    SubjectStripeId, SubthresholdWitness, VariantClass,
 };
 
 use super::adversarial_core::{ingest_both, rblock};
@@ -45,6 +45,7 @@ fn snv(
 }
 
 /// 4. Somatic partition isolation: zero leakage into germline `AC`, `AN`, `*`, or witnesses.
+#[allow(clippy::too_many_lines)]
 pub async fn run_somatic_partition_isolation() {
     let cfg = EngineConfig::default();
     let mut eng = WarptileEngine::init_in_memory(cfg.clone()).await.unwrap();
@@ -259,7 +260,8 @@ pub async fn run_chrx_chry_karyotypes_and_ploidy_exceptions() {
         (9, 9, 3)
     );
 
-    // chrY non-PAR: XX(0), XY(1), XO(0), XXY(1), XYY(2), Unknown(0) => zero_ploidy=3, callable=3, AN=4, hom=1.
+    // chrY non-PAR: XX(0), XY(1), XO(0), XXY(1), XYY(2), Unknown(1: the chrY
+    // genotype itself is the evidence) => zero_ploidy=2, callable=4, AN=5, hom=1.
     let y_male_q = LocusQuery::at(CHRY, 10_000_000, VariantClass::Snv)
         .with_allele(make_snv_uid(CHRY, 10_000_000, b"C"));
     let y_male_res = eng.query_locus_an(&y_male_q).unwrap();
@@ -270,7 +272,7 @@ pub async fn run_chrx_chry_karyotypes_and_ploidy_exceptions() {
             y_male_res.an.an_non_star,
             y_male_res.hom_alt_subjects
         ),
-        (3, 3, 4, 1)
+        (2, 4, 5, 1)
     );
 
     // chrX PAR1: XO overridden to ZeroCopy => zero_ploidy=1, callable=5, AN=10.
@@ -562,6 +564,7 @@ pub async fn run_record_edge_cases_and_invalid_allele() {
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     });
 
@@ -598,6 +601,7 @@ pub async fn run_record_edge_cases_and_invalid_allele() {
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     });
 

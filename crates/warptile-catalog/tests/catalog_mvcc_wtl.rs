@@ -91,6 +91,7 @@ fn snv_rec(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }

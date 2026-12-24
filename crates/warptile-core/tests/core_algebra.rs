@@ -424,7 +424,7 @@ fn expected_ploidy_table() {
         (XO, 1, 1, 0, 0),
         (XXY, 2, 2, 1, 1),
         (XYY, 2, 1, 2, 2),
-        (Unknown, 2, 2, 0, 0),
+        (Unknown, 2, 2, 1, 1),
     ];
     for (k, xp, xn, yp, yn) in cases {
         assert_eq!(expected_ploidy(k, Autosome, non_par, &par), 2, "{k:?}");
@@ -453,26 +453,16 @@ fn ploidy_exceptions_and_callability_bands() {
     assert_eq!(PloidyException::ZeroCopy.copy_count(), 0);
     assert_eq!(PloidyException::Haploid.copy_count(), 1);
     assert_eq!(PloidyException::Diploid.copy_count(), 2);
-    assert_eq!(
-        CallabilityBand::from_gq_dp(50, 5, 10),
-        CallabilityBand::Band0Uncallable
-    );
-    assert_eq!(
-        CallabilityBand::from_gq_dp(0, 50, 10),
-        CallabilityBand::Band0Uncallable
-    );
-    assert_eq!(
-        CallabilityBand::from_gq_dp(19, 50, 10),
-        CallabilityBand::Band1Low
-    );
-    assert_eq!(
-        CallabilityBand::from_gq_dp(20, 50, 10),
-        CallabilityBand::Band2Medium
-    );
-    assert_eq!(
-        CallabilityBand::from_gq_dp(30, 10, 10),
-        CallabilityBand::Band3HighPass
-    );
+    // Contract 2: a called genotype is never Band0; missing GQ/DP is not zero.
+    let band = CallabilityBand::from_call;
+    assert_eq!(band(Some(50), Some(5), 10), CallabilityBand::Band1Low);
+    assert_eq!(band(Some(0), Some(50), 10), CallabilityBand::Band1Low);
+    assert_eq!(band(Some(19), Some(50), 10), CallabilityBand::Band1Low);
+    assert_eq!(band(Some(20), Some(50), 10), CallabilityBand::Band2Medium);
+    assert_eq!(band(Some(30), Some(10), 10), CallabilityBand::Band3HighPass);
+    assert_eq!(band(None, Some(10), 10), CallabilityBand::Band3HighPass);
+    assert_eq!(band(None, None, 10), CallabilityBand::Band3HighPass);
+    assert_eq!(band(None, Some(0), 1), CallabilityBand::Band1Low);
     for bits in 0..4_u8 {
         let band = CallabilityBand::from_bits(bits);
         assert_eq!(band as u8, bits);

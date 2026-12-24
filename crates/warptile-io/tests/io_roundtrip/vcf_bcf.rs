@@ -435,12 +435,13 @@ chr1\t102\tsnv_down\tT\tG\t95\tPASS\t.\tGT:GQ:DP\t0/1:70:35\t1/1:80:40\t0/0:45:3
     let chr1 = contigs.id_of("chr1").unwrap();
     let query = LocusQuery::at(chr1, 101, VariantClass::Snv).with_allele(snv_rec.allele_uid);
 
-    // Before replace: S1=0/1 (+1), S2=1/1 (+2), S3=0/0 with upstream het del covering 101 (star_ac=1).
+    // Before replace: S1=0/1 (+1), S2=1/1 (+2), S3=0/0. S3 also carries an
+    // upstream deletion over 101, but its written genotype wins, so nothing is inferred as `*`.
     let before = engine.query_locus_an(&query).unwrap();
     assert_eq!(before.ac, 3);
     assert_eq!(before.hom_alt_subjects, 1);
-    assert_eq!(before.an.star_ac, 1);
-    assert_eq!(before.an.an_non_star, 5);
+    assert_eq!(before.an.star_ac, 0);
+    assert_eq!(before.an.an_non_star, 6);
     assert_eq!(before.an.an_total_with_star, 6);
 
     // Replace S1 (callset 10 -> 20): upgrade S1 from 0/1 to 1/1.
@@ -485,8 +486,8 @@ chr1\t102\tsnv_down\tT\tG\t95\tPASS\t.\tGT:GQ:DP\t1/1:85:40
     let after_compact = engine.query_locus_an(&query).unwrap();
     assert_eq!(after_compact.ac, 2);
     assert_eq!(after_compact.hom_alt_subjects, 1);
-    assert_eq!(after_compact.an.star_ac, 1);
-    assert_eq!(after_compact.an.an_non_star, 3);
+    assert_eq!(after_compact.an.star_ac, 0);
+    assert_eq!(after_compact.an.an_non_star, 4);
     assert_eq!(after_compact.an.an_total_with_star, 4);
 
     // Export cohort summary VCFv4.5 and verify INFO fields via noodles::vcf reader.

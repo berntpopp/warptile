@@ -85,6 +85,14 @@ impl ReferenceOracle {
         if has_band(CallabilityBand::Band1Low) {
             return None;
         }
+        // `./.` says that the genotype is unknown, not that it is `*`.
+        if cs
+            .no_calls
+            .iter()
+            .any(|&(c, start, end)| c == contig && start <= pos && pos < end)
+        {
+            return None;
+        }
         cs.spanning_deletions
             .iter()
             .any(|d| d.contig == contig && d.start_0based <= pos && pos < d.end_0based_excl)

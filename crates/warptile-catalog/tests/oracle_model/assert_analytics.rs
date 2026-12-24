@@ -228,7 +228,7 @@ fn naive_dosage(
 }
 
 fn assert_slope(beta: Option<f64>, se: Option<f64>, used: &[(OracleGenotype, f64)], ctx: &str) {
-    let n = used.len() as f64;
+    let n = f64::from(u32::try_from(used.len()).unwrap());
     let mean_x = used.iter().map(|(g, _)| f64::from(g.dosage)).sum::<f64>() / n;
     let mean_y = used.iter().map(|(_, y)| y).sum::<f64>() / n;
     let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);

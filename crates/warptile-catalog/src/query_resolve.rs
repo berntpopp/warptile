@@ -394,7 +394,7 @@ impl QueryContext<'_> {
         locus: Locus,
         stripe: SubjectStripeId,
         view: &SuperTileView<Bytes>,
-    ) -> Result<(Vec<(ModalitySlot, LocusSectionSlice)>, Option<u32>), CoreError> {
+    ) -> Result<(LocusSlices, Option<u32>), CoreError> {
         let target = locus.allele.and_then(|uid| view.allele_index(&uid));
         let mut indices: Vec<u32> = view
             .alleles_at_pos(locus.pos)?
@@ -419,6 +419,9 @@ impl QueryContext<'_> {
         Ok((slices, target))
     }
 }
+
+/// Decoded evidence of each modality at one locus.
+type LocusSlices = Vec<(ModalitySlot, LocusSectionSlice)>;
 
 fn slice_evidence(slice: &LocusSectionSlice, ev: &mut ModEvidence) {
     ev.ref_pass.or_words(slice.ref_pass.words());

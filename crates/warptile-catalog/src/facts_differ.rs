@@ -2,24 +2,29 @@
 //! algebra identically while avoiding intermediate `CapsuleVariantRecord` clones and canonical
 //! byte-key heap allocations.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use warptile_capsule::{GRAPH_CONTIG, linear_spanning_deletion};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CapsuleVariantRecord, ContigId,
-    CoreError, LocusAnchor, PartitionKind, SpanningDeletionInterval, SubthresholdWitness,
-    WINDOW_SIZE_BP, WindowId,
+    CoreError, LocusAnchor, PartitionKind, PloidyException, SpanningDeletionInterval,
+    SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
 };
 
 use crate::facts::{
     BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
     allele_linear_locus, explicit_star_origin, record_locus, split_by_window,
 };
+use crate::facts_star::cut_star;
 use crate::model::{CallsetSubmission, PloidyInterval};
 
 /// Derives the window-clipped fact set of `sub` with exact parity to
 /// [`warptile_capsule::CapsuleDiffer::diff_insert`] (plus window-clipped explicit
 /// `PloidyException`s) and zero intermediate record cloning.
+///
+/// Two records of one sample that name the same allele, such as `A>G` and `AT>GT`, give one call.
+/// Sites-only reference blocks become [`Fact::Run`]s; the caller must supply the matching
+/// [`Fact::Cover`]s.
 ///
 /// # Errors
 /// Returns [`CoreError::InvalidInterval`] for empty/inverted intervals or
@@ -47,6 +52,10 @@ pub fn derive_callset_facts(
         Vec::new()
     };
 
+    let mut calls: HashMap<(AlleleUid, bool), MergedCall<'_>> = HashMap::new();
+    let mut no_calls: Vec<(ContigId, u32, u32)> = Vec::new();
+    let mut called_copies: BTreeMap<(ContigId, u32), Option<PloidyException>> = BTreeMap::new();
+
     for rec in &sub.records {
         let is_star = rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR);
         if !sub.spanning_deletions.is_empty() && germline {
@@ -61,13 +70,12 @@ pub fn derive_callset_facts(
                     contig.0
                 )));
             }
-            let fully_called = usize::from(rec.gt.called_ploidy()) == rec.gt.alleles.len();
-            if germline && dosage == 0 && fully_called && rec.gt.is_hom_ref() {
+            if germline && rec.gt.is_called_ref_only() {
                 let end = pos.checked_add(1).ok_or(CoreError::InvalidInterval {
                     start: pos,
                     end: pos,
                 })?;
-                let band = CallabilityBand::from_gq_dp(rec.gq, rec.dp, min_dp);
+                let band = CallabilityBand::from_call(rec.gq_opt(), rec.dp_opt(), min_dp);
                 for (w, s, e) in split_by_window(contig, pos, end)? {
                     facts.insert((
                         w,
@@ -84,14 +92,14 @@ pub fn derive_callset_facts(
                     insert_witness_fact(&mut facts, sub, w);
                 }
             }
-            if germline && let Some(exception) = rec.ploidy_override {
-                let end = pos.saturating_add(span.max(1)).max(pos.saturating_add(1));
-                ploidy_intervals.push(PloidyInterval {
-                    contig,
-                    start_0based: pos,
-                    end_0based_excl: end,
-                    exception,
-                });
+            if germline && rec.gt.called_ploidy() == 0 {
+                no_calls.push((contig, pos, pos.saturating_add(1)));
+            }
+            if germline && rec.gt.called_ploidy() > 0 {
+                called_copies
+                    .entry((contig, pos))
+                    .and_modify(|copies| *copies = most_copies(*copies, rec.ploidy_override))
+                    .or_insert(rec.ploidy_override);
             }
         }
 
@@ -111,24 +119,43 @@ pub fn derive_callset_facts(
             let is_hom = dosage > 0 && rec.gt.is_hom_alt(alt);
             let phased = rec.gt.phased || rec.phase.phased;
             let pass = record_passes_filter(&rec.filter);
-            let window = anchor_window(&rec.anchor);
-            facts.insert((
-                window,
-                Fact::Call(CallFact {
-                    allele_uid: rec.allele_uid,
-                    subject: sub.subject,
-                    modality: sub.modality,
-                    slot,
-                    dosage,
-                    hom: is_hom,
-                    phased,
-                    pass,
-                    gq: rec.gq,
-                    somatic: partition == PartitionKind::SomaticDisjoint,
-                    somatic_vaf: rec.somatic_vaf,
-                    heteroplasmy: rec.heteroplasmy,
-                }),
-            ));
+            let call = CallFact {
+                allele_uid: rec.allele_uid,
+                subject: sub.subject,
+                modality: sub.modality,
+                slot,
+                dosage,
+                hom: is_hom,
+                phased,
+                pass,
+                gq: rec.gq,
+                somatic: partition == PartitionKind::SomaticDisjoint,
+                somatic_vaf: rec.somatic_vaf,
+                heteroplasmy: rec.heteroplasmy,
+            };
+            calls
+                .entry((rec.allele_uid, call.somatic))
+                .and_modify(|merged| merged.add(call, rec))
+                .or_insert(MergedCall {
+                    call,
+                    rec,
+                    haplotypes: None,
+                });
+        }
+    }
+    facts.extend(
+        calls
+            .into_values()
+            .map(|m| (anchor_window(&m.rec.anchor), Fact::Call(m.call))),
+    );
+    for ((contig, pos), copies) in called_copies {
+        if let Some(exception) = copies {
+            ploidy_intervals.push(PloidyInterval {
+                contig,
+                start_0based: pos,
+                end_0based_excl: pos.saturating_add(1),
+                exception,
+            });
         }
     }
 
@@ -137,17 +164,37 @@ pub fn derive_callset_facts(
             for (w, s, e) in
                 split_by_window(block.contig, block.start_0based, block.end_0based_excl)?
             {
-                facts.insert((
-                    w,
-                    Fact::Band(BandFact {
-                        subject: sub.subject,
-                        modality: sub.modality,
-                        start_0based: s,
-                        end_0based_excl: e,
-                        band: block.band,
-                    }),
-                ));
+                let band = BandFact {
+                    subject: sub.subject,
+                    modality: sub.modality,
+                    start_0based: s,
+                    end_0based_excl: e,
+                    band: block.band,
+                };
+                let fact = if block.attrs.sites_only {
+                    Fact::Run(band)
+                } else {
+                    Fact::Band(band)
+                };
+                facts.insert((w, fact));
             }
+            if let Some(exception) = block.attrs.ploidy {
+                ploidy_intervals.push(PloidyInterval {
+                    contig: block.contig,
+                    start_0based: block.start_0based,
+                    end_0based_excl: block.end_0based_excl,
+                    exception,
+                });
+            }
+        }
+        if !sub.spanning_deletions.is_empty() {
+            let blocks = sub.ref_blocks.iter();
+            no_calls.extend(
+                blocks
+                    .filter(|b| b.band == CallabilityBand::Band0Uncallable)
+                    .map(|b| (b.contig, b.start_0based, b.end_0based_excl)),
+            );
+            no_calls = merge_overlapping(no_calls);
         }
         for &raw_del in &sub.spanning_deletions {
             if raw_del.start_0based >= raw_del.end_0based_excl {
@@ -157,18 +204,31 @@ pub fn derive_callset_facts(
                 });
             }
             let del = normalize_stored_span(raw_del, &records_by_uid);
+            let first = no_calls.partition_point(|&(contig, _, end)| {
+                (contig, end) <= (del.contig, del.start_0based)
+            });
+            let holes: Vec<(u32, u32)> = no_calls
+                .iter()
+                .skip(first)
+                .take_while(|&&(contig, start, _)| {
+                    contig == del.contig && start < del.end_0based_excl
+                })
+                .map(|&(_, start, end)| (start, end))
+                .collect();
             for (w, s, e) in split_by_window(del.contig, del.start_0based, del.end_0based_excl)? {
-                facts.insert((
-                    w,
-                    Fact::Star(StarFact {
-                        subject: sub.subject,
-                        modality: sub.modality,
-                        start_0based: s,
-                        end_0based_excl: e,
-                        is_hom: del.is_hom,
-                        origin_allele: del.origin_allele,
-                    }),
-                ));
+                let star = StarFact {
+                    subject: sub.subject,
+                    modality: sub.modality,
+                    start_0based: s,
+                    end_0based_excl: e,
+                    is_hom: del.is_hom,
+                    origin_allele: del.origin_allele,
+                };
+                facts.extend(
+                    cut_star(star, &holes)
+                        .into_iter()
+                        .map(|piece| (w, Fact::Star(piece))),
+                );
             }
         }
         for &wit in &sub.witnesses {
@@ -176,7 +236,7 @@ pub fn derive_callset_facts(
                 insert_witness_fact(&mut facts, sub, wit);
             }
         }
-        for p in &ploidy_intervals {
+        for p in &merge_touching(ploidy_intervals) {
             for (w, s, e) in split_by_window(p.contig, p.start_0based, p.end_0based_excl)? {
                 facts.insert((
                     w,
@@ -192,6 +252,19 @@ pub fn derive_callset_facts(
         }
     }
     Ok(facts)
+}
+
+/// Sorts `(contig, start, end)` intervals and joins the overlapping ones.
+fn merge_overlapping(mut intervals: Vec<(ContigId, u32, u32)>) -> Vec<(ContigId, u32, u32)> {
+    intervals.sort_unstable();
+    let mut out: Vec<(ContigId, u32, u32)> = Vec::with_capacity(intervals.len());
+    for (contig, start, end) in intervals {
+        match out.last_mut() {
+            Some(last) if last.0 == contig && start <= last.2 => last.2 = last.2.max(end),
+            _ => out.push((contig, start, end)),
+        }
+    }
+    out
 }
 
 /// Records the `*` copies written in a genotype. They are observed alleles, so they are kept apart
@@ -220,6 +293,79 @@ fn insert_explicit_star(
             origin_allele: explicit_star_origin(contig, pos),
         }),
     ));
+}
+
+/// The call of one allele, combined over the records that name it.
+struct MergedCall<'a> {
+    call: CallFact,
+    /// Record the call's quality comes from.
+    rec: &'a CapsuleVariantRecord,
+    /// Which haplotypes carry the allele, once several phased records were combined.
+    haplotypes: Option<Vec<bool>>,
+}
+
+impl<'a> MergedCall<'a> {
+    /// Phased records add up haplotype by haplotype. Without phase the copies may be the same
+    /// ones, so the larger count wins.
+    fn add(&mut self, call: CallFact, rec: &'a CapsuleVariantRecord) {
+        let first = self
+            .haplotypes
+            .take()
+            .unwrap_or_else(|| carrier_haplotypes(self.rec));
+        let second = carrier_haplotypes(rec);
+        if call.dosage > self.call.dosage {
+            self.call = call;
+            self.rec = rec;
+        }
+        if self.call.phased && call.phased && first.len() == second.len() {
+            let both: Vec<bool> = first.iter().zip(&second).map(|(a, b)| *a || *b).collect();
+            let copies = both.iter().filter(|c| **c).count();
+            self.call.dosage = u8::try_from(copies).unwrap_or(u8::MAX);
+            self.call.hom = copies > 0 && copies == both.len();
+            self.haplotypes = Some(both);
+        }
+    }
+}
+
+fn carrier_haplotypes(rec: &CapsuleVariantRecord) -> Vec<bool> {
+    let alt = rec.source_alt_index.max(1);
+    rec.gt.alleles.iter().map(|a| *a == Some(alt)).collect()
+}
+
+/// Copy number of a position called by several records: a full call (`None` = the expected ploidy)
+/// beats a half-call.
+const fn most_copies(
+    a: Option<PloidyException>,
+    b: Option<PloidyException>,
+) -> Option<PloidyException> {
+    match (a, b) {
+        (Some(x), Some(y)) if x.copy_count() >= y.copy_count() => Some(x),
+        (Some(_), Some(y)) => Some(y),
+        _ => None,
+    }
+}
+
+/// Joins touching or overlapping intervals of equal copy number.
+fn merge_touching(mut intervals: Vec<PloidyInterval>) -> Vec<PloidyInterval> {
+    intervals.sort_unstable_by_key(|p| {
+        let copies = p.exception.copy_count();
+        (p.contig, copies, p.start_0based, p.end_0based_excl)
+    });
+    let mut out: Vec<PloidyInterval> = Vec::with_capacity(intervals.len());
+    for next in intervals {
+        match out.last_mut() {
+            Some(prev)
+                if prev.contig == next.contig
+                    && prev.exception == next.exception
+                    && next.start_0based <= prev.end_0based_excl
+                    && next.start_0based < next.end_0based_excl =>
+            {
+                prev.end_0based_excl = prev.end_0based_excl.max(next.end_0based_excl);
+            }
+            _ => out.push(next),
+        }
+    }
+    out
 }
 
 fn insert_witness_fact(

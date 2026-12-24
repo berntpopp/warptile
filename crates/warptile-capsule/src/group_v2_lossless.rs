@@ -9,8 +9,8 @@ use warptile_core::{
 };
 
 use crate::record_codec::{
-    decode_partition, decode_ploidy, get_gt, get_local_alleles, get_phase, partition_byte, put_gt,
-    put_local_alleles, put_phase,
+    decode_partition, decode_ploidy, get_gt, get_local_alleles, get_phase, missing_from_presence,
+    missing_presence_bits, partition_byte, put_gt, put_local_alleles, put_phase,
 };
 use crate::wire_ext::{
     get_bytes, get_ext_tags, get_len, get_str, get_str_list, get_varint_u16, get_varint_u32,
@@ -113,6 +113,7 @@ fn record_presence(rec: &CapsuleVariantRecord) -> u16 {
         | (u16::from(rec.m5hmc.is_some()) << 7)
         | (u16::from(rec.ploidy_override.is_some()) << 8)
         | (u16::from(!rec.ext_tags.is_empty()) << 9)
+        | missing_presence_bits(rec.missing, 10)
 }
 
 fn phase_kind(phase: &PhaseInfo) -> u8 {
@@ -416,7 +417,7 @@ pub(crate) fn decode_lossless_lanes(
     let mut union_mask = 0_u16;
     if lflags & LFLAG_UNIFORM_PRESENCE != 0 {
         let mask = get_varint_u16(cur)?;
-        if mask >> 10 != 0 {
+        if mask >> 12 != 0 {
             return Err(CoreError::Codec(format!(
                 "invalid lossless presence mask {mask:#x}"
             )));
@@ -427,7 +428,7 @@ pub(crate) fn decode_lossless_lanes(
         let mut pr_cur = WireCursor::new(get_bytes(cur)?);
         for _ in 0..n {
             let mask = get_varint_u16(&mut pr_cur)?;
-            if mask >> 10 != 0 {
+            if mask >> 12 != 0 {
                 return Err(CoreError::Codec(format!(
                     "invalid lossless presence mask {mask:#x}"
                 )));
@@ -565,6 +566,7 @@ pub(crate) fn decode_lossless_lanes(
             m5mc: methyl_c,
             m5hmc: hydroxy_mc,
             ploidy_override,
+            missing: missing_from_presence(mask, 10),
             ext_tags,
         });
     }

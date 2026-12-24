@@ -115,20 +115,13 @@ pub fn expected_ploidy(
             }
         }
         ContigPloidyKind::ChrY => {
-            if par.is_y_par(pos_0based) {
-                // PAR regions are normally harmonized on chrX; non-XX subjects carry PAR on Y only
-                // if explicitly represented. Return 0 for XX/XO, 1 for XY/XXY, 2 for XYY.
-                match karyotype {
-                    SexKaryotype::XX | SexKaryotype::XO | SexKaryotype::Unknown => 0,
-                    SexKaryotype::XY | SexKaryotype::XXY => 1,
-                    SexKaryotype::XYY => 2,
-                }
-            } else {
-                match karyotype {
-                    SexKaryotype::XX | SexKaryotype::XO | SexKaryotype::Unknown => 0,
-                    SexKaryotype::XY | SexKaryotype::XXY => 1,
-                    SexKaryotype::XYY => 2,
-                }
+            // `PAR` positions on `chrY` are normally hard-masked and called on `chrX`, so the copy
+            // count is the same inside and outside `PAR`. An unknown karyotype cannot be shown to
+            // lack a `chrY`, so a call there counts as one copy instead of vanishing.
+            match karyotype {
+                SexKaryotype::XX | SexKaryotype::XO => 0,
+                SexKaryotype::XY | SexKaryotype::XXY | SexKaryotype::Unknown => 1,
+                SexKaryotype::XYY => 2,
             }
         }
     }
@@ -190,31 +183,17 @@ impl LogHeteroplasmy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum CallabilityBand {
-    /// Uncallable / no-call (`GQ == 0` or `DP < min_dp`).
+    /// Not called (`./.` or no evidence at the position).
     Band0Uncallable = 0,
-    /// Low confidence (`1 <= GQ < 20`).
+    /// Called with low confidence (`GQ < 20`, including `GQ == 0`, or `DP < min_dp`).
     Band1Low = 1,
     /// Medium confidence (`20 <= GQ < 30`).
     Band2Medium = 2,
-    /// High-confidence reference pass (`GQ >= 30` and `DP >= min_dp`).
+    /// Called with `GQ >= 30` or without a reported `GQ`.
     Band3HighPass = 3,
 }
 
 impl CallabilityBand {
-    /// Classifies `(gq, dp)` into one of four reblocked callability bands.
-    #[must_use]
-    pub const fn from_gq_dp(gq: u8, dp: u32, min_dp: u32) -> Self {
-        if dp < min_dp || gq == 0 {
-            Self::Band0Uncallable
-        } else if gq < 20 {
-            Self::Band1Low
-        } else if gq < 30 {
-            Self::Band2Medium
-        } else {
-            Self::Band3HighPass
-        }
-    }
-
     /// Classifies an explicitly **called** genotype, keeping missing quality distinct from zero.
     ///
     /// A called genotype is never [`Self::Band0Uncallable`]: missing `GQ` is full confidence in the
@@ -227,10 +206,9 @@ impl CallabilityBand {
             return Self::Band1Low;
         }
         match gq {
-            None => Self::Band3HighPass,
             Some(q) if q < 20 => Self::Band1Low,
             Some(q) if q < 30 => Self::Band2Medium,
-            Some(_) => Self::Band3HighPass,
+            None | Some(_) => Self::Band3HighPass,
         }
     }
 

@@ -24,6 +24,7 @@ use crate::facts::{
     BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
     copies_to_exception, graph_snarl_window_pos, is_explicit_star,
 };
+use crate::facts_runs::combine_bands;
 use crate::frame::fresh_object_uid;
 use crate::model::{AllelePlane, PlaneEntry};
 pub use crate::tile_aux::TileAuxData;
@@ -140,6 +141,9 @@ struct ModalityBucket {
     active: Bitmap,
     calls: BTreeMap<u32, Vec<CallFact>>,
     bands: Vec<BandFact>,
+    /// Bands that count at `covered` positions only.
+    runs: Vec<BandFact>,
+    covered: Bitmap,
     /// Inferred `*` pieces per subject.
     stars: BTreeMap<u16, Vec<(u32, u32, bool)>>,
     /// Explicit `*` genotypes per position: `(*/x, */*)` subjects.
@@ -323,6 +327,17 @@ pub(crate) fn build_wtl_supertile_with_options(
                     bucket.bands.push(b);
                 }
             }
+            Fact::Run(r) => {
+                if let Some(bucket) = buckets.get_mut(usize::from(r.modality.as_u8())) {
+                    bucket.active.add(u32::from(r.subject.local_id().0));
+                    bucket.runs.push(r);
+                }
+            }
+            Fact::Cover(c) => {
+                if let Some(bucket) = buckets.get_mut(usize::from(c.modality.as_u8())) {
+                    bucket.covered.add_range(c.start_0based..c.end_0based_excl);
+                }
+            }
             Fact::Ploidy(p) => {
                 if let Some(bucket) = buckets.get_mut(usize::from(p.modality.as_u8())) {
                     let local = p.subject.local_id();
@@ -355,25 +370,27 @@ pub(crate) fn build_wtl_supertile_with_options(
 
         let mut bsi_builder =
             ComplementBsiBuilder::new(window, &AssayScope::FullGenome, bucket.active)?;
-        for b in bucket.bands {
-            let local = b.subject.local_id();
-            if b.band == CallabilityBand::Band0Uncallable {
-                if !opts.skip_aux {
-                    aux.band0_intervals.push((
-                        modality,
-                        local.0,
-                        b.start_0based,
-                        b.end_0based_excl,
-                    ));
-                }
-            } else {
-                let st = u64::from(b.start_0based).max(win_start);
-                let en = u64::from(b.end_0based_excl).min(win_end);
-                if st < en {
-                    let s_off = u32::try_from(st - win_start).unwrap_or(0);
-                    let e_off = u32::try_from(en - win_start).unwrap_or(0);
-                    bsi_builder.add_offsets(local, s_off, e_off, b.band)?;
-                }
+        bucket.bands.retain(|b| {
+            let called = b.band != CallabilityBand::Band0Uncallable;
+            if !called && !opts.skip_aux {
+                let local = b.subject.local_id().0;
+                aux.band0_intervals
+                    .push((modality, local, b.start_0based, b.end_0based_excl));
+            }
+            called
+        });
+        let combined = combine_bands(bucket.bands, &bucket.runs, &bucket.covered);
+        if let Some(coverage) = combined.coverage {
+            let offset = i64::try_from(win_start).unwrap_or(0);
+            bsi_builder = bsi_builder.with_coverage(coverage.add_offset(-offset));
+        }
+        for b in combined.bands {
+            let st = u64::from(b.start_0based).max(win_start);
+            let en = u64::from(b.end_0based_excl).min(win_end);
+            if st < en {
+                let s_off = u32::try_from(st - win_start).unwrap_or(0);
+                let e_off = u32::try_from(en - win_start).unwrap_or(0);
+                bsi_builder.add_offsets(b.subject.local_id(), s_off, e_off, b.band)?;
             }
         }
         let callability = CallabilityPlane::from_bsi(window, bsi_builder.build()?);

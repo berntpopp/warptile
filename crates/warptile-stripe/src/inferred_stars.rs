@@ -15,11 +15,11 @@ use crate::section::SparseSectionScratch;
 
 /// Adds the subjects of `mask` that pass every gate to `out`.
 fn or_gated(out: &mut StripeBitset, mask: &StripeBitset, gates: [Option<&StripeBitset>; 3]) {
-    let mut gated = mask.clone();
+    let mut allowed = mask.clone();
     for gate in gates.into_iter().flatten() {
-        gated.and_inplace(gate);
+        allowed.and_inplace(gate);
     }
-    out.or_inplace(&gated);
+    out.or_inplace(&allowed);
 }
 
 /// Moves the inferred stars that remain valid into the star masks of each section, and returns the

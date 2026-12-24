@@ -97,6 +97,7 @@ fn snv_rec(pos: u32, alt: &[u8], gt: GenotypeCall, pass: bool) -> CapsuleVariant
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }
@@ -109,6 +110,7 @@ fn ref_block(start: u32, end: u32, band: CallabilityBand) -> ReferenceBlockInter
         band,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 

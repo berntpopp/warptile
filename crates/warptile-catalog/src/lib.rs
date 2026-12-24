@@ -22,6 +22,8 @@ mod engine_recover;
 mod engine_scrub;
 pub mod facts;
 mod facts_differ;
+mod facts_fold;
+mod facts_runs;
 mod facts_star;
 pub mod frame;
 pub mod kv;
@@ -70,9 +72,9 @@ pub use engine_bulk::{
 };
 pub use engine_scrub::ShredScrubReport;
 pub use facts::{
-    BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
-    allele_graph_snarl_node, allele_linear_locus, derive_callset_facts, explicit_star_origin,
-    graph_snarl_window_pos, is_explicit_star, split_by_window,
+    BandFact, CallFact, CoverFact, Fact, PloidyFact, SlotKind, StarFact, WindowFact, WitnessFact,
+    allele_graph_snarl_node, allele_linear_locus, cut_stars_at_no_calls, derive_callset_facts,
+    explicit_star_origin, graph_snarl_window_pos, is_explicit_star, split_by_window,
 };
 pub use frame::MAGIC_TILE_AUX_V4;
 pub use kv::{

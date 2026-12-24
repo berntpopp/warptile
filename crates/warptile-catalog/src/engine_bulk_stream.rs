@@ -26,7 +26,7 @@ use crate::compactor::{aux_needed_for_an, compact_window_direct_facts};
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::engine_commit::StagedStripeCompaction;
-use crate::facts::{Fact, apply_fact_delta};
+use crate::facts::{Fact, apply_wal};
 use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::{CallsetDescriptor, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
@@ -520,13 +520,7 @@ impl BulkWindowIngestSession {
         } else {
             BTreeMap::new()
         };
-        for entry in wal_entries {
-            if let Some((w, fact, sign)) = Fact::from_record(&entry.record)
-                && w == window
-            {
-                apply_fact_delta(&mut counts, fact, sign);
-            }
-        }
+        apply_wal(&mut counts, window, wal_entries);
         Ok(Some(counts))
     }
 

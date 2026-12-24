@@ -62,7 +62,7 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
             .collect();
         set(&mut result, "scores", json!(scores));
     }
-    finish(result, started, engine.range_fetch_stats())
+    Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
 /// Executes `warptile gwas`: ordinary least squares of each trait on the dosage of each allele.
@@ -112,7 +112,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
             .collect();
         set(&mut result, "preview", json!(preview));
     }
-    finish(result, started, engine.range_fetch_stats())
+    Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
 fn set(object: &mut serde_json::Value, key: &str, value: serde_json::Value) {
@@ -125,12 +125,12 @@ fn finish(
     mut result: serde_json::Value,
     started: Instant,
     (range_requests, range_bytes): (u64, u64),
-) -> Result<serde_json::Value, CoreError> {
+) -> serde_json::Value {
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     set(&mut result, "elapsed_ms", json!(elapsed_ms));
     set(&mut result, "range_requests", json!(range_requests));
     set(&mut result, "range_bytes_fetched", json!(range_bytes));
-    Ok(result)
+    result
 }
 
 fn write_error(path: &Path, error: &std::io::Error) -> CoreError {

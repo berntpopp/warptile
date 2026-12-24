@@ -24,6 +24,10 @@ use crate::query_overlay::PlaneKind;
 
 /// Evidence of one modality at one locus. Subjects outside `active` are ignored.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag says independently whether a mask below can be skipped"
+)]
 pub(crate) struct ModEvidence {
     pub(crate) modality: ModalitySlot,
     /// Live subjects of this modality.

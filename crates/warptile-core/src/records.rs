@@ -25,6 +25,34 @@ pub enum ExtTagValue {
     FloatVec(Vec<f32>),
 }
 
+bitflags::bitflags! {
+    /// Sample quality fields the source did not report (`.` or absent `FORMAT` key).
+    ///
+    /// A flagged field holds `0` in its numeric slot; consumers must treat it as missing, not zero.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct MissingQuality: u8 {
+        /// `GQ` was not reported.
+        const GQ = 0x01;
+        /// `DP` (or `MIN_DP`) was not reported.
+        const DP = 0x02;
+        /// The allele depth was not reported (set only by quantized capsules, whose record view
+        /// otherwise cannot tell an absent depth from `0`).
+        const AD = 0x04;
+    }
+}
+
+impl MissingQuality {
+    /// Flags for a call with optional `gq` and `dp`.
+    #[must_use]
+    pub fn of(gq: Option<u8>, dp: Option<u32>) -> Self {
+        let mut out = Self::empty();
+        out.set(Self::GQ, gq.is_none());
+        out.set(Self::DP, dp.is_none());
+        out
+    }
+}
+
 /// Complete variant call record stored inside a `.warp` capsule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CapsuleVariantRecord {
@@ -44,10 +72,14 @@ pub struct CapsuleVariantRecord {
     pub phase: PhaseInfo,
     /// `FILTER` labels (empty or `["PASS"]` when passing).
     pub filter: Vec<String>,
-    /// Genotype quality (`0..=255`).
+    /// Genotype quality (`0..=255`); `0` when [`Self::missing`] flags it. Prefer
+    /// [`CapsuleVariantRecord::gq_opt`].
     pub gq: u8,
-    /// Read depth.
+    /// Read depth; `0` when [`Self::missing`] flags it. Prefer [`CapsuleVariantRecord::dp_opt`].
     pub dp: u32,
+    /// Quality fields the source did not report.
+    #[serde(default)]
+    pub missing: MissingQuality,
     /// Optional allele depth of the primary ALT allele (used for `VAF` / quantization).
     pub alt_depth: Option<u32>,
     /// Optional somatic micro-VAF (populated for `SomaticDisjoint` records).
@@ -72,6 +104,41 @@ pub struct CapsuleVariantRecord {
     pub ext_tags: Vec<(String, ExtTagValue)>,
 }
 
+impl CapsuleVariantRecord {
+    /// Reported genotype quality, `None` when missing.
+    #[must_use]
+    pub const fn gq_opt(&self) -> Option<u8> {
+        if self.missing.contains(MissingQuality::GQ) {
+            None
+        } else {
+            Some(self.gq)
+        }
+    }
+
+    /// Reported read depth, `None` when missing.
+    #[must_use]
+    pub const fn dp_opt(&self) -> Option<u32> {
+        if self.missing.contains(MissingQuality::DP) {
+            None
+        } else {
+            Some(self.dp)
+        }
+    }
+}
+
+/// Call properties shared by every base of a [`ReferenceBlockInterval`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RefBlockAttrs {
+    /// Quality fields the source did not report.
+    pub missing: MissingQuality,
+    /// Called copies where the genotype length differs from the contig's expected ploidy or the
+    /// contig has no fixed ploidy (`chrX`/`chrY`). `None` leaves ploidy to the karyotype.
+    pub ploidy: Option<PloidyException>,
+    /// The block asserts callability only at positions that carry a record in the source cohort
+    /// `VCF`; the bases between those records are unknown, not reference.
+    pub sites_only: bool,
+}
+
 /// Half-open `[start_0based, end_0based_excl)` reblocked `<*>` `FORMAT/LEN` reference interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReferenceBlockInterval {
@@ -87,6 +154,31 @@ pub struct ReferenceBlockInterval {
     pub min_dp: u32,
     /// Minimum GQ recorded across the interval.
     pub min_gq: u8,
+    /// Missing-quality flags, called ploidy, and evidence scope.
+    #[serde(default)]
+    pub attrs: RefBlockAttrs,
+}
+
+impl ReferenceBlockInterval {
+    /// Minimum reported `GQ`, `None` when missing.
+    #[must_use]
+    pub const fn min_gq_opt(&self) -> Option<u8> {
+        if self.attrs.missing.contains(MissingQuality::GQ) {
+            None
+        } else {
+            Some(self.min_gq)
+        }
+    }
+
+    /// Minimum reported depth, `None` when missing.
+    #[must_use]
+    pub const fn min_dp_opt(&self) -> Option<u32> {
+        if self.attrs.missing.contains(MissingQuality::DP) {
+            None
+        } else {
+            Some(self.min_dp)
+        }
+    }
 }
 
 /// Span covered by an upstream deletion (`>= 2 bp`) overlapping downstream loci (`*`).

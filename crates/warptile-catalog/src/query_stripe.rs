@@ -149,7 +149,7 @@ impl ColdSection {
         }
         for sweep in [&mut self.ploidy, &mut self.band0].into_iter().flatten() {
             sweep.seek(pos);
-            sweep.add_to(ev.modality.as_u8(), ev);
+            sweep.add_to(ev.modality.as_u8(), false, ev);
         }
         Ok(())
     }

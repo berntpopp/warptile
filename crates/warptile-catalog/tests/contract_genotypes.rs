@@ -12,8 +12,8 @@ use warptile_catalog::{
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
     ContigId, ContigPloidyKind, CoordSystemDigest, GenotypeCall, GlobalSubjectId, LocalSubjectId,
-    LocusAnchor, ModalitySlot, PartitionKind, PhaseInfo, SexKaryotype, SpanningDeletionInterval,
-    SubjectStripeId, VariantClass, WindowId,
+    LocusAnchor, MissingQuality, ModalitySlot, PartitionKind, PhaseInfo, SexKaryotype,
+    SpanningDeletionInterval, SubjectStripeId, VariantClass, WindowId,
 };
 use warptile_stripe::SuperTile;
 
@@ -80,6 +80,7 @@ fn record(
         m5mc: None,
         m5hmc: None,
         ploidy_override: None,
+        missing: MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }

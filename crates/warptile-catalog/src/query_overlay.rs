@@ -10,6 +10,7 @@ use croaring::Bitmap;
 use warptile_core::{AlleleUid, CallabilityBand, ContigId, ModalitySlot};
 
 use crate::facts::{CallFact, Fact, SlotKind, WitnessFact, allele_scan_locus, is_explicit_star};
+use crate::facts_runs::CoverIndex;
 use crate::query_bits::Bits;
 use crate::query_eval::ModEvidence;
 
@@ -26,9 +27,13 @@ pub(crate) enum PlaneKind {
     PloidyZero = 7,
     PloidyHap = 8,
     PloidyDip = 9,
+    /// Like `RefPass`, at covered positions only.
+    RunPass = 10,
+    /// Like `Called`, at covered positions only.
+    RunCalled = 11,
 }
 
-const PLANE_KINDS: usize = 10;
+const PLANE_KINDS: usize = 12;
 
 #[derive(Debug, Clone, Default)]
 struct CountedPlane {
@@ -155,8 +160,8 @@ impl IntervalSweep {
             .as_ref()
     }
 
-    /// Adds the planes of `group` at the current position to `ev`.
-    pub(crate) fn add_to(&self, group: u8, ev: &mut ModEvidence) {
+    /// Adds the planes of `group` at the current position to `ev`; runs count only if `covered`.
+    pub(crate) fn add_to(&self, group: u8, covered: bool, ev: &mut ModEvidence) {
         let bits = |kind| self.plane(group, kind).map(|p| &p.bits);
         for (kind, dst) in [
             (PlaneKind::RefPass, &mut ev.ref_pass),
@@ -165,6 +170,16 @@ impl IntervalSweep {
         ] {
             if let Some(b) = bits(kind) {
                 dst.or(b);
+            }
+        }
+        if covered {
+            for (kind, dst) in [
+                (PlaneKind::RunPass, &mut ev.ref_pass),
+                (PlaneKind::RunCalled, &mut ev.called),
+            ] {
+                if let Some(b) = bits(kind) {
+                    dst.or(b);
+                }
             }
         }
         let merge = |kind, dst: &mut Bits| {
@@ -203,6 +218,8 @@ pub(crate) struct HotOverlay {
     pub(crate) somatic: Vec<CallFact>,
     /// Every `(position, allele)` mentioned by a call or witness, ascending.
     alleles: Vec<(u32, AlleleUid)>,
+    /// Positions at which the runs of each modality count.
+    cover: CoverIndex,
     /// Modalities with germline facts.
     pub(crate) modalities: u8,
 }
@@ -210,14 +227,17 @@ pub(crate) struct HotOverlay {
 impl HotOverlay {
     /// Indexes the live `facts` that can matter inside `range` of `contig`.
     pub(crate) fn new<'f>(
-        facts: impl IntoIterator<Item = &'f Fact>,
+        facts: impl IntoIterator<Item = &'f Fact> + Clone,
         words: usize,
         contig: ContigId,
         range: &Range<u32>,
         min_band: CallabilityBand,
     ) -> Self {
         let mut sweep = IntervalSweep::new(words);
-        let mut out = Self::default();
+        let mut out = Self {
+            cover: CoverIndex::new(facts.clone()),
+            ..Self::default()
+        };
         let clip = |start: u32, end: u32| start.max(range.start)..end.min(range.end);
         for fact in facts {
             if let Fact::Call(CallFact { allele_uid, .. })
@@ -249,13 +269,18 @@ impl HotOverlay {
                     push(PlaneKind::Carrier, pos..pos.saturating_add(1));
                     out.calls.push((pos, c));
                 }
-                Fact::Band(b) => {
+                Fact::Band(b) | Fact::Run(b) => {
+                    let (pass, called) = if matches!(fact, Fact::Run(_)) {
+                        (PlaneKind::RunPass, PlaneKind::RunCalled)
+                    } else {
+                        (PlaneKind::RefPass, PlaneKind::Called)
+                    };
                     let span = clip(b.start_0based, b.end_0based_excl);
                     if b.band.meets(min_band) {
-                        push(PlaneKind::RefPass, span.clone());
+                        push(pass, span.clone());
                     }
                     if b.band.meets(CallabilityBand::Band1Low) {
-                        push(PlaneKind::Called, span);
+                        push(called, span);
                     }
                 }
                 Fact::Star(s) => {
@@ -273,7 +298,7 @@ impl HotOverlay {
                         clip(p.start_0based, p.end_0based_excl),
                     );
                 }
-                Fact::Witness(_) => continue,
+                Fact::Witness(_) | Fact::Cover(_) => continue,
             }
             out.modalities |= fact.modality().bit();
         }
@@ -289,7 +314,8 @@ impl HotOverlay {
     /// Moves to `pos` and adds the uncompacted evidence of `modality` to `ev`.
     pub(crate) fn add_to(&mut self, pos: u32, modality: ModalitySlot, ev: &mut ModEvidence) {
         self.sweep.seek(pos);
-        self.sweep.add_to(modality.as_u8(), ev);
+        let covered = self.cover.contains(modality, pos);
+        self.sweep.add_to(modality.as_u8(), covered, ev);
     }
 
     /// Uncompacted germline carrier calls of `(pos, uid)`.

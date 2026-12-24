@@ -409,7 +409,17 @@ fn expand_parts(
 }
 
 /// Expands `data` into keyed, signed events sorted by canonical key.
+///
+/// Sites-only reference blocks are rejected: the capsule does not list the sites they apply to, so
+/// their deltas would claim evidence between records.
 fn expand(data: &WarpCapsuleData, sign: i8) -> Result<Vec<Keyed>, CoreError> {
+    if data.ref_blocks.iter().any(|b| b.attrs.sites_only) {
+        return Err(CoreError::Codec(
+            "a bulk-ingested capsule has sites-only reference blocks and cannot be turned into \
+             callability deltas; ingest the source VCF instead"
+                .to_owned(),
+        ));
+    }
     expand_parts(
         data.subject,
         data.modality,

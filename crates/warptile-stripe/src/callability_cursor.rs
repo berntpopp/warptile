@@ -62,6 +62,8 @@ pub struct CallabilityForwardCursor {
     blocks: Vec<CallabilitySubBlock>,
     cur_block: Option<usize>,
     next_delta: usize,
+    /// `false` when nobody has evidence at the current position.
+    covered: bool,
     s0: Vec<u64>,
     s1: Vec<u64>,
     scratch: Vec<u64>,
@@ -88,6 +90,7 @@ impl CallabilityForwardCursor {
             blocks,
             cur_block: None,
             next_delta: 0,
+            covered: false,
             s0: vec![0; width],
             s1: vec![0; width],
             scratch: vec![0; width],
@@ -111,10 +114,12 @@ impl CallabilityForwardCursor {
         let off_in_blk = offset % SUBBLOCK_BP_U16;
         let Some(block) = self.blocks.get(blk_idx) else {
             self.cur_block = None;
+            self.covered = false;
             self.s0.fill(0);
             self.s1.fill(0);
             return Ok(());
         };
+        self.covered = block.is_covered(off_in_blk);
         let need_reset = self.cur_block != Some(blk_idx)
             || self
                 .next_delta
@@ -141,6 +146,10 @@ impl CallabilityForwardCursor {
     ///
     /// `out` holds one bit per stripe-local subject; words beyond the assayed subjects are zeroed.
     pub fn fill_words(&self, min_band: CallabilityBand, out: &mut [u64]) {
+        if !self.covered {
+            out.fill(0);
+            return;
+        }
         match min_band {
             CallabilityBand::Band0Uncallable => fill_masked(out, self, |_, _| u64::MAX),
             CallabilityBand::Band1Low => fill_masked(out, self, |a, b| a | b),

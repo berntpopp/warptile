@@ -310,15 +310,15 @@ fn run_region_summary(
 ) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let rows = engine.query_region_summary(contig, args.start, args.end, class)?;
-    let mut total_ac: u64 = 0;
+    let mut alt_copies: u64 = 0;
     let mut total_an: u64 = 0;
-    let mut total_an_non_star: u64 = 0;
+    let mut non_star_alleles: u64 = 0;
     let mut total_carriers: u64 = 0;
     let mut total_hom_alt: u64 = 0;
     for row in &rows {
-        total_ac = total_ac.saturating_add(row.ac);
+        alt_copies = alt_copies.saturating_add(row.ac);
         total_an = total_an.saturating_add(row.an_total_with_star);
-        total_an_non_star = total_an_non_star.saturating_add(row.an_non_star);
+        non_star_alleles = non_star_alleles.saturating_add(row.an_non_star);
         total_carriers = total_carriers.saturating_add(row.carrier_subjects);
         total_hom_alt = total_hom_alt.saturating_add(row.hom_alt_subjects);
     }
@@ -335,9 +335,9 @@ fn run_region_summary(
         "start_0based": args.start,
         "end_0based_excl": args.end,
         "site_count": rows.len(),
-        "total_ac": total_ac,
+        "total_ac": alt_copies,
         "total_an": total_an,
-        "total_an_non_star": total_an_non_star,
+        "total_an_non_star": non_star_alleles,
         "total_carriers": total_carriers,
         "total_hom_alt": total_hom_alt,
         "elapsed_ms": elapsed_ms,

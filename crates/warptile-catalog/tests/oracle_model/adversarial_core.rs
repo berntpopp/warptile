@@ -51,6 +51,7 @@ pub fn rblock(
         band,
         min_dp: 20,
         min_gq: 30,
+        attrs: warptile_core::RefBlockAttrs::default(),
     }
 }
 

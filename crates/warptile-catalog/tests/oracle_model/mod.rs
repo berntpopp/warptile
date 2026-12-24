@@ -307,6 +307,7 @@ pub fn build_snv_record(spec: &SnvRecordSpec) -> CapsuleVariantRecord {
         m5mc: None,
         m5hmc: None,
         ploidy_override: spec.ploidy_override,
+        missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
 }

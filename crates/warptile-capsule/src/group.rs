@@ -193,6 +193,15 @@ pub(crate) fn encode_group_v1(
     input: &GroupInput<'_>,
     mode: CapsuleMode,
 ) -> Result<Vec<u8>, CoreError> {
+    if input
+        .ref_blocks
+        .iter()
+        .any(|b| b.attrs != warptile_core::RefBlockAttrs::default())
+    {
+        return Err(CoreError::Codec(
+            "group v1 cannot store reference-block attributes; write group v2".to_owned(),
+        ));
+    }
     let mut tables = Tables::default();
     let mut streams = Streams::default();
     for rec in &input.records {
@@ -369,6 +378,7 @@ impl RecordDecoder<'_> {
             m5mc: None,
             m5hmc: None,
             ploidy_override: None,
+            missing: warptile_core::MissingQuality::empty(),
             ext_tags: Vec::new(),
         };
         decode_lossless_fields(&mut self.body, &mut rec)?;
@@ -525,6 +535,7 @@ fn decode_ref_blocks(
             band: CallabilityBand::from_bits(band_raw),
             min_dp: get_varint_u32(cur)?,
             min_gq: cur.read_u8()?,
+            attrs: warptile_core::RefBlockAttrs::default(),
         });
         prev = end;
     }

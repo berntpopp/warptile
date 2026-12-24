@@ -11,6 +11,12 @@
 //! `active \ plane_k` (subjects whose band lacks bit `k`). Whenever that deficit exceeds half
 //! of the active subjects, the sub-block/plane flips its 1-bit `is_complement` flag and stores
 //! `plane_k` directly instead, so both well-covered and poorly-covered regions stay sparse.
+//!
+//! Bands are piecewise constant only between the positions somebody has evidence for. When the
+//! builder is given that set of *covered* positions ([`ComplementBsiBuilder::with_coverage`]),
+//! bands run on through the gaps, which removes almost all transitions of a sparse cohort `VCF`,
+//! and each sub-block also stores the covered offsets. Nobody is callable at any other offset.
+//!
 //! Sub-blocks (and whole windows) outside the [`AssayScope`] are written as zero bytes.
 
 pub mod spanning;
@@ -36,7 +42,7 @@ use timeline::{
     PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, SubjectSegments, Timeline,
     apply_plane_transitions, apply_transitions, empty_planes, intersect_ranges, subblock_of,
 };
-pub use wire::{BSI_TAG, BSI_V2_TAG, BSI_V3_TAG};
+pub use wire::{BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG};
 
 /// Builder collecting per-subject reference-block intervals for one window.
 #[derive(Debug, Clone)]
@@ -44,6 +50,7 @@ pub struct ComplementBsiBuilder {
     window: WindowId,
     scope_ranges: Vec<(u32, u32)>,
     active: Bitmap,
+    coverage: Option<Bitmap>,
     pieces: BTreeMap<u16, Vec<(u32, u32, u8)>>,
 }
 
@@ -58,8 +65,18 @@ impl ComplementBsiBuilder {
             window,
             scope_ranges: scope_window_ranges(scope, window)?,
             active,
+            coverage: None,
             pieces: BTreeMap::new(),
         })
+    }
+
+    /// Declares the only window offsets at which any subject has evidence.
+    ///
+    /// Added intervals count at covered offsets only and are stored without breaks at the others.
+    #[must_use]
+    pub fn with_coverage(mut self, offsets: Bitmap) -> Self {
+        self.coverage = Some(offsets);
+        self
     }
 
     /// Adds a window-relative `[start, end)` band interval (clipped to the assay scope).
@@ -122,6 +139,7 @@ impl ComplementBsiBuilder {
         if self.scope_ranges.is_empty() {
             return Ok(ComplementBsiWindow::out_of_scope());
         }
+        let next_covered = self.coverage.as_ref().map(next_covered_table);
         let mut segments = SubjectSegments::new();
         for (subject, pieces) in &self.pieces {
             let segs = resolve_segments(pieces, |counts| {
@@ -130,6 +148,10 @@ impl ComplementBsiBuilder {
                     .find(|&b| counts.get(usize::from(b)).is_some_and(|&c| c > 0))
                     .unwrap_or(0)
             });
+            let segs = match &next_covered {
+                Some(next) => snap_segments(&segs, next),
+                None => segs,
+            };
             if !segs.is_empty() {
                 segments.insert(*subject, segs);
             }
@@ -146,6 +168,9 @@ impl ComplementBsiBuilder {
                 checkpoint,
                 transitions,
                 &self.active,
+                self.coverage
+                    .as_ref()
+                    .and_then(|c| block_coverage(c, start)),
             ));
             start = end;
         }
@@ -156,6 +181,46 @@ impl ComplementBsiBuilder {
     }
 }
 
+/// For every window offset, the first covered offset at or after it (`WINDOW_SIZE_BP` if none).
+fn next_covered_table(coverage: &Bitmap) -> Vec<u32> {
+    let mut table = Vec::with_capacity(65_537);
+    let mut from = 0_u32;
+    for offset in coverage.iter().take_while(|&o| o < WINDOW_SIZE_BP) {
+        table.extend((from..=offset).map(|_| offset));
+        from = offset + 1;
+    }
+    table.extend((from..=WINDOW_SIZE_BP).map(|_| WINDOW_SIZE_BP));
+    table
+}
+
+/// Moves segment borders to the next covered offset, which closes the gaps between them.
+fn snap_segments(segments: &[(u32, u32, u8)], next_covered: &[u32]) -> Vec<(u32, u32, u8)> {
+    let snap = |offset: u32| {
+        usize::try_from(offset)
+            .ok()
+            .and_then(|i| next_covered.get(i).copied())
+            .unwrap_or(WINDOW_SIZE_BP)
+    };
+    let mut out: Vec<(u32, u32, u8)> = Vec::new();
+    for &(start, end, state) in segments {
+        let (start, end) = (snap(start), snap(end));
+        if start >= end {
+            continue;
+        }
+        match out.last_mut() {
+            Some(prev) if prev.1 == start && prev.2 == state => prev.1 = end,
+            _ => out.push((start, end, state)),
+        }
+    }
+    out
+}
+
+/// Covered offsets of the sub-block at `start`, relative to it (`None` when all are covered).
+fn block_coverage(coverage: &Bitmap, start: u32) -> Option<Bitmap> {
+    let block = coverage.and(&Bitmap::from_range(start..start + SUBBLOCK_SIZE_BP));
+    (block.cardinality() < u64::from(SUBBLOCK_SIZE_BP)).then(|| block.add_offset(-i64::from(start)))
+}
+
 /// One `4 kb` sub-block: polarity flags, stored checkpoint planes, and transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BsiSubBlock {
@@ -163,6 +228,8 @@ pub(super) struct BsiSubBlock {
     pub(super) is_complement: [bool; 2],
     pub(super) stored: [Bitmap; 2],
     pub(super) transitions: Vec<PlaneTransition>,
+    /// Offsets within the sub-block that carry evidence (`None` = all).
+    pub(super) covered: Option<Bitmap>,
 }
 
 impl BsiSubBlock {
@@ -172,7 +239,14 @@ impl BsiSubBlock {
             is_complement: [false; 2],
             stored: empty_planes(),
             transitions: Vec::new(),
+            covered: None,
         }
+    }
+
+    /// `true` when window offset `offset`, which lies in this sub-block, is stored and covered.
+    fn has_evidence_at(&self, offset: u16) -> bool {
+        let in_block = u32::from(offset) % SUBBLOCK_SIZE_BP;
+        self.present && self.covered.as_ref().is_none_or(|c| c.contains(in_block))
     }
 
     fn from_raw(
@@ -180,6 +254,7 @@ impl BsiSubBlock {
         raw: [Bitmap; 2],
         transitions: Vec<PlaneTransition>,
         active: &Bitmap,
+        covered: Option<Bitmap>,
     ) -> Self {
         if !present {
             return Self::absent();
@@ -202,6 +277,7 @@ impl BsiSubBlock {
             is_complement,
             stored,
             transitions,
+            covered,
         }
     }
 
@@ -275,13 +351,19 @@ impl ComplementBsiWindow {
             .map_or(0, |b| b.transitions.len())
     }
 
+    /// Offsets within `sub_block` that carry evidence (`None` = all of them).
+    #[must_use]
+    pub fn covered_offsets(&self, sub_block: usize) -> Option<&Bitmap> {
+        self.sub_blocks.get(sub_block)?.covered.as_ref()
+    }
+
     /// Reconstructs the raw `[plane0, plane1]` band bitmaps at window offset `offset`.
     #[must_use]
     pub fn band_planes_at(&self, offset: u16) -> [Bitmap; 2] {
         let Some(block) = self.sub_blocks.get(subblock_of(offset)) else {
             return empty_planes();
         };
-        if !block.present {
+        if !block.has_evidence_at(offset) {
             return empty_planes();
         }
         let mut state = block.raw_checkpoint(&self.active);
@@ -303,7 +385,7 @@ impl ComplementBsiWindow {
         let Some(block) = self.sub_blocks.get(subblock_of(offset)) else {
             return Bitmap::new();
         };
-        if !block.present {
+        if !block.has_evidence_at(offset) {
             return Bitmap::new();
         }
         if min_band == CallabilityBand::Band2Medium {

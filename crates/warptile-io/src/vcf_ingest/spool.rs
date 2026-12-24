@@ -1,0 +1,270 @@
+//! Memory-bounded callset ingest.
+//!
+//! Lines are converted batch by batch. Once enough records are buffered they are sealed into
+//! compressed lossless capsule chunks, so memory follows the compressed size of the file. The
+//! site-level `INFO` text is kept once per site instead of once per sample. Callsets are then
+//! rebuilt one at a time in sample order.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+
+use rayon::prelude::*;
+use warptile_capsule::{
+    CapsuleMode, HeaderTemplateStore, SealedContigChunk, WarpCapsuleData, WarpCapsuleReader,
+    WarpCapsuleWriter,
+};
+use warptile_core::{ContigId, CoreError, EnvelopeCryptor, ExtTagValue, GlobalSubjectId};
+
+use super::bulk::{LineContext, parse_batch, process_batch};
+use super::bulk_parse::{HeaderInfo, info_tags};
+use super::bulk_runs::CallabilityRun;
+use super::io_helpers::init_sample_capsules;
+use super::site::IngestStreamState;
+use super::source::{LineBatch, VariantSource};
+use super::{IngestedCallset, VcfIngestOptions};
+use crate::contig::ContigRegistry;
+
+/// Buffered records and reference blocks, over all samples, that trigger sealing.
+const SPOOL_ROWS: usize = 250_000;
+/// Callsets rebuilt together, to use the available cores.
+const REBUILD_BATCH: usize = 16;
+/// Placeholder tag naming the site whose `INFO` text a spooled record refers to.
+const TAG_SITE: &str = "WARP:SITE";
+
+/// Parsed callsets of one variant file, held compressed until they are taken.
+///
+/// Iterate with [`SpooledCallsets::next_callset`].
+pub struct SpooledCallsets {
+    pending: VecDeque<SpooledSample>,
+    ready: VecDeque<IngestedCallset>,
+    /// `INFO` column per parsed site; empty when `INFO` is not kept.
+    site_info: Vec<Box<str>>,
+    header: HeaderInfo,
+}
+
+struct SpooledSample {
+    name: String,
+    /// Metadata plus the rows not sealed yet.
+    data: WarpCapsuleData,
+    chunks: Vec<SealedContigChunk>,
+    next_chunk_ord: BTreeMap<ContigId, u16>,
+}
+
+/// Parses a `VCF`, `VCF.gz` (`BGZF`), or `BCF` file into one callset per sample column with bounded
+/// memory. With `collapse_hom_ref`, plain hom-ref calls become reference blocks.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`], naming the line, for
+/// input that is malformed or not supported.
+pub fn spool_vcf_or_bcf_path(
+    path: &Path,
+    options: &VcfIngestOptions,
+    collapse_hom_ref: bool,
+    header_store: &mut HeaderTemplateStore,
+    contigs: &mut ContigRegistry,
+) -> Result<SpooledCallsets, CoreError> {
+    let source = VariantSource::open(path)?;
+    SpooledCallsets::parse(source, options, collapse_hom_ref, header_store, contigs)
+}
+
+impl SpooledCallsets {
+    pub(super) fn parse(
+        source: VariantSource<'_>,
+        options: &VcfIngestOptions,
+        collapse_hom_ref: bool,
+        header_store: &mut HeaderTemplateStore,
+        contigs: &mut ContigRegistry,
+    ) -> Result<Self, CoreError> {
+        Self::parse_with_limit(
+            source,
+            options,
+            collapse_hom_ref,
+            header_store,
+            contigs,
+            SPOOL_ROWS,
+        )
+    }
+
+    fn parse_with_limit(
+        mut source: VariantSource<'_>,
+        options: &VcfIngestOptions,
+        collapse_hom_ref: bool,
+        header_store: &mut HeaderTemplateStore,
+        contigs: &mut ContigRegistry,
+        max_rows: usize,
+    ) -> Result<Self, CoreError> {
+        contigs.register_vcf_header(&source.header)?;
+        let header = HeaderInfo::new(&source.header);
+        let mut capsules =
+            init_sample_capsules(&source.raw_header, &source.header, options, header_store)?;
+        let keep_info = !options.strip_cohort_info;
+        let mut site_info: Vec<Box<str>> = Vec::new();
+        let mut spools: Vec<(Vec<SealedContigChunk>, BTreeMap<ContigId, u16>)> =
+            capsules.iter().map(|_| Default::default()).collect();
+        let mut runs = vec![CallabilityRun::default(); capsules.len()];
+        let mut state = IngestStreamState::default();
+        let mut batch = LineBatch::new();
+        let ctx = LineContext {
+            options,
+            header: &header,
+            unit: source.unit(),
+        };
+        while source.next_batch(&mut batch)? {
+            let mut lines = parse_batch(batch.lines(), ctx, &mut state, contigs)?;
+            if keep_info {
+                for line in &mut lines {
+                    let site = i64::try_from(site_info.len()).unwrap_or(i64::MAX);
+                    line.site.info_ext_tags = vec![(TAG_SITE.to_owned(), ExtTagValue::Int(site))];
+                    site_info.push(line.info.into());
+                }
+            }
+            process_batch(&lines, ctx, collapse_hom_ref, &mut capsules, &mut runs)?;
+            let rows: usize = capsules
+                .iter()
+                .map(|(_, d)| d.records.len().saturating_add(d.ref_blocks.len()))
+                .sum();
+            if rows >= max_rows {
+                capsules.par_iter_mut().zip(&mut spools).try_for_each(
+                    |((_, data), (chunks, ords))| {
+                        // The last block may still grow with the next line.
+                        let open_block = data.ref_blocks.pop();
+                        seal(data, chunks, ords)?;
+                        data.ref_blocks.extend(open_block);
+                        Ok::<(), CoreError>(())
+                    },
+                )?;
+            }
+        }
+        let pending = capsules
+            .into_iter()
+            .zip(spools)
+            .map(|((name, data), (chunks, next_chunk_ord))| SpooledSample {
+                name,
+                data,
+                chunks,
+                next_chunk_ord,
+            })
+            .collect();
+        Ok(Self {
+            pending,
+            ready: VecDeque::new(),
+            site_info,
+            header,
+        })
+    }
+
+    /// Number of callsets not taken yet.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pending.len().saturating_add(self.ready.len())
+    }
+
+    /// `true` once every callset has been taken.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.ready.is_empty()
+    }
+
+    /// Rebuilds the next callset in sample order and encodes its capsule.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] from capsule encoding or `cryptor`.
+    pub fn next_callset(
+        &mut self,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+    ) -> Result<Option<IngestedCallset>, CoreError> {
+        if self.ready.is_empty() && !self.pending.is_empty() {
+            let take = REBUILD_BATCH.min(self.pending.len());
+            let batch: Vec<SpooledSample> = self.pending.drain(..take).collect();
+            if let Some(cryptor) = cryptor {
+                let subjects: Vec<GlobalSubjectId> = batch.iter().map(|s| s.data.subject).collect();
+                cryptor.provision_subjects_batch(&subjects)?;
+            }
+            let built: Vec<IngestedCallset> = batch
+                .into_par_iter()
+                .map(|sample| self.rebuild(sample, cryptor))
+                .collect::<Result<_, _>>()?;
+            self.ready = built.into();
+        }
+        Ok(self.ready.pop_front())
+    }
+
+    pub(super) fn collect(
+        mut self,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+    ) -> Result<Vec<IngestedCallset>, CoreError> {
+        let mut out = Vec::with_capacity(self.len());
+        while let Some(callset) = self.next_callset(cryptor)? {
+            out.push(callset);
+        }
+        Ok(out)
+    }
+
+    fn rebuild(
+        &self,
+        sample: SpooledSample,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+    ) -> Result<IngestedCallset, CoreError> {
+        let SpooledSample {
+            name,
+            mut data,
+            mut chunks,
+            mut next_chunk_ord,
+        } = sample;
+        if !chunks.is_empty() {
+            let mode = data.mode;
+            seal(&mut data, &mut chunks, &mut next_chunk_ord)?;
+            data.mode = CapsuleMode::LosslessClinical;
+            let bytes = WarpCapsuleWriter::stitch_chunks(&data, chunks, None, false)?;
+            data = WarpCapsuleReader::open(&bytes, None)?.read_all()?;
+            data.mode = mode;
+        }
+        for rec in &mut data.records {
+            let site = rec.ext_tags.iter().position(|(k, _)| k == TAG_SITE);
+            let Some((at, info)) = site.and_then(|at| {
+                let (_, ExtTagValue::Int(idx)) = rec.ext_tags.get(at)? else {
+                    return None;
+                };
+                Some((at, self.site_info.get(usize::try_from(*idx).ok()?)?))
+            }) else {
+                continue;
+            };
+            rec.ext_tags
+                .splice(at..=at, info_tags(info, &self.header))
+                .for_each(drop);
+        }
+        let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
+        Ok(IngestedCallset {
+            sample_name: name,
+            header_template_sha256: data.header_template_sha256,
+            provenance: data.provenance.clone(),
+            data,
+            capsule_bytes,
+        })
+    }
+}
+
+/// Moves the buffered rows of `data` into a compressed lossless chunk.
+fn seal(
+    data: &mut WarpCapsuleData,
+    chunks: &mut Vec<SealedContigChunk>,
+    next_chunk_ord: &mut BTreeMap<ContigId, u16>,
+) -> Result<(), CoreError> {
+    let mode = std::mem::replace(&mut data.mode, CapsuleMode::LosslessClinical);
+    chunks.extend(WarpCapsuleWriter::seal_chunks_from_data(
+        data,
+        None,
+        false,
+        next_chunk_ord,
+    )?);
+    data.mode = mode;
+    data.records.clear();
+    data.ref_blocks.clear();
+    data.spanning_deletions.clear();
+    data.witnesses.clear();
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "spool_tests.rs"]
+mod tests;

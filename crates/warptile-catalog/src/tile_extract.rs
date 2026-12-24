@@ -10,12 +10,13 @@ use warptile_core::{
     ModalitySlot, SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
-    CallabilityPlane, ModalitySection, SpanningDeletionPlane, SuperTile, SuperTileView,
-    dequantize_gq,
+    CallabilityPlane, CallabilitySubBlock, ModalitySection, SpanningDeletionPlane, SuperTile,
+    SuperTileView, dequantize_gq,
 };
 
 use crate::facts::{
-    BandFact, CallFact, Fact, PloidyFact, SlotKind, StarFact, WitnessFact, explicit_star_origin,
+    BandFact, CallFact, CoverFact, Fact, PloidyFact, SlotKind, StarFact, WitnessFact,
+    explicit_star_origin,
 };
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::tile_codec::TileAuxData;
@@ -338,6 +339,30 @@ fn materialize_polar(active: &Bitmap, pb: &warptile_stripe::PolarBitmap) -> Bitm
     }
 }
 
+/// Emits the covered positions of a partly covered plane.
+fn extract_covers(ctx: SectionCtx, blocks: &[CallabilitySubBlock], out: &mut Vec<Fact>) {
+    let mut covered = Bitmap::new();
+    for (block, base) in blocks.iter().zip((ctx.win_start..).step_by(4096)) {
+        match &block.covered {
+            Some(offsets) => covered.or_inplace(&offsets.add_offset(i64::from(base))),
+            None => covered.add_range(base..base.saturating_add(warptile_stripe::SUBBLOCK_BP)),
+        }
+    }
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for pos in covered.iter() {
+        let end = pos.saturating_add(1);
+        match ranges.last_mut() {
+            Some((_, last)) if *last == pos => *last = end,
+            _ => ranges.push((pos, end)),
+        }
+    }
+    out.extend(
+        ranges
+            .into_iter()
+            .map(|(start, end)| Fact::Cover(CoverFact::new(ctx.stripe, ctx.modality, start, end))),
+    );
+}
+
 fn extract_bsi_band_facts(
     ctx: SectionCtx,
     plane: &CallabilityPlane,
@@ -348,14 +373,25 @@ fn extract_bsi_band_facts(
     if active.is_empty() || only.is_some_and(|o| !o.intersect(active)) {
         return;
     }
+    let blocks = plane.blocks();
+    // Bands of a partly covered plane count at its covered positions only.
+    let partly_covered = blocks.iter().any(|b| b.covered.is_some());
+    if partly_covered {
+        extract_covers(ctx, &blocks, out);
+    }
     let mut emit = |local, start: u32, end: u32, bits: u8| {
-        out.push(Fact::Band(BandFact {
+        let band = BandFact {
             subject: ctx.subject(local),
             modality: ctx.modality,
             start_0based: ctx.win_start.saturating_add(start),
             end_0based_excl: ctx.win_start.saturating_add(end),
             band: CallabilityBand::from_bits(bits),
-        }));
+        };
+        out.push(if partly_covered {
+            Fact::Run(band)
+        } else {
+            Fact::Band(band)
+        });
     };
     let mut tracker = RunTracker {
         runs: BTreeMap::new(),
@@ -366,7 +402,7 @@ fn extract_bsi_band_facts(
         (bits > 0).then_some(bits)
     };
     let mut cur = [Bitmap::new(), Bitmap::new()];
-    for (block, base) in plane.blocks().iter().zip((0_u32..).step_by(4096)) {
+    for (block, base) in blocks.iter().zip((0_u32..).step_by(4096)) {
         let next = restrict(
             [
                 materialize_polar(active, &block.slice0),
@@ -374,7 +410,7 @@ fn extract_bsi_band_facts(
             ],
             only,
         );
-        switch_planes(&mut cur, next, base, &mut tracker, bits_of);
+        switch_planes(&mut cur, &next, base, &mut tracker, bits_of);
         for delta in &block.deltas {
             let flips = restrict([delta.slice0_xor.clone(), delta.slice1_xor.clone()], only);
             let offset = base.saturating_add(u32::from(delta.offset_in_block));
@@ -428,7 +464,7 @@ fn extract_inferred_star_facts(
             break;
         };
         let next = restrict(checkpoint.clone(), only);
-        switch_planes(&mut cur, next, base, &mut tracker, state_of);
+        switch_planes(&mut cur, &next, base, &mut tracker, state_of);
         for t in transitions {
             let flips = restrict(t.delta.clone(), only);
             flip_planes(
@@ -446,13 +482,13 @@ fn extract_inferred_star_facts(
 
 fn switch_planes<T: Copy + PartialEq>(
     cur: &mut [Bitmap; 2],
-    next: [Bitmap; 2],
+    next: &[Bitmap; 2],
     offset: u32,
     tracker: &mut RunTracker<'_, T>,
     state: impl Fn(&[Bitmap; 2], u32) -> Option<T>,
 ) {
     let [a, b] = &*cur;
-    let [c, d] = &next;
+    let [c, d] = next;
     let flips = [a.xor(c), b.xor(d)];
     flip_planes(cur, &flips, offset, tracker, state);
 }

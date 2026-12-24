@@ -5,11 +5,13 @@ use std::collections::HashMap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CapsuleVariantRecord, ContigId,
-    CoreError, LocusAnchor, ReferenceBlockInterval, SpanningDeletionInterval, SubthresholdWitness,
+    CoreError, LocusAnchor, MissingQuality, RefBlockAttrs, ReferenceBlockInterval,
+    SpanningDeletionInterval, SubthresholdWitness,
 };
 
 use crate::format::CapsuleMode;
 use crate::quantize::{PackedQuality, QuantizedCall};
+use crate::record_codec::decode_ploidy;
 use crate::wire_ext::{
     get_bool, get_bytes, get_delta, get_len, get_uid, get_varint_u16, get_varint_u32, put_bytes,
     put_delta, put_len, put_uid,
@@ -18,7 +20,10 @@ use crate::wire_ext::{
 const QFLAG_ALL_LPL_ZERO: u8 = 0x01;
 const QFLAG_LPL_FITS_U8: u8 = 0x02;
 const QFLAG_HAS_VAF_EXCEPTIONS: u8 = 0x04;
-const QFLAG_KNOWN_MASK: u8 = QFLAG_ALL_LPL_ZERO | QFLAG_LPL_FITS_U8 | QFLAG_HAS_VAF_EXCEPTIONS;
+/// A nibble lane of `MissingQuality` bits follows the depth lane.
+const QFLAG_HAS_MISSING: u8 = 0x08;
+const QFLAG_KNOWN_MASK: u8 =
+    QFLAG_ALL_LPL_ZERO | QFLAG_LPL_FITS_U8 | QFLAG_HAS_VAF_EXCEPTIONS | QFLAG_HAS_MISSING;
 
 /// Reconstructs scaled `vaf` (`0..=65535`) from quantized `ad_alt` and `dp`.
 #[must_use]
@@ -138,6 +143,7 @@ pub(crate) fn encode_quantized_lanes(
     let mut ad_alt_lane = Vec::with_capacity(n);
     let mut lpl_lo = Vec::with_capacity(n);
     let mut lpl_hi = Vec::with_capacity(n);
+    let mut missing_lane = Vec::with_capacity(n);
     let mut vaf_exceptions: Vec<(usize, u16)> = Vec::new();
     let mut all_lpl_zero = true;
     let mut all_lpl_u8 = true;
@@ -148,6 +154,7 @@ pub(crate) fn encode_quantized_lanes(
         gt_lane.push(wire[6]);
         gq_bins.push(pq.gq_bin);
         dp_lane.push(pq.dp);
+        missing_lane.push(pq.missing.bits());
         let ad_est = estimate_ad_from_vaf(pq.vaf, pq.dp);
         ad_alt_lane.push(ad_est);
         if vaf_from_ad_dp(ad_est, pq.dp) != pq.vaf {
@@ -173,10 +180,17 @@ pub(crate) fn encode_quantized_lanes(
     if !vaf_exceptions.is_empty() {
         qflags |= QFLAG_HAS_VAF_EXCEPTIONS;
     }
+    let has_missing = missing_lane.iter().any(|&m| m != 0);
+    if has_missing {
+        qflags |= QFLAG_HAS_MISSING;
+    }
     w.write_u8(qflags);
     w.write_raw(&gt_lane);
     w.write_raw(&pack_nibbles(&gq_bins));
     w.write_raw(&dp_lane);
+    if has_missing {
+        w.write_raw(&pack_nibbles(&missing_lane));
+    }
     w.write_raw(&ad_alt_lane);
     if !vaf_exceptions.is_empty() {
         put_len(w, vaf_exceptions.len())?;
@@ -211,6 +225,11 @@ pub(crate) fn decode_quantized_lanes(
     let gt_lane = cur.read_slice(n)?;
     let gq_bins = unpack_nibbles(cur.read_slice(n.div_ceil(2))?, n)?;
     let dp_lane = cur.read_slice(n)?;
+    let missing_lane = if qflags & QFLAG_HAS_MISSING != 0 {
+        unpack_nibbles(cur.read_slice(n.div_ceil(2))?, n)?
+    } else {
+        Vec::new()
+    };
     let ad_alt_lane = cur.read_slice(n)?;
     let mut vaf_lane = Vec::with_capacity(n);
     for (&ad, &dp) in ad_alt_lane.iter().zip(dp_lane.iter()) {
@@ -263,8 +282,9 @@ pub(crate) fn decode_quantized_lanes(
             lpl_hi.get(i).copied().unwrap_or(0)
         };
         let gt_byte = gt_lane.get(i).copied().unwrap_or(0);
-        let quality =
-            PackedQuality::from_bytes([(gq_bin & 0x0F) << 4, dp, v0, v1, l0, l1, gt_byte])?;
+        let missing = missing_lane.get(i).copied().unwrap_or(0);
+        let q0 = ((gq_bin & 0x0F) << 4) | missing;
+        let quality = PackedQuality::from_bytes([q0, dp, v0, v1, l0, l1, gt_byte])?;
         out.push(QuantizedCall {
             allele_uid,
             anchor,
@@ -313,6 +333,73 @@ pub(crate) fn encode_ref_blocks_v2(
         }
         put_bytes(w, dps.as_slice())?;
         w.write_raw(&gqs);
+    }
+    Ok(())
+}
+
+/// Packs block attributes: bits `0..=2` missing quality, `3..=4` ploidy (`0` = unset, else
+/// copies + 1), `5` evidence only at source records.
+const fn ref_attr_byte(attrs: RefBlockAttrs) -> u8 {
+    let ploidy = match attrs.ploidy {
+        None => 0,
+        Some(p) => p.copy_count() + 1,
+    };
+    attrs.missing.bits() | (ploidy << 3) | ((attrs.sites_only as u8) << 5)
+}
+
+fn decode_ref_attr(byte: u8) -> Result<RefBlockAttrs, CoreError> {
+    if byte & 0xC0 != 0 {
+        return Err(CoreError::Codec(format!(
+            "invalid ref-block attributes {byte:#04x}"
+        )));
+    }
+    let ploidy = match (byte >> 3) & 0x03 {
+        0 => None,
+        copies => Some(decode_ploidy(copies - 1)?),
+    };
+    Ok(RefBlockAttrs {
+        missing: MissingQuality::from_bits_truncate(byte & 0x07),
+        ploidy,
+        sites_only: byte & 0x20 != 0,
+    })
+}
+
+/// Writes the attribute lane that follows the block lanes when the group flags it: one byte if
+/// uniform, else one per block.
+pub(crate) fn encode_ref_attrs(
+    w: &mut WireWriter,
+    blocks: &[&ReferenceBlockInterval],
+) -> Result<(), CoreError> {
+    let mut lane: Vec<u8> = blocks.iter().map(|b| ref_attr_byte(b.attrs)).collect();
+    if lane.windows(2).all(|p| p.first() == p.last()) {
+        lane.truncate(1);
+    }
+    put_bytes(w, &lane)
+}
+
+/// Applies a lane written by [`encode_ref_attrs`].
+pub(crate) fn decode_ref_attrs(
+    cur: &mut WireCursor<'_>,
+    blocks: &mut [ReferenceBlockInterval],
+) -> Result<(), CoreError> {
+    let lane = get_bytes(cur)?;
+    match lane {
+        [one] => {
+            let attrs = decode_ref_attr(*one)?;
+            for b in blocks.iter_mut() {
+                b.attrs = attrs;
+            }
+        }
+        _ if lane.len() == blocks.len() => {
+            for (block, &byte) in blocks.iter_mut().zip(lane) {
+                block.attrs = decode_ref_attr(byte)?;
+            }
+        }
+        _ => {
+            return Err(CoreError::Codec(
+                "ref-block attribute lane length mismatch".to_owned(),
+            ));
+        }
     }
     Ok(())
 }
@@ -367,6 +454,7 @@ pub(crate) fn decode_ref_blocks_v2(
             band,
             min_dp,
             min_gq,
+            attrs: warptile_core::RefBlockAttrs::default(),
         });
         prev = end;
     }

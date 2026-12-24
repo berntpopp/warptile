@@ -85,6 +85,10 @@ fn incomplete_beta(a: f64, b: f64, x: f64, y: f64) -> f64 {
 }
 
 /// Continued fraction of the incomplete beta function (modified Lentz method).
+#[expect(
+    clippy::many_single_char_names,
+    reason = "names follow the published algorithm"
+)]
 fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
     const TINY: f64 = 1e-300;
     let guard = |v: f64| if v.abs() < TINY { TINY } else { v };
@@ -157,6 +161,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn slope_matches_hand_computed_regression() {
         // x = 0,1,2,1  y = 1,2,4,3: Sxx = 2, Sxy = 3, Syy = 5, SSE = 0.5, df = 2.
         let mut sums = RegressionSums::default();
