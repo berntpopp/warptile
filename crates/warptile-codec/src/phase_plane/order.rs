@@ -53,10 +53,12 @@ pub(super) struct HaplotypeOrder {
     subjects: u32,
     /// Haplotypes in prefix order. Haplotype `s` is written first, `subjects + s` second.
     sorted: Vec<u32>,
-    /// Position of each haplotype in `sorted`; valid unless `stale`.
+    /// Position of each haplotype in `sorted`.
     rank: Vec<u32>,
-    stale: bool,
-    ones: Vec<u32>,
+    /// Next `sorted`, while it is built.
+    next: Vec<u32>,
+    /// Positions in `sorted` whose haplotypes carry the allele, as a bit set.
+    carrying: Vec<u64>,
     alleles: Vec<u64>,
     unresolved: Vec<u64>,
     contexts: Contexts,
@@ -80,6 +82,16 @@ fn set_bit(words: &mut [u64], at: u32) {
 fn clear_bit(words: &mut [u64], at: u32) {
     if let Some(w) = words.get_mut(index(at >> 6)) {
         *w &= !(1 << (at & 63));
+    }
+}
+
+fn for_each_bit(words: &[u64], mut f: impl FnMut(u32)) {
+    for (base, &word) in (0_u32..).step_by(64).zip(words) {
+        let mut left = word;
+        while left != 0 {
+            f(base + left.trailing_zeros());
+            left &= left - 1;
+        }
     }
 }
 
@@ -130,8 +142,8 @@ impl HaplotypeOrder {
             subjects,
             sorted: (0..both).collect(),
             rank: (0..both).collect(),
-            stale: false,
-            ones: vec![0; index(both)],
+            next: Vec::with_capacity(index(both)),
+            carrying: vec![0; words],
             alleles: vec![0; words],
             unresolved: vec![0; words],
             contexts: [[Prob::EVEN; SCORES]; RARITIES],
@@ -153,7 +165,6 @@ impl HaplotypeOrder {
         }
         self.load(site);
         if !site.phased_het.is_empty() {
-            self.refresh_ranks();
             let rarity = rarity(count);
             let writing = matches!(coder, Coder::Write(_));
             let known = std::mem::take(first);
@@ -201,17 +212,6 @@ impl HaplotypeOrder {
         clear_bit(&mut self.unresolved, second);
     }
 
-    fn refresh_ranks(&mut self) {
-        if !std::mem::take(&mut self.stale) {
-            return;
-        }
-        for (rank, &hap) in (0_u32..).zip(&self.sorted) {
-            if let Some(slot) = self.rank.get_mut(index(hap)) {
-                *slot = rank;
-            }
-        }
-    }
-
     fn rank_of(&self, hap: u32) -> usize {
         self.rank.get(index(hap)).map_or(0, |rank| index(*rank))
     }
@@ -237,37 +237,45 @@ impl HaplotypeOrder {
     }
 
     /// Moves haplotypes without the allele before those with it, keeping their order. `gaps` are
-    /// ascending positions between haplotypes, and move like haplotypes without the allele.
+    /// positions between haplotypes, and move like haplotypes without the allele.
     fn advance(&mut self, gaps: &mut [usize]) {
-        let (mut zeros, mut ones, mut from) = (0_usize, 0_usize, 0_usize);
-        let end = self.sorted.len();
-        let mut gaps = gaps.iter_mut();
-        loop {
-            let gap = gaps.next();
-            let to = gap.as_ref().map_or(end, |gap| **gap);
-            for read in from..to {
-                let hap = self.sorted.get(read).copied().unwrap_or(0);
-                let bit = bit_at(&self.alleles, hap);
-                if let Some(slot) = self.ones.get_mut(ones) {
-                    *slot = hap;
-                }
-                // Never ahead of `read`.
-                if let Some(slot) = self.sorted.get_mut(zeros) {
-                    *slot = hap;
-                }
-                ones += usize::from(bit);
-                zeros += usize::from(!bit);
-            }
-            from = to;
-            match gap {
-                Some(gap) => *gap = zeros,
-                None => break,
+        self.carrying.fill(0);
+        for_each_bit(&self.alleles, |hap| {
+            let rank = self.rank.get(index(hap)).copied().unwrap_or(0);
+            set_bit(&mut self.carrying, rank);
+        });
+        for gap in gaps {
+            let mut left = *gap;
+            let before = self.carrying.iter().map(|word| {
+                let bits = left.min(64);
+                left -= bits;
+                let below = 1_u64.checked_shl(u32::try_from(bits).unwrap_or(64));
+                (word & below.map_or(u64::MAX, |b| b - 1)).count_ones()
+            });
+            *gap -= index(before.sum());
+        }
+        // Copies the stretches between carriers, which are few at most sites.
+        self.next.clear();
+        let mut from = 0_usize;
+        let mut first_rank = 2 * self.subjects;
+        let (sorted, next) = (&self.sorted, &mut self.next);
+        for_each_bit(&self.carrying, |rank| {
+            first_rank = first_rank.min(rank);
+            let rank = index(rank);
+            next.extend_from_slice(sorted.get(from..rank).unwrap_or_default());
+            from = rank + 1;
+        });
+        next.extend_from_slice(sorted.get(from..).unwrap_or_default());
+        for_each_bit(&self.carrying, |rank| {
+            next.extend(sorted.get(index(rank)).copied());
+        });
+        std::mem::swap(&mut self.sorted, &mut self.next);
+        let moved = self.sorted.get(index(first_rank)..).unwrap_or_default();
+        for (rank, &hap) in (first_rank..).zip(moved) {
+            if let Some(slot) = self.rank.get_mut(index(hap)) {
+                *slot = rank;
             }
         }
-        if let (Some(tail), Some(moved)) = (self.sorted.get_mut(zeros..), self.ones.get(..ones)) {
-            tail.copy_from_slice(moved);
-        }
-        self.stale = true;
     }
 }
 
@@ -322,7 +330,6 @@ impl Scrubber {
         }
         self.order.load(site);
         if !site.phased_het.is_empty() {
-            self.order.refresh_ranks();
             let special = self.special_places();
             let (rarity_before, rarity_after) = (rarity(before), rarity(after));
             let subjects = self.order.subjects;
