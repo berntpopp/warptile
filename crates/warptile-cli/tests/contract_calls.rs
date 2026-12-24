@@ -158,6 +158,34 @@ fn an_allele_counts_the_calls_of_its_own_line() {
     });
 }
 
+/// The two alleles of the line lie at different positions once they are trimmed.
+#[test]
+fn a_half_call_keeps_its_order_where_it_carries_an_allele_of_another_position() {
+    let rows = vec!["chr1 200 CCAA C,CAAA 1|. .|1 2|. .|2 1/. ./2"];
+    in_every_mode(&[rows], |store, context| {
+        let expected = [
+            "200 CCAA C 1|. .|1 0|. .|0 1/. ./0",
+            "201 C A 0|. .|0 1|. .|1 0/. ./1",
+        ];
+        assert_eq!(exported(store), expected, "{context}");
+    });
+}
+
+/// A haploid call of an allele is not homozygous.
+#[test]
+fn only_two_copies_count_as_homozygous() {
+    in_every_mode(&[vec!["chr1 100 A C 1 0/1 1/1"]], |store, context| {
+        let out = store.path("out.vcf");
+        store.run("export", &["--format", "vcf", "--output", &out]);
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains(";HOM_ALT=1;"), "{context}: {text}");
+        let out = store.path("hom.tsv");
+        let region = ["--mode", "summary", "--contig", "chr1", "--out", &out];
+        let status = store.run("query", &region);
+        assert_eq!(status["total_hom_alt"], 1, "{context}");
+    });
+}
+
 /// Alleles of one position with different calls cannot share a line.
 #[test]
 fn a_sample_is_exported_as_called_on_each_line() {
@@ -270,7 +298,11 @@ fn a_store_has_one_coordinate_system_and_its_pseudoautosomal_regions() {
     let text = vcf(1, &["chrX 2750000 A C 0/1 0/1 1/1"]);
     let map = "sample\tsubject_id\tsex\nS1\t1\tM\nS2\t2\tM\nS3\t3\tF\n";
     let mut hwe = Vec::new();
-    for build in ["GRCh37", "hg19", "GRCh38"] {
+    for (build, name) in [
+        ("GRCh37", "GRCh37"),
+        ("hg19", "GRCh37"),
+        ("GRCh38", "GRCh38"),
+    ] {
         for in_init in [true, false] {
             let store = Store::init(&["--plaintext"]);
             let (input, map) = (store.write("in.vcf", &text), store.write("map.tsv", map));
@@ -299,7 +331,7 @@ fn a_store_has_one_coordinate_system_and_its_pseudoautosomal_regions() {
             let args = ["--input", &more, "--subject-id", "10", "--coord-system"];
             let error = store.fail("ingest", &[&args[..], &["T2T-CHM13v2.0"]].concat());
             assert!(
-                error.contains(build) && error.contains("T2T-CHM13v2.0"),
+                error.contains(name) && error.contains("T2T-CHM13v2.0"),
                 "{error}"
             );
         }
@@ -307,6 +339,32 @@ fn a_store_has_one_coordinate_system_and_its_pseudoautosomal_regions() {
     assert_eq!(hwe[0], hwe[1]);
     assert_eq!(hwe[0], hwe[2]);
     assert_ne!(hwe[0], hwe[4], "{}", hwe[0]);
+}
+
+/// Input of an assembly under any of its names gives the same alleles.
+#[test]
+fn the_names_of_an_assembly_are_one_coordinate_system() {
+    for (names, other) in [
+        (["hg38", "GRCh38", "grch38"], "hg19"),
+        (["b37", "hg19", "GRCh37"], "hg38"),
+    ] {
+        let store = Store::init(&["--plaintext"]);
+        for (i, name) in (1..).zip(names) {
+            let input = store.write("in.vcf", &vcf(i, &["chr1 100 A C 0/1"]));
+            let id = i.to_string();
+            let args = [
+                "--input",
+                &input,
+                "--subject-id",
+                &id,
+                "--coord-system",
+                name,
+            ];
+            store.run("ingest", &args);
+        }
+        assert_eq!(summary(&store)["chr1 100 A C"], (3, 6, 0), "{names:?}");
+        store.fail("init", &["--coord-system", other]);
+    }
 }
 
 /// Copies written and copies of allele `allele` in `gt`; `.` is not called.

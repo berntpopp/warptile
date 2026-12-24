@@ -12,6 +12,7 @@
 //!   the same modality called the site below the quality policy;
 //! * two overlapping heterozygous deletions of one subject are `*/*`;
 //! * an inferred `*` has the ploidy called with its deletion, if that is recorded;
+//! * the copies of the queried allele come first, `*` of another record only has what they leave;
 //! * explicit ploidy exceptions win over the karyotype-derived ploidy.
 
 use croaring::Bitmap;
@@ -430,7 +431,7 @@ impl LocusState {
         }
     }
 
-    fn finish_counts(&mut self, expected: &ExpectedPloidy, par: bool) {
+    pub(crate) fn finish_counts(&mut self, expected: &ExpectedPloidy, par: bool) {
         let n_dip = self.dip.popcnt();
         let n_hap = if self.has_hap { self.hap.popcnt() } else { 0 };
         self.callable = n_dip.saturating_add(n_hap);
@@ -562,22 +563,11 @@ impl AlleleDose {
         self.hom.load_bitmap(hom_alt);
         self.hom.and(&self.raw);
         self.raw.andnot(&self.hom);
-        if state.has_star || state.has_hap {
-            // Two copies only fit where two non-`*` haplotypes remain; one copy where one remains.
-            for (((hom, het), dip), (s1, s2)) in self
-                .hom
-                .words_mut()
-                .iter_mut()
-                .zip(self.raw.words_mut())
-                .zip(state.dip.as_words())
-                .zip(star_words(state))
-            {
-                let room = !(s1 | s2);
-                let any = *hom | *het;
-                let exactly_one = (dip & s1) | (!dip & room);
-                let two = *hom & dip & room;
-                *het = (*het & dip & room) | (any & exactly_one);
-                *hom = two;
+        if state.has_hap {
+            let words = self.hom.words_mut().iter_mut().zip(self.raw.words_mut());
+            for ((hom, het), dip) in words.zip(state.dip.as_words()) {
+                *het |= *hom & !dip;
+                *hom &= dip;
             }
         }
         self.one.or(&self.raw);
@@ -603,8 +593,7 @@ impl AlleleDose {
         if !state.claimed.get(entry).is_some_and(|c| c.contains(local)) {
             return;
         }
-        let room = state.ploidy_of(local).saturating_sub(state.star_of(local));
-        match dosage.min(room) {
+        match dosage.min(state.ploidy_of(local)) {
             0 => return,
             1 => {
                 if !self.two.contains(local) {
@@ -620,14 +609,4 @@ impl AlleleDose {
             self.pass.set(local);
         }
     }
-}
-
-fn star_words(state: &LocusState) -> impl Iterator<Item = (u64, u64)> + '_ {
-    let on = if state.has_star { u64::MAX } else { 0 };
-    state
-        .star_one
-        .as_words()
-        .iter()
-        .zip(state.star_two.as_words())
-        .map(move |(a, b)| (a & on, b & on))
 }

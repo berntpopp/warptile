@@ -485,6 +485,7 @@ impl<'a> StripeScan<'a> {
                 &mut self.dose,
             );
         }
+        self.fit_stars();
     }
 
     /// Evidence for the last selected allele, for listing and concordance.

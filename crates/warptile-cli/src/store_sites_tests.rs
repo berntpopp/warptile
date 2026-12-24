@@ -62,6 +62,20 @@ fn every_way_of_reading_gives_the_same_sites() {
         RegionSites::File(SiteFile::open(&path).unwrap().unwrap()),
         RegionSites::Loaded(&sites),
     ] {
+        for pos in [
+            0,
+            5,
+            6,
+            WINDOW_SIZE_BP - 1,
+            WINDOW_SIZE_BP,
+            5 * WINDOW_SIZE_BP,
+        ] {
+            let here = sites
+                .iter()
+                .filter(|s| (s.contig, s.pos_0based) == (contig, pos));
+            let here: Vec<_> = here.cloned().collect();
+            assert_eq!(source.at(contig, pos).unwrap(), here, "{pos}");
+        }
         let windows = source.windows(contig, &range);
         // The last site of the contig lies at the excluded end of the range.
         assert_eq!(

@@ -96,6 +96,11 @@ impl CatalogMetaChange {
     }
 }
 
+fn is_same_assembly(a: &str, b: &str) -> bool {
+    let names = warptile_core::assembly_names(a);
+    !names.is_empty() && names == warptile_core::assembly_names(b)
+}
+
 impl WarptileEngine {
     fn change_catalog_meta(&mut self, change: CatalogMetaChange) {
         if change.apply(&mut self.staged) {
@@ -136,7 +141,8 @@ impl WarptileEngine {
 
     /// Records the coordinate system of all alleles in the store and takes over its
     /// pseudoautosomal regions. An assembly this crate does not know has none, unless they were set
-    /// with [`Self::set_par_intervals`] before.
+    /// with [`Self::set_par_intervals`] before. A store that has the same assembly under another
+    /// [name](warptile_core::assembly_names) keeps that name, which its allele identifiers contain.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if the store already has another coordinate system: alleles of
@@ -147,6 +153,7 @@ impl WarptileEngine {
         }
         match self.coord_system() {
             Some(current) if current == descriptor => return Ok(()),
+            Some(current) if is_same_assembly(current, descriptor) => return Ok(()),
             Some(current) => {
                 return Err(CoreError::Codec(format!(
                     "the store uses coordinate system {current}; data of {descriptor} needs a store \

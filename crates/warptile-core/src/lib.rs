@@ -34,7 +34,7 @@ pub use modality::{
 };
 pub use ploidy::{
     CallabilityBand, ContigPloidyKind, LogHeteroplasmy, ParIntervals, PloidyException,
-    SexKaryotype, expected_ploidy,
+    SexKaryotype, assembly_names, expected_ploidy,
 };
 pub use popgen::{SitePopgenStats, hwe_exact_p, hwe_mid_p, inbreeding_coeff_f};
 pub use records::{

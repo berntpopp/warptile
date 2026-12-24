@@ -192,7 +192,8 @@ warptile bench --stripes 15259 --modalities 4
   (`M`, `F`, `unknown`). A row without a matching sample, or a sample without a row, is an error.
 - A store holds one coordinate system, fixed by `init --coord-system` or the first ingest (default
   `GRCh38`). Input declared with another `--coord-system` is refused; the build of a file is not
-  detected. `GRCh38`/`hg38`, `GRCh37`/`hg19`/`b37` and `T2T-CHM13` set the pseudoautosomal regions
+  detected. `hg38` is stored as `GRCh38`, and `hg19` and `b37` as `GRCh37`; the `chrM` of UCSC
+  `hg19` differs from the others. `GRCh38`, `GRCh37` and `T2T-CHM13` set the pseudoautosomal regions
   of `chrX` and `chrY`; other names have none.
 - A modality has one assay scope for all its callsets. `--assay-scope` is refused when active
   callsets of that modality use a different scope or none.

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use tracing::warn;
 use warptile_capsule::FileEnvelopeKeyring;
 use warptile_catalog::{EngineConfig, ManifestManager, ManifestSnapshot, StoreUri, WarptileEngine};
-use warptile_core::{CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile};
+use warptile_core::{
+    CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile, assembly_names,
+};
 
 use crate::args::StoreAccessArgs;
 use crate::erasure::{self, PendingErasure};
@@ -200,29 +202,86 @@ pub fn settle_coord_system(
     meta: &StoreMeta,
     requested: Option<&str>,
 ) -> Result<(), CoreError> {
-    let name = requested
+    let requested = requested
         .unwrap_or_else(|| coord_system_of(engine))
         .to_owned();
+    let mut name = requested.as_str();
     if engine.coord_system().is_none() {
-        let digest = CoordSystemDigest::from_descriptor(&name);
-        if meta
-            .sorted_sites()
-            .iter()
-            .any(|s| s.allele_uid.coord_system != digest)
-        {
-            return Err(CoreError::Codec(format!(
+        // Older releases kept each spelling apart. The alleles tell which one the store has.
+        let mut spellings = assembly_names(name).to_vec();
+        spellings.push(name);
+        let fits = |name: &&str| {
+            let digest = CoordSystemDigest::from_descriptor(name);
+            let mut sites = meta.sorted_sites().iter();
+            sites.all(|s| s.allele_uid.coord_system == digest)
+        };
+        name = spellings.into_iter().find(fits).ok_or_else(|| {
+            CoreError::Codec(format!(
                 "the store holds alleles of another coordinate system than {name}; name it with \
                  --coord-system"
-            )));
-        }
+            ))
+        })?;
     }
     let is_new = engine.coord_system().is_none();
-    engine.set_coord_system(&name)?;
-    if is_new && ParIntervals::of_assembly(&name).is_none() {
+    engine.set_coord_system(name)?;
+    if is_new && ParIntervals::of_assembly(name).is_none() {
         warn!(
             coord_system = %name,
             "unknown assembly: chrX is treated as if it had no pseudoautosomal regions"
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use warptile_core::{AllelePayload, AlleleUid, ContigId, LocusAnchor, VariantClass};
+    use warptile_io::CohortVariantSite;
+
+    use super::*;
+
+    /// Settles an older store, which has one allele of the coordinate system `held`.
+    async fn settle(held: &str, requested: Option<&str>) -> Result<String, CoreError> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = StoreMeta::load_or_init(&dir.path().join("meta")).unwrap();
+        let anchor = LocusAnchor::Linear {
+            contig: ContigId(1),
+            pos_0based: 5,
+            ref_len: 1,
+        };
+        let payload = AllelePayload::LinearAlt {
+            ref_bases: b"A".to_vec(),
+            alt_bases: b"C".to_vec(),
+        };
+        let digest = CoordSystemDigest::from_descriptor(held);
+        meta.index_sites(vec![CohortVariantSite {
+            contig: ContigId(1),
+            pos_0based: 5,
+            ref_bases: b"A".to_vec(),
+            alt_bases: b"C".to_vec(),
+            allele_uid: AlleleUid::compute(digest, &anchor, &payload),
+            variant_class: VariantClass::Snv,
+            record_id: None,
+        }]);
+        let uri = dir.path().join("store").display().to_string();
+        let mut engine = WarptileEngine::open_uri(&uri, EngineConfig::default()).await?;
+        settle_coord_system(&mut engine, &meta, requested)?;
+        // Later input may use any name.
+        for name in ["GRCh38", "hg38"] {
+            settle_coord_system(&mut engine, &meta, Some(name))?;
+        }
+        Ok(coord_system_of(&engine).to_owned())
+    }
+
+    #[tokio::test]
+    async fn an_older_store_keeps_the_name_that_its_alleles_contain() {
+        for requested in [None, Some("hg38"), Some("GRCh38")] {
+            assert_eq!(settle("hg38", requested).await.unwrap(), "hg38");
+            assert_eq!(settle("GRCh38", requested).await.unwrap(), "GRCh38");
+        }
+        assert!(settle("hg19", None).await.is_err());
+        assert!(settle("GRCh38", Some("hg19")).await.is_err());
+    }
 }

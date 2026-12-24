@@ -39,11 +39,8 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
             } else {
                 let direct = engine.alleles_at_pos(contig, args.pos)?;
                 if direct.is_empty() {
-                    meta.ensure_alleles_loaded()?;
-                    meta.sites_at(contig, args.pos)
-                        .iter()
-                        .map(|s| s.allele_uid)
-                        .collect()
+                    let sites = meta.region_sites()?.at(contig, args.pos)?;
+                    sites.iter().map(|s| s.allele_uid).collect()
                 } else {
                     direct
                 }
@@ -124,8 +121,7 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
     } else {
         let mut found = engine.alleles_at_pos(contig, args.pos)?;
         // The data names carried alleles only.
-        meta.ensure_alleles_loaded()?;
-        for site in meta.sites_at(contig, args.pos) {
+        for site in meta.region_sites()?.at(contig, args.pos)? {
             if !found.contains(&site.allele_uid) {
                 found.push(site.allele_uid);
             }

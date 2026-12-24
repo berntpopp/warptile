@@ -82,7 +82,7 @@ pub(crate) struct LocusCollector {
 }
 
 impl StripeLocus<'_> {
-    fn dose_of(&self, state: &LocusState, entries: Range<usize>) -> AlleleDose {
+    fn dose_of(&self, state: &mut LocusState, entries: Range<usize>) -> AlleleDose {
         let mut dose = AlleleDose::new(self.words);
         for (slot, entry) in entries.clone().enumerate() {
             if let Some(Some(p)) = self.planes.get(entry) {
@@ -92,13 +92,14 @@ impl StripeLocus<'_> {
         if let Some(evidence) = self.evidence.get(entries) {
             add_hot_calls(self.hot_calls, evidence, state, &mut dose);
         }
+        state.fit_stars(&dose, self.expected, self.par);
         dose
     }
 
     pub(crate) fn collect(&self, out: &mut LocusCollector) {
         let mut state = LocusState::new(self.evidence.len(), self.words);
         state.evaluate(self.evidence, self.expected, self.par);
-        let dose = self.dose_of(&state, 0..self.evidence.len());
+        let dose = self.dose_of(&mut state, 0..self.evidence.len());
         let totals = &mut out.totals;
         add(&mut totals.an.an_total_with_star, state.an_total);
         add(&mut totals.an.star_ac, state.star_ac);
@@ -136,7 +137,7 @@ impl StripeLocus<'_> {
                 let range = entry..entry.saturating_add(1);
                 let mut state = LocusState::new(1, self.words);
                 state.evaluate(self.evidence.get(range.clone())?, self.expected, self.par);
-                let dose = self.dose_of(&state, range);
+                let dose = self.dose_of(&mut state, range);
                 Some((state, dose))
             })
             .collect();
@@ -425,11 +426,7 @@ impl QueryContext<'_> {
                 .iter()
                 .find(|o| Some(o.allele_idx) == target)
             {
-                let carriers = site.map_or_else(
-                    || Bits::new(words),
-                    |s| Bits::from_bitmap(words, &s.carriers),
-                );
-                ev.apply_own_calls(Some(own), None, &[], carriers);
+                ev.apply_own_calls(Some(own), None, &[]);
             }
             evidence.push(ev);
             planes.push(site.map(EntryPlanes::from));

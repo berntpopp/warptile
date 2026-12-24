@@ -258,27 +258,25 @@ impl ReferenceOracle {
             let calls = cs.germline_calls.iter();
             let calls = calls.filter(|c| Some(c.allele_uid) == allele).copied();
             let call = calls.max_by_key(|c| c.dosage).map(|c| (c, c.dosage.min(1)));
-            // That copy is the allele, or what the position says about `*`.
-            let star = match call {
-                Some((_, 1)) => 0,
-                _ => self.star_copies(cs, (contig, pos), evidence).min(1),
-            };
+            let room = 1 - call.map_or(0, |c| c.1);
+            let star = self.star_copies(cs, (contig, pos), evidence).min(room);
             return Some(ModalityEval {
                 ploidy: 1,
                 star,
                 call,
             });
         }
-        let star = self.star_copies(cs, (contig, pos), evidence).min(ploidy);
-        let non_star = ploidy.saturating_sub(star);
         let call = allele.and_then(|target| {
             cs.germline_calls
                 .iter()
                 .filter(|c| c.allele_uid == target)
                 .copied()
                 .max_by_key(|c| c.dosage)
-                .map(|c| (c, c.dosage.min(non_star)))
+                .map(|c| (c, c.dosage.min(ploidy)))
         });
+        // `*` of another record only has the copies that the allele leaves.
+        let room = ploidy - call.map_or(0, |c| c.1);
+        let star = self.star_copies(cs, (contig, pos), evidence).min(room);
         Some(ModalityEval { ploidy, star, call })
     }
 

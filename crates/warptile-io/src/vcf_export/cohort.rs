@@ -340,8 +340,7 @@ impl Layout {
             counts.star = counts.star.saturating_add(u64::from(star));
             for (slot, cell) in counts.alts.iter_mut().zip(cells.clone()) {
                 slot.0 = slot.0.saturating_add(u64::from(cell.dosage));
-                let hom = cell.dosage > 0 && cell.dosage >= expected;
-                slot.1 = slot.1.saturating_add(u64::from(hom));
+                slot.1 = slot.1.saturating_add(u64::from(cell.dosage >= 2));
             }
             if !self.options.genotypes {
                 continue;

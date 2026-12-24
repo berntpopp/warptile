@@ -51,7 +51,7 @@ impl RefEvidence {
     /// Adds what `gt` says about phase and about the way it is written.
     pub(super) fn with_genotype(self, gt: &GenotypeCall) -> Self {
         Self {
-            called_first: gt.is_called_ref_only() && gt.is_written_first(0),
+            called_first: gt.is_called_first(),
             one_copy: gt.one_copy(),
             ..self.with_phased(gt.phased)
         }
