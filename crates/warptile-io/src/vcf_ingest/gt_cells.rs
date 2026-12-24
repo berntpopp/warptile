@@ -1,4 +1,4 @@
-//! Compact, lossless form of a genotype-only line: its cells other than the usual hom-ref call,
+//! Compact, lossless form of the genotypes of a line: its cells other than the usual hom-ref call,
 //! which is `0|0` or `0/0` for the whole line.
 //!
 //! The form keeps the text of every listed cell, so a line can still go through the general parser
@@ -55,7 +55,20 @@ impl GtCell {
     }
 }
 
+/// Genotypes of the columns in `tail`, whose cells start with `GT`.
+fn genotypes(tail: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0_usize;
+    let ends = memchr::memchr_iter(b'\t', tail).chain(std::iter::once(tail.len()));
+    ends.map(move |end| {
+        let cell = tail.get(start..end).unwrap_or_default();
+        start = end.saturating_add(1);
+        let colon = cell.iter().position(|b| *b == b':');
+        colon.and_then(|at| cell.get(..at)).unwrap_or(cell)
+    })
+}
+
 /// Lists the cells of `tail` and tells whether the cells left out are `0|0` rather than `0/0`.
+/// Only the first field of a cell is looked at, which must be its genotype.
 /// Returns `None` when `tail` does not have `expected` columns that are all one or two single-digit
 /// alleles up to `max_allele`.
 pub(super) fn scan_gt_cells(
@@ -68,8 +81,7 @@ pub(super) fn scan_gt_cells(
     if expected == 0 || u32::try_from(expected).is_err() {
         return None;
     }
-    let texts = bytes.split(|b| *b == b'\t');
-    let phased = first_ref_phased(texts.filter_map(|c| <[u8; 3]>::try_from(c).ok()));
+    let phased = first_ref_phased(genotypes(bytes).filter_map(|c| <[u8; 3]>::try_from(c).ok()));
     let separator = if phased { b'|' } else { b'/' };
     if bytes.len() == expected.checked_mul(CELL)?.checked_sub(1)?
         && let Some(cells) = scan_fixed(bytes, last, separator)
@@ -78,7 +90,7 @@ pub(super) fn scan_gt_cells(
     }
     let mut cells = Vec::new();
     let mut count = 0_u32;
-    for cell in bytes.split(|b| *b == b'\t') {
+    for cell in genotypes(bytes) {
         push_cell(&mut cells, count, cell, last, separator)?;
         count = count.checked_add(1)?;
     }
@@ -179,7 +191,9 @@ mod tests {
 
     #[test]
     fn unusual_lines_are_left_to_the_general_parser() {
-        for bad in ["0|2", "10|0", "0|0:3", "", "0|", "a|b", "0-1", "0|0|1", " "] {
+        for bad in [
+            "0|2", "10|0", "10|0:3", ":0|0", "0|:0", "", "0|", "a|b", "0-1", "0|0|1", " ",
+        ] {
             let mut cells = vec!["0|0"; 20];
             cells[18] = bad;
             assert_eq!(scan(&cells, 1), None, "{bad:?}");
@@ -188,6 +202,20 @@ mod tests {
         assert_eq!(scan_gt_cells("0|0\t0|1", 1, 1), None);
         // Four-byte aligned text that is not made of four-byte cells.
         assert_eq!(scan(&["0", "0", "0|1"], 1).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn fields_after_the_genotype_are_skipped() {
+        let texts = ["0/0", "0/1:9", ".:.", "0/0:", "./.:3:0,1", "1", "0/0:12:3"];
+        for repeat in 1..4 {
+            let cells = texts.repeat(repeat);
+            let plain: Vec<&str> = cells.iter().map(|c| c.split(':').next().unwrap()).collect();
+            assert_eq!(scan(&cells, 1), scan(&plain, 1));
+            assert_eq!(scan(&cells, 1).unwrap().len(), 4 * repeat);
+        }
+        assert_eq!(scan_gt_cells("0/0:1\t0/0:1", 3, 1), None);
+        // As long as three-byte cells would be.
+        assert_eq!(scan(&["0:1", "1", "0/1:3"], 1).unwrap().len(), 3);
     }
 
     #[test]

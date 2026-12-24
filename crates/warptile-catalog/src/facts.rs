@@ -12,7 +12,7 @@ pub use crate::facts_differ::{derive_callset_facts, derive_partial_facts};
 pub use crate::facts_fold::{apply_fact_delta, fold_counts, is_fact_live, live_facts};
 pub(crate) use crate::facts_fold::{apply_wal, fold_facts};
 pub use crate::facts_own::OwnFact;
-pub use crate::facts_phase::{PhaseFact, PhaseKind, settle_phase};
+pub use crate::facts_phase::{PhaseFact, PhaseKind, settle_phase, settled as settled_phase};
 pub use crate::facts_runs::CoverFact;
 pub use crate::facts_star::{
     StarFact, cut_stars_at_no_calls, explicit_star_origin, is_explicit_star,

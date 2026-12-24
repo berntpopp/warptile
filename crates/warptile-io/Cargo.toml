@@ -16,6 +16,7 @@ default = ["bgzf-libdeflate"]
 bgzf-libdeflate = ["dep:noodles-bgzf"]
 
 [dependencies]
+memchr.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 noodles.workspace = true

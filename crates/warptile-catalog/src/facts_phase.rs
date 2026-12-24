@@ -90,8 +90,11 @@ pub fn settle_phase(window: WindowId, facts: &mut Vec<Fact>) {
     facts.extend(settled(window, seen).into_iter().map(Fact::Phase));
 }
 
-/// Joined form of all phase observations of `window`.
-pub(crate) fn settled(window: WindowId, mut seen: Vec<PhaseFact>) -> Vec<PhaseFact> {
+/// Joined form of the phase observations `seen` in `window`, as [`settle_phase`] would store them.
+///
+/// `seen` must hold all observations of every subject in it.
+#[must_use]
+pub fn settled(window: WindowId, mut seen: Vec<PhaseFact>) -> Vec<PhaseFact> {
     if seen.iter().all(|p| p.kind == PhaseKind::Unphased) {
         return Vec::new();
     }
