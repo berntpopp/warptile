@@ -16,14 +16,17 @@ use warptile_core::{
 };
 use warptile_io::{
     IngestedCallset, RgfaGraph, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig,
-    VcfIngestOptions, ingest_gaf_reader, ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing,
-    into_callset_submission, stream_vcf_bulk_collapsing,
+    VcfIngestOptions, ingest_gaf_reader, into_callset_submission, spool_vcf_or_bcf_path,
+    stream_vcf_bulk_collapsing,
 };
 
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_write::sync_contig_ploidy_kinds;
 use crate::store_meta::StoreMeta;
+
+/// Callsets held uncompressed at a time during default ingest.
+const CALLSET_BATCH: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResolvedIngestParams {
@@ -64,23 +67,13 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     } else {
         cryptor
     };
-    let ingested = if args.collapse_hom_ref {
-        ingest_vcf_or_bcf_path_collapsing(
-            &args.input,
-            &options,
-            &mut meta.headers,
-            &mut meta.contigs,
-            cap_cryptor,
-        )?
-    } else {
-        ingest_vcf_or_bcf_path(
-            &args.input,
-            &options,
-            &mut meta.headers,
-            &mut meta.contigs,
-            cap_cryptor,
-        )?
-    };
+    let mut callsets = spool_vcf_or_bcf_path(
+        &args.input,
+        &options,
+        args.collapse_hom_ref,
+        &mut meta.headers,
+        &mut meta.contigs,
+    )?;
     apply_modality_scope_and_qc(
         engine,
         &mut meta.contigs,
@@ -91,7 +84,16 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     )?;
     sync_contig_ploidy_kinds(engine, meta);
 
-    let per_callset = stream_ingested_callsets(engine, meta, ingested, params).await?;
+    let mut per_callset = Vec::with_capacity(callsets.len());
+    while !callsets.is_empty() {
+        let mut batch = Vec::new();
+        while batch.len() < CALLSET_BATCH
+            && let Some(callset) = callsets.next_callset(cap_cryptor)?
+        {
+            batch.push(callset);
+        }
+        per_callset.extend(stream_ingested_callsets(engine, meta, batch, params).await?);
+    }
     let snapshot = engine.flush().await?;
     meta.save()?;
     Ok(json!({

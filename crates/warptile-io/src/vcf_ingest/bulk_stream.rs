@@ -7,35 +7,30 @@
 //! re-encryption.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::BufRead;
 use std::path::Path;
 
-use noodles::{bcf, bgzf, vcf};
 use rayon::prelude::*;
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter};
-use warptile_catalog::Fact;
+use warptile_catalog::{CoverFact, Fact};
 use warptile_core::{
     AlleleUidHashSet, CoreError, EnvelopeCryptor, GlobalSubjectId, StorageProfile, SubjectStripeId,
     WindowId,
 };
 
-use super::bulk::{
-    LINE_BATCH_SIZE, SampleCallabilityRun, VcfLineBatch, parse_bulk_batch, process_batch,
-    read_vcf_line_batch,
-};
+use super::VcfIngestOptions;
+use super::bulk::{LineContext, ParsedLine, parse_batch, process_batch};
 use super::bulk_chunks::{
     SampleChunkBuffer, SampleChunkOut, drain_sample_chunk, extract_cohort_site,
 };
+use super::bulk_parse::HeaderInfo;
+use super::bulk_runs::CallabilityRun;
 pub use super::bulk_stream_types::{
     StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput, WindowFactChunk,
 };
-use super::io_helpers::{
-    init_sample_capsules, is_bgzf_bcf, read_bcf_header_with_raw, read_bounded_header_string,
-};
-use super::record::ingest_record_buf;
+use super::io_helpers::init_sample_capsules;
 use super::site::IngestStreamState;
-use super::{MAX_VCF_HEADER_BYTES, VcfIngestOptions};
+use super::source::{LineBatch, VariantSource};
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
 
@@ -67,13 +62,15 @@ fn provision_batch_keks_if_needed(
 struct StreamChunkState {
     capsules: Vec<(String, WarpCapsuleData)>,
     chunk_buffers: Vec<SampleChunkBuffer>,
-    run_states: Vec<SampleCallabilityRun>,
+    run_states: Vec<CallabilityRun>,
     callsets_meta: Vec<StreamedCallsetMeta>,
     seen_alleles: AlleleUidHashSet,
     unique_sites: Vec<CohortVariantSite>,
     spillover: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
     active_windows: BTreeSet<WindowId>,
     current_window: Option<WindowId>,
+    /// Ascending positions carrying a record, per window not emitted yet.
+    coverage: BTreeMap<WindowId, BTreeSet<u32>>,
     chunk_windows: usize,
     raw_sections: bool,
     storage_profile: StorageProfile,
@@ -107,13 +104,14 @@ impl StreamChunkState {
         Self {
             capsules,
             chunk_buffers,
-            run_states: vec![SampleCallabilityRun::default(); n],
+            run_states: vec![CallabilityRun::bridging(); n],
             callsets_meta,
             seen_alleles: AlleleUidHashSet::default(),
             unique_sites: Vec::new(),
             spillover: BTreeMap::new(),
             active_windows: BTreeSet::new(),
             current_window: None,
+            coverage: BTreeMap::new(),
             chunk_windows: cfg.chunk_windows.max(1),
             raw_sections: cfg.raw_sections_for_pack && !encrypted,
             storage_profile,
@@ -133,6 +131,50 @@ impl StreamChunkState {
             && !self.active_windows.contains(&next)
             && self.active_windows.len() >= self.chunk_windows)
             .then_some(false)
+    }
+
+    fn note_coverage(&mut self, lines: &[ParsedLine<'_>]) {
+        for site in lines.iter().map(|l| &l.site) {
+            // Reference blocks are stored exactly and need no coverage.
+            if site.is_reference_only() {
+                continue;
+            }
+            for &pos in &site.call_positions {
+                let window = WindowId::from_linear_pos(site.contig, pos).0;
+                self.coverage.entry(window).or_default().insert(pos);
+            }
+        }
+    }
+
+    /// Adds the covered positions to every stripe window that holds bridged runs.
+    fn attach_coverage(
+        &mut self,
+        by_key: &mut BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
+        windows: &BTreeSet<WindowId>,
+    ) {
+        for (&(_, window), facts) in &mut *by_key {
+            let mut runs = facts.iter().filter_map(|f| match f {
+                Fact::Run(run) => Some((run.subject, run.modality)),
+                _ => None,
+            });
+            // One bulk load has one modality.
+            let Some((subject, modality)) = runs.next() else {
+                continue;
+            };
+            let positions = self.coverage.get(&window).into_iter().flatten();
+            for &start_0based in positions {
+                let end_0based_excl = start_0based.saturating_add(1);
+                facts.push(Fact::Cover(CoverFact {
+                    subject,
+                    modality,
+                    start_0based,
+                    end_0based_excl,
+                }));
+            }
+        }
+        for window in windows {
+            self.coverage.remove(window);
+        }
     }
 
     fn flush_chunk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
@@ -176,7 +218,7 @@ impl StreamChunkState {
                 .collect::<Result<_, _>>()?
         };
         for run in &mut self.run_states {
-            run.band = None;
+            run.stop();
         }
         let ctg = self.active_windows.iter().next().map(|w| w.contig);
         let max_idx = self.active_windows.iter().map(|w| w.window_idx).max();
@@ -220,6 +262,7 @@ impl StreamChunkState {
         }
         let mut wins = std::mem::take(&mut self.active_windows);
         wins.extend(by_key.keys().map(|&(_, w)| w));
+        self.attach_coverage(&mut by_key, &wins);
         let chunk_index = self.chunks_emitted;
         self.chunks_emitted = self.chunks_emitted.saturating_add(1);
         self.total_records = self.total_records.saturating_add(record_count);
@@ -287,14 +330,13 @@ fn assemble_capsule(
     })
 }
 
-/// Auto-detects plain `VCF`, `BGZF`-compressed `VCF` (`.vcf.gz`, via
-/// `noodles::bgzf::io::MultithreadedReader`), or `BCFv2.2` (`.bcf`), streams records in `64 kb`
-/// window chunks while collapsing pure `0/0` calls, invokes `on_window_chunk` for each completed
-/// window batch, and returns finalized `.warp` capsules plus deduplicated `unique_sites`.
+/// Streams a plain `VCF`, `BGZF` `VCF` (`.vcf.gz`), or `BCF` file in `64 kb` window chunks while
+/// collapsing plain hom-ref calls, invokes `on_window_chunk` for each completed window batch, and
+/// returns finalized `.warp` capsules plus deduplicated `unique_sites`.
 ///
 /// # Errors
-/// Returns [`CoreError::Storage`] on I/O errors, [`CoreError::Codec`] on parse/codec failures,
-/// or any error returned by `on_window_chunk`.
+/// Returns [`CoreError::Storage`] on I/O errors, [`CoreError::Codec`], naming the line, for
+/// malformed or unsupported input, or any error returned by `on_window_chunk`.
 pub fn stream_vcf_bulk_collapsing<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     path: &Path,
     options: &VcfIngestOptions,
@@ -304,38 +346,9 @@ pub fn stream_vcf_bulk_collapsing<F: FnMut(WindowFactChunk) -> Result<(), CoreEr
     config: StreamingBulkConfig,
     on_window_chunk: F,
 ) -> Result<StreamingBulkOutput, CoreError> {
-    let mut probe = [0_u8; 4];
-    let n = File::open(path)
-        .and_then(|mut f| f.read(&mut probe))
-        .map_err(|e| CoreError::Storage(format!("probe {}: {e}", path.display())))?;
-    let is_gzip = n >= 2 && probe.first() == Some(&0x1f) && probe.get(1) == Some(&0x8b);
-    let ext_bcf = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("bcf"));
-    let file = File::open(path)
-        .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
-    if ext_bcf || (is_gzip && is_bgzf_bcf(path)?) {
-        return stream_bcf_bulk(
-            file,
-            options,
-            headers,
-            contigs,
-            cryptor,
-            config,
-            on_window_chunk,
-        );
-    }
-    let reader: Box<dyn BufRead> = if is_gzip {
-        Box::new(BufReader::with_capacity(
-            256 * 1024,
-            bgzf::io::MultithreadedReader::new(file),
-        ))
-    } else {
-        Box::new(BufReader::with_capacity(256 * 1024, file))
-    };
-    stream_vcf_reader_bulk_collapsing(
-        reader,
+    let source = VariantSource::open(path)?;
+    stream_source(
+        source,
         options,
         headers,
         contigs,
@@ -345,12 +358,10 @@ pub fn stream_vcf_bulk_collapsing<F: FnMut(WindowFactChunk) -> Result<(), CoreEr
     )
 }
 
-/// Streams a `VCFv4.2`–`v4.5` / `GVCF` `BufRead` source in `64 kb` window chunks while collapsing
-/// pure `0/0` calls, invoking `on_window_chunk` for each completed chunk.
+/// [`stream_vcf_bulk_collapsing`] over an uncompressed `VCF` reader.
 ///
 /// # Errors
-/// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on read/parse/codec errors, or
-/// propagates errors returned by `on_window_chunk`.
+/// Same as [`stream_vcf_bulk_collapsing`].
 pub fn stream_vcf_reader_bulk_collapsing<
     R: BufRead,
     F: FnMut(WindowFactChunk) -> Result<(), CoreError>,
@@ -361,81 +372,22 @@ pub fn stream_vcf_reader_bulk_collapsing<
     contigs: &mut ContigRegistry,
     cryptor: Option<&dyn EnvelopeCryptor>,
     config: StreamingBulkConfig,
-    mut on_window_chunk: F,
+    on_window_chunk: F,
 ) -> Result<StreamingBulkOutput, CoreError> {
-    let effective_profile =
-        resolve_storage_profile(options.storage_profile, config.storage_profile);
-    let mut effective_options = options.clone();
-    effective_options.storage_profile = effective_profile;
-
-    let mut vcf_reader = vcf::io::Reader::new(reader);
-    let raw_header = read_bounded_header_string(
-        vcf_reader.header_reader(),
-        MAX_VCF_HEADER_BYTES,
-        "VCF header",
-    )?;
-    let header: vcf::Header = raw_header
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("VCF header: {e}")))?;
-    contigs.register_vcf_header(&header)?;
-    let capsules = init_sample_capsules(&raw_header, &header, &effective_options, headers)?;
-    let mut state = StreamChunkState::new(
-        capsules,
+    let source = VariantSource::from_vcf(reader)?;
+    stream_source(
+        source,
+        options,
+        headers,
+        contigs,
+        cryptor,
         config,
-        effective_profile,
-        effective_options.min_dp,
-        cryptor.is_some(),
-    );
-    provision_batch_keks_if_needed(cryptor, effective_profile, &state.callsets_meta)?;
-    let mut stream_state = IngestStreamState::default();
-    let mut inner = vcf_reader.into_inner();
-    let mut raw_batch = VcfLineBatch::with_capacity(LINE_BATCH_SIZE);
-
-    while read_vcf_line_batch(&mut inner, &mut raw_batch)? {
-        let parsed = parse_bulk_batch(
-            raw_batch.as_slice(),
-            &effective_options,
-            &mut stream_state,
-            contigs,
-            state.capsules.len(),
-        )?;
-        let mut start = 0_usize;
-        for (idx, line) in parsed.iter().enumerate() {
-            let win = WindowId::from_linear_pos(line.site.contig, line.site.pos_0based).0;
-            if let Some(contig_end) = state.needs_flush_before(win) {
-                if let Some(sub) = parsed.get(start..idx)
-                    && !sub.is_empty()
-                {
-                    process_batch(
-                        sub,
-                        &effective_options,
-                        &mut state.capsules,
-                        &mut state.run_states,
-                    )?;
-                }
-                state.flush_chunk(contig_end, cryptor, &mut on_window_chunk)?;
-                start = idx;
-            }
-            state.active_windows.insert(win);
-            state.current_window = Some(win);
-        }
-        if let Some(tail) = parsed.get(start..)
-            && !tail.is_empty()
-        {
-            process_batch(
-                tail,
-                &effective_options,
-                &mut state.capsules,
-                &mut state.run_states,
-            )?;
-        }
-    }
-    state.flush_chunk(true, cryptor, &mut on_window_chunk)?;
-    state.finalize(cryptor)
+        on_window_chunk,
+    )
 }
 
-fn stream_bcf_bulk<R: Read, F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
-    reader: R,
+fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
+    mut source: VariantSource<'_>,
     options: &VcfIngestOptions,
     headers: &mut HeaderTemplateStore,
     contigs: &mut ContigRegistry,
@@ -443,153 +395,50 @@ fn stream_bcf_bulk<R: Read, F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     config: StreamingBulkConfig,
     mut on_window_chunk: F,
 ) -> Result<StreamingBulkOutput, CoreError> {
-    let effective_profile =
-        resolve_storage_profile(options.storage_profile, config.storage_profile);
-    let mut effective_options = options.clone();
-    effective_options.storage_profile = effective_profile;
-
-    let mut bcf_reader = bcf::io::Reader::new(reader);
-    let (raw_header, header) = read_bcf_header_with_raw(&mut bcf_reader)?;
-    contigs.register_vcf_header(&header)?;
-    let capsules = init_sample_capsules(&raw_header, &header, &effective_options, headers)?;
-    let mut state = StreamChunkState::new(
-        capsules,
-        config,
-        effective_profile,
-        effective_options.min_dp,
-        cryptor.is_some(),
-    );
-    provision_batch_keks_if_needed(cryptor, effective_profile, &state.callsets_meta)?;
+    let profile = resolve_storage_profile(options.storage_profile, config.storage_profile);
+    let options = VcfIngestOptions {
+        storage_profile: profile,
+        ..options.clone()
+    };
+    contigs.register_vcf_header(&source.header)?;
+    let header = HeaderInfo::new(&source.header);
+    let capsules = init_sample_capsules(&source.raw_header, &source.header, &options, headers)?;
+    let mut state =
+        StreamChunkState::new(capsules, config, profile, options.min_dp, cryptor.is_some());
+    provision_batch_keks_if_needed(cryptor, profile, &state.callsets_meta)?;
+    let ctx = LineContext {
+        options: &options,
+        header: &header,
+        unit: source.unit(),
+    };
     let mut stream_state = IngestStreamState::default();
-    for result in bcf_reader.record_bufs(&header) {
-        let record = result.map_err(|e| CoreError::Codec(format!("BCF parse: {e}")))?;
-        let contig_id = contigs.register(record.reference_sequence_name())?;
-        let pos_1 = record
-            .variant_start()
-            .map(usize::from)
-            .ok_or_else(|| CoreError::Codec("BCF POS".to_owned()))?;
-        let pos_0 = u32::try_from(pos_1.saturating_sub(1))
-            .map_err(|_| CoreError::IntegerOverflow { context: "BCF POS" })?;
-        let win = WindowId::from_linear_pos(contig_id, pos_0).0;
-        if let Some(contig_end) = state.needs_flush_before(win) {
-            state.flush_chunk(contig_end, cryptor, &mut on_window_chunk)?;
+    let mut batch = LineBatch::new();
+    while source.next_batch(&mut batch)? {
+        let parsed = parse_batch(batch.lines(), ctx, &mut stream_state, contigs)?;
+        let mut rest = parsed.as_slice();
+        while let Some(first) = rest.first() {
+            let window = line_window(first);
+            if let Some(contig_end) = state.needs_flush_before(window) {
+                state.flush_chunk(contig_end, cryptor, &mut on_window_chunk)?;
+            }
+            // All lines up to the next window go to the samples in one pass.
+            let count = rest.iter().take_while(|l| line_window(l) == window).count();
+            let (now, later) = rest.split_at(count);
+            state.active_windows.insert(window);
+            state.current_window = Some(window);
+            state.note_coverage(now);
+            process_batch(now, ctx, true, &mut state.capsules, &mut state.run_states)?;
+            rest = later;
         }
-        state.active_windows.insert(win);
-        state.current_window = Some(win);
-        ingest_record_buf(
-            &record,
-            &effective_options,
-            true,
-            &mut stream_state,
-            contigs,
-            &mut state.capsules,
-        )?;
     }
     state.flush_chunk(true, cryptor, &mut on_window_chunk)?;
     state.finalize(cryptor)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::vcf_ingest::{ingest_vcf_or_bcf_path_collapsing, into_callset_submission};
-    use std::io::Write;
-    use tempfile::TempDir;
-    use warptile_capsule::WarpCapsuleReader;
-    use warptile_catalog::{EngineConfig, LocusQuery, WarptileEngine};
-    use warptile_core::{SexKaryotype, VariantClass};
-
-    #[tokio::test]
-    async fn streaming_vcf_and_bgzf_match_monolithic_bulk_exactly() -> Result<(), CoreError> {
-        let vcf = concat!(
-            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=500000>\n##contig=<ID=chr2,length=500000>\n",
-            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"G\">\n##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"D\">\n",
-            "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Q\">\n##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"A\">\n",
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1\tS2\tS3\n",
-            "chr1\t1000\trs1\tA\tG\t90\tPASS\t.\tGT:DP:GQ:AD\t0/1:30:45:15,15\t0/0:30:40:30,0\t1/1:32:50:0,32\t./.:0:0:0,0\n",
-            "chr1\t65531\tdel1\tACGTACGTACGTACGTACGTACGTAC\tA\t90\tPASS\t.\tGT:DP:GQ:AD\t0/1:28:42:14,14\t0/0:30:40:30,0\t0/0:30:40:30,0\t1/1:30:48:0,30\n",
-            "chr1\t65541\trs2\tC\tT\t90\tPASS\t.\tGT:DP:GQ:AD\t0/0:30:40:27,3\t0/1:30:45:15,15\t0/0:30:40:30,0\t0/0:30:40:30,0\n",
-            "chr1\t70000\trs3\tG\tA\t90\tPASS\t.\tGT:DP:GQ:AD\t0/0:30:40:30,0\t1/1:35:50:0,35\t0/1:30:44:15,15\t0/0:30:40:30,0\n",
-            "chr1\t132000\trs4\tT\tC\t90\tPASS\t.\tGT:DP:GQ:AD\t1/1:30:50:0,30\t0/0:30:40:30,0\t0/1:30:45:15,15\t0/1:30:42:15,15\n",
-            "chr1\t200000\trs5\tA\tT\t90\tPASS\t.\tGT:DP:GQ:AD\t0/0:30:40:30,0\t0/1:30:45:15,15\t0/0:30:40:30,0\t1/1:30:50:0,30\n",
-            "chr2\t2000\trs6\tC\tG\t90\tPASS\t.\tGT:DP:GQ:AD\t0/1:30:45:15,15\t0/1:30:45:15,15\t0/0:30:40:30,0\t0/0:30:40:30,0\n",
-            "chr2\t72000\trs7\tG\tT\t90\tPASS\t.\tGT:DP:GQ:AD\t0/0:30:40:30,0\t0/0:30:40:30,0\t1/1:30:50:0,30\t0/1:30:44:15,15\n",
-            "chr2\t135000\trs8\tT\tA\t90\tPASS\t.\tGT:DP:GQ:AD\t1/1:30:50:0,30\t0/0:30:40:30,0\t0/0:30:40:30,0\t0/1:30:45:15,15\n",
-        );
-        let io_e = |e: std::io::Error| CoreError::Storage(e.to_string());
-        let dir = TempDir::new().map_err(io_e)?;
-        let (plain, gz) = (dir.path().join("c.vcf"), dir.path().join("c.vcf.gz"));
-        std::fs::write(&plain, vcf).map_err(io_e)?;
-        let mut w = bgzf::io::Writer::new(File::create(&gz).map_err(io_e)?);
-        w.write_all(vcf.as_bytes()).map_err(io_e)?;
-        let _ = w.finish().map_err(io_e)?;
-
-        let opts = VcfIngestOptions::default();
-        let (mut mh, mut mc) = (HeaderTemplateStore::new(), ContigRegistry::new());
-        let mono_in = ingest_vcf_or_bcf_path_collapsing(&plain, &opts, &mut mh, &mut mc, None)?;
-        let mono_data: Vec<_> = mono_in.iter().map(|c| c.data.clone()).collect();
-        let cfg = EngineConfig {
-            durable_wal: false,
-            ..EngineConfig::default()
-        };
-        let mut mono = WarptileEngine::init_in_memory(cfg.clone()).await?;
-        let subs = mono_in.into_iter().map(into_callset_submission).collect();
-        let _ = mono.ingest_bulk_and_compact(subs, SexKaryotype::XX).await?;
-
-        for (path, cw, raw_pack) in [(&plain, 1_usize, true), (&gz, 2_usize, false)] {
-            let mut sh = HeaderTemplateStore::new();
-            let mut sc = ContigRegistry::new();
-            let mut chunks = Vec::new();
-            let scfg = StreamingBulkConfig {
-                chunk_windows: cw,
-                raw_sections_for_pack: raw_pack,
-                ..StreamingBulkConfig::default()
-            };
-            let out = stream_vcf_bulk_collapsing(path, &opts, &mut sh, &mut sc, None, scfg, |c| {
-                chunks.push(c);
-                Ok(())
-            })?;
-            assert!(out.chunks_emitted >= 4 && out.unique_sites.len() == 9);
-            for (streamed, expected) in out.capsules.iter().zip(&mono_data) {
-                let reader = WarpCapsuleReader::open(&streamed.capsule_bytes, None)?;
-                assert_eq!(reader.header().is_raw_sections(), raw_pack);
-                assert_eq!(reader.read_all()?, *expected);
-            }
-
-            let mut eng = WarptileEngine::init_in_memory(cfg.clone()).await?;
-            let meta = out
-                .callsets_meta
-                .iter()
-                .map(StreamedCallsetMeta::as_meta_tuple);
-            let mut sess = eng.begin_bulk_window_ingest(meta, SexKaryotype::XX)?;
-            for ch in chunks {
-                sess.record_counts(ch.record_count, ch.ref_block_count);
-                let _ = sess
-                    .compact_and_upload_window_chunk(&mut eng, ch.facts_by_stripe_window)
-                    .await?;
-            }
-            let caps = out
-                .capsules
-                .into_iter()
-                .map(StreamedCapsule::into_payload_tuple);
-            let _ = sess.finish_with_capsules(&mut eng, caps).await?;
-            assert_eq!(
-                eng.current_snapshot().counts,
-                mono.current_snapshot().counts
-            );
-            for s in &out.unique_sites {
-                let q = LocusQuery::at(s.contig, s.pos_0based, s.variant_class)
-                    .with_allele(s.allele_uid);
-                assert_eq!(eng.query_locus_an(&q)?, mono.query_locus_an(&q)?);
-                assert_eq!(eng.query_carriers(&q)?, mono.query_carriers(&q)?);
-            }
-            for (name, end) in [("chr1", 262_144_u32), ("chr2", 196_608_u32)] {
-                let c = sc.register(name)?;
-                let got = eng.query_region_summary(c, 0, end, VariantClass::Snv)?;
-                let exp = mono.query_region_summary(c, 0, end, VariantClass::Snv)?;
-                assert_eq!(got, exp);
-            }
-        }
-        Ok(())
-    }
+fn line_window(line: &ParsedLine<'_>) -> WindowId {
+    WindowId::from_linear_pos(line.site.contig, line.site.pos_0based).0
 }
+
+#[cfg(test)]
+#[path = "bulk_stream_tests.rs"]
+mod tests;

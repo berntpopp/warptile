@@ -1,15 +1,12 @@
-//! Bounded header reading, `BGZF`/`BCF` detection, deduplicated sample capsule initialization,
-//! and parallel `.warp` capsule finalization helpers for `vcf_ingest`.
+//! Bounded header reading and deduplicated sample capsule initialization for `vcf_ingest`.
 
-use std::fs::File;
 use std::io::Read;
-use std::path::Path;
 
-use noodles::{bcf, bgzf, vcf};
-use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter};
-use warptile_core::{CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId};
+use noodles::{bcf, vcf};
+use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData};
+use warptile_core::{CallsetId, CoreError, GlobalSubjectId};
 
-use super::{IngestedCallset, MAX_VCF_HEADER_BYTES, VcfIngestOptions};
+use super::{MAX_VCF_HEADER_BYTES, VcfIngestOptions};
 
 pub(crate) fn read_bounded_header_string<R: Read>(
     reader: R,
@@ -28,17 +25,6 @@ pub(crate) fn read_bounded_header_string<R: Read>(
         )));
     }
     String::from_utf8(buf).map_err(|e| CoreError::Codec(format!("{context} invalid UTF-8: {e}")))
-}
-
-pub(super) fn is_bgzf_bcf(path: &Path) -> Result<bool, CoreError> {
-    let file = File::open(path)
-        .map_err(|e| CoreError::Storage(format!("probe bgzf {}: {e}", path.display())))?;
-    let mut gz = bgzf::io::Reader::new(file);
-    let mut magic = [0_u8; 3];
-    let n = gz
-        .read(&mut magic)
-        .map_err(|e| CoreError::Storage(format!("read bgzf magic {}: {e}", path.display())))?;
-    Ok(n == 3 && &magic == b"BCF")
 }
 
 pub(super) fn read_bcf_header_with_raw<R: Read>(
@@ -146,49 +132,4 @@ fn split_header_at_chrom(raw_header: &str) -> (String, String) {
         meta_prefix.push('\n');
     }
     (meta_prefix, chrom_9_cols)
-}
-
-pub(super) fn finalize_capsules(
-    capsules: Vec<(String, WarpCapsuleData)>,
-    cryptor: Option<&dyn EnvelopeCryptor>,
-) -> Result<Vec<IngestedCallset>, CoreError> {
-    use rayon::prelude::*;
-
-    if capsules.len() <= 1 {
-        let mut out = Vec::with_capacity(capsules.len());
-        for (sample_name, data) in capsules {
-            let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
-            let header_template_sha256 = data.header_template_sha256;
-            let provenance = data.provenance.clone();
-            out.push(IngestedCallset {
-                sample_name,
-                data,
-                capsule_bytes,
-                header_template_sha256,
-                provenance,
-            });
-        }
-        return Ok(out);
-    }
-    if let Some(cryptor) = cryptor
-        && capsules.len() > 1
-    {
-        let subjects: Vec<GlobalSubjectId> = capsules.iter().map(|(_, d)| d.subject).collect();
-        let _ = cryptor.provision_subjects_batch(&subjects)?;
-    }
-    capsules
-        .into_par_iter()
-        .map(|(sample_name, data)| {
-            let capsule_bytes = WarpCapsuleWriter::write(&data, cryptor)?;
-            let header_template_sha256 = data.header_template_sha256;
-            let provenance = data.provenance.clone();
-            Ok(IngestedCallset {
-                sample_name,
-                data,
-                capsule_bytes,
-                header_template_sha256,
-                provenance,
-            })
-        })
-        .collect()
 }

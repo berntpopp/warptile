@@ -263,6 +263,7 @@ async fn arrow_streaming_8192_batches_and_haploid_star_gt_formatting() {
             m5mc: None,
             m5hmc: None,
             ploidy_override,
+            missing: warptile_core::MissingQuality::empty(),
             ext_tags: Vec::new(),
         }
     };
