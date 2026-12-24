@@ -52,7 +52,7 @@ pub use bench::{CohortTotals, StripeCascadeBenchUnit};
 pub use bitset::{EMPTY_STRIPE_BITSET, FULL_STRIPE_BITSET, STRIPE_WORDS, StripeBitset};
 pub use boundary::{BoundaryIndex, BoundarySurrogate, register_spanning_variant};
 pub use callability::{
-    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BandDelta, BandInterval, CallabilityPlane,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BandDelta, BandInterval, CallabilityPlane,
     CallabilitySubBlock, ComplementBsiBuilder, ComplementBsiWindow, PlaneTransition, PolarBitmap,
     SUBBLOCK_BP, SUBBLOCKS_PER_WINDOW, clip_interval_to_window, scope_window_ranges,
 };

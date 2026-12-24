@@ -254,7 +254,8 @@ pub(crate) fn expected_ploidy_block(
                     PloidyRegime::ChrY => {
                         let prior3 = w_xx | w_xy | w_xo;
                         let prior4 = prior3 | w_xxy;
-                        *h = (w_xy & !w_xx) | (w_xxy & !prior3);
+                        let unknown = !(prior4 | w_xyy);
+                        *h = (w_xy & !w_xx) | (w_xxy & !prior3) | unknown;
                         *d = w_xyy & !prior4;
                     }
                     PloidyRegime::UniformDiploid | PloidyRegime::UniformHaploid => {}

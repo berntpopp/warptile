@@ -1,9 +1,9 @@
-//! Lazy single-sub-block wire evaluation and block decoding for `WBSI`, `WBS2`, and `WBS3`
-//! callability planes.
+//! Lazy single-sub-block wire evaluation and block decoding for `WBSI`, `WBS2`, `WBS3`, and
+//! `WBS4` callability planes.
 
 use croaring::{Bitmap, Portable};
 use warptile_codec::{
-    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, COMPACT_SET_EMPTY, COMPACT_SET_ROARING,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, COMPACT_SET_EMPTY, COMPACT_SET_ROARING,
     COMPACT_SET_SPARSE_U16, MAX_WBS3_SUBBLOCK_RAW_BYTES, SUBBLOCKS_PER_WINDOW,
     decompress_flagged_zstd,
 };
@@ -28,23 +28,33 @@ pub(crate) enum BsiWireVersion {
     V2,
     /// Compact + per-sub-block Zstd `WBS3` (upfront length table, compact sets, Zstd-3).
     V3,
+    /// `WBS3` whose sub-block bodies start with their covered offsets (`WBS4`).
+    V4,
 }
 
 impl BsiWireVersion {
     pub(crate) const fn has_upfront_lens(self) -> bool {
-        matches!(self, Self::V2 | Self::V3)
+        matches!(self, Self::V2 | Self::V3 | Self::V4)
+    }
+
+    const fn is_compact(self) -> bool {
+        matches!(self, Self::V3 | Self::V4)
     }
 }
 
 pub(crate) fn parse_wbsi_tag(tag: [u8; 4]) -> Result<BsiWireVersion, CoreError> {
-    if tag == BSI_V3_TAG {
+    if tag == BSI_V4_TAG {
+        Ok(BsiWireVersion::V4)
+    } else if tag == BSI_V3_TAG {
         Ok(BsiWireVersion::V3)
     } else if tag == BSI_V2_TAG {
         Ok(BsiWireVersion::V2)
     } else if tag == BSI_TAG {
         Ok(BsiWireVersion::V1)
     } else {
-        Err(CoreError::Codec("expected WBSI/WBS2/WBS3 tag".to_owned()))
+        Err(CoreError::Codec(
+            "expected WBSI/WBS2/WBS3/WBS4 tag".to_owned(),
+        ))
     }
 }
 
@@ -131,6 +141,17 @@ fn read_compact_set_bitmap(cur: &mut WireCursor<'_>) -> Result<Bitmap, CoreError
         COMPACT_SET_ROARING => read_varint_portable_bitmap(cur),
         other => Err(CoreError::Codec(format!(
             "unknown WBS3 compact set tag {other}"
+        ))),
+    }
+}
+
+/// Reads the coverage prefix of a `WBS4` sub-block body (`None` = every offset).
+fn read_covered_offsets(cur: &mut WireCursor<'_>) -> Result<Option<Bitmap>, CoreError> {
+    match cur.read_u8()? {
+        0 => Ok(None),
+        1 => read_compact_set_bitmap(cur).map(Some),
+        other => Err(CoreError::Codec(format!(
+            "invalid BSI coverage flag {other}"
         ))),
     }
 }
@@ -333,13 +354,20 @@ pub(crate) fn eval_wbsi_subblock_into(
     active: &StripeBitset,
     out: &mut StripeBitset,
 ) -> Result<(), CoreError> {
-    let raw_cow = if version == BsiWireVersion::V3 {
+    let raw_cow = if version.is_compact() {
         decompress_flagged_zstd(body, MAX_WBS3_SUBBLOCK_RAW_BYTES)?
     } else {
         std::borrow::Cow::Borrowed(body)
     };
-    let is_v3 = version == BsiWireVersion::V3;
+    let is_v3 = version.is_compact();
     let mut sub = WireCursor::new(&raw_cow);
+    if version == BsiWireVersion::V4
+        && let Some(covered) = read_covered_offsets(&mut sub)?
+        && !covered.contains(u32::from(offset) % SUBBLOCK_BP)
+    {
+        out.clear_all();
+        return Ok(());
+    }
     let flags = sub.read_u8()?;
     if flags > 3 {
         return Err(CoreError::Codec(format!(
@@ -417,7 +445,7 @@ pub(crate) fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>,
     let mask = cur.read_u16()?;
     let mut lens_iter = read_upfront_subblock_lens(&mut cur, mask, version)?.into_iter();
     let mut out = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
-    let is_v3 = version == BsiWireVersion::V3;
+    let is_v3 = version.is_compact();
 
     for i in 0..SUBBLOCKS_PER_WINDOW {
         if (mask >> i) & 1 == 0 {
@@ -438,6 +466,11 @@ pub(crate) fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>,
             std::borrow::Cow::Borrowed(sub_bytes)
         };
         let mut sub = WireCursor::new(&raw_sub);
+        let covered = if version == BsiWireVersion::V4 {
+            read_covered_offsets(&mut sub)?
+        } else {
+            None
+        };
         let flags = sub.read_u8()?;
         let s0_stored = if is_v3 {
             read_compact_set_bitmap(&mut sub)?
@@ -499,6 +532,7 @@ pub(crate) fn decode_wbsi_blocks(raw: &[u8]) -> Result<Vec<CallabilitySubBlock>,
             slice0,
             slice1,
             deltas,
+            covered,
         });
     }
     Ok(out)

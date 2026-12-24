@@ -107,6 +107,11 @@ impl CallabilityForwardCursor {
             self.next_delta = 0;
         }
 
+        if !block.is_covered(off_in_blk) {
+            out.clear_all();
+            return Ok(());
+        }
+
         while let Some(d) = block.deltas.get(self.next_delta)
             && d.offset_in_block <= off_in_blk
         {
