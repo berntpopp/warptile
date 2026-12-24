@@ -80,6 +80,7 @@ pub async fn run_somatic_partition_isolation() {
         end_0based_excl: pos + 10,
         is_hom: true,
         origin_allele: make_del_uid(CHR1, pos - 1, 11),
+        called_ploidy: None,
     });
     cs1.witnesses.push(SubthresholdWitness {
         allele_uid: a_som,
@@ -319,6 +320,7 @@ async fn run_v1_v2_v3_replacement_phase(
         end_0based_excl: 65_545,
         is_hom: false,
         origin_allele: make_del_uid(CHR1, 65_530, 15),
+        called_ploidy: None,
     });
     v1.witnesses.push(SubthresholdWitness {
         allele_uid: a1,

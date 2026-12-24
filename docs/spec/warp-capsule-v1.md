@@ -341,9 +341,12 @@ than `REF` `Some(0)` (`gt_code 1 -> 2|1`, `3 -> 1|2`, `2 -> 2/.`, `6 -> ./2`,
      `0`), ZigZag delta `end` (from `start`), `band: u8 (0..=3)`,
      `min_dp: varint u32`, `min_gq: u8`.
    - `SpanningDeletionInterval`s: ZigZag delta `start` (from previous `start`,
-     init `0`), ZigZag delta `end` (from `start`), `is_hom: u8 (0|1)`,
+     init `0`), ZigZag delta `end` (from `start`), `genotype: u8`,
      `origin_allele` (varint `1`-based back-reference into group records, or
-     `0` + literal 64-byte `AlleleUid`).
+     `0` + literal 64-byte `AlleleUid`). `genotype` has bit `0` for `*/*` and in
+     bits `1..3` one more than the number of alleles called in the deletion's
+     genotype, or `0` if that number is not recorded; it is recorded where it
+     differs from what the contig implies, and always on `chrX` and `chrY`.
    - `SubthresholdWitness`es (`GT == 0/0`, `AD_alt >= 2 || VAF >= 300 bps`):
      `allele_uid` back-ref (`1`-based varint or `0` + 64 B), ZigZag delta `pos`
      (from previous `pos`, init `0`), `ad_alt: varint u16`, `dp: varint u16`,

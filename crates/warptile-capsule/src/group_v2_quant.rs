@@ -13,8 +13,8 @@ use crate::format::CapsuleMode;
 use crate::quantize::{PackedQuality, QuantizedCall};
 use crate::record_codec::decode_ploidy;
 use crate::wire_ext::{
-    get_bool, get_bytes, get_delta, get_len, get_uid, get_varint_u16, get_varint_u32, put_bytes,
-    put_delta, put_len, put_uid,
+    get_bytes, get_delta, get_len, get_span_genotype, get_uid, get_varint_u16, get_varint_u32,
+    put_bytes, put_delta, put_len, put_span_genotype, put_uid,
 };
 
 const QFLAG_ALL_LPL_ZERO: u8 = 0x01;
@@ -535,7 +535,7 @@ pub(crate) fn encode_spanning_and_witnesses(
     for span in spanning {
         put_delta(w, prev, span.start_0based);
         put_delta(w, span.start_0based, span.end_0based_excl);
-        w.write_u8(u8::from(span.is_hom));
+        put_span_genotype(w, span);
         put_uid_ref(w, span.origin_allele, uids);
         prev = span.start_0based;
     }
@@ -563,7 +563,7 @@ pub(crate) fn decode_spanning_and_witnesses(
     for _ in 0..n_spans {
         let start = get_delta(cur, prev)?;
         let end = get_delta(cur, start)?;
-        let is_hom = get_bool(cur)?;
+        let (is_hom, called_ploidy) = get_span_genotype(cur)?;
         let origin_allele = get_uid_ref(cur, uids)?;
         spanning.push(SpanningDeletionInterval {
             contig,
@@ -571,6 +571,7 @@ pub(crate) fn decode_spanning_and_witnesses(
             end_0based_excl: end,
             is_hom,
             origin_allele,
+            called_ploidy,
         });
         prev = start;
     }

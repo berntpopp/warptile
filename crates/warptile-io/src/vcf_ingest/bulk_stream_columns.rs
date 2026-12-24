@@ -174,6 +174,7 @@ impl StreamChunkState {
                         is_hom: del.is_hom,
                         origin_allele: del.origin_allele,
                         written_first: false,
+                        called_ploidy: del.called_ploidy,
                     }));
                 }
             }

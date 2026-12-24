@@ -101,7 +101,11 @@ fn lossless_fixture() -> WarpCapsuleData {
         ref_block(2, 0, 5, CallabilityBand::Band0Uncallable),
     ];
     data.spanning_deletions = vec![
-        span(1, 20_001, 20_005, del.allele_uid),
+        warptile_core::SpanningDeletionInterval {
+            called_ploidy: Some(1),
+            is_hom: true,
+            ..span(1, 20_001, 20_005, del.allele_uid)
+        },
         span(1, 30_000, 30_010, snv.anchor_uid_variant()),
     ];
     data.witnesses = vec![

@@ -274,6 +274,7 @@ mod tests {
                     is_hom: digit(23, 2) == 0,
                     origin_allele: explicit_star_origin(ContigId(1), digit(29, 3)),
                     written_first: digit(31, 2) == 0,
+                    called_ploidy: None,
                 }),
             });
         }

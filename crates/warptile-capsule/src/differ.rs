@@ -109,6 +109,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             is_hom,
             origin_allele,
             written_first,
+            called_ploidy,
             sign,
         } => {
             put_window(&mut key, *window);
@@ -118,6 +119,7 @@ pub fn canonical_event_key(event: &CapsuleDeltaEvent) -> (Vec<u8>, i8) {
             key.extend_from_slice(&subject.0.to_be_bytes());
             key.extend_from_slice(&[modality.as_u8(), u8::from(*is_hom)]);
             key.push(u8::from(*written_first));
+            key.push(called_ploidy.map_or(0, |c| c.saturating_add(1)));
             key.extend_from_slice(&origin_allele.to_bytes());
             sign.signum()
         }
@@ -190,6 +192,7 @@ pub fn linear_spanning_deletion(
         end_0based_excl,
         is_hom,
         origin_allele,
+        called_ploidy: None,
     })
 }
 
@@ -222,6 +225,12 @@ pub fn record_spanning_deletion(record: &CapsuleVariantRecord) -> Option<Spannin
         record.gt.is_hom_alt(alt),
         record.allele_uid,
     )
+    .map(|span| SpanningDeletionInterval {
+        called_ploidy: record
+            .ploidy_override
+            .map(warptile_core::PloidyException::copy_count),
+        ..span
+    })
 }
 
 /// Normalizes a stored `SpanningDeletionInterval` if its `origin_allele` corresponds to an
@@ -263,7 +272,10 @@ fn normalize_stored_span(
         span.is_hom,
         span.origin_allele,
     )
-    .unwrap_or(span)
+    .map_or(span, |trimmed| SpanningDeletionInterval {
+        called_ploidy: span.called_ploidy,
+        ..trimmed
+    })
 }
 
 /// Window of a record anchor (graph snarls map onto [`GRAPH_CONTIG`] node-id windows).
@@ -393,6 +405,7 @@ fn expand_parts(
                 is_hom: span.is_hom,
                 origin_allele: span.origin_allele,
                 written_first: false,
+                called_ploidy: span.called_ploidy,
                 sign,
             });
         }

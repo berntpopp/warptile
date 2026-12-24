@@ -113,6 +113,9 @@ pub struct ModalitySection {
     pub stars: Vec<StarEntry>,
     /// Sparse ploidy exceptions.
     pub ploidy: Vec<PloidyExceptionEntry>,
+    /// Called ploidy of the deletions behind inferred `*`, where the karyotype does not already
+    /// say it. Counts only for a subject that is an inferred `*` at the position.
+    pub star_ploidy: Vec<PloidyExceptionEntry>,
     /// Sub-threshold witnesses (compressed via `allele_idx: u32` `WitnessPlane` on `.wtl` wire).
     pub witnesses: Vec<WitnessEntry>,
     /// Targeted resolution masks.
@@ -215,6 +218,7 @@ impl ModalitySection {
             spanning_deletions: SpanningDeletionPlane::default(),
             stars: Vec::new(),
             ploidy: Vec::new(),
+            star_ploidy: Vec::new(),
             witnesses: Vec::new(),
             targeted: Vec::new(),
             heteroplasmy: Vec::new(),
@@ -475,6 +479,7 @@ impl ModalitySection {
         if let Some(p) = self
             .ploidy
             .iter()
+            .chain(&self.star_ploidy)
             .find(|p| p.end_0based_excl <= p.start_0based)
         {
             return Err(CoreError::InvalidInterval {

@@ -16,7 +16,7 @@ use warptile_capsule::HeaderTemplateStore;
 use warptile_catalog::{CompactionOptions, EngineConfig, LocusQuery, WarptileEngine};
 use warptile_core::{
     AlleleUid, CallsetId, LocusAnchor, SexKaryotype, StorageProfile, SubjectStripeId, VariantClass,
-    normalize_linear_allele,
+    WindowId, normalize_linear_allele,
 };
 use warptile_io::{
     ContigRegistry, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, VcfIngestOptions,
@@ -201,6 +201,61 @@ async fn all_paths(text: &str, karyotype: SexKaryotype, check: impl Fn(&Store, P
         let store = load(text, path, karyotype).await.unwrap();
         check(&store, path);
     }
+}
+
+/// `(sample, first base, last base, copies)` of the called ploidies that tiles keep for inferred
+/// `*`, 1-based. The subject ids of these stores start at 1.
+fn star_ploidies(store: &Store, contig: &str, pos: u32) -> Vec<(u16, u32, u32, u8)> {
+    let contig = store.contigs.id_of(contig).unwrap();
+    let window = WindowId::from_linear_pos(contig, pos - 1).0;
+    let stripe = SubjectStripeId(0);
+    let view = store.engine.load_super_tile_view(window, stripe).unwrap();
+    let view = view.unwrap();
+    let modality = view.section_directory().unwrap()[0].modality;
+    let section = view.decode_section(stripe, modality).unwrap().unwrap();
+    let entries = section.star_ploidy.iter();
+    entries
+        .map(|p| {
+            let copies = p.exception.copy_count();
+            (p.local.0 - 1, p.start_0based + 1, p.end_0based_excl, copies)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn deletions_keep_the_ploidy_of_their_genotype() {
+    // Deleted bases: chr1 101-104 and, across a window border, 65,535-65,540; chrX 5,000,001-3.
+    // Only what the contig does not imply is recorded, so nothing for diploid calls on chr1.
+    let text = vcf(
+        5,
+        &[
+            "chr1 100 . CAAAA C . . . GT 1 ./1 0/1 1/1 0",
+            "chr1 65534 . CAAAAAA C . . . GT 0/1 1 .|1 0/0 ./.",
+            "chrX 5000000 . CAAA C . . . GT 1 0/1 0 1/1 .",
+        ],
+    );
+    all_paths(&text, SexKaryotype::XX, |store, path| {
+        if matches!(path, Path::Default | Path::Collapsed) {
+            return;
+        }
+        let at = |contig, pos| star_ploidies(store, contig, pos);
+        let first = [
+            (0, 101, 104, 1),
+            (1, 101, 104, 1),
+            (1, 65_535, 65_536, 1),
+            (2, 65_535, 65_536, 1),
+        ];
+        assert_eq!(at("chr1", 100), first, "{path:?}");
+        let second = [(1, 65_537, 65_540, 1), (2, 65_537, 65_540, 1)];
+        assert_eq!(at("chr1", 65_537), second, "{path:?}");
+        let x = [
+            (0, 5_000_001, 5_000_003, 1),
+            (1, 5_000_001, 5_000_003, 2),
+            (3, 5_000_001, 5_000_003, 2),
+        ];
+        assert_eq!(at("chrX", 5_000_001), x, "{path:?}");
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -27,6 +27,7 @@ use crate::facts::{
     copies_to_exception, graph_snarl_window_pos, is_explicit_star,
 };
 use crate::facts_runs::combine_bands;
+use crate::facts_star::{StarSpan, star_ploidy_entries};
 use crate::frame::fresh_object_uid;
 use crate::model::{AllelePlane, PlaneEntry};
 pub use crate::tile_aux::TileAuxData;
@@ -166,7 +167,7 @@ struct ModalityBucket<'a> {
     runs: Vec<BandFact>,
     covered: Bitmap,
     /// Inferred `*` pieces.
-    stars: Vec<(LocalSubjectId, u32, u32, bool)>,
+    stars: Vec<(StarSpan, bool)>,
     /// Explicit `*` genotypes per position: `(*/x, */*)` subjects.
     explicit_stars: BTreeMap<u32, (Bitmap, Bitmap)>,
     witnesses: Vec<(u32, WitnessEntry)>,
@@ -400,7 +401,8 @@ fn build_tile(
                     if st < en {
                         let s_off = u32::try_from(st - win_start).unwrap_or(0);
                         let e_off = u32::try_from(en - win_start).unwrap_or(0);
-                        bucket.stars.push((local, s_off, e_off, s.is_hom));
+                        let span = (local, s_off, e_off, s.called_ploidy);
+                        bucket.stars.push((span, s.is_hom));
                     }
                 }
             }
@@ -490,8 +492,8 @@ fn build_tile(
         let callability = CallabilityPlane::from_bsi(window, bsi_builder.build()?);
 
         let mut sdp_builder = SpanningDeletionBuilder::new(window);
-        for (local, s_off, e_off, is_hom) in bucket.stars {
-            sdp_builder.add_offsets(local, s_off, e_off, is_hom)?;
+        for ((local, s_off, e_off, _), is_hom) in &bucket.stars {
+            sdp_builder.add_offsets(*local, *s_off, *e_off, *is_hom)?;
         }
 
         let mut sites = Vec::with_capacity(bucket.calls.len() + bucket.columns.len());
@@ -568,6 +570,8 @@ fn build_tile(
             })
             .collect();
         section.ploidy = bucket.ploidy;
+        let spans = bucket.stars.into_iter().map(|(span, _)| span).collect();
+        section.star_ploidy = star_ploidy_entries(spans, u32::try_from(win_start).unwrap_or(0))?;
         section.witnesses = bucket.witnesses.into_iter().map(|(_, w)| w).collect();
         section.heteroplasmy = bucket.het;
         let section = section.with_phase(bucket.phase.build());

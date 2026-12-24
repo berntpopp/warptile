@@ -14,26 +14,16 @@ use warptile_core::{
 use crate::bitset::StripeBitset;
 use crate::callability::{CallabilityPlane, decode_lazy_callability_at};
 use crate::planes::{decode_sites, encode_sites, lookup_site_carriers_in_wire};
+use crate::ploidy_wire::{read_ploidy, write_ploidy};
 use crate::section::{
-    HeteroplasmyEntry, ModalitySection, PloidyExceptionEntry, SparseSectionScratch, StarEntry,
-    TargetedResolution, WitnessEntry,
+    HeteroplasmyEntry, ModalitySection, SparseSectionScratch, StarEntry, TargetedResolution,
+    WitnessEntry,
 };
 use crate::section_phase::SectionPhase;
 use crate::wirefmt::{
     check_local_bitmap, expect_eof, len_u32, read_bitmap, read_bool, read_count, read_uid,
     to_usize, write_bitmap, write_count, write_uid,
 };
-
-fn ploidy_from_u8(value: u8) -> Result<PloidyException, CoreError> {
-    match value {
-        0 => Ok(PloidyException::ZeroCopy),
-        1 => Ok(PloidyException::Haploid),
-        2 => Ok(PloidyException::Diploid),
-        other => Err(CoreError::Codec(format!(
-            "invalid ploidy exception {other}"
-        ))),
-    }
-}
 
 impl ModalitySection {
     /// Appends the section wire form (heteroplasmy only when `with_heteroplasmy`).
@@ -98,13 +88,7 @@ impl ModalitySection {
             write_bitmap(&mut body, &star.star_het)?;
             write_bitmap(&mut body, &star.star_hom)?;
         }
-        write_count(&mut body, self.ploidy.len(), "ploidy exception count")?;
-        for p in &self.ploidy {
-            body.write_u16(p.local.0);
-            body.write_u32(p.start_0based);
-            body.write_u32(p.end_0based_excl);
-            body.write_u8(p.exception.copy_count());
-        }
+        write_ploidy(&mut body, &self.ploidy, &self.star_ploidy)?;
         self.encode_witnesses(&mut body, allele_map)?;
         if with_heteroplasmy {
             write_count(&mut body, self.heteroplasmy.len(), "heteroplasmy count")?;
@@ -163,13 +147,7 @@ impl ModalitySection {
             write_bitmap(w, &star.star_het)?;
             write_bitmap(w, &star.star_hom)?;
         }
-        write_count(w, self.ploidy.len(), "ploidy exception count")?;
-        for p in &self.ploidy {
-            w.write_u16(p.local.0);
-            w.write_u32(p.start_0based);
-            w.write_u32(p.end_0based_excl);
-            w.write_u8(p.exception.copy_count());
-        }
+        write_ploidy(w, &self.ploidy, &self.star_ploidy)?;
         self.encode_witnesses(w, allele_map)?;
         if with_heteroplasmy {
             write_count(w, self.heteroplasmy.len(), "heteroplasmy count")?;
@@ -395,15 +373,15 @@ impl ModalitySection {
                 star_hom,
             });
         }
-        let ploidy_count = read_count(cur, 11, "ploidy exception count")?;
-        for _ in 0..ploidy_count {
-            section.ploidy.push(PloidyExceptionEntry {
-                local: LocalSubjectId(cur.read_u16()?),
-                start_0based: cur.read_u32()?,
-                end_0based_excl: cur.read_u32()?,
-                exception: ploidy_from_u8(cur.read_u8()?)?,
-            });
-        }
+        let (ploidy, star_ploidy) = (&mut section.ploidy, &mut section.star_ploidy);
+        read_ploidy(cur, |entry, stars_only| {
+            if stars_only {
+                &mut *star_ploidy
+            } else {
+                &mut *ploidy
+            }
+            .push(entry);
+        })?;
         section.witnesses = Self::decode_witnesses(cur, host_contig, resolve_allele)?;
         if with_heteroplasmy {
             let count = read_count(cur, 7, "heteroplasmy count")?;
@@ -570,29 +548,18 @@ pub(crate) fn decode_wire_stars_and_ploidy(
         }
     }
 
-    let ploidy_count = read_count(cur, 11, "ploidy exception count")?;
-    for _ in 0..ploidy_count {
-        let local = LocalSubjectId(cur.read_u16()?);
-        let start = cur.read_u32()?;
-        let end = cur.read_u32()?;
-        let exc = ploidy_from_u8(cur.read_u8()?)?;
-        if pos_0based >= start && pos_0based < end {
-            out.has_ploidy_exc = true;
-            match exc {
-                PloidyException::ZeroCopy => out
-                    .ploidy_zero
-                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
-                    .set(local),
-                PloidyException::Haploid => out
-                    .ploidy_haploid
-                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
-                    .set(local),
-                PloidyException::Diploid => out
-                    .ploidy_diploid
-                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
-                    .set(local),
-            }
+    read_ploidy(cur, |p, stars_only| {
+        if stars_only || pos_0based < p.start_0based || pos_0based >= p.end_0based_excl {
+            return;
         }
-    }
-    Ok(())
+        out.has_ploidy_exc = true;
+        let plane = match p.exception {
+            PloidyException::ZeroCopy => &mut out.ploidy_zero,
+            PloidyException::Haploid => &mut out.ploidy_haploid,
+            PloidyException::Diploid => &mut out.ploidy_diploid,
+        };
+        plane
+            .get_or_insert_with(|| Box::new(StripeBitset::new()))
+            .set(p.local);
+    })
 }

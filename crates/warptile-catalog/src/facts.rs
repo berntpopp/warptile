@@ -16,7 +16,9 @@ pub use crate::facts_fold::{apply_fact_delta, fold_counts};
 pub(crate) use crate::facts_fold::{apply_wal, fold_facts};
 pub use crate::facts_phase::{PhaseFact, PhaseKind, settle_phase};
 pub use crate::facts_runs::CoverFact;
-pub use crate::facts_star::{cut_stars_at_no_calls, explicit_star_origin, is_explicit_star};
+pub use crate::facts_star::{
+    StarFact, cut_stars_at_no_calls, explicit_star_origin, is_explicit_star,
+};
 use crate::memwal::WalRecord;
 
 /// Window size in base pairs (`64 kb`).
@@ -209,25 +211,6 @@ pub struct BandFact {
     pub end_0based_excl: u32,
     /// Callability band.
     pub band: CallabilityBand,
-}
-
-/// Window-clipped spanning deletion (`*`) interval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct StarFact {
-    /// Subject.
-    pub subject: GlobalSubjectId,
-    /// Modality.
-    pub modality: ModalitySlot,
-    /// Inclusive start.
-    pub start_0based: u32,
-    /// Exclusive end.
-    pub end_0based_excl: u32,
-    /// `*/*` (hom) vs. `*/x` (het).
-    pub is_hom: bool,
-    /// Originating deletion allele.
-    pub origin_allele: AlleleUid,
-    /// The single `*` of an explicit genotype is written first: `*/1`.
-    pub written_first: bool,
 }
 
 /// Qualifying sub-threshold alternate-read witness.
@@ -431,6 +414,7 @@ impl Fact {
                     is_hom: f.is_hom,
                     origin_allele: f.origin_allele,
                     written_first: f.written_first,
+                    called_ploidy: f.called_ploidy,
                     sign,
                 },
             },
@@ -582,6 +566,7 @@ pub(crate) fn from_event(
             is_hom,
             origin_allele,
             written_first,
+            called_ploidy,
             sign,
         } => (
             window,
@@ -593,6 +578,7 @@ pub(crate) fn from_event(
                 is_hom,
                 origin_allele,
                 written_first,
+                called_ploidy,
             }),
             i64::from(sign.signum()),
         ),

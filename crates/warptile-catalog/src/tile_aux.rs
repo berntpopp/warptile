@@ -334,6 +334,7 @@ mod tests {
             end_0based_excl: 20_000_260,
             is_hom: false,
             origin_allele: uid,
+            called_ploidy: None,
         });
         aux.zero_dosage_calls.push(CallFact {
             written_first: false,
@@ -484,6 +485,7 @@ mod tests {
                 end_0based_excl: 20_000_350,
                 is_hom: local % 7 == 0,
                 origin_allele: uid4,
+                called_ploidy: None,
             });
         }
 

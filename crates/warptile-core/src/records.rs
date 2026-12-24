@@ -208,6 +208,10 @@ pub struct SpanningDeletionInterval {
     pub is_hom: bool,
     /// `AlleleUid` of the originating deletion record.
     pub origin_allele: AlleleUid,
+    /// Alleles called in the deletion's genotype, if that is not what the contig implies: always
+    /// told on `chrX` and `chrY`. `None` leaves the ploidy to the karyotype.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called_ploidy: Option<u8>,
 }
 
 /// Sub-threshold alternate-read witness on a `0/0` hom-ref call (`AD_alt >= 2` or `VAF >= 3%`).
@@ -318,6 +322,9 @@ pub enum CapsuleDeltaEvent {
         /// Whether a single explicit `*` is the first allele of the genotype (`*/1`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         written_first: bool,
+        /// See [`SpanningDeletionInterval::called_ploidy`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        called_ploidy: Option<u8>,
         /// Sign (`+1` for insert, `-1` for retract).
         sign: i8,
     },

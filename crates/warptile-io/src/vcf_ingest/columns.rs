@@ -22,7 +22,7 @@ use super::bulk_runs::CallabilityRun;
 use super::columns_phase::add_phase;
 use super::gt_cells::{GtCell, GtKind};
 use super::site::PrecomputedAlt;
-use super::sv::compute_spanning_deletion;
+use super::sv::{called_ploidy, compute_spanning_deletion};
 
 /// Facts of windows that are still being read, by stripe.
 pub(super) type StripeFacts = BTreeMap<SubjectStripeId, Vec<Fact>>;
@@ -115,7 +115,7 @@ pub(super) fn crossing_deletions(
     let mut out = Vec::new();
     for line in lines {
         for alt in &line.site.precomputed_alts {
-            let Some(span) = compute_spanning_deletion(&line.site, alt, false) else {
+            let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) else {
                 continue;
             };
             if u64::from(span.end_0based_excl) <= window.end_pos_0based() {
@@ -124,8 +124,10 @@ pub(super) fn crossing_deletions(
             for cell in line.listed_cells().unwrap_or(&[]) {
                 let gt = super::bulk_parse::parse_gt_str(cell.text())?;
                 if gt.alt_dosage_for(alt.alt_idx_1based) > 0 {
-                    let is_hom = gt.is_hom_alt(alt.alt_idx_1based);
-                    out.push((cell.sample, SpanningDeletionInterval { is_hom, ..span }));
+                    let mut span = span;
+                    span.is_hom = gt.is_hom_alt(alt.alt_idx_1based);
+                    span.called_ploidy = called_ploidy(&line.site, gt.called_ploidy());
+                    out.push((cell.sample, span));
                 }
             }
         }
@@ -435,7 +437,8 @@ fn add_carriers(
     slots: &SampleSlots,
     build: &mut [StripeBuilder],
 ) -> Result<usize, CoreError> {
-    let star = match compute_spanning_deletion(&line.site, alt, false) {
+    let ploidy = called_ploidy(&line.site, 2);
+    let star = match compute_spanning_deletion(&line.site, alt, false, 2) {
         Some(d) => split_by_window(d.contig, d.start_0based, d.end_0based_excl)?
             .into_iter()
             .find(|(w, _, _)| *w == window),
@@ -466,6 +469,7 @@ fn add_carriers(
                 is_hom: two,
                 origin_allele: alt.allele_uid,
                 written_first: false,
+                called_ploidy: ploidy,
             }));
         }
         count = count.saturating_add(1);
@@ -493,6 +497,7 @@ fn add_explicit_stars(
                 is_hom: call.two_copies,
                 origin_allele: explicit_star_origin(line.site.contig, start_0based),
                 written_first: call.first,
+                called_ploidy: None,
             }));
             count = count.saturating_add(1);
         }
@@ -526,7 +531,7 @@ fn mark_no_calls_in_deletions(
     let mut deletions: Vec<(u32, usize, u32)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         for alt in &line.site.precomputed_alts {
-            if let Some(span) = compute_spanning_deletion(&line.site, alt, false) {
+            if let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) {
                 let cells = line.listed_cells().unwrap_or(&[]).iter();
                 let carriers = cells.filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
                 deletions.extend(carriers.map(|c| (c.sample, idx, span.end_0based_excl)));

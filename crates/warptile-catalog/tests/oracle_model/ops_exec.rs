@@ -379,6 +379,7 @@ fn build_germline_submission(
             end_0based_excl,
             is_hom: s.is_hom,
             origin_allele: make_del_uid(contig, anchor_pos, ref_len),
+            called_ploidy: None,
         });
     }
 
@@ -468,6 +469,7 @@ fn build_somatic_submission(
             end_0based_excl: 65_545,
             is_hom: true,
             origin_allele: make_del_uid(CHR1, 65_529, 16),
+            called_ploidy: None,
         });
         sub.witnesses.push(SubthresholdWitness {
             allele_uid: locus.alt_c,

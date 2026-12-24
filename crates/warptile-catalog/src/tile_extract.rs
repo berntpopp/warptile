@@ -11,14 +11,15 @@ use warptile_core::{
     ModalitySlot, SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
-    CallabilityPlane, CallabilitySubBlock, ModalitySection, SectionPhase, SpanningDeletionPlane,
-    SuperTile, SuperTileView, dequantize_gq,
+    CallabilityPlane, CallabilitySubBlock, ModalitySection, SectionPhase, SuperTile, SuperTileView,
+    dequantize_gq,
 };
 
 use crate::facts::{
     BandFact, CallFact, CoverFact, Fact, PhaseFact, PloidyFact, SlotKind, StarFact, WitnessFact,
     explicit_star_origin,
 };
+use crate::facts_star::with_star_ploidy;
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::tile_codec::TileAuxData;
 
@@ -105,7 +106,7 @@ pub(crate) fn extract_subject_facts<'s>(
             extract_phase_facts(ctx, plane, only, &mut out);
         }
         if inferred_from_plane {
-            extract_inferred_star_facts(ctx, &section.spanning_deletions, only, &mut out);
+            extract_inferred_star_facts(ctx, section, only, &mut out);
         }
         for entry in &section.stars {
             let offset = entry.pos_0based.saturating_sub(ctx.win_start);
@@ -126,6 +127,7 @@ pub(crate) fn extract_subject_facts<'s>(
                                 entry.pos_0based,
                             ),
                             written_first: first.is_some_and(|f| f.contains(raw)),
+                            called_ploidy: None,
                         }));
                     }
                 }
@@ -465,10 +467,11 @@ fn extract_bsi_band_facts(
 /// deletion caused a star, so the origin allele is the all-zero placeholder.
 fn extract_inferred_star_facts(
     ctx: SectionCtx,
-    plane: &SpanningDeletionPlane,
+    section: &ModalitySection,
     only: Option<&Bitmap>,
     out: &mut Vec<Fact>,
 ) {
+    let plane = &section.spanning_deletions;
     if plane.is_empty() {
         return;
     }
@@ -477,8 +480,11 @@ fn extract_inferred_star_facts(
         anchor_sort_key: [0; 16],
         vrs_digest: [0; 24],
     };
+    // Sorted by subject and start, and disjoint for each subject.
+    let mut ploidy = section.star_ploidy.clone();
+    ploidy.sort_unstable_by_key(|p| (p.local, p.start_0based));
     let mut emit = |local, start: u32, end: u32, is_hom: bool| {
-        out.push(Fact::Star(StarFact {
+        let star = StarFact {
             subject: ctx.subject(local),
             modality: ctx.modality,
             start_0based: ctx.win_start.saturating_add(start),
@@ -486,7 +492,13 @@ fn extract_inferred_star_facts(
             is_hom,
             origin_allele,
             written_first: false,
-        }));
+            called_ploidy: None,
+        };
+        let from = ploidy.partition_point(|p| p.local < local);
+        let own = ploidy.get(from..).unwrap_or(&[]);
+        let own = own.get(..own.partition_point(|p| p.local == local));
+        let pieces = with_star_ploidy(star, own.unwrap_or(&[]));
+        out.extend(pieces.into_iter().map(Fact::Star));
     };
     let mut tracker = RunTracker {
         runs: BTreeMap::new(),

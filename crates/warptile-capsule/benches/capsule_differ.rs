@@ -164,6 +164,7 @@ fn build_synthetic_callset(
                     end_0based_excl: pos + 500,
                     is_hom: false,
                     origin_allele: rec.allele_uid,
+                    called_ploidy: None,
                 });
             }
             if i.is_multiple_of(50) {

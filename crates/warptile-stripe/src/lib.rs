@@ -31,6 +31,7 @@ pub mod matmul;
 pub mod planes;
 mod planes_wire;
 mod planes_wire_dir;
+mod ploidy_wire;
 pub mod range_read;
 mod range_read_eval;
 mod range_read_prefix;
@@ -80,6 +81,7 @@ pub use planes::{
     PostingEncoding, RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry, SitePlane,
     WitnessPlane, dequantize_gq, gq_to_bin, quantize_gq,
 };
+pub use ploidy_wire::read_ploidy;
 pub use range_read::{
     LocusLeafPlan, PrefixParseOutcome, SECTION_SUBTOC_LEN, SECTION_SUBTOC_LEN_U32,
     SECTION_SUBTOC_TAG, SECTION_SUBTOC_VERSION, SectionDirRanges, SectionLeafBytes, SectionSubToc,
@@ -97,9 +99,9 @@ pub use section::{
 pub use section_phase::SectionPhase;
 pub use somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
 pub use supertile::{
-    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_PHASE, FLAG_SECTION_SUBTOC, FLAG_SOMATIC, LocusQuery,
-    PlaneCensus, SectionDirEntry, SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele,
-    WTL_HEADER_LEN,
+    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_PHASE, FLAG_SECTION_SUBTOC, FLAG_SOMATIC,
+    FLAG_STAR_PLOIDY, LocusQuery, PlaneCensus, SectionDirEntry, SuperTile, SuperTileBuilder,
+    SuperTileHeader, TileAllele, WTL_HEADER_LEN,
 };
 pub use supertile_locus::{LocusSectionSlice, PloidyEntry, SitePosting};
 pub use supertile_view::SuperTileView;
