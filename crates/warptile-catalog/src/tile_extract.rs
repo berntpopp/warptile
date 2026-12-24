@@ -133,23 +133,7 @@ pub(crate) fn extract_subject_facts<'s>(
                 }
             }
         }
-        for own in &section.own_calls {
-            let Some(allele) = view.allele(own.allele_idx)? else {
-                continue;
-            };
-            for (set, copies) in [(&own.missing, 0), (&own.single, 1)] {
-                let locals = set.iter().filter_map(|raw| u16::try_from(raw).ok());
-                let locals = locals.map(LocalSubjectId).filter(|l| wanted(*l));
-                out.extend(locals.map(|local| {
-                    Fact::Own(OwnFact {
-                        subject: ctx.subject(local),
-                        modality: ctx.modality,
-                        allele_uid: allele.uid,
-                        copies,
-                    })
-                }));
-            }
-        }
+        extract_own_facts(ctx, view, section, only, &mut out)?;
         for w in section.witnesses.iter().filter(|w| wanted(w.local)) {
             out.push(Fact::Witness(WitnessFact {
                 subject: ctx.subject(w.local),
@@ -260,6 +244,35 @@ fn extract_site_facts(
                 call.forget_phase();
             }
             out.push(Fact::Call(call));
+        }
+    }
+    Ok(())
+}
+
+fn extract_own_facts(
+    ctx: SectionCtx,
+    view: &SuperTileView<Bytes>,
+    section: &ModalitySection,
+    only: Option<&Bitmap>,
+    out: &mut Vec<Fact>,
+) -> Result<(), CoreError> {
+    for own in &section.own_calls {
+        let Some(allele) = view.allele(own.allele_idx)? else {
+            continue;
+        };
+        for (set, copies) in [(&own.missing, 0), (&own.single, 1)] {
+            let wanted = set
+                .iter()
+                .filter(|raw| only.is_none_or(|o| o.contains(*raw)));
+            let locals = wanted.filter_map(|raw| u16::try_from(raw).ok());
+            out.extend(locals.map(|local| {
+                Fact::Own(OwnFact {
+                    subject: ctx.subject(LocalSubjectId(local)),
+                    modality: ctx.modality,
+                    allele_uid: allele.uid,
+                    copies,
+                })
+            }));
         }
     }
     Ok(())

@@ -306,19 +306,17 @@ impl Layout {
         let mut width = 1_usize;
         for (column, sample) in self.samples.iter().enumerate() {
             let cells = members.iter().filter_map(|(_, row)| row.get(column));
-            let (mut ploidy, mut star, mut copies, mut quality) = (0_u8, 0_u8, 0_u8, None);
-            let mut written = OneCopy::Unknown;
+            let (mut star, mut copies, mut quality) = (0_u8, 0_u8, None);
+            let shape = |c: &GenotypeCell| (c.ploidy, c.phase.one_copy());
+            let (ploidy, written) = cells
+                .clone()
+                .next_back()
+                .map_or((0, OneCopy::Unknown), shape);
             // Records of one position can call a sample on different numbers of copies.
-            let mut called = cells.clone().map(|c| c.ploidy);
-            let of_first = called.next();
-            if called.any(|p| Some(p) != of_first) {
+            if cells.clone().any(|c| c.ploidy != ploidy) {
                 return Ok(None);
             }
             for cell in cells.clone() {
-                if cell.ploidy >= ploidy {
-                    ploidy = cell.ploidy;
-                    written = cell.phase.one_copy();
-                }
                 star = star.max(cell.star);
                 copies = copies.saturating_add(cell.dosage);
                 quality = quality.max(cell.gq);

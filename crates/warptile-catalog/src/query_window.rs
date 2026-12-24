@@ -179,12 +179,11 @@ impl<'a> WindowScan<'a> {
                 let mut own = here.iter().peekable();
                 for (site_idx, (_, uid)) in (first_site..).zip(group) {
                     let allele = own.next_if(|a| a.uid == *uid);
-                    match allele {
-                        Some(allele) => stripe.scan.load_dose(allele.tile_idx, uid),
-                        None => {
-                            stripe.scan.deselect();
-                            stripe.scan.dose.reset();
-                        }
+                    if let Some(allele) = allele {
+                        stripe.scan.load_dose(allele.tile_idx, uid);
+                    } else {
+                        stripe.scan.deselect();
+                        stripe.scan.dose.reset();
                     }
                     visit(Visit::Stripe {
                         site: site_idx,

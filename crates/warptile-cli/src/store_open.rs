@@ -190,8 +190,8 @@ async fn open_for_query(
     };
     let parsed_uri = warptile_catalog::StoreUri::parse(&access.store)?;
     let window = locus.and_then(|(name, pos)| {
-        let contig = meta.contigs.id_of(name)?;
-        Some(WindowId::from_linear_pos(contig, pos).0)
+        let id = meta.contigs.id_of(name)?;
+        Some(WindowId::from_linear_pos(id, pos).0)
     });
     let opened = match window {
         Some(window) => WarptileEngine::open_readonly_window(&parsed_uri, config, window).await,
