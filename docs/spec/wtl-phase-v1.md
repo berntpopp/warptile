@@ -34,6 +34,15 @@ Varints are unsigned LEB128, integers little-endian.
    | `2` | Genotypes without a called copy are phased: `.\|.` |
    | `3` | The called copy of a half-call is written first: `0/.` |
 
+   Two kinds tell how genotypes with exactly one called copy are written, with or without an `ALT`:
+
+   | `kind` | Meaning |
+   | --- | --- |
+   | `4` | Haploid: `1`. Ingest extends the run over the whole window |
+   | `5` | Half-call: `./1`. Exact positions; overrides kind `4` |
+
+   Where neither applies, as in tiles written before these kinds, the karyotype decides.
+
 2. Order of unphased calls: `count: varint`, then `count` sets
    `key gap: varint | n: varint | n x subject gap: varint`. The key is the `allele_idx`; its gap is
    counted from the key after the previous one. The first subject is absolute, later ones are

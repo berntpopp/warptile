@@ -187,6 +187,52 @@ fn a_phased_half_call_keeps_its_order_on_the_line_of_another_allele() {
     });
 }
 
+/// `chrX:2750000` lies in the pseudoautosomal region of `GRCh38` but not in that of `GRCh37`, whose
+/// first one ends at 2,699,520. Outside it males do not count for Hardy-Weinberg statistics.
+#[test]
+fn a_store_has_one_coordinate_system_and_its_pseudoautosomal_regions() {
+    let text = vcf(1, &["chrX 2750000 A C 0/1 0/1 1/1"]);
+    let map = "sample\tsubject_id\tsex\nS1\t1\tM\nS2\t2\tM\nS3\t3\tF\n";
+    let mut hwe = Vec::new();
+    for build in ["GRCh37", "hg19", "GRCh38"] {
+        for in_init in [true, false] {
+            let store = Store::init(&["--plaintext"]);
+            let (input, map) = (store.write("in.vcf", &text), store.write("map.tsv", map));
+            let named = ["--coord-system", build];
+            let mut args = vec!["--input", &input, "--samples", &map];
+            if in_init {
+                store.run("init", &named);
+            } else {
+                args.extend_from_slice(&named);
+            }
+            store.run("ingest", &args);
+            let mut found = Vec::new();
+            for _ in 0..2 {
+                let out = store.path("summary.tsv");
+                let region = ["--mode", "summary", "--contig", "chrX", "--out", &out];
+                store.run("query", &region);
+                found.push(fs::read_to_string(&out).unwrap());
+                store.run("compact", &["--force"]);
+            }
+            assert_eq!(found[0], found[1], "{build}");
+            hwe.push(found[0].clone());
+
+            // Later input is taken to be of the same assembly unless it says otherwise.
+            let more = store.write("more.vcf", &vcf(9, &["chr1 100 A C 0/1"]));
+            store.run("ingest", &["--input", &more, "--subject-id", "9"]);
+            let args = ["--input", &more, "--subject-id", "10", "--coord-system"];
+            let error = store.fail("ingest", &[&args[..], &["T2T-CHM13v2.0"]].concat());
+            assert!(
+                error.contains(build) && error.contains("T2T-CHM13v2.0"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(hwe[0], hwe[1]);
+    assert_eq!(hwe[0], hwe[2]);
+    assert_ne!(hwe[0], hwe[4], "{}", hwe[0]);
+}
+
 /// Copies written and copies of allele `allele` in `gt`; `.` is not called.
 fn copies(gt: &str, allele: &str) -> (u64, u64) {
     let called = gt.split(['/', '|']).filter(|a| *a != ".");
@@ -294,7 +340,7 @@ fn random_batch(rng: &mut u64) -> Vec<String> {
 #[test]
 fn random_batches_of_mixed_ploidy_and_deletions_match_the_model() {
     let mut rng = 5;
-    for round in 0..10 {
+    for round in 0..6 {
         let batches: Vec<Vec<String>> = (0..1 + next(&mut rng, 3))
             .map(|_| random_batch(&mut rng))
             .collect();

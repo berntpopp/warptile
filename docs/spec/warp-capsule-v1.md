@@ -385,7 +385,7 @@ values per byte, even index in the low half, and unused bits must be `0`.
    `0x01` positions ascend, `0x02` at most one coordinate system, `0x04` explicit
    UIDs present, `0x08` all records share `AlleleFlags`, `0x10` reference blocks
    ascend without overlap, `0x20` reference blocks carry attributes, `0x40`
-   some reference blocks are made of listed calls (Section 4.1).
+   some reference blocks are made of listed calls (Section 4.1) or of one-copy calls.
 2. `varint count` × 24-byte coordinate digests, then `varint count` × payload
    dictionary entries: `1 | bytes REF | bytes ALT`;
    `2 | varint n | n × (varint node, u8 reverse)`;
@@ -418,8 +418,9 @@ values per byte, even index in the low half, and unused bits must be `0`.
    (`0` leaves ploidy to the karyotype), bit `5` is `sites_only`, bit `6` says that the
    genotypes are phased (`0|0`, or `.|.` in band `0`), bit `7` that a half-call is
    written `0/.`. Readers from before bits `6..=7` reject them. If `0x40`, a second such
-   `lane` holds `1` for blocks made of calls listed in the site calls and `0` for source
-   blocks. A `sites_only` block bridges consecutive called records of a cohort file: only
+   `lane` has bit `0` set for blocks made of calls listed in the site calls, not for source
+   blocks. Its bits `1..=2` tell how genotypes with one called copy are written: `1` haploid
+   (`0`), `2` half-call (`./0`), `0` neither or not recorded. A `sites_only` block bridges consecutive called records of a cohort file: only
    its first and last positions are known to be called.
 6. Spanning deletions and witnesses, encoded as in version 1 without a length.
 

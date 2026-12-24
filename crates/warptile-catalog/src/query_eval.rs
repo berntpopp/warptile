@@ -409,11 +409,12 @@ impl LocusState {
                 self.tmp.andnot(&self.inferred_hap);
             }
             if m.has_ploidy {
-                // Of several calls, the one with more copies wins.
-                self.dip.or_and(&self.tmp, &m.ploidy_dip);
-                self.tmp.andnot(&m.ploidy_dip);
+                // Ingest settled lines that disagree, so exceptions overlap only where one was
+                // given for a region. The lowest copy number wins then.
                 self.hap.or_and(&self.tmp, &m.ploidy_hap);
                 self.tmp.andnot(&m.ploidy_hap);
+                self.dip.or_and(&self.tmp, &m.ploidy_dip);
+                self.tmp.andnot(&m.ploidy_dip);
             }
             self.hap.or_and(&self.tmp, &table.hap);
             self.dip.or_and(&self.tmp, &table.dip);
