@@ -7,19 +7,15 @@
 //! enter by the second-order expansion of their likelihood in the covariate effects, which a rare
 //! allele hardly moves.
 
-use std::sync::OnceLock;
-
 use serde::{Deserialize, Serialize};
 use warptile_core::CoreError;
 
 use crate::analytics::u64_to_f64;
 use crate::analytics_covariates::{AdjustedModel, GwasCovariates};
-use crate::analytics_firth::{Estimate, Penalised, logistic, softplus};
+use crate::analytics_firth::{Estimate, Penalised};
 use crate::analytics_gwas::GwasTraitResult;
-use crate::analytics_linalg::{
-    MAX_INFLATION, cholesky, dot, inverse_from_factor, quadratic_form, solve_lower,
-    solve_lower_transposed,
-};
+use crate::analytics_linalg::{MAX_INFLATION, dot, solve_lower};
+use crate::analytics_null::{Null, taking_part};
 use crate::analytics_sites::SiteGenotypes;
 use crate::analytics_stats::{chi_square_1_tail, fisher_exact_two_sided};
 
@@ -30,7 +26,6 @@ const SUBJECTS_PER_CARRIER: u64 = 10;
 /// With fewer cases or controls per predictor, any allele can move the covariate effects, so that
 /// Firth's likelihood visits every subject and is used for every allele.
 const MIN_GROUP_PER_PREDICTOR: u64 = 10;
-const MAX_ITERATIONS: usize = 100;
 
 /// How the statistics of a [`CaseControlCounts`] row were obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -80,50 +75,32 @@ pub(crate) struct CaseControlModel {
 /// Null models for the missing genotypes of the previous site, which neighbours often share.
 pub(crate) type NullCache = Vec<Option<(Vec<u32>, Option<Null>)>>;
 
-struct Trait {
-    /// 1 for cases, 0 for controls, `NaN` for subjects that do not take part.
-    y: Vec<f64>,
+pub(crate) struct Trait {
+    pub(crate) kind: TraitKind,
+    /// `NaN` for subjects that do not take part; 1 for cases and 0 for controls.
+    pub(crate) y: Vec<f64>,
     /// Predictors per subject: the intercept and standardised covariates.
-    rows: Vec<f64>,
-    width: usize,
+    pub(crate) rows: Vec<f64>,
+    pub(crate) width: usize,
     cases: u64,
     controls: u64,
-    null: Null,
+    pub(crate) null: Null,
+}
+
+/// How a trait is modelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraitKind {
+    /// Logistic regression.
+    CaseControl,
+    /// Linear regression.
+    Quantitative,
 }
 
 /// How much work an allele needs.
 #[derive(Clone, Copy)]
-struct Effort {
-    always_firth: bool,
-    visit_all: bool,
-}
-
-/// Fit without the allele.
-#[derive(Clone)]
-pub(crate) struct Null {
-    coefficients: Vec<f64>,
-    /// Lower rows of the information matrix, and its Cholesky factor.
-    information: Vec<Vec<f64>>,
-    lower: Vec<Vec<f64>>,
-    /// Linear predictor, `NaN` for subjects left out.
-    eta: Vec<f64>,
-    /// `y - mu`, 0 for subjects left out.
-    residual: Vec<f64>,
-    /// `mu (1 - mu)`, 0 for subjects left out.
-    weight: Vec<f64>,
-    /// Whether the coefficients are at a maximum, which few cases or controls may not have.
-    fitted: bool,
-    /// Made when first needed.
-    penalty: OnceLock<Penalty>,
-}
-
-/// First derivative of Firth's penalty for the covariates alone.
-#[derive(Clone)]
-struct Penalty {
-    /// By the linear predictor of each subject.
-    slopes: Vec<f64>,
-    /// By the coefficients.
-    gradient: Vec<f64>,
+pub(crate) struct Effort {
+    pub(crate) always_firth: bool,
+    pub(crate) visit_all: bool,
 }
 
 impl CaseControlModel {
@@ -137,24 +114,8 @@ impl CaseControlModel {
         covariates: Option<&GwasCovariates>,
         n_subjects: usize,
     ) -> Result<Self, CoreError> {
-        let none = GwasCovariates::default();
-        let covariates = covariates.unwrap_or(&none);
-        // The checks of the linear model hold for the covariates of this one, too.
-        let checked = AdjustedModel::new(phenotypes, covariates, n_subjects)?;
-        let constant_covariates = checked.constant_covariates;
-        let traits = phenotypes.iter().zip(&constant_covariates).enumerate();
-        let traits = traits
-            .map(|(i, (y, constant))| {
-                let columns = covariates.names.iter().zip(&covariates.columns);
-                let columns: Vec<&Vec<Option<f64>>> = columns
-                    .filter(|(name, _)| !constant.contains(name))
-                    .map(|(_, column)| column)
-                    .collect();
-                Trait::new(y, &covariates.columns, &columns).map_err(|problem| {
-                    CoreError::Codec(format!("trait column {}: {problem}", i.saturating_add(1)))
-                })
-            })
-            .collect::<Result<_, _>>()?;
+        let (traits, constant_covariates) =
+            fit_traits(TraitKind::CaseControl, phenotypes, covariates, n_subjects)?;
         Ok(Self {
             traits,
             constant_covariates,
@@ -176,8 +137,40 @@ impl CaseControlModel {
     }
 }
 
+/// Fits the covariates of every trait. Returns the names of those that are constant, too.
+///
+/// # Errors
+/// Same as [`CaseControlModel::new`].
+pub(crate) fn fit_traits(
+    kind: TraitKind,
+    phenotypes: &[Vec<Option<f64>>],
+    covariates: Option<&GwasCovariates>,
+    n_subjects: usize,
+) -> Result<(Vec<Trait>, Vec<Vec<String>>), CoreError> {
+    let none = GwasCovariates::default();
+    let covariates = covariates.unwrap_or(&none);
+    // The checks of the linear model hold for the covariates of a logistic one, too.
+    let checked = AdjustedModel::new(phenotypes, covariates, n_subjects)?;
+    let constant_covariates = checked.constant_covariates;
+    let traits = phenotypes.iter().zip(&constant_covariates).enumerate();
+    let traits = traits
+        .map(|(i, (y, constant))| {
+            let columns = covariates.names.iter().zip(&covariates.columns);
+            let columns: Vec<&Vec<Option<f64>>> = columns
+                .filter(|(name, _)| !constant.contains(name))
+                .map(|(_, column)| column)
+                .collect();
+            Trait::new(kind, y, &covariates.columns, &columns).map_err(|problem| {
+                CoreError::Codec(format!("trait column {}: {problem}", i.saturating_add(1)))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((traits, constant_covariates))
+}
+
 impl Trait {
     fn new(
+        kind: TraitKind,
         y: &[Option<f64>],
         all: &[Vec<Option<f64>>],
         used: &[&Vec<Option<f64>>],
@@ -190,7 +183,7 @@ impl Trait {
             .collect();
         let (mut cases, mut controls) = (0_u64, 0_u64);
         for &y in y.iter().filter(|y| !y.is_nan()) {
-            if y.to_bits() == 1.0_f64.to_bits() {
+            if kind == TraitKind::Quantitative || y.to_bits() == 1.0_f64.to_bits() {
                 cases = cases.saturating_add(1);
             } else if y == 0.0 {
                 controls = controls.saturating_add(1);
@@ -198,7 +191,7 @@ impl Trait {
                 return Err(format!("a case-control trait has values 0 and 1, not {y}"));
             }
         }
-        if cases == 0 || controls == 0 {
+        if kind == TraitKind::CaseControl && (cases == 0 || controls == 0) {
             return Err(format!(
                 "{cases} cases and {controls} controls have genotypes and all covariates; both \
                  groups are needed"
@@ -228,12 +221,21 @@ impl Trait {
             rows.push(1.0);
             rows.extend(columns.iter().filter_map(|c| c.get(s)));
         }
-        let null = Null::fit(&y, &rows, &vec![0.0; width], &taking_part(&y, &[])).ok_or_else(|| {
+        let everyone = taking_part(&y, &[]);
+        let null = match kind {
+            TraitKind::CaseControl => Null::fit(&y, &rows, &vec![0.0; width], &everyone),
+            TraitKind::Quantitative => Null::linear(&y, &rows, width, &everyone),
+        };
+        if null.is_none() && kind == TraitKind::Quantitative {
+            return Err("no subject has a genotype, a phenotype and all covariates".to_owned());
+        }
+        let null = null.ok_or_else(|| {
             "the covariates separate cases from controls (almost) completely, so an association \
              cannot be tested; remove the covariate that does"
                 .to_owned()
         })?;
         Ok(Self {
+            kind,
             y,
             rows,
             width,
@@ -243,12 +245,12 @@ impl Trait {
         })
     }
 
-    fn y(&self, subject: u32) -> Option<f64> {
+    pub(crate) fn y(&self, subject: u32) -> Option<f64> {
         let y = self.y.get(usize::try_from(subject).ok()?).copied()?;
         (!y.is_nan()).then_some(y)
     }
 
-    fn row(&self, subject: usize) -> &[f64] {
+    pub(crate) fn row(&self, subject: usize) -> &[f64] {
         let start = subject.saturating_mul(self.width);
         self.rows
             .get(start..start.saturating_add(self.width))
@@ -321,14 +323,7 @@ impl Trait {
             }
             cache.as_ref().and_then(|(_, null)| null.as_ref())
         };
-        let fewest = counts.cases.n.min(counts.controls.n);
-        let predictors = u64::try_from(self.width).unwrap_or(u64::MAX);
-        let few = fewest < MIN_GROUP_PER_PREDICTOR.saturating_mul(predictors);
-        let common = u64::try_from(carriers.len()).unwrap_or(u64::MAX);
-        let effort = Effort {
-            always_firth: few,
-            visit_all: few || common.saturating_mul(SUBJECTS_PER_CARRIER) > result.n,
-        };
+        let effort = self.effort([counts.cases.n, counts.controls.n], carriers.len());
         let tested = null.and_then(|null| self.test(null, &carriers, effort));
         if let Some((test, estimate)) = tested {
             counts.test = test;
@@ -340,7 +335,22 @@ impl Trait {
         (result, counts)
     }
 
-    fn test(
+    /// Work for an allele, given the number of cases, controls and carriers.
+    pub(crate) fn effort(&self, groups: [u64; 2], carriers: usize) -> Effort {
+        let [cases, controls] = groups;
+        let predictors = u64::try_from(self.width).unwrap_or(u64::MAX);
+        let few = cases.min(controls) < MIN_GROUP_PER_PREDICTOR.saturating_mul(predictors);
+        let common = u64::try_from(carriers).unwrap_or(u64::MAX);
+        let common = common.saturating_mul(SUBJECTS_PER_CARRIER);
+        Effort {
+            always_firth: few,
+            visit_all: few || common > cases.saturating_add(controls),
+        }
+    }
+
+    /// Score test or Firth's test of a dosage in a case-control trait. `None` if it is constant or
+    /// explained by covariates.
+    pub(crate) fn test(
         &self,
         null: &Null,
         carriers: &[(usize, f64)],
@@ -442,132 +452,5 @@ impl Trait {
             out.subjects.push((*null.eta.get(s)?, *self.y.get(s)?));
         }
         Some(out)
-    }
-}
-
-/// Marks the subjects with a phenotype that are not in `excluded` (ascending).
-fn taking_part(y: &[f64], excluded: &[u32]) -> Vec<bool> {
-    let excluded = excluded.iter().filter_map(|&s| usize::try_from(s).ok());
-    let mut excluded = excluded.peekable();
-    let subjects = y.iter().enumerate();
-    subjects
-        .map(|(s, y)| excluded.next_if_eq(&s).is_none() && !y.is_nan())
-        .collect()
-}
-
-impl Null {
-    /// Newton's method from `start`. `None` if there is no finite maximum.
-    fn fit(y: &[f64], rows: &[f64], start: &[f64], taking_part: &[bool]) -> Option<Self> {
-        let width = start.len();
-        let subjects = || {
-            let all = rows.chunks_exact(width).zip(y).zip(taking_part);
-            all.filter(|(_, part)| **part).map(|(subject, _)| subject)
-        };
-        let mut coefficients = start.to_vec();
-        let mut previous = f64::NEG_INFINITY;
-        let mut step = vec![0.0; width];
-        for _ in 0..MAX_ITERATIONS {
-            let mut gradient = vec![0.0; width];
-            let mut information: Vec<Vec<f64>> = (1..=width).map(|len| vec![0.0; len]).collect();
-            let (mut likelihood, mut weights) = (0.0, 0.0);
-            for (row, &y) in subjects() {
-                let eta = dot(row, &coefficients);
-                let mu = logistic(eta);
-                let weight = mu * (1.0 - mu);
-                weights += weight;
-                likelihood += y.mul_add(eta, -softplus(eta));
-                let lines = information.iter_mut().zip(&mut gradient);
-                for ((line, gradient), x) in lines.zip(row) {
-                    *gradient += (y - mu) * x;
-                    let weighted = weight * x;
-                    for (sum, x) in line.iter_mut().zip(row) {
-                        *sum += weighted * x;
-                    }
-                }
-            }
-            if likelihood < previous - 1e-9 * previous.abs() {
-                for (coefficient, step) in coefficients.iter_mut().zip(&mut step) {
-                    *step *= 0.5;
-                    *coefficient -= *step;
-                }
-                continue;
-            }
-            previous = likelihood;
-            let lower = cholesky(&information, 1e-8 * weights)?;
-            step = solve_lower_transposed(&lower, &solve_lower(&lower, &gradient));
-            if step.iter().all(|s| s.abs() < 1e-9) {
-                let mut out = Self::at(coefficients, y, rows, taking_part);
-                (out.information, out.lower, out.fitted) = (information, lower, true);
-                return Some(out);
-            }
-            for (coefficient, step) in coefficients.iter_mut().zip(&step) {
-                *coefficient += step;
-            }
-        }
-        None
-    }
-
-    /// The likelihood at `start`, for subjects among whom it has no maximum.
-    fn unfitted(y: &[f64], rows: &[f64], start: &[f64], taking_part: &[bool]) -> Option<Self> {
-        let mut out = Self::at(start.to_vec(), y, rows, taking_part);
-        out.information = (1..=start.len()).map(|len| vec![0.0; len]).collect();
-        for (row, weight) in rows.chunks_exact(start.len()).zip(&out.weight) {
-            for (line, x) in out.information.iter_mut().zip(row) {
-                for (sum, other) in line.iter_mut().zip(row) {
-                    *sum += weight * x * other;
-                }
-            }
-        }
-        out.lower = cholesky(&out.information, 1e-8 * out.weight.iter().sum::<f64>())?;
-        Some(out)
-    }
-
-    /// Values per subject, without the information.
-    fn at(coefficients: Vec<f64>, y: &[f64], rows: &[f64], taking_part: &[bool]) -> Self {
-        let mut out = Self {
-            eta: vec![f64::NAN; y.len()],
-            residual: vec![0.0; y.len()],
-            weight: vec![0.0; y.len()],
-            fitted: false,
-            penalty: OnceLock::new(),
-            coefficients,
-            information: Vec::new(),
-            lower: Vec::new(),
-        };
-        let values = out.eta.iter_mut().zip(&mut out.residual);
-        let values = values.zip(&mut out.weight);
-        let subjects = rows.chunks_exact(out.coefficients.len()).zip(y);
-        for (((row, y), part), ((eta, residual), weight)) in subjects.zip(taking_part).zip(values) {
-            if !part {
-                continue;
-            }
-            *eta = dot(row, &out.coefficients);
-            let mu = logistic(*eta);
-            *residual = y - mu;
-            *weight = mu * (1.0 - mu);
-        }
-        out
-    }
-
-    fn penalty(&self, rows: &[f64]) -> &Penalty {
-        self.penalty.get_or_init(|| {
-            let inverse = inverse_from_factor(&self.lower);
-            let mut gradient = vec![0.0; self.coefficients.len()];
-            let subjects = rows.chunks_exact(self.coefficients.len()).zip(&self.eta);
-            let slopes = subjects
-                .zip(&self.weight)
-                .map(|((row, &eta), &weight)| {
-                    if eta.is_nan() {
-                        return 0.0;
-                    }
-                    let slope = weight * quadratic_form(&inverse, row) * (0.5 - logistic(eta));
-                    for (sum, x) in gradient.iter_mut().zip(row) {
-                        *sum += slope * x;
-                    }
-                    slope
-                })
-                .collect();
-            Penalty { slopes, gradient }
-        })
     }
 }

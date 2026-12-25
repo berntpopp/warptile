@@ -32,12 +32,9 @@ pub struct PrsArgs {
     pub out: Option<PathBuf>,
 }
 
-/// Arguments for `warptile gwas` (regression of each trait on each allele).
+/// Traits of an association analysis.
 #[derive(Debug, Args)]
-pub struct GwasArgs {
-    /// Store location and keyring options.
-    #[command(flatten)]
-    pub access: StoreAccessArgs,
+pub struct TraitArgs {
     /// Path to phenotype TSV (`SAMPLE\t<pheno1>[\t<pheno2>...]`).
     ///
     /// Samples are matched by name; write `id:<number>` to select a subject by its numeric
@@ -47,10 +44,15 @@ pub struct GwasArgs {
     /// Treat the phenotypes as case-control traits: 1 for cases and 0 for controls, or 2 and 1 as
     /// in PLINK files.
     ///
-    /// Every allele gets a logistic score test. If its p-value is below 0.05, it is replaced by
-    /// Firth's penalised likelihood ratio test, which stays reliable with few cases or rare alleles.
+    /// The test is a logistic score test. If its p-value is below 0.05, it is replaced by Firth's
+    /// penalised likelihood ratio test, which stays reliable with few cases or rare alleles.
     #[arg(long)]
     pub case_control: bool,
+    /// Replace the values of each quantitative trait by normal quantiles of their ranks, as REGENIE
+    /// does with `--apply-rint`. Without it, extreme values make p-values of rare alleles too small.
+    /// Effects are then in standard deviations.
+    #[arg(long, conflicts_with = "case_control")]
+    pub rank_normalize: bool,
     /// Treat homozygous-reference calls with a genotype quality below `20` or `30` as missing.
     /// Callers can write such calls where no read covers the site. Defaults to the store's policy.
     #[arg(long, value_parser = ["0", "20", "30"])]
@@ -65,6 +67,17 @@ pub struct GwasArgs {
     /// Comma-separated covariate columns to use (default: all).
     #[arg(long, value_delimiter = ',', requires = "covariates")]
     pub covar_names: Option<Vec<String>>,
+}
+
+/// Arguments for `warptile gwas` (regression of each trait on each allele).
+#[derive(Debug, Args)]
+pub struct GwasArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// Traits and covariates.
+    #[command(flatten)]
+    pub traits: TraitArgs,
     /// Optional contig name filter (e.g., `chr1`).
     #[arg(long)]
     pub contig: Option<String>,
@@ -82,4 +95,54 @@ pub struct GwasArgs {
     /// `T_STAT` and P (1-based `POS`), and with `--case-control` the counts of each group.
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
+}
+
+/// Arguments for `warptile gene-test` (tests of all rare alleles of a gene together).
+#[derive(Debug, Args)]
+pub struct GeneTestArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// Traits and covariates.
+    #[command(flatten)]
+    pub traits: TraitArgs,
+    /// Annotation with the genes and effects, see `warptile annotate --input`.
+    #[arg(long, value_name = "NAME", default_value = "default")]
+    pub annotation: String,
+    /// Alleles to test together, as `NAME=TERM[,TERM...]`: those to which any term applies. A term is
+    /// an impact (`HIGH`), a loss-of-function confidence (`HC`), a consequence
+    /// (`missense_variant`), a limit on a number (`CADD_PHRED>=20`), or several joined by `+`, which
+    /// must all apply. Effects count only for the gene they are about, and an allele without the
+    /// number does not pass a limit. Can be repeated.
+    /// Default: `high=HIGH` and `high_moderate=HIGH,MODERATE`.
+    #[arg(long = "mask", value_name = "NAME=TERMS")]
+    pub masks: Vec<String>,
+    /// Largest frequency of the alleles in the store. Several values are tested separately.
+    #[arg(long, value_delimiter = ',', default_value = "0.01")]
+    pub max_af: Vec<f64>,
+    /// Leave out alleles whose number in this annotation field is larger, as `FIELD=LIMIT`, such as
+    /// `gnomADe_AF=0.001`. Alleles without a number count as rare.
+    #[arg(long, value_name = "FIELD=LIMIT", value_delimiter = ',')]
+    pub rare_in: Vec<String>,
+    /// Leave out alleles for which a smaller part of the subjects, with `--case-control` of the cases
+    /// or of the controls, has a genotype.
+    #[arg(long, default_value_t = 0.9)]
+    pub min_call_rate: f64,
+    /// Parameters of the Beta density that weights alleles by frequency in SKAT and ACAT-V. `1,1`
+    /// weights all alike.
+    #[arg(long, value_delimiter = ',', num_args = 1, default_value = "1,25")]
+    pub weights: Vec<f64>,
+    /// Test only these genes (symbols or identifiers).
+    #[arg(long, value_delimiter = ',')]
+    pub genes: Vec<String>,
+    /// Test only alleles on this contig.
+    #[arg(long)]
+    pub contig: Option<String>,
+    /// Optional sequencing/assay modality filter, as for `gwas`.
+    #[arg(long, value_enum)]
+    pub modality: Option<ModalityArg>,
+    /// TSV output file: one line per gene, mask, largest frequency and trait, and a line `ALL` that
+    /// combines those of a gene and trait.
+    #[arg(long, visible_alias = "output")]
+    pub out: PathBuf,
 }

@@ -6,16 +6,17 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::json;
-use warptile_catalog::{BatchPrsOutput, GwasCovariates, GwasRegion, PrsOptions};
+use warptile_catalog::{BatchPrsOutput, GwasRegion, PrsOptions};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
-use crate::analytics_input::{parse_covariates_tsv, parse_phenotypes_tsv, parse_prs_weights_tsv};
+use crate::analytics_input::parse_prs_weights_tsv;
 use crate::args_analytics::{GwasArgs, PrsArgs};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::gwas_table::test_region;
 use crate::store_meta::StoreMeta;
+use crate::traits::Traits;
 
 /// Executes `warptile prs`: one score per subject and trait, the sum of `weight * dosage`.
 ///
@@ -75,8 +76,8 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
 pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
-    apply_min_gq(&mut engine, args.min_gq.as_deref())?;
-    warn_about_basis(&engine, args.min_gq.is_some());
+    apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
+    warn_about_basis(&engine, args.traits.min_gq.is_some());
     let contig = args
         .contig
         .as_ref()
@@ -87,74 +88,30 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         })
         .transpose()?;
     let modality = args.modality.map(ModalitySlot::from);
-    let live_subjects = engine.live_subjects(modality)?;
-    meta.ensure_samples_loaded()?;
-    let mut parsed = parse_phenotypes_tsv(&args.phenotypes, &live_subjects, &meta)?;
+    let mut traits = Traits::load(&args.traits, &engine, &mut meta, modality)?;
     let region = GwasRegion {
         contig,
         start_0based: args.start,
         end_0based_excl: args.end,
     };
-    let covariates = args
-        .covariates
-        .as_ref()
-        .map(|path| parse_covariates_tsv(path, &live_subjects, &meta, args.covar_names.as_deref()))
-        .transpose()?;
-    let mut covariate_report = Vec::new();
-    let covariates = covariates.map(|table| {
-        let complete = (0..live_subjects.len())
-            .filter(|&s| {
-                table
-                    .columns
-                    .iter()
-                    .all(|c| matches!(c.get(s), Some(Some(_))))
-            })
-            .count();
-        covariate_report.push(("covariates", json!(table.names)));
-        covariate_report.push(("subjects_with_all_covariates", json!(complete)));
-        GwasCovariates {
-            names: table.names,
-            columns: table.columns,
-        }
-    });
-    let plan = if args.case_control {
-        for (name, column) in parsed.names.iter().zip(&mut parsed.columns) {
-            code_as_zero_and_one(name, column)?;
-        }
-        engine.case_control_plan(&parsed.columns, covariates.as_ref(), modality)?
+    let covariates = traits.covariates.as_ref();
+    let plan = if args.traits.case_control {
+        engine.case_control_plan(&traits.columns, covariates, modality)?
     } else {
-        engine.gwas_plan(&parsed.columns, covariates.as_ref(), modality)?
+        engine.gwas_plan(&traits.columns, covariates, modality)?
     };
-    if covariates.is_some() {
-        let constant: serde_json::Map<String, serde_json::Value> = parsed
-            .names
-            .iter()
-            .zip(plan.constant_covariates())
-            .filter(|(_, names)| !names.is_empty())
-            .map(|(name, names)| (name.clone(), json!(names)))
-            .collect();
-        covariate_report.push(("constant_covariates_ignored", json!(constant)));
-    }
+    traits.report_constant(plan.constant_covariates());
     let output = test_region(
         &engine,
         &mut meta,
         &plan,
         region,
-        &parsed.names,
+        &traits.names,
         args.out.as_deref(),
-        args.case_control,
+        args.traits.case_control,
     )?;
-    let mut result = json!({
-        "sites": output.sites,
-        "traits": parsed.names,
-        "model": if args.case_control { "logistic" } else { "linear" },
-        "subjects": live_subjects.len(),
-        "matched_subjects": parsed.matched_subjects,
-        "phenotyped_without_genotypes": parsed.without_genotypes,
-    });
-    for (key, value) in covariate_report {
-        set(&mut result, key, value);
-    }
+    let mut result = json!({ "sites": output.sites });
+    traits.describe(&mut result);
     if let Some(out_path) = &args.out {
         set(&mut result, "out", json!(out_path.display().to_string()));
     } else {
@@ -164,36 +121,13 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
-/// Turns PLINK's coding, 1 for controls and 2 for cases, into 0 and 1.
-fn code_as_zero_and_one(name: &str, column: &mut [Option<f64>]) -> Result<(), CoreError> {
-    let has = |code: f64| {
-        column
-            .iter()
-            .flatten()
-            .any(|v| v.to_bits() == code.to_bits())
-    };
-    let (zero, two) = (has(0.0), has(2.0));
-    if zero && two {
-        return Err(CoreError::Codec(format!(
-            "trait {name:?} has the values 0 and 2: code cases as 1 and controls as 0, or as 2 and \
-             1, and missing values as NA"
-        )));
-    }
-    if two {
-        for value in column.iter_mut().flatten() {
-            *value -= 1.0;
-        }
-    }
-    Ok(())
-}
-
-fn set(object: &mut serde_json::Value, key: &str, value: serde_json::Value) {
+pub fn set(object: &mut serde_json::Value, key: &str, value: serde_json::Value) {
     if let Some(map) = object.as_object_mut() {
         map.insert(key.to_owned(), value);
     }
 }
 
-fn finish(
+pub fn finish(
     mut result: serde_json::Value,
     started: Instant,
     (range_requests, range_bytes): (u64, u64),

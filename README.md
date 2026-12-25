@@ -154,6 +154,7 @@ command fails when `--store` does not exist.
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
 | `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
+| `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
 Copy-paste runnable workflow:
@@ -322,6 +323,32 @@ the model is a logistic regression:
 gVCF input: some callers write `0/0` with `GQ=0` where no read covers the site, and by default such a
 call counts, as in the source file. A store with the `locus-gt` profile keeps no qualities, so there
 the option is an error.
+
+Extreme values of a quantitative trait make p-values of rare alleles far too small. Warptile warns about
+such traits; `--rank-normalize` replaces the values by normal quantiles of their ranks.
+
+### Gene tests (`gene-test`)
+
+```bash
+warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --covariates covariates.tsv \
+  --mask lof=HC --mask 'damaging=HC,missense_variant+CADD_PHRED>=20' \
+  --max-af 0.01,0.001 --rare-in gnomADe_AF=0.001 --out genes.tsv
+```
+
+- Needs an annotation (`annotate --input`) but no annotated or multi-sample VCF. A mask names the
+  effects to test together: terms separated by `,` are alternatives, `+` joins conditions. Quote masks
+  with `>`. The default is `high=HIGH` and `high_moderate=HIGH,MODERATE`.
+- An effect counts only for the gene it is about. An allele without a score does not pass a limit on
+  it; an allele without a population frequency counts as rare.
+- `P_BURDEN` tests the largest dosage over the alleles, with `BETA` and `SE`. `P_SKAT` allows effects in
+  both directions and `P_ACATV` finds a few strong alleles among many; both weight alleles by frequency
+  (`--weights`). `P` combines the three, and the line `ALL` combines the masks and limits of a gene.
+  Alleles with up to 10 copies are first collapsed into one, as in REGENIE.
+- Alleles with a genotype in less than 90% of the cases or of the controls are left out
+  (`--min-call-rate`, column `LOW_CALL_RATE`), because such differences look like association.
+- `SKAT` without the corrections below equals the R package on its test cohorts. By default the tests are
+  corrected for few cases. Under the null, with 85 cases among 3,202 people, `P < 0.001` was 0.85 times
+  as frequent as it should be.
 
 ## Verification Contract
 

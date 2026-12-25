@@ -14,6 +14,7 @@ mod cmd_annotate;
 mod cmd_bench;
 mod cmd_export;
 mod cmd_export_vcz;
+mod cmd_gene_test;
 mod cmd_ingest;
 mod cmd_read;
 mod cmd_replace;
@@ -21,6 +22,7 @@ mod cmd_write;
 mod cohort_scan;
 mod count_basis;
 mod erasure;
+mod gene_masks;
 mod gwas_table;
 mod ingest_plan;
 mod output;
@@ -32,6 +34,7 @@ mod store_meta_v2;
 mod store_open;
 mod store_sites;
 mod summary_tsv;
+mod traits;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -52,6 +55,7 @@ async fn main() -> ExitCode {
     // `--output -` owns standard output, so the JSON status moves to standard error.
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
+        Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::Gwas(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
         _ => false,
@@ -94,6 +98,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Bench(args) => cmd_read::run_bench(&args).await,
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
+        Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
     }
 }
 

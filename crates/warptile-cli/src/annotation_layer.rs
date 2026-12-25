@@ -239,6 +239,18 @@ impl LayerWindow {
 }
 
 impl LayerHeader {
+    /// The gene with an index.
+    pub fn gene(&self, index: u32) -> Option<&Gene> {
+        self.genes.get(usize::try_from(index).ok()?)
+    }
+
+    /// Gene and effect of an entry.
+    pub fn resolve(&self, entry: GeneEffect) -> (Option<&Gene>, Option<&Effect>) {
+        let effect = usize::try_from(entry.effect);
+        let effect = effect.ok().and_then(|e| self.effects.get(e));
+        (self.gene(entry.gene), effect)
+    }
+
     /// Names of the columns that [`Self::push_columns`] writes, each after a tab.
     pub fn column_names(&self) -> String {
         let fixed = ["GENE", "GENE_ID", "IMPACT", "LOF", "CONSEQUENCE"].map(str::to_owned);
@@ -257,8 +269,8 @@ impl LayerHeader {
     ) {
         let row = window.zip(site).and_then(|(w, s)| w.rows.get(s)?.as_ref());
         let get = |e: &GeneEffect| {
-            let gene = self.genes.get(usize::try_from(e.gene).ok()?)?;
-            Some((gene, self.effects.get(usize::try_from(e.effect).ok()?)?))
+            let (gene, effect) = self.resolve(*e);
+            gene.zip(effect)
         };
         let columns: [fn(&Gene, &Effect) -> String; 5] = [
             |gene, _| gene.symbol.clone(),
