@@ -406,14 +406,15 @@ fn is_missing(cell: &str) -> bool {
     matches!(cell, "" | ".") || cell.eq_ignore_ascii_case("na") || cell.eq_ignore_ascii_case("nan")
 }
 
-struct SampleLookup<'a> {
+/// Finds subjects by sample name.
+pub struct SampleLookup<'a> {
     /// `None` marks a name shared by several subjects.
     by_name: HashMap<&'a str, Option<GlobalSubjectId>>,
     ids: HashSet<GlobalSubjectId>,
 }
 
 impl<'a> SampleLookup<'a> {
-    fn new(meta: &'a StoreMeta, live_subjects: &[GlobalSubjectId]) -> Self {
+    pub fn new(meta: &'a StoreMeta, live_subjects: &[GlobalSubjectId]) -> Self {
         let mut out = Self {
             by_name: HashMap::with_capacity(meta.samples.len()),
             ids: live_subjects.iter().copied().collect(),
@@ -430,7 +431,10 @@ impl<'a> SampleLookup<'a> {
     }
 
     /// Subject for a sample name or `id:<number>`; `None` when the store has no such subject.
-    fn resolve(&self, token: &str) -> Result<Option<GlobalSubjectId>, String> {
+    ///
+    /// # Errors
+    /// Returns a message for a name that several subjects share.
+    pub fn resolve(&self, token: &str) -> Result<Option<GlobalSubjectId>, String> {
         if let Some(hit) = self.by_name.get(token) {
             return hit.map(Some).ok_or_else(|| {
                 format!("sample name {token:?} is shared by several subjects; use id:<number>")

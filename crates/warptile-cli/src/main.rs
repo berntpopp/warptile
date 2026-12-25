@@ -9,9 +9,11 @@ mod args_analytics;
 mod args_annotate;
 mod args_export;
 mod bed_qc;
+mod bigwig;
 mod cmd_analytics;
 mod cmd_annotate;
 mod cmd_bench;
+mod cmd_coverage;
 mod cmd_export;
 mod cmd_export_vcz;
 mod cmd_gene_test;
@@ -22,10 +24,13 @@ mod cmd_samples;
 mod cmd_write;
 mod cohort_scan;
 mod count_basis;
+mod coverage_input;
+mod coverage_layer;
 mod erasure;
 mod gene_masks;
 mod gwas_table;
 mod ingest_plan;
+mod layer_file;
 mod output;
 mod site_lists;
 mod store_lock;
@@ -59,6 +64,7 @@ async fn main() -> ExitCode {
         Command::Export(args) => output::is_stdout(&args.output),
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
+        Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Gwas(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
         _ => false,
@@ -102,6 +108,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
+        Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
     }
 }

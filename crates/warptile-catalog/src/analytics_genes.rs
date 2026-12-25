@@ -40,6 +40,8 @@ pub struct GeneTestOptions {
     pub weights: [f64; 2],
     /// Smallest part of the subjects, for case-control traits of each group, with a genotype.
     pub min_call_rate: f64,
+    /// Largest difference of that part between cases and controls.
+    pub max_call_rate_difference: f64,
     /// Corrects for the distribution of traits that are far from normal, such as those with few
     /// cases.
     pub calibrate: bool,
@@ -51,6 +53,7 @@ impl Default for GeneTestOptions {
             collapse_copies: 10,
             weights: [1.0, 25.0],
             min_call_rate: 0.9,
+            max_call_rate_difference: 1.0,
             calibrate: true,
         }
     }
@@ -58,7 +61,7 @@ impl Default for GeneTestOptions {
 
 /// Subjects, traits and covariates of gene tests.
 pub struct GenePlan {
-    index: SubjectIndex,
+    pub(crate) index: SubjectIndex,
     modality: Option<ModalitySlot>,
     traits: Vec<Trait>,
     /// Per trait, the covariates left out because all its subjects share one value.
@@ -263,7 +266,7 @@ impl GenePlan {
         };
         let usable: Vec<Result<Usable<'_>, bool>> = alleles
             .iter()
-            .map(|allele| fitted.usable(allele, options.min_call_rate))
+            .map(|allele| fitted.usable(allele, options))
             .collect();
         // Sets share alleles, and each is tested alone only once.
         let used: BTreeSet<usize> = sets.iter().flatten().copied().collect();
@@ -379,7 +382,11 @@ impl<'a> Fitted<'a> {
     }
 
     /// `Err(true)` if too many genotypes are missing, `Err(false)` if nobody carries the allele.
-    fn usable<'b>(&self, allele: &'b GeneAllele, min_call_rate: f64) -> Result<Usable<'b>, bool> {
+    fn usable<'b>(
+        &self,
+        allele: &'b GeneAllele,
+        options: &GeneTestOptions,
+    ) -> Result<Usable<'b>, bool> {
         let carriers = allele.carriers.iter();
         let carriers = carriers.filter(|c| self.group(c.0).is_some());
         let copies: u64 = carriers.map(|c| u64::from(c.1)).sum();
@@ -392,8 +399,7 @@ impl<'a> Fitted<'a> {
                 *n = n.saturating_sub(1);
             }
         }
-        let mut groups = called.iter().zip(&self.groups);
-        if groups.any(|(called, n)| u64_to_f64(*called) < min_call_rate * u64_to_f64(*n)) {
+        if !options.accepts(called, self.groups) {
             return Err(true);
         }
         let haploid = allele.haploid.iter();

@@ -90,7 +90,7 @@ impl GwasRegion {
 
 /// Subjects, traits and covariates of a GWAS, ready to be applied to variants.
 pub struct GwasPlan {
-    index: SubjectIndex,
+    pub(crate) index: SubjectIndex,
     modality: Option<ModalitySlot>,
     model: Model,
 }

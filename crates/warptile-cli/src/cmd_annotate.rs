@@ -135,7 +135,11 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     }))
 }
 
-fn sha256_of(path: &Path) -> Result<String, CoreError> {
+/// SHA-256 of a file in hexadecimal form.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors.
+pub fn sha256_of(path: &Path) -> Result<String, CoreError> {
     use std::fmt::Write as _;
     let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
     let mut reader = BufReader::new(File::open(path).map_err(io_err)?);

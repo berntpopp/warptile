@@ -20,11 +20,13 @@ default = ["mimalloc"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
+flate2 = { workspace = true }
 bytes.workspace = true
 clap.workspace = true
 mimalloc = { workspace = true, optional = true }
 object_store.workspace = true
 rayon.workspace = true
+serde = { workspace = true }
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

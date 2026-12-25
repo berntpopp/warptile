@@ -68,6 +68,7 @@ const PLAIN: GeneTestOptions = GeneTestOptions {
     collapse_copies: 0,
     weights: [1.0, 25.0],
     min_call_rate: 0.85,
+    max_call_rate_difference: 1.0,
     calibrate: false,
 };
 

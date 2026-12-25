@@ -7,6 +7,7 @@
 pub mod analytics;
 mod analytics_case_control;
 mod analytics_covariates;
+mod analytics_depth;
 mod analytics_firth;
 mod analytics_genes;
 mod analytics_gwas;
@@ -83,6 +84,7 @@ mod window_summary;
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
 pub use analytics_case_control::{CaseControlCounts, CaseControlTest, GroupCounts, TraitKind};
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
+pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
 };

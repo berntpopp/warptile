@@ -10,6 +10,7 @@ use warptile_core::{
 };
 use warptile_stripe::SitePlane;
 
+use crate::analytics_depth::{DepthFilter, IndexedDepth};
 use crate::engine::WarptileEngine;
 use crate::query::QueryContext;
 use crate::query_stripe::StripeScan;
@@ -19,6 +20,7 @@ use crate::query_window::{RegionRequest, Visit, WindowScan};
 pub(crate) struct SubjectIndex {
     pub(crate) subjects: Vec<GlobalSubjectId>,
     by_stripe: BTreeMap<SubjectStripeId, StripeMembers>,
+    depth: Option<IndexedDepth>,
 }
 
 #[derive(Default)]
@@ -54,7 +56,13 @@ impl SubjectIndex {
         Ok(Self {
             subjects: subjects.into_iter().collect(),
             by_stripe,
+            depth: None,
         })
+    }
+
+    /// Makes [`for_each_site`] treat genotypes without enough reads as missing.
+    pub(crate) fn require_depth(&mut self, filter: DepthFilter) {
+        self.depth = Some(IndexedDepth::new(filter, &self.subjects));
     }
 
     /// Every live subject, or only those with `modality`.
@@ -246,6 +254,8 @@ pub(crate) fn for_each_site(
     scan.expect_called(|stripe| index.by_stripe.get(&stripe).map(|m| m.words.as_slice()));
     let sites = scan.sites.clone();
     let scanned = scan.stripe_ids();
+    let depth = index.depth.as_ref();
+    let mut depth = depth.map(|d| d.window(window)).transpose()?;
     let mut first = 0_usize;
     // One entry per allele of the position. Entries are used again to save allocations.
     let mut pending: Vec<SiteGenotypes> = Vec::new();
@@ -292,6 +302,9 @@ pub(crate) fn for_each_site(
                     if !scanned.contains(stripe) {
                         members.select(|_, bits| bits, &mut genotypes.missing);
                     }
+                }
+                if let Some(depth) = &mut depth {
+                    depth.apply(genotypes);
                 }
                 visit(genotypes)?;
                 genotypes.reset();

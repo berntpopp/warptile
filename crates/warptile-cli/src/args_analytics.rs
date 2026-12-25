@@ -60,6 +60,10 @@ pub struct TraitArgs {
     /// Callers can write such calls where no read covers the site. Defaults to the store's policy.
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
+    /// Treat genotypes at positions with fewer reads as missing, whatever they are. It must be one of
+    /// the `--levels` of `warptile coverage`, which adds the depth of samples.
+    #[arg(long, value_name = "READS")]
+    pub min_depth: Option<u32>,
     /// Covariate TSV (`SAMPLE\t<covariate1>[\t<covariate2>...]`) to adjust for, with the sample and
     /// missing-value rules of `--phenotypes`.
     ///
@@ -136,6 +140,10 @@ pub struct GeneTestArgs {
     /// or of the controls, has a genotype.
     #[arg(long, default_value_t = 0.9)]
     pub min_call_rate: f64,
+    /// Leave out alleles for which that part differs by more between cases and controls. Such a
+    /// difference comes from the sequencing and can look like an association.
+    #[arg(long, default_value_t = 1.0, requires = "case_control")]
+    pub max_call_rate_difference: f64,
     /// Parameters of the Beta density that weights alleles by frequency in SKAT and ACAT-V. `1,1`
     /// weights all alike.
     #[arg(long, value_delimiter = ',', num_args = 1, default_value = "1,25")]
@@ -170,6 +178,39 @@ pub struct SamplesArgs {
     #[arg(long, value_delimiter = ',', value_name = "NAME")]
     pub remove: Vec<String>,
     /// Write the sample table with name, subject and sex of every sample.
+    #[arg(long, visible_alias = "output")]
+    pub out: Option<PathBuf>,
+}
+
+/// Arguments for `warptile coverage` (sequencing depth of samples, for `--min-depth`).
+#[derive(Debug, Args)]
+pub struct CoverageArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// Depth of the samples in `--sample`: `BED` of `mosdepth` (`per-base` or `quantized`),
+    /// `bedGraph`, `bigWig`, or the output of `d4tools view`. Text can be compressed.
+    #[arg(long, value_name = "FILE", requires = "sample")]
+    pub input: Option<PathBuf>,
+    /// Samples that `--input` is about: names or `id:<number>`.
+    #[arg(long, value_delimiter = ',', value_name = "NAME", requires = "input")]
+    pub sample: Vec<String>,
+    /// Table without a header: sample, tab, file. Samples with the same file share it.
+    #[arg(long, value_name = "FILE")]
+    pub list: Option<PathBuf>,
+    /// The files are `BED` files with the target regions of capture kits. All positions in them count
+    /// as covered at every depth, and all others as not covered.
+    #[arg(long)]
+    pub targets: bool,
+    /// Depths that `--min-depth` can ask for later. For `mosdepth --quantize` files they must be among
+    /// the limits of its classes.
+    #[arg(long, value_delimiter = ',', default_value = "10,20")]
+    pub levels: Vec<u32>,
+    /// Remove the coverage of these samples, before anything is added.
+    #[arg(long, value_delimiter = ',', value_name = "NAME")]
+    pub remove: Vec<String>,
+    /// Write the number of bases with at least each depth per sample. `warptile samples --input`
+    /// reads this table.
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
 }

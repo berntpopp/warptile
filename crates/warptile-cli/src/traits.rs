@@ -2,11 +2,12 @@
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{GwasCovariates, WarptileEngine};
+use warptile_catalog::{DepthFilter, GwasCovariates, WarptileEngine};
 use warptile_core::{CoreError, ModalitySlot};
 
 use crate::args_analytics::TraitArgs;
 use crate::cmd_analytics::set;
+use crate::cmd_coverage::depth_filter;
 use crate::store_meta::StoreMeta;
 use crate::subject_table::{Covariate, SubjectTable, TableKind, read_text};
 
@@ -126,6 +127,32 @@ impl Traits {
             covariates,
             report,
         })
+    }
+
+    /// The filter for `--min-depth`, if there is one.
+    ///
+    /// # Errors
+    /// Same as [`depth_filter`].
+    pub fn depth_filter(
+        &mut self,
+        args: &TraitArgs,
+        engine: &WarptileEngine,
+        meta: &StoreMeta,
+        modality: Option<ModalitySlot>,
+    ) -> Result<Option<DepthFilter>, CoreError> {
+        let Some(min_depth) = args.min_depth else {
+            return Ok(None);
+        };
+        self.report.push(("min_depth", json!(min_depth)));
+        let has_trait = |i: usize| {
+            self.columns
+                .iter()
+                .any(|c| matches!(c.get(i), Some(Some(_))))
+        };
+        let subjects = engine.live_subjects(modality)?;
+        let needed = subjects.iter().enumerate();
+        let needed = needed.filter(|(i, _)| has_trait(*i)).map(|(_, s)| *s);
+        depth_filter(meta, min_depth, needed).map(Some)
     }
 
     /// Notes the covariates that were left out of each trait.

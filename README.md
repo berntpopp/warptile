@@ -154,6 +154,7 @@ command fails when `--store` does not exist.
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
 | `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
 | `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
+| `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
@@ -348,6 +349,28 @@ warptile gwas --store "$STORE" --traits status --case-control --covar-names sex,
   within such a batch, and no covariate repairs that.
 - The table is kept in `warptile_meta/samples.json` with the sample names, is **not encrypted**, and
   is erased with the subject.
+
+### Coverage and capture kits (`coverage`, optional)
+
+```bash
+mosdepth --no-per-base --quantize 0:10:20: S1 S1.bam
+warptile coverage --store "$STORE" --list depth.tsv            # sample <tab> file, one line per sample
+warptile coverage --store "$STORE" --list kits.tsv --targets   # sample <tab> BED of its capture kit
+warptile gene-test --store "$STORE" --traits status --case-control --min-depth 10 --out genes.tsv
+```
+
+- Nothing changes unless `--min-depth` is given. Then every genotype at a position with fewer reads is
+  missing, for carriers and non-carriers alike, so groups sequenced differently are compared only where
+  both were observed. It never turns a missing genotype into a reference genotype.
+- The results equal those of a cohort in which these genotypes were missing from the start.
+- Reads `mosdepth` `per-base` and `quantized` files, `bedGraph` and `bigWig`; for `D4` files use the
+  output of `d4tools view`. Depth is kept as levels (`--levels`, default 10 and 20), not as exact numbers.
+- Samples with different kits can be mixed: each has its own track, and samples of a kit share one.
+- A sample has one track for all its data. It is erased with the subject; the format is in
+  `docs/spec/wcov-layer-v1.md`.
+- `--out` writes the bases at each depth per sample, which `samples --input` reads as covariates.
+- `gwas --case-control` reports missing genotypes per group and their p-value; `gene-test` leaves out
+  alleles by `--min-call-rate` (per group) and `--max-call-rate-difference`.
 
 ### Gene tests (`gene-test`)
 

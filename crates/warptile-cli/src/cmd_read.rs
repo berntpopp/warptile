@@ -16,6 +16,7 @@ use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
+use crate::coverage_layer::Coverage;
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_locus;
 use crate::summary_tsv::{SummaryRegion, summarize_region};
@@ -268,6 +269,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         "known_alleles": meta.allele_count(),
         "contigs": meta.contigs.len(),
         "annotations": annotations,
+        "coverage": crate::cmd_coverage::describe(&Coverage::open(&meta.coverage_dir())?),
         "stripe_stats": stripe_details,
     }))
 }

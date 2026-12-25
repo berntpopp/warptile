@@ -34,6 +34,7 @@ const LEGACY_ALLELES_JSON_FILE: &str = "alleles.json";
 const LEGACY_ALLELE_OWNERS_FILE: &str = "allele_owners.json";
 const SAMPLES_FILE: &str = "samples.json";
 const ANNOTATIONS_DIR: &str = "annotations";
+const COVERAGE_DIR: &str = "coverage";
 
 /// Persisted sample entry for `.psam` and CLI display.
 #[derive(Debug, Clone)]
@@ -120,6 +121,12 @@ impl StoreMeta {
     #[must_use]
     pub fn annotations_dir(&self) -> PathBuf {
         self.root.join(ANNOTATIONS_DIR)
+    }
+
+    /// Directory of the coverage of samples.
+    #[must_use]
+    pub fn coverage_dir(&self) -> PathBuf {
+        self.root.join(COVERAGE_DIR)
     }
 
     /// Site lists of the bulk loads.

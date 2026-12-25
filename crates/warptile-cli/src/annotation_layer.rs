@@ -8,23 +8,23 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
+use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
-use crate::store_lock::atomic_write_bytes;
+use crate::layer_file::{self, Magic};
 use crate::store_meta_v2::PendingSite;
-use crate::store_sites::{RawBlock, SiteBlock, SiteFile, pack_blocks};
+use crate::store_sites::{RawBlock, SiteBlock, SiteFile};
 
-const MAGIC_LAYER_V1: [u8; 8] = *b"WANL\x01\x00\x00\x00";
-const MAGIC_BLOCKS_V1: [u8; 8] = *b"WANB\x01\x00\x00\x00";
+const MAGIC: Magic = Magic {
+    file: *b"WANL\x01\x00\x00\x00",
+    blocks: *b"WANB\x01\x00\x00\x00",
+};
 const EXTENSION: &str = "wann";
-/// Longest header accepted, so that a corrupt length cannot demand unbounded memory.
-const MAX_HEADER_BYTES: u32 = 1 << 30;
 
 /// Severity classes shared by VEP and `SnpEff`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -332,11 +332,11 @@ impl AnnotationLayer {
     /// Returns [`CoreError::Storage`] on I/O errors and checksum or decoding errors.
     pub fn open(dir: &Path, name: &str) -> Result<Option<Self>, CoreError> {
         let path = layer_path(dir, name)?;
-        match File::open(&path) {
-            Ok(file) => Self::read(&path, file).map(Some),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(CoreError::Storage(format!("read {}: {e}", path.display()))),
-        }
+        let Some((header, blocks)) = layer_file::open(&path, MAGIC)? else {
+            return Ok(None);
+        };
+        let header = LayerHeader::decode(&header)?;
+        Ok(Some(Self { header, blocks }))
     }
 
     /// Same as [`Self::open`], for a layer that a command names.
@@ -352,33 +352,6 @@ impl AnnotationLayer {
         Err(CoreError::NotFound(format!(
             "annotation {name:?}; the store has: {known}. `warptile annotate --input` adds one"
         )))
-    }
-
-    fn read(path: &Path, mut file: File) -> Result<Self, CoreError> {
-        let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
-        let mut read = |len: u32| {
-            let mut bytes = Vec::new();
-            file.by_ref()
-                .take(len.into())
-                .read_to_end(&mut bytes)
-                .map_err(io_err)?;
-            Ok::<_, CoreError>(bytes)
-        };
-        let start = read(16)?;
-        let mut cur = WireCursor::new(&start);
-        cur.expect_magic(MAGIC_LAYER_V1)?;
-        let (len, crc) = (cur.read_u32()?, cur.read_u32()?);
-        if len > MAX_HEADER_BYTES {
-            return Err(CoreError::Codec("annotation layer: header size".to_owned()));
-        }
-        let header = read(len)?;
-        verify_crc32(&header, crc)?;
-        let header = LayerHeader::decode(&header)?;
-        let offset = 16_u64.saturating_add(len.into());
-        let blocks = SiteFile::section(path, file, offset, MAGIC_BLOCKS_V1)?.ok_or_else(|| {
-            CoreError::Codec(format!("{} is not an annotation layer", path.display()))
-        })?;
-        Ok(Self { header, blocks })
     }
 
     /// Windows with data, ascending, and the sites in each.
@@ -514,24 +487,11 @@ pub fn write_layer(
     windows: &[(WindowId, LayerWindow)],
 ) -> Result<usize, CoreError> {
     let path = layer_path(dir, name)?;
-    let encoded = header.encode()?;
-    let too_long = |_| CoreError::IntegerOverflow {
-        context: "annotation layer header length",
-    };
-    let mut out = WireWriter::new();
-    out.write_raw(&MAGIC_LAYER_V1);
-    out.write_u32(u32::try_from(encoded.len()).map_err(too_long)?);
-    let mut body = WireWriter::new();
-    body.write_raw(&encoded);
-    out.write_u32(body.crc32());
-    out.write_raw(&encoded);
     let blocks = windows
         .iter()
         .map(|(id, window)| window.encode(*id))
         .collect::<Result<Vec<_>, _>>()?;
-    out.write_raw(&pack_blocks(MAGIC_BLOCKS_V1, &blocks)?);
-    atomic_write_bytes(&path, out.as_slice())?;
-    Ok(out.len())
+    layer_file::write(&path, MAGIC, &header.encode()?, &blocks)
 }
 
 /// Removes the alleles in `gone` from every layer below `dir`.

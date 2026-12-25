@@ -96,8 +96,11 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         TraitKind::Quantitative
     };
     let covariates = traits.covariates.as_ref();
-    let plan = engine.gene_plan(kind, &traits.columns, covariates, modality)?;
+    let mut plan = engine.gene_plan(kind, &traits.columns, covariates, modality)?;
     traits.report_constant(&plan.constant_covariates);
+    if let Some(filter) = traits.depth_filter(&args.traits, &engine, &meta, modality)? {
+        plan.require_depth(filter);
+    }
 
     let table = Table {
         layer: &layer,
@@ -149,14 +152,16 @@ fn options(args: &GeneTestArgs) -> Result<GeneTestOptions, CoreError> {
             "--max-af must be above 0 and at most 0.5".to_owned(),
         ));
     }
-    if !(0.0..=1.0).contains(&args.min_call_rate) {
+    let rates = [args.min_call_rate, args.max_call_rate_difference];
+    if !rates.iter().all(|r| (0.0..=1.0).contains(r)) {
         return Err(CoreError::Codec(
-            "--min-call-rate must be between 0 and 1".to_owned(),
+            "--min-call-rate and --max-call-rate-difference must be between 0 and 1".to_owned(),
         ));
     }
     Ok(GeneTestOptions {
         weights: [a, b],
         min_call_rate: args.min_call_rate,
+        max_call_rate_difference: args.max_call_rate_difference,
         ..GeneTestOptions::default()
     })
 }
