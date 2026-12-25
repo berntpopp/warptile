@@ -4,12 +4,13 @@
 
 use warptile_catalog::{
     BatchPrsOutput, BatchPrsTraitSpec, CallsetSubmission, CompactionOptions, EngineConfig,
-    GwasRegion, GwasSite, WarptileEngine,
+    GwasRegion, GwasSite, PloidyInterval, WarptileEngine,
 };
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, CallsetId, CapsuleVariantRecord, ContigId,
-    CoordSystemDigest, GenotypeCall, GlobalSubjectId, LocalSubjectId, LocusAnchor, MissingQuality,
-    ModalitySlot, PartitionKind, PhaseInfo, SpanningDeletionInterval, SubjectStripeId,
+    AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
+    ContigId, CoordSystemDigest, GenotypeCall, GlobalSubjectId, LocalSubjectId, LocusAnchor,
+    MissingQuality, ModalitySlot, PartitionKind, PhaseInfo, PloidyException, RefBlockAttrs,
+    ReferenceBlockInterval, SpanningDeletionInterval, SubjectStripeId,
 };
 
 const CHR1: ContigId = ContigId(1);
@@ -31,19 +32,22 @@ enum Oddity {
     InferredStar,
     /// One subject has a haploid genotype.
     Haploid,
+    /// One subject has one copy of a region, stated apart from its genotypes.
+    HaploidRegion,
     /// One callset was deleted.
     Deleted,
     /// One subject has calls of a second modality at one site only.
     SecondModality,
 }
 
-const ODDITIES: [Oddity; 8] = [
+const ODDITIES: [Oddity; 9] = [
     Oddity::None,
     Oddity::Missing,
     Oddity::Star,
     Oddity::CoveredByDeletion,
     Oddity::InferredStar,
     Oddity::Haploid,
+    Oddity::HaploidRegion,
     Oddity::Deleted,
     Oddity::SecondModality,
 ];
@@ -119,9 +123,27 @@ fn callset(local: u16, odd: Oddity) -> CallsetSubmission {
         if special && odd == Oddity::InferredStar && local == 5 {
             continue;
         }
+        // Real callsets cover the sites of their variants as well. The shortcut needs that.
+        sub.ref_blocks.push(ReferenceBlockInterval {
+            contig: CHR1,
+            start_0based: pos,
+            end_0based_excl: pos + 1,
+            band: CallabilityBand::Band3HighPass,
+            min_dp: 30,
+            min_gq: 50,
+            attrs: RefBlockAttrs::default(),
+        });
         if special && odd == Oddity::Star && local == 8 {
             sub.records.push(record(pos, b"A", b"*", diploid(1)));
             continue;
+        }
+        if special && odd == Oddity::HaploidRegion && local == 10 {
+            sub.ploidy_exceptions.push(PloidyInterval {
+                contig: CHR1,
+                start_0based: pos,
+                end_0based_excl: pos + 1,
+                exception: PloidyException::Haploid,
+            });
         }
         if special && odd == Oddity::Haploid && local == 9 {
             let gt = GenotypeCall::haploid(Some(1));

@@ -149,8 +149,8 @@ impl Part {
     }
 }
 
-/// Appends `value` as `{value}` prints it: the fewest digits that give the same number, without an
-/// exponent.
+/// Appends `value` with the fewest digits that give the same number, without an exponent. This is
+/// also what `{value}` prints, but if two such texts are equally close, the last digit can differ.
 fn push_float(out: &mut String, value: f64) {
     let mut buffer = zmij::Buffer::new();
     let short = buffer.format(value);
@@ -226,7 +226,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn floats_are_written_as_display_prints_them() {
+    fn floats_are_written_exactly_and_as_short_as_display_prints_them() {
         let special = [
             0.0,
             -0.0,
@@ -263,7 +263,14 @@ mod tests {
         for value in values.chain(usual).chain(small) {
             let mut text = String::new();
             push_float(&mut text, value);
-            assert_eq!(text, value.to_string());
+            let display = value.to_string();
+            if value.is_finite() {
+                let read = text.parse::<f64>().map(f64::to_bits);
+                assert_eq!(read, Ok(value.to_bits()), "{text}");
+                assert_eq!(text.len(), display.len(), "{text} {display}");
+            } else {
+                assert_eq!(text, display);
+            }
         }
     }
 }
