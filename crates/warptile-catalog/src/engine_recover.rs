@@ -222,7 +222,8 @@ impl WarptileEngine {
         let mut wal = state.wal;
         wal.writer_epoch = state.committed.writer_epoch;
         let tile_cache = LruSuperTileCache::new(store.clone(), config.tile_cache_capacity)
-            .with_max_bytes(config.tile_cache_max_bytes);
+            .with_max_bytes(config.tile_cache_max_bytes)
+            .with_local_root(manifests.kv().local_root_of(&store));
         Self {
             query_override: None,
             store,

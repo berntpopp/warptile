@@ -18,6 +18,7 @@ mod analytics_matmul;
 mod analytics_null;
 mod analytics_quadratic;
 mod analytics_relatives;
+mod analytics_sex;
 mod analytics_sites;
 mod analytics_stats;
 pub mod blob_pack;
@@ -80,6 +81,7 @@ mod tile_aux;
 pub mod tile_cache;
 pub mod tile_codec;
 mod tile_extract;
+mod tile_fetch;
 mod tile_range_cache;
 mod tile_range_query;
 mod window_summary;
@@ -95,6 +97,7 @@ pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTrai
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use analytics_relatives::{RelatedPair, RelativesReport};
+pub use analytics_sex::{SexEvidence, SexGenotypes};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,

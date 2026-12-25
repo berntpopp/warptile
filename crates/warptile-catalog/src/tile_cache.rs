@@ -4,21 +4,18 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use object_store::ObjectStore;
-use object_store::ObjectStoreExt as _;
-use object_store::path::Path;
-use tokio::sync::mpsc as tokio_mpsc;
 use warptile_core::CoreError;
 use warptile_stripe::{AlleleAnnotationTable, SuperTileView};
 
-use crate::frame::store_err;
 use crate::manifest::{AnnotationTableRef, StripeStateRef};
 use crate::tile_codec::TileAuxData;
+use crate::tile_fetch::Fetcher;
 use crate::tile_range_cache::{CachedSectionMeta, CachedTilePrefix};
 
 /// Default maximum number of `.wtl` Super-Tiles retained in the LRU cache.
@@ -122,183 +119,11 @@ impl<V: Clone> BoundedLru<V> {
     }
 }
 
-enum FetchRequest {
-    Single {
-        key: String,
-        reply: mpsc::SyncSender<Result<Bytes, CoreError>>,
-    },
-    Pair {
-        key_a: String,
-        key_b: String,
-        reply: mpsc::SyncSender<Result<(Bytes, Bytes), CoreError>>,
-    },
-    Range {
-        key: String,
-        range: Range<u64>,
-        reply: mpsc::SyncSender<Result<Bytes, CoreError>>,
-    },
-    Ranges {
-        key: String,
-        ranges: Vec<Range<u64>>,
-        reply: mpsc::SyncSender<Result<Vec<Bytes>, CoreError>>,
-    },
-}
-
-async fn fetch_object(store: &Arc<dyn ObjectStore>, key: &str) -> Result<Bytes, CoreError> {
-    let get_res = store
-        .get(&Path::from(key))
-        .await
-        .map_err(|e| store_err(&e))?;
-    get_res.bytes().await.map_err(|e| store_err(&e))
-}
-
-async fn fetch_range(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    range: Range<u64>,
-) -> Result<Bytes, CoreError> {
-    store
-        .get_range(&Path::from(key), range)
-        .await
-        .map_err(|e| store_err(&e))
-}
-
-async fn fetch_ranges(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    ranges: &[Range<u64>],
-) -> Result<Vec<Bytes>, CoreError> {
-    store
-        .get_ranges(&Path::from(key), ranges)
-        .await
-        .map_err(|e| store_err(&e))
-}
-
-/// Dedicated background I/O bridge executing `ObjectStore::get`, `get_range`, and `get_ranges`
-/// safely on its own lightweight single-threaded Tokio reactor so synchronous queries
-/// (`query_locus_an`, `query_region_summary`) lazy-load `.wtl` objects concurrently on cache miss
-/// without blocking or panicking inside caller `current_thread` Tokio runtimes.
-struct BackgroundFetcher {
-    tx: tokio_mpsc::UnboundedSender<FetchRequest>,
-}
-
-impl std::fmt::Debug for BackgroundFetcher {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BackgroundFetcher").finish_non_exhaustive()
-    }
-}
-
-impl BackgroundFetcher {
-    fn spawn(store: Arc<dyn ObjectStore>) -> Self {
-        let (tx, mut rx) = tokio_mpsc::unbounded_channel::<FetchRequest>();
-        thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async move {
-                while let Some(req) = rx.recv().await {
-                    let store = Arc::clone(&store);
-                    tokio::spawn(async move {
-                        match req {
-                            FetchRequest::Single { key, reply } => {
-                                let res = fetch_object(&store, &key).await;
-                                let _ = reply.send(res);
-                            }
-                            FetchRequest::Pair {
-                                key_a,
-                                key_b,
-                                reply,
-                            } => {
-                                let res = tokio::try_join!(
-                                    fetch_object(&store, &key_a),
-                                    fetch_object(&store, &key_b),
-                                );
-                                let _ = reply.send(res);
-                            }
-                            FetchRequest::Range { key, range, reply } => {
-                                let res = fetch_range(&store, &key, range).await;
-                                let _ = reply.send(res);
-                            }
-                            FetchRequest::Ranges { key, ranges, reply } => {
-                                let res = fetch_ranges(&store, &key, &ranges).await;
-                                let _ = reply.send(res);
-                            }
-                        }
-                    });
-                }
-            });
-        });
-        Self { tx }
-    }
-
-    fn fetch_sync(&self, key: &str) -> Result<Bytes, CoreError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(FetchRequest::Single {
-                key: key.to_owned(),
-                reply: reply_tx,
-            })
-            .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
-    }
-
-    fn fetch_pair_sync(&self, key_a: &str, key_b: &str) -> Result<(Bytes, Bytes), CoreError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(FetchRequest::Pair {
-                key_a: key_a.to_owned(),
-                key_b: key_b.to_owned(),
-                reply: reply_tx,
-            })
-            .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
-    }
-
-    fn fetch_range_sync(&self, key: &str, range: Range<u64>) -> Result<Bytes, CoreError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(FetchRequest::Range {
-                key: key.to_owned(),
-                range,
-                reply: reply_tx,
-            })
-            .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
-    }
-
-    fn fetch_ranges_sync(
-        &self,
-        key: &str,
-        ranges: Vec<Range<u64>>,
-    ) -> Result<Vec<Bytes>, CoreError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(FetchRequest::Ranges {
-                key: key.to_owned(),
-                ranges,
-                reply: reply_tx,
-            })
-            .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
-    }
-}
-
 /// Thread-safe bounded lazy LRU cache of `.wtl` Super-Tiles, `.wtl.col` auxiliary sidecars,
 /// `.wtl.ann` annotation tables, and partial-read prefix/section metadata.
 #[derive(Debug)]
 pub struct LruSuperTileCache {
-    fetcher: BackgroundFetcher,
+    fetcher: Fetcher,
     tiles: Mutex<BoundedLru<SuperTileView<Bytes>>>,
     aux_cache: Mutex<BoundedLru<Arc<TileAuxData>>>,
     annotations: Mutex<BoundedLru<Arc<AlleleAnnotationTable>>>,
@@ -317,7 +142,7 @@ impl LruSuperTileCache {
     pub fn new(store: Arc<dyn ObjectStore>, capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
-            fetcher: BackgroundFetcher::spawn(store),
+            fetcher: Fetcher::new(store),
             tiles: Mutex::new(BoundedLru::new(cap)),
             aux_cache: Mutex::new(BoundedLru::new(cap)),
             annotations: Mutex::new(BoundedLru::new(cap)),
@@ -329,6 +154,13 @@ impl LruSuperTileCache {
             range_requests: AtomicU64::new(0),
             range_bytes_fetched: AtomicU64::new(0),
         }
+    }
+
+    /// Reads the files of a store in the local directory `root` without the detour over the store.
+    #[must_use]
+    pub(crate) fn with_local_root(mut self, root: Option<PathBuf>) -> Self {
+        self.fetcher.local_root = root;
+        self
     }
 
     /// Bounds the cached `.wtl` tiles, and separately their decoded sidecars, to `max_bytes`.

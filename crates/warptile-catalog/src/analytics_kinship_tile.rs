@@ -4,11 +4,14 @@
 //! reference), 1 (heterozygous), 2 (homozygous for the other allele) or 3 (missing).
 
 use fearless_simd::{Level, Simd as _, dispatch};
+use rayon::prelude::*;
 
 /// Subjects whose pairs are counted together.
 pub(crate) const SUBJECTS_PER_BLOCK: usize = 128;
 /// Words of 64 sites that are stored together for each subject.
-const WORDS: usize = 32;
+const WORDS: usize = 128;
+/// Subjects of the second block that are counted together, so that they stay in the fastest cache.
+const SUBJECTS_AT_ONCE: usize = 8;
 const SITES_PER_CHUNK: usize = 64 * WORDS;
 const PAIRS: usize = SUBJECTS_PER_BLOCK * SUBJECTS_PER_BLOCK;
 
@@ -19,36 +22,72 @@ type Words = [u64; WORDS];
 /// three, missing.
 #[derive(Default)]
 pub(crate) struct Dense<const PLANES: usize> {
-    sites: usize,
+    /// Sites since the last chunk.
+    waiting: Vec<Vec<u64>>,
     /// Per chunk of sites, the planes of each subject.
     chunks: Vec<Vec<[Words; PLANES]>>,
 }
 
 impl<const PLANES: usize> Dense<PLANES> {
-    /// Adds a site from the subjects that are not 0, each times four plus the genotype.
-    pub(crate) fn push(&mut self, entries: &[u32], subjects: usize) {
-        let within = self.sites % SITES_PER_CHUNK;
-        if within == 0 {
-            self.chunks.push(vec![[[0; WORDS]; PLANES]; subjects]);
+    /// Adds a site, given by one bit per subject for each plane. [`Self::finish`] has to follow.
+    pub(crate) fn push(&mut self, site: Vec<u64>, subjects: usize) {
+        self.waiting.push(site);
+        if self.waiting.len() == SITES_PER_CHUNK {
+            self.finish(subjects);
         }
-        self.sites = self.sites.saturating_add(1);
-        let (word, bit) = (within / 64, 1_u64 << (within % 64));
-        let Some(chunk) = self.chunks.last_mut() else {
+    }
+
+    /// Turns the sites since the last chunk into one.
+    pub(crate) fn finish(&mut self, subjects: usize) {
+        let sites = std::mem::take(&mut self.waiting);
+        if sites.is_empty() {
             return;
-        };
-        for entry in entries {
-            let (subject, plane) = split(*entry);
-            let words = chunk.get_mut(subject).and_then(|p| p.get_mut(plane));
-            if let Some(word) = words.and_then(|w| w.get_mut(word)) {
-                *word |= bit;
-            }
         }
+        let words = subjects.div_ceil(64);
+        let mut chunk = vec![[[0; WORDS]; PLANES]; subjects];
+        let parts = chunk.par_chunks_mut(64).enumerate();
+        parts.for_each(|(nth, subjects)| {
+            for (word, sites) in sites.chunks(64).enumerate() {
+                for plane in 0..PLANES {
+                    let from = plane.saturating_mul(words).saturating_add(nth);
+                    let mut square = [0_u64; 64];
+                    for (row, site) in square.iter_mut().zip(sites) {
+                        *row = site.get(from).copied().unwrap_or(0);
+                    }
+                    transpose(&mut square);
+                    for (subject, row) in subjects.iter_mut().zip(square) {
+                        let words = subject.get_mut(plane);
+                        if let Some(out) = words.and_then(|w| w.get_mut(word)) {
+                            *out = row;
+                        }
+                    }
+                }
+            }
+        });
+        self.chunks.push(chunk);
     }
 
     fn block(chunk: &[[Words; PLANES]], nth: usize) -> &[[Words; PLANES]] {
         let start = nth.saturating_mul(SUBJECTS_PER_BLOCK);
         let end = start.saturating_add(SUBJECTS_PER_BLOCK).min(chunk.len());
         chunk.get(start..end).unwrap_or_default()
+    }
+}
+
+/// Swaps the rows and columns of 64 x 64 bits.
+fn transpose(square: &mut [u64; 64]) {
+    let (mut width, mut mask) = (32_usize, 0xFFFF_FFFF_u64);
+    while width > 0 {
+        for rows in square.chunks_exact_mut(2 * width) {
+            let (upper, lower) = rows.split_at_mut(width);
+            for (a, b) in upper.iter_mut().zip(lower) {
+                let swapped = (*a >> width ^ *b) & mask;
+                *a ^= swapped << width;
+                *b ^= swapped;
+            }
+        }
+        width /= 2;
+        mask ^= mask << width;
     }
 }
 
@@ -72,7 +111,7 @@ pub(crate) struct Block {
 }
 
 impl Block {
-    /// Distributes the entries of sites, in the coding of [`Dense::push`], over blocks.
+    /// Distributes the entries of sites, each a subject times four plus its genotype, over blocks.
     pub(crate) fn from_lists<'a>(
         lists: impl Iterator<Item = &'a [u32]>,
         blocks: usize,
@@ -323,24 +362,17 @@ impl<const PLANES: usize> CountChunk<'_, PLANES> {
     #[inline(always)]
     fn run(self) {
         let (sums, _) = self.sums.as_chunks_mut::<SUBJECTS_PER_BLOCK>();
-        for ((i, x), row) in self.rows.iter().enumerate().zip(sums) {
-            let skip = if self.same { i.saturating_add(1) } else { 0 };
-            for (y, sums) in self.columns.iter().zip(row).skip(skip) {
-                count(x, y, sums);
+        for (nth, columns) in self.columns.chunks(SUBJECTS_AT_ONCE).enumerate() {
+            let first = nth.saturating_mul(SUBJECTS_AT_ONCE);
+            for ((i, x), row) in self.rows.iter().enumerate().zip(&mut *sums) {
+                let skip = if self.same { i.saturating_add(1) } else { 0 };
+                let sums = row.iter_mut().skip(first);
+                for (y, sums) in columns.iter().zip(sums).skip(skip.saturating_sub(first)) {
+                    count(x, y, sums);
+                }
             }
         }
     }
-}
-
-/// Number of set bits.
-#[allow(
-    clippy::inline_always,
-    reason = "it must become a part of the vectorised caller"
-)]
-#[inline(always)]
-fn ones(words: impl Iterator<Item = u64>) -> u32 {
-    // Checks for overflow would keep the compiler from using vectors.
-    words.fold(0, |sum: u32, word| sum.wrapping_add(word.count_ones()))
 }
 
 /// Adds the sites of a chunk for one pair.
@@ -349,29 +381,35 @@ fn ones(words: impl Iterator<Item = u64>) -> u32 {
     reason = "it must become a part of the vectorised caller"
 )]
 #[inline(always)]
-fn count<const PLANES: usize>(
-    x: &[Words; PLANES],
-    y: &[Words; PLANES],
-    [het_het, ibs0, lost_x, lost_y, both]: &mut [u32; FIELDS],
-) {
+fn count<const PLANES: usize>(x: &[Words; PLANES], y: &[Words; PLANES], sums: &mut [u32; FIELDS]) {
     let (Some((het_x, rest_x)), Some((het_y, rest_y))) = (x.split_first(), y.split_first()) else {
         return;
     };
     let (Some(hom_x), Some(hom_y)) = (rest_x.first(), rest_y.first()) else {
         return;
     };
-    let het = het_x.iter().zip(het_y);
-    let hom = hom_x.iter().zip(hom_y);
-    *het_het += ones(het.clone().map(|(x, y)| x & y));
+    let words = het_x.iter().zip(het_y).zip(hom_x.iter().zip(hom_y));
+    // One pass for all sums. Checks for overflow would keep the compiler from using vectors.
+    let mut found = [0_u64; FIELDS];
+    let [het_het, ibs0, lost_x, lost_y, both] = &mut found;
+    let add = |sum: &mut u64, word: u64| *sum = sum.wrapping_add(u64::from(word.count_ones()));
     if let (Some(missing_x), Some(missing_y)) = (rest_x.get(1), rest_y.get(1)) {
-        let missing = missing_x.iter().zip(missing_y);
-        let either = het.clone().zip(missing.clone());
-        let either = either.map(|((a, b), (c, d))| a | b | c | d);
-        *ibs0 += ones(hom.zip(either).map(|((x, y), other)| (x ^ y) & !other));
-        *lost_x += ones(het_x.iter().zip(missing_y).map(|(x, y)| x & y));
-        *lost_y += ones(het_y.iter().zip(missing_x).map(|(x, y)| x & y));
-        *both += ones(missing.map(|(x, y)| x & y));
+        let words = words.zip(missing_x.iter().zip(missing_y));
+        for (((het_x, het_y), (hom_x, hom_y)), (missing_x, missing_y)) in words {
+            add(het_het, het_x & het_y);
+            let other = het_x | het_y | missing_x | missing_y;
+            add(ibs0, (hom_x ^ hom_y) & !other);
+            add(lost_x, het_x & missing_y);
+            add(lost_y, het_y & missing_x);
+            add(both, missing_x & missing_y);
+        }
     } else {
-        *ibs0 += ones(hom.zip(het).map(|((x, y), (a, b))| (x ^ y) & !(a | b)));
+        for ((het_x, het_y), (hom_x, hom_y)) in words {
+            add(het_het, het_x & het_y);
+            add(ibs0, (hom_x ^ hom_y) & !(het_x | het_y));
+        }
+    }
+    for (sum, found) in sums.iter_mut().zip(found) {
+        *sum = sum.wrapping_add(u32::try_from(found).unwrap_or(u32::MAX));
     }
 }

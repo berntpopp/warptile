@@ -17,6 +17,7 @@ use warptile_catalog::{CoverageChange, DepthFilter};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, GlobalSubjectId, WINDOW_SIZE_BP, WindowId};
 
+use crate::chromosome_depth::ChromosomeDepth;
 use crate::coverage_input::Track;
 use crate::layer_file::{self, Magic};
 use crate::store_sites::{RawBlock, SiteFile};
@@ -49,6 +50,9 @@ pub struct TrackInfo {
     pub targets: bool,
     /// Bases with at least the depth of each level.
     pub bases: Vec<u64>,
+    /// `None` for target regions, and if an older release read the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depths: Option<ChromosomeDepth>,
     pub subjects: BTreeSet<u64>,
 }
 
