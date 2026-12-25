@@ -10,14 +10,16 @@ use rayon::prelude::*;
 use tracing::{debug, warn};
 use warptile_catalog::{SiteCounts, WarptileEngine};
 use warptile_core::{AlleleUid, ContigId, CoreError, VariantClass, WindowId};
+use warptile_io::CohortVariantSite;
 
+use crate::annotation_layer::{AnnotationLayer, LayerHeader, LayerWindow};
 use crate::output::OutputFile;
 use crate::store_meta::StoreMeta;
 use crate::store_sites::SiteBlock;
 
 /// Column names. `AN` is the VCF allele number, which includes `*` alleles; `AN_NON_STAR` and
 /// `STAR_AC` split it.
-const HEADER: &str = "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F\tAN_NON_STAR\tSTAR_AC\n";
+const HEADER: &str = "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT\tHWE_MID_P\tINBREEDING_F\tAN_NON_STAR\tSTAR_AC";
 
 /// Windows evaluated between two writes, per worker thread. Bounds the rows held in memory.
 const WINDOWS_PER_THREAD: usize = 4;
@@ -89,6 +91,8 @@ pub struct SummaryRegion {
 /// Summarizes every allele of `region`, whether or not anybody carries it, and writes one row per
 /// allele to `out_path`, sorted by position.
 ///
+/// Columns of the annotation `layer` follow if there is one.
+///
 /// `HWE_MID_P` and `INBREEDING_F` are `NA` when no subject qualifies for the test.
 ///
 /// # Errors
@@ -98,6 +102,7 @@ pub fn summarize_region(
     meta: &mut StoreMeta,
     region: &SummaryRegion,
     out_path: Option<&Path>,
+    mut layer: Option<AnnotationLayer>,
 ) -> Result<SummaryTotals, CoreError> {
     let mut output = out_path
         .map(|path| Ok::<_, CoreError>((path, OutputFile::create(path)?)))
@@ -108,7 +113,8 @@ pub fn summarize_region(
             .map_err(|e| CoreError::Storage(format!("write {}: {e}", path.display()))),
         None => Ok(()),
     };
-    write(HEADER)?;
+    let names = layer.as_ref().map(|l| l.header.column_names());
+    write(&format!("{HEADER}{}\n", names.unwrap_or_default()))?;
     let chrom = meta.contigs.name_or_fallback(region.contig);
     let mut sites = meta.region_sites()?;
     let windows: BTreeSet<WindowId> = engine
@@ -124,10 +130,17 @@ pub fn summarize_region(
             continue;
         };
         let sites = sites.read(first, last)?;
+        let annotation = match &mut layer {
+            Some(layer) => layer.load(first, last)?,
+            None => Vec::new(),
+        };
+        let header = layer.as_ref().map(|l| &l.header);
         let parts: Vec<Table> = windows
             .par_iter()
             .map(|&window| {
+                let known = annotation.iter().find(|(id, _)| *id == window);
                 let mut table = Table::new(out_path.map(|_| chrom.as_str()));
+                table.annotation = header.map(|header| (header, known.map(|(_, w)| w)));
                 table.add_window(engine, region, window, &sites.window(window)?)?;
                 Ok(table)
             })
@@ -156,6 +169,8 @@ struct Table<'a> {
     chrom: Option<&'a str>,
     text: String,
     totals: SummaryTotals,
+    /// Annotation of the window, if it is wanted and there is any.
+    annotation: Option<(&'a LayerHeader, Option<&'a LayerWindow>)>,
 }
 
 impl<'a> Table<'a> {
@@ -164,6 +179,7 @@ impl<'a> Table<'a> {
             chrom,
             text: String::new(),
             totals: SummaryTotals::default(),
+            annotation: None,
         }
     }
 
@@ -174,6 +190,11 @@ impl<'a> Table<'a> {
         window: WindowId,
         sites: &SiteBlock,
     ) -> Result<(), CoreError> {
+        let annotated = match self.annotation {
+            Some((_, Some(window))) if self.chrom.is_some() => window.locate(sites)?,
+            _ => Vec::new(),
+        };
+        let annotated = |index: usize| annotated.get(index).copied().flatten();
         // Counts repeat, so each distinct set is formatted once.
         let stored = engine.window_summary(window, region.class);
         if let Err(e) = &stored {
@@ -188,14 +209,15 @@ impl<'a> Table<'a> {
         {
             let distinct = summary.distinct();
             let mut tails: Vec<Option<String>> = vec![None; distinct.len()];
-            for (site, &row) in sites.labels()?.iter().zip(summary.rows()) {
+            for (index, (site, &row)) in sites.labels()?.iter().zip(summary.rows()).enumerate() {
                 let row = usize::try_from(row).unwrap_or(usize::MAX);
                 if region.range.contains(&site.pos_0based)
                     && let (Some(counts), Some(tail)) = (distinct.get(row), tails.get_mut(row))
                 {
                     self.totals.add_row(counts);
                     let tail = tail.get_or_insert_with(|| count_columns(counts));
-                    self.push_line(site.pos_0based, site.ref_bases, site.alt_bases, tail);
+                    let alleles = [site.ref_bases, site.alt_bases];
+                    self.push_line(site.pos_0based, alleles, tail, annotated(index));
                 }
             }
             return Ok(());
@@ -204,17 +226,18 @@ impl<'a> Table<'a> {
         let listed: Vec<AlleleUid> = sites.iter().map(|s| s.allele_uid).collect();
         let rows = engine.query_window_summary(window, &region.range, region.class, &listed)?;
         // Both lists are sorted by position and allele.
-        let mut sites = sites.iter().peekable();
+        let mut sites = sites.iter().enumerate().peekable();
         let mut tails: HashMap<([u64; SiteCounts::FIELDS], u64), String> = HashMap::new();
         for row in &rows {
             let counts = row.site_counts();
             self.totals.add_row(&counts);
             let key = (row.pos_0based, row.allele_uid);
             while sites
-                .next_if(|s| (s.pos_0based, s.allele_uid) < key)
+                .next_if(|(_, s)| (s.pos_0based, s.allele_uid) < key)
                 .is_some()
             {}
-            let Some(site) = sites.next_if(|s| (s.pos_0based, s.allele_uid) == key) else {
+            let same = |(_, s): &(usize, &CohortVariantSite)| (s.pos_0based, s.allele_uid) == key;
+            let Some((index, site)) = sites.next_if(same) else {
                 self.totals.unresolved += 1;
                 self.totals.unresolved_carried += u64::from(row.ac > 0);
                 continue;
@@ -222,20 +245,31 @@ impl<'a> Table<'a> {
             let tail = tails
                 .entry((counts.counts(), counts.hwe_mid_p.to_bits()))
                 .or_insert_with(|| count_columns(&counts));
-            self.push_line(row.pos_0based, &site.ref_bases, &site.alt_bases, tail);
+            let alleles = [&site.ref_bases, &site.alt_bases].map(Vec::as_slice);
+            self.push_line(row.pos_0based, alleles, tail, annotated(index));
         }
         Ok(())
     }
 
-    fn push_line(&mut self, pos_0based: u32, ref_bases: &[u8], alt_bases: &[u8], tail: &str) {
+    /// `annotated` is the index of the allele in the annotation.
+    fn push_line(
+        &mut self,
+        pos_0based: u32,
+        alleles: [&[u8]; 2],
+        tail: &str,
+        annotated: Option<usize>,
+    ) {
         let Some(chrom) = self.chrom else { return };
         self.text.push_str(chrom);
         push_uint(&mut self.text, u64::from(pos_0based) + 1);
-        for bases in [ref_bases, alt_bases] {
+        for bases in alleles {
             self.text.push('\t');
             self.text.push_str(&String::from_utf8_lossy(bases));
         }
         self.text.push_str(tail);
+        if let Some((header, window)) = self.annotation {
+            header.push_columns(&mut self.text, window, annotated);
+        }
         self.text.push('\n');
     }
 }

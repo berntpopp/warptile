@@ -8,6 +8,8 @@ use warptile_core::{
     ConsequenceClass, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile, VariantClass,
 };
 
+use crate::args_annotate::AnnotateArgs;
+
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
 #[derive(Debug, Parser)]
 #[command(name = "warptile", version, about)]
@@ -244,6 +246,10 @@ pub struct QueryArgs {
     /// Query mode: `carriers`, `witnesses`, `consequence`, or `summary`.
     #[arg(long, value_enum, default_value_t = QueryModeArg::Carriers)]
     pub mode: QueryModeArg,
+    /// Adds the genes, effects and numbers of this annotation (see `warptile annotate --input`) to
+    /// the table of `--mode summary`.
+    #[arg(long, value_name = "NAME")]
+    pub annotation: Option<String>,
     /// Contig name (e.g., `chr1`).
     #[arg(long)]
     pub contig: String,
@@ -308,29 +314,6 @@ pub struct AnArgs {
     /// and calls carrying an `ALT` allele are never filtered. Defaults to the store's policy.
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
-}
-
-/// Arguments for `warptile annotate`.
-#[derive(Debug, Args)]
-pub struct AnnotateArgs {
-    /// Store location and keyring options.
-    #[command(flatten)]
-    pub access: StoreAccessArgs,
-    /// Target 128-character hex `AlleleUid` (or omit and specify `--contig` + `--pos`).
-    #[arg(long)]
-    pub allele: Option<String>,
-    /// Target contig name when selecting alleles by locus.
-    #[arg(long)]
-    pub contig: Option<String>,
-    /// Target 0-based genomic position when selecting alleles by locus.
-    #[arg(long)]
-    pub pos: Option<u32>,
-    /// Optional ALT base filter when selecting alleles by locus.
-    #[arg(long)]
-    pub alt: Option<String>,
-    /// Functional consequence class(es) to attach.
-    #[arg(long, value_enum, value_delimiter = ',', required = true)]
-    pub consequence: Vec<ConsequenceArg>,
 }
 
 /// Arguments for `warptile compact`.

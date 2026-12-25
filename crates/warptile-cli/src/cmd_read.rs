@@ -11,6 +11,7 @@ use warptile_core::{
 use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
 
+use crate::annotation_layer::{AnnotationLayer, layer_names};
 use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
@@ -24,6 +25,11 @@ use crate::summary_tsv::{SummaryRegion, summarize_region};
 /// # Errors
 /// Returns [`CoreError::NotFound`] or [`CoreError::Codec`] on missing contigs or invalid arguments.
 pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError> {
+    if args.annotation.is_some() && args.mode != QueryModeArg::Summary {
+        return Err(CoreError::Codec(
+            "--annotation needs --mode summary".to_owned(),
+        ));
+    }
     let (mut engine, mut meta, _keyring) = match args.mode {
         QueryModeArg::Carriers | QueryModeArg::Witnesses => {
             open_store_for_locus(&args.access, &args.contig, args.pos).await?
@@ -231,6 +237,18 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
             }));
         }
     }
+    let dir = meta.annotations_dir();
+    let mut annotations = Vec::new();
+    for name in layer_names(&dir)? {
+        let layer = AnnotationLayer::require(&dir, &name)?;
+        annotations.push(json!({
+            "name": name,
+            "origin": layer.header.origin,
+            "genes": layer.header.genes.len(),
+            "fields": layer.header.fields,
+            "alleles": layer.windows().map(|(_, sites)| sites).sum::<usize>(),
+        }));
+    }
     Ok(json!({
         "committed_seq": summary.committed_seq.map(|s| s.0),
         "epoch": snap.epoch.0,
@@ -249,6 +267,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         "header_templates": meta.headers.len(),
         "known_alleles": meta.allele_count(),
         "contigs": meta.contigs.len(),
+        "annotations": annotations,
         "stripe_stats": stripe_details,
     }))
 }
@@ -324,7 +343,15 @@ fn run_region_summary(
         range: args.start..args.end,
         class,
     };
-    let totals = summarize_region(engine, meta, &region, args.out.as_deref())?;
+    let layer = args.annotation.as_deref();
+    let layer = layer.map(|name| AnnotationLayer::require(&meta.annotations_dir(), name));
+    let totals = summarize_region(
+        engine,
+        meta,
+        &region,
+        args.out.as_deref(),
+        layer.transpose()?,
+    )?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     Ok(json!({
         "mode": "summary",

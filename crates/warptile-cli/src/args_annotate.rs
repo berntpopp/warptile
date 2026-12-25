@@ -1,0 +1,51 @@
+//! Arguments of `warptile annotate`.
+
+use std::path::PathBuf;
+
+use clap::Args;
+
+use crate::args::{ConsequenceArg, StoreAccessArgs};
+
+/// Arguments for `warptile annotate`.
+#[derive(Debug, Args)]
+pub struct AnnotateArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// Import genes, effects and scores for all alleles from `VCF` files of VEP (`--vcf`, field
+    /// `CSQ`) or `SnpEff` (`ANN`), or from tables with the columns `CHROM POS REF ALT` and any of
+    /// `GENE GENE_ID IMPACT CONSEQUENCE LOF`. Plain or bgzipped. Genotypes in the files are ignored
+    /// and those of the store are not rewritten.
+    #[arg(long, num_args = 1.., value_name = "FILE", conflicts_with_all = ["allele", "contig", "consequence"])]
+    pub input: Vec<PathBuf>,
+    /// Name of the annotation. Importing under the same name again replaces it.
+    #[arg(long, default_value = "default", requires = "input")]
+    pub name: String,
+    /// Numeric fields to keep, such as `gnomADe_AF,CADD_PHRED`: of `CSQ`, `INFO`, or the table.
+    /// Transcripts that disagree give the largest number.
+    #[arg(long, value_delimiter = ',', requires = "input")]
+    pub fields: Vec<String>,
+    /// Use only transcripts that have a value in this field, such as `MANE_SELECT` or `CANONICAL`.
+    #[arg(long, value_name = "FIELD", requires = "input")]
+    pub transcripts_with: Option<String>,
+    /// Target 128-character hex `AlleleUid` (or omit and specify `--contig` + `--pos`).
+    #[arg(long)]
+    pub allele: Option<String>,
+    /// Target contig name when selecting alleles by locus.
+    #[arg(long)]
+    pub contig: Option<String>,
+    /// Target 0-based genomic position when selecting alleles by locus.
+    #[arg(long)]
+    pub pos: Option<u32>,
+    /// Optional ALT base filter when selecting alleles by locus.
+    #[arg(long)]
+    pub alt: Option<String>,
+    /// Functional consequence class(es) to attach to the selected alleles.
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        required_unless_present = "input"
+    )]
+    pub consequence: Vec<ConsequenceArg>,
+}

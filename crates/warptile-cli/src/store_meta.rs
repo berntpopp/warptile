@@ -14,6 +14,7 @@ use warptile_core::{
 use warptile_io::{CohortVariantSite, ContigRegistry};
 use warptile_stripe::AlleleAnnotationTable;
 
+use crate::annotation_layer;
 use crate::cohort_scan::active_subjects;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
@@ -101,6 +102,12 @@ impl StoreMeta {
         })
     }
 
+    /// Directory of the annotation layers.
+    #[must_use]
+    pub fn annotations_dir(&self) -> PathBuf {
+        self.root.join(ANNOTATIONS_DIR)
+    }
+
     /// Site lists of the bulk loads.
     #[must_use]
     pub fn site_lists(&self) -> SiteLists {
@@ -115,6 +122,7 @@ impl StoreMeta {
         self.sites = kept;
         self.site_lists().erase_alleles(&dropped)?;
         self.scrub_annotations(gone)?;
+        annotation_layer::erase_alleles(&self.annotations_dir(), gone)?;
         Ok(dropped.len())
     }
 

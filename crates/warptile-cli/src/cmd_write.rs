@@ -1,4 +1,4 @@
-//! Write-path CLI command handlers: `init`, `ingest`, `replace`, `delete`, `annotate`, `compact`.
+//! Write-path CLI command handlers: `init`, `ingest`, `replace`, `delete`, `compact`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -7,20 +7,13 @@ use std::sync::Arc;
 use serde_json::json;
 use tracing::{info, warn};
 use warptile_capsule::FileEnvelopeKeyring;
-use warptile_catalog::{
-    CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine, allele_graph_snarl_node,
-    allele_linear_locus, graph_snarl_window_pos,
-};
+use warptile_catalog::{CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine};
 use warptile_core::{
-    CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, CoreError, EnvelopeCryptor,
-    GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId,
-    WindowId,
+    CallsetId, CatalogEpochId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
+    PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId,
 };
-use warptile_io::{decode_uid_hex, encode_uid_hex};
 
-use crate::args::{
-    AnnotateArgs, CapsuleModeArg, CompactArgs, DeleteArgs, IngestArgs, IngestFormatArg, InitArgs,
-};
+use crate::args::{CapsuleModeArg, CompactArgs, DeleteArgs, IngestArgs, IngestFormatArg, InitArgs};
 use crate::cmd_ingest::{
     ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file,
     resolve_ingest_format,
@@ -261,40 +254,6 @@ async fn remove_from_engine(
     Ok((report.newly_shredded, report.gc_deleted_objects))
 }
 
-/// Executes `warptile annotate`, attaching canonical [`ConsequenceClass`] values 1:1 onto both
-/// the catalog manifest `.wtl.ann` partition and sidecar [`warptile_stripe::AlleleAnnotationTable`]s.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] or [`CoreError::NotFound`] if target alleles cannot be resolved.
-pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
-    require_store(&args.access).await?;
-    let state_root = args.access.local_state_root()?;
-    let _lock = acquire_write_lock(&state_root)?;
-    let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
-    let targets = resolve_annotation_targets(args, &meta)?;
-    let classes: Vec<ConsequenceClass> = args
-        .consequence
-        .iter()
-        .copied()
-        .map(ConsequenceClass::from)
-        .collect();
-    let consequence_set = ConsequenceSet::of(&classes);
-
-    let mut annotated_uids = Vec::with_capacity(targets.len());
-    for (uid, window) in targets {
-        engine.set_allele_consequence_in_window(window, uid, consequence_set);
-        let _row = meta.annotate_allele_in_window(window, uid, &classes)?;
-        annotated_uids.push(encode_uid_hex(&uid));
-    }
-    let snapshot = engine.flush().await?;
-    Ok(json!({
-        "status": "annotated",
-        "annotated_count": annotated_uids.len(),
-        "alleles": annotated_uids,
-        "committed_seq": snapshot.seq.0,
-    }))
-}
-
 /// Executes `warptile compact` on eligible (`>= 5%` tombstone) or specified stripes.
 ///
 /// # Errors
@@ -375,47 +334,6 @@ fn next_callset_id(engine: &WarptileEngine) -> u64 {
         .max()
         .unwrap_or(0)
         .saturating_add(1)
-}
-
-fn resolve_annotation_targets(
-    args: &AnnotateArgs,
-    meta: &StoreMeta,
-) -> Result<Vec<(warptile_core::AlleleUid, WindowId)>, CoreError> {
-    if let Some(hex) = &args.allele {
-        let uid = decode_uid_hex(hex)?;
-        let window = if let Some((contig, pos, _)) = allele_linear_locus(&uid) {
-            WindowId::from_linear_pos(contig, pos).0
-        } else if let Some(start_node) = allele_graph_snarl_node(&uid) {
-            graph_snarl_window_pos(start_node).0
-        } else {
-            return Err(CoreError::InvalidAllele(
-                "allele does not carry a linear, repeat, or graph-snarl anchor".to_owned(),
-            ));
-        };
-        return Ok(vec![(uid, window)]);
-    }
-    let contig_name = args.contig.as_deref().ok_or_else(|| {
-        CoreError::Codec("annotate requires --allele or (--contig and --pos)".to_owned())
-    })?;
-    let pos = args
-        .pos
-        .ok_or_else(|| CoreError::Codec("annotate requires --pos with --contig".to_owned()))?;
-    let contig = meta
-        .contigs
-        .id_of(contig_name)
-        .ok_or_else(|| CoreError::NotFound(format!("contig {contig_name}")))?;
-    let mut sites = meta.sites_at(contig, pos).to_vec();
-    if let Some(alt_filter) = &args.alt {
-        let want = alt_filter.as_bytes().to_ascii_uppercase();
-        sites.retain(|s| s.alt_bases.eq_ignore_ascii_case(&want));
-    }
-    if sites.is_empty() {
-        return Err(CoreError::NotFound(format!(
-            "no alleles indexed at {contig_name}:{pos}"
-        )));
-    }
-    let (window, _) = WindowId::from_linear_pos(contig, pos);
-    Ok(sites.into_iter().map(|s| (s.allele_uid, window)).collect())
 }
 
 fn collect_affected_callset_ids(engine: &WarptileEngine, args: &DeleteArgs) -> Vec<CallsetId> {

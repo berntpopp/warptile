@@ -148,7 +148,7 @@ command fails when `--store` does not exist.
 | `delete` | Retract a callset (`--callset-id`) or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
 | `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, `consequence`-filtered alleles, or a region `summary` (`--min-gq` as in `an`) |
 | `an` | Compute Three-Factor `AC` / `AN_NON_STAR` / `STAR_AC` for every allele at a position (`alleles` array) and cross-technology concordance; `--min-gq 0\|20\|30` filters hom-ref calls |
-| `annotate` | Attach canonical 9-class `ConsequenceClass` annotations (`structural`, `repeat-expansion`, `loss-of-function`, etc.) |
+| `annotate` | Import genes, effects and scores for all alleles from VEP, SnpEff or tables (`--input`), without rewriting genotypes; or attach canonical 9-class `ConsequenceClass` annotations (`structural`, `repeat-expansion`, `loss-of-function`, etc.) |
 | `export` | Export a single callset (`vcf`, `bcf`, `arrow-json`) or the cohort (`vcf`, `bcf`, `arrow-json`, PLINK 2 `pgen`, VCF Zarr `vcz`) |
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes; `--force` also restores the speed of region summaries after a `delete` or `replace` |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
@@ -260,6 +260,23 @@ callsets (`0` for older releases).
   although not with the subject's genotype or name. They are not rewritten. With `--bulk-load`, sites
   that a sample does not carry are kept in one site list per file instead, from which the allele is
   erased. To remove the rest, ingest the others again from a file without the subject.
+
+### Annotation (`annotate --input`)
+
+```bash
+warptile export --store "$STORE" --format vcf --sites-only --output sites.vcf.gz   # give this to VEP or SnpEff
+warptile annotate --store "$STORE" --input sites.vep.vcf.gz --fields gnomADe_AF,CADD_PHRED
+warptile query --store "$STORE" --mode summary --contig chr1 --annotation default --out chr1.tsv
+```
+
+- Reads VEP `CSQ`, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
+  CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
+- Effects are kept per allele and gene, so a loss-of-function effect in one gene never counts for its
+  neighbour. `--transcripts-with MANE_SELECT` leaves out other transcripts.
+- A missing number stays `NA` and is never zero. Alleles that the input lacks are reported and shown as
+  `NA`. `inspect` lists the annotations with the digest of each input and the annotator's versions.
+- Several annotations can exist side by side (`--name`). The format is described in
+  `docs/spec/wann-layer-v1.md`.
 
 ### Association tests (`gwas`)
 

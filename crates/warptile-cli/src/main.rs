@@ -2,11 +2,15 @@
 #![forbid(unsafe_code)]
 
 mod analytics_input;
+mod annotation_input;
+mod annotation_layer;
 mod args;
 mod args_analytics;
+mod args_annotate;
 mod args_export;
 mod bed_qc;
 mod cmd_analytics;
+mod cmd_annotate;
 mod cmd_bench;
 mod cmd_export;
 mod cmd_export_vcz;
@@ -83,7 +87,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Delete(args) => cmd_write::run_delete(&args).await,
         Command::Query(args) => cmd_read::run_query(&args).await,
         Command::An(args) => cmd_read::run_an(&args).await,
-        Command::Annotate(args) => cmd_write::run_annotate(&args).await,
+        Command::Annotate(args) => cmd_annotate::run_annotate(&args).await,
         Command::Export(args) => cmd_export::run_export(&args).await,
         Command::Compact(args) => cmd_write::run_compact(&args).await,
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
