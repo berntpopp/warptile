@@ -10,11 +10,11 @@ use warptile_catalog::{BatchPrsOutput, GwasRegion, PrsOptions};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::analytics_input::parse_prs_weights_tsv;
-use crate::args_analytics::{GwasArgs, PrsArgs};
+use crate::args_analytics::{GwasArgs, GwasFormatArg, PrsArgs};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
-use crate::gwas_table::test_region;
+use crate::gwas_table::{Layout, test_region};
 use crate::store_meta::StoreMeta;
 use crate::traits::Traits;
 
@@ -104,6 +104,16 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     if let Some(filter) = traits.depth_filter(&args.traits, &engine, &meta, modality)? {
         plan.require_depth(filter);
     }
+    let layout = match args.format {
+        GwasFormatArg::GwasSsf if args.out.is_none() || traits.names.len() != 1 => {
+            return Err(CoreError::Codec(
+                "--format gwas-ssf needs --out and one trait".to_owned(),
+            ));
+        }
+        GwasFormatArg::GwasSsf => Layout::Ssf,
+        GwasFormatArg::Tsv if args.traits.case_control => Layout::CaseControl,
+        GwasFormatArg::Tsv => Layout::Quantitative,
+    };
     let output = test_region(
         &engine,
         &mut meta,
@@ -111,9 +121,12 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         region,
         &traits.names,
         args.out.as_deref(),
-        args.traits.case_control,
+        layout,
     )?;
     let mut result = json!({ "sites": output.sites });
+    if layout == Layout::Ssf {
+        set(&mut result, "alleles_in_gwas_ssf", json!(output.written));
+    }
     traits.describe(&mut result);
     if let Some(out_path) = &args.out {
         set(&mut result, "out", json!(out_path.display().to_string()));

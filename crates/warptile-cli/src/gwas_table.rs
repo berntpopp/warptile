@@ -24,6 +24,21 @@ const CASE_CONTROL_HEADER: &str = "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tA
      TEST\tN_CASES\tAC_CASES\tAN_CASES\tMISSING_CASES\tN_CONTROLS\tAC_CONTROLS\tAN_CONTROLS\t\
      MISSING_CONTROLS\tP_MISSING\n";
 
+/// Columns of the GWAS catalog in the order that `GWAS-SSF` prescribes.
+const SSF_HEADER: &str = "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\t\
+     standard_error\teffect_allele_frequency\tp_value\tn\tref_allele\n";
+
+/// Layout of the result table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// All results of quantitative traits.
+    Quantitative,
+    /// All results of case-control traits.
+    CaseControl,
+    /// `GWAS-SSF`, for one trait: alleles with an effect only.
+    Ssf,
+}
+
 /// Sites returned as JSON when no file is written.
 const PREVIEW_LIMIT: usize = 50;
 
@@ -37,6 +52,8 @@ const MIN_WINDOWS_PER_THREAD: usize = 2;
 pub struct GwasOutput {
     /// Tested alleles.
     pub sites: usize,
+    /// Lines in `GWAS-SSF`.
+    pub written: usize,
     /// The first alleles, if no file was written.
     pub preview: Vec<serde_json::Value>,
 }
@@ -44,6 +61,10 @@ pub struct GwasOutput {
 /// Tests every allele of `region` and writes one line per allele and trait to `out_path`,
 /// ascending by position. Undefined statistics are `NA`; `REF` and `ALT` are `.` when the store
 /// does not list the allele.
+///
+/// With [`Layout::Ssf`] the `ALT` allele is the effect allele, and alleles that the format cannot
+/// express are left out: those without statistics, symbolic ones, and those outside of the
+/// chromosomes 1 to 22, X, Y and MT.
 ///
 /// # Errors
 /// Returns query errors and [`CoreError::Storage`] when the file cannot be written.
@@ -54,7 +75,7 @@ pub fn test_region(
     region: GwasRegion,
     traits: &[String],
     out_path: Option<&Path>,
-    case_control: bool,
+    layout: Layout,
 ) -> Result<GwasOutput, CoreError> {
     let mut file = out_path
         .map(|path| Ok::<_, CoreError>((path, OutputFile::create(path)?)))
@@ -75,10 +96,10 @@ pub fn test_region(
     let batch = rayon::current_num_threads().saturating_mul(per_thread);
     let mut output = GwasOutput::default();
     let mut unwritten = vec![Part {
-        text: if case_control {
-            CASE_CONTROL_HEADER.to_owned()
-        } else {
-            HEADER.to_owned()
+        text: match layout {
+            Layout::Quantitative => HEADER.to_owned(),
+            Layout::CaseControl => CASE_CONTROL_HEADER.to_owned(),
+            Layout::Ssf => SSF_HEADER.to_owned(),
         },
         ..Part::default()
     }];
@@ -97,7 +118,9 @@ pub fn test_region(
             let limit = out_path.map_or(PREVIEW_LIMIT, |_| usize::MAX);
             let shown = sites.get(..limit).unwrap_or(&sites);
             for_each_labelled(shown, &labels.window(window)?, |site, alleles| {
-                if out_path.is_some() {
+                if layout == Layout::Ssf {
+                    part.push_ssf(&chrom, alleles, site);
+                } else if out_path.is_some() {
                     part.push_lines(&chrom, alleles, traits, site);
                 } else {
                     part.preview.push(site_json(&chrom, alleles, traits, site));
@@ -119,6 +142,7 @@ pub fn test_region(
         unwritten = parts?;
         for part in &mut unwritten {
             output.sites = output.sites.saturating_add(part.sites);
+            output.written = output.written.saturating_add(part.written);
             output.preview.append(&mut part.preview);
         }
         output.preview.truncate(PREVIEW_LIMIT);
@@ -134,6 +158,8 @@ pub fn test_region(
 #[derive(Default)]
 struct Part {
     sites: usize,
+    /// Lines in `GWAS-SSF`.
+    written: usize,
     text: String,
     preview: Vec<serde_json::Value>,
 }
@@ -169,6 +195,47 @@ impl Part {
             }
             self.text.push('\n');
         }
+    }
+}
+
+/// Number of a chromosome in `GWAS-SSF`.
+fn ssf_chromosome(name: &str) -> Option<u8> {
+    match name.strip_prefix("chr").unwrap_or(name) {
+        "X" => Some(23),
+        "Y" => Some(24),
+        "M" | "MT" => Some(25),
+        number => number.parse().ok().filter(|n| (1..=22).contains(n)),
+    }
+}
+
+impl Part {
+    fn push_ssf(&mut self, chrom: &str, [reference, alt]: Alleles, site: &GwasSite) {
+        let bases = |t: &[u8]| !t.is_empty() && t.iter().all(|b| b"ACGTacgt".contains(b));
+        let Some(r) = site.traits.first() else {
+            return;
+        };
+        let (Some(beta), Some(se), Some(p)) = (r.beta, r.se, r.p_value) else {
+            return;
+        };
+        let Some(chromosome) = ssf_chromosome(chrom) else {
+            return;
+        };
+        if !bases(reference) || !bases(alt) || r.an == 0 {
+            return;
+        }
+        let pos = u64::from(site.pos_0based) + 1;
+        let [reference, alt] = [reference, alt].map(String::from_utf8_lossy);
+        // Formatting into a `String` cannot fail.
+        let _ = write!(self.text, "{chromosome}\t{pos}\t{alt}\t{reference}");
+        #[allow(clippy::cast_precision_loss)]
+        let frequency = r.ac as f64 / r.an as f64;
+        for value in [beta, se, frequency, p] {
+            self.text.push('\t');
+            push_float(&mut self.text, value);
+        }
+        // The other allele is that of the reference genome.
+        let _ = writeln!(self.text, "\t{}\tOA", r.n);
+        self.written = self.written.saturating_add(1);
     }
 }
 

@@ -372,6 +372,22 @@ warptile gene-test --store "$STORE" --traits status --case-control --min-depth 1
 - `gwas --case-control` reports missing genotypes per group and their p-value; `gene-test` leaves out
   alleles by `--min-call-rate` (per group) and `--max-call-rate-difference`.
 
+### Standard formats and run records
+
+```bash
+warptile gwas --store "$STORE" --traits status --case-control --format gwas-ssf --out status.tsv \
+  --run-record status-ro-crate-metadata.json
+warptile export --store "$STORE" --format vrs --reference GRCh38.fa.gz --output alleles.vrs.tsv
+```
+
+- `--run-record FILE` works with every command. It writes version, all options including defaults, the
+  status, and size and SHA-256 of the input and output files as an `RO-Crate` (Process Run Crate 0.5). It
+  leaves out directories, the location of the store, and who ran it.
+- `gwas --format gwas-ssf` writes the format of the GWAS catalog, for one trait. The effect allele is `ALT`.
+- `export --format vrs` writes GA4GH `VRS` 2.0 identifiers, equal to those of the reference library
+  `ga4gh.vrs`. It needs the genome, because an insertion or deletion in a repeat has one identifier however
+  it is written. Alleles whose `REF` differs from the genome get none and are counted.
+
 ### Gene tests (`gene-test`)
 
 ```bash

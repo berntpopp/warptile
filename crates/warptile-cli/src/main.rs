@@ -16,6 +16,7 @@ mod cmd_bench;
 mod cmd_coverage;
 mod cmd_export;
 mod cmd_export_vcz;
+mod cmd_export_vrs;
 mod cmd_gene_test;
 mod cmd_ingest;
 mod cmd_read;
@@ -32,6 +33,7 @@ mod gwas_table;
 mod ingest_plan;
 mod layer_file;
 mod output;
+mod run_record;
 mod site_lists;
 mod store_lock;
 mod store_meta;
@@ -49,15 +51,21 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::process::ExitCode;
 
-use clap::Parser as _;
+use clap::{CommandFactory as _, FromArgMatches as _};
 use tracing_subscriber::EnvFilter;
 use warptile_core::CoreError;
 
 use crate::args::{Cli, Command};
+use crate::run_record::RunRecord;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let definition = Cli::command();
+    let matches = definition.clone().get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
     init_tracing(cli.verbose);
     // `--output -` owns standard output, so the JSON status moves to standard error.
     let status_to_stderr = match &cli.command {
@@ -70,7 +78,16 @@ async fn main() -> ExitCode {
         _ => false,
     };
 
-    match dispatch(cli.command).await {
+    let record = cli.run_record.clone();
+    let record = record.map(|path| RunRecord::start(path, &definition, &matches));
+    let result = match record.transpose() {
+        Ok(record) => dispatch(cli.command).await.and_then(|status| {
+            record.map_or(Ok(()), |r| r.finish(&status))?;
+            Ok(status)
+        }),
+        Err(err) => Err(err),
+    };
+    match result {
         Ok(value) => match serde_json::to_string_pretty(&value) {
             Ok(text) if status_to_stderr => {
                 eprintln!("{text}");

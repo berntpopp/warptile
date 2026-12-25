@@ -13,6 +13,7 @@ pub mod popgen;
 pub mod records;
 pub mod traits;
 pub mod vcf45;
+pub mod vrs;
 pub mod wire;
 
 pub use allele::{

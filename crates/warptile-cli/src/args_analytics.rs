@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 
 use crate::args::{ModalityArg, StoreAccessArgs};
 
@@ -81,6 +81,15 @@ pub struct TraitArgs {
     pub categorical: Vec<String>,
 }
 
+/// Layout of the result table of `warptile gwas`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GwasFormatArg {
+    /// One line per allele and trait with all results.
+    Tsv,
+    /// `GWAS-SSF` of the GWAS catalog.
+    GwasSsf,
+}
+
 /// Arguments for `warptile gwas` (regression of each trait on each allele).
 #[derive(Debug, Args)]
 pub struct GwasArgs {
@@ -103,6 +112,10 @@ pub struct GwasArgs {
     /// that called it).
     #[arg(long, value_enum)]
     pub modality: Option<ModalityArg>,
+    /// Layout of `--out`: all results, or `GWAS-SSF`, the format of the GWAS catalog, for one trait.
+    /// It has the alleles with an effect, which is the log odds ratio with `--case-control`.
+    #[arg(long, value_enum, default_value_t = GwasFormatArg::Tsv)]
+    pub format: GwasFormatArg,
     /// Optional TSV output file path: one line per allele and trait with N, AC, AN, BETA, SE,
     /// `T_STAT` and P (1-based `POS`), and with `--case-control` the counts of each group.
     #[arg(long, visible_alias = "output")]

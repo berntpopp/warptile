@@ -433,6 +433,41 @@ fn case_control_gwas_equals_plink2_firth() {
         assert!((0.0..=1.0).contains(&number(of("P_MISSING"))));
         assert!(missing > 0.0 || of("P_MISSING") == "1");
     }
+
+    // The format of the GWAS catalog holds the same numbers.
+    run_warptile(
+        &[
+            &["gwas"][..],
+            &common,
+            &inputs,
+            &options,
+            &["--format", "gwas-ssf"],
+        ]
+        .concat(),
+    );
+    let ssf = table(&out);
+    assert_eq!(
+        ssf[0][..4],
+        [
+            "chromosome",
+            "base_pair_location",
+            "effect_allele",
+            "other_allele"
+        ]
+    );
+    let tested: Vec<_> = ours[1..]
+        .iter()
+        .filter(|o| o[column("P")] != "NA")
+        .collect();
+    assert_eq!(ssf.len(), tested.len() + 1);
+    for (s, o) in ssf[1..].iter().zip(tested) {
+        let of = |name: &str| o[column(name)].as_str();
+        let same = ["POS", "ALT", "REF", "BETA", "SE"].map(of);
+        assert_eq!([&s[1], &s[2], &s[3], &s[4], &s[5]], same);
+        let frequency = number(of("AC")) / number(of("AN"));
+        assert!((number(&s[6]) - frequency).abs() < 1e-12);
+        assert_eq!([&s[0], &s[7], &s[8], &s[9]], ["1", of("P"), of("N"), "OA"]);
+    }
 }
 
 /// `0/0` with `GQ=0` counts by default, is left out on request, and a store without qualities

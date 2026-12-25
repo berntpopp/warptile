@@ -20,6 +20,7 @@ use warptile_io::{
 
 use crate::args_export::{ExportArgs, ExportFormatArg};
 use crate::cmd_export_vcz::run_export_vcz;
+use crate::cmd_export_vrs::export_vrs;
 use crate::cmd_write::open_store_for_read;
 use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query};
 use crate::count_basis::{state_basis, warn_about_basis};
@@ -62,6 +63,7 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
         (ExportFormatArg::Vcf | ExportFormatArg::Bcf, None) => export_cohort(&engine, &meta, args),
         (ExportFormatArg::ArrowJson, _) => export_arrow_json(&engine, &meta, cryptor, args).await,
         (ExportFormatArg::Pgen, _) => export_pgen(&engine, &meta, args),
+        (ExportFormatArg::Vrs, _) => export_vrs(&meta, args),
         (ExportFormatArg::Vcz, _) => run_export_vcz(&engine, &meta, args),
     }?;
     state_basis(&engine, &mut status);
@@ -74,14 +76,16 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
     let vcf = matches!(format, ExportFormatArg::Vcf | ExportFormatArg::Bcf);
     let arrow = format == ExportFormatArg::ArrowJson;
     let vcz = format == ExportFormatArg::Vcz;
+    let vrs = format == ExportFormatArg::Vrs;
     let ignored = [
         ("--callset-id", args.callset_id.is_some(), vcf || arrow),
         ("--sites-only", args.sites_only, vcf),
-        ("--samples", !args.samples.is_empty(), !arrow),
+        ("--samples", !args.samples.is_empty(), !arrow && !vrs),
+        ("--reference", args.reference.is_some(), vrs),
         ("--consequence", !args.consequence.is_empty(), arrow),
         ("--fields", !args.fields.is_empty(), arrow),
         ("--bitround", args.bitround.is_some(), vcz),
-        ("--output -", is_stdout(&args.output), vcf || arrow),
+        ("--output -", is_stdout(&args.output), vcf || arrow || vrs),
     ];
     for (option, given, supported) in ignored {
         if given && !supported {
@@ -93,6 +97,7 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
                     ExportFormatArg::ArrowJson => "arrow-json",
                     ExportFormatArg::Pgen => "pgen",
                     ExportFormatArg::Vcz => "vcz",
+                    ExportFormatArg::Vrs => "vrs",
                 }
             )));
         }

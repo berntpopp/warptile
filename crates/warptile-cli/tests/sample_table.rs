@@ -216,3 +216,38 @@ fn attributes_go_with_the_subject() {
     let file = fs::read_to_string(store.path("store/warptile_meta/samples.json")).unwrap();
     assert!(!file.contains("secret-status") && file.contains("other"));
 }
+
+#[test]
+fn a_run_record_names_what_was_used_and_no_path() {
+    let store = Store::new();
+    let input = store.write("all.tsv", &attributes());
+    let record = store.path("samples-ro-crate-metadata.json");
+    let record = record.to_str().unwrap();
+    store.run("samples", &["--input", &input, "--run-record", record]);
+    let out = store.path("gwas.tsv");
+    let gwas = store.path("gwas-ro-crate-metadata.json");
+    let options = ["--traits", "depth", "--out", out.to_str().unwrap()];
+    let options = [&options[..], &["--run-record", gwas.to_str().unwrap()]].concat();
+    store.run("gwas", &options);
+    for (record, action, file) in [
+        (record, "object", "all.tsv"),
+        (gwas.to_str().unwrap(), "result", "gwas.tsv"),
+    ] {
+        let text = fs::read_to_string(record).unwrap();
+        assert!(!text.contains(store.dir.path().to_str().unwrap()), "{text}");
+        let json: Value = serde_json::from_str(&text).unwrap();
+        let graph = json["@graph"].as_array().unwrap();
+        let entity = |id: &str| graph.iter().find(|e| e["@id"] == id).unwrap();
+        let size = fs::metadata(store.path(file)).unwrap().len().to_string();
+        assert_eq!(entity(file)["contentSize"], size);
+        assert_eq!(entity(file)["sha256"].as_str().unwrap().len(), 64);
+        let links = entity("#run")[action].as_array().unwrap();
+        assert!(links.contains(&json!({ "@id": file })), "{links:?}");
+    }
+    let text = fs::read_to_string(&gwas).unwrap();
+    // Defaults are recorded too.
+    assert!(
+        text.contains("\"--format\"") && text.contains("\"tsv\""),
+        "{text}"
+    );
+}

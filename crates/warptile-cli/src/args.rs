@@ -18,6 +18,11 @@ pub struct Cli {
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     pub verbose: u8,
 
+    /// Write a record of the run to this file: version, options, and size and SHA-256 of the input
+    /// and output files, as `RO-Crate` metadata (Process Run Crate).
+    #[arg(long, value_name = "FILE", global = true)]
+    pub run_record: Option<PathBuf>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Command,
