@@ -12,9 +12,13 @@ use warptile_core::{
 };
 
 use crate::analytics::u64_to_f64;
-use crate::analytics_case_control::{CaseControlCounts, CaseControlModel, NullCache};
+use crate::analytics_case_control::{
+    CaseControlCounts, CaseControlModel, NullCache, Trait, TraitKind,
+};
 use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
-use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site, map_windows_in_order};
+use crate::analytics_sites::{
+    SiteGenotypes, SubjectIndex, expected_copies, for_each_site, map_windows_in_order,
+};
 use crate::analytics_stats::RegressionSums;
 use crate::engine::WarptileEngine;
 use crate::query_window::{RegionRequest, windows_in_range};
@@ -83,7 +87,7 @@ pub struct GwasRegion {
 }
 
 impl GwasRegion {
-    fn range(&self) -> Range<u32> {
+    pub(crate) fn range(&self) -> Range<u32> {
         self.start_0based.unwrap_or(0)..self.end_0based_excl.unwrap_or(u32::MAX)
     }
 }
@@ -99,6 +103,8 @@ enum Model {
     Simple(Vec<TraitColumn>),
     Adjusted(Box<AdjustedModel>),
     CaseControl(CaseControlModel),
+    /// Quantitative traits, which can account for relatives.
+    Related(CaseControlModel),
 }
 
 impl GwasPlan {
@@ -108,7 +114,17 @@ impl GwasPlan {
         match &self.model {
             Model::Simple(_) => &[],
             Model::Adjusted(model) => &model.constant_covariates,
-            Model::CaseControl(model) => &model.constant_covariates,
+            Model::CaseControl(model) | Model::Related(model) => &model.constant_covariates,
+        }
+    }
+
+    /// Traits whose model can account for relatives.
+    pub(crate) fn traits_mut(&mut self) -> Result<&mut [Trait], CoreError> {
+        match &mut self.model {
+            Model::CaseControl(model) | Model::Related(model) => Ok(&mut model.traits),
+            Model::Simple(_) | Model::Adjusted(_) => Err(CoreError::Codec(
+                "this plan cannot account for relatives".to_owned(),
+            )),
         }
     }
 
@@ -116,7 +132,7 @@ impl GwasPlan {
         let traits = match &self.model {
             Model::Simple(traits) => traits.len(),
             Model::Adjusted(model) => model.n_traits(),
-            Model::CaseControl(model) => model.n_traits(),
+            Model::CaseControl(model) | Model::Related(model) => model.n_traits(),
         };
         traits == 0 || self.index.subjects.is_empty()
     }
@@ -124,12 +140,14 @@ impl GwasPlan {
     fn regress(
         &self,
         site: &SiteGenotypes,
+        copies: impl Fn(u32) -> u8,
         cache: &mut NullCache,
     ) -> (Vec<GwasTraitResult>, Vec<CaseControlCounts>) {
         match &self.model {
             Model::Simple(traits) => (traits.iter().map(|t| t.regress(site)).collect(), Vec::new()),
             Model::Adjusted(model) => (model.regress(site), Vec::new()),
-            Model::CaseControl(model) => model.regress(site, cache),
+            Model::CaseControl(model) => model.regress(site, copies, cache),
+            Model::Related(model) => (model.regress(site, copies, cache).0, Vec::new()),
         }
     }
 }
@@ -254,11 +272,33 @@ impl WarptileEngine {
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError> {
         let index = SubjectIndex::live(self, modality)?;
-        let model = CaseControlModel::new(phenotypes, covariates, index.subjects.len())?;
+        let kind = TraitKind::CaseControl;
+        let model = CaseControlModel::new(kind, phenotypes, covariates, index.subjects.len())?;
         Ok(GwasPlan {
             index,
             modality,
             model: Model::CaseControl(model),
+        })
+    }
+
+    /// Prepares the same test of quantitative traits as [`Self::gwas_plan`] for
+    /// [`GwasPlan::correct_for_relatives`].
+    ///
+    /// # Errors
+    /// Same as [`Self::gwas_plan`].
+    pub fn related_plan(
+        &self,
+        phenotypes: &[Vec<Option<f64>>],
+        covariates: Option<&GwasCovariates>,
+        modality: Option<ModalitySlot>,
+    ) -> Result<GwasPlan, CoreError> {
+        let index = SubjectIndex::live(self, modality)?;
+        let kind = TraitKind::Quantitative;
+        let model = CaseControlModel::new(kind, phenotypes, covariates, index.subjects.len())?;
+        Ok(GwasPlan {
+            index,
+            modality,
+            model: Model::Related(model),
         })
     }
 
@@ -298,26 +338,26 @@ impl WarptileEngine {
             only: plan.modality,
             alleles: None,
         };
+        let ctx = self.query_context();
         self.leaving_tile_cache(window, || {
-            for_each_site(
-                self.query_context(),
-                &plan.index,
-                window,
-                &request,
-                |site| {
-                    if let Some(allele_uid) = site.uid {
-                        let (traits, case_control) = plan.regress(site, &mut cache);
-                        out.push(GwasSite {
-                            contig: window.contig,
-                            pos_0based: site.pos,
-                            allele_uid,
-                            traits,
-                            case_control,
-                        });
-                    }
-                    Ok(())
-                },
-            )
+            for_each_site(ctx, &plan.index, window, &request, |site| {
+                if let Some(allele_uid) = site.uid {
+                    let copies = |subject: u32| {
+                        let subject = usize::try_from(subject).ok();
+                        let subject = subject.and_then(|s| plan.index.subjects.get(s));
+                        subject.map_or(0, |s| expected_copies(ctx, window, site.pos, *s))
+                    };
+                    let (traits, case_control) = plan.regress(site, copies, &mut cache);
+                    out.push(GwasSite {
+                        contig: window.contig,
+                        pos_0based: site.pos,
+                        allele_uid,
+                        traits,
+                        case_control,
+                    });
+                }
+                Ok(())
+            })
         })?;
         Ok(out)
     }

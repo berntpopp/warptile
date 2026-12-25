@@ -79,6 +79,15 @@ pub struct TraitArgs {
     /// Covariates to treat as categories although their values are numbers.
     #[arg(long, value_delimiter = ',')]
     pub categorical: Vec<String>,
+    /// Account for relatives: the table of `warptile relatedness --out` or of `plink2
+    /// --make-king-table`. Every trait gets a mixed model with their kinship. Pairs that are not in
+    /// the table count as unrelated.
+    #[arg(long, value_name = "FILE")]
+    pub related: Option<PathBuf>,
+    /// Use only the samples named in this file, one per line, such as those of `warptile relatedness
+    /// --unrelated`.
+    #[arg(long, value_name = "FILE")]
+    pub keep: Option<PathBuf>,
 }
 
 /// Layout of the result table of `warptile gwas`.

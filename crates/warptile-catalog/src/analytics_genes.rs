@@ -22,8 +22,8 @@ use warptile_core::{AlleleUid, CoreError, ModalitySlot, PrecedenceOrder, Variant
 use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::{CaseControlTest, Trait, TraitKind, fit_traits};
 use crate::analytics_covariates::GwasCovariates;
-use crate::analytics_linalg::{MAX_INFLATION, dot, solve_lower};
-use crate::analytics_null::{Null, taking_part};
+use crate::analytics_linalg::dot;
+use crate::analytics_null::Null;
 use crate::analytics_quadratic::{mixture_tail, symmetric_eigenvalues};
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::analytics_stats::{chi_square_1_tail, slope_of};
@@ -63,7 +63,7 @@ impl Default for GeneTestOptions {
 pub struct GenePlan {
     pub(crate) index: SubjectIndex,
     modality: Option<ModalitySlot>,
-    traits: Vec<Trait>,
+    pub(crate) traits: Vec<Trait>,
     /// Per trait, the covariates left out because all its subjects share one value.
     pub constant_covariates: Vec<Vec<String>>,
 }
@@ -324,13 +324,7 @@ impl<'a> Fitted<'a> {
         let refitted = if excluded.is_empty() {
             None
         } else {
-            let part = taking_part(&of.y, &excluded);
-            let start = &of.null.coefficients;
-            Some(match of.kind {
-                TraitKind::CaseControl => Null::fit(&of.y, &of.rows, start, &part)
-                    .or_else(|| Null::unfitted(&of.y, &of.rows, start, &part))?,
-                TraitKind::Quantitative => Null::linear(&of.y, &of.rows, of.width, &part)?,
-            })
+            Some(of.null_without(&excluded)?)
         };
         let mut out = Self {
             of,
@@ -349,9 +343,17 @@ impl<'a> Fitted<'a> {
         }
         out.groups = groups;
         if of.kind == TraitKind::Quantitative {
-            let squares = dot(&out.null().residual, &out.null().residual);
-            out.dispersion = squares / out.freedom(0)?;
-            let fourth: f64 = out.null().residual.iter().map(|r| r.powi(4)).sum();
+            let null = out.null();
+            let dispersion = null.squares() / out.freedom(0)?;
+            // The variance of a residual is in proportion to the precision.
+            let residuals = null.residual.iter().zip(null.precisions());
+            let parts = residuals.filter(|(_, precision)| **precision > 0.0);
+            let (mut squares, mut fourth) = (0.0, 0.0);
+            for (r, precision) in parts {
+                squares += r * r / precision;
+                fourth += (r * r / precision).powi(2);
+            }
+            out.dispersion = dispersion;
             let n = u64_to_f64(out.groups.iter().sum());
             out.kurtosis = n * fourth / (squares * squares) - 3.0;
         }
@@ -417,27 +419,12 @@ impl<'a> Fitted<'a> {
     /// Tests one column. `None` if it is constant or explained by the covariates.
     fn marker(&self, entries: Vec<(usize, f64)>, frequency: f64, firth: bool) -> Option<Marker> {
         let null = self.null();
-        let (mut score, mut total) = (0.0, 0.0);
-        let mut along = vec![0.0; self.of.width];
-        for &(s, dosage) in &entries {
-            let weighted = null.weight.get(s)? * dosage;
-            score += null.residual.get(s)? * dosage;
-            total += weighted * dosage;
-            for (sum, x) in along.iter_mut().zip(self.of.row(s)) {
-                *sum += weighted * x;
-            }
-        }
-        let explained = solve_lower(&null.lower, &along);
-        let variance = total - dot(&explained, &explained);
-        let first = explained.first().copied().unwrap_or(0.0);
-        let centred = total - first * first;
-        if variance.is_nan() || variance <= 1e-9 * total || variance * MAX_INFLATION < centred {
-            return None;
-        }
+        let found = null.project(&entries, &self.of.rows)?;
+        let (score, variance) = (found.score, found.variance()?);
         let mut out = Marker {
             frequency,
             score,
-            explained,
+            explained: found.explained,
             p: chi_square_1_tail(score * score / variance),
             effect: (score / variance, variance.sqrt().recip()),
             correction: 1.0,
@@ -445,7 +432,7 @@ impl<'a> Fitted<'a> {
         };
         match self.of.kind {
             TraitKind::Quantitative => {
-                let left = dot(&null.residual, &null.residual);
+                let left = null.squares();
                 let slope = slope_of(variance, score, left, self.freedom(1)?);
                 (out.p, out.effect) = (slope.p, (slope.beta, slope.se));
             }
@@ -572,20 +559,23 @@ impl<'a> Fitted<'a> {
         // residual times the square of its coefficient.
         let mut excess = 0.0;
         for subject in entries.chunk_by(|a, b| a.0 == b.0) {
-            let weight = *self.null().weight.get(subject.first()?.0)?;
+            let id = subject.first()?.0;
+            let null = self.null();
+            let (weight, precision) = (*null.weight.get(id)?, null.precision(id)?);
             let coefficient: f64 = subject.iter().map(|e| e.2 * e.2).sum();
             let cumulant = match self.of.kind {
                 TraitKind::CaseControl => weight * 6.0_f64.mul_add(-weight, 1.0),
-                TraitKind::Quantitative => self.kurtosis,
+                TraitKind::Quantitative => self.kurtosis * precision * precision,
             };
             excess += cumulant * coefficient * coefficient;
             for (i, (_, column, a)) in subject.iter().enumerate() {
                 let line = covariance.get_mut(*column)?;
                 for (_, other, b) in subject.iter().take(i.saturating_add(1)) {
-                    *line.get_mut(*other)? += weight * a * b;
+                    *line.get_mut(*other)? += precision * a * b;
                 }
             }
         }
+        self.null().add_relatives(&entries, &mut covariance);
         let scores = markers.iter().zip(weights).map(|(m, w)| w * m.score);
         let statistic = scores.map(|s| s * s).sum::<f64>() / self.dispersion;
         let eigenvalues = symmetric_eigenvalues(covariance)?;

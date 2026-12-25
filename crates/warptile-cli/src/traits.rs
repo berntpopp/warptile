@@ -2,14 +2,15 @@
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{DepthFilter, GwasCovariates, WarptileEngine};
+use warptile_catalog::{DepthFilter, GwasCovariates, RelatedPair, RelativesReport, WarptileEngine};
 use warptile_core::{CoreError, ModalitySlot};
 
 use crate::args_analytics::TraitArgs;
 use crate::cmd_analytics::set;
 use crate::cmd_coverage::depth_filter;
+use crate::relatives_input::{read_keep, read_pairs};
 use crate::store_meta::StoreMeta;
-use crate::subject_table::{Covariate, SubjectTable, TableKind, read_text};
+use crate::subject_table::{Covariate, SampleLookup, SubjectTable, TableKind, read_text};
 
 /// Excess kurtosis above which a trait gets a warning, that of the Laplace distribution.
 const HEAVY_TAILS: f64 = 3.0;
@@ -22,10 +23,19 @@ pub struct Traits {
     pub columns: Vec<Vec<Option<f64>>>,
     /// Covariates.
     pub covariates: Option<GwasCovariates>,
+    /// Pairs of relatives, if they are to be accounted for.
+    pub related: Option<Vec<RelatedPair>>,
     report: Vec<(&'static str, serde_json::Value)>,
 }
 
 impl Traits {
+    /// Adds how the models account for relatives, one per trait, to the status.
+    pub fn report_relatives(&mut self, reports: &[RelativesReport]) {
+        let pairs = self.related.as_ref().map(Vec::len);
+        self.report.push(("related_pairs", json!(pairs)));
+        self.report.push(("relatives", json!(reports)));
+    }
+
     /// Reads the files that `args` names.
     ///
     /// # Errors
@@ -50,8 +60,14 @@ impl Traits {
                 code_words(column);
             }
         }
+        let lookup = SampleLookup::new(meta, &live_subjects);
+        let related = args.related.as_deref();
+        let related = related.map(|path| read_pairs(path, &lookup, &live_subjects));
         let names = table.names.clone();
         let mut columns = table.numbers()?;
+        if let Some(path) = &args.keep {
+            keep_only(&read_keep(path, &lookup, &live_subjects)?, &mut columns);
+        }
         if args.case_control {
             for (name, column) in names.iter().zip(&mut columns) {
                 code_as_zero_and_one(name, column)?;
@@ -125,6 +141,7 @@ impl Traits {
             names,
             columns,
             covariates,
+            related: related.transpose()?,
             report,
         })
     }
@@ -202,6 +219,15 @@ fn refuse_one_sided(
         }
     }
     Ok(())
+}
+
+/// Removes the values of the other subjects.
+fn keep_only(kept: &[bool], columns: &mut [Vec<Option<f64>>]) {
+    for column in columns {
+        for (value, _) in column.iter_mut().zip(kept).filter(|(_, kept)| !**kept) {
+            *value = None;
+        }
+    }
 }
 
 /// Replaces `case` and `control` by 1 and 0.

@@ -6,6 +6,7 @@ use crate::analytics_firth::{logistic, softplus};
 use crate::analytics_linalg::{
     cholesky, dot, inverse_from_factor, quadratic_form, solve_lower, solve_lower_transposed,
 };
+use crate::analytics_relatives::Precision;
 
 const MAX_ITERATIONS: usize = 100;
 
@@ -26,6 +27,8 @@ pub(crate) struct Null {
     pub(crate) fitted: bool,
     /// Made when first needed.
     pub(crate) penalty: OnceLock<Penalty>,
+    /// In a cohort with relatives, how the trait varies together between them.
+    pub(crate) relatives: Option<Box<Precision>>,
 }
 
 /// First derivative of Firth's penalty for the covariates alone.
@@ -47,18 +50,25 @@ pub(crate) fn taking_part(y: &[f64], excluded: &[u32]) -> Vec<bool> {
         .collect()
 }
 
+fn offset_of(offset: Option<&[f64]>, subject: usize) -> f64 {
+    offset.and_then(|o| o.get(subject)).copied().unwrap_or(0.0)
+}
+
 impl Null {
-    /// Newton's method from `start`. `None` if there is no finite maximum.
+    /// Newton's method from `start`, with a known part `offset` of the linear predictor of each
+    /// subject. `None` if there is no finite maximum.
     pub(crate) fn fit(
         y: &[f64],
         rows: &[f64],
+        offset: Option<&[f64]>,
         start: &[f64],
         taking_part: &[bool],
     ) -> Option<Self> {
         let width = start.len();
         let subjects = || {
             let all = rows.chunks_exact(width).zip(y).zip(taking_part);
-            all.filter(|(_, part)| **part).map(|(subject, _)| subject)
+            let all = all.enumerate().filter(|(_, (_, part))| **part);
+            all.map(|(s, (subject, _))| (subject, offset_of(offset, s)))
         };
         let mut coefficients = start.to_vec();
         let mut previous = f64::NEG_INFINITY;
@@ -67,8 +77,8 @@ impl Null {
             let mut gradient = vec![0.0; width];
             let mut information: Vec<Vec<f64>> = (1..=width).map(|len| vec![0.0; len]).collect();
             let (mut likelihood, mut weights) = (0.0, 0.0);
-            for (row, &y) in subjects() {
-                let eta = dot(row, &coefficients);
+            for ((row, &y), offset) in subjects() {
+                let eta = dot(row, &coefficients) + offset;
                 let mu = logistic(eta);
                 let weight = mu * (1.0 - mu);
                 weights += weight;
@@ -93,7 +103,7 @@ impl Null {
             let lower = cholesky(&information, 1e-8 * weights)?;
             step = solve_lower_transposed(&lower, &solve_lower(&lower, &gradient));
             if step.iter().all(|s| s.abs() < 1e-9) {
-                let mut out = Self::at(coefficients, y, rows, taking_part);
+                let mut out = Self::at(coefficients, y, rows, offset, taking_part);
                 (out.information, out.lower, out.fitted) = (information, lower, true);
                 return Some(out);
             }
@@ -129,7 +139,7 @@ impl Null {
         }
         let lower = cholesky(&information, (1e-8 * n).max(f64::MIN_POSITIVE))?;
         let coefficients = solve_lower_transposed(&lower, &solve_lower(&lower, &products));
-        let mut out = Self::at(coefficients, y, rows, taking_part);
+        let mut out = Self::at(coefficients, y, rows, None, taking_part);
         let subjects = y.iter().zip(&out.eta);
         let values = subjects.zip(out.residual.iter_mut().zip(&mut out.weight));
         for ((y, eta), (residual, weight)) in values.filter(|((_, eta), _)| !eta.is_nan()) {
@@ -146,7 +156,7 @@ impl Null {
         start: &[f64],
         taking_part: &[bool],
     ) -> Option<Self> {
-        let mut out = Self::at(start.to_vec(), y, rows, taking_part);
+        let mut out = Self::at(start.to_vec(), y, rows, None, taking_part);
         out.information = (1..=start.len()).map(|len| vec![0.0; len]).collect();
         for (row, weight) in rows.chunks_exact(start.len()).zip(&out.weight) {
             for (line, x) in out.information.iter_mut().zip(row) {
@@ -160,13 +170,20 @@ impl Null {
     }
 
     /// Values per subject, without the information.
-    fn at(coefficients: Vec<f64>, y: &[f64], rows: &[f64], taking_part: &[bool]) -> Self {
+    pub(crate) fn at(
+        coefficients: Vec<f64>,
+        y: &[f64],
+        rows: &[f64],
+        offset: Option<&[f64]>,
+        taking_part: &[bool],
+    ) -> Self {
         let mut out = Self {
             eta: vec![f64::NAN; y.len()],
             residual: vec![0.0; y.len()],
             weight: vec![0.0; y.len()],
             fitted: false,
             penalty: OnceLock::new(),
+            relatives: None,
             coefficients,
             information: Vec::new(),
             lower: Vec::new(),
@@ -174,11 +191,12 @@ impl Null {
         let values = out.eta.iter_mut().zip(&mut out.residual);
         let values = values.zip(&mut out.weight);
         let subjects = rows.chunks_exact(out.coefficients.len()).zip(y);
-        for (((row, y), part), ((eta, residual), weight)) in subjects.zip(taking_part).zip(values) {
+        let subjects = subjects.zip(taking_part).zip(values).enumerate();
+        for (s, (((row, y), part), ((eta, residual), weight))) in subjects {
             if !part {
                 continue;
             }
-            *eta = dot(row, &out.coefficients);
+            *eta = dot(row, &out.coefficients) + offset_of(offset, s);
             let mu = logistic(*eta);
             *residual = y - mu;
             *weight = mu * (1.0 - mu);

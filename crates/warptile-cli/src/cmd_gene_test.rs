@@ -97,6 +97,10 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     };
     let covariates = traits.covariates.as_ref();
     let mut plan = engine.gene_plan(kind, &traits.columns, covariates, modality)?;
+    if let Some(pairs) = &traits.related {
+        let reports = plan.correct_for_relatives(pairs)?;
+        traits.report_relatives(&reports);
+    }
     traits.report_constant(&plan.constant_covariates);
     if let Some(filter) = traits.depth_filter(&args.traits, &engine, &meta, modality)? {
         plan.require_depth(filter);

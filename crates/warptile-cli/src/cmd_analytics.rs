@@ -97,9 +97,15 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let covariates = traits.covariates.as_ref();
     let mut plan = if args.traits.case_control {
         engine.case_control_plan(&traits.columns, covariates, modality)?
+    } else if traits.related.is_some() {
+        engine.related_plan(&traits.columns, covariates, modality)?
     } else {
         engine.gwas_plan(&traits.columns, covariates, modality)?
     };
+    if let Some(pairs) = &traits.related {
+        let reports = plan.correct_for_relatives(pairs)?;
+        traits.report_relatives(&reports);
+    }
     traits.report_constant(plan.constant_covariates());
     if let Some(filter) = traits.depth_filter(&args.traits, &engine, &meta, modality)? {
         plan.require_depth(filter);

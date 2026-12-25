@@ -68,6 +68,7 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 tempfile = "3.20"
 zeroize = "1.9"
 rayon = "1.12"
+fearless_simd = "1.4"
 getrandom = "0.4"
 fastrand = "2.5"
 mimalloc = "3.7.3"

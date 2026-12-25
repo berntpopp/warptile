@@ -8,6 +8,7 @@ mod args;
 mod args_analytics;
 mod args_annotate;
 mod args_export;
+mod args_relatedness;
 mod bed_qc;
 mod bigwig;
 mod cmd_analytics;
@@ -20,6 +21,7 @@ mod cmd_export_vrs;
 mod cmd_gene_test;
 mod cmd_ingest;
 mod cmd_read;
+mod cmd_relatedness;
 mod cmd_replace;
 mod cmd_samples;
 mod cmd_write;
@@ -33,6 +35,8 @@ mod gwas_table;
 mod ingest_plan;
 mod layer_file;
 mod output;
+mod pedigree;
+mod relatives_input;
 mod run_record;
 mod site_lists;
 mod store_lock;
@@ -70,6 +74,7 @@ async fn main() -> ExitCode {
     // `--output -` owns standard output, so the JSON status moves to standard error.
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
+        Command::Relatedness(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -126,6 +131,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
+        Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
     }
 }

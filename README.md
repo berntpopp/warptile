@@ -129,7 +129,7 @@ flowchart TB
 | `warptile-io` | `noodles` VCFv4.2–v4.5 / GVCF (`<NON_REF>`/`<*>`, haploid `PL`, `LAA=.`, `0/0` collapsing, symbolic SV `StructuralClaim`) / BCFv2.2 I/O, streaming bidirected per-contig `rGFA` & `-`-strand `GAF`, `8,192`-row streaming Arrow `RecordBatchReader`, C++ `plink2`-conformant `.pgen` (`vrtype` `{0, 4, 6, 7}`) |
 | `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all 13 subcommands |
 
-## CLI Quickstart (13 Subcommands)
+## CLI Quickstart (17 Subcommands)
 
 Run `cargo run -p warptile-cli -- <subcommand> --help` for full option details.
 All store subcommands encrypt `.warp` capsules by default with `<store>/warptile_meta/keyring.wkey`
@@ -326,7 +326,7 @@ the model is a logistic regression:
   without a genotype. `P_MISSING` is Fisher's exact test of missing genotypes against the trait.
   A small value means that the groups were not sequenced equally well at the site, so its association
   can be an artefact.
-- The samples must be unrelated: there is no correction for relatives.
+- Relatives need a correction, see [Relatives](#relatives-relatedness).
 
 `--min-gq 20` (or `30`) treats homozygous-reference calls of lower quality as missing. Consider it for
 gVCF input: some callers write `0/0` with `GQ=0` where no read covers the site, and by default such a
@@ -335,6 +335,35 @@ the option is an error.
 
 Extreme values of a quantitative trait make p-values of rare alleles far too small. Warptile warns about
 such traits; `--rank-normalize` replaces the values by normal quantiles of their ranks.
+
+### Relatives (`relatedness`)
+
+```bash
+warptile relatedness --store "$STORE" --out related.tsv --unrelated keep.txt --pedigree family.ped
+warptile gwas --store "$STORE" --phenotypes traits.tsv --related related.tsv --out gwas.tsv   # keeps everybody
+warptile gwas --store "$STORE" --phenotypes traits.tsv --keep keep.txt --out gwas.tsv         # one per family
+```
+
+`relatedness` calculates the kinship of all pairs with the robust KING estimator. The counts and the
+kinship equal `plink2 --make-king-table` on the same positions. These are positions on autosomes with one
+alternative allele, `--min-maf` 0.01 and `--min-call-rate` 0.95, thinned evenly to 500,000.
+
+- `RELATION` is `duplicate` (or identical twin), `parent_child`, `siblings`, `second_degree` or
+  `third_degree`. Data of a few chromosomes, or of small panels, cannot tell distant relatives from
+  unrelated people; a warning says so.
+- `--unrelated` writes a large set of samples of which no two are related.
+- `--pedigree` lists the pairs whose stated relationship differs. This finds swapped samples.
+
+With `--related`, `gwas` and `gene-test` fit a mixed model per trait: relatives share a polygenic effect
+in proportion to their kinship. The status has its share of the variance (`polygenic_share`).
+
+- Quantitative traits: restricted maximum likelihood, then generalised least squares with a t-test.
+- Case-control: the logistic mixed model of `GMMAT` (penalised quasi-likelihood), with Firth's
+  regression as without relatives. The model is known to underestimate `polygenic_share` for such traits,
+  which are often better served by `--keep` if a family has several cases.
+- Missing genotypes count as the mean dosage.
+- Only the listed pairs are related. Different ancestry is not corrected: add principal components as
+  covariates. A group of relatives has at most 2,000 people.
 
 ### Sample table (`samples`)
 
