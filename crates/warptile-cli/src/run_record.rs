@@ -29,7 +29,7 @@ const LOCATIONS: [&str; 5] = [
     "run_record",
 ];
 /// Options that name what is written.
-const OUTPUTS: [&str; 2] = ["out", "output"];
+const OUTPUTS: [&str; 3] = ["out", "output", "unrelated"];
 /// Parts of a status that hold paths.
 const PATH_KEYS: [&str; 5] = ["out", "output", "store", "input", "path"];
 /// Files of a `pgen` export, which is given as a prefix.

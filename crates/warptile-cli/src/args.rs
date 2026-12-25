@@ -61,6 +61,8 @@ pub enum Command {
     Samples(crate::args_analytics::SamplesArgs),
     /// Add, remove or print the sequencing depth of samples or the target regions of capture kits.
     Coverage(crate::args_analytics::CoverageArgs),
+    /// Find related and duplicate samples (`KING` kinship), and a set of unrelated ones.
+    Relatedness(crate::args_relatedness::RelatednessArgs),
     /// Test the rare alleles of each gene together (burden, `SKAT`, `ACAT-V` and their combination).
     GeneTest(crate::args_analytics::GeneTestArgs),
 }
