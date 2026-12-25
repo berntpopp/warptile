@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::path::Path;
 
+use flate2::bufread::MultiGzDecoder;
 use noodles::vcf::variant::RecordBuf;
 use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
 use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
@@ -513,22 +514,37 @@ fn push_genotype(out: &mut String, gt: &Genotype) {
     }
 }
 
-/// Whether `file`, which is read from its start, is `BGZF`; `false` for uncompressed text.
-fn is_bgzf(path: &Path, file: &mut File) -> Result<bool, CoreError> {
+/// First bytes of a `gzip` member, with which `BGZF` starts too.
+const GZIP: [u8; 2] = [0x1f, 0x8b];
+
+/// The first bytes of `file`, which is rewound.
+fn read_probe(path: &Path, file: &mut File) -> Result<Vec<u8>, CoreError> {
     let io_err = |e: std::io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
     let mut probe = Vec::with_capacity(18);
     file.take(18).read_to_end(&mut probe).map_err(io_err)?;
     file.rewind().map_err(io_err)?;
+    Ok(probe)
+}
+
+/// Whether a `gzip` header has the field of `BGZF`.
+fn names_bgzf(probe: &[u8]) -> bool {
+    probe.get(12..14) == Some(b"BC")
+}
+
+/// Whether `file`, which is read from its start, is `BGZF`; `false` for uncompressed text.
+fn is_bgzf(path: &Path, file: &mut File) -> Result<bool, CoreError> {
+    let io_err = |e: std::io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
+    let probe = read_probe(path, file)?;
     if probe.starts_with(b"BCF") {
         return Err(CoreError::Codec(format!(
             "{} is uncompressed BCF; write it with `bcftools view -Ob`",
             path.display()
         )));
     }
-    if !probe.starts_with(&[0x1f, 0x8b]) {
+    if !probe.starts_with(&GZIP) {
         return Ok(false);
     }
-    if probe.get(12..14) != Some(b"BC") {
+    if !names_bgzf(&probe) {
         return Err(CoreError::Codec(format!(
             "{} is plain gzip, not BGZF; recompress it with `gzip -dc | bgzip`",
             path.display()
@@ -556,15 +572,19 @@ fn multithreaded(file: File) -> bgzf::io::MultithreadedReader<File> {
     bgzf::io::MultithreadedReader::with_worker_count(workers, file)
 }
 
-/// Opens a text file that can be `BGZF`-compressed.
+/// Opens a text file that can be compressed with `bgzip` or `gzip`. A truncated `gzip` file gives an
+/// error when its end is read.
 ///
 /// # Errors
-/// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] for other compression or a
-/// truncated `BGZF` file.
+/// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] on a truncated `BGZF` file.
 pub fn open_text(path: &Path) -> Result<Box<dyn BufRead + Send>, CoreError> {
     let mut file = File::open(path)
         .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
-    Ok(if is_bgzf(path, &mut file)? {
+    let probe = read_probe(path, &mut file)?;
+    Ok(if probe.starts_with(&GZIP) && !names_bgzf(&probe) {
+        let text = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, file));
+        Box::new(BufReader::with_capacity(256 * 1024, text))
+    } else if is_bgzf(path, &mut file)? {
         Box::new(multithreaded(file))
     } else {
         Box::new(BufReader::with_capacity(256 * 1024, file))

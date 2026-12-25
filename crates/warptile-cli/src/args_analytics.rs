@@ -39,10 +39,13 @@ pub struct TraitArgs {
     ///
     /// Samples are matched by name; write `id:<number>` to select a subject by its numeric
     /// identifier. `NA`, `nan`, `.` and empty cells are missing, as are samples without a row.
-    #[arg(long)]
-    pub phenotypes: PathBuf,
-    /// Treat the phenotypes as case-control traits: 1 for cases and 0 for controls, or 2 and 1 as
-    /// in PLINK files.
+    #[arg(long, required_unless_present = "traits", conflicts_with = "traits")]
+    pub phenotypes: Option<PathBuf>,
+    /// Comma-separated columns of the sample table to test, see `warptile samples`.
+    #[arg(long, value_delimiter = ',')]
+    pub traits: Vec<String>,
+    /// Treat the traits as case-control traits: 1 for cases and 0 for controls, 2 and 1 as in PLINK
+    /// files, or `case` and `control`.
     ///
     /// The test is a logistic score test. If its p-value is below 0.05, it is replaced by Firth's
     /// penalised likelihood ratio test, which stays reliable with few cases or rare alleles.
@@ -60,13 +63,18 @@ pub struct TraitArgs {
     /// Covariate TSV (`SAMPLE\t<covariate1>[\t<covariate2>...]`) to adjust for, with the sample and
     /// missing-value rules of `--phenotypes`.
     ///
-    /// Subjects with a missing covariate are excluded. Values must be numeric. Statistics equal
-    /// `plink2 --glm hide-covar` for quantitative traits.
+    /// Subjects with a missing covariate are excluded. A column of text, such as a sequencing batch,
+    /// is a category: each value but the most frequent one gets an effect of its own. Statistics
+    /// equal `plink2 --glm hide-covar` for quantitative traits.
     #[arg(long)]
     pub covariates: Option<PathBuf>,
-    /// Comma-separated covariate columns to use (default: all).
-    #[arg(long, value_delimiter = ',', requires = "covariates")]
+    /// Comma-separated covariate columns to use (default: all of `--covariates`). Without that file
+    /// they come from the sample table, which has `sex` besides the columns of `warptile samples`.
+    #[arg(long, value_delimiter = ',')]
     pub covar_names: Option<Vec<String>>,
+    /// Covariates to treat as categories although their values are numbers.
+    #[arg(long, value_delimiter = ',')]
+    pub categorical: Vec<String>,
 }
 
 /// Arguments for `warptile gwas` (regression of each trait on each allele).
@@ -145,4 +153,23 @@ pub struct GeneTestArgs {
     /// combines those of a gene and trait.
     #[arg(long, visible_alias = "output")]
     pub out: PathBuf,
+}
+
+/// Arguments for `warptile samples` (attributes of samples, for use as traits and covariates).
+#[derive(Debug, Args)]
+pub struct SamplesArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// Table to add: a header, then one row per sample, with the sample name (or `id:<number>`)
+    /// first. Columns are free, such as `status`, `batch`, `kit` or `mean_depth`. Values replace
+    /// those stored before; `NA`, `.` and empty cells remove them. Other samples and columns stay.
+    #[arg(long, value_name = "FILE")]
+    pub input: Option<PathBuf>,
+    /// Remove these columns, before `--input` is read.
+    #[arg(long, value_delimiter = ',', value_name = "NAME")]
+    pub remove: Vec<String>,
+    /// Write the sample table with name, subject and sex of every sample.
+    #[arg(long, visible_alias = "output")]
+    pub out: Option<PathBuf>,
 }

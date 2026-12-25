@@ -18,6 +18,7 @@ mod cmd_gene_test;
 mod cmd_ingest;
 mod cmd_read;
 mod cmd_replace;
+mod cmd_samples;
 mod cmd_write;
 mod cohort_scan;
 mod count_basis;
@@ -33,6 +34,7 @@ mod store_meta_bin;
 mod store_meta_v2;
 mod store_open;
 mod store_sites;
+mod subject_table;
 mod summary_tsv;
 mod traits;
 
@@ -56,6 +58,7 @@ async fn main() -> ExitCode {
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
         Command::GeneTest(args) => output::is_stdout(&args.out),
+        Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Gwas(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
         _ => false,
@@ -98,6 +101,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Bench(args) => cmd_read::run_bench(&args).await,
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
+        Command::Samples(args) => cmd_samples::run_samples(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
     }
 }

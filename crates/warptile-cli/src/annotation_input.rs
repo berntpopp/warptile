@@ -46,7 +46,7 @@ pub struct AnnotationInput {
     pub alleles: u64,
     /// Alleles on contigs that the store does not know.
     pub unknown_contig: u64,
-    /// Symbolic alleles and breakends, which cannot be matched by their bases.
+    /// Symbolic alleles and breakends, which cannot be matched by their bases, and telomeres.
     pub symbolic: u64,
 }
 
@@ -261,7 +261,7 @@ struct Definitions {
 
 impl Definitions {
     fn read(&mut self, line: &str, versions: &mut Vec<String>) {
-        if ["##VEP", "##SnpEffVersion", "##SnpEffCmd"]
+        if ["##VEP", "##vep-rs", "##SnpEffVersion", "##SnpEffCmd"]
             .iter()
             .any(|p| line.starts_with(p))
         {
@@ -310,7 +310,14 @@ impl Source {
         let find = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));
         let site = [find("CHROM"), find("POS"), find("REF"), find("ALT")];
         let [Some(chrom), Some(pos), Some(reference), Some(alt)] = site else {
-            return Err("the columns CHROM, POS, REF and ALT are needed".to_owned());
+            return Err(
+                if line.starts_with("#Uploaded_variation") || line.starts_with('{') {
+                    "this output of `vep` does not state REF and ALT; run it with --vcf"
+                } else {
+                    "the columns CHROM, POS, REF and ALT are needed"
+                }
+                .to_owned(),
+            );
         };
         let is_vcf = line.starts_with("#CHROM") && find("INFO").is_some();
         let (columns, source) = if is_vcf {
@@ -413,17 +420,20 @@ impl Source {
                     .collect();
                 let alts: Vec<&str> = alts.split(',').collect();
                 let spelled = vep_spelling(reference, &alts);
+                let ordinals = vep_numbers(&alts);
                 for (i, alt) in alts.iter().enumerate() {
                     if matches!(*alt, "*" | "." | "<*>" | "<NON_REF>") {
                         continue;
                     }
                     let mut collected = Collected::new(n_fields);
-                    let ordinal = i.saturating_add(1).to_string();
+                    let ordinal = ordinals.get(i).map(ToString::to_string);
                     for entry in &transcripts {
                         let get = |c: Option<usize>| c.and_then(|c| entry.get(c)).copied();
                         let applies = alts.len() == 1
                             || match get(columns.allele_number) {
-                                Some(number) if !number.is_empty() => number == ordinal,
+                                Some(number) if !number.is_empty() => {
+                                    ordinal.as_deref() == Some(number)
+                                }
                                 _ => get(columns.allele)
                                     .is_some_and(|a| a == *alt || Some(&a) == spelled.get(i)),
                             };
@@ -459,6 +469,20 @@ impl Source {
     }
 }
 
+/// The `ALLELE_NUM` of each allele of a record. An allele that is listed twice counts once.
+fn vep_numbers(alts: &[&str]) -> Vec<usize> {
+    let mut distinct: Vec<&str> = Vec::new();
+    let number = |alt: &&str| {
+        let known = distinct.iter().position(|d| d.eq_ignore_ascii_case(alt));
+        let index = known.unwrap_or_else(|| {
+            distinct.push(alt);
+            distinct.len().saturating_sub(1)
+        });
+        index.saturating_add(1)
+    };
+    alts.iter().map(number).collect()
+}
+
 /// How VEP names each allele of a record: without the first base if any allele is an insertion or
 /// deletion and all share that base.
 fn vep_spelling<'a>(reference: &str, alts: &[&'a str]) -> Vec<&'a str> {
@@ -489,17 +513,21 @@ impl AnnotationInput {
         collected: Collected<'_>,
     ) -> Result<(), String> {
         self.alleles = self.alleles.saturating_add(1);
-        let position = pos.parse::<u32>().ok().and_then(|p| p.checked_sub(1));
-        let position = position.ok_or_else(|| format!("invalid position {pos:?}"))?;
+        let position = pos.parse::<u32>();
+        let position = position.map_err(|_| format!("invalid position {pos:?}"))?;
         let Some(contig) = contig else {
             self.unknown_contig = self.unknown_contig.saturating_add(1);
             return Ok(());
         };
         let is_sequence = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphabetic());
-        if !is_sequence(reference) || !is_sequence(alt) {
+        // Position 0 is the telomere, at which the store holds no alleles.
+        let position = position
+            .checked_sub(1)
+            .filter(|_| is_sequence(reference) && is_sequence(alt));
+        let Some(position) = position else {
             self.symbolic = self.symbolic.saturating_add(1);
             return Ok(());
-        }
+        };
         let (pos_0based, ref_bases, alt_bases) =
             normalize_linear_allele(position, reference.as_bytes(), alt.as_bytes());
         let (effects, values) = collected
@@ -518,5 +546,16 @@ impl AnnotationInput {
                 values,
             });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_alleles_have_one_number() {
+        assert_eq!(vep_numbers(&["G", "T", "*", "A"]), [1, 2, 3, 4]);
+        assert_eq!(vep_numbers(&["G", "g", "T", "G"]), [1, 1, 2, 1]);
     }
 }

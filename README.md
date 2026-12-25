@@ -153,6 +153,7 @@ command fails when `--store` does not exist.
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes; `--force` also restores the speed of region summaries after a `delete` or `replace` |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
 | `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
+| `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
@@ -270,6 +271,10 @@ warptile annotate --store "$STORE" --input sites.vep.vcf.gz --fields gnomADe_AF,
 warptile query --store "$STORE" --mode summary --contig chr1 --annotation default --out chr1.tsv
 ```
 
+- [vep-rs](https://github.com/natera-open-source/vep-rs) works like Ensembl VEP: run either with `--vcf`.
+  The other output formats do not state `REF` and `ALT` and are refused. Files can be compressed with
+  `gzip` or `bgzip`. Imports of the test output of vep-rs equal its `JSON` in effects, impact and LOFTEE
+  confidence for all alleles compared.
 - Reads VEP `CSQ`, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
 - Effects are kept per allele and gene, so a loss-of-function effect in one gene never counts for its
@@ -302,7 +307,10 @@ warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates covariates.t
   predictors over these limits, its statistics are `NA`. The limits are the `plink2` defaults.
   Covariates need no rescaling.
 - Without `--case-control` every trait is treated as quantitative, including one with only two values.
-  Categorical covariates must be recoded as numbers, and sex is not added on `chrX`.
+  Sex is not added on `chrX`.
+- A covariate column of text, such as a batch, is a category, as in `plink2`: every value but the most
+  frequent one gets an indicator, named like `batch=b2`. `--categorical` does the same for numbers.
+  A column that mixes numbers and text is an error.
 
 With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as in PLINK files) and
 the model is a logistic regression:
@@ -326,6 +334,20 @@ the option is an error.
 
 Extreme values of a quantitative trait make p-values of rare alleles far too small. Warptile warns about
 such traits; `--rank-normalize` replaces the values by normal quantiles of their ranks.
+
+### Sample table (`samples`)
+
+```bash
+warptile samples --store "$STORE" --input samples.tsv     # sample  status  batch  kit  mean_depth ...
+warptile gwas --store "$STORE" --traits status --case-control --covar-names sex,batch,mean_depth --out gwas.tsv
+```
+
+- Columns are free and optional. Adding a table changes the listed samples and columns only.
+- `sex` comes from the karyotype given at ingest: 1 for `XY`, 2 for `XX`.
+- A category with only cases or only controls is an error that names it: there is nothing to compare
+  within such a batch, and no covariate repairs that.
+- The table is kept in `warptile_meta/samples.json` with the sample names, is **not encrypted**, and
+  is erased with the subject.
 
 ### Gene tests (`gene-test`)
 

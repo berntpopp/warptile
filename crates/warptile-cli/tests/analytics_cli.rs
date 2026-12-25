@@ -366,13 +366,12 @@ fn gwas_with_covariates_equals_plink2() {
     }
     assert_eq!(undefined, 8 * 4);
 
-    // The text column LAB is only an error when it is used.
-    let all = Command::new(env!("CARGO_BIN_EXE_warptile"))
-        .args(base)
-        .output()
-        .unwrap();
-    assert!(!all.status.success());
-    assert!(String::from_utf8_lossy(&all.stderr).contains("covariates TSV line 2"));
+    // A column of text is a category. The most frequent value is the reference.
+    let all = run_warptile(&base);
+    let names = all["covariates"].as_array().unwrap();
+    let lab: Vec<&str> = names.iter().filter_map(|n| n.as_str()).collect();
+    let lab = lab.iter().filter(|n| n.starts_with("LAB=")).count();
+    assert_eq!((names.len(), lab), (5, 1), "{names:?}");
 }
 
 /// Effects and standard errors of Firth's regression against `plink2 --glm firth`, on a cohort with

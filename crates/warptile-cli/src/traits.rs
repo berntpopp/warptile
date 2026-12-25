@@ -5,10 +5,10 @@ use tracing::warn;
 use warptile_catalog::{GwasCovariates, WarptileEngine};
 use warptile_core::{CoreError, ModalitySlot};
 
-use crate::analytics_input::{parse_covariates_tsv, parse_phenotypes_tsv};
 use crate::args_analytics::TraitArgs;
 use crate::cmd_analytics::set;
 use crate::store_meta::StoreMeta;
+use crate::subject_table::{Covariate, SubjectTable, TableKind, read_text};
 
 /// Excess kurtosis above which a trait gets a warning, that of the Laplace distribution.
 const HEAVY_TAILS: f64 = 3.0;
@@ -37,16 +37,33 @@ impl Traits {
     ) -> Result<Self, CoreError> {
         let live_subjects = engine.live_subjects(modality)?;
         meta.ensure_samples_loaded()?;
-        let mut parsed = parse_phenotypes_tsv(&args.phenotypes, &live_subjects, meta)?;
+        let kind = TableKind::Phenotypes;
+        let text = args.phenotypes.as_deref().map(|p| read_text(p, kind));
+        let text = text.transpose()?;
+        let mut table = match &text {
+            Some(text) => SubjectTable::read(text, &live_subjects, meta, kind)?,
+            None => SubjectTable::stored(&args.traits, &live_subjects, meta)?,
+        };
         if args.case_control {
-            for (name, column) in parsed.names.iter().zip(&mut parsed.columns) {
+            for column in &mut table.cells {
+                code_words(column);
+            }
+        }
+        let names = table.names.clone();
+        let mut columns = table.numbers()?;
+        if args.case_control {
+            for (name, column) in names.iter().zip(&mut columns) {
                 code_as_zero_and_one(name, column)?;
             }
         } else if args.rank_normalize {
-            parsed.columns.iter_mut().for_each(|c| to_normal_ranks(c));
+            for column in &mut columns {
+                to_normal_ranks(column);
+            }
         } else {
-            let columns = parsed.names.iter().zip(&parsed.columns);
-            let heavy = columns.filter(|(_, c)| excess_kurtosis(c) > HEAVY_TAILS);
+            let heavy = names
+                .iter()
+                .zip(&columns)
+                .filter(|(_, c)| excess_kurtosis(c) > HEAVY_TAILS);
             let heavy: Vec<&str> = heavy.map(|(name, _)| name.as_str()).collect();
             if !heavy.is_empty() {
                 warn!(
@@ -65,29 +82,47 @@ impl Traits {
             ("model", json!(model)),
             ("rank_normalized", json!(args.rank_normalize)),
             ("subjects", json!(live_subjects.len())),
-            ("matched_subjects", json!(parsed.matched_subjects)),
-            (
-                "phenotyped_without_genotypes",
-                json!(parsed.without_genotypes),
-            ),
+            ("matched_subjects", json!(table.matched_subjects)),
+            ("phenotyped_without_genotypes", json!(table.others)),
         ];
-        let names = args.covar_names.as_deref();
-        let read = |path| parse_covariates_tsv(path, &live_subjects, meta, names);
-        let covariates = args.covariates.as_deref().map(read).transpose()?;
-        let covariates = covariates.map(|table| {
-            let columns = &table.columns;
-            let has_all = |s: usize| columns.iter().all(|c| matches!(c.get(s), Some(Some(_))));
-            let complete = (0..live_subjects.len()).filter(|&s| has_all(s)).count();
-            report.push(("covariates", json!(table.names)));
-            report.push(("subjects_with_all_covariates", json!(complete)));
-            GwasCovariates {
-                names: table.names,
-                columns: table.columns,
+        let chosen = args.covar_names.as_deref();
+        let kind = TableKind::Covariates(chosen);
+        let text = args.covariates.as_deref().map(|p| read_text(p, kind));
+        let text = text.transpose()?;
+        let table = match (&text, chosen) {
+            (Some(text), _) => Some(SubjectTable::read(text, &live_subjects, meta, kind)?),
+            (None, Some(chosen)) => Some(SubjectTable::stored(chosen, &live_subjects, meta)?),
+            (None, None) if args.categorical.is_empty() => None,
+            (None, None) => {
+                let what = "--categorical needs --covariates or --covar-names";
+                return Err(CoreError::Codec(what.to_owned()));
             }
-        });
+        };
+        let covariates = match table {
+            Some(table) => {
+                let found = table.covariates(&args.categorical)?;
+                if found.is_empty() {
+                    return Err(CoreError::Codec("covariates: no values".to_owned()));
+                }
+                let subjects = 0..live_subjects.len();
+                let has = |c: &Covariate, s: usize| matches!(c.values.get(s), Some(Some(_)));
+                let has_all: Vec<bool> =
+                    subjects.map(|s| found.iter().all(|c| has(c, s))).collect();
+                if args.case_control {
+                    refuse_one_sided(&table, &found, &has_all, &names, &columns)?;
+                }
+                let complete = has_all.iter().filter(|c| **c).count();
+                let (names, columns): (Vec<_>, Vec<_>) =
+                    found.into_iter().map(|c| (c.name, c.values)).unzip();
+                report.push(("covariates", json!(names)));
+                report.push(("subjects_with_all_covariates", json!(complete)));
+                Some(GwasCovariates { names, columns })
+            }
+            None => None,
+        };
         Ok(Self {
-            names: parsed.names,
-            columns: parsed.columns,
+            names,
+            columns,
             covariates,
             report,
         })
@@ -114,6 +149,41 @@ impl Traits {
         set(result, "traits", json!(self.names));
         for (key, value) in &self.report {
             set(result, key, value.clone());
+        }
+    }
+}
+
+/// Refuses categories in which a trait has only cases or only controls.
+fn refuse_one_sided(
+    table: &SubjectTable<'_>,
+    covariates: &[Covariate],
+    complete: &[bool],
+    names: &[String],
+    columns: &[Vec<Option<f64>>],
+) -> Result<(), CoreError> {
+    for (name, column) in names.iter().zip(columns) {
+        let used = column.iter().zip(complete);
+        let used: Vec<Option<f64>> = used.map(|(v, c)| v.filter(|_| *c)).collect();
+        let found = table.one_sided(covariates, &used);
+        if !found.is_empty() {
+            return Err(CoreError::Codec(format!(
+                "trait {name:?} cannot be adjusted for {}: no comparison is possible within such a \
+                 group. Leave its subjects out by setting their trait to NA, or drop the covariate, \
+                 knowing that its effect is then part of the result",
+                found.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Replaces `case` and `control` by 1 and 0.
+fn code_words(column: &mut [Option<&str>]) {
+    for cell in column.iter_mut().flatten() {
+        if cell.eq_ignore_ascii_case("case") {
+            *cell = "1";
+        } else if cell.eq_ignore_ascii_case("control") {
+            *cell = "0";
         }
     }
 }

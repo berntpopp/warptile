@@ -282,3 +282,59 @@ fn wrong_input_is_refused() {
     ];
     store.error("query", &query);
 }
+
+#[test]
+fn output_of_vep_rs_is_read() {
+    let store = Store {
+        dir: tempfile::tempdir().unwrap(),
+    };
+    store.run("init", &[]);
+    let vcf = store.write(
+        "cohort.vcf",
+        "##fileformat=VCFv4.2\n##contig=<ID=chr21,length=46709983>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+         chr21\t18281038\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\t0/0\n\
+         chr21\t25714639\t.\tG\tA,C,GT\t.\tPASS\t.\tGT\t1/2\t0/3\n\
+         chr21\t30215764\t.\tG\tT\t.\tPASS\t.\tGT\t0/1\t0/0\n\
+         chr21\t32631163\t.\tC\tCA\t.\tPASS\t.\tGT\t0/1\t0/0\n",
+    );
+    store.run("ingest", &["--input", &vcf, "--bulk-load"]);
+    let input = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vep_rs");
+    let compressed = input.join("vep-rs.vcf.gz");
+    let done = store.run("annotate", &["--input", compressed.to_str().unwrap()]);
+    assert_eq!(done["alleles_annotated"], 6);
+    let rows: Vec<String> = store
+        .table("chr21", "default")
+        .iter()
+        .map(|row| row.split(' ').take(7).collect::<Vec<_>>().join(" "))
+        .collect();
+    let jam2 = "ATP5PF,JAM2 ENSG00000154723,ENSG00000154721";
+    assert_eq!(
+        rows,
+        [
+            "18281038 A G TMPRSS15 ENSG00000154646 HIGH HC".to_owned(),
+            format!("25714639 G A {jam2} MODIFIER,HIGH .,HC"),
+            format!("25714639 G C {jam2} MODIFIER,HIGH .,HC"),
+            format!("25714639 G GT {jam2} MODIFIER,LOW .,."),
+            "30215764 G T CLDN8,LINC00307 ENSG00000156284,ENSG00000227342 HIGH,MODIFIER LC,."
+                .to_owned(),
+            "32631163 C CA SYNJ1 ENSG00000159082 HIGH LC".to_owned(),
+        ]
+    );
+    let known = store.run("inspect", &[]).to_string();
+    assert!(known.contains("##vep-rs=1.1.0"), "{known}");
+
+    // A download that broke off must not pass for a complete file.
+    let mut bytes = fs::read(&compressed).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    fs::write(store.path("part.vcf.gz"), bytes).unwrap();
+    let part = store.path("part.vcf.gz");
+    store.error("annotate", &["--input", part.to_str().unwrap()]);
+    let default_format = store.write(
+        "out.txt",
+        "## vep-rs 1.1.0\n#Uploaded_variation\tLocation\n",
+    );
+    let err = store.error("annotate", &["--input", &default_format]);
+    assert!(err.contains("run it with --vcf"), "{err}");
+}

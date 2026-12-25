@@ -52,6 +52,8 @@ pub enum Command {
     Prs(crate::args_analytics::PrsArgs),
     /// Regress quantitative traits on the dosage of every allele, optionally with covariates.
     Gwas(crate::args_analytics::GwasArgs),
+    /// Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics.
+    Samples(crate::args_analytics::SamplesArgs),
     /// Test the rare alleles of each gene together (burden, `SKAT`, `ACAT-V` and their combination).
     GeneTest(crate::args_analytics::GeneTestArgs),
 }

@@ -25,6 +25,7 @@ use crate::store_meta_bin::{
 
 use crate::site_lists::SiteLists;
 use crate::store_sites::{RegionSites, SiteFile, sites_of};
+use crate::subject_table::{SEX, sex_code};
 
 const CONTIGS_FILE: &str = "contigs.json";
 const HEADERS_FILE: &str = "headers.whdr";
@@ -43,6 +44,19 @@ pub struct SampleEntry {
     pub sample_name: String,
     /// Registered sex karyotype.
     pub karyotype: SexKaryotype,
+    /// Further columns of the sample table, such as `batch`.
+    pub attributes: BTreeMap<String, String>,
+}
+
+impl SampleEntry {
+    /// Value of a column of the sample table.
+    #[must_use]
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        if name == SEX {
+            return sex_code(self.karyotype);
+        }
+        self.attributes.get(name).map(String::as_str)
+    }
 }
 
 /// Sidecar metadata directory accompanying a local Warptile catalog store.
@@ -216,8 +230,7 @@ impl StoreMeta {
         let wmeta_bytes = encode_alleles_wmeta(&self.sites)?;
         atomic_write_bytes(&self.root.join(ALLELES_WMETA_FILE), &wmeta_bytes)?;
 
-        let samples_json = encode_samples_json(&self.samples)?;
-        atomic_write_bytes(&self.root.join(SAMPLES_FILE), samples_json.as_bytes())?;
+        self.save_samples()?;
 
         let removed_legacy_alleles =
             remove_file_if_exists(&self.root.join(LEGACY_ALLELES_JSON_FILE))?;
@@ -460,14 +473,35 @@ impl StoreMeta {
         } else {
             sample_name.to_owned()
         };
+        let known = self.samples.remove(&subject_id);
         self.samples.insert(
             subject_id,
             SampleEntry {
                 subject_id,
                 sample_name: resolved_name,
                 karyotype,
+                attributes: known.map(|entry| entry.attributes).unwrap_or_default(),
             },
         );
+    }
+
+    /// Names of all attributes, sorted.
+    #[must_use]
+    pub fn attribute_names(&self) -> BTreeSet<&str> {
+        let names = self.samples.values().flat_map(|s| s.attributes.keys());
+        names.map(String::as_str).collect()
+    }
+
+    /// Writes `samples.json` alone, after its contents were loaded.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if they were not loaded, or on write failures.
+    pub fn save_samples(&self) -> Result<(), CoreError> {
+        if !self.samples_loaded {
+            return Err(CoreError::Storage("samples.json is not loaded".to_owned()));
+        }
+        let text = encode_samples_json(&self.samples)?;
+        atomic_write_bytes(&self.root.join(SAMPLES_FILE), text.as_bytes())
     }
 
     fn annotation_path(&self, window: WindowId) -> PathBuf {

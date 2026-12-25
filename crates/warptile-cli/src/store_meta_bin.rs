@@ -431,11 +431,15 @@ pub(crate) fn encode_samples_json(
     let items: Vec<Value> = samples
         .values()
         .map(|s| {
-            json!({
+            let mut item = json!({
                 "subject_id": s.subject_id,
                 "sample_name": s.sample_name,
                 "karyotype": s.karyotype,
-            })
+            });
+            if let (false, Some(map)) = (s.attributes.is_empty(), item.as_object_mut()) {
+                map.insert("attributes".to_owned(), json!(s.attributes));
+            }
+            item
         })
         .collect();
     serde_json::to_string_pretty(&items)
@@ -463,12 +467,17 @@ pub(crate) fn decode_samples_json(text: &str) -> Result<BTreeMap<u64, SampleEntr
             .transpose()
             .map_err(|e| CoreError::Codec(format!("samples.json invalid karyotype: {e}")))?
             .unwrap_or(SexKaryotype::Unknown);
+        let attributes = item.get("attributes").cloned();
+        let attributes = attributes.map(serde_json::from_value).transpose();
+        let attributes = attributes
+            .map_err(|e| CoreError::Codec(format!("samples.json invalid attributes: {e}")))?;
         out.insert(
             subject_id,
             SampleEntry {
                 subject_id,
                 sample_name,
                 karyotype,
+                attributes: attributes.unwrap_or_default(),
             },
         );
     }
