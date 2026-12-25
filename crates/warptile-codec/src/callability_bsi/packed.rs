@@ -7,12 +7,12 @@
 use std::collections::VecDeque;
 
 use croaring::Bitmap;
-use warptile_core::wire::WireWriter;
 use warptile_core::{CoreError, STRIPE_WIDTH};
 
 use super::BsiSubBlock;
-use super::timeline::{SUBBLOCK_SIZE_BP, write_compact_subject_set};
+use super::timeline::{PlaneTransition, SUBBLOCK_SIZE_BP};
 use crate::bit_io::{BitReader, BitWriter, subject_set_cost};
+use crate::bitmap_from_ids;
 use crate::wire_ext::codec_err;
 
 /// Number of earlier states that a state may refer to.
@@ -39,7 +39,7 @@ fn to_set(words: impl Iterator<Item = u64>, ids: &mut Vec<u32>) -> Bitmap {
             word &= word - 1;
         }
     }
-    Bitmap::of(ids)
+    bitmap_from_ids(ids)
 }
 
 fn xor_words(dst: &mut [u64], other: &[u64]) {
@@ -93,8 +93,19 @@ impl History {
         ids: &mut Vec<u32>,
     ) -> Result<Words, CoreError> {
         let rank = usize::try_from(bits.exp_golomb()?).unwrap_or(usize::MAX);
-        let set = bits.subject_set(universe, ids)?;
-        let mut state = to_words(&set, word_count(universe));
+        let inverted = bits.subject_ids(universe, ids)?;
+        let mut state = vec![0_u64; word_count(universe)];
+        if inverted {
+            state.fill(u64::MAX);
+            if let Some(last) = state.last_mut() {
+                *last >>= (64 - universe % 64) % 64;
+            }
+        }
+        for id in ids {
+            if let Some(word) = state.get_mut(usize::try_from(*id / 64).unwrap_or(usize::MAX)) {
+                *word ^= 1 << (*id % 64);
+            }
+        }
         if let Some(index) = rank.checked_sub(1) {
             let old = self.0.get(index);
             let old = old.ok_or_else(|| codec_err("callability state refers to no earlier one"))?;
@@ -154,18 +165,16 @@ pub(super) fn pack(block: &BsiSubBlock, start: u32) -> Vec<u8> {
     bits.finish()
 }
 
-/// Turns the output of [`pack`] into the raw body of a `WBS4` sub-block.
-pub(super) fn unpack(bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
+/// Reads the output of [`pack`] for a sub-block that starts at window offset `start`.
+pub(super) fn unpack(bytes: &[u8], start: u32) -> Result<BsiSubBlock, CoreError> {
     let mut bits = BitReader::new(bytes);
     let mut ids = Vec::new();
-    let mut out = WireWriter::new();
-    let is_partly_covered = bits.flag()?;
-    out.write_u8(u8::from(is_partly_covered));
-    if is_partly_covered {
-        let covered = bits.subject_set(SUBBLOCK_SIZE_BP, &mut ids)?;
-        write_compact_subject_set(&mut out, &covered)?;
-    }
-    out.write_u8(u8::from(bits.flag()?) | (u8::from(bits.flag()?) << 1));
+    let covered = if bits.flag()? {
+        Some(bits.subject_set(SUBBLOCK_SIZE_BP, &mut ids)?)
+    } else {
+        None
+    };
+    let is_complement = [bits.flag()?, bits.flag()?];
     let universe = bits.exp_golomb()?;
     let count = bits.exp_golomb()?;
     if universe > STRIPE_WIDTH || count >= SUBBLOCK_SIZE_BP {
@@ -187,34 +196,35 @@ pub(super) fn unpack(bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
         Ok([low, high])
     };
     let mut state = read(&mut bits)?;
-    for plane in &state {
-        write_compact_subject_set(&mut out, &to_set(plane.iter().copied(), &mut ids))?;
-    }
-    out.write_varint_u64(u64::from(count));
+    let stored = state
+        .each_ref()
+        .map(|plane| to_set(plane.iter().copied(), &mut ids));
+    let mut transitions = Vec::new();
     let mut offset = 0_u32;
     for _ in 0..count {
-        let gap = bits.exp_golomb()?;
-        offset = offset.saturating_add(gap).saturating_add(1);
+        offset = offset.saturating_add(bits.exp_golomb()?).saturating_add(1);
         if offset >= SUBBLOCK_SIZE_BP {
             return Err(codec_err("packed callability change outside sub-block"));
         }
-        out.write_varint_u64(u64::from(gap) + 1);
         let next = read(&mut bits)?;
-        let mask = state.iter().zip(&next).map(|(old, new)| old != new);
-        let mask = mask
-            .zip([1, 2])
-            .map(|(changed, bit)| if changed { bit } else { 0 });
-        let mask: u8 = mask.sum();
-        if mask == 0 {
+        if state == next {
             return Err(codec_err("packed callability change without effect"));
         }
-        out.write_u8(mask);
-        for (old, new) in state.iter().zip(&next).filter(|(old, new)| old != new) {
-            let delta = to_set(old.iter().zip(new).map(|(a, b)| a ^ b), &mut ids);
-            write_compact_subject_set(&mut out, &delta)?;
-        }
+        let [old_low, old_high] = &state;
+        let [low, high] = &next;
+        let delta = [(old_low, low), (old_high, high)]
+            .map(|(old, new)| to_set(old.iter().zip(new).map(|(a, b)| a ^ b), &mut ids));
+        let offset = u16::try_from(start + offset)
+            .map_err(|_| codec_err("packed callability change outside window"))?;
+        transitions.push(PlaneTransition { offset, delta });
         state = next;
     }
     bits.finish()?;
-    Ok(out.into_bytes())
+    Ok(BsiSubBlock {
+        present: true,
+        is_complement,
+        stored,
+        transitions,
+        covered,
+    })
 }

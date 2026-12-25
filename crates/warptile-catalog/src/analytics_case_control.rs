@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use warptile_core::CoreError;
 
 use crate::analytics::{u64_to_f64, usize_to_f64};
+use crate::analytics_blocks::Block;
 use crate::analytics_covariates::{AdjustedModel, GwasCovariates};
 use crate::analytics_firth::{Estimate, Penalised};
 use crate::analytics_gwas::GwasTraitResult;
@@ -85,6 +86,8 @@ pub(crate) struct Trait {
     pub(crate) width: usize,
     cases: u64,
     controls: u64,
+    /// The same as `rows` of a case-control trait.
+    blocks: Vec<Block>,
     pub(crate) null: Null,
     relatives: Option<Relatives>,
 }
@@ -239,10 +242,15 @@ impl Trait {
              cannot be tested; remove the covariate that does"
                 .to_owned()
         })?;
+        let blocks = match kind {
+            TraitKind::CaseControl => Block::all(&rows, width),
+            TraitKind::Quantitative => Vec::new(),
+        };
         Ok(Self {
             kind,
             y,
             rows,
+            blocks,
             width,
             cases,
             controls,
@@ -263,7 +271,7 @@ impl Trait {
             .unwrap_or_default()
     }
 
-    /// Gives subjects without a genotype the expected dosage and sorts by subject.
+    /// Gives subjects without a genotype the expected dosage.
     fn add_expected(
         &self,
         carriers: &mut Vec<(usize, f64)>,
@@ -277,7 +285,6 @@ impl Trait {
             let expected = frequency * f64::from(copies(s));
             Some((usize::try_from(s).ok()?, expected))
         }));
-        carriers.sort_unstable_by_key(|c| c.0);
     }
 
     fn is_case(&self, y: f64) -> bool {
@@ -286,11 +293,12 @@ impl Trait {
 
     /// Effect of a dosage on a quantitative trait.
     fn slope(&self, null: &Null, carriers: &[(usize, f64)]) -> Option<Slope> {
-        let found = null.project(carriers, &self.rows)?;
+        let (coded, sign) = null.recode(carriers);
+        let found = null.project(&coded, &self.rows)?;
         let variance = found.variance()?;
         let subjects = null.precisions().iter().filter(|p| **p > 0.0).count();
         let freedom = usize_to_f64(subjects) - usize_to_f64(self.width) - 1.0;
-        (freedom > 0.0).then(|| slope_of(variance, found.score, null.squares(), freedom))
+        (freedom > 0.0).then(|| slope_of(variance, sign * found.score, null.squares(), freedom))
     }
 
     fn regress(
@@ -437,7 +445,9 @@ impl Trait {
     /// The covariates alone, fitted without the subjects of `excluded` (ascending).
     pub(crate) fn null_without(&self, excluded: &[u32]) -> Option<Null> {
         if self.kind == TraitKind::CaseControl
-            && let Some(null) = self.null.without(&self.y, &self.rows, excluded)
+            && let Some(null) = self
+                .null
+                .without(&self.y, &self.rows, &self.blocks, excluded)
         {
             return Some(null);
         }
@@ -479,8 +489,9 @@ impl Trait {
             always_firth: effort.always_firth || !null.fitted,
             visit_all: effort.visit_all || !null.fitted,
         };
-        let found = null.project(carriers, &self.rows)?;
-        let (score, variance) = (found.score, found.variance()?);
+        let (coded, sign) = null.recode(carriers);
+        let found = null.project(&coded, &self.rows)?;
+        let (score, variance) = (sign * found.score, found.variance()?);
         let z = score / variance.sqrt();
         if !effort.always_firth && chi_square_1_tail(z * z) >= FIRTH_BELOW {
             let (beta, se) = (score / variance, variance.sqrt().recip());
@@ -492,7 +503,7 @@ impl Trait {
         if null.relatives.is_some() {
             // The likelihood takes the polygenic effects as known. The score has the same value with
             // and without this, so that the ratio of its variances corrects the statistic.
-            let known = null.project_without_relatives(carriers, &self.rows)?;
+            let known = null.project_without_relatives(&coded, &self.rows)?;
             let ratio = known.left() / variance;
             estimate.beta *= ratio;
             estimate.se *= ratio.sqrt();

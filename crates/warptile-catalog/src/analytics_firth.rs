@@ -1,6 +1,11 @@
 //! Firth's penalised likelihood ratio test of one allele in a logistic regression.
 
-use crate::analytics_blocks::{self, Block, LANES, Lanes, times};
+#![allow(
+    clippy::inline_always,
+    reason = "these functions must become a part of the vectorised caller"
+)]
+
+use crate::analytics_blocks::{self, Block, LANES, Lanes, times, vectorised};
 use crate::analytics_linalg::{
     cholesky, dot, inverse_from_factor, solve_lower, solve_lower_transposed,
 };
@@ -77,6 +82,14 @@ impl Penalised {
     }
 
     fn at(&self, visited: &[Visited], change: &[f64]) -> Option<Slope> {
+        vectorised(
+            #[inline(always)]
+            || self.at_with(visited, change),
+        )
+    }
+
+    #[inline(always)]
+    fn at_with(&self, visited: &[Visited], change: &[f64]) -> Option<Slope> {
         let mut information = self.rest_information.clone();
         let mut gradient = self.rest_gradient.clone();
         let mut value = dot(&gradient, change);

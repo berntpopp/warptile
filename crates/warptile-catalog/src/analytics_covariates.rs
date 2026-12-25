@@ -6,11 +6,17 @@
 //! without a genotype are removed from the basis by an exact low-rank downdate, or by a new fit
 //! when the downdate would lose precision.
 
+#![allow(
+    clippy::inline_always,
+    reason = "these functions must become a part of the vectorised caller"
+)]
+
 use std::collections::BTreeMap;
 
 use warptile_core::CoreError;
 
 use crate::analytics::{u64_to_f64, usize_to_f64};
+use crate::analytics_blocks::vectorised;
 use crate::analytics_gwas::{GwasSite, GwasTraitResult};
 use crate::analytics_linalg::{Collinear, Factor, cholesky, dot, solve_lower};
 use crate::analytics_sites::SiteGenotypes;
@@ -359,7 +365,10 @@ impl Design {
             .filter_map(|&s| self.row(s))
             .collect();
         let n = self.members.len().saturating_sub(removed.len());
-        let sums = self.site_sums(site, n, one, two);
+        let sums = vectorised(
+            #[inline(always)]
+            || self.site_sums(site, n, one, two),
+        );
         let slopes = self.slopes(table, site, &sums, &removed);
 
         let haploid = site
@@ -389,6 +398,7 @@ impl Design {
     /// Projections of the genotype, coded as the difference from the commonest dosage. This leaves
     /// the slope as it is, sums over as few subjects as possible, and avoids cancellation when
     /// nearly everyone carries the allele.
+    #[inline(always)]
     fn site_sums(&self, site: &SiteGenotypes, n: usize, one: usize, two: usize) -> SiteSums {
         let zero = n.saturating_sub(one).saturating_sub(two);
         let mut sums = SiteSums {
@@ -424,6 +434,7 @@ impl Design {
         sums
     }
 
+    #[inline(always)]
     fn add(&self, sums: &mut SiteSums, subject: u32, x: f64) {
         let Some((basis, traits)) = self.row(subject) else {
             return;
