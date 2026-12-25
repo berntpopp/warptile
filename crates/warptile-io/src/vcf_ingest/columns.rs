@@ -113,21 +113,22 @@ impl Coverage {
     /// Runs of positions without the ones at which all lines are in `missing`, which holds one
     /// sorted entry per line and position.
     fn runs(&self, missing: &[u32]) -> Vec<(u32, u32)> {
+        // Only the few positions in `missing` can end a run.
         let mut runs = Vec::new();
-        let mut open: Option<(u32, u32)> = None;
-        let mut missing = missing;
-        for (&pos, &lines) in self.positions.iter().zip(&self.lines) {
-            let before = missing.partition_point(|p| *p < pos);
-            missing = missing.get(before..).unwrap_or(&[]);
-            let count = missing.iter().take_while(|p| **p == pos).count();
-            if u32::try_from(count).is_ok_and(|c| c < lines) {
-                let end = pos.saturating_add(1);
-                open = Some(open.map_or((pos, end), |(start, _)| (start, end)));
-            } else {
-                runs.extend(open.take());
+        let mut rest = self.positions.as_slice();
+        let mut rest_lines = self.lines.as_slice();
+        for same in missing.chunk_by(|a, b| a == b) {
+            let Some(pos) = same.first() else { continue };
+            let before = rest.partition_point(|p| p < pos);
+            let lines = rest_lines.get(before).copied().unwrap_or(u32::MAX);
+            if rest.get(before) != Some(pos) || u32::try_from(same.len()).is_ok_and(|n| n < lines) {
+                continue;
             }
+            runs.extend(run_over(rest.get(..before)));
+            rest = rest.get(before + 1..).unwrap_or(&[]);
+            rest_lines = rest_lines.get(before + 1..).unwrap_or(&[]);
         }
-        runs.extend(open);
+        runs.extend(run_over(Some(rest)));
         runs
     }
 
@@ -138,6 +139,12 @@ impl Coverage {
             .map(|(start, end)| Fact::Cover(CoverFact::new(stripe, modality, start, end)))
             .collect()
     }
+}
+
+/// The interval from the first to the last of `positions`.
+fn run_over(positions: Option<&[u32]>) -> Option<(u32, u32)> {
+    let positions = positions?;
+    Some((*positions.first()?, positions.last()?.saturating_add(1)))
 }
 
 /// Output of one stripe under construction.
@@ -607,4 +614,34 @@ fn replay(
         blocks,
         facts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_end_only_where_all_lines_are_missing() {
+        let (positions, lines) = (vec![3, 4, 9, 10], vec![1, 2, 1, 1]);
+        let coverage = Coverage { positions, lines };
+        // Every choice of up to two missing entries per position.
+        for choice in 0..3_u32.pow(4) {
+            let missing_at = |i: u32| choice / 3_u32.pow(i) % 3;
+            let mut missing = Vec::new();
+            let mut expected: Vec<(u32, u32)> = Vec::new();
+            let mut open = false;
+            let all = coverage.positions.iter().zip(&coverage.lines);
+            for (i, (&pos, &lines)) in (0..).zip(all) {
+                missing.extend((0..missing_at(i)).map(|_| pos));
+                let called = missing_at(i) < lines;
+                match expected.last_mut().filter(|_| open) {
+                    Some(run) if called => run.1 = pos + 1,
+                    None if called => expected.push((pos, pos + 1)),
+                    _ => {}
+                }
+                open = called;
+            }
+            assert_eq!(coverage.runs(&missing), expected, "{missing:?}");
+        }
+    }
 }
