@@ -82,9 +82,23 @@ impl WarptileEngine {
                 submission.partition, submission.subject.0, submission.modality
             )));
         }
+        let hidden = if self.may_hide_facts(
+            submission.subject,
+            submission.modality,
+            submission.partition,
+        ) {
+            self.collect_slot_facts(
+                submission.subject.stripe_id()?,
+                submission.subject,
+                submission.modality,
+                SlotKind::of(submission.partition),
+            )?
+        } else {
+            BTreeSet::new()
+        };
         let facts = derive_callset_facts(&submission, self.staged.policy.min_dp)?;
-        let added = encode_fact_deltas(&facts, 1)?;
-        self.register_atomically(&submission, None, Vec::new(), added)
+        let (retracted, added) = encode_fact_changes(&hidden, &facts)?;
+        self.register_atomically(&submission, None, retracted, added)
             .await
     }
 
@@ -124,10 +138,7 @@ impl WarptileEngine {
         let slot = SlotKind::of(old.partition);
         let old_facts = self.collect_slot_facts(stripe, old.subject, old.modality, slot)?;
         let new_facts = derive_callset_facts(&new_submission, self.staged.policy.min_dp)?;
-        let retract_set: BTreeSet<WindowFact> = old_facts.difference(&new_facts).copied().collect();
-        let add_set: BTreeSet<WindowFact> = new_facts.difference(&old_facts).copied().collect();
-        let retract_records = encode_fact_deltas(&retract_set, -1)?;
-        let add_records = encode_fact_deltas(&add_set, 1)?;
+        let (retract_records, add_records) = encode_fact_changes(&old_facts, &new_facts)?;
 
         self.register_atomically(&new_submission, Some(old), retract_records, add_records)
             .await
@@ -289,9 +300,12 @@ impl WarptileEngine {
         }
     }
 
-    /// Retracts an active callset, clears its modality active bit, and flips the subject's
-    /// tombstone bit if no active callsets remain for that subject. The deletion is durable after
-    /// the next `flush()` or durable ingest.
+    /// Removes an active callset and flips the subject's tombstone bit if no active callsets remain
+    /// for that subject. The deletion is durable after the next `flush()` or durable ingest.
+    ///
+    /// A germline callset only loses its modality active bit, which hides its facts from every
+    /// read. They leave the store when the stripe is compacted, or when the slot gets a new callset.
+    /// Somatic callsets have no such bit, so their facts are retracted one by one.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if unknown, [`CoreError::CryptoShredded`] if shredded, or
@@ -308,8 +322,13 @@ impl WarptileEngine {
         let stripe = desc.subject.stripe_id()?;
         let local = desc.subject.local_id();
         let slot = SlotKind::of(desc.partition);
-        let old_facts = self.collect_slot_facts(stripe, desc.subject, desc.modality, slot)?;
-        let retract_records = encode_fact_deltas(&old_facts, -1)?;
+        let retract_records = match slot {
+            SlotKind::Germline => Vec::new(),
+            SlotKind::Somatic => encode_fact_deltas(
+                &self.collect_slot_facts(stripe, desc.subject, desc.modality, slot)?,
+                -1,
+            )?,
+        };
 
         let mut deleted = desc.clone();
         deleted.status = CallsetStatus::Deleted;
@@ -492,6 +511,21 @@ impl WarptileEngine {
         }
         Ok(count)
     }
+}
+
+type FactRecords = Vec<(WindowId, WalRecord)>;
+
+/// Records that retract what only `old` has, and those that add what only `new` has.
+fn encode_fact_changes(
+    old: &BTreeSet<WindowFact>,
+    new: &BTreeSet<WindowFact>,
+) -> Result<(FactRecords, FactRecords), CoreError> {
+    let retracted: BTreeSet<WindowFact> = old.difference(new).copied().collect();
+    let added: BTreeSet<WindowFact> = new.difference(old).copied().collect();
+    Ok((
+        encode_fact_deltas(&retracted, -1)?,
+        encode_fact_deltas(&added, 1)?,
+    ))
 }
 
 fn ensure_active_callset(desc: &CallsetDescriptor) -> Result<(), CoreError> {

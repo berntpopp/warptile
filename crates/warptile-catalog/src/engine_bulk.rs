@@ -40,6 +40,7 @@ use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
 use crate::facts::{Fact, apply_wal, derive_callset_facts};
 use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
+use crate::hidden_slots::HiddenSlots;
 use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::{CallsetStatus, CallsetSubmission, PlaneEntry};
@@ -268,7 +269,9 @@ impl WarptileEngine {
         }
 
         let mut working_vectors: BTreeMap<SubjectStripeId, StripeMvccVector> = BTreeMap::new();
+        let mut hidden = HiddenSlots::default();
         for desc in descs {
+            hidden.note(self, desc.subject, desc.modality, desc.partition);
             let stripe = desc.subject.stripe_id()?;
             let vector = working_vectors.entry(stripe).or_insert_with(|| {
                 self.vectors
@@ -295,8 +298,11 @@ impl WarptileEngine {
                 derive_stripe_window_facts_parallel(stripe_subs, min_dp)?;
             total_added_events = total_added_events.saturating_add(added_events);
 
-            let (base_facts, previous_planes) =
+            let (mut base_facts, previous_planes) =
                 self.load_existing_stripe_state(stripe, wal_snap_lsn)?;
+            for stored in base_facts.values_mut() {
+                hidden.remove_from(stored);
+            }
             let working_vec = working_vectors
                 .remove(&stripe)
                 .unwrap_or_else(|| StripeMvccVector::new(stripe));

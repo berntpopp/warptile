@@ -77,3 +77,15 @@ earlier, at most 8. Every transition must change the state, and offsets must sta
 
 `WBS4` stores the change between neighbouring sites, which lists the no-calls of both. If no-calls
 differ from site to site, the set itself is about half as long.
+
+## Deleted callsets
+
+Deleting a germline callset clears its bit in `active_by_modality` and writes `RetireCallset` to the log, plus
+`TombstoneSubject` if the subject has no other callset. Its facts stay in the tiles and in the log. Readers must therefore
+skip every germline fact, except covers, whose subject is tombstoned or not active for that modality. Compaction drops them.
+
+A writer that gives such a slot a new callset must first retract the old facts, or leave them out when it rewrites the
+tiles. Stores written before this rule hold a retraction per fact instead, which readers fold as before. Versions of Warptile
+from before this rule read new stores correctly, but must not add a callset to a slot whose callset was deleted.
+
+Somatic callsets have no active bit, so deleting one still writes a retraction per fact.

@@ -31,6 +31,7 @@ use crate::engine::WarptileEngine;
 use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
 use crate::facts::{Fact, apply_wal};
 use crate::frame::{len_u64, put_create_bytes};
+use crate::hidden_slots::HiddenSlots;
 use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::CallsetStatus;
@@ -44,6 +45,8 @@ pub struct BulkWindowIngestSession {
     callset_subjects: HashMap<CallsetId, GlobalSubjectId>,
     karyotype: SexKaryotype,
     wal_snap_lsn: u64,
+    /// Slots of this session whose stored facts must not come back.
+    hidden: HiddenSlots,
     working_vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
     /// Engine vectors at session start, to detect changes that the session's tiles would miss.
     base_vectors: BTreeMap<SubjectStripeId, Option<StripeMvccVector>>,
@@ -95,6 +98,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
     let mut seen_slots = HashSet::with_capacity(meta_list.len());
     let mut callset_subjects = HashMap::with_capacity(meta_list.len());
     let mut working_vectors: BTreeMap<SubjectStripeId, StripeMvccVector> = BTreeMap::new();
+    let mut hidden = HiddenSlots::default();
 
     for meta in &meta_list {
         if engine.staged.shredded_subjects.contains(&meta.subject)
@@ -132,6 +136,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
             )));
         }
         callset_subjects.insert(meta.callset_id, meta.subject);
+        hidden.note(engine, meta.subject, meta.modality, meta.partition);
         let vector = working_vectors.entry(stripe).or_insert_with(|| {
             engine
                 .vectors
@@ -176,6 +181,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         karyotype,
         wal_snap_lsn,
         working_vectors,
+        hidden,
         base_vectors,
         packs: engine.packs.clone(),
         open_guard: Arc::clone(&engine.writer.bulk_sessions),
@@ -461,7 +467,7 @@ impl BulkWindowIngestSession {
                 .into_iter()
                 .filter(|&w| w != CATALOG_WINDOW)
                 .collect();
-            if vector.tombstone_ratio() > 0.0 {
+            if vector.tombstone_ratio() > 0.0 || self.hidden.concern(stripe) {
                 windows.extend(engine.partitions.compacted_windows_of_stripe(stripe));
             }
             let (generation, folded_lsn) = self
@@ -523,6 +529,7 @@ impl BulkWindowIngestSession {
             BTreeMap::new()
         };
         apply_wal(&mut counts, window, wal_entries);
+        self.hidden.remove_from(&mut counts);
         Ok(Some(counts))
     }
 

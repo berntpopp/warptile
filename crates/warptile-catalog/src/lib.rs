@@ -43,6 +43,7 @@ mod facts_ploidy;
 mod facts_runs;
 mod facts_star;
 pub mod frame;
+mod hidden_slots;
 pub mod kv;
 mod kv_object_store;
 pub mod manifest;
