@@ -17,6 +17,7 @@ mod cmd_write;
 mod cohort_scan;
 mod count_basis;
 mod erasure;
+mod gwas_table;
 mod ingest_plan;
 mod output;
 mod site_lists;
@@ -47,6 +48,7 @@ async fn main() -> ExitCode {
     // `--output -` owns standard output, so the JSON status moves to standard error.
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
+        Command::Gwas(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
         _ => false,
     };

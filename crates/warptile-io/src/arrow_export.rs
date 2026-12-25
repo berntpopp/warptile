@@ -544,11 +544,12 @@ pub const fn consequence_class_name(class: ConsequenceClass) -> &'static str {
 /// Encodes a 64-byte [`AlleleUid`] as lowercase hexadecimal (128 ASCII characters).
 #[must_use]
 pub fn encode_uid_hex(uid: &AlleleUid) -> String {
-    use std::fmt::Write as _;
     let bytes = uid.to_bytes();
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
+        for nibble in [b >> 4, b & 15] {
+            out.push(char::from_digit(u32::from(nibble), 16).unwrap_or('0'));
+        }
     }
     out
 }

@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use warptile_core::CoreError;
 
 use crate::analytics::{u64_to_f64, usize_to_f64};
+use crate::analytics_gwas::{GwasSite, GwasTraitResult};
 use crate::analytics_linalg::{Collinear, Factor, cholesky, dot, solve_lower};
-use crate::analytics_matmul::{GwasSite, GwasTraitResult};
 use crate::analytics_sites::SiteGenotypes;
 use crate::analytics_stats::{Slope, slope_of};
 
@@ -134,6 +134,10 @@ impl AdjustedModel {
             designs,
             constant_covariates,
         })
+    }
+
+    pub(crate) const fn n_traits(&self) -> usize {
+        self.table.phenotypes.len()
     }
 
     /// One result per trait, in input order.

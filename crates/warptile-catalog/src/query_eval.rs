@@ -189,6 +189,10 @@ struct PloidyMasks {
 }
 
 impl ExpectedPloidy {
+    pub(crate) const fn is_autosome(&self) -> bool {
+        matches!(self.kind, ContigPloidyKind::Autosome)
+    }
+
     pub(crate) fn new(
         ctx: QueryContext<'_>,
         contig: ContigId,
@@ -524,6 +528,12 @@ impl AlleleDose {
         } else {
             u8::from(self.one.contains(local))
         }
+    }
+
+    /// Copies of the allele.
+    pub(crate) fn ac(&self) -> u64 {
+        let two = self.two.popcnt().saturating_mul(2);
+        self.one.popcnt().saturating_add(two)
     }
 
     pub(crate) fn counts(&self) -> DoseCounts {

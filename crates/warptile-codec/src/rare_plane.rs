@@ -156,6 +156,15 @@ pub(super) fn padding_is_zero_bits(plane: &[u8], k: usize) -> bool {
     used == 0 || plane.last().is_none_or(|last| last >> used == 0)
 }
 
+/// Carriers of a [`RareSiteEntry`] that have an attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarrierSubset {
+    /// Every carrier.
+    All,
+    /// These, ascending; possibly none.
+    Some(Vec<u16>),
+}
+
 impl RareSiteEntry {
     /// Builds an entry from unsorted carrier calls.
     ///
@@ -242,6 +251,38 @@ impl RareSiteEntry {
     #[must_use]
     pub fn carriers(&self) -> &[u16] {
         &self.carriers
+    }
+
+    /// Homozygous carriers.
+    #[must_use]
+    pub fn hom_alt_carriers(&self) -> CarrierSubset {
+        self.subset(&self.hom_alt)
+    }
+
+    /// Phased carriers.
+    #[must_use]
+    pub fn phased_carriers(&self) -> CarrierSubset {
+        self.subset(&self.phased)
+    }
+
+    /// Carriers with `FILTER == PASS`.
+    #[must_use]
+    pub fn pass_carriers(&self) -> CarrierSubset {
+        self.subset(&self.pass)
+    }
+
+    fn subset(&self, plane: &[u8]) -> CarrierSubset {
+        if plane.iter().all(|&byte| byte == 0) {
+            return CarrierSubset::Some(Vec::new());
+        }
+        let ranked = self.carriers.iter().enumerate();
+        let set = ranked.filter(|&(rank, _)| get_bit(plane, rank));
+        let ids: Vec<u16> = set.map(|(_, &id)| id).collect();
+        if ids.len() == self.carriers.len() {
+            CarrierSubset::All
+        } else {
+            CarrierSubset::Some(ids)
+        }
     }
 
     /// Returns `k_stripe`.

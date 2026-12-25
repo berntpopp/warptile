@@ -644,3 +644,5 @@ summary query returned for one compacted window:
   have a row without carriers.
 - Any commit that rewrites a tile of the window drops the reference; garbage
   collection, which a GDPR shred runs at once, then deletes the object.
+
+How a deleted callset stays hidden until then: [`wtl-packed-v1.md`](wtl-packed-v1.md).

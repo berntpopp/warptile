@@ -32,14 +32,16 @@ fn array_bitmap(values: &[u16]) -> Option<Bitmap> {
         return None;
     }
     let last = u16::try_from(values.len().checked_sub(1)?).ok()?;
-    let mut wire = Vec::with_capacity(values.len().saturating_mul(2).saturating_add(16));
-    wire.extend_from_slice(&NO_RUN_COOKIE.to_le_bytes());
-    wire.extend_from_slice(&1_u32.to_le_bytes());
-    wire.extend_from_slice(&0_u16.to_le_bytes());
-    wire.extend_from_slice(&last.to_le_bytes());
-    wire.extend_from_slice(&HEADER_LEN.to_le_bytes());
-    for v in values {
-        wire.extend_from_slice(&v.to_le_bytes());
+    let header_len = usize::try_from(HEADER_LEN).ok()?;
+    let mut wire = vec![0_u8; values.len().saturating_mul(2).saturating_add(header_len)];
+    let (header, body) = wire.split_at_mut_checked(header_len)?;
+    // Cookie, one container, its key 0 and cardinality less one, and its offset.
+    let fields = [NO_RUN_COOKIE, 1, u32::from(last) << 16, HEADER_LEN];
+    for (slot, field) in header.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+        *slot = field.to_le_bytes();
+    }
+    for (slot, v) in body.as_chunks_mut::<2>().0.iter_mut().zip(values) {
+        *slot = v.to_le_bytes();
     }
     Bitmap::try_deserialize::<Portable>(&wire)
 }

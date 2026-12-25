@@ -1,0 +1,411 @@
+//! Single-variant association tests.
+//!
+//! A [`GwasPlan`] holds what does not depend on the variant. Windows are tested independently, so a
+//! caller can write results without holding those of a whole genome.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+use warptile_core::{
+    AlleleUid, ContigId, CoreError, ModalitySlot, PrecedenceOrder, VariantClass, WindowId,
+};
+
+use crate::analytics::u64_to_f64;
+use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site, map_windows_in_order};
+use crate::analytics_stats::RegressionSums;
+use crate::engine::WarptileEngine;
+use crate::query_window::{RegionRequest, windows_in_range};
+
+/// Per-site multi-trait `X^T · Y` vector returned by [`WarptileEngine::gwas_xty`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GwasSiteScore {
+    /// Contig anchoring the variant site.
+    pub contig: ContigId,
+    /// Zero-based genomic start coordinate.
+    pub pos_0based: u32,
+    /// Canonical [`AlleleUid`].
+    pub allele_uid: AlleleUid,
+    /// Dot product `sum_i x_{i,site} * y_{i,t}` for each trait `t` in `0..phenotypes.len()`.
+    pub xty: Vec<f64>,
+}
+
+/// Association of one allele with every trait.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GwasSite {
+    /// Contig anchoring the variant site.
+    pub contig: ContigId,
+    /// Zero-based genomic start coordinate.
+    pub pos_0based: u32,
+    /// Canonical [`AlleleUid`].
+    pub allele_uid: AlleleUid,
+    /// One result per trait, in input order.
+    pub traits: Vec<GwasTraitResult>,
+}
+
+/// Linear regression of one trait on the allele dosage, with an intercept.
+///
+/// Only subjects with a genotype, a phenotype and every covariate take part.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GwasTraitResult {
+    /// Subjects in the regression.
+    pub n: u64,
+    /// Allele count among them.
+    pub ac: u64,
+    /// Allele number among them (including `*`).
+    pub an: u64,
+    /// `sum_i x_i * y_i`.
+    pub xty: f64,
+    /// Effect per allele copy; `None` when it is undefined: a constant genotype or phenotype, a
+    /// genotype collinear with the covariates, or no residual degree of freedom.
+    pub beta: Option<f64>,
+    /// Standard error of `beta`.
+    pub se: Option<f64>,
+    /// `beta / se`, Student-t distributed with `n - 2` degrees of freedom, less one per covariate.
+    pub t_stat: Option<f64>,
+    /// Two-sided p-value of `t_stat`.
+    pub p_value: Option<f64>,
+}
+
+/// Region filter of a GWAS scan; `None` means unrestricted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GwasRegion {
+    /// Contig.
+    pub contig: Option<ContigId>,
+    /// Inclusive zero-based start.
+    pub start_0based: Option<u32>,
+    /// Exclusive zero-based end.
+    pub end_0based_excl: Option<u32>,
+}
+
+impl GwasRegion {
+    fn range(&self) -> Range<u32> {
+        self.start_0based.unwrap_or(0)..self.end_0based_excl.unwrap_or(u32::MAX)
+    }
+}
+
+/// Subjects, traits and covariates of a GWAS, ready to be applied to variants.
+pub struct GwasPlan {
+    index: SubjectIndex,
+    modality: Option<ModalitySlot>,
+    model: Model,
+}
+
+enum Model {
+    Simple(Vec<TraitColumn>),
+    Adjusted(Box<AdjustedModel>),
+}
+
+impl GwasPlan {
+    /// Per trait, the covariates left out because all its subjects share one value.
+    #[must_use]
+    pub fn constant_covariates(&self) -> &[Vec<String>] {
+        match &self.model {
+            Model::Simple(_) => &[],
+            Model::Adjusted(model) => &model.constant_covariates,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        let traits = match &self.model {
+            Model::Simple(traits) => traits.len(),
+            Model::Adjusted(model) => model.n_traits(),
+        };
+        traits == 0 || self.index.subjects.is_empty()
+    }
+
+    fn regress(&self, site: &SiteGenotypes) -> Vec<GwasTraitResult> {
+        match &self.model {
+            Model::Simple(traits) => traits.iter().map(|t| t.regress(site)).collect(),
+            Model::Adjusted(model) => model.regress(site),
+        }
+    }
+}
+
+impl WarptileEngine {
+    /// Multi-trait `X^T · Y` over subjects with a genotype; a thin view of [`Self::gwas_linear`].
+    ///
+    /// # Errors
+    /// Same as [`Self::gwas_linear`], and [`CoreError::Codec`] on non-finite phenotypes.
+    pub fn gwas_xty(
+        &self,
+        phenotypes: &[Vec<f64>],
+        contig: Option<ContigId>,
+        start_0based: Option<u32>,
+        end_0based_excl: Option<u32>,
+        modality: Option<ModalitySlot>,
+    ) -> Result<Vec<GwasSiteScore>, CoreError> {
+        let phenotypes: Vec<Vec<Option<f64>>> = phenotypes
+            .iter()
+            .map(|t| t.iter().copied().map(Some).collect())
+            .collect();
+        let region = GwasRegion {
+            contig,
+            start_0based,
+            end_0based_excl,
+        };
+        let sites = self.gwas_linear(&phenotypes, region, modality)?;
+        Ok(sites
+            .into_iter()
+            .map(|site| GwasSiteScore {
+                contig: site.contig,
+                pos_0based: site.pos_0based,
+                allele_uid: site.allele_uid,
+                xty: site.traits.iter().map(|t| t.xty).collect(),
+            })
+            .collect())
+    }
+
+    /// Tests every allele of `region` for association with each trait by ordinary least squares
+    /// with an intercept and no covariates (the model of `plink2 --glm allow-no-covars` for
+    /// quantitative traits).
+    ///
+    /// # Errors
+    /// Same as [`Self::gwas_plan`] and [`Self::gwas_window`].
+    pub fn gwas_linear(
+        &self,
+        phenotypes: &[Vec<Option<f64>>],
+        region: GwasRegion,
+        modality: Option<ModalitySlot>,
+    ) -> Result<Vec<GwasSite>, CoreError> {
+        self.gwas_sites(&self.gwas_plan(phenotypes, None, modality)?, region)
+    }
+
+    /// [`Self::gwas_linear`] with covariates, the model of `plink2 --glm hide-covar`.
+    ///
+    /// # Errors
+    /// Same as [`Self::gwas_plan`] and [`Self::gwas_window`].
+    pub fn gwas_linear_covariates(
+        &self,
+        phenotypes: &[Vec<Option<f64>>],
+        covariates: &GwasCovariates,
+        region: GwasRegion,
+        modality: Option<ModalitySlot>,
+    ) -> Result<AdjustedGwas, CoreError> {
+        let plan = self.gwas_plan(phenotypes, Some(covariates), modality)?;
+        Ok(AdjustedGwas {
+            sites: self.gwas_sites(&plan, region)?,
+            constant_covariates: plan.constant_covariates().to_vec(),
+        })
+    }
+
+    /// Prepares the regression of each trait on the allele dosage.
+    ///
+    /// `phenotypes[trait][subject]` follows [`Self::live_subjects`]; `None` marks a missing
+    /// phenotype. Subjects lacking the genotype or the phenotype are excluded per trait and site,
+    /// and those without a value for every covariate from all.
+    ///
+    /// A covariate with one value among the subjects of a trait is left out for that trait. With
+    /// covariates, statistics are undefined where the predictors at a site exceed the `plink2`
+    /// collinearity limits (absolute correlation 0.999, variance inflation factor 50).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on phenotypes or covariates of the wrong length or with
+    /// non-finite values, or on covariates that exceed the collinearity limits among themselves.
+    pub fn gwas_plan(
+        &self,
+        phenotypes: &[Vec<Option<f64>>],
+        covariates: Option<&GwasCovariates>,
+        modality: Option<ModalitySlot>,
+    ) -> Result<GwasPlan, CoreError> {
+        let index = SubjectIndex::live(self, modality)?;
+        let n_subjects = index.subjects.len();
+        let model = if let Some(covariates) = covariates {
+            let model = AdjustedModel::new(phenotypes, covariates, n_subjects)?;
+            Model::Adjusted(Box::new(model))
+        } else {
+            let traits = phenotypes.iter().enumerate();
+            let traits = traits.map(|(i, column)| TraitColumn::new(i, column, n_subjects));
+            Model::Simple(traits.collect::<Result<_, _>>()?)
+        };
+        Ok(GwasPlan {
+            index,
+            modality,
+            model,
+        })
+    }
+
+    /// Windows of `region` that hold data, in the order of results.
+    #[must_use]
+    pub fn gwas_windows(&self, region: GwasRegion) -> Vec<WindowId> {
+        let ctx = self.query_context();
+        let contigs = region.contig.map_or_else(
+            || self.contigs_with_data(),
+            |contig| BTreeSet::from([contig]),
+        );
+        contigs
+            .into_iter()
+            .flat_map(|contig| windows_in_range(ctx, contig, &region.range()))
+            .collect()
+    }
+
+    /// Tests the alleles of `region` in one window, ascending by position and allele.
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors.
+    pub fn gwas_window(
+        &self,
+        plan: &GwasPlan,
+        region: GwasRegion,
+        window: WindowId,
+    ) -> Result<Vec<GwasSite>, CoreError> {
+        let mut out = Vec::new();
+        if plan.is_empty() {
+            return Ok(out);
+        }
+        let request = RegionRequest {
+            contig: window.contig,
+            range: region.range(),
+            order: PrecedenceOrder::default_for_class(VariantClass::Snv),
+            only: plan.modality,
+            alleles: None,
+        };
+        self.leaving_tile_cache(window, || {
+            for_each_site(
+                self.query_context(),
+                &plan.index,
+                window,
+                &request,
+                |site| {
+                    if let Some(allele_uid) = site.uid {
+                        out.push(GwasSite {
+                            contig: window.contig,
+                            pos_0based: site.pos,
+                            allele_uid,
+                            traits: plan.regress(site),
+                        });
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+        Ok(out)
+    }
+
+    fn gwas_sites(&self, plan: &GwasPlan, region: GwasRegion) -> Result<Vec<GwasSite>, CoreError> {
+        let mut out = Vec::new();
+        map_windows_in_order(
+            &self.gwas_windows(region),
+            |&window| self.gwas_window(plan, region, window),
+            |part| out.extend(part),
+        )?;
+        Ok(out)
+    }
+
+    fn contigs_with_data(&self) -> BTreeSet<ContigId> {
+        let ctx = self.query_context();
+        let mut out: BTreeSet<ContigId> = self
+            .partitions
+            .super_tiles
+            .keys()
+            .map(|id| id.window.contig)
+            .collect();
+        for &stripe in self.vectors.keys() {
+            out.extend(
+                ctx.wal
+                    .windows_of_stripe(stripe)
+                    .into_iter()
+                    .map(|w| w.contig),
+            );
+        }
+        out
+    }
+}
+
+/// One phenotype, centred to keep the regression sums well conditioned.
+struct TraitColumn {
+    mean: f64,
+    /// Centred values; `NaN` marks a missing phenotype.
+    centred: Vec<f64>,
+    n: u64,
+    y: f64,
+    yy: f64,
+}
+
+impl TraitColumn {
+    fn new(idx: usize, values: &[Option<f64>], n_subjects: usize) -> Result<Self, CoreError> {
+        if values.len() != n_subjects {
+            return Err(CoreError::Codec(format!(
+                "phenotype trait {idx} length {} does not match live subject count {n_subjects}",
+                values.len()
+            )));
+        }
+        let mut n = 0_u64;
+        let mut mean = 0.0;
+        for value in values.iter().copied().flatten() {
+            if !value.is_finite() {
+                return Err(CoreError::Codec(format!(
+                    "non-finite phenotype value {value} in trait {idx}"
+                )));
+            }
+            n = n.saturating_add(1);
+            mean += (value - mean) / u64_to_f64(n);
+        }
+        let centred: Vec<f64> = values
+            .iter()
+            .map(|v| v.map_or(f64::NAN, |v| v - mean))
+            .collect();
+        let present = || centred.iter().copied().filter(|v| !v.is_nan());
+        Ok(Self {
+            mean,
+            n,
+            y: present().sum(),
+            yy: present().map(|v| v * v).sum(),
+            centred,
+        })
+    }
+
+    /// Centred phenotype of a subject, `None` when missing.
+    fn value(&self, subject: u32) -> Option<f64> {
+        self.centred
+            .get(usize::try_from(subject).ok()?)
+            .copied()
+            .filter(|v| !v.is_nan())
+    }
+
+    fn regress(&self, site: &SiteGenotypes) -> GwasTraitResult {
+        let mut sums = RegressionSums {
+            y: self.y,
+            yy: self.yy,
+            ..RegressionSums::default()
+        };
+        let (mut n, mut ac) = (self.n, 0_u64);
+        for &subject in site.missing.iter().chain(&site.absent) {
+            if let Some(y) = self.value(subject) {
+                n = n.saturating_sub(1);
+                sums.y -= y;
+                sums.yy -= y * y;
+            }
+        }
+        let mut xty = 0.0;
+        for &(subject, dosage) in &site.carriers {
+            if let Some(y) = self.value(subject) {
+                let x = f64::from(dosage);
+                ac += u64::from(dosage);
+                sums.xx += x * x;
+                sums.xy += x * y;
+                xty += x * (y + self.mean);
+            }
+        }
+        let haploid = site
+            .haploid
+            .iter()
+            .filter(|&&s| self.value(s).is_some())
+            .count();
+        (sums.n, sums.x) = (u64_to_f64(n), u64_to_f64(ac));
+        let slope = sums.slope();
+        GwasTraitResult {
+            n,
+            ac,
+            an: n
+                .saturating_mul(2)
+                .saturating_sub(u64::try_from(haploid).unwrap_or(u64::MAX)),
+            xty,
+            beta: slope.map(|s| s.beta),
+            se: slope.map(|s| s.se),
+            t_stat: slope.map(|s| s.t),
+            p_value: slope.map(|s| s.p),
+        }
+    }
+}

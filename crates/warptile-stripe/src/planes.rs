@@ -10,10 +10,10 @@
 
 use croaring::Bitmap;
 pub use warptile_codec::{
-    CommonPlaneBlock, CommonSitePosting, CommonSiteRef, EncodedCommonBlock, GQ_BIN_FLOORS,
-    LD_ANCHOR_WINDOW, LEGACY_GQ_BIN_BASE, PostingEncoding, RareCarrierCall, RareMiniBlock,
-    RarePlaneCodec, RareSiteEntry, WitnessEntry as CodecWitnessEntry, WitnessPlane, dequantize_gq,
-    quantize_gq,
+    CarrierSubset, CommonPlaneBlock, CommonSitePosting, CommonSiteRef, EncodedCommonBlock,
+    GQ_BIN_FLOORS, LD_ANCHOR_WINDOW, LEGACY_GQ_BIN_BASE, PostingEncoding, RareCarrierCall,
+    RareMiniBlock, RarePlaneCodec, RareSiteEntry, WitnessEntry as CodecWitnessEntry, WitnessPlane,
+    dequantize_gq, quantize_gq,
 };
 use warptile_codec::{bitmap_from_u16s, is_subset_plane};
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};
@@ -89,8 +89,10 @@ pub struct SitePlane {
     allele_idx: u32,
     carriers: Bitmap,
     hom_alt: Bitmap,
-    phased: Bitmap,
-    pass: Bitmap,
+    /// `None` if every carrier is phased, which saves a copy of the usual plane.
+    phased: Option<Bitmap>,
+    /// `None` if every carrier passes.
+    pass: Option<Bitmap>,
     gq_bins: Vec<u8>,
 }
 
@@ -113,11 +115,34 @@ impl SitePlane {
         hom_alt: Bitmap,
         phased: Bitmap,
         pass: Bitmap,
+        gq_bins: Vec<u8>,
+    ) -> Result<Self, CoreError> {
+        Self::from_parts(
+            allele_idx,
+            carriers,
+            hom_alt,
+            Some(phased),
+            Some(pass),
+            gq_bins,
+        )
+    }
+
+    /// [`Self::new`], where `None` stands for a plane of all carriers.
+    fn from_parts(
+        allele_idx: u32,
+        carriers: Bitmap,
+        hom_alt: Bitmap,
+        phased: Option<Bitmap>,
+        pass: Option<Bitmap>,
         mut gq_bins: Vec<u8>,
     ) -> Result<Self, CoreError> {
         check_local_bitmap(&carriers, "site carriers")?;
-        for (name, plane) in [("HOM_ALT", &hom_alt), ("PHASE", &phased), ("PASS", &pass)] {
-            if !is_subset_plane(plane, &carriers) {
+        for (name, plane) in [
+            ("HOM_ALT", Some(&hom_alt)),
+            ("PHASE", phased.as_ref()),
+            ("PASS", pass.as_ref()),
+        ] {
+            if !plane.is_none_or(|plane| is_subset_plane(plane, &carriers)) {
                 return Err(CoreError::Codec(format!(
                     "{name} plane is not a subset of carriers"
                 )));
@@ -139,12 +164,14 @@ impl SitePlane {
         if PlaneKind::classify(n) == PlaneKind::Common {
             gq_bins.clear();
         }
+        // A subset with as many members is the set itself.
+        let partial = |plane: &Bitmap| plane.cardinality() != n;
         Ok(Self {
             allele_idx,
             carriers,
             hom_alt,
-            phased,
-            pass,
+            phased: phased.filter(partial),
+            pass: pass.filter(partial),
             gq_bins,
         })
     }
@@ -171,8 +198,8 @@ impl SitePlane {
             site_key: self.allele_idx,
             carriers: self.carriers.clone(),
             hom_alt: self.hom_alt.clone(),
-            phased: self.phased.clone(),
-            pass: self.pass.clone(),
+            phased: self.phased().clone(),
+            pass: self.pass().clone(),
         }
     }
 
@@ -181,39 +208,22 @@ impl SitePlane {
     /// # Errors
     /// Propagates [`Self::new`] validation errors.
     pub fn from_rare_entry(entry: &RareSiteEntry, include_gq: bool) -> Result<Self, CoreError> {
-        let k = entry.carrier_count();
-        let mut carriers = Vec::with_capacity(k);
-        let mut attributes = [const { Vec::new() }; 3];
-        let mut gq_bins = Vec::with_capacity(if include_gq { k } else { 0 });
-        for (rank, call) in (0..k).filter_map(|rank| Some((rank, entry.call_at(rank)?))) {
-            carriers.push(call.subject.0);
-            for (ids, set) in attributes
-                .iter_mut()
-                .zip([call.hom_alt, call.phased, call.pass])
-            {
-                if set {
-                    ids.push(call.subject.0);
-                }
-            }
-            if include_gq {
-                gq_bins.push(entry.gq_nibble(rank).unwrap_or(0));
-            }
-        }
-        let carrier_plane = bitmap_from_u16s(&carriers);
-        let [hom_alt, phased, pass] = attributes.map(|ids| {
-            if ids.len() == carriers.len() {
-                carrier_plane.clone()
-            } else {
-                bitmap_from_u16s(&ids)
-            }
-        });
-        Self::new(
+        let gq_ranks = 0..if include_gq { entry.carrier_count() } else { 0 };
+        let carriers = bitmap_from_u16s(entry.carriers());
+        let partial = |subset| match subset {
+            CarrierSubset::All => None,
+            CarrierSubset::Some(ids) => Some(bitmap_from_u16s(&ids)),
+        };
+        let hom_alt = partial(entry.hom_alt_carriers()).unwrap_or_else(|| carriers.clone());
+        Self::from_parts(
             entry.site_key(),
-            carrier_plane,
+            carriers,
             hom_alt,
-            phased,
-            pass,
-            gq_bins,
+            partial(entry.phased_carriers()),
+            partial(entry.pass_carriers()),
+            gq_ranks
+                .map(|rank| entry.gq_nibble(rank).unwrap_or(0))
+                .collect(),
         )
     }
 
@@ -227,8 +237,8 @@ impl SitePlane {
         let count = self.k_stripe();
         let (hom_alt, phased, pass) = (
             membership(&self.hom_alt, count),
-            membership(&self.phased, count),
-            membership(&self.pass, count),
+            membership(self.phased(), count),
+            membership(self.pass(), count),
         );
         let mut calls = Vec::with_capacity(members.len());
         for (rank, raw) in members.into_iter().enumerate() {
@@ -274,14 +284,14 @@ impl SitePlane {
 
     /// Phased carriers.
     #[must_use]
-    pub const fn phased(&self) -> &Bitmap {
-        &self.phased
+    pub fn phased(&self) -> &Bitmap {
+        self.phased.as_ref().unwrap_or(&self.carriers)
     }
 
     /// `FILTER == PASS` carriers.
     #[must_use]
-    pub const fn pass(&self) -> &Bitmap {
-        &self.pass
+    pub fn pass(&self) -> &Bitmap {
+        self.pass.as_ref().unwrap_or(&self.carriers)
     }
 
     /// Rank-aligned `GQ` bins (Rare sites only), to be read with [`dequantize_gq`].
@@ -327,8 +337,15 @@ impl SitePlane {
         }
         self.carriers.andnot_inplace(shredded);
         self.hom_alt.andnot_inplace(shredded);
-        self.phased.andnot_inplace(shredded);
-        self.pass.andnot_inplace(shredded);
+        let left = self.carriers.cardinality();
+        for plane in [&mut self.phased, &mut self.pass] {
+            if let Some(partial) = plane {
+                partial.andnot_inplace(shredded);
+                if partial.cardinality() == left {
+                    *plane = None;
+                }
+            }
+        }
     }
 }
 

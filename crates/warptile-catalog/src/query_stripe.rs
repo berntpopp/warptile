@@ -44,13 +44,13 @@ pub(crate) struct ScanRequest {
 
 pub(crate) struct ColdSection {
     pub(crate) section: ModalitySection,
-    cursor: CallabilityForwardCursor,
+    pub(crate) cursor: CallabilityForwardCursor,
     stars: StarForwardCursor,
-    star_entries: HashMap<u32, usize>,
-    ploidy: Option<IntervalSweep>,
+    pub(crate) star_entries: HashMap<u32, usize>,
+    pub(crate) ploidy: Option<IntervalSweep>,
     /// Position of each allele's site plane, indexed by tile allele index.
     site_of: Vec<u32>,
-    band0: Option<IntervalSweep>,
+    pub(crate) band0: Option<IntervalSweep>,
 }
 
 const NO_SITE: u32 = u32::MAX;

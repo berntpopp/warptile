@@ -6,6 +6,7 @@
 
 pub mod analytics;
 mod analytics_covariates;
+mod analytics_gwas;
 mod analytics_linalg;
 mod analytics_matmul;
 mod analytics_sites;
@@ -43,6 +44,7 @@ mod facts_ploidy;
 mod facts_runs;
 mod facts_star;
 pub mod frame;
+mod hidden_slots;
 pub mod kv;
 mod kv_object_store;
 pub mod manifest;
@@ -53,6 +55,7 @@ pub mod model;
 pub mod partitions;
 pub mod query;
 mod query_bits;
+mod query_called;
 mod query_eval;
 mod query_genotypes;
 mod query_overlay;
@@ -74,10 +77,8 @@ mod window_summary;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
-pub use analytics_matmul::{
-    BatchPrsOutput, BatchPrsTraitSpec, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult,
-    PrsOptions,
-};
+pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
+pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
