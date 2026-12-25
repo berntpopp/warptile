@@ -1,7 +1,8 @@
 //! Firth's penalised likelihood ratio test of one allele in a logistic regression.
 
+use crate::analytics_blocks::{self, Block, LANES, Lanes, times};
 use crate::analytics_linalg::{
-    cholesky, dot, inverse_from_factor, quadratic_form, solve_lower, solve_lower_transposed,
+    cholesky, dot, inverse_from_factor, solve_lower, solve_lower_transposed,
 };
 
 const MAX_ITERATIONS: usize = 100;
@@ -37,6 +38,15 @@ pub(crate) struct Penalised {
     pub(crate) rest_information: Vec<Vec<f64>>,
 }
 
+/// Visited subjects of a [`Penalised`] likelihood.
+struct Visited {
+    predictors: Block,
+    eta: Lanes,
+    y: Lanes,
+    /// Sum of `ln(1 + exp(eta))`.
+    softplus: f64,
+}
+
 /// A [`Penalised`] likelihood at one point.
 struct Slope {
     /// Up to a constant.
@@ -48,7 +58,25 @@ struct Slope {
 }
 
 impl Penalised {
-    fn at(&self, change: &[f64]) -> Option<Slope> {
+    fn visited(&self) -> Vec<Visited> {
+        let rows = self.predictors.chunks(LANES.saturating_mul(self.width));
+        rows.zip(self.subjects.chunks(LANES))
+            .map(|(rows, subjects)| {
+                let (mut eta, mut y) = ([0.0; LANES], [0.0; LANES]);
+                for ((eta, y), subject) in eta.iter_mut().zip(&mut y).zip(subjects) {
+                    (*eta, *y) = *subject;
+                }
+                Visited {
+                    predictors: Block::new(rows, self.width),
+                    softplus: analytics_blocks::logistic(&eta).1,
+                    eta,
+                    y,
+                }
+            })
+            .collect()
+    }
+
+    fn at(&self, visited: &[Visited], change: &[f64]) -> Option<Slope> {
         let mut information = self.rest_information.clone();
         let mut gradient = self.rest_gradient.clone();
         let mut value = dot(&gradient, change);
@@ -64,19 +92,21 @@ impl Penalised {
                 *gradient -= v * x;
             }
         }
-        let mut visited = Vec::with_capacity(self.subjects.len());
-        for (row, &(eta, y)) in self.predictors.chunks_exact(self.width).zip(&self.subjects) {
-            let shift = dot(row, change);
-            let mu = logistic(eta + shift);
-            let weight = mu * (1.0 - mu);
-            value += y * shift - (softplus(eta + shift) - softplus(eta));
-            for (line, x) in information.iter_mut().zip(row) {
-                let weighted = weight * x;
-                for (sum, x) in line.iter_mut().zip(row) {
-                    *sum += weighted * x;
-                }
+        let mut points = Vec::with_capacity(visited.len());
+        for block in visited {
+            let mut eta = block.predictors.linear(change);
+            for ((eta, y), start) in eta.iter_mut().zip(&block.y).zip(&block.eta) {
+                value += y * *eta;
+                *eta += start;
             }
-            visited.push((y - mu, weight, 0.5 - mu));
+            let (mu, softplus) = analytics_blocks::logistic(&eta);
+            value -= softplus - block.softplus;
+            let mut weights = mu;
+            for weight in &mut weights {
+                *weight *= 1.0 - *weight;
+            }
+            block.predictors.add_squares(&weights, &mut information);
+            points.push((mu, weights));
         }
         let lower = cholesky(&information, f64::MIN_POSITIVE)?;
         let inverse = inverse_from_factor(&lower);
@@ -85,18 +115,16 @@ impl Penalised {
             .filter_map(|l| l.last())
             .map(|d| d.ln())
             .sum::<f64>();
-        for (row, (residual, weight, skew)) in self.predictors.chunks_exact(self.width).zip(visited)
-        {
-            // The curvature has this weight once more for the penalty.
-            let penalty = weight * quadratic_form(&inverse, row);
-            let slope = penalty.mul_add(skew, residual);
-            for ((line, gradient), x) in information.iter_mut().zip(&mut gradient).zip(row) {
-                *gradient += slope * x;
-                let weighted = weight * penalty * x;
-                for (sum, x) in line.iter_mut().zip(row) {
-                    *sum += weighted * x;
-                }
+        for (block, (mu, weights)) in visited.iter().zip(points) {
+            let penalties = times(&weights, &block.predictors.quadratic_form(&inverse));
+            let mut slopes = penalties;
+            for ((slope, y), mu) in slopes.iter_mut().zip(&block.y).zip(&mu) {
+                *slope = *slope * (0.5 - mu) + (y - mu);
             }
+            block.predictors.add_products(&slopes, &mut gradient);
+            // The curvature has this weight once more for the penalty.
+            let weights = times(&weights, &penalties);
+            block.predictors.add_squares(&weights, &mut information);
         }
         let lower = cholesky(&information, f64::MIN_POSITIVE)?;
         Some(Slope {
@@ -107,8 +135,8 @@ impl Penalised {
     }
 
     /// Maximum over the first `free` coefficients from `change`, which holds the result.
-    fn climb(&self, free: usize, change: &mut [f64]) -> Option<Slope> {
-        let mut now = self.at(change)?;
+    fn climb(&self, visited: &[Visited], free: usize, change: &mut [f64]) -> Option<Slope> {
+        let mut now = self.at(visited, change)?;
         for _ in 0..MAX_ITERATIONS {
             // The factor of the leading part of a matrix is the leading part of its factor.
             let lower = now.lower.get(..free)?;
@@ -130,7 +158,7 @@ impl Penalised {
             for (x, s) in change.iter_mut().zip(&step) {
                 *x += s;
             }
-            let mut next = self.at(change);
+            let mut next = self.at(visited, change);
             // Near the maximum the change is below the rounding of the value.
             let floor = now.value - 1e-10 * now.value.abs().max(1.0);
             let mut halvings = 0..30;
@@ -143,7 +171,7 @@ impl Penalised {
                     *s *= 0.5;
                     *x -= *s;
                 }
-                next = self.at(change);
+                next = self.at(visited, change);
             }
             now = next?;
         }
@@ -153,8 +181,9 @@ impl Penalised {
     /// Estimate and signed root of the likelihood ratio statistic.
     pub(crate) fn maximise(&self) -> Option<Estimate> {
         let mut change = vec![0.0; self.width];
-        let without = self.climb(self.width.saturating_sub(1), &mut change)?;
-        let with = self.climb(self.width, &mut change)?;
+        let visited = self.visited();
+        let without = self.climb(&visited, self.width.saturating_sub(1), &mut change)?;
+        let with = self.climb(&visited, self.width, &mut change)?;
         let beta = change.last().copied()?;
         let ratio = 2.0 * (with.value - without.value);
         Some(Estimate {

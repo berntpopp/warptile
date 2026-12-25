@@ -436,6 +436,11 @@ impl Trait {
 
     /// The covariates alone, fitted without the subjects of `excluded` (ascending).
     pub(crate) fn null_without(&self, excluded: &[u32]) -> Option<Null> {
+        if self.kind == TraitKind::CaseControl
+            && let Some(null) = self.null.without(&self.y, &self.rows, excluded)
+        {
+            return Some(null);
+        }
         let taking_part = taking_part(&self.y, excluded);
         if let Some(relatives) = &self.relatives {
             let polygenic = self.null.relatives.as_ref().map(|p| p.polygenic);
