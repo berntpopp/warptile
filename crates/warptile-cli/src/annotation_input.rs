@@ -420,7 +420,9 @@ impl Source {
                     .collect();
                 let alts: Vec<&str> = alts.split(',').collect();
                 let spelled = vep_spelling(reference, &alts);
-                let ordinals = vep_numbers(&alts);
+                let number = |t: &Vec<&str>| t.get(columns.allele_number?)?.parse::<usize>().ok();
+                let largest = transcripts.iter().filter_map(number).max();
+                let ordinals = vep_numbers(&alts, largest);
                 for (i, alt) in alts.iter().enumerate() {
                     if matches!(*alt, "*" | "." | "<*>" | "<NON_REF>") {
                         continue;
@@ -469,8 +471,9 @@ impl Source {
     }
 }
 
-/// The `ALLELE_NUM` of each allele of a record. An allele that is listed twice counts once.
-fn vep_numbers(alts: &[&str]) -> Vec<usize> {
+/// The `ALLELE_NUM` of each allele of a record, given the largest one in it. VEP counts an allele
+/// that is listed twice once, but with `--minimal` it numbers all by position.
+fn vep_numbers(alts: &[&str], largest: Option<usize>) -> Vec<usize> {
     let mut distinct: Vec<&str> = Vec::new();
     let mut out = Vec::with_capacity(alts.len());
     for alt in alts {
@@ -480,6 +483,9 @@ fn vep_numbers(alts: &[&str]) -> Vec<usize> {
             distinct.push(alt);
         }
         out.push(before.saturating_add(1));
+    }
+    if largest > Some(distinct.len()) {
+        return (1..=alts.len()).collect();
     }
     out
 }
@@ -556,7 +562,8 @@ mod tests {
 
     #[test]
     fn repeated_alleles_have_one_number() {
-        assert_eq!(vep_numbers(&["G", "T", "*", "A"]), [1, 2, 3, 4]);
-        assert_eq!(vep_numbers(&["G", "g", "T", "G"]), [1, 1, 2, 1]);
+        assert_eq!(vep_numbers(&["G", "T", "*", "A"], Some(4)), [1, 2, 3, 4]);
+        assert_eq!(vep_numbers(&["G", "g", "T", "G"], Some(2)), [1, 1, 2, 1]);
+        assert_eq!(vep_numbers(&["T", "T", "AG"], Some(3)), [1, 2, 3]);
     }
 }
