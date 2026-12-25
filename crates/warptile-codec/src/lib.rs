@@ -51,7 +51,7 @@ pub use fsst::{
 pub use phase_plane::{PhasePlane, PhaseRun, PhaseRunKind, PhaseSiteRef, StoredPhase};
 pub use rare_plane::witness::{VAF_BPS_SCALE, WitnessEntry, WitnessPlane};
 pub use rare_plane::{
-    GQ_BIN_FLOORS, GQ_NIBBLE_STEP, LEGACY_GQ_BIN_BASE, MAX_RARE_MINIBLOCK_BYTES,
+    CarrierSubset, GQ_BIN_FLOORS, GQ_NIBBLE_STEP, LEGACY_GQ_BIN_BASE, MAX_RARE_MINIBLOCK_BYTES,
     RARE_CHECKPOINT_STRIDE, RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry,
     dequantize_gq, quantize_gq,
 };

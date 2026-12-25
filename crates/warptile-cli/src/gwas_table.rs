@@ -1,0 +1,218 @@
+//! Result table of `warptile gwas`.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::Path;
+
+use rayon::prelude::*;
+use serde_json::json;
+use warptile_catalog::{
+    GwasPlan, GwasRegion, GwasSite, GwasTraitResult, WarptileEngine, allele_list_digest,
+};
+use warptile_core::{CoreError, WindowId};
+use warptile_io::encode_uid_hex;
+
+use crate::output::OutputFile;
+use crate::store_meta::StoreMeta;
+use crate::store_sites::SiteBlock;
+
+const HEADER: &str =
+    "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tAN\tBETA\tSE\tT_STAT\tP\tXTY\n";
+
+/// Sites returned as JSON when no file is written.
+const PREVIEW_LIMIT: usize = 50;
+
+/// Windows evaluated between two writes, per worker thread, for one trait and at least. They bound
+/// the rows held in memory, which grow with the number of traits.
+const WINDOWS_PER_THREAD: usize = 16;
+const MIN_WINDOWS_PER_THREAD: usize = 2;
+
+/// What [`test_region`] found.
+#[derive(Default)]
+pub struct GwasOutput {
+    /// Tested alleles.
+    pub sites: usize,
+    /// The first alleles, if no file was written.
+    pub preview: Vec<serde_json::Value>,
+}
+
+/// Tests every allele of `region` and writes one line per allele and trait to `out_path`,
+/// ascending by position. Undefined statistics are `NA`; `REF` and `ALT` are `.` when the store
+/// does not list the allele.
+///
+/// # Errors
+/// Returns query errors and [`CoreError::Storage`] when the file cannot be written.
+pub fn test_region(
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    plan: &GwasPlan,
+    region: GwasRegion,
+    traits: &[String],
+    out_path: Option<&Path>,
+) -> Result<GwasOutput, CoreError> {
+    let mut file = out_path
+        .map(|path| Ok::<_, CoreError>((path, OutputFile::create(path)?)))
+        .transpose()?;
+    let mut write = |parts: &[Part]| match &mut file {
+        Some((path, writer)) => parts
+            .iter()
+            .try_for_each(|part| writer.write_all(part.text.as_bytes()))
+            .map_err(|e| CoreError::Storage(format!("write {}: {e}", path.display()))),
+        None => Ok(()),
+    };
+    let contigs = meta.contigs.clone();
+    let mut labels = meta.region_sites()?;
+    let windows = engine.gwas_windows(region);
+    let per_thread = WINDOWS_PER_THREAD
+        .div_ceil(traits.len().max(1))
+        .max(MIN_WINDOWS_PER_THREAD);
+    let batch = rayon::current_num_threads().saturating_mul(per_thread);
+    let mut output = GwasOutput::default();
+    let mut unwritten = vec![Part {
+        text: HEADER.to_owned(),
+        ..Part::default()
+    }];
+    for windows in windows.chunks(batch.max(1)) {
+        let (Some(&first), Some(&last)) = (windows.first(), windows.last()) else {
+            continue;
+        };
+        let labels = labels.read(first, last)?;
+        let evaluate = |&window: &WindowId| {
+            let chrom = contigs.name_or_fallback(window.contig);
+            let sites = engine.gwas_window(plan, region, window)?;
+            let mut part = Part {
+                sites: sites.len(),
+                ..Part::default()
+            };
+            let limit = out_path.map_or(PREVIEW_LIMIT, |_| usize::MAX);
+            let shown = sites.get(..limit).unwrap_or(&sites);
+            for_each_labelled(shown, &labels.window(window)?, |site, alleles| {
+                if out_path.is_some() {
+                    part.push_lines(&chrom, alleles, traits, site);
+                } else {
+                    part.preview.push(site_json(&chrom, alleles, traits, site));
+                }
+            })?;
+            Ok(part)
+        };
+        // The rows of one batch are written while the next one is evaluated.
+        let (written, parts) = rayon::join(
+            || write(&unwritten),
+            || {
+                windows
+                    .par_iter()
+                    .map(evaluate)
+                    .collect::<Result<Vec<Part>, CoreError>>()
+            },
+        );
+        written?;
+        unwritten = parts?;
+        for part in &mut unwritten {
+            output.sites = output.sites.saturating_add(part.sites);
+            output.preview.append(&mut part.preview);
+        }
+        output.preview.truncate(PREVIEW_LIMIT);
+    }
+    write(&unwritten)?;
+    if let Some((_, writer)) = file {
+        writer.commit()?;
+    }
+    Ok(output)
+}
+
+/// Results of one window.
+#[derive(Default)]
+struct Part {
+    sites: usize,
+    text: String,
+    preview: Vec<serde_json::Value>,
+}
+
+impl Part {
+    fn push_lines(&mut self, chrom: &str, alleles: Alleles, traits: &[String], site: &GwasSite) {
+        let pos = u64::from(site.pos_0based) + 1;
+        let [reference, alt] = alleles.map(String::from_utf8_lossy);
+        let uid = encode_uid_hex(&site.allele_uid);
+        for (name, r) in traits.iter().zip(&site.traits) {
+            // Formatting into a `String` cannot fail.
+            let _ = write!(
+                self.text,
+                "{chrom}\t{pos}\t{reference}\t{alt}\t{uid}\t{name}\t{}\t{}\t{}",
+                r.n, r.ac, r.an
+            );
+            self.push_statistics(r);
+        }
+    }
+
+    fn push_statistics(&mut self, r: &GwasTraitResult) {
+        for value in [r.beta, r.se, r.t_stat, r.p_value] {
+            match value {
+                Some(v) => {
+                    let _ = write!(self.text, "\t{v}");
+                }
+                None => self.text.push_str("\tNA"),
+            }
+        }
+        let _ = writeln!(self.text, "\t{}", r.xty);
+    }
+}
+
+/// `REF` and `ALT` of an allele.
+type Alleles<'a> = [&'a [u8]; 2];
+
+/// Calls `visit` for each of `sites`, tested in one window, with its alleles from `labels`.
+fn for_each_labelled(
+    sites: &[GwasSite],
+    labels: &SiteBlock,
+    mut visit: impl FnMut(&GwasSite, Alleles),
+) -> Result<(), CoreError> {
+    if allele_list_digest(sites.iter().map(|s| &s.allele_uid)) == *labels.digest() {
+        for (site, label) in sites.iter().zip(&labels.labels()?) {
+            visit(site, [label.ref_bases, label.alt_bases]);
+        }
+        return Ok(());
+    }
+    // Both lists are sorted by position and allele.
+    let labels = labels.sites()?;
+    let mut labels = labels.iter().peekable();
+    for site in sites {
+        let key = (site.pos_0based, site.allele_uid);
+        while labels
+            .next_if(|l| (l.pos_0based, l.allele_uid) < key)
+            .is_some()
+        {}
+        match labels.next_if(|l| (l.pos_0based, l.allele_uid) == key) {
+            Some(label) => visit(site, [&label.ref_bases, &label.alt_bases]),
+            None => visit(site, [b".", b"."]),
+        }
+    }
+    Ok(())
+}
+
+fn site_json(
+    chrom: &str,
+    alleles: Alleles,
+    traits: &[String],
+    site: &GwasSite,
+) -> serde_json::Value {
+    let [reference, alt] = alleles.map(String::from_utf8_lossy);
+    let results: Vec<serde_json::Value> = traits
+        .iter()
+        .zip(&site.traits)
+        .map(|(name, r)| {
+            json!({
+                "trait": name, "n": r.n, "ac": r.ac, "an": r.an, "beta": r.beta, "se": r.se,
+                "t_stat": r.t_stat, "p_value": r.p_value, "xty": r.xty,
+            })
+        })
+        .collect();
+    json!({
+        "contig": chrom,
+        "pos_0based": site.pos_0based,
+        "pos_1based": site.pos_0based.saturating_add(1),
+        "ref": reference,
+        "alt": alt,
+        "allele_uid": encode_uid_hex(&site.allele_uid),
+        "results": results,
+    })
+}

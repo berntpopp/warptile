@@ -8,6 +8,7 @@ use warptile_core::{
     AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot,
     SubjectStripeId, WindowId, expected_ploidy,
 };
+use warptile_stripe::SitePlane;
 
 use crate::engine::WarptileEngine;
 use crate::query::QueryContext;
@@ -26,6 +27,7 @@ struct StripeMembers {
     words: Vec<u64>,
     /// Subject index by stripe-local subject (`u32::MAX` for non-members).
     index: Vec<u32>,
+    count: u64,
 }
 
 impl SubjectIndex {
@@ -41,6 +43,7 @@ impl SubjectIndex {
                     .words
                     .resize(usize::from(local >> 6).saturating_add(1), 0);
             }
+            members.count = members.count.saturating_add(1);
             if let Some(i) = members.index.get_mut(slot) {
                 *i = idx;
             }
@@ -80,9 +83,9 @@ impl SubjectIndex {
 }
 
 impl StripeMembers {
-    fn index_of(&self, local: u16) -> Option<u32> {
+    fn index_of(&self, local: u32) -> Option<u32> {
         self.index
-            .get(usize::from(local))
+            .get(usize::try_from(local).ok()?)
             .copied()
             .filter(|&i| i != u32::MAX)
     }
@@ -123,22 +126,73 @@ pub(crate) struct SiteGenotypes {
     pub(crate) haploid: Vec<u32>,
     /// Subjects with at least one `*` copy.
     pub(crate) star: Vec<u32>,
+    /// Memory for the carriers and homozygous carriers of a plane.
+    pub(crate) scratch: [Vec<u32>; 2],
+}
+
+/// Replaces `out` by the members of `set`, ascending.
+fn read_members(set: &Bitmap, out: &mut Vec<u32>) {
+    // Reading all at once is several times faster than stepping through them.
+    out.resize(usize::try_from(set.cardinality()).unwrap_or(0), 0);
+    let read = set.iter().next_many(out);
+    out.truncate(read);
 }
 
 impl SiteGenotypes {
+    /// Forgets the site but keeps the memory of its lists.
+    fn reset(&mut self) {
+        (self.pos, self.uid, self.known) = (0, None, false);
+        (self.ac, self.an, self.star_ac) = (0, 0, 0);
+        self.carriers.clear();
+        for list in [
+            &mut self.missing,
+            &mut self.absent,
+            &mut self.haploid,
+            &mut self.star,
+        ] {
+            list.clear();
+        }
+    }
+
+    /// Adds a stripe where every member has two copies of the locus and a genotype without `*`.
+    fn add_called(&mut self, members: &StripeMembers, plane: Option<&SitePlane>) {
+        self.an = self.an.saturating_add(members.count.saturating_mul(2));
+        let Some(plane) = plane else {
+            return;
+        };
+        let first = self.carriers.len();
+        let [all, hom_alt] = &mut self.scratch;
+        read_members(plane.carriers(), all);
+        read_members(plane.hom_alt(), hom_alt);
+        self.carriers.reserve(all.len());
+        let mut hom = hom_alt.iter().peekable();
+        for raw in all {
+            if hom.next_if_eq(&&*raw).is_none()
+                && let Some(i) = members.index_of(*raw)
+            {
+                self.carriers.push((i, 1));
+            }
+        }
+        let hom = hom_alt.iter();
+        let hom = hom.filter_map(|&raw| Some((members.index_of(raw)?, 2)));
+        self.carriers.extend(hom);
+        let copies = self.carriers.iter().skip(first).map(|&(_, d)| u64::from(d));
+        self.ac = self.ac.saturating_add(copies.sum());
+    }
+
     fn add_stripe(&mut self, members: Option<&StripeMembers>, known: bool, scan: &StripeScan<'_>) {
         let state = &scan.state;
         self.known |= known;
         self.an = self.an.saturating_add(state.an_total);
         self.star_ac = self.star_ac.saturating_add(state.star_ac);
-        self.ac = self.ac.saturating_add(scan.dose.counts().ac);
+        self.ac = self.ac.saturating_add(scan.dose.ac());
         let Some(members) = members else {
             return;
         };
         for (bits, dosage) in [(&scan.dose.one, 1), (&scan.dose.two, 2)] {
             self.carriers.extend(
                 bits.iter()
-                    .filter_map(|l| Some((members.index_of(l.0)?, dosage))),
+                    .filter_map(|l| Some((members.index_of(u32::from(l.0))?, dosage))),
             );
         }
         let word = |bits: &[u64], i: usize| bits.get(i).copied().unwrap_or(0);
@@ -189,27 +243,49 @@ pub(crate) fn for_each_site(
     mut visit: impl FnMut(&SiteGenotypes) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     let mut scan = WindowScan::load(ctx, window, request)?;
+    scan.expect_called(|stripe| index.by_stripe.get(&stripe).map(|m| m.words.as_slice()));
     let sites = scan.sites.clone();
     let scanned = scan.stripe_ids();
     let mut first = 0_usize;
+    // One entry per allele of the position. Entries are used again to save allocations.
     let mut pending: Vec<SiteGenotypes> = Vec::new();
+    let ensure = |pending: &mut Vec<SiteGenotypes>, slot: usize| {
+        if slot >= pending.len() {
+            pending.resize_with(slot.saturating_add(1), SiteGenotypes::default);
+        }
+    };
     scan.visit(|event| match event {
         Visit::Stripe { site, known, scan } => {
             let slot = site.saturating_sub(first);
-            if slot >= pending.len() {
-                pending.resize_with(slot.saturating_add(1), SiteGenotypes::default);
-            }
+            ensure(&mut pending, slot);
             if let Some(genotypes) = pending.get_mut(slot) {
                 genotypes.add_stripe(index.by_stripe.get(&scan.stripe), known, scan);
             }
             Ok(())
         }
+        Visit::Called {
+            site,
+            known,
+            stripe,
+            plane,
+        } => {
+            let slot = site.saturating_sub(first);
+            ensure(&mut pending, slot);
+            if let Some(genotypes) = pending.get_mut(slot)
+                && let Some(members) = index.by_stripe.get(&stripe)
+            {
+                genotypes.known |= known;
+                genotypes.add_called(members, plane);
+            }
+            Ok(())
+        }
         Visit::PositionDone(range) => {
             first = range.end;
-            pending.resize_with(range.len(), SiteGenotypes::default);
-            for (mut genotypes, &(pos, uid)) in
-                pending.drain(..).zip(sites.get(range).unwrap_or_default())
-            {
+            if pending.len() < range.len() {
+                pending.resize_with(range.len(), SiteGenotypes::default);
+            }
+            let sites = sites.get(range).unwrap_or_default();
+            for (genotypes, &(pos, uid)) in pending.iter_mut().zip(sites) {
                 genotypes.pos = pos;
                 genotypes.uid = Some(uid);
                 for (stripe, members) in &index.by_stripe {
@@ -217,7 +293,8 @@ pub(crate) fn for_each_site(
                         members.select(|_, bits| bits, &mut genotypes.missing);
                     }
                 }
-                visit(&genotypes)?;
+                visit(genotypes)?;
+                genotypes.reset();
             }
             Ok(())
         }

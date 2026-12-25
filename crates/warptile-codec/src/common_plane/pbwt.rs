@@ -35,9 +35,11 @@ fn get_word_bit(words: &[u64], bit_idx: u32) -> bool {
     words.get(w).is_some_and(|&word| ((word >> s) & 1) == 1)
 }
 
-fn words_to_bitmap(words: &[u64; STRIPE_WORDS], scratch: &mut Vec<u16>) -> Bitmap {
+/// Set of the subjects in `words`, at most [`STRIPE_WORDS`] of them.
+fn words_to_bitmap(words: &[u64], scratch: &mut Vec<u16>) -> Bitmap {
     scratch.clear();
-    for (base, &word_init) in (0..=u16::MAX).step_by(64).zip(words) {
+    for (index, &word_init) in (0..=u16::MAX >> 6).zip(words) {
+        let base = index << 6;
         let mut word = word_init;
         while word != 0 {
             // Below 64, so the sum stays inside the stripe.
@@ -136,6 +138,11 @@ impl PbwtState {
         })
     }
 
+    /// Words that hold one bit per subject.
+    fn subject_words(&self) -> usize {
+        usize::try_from(self.universe.div_ceil(64)).unwrap_or(STRIPE_WORDS)
+    }
+
     fn load_site(&mut self, carriers: &Bitmap, hom_alt: &Bitmap) {
         self.bits.fill(0);
         for s in carriers.to_vec() {
@@ -195,17 +202,16 @@ impl PbwtState {
         let mut ones_pos = 0_usize;
         for read_pos in 0..self.perm.len() {
             let col = self.perm.get(read_pos).copied().unwrap_or(0);
-            if get_word_bit(&self.bits, col) {
-                if let Some(dst) = self.ones_scratch.get_mut(ones_pos) {
-                    *dst = col;
-                }
-                ones_pos += 1;
-            } else {
-                if let Some(dst) = self.perm.get_mut(zero_pos) {
-                    *dst = col;
-                }
-                zero_pos += 1;
+            // Not branching on the bit, which follows no pattern, pays for the extra writes.
+            let bit = get_word_bit(&self.bits, col);
+            if let Some(dst) = self.ones_scratch.get_mut(ones_pos) {
+                *dst = col;
             }
+            if let Some(dst) = self.perm.get_mut(zero_pos) {
+                *dst = col;
+            }
+            ones_pos += usize::from(bit);
+            zero_pos += usize::from(!bit);
         }
         if let (Some(tail), Some(ones)) = (
             self.perm.get_mut(zero_pos..zero_pos + ones_pos),
@@ -221,8 +227,9 @@ impl PbwtState {
         &mut self,
         runs: &[u32],
     ) -> Result<(Bitmap, Bitmap), CoreError> {
-        let mut car_words = [0_u64; STRIPE_WORDS];
-        let mut hom_words = [0_u64; STRIPE_WORDS];
+        let words = self.subject_words();
+        let mut car_words = vec![0_u64; words];
+        let mut hom_words = vec![0_u64; words];
         let (mut start, mut zeros, mut ones) = (0_usize, 0_usize, 0_usize);
         for (&len, bit) in runs.iter().zip([false, true].into_iter().cycle()) {
             let exceeded = || codec_err("2W PBWT runs exceed haplotype universe");
@@ -269,7 +276,7 @@ impl PbwtState {
     }
 
     pub(super) fn decode_1w(&mut self, runs: &[u32]) -> Result<Bitmap, CoreError> {
-        let mut car_words = [0_u64; STRIPE_WORDS];
+        let mut car_words = vec![0_u64; self.subject_words()];
         let mut iter = self.perm.iter().copied().filter(|&col| col < self.universe);
         let mut bit = false;
         for &len in runs {
@@ -406,6 +413,20 @@ pub(super) fn encode_subset_plane(carriers: &Bitmap, plane: &Bitmap) -> Result<V
     Ok(w.into_bytes())
 }
 
+/// Members of `carriers` whose rank has its bit set in `raw`.
+fn select_ranks(carriers: &Bitmap, raw: &[u8]) -> Bitmap {
+    let ids = carriers.to_vec();
+    let mut selected = Vec::with_capacity(ids.len());
+    for (byte, ids) in raw.iter().zip(ids.chunks(8)) {
+        for (rank, &id) in (0..8).zip(ids) {
+            if (byte >> rank) & 1 == 1 {
+                selected.extend(u16::try_from(id));
+            }
+        }
+    }
+    bitmap_from_u16s(&selected)
+}
+
 pub(super) fn read_subset_plane(
     cur: &mut WireCursor<'_>,
     carriers: &Bitmap,
@@ -433,31 +454,7 @@ pub(super) fn read_subset_plane(
             }
             Ok(direct)
         }
-        SUBSET_RANK_BITS => {
-            let k = usize::try_from(carriers.cardinality()).unwrap_or(0);
-            let raw = cur.read_slice(k.div_ceil(8))?;
-            let rem = k % 8;
-            if rem != 0 && raw.last().is_some_and(|&b| (b >> rem) != 0) {
-                return Err(codec_err(format!(
-                    "non-zero padding bits in {name} rank plane"
-                )));
-            }
-            let carrier_ids = carriers.to_vec();
-            let mut selected = Vec::with_capacity(k / 2);
-            for (rank, &id) in carrier_ids.iter().enumerate() {
-                if raw
-                    .get(rank / 8)
-                    .is_some_and(|&b| ((b >> (rank % 8)) & 1) == 1)
-                {
-                    selected.push(id);
-                }
-            }
-            let bm = Bitmap::of(&selected);
-            if bm.is_empty() || bm.cardinality() == carriers.cardinality() {
-                return Err(codec_err(format!("non-canonical {name} rank plane")));
-            }
-            Ok(bm)
-        }
+        SUBSET_RANK_BITS => decode_rank_bits_subset(cur, carriers, name),
         other => Err(codec_err(format!("invalid {name} subset mode {other}"))),
     }
 }
@@ -475,17 +472,7 @@ pub(super) fn decode_rank_bits_subset(
             "non-zero padding bits in {name} rank plane"
         )));
     }
-    let carrier_ids = carriers.to_vec();
-    let mut selected = Vec::with_capacity(k / 2);
-    for (rank, &id) in carrier_ids.iter().enumerate() {
-        if raw
-            .get(rank / 8)
-            .is_some_and(|&b| ((b >> (rank % 8)) & 1) == 1)
-        {
-            selected.push(id);
-        }
-    }
-    let bm = Bitmap::of(&selected);
+    let bm = select_ranks(carriers, raw);
     if bm.is_empty() || bm.cardinality() == carriers.cardinality() {
         return Err(codec_err(format!("non-canonical {name} rank plane")));
     }

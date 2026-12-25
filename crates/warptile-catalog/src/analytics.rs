@@ -17,10 +17,8 @@ use crate::engine::WarptileEngine;
 use crate::facts::allele_linear_locus;
 use crate::query_window::RegionRequest;
 
-pub use crate::analytics_matmul::{
-    BatchPrsOutput, BatchPrsTraitSpec, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult,
-    PrsOptions,
-};
+pub use crate::analytics_gwas::{GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
+pub use crate::analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use roh::{RohParams, RohSegment};
 
 /// One weighted allele entry for Polygenic Risk Score evaluation keyed by canonical [`AlleleUid`].

@@ -11,6 +11,7 @@ use warptile_core::{
     AlleleUid, ContigId, CoreError, ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId,
     WindowId,
 };
+use warptile_stripe::SitePlane;
 
 use crate::facts::{Fact, allele_scan_locus};
 use crate::query::QueryContext;
@@ -45,6 +46,15 @@ pub(crate) enum Visit<'v, 'a> {
         known: bool,
         scan: &'v StripeScan<'a>,
     },
+    /// One site in one stripe where all subjects of [`WindowScan::expect_called`] have a genotype
+    /// with two copies and no `*`.
+    Called {
+        site: usize,
+        known: bool,
+        stripe: SubjectStripeId,
+        /// Carriers, among them possibly subjects that are no longer active.
+        plane: Option<&'v SitePlane>,
+    },
     /// All stripes were reported for these sites.
     PositionDone(Range<usize>),
 }
@@ -52,6 +62,8 @@ pub(crate) enum Visit<'v, 'a> {
 struct WindowStripe<'a> {
     scan: StripeScan<'a>,
     alleles: Vec<StripeAllele>,
+    /// See [`WindowScan::expect_called`].
+    everyone: Option<Vec<u64>>,
 }
 
 /// All sites of one window with the loaded stripes that carry evidence there.
@@ -130,7 +142,11 @@ impl<'a> WindowScan<'a> {
             if let Some(scan) = StripeScan::load(ctx, window, stripe, &scan_request)? {
                 let alleles = stripe_alleles(&scan, request, &range)?;
                 out.sites.extend(alleles.iter().map(|a| (a.pos, a.uid)));
-                out.stripes.push(WindowStripe { scan, alleles });
+                out.stripes.push(WindowStripe {
+                    scan,
+                    alleles,
+                    everyone: None,
+                });
             }
         }
         if let Some(wanted) = request.alleles {
@@ -146,6 +162,17 @@ impl<'a> WindowScan<'a> {
             out.sites.dedup();
         }
         Ok(out)
+    }
+
+    /// Reports [`Visit::Called`] where it applies. `everyone` gives the subjects of interest of a
+    /// stripe as a bit mask.
+    pub(crate) fn expect_called<'e>(
+        &mut self,
+        everyone: impl Fn(SubjectStripeId) -> Option<&'e [u64]>,
+    ) {
+        for stripe in &mut self.stripes {
+            stripe.everyone = everyone(stripe.scan.stripe).map(<[u64]>::to_vec);
+        }
     }
 
     /// Stripes that take part in the scan.
@@ -172,11 +199,28 @@ impl<'a> WindowScan<'a> {
                 let rest = stripe.alleles.get(*cursor..).unwrap_or_default();
                 let here = rest.get(..rest.partition_point(|a| a.pos <= pos));
                 let here = here.unwrap_or_default();
+                *cursor = cursor.saturating_add(here.len());
+                let mut own = here.iter().peekable();
+                if let Some(everyone) = &stripe.everyone
+                    && stripe.scan.seek_called(pos, everyone)?
+                {
+                    for (site, (_, uid)) in (first_site..).zip(group) {
+                        let allele = own.next_if(|a| a.uid == *uid);
+                        let idx = allele.and_then(|a| a.tile_idx);
+                        let cold = stripe.scan.cold.first().and_then(Option::as_ref);
+                        visit(Visit::Called {
+                            site,
+                            known: allele.is_some(),
+                            stripe: stripe.scan.stripe,
+                            plane: idx.zip(cold).and_then(|(idx, cold)| cold.site(idx)),
+                        })?;
+                    }
+                    continue;
+                }
                 indices.clear();
                 let listed = self.complete.then_some(here);
                 stripe.scan.tile_alleles_at(pos, listed, &mut indices)?;
                 stripe.scan.seek(pos, &indices)?;
-                let mut own = here.iter().peekable();
                 for (site_idx, (_, uid)) in (first_site..).zip(group) {
                     let allele = own.next_if(|a| a.uid == *uid);
                     if let Some(allele) = allele {
@@ -191,7 +235,6 @@ impl<'a> WindowScan<'a> {
                         scan: &stripe.scan,
                     })?;
                 }
-                *cursor = cursor.saturating_add(here.len());
             }
             let next_site = first_site.saturating_add(group.len());
             visit(Visit::PositionDone(first_site..next_site))?;

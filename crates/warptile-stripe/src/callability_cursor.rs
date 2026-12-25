@@ -158,6 +158,15 @@ impl CallabilityForwardCursor {
         }
     }
 
+    /// Whether the band of every subject in the bit mask `subjects` meets `min_band` at the current
+    /// position.
+    #[must_use]
+    pub fn covers(&self, min_band: CallabilityBand, subjects: &[u64]) -> bool {
+        let mut met = vec![0; subjects.len()];
+        self.fill_words(min_band, &mut met);
+        subjects.iter().zip(met).all(|(s, met)| s & !met == 0)
+    }
+
     /// Advances the cursor to `pos_0based` and writes the `SampleRefPass` mask for `min_band`
     /// into `out`.
     ///
