@@ -2,24 +2,38 @@
 #![forbid(unsafe_code)]
 
 mod analytics_input;
+mod annotation_input;
+mod annotation_layer;
 mod args;
 mod args_analytics;
+mod args_annotate;
 mod args_export;
 mod bed_qc;
+mod bigwig;
 mod cmd_analytics;
+mod cmd_annotate;
 mod cmd_bench;
+mod cmd_coverage;
 mod cmd_export;
 mod cmd_export_vcz;
+mod cmd_export_vrs;
+mod cmd_gene_test;
 mod cmd_ingest;
 mod cmd_read;
 mod cmd_replace;
+mod cmd_samples;
 mod cmd_write;
 mod cohort_scan;
 mod count_basis;
+mod coverage_input;
+mod coverage_layer;
 mod erasure;
+mod gene_masks;
 mod gwas_table;
 mod ingest_plan;
+mod layer_file;
 mod output;
+mod run_record;
 mod site_lists;
 mod store_lock;
 mod store_meta;
@@ -27,7 +41,9 @@ mod store_meta_bin;
 mod store_meta_v2;
 mod store_open;
 mod store_sites;
+mod subject_table;
 mod summary_tsv;
+mod traits;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -35,25 +51,43 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::process::ExitCode;
 
-use clap::Parser as _;
+use clap::{CommandFactory as _, FromArgMatches as _};
 use tracing_subscriber::EnvFilter;
 use warptile_core::CoreError;
 
 use crate::args::{Cli, Command};
+use crate::run_record::RunRecord;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let definition = Cli::command();
+    let matches = definition.clone().get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
     init_tracing(cli.verbose);
     // `--output -` owns standard output, so the JSON status moves to standard error.
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
+        Command::GeneTest(args) => output::is_stdout(&args.out),
+        Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
+        Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Gwas(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
         _ => false,
     };
 
-    match dispatch(cli.command).await {
+    let record = cli.run_record.clone();
+    let record = record.map(|path| RunRecord::start(path, &definition, &matches));
+    let result = match record.transpose() {
+        Ok(record) => dispatch(cli.command).await.and_then(|status| {
+            record.map_or(Ok(()), |r| r.finish(&status))?;
+            Ok(status)
+        }),
+        Err(err) => Err(err),
+    };
+    match result {
         Ok(value) => match serde_json::to_string_pretty(&value) {
             Ok(text) if status_to_stderr => {
                 eprintln!("{text}");
@@ -83,13 +117,16 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Delete(args) => cmd_write::run_delete(&args).await,
         Command::Query(args) => cmd_read::run_query(&args).await,
         Command::An(args) => cmd_read::run_an(&args).await,
-        Command::Annotate(args) => cmd_write::run_annotate(&args).await,
+        Command::Annotate(args) => cmd_annotate::run_annotate(&args).await,
         Command::Export(args) => cmd_export::run_export(&args).await,
         Command::Compact(args) => cmd_write::run_compact(&args).await,
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
         Command::Bench(args) => cmd_read::run_bench(&args).await,
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
+        Command::Samples(args) => cmd_samples::run_samples(&args).await,
+        Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
+        Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
     }
 }
 

@@ -11,10 +11,12 @@ use warptile_core::{
 use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
 
+use crate::annotation_layer::{AnnotationLayer, layer_names};
 use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
+use crate::coverage_layer::Coverage;
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_locus;
 use crate::summary_tsv::{SummaryRegion, summarize_region};
@@ -24,6 +26,11 @@ use crate::summary_tsv::{SummaryRegion, summarize_region};
 /// # Errors
 /// Returns [`CoreError::NotFound`] or [`CoreError::Codec`] on missing contigs or invalid arguments.
 pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError> {
+    if args.annotation.is_some() && args.mode != QueryModeArg::Summary {
+        return Err(CoreError::Codec(
+            "--annotation needs --mode summary".to_owned(),
+        ));
+    }
     let (mut engine, mut meta, _keyring) = match args.mode {
         QueryModeArg::Carriers | QueryModeArg::Witnesses => {
             open_store_for_locus(&args.access, &args.contig, args.pos).await?
@@ -185,11 +192,24 @@ fn an_row(allele: Option<&AlleleUid>, result: &LocusQueryResult) -> serde_json::
 }
 
 /// Applies `--min-gq` to this query only; the policy stored in the catalog is untouched.
-fn apply_min_gq(engine: &mut WarptileEngine, min_gq: Option<&str>) -> Result<(), CoreError> {
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on a threshold that is no band edge, and if the store does not keep
+/// the qualities that a threshold above 0 needs.
+pub(crate) fn apply_min_gq(
+    engine: &mut WarptileEngine,
+    min_gq: Option<&str>,
+) -> Result<(), CoreError> {
     if let Some(text) = min_gq {
         let value = text
             .parse()
             .map_err(|_| CoreError::Codec(format!("invalid --min-gq {text:?}")))?;
+        if value > 0 && engine.storage_profile().is_gt_only() {
+            return Err(CoreError::Codec(format!(
+                "--min-gq {value} is not possible: a store with the locus-gt profile keeps no \
+                 genotype qualities"
+            )));
+        }
         engine.set_query_override(Some(QueryPolicy::from_min_gq(value)?));
     }
     Ok(())
@@ -218,6 +238,18 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
             }));
         }
     }
+    let dir = meta.annotations_dir();
+    let mut annotations = Vec::new();
+    for name in layer_names(&dir)? {
+        let layer = AnnotationLayer::require(&dir, &name)?;
+        annotations.push(json!({
+            "name": name,
+            "origin": layer.header.origin,
+            "genes": layer.header.genes.len(),
+            "fields": layer.header.fields,
+            "alleles": layer.windows().map(|(_, sites)| sites).sum::<usize>(),
+        }));
+    }
     Ok(json!({
         "committed_seq": summary.committed_seq.map(|s| s.0),
         "epoch": snap.epoch.0,
@@ -236,6 +268,8 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         "header_templates": meta.headers.len(),
         "known_alleles": meta.allele_count(),
         "contigs": meta.contigs.len(),
+        "annotations": annotations,
+        "coverage": crate::cmd_coverage::describe(&Coverage::open(&meta.coverage_dir())?),
         "stripe_stats": stripe_details,
     }))
 }
@@ -311,7 +345,15 @@ fn run_region_summary(
         range: args.start..args.end,
         class,
     };
-    let totals = summarize_region(engine, meta, &region, args.out.as_deref())?;
+    let layer = args.annotation.as_deref();
+    let layer = layer.map(|name| AnnotationLayer::require(&meta.annotations_dir(), name));
+    let totals = summarize_region(
+        engine,
+        meta,
+        &region,
+        args.out.as_deref(),
+        layer.transpose()?,
+    )?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     Ok(json!({
         "mode": "summary",

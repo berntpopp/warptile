@@ -1,0 +1,299 @@
+//! `--run-record`: what a command did, as a Process Run Crate (`RO-Crate` 1.1, profile 0.5).
+//!
+//! It names the version, all options including defaults, and the input and output files with size and
+//! SHA-256. Directories, the location of the store and key files are not recorded, because records
+//! are made to be shared.
+
+use std::any::TypeId;
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use clap::ArgMatches;
+use serde_json::{Map, Value, json};
+use warptile_core::CoreError;
+
+use crate::cmd_annotate::sha256_of;
+use crate::output::{OutputFile, is_stdout};
+
+const PROFILE: &str = "https://w3id.org/ro/wfrun/process/0.5";
+const HOMEPAGE: &str = "https://github.com/berntpopp/warptile";
+/// Options that say where something is and not what is done.
+const LOCATIONS: [&str; 5] = [
+    "store",
+    "local_state_dir",
+    "keyring",
+    "verbose",
+    "run_record",
+];
+/// Options that name what is written.
+const OUTPUTS: [&str; 2] = ["out", "output"];
+/// Parts of a status that hold paths.
+const PATH_KEYS: [&str; 5] = ["out", "output", "store", "input", "path"];
+/// Files of a `pgen` export, which is given as a prefix.
+const PGEN: [&str; 3] = ["pgen", "pvar", "psam"];
+
+/// A run whose record is written at its end.
+pub struct RunRecord {
+    path: PathBuf,
+    command: String,
+    started: SystemTime,
+    options: Vec<(String, String)>,
+    inputs: Vec<Value>,
+    outputs: Vec<PathBuf>,
+}
+
+fn name_of(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+/// Describes a file; `None` for what is not a file.
+fn describe(path: &Path) -> Result<Option<Value>, CoreError> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(None);
+    };
+    let name = name_of(path);
+    if meta.is_dir() {
+        return Ok(Some(
+            json!({ "@id": format!("{name}/"), "@type": "Dataset", "name": name }),
+        ));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "@id": name,
+        "@type": "File",
+        "name": name,
+        "contentSize": meta.len().to_string(),
+        "sha256": sha256_of(path)?,
+    })))
+}
+
+impl RunRecord {
+    /// Notes the options and input files of a command. `definition` is that of the whole program.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if an input file cannot be read.
+    pub fn start(
+        path: PathBuf,
+        definition: &clap::Command,
+        matches: &ArgMatches,
+    ) -> Result<Self, CoreError> {
+        let mut out = Self {
+            path,
+            command: String::new(),
+            started: SystemTime::now(),
+            options: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+        let Some((name, matches)) = matches.subcommand() else {
+            return Ok(out);
+        };
+        name.clone_into(&mut out.command);
+        let arguments = definition.find_subcommand(name).into_iter();
+        for argument in arguments.flat_map(clap::Command::get_arguments) {
+            let id = argument.get_id().as_str();
+            // An option that the program shares between commands is not always defined here.
+            let Ok(Some(values)) = matches.try_get_raw(id) else {
+                continue;
+            };
+            if LOCATIONS.contains(&id) {
+                continue;
+            }
+            let is_path = argument.get_value_parser().type_id() == TypeId::of::<PathBuf>();
+            let mut shown = Vec::new();
+            for value in values {
+                if !is_path {
+                    shown.push(value.to_string_lossy().into_owned());
+                    continue;
+                }
+                let path = PathBuf::from(value);
+                shown.push(name_of(&path));
+                if OUTPUTS.contains(&id) {
+                    out.outputs.push(path);
+                } else {
+                    out.inputs.extend(describe(&path)?);
+                }
+            }
+            let option = argument.get_long().unwrap_or(id);
+            out.options.push((format!("--{option}"), shown.join(",")));
+        }
+        Ok(out)
+    }
+
+    /// Writes the record of a run that succeeded with `status`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if an output file cannot be read or the record not written.
+    pub fn finish(self, status: &Value) -> Result<(), CoreError> {
+        let mut outputs = Vec::new();
+        for path in self.outputs.iter().filter(|p| !is_stdout(p)) {
+            let found = describe(path)?;
+            if found.is_none() {
+                for extension in PGEN {
+                    let mut file = path.clone().into_os_string();
+                    file.push(format!(".{extension}"));
+                    outputs.extend(describe(Path::new(&file))?);
+                }
+            }
+            outputs.extend(found);
+        }
+        let mut used = BTreeSet::new();
+        let mut files = Vec::new();
+        let mut add = |list: Vec<Value>| {
+            let mut links = Vec::new();
+            for mut file in list {
+                make_unique(&mut file, &mut used);
+                links.push(json!({ "@id": file.get("@id") }));
+                files.push(file);
+            }
+            links
+        };
+        let (mut objects, mut results) = (add(self.inputs), add(outputs));
+        let parts: Vec<Value> = objects.iter().chain(&results).cloned().collect();
+        for (option, value) in &self.options {
+            let id = format!("#{}", option.trim_start_matches('-'));
+            objects.push(json!({ "@id": id }));
+            files.push(json!({
+                "@id": id, "@type": "PropertyValue", "name": option, "value": value,
+            }));
+        }
+        results.push(json!({ "@id": "#status" }));
+        files.push(json!({
+            "@id": "#status", "@type": "PropertyValue", "name": "status",
+            "value": without_paths(status).to_string(),
+        }));
+        let version = env!("CARGO_PKG_VERSION");
+        let ended = SystemTime::now();
+        let mut graph = vec![
+            json!({
+                "@id": "ro-crate-metadata.json",
+                "@type": "CreativeWork",
+                "conformsTo": { "@id": "https://w3id.org/ro/crate/1.1" },
+                "about": { "@id": "./" },
+            }),
+            json!({
+                "@id": "./",
+                "@type": "Dataset",
+                "name": format!("Run of warptile {}", self.command),
+                "description": format!(
+                    "Options, input and output files of a run of `warptile {}`", self.command
+                ),
+                "datePublished": timestamp(ended),
+                "license": "No license has been stated for these files.",
+                "conformsTo": { "@id": PROFILE },
+                "hasPart": parts,
+                "mentions": { "@id": "#run" },
+            }),
+            json!({
+                "@id": PROFILE, "@type": "CreativeWork", "name": "Process Run Crate",
+                "version": "0.5",
+            }),
+            json!({
+                "@id": HOMEPAGE,
+                "@type": "SoftwareApplication",
+                "name": "Warptile",
+                "url": HOMEPAGE,
+                "softwareVersion": version,
+            }),
+            json!({
+                "@id": "#run",
+                "@type": "CreateAction",
+                "name": format!("warptile {}", self.command),
+                "description": format!("Run of `warptile {}` {version}", self.command),
+                "instrument": { "@id": HOMEPAGE },
+                "startTime": timestamp(self.started),
+                "endTime": timestamp(ended),
+                "actionStatus": "http://schema.org/CompletedActionStatus",
+                "object": objects,
+                "result": results,
+            }),
+        ];
+        graph.append(&mut files);
+        let context = json!([
+            "https://w3id.org/ro/crate/1.1/context",
+            "https://w3id.org/ro/terms/workflow-run/context",
+        ]);
+        let record = json!({ "@context": context, "@graph": graph });
+        let write = || {
+            let mut file = OutputFile::create(&self.path)?;
+            writeln!(file, "{record:#}")
+                .map_err(|e| CoreError::Storage(format!("write {}: {e}", self.path.display())))?;
+            file.commit()
+        };
+        write()
+    }
+}
+
+/// Files of the same name from different directories get a number.
+fn make_unique(file: &mut Value, used: &mut BTreeSet<String>) {
+    let Some(id) = file.get_mut("@id") else {
+        return;
+    };
+    let name = id.as_str().unwrap_or_default().to_owned();
+    let mut unique = name.clone();
+    let mut number = 1_u32;
+    while !used.insert(unique.clone()) {
+        number = number.saturating_add(1);
+        unique = format!("{number}/{name}");
+    }
+    *id = json!(unique);
+}
+
+fn without_paths(status: &Value) -> Value {
+    let Value::Object(map) = status else {
+        return status.clone();
+    };
+    let kept = map.iter().filter(|(k, _)| !PATH_KEYS.contains(&k.as_str()));
+    let kept: Map<String, Value> = kept.map(|(k, v)| (k.clone(), without_paths(v))).collect();
+    kept.into()
+}
+
+/// Time in the form `2026-01-31T23:59:59+00:00`.
+fn timestamp(time: SystemTime) -> String {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    let seconds = since.as_secs();
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Days are counted from 1 March of the year 0, so that a leap day is the last of its year.
+    // Hinnant, <https://howardhinnant.github.io/date_algorithms.html>
+    let days = days.saturating_add(719_468);
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = year + era * 400 + u64::from(month <= 2);
+    let (hour, minute, second) = (rest / 3_600, rest / 60 % 60, rest % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_equal_known_dates() {
+        for (seconds, expected) in [
+            (0, "1970-01-01T00:00:00+00:00"),
+            (951_782_399, "2000-02-28T23:59:59+00:00"),
+            (951_782_400, "2000-02-29T00:00:00+00:00"),
+            (1_735_689_599, "2024-12-31T23:59:59+00:00"),
+            (4_107_542_400, "2100-03-01T00:00:00+00:00"),
+        ] {
+            let time = UNIX_EPOCH + Duration::from_secs(seconds);
+            assert_eq!(timestamp(time), expected);
+        }
+    }
+
+    #[test]
+    fn paths_are_left_out() {
+        let status = json!({ "out": "/home/x/a", "n": 1, "a": { "store": "/y", "b": 2 } });
+        assert_eq!(without_paths(&status), json!({ "n": 1, "a": { "b": 2 } }));
+    }
+}

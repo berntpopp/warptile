@@ -67,6 +67,7 @@ pub use vcf_export::{
     export_capsule_vcf_bgzf, export_capsule_vcf_to_string, export_cohort_summary_bcf,
     export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
 };
+pub use vcf_ingest::open_text;
 pub use vcf_ingest::{
     IngestNotes, IngestedCallset, MAX_VCF_HEADER_BYTES, SpooledCallsets, StreamedCallsetMeta,
     StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput, VcfIngestOptions, WindowFactChunk,

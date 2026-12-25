@@ -12,7 +12,7 @@ pub struct ExportArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Output format (`vcf`, `bcf`, `arrow-json`, `pgen`, `vcz`).
+    /// Output format (`vcf`, `bcf`, `arrow-json`, `pgen`, `vcz`, `vrs`).
     #[arg(long, value_enum)]
     pub format: ExportFormatArg,
     /// Output file path (output prefix for `--format pgen`, or directory for `--format vcz`).
@@ -42,6 +42,9 @@ pub struct ExportArgs {
     /// Optional comma-separated column names for `arrow-json` projection.
     #[arg(long, value_delimiter = ',')]
     pub fields: Vec<String>,
+    /// Reference genome for `--format vrs`: FASTA, which can be compressed.
+    #[arg(long, value_name = "FASTA")]
+    pub reference: Option<PathBuf>,
     /// Optional IEEE-754 mantissa `BitRound` kept bits (`1..=23`) for `call_DS` in `--format vcz`.
     #[arg(long)]
     pub bitround: Option<u8>,
@@ -60,4 +63,6 @@ pub enum ExportFormatArg {
     Pgen,
     /// VCF Zarr v2 (`vcz`) directory store.
     Vcz,
+    /// TSV of the alleles with their GA4GH `VRS` 2.0 identifiers.
+    Vrs,
 }

@@ -5,10 +5,16 @@
 #![forbid(unsafe_code)]
 
 pub mod analytics;
+mod analytics_case_control;
 mod analytics_covariates;
+mod analytics_depth;
+mod analytics_firth;
+mod analytics_genes;
 mod analytics_gwas;
 mod analytics_linalg;
 mod analytics_matmul;
+mod analytics_null;
+mod analytics_quadratic;
 mod analytics_sites;
 mod analytics_stats;
 pub mod blob_pack;
@@ -76,7 +82,12 @@ mod tile_range_query;
 mod window_summary;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
+pub use analytics_case_control::{CaseControlCounts, CaseControlTest, GroupCounts, TraitKind};
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
+pub use analytics_depth::{CoverageChange, DepthFilter};
+pub use analytics_genes::{
+    GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
+};
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use blob_pack::{

@@ -1,5 +1,7 @@
 //! Ordinary least squares with an intercept, and the Student-t tail probability it needs.
 
+use crate::analytics::u64_to_f64;
+
 /// Accumulated sums of one regression of a phenotype on allele dosage.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RegressionSums {
@@ -65,6 +67,77 @@ pub(crate) fn student_t_two_sided_p(t: f64, df: f64) -> f64 {
     let t2 = t * t;
     // P = I_x(df/2, 1/2) with x = df / (df + t^2); 1 - x is formed directly to stay exact near 1.
     incomplete_beta(0.5 * df, 0.5, df / (df + t2), t2 / (df + t2))
+}
+
+/// Tail probability `P(X >= x)` of the chi-square distribution with one degree of freedom.
+pub(crate) fn chi_square_1_tail(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let z = (0.5 * x.max(0.0)).sqrt();
+    let front = (-z * z).exp() / std::f64::consts::PI.sqrt();
+    if z < 2.0 {
+        // erf(z) = 2 exp(-z^2) / sqrt(pi) * sum of 2^n z^(2n+1) / (2n+1)!!
+        let (mut term, mut sum, mut odd) = (z, z, 1.0);
+        while term > 1e-17 * sum {
+            odd += 2.0;
+            term *= 2.0 * z * z / odd;
+            sum += term;
+        }
+        return (-2.0 * front).mul_add(sum, 1.0);
+    }
+    // Continued fraction of erfc, evaluated from a depth at which it has converged for z >= 2.
+    let tail = (1..=80_u32)
+        .rev()
+        .fold(z, |tail, k| z + 0.5 * f64::from(k) / tail);
+    front / tail
+}
+
+/// Two-sided Fisher's exact test of a 2x2 table: the probability, with the margins given, of all
+/// tables that are no more likely than this one.
+pub(crate) fn fisher_exact_two_sided([a, b]: [u64; 2], [c, d]: [u64; 2]) -> f64 {
+    let (row, column, other) = (
+        a.saturating_add(b),
+        a.saturating_add(c),
+        c.saturating_add(d),
+    );
+    if row == 0 || other == 0 || column == 0 || b.saturating_add(d) == 0 {
+        return 1.0;
+    }
+    let low = column.saturating_sub(other);
+    let high = row.min(column);
+    // Probability of `k + 1` in the first cell over that of `k`.
+    let ratio = |k: u64| {
+        let up = u64_to_f64(row.saturating_sub(k)) * u64_to_f64(column.saturating_sub(k));
+        let rest = other
+            .saturating_add(k)
+            .saturating_add(1)
+            .saturating_sub(column);
+        up / (u64_to_f64(k.saturating_add(1)) * u64_to_f64(rest))
+    };
+    // Relative to this table, so that a table far from the most likely one does not underflow.
+    let (mut extreme, mut total) = (1.0, 1.0);
+    let mut add = |relative: f64| {
+        total += relative;
+        if relative <= 1.0 + 1e-7 {
+            extreme += relative;
+        }
+    };
+    let mut relative = 1.0;
+    for k in a..high {
+        relative *= ratio(k);
+        add(relative);
+    }
+    relative = 1.0;
+    for k in (low..a).rev() {
+        relative /= ratio(k);
+        add(relative);
+    }
+    if total.is_finite() {
+        extreme / total
+    } else {
+        0.0
+    }
 }
 
 /// Regularized incomplete beta function `I_x(a, b)`; `y` must equal `1 - x`.
@@ -144,6 +217,42 @@ mod tests {
             (actual - expected).abs() <= tol * expected.abs(),
             "actual {actual:e}, expected {expected:e}"
         );
+    }
+
+    #[test]
+    fn chi_square_tail_matches_known_values() {
+        assert!((chi_square_1_tail(0.0) - 1.0).abs() < 1e-15);
+        close(chi_square_1_tail(1.0), 0.317_310_507_862_914_1, 1e-14);
+        close(chi_square_1_tail(3.841_458_820_694_124), 0.05, 1e-13);
+        // Either side of the change of method, and far out.
+        close(chi_square_1_tail(8.0), 0.004_677_734_981_047_266, 1e-13);
+        close(
+            chi_square_1_tail(8.0 - 1e-12),
+            0.004_677_734_981_049_834,
+            1e-11,
+        );
+        close(chi_square_1_tail(100.0), 1.523_970_604_832_105e-23, 1e-13);
+    }
+
+    #[test]
+    fn fisher_matches_enumeration() {
+        let binomial =
+            |n: u64, k: u64| (0..k).fold(1.0, |b, i| b * u64_to_f64(n - i) / u64_to_f64(i + 1));
+        for (a, b, c, d) in (0..2_401_u64).map(|i| (i % 7, i / 7 % 7, i / 49 % 7, i / 343)) {
+            let (row, other, column) = (a + b, c + d, a + c);
+            let p = |k: u64| {
+                if k > row || k > column || column - k > other {
+                    return 0.0;
+                }
+                binomial(row, k) * binomial(other, column - k) / binomial(row + other, column)
+            };
+            let expected: f64 = (0..=column)
+                .map(p)
+                .filter(|&q| q <= p(a) * (1.0 + 1e-7))
+                .sum();
+            close(fisher_exact_two_sided([a, b], [c, d]), expected, 1e-12);
+        }
+        assert!(fisher_exact_two_sided([3_000, 0], [0, 3_000]) < 1e-300);
     }
 
     #[test]

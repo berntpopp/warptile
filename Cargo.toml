@@ -52,6 +52,7 @@ smallvec = "1.16"
 memchr = "2.8"
 bitflags = { version = "2.13", features = ["serde"] }
 crc32fast = "1.5"
+flate2 = "1.1"
 bytes = "1.12"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util"] }
 object_store = { version = "0.14.3", features = ["fs", "gcp"] }

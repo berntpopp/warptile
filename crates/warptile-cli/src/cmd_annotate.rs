@@ -1,0 +1,328 @@
+//! `warptile annotate`: annotation of all alleles from files, or of single alleles by hand.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Read as _};
+use std::path::Path;
+
+use rayon::prelude::*;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tracing::warn;
+use warptile_catalog::{allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos};
+use warptile_core::{ConsequenceClass, ConsequenceSet, CoreError, WindowId};
+use warptile_io::{decode_uid_hex, encode_uid_hex};
+
+use crate::annotation_input::{
+    AnnotatedAllele, AnnotationInput, InputOptions, Interner, read_annotations,
+};
+use crate::annotation_layer::{
+    Effect, GeneEffect, LayerHeader, LayerWindow, find_site, write_layer,
+};
+use crate::args_annotate::AnnotateArgs;
+use crate::store_lock::acquire_write_lock;
+use crate::store_meta::StoreMeta;
+use crate::store_open::{open_store_for_read, open_store_for_write, require_store};
+use crate::store_sites::{RegionSites, SiteBatch, SiteBlock};
+
+/// Windows whose sites are read together.
+const WINDOWS_PER_BATCH: usize = 64;
+
+/// Executes `warptile annotate`: imports files as an annotation layer, or attaches
+/// [`ConsequenceClass`] values to single alleles in both the catalog manifest `.wtl.ann` partition and sidecar [`warptile_stripe::AlleleAnnotationTable`]s.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] or [`CoreError::NotFound`] if target alleles cannot be resolved.
+pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
+    require_store(&args.access).await?;
+    if !args.input.is_empty() {
+        return import(args).await;
+    }
+    let state_root = args.access.local_state_root()?;
+    let _lock = acquire_write_lock(&state_root)?;
+    let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
+    let targets = resolve_annotation_targets(args, &meta)?;
+    let classes: Vec<ConsequenceClass> = args
+        .consequence
+        .iter()
+        .copied()
+        .map(ConsequenceClass::from)
+        .collect();
+    let consequence_set = ConsequenceSet::of(&classes);
+
+    let mut annotated_uids = Vec::with_capacity(targets.len());
+    for (uid, window) in targets {
+        engine.set_allele_consequence_in_window(window, uid, consequence_set);
+        let _row = meta.annotate_allele_in_window(window, uid, &classes)?;
+        annotated_uids.push(encode_uid_hex(&uid));
+    }
+    let snapshot = engine.flush().await?;
+    Ok(json!({
+        "status": "annotated",
+        "annotated_count": annotated_uids.len(),
+        "alleles": annotated_uids,
+        "committed_seq": snapshot.seq.0,
+    }))
+}
+
+/// Joins the alleles of files with those of the store and writes a layer.
+async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
+    let state_root = args.access.local_state_root()?;
+    let _lock = acquire_write_lock(&state_root)?;
+    let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
+    let options = InputOptions {
+        fields: &args.fields,
+        transcript_flag: args.transcripts_with.as_deref(),
+    };
+    let contigs = meta.contigs.clone();
+    let dir = meta.annotations_dir();
+    let mut join = Join::new(meta.region_sites()?, args.fields.len());
+    let mut input = AnnotationInput::default();
+    let mut files = Vec::new();
+    for path in &args.input {
+        let (read, digest) = rayon::join(
+            || read_annotations(path, &contigs, options, &mut input, |input| join.add(input)),
+            || sha256_of(path),
+        );
+        let format = read?;
+        files.push(json!({
+            "file": path.file_name().map(|n| n.to_string_lossy()),
+            "sha256": digest?,
+            "format": format,
+        }));
+    }
+    let (windows, totals) = join.finish();
+    if totals.annotated == 0 {
+        return Err(CoreError::NotFound(format!(
+            "none of the {} annotated alleles is in the store; does the file use another genome \
+             build?",
+            input.alleles
+        )));
+    }
+    if totals.annotated < totals.sites {
+        warn!(
+            "{} of {} alleles of the store are not in the input and stay without annotation",
+            totals.sites.saturating_sub(totals.annotated),
+            totals.sites
+        );
+    }
+    input.versions.dedup();
+    let origin = json!({
+        "warptile": env!("CARGO_PKG_VERSION"),
+        "files": files,
+        "annotator": input.versions,
+        "transcripts_with": args.transcripts_with,
+    });
+    let header = LayerHeader {
+        origin: origin.clone(),
+        genes: input.genes.values,
+        effects: input.effects.values,
+        fields: args.fields.clone(),
+    };
+    let bytes = write_layer(&dir, &args.name, &header, &windows)?;
+    Ok(json!({
+        "status": "annotated",
+        "name": args.name,
+        "origin": origin,
+        "alleles_in_input": input.alleles,
+        "alleles_in_store": totals.sites,
+        "alleles_annotated": totals.annotated,
+        "input_on_unknown_contigs": input.unknown_contig,
+        "input_symbolic": input.symbolic,
+        "genes": header.genes.iter().filter(|g| !g.symbol.is_empty()).count(),
+        "fields": header.fields,
+        "bytes": bytes,
+    }))
+}
+
+/// SHA-256 of a file in hexadecimal form.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors.
+pub fn sha256_of(path: &Path) -> Result<String, CoreError> {
+    use std::fmt::Write as _;
+    let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
+    let mut reader = BufReader::new(File::open(path).map_err(io_err)?);
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0_u8; 1 << 20];
+    loop {
+        let len = reader.read(&mut buffer).map_err(io_err)?;
+        if len == 0 {
+            break;
+        }
+        hash.update(buffer.get(..len).unwrap_or_default());
+    }
+    Ok(hash.finalize().iter().fold(String::new(), |mut text, b| {
+        let _ = write!(text, "{b:02x}");
+        text
+    }))
+}
+
+struct JoinTotals {
+    sites: usize,
+    annotated: usize,
+}
+
+/// Matches input alleles with the sites of the store.
+struct Join<'a> {
+    sites: RegionSites<'a>,
+    /// Windows with sites, ascending.
+    known: Vec<WindowId>,
+    total_sites: usize,
+    n_fields: usize,
+    /// Windows with annotated sites.
+    windows: BTreeMap<WindowId, LayerWindow>,
+}
+
+impl<'a> Join<'a> {
+    fn new(sites: RegionSites<'a>, n_fields: usize) -> Self {
+        Self {
+            known: sites.all_windows(),
+            total_sites: sites.count(),
+            sites,
+            n_fields,
+            windows: BTreeMap::new(),
+        }
+    }
+
+    /// Takes the alleles out of `input`. What it says about an allele is united with what earlier
+    /// calls found, so the order of the input does not matter.
+    fn add(&mut self, input: &mut AnnotationInput) -> Result<(), CoreError> {
+        let taken = std::mem::take(&mut input.windows).into_iter();
+        let taken = taken.filter(|(id, _)| self.known.binary_search(id).is_ok());
+        let work: Vec<(WindowId, Vec<AnnotatedAllele>)> = taken.collect();
+        for work in work.chunks(WINDOWS_PER_BATCH) {
+            let ids = || work.iter().map(|(id, _)| *id);
+            let (Some(first), Some(last)) = (ids().next(), ids().next_back()) else {
+                continue;
+            };
+            let batch = self.sites.read(first, last)?;
+            let matched: Vec<(SiteBlock, Vec<(usize, &AnnotatedAllele)>)> = work
+                .par_iter()
+                .map(|(id, alleles)| {
+                    let mut block = batch.window(*id)?;
+                    if matches!(batch, SiteBatch::Loaded(_)) {
+                        block = SiteBlock::for_storage(&block.sites()?)?;
+                    }
+                    let labels = block.labels()?;
+                    let found = alleles
+                        .iter()
+                        .filter_map(|a| {
+                            let key =
+                                (a.pos_0based, a.ref_bases.as_slice(), a.alt_bases.as_slice());
+                            Some((find_site(&labels, key)?, a))
+                        })
+                        .collect();
+                    drop(labels);
+                    Ok((block, found))
+                })
+                .collect::<Result<_, CoreError>>()?;
+            for (id, (sites, found)) in ids().zip(matched) {
+                if found.is_empty() {
+                    continue;
+                }
+                let count = sites.count();
+                let window = self.windows.entry(id).or_insert_with(|| LayerWindow {
+                    sites,
+                    rows: vec![None; count],
+                    values: vec![vec![f32::NAN; count]; self.n_fields],
+                });
+                for (site, allele) in found {
+                    set(window, site, allele, &mut input.effects)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> (Vec<(WindowId, LayerWindow)>, JoinTotals) {
+        let rows = self.windows.values().flat_map(|w| &w.rows);
+        let totals = JoinTotals {
+            sites: self.total_sites,
+            annotated: rows.flatten().count(),
+        };
+        (self.windows.into_iter().collect(), totals)
+    }
+}
+
+/// Adds what `allele` says to `site` of `window`.
+fn set(
+    window: &mut LayerWindow,
+    site: usize,
+    allele: &AnnotatedAllele,
+    effects: &mut Interner<Effect>,
+) -> Result<(), CoreError> {
+    for (column, value) in window.values.iter_mut().zip(&allele.values) {
+        if let Some(cell) = column.get_mut(site) {
+            *cell = cell.max(*value);
+        }
+    }
+    let Some(row) = window.rows.get_mut(site) else {
+        return Ok(());
+    };
+    *row = Some(match row.take() {
+        None => allele.effects.clone(),
+        Some(known) => unite(&known, &allele.effects, effects)?,
+    });
+    Ok(())
+}
+
+/// Unites the effects per gene.
+fn unite(
+    known: &[GeneEffect],
+    new: &[GeneEffect],
+    effects: &mut Interner<Effect>,
+) -> Result<Vec<GeneEffect>, CoreError> {
+    let mut genes: BTreeMap<u32, Effect> = BTreeMap::new();
+    for entry in known.iter().chain(new) {
+        if let Some(effect) = effects.get(entry.effect) {
+            genes.entry(entry.gene).or_default().unite(effect);
+        }
+    }
+    let entries = genes.into_iter().map(|(gene, effect)| {
+        let effect = effects.index_of(effect)?;
+        Ok(GeneEffect { gene, effect })
+    });
+    entries.collect()
+}
+
+fn resolve_annotation_targets(
+    args: &AnnotateArgs,
+    meta: &StoreMeta,
+) -> Result<Vec<(warptile_core::AlleleUid, WindowId)>, CoreError> {
+    if let Some(hex) = &args.allele {
+        let uid = decode_uid_hex(hex)?;
+        let window = if let Some((contig, pos, _)) = allele_linear_locus(&uid) {
+            WindowId::from_linear_pos(contig, pos).0
+        } else if let Some(start_node) = allele_graph_snarl_node(&uid) {
+            graph_snarl_window_pos(start_node).0
+        } else {
+            return Err(CoreError::InvalidAllele(
+                "allele does not carry a linear, repeat, or graph-snarl anchor".to_owned(),
+            ));
+        };
+        return Ok(vec![(uid, window)]);
+    }
+    let contig_name = args.contig.as_deref().ok_or_else(|| {
+        CoreError::Codec("annotate requires --allele or (--contig and --pos)".to_owned())
+    })?;
+    let pos = args
+        .pos
+        .ok_or_else(|| CoreError::Codec("annotate requires --pos with --contig".to_owned()))?;
+    let contig = meta
+        .contigs
+        .id_of(contig_name)
+        .ok_or_else(|| CoreError::NotFound(format!("contig {contig_name}")))?;
+    let mut sites = meta.sites_at(contig, pos).to_vec();
+    if let Some(alt_filter) = &args.alt {
+        let want = alt_filter.as_bytes().to_ascii_uppercase();
+        sites.retain(|s| s.alt_bases.eq_ignore_ascii_case(&want));
+    }
+    if sites.is_empty() {
+        return Err(CoreError::NotFound(format!(
+            "no alleles indexed at {contig_name}:{pos}"
+        )));
+    }
+    let (window, _) = WindowId::from_linear_pos(contig, pos);
+    Ok(sites.into_iter().map(|s| (s.allele_uid, window)).collect())
+}

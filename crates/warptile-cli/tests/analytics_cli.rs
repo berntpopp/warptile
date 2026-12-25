@@ -366,11 +366,155 @@ fn gwas_with_covariates_equals_plink2() {
     }
     assert_eq!(undefined, 8 * 4);
 
-    // The text column LAB is only an error when it is used.
-    let all = Command::new(env!("CARGO_BIN_EXE_warptile"))
-        .args(base)
-        .output()
-        .unwrap();
-    assert!(!all.status.success());
-    assert!(String::from_utf8_lossy(&all.stderr).contains("covariates TSV line 2"));
+    // A column of text is a category. The most frequent value is the reference.
+    let all = run_warptile(&base);
+    let names = all["covariates"].as_array().unwrap();
+    let lab: Vec<&str> = names.iter().filter_map(|n| n.as_str()).collect();
+    let lab = lab.iter().filter(|n| n.starts_with("LAB=")).count();
+    assert_eq!((names.len(), lab), (5, 1), "{names:?}");
+}
+
+/// Effects and standard errors of Firth's regression against `plink2 --glm firth`, on a cohort with
+/// missing genotypes, phenotypes and covariates. The fixture was made with `--covar-name AGE,PC1
+/// --glm firth hide-covar omit-ref`.
+#[test]
+fn case_control_gwas_equals_plink2_firth() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("gwas_covariates");
+    let file = |name: &str| fixtures.join(name).to_str().unwrap().to_owned();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store").to_str().unwrap().to_owned();
+    let out = tmp.path().join("out.tsv").to_str().unwrap().to_owned();
+    run_warptile(&["init", "--store", &store, "--plaintext"]);
+    let common = ["--store", &store, "--plaintext"];
+    let vcf = file("cohort.vcf");
+    run_warptile(&[&["ingest"][..], &common, &["--input", &vcf, "--bulk-load"]].concat());
+    let (phenotypes, covariates) = (file("case_control.tsv"), file("covariates.tsv"));
+    let inputs = ["--phenotypes", &phenotypes, "--covariates", &covariates];
+    let options = [
+        "--covar-names",
+        "AGE,PC1",
+        "--case-control",
+        "--min-gq",
+        "20",
+        "--out",
+        &out,
+    ];
+    let json = run_warptile(&[&["gwas"][..], &common, &inputs, &options].concat());
+    assert_eq!(json["model"], "logistic");
+    assert_eq!(json["policy"]["min_gq"], 20);
+
+    let table = |path: &str| -> Vec<Vec<String>> {
+        let text = fs::read_to_string(path).unwrap();
+        let rows = text.lines();
+        rows.map(|l| l.split('\t').map(ToOwned::to_owned).collect())
+            .collect()
+    };
+    let (ours, plink) = (table(&out), table(&file("plink2_firth.tsv")));
+    assert_eq!((ours.len(), plink.len()), (10, 10));
+    let column = |name: &str| ours[0].iter().position(|h| h == name).unwrap();
+    let number = |text: &str| text.parse::<f64>().unwrap();
+    for (o, p) in ours.iter().zip(&plink).skip(1) {
+        let of = |name: &str| o[column(name)].as_str();
+        assert_eq!(of("POS"), p[1]);
+        let counts = ["AC", "AN", "AC_CASES", "AC_CONTROLS", "N"].map(of);
+        assert_eq!(counts, [&p[8], &p[9], &p[10], &p[11], &p[14]], "{p:?}");
+        if p[15] == "NA" {
+            assert_eq!([of("BETA"), of("P"), of("TEST")], ["NA"; 3]);
+            continue;
+        }
+        assert_eq!(of("TEST"), "FIRTH");
+        let (beta, se) = (number(&p[15]).ln(), number(&p[16]));
+        assert!((number(of("BETA")) - beta).abs() < 2e-3 * se, "{p:?} {o:?}");
+        assert!((number(of("SE")) / se - 1.0).abs() < 2e-3, "{p:?} {o:?}");
+        let missing = number(of("MISSING_CASES")) + number(of("MISSING_CONTROLS"));
+        assert!((0.0..=1.0).contains(&number(of("P_MISSING"))));
+        assert!(missing > 0.0 || of("P_MISSING") == "1");
+    }
+
+    // The format of the GWAS catalog holds the same numbers.
+    run_warptile(
+        &[
+            &["gwas"][..],
+            &common,
+            &inputs,
+            &options,
+            &["--format", "gwas-ssf"],
+        ]
+        .concat(),
+    );
+    let ssf = table(&out);
+    assert_eq!(
+        ssf[0][..4],
+        [
+            "chromosome",
+            "base_pair_location",
+            "effect_allele",
+            "other_allele"
+        ]
+    );
+    let tested: Vec<_> = ours[1..]
+        .iter()
+        .filter(|o| o[column("P")] != "NA")
+        .collect();
+    assert_eq!(ssf.len(), tested.len() + 1);
+    for (s, o) in ssf[1..].iter().zip(tested) {
+        let of = |name: &str| o[column(name)].as_str();
+        let same = ["POS", "ALT", "REF", "BETA", "SE"].map(of);
+        assert_eq!([&s[1], &s[2], &s[3], &s[4], &s[5]], same);
+        let frequency = number(of("AC")) / number(of("AN"));
+        assert!((number(&s[6]) - frequency).abs() < 1e-12);
+        assert_eq!([&s[0], &s[7], &s[8], &s[9]], ["1", of("P"), of("N"), "OA"]);
+    }
+}
+
+/// `0/0` with `GQ=0` counts by default, is left out on request, and a store without qualities
+/// refuses the request.
+#[test]
+fn gwas_leaves_out_reference_calls_of_low_quality() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vcf = tmp.path().join("in.vcf");
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+        ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"q\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\tD\tE\tF\n";
+    let site =
+        "chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT:GQ\t0/1:99\t0/0:99\t0/0:99\t0/1:99\t0/0:0\t0/0:0\n";
+    fs::write(&vcf, format!("{header}{site}")).unwrap();
+    let traits = tmp.path().join("traits.tsv");
+    fs::write(&traits, "SAMPLE\tT\nA\t1\nB\t1\nC\t1\nD\t0\nE\t0\nF\t0\n").unwrap();
+    for (profile, filtered) in [("clinical-dual", Some(1)), ("locus-gt", None)] {
+        let store = tmp.path().join(profile).to_str().unwrap().to_owned();
+        let common = ["--store", &store, "--plaintext"];
+        run_warptile(&[&["init"][..], &common, &["--profile", profile]].concat());
+        let input = ["--input", vcf.to_str().unwrap(), "--bulk-load"];
+        run_warptile(&[&["ingest"][..], &common, &input].concat());
+        let phenotypes = ["--phenotypes", traits.to_str().unwrap(), "--case-control"];
+        let gwas = [&["gwas"][..], &common, &phenotypes].concat();
+        let json = run_warptile(&gwas);
+        let result = &json["preview"][0]["results"][0];
+        assert_eq!(result["controls"]["n"], 3);
+        assert_eq!(result["p_missing"], 1.0);
+        let strict = [&gwas[..], &["--min-gq", "20"]].concat();
+        if let Some(controls) = filtered {
+            let json = run_warptile(&strict);
+            let result = &json["preview"][0]["results"][0];
+            assert_eq!(result["cases"]["n"], 3);
+            assert_eq!(result["controls"]["n"], controls);
+            assert_eq!(result["controls"]["missing"], 2);
+            // 2 of 6 missing, both among the 3 controls: 3 of 15 arrangements, times two sides.
+            assert!((result["p_missing"].as_f64().unwrap() - 0.4).abs() < 1e-12);
+        } else {
+            let output = Command::new(env!("CARGO_BIN_EXE_warptile"))
+                .args(&strict)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("keeps no genotype qualities")
+            );
+        }
+    }
 }

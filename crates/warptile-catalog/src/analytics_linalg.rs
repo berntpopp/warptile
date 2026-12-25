@@ -39,6 +39,49 @@ pub(crate) fn solve_lower(lower: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
     x
 }
 
+/// Solves `L' x = b`.
+pub(crate) fn solve_lower_transposed(lower: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
+    let mut x = b.to_vec();
+    for (i, row) in lower.iter().enumerate().rev() {
+        let Some((pivot, rest)) = row.split_last() else {
+            continue;
+        };
+        let solved = x.get(i).copied().unwrap_or(f64::NAN) / pivot;
+        for (x, v) in x.iter_mut().zip(rest) {
+            *x -= solved * v;
+        }
+        if let Some(x) = x.get_mut(i) {
+            *x = solved;
+        }
+    }
+    x
+}
+
+/// Lower rows of the inverse of `L L'`.
+pub(crate) fn inverse_from_factor(lower: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    (0..lower.len())
+        .map(|i| {
+            let unit: Vec<f64> = (0..lower.len())
+                .map(|j| f64::from(u8::from(i == j)))
+                .collect();
+            let mut row = solve_lower_transposed(lower, &solve_lower(lower, &unit));
+            row.truncate(i.saturating_add(1));
+            row
+        })
+        .collect()
+}
+
+/// `x' A x` for a symmetric `A` given by its lower rows.
+pub(crate) fn quadratic_form(rows: &[Vec<f64>], x: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for (row, v) in rows.iter().zip(x) {
+        if let Some((diagonal, before)) = row.split_last() {
+            sum += v * 2.0_f64.mul_add(dot(before, x), diagonal * v);
+        }
+    }
+    sum
+}
+
 /// Predictors that carry almost the same information.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Collinear {

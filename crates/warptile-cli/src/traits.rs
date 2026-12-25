@@ -1,0 +1,383 @@
+//! Reads the traits and covariates of an association analysis.
+
+use serde_json::json;
+use tracing::warn;
+use warptile_catalog::{DepthFilter, GwasCovariates, WarptileEngine};
+use warptile_core::{CoreError, ModalitySlot};
+
+use crate::args_analytics::TraitArgs;
+use crate::cmd_analytics::set;
+use crate::cmd_coverage::depth_filter;
+use crate::store_meta::StoreMeta;
+use crate::subject_table::{Covariate, SubjectTable, TableKind, read_text};
+
+/// Excess kurtosis above which a trait gets a warning, that of the Laplace distribution.
+const HEAVY_TAILS: f64 = 3.0;
+
+/// Traits and covariates of an association analysis, in the order of the live subjects.
+pub struct Traits {
+    /// Names of the traits.
+    pub names: Vec<String>,
+    /// Values per trait and subject; 1 for cases and 0 for controls.
+    pub columns: Vec<Vec<Option<f64>>>,
+    /// Covariates.
+    pub covariates: Option<GwasCovariates>,
+    report: Vec<(&'static str, serde_json::Value)>,
+}
+
+impl Traits {
+    /// Reads the files that `args` names.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on unreadable or malformed files.
+    pub fn load(
+        args: &TraitArgs,
+        engine: &WarptileEngine,
+        meta: &mut StoreMeta,
+        modality: Option<ModalitySlot>,
+    ) -> Result<Self, CoreError> {
+        let live_subjects = engine.live_subjects(modality)?;
+        meta.ensure_samples_loaded()?;
+        let kind = TableKind::Phenotypes;
+        let text = args.phenotypes.as_deref().map(|p| read_text(p, kind));
+        let text = text.transpose()?;
+        let mut table = match &text {
+            Some(text) => SubjectTable::read(text, &live_subjects, meta, kind)?,
+            None => SubjectTable::stored(&args.traits, &live_subjects, meta)?,
+        };
+        if args.case_control {
+            for column in &mut table.cells {
+                code_words(column);
+            }
+        }
+        let names = table.names.clone();
+        let mut columns = table.numbers()?;
+        if args.case_control {
+            for (name, column) in names.iter().zip(&mut columns) {
+                code_as_zero_and_one(name, column)?;
+            }
+        } else if args.rank_normalize {
+            for column in &mut columns {
+                to_normal_ranks(column);
+            }
+        } else {
+            let heavy = names
+                .iter()
+                .zip(&columns)
+                .filter(|(_, c)| excess_kurtosis(c) > HEAVY_TAILS);
+            let heavy: Vec<&str> = heavy.map(|(name, _)| name.as_str()).collect();
+            if !heavy.is_empty() {
+                warn!(
+                    "extreme values in {}: small p-values of rare alleles will be too small. \
+                     Consider --rank-normalize",
+                    heavy.join(", ")
+                );
+            }
+        }
+        let model = if args.case_control {
+            "logistic"
+        } else {
+            "linear"
+        };
+        let mut report = vec![
+            ("model", json!(model)),
+            ("rank_normalized", json!(args.rank_normalize)),
+            ("subjects", json!(live_subjects.len())),
+            ("matched_subjects", json!(table.matched_subjects)),
+            ("phenotyped_without_genotypes", json!(table.others)),
+        ];
+        let chosen = args.covar_names.as_deref();
+        let kind = TableKind::Covariates(chosen);
+        let text = args.covariates.as_deref().map(|p| read_text(p, kind));
+        let text = text.transpose()?;
+        let table = match (&text, chosen) {
+            (Some(text), _) => Some(SubjectTable::read(text, &live_subjects, meta, kind)?),
+            (None, Some(chosen)) => Some(SubjectTable::stored(chosen, &live_subjects, meta)?),
+            (None, None) if args.categorical.is_empty() => None,
+            (None, None) => {
+                let what = "--categorical needs --covariates or --covar-names";
+                return Err(CoreError::Codec(what.to_owned()));
+            }
+        };
+        let covariates = match table {
+            Some(table) => {
+                let found = table.covariates(&args.categorical)?;
+                if found.is_empty() {
+                    return Err(CoreError::Codec("covariates: no values".to_owned()));
+                }
+                let subjects = 0..live_subjects.len();
+                let has = |c: &Covariate, s: usize| matches!(c.values.get(s), Some(Some(_)));
+                let has_all: Vec<bool> =
+                    subjects.map(|s| found.iter().all(|c| has(c, s))).collect();
+                if args.case_control {
+                    refuse_one_sided(&table, &found, &has_all, &names, &columns)?;
+                }
+                let complete = has_all.iter().filter(|c| **c).count();
+                let (names, columns): (Vec<_>, Vec<_>) =
+                    found.into_iter().map(|c| (c.name, c.values)).unzip();
+                report.push(("covariates", json!(names)));
+                report.push(("subjects_with_all_covariates", json!(complete)));
+                Some(GwasCovariates { names, columns })
+            }
+            None => None,
+        };
+        Ok(Self {
+            names,
+            columns,
+            covariates,
+            report,
+        })
+    }
+
+    /// The filter for `--min-depth`, if there is one.
+    ///
+    /// # Errors
+    /// Same as [`depth_filter`].
+    pub fn depth_filter(
+        &mut self,
+        args: &TraitArgs,
+        engine: &WarptileEngine,
+        meta: &StoreMeta,
+        modality: Option<ModalitySlot>,
+    ) -> Result<Option<DepthFilter>, CoreError> {
+        let Some(min_depth) = args.min_depth else {
+            return Ok(None);
+        };
+        self.report.push(("min_depth", json!(min_depth)));
+        let has_trait = |i: usize| {
+            self.columns
+                .iter()
+                .any(|c| matches!(c.get(i), Some(Some(_))))
+        };
+        let subjects = engine.live_subjects(modality)?;
+        let needed = subjects.iter().enumerate();
+        let needed = needed.filter(|(i, _)| has_trait(*i)).map(|(_, s)| *s);
+        depth_filter(meta, min_depth, needed).map(Some)
+    }
+
+    /// Notes the covariates that were left out of each trait.
+    pub fn report_constant(&mut self, constant: &[Vec<String>]) {
+        if self.covariates.is_none() {
+            return;
+        }
+        let constant: serde_json::Map<String, serde_json::Value> = self
+            .names
+            .iter()
+            .zip(constant)
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(name, names)| (name.clone(), json!(names)))
+            .collect();
+        self.report
+            .push(("constant_covariates_ignored", json!(constant)));
+    }
+
+    /// Adds what was read to the status of a command.
+    pub fn describe(&self, result: &mut serde_json::Value) {
+        set(result, "traits", json!(self.names));
+        for (key, value) in &self.report {
+            set(result, key, value.clone());
+        }
+    }
+}
+
+/// Refuses categories in which a trait has only cases or only controls.
+fn refuse_one_sided(
+    table: &SubjectTable<'_>,
+    covariates: &[Covariate],
+    complete: &[bool],
+    names: &[String],
+    columns: &[Vec<Option<f64>>],
+) -> Result<(), CoreError> {
+    for (name, column) in names.iter().zip(columns) {
+        let used = column.iter().zip(complete);
+        let used: Vec<Option<f64>> = used.map(|(v, c)| v.filter(|_| *c)).collect();
+        let found = table.one_sided(covariates, &used);
+        if !found.is_empty() {
+            return Err(CoreError::Codec(format!(
+                "trait {name:?} cannot be adjusted for {}: no comparison is possible within such a \
+                 group. Leave its subjects out by setting their trait to NA, or drop the covariate, \
+                 knowing that its effect is then part of the result",
+                found.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Replaces `case` and `control` by 1 and 0.
+fn code_words(column: &mut [Option<&str>]) {
+    for cell in column.iter_mut().flatten() {
+        if cell.eq_ignore_ascii_case("case") {
+            *cell = "1";
+        } else if cell.eq_ignore_ascii_case("control") {
+            *cell = "0";
+        }
+    }
+}
+
+/// Turns PLINK's coding, 1 for controls and 2 for cases, into 0 and 1.
+fn code_as_zero_and_one(name: &str, column: &mut [Option<f64>]) -> Result<(), CoreError> {
+    let has = |code: f64| {
+        column
+            .iter()
+            .flatten()
+            .any(|v| v.to_bits() == code.to_bits())
+    };
+    let (zero, two) = (has(0.0), has(2.0));
+    if zero && two {
+        return Err(CoreError::Codec(format!(
+            "trait {name:?} has the values 0 and 2: code cases as 1 and controls as 0, or as 2 and \
+             1, and missing values as NA"
+        )));
+    }
+    if two {
+        for value in column.iter_mut().flatten() {
+            *value -= 1.0;
+        }
+    }
+    Ok(())
+}
+
+fn count(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// Fourth moment beyond that of a normal distribution.
+fn excess_kurtosis(column: &[Option<f64>]) -> f64 {
+    let n = count(column.iter().flatten().count());
+    let mean = column.iter().flatten().sum::<f64>() / n;
+    let moment = |k| {
+        column
+            .iter()
+            .flatten()
+            .map(|v| (v - mean).powi(k))
+            .sum::<f64>()
+            / n
+    };
+    let variance = moment(2);
+    if variance > 0.0 {
+        moment(4) / (variance * variance) - 3.0
+    } else {
+        0.0
+    }
+}
+
+/// Replaces each value by the normal quantile of its rank `r` among `n`, `(r - 3/8) / (n + 1/4)`;
+/// equal values get the mean of their ranks.
+fn to_normal_ranks(column: &mut [Option<f64>]) {
+    let mut order: Vec<(f64, usize)> = Vec::with_capacity(column.len());
+    order.extend(
+        column
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| Some(((*v)?, i))),
+    );
+    order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let n = count(order.len());
+    let mut below = 0_usize;
+    for equal in order.chunk_by(|a, b| a.0 >= b.0) {
+        let rank = count(below) + f64::midpoint(count(equal.len()), 1.0);
+        let value = normal_quantile((rank - 0.375) / (n + 0.25));
+        for (_, i) in equal {
+            if let Some(cell) = column.get_mut(*i) {
+                *cell = Some(value);
+            }
+        }
+        below = below.saturating_add(equal.len());
+    }
+}
+
+/// Quantile of the standard normal distribution for `0 < p < 1`, by Acklam's rational
+/// approximation (relative error below 1.2e-9).
+fn normal_quantile(p: f64) -> f64 {
+    let horner = |c: &[f64], x: f64| c.iter().fold(0.0_f64, |sum, c| sum.mul_add(x, *c));
+    let tail = |p: f64| {
+        let q = (-2.0 * p.ln()).sqrt();
+        let above = [
+            -7.784_894_002_430_293e-3,
+            -3.223_964_580_411_365e-1,
+            -2.400_758_277_161_838,
+            -2.549_732_539_343_734,
+            4.374_664_141_464_968,
+            2.938_163_982_698_783,
+        ];
+        let below = [
+            7.784_695_709_041_462e-3,
+            3.224_671_290_700_398e-1,
+            2.445_134_137_142_996,
+            3.754_408_661_907_416,
+            1.0,
+        ];
+        horner(&above, q) / horner(&below, q)
+    };
+    if p < 0.02425 {
+        return tail(p);
+    }
+    if p > 1.0 - 0.02425 {
+        return -tail(1.0 - p);
+    }
+    let q = p - 0.5;
+    let above = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239,
+    ];
+    let below = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+        1.0,
+    ];
+    q * horner(&above, q * q) / horner(&below, q * q)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    #[test]
+    fn quantiles_match_tables() {
+        // Values of R's `qnorm`.
+        for (p, z) in [
+            (1e-10, -6.361_340_902_404),
+            (0.001, -3.090_232_306_168),
+            (0.024_25, -1.972_961_057),
+            (0.025, -1.959_963_984_540),
+            (0.3, -0.524_400_512_708),
+            (0.5, 0.0),
+            (0.975, 1.959_963_984_540),
+            (0.999, 3.090_232_306_168),
+        ] {
+            let got = normal_quantile(p);
+            assert!((got - z).abs() < 1e-8, "{p}: {got} {z}");
+        }
+    }
+
+    #[test]
+    fn ranks_keep_ties_and_missing_values() {
+        let mut column = vec![Some(5.0), None, Some(1e9), Some(-3.0), Some(5.0)];
+        to_normal_ranks(&mut column);
+        assert_eq!(column[1], None);
+        assert_eq!(column[0], column[4]);
+        assert!(column[0].unwrap().abs() < 1e-12);
+        // (4 - 0.375) / 4.25
+        assert!((column[2].unwrap() - normal_quantile(3.625 / 4.25)).abs() < 1e-12);
+        assert!((column[2].unwrap() + column[3].unwrap()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn heavy_tails_are_seen() {
+        let mut column: Vec<Option<f64>> = (1..100).map(|i| Some(f64::from(i))).collect();
+        assert!(excess_kurtosis(&column) < 0.0);
+        column.push(Some(10_000.0));
+        assert!(excess_kurtosis(&column) > HEAVY_TAILS);
+        assert!(excess_kurtosis(&[Some(1.0), None]) <= 0.0);
+        assert!(excess_kurtosis(&[]) <= 0.0);
+    }
+}

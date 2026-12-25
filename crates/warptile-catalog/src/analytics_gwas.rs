@@ -12,6 +12,7 @@ use warptile_core::{
 };
 
 use crate::analytics::u64_to_f64;
+use crate::analytics_case_control::{CaseControlCounts, CaseControlModel, NullCache};
 use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site, map_windows_in_order};
 use crate::analytics_stats::RegressionSums;
@@ -42,6 +43,8 @@ pub struct GwasSite {
     pub allele_uid: AlleleUid,
     /// One result per trait, in input order.
     pub traits: Vec<GwasTraitResult>,
+    /// For case-control traits, the genotypes of each group per trait; otherwise empty.
+    pub case_control: Vec<CaseControlCounts>,
 }
 
 /// Linear regression of one trait on the allele dosage, with an intercept.
@@ -87,7 +90,7 @@ impl GwasRegion {
 
 /// Subjects, traits and covariates of a GWAS, ready to be applied to variants.
 pub struct GwasPlan {
-    index: SubjectIndex,
+    pub(crate) index: SubjectIndex,
     modality: Option<ModalitySlot>,
     model: Model,
 }
@@ -95,6 +98,7 @@ pub struct GwasPlan {
 enum Model {
     Simple(Vec<TraitColumn>),
     Adjusted(Box<AdjustedModel>),
+    CaseControl(CaseControlModel),
 }
 
 impl GwasPlan {
@@ -104,6 +108,7 @@ impl GwasPlan {
         match &self.model {
             Model::Simple(_) => &[],
             Model::Adjusted(model) => &model.constant_covariates,
+            Model::CaseControl(model) => &model.constant_covariates,
         }
     }
 
@@ -111,14 +116,20 @@ impl GwasPlan {
         let traits = match &self.model {
             Model::Simple(traits) => traits.len(),
             Model::Adjusted(model) => model.n_traits(),
+            Model::CaseControl(model) => model.n_traits(),
         };
         traits == 0 || self.index.subjects.is_empty()
     }
 
-    fn regress(&self, site: &SiteGenotypes) -> Vec<GwasTraitResult> {
+    fn regress(
+        &self,
+        site: &SiteGenotypes,
+        cache: &mut NullCache,
+    ) -> (Vec<GwasTraitResult>, Vec<CaseControlCounts>) {
         match &self.model {
-            Model::Simple(traits) => traits.iter().map(|t| t.regress(site)).collect(),
-            Model::Adjusted(model) => model.regress(site),
+            Model::Simple(traits) => (traits.iter().map(|t| t.regress(site)).collect(), Vec::new()),
+            Model::Adjusted(model) => (model.regress(site), Vec::new()),
+            Model::CaseControl(model) => model.regress(site, cache),
         }
     }
 }
@@ -226,6 +237,31 @@ impl WarptileEngine {
         })
     }
 
+    /// Prepares the case-control test of each trait: a logistic score test per allele, replaced by
+    /// Firth's penalised likelihood ratio test where its p-value is below 0.05.
+    ///
+    /// Arguments are those of [`Self::gwas_plan`], with 1 for cases and 0 for controls.
+    /// [`GwasTraitResult::beta`] is a log odds ratio and [`GwasTraitResult::t_stat`] the signed
+    /// root of a chi-square statistic with one degree of freedom.
+    ///
+    /// # Errors
+    /// Same as [`Self::gwas_plan`], and [`CoreError::Codec`] on other phenotype values, on traits
+    /// without cases or controls, and on covariates that separate the two.
+    pub fn case_control_plan(
+        &self,
+        phenotypes: &[Vec<Option<f64>>],
+        covariates: Option<&GwasCovariates>,
+        modality: Option<ModalitySlot>,
+    ) -> Result<GwasPlan, CoreError> {
+        let index = SubjectIndex::live(self, modality)?;
+        let model = CaseControlModel::new(phenotypes, covariates, index.subjects.len())?;
+        Ok(GwasPlan {
+            index,
+            modality,
+            model: Model::CaseControl(model),
+        })
+    }
+
     /// Windows of `region` that hold data, in the order of results.
     #[must_use]
     pub fn gwas_windows(&self, region: GwasRegion) -> Vec<WindowId> {
@@ -251,6 +287,7 @@ impl WarptileEngine {
         window: WindowId,
     ) -> Result<Vec<GwasSite>, CoreError> {
         let mut out = Vec::new();
+        let mut cache = NullCache::new();
         if plan.is_empty() {
             return Ok(out);
         }
@@ -269,11 +306,13 @@ impl WarptileEngine {
                 &request,
                 |site| {
                     if let Some(allele_uid) = site.uid {
+                        let (traits, case_control) = plan.regress(site, &mut cache);
                         out.push(GwasSite {
                             contig: window.contig,
                             pos_0based: site.pos,
                             allele_uid,
-                            traits: plan.regress(site),
+                            traits,
+                            case_control,
                         });
                     }
                     Ok(())

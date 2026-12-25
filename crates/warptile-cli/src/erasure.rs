@@ -19,6 +19,7 @@ use warptile_core::{
 };
 
 use crate::args::StoreAccessArgs;
+use crate::coverage_layer::Coverage;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir, try_acquire_write_lock};
 use crate::store_meta::StoreMeta;
 
@@ -153,6 +154,8 @@ impl PendingErasure {
         let erased = meta.prune_alleles(engine, &alleles)?;
         let subjects: Vec<GlobalSubjectId> = self.subjects.into_iter().collect();
         meta.retain_active_samples(engine, &subjects);
+        let mut coverage = Coverage::open(&meta.coverage_dir())?;
+        coverage.retain(|subject| meta.samples.contains_key(&subject.0))?;
         let lists = meta.site_lists();
         lists.erase_stars(engine, self.stars)?;
         lists.remove_unused(engine)?;

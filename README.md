@@ -148,12 +148,15 @@ command fails when `--store` does not exist.
 | `delete` | Retract a callset (`--callset-id`) or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
 | `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, `consequence`-filtered alleles, or a region `summary` (`--min-gq` as in `an`) |
 | `an` | Compute Three-Factor `AC` / `AN_NON_STAR` / `STAR_AC` for every allele at a position (`alleles` array) and cross-technology concordance; `--min-gq 0\|20\|30` filters hom-ref calls |
-| `annotate` | Attach canonical 9-class `ConsequenceClass` annotations (`structural`, `repeat-expansion`, `loss-of-function`, etc.) |
+| `annotate` | Import genes, effects and scores for all alleles from VEP, SnpEff or tables (`--input`), without rewriting genotypes; or attach canonical 9-class `ConsequenceClass` annotations (`structural`, `repeat-expansion`, `loss-of-function`, etc.) |
 | `export` | Export a single callset (`vcf`, `bcf`, `arrow-json`) or the cohort (`vcf`, `bcf`, `arrow-json`, PLINK 2 `pgen`, VCF Zarr `vcz`) |
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes; `--force` also restores the speed of region summaries after a `delete` or `replace` |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
 | `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
-| `gwas` | Linear regression of quantitative traits (`--phenotypes`) on every allele, optionally adjusted for `--covariates` |
+| `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
+| `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
+| `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
+| `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
 Copy-paste runnable workflow:
@@ -261,6 +264,27 @@ callsets (`0` for older releases).
   that a sample does not carry are kept in one site list per file instead, from which the allele is
   erased. To remove the rest, ingest the others again from a file without the subject.
 
+### Annotation (`annotate --input`)
+
+```bash
+warptile export --store "$STORE" --format vcf --sites-only --output sites.vcf.gz   # give this to VEP or SnpEff
+warptile annotate --store "$STORE" --input sites.vep.vcf.gz --fields gnomADe_AF,CADD_PHRED
+warptile query --store "$STORE" --mode summary --contig chr1 --annotation default --out chr1.tsv
+```
+
+- [vep-rs](https://github.com/natera-open-source/vep-rs) works like Ensembl VEP: run either with `--vcf`.
+  The other output formats do not state `REF` and `ALT` and are refused. Files can be compressed with
+  `gzip` or `bgzip`. Imports of the test output of vep-rs equal its `JSON` in effects, impact and LOFTEE
+  confidence for all alleles compared.
+- Reads VEP `CSQ`, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
+  CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
+- Effects are kept per allele and gene, so a loss-of-function effect in one gene never counts for its
+  neighbour. `--transcripts-with MANE_SELECT` leaves out other transcripts.
+- A missing number stays `NA` and is never zero. Alleles that the input lacks are reported and shown as
+  `NA`. `inspect` lists the annotations with the digest of each input and the annotator's versions.
+- Several annotations can exist side by side (`--name`). The format is described in
+  `docs/spec/wann-layer-v1.md`.
+
 ### Association tests (`gwas`)
 
 ```bash
@@ -283,8 +307,109 @@ warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates covariates.t
   factor exceeds 50, are an error. If the genotype or the missing genotypes of a site push the
   predictors over these limits, its statistics are `NA`. The limits are the `plink2` defaults.
   Covariates need no rescaling.
-- Every trait is treated as quantitative, including one with only two values. There is no logistic
-  regression, categorical covariates must be recoded as numbers, and sex is not added on `chrX`.
+- Without `--case-control` every trait is treated as quantitative, including one with only two values.
+  Sex is not added on `chrX`.
+- A covariate column of text, such as a batch, is a category, as in `plink2`: every value but the most
+  frequent one gets an indicator, named like `batch=b2`. `--categorical` does the same for numbers.
+  A column that mixes numbers and text is an error.
+
+With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as in PLINK files) and
+the model is a logistic regression:
+
+- Every allele gets a score test (`TEST` = `SCORE`; `BETA` is then a one-step estimate). If its
+  p-value is below 0.05, or there are fewer than 10 cases or controls per predictor, Firth's penalised
+  regression replaces it (`FIRTH`), which stays reliable with few cases and rare alleles. `BETA` is
+  the log odds ratio.
+- `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
+  penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
+- For cases and controls the table has the subjects with a genotype, `AC`, `AN` and the subjects
+  without a genotype. `P_MISSING` is Fisher's exact test of missing genotypes against the trait.
+  A small value means that the groups were not sequenced equally well at the site, so its association
+  can be an artefact.
+- The samples must be unrelated: there is no correction for relatives.
+
+`--min-gq 20` (or `30`) treats homozygous-reference calls of lower quality as missing. Consider it for
+gVCF input: some callers write `0/0` with `GQ=0` where no read covers the site, and by default such a
+call counts, as in the source file. A store with the `locus-gt` profile keeps no qualities, so there
+the option is an error.
+
+Extreme values of a quantitative trait make p-values of rare alleles far too small. Warptile warns about
+such traits; `--rank-normalize` replaces the values by normal quantiles of their ranks.
+
+### Sample table (`samples`)
+
+```bash
+warptile samples --store "$STORE" --input samples.tsv     # sample  status  batch  kit  mean_depth ...
+warptile gwas --store "$STORE" --traits status --case-control --covar-names sex,batch,mean_depth --out gwas.tsv
+```
+
+- Columns are free and optional. Adding a table changes the listed samples and columns only.
+- `sex` comes from the karyotype given at ingest: 1 for `XY`, 2 for `XX`.
+- A category with only cases or only controls is an error that names it: there is nothing to compare
+  within such a batch, and no covariate repairs that.
+- The table is kept in `warptile_meta/samples.json` with the sample names, is **not encrypted**, and
+  is erased with the subject.
+
+### Coverage and capture kits (`coverage`, optional)
+
+```bash
+mosdepth --no-per-base --quantize 0:10:20: S1 S1.bam
+warptile coverage --store "$STORE" --list depth.tsv            # sample <tab> file, one line per sample
+warptile coverage --store "$STORE" --list kits.tsv --targets   # sample <tab> BED of its capture kit
+warptile gene-test --store "$STORE" --traits status --case-control --min-depth 10 --out genes.tsv
+```
+
+- Nothing changes unless `--min-depth` is given. Then every genotype at a position with fewer reads is
+  missing, for carriers and non-carriers alike, so groups sequenced differently are compared only where
+  both were observed. It never turns a missing genotype into a reference genotype.
+- The results equal those of a cohort in which these genotypes were missing from the start.
+- Reads `mosdepth` `per-base` and `quantized` files, `bedGraph` and `bigWig`; for `D4` files use the
+  output of `d4tools view`. Depth is kept as levels (`--levels`, default 10 and 20), not as exact numbers.
+- Samples with different kits can be mixed: each has its own track, and samples of a kit share one.
+- A sample has one track for all its data. It is erased with the subject; the format is in
+  `docs/spec/wcov-layer-v1.md`.
+- `--out` writes the bases at each depth per sample, which `samples --input` reads as covariates.
+- `gwas --case-control` reports missing genotypes per group and their p-value; `gene-test` leaves out
+  alleles by `--min-call-rate` (per group) and `--max-call-rate-difference`.
+
+### Standard formats and run records
+
+```bash
+warptile gwas --store "$STORE" --traits status --case-control --format gwas-ssf --out status.tsv \
+  --run-record status-ro-crate-metadata.json
+warptile export --store "$STORE" --format vrs --reference GRCh38.fa.gz --output alleles.vrs.tsv
+```
+
+- `--run-record FILE` works with every command. It writes version, all options including defaults, the
+  status, and size and SHA-256 of the input and output files as an `RO-Crate` (Process Run Crate 0.5). It
+  leaves out directories, the location of the store, and who ran it.
+- `gwas --format gwas-ssf` writes the format of the GWAS catalog, for one trait. The effect allele is `ALT`.
+- `export --format vrs` writes GA4GH `VRS` 2.0 identifiers, equal to those of the reference library
+  `ga4gh.vrs`. It needs the genome, because an insertion or deletion in a repeat has one identifier however
+  it is written. Alleles whose `REF` differs from the genome get none and are counted.
+
+### Gene tests (`gene-test`)
+
+```bash
+warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --covariates covariates.tsv \
+  --mask lof=HC --mask 'damaging=HC,missense_variant+CADD_PHRED>=20' \
+  --max-af 0.01,0.001 --rare-in gnomADe_AF=0.001 --out genes.tsv
+```
+
+- Needs an annotation (`annotate --input`) but no annotated or multi-sample VCF. A mask names the
+  effects to test together: terms separated by `,` are alternatives, `+` joins conditions. Quote masks
+  with `>`. The default is `high=HIGH` and `high_moderate=HIGH,MODERATE`.
+- An effect counts only for the gene it is about. An allele without a score does not pass a limit on
+  it; an allele without a population frequency counts as rare.
+- `P_BURDEN` tests the largest dosage over the alleles, with `BETA` and `SE`. `P_SKAT` allows effects in
+  both directions and `P_ACATV` finds a few strong alleles among many; both weight alleles by frequency
+  (`--weights`). `P` combines the three, and the line `ALL` combines the masks and limits of a gene.
+  Alleles with up to 10 copies are first collapsed into one, as in REGENIE.
+- Alleles with a genotype in less than 90% of the cases or of the controls are left out
+  (`--min-call-rate`, column `LOW_CALL_RATE`), because such differences look like association.
+- `SKAT` without the corrections below equals the R package on its test cohorts. By default the tests are
+  corrected for few cases. Under the null, with 85 cases among 3,202 people, `P < 0.001` was 0.85 times
+  as frequent as it should be.
 
 ## Verification Contract
 
