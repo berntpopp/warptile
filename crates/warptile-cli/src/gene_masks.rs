@@ -95,10 +95,20 @@ impl Condition {
         if let Some((name, limit)) = text.split_once("<=") {
             return Ok(Self::AtMost(field(header, name.trim())?, number(limit)?));
         }
-        match text {
-            "HC" => return Ok(Self::Lof(LofConfidence::High)),
-            "LC" => return Ok(Self::Lof(LofConfidence::Low)),
-            _ => {}
+        let lof = match text {
+            "HC" => Some(LofConfidence::High),
+            "LC" => Some(LofConfidence::Low),
+            _ => None,
+        };
+        if let Some(lof) = lof {
+            // Without this, the mask would lack all loss-of-function alleles unnoticed.
+            if header.effects.iter().all(|e| e.lof == LofConfidence::None) {
+                return Err(problem(
+                    text,
+                    "the annotation has no loss-of-function confidence (LOFTEE); use HIGH instead",
+                ));
+            }
+            return Ok(Self::Lof(lof));
         }
         if let Some(impact) = Impact::parse(text).filter(|i| *i != Impact::Unknown) {
             return Ok(Self::Impact(impact));
@@ -146,7 +156,13 @@ mod tests {
             ..Effect::default()
         };
         LayerHeader {
-            effects: vec![effect("missense_variant&splice_region_variant")],
+            effects: vec![
+                effect("missense_variant&splice_region_variant"),
+                Effect {
+                    lof: LofConfidence::High,
+                    ..Effect::default()
+                },
+            ],
             fields: vec!["AF".to_owned(), "CADD".to_owned()],
             ..LayerHeader::default()
         }
@@ -187,6 +203,9 @@ mod tests {
         ] {
             assert!(Mask::parse(text, &header()).is_err(), "{text}");
         }
+        let mut without_loftee = header();
+        without_loftee.effects.truncate(1);
+        assert!(Mask::parse("m=HIGH,HC", &without_loftee).is_err());
     }
 
     #[test]
