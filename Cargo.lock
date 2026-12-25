@@ -2729,6 +2729,7 @@ dependencies = [
  "warptile-core",
  "warptile-io",
  "warptile-stripe",
+ "zmij",
  "zstd",
 ]
 

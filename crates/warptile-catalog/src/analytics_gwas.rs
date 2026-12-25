@@ -382,7 +382,7 @@ impl TraitColumn {
         for &(subject, dosage) in &site.carriers {
             if let Some(y) = self.value(subject) {
                 let x = f64::from(dosage);
-                ac = ac.saturating_add(u64::from(dosage));
+                ac += u64::from(dosage);
                 sums.xx += x * x;
                 sums.xy += x * y;
                 xty += x * (y + self.mean);

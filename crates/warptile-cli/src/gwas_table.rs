@@ -6,9 +6,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use serde_json::json;
-use warptile_catalog::{
-    GwasPlan, GwasRegion, GwasSite, GwasTraitResult, WarptileEngine, allele_list_digest,
-};
+use warptile_catalog::{GwasPlan, GwasRegion, GwasSite, WarptileEngine, allele_list_digest};
 use warptile_core::{CoreError, WindowId};
 use warptile_io::encode_uid_hex;
 
@@ -133,27 +131,33 @@ impl Part {
         let pos = u64::from(site.pos_0based) + 1;
         let [reference, alt] = alleles.map(String::from_utf8_lossy);
         let uid = encode_uid_hex(&site.allele_uid);
+        let allele = format!("{chrom}\t{pos}\t{reference}\t{alt}\t{uid}\t");
         for (name, r) in traits.iter().zip(&site.traits) {
+            self.text.push_str(&allele);
+            self.text.push_str(name);
             // Formatting into a `String` cannot fail.
-            let _ = write!(
-                self.text,
-                "{chrom}\t{pos}\t{reference}\t{alt}\t{uid}\t{name}\t{}\t{}\t{}",
-                r.n, r.ac, r.an
-            );
-            self.push_statistics(r);
+            let _ = write!(self.text, "\t{}\t{}\t{}", r.n, r.ac, r.an);
+            for value in [r.beta, r.se, r.t_stat, r.p_value, Some(r.xty)] {
+                self.text.push('\t');
+                match value {
+                    Some(v) => push_float(&mut self.text, v),
+                    None => self.text.push_str("NA"),
+                }
+            }
+            self.text.push('\n');
         }
     }
+}
 
-    fn push_statistics(&mut self, r: &GwasTraitResult) {
-        for value in [r.beta, r.se, r.t_stat, r.p_value] {
-            match value {
-                Some(v) => {
-                    let _ = write!(self.text, "\t{v}");
-                }
-                None => self.text.push_str("\tNA"),
-            }
-        }
-        let _ = writeln!(self.text, "\t{}", r.xty);
+/// Appends `value` as `{value}` prints it: the fewest digits that give the same number, without an
+/// exponent.
+fn push_float(out: &mut String, value: f64) {
+    let mut buffer = zmij::Buffer::new();
+    let short = buffer.format(value);
+    if value.is_finite() && !short.contains('e') {
+        out.push_str(short.strip_suffix(".0").unwrap_or(short));
+    } else {
+        let _ = write!(out, "{value}");
     }
 }
 
@@ -215,4 +219,51 @@ fn site_json(
         "allele_uid": encode_uid_hex(&site.allele_uid),
         "results": results,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floats_are_written_as_display_prints_them() {
+        let special = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.1,
+            1e-5,
+            1.5e-5,
+            1e-4,
+            1e15,
+            1e16,
+            1e17,
+            123_456_789.125,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            5e-324,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Any bit pattern, and numbers of the size that statistics have.
+        let any: Vec<f64> = (0..50_000).map(|_| f64::from_bits(random())).collect();
+        let sizes: Vec<f64> = (0..50_000_u32).map(|i| f64::from(i * 7_919)).collect();
+        let usual = sizes.iter().map(|v| v / 1_234_567.0 - 60.0);
+        let small = sizes.iter().map(|v| v * 1.7e-12);
+        let values = special.into_iter().chain(any.iter().copied());
+        for value in values.chain(usual).chain(small) {
+            let mut text = String::new();
+            push_float(&mut text, value);
+            assert_eq!(text, value.to_string());
+        }
+    }
 }
