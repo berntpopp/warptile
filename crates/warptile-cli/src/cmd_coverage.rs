@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use tracing::warn;
-use warptile_catalog::DepthFilter;
+use warptile_catalog::{DepthFilter, WarptileEngine};
 use warptile_core::{CoreError, GlobalSubjectId};
 
 use crate::args_analytics::CoverageArgs;
+use crate::chromosome_depth::Chromosomes;
 use crate::cmd_annotate::sha256_of;
 use crate::coverage_input::{read_depth, read_targets};
 use crate::coverage_layer::{Coverage, MAX_LEVELS, TRACKS_PER_FILE, TrackInfo};
@@ -36,7 +37,7 @@ pub async fn run_coverage(args: &CoverageArgs) -> Result<Value, CoreError> {
     let _lock = changes
         .then(|| acquire_write_lock(&state_root))
         .transpose()?;
-    let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
+    let (engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     meta.ensure_samples_loaded()?;
     let mut coverage = Coverage::open(&meta.coverage_dir())?;
     let removed = subjects_named(&meta, &args.remove)?;
@@ -45,7 +46,7 @@ pub async fn run_coverage(args: &CoverageArgs) -> Result<Value, CoreError> {
     }
     let files = files(args, &meta)?;
     let updated: usize = files.iter().map(|(_, s)| s.len()).sum();
-    let bytes = add(args, &meta, &mut coverage, files)?;
+    let bytes = add(args, (&engine, &meta), &mut coverage, files)?;
     if let Some(path) = &args.out {
         let mut file = OutputFile::create(path)?;
         file.write_all(table(&meta, &coverage).as_bytes())
@@ -106,7 +107,7 @@ fn files(
 /// Reads and stores the files. Returns the bytes written.
 fn add(
     args: &CoverageArgs,
-    meta: &StoreMeta,
+    (engine, meta): (&WarptileEngine, &StoreMeta),
     coverage: &mut Coverage,
     files: Vec<(PathBuf, BTreeSet<u64>)>,
 ) -> Result<usize, CoreError> {
@@ -118,13 +119,14 @@ fn add(
         )));
     }
     let contigs = &meta.contigs;
+    let chromosomes = Chromosomes::new(engine, contigs);
     let read = |(path, subjects): (PathBuf, BTreeSet<u64>)| {
         let (track, sha256) = rayon::join(
             || {
                 if args.targets {
                     read_targets(&path, contigs, &levels)
                 } else {
-                    read_depth(&path, contigs, &levels)
+                    read_depth(&path, contigs, &levels, &chromosomes)
                 }
             },
             || sha256_of(&path),
@@ -144,6 +146,7 @@ fn add(
             sha256: sha256?,
             targets: args.targets,
             bases: track.bases.clone(),
+            depths: track.depths,
             subjects,
         };
         Ok((info, track))

@@ -1,6 +1,7 @@
 //! Per-site genotypes of a chosen list of subjects, shared by polygenic scoring and GWAS.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use croaring::Bitmap;
 use rayon::prelude::*;
@@ -15,6 +16,9 @@ use crate::engine::WarptileEngine;
 use crate::query::QueryContext;
 use crate::query_stripe::StripeScan;
 use crate::query_window::{RegionRequest, Visit, WindowScan};
+
+/// Most windows that [`map_windows_in_order`] gives to a thread at once.
+const MOST_TOGETHER: usize = 64;
 
 /// Subjects of an analysis in ascending order, with constant-time lookup by stripe.
 pub(crate) struct SubjectIndex {
@@ -317,6 +321,8 @@ pub(crate) fn for_each_site(
 /// Maps `windows` in parallel and hands the results to `merge` in window order, holding only a few
 /// results at a time, so floating-point sums do not depend on scheduling.
 ///
+/// A thread gets several windows at once if they take little time, as those of chip data do.
+///
 /// # Errors
 /// Returns the first error of `map`.
 pub(crate) fn map_windows_in_order<T: Sync, R: Send>(
@@ -325,8 +331,19 @@ pub(crate) fn map_windows_in_order<T: Sync, R: Send>(
     mut merge: impl FnMut(R),
 ) -> Result<(), CoreError> {
     let batch = rayon::current_num_threads().saturating_mul(4).max(1);
-    for chunk in windows.chunks(batch) {
-        let results: Vec<R> = chunk.par_iter().map(&map).collect::<Result<_, _>>()?;
+    let (mut left, mut together) = (windows, 1_usize);
+    while !left.is_empty() {
+        let (now, later) = left.split_at(batch.saturating_mul(together).min(left.len()));
+        left = later;
+        let started = Instant::now();
+        let results = now.par_iter().with_min_len(together).map(&map);
+        let results: Vec<R> = results.collect::<Result<_, _>>()?;
+        let elapsed = started.elapsed();
+        if elapsed < Duration::from_millis(20) {
+            together = together.saturating_mul(2).min(MOST_TOGETHER);
+        } else if elapsed > Duration::from_millis(100) {
+            together = (together / 2).max(1);
+        }
         results.into_iter().for_each(&mut merge);
     }
     Ok(())

@@ -25,7 +25,7 @@ use crate::query_window::RegionRequest;
 /// Sites whose number is a multiple of a power of two up to this one are kept apart.
 const LEVELS: usize = 24;
 /// Lists are used if fewer than one in this many subjects is in them.
-const DENSE_FROM: usize = 10;
+const DENSE_FROM: f64 = 10.0;
 
 /// Which sites and pairs count.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -112,12 +112,20 @@ impl KinshipPlan {
     }
 }
 
-/// Subjects that are not homozygous for the reference at a site, ascending, each times four plus 1
-/// if heterozygous, 2 if homozygous for the other allele, and 3 without a genotype.
+/// Genotypes at a site.
 struct Site {
-    entries: Vec<u32>,
-    has_missing: bool,
     expected_ibs0: f64,
+    genotypes: Genotypes,
+}
+
+enum Genotypes {
+    /// The subjects that are not homozygous for the reference, ascending, each times four plus 1 if
+    /// heterozygous, 2 if homozygous for the other allele, and 3 without a genotype.
+    Listed(Vec<u32>),
+    /// One bit per subject, first for heterozygous and then for homozygous for the other allele.
+    Complete(Vec<u64>),
+    /// The same, and then the subjects without a genotype.
+    Incomplete(Vec<u64>),
 }
 
 /// Sites kept or dropped together.
@@ -138,30 +146,71 @@ impl Site {
         if usize_to_f64(site.carriers.len()) < options.min_maf * called * 0.99 {
             return None;
         }
+        let words = subjects.div_ceil(64);
+        let mut planes = vec![0_u64; words.saturating_mul(3)];
+        let (het, others) = planes.split_at_mut(words);
+        let (hom, missing) = others.split_at_mut(words);
+        let mark = |plane: &mut [u64], subject: u32| {
+            let word = usize::try_from(subject >> 6).ok();
+            if let Some(word) = word.and_then(|i| plane.get_mut(i)) {
+                *word |= 1 << (subject & 63);
+            }
+        };
+        for &(subject, dosage) in &site.carriers {
+            mark(if dosage == 1 { &mut *het } else { &mut *hom }, subject);
+        }
         // Half of a genotype and `*` say too little about a pair.
-        let without = site.missing.iter().chain(&site.absent);
-        let without = without.chain(&site.haploid).chain(&site.star);
-        let mut entries: Vec<u32> = without.map(|s| s << 2 | 3).collect();
-        entries.extend(site.carriers.iter().map(|&(s, d)| s << 2 | u32::from(d)));
-        entries.sort_unstable();
-        // The missing genotype comes last of the entries of a subject and counts.
-        entries.reverse();
-        entries.dedup_by_key(|e| *e >> 2);
-        entries.reverse();
-        let count = |state: u32| entries.iter().filter(|e| *e & 3 == state).count();
-        let (het, hom, missing) = (count(1), count(2), count(3));
-        let called = usize_to_f64(subjects.saturating_sub(missing));
-        let frequency = (0.5 * usize_to_f64(het) + usize_to_f64(hom)) / called;
+        for list in [&site.missing, &site.absent, &site.haploid, &site.star] {
+            for subject in list {
+                mark(missing, *subject);
+            }
+        }
+        let mut counts = [0_u32; 3];
+        for ((het, hom), missing) in het.iter_mut().zip(hom).zip(missing) {
+            (*het, *hom) = (*het & !*missing, *hom & !*missing);
+            for (count, word) in counts.iter_mut().zip([*het, *hom, *missing]) {
+                *count = count.saturating_add(word.count_ones());
+            }
+        }
+        let [het, hom, missing] = counts.map(f64::from);
+        let called = usize_to_f64(subjects) - missing;
+        let frequency = (0.5 * het + hom) / called;
         let rarer = frequency.min(1.0 - frequency);
         let usable = called >= options.min_call_rate * usize_to_f64(subjects)
             && rarer >= options.min_maf
             && rarer > 0.0;
         usable.then(|| Self {
-            has_missing: missing > 0,
             expected_ibs0: 2.0 * (frequency * (1.0 - frequency)).powi(2),
-            entries,
+            genotypes: if (het + hom + missing) * DENSE_FROM < usize_to_f64(subjects) {
+                Genotypes::Listed(list(&planes, words))
+            } else if missing > 0.0 {
+                Genotypes::Incomplete(planes)
+            } else {
+                planes.truncate(words.saturating_mul(2));
+                Genotypes::Complete(planes)
+            },
         })
     }
+}
+
+/// The subjects of three planes, as in [`Genotypes::Listed`].
+fn list(planes: &[u64], words: usize) -> Vec<u32> {
+    let plane = |nth: usize| planes.iter().skip(nth.saturating_mul(words)).take(words);
+    let mut out = Vec::new();
+    for (start, ((het, hom), missing)) in (0_u32..)
+        .step_by(64)
+        .zip(plane(0).zip(plane(1)).zip(plane(2)))
+    {
+        let mut left = het | hom | missing;
+        while left != 0 {
+            let bit = left.trailing_zeros();
+            left &= left - 1;
+            let has = |word: &u64| u32::from(word >> bit & 1 == 1);
+            let genotype = has(het) + 2 * has(hom) + 3 * has(missing);
+            out.push((start + bit) << 2 | genotype);
+        }
+    }
+    out
 }
 
 impl WarptileEngine {
@@ -234,6 +283,10 @@ impl WarptileEngine {
                 }
             },
         )?;
+        for level in &mut levels {
+            level.complete.finish(subjects);
+            level.incomplete.finish(subjects);
+        }
         Ok(Kinship {
             chromosomes: contigs.len(),
             ..summarise(plan, &levels, usable_sites)
@@ -287,12 +340,10 @@ impl Level {
     fn add(&mut self, site: Site, subjects: usize) {
         self.sites = self.sites.saturating_add(1);
         self.expected_ibs0 += site.expected_ibs0;
-        if site.entries.len().saturating_mul(DENSE_FROM) < subjects {
-            self.lists.push(site.entries);
-        } else if site.has_missing {
-            self.incomplete.push(&site.entries, subjects);
-        } else {
-            self.complete.push(&site.entries, subjects);
+        match site.genotypes {
+            Genotypes::Listed(entries) => self.lists.push(entries),
+            Genotypes::Complete(row) => self.complete.push(row, subjects),
+            Genotypes::Incomplete(row) => self.incomplete.push(row, subjects),
         }
     }
 }

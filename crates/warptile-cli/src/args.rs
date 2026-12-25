@@ -63,6 +63,8 @@ pub enum Command {
     Coverage(crate::args_analytics::CoverageArgs),
     /// Find related and duplicate samples (`KING` kinship), and a set of unrelated ones.
     Relatedness(crate::args_relatedness::RelatednessArgs),
+    /// Estimate the sex and sex chromosomes of samples from genotypes, `DP` and coverage files.
+    SexCheck(crate::args_sex::SexCheckArgs),
     /// Test the rare alleles of each gene together (burden, `SKAT`, `ACAT-V` and their combination).
     GeneTest(crate::args_analytics::GeneTestArgs),
 }

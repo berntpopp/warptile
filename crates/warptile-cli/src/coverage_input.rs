@@ -8,6 +8,7 @@ use warptile_core::{ContigId, CoreError, WINDOW_SIZE_BP, WindowId};
 use warptile_io::{ContigRegistry, open_text};
 
 use crate::bigwig::{BigWig, is_bigwig};
+use crate::chromosome_depth::{ChromosomeDepth, Chromosomes};
 
 /// Lowest and highest depth of an interval, the latter excluded.
 type DepthRange = (f64, f64);
@@ -19,6 +20,8 @@ pub struct Track {
     pub windows: BTreeMap<WindowId, Vec<(u32, u8)>>,
     /// Bases with at least the depth of each level.
     pub bases: Vec<u64>,
+    /// `None` for target regions.
+    pub depths: Option<ChromosomeDepth>,
     /// Intervals on contigs that the store does not know.
     pub unknown_contig: u64,
 }
@@ -47,6 +50,7 @@ impl<'a> Collector<'a> {
             track: Track {
                 windows: BTreeMap::new(),
                 bases: vec![0; levels.len()],
+                depths: None,
                 unknown_contig: 0,
             },
             run: None,
@@ -148,8 +152,10 @@ pub fn read_depth(
     path: &Path,
     contigs: &ContigRegistry,
     levels: &[u32],
+    chromosomes: &Chromosomes,
 ) -> Result<Track, CoreError> {
     let mut out = Collector::new(levels);
+    let mut depths = ChromosomeDepth::default();
     if is_bigwig(path)? {
         let failed = |e: String| CoreError::Codec(format!("{}: {e}", path.display()));
         let mut file = BigWig::open(path)?;
@@ -162,14 +168,21 @@ pub fn read_depth(
                 for (range, depth) in file.read(&block)? {
                     let depth = f64::from(depth);
                     out.add(contig, range, (depth, depth)).map_err(failed)?;
+                    chromosomes.add(&mut depths, contig, range, depth);
                 }
             }
         }
+        out.track.depths = Some(depths);
         return Ok(out.finish());
     }
     let skipped = for_each_interval(path, contigs, |contig, range, value| {
-        out.add(contig, range, depth_of(value)?)
+        let depth = depth_of(value)?;
+        // The class 0:1 is a depth of 0, but 10:20 is none.
+        depths.limits |= depth.0 < depth.1 && depth.1 > 1.0;
+        chromosomes.add(&mut depths, contig, range, depth.0);
+        out.add(contig, range, depth)
     })?;
+    out.track.depths = Some(depths);
     out.track.unknown_contig = skipped;
     Ok(out.finish())
 }
@@ -275,8 +288,12 @@ mod tests {
         let path = dir.path().join("a.bed");
         std::fs::write(&path, text).unwrap();
         let contigs = ContigRegistry::grch38_default();
-        let read = if targets { read_targets } else { read_depth };
-        read(&path, &contigs, levels).map_err(|e| e.to_string())
+        let track = if targets {
+            read_targets(&path, &contigs, levels)
+        } else {
+            read_depth(&path, &contigs, levels, &Chromosomes::default())
+        };
+        track.map_err(|e| e.to_string())
     }
 
     fn windows(track: &Track) -> Vec<(u32, Vec<(u32, u8)>)> {

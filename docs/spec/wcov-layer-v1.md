@@ -2,7 +2,7 @@
 
 Coverage is optional. It says where the sequencing depth of a sample reaches given levels, and is kept
 beside the genotypes in `warptile_meta/coverage/<number>.wcov`. No genotype refers to it, and only
-`--min-depth` uses it. The files name their samples by subject identifier and are not encrypted.
+`--min-depth` and `sex-check` use it. The files name their samples by subject identifier and are not encrypted.
 
 A **track** is the coverage of one input file and belongs to one or more subjects: samples that were
 sequenced with one capture kit can share the track of its target regions. A subject has one track. If
@@ -31,6 +31,7 @@ and per track:
 | `file`, `sha256` | name and SHA-256 of the input file |
 | `targets` | whether the file listed target regions; these reach every level |
 | `bases` | number of bases with at least the depth of each level |
+| `depths` | optional: for `autosomes`, `x` and `y` outside the pseudoautosomal regions, the number of `bases` with reads and the sum of their `depths`; `limits` is `true` if these are the lower limits of classes. Absent for target regions and files of older releases |
 | `subjects` | subject identifiers |
 
 ## Block

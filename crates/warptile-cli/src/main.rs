@@ -9,8 +9,10 @@ mod args_analytics;
 mod args_annotate;
 mod args_export;
 mod args_relatedness;
+mod args_sex;
 mod bed_qc;
 mod bigwig;
+mod chromosome_depth;
 mod cmd_analytics;
 mod cmd_annotate;
 mod cmd_bench;
@@ -24,6 +26,7 @@ mod cmd_read;
 mod cmd_relatedness;
 mod cmd_replace;
 mod cmd_samples;
+mod cmd_sex;
 mod cmd_write;
 mod cohort_scan;
 mod count_basis;
@@ -38,6 +41,7 @@ mod output;
 mod pedigree;
 mod relatives_input;
 mod run_record;
+mod sex_estimate;
 mod site_lists;
 mod store_lock;
 mod store_meta;
@@ -75,6 +79,7 @@ async fn main() -> ExitCode {
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
         Command::Relatedness(args) => output::is_stdout(&args.out),
+        Command::SexCheck(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -132,6 +137,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
+        Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
     }
 }

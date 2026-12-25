@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
-use std::path::Path as FsPath;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -47,6 +47,8 @@ pub struct ObjectStoreCatalogKv {
     store: Arc<dyn ObjectStore>,
     root: String,
     strategy: CasStrategy,
+    /// Directory of `store` if it is local.
+    local_root: Option<PathBuf>,
 }
 
 impl ObjectStoreCatalogKv {
@@ -57,6 +59,7 @@ impl ObjectStoreCatalogKv {
             store,
             root: root.trim_matches('/').to_owned(),
             strategy,
+            local_root: None,
         }
     }
 
@@ -98,17 +101,21 @@ impl ObjectStoreCatalogKv {
         let fs = LocalFileSystem::new_with_prefix(dir)
             .map_err(|e| store_err(&e))?
             .with_fsync(true);
-        Ok(Self::new(
-            Arc::new(fs),
-            "catalog",
-            CasStrategy::VersionedCreate,
-        ))
+        let mut out = Self::new(Arc::new(fs), "catalog", CasStrategy::VersionedCreate);
+        out.local_root = Some(dir.to_owned());
+        Ok(out)
     }
 
     /// Returns the underlying object store handle.
     #[must_use]
     pub fn store(&self) -> &Arc<dyn ObjectStore> {
         &self.store
+    }
+
+    /// The directory of `store`, if that is the local store of this catalog.
+    pub(crate) fn local_root_of(&self, store: &Arc<dyn ObjectStore>) -> Option<PathBuf> {
+        let root = self.local_root.clone();
+        root.filter(|_| Arc::ptr_eq(&self.store, store))
     }
 
     /// Returns the configured conditional-write strategy.
@@ -211,13 +218,36 @@ impl ObjectStoreCatalogKv {
             .max())
     }
 
+    /// Reads the newest version of a key from the local directory. A catalog has a page per tile, and
+    /// the way over the store takes much longer than reading such a small file. `None` if there is
+    /// any difficulty, for which the store has the errors.
+    fn local_latest(&self, key: &str) -> Option<(u64, Bytes)> {
+        let dir = self.local_root.as_ref()?;
+        let dir = dir.join(self.key_path(key).as_ref());
+        let number = |name: &str| name.strip_prefix('v')?.parse::<u64>().ok();
+        let mut latest: Option<(u64, PathBuf)> = None;
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let seq = entry.file_name().to_str().and_then(number);
+            if let Some(seq) = seq.filter(|s| latest.as_ref().is_none_or(|l| *s > l.0)) {
+                latest = Some((seq, entry.path()));
+            }
+        }
+        let (seq, path) = latest?;
+        Some((seq, std::fs::read(path).ok()?.into()))
+    }
+
     async fn get_chain(&self, key: &str) -> Result<Option<KvValue>, CoreError> {
-        let Some(latest) = self.latest_chain_seq(key).await? else {
-            return Ok(None);
+        let (latest, raw) = if let Some(found) = self.local_latest(key) {
+            found
+        } else {
+            let Some(latest) = self.latest_chain_seq(key).await? else {
+                return Ok(None);
+            };
+            let path = self.version_path(key, latest);
+            let result = self.store.get(&path).await.map_err(|e| store_err(&e))?;
+            (latest, result.bytes().await.map_err(|e| store_err(&e))?)
         };
-        let path = self.version_path(key, latest);
-        let result = self.store.get(&path).await.map_err(|e| store_err(&e))?;
-        let raw = result.bytes().await.map_err(|e| store_err(&e))?;
         let (seq, value) = decode_kv_frame(&raw)?;
         if seq != latest {
             return Err(CoreError::Codec(format!(

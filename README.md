@@ -129,7 +129,7 @@ flowchart TB
 | `warptile-io` | `noodles` VCFv4.2–v4.5 / GVCF (`<NON_REF>`/`<*>`, haploid `PL`, `LAA=.`, `0/0` collapsing, symbolic SV `StructuralClaim`) / BCFv2.2 I/O, streaming bidirected per-contig `rGFA` & `-`-strand `GAF`, `8,192`-row streaming Arrow `RecordBatchReader`, C++ `plink2`-conformant `.pgen` (`vrtype` `{0, 4, 6, 7}`) |
 | `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all 13 subcommands |
 
-## CLI Quickstart (17 Subcommands)
+## CLI Quickstart (18 Subcommands)
 
 Run `cargo run -p warptile-cli -- <subcommand> --help` for full option details.
 All store subcommands encrypt `.warp` capsules by default with `<store>/warptile_meta/keyring.wkey`
@@ -365,6 +365,32 @@ in proportion to their kinship. The status has its share of the variance (`polyg
 - Only the listed pairs are related. Different ancestry is not corrected: add principal components as
   covariates. A group of relatives has at most 2,000 people.
 
+### Sex (`sex-check`)
+
+```bash
+warptile sex-check --store "$STORE" --out sex.tsv                        # compares with the sex given at ingest
+warptile sex-check --store "$STORE" --out sex.tsv --pedigree family.ped  # or with a PED/FAM file
+```
+
+The estimate never uses the stated sex. It combines, outside the pseudoautosomal regions:
+
+| Evidence | Columns | Says |
+|---|---|---|
+| genotypes on chrX | `X_F` (as `plink --check-sex`), `X_HET_PER_HOMALT` | one or two different copies |
+| genotypes on chrY | `Y_CALLED` | whether there is a chrY, in cohorts of 20 or more with and without one |
+| read depth | `X_DEPTH`, `Y_DEPTH` (autosomes = 1), `Y_READS` | number of copies: `X0`, `XXY`, `XYY`, `XXX` |
+
+- Depth comes from the coverage file of a sample (`warptile coverage`), or else from its genotypes: the
+  median `DP` of the variants, and the blocks of a gVCF for the presence of chrY. Stores without
+  capsules (`locus-gt`, `locus-bcf`) have no `DP`. `mosdepth --quantize` files show only whether there is
+  a chrY; `per-base` and `bigWig` files show the number of copies.
+- `KARYOTYPE` is `NA` if the depth is between two numbers of copies, as in a mosaic, or if the evidence
+  does not decide. `SEX` is `unclear` if one chrX and no chrY show in genotypes only, or if a man's
+  single chrX is heterozygous, which points to DNA of two people.
+- A man who lost chrY in all sequenced cells looks like `X0`.
+- `X_HAPLOID` is the part of the genotypes on chrX that the variant caller wrote with one copy. It did
+  so because it was told or assumed the sex, so these are not taken as evidence of a man.
+
 ### Sample table (`samples`)
 
 ```bash
@@ -395,6 +421,8 @@ warptile gene-test --store "$STORE" --traits status --case-control --min-depth 1
 - Reads `mosdepth` `per-base` and `quantized` files, `bedGraph` and `bigWig`; for `D4` files use the
   output of `d4tools view`. Depth is kept as levels (`--levels`, default 10 and 20), not as exact numbers.
 - Samples with different kits can be mixed: each has its own track, and samples of a kit share one.
+- Files with exact depths also give the mean depth of chrX and chrY to `sex-check`. Add files of older
+  releases again for that.
 - A sample has one track for all its data. It is erased with the subject; the format is in
   `docs/spec/wcov-layer-v1.md`.
 - `--out` writes the bases at each depth per sample, which `samples --input` reads as covariates.
