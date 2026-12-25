@@ -472,15 +472,16 @@ impl Source {
 /// The `ALLELE_NUM` of each allele of a record. An allele that is listed twice counts once.
 fn vep_numbers(alts: &[&str]) -> Vec<usize> {
     let mut distinct: Vec<&str> = Vec::new();
-    let number = |alt: &&str| {
+    let mut out = Vec::with_capacity(alts.len());
+    for alt in alts {
         let known = distinct.iter().position(|d| d.eq_ignore_ascii_case(alt));
-        let index = known.unwrap_or_else(|| {
+        let before = known.unwrap_or(distinct.len());
+        if known.is_none() {
             distinct.push(alt);
-            distinct.len().saturating_sub(1)
-        });
-        index.saturating_add(1)
-    };
-    alts.iter().map(number).collect()
+        }
+        out.push(before.saturating_add(1));
+    }
+    out
 }
 
 /// How VEP names each allele of a record: without the first base if any allele is an insertion or
