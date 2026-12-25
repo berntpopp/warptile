@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 pub mod analytics;
+mod analytics_case_control;
 mod analytics_covariates;
+mod analytics_firth;
 mod analytics_gwas;
 mod analytics_linalg;
 mod analytics_matmul;
@@ -76,6 +78,7 @@ mod tile_range_query;
 mod window_summary;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
+pub use analytics_case_control::{CaseControlCounts, CaseControlTest, GroupCounts};
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};

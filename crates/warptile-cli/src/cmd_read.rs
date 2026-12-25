@@ -185,11 +185,24 @@ fn an_row(allele: Option<&AlleleUid>, result: &LocusQueryResult) -> serde_json::
 }
 
 /// Applies `--min-gq` to this query only; the policy stored in the catalog is untouched.
-fn apply_min_gq(engine: &mut WarptileEngine, min_gq: Option<&str>) -> Result<(), CoreError> {
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on a threshold that is no band edge, and if the store does not keep
+/// the qualities that a threshold above 0 needs.
+pub(crate) fn apply_min_gq(
+    engine: &mut WarptileEngine,
+    min_gq: Option<&str>,
+) -> Result<(), CoreError> {
     if let Some(text) = min_gq {
         let value = text
             .parse()
             .map_err(|_| CoreError::Codec(format!("invalid --min-gq {text:?}")))?;
+        if value > 0 && engine.storage_profile().is_gt_only() {
+            return Err(CoreError::Codec(format!(
+                "--min-gq {value} is not possible: a store with the locus-gt profile keeps no \
+                 genotype qualities"
+            )));
+        }
         engine.set_query_override(Some(QueryPolicy::from_min_gq(value)?));
     }
     Ok(())

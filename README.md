@@ -153,7 +153,7 @@ command fails when `--store` does not exist.
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes; `--force` also restores the speed of region summaries after a `delete` or `replace` |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
 | `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
-| `gwas` | Linear regression of quantitative traits (`--phenotypes`) on every allele, optionally adjusted for `--covariates` |
+| `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
 Copy-paste runnable workflow:
@@ -283,8 +283,28 @@ warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates covariates.t
   factor exceeds 50, are an error. If the genotype or the missing genotypes of a site push the
   predictors over these limits, its statistics are `NA`. The limits are the `plink2` defaults.
   Covariates need no rescaling.
-- Every trait is treated as quantitative, including one with only two values. There is no logistic
-  regression, categorical covariates must be recoded as numbers, and sex is not added on `chrX`.
+- Without `--case-control` every trait is treated as quantitative, including one with only two values.
+  Categorical covariates must be recoded as numbers, and sex is not added on `chrX`.
+
+With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as in PLINK files) and
+the model is a logistic regression:
+
+- Every allele gets a score test (`TEST` = `SCORE`; `BETA` is then a one-step estimate). If its
+  p-value is below 0.05, or there are fewer than 10 cases or controls per predictor, Firth's penalised
+  regression replaces it (`FIRTH`), which stays reliable with few cases and rare alleles. `BETA` is
+  the log odds ratio.
+- `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
+  penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
+- For cases and controls the table has the subjects with a genotype, `AC`, `AN` and the subjects
+  without a genotype. `P_MISSING` is Fisher's exact test of missing genotypes against the trait.
+  A small value means that the groups were not sequenced equally well at the site, so its association
+  can be an artefact.
+- The samples must be unrelated: there is no correction for relatives.
+
+`--min-gq 20` (or `30`) treats homozygous-reference calls of lower quality as missing. Consider it for
+gVCF input: some callers write `0/0` with `GQ=0` where no read covers the site, and by default such a
+call counts, as in the source file. A store with the `locus-gt` profile keeps no qualities, so there
+the option is an error.
 
 ## Verification Contract
 

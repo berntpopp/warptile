@@ -32,7 +32,7 @@ pub struct PrsArgs {
     pub out: Option<PathBuf>,
 }
 
-/// Arguments for `warptile gwas` (linear regression of each trait on each allele).
+/// Arguments for `warptile gwas` (regression of each trait on each allele).
 #[derive(Debug, Args)]
 pub struct GwasArgs {
     /// Store location and keyring options.
@@ -44,6 +44,17 @@ pub struct GwasArgs {
     /// identifier. `NA`, `nan`, `.` and empty cells are missing, as are samples without a row.
     #[arg(long)]
     pub phenotypes: PathBuf,
+    /// Treat the phenotypes as case-control traits: 1 for cases and 0 for controls, or 2 and 1 as
+    /// in PLINK files.
+    ///
+    /// Every allele gets a logistic score test. If its p-value is below 0.05, it is replaced by
+    /// Firth's penalised likelihood ratio test, which stays reliable with few cases or rare alleles.
+    #[arg(long)]
+    pub case_control: bool,
+    /// Treat homozygous-reference calls with a genotype quality below `20` or `30` as missing.
+    /// Callers can write such calls where no read covers the site. Defaults to the store's policy.
+    #[arg(long, value_parser = ["0", "20", "30"])]
+    pub min_gq: Option<String>,
     /// Covariate TSV (`SAMPLE\t<covariate1>[\t<covariate2>...]`) to adjust for, with the sample and
     /// missing-value rules of `--phenotypes`.
     ///
@@ -68,7 +79,7 @@ pub struct GwasArgs {
     #[arg(long, value_enum)]
     pub modality: Option<ModalityArg>,
     /// Optional TSV output file path: one line per allele and trait with N, AC, AN, BETA, SE,
-    /// `T_STAT` and P (1-based `POS`).
+    /// `T_STAT` and P (1-based `POS`), and with `--case-control` the counts of each group.
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
 }

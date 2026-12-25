@@ -1,4 +1,4 @@
-//! `warptile prs` (polygenic scores) and `warptile gwas` (single-variant linear regression).
+//! `warptile prs` (polygenic scores) and `warptile gwas` (single-variant association).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -11,6 +11,7 @@ use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::analytics_input::{parse_covariates_tsv, parse_phenotypes_tsv, parse_prs_weights_tsv};
 use crate::args_analytics::{GwasArgs, PrsArgs};
+use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::gwas_table::test_region;
@@ -65,16 +66,17 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
-/// Executes `warptile gwas`: ordinary least squares of each trait on the dosage of each allele,
-/// with an intercept and optional covariates.
+/// Executes `warptile gwas`: linear or, for case-control traits, logistic regression of each trait
+/// on the dosage of each allele, with an intercept and optional covariates.
 ///
 /// # Errors
 /// Returns [`CoreError::NotFound`] on unknown `--contig`, [`CoreError::Codec`] on malformed
 /// phenotype or covariate TSV input or collinear covariates, or propagates engine/output write errors.
 pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
-    let (engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
-    warn_about_basis(&engine, false);
+    let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
+    apply_min_gq(&mut engine, args.min_gq.as_deref())?;
+    warn_about_basis(&engine, args.min_gq.is_some());
     let contig = args
         .contig
         .as_ref()
@@ -87,7 +89,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let modality = args.modality.map(ModalitySlot::from);
     let live_subjects = engine.live_subjects(modality)?;
     meta.ensure_samples_loaded()?;
-    let parsed = parse_phenotypes_tsv(&args.phenotypes, &live_subjects, &meta)?;
+    let mut parsed = parse_phenotypes_tsv(&args.phenotypes, &live_subjects, &meta)?;
     let region = GwasRegion {
         contig,
         start_0based: args.start,
@@ -115,7 +117,14 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
             columns: table.columns,
         }
     });
-    let plan = engine.gwas_plan(&parsed.columns, covariates.as_ref(), modality)?;
+    let plan = if args.case_control {
+        for (name, column) in parsed.names.iter().zip(&mut parsed.columns) {
+            code_as_zero_and_one(name, column)?;
+        }
+        engine.case_control_plan(&parsed.columns, covariates.as_ref(), modality)?
+    } else {
+        engine.gwas_plan(&parsed.columns, covariates.as_ref(), modality)?
+    };
     if covariates.is_some() {
         let constant: serde_json::Map<String, serde_json::Value> = parsed
             .names
@@ -133,10 +142,12 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         region,
         &parsed.names,
         args.out.as_deref(),
+        args.case_control,
     )?;
     let mut result = json!({
         "sites": output.sites,
         "traits": parsed.names,
+        "model": if args.case_control { "logistic" } else { "linear" },
         "subjects": live_subjects.len(),
         "matched_subjects": parsed.matched_subjects,
         "phenotyped_without_genotypes": parsed.without_genotypes,
@@ -151,6 +162,29 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     }
     state_basis(&engine, &mut result);
     Ok(finish(result, started, engine.range_fetch_stats()))
+}
+
+/// Turns PLINK's coding, 1 for controls and 2 for cases, into 0 and 1.
+fn code_as_zero_and_one(name: &str, column: &mut [Option<f64>]) -> Result<(), CoreError> {
+    let has = |code: f64| {
+        column
+            .iter()
+            .flatten()
+            .any(|v| v.to_bits() == code.to_bits())
+    };
+    let (zero, two) = (has(0.0), has(2.0));
+    if zero && two {
+        return Err(CoreError::Codec(format!(
+            "trait {name:?} has the values 0 and 2: code cases as 1 and controls as 0, or as 2 and \
+             1, and missing values as NA"
+        )));
+    }
+    if two {
+        for value in column.iter_mut().flatten() {
+            *value -= 1.0;
+        }
+    }
+    Ok(())
 }
 
 fn set(object: &mut serde_json::Value, key: &str, value: serde_json::Value) {

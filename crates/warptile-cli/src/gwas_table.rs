@@ -6,7 +6,10 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use serde_json::json;
-use warptile_catalog::{GwasPlan, GwasRegion, GwasSite, WarptileEngine, allele_list_digest};
+use warptile_catalog::{
+    CaseControlTest, GroupCounts, GwasPlan, GwasRegion, GwasSite, WarptileEngine,
+    allele_list_digest,
+};
 use warptile_core::{CoreError, WindowId};
 use warptile_io::encode_uid_hex;
 
@@ -16,6 +19,10 @@ use crate::store_sites::SiteBlock;
 
 const HEADER: &str =
     "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tAN\tBETA\tSE\tT_STAT\tP\tXTY\n";
+
+const CASE_CONTROL_HEADER: &str = "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tAN\tBETA\tSE\tZ\tP\t\
+     TEST\tN_CASES\tAC_CASES\tAN_CASES\tMISSING_CASES\tN_CONTROLS\tAC_CONTROLS\tAN_CONTROLS\t\
+     MISSING_CONTROLS\tP_MISSING\n";
 
 /// Sites returned as JSON when no file is written.
 const PREVIEW_LIMIT: usize = 50;
@@ -47,6 +54,7 @@ pub fn test_region(
     region: GwasRegion,
     traits: &[String],
     out_path: Option<&Path>,
+    case_control: bool,
 ) -> Result<GwasOutput, CoreError> {
     let mut file = out_path
         .map(|path| Ok::<_, CoreError>((path, OutputFile::create(path)?)))
@@ -67,7 +75,11 @@ pub fn test_region(
     let batch = rayon::current_num_threads().saturating_mul(per_thread);
     let mut output = GwasOutput::default();
     let mut unwritten = vec![Part {
-        text: HEADER.to_owned(),
+        text: if case_control {
+            CASE_CONTROL_HEADER.to_owned()
+        } else {
+            HEADER.to_owned()
+        },
         ..Part::default()
     }];
     for windows in windows.chunks(batch.max(1)) {
@@ -132,20 +144,39 @@ impl Part {
         let [reference, alt] = alleles.map(String::from_utf8_lossy);
         let uid = encode_uid_hex(&site.allele_uid);
         let allele = format!("{chrom}\t{pos}\t{reference}\t{alt}\t{uid}\t");
-        for (name, r) in traits.iter().zip(&site.traits) {
+        for (i, (name, r)) in traits.iter().zip(&site.traits).enumerate() {
+            let groups = site.case_control.get(i);
             self.text.push_str(&allele);
             self.text.push_str(name);
             // Formatting into a `String` cannot fail.
             let _ = write!(self.text, "\t{}\t{}\t{}", r.n, r.ac, r.an);
-            for value in [r.beta, r.se, r.t_stat, r.p_value, Some(r.xty)] {
+            let statistics = [r.beta, r.se, r.t_stat, r.p_value];
+            let last = groups.is_none().then_some(Some(r.xty));
+            for value in statistics.into_iter().chain(last) {
                 self.text.push('\t');
                 match value {
                     Some(v) => push_float(&mut self.text, v),
                     None => self.text.push_str("NA"),
                 }
             }
+            if let Some(groups) = groups {
+                let _ = write!(self.text, "\t{}", test_name(groups.test));
+                for g in [groups.cases, groups.controls] {
+                    let _ = write!(self.text, "\t{}\t{}\t{}\t{}", g.n, g.ac, g.an, g.missing);
+                }
+                self.text.push('\t');
+                push_float(&mut self.text, groups.missing_p);
+            }
             self.text.push('\n');
         }
+    }
+}
+
+const fn test_name(test: CaseControlTest) -> &'static str {
+    match test {
+        CaseControlTest::Undefined => "NA",
+        CaseControlTest::Score => "SCORE",
+        CaseControlTest::Firth => "FIRTH",
     }
 }
 
@@ -203,11 +234,22 @@ fn site_json(
     let results: Vec<serde_json::Value> = traits
         .iter()
         .zip(&site.traits)
-        .map(|(name, r)| {
-            json!({
+        .enumerate()
+        .map(|(i, (name, r))| {
+            let mut out = json!({
                 "trait": name, "n": r.n, "ac": r.ac, "an": r.an, "beta": r.beta, "se": r.se,
                 "t_stat": r.t_stat, "p_value": r.p_value, "xty": r.xty,
-            })
+            });
+            if let (Some(groups), Some(map)) = (site.case_control.get(i), out.as_object_mut()) {
+                let group = |g: GroupCounts| {
+                    json!({ "n": g.n, "ac": g.ac, "an": g.an, "missing": g.missing })
+                };
+                map.insert("test".to_owned(), json!(test_name(groups.test)));
+                map.insert("cases".to_owned(), group(groups.cases));
+                map.insert("controls".to_owned(), group(groups.controls));
+                map.insert("p_missing".to_owned(), json!(groups.missing_p));
+            }
+            out
         })
         .collect();
     json!({
