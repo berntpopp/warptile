@@ -22,6 +22,47 @@ const RARITIES: usize = 4;
 /// Subjects whose haplotypes [`Scrubber`] follows separately.
 const MAX_REMOVED: usize = 8;
 
+/// Sites after which the ranks of all haplotypes are brought up to date.
+const MAX_MOVES: usize = 24;
+
+/// One reordering: haplotypes without the allele before those with it.
+#[derive(Default)]
+struct Move {
+    /// Per 64 positions, which of them carry the allele and how many before them do.
+    words: Vec<(u64, u32)>,
+    /// Number of haplotypes without the allele.
+    without: u32,
+}
+
+impl Move {
+    fn new(carrying: &[u64], haplotypes: u32, mut words: Vec<(u64, u32)>) -> Self {
+        let mut before = 0_u32;
+        words.clear();
+        words.extend(carrying.iter().map(|&word| {
+            let entry = (word, before);
+            before += word.count_ones();
+            entry
+        }));
+        Self {
+            words,
+            without: haplotypes - before,
+        }
+    }
+
+    /// Where the haplotype at `rank` goes.
+    #[inline]
+    fn apply(&self, rank: u32) -> u32 {
+        let (word, before) = self.words.get(index(rank >> 6)).copied().unwrap_or((0, 0));
+        let bit = 1_u64 << (rank & 63);
+        let before = before + (word & (bit - 1)).count_ones();
+        if word & bit == 0 {
+            rank - before
+        } else {
+            self.without + before
+        }
+    }
+}
+
 type Contexts = [[Prob; SCORES]; RARITIES];
 
 pub(super) enum Coder<'a> {
@@ -53,24 +94,24 @@ pub(super) struct HaplotypeOrder {
     subjects: u32,
     /// Haplotypes in prefix order. Haplotype `s` is written first, `subjects + s` second.
     sorted: Vec<u32>,
-    /// Position of each haplotype in `sorted`.
-    rank: Vec<u32>,
+    /// Position of each haplotype in `sorted` before the last `moves`, of which the second number
+    /// is already applied. Only carriers need theirs, see [`Self::update_rank`].
+    rank: Vec<(u32, u32)>,
+    moves: Vec<Move>,
+    /// Allocations of earlier moves.
+    spare: Vec<Vec<(u64, u32)>>,
     /// Next `sorted`, while it is built.
     next: Vec<u32>,
     /// Positions in `sorted` whose haplotypes carry the allele, as a bit set.
     carrying: Vec<u64>,
     alleles: Vec<u64>,
-    unresolved: Vec<u64>,
+    /// Per haplotype `1` if it carries the allele, `-1` if not, `0` while that is not known.
+    known: Vec<i8>,
     contexts: Contexts,
 }
 
 fn index(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
-}
-
-fn bit_at(words: &[u64], at: u32) -> bool {
-    let word = words.get(index(at >> 6)).copied().unwrap_or(0);
-    (word >> (at & 63)) & 1 == 1
 }
 
 fn set_bit(words: &mut [u64], at: u32) {
@@ -141,11 +182,13 @@ impl HaplotypeOrder {
         Ok(Self {
             subjects,
             sorted: (0..both).collect(),
-            rank: (0..both).collect(),
+            rank: (0..both).map(|hap| (hap, 0)).collect(),
+            moves: Vec::with_capacity(MAX_MOVES),
+            spare: Vec::new(),
             next: Vec::with_capacity(index(both)),
             carrying: vec![0; words],
             alleles: vec![0; words],
-            unresolved: vec![0; words],
+            known: vec![-1; index(both)],
             contexts: [[Prob::EVEN; SCORES]; RARITIES],
         })
     }
@@ -189,14 +232,30 @@ impl HaplotypeOrder {
     /// Alleles as far as the genotypes tell them. An unphased heterozygote counts as `0/1`.
     fn load(&mut self, site: &SiteCalls<'_>) {
         let subjects = self.subjects;
+        if site.carriers.cardinality().saturating_mul(4) > u64::from(subjects) {
+            self.update_all_ranks();
+        } else if !self.moves.is_empty() {
+            for_each_below(site.carriers, subjects, |s| self.update_ranks_of(s));
+        }
         self.alleles.fill(0);
-        self.unresolved.fill(0);
-        let (alleles, unresolved) = (&mut self.alleles, &mut self.unresolved);
-        for_each_below(site.carriers, subjects, |s| set_bit(alleles, subjects + s));
-        for_each_below(site.hom_alt, subjects, |s| set_bit(alleles, s));
+        self.known.fill(-1);
+        let (alleles, known) = (&mut self.alleles, &mut self.known);
+        let mut set_known = |hap: u32, value: i8| {
+            if let Some(slot) = known.get_mut(index(hap)) {
+                *slot = value;
+            }
+        };
+        for_each_below(site.carriers, subjects, |s| {
+            set_bit(alleles, subjects + s);
+            set_known(subjects + s, 1);
+        });
+        for_each_below(site.hom_alt, subjects, |s| {
+            set_bit(alleles, s);
+            set_known(s, 1);
+        });
         for_each_below(site.phased_het, subjects, |s| {
-            set_bit(unresolved, s);
-            set_bit(unresolved, subjects + s);
+            set_known(s, 0);
+            set_known(subjects + s, 0);
         });
     }
 
@@ -208,24 +267,52 @@ impl HaplotypeOrder {
             set_bit(&mut self.alleles, subject);
             clear_bit(&mut self.alleles, second);
         }
-        clear_bit(&mut self.unresolved, subject);
-        clear_bit(&mut self.unresolved, second);
+        for (hap, carries) in [(subject, is_first), (second, !is_first)] {
+            if let Some(slot) = self.known.get_mut(index(hap)) {
+                *slot = if carries { 1 } else { -1 };
+            }
+        }
     }
 
+    /// Position of a haplotype whose rank is up to date.
     fn rank_of(&self, hap: u32) -> usize {
-        self.rank.get(index(hap)).map_or(0, |rank| index(*rank))
+        let rank = self.rank.get(index(hap)).copied().unwrap_or_default();
+        debug_assert_eq!(index(rank.1), self.moves.len());
+        index(rank.0)
     }
 
-    /// `+1` if `hap` carries the allele, `-1` if not, `None` while that is not known.
-    fn known(&self, hap: u32) -> Option<i8> {
-        let known = !bit_at(&self.unresolved, hap);
-        known.then(|| if bit_at(&self.alleles, hap) { 1 } else { -1 })
+    fn update_ranks_of(&mut self, subject: u32) {
+        for hap in [subject, self.subjects + subject] {
+            if let Some((rank, applied)) = self.rank.get_mut(index(hap)) {
+                for step in self.moves.get(index(*applied)..).unwrap_or_default() {
+                    *rank = step.apply(*rank);
+                    *applied += 1;
+                }
+            }
+        }
     }
 
-    fn nearest(&self, haps: impl Iterator<Item = u32>) -> i8 {
-        haps.take(MAX_SKIP)
-            .find_map(|hap| self.known(hap))
-            .unwrap_or(0)
+    fn update_all_ranks(&mut self) {
+        if self.moves.is_empty() {
+            return;
+        }
+        for (rank, &hap) in (0_u32..).zip(&self.sorted) {
+            if let Some(slot) = self.rank.get_mut(index(hap)) {
+                *slot = (rank, 0);
+            }
+        }
+        self.spare
+            .extend(self.moves.drain(..).map(|step| step.words));
+    }
+
+    /// `+1` if `hap` carries the allele, `-1` if not, `0` while that is not known.
+    fn known(&self, hap: u32) -> i8 {
+        self.known.get(index(hap)).copied().unwrap_or(0)
+    }
+
+    fn nearest<'a>(&self, haps: impl Iterator<Item = &'a u32>) -> i8 {
+        let mut known = haps.take(MAX_SKIP).map(|hap| self.known(*hap));
+        known.find(|k| *k != 0).unwrap_or(0)
     }
 
     /// Adds up the nearest known alleles on both sides: `+1` for the allele, `-1` without it.
@@ -233,7 +320,7 @@ impl HaplotypeOrder {
         let rank = self.rank_of(hap);
         let before = self.sorted.get(..rank).unwrap_or_default();
         let after = self.sorted.get(rank + 1..).unwrap_or_default();
-        self.nearest(before.iter().rev().copied()) + self.nearest(after.iter().copied())
+        self.nearest(before.iter().rev()) + self.nearest(after.iter())
     }
 
     /// Moves haplotypes without the allele before those with it, keeping their order. `gaps` are
@@ -241,7 +328,7 @@ impl HaplotypeOrder {
     fn advance(&mut self, gaps: &mut [usize]) {
         self.carrying.fill(0);
         for_each_bit(&self.alleles, |hap| {
-            let rank = self.rank.get(index(hap)).copied().unwrap_or(0);
+            let rank = self.rank.get(index(hap)).map_or(0, |rank| rank.0);
             set_bit(&mut self.carrying, rank);
         });
         for gap in gaps {
@@ -257,10 +344,8 @@ impl HaplotypeOrder {
         // Copies the stretches between carriers, which are few at most sites.
         self.next.clear();
         let mut from = 0_usize;
-        let mut first_rank = 2 * self.subjects;
         let (sorted, next) = (&self.sorted, &mut self.next);
         for_each_bit(&self.carrying, |rank| {
-            first_rank = first_rank.min(rank);
             let rank = index(rank);
             next.extend_from_slice(sorted.get(from..rank).unwrap_or_default());
             from = rank + 1;
@@ -270,11 +355,11 @@ impl HaplotypeOrder {
             next.extend(sorted.get(index(rank)).copied());
         });
         std::mem::swap(&mut self.sorted, &mut self.next);
-        let moved = self.sorted.get(index(first_rank)..).unwrap_or_default();
-        for (rank, &hap) in (first_rank..).zip(moved) {
-            if let Some(slot) = self.rank.get_mut(index(hap)) {
-                *slot = rank;
-            }
+        let words = self.spare.pop().unwrap_or_default();
+        self.moves
+            .push(Move::new(&self.carrying, 2 * self.subjects, words));
+        if self.moves.len() >= MAX_MOVES {
+            self.update_all_ranks();
         }
     }
 }
@@ -330,6 +415,9 @@ impl Scrubber {
         }
         self.order.load(site);
         if !site.phased_het.is_empty() {
+            for subject in &self.removed {
+                self.order.update_ranks_of(*subject);
+            }
             let special = self.special_places();
             let (rarity_before, rarity_after) = (rarity(before), rarity(after));
             let subjects = self.order.subjects;
@@ -393,7 +481,8 @@ fn score_without(order: &HaplotypeOrder, removed: &[u32], gaps: &[usize], hap: u
     };
     let nearest = |haps: &mut dyn Iterator<Item = Option<u32>>| {
         haps.take(MAX_SKIP)
-            .find_map(|hap| hap.map_or(Some(-1), |h| order.known(h)))
+            .map(|hap| hap.map_or(-1, |h| order.known(h)))
+            .find(|known| *known != 0)
             .unwrap_or(0)
     };
     let mut before = (0..=rank)

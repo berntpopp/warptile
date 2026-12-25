@@ -59,7 +59,7 @@ pub(super) struct LineContext<'a> {
     pub(super) header: &'a HeaderInfo,
     /// Word used in front of line numbers in errors.
     pub(super) unit: &'static str,
-    /// Keep genotype-only lines as [`SampleCells::Listed`] where possible.
+    /// Keep lines of which only the genotypes are stored as [`SampleCells::Listed`] where possible.
     pub(super) list_cells: bool,
     /// Number the lines in a site list.
     pub(super) list_sites: bool,
@@ -276,7 +276,13 @@ fn finish_line<'a>(
         && site.old_to_new_allele.is_none();
     let fast_alt_eligible = fast_eligible && is_fast_alt_eligible(&site, &format, options);
     let gt_only = fast_eligible && format.gt == Some(0) && format.keys == 1;
-    if gt_only
+    // A profile without qualities keeps nothing of the other fields but the phase tags.
+    let gt_kept = gt_only
+        || (fast_eligible
+            && format.gt == Some(0)
+            && options.storage_profile.is_gt_only()
+            && format.has_no_phase_tags);
+    if gt_kept
         && ctx.list_cells
         && let Some(tail) = sample_tail
         && let Some((samples, sparse)) = list_cells(&site, tail, expected, options)?

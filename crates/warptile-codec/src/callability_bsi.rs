@@ -19,7 +19,9 @@
 //!
 //! Sub-blocks (and whole windows) outside the [`AssayScope`] are written as zero bytes.
 
+mod packed;
 pub mod spanning;
+mod spanning_wire;
 pub mod timeline;
 mod wire;
 
@@ -42,7 +44,7 @@ use timeline::{
     PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, SubjectSegments, Timeline,
     apply_plane_transitions, apply_transitions, empty_planes, intersect_ranges, subblock_of,
 };
-pub use wire::{BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG};
+pub use wire::{BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG, open_bsi_body};
 
 /// Builder collecting per-subject reference-block intervals for one window.
 #[derive(Debug, Clone)]
@@ -221,6 +223,19 @@ fn block_coverage(coverage: &Bitmap, start: u32) -> Option<Bitmap> {
     (block.cardinality() < u64::from(SUBBLOCK_SIZE_BP)).then(|| block.add_offset(-i64::from(start)))
 }
 
+/// Contents of one `4 kb` sub-block, see [`ComplementBsiWindow::sub_block`].
+#[derive(Debug, Clone, Copy)]
+pub struct SubBlockView<'a> {
+    /// Per plane, whether `stored` is the plane itself instead of the active subjects without it.
+    pub is_direct: [bool; 2],
+    /// Planes at the start of the sub-block.
+    pub stored: [&'a Bitmap; 2],
+    /// Changes within the sub-block, with offsets from the window start.
+    pub transitions: &'a [PlaneTransition],
+    /// Offsets within the sub-block that carry evidence (`None` = all).
+    pub covered: Option<&'a Bitmap>,
+}
+
 /// One `4 kb` sub-block: polarity flags, stored checkpoint planes, and transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BsiSubBlock {
@@ -315,6 +330,18 @@ impl ComplementBsiWindow {
             active: Bitmap::new(),
             sub_blocks: vec![BsiSubBlock::absent(); SUBBLOCKS_PER_WINDOW],
         }
+    }
+
+    /// Contents of sub-block `index`; `None` when it is out of scope.
+    #[must_use]
+    pub fn sub_block(&self, index: usize) -> Option<SubBlockView<'_>> {
+        let block = self.sub_blocks.get(index).filter(|b| b.present)?;
+        Some(SubBlockView {
+            is_direct: block.is_complement,
+            stored: block.stored.each_ref(),
+            transitions: &block.transitions,
+            covered: block.covered.as_ref(),
+        })
     }
 
     /// Returns `true` if any sub-block lies inside the assay scope.

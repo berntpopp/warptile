@@ -9,6 +9,7 @@ use warptile_core::{
     AlleleUid, CoordSystemDigest, CoreError, ModalitySlot, SubjectStripeId, SuperTileId, WindowId,
 };
 
+use crate::allele_directory::AlleleDirectory;
 use crate::bitset::StripeBitset;
 use crate::boundary::BoundaryIndex;
 use crate::cascade::{CascadeConfig, CascadeCounts, CascadeResult, validate_precedence};
@@ -20,21 +21,20 @@ use crate::section_wire::decode_sparse_inputs_from_wire;
 use crate::supertile::{
     FLAG_SOMATIC, LocusQuery, SECTION_DIR_ENTRY_LEN, SectionDirEntry, SuperTileHeader, TileAllele,
 };
-use crate::supertile_toc::{ParsedToc, SoaOffsets, parse_toc_and_soa, read_chunk, read_le_u32};
+use crate::supertile_toc::{ParsedToc, parse_toc_and_soa};
 use crate::wirefmt::{expect_eof, to_usize};
 
 /// Zero-copy view over a `.wtl` Super-Tile buffer (`&[u8]`, `Vec<u8>`, `Arc<[u8]>`, or [`Bytes`]).
 ///
-/// Opening a view validates header/TOC framing in $O(1)$ without allocating vectors for the
-/// allele or section directories. Point queries (`allele_index`, `alleles_at_pos`,
-/// `query_locus_counts`, `query_locus_an`) binary-search the on-wire `SoA` allele columns and
-/// fixed-stride section directory directly in place.
+/// Opening a view validates header/TOC framing without decoding any section; only a packed allele
+/// directory is unpacked. Point queries (`allele_index`, `alleles_at_pos`, `query_locus_counts`,
+/// `query_locus_an`) binary-search the allele directory and the fixed-stride section directory.
 #[derive(Debug, Clone)]
 pub struct SuperTileView<B> {
     buffer: B,
     header: SuperTileHeader,
     toc: ParsedToc,
-    soa: SoaOffsets,
+    alleles: AlleleDirectory,
 }
 
 impl<B: AsRef<[u8]>> SuperTileView<B> {
@@ -45,12 +45,12 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
     pub fn open(buffer: B) -> Result<Self, CoreError> {
         let bytes = buffer.as_ref();
         let header = SuperTileHeader::decode(bytes)?;
-        let (toc, soa) = parse_toc_and_soa(bytes, &header, true)?;
+        let (toc, alleles) = parse_toc_and_soa(bytes, &header, true)?;
         let view = Self {
             buffer,
             header,
             toc,
-            soa,
+            alleles,
         };
         view.validate_section_dir()?;
         Ok(view)
@@ -64,12 +64,12 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
     pub fn open_trusted(buffer: B) -> Result<Self, CoreError> {
         let bytes = buffer.as_ref();
         let header = SuperTileHeader::decode(bytes)?;
-        let (toc, soa) = parse_toc_and_soa(bytes, &header, false)?;
+        let (toc, alleles) = parse_toc_and_soa(bytes, &header, false)?;
         Ok(Self {
             buffer,
             header,
             toc,
-            soa,
+            alleles,
         })
     }
 
@@ -124,134 +124,40 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
     /// Hoisted coordinate-system digest when uniform across all alleles in the window.
     #[must_use]
     pub fn shared_coord_system(&self) -> Option<CoordSystemDigest> {
-        if self.soa.count == 0 || !self.soa.uniform_coord {
-            return None;
-        }
-        read_chunk::<24>(self.as_bytes().get(self.soa.coord_start..)?, 0)
-            .copied()
-            .map(CoordSystemDigest)
+        self.alleles.shared_coord(self.as_bytes())
     }
 
-    fn coord_at(&self, idx: usize) -> Option<&[u8; 24]> {
-        let bytes = self.as_bytes().get(self.soa.coord_start..)?;
-        if self.soa.uniform_coord {
-            read_chunk::<24>(bytes, 0)
-        } else {
-            read_chunk::<24>(bytes, idx)
-        }
-    }
-
-    fn pos_at(&self, idx: usize) -> Option<u32> {
-        read_le_u32(self.as_bytes().get(self.soa.pos_start..)?, idx)
-    }
-
-    fn vrs_at(&self, idx: usize) -> Option<&[u8; 24]> {
-        read_chunk::<24>(self.as_bytes().get(self.soa.vrs_start..)?, idx)
-    }
-
-    fn skey_at(&self, idx: usize) -> Option<&[u8; 16]> {
-        read_chunk::<16>(self.as_bytes().get(self.soa.skey_start..)?, idx)
-    }
-
-    fn pos_perm_at(&self, rank: usize) -> Option<usize> {
-        if self.soa.pos_sorted {
-            Some(rank)
-        } else {
-            let raw = read_le_u32(self.as_bytes().get(self.soa.pos_perm_start..)?, rank)?;
-            usize::try_from(raw).ok()
-        }
-    }
-
-    fn vrs_perm_at(&self, rank: usize) -> Option<usize> {
-        if self.soa.vrs_sorted {
-            Some(rank)
-        } else {
-            let raw = read_le_u32(self.as_bytes().get(self.soa.vrs_perm_start..)?, rank)?;
-            usize::try_from(raw).ok()
-        }
-    }
-
-    /// $O(1)$ zero-copy read of `pos_0based` for `allele_idx`.
+    /// Position of `allele_idx`.
     #[must_use]
     pub fn allele_pos(&self, allele_idx: u32) -> Option<u32> {
-        let idx = usize::try_from(allele_idx).ok()?;
-        (idx < self.soa.count).then(|| self.pos_at(idx)).flatten()
+        self.alleles.allele_pos(self.as_bytes(), allele_idx)
     }
 
-    /// $O(1)$ zero-copy reconstruction of [`TileAllele`] at `allele_idx`.
+    /// Identifier and position of `allele_idx`.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if the on-wire `SoA` entry is corrupt.
     pub fn allele(&self, allele_idx: u32) -> Result<Option<TileAllele>, CoreError> {
-        let Ok(idx) = usize::try_from(allele_idx) else {
-            return Ok(None);
-        };
-        if idx >= self.soa.count {
-            return Ok(None);
-        }
-        let (Some(&coord), Some(pos_0based), Some(&vrs_digest), Some(&anchor_sort_key)) = (
-            self.coord_at(idx),
-            self.pos_at(idx),
-            self.vrs_at(idx),
-            self.skey_at(idx),
-        ) else {
-            return Err(CoreError::Codec("truncated SoA allele column".to_owned()));
-        };
-        Ok(Some(TileAllele {
-            uid: AlleleUid {
-                coord_system: CoordSystemDigest(coord),
-                anchor_sort_key,
-                vrs_digest,
-            },
-            pos_0based,
-        }))
+        self.alleles.allele(self.as_bytes(), allele_idx)
     }
 
-    /// $O(\log A)$ zero-copy binary search of `uid` over the on-wire `SoA` columns.
+    /// $O(\log A)$ search for `uid`.
     #[must_use]
     pub fn allele_index(&self, uid: &AlleleUid) -> Option<u32> {
-        if self.soa.count == 0 {
-            return None;
-        }
-        if self.soa.uniform_coord && self.coord_at(0) != Some(&uid.coord_system.0) {
-            return None;
-        }
-        let mut lo = 0_usize;
-        let mut hi = self.soa.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let cand = self.vrs_perm_at(mid)?;
-            let cmp = self
-                .vrs_at(cand)?
-                .cmp(&uid.vrs_digest)
-                .then_with(|| {
-                    self.skey_at(cand)
-                        .map_or(Ordering::Less, |sk| sk.cmp(&uid.anchor_sort_key))
-                })
-                .then_with(|| {
-                    self.coord_at(cand)
-                        .map_or(Ordering::Less, |c| c.cmp(&uid.coord_system.0))
-                });
-            match cmp {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return u32::try_from(cand).ok(),
-            }
-        }
-        None
+        self.alleles.allele_index(self.as_bytes(), uid)
     }
 
-    /// $O(\log A)$ zero-copy lookup of all `(allele_idx, TileAllele)` entries anchored at
-    /// `pos_0based`.
+    /// $O(\log A)$ lookup of all `(allele_idx, TileAllele)` entries anchored at `pos_0based`.
     ///
     /// # Errors
     /// Propagates [`Self::allele`] errors on corrupt `SoA` columns.
     pub fn alleles_at_pos(&self, pos_0based: u32) -> Result<Vec<(u32, TileAllele)>, CoreError> {
-        self.alleles_in_inclusive_range(pos_0based, pos_0based)
+        self.alleles
+            .alleles_between(self.as_bytes(), pos_0based, pos_0based)
     }
 
-    /// $O(\log A + k)$ zero-copy lookup of all `(allele_idx, TileAllele)` entries anchored in the
-    /// half-open range `[start_0based, end_0based_excl)` in ascending position order.
+    /// $O(\log A + k)$ lookup of all `(allele_idx, TileAllele)` entries anchored in the half-open
+    /// range `[start_0based, end_0based_excl)` in ascending position order.
     ///
     /// # Errors
     /// Propagates [`Self::allele`] errors on corrupt `SoA` columns.
@@ -263,54 +169,8 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         if start_0based >= end_0based_excl {
             return Ok(Vec::new());
         }
-        self.alleles_in_inclusive_range(start_0based, end_0based_excl - 1)
-    }
-
-    fn alleles_in_inclusive_range(
-        &self,
-        start_0based: u32,
-        end_0based_incl: u32,
-    ) -> Result<Vec<(u32, TileAllele)>, CoreError> {
-        if self.soa.count == 0 || start_0based > end_0based_incl {
-            return Ok(Vec::new());
-        }
-        let mut lo = 0_usize;
-        let mut hi = self.soa.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let cand = self
-                .pos_perm_at(mid)
-                .ok_or_else(|| CoreError::Codec("corrupt SoA pos_perm".to_owned()))?;
-            let p = self
-                .pos_at(cand)
-                .ok_or_else(|| CoreError::Codec("corrupt SoA pos_col".to_owned()))?;
-            if p < start_0based {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut out = Vec::new();
-        let mut cur_rank = lo;
-        while cur_rank < self.soa.count {
-            let cand = self
-                .pos_perm_at(cur_rank)
-                .ok_or_else(|| CoreError::Codec("corrupt SoA pos_perm".to_owned()))?;
-            let p = self
-                .pos_at(cand)
-                .ok_or_else(|| CoreError::Codec("corrupt SoA pos_col".to_owned()))?;
-            if p > end_0based_incl {
-                break;
-            }
-            let idx_u32 = u32::try_from(cand).map_err(|_| CoreError::IntegerOverflow {
-                context: "SoA allele index",
-            })?;
-            if let Some(entry) = self.allele(idx_u32)? {
-                out.push((idx_u32, entry));
-            }
-            cur_rank += 1;
-        }
-        Ok(out)
+        self.alleles
+            .alleles_between(self.as_bytes(), start_0based, end_0based_excl - 1)
     }
 
     fn read_dir_entry_unchecked(&self, rank: usize) -> Result<SectionDirEntry, CoreError> {

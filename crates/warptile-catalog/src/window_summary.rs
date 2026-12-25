@@ -16,8 +16,10 @@ use warptile_core::{
 };
 
 use crate::engine::WarptileEngine;
+use crate::facts::Fact;
 use crate::frame::{decode_frame, encode_frame, len_u64, sha256_bytes, to_usize};
 use crate::manifest::WindowSummaryRef;
+use crate::memwal::WalEntry;
 use crate::query::QueryContext;
 use crate::query_bits::{Bits, words_for};
 use crate::query_region::{RegionSiteSummary, SiteCounts};
@@ -28,6 +30,9 @@ pub const MAGIC_WINDOW_SUMMARY_V1: [u8; 8] = *b"WSUM\x01\x00\x00\x00";
 /// same stored data; summaries of other versions are ignored.
 const EVALUATION_VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 3;
+/// Uncompacted records of a window and stripe up to which a summary may apply. Deleting or
+/// replacing a callset leaves far fewer; checking many takes longer than it saves.
+const MAX_WAL_RECORDS: usize = 1 << 14;
 const MAX_BODY_BYTES: usize = 1 << 28;
 
 /// Digest identifying a list of alleles, in order.
@@ -218,7 +223,8 @@ impl WarptileEngine {
         Ok((now == Some(summary.inputs)).then_some(summary))
     }
 
-    /// Evaluates `window` and encodes its summary; `None` while the window has uncompacted data.
+    /// Evaluates `window` and encodes its summary; `None` while a summary cannot
+    /// apply, see [`inputs_digest`].
     pub(crate) fn build_window_summary(
         &self,
         window: WindowId,
@@ -278,8 +284,8 @@ impl WarptileEngine {
 }
 
 /// Digest of everything that the counts of `window` depend on, for a scan of `modalities` with
-/// `order`. `None` if a summary cannot apply: some data is uncompacted, or a stripe is not in
-/// `subjects`.
+/// `order`. `None` if a summary cannot apply: a stripe has only uncompacted data or much of it, or
+/// is not in `subjects`.
 fn inputs_digest(
     ctx: QueryContext<'_>,
     window: WindowId,
@@ -317,11 +323,17 @@ fn inputs_digest(
         ) else {
             return Ok(None);
         };
-        if stripe != known.stripe || ctx.wal.has_entries(window, stripe) {
+        if stripe != known.stripe {
             return Ok(None);
         }
         w.write_u32(stripe.0);
         w.write_str_u32(&tile.object_key)?;
+        if ctx.wal.has_entries(window, stripe) {
+            let Some(records) = wal_digest(ctx.wal.entries(window, stripe), modalities)? else {
+                return Ok(None);
+            };
+            w.write_raw(&records);
+        }
         for modality in ModalitySlot::ALL {
             let active = vector.effective_active(modality);
             let active = Bits::from_bitmap(known.words.len(), &active);
@@ -342,6 +354,27 @@ fn inputs_digest(
         }
     }
     Ok(Some(sha256_bytes(w.as_slice())))
+}
+
+/// Digest of uncompacted records. `None` if there are too many, or if one is about a modality that
+/// is not among `modalities`.
+fn wal_digest<'a>(
+    entries: impl Iterator<Item = &'a WalEntry>,
+    modalities: u8,
+) -> Result<Option<[u8; 32]>, CoreError> {
+    let mut hasher = Sha256::new();
+    for (count, entry) in entries.enumerate() {
+        let fact = Fact::from_record(&entry.record);
+        let is_known = fact.is_none_or(|(_, fact, _)| fact.modality().bit() & modalities != 0);
+        if count >= MAX_WAL_RECORDS || !is_known {
+            return Ok(None);
+        }
+        let record = serde_json::to_vec(&entry.record)
+            .map_err(|e| CoreError::Codec(format!("encode WAL record: {e}")))?;
+        hasher.update(len_u64(record.len(), "WAL record length")?.to_le_bytes());
+        hasher.update(&record);
+    }
+    Ok(Some(hasher.finalize().into()))
 }
 
 /// Assay scope and site filters of `modality` as far as they concern `window`.

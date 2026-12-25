@@ -144,6 +144,57 @@ async fn every_input_change_outdates_the_summary() {
     assert!(!is_used(&e));
 }
 
+/// Removed and replaced callsets leave records in the log. Summaries written then count them.
+#[tokio::test]
+async fn summaries_apply_again_after_a_removal_without_compaction() {
+    let dir = TempDir::new().unwrap();
+    let mut e = summarized(dir.path()).await;
+    let w = window(&e);
+    let rows = |e: &WarptileEngine| {
+        let all = e.query_window_summary(w, &(0..u32::MAX), VariantClass::Snv, &[]);
+        all.unwrap()
+            .iter()
+            .map(warptile_catalog::RegionSiteSummary::site_counts)
+            .collect::<Vec<_>>()
+    };
+    let stored = |e: &WarptileEngine| {
+        let summary = e.window_summary(w, VariantClass::Snv).unwrap().unwrap();
+        let of = |row: &u32| summary.distinct()[*row as usize];
+        summary.rows().iter().map(of).collect::<Vec<_>>()
+    };
+    let before = stored(&e);
+    e.delete_callset(CallsetId(1)).unwrap();
+    e.flush().await.unwrap();
+    assert!(!is_used(&e));
+    assert!(refresh(&mut e).await > 0);
+    assert_eq!(stored(&e), rows(&e));
+    assert_ne!(stored(&e), before);
+    assert_eq!(refresh(&mut e).await, 0, "still current");
+
+    let mut without_calls = sub(10, subj(0, 0));
+    without_calls.records.clear();
+    e.replace_callset(CallsetId(0), without_calls)
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    assert!(!is_used(&e));
+    assert!(refresh(&mut e).await > 0);
+    assert_eq!(stored(&e), rows(&e));
+    let counted = stored(&e);
+
+    drop(e);
+    let mut e = open(dir.path(), true).await;
+    assert_eq!(stored(&e), counted);
+    // Compaction folds the records into the tiles, which changes no count.
+    for stripe in [0, 1] {
+        let stripe = SubjectStripeId(stripe);
+        e.compact_stripe(stripe, FORCE).await.unwrap();
+    }
+    assert!(!is_used(&e));
+    refresh(&mut e).await;
+    assert_eq!(stored(&e), counted);
+}
+
 /// Karyotypes matter on sex chromosomes only.
 #[tokio::test]
 async fn karyotypes_outdate_sex_chromosome_summaries_only() {

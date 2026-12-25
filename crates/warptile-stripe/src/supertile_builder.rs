@@ -9,13 +9,14 @@ use warptile_core::{
     SubjectStripeId, SuperTileId, WindowId,
 };
 
+use crate::allele_directory::encode_packed;
 use crate::boundary::BoundaryIndex;
 use crate::section::ModalitySection;
 use crate::somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
 use crate::supertile::{
     AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_SOMATIC, SECTION_DIR_ENTRY_LEN, SuperTile,
-    TOC_POS_SORTED, TOC_TAG, TOC_UNIFORM_COORD, TOC_VRS_SORTED, TOC_WIRE_LEN, TileAllele,
-    WTL_HEADER_LEN,
+    TOC_PACKED_FLAGS, TOC_POS_SORTED, TOC_TAG, TOC_UNIFORM_COORD, TOC_VRS_SORTED, TOC_WIRE_LEN,
+    TileAllele, WTL_HEADER_LEN,
 };
 use crate::supertile_view::SuperTileView;
 use crate::wirefmt::{expect_eof, len_u32, read_count, to_usize, write_count};
@@ -35,6 +36,12 @@ fn clip_scope(scope: &AssayScope, window: WindowId) -> Vec<(u32, u32)> {
             .filter(|(s, e)| s < e)
             .collect(),
     }
+}
+
+/// Encodes the allele directory, packed if possible, and its `WTOC` flags.
+fn encode_alleles(alleles: &[TileAllele], window: WindowId) -> (Vec<u8>, u16) {
+    let packed = encode_packed(alleles, window).map(|bytes| (bytes, TOC_PACKED_FLAGS));
+    packed.unwrap_or_else(|| encode_soa_alleles(alleles))
 }
 
 pub(crate) fn encode_soa_alleles(alleles: &[TileAllele]) -> (Vec<u8>, u16) {
@@ -133,7 +140,7 @@ impl SuperTile {
 
         let mut bw = WireWriter::new();
         self.boundary.encode_into(&mut bw)?;
-        let (allele_bytes, mut toc_flags) = encode_soa_alleles(&self.alleles);
+        let (allele_bytes, toc_flags) = encode_alleles(&self.alleles, self.id.window);
         let allele_map: AlleleUidHashMap<(u32, u32)> = self
             .alleles
             .iter()
@@ -204,7 +211,6 @@ impl SuperTile {
                     context: "somatic offset",
                 })?
         };
-        toc_flags &= TOC_UNIFORM_COORD | TOC_POS_SORTED | TOC_VRS_SORTED;
 
         let mut body = WireWriter::new();
         body.write_raw(&TOC_TAG);

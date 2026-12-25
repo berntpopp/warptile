@@ -57,18 +57,24 @@ fn callability_and_spanning_planes_survive_mutation() {
             .add_offsets(LocalSubjectId(i * 3), start, start + 4_000, i % 2 == 0)
             .unwrap();
     }
-    let bytes = spans.build().unwrap().encode_wire().unwrap();
-    check_never_panics("spanning deletions", &bytes, no_repair, |b| {
-        let Ok(plane) = SpanningDeletionPlane::decode_wire(b) else {
-            return false;
-        };
-        for offset in [0, 120, 1_000, 3_000, 5_000] {
-            let ploidy = LocusPloidyMasks::UniformDiploid;
-            let an = locus_an_summary_masked(&bsi, Some(&plane), offset, BAND, &active, &ploidy);
-            assert!(an.an_non_star <= 400, "AN wrapped: {an:?}");
-        }
-        true
-    });
+    let plane = spans.build().unwrap();
+    for bytes in [
+        plane.encode_wire().unwrap(),
+        plane.encode_wire_v1().unwrap(),
+    ] {
+        check_never_panics("spanning deletions", &bytes, no_repair, |b| {
+            let Ok(plane) = SpanningDeletionPlane::decode_wire(b) else {
+                return false;
+            };
+            for offset in [0, 120, 1_000, 3_000, 5_000] {
+                let ploidy = LocusPloidyMasks::UniformDiploid;
+                let an =
+                    locus_an_summary_masked(&bsi, Some(&plane), offset, BAND, &active, &ploidy);
+                assert!(an.an_non_star <= 400, "AN wrapped: {an:?}");
+            }
+            true
+        });
+    }
 }
 
 #[test]

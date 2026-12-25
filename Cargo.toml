@@ -48,6 +48,7 @@ zstd = "0.14.5"
 croaring = "2.9.1"
 coitrees = "0.4.0"
 smallvec = "1.16"
+memchr = "2.8"
 bitflags = { version = "2.13", features = ["serde"] }
 crc32fast = "1.5"
 bytes = "1.12"

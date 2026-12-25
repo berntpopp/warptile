@@ -101,7 +101,7 @@ pub use facts::{
     BandFact, CallFact, CoverFact, Fact, OwnFact, PhaseFact, PhaseKind, PloidyFact, SlotKind,
     StarFact, WindowFact, WitnessFact, allele_graph_snarl_node, allele_linear_locus,
     cut_stars_at_no_calls, derive_callset_facts, derive_partial_facts, explicit_star_origin,
-    graph_snarl_window_pos, is_explicit_star, settle_phase, split_by_window,
+    graph_snarl_window_pos, is_explicit_star, settle_phase, settled_phase, split_by_window,
 };
 pub use facts_ploidy::settle_ploidy;
 pub use frame::MAGIC_TILE_AUX_V4;

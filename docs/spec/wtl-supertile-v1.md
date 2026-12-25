@@ -41,7 +41,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | CLI Site Table (`alleles.wmeta`) | `WMTA\x03\x00\x00\x00` (`\x01`, `\x02` read only) | `8 B` | `warptile-cli/src/store_sites.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
-| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` (`WBS2`, `WBSI` read only) / `WSDP` / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
+| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` / `WBS5` (`WBS2`, `WBSI` read only) / `WSD2` (`WSDP` read only) / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
 
 ## 2. `.wtl` Layout, `WTOC` Directory & Zero-Copy `SuperTileView<B>`
 
@@ -86,7 +86,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Rel. Offset | File Offset | Size | Field | Description |
 | --- | --- | --- | --- | --- |
 | `0` | `64` | `4` | `toc_tag` | `WTOC` (`TOC_TAG`) |
-| `4` | `68` | `2` | `toc_flags` | `TOC_UNIFORM_COORD` (`0x0001`), `TOC_POS_SORTED` (`0x0002`), `TOC_VRS_SORTED` (`0x0004`); bits `3..16` must be `0` |
+| `4` | `68` | `2` | `toc_flags` | `TOC_UNIFORM_COORD` (`0x0001`), `TOC_POS_SORTED` (`0x0002`), `TOC_VRS_SORTED` (`0x0004`), `TOC_PACKED_ALLELES` (`0x0008`); bits `4..16` must be `0` |
 | `6` | `70` | `2` | `section_count` | Number of sparse `(stripe, modality)` germline sections (`u16`) |
 | `8` | `72` | `4` | `boundary_offset` | Absolute file offset of `BoundaryIndex` (`96_u32`) |
 | `12` | `76` | `4` | `boundary_len` | Byte length of `BoundaryIndex` (`u32`) |
@@ -176,7 +176,8 @@ interval metadata, keeping each implicit van Emde Boas tree node at **`16` bytes
 Implemented in `crates/warptile-stripe/src/{supertile_builder,supertile_toc,supertile_view}.rs`.
 When `allele_count == 0`, `allele_dir_len == 0` and
 `toc_flags = 0x0007` (`TOC_UNIFORM_COORD | TOC_POS_SORTED | TOC_VRS_SORTED`).
-For `A = header.allele_count > 0`, the directory stores up to six contiguous
+With `TOC_PACKED_ALLELES` it has the [packed form](wtl-packed-v1.md). Otherwise,
+for `A = header.allele_count > 0`, the directory stores up to six contiguous
 columnar arrays (no per-column headers; offsets are derived deterministically
 from `(A, toc_flags)`):
 
@@ -267,7 +268,7 @@ entries | u32-len common_payload`, then `rare_site_count: u32` and, if not `0`,
 
 ## 6. Embedded `warptile-codec` Plane Formats
 
-### 6.1 `ComplementBsiWindow` (`WBS4`, `WBS3`, `WBS2`, `WBSI`, `callability_bsi/`)
+### 6.1 `ComplementBsiWindow` (`WBS5`, `WBS4`, `WBS3`, `WBS2`, `WBSI`, `callability_bsi/`)
 
 Encodes 2-bit `CallabilityBand` (`0..=3`, `plane0 = band & 1`, `plane1 = band >> 1`)
 across `SUBBLOCKS_PER_WINDOW = 16` sub-blocks of `SUBBLOCK_SIZE_BP = 4096` bp.
@@ -276,6 +277,7 @@ where `N = popcnt(present_mask)`:
 
 | Tag | Layout | Status |
 | --- | --- | --- |
+| `WBS5` | as `WBS4`, with [packed bodies](wtl-packed-v1.md) | written if that is smaller |
 | `WBS4` | as `WBS3`, each body starting with its covered positions (below) | written if a sub-block is partly covered |
 | `WBS3` | `"WBS3" \| active \| present_mask \| N × len: u32 \| N × enveloped body` | written otherwise |
 | `WBS2` | `"WBS2" \| active \| present_mask \| N × len: u32 \| N × body` | read only |
@@ -320,7 +322,7 @@ Writers use `WBS4` only when at least one sub-block is partly covered. Older rea
 
 ### 6.2 `SpanningDeletionPlane` (`WSDP`, `callability_bsi/spanning.rs`)
 
-Empty planes encode to **`0` bytes**. Non-empty planes encode:
+Empty planes encode to **`0` bytes**. Others are written as [`WSD2`](wtl-packed-v1.md); older tiles have:
 
 `"WSDP" (4 B) | 16 × (star_het_checkpoint: varint-len Portable Roaring, star_hom_checkpoint: varint-len Portable Roaring, transitions)`
 
@@ -636,8 +638,8 @@ summary query returned for one compacted window:
 
 - `inputs` is a SHA-256 over every input of that query (evaluation version, query
   policy, precedence order, contig kind, `PAR`, assay scope, site QC, tile object
-  keys, active subjects, and karyotypes on sex chromosomes). A reader recomputes
-  it and evaluates the genotypes if it differs or the window has WAL entries.
+  keys, WAL records of the window, active subjects, and karyotypes on sex chromosomes).
+  A reader recomputes it and evaluates the genotypes if it differs.
 - `alleles` is the SHA-256 of the rows' `AlleleUid`s, `listed` of those that had to
   have a row without carriers.
 - Any commit that rewrites a tile of the window drops the reference; garbage

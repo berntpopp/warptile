@@ -11,8 +11,8 @@ use std::ops::Range;
 use bytes::Bytes;
 use croaring::{Bitmap, Portable};
 use warptile_codec::{
-    BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, CommonPlaneBlock, ComplementBsiWindow, RareMiniBlock,
-    SpanningDeletionPlane,
+    BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG, CommonPlaneBlock, ComplementBsiWindow,
+    RareMiniBlock, SpanningDeletionPlane,
 };
 use warptile_core::wire::WireCursor;
 use warptile_core::{
@@ -305,9 +305,9 @@ fn decode_ref_pass_from_wbsi_leaf(
         return Ok(StripeBitset::new());
     }
     let tag = cur.read_array::<4>()?;
-    if ![BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG].contains(&tag) {
+    if ![BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG].contains(&tag) {
         return Err(CoreError::Codec(
-            "partial fetch requires WBS2/WBS3/WBS4 indexed callability".to_owned(),
+            "partial fetch requires indexed (WBS2 to WBS5) callability".to_owned(),
         ));
     }
     let active_len = to_usize(cur.read_varint_u64()?, "WBS2/WBS3 active bitmap length")?;

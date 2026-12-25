@@ -14,7 +14,7 @@ use warptile_io::{
 
 use crate::args::{CapsuleModeArg, ReplaceArgs};
 use crate::cmd_ingest::report_notes;
-use crate::cmd_write::sync_contig_ploidy_kinds;
+use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::count_basis::warn_before_ingest;
 use crate::erasure::{PendingErasure, Replacement};
 use crate::store_meta::{StoreMeta, acquire_write_lock};
@@ -105,6 +105,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     let receipt = engine.replace_callset(old_id, sub).await?;
     let snapshot = engine.flush().await?;
     erasure.finish(&args.access, &engine, &mut meta)?;
+    refresh_summaries(&mut engine, &meta).await;
     let differ_events = differ_events_opt.unwrap_or_else(|| {
         receipt
             .added_events

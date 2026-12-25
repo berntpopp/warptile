@@ -15,13 +15,13 @@ use crate::window_summary::allele_list_digest;
 const WINDOWS_PER_THREAD: usize = 4;
 
 impl WarptileEngine {
-    /// Writes a summary for every fully compacted window that has no current one, and commits.
-    /// Returns the number of summaries written.
+    /// Writes a summary for every compacted window that has no current one, and commits. Returns the
+    /// number of summaries written. Windows with much data that is not compacted are left out.
     ///
     /// `listed` names the alleles of a window that must have a row even if nobody carries them,
     /// ordered by position and identifier.
     ///
-    /// Call this after compaction. Summaries only save time: queries evaluate the genotypes of
+    /// Call this after compaction and after removing or replacing a callset. Summaries only save time: queries evaluate the genotypes of
     /// windows without one.
     ///
     /// # Errors

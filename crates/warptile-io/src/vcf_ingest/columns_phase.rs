@@ -1,12 +1,18 @@
 //! Phase of the calls of a [`transpose`](super::columns::transpose)d window that carry no allele.
 
-use warptile_catalog::{Fact, PhaseFact, PhaseKind};
-use warptile_core::{AlleleFlags, WindowId};
+use std::collections::{BTreeMap, BTreeSet};
+
+use rayon::prelude::*;
+use warptile_catalog::{Fact, PhaseFact, PhaseKind, settled_phase};
+use warptile_core::{AlleleFlags, GlobalSubjectId, WindowId};
 
 use super::bulk::ParsedLine;
 use super::columns::StripeBuilder;
 use super::gt_cells::{GtCell, GtKind};
 use super::sample_slots::SampleSlots;
+
+/// Samples whose phase one task joins.
+const SAMPLES_AT_ONCE: usize = 64;
 
 /// Adds the phase observations of all samples that are not replayed.
 ///
@@ -42,20 +48,8 @@ pub(super) fn add_phase(
         }
     }
 
-    let mut push = |sample: u32, start: u32, end: u32, kind: PhaseKind| {
-        let builder = slots.get(sample).and_then(|(i, _)| build.get_mut(i));
-        if let (Some(builder), Some(subject)) = (builder, slots.subject(sample)) {
-            builder.facts.push(Fact::Phase(PhaseFact {
-                subject,
-                modality: slots.modality,
-                start_0based: start,
-                end_0based_excl: end,
-                kind,
-            }));
-        }
-    };
     let edge = |pos: u64| u32::try_from(pos).unwrap_or(u32::MAX);
-    let (start, end) = (
+    let whole = (
         edge(window.start_pos_0based()),
         edge(window.end_pos_0based()),
     );
@@ -63,23 +57,112 @@ pub(super) fn add_phase(
         let index = usize::try_from(sample).unwrap_or(usize::MAX);
         unusual.get(index).copied().unwrap_or(false)
     };
-    for sample in (0_u32..).take(slots.count()).filter(|s| !is_replayed(*s)) {
-        if is_unusual(sample) {
-            for line in lines {
-                let cells = line.listed_cells().unwrap_or(&[]);
-                let found = cells.binary_search_by_key(&sample, |c| c.sample).ok();
-                let cell = found.and_then(|i| cells.get(i)).copied();
-                observe(line, cell, |pos, kind| {
-                    push(sample, pos, pos.saturating_add(1), kind);
-                });
-            }
-        } else if all_phased {
-            push(sample, start, end, PhaseKind::Phased);
+    let samples = || (0_u32..).take(slots.count()).filter(|s| !is_replayed(*s));
+    add_joined(
+        lines,
+        window,
+        &samples().filter(|s| is_unusual(*s)).collect::<Vec<_>>(),
+        slots,
+        build,
+    );
+    let mut push = |sample: u32, (start, end): (u32, u32), kind: PhaseKind| {
+        let builder = slots.get(sample).and_then(|(i, _)| build.get_mut(i));
+        if let (Some(builder), Some(fact)) = (builder, fact(slots, sample, (start, end), kind)) {
+            builder.facts.push(Fact::Phase(fact));
+        }
+    };
+    if all_phased {
+        for sample in samples().filter(|s| !is_unusual(*s)) {
+            push(sample, whole, PhaseKind::Phased);
         }
     }
     for (sample, pos) in no_calls {
         if !is_replayed(sample) && !is_unusual(sample) {
-            push(sample, pos, pos.saturating_add(1), PhaseKind::PhasedNoCall);
+            push(sample, at(pos), PhaseKind::PhasedNoCall);
+        }
+    }
+}
+
+const fn at(pos: u32) -> (u32, u32) {
+    (pos, pos.saturating_add(1))
+}
+
+fn fact(
+    slots: &SampleSlots,
+    sample: u32,
+    (start_0based, end_0based_excl): (u32, u32),
+    kind: PhaseKind,
+) -> Option<PhaseFact> {
+    Some(PhaseFact {
+        subject: slots.subject(sample)?,
+        modality: slots.modality,
+        start_0based,
+        end_0based_excl,
+        kind,
+    })
+}
+
+/// Adds the phase of `samples`, whose calls have to be looked at one by one.
+///
+/// Every sample is brought to its final form on its own: the observations of all samples together
+/// would take gigabytes.
+fn add_joined(
+    lines: &[ParsedLine<'_>],
+    window: WindowId,
+    samples: &[u32],
+    slots: &SampleSlots,
+    build: &mut [StripeBuilder],
+) {
+    if samples.is_empty() {
+        return;
+    }
+    // Phase from earlier windows, which has to be joined along.
+    let mut known: BTreeMap<GlobalSubjectId, Vec<PhaseFact>> = BTreeMap::new();
+    let subjects: BTreeSet<_> = samples.iter().filter_map(|s| slots.subject(*s)).collect();
+    for builder in build.iter_mut() {
+        builder.facts.retain(|fact| match fact {
+            Fact::Phase(p) if p.modality == slots.modality && subjects.contains(&p.subject) => {
+                known.entry(p.subject).or_default().push(*p);
+                false
+            }
+            _ => true,
+        });
+    }
+    let mut chunks: Vec<(&[u32], Vec<PhaseFact>)> = samples
+        .chunks(SAMPLES_AT_ONCE)
+        .map(|s| (s, Vec::new()))
+        .collect();
+    chunks.par_iter_mut().for_each(|(samples, out)| {
+        // Next listed cell of every line, which all lie at or behind the current sample.
+        let first = samples.first().copied().unwrap_or(0);
+        let mut rest: Vec<&[GtCell]> = lines
+            .iter()
+            .map(|line| {
+                let cells = line.listed_cells().unwrap_or(&[]);
+                let from = cells.partition_point(|c| c.sample < first);
+                cells.get(from..).unwrap_or(&[])
+            })
+            .collect();
+        for &sample in *samples {
+            let earlier = slots.subject(sample).and_then(|s| known.get(&s));
+            let mut seen = earlier.cloned().unwrap_or_default();
+            for (line, rest) in lines.iter().zip(&mut rest) {
+                while let Some((_, later)) = rest.split_first().filter(|(c, _)| c.sample < sample) {
+                    *rest = later;
+                }
+                let cell = rest.first().filter(|c| c.sample == sample).copied();
+                observe(line, cell, |pos, kind| {
+                    seen.extend(fact(slots, sample, at(pos), kind));
+                });
+            }
+            out.append(&mut settled_phase(window, seen));
+        }
+    });
+    for fact in chunks.into_iter().flat_map(|(_, facts)| facts) {
+        let index = fact.subject.stripe_id().ok();
+        let index = index.and_then(|s| slots.stripes.binary_search(&s).ok());
+        if let Some(builder) = index.and_then(|i| build.get_mut(i)) {
+            builder.phase.push(fact);
         }
     }
 }

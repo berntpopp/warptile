@@ -13,6 +13,7 @@
 //!   and the [`SpanningDeletionPlane`].
 #![forbid(unsafe_code)]
 
+pub mod bit_io;
 mod bitmap_build;
 pub mod callability_bsi;
 pub mod common_plane;
@@ -34,8 +35,8 @@ pub use callability_bsi::timeline::{
     SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW,
 };
 pub use callability_bsi::{
-    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, ComplementBsiBuilder, ComplementBsiWindow,
-    clip_interval_to_window, scope_window_ranges,
+    BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG, ComplementBsiBuilder,
+    ComplementBsiWindow, SubBlockView, clip_interval_to_window, open_bsi_body, scope_window_ranges,
 };
 pub use common_plane::{
     CommonBlockWireRecord, CommonCarriersWire, CommonPlaneBlock, CommonSitePosting, CommonSiteRef,

@@ -229,10 +229,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     }
     let (newly_shredded, gc_deleted_objects) = removed?;
     let pruned_alleles = erasure.finish(&args.access, &engine, &mut meta)?;
-    if newly_shredded {
-        // The rewritten windows lost their summaries.
-        refresh_summaries(&mut engine, &meta).await;
-    }
+    refresh_summaries(&mut engine, &meta).await;
 
     Ok(json!({
         "status": "deleted",

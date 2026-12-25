@@ -1,4 +1,4 @@
-//! Wire codecs (`WBSI`, `WBS2`, `WBS3`, and `WBS4`) for [`ComplementBsiWindow`].
+//! Wire codecs (`WBSI` and `WBS2` to `WBS5`) for [`ComplementBsiWindow`].
 //!
 //! * `WBSI`: legacy per-sub-block length-prefixed Portable Roaring payloads.
 //! * `WBS2`: upfront sub-block byte-length table + Portable Roaring sub-block bodies.
@@ -7,11 +7,15 @@
 //! * `WBS4`: `WBS3` whose sub-block bodies start with the covered offsets of the sub-block:
 //!   `0` = every offset, `1` = the compact set that follows. Written only when some sub-block is
 //!   not fully covered, so that readers without coverage support reject the tag.
+//! * `WBS5`: `WBS4` in which bodies may also be [`packed`]. Written only when that saves space.
+
+use std::borrow::Cow;
 
 use croaring::Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, STRIPE_WIDTH};
 
+use super::packed;
 use super::timeline::{
     SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, decode_transitions, decode_transitions_v3,
     empty_planes, encode_transitions, encode_transitions_v3, read_compact_subject_set, subblock_of,
@@ -34,6 +38,11 @@ pub const BSI_V3_TAG: [u8; 4] = *b"WBS3";
 
 /// `WBS3` plus covered offsets per sub-block.
 pub const BSI_V4_TAG: [u8; 4] = *b"WBS4";
+/// `WBS4` whose sub-block bodies may be packed.
+pub const BSI_V5_TAG: [u8; 4] = *b"WBS5";
+
+/// First byte of a packed body; `0` and `1` are those of the `Zstd` envelope.
+const PACKED_BODY: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BsiFormat {
@@ -41,28 +50,45 @@ pub(crate) enum BsiFormat {
     V2,
     V3,
     V4,
+    V5,
 }
 
 impl BsiFormat {
     pub(crate) fn from_tag(tag: [u8; 4]) -> Result<Self, CoreError> {
         match tag {
+            t if t == BSI_V5_TAG => Ok(Self::V5),
             t if t == BSI_V4_TAG => Ok(Self::V4),
             t if t == BSI_V3_TAG => Ok(Self::V3),
             t if t == BSI_V2_TAG => Ok(Self::V2),
             t if t == BSI_TAG => Ok(Self::V1),
             other => Err(codec_err(format!(
-                "BSI tag mismatch: expected WBSI/WBS2/WBS3/WBS4, found {other:?}"
+                "BSI tag mismatch: expected WBSI or WBS2 to WBS5, found {other:?}"
             ))),
         }
     }
 
+    const fn tag(self) -> [u8; 4] {
+        match self {
+            Self::V1 => BSI_TAG,
+            Self::V2 => BSI_V2_TAG,
+            Self::V3 => BSI_V3_TAG,
+            Self::V4 => BSI_V4_TAG,
+            Self::V5 => BSI_V5_TAG,
+        }
+    }
+
     pub(crate) const fn has_upfront_lens(self) -> bool {
-        matches!(self, Self::V2 | Self::V3 | Self::V4)
+        !matches!(self, Self::V1)
     }
 
     /// Compact subject sets in Zstd bodies.
     const fn is_compact(self) -> bool {
-        matches!(self, Self::V3 | Self::V4)
+        matches!(self, Self::V3 | Self::V4 | Self::V5)
+    }
+
+    /// Bodies start with their covered offsets.
+    const fn has_coverage(self) -> bool {
+        matches!(self, Self::V4 | Self::V5)
     }
 }
 
@@ -98,40 +124,72 @@ fn encode_subblock_compact(
     compress_flagged_zstd(raw.as_slice())
 }
 
-fn encode_indexed_window(window: &ComplementBsiWindow, tag: [u8; 4]) -> Result<Vec<u8>, CoreError> {
-    let format = BsiFormat::from_tag(tag)?;
-    if !window.in_scope() {
-        return Ok(Vec::new());
-    }
-    let mut mask = 0_u16;
-    let mut bodies: Vec<Vec<u8>> = Vec::new();
-    let mut start = 0_u32;
-    for (i, block) in window.sub_blocks.iter().enumerate() {
-        if block.present {
-            mask |= 1 << i;
-            let body = if format.is_compact() {
-                encode_subblock_compact(block, start, format == BsiFormat::V4)?
-            } else {
-                encode_subblock_v2(block, start)?
-            };
-            bodies.push(body);
+/// Bodies of all sub-blocks that are present, for `format`.
+fn encode_bodies(
+    window: &ComplementBsiWindow,
+    format: BsiFormat,
+) -> Result<Vec<Vec<u8>>, CoreError> {
+    let blocks = (0_u32..).step_by(4096).zip(&window.sub_blocks);
+    let present = blocks.filter(|(_, block)| block.present);
+    let body = |(start, block): (u32, &BsiSubBlock)| {
+        if format.is_compact() {
+            encode_subblock_compact(block, start, format.has_coverage())
+        } else {
+            encode_subblock_v2(block, start)
         }
-        start += SUBBLOCK_SIZE_BP;
-    }
+    };
+    present.map(body).collect()
+}
+
+fn encode_indexed_window(
+    window: &ComplementBsiWindow,
+    tag: [u8; 4],
+    bodies: &[Vec<u8>],
+) -> Result<Vec<u8>, CoreError> {
+    let present = window.sub_blocks.iter().rev();
+    let mask = present.fold(0_u16, |mask, b| (mask << 1) | u16::from(b.present));
     let mut w = WireWriter::new();
     write_tag(&mut w, tag);
     write_bitmap(&mut w, &window.active)?;
     w.write_u16(mask);
-    for body in &bodies {
+    for body in bodies {
         let len = u32::try_from(body.len()).map_err(|_| CoreError::IntegerOverflow {
             context: "BSI sub-block length",
         })?;
         w.write_u32(len);
     }
-    for body in &bodies {
+    for body in bodies {
         w.write_raw(body);
     }
     Ok(w.into_bytes())
+}
+
+/// Replaces the `bodies` that are smaller when packed; `false` when there are none.
+fn pack_bodies(window: &ComplementBsiWindow, bodies: &mut [Vec<u8>]) -> bool {
+    let blocks = (0_u32..).step_by(4096).zip(&window.sub_blocks);
+    let present = blocks.filter(|(_, block)| block.present);
+    let mut any = false;
+    for ((start, block), body) in present.zip(bodies) {
+        let packed = packed::pack(block, start);
+        if packed.len() + 1 < body.len() {
+            body.clear();
+            body.push(PACKED_BODY);
+            body.extend_from_slice(&packed);
+            any = true;
+        }
+    }
+    any
+}
+
+/// Raw body of a `WBS3`, `WBS4`, or `WBS5` sub-block, given its tag.
+///
+/// # Errors
+/// Returns a wire or codec error for malformed input.
+pub fn open_bsi_body(tag: [u8; 4], body: &[u8]) -> Result<Cow<'_, [u8]>, CoreError> {
+    match body.split_first() {
+        Some((&PACKED_BODY, packed)) if tag == BSI_V5_TAG => packed::unpack(packed).map(Cow::Owned),
+        _ => decompress_flagged_zstd(body, MAX_WBS3_SUBBLOCK_RAW_BYTES),
+    }
 }
 
 fn decode_sub_block_raw(
@@ -142,7 +200,7 @@ fn decode_sub_block_raw(
 ) -> Result<BsiSubBlock, CoreError> {
     let is_v3 = format.is_compact();
     let mut cur = WireCursor::new(body);
-    let covered = if format == BsiFormat::V4 {
+    let covered = if format.has_coverage() {
         read_coverage(&mut cur)?
     } else {
         None
@@ -200,7 +258,7 @@ fn decode_sub_block(
     format: BsiFormat,
 ) -> Result<BsiSubBlock, CoreError> {
     if format.is_compact() {
-        let raw = decompress_flagged_zstd(body, MAX_WBS3_SUBBLOCK_RAW_BYTES)?;
+        let raw = open_bsi_body(format.tag(), body)?;
         decode_sub_block_raw(&raw, start, active, format)
     } else {
         decode_sub_block_raw(body, start, active, format)
@@ -228,20 +286,48 @@ fn read_upfront_lens(
 
 impl ComplementBsiWindow {
     /// Serializes the window in `WBS3` format (upfront sub-block length table, compact `< 512`
-    /// gap-varint transition sets, and independent per-`4 kb`-sub-block Zstd-3), or in `WBS4` when
-    /// some sub-block is only partly covered; out-of-scope
-    /// windows produce zero bytes.
+    /// gap-varint transition sets, and independent per-`4 kb`-sub-block Zstd-3), in `WBS4` when
+    /// some sub-block is only partly covered, or in `WBS5` when packed sub-blocks are smaller;
+    /// out-of-scope windows produce zero bytes.
     ///
     /// # Errors
     /// Returns a framing or compression error if any length overflows or Zstd fails.
     pub fn encode_wire(&self) -> Result<Vec<u8>, CoreError> {
-        let partly_covered = self.sub_blocks.iter().any(|b| b.covered.is_some());
-        let tag = if partly_covered {
-            BSI_V4_TAG
+        if !self.in_scope() {
+            return Ok(Vec::new());
+        }
+        let format = self.unpacked_format();
+        let mut bodies = encode_bodies(self, format)?;
+        if !pack_bodies(self, &mut bodies) {
+            return encode_indexed_window(self, format.tag(), &bodies);
+        }
+        // Bodies that stay as they are need the coverage that `WBS3` leaves out.
+        if !format.has_coverage() {
+            bodies = encode_bodies(self, BsiFormat::V4)?;
+            pack_bodies(self, &mut bodies);
+        }
+        encode_indexed_window(self, BSI_V5_TAG, &bodies)
+    }
+
+    /// Serializes the window without packed sub-blocks, in `WBS3` or `WBS4`, as older versions do;
+    /// out-of-scope windows produce zero bytes.
+    ///
+    /// # Errors
+    /// Same as [`Self::encode_wire`].
+    pub fn encode_wire_unpacked(&self) -> Result<Vec<u8>, CoreError> {
+        if !self.in_scope() {
+            return Ok(Vec::new());
+        }
+        let format = self.unpacked_format();
+        encode_indexed_window(self, format.tag(), &encode_bodies(self, format)?)
+    }
+
+    fn unpacked_format(&self) -> BsiFormat {
+        if self.sub_blocks.iter().any(|b| b.covered.is_some()) {
+            BsiFormat::V4
         } else {
-            BSI_V3_TAG
-        };
-        encode_indexed_window(self, tag)
+            BsiFormat::V3
+        }
     }
 
     /// Serializes the window in legacy `WBS2` format (upfront sub-block length table with raw
@@ -254,10 +340,13 @@ impl ComplementBsiWindow {
         if self.sub_blocks.iter().any(|b| b.covered.is_some()) {
             return Err(codec_err("WBS2 cannot store covered offsets"));
         }
-        encode_indexed_window(self, BSI_V2_TAG)
+        if !self.in_scope() {
+            return Ok(Vec::new());
+        }
+        encode_indexed_window(self, BSI_V2_TAG, &encode_bodies(self, BsiFormat::V2)?)
     }
 
-    /// Parses a window written by [`Self::encode_wire`] (`WBS4`, `WBS3`, `WBS2`, or legacy `WBSI`;
+    /// Parses a window written by [`Self::encode_wire`] (`WBS2` to `WBS5`, or legacy `WBSI`;
     /// empty = out of scope).
     ///
     /// # Errors
@@ -300,7 +389,7 @@ impl ComplementBsiWindow {
     }
 
     /// Lazily decodes ONLY the single `4 kb` sub-block covering `offset` from a serialized
-    /// `WBSI`/`WBS2`/`WBS3`/`WBS4` payload, skipping decompression and decoding of the other 15
+    /// `WBSI` or `WBS2` to `WBS5` payload, skipping decompression and decoding of the other 15
     /// sub-blocks.
     ///
     /// # Errors
@@ -346,7 +435,7 @@ impl ComplementBsiWindow {
     }
 
     /// Decodes a single `4 kb` sub-block body fetched via HTTP `GetRange`, given its wire tag
-    /// (`WBSI`/`WBS2`/`WBS3`/`WBS4`), active bitmap, and `subblock_idx` (`0..16`).
+    /// (`WBSI` or `WBS2` to `WBS5`), active bitmap, and `subblock_idx` (`0..16`).
     ///
     /// # Errors
     /// Returns a wire or codec error if `tag`, `subblock_idx`, `active`, or `body` is invalid.

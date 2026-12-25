@@ -6,6 +6,7 @@ use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 
 use crate::bitmap_from_u16s;
+use crate::is_subset_plane;
 use crate::wire_ext::{
     codec_err, portable_bytes, read_subject_bitmap, read_varint_u32, read_varint_usize,
     varint_len_u64, write_len,
@@ -416,7 +417,7 @@ pub(super) fn read_subset_plane(
         SUBSET_FULL => Ok(carriers.clone()),
         SUBSET_DEFICIT => {
             let deficit = read_subject_bitmap(cur, bound)?;
-            if deficit.is_empty() || !deficit.is_subset(carriers) {
+            if deficit.is_empty() || !is_subset_plane(&deficit, carriers) {
                 return Err(codec_err(format!(
                     "{name} deficit plane is invalid or not a subset of its carriers"
                 )));
@@ -425,7 +426,7 @@ pub(super) fn read_subset_plane(
         }
         SUBSET_DIRECT => {
             let direct = read_subject_bitmap(cur, bound)?;
-            if direct.is_empty() || !direct.is_subset(carriers) {
+            if direct.is_empty() || !is_subset_plane(&direct, carriers) {
                 return Err(codec_err(format!(
                     "{name} plane is invalid or not a subset of its carriers"
                 )));

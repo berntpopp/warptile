@@ -6,9 +6,10 @@
 
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::{
-    BandFact, CallColumn, Carrier, ColumnarWindow, CoverFact, Fact, StarFact,
+    BandFact, CallColumn, Carrier, ColumnarWindow, CoverFact, Fact, PhaseFact, StarFact,
     cut_stars_at_no_calls, explicit_star_origin, is_explicit_star, settle_phase, split_by_window,
 };
 use warptile_core::{
@@ -143,6 +144,8 @@ impl Coverage {
 pub(super) struct StripeBuilder {
     columns: Vec<CallColumn>,
     pub(super) facts: Vec<Fact>,
+    /// Phase in its final form, of subjects without a phase in `facts`.
+    pub(super) phase: Vec<PhaseFact>,
 }
 
 /// Transposes `input`; see the module documentation. `template` returns the empty capsule of a
@@ -163,6 +166,7 @@ pub(super) fn transpose(
         build.push(StripeBuilder {
             columns: Vec::new(),
             facts: spilled.remove(stripe).unwrap_or_default(),
+            phase: Vec::new(),
         });
     }
 
@@ -175,7 +179,7 @@ pub(super) fn transpose(
     if any_replayed {
         no_calls.retain(|(sample, _)| !is_replayed(*sample));
     }
-    no_calls.sort_unstable();
+    no_calls.par_sort_unstable();
     let deleted = mark_no_calls_in_deletions(&lines, &no_calls, slots, &mut build);
 
     let mut out = Totals::default();
@@ -333,6 +337,7 @@ fn finish(
     let StripeBuilder {
         mut columns,
         mut facts,
+        phase,
     } = builder;
     columns.retain(|c| !c.carriers.is_empty());
     if any_replayed || !slots.ascending {
@@ -345,6 +350,7 @@ fn finish(
     }
     cut_stars_at_no_calls(&mut facts);
     settle_phase(window, &mut facts);
+    facts.extend(phase.into_iter().map(Fact::Phase));
     (!columns.is_empty() || !facts.is_empty()).then_some(ColumnarWindow {
         modality: slots.modality,
         columns,

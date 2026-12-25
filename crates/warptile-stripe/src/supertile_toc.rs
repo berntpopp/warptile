@@ -1,12 +1,16 @@
 //! `.wtl` `WTOC` section-offset directory and on-wire Structure-of-Arrays (`SoA`) column
 //! offset validation for [`crate::supertile_view::SuperTileView`].
 
-use warptile_core::CoreError;
-use warptile_core::wire::WireCursor;
+use std::ops::Range;
+use std::sync::Arc;
 
+use warptile_core::wire::WireCursor;
+use warptile_core::{CoreError, WindowId};
+
+use crate::allele_directory::{AlleleDirectory, PackedAlleles};
 use crate::supertile::{
-    FLAG_SOMATIC, SECTION_DIR_ENTRY_LEN, SuperTileHeader, TOC_POS_SORTED, TOC_TAG,
-    TOC_UNIFORM_COORD, TOC_VRS_SORTED, TOC_WIRE_LEN, WTL_HEADER_LEN,
+    FLAG_SOMATIC, SECTION_DIR_ENTRY_LEN, SuperTileHeader, TOC_PACKED_ALLELES, TOC_PACKED_FLAGS,
+    TOC_POS_SORTED, TOC_TAG, TOC_UNIFORM_COORD, TOC_VRS_SORTED, TOC_WIRE_LEN, WTL_HEADER_LEN,
 };
 use crate::wirefmt::{split_verified, to_usize};
 
@@ -49,7 +53,7 @@ pub(crate) fn parse_toc_and_soa(
     bytes: &[u8],
     header: &SuperTileHeader,
     verify_body_crc: bool,
-) -> Result<(ParsedToc, SoaOffsets), CoreError> {
+) -> Result<(ParsedToc, AlleleDirectory), CoreError> {
     let rest = bytes.get(WTL_HEADER_LEN..).ok_or(CoreError::WireEof {
         needed: WTL_HEADER_LEN + 4,
         remaining: bytes.len(),
@@ -74,9 +78,7 @@ pub(crate) fn parse_toc_and_soa(
         return Err(CoreError::Codec("missing WTOC body directory".to_owned()));
     }
     let flags = cur.read_u16()?;
-    if flags & !(TOC_UNIFORM_COORD | TOC_POS_SORTED | TOC_VRS_SORTED) != 0 {
-        return Err(CoreError::Codec(format!("unknown WTOC flags {flags:#06x}")));
-    }
+    check_toc_flags(flags)?;
     let section_count = usize::from(cur.read_u16()?);
     let boundary_offset = to_usize(cur.read_u32()?, "boundary offset")?;
     let boundary_len = to_usize(cur.read_u32()?, "boundary len")?;
@@ -125,17 +127,11 @@ pub(crate) fn parse_toc_and_soa(
         ));
     }
 
-    let count = to_usize(header.allele_count, "allele count")?;
-    let uniform_coord = flags & TOC_UNIFORM_COORD != 0;
-    let pos_sorted = flags & TOC_POS_SORTED != 0;
-    let vrs_sorted = flags & TOC_VRS_SORTED != 0;
-    let soa = compute_soa_offsets(
-        count,
-        uniform_coord,
-        pos_sorted,
-        vrs_sorted,
-        allele_dir_offset,
-        allele_dir_len,
+    let alleles = parse_allele_directory(
+        bytes,
+        header,
+        flags,
+        allele_dir_offset..allele_dir_offset.saturating_add(allele_dir_len),
     )?;
 
     let toc = ParsedToc {
@@ -146,10 +142,46 @@ pub(crate) fn parse_toc_and_soa(
         somatic_offset,
         body_end,
     };
-    Ok((toc, soa))
+    Ok((toc, alleles))
 }
 
-pub(crate) fn compute_soa_offsets(
+pub(crate) fn check_toc_flags(flags: u16) -> Result<(), CoreError> {
+    let columns = TOC_UNIFORM_COORD | TOC_POS_SORTED | TOC_VRS_SORTED;
+    if flags & !columns != 0 && flags != TOC_PACKED_FLAGS {
+        return Err(CoreError::Codec(format!("unknown WTOC flags {flags:#06x}")));
+    }
+    Ok(())
+}
+
+/// Opens the allele directory at `range` of `bytes`, which start at the first byte of the tile.
+pub(crate) fn parse_allele_directory(
+    bytes: &[u8],
+    header: &SuperTileHeader,
+    flags: u16,
+    range: Range<usize>,
+) -> Result<AlleleDirectory, CoreError> {
+    let count = to_usize(header.allele_count, "allele count")?;
+    if flags & TOC_PACKED_ALLELES != 0 {
+        let window = WindowId {
+            contig: header.contig,
+            window_idx: header.window_idx,
+        };
+        let packed = bytes.get(range).unwrap_or_default();
+        let alleles = PackedAlleles::decode(packed, window, count)?;
+        return Ok(AlleleDirectory::Packed(Arc::new(alleles)));
+    }
+    compute_soa_offsets(
+        count,
+        flags & TOC_UNIFORM_COORD != 0,
+        flags & TOC_POS_SORTED != 0,
+        flags & TOC_VRS_SORTED != 0,
+        range.start,
+        range.len(),
+    )
+    .map(AlleleDirectory::Columns)
+}
+
+fn compute_soa_offsets(
     count: usize,
     uniform_coord: bool,
     pos_sorted: bool,
