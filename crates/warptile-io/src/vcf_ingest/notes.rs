@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rayon::prelude::*;
 use warptile_core::{AlleleUidHashMap, ContigId};
 
 use super::bulk::ParsedLine;
@@ -83,6 +84,12 @@ impl AlleleCall {
     }
 }
 
+/// Where an allele that comes again was before.
+enum Earlier<'l, 't> {
+    Line((&'l ParsedLine<'t>, u16)),
+    Calls(Vec<AlleleCall>),
+}
+
 /// Finds alleles that several lines of a file describe.
 #[derive(Debug, Default)]
 pub(super) struct RepeatedAlleles {
@@ -94,23 +101,34 @@ impl RepeatedAlleles {
     /// Counts the contradicting calls among `lines`, the next ones of the file, and those before.
     pub(super) fn check(&mut self, lines: &[ParsedLine<'_>], samples: usize, notes: &IngestNotes) {
         let mut seen: AlleleUidHashMap<(&ParsedLine<'_>, u16)> = AlleleUidHashMap::default();
+        let mut repeats = Vec::new();
         for line in lines {
             for alt in &line.site.precomputed_alts {
                 let index = alt.alt_idx_1based;
                 let earlier = match seen.insert(alt.allele_uid, (line, index)) {
-                    Some((line, index)) => AlleleCall::all(line, index, samples),
+                    Some(earlier) => Earlier::Line(earlier),
                     None => match self.open.remove(&alt.allele_uid) {
-                        Some(calls) => calls,
+                        Some(calls) => Earlier::Calls(calls),
                         None => continue,
                     },
                 };
-                let calls = AlleleCall::all(line, index, samples);
-                let pairs = calls.iter().zip(&earlier);
-                let count = pairs.filter(|(a, b)| a.contradicts(**b)).count();
-                let count = u64::try_from(count).unwrap_or(u64::MAX);
-                notes.conflicting_calls.fetch_add(count, Ordering::Relaxed);
+                repeats.push(((line, index), earlier));
             }
         }
+        let count: usize = repeats
+            .into_par_iter()
+            .map(|((line, index), earlier)| {
+                let earlier = match earlier {
+                    Earlier::Line((line, index)) => AlleleCall::all(line, index, samples),
+                    Earlier::Calls(calls) => calls,
+                };
+                let calls = AlleleCall::all(line, index, samples);
+                let pairs = calls.iter().zip(&earlier);
+                pairs.filter(|(a, b)| a.contradicts(**b)).count()
+            })
+            .sum();
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        notes.conflicting_calls.fetch_add(count, Ordering::Relaxed);
         // Alleles left of the last `POS` cannot come again.
         let Some(last) = lines.last().map(|l| (l.site.contig, l.site.pos_0based)) else {
             return;

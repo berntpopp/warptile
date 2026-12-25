@@ -172,34 +172,40 @@ pub(crate) fn with_star_ploidy(star: StarFact, entries: &[PloidyExceptionEntry])
 /// An explicit no-call says that the genotype is unknown, so it contributes neither `*` nor
 /// anything else to `AN`.
 pub(crate) fn cut_star(star: StarFact, no_calls: &[(u32, u32)]) -> Vec<StarFact> {
-    let mut pieces = vec![star];
     if is_explicit_star(&star) {
-        return pieces;
+        return vec![star];
     }
-    for &(start, end) in no_calls {
-        pieces = pieces
-            .into_iter()
-            .flat_map(|piece| {
-                let left = StarFact {
-                    end_0based_excl: piece.end_0based_excl.min(start),
-                    ..piece
-                };
-                let right = StarFact {
-                    start_0based: piece.start_0based.max(end),
-                    ..piece
-                };
-                let overlaps = start < piece.end_0based_excl && piece.start_0based < end;
-                let parts = if overlaps {
-                    [Some(left), Some(right)]
-                } else {
-                    [Some(piece), None]
-                };
-                parts.into_iter().flatten()
-            })
-            .filter(|piece| piece.start_0based < piece.end_0based_excl)
-            .collect();
+    let overlaps = |hole: &&(u32, u32)| hole.0 < star.end_0based_excl && star.start_0based < hole.1;
+    let mut holes: Vec<(u32, u32)> = no_calls.iter().filter(overlaps).copied().collect();
+    holes.sort_unstable();
+    let mut pieces = Vec::with_capacity(holes.len().saturating_add(1));
+    let mut from = star.start_0based;
+    for (start, end) in holes {
+        pieces.push(StarFact {
+            start_0based: from,
+            end_0based_excl: start,
+            ..star
+        });
+        from = from.max(end);
     }
+    pieces.push(StarFact {
+        start_0based: from,
+        ..star
+    });
+    pieces.retain(|piece| piece.start_0based < piece.end_0based_excl);
     pieces
+}
+
+/// Sorts `intervals` and joins those that overlap or touch.
+fn join_intervals(intervals: &mut Vec<(u32, u32)>) {
+    intervals.sort_unstable();
+    intervals.dedup_by(|next, last| {
+        let joins = next.0 <= last.1;
+        if joins {
+            last.1 = last.1.max(next.1);
+        }
+        joins
+    });
 }
 
 /// Cuts the inferred stars in the facts of one window at the no-call blocks (`Band0`) of the same
@@ -221,6 +227,7 @@ pub fn cut_stars_at_no_calls(facts: &mut Vec<Fact>) {
     if no_calls.is_empty() {
         return;
     }
+    no_calls.values_mut().for_each(join_intervals);
     let mut cut = Vec::new();
     facts.retain(|fact| {
         let Fact::Star(star) = fact else {
@@ -229,6 +236,10 @@ pub fn cut_stars_at_no_calls(facts: &mut Vec<Fact>) {
         let Some(holes) = no_calls.get(&(star.subject, star.modality)) else {
             return true;
         };
+        let first = holes.partition_point(|hole| hole.1 <= star.start_0based);
+        let holes = holes.get(first..).unwrap_or(&[]);
+        let near = holes.partition_point(|hole| hole.0 < star.end_0based_excl);
+        let holes = holes.get(..near).unwrap_or(holes);
         cut.extend(cut_star(*star, holes).into_iter().map(Fact::Star));
         false
     });
@@ -399,5 +410,55 @@ mod tests {
         assert_eq!(spans(&[(12, 13), (12, 13), (15, 25)]), [(10, 12), (13, 15)]);
         assert_eq!(spans(&[(5, 11), (19, 20)]), [(11, 19)]);
         assert_eq!(spans(&[(0, 30)]), []);
+    }
+
+    #[test]
+    fn only_the_no_calls_of_the_subject_cut_its_stars() {
+        use crate::facts::BandFact;
+        let star = |subject: u64, start_0based, end_0based_excl| StarFact {
+            subject: GlobalSubjectId(subject),
+            modality: ModalitySlot::SrsWgs,
+            start_0based,
+            end_0based_excl,
+            is_hom: false,
+            origin_allele: AlleleUid {
+                coord_system: CoordSystemDigest([0; 24]),
+                anchor_sort_key: [0; 16],
+                vrs_digest: [0; 24],
+            },
+            written_first: false,
+            called_ploidy: None,
+        };
+        let no_call = |subject: u64, start_0based, end_0based_excl| {
+            Fact::Band(BandFact {
+                subject: GlobalSubjectId(subject),
+                modality: ModalitySlot::SrsWgs,
+                start_0based,
+                end_0based_excl,
+                band: CallabilityBand::Band0Uncallable,
+            })
+        };
+        // Out of order, overlapping, touching, and nested.
+        let holes = [(40, 45), (2, 20), (12, 13), (44, 50), (28, 29), (29, 30)];
+        for (start, end) in (0..60).flat_map(|s| (s + 1..61).map(move |e| (s, e))) {
+            let mut facts = vec![
+                Fact::Star(star(1, start, end)),
+                Fact::Star(star(2, start, end)),
+            ];
+            facts.extend(holes.map(|(s, e)| no_call(1, s, e)));
+            cut_stars_at_no_calls(&mut facts);
+            let covered = |subject: u64| -> Vec<u32> {
+                let own = facts.iter().filter_map(|f| match f {
+                    Fact::Star(s) if s.subject.0 == subject => {
+                        Some(s.start_0based..s.end_0based_excl)
+                    }
+                    _ => None,
+                });
+                own.flatten().collect()
+            };
+            let called = |p: &u32| !holes.iter().any(|h| (h.0..h.1).contains(p));
+            assert_eq!(covered(1), (start..end).filter(called).collect::<Vec<_>>());
+            assert_eq!(covered(2), (start..end).collect::<Vec<_>>());
+        }
     }
 }

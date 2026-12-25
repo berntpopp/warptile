@@ -21,9 +21,9 @@ use super::MAX_VCF_HEADER_BYTES;
 use super::io_helpers::{read_bcf_header_with_raw, read_bounded_header_string};
 
 /// Number of data lines batched per `rayon` parallel dispatch, unless they are long.
-const LINE_BATCH_SIZE: usize = 256;
+const LINE_BATCH_SIZE: usize = 1024;
 /// Text size at which a batch is complete with fewer lines.
-const LINE_BATCH_BYTES: usize = 1024 * 1024;
+const LINE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Longest accepted `VCF` line or `BCF` record (`1 GiB`, about 10 million genotype columns).
 /// Buffers grow with the bytes actually read, so a forged length does not allocate this much.
