@@ -11,8 +11,12 @@ mod analytics_blocks;
 mod analytics_case_control;
 mod analytics_covariates;
 mod analytics_depth;
+mod analytics_depth_levels;
 mod analytics_firth;
 mod analytics_genes;
+mod analytics_group_condition;
+mod analytics_group_members;
+mod analytics_groups;
 mod analytics_gwas;
 mod analytics_kinship;
 mod analytics_kinship_tile;
@@ -95,9 +99,12 @@ pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, Subj
 pub use analytics_case_control::{CaseControlCounts, CaseControlTest, GroupCounts, TraitKind};
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
+pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
 pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
 };
+pub use analytics_group_condition::{AlleleGenotype, GenotypeCondition};
+pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest};
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
