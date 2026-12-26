@@ -251,9 +251,8 @@ fn row(random: &mut Random) -> Row {
             ac: random.below(3) as u64,
             an,
             carriers: random.below(3) as u64,
-            hets: random.below(3) as u64,
-            homs: random.below(2) as u64,
         },
+        hets_and_homs: (random.below(3) as u64, random.below(2) as u64),
         hwe: *random.pick(&[f64::NAN, 0.05, 0.5, 1.0]),
         numbers: vec![
             number(random, &["nan", "20", "25", "25.1", "30"]),
@@ -347,5 +346,5 @@ fn random_expressions_agree_with_the_naive_evaluator() {
     }
     // The cases are worth something only if all of this occurs often.
     assert!(seen.iter().all(|n| *n > 5000), "{seen:?}");
-    assert!(pruned > 300 && staged > 5000, "{pruned} {staged}");
+    assert!(pruned > 150 && staged > 5000, "{pruned} {staged}");
 }

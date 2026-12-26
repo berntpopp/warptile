@@ -277,6 +277,7 @@ struct Site {
     reference: String,
     alternate: String,
     counts: StoredCounts,
+    hets_and_homs: (u64, u64),
     hwe: f64,
     numbers: Vec<f32>,
     text: Vec<u32>,
@@ -299,9 +300,8 @@ impl Site {
                 ac: 1,
                 an: 10,
                 carriers: 1,
-                hets: 1,
-                homs: 0,
             },
+            hets_and_homs: (1, 0),
             hwe: 0.5,
             numbers: vec![25.0, 0.1, f32::NAN],
             text: vec![0],
@@ -325,6 +325,10 @@ impl SiteValues for Site {
     fn counts(&self) -> StoredCounts {
         assert!(self.needs.counts);
         self.counts
+    }
+    fn hets_and_homs(&self) -> (u64, u64) {
+        assert!(self.needs.counts);
+        self.hets_and_homs
     }
     fn hwe(&self) -> f64 {
         assert!(self.needs.hwe);

@@ -9,7 +9,7 @@ use warptile_catalog::{SiteCounts, WarptileEngine, allele_linear_locus};
 use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
 use warptile_io::ContigRegistry;
 
-use super::Selection;
+use super::{Counted, Selection};
 use crate::annotation_layer::LayerWindow;
 use crate::annotation_text::TextField;
 use crate::filter::{Outcomes, SampleCount, SiteValues, StoredCounts};
@@ -130,11 +130,25 @@ struct Site<'a> {
     entry: Option<usize>,
 }
 
+/// Hets and homs by index of the allele.
+type HetsAndHoms = HashMap<usize, (u64, u64)>;
+
 /// Counts that are read when an expression first asks for them.
 struct LazyCounts<'a> {
     engine: &'a WarptileEngine,
     input: &'a WindowInput<'a>,
     read: OnceCell<Result<WindowCounts, CoreError>>,
+    /// Counts of the genotypes of `zygosity`.
+    zygosity: Option<&'a Counted>,
+    labels: &'a [PendingSite<'a>],
+    /// Hets and homs of the alleles for which the stored counts do not tell, by index.
+    counted: OnceCell<Result<HetsAndHoms, CoreError>>,
+}
+
+/// Hets and homs if all carriers have two called copies, as only those count for the equilibrium.
+fn diploid_carriers(counts: &SiteCounts) -> Option<(u64, u64)> {
+    let [_, hets, homs] = counts.hwe;
+    (hets.saturating_add(homs) == counts.carrier_subjects).then_some((hets, homs))
 }
 
 impl LazyCounts<'_> {
@@ -142,6 +156,36 @@ impl LazyCounts<'_> {
     fn get(&self, site: usize) -> Option<&SiteCounts> {
         let read = self.read.get_or_init(|| self.input.counts(self.engine));
         read.as_ref().ok()?.get(site)
+    }
+
+    /// Zeros also stand for an error, as for [`Self::get`].
+    fn hets_and_homs(&self, site: usize) -> (u64, u64) {
+        let Some(counts) = self.get(site) else {
+            return (0, 0);
+        };
+        diploid_carriers(counts).unwrap_or_else(|| {
+            let counted = self.counted.get_or_init(|| self.count_genotypes());
+            let counted = counted.as_ref().ok().and_then(|c| c.get(&site));
+            counted.copied().unwrap_or_default()
+        })
+    }
+
+    fn count_genotypes(&self) -> Result<HetsAndHoms, CoreError> {
+        let Some(zygosity) = self.zygosity else {
+            return Ok(HashMap::new());
+        };
+        let unclear = |site: usize| {
+            self.get(site)
+                .is_some_and(|c| diploid_carriers(c).is_none())
+        };
+        let sites = self.labels.iter().enumerate().filter(|(i, _)| unclear(*i));
+        let sites: Vec<_> = sites.collect();
+        let found = count_samples(zygosity, self.engine, self.input, &sites)?;
+        let found = sites.iter().zip(found).filter_map(|((site, _), counts)| {
+            let mut counts = counts.iter().map(|c| u64::from(c.holds));
+            Some((*site, (counts.next()?, counts.next()?)))
+        });
+        Ok(found.collect())
     }
 }
 
@@ -169,9 +213,11 @@ impl SiteValues for Site<'_> {
                 ac: c.ac,
                 an: c.an(),
                 carriers: c.carrier_subjects,
-                hets: c.carrier_subjects.saturating_sub(c.hom_alt_subjects),
-                homs: c.hom_alt_subjects,
             })
+    }
+
+    fn hets_and_homs(&self) -> (u64, u64) {
+        self.counts.hets_and_homs(self.index)
     }
 
     fn hwe(&self) -> f64 {
@@ -260,6 +306,9 @@ impl Selection {
             engine,
             input,
             read: OnceCell::new(),
+            zygosity: self.zygosity.as_ref(),
+            labels: &labels,
+            counted: OnceCell::new(),
         };
         let located = input.annotation.map(|a| a.locate(input.sites));
         let located = located.transpose()?.unwrap_or_default();
@@ -293,53 +342,54 @@ impl Selection {
             }
         }
         if !open.is_empty() {
-            let found = self.genotypes(engine, input, &open)?;
+            let found = match &self.plan {
+                Some(plan) => count_samples(plan, engine, input, &open)?,
+                None => vec![Vec::new(); open.len()],
+            };
             for ((index, label), counts) in open.into_iter().zip(&found) {
                 settle(index, self.verdict(&site(index, label), Some(counts)));
             }
             out.selected.sort_unstable_by_key(|s| s.site);
         }
+        counts.counted.into_inner().transpose()?;
         out.counts = counts.read.into_inner().transpose()?;
         Ok(out)
     }
+}
 
-    /// Counts the samples that each condition asks for, for some alleles of a window.
-    fn genotypes(
-        &self,
-        engine: &WarptileEngine,
-        input: &WindowInput<'_>,
-        open: &[(usize, &PendingSite<'_>)],
-    ) -> Result<Vec<Vec<SampleCount>>, CoreError> {
-        let Some((plan, tests)) = &self.plan else {
-            return Ok(vec![Vec::new(); open.len()]);
-        };
-        let uids = open
-            .iter()
-            .map(|(_, label)| materialize_site(label).map(|site| site.allele_uid));
-        let uids: Vec<AlleleUid> = uids.collect::<Result<_, _>>()?;
-        let mut wanted: BTreeMap<WindowId, BTreeSet<AlleleUid>> = BTreeMap::new();
-        for uid in &uids {
-            let window = own_window(uid).unwrap_or(input.window);
-            wanted.entry(window).or_default().insert(*uid);
-        }
-        let mut found: HashMap<AlleleUid, Vec<SampleCount>> = HashMap::with_capacity(uids.len());
-        for (window, alleles) in wanted {
-            for row in engine.group_genotypes(plan, window, &alleles, tests, input.class)? {
-                let counts = row.counts.iter().map(|c| SampleCount {
-                    holds: c.count,
-                    with_locus: c.with_copy,
-                });
-                found.insert(row.allele_uid, counts.collect());
-            }
-        }
-        let counts = uids.iter().map(|uid| {
-            found.get(uid).cloned().ok_or_else(|| {
-                CoreError::NotFound(
-                    "the filter asks for genotypes of an allele without a position on a chromosome"
-                        .to_owned(),
-                )
-            })
-        });
-        counts.collect()
+/// Counts the samples that each condition asks for, for some alleles of a window.
+fn count_samples(
+    (plan, tests): &Counted,
+    engine: &WarptileEngine,
+    input: &WindowInput<'_>,
+    open: &[(usize, &PendingSite<'_>)],
+) -> Result<Vec<Vec<SampleCount>>, CoreError> {
+    let uids = open
+        .iter()
+        .map(|(_, label)| materialize_site(label).map(|site| site.allele_uid));
+    let uids: Vec<AlleleUid> = uids.collect::<Result<_, _>>()?;
+    let mut wanted: BTreeMap<WindowId, BTreeSet<AlleleUid>> = BTreeMap::new();
+    for uid in &uids {
+        let window = own_window(uid).unwrap_or(input.window);
+        wanted.entry(window).or_default().insert(*uid);
     }
+    let mut found: HashMap<AlleleUid, Vec<SampleCount>> = HashMap::with_capacity(uids.len());
+    for (window, alleles) in wanted {
+        for row in engine.group_genotypes(plan, window, &alleles, tests, input.class)? {
+            let counts = row.counts.iter().map(|c| SampleCount {
+                holds: c.count,
+                with_locus: c.with_copy,
+            });
+            found.insert(row.allele_uid, counts.collect());
+        }
+    }
+    let counts = uids.iter().map(|uid| {
+        found.get(uid).cloned().ok_or_else(|| {
+            CoreError::NotFound(
+                "the filter asks for genotypes of an allele without a position on a chromosome"
+                    .to_owned(),
+            )
+        })
+    });
+    counts.collect()
 }

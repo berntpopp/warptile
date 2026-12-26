@@ -215,6 +215,26 @@ impl<'a> Groups<'a> {
         Ok(Some((plan, out)))
     }
 
+    /// Counts of the samples with one of two copies of an allele, and of those with only this allele.
+    pub fn zygosity(
+        &self,
+        engine: &WarptileEngine,
+    ) -> Result<(GroupPlan, Vec<GroupTest>), CoreError> {
+        let is_het = |genotype| matches!(genotype, AlleleGenotype::Het { .. });
+        let is_hom = |genotype| matches!(genotype, AlleleGenotype::Hom { .. });
+        let conditions = [
+            GenotypeCondition::new(|genotype, _| is_het(genotype)),
+            GenotypeCondition::new(|genotype, _| is_hom(genotype)),
+        ];
+        let tests = conditions.map(|condition| GroupTest {
+            group: 0,
+            technology: None,
+            condition,
+        });
+        let everyone = self.live.iter().copied().collect();
+        Ok((GroupPlan::new(engine, &[everyone])?, tests.into()))
+    }
+
     /// Number of samples without coverage in the groups whose conditions ask for the depth, `None`
     /// if there are no such conditions.
     pub fn without_coverage(&self, tests: &[SampleTest]) -> Result<Option<usize>, CoreError> {

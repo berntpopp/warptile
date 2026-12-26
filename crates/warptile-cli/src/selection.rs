@@ -29,13 +29,19 @@ use crate::region_set::{RegionSet, set_names};
 use crate::store_meta::StoreMeta;
 use crate::subject_table::SEX;
 
+/// Groups of samples and what to count in them.
+type Counted = (GroupPlan, Vec<GroupTest>);
+
 /// An expression that is ready to be evaluated on a store.
 pub struct Selection {
     filter: Filter,
     /// Those of the annotation.
     text_fields: Vec<TextField>,
     /// Groups and conditions of the expression, in its order.
-    plan: Option<(GroupPlan, Vec<GroupTest>)>,
+    plan: Option<Counted>,
+    /// Counts of heterozygous and homozygous samples, if the expression has them. The stored counts
+    /// do not tell a sample with one copy on X from a heterozygous one.
+    zygosity: Option<Counted>,
     regions: Option<Vec<Region>>,
     /// Samples without coverage in the groups whose depth matters.
     without_coverage: Option<usize>,
@@ -120,10 +126,12 @@ impl Selection {
         }
         let plan = groups.plan(engine, filter.sample_tests())?;
         let without_coverage = groups.without_coverage(filter.sample_tests())?;
+        let zygosity = filter.uses_hets_or_homs().then(|| groups.zygosity(engine));
         Ok(Some(Self {
             text_fields: text_fields.unwrap_or_default(),
             regions: filter.regions(),
             filter,
+            zygosity: zygosity.transpose()?,
             plan,
             without_coverage,
         }))

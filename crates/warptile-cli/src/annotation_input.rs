@@ -206,8 +206,9 @@ impl<'a> Collected<'a> {
         let impact = Impact::parse(impact).ok_or_else(|| format!("unknown impact {impact:?}"))?;
         let lof = match get(columns.lof) {
             "HC" => LofConfidence::High,
-            "" => LofConfidence::None,
-            _ => LofConfidence::Low,
+            "LC" => LofConfidence::Low,
+            // Also LOFTEE's `OS`, a splice change that it does not call a loss of function.
+            _ => LofConfidence::None,
         };
         let gene = self.genes.entry((symbol.unwrap_or(id), id)).or_default();
         gene.impact = gene.impact.max(impact);

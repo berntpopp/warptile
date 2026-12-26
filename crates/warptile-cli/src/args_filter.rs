@@ -10,7 +10,7 @@ use clap::Args;
 pub struct FilterArgs {
     /// Keep only alleles for which this holds, such as `impact >= MODERATE and af < 0.01 and
     /// none(controls, carrier)`. The language is described in docs/spec/filter-language.md.
-    #[arg(long = "where", value_name = "EXPR")]
+    #[arg(long = "where", value_name = "EXPR", allow_hyphen_values = true)]
     pub expression: Option<String>,
     /// Names a group of samples by a condition on the sample table, as in 'old=age >= 60'. Can be
     /// repeated.

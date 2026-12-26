@@ -42,6 +42,7 @@ genotype   = expression over the genotype fields below, of which all but gq and 
 - `in_bed` takes 0-based half-open BED intervals, from a file or from a region set stored with
   `warptile regions`, and holds if any base of `REF` is in one. A number widens each interval by that
   many bases on both sides: `in_bed(exome_v8, 20)`.
+  A symbolic allele such as `<DEL>` has one base of `REF`, however long the deletion is.
   Chromosomes that the store does not have give a warning, and an error if it has none of them.
 - `#` begins a comment that ends with the line.
 - Parentheses can be nested 64 deep, and an expression can have 10,000 conditions with its definitions
@@ -139,7 +140,9 @@ So `frac(everyone, depth >= 20) >= 0.9` keeps alleles in regions that are covere
 ### Several VCFs of one person
 
 A person has at most one current callset per technology (`srs-wgs`, `srs-wes`, ..., as in `--modality`).
-Without a technology, the genotype is the one that Warptile resolves by its order of technologies. With
+Without a technology, the genotype is the one that Warptile resolves by its order of technologies: at
+each position the first technology that has a genotype there decides, also about alleles that only
+another one has. With
 one as the third argument, only callsets of this technology count, and samples without one have no call:
 
 `any("P1", carrier, srs-wgs) and not any("P1", carrier, srs-wes)`

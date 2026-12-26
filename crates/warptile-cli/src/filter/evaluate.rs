@@ -17,8 +17,6 @@ pub struct StoredCounts {
     pub ac: u64,
     pub an: u64,
     pub carriers: u64,
-    pub hets: u64,
-    pub homs: u64,
 }
 
 /// What is known of an allele without its genotypes. Only what the expression asks for is read.
@@ -29,6 +27,8 @@ pub trait SiteValues {
     fn reference(&self) -> &str;
     fn alternate(&self) -> &str;
     fn counts(&self) -> StoredCounts;
+    /// Samples with one of two copies, and samples with only this allele.
+    fn hets_and_homs(&self) -> (u64, u64);
     /// Mid-p value of the Hardy-Weinberg test; `NaN` if missing.
     fn hwe(&self) -> f64;
     /// Value of a numeric field of the annotation by its index; `NaN` if missing.
@@ -193,6 +193,17 @@ impl Filter {
         self.tests.iter().any(|test| test.condition.uses_gq())
     }
 
+    /// Whether the expression has `hets` or `homs`.
+    pub fn uses_hets_or_homs(&self) -> bool {
+        self.leaves.iter().any(|leaf| {
+            matches!(
+                leaf,
+                Leaf::Number(NumberField::Hets | NumberField::Homs, _)
+                    | Leaf::NumberMissing(NumberField::Hets | NumberField::Homs)
+            )
+        })
+    }
+
     /// Where selected alleles can be, or `None` if anywhere. An allele that no region
     /// [admits](Region::admits) is never selected, and the expression is not unknown for it.
     pub fn regions(&self) -> Option<Vec<Region>> {
@@ -323,8 +334,8 @@ impl NumberField {
                 float(counts.ac) / float(counts.an)
             }
             Self::Carriers => float(site.counts().carriers),
-            Self::Hets => float(site.counts().hets),
-            Self::Homs => float(site.counts().homs),
+            Self::Hets => float(site.hets_and_homs().0),
+            Self::Homs => float(site.hets_and_homs().1),
             Self::Hwe => site.hwe(),
         }
     }
