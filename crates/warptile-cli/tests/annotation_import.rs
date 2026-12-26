@@ -283,6 +283,26 @@ fn wrong_input_is_refused() {
     store.error("query", &query);
 }
 
+/// gnomAD names the field `vep`, and does not escape the commas of LOFTEE.
+#[test]
+fn annotation_of_gnomad_is_read() {
+    let store = Store::new();
+    let path = store.write(
+        "gnomad.vcf",
+        "##fileformat=VCFv4.2\n##INFO=<ID=vep,Number=.,Type=String,Description=\"Consequence \
+         annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene|LoF|LoF_info\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         chr1\t100\t.\tA\tG,T\t.\t.\tvep=G|splice_donor_variant|HIGH|G1|E1|HC|INTRON_SIZE:9,\
+         PERCENTILE:0.5,T|missense_variant|MODERATE|G1|E1||,G|intron_variant|MODIFIER|G2|E2||\n",
+    );
+    let done = store.run("annotate", &["--input", &path]);
+    assert_eq!(done["alleles_annotated"], 2);
+    let rows = store.table("chr1", "default");
+    let has = |start: &str| rows.iter().any(|r| r.starts_with(start));
+    assert!(has("100 A G G1,G2 E1,E2 HIGH,MODIFIER HC,."), "{rows:?}");
+    assert!(has("100 A T G1 E1 MODERATE ."), "{rows:?}");
+}
+
 #[test]
 fn output_of_vep_rs_is_read() {
     let store = Store {

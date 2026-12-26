@@ -26,6 +26,7 @@ use std::sync::{Arc, RwLock};
 use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
+use rayon::prelude::*;
 use warptile_capsule::format::{MODE_FLAG_ENCRYPTED, MODE_FLAG_RAW_SECTIONS};
 use warptile_core::wire::{MAGIC_WARP_V1, MAGIC_WARPENC_V1, WireCursor, WireWriter, verify_crc32};
 use warptile_core::{BlobPackId, ByteLen, ByteOffset, CAPSULES_PER_BLOB_PACK, CoreError};
@@ -42,6 +43,8 @@ pub const MAGIC_BLOB_PACK_V2: [u8; 8] = *b"WPBL\x02\x00\x00\x00";
 pub const MIN_DICT_PACK_CAPSULES: usize = 8;
 /// Target Zstd dictionary size (`32 KiB`) trained per plaintext `.blob` pack.
 pub const BLOB_DICT_TARGET_BYTES: usize = 32 * 1024;
+/// Capsules of a pack that a thread compresses at least.
+const SLOTS_PER_THREAD: usize = 8;
 /// Minimum Zstd dictionary size (`1 KiB`) requested when packing smaller capsule batches.
 const BLOB_DICT_MIN_BYTES: usize = 1024;
 /// Fixed dictionary header length (`dict_len: u32` + `dict_crc32: u32`).
@@ -121,23 +124,23 @@ pub(crate) fn try_build_dict_pack(
         return Ok(None);
     }
 
-    let Ok(mut compressor) = zstd::bulk::Compressor::with_dictionary(DICT_ZSTD_LEVEL, &dict) else {
+    // Capsules of a large file are long enough to compress them at the same time.
+    let compressed: Result<Vec<Option<Vec<u8>>>, CoreError> = slices
+        .par_iter()
+        .with_min_len(SLOTS_PER_THREAD)
+        .map_init(
+            || zstd::bulk::Compressor::with_dictionary(DICT_ZSTD_LEVEL, &dict).ok(),
+            |compressor, plain| {
+                let raw_len = len_u32(plain.len(), "capsule raw length")?;
+                let packed = compressor.as_mut().and_then(|c| c.compress(plain).ok());
+                Ok(packed.map(|packed| [raw_len.to_le_bytes().as_slice(), &packed].concat()))
+            },
+        )
+        .collect();
+    let Some(compressed_slots) = compressed?.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
-
-    let mut compressed_slots: Vec<Vec<u8>> = Vec::with_capacity(slices.len());
-    let mut compressed_slots_total: usize = 0;
-    for &plain in slices {
-        let raw_len = len_u32(plain.len(), "capsule raw length")?;
-        let Ok(zstd_bytes) = compressor.compress(plain) else {
-            return Ok(None);
-        };
-        let mut slot_payload = Vec::with_capacity(4_usize.saturating_add(zstd_bytes.len()));
-        slot_payload.extend_from_slice(&raw_len.to_le_bytes());
-        slot_payload.extend_from_slice(&zstd_bytes);
-        compressed_slots_total = compressed_slots_total.saturating_add(slot_payload.len());
-        compressed_slots.push(slot_payload);
-    }
+    let compressed_slots_total: usize = compressed_slots.iter().map(Vec::len).sum();
 
     let v2_total = u128::try_from(BLOB_DICT_HEADER_LEN)
         .unwrap_or(u128::MAX)

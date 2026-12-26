@@ -30,6 +30,35 @@ fn assert_blocks_cover(streamed: &[ReferenceBlockInterval], exact: &[ReferenceBl
     }
 }
 
+/// Capsules are the same if their parts go to a temporary file after every window, and records are
+/// packed after every batch of lines.
+fn assert_same_with_file(
+    path: &Path,
+    config: StreamingBulkConfig,
+    expected: &[StreamedCapsule],
+) -> Result<(), CoreError> {
+    let (mut headers, mut contigs) = (HeaderTemplateStore::new(), ContigRegistry::new());
+    let config = StreamingBulkConfig {
+        max_held_bytes: 0,
+        max_open_records: 0,
+        ..config
+    };
+    let (rest, mut held) = stream_vcf_bulk(
+        path,
+        &VcfIngestOptions::default(),
+        &mut headers,
+        &mut contigs,
+        None,
+        config,
+        path.parent().unwrap_or(path),
+        |_| Ok(()),
+    )?;
+    assert_eq!(rest.capsules, []);
+    assert_eq!(held.next_capsules(None)?, expected);
+    assert_eq!(held.next_capsules(None)?, []);
+    Ok(())
+}
+
 #[tokio::test]
 async fn streaming_vcf_and_bgzf_match_monolithic_bulk_exactly() -> Result<(), CoreError> {
     let vcf = concat!(
@@ -81,6 +110,7 @@ async fn streaming_vcf_and_bgzf_match_monolithic_bulk_exactly() -> Result<(), Co
             Ok(())
         })?;
         assert!(out.chunks_emitted >= 4 && out.unique_sites.len() == 9);
+        assert_same_with_file(path, scfg, &out.capsules)?;
         for (streamed, expected) in out.capsules.iter().zip(&mono_data) {
             let reader = WarpCapsuleReader::open(&streamed.capsule_bytes, None)?;
             assert_eq!(reader.header().is_raw_sections(), raw_pack);

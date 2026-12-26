@@ -287,6 +287,14 @@ Commands that report `AN` or hom-ref genotypes, and commands that add data, warn
 JSON status has the `policy` used and `ingest_rules_version`, the lowest version among the active
 callsets (`0` for older releases).
 
+### What `--bulk-load` does not keep
+
+Use `ingest --bulk-load` for files with many samples: the default import takes far longer and stores much more.
+In every profile it leaves out `INFO`, and of plain hom-ref calls `DP` and the exact `GQ` (a band remains, and
+`AD` if 2 or more reads show the allele). Of calls with an allele, `clinical-dual` keeps `GT`, `GQ`, `DP`, `AD`,
+`PL`, phase sets and `VAF`, but no other fields, such as `SB`, `FT` or a caller's own. The default import into
+`clinical-dual` keeps all of them.
+
 ### Erasing a subject (`delete --shred-subject`)
 
 - The subject's genotypes, capsules, key, sample name and annotations of its private alleles are
@@ -316,7 +324,7 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
   The other output formats do not state `REF` and `ALT` and are refused. Files can be compressed with
   `gzip` or `bgzip`. Imports of the test output of vep-rs equal its `JSON` in effects, impact and LOFTEE
   confidence for all alleles compared.
-- Reads VEP `CSQ`, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
+- Reads VEP `CSQ`, the field `vep` of gnomAD, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
 - Effects and numbers are kept per allele and gene, so a loss-of-function effect or score in one gene never
   counts for its neighbour. If genes differ, tables separate their numbers by `;` in the order of `GENE`.

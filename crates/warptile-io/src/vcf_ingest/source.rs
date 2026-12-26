@@ -1,24 +1,17 @@
 //! Bounded readers turning `VCF`, `BGZF` `VCF`, and `BCF` input into batches of `VCF` data lines,
 //! so every format goes through the same parser and the same validation.
 
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::path::Path;
 
 use flate2::bufread::MultiGzDecoder;
-use noodles::vcf::variant::RecordBuf;
-use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
-use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
-use noodles::vcf::variant::record_buf::info::field::value::Array as InfoArray;
-use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
-use noodles::vcf::variant::record_buf::samples::sample::value::Array as SampleArray;
-use noodles::vcf::variant::record_buf::samples::sample::value::Genotype;
 use noodles::{bcf, bgzf, vcf};
 use warptile_core::CoreError;
 
 use super::MAX_VCF_HEADER_BYTES;
+use super::bcf_records::BcfRecords;
 use super::io_helpers::{read_bcf_header_with_raw, read_bounded_header_string};
 
 /// Number of data lines batched per `rayon` parallel dispatch, unless they are long.
@@ -28,7 +21,7 @@ const LINE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Longest accepted `VCF` line or `BCF` record (`1 GiB`, about 10 million genotype columns).
 /// Buffers grow with the bytes actually read, so a forged length does not allocate this much.
-const MAX_RECORD_BYTES: u64 = 1024 * 1024 * 1024;
+pub(super) const MAX_RECORD_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The empty `BGZF` block that marks a complete file.
 const BGZF_EOF: [u8; 28] = [
@@ -91,7 +84,7 @@ pub(super) struct VariantSource<'r> {
 
 enum Body<'r> {
     Text(Box<dyn BufRead + Send + 'r>),
-    Bcf(Box<dyn Read + Send + 'r>),
+    Bcf(BcfRecords<'r>),
 }
 
 impl<'r> VariantSource<'r> {
@@ -156,7 +149,7 @@ impl<'r> VariantSource<'r> {
         Ok(Self {
             raw_header,
             header,
-            body: Body::Bcf(Box::new(bcf_reader.into_inner())),
+            body: Body::Bcf(BcfRecords::new(Box::new(bcf_reader.into_inner()))),
             number: 0,
             pending: None,
         })
@@ -217,7 +210,7 @@ impl<'r> VariantSource<'r> {
             slot.number = self.number;
             let more = match &mut self.body {
                 Body::Text(reader) => read_text_line(reader, &mut slot.text),
-                Body::Bcf(reader) => read_bcf_line(reader, &self.header, &mut slot.text),
+                Body::Bcf(records) => records.next_line(&self.header, &mut slot.text),
             }
             .map_err(|e| at_line(e, unit, self.number))?;
             if !more {
@@ -312,206 +305,6 @@ fn newline_end(bytes: &[u8]) -> Option<usize> {
     let skipped = skipped.count() * 64;
     let at = bytes.get(skipped..)?.iter().position(|b| *b == b'\n')?;
     Some(skipped + at + 1)
-}
-
-/// Reads one `BCF` record and renders it as a `VCF` line.
-fn read_bcf_line(
-    reader: &mut dyn Read,
-    header: &vcf::Header,
-    line: &mut String,
-) -> Result<bool, CoreError> {
-    let io_err = |e: std::io::Error| CoreError::Codec(format!("cannot read record: {e}"));
-    let mut bytes = Vec::new();
-    reader.take(8).read_to_end(&mut bytes).map_err(io_err)?;
-    if bytes.is_empty() {
-        return Ok(false);
-    }
-    let truncated = || CoreError::Codec("record is truncated".to_owned());
-    let word = |at: usize| {
-        bytes
-            .get(at..at.saturating_add(4))
-            .and_then(|b| b.try_into().ok())
-            .map(u32::from_le_bytes)
-            .map(u64::from)
-            .ok_or_else(truncated)
-    };
-    let body_len = word(0)?.saturating_add(word(4)?);
-    if body_len > MAX_RECORD_BYTES {
-        return Err(CoreError::Codec(format!(
-            "record length {body_len} exceeds {MAX_RECORD_BYTES} bytes"
-        )));
-    }
-    let got = reader
-        .take(body_len)
-        .read_to_end(&mut bytes)
-        .map_err(io_err)?;
-    if u64::try_from(got).unwrap_or(0) != body_len {
-        return Err(truncated());
-    }
-    let mut record = RecordBuf::default();
-    bcf::io::Reader::from(bytes.as_slice())
-        .read_record_buf(header, &mut record)
-        .map_err(|e| CoreError::Codec(format!("malformed record: {e}")))?;
-    render_record(&record, line);
-    Ok(true)
-}
-
-fn render_record(record: &RecordBuf, out: &mut String) {
-    out.push_str(record.reference_sequence_name());
-    let pos = record.variant_start().map_or(0, usize::from);
-    let _ = write!(out, "\t{pos}\t");
-    push_joined(out, record.ids().as_ref().iter(), ';', |o, id| {
-        o.push_str(id);
-    });
-    out.push('\t');
-    out.push_str(record.reference_bases());
-    out.push('\t');
-    push_joined(
-        out,
-        record.alternate_bases().as_ref().iter(),
-        ',',
-        |o, alt| o.push_str(alt.as_deref().unwrap_or(".")),
-    );
-    out.push('\t');
-    if let Some(q) = record.quality_score() {
-        let _ = write!(out, "{q}");
-    } else {
-        out.push('.');
-    }
-    out.push('\t');
-    push_joined(out, record.filters().as_ref().iter(), ';', |o, f| {
-        o.push_str(f);
-    });
-    out.push('\t');
-    let info = record.info();
-    push_joined(
-        out,
-        info.keys().zip(info.values()),
-        ';',
-        |o, (key, value)| {
-            o.push_str(key);
-            match value {
-                Some(InfoValue::Flag) => {}
-                Some(v) => {
-                    o.push('=');
-                    push_info_value(o, v);
-                }
-                None => o.push_str("=."),
-            }
-        },
-    );
-    let samples = record.samples();
-    if samples.keys().as_ref().is_empty() {
-        return;
-    }
-    out.push('\t');
-    push_joined(out, samples.keys().as_ref().iter(), ':', |o, k| {
-        o.push_str(k);
-    });
-    for sample in samples.values() {
-        out.push('\t');
-        push_joined(out, sample.values().iter(), ':', |o, v| match v {
-            Some(v) => push_sample_value(o, v),
-            None => o.push('.'),
-        });
-    }
-}
-
-/// Appends `items` separated by `sep`, or `.` when there are none.
-fn push_joined<T>(
-    out: &mut String,
-    items: impl Iterator<Item = T>,
-    sep: char,
-    mut push: impl FnMut(&mut String, T),
-) {
-    let mut empty = true;
-    for item in items {
-        if !empty {
-            out.push(sep);
-        }
-        empty = false;
-        push(out, item);
-    }
-    if empty {
-        out.push('.');
-    }
-}
-
-fn push_opt<T: std::fmt::Display>(out: &mut String, v: Option<&T>) {
-    match v {
-        Some(v) => {
-            let _ = write!(out, "{v}");
-        }
-        None => out.push('.'),
-    }
-}
-
-/// Appends text, escaping `sep` and the characters that would end the column.
-fn push_text(out: &mut String, text: &str, sep: char) {
-    for c in text.chars() {
-        if c == sep || c.is_ascii_control() {
-            let _ = write!(out, "%{:02X}", u32::from(c));
-        } else {
-            out.push(c);
-        }
-    }
-}
-
-fn push_info_value(out: &mut String, value: &InfoValue) {
-    match value {
-        InfoValue::Integer(n) => push_opt(out, Some(n)),
-        InfoValue::Float(f) => push_opt(out, Some(f)),
-        InfoValue::Flag => {}
-        InfoValue::Character(c) => push_text(out, c.encode_utf8(&mut [0; 4]), ';'),
-        InfoValue::String(s) => push_text(out, s, ';'),
-        InfoValue::Array(InfoArray::Integer(xs)) => {
-            push_joined(out, xs.iter(), ',', |o, v| push_opt(o, v.as_ref()));
-        }
-        InfoValue::Array(InfoArray::Float(xs)) => {
-            push_joined(out, xs.iter(), ',', |o, v| push_opt(o, v.as_ref()));
-        }
-        InfoValue::Array(InfoArray::Character(xs)) => {
-            push_joined(out, xs.iter(), ',', |o, v| push_opt(o, v.as_ref()));
-        }
-        InfoValue::Array(InfoArray::String(xs)) => push_joined(out, xs.iter(), ',', |o, v| {
-            push_text(o, v.as_deref().unwrap_or("."), ';');
-        }),
-    }
-}
-
-fn push_sample_value(out: &mut String, value: &SampleValue) {
-    match value {
-        SampleValue::Integer(n) => push_opt(out, Some(n)),
-        SampleValue::Float(f) => push_opt(out, Some(f)),
-        SampleValue::Character(c) => push_text(out, c.encode_utf8(&mut [0; 4]), ':'),
-        SampleValue::String(s) => push_text(out, s, ':'),
-        SampleValue::Genotype(gt) => push_genotype(out, gt),
-        SampleValue::Array(SampleArray::Integer(xs)) => {
-            push_joined(out, xs.iter(), ',', |o, v| push_opt(o, v.as_ref()));
-        }
-        SampleValue::Array(SampleArray::Float(xs)) => {
-            push_joined(out, xs.iter(), ',', |o, v| push_opt(o, v.as_ref()));
-        }
-        SampleValue::Array(SampleArray::Character(xs)) => {
-            push_joined(out, xs.iter(), ',', |o, v| push_opt(o, v.as_ref()));
-        }
-        SampleValue::Array(SampleArray::String(xs)) => push_joined(out, xs.iter(), ',', |o, v| {
-            push_text(o, v.as_deref().unwrap_or("."), ':');
-        }),
-    }
-}
-
-fn push_genotype(out: &mut String, gt: &Genotype) {
-    for (i, allele) in gt.as_ref().iter().enumerate() {
-        if i > 0 {
-            out.push(if allele.phasing() == Phasing::Phased {
-                '|'
-            } else {
-                '/'
-            });
-        }
-        push_opt(out, allele.position().as_ref());
-    }
 }
 
 /// First bytes of a `gzip` member, with which `BGZF` starts too.

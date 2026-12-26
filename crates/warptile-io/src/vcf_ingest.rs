@@ -1,6 +1,8 @@
 //! `noodles` `VCFv4.2`–`v4.5` / `GVCF` / `BCFv2.2` ingestion into immutable `.warp` capsules
 //! and [`WarptileEngine`] submissions.
 
+mod bcf_records;
+mod bcf_samples;
 mod bulk;
 mod bulk_chunks;
 mod bulk_fast_alt;
@@ -15,6 +17,7 @@ mod columns;
 mod columns_phase;
 mod fields;
 mod gt_cells;
+mod held_capsules;
 mod io_helpers;
 mod notes;
 mod own_calls;
@@ -29,7 +32,8 @@ mod sv;
 
 pub use self::bulk_stream::{
     StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput,
-    WindowFactChunk, stream_vcf_bulk_collapsing, stream_vcf_reader_bulk_collapsing,
+    WindowFactChunk, stream_vcf_bulk, stream_vcf_bulk_collapsing,
+    stream_vcf_reader_bulk_collapsing,
 };
 pub use self::collapse::collapse_hom_ref_blocks;
 pub use self::notes::IngestNotes;
@@ -37,6 +41,7 @@ pub(crate) use self::record::ploidy_exception;
 pub use self::source::open_text;
 pub use self::spool::{SpooledCallsets, spool_vcf_or_bcf_path};
 pub(crate) use self::sv::{compute_linear_allele_flags, normalize_alt_bytes};
+pub use held_capsules::HeldCapsules;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Cursor, Read};

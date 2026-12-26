@@ -10,21 +10,48 @@ use rayon::prelude::*;
 use warptile_catalog::{
     ColumnarWindow, Fact, OwnFact, StarFact, cut_stars_at_no_calls, settle_phase, split_by_window,
 };
-use warptile_core::{CoreError, SubjectStripeId, WindowId};
+use warptile_core::{CoreError, SpanningDeletionInterval, SubjectStripeId, WindowId};
 
 use super::super::bulk::{LineContext, ParsedLine, process_batch};
 use super::super::bulk_stream_types::WindowFactChunk;
-use super::super::columns::{
-    ListedWindow, TransposedWindow, can_transpose, crossing_deletions, transpose,
-};
+use super::super::columns::{ListedWindow, TransposedWindow, can_transpose, transpose};
 use super::super::own_calls::COMPLETE;
 use super::super::sample_slots::SampleSlots;
+use super::super::sv::{called_ploidy, compute_spanning_deletion};
 use super::StreamChunkState;
 
 /// Listed cells and lines queued before the waiting windows are transposed.
 const MAX_QUEUED_CELLS: usize = 3_000_000;
 /// Number of windows transposed at once.
 const MAX_QUEUED_WINDOWS: usize = 16;
+
+/// Deletions of `lines` that reach beyond `window`, one interval per carrier.
+fn crossing_deletions(
+    lines: &[ParsedLine<'_>],
+    window: WindowId,
+) -> Result<Vec<(u32, SpanningDeletionInterval)>, CoreError> {
+    let mut out = Vec::new();
+    for line in lines {
+        for alt in &line.site.precomputed_alts {
+            let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) else {
+                continue;
+            };
+            if u64::from(span.end_0based_excl) <= window.end_pos_0based() {
+                continue;
+            }
+            for cell in line.listed_cells().unwrap_or(&[]) {
+                let gt = super::super::bulk_parse::parse_gt_str(cell.text())?;
+                if gt.alt_dosage_for(alt.alt_idx_1based) > 0 {
+                    let mut span = span;
+                    span.is_hom = gt.is_hom_alt(alt.alt_idx_1based);
+                    span.called_ploidy = called_ploidy(&line.site, gt.called_ploidy());
+                    out.push((cell.sample, span));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
 
 type FactMap = BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>;
 

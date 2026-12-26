@@ -14,7 +14,7 @@ use warptile_catalog::{
 };
 use warptile_core::{
     AlleleFlags, AlleleUidHashMap, AlleleUidHashSet, CallabilityBand, CoreError, GlobalSubjectId,
-    ModalitySlot, SpanningDeletionInterval, SubjectStripeId, WindowId,
+    ModalitySlot, SubjectStripeId, WindowId,
 };
 
 use super::bulk::{LineContext, ParsedLine, process_one_sample};
@@ -22,6 +22,7 @@ use super::bulk_chunks::{SampleChunkBuffer, drain_sample_chunk};
 use super::bulk_runs::CallabilityRun;
 use super::columns_phase::add_phase;
 use super::gt_cells::{GtCell, GtKind};
+use super::held_capsules::HeldParts;
 use super::sample_slots::SampleSlots;
 use super::site::PrecomputedAlt;
 use super::sv::{called_ploidy, compute_spanning_deletion};
@@ -59,34 +60,6 @@ pub(super) fn can_transpose(lines: &[ParsedLine<'_>], window: WindowId) -> bool 
                 .iter()
                 .all(|a| seen.insert(a.allele_uid))
     })
-}
-
-/// Deletions of `lines` that reach beyond `window`, one interval per carrier.
-pub(super) fn crossing_deletions(
-    lines: &[ParsedLine<'_>],
-    window: WindowId,
-) -> Result<Vec<(u32, SpanningDeletionInterval)>, CoreError> {
-    let mut out = Vec::new();
-    for line in lines {
-        for alt in &line.site.precomputed_alts {
-            let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) else {
-                continue;
-            };
-            if u64::from(span.end_0based_excl) <= window.end_pos_0based() {
-                continue;
-            }
-            for cell in line.listed_cells().unwrap_or(&[]) {
-                let gt = super::bulk_parse::parse_gt_str(cell.text())?;
-                if gt.alt_dosage_for(alt.alt_idx_1based) > 0 {
-                    let mut span = span;
-                    span.is_hom = gt.is_hom_alt(alt.alt_idx_1based);
-                    span.called_ploidy = called_ploidy(&line.site, gt.called_ploidy());
-                    out.push((cell.sample, span));
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Sorted positions the lines of a window say something about.
@@ -607,8 +580,15 @@ fn replay(
     process_one_sample(lines, ctx, index, &mut capsule, &mut run)?;
     let mut unused = SampleChunkBuffer::default();
     let min_dp = ctx.options.min_dp;
-    let (_, records, blocks, facts) =
-        drain_sample_chunk(&mut capsule, &mut unused, min_dp, None, false, true)?;
+    let (_, records, blocks, facts) = drain_sample_chunk(
+        &mut capsule,
+        &mut unused,
+        &mut HeldParts::default(),
+        min_dp,
+        None,
+        false,
+        true,
+    )?;
     Ok(Replayed {
         records,
         blocks,

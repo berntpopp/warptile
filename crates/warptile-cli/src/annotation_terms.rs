@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 /// What the meta-information lines of a `VCF` define.
 #[derive(Default)]
 pub struct Definitions {
-    /// `INFO` key and entry fields of `CSQ` or `ANN`.
+    /// `INFO` key and entry fields of `CSQ`, of `vep`, as gnomAD names it, or of `ANN`.
     pub transcripts: Option<(&'static str, Vec<String>)>,
     /// `Number` of each `INFO` field.
     pub info: BTreeMap<String, String>,
@@ -37,6 +37,11 @@ impl Definitions {
             && let Some((_, format)) = info.split_once("Format:")
         {
             self.transcripts = Some(("CSQ", names(format)));
+        } else if id == "vep"
+            && !matches!(self.transcripts, Some(("CSQ", _)))
+            && let Some((_, format)) = info.split_once("Format:")
+        {
+            self.transcripts = Some(("vep", names(format)));
         } else if id == "ANN"
             && self.transcripts.is_none()
             && let Some((_, format)) = info.split_once('\'')
@@ -44,6 +49,39 @@ impl Definitions {
             self.transcripts = Some(("ANN", names(format)));
         }
     }
+}
+
+/// Entries of a transcript field, which have `fields` fields each. In files such as those of gnomAD,
+/// LOFTEE's fields contain commas too, which do not end the entry.
+pub fn entries(text: &str, fields: usize) -> Vec<Vec<&str>> {
+    let plain = || text.split(',').filter(|t| !t.is_empty());
+    let count = |entry: &str| {
+        entry
+            .bytes()
+            .filter(|b| *b == b'|')
+            .count()
+            .saturating_add(1)
+    };
+    if plain().all(|entry| count(entry) == fields) {
+        return plain().map(|entry| entry.split('|').collect()).collect();
+    }
+    let mut joined = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        // The last comma before the entry has too many fields ends it.
+        let ends = rest.match_indices(',').map(|(at, _)| at);
+        let end = ends
+            .chain([rest.len()])
+            .take_while(|end| rest.get(..*end).is_some_and(|e| count(e) <= fields))
+            .last();
+        let entry = end.and_then(|end| rest.get(..end));
+        let Some(entry) = entry.filter(|e| count(e) == fields) else {
+            return plain().map(|entry| entry.split('|').collect()).collect();
+        };
+        joined.push(entry.split('|').collect());
+        rest = rest.get(entry.len().saturating_add(1)..).unwrap_or("");
+    }
+    joined
 }
 
 /// Where a text stands.
@@ -276,6 +314,25 @@ mod tests {
         assert_eq!(vep_numbers(&["G", "T", "*", "A"], Some(4)), [1, 2, 3, 4]);
         assert_eq!(vep_numbers(&["G", "g", "T", "G"], Some(2)), [1, 1, 2, 1]);
         assert_eq!(vep_numbers(&["T", "T", "AG"], Some(3)), [1, 2, 3]);
+    }
+
+    #[test]
+    fn commas_within_fields_do_not_end_an_entry() {
+        let joined = |text| {
+            let entries = entries(text, 3).into_iter();
+            entries.map(|e| e.join("|")).collect::<Vec<_>>()
+        };
+        assert_eq!(joined("A|x|y,T||"), ["A|x|y", "T||"]);
+        assert_eq!(joined("A|x:1,z|y,T||"), ["A|x:1,z|y", "T||"]);
+        assert_eq!(
+            joined("A|x|y,z,T|a,b,c|,G||"),
+            ["A|x|y,z", "T|a,b,c|", "G||"]
+        );
+        assert_eq!(joined("A|x|y,z"), ["A|x|y,z"]);
+        assert_eq!(joined(""), Vec::<String>::new());
+        // Entries with another number of fields than the header says are taken as they are.
+        assert_eq!(joined("A|x,T|y"), ["A|x", "T|y"]);
+        assert_eq!(joined("A|x|y|z,T|y|z|a"), ["A|x|y|z", "T|y|z|a"]);
     }
 
     fn terms(name: &str, origin: Origin, text: &str) -> Vec<String> {
