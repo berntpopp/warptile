@@ -11,7 +11,7 @@ Fault injection (seeded):
   --fail-rate P   answer 503 without applying the request
   --lose-rate P   apply a write, then answer 503 (a lost acknowledgement)
 
-GET /_stats returns request counters as JSON, GET /_objects object sizes.
+GET /_stats returns numbers of requests and bytes as JSON, GET /_objects object sizes.
 GET /_copy?from=PREFIX&to=PREFIX copies objects,
 GET /_grep?text=TEXT names those that contain a text.
 """
@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 from xml.sax.saxutils import escape
 
-LOCK = threading.Lock()
+LOCK = threading.RLock()
 OBJECTS = {}  # (bucket, key) -> (bytes, generation, mtime, metadata headers)
 UPLOADS = {}  # upload id -> (bucket, key, {part number: bytes})
 STATS = {}
@@ -41,8 +41,8 @@ def etag(data):
     return '"%s"' % hashlib.md5(data).hexdigest()
 
 
-def count(name):
-    STATS[name] = STATS.get(name, 0) + 1
+def count(name, by=1):
+    STATS[name] = STATS.get(name, 0) + by
 
 
 def store(bucket, key, data, meta=None):
@@ -65,6 +65,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body) if length is None else length))
         self.end_headers()
         if self.command != "HEAD":
+            if not self.path.startswith("/_"):
+                with LOCK:
+                    count("sent_bytes", len(body))
             self.wfile.write(body)
 
     def error(self, status, code):
@@ -104,6 +107,7 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(ARGS.latency_ms / 1000)
         with LOCK:
             count(self.command)
+            count("received_bytes", len(body))
             write = self.command != "GET" and self.command != "HEAD"
             draw = RNG.random()
             if draw < ARGS.fail_rate:
