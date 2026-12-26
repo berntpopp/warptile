@@ -123,7 +123,9 @@ impl WarptileEngine {
                     }
                     continue;
                 };
-                loaded.load_exact_quality()?;
+                if request.min_gq > 0 {
+                    loaded.load_exact_quality()?;
+                }
                 let persons = Persons {
                     wanted: request.persons.as_ref(),
                     watched: Watched::new(parents, loaded.words),

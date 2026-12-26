@@ -1,7 +1,7 @@
 # Filter language, version 1
 
-One expression selects alleles, in every command that has `--where` (`query`, `export`, `gwas` and
-`gene-test`):
+One expression selects alleles, in every command that has `--where` (`query`, `export`, `gwas`,
+`gene-test` and `compound-het`):
 
 ```
 gene in (PKD1, PKD2) and impact >= MODERATE and rare(gnomADe_AF, 0.001)

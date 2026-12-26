@@ -159,6 +159,7 @@ command fails when `--store` does not exist.
 | `callsets` | List the callsets: person, technology, status, and since this release the name, SHA-256, date and `--label` of the file each was read from. Choose the current one (`--use`, `--use-label`, `--set-aside`) or compare two (`--compare`) |
 | `regions` | Add, remove or list named sets of regions from `BED` files, for `in_bed(NAME)` in filters |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
+| `compound-het` | Finds persons with two selected alleles of a gene on different copies of the chromosome, by genotype, parents or phase; [definitions](docs/spec/compound-het.md) |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
@@ -252,7 +253,7 @@ warptile delete --store "$STORE" --callset-id 1                 # erases the ver
   but with rounded `GQ` and `DP`; somatic and mitochondrial ones cannot, as they lack fractions.
 - Sites without a carrier are listed if a file of a current callset has them. If more than 64 files
   would have to be read to decide this, such sites stay listed with `AC=0`, with a warning.
-- Annotate again after a change brought new alleles. Erasing a version also erases annotations of
+- Run `annotate --refresh` after a change brought new alleles. Erasing a version also erases annotations of
   alleles that only callsets which are not current have.
 - Older releases refuse to open a store with kept callsets. They can again once none is left.
 
@@ -318,8 +319,10 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
 - Effects and numbers are kept per allele and gene, so a loss-of-function effect or score in one gene never
   counts for its neighbour. If genes differ, tables separate their numbers by `;` in the order of `GENE`.
-  Numbers imported by older versions are the largest of all genes; commands warn until they are imported
-  again. `--transcripts-with MANE_SELECT` leaves out other transcripts.
+  `--transcripts-with MANE_SELECT` leaves out other transcripts.
+- `annotate --refresh` repeats the last import of `--name` from the same files, which are checked by SHA-256.
+  Use it after adding samples, and for numbers of older versions, which are the largest of all genes:
+  commands that read them show the command to run.
 - A missing number stays `NA` and is never zero. Alleles that the input lacks are reported and shown as
   `NA`. `inspect` lists the annotations with the digest of each input and the annotator's versions.
 - `--text-fields CLIN_SIG,HGVSp` keeps text, per allele and gene. Lists such as
@@ -334,12 +337,13 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
 warptile query --store "$STORE" --where 'impact >= MODERATE and rare(gnomADe_AF, 0.001) and none(controls, hom)' --out hits.tsv
 warptile query --store "$STORE" --where 'any("CHILD", het) and none(parents, carrier and gq >= 20)' \
   --group 'parents=family == 7 and role == parent' --out new.tsv
+warptile compound-het --store "$STORE" --where 'impact >= HIGH' --pedigree family.ped --out persons.tsv
 warptile export --store "$STORE" --format vcf --where 'gene == PKD1 and af < 0.01' --output pkd1.vcf.gz
 warptile gene-test --store "$STORE" --traits status --case-control --where 'lof == HC or CADD_PHRED >= 25' --out genes.tsv
 ```
 
-- One language for `query`, `export`, `gwas` and `gene-test`: fields of the allele (`pos`, `type`, `af`,
-  `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
+- One language for `query`, `export`, `gwas`, `gene-test` and `compound-het`: fields of the allele (`pos`,
+  `type`, `af`, `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
   `annotate`), and genotypes of a person or group (`any`, `all`, `none`, `count`, `frac` of `carrier`, `het`,
   `hom`, `called`, `gq >= 20`, `depth >= 20`). `in_bed(NAME)` or `in_bed(@FILE)` keeps regions.
 - Groups come from the sample table (`warptile samples`): `cases`, `controls`, or any condition such as
