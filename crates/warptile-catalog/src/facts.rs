@@ -319,6 +319,16 @@ const fn partition_of(somatic: bool) -> PartitionKind {
 }
 
 impl Fact {
+    /// Allele that the fact is about, if it is one.
+    pub(crate) const fn allele_uid(&self) -> Option<AlleleUid> {
+        match self {
+            Self::Call(c) => Some(c.allele_uid),
+            Self::Witness(w) => Some(w.allele_uid),
+            Self::Own(o) => Some(o.allele_uid),
+            _ => None,
+        }
+    }
+
     /// Subject owning the fact.
     #[must_use]
     pub const fn subject(&self) -> GlobalSubjectId {

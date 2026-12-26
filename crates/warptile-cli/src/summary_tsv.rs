@@ -235,7 +235,8 @@ impl<'a> Table<'a> {
         };
         let annotated = |index: usize| annotated.get(index).copied().flatten();
         // Counts repeat, so each distinct set is formatted once.
-        let stored = engine.window_summary(window, region.class);
+        let (digest, alleles) = (sites.digest(), || sites.alleles());
+        let stored = engine.window_summary_of(window, region.class, digest, alleles);
         if let Err(e) = &stored {
             self.totals.unreadable_summaries += 1;
             debug!(
@@ -243,9 +244,7 @@ impl<'a> Table<'a> {
                 window.start_pos_0based()
             );
         }
-        if let Ok(Some(summary)) = stored
-            && summary.covers(sites.digest())
-        {
+        if let Ok(Some(summary)) = stored {
             let distinct = summary.distinct();
             let mut tails: Vec<Option<String>> = vec![None; distinct.len()];
             for (index, (site, &row)) in sites.labels()?.iter().zip(summary.rows()).enumerate() {

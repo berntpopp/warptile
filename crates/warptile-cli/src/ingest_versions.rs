@@ -15,7 +15,7 @@ use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_ingest::{ResolvedIngestParams, commit_scope_first};
 use crate::cmd_versions::plan_index_change;
-use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
+use crate::cmd_write::{has_callset_of, refresh_summaries_after_adding, sync_contig_ploidy_kinds};
 use crate::erasure::{PendingErasure, Switch};
 use crate::import_log::{ImportRecord, ImportedFile};
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_identifiers, register_samples};
@@ -103,6 +103,7 @@ pub async fn ingest(
             &args.resolution_pass,
         )?;
         sync_contig_ploidy_kinds(engine, meta);
+        let is_known = has_callset_of(engine, new.iter().map(|p| p.subject));
         let (erasure, mut tiles) = if engine.storage_profile().is_locus_only() {
             let file = import.sha256.as_deref();
             let (erasure, tiles) =
@@ -132,8 +133,8 @@ pub async fn ingest(
         engine.flush().await?;
         if let Some(erasure) = erasure {
             erasure.finish(&args.access, engine, meta).await?;
-            refresh_summaries(engine, meta).await;
         }
+        refresh_summaries_after_adding(engine, meta, is_known).await;
     }
     let stored = planned.iter().filter_map(|p| match steps.get(&p.callset) {
         Some(Step::Stored(id)) => Some(json!({

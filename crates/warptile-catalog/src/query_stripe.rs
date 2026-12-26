@@ -17,10 +17,11 @@ use warptile_stripe::{
 };
 
 use crate::analytics_group_reads::Witnesses;
+use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{CallFact, Fact, fold_facts, is_fact_live};
 use crate::manifest::StripeStateRef;
 use crate::model::SomaticHit;
-use crate::query::{QueryContext, collect_cold_somatic};
+use crate::query::{QueryContext, ScanSubjects, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
 use crate::query_overlay::{
@@ -225,6 +226,25 @@ fn load_section(
     }
 }
 
+/// Modalities of `request` in precedence order with their subjects to evaluate, if there are any.
+fn active_subjects(
+    ctx: QueryContext<'_>,
+    vector: &StripeMvccVector,
+    stripe: SubjectStripeId,
+    request: &ScanRequest,
+) -> Vec<(ModalitySlot, Bitmap)> {
+    let modalities = request.order.0.into_iter();
+    modalities
+        .filter(|m| request.only.is_none_or(|o| o == *m))
+        .map(|m| {
+            let mut active = vector.effective_active(m);
+            ctx.scanned.restrict(stripe, &mut active);
+            (m, active)
+        })
+        .filter(|(_, active)| !active.is_empty())
+        .collect()
+}
+
 /// All subjects except `excluded`.
 fn mask_without(excluded: &Bitmap, words: usize) -> Bits {
     let mut mask = Bits::new(words);
@@ -247,19 +267,15 @@ impl<'a> StripeScan<'a> {
         let Some(vector) = ctx.vectors.get(&stripe) else {
             return Ok(None);
         };
-        let modalities: Vec<(ModalitySlot, Bitmap)> = request
-            .order
-            .0
-            .into_iter()
-            .filter(|m| request.only.is_none_or(|o| o == *m))
-            .map(|m| (m, vector.effective_active(m)))
-            .filter(|(_, active)| !active.is_empty())
-            .collect();
+        let modalities = active_subjects(ctx, vector, stripe, request);
         let words = modalities.iter().map(|(_, active)| words_for(active));
         let words = words.max().unwrap_or(0);
         let min_band = ctx.policy.min_ref_band;
-        let hot_subjects = wal_subjects(window, ctx.wal.entries(window, stripe));
+        let mut hot_subjects = wal_subjects(window, ctx.wal.entries(window, stripe));
+        ctx.scanned.restrict(stripe, &mut hot_subjects);
         let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
+        let tile_ref =
+            tile_ref.filter(|_| !matches!(ctx.scanned, ScanSubjects::OnlyUncompacted(_)));
         let tile = tile_ref
             .map(|sref| load_tile(ctx, sref, !hot_subjects.is_empty()))
             .transpose()?;
@@ -287,7 +303,11 @@ impl<'a> StripeScan<'a> {
             };
             let mut facts =
                 fold_facts(base, window, ctx.wal.entries(window, stripe), request.phase);
-            facts.retain(|f| is_fact_live(f, Some(vector)));
+            facts.retain(|f| {
+                let is_scanned = matches!(f, Fact::Cover(_))
+                    || hot_subjects.contains(u32::from(f.subject().local_id().0));
+                is_scanned && is_fact_live(f, Some(vector))
+            });
             hot = Some(HotOverlay::new(
                 &facts,
                 words,

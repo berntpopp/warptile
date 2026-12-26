@@ -8,12 +8,13 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::io::Read as _;
+use std::io::{BufReader, Read as _};
 use std::sync::Arc;
 
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
+use rayon::prelude::*;
 use warptile_core::CoreError;
 use warptile_core::wire::{MAGIC_WAL_V1, WireCursor, WireWriter, verify_crc32};
 
@@ -25,6 +26,7 @@ use crate::frame::{
 use crate::memwal::{
     CallsetRegistration, RetireReason, ShardedMemWal, WalEntry, WalRecord, WalSegmentRef,
 };
+use crate::memwal_fast_entry::read_delta;
 
 /// Magic of binary Zstd `.wal` segments.
 pub const MAGIC_WAL_V2: [u8; 8] = *b"WWAL\x02\x00\x00\x00";
@@ -94,19 +96,22 @@ pub(crate) async fn fetch_segments(
         MAX_CONCURRENT_IO,
         |(idx, seg)| async move {
             let raw = crate::engine_recover::fetch(store, &seg.object_key).await?;
-            let (segment_id, entries) = decode_segment(&raw)?;
-            if segment_id != seg.segment_id {
-                return Err(CoreError::Codec(format!(
-                    "WAL segment object {} declares id {segment_id}",
-                    seg.object_key
-                )));
-            }
-            Ok((idx, entries))
+            Ok((idx, seg, raw))
         },
     )
     .await?;
-    loaded.sort_unstable_by_key(|(idx, _)| *idx);
-    Ok(loaded.into_iter().map(|(_, entries)| entries).collect())
+    loaded.sort_unstable_by_key(|(idx, _, _)| *idx);
+    let decode = |(_, seg, raw): &(usize, &WalSegmentRef, bytes::Bytes)| {
+        let (segment_id, entries) = decode_segment(raw)?;
+        if segment_id != seg.segment_id {
+            return Err(CoreError::Codec(format!(
+                "WAL segment object {} declares id {segment_id}",
+                seg.object_key
+            )));
+        }
+        Ok(entries)
+    };
+    loaded.par_iter().map(decode).collect()
 }
 
 impl ShardedMemWal {
@@ -208,11 +213,14 @@ impl ShardedMemWal {
                     return Ok(None);
                 }
             }
-            let object_key = meta.location.as_ref().to_owned();
             let raw = async { store.get(&meta.location).await?.bytes().await }
                 .await
                 .map_err(|e| read_err(&e))?;
-            let (segment_id, entries) = decode_segment(&raw)?;
+            Ok(Some((meta, raw)))
+        })
+        .await?;
+        let decode = |(meta, raw): &(object_store::ObjectMeta, bytes::Bytes)| {
+            let (segment_id, entries) = decode_segment(raw)?;
             let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
                 return Ok(None);
             };
@@ -221,7 +229,7 @@ impl ShardedMemWal {
             }
             let seg_ref = WalSegmentRef {
                 segment_id,
-                object_key,
+                object_key: meta.location.as_ref().to_owned(),
                 first_lsn: first.lsn,
                 last_lsn: last.lsn,
                 entry_count: len_u32(entries.len(), "recovered WAL entry count")?,
@@ -229,9 +237,11 @@ impl ShardedMemWal {
                 byte_len: meta.size,
             };
             Ok(Some((seg_ref, entries)))
-        })
-        .await?;
-        let mut found: Vec<_> = fetched.into_iter().flatten().collect();
+        };
+        let fetched: Vec<_> = fetched.into_iter().flatten().collect();
+        let decoded = fetched.par_iter().map(decode);
+        let decoded = decoded.collect::<Result<Vec<_>, CoreError>>()?;
+        let mut found: Vec<_> = decoded.into_iter().flatten().collect();
         found.sort_by_key(|(s, _)| (s.first_lsn, s.segment_id));
         Ok(found)
     }
@@ -362,7 +372,7 @@ fn read_v1_entry(cur: &mut WireCursor<'_>) -> Result<WalEntry, CoreError> {
 /// Decompresses a V2 body entry by entry, so that a damaged segment cannot demand more memory than
 /// its entries may take.
 struct BodyReader<'a> {
-    zstd: zstd::stream::read::Decoder<'a, std::io::BufReader<&'a [u8]>>,
+    zstd: BufReader<zstd::stream::read::Decoder<'a, BufReader<&'a [u8]>>>,
     /// Bytes that the header promises and that were not read yet.
     remaining: u64,
 }
@@ -372,7 +382,9 @@ impl<'a> BodyReader<'a> {
         let remaining = cur.read_u64()?;
         let packed = cur.read_slice(cur.remaining())?;
         Ok(Self {
-            zstd: zstd::stream::read::Decoder::new(packed).map_err(|e| body_err(&e))?,
+            zstd: BufReader::new(
+                zstd::stream::read::Decoder::new(packed).map_err(|e| body_err(&e))?,
+            ),
             remaining,
         })
     }
@@ -408,7 +420,10 @@ impl<'a> BodyReader<'a> {
 
     fn read_entry(&mut self) -> Result<WalEntry, CoreError> {
         let json = self.read_bytes(MAX_ENTRY_JSON_BYTES, "WAL entry")?;
-        let mut entry: WalEntry = serde_json::from_slice(&json).map_err(|e| json_err(&e))?;
+        let mut entry = match read_delta(&json) {
+            Some(entry) => entry,
+            None => serde_json::from_slice(&json).map_err(|e| json_err(&e))?,
+        };
         let [has_capsule] = self.read_exact()?;
         if has_capsule != 0 {
             let Some((_, capsule)) = entry.record.capsule_mut() else {

@@ -9,7 +9,8 @@ use warptile_catalog::{
 };
 use warptile_core::popgen::{hwe_mid_p, inbreeding_coeff_f};
 use warptile_core::{
-    ContigPloidyKind, GlobalSubjectId, ModalitySlot, SexKaryotype, VariantClass, WindowId,
+    AlleleUid, ContigPloidyKind, GlobalSubjectId, ModalitySlot, SexKaryotype, VariantClass,
+    WindowId,
 };
 
 use super::oracle::ReferenceOracle;
@@ -90,38 +91,59 @@ pub fn assert_region_summaries(
     }
 }
 
-/// Every stored window summary that the engine still accepts equals an evaluation of the genotypes.
-/// Returns the number of accepted summaries.
-pub fn assert_window_summaries(engine: &WarptileEngine, universe: &Universe, ctx: &str) -> usize {
-    let mut accepted = 0;
+/// Every stored window summary that the engine still accepts equals an evaluation of the genotypes,
+/// also if it adds the data of later subjects. Returns how often that happened, and how often there
+/// were more alleles than `known_alleles` gives for the time of the summary.
+pub fn assert_window_summaries(
+    engine: &WarptileEngine,
+    universe: &Universe,
+    known_alleles: &BTreeMap<WindowId, usize>,
+    ctx: &str,
+) -> (usize, usize) {
+    let (mut extended, mut with_new_alleles) = (0, 0);
     let windows: BTreeSet<WindowId> = universe.windows.iter().copied().collect();
     for window in windows {
-        let listed = universe.listed_alleles(window);
         for class in [
             VariantClass::Snv,
             VariantClass::StructuralVariant,
             VariantClass::GraphSnarlAllele,
         ] {
-            let Some(summary) = engine.window_summary(window, class).unwrap() else {
-                continue;
-            };
-            accepted += 1;
-            let rows = engine
-                .query_window_summary(window, &(0..u32::MAX), class, &listed)
-                .unwrap();
-            let digest = allele_list_digest(rows.iter().map(|r| &r.allele_uid));
-            assert!(summary.covers(&digest), "[{ctx}] alleles of {window:?}");
-            let stored: Vec<SiteCounts> = summary
-                .rows()
-                .iter()
-                .map(|&i| summary.distinct()[i as usize])
-                .collect();
-            let expected: Vec<SiteCounts> =
-                rows.iter().map(RegionSiteSummary::site_counts).collect();
-            assert_eq!(stored, expected, "[{ctx}] {window:?} {class:?}");
+            let stored = engine.window_summary(window, class).unwrap();
+            for listed in [universe.listed_alleles(window), Vec::new()] {
+                let rows = engine
+                    .query_window_summary(window, &(0..u32::MAX), class, &listed)
+                    .unwrap();
+                let alleles: Vec<AlleleUid> = rows.iter().map(|r| r.allele_uid).collect();
+                let digest = allele_list_digest(&alleles);
+                let covering = stored.as_ref().filter(|s| s.covers(&digest));
+                let summary = engine
+                    .window_summary_of(window, class, &digest, || Ok(alleles.clone()))
+                    .unwrap();
+                if covering.is_some() {
+                    assert_eq!(summary.as_ref(), covering, "[{ctx}] {window:?}");
+                }
+                let Some(summary) = summary else {
+                    continue;
+                };
+                if stored.is_none() {
+                    extended += 1;
+                    let before = known_alleles.get(&window);
+                    with_new_alleles +=
+                        usize::from(before.is_some_and(|&count| alleles.len() > count));
+                }
+                assert!(summary.covers(&digest), "[{ctx}] alleles of {window:?}");
+                let found: Vec<SiteCounts> = summary
+                    .rows()
+                    .iter()
+                    .map(|&i| summary.distinct()[i as usize])
+                    .collect();
+                let expected: Vec<SiteCounts> =
+                    rows.iter().map(RegionSiteSummary::site_counts).collect();
+                assert_eq!(found, expected, "[{ctx}] {window:?} {class:?}");
+            }
         }
     }
-    accepted
+    (extended, with_new_alleles)
 }
 
 fn hwe_counts(oracle: &ReferenceOracle, universe: &Universe, q: &LocusQuery) -> [u64; 3] {
