@@ -102,7 +102,7 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
         engine.set_aside_callset(id).await?;
     }
     engine.flush().await?;
-    erasure.finish(&args.access, &engine, &mut meta).await?;
+    erasure.finish(&args.access, &mut engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
     cleanup::after_change(&mut engine, &args.access).await;
     Ok(report(&engine, &meta, &switched, set_aside, &rounded))

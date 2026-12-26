@@ -119,7 +119,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         .map(|r| (r.added_events, r.retracted_events));
     let (added_events, retracted_events) = events.unwrap_or_default();
     let snapshot = engine.flush().await?;
-    erasure.finish(&args.access, &engine, &mut meta).await?;
+    erasure.finish(&args.access, &mut engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
     cleanup::after_change(&mut engine, &args.access).await;
     let differ_events =

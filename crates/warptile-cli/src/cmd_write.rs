@@ -263,7 +263,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         erasure::clear(&state_root)?;
     }
     let (newly_shredded, gc_deleted_objects) = removed?;
-    let pruned_alleles = erasure.finish(&args.access, &engine, &mut meta).await?;
+    let pruned_alleles = erasure.finish(&args.access, &mut engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
     cleanup::after_change(&mut engine, &args.access).await;
 

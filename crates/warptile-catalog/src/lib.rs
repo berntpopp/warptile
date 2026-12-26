@@ -48,6 +48,7 @@ mod engine_carried;
 mod engine_cleanup;
 mod engine_commit;
 mod engine_compact;
+mod engine_forget;
 mod engine_gc;
 mod engine_ops;
 mod engine_rebase;

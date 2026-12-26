@@ -226,7 +226,7 @@ impl PendingErasure {
     pub async fn finish(
         mut self,
         access: &StoreAccessArgs,
-        engine: &WarptileEngine,
+        engine: &mut WarptileEngine,
         meta: &mut StoreMeta,
     ) -> Result<usize, CoreError> {
         // The genotypes of a replaced callset stay in its capsule, if there is one.
@@ -257,7 +257,12 @@ impl PendingErasure {
                 self.keep_named_by_others(engine, meta, purged).await?;
             }
             let alleles: HashSet<AlleleUid> = self.alleles.into_iter().collect();
-            meta.prune_alleles(engine, &alleles, self.sites).await?
+            let gone = meta.prune_alleles(engine, &alleles, self.sites).await?;
+            // Without capsules only the tiles would still name them, for others without a call.
+            if tiles_only && Box::pin(engine.forget_alleles(&gone)).await? && self.shred.is_some() {
+                Box::pin(engine.erase_history()).await?;
+            }
+            gone.len()
         };
         meta.retain_stored_samples(engine, &self.subjects);
         let mut coverage = Coverage::open(&meta.coverage_dir())?;

@@ -26,7 +26,7 @@ fn without_carrier<'a>(
 impl StoreMeta {
     /// Erases those of `alleles` and `sites` that no live callset carries, from the site index, the
     /// site lists and the annotations. Erases all listed alleles when no subject is left. Returns
-    /// their number. Site lists keep what a callset needs that was set aside.
+    /// them. Site lists keep what a callset needs that was set aside.
     ///
     /// # Errors
     /// Propagates tile, site list, or `.wtl.ann` errors.
@@ -35,7 +35,7 @@ impl StoreMeta {
         engine: &WarptileEngine,
         alleles: &HashSet<AlleleUid>,
         sites: Vec<CohortVariantSite>,
-    ) -> Result<usize, CoreError> {
+    ) -> Result<BTreeSet<AlleleUid>, CoreError> {
         let listed = self.sites.iter().map(|site| &site.allele_uid);
         let mut gone: BTreeSet<AlleleUid> = if active_subjects(engine, None).is_empty() {
             listed.copied().collect()
@@ -47,7 +47,7 @@ impl StoreMeta {
             sites.iter().map(|s| &s.allele_uid),
         )?);
         if gone.is_empty() {
-            return Ok(0);
+            return Ok(gone);
         }
         let mut dropped = self.unlist(&gone);
         dropped.extend(sites.into_iter().filter(|s| gone.contains(&s.allele_uid)));
@@ -56,7 +56,7 @@ impl StoreMeta {
         }
         self.scrub_annotations(&gone)?;
         annotation_layer::erase_alleles(&self.annotations_dir(), &gone)?;
-        Ok(gone.len())
+        Ok(gone)
     }
 
     /// Removes the alleles `gone` from the site index and returns their sites.

@@ -7,7 +7,8 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use common::{HEADER, Store};
+use common::{HEADER, Store, files_below};
+use warptile_stripe::SuperTile;
 
 /// `chr1:300 G>T` is carried by A alone, and so is the `G` allele of `chr1:400`.
 const RECORDS: &str = "\
@@ -269,4 +270,76 @@ chr1\t603\tprivate_id\tA\tG,*\t.\tPASS\t.\tGT\t0/1\t0/0\t0/2
     store.run("delete", &["--callset-id", "1"]);
     assert_eq!(sites(&store, "2"), b);
     assert_eq!(sites(&store, "3"), c);
+}
+
+#[test]
+fn quantized_callsets_keep_phase_sets() {
+    let header = HEADER.to_owned()
+        + "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Set\">\n\
+           ##FORMAT=<ID=PGT,Number=1,Type=String,Description=\"Phase\">\n\
+           ##FORMAT=<ID=PID,Number=1,Type=String,Description=\"Group\">\n\
+           #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tONE\n";
+    let calls = [
+        ["1000", "GT:PS", "0|1:1000"],
+        ["1100", "GT:PS", "1|0:1000"],
+        ["1200", "GT", "0|1"],
+        ["2000", "GT:PGT:PID", "0/1:1|0:2000_A_G"],
+        ["2100", "GT", "0/1"],
+    ];
+    let records = calls
+        .map(|[pos, format, call]| format!("chr1\t{pos}\t.\tA\tG\t.\tPASS\t.\t{format}\t{call}\n"));
+    for bulk in [&[][..], &["--bulk-load"]] {
+        let store = Store::init(&["--plaintext"]);
+        let vcf = store.write("c.vcf", &(header.clone() + &records.concat()));
+        let args = [&["--input", &vcf, "--profile", "biobank-dual"][..], bulk].concat();
+        store.run("ingest", &args);
+        let (_, text) = export(&store, "1");
+        let found = text.lines().filter(|l| !l.starts_with('#')).map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            let values: Vec<&str> = f[9].split(':').collect();
+            let get = |key| {
+                let at = f[8].split(':').position(|k| k == key);
+                at.and_then(|at| values.get(at)).map_or(".", |v| *v)
+            };
+            [f[1], get("GT"), get("PS"), get("PGT"), get("PID")].join(" ")
+        });
+        let expected = [
+            "1000 0|1 1000 . .",
+            "1100 1|0 1000 . .",
+            "1200 0|1 . . .",
+            "2000 0/1 . 1|0 2000_A_G",
+            "2100 0/1 . . .",
+        ];
+        assert_eq!(found.collect::<Vec<_>>(), expected, "{bulk:?}");
+    }
+}
+
+/// The second sample has the line of the erased allele without a genotype, but another call at the
+/// position. A capsule keeps that line; without capsules nothing may name the allele any more.
+#[test]
+fn erased_alleles_leave_the_tiles_of_stores_without_capsules() {
+    let text = format!(
+        "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tann\tbob\n\
+         chr1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\t./.\n\
+         chr1\t1000\t.\tA\tT\t.\tPASS\t.\tGT\t0/0\t0/1\n"
+    );
+    for (profile, left) in [("clinical-dual", 2), ("locus-bcf", 1), ("locus-gt", 1)] {
+        for load in [&[][..], &["--bulk-load"]] {
+            let store = Store::init(&["--plaintext"]);
+            let input = store.write("in.vcf", &text);
+            let args = ["--input", &input, "--profile", profile];
+            store.run("ingest", &[&args[..], load].concat());
+            let shred = store.run("delete", &["--shred-subject", "1"]);
+            assert_eq!(shred["pruned_alleles"], 1, "{profile} {load:?}");
+            store.run("compact", &["--force"]);
+            let root = store.path("store/data");
+            let tiles = files_below(Path::new(&root)).into_iter();
+            let mut tiles =
+                tiles.filter(|(name, _)| Path::new(name).extension().is_some_and(|e| e == "wtl"));
+            let (_, tile) = tiles.next().unwrap();
+            assert!(tiles.next().is_none(), "{profile} {load:?}");
+            let tile = SuperTile::decode_wire(&tile).unwrap();
+            assert_eq!(tile.alleles().len(), left, "{profile} {load:?}");
+        }
+    }
 }

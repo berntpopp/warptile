@@ -311,7 +311,7 @@ impl WarptileEngine {
     }
 
     /// Deletes every object that the current manifest does not refer to.
-    async fn purge_unreferenced(&mut self) -> Result<u64, CoreError> {
+    pub(crate) async fn purge_unreferenced(&mut self) -> Result<u64, CoreError> {
         let objects = self.collect_garbage(Duration::ZERO).await?;
         Ok(objects.saturating_add(self.purge_catalog_history().await?))
     }

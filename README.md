@@ -306,6 +306,9 @@ callsets (`0` for older releases).
   although not with the subject's genotype or name. They are not rewritten. With `--bulk-load`, sites
   that a sample does not carry are kept in one site list per file instead, from which the allele is
   erased. To remove the rest, ingest the others again from a file without the subject.
+- Where such a line gives another person no genotype, but the position has a call, `AN` of the allele
+  still leaves that person out after the erasure. In `locus-bcf` and `locus-gt` no capsule keeps the line,
+  so it is forgotten with the last carrier. The allele then has the `AN` of its position.
 
 ### Annotation (`annotate --input`)
 
