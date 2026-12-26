@@ -92,7 +92,7 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
         },
         totals: Totals::default(),
     };
-    search.run(&mut meta).await?;
+    search.run(&mut meta)?;
     let Search {
         output,
         phase,
@@ -291,7 +291,7 @@ struct Search<'a> {
 impl Search<'_> {
     /// Goes through the store window by window and finishes each gene after its last window, so that
     /// only unfinished genes are held.
-    async fn run(&mut self, meta: &mut StoreMeta) -> Result<(), CoreError> {
+    fn run(&mut self, meta: &mut StoreMeta) -> Result<(), CoreError> {
         let contigs = meta.contigs.clone();
         let request = self.request();
         let (windows, last_window) = self.plan(&|contig| contigs.is_mitochondrial(contig));
@@ -299,14 +299,16 @@ impl Search<'_> {
         let mut unfinished: BTreeMap<GeneKey, Vec<Arc<Site>>> = BTreeMap::new();
         let threads = rayon::current_num_threads().max(1);
         let mut batch = threads.saturating_mul(2);
-        for windows in windows.chunk_by(|a, b| a.contig == b.contig) {
-            let Some(contig) = windows.first().map(|w| w.contig) else {
+        for windows_here in windows.chunk_by(|a, b| a.contig == b.contig) {
+            let Some(contig) = windows_here.first().map(|w| w.contig) else {
                 continue;
             };
-            let here = windows.iter().filter_map(|w| self.selected.in_window(*w));
-            self.phase.enter(contig, here.flatten());
+            let start = windows.partition_point(|w| w.contig < contig);
+            let upcoming = windows.iter().skip(start);
+            let upcoming = upcoming.filter_map(|w| Some((w.contig, self.selected.in_window(*w)?)));
+            self.phase.enter(contig, upcoming);
             let name = contigs.name_or_fallback(contig);
-            let mut left = windows;
+            let mut left = windows_here;
             while let Some((windows, rest)) = left.split_at_checked(batch.min(left.len()))
                 && let Some(now) = windows.last()
             {

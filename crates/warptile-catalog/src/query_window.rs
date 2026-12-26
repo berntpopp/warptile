@@ -150,6 +150,7 @@ impl<'a> WindowScan<'a> {
             order: request.order,
             only: request.only,
             phase: false,
+            positions: None,
         };
         let stripes = ctx.stripes_in_window(window).into_iter();
         for stripe in stripes.filter(|&stripe| wanted(stripe)) {

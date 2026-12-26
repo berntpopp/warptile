@@ -2838,6 +2838,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "croaring",
+ "fastrand",
  "proptest",
  "rayon",
  "serde",

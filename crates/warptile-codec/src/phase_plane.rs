@@ -215,6 +215,23 @@ impl PhasePlane {
     }
 }
 
+impl PhasePlane {
+    /// Decodes a plane that does not need the genotypes of all sites: one without a phased
+    /// heterozygote whose allele is written first. `None` for any other.
+    ///
+    /// # Errors
+    /// Returns wire errors, or [`CoreError::Codec`] for an unknown version or invalid content.
+    pub fn decode_wire_alone(bytes: &[u8]) -> Result<Option<Self>, CoreError> {
+        let (stored, order_bits) = parse_block(bytes)?;
+        // Zeros at the end are left out, so that all bits are zero if nothing is there.
+        Ok(order_bits.is_empty().then_some(Self {
+            first: stored.unphased,
+            star_first: stored.star_first,
+            runs: stored.runs,
+        }))
+    }
+}
+
 fn scrub_set(set: &mut Bitmap, subjects: &Bitmap) -> bool {
     set.andnot_inplace(subjects);
     !set.is_empty()

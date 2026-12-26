@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use croaring::Bitmap;
 use warptile_codec::{PhasePlane, PhaseRun, PhaseRunKind};
 use warptile_core::{
-    AllelePayload, AlleleUid, AssayScope, ContigId, CoordSystemDigest, LocusAnchor, ModalitySlot,
-    SubjectStripeId, SuperTileId, WindowId,
+    AllelePayload, AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest,
+    LocalSubjectId, LocusAnchor, ModalitySlot, SubjectStripeId, SuperTileId, WindowId,
 };
 use warptile_stripe::{
     CallabilityPlane, ComplementBsiBuilder, FLAG_PHASE, ModalitySection, SectionPhase, SitePlane,
@@ -162,4 +162,104 @@ fn scrubbing_removes_subjects_and_renumbers_alleles() {
     let section = back.sections().next().unwrap();
     let plane = section.phase.plane().unwrap().unwrap();
     assert_eq!(plane.first[&0].to_vec(), [2]);
+}
+
+/// A tile with sites and callability all over the window.
+fn random_tile(rng: &mut fastrand::Rng) -> (SuperTile, Vec<u32>) {
+    let window = WindowId::from_linear_pos(ContigId(1), 10).0;
+    let mut builder = SuperTileBuilder::new(SuperTileId::from_window_and_stripe(window, STRIPE));
+    let persons = rng.u32(5..900);
+    let active = Bitmap::from_range(0..persons);
+    let scope = AssayScope::FullGenome;
+    let mut bsi = ComplementBsiBuilder::new(window, &scope, active).unwrap();
+    for person in 0..persons {
+        let mut pos = 0;
+        while pos < 65_000 {
+            let end = (pos + rng.u32(1..30_000)).min(65_536);
+            let band = CallabilityBand::from_bits(rng.u8(0..4));
+            let local = LocalSubjectId(u16::try_from(person).unwrap());
+            bsi.add_offsets(local, pos, end, band).unwrap();
+            pos = end + rng.u32(0..2) * rng.u32(0..9_000);
+        }
+    }
+    let callability = CallabilityPlane::from_bsi(window, bsi.build().unwrap());
+    let mut section = ModalitySection::new(STRIPE, SLOT, callability);
+    let mut positions = Vec::new();
+    let mut first = BTreeMap::new();
+    let (is_phased, has_order, has_gq) = (rng.bool(), rng.bool(), rng.u8(0..3));
+    for _ in 0..rng.usize(1..400) {
+        positions.push(rng.u32(0..65_536));
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    for pos in &positions {
+        let idx = builder.add_allele(uid(*pos), *pos).unwrap();
+        let share = [0.002, 0.05, 0.8][rng.usize(0..3)];
+        let mut some = |share: f64| {
+            let picked = (0..persons).filter(|_| rng.f64() < share);
+            Bitmap::from_iter(picked)
+        };
+        let carriers = some(share);
+        let hom = some(0.2).and(&carriers);
+        let phased = some(if is_phased { 0.9 } else { 0.0 }).and(&carriers);
+        let order = some(if has_order { 0.5 } else { 0.0 });
+        let order = order.and(&carriers).andnot(&hom);
+        if !order.is_empty() {
+            first.insert(idx, order);
+        }
+        let count = usize::try_from(carriers.cardinality()).unwrap();
+        let with_gq = count < 512 && (has_gq == 1 || has_gq == 2 && rng.bool());
+        let gq = vec![rng.u8(0..16); if with_gq { count } else { 0 }];
+        let pass = carriers.clone();
+        section
+            .sites
+            .push(SitePlane::new(idx, carriers, hom, phased, pass, gq).unwrap());
+    }
+    let run = PhaseRun {
+        kind: PhaseRunKind::Phased,
+        start: 7,
+        end: 9_000,
+        subjects: Bitmap::of(&[2, 4]),
+    };
+    let section = section.with_phase(PhasePlane {
+        first,
+        star_first: BTreeMap::new(),
+        runs: vec![run],
+    });
+    builder.add_section(section, &scope).unwrap();
+    (builder.build().unwrap(), positions)
+}
+
+#[test]
+fn a_section_decoded_at_some_positions_equals_the_whole_there() {
+    let mut rng = fastrand::Rng::with_seed(8);
+    for _ in 0..25 {
+        let (tile, positions) = random_tile(&mut rng);
+        let view = SuperTileView::open(tile.encode_wire().unwrap()).unwrap();
+        let all = view.decode_section_with_phase(STRIPE, SLOT);
+        let all = all.unwrap().unwrap();
+        let share = [0.01, 0.1, 1.0][rng.usize(0..3)];
+        let mut wanted: Vec<u32> = positions;
+        wanted.push(65_535);
+        wanted.dedup();
+        wanted.retain(|_| rng.f64() < share);
+        let part = view.decode_section_at(STRIPE, SLOT, &wanted, true);
+        let part = part.unwrap().unwrap();
+        let (part_plane, all_plane) = (part.phase.plane().unwrap(), all.phase.plane().unwrap());
+        assert_eq!(part_plane.map(|p| &p.runs), all_plane.map(|p| &p.runs));
+        for pos in wanted {
+            for bits in 0..4 {
+                let band = CallabilityBand::from_bits(bits);
+                let at = |s: &ModalitySection| s.callability.callable_bitmap_at(pos, band);
+                assert_eq!(at(&part).unwrap(), at(&all).unwrap());
+            }
+            for (idx, _) in view.alleles_at_pos(pos).unwrap() {
+                assert_eq!(part.site(idx), all.site(idx));
+                let first = |p: Option<&PhasePlane>| p.and_then(|p| p.first.get(&idx).cloned());
+                assert_eq!(first(part_plane), first(all_plane));
+            }
+        }
+        let outside = view.decode_section_at(STRIPE, SLOT, &[65_536], true);
+        outside.unwrap_err();
+    }
 }

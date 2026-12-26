@@ -243,12 +243,25 @@ pub(crate) fn slice_block<'a>(
         .ok_or_else(|| CoreError::Codec(format!("{context} out of payload bounds")))
 }
 
+/// Whether one of the ascending `wanted` alleles, or of all without them, is from `first` to `last`.
+fn has_any(wanted: Option<&[u32]>, first: u32, last: u32) -> bool {
+    wanted.is_none_or(|wanted| {
+        let next = wanted.partition_point(|idx| *idx < first);
+        wanted.get(next).is_some_and(|idx| *idx <= last)
+    })
+}
+
 /// Decodes all sites written by [`encode_sites`] (or legacy `WSTP` v1 / uncompressed split).
-pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, CoreError> {
+/// With the ascending indices `only`, blocks without one of these alleles are left out.
+pub(crate) fn decode_sites(
+    cur: &mut WireCursor<'_>,
+    only: Option<&[u32]>,
+) -> Result<Vec<SitePlane>, CoreError> {
     let wstp_bytes = cur.read_slice(cur.remaining())?;
     let parsed = parse_wstp_full(wstp_bytes)?;
+    let only = only.filter(|_| parsed.can_leave_out_blocks());
     let mut by_idx: HashMap<u32, SitePlane> = HashMap::new();
-    for idx in parsed.empty_idxs {
+    for &idx in &parsed.empty_idxs {
         let plane = SitePlane::new(
             idx,
             Bitmap::new(),
@@ -271,6 +284,9 @@ pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, C
             ));
         }
         prev_common_last = Some(last);
+        if !has_any(only, first, last) {
+            continue;
+        }
         let block_slice = slice_block(common_payload, off, len, "common block")?;
         let decoded = decode_common_block(block_slice, parsed.block_zstd)?;
         if decoded.sites.first().map(|s| s.site_key) != Some(first)
@@ -299,6 +315,9 @@ pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, C
             .ok_or_else(|| CoreError::Codec("rare payload out of bounds".to_owned()))?;
         let mut rare_entries = Vec::with_capacity(parsed.rare_count);
         for &(first, last, off, len) in &parsed.rare_dir {
+            if !has_any(only, first, last) {
+                continue;
+            }
             let mb_slice = slice_block(rare_payload, off, len, "rare mini-block")?;
             let block = decode_rare_block(mb_slice, parsed.block_zstd)?;
             if block.entries.first().map(RareSiteEntry::site_key) != Some(first)
@@ -310,15 +329,11 @@ pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, C
             }
             rare_entries.extend(block.entries);
         }
-        if rare_entries.len() != parsed.rare_count {
+        if only.is_none() && rare_entries.len() != parsed.rare_count {
             return Err(CoreError::Codec("rare site count mismatch".to_owned()));
         }
         for (i, entry) in rare_entries.iter().enumerate() {
-            let has_gq = parsed
-                .gq_flags
-                .get(i / 8)
-                .is_some_and(|byte| (byte >> (i % 8)) & 1 == 1);
-            let plane = SitePlane::from_rare_entry(entry, has_gq)?;
+            let plane = SitePlane::from_rare_entry(entry, parsed.has_gq(i))?;
             if by_idx.insert(plane.allele_idx(), plane).is_some() {
                 return Err(CoreError::Codec(
                     "duplicate rare/common site plane".to_owned(),
@@ -327,7 +342,7 @@ pub(crate) fn decode_sites(cur: &mut WireCursor<'_>) -> Result<Vec<SitePlane>, C
         }
     }
 
-    if let Some(order) = parsed.explicit_order {
+    if let Some(order) = parsed.explicit_order.filter(|_| only.is_none()) {
         if order.len() != by_idx.len() {
             return Err(CoreError::Codec("site order length mismatch".to_owned()));
         }

@@ -270,3 +270,45 @@ chr1\t603\tprivate_id\tA\tG,*\t.\tPASS\t.\tGT\t0/1\t0/0\t0/2
     assert_eq!(sites(&store, "2"), b);
     assert_eq!(sites(&store, "3"), c);
 }
+
+#[test]
+fn quantized_callsets_keep_phase_sets() {
+    let header = HEADER.to_owned()
+        + "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Set\">\n\
+           ##FORMAT=<ID=PGT,Number=1,Type=String,Description=\"Phase\">\n\
+           ##FORMAT=<ID=PID,Number=1,Type=String,Description=\"Group\">\n\
+           #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tONE\n";
+    let calls = [
+        ["1000", "GT:PS", "0|1:1000"],
+        ["1100", "GT:PS", "1|0:1000"],
+        ["1200", "GT", "0|1"],
+        ["2000", "GT:PGT:PID", "0/1:1|0:2000_A_G"],
+        ["2100", "GT", "0/1"],
+    ];
+    let records = calls
+        .map(|[pos, format, call]| format!("chr1\t{pos}\t.\tA\tG\t.\tPASS\t.\t{format}\t{call}\n"));
+    for bulk in [&[][..], &["--bulk-load"]] {
+        let store = Store::init(&["--plaintext"]);
+        let vcf = store.write("c.vcf", &(header.clone() + &records.concat()));
+        let args = [&["--input", &vcf, "--profile", "biobank-dual"][..], bulk].concat();
+        store.run("ingest", &args);
+        let (_, text) = export(&store, "1");
+        let found = text.lines().filter(|l| !l.starts_with('#')).map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            let values: Vec<&str> = f[9].split(':').collect();
+            let get = |key| {
+                let at = f[8].split(':').position(|k| k == key);
+                at.and_then(|at| values.get(at)).map_or(".", |v| *v)
+            };
+            [f[1], get("GT"), get("PS"), get("PGT"), get("PID")].join(" ")
+        });
+        let expected = [
+            "1000 0|1 1000 . .",
+            "1100 1|0 1000 . .",
+            "1200 0|1 . . .",
+            "2000 0/1 . 1|0 2000_A_G",
+            "2100 0/1 . . .",
+        ];
+        assert_eq!(found.collect::<Vec<_>>(), expected, "{bulk:?}");
+    }
+}

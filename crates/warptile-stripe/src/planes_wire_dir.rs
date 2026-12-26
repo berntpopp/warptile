@@ -34,6 +34,20 @@ pub(crate) struct ParsedWstpDir {
     pub(crate) rare_payload_len: usize,
 }
 
+impl ParsedWstpDir {
+    /// Whether the rare site with this number has `GQ`.
+    pub(crate) fn has_gq(&self, i: usize) -> bool {
+        let byte = self.gq_flags.get(i / 8);
+        byte.is_some_and(|byte| (byte >> (i % 8)) & 1 == 1)
+    }
+
+    /// Which sites have `GQ` is told by their number among all, which a block does not say. Mostly
+    /// all have it, or none, and then blocks can be decoded without those before them.
+    pub(crate) fn can_leave_out_blocks(&self) -> bool {
+        (1..self.rare_count).all(|i| self.has_gq(i) == self.has_gq(0))
+    }
+}
+
 /// Returns the total byte length of the `WSTP` directory header (`4 + 1 + 4 + dir_len`) when
 /// `FLAG_SPLIT_DIR` is set, or `None` if `wstp_bytes` is legacy (non-split).
 pub(crate) fn split_dir_header_len(wstp_bytes: &[u8]) -> Result<Option<usize>, CoreError> {

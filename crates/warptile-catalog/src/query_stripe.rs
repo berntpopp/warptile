@@ -40,6 +40,8 @@ pub(crate) struct ScanRequest {
     pub(crate) only: Option<ModalitySlot>,
     /// Loads the phase and allele order of the genotypes.
     pub(crate) phase: bool,
+    /// The only positions that [`StripeScan::seek`] will be asked for, ascending, if they are known.
+    pub(crate) positions: Option<Vec<u32>>,
 }
 
 pub(crate) struct ColdSection {
@@ -199,18 +201,24 @@ pub(crate) struct StripeScan<'a> {
     pub(crate) dose: AlleleDose,
     pub(crate) phase: Option<PhaseScan>,
     pub(crate) pos: u32,
+    only_at: Option<Vec<u32>>,
 }
 
+/// Decodes a section. The facts of subjects with uncompacted deltas are taken from `whole` ones.
 fn load_section(
     view: Option<&SuperTileView<Bytes>>,
     stripe: SubjectStripeId,
     modality: ModalitySlot,
-    phase: bool,
+    request: &ScanRequest,
+    whole: bool,
 ) -> Result<Option<ModalitySection>, CoreError> {
-    match view {
-        Some(view) if phase => view.decode_section_with_phase(stripe, modality),
-        Some(view) => view.decode_section(stripe, modality),
-        None => Ok(None),
+    let Some(view) = view else {
+        return Ok(None);
+    };
+    match request.positions.as_deref().filter(|_| !whole) {
+        Some(at) => view.decode_section_at(stripe, modality, at, request.phase),
+        None if request.phase => view.decode_section_with_phase(stripe, modality),
+        None => view.decode_section(stripe, modality),
     }
 }
 
@@ -244,22 +252,20 @@ impl<'a> StripeScan<'a> {
             .map(|m| (m, vector.effective_active(m)))
             .filter(|(_, active)| !active.is_empty())
             .collect();
-        let words = modalities
-            .iter()
-            .map(|(_, active)| words_for(active))
-            .max()
-            .unwrap_or(0);
+        let words = modalities.iter().map(|(_, active)| words_for(active));
+        let words = words.max().unwrap_or(0);
         let min_band = ctx.policy.min_ref_band;
-        let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
         let hot_subjects = wal_subjects(window, ctx.wal.entries(window, stripe));
+        let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
         let tile = tile_ref
             .map(|sref| load_tile(ctx, sref, !hot_subjects.is_empty()))
             .transpose()?;
-        let tile_view = tile.as_ref().map(|(view, _)| view);
-        let load = |m: &ModalitySlot| load_section(tile_view, stripe, *m, request.phase);
-        let sections = modalities.iter().map(|(modality, _)| load(modality));
-        let sections: Vec<Option<ModalitySection>> = sections.collect::<Result<_, _>>()?;
         let (view, aux) = tile.unzip();
+        let whole = !hot_subjects.is_empty();
+        let sections = modalities
+            .iter()
+            .map(|(m, _)| load_section(view.as_ref(), stripe, *m, request, whole))
+            .collect::<Result<Vec<_>, _>>()?;
         let aux = aux.flatten();
         let mut hot = None;
         let mut hot_facts = Vec::new();
@@ -290,9 +296,8 @@ impl<'a> StripeScan<'a> {
             hot_facts = facts;
         }
         let hot_modalities = hot.as_ref().map_or(0, |h| h.modalities);
-        let band0_aux = aux
-            .as_deref()
-            .filter(|_| min_band == CallabilityBand::Band0Uncallable);
+        let with_band0 = min_band == CallabilityBand::Band0Uncallable;
+        let band0_aux = aux.as_deref().filter(|_| with_band0);
         let mut cold = Vec::new();
         let mut evidence = Vec::new();
         for ((modality, active), section) in modalities.into_iter().zip(sections) {
@@ -332,6 +337,7 @@ impl<'a> StripeScan<'a> {
             phase: phase.transpose()?,
             shared: None,
             pos: 0,
+            only_at: request.positions.clone(),
         }))
     }
 
@@ -368,6 +374,10 @@ impl<'a> StripeScan<'a> {
     /// # Errors
     /// Returns [`CoreError::InvalidInterval`] if `pos` lies outside the window.
     pub(crate) fn seek(&mut self, pos: u32, tile_alleles: &[u32]) -> Result<(), CoreError> {
+        let only_at = self.only_at.as_ref();
+        if only_at.is_some_and(|all| all.binary_search(&pos).is_err()) {
+            return Err(CoreError::Codec(format!("position {pos} was not loaded")));
+        }
         self.pos = pos;
         self.shared = None;
         let win_start = u32::try_from(self.window.start_pos_0based()).unwrap_or(0);

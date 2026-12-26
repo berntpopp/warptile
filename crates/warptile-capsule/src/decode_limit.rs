@@ -202,11 +202,11 @@ pub(crate) fn fits_default_limits(
     let mut copied = 0_u64;
     for rec in &input.records {
         copied = copied.saturating_add(charged_copy(payload_bytes(&rec.payload)));
-        let more = match mode {
+        let text = match mode {
             CapsuleMode::LosslessClinical => filter_bytes(&rec.filter),
             CapsuleMode::QuantizedBiobank => as_u64(CallPhaseSet::name_len(rec)),
         };
-        copied = copied.saturating_add(charged_copy(more));
+        copied = copied.saturating_add(charged_copy(text));
     }
     let within = |cost: u64, ratio: u64, cap: u64| {
         cost <= as_u64(payload_len).saturating_mul(ratio).min(cap)

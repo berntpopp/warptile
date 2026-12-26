@@ -210,6 +210,7 @@ fn scan_group(
         order: first.order(),
         only: None,
         phase: true,
+        positions: None,
     };
     let window = window_of(first);
     let mut rows: Vec<(usize, Vec<GenotypeCell>)> = group

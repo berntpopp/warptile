@@ -262,12 +262,11 @@ pub(crate) fn encode_phase_sets(
             };
             heads.write_varint_u64((len_u64(run.len())? << 3) | kind);
             if !phased && kind != KIND_NONE {
-                let is_first =
-                    |set: &Option<&CallPhaseSet>| set.is_some_and(CallPhaseSet::is_first);
+                let is_first = |set: Option<&CallPhaseSet>| set.is_some_and(CallPhaseSet::is_first);
                 for eight in run.chunks(8) {
                     let bits = eight.iter().rev();
                     values.write_u8(
-                        bits.fold(0, |byte, (_, set)| (byte << 1) | u8::from(is_first(set))),
+                        bits.fold(0, |byte, (_, set)| (byte << 1) | u8::from(is_first(*set))),
                     );
                 }
             }

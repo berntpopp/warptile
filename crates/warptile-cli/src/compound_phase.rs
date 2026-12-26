@@ -21,6 +21,8 @@ use crate::store_meta::StoreMeta;
 const CAPSULES_PER_THREAD: usize = 8;
 /// Genotypes held at a time, which bounds the memory. They take 16 bytes each.
 const MAX_HELD: usize = 1 << 24;
+/// Selected alleles from which no other contig is looked up together with those before.
+const ALLELES_AT_ONCE: usize = 1 << 21;
 /// Stands for the set of all phased genotypes without one.
 const UNNAMED: u32 = u32::MAX;
 
@@ -59,7 +61,7 @@ enum SetName {
 /// Phase of a genotype.
 #[derive(Debug, Clone, Copy)]
 struct Phased {
-    /// Place of the allele among those of the contig.
+    /// Place of the allele in [`Alleles`].
     allele: u32,
     /// The phase set by the place in the genotype.
     sets: [u32; 2],
@@ -67,53 +69,80 @@ struct Phased {
     first: Option<bool>,
 }
 
-/// Genotypes of a capsule in a part of the current contig.
+/// A position on one of the contigs, in their order.
+fn spot(contig: ContigId, pos: u32) -> u64 {
+    u64::from(contig.0) << 32 | u64::from(pos)
+}
+
+/// Genotypes of a capsule in a part of the genome.
 struct Capsule {
-    /// First and last position.
-    part: (u32, u32),
+    /// First and last [`spot`].
+    part: (u64, u64),
     keeps_sets: bool,
     /// Ascending by allele, each once.
     phased: Vec<Phased>,
     lines: Vec<(u32, SourceLine)>,
 }
 
-/// Selected alleles of a contig.
+/// Selected alleles of some contigs.
 #[derive(Default)]
 struct Alleles {
     places: AlleleUidHashMap<u32>,
-    /// By place.
-    positions: Vec<u32>,
-    /// Ascending, each once.
-    sorted_positions: Vec<u32>,
+    /// The [`spot`] by place.
+    spots: Vec<u64>,
+    /// Ascending positions, each once.
+    positions: BTreeMap<ContigId, Vec<u32>>,
 }
 
 impl Alleles {
-    fn new<'a>(alleles: impl Iterator<Item = &'a AlleleUid>) -> Self {
+    /// Takes the alleles of whole contigs from windows in their order until there are enough.
+    fn new<'a, A>(windows: impl Iterator<Item = (ContigId, A)>) -> Self
+    where
+        A: IntoIterator<Item = &'a AlleleUid>,
+    {
         let mut out = Self::default();
-        for ((uid, pos), place) in alleles
-            .filter_map(|uid| allele_linear_locus(uid).map(|(_, pos, _)| (uid, pos)))
-            .zip(0_u32..)
-        {
-            out.places.insert(*uid, place);
-            out.positions.push(pos);
+        let mut place = 0_u32;
+        for (contig, alleles) in windows {
+            if out.spots.len() >= ALLELES_AT_ONCE && !out.positions.contains_key(&contig) {
+                break;
+            }
+            let positions = out.positions.entry(contig).or_default();
+            for uid in alleles {
+                let Some((_, pos, _)) = allele_linear_locus(uid) else {
+                    continue;
+                };
+                out.places.insert(*uid, place);
+                out.spots.push(spot(contig, pos));
+                positions.push(pos);
+                place = place.saturating_add(1);
+            }
         }
-        out.sorted_positions.clone_from(&out.positions);
-        out.sorted_positions.sort_unstable();
-        out.sorted_positions.dedup();
+        for positions in out.positions.values_mut() {
+            positions.sort_unstable();
+            positions.dedup();
+        }
         out
     }
 
-    fn positions_in(&self, (from, until): (u32, u32)) -> &[u32] {
-        let all = &self.sorted_positions;
-        let start = all.partition_point(|pos| *pos < from);
-        let end = all.partition_point(|pos| *pos <= until);
-        all.get(start..end).unwrap_or_default()
+    /// The positions between two spots by contig.
+    fn positions_in(&self, (from, until): (u64, u64)) -> impl Iterator<Item = (ContigId, &[u32])> {
+        let parts = self.positions.iter().map(move |(contig, all)| {
+            let start = all.partition_point(|pos| spot(*contig, *pos) < from);
+            let end = all.partition_point(|pos| spot(*contig, *pos) <= until);
+            (*contig, all.get(start..end).unwrap_or_default())
+        });
+        parts.filter(|(_, positions)| !positions.is_empty())
     }
 
-    fn is_until(&self, place: u32, until: u32) -> bool {
+    fn is_until(&self, place: u32, until: u64) -> bool {
         let place = usize::try_from(place).ok();
-        let pos = place.and_then(|place| self.positions.get(place));
-        pos.is_some_and(|pos| *pos <= until)
+        let spot = place.and_then(|place| self.spots.get(place));
+        spot.is_some_and(|spot| *spot <= until)
+    }
+
+    /// The last spot, or `from` if there is none behind it.
+    fn last_from(&self, from: u64) -> u64 {
+        self.spots.iter().copied().max().unwrap_or(from).max(from)
     }
 }
 
@@ -123,8 +152,8 @@ pub struct PhaseSource<'e> {
     callsets: HashMap<(GlobalSubjectId, ModalitySlot), Callset>,
     contig: Option<ContigId>,
     alleles: Alleles,
-    /// Bases of the contig that are read at once.
-    reach: u32,
+    /// How far a capsule is read at once.
+    reach: u64,
     known: HashMap<CallsetId, Capsule>,
     pub capsules_read: u64,
 }
@@ -187,7 +216,7 @@ impl<'e> PhaseSource<'e> {
             callsets,
             contig: None,
             alleles: Alleles::default(),
-            reach: u32::MAX,
+            reach: u64::MAX,
             known: HashMap::new(),
             capsules_read: 0,
         }
@@ -198,8 +227,11 @@ impl<'e> PhaseSource<'e> {
     }
 
     fn is_known(&self, id: CallsetId, (first, last): (u32, u32)) -> bool {
-        let part = self.known.get(&id).map(|c| c.part);
-        part.is_some_and(|(from, until)| from <= first && last <= until)
+        let (Some(contig), Some(capsule)) = (self.contig, self.known.get(&id)) else {
+            return false;
+        };
+        let (from, until) = capsule.part;
+        from <= spot(contig, first) && spot(contig, last) <= until
     }
 
     /// Whether the genotype of `carrier` can be phased with others.
@@ -242,7 +274,6 @@ impl<'e> PhaseSource<'e> {
         let callset = self.callset(carrier)?;
         let (set, first) = match (carrier.first, callset.sets) {
             (Some(first), Sets::None) => (UNNAMED, first),
-            (Some(_), Sets::Lost) => return None,
             (Some(first), Sets::InCapsule) => {
                 let [of_first, of_second] = self.phased(callset, uid)?.sets;
                 (if first { of_first } else { of_second }, first)
@@ -251,7 +282,7 @@ impl<'e> PhaseSource<'e> {
                 let phased = self.phased(callset, uid)?;
                 (phased.sets[0], phased.first?)
             }
-            (None, _) => return None,
+            (Some(_), Sets::Lost) | (None, _) => return None,
         };
         let name = Some(set).filter(|set| *set != UNNAMED);
         Some(((carrier.modality.as_u8(), name), first))
@@ -280,16 +311,23 @@ impl<'e> PhaseSource<'e> {
         capsule.lines.get(at.ok()?).map(|(_, line)| line)
     }
 
-    /// Goes on to `contig`, where `alleles` were selected.
-    pub fn enter<'a>(&mut self, contig: ContigId, alleles: impl Iterator<Item = &'a AlleleUid>) {
+    /// Goes on to `contig`. `windows` has the selected alleles of it and of all contigs behind it,
+    /// in this order.
+    pub fn enter<'a, A>(&mut self, contig: ContigId, windows: impl Iterator<Item = (ContigId, A)>)
+    where
+        A: IntoIterator<Item = &'a AlleleUid>,
+    {
         self.contig = Some(contig);
-        self.alleles = Alleles::new(alleles);
-        self.reach = u32::MAX;
-        self.known.clear();
+        self.reach = u64::MAX;
+        if !self.alleles.positions.contains_key(&contig) {
+            self.known.clear();
+            self.alleles = Alleles::new(windows);
+        }
     }
 
     /// Reads what `callsets` have about the selected alleles from the position `from` to `last`, and
-    /// about later ones as far as there is room for them. Nothing before `from` is needed again.
+    /// about later ones as far as there is room for them, also on the next contigs, as it takes long
+    /// to decompress a capsule. Nothing before `from` is needed again.
     ///
     /// # Errors
     /// Returns storage, decryption and decoding errors.
@@ -301,6 +339,7 @@ impl<'e> PhaseSource<'e> {
         let Some(contig) = self.contig.filter(|_| !callsets.is_empty()) else {
             return Ok(());
         };
+        let (from, last) = (spot(contig, from), spot(contig, last));
         let runtime = Handle::try_current().map_err(|e| CoreError::Storage(e.to_string()))?;
         let callsets: Vec<CallsetId> = callsets.iter().copied().collect();
         self.known.retain(|_, capsule| capsule.part.1 >= from);
@@ -315,10 +354,12 @@ impl<'e> PhaseSource<'e> {
                 let bytes = runtime.block_on(engine.read_callset_capsule(*id))?;
                 let cryptor = engine.cryptor().map(|c| &**c);
                 let reader = WarpCapsuleReader::open(&bytes, cryptor)?;
-                let wanted = alleles.positions_in((from, until));
-                let calls = reader.read_stored_calls(contig, wanted)?;
                 let part = (from, until);
-                let capsule = Capsule::new(part, reader.keeps_phase_sets(), calls, alleles);
+                let mut capsule = Capsule::new(part, reader.keeps_phase_sets());
+                for (contig, positions) in alleles.positions_in(part) {
+                    capsule.add(reader.read_stored_calls(contig, positions)?, alleles);
+                }
+                capsule.finish();
                 Ok((*id, capsule))
             };
             // This thread belongs to the runtime, so that it must not wait for it.
@@ -329,7 +370,7 @@ impl<'e> PhaseSource<'e> {
             n_read = n_read.saturating_add(read.len());
             self.known.extend(read);
             while until > last && held(&self.known) > MAX_HELD {
-                self.reach = until.min(last_of(alleles, from)).saturating_sub(from) / 2;
+                self.reach = until.min(alleles.last_from(from)).saturating_sub(from) / 2;
                 until = from.saturating_add(self.reach).max(last);
                 for capsule in self.known.values_mut() {
                     capsule.shorten(until, alleles);
@@ -357,15 +398,19 @@ impl<'e> PhaseSource<'e> {
     }
 }
 
-/// Position of the last selected allele, or `from` without one.
-fn last_of(alleles: &Alleles, from: u32) -> u32 {
-    alleles.sorted_positions.last().copied().unwrap_or(from)
-}
-
 impl Capsule {
-    fn new(part: (u32, u32), keeps_sets: bool, calls: Vec<StoredCall>, alleles: &Alleles) -> Self {
+    fn new(part: (u64, u64), keeps_sets: bool) -> Self {
+        Self {
+            part,
+            keeps_sets,
+            phased: Vec::new(),
+            lines: Vec::new(),
+        }
+    }
+
+    /// Adds the genotypes of a contig.
+    fn add(&mut self, calls: Vec<StoredCall>, alleles: &Alleles) {
         let mut names: HashMap<SetName, u32> = HashMap::new();
-        let (mut phased, mut lines) = (Vec::new(), Vec::new());
         for call in calls {
             let alt = call.source_alt_index.max(1);
             let Some(place) = alleles.places.get(&call.allele_uid) else {
@@ -374,7 +419,7 @@ impl Capsule {
             if !call.gt.alleles.contains(&Some(alt)) {
                 continue;
             }
-            if let Some((sets, first)) = phase_sets(&call).filter(|_| keeps_sets) {
+            if let Some((sets, first)) = phase_sets(&call).filter(|_| self.keeps_sets) {
                 let sets = sets.map(|name| {
                     let Some(name) = name else {
                         return UNNAMED;
@@ -382,30 +427,29 @@ impl Capsule {
                     let next = u32::try_from(names.len()).unwrap_or(UNNAMED);
                     *names.entry(name).or_insert(next)
                 });
-                phased.push(Phased {
+                self.phased.push(Phased {
                     allele: *place,
                     sets,
                     first,
                 });
             }
-            lines.extend(source_line(&call, alt).map(|line| (*place, line)));
-        }
-        // The first record of an allele counts.
-        phased.sort_by_key(|p| p.allele);
-        phased.dedup_by_key(|p| p.allele);
-        phased.shrink_to_fit();
-        lines.sort_by_key(|(allele, _)| *allele);
-        lines.dedup_by_key(|(allele, _)| *allele);
-        Self {
-            part,
-            keeps_sets,
-            phased,
-            lines,
+            let line = source_line(&call, alt);
+            self.lines.extend(line.map(|line| (*place, line)));
         }
     }
 
-    /// Forgets what is behind the position `until`.
-    fn shorten(&mut self, until: u32, alleles: &Alleles) {
+    /// Makes the genotypes searchable.
+    fn finish(&mut self) {
+        // The first record of an allele counts.
+        self.phased.sort_by_key(|p| p.allele);
+        self.phased.dedup_by_key(|p| p.allele);
+        self.phased.shrink_to_fit();
+        self.lines.sort_by_key(|(allele, _)| *allele);
+        self.lines.dedup_by_key(|(allele, _)| *allele);
+    }
+
+    /// Forgets what is behind the spot `until`.
+    fn shorten(&mut self, until: u64, alleles: &Alleles) {
         self.part.1 = self.part.1.min(until);
         self.phased.retain(|p| alleles.is_until(p.allele, until));
         self.phased.shrink_to_fit();

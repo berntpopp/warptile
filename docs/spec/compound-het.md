@@ -108,9 +108,11 @@ once. A group is `everyone`, `cases`, `controls`, one named by `--group`, or a s
 
 `--samples` restricts all three tables; parents need not be named in it.
 
-Genotypes are read only in windows with a selected allele. Capsules are read, a contig at a time, only for
-persons with two selected alleles of a gene that are phased in a file with phase sets, or that lie within 50
-bases of each other.
+Genotypes are read only in windows with a selected allele, and of these only the blocks of 4 kb and of alleles
+that contain one. Capsules are read only for persons with two selected alleles of a gene that are phased in a
+file with phase sets, or that lie within 50 bases of each other. A capsule must be decompressed as a whole, so
+it is read once for as many contigs as have 2 million selected alleles together, and at most 16 million
+genotypes of all capsules are held at a time.
 
 ## Choices that other programs make differently
 

@@ -92,12 +92,15 @@ impl WarptileEngine {
         let (Some(&(first, _)), Some(&(last, _))) = (located.first(), located.last()) else {
             return Ok(Vec::new());
         };
+        let mut positions: Vec<u32> = located.iter().map(|(pos, _)| *pos).collect();
+        positions.dedup();
         let scan = ScanRequest {
             contig: window.contig,
             range: first..last.saturating_add(1),
             order: PrecedenceOrder::default_for_class(VariantClass::Snv),
             only: None,
             phase: true,
+            positions: Some(positions),
         };
         let mut parents: BTreeMap<SubjectStripeId, Vec<GlobalSubjectId>> = BTreeMap::new();
         for &parent in &request.parents {
