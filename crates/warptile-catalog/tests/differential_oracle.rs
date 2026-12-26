@@ -25,6 +25,7 @@ use crate::oracle_model::assert_analytics::{
     assert_scores_and_associations, assert_window_summaries,
 };
 use crate::oracle_model::assertions::assert_full_equivalence;
+use crate::oracle_model::batches::{Step, apply_step, arb_step, assert_other_alleles};
 use crate::oracle_model::ops::{
     GermlinePayloadGen, GtPattern, Op, RecordGen, RefBlockGen, arb_op_sequence, arb_people_op,
 };
@@ -277,6 +278,62 @@ fn differential_summaries_with_people_added_later() {
     let (all, with_new_alleles) = extended.get();
     assert!(all > 1_000, "{all}");
     assert!(with_new_alleles > 100, "{with_new_alleles}");
+}
+
+/// Bulk imports between changes of any other kind: the summaries to which the new people were added
+/// are those of the genotypes, also for alleles that no summary lists.
+#[test]
+fn differential_summaries_after_batches() {
+    let used = std::cell::Cell::new((0, 0, 0));
+    let config = ProptestConfig {
+        cases: 40,
+        max_shrink_iters: 2_048,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let everybody: Vec<usize> = (0..10).collect();
+    let steps = (
+        prop::collection::vec(arb_people_op(vec![0, 3, 5, 8]), 2..=6),
+        prop::collection::vec(arb_step(everybody.clone(), everybody), 3..=8),
+        any::<bool>(),
+    );
+    let run = |(first, steps, tiles_only): (Vec<Op>, Vec<Step>, bool)| {
+        block_on(async {
+            let universe = Universe::standard();
+            let mut cfg = universe.engine_config();
+            if tiles_only {
+                cfg.storage_profile = StorageProfile::LocusGt;
+            }
+            let mut engine = WarptileEngine::init_in_memory(cfg.clone()).await.unwrap();
+            let mut oracle = ReferenceOracle::new(&cfg);
+            let mut next = 1_u64;
+            for op in &first {
+                apply_op(&mut engine, &mut oracle, op, &universe, &mut next).await;
+            }
+            let write = Op::WriteSummaries;
+            apply_op(&mut engine, &mut oracle, &write, &universe, &mut next).await;
+            for (idx, step) in steps.iter().enumerate() {
+                let ctx = format!("step={idx} {step:?}");
+                apply_step(&mut engine, &mut oracle, &universe, step, &mut next).await;
+                assert_window_summaries(&engine, &universe, &BTreeMap::new(), &ctx);
+                let usable = assert_other_alleles(&engine, &universe, &ctx);
+                let (added, compared, batches) = used.get();
+                let is_batch = matches!(step, Step::Batch(..));
+                let now = u64::from(is_batch) * engine.window_summaries_added_to();
+                used.set((
+                    added + now,
+                    compared + usable,
+                    batches + usize::from(is_batch),
+                ));
+            }
+            assert_full_equivalence(&engine, &oracle, &universe, "after the last").await;
+        });
+        Ok(())
+    };
+    TestRunner::new(config).run(&steps, run).unwrap();
+    let (added, compared, _) = used.get();
+    assert!(added > 100, "{added}");
+    assert!(compared > 500, "{compared}");
 }
 
 #[tokio::test]

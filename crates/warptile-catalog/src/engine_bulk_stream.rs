@@ -60,6 +60,9 @@ pub struct BulkWindowIngestSession {
     stripe_meta: BTreeMap<SubjectStripeId, (u64, u64)>,
     /// Per-stripe staged window outcomes: `Some(sref)` uploaded tile, `None` removed window.
     staged_windows: BTreeMap<SubjectStripeId, BTreeMap<WindowId, Option<StripeStateRef>>>,
+    /// Windows with a tile that was built again from facts, which tells nothing about what it has
+    /// in common with the stored one.
+    rebuilt_windows: BTreeSet<WindowId>,
     capsule_locations: HashMap<CallsetId, CapsuleLocation>,
     sealed_packs: Vec<BlobPackDescriptor>,
     report: BulkIngestReport,
@@ -181,6 +184,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         open_guard: Arc::clone(&engine.writer.bulk_sessions),
         stripe_meta,
         staged_windows: BTreeMap::new(),
+        rebuilt_windows: BTreeSet::new(),
         capsule_locations: HashMap::new(),
         sealed_packs: Vec::new(),
         report: BulkIngestReport::default(),
@@ -392,6 +396,7 @@ impl BulkWindowIngestSession {
         }
         self.compact_untouched_incremental_windows(engine).await?;
 
+        let added_people = Box::new(self.added_people(engine));
         let t_commit = Instant::now();
         let compacted_stripes = self.working_vectors.len();
         let mut staged_batch = Vec::with_capacity(compacted_stripes);
@@ -429,6 +434,7 @@ impl BulkWindowIngestSession {
         let snapshot = engine
             .flush_with_compactions(&staged_batch, Some(&registration))
             .await?;
+        engine.added_people = added_people;
         self.report.upload_and_commit_ms += t_commit.elapsed().as_secs_f64() * 1000.0;
         self.report.committed_seq = snapshot.seq.0;
         self.report.callset_count = self.callsets_meta.len();

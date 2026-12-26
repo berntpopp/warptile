@@ -2,38 +2,28 @@
 //! no genotypes.
 //!
 //! A summary holds what [`WarptileEngine::query_window_summary`] returned when it was written. It
-//! never changes an answer: it carries a digest of every input of that query, and a reader whose
-//! inputs differ evaluates the genotypes instead. Only the uncompacted data of subjects registered
-//! later is no part of the digest, because their counts can be added, see
-//! `window_summary_extend.rs`. The layout is specified in `docs/spec/wtl-supertile-v1.md`.
+//! never changes an answer: it carries digests of every input of that query, and a reader whose
+//! inputs differ evaluates the genotypes instead. Only the data of subjects registered later is no
+//! part of the digests, because their counts can be added, by a reader (`window_summary_extend.rs`)
+//! or after an import (`window_summary_add.rs`). The layout is specified in `docs/spec/wsum-v4.md`.
 
 use std::collections::HashMap;
 
 use sha2::{Digest as _, Sha256};
-use warptile_core::popgen::hwe_mid_p;
-use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AlleleUid, CoreError, PrecedenceOrder, SubjectStripeId, VariantClass, WindowId,
 };
 
 use crate::engine::WarptileEngine;
-use crate::frame::{decode_frame, encode_frame, len_u64, to_usize};
 use crate::manifest::WindowSummaryRef;
+use crate::query::{QueryContext, StripeSubjectSets};
 use crate::query_bits::{Bits, words_for};
 use crate::query_region::{RegionSiteSummary, SiteCounts};
-use crate::window_summary_inputs::{InputsNow, StripeSubjects, inputs_digest};
-
-/// Frame magic of a window summary.
-pub const MAGIC_WINDOW_SUMMARY_V1: [u8; 8] = *b"WSUM\x01\x00\x00\x00";
-
-/// Same layout, with mid-p values that count equally likely outcomes alike on both sides. Those of
-/// version 1 are computed again when it is read.
-pub const MAGIC_WINDOW_SUMMARY_V2: [u8; 8] = *b"WSUM\x02\x00\x00\x00";
-/// Version 2, followed by the alleles that the summarized tiles do not mention. It is only written
-/// if there are any.
-pub const MAGIC_WINDOW_SUMMARY_V3: [u8; 8] = *b"WSUM\x03\x00\x00\x00";
-const ZSTD_LEVEL: i32 = 3;
-const MAX_BODY_BYTES: usize = 1 << 28;
+use crate::window_summary_inputs::{StripeSubjects, inputs_digest, window_digest};
+use crate::window_summary_stripes::{
+    StripeInputs, StripesNow, TilesBefore, compare, stripe_digest,
+};
+use crate::window_track::CallableTrack;
 
 /// Digest identifying a list of alleles, in order.
 #[must_use]
@@ -50,30 +40,53 @@ pub(crate) fn allele_check(uid: &AlleleUid) -> u32 {
     crc32fast::hash(&uid.to_bytes())
 }
 
+/// Three bytes that tell an allele from its neighbours, up to a collision.
+pub(crate) fn allele_mark(uid: &AlleleUid) -> [u8; 3] {
+    let [a, b, c, ..] = uid.vrs_digest;
+    [a, b, c]
+}
+
+/// What the counts depend on, as it was when the summary was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Inputs {
+    /// One digest for everything, as up to version 3.
+    Whole([u8; 32], Vec<StripeSubjects>),
+    /// Digest of the window and those of its stripes.
+    Stripes([u8; 32], Vec<StripeInputs>),
+}
+
+/// What the counts depend on, compared with the store as it is now.
+#[derive(Debug, Default)]
+pub(crate) struct InputsNow {
+    /// Whether the counts are still right for the subjects of the summary.
+    pub(crate) is_same: bool,
+    /// Subjects with uncompacted data that were registered after the summary was written.
+    pub(crate) later: StripeSubjectSets,
+}
+
 /// Counts of every allele of one window; see the module documentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowSummary {
-    inputs: [u8; 32],
-    alleles: [u8; 32],
+    pub(crate) inputs: Inputs,
+    pub(crate) alleles: [u8; 32],
     /// Digest of the alleles that were to be listed even without carriers.
-    listed: [u8; 32],
+    pub(crate) listed: [u8; 32],
     /// Bit per modality present in the summarized tiles.
-    modalities: u8,
-    subjects: Vec<StripeSubjects>,
-    /// Indices of the alleles that no summarized tile mentions, with [`allele_check`].
-    untiled: Vec<(u32, u32)>,
+    pub(crate) modalities: u8,
+    /// Indices of the alleles that no summarized tile mentions, with [`allele_check`]. Only in
+    /// version 3.
+    pub(crate) untiled: Vec<(u32, u32)>,
+    /// [`allele_mark`] of each allele. Empty before version 4.
+    pub(crate) marks: Vec<[u8; 3]>,
+    /// Counts for alleles that are not among these. Missing before version 4.
+    pub(crate) track: Option<CallableTrack>,
     /// Distinct counts; most alleles are rare and share them with others.
-    distinct: Vec<SiteCounts>,
+    pub(crate) distinct: Vec<SiteCounts>,
     /// Index into `distinct` per allele.
-    row_of: Vec<u32>,
+    pub(crate) row_of: Vec<u32>,
 }
 
 impl WindowSummary {
-    /// Whether the inputs of the summary are those behind `now`, except for later subjects.
-    pub(crate) fn is_of(&self, now: &InputsNow) -> bool {
-        now.digest == Some(self.inputs)
-    }
-
     /// Check of the allele at `index` if no summarized tile mentions it.
     pub(crate) fn untiled_check(&self, index: u32) -> Option<u32> {
         let at = self
@@ -93,6 +106,7 @@ impl WindowSummary {
         Self {
             alleles,
             untiled: Vec::new(),
+            marks: Vec::new(),
             distinct,
             row_of,
             ..self
@@ -123,140 +137,41 @@ impl WindowSummary {
         &self.row_of
     }
 
-    fn encode(&self) -> Result<Vec<u8>, CoreError> {
-        let mut w = WireWriter::with_capacity(256 + self.row_of.len().saturating_mul(2));
-        w.write_raw(&self.inputs);
-        w.write_raw(&self.alleles);
-        w.write_raw(&self.listed);
-        w.write_u8(self.modalities);
-        w.write_varint_u64(len_u64(self.subjects.len(), "summary stripes")?);
-        for s in &self.subjects {
-            w.write_u32(s.stripe.0);
-            w.write_varint_u64(len_u64(s.words.len(), "summary subject words")?);
-            for &word in &s.words {
-                w.write_u64(word);
+    /// Compares what the summary depends on with the store, taking the tiles of `before` for the
+    /// current ones.
+    ///
+    /// # Errors
+    /// Returns encoding errors.
+    pub(crate) fn inputs_now(
+        &self,
+        ctx: QueryContext<'_>,
+        window: WindowId,
+        order: PrecedenceOrder,
+        before: &TilesBefore,
+    ) -> Result<(InputsNow, StripesNow), CoreError> {
+        let mut now = StripesNow::default();
+        let (is_same, later) = match &self.inputs {
+            // Only the later versions are added to, so the tiles of `before` do not matter.
+            Inputs::Whole(digest, subjects) => {
+                let whole = inputs_digest(ctx, window, order, self.modalities, subjects)?;
+                (
+                    whole.digest == Some(*digest) && before.is_empty(),
+                    whole.later,
+                )
             }
-        }
-        w.write_varint_u64(len_u64(self.distinct.len(), "summary distinct counts")?);
-        for counts in &self.distinct {
-            for value in counts.counts() {
-                w.write_varint_u64(value);
+            Inputs::Stripes(digest, stripes) => {
+                if window_digest(ctx, window, order, self.modalities)? == *digest {
+                    now = compare(ctx, window, self.modalities, stripes, before)?;
+                }
+                (now.are_same, std::mem::take(&mut now.later))
             }
-            w.write_u64(counts.hwe_mid_p.to_bits());
-        }
-        w.write_varint_u64(len_u64(self.row_of.len(), "summary alleles")?);
-        for &row in &self.row_of {
-            w.write_varint_u64(u64::from(row));
-        }
-        let magic = if self.untiled.is_empty() {
-            MAGIC_WINDOW_SUMMARY_V2
-        } else {
-            w.write_varint_u64(len_u64(
-                self.untiled.len(),
-                "summary alleles without a tile",
-            )?);
-            for &(index, check) in &self.untiled {
-                w.write_varint_u64(u64::from(index));
-                w.write_u32(check);
-            }
-            MAGIC_WINDOW_SUMMARY_V3
         };
-        let raw = w.into_bytes();
-        let packed = zstd::bulk::compress(&raw, ZSTD_LEVEL)
-            .map_err(|e| CoreError::Codec(format!("compress window summary: {e}")))?;
-        let mut body = WireWriter::with_capacity(packed.len().saturating_add(8));
-        body.write_u64(len_u64(raw.len(), "window summary length")?);
-        body.write_raw(&packed);
-        encode_frame(magic, body.as_slice())
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        let is_first = bytes.starts_with(&MAGIC_WINDOW_SUMMARY_V1);
-        let has_untiled = bytes.starts_with(&MAGIC_WINDOW_SUMMARY_V3);
-        let magic = match (is_first, has_untiled) {
-            (true, _) => MAGIC_WINDOW_SUMMARY_V1,
-            (_, true) => MAGIC_WINDOW_SUMMARY_V3,
-            _ => MAGIC_WINDOW_SUMMARY_V2,
-        };
-        let mut body = WireCursor::new(decode_frame(magic, bytes)?);
-        let raw_len = to_usize(body.read_u64()?, "window summary length")?;
-        if raw_len > MAX_BODY_BYTES {
-            return Err(CoreError::Codec(format!(
-                "window summary of {raw_len} bytes exceeds the limit of {MAX_BODY_BYTES}"
-            )));
-        }
-        let packed = body.read_slice(body.remaining())?;
-        let raw = zstd::bulk::decompress(packed, raw_len)
-            .map_err(|e| CoreError::Codec(format!("decompress window summary: {e}")))?;
-        let mut r = WireCursor::new(&raw);
-        // The least size of an element bounds the allocations below.
-        let read_len = |r: &mut WireCursor<'_>, min_bytes: usize| -> Result<usize, CoreError> {
-            let len = to_usize(r.read_varint_u64()?, "window summary count")?;
-            if len > r.remaining() / min_bytes {
-                return Err(CoreError::Codec("window summary is truncated".to_owned()));
-            }
-            Ok(len)
-        };
-        let inputs = r.read_array()?;
-        let alleles = r.read_array()?;
-        let listed = r.read_array()?;
-        let modalities = r.read_u8()?;
-        let mut subjects = Vec::new();
-        for _ in 0..read_len(&mut r, 5)? {
-            let stripe = SubjectStripeId(r.read_u32()?);
-            let words = (0..read_len(&mut r, 8)?)
-                .map(|_| r.read_u64())
-                .collect::<Result<_, _>>()?;
-            subjects.push(StripeSubjects { stripe, words });
-        }
-        let distinct_count = read_len(&mut r, SiteCounts::FIELDS + 8)?;
-        let mut distinct = Vec::with_capacity(distinct_count);
-        for _ in 0..distinct_count {
-            let mut counts = [0_u64; SiteCounts::FIELDS];
-            for value in &mut counts {
-                *value = r.read_varint_u64()?;
-            }
-            let stored = f64::from_bits(r.read_u64()?);
-            let mut counts = SiteCounts::new(counts, stored);
-            if is_first {
-                let [hom_ref, het, hom_alt] = counts.hwe;
-                counts.hwe_mid_p = hwe_mid_p(hom_ref, het, hom_alt);
-            }
-            distinct.push(counts);
-        }
-        let row_count = read_len(&mut r, 1)?;
-        let mut row_of = Vec::with_capacity(row_count);
-        for _ in 0..row_count {
-            let row = r.read_varint_u64()?;
-            let known = usize::try_from(row).is_ok_and(|i| i < distinct.len());
-            row_of.push(u32::try_from(row).ok().filter(|_| known).ok_or_else(|| {
-                CoreError::Codec(format!("window summary refers to missing counts {row}"))
-            })?);
-        }
-        let mut untiled = Vec::new();
-        if has_untiled {
-            for _ in 0..read_len(&mut r, 5)? {
-                let index = u32::try_from(r.read_varint_u64()?).unwrap_or(u32::MAX);
-                untiled.push((index, r.read_u32()?));
-            }
-        }
-        if !r.is_eof() {
-            return Err(CoreError::Codec(
-                "window summary has trailing bytes".to_owned(),
-            ));
-        }
-        Ok(Self {
-            inputs,
-            alleles,
-            listed,
-            modalities,
-            subjects,
-            untiled,
-            distinct,
-            row_of,
-        })
+        Ok((InputsNow { is_same, later }, now))
     }
 }
+
+/// A stored summary with what [`WindowSummary::inputs_now`] told about it.
+pub(crate) type StoredSummary = (WindowSummary, InputsNow, StripesNow);
 
 impl WarptileEngine {
     /// The stored summary of `window`, if there is one and it still equals what
@@ -271,9 +186,8 @@ impl WarptileEngine {
         class: VariantClass,
     ) -> Result<Option<WindowSummary>, CoreError> {
         let read = self.read_window_summary(window, class)?;
-        Ok(read.and_then(|(summary, now)| {
-            (summary.is_of(&now) && now.later.is_empty()).then_some(summary)
-        }))
+        Ok(read
+            .and_then(|(summary, now, _)| (now.is_same && now.later.is_empty()).then_some(summary)))
     }
 
     /// The stored summary of `window`, outdated or not, with its inputs as they are now.
@@ -281,156 +195,125 @@ impl WarptileEngine {
         &self,
         window: WindowId,
         class: VariantClass,
-    ) -> Result<Option<(WindowSummary, InputsNow)>, CoreError> {
+    ) -> Result<Option<StoredSummary>, CoreError> {
         let ctx = self.query_context();
-        let Some(WindowSummaryRef {
-            object_key,
-            byte_len,
-        }) = ctx.partitions.window_summary(window)
-        else {
+        let Some(stored) = ctx.partitions.window_summary(window) else {
             return Ok(None);
         };
-        let bytes = ctx
-            .tile_cache
-            .fetch_range_tracked(object_key, 0..*byte_len)?;
-        let summary = WindowSummary::decode(&bytes)?;
+        let summary = self.fetch_summary(stored)?;
         let order = PrecedenceOrder::default_for_class(class);
-        let now = inputs_digest(ctx, window, order, summary.modalities, &summary.subjects)?;
-        Ok(Some((summary, now)))
+        let (inputs, stripes) = summary.inputs_now(ctx, window, order, &TilesBefore::new())?;
+        Ok(Some((summary, inputs, stripes)))
+    }
+
+    pub(crate) fn fetch_summary(
+        &self,
+        stored: &WindowSummaryRef,
+    ) -> Result<WindowSummary, CoreError> {
+        let range = 0..stored.byte_len;
+        let bytes = self
+            .tile_cache
+            .fetch_range_tracked(&stored.object_key, range)?;
+        WindowSummary::decode(&bytes)
     }
 
     /// Evaluates `window` and encodes its summary; `None` while a summary cannot
-    /// apply, see [`inputs_digest`]. `outdated` is what [`Self::read_window_summary`] returned.
+    /// apply, see [`stripe_digest`]. `outdated` is what [`Self::read_window_summary`] returned.
     pub(crate) fn build_window_summary(
         &self,
         window: WindowId,
         listed: &[AlleleUid],
-        outdated: Option<&(WindowSummary, InputsNow)>,
+        outdated: Option<&StoredSummary>,
     ) -> Result<Option<Vec<u8>>, CoreError> {
         let ctx = self.query_context();
         let mut modalities = 0_u8;
-        let mut subjects = Vec::new();
-        let mut tiles = Vec::new();
+        let mut stripes = Vec::new();
         for stripe in ctx.stripes_in_window(window) {
-            let (Some(vector), Some(tile)) = (
-                ctx.vectors.get(&stripe),
+            let (Some(subjects), Some(tile)) = (
+                registered(ctx, stripe),
                 ctx.partitions.tile_stripe_ref(window, stripe),
             ) else {
                 return Ok(None);
             };
-            let mut known = vector.registered_subjects.clone();
-            for active in &vector.active_by_modality {
-                known.or_inplace(active);
-            }
-            let words = Bits::from_bitmap(words_for(&known), &known)
-                .as_words()
-                .to_vec();
-            subjects.push(StripeSubjects { stripe, words });
-            let tile = ctx.tile_cache.get_or_load_view(tile)?;
-            for entry in tile.section_directory()? {
+            stripes.push((subjects, tile.object_key.as_str()));
+            for entry in ctx.tile_cache.get_or_load_view(tile)?.section_directory()? {
                 modalities |= entry.modality.bit();
             }
-            tiles.push(tile);
+        }
+        let mut inputs = Vec::with_capacity(stripes.len());
+        for (subjects, tile) in stripes {
+            // Reading many uncompacted records twice would take as long as the evaluation.
+            let known = outdated.and_then(|old| known_digest(old, modalities, &subjects));
+            let digest = match known {
+                Some(digest) => digest,
+                None => match stripe_digest(ctx, window, modalities, &subjects, tile)? {
+                    Some((digest, _)) => digest,
+                    None => return Ok(None),
+                },
+            };
+            inputs.push(StripeInputs { subjects, digest });
         }
         let class = VariantClass::Snv;
         let order = PrecedenceOrder::default_for_class(class);
-        let same = |old: &&(WindowSummary, InputsNow)| {
-            old.0.modalities == modalities && old.0.subjects == subjects
-        };
-        // Reading many uncompacted records twice would take as long as the evaluation.
-        let inputs = match outdated.filter(same) {
-            Some((_, now)) => now.digest,
-            None => inputs_digest(ctx, window, order, modalities, &subjects)?.digest,
-        };
-        let Some(inputs) = inputs else {
-            return Ok(None);
-        };
         let rows = self.query_window_summary(window, &(0..u32::MAX), class, listed)?;
-        let mut index: HashMap<([u64; SiteCounts::FIELDS], u64), u32> = HashMap::new();
-        let mut distinct = Vec::new();
-        let mut row_of = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let counts = row.site_counts();
-            let next = u32::try_from(distinct.len()).unwrap_or(u32::MAX);
-            let key = (counts.counts(), counts.hwe_mid_p.to_bits());
-            row_of.push(*index.entry(key).or_insert_with(|| {
-                distinct.push(counts);
-                next
-            }));
-        }
-        let untiled = rows.iter().zip(0..).filter(|(row, _)| {
-            let mut tiles = tiles.iter();
-            !tiles.any(|tile| tile.allele_index(&row.allele_uid).is_some())
-        });
-        let untiled = untiled.map(|(row, index)| (index, allele_check(&row.allele_uid)));
+        let mut counts = DistinctCounts::default();
+        let row_of = rows.iter().map(|row| counts.index_of(row.site_counts()));
+        let row_of = row_of.collect();
         let summary = WindowSummary {
-            inputs,
-            untiled: untiled.collect(),
+            inputs: Inputs::Stripes(window_digest(ctx, window, order, modalities)?, inputs),
+            untiled: Vec::new(),
+            marks: rows.iter().map(|r| allele_mark(&r.allele_uid)).collect(),
+            track: Some(CallableTrack::count(ctx, window, order)?),
             alleles: allele_list_digest(rows.iter().map(|r: &RegionSiteSummary| &r.allele_uid)),
             listed: allele_list_digest(listed),
             modalities,
-            subjects,
-            distinct,
+            distinct: counts.distinct,
             row_of,
         };
         summary.encode().map(Some)
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::*;
+/// The current digest of a stripe, if it was computed to compare the stored summary.
+fn known_digest(
+    (summary, _, now): &StoredSummary,
+    modalities: u8,
+    subjects: &StripeSubjects,
+) -> Option<[u8; 32]> {
+    let Inputs::Stripes(_, stripes) = &summary.inputs else {
+        return None;
+    };
+    let mut same = stripes.iter().filter(|s| s.subjects == *subjects);
+    same.next().filter(|_| summary.modalities == modalities)?;
+    now.digests.get(&subjects.stripe).copied()
+}
 
-    /// The encoded summary whose body ends with `counts` claimed distinct counts and `padding`.
-    fn claiming(counts: u64, padding: usize) -> Vec<u8> {
-        let mut raw = WireWriter::new();
-        raw.write_raw(&[0; 97]);
-        raw.write_varint_u64(0);
-        raw.write_varint_u64(counts);
-        raw.write_raw(&vec![0; padding]);
-        let raw = raw.into_bytes();
-        let mut body = WireWriter::new();
-        body.write_u64(len_u64(raw.len(), "test").unwrap());
-        body.write_raw(&zstd::bulk::compress(&raw, 1).unwrap());
-        encode_frame(MAGIC_WINDOW_SUMMARY_V1, body.as_slice()).unwrap()
+/// The subjects of `stripe` that have been registered so far.
+pub(crate) fn registered(ctx: QueryContext<'_>, stripe: SubjectStripeId) -> Option<StripeSubjects> {
+    let vector = ctx.vectors.get(&stripe)?;
+    let mut known = vector.registered_subjects.clone();
+    for active in &vector.active_by_modality {
+        known.or_inplace(active);
     }
+    let words = Bits::from_bitmap(words_for(&known), &known);
+    let words = words.as_words().to_vec();
+    Some(StripeSubjects { stripe, words })
+}
 
-    #[test]
-    fn mid_p_values_of_the_first_version_are_computed_again() {
-        // Genotype counts 2/4/0, for which the first version had 135 / 495.
-        let counts = SiteCounts::new([4, 4, 12, 0, 6, 4, 0, 2, 4, 0], 135.0 / 495.0);
-        let summary = WindowSummary {
-            inputs: [0; 32],
-            alleles: [0; 32],
-            listed: [0; 32],
-            modalities: 0,
-            subjects: Vec::new(),
-            untiled: Vec::new(),
-            distinct: vec![counts],
-            row_of: vec![0],
-        };
-        let new = summary.encode().unwrap();
-        let body = decode_frame(MAGIC_WINDOW_SUMMARY_V2, &new).unwrap();
-        let old = encode_frame(MAGIC_WINDOW_SUMMARY_V1, body).unwrap();
-        let mid_p = |bytes: &[u8]| WindowSummary::decode(bytes).unwrap().distinct[0].hwe_mid_p;
-        assert!((mid_p(&new) - 135.0 / 495.0).abs() < 1e-12);
-        assert!((mid_p(&old) - 255.0 / 495.0).abs() < 1e-12);
-    }
+/// Collects counts without repeating equal ones.
+#[derive(Default)]
+pub(crate) struct DistinctCounts {
+    pub(crate) distinct: Vec<SiteCounts>,
+    index: HashMap<([u64; SiteCounts::FIELDS], u64), u32>,
+}
 
-    #[test]
-    fn counts_beyond_the_data_are_refused_before_allocating() {
-        let entry = SiteCounts::FIELDS + 8;
-        // Three entries and the empty row list.
-        assert_eq!(
-            WindowSummary::decode(&claiming(3, 3 * entry + 1))
-                .unwrap()
-                .distinct
-                .len(),
-            3
-        );
-        // As many entries as bytes used to be accepted, at about a hundred bytes of memory each.
-        let err = WindowSummary::decode(&claiming(1000, 1000)).unwrap_err();
-        assert!(err.to_string().contains("truncated"), "{err}");
+impl DistinctCounts {
+    pub(crate) fn index_of(&mut self, counts: SiteCounts) -> u32 {
+        let next = u32::try_from(self.distinct.len()).unwrap_or(u32::MAX);
+        let key = (counts.counts(), counts.hwe_mid_p.to_bits());
+        *self.index.entry(key).or_insert_with(|| {
+            self.distinct.push(counts);
+            next
+        })
     }
 }

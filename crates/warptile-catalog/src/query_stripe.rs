@@ -266,7 +266,8 @@ impl<'a> StripeScan<'a> {
         stripe: SubjectStripeId,
         request: &ScanRequest,
     ) -> Result<Option<Self>, CoreError> {
-        let Some(vector) = ctx.vectors.get(&stripe) else {
+        let vector = ctx.vectors.get(&stripe);
+        let Some(vector) = vector.filter(|_| ctx.scanned.has_stripe(stripe)) else {
             return Ok(None);
         };
         let modalities = active_subjects(ctx, vector, stripe, request);

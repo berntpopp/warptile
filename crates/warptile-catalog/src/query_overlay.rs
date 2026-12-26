@@ -158,6 +158,11 @@ impl IntervalSweep {
         }
     }
 
+    /// Positions at which the planes change.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = u32> {
+        self.events.iter().map(|e| e.pos)
+    }
+
     /// Position up to which the planes stay as they are, exclusive.
     fn steady_until(&self) -> u32 {
         self.events.get(self.next).map_or(u32::MAX, |e| e.pos)
@@ -358,6 +363,11 @@ impl HotOverlay {
         self.sweep.seek(pos);
         let covered = self.cover.contains(modality, pos);
         self.sweep.add_to(modality.as_u8(), covered, ev);
+    }
+
+    /// Positions at which the genotypes can change.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = u32> {
+        self.sweep.changes().chain(self.cover.changes())
     }
 
     /// Position up to which [`Self::add_to`] adds the same as at the current one, exclusive. Runs,

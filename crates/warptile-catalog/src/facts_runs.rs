@@ -68,6 +68,11 @@ impl CoverIndex {
         self.0.get(&modality).is_some_and(|c| c.contains(pos))
     }
 
+    /// First positions of all covered and uncovered stretches.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = u32> {
+        self.0.values().flat_map(borders)
+    }
+
     /// The maximal covered pieces of `run` as exact bands.
     pub(crate) fn exact_bands(&self, run: &BandFact) -> Vec<BandFact> {
         self.0
@@ -75,6 +80,18 @@ impl CoverIndex {
             .map(|covered| pieces(run, covered))
             .unwrap_or_default()
     }
+}
+
+/// First member of every run of consecutive values in `set`, and the value after its last one.
+pub(crate) fn borders(set: &Bitmap) -> impl Iterator<Item = u32> {
+    set.iter().flat_map(|value| {
+        let after = value.saturating_add(1);
+        let is_first = value.checked_sub(1).is_none_or(|v| !set.contains(v));
+        let first = is_first.then_some(value);
+        first
+            .into_iter()
+            .chain((!set.contains(after)).then_some(after))
+    })
 }
 
 /// Splits `run` into its maximal intervals inside `positions`.

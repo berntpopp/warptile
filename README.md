@@ -635,4 +635,5 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 - [Cleanup of Outdated Files](docs/spec/cleanup-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
+- [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)
