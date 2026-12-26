@@ -113,7 +113,7 @@ impl Naive<'_> {
             .gene_effect
             .map(|(_, e)| &self.store.effects[e as usize]);
         match field {
-            "chrom" => text(site.chrom.trim_start_matches("chr")),
+            "chrom" => text(&site.chrom),
             "pos" => Content::Number(site.pos.into()),
             "ref" => text(&site.reference),
             "alt" => text(&site.alternate),
@@ -169,12 +169,11 @@ impl Naive<'_> {
                 Some(compared(&rank, op, &other))
             }
             Content::Texts(texts) => {
-                let value = if field == "chrom" {
-                    value.trim_start_matches("chr")
-                } else {
-                    value
+                let same = |text: &String| match field {
+                    "chrom" => same_chrom(text, value),
+                    _ => text == value,
                 };
-                let has = texts.iter().any(|text| text == value);
+                let has = texts.iter().any(same);
                 Some(has == (op == Op::Equal))
             }
         }
@@ -256,8 +255,7 @@ impl Naive<'_> {
                 let (Some(start), Some(end)) = (number(1), number(2)) else {
                     return false;
                 };
-                let chrom = cells[0].trim_start_matches("chr");
-                chrom == site.chrom.trim_start_matches("chr")
+                same_chrom(cells[0], &site.chrom)
                     && start < end
                     && (start - padding..end + padding).contains(&base)
             })
@@ -319,6 +317,12 @@ impl Naive<'_> {
             _ => panic!("{expr}"),
         }
     }
+}
+
+fn same_chrom(a: &str, b: &str) -> bool {
+    let mitochondrial = |name: &str| ["M", "MT", "chrM", "chrMT"].contains(&name);
+    a.trim_start_matches("chr") == b.trim_start_matches("chr")
+        || mitochondrial(a) && mitochondrial(b)
 }
 
 fn number(value: &Value) -> f64 {

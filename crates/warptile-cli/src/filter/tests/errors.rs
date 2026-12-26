@@ -110,6 +110,15 @@ fn unknown_names_and_values() {
             "stop_gain)",
             "stop_gained",
         ),
+        ("chrom == chr11", "chr11", "no chromosome \"chr11\""),
+        ("chrom == chr11", "chr11", "did you mean \"chr1\""),
+        ("chrom in (1, 22)", "22", "did you mean \"2\""),
+        ("chrom != Y1Z", "Y1Z", "no chromosome \"Y1Z\""),
+        (
+            "in_bed(@foreign.bed)",
+            "@foreign",
+            "no chromosome of foreign.bed: a, b, c, d, e, ...",
+        ),
         (
             "CLIN_SIG == pathogenic",
             "pathogenic",
@@ -323,9 +332,27 @@ fn what_is_only_suspicious_is_a_warning() {
         "1 of 2 values of a list are not a gene of the annotation: X1",
     ];
     assert_eq!(filter.warnings(), expected);
+    let filter = compile("in_bed(@mixed.bed) or not in_bed(@mixed.bed)");
+    let expected = ["2 of 3 chromosomes of mixed.bed are not in the store: U1, U2"];
+    assert_eq!(filter.warnings(), expected);
+    assert_eq!(compile("in_bed(@panel.bed)").warnings(), [""; 0]);
+}
+
+#[test]
+fn an_annotation_without_loftee_has_no_lof_to_compare() {
     let mut store = Store::new();
     store.effects.retain(|e| e.lof == LofConfidence::None);
-    let filter = store.compile("lof == HC or lof == LC").unwrap();
-    assert_eq!(filter.warnings().len(), 1);
-    assert_eq!(compile("lof == HC").warnings(), [""; 0]);
+    for text in [
+        "lof == HC",
+        "lof >= LC",
+        "lof not in (LC, HC)",
+        "LC <= lof <= HC",
+    ] {
+        let err = store.compile(text).unwrap_err().to_string();
+        assert!(
+            err.contains("LOFTEE") && err.contains("impact == HIGH"),
+            "{err}"
+        );
+    }
+    assert!(store.compile("missing(lof)").is_ok());
 }

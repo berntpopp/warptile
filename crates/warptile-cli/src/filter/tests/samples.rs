@@ -66,6 +66,13 @@ fn depth_is_known_for_all_samples_with_coverage() {
     assert!(shallow.holds(Genotype::NoCall, Some(0)) && !shallow.holds(Genotype::NoCall, None));
     let either = condition("carrier or depth >= 30 or depth >= 10");
     assert_eq!(either.levels(), [10]);
+    // Coverage belongs to the person: no control with this technology has any, but another has.
+    assert_eq!(
+        compile("any(controls, depth >= 20, srs-wes)")
+            .sample_tests()
+            .len(),
+        1
+    );
     assert!(condition("missing(depth)").holds(Genotype::NoCall, None));
     let between = condition("depth >= 10 and not depth >= 30");
     assert_eq!(between.levels(), [10, 30]);

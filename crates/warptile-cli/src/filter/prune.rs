@@ -13,7 +13,7 @@ const MAX_PAIRS: usize = 4_000_000;
 /// A set of alleles by the place of their `REF`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Region {
-    /// Name of the chromosome without `chr`; `None` for all.
+    /// Name of the chromosome without `chr`, and `MT` for the mitochondrial one; `None` for all.
     pub chrom: Option<String>,
     /// Smallest and largest 1-based position of the first base of `REF`.
     pub first: u64,

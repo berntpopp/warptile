@@ -102,7 +102,7 @@ impl<T: PartialOrd + Copy> NumberTest<T> {
 /// A condition without parts. Texts of the annotation are compared once, for tables by index.
 #[derive(Debug, Clone)]
 pub(super) enum Leaf {
-    /// Names without `chr`.
+    /// Names as [`plain_chrom`] gives them.
     Chrom(Vec<String>),
     Ref(Vec<String>),
     Alt(Vec<String>),

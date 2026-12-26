@@ -15,6 +15,8 @@ use crate::annotation_layer::{Gene, Impact, LofConfidence};
 
 /// Unknown values of a list that a warning names.
 const SHOWN: usize = 10;
+/// Unknown chromosomes of a BED file that a warning names.
+const SHOWN_CHROMS: usize = 5;
 
 impl<'a> Checker<'a> {
     /// The condition that a field is one of the values, or has one of them.
@@ -27,10 +29,8 @@ impl<'a> Checker<'a> {
         let texts = || values.iter().map(|value| value.text.clone()).collect();
         let leaf = match field {
             Field::Chrom => {
-                let plain = values
-                    .iter()
-                    .map(|value| plain_chrom(&value.text).to_owned());
-                Leaf::Chrom(plain.collect())
+                let plain = values.iter().map(|value| self.chrom(value));
+                Leaf::Chrom(plain.collect::<Result<_, _>>()?)
             }
             Field::Ref => Leaf::Ref(texts()),
             Field::Alt => Leaf::Alt(texts()),
@@ -102,6 +102,22 @@ impl<'a> Checker<'a> {
             }
         };
         Ok(self.leaf(leaf))
+    }
+
+    fn has_chrom(&self, name: &str) -> bool {
+        let mut known = self.schema.contigs.iter();
+        known.any(|contig| plain_chrom(contig) == plain_chrom(name))
+    }
+
+    fn chrom(&self, value: &Value) -> Result<String, FilterError> {
+        if self.has_chrom(&value.text) {
+            return Ok(plain_chrom(&value.text).to_owned());
+        }
+        let contigs = self.schema.contigs.iter().map(String::as_str);
+        // The suggestion has `chr` if the name has it.
+        let known = contigs.flat_map(|contig| [contig, plain_chrom(contig)]);
+        let message = format!("the store has no chromosome {:?}", value.text);
+        self.fail(Problem::new(value.at, message).nearest(&value.text, known))
     }
 
     /// Requires that the annotation has every one of the values.
@@ -248,6 +264,28 @@ impl<'a> Checker<'a> {
             return self.fail(Problem::new(
                 name.at,
                 format!("{} has no intervals", name.text),
+            ));
+        }
+        let chroms = bed.chroms();
+        let unknown = chroms.iter().filter(|chrom| !self.has_chrom(chrom));
+        let unknown: Vec<&str> = unknown.map(String::as_str).collect();
+        if !unknown.is_empty() {
+            let shown: Vec<&str> = unknown.iter().copied().take(SHOWN_CHROMS).collect();
+            let more = if unknown.len() > SHOWN_CHROMS {
+                ", ..."
+            } else {
+                ""
+            };
+            let shown = format!("{}{more}", shown.join(", "));
+            if unknown.len() == chroms.len() {
+                let message = format!("the store has no chromosome of {}: {shown}", name.text);
+                return self.fail(Problem::new(name.at, message));
+            }
+            self.warn(format!(
+                "{} of {} chromosomes of {} are not in the store: {shown}",
+                unknown.len(),
+                chroms.len(),
+                name.text
             ));
         }
         Ok(self.leaf(Leaf::InBed(bed)))

@@ -49,7 +49,7 @@ const NUMBERS: [(&str, &[&str]); 10] = [
     ("gnomADe_AF", &["0.1", "0.001", "1e-3", "0"]),
 ];
 const TEXTS: [(&str, &[&str]); 8] = [
-    ("chrom", &["1", "chr1", "2", "chrX"]),
+    ("chrom", &["1", "chr1", "2", "chrX", "M", "chrMT"]),
     ("ref", &["A", "AC", "CAT"]),
     ("alt", &["A", "G", "\"<DEL>\"", "'*'"]),
     ("type", &["snv", "mnv", "ins", "del", "complex", "symbolic"]),
@@ -241,7 +241,7 @@ fn row(random: &mut Random) -> Row {
     let texts = random.below(3);
     let site = Site {
         needs: Needs::default(),
-        chrom: (*random.pick(&["chr1", "1", "2", "chrX", "chrY"])).to_owned(),
+        chrom: (*random.pick(&["chr1", "1", "2", "chrX", "chrY", "chrM", "MT"])).to_owned(),
         pos: *random.pick(&[
             0, 1, 79, 98, 99, 100, 101, 150, 210, 211, 230, 299, 300, 505,
         ]),

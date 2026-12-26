@@ -11,6 +11,8 @@ use crate::annotation_layer::{Effect, Gene};
 pub struct Schema<'a> {
     /// `None` without `--annotation`.
     pub annotation: Option<AnnotationSchema<'a>>,
+    /// Names of the chromosomes of the store.
+    pub contigs: &'a [String],
     /// Names of the samples.
     pub samples: &'a [String],
     /// Names of the attributes of the sample table.
@@ -60,7 +62,7 @@ pub type DescribeGroup = dyn Fn(&Group, Option<&str>) -> Result<GroupFacts, Stri
 pub struct Sources<'a> {
     pub text: &'a dyn Fn(Source<'_>) -> Result<String, String>,
     /// Describes the samples of a group: all without a technology, and otherwise those that have a
-    /// callset of it.
+    /// callset of it. The depth is asked for without a technology, as coverage belongs to the person.
     pub group: &'a DescribeGroup,
 }
 

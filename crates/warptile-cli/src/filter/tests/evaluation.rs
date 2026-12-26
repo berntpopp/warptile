@@ -78,7 +78,7 @@ fn fields_of_the_site() {
         &[
             ("chrom == 1 and chrom == chr1 and chrom in (2, 1)", 't'),
             ("chrom != 1", 'f'),
-            ("chrom == 11", 'f'),
+            ("chrom == 2", 'f'),
             (
                 "pos == 100 and 100 <= pos < 101 and pos in @numbers.txt",
                 't',
@@ -262,6 +262,16 @@ fn regions_hold_any_base_of_the_reference() {
     assert!(at("chr2", 501, "A", "in_bed(exome_v8)"));
     assert!(!at("3", 501, "A", "in_bed(exome_v8)"));
     assert!(at("X", 10, "A", "in_bed(@panel.bed)"));
+    for name in ["M", "MT", "chrM", "chrMT"] {
+        assert!(at(name, 99, "A", "in_bed(@panel.bed)"));
+        for text in [
+            "chrom == M",
+            "chrom in (chrMT)",
+            "chrom == MT and chrom == chrM",
+        ] {
+            assert!(at(name, 1, "A", text), "{name} {text}");
+        }
+    }
     assert!(!at("X", 21, "A", "in_bed(@panel.bed)"));
 }
 
@@ -304,6 +314,14 @@ fn regions_and_genes_to_read() {
     let long = region(Some("1"), 0, 210, 100);
     assert!(long.admits("chr1", 95, 95, 6) && !long.admits("chr1", 95, 95, 5));
     assert!(!long.admits("chr1", 211, 400, 9) && !long.admits("2", 100, 100, 1));
+
+    assert_eq!(regions("chrom == chrM"), only("MT", 0, u64::MAX));
+    let mitochondrial = region(Some("MT"), 0, 9, 0);
+    assert!(
+        ["M", "MT", "chrM", "chrMT"]
+            .iter()
+            .all(|name| mitochondrial.admits(name, 1, 1, 1))
+    );
 
     let genes = |text: &str| compile(text).genes();
     assert_eq!(genes("gene == PKD1 and af < 1"), Some(vec![0, 4]));

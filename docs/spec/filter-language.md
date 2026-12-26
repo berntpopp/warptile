@@ -17,7 +17,7 @@ list, and comparisons of the wrong type are errors that name the place and the n
 expr       = and { "or" and }
 and        = not { "and" not }
 not        = [ "not" ] primary
-primary    = "(" expr ")" | call | comparison | flag | definition
+primary    = "(" expr ")" | call | comparison | definition
 comparison = operand op value | value op FIELD op value | FIELD [ "not" ] "in" list
 op         = "==" | "!=" | "<" | "<=" | ">" | ">="
 list       = "(" value { "," value } ")" | "@" FILE
@@ -28,7 +28,8 @@ call       = "missing(" FIELD ")" | "rare(" FIELD "," NUMBER ")"
 operand    = FIELD | ( "count" | "frac" ) "(" samples ")"
 samples    = group "," genotype [ "," TECHNOLOGY ]
 group      = WORD | STRING | comparison on an attribute of the sample table
-genotype   = expression over the genotype fields below
+genotype   = expression over the genotype fields below, of which all but gq and depth are
+             conditions of their own, as carrier in "carrier and gq >= 20"
 ```
 
 - Words of the language are lower case. `&&`, `||`, `!`, `=`, `&` and `|` are refused with a hint, as
@@ -37,17 +38,20 @@ genotype   = expression over the genotype fields below
 - Text needs quotes, single or double, only if it has other characters than letters, digits, `_`,
   `.`, `-` and `:`. Field names with other characters are written in backticks.
 - `@file` has one value per line; empty lines and lines that begin with `#` are skipped. An empty list
-  is an error.
+  is an error, and so is a region set without intervals.
 - `in_bed` takes 0-based half-open BED intervals, from a file or from a region set stored with
   `warptile regions`, and holds if any base of `REF` is in one. A number widens each interval by that
   many bases on both sides: `in_bed(exome_v8, 20)`.
+  Chromosomes that the store does not have give a warning, and an error if it has none of them.
 - `#` begins a comment that ends with the line.
+- Parentheses can be nested 64 deep, and an expression can have 10,000 conditions with its definitions
+  filled in.
 
 ## Fields
 
 | Field | Type | Meaning |
 |---|---|---|
-| `chrom`, `ref`, `alt` | text | as in the store; `chrom` also accepts the name with or without `chr` |
+| `chrom`, `ref`, `alt` | text | as in the store; `chrom` also accepts the name with or without `chr`, and `M` for `MT`; a chromosome that the store does not have is an error |
 | `pos` | number | 1-based position of the first base of `REF` |
 | `type` | `snv`, `mnv`, `ins`, `del`, `complex`, `symbolic` | from `REF` and `ALT` |
 | `ac`, `an`, `af` | number | over all samples of the store; `af` is missing if `an` is 0 |
@@ -55,12 +59,16 @@ genotype   = expression over the genotype fields below
 | `hwe` | number | mid-p value of the Hardy-Weinberg test |
 | `gene`, `gene_id` | text | symbol and stable identifier |
 | `impact` | `MODIFIER` < `LOW` < `MODERATE` < `HIGH` | |
-| `lof` | `LC` < `HC` | LOFTEE; missing without a confidence |
+| `lof` | `LC` < `HC` | LOFTEE; missing without a confidence. An annotation without any can only be asked `missing(lof)` |
 | `effect` | set of Sequence Ontology terms | `==` and `in` hold if any term of the set is one of the values |
 | any numeric field of the annotation | number | by its name, such as `CADD_PHRED` |
 | any text field of the annotation | set of text | by its name, such as `CLIN_SIG`; values as in the annotation |
 
-Fields of the annotation need `--annotation`. Its names win over definitions, never over the fields above.
+Fields of the annotation need `--annotation`. Its names win over definitions, never over the fields above;
+a definition that is hidden in this way is an error where it is used.
+
+A value of `effect` or of a text field that the annotation does not have is an error, also in a list. Genes
+that it does not have are an error only if it has none of the list, and otherwise a warning.
 
 Numeric fields of the annotation are stored with 32 bits, and a number compared with one is rounded the
 same way, so that `== 0.1` and `<= 0.1` hold for a stored 0.1. All other numbers have 64 bits. For `type`,
@@ -91,7 +99,11 @@ missing if there are none. `all` stands for `frac(...) == 1`. An empty group is 
 
 A group is `everyone`, one sample in quotes, a group given by `--group NAME=EXPR`, a comparison on
 an attribute of the sample table (`count(batch == 3, het)`), or `cases` and `controls`, which come from
-the attribute `status` with the coding that `gwas` accepts.
+the attribute `status` with the coding that `gwas` accepts. `--group` cannot give `everyone`, `cases` or
+`controls` another meaning.
+
+A number without quotes equals an attribute however it is written, so that `batch == 3` finds `3.0`, while
+`batch == "3"` finds only this text. A sample without a value is in neither `batch == 3` nor `batch != 3`.
 
 | Genotype field | Meaning |
 |---|---|
@@ -111,12 +123,13 @@ the attribute `status` with the coding that `gwas` accepts.
   as `noncarrier and gq >= 20` or `not (gq < 20)`, is an error, not a count of zero.
 - `gq` can be stored rounded down to 0, 1, 3, 5, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80 or 99, in old
   stores to a multiple of 5. Only `gq >= L` and `gq < L` with `L` in 5, 10, 15, 20, 25, 30, 40, 50, 60 are
-  exact for both, and others are errors.
-
+  exact for both, and others are errors. `missing(gq)` and `rare(gq, L)` can be asked of carriers.
 - `depth >= L` reads the coverage added with `warptile coverage`, not `DP` of the VCF. `L` must be a
   level that is stored for every track of the group; target regions of a capture kit reach every level.
   Other comparisons with `depth` are errors. For a sample without coverage data it is unknown, so the
   sample is not counted; their number is reported, and a group in which no sample has coverage is an error.
+  `missing(depth)` holds for samples without coverage data. Coverage belongs to the person, so it does not
+  depend on a technology that is given.
 
 So `frac(everyone, depth >= 20) >= 0.9` keeps alleles in regions that are covered in most samples, and
 `all(controls, noncarrier and depth >= 20)` asks for controls that are known not to have the allele.
@@ -136,7 +149,9 @@ an error.
 
 `--define NAME=EXPR`, or `--definitions FILE` with one `NAME = EXPR` per line, names an expression that
 others can use as a word. Lines can be continued by indenting the next one. A definition cannot have
-the name of a field and cannot refer to itself.
+the name of a field of an allele or genotype and cannot refer to itself. Syntax, names and self-reference are
+checked in all definitions, but the fields in them only if the definition is used. A definition can also be a
+condition on genotypes.
 
 ## Evaluation
 

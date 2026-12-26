@@ -2,15 +2,20 @@
 
 use std::collections::BTreeMap;
 
-/// Name of a chromosome without `chr`.
+/// One name for all ways to write a chromosome: without `chr`, and `MT` for `M`.
 pub(super) fn plain_chrom(name: &str) -> &str {
-    name.strip_prefix("chr").unwrap_or(name)
+    match name.strip_prefix("chr").unwrap_or(name) {
+        "M" => "MT",
+        plain => plain,
+    }
 }
 
 /// Disjoint 0-based half-open intervals per chromosome, in ascending order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Bed {
     chroms: BTreeMap<String, Vec<(u64, u64)>>,
+    /// The chromosomes as first written in the file, in its order.
+    written: Vec<String>,
 }
 
 impl Bed {
@@ -32,9 +37,11 @@ impl Bed {
             if start == end {
                 continue;
             }
-            let chrom = bed.chroms.entry(plain_chrom(chrom).to_owned());
-            let widened = (start.saturating_sub(padding), end.saturating_add(padding));
-            chrom.or_default().push(widened);
+            let intervals = bed.chroms.entry(plain_chrom(chrom).to_owned()).or_default();
+            if intervals.is_empty() {
+                bed.written.push(chrom.to_owned());
+            }
+            intervals.push((start.saturating_sub(padding), end.saturating_add(padding)));
         }
         for intervals in bed.chroms.values_mut() {
             intervals.sort_unstable();
@@ -54,6 +61,11 @@ impl Bed {
         self.chroms.is_empty()
     }
 
+    /// The chromosomes as the file writes them.
+    pub fn chroms(&self) -> &[String] {
+        &self.written
+    }
+
     /// Whether an interval has one of the `length` bases from the 1-based position `pos` on.
     pub fn overlaps(&self, chrom: &str, pos: u64, length: u64) -> bool {
         let Some(intervals) = self.chroms.get(plain_chrom(chrom)) else {
@@ -64,7 +76,7 @@ impl Bed {
         next.is_some_and(|(start, _)| start.saturating_add(1) < pos.saturating_add(length))
     }
 
-    /// Chromosome without `chr`, start and end of each interval.
+    /// Chromosome by its [`plain_chrom`], start and end of each interval.
     pub fn intervals(&self) -> impl Iterator<Item = (&str, u64, u64)> {
         let chroms = self.chroms.iter();
         chroms.flat_map(|(chrom, all)| all.iter().map(move |(s, e)| (chrom.as_str(), *s, *e)))

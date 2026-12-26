@@ -22,13 +22,9 @@ impl Checker<'_> {
                 format!("the group {group} has no samples"),
             ));
         }
-        let (technology, facts) = match &samples.technology {
-            None => (None, facts),
-            Some(value) => {
-                let facts = self.technology(value, &group)?;
-                (Some(value.text.clone()), facts)
-            }
-        };
+        let technology = samples.technology.as_ref();
+        let technology = technology.map(|value| self.technology(value, &group));
+        let technology = technology.transpose()?;
         let expr = &samples.genotype;
         let condition = self.genotype(expr, &group, &facts)?;
         if condition.asks_depth() && facts.depth == DepthLevels::NoData {
@@ -62,7 +58,7 @@ impl Checker<'_> {
         facts.or_else(|why| self.fail(Problem::new(at, why)))
     }
 
-    fn technology(&self, value: &Value, group: &Group) -> Result<GroupFacts, FilterError> {
+    fn technology(&self, value: &Value, group: &Group) -> Result<String, FilterError> {
         let known = self.schema.technologies;
         if !known.contains(&value.text) {
             let message = format!("the store has no technology {:?}", value.text);
@@ -74,7 +70,7 @@ impl Checker<'_> {
             let message = format!("no sample of the group {group} has {}", value.text);
             return self.fail(Problem::new(value.at, message));
         }
-        Ok(facts)
+        Ok(value.text.clone())
     }
 
     fn group(&mut self, group: &GroupName) -> Result<(usize, Group), FilterError> {

@@ -417,7 +417,7 @@ impl<'a> Checker<'a> {
         found.map_or_else(|| self.no_choice(value, "an impact", &names), Ok)
     }
 
-    pub(super) fn lof(&mut self, value: &Value) -> Result<LofConfidence, FilterError> {
+    pub(super) fn lof(&self, value: &Value) -> Result<LofConfidence, FilterError> {
         let confidence = match value.text.as_str() {
             "HC" => LofConfidence::High,
             "LC" => LofConfidence::Low,
@@ -425,7 +425,10 @@ impl<'a> Checker<'a> {
         };
         let mut effects = self.annotation().effects.iter();
         if effects.all(|effect| effect.lof == LofConfidence::None) {
-            self.warn("the annotation has no confidence of LOFTEE, so lof is always missing");
+            // Without this, the filter would select nothing unnoticed.
+            let message = "the annotation has no loss-of-function confidence (LOFTEE)";
+            let problem = Problem::new(value.at, message);
+            return self.fail(problem.help("use impact == HIGH instead"));
         }
         Ok(confidence)
     }

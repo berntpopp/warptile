@@ -97,6 +97,7 @@ static PEOPLE: [Person; 6] = [
 
 /// Everything that a [`Schema`] borrows.
 struct Store {
+    contigs: Vec<String>,
     genes: Vec<Gene>,
     effects: Vec<Effect>,
     numbers: Vec<String>,
@@ -122,6 +123,7 @@ impl Store {
         };
         let define = |(name, expr): (&str, &str)| (name.to_owned(), expr.to_owned());
         Self {
+            contigs: strings(&["chr1", "chr2", "chrX", "chrM"]),
             genes: vec![
                 gene("PKD1", "ENSG01"),
                 gene("PKD2", "ENSG02"),
@@ -171,6 +173,7 @@ impl Store {
                 numbers: &self.numbers,
                 texts: &self.texts,
             }),
+            contigs: &self.contigs,
             samples: &self.samples,
             attributes: &self.attributes,
             groups: &self.groups,
@@ -212,7 +215,11 @@ fn read(source: Source<'_>) -> Result<String, String> {
         Source::File("unknown.txt") => "NOTAGENE\nNEITHER\n",
         Source::File("numbers.txt") => "100\n150\n",
         Source::File("empty.txt") => "# nothing\n\n",
-        Source::File("panel.bed") => "track name=x\n#c\nchr1\t299\t300\nX\t0\t10\nX\t20\t20\n",
+        Source::File("panel.bed") => {
+            "track name=x\n#c\nchr1\t299\t300\nX\t0\t10\nX\t20\t20\nMT\t98\t101\n"
+        }
+        Source::File("mixed.bed") => "chr1\t0\t9\nU1\t0\t9\nU1\t5\t9\nU2\t0\t9\n",
+        Source::File("foreign.bed") => "a\t0\t1\nb\t0\t1\nc\t0\t1\nd\t0\t1\ne\t0\t1\nf\t0\t1",
         Source::File("bad.bed") => "chr1\t10\t20\nchr1\t30\t25\n",
         Source::RegionSet("exome_v8") => EXOME,
         Source::RegionSet("nothing") => "",
