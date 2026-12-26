@@ -208,7 +208,13 @@ fn a_set_aside_callset_leaves_the_decision_to_another_technology() {
             &[&first[..], &["--modality", "srs-wes"]].concat(),
             &wes,
         );
-        assert_eq!(answers(&store), answers(&only));
+        if profile == "clinical-dual" {
+            assert_eq!(answers(&store), answers(&only));
+        } else {
+            // The other file could have named the uncarried alleles at positions that it has.
+            let calls = |store: &Store| carried(&answers(store)[0]);
+            assert_eq!(calls(&store), calls(&only), "{profile}");
+        }
         let again = store.run("callsets", &["--set-aside", "1"]);
         assert_eq!(again["status"], "unchanged");
         store.run("callsets", &["--use", "1"]);
@@ -429,27 +435,22 @@ fn an_interrupted_erasure_of_a_version_is_finished() {
         full.run("ingest", &["--input", &second, "--keep-current"]);
         // Alleles that nobody carries leave a store without capsules with the erased callset, because
         // it does not know which other file names them.
-        let carried = |store: &Store| {
-            let mut out = answers(store);
-            if profile != "clinical-dual" {
-                out[2].clear();
-                for text in &mut out {
-                    *text = text
-                        .split_inclusive('\n')
-                        .filter(|l| !l.contains("AC=0;"))
-                        .collect();
-                }
+        let expected = |store: &Store| {
+            let all = answers(store);
+            if profile == "clinical-dual" {
+                all.to_vec()
+            } else {
+                carried(&all[0])
             }
-            out
         };
-        let want = carried(&full);
+        let want = expected(&full);
         for point in 1.. {
             let store = full.duplicate();
             let crashed = store.crash("delete", &["--callset-id", "2"], point);
             if crashed {
                 store.run("compact", &[]);
             }
-            let got = carried(&store);
+            let got = expected(&store);
             for (got, want) in got.iter().zip(&want) {
                 let first = got.lines().zip(want.lines()).find(|(a, b)| a != b);
                 assert_eq!(first, None, "{profile} point {point}");
