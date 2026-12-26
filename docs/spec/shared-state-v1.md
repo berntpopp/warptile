@@ -16,7 +16,8 @@ lock on it; nothing of this applies to it.
 
 Files that are shared lose what can name a person before they are uploaded: the names and paths of
 input files of annotations, coverage and regions, and the command lines of annotators. Their SHA-256
-stays. The local file is changed in the same way. The names that a user gave to an annotation or a
+stays. The local file is changed in the same way. So `annotate --refresh` needs `--input` for such
+a store. The names that a user gave to an annotation or a
 region set are visible. So are alleles, subject numbers and coverage, as the tiles are, which are not
 encrypted either.
 
