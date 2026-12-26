@@ -16,6 +16,7 @@ mod lexer;
 mod outcomes;
 mod parser;
 mod prune;
+mod reads;
 mod sample_filter;
 mod schema;
 mod syntax;
@@ -24,9 +25,10 @@ mod tests;
 
 pub use definitions::{parse_definition, parse_definitions};
 pub use evaluate::{Filter, SampleCount, SampleTest, SiteValues, StoredCounts, allele_type};
-pub use genotype::{Genotype, GenotypeCondition};
+pub use genotype::{Genotype, GenotypeCondition, Verdict};
 pub use outcomes::Outcomes;
 pub use prune::Region;
+pub use reads::StoredReads;
 pub use sample_filter::SampleFilter;
 pub use schema::{
     AnnotationSchema, AttributeTest, DepthLevels, Group, GroupFacts, Schema, Source, Sources,

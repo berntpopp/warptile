@@ -41,6 +41,7 @@ pub mod deletion_vectors;
 pub mod engine;
 mod engine_admin;
 mod engine_bulk;
+mod engine_capsules;
 mod engine_carried;
 mod engine_commit;
 mod engine_compact;
@@ -105,8 +106,8 @@ pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS
 pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
 };
-pub use analytics_group_condition::{AlleleGenotype, GenotypeCondition};
-pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest};
+pub use analytics_group_condition::{AlleleGenotype, GenotypeCondition, GroupVerdict};
+pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest, OpenGenotype};
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
@@ -129,14 +130,16 @@ pub use engine::{DEFAULT_MAX_SHARD_ENTRIES, DEFAULT_MAX_WAL_BYTES, EngineConfig,
 pub use engine_bulk::{
     BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport, BulkWindowIngestSession,
 };
+pub use engine_capsules::CapsuleIndex;
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
 pub use engine_versions::UseReceipt;
 pub use facts::{
     BandFact, CallFact, CoverFact, Fact, OwnFact, PhaseFact, PhaseKind, PloidyFact, SlotKind,
     StarFact, WindowFact, WitnessFact, allele_graph_snarl_node, allele_linear_locus,
-    cut_stars_at_no_calls, derive_callset_facts, derive_partial_facts, explicit_star_origin,
-    graph_snarl_window_pos, is_explicit_star, settle_phase, settled_phase, split_by_window,
+    cut_stars_at_no_calls, deciding_records, derive_callset_facts, derive_partial_facts,
+    explicit_star_origin, graph_snarl_window_pos, is_explicit_star, settle_phase, settled_phase,
+    split_by_window,
 };
 pub use facts_ploidy::settle_ploidy;
 pub use frame::MAGIC_TILE_AUX_V4;

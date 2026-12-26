@@ -78,15 +78,17 @@ def variant_type(ref, alt):
 
 class Call:
     """Genotype of one sample as seen from one allele."""
-    __slots__ = ("own", "other", "star", "unknown", "gq", "passed")
+    __slots__ = ("own", "other", "star", "unknown", "gq", "passed", "dp", "ad")
 
-    def __init__(self, own=0, other=0, star=0, unknown=0, gq=None, passed=False):
+    def __init__(self, own=0, other=0, star=0, unknown=0, gq=None, passed=False, dp=None, ad=None):
         self.own = own          # copies of the allele
         self.other = other      # called copies of any other allele, including `*`
         self.star = star        # copies of `*`
         self.unknown = unknown  # copies that are not called
         self.gq = gq
         self.passed = passed
+        self.dp = dp            # reads of the call
+        self.ad = ad            # reads of the allele
 
     @property
     def called(self):
@@ -148,6 +150,7 @@ class Cohort:
         self.coverage = {}           # sample -> Track
         self.regions = {}            # name -> Regions
         self.directory = "."         # where `@file` is looked up
+        self.rounded = False         # whether the store has the profile biobank-dual
 
     # Genotypes
 
@@ -174,13 +177,13 @@ class Cohort:
         chrom, pos, _, ref, alts, _, filters = row[:7]
         passed = filters in ("PASS", ".")
         keys = row[8].split(":")
-        gt_at, gq_at = keys.index("GT"), keys.index("GQ") if "GQ" in keys else None
+        number_of = lambda text: None if text == "." else int(text)
         genotypes = []
         for cell in row[9:]:
-            parts = cell.split(":")
-            copies = parts[gt_at].replace("|", "/").split("/")
-            gq = parts[gq_at] if gq_at is not None and gq_at < len(parts) else "."
-            genotypes.append(([None if c == "." else int(c) for c in copies], None if gq == "." else int(gq)))
+            given = dict(zip(keys, cell.split(":")))  # fields at the end can be left out
+            copies = [number_of(c) for c in given["GT"].replace("|", "/").split("/")]
+            reads = [number_of(n) for n in given.get("AD", ".").split(",")]
+            genotypes.append((copies, number_of(given.get("GQ", ".")), number_of(given.get("DP", ".")), reads))
         alts = alts.split(",")
         stars = {i for i, alt in enumerate(alts, 1) if alt == "*"}
         for number, alt in enumerate(alts, 1):
@@ -191,11 +194,12 @@ class Cohort:
             assert technology not in allele.calls, f"{key} occurs twice in the {technology} file"
             calls = allele.calls[technology] = {}
             self.places.setdefault((technology, chrom, key[1]), []).append(calls)
-            for name, (copies, gq) in zip(names, genotypes):
+            for name, (copies, gq, dp, reads) in zip(names, genotypes):
                 own = copies.count(number)
                 unknown = copies.count(None)
                 star = sum(c in stars for c in copies)
-                calls[name] = Call(own, len(copies) - own - unknown, star, unknown, gq, passed)
+                ad = reads[number] if number < len(reads) else None
+                calls[name] = Call(own, len(copies) - own - unknown, star, unknown, gq, passed, dp, ad)
 
     def resolve(self):
         """Chooses the call of each person: the first technology that has a genotype there."""

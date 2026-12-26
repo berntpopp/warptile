@@ -12,7 +12,7 @@ TEXT_FIELDS = ["CLIN_SIG"]
 def command(action, store, **o):
     """Arguments of `warptile` for `action`. Files are named relative to the directory of the cohort."""
     base = {
-        "init": lambda: ["init"],
+        "init": lambda: ["init", "--profile", o["profile"]],
         "ingest": lambda: ["ingest", "--input", o["vcf"], "--samples", o["map"], "--modality", o["technology"],
                            "--callset-id", str(o["callset"])] + (["--bulk-load"] if o["bulk"] else []),
         "samples": lambda: ["samples", "--input", o["table"]],
@@ -52,9 +52,9 @@ class Store:
         except ValueError:
             return {"text": done.stdout}
 
-    def build(self, bulk=True):
+    def build(self, bulk=True, profile="clinical-dual"):
         """Imports everything. Returns what could not be stored as {action: message}."""
-        self.run("init")
+        self.run("init", profile=profile)
         for callset, name in ((1, "wgs"), (1001, "wes")):
             self.run("ingest", vcf=f"{name}.vcf", map=f"{name}.map.tsv", technology=f"srs-{name}",
                      callset=callset, bulk=bulk)

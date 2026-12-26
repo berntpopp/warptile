@@ -22,7 +22,8 @@ SITE_FIELDS = {"chrom": CHROM, "ref": TEXT, "alt": TEXT, "pos": NUMBER, "type": 
                "gene_id": TEXT, "impact": ORDERED, "lof": ORDERED, "effect": SET}
 VALUES = {"type": ["snv", "mnv", "ins", "del", "complex", "symbolic"], "impact": IMPACTS, "lof": LOFS}
 FLAGS = ("carrier", "het", "hom", "noncarrier", "called", "nocall", "pass")
-GENOTYPE_FIELDS = ("gq", "depth")
+GENOTYPE_FIELDS = ("gq", "depth", "dp", "ad", "ab")
+LARGEST_DEPTH = 255  # what the profile biobank-dual stores for this and every larger DP
 GQ_LEVELS = (5, 10, 15, 20, 25, 30, 40, 50, 60)
 CALLS = ("missing", "rare", "in_bed", "any", "all", "none")
 COUNTS = ("count", "frac")
@@ -46,7 +47,7 @@ HINTS = {"&": "and", "|": "or", "!": "not", "=": "=="}
 
 reading("quality-alone", "`count(cases, gq >= 20)` is an error like `not (gq < 20)`, which means the same: both need "
         "the quality of samples without the allele. A condition is refused if it is unknown for any genotype "
-        "without the allele once gq and pass are unknown there.")
+        "without the allele once gq, pass, dp, ad and ab are unknown there.")
 reading("effect-names", "`effect` takes the terms of VEP and those of the annotation; others are errors.")
 reading("missing-genotype-fields", "`missing(gq)` and `rare(gq, L)` are accepted together with `carrier`; "
         "`missing(depth)` holds for samples without coverage data.")
@@ -196,6 +197,13 @@ class Language:
             wanted = (1 if name == "cases" else 0) + shift
             return [s for s in self.cohort.samples if cells.get(s) == wanted]
         raise FilterError(f"unknown group {name!r}", at)
+
+
+def compare_least(least, op, limit):
+    """Comparison of a number that is only known to be at least `least`; `None` if this does not decide."""
+    if least > limit:
+        return op in (">", ">=", "!=")
+    return {">=": True, "<": False}.get(op) if least == limit else None
 
 
 def compare(a, op, b):
@@ -417,6 +425,10 @@ class Parser:
                 self.fail(f"gq can be compared with >= and < and {', '.join(map(str, GQ_LEVELS))}", field)
             if name == "depth" and op != ">=":
                 self.fail("depth can be compared with >= only", field)
+            if name == "ab" and not 0 <= value <= 1:
+                self.fail("ab is a fraction from 0 to 1", field)
+            if name == "dp" and self.language.cohort.rounded and compare_least(LARGEST_DEPTH, op, value) is None:
+                self.fail(f"a DP above {LARGEST_DEPTH} is not stored", field)
         return ("is", name, op, value)
 
     def values(self, field, kind):
@@ -491,7 +503,7 @@ class Parser:
                         return None
                     return node[1] in (("called", "noncarrier") if called else ("nocall",))
                 if kleene(samples.condition, atom) is None:
-                    self.fail("gq and pass are known for carriers only; add `carrier and`", token)
+                    self.fail("gq, pass, dp, ad and ab are known for carriers only; add `carrier and`", token)
         if samples.uses_depth:
             tracks = [self.language.cohort.coverage[n] for n in samples.names if n in self.language.cohort.coverage]
             if not tracks:

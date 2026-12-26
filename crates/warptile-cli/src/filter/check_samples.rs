@@ -1,10 +1,11 @@
 //! Checks the parts of an expression that count samples.
 
-use super::check::{Checker, GENOTYPE_FIELDS, is_genotype_field};
+use super::check::{Checker, genotype_fields, is_genotype_field};
 use super::error::{FilterError, Problem};
 use super::evaluate::SampleTest;
-use super::genotype::{Class, Condition, GQ_LIMITS, GenotypeCondition};
+use super::genotype::{Class, Condition, GQ_LIMITS, GenotypeCondition, Unusable};
 use super::prune::whole;
+use super::reads::{ReadField, ReadTest, StoredReads, is_exact_when_rounded};
 use super::schema::{AttributeKind, AttributeTest, AttributeValue, DepthLevels, Group, GroupFacts};
 use super::syntax::{Expr, GroupName, Name, Node, Op, Operand, Samples, Value};
 
@@ -31,11 +32,17 @@ impl Checker<'_> {
             let message = format!("no sample of the group {group} has coverage data");
             return self.fail(Problem::new(expr.at, message).help("warptile coverage adds it"));
         }
-        let Some(condition) = GenotypeCondition::new(&condition) else {
-            let message = "this needs gq or pass of samples without the allele, which have none";
-            let help = format!("restrict it to carriers: carrier and ({expr})");
-            return self.fail(Problem::new(expr.at, message).help(help));
-        };
+        let condition = GenotypeCondition::new(&condition).or_else(|why| {
+            self.fail(match why {
+                Unusable::NotACarrier => {
+                    let message = "this needs gq, pass, dp, ad or ab of samples without the \
+                                   allele, which are not known";
+                    let help = format!("restrict it to carriers: carrier and ({expr})");
+                    Problem::new(expr.at, message).help(help)
+                }
+                Unusable::TooManyCases => Problem::new(expr.at, "too many conditions"),
+            })
+        })?;
         let test = SampleTest {
             group,
             condition,
@@ -226,6 +233,7 @@ impl Checker<'_> {
                 }
                 Node::Missing(name) => checker.no_quality(name),
                 Node::In { field, .. } => match field.text.as_str() {
+                    "dp" | "ad" | "ab" => checker.fail(not_in_list(field)),
                     "gq" => checker.fail(inexact_gq(field.at)),
                     "depth" => checker.fail(inexact_depth(field.at)),
                     _ => checker.fail(not_compared(field)),
@@ -253,8 +261,9 @@ impl Checker<'_> {
             "called" => &[Class::Het, Class::Hom, Class::NonCarrier],
             "nocall" => &[Class::NoCall],
             "pass" => return Ok(Condition::Pass),
-            "gq" | "depth" => {
-                let message = format!("{word} needs a comparison such as {word} >= 20");
+            "gq" | "depth" | "dp" | "ad" | "ab" => {
+                let limit = if word == "ab" { "0.2" } else { "20" };
+                let message = format!("{word} needs a comparison such as {word} >= {limit}");
                 return self.fail(Problem::new(at, message));
             }
             _ => {
@@ -272,11 +281,10 @@ impl Checker<'_> {
     fn unknown_genotype_field(&self, at: usize, word: &str) -> Problem {
         let message = format!("unknown genotype field or definition {word:?}");
         let defined = self.definitions.keys().map(String::as_str);
-        let known = GENOTYPE_FIELDS.into_iter().chain(["depth"]).chain(defined);
-        Problem::new(at, message).nearest(word, known)
+        Problem::new(at, message).nearest(word, genotype_fields().chain(defined))
     }
 
-    /// A comparison of `gq` or `depth` with a limit at which it is exact.
+    /// A comparison with a limit at which it is exact.
     fn quality(
         &self,
         name: &Name,
@@ -285,6 +293,9 @@ impl Checker<'_> {
         group: &Group,
         facts: &GroupFacts,
     ) -> Result<Condition, FilterError> {
+        if let Some(field) = ReadField::find(&name.text) {
+            return self.reads(name, field, op, value);
+        }
         match name.text.as_str() {
             "gq" => {
                 let limit = self.number(value)?;
@@ -317,7 +328,46 @@ impl Checker<'_> {
         }
     }
 
+    fn reads(
+        &self,
+        name: &Name,
+        field: ReadField,
+        op: Op,
+        value: &Value,
+    ) -> Result<Condition, FilterError> {
+        self.reads_are_stored(name)?;
+        let limit = self.number(value)?;
+        if field == ReadField::Balance && !(0.0..=1.0).contains(&limit) {
+            let message = "ab is a fraction from 0 to 1";
+            return self.fail(Problem::new(value.at, message));
+        }
+        if field == ReadField::Depth
+            && self.schema.reads == StoredReads::Rounded
+            && !is_exact_when_rounded(op, limit)
+        {
+            let message = "this store keeps a DP above 255 as 255, so that this comparison would not \
+                           be exact";
+            let help = "exact are dp >= L and dp < L up to 255; a store with the profile \
+                        clinical-dual keeps every DP";
+            return self.fail(Problem::new(value.at, message).help(help));
+        }
+        Ok(Condition::Reads(ReadTest::Compare(field, op, limit)))
+    }
+
+    fn reads_are_stored(&self, name: &Name) -> Result<(), FilterError> {
+        let StoredReads::Nothing(profile) = self.schema.reads else {
+            return Ok(());
+        };
+        let message = format!("a store with the profile {profile} does not keep {name}");
+        let help = "stores with the profiles clinical-dual and biobank-dual keep dp, ad and ab";
+        self.fail(Problem::new(name.at, message).help(help))
+    }
+
     fn no_quality(&self, name: &Name) -> Result<Condition, FilterError> {
+        if let Some(field) = ReadField::find(&name.text) {
+            self.reads_are_stored(name)?;
+            return Ok(Condition::Reads(ReadTest::Missing(field)));
+        }
         match name.text.as_str() {
             "gq" => Ok(Condition::GqMissing),
             "depth" => Ok(Condition::DepthMissing),
@@ -348,6 +398,11 @@ fn no_level(value: &Value, group: &Group, facts: &GroupFacts) -> Problem {
 fn not_compared(name: &Name) -> Problem {
     let message = format!("{name} is not compared, but used as a word");
     Problem::new(name.at, message)
+}
+
+fn not_in_list(name: &Name) -> Problem {
+    let message = format!("{name} cannot be compared with a list");
+    Problem::new(name.at, message).help(format!("use {name} == VALUE or two limits"))
 }
 
 fn inexact_gq(at: usize) -> Problem {

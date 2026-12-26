@@ -213,7 +213,7 @@ impl Persons<'_> {
         let hot = hot.filter(|(pos, _)| *pos == scan.pos).map(|(_, uid)| uid);
         for uid in here.iter().map(|(_, uid)| uid).chain(hot) {
             scan.stripe_locus(Some(*uid))
-                .for_each_call(&scan.state, |local, gq, _| {
+                .for_each_call(&scan.state, |_, local, gq, _| {
                     if self.is_poor(gq) && self.watched.bits.contains(local.0) {
                         poor.insert(local);
                     }
@@ -235,7 +235,7 @@ impl Persons<'_> {
         let (state, stripe) = (&scan.state, scan.stripe);
         let first = out.carriers.len();
         scan.stripe_locus(Some(uid))
-            .for_each_call(state, |local, gq, _| {
+            .for_each_call(state, |_, local, gq, _| {
                 let subject = GlobalSubjectId::from_stripe_and_local(stripe, local);
                 let dosage = scan.dose.dosage_of(local.0);
                 if dosage == 0

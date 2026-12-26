@@ -2,12 +2,12 @@
 //! algebra identically while avoiding intermediate `CapsuleVariantRecord` clones and canonical
 //! byte-key heap allocations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use warptile_capsule::{GRAPH_CONTIG, linear_spanning_deletion};
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUidHashMap, CallabilityBand, CapsuleVariantRecord, ContigId,
-    CoreError, LocusAnchor, OneCopy, PartitionKind, ReferenceBlockInterval,
+    AlleleFlags, AllelePayload, AlleleUid, AlleleUidHashMap, CallabilityBand, CapsuleVariantRecord,
+    ContigId, CoreError, LocusAnchor, OneCopy, PartitionKind, ReferenceBlockInterval,
     SpanningDeletionInterval, SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
 };
 
@@ -143,30 +143,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
         }
         let has_fractional_signal = rec.somatic_vaf.is_some() || rec.heteroplasmy.is_some();
         if dosage > 0 || has_fractional_signal {
-            let partition = if germline {
-                rec.partition
-            } else {
-                PartitionKind::SomaticDisjoint
-            };
-            let is_hom = dosage > 0 && rec.gt.is_hom_alt(alt);
-            let pass = record_passes_filter(&rec.filter);
-            let call = CallFact {
-                allele_uid: rec.allele_uid,
-                subject: sub.subject,
-                modality: sub.modality,
-                slot,
-                dosage,
-                hom: is_hom,
-                phased: rec.gt.phased,
-                written_first: partition == PartitionKind::GermlineDiploid
-                    && rec.gt.is_written_first(alt),
-                pass,
-                gq: rec.gq,
-                zero_gq: rec.gq_opt() == Some(0),
-                somatic: partition == PartitionKind::SomaticDisjoint,
-                somatic_vaf: rec.somatic_vaf,
-                heteroplasmy: rec.heteroplasmy,
-            };
+            let call = call_of(sub, rec, dosage);
             let [germline_calls, somatic_calls] = &mut calls;
             let same_kind = if call.somatic {
                 somatic_calls
@@ -412,6 +389,70 @@ fn insert_explicit_star(
             called_ploidy: None,
         }),
     ));
+}
+
+/// What `rec` says about its own allele, of which it has `dosage` copies.
+fn call_of(sub: &CallsetSubmission, rec: &CapsuleVariantRecord, dosage: u8) -> CallFact {
+    let slot = SlotKind::of(sub.partition);
+    let alt = rec.source_alt_index.max(1);
+    let partition = if slot == SlotKind::Germline {
+        rec.partition
+    } else {
+        PartitionKind::SomaticDisjoint
+    };
+    let is_hom = dosage > 0 && rec.gt.is_hom_alt(alt);
+    let pass = record_passes_filter(&rec.filter);
+    CallFact {
+        allele_uid: rec.allele_uid,
+        subject: sub.subject,
+        modality: sub.modality,
+        slot,
+        dosage,
+        hom: is_hom,
+        phased: rec.gt.phased,
+        written_first: partition == PartitionKind::GermlineDiploid && rec.gt.is_written_first(alt),
+        pass,
+        gq: rec.gq,
+        zero_gq: rec.gq_opt() == Some(0),
+        somatic: partition == PartitionKind::SomaticDisjoint,
+        somatic_vaf: rec.somatic_vaf,
+        heteroplasmy: rec.heteroplasmy,
+    }
+}
+
+/// The records of a germline callset that decide what the store says about a carried allele: by the
+/// allele, with their place in `sub`. Several records can have the same allele.
+#[must_use]
+pub fn deciding_records(sub: &CallsetSubmission) -> HashMap<AlleleUid, usize> {
+    let mut merged: AlleleUidHashMap<(MergedCall<'_>, usize)> = AlleleUidHashMap::default();
+    for (place, rec) in sub.records.iter().enumerate() {
+        let dosage = rec.gt.alt_dosage_for(rec.source_alt_index.max(1));
+        if dosage == 0 || rec.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) {
+            continue;
+        }
+        let call = call_of(sub, rec, dosage);
+        if call.somatic {
+            continue;
+        }
+        merged
+            .entry(rec.allele_uid)
+            .and_modify(|(known, first)| {
+                known.add(call, rec);
+                if std::ptr::eq(known.rec, rec) {
+                    *first = place;
+                }
+            })
+            .or_insert((
+                MergedCall {
+                    call,
+                    rec,
+                    haplotypes: None,
+                },
+                place,
+            ));
+    }
+    let places = merged.into_iter().map(|(uid, (_, place))| (uid, place));
+    places.collect()
 }
 
 /// The call of one allele, combined over the records that name it.

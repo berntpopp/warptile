@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use warptile_core::wire::{WireCursor, verify_crc32};
-use warptile_core::{ContigId, CoreError, EnvelopeCryptor, PartitionKind};
+use warptile_core::{AlleleUid, ContigId, CoreError, EnvelopeCryptor, PartitionKind};
 
 use crate::chunk::contig_chunk_section_id;
 use crate::decode_limit::DecodeBudget;
@@ -12,8 +12,10 @@ use crate::format::{
     MetadataSection, WARP_FOOTER_LEN, WARP_HEADER_LEN, WarpCapsuleData, WarpFooter, to_usize,
 };
 use crate::group::{DecodedGroup, GroupRecords, decode_group};
+use crate::group_v2_reads::decode_reads;
 use crate::header_store::CallsetProvenanceDiff;
 use crate::quantize::QuantizedCall;
+use crate::reads::CallReads;
 use crate::section::{
     CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, decode_metadata, open_directory, open_section,
 };
@@ -240,12 +242,11 @@ impl<'a> WarpCapsuleReader<'a> {
         self.groups_decoded.load(Ordering::Relaxed)
     }
 
-    fn decode_entry(
+    fn open_entry(
         &self,
         entry: &ContigDirectoryEntry,
         chunk_ord: u16,
-        budget: &mut DecodeBudget,
-    ) -> Result<DecodedGroup, CoreError> {
+    ) -> Result<Vec<u8>, CoreError> {
         let ctx = SectionCtx {
             callset: self.header.callset_id,
             subject: self.header.subject,
@@ -264,6 +265,16 @@ impl<'a> WarpCapsuleReader<'a> {
             entry.crc32,
         )?;
         self.groups_decoded.fetch_add(1, Ordering::Relaxed);
+        Ok(plain)
+    }
+
+    fn decode_entry(
+        &self,
+        entry: &ContigDirectoryEntry,
+        chunk_ord: u16,
+        budget: &mut DecodeBudget,
+    ) -> Result<DecodedGroup, CoreError> {
+        let plain = self.open_entry(entry, chunk_ord)?;
         let group = decode_group(&plain, entry.contig, self.metadata.mode, budget)?;
         let record_count = match &group.records {
             GroupRecords::Lossless(r) => r.len(),
@@ -359,6 +370,32 @@ impl<'a> WarpCapsuleReader<'a> {
                     out.extend(records.iter().map(QuantizedCall::from_record));
                 }
             }
+        }
+        Ok(out)
+    }
+
+    /// The read depths of all records at the ascending 0-based positions `wanted`, possibly among
+    /// others, in the order of the records. Much faster than [`Self::read_contig`].
+    ///
+    /// # Errors
+    /// Same as [`Self::read_contig`].
+    pub fn read_call_reads(
+        &self,
+        contig: ContigId,
+        wanted: &[u32],
+    ) -> Result<Vec<(AlleleUid, CallReads)>, CoreError> {
+        let mut budget = self.decode_budget();
+        let mut out = Vec::new();
+        for (chunk_ord, entry) in (0_u16..).zip(self.contig_entries(contig)) {
+            let plain = self.open_entry(entry, chunk_ord)?;
+            let mode = self.metadata.mode;
+            let (reads, n_records) = decode_reads(&plain, contig, mode, wanted, &mut budget)?;
+            if usize::try_from(entry.record_count).ok() != Some(n_records) {
+                return Err(CoreError::Codec(
+                    "contig group counts disagree with directory".to_owned(),
+                ));
+            }
+            extend_vec(&mut out, reads);
         }
         Ok(out)
     }

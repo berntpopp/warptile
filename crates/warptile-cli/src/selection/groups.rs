@@ -4,14 +4,16 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use warptile_catalog::{AlleleGenotype, GenotypeCondition, GroupPlan, GroupTest, WarptileEngine};
+use warptile_catalog::{
+    AlleleGenotype, GenotypeCondition, GroupPlan, GroupTest, GroupVerdict, WarptileEngine,
+};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args::technology_name;
 use crate::coverage_layer::{Coverage, SubjectCoverage};
 use crate::filter::{
     self, AttributeTest, DepthLevels, Genotype, Group, GroupFacts, SampleFilter, SampleTest,
-    parse_definition,
+    Verdict, parse_definition,
 };
 use crate::store_meta::StoreMeta;
 use crate::subject_table::{SampleLookup, is_missing};
@@ -277,7 +279,7 @@ fn message(error: &CoreError) -> String {
 /// The table of a condition for the engine, for which the coverage is the number of `levels`
 /// reached instead of those that the condition tells apart.
 fn condition(condition: &filter::GenotypeCondition, levels: &[u32]) -> GenotypeCondition {
-    GenotypeCondition::new(|genotype, reached| {
+    GenotypeCondition::with_open(|genotype, reached| {
         let genotype = match genotype {
             AlleleGenotype::Het { gq, pass } => Genotype::Het { gq, pass },
             AlleleGenotype::Hom { gq, pass } => Genotype::Hom { gq, pass },
@@ -291,6 +293,10 @@ fn condition(condition: &filter::GenotypeCondition, levels: &[u32]) -> GenotypeC
             let own = condition.levels().iter();
             depth.map_or(0, |depth| own.take_while(|l| *l <= depth).count())
         });
-        condition.holds(genotype, depth)
+        match condition.verdict(genotype, depth) {
+            Verdict::Fails => GroupVerdict::Fails,
+            Verdict::Holds => GroupVerdict::Holds,
+            Verdict::Open(case) => GroupVerdict::Open(case),
+        }
     })
 }

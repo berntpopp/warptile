@@ -123,13 +123,16 @@ A number without quotes equals an attribute however it is written, so that `batc
 | `called`, `nocall` | has a genotype, has none |
 | `pass` | the `FILTER` of the call |
 | `gq` | genotype quality |
+| `dp` | read depth of the call, `DP` of the VCF |
+| `ad` | reads of this allele, from `AD` or `LAD` |
+| `ab` | allele balance, `ad / dp` |
 | `depth` | whether the coverage of the sample reaches a level, for every sample with coverage data |
 
 - Samples without a copy of the locus, such as females on Y, meet none of these conditions.
 - `none(controls, carrier)` also holds if controls have no genotype. `all(controls, noncarrier)` is the
   strict form.
-- `gq` and `pass` are known for carriers only. A condition that would need them for other samples, such
-  as `noncarrier and gq >= 20` or `not (gq < 20)`, is an error, not a count of zero.
+- `gq`, `pass`, `dp`, `ad` and `ab` are known for carriers only. A condition that would need them for other
+  samples, such as `noncarrier and gq >= 20` or `not (gq < 20)`, is an error, not a count of zero.
 - `gq` can be stored rounded down to 0, 1, 3, 5, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80 or 99, in old
   stores to a multiple of 5. Only `gq >= L` and `gq < L` with `L` in 5, 10, 15, 20, 25, 30, 40, 50, 60 are
   exact for both, and others are errors. `missing(gq)` and `rare(gq, L)` can be asked of carriers.
@@ -139,6 +142,37 @@ A number without quotes equals an attribute however it is written, so that `batc
   sample is not counted; their number is reported, and a group in which no sample has coverage is an error.
   `missing(depth)` holds for samples without coverage data. Coverage belongs to the person, so it does not
   depend on a technology that is given.
+
+### Reads of a call
+
+`any("CHILD", het and dp >= 10 and 0.25 <= ab <= 0.75) and none(parents, carrier and ad >= 2)`
+
+`dp`, `ad` and `ab` take every comparison and a chain, but no list. They come from the same record and
+technology as the genotype. Warptile keeps them in the capsules, not in the tiles, so only stores with
+the profiles `clinical-dual` and `biobank-dual` have them; with other profiles they are an error. Everything
+else in the expression is decided first, and only capsules of carriers that still matter are read.
+
+- `ab` is `ad` divided by `DP`, and 1 if `AD` is larger than `DP`. `DP` is stored for every carrier, while the sum
+  of `AD` is not stored for sites with several alternate alleles. In bcftools it is
+  `FMT/AD[:1] / FMT/DP` after `norm -m -any`. `FMT/VAF` of `+fill-tags` divides by the sum of `AD` instead,
+  which is smaller than `DP` if a caller counts uninformative reads only in `DP`.
+- A missing `DP` or `AD`, and for `ab` also a `DP` of 0, is unknown, never 0: neither `ad < 5` nor `not (ad < 5)`
+  holds, and the sample is not counted. A warning tells for how many genotypes this mattered.
+  `missing(dp)`, `missing(ad)`, `missing(ab)` and `rare(dp, L)` can be asked.
+- `FORMAT/DP` is used, or `INFO/DP` in a file with one sample and no `FORMAT/DP`.
+- The profile `biobank-dual` keeps `DP` as one byte, in which 255 stands for 255 and more, and `AD` as
+  the fraction `AD / DP` in steps of 1 / 65535. With a `DP` up to 254, all three are exact. Above:
+  - `dp >= L` and `dp < L` are exact for `L` up to 255. A comparison that would need more is an error.
+  - `ab` and its limit are both rounded to these steps, which moves a limit by less than 0.00001.
+  - `ad` is only known to be at least 255 times the fraction. A comparison that this does not decide is
+    unknown.
+  - An `AD` above `DP` is only known to be above it, and an `AD` without `DP`, or above a `DP` of 0,
+    counts as missing.
+
+A file that was stored with another `--mode` than that of the profile is rounded or exact by its own mode.
+
+Calls without the allele have no `dp` or `ad` here, although a VCF can state them: a bulk load and
+`--collapse-hom-ref` join `0/0` calls into blocks that do not keep the depth of each line. Use `depth` for them.
 
 So `frac(everyone, depth >= 20) >= 0.9` keeps alleles in regions that are covered in most samples, and
 `all(controls, noncarrier and depth >= 20)` asks for controls that are known not to have the allele.

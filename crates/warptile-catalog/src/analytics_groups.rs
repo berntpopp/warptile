@@ -2,7 +2,7 @@
 //!
 //! Groups are bit masks per stripe. They are intersected with the planes of [`WindowScan`], so the
 //! counts agree with every other read path. Single subjects are visited only for conditions on the
-//! genotype quality of carriers.
+//! genotype quality of carriers, and to list those that a condition leaves open.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +15,7 @@ use warptile_stripe::SitePlane;
 use crate::analytics_depth_levels::{
     DepthCursor, DepthLevelChange, DepthLevels, DepthStates, IndexedLevels,
 };
-use crate::analytics_group_condition::{ConditionRow, GenotypeCondition};
+use crate::analytics_group_condition::{ConditionRow, GenotypeCondition, GroupVerdict};
 use crate::analytics_group_members::{ClassCounts, Members, insert, is_in};
 use crate::engine::WarptileEngine;
 use crate::facts::allele_scan_locus;
@@ -44,6 +44,19 @@ pub struct GroupCount {
     pub with_copy: u32,
 }
 
+/// A carrier for whom [`GroupVerdict::Open`] leaves a test undecided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenGenotype {
+    /// Index of the test.
+    pub test: usize,
+    /// The carrier.
+    pub subject: GlobalSubjectId,
+    /// Technology of the callset with the genotype.
+    pub modality: ModalitySlot,
+    /// Number that the condition gave.
+    pub case: u16,
+}
+
 /// Results of all tests for one allele.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlleleGroupCounts {
@@ -51,8 +64,10 @@ pub struct AlleleGroupCounts {
     pub pos_0based: u32,
     /// Identifier.
     pub allele_uid: AlleleUid,
-    /// One entry per test.
+    /// One entry per test. Subjects of `open` are not counted.
     pub counts: Vec<GroupCount>,
+    /// Carriers whose tests are not decided.
+    pub open: Vec<OpenGenotype>,
 }
 
 struct StripeGroups {
@@ -148,6 +163,7 @@ struct ScanTests<'t> {
     depths: Vec<DepthStates>,
     by_filter: bool,
     by_quality: bool,
+    has_open: bool,
 }
 
 /// What a test asks of the subjects in some states of coverage.
@@ -168,6 +184,7 @@ impl<'t> ScanTests<'t> {
             depths: Vec::new(),
             by_filter: false,
             by_quality: false,
+            has_open: false,
         };
         for (test, of) in all.iter().enumerate() {
             if of.technology != technology {
@@ -176,6 +193,7 @@ impl<'t> ScanTests<'t> {
             out.tests.push((test, of.group));
             out.by_filter |= of.condition.needs_filter();
             out.by_quality |= of.condition.needs_gq();
+            out.has_open |= of.condition.has_open();
             for (states, row) in of.condition.rows() {
                 if row.is_never() {
                     continue;
@@ -203,7 +221,7 @@ impl<'t> ScanTests<'t> {
 
     /// Whether [`Visit::Called`] tells enough.
     fn needs_planes_only(&self) -> bool {
-        self.technology.is_none() && !self.by_quality && self.depths.is_empty()
+        self.technology.is_none() && !self.by_quality && !self.has_open && self.depths.is_empty()
     }
 }
 
@@ -254,7 +272,7 @@ impl Cell<'_, '_> {
 
     /// Adds the subjects of this stripe to `totals`, where `with_copy` counts those without a copy
     /// until all stripes are done.
-    fn add(&self, tests: &ScanTests<'_>, totals: &mut [GroupCount]) {
+    fn add(&self, tests: &ScanTests<'_>, totals: &mut [GroupCount], open: &mut Vec<OpenGenotype>) {
         let mut last = None;
         for &(test, group) in &tests.tests {
             if let (Some(members), Some(total)) = (self.members(group), totals.get_mut(test)) {
@@ -283,7 +301,7 @@ impl Cell<'_, '_> {
             let mut met = part.row.others(&counts);
             // Uncompacted calls are listed for `FILTER`, too, as repeated ones can disagree.
             let is_hot = matches!(self.source, Source::Scan(scan, _) if scan.hot.is_some());
-            if part.row.needs_gq() || (is_hot && part.row.needs_filter()) {
+            if part.row.needs_gq() || part.row.has_open() || (is_hot && part.row.needs_filter()) {
                 if counts.carriers() > 0 {
                     listed.push((part, members, among));
                 }
@@ -298,18 +316,28 @@ impl Cell<'_, '_> {
             && !listed.is_empty()
         {
             let calls = scan.stripe_locus(Some(uid));
-            calls.for_each_call(&scan.state, |local, gq, pass| {
+            calls.for_each_call(&scan.state, |modality, local, gq, pass| {
                 let dosage = scan.dose.dosage_of(local.0);
                 if dosage == 0 {
                     return;
                 }
                 let is_het = dosage == 1 && scan.state.dip.contains(local.0);
                 for (part, members, among) in &listed {
-                    if part.row.accepts_carrier(is_het, pass, gq)
-                        && members.contains(local)
-                        && among.is_none_or(|m| is_in(m, local))
-                        && let Some(total) = totals.get_mut(part.test)
+                    let verdict = part.row.carrier(is_het, pass, gq);
+                    if verdict == GroupVerdict::Fails
+                        || !members.contains(local)
+                        || !among.is_none_or(|m| is_in(m, local))
                     {
+                        continue;
+                    }
+                    if let GroupVerdict::Open(case) = verdict {
+                        open.push(OpenGenotype {
+                            test: part.test,
+                            subject: GlobalSubjectId::from_stripe_and_local(scan.stripe, local),
+                            modality,
+                            case,
+                        });
+                    } else if let Some(total) = totals.get_mut(part.test) {
                         total.count = total.count.saturating_add(1);
                     }
                 }
@@ -325,11 +353,12 @@ type WithoutCopy = BTreeMap<SubjectStripeId, [Vec<u64>; 2]>;
 impl WarptileEngine {
     /// Counts for each test the subjects of its group that meet its condition, for those of
     /// `alleles` that lie in `window`, ascending by position and allele. Alleles that nobody
-    /// carries, or that the store does not know, are counted as well.
+    /// carries, or that the store does not know, are counted as well. Carriers that a condition leaves
+    /// open are listed.
     ///
     /// Genotypes are those of [`Self::scan_genotypes`] with the modality precedence of `class`. The
-    /// window is read once per technology of the tests. Conditions on the genotype quality take
-    /// longest, and coverage is read only for conditions that need it.
+    /// window is read once per technology of the tests. Conditions on the genotype quality and those
+    /// that leave carriers open take longest, and coverage is read only for conditions that need it.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if a test names a group that `plan` does not have or needs
@@ -370,6 +399,7 @@ impl WarptileEngine {
             pos_0based,
             allele_uid,
             counts: vec![GroupCount::default(); tests.len()],
+            open: Vec::new(),
         };
         let mut out: Vec<AlleleGroupCounts> = sites.into_iter().map(empty).collect();
         let depth = plan.depth.as_ref().filter(|_| needs_depth);
@@ -455,7 +485,7 @@ impl WarptileEngine {
                     no_copy,
                     depth: depth.as_ref().map_or(&[], |d| d.masks(id)),
                 };
-                cell.add(tests, &mut site.counts);
+                cell.add(tests, &mut site.counts, &mut site.open);
             };
         scan.visit(|event| {
             match event {
