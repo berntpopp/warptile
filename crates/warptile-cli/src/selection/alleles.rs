@@ -128,6 +128,18 @@ impl SelectedAlleles {
         self.windows.get(&window)
     }
 
+    /// The selected alleles by window, ascending.
+    pub fn windows(&self) -> impl Iterator<Item = (WindowId, &BTreeSet<AlleleUid>)> {
+        self.windows
+            .iter()
+            .map(|(window, alleles)| (*window, alleles))
+    }
+
+    /// The genes of the annotation for which the expression holds for an allele.
+    pub fn genes_of(&self, uid: &AlleleUid) -> &[u32] {
+        self.genes.get(uid).map(Vec::as_slice).unwrap_or_default()
+    }
+
     /// Whether the expression holds for an allele and this gene of the annotation.
     pub fn holds_for(&self, uid: &AlleleUid, gene: u32) -> bool {
         self.genes

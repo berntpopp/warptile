@@ -76,6 +76,7 @@ pub mod partitions;
 pub mod query;
 mod query_bits;
 mod query_called;
+mod query_carriers;
 mod query_eval;
 mod query_genotypes;
 mod query_overlay;
@@ -160,6 +161,7 @@ pub use model::{
 };
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
+pub use query_carriers::{AlleleCarrier, CarriedAllele, CarriedCopies, CarrierRequest};
 pub use query_genotypes::{CohortColumns, GenotypeCell};
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};

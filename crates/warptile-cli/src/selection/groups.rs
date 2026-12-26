@@ -115,6 +115,18 @@ impl<'a> Groups<'a> {
             .collect())
     }
 
+    /// Members of the group with this name, or the sample.
+    pub fn named(&self, name: &str) -> Result<Members, String> {
+        let group = match name {
+            "everyone" => Group::Everyone,
+            "cases" => Group::Cases,
+            "controls" => Group::Controls,
+            _ if self.names.iter().any(|n| n == name) => Group::Named(name.to_owned()),
+            _ => Group::Sample(name.to_owned()),
+        };
+        self.members(&group)
+    }
+
     fn members(&self, group: &Group) -> Result<Members, String> {
         match group {
             Group::Everyone => Ok(self.live.iter().copied().collect()),

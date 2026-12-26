@@ -1,0 +1,378 @@
+//! End-to-end tests of `warptile compound-het`. The expected classes were worked out by hand.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+
+use common::{HEADER, Store};
+
+const PHASE_SET: &str = "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n";
+const WHERE: &str = "impact >= MODERATE";
+
+/// A cohort `VCF`. `lines` are contig, position, `REF`, `ALT`, `FORMAT` and the genotypes.
+fn cohort(header: &str, samples: &str, lines: &[&str]) -> String {
+    let mut out = format!("{header}#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT {samples}\n");
+    for line in lines {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (contig, pos, ref_bases, alt) = (fields[0], fields[1], fields[2], fields[3]);
+        let rest = fields[4..].join(" ");
+        let _ = writeln!(out, "{contig} {pos} . {ref_bases} {alt} . PASS . {rest}");
+    }
+    // The meta lines have spaces.
+    let (meta, table) = out.split_at(header.len());
+    format!("{meta}{}", table.replace(' ', "\t"))
+}
+
+/// `lines` are contig, position, `REF`, `ALT`, gene and impact.
+fn annotation(lines: &[&str]) -> String {
+    let mut out = "CHROM\tPOS\tREF\tALT\tGENE\tIMPACT\n".to_owned();
+    for line in lines {
+        out.push_str(&line.split_whitespace().collect::<Vec<_>>().join("\t"));
+        out.push('\n');
+    }
+    out
+}
+
+/// Lines of a table by its first two columns, as `COLUMN=VALUE` lookups.
+fn table(store: &Store, name: &str) -> BTreeMap<(String, String), BTreeMap<String, String>> {
+    let text = fs::read_to_string(store.path(name)).unwrap();
+    let mut lines = text.lines().map(|l| l.split('\t').map(str::to_owned));
+    let header: Vec<String> = lines.next().unwrap().collect();
+    lines
+        .map(|fields| {
+            let row: Vec<String> = fields.collect();
+            let key = (row[0].clone(), row[1].clone());
+            (key, header.iter().cloned().zip(row).collect())
+        })
+        .collect()
+}
+
+/// `SAMPLE GENE CLASS EVIDENCE` of each line.
+fn classes(store: &Store, name: &str) -> Vec<String> {
+    let rows = table(store, name).into_values();
+    rows.map(|r| {
+        ["SAMPLE", "GENE", "CLASS", "EVIDENCE"]
+            .map(|column| r[column].as_str())
+            .join(" ")
+    })
+    .collect()
+}
+
+fn store(profile: &str, vcf: &str, sexes: &str, genes: &[&str]) -> Store {
+    let store = Store::init(&["--plaintext"]);
+    let vcf = store.write("c.vcf", vcf);
+    let mut map = "sample\tsubject_id\tsex\n".to_owned();
+    for (id, sample) in sexes.split_whitespace().enumerate() {
+        let (name, sex) = sample.split_once(':').unwrap();
+        let _ = writeln!(map, "{name}\t{}\t{sex}", id + 1);
+    }
+    let map = store.write("map.tsv", &map);
+    store.run(
+        "ingest",
+        &["--input", &vcf, "--samples", &map, "--profile", profile],
+    );
+    let genes = store.write("a.tsv", &annotation(genes));
+    store.run("annotate", &["--input", &genes]);
+    store
+}
+
+const TRIO: &str = "f KID DAD MOM 0 0\n";
+const FAMILY: &str = "KID:F DAD:M MOM:F ONE:F";
+
+fn family(profile: &str) -> Store {
+    let vcf = cohort(
+        HEADER,
+        "KID DAD MOM ONE",
+        &[
+            // AAA: one from each parent.
+            "chr1 1000 A G GT 0/1 0/1 0/0 0/1",
+            "chr1 90000 C T GT 0/1 0/0 0/1 0/1",
+            // BBB: both from the mother.
+            "chr1 200000 A G GT 0/1 0/0 0/1 0/0",
+            "chr1 200100 C T GT 0/1 0/0 0/1 0/0",
+            // CCC: the second one is new, so nobody knows its copy.
+            "chr1 300000 A G GT 0/1 0/1 0/0 0/0",
+            "chr1 300100 C T GT 0/1 0/0 0/0 0/0",
+            // DDD: both parents have the first one.
+            "chr1 400000 A G GT 0/1 0/1 0/1 0/0",
+            "chr1 400100 C T GT 0/1 0/0 0/1 0/0",
+            // EEE: homozygous. FFF: the mother is not called.
+            "chr1 500000 A G GT 1/1 0/1 0/1 0/0",
+            "chr1 600000 A G GT 0/1 0/1 0/0 0/0",
+            "chr1 600100 C T GT 0/1 0/0 ./. 0/0",
+            // GGG and HHH share the first; its other allele is only LOW for GGG.
+            "chr1 700000 A G GT 0/1 0/1 0/0 0/0",
+            "chr1 700100 C T GT 0/1 0/0 0/1 0/0",
+            // III: two alleles of one line.
+            "chr1 800000 A C,AT GT 1/2 0/0 0/0 0/0",
+        ],
+    );
+    let genes = [
+        "chr1 1000 A G AAA HIGH",
+        "chr1 90000 C T AAA MODERATE",
+        "chr1 200000 A G BBB HIGH",
+        "chr1 200100 C T BBB HIGH",
+        "chr1 300000 A G CCC HIGH",
+        "chr1 300100 C T CCC HIGH",
+        "chr1 400000 A G DDD HIGH",
+        "chr1 400100 C T DDD HIGH",
+        "chr1 500000 A G EEE HIGH",
+        "chr1 600000 A G FFF HIGH",
+        "chr1 600100 C T FFF HIGH",
+        "chr1 700000 A G GGG HIGH",
+        "chr1 700000 A G HHH HIGH",
+        "chr1 700100 C T GGG LOW",
+        "chr1 700100 C T HHH HIGH",
+        "chr1 800000 A C III HIGH",
+        "chr1 800000 A AT III HIGH",
+    ];
+    store(profile, &vcf, FAMILY, &genes)
+}
+
+#[test]
+fn parents_prove_where_two_alleles_lie() {
+    let store = family("clinical-dual");
+    let ped = store.write("p.ped", TRIO);
+    let (out, pairs, genes) = (store.path("o"), store.path("p"), store.path("g"));
+    let args = [
+        "--where",
+        WHERE,
+        "--pedigree",
+        &ped,
+        "--out",
+        &out,
+        "--pairs",
+        &pairs,
+        "--genes",
+        &genes,
+    ];
+    let status = store.run("compound-het", &args);
+    assert_eq!(
+        classes(&store, "o"),
+        [
+            "KID AAA trans parents",
+            "KID CCC unknown .",
+            "KID DDD unknown .",
+            "KID EEE hom .",
+            "KID FFF unknown .",
+            "KID HHH trans parents",
+            "KID III trans genotype",
+            // Her own parents are not known.
+            "MOM BBB unknown .",
+            "MOM DDD unknown .",
+            "ONE AAA unknown .",
+        ]
+    );
+    assert_eq!(status["with_both_parents"], 1);
+    assert_eq!(status["persons_and_genes"]["trans"], 3);
+    let rows = table(&store, "o");
+    let variants = |gene: &str| rows[&("KID".to_owned(), gene.to_owned())]["VARIANTS"].clone();
+    assert_eq!(variants("AAA"), "1000:A:G:father,90000:C:T:mother");
+    assert_eq!(variants("CCC"), "300000:A:G:father,300100:C:T:new");
+    assert_eq!(variants("DDD"), "400000:A:G:either,400100:C:T:mother");
+    assert_eq!(variants("FFF"), "600000:A:G:father,600100:C:T:not_father");
+    let text = fs::read_to_string(&pairs).unwrap();
+    assert_eq!(text.lines().count(), 1 + 9);
+    assert!(
+        text.contains(
+            "KID\tAAA\t.\tchr1\t1000\tA\tG\tfather\t90000\tC\tT\tmother\ttrans\tparents\n"
+        )
+    );
+    let genes = table(&store, "g");
+    let aaa = &genes[&("AAA".to_owned(), ".".to_owned())];
+    let numbers = [
+        "N_EVERYONE",
+        "HOM_EVERYONE",
+        "TRANS_EVERYONE",
+        "UNKNOWN_EVERYONE",
+    ];
+    assert_eq!(numbers.map(|c| aaa[c].as_str()), ["4", "0", "1", "1"]);
+    assert_eq!(
+        [&aaa["START"], &aaa["END"], &aaa["ALLELES"]],
+        ["1000", "90000", "2"]
+    );
+
+    // Those on one copy only when asked for.
+    store.run("compound-het", &[&args[..], &["--cis"]].concat());
+    assert!(classes(&store, "o").contains(&"KID BBB cis .".to_owned()));
+
+    // The sample table can have the parents too.
+    let samples = store.write(
+        "s.tsv",
+        "sample\tfather\tmother\nKID\tDAD\tMOM\nONE\t0\tNA\n",
+    );
+    store.run("samples", &["--input", &samples]);
+    let from_file = fs::read_to_string(&out).unwrap();
+    store.run("compound-het", &["--where", WHERE, "--cis", "--out", &out]);
+    assert_eq!(fs::read_to_string(&out).unwrap(), from_file);
+}
+
+#[test]
+fn persons_groups_and_wrong_requests() {
+    let store = family("biobank-dual");
+    let (out, genes) = (store.path("o"), store.path("g"));
+    let samples = store.write("s.tsv", "sample\tstatus\nKID\t1\nONE\t0\nDAD\t0\n");
+    store.run("samples", &["--input", &samples]);
+    let args = ["--where", WHERE, "--out", &out, "--genes", &genes];
+    let groups = ["--by", "patients,others"];
+    let define = [
+        "--group",
+        "patients=status == 1",
+        "--group",
+        "others=status == 0",
+    ];
+    store.run("compound-het", &[&args[..], &groups, &define].concat());
+    let row = &table(&store, "g")[&("AAA".to_owned(), ".".to_owned())];
+    // Nobody has parents here, so both are unknown.
+    let columns = [
+        "N_PATIENTS",
+        "UNKNOWN_PATIENTS",
+        "N_OTHERS",
+        "UNKNOWN_OTHERS",
+    ];
+    assert_eq!(columns.map(|c| row[c].as_str()), ["1", "1", "2", "1"]);
+    let status = store.run("compound-het", &[&args[..], &["--samples", "ONE"]].concat());
+    assert_eq!(status["persons"], 1);
+    assert_eq!(classes(&store, "o"), ["ONE AAA unknown ."]);
+
+    let error = store.fail("compound-het", &["--out", &out]);
+    assert!(error.contains("--where is needed"), "{error}");
+    let error = store.fail("compound-het", &[&args[..], &["--samples", "WHO"]].concat());
+    assert!(error.contains("WHO"), "{error}");
+    let ped = store.write("p.ped", "f KID DAD DAD 0 0\n");
+    let error = store.fail("compound-het", &[&args[..], &["--pedigree", &ped]].concat());
+    assert!(error.contains("three persons"), "{error}");
+}
+
+/// Two phase sets. The parents tell the copy of one allele in each.
+fn phased(profile: &str) -> Vec<String> {
+    let vcf = cohort(
+        &format!("{HEADER}{PHASE_SET}"),
+        "KID DAD MOM ONE",
+        &[
+            "chr1 1000 A G GT:PS 0|1:1000 0/1:. 0/0:. 0|1:1000",
+            "chr1 1100 C T GT:PS 1|0:1000 0/1:. 0/1:. 1|0:1000",
+            "chr1 5000 A G GT:PS 0|1:5000 0/1:. 0/1:. 0|1:5000",
+            "chr1 5100 C T GT:PS 0|1:5000 0/0:. 0/1:. 0/1:.",
+        ],
+    );
+    let genes = [
+        // In one set.
+        "chr1 1000 A G AAA HIGH",
+        "chr1 1100 C T AAA HIGH",
+        // In two, both alleles in both parents.
+        "chr1 1100 C T BBB HIGH",
+        "chr1 5000 A G BBB HIGH",
+        "chr1 1000 A G CCC HIGH",
+        "chr1 5000 A G CCC HIGH",
+        "chr1 1000 A G DDD HIGH",
+        "chr1 5000 A G DDD HIGH",
+        "chr1 5100 C T DDD HIGH",
+    ];
+    let store = store(profile, &vcf, FAMILY, &genes);
+    let (ped, out) = (store.write("p.ped", TRIO), store.path("o"));
+    let args = ["--where", WHERE, "--pedigree", &ped, "--out", &out, "--cis"];
+    store.run("compound-het", &args);
+    classes(&store, "o")
+        .into_iter()
+        .filter(|line| !line.starts_with("DAD") && !line.starts_with("MOM"))
+        .collect()
+}
+
+#[test]
+fn phase_holds_within_a_phase_set() {
+    assert_eq!(
+        phased("clinical-dual"),
+        [
+            // The parents decide only one of the two alleles, the phase the pair.
+            "KID AAA trans phase",
+            // The gene has no allele that tells whose copy it is.
+            "KID BBB unknown .",
+            "KID CCC unknown .",
+            // The third allele is from the mother and on the same copy as the second.
+            "KID DDD trans parents,phase+parents",
+            "ONE AAA trans phase",
+            "ONE BBB unknown .",
+            "ONE CCC unknown .",
+            "ONE DDD unknown .",
+        ]
+    );
+    // This profile does not keep phase sets, so phased genotypes prove nothing.
+    let without = phased("biobank-dual");
+    let proven: Vec<&String> = without
+        .iter()
+        .filter(|line| !line.ends_with("unknown ."))
+        .collect();
+    assert_eq!(proven, ["KID DDD trans parents"]);
+}
+
+#[test]
+fn males_have_one_copy_of_most_of_chr_x() {
+    let vcf = cohort(
+        HEADER,
+        "SON DAD MOM GIRL",
+        &[
+            "chrX 1000000 A G GT 0/1 0/1 0/0 0/1",
+            "chrX 1000100 C T GT 0/1 0/0 0/1 0/0",
+            "chrX 50000000 A G GT 1 0 0/1 0/1",
+            "chrX 60000000 A G GT 0/1 1 0/0 0/1",
+            "chrX 60000100 C T GT 0/0 0 0/1 0/1",
+        ],
+    );
+    let genes = [
+        "chrX 1000000 A G PAR HIGH",
+        "chrX 1000100 C T PAR HIGH",
+        "chrX 50000000 A G ONE HIGH",
+        "chrX 60000000 A G TWO HIGH",
+        "chrX 60000100 C T TWO HIGH",
+    ];
+    let store = store("clinical-dual", &vcf, "SON:M DAD:M MOM:F GIRL:F", &genes);
+    let ped = store.write("p.ped", "f SON DAD MOM 1 0\nf GIRL DAD MOM 2 0\n");
+    let out = store.path("o");
+    let args = ["--where", WHERE, "--pedigree", &ped, "--out", &out];
+    let status = store.run("compound-het", &args);
+    assert_eq!(
+        classes(&store, "o"),
+        [
+            "DAD TWO hemi .",
+            "GIRL TWO trans parents",
+            "SON ONE hemi .",
+            "SON PAR trans parents",
+        ]
+    );
+    // `0/1` of the son at 60,000,000.
+    assert_eq!(status["heterozygous_on_one_copy"], 1);
+}
+
+#[test]
+fn a_poor_genotype_is_missing_in_children_and_parents() {
+    let vcf = cohort(
+        HEADER,
+        "KID DAD MOM ONE",
+        &[
+            "chr1 1000 A G GT:GQ 0/1:50 0/1:50 0/0:12 0/1:12",
+            "chr1 1100 C T GT:GQ 0/1:50 0/0:50 0/1:50 0/1:50",
+        ],
+    );
+    let genes = ["chr1 1000 A G AAA HIGH", "chr1 1100 C T AAA HIGH"];
+    let store = store("clinical-dual", &vcf, FAMILY, &genes);
+    let (ped, out) = (store.write("p.ped", TRIO), store.path("o"));
+    let args = ["--where", WHERE, "--pedigree", &ped, "--out", &out];
+    store.run("compound-het", &args);
+    assert_eq!(
+        classes(&store, "o"),
+        ["KID AAA trans parents", "ONE AAA unknown ."]
+    );
+    store.run("compound-het", &[&args[..], &["--min-gq", "20"]].concat());
+    assert_eq!(classes(&store, "o"), ["KID AAA unknown ."]);
+    let row = &table(&store, "o")[&("KID".to_owned(), "AAA".to_owned())];
+    assert_eq!(row["VARIANTS"], "1000:A:G:perhaps_father,1100:C:T:mother");
+}
