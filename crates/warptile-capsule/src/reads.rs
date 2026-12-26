@@ -68,9 +68,12 @@ impl CallReads {
         // More reads of the allele than `DP` are marked as missing, but have the largest fraction.
         let is_above = quality.missing.contains(MissingQuality::AD);
         if depth.is_none() || dp == 0 || (is_above && quality.vaf < u16::MAX) {
+            // Without a mark, an `AD` of 0 was there, too.
+            let is_zero = depth.is_some() && !is_above;
             return Self {
                 depth,
-                ..Self::default()
+                allele: is_zero.then_some(ReadCount::Exact(0)),
+                share: None,
             };
         }
         let dp = u32::from(dp);
@@ -94,5 +97,89 @@ impl CallReads {
             allele: Some(allele),
             share: Some(share),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quality(dp: Option<u8>, vaf: u16, has_ad: bool) -> PackedQuality {
+        let mut missing = MissingQuality::empty();
+        missing.set(MissingQuality::DP, dp.is_none());
+        missing.set(MissingQuality::AD, !has_ad);
+        PackedQuality {
+            dp: dp.unwrap_or(0),
+            vaf,
+            missing,
+            gq_bin: 0,
+            lpl: 0,
+            gt_code: 0,
+            phased: false,
+            pass: true,
+            other_alt: false,
+        }
+    }
+
+    /// The fraction as it is stored.
+    fn scaled(ad: u32, dp: u32) -> u16 {
+        u16::try_from((u64::from(ad) * 65_535 + u64::from(dp) / 2) / u64::from(dp)).unwrap()
+    }
+
+    #[test]
+    fn rounded_reads_are_exact_below_the_largest_depth() {
+        for dp in 1..=254_u8 {
+            for ad in 0..=u32::from(dp) {
+                let reads = CallReads::of_quality(quality(Some(dp), scaled(ad, dp.into()), true));
+                assert_eq!(reads.depth, Some(ReadCount::Exact(dp.into())));
+                assert_eq!(reads.allele, Some(ReadCount::Exact(ad)), "{ad} of {dp}");
+                let share = f64::from(ad) / f64::from(dp);
+                assert_eq!(reads.share, Some(ReadShare::Exact(share)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_depth_gives_a_lower_limit_that_is_never_too_high() {
+        for dp in [255, 256, 300, 999, 65_535, 1_000_000] {
+            for ad in (0..=dp).step_by(usize::try_from(dp / 200 + 1).unwrap()) {
+                let vaf = scaled(ad, dp);
+                let reads = CallReads::of_quality(quality(Some(255), vaf, true));
+                assert_eq!(reads.depth, Some(ReadCount::AtLeast(255)));
+                assert_eq!(reads.share, Some(ReadShare::Rounded(vaf)));
+                let Some(ReadCount::AtLeast(least)) = reads.allele else {
+                    panic!("{reads:?}");
+                };
+                assert!(least <= ad, "{least} for {ad} of {dp}");
+                assert!(dp > 255 || least == ad, "{least} for {ad} of {dp}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_reads_stay_missing() {
+        let reads = |dp, vaf, has_ad| CallReads::of_quality(quality(dp, vaf, has_ad));
+        assert_eq!(reads(None, 0, false), CallReads::default());
+        assert_eq!(reads(None, 0, true), CallReads::default());
+        let depth = |n| Some(ReadCount::Exact(n));
+        let only_depth = |n| CallReads {
+            depth: depth(n),
+            ..CallReads::default()
+        };
+        assert_eq!(reads(Some(9), 0, false), only_depth(9));
+        // `AD` above a `DP` of 0.
+        assert_eq!(reads(Some(0), 0, false), only_depth(0));
+        let both = CallReads {
+            allele: depth(0),
+            ..only_depth(0)
+        };
+        assert_eq!(reads(Some(0), 0, true), both);
+        // More reads of the allele than `DP`.
+        let above = CallReads {
+            allele: Some(ReadCount::AtLeast(10)),
+            share: Some(ReadShare::Rounded(u16::MAX)),
+            ..only_depth(9)
+        };
+        assert_eq!(reads(Some(9), u16::MAX, false), above);
     }
 }

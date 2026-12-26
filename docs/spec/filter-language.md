@@ -166,7 +166,8 @@ else in the expression is decided first, and only capsules of carriers that stil
   - `ab` and its limit are both rounded to these steps, which moves a limit by less than 0.00001.
   - `ad` is only known to be at least 255 times the fraction. A comparison that this does not decide is
     unknown.
-  - An `AD` above `DP` is only known to be above it, and an `AD` without `DP` counts as missing.
+  - An `AD` above `DP` is only known to be above it, and an `AD` without `DP`, or above a `DP` of 0,
+    counts as missing.
 
 Calls without the allele have no `dp` or `ad` here, although a VCF can state them: a bulk load and
 `--collapse-hom-ref` join `0/0` calls into blocks that do not keep the depth of each line. Use `depth` for them.
