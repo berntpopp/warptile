@@ -17,6 +17,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use warptile_catalog::allele_list_digest;
+use warptile_codec::zstd_decompress_exact;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 use warptile_core::{ContigId, CoreError, WindowId};
 use warptile_io::CohortVariantSite;
@@ -282,16 +283,7 @@ impl SiteEntry {
             .get(at(self.packed.start)..at(self.packed.end))
             .ok_or_else(|| CoreError::Codec("alleles.wmeta is truncated".to_owned()))?;
         verify_crc32(packed, self.crc32)?;
-        let raw = zstd::bulk::decompress(packed, self.raw_len)
-            .map_err(|e| CoreError::Codec(format!("decompress alleles.wmeta: {e}")))?;
-        if raw.len() != self.raw_len {
-            return Err(CoreError::Codec(format!(
-                "alleles.wmeta block has {} bytes instead of {}",
-                raw.len(),
-                self.raw_len
-            )));
-        }
-        Ok(raw)
+        zstd_decompress_exact(packed, self.raw_len, usize::MAX, "alleles.wmeta block")
     }
 }
 

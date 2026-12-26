@@ -6,6 +6,7 @@
 use croaring::Bitmap;
 use warptile_core::CoreError;
 
+use crate::bitmap_from_ids;
 use crate::wire_ext::codec_err;
 
 const RICE_BITS: u32 = 4;
@@ -253,6 +254,18 @@ impl<'a> BitReader<'a> {
     /// # Errors
     /// Returns [`CoreError::Codec`] for truncated input or ids outside `universe`.
     pub fn subject_set(&mut self, universe: u32, ids: &mut Vec<u32>) -> Result<Bitmap, CoreError> {
+        let inverted = self.subject_ids(universe, ids)?;
+        let set = bitmap_from_ids(ids);
+        Ok(if inverted { set.flip(0..universe) } else { set })
+    }
+
+    /// Reads what [`Self::subject_set`] does as ascending `ids`. If the result is `true`, the set
+    /// holds all others below `universe`.
+    pub(crate) fn subject_ids(
+        &mut self,
+        universe: u32,
+        ids: &mut Vec<u32>,
+    ) -> Result<bool, CoreError> {
         let inverted = self.flag()?;
         let card = self.exp_golomb()?;
         if card > universe {
@@ -271,8 +284,7 @@ impl<'a> BitReader<'a> {
                 next = id + 1;
             }
         }
-        let set = Bitmap::of(ids);
-        Ok(if inverted { set.flip(0..universe) } else { set })
+        Ok(inverted)
     }
 
     /// Checks that only zero padding of less than a byte is left.

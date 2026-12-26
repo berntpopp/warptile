@@ -27,6 +27,13 @@ pub fn bitmap_from_u16s(values: &[u16]) -> Bitmap {
         })
 }
 
+/// Same as [`bitmap_from_u16s`] for wider ids, which may lie outside a stripe.
+#[must_use]
+pub fn bitmap_from_ids(ids: &[u32]) -> Bitmap {
+    let narrow: Option<Vec<u16>> = ids.iter().map(|&id| u16::try_from(id).ok()).collect();
+    narrow.map_or_else(|| Bitmap::of(ids), |ids| bitmap_from_u16s(&ids))
+}
+
 fn array_bitmap(values: &[u16]) -> Option<Bitmap> {
     if values.len() > MAX_ARRAY_LEN {
         return None;
@@ -79,6 +86,8 @@ mod tests {
             }
             let built = bitmap_from_u16s(values);
             assert_eq!(built, expected);
+            let wide: Vec<u32> = values.iter().map(|&v| u32::from(v)).collect();
+            assert_eq!(bitmap_from_ids(&wide), expected);
             assert_eq!(
                 built.serialize::<Portable>(),
                 expected.serialize::<Portable>()

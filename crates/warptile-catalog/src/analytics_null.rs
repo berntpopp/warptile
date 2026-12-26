@@ -1,8 +1,14 @@
 //! Regression of a trait on the covariates alone, from which allele tests start.
 
+#![allow(
+    clippy::inline_always,
+    reason = "these functions must become a part of the vectorised caller"
+)]
+
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use crate::analytics_blocks::{self, Block, LANES};
+use crate::analytics_blocks::{self, Block, LANES, vectorised};
 use crate::analytics_firth::{logistic, softplus};
 use crate::analytics_linalg::{
     cholesky, dot, inverse_from_factor, quadratic_form, solve_lower, solve_lower_transposed,
@@ -117,7 +123,27 @@ impl Null {
 
     /// This fit without the few subjects of `excluded` (ascending), from the information of the
     /// others. `None` if this does not lead to the maximum quickly; [`Null::fit`] may find it.
-    pub(crate) fn without(&self, y: &[f64], rows: &[f64], excluded: &[u32]) -> Option<Self> {
+    pub(crate) fn without(
+        &self,
+        y: &[f64],
+        rows: &[f64],
+        blocks: &[Block],
+        excluded: &[u32],
+    ) -> Option<Self> {
+        vectorised(
+            #[inline(always)]
+            || self.without_with(y, rows, blocks, excluded),
+        )
+    }
+
+    #[inline(always)]
+    fn without_with(
+        &self,
+        y: &[f64],
+        rows: &[f64],
+        blocks: &[Block],
+        excluded: &[u32],
+    ) -> Option<Self> {
         let width = self.coefficients.len();
         if !self.fitted || self.relatives.is_some() {
             return None;
@@ -139,10 +165,6 @@ impl Null {
             *out.eta.get_mut(s)? = f64::NAN;
             (*out.residual.get_mut(s)?, *out.weight.get_mut(s)?) = (0.0, 0.0);
         }
-        let blocks: Vec<Block> = rows
-            .chunks(LANES.checked_mul(width)?)
-            .map(|rows| Block::new(rows, width))
-            .collect();
         let smallest = |out: &Self| 1e-8 * out.weight.iter().sum::<f64>();
         let near = cholesky(&out.information, smallest(&out))?;
         let mut before = f64::INFINITY;
@@ -157,9 +179,16 @@ impl Null {
             if largest.is_nan() || largest > 0.25 * before.min(1.0) {
                 return None;
             }
+            // Every step is smaller by the same factor. If the one after this does not count, neither
+            // do the squares of this one, so that its effect is linear.
+            let last = largest < 1e-6 && before.is_finite() && largest * (largest / before) < 1e-12;
             before = largest;
             for (coefficient, step) in out.coefficients.iter_mut().zip(&step) {
                 *coefficient += step;
+            }
+            if last {
+                out.shift(y, blocks, &step);
+                break;
             }
             gradient.fill(0.0);
             let values = out.eta.chunks_mut(LANES).zip(y.chunks(LANES));
@@ -192,6 +221,57 @@ impl Null {
         }
         out.lower = cholesky(&out.information, smallest(&out))?;
         Some(out)
+    }
+
+    /// Changes the values per subject for a tiny `step` of the coefficients.
+    #[inline(always)]
+    fn shift(&mut self, y: &[f64], blocks: &[Block], step: &[f64]) {
+        let values = self.eta.chunks_mut(LANES).zip(y.chunks(LANES));
+        let values = values.zip(
+            self.residual
+                .chunks_mut(LANES)
+                .zip(self.weight.chunks_mut(LANES)),
+        );
+        for (block, ((eta, y), (residual, weight))) in blocks.iter().zip(values) {
+            let subjects = eta.iter_mut().zip(y).zip(residual.iter_mut().zip(weight));
+            for (((eta, y), (residual, weight)), change) in subjects.zip(block.linear(step)) {
+                if eta.is_nan() {
+                    continue;
+                }
+                let mu = y - *residual;
+                let more = *weight * change;
+                *eta += change;
+                *residual -= more;
+                *weight += more * (1.0 - 2.0 * mu);
+            }
+        }
+    }
+
+    /// Codes a dosage as its difference to the commonest one if that is not 0, and the sign of the
+    /// effect of the result. With an intercept among the covariates this is the same test, for as few
+    /// subjects as possible and without cancellation when nearly everybody has the allele.
+    pub(crate) fn recode<'a>(
+        &self,
+        carriers: &'a [(usize, f64)],
+    ) -> (Cow<'a, [(usize, f64)]>, f64) {
+        let count = |copies: f64| carriers.iter().filter(|c| c.1 >= copies).count();
+        let subjects = self.residual.len();
+        let twos = count(2.0);
+        let ones = count(1.0).saturating_sub(twos);
+        let zeros = subjects.saturating_sub(carriers.len());
+        // Residuals add up to 0 only at the maximum.
+        if zeros >= ones.max(twos) || !self.fitted {
+            return (Cow::Borrowed(carriers), 1.0);
+        }
+        let common = if twos >= ones { 2.0 } else { 1.0 };
+        let mut less = vec![common; subjects];
+        for &(s, dosage) in carriers {
+            if let Some(less) = less.get_mut(s) {
+                *less = common - dosage;
+            }
+        }
+        let others = less.into_iter().enumerate().filter(|(_, x)| *x != 0.0);
+        (Cow::Owned(others.collect()), -1.0)
     }
 
     /// Least squares, with a weight of 1 for everyone. `None` without subjects.
@@ -324,7 +404,9 @@ mod tests {
         y[17] = f64::NAN;
         let all = Null::fit(&y, &rows, None, &[0.0; 3], &taking_part(&y, &[])).unwrap();
         for excluded in [vec![0], vec![3, 40, 41, 299], (100..130).collect()] {
-            let quick = all.without(&y, &rows, &excluded).unwrap();
+            let quick = all
+                .without(&y, &rows, &Block::all(&rows, 3), &excluded)
+                .unwrap();
             let part = taking_part(&y, &excluded);
             let full = Null::fit(&y, &rows, None, &[0.0; 3], &part).unwrap();
             let pairs = quick.eta.iter().zip(&full.eta);

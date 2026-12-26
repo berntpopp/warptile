@@ -20,7 +20,7 @@ use crate::analytics_case_control::Trait;
 use crate::analytics_genes::GenePlan;
 use crate::analytics_gwas::GwasPlan;
 use crate::analytics_linalg::{
-    MAX_INFLATION, cholesky, dot, inverse_from_factor, solve_lower, solve_lower_transposed,
+    cholesky, dot, inverse_from_factor, solve_lower, solve_lower_transposed,
 };
 use crate::analytics_null::Null;
 
@@ -68,9 +68,9 @@ pub(crate) struct Precision {
     /// Per subject, the relatives and the entries off the diagonal.
     pub(crate) links: Vec<Vec<(usize, f64)>>,
     /// The product with the covariates, by subject.
-    rows: Vec<f64>,
+    pub(crate) rows: Vec<f64>,
     /// Cholesky factor of the information on the covariates.
-    lower: Vec<Vec<f64>>,
+    pub(crate) lower: Vec<Vec<f64>>,
     /// Residual sum of squares by this metric.
     pub(crate) squares: f64,
     /// Polygenic variance: the share of a quantitative trait, or its size for a case-control trait.
@@ -80,33 +80,6 @@ pub(crate) struct Precision {
 
 /// Subjects of a group, the inverse of their covariance, and the logarithm of its determinant.
 type Inverse = (Vec<usize>, Vec<Vec<f64>>, f64);
-
-/// Products of a dosage with a trait and its covariates.
-pub(crate) struct Projection {
-    pub(crate) score: f64,
-    /// Squared length of the dosage before covariates are removed.
-    pub(crate) total: f64,
-    /// The part that the covariates explain is the square of this vector.
-    pub(crate) explained: Vec<f64>,
-}
-
-impl Projection {
-    /// Variance of the score in units of the residual variance.
-    pub(crate) fn left(&self) -> f64 {
-        self.total - dot(&self.explained, &self.explained)
-    }
-
-    /// The same, `None` if the covariates explain the genotype (almost) completely. A constant
-    /// genotype is explained by the intercept. That the intercept explains much of a common allele is
-    /// no collinearity.
-    pub(crate) fn variance(&self) -> Option<f64> {
-        let variance = self.left();
-        let first = self.explained.first().copied().unwrap_or(0.0);
-        let centred = first.mul_add(-first, self.total);
-        let usable = variance > 1e-9 * self.total && variance * MAX_INFLATION >= centred;
-        usable.then_some(variance)
-    }
-}
 
 impl GwasPlan {
     /// Accounts for the covariance between relatives in every trait. Missing genotypes then get the
@@ -491,63 +464,6 @@ impl Precision {
 }
 
 impl Null {
-    /// Products of a dosage. `carriers` are ascending, and `rows` the covariates by subject.
-    pub(crate) fn project(&self, carriers: &[(usize, f64)], rows: &[f64]) -> Option<Projection> {
-        let Some(precision) = &self.relatives else {
-            return self.project_without_relatives(carriers, rows);
-        };
-        let mut along = vec![0.0; self.coefficients.len()];
-        let (mut score, mut total) = (0.0, 0.0);
-        for &(s, dosage) in carriers {
-            score += self.residual.get(s)? * dosage;
-            let mut around = 0.0;
-            for (other, value) in precision.links.get(s)? {
-                if let Ok(found) = carriers.binary_search_by_key(other, |c| c.0) {
-                    around += value * carriers.get(found)?.1;
-                }
-            }
-            total += dosage * precision.diagonal.get(s)?.mul_add(dosage, around);
-            for (sum, x) in along.iter_mut().zip(self.row(&precision.rows, s)) {
-                *sum += dosage * x;
-            }
-        }
-        Some(Projection {
-            score,
-            total,
-            explained: solve_lower(&precision.lower, &along),
-        })
-    }
-
-    /// The same as if the polygenic effects were known.
-    pub(crate) fn project_without_relatives(
-        &self,
-        carriers: &[(usize, f64)],
-        rows: &[f64],
-    ) -> Option<Projection> {
-        let mut along = vec![0.0; self.coefficients.len()];
-        let (mut score, mut total) = (0.0, 0.0);
-        for &(s, dosage) in carriers {
-            let weighted = self.weight.get(s)? * dosage;
-            score += self.residual.get(s)? * dosage;
-            total += weighted * dosage;
-            for (sum, x) in along.iter_mut().zip(self.row(rows, s)) {
-                *sum += weighted * x;
-            }
-        }
-        Some(Projection {
-            score,
-            total,
-            explained: solve_lower(&self.lower, &along),
-        })
-    }
-
-    fn row<'a>(&self, rows: &'a [f64], subject: usize) -> &'a [f64] {
-        let width = self.coefficients.len();
-        let start = subject.saturating_mul(width);
-        rows.get(start..start.saturating_add(width))
-            .unwrap_or_default()
-    }
-
     /// Residual sum of squares of a quantitative trait.
     pub(crate) fn squares(&self) -> f64 {
         let own = || dot(&self.residual, &self.residual);

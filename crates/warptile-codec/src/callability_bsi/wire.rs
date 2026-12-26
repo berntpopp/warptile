@@ -22,6 +22,7 @@ use super::timeline::{
     write_compact_subject_set,
 };
 use super::{BsiSubBlock, ComplementBsiWindow};
+use crate::is_subset_plane;
 use crate::wire_ext::{
     codec_err, ensure_subject_bound, read_bitmap, read_subject_bitmap, write_bitmap, write_tag,
 };
@@ -108,6 +109,14 @@ fn encode_subblock_compact(
     start: u32,
     with_coverage: bool,
 ) -> Result<Vec<u8>, CoreError> {
+    compress_flagged_zstd(&raw_compact_body(block, start, with_coverage)?)
+}
+
+fn raw_compact_body(
+    block: &BsiSubBlock,
+    start: u32,
+    with_coverage: bool,
+) -> Result<Vec<u8>, CoreError> {
     let mut raw = WireWriter::new();
     if with_coverage {
         raw.write_u8(u8::from(block.covered.is_some()));
@@ -121,7 +130,7 @@ fn encode_subblock_compact(
         write_compact_subject_set(&mut raw, plane)?;
     }
     encode_transitions_v3(&mut raw, &block.transitions, start)?;
-    compress_flagged_zstd(raw.as_slice())
+    Ok(raw.into_bytes())
 }
 
 /// Bodies of all sub-blocks that are present, for `format`.
@@ -187,7 +196,9 @@ fn pack_bodies(window: &ComplementBsiWindow, bodies: &mut [Vec<u8>]) -> bool {
 /// Returns a wire or codec error for malformed input.
 pub fn open_bsi_body(tag: [u8; 4], body: &[u8]) -> Result<Cow<'_, [u8]>, CoreError> {
     match body.split_first() {
-        Some((&PACKED_BODY, packed)) if tag == BSI_V5_TAG => packed::unpack(packed).map(Cow::Owned),
+        Some((&PACKED_BODY, packed)) if tag == BSI_V5_TAG => {
+            raw_compact_body(&packed::unpack(packed, 0)?, 0, true).map(Cow::Owned)
+        }
         _ => decompress_flagged_zstd(body, MAX_WBS3_SUBBLOCK_RAW_BYTES),
     }
 }
@@ -195,7 +206,6 @@ pub fn open_bsi_body(tag: [u8; 4], body: &[u8]) -> Result<Cow<'_, [u8]>, CoreErr
 fn decode_sub_block_raw(
     body: &[u8],
     start: u32,
-    active: &Bitmap,
     format: BsiFormat,
 ) -> Result<BsiSubBlock, CoreError> {
     let is_v3 = format.is_compact();
@@ -216,21 +226,12 @@ fn decode_sub_block_raw(
         } else {
             read_subject_bitmap(&mut cur, STRIPE_WIDTH)?
         };
-        if !plane.is_subset(active) {
-            return Err(codec_err("BSI checkpoint plane exceeds active subjects"));
-        }
     }
     let transitions = if is_v3 {
         decode_transitions_v3(&mut cur, start, STRIPE_WIDTH)?
     } else {
         decode_transitions(&mut cur, start, STRIPE_WIDTH)?
     };
-    if transitions
-        .iter()
-        .any(|t| t.delta.iter().any(|d| !d.is_subset(active)))
-    {
-        return Err(codec_err("BSI transition touches inactive subjects"));
-    }
     if !cur.is_eof() {
         return Err(codec_err("trailing bytes in BSI sub-block"));
     }
@@ -241,6 +242,17 @@ fn decode_sub_block_raw(
         transitions,
         covered,
     })
+}
+
+fn ensure_only_active(block: &BsiSubBlock, active: &Bitmap) -> Result<(), CoreError> {
+    if !block.stored.iter().all(|p| is_subset_plane(p, active)) {
+        return Err(codec_err("BSI checkpoint plane exceeds active subjects"));
+    }
+    let mut deltas = block.transitions.iter().flat_map(|t| &t.delta);
+    if !deltas.all(|d| is_subset_plane(d, active)) {
+        return Err(codec_err("BSI transition touches inactive subjects"));
+    }
+    Ok(())
 }
 
 fn read_coverage(cur: &mut WireCursor<'_>) -> Result<Option<Bitmap>, CoreError> {
@@ -257,12 +269,16 @@ fn decode_sub_block(
     active: &Bitmap,
     format: BsiFormat,
 ) -> Result<BsiSubBlock, CoreError> {
-    if format.is_compact() {
-        let raw = open_bsi_body(format.tag(), body)?;
-        decode_sub_block_raw(&raw, start, active, format)
-    } else {
-        decode_sub_block_raw(body, start, active, format)
-    }
+    let block = match body.split_first() {
+        Some((&PACKED_BODY, packed)) if format == BsiFormat::V5 => packed::unpack(packed, start)?,
+        _ if format.is_compact() => {
+            let raw = decompress_flagged_zstd(body, MAX_WBS3_SUBBLOCK_RAW_BYTES)?;
+            decode_sub_block_raw(&raw, start, format)?
+        }
+        _ => decode_sub_block_raw(body, start, format)?,
+    };
+    ensure_only_active(&block, active)?;
+    Ok(block)
 }
 
 fn read_upfront_lens(

@@ -1,9 +1,24 @@
 //! Sums over the predictors of a regression for many subjects at once.
 
+#![allow(
+    clippy::inline_always,
+    reason = "these functions must become a part of the vectorised caller"
+)]
+
+use fearless_simd::{Level, Simd as _, dispatch};
+
 /// Subjects in a block.
 pub(crate) const LANES: usize = 32;
 /// One value per subject.
 pub(crate) type Lanes = [f64; LANES];
+
+/// Runs `task` with the widest vector instructions that this processor has. The result does not depend
+/// on them. Only what is inlined into `task` uses them.
+pub(crate) fn vectorised<R>(task: impl FnOnce() -> R) -> R {
+    dispatch!(Level::new(), simd => simd.vectorize(
+        task
+    ))
+}
 
 /// Predictors of up to [`LANES`] subjects by column. Lanes without a subject are 0, so that they add
 /// nothing to any sum.
@@ -23,7 +38,14 @@ impl Block {
         Self(columns)
     }
 
+    /// Blocks of all subjects.
+    pub(crate) fn all(rows: &[f64], width: usize) -> Vec<Self> {
+        let rows = rows.chunks(LANES.saturating_mul(width).max(1));
+        rows.map(|rows| Self::new(rows, width)).collect()
+    }
+
     /// `x' b` per subject.
+    #[inline(always)]
     pub(crate) fn linear(&self, coefficients: &[f64]) -> Lanes {
         let mut out = [0.0; LANES];
         for (column, b) in self.0.iter().zip(coefficients) {
@@ -33,6 +55,7 @@ impl Block {
     }
 
     /// Adds `value * x` of every subject to `sums`.
+    #[inline(always)]
     pub(crate) fn add_products(&self, values: &Lanes, sums: &mut [f64]) {
         for (column, sum) in self.0.iter().zip(sums) {
             *sum += dot(column, values);
@@ -40,6 +63,7 @@ impl Block {
     }
 
     /// Adds `weight * x x'` of every subject to a symmetric matrix given by its lower rows.
+    #[inline(always)]
     pub(crate) fn add_squares(&self, weights: &Lanes, lines: &mut [Vec<f64>]) {
         for (column, line) in self.0.iter().zip(lines) {
             let weighted = times(column, weights);
@@ -50,6 +74,7 @@ impl Block {
     }
 
     /// `x' A x` per subject for a symmetric `A` given by its lower rows.
+    #[inline(always)]
     pub(crate) fn quadratic_form(&self, matrix: &[Vec<f64>]) -> Lanes {
         let mut out = [0.0; LANES];
         for (line, column) in matrix.iter().zip(&self.0) {
@@ -66,6 +91,7 @@ impl Block {
     }
 }
 
+#[inline(always)]
 pub(crate) fn times(a: &Lanes, b: &Lanes) -> Lanes {
     let mut out = *a;
     for (a, b) in out.iter_mut().zip(b) {
@@ -74,6 +100,7 @@ pub(crate) fn times(a: &Lanes, b: &Lanes) -> Lanes {
     out
 }
 
+#[inline(always)]
 fn add_scaled(sums: &mut Lanes, scale: f64, values: &Lanes) {
     for (sum, value) in sums.iter_mut().zip(values) {
         *sum += scale * value;
@@ -81,6 +108,7 @@ fn add_scaled(sums: &mut Lanes, scale: f64, values: &Lanes) {
 }
 
 /// Sums every eighth lane separately, which lets the compiler use vector instructions.
+#[inline(always)]
 fn dot(a: &Lanes, b: &Lanes) -> f64 {
     let mut sums = [0.0; 8];
     for (a, b) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
@@ -92,6 +120,7 @@ fn dot(a: &Lanes, b: &Lanes) -> f64 {
 }
 
 /// Probabilities at linear predictors, and the sum of `ln(1 + exp(x))` over them.
+#[inline(always)]
 pub(crate) fn logistic(eta: &Lanes) -> (Lanes, f64) {
     let mut mu = [0.0; LANES];
     let (mut positive, mut product) = (0.0, 1.0);

@@ -60,7 +60,13 @@ fn zstd_compress_level3(raw: &[u8]) -> Result<Vec<u8>, CoreError> {
     })
 }
 
-fn zstd_decompress_exact(
+/// Decompresses to `raw_len` bytes with the context of this thread. To make one for every small block
+/// takes longer than to decompress it.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for malformed input, for another length, and if `raw_len` is 0 or
+/// above `max_raw_bytes`.
+pub fn zstd_decompress_exact(
     compressed: &[u8],
     raw_len: usize,
     max_raw_bytes: usize,
