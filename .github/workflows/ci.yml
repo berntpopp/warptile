@@ -16,6 +16,9 @@ env:
   # The randomised tests take half an hour unoptimised. Assertions and overflow checks stay on.
   CARGO_PROFILE_DEV_OPT_LEVEL: "1"
   RUST_BACKTRACE: "1"
+  # Tests that interrupt a command at each of its writes wait for the disk thousands of times, which
+  # took most of two hours. Memory has no such wait, and an interrupted process loses nothing in it.
+  TMPDIR: /dev/shm
 
 jobs:
   ci-check:
