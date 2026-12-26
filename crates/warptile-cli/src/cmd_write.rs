@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use serde_json::json;
 use tracing::{info, warn};
 use warptile_capsule::{CapsuleMode, FileEnvelopeKeyring};
 use warptile_catalog::{CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine};
 use warptile_core::{
     CallsetId, CatalogEpochId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
-    PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId,
+    PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId, VariantClass, WindowId,
 };
 
 use crate::args::{CapsuleModeArg, CompactArgs, DeleteArgs, IngestArgs, IngestFormatArg, InitArgs};
@@ -153,8 +154,11 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
         && !args.make_current
         && !matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf)
         && engine.coord_system().is_some();
-    if !only_adds {
+    if args.keep_current || args.make_current {
         meta.ensure_alleles_loaded()?;
+    }
+    if only_adds {
+        meta.set_only_adds();
     }
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     warn_before_ingest(&engine);
@@ -392,7 +396,19 @@ async fn write_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) -> Resul
     let alleles = meta.window_alleles()?;
     // A summary for other alleles than the store lists is not used, so this needs no error.
     let listed = |window| alleles.of(window).unwrap_or_default();
-    let is_changed = |window| meta.has_added_sites(window);
+    let mut outdated: BTreeSet<WindowId> = BTreeSet::new();
+    if !meta.only_adds() {
+        // The identifiers of the alleles are not needed to find out that a summary is up to date.
+        let is_outdated = |window: &WindowId| {
+            let summary = engine.window_summary(*window, VariantClass::Snv);
+            let listed = alleles.digest_of(*window);
+            !matches!((summary, listed), (Ok(Some(summary)), Ok(listed)) if summary.covers(&listed))
+        };
+        let tiles = engine.partitions().super_tiles.keys();
+        let windows: BTreeSet<WindowId> = tiles.map(|id| id.window).collect();
+        outdated = windows.into_par_iter().filter(is_outdated).collect();
+    }
+    let is_changed = |window| outdated.contains(&window) || meta.has_changed_sites(window);
     engine
         .refresh_window_summaries_of(&is_changed, &listed)
         .await

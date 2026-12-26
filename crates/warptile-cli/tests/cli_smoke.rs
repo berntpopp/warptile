@@ -32,13 +32,26 @@ pub(crate) fn run_warptile(args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).expect("parse warptile JSON stdout")
 }
 
-/// The decompressed blocks of the store's v3 `alleles.wmeta`, which follow the directory.
+/// The decompressed blocks of the files below `warptile_meta/alleles/`, which follow the directory of
+/// each. `alleles.wmeta` lists these files and nothing else.
 pub(crate) fn wmeta_text(store: &Path) -> String {
-    let raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
-    assert!(raw.starts_with(b"WMTA\x03\x00\x00\x00"));
-    let directory_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-    let blocks = zstd::stream::decode_all(&raw[16 + directory_len..]).unwrap();
-    String::from_utf8_lossy(&blocks).into_owned()
+    let list = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
+    assert!(list.starts_with(b"WMTA\x04\x00\x00\x00"));
+    let mut files: Vec<_> = fs::read_dir(store.join("warptile_meta/alleles"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(list.len(), 16 + 38 * files.len());
+    let mut text = String::new();
+    for file in files {
+        let raw = fs::read(file).unwrap();
+        assert!(raw.starts_with(b"WMTA\x03\x00\x00\x00"));
+        let directory_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let blocks = zstd::stream::decode_all(&raw[16 + directory_len..]).unwrap();
+        text.push_str(&String::from_utf8_lossy(&blocks));
+    }
+    text
 }
 
 #[test]

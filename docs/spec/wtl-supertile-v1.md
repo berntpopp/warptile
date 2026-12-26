@@ -38,7 +38,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Root MVCC Catalog Manifest | `WMNF\x01\x00\x00\x00` (`MAGIC_MANIFEST_V1`) | `8 B` | `warptile-catalog/src/manifest.rs` |
 | Catalog KV Partition (`.kvp`) | `WKVP\x01\x00\x00\x00` (`MAGIC_KV_PARTITION_V1`) | `8 B` | `warptile-catalog/src/{frame,partitions}.rs` |
 | Window Count Summary (`.wsum`) | `WSUM\x04\x00\x00\x00` ([separate document](wsum-v4.md)); `\x01`..`\x03` read only | `8 B` | `warptile-catalog/src/window_summary_wire.rs` |
-| CLI Site Table (`alleles.wmeta`) | `WMTA\x03\x00\x00\x00` (`\x01`, `\x02` read only) | `8 B` | `warptile-cli/src/store_sites.rs` |
+| CLI Site Table (`alleles.wmeta`) | `WMTA\x04\x00\x00\x00`, a list of files `alleles/*.wmeta` with `WMTA\x03\x00\x00\x00` (`\x01` to `\x03` read only in its place) | `8 B` | `warptile-cli/src/store_sites.rs`, `store_sites/parts.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
 | Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` / `WBS5` (`WBS2`, `WBSI` read only) / `WSD2` (`WSDP` read only) / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |

@@ -4,7 +4,7 @@
 //! written to `pending_erasure.bin` before that commit and removed at the very end, so that a crash
 //! in between is finished by the next command that writes to the store, whichever it is.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -107,7 +107,7 @@ impl PendingErasure {
         let few = subjects.len() <= FEW_SUBJECTS;
         if !few {
             // One pass over all tiles instead of one per subject.
-            let listed: Vec<AlleleUid> = meta.sites.iter().map(|s| s.allele_uid).collect();
+            let listed: Vec<AlleleUid> = meta.every_listed()?.into_iter().collect();
             alleles.extend(engine.alleles_with_live_calls(&listed, None)?);
         }
         for &subject in subjects.iter().filter(|_| few) {
@@ -118,7 +118,7 @@ impl PendingErasure {
             } else {
                 engine.alleles_carried_by(subject)?
             };
-            alleles.extend(meta.listed_among(&going));
+            alleles.extend(meta.listed_among(&going)?);
         }
         Ok(Self {
             shred,
@@ -151,7 +151,7 @@ impl PendingErasure {
             return Ok(());
         }
         let named = alleles_named_by(engine, meta, former.iter().copied()).await?;
-        self.alleles.extend(meta.listed_among(&named));
+        self.alleles.extend(meta.listed_among(&named)?);
         Ok(())
     }
 
@@ -167,7 +167,7 @@ impl PendingErasure {
         let same = |id: &CallsetId| file(*id).is_some() && file(*id) == file(purged);
         let same_file = imports.keys().copied().filter(same).collect();
         let alleles = self.sites.iter().map(|s| s.allele_uid).collect();
-        let listed = meta.listed_among(&alleles).into_iter().collect();
+        let listed = meta.listed_among(&alleles)?.into_iter().collect();
         let named = if engine.storage_profile().is_locus_only() {
             named_for_certain(engine, meta, &listed, &same_file).await?
         } else {
@@ -255,13 +255,13 @@ impl PendingErasure {
                 switch.settle_index(engine, meta, &self.alleles).await?
             }
         } else if keeps_old {
-            meta.unlist_uncarried(engine, |uid| self.alleles.contains(uid))?
+            meta.unlist_uncarried(engine, &self.alleles)?
         } else {
             if let Some(purged) = self.purge.filter(|_| self.shred.is_none()) {
                 self.keep_named_by_others(engine, meta, purged).await?;
             }
-            let alleles: HashSet<AlleleUid> = self.alleles.into_iter().collect();
-            let gone = meta.prune_alleles(engine, &alleles, self.sites).await?;
+            let gone = meta.prune_alleles(engine, &self.alleles, self.sites);
+            let gone = gone.await?;
             // Without capsules only the tiles would still name them, for others without a call.
             if tiles_only && Box::pin(engine.forget_alleles(&gone)).await? && self.shred.is_some() {
                 Box::pin(engine.erase_history()).await?;
@@ -447,10 +447,14 @@ impl Switch {
         };
         let any_done = self.targets.iter().any(is_current);
         let done = !self.former.iter().any(is_current) && self.targets.iter().all(is_current);
-        meta.unlist_uncarried(engine, |uid| {
-            (done && going.contains(uid) && !self.wanted.contains(uid))
-                || (!any_done && self.added.contains(uid))
-        })
+        let mut leaving = BTreeSet::new();
+        if done {
+            leaving.extend(going.difference(&self.wanted));
+        }
+        if !any_done {
+            leaving.extend(&self.added);
+        }
+        meta.unlist_uncarried(engine, &leaving)
     }
 
     /// Drops the alleles from the site index that no current callset has. `carried` are those that
@@ -469,15 +473,18 @@ impl Switch {
         let done = self.targets.is_subset(&current);
         // If no other callset is current, everything else that is listed came from earlier ones.
         let only = done && current.is_subset(&self.targets);
-        let examined = |uid: &AlleleUid| {
-            (only || carried.contains(uid) || self.added.contains(uid))
-                && !(done && self.wanted.contains(uid))
+        let mut examined = if only {
+            meta.every_listed()?
+        } else {
+            carried.union(&self.added).copied().collect()
         };
-        if only {
-            return meta.unlist_uncarried(engine, examined);
+        if done {
+            examined.retain(|uid| !self.wanted.contains(uid));
         }
-        let listed = meta.sites.iter().map(|s| s.allele_uid).filter(&examined);
-        let listed: Vec<AlleleUid> = listed.collect();
+        if only {
+            return meta.unlist_uncarried(engine, &examined);
+        }
+        let listed = meta.listed_among(&examined)?;
         let live = engine.alleles_with_live_calls(&listed, None)?;
         let uncarried = listed
             .into_iter()
@@ -496,9 +503,8 @@ impl Switch {
             );
             return Ok(0);
         }
-        meta.unlist_uncarried(engine, |uid| {
-            uncarried.contains(uid) && !named.contains(uid)
-        })
+        let leaving = uncarried.into_iter().filter(|uid| !named.contains(uid));
+        meta.unlist_uncarried(engine, &leaving.collect())
     }
 }
 

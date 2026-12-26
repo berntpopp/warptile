@@ -253,7 +253,7 @@ pub(crate) fn apply_min_gq(
 pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreError> {
     let (engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
     meta.ensure_headers_loaded()?;
-    meta.ensure_alleles_loaded()?;
+    let known_alleles = meta.region_sites()?.count();
     let summary = engine.inspect_summary();
     let snap = engine.staged_snapshot();
     let mut stripe_details = Vec::new();
@@ -303,7 +303,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         "tombstoned_subjects": summary.tombstoned_subjects,
         "shredded_subjects": summary.shredded_subjects,
         "header_templates": meta.headers.len(),
-        "known_alleles": meta.allele_count(),
+        "known_alleles": known_alleles,
         "contigs": meta.contigs.len(),
         "annotations": annotations,
         "coverage": crate::cmd_coverage::describe(&Coverage::open(&meta.coverage_dir())?),

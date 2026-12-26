@@ -37,6 +37,7 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
 async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let state_root = args.access.local_state_root()?;
     let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
+    meta.ensure_alleles_loaded()?;
     meta.ensure_samples_loaded()?;
     sync_contig_ploidy_kinds(&mut engine, &meta);
 
@@ -89,7 +90,7 @@ async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     erasure.add_named_by(&engine, &meta, &former).await?;
     let wanted = sites.alleles();
     let mut added = wanted.clone();
-    for listed in meta.listed_among(&wanted) {
+    for listed in meta.listed_among(&wanted)? {
         added.remove(&listed);
     }
     erasure.switch = Some(Switch {
@@ -174,7 +175,7 @@ async fn switch_tiles(
             .filter_map(|id| current.get(&slot(engine, *id))),
     );
     let mut plan = plan_aside(engine, meta, &former, None).await?;
-    let erasure = plan_index_change(engine, meta, targets, &former, &plan, sites.into_sorted());
+    let erasure = plan_index_change(engine, meta, targets, &former, &plan, sites.into_sorted())?;
     plan.save_lists(meta)?;
     erasure.save(&args.access.local_state_root()?)?;
     meta.save()?;
@@ -207,6 +208,9 @@ async fn switch_tiles(
 
 /// The record of a change of current callsets in a store that keeps only their tiles, whose new ones
 /// name `sites`. Adds these to the site index.
+///
+/// # Errors
+/// Returns read and decoding errors.
 pub fn plan_index_change(
     engine: &WarptileEngine,
     meta: &mut StoreMeta,
@@ -214,10 +218,10 @@ pub fn plan_index_change(
     former: &BTreeSet<CallsetId>,
     plan: &AsidePlan,
     sites: Vec<CohortVariantSite>,
-) -> PendingErasure {
+) -> Result<PendingErasure, CoreError> {
     let wanted: BTreeSet<_> = sites.iter().map(|s| s.allele_uid).collect();
     let mut added = wanted.clone();
-    for listed in meta.listed_among(&wanted) {
+    for listed in meta.listed_among(&wanted)? {
         added.remove(&listed);
     }
     let changed = targets.iter().chain(former);
@@ -234,7 +238,7 @@ pub fn plan_index_change(
         ..PendingErasure::default()
     };
     meta.index_sites(sites);
-    erasure
+    Ok(erasure)
 }
 
 fn stored(engine: &WarptileEngine, id: CallsetId) -> Result<CallsetDescriptor, CoreError> {

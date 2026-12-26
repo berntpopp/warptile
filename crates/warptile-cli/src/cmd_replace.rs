@@ -102,7 +102,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         BTreeSet::new()
     };
     let mut erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
-    erasure.replacement = Some(plan_replacement(&meta, &ingested, renames));
+    erasure.replacement = Some(plan_replacement(&meta, &ingested, renames)?);
     erasure.save(&state_root)?;
     meta.import_log()
         .add(&engine, input.finish()?, [ingested.data.callset_id])?;
@@ -161,18 +161,22 @@ fn read_one_callset(
 }
 
 /// What changes in the metadata files once `new` is committed.
-fn plan_replacement(meta: &StoreMeta, new: &IngestedCallset, renames: bool) -> Replacement {
+fn plan_replacement(
+    meta: &StoreMeta,
+    new: &IngestedCallset,
+    renames: bool,
+) -> Result<Replacement, CoreError> {
     let mut added: BTreeSet<_> = new.data.records.iter().map(|r| r.allele_uid).collect();
-    for listed in meta.listed_among(&added) {
+    for listed in meta.listed_among(&added)? {
         added.remove(&listed);
     }
-    Replacement {
+    Ok(Replacement {
         callset: new.data.callset_id,
         subject: new.data.subject,
         sample_name: new.sample_name.clone(),
         renames,
         added,
-    }
+    })
 }
 
 /// Refuses to replace a callset by one of another sample, unless `args` allow it. Returns whether

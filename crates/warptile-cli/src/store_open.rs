@@ -74,8 +74,7 @@ pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStor
     open_store_for_write_mode(access, false, None).await
 }
 
-/// Like [`open_store_for_write`], for a bulk load or with a storage profile override. For a bulk
-/// load, the sites of the store may not be loaded, see [`StoreMeta::load_for_adding`].
+/// Like [`open_store_for_write`], for a bulk load or with a storage profile override.
 ///
 /// Finishes an interrupted erasure first, so the caller must hold the write lock.
 ///
@@ -125,12 +124,7 @@ async fn open_for_write(
     profile_override: Option<StorageProfile>,
 ) -> Result<OpenedStore, CoreError> {
     let state_root = access.local_state_root()?;
-    // A bulk load only adds sites, which does not need the others.
-    let meta = if bulk_load {
-        StoreMeta::load_for_adding(&state_root)?
-    } else {
-        StoreMeta::load_for_change(&state_root)?
-    };
+    let meta = StoreMeta::load_for_change(&state_root)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
         durable_wal: !bulk_load,
@@ -294,10 +288,10 @@ pub fn settle_coord_system(
         // Older releases kept each spelling apart. The alleles tell which one the store has.
         let mut spellings = assembly_names(name).to_vec();
         spellings.push(name);
+        let listed = meta.every_listed()?;
         let fits = |name: &&str| {
             let digest = CoordSystemDigest::from_descriptor(name);
-            let mut sites = meta.sorted_sites().iter();
-            sites.all(|s| s.allele_uid.coord_system == digest)
+            listed.iter().all(|allele| allele.coord_system == digest)
         };
         name = spellings.into_iter().find(fits).ok_or_else(|| {
             CoreError::Codec(format!(
