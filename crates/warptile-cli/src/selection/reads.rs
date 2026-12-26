@@ -126,8 +126,15 @@ impl Selection {
             let callsets = work.capsules.callsets();
             let current = work.callsets.values().map(|callset| callset.id);
             let current = current.filter_map(|id| Some((id, callsets.get(&id)?)));
+            // Without `.warp` capsules, a stored version has only what the tiles have.
+            let have_lines = !engine.storage_profile().is_locus_only();
             let coord_system = CoordSystemDigest::from_descriptor(coord_system_of(engine));
-            Some(OtherReads::open(&self.lists, coord_system, current)?)
+            Some(OtherReads::open(
+                &self.lists,
+                coord_system,
+                current,
+                have_lines,
+            )?)
         } else {
             None
         };

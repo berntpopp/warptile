@@ -152,6 +152,17 @@ impl OpenedState {
                 }
                 self.dirty_vectors.insert(stripe);
             }
+            WalRecord::AttachCapsule(attached) => {
+                let (id, location) = (attached.callset_id, attached.location);
+                if let Some(bytes) = &attached.unsealed_capsule {
+                    self.packs.restore_open_capsule(location, id, bytes)?;
+                }
+                if let Some(mut desc) = self.partitions.callsets.get(&id).cloned() {
+                    desc.location = Some(location);
+                    self.partitions
+                        .upsert_callset(desc, &mut self.dirty_partitions);
+                }
+            }
             WalRecord::UseCallset {
                 callset_id,
                 sets_aside,

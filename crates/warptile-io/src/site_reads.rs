@@ -182,12 +182,25 @@ impl SiteList<'_> {
         &self,
         coord_system: CoordSystemDigest,
     ) -> Result<Vec<CohortVariantSite>, CoreError> {
+        let lines = self.sites_by_line(coord_system)?.into_iter();
+        Ok(lines.flatten().collect())
+    }
+
+    /// Like [`Self::linear_sites`], for each line. An erased line has none.
+    ///
+    /// # Errors
+    /// Returns decoding errors.
+    pub fn sites_by_line(
+        &self,
+        coord_system: CoordSystemDigest,
+    ) -> Result<Vec<Vec<CohortVariantSite>>, CoreError> {
         let mut out = Vec::new();
         for block in self.blocks() {
-            for site in block?.into_iter().flatten() {
-                for alt in linear_alts(&site) {
-                    out.push(linear_site(&site, alt, coord_system)?);
-                }
+            for site in block? {
+                let site = site.iter();
+                let alts = site.flat_map(|site| linear_alts(site).map(move |alt| (site, alt)));
+                let sites = alts.map(|(site, alt)| linear_site(site, alt, coord_system));
+                out.push(sites.collect::<Result<_, _>>()?);
             }
         }
         Ok(out)

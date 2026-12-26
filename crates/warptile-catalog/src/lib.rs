@@ -48,6 +48,7 @@ mod engine_carried;
 mod engine_cleanup;
 mod engine_commit;
 mod engine_compact;
+mod engine_forget;
 mod engine_gc;
 mod engine_ops;
 mod engine_rebase;
@@ -56,6 +57,7 @@ mod engine_replay;
 mod engine_rewrite;
 mod engine_scrub;
 mod engine_shred;
+mod engine_slot_capsules;
 mod engine_summary;
 mod engine_versions;
 mod engine_writer;
@@ -69,6 +71,7 @@ mod facts_runs;
 mod facts_star;
 pub mod frame;
 mod hidden_slots;
+mod kept_facts;
 pub mod kv;
 mod kv_object_store;
 mod local_files;
@@ -93,6 +96,7 @@ mod query_stripe;
 mod query_window;
 mod slot_swaps;
 pub mod store_uri;
+mod stored_facts;
 mod subject_facts;
 mod tile_aux;
 pub mod tile_cache;
@@ -141,6 +145,7 @@ pub use engine_capsules::CapsuleIndex;
 pub use engine_cleanup::{CleanupReport, CleanupScope, FileCount};
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
+pub use engine_slot_capsules::CapsuleAttachment;
 pub use engine_versions::UseReceipt;
 pub use facts::{
     BandFact, CallFact, CoverFact, Fact, OwnFact, PhaseFact, PhaseKind, PloidyFact, SlotKind,
@@ -151,6 +156,7 @@ pub use facts::{
 };
 pub use facts_ploidy::settle_ploidy;
 pub use frame::MAGIC_TILE_AUX_V4;
+pub use kept_facts::facts_kept_by;
 pub use kv::{
     CasStrategy, CatalogKvStore, InMemoryCatalogKv, KvValue, KvVersion, ObjectStoreCatalogKv,
 };
@@ -177,6 +183,7 @@ pub use query_genotypes::{CohortColumns, GenotypeCell};
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use store_uri::StoreUri;
+pub use stored_facts::{AlleleNumbers, FactOwner, decode_stored_facts, encode_stored_facts};
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};
 pub use window_summary::{

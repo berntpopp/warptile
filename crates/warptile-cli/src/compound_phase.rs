@@ -186,6 +186,8 @@ impl Declared {
 
 impl<'e> PhaseSource<'e> {
     pub fn new(engine: &'e WarptileEngine, meta: &StoreMeta) -> Self {
+        // Without `.warp` capsules, a stored version has no phase sets and lines either.
+        let has_capsules = !engine.storage_profile().is_locus_only();
         let mut by_header = HashMap::new();
         let mut callsets = HashMap::new();
         for (id, callset) in engine.callsets() {
@@ -198,7 +200,7 @@ impl<'e> PhaseSource<'e> {
             let declared = *by_header
                 .entry(digest)
                 .or_insert_with(|| Declared::of(meta, digest.as_ref()));
-            let has_capsule = callset.location.is_some();
+            let has_capsule = has_capsules && callset.location.is_some();
             let entry = Callset {
                 id: *id,
                 sets: match (declared.sets, has_capsule) {

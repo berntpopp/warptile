@@ -44,7 +44,10 @@ impl WarptileEngine {
             .cloned()
     }
 
-    fn stored_callset(&self, callset: CallsetId) -> Result<CallsetDescriptor, CoreError> {
+    pub(crate) fn stored_callset(
+        &self,
+        callset: CallsetId,
+    ) -> Result<CallsetDescriptor, CoreError> {
         let desc = self.partitions.callsets.get(&callset).cloned();
         let desc = desc.ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
         self.ensure_not_shredded(desc.subject)?;
@@ -52,10 +55,11 @@ impl WarptileEngine {
     }
 
     /// Stores a callset with its capsule without making it the current one of its slot. It does not
-    /// contribute to any query until [`Self::use_callset`].
+    /// contribute to any query until [`Self::use_callset`]. In a store without `.warp` capsules its
+    /// capsule must hold its facts, see [`Self::use_callset_facts`].
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] in a store without capsules or for a submission without one, and
+    /// Returns [`CoreError::Codec`] for a submission without a capsule, and
     /// otherwise the errors of [`Self::ingest_callset`]. On error nothing is changed.
     pub async fn keep_callset(
         &mut self,
@@ -64,14 +68,16 @@ impl WarptileEngine {
         self.prepare_mutation().await?;
         self.ensure_not_shredded(submission.subject)?;
         self.ensure_fresh_callset_id(submission.callset_id)?;
-        if self.storage_profile().is_locus_only() || submission.capsule_bytes.is_empty() {
+        if submission.capsule_bytes.is_empty() {
             return Err(CoreError::Codec(format!(
                 "callset {} cannot be kept beside the current one without a capsule",
                 submission.callset_id.0
             )));
         }
-        // Facts that could not be derived later must fail now.
-        derive_callset_facts(submission, self.staged.policy.min_dp)?;
+        if !self.storage_profile().is_locus_only() {
+            // Facts that could not be derived later must fail now.
+            derive_callset_facts(submission, self.staged.policy.min_dp)?;
+        }
         let change = SlotChange {
             kept: true,
             ..SlotChange::default()
@@ -98,7 +104,7 @@ impl WarptileEngine {
         self.prepare_mutation().await?;
         let desc = self.check_use(content)?;
         let facts = derive_callset_facts(content, self.staged.policy.min_dp)?;
-        self.use_facts(desc, &facts).await
+        self.use_facts(desc, &facts, None).await
     }
 
     /// Fails unless the stored callset that `content` describes can become the current one.
@@ -106,8 +112,21 @@ impl WarptileEngine {
         &self,
         content: &CallsetSubmission,
     ) -> Result<CallsetDescriptor, CoreError> {
-        let desc = self.stored_callset(content.callset_id)?;
-        let id = desc.callset_id;
+        let desc = self.usable_callset(content.callset_id)?;
+        if (content.subject, content.modality, content.partition)
+            != (desc.subject, desc.modality, desc.partition)
+        {
+            return Err(CoreError::Storage(format!(
+                "the capsule of callset {} belongs to another subject, modality or partition",
+                desc.callset_id.0
+            )));
+        }
+        Ok(desc)
+    }
+
+    /// The stored callset `id` if it can become the current one.
+    pub(crate) fn usable_callset(&self, id: CallsetId) -> Result<CallsetDescriptor, CoreError> {
+        let desc = self.stored_callset(id)?;
         if !desc.status.is_set_aside() || desc.location.is_none() {
             return Err(CoreError::Storage(format!(
                 "callset {} cannot become the current one ({})",
@@ -119,22 +138,16 @@ impl WarptileEngine {
                 }
             )));
         }
-        if (content.subject, content.modality, content.partition)
-            != (desc.subject, desc.modality, desc.partition)
-        {
-            return Err(CoreError::Storage(format!(
-                "the capsule of callset {} belongs to another subject, modality or partition",
-                id.0
-            )));
-        }
         Ok(desc)
     }
 
-    /// Makes the callset `desc`, which has `new_facts`, the current one.
+    /// Makes `desc` with `new_facts` the current callset of its slot. The one that was current gets
+    /// the capsule `aside` if it has none.
     pub(crate) async fn use_facts(
         &mut self,
         mut desc: CallsetDescriptor,
         new_facts: &BTreeSet<WindowFact>,
+        aside: Option<&[u8]>,
     ) -> Result<UseReceipt, CoreError> {
         let id = desc.callset_id;
         let stripe = desc.subject.stripe_id()?;
@@ -143,10 +156,17 @@ impl WarptileEngine {
         let old_facts = self.collect_slot_facts(stripe, desc.subject, desc.modality, slot)?;
         let (retracted, added) = encode_fact_changes(&old_facts, new_facts)?;
 
-        let current = self.current_beside(&desc);
+        let mut current = self.current_beside(&desc);
         let set_aside = current.as_ref().map(|c| c.callset_id);
         let before = current.iter().chain([&desc]).cloned().collect();
         let undo = self.slot_undo(stripe, None, before);
+        let sealed = match &mut current {
+            Some(old) => match self.secure_capsule(old, aside).await {
+                Ok(sealed) => sealed,
+                Err(e) => return self.settle(Err(e), undo).await,
+            },
+            None => None,
+        };
         self.wal.append(
             WalShardKey {
                 window: CATALOG_WINDOW,
@@ -175,6 +195,9 @@ impl WarptileEngine {
             if self.config.durable_wal {
                 self.persist_wal().await?;
             }
+            if let Some(sealed) = sealed {
+                self.commit_sealed_pack(sealed);
+            }
             Ok(receipt)
         }
         .await;
@@ -189,20 +212,35 @@ impl WarptileEngine {
     /// erased subject, and [`CoreError::Storage`] for a callset that is not the current one or has no
     /// capsule. On error nothing is changed.
     pub async fn set_aside_callset(&mut self, callset: CallsetId) -> Result<(), CoreError> {
+        self.set_aside_with_capsule(callset, None).await
+    }
+
+    /// Like [`Self::set_aside_callset`]. A callset without a capsule gets `capsule`, see
+    /// [`Self::use_callset_facts`].
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::set_aside_callset`].
+    pub async fn set_aside_with_capsule(
+        &mut self,
+        callset: CallsetId,
+        capsule: Option<&[u8]>,
+    ) -> Result<(), CoreError> {
         self.prepare_mutation().await?;
-        let desc = self.stored_callset(callset)?;
+        let mut desc = self.stored_callset(callset)?;
         ensure_active_callset(&desc)?;
-        if desc.location.is_none() {
-            return Err(CoreError::Storage(format!(
-                "callset {} cannot be set aside: its genotypes are stored only as the current ones",
-                callset.0
-            )));
-        }
         let undo = self.slot_undo(desc.subject.stripe_id()?, None, vec![desc.clone()]);
-        let mut result = self.retire_active(&desc, CallsetStatus::Kept, RetireReason::SetAside);
-        if result.is_ok() && self.config.durable_wal {
-            result = self.persist_wal().await;
+        let result = async {
+            let sealed = self.secure_capsule(&mut desc, capsule).await?;
+            self.retire_active(&desc, CallsetStatus::Kept, RetireReason::SetAside)?;
+            if self.config.durable_wal {
+                self.persist_wal().await?;
+            }
+            if let Some(sealed) = sealed {
+                self.commit_sealed_pack(sealed);
+            }
+            Ok(())
         }
+        .await;
         self.settle(result, undo).await
     }
 
@@ -273,7 +311,7 @@ impl WarptileEngine {
     }
 
     /// Deletes every object that the current manifest does not refer to.
-    async fn purge_unreferenced(&mut self) -> Result<u64, CoreError> {
+    pub(crate) async fn purge_unreferenced(&mut self) -> Result<u64, CoreError> {
         let objects = self.collect_garbage(Duration::ZERO).await?;
         Ok(objects.saturating_add(self.purge_catalog_history().await?))
     }
@@ -290,7 +328,11 @@ impl WarptileEngine {
 }
 
 fn registers(record: &WalRecord, callset: CallsetId) -> bool {
-    matches!(record, WalRecord::RegisterCallset(reg) if reg.callset_id == callset)
+    match record {
+        WalRecord::RegisterCallset(reg) => reg.callset_id == callset,
+        WalRecord::AttachCapsule(attached) => attached.callset_id == callset,
+        _ => false,
+    }
 }
 
 impl ShardedMemWal {

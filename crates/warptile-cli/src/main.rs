@@ -61,6 +61,7 @@ mod ingest_plan;
 mod ingest_versions;
 mod layer_file;
 mod listed_alleles;
+mod named_sites;
 mod output;
 mod pedigree;
 mod region_set;
@@ -69,6 +70,8 @@ mod run_record;
 mod selection;
 mod sex_estimate;
 mod site_lists;
+mod slot_capsule;
+mod slot_view;
 mod store_lock;
 mod store_meta;
 mod store_meta_bin;
@@ -155,7 +158,7 @@ async fn main() -> ExitCode {
 async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
     match command {
         Command::Init(args) => cmd_write::run_init(&args).await,
-        Command::Ingest(args) => cmd_write::run_ingest(&args).await,
+        Command::Ingest(args) => Box::pin(cmd_write::run_ingest(&args)).await,
         Command::Replace(args) => cmd_replace::run_replace(&args).await,
         Command::Delete(args) => cmd_write::run_delete(&args).await,
         Command::Query(args) => cmd_read::run_query(&args).await,
@@ -169,7 +172,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
-        Command::Callsets(args) => cmd_callsets::run_callsets(&args).await,
+        Command::Callsets(args) => Box::pin(cmd_callsets::run_callsets(&args)).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
         Command::Fields(args) => cmd_fields::run_fields(&args).await,
         Command::Regions(args) => cmd_regions::run_regions(&args).await,

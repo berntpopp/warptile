@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use warptile_core::{CallsetId, CoreError, PartitionKind, SexKaryotype, SubjectStripeId};
 
-use crate::blob_pack::BlobPackDescriptor;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::engine_bulk::seal_capsules_parallel;
 use crate::engine_commit::BulkRegistration;
-use crate::facts::{SlotKind, derive_callset_facts};
+use crate::engine_slot_capsules::ensure_facts_of;
+use crate::facts::{SlotKind, WindowFact, derive_callset_facts};
 use crate::frame::len_u64;
 use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION};
 use crate::memwal::ENTRY_BASE_BYTES;
@@ -33,6 +33,8 @@ pub struct PlannedChange {
     /// What the callset does to the current one.
     kind: ChangeKind,
     facts: CallsetFacts,
+    /// Capsule for the current callset, if it has none.
+    aside: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +62,8 @@ impl PlannedChange {
     /// Memory that the change takes until it is applied.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.facts.bytes()
+        let aside = self.aside.as_ref().map_or(0, Vec::len);
+        self.facts.bytes().saturating_add(aside)
     }
 
     const fn slot(&self) -> SlotKey {
@@ -68,6 +71,9 @@ impl PlannedChange {
         (of.subject, of.modality, SlotKind::of(of.partition))
     }
 }
+
+/// Slot, new current callset, what it does, and the capsule for the one before.
+type PlannedHeader = (SlotKey, CallsetSubmission, ChangeKind, Option<Vec<u8>>);
 
 /// Everything about a batch that is known before its tiles are written.
 struct Exchange {
@@ -89,17 +95,57 @@ impl WarptileEngine {
         self.plan(content, ChangeKind::Use)
     }
 
-    /// Prepares to replace the callset `old` by `new`, as [`Self::replace_callset`] does.
+    /// Like [`Self::plan_use`] for a callset whose capsule holds `facts`, see
+    /// [`Self::use_callset_facts`].
     ///
     /// # Errors
-    /// Returns the errors of [`Self::replace_callset`] for callsets that do not fit.
+    /// Returns the errors of [`Self::use_callset_facts`] for a callset that cannot become current.
+    pub fn plan_use_facts(
+        &self,
+        callset: CallsetId,
+        facts: BTreeSet<WindowFact>,
+        aside: Option<Vec<u8>>,
+    ) -> Result<PlannedChange, CoreError> {
+        let desc = self.usable_callset(callset)?;
+        ensure_facts_of(&desc, &facts)?;
+        if let Some(old) = self.current_beside(&desc) {
+            Self::check_aside(&old, aside.as_deref())?;
+        }
+        let header = CallsetSubmission {
+            callset_id: callset,
+            subject: desc.subject,
+            modality: desc.modality,
+            partition: desc.partition,
+            header_template_sha256: desc.header_template_sha256,
+            capsule_bytes: Vec::new(),
+            records: Vec::new(),
+            ref_blocks: Vec::new(),
+            spanning_deletions: Vec::new(),
+            witnesses: Vec::new(),
+            ploidy_exceptions: Vec::new(),
+        };
+        Ok(PlannedChange {
+            header,
+            kind: ChangeKind::Use,
+            facts: CallsetFacts::new(facts)?,
+            aside,
+        })
+    }
+
+    /// Prepares to replace the callset `old` by `new`, as [`Self::replace_with_capsule`] does.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::replace_with_capsule`] for callsets that do not fit.
     pub fn plan_replacement(
         &self,
         old: CallsetId,
         new: CallsetSubmission,
+        aside: Option<Vec<u8>>,
     ) -> Result<PlannedChange, CoreError> {
         self.check_replacement(old, &new)?;
-        self.plan(new, ChangeKind::Replace(old))
+        let mut change = self.plan(new, ChangeKind::Replace(old))?;
+        change.aside = aside;
+        Ok(change)
     }
 
     fn plan(
@@ -116,6 +162,7 @@ impl WarptileEngine {
             header: content,
             kind,
             facts: CallsetFacts::new(facts)?,
+            aside: None,
         })
     }
 
@@ -143,7 +190,9 @@ impl WarptileEngine {
             receipts.push(match change.kind {
                 ChangeKind::Use => {
                     let desc = self.check_use(&change.header)?;
-                    let done = self.use_facts(desc, &change.facts.unpack()).await?;
+                    let facts = change.facts.unpack();
+                    let done = self.use_facts(desc, &facts, change.aside.as_deref());
+                    let done = done.await?;
                     ChangeReceipt {
                         callset_id,
                         former: done.set_aside,
@@ -154,7 +203,7 @@ impl WarptileEngine {
                 ChangeKind::Replace(old) => {
                     let desc = self.check_replacement(old, &change.header)?;
                     let facts = change.facts.unpack();
-                    let done = self.replace_by_facts(desc, &change.header, &facts);
+                    let done = self.replace_by_facts(desc, &change.header, &facts, change.aside);
                     let done = done.await?;
                     ChangeReceipt {
                         callset_id,
@@ -194,7 +243,7 @@ impl WarptileEngine {
             let slot = change.slot();
             let of_stripe = swaps.entry(slot.0.stripe_id()?).or_default();
             of_stripe.add(slot, change.facts)?;
-            headers.push((slot, change.header, change.kind));
+            headers.push((slot, change.header, change.kind, change.aside));
         }
         let mut exchange = self.plan_exchange(headers).await?;
 
@@ -223,10 +272,7 @@ impl WarptileEngine {
             .collect())
     }
 
-    async fn plan_exchange(
-        &self,
-        headers: Vec<(SlotKey, CallsetSubmission, ChangeKind)>,
-    ) -> Result<Exchange, CoreError> {
+    async fn plan_exchange(&self, headers: Vec<PlannedHeader>) -> Result<Exchange, CoreError> {
         let mut out = Exchange {
             registration: BulkRegistration {
                 sealed_packs: Vec::new(),
@@ -239,12 +285,17 @@ impl WarptileEngine {
             order: Vec::with_capacity(headers.len()),
         };
         let mut new = Vec::new();
-        for (slot, header, kind) in headers {
+        // Capsules for callsets that had none, with their place among the changed ones.
+        let mut asides = Vec::new();
+        for (slot, header, kind, aside) in headers {
             let id = header.callset_id;
             let former = match kind {
                 ChangeKind::Use => {
                     let mut desc = self.check_use(&header)?;
                     let former = self.current_beside(&desc);
+                    if let Some(old) = &former {
+                        Self::check_aside(old, aside.as_deref())?;
+                    }
                     desc.status = CallsetStatus::Active;
                     out.registration.changed.push(desc);
                     former.map(|old| (old, CallsetStatus::Kept))
@@ -264,6 +315,9 @@ impl WarptileEngine {
             out.order.push(slot);
             if let Some((mut old, status)) = former {
                 old.status = status;
+                if let Some(aside) = aside.filter(|_| old.location.is_none()) {
+                    asides.push((out.registration.changed.len(), aside));
+                }
                 out.registration.changed.push(old);
             }
             let stripe = header.subject.stripe_id()?;
@@ -283,16 +337,19 @@ impl WarptileEngine {
                 new.push(header);
             }
         }
-        (out.registration.callsets, out.registration.sealed_packs) = self.store_new(new).await?;
+        self.store_capsules(&mut out.registration, new, asides)
+            .await?;
         Ok(out)
     }
 
-    /// Uploads the capsules of new callsets in packs of their own copy of the open pack, and
-    /// describes the callsets.
-    async fn store_new(
+    /// Uploads the capsules of `new` callsets, and `asides` for changed ones, in packs of their own
+    /// copy of the open pack. Registers the new callsets and where the capsules are.
+    async fn store_capsules(
         &self,
+        out: &mut BulkRegistration,
         mut new: Vec<CallsetSubmission>,
-    ) -> Result<(Vec<CallsetDescriptor>, Vec<BlobPackDescriptor>), CoreError> {
+        asides: Vec<(usize, Vec<u8>)>,
+    ) -> Result<(), CoreError> {
         let mut ids = BTreeSet::new();
         if let Some(twice) = new.iter().find(|n| !ids.insert(n.callset_id)) {
             return Err(CoreError::Storage(format!(
@@ -300,32 +357,43 @@ impl WarptileEngine {
                 twice.callset_id.0
             )));
         }
-        let has_capsules = !self.storage_profile().is_locus_only()
-            || new.iter().any(|n| !n.capsule_bytes.is_empty());
-        let mut locations = Vec::new();
-        let mut sealed = Vec::new();
-        if has_capsules && !new.is_empty() {
-            let raw = new.iter_mut();
-            let raw = raw.map(|n| {
-                let bytes = std::mem::take(&mut n.capsule_bytes);
-                (n.callset_id, n.subject, bytes)
-            });
-            let items = seal_capsules_parallel(self.cryptor.as_ref(), raw.collect())?;
-            let mut packs = self.packs.clone();
-            (locations, sealed) = packs.append_capsules_batch(items).await?;
-            sealed.extend(packs.flush_open_pack().await?);
+        let tiles_only = self.storage_profile().is_locus_only();
+        let mut raw = Vec::with_capacity(new.len().saturating_add(asides.len()));
+        for n in &mut new {
+            let bytes = std::mem::take(&mut n.capsule_bytes);
+            if !(tiles_only && bytes.is_empty()) {
+                raw.push((n.callset_id, n.subject, bytes));
+            }
         }
-        let mut locations = locations.into_iter();
+        for (place, aside) in asides {
+            if let Some(old) = out.changed.get(place) {
+                raw.push((old.callset_id, old.subject, aside));
+            }
+        }
+        let mut locations = BTreeMap::new();
+        if !raw.is_empty() {
+            let ids: Vec<CallsetId> = raw.iter().map(|(id, ..)| *id).collect();
+            let items = seal_capsules_parallel(self.cryptor.as_ref(), raw)?;
+            let mut packs = self.packs.clone();
+            let (stored, sealed) = packs.append_capsules_batch(items).await?;
+            locations.extend(ids.into_iter().zip(stored));
+            out.sealed_packs = sealed;
+            out.sealed_packs.extend(packs.flush_open_pack().await?);
+        }
+        for old in &mut out.changed {
+            old.location = old.location.or_else(|| locations.remove(&old.callset_id));
+        }
         let callsets = new.iter().map(|n| CallsetDescriptor {
             callset_id: n.callset_id,
             subject: n.subject,
             modality: n.modality,
             partition: n.partition,
-            location: locations.next(),
+            location: locations.remove(&n.callset_id),
             status: CallsetStatus::Active,
             header_template_sha256: n.header_template_sha256,
             ingest_rules: INGEST_RULES_VERSION,
         });
-        Ok((callsets.collect(), sealed))
+        out.callsets = callsets.collect();
+        Ok(())
     }
 }

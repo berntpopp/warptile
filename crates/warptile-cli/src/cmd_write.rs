@@ -22,6 +22,7 @@ use crate::cmd_ingest::{
 use crate::count_basis::warn_before_ingest;
 use crate::erasure::{self, PendingErasure};
 use crate::ingest_versions;
+use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_meta::{
     StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
 };
@@ -134,9 +135,10 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         }
         engine.set_storage_profile(storage_profile);
     }
+    meta.site_lists().remove_interrupted(&engine)?;
     let format = resolve_ingest_format(args.format, &args.input);
     if args.keep_current || args.make_current {
-        ingest_versions::check_possible(storage_profile, format)?;
+        ingest_versions::check_possible(format)?;
     }
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     warn_before_ingest(&engine);
@@ -221,9 +223,21 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     erasure.purge = args.callset_id.map(CallsetId).filter(set_aside);
     let mut sites = CarriedSites::default();
     let mut capsules = CapsuleSource::new(&engine, &meta);
+    let mut lists = Lists::new(&engine, meta.name_lists());
     for id in affected_cids.iter().filter(|id| set_aside(id)) {
         // The alleles of the current callset are planned from the tiles.
-        match capsules.with(*id, |stored| sites.collect(stored)).await {
+        let collected = if !engine.storage_profile().is_locus_only() {
+            capsules.with(*id, |stored| sites.collect(stored)).await
+        } else if engine.callset(*id).is_some_and(|c| c.location.is_some()) {
+            match SlotCapsule::read(&engine, &mut lists, *id).await {
+                Ok(capsule) => capsule.carried(&engine, *id).map(|s| sites.extend(s)),
+                Err(e) => Err(e),
+            }
+        } else {
+            // It was replaced without being kept.
+            Ok(())
+        };
+        match collected {
             // A key may be destroyed already when an erasure is repeated.
             Err(e) if shred.is_none() => return Err(e),
             _ => {}
@@ -249,7 +263,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         erasure::clear(&state_root)?;
     }
     let (newly_shredded, gc_deleted_objects) = removed?;
-    let pruned_alleles = erasure.finish(&args.access, &engine, &mut meta).await?;
+    let pruned_alleles = erasure.finish(&args.access, &mut engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
     cleanup::after_change(&mut engine, &args.access).await;
 

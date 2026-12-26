@@ -47,6 +47,7 @@ pub(crate) fn can_scrub_stripe_inplace(engine: &WarptileEngine, stripe: SubjectS
         matches!(
             e.record,
             WalRecord::RegisterCallset(_)
+                | WalRecord::AttachCapsule(_)
                 | WalRecord::RetireCallset { .. }
                 | WalRecord::UseCallset { .. }
         )

@@ -13,15 +13,18 @@ mod oracle_model;
 use proptest::prelude::*;
 use tempfile::TempDir;
 use warptile_catalog::WarptileEngine;
+use warptile_core::{CallabilityBand, StorageProfile};
 
 use crate::oracle_model::Universe;
 use crate::oracle_model::adversarial_core;
 use crate::oracle_model::adversarial_safety;
 use crate::oracle_model::assert_analytics::assert_scores_and_associations;
 use crate::oracle_model::assertions::assert_full_equivalence;
-use crate::oracle_model::ops::{Op, arb_op_sequence};
+use crate::oracle_model::ops::{
+    GermlinePayloadGen, GtPattern, Op, RecordGen, RefBlockGen, arb_op_sequence,
+};
 use crate::oracle_model::ops_exec::apply_op;
-use crate::oracle_model::ops_versions::{VersionOp, apply_version_op, arb_version_ops};
+use crate::oracle_model::ops_versions::{Payload, VersionOp, apply_version_op, arb_version_ops};
 use crate::oracle_model::oracle::ReferenceOracle;
 
 fn block_on<F: std::future::Future<Output = ()>>(fut: F) {
@@ -112,7 +115,7 @@ proptest! {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 96,
+        cases: 160,
         max_shrink_iters: 1_024,
         failure_persistence: None,
         ..ProptestConfig::default()
@@ -121,11 +124,18 @@ proptest! {
     /// Several stored callsets per slot: after every step, a crash included, the store answers like
     /// one into which only the current callsets were ever ingested.
     #[test]
-    fn differential_stored_versions(ops in arb_version_ops(12, 30), batches in any::<bool>()) {
+    fn differential_stored_versions(
+        ops in arb_version_ops(12, 30),
+        tiles_only: bool,
+        batches: bool,
+    ) {
         block_on(async move {
             let dir = TempDir::new().unwrap();
             let universe = Universe::standard();
             let mut cfg = universe.engine_config();
+            if tiles_only {
+                cfg.storage_profile = StorageProfile::LocusBcf;
+            }
             cfg.many_changes = if batches { 1 } else { usize::MAX };
             let mut engine = WarptileEngine::open_local(dir.path(), cfg.clone()).await.unwrap();
             let mut oracle = ReferenceOracle::new(&cfg);
@@ -143,6 +153,53 @@ proptest! {
             let reopened = WarptileEngine::open_local(dir.path(), cfg).await.unwrap();
             assert_full_equivalence(&reopened, &oracle, &universe, "versions_reopen").await;
         });
+    }
+}
+
+/// The second subject's file has the line of an allele without a genotype, inside a reference block.
+/// It still says so after the only carrier was erased from compacted tiles.
+#[tokio::test]
+async fn erasing_the_only_carrier_keeps_the_missing_genotypes_of_others() {
+    let payload = |gt, block: Option<RefBlockGen>| {
+        Payload::Germline(GermlinePayloadGen {
+            records: vec![RecordGen {
+                locus_idx: 0,
+                alt_idx: 1,
+                gt,
+                pass: false,
+                gq: 0,
+                ploidy_override: None,
+            }],
+            ref_blocks: block.into_iter().collect(),
+            stars: Vec::new(),
+            witnesses: Vec::new(),
+            ploidy_exceptions: Vec::new(),
+        })
+    };
+    let covering = RefBlockGen {
+        contig_idx: 0,
+        span_kind: 0,
+        band: CallabilityBand::Band2Medium,
+    };
+    let steps = [
+        VersionOp::Keep(0, 0, payload(GtPattern::HetUnphased, None)),
+        VersionOp::Current(0, 0, payload(GtPattern::HetUnphased, None)),
+        VersionOp::Current(1, 0, payload(GtPattern::Missing, Some(covering))),
+        // Folds the log into the tiles.
+        VersionOp::Purge(0),
+        VersionOp::Erase(0),
+    ];
+    let dir = TempDir::new().unwrap();
+    let universe = Universe::standard();
+    let cfg = universe.engine_config();
+    let mut engine = WarptileEngine::open_local(dir.path(), cfg.clone())
+        .await
+        .unwrap();
+    let mut oracle = ReferenceOracle::new(&cfg);
+    let mut next = 1_u64;
+    for step in &steps {
+        apply_version_op(&mut engine, &mut oracle, step, &universe, &mut next).await;
+        assert_full_equivalence(&engine, &oracle, &universe, &format!("{step:?}")).await;
     }
 }
 
