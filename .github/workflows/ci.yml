@@ -28,8 +28,24 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run full CI check (fmt, clippy, <650 lines, tests, docs)
-        run: make ci-check
+      - name: Format, clippy, <650 lines, docs, tests of the libraries
+        run: make quality docs test-base
+
+  # With ci-check these jobs run what `make ci-check` runs.
+  tests:
+    name: Tests (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [test-catalog, test-cli, test-cli-versions]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: make ${{ matrix.part }}
 
   parity:
     name: Genotype parity with bcftools
