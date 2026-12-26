@@ -219,7 +219,7 @@ impl ExpectedPloidy {
         if matches!(kind, ContigPloidyKind::ChrX | ContigPloidyKind::ChrY)
             && let Some(map) = ctx.partitions.stripe_karyotypes(stripe)
         {
-            known.extend(map.iter().map(|(&local, &karyotype)| (local.0, karyotype)));
+            known.extend(map.iter().map(|(local, karyotype)| (local.0, karyotype)));
         }
         Self::from_karyotypes(kind, &known, words)
     }

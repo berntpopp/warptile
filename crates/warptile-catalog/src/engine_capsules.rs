@@ -1,13 +1,12 @@
 //! Access to the capsules of an engine that was opened for queries only.
 
-use std::collections::BTreeMap;
-
 use bytes::Bytes;
 use warptile_core::{CallsetId, CoreError};
 
 use crate::blob_pack_manager::BlobPackManager;
+use crate::callset_table::CallsetTable;
 use crate::engine::{DATA_PREFIX, WarptileEngine};
-use crate::manifest::{CallsetDescriptor, PartitionPointers};
+use crate::manifest::PartitionPointers;
 use crate::partitions::CatalogPartitions;
 
 /// The callsets of a store and where their capsules are.
@@ -25,7 +24,7 @@ impl WarptileEngine {
     /// Returns storage and decoding errors.
     pub async fn capsules(&self) -> Result<CapsuleIndex<'_>, CoreError> {
         let known = &self.committed.partitions;
-        if !self.partitions.callsets.is_empty() || known.cs.is_empty() {
+        if !self.partitions.callsets.is_empty() || known.cs.len().max(known.callsets.len()) == 0 {
             return Ok(CapsuleIndex {
                 engine: self,
                 loaded: None,
@@ -33,6 +32,7 @@ impl WarptileEngine {
         }
         let pointers = PartitionPointers {
             cs: known.cs.clone(),
+            callsets: known.callsets.clone(),
             pack: known.pack.clone(),
             ..PartitionPointers::default()
         };
@@ -49,7 +49,7 @@ impl WarptileEngine {
 impl CapsuleIndex<'_> {
     /// All callsets, ascending.
     #[must_use]
-    pub fn callsets(&self) -> &BTreeMap<CallsetId, CallsetDescriptor> {
+    pub fn callsets(&self) -> &CallsetTable {
         let loaded = self.loaded.as_ref().map(|(partitions, _)| partitions);
         &loaded.unwrap_or(&self.engine.partitions).callsets
     }
@@ -62,6 +62,8 @@ impl CapsuleIndex<'_> {
         let loaded = self.loaded.as_ref().map(|(_, packs)| packs);
         let packs = loaded.unwrap_or(&self.engine.packs);
         let desc = self.callsets().get(&callset);
-        self.engine.read_capsule_in(packs, callset, desc).await
+        self.engine
+            .read_capsule_in(packs, callset, desc.as_ref())
+            .await
     }
 }

@@ -198,7 +198,14 @@ async fn pages_of_outdated_snapshots_are_not_used_again() {
     engine.ingest_callset(first.clone()).await.unwrap();
     engine.keep_callset(&second).await.unwrap();
     engine.flush().await.unwrap();
-    let page = |e: &WarptileEngine| e.current_snapshot().partitions.cs.values().next().cloned();
+    let page = |e: &WarptileEngine| {
+        e.current_snapshot()
+            .partitions
+            .callsets
+            .values()
+            .next()
+            .cloned()
+    };
     let before = page(&engine).unwrap();
     for callset in [&second, &first] {
         engine.use_callset(callset).await.unwrap();

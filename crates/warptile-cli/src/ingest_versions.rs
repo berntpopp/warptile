@@ -80,8 +80,16 @@ pub async fn ingest(
             map.check_matches(&planned(&callsets))?;
             map.subjects()
         }
-        None if args.subject_id.is_some() => numbered(meta, &callsets)?,
-        None => named(meta, &callsets)?,
+        None if args.subject_id.is_some() => {
+            let subjects = callsets.planned().map(|(_, _, subject)| subject.0);
+            meta.samples.load_subjects(subjects)?;
+            numbered(meta, &callsets)?
+        }
+        None => {
+            let names = callsets.planned().map(|(name, ..)| name).collect();
+            meta.samples.load_names(&names)?;
+            named(meta, &callsets)?
+        }
     };
     callsets.assign_subjects(|name| subjects.get(name).copied());
     let import = input.finish()?;
@@ -243,11 +251,11 @@ fn steps(
             continue;
         }
         if is_current {
-            current.insert(c.subject, *id);
+            current.insert(c.subject, id);
         }
         // The current one goes first.
-        if same_file(id, c) && (is_current || !same.contains_key(&c.subject)) {
-            same.insert(c.subject, (*id, is_current));
+        if same_file(&id, &c) && (is_current || !same.contains_key(&c.subject)) {
+            same.insert(c.subject, (id, is_current));
         }
     }
     let mut out = BTreeMap::new();
@@ -374,6 +382,8 @@ fn register_keeping_names(
     karyotype: SexKaryotype,
     new: &[PlannedCallset],
 ) -> Result<(), CoreError> {
+    meta.samples
+        .load_subjects(new.iter().map(|p| p.subject.0))?;
     let names = new.iter().filter_map(|p| {
         let known = meta.samples.get(&p.subject.0)?;
         Some((p.subject, known.sample_name.clone()))

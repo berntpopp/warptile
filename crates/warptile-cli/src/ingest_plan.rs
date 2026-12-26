@@ -162,8 +162,8 @@ pub fn check_new_callsets(
     }
     check_identifiers(engine, planned)?;
     for p in planned {
-        let stored = engine.callsets_for_subject(p.subject).iter();
-        let active = stored.copied().filter(|id| {
+        let stored = engine.callsets_for_subject(p.subject).into_iter();
+        let active = stored.filter(|id| {
             engine.callset(*id).is_some_and(|c| {
                 c.status == CallsetStatus::Active
                     && c.modality == modality
@@ -250,6 +250,8 @@ pub fn register_samples(
     default_karyotype: SexKaryotype,
     planned: &[PlannedCallset],
 ) -> Result<(), CoreError> {
+    meta.samples
+        .load_subjects(planned.iter().map(|p| p.subject.0))?;
     for p in planned {
         let given = map
             .and_then(|m| m.rows.get(&p.sample))

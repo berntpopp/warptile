@@ -135,6 +135,7 @@ impl WarptileEngine {
 pub(crate) fn page_keys(ptrs: &PartitionPointers) -> BTreeSet<&str> {
     ptrs.cs
         .values()
+        .chain(ptrs.callsets.values())
         .chain(ptrs.subj.values())
         .chain(ptrs.pack.values())
         .chain(ptrs.tile.values())

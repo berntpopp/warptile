@@ -6,6 +6,9 @@
     clippy::indexing_slicing
 )]
 
+#[path = "common/samples.rs"]
+mod samples;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -213,7 +216,7 @@ fn attributes_go_with_the_subject() {
     let input = store.write("a.tsv", "sample\tstatus\nP1\tsecret-status\nP2\tother\n");
     store.run("samples", &["--input", &input]);
     store.run("delete", &["--shred-subject", "2"]);
-    let file = fs::read_to_string(store.path("store/warptile_meta/samples.json")).unwrap();
+    let file = samples::samples_text(&store.path("store"));
     assert!(!file.contains("secret-status") && file.contains("other"));
 }
 
@@ -250,4 +253,38 @@ fn a_run_record_names_what_was_used_and_no_path() {
         text.contains("\"--format\"") && text.contains("\"tsv\""),
         "{text}"
     );
+}
+
+#[test]
+fn a_table_changes_only_the_files_of_its_persons() {
+    let store = Store::new();
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>\n\
+                  ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tfar\n";
+    let far = format!("{header}chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n");
+    let far = store.write("far.vcf", &far);
+    let ids = ["--subject-id", "70000", "--callset-id", "70000"];
+    store.run("ingest", &[&["--input", &far][..], &ids].concat());
+    let written = || {
+        let files = fs::read_dir(store.path("store/warptile_meta/samples")).unwrap();
+        let files = files.map(|f| f.unwrap());
+        let files = files.map(|f| (f.file_name(), f.metadata().unwrap().modified().unwrap()));
+        files.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = written();
+    assert_eq!(before.len(), 2);
+
+    let input = store.write("a.tsv", "sample\tbatch\nfar\tb9\n");
+    store.run("samples", &["--input", &input]);
+    let after = written();
+    let kept: Vec<_> = before
+        .iter()
+        .filter(|(f, t)| after.get(*f) == Some(t))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(after.len(), 2);
+
+    // The same values again write nothing.
+    store.run("samples", &["--input", &input]);
+    assert_eq!(written(), after);
 }

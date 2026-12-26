@@ -7,6 +7,9 @@
     clippy::too_many_lines
 )]
 
+#[path = "common/samples.rs"]
+mod samples;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;

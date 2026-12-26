@@ -1,5 +1,5 @@
 //! Local sidecar metadata (`contigs.json`, `headers.whdr`, binary Zstd `alleles.wmeta`,
-//! `samples.json`, and `.wtl.ann` windows) and GDPR subject sidecar scrubbing alongside a
+//! the [`SampleTable`], and `.wtl.ann` windows) and GDPR subject sidecar scrubbing alongside a
 //! [`warptile_catalog::WarptileEngine`] store directory.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +20,7 @@ use crate::store_meta_bin::{
     record_linear_key, sort_and_dedup_sites,
 };
 
-use crate::samples_json::{decode_samples_json, encode_samples_json};
+use crate::sample_table::SampleTable;
 use crate::site_lists::SiteLists;
 use crate::store_sites::{self, RegionSites, SiteFile, sites_of};
 use crate::subject_table::{SEX, sex_code};
@@ -30,13 +30,12 @@ const HEADERS_FILE: &str = "headers.whdr";
 const ALLELES_WMETA_FILE: &str = "alleles.wmeta";
 const LEGACY_ALLELES_JSON_FILE: &str = "alleles.json";
 const LEGACY_ALLELE_OWNERS_FILE: &str = "allele_owners.json";
-const SAMPLES_FILE: &str = "samples.json";
 const ANNOTATIONS_DIR: &str = "annotations";
 const COVERAGE_DIR: &str = "coverage";
 const REGIONS_DIR: &str = "regions";
 
 /// Persisted sample entry for `.psam` and CLI display.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SampleEntry {
     /// Subject identifier.
     pub subject_id: u64,
@@ -98,34 +97,35 @@ pub struct StoreMeta {
     /// `(contig, pos_0based, allele_uid)` for `O(log M)` locus and range lookups.
     pub(crate) sites: Vec<CohortVariantSite>,
     /// Known subjects keyed by `GlobalSubjectId.0`.
-    pub samples: BTreeMap<u64, SampleEntry>,
+    pub samples: SampleTable,
     headers_loaded: bool,
     alleles_loaded: bool,
-    samples_loaded: bool,
     /// Sites to add to the file, sorted, while `sites` is not loaded.
     added_sites: Vec<CohortVariantSite>,
 }
 
 impl StoreMeta {
-    /// Loads all sidecar metadata files from `store_dir` or initializes fresh defaults.
+    /// Loads all sidecar metadata files from `store_dir`, or initializes fresh defaults, but not the
+    /// samples. The caller must load those that it needs, see [`SampleTable::load_subjects`].
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt sidecar files.
-    pub fn load_or_init(store_dir: &Path) -> Result<Self, CoreError> {
+    pub fn load_for_change(store_dir: &Path) -> Result<Self, CoreError> {
         let mut meta = Self::load_for_adding(store_dir)?;
         meta.ensure_alleles_loaded()?;
         Ok(meta)
     }
 
-    /// Loads everything but the sites, unless their file has an older format. Sites can be added
-    /// and saved, everything else needs [`Self::ensure_alleles_loaded`].
+    /// Like [`Self::load_for_change`], but without the sites, unless their file has an older
+    /// format. Sites can be added and saved, everything else needs
+    /// [`Self::ensure_alleles_loaded`].
     ///
     /// # Errors
-    /// Same as [`Self::load_or_init`].
+    /// Same as [`Self::load_for_change`].
     pub fn load_for_adding(store_dir: &Path) -> Result<Self, CoreError> {
         let mut meta = Self::load_minimal(store_dir)?;
         meta.ensure_headers_loaded()?;
-        meta.ensure_samples_loaded()?;
+        meta.samples.open()?;
         if SiteFile::open(&meta.root.join(ALLELES_WMETA_FILE))?.is_none() {
             meta.ensure_alleles_loaded()?;
         }
@@ -147,14 +147,13 @@ impl StoreMeta {
             ContigRegistry::grch38_default()
         };
         Ok(Self {
+            samples: SampleTable::new(&root),
             root,
             contigs,
             headers: HeaderTemplateStore::new(),
             sites: Vec::new(),
-            samples: BTreeMap::new(),
             headers_loaded: false,
             alleles_loaded: false,
-            samples_loaded: false,
             added_sites: Vec::new(),
         })
     }
@@ -242,21 +241,12 @@ impl StoreMeta {
         Ok(())
     }
 
-    /// Lazily loads `samples.json` if it has not been loaded yet.
+    /// Loads all samples that have not been loaded yet.
     ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt `samples.json`.
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt sample files.
     pub fn ensure_samples_loaded(&mut self) -> Result<(), CoreError> {
-        if self.samples_loaded {
-            return Ok(());
-        }
-        let path = self.root.join(SAMPLES_FILE);
-        if path.exists() {
-            let text = read_text(&path)?;
-            self.samples = decode_samples_json(&text)?;
-        }
-        self.samples_loaded = true;
-        Ok(())
+        self.samples.load_all()
     }
 
     /// Atomically persists all sidecar metadata files under `<store>/warptile_meta/` via
@@ -268,8 +258,8 @@ impl StoreMeta {
     /// # Errors
     /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on serialization/write failures or
     /// if invoked on a partially loaded [`StoreMeta`].
-    pub fn save(&self) -> Result<(), CoreError> {
-        if !self.headers_loaded || !self.samples_loaded {
+    pub fn save(&mut self) -> Result<(), CoreError> {
+        if !self.headers_loaded {
             return Err(CoreError::Storage(
                 "refusing to save partially loaded StoreMeta".to_owned(),
             ));
@@ -286,7 +276,7 @@ impl StoreMeta {
 
         self.save_sites()?;
 
-        self.save_samples()?;
+        self.samples.save()?;
 
         let removed_legacy_alleles =
             remove_file_if_exists(&self.root.join(LEGACY_ALLELES_JSON_FILE))?;
@@ -537,18 +527,6 @@ impl StoreMeta {
     pub fn attribute_names(&self) -> BTreeSet<&str> {
         let names = self.samples.values().flat_map(|s| s.attributes.keys());
         names.map(String::as_str).collect()
-    }
-
-    /// Writes `samples.json` alone, after its contents were loaded.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] if they were not loaded, or on write failures.
-    pub fn save_samples(&self) -> Result<(), CoreError> {
-        if !self.samples_loaded {
-            return Err(CoreError::Storage("samples.json is not loaded".to_owned()));
-        }
-        let text = encode_samples_json(&self.samples)?;
-        atomic_write_bytes(&self.root.join(SAMPLES_FILE), text.as_bytes())
     }
 
     pub(crate) fn annotation_path(&self, window: WindowId) -> PathBuf {

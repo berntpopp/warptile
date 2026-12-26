@@ -42,7 +42,6 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     let old_id = CallsetId(args.old_callset_id);
     let old_desc = engine
         .callset(old_id)
-        .cloned()
         .ok_or_else(|| CoreError::NotFound(format!("callset {}", old_id.0)))?;
     let storage_profile = engine.storage_profile();
     let old_capsule_bytes = if old_desc.location.is_some() && !storage_profile.is_locus_only() {
@@ -180,7 +179,7 @@ fn check_sample_name(
     new: &IngestedCallset,
     args: &ReplaceArgs,
 ) -> Result<bool, CoreError> {
-    meta.ensure_samples_loaded()?;
+    meta.samples.load_subjects([old.subject.0])?;
     let known = meta.samples.get(&old.subject.0);
     let Some(known) = known.filter(|k| k.sample_name != new.sample_name) else {
         return Ok(false);

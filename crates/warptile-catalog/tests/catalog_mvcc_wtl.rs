@@ -385,7 +385,10 @@ async fn partitioned_kv_manifest_compact_root_and_single_cas_batched_compaction(
         "root CAS manifest must stay compact, got {} bytes",
         root_bytes.len()
     );
-    assert_eq!(eng.callsets_for_subject(subj(0, 0)), &[CallsetId(1)]);
+    assert_eq!(
+        eng.callsets_for_subject(subj(0, 0)).as_slice(),
+        [CallsetId(1)]
+    );
 
     // Tombstone 1/20 = 5% in BOTH s0 and s1; compact_eligible_stripes must commit BOTH in ONE CAS!
     assert!(eng.shred_subject(subj(0, 0)).unwrap());

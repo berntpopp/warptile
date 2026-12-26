@@ -145,7 +145,7 @@ impl PendingErasure {
         let mut current = engine
             .callsets()
             .filter(|(_, c)| c.status == CallsetStatus::Active);
-        if current.all(|(id, _)| former.contains(id)) {
+        if current.all(|(id, _)| former.contains(&id)) {
             // Then every listed allele is examined, see `Switch::settle_index`.
             return Ok(());
         }
@@ -229,6 +229,9 @@ impl PendingErasure {
         engine: &mut WarptileEngine,
         meta: &mut StoreMeta,
     ) -> Result<usize, CoreError> {
+        let renamed = self.replacement.iter().map(|new| new.subject);
+        let concerned = self.subjects.iter().copied().chain(renamed);
+        meta.samples.load_subjects(concerned.map(|s| s.0))?;
         // The genotypes of a replaced callset stay in its capsule, if there is one.
         let tiles_only = engine.storage_profile().is_locus_only();
         let keeps_old = self.replacement.as_ref().is_some_and(|new| {
@@ -266,7 +269,7 @@ impl PendingErasure {
         };
         meta.retain_stored_samples(engine, &self.subjects);
         let mut coverage = Coverage::open(&meta.coverage_dir())?;
-        coverage.retain(|subject| meta.samples.contains_key(&subject.0))?;
+        coverage.retain(|subject| !meta.samples.was_removed(subject.0))?;
         meta.import_log().erase(engine, meta, self.purge)?;
         let lists = meta.site_lists();
         lists.erase_stars(engine, self.stars).await?;
@@ -459,7 +462,7 @@ impl Switch {
         let current: BTreeSet<CallsetId> = engine
             .callsets()
             .filter(|(_, c)| c.status == CallsetStatus::Active)
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id)
             .collect();
         let done = self.targets.is_subset(&current);
         // If no other callset is current, everything else that is listed came from earlier ones.

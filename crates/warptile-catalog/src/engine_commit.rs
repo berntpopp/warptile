@@ -268,7 +268,6 @@ impl WarptileEngine {
             // Read everything the new state needs now: after the commit nothing may fail.
             let foreign_wal = self.load_foreign_wal(&cand).await?;
 
-            cand.parts.rebuild_subject_index();
             cand.snap.partitions = cand
                 .parts
                 .write_dirty_to_kv(&self.manifests, &cand.snap.partitions, &cand.dirty)

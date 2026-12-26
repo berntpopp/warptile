@@ -15,8 +15,8 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use warptile_catalog::frame::{decode_json_frame, encode_json_frame};
-use warptile_catalog::{CallsetStatus, WarptileEngine};
-use warptile_core::{CallsetId, CoreError};
+use warptile_catalog::{CallsetDescriptor, CallsetStatus, WarptileEngine};
+use warptile_core::{CallsetId, CoreError, GlobalSubjectId};
 
 use crate::cmd_annotate::sha256_of;
 use crate::run_record::{name_of, timestamp};
@@ -102,30 +102,65 @@ impl ImportedFile {
     }
 }
 
+/// Adds the callsets `first..=last`, which follow all in `out`.
+fn push_range(out: &mut Vec<(u64, u64)>, (first, last): (u64, u64)) {
+    match out.last_mut() {
+        Some(before) if before.1.checked_add(1) == Some(first) => before.1 = last,
+        _ => out.push((first, last)),
+    }
+}
+
 fn runs(callsets: &BTreeSet<u64>) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
-    for &id in callsets {
-        match out.last_mut() {
-            Some(last) if last.1.checked_add(1) == Some(id) => last.1 = id,
-            _ => out.push((id, id)),
-        }
+    for id in callsets {
+        push_range(&mut out, (*id, *id));
     }
     out
 }
 
 impl Import {
-    /// Keeps the callsets that `keep` accepts. Returns whether some were dropped.
-    fn retain(&mut self, keep: &impl Fn(CallsetId) -> bool) -> bool {
-        let ids = self
-            .callsets
-            .iter()
-            .flat_map(|(first, last)| *first..=*last);
-        let kept: BTreeSet<u64> = ids.filter(|id| keep(CallsetId(*id))).collect();
-        let kept = runs(&kept);
-        let changed = kept != self.callsets;
-        self.callsets = kept;
+    /// Keeps the callsets that are in `kept`, which is in ascending order like the callsets here.
+    /// Returns whether some were dropped.
+    fn retain(&mut self, kept: &[(u64, u64)]) -> bool {
+        let mut left = Vec::new();
+        for (first, last) in &self.callsets {
+            let from = kept.partition_point(|k| k.1 < *first);
+            let common = kept.iter().skip(from).take_while(|k| k.0 <= *last);
+            for (from, to) in common {
+                push_range(&mut left, (*from.max(first), *to.min(last)));
+            }
+        }
+        let changed = left != self.callsets;
+        self.callsets = left;
         changed
     }
+}
+
+/// Ranges of the known callsets that `keep` accepts, without those in `gone`. The answer of `keep`
+/// must not depend on the ids, subjects and places of the callsets.
+fn known_ranges(
+    engine: &WarptileEngine,
+    gone: &BTreeSet<u64>,
+    keep: impl Fn(&CallsetDescriptor) -> bool,
+) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for (desc, len) in engine.partitions().callsets.ranges() {
+        if !keep(desc) {
+            continue;
+        }
+        let mut first = desc.callset_id.0;
+        let last = first.saturating_add(u64::from(len).saturating_sub(1));
+        for id in gone.range(first..=last) {
+            if *id > first {
+                push_range(&mut out, (first, id.saturating_sub(1)));
+            }
+            first = id.saturating_add(1);
+        }
+        if first <= last {
+            push_range(&mut out, (first, last));
+        }
+    }
+    out
 }
 
 /// The records of a store.
@@ -186,12 +221,10 @@ impl ImportLog {
     ) -> Result<(), CoreError> {
         let new: BTreeSet<u64> = callsets.into_iter().map(|c| c.0).collect();
         let mut imports = self.read()?;
+        // An older release erases a subject without knowing of these records.
+        let kept = known_ranges(engine, &new, |c| c.status != CallsetStatus::Shredded);
         for import in &mut imports {
-            import.retain(&|id| {
-                // An older release erases a subject without knowing of these records.
-                let known = engine.callset(id);
-                !new.contains(&id.0) && known.is_some_and(|c| c.status != CallsetStatus::Shredded)
-            });
+            import.retain(&kept);
         }
         imports.retain(|import| !import.callsets.is_empty());
         imports.push(Import {
@@ -213,19 +246,21 @@ impl ImportLog {
         purged: Option<CallsetId>,
     ) -> Result<(), CoreError> {
         let mut imports = self.read()?;
-        let known = |id| {
-            engine.callset(id).is_some_and(|c| {
-                // A callset whose capsule was erased leaves nothing to describe.
-                let gone = c.status == CallsetStatus::Deleted && c.location.is_none();
-                let keeps_capsules = !engine.storage_profile().is_locus_only();
-                c.status != CallsetStatus::Shredded
-                    && !(gone && (keeps_capsules || purged == Some(id)))
-                    && meta.samples.contains_key(&c.subject.0)
-            })
-        };
+        let removed = meta.samples.removed();
+        let of_removed = removed.flat_map(|id| engine.callsets_for_subject(GlobalSubjectId(id)));
+        let mut gone: BTreeSet<u64> = of_removed.map(|id| id.0).collect();
+        // A callset whose capsule was erased leaves nothing to describe.
+        let is_erased =
+            |c: &CallsetDescriptor| c.status == CallsetStatus::Deleted && c.location.is_none();
+        let purged = purged.and_then(|id| engine.callset(id));
+        gone.extend(purged.filter(is_erased).map(|c| c.callset_id.0));
+        let keeps_capsules = !engine.storage_profile().is_locus_only();
+        let kept = known_ranges(engine, &gone, |c| {
+            c.status != CallsetStatus::Shredded && !(is_erased(c) && keeps_capsules)
+        });
         let mut changed = false;
         for import in &mut imports {
-            changed |= import.retain(&known);
+            changed |= import.retain(&kept);
         }
         if !changed {
             return Ok(());
@@ -258,8 +293,8 @@ mod tests {
             record: record("a"),
             callsets: vec![(1, 5), (u64::MAX, u64::MAX)],
         };
-        assert!(!import.retain(&|_| true));
-        assert!(import.retain(&|id| id.0 != 3));
+        assert!(!import.retain(&[(0, 9), (12, u64::MAX)]));
+        assert!(import.retain(&[(0, 2), (4, 4), (5, 7), (u64::MAX, u64::MAX)]));
         assert_eq!(import.callsets, [(1, 2), (4, 5), (u64::MAX, u64::MAX)]);
     }
 

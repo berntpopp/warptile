@@ -49,7 +49,7 @@ pub async fn run_samples(args: &SamplesArgs) -> Result<serde_json::Value, CoreEr
         updated = add(&mut meta, &text)?;
     }
     if changes {
-        meta.save_samples()?;
+        meta.samples.save()?;
     }
     if let Some(path) = &args.out {
         let mut file = OutputFile::create(path)?;
@@ -81,12 +81,15 @@ fn add(meta: &mut StoreMeta, text: &str) -> Result<usize, CoreError> {
     }
     for (name, column) in table.names.iter().zip(&table.cells) {
         for ((subject, cell), listed) in subjects.iter().zip(column).zip(&table.listed) {
+            if cell.is_none() && !listed {
+                continue;
+            }
             let Some(entry) = meta.samples.get_mut(&subject.0) else {
                 continue;
             };
             if let Some(cell) = cell {
                 entry.attributes.insert(name.clone(), (*cell).to_owned());
-            } else if *listed {
+            } else {
                 entry.attributes.remove(name);
             }
         }

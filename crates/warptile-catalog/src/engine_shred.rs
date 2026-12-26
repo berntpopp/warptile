@@ -50,7 +50,7 @@ impl Redactions {
             parts.insert_pack(desc.clone(), dirty);
         }
         for id in &self.callsets {
-            if let Some(mut desc) = parts.callsets.get(id).cloned() {
+            if let Some(mut desc) = parts.callsets.get(id) {
                 desc.location = None;
                 if let Some(sha) = desc.header_template_sha256.take()
                     && let Some(entry) = snapshot.header_templates.get_mut(&sha)
@@ -107,7 +107,7 @@ impl WarptileEngine {
 
         let cids: Vec<CallsetId> = self.partitions.callsets_of(subject).to_vec();
         for cid in cids {
-            if let Some(mut desc) = self.partitions.callsets.get(&cid).cloned() {
+            if let Some(mut desc) = self.partitions.callsets.get(&cid) {
                 desc.status = CallsetStatus::Shredded;
                 self.partitions
                     .upsert_callset(desc, &mut self.dirty_partitions);

@@ -1,42 +1,51 @@
 //! Bounded-concurrent KV partition loading and copy-on-write persistence for
 //! [`CatalogPartitions`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rayon::prelude::*;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use warptile_core::{
     BlobPackId, CallsetId, CoreError, LocalSubjectId, SexKaryotype, SubjectStripeId, SuperTileId,
     WindowId,
 };
 
 use crate::blob_pack::BlobPackDescriptor;
+use crate::compact_pages::{
+    MAGIC_KV_PARTITION_V2, decode_callsets, decode_karyotypes, decode_packs, encode_callsets,
+    encode_karyotypes, encode_packs,
+};
 use crate::frame::{
     MAGIC_KV_PARTITION_V1, MAX_CONCURRENT_IO, decode_json_frame, encode_json_frame,
     fresh_object_uid, map_as_vec, run_bounded, sha256_hex,
 };
+use crate::karyotype_block::KaryotypeBlock;
 use crate::kv::CatalogKvStore;
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, ManifestManager, PartitionPointers, StripeVectorRecord,
     SuperTileDescriptor,
 };
-use crate::partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
+use crate::partitions::{CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 
-#[derive(Serialize, Deserialize)]
+/// Page with 1,024 callsets, as written up to version 3 of the manifest.
+#[derive(Deserialize)]
 struct CsBucketPayload {
     #[serde(with = "map_as_vec")]
     entries: BTreeMap<CallsetId, CallsetDescriptor>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Karyotypes as written before pages were compact.
+#[derive(Deserialize)]
 struct SubjStripePayload {
     #[serde(with = "map_as_vec")]
     entries: BTreeMap<LocalSubjectId, SexKaryotype>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Packs as written before pages were compact.
+#[derive(Deserialize)]
 struct PackBucketPayload {
     #[serde(with = "map_as_vec")]
     entries: BTreeMap<BlobPackId, BlobPackDescriptor>,
@@ -48,6 +57,7 @@ const PAGES_AT_ONCE: usize = 4_096;
 #[derive(Clone, Copy)]
 enum KvLoadJob<'a> {
     Cs(&'a str),
+    Callsets(u64, &'a str),
     Pack(&'a str),
     Subj(SubjectStripeId, &'a str),
     Tile(SuperTileId, &'a str),
@@ -59,6 +69,7 @@ impl<'a> KvLoadJob<'a> {
     const fn key(self) -> &'a str {
         match self {
             Self::Cs(key)
+            | Self::Callsets(_, key)
             | Self::Pack(key)
             | Self::Subj(_, key)
             | Self::Tile(_, key)
@@ -67,25 +78,85 @@ impl<'a> KvLoadJob<'a> {
         }
     }
 
-    fn decode(self, raw: &[u8]) -> Result<KvLoadedRecord, CoreError> {
+    fn decode(self, raw: Bytes) -> Result<KvLoadedRecord, CoreError> {
         Ok(match self {
-            Self::Cs(_) => KvLoadedRecord::Cs(decode_page(raw)?),
-            Self::Pack(_) => KvLoadedRecord::Pack(decode_page(raw)?),
-            Self::Subj(stripe, _) => KvLoadedRecord::Subj(stripe, decode_page(raw)?),
-            Self::Tile(tile, _) => KvLoadedRecord::Tile(tile, decode_page(raw)?),
-            Self::Vec(stripe, _) => KvLoadedRecord::Vec(stripe, decode_page(raw)?),
-            Self::Ann(window, _) => KvLoadedRecord::Ann(window, decode_page(raw)?),
+            Self::Cs(_) => KvLoadedRecord::Cs(decode_page(&raw)?),
+            Self::Callsets(page, _) => KvLoadedRecord::Callsets(page, raw),
+            Self::Pack(_) => KvLoadedRecord::Pack(decode_pack_page(&raw)?),
+            Self::Subj(stripe, _) => KvLoadedRecord::Subj(stripe, decode_subject_page(&raw)?),
+            Self::Tile(tile, _) => KvLoadedRecord::Tile(tile, decode_page(&raw)?),
+            Self::Vec(stripe, _) => KvLoadedRecord::Vec(stripe, decode_page(&raw)?),
+            Self::Ann(window, _) => KvLoadedRecord::Ann(window, decode_page(&raw)?),
         })
     }
 }
 
 enum KvLoadedRecord {
     Cs(CsBucketPayload),
-    Pack(PackBucketPayload),
-    Subj(SubjectStripeId, SubjStripePayload),
+    Callsets(u64, Bytes),
+    Pack(Vec<BlobPackDescriptor>),
+    Subj(SubjectStripeId, KaryotypeBlock),
     Tile(SuperTileId, SuperTileDescriptor),
     Vec(SubjectStripeId, StripeVectorRecord),
     Ann(WindowId, AnnotationTableRef),
+}
+
+fn load_jobs(ptrs: &PartitionPointers, include_cs_and_pack: bool) -> Vec<KvLoadJob<'_>> {
+    let mut jobs: Vec<KvLoadJob<'_>> = Vec::with_capacity(
+        ptrs.subj
+            .len()
+            .saturating_add(ptrs.tile.len())
+            .saturating_add(ptrs.vec.len())
+            .saturating_add(ptrs.ann.len())
+            .saturating_add(if include_cs_and_pack {
+                let callsets = ptrs.cs.len().saturating_add(ptrs.callsets.len());
+                callsets.saturating_add(ptrs.pack.len())
+            } else {
+                0
+            }),
+    );
+    if include_cs_and_pack {
+        for key in ptrs.cs.values() {
+            jobs.push(KvLoadJob::Cs(key.as_str()));
+        }
+        for (&page, key) in &ptrs.callsets {
+            jobs.push(KvLoadJob::Callsets(page, key.as_str()));
+        }
+        for key in ptrs.pack.values() {
+            jobs.push(KvLoadJob::Pack(key.as_str()));
+        }
+    }
+    for (&stripe, key) in &ptrs.subj {
+        jobs.push(KvLoadJob::Subj(stripe, key.as_str()));
+    }
+    for (&tile_id, key) in &ptrs.tile {
+        jobs.push(KvLoadJob::Tile(tile_id, key.as_str()));
+    }
+    for (&stripe, key) in &ptrs.vec {
+        jobs.push(KvLoadJob::Vec(stripe, key.as_str()));
+    }
+    for (&window, key) in &ptrs.ann {
+        jobs.push(KvLoadJob::Ann(window, key.as_str()));
+    }
+    jobs
+}
+
+fn decode_pack_page(raw: &[u8]) -> Result<Vec<BlobPackDescriptor>, CoreError> {
+    if raw.starts_with(&MAGIC_KV_PARTITION_V1) {
+        let p: PackBucketPayload = decode_json_frame(MAGIC_KV_PARTITION_V1, raw)?;
+        return Ok(p.entries.into_values().collect());
+    }
+    CoreError::reject_newer(MAGIC_KV_PARTITION_V2, raw)?;
+    decode_packs(raw)
+}
+
+fn decode_subject_page(raw: &[u8]) -> Result<KaryotypeBlock, CoreError> {
+    if raw.starts_with(&MAGIC_KV_PARTITION_V1) {
+        let p: SubjStripePayload = decode_json_frame(MAGIC_KV_PARTITION_V1, raw)?;
+        return Ok(p.entries.into_iter().collect());
+    }
+    CoreError::reject_newer(MAGIC_KV_PARTITION_V2, raw)?;
+    decode_karyotypes(raw)
 }
 
 impl CatalogPartitions {
@@ -118,39 +189,7 @@ impl CatalogPartitions {
         ptrs: &PartitionPointers,
         include_cs_and_pack: bool,
     ) -> Result<Self, CoreError> {
-        let mut jobs: Vec<KvLoadJob<'_>> = Vec::with_capacity(
-            ptrs.subj
-                .len()
-                .saturating_add(ptrs.tile.len())
-                .saturating_add(ptrs.vec.len())
-                .saturating_add(ptrs.ann.len())
-                .saturating_add(if include_cs_and_pack {
-                    ptrs.cs.len().saturating_add(ptrs.pack.len())
-                } else {
-                    0
-                }),
-        );
-        if include_cs_and_pack {
-            for key in ptrs.cs.values() {
-                jobs.push(KvLoadJob::Cs(key.as_str()));
-            }
-            for key in ptrs.pack.values() {
-                jobs.push(KvLoadJob::Pack(key.as_str()));
-            }
-        }
-        for (&stripe, key) in &ptrs.subj {
-            jobs.push(KvLoadJob::Subj(stripe, key.as_str()));
-        }
-        for (&tile_id, key) in &ptrs.tile {
-            jobs.push(KvLoadJob::Tile(tile_id, key.as_str()));
-        }
-        for (&stripe, key) in &ptrs.vec {
-            jobs.push(KvLoadJob::Vec(stripe, key.as_str()));
-        }
-        for (&window, key) in &ptrs.ann {
-            jobs.push(KvLoadJob::Ann(window, key.as_str()));
-        }
-
+        let jobs = load_jobs(ptrs, include_cs_and_pack);
         let kv = manifests.kv();
         let mut out = Self::default();
         for group in jobs.chunks(PAGES_AT_ONCE) {
@@ -160,25 +199,33 @@ impl CatalogPartitions {
             .await?;
             let loaded: Vec<KvLoadedRecord> = raw
                 .into_par_iter()
-                .map(|(job, raw)| job.decode(&raw))
+                .map(|(job, raw)| job.decode(raw))
                 .collect::<Result<_, _>>()?;
             for item in loaded {
-                out.insert_loaded(item);
+                out.insert_loaded(item)?;
             }
-        }
-        if include_cs_and_pack {
-            out.rebuild_subject_index();
         }
         Ok(out)
     }
 
-    fn insert_loaded(&mut self, item: KvLoadedRecord) {
+    fn insert_loaded(&mut self, item: KvLoadedRecord) -> Result<(), CoreError> {
         match item {
-            KvLoadedRecord::Cs(p) => self.callsets.extend(p.entries),
-            KvLoadedRecord::Pack(p) => self.blob_packs.extend(p.entries),
+            KvLoadedRecord::Cs(p) => {
+                for desc in p.entries.into_values() {
+                    self.callsets.insert(desc);
+                }
+            }
+            KvLoadedRecord::Callsets(page, raw) => {
+                CoreError::reject_newer(MAGIC_KV_PARTITION_V2, &raw)?;
+                decode_callsets(page, &raw, &mut self.callsets)?;
+            }
+            KvLoadedRecord::Pack(packs) => {
+                let packs = packs.into_iter().map(|p| (p.pack_id, p));
+                self.blob_packs.extend(packs);
+            }
             KvLoadedRecord::Subj(stripe, p) => {
-                if !p.entries.is_empty() {
-                    self.karyotypes.insert(stripe, p.entries);
+                if !p.is_empty() {
+                    self.karyotypes.insert(stripe, Arc::new(p));
                 }
             }
             KvLoadedRecord::Tile(tile_id, desc) => {
@@ -191,6 +238,7 @@ impl CatalogPartitions {
                 self.annotations.insert(window, rec);
             }
         }
+        Ok(())
     }
 
     /// Persists all dirty partition pages as immutable content-addressed KV records (`PutMode::Create`,
@@ -205,7 +253,13 @@ impl CatalogPartitions {
         dirty: &DirtyPartitions,
     ) -> Result<PartitionPointers, CoreError> {
         let mut jobs: Vec<PageId> = Vec::new();
-        jobs.extend(dirty.cs_buckets.iter().copied().map(PageId::Cs));
+        // The old pages divide the callsets differently, so all of them are replaced at once.
+        let callsets: BTreeSet<u64> = if base_ptrs.cs.is_empty() {
+            dirty.cs_buckets.clone()
+        } else {
+            self.callsets.page_ids().collect()
+        };
+        jobs.extend(callsets.into_iter().map(PageId::Callsets));
         jobs.extend(dirty.subj_stripes.iter().copied().map(PageId::Subj));
         jobs.extend(dirty.pack_buckets.iter().copied().map(PageId::Pack));
         jobs.extend(dirty.tiles.iter().copied().map(PageId::Tile));
@@ -225,9 +279,10 @@ impl CatalogPartitions {
         .await?;
 
         let mut ptrs = base_ptrs.clone();
+        ptrs.cs.clear();
         for (page, key) in written {
             match page {
-                PageId::Cs(b) => set_pointer(&mut ptrs.cs, b, key),
+                PageId::Callsets(p) => set_pointer(&mut ptrs.callsets, p, key),
                 PageId::Subj(s) => set_pointer(&mut ptrs.subj, s, key),
                 PageId::Pack(b) => set_pointer(&mut ptrs.pack, b, key),
                 PageId::Tile(t) => set_pointer(&mut ptrs.tile, t, key),
@@ -242,43 +297,22 @@ impl CatalogPartitions {
     fn encode_page(&self, page: PageId) -> Result<Option<(String, Vec<u8>)>, CoreError> {
         let frame = |ns: String, framed: Result<Vec<u8>, CoreError>| framed.map(|f| Some((ns, f)));
         match page {
-            PageId::Cs(bucket) => {
-                let (lo, hi) = bucket_bounds(bucket, CS_BUCKET_SHIFT);
-                let entries: BTreeMap<CallsetId, CallsetDescriptor> = self
-                    .callsets
-                    .range(CallsetId(lo)..=CallsetId(hi))
-                    .map(|(k, v)| (*k, v.clone()))
-                    .collect();
-                if entries.is_empty() {
-                    return Ok(None);
-                }
-                frame(
-                    format!("cs/b{bucket:08}"),
-                    encode_json_frame(MAGIC_KV_PARTITION_V1, &CsBucketPayload { entries }),
-                )
-            }
+            PageId::Callsets(id) => match self.callsets.page(id) {
+                Some(page) => frame(format!("cs/p{id:08}"), encode_callsets(id, page)),
+                None => Ok(None),
+            },
             PageId::Pack(bucket) => {
                 let (lo, hi) = bucket_bounds(bucket, PACK_BUCKET_SHIFT);
-                let entries: BTreeMap<BlobPackId, BlobPackDescriptor> = self
-                    .blob_packs
-                    .range(BlobPackId(lo)..=BlobPackId(hi))
-                    .map(|(k, v)| (*k, v.clone()))
-                    .collect();
-                if entries.is_empty() {
+                let packs = self.blob_packs.range(BlobPackId(lo)..=BlobPackId(hi));
+                let packs: Vec<&BlobPackDescriptor> = packs.map(|(_, pack)| pack).collect();
+                if packs.is_empty() {
                     return Ok(None);
                 }
-                frame(
-                    format!("pack/b{bucket:08}"),
-                    encode_json_frame(MAGIC_KV_PARTITION_V1, &PackBucketPayload { entries }),
-                )
+                frame(format!("pack/b{bucket:08}"), encode_packs(&packs))
             }
             PageId::Subj(stripe) => match self.karyotypes.get(&stripe) {
-                Some(entries) if !entries.is_empty() => {
-                    let entries = entries.clone();
-                    frame(
-                        format!("subj/s{:010}", stripe.0),
-                        encode_json_frame(MAGIC_KV_PARTITION_V1, &SubjStripePayload { entries }),
-                    )
+                Some(known) if !known.is_empty() => {
+                    frame(format!("subj/s{:010}", stripe.0), encode_karyotypes(known))
                 }
                 _ => Ok(None),
             },
@@ -313,7 +347,7 @@ impl CatalogPartitions {
 /// One dirty catalog page.
 #[derive(Debug, Clone, Copy)]
 enum PageId {
-    Cs(u64),
+    Callsets(u64),
     Subj(SubjectStripeId),
     Pack(u64),
     Tile(SuperTileId),
@@ -325,7 +359,7 @@ impl PageId {
     /// Key of the page in `ptrs`.
     fn pointer(self, ptrs: &PartitionPointers) -> Option<&String> {
         match self {
-            Self::Cs(b) => ptrs.cs.get(&b),
+            Self::Callsets(p) => ptrs.callsets.get(&p),
             Self::Subj(s) => ptrs.subj.get(&s),
             Self::Pack(b) => ptrs.pack.get(&b),
             Self::Tile(t) => ptrs.tile.get(&t),

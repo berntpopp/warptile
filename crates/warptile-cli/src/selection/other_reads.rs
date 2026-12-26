@@ -61,10 +61,10 @@ pub(super) fn members(words: &[u64]) -> impl Iterator<Item = LocalSubjectId> + '
 impl OtherReads {
     /// Finds the site lists of the current callsets. `have_lines` tells whether capsules have source
     /// lines.
-    pub fn open<'c>(
+    pub fn open(
         lists: &SiteLists,
         coord_system: CoordSystemDigest,
-        current: impl IntoIterator<Item = (CallsetId, &'c CallsetDescriptor)>,
+        current: impl IntoIterator<Item = (CallsetId, CallsetDescriptor)>,
         have_lines: bool,
     ) -> Result<Self, CoreError> {
         let mut callsets = BTreeMap::new();
