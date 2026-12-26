@@ -19,9 +19,9 @@ use crate::store_meta_bin::{extract_cohort_site, record_is_indexable, sort_and_d
 /// Capsules that are open and decoded at a time.
 pub const CAPSULES_AT_ONCE: usize = 16;
 
-/// Facts that wait for one commit, about 400 MB. A commit rewrites all tiles of the persons' stripe,
+/// Size of the facts that wait for one commit. A commit rewrites all tiles of the persons' stripe,
 /// so fewer commits are faster.
-const MAX_FACTS: usize = 3_000_000;
+const MAX_WAITING_BYTES: usize = 400 << 20;
 
 /// Opens the capsules of a store. The site list of a bulk load is read once for all its callsets.
 pub struct CapsuleSource<'e> {
@@ -138,7 +138,7 @@ pub async fn read_targets(
 ) -> Result<Vec<PlannedChange>, CoreError> {
     let kinds = meta.contigs.ploidy_kind_map();
     let mut capsules = CapsuleSource::new(engine, meta).genotypes_only();
-    let (mut planned, mut facts, mut fits) = (Vec::new(), 0_usize, true);
+    let (mut planned, mut bytes, mut fits) = (Vec::new(), 0_usize, true);
     for ids in targets.chunks(CAPSULES_AT_ONCE) {
         let read = |stored: &StoredCallset<'_>| {
             let submission = stored.submission(&kinds)?;
@@ -154,8 +154,8 @@ pub async fn read_targets(
         for (kind, named, change) in capsules.with_each(ids, read).await? {
             each(&kind);
             sites.merge(named);
-            facts = facts.saturating_add(change.fact_count());
-            fits &= facts <= MAX_FACTS;
+            bytes = bytes.saturating_add(change.bytes());
+            fits &= bytes <= MAX_WAITING_BYTES;
             if fits {
                 planned.push(change);
             }
@@ -208,7 +208,7 @@ pub async fn use_callsets(
 #[derive(Debug, Default)]
 pub struct ChangeBatch {
     waiting: Vec<PlannedChange>,
-    facts: usize,
+    bytes: usize,
     done: Vec<ChangeReceipt>,
 }
 
@@ -222,17 +222,17 @@ impl ChangeBatch {
         engine: &mut WarptileEngine,
         change: PlannedChange,
     ) -> Result<(), CoreError> {
-        let facts = change.fact_count();
-        if self.facts.saturating_add(facts) > MAX_FACTS {
+        let bytes = change.bytes();
+        if self.bytes.saturating_add(bytes) > MAX_WAITING_BYTES {
             self.apply(engine).await?;
         }
-        self.facts = self.facts.saturating_add(facts);
+        self.bytes = self.bytes.saturating_add(bytes);
         self.waiting.push(change);
         Ok(())
     }
 
     async fn apply(&mut self, engine: &mut WarptileEngine) -> Result<(), CoreError> {
-        self.facts = 0;
+        self.bytes = 0;
         let changes = std::mem::take(&mut self.waiting);
         if !changes.is_empty() {
             self.done.extend(engine.change_callsets(changes).await?);

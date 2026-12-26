@@ -246,6 +246,7 @@ impl WarptileEngine {
                 .await?,
             ..Redactions::default()
         };
+        let before = desc.clone();
         desc.status = CallsetStatus::Deleted;
         self.partitions
             .upsert_callset(desc, &mut self.dirty_partitions);
@@ -260,7 +261,13 @@ impl WarptileEngine {
             self.flush().await.map(|_| ())
         };
         self.redactions = None;
-        committed?;
+        if let Err(e) = committed {
+            // Otherwise the next commit of something else would mark the callset as deleted, but leave
+            // its capsule in the store.
+            self.partitions
+                .upsert_callset(before, &mut self.dirty_partitions);
+            return Err(e);
+        }
         crash_point();
         self.purge_unreferenced().await
     }

@@ -15,15 +15,18 @@ use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::engine_bulk::seal_capsules_parallel;
 use crate::engine_commit::BulkRegistration;
-use crate::facts::{SlotKind, WindowFact, derive_callset_facts};
+use crate::facts::{SlotKind, derive_callset_facts};
 use crate::frame::len_u64;
 use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION};
 use crate::memwal::ENTRY_BASE_BYTES;
 use crate::model::{CallsetStatus, CallsetSubmission};
-use crate::slot_swaps::{SlotKey, SlotSwaps};
+use crate::slot_swaps::{CallsetFacts, SlotKey, SlotSwaps};
 
 /// Default of [`crate::EngineConfig::many_changes`].
 pub const DEFAULT_MANY_CHANGES: usize = 8;
+
+/// Size of the log records of a change below which the log is always fast.
+const MANY_RECORD_BYTES: u64 = 8 << 20;
 
 /// A callset that is to become the current one of its slot, with its facts.
 #[derive(Debug)]
@@ -32,7 +35,7 @@ pub struct PlannedChange {
     header: CallsetSubmission,
     /// What the callset does to the current one.
     kind: ChangeKind,
-    facts: BTreeSet<WindowFact>,
+    facts: CallsetFacts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,10 +60,10 @@ pub struct ChangeReceipt {
 }
 
 impl PlannedChange {
-    /// Number of facts, which is what a batch needs memory for.
+    /// Memory that the change takes until it is applied.
     #[must_use]
-    pub fn fact_count(&self) -> usize {
-        self.facts.len()
+    pub fn bytes(&self) -> usize {
+        self.facts.bytes()
     }
 
     const fn slot(&self) -> SlotKey {
@@ -115,7 +118,7 @@ impl WarptileEngine {
         Ok(PlannedChange {
             header: content,
             kind,
-            facts,
+            facts: CallsetFacts::new(facts)?,
         })
     }
 
@@ -143,7 +146,7 @@ impl WarptileEngine {
             receipts.push(match change.kind {
                 ChangeKind::Use => {
                     let desc = self.check_use(&change.header)?;
-                    let done = self.use_facts(desc, &change.facts).await?;
+                    let done = self.use_facts(desc, &change.facts.unpack()).await?;
                     ChangeReceipt {
                         callset_id,
                         former: done.set_aside,
@@ -153,7 +156,8 @@ impl WarptileEngine {
                 }
                 ChangeKind::Replace(old) => {
                     let desc = self.check_replacement(old, &change.header)?;
-                    let done = self.replace_by_facts(desc, &change.header, &change.facts);
+                    let facts = change.facts.unpack();
+                    let done = self.replace_by_facts(desc, &change.header, &facts);
                     let done = done.await?;
                     ChangeReceipt {
                         callset_id,
@@ -170,13 +174,25 @@ impl WarptileEngine {
     /// Whether `changes` would make the log exceed its ceiling, or take longer by way of the log.
     fn exceeds_log(&self, changes: &[PlannedChange]) -> Result<bool, CoreError> {
         let mut facts = 0_u64;
+        let mut stripes = BTreeSet::new();
         for change in changes {
             facts = facts.saturating_add(len_u64(change.facts.len(), "fact count")?);
+            stripes.insert(change.header.subject.stripe_id()?);
         }
         // The facts that go are about as many as those that come.
         let records = facts.saturating_mul(2).saturating_mul(ENTRY_BASE_BYTES);
-        let bytes = self.wal.estimated_bytes().saturating_add(records);
-        Ok(changes.len() >= self.config.many_changes || bytes > self.config.max_wal_bytes)
+        if changes.len() >= self.config.many_changes
+            || self.wal.estimated_bytes().saturating_add(records) > self.config.max_wal_bytes
+        {
+            return Ok(true);
+        }
+        // Few persons with many facts: rewriting their tiles is less work than writing the records
+        // and reading them again until the next compaction.
+        let tiles = self.partitions.super_tiles.values();
+        let tiles = tiles.flat_map(|tile| tile.stripes.values());
+        let tiles = tiles.filter(|tile| stripes.contains(&tile.stripe));
+        let tiles = tiles.fold(0_u64, |sum, tile| sum.saturating_add(tile.byte_len));
+        Ok(records >= MANY_RECORD_BYTES && records > tiles)
     }
 
     /// Applies `changes` in one compaction and one commit. On error nothing is changed.
