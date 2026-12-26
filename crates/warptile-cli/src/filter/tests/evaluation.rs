@@ -22,6 +22,19 @@ fn check(site: &Site, gene_effect: Option<(u32, u32)>, cases: &[(&str, char)]) {
 }
 
 #[test]
+fn a_p_value_equals_the_limit_it_differs_from_by_rounding() {
+    // The sum for 9 homozygous, 3 heterozygous and 1 other homozygous sample, which is 1/5.
+    let mut site = Site::new();
+    site.hwe = 0.199_999_999_999_999_98;
+    let cases = [
+        ("hwe < 0.2", 'f'),
+        ("hwe == 0.2", 't'),
+        ("hwe < 0.200001", 't'),
+    ];
+    check(&site, None, &cases);
+}
+
+#[test]
 fn sets_of_outcomes_follow_kleene() {
     let values = [Outcomes::FALSE, Outcomes::UNKNOWN, Outcomes::TRUE];
     // In this order, `and` is the smaller and `or` the larger, and `not` turns the order around.

@@ -351,9 +351,15 @@ impl NumberField {
             Self::Carriers => float(site.counts().carriers),
             Self::Hets => float(site.hets_and_homs().0),
             Self::Homs => float(site.hets_and_homs().1),
-            Self::Hwe => site.hwe(),
+            Self::Hwe => rounded(site.hwe()),
         }
     }
+}
+
+/// The nearest number with 12 digits. The sum that gives a p-value of 1/5 can end just below 0.2, and
+/// must not count as smaller.
+fn rounded(value: f64) -> f64 {
+    format!("{value:.11e}").parse().unwrap_or(value)
 }
 
 /// Name of the type of an allele, one of [`KINDS`]. Bases that `REF` and `ALT` share at their ends do

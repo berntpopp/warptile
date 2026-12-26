@@ -58,7 +58,7 @@ genotype   = expression over the genotype fields below, of which all but gq and 
 | `type` | `snv`, `mnv`, `ins`, `del`, `complex`, `symbolic` | from `REF` and `ALT` |
 | `ac`, `an`, `af` | number | over all samples of the store; `af` is missing if `an` is 0 |
 | `carriers`, `hets`, `homs` | number | samples with the allele, with one of two copies, with only this allele |
-| `hwe` | number | mid-p value of the Hardy-Weinberg test |
+| `hwe` | number | mid-p value of the Hardy-Weinberg test, rounded to 12 digits |
 | `gene`, `gene_id` | text | symbol and stable identifier |
 | `impact` | `MODIFIER` < `LOW` < `MODERATE` < `HIGH` | |
 | `lof` | `LC` < `HC` | LOFTEE; missing without a confidence. An annotation without any can only be asked `missing(lof)` |
@@ -66,11 +66,13 @@ genotype   = expression over the genotype fields below, of which all but gq and 
 | any numeric field of the annotation | number | by its name, such as `CADD_PHRED` |
 | any text field of the annotation | set of text | by its name, such as `CLIN_SIG`; `==` and `in` hold if any term of the set is one of the values, which are spelled as in the annotation |
 
-Fields of the annotation come from the one that `--annotation` names, or else from `default`. Its names win over definitions, never over the fields above;
-a definition that is hidden in this way is an error where it is used.
+Fields of the annotation come from the one that `--annotation` names, or else from `default`. Its names
+win over definitions, never over the fields above; a definition that is hidden in this way is an error
+where it is used.
 
 A value of `effect` or of a text field that the annotation does not have is an error, also in a list. Genes
-that it does not have are an error only if it has none of the list, and otherwise a warning.
+that it does not have are an error only if it has none of the list, and otherwise a warning. Text fields
+with more than 4096 different values, such as `HGVSp`, are not checked: an unknown value finds nothing.
 
 Numeric fields of the annotation are stored with 32 bits, and a number compared with one is rounded the
 same way, so that `== 0.1` and `<= 0.1` hold for a stored 0.1. All other numbers have 64 bits. For `type`,
