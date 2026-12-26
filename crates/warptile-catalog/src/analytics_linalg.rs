@@ -197,3 +197,22 @@ impl Factor {
         true
     }
 }
+
+/// Names what makes the `nth` fitted covariate an exact combination of the earlier ones.
+pub(crate) fn collinear_column(
+    basis: &[Vec<f64>],
+    z: &[f64],
+    fitted: &[usize],
+    nth: usize,
+    triangle: &[Vec<f64>],
+) -> Collinear {
+    let column = |i: usize| fitted.get(i).copied().unwrap_or(0);
+    let along: Vec<f64> = basis.iter().map(|q| dot(q, z)).collect();
+    for (i, earlier) in triangle.iter().skip(1).enumerate() {
+        let r = dot(earlier.get(1..).unwrap_or_default(), &along);
+        if r.abs() > MAX_CORRELATION {
+            return Collinear::Correlated(column(i), column(nth), r);
+        }
+    }
+    Collinear::Inflated(column(nth), f64::INFINITY)
+}

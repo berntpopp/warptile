@@ -17,6 +17,7 @@ mod analytics_kinship_tile;
 mod analytics_linalg;
 mod analytics_matmul;
 mod analytics_null;
+mod analytics_planes;
 mod analytics_projection;
 mod analytics_quadratic;
 mod analytics_relatives;

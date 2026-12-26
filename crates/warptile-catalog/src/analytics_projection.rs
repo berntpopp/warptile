@@ -162,10 +162,10 @@ mod tests {
                 carriers.first_mut().unwrap().1 = 0.37;
                 carriers.retain(|c| c.1 > 0.0);
                 let plain = null.project(&carriers, &rows).unwrap();
-                let (coded, sign) = null.recode(&carriers);
-                recoded += usize::from(sign < 0.0);
-                let other = null.project(&coded, &rows).unwrap();
-                assert!((plain.score - sign * other.score).abs() < 1e-9);
+                let coded = null.recode(&carriers);
+                recoded += usize::from(coded.common > 0.0);
+                let other = null.project(&coded.others, &rows).unwrap();
+                assert!((plain.score - other.score).abs() < 1e-9);
                 assert!((plain.left() - other.left()).abs() < 1e-9);
             }
         }

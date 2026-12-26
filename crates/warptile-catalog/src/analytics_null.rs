@@ -13,6 +13,7 @@ use crate::analytics_firth::{logistic, softplus};
 use crate::analytics_linalg::{
     cholesky, dot, inverse_from_factor, quadratic_form, solve_lower, solve_lower_transposed,
 };
+use crate::analytics_planes::{Coded, commonest};
 use crate::analytics_relatives::Precision;
 
 const MAX_ITERATIONS: usize = 100;
@@ -45,6 +46,8 @@ pub(crate) struct Penalty {
     pub(crate) slopes: Vec<f64>,
     /// By the coefficients.
     pub(crate) gradient: Vec<f64>,
+    /// The step of the coefficients towards the maximum with the penalty.
+    pub(crate) step: Vec<f64>,
 }
 
 /// Marks the subjects with a phenotype that are not in `excluded` (ascending).
@@ -247,31 +250,35 @@ impl Null {
         }
     }
 
-    /// Codes a dosage as its difference to the commonest one if that is not 0, and the sign of the
-    /// effect of the result. With an intercept among the covariates this is the same test, for as few
-    /// subjects as possible and without cancellation when nearly everybody has the allele.
-    pub(crate) fn recode<'a>(
-        &self,
-        carriers: &'a [(usize, f64)],
-    ) -> (Cow<'a, [(usize, f64)]>, f64) {
-        let count = |copies: f64| carriers.iter().filter(|c| c.1 >= copies).count();
+    /// Codes a dosage by the commonest one, for as few subjects as possible.
+    pub(crate) fn recode<'a>(&self, carriers: &'a [(usize, f64)]) -> Coded<'a> {
+        let count = |copies: f64| {
+            let carriers = carriers.iter().filter(|c| c.1 >= copies);
+            u64::try_from(carriers.count()).unwrap_or(u64::MAX)
+        };
         let subjects = self.residual.len();
-        let twos = count(2.0);
-        let ones = count(1.0).saturating_sub(twos);
-        let zeros = subjects.saturating_sub(carriers.len());
+        let zero = subjects.saturating_sub(carriers.len());
+        let two = count(2.0);
+        let one = count(1.0).saturating_sub(two);
+        let common = commonest(u64::try_from(zero).unwrap_or(u64::MAX), one, two);
         // Residuals add up to 0 only at the maximum.
-        if zeros >= ones.max(twos) || !self.fitted {
-            return (Cow::Borrowed(carriers), 1.0);
+        if common == 0.0 || !self.fitted {
+            return Coded {
+                common: 0.0,
+                others: Cow::Borrowed(carriers),
+            };
         }
-        let common = if twos >= ones { 2.0 } else { 1.0 };
-        let mut less = vec![common; subjects];
+        let mut others = vec![-common; subjects];
         for &(s, dosage) in carriers {
-            if let Some(less) = less.get_mut(s) {
-                *less = common - dosage;
+            if let Some(other) = others.get_mut(s) {
+                *other = dosage - common;
             }
         }
-        let others = less.into_iter().enumerate().filter(|(_, x)| *x != 0.0);
-        (Cow::Owned(others.collect()), -1.0)
+        let others = others.into_iter().enumerate().filter(|(_, x)| *x != 0.0);
+        Coded {
+            common,
+            others: Cow::Owned(others.collect()),
+        }
     }
 
     /// Least squares, with a weight of 1 for everyone. `None` without subjects.
@@ -382,7 +389,12 @@ impl Null {
                     slope
                 })
                 .collect();
-            Penalty { slopes, gradient }
+            let step = solve_lower_transposed(&self.lower, &solve_lower(&self.lower, &gradient));
+            Penalty {
+                slopes,
+                gradient,
+                step,
+            }
         })
     }
 }
