@@ -161,15 +161,16 @@ pub fn check_new_callsets(
         map.check_matches(planned)?;
     }
     check_identifiers(engine, planned)?;
-    let taken: BTreeMap<GlobalSubjectId, CallsetId> = engine
-        .callsets()
-        .filter(|(_, c)| {
-            c.status == CallsetStatus::Active && c.modality == modality && c.partition == partition
-        })
-        .map(|(&id, c)| (c.subject, id))
-        .collect();
     for p in planned {
-        if let Some(active) = taken.get(&p.subject) {
+        let stored = engine.callsets_for_subject(p.subject).iter();
+        let active = stored.copied().filter(|id| {
+            engine.callset(*id).is_some_and(|c| {
+                c.status == CallsetStatus::Active
+                    && c.modality == modality
+                    && c.partition == partition
+            })
+        });
+        if let Some(active) = active.max() {
             return Err(CoreError::Storage(format!(
                 "active {partition:?} callset {} already exists for subject {} (sample {}) modality {modality:?}; use replace, or ingest with --keep-current or --make-current to store both; nothing was ingested",
                 active.0, p.subject.0, p.sample

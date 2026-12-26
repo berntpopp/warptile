@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 use bytes::Bytes;
 use std::collections::BTreeSet;
@@ -139,7 +139,8 @@ fn facts_of(
                     vaf_bps: 750,
                 }));
             }
-            if random.one_in(90) {
+            let star = random.below(90);
+            if star == 0 {
                 facts.insert(Fact::Star(StarFact {
                     subject,
                     modality,
@@ -150,7 +151,7 @@ fn facts_of(
                     written_first: false,
                     called_ploidy: random.one_in(2).then_some(1),
                 }));
-            } else if random.one_in(90) {
+            } else if star == 1 {
                 facts.insert(Fact::Star(StarFact {
                     subject,
                     modality,
@@ -263,7 +264,7 @@ fn adding_people_gives_the_tile_of_everybody() {
         // People in two blocks, or mixed.
         let is_new = |id: &u16| {
             if round % 3 == 0 {
-                id % 3 == 0
+                id.is_multiple_of(3)
             } else {
                 *id > 460
             }

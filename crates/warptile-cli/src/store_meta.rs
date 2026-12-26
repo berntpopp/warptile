@@ -15,10 +15,11 @@ use crate::import_log::ImportLog;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta_bin::{
-    decode_alleles_wmeta, decode_samples_json, encode_alleles_wmeta, encode_samples_json,
-    extract_cohort_site, record_is_indexable, record_linear_key, sort_and_dedup_sites,
+    decode_alleles_wmeta, encode_alleles_wmeta, extract_cohort_site, record_is_indexable,
+    record_linear_key, sort_and_dedup_sites,
 };
 
+use crate::samples_json::{decode_samples_json, encode_samples_json};
 use crate::site_lists::SiteLists;
 use crate::store_sites::{RegionSites, SiteFile, sites_of};
 use crate::subject_table::{SEX, sex_code};

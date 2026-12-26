@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
+use rayon::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use warptile_core::{
@@ -41,6 +42,10 @@ struct PackBucketPayload {
     entries: BTreeMap<BlobPackId, BlobPackDescriptor>,
 }
 
+/// Pages read before they are decoded together.
+const PAGES_AT_ONCE: usize = 4_096;
+
+#[derive(Clone, Copy)]
 enum KvLoadJob<'a> {
     Cs(&'a str),
     Pack(&'a str),
@@ -48,6 +53,30 @@ enum KvLoadJob<'a> {
     Tile(SuperTileId, &'a str),
     Vec(SubjectStripeId, &'a str),
     Ann(WindowId, &'a str),
+}
+
+impl<'a> KvLoadJob<'a> {
+    const fn key(self) -> &'a str {
+        match self {
+            Self::Cs(key)
+            | Self::Pack(key)
+            | Self::Subj(_, key)
+            | Self::Tile(_, key)
+            | Self::Vec(_, key)
+            | Self::Ann(_, key) => key,
+        }
+    }
+
+    fn decode(self, raw: &[u8]) -> Result<KvLoadedRecord, CoreError> {
+        Ok(match self {
+            Self::Cs(_) => KvLoadedRecord::Cs(decode_page(raw)?),
+            Self::Pack(_) => KvLoadedRecord::Pack(decode_page(raw)?),
+            Self::Subj(stripe, _) => KvLoadedRecord::Subj(stripe, decode_page(raw)?),
+            Self::Tile(tile, _) => KvLoadedRecord::Tile(tile, decode_page(raw)?),
+            Self::Vec(stripe, _) => KvLoadedRecord::Vec(stripe, decode_page(raw)?),
+            Self::Ann(window, _) => KvLoadedRecord::Ann(window, decode_page(raw)?),
+        })
+    }
 }
 
 enum KvLoadedRecord {
@@ -123,61 +152,45 @@ impl CatalogPartitions {
         }
 
         let kv = manifests.kv();
-        let loaded = run_bounded(jobs, MAX_CONCURRENT_IO, |job| async move {
-            match job {
-                KvLoadJob::Cs(key) => {
-                    let p: CsBucketPayload = read_kv_record(kv, key).await?;
-                    Ok(KvLoadedRecord::Cs(p))
-                }
-                KvLoadJob::Pack(key) => {
-                    let p: PackBucketPayload = read_kv_record(kv, key).await?;
-                    Ok(KvLoadedRecord::Pack(p))
-                }
-                KvLoadJob::Subj(stripe, key) => {
-                    let p: SubjStripePayload = read_kv_record(kv, key).await?;
-                    Ok(KvLoadedRecord::Subj(stripe, p))
-                }
-                KvLoadJob::Tile(tile_id, key) => {
-                    let desc: SuperTileDescriptor = read_kv_record(kv, key).await?;
-                    Ok(KvLoadedRecord::Tile(tile_id, desc))
-                }
-                KvLoadJob::Vec(stripe, key) => {
-                    let rec: StripeVectorRecord = read_kv_record(kv, key).await?;
-                    Ok(KvLoadedRecord::Vec(stripe, rec))
-                }
-                KvLoadJob::Ann(window, key) => {
-                    let rec: AnnotationTableRef = read_kv_record(kv, key).await?;
-                    Ok(KvLoadedRecord::Ann(window, rec))
-                }
-            }
-        })
-        .await?;
-
         let mut out = Self::default();
-        for item in loaded {
-            match item {
-                KvLoadedRecord::Cs(p) => out.callsets.extend(p.entries),
-                KvLoadedRecord::Pack(p) => out.blob_packs.extend(p.entries),
-                KvLoadedRecord::Subj(stripe, p) => {
-                    if !p.entries.is_empty() {
-                        out.karyotypes.insert(stripe, p.entries);
-                    }
-                }
-                KvLoadedRecord::Tile(tile_id, desc) => {
-                    out.super_tiles.insert(tile_id, desc);
-                }
-                KvLoadedRecord::Vec(stripe, rec) => {
-                    out.stripe_vectors.insert(stripe, rec);
-                }
-                KvLoadedRecord::Ann(window, rec) => {
-                    out.annotations.insert(window, rec);
-                }
+        for group in jobs.chunks(PAGES_AT_ONCE) {
+            let raw = run_bounded(group, MAX_CONCURRENT_IO, |&job| async move {
+                Ok((job, read_kv_page(kv, job.key()).await?))
+            })
+            .await?;
+            let loaded: Vec<KvLoadedRecord> = raw
+                .into_par_iter()
+                .map(|(job, raw)| job.decode(&raw))
+                .collect::<Result<_, _>>()?;
+            for item in loaded {
+                out.insert_loaded(item);
             }
         }
         if include_cs_and_pack {
             out.rebuild_subject_index();
         }
         Ok(out)
+    }
+
+    fn insert_loaded(&mut self, item: KvLoadedRecord) {
+        match item {
+            KvLoadedRecord::Cs(p) => self.callsets.extend(p.entries),
+            KvLoadedRecord::Pack(p) => self.blob_packs.extend(p.entries),
+            KvLoadedRecord::Subj(stripe, p) => {
+                if !p.entries.is_empty() {
+                    self.karyotypes.insert(stripe, p.entries);
+                }
+            }
+            KvLoadedRecord::Tile(tile_id, desc) => {
+                self.super_tiles.insert(tile_id, desc);
+            }
+            KvLoadedRecord::Vec(stripe, rec) => {
+                self.stripe_vectors.insert(stripe, rec);
+            }
+            KvLoadedRecord::Ann(window, rec) => {
+                self.annotations.insert(window, rec);
+            }
+        }
     }
 
     /// Persists all dirty partition pages as immutable content-addressed KV records (`PutMode::Create`,
@@ -370,13 +383,12 @@ async fn write_kv_page<K: CatalogKvStore>(
     }
 }
 
-async fn read_kv_record<K: CatalogKvStore, T: DeserializeOwned>(
-    kv: &K,
-    key: &str,
-) -> Result<T, CoreError> {
-    let raw = kv
-        .get(key)
-        .await?
-        .ok_or_else(|| CoreError::NotFound(format!("catalog KV partition {key}")))?;
-    decode_json_frame(MAGIC_KV_PARTITION_V1, &raw.value)
+async fn read_kv_page<K: CatalogKvStore>(kv: &K, key: &str) -> Result<Bytes, CoreError> {
+    let page = kv.get(key).await?;
+    let page = page.ok_or_else(|| CoreError::NotFound(format!("catalog KV partition {key}")))?;
+    Ok(page.value)
+}
+
+fn decode_page<T: DeserializeOwned>(raw: &[u8]) -> Result<T, CoreError> {
+    decode_json_frame(MAGIC_KV_PARTITION_V1, raw)
 }
