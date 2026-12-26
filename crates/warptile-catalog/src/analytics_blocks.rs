@@ -5,7 +5,7 @@
     reason = "these functions must become a part of the vectorised caller"
 )]
 
-use fearless_simd::{Level, Simd as _, dispatch};
+use fearless_simd::{Level, Simd, SimdBase as _, SimdFrom as _, dispatch, f64x8};
 
 /// Subjects in a block.
 pub(crate) const LANES: usize = 32;
@@ -20,22 +20,72 @@ pub(crate) fn vectorised<R>(task: impl FnOnce() -> R) -> R {
     ))
 }
 
-/// Predictors of up to [`LANES`] subjects by column. Lanes without a subject are 0, so that they add
-/// nothing to any sum.
-pub(crate) struct Block(Vec<Lanes>);
+/// The same for a call that takes the vector instructions as its first argument.
+macro_rules! with_vectors {
+    ($simd:ident => $task:expr) => {
+        fearless_simd::dispatch!(fearless_simd::Level::new(), $simd => {
+            fearless_simd::Simd::vectorize($simd, #[inline(always)] || $task)
+        })
+    };
+}
+pub(crate) use with_vectors;
+
+/// Subjects per vector, and values per tile of a matrix.
+const VECTOR: usize = 8;
+const TILE: usize = 4;
+type Values = [f64; VECTOR];
+/// Four predictors of eight subjects.
+type Step = [Values; TILE];
+
+/// Predictors of up to [`LANES`] subjects. Lanes without a subject are 0, so that they add nothing to
+/// any sum, and so are predictors beyond the last.
+pub(crate) struct Block {
+    /// Four predictors after the other, with the subjects in steps of eight.
+    groups: Vec<[Step; LANES / VECTOR]>,
+}
+
+/// Sums of `weight * x x'`, not yet added up over the subjects of a vector.
+pub(crate) struct Squares(Vec<[[Values; TILE]; TILE]>);
+
+impl Squares {
+    pub(crate) fn new(width: usize) -> Self {
+        let groups = width.div_ceil(TILE);
+        let tiles = groups.saturating_mul(groups.saturating_add(1)) / 2;
+        Self(vec![[[[0.0; VECTOR]; TILE]; TILE]; tiles])
+    }
+
+    /// Adds the sums to a symmetric matrix given by its lower rows.
+    pub(crate) fn add_to(&self, lines: &mut [Vec<f64>]) {
+        let mut tiles = self.0.iter();
+        for (nth, group) in lines.chunks_mut(TILE).enumerate() {
+            for (part, tile) in tiles.by_ref().take(nth.saturating_add(1)).enumerate() {
+                for (line, sums) in group.iter_mut().zip(tile) {
+                    let line = line.iter_mut().skip(part.saturating_mul(TILE));
+                    for (value, sums) in line.zip(sums) {
+                        *value += sums.iter().sum::<f64>();
+                    }
+                }
+            }
+        }
+    }
+}
 
 impl Block {
     /// From the rows of the subjects, each with `width` predictors.
     pub(crate) fn new(rows: &[f64], width: usize) -> Self {
-        let mut columns = vec![[0.0; LANES]; width];
+        let empty = [[[0.0; VECTOR]; TILE]; LANES / VECTOR];
+        let mut groups = vec![empty; width.div_ceil(TILE)];
         for (lane, row) in rows.chunks_exact(width.max(1)).enumerate() {
-            for (column, x) in columns.iter_mut().zip(row) {
-                if let Some(value) = column.get_mut(lane) {
-                    *value = *x;
+            for (group, x) in groups.iter_mut().zip(row.chunks(TILE)) {
+                let step = group.get_mut(lane / VECTOR);
+                for (values, x) in step.into_iter().flatten().zip(x) {
+                    if let Some(value) = values.get_mut(lane % VECTOR) {
+                        *value = *x;
+                    }
                 }
             }
         }
-        Self(columns)
+        Self { groups }
     }
 
     /// Blocks of all subjects.
@@ -46,46 +96,108 @@ impl Block {
 
     /// `x' b` per subject.
     #[inline(always)]
-    pub(crate) fn linear(&self, coefficients: &[f64]) -> Lanes {
+    pub(crate) fn linear<S: Simd>(&self, simd: S, coefficients: &[f64]) -> Lanes {
         let mut out = [0.0; LANES];
-        for (column, b) in self.0.iter().zip(coefficients) {
-            add_scaled(&mut out, *b, column);
+        let sums = self.sums(simd, coefficients);
+        for (out, sum) in out.as_chunks_mut::<VECTOR>().0.iter_mut().zip(sums) {
+            *out = sum.into();
         }
         out
     }
 
+    #[inline(always)]
+    fn sums<S: Simd>(&self, simd: S, coefficients: &[f64]) -> [f64x8<S>; LANES / VECTOR] {
+        let mut sums = [f64x8::splat(simd, 0.0); LANES / VECTOR];
+        for (group, b) in self.groups.iter().zip(coefficients.chunks(TILE)) {
+            for (sum, step) in sums.iter_mut().zip(group) {
+                for (x, b) in step.iter().zip(b) {
+                    *sum += f64x8::simd_from(simd, *x) * *b;
+                }
+            }
+        }
+        sums
+    }
+
     /// Adds `value * x` of every subject to `sums`.
     #[inline(always)]
-    pub(crate) fn add_products(&self, values: &Lanes, sums: &mut [f64]) {
-        for (column, sum) in self.0.iter().zip(sums) {
-            *sum += dot(column, values);
+    pub(crate) fn add_products<S: Simd>(&self, simd: S, values: &Lanes, sums: &mut [f64]) {
+        for (group, sums) in self.groups.iter().zip(sums.chunks_mut(TILE)) {
+            let mut products = [f64x8::splat(simd, 0.0); TILE];
+            for (step, values) in group.iter().zip(values.as_chunks::<VECTOR>().0) {
+                let values = f64x8::simd_from(simd, *values);
+                for (product, x) in products.iter_mut().zip(step) {
+                    *product += f64x8::simd_from(simd, *x) * values;
+                }
+            }
+            for (sum, product) in sums.iter_mut().zip(products) {
+                let product: Values = product.into();
+                *sum += product.iter().sum::<f64>();
+            }
         }
     }
 
-    /// Adds `weight * x x'` of every subject to a symmetric matrix given by its lower rows.
+    /// Adds `weight * x x'` of every subject.
     #[inline(always)]
-    pub(crate) fn add_squares(&self, weights: &Lanes, lines: &mut [Vec<f64>]) {
-        for (column, line) in self.0.iter().zip(lines) {
-            let weighted = times(column, weights);
-            for (other, sum) in self.0.iter().zip(line) {
-                *sum += dot(&weighted, other);
+    pub(crate) fn add_squares<S: Simd>(&self, simd: S, weights: &Lanes, squares: &mut Squares) {
+        let mut tiles = squares.0.iter_mut();
+        for (nth, group) in self.groups.iter().enumerate() {
+            let mut weighted = [[f64x8::splat(simd, 0.0); TILE]; LANES / VECTOR];
+            let weights = weights.as_chunks::<VECTOR>().0;
+            for ((out, step), weights) in weighted.iter_mut().zip(group).zip(weights) {
+                let weights = f64x8::simd_from(simd, *weights);
+                for (out, x) in out.iter_mut().zip(step) {
+                    *out = f64x8::simd_from(simd, *x) * weights;
+                }
+            }
+            let others = self.groups.iter().take(nth.saturating_add(1));
+            // A tile has as many sums as the processor adds while it waits for the first.
+            for (other, tile) in others.zip(tiles.by_ref()) {
+                let mut sums = [[f64x8::splat(simd, 0.0); TILE]; TILE];
+                for (sums, start) in sums.iter_mut().zip(&*tile) {
+                    for (sum, start) in sums.iter_mut().zip(start) {
+                        *sum = f64x8::simd_from(simd, *start);
+                    }
+                }
+                for (weighted, step) in weighted.iter().zip(other) {
+                    let mut x = [f64x8::splat(simd, 0.0); TILE];
+                    for (x, values) in x.iter_mut().zip(step) {
+                        *x = f64x8::simd_from(simd, *values);
+                    }
+                    for (sums, weighted) in sums.iter_mut().zip(weighted) {
+                        for (sum, x) in sums.iter_mut().zip(&x) {
+                            *sum += *weighted * *x;
+                        }
+                    }
+                }
+                for (out, sums) in tile.iter_mut().zip(sums) {
+                    for (out, sum) in out.iter_mut().zip(sums) {
+                        *out = sum.into();
+                    }
+                }
             }
         }
     }
 
     /// `x' A x` per subject for a symmetric `A` given by its lower rows.
     #[inline(always)]
-    pub(crate) fn quadratic_form(&self, matrix: &[Vec<f64>]) -> Lanes {
-        let mut out = [0.0; LANES];
-        for (line, column) in matrix.iter().zip(&self.0) {
-            let Some((diagonal, before)) = line.split_last() else {
-                continue;
-            };
-            let mut row = self.linear(before);
-            for (value, x) in row.iter_mut().zip(column) {
-                *value = (2.0 * *value + diagonal * x) * x;
+    pub(crate) fn quadratic_form<S: Simd>(&self, simd: S, matrix: &[Vec<f64>]) -> Lanes {
+        let mut sums = [f64x8::splat(simd, 0.0); LANES / VECTOR];
+        for (group, lines) in self.groups.iter().zip(matrix.chunks(TILE)) {
+            for (nth, line) in lines.iter().enumerate() {
+                let Some((diagonal, before)) = line.split_last() else {
+                    continue;
+                };
+                let row = self.sums(simd, before);
+                for ((sum, row), step) in sums.iter_mut().zip(row).zip(group) {
+                    let Some(x) = step.get(nth) else { continue };
+                    let x = f64x8::simd_from(simd, *x);
+                    *sum += (row * 2.0 + x * *diagonal) * x;
+                }
             }
-            add_scaled(&mut out, 1.0, &row);
+        }
+        let mut out = [0.0; LANES];
+        for (out, sum) in out.as_chunks_mut::<VECTOR>().0.iter_mut().zip(sums) {
+            *out = sum.into();
         }
         out
     }
@@ -100,36 +212,62 @@ pub(crate) fn times(a: &Lanes, b: &Lanes) -> Lanes {
     out
 }
 
-#[inline(always)]
-fn add_scaled(sums: &mut Lanes, scale: f64, values: &Lanes) {
-    for (sum, value) in sums.iter_mut().zip(values) {
-        *sum += scale * value;
-    }
-}
-
-/// Sums every eighth lane separately, which lets the compiler use vector instructions.
-#[inline(always)]
-fn dot(a: &Lanes, b: &Lanes) -> f64 {
-    let mut sums = [0.0; 8];
-    for (a, b) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
-        for ((sum, a), b) in sums.iter_mut().zip(a).zip(b) {
-            *sum += a * b;
+/// Taylor coefficients of the exponential function, from the 13th to the first.
+const EXPONENTIAL: [f64; 13] = {
+    let mut out = [1.0; 13];
+    let (mut n, mut factorial) = (1, 1.0);
+    let mut count = 1.0;
+    while n <= 13 {
+        factorial *= count;
+        #[allow(clippy::indexing_slicing, reason = "evaluated by the compiler")]
+        {
+            out[13 - n] = 1.0 / factorial;
         }
+        count += 1.0;
+        n += 1;
     }
-    sums.iter().sum()
+    out
+};
+
+/// `exp(x)` for `x` of at most 0, with an error of about one unit in the last place. Below -700 it is
+/// `exp(-700)`.
+#[inline(always)]
+fn exponential<S: Simd>(simd: S, x: f64x8<S>) -> f64x8<S> {
+    // Adding this moves the integer part to the lowest bits.
+    const SHIFT: f64 = 6_755_399_441_055_744.0;
+    // ln 2 in two parts, the first of which has zeros at the end.
+    const LN_2: [f64; 2] = [6.931_471_803_691_238e-1, 1.908_214_929_270_587_7e-10];
+    let x = x.max(f64x8::splat(simd, -700.0));
+    let shifted = x * std::f64::consts::LOG2_E + SHIFT;
+    let whole = shifted - SHIFT;
+    let rest = x - whole * LN_2[0] - whole * LN_2[1];
+    let mut sum = f64x8::splat(simd, 0.0);
+    for coefficient in EXPONENTIAL {
+        sum = sum * rest + coefficient;
+    }
+    let mut power: Values = shifted.into();
+    for power in &mut power {
+        *power = f64::from_bits(power.to_bits().wrapping_add(1023) << 52);
+    }
+    let power = f64x8::simd_from(simd, power);
+    sum * rest * power + power
 }
 
 /// Probabilities at linear predictors, and the sum of `ln(1 + exp(x))` over them.
 #[inline(always)]
-pub(crate) fn logistic(eta: &Lanes) -> (Lanes, f64) {
+pub(crate) fn logistic<S: Simd>(simd: S, eta: &Lanes) -> (Lanes, f64) {
     let mut mu = [0.0; LANES];
     let (mut positive, mut product) = (0.0, 1.0);
-    for (mu, eta) in mu.iter_mut().zip(eta) {
-        let small = (-eta.abs()).exp();
-        *mu = if *eta >= 0.0 { 1.0 } else { small } / (1.0 + small);
-        positive += eta.max(0.0);
-        // Every factor is at most 2.
-        product *= 1.0 + small;
+    let vectors = mu.as_chunks_mut::<VECTOR>().0.iter_mut();
+    for (mu, eta) in vectors.zip(eta.as_chunks::<VECTOR>().0) {
+        let size = f64x8::simd_from(simd, eta.map(|eta| -eta.abs()));
+        let small: Values = exponential(simd, size).into();
+        for ((mu, eta), small) in mu.iter_mut().zip(eta).zip(small) {
+            *mu = if *eta >= 0.0 { 1.0 } else { small } / (1.0 + small);
+            positive += eta.max(0.0);
+            // Every factor is at most 2.
+            product *= 1.0 + small;
+        }
     }
     (mu, positive + product.ln())
 }
@@ -143,23 +281,33 @@ mod tests {
 
     #[test]
     fn sums_equal_those_by_subject() {
-        let width = 3;
+        let width = 6;
         let value = |i: u32| f64::from(i * 37 % 101) / 25.0 - 2.0;
-        let rows: Vec<f64> = (0..35 * 3).map(value).collect();
+        let rows: Vec<f64> = (0..35 * 6).map(value).collect();
         let weights: Vec<f64> = (0..35).map(|i| value(i + 7)).collect();
-        let matrix = vec![vec![2.0], vec![0.5, 3.0], vec![-1.0, 0.25, 4.0]];
-        let b = [0.5, -1.5, 0.75];
-        let mut squares: Vec<Vec<f64>> = (1..=3).map(|n| vec![0.0; n]).collect();
-        let mut products = vec![0.0; 3];
+        let matrix: Vec<Vec<f64>> = (1..=6)
+            .map(|n| {
+                (1..=n)
+                    .map(|i| if i == n { 4.0 } else { value(n * i) / 4.0 })
+                    .collect()
+            })
+            .collect();
+        let b = [0.5, -1.5, 0.75, 0.25, -0.125, 1.0];
+        let mut squares: Vec<Vec<f64>> = (1..=6).map(|n| vec![0.0; n]).collect();
+        let mut products = vec![0.0; 6];
         let (mut expected_squares, mut expected_products) = (squares.clone(), products.clone());
         for (rows, weights) in rows.chunks(LANES * width).zip(weights.chunks(LANES)) {
             let block = Block::new(rows, width);
             let mut lanes = [9.0; LANES];
             lanes[..weights.len()].copy_from_slice(weights);
-            block.add_squares(&lanes, &mut squares);
-            block.add_products(&lanes, &mut products);
-            let (linear, form) = (block.linear(&b), block.quadratic_form(&matrix));
-            let (mu, sum) = logistic(&linear);
+            let mut sums = Squares::new(width);
+            let (linear, form, (mu, sum)) = with_vectors!(simd => {
+                block.add_squares(simd, &lanes, &mut sums);
+                block.add_products(simd, &lanes, &mut products);
+                let linear = block.linear(simd, &b);
+                (linear, block.quadratic_form(simd, &matrix), logistic(simd, &linear))
+            });
+            sums.add_to(&mut squares);
             let mut expected_sum = 0.0;
             for (lane, row) in rows.chunks(width).enumerate() {
                 let eta = analytics_linalg::dot(row, &b);
@@ -184,6 +332,17 @@ mod tests {
         let all = squares.iter().flatten().chain(&products);
         for (a, b) in all.zip(expected_squares.iter().flatten().chain(&expected_products)) {
             assert!((a - b).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn exponentials_are_those_of_the_standard_library() {
+        for nth in 0..200_000_u32 {
+            let x = -f64::from(nth) * 0.003_517;
+            let values: Values =
+                with_vectors!(simd => exponential(simd, f64x8::splat(simd, x)).into());
+            let expected = x.max(-700.0).exp();
+            assert!((values[3] / expected - 1.0).abs() < 5e-16, "{x}");
         }
     }
 }

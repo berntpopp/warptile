@@ -42,10 +42,13 @@ pub enum Layout {
 /// Sites returned as JSON when no file is written.
 const PREVIEW_LIMIT: usize = 50;
 
-/// Windows evaluated between two writes, per worker thread, for one trait and at least. They bound
-/// the rows held in memory, which grow with the number of traits.
-const WINDOWS_PER_THREAD: usize = 16;
+/// Windows evaluated between two writes, per worker thread, at first and at least and most. The
+/// threads wait for the last of them, so that there should be many.
+const FIRST_WINDOWS_PER_THREAD: usize = 4;
 const MIN_WINDOWS_PER_THREAD: usize = 2;
+const MAX_WINDOWS_PER_THREAD: usize = 256;
+/// Bytes of rows between two writes. They depend on the sites per window and on the traits.
+const ROWS_BETWEEN_WRITES: usize = 16 << 20;
 
 /// What [`test_region`] found.
 #[derive(Default)]
@@ -90,10 +93,13 @@ pub fn test_region(
     let contigs = meta.contigs.clone();
     let mut labels = meta.region_sites()?;
     let windows = engine.gwas_windows(region);
-    let per_thread = WINDOWS_PER_THREAD
-        .div_ceil(traits.len().max(1))
-        .max(MIN_WINDOWS_PER_THREAD);
-    let batch = rayon::current_num_threads().saturating_mul(per_thread);
+    let threads = rayon::current_num_threads();
+    let [mut size, min, max] = [
+        FIRST_WINDOWS_PER_THREAD,
+        MIN_WINDOWS_PER_THREAD,
+        MAX_WINDOWS_PER_THREAD,
+    ]
+    .map(|windows| threads.saturating_mul(windows).max(1));
     let mut output = GwasOutput::default();
     let mut unwritten = vec![Part {
         text: match layout {
@@ -103,7 +109,10 @@ pub fn test_region(
         },
         ..Part::default()
     }];
-    for windows in windows.chunks(batch.max(1)) {
+    let mut left = windows.as_slice();
+    while !left.is_empty() {
+        let (windows, later) = left.split_at(size.min(left.len()));
+        left = later;
         let (Some(&first), Some(&last)) = (windows.first(), windows.last()) else {
             continue;
         };
@@ -140,6 +149,12 @@ pub fn test_region(
         );
         written?;
         unwritten = parts?;
+        let rows: usize = unwritten.iter().map(|part| part.text.len()).sum();
+        if rows > ROWS_BETWEEN_WRITES {
+            size = (size / 2).max(min);
+        } else if rows < ROWS_BETWEEN_WRITES / 2 {
+            size = size.saturating_mul(2).min(max);
+        }
         for part in &mut unwritten {
             output.sites = output.sites.saturating_add(part.sites);
             output.written = output.written.saturating_add(part.written);

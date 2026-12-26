@@ -8,7 +8,9 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use crate::analytics_blocks::{self, Block, LANES, vectorised};
+use fearless_simd::Simd;
+
+use crate::analytics_blocks::{self, Block, LANES, Squares, with_vectors};
 use crate::analytics_firth::{logistic, softplus};
 use crate::analytics_linalg::{
     cholesky, dot, inverse_from_factor, quadratic_form, solve_lower, solve_lower_transposed,
@@ -133,15 +135,13 @@ impl Null {
         blocks: &[Block],
         excluded: &[u32],
     ) -> Option<Self> {
-        vectorised(
-            #[inline(always)]
-            || self.without_with(y, rows, blocks, excluded),
-        )
+        with_vectors!(simd => self.without_with(simd, y, rows, blocks, excluded))
     }
 
     #[inline(always)]
-    fn without_with(
+    fn without_with<S: Simd>(
         &self,
+        simd: S,
         y: &[f64],
         rows: &[f64],
         blocks: &[Block],
@@ -190,7 +190,7 @@ impl Null {
                 *coefficient += step;
             }
             if last {
-                out.shift(y, blocks, &step);
+                out.shift(simd, y, blocks, &step);
                 break;
             }
             gradient.fill(0.0);
@@ -198,8 +198,8 @@ impl Null {
             let values = values.zip(out.residual.chunks_mut(LANES));
             let values = values.zip(out.weight.chunks_mut(LANES));
             for (block, (((eta, y), residual), weight)) in blocks.iter().zip(values) {
-                let linear = block.linear(&out.coefficients);
-                let (mu, _) = analytics_blocks::logistic(&linear);
+                let linear = block.linear(simd, &out.coefficients);
+                let (mu, _) = analytics_blocks::logistic(simd, &linear);
                 let mut slopes = [0.0; LANES];
                 let subjects = eta.iter_mut().zip(y).zip(residual.iter_mut().zip(weight));
                 let lanes = linear.iter().zip(&mu).zip(&mut slopes);
@@ -209,26 +209,28 @@ impl Null {
                         *slope = *residual;
                     }
                 }
-                block.add_products(&slopes, &mut gradient);
+                block.add_products(simd, &slopes, &mut gradient);
             }
         }
         for line in &mut out.information {
             line.fill(0.0);
         }
+        let mut squares = Squares::new(width);
         for (block, weight) in blocks.iter().zip(out.weight.chunks(LANES)) {
             let mut weights = [0.0; LANES];
             for (to, from) in weights.iter_mut().zip(weight) {
                 *to = *from;
             }
-            block.add_squares(&weights, &mut out.information);
+            block.add_squares(simd, &weights, &mut squares);
         }
+        squares.add_to(&mut out.information);
         out.lower = cholesky(&out.information, smallest(&out))?;
         Some(out)
     }
 
     /// Changes the values per subject for a tiny `step` of the coefficients.
     #[inline(always)]
-    fn shift(&mut self, y: &[f64], blocks: &[Block], step: &[f64]) {
+    fn shift<S: Simd>(&mut self, simd: S, y: &[f64], blocks: &[Block], step: &[f64]) {
         let values = self.eta.chunks_mut(LANES).zip(y.chunks(LANES));
         let values = values.zip(
             self.residual
@@ -237,7 +239,7 @@ impl Null {
         );
         for (block, ((eta, y), (residual, weight))) in blocks.iter().zip(values) {
             let subjects = eta.iter_mut().zip(y).zip(residual.iter_mut().zip(weight));
-            for (((eta, y), (residual, weight)), change) in subjects.zip(block.linear(step)) {
+            for (((eta, y), (residual, weight)), change) in subjects.zip(block.linear(simd, step)) {
                 if eta.is_nan() {
                     continue;
                 }
