@@ -3,6 +3,8 @@
 use std::io::{ErrorKind, Write as _};
 use std::process::ExitCode;
 
+/// Columns of a terminal, assumed because the standard library does not tell them.
+pub const LINE_WIDTH: usize = 100;
 /// Space between columns.
 const GAP: usize = 2;
 
@@ -42,7 +44,7 @@ fn text_width(text: &str) -> usize {
 }
 
 /// Width that each column needs.
-fn widths(rows: &[Vec<String>]) -> Vec<usize> {
+pub fn widths(rows: &[Vec<String>]) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
     for row in rows {
         out.resize(out.len().max(row.len()), 0);
@@ -75,6 +77,38 @@ fn pad(text: &str, to: usize, right: bool) -> String {
     }
 }
 
+/// Lays out one row in columns of the given `widths`; the last cell, given as words, follows in as
+/// many lines as it needs.
+pub fn wrapped(cells: &[String], widths: &[usize], words: &[String]) -> String {
+    let mut line: String = cells
+        .iter()
+        .zip(widths)
+        .map(|(text, width)| pad(text, width.saturating_add(GAP), false))
+        .collect();
+    let indent = text_width(&line);
+    let mut out = String::new();
+    let mut empty = true;
+    for word in words {
+        let needed = text_width(&line)
+            .saturating_add(text_width(word))
+            .saturating_add(1);
+        if !empty && needed > LINE_WIDTH {
+            out.push_str(line.trim_end());
+            out.push('\n');
+            line = " ".repeat(indent);
+            empty = true;
+        }
+        if !empty {
+            line.push(' ');
+        }
+        line.push_str(word);
+        empty = false;
+    }
+    out.push_str(line.trim_end());
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +122,20 @@ mod tests {
         let rows = [row(&["NAME", "N"]), row(&["Zoë", "12"]), row(&["b", "1"])];
         assert_eq!(aligned(&rows, &[1]), "NAME   N\nZoë   12\nb      1\n");
         assert_eq!(aligned(&rows, &[]), "NAME  N\nZoë   12\nb     1\n");
+    }
+
+    #[test]
+    fn long_cells_continue_below_themselves() {
+        let words = vec!["x".repeat(40); 3];
+        let text = wrapped(&row(&["a"]), &[3], &words);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.len() <= LINE_WIDTH));
+        assert_eq!(
+            lines.get(1).copied(),
+            Some(format!("     {}", "x".repeat(40)).as_str())
+        );
+        assert_eq!(wrapped(&row(&["a"]), &[3], &[]), "a\n");
     }
 
     #[test]

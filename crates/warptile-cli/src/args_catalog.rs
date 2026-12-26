@@ -1,4 +1,4 @@
-//! Arguments of the commands about what a store holds: `replace`, `callsets` and `regions`.
+//! Arguments of the commands about what a store holds: `replace`, `callsets`, `fields` and `regions`.
 
 use std::path::PathBuf;
 
@@ -55,6 +55,23 @@ pub struct CallsetsArgs {
     pub out: Option<PathBuf>,
     /// Print `JSON` instead of a table.
     #[arg(long, conflicts_with = "out")]
+    pub json: bool,
+}
+
+/// Arguments for `warptile fields`.
+#[derive(Debug, Args)]
+pub struct FieldsArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// Show the field of this name in full, or else the names and values with this text in them,
+    /// such as `missense`.
+    pub name: Option<String>,
+    /// Read the annotations in full and add how often each value occurs and the range of numbers.
+    #[arg(long)]
+    pub stats: bool,
+    /// Print `JSON` instead of a table.
+    #[arg(long)]
     pub json: bool,
 }
 

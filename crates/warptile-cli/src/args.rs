@@ -9,7 +9,7 @@ use warptile_core::{
 };
 
 use crate::args_annotate::AnnotateArgs;
-use crate::args_catalog::{CallsetsArgs, RegionsArgs, ReplaceArgs};
+use crate::args_catalog::{CallsetsArgs, FieldsArgs, RegionsArgs, ReplaceArgs};
 use crate::args_filter::FilterArgs;
 
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
@@ -61,6 +61,8 @@ pub enum Command {
     Gwas(crate::args_analytics::GwasArgs),
     /// Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics.
     Samples(crate::args_analytics::SamplesArgs),
+    /// Show what filters can refer to in this store: fields, their values, groups and region sets.
+    Fields(FieldsArgs),
     /// List the callsets: person, technology, status, and the file each was read from.
     Callsets(CallsetsArgs),
     /// Add, remove or print the sequencing depth of samples or the target regions of capture kits.
