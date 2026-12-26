@@ -1,0 +1,248 @@
+# Valid expressions, one per line. `;;` begins an option and is not part of the language:
+#   ;; group NAME=EXPR        passed as --group
+#   ;; define NAME=EXPR       passed as --define
+#   ;; definitions FILE       passed as --definitions
+#   ;; unclear READING        the specification leaves this open, see `oracle.py --readings`
+
+# Site fields
+chrom == chr1
+chrom == 1 and pos <= 1100000
+chrom != X
+chrom in (X, chrY)
+chrom not in (chr1, chrX, "chrM")
+chrom == chrM and ref == A
+ref in (A, C) and alt == T
+alt != G and type == snv
+pos >= 1000000 and pos < 1010000
+1000000 <= pos < 1200000
+1200000 > pos >= 1000000
+type == ins
+type in (del, mnv)
+type == complex or type == symbolic
+type != snv
+not type == snv
+type not in (snv, ins, del)
+
+# Counts of the store
+ac == 0
+ac == 1 and an >= 60
+an == 0
+missing(af)
+af == 0
+af < 0.05
+0.01 <= af < 0.05
+0.05 > af > 0
+rare(af, 0.02)
+not af >= 0.02
+not (af >= 0.02)
+carriers >= 3 and hets == 3
+carriers == 5
+hets >= 2 and homs == 0
+homs > 0 and hets < 2
+hwe < 0.05
+hwe >= 0.001 and af > 0.1
+missing(hwe) and an > 0
+not hwe < 0.2
+
+# Annotation
+gene == PKD1
+gene == PKD2 or gene == "HNF1B"
+gene != PKD1
+gene in (PKD1, PKD2, HLA-A, 7SK, "RP11-34P13.7", MT-ND1)
+gene not in (PKD1, PKD2)
+gene in @genes.txt
+gene not in @genes.txt
+gene_id == ENSG00000000003
+gene_id in @ids.txt
+missing(gene)
+not missing(gene_id) and missing(gene) ;; unclear symbol
+impact == HIGH
+impact >= MODERATE
+impact < LOW
+impact != MODIFIER
+LOW <= impact <= MODERATE
+HIGH > impact > MODIFIER
+impact in (HIGH, MODIFIER)
+missing(impact)
+lof == HC
+lof >= LC
+lof < HC
+lof != HC
+missing(lof) and impact == HIGH
+not lof == HC
+effect == missense_variant
+effect != missense_variant
+effect in (stop_gained, frameshift_variant, splice_donor_variant)
+effect not in (intron_variant, synonymous_variant)
+effect == splice_region_variant and effect == intron_variant
+effect == intergenic_variant ;; unclear no-gene-entry
+missing(effect)
+CADD_PHRED >= 25
+CADD_PHRED > 25
+CADD_PHRED == 25
+25 <= CADD_PHRED < 30
+missing(CADD_PHRED)
+gnomADe_AF < 0.001
+gnomADe_AF <= 0.001
+gnomADe_AF == 0.001
+gnomADe_AF in (0.001, 0.01, 0.25)
+gnomADe_AF >= 1e-3
+rare(gnomADe_AF, 0.001)
+rare(gnomADe_AF, 3.2e-5)
+not rare(gnomADe_AF, 0.001)
+not gnomADe_AF < 0.001
+REVEL >= 0.5 and impact == MODERATE ;; unclear numbers
+REVEL < 0.3 ;; unclear numbers
+missing(REVEL) and effect == missense_variant ;; unclear numbers
+`GERP++_RS` > 2
+`GERP++_RS` < -2.5
+-12.3 <= `GERP++_RS` < 0
+`gnomADe_AF` < 0.01
+CLIN_SIG == pathogenic
+CLIN_SIG in (pathogenic, likely_pathogenic) and not CLIN_SIG == benign
+CLIN_SIG != benign
+missing(CLIN_SIG) and impact == HIGH
+
+# One gene at a time
+gene == PKD1 and impact == HIGH
+gene == PKD1 and gene == PKD2 # never one gene
+gene != PKD1 and impact == HIGH
+impact == HIGH and lof != HC
+impact == HIGH and impact == MODIFIER
+impact == MODIFIER and missing(gene) ;; unclear no-gene-entry
+
+# Missing values and precedence
+CADD_PHRED >= 20 or impact == HIGH
+CADD_PHRED >= 20 and impact == HIGH
+not (CADD_PHRED >= 20 and impact == HIGH)
+not (CADD_PHRED >= 20 or impact == HIGH)
+not CADD_PHRED >= 20 or impact == HIGH
+gnomADe_AF < 0.001 or gnomADe_AF >= 0.001
+missing(CADD_PHRED) or CADD_PHRED > 20 and af < 0.05
+(missing(CADD_PHRED) or CADD_PHRED > 20) and af < 0.05
+not missing(gnomADe_AF) and not (gnomADe_AF < 0.01)
+((af < 0.1)) and (not (missing(lof)))
+af < 0.05 # a comment and ( more
+
+# Samples
+count(everyone, carrier) == 1
+count(everyone, carrier) != 1
+count(cases, het) >= 2 and none(controls, carrier)
+count(cases, carrier) > 3 and count(controls, carrier) <= 1
+any(cases, hom)
+none(cases, hom)
+all(controls, noncarrier)
+not all(controls, noncarrier)
+none(controls, carrier) and not all(controls, noncarrier)
+all(everyone, called)
+count(everyone, nocall) >= 10
+count(everyone, called and not carrier) >= 40
+count(everyone, het or hom) == 2
+count(everyone, not called) == 0
+any("S03", het)
+any("EX-1", carrier) and none("S01", carrier)
+any('S10', carrier and gq >= 20) or af < 0.02 ;; define unused=af < 0.1
+count(batch == 3, het) >= 1
+count(batch in (1, 2), carrier) >= 2
+count(batch not in (1, 2), carrier) >= 2
+count(batch != 3, carrier) == 0
+count(1 <= batch < 3, carrier) >= 1
+count(mean_depth >= 31.2, carrier) >= 3
+count(kit == v8, hom) > 0 and count(kit != v8, hom) == 0
+any(status == case, hom)
+count(old, carrier) >= 1 ;; group old=batch == 1 or batch == 2 and kit == v6
+count(known, nocall) > 5 ;; group known=not missing(batch) and not (kit == v6)
+any(parents, hom) ;; group parents=role in (father, mother)
+
+# Quality, FILTER and rules on them
+any(cases, carrier and gq >= 20)
+none(cases, carrier and gq < 20)
+count(everyone, het and gq >= 30) >= 2
+count(everyone, carrier and not (gq < 20)) >= 2
+count(everyone, carrier and 20 <= gq < 40) >= 1
+all(everyone, noncarrier or carrier and gq >= 5) and ac > 0
+all(everyone, not carrier or carrier and gq >= 10) and ac > 3
+count(everyone, carrier and gq >= 5) == 0 and ac > 0
+count(everyone, carrier and gq >= 60) >= 2
+any(everyone, carrier and pass)
+any(everyone, carrier and not pass)
+count(everyone, carrier and pass and gq >= 25) >= 2
+count(everyone, carrier and (pass or gq >= 50)) >= 2
+count(everyone, carrier and missing(gq)) >= 2 ;; unclear missing-genotype-fields
+
+# Fractions, women on Y and all
+frac(everyone, called) >= 0.95
+frac(everyone, called) == 1
+frac(everyone, called) < 0.5
+frac(cases, carrier) > 0.1 and frac(controls, carrier) <= 0.05
+chrom == Y and all(everyone, called)
+chrom == Y and count(everyone, nocall) == 0
+chrom == Y and frac(everyone, carrier) >= 0.1
+all(sex == 2, noncarrier)
+not all(sex == 2, noncarrier)
+frac(sex == 2, carrier) == 0
+none(sex == 2, carrier)
+frac(sex == 2, called) >= 0.5 or chrom == Y
+frac(everyone, called, srs-wes) >= 0.3 ;; unclear technology-size
+
+# Several technologies
+any("S03", carrier, srs-wgs) and not any("S03", carrier, srs-wes)
+any("S03", carrier, srs-wes) and not any("S03", carrier, srs-wgs)
+any("S05", carrier) and none("S05", carrier, srs-wgs)
+count(everyone, carrier, srs-wes) >= 1 and count(everyone, carrier, srs-wgs) == 0
+any("S04", carrier, srs-wgs) and any("S04", noncarrier, srs-wes)
+any("S04", noncarrier, srs-wgs) and any("S04", carrier, srs-wes)
+any("S04", nocall, srs-wgs) and any("S04", called, srs-wes)
+count(everyone, carrier and gq >= 20, srs-wes) >= 2
+count(everyone, carrier and pass, srs-wes) >= 1
+count(everyone, het, srs-wgs) > 3 and count(everyone, het, srs-wes) == 0
+any("EX-2", carrier, srs-wes)
+all("EX-1", called) and all("EX-1", called, srs-wes)
+count(everyone, nocall, srs-wes) >= 40
+
+# Coverage
+count(everyone, depth >= 10) >= 15
+frac(everyone, depth >= 10) >= 0.4
+frac(covered, depth >= 20) >= 0.5 ;; group covered=batch == 3
+any("S01", depth >= 20)
+none("S01", depth >= 10)
+any("S01", carrier and depth >= 20) and gene in @genes.txt
+any("S07", depth >= 10) and not any("S07", depth >= 20)
+all(parents, noncarrier and depth >= 20) and any("S03", het) ;; group parents=family == F1 and role != child
+count(everyone, noncarrier and depth >= 10) >= 15
+count(everyone, carrier and not (depth >= 10)) >= 1
+count(everyone, nocall and depth >= 10) >= 3
+count(everyone, carrier and gq >= 20 and depth >= 10) >= 2
+any("EX-1", depth >= 20)
+any("EX-1", depth >= 10) and any("EX-1", carrier, srs-wes)
+chrom == Y and any("S02", depth >= 10)
+all(everyone, missing(depth) or depth >= 10) ;; unclear missing-genotype-fields
+
+# Regions
+in_bed(exome_v8)
+in_bed(exome_v8, 20)
+in_bed(exome_v8, 0)
+not in_bed(exome_v8)
+in_bed(panel)
+in_bed(panel, 1)
+in_bed(@panel.bed)
+in_bed(@exome.bed, 5) and not in_bed(exome_v8)
+in_bed(panel) and type == del
+in_bed(exome_v8) and frac(everyone, depth >= 10) < 0.45
+
+# Clinical questions
+impact == HIGH and rare(gnomADe_AF, 0.001)
+gene in (PKD1, PKD2) and impact >= MODERATE and rare(gnomADe_AF, 0.001)
+af < 0.05 and count(cases, het) >= 2 and none(controls, carrier)
+effect == missense_variant and CADD_PHRED >= 25 and any("S03", carrier and gq >= 20)
+any("S03", het and gq >= 20) and all("S01", noncarrier) and all("S02", noncarrier) and ac == 1
+any("S06", het) and none("S04", carrier) and none("S05", carrier) and rare(gnomADe_AF, 0.0001)
+any("S03", hom) and any("S01", het) and any("S02", het)
+chrom == X and any(sex == 1, hom) and none(sex == 2, hom)
+chrom == X and count(men, hom) >= 1 and rare(gnomADe_AF, 0.01) ;; group men=sex == 1
+chrom == chrM and any(cases, hom) and none(controls, carrier)
+lof == HC and rare(gnomADe_AF, 0.01) and count(everyone, hom) == 0
+harmful and any(cases, solid) ;; define harmful=impact >= MODERATE and rare(gnomADe_AF, 0.001) ;; define solid=carrier and gq >= 20 and pass
+candidate and any(cases, solid) ;; definitions definitions.txt
+not harmful or kidney ;; definitions definitions.txt
+common_here and not common_there ;; define common_here=af > 0.05 ;; define common_there=gnomADe_AF > 0.01
