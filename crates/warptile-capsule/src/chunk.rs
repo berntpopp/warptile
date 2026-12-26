@@ -335,6 +335,7 @@ pub(crate) fn stitch_chunks(
         spanning_total: total_spanning,
         witness_total: total_witnesses,
         site_calls: template.site_calls.clone(),
+        keeps_phase_sets: template.keeps_phase_sets,
     };
     let sealed_meta = seal_section(ctx, METADATA_SECTION_ID, &encode_metadata(&metadata)?)?;
     let meta_section = MetadataSection {

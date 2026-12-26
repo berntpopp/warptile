@@ -258,7 +258,7 @@ fn finish_line<'a>(
 
     let format = format_str.map_or_else(
         || Ok(FormatLayout::default()),
-        |f| FormatLayout::parse(f, options.strip_cohort_info, ctx.header),
+        |f| FormatLayout::parse(f, options, ctx.header),
     )?;
     let expected = ctx.header.sample_count;
     let partition = if site.info_somatic {
@@ -576,6 +576,7 @@ fn try_fast_sample(
                 min_dp: tokens.min_dp,
                 ad: tokens.ad,
                 pl: tokens.pl,
+                all: tok,
             };
             return emit_fast_biallelic_alt(site, format, &fast, mode.options, sink);
         }

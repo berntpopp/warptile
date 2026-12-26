@@ -283,12 +283,13 @@ impl SpooledCallsets {
             mut next_chunk_ord,
         } = sample;
         if !chunks.is_empty() {
-            let mode = data.mode;
+            let (mode, keeps_phase_sets) = (data.mode, data.keeps_phase_sets);
             seal(&mut data, &mut chunks, &mut next_chunk_ord)?;
             data.mode = CapsuleMode::LosslessClinical;
             let bytes = WarpCapsuleWriter::stitch_chunks(&data, chunks, None, false)?;
             data = WarpCapsuleReader::open(&bytes, None)?.read_all()?;
             data.mode = mode;
+            data.keeps_phase_sets = keeps_phase_sets;
         }
         let capsule_bytes = self.write_capsule(&mut data, cryptor)?;
         for rec in &mut data.records {

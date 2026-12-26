@@ -96,6 +96,7 @@ fn quantized_capsules_of_every_version_decode_exactly() {
         ("v2 encrypted", golden!("group_v2_quantized_encrypted")),
     ] {
         let reader = WarpCapsuleReader::open(bytes, Some(&c)).expect(name);
+        assert!(!reader.keeps_phase_sets(), "{name}");
         let mut calls = reader.read_quantized_contig(ContigId(1)).expect(name);
         calls.extend(reader.read_quantized_contig(ContigId(24)).expect(name));
         let want: Vec<_> = source

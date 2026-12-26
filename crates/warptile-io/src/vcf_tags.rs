@@ -37,7 +37,13 @@ pub const STANDARD_INFO_KEYS: &[&str] = &["SOMATIC", "M5mC", "M5MC", "M5hmC", "M
 /// record's allele; `None` when the record's own anchor and payload already are the source form.
 #[must_use]
 pub fn source_allele(rec: &CapsuleVariantRecord) -> Option<(u32, &str, &str)> {
-    let text = rec.ext_tags.iter().find_map(|(k, v)| match v {
+    parse_source_allele(&rec.ext_tags)
+}
+
+/// Same as [`source_allele`], from the tags of the record.
+#[must_use]
+pub fn parse_source_allele(tags: &[(String, ExtTagValue)]) -> Option<(u32, &str, &str)> {
+    let text = tags.iter().find_map(|(k, v)| match v {
         ExtTagValue::Str(s) if k == TAG_SOURCE_ALLELE => Some(s.as_str()),
         _ => None,
     })?;
