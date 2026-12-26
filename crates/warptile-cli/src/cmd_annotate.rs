@@ -25,6 +25,7 @@ use crate::annotation_numbers::NumberDraft;
 use crate::annotation_source::{ImportPlan, file_entry, plan_refresh};
 use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
+use crate::cleanup::after_change;
 use crate::store_lock::acquire_write_lock;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, open_store_for_write, require_store};
@@ -62,6 +63,7 @@ pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, Core
         annotated_uids.push(encode_uid_hex(&uid));
     }
     let snapshot = engine.flush().await?;
+    after_change(&mut engine, &args.access).await;
     Ok(json!({
         "status": "annotated",
         "annotated_count": annotated_uids.len(),

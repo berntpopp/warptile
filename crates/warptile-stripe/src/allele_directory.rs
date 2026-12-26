@@ -8,6 +8,7 @@
 //! `coord_system[24] | rice: u8 | bit stream`, and per allele, in ascending position:
 //! `position - previous (Golomb-Rice) | label: 4 bits | extra`, see [`Label`].
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
@@ -150,7 +151,9 @@ impl PackedAlleles {
                 vrs_digest: digest(d)?,
             },
             Label::Snv(_) | Label::OneBaseIndel(_) => {
-                compute(self.coord, self.contig, pos_0based, label)?
+                let uid = compute(self.coord, self.contig, pos_0based, label)?;
+                note_label(&uid, label);
+                uid
             }
         };
         Some(TileAllele { uid, pos_0based })
@@ -227,19 +230,58 @@ fn one_base_ref_labels() -> impl Iterator<Item = Label> {
     snvs.map(Label::Snv).chain((0..16).map(Label::OneBaseIndel))
 }
 
+/// Labels that this thread computed or found last. A rewritten tile holds mostly alleles that were
+/// decoded just before, and finding a label takes up to 28 digests.
+const KNOWN_LABELS: usize = 8_192;
+
+thread_local! {
+    static KNOWN: RefCell<Vec<Option<(AlleleUid, Label)>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn known_slot(uid: &AlleleUid) -> usize {
+    let [a, b, ..] = uid.vrs_digest;
+    usize::from(u16::from_le_bytes([a, b])) % KNOWN_LABELS
+}
+
+/// Notes that `label` gives `uid` at the place that its sort key names.
+fn note_label(uid: &AlleleUid, label: Label) {
+    KNOWN.with_borrow_mut(|known| {
+        if known.is_empty() {
+            known.resize(KNOWN_LABELS, None);
+        }
+        if let Some(entry) = known.get_mut(known_slot(uid)) {
+            *entry = Some((*uid, label));
+        }
+    });
+}
+
+fn known_label(uid: &AlleleUid) -> Option<Label> {
+    KNOWN.with_borrow(|known| {
+        let (noted, label) = (*known.get(known_slot(uid))?)?;
+        (noted == *uid).then_some(label)
+    })
+}
+
 /// Finds the shortest label for `allele`; `None` asks for its digest.
 fn find_label(allele: &TileAllele, contig: ContigId) -> Option<Label> {
     let uid = &allele.uid;
     let fits = |label: &Label| {
         compute(uid.coord_system, contig, allele.pos_0based, *label).as_ref() == Some(uid)
     };
-    if uid.anchor_sort_key == linear_key(contig, allele.pos_0based, 1) {
-        one_base_ref_labels().find(fits)
-    } else if uid.anchor_sort_key == linear_key(contig, allele.pos_0based, 2) {
-        (16..32).map(Label::OneBaseIndel).find(fits)
-    } else {
-        None
+    // The sort key holds contig and position, so an equal identifier at this place has one label.
+    let one_base = uid.anchor_sort_key == linear_key(contig, allele.pos_0based, 1);
+    if !one_base && uid.anchor_sort_key != linear_key(contig, allele.pos_0based, 2) {
+        return None;
     }
+    let found = known_label(uid).or_else(|| {
+        if one_base {
+            one_base_ref_labels().find(fits)
+        } else {
+            (16..32).map(Label::OneBaseIndel).find(fits)
+        }
+    })?;
+    note_label(uid, found);
+    Some(found)
 }
 
 fn write_bytes(w: &mut BitWriter, bytes: &[u8]) {

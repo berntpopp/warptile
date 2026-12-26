@@ -307,6 +307,7 @@ impl PendingErasure {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        CoreError::reject_newer(MAGIC_VERSIONS, bytes)?;
         let has_versions = bytes.starts_with(&MAGIC_VERSIONS);
         let magic = if has_versions { MAGIC_VERSIONS } else { MAGIC };
         let mut r = WireCursor::new(decode_frame(magic, bytes)?);

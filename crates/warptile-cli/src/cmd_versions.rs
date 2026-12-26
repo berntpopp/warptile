@@ -10,13 +10,14 @@ use warptile_core::{CallsetId, CoreError, GlobalSubjectId, ModalitySlot, Storage
 
 use crate::args::technology_name;
 use crate::args_catalog::CallsetsArgs;
+use crate::cleanup;
 use crate::cmd_coverage::subjects_named;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::erasure::{PendingErasure, Switch};
 use crate::listed_alleles::add_site_lists;
 use crate::store_meta::{StoreMeta, acquire_write_lock};
 use crate::store_open::{open_store_for_write, require_store};
-use crate::versions::{CapsuleSource, CarriedSites};
+use crate::versions::{CarriedSites, read_targets, use_callsets};
 
 /// Fails for a store that has the genotypes of current callsets only.
 ///
@@ -65,19 +66,13 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let mut rounded = Vec::new();
     let mut sites = CarriedSites::default();
     let mut lists = BTreeSet::new();
-    let kinds = meta.contigs.ploidy_kind_map();
-    let mut capsules = CapsuleSource::new(&engine, &meta);
-    for id in &targets {
-        let read = |stored: &warptile_io::StoredCallset<'_>| {
-            stored.check_usable(&kinds)?;
-            lists.extend(sites.collect_listed(stored)?);
-            Ok(stored.is_quantized())
-        };
-        if capsules.with(*id, read).await? {
-            rounded.push(id.0);
+    let planned = read_targets(&engine, &meta, &targets, &mut sites, |of| {
+        if of.is_rounded {
+            rounded.push(of.callset.0);
         }
-    }
-    drop(capsules);
+        lists.extend(of.site_list);
+    })
+    .await?;
     add_site_lists(&engine, &meta, &lists, &mut sites)?;
     if !rounded.is_empty() {
         warn!(
@@ -110,13 +105,10 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     meta.save()?;
 
     let mut switched = Vec::new();
-    for id in &targets {
-        let mut capsules = CapsuleSource::new(&engine, &meta).genotypes_only();
-        let content = capsules.with(*id, |s| s.submission(&kinds)).await?;
-        let receipt = engine.use_callset(&content).await?;
-        let mut row = describe(&engine, &meta, *id);
+    for receipt in use_callsets(&mut engine, &meta, &targets, planned).await? {
+        let mut row = describe(&engine, &meta, receipt.callset_id);
         for (key, value) in [
-            ("set_aside", json!(receipt.set_aside.map(|c| c.0))),
+            ("set_aside", json!(receipt.former.map(|c| c.0))),
             ("added_events", json!(receipt.added_events)),
             ("retracted_events", json!(receipt.retracted_events)),
         ] {
@@ -130,6 +122,7 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let snapshot = engine.flush().await?;
     erasure.finish(&args.access, &engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
+    cleanup::after_change(&mut engine, &args.access).await;
     Ok(json!({
         "status": if targets.is_empty() && set_aside.is_none() { "unchanged" } else { "switched" },
         "current": switched,

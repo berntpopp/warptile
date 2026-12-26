@@ -5,9 +5,9 @@
 //! using exact full-key equality checks (zero false positives) for:
 //!
 //! - Linear SNVs (`ref_len == 1`, single `ACGT` substitution): 2-way set-associative table of
-//!   `16_384` sets (`32_768` entries, `1 MiB` per thread, lazily allocated on first use).
+//!   `65_536` sets (`131_072` entries, about `5 MiB` per thread, lazily allocated on first use).
 //! - Short linear indels/MNVs (`ref_bases.len() + alt_bases.len() <= 32`): direct-mapped table of
-//!   `4_096` entries (`~288 KiB` per thread).
+//!   `16_384` entries (`~1.2 MiB` per thread).
 //!
 //! All other anchor/payload variants fall back directly to [`AlleleUid::compute`].
 
@@ -17,9 +17,9 @@ use warptile_core::{AllelePayload, AlleleUid, ContigId, CoordSystemDigest, Locus
 
 use crate::record_codec::payload_snv_code;
 
-const SNV_SETS: usize = 16_384;
+const SNV_SETS: usize = 65_536;
 const SNV_SET_MASK: u64 = (SNV_SETS as u64) - 1;
-const INDEL_SLOTS: usize = 4_096;
+const INDEL_SLOTS: usize = 16_384;
 const INDEL_SLOT_MASK: u64 = (INDEL_SLOTS as u64) - 1;
 const MAX_INLINE_BASES: usize = 32;
 const MAX_INTERNED_COORDS: usize = 255;

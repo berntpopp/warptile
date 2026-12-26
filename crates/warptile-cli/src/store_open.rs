@@ -11,6 +11,7 @@ use warptile_core::{
 };
 
 use crate::args::StoreAccessArgs;
+use crate::cleanup::{after_change, announce_reader};
 use crate::erasure::{self, PendingErasure};
 use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta::StoreMeta;
@@ -91,6 +92,7 @@ pub async fn finish_pending_erasure(access: &StoreAccessArgs) -> Result<(), Core
     if let Some(pending) = PendingErasure::load(&access.local_state_root()?)? {
         let (mut engine, mut meta, _keyring) = open_for_write(access, false, None).await?;
         erasure::complete(pending, access, &mut engine, &mut meta).await?;
+        after_change(&mut engine, access).await;
     }
     Ok(())
 }
@@ -139,6 +141,7 @@ async fn open_for_write(
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
     require_store(access).await?;
+    let reader = announce_reader(access)?;
     let state_root = access.local_state_root()?;
     let meta = StoreMeta::load_minimal(&state_root)?;
     let keyring = open_keyring_for_read(access)?;
@@ -147,6 +150,7 @@ pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore
         ..EngineConfig::default()
     };
     let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    engine.hold(Box::new(reader));
     erasure::ensure_none_pending(&state_root, &engine)?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
@@ -181,6 +185,7 @@ async fn open_for_query(
     locus: Option<(&str, u32)>,
 ) -> Result<OpenedStore, CoreError> {
     require_local_dir(access)?;
+    let reader = announce_reader(access)?;
     let state_root = access.local_state_root()?;
     let meta = StoreMeta::load_minimal(&state_root)?;
     let keyring = open_keyring_for_read(access)?;
@@ -201,6 +206,7 @@ async fn open_for_query(
         CoreError::NotFound(_) => no_store(access),
         other => other,
     })?;
+    engine.hold(Box::new(reader));
     erasure::ensure_none_pending(&state_root, &engine)?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);

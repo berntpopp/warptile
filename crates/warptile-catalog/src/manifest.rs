@@ -494,6 +494,7 @@ impl ManifestSnapshot {
     /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], [`CoreError::WireEof`],
     /// or [`CoreError::Codec`] when header and body disagree.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        CoreError::reject_newer(MAGIC_MANIFEST_V3, bytes)?;
         let framed_len = bytes.len().checked_sub(4).ok_or(CoreError::WireEof {
             needed: 4,
             remaining: bytes.len(),
@@ -504,10 +505,7 @@ impl ManifestSnapshot {
         let mut cur = WireCursor::new(framed);
         let magic = cur.read_array::<8>()?;
         if ![MAGIC_MANIFEST_V1, MAGIC_MANIFEST_V2, MAGIC_MANIFEST_V3].contains(&magic) {
-            return Err(CoreError::InvalidMagic {
-                expected: MAGIC_MANIFEST_V3,
-                actual: magic,
-            });
+            return Err(CoreError::unknown_magic(MAGIC_MANIFEST_V3, magic));
         }
         let seq = cur.read_u64()?;
         let epoch = cur.read_u16()?;

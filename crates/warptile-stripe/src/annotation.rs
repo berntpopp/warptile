@@ -272,6 +272,7 @@ impl AlleleAnnotationTable {
     /// # Errors
     /// Returns checksum, magic, wire, or consistency errors.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        CoreError::reject_newer(MAGIC_ANNOTATION_V1, bytes)?;
         let mut cur = WireCursor::new(split_verified(bytes)?);
         cur.expect_magic(MAGIC_ANNOTATION_V1)?;
         let mut table = Self::new(read_window(&mut cur)?);

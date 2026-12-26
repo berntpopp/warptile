@@ -51,6 +51,8 @@ pub enum Command {
     Export(crate::args_export::ExportArgs),
     /// Compact eligible (`>= 5%` tombstone) or explicitly specified stripes.
     Compact(CompactArgs),
+    /// Delete outdated files, which earlier changes left behind.
+    Cleanup(crate::args_catalog::CleanupArgs),
     /// Inspect manifest snapshot sequence, stripe stats, capsule count, and `.blob` packs.
     Inspect(InspectArgs),
     /// Run a cascade-kernel micro-benchmark that repeats one synthetic in-memory stripe.

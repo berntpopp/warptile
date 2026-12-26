@@ -145,10 +145,7 @@ pub fn decode_alleles_wmeta(bytes: &[u8]) -> Result<Vec<CohortVariantSite>, Core
     } else if magic == MAGIC_ALLELES_WMETA_V1 {
         false
     } else {
-        return Err(CoreError::InvalidMagic {
-            expected: MAGIC_ALLELES_WMETA_V3,
-            actual: magic,
-        });
+        return Err(CoreError::unknown_magic(MAGIC_ALLELES_WMETA_V3, magic));
     };
     let entry_count = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
         context: "alleles.wmeta entry_count (usize)",

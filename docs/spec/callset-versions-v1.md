@@ -23,7 +23,9 @@ the former callset is written. `ingest_rules` of the descriptor stays that of th
 
 Layouts are those of version 2 in [`.wtl`](wtl-supertile-v1.md), section 11, and
 [`.warp`](warp-capsule-v1.md), section 9. Version 3 only makes older releases refuse what they would
-misread: they report an invalid magic header.
+misread: they report an invalid magic header. From this release on, the message for any catalog file
+with a known magic and a higher version byte says that a newer Warptile wrote the store, and which
+format is needed.
 
 | File | Magic | Written if | Addition |
 | --- | --- | --- | --- |
@@ -42,6 +44,10 @@ Without them, version 2 is written, so older releases can open the store again w
 | `RetireReason::SetAside` | The current callset becomes `Kept` without a successor |
 
 Such a record and the deltas of the change are one atomic batch.
+
+A change of many callsets, or one with more facts than the WAL may hold, writes no records. The new
+facts are exchanged while the tiles of the stripe are compacted, and one manifest commits the tiles
+and the status of all these callsets. After a crash either all of them have changed or none.
 
 ## 4. Pending record (`warptile_meta/pending_erasure.bin`)
 

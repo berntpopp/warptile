@@ -100,20 +100,11 @@ pub fn open_any(
 
 fn unknown_format(path: &Path, versions: &[Magic], found: [u8; 8]) -> CoreError {
     let expected = versions.last().map_or([0; 8], |magic| magic.file);
-    let (kind, version) = (expected.first_chunk::<4>(), found.last_chunk::<4>());
-    if kind == found.first_chunk::<4>()
-        && let Some(version) = version
-    {
-        return CoreError::Codec(format!(
-            "{}: this program does not know version {} of the format; a newer one may have written \
-             the file",
-            path.display(),
-            u32::from_le_bytes(*version)
-        ));
-    }
-    CoreError::InvalidMagic {
-        expected,
-        actual: found,
+    match CoreError::unknown_magic(expected, found) {
+        newer @ CoreError::NewerFormat { .. } => {
+            CoreError::Codec(format!("{}: {newer}", path.display()))
+        }
+        other => other,
     }
 }
 
