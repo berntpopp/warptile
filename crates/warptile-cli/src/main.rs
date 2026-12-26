@@ -42,6 +42,7 @@ mod cmd_samples;
 mod cmd_sex;
 mod cmd_versions;
 mod cmd_write;
+mod cohort_names;
 mod cohort_scan;
 mod compound_pairs;
 mod compound_phase;

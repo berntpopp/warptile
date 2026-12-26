@@ -302,3 +302,65 @@ fn a_no_call_before_the_line_of_its_deletion_stays_missing() {
         }
     }
 }
+
+/// `--samples` finds a person by the name that the export of everybody uses, also if several have
+/// the same name in the store.
+#[test]
+fn a_sample_is_found_by_its_name_in_the_export_of_everybody() {
+    let store = Store::init(&["--plaintext"]);
+    let people = [
+        ("A", 10),
+        ("A", 11),
+        ("A.S11", 12),
+        ("A.S9", 13),
+        ("S14", 15),
+        ("S16", 16),
+        ("B.S", 17),
+        ("B", 200_000),
+    ];
+    for (i, (name, subject)) in people.iter().enumerate() {
+        let calls = ["0/1", "1/1", "0/0"];
+        let (a, b) = (calls[i % 3], calls[i / 3]);
+        let head = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
+        let text = format!(
+            "{HEADER}{head}\t{name}\nchr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t{a}\nchr1\t200\t.\tC\tT\t.\tPASS\t.\tGT\t{b}\n"
+        );
+        let file = store.write(&format!("{i}.vcf"), &text);
+        let map = store.write(
+            "map.tsv",
+            &format!("sample\tsubject_id\tsex\n{name}\t{subject}\tunknown\n"),
+        );
+        let args = ["--profile", "locus-gt", "--input", &file, "--samples", &map];
+        store.run("ingest", &args);
+    }
+    store.run("delete", &["--callset-id", "7"]);
+    let export = |samples: &[&str]| {
+        let out = store.path("out.vcf");
+        store.run(
+            "export",
+            &[&["--format", "vcf", "--output", out.as_str()], samples].concat(),
+        );
+        let text = fs::read_to_string(&out).unwrap();
+        let lines = text.lines().filter(|l| !l.starts_with("##"));
+        let columns = lines.map(|l| l.split('\t').skip(9).map(str::to_owned).collect::<Vec<_>>());
+        columns.collect::<Vec<_>>()
+    };
+    let all = export(&[]);
+    let names = ["A.S10", "A.S11", "A.S11", "A.S9", "S14", "S16", "B"];
+    assert_eq!(all[0], names);
+    for (i, name) in names.iter().enumerate() {
+        // Of two persons with one output name, the last one is found.
+        let i = if i == 1 { 2 } else { i };
+        let want: Vec<_> = all.iter().map(|row| vec![row[i].clone()]).collect();
+        assert_eq!(export(&["--samples", name]), want, "{name}");
+    }
+    let two = export(&["--samples", "B,A.S10"]);
+    let want = all.iter().map(|r| vec![r[6].clone(), r[0].clone()]);
+    assert_eq!(two, want.collect::<Vec<_>>());
+    let out = store.path("none.vcf");
+    for unknown in ["A", "B.S", "S15", "S10", "x"] {
+        let args = ["--format", "vcf", "--output", &out, "--samples", unknown];
+        let error = store.fail("export", &args);
+        assert!(error.contains("no active sample named"), "{error}");
+    }
+}
