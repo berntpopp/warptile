@@ -25,9 +25,6 @@ use crate::slot_swaps::{CallsetFacts, SlotKey, SlotSwaps};
 /// Default of [`crate::EngineConfig::many_changes`].
 pub const DEFAULT_MANY_CHANGES: usize = 8;
 
-/// Size of the log records of a change below which the log is always fast.
-const MANY_RECORD_BYTES: u64 = 8 << 20;
-
 /// A callset that is to become the current one of its slot, with its facts.
 #[derive(Debug)]
 pub struct PlannedChange {
@@ -174,25 +171,13 @@ impl WarptileEngine {
     /// Whether `changes` would make the log exceed its ceiling, or take longer by way of the log.
     fn exceeds_log(&self, changes: &[PlannedChange]) -> Result<bool, CoreError> {
         let mut facts = 0_u64;
-        let mut stripes = BTreeSet::new();
         for change in changes {
             facts = facts.saturating_add(len_u64(change.facts.len(), "fact count")?);
-            stripes.insert(change.header.subject.stripe_id()?);
         }
         // The facts that go are about as many as those that come.
         let records = facts.saturating_mul(2).saturating_mul(ENTRY_BASE_BYTES);
-        if changes.len() >= self.config.many_changes
-            || self.wal.estimated_bytes().saturating_add(records) > self.config.max_wal_bytes
-        {
-            return Ok(true);
-        }
-        // Few persons with many facts: rewriting their tiles is less work than writing the records
-        // and reading them again until the next compaction.
-        let tiles = self.partitions.super_tiles.values();
-        let tiles = tiles.flat_map(|tile| tile.stripes.values());
-        let tiles = tiles.filter(|tile| stripes.contains(&tile.stripe));
-        let tiles = tiles.fold(0_u64, |sum, tile| sum.saturating_add(tile.byte_len));
-        Ok(records >= MANY_RECORD_BYTES && records > tiles)
+        let bytes = self.wal.estimated_bytes().saturating_add(records);
+        Ok(changes.len() >= self.config.many_changes || bytes > self.config.max_wal_bytes)
     }
 
     /// Applies `changes` in one compaction and one commit. On error nothing is changed.
