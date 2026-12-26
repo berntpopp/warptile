@@ -12,7 +12,7 @@
 //! | `24` | `1536` | fixed slot table `(callset_id: u64, offset: u64, length: u32, crc32: u32)` |
 //! | `1560` | `4` | `dict_len` (`<= MAX_BLOB_DICT_BYTES`) |
 //! | `1564` | `4` | `dict_crc32` (IEEE CRC32 of dictionary bytes) |
-//! | `1568` | `dict_len` | shared trained Zstd dictionary bytes |
+//! | `1568` | `dict_len` | shared Zstd dictionary: trained, or for large packs excerpts of its capsules |
 //! | `1568 + dict_len` | ... | per-slot `[raw_len: u32 LE][zstd_dict_compressed_bytes]` |
 //!
 //! Because every capsule slot is compressed independently against the pack's shared dictionary,
@@ -55,8 +55,14 @@ pub const MAX_BLOB_DICT_BYTES: u64 = 1024 * 1024;
 pub const MAX_CAPSULE_BYTES: u64 = 256 * 1024 * 1024;
 
 const DICT_ZSTD_LEVEL: i32 = 3;
-const MAX_TRAIN_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-const MIN_SAMPLE_SLICE_BYTES: usize = 4 * 1024;
+/// Size of the capsules of a pack up to which a dictionary is trained. Training takes about ten
+/// times as long as the compression and hardly runs in parallel, because it needs the cache of a
+/// whole core. For larger packs, two excerpts serve nearly as well.
+const MAX_TRAIN_TOTAL_BYTES: usize = 1024 * 1024;
+/// Bytes of each of the two excerpts.
+const EXCERPT_BYTES: usize = 64 * 1024;
+/// First bytes of a trained dictionary (`ZSTD_MAGIC_DICTIONARY`). Any other is used as plain content.
+const TRAINED_DICT_MAGIC: [u8; 4] = [0x37, 0xA4, 0x30, 0xEC];
 const INIT_DECOMPRESS_CAP_MAX: usize = 64 * 1024;
 const WARP_MODE_FLAGS_OFFSET: usize = 27;
 
@@ -114,10 +120,7 @@ pub(crate) fn try_build_dict_pack(
         return Ok(None);
     }
 
-    let train_samples = collect_training_samples(slices, raw_total_bytes);
-    let sample_total: usize = train_samples.iter().map(|s| s.len()).sum();
-    let dict_target = (sample_total / 10).clamp(BLOB_DICT_MIN_BYTES, BLOB_DICT_TARGET_BYTES);
-    let Ok(dict) = zstd::dict::from_samples(&train_samples, dict_target) else {
+    let Some(dict) = make_dict(slices, raw_total_bytes) else {
         return Ok(None);
     };
     if dict.is_empty() || u64::try_from(dict.len()).unwrap_or(u64::MAX) > MAX_BLOB_DICT_BYTES {
@@ -240,15 +243,17 @@ fn encode_v2_pack(
     })
 }
 
-fn collect_training_samples<'a>(slices: &[&'a [u8]], raw_total_bytes: usize) -> Vec<&'a [u8]> {
+/// A dictionary for `slices`, from nothing but them: a pack without a subject must not have parts of
+/// their data.
+fn make_dict(slices: &[&[u8]], raw_total_bytes: usize) -> Option<Vec<u8>> {
     if raw_total_bytes <= MAX_TRAIN_TOTAL_BYTES {
-        return slices.to_vec();
+        let target = (raw_total_bytes / 10).clamp(BLOB_DICT_MIN_BYTES, BLOB_DICT_TARGET_BYTES);
+        return zstd::dict::from_samples(slices, target).ok();
     }
-    let per_sample = (MAX_TRAIN_TOTAL_BYTES / slices.len().max(1)).max(MIN_SAMPLE_SLICE_BYTES);
-    slices
-        .iter()
-        .map(|&s| s.get(..s.len().min(per_sample)).unwrap_or(s))
-        .collect()
+    let excerpt = |s: &&[u8]| s.get(..EXCERPT_BYTES).unwrap_or(s).to_vec();
+    let of_two = [slices.first()?, slices.get(slices.len() / 2)?].map(excerpt);
+    let dict = of_two.concat();
+    (!dict.starts_with(&TRAINED_DICT_MAGIC)).then_some(dict)
 }
 
 /// Validates and extracts the dictionary bytes from a full v2 `.blob` pack byte buffer.
