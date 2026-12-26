@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use warptile_catalog::{
     AlleleNumbers, BandFact, CallsetStatus, CallsetSubmission, CleanupScope, CompactionOptions,
-    Fact, FactOwner, SlotKind, WarptileEngine, WindowFact, decode_stored_facts,
+    Fact, FactOwner, QueryPolicy, SlotKind, WarptileEngine, WindowFact, decode_stored_facts,
     encode_stored_facts,
 };
 use warptile_core::{AlleleUid, CallsetId, CoreError, PartitionKind};
@@ -221,19 +221,27 @@ impl ReferenceOracle {
                 capsule_bytes: sub.capsule_bytes.clone(),
                 status: CallsetStatus::Kept,
                 submission: sub.clone(),
+                min_dp: self.policy.min_dp,
                 purged: false,
             },
         );
     }
 
-    fn use_callset(&mut self, id: CallsetId) -> Option<CallsetId> {
+    /// A `.warp` capsule is read by the present policy. One of facts has those of the ingest, as the
+    /// tiles had before (`has_facts`).
+    fn use_callset(&mut self, id: CallsetId, has_facts: bool) -> Option<CallsetId> {
         let sub = self.callsets[&id].submission.clone();
         let old = self.active_callset_id(sub.subject, sub.modality, sub.partition);
         if let Some(old) = old {
             self.callsets.get_mut(&old).unwrap().status = CallsetStatus::Kept;
         }
         let capsule = self.callsets[&id].capsule_bytes.clone();
+        let (present, first) = (self.policy.min_dp, self.callsets[&id].min_dp);
+        if has_facts {
+            self.policy.min_dp = first;
+        }
         self.install_callset(&sub);
+        self.policy.min_dp = present;
         self.note_capsule(id, Some(&capsule));
         old
     }
@@ -252,7 +260,13 @@ async fn use_stored(engine: &mut WarptileEngine, oracle: &mut ReferenceOracle, p
     let usable = meta.status.is_set_aside() && !meta.capsule_bytes.is_empty();
     let result = if tiles_only && usable {
         let facts = facts_in_capsule(engine, id).await;
+        let present = oracle.policy;
+        engine.set_query_policy(QueryPolicy {
+            min_dp: meta.min_dp,
+            ..present
+        });
         let submitted = engine.facts_of_submission(&content).unwrap();
+        engine.set_query_policy(present);
         assert_eq!(bands_by_position(&facts), bands_by_position(&submitted));
         let old = oracle.active_callset_id(content.subject, content.modality, content.partition);
         let aside = old.and_then(|old| capsule_for(engine, old));
@@ -269,7 +283,10 @@ async fn use_stored(engine: &mut WarptileEngine, oracle: &mut ReferenceOracle, p
         engine.use_callset(&content).await
     };
     if usable {
-        assert_eq!(result.unwrap().set_aside, oracle.use_callset(id));
+        assert_eq!(
+            result.unwrap().set_aside,
+            oracle.use_callset(id, tiles_only)
+        );
     } else {
         result.unwrap_err();
     }
@@ -359,7 +376,7 @@ async fn apply_batch(
             );
             oracle.replace_callset(id, &new);
         } else {
-            let former = oracle.use_callset(id);
+            let former = oracle.use_callset(id, tiles_only);
             assert_eq!((receipt.callset_id, receipt.former), (id, former));
         }
     }

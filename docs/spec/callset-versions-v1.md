@@ -21,7 +21,8 @@ has a second callset; section 5 describes the capsules that they then get.
 `Kept` and `Replaced` callsets with a capsule can become current. The new facts are derived from the
 capsule by the rules of the running release, whatever release stored it, and only the difference to
 the former callset is written. `ingest_rules` of the descriptor stays that of the ingest. In locus-only
-profiles the capsule has the facts themselves, so no rules apply.
+profiles the capsule has the facts themselves, so neither newer rules nor a `min_dp` that the policy got
+since the ingest apply, as for a callset that has always been current.
 
 ## 2. Versions of the catalog files
 
