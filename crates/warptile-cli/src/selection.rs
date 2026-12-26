@@ -14,7 +14,7 @@ use std::path::Path;
 use serde_json::json;
 use tracing::warn;
 use warptile_catalog::{GroupPlan, GroupTest, WarptileEngine};
-use warptile_core::{CoreError, WINDOW_SIZE_BP, WindowId};
+use warptile_core::{CoreError, GlobalSubjectId, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 
 pub use self::alleles::SelectedAlleles;
@@ -55,6 +55,26 @@ fn read_file(path: &Path) -> Result<String, String> {
 
 /// Annotation that a filter uses if none is named.
 const DEFAULT_ANNOTATION: &str = "default";
+
+/// The samples that each of `names` stands for: `everyone`, `cases`, `controls`, a group of `--group`,
+/// or one sample by name or `id:NUMBER`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for unknown names and malformed groups.
+pub fn named_samples(
+    names: &[String],
+    args: &FilterArgs,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<Vec<BTreeSet<GlobalSubjectId>>, CoreError> {
+    meta.ensure_samples_loaded()?;
+    let mut attributes = meta.attribute_names();
+    attributes.insert(SEX);
+    let attributes: Vec<String> = attributes.into_iter().map(str::to_owned).collect();
+    let groups = Groups::new(engine, meta, &attributes, &args.group)?;
+    let members = names.iter().map(|name| groups.named(name));
+    members.collect::<Result<_, _>>().map_err(CoreError::Codec)
+}
 
 /// Adds what the user should know about the result of a filter to a status.
 fn describe(
