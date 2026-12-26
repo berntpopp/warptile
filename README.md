@@ -285,6 +285,9 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
   neighbour. `--transcripts-with MANE_SELECT` leaves out other transcripts.
 - A missing number stays `NA` and is never zero. Alleles that the input lacks are reported and shown as
   `NA`. `inspect` lists the annotations with the digest of each input and the annotator's versions.
+- `--text-fields CLIN_SIG,HGVSp` keeps text, per allele and gene. Lists such as
+  `Pathogenic/Likely_pathogenic` are divided into their terms. ClinVar's `VCF` can be read directly with
+  `--text-fields CLNSIG`.
 - Several annotations can exist side by side (`--name`). The format is described in
   `docs/spec/wann-layer-v1.md`.
 

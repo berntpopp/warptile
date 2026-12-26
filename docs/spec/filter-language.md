@@ -58,7 +58,7 @@ genotype   = expression over the genotype fields below
 | `lof` | `LC` < `HC` | LOFTEE; missing without a confidence |
 | `effect` | set of Sequence Ontology terms | `==` and `in` hold if any term of the set is one of the values |
 | any numeric field of the annotation | number | by its name, such as `CADD_PHRED` |
-| any text field of the annotation | set of text | by its name, such as `CLIN_SIG`; values as in the annotation |
+| any text field of the annotation | set of text | by its name, such as `CLIN_SIG`; `==` and `in` hold if any term of the set is one of the values, which are spelled as in the annotation |
 
 Fields of the annotation need `--annotation`. Its names win over definitions, never over the fields above.
 
@@ -68,6 +68,8 @@ An allele can affect several genes. The expression is evaluated for each gene wi
 gene alone, and an allele is selected if it holds for any of them. So
 `gene == PKD1 and impact == HIGH` never joins `PKD1` with the impact on another gene. The output names
 the genes for which it held. An allele without genes is evaluated once with these fields missing.
+A text that the annotation states for the allele as such, such as `CLNSIG` of ClinVar's `INFO`, holds for
+each gene and also for an allele without genes; see `wann-layer-v1.md`.
 
 ## Missing values
 
