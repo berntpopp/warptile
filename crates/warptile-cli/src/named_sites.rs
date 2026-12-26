@@ -28,6 +28,8 @@ use crate::store_meta::StoreMeta;
 
 /// Files whose names are read. More are treated like files with unknown names.
 const MAX_FILES: usize = 64;
+/// Facts to have in memory, assuming one per site and person.
+const FACTS_AT_ONCE: usize = 1 << 21;
 /// Subjects and sites of one scan.
 const SCAN_SUBJECTS: usize = 1_024;
 const SCAN_SITES: usize = 4_096;
@@ -44,6 +46,8 @@ pub struct AsidePlan {
     lists: Vec<Vec<u8>>,
     /// Site list of a callset, and what else its capsule has to name.
     names: BTreeMap<CallsetId, (Option<u64>, Vec<CohortVariantSite>)>,
+    /// Capsules that were made ahead.
+    ready: BTreeMap<CallsetId, Vec<u8>>,
 }
 
 impl AsidePlan {
@@ -69,11 +73,19 @@ impl AsidePlan {
         lists: &mut Lists,
         id: CallsetId,
     ) -> Result<Option<Vec<u8>>, CoreError> {
-        let Some((list, named)) = self.names.remove(&id) else {
-            return Ok(None);
-        };
-        let capsule = SlotCapsule::of_current(engine, meta, lists, id, (&named, list))?;
-        capsule.encode().map(Some)
+        if self.names.contains_key(&id) {
+            // A change of one person leaves the tiles of the others as they are, and reading them for
+            // several persons takes little longer than for one.
+            let several = (FACTS_AT_ONCE / meta.sites.len().max(1)).clamp(1, 32);
+            let next = self.names.range(id..).take(several);
+            let next: Vec<CallsetId> = next.map(|(id, _)| *id).collect();
+            for (id, facts) in next.iter().zip(engine.facts_of_several(&next)?) {
+                let (list, named) = self.names.remove(id).unwrap_or_default();
+                let capsule = SlotCapsule::of_facts(meta, lists, &facts, (&named, list))?;
+                self.ready.insert(*id, capsule.encode()?);
+            }
+        }
+        Ok(self.ready.remove(&id))
     }
 }
 

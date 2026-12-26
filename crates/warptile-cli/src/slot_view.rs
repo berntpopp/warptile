@@ -37,7 +37,7 @@ async fn load(
         return SlotCapsule::read(engine, &mut lists, id).await;
     }
     if desc.status == CallsetStatus::Active {
-        return SlotCapsule::of_current(engine, meta, &mut lists, id, (&[], None));
+        return SlotCapsule::of_facts(meta, &mut lists, &engine.facts_of_current(id)?, (&[], None));
     }
     Err(CoreError::NotFound(format!(
         "genotypes of callset {}: a store with this profile keeps those of current callsets, and of \

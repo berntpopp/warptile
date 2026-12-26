@@ -77,13 +77,15 @@ write it once more. A frame as in the catalog files with the magic `WFCT\x01\x00
 
 | Field | Encoding |
 | --- | --- |
-| Site list | `u8` flag, `u64` number in `site_lists/` (`0` without one) |
-| Carried sites | `u32` length, format of `alleles.wmeta`: sites of the alleles that facts name |
-| Named sites | `u32` length, same format: other alleles of the file that the site list lacks |
-| Further alleles | varint count, `AlleleUid`s (64 B) that facts name and that have no site |
+| Site list | `u8`: `0` and a list of its own (`u32` length, `.wslt` format), or `1` and the `u64` number of a list in `site_lists/` |
+| Unlisted sites | `u32` length, format of `alleles.wmeta`: alleles of the file that the list cannot name, such as symbolic ones |
+| Alleles by line | varint count, `u32` length, Zstd frame: line numbers of the list from `0`, ascending, each a varint difference to the one before |
+| Further alleles | varint count, `AlleleUid`s (64 B) |
 | Facts | to the end, see below |
 
-Facts refer to alleles by their place among the carried sites followed by the further alleles.
+Such a list has one `ALT` per line. A line that a capsule refers to is not erased, and lines keep their
+number when others are. Facts refer to an allele by its place among the alleles by line, followed by the
+further ones.
 
 The facts are `format: u8` (`1`), `columns: u8` (`12`), then for each column `raw_len: u32`, `packed_len:
 u32` and the bytes: a Zstd frame, or the raw bytes if `packed_len` is `0`. The columns, their numbers and

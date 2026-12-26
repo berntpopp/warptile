@@ -238,12 +238,25 @@ impl WarptileEngine {
         modality: ModalitySlot,
         slot: SlotKind,
     ) -> Result<BTreeSet<WindowFact>, CoreError> {
+        let mut found = self.collect_facts_of_slots(stripe, &[(subject, modality, slot)])?;
+        Ok(found.pop().unwrap_or_default())
+    }
+
+    /// The facts of several callset slots of a stripe, in their order. Every tile is read once.
+    pub(crate) fn collect_facts_of_slots(
+        &self,
+        stripe: SubjectStripeId,
+        slots: &[(GlobalSubjectId, ModalitySlot, SlotKind)],
+    ) -> Result<Vec<BTreeSet<WindowFact>>, CoreError> {
         let view = self.wal.view();
         let mut windows = view.windows_of_stripe(stripe);
         windows.extend(self.partitions.compacted_windows_of_stripe(stripe));
         let windows: Vec<WindowId> = windows.into_iter().collect();
-        let only = Bitmap::of(&[u32::from(subject.local_id().0)]);
-        let facts_in = |window: WindowId| -> Result<Vec<WindowFact>, CoreError> {
+        let subjects = slots.iter().map(|(subject, ..)| *subject);
+        let subjects: BTreeSet<GlobalSubjectId> = subjects.collect();
+        let locals = subjects.iter().map(|s| u32::from(s.local_id().0));
+        let only = Bitmap::of(&locals.collect::<Vec<_>>());
+        let facts_in = |window: WindowId| -> Result<Vec<Vec<WindowFact>>, CoreError> {
             let base: Option<BTreeMap<Fact, i64>> =
                 match self.partitions.tile_stripe_ref(window, stripe) {
                     Some(sref) => {
@@ -254,17 +267,28 @@ impl WarptileEngine {
                     None => None,
                 };
             let entries = view.entries(window, stripe).filter(|entry| {
-                Fact::from_record(&entry.record)
-                    .is_some_and(|(_, f, _)| matches!(f, Fact::Cover(_)) || f.subject() == subject)
+                Fact::from_record(&entry.record).is_some_and(|(_, f, _)| {
+                    matches!(f, Fact::Cover(_)) || subjects.contains(&f.subject())
+                })
             });
             let counts = fold_counts(base.as_ref(), window, entries);
-            let facts = exact_slot_facts(&counts, subject, modality, slot);
-            Ok(facts.into_iter().map(|fact| (window, fact)).collect())
+            let of_slot =
+                |&(subject, modality, slot): &(GlobalSubjectId, ModalitySlot, SlotKind)| {
+                    let facts = exact_slot_facts(&counts, subject, modality, slot);
+                    facts.into_iter().map(|fact| (window, fact)).collect()
+                };
+            Ok(slots.iter().map(of_slot).collect())
         };
-        let found: Vec<Vec<WindowFact>> = windows
+        let found: Vec<Vec<Vec<WindowFact>>> = windows
             .par_iter()
             .map(|&window| self.leaving_tile_cache(window, || facts_in(window)))
             .collect::<Result<_, _>>()?;
-        Ok(found.into_iter().flatten().collect())
+        let mut out = vec![BTreeSet::new(); slots.len()];
+        for of_window in found {
+            for (facts, all) in of_window.into_iter().zip(&mut out) {
+                all.extend(facts);
+            }
+        }
+        Ok(out)
     }
 }

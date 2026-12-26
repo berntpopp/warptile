@@ -6,7 +6,7 @@
 //! the callset aside, and hands the facts back when the callset becomes the current one again. The
 //! capsule and the change of the slot are one segment of the log.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{CallsetId, CoreError, GlobalSubjectId};
@@ -54,12 +54,37 @@ impl WarptileEngine {
     /// Returns [`CoreError::NotFound`] for an unknown callset, [`CoreError::Storage`] for one that is
     /// not current, [`CoreError::CryptoShredded`] for an erased subject, and `.wtl` errors.
     pub fn facts_of_current(&self, callset: CallsetId) -> Result<BTreeSet<WindowFact>, CoreError> {
-        let desc = self.stored_callset(callset)?;
-        ensure_active_callset(&desc)?;
-        let slot = SlotKind::of(desc.partition);
-        let stripe = desc.subject.stripe_id()?;
-        let facts = self.collect_slot_facts(stripe, desc.subject, desc.modality, slot)?;
-        facts_kept_by(self.storage_profile(), facts)
+        Ok(self.facts_of_several(&[callset])?.pop().unwrap_or_default())
+    }
+
+    /// [`Self::facts_of_current`] of each of the `callsets`, which takes little longer than for one.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::facts_of_current`].
+    pub fn facts_of_several(
+        &self,
+        callsets: &[CallsetId],
+    ) -> Result<Vec<BTreeSet<WindowFact>>, CoreError> {
+        let mut slots: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (place, callset) in callsets.iter().enumerate() {
+            let desc = self.stored_callset(*callset)?;
+            ensure_active_callset(&desc)?;
+            let slot = (desc.subject, desc.modality, SlotKind::of(desc.partition));
+            let of_stripe = slots.entry(desc.subject.stripe_id()?).or_default();
+            of_stripe.push((place, slot));
+        }
+        let mut found = Vec::with_capacity(callsets.len());
+        for (stripe, slots) in slots {
+            let (places, slots): (Vec<usize>, Vec<_>) = slots.into_iter().unzip();
+            for (place, facts) in places
+                .into_iter()
+                .zip(self.collect_facts_of_slots(stripe, &slots)?)
+            {
+                found.push((place, facts_kept_by(self.storage_profile(), facts)?));
+            }
+        }
+        found.sort_unstable_by_key(|(place, _)| *place);
+        Ok(found.into_iter().map(|(_, facts)| facts).collect())
     }
 
     /// The facts that the store would keep of `submission` as the current callset of its slot.

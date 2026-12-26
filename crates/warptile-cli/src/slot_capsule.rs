@@ -229,20 +229,17 @@ impl SlotCapsule {
         })
     }
 
-    /// The current callset `id` as the tiles have it. `named` are alleles of its file that nobody
-    /// needs to carry.
+    /// A current callset with `facts`. `named` are alleles of its file that nobody needs to carry.
     ///
     /// # Errors
-    /// Returns storage and encoding errors.
-    pub fn of_current(
-        engine: &WarptileEngine,
+    /// Returns encoding errors.
+    pub fn of_facts(
         meta: &StoreMeta,
         lists: &mut Lists,
-        id: CallsetId,
+        facts: &BTreeSet<WindowFact>,
         (named, shared): (&[CohortVariantSite], Option<u64>),
     ) -> Result<Self, CoreError> {
-        let facts = engine.facts_of_current(id)?;
-        Self::new(lists, &facts, &meta.sites, named, shared)
+        Self::new(lists, facts, &meta.sites, named, shared)
     }
 
     /// A callset as the tiles would have it if it were current. `in_file` are the sorted sites of its
