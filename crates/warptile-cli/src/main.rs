@@ -22,6 +22,7 @@ mod cmd_coverage;
 mod cmd_export;
 mod cmd_export_vcz;
 mod cmd_export_vrs;
+mod cmd_fields;
 mod cmd_gene_test;
 mod cmd_ingest;
 mod cmd_read;
@@ -36,6 +37,9 @@ mod count_basis;
 mod coverage_input;
 mod coverage_layer;
 mod erasure;
+mod field_catalog;
+mod field_sections;
+mod field_stats;
 mod gene_masks;
 mod gwas_table;
 mod import_log;
@@ -146,6 +150,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
         Command::Callsets(args) => cmd_callsets::run_callsets(&args).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
+        Command::Fields(args) => cmd_fields::run_fields(&args).await,
         Command::Regions(args) => cmd_regions::run_regions(&args).await,
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,

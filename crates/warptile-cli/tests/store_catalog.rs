@@ -143,6 +143,14 @@ fn region_sets_are_kept_in_the_local_state_directory() {
     fs::write(path("kit.bed"), "chr1\t1\t2\n").unwrap();
     run("regions", &["--add", &format!("kit={}", path("kit.bed"))]);
     assert_eq!(cells(&run("regions", &[])[1])[0], "kit");
+    fs::write(path("alice.vcf"), one_site_vcf("alice", 100)).unwrap();
+    run(
+        "ingest",
+        &["--input", &path("alice.vcf"), "--label", "first"],
+    );
+    assert!(run("callsets", &[])[1].contains("  first  alice.vcf  "));
+    assert!(run("fields", &["kit"])[1].contains("1 regions, 1 bases, from kit.bed"));
+    assert!(!holds(&path("store"), "alice.vcf"));
     let files = files_below(Path::new(&state));
     assert!(files.contains_key("warptile_meta/regions/kit.wreg"));
     assert!(

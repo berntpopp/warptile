@@ -230,6 +230,31 @@ fn keep_only(kept: &[bool], columns: &mut [Vec<Option<f64>>]) {
     }
 }
 
+/// Who is a case (`true`) and who a control, from the column `name` in any of the codings that
+/// `gwas --case-control` accepts. `None` is a missing value.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on other values.
+pub fn case_status(name: &str, cells: &[Option<&str>]) -> Result<Vec<Option<bool>>, CoreError> {
+    let bad = |cell: &str| {
+        let what = format!("{name} has the value {cell:?}, which means neither case nor control");
+        CoreError::Codec(what)
+    };
+    let mut column = cells.to_vec();
+    code_words(&mut column);
+    let number = |cell: &str| cell.parse::<f64>().map_err(|_| bad(cell));
+    let column = column.iter().map(|c| c.map(number).transpose());
+    let mut column: Vec<Option<f64>> = column.collect::<Result<_, _>>()?;
+    code_as_zero_and_one(name, &mut column)?;
+    let status = column.iter().zip(cells).map(|(value, cell)| match value {
+        None => Ok(None),
+        Some(0.0) => Ok(Some(false)),
+        Some(1.0) => Ok(Some(true)),
+        Some(_) => Err(bad(cell.unwrap_or_default())),
+    });
+    status.collect()
+}
+
 /// Replaces `case` and `control` by 1 and 0.
 fn code_words(column: &mut [Option<&str>]) {
     for cell in column.iter_mut().flatten() {
