@@ -131,7 +131,7 @@ impl Checker<'_> {
         }
     }
 
-    fn attribute(&self, name: &Name) -> Result<String, FilterError> {
+    pub(super) fn attribute(&self, name: &Name) -> Result<String, FilterError> {
         if self.schema.attributes.contains(&name.text) {
             return Ok(name.text.clone());
         }
@@ -148,7 +148,7 @@ impl Checker<'_> {
         values.collect()
     }
 
-    fn attribute_test(&mut self, test: &Expr) -> Result<AttributeTest, FilterError> {
+    pub(super) fn attribute_test(&mut self, test: &Expr) -> Result<AttributeTest, FilterError> {
         let (attribute, kind) = match &test.node {
             Node::Compare(Operand::Field(name), op, value) => {
                 let attribute = self.attribute(name)?;

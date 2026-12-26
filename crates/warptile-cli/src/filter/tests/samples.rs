@@ -8,8 +8,16 @@ fn condition(text: &str) -> GenotypeCondition {
 }
 
 fn truth(text: &str) -> (bool, bool, bool, bool) {
-    let truth = condition(text).class_truth(None).unwrap();
-    (truth.het, truth.hom, truth.noncarrier, truth.nocall)
+    let condition = condition(text);
+    assert!(!condition.uses_gq() && !condition.uses_pass());
+    let (gq, pass) = (None, false);
+    let holds = |genotype| condition.holds(genotype, None);
+    (
+        holds(Genotype::Het { gq, pass }),
+        holds(Genotype::Hom { gq, pass }),
+        holds(Genotype::NonCarrier),
+        holds(Genotype::NoCall),
+    )
 }
 
 #[test]
@@ -31,7 +39,7 @@ fn quality_and_filter_belong_to_carriers() {
     let het = |gq, pass| Genotype::Het { gq, pass };
     let hom = |gq, pass| Genotype::Hom { gq, pass };
     let good = condition("carrier and 20 <= gq < 40 and pass");
-    assert!(good.uses_gq() && good.uses_pass() && good.class_truth(None).is_none());
+    assert!(good.uses_gq() && good.uses_pass());
     assert!(good.holds(het(Some(20), true), None) && good.holds(hom(Some(39), true), None));
     for (gq, pass) in [
         (Some(19), true),
@@ -60,7 +68,7 @@ fn depth_is_known_for_all_samples_with_coverage() {
     assert!(deep.holds(Genotype::NonCarrier, Some(1)));
     assert!(!deep.holds(Genotype::NonCarrier, Some(0)));
     assert!(!deep.holds(Genotype::NonCarrier, None));
-    assert!(deep.class_truth(Some(1)).unwrap().noncarrier);
+    assert!(deep.holds(Genotype::NonCarrier, Some(1)));
     // Neither is known without coverage.
     let shallow = condition("not depth >= 20");
     assert!(shallow.holds(Genotype::NoCall, Some(0)) && !shallow.holds(Genotype::NoCall, None));

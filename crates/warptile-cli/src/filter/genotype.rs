@@ -114,16 +114,6 @@ impl Condition {
     }
 }
 
-/// Truth of a condition for each class of genotypes. It is false without a copy of the locus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)] // Independent answers, not states.
-pub struct ClassTruth {
-    pub het: bool,
-    pub hom: bool,
-    pub noncarrier: bool,
-    pub nocall: bool,
-}
-
 /// Truth at one level of the depth. The bits of the carriers are those of [`detail_bit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Row {
@@ -237,6 +227,7 @@ impl GenotypeCondition {
         })
     }
 
+    #[cfg(test)]
     pub fn uses_pass(&self) -> bool {
         self.carrier_bits()
             .any(|bits| (bits & PASS_BITS) >> 1 != bits & !PASS_BITS)
@@ -247,19 +238,6 @@ impl GenotypeCondition {
     fn row(&self, depth: Option<usize>) -> &Row {
         let row = depth.and_then(|reached| self.rows.get(reached).or(self.rows.last()));
         row.unwrap_or(&self.no_depth)
-    }
-
-    /// Truth per class of genotypes, or `None` if it depends on `gq` or `pass`. See
-    /// [`Self::holds`] for the depth.
-    pub fn class_truth(&self, depth: Option<usize>) -> Option<ClassTruth> {
-        let row = self.row(depth);
-        let whole = |bits: u32| (bits == 0 || bits == ALL_BITS).then_some(bits != 0);
-        Some(ClassTruth {
-            het: whole(row.het)?,
-            hom: whole(row.hom)?,
-            noncarrier: row.noncarrier,
-            nocall: row.nocall,
-        })
     }
 
     /// Whether to count a sample. `depth` is the number of [`Self::levels`] that its coverage

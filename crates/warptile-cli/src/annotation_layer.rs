@@ -258,12 +258,13 @@ impl LayerHeader {
 
     /// Appends the annotation of `site` of `window`: comma-separated per gene, then the numbers.
     /// `NA` stands for an allele without annotation and for a missing number, `.` for an empty
-    /// text.
+    /// text. `entries` are the indices of the genes to name, if not all.
     pub fn push_columns(
         &self,
         out: &mut String,
         window: Option<&LayerWindow>,
         site: Option<usize>,
+        entries: Option<&[usize]>,
     ) {
         let row = window.zip(site).and_then(|(w, s)| w.rows.get(s)?.as_ref());
         let get = |e: &GeneEffect| {
@@ -283,7 +284,9 @@ impl LayerHeader {
                 out.push_str("NA");
                 continue;
             };
-            let cells = row.iter().filter_map(get).map(|(gene, effect)| {
+            let wanted = |i: &usize| entries.is_none_or(|entries| entries.contains(i));
+            let row = row.iter().enumerate().filter(|(i, _)| wanted(i));
+            let cells = row.filter_map(|(_, e)| get(e)).map(|(gene, effect)| {
                 let cell = column(gene, effect);
                 if cell.is_empty() {
                     ".".to_owned()
@@ -366,9 +369,20 @@ impl AnnotationLayer {
         first: WindowId,
         last: WindowId,
     ) -> Result<Vec<(WindowId, LayerWindow)>, CoreError> {
+        self.load_where(|window| (first..=last).contains(&window))
+    }
+
+    /// Reads the annotation of the windows for which `wanted` holds, ascending.
+    ///
+    /// # Errors
+    /// Same as [`Self::load`].
+    pub fn load_where(
+        &mut self,
+        wanted: impl Fn(WindowId) -> bool,
+    ) -> Result<Vec<(WindowId, LayerWindow)>, CoreError> {
         use rayon::prelude::*;
         let entries = self.blocks.entries().iter();
-        let entries = entries.filter(|e| (first..=last).contains(&e.window));
+        let entries = entries.filter(|e| wanted(e.window));
         let entries: Vec<_> = entries.cloned().collect();
         let bytes = self.blocks.read(&entries)?;
         let header = &self.header;

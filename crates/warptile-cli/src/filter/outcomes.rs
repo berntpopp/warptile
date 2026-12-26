@@ -33,6 +33,7 @@ impl Outcomes {
         self.0 & Self::TRUE.0 != 0
     }
 
+    #[cfg(test)]
     /// Whether all truth values of `other` are among these.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -52,6 +53,7 @@ impl Outcomes {
         Self(result)
     }
 
+    #[cfg(test)]
     pub const fn or(self, other: Self) -> Self {
         self.not().and(other.not()).not()
     }

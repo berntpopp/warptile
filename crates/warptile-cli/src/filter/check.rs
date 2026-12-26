@@ -105,26 +105,12 @@ pub(super) fn compile(
     schema: &Schema<'_>,
     sources: &Sources<'_>,
 ) -> Result<Filter, FilterError> {
-    let origin = Origin {
-        name: "filter",
-        text,
-    };
+    let name = "filter";
     let definitions = parse_all(schema.definitions)?;
-    let expr = parse(text).map_err(|problem| problem.within(origin.name, text))?;
-    let mut checker = Checker {
-        schema,
-        sources,
-        definitions: &definitions,
-        origin,
-        leaves: Vec::new(),
-        tests: Vec::new(),
-        warnings: Vec::new(),
-        known: BTreeMap::new(),
-        files: BTreeMap::new(),
-        conditions: 0,
-        depth: 0,
-    };
-    let tree = checker.condition(&expr)?;
+    let expr = parse(text).map_err(|problem| problem.within(name, text))?;
+    let mut checker = Checker::new(schema, sources, &definitions, name, text);
+    let mut tree = checker.condition(&expr)?;
+    tree.cheapest_first(&checker.leaves);
     Ok(Filter {
         tree,
         leaves: checker.leaves,
@@ -134,6 +120,28 @@ pub(super) fn compile(
 }
 
 impl<'a> Checker<'a> {
+    pub(super) fn new(
+        schema: &'a Schema<'a>,
+        sources: &'a Sources<'a>,
+        definitions: &'a BTreeMap<String, Definition>,
+        name: &'a str,
+        text: &'a str,
+    ) -> Self {
+        Self {
+            schema,
+            sources,
+            definitions,
+            origin: Origin { name, text },
+            leaves: Vec::new(),
+            tests: Vec::new(),
+            warnings: Vec::new(),
+            known: BTreeMap::new(),
+            files: BTreeMap::new(),
+            conditions: 0,
+            depth: 0,
+        }
+    }
+
     pub(super) fn fail<T>(&self, problem: Problem) -> Result<T, FilterError> {
         Err(problem.within(self.origin.name, self.origin.text))
     }

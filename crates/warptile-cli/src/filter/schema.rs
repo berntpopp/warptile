@@ -55,7 +55,7 @@ pub enum Source<'a> {
 }
 
 /// Describes a group, or its samples with a technology.
-pub type DescribeGroup = dyn Fn(&Group, Option<&str>) -> Result<GroupFacts, String>;
+pub type DescribeGroup<'a> = dyn Fn(&Group, Option<&str>) -> Result<GroupFacts, String> + 'a;
 
 /// What the caller looks up while an expression is compiled. Errors are shown with the place.
 #[derive(Clone, Copy)]
@@ -63,7 +63,7 @@ pub struct Sources<'a> {
     pub text: &'a dyn Fn(Source<'_>) -> Result<String, String>,
     /// Describes the samples of a group: all without a technology, and otherwise those that have a
     /// callset of it. The depth is asked for without a technology, as coverage belongs to the person.
-    pub group: &'a DescribeGroup,
+    pub group: &'a DescribeGroup<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +143,7 @@ impl AttributeTest {
         self.outcome(value).is_true()
     }
 
-    fn outcome(&self, value: Option<&str>) -> Outcomes {
+    pub(super) fn outcome(&self, value: Option<&str>) -> Outcomes {
         let Some(value) = value else {
             return Outcomes::UNKNOWN;
         };

@@ -1,0 +1,163 @@
+//! Selects alleles of a store with an expression of the [filter language](crate::filter).
+//!
+//! [`Selection::new`] resolves the names in the expression, and [`Selection::select`] evaluates it
+//! for one window: with the sites, their annotation and the stored counts first, and with genotypes
+//! only for alleles that these leave undecided.
+
+mod groups;
+mod window;
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde_json::json;
+use tracing::warn;
+use warptile_catalog::{GroupPlan, GroupTest, WarptileEngine};
+use warptile_core::{CoreError, WINDOW_SIZE_BP, WindowId};
+use warptile_io::ContigRegistry;
+
+use self::groups::Groups;
+pub use self::window::WindowInput;
+use crate::annotation_layer::LayerHeader;
+use crate::args::technology_name;
+use crate::args_filter::FilterArgs;
+use crate::filter::{
+    AnnotationSchema, Filter, Region, Schema, Source, Sources, parse_definition, parse_definitions,
+};
+use crate::region_set::{RegionSet, set_names};
+use crate::store_meta::StoreMeta;
+use crate::subject_table::SEX;
+
+/// An expression that is ready to be evaluated on a store.
+pub struct Selection {
+    filter: Filter,
+    /// Groups and conditions of the expression, in its order.
+    plan: Option<(GroupPlan, Vec<GroupTest>)>,
+    regions: Option<Vec<Region>>,
+    /// Samples without coverage in the groups whose depth matters.
+    without_coverage: Option<usize>,
+}
+
+fn read_file(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+impl Selection {
+    /// Reads and checks the expression of `args`, if there is one.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] with the place of a mistake, and errors of reading what the
+    /// expression refers to.
+    pub fn new(
+        args: &FilterArgs,
+        engine: &WarptileEngine,
+        meta: &mut StoreMeta,
+        annotation: Option<&LayerHeader>,
+    ) -> Result<Option<Self>, CoreError> {
+        let Some(expression) = &args.expression else {
+            return Ok(None);
+        };
+        meta.ensure_samples_loaded()?;
+        let meta = &*meta;
+        let mut definitions = Vec::new();
+        for path in &args.definitions {
+            let text = read_file(path).map_err(CoreError::Storage)?;
+            definitions.extend(parse_definitions(&text)?);
+        }
+        for text in &args.define {
+            definitions.push(parse_definition(text)?);
+        }
+        let mut attributes = meta.attribute_names();
+        attributes.insert(SEX);
+        let attributes: Vec<String> = attributes.into_iter().map(str::to_owned).collect();
+        let groups = Groups::new(engine, meta, &attributes, &args.group)?;
+        let contigs: Vec<String> = meta.contigs.iter().map(|(_, n)| n.to_owned()).collect();
+        let samples = groups.sample_names();
+        let technologies: Vec<String> = groups.technologies().map(technology_name).collect();
+        let regions_dir = meta.regions_dir();
+        let region_sets = set_names(&regions_dir)?;
+        let annotation = annotation.map(|header| AnnotationSchema {
+            genes: &header.genes,
+            effects: &header.effects,
+            numbers: &header.fields,
+            texts: &[],
+        });
+        let schema = Schema {
+            annotation,
+            contigs: &contigs,
+            samples: &samples,
+            attributes: &attributes,
+            groups: groups.names(),
+            technologies: &technologies,
+            region_sets: &region_sets,
+            definitions: &definitions,
+        };
+        let text = |source: Source<'_>| match source {
+            Source::File(path) => read_file(Path::new(path)),
+            Source::RegionSet(name) => RegionSet::require(&regions_dir, name)
+                .map(|set| set.to_bed(&meta.contigs))
+                .map_err(|e| e.to_string()),
+        };
+        let describe = |group: &_, technology: Option<&str>| groups.describe(group, technology);
+        let sources = Sources {
+            text: &text,
+            group: &describe,
+        };
+        let filter = Filter::compile(expression, &schema, &sources)?;
+        if filter.uses_gq() && engine.current_snapshot().storage_profile.is_gt_only() {
+            return Err(CoreError::Codec(
+                "a store with the profile locus-gt does not keep the genotype quality of every call, \
+                 so that a filter cannot use gq"
+                    .to_owned(),
+            ));
+        }
+        for warning in filter.warnings() {
+            warn!("{warning}");
+        }
+        let plan = groups.plan(engine, filter.sample_tests())?;
+        let without_coverage = groups.without_coverage(filter.sample_tests())?;
+        Ok(Some(Self {
+            regions: filter.regions(),
+            filter,
+            plan,
+            without_coverage,
+        }))
+    }
+
+    /// Whether a window can have selected alleles if its longest `REF` has at most `longest_ref`
+    /// bases. The expression is false for all alleles of the others.
+    pub fn admits(&self, window: WindowId, longest_ref: u64, contigs: &ContigRegistry) -> bool {
+        let Some(regions) = &self.regions else {
+            return true;
+        };
+        let chrom = contigs.name_or_fallback(window.contig);
+        let first = u64::from(window.window_idx) * u64::from(WINDOW_SIZE_BP) + 1;
+        let last = first + u64::from(WINDOW_SIZE_BP) - 1;
+        regions
+            .iter()
+            .any(|region| region.admits(&chrom, first, last, longest_ref))
+    }
+
+    /// Adds what the user should know about the result to a status.
+    pub fn describe(&self, status: &mut serde_json::Value, selected: u64, unknown: u64) {
+        let Some(map) = status.as_object_mut() else {
+            return;
+        };
+        map.insert("selected".to_owned(), json!(selected));
+        map.insert("unknown".to_owned(), json!(unknown));
+        if let Some(samples) = self.without_coverage {
+            map.insert("samples_without_coverage".to_owned(), json!(samples));
+        }
+    }
+
+    /// Windows with sites that can have selected alleles.
+    pub fn windows(
+        &self,
+        longest_refs: Vec<(WindowId, u64)>,
+        contigs: &ContigRegistry,
+    ) -> BTreeSet<WindowId> {
+        let all = longest_refs.into_iter();
+        let admitted = all.filter(|(window, longest)| self.admits(*window, *longest, contigs));
+        admitted.map(|(window, _)| window).collect()
+    }
+}

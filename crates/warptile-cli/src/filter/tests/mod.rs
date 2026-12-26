@@ -14,6 +14,9 @@ mod naive;
 mod random;
 mod samples;
 
+use super::error::FilterError;
+use super::evaluate::{Leaf, NumberField};
+use super::schema::TextField;
 use super::*;
 use crate::annotation_layer::{Effect, Gene, Impact, LofConfidence};
 
@@ -331,5 +334,49 @@ impl SiteValues for Site {
     fn text(&self, field: usize) -> &[u32] {
         assert!(self.needs.annotation && field == 0);
         &self.text
+    }
+}
+
+/// What has to be read to evaluate an expression.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // Independent answers, not states.
+pub struct Needs {
+    /// Genes, effects or fields of the annotation.
+    pub annotation: bool,
+    /// `StoredCounts`
+    pub counts: bool,
+    pub hwe: bool,
+    pub genotypes: bool,
+    pub gq: bool,
+    pub pass: bool,
+    pub depth: bool,
+}
+
+impl Filter {
+    fn needs(&self) -> Needs {
+        let mut needs = Needs {
+            genotypes: !self.tests.is_empty(),
+            gq: self.tests.iter().any(|test| test.condition.uses_gq()),
+            pass: self.tests.iter().any(|test| test.condition.uses_pass()),
+            depth: self.tests.iter().any(|test| test.condition.uses_depth()),
+            ..Needs::default()
+        };
+        for leaf in &self.leaves {
+            match leaf {
+                Leaf::Number(field, _) | Leaf::NumberMissing(field) => match field {
+                    NumberField::Pos => {}
+                    NumberField::Hwe => needs.hwe = true,
+                    _ => needs.counts = true,
+                },
+                Leaf::Column(..)
+                | Leaf::ColumnMissing(_)
+                | Leaf::Text(..)
+                | Leaf::TextMissing(_)
+                | Leaf::Gene(..)
+                | Leaf::Effect(..) => needs.annotation = true,
+                _ => {}
+            }
+        }
+        needs
     }
 }

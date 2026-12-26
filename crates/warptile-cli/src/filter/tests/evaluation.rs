@@ -322,19 +322,6 @@ fn regions_and_genes_to_read() {
             .iter()
             .all(|name| mitochondrial.admits(name, 1, 1, 1))
     );
-
-    let genes = |text: &str| compile(text).genes();
-    assert_eq!(genes("gene == PKD1 and af < 1"), Some(vec![0, 4]));
-    assert_eq!(
-        genes("gene == PKD1 or gene_id == ENSG02"),
-        Some(vec![0, 1, 4])
-    );
-    assert_eq!(genes("gene == PKD1 and gene_id != ENSG01"), Some(vec![4]));
-    assert_eq!(genes("not gene == PKD1"), Some(vec![1, 2]));
-    assert_eq!(genes("not missing(gene)"), Some(vec![0, 1, 2, 4]));
-    for text in ["af < 1", "gene == PKD1 or af < 1", "missing(gene)"] {
-        assert_eq!(genes(text), None, "{text}");
-    }
 }
 
 #[test]

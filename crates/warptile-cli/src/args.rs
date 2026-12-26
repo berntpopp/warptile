@@ -10,6 +10,7 @@ use warptile_core::{
 
 use crate::args_annotate::AnnotateArgs;
 use crate::args_catalog::{CallsetsArgs, RegionsArgs, ReplaceArgs};
+use crate::args_filter::FilterArgs;
 
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
 #[derive(Debug, Parser)]
@@ -238,16 +239,20 @@ pub struct QueryArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Query mode: `carriers`, `witnesses`, `consequence`, or `summary`.
-    #[arg(long, value_enum, default_value_t = QueryModeArg::Carriers)]
-    pub mode: QueryModeArg,
+    /// Query mode: `carriers`, `witnesses`, `consequence`, or `summary`. Defaults to `summary` with
+    /// `--where`, and otherwise to `carriers`.
+    #[arg(long, value_enum)]
+    pub mode: Option<QueryModeArg>,
+    /// Which alleles `--mode summary` lists.
+    #[command(flatten)]
+    pub filter: FilterArgs,
     /// Adds the genes, effects and numbers of this annotation (see `warptile annotate --input`) to
     /// the table of `--mode summary`.
     #[arg(long, value_name = "NAME")]
     pub annotation: Option<String>,
-    /// Contig name (e.g., `chr1`).
+    /// Contig name (e.g., `chr1`). `summary` can do without, for all contigs.
     #[arg(long)]
-    pub contig: String,
+    pub contig: Option<String>,
     /// Zero-based genomic position (for `carriers` and `witnesses`).
     #[arg(long, default_value_t = 0)]
     pub pos: u32,

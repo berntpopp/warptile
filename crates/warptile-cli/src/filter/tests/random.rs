@@ -280,16 +280,6 @@ fn counts(filter: &Filter, row: &Row) -> Vec<SampleCount> {
             let reached = |depth: u32| levels.iter().filter(|level| depth >= **level).count();
             let depth = call.depth.map(reached);
             let holds = test.condition.holds(genotype, depth);
-            if let Some(truth) = test.condition.class_truth(depth) {
-                let by_class = match genotype {
-                    Genotype::Het { .. } => truth.het,
-                    Genotype::Hom { .. } => truth.hom,
-                    Genotype::NonCarrier => truth.noncarrier,
-                    Genotype::NoCall => truth.nocall,
-                    Genotype::NoCopy => false,
-                };
-                assert_eq!(by_class, holds);
-            }
             count.holds += u32::from(holds);
             count.with_locus += u32::from(genotype != Genotype::NoCopy);
         }
@@ -314,7 +304,8 @@ fn check(store: &Store, expr: &Expr, filters: &[Filter; 2], row: &mut Row) -> Ou
     let naive = naive.map_or(Outcomes::UNKNOWN, Outcomes::of);
     assert_eq!(full, naive, "{}", context());
 
-    if full.is_true() {
+    // Nor can it be unknown elsewhere, as commands report how often it is.
+    if full != Outcomes::FALSE {
         let site = &row.site;
         let (pos, length) = (u64::from(site.pos), site.reference.len() as u64);
         if let Some(regions) = filter.regions() {
@@ -322,12 +313,6 @@ fn check(store: &Store, expr: &Expr, filters: &[Filter; 2], row: &mut Row) -> Ou
                 .iter()
                 .any(|r| r.admits(&site.chrom, pos, pos, length));
             assert!(kept, "{}\n{regions:?}", context());
-        }
-        if let Some(genes) = filter.genes() {
-            let kept = row
-                .gene_effect
-                .is_some_and(|(gene, _)| genes.contains(&gene));
-            assert!(kept, "{}\n{genes:?}", context());
         }
     }
     full
@@ -349,7 +334,7 @@ fn random_expressions_agree_with_the_naive_evaluator() {
             .compile(&printed)
             .unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(again.sample_tests(), filter.sample_tests());
-        pruned += usize::from(filter.regions().is_some() || filter.genes().is_some());
+        pruned += usize::from(filter.regions().is_some());
         let filters = [filter, again];
         for _ in 0..25 {
             let mut row = row(&mut random);

@@ -10,7 +10,9 @@ use crate::cmd_analytics::set;
 use crate::cmd_coverage::depth_filter;
 use crate::relatives_input::{read_keep, read_pairs};
 use crate::store_meta::StoreMeta;
-use crate::subject_table::{Covariate, SampleLookup, SubjectTable, TableKind, read_text};
+use crate::subject_table::{
+    Covariate, SampleLookup, SubjectTable, TableKind, is_missing, read_text,
+};
 
 /// Excess kurtosis above which a trait gets a warning, that of the Laplace distribution.
 const HEAVY_TAILS: f64 = 3.0;
@@ -239,6 +241,38 @@ fn code_words(column: &mut [Option<&str>]) {
             *cell = "0";
         }
     }
+}
+
+/// Whether each subject is a case, from the values of the attribute `name`, which are coded as for
+/// `gwas --case-control`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for other values.
+pub fn case_status(
+    name: &str,
+    mut values: Vec<Option<&str>>,
+) -> Result<Vec<Option<bool>>, CoreError> {
+    code_words(&mut values);
+    let refused = |value: &dyn std::fmt::Display| {
+        CoreError::Codec(format!(
+            "attribute {name:?} has the value {value}; cases and controls are coded as 1 and 0, 2 \
+             and 1, or case and control"
+        ))
+    };
+    let number = |value: Option<&str>| match value.filter(|v| !is_missing(v)) {
+        Some(text) => text.parse().map(Some).map_err(|_| refused(&text)),
+        None => Ok(None),
+    };
+    let numbers = values.into_iter().map(number);
+    let mut numbers = numbers.collect::<Result<Vec<Option<f64>>, _>>()?;
+    code_as_zero_and_one(name, &mut numbers)?;
+    let status = |value: f64| match value {
+        0.0 => Ok(false),
+        1.0 => Ok(true),
+        other => Err(refused(&other)),
+    };
+    let coded = numbers.into_iter().map(|v| v.map(status).transpose());
+    coded.collect()
 }
 
 /// Turns PLINK's coding, 1 for controls and 2 for cases, into 0 and 1.

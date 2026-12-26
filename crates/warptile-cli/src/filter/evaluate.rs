@@ -53,21 +53,6 @@ pub struct SampleTest {
     pub technology: Option<String>,
 }
 
-/// What has to be read to evaluate an expression.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)] // Independent answers, not states.
-pub struct Needs {
-    /// Genes, effects or fields of the annotation.
-    pub annotation: bool,
-    /// [`StoredCounts`]
-    pub counts: bool,
-    pub hwe: bool,
-    pub genotypes: bool,
-    pub gq: bool,
-    pub pass: bool,
-    pub depth: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NumberField {
     Pos,
@@ -136,6 +121,24 @@ pub(super) enum Tree {
 }
 
 impl Tree {
+    /// Puts parts that need less to be read before others, as a part can make the rest needless.
+    pub fn cheapest_first(&mut self, leaves: &[Leaf]) -> u8 {
+        match self {
+            Self::Leaf(index) => leaves.get(*index).map_or(0, Leaf::cost),
+            Self::Not(part) => part.cheapest_first(leaves),
+            Self::And(parts) | Self::Or(parts) => {
+                let mut ranked: Vec<(u8, Self)> = Vec::with_capacity(parts.len());
+                for mut part in parts.drain(..) {
+                    ranked.push((part.cheapest_first(leaves), part));
+                }
+                ranked.sort_by_key(|(cost, _)| *cost);
+                let most = ranked.last().map_or(0, |(cost, _)| *cost);
+                parts.extend(ranked.into_iter().map(|(_, part)| part));
+                most
+            }
+        }
+    }
+
     pub fn negated(self, negated: bool) -> Self {
         if negated {
             Self::Not(Box::new(self))
@@ -184,43 +187,15 @@ impl Filter {
         &self.tests
     }
 
-    pub fn needs(&self) -> Needs {
-        let mut needs = Needs {
-            genotypes: !self.tests.is_empty(),
-            gq: self.tests.iter().any(|test| test.condition.uses_gq()),
-            pass: self.tests.iter().any(|test| test.condition.uses_pass()),
-            depth: self.tests.iter().any(|test| test.condition.uses_depth()),
-            ..Needs::default()
-        };
-        for leaf in &self.leaves {
-            match leaf {
-                Leaf::Number(field, _) | Leaf::NumberMissing(field) => match field {
-                    NumberField::Pos => {}
-                    NumberField::Hwe => needs.hwe = true,
-                    _ => needs.counts = true,
-                },
-                Leaf::Column(..)
-                | Leaf::ColumnMissing(_)
-                | Leaf::Text(..)
-                | Leaf::TextMissing(_)
-                | Leaf::Gene(..)
-                | Leaf::Effect(..) => needs.annotation = true,
-                _ => {}
-            }
-        }
-        needs
+    /// Whether the result depends on genotype qualities.
+    pub fn uses_gq(&self) -> bool {
+        self.tests.iter().any(|test| test.condition.uses_gq())
     }
 
     /// Where selected alleles can be, or `None` if anywhere. An allele that no region
-    /// [admits](Region::admits) is never selected.
+    /// [admits](Region::admits) is never selected, and the expression is not unknown for it.
     pub fn regions(&self) -> Option<Vec<Region>> {
         prune::regions(&self.tree, &self.leaves, true)
-    }
-
-    /// Ascending indices of the genes for which the expression can be true, or `None` if it can also
-    /// be for others or without a gene.
-    pub fn genes(&self) -> Option<Vec<u32>> {
-        prune::genes(&self.tree, &self.leaves)
     }
 
     /// Truth for an allele and the indices of one of its genes and the effect on it. An allele
@@ -261,6 +236,20 @@ fn by_index<T: Copy>(table: &[T], index: u32) -> Option<T> {
 }
 
 impl Leaf {
+    /// Rank by what has to be read: the annotation is there with the sites, then come the stored
+    /// counts, and last the genotypes.
+    const fn cost(&self) -> u8 {
+        match self {
+            Self::Number(NumberField::Pos, _)
+            | Self::NumberMissing(NumberField::Pos)
+            | Self::Never
+            | Self::Chrom(_) => 0,
+            Self::Number(..) | Self::NumberMissing(_) => 2,
+            Self::Count(..) | Self::Fraction(..) => 3,
+            _ => 1,
+        }
+    }
+
     fn outcome<S: SiteValues + ?Sized>(&self, row: &Row<'_, S>) -> Outcomes {
         let site = row.site;
         let one_of = |all: &[String], text: &str| Outcomes::of(all.iter().any(|t| t == text));

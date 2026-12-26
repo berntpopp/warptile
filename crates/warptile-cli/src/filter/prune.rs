@@ -4,7 +4,6 @@
 //! place where it can. Whatever says nothing about the place gives `None`.
 
 use super::evaluate::{Leaf, NumberField, NumberTest, Tree};
-use super::outcomes::Outcomes;
 use super::syntax::Op;
 
 /// Pairs of regions to compare before an intersection is given up for one of its sides.
@@ -165,27 +164,4 @@ fn positions(op: Op, limit: f64) -> Option<Vec<Region>> {
 pub(super) fn whole(number: f64) -> Option<u64> {
     let exact = number.fract() == 0.0 && (0.0..=9e15).contains(&number);
     exact.then(|| format!("{:.0}", number.abs()).parse().ok())?
-}
-
-pub(super) fn genes(tree: &Tree, leaves: &[Leaf]) -> Option<Vec<u32>> {
-    let leaf = |index: usize, goal| match leaves.get(index)? {
-        // Rows without a gene have this truth, and no index to keep them by.
-        Leaf::Gene(_, absent) if absent.contains(Outcomes::of(goal)) => None,
-        Leaf::Gene(table, _) => {
-            let wanted = Outcomes::of(goal);
-            Some(table.iter().map(|truth| *truth == wanted).collect())
-        }
-        _ => None,
-    };
-    let both = |a: Vec<bool>, b: Vec<bool>| a.iter().zip(&b).map(|(a, b)| *a && *b).collect();
-    let either = |all: Vec<Vec<bool>>| {
-        let any = all.into_iter().reduce(|a, b| {
-            let pairs = a.iter().zip(&b);
-            pairs.map(|(a, b)| *a || *b).collect()
-        });
-        any.unwrap_or_default()
-    };
-    let found = follow(tree, true, &leaf, &both, &either)?;
-    let indices = (0_u32..).zip(found).filter(|(_, wanted)| *wanted);
-    Some(indices.map(|(index, _)| index).collect())
 }

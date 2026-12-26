@@ -4,6 +4,7 @@
 //! of it is erased with a subject. The format is in `docs/spec/wreg-regions-v1.md`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -109,6 +110,19 @@ impl RegionSet {
         intervals
             .map(|(start, end)| u64::from(end.saturating_sub(*start)))
             .sum()
+    }
+
+    /// The regions as lines of a BED file.
+    pub fn to_bed(&self, contigs: &ContigRegistry) -> String {
+        let mut out = String::new();
+        for (contig, intervals) in &self.contigs {
+            let name = contigs.name_or_fallback(*contig);
+            for (start, end) in intervals {
+                // Formatting into a `String` cannot fail.
+                let _ = writeln!(out, "{name}\t{start}\t{end}");
+            }
+        }
+        out
     }
 
     /// Contigs with regions, ascending.

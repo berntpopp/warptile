@@ -22,6 +22,8 @@ use crate::coverage_input::Track;
 use crate::layer_file::{self, Magic};
 use crate::store_sites::{RawBlock, SiteFile};
 
+mod levels;
+
 const MAGIC: Magic = Magic {
     file: *b"WCOV\x01\x00\x00\x00",
     blocks: *b"WCVB\x01\x00\x00\x00",
@@ -285,14 +287,36 @@ impl Coverage {
         Ok(())
     }
 
+    /// Number of the first track of each file when all are counted together.
+    fn first_tracks(&self) -> Vec<u32> {
+        let mut tracks = 0_u32;
+        let parts = self.parts.iter().map(|part| {
+            let count = u32::try_from(part.header.tracks.len()).unwrap_or(u32::MAX);
+            let first = tracks;
+            tracks = tracks.saturating_add(count);
+            first
+        });
+        parts.collect()
+    }
+
+    /// Number of the track of each subject when all are counted together.
+    fn track_numbers(&self) -> BTreeMap<GlobalSubjectId, u32> {
+        let starts = self.first_tracks();
+        let number = |c: &SubjectCoverage<'_>| {
+            let index = u32::try_from(c.index).ok()?;
+            Some(starts.get(c.part)?.saturating_add(index))
+        };
+        let subjects = self.subjects();
+        let numbers = subjects.iter().filter_map(|(s, c)| Some((*s, number(c)?)));
+        numbers.collect()
+    }
+
     /// Genotypes with at least `min_depth` reads.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if coverage was stored without that level.
     pub fn filter(self, min_depth: u32) -> Result<DepthFilter, CoreError> {
-        let mut starts = Vec::new();
         let mut levels = Vec::new();
-        let mut tracks = 0_u32;
         for part in &self.parts {
             let level = part.header.levels.iter().position(|l| *l == min_depth);
             let level = level.and_then(|l| u8::try_from(l.saturating_add(1)).ok());
@@ -304,17 +328,9 @@ impl Coverage {
                     part.header.levels
                 ))
             })?);
-            starts.push(tracks);
-            let count = u32::try_from(part.header.tracks.len()).unwrap_or(u32::MAX);
-            tracks = tracks.saturating_add(count);
         }
-        let number = |c: &SubjectCoverage<'_>| {
-            let index = u32::try_from(c.index).ok()?;
-            Some(starts.get(c.part)?.saturating_add(index))
-        };
-        let track_of = self.subjects();
-        let track_of = track_of.iter().filter_map(|(s, c)| Some((*s, number(c)?)));
-        let track_of: BTreeMap<GlobalSubjectId, u32> = track_of.collect();
+        let starts = self.first_tracks();
+        let track_of = self.track_numbers();
         let parts: Vec<(Mutex<SiteFile>, u8, u32)> = self
             .parts
             .into_iter()
@@ -343,18 +359,8 @@ fn read_changes(
     start: u32,
     out: &mut Vec<CoverageChange>,
 ) -> Result<(), CoreError> {
-    let (entry, bytes) = {
-        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = file.entries().binary_search_by_key(&window, |e| e.window);
-        let entry = found.ok().and_then(|i| file.entries().get(i).cloned());
-        let Some(entry) = entry else {
-            return Ok(());
-        };
-        let bytes = file.read(std::slice::from_ref(&entry))?;
-        (entry, bytes)
-    };
     let base = window.window_idx.saturating_mul(WINDOW_SIZE_BP);
-    for (track, changes) in decode_block(entry.count(), &bytes.unpack_raw(&entry)?)? {
+    for (track, changes) in read_window(file, window)? {
         let track = start.saturating_add(u32::try_from(track).unwrap_or(u32::MAX));
         let mut covered = false;
         for (offset, reached) in changes {
@@ -369,4 +375,22 @@ fn read_changes(
         }
     }
     Ok(())
+}
+
+/// Changes of the tracks of a file in a window, by index of the track.
+fn read_window(
+    file: &Mutex<SiteFile>,
+    window: WindowId,
+) -> Result<Vec<(usize, Changes)>, CoreError> {
+    let (entry, bytes) = {
+        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = file.entries().binary_search_by_key(&window, |e| e.window);
+        let entry = found.ok().and_then(|i| file.entries().get(i).cloned());
+        let Some(entry) = entry else {
+            return Ok(Vec::new());
+        };
+        let bytes = file.read(std::slice::from_ref(&entry))?;
+        (entry, bytes)
+    };
+    decode_block(entry.count(), &bytes.unpack_raw(&entry)?)
 }
