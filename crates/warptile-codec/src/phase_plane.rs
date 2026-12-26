@@ -175,6 +175,19 @@ impl PhasePlane {
     /// # Errors
     /// Returns wire errors, or [`CoreError::Codec`] for an unknown version or invalid content.
     pub fn decode_wire(bytes: &[u8], sites: &[PhaseSiteRef<'_>]) -> Result<Self, CoreError> {
+        Self::decode_until(bytes, sites, u32::MAX)
+    }
+
+    /// Same as [`Self::decode_wire`], but `first` ends with the allele `last`, which saves the time
+    /// for those behind it. `sites` must still be all.
+    ///
+    /// # Errors
+    /// Same as [`Self::decode_wire`].
+    pub fn decode_until(
+        bytes: &[u8],
+        sites: &[PhaseSiteRef<'_>],
+        last: u32,
+    ) -> Result<Self, CoreError> {
         let (stored, order_bits) = parse_block(bytes)?;
         let StoredPhase {
             runs,
@@ -185,7 +198,8 @@ impl PhasePlane {
         let mut order = HaplotypeOrder::new(subject_bound(sites)?)?;
         let mut coder = Coder::Read(Decoder::new(order_bits));
         let mut first = BTreeMap::new();
-        for site in sites {
+        let wanted = sites.partition_point(|site| site.site_key <= last);
+        for site in sites.iter().take(wanted) {
             let phased_het = site.phased.andnot(site.hom_alt);
             let mut ids = Vec::new();
             order.code_site(&site_calls(site, &phased_het), &mut ids, &mut coder);
@@ -200,6 +214,13 @@ impl PhasePlane {
             if !set.is_empty() {
                 first.insert(site.site_key, set);
             }
+        }
+        if wanted < sites.len() {
+            return Ok(Self {
+                first,
+                star_first,
+                runs,
+            });
         }
         if !unphased.is_empty() {
             return Err(codec_err("haplotype order of an unknown allele"));
@@ -223,7 +244,7 @@ impl PhasePlane {
     /// Returns wire errors, or [`CoreError::Codec`] for an unknown version or invalid content.
     pub fn decode_wire_alone(bytes: &[u8]) -> Result<Option<Self>, CoreError> {
         let (stored, order_bits) = parse_block(bytes)?;
-        // Zeros at the end are left out, so that all bits are zero if nothing is there.
+        // Zeros at the end are left out, and code zero decodes to unset bits only.
         Ok(order_bits.is_empty().then_some(Self {
             first: stored.unphased,
             star_first: stored.star_first,

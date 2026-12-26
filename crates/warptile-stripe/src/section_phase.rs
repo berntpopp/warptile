@@ -202,7 +202,9 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         };
         let (mut section, _) = self.decode_section_slice(slice, Some(&part))?;
         if needs_all {
-            let plane = PhasePlane::decode_wire(stored_phase, &phase_sites(&section.sites))?;
+            let sites = phase_sites(&section.sites);
+            let last = alleles.last().copied().unwrap_or(0);
+            let plane = PhasePlane::decode_until(stored_phase, &sites, last)?;
             phase = SectionPhase::Loaded(plane);
         }
         section.phase = phase;
