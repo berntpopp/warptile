@@ -127,7 +127,7 @@ flowchart TB
 | `warptile-stripe` | `.wtl` `SuperTile` & zero-copy `SuperTileView<B>`, slim `coitrees` `BoundaryIndex`, single-framed `.wtl.col` `DetachedColumn` + `RankCellOverlay`, `.wtl.ann` `AlleleAnnotationTable`, `SomaticPlane`, register-fused `rayon` cascade & `StripeCascadeBenchUnit` |
 | `warptile-catalog` | Compact CAS `ManifestSnapshot` + partitioned KV (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`), `PutMode::Create` `.blob`/`.wtl` objects, durable `WWAL` `ShardedMemWal` with L0 backpressure, batched 5%-tombstone `StripeCompactor`, lazy LRU `SuperTileView` cache, GDPR shred scrub & GC |
 | `warptile-io` | `noodles` VCFv4.2–v4.5 / GVCF (`<NON_REF>`/`<*>`, haploid `PL`, `LAA=.`, `0/0` collapsing, symbolic SV `StructuralClaim`) / BCFv2.2 I/O, streaming bidirected per-contig `rGFA` & `-`-strand `GAF`, `8,192`-row streaming Arrow `RecordBatchReader`, C++ `plink2`-conformant `.pgen` (`vrtype` `{0, 4, 6, 7}`) |
-| `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all 13 subcommands |
+| `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all subcommands |
 
 ## CLI Quickstart (18 Subcommands)
 
