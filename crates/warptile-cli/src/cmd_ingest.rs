@@ -24,6 +24,7 @@ use warptile_io::{
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
+use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
@@ -50,9 +51,12 @@ fn check_and_register(
     map: Option<&SampleMap>,
     params: ResolvedIngestParams,
     planned: &[PlannedCallset],
+    input: ImportedFile,
 ) -> Result<(), CoreError> {
     check_new_callsets(engine, map, planned, params.modality, params.partition)?;
     register_samples(engine, meta, map, params.karyotype, planned)?;
+    meta.import_log()
+        .add(engine, input.finish()?, planned.iter().map(|p| p.callset))?;
     meta.save()
 }
 
@@ -63,6 +67,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
+    let input = ImportedFile::new(&args.input, args.label.as_deref());
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let options = VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(coord_system_of(engine)),
@@ -82,7 +87,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         storage_profile: params.storage_profile,
         notes: Arc::default(),
     };
-    let how = (&options, sample_map.as_ref());
+    let how = (&options, sample_map.as_ref(), input);
     let mut report = if args.bulk_load {
         ingest_vcf_bulk_streaming(engine, meta, cryptor, args, params, how).await?
     } else {
@@ -123,7 +128,7 @@ async fn ingest_vcf_by_callset(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    (options, sample_map): (&VcfIngestOptions, Option<&SampleMap>),
+    (options, sample_map, input): (&VcfIngestOptions, Option<&SampleMap>, ImportedFile),
 ) -> Result<serde_json::Value, CoreError> {
     let cap_cryptor = if params.storage_profile.is_locus_only() {
         None
@@ -157,7 +162,7 @@ async fn ingest_vcf_by_callset(
         })
         .collect();
     meta.index_sites(callsets.take_sites());
-    check_and_register(engine, meta, sample_map, params, &planned)?;
+    check_and_register(engine, meta, sample_map, params, &planned, input)?;
     commit_scope_first(engine, args).await?;
     let mut per_callset = Vec::with_capacity(callsets.len());
     while !callsets.is_empty() {
@@ -185,7 +190,7 @@ async fn ingest_vcf_bulk_streaming(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    (options, sample_map): (&VcfIngestOptions, Option<&SampleMap>),
+    (options, sample_map, input): (&VcfIngestOptions, Option<&SampleMap>, ImportedFile),
 ) -> Result<serde_json::Value, CoreError> {
     apply_modality_scope_and_qc(
         engine,
@@ -258,7 +263,7 @@ async fn ingest_vcf_bulk_streaming(
     let meta_index_ms = t_meta_idx.elapsed().as_secs_f64() * 1_000.0;
     let t_meta_save = Instant::now();
     meta.site_lists().save(output.site_list.as_deref())?;
-    check_and_register(engine, meta, sample_map, params, &planned)?;
+    check_and_register(engine, meta, sample_map, params, &planned, input)?;
     let meta_save_ms = t_meta_save.elapsed().as_secs_f64() * 1_000.0;
 
     let active_session = if let Some(s) = session {
@@ -412,6 +417,7 @@ pub(crate) async fn ingest_rgfa_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
+    let input = ImportedFile::new(&args.input, args.label.as_deref());
     let graph = RgfaGraph::from_path(&args.input, coord_system_of(engine))?;
     let snarls = graph.detect_snarls();
     let records = graph.walks_to_records();
@@ -447,7 +453,7 @@ pub(crate) async fn ingest_rgfa_file(
         callset: params.callset_id,
         subject,
     };
-    check_and_register(engine, meta, None, params, &[planned])?;
+    check_and_register(engine, meta, None, params, &[planned], input)?;
     commit_scope_first(engine, args).await?;
     let receipt = engine.ingest_callset(sub).await?;
     let snapshot = engine.flush().await?;
@@ -472,6 +478,7 @@ pub(crate) async fn ingest_gaf_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
+    let input = ImportedFile::new(&args.input, args.label.as_deref());
     let graph = if let Some(rgfa_path) = &args.rgfa {
         RgfaGraph::from_path(rgfa_path, coord_system_of(engine))?
     } else {
@@ -512,7 +519,7 @@ pub(crate) async fn ingest_gaf_file(
         callset: params.callset_id,
         subject,
     };
-    check_and_register(engine, meta, None, params, &[planned])?;
+    check_and_register(engine, meta, None, params, &[planned], input)?;
     commit_scope_first(engine, args).await?;
     let receipt = engine.ingest_callset(sub).await?;
     let snapshot = engine.flush().await?;

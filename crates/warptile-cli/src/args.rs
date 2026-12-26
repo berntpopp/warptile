@@ -9,6 +9,7 @@ use warptile_core::{
 };
 
 use crate::args_annotate::AnnotateArgs;
+use crate::args_catalog::{CallsetsArgs, RegionsArgs, ReplaceArgs};
 
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
 #[derive(Debug, Parser)]
@@ -59,8 +60,12 @@ pub enum Command {
     Gwas(crate::args_analytics::GwasArgs),
     /// Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics.
     Samples(crate::args_analytics::SamplesArgs),
+    /// List the callsets: person, technology, status, and the file each was read from.
+    Callsets(CallsetsArgs),
     /// Add, remove or print the sequencing depth of samples or the target regions of capture kits.
     Coverage(crate::args_analytics::CoverageArgs),
+    /// Add, remove or list named sets of regions from `BED` files, which filters can refer to.
+    Regions(RegionsArgs),
     /// Find related and duplicate samples (`KING` kinship), and a set of unrelated ones.
     Relatedness(crate::args_relatedness::RelatednessArgs),
     /// Estimate the sex and sex chromosomes of samples from genotypes, `DP` and coverage files.
@@ -188,6 +193,9 @@ pub struct IngestArgs {
     /// rejected.
     #[arg(long)]
     pub coord_system: Option<String>,
+    /// Text to tell this import from others in `warptile callsets`, such as `deepvariant-1.8`.
+    #[arg(long, value_parser = crate::import_log::parse_label)]
+    pub label: Option<String>,
     /// Optional 0-based `BED` file defining the static [`warptile_core::AssayScope`] intervals
     /// for `--modality` (e.g., exome capture kit or targeted amplicon panel).
     #[arg(long)]
@@ -208,34 +216,6 @@ pub struct IngestArgs {
     /// writes during the batch, and executes one single-CAS `.wtl` compaction commit at the end.
     #[arg(long, default_value_t = false)]
     pub bulk_load: bool,
-}
-
-/// Arguments for `warptile replace`.
-#[derive(Debug, Args)]
-pub struct ReplaceArgs {
-    /// Store location and keyring options.
-    #[command(flatten)]
-    pub access: StoreAccessArgs,
-    /// Active `CallsetId` (`v1`) to replace.
-    #[arg(long)]
-    pub old_callset_id: u64,
-    /// Fresh `CallsetId` (`v2`) for the replacement.
-    #[arg(long)]
-    pub new_callset_id: u64,
-    /// Replacement `VCF`/`GVCF`/`BCF` input path.
-    #[arg(long)]
-    pub input: PathBuf,
-    /// Capsule fidelity mode (default: `quantized` for `biobank-dual`, otherwise `lossless`).
-    #[arg(long, value_enum)]
-    pub mode: Option<CapsuleModeArg>,
-    /// Coordinate system of the input (`GRCh38`, `GRCh37`, `T2T-CHM13v2.0` or another `seqcol` /
-    /// `pggname` descriptor). Fixed by the first ingest (default `GRCh38`); input of another one is
-    /// rejected.
-    #[arg(long)]
-    pub coord_system: Option<String>,
-    /// Accept an input whose sample has another name than the replaced callset's.
-    #[arg(long)]
-    pub allow_sample_rename: bool,
 }
 
 /// Arguments for `warptile delete`.
@@ -433,6 +413,15 @@ impl From<ModalityArg> for ModalitySlot {
             ModalityArg::GraphGiraffe => Self::GraphGiraffe,
         }
     }
+}
+
+/// Name of a technology as `--modality` takes it.
+#[must_use]
+pub fn technology_name(slot: ModalitySlot) -> String {
+    let mut all = ModalityArg::value_variants().iter();
+    let known = all.find(|m| ModalitySlot::from(**m) == slot);
+    let value = known.and_then(ValueEnum::to_possible_value);
+    value.map_or_else(|| format!("{slot:?}"), |v| v.get_name().to_owned())
 }
 
 /// Germline vs. somatic partition CLI enum.

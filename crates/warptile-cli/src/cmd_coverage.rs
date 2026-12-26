@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -17,6 +17,7 @@ use crate::cmd_annotate::sha256_of;
 use crate::coverage_input::{read_depth, read_targets};
 use crate::coverage_layer::{Coverage, MAX_LEVELS, TRACKS_PER_FILE, TrackInfo};
 use crate::output::OutputFile;
+use crate::run_record::name_of;
 use crate::store_lock::acquire_write_lock;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, require_store};
@@ -60,7 +61,11 @@ pub async fn run_coverage(args: &CoverageArgs) -> Result<Value, CoreError> {
     Ok(status)
 }
 
-fn subjects_named(meta: &StoreMeta, names: &[String]) -> Result<BTreeSet<u64>, CoreError> {
+/// Subjects with these names, which can also be `id:<number>`.
+///
+/// # Errors
+/// Returns [`CoreError::NotFound`] for an unknown name and [`CoreError::Codec`] for a shared one.
+pub fn subjects_named(meta: &StoreMeta, names: &[String]) -> Result<BTreeSet<u64>, CoreError> {
     let lookup = SampleLookup::new(meta, &[]);
     let find = |name: &String| {
         let found = lookup.resolve(name).map_err(CoreError::Codec)?;
@@ -161,11 +166,6 @@ fn add(
         bytes = bytes.saturating_add(coverage.add(&levels, tracks)?);
     }
     Ok(bytes)
-}
-
-fn name_of(path: &Path) -> String {
-    let name = path.file_name().unwrap_or(path.as_os_str());
-    name.to_string_lossy().into_owned()
 }
 
 /// Summary for the status of commands.

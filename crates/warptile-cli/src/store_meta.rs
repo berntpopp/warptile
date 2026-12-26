@@ -16,6 +16,7 @@ use warptile_stripe::AlleleAnnotationTable;
 
 use crate::annotation_layer;
 use crate::cohort_scan::active_subjects;
+use crate::import_log::ImportLog;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta_bin::{
@@ -35,6 +36,7 @@ const LEGACY_ALLELE_OWNERS_FILE: &str = "allele_owners.json";
 const SAMPLES_FILE: &str = "samples.json";
 const ANNOTATIONS_DIR: &str = "annotations";
 const COVERAGE_DIR: &str = "coverage";
+const REGIONS_DIR: &str = "regions";
 
 /// Persisted sample entry for `.psam` and CLI display.
 #[derive(Debug, Clone)]
@@ -127,6 +129,18 @@ impl StoreMeta {
     #[must_use]
     pub fn coverage_dir(&self) -> PathBuf {
         self.root.join(COVERAGE_DIR)
+    }
+
+    /// Directory of the named region sets.
+    #[must_use]
+    pub fn regions_dir(&self) -> PathBuf {
+        self.root.join(REGIONS_DIR)
+    }
+
+    /// Records of the input files.
+    #[must_use]
+    pub fn import_log(&self) -> ImportLog {
+        ImportLog::new(&self.root)
     }
 
     /// Site lists of the bulk loads.

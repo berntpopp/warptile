@@ -155,6 +155,8 @@ command fails when `--store` does not exist.
 | `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
 | `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
 | `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
+| `callsets` | List the callsets: person, technology, status, and since this release the name, SHA-256, date and `--label` of the file each was read from |
+| `regions` | Add, remove or list named sets of regions from `BED` files, for `in_bed(NAME)` in filters |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |

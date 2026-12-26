@@ -175,7 +175,7 @@ pub fn read_depth(
         out.track.depths = Some(depths);
         return Ok(out.finish());
     }
-    let skipped = for_each_interval(path, contigs, |contig, range, value| {
+    let unknown = for_each_interval(path, contigs, |contig, range, value| {
         let depth = depth_of(value)?;
         // The class 0:1 is a depth of 0, but 10:20 is none.
         depths.limits |= depth.0 < depth.1 && depth.1 > 1.0;
@@ -183,7 +183,7 @@ pub fn read_depth(
         out.add(contig, range, depth)
     })?;
     out.track.depths = Some(depths);
-    out.track.unknown_contig = skipped;
+    out.track.unknown_contig = unknown.values().sum();
     Ok(out.finish())
 }
 
@@ -197,7 +197,7 @@ pub fn read_targets(
     levels: &[u32],
 ) -> Result<Track, CoreError> {
     let mut regions = Vec::new();
-    let skipped = for_each_interval(path, contigs, |contig, (start, end), _| {
+    let unknown = for_each_interval(path, contigs, |contig, (start, end), _| {
         if start >= end {
             return Err(format!("the interval {start}-{end} is empty"));
         }
@@ -219,7 +219,7 @@ pub fn read_targets(
             previous = Some((contig, end));
         }
     }
-    out.track.unknown_contig = skipped;
+    out.track.unknown_contig = unknown.values().sum();
     Ok(out.finish())
 }
 
@@ -236,16 +236,20 @@ fn depth_of(value: Option<&str>) -> Result<DepthRange, String> {
 }
 
 /// Calls `visit` with contig, 0-based half-open interval and fourth column of each line. Returns the
-/// number of lines on unknown contigs.
-fn for_each_interval(
+/// contigs that the store does not know, with their number of lines.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors, and [`CoreError::Codec`] with the line number on
+/// malformed lines and on what `visit` refuses.
+pub fn for_each_interval(
     path: &Path,
     contigs: &ContigRegistry,
     mut visit: impl FnMut(ContigId, (u32, u32), Option<&str>) -> Result<(), String>,
-) -> Result<u64, CoreError> {
+) -> Result<BTreeMap<String, u64>, CoreError> {
     let mut reader = open_text(path)?;
     let mut line = String::new();
     let mut last: (String, Option<ContigId>) = (String::new(), None);
-    let mut skipped = 0_u64;
+    let mut unknown: BTreeMap<String, u64> = BTreeMap::new();
     let mut number = 0_u64;
     loop {
         number = number.saturating_add(1);
@@ -253,7 +257,7 @@ fn for_each_interval(
         line.clear();
         let read = reader.read_line(&mut line);
         if read.map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))? == 0 {
-            return Ok(skipped);
+            return Ok(unknown);
         }
         let text = line.trim_end();
         if text.is_empty()
@@ -267,13 +271,17 @@ fn for_each_interval(
         let name = columns.next().unwrap_or_default();
         let mut position = || columns.next().and_then(|c| c.parse::<u32>().ok());
         let range = position().zip(position());
-        let range = range.ok_or_else(|| failed("no contig, start and end".to_owned()))?;
+        let range = range
+            .ok_or_else(|| failed("no contig, start and end, separated by tabs".to_owned()))?;
         if name != last.0 {
             last = (name.to_owned(), contigs.id_of(name));
         }
         match last.1 {
             Some(contig) => visit(contig, range, columns.next()).map_err(failed)?,
-            None => skipped = skipped.saturating_add(1),
+            None => match unknown.get_mut(name) {
+                Some(lines) => *lines = lines.saturating_add(1),
+                None => _ = unknown.insert(name.to_owned(), 1),
+            },
         }
     }
 }

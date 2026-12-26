@@ -8,8 +8,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -438,18 +436,8 @@ impl LayerHeader {
     }
 }
 
-/// Path of the layer `name`.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] for a name that is not made of letters, digits, `-`, `_` and `.`.
 fn layer_path(dir: &Path, name: &str) -> Result<PathBuf, CoreError> {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    if name.is_empty() || name.starts_with('.') || !name.chars().all(allowed) {
-        return Err(CoreError::Codec(format!(
-            "annotation layer name {name:?}: use letters, digits, '-', '_' and '.'"
-        )));
-    }
-    Ok(dir.join(format!("{name}.{EXTENSION}")))
+    layer_file::named_path(dir, name, "annotation layer", EXTENSION)
 }
 
 /// Names of the layers below `dir`, sorted.
@@ -457,23 +445,7 @@ fn layer_path(dir: &Path, name: &str) -> Result<PathBuf, CoreError> {
 /// # Errors
 /// Returns [`CoreError::Storage`] if the directory cannot be read.
 pub fn layer_names(dir: &Path) -> Result<Vec<String>, CoreError> {
-    let io_err = |e| CoreError::Storage(format!("read_dir {}: {e}", dir.display()));
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io_err(e)),
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(io_err)?.path();
-        if path.extension().is_some_and(|e| e == EXTENSION)
-            && let Some(name) = path.file_stem().and_then(|s| s.to_str())
-        {
-            names.push(name.to_owned());
-        }
-    }
-    names.sort_unstable();
-    Ok(names)
+    layer_file::names_in(dir, EXTENSION)
 }
 
 /// Writes the layer `name` below `dir`, replacing one of the same name. Returns its size.
