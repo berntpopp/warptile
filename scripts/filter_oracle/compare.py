@@ -75,14 +75,14 @@ def ask_warptile(store, case, out):
     return selected, status
 
 
-def differences(cohort, expected, found):
-    """Texts that describe how two results differ, and whether tied HWE outcomes explain all of it."""
+def differences(expected, found):
+    """Texts that describe how two results differ."""
     if isinstance(expected, str) and isinstance(found, str):
-        return [], False
+        return []
     if isinstance(expected, str):
-        return [f"accepted, but must be refused: {expected}"], False
+        return [f"accepted, but must be refused: {expected}"]
     if isinstance(found, str):
-        return [f"refused, but valid: {found.splitlines()[0]}"], False
+        return [f"refused, but valid: {found.splitlines()[0]}"]
     (selected, unknown), (own, status) = expected, found
     out = []
     name = lambda key: ":".join(map(str, key))
@@ -99,9 +99,7 @@ def differences(cohort, expected, found):
         out.append(f"the status has selected={status.get('selected')}, the table {len(own)} rows")
     if status.get("unknown") != len(unknown):
         out.append(f"unknown={status.get('unknown')} instead of {len(unknown)}")
-    ties = bool(lost or extra) and all(k in cohort.alleles and cohort.alleles[k].stats["hwe_tied"]
-                                       for k in lost + extra)
-    return out, ties
+    return out
 
 
 def check_import(store, cohort, out):
@@ -131,7 +129,7 @@ def check_import(store, cohort, out):
             for column, name in (("AC", "ac"), ("AN", "an"), ("CARRIERS", "carriers")):
                 expect(column, key, int(row[column]), stats[name])
             hwe = None if stats["hwe"] is None else float(stats["hwe"])
-            expect("HWE of tied outcomes" if stats["hwe_tied"] else "HWE", key, number(row["HWE_MID_P"]), hwe)
+            expect("HWE", key, number(row["HWE_MID_P"]), hwe)
             genes = {g for g in row["GENE"].split(",") if g not in EMPTY}
             expect("genes", key, genes, {e.gene for e in allele.entries if e.gene})
             for field in NUMERIC_FIELDS:
@@ -155,12 +153,10 @@ def run_cases(title, cases, store, cohort, out, show, must_fail=False):
         expected = ask_oracle(cohort, case)
         if isinstance(expected, str) != must_fail:
             raise SystemExit(f"error in the oracle's own list: {case}: {expected}")
-        found, ties = differences(cohort, expected, ask_warptile(store, case, out))
+        found = differences(expected, ask_warptile(store, case, out))
         if not found:
             continue
         notes = [f"open reading: {r}" for r in case.options["unclear"]]
-        if ties and "hwe" in case.expression:
-            notes.append("open reading: hwe-ties")
         counts["open" if notes else "clear"] += 1
         if sum(counts.values()) <= show:
             print(f"  {case}{''.join(f'  [{n}]' for n in notes)}")
@@ -198,8 +194,7 @@ def main():
         results = [run_cases("expressions.txt", read_cases("expressions.txt"), store, cohort, out, args.show),
                    run_cases("errors.txt", read_cases("errors.txt"), store, cohort, out, args.show, must_fail=True),
                    run_cases("random", drawn, store, cohort, out, args.show)]
-    clear = [t for t in found if not t.startswith("HWE of tied")]
-    if failures or clear or any(sum(r) for r in results):
+    if failures or found or any(sum(r) for r in results):
         sys.exit("DIFFERENT")
     print("EQUAL")
 

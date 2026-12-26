@@ -1,6 +1,6 @@
 //! Truth for single alleles.
 
-use super::super::evaluate::kind;
+use super::super::allele_type;
 use super::*;
 
 const PKD1_HIGH: Option<(u32, u32)> = Some((0, 0));
@@ -239,7 +239,7 @@ fn types_do_not_depend_on_shared_bases() {
         ("A", "A[chr2:5[", "symbolic"),
     ] {
         assert_eq!(
-            kind(reference, alternate),
+            allele_type(reference.as_bytes(), alternate.as_bytes()),
             expected,
             "{reference}>{alternate}"
         );

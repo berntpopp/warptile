@@ -286,7 +286,7 @@ impl Leaf {
             Self::Ref(alleles) => one_of(alleles, site.reference()),
             Self::Alt(alleles) => one_of(alleles, site.alternate()),
             Self::Kind(kinds) => {
-                let kind = kind(site.reference(), site.alternate());
+                let kind = allele_type(site.reference().as_bytes(), site.alternate().as_bytes());
                 let wanted = KINDS
                     .iter()
                     .zip(kinds)
@@ -358,18 +358,17 @@ impl NumberField {
 
 /// Name of the type of an allele, one of [`KINDS`]. Bases that `REF` and `ALT` share at their ends do
 /// not matter, so that `CAA>CA` is a deletion.
-pub(super) fn kind(reference: &str, alternate: &str) -> &'static str {
-    let is_base = |b: u8| b.is_ascii_alphabetic();
-    if alternate.is_empty() || !alternate.bytes().all(is_base) {
+pub fn allele_type(reference: &[u8], alternate: &[u8]) -> &'static str {
+    if alternate.is_empty() || !alternate.iter().all(u8::is_ascii_alphabetic) {
         return "symbolic";
     }
-    let alike = |(a, b): &(u8, u8)| a.eq_ignore_ascii_case(b);
-    let ends = reference.bytes().rev().zip(alternate.bytes().rev());
+    let alike = |(a, b): &(&u8, &u8)| a.eq_ignore_ascii_case(b);
+    let ends = reference.iter().rev().zip(alternate.iter().rev());
     let suffix = ends.take_while(alike).count();
     let shorter = reference.len().min(alternate.len());
-    let starts = reference.bytes().zip(alternate.bytes());
+    let starts = reference.iter().zip(alternate.iter());
     let prefix = starts.take(shorter - suffix).take_while(alike).count();
-    let changed = |allele: &str| allele.len() - suffix - prefix;
+    let changed = |allele: &[u8]| allele.len() - suffix - prefix;
     match (changed(reference), changed(alternate)) {
         (1, 1) => "snv",
         (0, 0) => "complex",

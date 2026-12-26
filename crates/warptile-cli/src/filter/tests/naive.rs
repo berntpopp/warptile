@@ -117,9 +117,9 @@ impl Naive<'_> {
             "pos" => Content::Number(site.pos.into()),
             "ref" => text(&site.reference),
             "alt" => text(&site.alternate),
-            "type" => text(super::super::evaluate::kind(
-                &site.reference,
-                &site.alternate,
+            "type" => text(super::super::allele_type(
+                site.reference.as_bytes(),
+                site.alternate.as_bytes(),
             )),
             "ac" => number(counts.ac),
             "an" => number(counts.an),

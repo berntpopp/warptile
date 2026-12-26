@@ -145,6 +145,9 @@ fn everything_in_the_store_is_listed() {
 
     let found = store.run("fields", &["--json"]);
     assert_eq!(found["example"]["annotation"], "vep");
+    let example = found["example"]["where"].as_str().unwrap();
+    let selected = store.run("query", &["--where", example, "--annotation", "vep"]);
+    assert_eq!(selected["mode"], "summary");
     let groups = ["everyone", "cases", "controls"];
     let counts = groups.map(|g| field(&found, "groups", g)["present"].clone());
     assert_eq!(counts, [3, 1, 2]);
@@ -240,6 +243,7 @@ fn a_bare_store_has_an_example_too() {
     let table = text(&store, &["--stats"]);
     let end = "\nExample: --where 'af < 0.01 and any(everyone, het)'\n";
     assert!(table.ends_with(end), "{table}");
+    store.run("query", &["--where", "af < 0.01 and any(everyone, het)"]);
     assert!(
         !table.contains("Annotation") && !table.contains("Region sets"),
         "{table}"

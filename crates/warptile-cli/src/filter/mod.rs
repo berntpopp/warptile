@@ -23,7 +23,7 @@ mod syntax;
 mod tests;
 
 pub use definitions::{parse_definition, parse_definitions};
-pub use evaluate::{Filter, SampleCount, SampleTest, SiteValues, StoredCounts};
+pub use evaluate::{Filter, SampleCount, SampleTest, SiteValues, StoredCounts, allele_type};
 pub use genotype::{Genotype, GenotypeCondition};
 pub use outcomes::Outcomes;
 pub use prune::Region;

@@ -7,6 +7,7 @@ use warptile_core::{ContigId, CoreError};
 
 use crate::annotation_layer::{AnnotationLayer, LayerHeader, LayerWindow};
 use crate::annotation_text::TextField;
+use crate::filter::allele_type;
 use crate::store_sites::RegionSites;
 
 /// Windows of an annotation in memory at a time.
@@ -207,30 +208,6 @@ impl AnnotationStats {
             }
         }
         Ok(out)
-    }
-}
-
-/// Class of an allele, the field `type` of the filter language. Bases that `REF` and `ALT` share at
-/// their ends do not matter, so that `CAA>CA` is a deletion.
-pub fn allele_type(ref_bases: &[u8], alt_bases: &[u8]) -> &'static str {
-    if alt_bases.is_empty() || !alt_bases.iter().all(u8::is_ascii_alphabetic) {
-        return "symbolic";
-    }
-    let alike = |(a, b): &(&u8, &u8)| a.eq_ignore_ascii_case(b);
-    let ends = ref_bases.iter().rev().zip(alt_bases.iter().rev());
-    let suffix = ends.take_while(alike).count();
-    let shorter = ref_bases.len().min(alt_bases.len());
-    let starts = ref_bases.iter().zip(alt_bases);
-    let starts = starts.take(shorter.saturating_sub(suffix));
-    let shared = starts.take_while(alike).count().saturating_add(suffix);
-    let changed = |bases: &[u8]| bases.len().saturating_sub(shared);
-    match (changed(ref_bases), changed(alt_bases)) {
-        (0, 0) => "complex",
-        (1, 1) => "snv",
-        (0, _) => "ins",
-        (_, 0) => "del",
-        (from, to) if from == to => "mnv",
-        _ => "complex",
     }
 }
 

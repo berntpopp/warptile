@@ -38,7 +38,7 @@ reading("no-copy", "Women have no copy of chrY, also in its pseudoautosomal regi
 reading("hwe", "`hwe` covers complete diploid genotypes without `*`, without men on chrX outside the "
         "pseudoautosomal regions, and is missing if there are none.")
 reading("hwe-ties", "If other outcomes are exactly as likely as the observed one, `hwe` counts half of all of "
-        "them, as `plink2 --hardy midp`. Warptile counts them fully or not at all, see compare.py.")
+        "them, as `plink2 --hardy midp`.")
 reading("technology", "The first technology that has a genotype of the person at the position decides, also for "
         "an allele that only the file of another technology lists: the person is then `noncarrier`.")
 reading("symbolic-region", "`in_bed` sees only the bases of REF of `<DEL>` and other symbolic alleles, which is one, "
@@ -231,7 +231,6 @@ class Cohort:
             "hets": sum(is_het(c) for _, c in calls),
             "homs": sum(is_hom(c) for _, c in calls),
             "hwe": hardy_weinberg_mid_p(*test) if sum(test) else None,
-            "hwe_tied": sum(test) > 0 and has_tied_outcome(*test),
         }
 
     @staticmethod
@@ -361,14 +360,6 @@ def hardy_weinberg_mid_p(hom_ref, het, hom_alt):
     below = sum(w for w in weights.values() if w < observed)
     ties = sum(w for w in weights.values() if w == observed)
     return Fraction(2 * below + ties, 2 * total)
-
-
-def has_tied_outcome(hom_ref, het, hom_alt):
-    """Whether another outcome is exactly as likely as the observed one, see the reading `hwe-ties`."""
-    rare, people = 2 * min(hom_ref, hom_alt) + het, hom_ref + het + hom_alt
-    weights = [2**h * choose(people, (rare - h) // 2) * choose(people - (rare - h) // 2, h)
-               for h in range(rare % 2, rare + 1, 2)]
-    return weights.count(weights[het // 2]) > 1
 
 
 def choose(n, k):
