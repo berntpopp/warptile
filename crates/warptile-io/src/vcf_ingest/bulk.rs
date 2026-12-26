@@ -9,6 +9,7 @@ use warptile_capsule::WarpCapsuleData;
 use warptile_core::{CoreError, OneCopy, PartitionKind};
 
 use super::VcfIngestOptions;
+use super::bcf_records::FullLine;
 use super::bulk_fast_alt::{
     FastAltTokens, emit_fast_biallelic_alt, is_fast_alt_eligible, parse_fast_biallelic_alt_gt,
 };
@@ -241,12 +242,12 @@ pub(super) fn parse_batch<'a>(
     for line in lines {
         let item = stage_line(&line.text, state, contigs)
             .map_err(|e| at_line(e, ctx.unit, line.number))?;
-        staged.push((line.number, item));
+        staged.push((line.number, line.full.as_ref(), item));
     }
     let mut parsed = staged
         .into_par_iter()
-        .map(|(number, item)| {
-            finish_line(number, item, ctx).map_err(|e| at_line(e, ctx.unit, number))
+        .map(|(number, full, item)| {
+            finish_line(number, (item, full), ctx).map_err(|e| at_line(e, ctx.unit, number))
         })
         .collect::<Result<Vec<_>, _>>()?;
     for line in &mut parsed {
@@ -262,7 +263,7 @@ pub(super) fn parse_batch<'a>(
 
 fn finish_line<'a>(
     number: u64,
-    staged: StagedLine<'a>,
+    (staged, full): (StagedLine<'a>, Option<&'a FullLine>),
     ctx: LineContext<'_>,
 ) -> Result<ParsedLine<'a>, CoreError> {
     let StagedLine {
@@ -322,6 +323,8 @@ fn finish_line<'a>(
             own: Vec::new(),
         });
     }
+    // The other paths look at more than the genotypes.
+    let sample_tail = full.map_or(Ok(sample_tail), FullLine::samples)?;
     let fixed = sample_tail
         .filter(|_| gt_only)
         .and_then(|tail| Some((tail, scan_fixed_cells(tail, expected)?)));

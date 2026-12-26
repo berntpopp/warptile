@@ -191,6 +191,9 @@ async fn ingest_vcf_by_callset(
     }))
 }
 
+/// Memory for facts of windows whose tiles wait to be written during a bulk import.
+const MAX_WAITING_BYTES: usize = 256 * 1024 * 1024;
+
 async fn ingest_vcf_bulk_streaming(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
@@ -218,6 +221,7 @@ async fn ingest_vcf_bulk_streaming(
         storage_profile: params.storage_profile,
         columnar: true,
         site_list: Some(meta.site_lists().next_id()?),
+        max_waiting_bytes: MAX_WAITING_BYTES,
         ..StreamingBulkConfig::default()
     };
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());

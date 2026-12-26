@@ -15,6 +15,7 @@ use warptile_core::{CoreError, SpanningDeletionInterval, SubjectStripeId, Window
 use super::super::bulk::{LineContext, ParsedLine, process_batch};
 use super::super::bulk_stream_types::WindowFactChunk;
 use super::super::columns::{ListedWindow, TransposedWindow, can_transpose, transpose};
+use super::super::open_facts::{FactMap, OpenFacts, ParsedChunk};
 use super::super::own_calls::COMPLETE;
 use super::super::sample_slots::SampleSlots;
 use super::super::sv::{called_ploidy, compute_spanning_deletion};
@@ -52,8 +53,6 @@ fn crossing_deletions(
     }
     Ok(out)
 }
-
-type FactMap = BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>;
 
 /// Columnar side of the stream state.
 #[derive(Default)]
@@ -244,7 +243,7 @@ impl StreamChunkState {
     }
 
     /// Transposes and emits the queued windows if there are enough of them, or at the end.
-    pub(super) fn emit_queued<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
+    pub(super) fn emit_queued<F: FnMut(ParsedChunk) -> Result<(), CoreError>>(
         &mut self,
         at_end: bool,
         ctx: LineContext<'_>,
@@ -290,17 +289,16 @@ impl StreamChunkState {
         }
         windows.sort_unstable();
         windows.dedup();
-        self.emit_chunk(
-            WindowFactChunk {
-                chunk_index: 0,
-                windows,
-                facts_by_stripe_window: facts,
-                columns_by_stripe_window: columns,
-                record_count,
-                ref_block_count,
-                callsets_meta: None,
-            },
-            on_chunk,
-        )
+        let chunk = WindowFactChunk {
+            chunk_index: 0,
+            windows,
+            facts_by_stripe_window: facts,
+            columns_by_stripe_window: columns,
+            record_count,
+            ref_block_count,
+            callsets_meta: None,
+        };
+        let open = OpenFacts::default();
+        self.emit_chunk(ParsedChunk { chunk, open }, on_chunk)
     }
 }

@@ -6,6 +6,9 @@ use std::fmt::Write as _;
 use noodles::vcf;
 use noodles::vcf::header::record::value::map::format::{Number, Type};
 
+/// Fields that say which genotypes are phased with each other.
+const PHASE_TAGS: [&str; 3] = ["PS", "PSL", "PSO"];
+
 /// Values of one `FORMAT` field: for each sample `width` numbers or bytes.
 struct Field<'a> {
     kind: Kind,
@@ -27,14 +30,17 @@ enum Kind {
 }
 
 /// Appends the columns `FORMAT` and following to `out`, each after a tab. `counts` has the number of
-/// samples in its lower 24 bits and the number of fields above. `None`, with `out` in any state,
-/// if the record has a form that is not handled here.
+/// samples in its lower 24 bits and the number of fields above. With `genotypes_only`, the cells end
+/// after `GT` if it is the first field and there are no phase sets, although `FORMAT` names all;
+/// returns whether they do.
+/// `None`, with `out` in any state, if the record has a form that is not handled here.
 pub(super) fn push_samples(
     mut bytes: &[u8],
     counts: u32,
     header: &vcf::Header,
+    genotypes_only: bool,
     out: &mut String,
-) -> Option<()> {
+) -> Option<bool> {
     let samples = usize::try_from(counts & 0x00ff_ffff).ok()?;
     let mut names: Vec<&str> = Vec::new();
     let mut fields = Vec::new();
@@ -49,11 +55,27 @@ pub(super) fn push_samples(
         fields.push(field);
     }
     if fields.is_empty() {
-        return Some(());
+        return Some(false);
+    }
+    // Phase sets are kept in every profile.
+    let is_short = genotypes_only
+        && names.first() == Some(&"GT")
+        && names.len() > 1
+        && !names.iter().any(|name| PHASE_TAGS.contains(name));
+    if is_short {
+        fields.truncate(1);
     }
     let mut text = std::mem::take(out).into_bytes();
     let expected: usize = fields.iter().map(|f| f.data.len()).sum();
     text.reserve(expected.saturating_mul(2));
+    if let [field] = fields.as_slice()
+        && matches!(field.kind, Kind::Genotype)
+        && field.stride == 2
+    {
+        push_diploid(field.data, &mut text)?;
+        *out = String::from_utf8(text).ok()?;
+        return Some(is_short);
+    }
     for _ in 0..samples {
         for (at, field) in fields.iter_mut().enumerate() {
             text.push(if at == 0 { b'\t' } else { b':' });
@@ -63,7 +85,7 @@ pub(super) fn push_samples(
         }
     }
     *out = String::from_utf8(text).ok()?;
-    Some(())
+    Some(is_short)
 }
 
 /// Reads name, type and values of the next field.
@@ -231,6 +253,35 @@ fn push_genotype(value: &[u8], out: &mut Vec<u8>) -> Option<()> {
     (value.first() != Some(&END)).then_some(())
 }
 
+/// Cells of diploid genotypes, each after a tab. Blocks in which all alleles have one digit are
+/// written at once, which vectorises.
+fn push_diploid(data: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    /// Code of allele 9, phased.
+    const LAST: u8 = 21;
+    let digit = |code: u8| b'/' + (code >> 1) - u8::from(code < 2);
+    let (blocks, rest) = data.as_chunks::<32>();
+    for block in blocks {
+        if block.iter().fold(0, |most, code| most.max(*code)) <= LAST {
+            let mut text = [[0_u8; 4]; 16];
+            for (cell, [a, b]) in text.iter_mut().zip(block.as_chunks().0) {
+                let separator = if b & 1 == 1 { b'|' } else { b'/' };
+                *cell = [b'\t', digit(*a), separator, digit(*b)];
+            }
+            out.extend_from_slice(text.as_flattened());
+        } else {
+            push_cells(block, out)?;
+        }
+    }
+    push_cells(rest, out)
+}
+
+fn push_cells(data: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    data.chunks(2).try_for_each(|cell| {
+        out.push(b'\t');
+        push_genotype(cell, out)
+    })
+}
+
 fn push_floats(value: &[u8], out: &mut Vec<u8>) -> Option<()> {
     const MISSING: u32 = 0x7f80_0001;
     const END: u32 = 0x7f80_0002;
@@ -265,4 +316,37 @@ fn push_text(value: &[u8], list: bool, out: &mut Vec<u8>) -> Option<()> {
     }
     out.extend(text);
     Some(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_of_diploid_genotypes_equal_single_cells() {
+        let mut seed = 5_u32;
+        let mut next = |most: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            u8::try_from((seed >> 8) % most).unwrap()
+        };
+        let mut failed = 0;
+        for round in 0..3_000 {
+            // Codes up to those of allele 9, of alleles with more digits, or any.
+            let most = [22, 24, 256][round % 3];
+            let mut data: Vec<u8> = (0..2 * (round % 70)).map(|_| next(22)).collect();
+            if let Some(code) = data.get_mut(round % 53) {
+                *code = next(most);
+            }
+            let (mut blocks, mut cells) = (Vec::new(), Vec::new());
+            let is_valid = push_cells(&data, &mut cells);
+            assert_eq!(push_diploid(&data, &mut blocks), is_valid);
+            if is_valid.is_some() {
+                assert_eq!(blocks, cells);
+            } else {
+                failed += 1;
+            }
+        }
+        assert!(failed > 100, "{failed}");
+    }
 }

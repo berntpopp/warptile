@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use warptile_capsule::{HeaderTemplateStore, SiteCalls, WarpCapsuleData};
-use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls, settle_phase, settle_ploidy};
+use warptile_catalog::{Fact, settle_ploidy};
 use warptile_core::{
     CoreError, EnvelopeCryptor, GlobalSubjectId, PartitionKind, StorageProfile, SubjectStripeId,
     WindowId,
@@ -32,6 +32,7 @@ pub use super::bulk_stream_types::{
 };
 use super::held_capsules::{HeldCapsules, PartPacker};
 use super::io_helpers::init_sample_capsules;
+use super::open_facts::{OpenFacts, ParsedChunk, finish_chunks};
 use super::pipeline::{for_each_batch, produce_ahead};
 use super::sample_slots::SampleSlots;
 use super::site::IngestStreamState;
@@ -181,38 +182,7 @@ impl StreamChunkState {
         }
     }
 
-    /// Adds the covered positions to every stripe window that holds bridged runs.
-    fn attach_coverage(
-        &mut self,
-        by_key: &mut BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
-        windows: &BTreeSet<WindowId>,
-    ) {
-        for (&(_, window), facts) in &mut *by_key {
-            let mut runs = facts.iter().filter_map(|f| match f {
-                Fact::Run(run) => Some((run.subject, run.modality)),
-                _ => None,
-            });
-            // One bulk load has one modality.
-            let Some((subject, modality)) = runs.next() else {
-                continue;
-            };
-            let positions = self.coverage.get(&window).into_iter().flatten();
-            for &start_0based in positions {
-                let end_0based_excl = start_0based.saturating_add(1);
-                facts.push(Fact::Cover(CoverFact {
-                    subject,
-                    modality,
-                    start_0based,
-                    end_0based_excl,
-                }));
-            }
-        }
-        for window in windows {
-            self.coverage.remove(window);
-        }
-    }
-
-    fn flush_chunk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
+    fn flush_chunk<F: FnMut(ParsedChunk) -> Result<(), CoreError>>(
         &mut self,
         contig_end: bool,
         ctx: LineContext<'_>,
@@ -247,88 +217,54 @@ impl StreamChunkState {
         let spills = |win: WindowId| {
             !contig_end && ctg == Some(win.contig) && max_idx.is_some_and(|m| win.window_idx > m)
         };
-        // Facts take much memory, so the lists get their final size at once.
-        let mut sizes: BTreeMap<(SubjectStripeId, WindowId), usize> = BTreeMap::new();
-        for (stripe, _, _, facts) in &outs {
-            for same in facts.chunk_by(|(a, _), (b, _)| a == b) {
-                if let Some((win, _)) = same.first() {
-                    *sizes.entry((*stripe, *win)).or_default() += same.len();
-                }
-            }
-        }
-        let lists = |spilled: bool| -> BTreeMap<_, Vec<Fact>> {
-            let own = sizes.iter().filter(|((_, win), _)| spills(*win) == spilled);
-            own.map(|(key, n)| (*key, Vec::with_capacity(*n))).collect()
-        };
-        // Facts of windows that are not complete yet are `spilled`.
-        let (mut by_key, mut spilled) = (lists(false), lists(true));
         let (mut record_count, mut block_count) = (0_usize, 0_usize);
-        for (stripe, rec_n, blk_n, facts) in outs {
-            record_count = record_count.saturating_add(rec_n);
-            block_count = block_count.saturating_add(blk_n);
-            for (win, fact) in facts {
-                let dst = if spills(win) {
-                    &mut spilled
-                } else {
-                    &mut by_key
-                };
-                dst.entry((stripe, win)).or_default().push(fact);
-            }
-        }
-        for (key, mut facts) in spilled {
+        let samples = outs.into_iter().map(|(stripe, records, blocks, facts)| {
+            record_count = record_count.saturating_add(records);
+            block_count = block_count.saturating_add(blocks);
+            (stripe, facts)
+        });
+        let mut open = OpenFacts::new(samples.collect());
+        // Facts of windows that are not complete yet.
+        for (key, mut facts) in open.split_off(spills) {
             let earlier = self.spillover.entry(key).or_default();
             settle_ploidy(earlier, &mut facts);
             earlier.append(&mut facts);
         }
-        let ready: Vec<_> = self
-            .spillover
-            .keys()
-            .copied()
-            .filter(|(_, w)| {
-                if contig_end {
-                    ctg.is_none_or(|c| w.contig == c)
-                } else {
-                    ctg == Some(w.contig) && max_idx.is_some_and(|m| w.window_idx <= m)
-                }
-            })
-            .collect();
-        for key in ready {
-            if let Some(mut facts) = self.spillover.remove(&key) {
-                let entry = by_key.entry(key).or_default();
-                settle_ploidy(&mut facts, entry);
-                if entry.len() < facts.len() {
-                    std::mem::swap(entry, &mut facts);
-                }
-                entry.extend(facts);
-                cut_stars_at_no_calls(entry);
+        let is_ready = |(_, w): &(SubjectStripeId, WindowId)| {
+            if contig_end {
+                ctg.is_none_or(|c| w.contig == c)
+            } else {
+                ctg == Some(w.contig) && max_idx.is_some_and(|m| w.window_idx <= m)
+            }
+        };
+        let ready = self.spillover.extract_if(.., |key, _| is_ready(key));
+        open.earlier = ready.collect();
+        let mut wins = std::mem::take(&mut self.active_windows);
+        wins.extend(open.keys().map(|&(_, w)| w));
+        for window in &wins {
+            if let Some(positions) = self.coverage.remove(window) {
+                open.coverage.insert(*window, positions);
             }
         }
-        by_key
-            .par_iter_mut()
-            .for_each(|((_, window), facts)| settle_phase(*window, facts));
-        let mut wins = std::mem::take(&mut self.active_windows);
-        wins.extend(by_key.keys().map(|&(_, w)| w));
-        self.attach_coverage(&mut by_key, &wins);
-        self.emit_chunk(
-            WindowFactChunk {
-                chunk_index: 0,
-                windows: wins.into_iter().collect(),
-                facts_by_stripe_window: by_key,
-                columns_by_stripe_window: BTreeMap::new(),
-                record_count,
-                ref_block_count: block_count,
-                callsets_meta: None,
-            },
-            on_chunk,
-        )
+        let chunk = WindowFactChunk {
+            chunk_index: 0,
+            windows: wins.into_iter().collect(),
+            facts_by_stripe_window: BTreeMap::new(),
+            columns_by_stripe_window: BTreeMap::new(),
+            record_count,
+            ref_block_count: block_count,
+            callsets_meta: None,
+        };
+        self.emit_chunk(ParsedChunk { chunk, open }, on_chunk)
     }
 
     /// Numbers `chunk`, adds it to the totals, and passes it on.
-    fn emit_chunk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
+    fn emit_chunk<F: FnMut(ParsedChunk) -> Result<(), CoreError>>(
         &mut self,
-        mut chunk: WindowFactChunk,
+        mut parsed: ParsedChunk,
         on_chunk: &mut F,
     ) -> Result<(), CoreError> {
+        let chunk = &mut parsed.chunk;
         chunk.chunk_index = self.chunks_emitted;
         if chunk.chunk_index == 0 {
             chunk.callsets_meta = Some(self.callsets_meta.clone());
@@ -336,7 +272,7 @@ impl StreamChunkState {
         self.chunks_emitted = self.chunks_emitted.saturating_add(1);
         self.total_records = self.total_records.saturating_add(chunk.record_count);
         self.total_ref_blocks = self.total_ref_blocks.saturating_add(chunk.ref_block_count);
-        on_chunk(chunk)
+        on_chunk(parsed)
     }
 
     /// Packs the records of unfinished windows if they take too much memory.
@@ -495,7 +431,7 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     cryptor: Option<&dyn EnvelopeCryptor>,
     config: StreamingBulkConfig,
     spool_dir: Option<PathBuf>,
-    on_window_chunk: F,
+    mut on_window_chunk: F,
 ) -> Result<(StreamingBulkOutput, HeldCapsules), CoreError> {
     let profile = resolve_storage_profile(options.storage_profile, config.storage_profile);
     let options = VcfIngestOptions {
@@ -522,6 +458,9 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         && options.partition == PartitionKind::GermlineDiploid
         && header.sample_count > 0;
     if list_cells {
+        if profile.is_gt_only() {
+            source.drop_other_fields();
+        }
         state.enable_columns()?;
     }
     let list_reads = !profile.is_gt_only() && header.has_allele_depths();
@@ -539,11 +478,19 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         list_sites: list_sites.is_some(),
         list_reads: list_reads && state.site_list.is_some(),
     };
-    let run = |on_chunk: &mut dyn FnMut(WindowFactChunk) -> Result<(), CoreError>| {
+    let run = |on_chunk: &mut dyn FnMut(ParsedChunk) -> Result<(), CoreError>| {
         run_stream(source, state, ctx, contigs, cryptor, on_chunk)
     };
     // Tiles of a finished chunk are written while the next one is parsed.
-    produce_ahead(run, on_window_chunk)
+    produce_ahead(
+        run,
+        (config.max_waiting_bytes, ParsedChunk::bytes),
+        |chunks| {
+            finish_chunks(chunks)
+                .into_iter()
+                .try_for_each(&mut on_window_chunk)
+        },
+    )
 }
 
 fn run_stream(
@@ -552,7 +499,7 @@ fn run_stream(
     ctx: LineContext<'_>,
     contigs: &mut ContigRegistry,
     cryptor: Option<&dyn EnvelopeCryptor>,
-    mut on_chunk: &mut dyn FnMut(WindowFactChunk) -> Result<(), CoreError>,
+    mut on_chunk: &mut dyn FnMut(ParsedChunk) -> Result<(), CoreError>,
 ) -> Result<(StreamingBulkOutput, HeldCapsules), CoreError> {
     let mut stream_state = IngestStreamState::default();
     for_each_batch(source, |batch| {

@@ -143,20 +143,27 @@ fn random_record(r: &mut Random) -> Vec<u8> {
 fn direct_text_equals_that_of_the_general_decoder() {
     let header = header();
     let mut r = Random(0x9e37_79b9_7f4a_7c15);
-    let (mut direct, mut valid, mut failed) = (0, 0, 0);
+    let (mut direct, mut valid, mut failed, mut short) = (0, 0, 0, 0);
     for _ in 0..20_000 {
-        let mut bytes = random_record(&mut r);
+        let bytes = random_record(&mut r);
         let mut expected = String::new();
         let general = write_general(&bytes, &header, &mut expected);
         let split = 8 + usize::try_from(word(&bytes, 0).unwrap()).unwrap();
         let counts = word(&bytes, COUNTS_AT).unwrap();
-        let is_direct = push_samples(&bytes[split..], counts, &header, &mut String::new());
+        let is_direct = push_samples(&bytes[split..], counts, &header, false, &mut String::new());
         direct += usize::from(is_direct.is_some());
         let mut line = String::new();
-        match (write_line(&mut bytes, &header, &mut line), general) {
-            (Ok(()), Ok(())) => {
+        match (write_line(&bytes, &header, false, &mut line), general) {
+            (Ok(false), Ok(())) => {
                 valid += 1;
                 assert_eq!(line, expected);
+                let mut line = String::new();
+                if write_line(&bytes, &header, true, &mut line).unwrap() {
+                    short += 1;
+                    assert_eq!(line, genotypes_of(&expected));
+                } else {
+                    assert_eq!(line, expected);
+                }
             }
             (Err(a), Err(b)) => {
                 failed += 1;
@@ -167,9 +174,19 @@ fn direct_text_equals_that_of_the_general_decoder() {
         }
     }
     assert!(
-        direct > 3_000 && valid > direct && failed > 100,
-        "{direct} {valid} {failed}"
+        direct > 3_000 && valid > direct && failed > 100 && short > 500,
+        "{direct} {valid} {failed} {short}"
     );
+}
+
+/// `line` with cells that end after the first field.
+fn genotypes_of(line: &str) -> String {
+    let columns = line.split('\t').enumerate();
+    let columns = columns.map(|(at, column)| match at {
+        0..9 => column,
+        _ => column.split(':').next().unwrap(),
+    });
+    columns.collect::<Vec<_>>().join("\t")
 }
 
 #[test]
@@ -187,13 +204,25 @@ fn records_keep_their_order_and_errors_come_in_place() {
         }
     }
     file.extend([1, 0, 0]);
-    let mut records = BcfRecords::new(Box::new(file.as_slice()));
-    let mut line = String::new();
     assert!(expected.len() > 2_000);
-    for expected in &expected {
-        assert!(records.next_line(&header, &mut line).unwrap());
-        assert_eq!(&line, expected);
+    for genotypes_only in [false, true] {
+        let mut records = BcfRecords::new(Box::new(file.as_slice()));
+        records.genotypes_only = genotypes_only.then(|| Arc::new(header.clone()));
+        let (mut line, mut full) = (String::new(), None);
+        let mut short = 0;
+        for expected in &expected {
+            assert!(records.next_line(&header, &mut line, &mut full).unwrap());
+            if let Some(full) = &full {
+                short += 1;
+                assert_eq!(line, genotypes_of(expected));
+                assert_eq!(full.samples().unwrap(), expected.splitn(10, '\t').nth(9));
+            } else {
+                assert_eq!(&line, expected);
+            }
+        }
+        assert_eq!(short > 200, genotypes_only);
+        let err = records.next_line(&header, &mut line, &mut full);
+        let err = err.unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
     }
-    let err = records.next_line(&header, &mut line).unwrap_err();
-    assert!(err.to_string().contains("truncated"), "{err}");
 }

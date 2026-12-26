@@ -44,6 +44,7 @@ fn run(
         .map(|(text, number)| NumberedLine {
             number,
             text: (*text).to_owned(),
+            full: None,
         })
         .collect();
     let mut state = IngestStreamState::default();
@@ -203,7 +204,11 @@ fn sparse_lines_match_cell_by_cell_conversion() {
         let lines: Vec<NumberedLine> = sparse_text(seed)
             .into_iter()
             .zip(3..)
-            .map(|(text, number)| NumberedLine { number, text })
+            .map(|(text, number)| NumberedLine {
+                number,
+                text,
+                full: None,
+            })
             .collect();
         for bridge in [false, true] {
             let options = VcfIngestOptions::default();
@@ -280,6 +285,7 @@ fn a_line_tells_which_genotypes_lack_reads() {
         let lines = [NumberedLine {
             number: 3,
             text: line,
+            full: None,
         }];
         let (mut state, mut contigs) = (IngestStreamState::default(), ContigRegistry::new());
         let mut parsed = parse_batch(&lines, ctx, &mut state, &mut contigs).unwrap();

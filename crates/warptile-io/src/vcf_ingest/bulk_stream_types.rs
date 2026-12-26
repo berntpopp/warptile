@@ -26,6 +26,10 @@ pub struct StreamingBulkConfig {
     /// Records of all samples in unfinished windows after which they are packed, which takes time
     /// but bounds the memory for dense regions and large cohorts. Defaults to 600,000.
     pub max_open_records: usize,
+    /// Memory for facts of parsed windows that wait while the consumer is busy. Windows that wait
+    /// are then passed on together. The parser stops at this limit, but with one window more, so
+    /// it is always one window ahead. Defaults to 0.
+    pub max_waiting_bytes: usize,
     /// Storage fidelity and axis-retention profile. When [`StorageProfile::is_locus_only`] is
     /// `true` (`LocusBcf` / `LocusGt`), Axis 1 `.warp` chunk sealing and capsule stitching are
     /// skipped completely and [`StreamingBulkOutput::capsules`] is returned empty.
@@ -47,6 +51,7 @@ impl Default for StreamingBulkConfig {
             raw_sections_for_pack: true,
             max_held_bytes: 256 * 1024 * 1024,
             max_open_records: 600_000,
+            max_waiting_bytes: 0,
             storage_profile: StorageProfile::ClinicalDual,
             columnar: false,
             site_list: None,
