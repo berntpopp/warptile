@@ -30,6 +30,7 @@ mod mutation_tests;
 pub mod quantize;
 mod quantized_source;
 pub mod reader;
+mod reads;
 pub mod record_codec;
 mod section;
 mod site_calls;
@@ -67,6 +68,7 @@ pub use header_store::{
 pub use quantize::{GT_FLAG_OTHER_ALT, PackedQuality, QuantizedCall};
 pub use quantized_source::QuantizedSource;
 pub use reader::{CapsuleOpenOptions, WarpCapsuleReader};
+pub use reads::{CallReads, LARGEST_ROUNDED_DEPTH, ReadCount, ReadShare};
 pub use site_calls::{SiteCall, SiteCallIter, SiteCalls};
 pub use uid_cache::{UidCacheStats, reset_thread_uid_cache_stats, thread_uid_cache_stats};
 pub use writer::WarpCapsuleWriter;

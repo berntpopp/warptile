@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compare the filter language of a `warptile` binary with the oracle.
 
-Usage: compare.py WARPTILE [--seed N] [--random N] [--ingest bulk|default] [--work DIR] [--show N]
+Usage: compare.py WARPTILE [--seed N] [--random N] [--ingest bulk|default]
+                  [--profile clinical-dual|biobank-dual] [--work DIR] [--show N]
 
 Makes a cohort, imports it into a store in a new temporary directory, and runs
   1. the counts, genes and numbers of `query --mode summary`, which show errors of the import,
@@ -181,6 +182,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--random", type=int, default=300)
     parser.add_argument("--ingest", choices=("bulk", "default"), default="bulk")
+    parser.add_argument("--profile", choices=("clinical-dual", "biobank-dual"), default="clinical-dual")
     parser.add_argument("--work", help="directory for the temporary directory")
     parser.add_argument("--show", type=int, default=20, help="differences to print per part")
     args = parser.parse_args()
@@ -188,8 +190,9 @@ def main():
         directory = os.path.join(work, "cohort")
         make_cohort.create(directory, seed=args.seed)
         cohort = load(directory)
+        cohort.rounded = args.profile == "biobank-dual"
         store, out = Store(args.warptile, directory, os.path.join(work, "store")), os.path.join(work, "out.tsv")
-        failures = store.build(args.ingest == "bulk")
+        failures = store.build(args.ingest == "bulk", args.profile)
         for action, message in failures.items():
             print(f"`{action}` failed: {message.splitlines()[0]}")
         found = check_import(store, cohort, out)

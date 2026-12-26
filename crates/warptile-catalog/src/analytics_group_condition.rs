@@ -28,35 +28,57 @@ pub enum AlleleGenotype {
     NoCopy,
 }
 
-/// The genotype qualities at which a condition holds.
+/// Whether a subject meets a [`GenotypeCondition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupVerdict {
+    /// It does not count.
+    Fails,
+    /// It counts.
+    Holds,
+    /// The tiles do not have what decides, such as the reads of a call. The subject is
+    /// [listed](crate::OpenGenotype) with this number instead of counted. Only for carriers.
+    Open(u16),
+}
+
+impl From<bool> for GroupVerdict {
+    fn from(holds: bool) -> Self {
+        if holds { Self::Holds } else { Self::Fails }
+    }
+}
+
+/// Verdicts by genotype quality.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Qualities {
-    All,
-    None,
-    /// Whether it holds by quality, and last for a missing one.
-    Some(Vec<bool>),
+    Every(GroupVerdict),
+    /// By quality, and last for a missing one.
+    Each(Vec<GroupVerdict>),
 }
 
 impl Qualities {
-    fn new(holds: impl Fn(Option<u8>) -> bool) -> Self {
+    fn new(verdict: impl Fn(Option<u8>) -> GroupVerdict) -> Self {
         let every = (0..=u8::MAX).map(Some).chain([None]);
-        let table: Vec<bool> = every.map(holds).collect();
-        if table.iter().all(|&h| h) {
-            Self::All
-        } else if table.contains(&true) {
-            Self::Some(table)
-        } else {
-            Self::None
+        let table: Vec<GroupVerdict> = every.map(verdict).collect();
+        match table.first() {
+            Some(first) if table.iter().all(|v| v == first) => Self::Every(*first),
+            _ => Self::Each(table),
         }
     }
 
-    fn contains(&self, gq: Option<u8>) -> bool {
+    fn get(&self, gq: Option<u8>) -> GroupVerdict {
         match self {
-            Self::All => true,
-            Self::None => false,
-            Self::Some(table) => gq
+            Self::Every(verdict) => *verdict,
+            Self::Each(table) => gq
                 .map_or_else(|| table.last(), |gq| table.get(usize::from(gq)))
-                .is_some_and(|&holds| holds),
+                .copied()
+                .unwrap_or(GroupVerdict::Fails),
+        }
+    }
+
+    fn has_open(&self) -> bool {
+        let is_open = |verdict: &GroupVerdict| matches!(verdict, GroupVerdict::Open(_));
+        match self {
+            Self::Every(verdict) => is_open(verdict),
+            Self::Each(table) => table.iter().any(is_open),
         }
     }
 }
@@ -73,9 +95,10 @@ pub(crate) struct ConditionRow {
 }
 
 impl ConditionRow {
-    fn new(holds: impl Fn(AlleleGenotype) -> bool) -> Self {
-        let het = |pass| Qualities::new(|gq| holds(AlleleGenotype::Het { gq, pass }));
-        let hom = |pass| Qualities::new(|gq| holds(AlleleGenotype::Hom { gq, pass }));
+    fn new(verdict: impl Fn(AlleleGenotype) -> GroupVerdict) -> Self {
+        let het = |pass| Qualities::new(|gq| verdict(AlleleGenotype::Het { gq, pass }));
+        let hom = |pass| Qualities::new(|gq| verdict(AlleleGenotype::Hom { gq, pass }));
+        let holds = |genotype| verdict(genotype) == GroupVerdict::Holds;
         Self {
             het: [false, true].map(het),
             hom: [false, true].map(hom),
@@ -92,11 +115,18 @@ impl ConditionRow {
     /// Whether nobody meets the condition.
     pub(crate) fn is_never(&self) -> bool {
         !(self.noncarrier || self.nocall || self.no_copy)
-            && self.qualities().all(|q| *q == Qualities::None)
+            && self
+                .qualities()
+                .all(|q| *q == Qualities::Every(GroupVerdict::Fails))
     }
 
     pub(crate) fn needs_gq(&self) -> bool {
-        self.qualities().any(|q| matches!(q, Qualities::Some(_)))
+        self.qualities().any(|q| matches!(q, Qualities::Each(_)))
+    }
+
+    /// Whether some carriers have to be listed.
+    pub(crate) fn has_open(&self) -> bool {
+        self.qualities().any(Qualities::has_open)
     }
 
     pub(crate) fn needs_filter(&self) -> bool {
@@ -105,16 +135,16 @@ impl ConditionRow {
             .any(|[fail, pass]| fail != pass)
     }
 
-    pub(crate) fn accepts_carrier(&self, is_het: bool, pass: bool, gq: Option<u8>) -> bool {
+    pub(crate) fn carrier(&self, is_het: bool, pass: bool, gq: Option<u8>) -> GroupVerdict {
         let [failing, passing] = if is_het { &self.het } else { &self.hom };
-        if pass { passing } else { failing }.contains(gq)
+        if pass { passing } else { failing }.get(gq)
     }
 
     /// Carriers among `counts` that meet the condition, if it does not depend on the quality.
     pub(crate) fn carriers(&self, counts: &ClassCounts) -> u32 {
         let counts = counts.het.iter().chain(&counts.hom);
         let met = self.qualities().zip(counts);
-        met.filter(|(q, _)| **q == Qualities::All)
+        met.filter(|(q, _)| **q == Qualities::Every(GroupVerdict::Holds))
             .map(|(_, n)| n)
             .sum()
     }
@@ -142,9 +172,14 @@ impl GenotypeCondition {
     /// again. The coverage is the number of [levels](crate::DepthLevels) reached, `None` without
     /// data. Quality, `FILTER` and coverage are read later only if the result depends on them.
     pub fn new(holds: impl Fn(AlleleGenotype, Option<u8>) -> bool) -> Self {
+        Self::with_open(|genotype, reached| holds(genotype, reached).into())
+    }
+
+    /// Like [`Self::new`], but the condition can leave carriers [open](GroupVerdict::Open).
+    pub fn with_open(verdict: impl Fn(AlleleGenotype, Option<u8>) -> GroupVerdict) -> Self {
         let mut rows: Vec<(DepthStates, ConditionRow)> = Vec::new();
         for reached in DepthStates::each() {
-            let row = ConditionRow::new(|genotype| holds(genotype, reached));
+            let row = ConditionRow::new(|genotype| verdict(genotype, reached));
             if let Some((states, _)) = rows.iter_mut().find(|(_, other)| *other == row) {
                 *states = states.with(reached);
             } else {
@@ -168,6 +203,12 @@ impl GenotypeCondition {
     #[must_use]
     pub fn needs_gq(&self) -> bool {
         self.rows.iter().any(|(_, row)| row.needs_gq())
+    }
+
+    /// Whether the condition leaves some carriers open.
+    #[must_use]
+    pub fn has_open(&self) -> bool {
+        self.rows.iter().any(|(_, row)| row.has_open())
     }
 
     /// Whether the condition depends on the `FILTER` of a call.

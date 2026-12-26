@@ -102,7 +102,13 @@ fn equal_tests_are_counted_once() {
 
 #[test]
 fn counts_decide_what_they_leave_open() {
-    let count = |holds, with_locus| [SampleCount { holds, with_locus }];
+    let count = |holds, with_locus| {
+        [SampleCount {
+            holds,
+            with_locus,
+            open: 0,
+        }]
+    };
     let site = Site::new();
     let truth = |text: &str, counts: Option<[SampleCount; 1]>| {
         let counts = counts.as_ref().map(<[SampleCount; 1]>::as_slice);

@@ -9,6 +9,7 @@ use super::evaluate::{Filter, Leaf, NumberField, NumberTest, SampleTest, Tree};
 use super::lexer::is_number;
 use super::outcomes::Outcomes;
 use super::parser::{MAX_DEPTH, parse};
+use super::reads::ReadField;
 use super::schema::{AnnotationSchema, Schema, Sources};
 use super::syntax::{Expr, Name, Node, Op, Operand, Quantifier, Value};
 use crate::annotation_layer::{Gene, Impact, LofConfidence};
@@ -18,7 +19,7 @@ const MAX_CONDITIONS: usize = 10_000;
 
 pub(super) const KINDS: [&str; 6] = ["snv", "mnv", "ins", "del", "complex", "symbolic"];
 
-pub(super) const GENOTYPE_FIELDS: [&str; 8] = [
+const GENOTYPE_FIELDS: [&str; 9] = [
     "carrier",
     "het",
     "hom",
@@ -27,8 +28,8 @@ pub(super) const GENOTYPE_FIELDS: [&str; 8] = [
     "nocall",
     "pass",
     "gq",
+    "depth",
 ];
-const DEPTH: &str = "depth";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Field {
@@ -74,7 +75,12 @@ pub(super) fn is_field_name(name: &str) -> bool {
 }
 
 pub(super) fn is_genotype_field(name: &str) -> bool {
-    name == DEPTH || GENOTYPE_FIELDS.contains(&name)
+    genotype_fields().any(|field| field == name)
+}
+
+pub(super) fn genotype_fields<'a>() -> impl Iterator<Item = &'a str> {
+    let reads = ReadField::ALL.iter().map(|(name, _)| *name);
+    GENOTYPE_FIELDS.iter().copied().chain(reads)
 }
 
 /// The text that is being checked: the expression, or a definition that it uses.

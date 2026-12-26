@@ -8,7 +8,7 @@ use warptile_catalog::WarptileEngine;
 use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
 
 use super::window::{WindowSelection, own_window};
-use super::{Selection, WindowInput};
+use super::{Scope, Selection, WindowInput};
 use crate::annotation_layer::{AnnotationLayer, LayerWindow};
 use crate::args_filter::FilterArgs;
 use crate::store_meta::StoreMeta;
@@ -58,6 +58,13 @@ impl SelectedAlleles {
         let mut sites = meta.region_sites()?;
         let windows = selection.windows(sites.longest_refs(), &contigs);
         let windows: Vec<WindowId> = windows.into_iter().collect();
+        let everything = Scope {
+            windows: windows.clone(),
+            range: 0..u32::MAX,
+            class: VariantClass::Snv,
+        };
+        let known = layer.as_deref_mut();
+        selection.prepare(engine, &contigs, &mut sites, known, &[everything])?;
         let mut out = Self {
             samples_without_coverage: selection.without_coverage,
             ..Self::default()

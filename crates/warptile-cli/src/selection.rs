@@ -2,30 +2,36 @@
 //!
 //! [`Selection::new`] resolves the names in the expression, and [`Selection::select`] evaluates it
 //! for one window: with the sites, their annotation and the stored counts first, and with genotypes
-//! only for alleles that these leave undecided.
+//! only for alleles that these leave undecided. If it asks for the reads of carriers, which are only in
+//! the capsules, [`Selection::prepare`] reads them for all windows beforehand.
 
 mod alleles;
 mod groups;
+mod reads;
 mod window;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde_json::json;
 use tracing::warn;
 use warptile_catalog::{GroupPlan, GroupTest, WarptileEngine};
-use warptile_core::{CoreError, WINDOW_SIZE_BP, WindowId};
+use warptile_core::{CoreError, StorageProfile, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 
 pub use self::alleles::SelectedAlleles;
 use self::groups::Groups;
+pub use self::reads::Scope;
+use self::reads::SettledCounts;
 pub use self::window::WindowInput;
 use crate::annotation_layer::{AnnotationLayer, LayerHeader};
 use crate::annotation_text::TextField;
 use crate::args::technology_name;
 use crate::args_filter::FilterArgs;
 use crate::filter::{
-    AnnotationSchema, Filter, Region, Schema, Source, Sources, parse_definition, parse_definitions,
+    AnnotationSchema, Filter, Region, Schema, Source, Sources, StoredReads, parse_definition,
+    parse_definitions,
 };
 use crate::region_set::{RegionSet, set_names};
 use crate::store_meta::StoreMeta;
@@ -47,10 +53,22 @@ pub struct Selection {
     regions: Option<Vec<Region>>,
     /// Samples without coverage in the groups whose depth matters.
     without_coverage: Option<usize>,
+    /// Counts that took reads.
+    settled: OnceLock<SettledCounts>,
 }
 
 fn read_file(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// What a store with this profile knows of the reads of its calls.
+pub fn stored_reads(profile: StorageProfile) -> StoredReads {
+    match profile {
+        StorageProfile::ClinicalDual => StoredReads::Exact,
+        StorageProfile::BiobankDual => StoredReads::Rounded,
+        StorageProfile::LocusBcf => StoredReads::Nothing("locus-bcf"),
+        StorageProfile::LocusGt => StoredReads::Nothing("locus-gt"),
+    }
 }
 
 /// Annotation that a filter uses if none is named.
@@ -153,6 +171,7 @@ impl Selection {
             technologies: &technologies,
             region_sets: &region_sets,
             definitions: &definitions,
+            reads: stored_reads(engine.storage_profile()),
         };
         let text = |source: Source<'_>| match source {
             Source::File(path) => read_file(Path::new(path)),
@@ -186,6 +205,7 @@ impl Selection {
             zygosity: zygosity.transpose()?,
             plan,
             without_coverage,
+            settled: OnceLock::new(),
         }))
     }
 

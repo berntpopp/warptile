@@ -195,12 +195,12 @@ impl StripeLocus<'_> {
         }
     }
 
-    /// Reports `(subject, GQ if given, PASS)` of the queried allele for every subject resolved by the
+    /// Reports `(modality, subject, GQ if given, PASS)` of the queried allele for every subject resolved by the
     /// modality that made the call.
     pub(crate) fn for_each_call(
         &self,
         state: &LocusState,
-        mut visit: impl FnMut(LocalSubjectId, Option<u8>, bool),
+        mut visit: impl FnMut(ModalitySlot, LocalSubjectId, Option<u8>, bool),
     ) {
         for (entry, (ev, claimed)) in self.evidence.iter().zip(&state.claimed).enumerate() {
             if let (Some(uid), Some(Some(p))) = (self.allele, self.planes.get(entry)) {
@@ -226,14 +226,15 @@ impl StripeLocus<'_> {
                         self.aux.is_some_and(|a| a.is_zero_gq(key, local))
                     };
                     let gq = (gq > 0 || zero()).then_some(gq);
-                    visit(LocalSubjectId(local), gq, all_pass || p.pass.contains(raw));
+                    let pass = all_pass || p.pass.contains(raw);
+                    visit(ev.modality, LocalSubjectId(local), gq, pass);
                 }
             }
             let mut hot = BTreeMap::new();
             self.add_hot(ev.modality, &mut hot);
             for (local, call) in hot {
                 if claimed.contains(local) {
-                    visit(LocalSubjectId(local), call.gq_opt(), call.pass);
+                    visit(ev.modality, LocalSubjectId(local), call.gq_opt(), call.pass);
                 }
             }
         }

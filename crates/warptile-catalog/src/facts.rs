@@ -8,7 +8,7 @@ use warptile_core::{
     PloidyException, SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
 };
 
-pub use crate::facts_differ::{derive_callset_facts, derive_partial_facts};
+pub use crate::facts_differ::{deciding_records, derive_callset_facts, derive_partial_facts};
 pub use crate::facts_fold::{apply_fact_delta, fold_counts, is_fact_live, live_facts};
 pub(crate) use crate::facts_fold::{apply_wal, fold_facts};
 pub use crate::facts_own::OwnFact;

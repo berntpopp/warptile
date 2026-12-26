@@ -218,6 +218,38 @@ any("EX-1", depth >= 10) and any("EX-1", carrier, srs-wes)
 chrom == Y and any("S02", depth >= 10)
 all(everyone, missing(depth) or depth >= 10) ;; unclear missing-genotype-fields
 
+# Reads of a call
+any("S03", het and dp >= 10 and 0.25 <= ab <= 0.75) and none("S01", carrier and ad >= 2) and none("S02", carrier and ad >= 2)
+any(everyone, carrier and dp >= 10)
+none(everyone, carrier and dp < 10)
+all(everyone, noncarrier or carrier and dp >= 20)
+count(everyone, carrier and ad >= 5) >= 2
+count(everyone, carrier and ad == 0) >= 1
+count(everyone, carrier and ad != 0) >= 3
+count(everyone, carrier and ad > 5 and not ad >= 20) >= 1
+count(everyone, carrier and dp == 20) == 1
+count(everyone, het and ab == 0.5) >= 1
+count(everyone, het and ab < 0.2) >= 1 and count(everyone, het and ab > 0.8) >= 1
+count(everyone, hom and ab == 1) >= 1
+count(everyone, carrier and 0.2 < ab < 0.8) >= 2
+count(everyone, carrier and missing(dp)) >= 1
+count(everyone, carrier and missing(ad)) >= 1
+count(everyone, carrier and missing(ab) and not missing(dp)) >= 1
+count(everyone, carrier and rare(dp, 10)) >= 1
+count(everyone, carrier and not (ad < 5)) >= 1
+frac(everyone, carrier and dp >= 20) > 0.1
+frac(everyone, noncarrier or carrier and ab >= 0.3) < 0.9
+any(cases, carrier and gq >= 20 and dp >= 20 and pass)
+any(cases, het and (gq >= 40 or dp >= 100)) and af < 0.1
+any(everyone, carrier and ad >= 10, srs-wes)
+any("S05", carrier and dp >= 20, srs-wgs) and not any("S05", carrier and dp >= 20, srs-wes)
+any("EX-1", carrier and ad >= 3)
+count(everyone, carrier and dp >= 20 and depth >= 10) >= 1
+type == snv and impact >= MODERATE and any(everyone, deep) ;; define deep=carrier and dp >= 20 and ad >= 4
+chrom == X and count(sex == 1, hom and dp >= 10) >= 1
+chrom == chrM and any(everyone, carrier and ab >= 0.9)
+any(everyone, carrier and dp >= 255) and none(everyone, carrier and dp < 100)
+
 # Regions
 in_bed(exome_v8)
 in_bed(exome_v8, 20)

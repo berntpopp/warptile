@@ -12,7 +12,7 @@ reads the rules that the specification leaves open.
 import argparse, sys
 from fractions import Fraction
 
-from language import FilterError, Language, compare, kleene, read_definitions
+from language import LARGEST_DEPTH, FilterError, Language, compare, compare_least, kleene, read_definitions
 from model import IMPACTS, LOFS, READINGS, Entry, bare, is_het, is_hom, load
 
 ORDERS = {"impact": IMPACTS, "lof": LOFS}
@@ -82,9 +82,10 @@ class Oracle:
             track = self.cohort.coverage.get(name)
             if samples.uses_depth and track:
                 depth = tuple(track.reaches(allele.chrom, allele.pos, level) for level in samples.levels)
-            key = (call.own, call.other, call.unknown, call.gq, call.passed, depth)
+            key = (call.own, call.other, call.unknown, call.gq, call.passed, call.dp, call.ad, depth)
             if key not in samples.memo:
-                samples.memo[key] = kleene(samples.condition, lambda a: genotype_holds(a, call, samples.levels, depth))
+                samples.memo[key] = kleene(samples.condition, lambda a: genotype_holds(
+                    a, call, samples.levels, depth, self.cohort.rounded))
             count += samples.memo[key] is True
         return count, present
 
@@ -109,7 +110,40 @@ def field_value(allele, entry, name):
     return entry.texts.get(name) or None
 
 
-def genotype_holds(node, call, levels, depth):
+def step(fraction):
+    """Number of steps of 1 / 65535, rounded half up."""
+    return (fraction * 65535 + Fraction(1, 2)).__floor__()
+
+
+def reads_hold(node, call, rounded):
+    """`dp`, `ad` and `ab` of a carrier."""
+    dp, ad = call.dp, call.ad
+    if rounded and dp is None:
+        ad = None
+    if rounded and not dp and ad:
+        ad = None  # no fraction of 0 reads
+    share = min(Fraction(ad, dp), Fraction(1)) if ad is not None and dp else None
+    if node[0] == "missing":
+        return {"dp": dp, "ad": ad, "ab": share}[node[1]] is None
+    _, name, op, limit = node
+    if name == "ab":
+        if share is None:
+            return None
+        return compare(step(share), op, step(limit)) if rounded and dp >= LARGEST_DEPTH else compare(share, op, limit)
+    value = dp if name == "dp" else ad
+    if value is None:
+        return None
+    if rounded and name == "dp" and dp >= LARGEST_DEPTH:
+        return compare_least(LARGEST_DEPTH, op, limit)
+    if rounded and name == "ad" and ad > dp:
+        return compare_least(min(dp, LARGEST_DEPTH) + 1, op, limit)
+    if rounded and name == "ad" and dp >= LARGEST_DEPTH:
+        least = (step(share) - Fraction(1, 2)) / 65535 * LARGEST_DEPTH
+        return compare_least(max(0, least.__ceil__()), op, limit)
+    return compare(value, op, limit)
+
+
+def genotype_holds(node, call, levels, depth, rounded):
     if node[0] == "flag":
         return {
             "carrier": call.own > 0, "het": is_het(call), "hom": is_hom(call), "called": call.called,
@@ -120,6 +154,8 @@ def genotype_holds(node, call, levels, depth):
         if node[0] == "missing":
             return depth is None
         return None if depth is None else depth[levels.index(node[3])]
+    if node[1] in ("dp", "ad", "ab"):
+        return reads_hold(node, call, rounded) if call.own else None
     if node[0] == "missing":
         return call.gq is None if call.own else None
     return None if not call.own or call.gq is None else compare(call.gq, node[2], node[3])
