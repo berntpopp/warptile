@@ -27,6 +27,8 @@ use crate::group_v2_quant::{
     decode_spanning_and_witnesses, encode_quantized_lanes, encode_ref_attrs, encode_ref_blocks_v2,
     encode_ref_marks, encode_spanning_and_witnesses, pack_nibbles, ref_attr_byte, unpack_nibbles,
 };
+use crate::group_v2_reads::{lossless_reads, quantized_reads};
+use crate::reads::CallReads;
 use crate::record_codec::{
     TAG_GRAPH_SNARL, TAG_LINEAR_INDEL, TAG_LINEAR_OTHER, TAG_REGION_REPEAT, decode_payload,
     encode_payload, payload_snv_code, snv_bases,
@@ -300,14 +302,25 @@ pub(crate) fn encode_group_v2(
     Ok(w.into_bytes())
 }
 
-/// Decodes one contig group's plaintext payload encoded by [`encode_group_v2`].
-#[allow(clippy::too_many_lines)]
-pub(crate) fn decode_group_v2(
-    bytes: &[u8],
-    contig: ContigId,
+/// What precedes the lanes of a group.
+struct GroupHead {
+    gflags: u8,
+    n_records: usize,
+    n_blocks: usize,
+    n_spans: usize,
+    n_witnesses: usize,
+    coords: Vec<CoordSystemDigest>,
+    payloads: Vec<AllelePayload>,
+}
+
+/// Allele, anchor, payload and flags of a record.
+type Identity = (AlleleUid, LocusAnchor, AllelePayload, AlleleFlags);
+
+fn decode_head<'b>(
+    bytes: &'b [u8],
     mode: CapsuleMode,
     budget: &mut DecodeBudget,
-) -> Result<DecodedGroup, CoreError> {
+) -> Result<(GroupHead, WireCursor<'b>), CoreError> {
     let mut cur = WireCursor::new(bytes);
     if cur.read_u8()? != GROUP_VERSION_V2 {
         return Err(CoreError::Codec(
@@ -323,11 +336,6 @@ pub(crate) fn decode_group_v2(
             "unknown contig group v2 flags {gflags:#04x}"
         )));
     }
-    let pos_unsigned = gflags & GFLAG_POS_UNSIGNED != 0;
-    let single_coord = gflags & GFLAG_SINGLE_COORD != 0;
-    let has_explicit_uids = gflags & GFLAG_HAS_EXPLICIT_UIDS != 0;
-    let uniform_flags = gflags & GFLAG_UNIFORM_FLAGS != 0;
-    let ref_unsigned = gflags & GFLAG_REF_UNSIGNED != 0;
 
     let n_records = get_len(&mut cur, 0)?;
     let n_blocks = get_len(&mut cur, 0)?;
@@ -346,151 +354,228 @@ pub(crate) fn decode_group_v2(
         payloads.push(decode_payload(&mut cur)?);
     }
 
+    let head = GroupHead {
+        gflags,
+        n_records,
+        n_blocks,
+        n_spans,
+        n_witnesses,
+        coords,
+        payloads,
+    };
+    Ok((head, cur))
+}
+
+/// Decodes the identity lanes, which a group without records lacks. Calls `each`
+/// with the index and identity of every record but those of positions that are not `wanted`.
+fn decode_identities(
+    cur: &mut WireCursor<'_>,
+    contig: ContigId,
+    head: &GroupHead,
+    budget: &mut DecodeBudget,
+    wanted: impl Fn(u32) -> bool,
+    mut each: impl FnMut(usize, Identity),
+) -> Result<(), CoreError> {
+    let n_records = head.n_records;
+    let pos_unsigned = head.gflags & GFLAG_POS_UNSIGNED != 0;
+    let single_coord = head.gflags & GFLAG_SINGLE_COORD != 0;
+    let has_explicit_uids = head.gflags & GFLAG_HAS_EXPLICIT_UIDS != 0;
+    let uniform_flags = head.gflags & GFLAG_UNIFORM_FLAGS != 0;
+    let mut pos_cur = WireCursor::new(get_bytes(cur)?);
+    let kinds = unpack_nibbles(cur.read_slice(n_records.div_ceil(2))?, n_records)?;
+    let mut anchor_ext = WireCursor::new(get_bytes(cur)?);
+    let mut payload_idx_cur = WireCursor::new(get_bytes(cur)?);
+    let mut coord_idx_cur = if single_coord {
+        None
+    } else {
+        Some(WireCursor::new(get_bytes(cur)?))
+    };
+    let (uniform_flag_val, mut flag_cur) = if uniform_flags {
+        (
+            Some(AlleleFlags::from_bits_retain(get_varint_u16(cur)?)),
+            None,
+        )
+    } else {
+        (None, Some(WireCursor::new(get_bytes(cur)?)))
+    };
+    let mut explicit_uids: Vec<(usize, AlleleUid)> = Vec::new();
+    if has_explicit_uids {
+        let n_exp = get_len(cur, AlleleUid::WIRE_LEN + 1)?;
+        explicit_uids.reserve(n_exp);
+        let mut idx = 0_usize;
+        for i in 0..n_exp {
+            let delta = get_len(cur, 0)?;
+            idx = idx.checked_add(delta).ok_or(CoreError::IntegerOverflow {
+                context: "explicit UID record index",
+            })?;
+            if i > 0 && delta == 0 {
+                return Err(CoreError::Codec(
+                    "duplicate explicit UID record index".to_owned(),
+                ));
+            }
+            if idx >= n_records {
+                return Err(CoreError::Codec(format!(
+                    "explicit UID index {idx} out of range for {n_records} records"
+                )));
+            }
+            explicit_uids.push((idx, get_uid(cur)?));
+        }
+    }
+
+    let mut exp_iter = explicit_uids.into_iter().peekable();
+    let mut prev_pos = 0_u32;
+    for (rec_idx, code) in kinds.into_iter().enumerate() {
+        let pos = if pos_unsigned {
+            let delta = get_varint_u32(&mut pos_cur)?;
+            prev_pos
+                .checked_add(delta)
+                .ok_or(CoreError::IntegerOverflow {
+                    context: "record position coordinate",
+                })?
+        } else {
+            get_delta(&mut pos_cur, prev_pos)?
+        };
+        prev_pos = pos;
+
+        let coord_i = match coord_idx_cur.as_mut() {
+            Some(c) => c.read_varint_u64()?,
+            None => 0,
+        };
+        let coord = *table_ref(&head.coords, coord_i, "coordinate system")?;
+        let anchor = match code {
+            TAG_REGION_REPEAT => LocusAnchor::RegionRepeat {
+                contig,
+                start_0based: pos,
+                end_0based: get_delta(&mut anchor_ext, pos)?,
+                motif_digest: anchor_ext.read_array::<8>()?,
+            },
+            TAG_GRAPH_SNARL => {
+                let start_node_id = anchor_ext.read_varint_u64()?;
+                let end_node_id = anchor_ext.read_varint_u64()?;
+                let orient = anchor_ext.read_u8()?;
+                if orient & !0x03 != 0 {
+                    return Err(CoreError::Codec(format!(
+                        "invalid graph snarl orient bits {orient:#04x}"
+                    )));
+                }
+                LocusAnchor::GraphSnarl {
+                    start_node_id,
+                    start_orient_rev: orient & 1 != 0,
+                    end_node_id,
+                    end_orient_rev: orient & 2 != 0,
+                }
+            }
+            TAG_LINEAR_INDEL | TAG_LINEAR_OTHER => LocusAnchor::Linear {
+                contig,
+                pos_0based: pos,
+                ref_len: get_varint_u32(&mut anchor_ext)?,
+            },
+            _ => LocusAnchor::Linear {
+                contig,
+                pos_0based: pos,
+                ref_len: 1,
+            },
+        };
+        let payload_idx = if code >= TAG_LINEAR_INDEL {
+            payload_idx_cur.read_varint_u64()?
+        } else {
+            0
+        };
+        let flags = match uniform_flag_val {
+            Some(f) => f,
+            None => match flag_cur.as_mut() {
+                Some(c) => AlleleFlags::from_bits_retain(get_varint_u16(c)?),
+                None => AlleleFlags::empty(),
+            },
+        };
+        let explicit = exp_iter.next_if(|(explicit, _)| *explicit == rec_idx);
+        if explicit.is_none() && code != TAG_GRAPH_SNARL && !wanted(pos) {
+            continue;
+        }
+        let payload = if code >= TAG_LINEAR_INDEL {
+            let shared = table_ref(&head.payloads, payload_idx, "allele payload")?;
+            budget.charge_payload(shared)?;
+            shared.clone()
+        } else {
+            let (r, a) = snv_bases(code).ok_or_else(|| CoreError::Codec("bad SNV code".into()))?;
+            AllelePayload::LinearAlt {
+                ref_bases: vec![r],
+                alt_bases: vec![a],
+            }
+        };
+        let uid = match explicit {
+            Some((_, uid)) => uid,
+            None => compute_allele_uid_cached(coord, &anchor, &payload),
+        };
+        each(rec_idx, (uid, anchor, payload, flags));
+    }
+
+    let id_eof = pos_cur.is_eof()
+        && anchor_ext.is_eof()
+        && payload_idx_cur.is_eof()
+        && coord_idx_cur.as_ref().is_none_or(WireCursor::is_eof)
+        && flag_cur.as_ref().is_none_or(WireCursor::is_eof)
+        && exp_iter.next().is_none();
+    if !id_eof {
+        return Err(CoreError::Codec(
+            "trailing bytes in group v2 identity lanes".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The reads of the records at the ascending positions `wanted`, among others, without decoding
+/// anything else, and the number of records.
+pub(crate) fn decode_reads_v2(
+    bytes: &[u8],
+    contig: ContigId,
+    mode: CapsuleMode,
+    wanted: &[u32],
+    budget: &mut DecodeBudget,
+) -> Result<(Vec<(AlleleUid, CallReads)>, usize), CoreError> {
+    let (head, mut cur) = decode_head(bytes, mode, budget)?;
+    let mut found = Vec::new();
+    if head.n_records > 0 {
+        let is_wanted = |pos| wanted.binary_search(&pos).is_ok();
+        let each = |idx, (uid, ..): Identity| found.push((idx, uid));
+        decode_identities(&mut cur, contig, &head, budget, is_wanted, each)?;
+    }
+    if found.is_empty() {
+        return Ok((Vec::new(), head.n_records));
+    }
+    let reads = match mode {
+        CapsuleMode::LosslessClinical => lossless_reads(&mut cur, head.n_records, &found)?,
+        CapsuleMode::QuantizedBiobank => quantized_reads(&mut cur, head.n_records, &found)?,
+    };
+    Ok((reads, head.n_records))
+}
+
+/// Decodes one contig group's plaintext payload encoded by [`encode_group_v2`].
+pub(crate) fn decode_group_v2(
+    bytes: &[u8],
+    contig: ContigId,
+    mode: CapsuleMode,
+    budget: &mut DecodeBudget,
+) -> Result<DecodedGroup, CoreError> {
+    let (head, mut cur) = decode_head(bytes, mode, budget)?;
+    let GroupHead {
+        gflags,
+        n_records,
+        n_blocks,
+        n_spans,
+        n_witnesses,
+        ..
+    } = head;
+    let ref_unsigned = gflags & GFLAG_REF_UNSIGNED != 0;
     let records = if n_records == 0 {
         match mode {
             CapsuleMode::LosslessClinical => GroupRecords::Lossless(Vec::new()),
             CapsuleMode::QuantizedBiobank => GroupRecords::Quantized(Vec::new()),
         }
     } else {
-        let mut pos_cur = WireCursor::new(get_bytes(&mut cur)?);
-        let kinds = unpack_nibbles(cur.read_slice(n_records.div_ceil(2))?, n_records)?;
-        let mut anchor_ext = WireCursor::new(get_bytes(&mut cur)?);
-        let mut payload_idx_cur = WireCursor::new(get_bytes(&mut cur)?);
-        let mut coord_idx_cur = if single_coord {
-            None
-        } else {
-            Some(WireCursor::new(get_bytes(&mut cur)?))
-        };
-        let (uniform_flag_val, mut flag_cur) = if uniform_flags {
-            (
-                Some(AlleleFlags::from_bits_retain(get_varint_u16(&mut cur)?)),
-                None,
-            )
-        } else {
-            (None, Some(WireCursor::new(get_bytes(&mut cur)?)))
-        };
-        let mut explicit_uids: Vec<(usize, AlleleUid)> = Vec::new();
-        if has_explicit_uids {
-            let n_exp = get_len(&mut cur, AlleleUid::WIRE_LEN + 1)?;
-            explicit_uids.reserve(n_exp);
-            let mut idx = 0_usize;
-            for i in 0..n_exp {
-                let delta = get_len(&mut cur, 0)?;
-                idx = idx.checked_add(delta).ok_or(CoreError::IntegerOverflow {
-                    context: "explicit UID record index",
-                })?;
-                if i > 0 && delta == 0 {
-                    return Err(CoreError::Codec(
-                        "duplicate explicit UID record index".to_owned(),
-                    ));
-                }
-                if idx >= n_records {
-                    return Err(CoreError::Codec(format!(
-                        "explicit UID index {idx} out of range for {n_records} records"
-                    )));
-                }
-                explicit_uids.push((idx, get_uid(&mut cur)?));
-            }
-        }
-
-        let mut exp_iter = explicit_uids.into_iter().peekable();
         let mut identities = Vec::with_capacity(n_records);
-        let mut prev_pos = 0_u32;
-        for (rec_idx, code) in kinds.into_iter().enumerate() {
-            let pos = if pos_unsigned {
-                let delta = get_varint_u32(&mut pos_cur)?;
-                prev_pos
-                    .checked_add(delta)
-                    .ok_or(CoreError::IntegerOverflow {
-                        context: "record position coordinate",
-                    })?
-            } else {
-                get_delta(&mut pos_cur, prev_pos)?
-            };
-            prev_pos = pos;
-
-            let coord_i = match coord_idx_cur.as_mut() {
-                Some(c) => c.read_varint_u64()?,
-                None => 0,
-            };
-            let coord = *table_ref(&coords, coord_i, "coordinate system")?;
-            let anchor = match code {
-                TAG_REGION_REPEAT => LocusAnchor::RegionRepeat {
-                    contig,
-                    start_0based: pos,
-                    end_0based: get_delta(&mut anchor_ext, pos)?,
-                    motif_digest: anchor_ext.read_array::<8>()?,
-                },
-                TAG_GRAPH_SNARL => {
-                    let start_node_id = anchor_ext.read_varint_u64()?;
-                    let end_node_id = anchor_ext.read_varint_u64()?;
-                    let orient = anchor_ext.read_u8()?;
-                    if orient & !0x03 != 0 {
-                        return Err(CoreError::Codec(format!(
-                            "invalid graph snarl orient bits {orient:#04x}"
-                        )));
-                    }
-                    LocusAnchor::GraphSnarl {
-                        start_node_id,
-                        start_orient_rev: orient & 1 != 0,
-                        end_node_id,
-                        end_orient_rev: orient & 2 != 0,
-                    }
-                }
-                TAG_LINEAR_INDEL | TAG_LINEAR_OTHER => LocusAnchor::Linear {
-                    contig,
-                    pos_0based: pos,
-                    ref_len: get_varint_u32(&mut anchor_ext)?,
-                },
-                _ => LocusAnchor::Linear {
-                    contig,
-                    pos_0based: pos,
-                    ref_len: 1,
-                },
-            };
-            let payload = if code >= TAG_LINEAR_INDEL {
-                let idx = payload_idx_cur.read_varint_u64()?;
-                let shared = table_ref(&payloads, idx, "allele payload")?;
-                budget.charge_payload(shared)?;
-                shared.clone()
-            } else {
-                let (r, a) =
-                    snv_bases(code).ok_or_else(|| CoreError::Codec("bad SNV code".into()))?;
-                AllelePayload::LinearAlt {
-                    ref_bases: vec![r],
-                    alt_bases: vec![a],
-                }
-            };
-            let uid = if let Some(&(exp_i, exp_uid)) = exp_iter.peek()
-                && exp_i == rec_idx
-            {
-                let _ = exp_iter.next();
-                exp_uid
-            } else {
-                compute_allele_uid_cached(coord, &anchor, &payload)
-            };
-            let flags = match uniform_flag_val {
-                Some(f) => f,
-                None => match flag_cur.as_mut() {
-                    Some(c) => AlleleFlags::from_bits_retain(get_varint_u16(c)?),
-                    None => AlleleFlags::empty(),
-                },
-            };
-            identities.push((uid, anchor, payload, flags));
-        }
-
-        let id_eof = pos_cur.is_eof()
-            && anchor_ext.is_eof()
-            && payload_idx_cur.is_eof()
-            && coord_idx_cur.as_ref().is_none_or(WireCursor::is_eof)
-            && flag_cur.as_ref().is_none_or(WireCursor::is_eof)
-            && exp_iter.next().is_none();
-        if !id_eof {
-            return Err(CoreError::Codec(
-                "trailing bytes in group v2 identity lanes".to_owned(),
-            ));
-        }
-
+        let each = |_, identity| identities.push(identity);
+        decode_identities(&mut cur, contig, &head, budget, |_| true, each)?;
         match mode {
             CapsuleMode::LosslessClinical => {
                 GroupRecords::Lossless(decode_lossless_lanes(&mut cur, identities, budget)?)

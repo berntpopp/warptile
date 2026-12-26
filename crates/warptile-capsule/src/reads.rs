@@ -40,15 +40,20 @@ impl CallReads {
     /// Depths of a lossless record.
     #[must_use]
     pub fn of_record(record: &CapsuleVariantRecord) -> Self {
-        let depth = record.dp_opt();
+        Self::of_counts(record.dp_opt(), record.alt_depth)
+    }
+
+    /// Depths as in the source file.
+    #[must_use]
+    pub fn of_counts(depth: Option<u32>, allele: Option<u32>) -> Self {
         let share = |ad: u32| {
             let dp = depth.filter(|dp| *dp > 0)?;
             Some(ReadShare::Exact(f64::from(ad.min(dp)) / f64::from(dp)))
         };
         Self {
             depth: depth.map(ReadCount::Exact),
-            allele: record.alt_depth.map(ReadCount::Exact),
-            share: record.alt_depth.and_then(share),
+            allele: allele.map(ReadCount::Exact),
+            share: allele.and_then(share),
         }
     }
 

@@ -21,6 +21,7 @@ mod group;
 mod group_v2;
 mod group_v2_lossless;
 mod group_v2_quant;
+mod group_v2_reads;
 pub mod header_store;
 mod keyring_disk;
 mod keyring_file;

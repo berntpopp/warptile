@@ -115,7 +115,9 @@ class Generator:
             if name in ("ref", "alt"):
                 return self.quote(getattr(allele, name))
             if name in ("gene", "gene_id"):
-                return self.quote(getattr(entry, name) or "PKD1")
+                # An identifier that no gene has is an error.
+                known = (getattr(e, name) for a in self.alleles for e in a.entries)
+                return self.quote(getattr(entry, name) or next(filter(None, known)))
             return self.quote(self.rng.pick(sorted(entry.texts.get(name) or {"benign"})))
         if name == "gene" and self.rng.chance(15):
             return f"gene {self.pick('in', 'not in')} @genes.txt"

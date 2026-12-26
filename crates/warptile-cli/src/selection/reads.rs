@@ -3,7 +3,7 @@
 //! The tiles decide everything they can first. What they leave open is then looked up in the capsules
 //! of the callsets that have these genotypes, so that each capsule is read once per chromosome.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -12,7 +12,8 @@ use tokio::runtime::Handle;
 use tracing::warn;
 use warptile_capsule::{CallReads, CapsuleMode, CapsuleOpenOptions, WarpCapsuleReader};
 use warptile_catalog::{
-    CallsetStatus, CallsetSubmission, CapsuleIndex, WarptileEngine, deciding_records,
+    CallsetStatus, CallsetSubmission, CapsuleIndex, WarptileEngine, allele_linear_locus,
+    deciding_records,
 };
 use warptile_core::{
     AlleleUid, AlleleUidHashMap, CallsetId, ContigId, CoreError, GlobalSubjectId, ModalitySlot,
@@ -28,7 +29,7 @@ use crate::store_sites::RegionSites;
 
 /// Windows evaluated together, per worker thread.
 const WINDOWS_PER_THREAD: usize = 16;
-/// Open genotypes kept before the capsules are read, which bounds the memory. Each takes 16 bytes.
+/// Open genotypes kept before the capsules are read, which bounds the memory. Each takes 8 bytes.
 const MAX_OPEN: usize = 16 << 20;
 
 /// Alleles that [`Selection::select`] will be asked for.
@@ -52,11 +53,15 @@ pub(super) struct SettledCounts {
 /// A genotype whose reads matter.
 #[derive(Debug, Clone, Copy)]
 struct Open {
-    /// Index in [`Work::callsets`].
-    callset: u32,
     row: u32,
     test: u16,
     case: u16,
+}
+
+/// A current callset with its genotypes whose reads matter, by ascending row.
+struct Callset {
+    id: CallsetId,
+    open: Vec<Open>,
 }
 
 /// Counts that are not final.
@@ -65,11 +70,11 @@ struct Work<'a> {
     capsules: CapsuleIndex<'a>,
     filter: &'a Filter,
     runtime: Handle,
-    /// Current callsets with their index.
-    current: HashMap<(GlobalSubjectId, ModalitySlot), u32>,
-    callsets: Vec<CallsetId>,
+    /// Current callsets by person and technology.
+    callsets: HashMap<(GlobalSubjectId, ModalitySlot), Callset>,
     settled: SettledCounts,
-    open: Vec<Open>,
+    /// Number of open genotypes of all callsets.
+    n_open: usize,
     /// First row that is not final.
     first_row: usize,
     /// Alleles of the rows from there on.
@@ -142,7 +147,7 @@ impl Selection {
                     for counted in counted.collect::<Result<Vec<_>, CoreError>>()? {
                         work.add(counted)?;
                     }
-                    if work.open.len() >= MAX_OPEN {
+                    if work.n_open >= MAX_OPEN {
                         work.settle(contig)?;
                     }
                 }
@@ -167,15 +172,16 @@ impl<'a> Work<'a> {
         let runtime = Handle::try_current().map_err(|e| CoreError::Storage(e.to_string()))?;
         // This thread belongs to the runtime, so that it must not wait for it.
         let capsules = rayon::scope(|_| runtime.block_on(engine.capsules()))?;
-        let mut callsets = Vec::new();
-        let mut current = HashMap::new();
+        let mut callsets = HashMap::new();
         for (id, callset) in capsules.callsets() {
             if callset.status == CallsetStatus::Active
                 && callset.partition != PartitionKind::SomaticDisjoint
             {
-                let index = u32::try_from(callsets.len()).map_err(|_| overflow("callsets"))?;
-                current.insert((callset.subject, callset.modality), index);
-                callsets.push(*id);
+                let open = Vec::new();
+                callsets.insert(
+                    (callset.subject, callset.modality),
+                    Callset { id: *id, open },
+                );
             }
         }
         Ok(Self {
@@ -183,13 +189,12 @@ impl<'a> Work<'a> {
             capsules,
             filter,
             runtime,
-            current,
             callsets,
             settled: SettledCounts {
                 tests: filter.sample_tests().len(),
                 ..SettledCounts::default()
             },
-            open: Vec::new(),
+            n_open: 0,
             first_row: 0,
             alleles: Vec::new(),
             unknown: 0,
@@ -208,12 +213,12 @@ impl<'a> Work<'a> {
             self.alleles.push(allele.uid);
             self.settled.counts.extend(allele.counts);
             for open in allele.open {
-                let callset = self.current.get(&(open.subject, open.modality));
+                let callset = self.callsets.get_mut(&(open.subject, open.modality));
                 let callset = callset.ok_or_else(|| {
                     CoreError::NotFound(format!("current callset of subject {}", open.subject.0))
                 })?;
-                self.open.push(Open {
-                    callset: *callset,
+                self.n_open = self.n_open.saturating_add(1);
+                callset.open.push(Open {
                     row,
                     test: u16::try_from(open.test).map_err(|_| overflow("tests of a filter"))?,
                     case: open.case,
@@ -231,31 +236,20 @@ impl<'a> Work<'a> {
             .take(rows.saturating_mul(tests))
             .collect();
         let unknown = AtomicU64::new(0);
-        self.open
-            .par_sort_unstable_by_key(|open| (open.callset, open.row, open.test));
-        let callsets: Vec<&[Open]> = self.open.chunk_by(|a, b| a.callset == b.callset).collect();
-        let settle = |open: &[Open]| {
-            let Some(callset) = open.first().and_then(|first| {
-                let index = usize::try_from(first.callset).ok()?;
-                self.callsets.get(index)
-            }) else {
+        let settle = |callset: &Callset| {
+            if callset.open.is_empty() {
                 return Ok(());
-            };
-            let wanted: BTreeMap<u32, &AlleleUid> = open
-                .chunk_by(|a, b| a.row == b.row)
-                .filter_map(|same| {
-                    let row = same.first()?.row;
-                    Some((row, self.alleles.get(self.place(row)?)?))
-                })
-                .collect();
-            let reads = self.reads(*callset, contig, wanted.values().copied())?;
-            for same in open.chunk_by(|a, b| a.row == b.row) {
-                let row = same.first().map(|first| first.row);
-                let reads = row.and_then(|row| reads.get(*wanted.get(&row)?));
+            }
+            let of_row = |row| self.alleles.get(self.place(row)?);
+            let wanted = callset.open.iter().filter_map(|open| of_row(open.row));
+            let reads = self.reads(callset.id, contig, wanted)?;
+            for same in callset.open.chunk_by(|a, b| a.row == b.row) {
+                let uid = same.first().and_then(|first| of_row(first.row));
+                let reads = uid.and_then(|uid| reads.get(uid)?.as_ref());
                 let reads = reads.ok_or_else(|| {
                     CoreError::Codec(format!(
                         "the capsule of callset {} lacks an allele that the tables have",
-                        callset.0
+                        callset.id.0
                     ))
                 })?;
                 let mut is_unknown = false;
@@ -279,9 +273,14 @@ impl<'a> Work<'a> {
             Ok::<(), CoreError>(())
         };
         // A single callset would otherwise be read in this thread, which belongs to the runtime.
-        rayon::scope(|_| callsets.into_par_iter().try_for_each(settle))?;
+        rayon::scope(|_| {
+            self.callsets
+                .par_iter()
+                .map(|(_, c)| c)
+                .try_for_each(settle)
+        })?;
         let mut is_read = vec![false; rows];
-        for open in &self.open {
+        for open in self.callsets.values().flat_map(|callset| &callset.open) {
             let place = self.place(open.row);
             if let Some(is_read) = place.and_then(|row| is_read.get_mut(row)) {
                 *is_read = true;
@@ -300,7 +299,10 @@ impl<'a> Work<'a> {
         self.unknown = self.unknown.saturating_add(unknown.into_inner());
         self.first_row = self.first_row.saturating_add(rows);
         self.alleles.clear();
-        self.open.clear();
+        for callset in self.callsets.values_mut() {
+            callset.open.clear();
+        }
+        self.n_open = 0;
         Ok(())
     }
 
@@ -315,7 +317,7 @@ impl<'a> Work<'a> {
         callset: CallsetId,
         contig: ContigId,
         wanted: impl Iterator<Item = &'u AlleleUid>,
-    ) -> Result<AlleleUidHashMap<CallReads>, CoreError> {
+    ) -> Result<AlleleUidHashMap<Option<CallReads>>, CoreError> {
         let read = self.capsules.read(callset);
         let bytes = self.runtime.block_on(read)?;
         let options = CapsuleOpenOptions {
@@ -326,28 +328,21 @@ impl<'a> Work<'a> {
         let reader = WarpCapsuleReader::open_with(&bytes, cryptor, options)?;
         let mut found: AlleleUidHashMap<Option<CallReads>> =
             wanted.map(|uid| (*uid, None)).collect();
+        // Records without a linear position are always listed.
+        let positions = found.keys().filter_map(allele_linear_locus);
+        let mut positions: Vec<u32> = positions.map(|(_, pos, _)| pos).collect();
+        positions.sort_unstable();
+        positions.dedup();
         let mut is_repeated = false;
-        let mut add = |uid: &AlleleUid, reads: CallReads| {
-            if let Some(slot) = found.get_mut(uid) {
+        for (uid, reads) in reader.read_call_reads(contig, &positions)? {
+            if let Some(slot) = found.get_mut(&uid) {
                 is_repeated |= slot.replace(reads).is_some();
-            }
-        };
-        if reader.mode() == CapsuleMode::QuantizedBiobank {
-            for call in reader.read_quantized_contig(contig)? {
-                add(&call.allele_uid, CallReads::of_quality(call.quality));
-            }
-        } else {
-            for record in reader.read_contig(contig)?.records {
-                add(&record.allele_uid, CallReads::of_record(&record));
             }
         }
         if is_repeated {
             replace_repeated(&reader, contig, &mut found)?;
         }
-        let found = found.into_iter();
-        Ok(found
-            .filter_map(|(uid, reads)| Some((uid, reads?)))
-            .collect())
+        Ok(found)
     }
 }
 
