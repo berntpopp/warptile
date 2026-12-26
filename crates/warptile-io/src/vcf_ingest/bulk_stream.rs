@@ -30,7 +30,7 @@ use super::bulk_runs::CallabilityRun;
 pub use super::bulk_stream_types::{
     StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput, WindowFactChunk,
 };
-use super::held_capsules::HeldCapsules;
+use super::held_capsules::{HeldCapsules, PartPacker};
 use super::io_helpers::init_sample_capsules;
 use super::pipeline::{for_each_batch, produce_ahead};
 use super::sample_slots::SampleSlots;
@@ -233,7 +233,8 @@ impl StreamChunkState {
             .par_iter_mut()
             .zip(&mut self.chunk_buffers)
             .zip(self.held.parts_mut())
-            .map(|(((_, c), b), held)| {
+            .map_init(PartPacker::default, |packer, (((_, c), b), held)| {
+                let held = (held, packer);
                 drain_sample_chunk(c, b, held, min_dp, cryptor, raw_sections, skip_sealing)
             })
             .collect::<Result<_, _>>()?;
@@ -347,7 +348,9 @@ impl StreamChunkState {
         self.capsules
             .par_iter_mut()
             .zip(&mut self.chunk_buffers)
-            .try_for_each(|((_, capsule), buffer)| pack_records(capsule, buffer))
+            .try_for_each_init(PartPacker::default, |packer, ((_, capsule), buffer)| {
+                pack_records(capsule, buffer, packer)
+            })
     }
 
     fn finalize(mut self) -> Result<(StreamingBulkOutput, HeldCapsules), CoreError> {
@@ -485,7 +488,7 @@ pub fn stream_vcf_reader_bulk_collapsing<
 
 #[allow(clippy::too_many_arguments)]
 fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
-    source: VariantSource<'_>,
+    mut source: VariantSource<'_>,
     options: &VcfIngestOptions,
     headers: &mut HeaderTemplateStore,
     contigs: &mut ContigRegistry,
@@ -499,6 +502,9 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         storage_profile: profile,
         ..options.clone()
     };
+    if options.strip_cohort_info {
+        source.drop_other_info();
+    }
     contigs.register_vcf_header(&source.header)?;
     let header = HeaderInfo::new(&source.header);
     let capsules = init_sample_capsules(&source.raw_header, &source.header, &options, headers)?;

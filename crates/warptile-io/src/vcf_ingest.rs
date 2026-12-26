@@ -1,6 +1,7 @@
 //! `noodles` `VCFv4.2`–`v4.5` / `GVCF` / `BCFv2.2` ingestion into immutable `.warp` capsules
 //! and [`WarptileEngine`] submissions.
 
+mod bcf_info;
 mod bcf_records;
 mod bcf_samples;
 mod bulk;
@@ -12,6 +13,7 @@ mod bulk_runs;
 mod bulk_sparse;
 mod bulk_stream;
 mod bulk_stream_types;
+mod coded_cells;
 mod collapse;
 mod columns;
 mod columns_phase;

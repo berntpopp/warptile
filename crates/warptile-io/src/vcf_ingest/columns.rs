@@ -22,7 +22,7 @@ use super::bulk_chunks::{SampleChunkBuffer, drain_sample_chunk};
 use super::bulk_runs::CallabilityRun;
 use super::columns_phase::add_phase;
 use super::gt_cells::{GtCell, GtKind};
-use super::held_capsules::HeldParts;
+use super::held_capsules::{HeldParts, PartPacker};
 use super::sample_slots::SampleSlots;
 use super::site::PrecomputedAlt;
 use super::sv::{called_ploidy, compute_spanning_deletion};
@@ -583,7 +583,7 @@ fn replay(
     let (_, records, blocks, facts) = drain_sample_chunk(
         &mut capsule,
         &mut unused,
-        &mut HeldParts::default(),
+        (&mut HeldParts::default(), &mut PartPacker::default()),
         min_dp,
         None,
         false,

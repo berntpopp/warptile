@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_core::{
     AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, SubjectStripeId, WindowId,
@@ -269,7 +270,8 @@ pub(crate) fn compact_window_direct_facts(
             return Err(foreign_stripe_err(stripe));
         }
     }
-    sorted.sort_unstable();
+    // A dense window of a large cohort has millions. Equal facts are the same in every respect.
+    sorted.par_sort_unstable();
     sorted.dedup();
     let facts_before = u64::try_from(sorted.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "compaction fact count",
@@ -321,7 +323,6 @@ pub(crate) fn compact_stripe_from_window_facts(
             })
             .collect()
     } else {
-        use rayon::prelude::*;
         work.into_par_iter()
             .map(|(w, base, added)| {
                 compact_window_direct_facts(stripe, w, generation, base, added, vector, tile_opts)

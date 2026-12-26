@@ -18,9 +18,10 @@ use super::bulk_parse::{
 };
 use super::bulk_reads::{has_alt_witness, reads_of_line};
 use super::bulk_runs::{CallabilityRun, RefEvidence};
-use super::bulk_sparse::{RefPlan, SampleCells, SparseLine, scan_fixed_cells};
+use super::bulk_sparse::{RefPlan, SampleCells, SparseLine, list_cells, scan_fixed_cells};
+use super::coded_cells::CodedCells;
 use super::fields::SampleFields;
-use super::gt_cells::{GtCell, scan_gt_cells};
+use super::gt_cells::GtCell;
 use super::own_calls::{OwnCall, called_copies};
 use super::record::{EmitMode, SampleSink, apply_site_to_sample, ploidy_override};
 use super::site::{IngestStreamState, SiteContext, StagedLine, precompute_site_alts, stage_line};
@@ -330,25 +331,18 @@ fn finish_line<'a>(
         let sparse = SparseLine { evidence, others };
         (SampleCells::Fixed(tail), Some(sparse))
     } else {
-        let mut cells = Vec::with_capacity(expected);
-        if let Some(tail) = sample_tail {
-            cells.extend(tail.split('\t'));
-        }
-        if cells.len() != expected {
-            return Err(CoreError::Codec(format!(
-                "{} sample columns, but the header names {expected}",
-                cells.len()
-            )));
-        }
-        (SampleCells::Split(cells), None)
+        let coded = sample_tail
+            .filter(|_| fast_eligible)
+            .and_then(|tail| CodedCells::of_line(tail, &site, &format, expected, options));
+        let cells = coded.map_or_else(|| SampleCells::split(sample_tail), SampleCells::Coded);
+        cells.expect_count(expected)?;
+        (cells, None)
     };
-    let reads = match &samples {
-        SampleCells::Split(cells)
-            if ctx.list_reads && partition == PartitionKind::GermlineDiploid =>
-        {
-            reads_of_line(&site, &format, cells)
-        }
-        _ => None,
+    let list_reads = ctx.list_reads && partition == PartitionKind::GermlineDiploid;
+    let reads = if list_reads {
+        reads_of_line(&site, &format, &samples)
+    } else {
+        None
     };
     let phased_ref = ctx.list_sites && usual_phase(&samples, sparse.as_ref());
     Ok(ParsedLine {
@@ -380,31 +374,9 @@ fn usual_phase(samples: &SampleCells<'_>, sparse: Option<&SparseLine>) -> bool {
             let count = |gt: &str| cells.iter().filter(|c| c.starts_with(gt)).count();
             count("0|0") > count("0/0")
         }
+        (SampleCells::Coded(cells), None) => cells.mostly_phased,
         _ => false,
     }
-}
-
-/// Compact cells of a line whose plain diploid calls follow the standard ploidy and pass every
-/// quality filter; `None` for all other lines.
-fn list_cells(
-    site: &SiteContext,
-    tail: &str,
-    expected: usize,
-    options: &VcfIngestOptions,
-) -> Result<Option<(SampleCells<'static>, SparseLine)>, CoreError> {
-    let ploidy = ploidy_override(site, 2)?;
-    let evidence = RefEvidence::new(None, site.info_dp, ploidy, options);
-    if ploidy.is_some() || site.gvcf_non_ref.is_some() || !evidence.is_high_pass() {
-        return Ok(None);
-    }
-    let Some((cells, ref_phased)) = scan_gt_cells(tail, expected, site.alts.len()) else {
-        return Ok(None);
-    };
-    let sparse = SparseLine {
-        evidence: evidence.with_phased(ref_phased),
-        others: Vec::new(),
-    };
-    Ok(Some((SampleCells::Listed { cells, ref_phased }, sparse)))
 }
 
 /// Applies `lines` to one sample, as [`process_batch`] does for all of them.
@@ -463,6 +435,15 @@ pub(super) fn process_batch(
                     };
                     plan.extend(lines, *done..idx, capsule, run);
                     *done = idx.saturating_add(1);
+                    if collapse_hom_ref
+                        && let SampleCells::Coded(cells) = &line.samples
+                        && line.own_of(sample).is_empty()
+                    {
+                        let usual = line.listed.map(|_| usual_ref(line.phased_ref));
+                        if cells.push_ref(sample, &line.site, usual, ctx.options, run, capsule)? {
+                            return Ok(());
+                        }
+                    }
                     let tok = line.samples.get(sample);
                     let first_record = capsule.records.len();
                     let mut sink = SampleSink { capsule, run };

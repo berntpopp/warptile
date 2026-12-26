@@ -3,6 +3,8 @@
 use warptile_core::CoreError;
 
 use super::bulk_parse::{FormatLayout, parse_u32_opt};
+use super::bulk_sparse::SampleCells;
+use super::coded_cells::Coded;
 use super::record::is_witness_depth;
 use super::site::SiteContext;
 use crate::site_list::SiteReads;
@@ -28,7 +30,7 @@ fn is_complete(ad: &str, alleles: usize) -> bool {
 pub(super) fn reads_of_line(
     site: &SiteContext,
     format: &FormatLayout,
-    cells: &[&str],
+    cells: &SampleCells<'_>,
 ) -> Option<SiteReads> {
     let ad = format
         .ad
@@ -37,15 +39,20 @@ pub(super) fn reads_of_line(
         return None;
     }
     let alleles = site.alts.len().saturating_add(1);
-    let limit = cells.len() / 16 + 2;
+    let (count, mut texts, mut codes) = match cells {
+        SampleCells::Split(cells) => (cells.len(), Some(cells.iter()), None),
+        SampleCells::Coded(cells) => (cells.len(), None, Some(cells.all())),
+        _ => return None,
+    };
+    let limit = count / 16 + 2;
     let has_site_depth = site.info_dp.is_some_and(|dp| dp > 0);
     let mut without_depths = Vec::new();
     let mut without_total = Some(Vec::new());
-    for (sample, cell) in (0_u32..).zip(cells) {
+    let read = |cell: &str| {
         let mut fields = cell.split(':');
         let gt = fields.next().unwrap_or_default();
         if !gt.bytes().any(|b| b.is_ascii_digit()) {
-            continue;
+            return None;
         }
         let (mut is_known, mut has_depth) = (false, format.dp.is_none() && has_site_depth);
         for (idx, field) in (1_usize..).zip(fields) {
@@ -55,6 +62,19 @@ pub(super) fn reads_of_line(
                 has_depth = field.bytes().any(|b| matches!(b, b'1'..=b'9'));
             }
         }
+        Some((is_known, has_depth))
+    };
+    for (index, sample) in (0..count).zip(0_u32..) {
+        let code = codes.as_mut().and_then(Iterator::next);
+        let text = texts.as_mut().and_then(Iterator::next).copied();
+        let found = match code.unwrap_or(Coded::Text) {
+            Coded::Ref(call) => Some((call.has_ad, call.has_depth)),
+            Coded::NoCall { .. } => None,
+            Coded::Text => read(text.or_else(|| cells.get(index)).unwrap_or_default()),
+        };
+        let Some((is_known, has_depth)) = found else {
+            continue;
+        };
         if !is_known {
             without_depths.push(sample);
             if without_depths.len() > limit {

@@ -12,6 +12,7 @@ use warptile_core::CoreError;
 
 use super::MAX_VCF_HEADER_BYTES;
 use super::bcf_records::BcfRecords;
+use super::bulk_parse::STRUCTURAL_INFO;
 use super::io_helpers::{read_bcf_header_with_raw, read_bounded_header_string};
 
 /// Number of data lines batched per `rayon` parallel dispatch, unless they are long.
@@ -153,6 +154,13 @@ impl<'r> VariantSource<'r> {
             number: 0,
             pending: None,
         })
+    }
+
+    /// Leaves out all `INFO` fields but [`STRUCTURAL_INFO`], where that saves time.
+    pub(super) const fn drop_other_info(&mut self) {
+        if let Body::Bcf(records) = &mut self.body {
+            records.kept_info = Some(&STRUCTURAL_INFO);
+        }
     }
 
     /// What [`NumberedLine::number`] counts.
