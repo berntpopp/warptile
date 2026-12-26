@@ -110,6 +110,7 @@ impl LocusState {
 }
 
 /// Evidence and genotypes shared by the alleles of a position, kept while an allele differs.
+#[derive(Clone)]
 pub(crate) struct SharedLocus {
     evidence: Vec<ModEvidence>,
     state: LocusState,
@@ -155,7 +156,7 @@ impl StripeScan<'_> {
             state: self.state.clone(),
         };
         for (ev, cold) in self.evidence.iter_mut().zip(&self.cold) {
-            let section = cold.as_ref().map(|c| &c.section);
+            let section = cold.as_ref().map(|c| &*c.section);
             let tile = section.and_then(|s| s.own_calls_of(tile_idx?));
             ev.apply_own_calls(tile, self.cold_mask.as_ref(), hot_own);
         }

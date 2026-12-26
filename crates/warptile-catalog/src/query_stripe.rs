@@ -46,14 +46,15 @@ pub(crate) struct ScanRequest {
     pub(crate) positions: Option<Vec<u32>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ColdSection {
-    pub(crate) section: ModalitySection,
+    pub(crate) section: Arc<ModalitySection>,
     pub(crate) cursor: CallabilityForwardCursor,
     stars: StarForwardCursor,
-    pub(crate) star_entries: HashMap<u32, usize>,
+    pub(crate) star_entries: Arc<HashMap<u32, usize>>,
     pub(crate) ploidy: Option<IntervalSweep>,
     /// Position of each allele's site plane, indexed by tile allele index.
-    site_of: Vec<u32>,
+    site_of: Arc<Vec<u32>>,
     pub(crate) band0: Option<IntervalSweep>,
 }
 
@@ -111,11 +112,11 @@ impl ColdSection {
         Ok(Self {
             cursor,
             stars: StarForwardCursor::new(words),
-            star_entries,
+            star_entries: Arc::new(star_entries),
             ploidy,
-            site_of,
+            site_of: Arc::new(site_of),
             band0,
-            section,
+            section: Arc::new(section),
         })
     }
 
@@ -177,7 +178,8 @@ fn copy_words(dst: &mut Bits, src: &[u64]) {
     }
 }
 
-/// Scan state of one `(window, stripe)`.
+/// Scan state of one `(window, stripe)`. Clones share the decoded planes.
+#[derive(Clone)]
 pub(crate) struct StripeScan<'a> {
     pub(crate) ctx: QueryContext<'a>,
     pub(crate) window: WindowId,
@@ -185,7 +187,7 @@ pub(crate) struct StripeScan<'a> {
     pub(crate) stripe: SubjectStripeId,
     pub(crate) words: usize,
     /// Compacted tile, when one contributes.
-    pub(crate) view: Option<SuperTileView<Bytes>>,
+    pub(crate) view: Option<Arc<SuperTileView<Bytes>>>,
     pub(crate) aux: Option<Arc<TileAuxData>>,
     pub(crate) cold: Vec<Option<ColdSection>>,
     pub(crate) hot: Option<HotOverlay>,
@@ -336,7 +338,7 @@ impl<'a> StripeScan<'a> {
         }
         let phase = request.phase.then(|| {
             let sections = evidence.iter().zip(&cold);
-            let sections = sections.map(|(e, c)| (e.modality, c.as_ref().map(|c| &c.section)));
+            let sections = sections.map(|(e, c)| (e.modality, c.as_ref().map(|c| &*c.section)));
             let hot = (!hot_subjects.is_empty()).then_some((&hot_subjects, hot_facts.as_slice()));
             PhaseScan::new(sections, window, hot, words)
         });
@@ -346,7 +348,7 @@ impl<'a> StripeScan<'a> {
             contig: request.contig,
             stripe,
             words,
-            view,
+            view: view.map(Arc::new),
             aux,
             state: LocusState::new(evidence.len(), words),
             cold,
@@ -389,7 +391,7 @@ impl<'a> StripeScan<'a> {
 
     /// Compacted germline sections in precedence order.
     pub(crate) fn sections(&self) -> impl Iterator<Item = &ModalitySection> {
-        self.cold.iter().flatten().map(|c| &c.section)
+        self.cold.iter().flatten().map(|c| &*c.section)
     }
 
     /// Resolves the genotypes at `pos`. `tile_alleles` are the tile indices anchored there.

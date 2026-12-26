@@ -3,15 +3,16 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
 use warptile_catalog::{
-    CallsetStatus, CohortColumns, GenotypeCell, LocusQuery, QueryPolicy, WarptileEngine,
-    allele_linear_locus,
+    CallsetStatus, CohortColumns, GenotypeCell, GenotypePlanes, LocusQuery, QueryPolicy,
+    WarptileEngine, allele_linear_locus,
 };
 use warptile_core::{
     CallabilityBand, ContigId, CoreError, GlobalSubjectId, PartitionKind, SexKaryotype,
 };
-use warptile_io::{CohortVariantSite, ContigRegistry};
+use warptile_io::{CohortVariantSite, CohortVcfWriter, ContigRegistry, site_batches};
 
 use crate::args_export::ExportArgs;
 use crate::selection::SelectedAlleles;
@@ -19,7 +20,11 @@ use crate::store_meta::StoreMeta;
 
 /// Genotype cells held in memory per batch (6 bytes each).
 const BATCH_CELLS: usize = 1 << 24;
-const MAX_BATCH_SITES: usize = 8_192;
+/// Genotypes per batch of which only the encoded form is held (at most 3 bits each).
+const BATCH_GENOTYPES: usize = 1 << 28;
+/// Several windows, even of cohorts with ten thousands of sites in each, so that threads can share
+/// the work when the output has few people.
+const MAX_BATCH_SITES: usize = 1 << 17;
 
 /// One exported subject.
 #[derive(Debug, Clone)]
@@ -116,24 +121,67 @@ impl<'a> CohortScope<'a> {
         engine: &WarptileEngine,
         mut visit: impl FnMut(&[CohortVariantSite], &[Vec<GenotypeCell>]) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
-        let subjects: Vec<GlobalSubjectId> = self.samples.iter().map(|s| s.subject).collect();
-        let columns = CohortColumns::new(&subjects)?;
-        let batch = (BATCH_CELLS / subjects.len().max(1)).clamp(1, MAX_BATCH_SITES);
-        let mut rest: &[CohortVariantSite] = &self.sites;
-        while !rest.is_empty() {
-            let mut end = batch.min(rest.len());
-            while let (Some(last), Some(next)) = (rest.get(end - 1), rest.get(end))
-                && (last.contig, last.pos_0based) == (next.contig, next.pos_0based)
-            {
-                end += 1;
-            }
-            let (sites, tail) = rest.split_at(end);
+        let columns = self.columns()?;
+        let mut scanner = engine.genotype_scanner(&columns);
+        for sites in site_batches(&self.sites, batch_size(BATCH_CELLS, &columns)) {
             let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
-            visit(sites, &engine.scan_genotypes(&loci, &columns)?)?;
-            rest = tail;
+            visit(sites, &scanner.cells(&loci)?)?;
         }
         Ok(())
     }
+
+    /// Writes the genotypes of the scope with `writer`.
+    ///
+    /// # Errors
+    /// Propagates scan and write errors.
+    pub fn write_to<W: Write>(
+        &self,
+        engine: &WarptileEngine,
+        writer: &mut CohortVcfWriter<W>,
+    ) -> Result<(), CoreError> {
+        let columns = self.columns()?;
+        let mut scanner = engine.genotype_scanner(&columns);
+        for sites in site_batches(&self.sites, batch_size(BATCH_GENOTYPES / 8, &columns)) {
+            let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
+            writer.write_scanned(sites, &loci, &mut scanner)?;
+        }
+        Ok(())
+    }
+
+    /// Scans the scope in batches. `make` turns the genotypes at a site into something small, on
+    /// any thread, and `visit` gets consecutive sites with what was made of them.
+    ///
+    /// # Errors
+    /// Propagates scan errors and errors returned by `make` or `visit`.
+    pub fn for_each_made_batch<T: Send>(
+        &self,
+        engine: &WarptileEngine,
+        make: impl Fn(&CohortVariantSite, &mut GenotypePlanes) -> Result<T, CoreError> + Sync,
+        mut visit: impl FnMut(&[CohortVariantSite], Vec<T>) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let columns = self.columns()?;
+        let mut scanner = engine.genotype_scanner(&columns);
+        for sites in site_batches(&self.sites, batch_size(BATCH_GENOTYPES, &columns)) {
+            let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
+            let results = scanner.planes(&loci, |index, planes| {
+                let site = sites.get(index).ok_or_else(|| {
+                    CoreError::Codec("genotype scan returned an unknown site".to_owned())
+                })?;
+                make(site, planes)
+            })?;
+            visit(sites, results)?;
+        }
+        Ok(())
+    }
+
+    fn columns(&self) -> Result<CohortColumns, CoreError> {
+        let subjects: Vec<GlobalSubjectId> = self.samples.iter().map(|s| s.subject).collect();
+        CohortColumns::new(&subjects)
+    }
+}
+
+fn batch_size(genotypes: usize, columns: &CohortColumns) -> usize {
+    (genotypes / columns.len().max(1)).clamp(1, MAX_BATCH_SITES)
 }
 
 /// Query for one site at its allele's own anchor, which differs from the source `POS` when the

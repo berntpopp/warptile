@@ -70,6 +70,7 @@ mod facts_ploidy;
 mod facts_runs;
 mod facts_star;
 pub mod frame;
+mod genotype_scanner;
 mod hidden_slots;
 mod kept_facts;
 pub mod kv;
@@ -160,6 +161,7 @@ pub use facts::{
 };
 pub use facts_ploidy::settle_ploidy;
 pub use frame::MAGIC_TILE_AUX_V4;
+pub use genotype_scanner::{GenotypePlanes, GenotypeScanner};
 pub use kept_facts::facts_kept_by;
 pub use kv::{
     CasStrategy, CatalogKvStore, InMemoryCatalogKv, KvValue, KvVersion, ObjectStoreCatalogKv,
