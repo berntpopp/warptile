@@ -11,6 +11,7 @@ use crate::analytics_blocks::{self, Block, LANES, Lanes, Squares, times, with_ve
 use crate::analytics_linalg::{
     cholesky, dot, inverse_from_factor, solve_lower, solve_lower_transposed,
 };
+use crate::analytics_null::Null;
 
 const MAX_ITERATIONS: usize = 100;
 /// Largest change of a coefficient in one iteration of Firth's method.
@@ -26,6 +27,7 @@ pub(crate) fn softplus(x: f64) -> f64 {
 }
 
 /// Effect of an allele on the log odds.
+#[derive(Clone, Copy)]
 pub(crate) struct Estimate {
     pub(crate) beta: f64,
     pub(crate) se: f64,
@@ -56,15 +58,18 @@ struct Precise {
     left: f64,
 }
 
+/// A start within this squared distance of a maximum, in standard errors, leads to the same one.
+const SAME_MAXIMUM: f64 = 0.25;
+
 /// The maximum is only needed for its value, whose error is that of the gain.
 const VALUE: Precise = Precise {
-    gain: 1e-9,
-    left: 1e-13,
+    gain: 1e-7,
+    left: 1e-11,
 };
 /// The coefficients are needed, too.
 const COEFFICIENTS: Precise = Precise {
-    gain: 1e-14,
-    left: 1e-16,
+    gain: 1e-10,
+    left: 1e-14,
 };
 
 /// Visited subjects of a [`Penalised`] likelihood.
@@ -84,6 +89,24 @@ struct Slope {
     /// Cholesky factor of the curvature. The information alone is a poor guide to the maximum when
     /// an allele has few carriers: with one carrier it is half the curvature.
     lower: Vec<Vec<f64>>,
+}
+
+impl Slope {
+    /// Whether this is another maximum, and not the same one with a rounding error.
+    fn differs_from(&self, other: &Self) -> bool {
+        (self.value - other.value).abs() > 1e-7
+    }
+}
+
+/// Squared length of `L' x`, the distance `x` in standard errors.
+fn squared_length(lower: &[Vec<f64>], x: impl Iterator<Item = f64>) -> f64 {
+    let mut scaled = vec![0.0; lower.len()];
+    for (line, x) in lower.iter().zip(x) {
+        for (sum, l) in scaled.iter_mut().zip(line) {
+            *sum += l * x;
+        }
+    }
+    dot(&scaled, &scaled)
 }
 
 /// `L L' x` for a triangular `L` given by its rows and an `x` that is 0 beyond its end.
@@ -245,25 +268,115 @@ impl Penalised {
         None
     }
 
-    /// Estimate and signed root of the likelihood ratio statistic. `start` are changes of the
-    /// covariate effects close to the maximum without the allele.
-    pub(crate) fn maximise(&self, start: &[f64]) -> Option<Estimate> {
-        let mut change = vec![0.0; self.width];
-        for (change, start) in change.iter_mut().zip(start) {
-            *change = *start;
+    /// Covariates without an allele, for the subjects of `null`.
+    pub(crate) fn of_covariates(null: &Null, y: &[f64], rows: &[f64]) -> Self {
+        let width = null.coefficients.len();
+        let mut out = Self {
+            width,
+            predictors: Vec::with_capacity(rows.len()),
+            subjects: Vec::with_capacity(y.len()),
+            rest_gradient: vec![0.0; width],
+            rest_information: (1..=width).map(|len| vec![0.0; len]).collect(),
+        };
+        let subjects = null.eta.iter().zip(y).zip(rows.chunks(width));
+        for ((&eta, &y), row) in subjects.filter(|((eta, _), _)| !eta.is_nan()) {
+            out.predictors.extend_from_slice(row);
+            out.subjects.push((eta, y));
         }
+        out
+    }
+
+    /// The coefficients at the maximum, from `start`.
+    pub(crate) fn coefficients(&self, start: &[f64]) -> Option<Vec<f64>> {
+        let mut change = start.to_vec();
         let visited = self.visited();
-        let start = self.at(&visited, &change)?;
+        let now = self.at(&visited, &change)?;
+        self.climb(&visited, self.width, &mut change, now, COEFFICIENTS)?;
+        Some(change)
+    }
+
+    /// Estimate and signed root of the likelihood ratio statistic. `starts` are changes of the
+    /// covariate effects that may be close to the maximum without the allele.
+    ///
+    /// With few cases there can be two maxima, for example if a covariate marks people without any
+    /// case. The highest one that the starts lead to counts, with and without the allele.
+    pub(crate) fn maximise(&self, starts: &[&[f64]]) -> Option<Estimate> {
+        let visited = self.visited();
         let covariates = self.width.saturating_sub(1);
-        let without = self.climb(&visited, covariates, &mut change, start, VALUE)?;
-        let value = without.value;
-        let with = self.climb(&visited, self.width, &mut change, without, COEFFICIENTS)?;
-        let beta = change.last().copied()?;
+        let mut without: Vec<(Vec<f64>, Slope)> = Vec::with_capacity(starts.len());
+        for start in starts {
+            let mut change = vec![0.0; self.width];
+            for (change, start) in change.iter_mut().zip(*start) {
+                *change = *start;
+            }
+            let from = |(found, slope): &(Vec<f64>, Slope)| {
+                squared_length(&slope.lower, change.iter().zip(found).map(|(a, b)| a - b))
+            };
+            if without.iter().any(|w| from(w) < SAME_MAXIMUM) {
+                continue;
+            }
+            let found = self
+                .at(&visited, &change)
+                .and_then(|now| self.climb(&visited, covariates, &mut change, now, VALUE));
+            if let Some(found) = found
+                && without.iter().all(|(_, w)| w.differs_from(&found))
+            {
+                without.push((change, found));
+            }
+        }
+        let value = without.iter().map(|(_, w)| w.value).reduce(f64::max)?;
+        let mut with: Option<(f64, Slope)> = None;
+        for (mut change, start) in without {
+            let found = self.climb(&visited, self.width, &mut change, start, COEFFICIENTS);
+            if let Some(found) = found
+                && with.as_ref().is_none_or(|(_, w)| found.value > w.value)
+            {
+                with = Some((change.last().copied()?, found));
+            }
+        }
+        let (beta, with) = with?;
         let ratio = 2.0 * (with.value - value);
         Some(Estimate {
             beta,
             se: with.lower.last()?.last()?.recip(),
             z: ratio.max(0.0).sqrt().copysign(beta),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_higher_of_two_maxima_counts() {
+        // Subjects, covariate, dosage and cases. Most subjects with a high value of the covariate have
+        // no case, so that its effect may be small or large.
+        let groups = [
+            (10, 0.0, 0.0, 2),
+            (6, 0.0, 1.0, 0),
+            (81, 11.0, 0.0, 0),
+            (25, 1.0, 0.0, 1),
+        ];
+        let mut all = Penalised {
+            width: 3,
+            predictors: Vec::new(),
+            subjects: Vec::new(),
+            rest_gradient: vec![0.0; 3],
+            rest_information: (1..=3).map(|len| vec![0.0; len]).collect(),
+        };
+        for (subjects, covariate, dosage, cases) in groups {
+            for nth in 0..subjects {
+                all.predictors.extend([1.0, covariate, dosage]);
+                all.subjects.push((0.0, f64::from(u8::from(nth < cases))));
+            }
+        }
+        let (small, large): (&[f64], &[f64]) = (&[-2.0, 0.0], &[-1.6, -1.1]);
+        let z = |starts: &[&[f64]]| all.maximise(starts).unwrap().z;
+        assert!((z(&[small]) - z(&[large])).abs() > 0.1);
+        for both in [[small, large], [large, small]] {
+            assert!((z(&both) - z(&[small])).abs() < 1e-6);
+        }
     }
 }

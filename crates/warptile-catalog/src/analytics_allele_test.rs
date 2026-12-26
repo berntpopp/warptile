@@ -6,8 +6,9 @@ use std::borrow::Cow;
 use crate::analytics::u64_to_f64;
 use crate::analytics_batch::{Batch, Found};
 use crate::analytics_case_control::{
-    CaseControlCounts, CaseControlModel, NullCache, Trait, TraitKind,
+    CaseControlCounts, CaseControlModel, CaseControlTest, NullCache, Trait, TraitKind,
 };
+use crate::analytics_firth::Estimate;
 use crate::analytics_gwas::GwasTraitResult;
 use crate::analytics_null::Null;
 use crate::analytics_planes::{Coded, Planes, commonest};
@@ -49,7 +50,14 @@ impl CaseControlModel {
             for &nth in numbers {
                 let t = self.traits.get(nth)?;
                 let counted = t.count(site, planes.as_ref());
-                let result = t.regress(site, counted, &dosage, found.next(), cache.get_mut(nth)?);
+                let result = t.regress(
+                    site,
+                    counted,
+                    &dosage,
+                    found.next(),
+                    cache.get_mut(nth)?,
+                    self.exact,
+                );
                 *out.get_mut(nth)? = Some(result);
             }
             Some(())
@@ -206,6 +214,7 @@ impl Trait {
         dosage: &Dosage,
         found: Option<Found>,
         cache: &mut Option<(Vec<u32>, Option<Null>)>,
+        exact: bool,
     ) -> (GwasTraitResult, CaseControlCounts) {
         let mut counts = counts;
         let absent = site.absent.iter().filter(|s| self.y(**s).is_some());
@@ -233,6 +242,31 @@ impl Trait {
         if self.relatives.is_some() {
             missing.extend(absent);
         }
+        let coded = Coded {
+            common: dosage.common,
+            others: Cow::Borrowed(&dosage.others),
+        };
+        let groups = [counts.cases.n, counts.controls.n];
+        let screened = if exact || self.kind == TraitKind::Quantitative {
+            None
+        } else {
+            self.approximate(&coded, groups, &missing)
+        };
+        let mut finish = |test, estimate: &Estimate| {
+            counts.test = test;
+            result.beta = Some(estimate.beta);
+            result.se = Some(estimate.se);
+            result.t_stat = Some(estimate.z);
+            result.p_value = Some(chi_square_1_tail(estimate.z * estimate.z));
+        };
+        // Without relatives, this saves the fit of the covariates without some subjects.
+        if self.relatives.is_none()
+            && let Some(screened) = screened
+            && let Some(estimate) = self.settled(screened, None, &coded, None)
+        {
+            finish(CaseControlTest::ApproximateFirth, &estimate);
+            return (result, counts);
+        }
         let null = if missing.is_empty() {
             Some(&self.null)
         } else {
@@ -244,10 +278,6 @@ impl Trait {
             }
             cache.as_ref().and_then(|(_, null)| null.as_ref())
         };
-        let coded = Coded {
-            common: dosage.common,
-            others: Cow::Borrowed(&dosage.others),
-        };
         let projection = found.map(|found| found.projection);
         if self.kind == TraitKind::Quantitative {
             if let Some(slope) = null.and_then(|null| self.slope(null, &coded, projection)) {
@@ -256,14 +286,19 @@ impl Trait {
             }
             return (result, counts);
         }
-        let effort = self.effort([counts.cases.n, counts.controls.n], dosage.carriers);
-        let tested = null.and_then(|null| self.test(null, &coded, effort, projection));
-        if let Some((test, estimate)) = tested {
-            counts.test = test;
-            result.beta = Some(estimate.beta);
-            result.se = Some(estimate.se);
-            result.t_stat = Some(estimate.z);
-            result.p_value = Some(chi_square_1_tail(estimate.z * estimate.z));
+        let Some(null) = null else {
+            return (result, counts);
+        };
+        if self.relatives.is_some()
+            && let Some(screened) = screened
+            && let Some(estimate) = self.settled(screened, Some(null), &coded, projection.as_ref())
+        {
+            finish(CaseControlTest::ApproximateFirth, &estimate);
+            return (result, counts);
+        }
+        let effort = self.effort(groups, dosage.carriers);
+        if let Some((test, estimate)) = self.test(null, &coded, effort, projection) {
+            finish(test, &estimate);
         }
         (result, counts)
     }

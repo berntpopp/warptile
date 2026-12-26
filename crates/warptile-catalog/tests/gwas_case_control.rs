@@ -190,7 +190,7 @@ async fn check(tables: &[(Table, CaseControlTest, f64)], cases: usize, n: usize)
             ];
             assert_eq!(counts, expected_counts, "{table:?}");
             let (beta, z) = match expected {
-                CaseControlTest::Firth => firth(table),
+                CaseControlTest::Firth | CaseControlTest::ApproximateFirth => firth(table),
                 CaseControlTest::Score => score(table),
                 CaseControlTest::Undefined => {
                     assert_eq!((r.beta, r.p_value), (None, None));
@@ -240,6 +240,55 @@ async fn few_cases_always_get_firth() {
         ([0, 2, 5, 189], Firth, 1e-7),
     ];
     check(&tables, 6, 200).await;
+}
+
+/// A large cohort gets a faster test where nothing is close to significant.
+#[tokio::test]
+async fn few_cases_among_many_people_get_an_approximation_far_from_significance() {
+    let (cases, n) = (8, 1_200);
+    let tables: [(Table, CaseControlTest); 5] = [
+        ([1, 7, 180, 1_012], CaseControlTest::ApproximateFirth),
+        ([3, 5, 600, 592], CaseControlTest::ApproximateFirth),
+        // Missing genotypes in both groups.
+        ([1, 6, 170, 980], CaseControlTest::ApproximateFirth),
+        ([5, 3, 100, 1_092], CaseControlTest::Firth),
+        ([1, 7, 2, 1_190], CaseControlTest::Firth),
+    ];
+    let sites: Vec<_> = tables.iter().map(|(t, _)| site(*t, cases, n)).collect();
+    let engine = store(&sites).await;
+    let mut plan = engine
+        .case_control_plan(&trait_of(cases, n), None, None)
+        .unwrap();
+    for exact in [false, true] {
+        if exact {
+            plan.require_exact_firth();
+        }
+        for (result, (table, expected)) in test(&engine, &plan).iter().zip(tables) {
+            let kind = result.case_control[0].test;
+            let expected = if exact {
+                CaseControlTest::Firth
+            } else {
+                expected
+            };
+            assert_eq!(kind, expected, "{table:?}");
+            let tolerance = if kind == CaseControlTest::Firth {
+                1e-7
+            } else {
+                0.1
+            };
+            let (beta, z) = firth(table);
+            let r = &result.traits[0];
+            let actual = [r.beta.unwrap(), r.t_stat.unwrap()];
+            assert!(
+                (actual[0] - beta).abs() < 1.5 * tolerance * r.se.unwrap().max(1.0),
+                "{table:?} {actual:?} {beta}"
+            );
+            assert!(
+                (actual[1] - z).abs() < tolerance,
+                "{table:?} {actual:?} {z}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
