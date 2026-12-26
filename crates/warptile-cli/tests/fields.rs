@@ -49,6 +49,40 @@ fn coverage_and_kits_are_told_apart() {
     );
 }
 
+#[test]
+fn text_fields_of_annotations_have_their_values() {
+    let store = full_store();
+    let header = "##fileformat=VCFv4.2\n##INFO=<ID=CLNSIG,Number=.,Type=String,Description=\"x\">\n\
+                  ##INFO=<ID=CLNHGVS,Number=.,Type=String,Description=\"x\">\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    let records = "chr1\t100\t.\tA\tG\t.\t.\tCLNSIG=Pathogenic/Likely_pathogenic;CLNHGVS=g.100\n\
+                   chr1\t200\t.\tCAG\tC\t.\t.\tCLNSIG=Pathogenic\n";
+    let vcf = store.write("clinvar.vcf", &format!("{header}{records}"));
+    let args = [
+        "--input",
+        &vcf,
+        "--name",
+        "clinvar",
+        "--text-fields",
+        "CLNSIG,CLNHGVS",
+    ];
+    store.run("annotate", &args);
+    let table = text(&store, &[]);
+    assert!(
+        table.contains("Annotation clinvar, from clinvar.vcf"),
+        "{table}"
+    );
+    assert!(table.contains("Likely_pathogenic, Pathogenic"), "{table}");
+    let one = store.run("fields", &["clnsig", "--json"]);
+    let field = field(&one, "annotation", "CLNSIG");
+    assert_eq!([&field["present"], &field["of"]], [2, 4]);
+    let values = json!([
+        { "value": "Pathogenic", "count": 2 }, { "value": "Likely_pathogenic", "count": 1 }
+    ]);
+    assert_eq!(field["values"], values);
+    assert!(text(&store, &["likely_path"]).contains("Likely_pathogenic"));
+}
+
 /// The field `name` of the JSON output.
 fn field(found: &Value, section: &str, name: &str) -> Value {
     let sections = found["sections"].as_array().unwrap();

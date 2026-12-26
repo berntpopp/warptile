@@ -1,10 +1,12 @@
 //! Counts of `warptile fields` that take a full read of an annotation or of the site list.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use warptile_core::{ContigId, CoreError};
 
 use crate::annotation_layer::{AnnotationLayer, LayerHeader, LayerWindow};
+use crate::annotation_text::TextField;
 use crate::store_sites::RegionSites;
 
 /// Windows of an annotation in memory at a time.
@@ -103,6 +105,46 @@ impl NumberStats {
     }
 }
 
+/// Values of one text field.
+#[derive(Debug, Clone, Default)]
+pub struct TextStats {
+    /// Alleles with any value.
+    pub present: u64,
+    /// Alleles per value.
+    pub counts: BTreeMap<Arc<str>, u64>,
+}
+
+impl TextStats {
+    /// Counts the alleles of a window. A value counts once per allele, whatever number of genes has
+    /// it.
+    fn add(&mut self, field: usize, fields: &[TextField], window: &LayerWindow) {
+        let dictionary = window.text.dictionary(fields, field);
+        let mut counts = vec![0_u64; dictionary.len()];
+        let mut current: Vec<u32> = Vec::new();
+        for (site, row) in window.rows.iter().enumerate() {
+            let Some(row) = row else { continue };
+            let genes = (0..row.len()).map(Some);
+            current.clear();
+            for gene in std::iter::once(None).chain(genes) {
+                current.extend(window.text.indices(field, site, gene));
+            }
+            current.sort_unstable();
+            current.dedup();
+            self.present = self.present.saturating_add(u64::from(!current.is_empty()));
+            for index in &current {
+                let index = usize::try_from(*index).ok();
+                if let Some(count) = index.and_then(|i| counts.get_mut(i)) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        for (value, n) in dictionary.iter().zip(counts).filter(|(_, n)| *n > 0) {
+            let count = self.counts.entry(Arc::clone(value)).or_default();
+            *count = count.saturating_add(n);
+        }
+    }
+}
+
 /// What the alleles of an annotation have.
 pub struct AnnotationStats {
     pub genes: Tally,
@@ -112,6 +154,8 @@ pub struct AnnotationStats {
     pub effects: Tally,
     /// In the order of [`LayerHeader::fields`].
     pub numbers: Vec<NumberStats>,
+    /// In the order of [`LayerHeader::text_fields`].
+    pub texts: Vec<TextStats>,
 }
 
 impl AnnotationStats {
@@ -124,10 +168,14 @@ impl AnnotationStats {
             lof: Tally::new(effects.iter().map(|e| [e.lof.name()])),
             effects: Tally::new(effects.iter().map(|e| e.terms.split('&'))),
             numbers: vec![NumberStats::default(); header.fields.len()],
+            texts: vec![TextStats::default(); header.text_fields.len()],
         }
     }
 
-    fn add(&mut self, window: &LayerWindow) {
+    fn add(&mut self, fields: &[TextField], window: &LayerWindow) {
+        for (i, stats) in self.texts.iter_mut().enumerate() {
+            stats.add(i, fields, window);
+        }
         for row in window.rows.iter().flatten() {
             for tally in [&mut self.genes, &mut self.gene_ids] {
                 tally.add(row.iter().map(|e| e.gene));
@@ -152,8 +200,9 @@ impl AnnotationStats {
         let windows: Vec<_> = layer.windows().map(|(window, _)| window).collect();
         for windows in windows.chunks(WINDOWS_PER_READ) {
             if let (Some(first), Some(last)) = (windows.first(), windows.last()) {
-                for (_, window) in layer.load(*first, *last)? {
-                    out.add(&window);
+                let loaded = layer.load(*first, *last)?;
+                for (_, window) in loaded {
+                    out.add(&layer.header.text_fields, &window);
                 }
             }
         }

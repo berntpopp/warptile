@@ -222,6 +222,23 @@ fn annotation_fields(
         }
         out.push(field);
     }
+    for (i, text) in header.text_fields.iter().enumerate() {
+        let mut field = Field::new(text.name.as_str(), "text set", "");
+        field.shown = SHOWN_VALUES;
+        if let Some(stats) = stats.and_then(|s| s.texts.get(i)) {
+            field.present = Some(Presence {
+                count: stats.present,
+                of: total,
+            });
+            let counts = stats.counts.iter();
+            field.values = counted_values(counts.map(|(value, n)| (value.to_string(), *n)));
+        } else if let Some(known) = text.known_values() {
+            field.values = known_values(known.iter().map(ToString::to_string));
+        } else {
+            "too many values to know them without a full read".clone_into(&mut field.meaning);
+        }
+        out.push(field);
+    }
     out
 }
 
