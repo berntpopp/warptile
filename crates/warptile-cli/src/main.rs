@@ -17,6 +17,7 @@ mod chromosome_depth;
 mod cmd_analytics;
 mod cmd_annotate;
 mod cmd_bench;
+mod cmd_callsets;
 mod cmd_coverage;
 mod cmd_export;
 mod cmd_export_vcz;
@@ -37,6 +38,7 @@ mod coverage_layer;
 mod erasure;
 mod gene_masks;
 mod gwas_table;
+mod import_log;
 mod ingest_plan;
 mod layer_file;
 mod output;
@@ -87,6 +89,7 @@ async fn main() -> ExitCode {
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
+        Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Gwas(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
         _ => false,
@@ -141,6 +144,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
+        Command::Callsets(args) => cmd_callsets::run_callsets(&args).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
         Command::Regions(args) => cmd_regions::run_regions(&args).await,
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,

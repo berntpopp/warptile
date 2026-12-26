@@ -129,3 +129,24 @@ fn a_new_store_does_not_warn() {
     assert_eq!(status["ingest_rules_version"], 1);
     assert_eq!(status["policy"]["min_gq"], 0);
 }
+
+/// A store without records of its input files shows them as missing and can be written to.
+#[test]
+fn callsets_of_an_old_store_have_no_input_file() {
+    let store = old_store();
+    let rows = |args: &[&str]| {
+        let found = store.run("callsets", &[args, &["--json"]].concat());
+        let rows = found["callsets"].as_array().unwrap().iter();
+        let of = |r: &Value, name: &str| r[name].as_str().unwrap_or("NA").to_owned();
+        let rows = rows.map(|r| ["sample", "callset_id", "file", "sha256"].map(|c| of(r, c)));
+        rows.map(|r| r.join(" ")).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&[]), ["alice 1 NA NA", "bob 2 NA NA", "carol 3 NA NA"]);
+    assert_eq!(rows(&["--all"]).len(), 3);
+    let vcf = store.write("dave.vcf", &common::one_site_vcf("dave", 100));
+    store.run("ingest", &["--input", &vcf, "--subject-id", "4"]);
+    store.run("delete", &["--shred-subject", "2"]);
+    let found = rows(&[]);
+    assert_eq!(found[..2], ["alice 1 NA NA", "carol 3 NA NA"]);
+    assert!(found[2].starts_with("dave 4 dave.vcf "), "{found:?}");
+}

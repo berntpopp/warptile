@@ -1,4 +1,4 @@
-//! Arguments of the commands about what a store holds: `replace` and `regions`.
+//! Arguments of the commands about what a store holds: `replace`, `callsets` and `regions`.
 
 use std::path::PathBuf;
 
@@ -32,6 +32,30 @@ pub struct ReplaceArgs {
     /// Accept an input whose sample has another name than the replaced callset's.
     #[arg(long)]
     pub allow_sample_rename: bool,
+    /// Text to tell this import from others in `warptile callsets`, such as `2026-reanalysis`.
+    #[arg(long, value_parser = crate::import_log::parse_label)]
+    pub label: Option<String>,
+}
+
+/// Arguments for `warptile callsets`.
+#[derive(Debug, Args)]
+pub struct CallsetsArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// List only the callsets of these samples: names or `id:<number>`.
+    #[arg(long, value_delimiter = ',', value_name = "NAME")]
+    pub sample: Vec<String>,
+    /// Also list callsets that were replaced or deleted, or whose subject was erased.
+    #[arg(long)]
+    pub all: bool,
+    /// Write a tab-separated table to this file (`-` for standard output), with `NA` for what is not
+    /// known.
+    #[arg(long, visible_alias = "output")]
+    pub out: Option<PathBuf>,
+    /// Print `JSON` instead of a table.
+    #[arg(long, conflicts_with = "out")]
+    pub json: bool,
 }
 
 /// Arguments for `warptile regions`.

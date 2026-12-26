@@ -16,6 +16,7 @@ use warptile_stripe::AlleleAnnotationTable;
 
 use crate::annotation_layer;
 use crate::cohort_scan::active_subjects;
+use crate::import_log::ImportLog;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta_bin::{
@@ -134,6 +135,12 @@ impl StoreMeta {
     #[must_use]
     pub fn regions_dir(&self) -> PathBuf {
         self.root.join(REGIONS_DIR)
+    }
+
+    /// Records of the input files.
+    #[must_use]
+    pub fn import_log(&self) -> ImportLog {
+        ImportLog::new(&self.root)
     }
 
     /// Site lists of the bulk loads.

@@ -156,6 +156,7 @@ impl PendingErasure {
         meta.retain_active_samples(engine, &subjects);
         let mut coverage = Coverage::open(&meta.coverage_dir())?;
         coverage.retain(|subject| meta.samples.contains_key(&subject.0))?;
+        meta.import_log().erase(engine, meta)?;
         let lists = meta.site_lists();
         lists.erase_stars(engine, self.stars)?;
         lists.remove_unused(engine)?;

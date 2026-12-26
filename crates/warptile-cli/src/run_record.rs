@@ -265,7 +265,7 @@ fn without_paths(status: &Value) -> Value {
 }
 
 /// Time in the form `2026-01-31T23:59:59+00:00`.
-fn timestamp(time: SystemTime) -> String {
+pub fn timestamp(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
     let seconds = since.as_secs();
     let (days, rest) = (seconds / 86_400, seconds % 86_400);

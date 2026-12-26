@@ -9,7 +9,7 @@ use warptile_core::{
 };
 
 use crate::args_annotate::AnnotateArgs;
-use crate::args_catalog::{RegionsArgs, ReplaceArgs};
+use crate::args_catalog::{CallsetsArgs, RegionsArgs, ReplaceArgs};
 
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
 #[derive(Debug, Parser)]
@@ -60,6 +60,8 @@ pub enum Command {
     Gwas(crate::args_analytics::GwasArgs),
     /// Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics.
     Samples(crate::args_analytics::SamplesArgs),
+    /// List the callsets: person, technology, status, and the file each was read from.
+    Callsets(CallsetsArgs),
     /// Add, remove or print the sequencing depth of samples or the target regions of capture kits.
     Coverage(crate::args_analytics::CoverageArgs),
     /// Add, remove or list named sets of regions from `BED` files, which filters can refer to.
@@ -191,6 +193,9 @@ pub struct IngestArgs {
     /// rejected.
     #[arg(long)]
     pub coord_system: Option<String>,
+    /// Text to tell this import from others in `warptile callsets`, such as `deepvariant-1.8`.
+    #[arg(long, value_parser = crate::import_log::parse_label)]
+    pub label: Option<String>,
     /// Optional 0-based `BED` file defining the static [`warptile_core::AssayScope`] intervals
     /// for `--modality` (e.g., exome capture kit or targeted amplicon panel).
     #[arg(long)]
@@ -408,6 +413,15 @@ impl From<ModalityArg> for ModalitySlot {
             ModalityArg::GraphGiraffe => Self::GraphGiraffe,
         }
     }
+}
+
+/// Name of a technology as `--modality` takes it.
+#[must_use]
+pub fn technology_name(slot: ModalitySlot) -> String {
+    let mut all = ModalityArg::value_variants().iter();
+    let known = all.find(|m| ModalitySlot::from(**m) == slot);
+    let value = known.and_then(ValueEnum::to_possible_value);
+    value.map_or_else(|| format!("{slot:?}"), |v| v.get_name().to_owned())
 }
 
 /// Germline vs. somatic partition CLI enum.
