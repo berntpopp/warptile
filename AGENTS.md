@@ -51,3 +51,12 @@ make bench      # Quick criterion benchmark smoke run
   for wire offsets or cohort counts.
 - **Zero lock-in**: Open binary specs live in `docs/spec/`. Put substantial
   implementation plans and ADRs in `.planning/`.
+
+## Cloud Test Limits (Google Compute Engine)
+
+Current quotas; check the usage before every launch, since they cover all running VMs of the project:
+
+- `CPU_QUOTA` 96 in total; `GPU_QUOTA` 1 (queue GPU jobs one after another).
+- `cloud-region`: `SSD_TOTAL_GB` 1,000 (`pd-balanced` counts too), 200 N2 and 100 C2D CPUs.
+- Use N2 or C2D for CPU jobs. Avoid C2 (limit 8) and C3 (limit 24) for large batches.
+- State the cost and get the user's OK before starting VMs. On a quota error, wait a few minutes and retry.
