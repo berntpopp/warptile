@@ -27,11 +27,11 @@ use crate::partitions::{CatalogPartitions, DirtyPartitions};
 /// snapshot switches from "subject present" to "subject erased everywhere".
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Redactions {
-    callsets: Vec<CallsetId>,
-    packs: Vec<BlobPackDescriptor>,
+    pub(crate) callsets: Vec<CallsetId>,
+    pub(crate) packs: Vec<BlobPackDescriptor>,
     /// Old segment key -> rewritten segment (`None` if no other entry was left).
-    segments: BTreeMap<String, Option<WalSegmentRef>>,
-    columns: Vec<(
+    pub(crate) segments: BTreeMap<String, Option<WalSegmentRef>>,
+    pub(crate) columns: Vec<(
         warptile_core::FieldId,
         warptile_core::SuperTileId,
         ColumnVersionRef,
@@ -190,7 +190,9 @@ impl WarptileEngine {
             ..Redactions::default()
         };
         redactions.packs = self.redact_packs(&redactions.callsets).await?;
-        redactions.segments = self.redact_segments(subject, stripe).await?;
+        redactions.segments = self
+            .redact_segments(stripe, |record| record.is_erased_by_shred(subject))
+            .await?;
 
         self.redactions = Some(redactions);
         let committed = self.commit_scrubbed_stripe(subject, stripe).await;
@@ -228,7 +230,7 @@ impl WarptileEngine {
 
     /// Rewrites the packs still holding capsules of `callsets` with those slots emptied. Encrypted
     /// capsules are erased too: this engine cannot know whether another copy of the key exists.
-    async fn redact_packs(
+    pub(crate) async fn redact_packs(
         &mut self,
         callsets: &[CallsetId],
     ) -> Result<Vec<BlobPackDescriptor>, CoreError> {
@@ -249,10 +251,11 @@ impl WarptileEngine {
         Ok(rewritten)
     }
 
-    async fn redact_segments(
+    /// Rewrites the segments of `stripe` that hold records for which `erased` is true.
+    pub(crate) async fn redact_segments(
         &self,
-        subject: GlobalSubjectId,
         stripe: SubjectStripeId,
+        erased: impl Fn(&WalRecord) -> bool,
     ) -> Result<BTreeMap<String, Option<WalSegmentRef>>, CoreError> {
         let candidates: Vec<WalSegmentRef> = self
             .staged
@@ -264,10 +267,7 @@ impl WarptileEngine {
         let mut out = BTreeMap::new();
         let loaded = fetch_segments(&self.store, &candidates).await?;
         for (seg, entries) in candidates.into_iter().zip(loaded) {
-            let kept: Vec<_> = entries
-                .iter()
-                .filter(|e| !e.record.is_erased_by_shred(subject))
-                .collect();
+            let kept: Vec<_> = entries.iter().filter(|e| !erased(&e.record)).collect();
             if kept.len() == entries.len() {
                 continue;
             }

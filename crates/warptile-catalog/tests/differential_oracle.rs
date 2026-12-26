@@ -21,6 +21,7 @@ use crate::oracle_model::assert_analytics::assert_scores_and_associations;
 use crate::oracle_model::assertions::assert_full_equivalence;
 use crate::oracle_model::ops::{Op, arb_op_sequence};
 use crate::oracle_model::ops_exec::apply_op;
+use crate::oracle_model::ops_versions::{VersionOp, apply_version_op, arb_version_ops};
 use crate::oracle_model::oracle::ReferenceOracle;
 
 fn block_on<F: std::future::Future<Output = ()>>(fut: F) {
@@ -105,6 +106,41 @@ proptest! {
             drop(engine);
             let reopened = WarptileEngine::open_local(dir.path(), cfg).await.unwrap();
             assert_full_equivalence(&reopened, &oracle, &universe, "local_final_reopen").await;
+        });
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 96,
+        max_shrink_iters: 1_024,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Several stored callsets per slot: after every step, a crash included, the store answers like
+    /// one into which only the current callsets were ever ingested.
+    #[test]
+    fn differential_stored_versions(ops in arb_version_ops(12, 30)) {
+        block_on(async move {
+            let dir = TempDir::new().unwrap();
+            let universe = Universe::standard();
+            let cfg = universe.engine_config();
+            let mut engine = WarptileEngine::open_local(dir.path(), cfg.clone()).await.unwrap();
+            let mut oracle = ReferenceOracle::new(&cfg);
+            let mut next = 1_u64;
+            for (idx, op) in ops.iter().enumerate() {
+                apply_version_op(&mut engine, &mut oracle, op, &universe, &mut next).await;
+                if matches!(op, VersionOp::Crash) {
+                    drop(engine);
+                    engine = WarptileEngine::open_local(dir.path(), cfg.clone()).await.unwrap();
+                }
+                let step_ctx = format!("versions step={} op={op:?}", idx + 1);
+                assert_full_equivalence(&engine, &oracle, &universe, &step_ctx).await;
+            }
+            drop(engine);
+            let reopened = WarptileEngine::open_local(dir.path(), cfg).await.unwrap();
+            assert_full_equivalence(&reopened, &oracle, &universe, "versions_reopen").await;
         });
     }
 }

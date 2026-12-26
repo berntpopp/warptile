@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use tracing::{info, warn};
-use warptile_capsule::FileEnvelopeKeyring;
+use warptile_capsule::{CapsuleMode, FileEnvelopeKeyring};
 use warptile_catalog::{CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine};
 use warptile_core::{
     CallsetId, CatalogEpochId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
@@ -20,6 +20,7 @@ use crate::cmd_ingest::{
 };
 use crate::count_basis::warn_before_ingest;
 use crate::erasure::{self, PendingErasure};
+use crate::ingest_versions;
 use crate::store_meta::{
     StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
 };
@@ -28,6 +29,7 @@ use crate::store_open::{
     require_store, settle_coord_system,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
+use crate::versions::{CapsuleSource, CarriedSites};
 
 /// Executes `warptile init`.
 ///
@@ -130,9 +132,12 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         }
         engine.set_storage_profile(storage_profile);
     }
+    let format = resolve_ingest_format(args.format, &args.input);
+    if args.keep_current || args.make_current {
+        ingest_versions::check_possible(storage_profile, format)?;
+    }
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     warn_before_ingest(&engine);
-    let format = resolve_ingest_format(args.format, &args.input);
     if args.samples.is_some() && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
         return Err(CoreError::Codec(
             "--samples applies to VCF and BCF input only".to_owned(),
@@ -144,7 +149,12 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         callset_id: CallsetId(args.callset_id.unwrap_or_else(|| next_callset_id(&engine))),
         modality: ModalitySlot::from(args.modality),
         partition: PartitionKind::from(args.partition),
-        mode: CapsuleModeArg::resolve(args.mode, storage_profile),
+        mode: if args.keep_current || args.make_current {
+            // The callsets are to be exchanged later, for which rounded values are not enough.
+            args.mode.map_or(CapsuleMode::LosslessClinical, Into::into)
+        } else {
+            CapsuleModeArg::resolve(args.mode, storage_profile)
+        },
         karyotype: SexKaryotype::from(args.karyotype),
         storage_profile,
     };
@@ -202,7 +212,21 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         .map(|c| c.subject)
         .chain(shred)
         .collect();
-    let erasure = PendingErasure::plan(&engine, &meta, subjects, shred, stars)?;
+    let mut erasure = PendingErasure::plan(&engine, &meta, subjects, shred, stars)?;
+    let set_aside = |id: &CallsetId| engine.callset(*id).is_some_and(|c| c.status.is_set_aside());
+    erasure.purge = args.callset_id.map(CallsetId).filter(set_aside);
+    let mut sites = CarriedSites::default();
+    let mut capsules = CapsuleSource::new(&engine, &meta);
+    for id in affected_cids.iter().filter(|id| set_aside(id)) {
+        // The alleles of the current callset are planned from the tiles.
+        match capsules.with(*id, |stored| sites.collect(stored)).await {
+            // A key may be destroyed already when an erasure is repeated.
+            Err(e) if shred.is_none() => return Err(e),
+            _ => {}
+        }
+    }
+    drop(capsules);
+    erasure.sites = sites.into_sorted();
     erasure.save(&state_root)?;
 
     let removal_state = |engine: &WarptileEngine| {
@@ -221,7 +245,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         erasure::clear(&state_root)?;
     }
     let (newly_shredded, gc_deleted_objects) = removed?;
-    let pruned_alleles = erasure.finish(&args.access, &engine, &mut meta)?;
+    let pruned_alleles = erasure.finish(&args.access, &engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
 
     Ok(json!({
@@ -242,16 +266,20 @@ async fn remove_from_engine(
     args: &DeleteArgs,
     erasure: &PendingErasure,
 ) -> Result<(bool, u64), CoreError> {
-    if let Some(cid) = args.callset_id {
+    let mut purged_objects = 0;
+    if let Some(callset) = erasure.purge {
+        purged_objects = engine.purge_callset(callset).await?;
+    } else if let Some(cid) = args.callset_id {
         engine.delete_callset(CallsetId(cid))?;
     }
     let Some(subject) = erasure.shred else {
         engine.flush().await?;
-        return Ok((false, 0));
+        return Ok((false, purged_objects));
     };
     erasure.stage_annotation_removal(engine)?;
     let report = engine.shred_and_scrub_subject_detailed(subject).await?;
-    Ok((report.newly_shredded, report.gc_deleted_objects))
+    let objects = report.gc_deleted_objects.saturating_add(purged_objects);
+    Ok((report.newly_shredded, objects))
 }
 
 /// Executes `warptile compact` on eligible (`>= 5%` tombstone) or specified stripes.
@@ -342,7 +370,8 @@ fn collect_affected_callset_ids(engine: &WarptileEngine, args: &DeleteArgs) -> V
         let subject = GlobalSubjectId(sid);
         for (&cid, desc) in engine.callsets() {
             if desc.subject == subject
-                && matches!(desc.status, CallsetStatus::Active | CallsetStatus::Shredded)
+                && (desc.status.is_set_aside()
+                    || matches!(desc.status, CallsetStatus::Active | CallsetStatus::Shredded))
             {
                 cids.insert(cid);
             }

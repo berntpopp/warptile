@@ -46,7 +46,8 @@ pub struct CallsetsArgs {
     /// List only the callsets of these samples: names or `id:<number>`.
     #[arg(long, value_delimiter = ',', value_name = "NAME")]
     pub sample: Vec<String>,
-    /// Also list callsets that were replaced or deleted, or whose subject was erased.
+    /// Also list callsets that were replaced or deleted, or whose subject was erased. Without it, the
+    /// list has the current callsets and the ones stored beside them.
     #[arg(long)]
     pub all: bool,
     /// Write a tab-separated table to this file (`-` for standard output), with `NA` for what is not
@@ -56,7 +57,30 @@ pub struct CallsetsArgs {
     /// Print `JSON` instead of a table.
     #[arg(long, conflicts_with = "out")]
     pub json: bool,
+    /// Make a stored callset the current one of its person and technology. The one that was current
+    /// is kept. Counts, exports and analyses use the current callsets only.
+    #[arg(long = "use", value_name = "CALLSET", group = "action", conflicts_with_all = LISTING)]
+    pub use_callset: Option<u64>,
+    /// Make the callsets with this label current, for the persons of `--sample` or for everyone.
+    #[arg(long, value_name = "LABEL", group = "action", conflicts_with_all = ["all", "json", "out"])]
+    pub use_label: Option<String>,
+    /// Keep a current callset without a successor, so that another technology of the person decides.
+    #[arg(long, value_name = "CALLSET", group = "action", conflicts_with_all = LISTING)]
+    pub set_aside: Option<u64>,
+    /// Compare the genotypes of two stored callsets: alleles that only one has, that both have with
+    /// different genotypes, and equal ones. `--out` writes one line for each difference.
+    #[arg(
+        long,
+        value_names = ["CALLSET", "CALLSET"],
+        num_args = 2,
+        group = "action",
+        conflicts_with_all = ["all", "json", "sample"]
+    )]
+    pub compare: Option<Vec<u64>>,
 }
+
+/// Options of the list, which make no sense together with a change of one callset.
+const LISTING: [&str; 4] = ["all", "json", "out", "sample"];
 
 /// Arguments for `warptile fields`.
 #[derive(Debug, Args)]

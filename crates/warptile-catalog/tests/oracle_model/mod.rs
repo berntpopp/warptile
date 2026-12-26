@@ -6,6 +6,7 @@ pub mod assert_analytics;
 pub mod assertions;
 pub mod ops;
 pub mod ops_exec;
+pub mod ops_versions;
 pub mod oracle;
 pub mod oracle_query;
 

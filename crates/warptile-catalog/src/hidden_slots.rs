@@ -1,7 +1,7 @@
 //! Callset slots whose data is hidden but still stored.
 //!
-//! Deleting a germline callset only clears the active bit of its slot, and every read honours that
-//! bit. The facts stay in the tiles and the log until the stripe is compacted. A new callset in the
+//! Deleting or setting aside a germline callset only clears the active bit of its slot, and every
+//! read honours that bit. The facts stay in the tiles and the log until the stripe is compacted. A new callset in the
 //! same slot sets the bit again, so whoever registers one must remove the old facts first.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,7 +50,8 @@ impl HiddenSlots {
 }
 
 impl WarptileEngine {
-    /// Whether facts of a deleted callset may be stored for a slot without an active callset.
+    /// Whether facts of a deleted callset, or of one that was set aside, may be stored for a slot
+    /// without an active callset.
     pub(crate) fn may_hide_facts(
         &self,
         subject: GlobalSubjectId,
@@ -61,7 +62,7 @@ impl WarptileEngine {
         partition == PartitionKind::GermlineDiploid
             && self.partitions.callsets_of(subject).iter().any(|cid| {
                 self.partitions.callsets.get(cid).is_some_and(|c| {
-                    c.status == CallsetStatus::Deleted
+                    matches!(c.status, CallsetStatus::Deleted | CallsetStatus::Kept)
                         && c.modality == modality
                         && c.partition == partition
                 })

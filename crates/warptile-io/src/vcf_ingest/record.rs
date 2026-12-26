@@ -40,6 +40,14 @@ pub(super) fn ploidy_override(
     site: &SiteContext,
     called: u8,
 ) -> Result<Option<PloidyException>, CoreError> {
+    ploidy_exception(site.contig_kind, called)
+}
+
+/// Same as [`ploidy_override`] for a contig of the ploidy `kind`.
+pub(crate) fn ploidy_exception(
+    kind: ContigPloidyKind,
+    called: u8,
+) -> Result<Option<PloidyException>, CoreError> {
     let exception = match called {
         0 => return Ok(None),
         1 => PloidyException::Haploid,
@@ -50,7 +58,7 @@ pub(super) fn ploidy_override(
             )));
         }
     };
-    let implied = match site.contig_kind {
+    let implied = match kind {
         ContigPloidyKind::Autosome => called == 2,
         ContigPloidyKind::Mitochondrial => called == 1,
         ContigPloidyKind::ChrX | ContigPloidyKind::ChrY => false,

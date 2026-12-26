@@ -2,7 +2,9 @@
 //! [`ShardedMemWal`].
 //!
 //! Segments are written as [`MAGIC_WAL_V2`]: one Zstd body holding each entry's metadata followed
-//! by its raw capsule bytes. `MAGIC_WAL_V1` segments (JSON byte arrays) remain readable.
+//! by its raw capsule bytes. Segments with records about several callsets of one slot have the same
+//! layout and [`MAGIC_WAL_V3`], so that releases without such records refuse them. `MAGIC_WAL_V1`
+//! segments (JSON byte arrays) remain readable.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -19,10 +21,14 @@ use crate::frame::{
     MAX_CONCURRENT_IO, fresh_object_uid, json_err, len_u32, len_u64, put_create_bytes, run_bounded,
     store_err, to_usize,
 };
-use crate::memwal::{CallsetRegistration, ShardedMemWal, WalEntry, WalRecord, WalSegmentRef};
+use crate::memwal::{
+    CallsetRegistration, RetireReason, ShardedMemWal, WalEntry, WalRecord, WalSegmentRef,
+};
 
 /// Magic of binary Zstd `.wal` segments.
 pub const MAGIC_WAL_V2: [u8; 8] = *b"WWAL\x02\x00\x00\x00";
+/// Magic of segments that keep a callset beside the current one, or change which one is current.
+pub const MAGIC_WAL_V3: [u8; 8] = *b"WWAL\x03\x00\x00\x00";
 /// Zstd level of `.wal` segment bodies (written once per acknowledged ingest).
 const WAL_ZSTD_LEVEL: i32 = 1;
 /// Largest entry metadata a V2 segment may hold. The largest legitimate one is an assay scope.
@@ -254,13 +260,23 @@ fn segment_key(prefix: &str, stem: &str) -> Result<String, CoreError> {
     Ok(format!("{prefix}{sep}wal/seg_{stem}_{uid}.wal"))
 }
 
-/// Returns `true` for [`MAGIC_WAL_V2`] and `false` for `MAGIC_WAL_V1`.
+/// Whether releases that know one callset per slot would misread `record`.
+fn needs_v3(record: &WalRecord) -> bool {
+    match record {
+        WalRecord::RegisterCallset(reg) => reg.kept,
+        WalRecord::UseCallset { .. } => true,
+        WalRecord::RetireCallset { reason, .. } => *reason == RetireReason::SetAside,
+        _ => false,
+    }
+}
+
+/// Returns `true` for [`MAGIC_WAL_V2`] and [`MAGIC_WAL_V3`], and `false` for `MAGIC_WAL_V1`.
 fn read_magic(cur: &mut WireCursor<'_>) -> Result<bool, CoreError> {
     match cur.read_array::<8>()? {
         MAGIC_WAL_V1 => Ok(false),
-        MAGIC_WAL_V2 => Ok(true),
+        MAGIC_WAL_V2 | MAGIC_WAL_V3 => Ok(true),
         actual => Err(CoreError::InvalidMagic {
-            expected: MAGIC_WAL_V2,
+            expected: MAGIC_WAL_V3,
             actual,
         }),
     }
@@ -284,7 +300,7 @@ fn split_capsule(entry: &WalEntry) -> (Cow<'_, WalEntry>, Option<&[u8]>) {
     (Cow::Borrowed(entry), None)
 }
 
-/// Encodes `entries` (LSN-ordered) as a CRC32-framed [`MAGIC_WAL_V2`] segment.
+/// Encodes `entries` (LSN-ordered) as a CRC32-framed [`MAGIC_WAL_V2`] or [`MAGIC_WAL_V3`] segment.
 ///
 /// Layout: magic, `segment_id`, `first_lsn`, `last_lsn` (`u64`), entry count (`u32`), raw body
 /// length (`u64`), Zstd body, CRC32. The body repeats `(len: u32, entry metadata JSON,
@@ -311,7 +327,11 @@ pub fn encode_segment(segment_id: u64, entries: &[&WalEntry]) -> Result<Vec<u8>,
     let packed = zstd::bulk::compress(&body, WAL_ZSTD_LEVEL)
         .map_err(|e| CoreError::Codec(format!("WAL segment compression failed: {e}")))?;
     let mut w = WireWriter::with_capacity(packed.len().saturating_add(64));
-    w.write_raw(&MAGIC_WAL_V2);
+    w.write_raw(if entries.iter().any(|e| needs_v3(&e.record)) {
+        &MAGIC_WAL_V3
+    } else {
+        &MAGIC_WAL_V2
+    });
     w.write_u64(segment_id);
     w.write_u64(entries.first().map_or(0, |e| e.lsn));
     w.write_u64(entries.last().map_or(0, |e| e.lsn));

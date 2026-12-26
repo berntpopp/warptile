@@ -66,6 +66,9 @@ pub struct CallsetRegistration {
     /// See [`crate::manifest::CallsetDescriptor::ingest_rules`].
     #[serde(default)]
     pub ingest_rules: u16,
+    /// Stored beside the current callset of its slot, without facts. Needs `MAGIC_WAL_V3`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// Reason a callset stopped contributing.
@@ -75,6 +78,8 @@ pub enum RetireReason {
     Replaced,
     /// Deleted by request.
     Deleted,
+    /// Kept without contributing. Needs `MAGIC_WAL_V3`.
+    SetAside,
 }
 
 /// One `MemWAL` record.
@@ -140,6 +145,13 @@ pub enum WalRecord {
         callset_id: CallsetId,
         /// Reason.
         reason: RetireReason,
+    },
+    /// A stored callset became the current one of its slot. Needs `MAGIC_WAL_V3`.
+    UseCallset {
+        /// Callset.
+        callset_id: CallsetId,
+        /// Callset that was the current one and is kept.
+        sets_aside: Option<CallsetId>,
     },
     /// Subject tombstone (deletion or crypto-shredding).
     TombstoneSubject {
@@ -218,6 +230,7 @@ impl WalRecord {
                 | CapsuleDeltaEvent::SubthresholdWitnessDelta { subject, .. } => Some(*subject),
             },
             Self::RetireCallset { .. }
+            | Self::UseCallset { .. }
             | Self::FieldSwap { .. }
             | Self::AlleleAnnotation { .. }
             | Self::SealPack(_)

@@ -14,6 +14,36 @@ fn has_suffix(key: &str, suffix: &str) -> bool {
     key.ends_with(suffix)
 }
 
+/// An object as stored, and the capsules of a `.blob`.
+fn bodies(name: &str, raw: &[u8]) -> Vec<Vec<u8>> {
+    let mut bodies = vec![raw.to_vec()];
+    if has_suffix(name, ".blob") {
+        let reader = BlobPackReader::open(raw).unwrap();
+        for slot in 0..reader.entries().len() {
+            bodies.push(reader.read_capsule(PackSlot(slot as u8)).unwrap());
+        }
+    }
+    bodies
+}
+
+/// Asserts that no object holds the capsule of callset `id`.
+#[allow(dead_code)]
+pub fn assert_capsule_erased(objects: &[(String, Vec<u8>)], id: u64) {
+    let capsule = super::durability::capsule(id);
+    for (name, raw) in objects {
+        for bytes in bodies(name, raw) {
+            assert!(!contains(&bytes, &capsule), "capsule in {name}");
+        }
+        if has_suffix(name, ".wal") {
+            for e in decode_segment(raw).unwrap().1 {
+                let registers =
+                    matches!(&e.record, WalRecord::RegisterCallset(r) if r.callset_id.0 == id);
+                assert!(!registers, "{:?} in {name}", e.record);
+            }
+        }
+    }
+}
+
 /// Asserts that no object mentions callset `id` of `subject` except as "this subject is shredded".
 /// `karyotype` must be a value that no other subject has.
 pub fn assert_erased(
@@ -28,14 +58,7 @@ pub fn assert_erased(
     let own_tiles = format!("s{:010}_", subject.stripe_id().unwrap().0);
     let local = u32::from(subject.local_id().0);
     for (name, raw) in objects {
-        let mut bodies = vec![raw.clone()];
-        if has_suffix(name, ".blob") {
-            let reader = BlobPackReader::open(raw).unwrap();
-            for slot in 0..reader.entries().len() {
-                bodies.push(reader.read_capsule(PackSlot(slot as u8)).unwrap());
-            }
-        }
-        for bytes in bodies {
+        for bytes in bodies(name, raw) {
             assert!(!contains(&bytes, &capsule), "capsule in {name}");
             assert!(
                 !contains(&bytes, karyotype.as_bytes()),

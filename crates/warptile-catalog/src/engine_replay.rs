@@ -18,6 +18,20 @@ use crate::memwal::{RetireReason, ShardedMemWal, WalEntry, WalRecord};
 use crate::model::CallsetStatus;
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
 
+fn activate(
+    vector: &mut StripeMvccVector,
+    local: LocalSubjectId,
+    modality: ModalitySlot,
+    partition: PartitionKind,
+) {
+    vector.untombstone(local);
+    if partition == PartitionKind::GermlineDiploid {
+        vector.activate(local, modality);
+    } else {
+        vector.register_subject(local);
+    }
+}
+
 /// Everything read from the store when opening a catalog.
 pub(crate) struct OpenedState {
     pub(crate) committed: ManifestSnapshot,
@@ -77,6 +91,14 @@ impl OpenedState {
         Ok(())
     }
 
+    fn set_status(&mut self, id: CallsetId, status: CallsetStatus) -> Option<CallsetDescriptor> {
+        let mut desc = self.partitions.callsets.get(&id).cloned()?;
+        desc.status = status;
+        self.partitions
+            .upsert_callset(desc.clone(), &mut self.dirty_partitions);
+        Some(desc)
+    }
+
     #[expect(clippy::too_many_lines, reason = "one arm per WAL record kind")]
     fn replay_record(&mut self, record: &WalRecord) -> Result<(), CoreError> {
         match record {
@@ -109,7 +131,11 @@ impl OpenedState {
                         modality: reg.modality,
                         partition: reg.partition,
                         location: reg.location,
-                        status: CallsetStatus::Active,
+                        status: if reg.kept {
+                            CallsetStatus::Kept
+                        } else {
+                            CallsetStatus::Active
+                        },
                         header_template_sha256: reg.header_template_sha256,
                         ingest_rules: reg.ingest_rules,
                     },
@@ -121,34 +147,48 @@ impl OpenedState {
                     .vectors
                     .entry(stripe)
                     .or_insert_with(|| StripeMvccVector::new(stripe));
-                vec.untombstone(local);
-                if reg.partition == PartitionKind::GermlineDiploid {
-                    vec.activate(local, reg.modality);
-                } else {
-                    vec.register_subject(local);
+                if !reg.kept {
+                    activate(vec, local, reg.modality, reg.partition);
                 }
                 self.dirty_vectors.insert(stripe);
+            }
+            WalRecord::UseCallset {
+                callset_id,
+                sets_aside,
+            } => {
+                if let Some(old) = sets_aside {
+                    self.set_status(*old, CallsetStatus::Kept);
+                }
+                if let Some(desc) = self.set_status(*callset_id, CallsetStatus::Active) {
+                    let stripe = desc.subject.stripe_id()?;
+                    let vec = self
+                        .vectors
+                        .entry(stripe)
+                        .or_insert_with(|| StripeMvccVector::new(stripe));
+                    let local = desc.subject.local_id();
+                    activate(vec, local, desc.modality, desc.partition);
+                    self.dirty_vectors.insert(stripe);
+                }
             }
             WalRecord::SetKaryotype { subject, karyotype } => {
                 self.partitions
                     .set_karyotype(*subject, *karyotype, &mut self.dirty_partitions);
             }
             WalRecord::RetireCallset { callset_id, reason } => {
-                if let Some(desc) = self.partitions.callsets.get(callset_id).cloned()
-                    && *reason == RetireReason::Deleted
+                let status = match reason {
+                    // The registration of the new callset says it.
+                    RetireReason::Replaced => return Ok(()),
+                    RetireReason::Deleted => CallsetStatus::Deleted,
+                    RetireReason::SetAside => CallsetStatus::Kept,
+                };
+                if let Some(desc) = self.set_status(*callset_id, status)
+                    && let Ok(stripe) = desc.subject.stripe_id()
+                    && let Some(vec) = self.vectors.get_mut(&stripe)
                 {
-                    let mut updated = desc.clone();
-                    updated.status = CallsetStatus::Deleted;
-                    self.partitions
-                        .upsert_callset(updated, &mut self.dirty_partitions);
-                    if let Ok(stripe) = desc.subject.stripe_id()
-                        && let Some(vec) = self.vectors.get_mut(&stripe)
-                    {
-                        if SlotKind::of(desc.partition) == SlotKind::Germline {
-                            vec.deactivate(desc.subject.local_id(), desc.modality);
-                        }
-                        self.dirty_vectors.insert(stripe);
+                    if SlotKind::of(desc.partition) == SlotKind::Germline {
+                        vec.deactivate(desc.subject.local_id(), desc.modality);
                     }
+                    self.dirty_vectors.insert(stripe);
                 }
             }
             WalRecord::TombstoneSubject { subject, shredded } => {
