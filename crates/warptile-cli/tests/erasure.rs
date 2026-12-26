@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::Path;
 
-use common::{HEADER, Store, files_below};
+use common::{HEADER, Store, contents_below, files_below};
 
 /// `bob` alone carries `100 G`, `600 C` and `5000000 C` and alone calls `*` at 600; he shares
 /// `200 T`. Nobody carries `300 A` and `9000000 C`.
@@ -145,7 +145,7 @@ fn removing_a_carrier_keeps_the_sites_nobody_carried_before() {
 
 /// The metadata files, without those that are random or empty.
 fn metadata(store: &Store) -> BTreeMap<String, Vec<u8>> {
-    files_below(Path::new(&store.path("store/warptile_meta")))
+    contents_below(Path::new(&store.path("store/warptile_meta")))
 }
 
 fn annotated(store: &Store) -> u64 {
@@ -180,6 +180,8 @@ fn shred_survives_every_crash(profile: &str, bulk: bool, flags: &[&str]) {
     assert_eq!(annotated(&full), 1);
     let shred = ["--shred-subject", BOB];
 
+    let holds_bob = |bytes: &Vec<u8>| bytes.windows(3).any(|w| w == b"bob");
+    assert!(metadata(&full).values().any(holds_bob));
     let clean = full.duplicate();
     clean.run("delete", &shred);
     let expected = metadata(&clean);

@@ -90,7 +90,7 @@ fn files_of_a_newer_release_are_named_as_such() {
             fs::write(path, good).unwrap();
         }
     }
-    for kind in ["WMNF", "WKVP", "WTL1", "WHDR", "WMTA"] {
+    for kind in ["WMNF", "WKVP", "WTL1", "WHDR", "WMTA", "WSMP"] {
         assert!(refused.iter().any(|k| k == kind), "{kind}: {refused:?}");
     }
 }

@@ -25,6 +25,7 @@ use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{Fact, apply_fact_delta, is_fact_live};
 use crate::facts_fold::apply_wal;
 use crate::facts_runs::separate_covers;
+use crate::frame::len_u64;
 use crate::memwal::{CATALOG_WINDOW, WalEntry};
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::slot_swaps::{SlotSwaps, SwapCount};
@@ -264,20 +265,19 @@ pub(crate) fn compact_window_direct_facts(
         }
         return compact_window_from_counts(stripe, window, generation, counts, vector, opts);
     }
-    let mut sorted = added_facts;
-    for fact in &sorted {
-        if fact.subject().stripe_id().ok() != Some(stripe) {
-            return Err(foreign_stripe_err(stripe));
-        }
+    let is_own = |fact: &Fact| fact.subject().stripe_id().ok() == Some(stripe);
+    if !added_facts.par_iter().all(is_own) {
+        return Err(foreign_stripe_err(stripe));
     }
     // A dense window of a large cohort has millions. Equal facts are the same in every respect.
-    sorted.par_sort_unstable();
-    sorted.dedup();
-    let facts_before = u64::try_from(sorted.len()).map_err(|_| CoreError::IntegerOverflow {
-        context: "compaction fact count",
-    })?;
-    sorted.retain(|fact| is_fact_live(fact, Some(vector)));
-    encode_window_live_facts(stripe, window, generation, facts_before, &sorted, opts)
+    added_facts.par_sort_unstable();
+    added_facts.dedup();
+    let facts_before = len_u64(added_facts.len(), "compaction fact count")?;
+    let is_live = |fact: &Fact| is_fact_live(fact, Some(vector));
+    if !added_facts.par_iter().all(is_live) {
+        added_facts.retain(is_live);
+    }
+    encode_window_live_facts(stripe, window, generation, facts_before, &added_facts, opts)
 }
 
 /// Compacts one stripe directly from pre-partitioned per-window facts (plus any pre-folded

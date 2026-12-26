@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::fs;
 
 use common::callers::{answers, carried, vcf};
-use common::{HEADER, Store, files_below};
+use common::{HEADER, Store, contents_below};
 use serde_json::Value;
 
 const SAMPLES: [&str; 3] = ["ann", "bob", "cas"];
@@ -246,7 +246,7 @@ fn erasing_a_person_erases_every_version() {
             );
             store.fail("callsets", &["--use", id]);
         }
-        let files = files_below(std::path::Path::new(&store.path("store")));
+        let files = contents_below(std::path::Path::new(&store.path("store")));
         assert!(!files.keys().any(|name| name.contains("pending")));
         for (name, bytes) in files {
             for word in ["annika", "second", "third"] {

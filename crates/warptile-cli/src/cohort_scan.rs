@@ -2,7 +2,7 @@
 //! scan that feeds them.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 
 use warptile_catalog::{
@@ -15,6 +15,7 @@ use warptile_core::{
 use warptile_io::{CohortVariantSite, CohortVcfWriter, ContigRegistry, site_batches};
 
 use crate::args_export::ExportArgs;
+use crate::cohort_names::scope_samples;
 use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 
@@ -73,7 +74,8 @@ pub fn active_subjects(
 }
 
 impl<'a> CohortScope<'a> {
-    /// Resolves `--samples` and `--regions` against the store.
+    /// Resolves `--samples` and `--regions` against the store. The samples must be loaded with
+    /// [`load_wanted`](crate::cohort_names::load_wanted).
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown sample or contig and [`CoreError::Codec`] for
@@ -84,22 +86,7 @@ impl<'a> CohortScope<'a> {
         args: &ExportArgs,
         selected: Option<&SelectedAlleles>,
     ) -> Result<Self, CoreError> {
-        let mut samples: Vec<ScopeSample> =
-            active_subjects(engine, Some(PartitionKind::GermlineDiploid))
-                .into_iter()
-                .map(|subject| ScopeSample {
-                    subject,
-                    name: meta
-                        .samples
-                        .get(&subject.0)
-                        .map_or_else(|| format!("S{}", subject.0), |s| s.sample_name.clone()),
-                    karyotype: engine.subject_karyotype(subject),
-                })
-                .collect();
-        make_names_unique(&mut samples);
-        if !args.samples.is_empty() {
-            samples = select_samples(&samples, &args.samples)?;
-        }
+        let samples = scope_samples(engine, &meta.samples, &args.samples)?;
         if samples.is_empty() {
             return Err(CoreError::NotFound(
                 "the store has no active germline samples to export".to_owned(),
@@ -190,42 +177,6 @@ pub fn site_query(site: &CohortVariantSite) -> LocusQuery {
     let (contig, pos) = allele_linear_locus(&site.allele_uid)
         .map_or((site.contig, site.pos_0based), |(c, p, _)| (c, p));
     LocusQuery::at(contig, pos, site.variant_class).with_allele(site.allele_uid)
-}
-
-/// `VCF` forbids repeated sample names; two subjects may share one, so all bearers get a suffix.
-fn make_names_unique(samples: &mut [ScopeSample]) {
-    let mut uses: BTreeMap<String, usize> = BTreeMap::new();
-    for sample in samples.iter() {
-        *uses.entry(sample.name.clone()).or_default() += 1;
-    }
-    for sample in samples {
-        if uses.get(&sample.name).is_some_and(|&n| n > 1) {
-            sample.name = format!("{}.S{}", sample.name, sample.subject.0);
-        }
-    }
-}
-
-fn select_samples(
-    samples: &[ScopeSample],
-    wanted: &[String],
-) -> Result<Vec<ScopeSample>, CoreError> {
-    let by_name: BTreeMap<&str, &ScopeSample> =
-        samples.iter().map(|s| (s.name.as_str(), s)).collect();
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(wanted.len());
-    for raw in wanted {
-        let name = raw.trim();
-        let sample = by_name.get(name).ok_or_else(|| {
-            CoreError::NotFound(format!("--samples: no active sample named {name:?}"))
-        })?;
-        if !seen.insert(name) {
-            return Err(CoreError::Codec(format!(
-                "--samples: {name:?} is listed twice"
-            )));
-        }
-        out.push((*sample).clone());
-    }
-    Ok(out)
 }
 
 /// Selects the indexed sites overlapping `regions` (all sites when empty), and of those only the

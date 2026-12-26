@@ -193,15 +193,12 @@ impl<'a> Work<'a> {
         // This thread belongs to the runtime, so that it must not wait for it.
         let capsules = rayon::scope(|_| runtime.block_on(engine.capsules()))?;
         let mut callsets = HashMap::new();
-        for (id, callset) in capsules.callsets() {
+        for (id, callset) in capsules.callsets().iter() {
             if callset.status == CallsetStatus::Active
                 && callset.partition != PartitionKind::SomaticDisjoint
             {
                 let open = Vec::new();
-                callsets.insert(
-                    (callset.subject, callset.modality),
-                    Callset { id: *id, open },
-                );
+                callsets.insert((callset.subject, callset.modality), Callset { id, open });
             }
         }
         Ok(Self {

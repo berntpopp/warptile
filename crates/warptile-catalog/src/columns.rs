@@ -191,29 +191,43 @@ pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
     order.into_iter().map(|(_, f)| *f).collect()
 }
 
+/// Set of stripe-local ids that takes them in any order without a search.
+#[derive(Debug, Default)]
+pub(crate) struct LocalSet(Vec<u64>);
+
+impl LocalSet {
+    pub(crate) fn add(&mut self, local: u16) {
+        if self.0.is_empty() {
+            self.0.resize(1024, 0);
+        }
+        if let Some(word) = self.0.get_mut(usize::from(local >> 6)) {
+            *word |= 1 << (local & 63);
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn to_bitmap(&self) -> Bitmap {
+        let mut ids: Vec<u16> = Vec::new();
+        for (base, word) in (0..=u16::MAX).step_by(64).zip(&self.0) {
+            if *word != 0 {
+                let is_set = |bit: &u16| (word >> bit) & 1 == 1;
+                ids.extend((0..64).filter(is_set).map(|bit| base | bit));
+            }
+        }
+        bitmap_from_u16s(&ids)
+    }
+}
+
 /// Local ids of everybody who carries an allele of `columns`.
 pub(crate) fn carrier_set(columns: &[CallColumn]) -> Bitmap {
-    let mut words = vec![0_u64; 1024];
-    for id in columns
-        .iter()
-        .flat_map(|c| &c.carriers)
-        .map(|c| c.local().0)
-    {
-        if let Some(word) = words.get_mut(usize::from(id >> 6)) {
-            *word |= 1 << (id & 63);
-        }
+    let mut set = LocalSet::default();
+    for carrier in columns.iter().flat_map(|c| &c.carriers) {
+        set.add(carrier.local().0);
     }
-    let mut ids: Vec<u16> = Vec::new();
-    for (base, word) in (0..=u16::MAX).step_by(64).zip(words) {
-        if word != 0 {
-            ids.extend(
-                (0..64)
-                    .filter(|bit| (word >> bit) & 1 == 1)
-                    .map(|bit| base | bit),
-            );
-        }
-    }
-    bitmap_from_u16s(&ids)
+    set.to_bitmap()
 }
 
 /// All alleles with calls in ascending order if some have own calls, else nothing.

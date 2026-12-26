@@ -14,8 +14,9 @@ use crate::field_catalog::{Field, FieldValue, Presence, Section, counted_values,
 use crate::field_stats::{AnnotationStats, Tally, count_contigs, count_types};
 use crate::filter::StoredReads;
 use crate::region_set::{RegionSet, set_names};
+use crate::sample_table::SampleTable;
 use crate::selection::stored_reads;
-use crate::store_meta::{SampleEntry, StoreMeta};
+use crate::store_meta::StoreMeta;
 use crate::subject_table::SEX;
 use crate::text_table::grouped;
 use crate::traits::case_status;
@@ -447,7 +448,7 @@ fn attributes(contents: &Contents<'_>) -> Vec<Section> {
 }
 
 /// Numbers get a range, and text and numbers with few values the count of each.
-fn attribute(name: &str, samples: &BTreeMap<u64, SampleEntry>) -> Field {
+fn attribute(name: &str, samples: &SampleTable) -> Field {
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
     for value in samples.values().filter_map(|s| s.attribute(name)) {
         let count = counts.entry(value).or_default();

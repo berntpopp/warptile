@@ -15,6 +15,7 @@
 mod order;
 mod range_coder;
 mod scrub;
+mod unite;
 
 use std::collections::BTreeMap;
 

@@ -133,7 +133,7 @@ fn fact_capsule(facts: &BTreeSet<WindowFact>) -> Vec<u8> {
 async fn facts_in_capsule(engine: &WarptileEngine, id: CallsetId) -> BTreeSet<WindowFact> {
     let capsule = engine.read_callset_capsule(id).await.unwrap();
     let (alleles, bytes): (Vec<AlleleUid>, Vec<u8>) = serde_json::from_slice(&capsule).unwrap();
-    let desc = &engine.partitions().callsets[&id];
+    let desc = engine.partitions().callsets.get(&id).unwrap();
     let owner = FactOwner {
         subject: desc.subject,
         modality: desc.modality,
@@ -182,7 +182,13 @@ fn bands_by_position(facts: &BTreeSet<WindowFact>) -> BTreeSet<WindowFact> {
 
 /// The capsule that the callset `id` needs before it is set aside, if it has none.
 fn capsule_for(engine: &WarptileEngine, id: CallsetId) -> Option<Vec<u8>> {
-    let has = engine.partitions().callsets[&id].location.is_some();
+    let has = engine
+        .partitions()
+        .callsets
+        .get(&id)
+        .unwrap()
+        .location
+        .is_some();
     (!has).then(|| fact_capsule(&engine.facts_of_current(id).unwrap()))
 }
 

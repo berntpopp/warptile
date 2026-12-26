@@ -70,7 +70,7 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
     if existing.is_some() {
         finish_pending_erasure(&args.access).await?;
     }
-    let meta = StoreMeta::load_or_init(&state_root)?;
+    let mut meta = StoreMeta::load_for_change(&state_root)?;
     let keyring = if profile.is_locus_only() && args.access.keyring.is_none() {
         open_keyring_for_read(&args.access)?
     } else {
@@ -140,6 +140,14 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
     if args.keep_current || args.make_current {
         ingest_versions::check_possible(format)?;
     }
+    let only_adds = args.bulk_load
+        && !args.keep_current
+        && !args.make_current
+        && !matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf)
+        && engine.coord_system().is_some();
+    if !only_adds {
+        meta.ensure_alleles_loaded()?;
+    }
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     warn_before_ingest(&engine);
     if args.samples.is_some() && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
@@ -201,7 +209,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
             .shredded_subjects
             .contains(&subject)
             || cryptor_ref.is_some_and(|c| c.is_shredded(subject));
-        if !shredded && engine.callsets().all(|(_, c)| c.subject != subject) {
+        if !shredded && engine.callsets_for_subject(subject).is_empty() {
             return Err(CoreError::NotFound(format!("subject {}", subject.0)));
         }
     }
@@ -309,7 +317,7 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
     require_store(&args.access).await?;
     let state_root = args.access.local_state_root()?;
     let _lock = acquire_write_lock(&state_root)?;
-    let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
+    let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
     // Changes replayed from the WAL of an interrupted writer become part of the snapshot.
     engine.flush().await?;
     let mut results = Vec::new();
@@ -362,12 +370,19 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
 /// Stores the summaries that `query --mode summary` reads instead of genotypes. They only save time
 /// and the change before them is committed, so a failure is a warning.
 pub(crate) async fn refresh_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) {
-    if let Err(e) = engine
-        .refresh_window_summaries(&|window| meta.alleles_in(window))
-        .await
-    {
+    if let Err(e) = write_summaries(engine, meta).await {
         warn!("window summaries were not written, region summaries will be slower: {e}");
     }
+}
+
+async fn write_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) -> Result<u64, CoreError> {
+    let alleles = meta.window_alleles()?;
+    // A summary for other alleles than the store lists is not used, so this needs no error.
+    let listed = |window| alleles.of(window).unwrap_or_default();
+    let is_changed = |window| meta.has_added_sites(window);
+    engine
+        .refresh_window_summaries_of(&is_changed, &listed)
+        .await
 }
 
 /// [`refresh_summaries`] after callsets were added. The summaries stay usable if these are the first
@@ -398,26 +413,28 @@ pub(crate) fn sync_contig_ploidy_kinds(engine: &mut WarptileEngine, meta: &Store
 }
 
 fn next_callset_id(engine: &WarptileEngine) -> u64 {
-    engine
-        .callsets()
-        .map(|(c, _)| c.0)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
+    let last = engine.partitions().callsets.last_id();
+    last.map_or(1, |id| id.0.saturating_add(1))
 }
 
 fn collect_affected_callset_ids(engine: &WarptileEngine, args: &DeleteArgs) -> Vec<CallsetId> {
     let mut cids = BTreeSet::new();
     if let Some(sid) = args.shred_subject {
         let subject = GlobalSubjectId(sid);
-        for (&cid, desc) in engine.callsets() {
-            if desc.subject == subject
-                && (desc.status.is_set_aside()
-                    || matches!(desc.status, CallsetStatus::Active | CallsetStatus::Shredded))
-            {
-                cids.insert(cid);
-            }
-        }
+        cids.extend(
+            engine
+                .callsets_for_subject(subject)
+                .into_iter()
+                .filter(|id| {
+                    engine.callset(*id).is_some_and(|desc| {
+                        desc.status.is_set_aside()
+                            || matches!(
+                                desc.status,
+                                CallsetStatus::Active | CallsetStatus::Shredded
+                            )
+                    })
+                }),
+        );
     }
     if let Some(cid) = args.callset_id {
         cids.insert(CallsetId(cid));

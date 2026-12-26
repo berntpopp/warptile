@@ -178,7 +178,7 @@ fn write_failed(e: &std::io::Error) -> CoreError {
 fn describe(engine: &WarptileEngine, meta: &StoreMeta, id: CallsetId) -> Result<Value, CoreError> {
     let desc = engine.callset(id);
     let import = meta.import_log().by_callset()?.remove(&id);
-    let sample = desc.and_then(|c| meta.samples.get(&c.subject.0));
+    let sample = desc.as_ref().and_then(|c| meta.samples.get(&c.subject.0));
     Ok(json!({
         "callset_id": id.0,
         "sample": sample.map(|s| s.sample_name.as_str()),

@@ -1,23 +1,20 @@
 //! Columnar input of [`BulkWindowIngestSession`].
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
-use rayon::prelude::*;
 use warptile_core::{CoreError, LocalSubjectId, SubjectStripeId, WindowId};
 
-use super::{BulkWindowIngestSession, CompactedWin};
+use super::BulkWindowIngestSession;
+use super::windows::{Added, WindowWork};
 use crate::columns::{ColumnarWindow, carrier_set};
 use crate::engine::WarptileEngine;
 use crate::facts::Fact;
 use crate::frame::len_u64;
-use crate::tile_codec::build_columnar_supertile;
 
 impl BulkWindowIngestSession {
-    /// Builds and uploads the tiles of fresh columnar windows without a fact per call.
+    /// Builds and uploads the tiles of columnar windows without a fact per call.
     ///
-    /// Windows that already hold data, or that `facts` also names, go through
-    /// [`Self::compact_and_upload_window_chunk`] with the same result.
+    /// Windows that `facts` also names are handled as facts with the same result.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for unregistered stripes, subjects without an active callset,
@@ -28,41 +25,31 @@ impl BulkWindowIngestSession {
         windows: BTreeMap<(SubjectStripeId, WindowId), ColumnarWindow>,
         mut facts: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
     ) -> Result<usize, CoreError> {
-        let mut fresh = Vec::with_capacity(windows.len());
+        let mut work = Vec::with_capacity(windows.len());
         for ((stripe, window), columns) in windows {
-            let is_fresh = !facts.contains_key(&(stripe, window))
-                && self
-                    .load_window_base_facts(engine, stripe, window)?
-                    .is_none();
-            if !is_fresh {
-                let entry = facts.entry((stripe, window)).or_default();
-                entry.append(&mut columns.into_facts(stripe));
-                continue;
-            }
-            let &(generation, folded_lsn) = self.stripe_meta.get(&stripe).ok_or_else(|| {
-                CoreError::Codec(format!(
-                    "window chunk references unregistered stripe {}",
-                    stripe.0
-                ))
-            })?;
             self.check_active(stripe, &columns)?;
-            let added = len_u64(columns.event_count(), "streaming bulk fact count")?;
-            self.report.total_added_events = self.report.total_added_events.saturating_add(added);
-            fresh.push((stripe, window, generation, folded_lsn, columns));
+            let added = if let Some(others) = facts.remove(&(stripe, window)) {
+                let mut all = columns.into_facts(stripe);
+                all.extend(others);
+                Added::Facts(all)
+            } else {
+                Added::Columns(columns)
+            };
+            let count = match &added {
+                Added::Columns(columns) => columns.event_count(),
+                Added::Facts(facts) => facts.len(),
+            };
+            let count = len_u64(count, "streaming bulk fact count")?;
+            self.report.total_added_events = self.report.total_added_events.saturating_add(count);
+            work.push(WindowWork {
+                stripe,
+                window,
+                added,
+            });
         }
-        let skip_aux = !engine.storage_profile().has_aux_column();
-        let started = Instant::now();
-        let encoded: Vec<CompactedWin> = fresh
-            .into_par_iter()
-            .map(|(stripe, window, generation, folded_lsn, columns)| {
-                let tile = build_columnar_supertile(window, stripe, generation, columns, skip_aux)?;
-                Ok((stripe, window, generation, folded_lsn, Some(tile)))
-            })
-            .collect::<Result<_, CoreError>>()?;
-        self.report.fact_and_compact_ms += started.elapsed().as_secs_f64() * 1000.0;
-        let count = self.upload_compacted(&engine.store, encoded).await?;
-        let merged = self.compact_and_upload_window_chunk(engine, facts).await?;
-        Ok(count.saturating_add(merged))
+        let count = self.compact_and_upload_work(engine, work).await?;
+        let others = self.compact_and_upload_window_chunk(engine, facts).await?;
+        Ok(count.saturating_add(others))
     }
 
     /// Columns are not filtered by visibility, so every subject must be visible.

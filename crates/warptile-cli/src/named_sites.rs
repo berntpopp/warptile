@@ -118,7 +118,7 @@ fn current_callsets(engine: &WarptileEngine) -> Vec<CallsetId> {
     let current = engine
         .callsets()
         .filter(|(_, c)| c.status == CallsetStatus::Active && !shredded.contains(&c.subject));
-    current.map(|(id, _)| *id).collect()
+    current.map(|(id, _)| id).collect()
 }
 
 impl<'a> Known<'a> {
@@ -518,7 +518,7 @@ async fn remove_orphaned_lists(engine: &WarptileEngine, meta: &StoreMeta) -> Res
         if used.len() == all.len() {
             return Ok(());
         }
-        match shared_list(engine, *id).await {
+        match shared_list(engine, id).await {
             Ok(list) => used.extend(list),
             Err(CoreError::CryptoShredded(_)) => {}
             // It may refer to any of them.

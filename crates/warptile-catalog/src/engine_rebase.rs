@@ -9,7 +9,7 @@ use crate::engine::{WarptileEngine, load_vectors};
 use crate::engine_commit::StagedCommit;
 use crate::manifest::{DetachedColumnDescriptor, HeaderTemplateEntry, ManifestSnapshot, VectorRef};
 use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalSegmentRef};
-use crate::partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
+use crate::partitions::{CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 
 /// Three-way merge of one setting: takes this engine's value if it changed it since `base`.
 fn merge_setting<T: PartialEq + Clone>(
@@ -88,23 +88,19 @@ impl WarptileEngine {
             }
         }
 
-        for (&cid, desc) in &cow_parts.callsets {
-            if self.committed_partitions.callsets.get(&cid) == Some(desc) {
-                continue;
-            }
-            if fresh_parts.callsets.contains_key(&cid)
-                && fresh_parts.callsets.get(&cid) != self.committed_partitions.callsets.get(&cid)
-            {
+        let base_callsets = &self.committed_partitions.callsets;
+        for mut d in cow_parts.callsets.changed_since(base_callsets) {
+            let cid = d.callset_id;
+            let fresh = fresh_parts.callsets.get(&cid);
+            if fresh.is_some() && fresh != base_callsets.get(&cid) {
                 return Err(conflict());
             }
-            let mut d = desc.clone();
             if let Some(loc) = &mut d.location
                 && let Some(&new_pid) = pack_remap.get(&loc.pack)
             {
                 loc.pack = new_pid;
             }
             merged_parts.upsert_callset(d, &mut merged_dirty);
-            merged_dirty.cs_buckets.insert(cid.0 >> CS_BUCKET_SHIFT);
         }
 
         for &stripe in &cow_dirty.subj_stripes {
@@ -350,10 +346,8 @@ pub(crate) fn changed_stripes_between(
     fresh_snap: &ManifestSnapshot,
 ) -> BTreeSet<SubjectStripeId> {
     let mut out = BTreeSet::new();
-    for (&cid, desc) in &fresh_parts.callsets {
-        if base_parts.callsets.get(&cid) != Some(desc)
-            && let Ok(s) = desc.subject.stripe_id()
-        {
+    for desc in fresh_parts.callsets.changed_since(&base_parts.callsets) {
+        if let Ok(s) = desc.subject.stripe_id() {
             out.insert(s);
         }
     }

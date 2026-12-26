@@ -9,7 +9,6 @@ use warptile_io::CohortVariantSite;
 use warptile_stripe::AlleleAnnotationTable;
 
 use crate::annotation_layer;
-use crate::cohort_scan::active_subjects;
 use crate::store_lock::sync_dir;
 use crate::store_meta::StoreMeta;
 
@@ -37,7 +36,7 @@ impl StoreMeta {
         sites: Vec<CohortVariantSite>,
     ) -> Result<BTreeSet<AlleleUid>, CoreError> {
         let listed = self.sites.iter().map(|site| &site.allele_uid);
-        let mut gone: BTreeSet<AlleleUid> = if active_subjects(engine, None).is_empty() {
+        let mut gone: BTreeSet<AlleleUid> = if engine.partitions().counts().active_callsets == 0 {
             listed.copied().collect()
         } else {
             without_carrier(engine, listed.filter(|uid| alleles.contains(uid)))?
@@ -89,14 +88,15 @@ impl StoreMeta {
         engine: &WarptileEngine,
         candidates: &BTreeSet<GlobalSubjectId>,
     ) {
-        let active = active_subjects(engine, None);
-        let set_aside: BTreeSet<GlobalSubjectId> = engine
-            .callsets()
-            .filter(|(_, c)| is_set_aside(c.status, c.location.is_some()))
-            .map(|(_, c)| c.subject)
-            .collect();
+        let shredded = &engine.staged_snapshot().shredded_subjects;
         for subject in candidates {
-            if !active.contains(subject) && !set_aside.contains(subject) {
+            let stored = engine.callsets_for_subject(*subject).into_iter();
+            let mut stored = stored.filter_map(|id| engine.callset(id));
+            let is_stored = stored.any(|c| {
+                (c.status == CallsetStatus::Active && !shredded.contains(subject))
+                    || is_set_aside(c.status, c.location.is_some())
+            });
+            if !is_stored {
                 self.samples.remove(&subject.0);
             }
         }

@@ -10,6 +10,9 @@
     clippy::too_many_lines
 )]
 
+#[path = "common/samples.rs"]
+mod samples;
+
 use std::fs;
 use std::process::Command;
 
@@ -276,7 +279,7 @@ fn cli_inplace_shred_prunes_orphans_and_an_query_emit_range_telemetry() {
     assert!(wit_after["range_requests"].is_u64());
     assert!(wit_after["range_bytes_fetched"].is_u64());
 
-    let samples_text = fs::read_to_string(store.join("warptile_meta/samples.json")).unwrap();
+    let samples_text = samples::samples_text(&store);
     assert!(!samples_text.contains("ALICE"));
     assert!(samples_text.contains("BOB"));
     assert!(samples_text.contains("CAROL"));

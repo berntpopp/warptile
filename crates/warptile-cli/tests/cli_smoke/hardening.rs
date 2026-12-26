@@ -175,10 +175,10 @@ chr1\t250\trs_bob_private\tC\tT\t99\tPASS\t.\tGT:GQ:DP\t0/1:90:40
 
     // 3. Sidecar samples.json & binary Zstd alleles.wmeta scrubbed of Subject 2 and private
     //    singleton (with zero legacy alleles.json / allele_owners.json written).
-    let samples_text = fs::read_to_string(store.join("warptile_meta/samples.json")).unwrap();
+    let samples_text = crate::samples::samples_text(&store);
     assert!(samples_text.contains("ALICE"));
     assert!(!samples_text.contains("BOB_SECRET"));
-    assert!(!samples_text.contains("\"subject_id\": 2"));
+    assert!(samples_text.contains("\"samples\":1"));
     assert!(!store.join("warptile_meta/alleles.json").exists());
     assert!(!store.join("warptile_meta/allele_owners.json").exists());
     let wmeta_lossy = crate::wmeta_text(&store);

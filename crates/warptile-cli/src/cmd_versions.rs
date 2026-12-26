@@ -33,6 +33,7 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let state_root = args.access.local_state_root()?;
     let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
+    meta.ensure_samples_loaded()?;
     sync_contig_ploidy_kinds(&mut engine, &meta);
 
     let targets = targets(&engine, &meta, args)?;
@@ -80,7 +81,7 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let former = engine
         .callsets()
         .filter(|(_, c)| c.status == CallsetStatus::Active);
-    let former: Vec<CallsetId> = former.map(|(id, _)| *id).filter(is_former).collect();
+    let former: Vec<CallsetId> = former.map(|(id, _)| id).filter(is_former).collect();
     erasure.add_named_by(&engine, &meta, &former).await?;
     let wanted = sites.alleles();
     let mut added = wanted.clone();
@@ -159,7 +160,7 @@ async fn switch_tiles(
     let mut current = BTreeMap::new();
     for (id, c) in engine.callsets() {
         if c.status == CallsetStatus::Active {
-            current.insert(slot(engine, *id), *id);
+            current.insert(slot(engine, id), id);
         }
     }
     let mut former: BTreeSet<CallsetId> = set_aside.into_iter().collect();
@@ -232,7 +233,7 @@ pub fn plan_index_change(
     erasure
 }
 
-fn stored(engine: &WarptileEngine, id: CallsetId) -> Result<&CallsetDescriptor, CoreError> {
+fn stored(engine: &WarptileEngine, id: CallsetId) -> Result<CallsetDescriptor, CoreError> {
     let desc = engine.callset(id);
     desc.ok_or_else(|| CoreError::NotFound(format!("callset {}", id.0)))
 }
@@ -249,10 +250,10 @@ fn slot(
 /// Person, technology and callset, for a report.
 fn describe(engine: &WarptileEngine, meta: &StoreMeta, id: CallsetId) -> Map<String, Value> {
     let desc = engine.callset(id);
-    let sample = desc.and_then(|c| meta.samples.get(&c.subject.0));
+    let sample = desc.as_ref().and_then(|c| meta.samples.get(&c.subject.0));
     let fields = [
         ("callset_id", json!(id.0)),
-        ("subject_id", json!(desc.map(|c| c.subject.0))),
+        ("subject_id", json!(desc.as_ref().map(|c| c.subject.0))),
         ("sample_name", json!(sample.map(|s| &s.sample_name))),
         (
             "technology",

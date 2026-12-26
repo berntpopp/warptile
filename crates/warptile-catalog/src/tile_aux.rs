@@ -86,6 +86,18 @@ struct LegacyTileAuxV1 {
     extra_somatic: Vec<CallFact>,
 }
 
+/// Appends `more` to `list`, both ascending by `key`, and sorts only if they overlap.
+fn extend_sorted<T, K: Ord>(list: &mut Vec<T>, more: Vec<T>, key: impl Fn(&T) -> K) {
+    let in_order = match (list.last(), more.first()) {
+        (Some(before), Some(after)) => key(before) < key(after),
+        _ => true,
+    };
+    list.extend(more);
+    if !in_order {
+        list.sort_by_key(key);
+    }
+}
+
 impl TileAuxData {
     /// Approximate heap size, for cache accounting.
     pub(crate) fn approx_bytes(&self) -> usize {
@@ -152,16 +164,19 @@ impl TileAuxData {
         self.zero_gq.retain(|_, v| !v.is_empty());
     }
 
-    /// Adds what the tile itself does not tell about the attributes of `call`. Calls of an allele
-    /// come in the order of their subjects.
-    pub(crate) fn add_call(&mut self, call: &CallFact, exact: bool) {
-        let (key, local) = ((call.modality, call.allele_uid), call.subject.local_id().0);
-        if exact {
-            self.insert_exact_call_attr(key.0, key.1, local, call.gq, call.hom);
+    /// Adds the data of other subjects.
+    pub(crate) fn unite(&mut self, other: Self) {
+        for (key, more) in other.exact_call_attrs {
+            extend_sorted(self.exact_call_attrs.entry(key).or_default(), more, |c| c.0);
         }
-        if call.zero_gq {
-            self.zero_gq.entry(key).or_default().push(local);
+        for (key, more) in other.zero_gq {
+            extend_sorted(self.zero_gq.entry(key).or_default(), more, |id| *id);
         }
+        // All lists are in the order of their facts.
+        extend_sorted(&mut self.zero_dosage_calls, other.zero_dosage_calls, |c| *c);
+        extend_sorted(&mut self.extra_somatic, other.extra_somatic, |c| *c);
+        extend_sorted(&mut self.star_facts, other.star_facts, |s| *s);
+        extend_sorted(&mut self.band0_intervals, other.band0_intervals, |b| *b);
     }
 
     /// Whether the source of a call gives `GQ` as `0`.

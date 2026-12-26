@@ -241,7 +241,7 @@ impl Chromosomes {
                 && !shredded.contains(&c.subject)
         });
         let callsets: Vec<(CallsetId, GlobalSubjectId)> =
-            callsets.map(|(id, c)| (*id, c.subject)).collect();
+            callsets.map(|(id, c)| (id, c.subject)).collect();
         let mut out: BTreeMap<GlobalSubjectId, CalledDepth> = BTreeMap::new();
         for batch in callsets.chunks(rayon::current_num_threads().max(1)) {
             let mut capsules = Vec::with_capacity(batch.len());

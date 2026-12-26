@@ -7,6 +7,8 @@
 
 #[path = "engine_bulk_columns.rs"]
 mod columns;
+#[path = "engine_bulk_windows.rs"]
+mod windows;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -25,17 +27,17 @@ use super::{
     seal_capsules_parallel,
 };
 use crate::blob_pack::{BlobPackDescriptor, BlobPackManager, CapsuleLocation};
-use crate::compactor::compact_window_direct_facts;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
-use crate::facts::{Fact, apply_wal};
+use crate::facts::Fact;
 use crate::frame::{len_u64, put_create_bytes};
 use crate::hidden_slots::HiddenSlots;
 use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::CallsetStatus;
-use crate::tile_codec::{EncodedStripeTile, TileBuildOptions, extract_facts_from_tile_view};
+use crate::tile_codec::EncodedStripeTile;
+use windows::{Added, WindowWork};
 
 /// Stateful streaming bulk-ingest session compacting and uploading `.wtl` Super-Tiles
 /// window-chunk by window-chunk before committing one atomic MVCC CAS manifest snapshot.
@@ -64,14 +66,6 @@ pub struct BulkWindowIngestSession {
 }
 
 type UploadedTile = (SubjectStripeId, WindowId, StripeStateRef);
-type WindowWork = (
-    SubjectStripeId,
-    WindowId,
-    u64,
-    u64,
-    Option<BTreeMap<Fact, i64>>,
-    Vec<Fact>,
-);
 type CompactedWin = (
     SubjectStripeId,
     WindowId,
@@ -236,21 +230,17 @@ impl BulkWindowIngestSession {
             if added.is_empty() {
                 continue;
             }
-            let &(generation, folded_lsn) = self.stripe_meta.get(&stripe).ok_or_else(|| {
-                CoreError::Codec(format!(
-                    "window chunk references unregistered stripe {}",
-                    stripe.0
-                ))
-            })?;
-            let base = self.load_window_base_facts(engine, stripe, window)?;
             let added_ct = len_u64(added.len(), "streaming bulk fact count")?;
             self.report.total_added_events =
                 self.report.total_added_events.saturating_add(added_ct);
-            work.push((stripe, window, generation, folded_lsn, base, added));
+            let added = Added::Facts(added);
+            work.push(WindowWork {
+                stripe,
+                window,
+                added,
+            });
         }
-        let skip_aux = !engine.storage_profile().has_aux_column();
-        self.compact_and_upload_work(&engine.store, work, skip_aux)
-            .await
+        self.compact_and_upload_work(engine, work).await
     }
 
     /// Seals and uploads a batch of `.warp` capsules into `.blob` packs concurrently, immediately
@@ -471,105 +461,23 @@ impl BulkWindowIngestSession {
             if vector.tombstone_ratio() > 0.0 || self.hidden.concern(stripe) {
                 windows.extend(engine.partitions.compacted_windows_of_stripe(stripe));
             }
-            let (generation, folded_lsn) = self
-                .stripe_meta
-                .get(&stripe)
-                .copied()
-                .unwrap_or((1, self.wal_snap_lsn));
             for window in windows {
                 if !self
                     .staged_windows
                     .get(&stripe)
                     .is_some_and(|m| m.contains_key(&window))
                 {
-                    let base = self.load_window_base_facts(engine, stripe, window)?;
-                    work.push((stripe, window, generation, folded_lsn, base, Vec::new()));
+                    let added = Added::Facts(Vec::new());
+                    work.push(WindowWork {
+                        stripe,
+                        window,
+                        added,
+                    });
                 }
             }
         }
-        let skip_aux = !engine.storage_profile().has_aux_column();
-        let _ = self
-            .compact_and_upload_work(&engine.store, work, skip_aux)
-            .await?;
+        self.compact_and_upload_work(engine, work).await?;
         Ok(())
-    }
-
-    fn load_window_base_facts(
-        &self,
-        engine: &WarptileEngine,
-        stripe: SubjectStripeId,
-        window: WindowId,
-    ) -> Result<Option<BTreeMap<Fact, i64>>, CoreError> {
-        if let Some(outcome) = self
-            .staged_windows
-            .get(&stripe)
-            .and_then(|m| m.get(&window))
-        {
-            return match outcome {
-                Some(sref) => {
-                    let c = engine.tile_cache.get_or_load_tile(sref)?;
-                    Ok(Some(extract_facts_from_tile_view(
-                        stripe,
-                        &c.view,
-                        c.aux.as_deref(),
-                    )?))
-                }
-                None => Ok(None),
-            };
-        }
-        let existing_ref = engine.partitions.tile_stripe_ref(window, stripe);
-        let wal_view = engine.wal.view_at(self.wal_snap_lsn);
-        let mut wal_entries = wal_view.entries(window, stripe).peekable();
-        if existing_ref.is_none() && wal_entries.peek().is_none() {
-            return Ok(None);
-        }
-        let mut counts = if let Some(sref) = existing_ref {
-            let c = engine.tile_cache.get_or_load_tile(sref)?;
-            extract_facts_from_tile_view(stripe, &c.view, c.aux.as_deref())?
-        } else {
-            BTreeMap::new()
-        };
-        apply_wal(&mut counts, window, wal_entries);
-        self.hidden.remove_from(&mut counts);
-        Ok(Some(counts))
-    }
-
-    async fn compact_and_upload_work(
-        &mut self,
-        store: &Arc<dyn ObjectStore>,
-        work: Vec<WindowWork>,
-        skip_aux: bool,
-    ) -> Result<usize, CoreError> {
-        if work.is_empty() {
-            return Ok(0);
-        }
-        let t_compact = Instant::now();
-        let vectors = &self.working_vectors;
-        let tile_opts = TileBuildOptions {
-            compute_planes: false,
-            skip_aux,
-        };
-        let compact_one = |(stripe, window, generation, folded_lsn, base, added): WindowWork| {
-            let vector = vectors.get(&stripe).ok_or_else(|| {
-                CoreError::Codec(format!("missing MVCC vector for stripe {}", stripe.0))
-            })?;
-            let out = compact_window_direct_facts(
-                stripe, window, generation, base, added, vector, tile_opts,
-            )?;
-            Ok((stripe, window, generation, folded_lsn, out.encoded))
-        };
-        let compacted: Vec<CompactedWin> = if work.len() <= 1 {
-            work.into_iter()
-                .map(compact_one)
-                .collect::<Result<_, _>>()?
-        } else {
-            use rayon::prelude::*;
-            work.into_par_iter()
-                .map(compact_one)
-                .collect::<Result<_, _>>()?
-        };
-        self.report.fact_and_compact_ms += t_compact.elapsed().as_secs_f64() * 1000.0;
-        self.upload_compacted(store, compacted).await
     }
 
     async fn upload_compacted(

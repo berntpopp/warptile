@@ -34,8 +34,10 @@ mod analytics_stats;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
+mod callset_table;
 mod catalog_meta;
 mod columns;
+mod compact_pages;
 pub mod compactor;
 mod conditional_put;
 pub mod deletion_vectors;
@@ -72,6 +74,7 @@ mod facts_star;
 pub mod frame;
 mod genotype_scanner;
 mod hidden_slots;
+mod karyotype_block;
 mod kept_facts;
 pub mod kv;
 mod kv_object_store;
@@ -100,8 +103,10 @@ mod slot_swaps;
 pub mod store_uri;
 mod stored_facts;
 mod subject_facts;
+mod tile_assembled;
 mod tile_aux;
 pub mod tile_cache;
+mod tile_calls;
 pub mod tile_codec;
 mod tile_extract;
 mod tile_fetch;
@@ -132,6 +137,7 @@ pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
 };
+pub use callset_table::CallsetTable;
 pub use catalog_meta::CatalogMetaChange;
 pub use columns::{CallColumn, Carrier, ColumnarWindow};
 pub use compactor::{

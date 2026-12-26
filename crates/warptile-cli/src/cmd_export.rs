@@ -24,6 +24,7 @@ use crate::args_export::{ExportArgs, ExportFormatArg};
 use crate::cmd_export_vcz::run_export_vcz;
 use crate::cmd_export_vrs::export_vrs;
 use crate::cmd_write::open_store_for_read;
+use crate::cohort_names::load_wanted;
 use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::output::{OutputFile, is_stdout};
@@ -62,7 +63,7 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
         meta.ensure_headers_loaded()?;
     } else {
         meta.ensure_alleles_loaded()?;
-        meta.ensure_samples_loaded()?;
+        load_wanted(&mut meta.samples, &args.samples)?;
     }
     let mut status = match (args.format, args.callset_id) {
         (ExportFormatArg::Vcf | ExportFormatArg::Bcf, Some(cid)) => {
@@ -223,9 +224,9 @@ fn export_callset_from_tiles(
         .filter(|c| c.status == CallsetStatus::Active)
         .ok_or_else(|| CoreError::NotFound(format!("active callset {}", callset.0)))?
         .subject;
-    let others = engine
-        .callsets()
-        .filter(|(_, c)| c.subject == subject && c.status == CallsetStatus::Active);
+    let others = engine.callsets_for_subject(subject).into_iter();
+    let others = others.filter_map(|id| engine.callset(id));
+    let others = others.filter(|c| c.status == CallsetStatus::Active);
     if others.count() > 1 {
         return Err(CoreError::Codec(format!(
             "subject {} has several callsets, which a store without capsules cannot tell apart; \
