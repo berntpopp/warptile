@@ -442,3 +442,88 @@ fn a_poor_genotype_is_missing_in_children_and_parents() {
     let row = &table(&store, "o")[&("KID".to_owned(), "AAA".to_owned())];
     assert_eq!(row["VARIANTS"], "1000:A:G:perhaps_father,1100:C:T:mother");
 }
+
+/// A merged annotation names a gene twice. An allele can be selected in a transcript of Ensembl only,
+/// and the other one in a transcript of `RefSeq` only.
+#[test]
+fn a_gene_with_an_identifier_of_ensembl_and_of_refseq_is_one() {
+    let store = family("clinical-dual");
+    let csq = |pos: u32, ref_alt: &str, entries: &[(&str, &str, &str)]| {
+        let alt = &ref_alt[2..];
+        let entries = entries.iter().map(|(symbol, id, impact)| {
+            let effect = match *impact {
+                "MODERATE" => "missense_variant",
+                _ => "synonymous_variant",
+            };
+            format!("{alt}|{effect}|{impact}|{symbol}|{id}")
+        });
+        let entries: Vec<String> = entries.collect();
+        let bases = ref_alt.replace('>', "\t");
+        format!(
+            "chr1\t{pos}\t.\t{bases}\t.\tPASS\tCSQ={}\n",
+            entries.join(",")
+        )
+    };
+    let mut text = HEADER.to_owned();
+    text.push_str(
+        "##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequence annotations from Ensembl \
+         VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+    );
+    let (high, low) = ("MODERATE", "LOW");
+    // From one parent each, as at AAA.
+    text += &csq(1_000, "A>G", &[("AAA", "81", high), ("AAA", "ENSG01", low)]);
+    text += &csq(90_000, "C>T", &[("AAA", "ENSG01", high)]);
+    // Selected under both identifiers: still one line. The second mother's allele is in cis.
+    text += &csq(
+        200_000,
+        "A>G",
+        &[("BBB", "82", high), ("BBB", "ENSG02", high)],
+    );
+    text += &csq(
+        200_100,
+        "C>T",
+        &[("BBB", "82", high), ("BBB", "ENSG02", high)],
+    );
+    // Two genes of Ensembl have the symbol: nothing tells which one is number 83.
+    text += &csq(
+        300_000,
+        "A>G",
+        &[("CCC", "83", high), ("CCC", "ENSG03", low)],
+    );
+    text += &csq(
+        300_100,
+        "C>T",
+        &[("CCC", "ENSG03", high), ("CCC", "ENSG04", low)],
+    );
+    let input = store.write("merged.vcf", &text);
+    store.run("annotate", &["--input", &input, "--name", "merged"]);
+    let (out, pairs) = (store.path("m.tsv"), store.path("mp.tsv"));
+    let ped = store.write("m.ped", TRIO);
+    let args = [
+        "--where",
+        WHERE,
+        "--annotation",
+        "merged",
+        "--pedigree",
+        &ped,
+    ];
+    let args = [&args[..], &["--cis", "--out", &out, "--pairs", &pairs]].concat();
+    store.run("compound-het", &args);
+    let kid: Vec<String> = fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("KID\t"))
+        .map(|line| line.split('\t').take(3).collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(kid, ["KID AAA ENSG01", "KID BBB ENSG02"]);
+    let found = classes(&store, "m.tsv");
+    assert!(
+        found.contains(&"KID AAA trans parents".to_owned()),
+        "{found:?}"
+    );
+    assert!(found.contains(&"KID BBB cis .".to_owned()), "{found:?}");
+    let pairs = fs::read_to_string(&pairs).unwrap();
+    let lines = pairs.lines().filter(|l| l.starts_with("KID\t"));
+    assert_eq!(lines.count(), 2, "{pairs}");
+}
