@@ -490,8 +490,8 @@ warptile gwas --store "$STORE" --traits status --case-control --covar-names sex,
 - `sex` comes from the karyotype given at ingest: 1 for `XY`, 2 for `XX`.
 - A category with only cases or only controls is an error that names it: there is nothing to compare
   within such a batch, and no covariate repairs that.
-- The table is kept in `warptile_meta/samples.json` with the sample names, is **not encrypted**, and
-  is erased with the subject.
+- The table is kept in `warptile_meta/samples/` with the sample names (`docs/spec/sample-table-v2.md`),
+  is **not encrypted**, and is erased with the subject.
 
 ### Coverage and capture kits (`coverage`, optional)
 
@@ -634,5 +634,6 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
 - [Cleanup of Outdated Files](docs/spec/cleanup-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
+- [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)
