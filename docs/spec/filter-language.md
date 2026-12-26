@@ -22,9 +22,11 @@ comparison = operand op value | value op FIELD op value | FIELD [ "not" ] "in" l
 op         = "==" | "!=" | "<" | "<=" | ">" | ">="
 list       = "(" value { "," value } ")" | "@" FILE
 value      = NUMBER | WORD | STRING
-call       = "missing(" FIELD ")" | "rare(" FIELD "," NUMBER ")" | "in_bed(@" FILE ")"
-           | ( "any" | "all" | "none" ) "(" group "," genotype ")"
-operand    = FIELD | "count(" group "," genotype ")"
+call       = "missing(" FIELD ")" | "rare(" FIELD "," NUMBER ")" 
+           | "in_bed(" ( "@" FILE | NAME ) [ "," NUMBER ] ")"
+           | ( "any" | "all" | "none" ) "(" samples ")"
+operand    = FIELD | ( "count" | "frac" ) "(" samples ")"
+samples    = group "," genotype [ "," TECHNOLOGY ]
 group      = WORD | STRING | comparison on an attribute of the sample table
 genotype   = expression over the genotype fields below
 ```
@@ -35,7 +37,10 @@ genotype   = expression over the genotype fields below
 - Text needs quotes, single or double, only if it has other characters than letters, digits, `_`,
   `.`, `-` and `:`. Field names with other characters are written in backticks.
 - `@file` has one value per line; empty lines and lines that begin with `#` are skipped. An empty list
-  is an error. `in_bed` takes 0-based half-open BED intervals and holds if any base of `REF` is in one.
+  is an error.
+- `in_bed` takes 0-based half-open BED intervals, from a file or from a region set stored with
+  `warptile regions`, and holds if any base of `REF` is in one. A number widens each interval by that
+  many bases on both sides: `in_bed(exome_v8, 20)`.
 - `#` begins a comment that ends with the line.
 
 ## Fields
@@ -76,8 +81,9 @@ of alleles for which it was unknown is reported, so that none disappears unnotic
 ## Samples
 
 `count(group, genotype)` is the number of samples of the group whose genotype condition is true.
-`any` stands for `count(...) >= 1`, `none` for `count(...) == 0`, and `all` for a count equal to the size
-of the group. An empty group is an error.
+`any` stands for `count(...) >= 1` and `none` for `count(...) == 0`. `frac` is the count divided by the
+number of samples of the group that have a copy of the locus, so that females do not matter on Y; it is
+missing if there are none. `all` stands for `frac(...) == 1`. An empty group is an error.
 
 A group is `everyone`, one sample in quotes, a group given by `--group NAME=EXPR`, a comparison on
 an attribute of the sample table (`count(batch == 3, het)`), or `cases` and `controls`, which come from
@@ -92,6 +98,7 @@ the attribute `status` with the coding that `gwas` accepts.
 | `called`, `nocall` | has a genotype, has none |
 | `pass` | the `FILTER` of the call |
 | `gq` | genotype quality |
+| `depth` | whether the coverage of the sample reaches a level, for every sample with coverage data |
 
 - Samples without a copy of the locus, such as females on Y, meet none of these conditions.
 - `none(controls, carrier)` also holds if controls have no genotype. `all(controls, noncarrier)` is the
@@ -101,6 +108,25 @@ the attribute `status` with the coding that `gwas` accepts.
 - `gq` can be stored rounded down to 0, 1, 3, 5, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80 or 99, in old
   stores to a multiple of 5. Only `gq >= L` and `gq < L` with `L` in 5, 10, 15, 20, 25, 30, 40, 50, 60 are
   exact for both, and others are errors.
+
+- `depth >= L` reads the coverage added with `warptile coverage`, not `DP` of the VCF. `L` must be a
+  level that is stored for every track of the group; target regions of a capture kit reach every level.
+  Other comparisons with `depth` are errors. For a sample without coverage data it is unknown, so the
+  sample is not counted; their number is reported, and a group in which no sample has coverage is an error.
+
+So `frac(everyone, depth >= 20) >= 0.9` keeps alleles in regions that are covered in most samples, and
+`all(controls, noncarrier and depth >= 20)` asks for controls that are known not to have the allele.
+
+### Several VCFs of one person
+
+A person has at most one current callset per technology (`srs-wgs`, `srs-wes`, ..., as in `--modality`).
+Without a technology, the genotype is the one that Warptile resolves by its order of technologies. With
+one as the third argument, only callsets of this technology count, and samples without one have no call:
+
+`any("P1", carrier, srs-wgs) and not any("P1", carrier, srs-wes)`
+
+finds what the genome of P1 has and the exome does not. A technology that no sample of the group has is
+an error.
 
 ## Definitions
 
