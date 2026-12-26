@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 /// cumulative probability sum.
 const TAIL_REL_EPS: f64 = 1e-16;
 
-/// Relative tie tolerance when comparing opposite-tail probability ratios against the observed
-/// heterozygote probability in the two-sided exact HWE test.
-const TIE_REL_TOL: f64 = 1.0 + 1e-13;
+/// Two outcomes are equally likely if their probabilities differ by at most this factor, which is
+/// rounding. It is that of `plink2`, 1 + 2^-40.
+const TIE_REL_TOL: f64 = 1.0 + 9.094_947_017_729_282e-13;
 
 /// Strict log-probability upper bound below `f64` subnormal underflow (`ln(5e-324) ≈ -744.4`),
 /// used with log-concavity to terminate extreme biobank tails in microseconds.
@@ -87,6 +87,8 @@ fn hwe_at_mode(mid: u128, n_rare: u128, n_common: u128) -> (f64, f64) {
     let rare_mid = (n_rare - mid) / 2;
     let common_mid = (n_common - mid) / 2;
     let mut total_sum = 1.0_f64;
+    // A neighbour of the mode can be as likely as the mode.
+    let mut tied = 1.0_f64;
 
     let (mut hets, mut rare_hom, mut common_hom, mut curr) = (mid, rare_mid, common_mid, 1.0_f64);
     while hets >= 2 {
@@ -95,6 +97,9 @@ fn hwe_at_mode(mid: u128, n_rare: u128, n_common: u128) -> (f64, f64) {
         rare_hom += 1;
         common_hom += 1;
         total_sum += curr;
+        if curr * TIE_REL_TOL >= 1.0 {
+            tied += curr;
+        }
         if curr <= TAIL_REL_EPS * total_sum || curr < f64::MIN_POSITIVE {
             break;
         }
@@ -107,12 +112,15 @@ fn hwe_at_mode(mid: u128, n_rare: u128, n_common: u128) -> (f64, f64) {
         rare_hom -= 1;
         common_hom -= 1;
         total_sum += curr;
+        if curr * TIE_REL_TOL >= 1.0 {
+            tied += curr;
+        }
         if curr <= TAIL_REL_EPS * total_sum || curr < f64::MIN_POSITIVE {
             break;
         }
     }
 
-    let p_mid = (1.0 - 0.5 / total_sum).clamp(0.0, 1.0);
+    let p_mid = (1.0 - 0.5 * tied / total_sum).clamp(0.0, 1.0);
     (1.0, p_mid)
 }
 
@@ -143,6 +151,9 @@ fn hwe_left_of_mode(obs_het: u128, mid: u128, n_rare: u128, n_common: u128) -> (
     }
 
     let obs_weight = curr;
+    if obs_weight * TIE_REL_TOL >= 1.0 {
+        return hwe_at_mode(mid, n_rare, n_common);
+    }
     let mut tail_sum = obs_weight;
     while hets >= 2 {
         curr *= ratio_down(hets, rare_hom, common_hom);
@@ -157,6 +168,7 @@ fn hwe_left_of_mode(obs_het: u128, mid: u128, n_rare: u128, n_common: u128) -> (
     }
 
     let thresh = obs_weight * TIE_REL_TOL;
+    let mut tied = obs_weight;
     let (mut hets, mut rare_hom, mut common_hom, mut curr) = (mid, rare_mid, common_mid, 1.0_f64);
     while hets + 2 <= n_rare {
         curr *= ratio_up(hets, rare_hom, common_hom);
@@ -166,6 +178,9 @@ fn hwe_left_of_mode(obs_het: u128, mid: u128, n_rare: u128, n_common: u128) -> (
         total_sum += curr;
         if curr <= thresh {
             tail_sum += curr;
+            if curr * TIE_REL_TOL >= obs_weight {
+                tied += curr;
+            }
             if curr <= TAIL_REL_EPS * tail_sum || curr < f64::MIN_POSITIVE {
                 break;
             }
@@ -175,7 +190,7 @@ fn hwe_left_of_mode(obs_het: u128, mid: u128, n_rare: u128, n_common: u128) -> (
     }
 
     let p_exact = (tail_sum / total_sum).clamp(0.0, 1.0);
-    let p_mid = ((tail_sum - 0.5 * obs_weight) / total_sum).clamp(0.0, 1.0);
+    let p_mid = ((tail_sum - 0.5 * tied) / total_sum).clamp(0.0, 1.0);
     (p_exact, p_mid)
 }
 
@@ -206,6 +221,9 @@ fn hwe_right_of_mode(obs_het: u128, mid: u128, n_rare: u128, n_common: u128) -> 
     }
 
     let obs_weight = curr;
+    if obs_weight * TIE_REL_TOL >= 1.0 {
+        return hwe_at_mode(mid, n_rare, n_common);
+    }
     let mut tail_sum = obs_weight;
     while hets + 2 <= n_rare {
         curr *= ratio_up(hets, rare_hom, common_hom);
@@ -220,6 +238,7 @@ fn hwe_right_of_mode(obs_het: u128, mid: u128, n_rare: u128, n_common: u128) -> 
     }
 
     let thresh = obs_weight * TIE_REL_TOL;
+    let mut tied = obs_weight;
     let (mut hets, mut rare_hom, mut common_hom, mut curr) = (mid, rare_mid, common_mid, 1.0_f64);
     while hets >= 2 {
         curr *= ratio_down(hets, rare_hom, common_hom);
@@ -229,6 +248,9 @@ fn hwe_right_of_mode(obs_het: u128, mid: u128, n_rare: u128, n_common: u128) -> 
         total_sum += curr;
         if curr <= thresh {
             tail_sum += curr;
+            if curr * TIE_REL_TOL >= obs_weight {
+                tied += curr;
+            }
             if curr <= TAIL_REL_EPS * tail_sum || curr < f64::MIN_POSITIVE {
                 break;
             }
@@ -238,7 +260,7 @@ fn hwe_right_of_mode(obs_het: u128, mid: u128, n_rare: u128, n_common: u128) -> 
     }
 
     let p_exact = (tail_sum / total_sum).clamp(0.0, 1.0);
-    let p_mid = ((tail_sum - 0.5 * obs_weight) / total_sum).clamp(0.0, 1.0);
+    let p_mid = ((tail_sum - 0.5 * tied) / total_sum).clamp(0.0, 1.0);
     (p_exact, p_mid)
 }
 
@@ -281,8 +303,9 @@ pub fn hwe_exact_p(n_hom_ref: u64, n_het: u64, n_hom_alt: u64) -> f64 {
     hwe_exact_and_mid_p(n_hom_ref, n_het, n_hom_alt).0
 }
 
-/// Computes the exact two-sided Hardy-Weinberg equilibrium mid-p value (subtracting `0.5 * P_obs`
-/// from the exact two-sided p-value, per Graffelman & Moreno 2013).
+/// Computes the exact two-sided Hardy-Weinberg equilibrium mid-p value: outcomes less likely
+/// than the observed one count in full, and those as likely, itself included, by half (Graffelman &
+/// Moreno 2013).
 ///
 /// Returns `1.0` for empty sites (`N == 0`) and, as `plink2 --hardy midp`, `0.5` for monomorphic
 /// ones. The result is clamped to `[0.0, 1.0]`.
@@ -417,6 +440,47 @@ mod tests {
             rel <= rel_tol,
             "{label}: actual={actual:.15e}, expected={expected:.15e}, rel={rel:.3e} > {rel_tol:.1e}"
         );
+    }
+
+    /// Exact and mid-p value from whole numbers.
+    fn hwe_by_enumeration(n_hom_ref: u64, n_het: u64, n_hom_alt: u64) -> (f64, f64) {
+        let (n, rare) = (n_hom_ref + n_het + n_hom_alt, 2 * n_hom_alt + n_het);
+        let choose =
+            |n: u64, k: u64| (0..k).fold(1_u128, |c, i| c * u128::from(n - i) / u128::from(i + 1));
+        let ways = |het: u64| {
+            let hom = (rare - het) / 2;
+            (choose(n, hom) * choose(n - hom, het)) << het
+        };
+        let hets = (0..=rare.min(2 * n - rare)).filter(|het| het % 2 == rare % 2);
+        let all: Vec<u128> = hets.map(ways).collect();
+        let (seen, total) = (ways(n_het), all.iter().sum::<u128>());
+        let below: u128 = all.iter().filter(|w| **w < seen).sum();
+        let tied: u128 = all.iter().filter(|w| **w == seen).sum();
+        let part = |twice: u128| super::u128_to_f64(twice) / super::u128_to_f64(2 * total);
+        (part(2 * (below + tied)), part(2 * below + tied))
+    }
+
+    #[test]
+    fn hwe_equals_enumeration_also_for_outcomes_that_are_equally_likely() {
+        for n in 1..=24_u64 {
+            for het in 0..=n {
+                for alt in 0..=n - het {
+                    let counts = (n - het - alt, het, alt);
+                    let (exact, mid) = hwe_by_enumeration(counts.0, counts.1, counts.2);
+                    let label = format!("{counts:?}");
+                    assert_rel_close(
+                        hwe_exact_p(counts.0, counts.1, counts.2),
+                        exact,
+                        1e-12,
+                        &label,
+                    );
+                    assert_rel_close(hwe_mid_p(counts.0, counts.1, counts.2), mid, 1e-12, &label);
+                }
+            }
+        }
+        // As plink2 --hardy midp.
+        assert_rel_close(hwe_mid_p(2, 4, 0), 0.515_151_515, 1e-8, "2/4/0");
+        assert_rel_close(hwe_mid_p(3, 2, 1), 0.515_151_515, 1e-8, "3/2/1");
     }
 
     #[test]

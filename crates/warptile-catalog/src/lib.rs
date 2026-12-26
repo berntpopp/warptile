@@ -164,4 +164,6 @@ pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use store_uri::StoreUri;
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};
-pub use window_summary::{MAGIC_WINDOW_SUMMARY_V1, WindowSummary, allele_list_digest};
+pub use window_summary::{
+    MAGIC_WINDOW_SUMMARY_V1, MAGIC_WINDOW_SUMMARY_V2, WindowSummary, allele_list_digest,
+};
