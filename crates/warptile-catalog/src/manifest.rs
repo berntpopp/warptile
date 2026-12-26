@@ -232,6 +232,17 @@ pub struct ManifestCounts {
     /// releases that recorded no version.
     #[serde(default)]
     pub oldest_ingest_rules: u16,
+    /// Callsets with [`CallsetStatus::Kept`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kept_callsets: u64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "signature required by serde"
+)]
+const fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// Hierarchical KV partition root pointers (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).
@@ -375,6 +386,9 @@ const fn legacy_wal_open() -> bool {
 /// Magic of manifests carrying writer-fencing fields. Releases that predate fencing reject it, so
 /// they cannot commit to a fenced store.
 pub const MAGIC_MANIFEST_V2: [u8; 8] = *b"WMNF\x02\x00\x00\x00";
+/// Manifest magic of a store with [`CallsetStatus::Kept`] callsets, which older releases do not know.
+/// The layout is the same, and a store without such callsets is written as `V2`.
+pub const MAGIC_MANIFEST_V3: [u8; 8] = *b"WMNF\x03\x00\x00\x00";
 
 impl ManifestSnapshot {
     /// Creates an empty bootstrap snapshot (`seq = 0`).
@@ -458,7 +472,11 @@ impl ManifestSnapshot {
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let body = serde_json::to_vec(self).map_err(|e| json_err(&e))?;
         let mut w = WireWriter::with_capacity(body.len().saturating_add(48));
-        w.write_raw(&MAGIC_MANIFEST_V2);
+        w.write_raw(if self.counts.kept_callsets > 0 {
+            &MAGIC_MANIFEST_V3
+        } else {
+            &MAGIC_MANIFEST_V2
+        });
         w.write_u64(self.seq.0);
         w.write_u16(self.epoch.0);
         w.write_u16(0);
@@ -485,9 +503,9 @@ impl ManifestSnapshot {
         verify_crc32(framed, tail.read_u32()?)?;
         let mut cur = WireCursor::new(framed);
         let magic = cur.read_array::<8>()?;
-        if magic != MAGIC_MANIFEST_V1 && magic != MAGIC_MANIFEST_V2 {
+        if ![MAGIC_MANIFEST_V1, MAGIC_MANIFEST_V2, MAGIC_MANIFEST_V3].contains(&magic) {
             return Err(CoreError::InvalidMagic {
-                expected: MAGIC_MANIFEST_V2,
+                expected: MAGIC_MANIFEST_V3,
                 actual: magic,
             });
         }

@@ -144,6 +144,59 @@ impl Client {
         }
     }
 
+    /// One random operation on the stored callsets of one slot.
+    async fn version_step(
+        &mut self,
+        rng: &mut fastrand::Rng,
+        model: &Model,
+        new_id: u64,
+    ) -> std::result::Result<(), CoreError> {
+        let known: Vec<_> = self.engine.callsets().map(|(_, d)| d.clone()).collect();
+        if known.is_empty() {
+            return Ok(());
+        }
+        let desc = &known[rng.usize(0..known.len())];
+        let id = desc.callset_id.0;
+        let changes = match (rng.u32(0..3), desc.status) {
+            (0, _) => {
+                self.engine.keep_callset(&sub(new_id, desc.subject)).await?;
+                vec![(new_id, Told::Absent)]
+            }
+            (1, CallsetStatus::Active) => {
+                model.lock().unwrap().insert(id, Told::Unknown);
+                self.engine.set_aside_callset(desc.callset_id).await?;
+                vec![(id, Told::Absent)]
+            }
+            (1, CallsetStatus::Kept) => {
+                let rivals = known
+                    .iter()
+                    .filter(|d| d.subject == desc.subject && d.status == CallsetStatus::Active);
+                let mut changes: Vec<_> = rivals.map(|d| (d.callset_id.0, Told::Absent)).collect();
+                changes.push((id, Told::Present));
+                for (id, _) in &changes {
+                    model.lock().unwrap().insert(*id, Told::Unknown);
+                }
+                self.engine.use_callset(&sub(id, desc.subject)).await?;
+                changes
+            }
+            (_, CallsetStatus::Kept) => {
+                self.engine.purge_callset(desc.callset_id).await?;
+                // Its commit contains everything before it.
+                self.flushed(model);
+                vec![(id, Told::Absent)]
+            }
+            _ => Vec::new(),
+        };
+        for (id, told) in changes {
+            if self.durable {
+                Self::note(model, id, told, true);
+            } else {
+                self.pending.push((id, told));
+            }
+        }
+        Ok(())
+    }
+
     /// One random operation. Returns the number of conflicts (0 or 1).
     async fn step(
         &mut self,
@@ -155,7 +208,7 @@ impl Client {
         let stripe = rng.u32(0..2);
         let active = active_ids(&self.engine);
         let force = CompactionOptions { force: true };
-        let result: std::result::Result<(), CoreError> = match rng.u32(0..20) {
+        let result: std::result::Result<(), CoreError> = match rng.u32(0..24) {
             0..=9 => {
                 let s = sub(new_id, subj(stripe, new_id as u16));
                 Self::note(model, new_id, Told::Present, false);
@@ -204,6 +257,7 @@ impl Client {
                 self.pending.clear();
                 Ok(())
             }
+            20..=23 => self.version_step(rng, model, new_id).await,
             _ => {
                 let r = self.engine.flush().await.map(|_| ());
                 if r.is_ok() {
@@ -233,6 +287,13 @@ impl Client {
         };
         assert_eq!(ac(&self.engine), active.len() as u64, "{at}");
         for id in active {
+            // The other engine erased another capsule of the same pack.
+            if may_be_outdated
+                && let Err(error) = self.engine.read_callset_capsule(CallsetId(id)).await
+                && is_outdated(&error)
+            {
+                return;
+            }
             assert_capsule(&self.engine, id).await;
         }
     }

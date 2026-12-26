@@ -19,15 +19,27 @@ use crate::manifest::{CallsetDescriptor, HeaderTemplateEntry, INGEST_RULES_VERSI
 use crate::memwal::{CATALOG_WINDOW, CallsetRegistration, RetireReason, WalRecord, WalShardKey};
 use crate::model::{CallsetStatus, CallsetSubmission, IngestReceipt};
 
-/// State needed to undo one failed callset registration.
-struct IngestUndo {
+/// State needed to undo one failed change of a callset slot.
+pub(crate) struct SlotUndo {
     first_lsn: u64,
     packs: PackMark,
     stripe: SubjectStripeId,
     vector: Option<StripeMvccVector>,
-    callset_id: CallsetId,
-    replaced: Option<CallsetDescriptor>,
+    /// Callset that the change registers.
+    new: Option<CallsetId>,
+    /// Changed callsets as they were.
+    before: Vec<CallsetDescriptor>,
     header: Option<([u8; 32], Option<HeaderTemplateEntry>)>,
+}
+
+/// What registering a callset does to its slot.
+#[derive(Default)]
+pub(crate) struct SlotChange {
+    /// The callset is stored beside the current one, if there is one.
+    pub(crate) kept: bool,
+    pub(crate) replaced: Option<CallsetDescriptor>,
+    pub(crate) retracted: FactRecords,
+    pub(crate) added: FactRecords,
 }
 
 impl WarptileEngine {
@@ -98,8 +110,12 @@ impl WarptileEngine {
         };
         let facts = derive_callset_facts(&submission, self.staged.policy.min_dp)?;
         let (retracted, added) = encode_fact_changes(&hidden, &facts)?;
-        self.register_atomically(&submission, None, retracted, added)
-            .await
+        let change = SlotChange {
+            retracted,
+            added,
+            ..SlotChange::default()
+        };
+        self.register_atomically(&submission, change).await
     }
 
     /// Atomically replaces an active `v1` callset with `v2` for the same `(subject, modality,
@@ -138,57 +154,76 @@ impl WarptileEngine {
         let slot = SlotKind::of(old.partition);
         let old_facts = self.collect_slot_facts(stripe, old.subject, old.modality, slot)?;
         let new_facts = derive_callset_facts(&new_submission, self.staged.policy.min_dp)?;
-        let (retract_records, add_records) = encode_fact_changes(&old_facts, &new_facts)?;
-
-        self.register_atomically(&new_submission, Some(old), retract_records, add_records)
-            .await
+        let (retracted, added) = encode_fact_changes(&old_facts, &new_facts)?;
+        let change = SlotChange {
+            kept: false,
+            replaced: Some(old),
+            retracted,
+            added,
+        };
+        self.register_atomically(&new_submission, change).await
     }
 
-    /// Registers `submission` (retiring `replaced`), appends its capsule and fact deltas, and makes
-    /// everything durable. On error the engine is left exactly as it was before the call.
-    async fn register_atomically(
-        &mut self,
-        submission: &CallsetSubmission,
-        replaced: Option<CallsetDescriptor>,
-        retracted: Vec<(WindowId, WalRecord)>,
-        added: Vec<(WindowId, WalRecord)>,
-    ) -> Result<IngestReceipt, CoreError> {
-        let stripe = submission.subject.stripe_id()?;
-        let undo = IngestUndo {
+    /// State before a change of `stripe` that registers `new` and changes the callsets `before`.
+    pub(crate) fn slot_undo(
+        &self,
+        stripe: SubjectStripeId,
+        new: Option<&CallsetSubmission>,
+        before: Vec<CallsetDescriptor>,
+    ) -> SlotUndo {
+        let header = new.and_then(|n| n.header_template_sha256);
+        SlotUndo {
             first_lsn: self.wal.last_lsn().saturating_add(1),
             packs: self.packs.mark(),
             stripe,
             vector: self.vectors.get(&stripe).cloned(),
-            callset_id: submission.callset_id,
-            replaced: replaced.clone(),
-            header: submission
-                .header_template_sha256
-                .map(|sha| (sha, self.staged.header_templates.get(&sha).copied())),
-        };
-        let result = self
-            .register_and_persist(submission, replaced, retracted, added)
-            .await;
-        match result {
-            Ok(receipt) => {
-                // The ingest is already acknowledged. If compaction fails now, the next mutation
-                // retries it first and reports the error.
-                let _ = self.relieve_backpressure().await;
-                Ok(receipt)
-            }
-            Err(e) => {
-                self.undo_registration(undo);
-                Err(e)
-            }
+            new: new.map(|n| n.callset_id),
+            before,
+            header: header.map(|sha| (sha, self.staged.header_templates.get(&sha).copied())),
         }
+    }
+
+    /// Registers `submission`, appends its capsule and the changes of facts, and makes everything
+    /// durable. On error the engine is left exactly as it was before the call.
+    pub(crate) async fn register_atomically(
+        &mut self,
+        submission: &CallsetSubmission,
+        change: SlotChange,
+    ) -> Result<IngestReceipt, CoreError> {
+        let stripe = submission.subject.stripe_id()?;
+        let before = change.replaced.iter().cloned().collect();
+        let undo = self.slot_undo(stripe, Some(submission), before);
+        let result = self.register_and_persist(submission, change).await;
+        self.settle(result, undo).await
+    }
+
+    /// Ends a change of a slot: undoes it if it failed.
+    pub(crate) async fn settle<T>(
+        &mut self,
+        result: Result<T, CoreError>,
+        undo: SlotUndo,
+    ) -> Result<T, CoreError> {
+        if result.is_ok() {
+            // The change is already acknowledged. If compaction fails now, the next mutation
+            // retries it first and reports the error.
+            let _ = self.relieve_backpressure().await;
+        } else {
+            self.undo_slot_change(undo);
+        }
+        result
     }
 
     async fn register_and_persist(
         &mut self,
         submission: &CallsetSubmission,
-        replaced: Option<CallsetDescriptor>,
-        retracted: Vec<(WindowId, WalRecord)>,
-        added: Vec<(WindowId, WalRecord)>,
+        change: SlotChange,
     ) -> Result<IngestReceipt, CoreError> {
+        let SlotChange {
+            kept,
+            replaced,
+            retracted,
+            added,
+        } = change;
         let stripe = submission.subject.stripe_id()?;
         let catalog_shard = WalShardKey {
             window: CATALOG_WINDOW,
@@ -220,7 +255,11 @@ impl WarptileEngine {
                 modality: submission.modality,
                 partition: submission.partition,
                 location,
-                status: CallsetStatus::Active,
+                status: if kept {
+                    CallsetStatus::Kept
+                } else {
+                    CallsetStatus::Active
+                },
                 header_template_sha256: submission.header_template_sha256,
                 ingest_rules: INGEST_RULES_VERSION,
             },
@@ -238,6 +277,7 @@ impl WarptileEngine {
                 header_template_sha256: submission.header_template_sha256,
                 ingest_rules: INGEST_RULES_VERSION,
                 unsealed_capsule,
+                kept,
             }),
         );
         if let Some(desc) = &sealed {
@@ -248,12 +288,17 @@ impl WarptileEngine {
         }
         let retracted_events = self.append_wal_records(stripe, retracted)?;
         let added_events = self.append_wal_records(stripe, added)?;
-        self.activate_subject_slot(
-            stripe,
-            submission.subject,
-            submission.modality,
-            submission.partition,
-        );
+        if kept {
+            // The stripe needs a vector to be compacted, which is what empties its log.
+            self.vector_of(stripe);
+        } else {
+            self.activate_subject_slot(
+                stripe,
+                submission.subject,
+                submission.modality,
+                submission.partition,
+            );
+        }
         if self.config.durable_wal {
             self.persist_wal().await?;
         }
@@ -273,7 +318,7 @@ impl WarptileEngine {
         })
     }
 
-    fn undo_registration(&mut self, undo: IngestUndo) {
+    fn undo_slot_change(&mut self, undo: SlotUndo) {
         self.wal.truncate_from(undo.first_lsn);
         if let Some(open) = self.packs.open_builder()
             && open.is_full()
@@ -283,8 +328,10 @@ impl WarptileEngine {
             self.partitions.blob_packs.remove(&pack_id);
         }
         self.packs.rollback_to(undo.packs);
-        self.partitions.remove_callset(undo.callset_id);
-        if let Some(old) = undo.replaced {
+        if let Some(new) = undo.new {
+            self.partitions.remove_callset(new);
+        }
+        for old in undo.before {
             self.partitions
                 .upsert_callset(old, &mut self.dirty_partitions);
         }
@@ -319,6 +366,16 @@ impl WarptileEngine {
             .cloned()
             .ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
         ensure_active_callset(&desc)?;
+        self.retire_active(&desc, CallsetStatus::Deleted, RetireReason::Deleted)
+    }
+
+    /// Ends the contribution of an active callset. A germline callset only loses its active bit.
+    pub(crate) fn retire_active(
+        &mut self,
+        desc: &CallsetDescriptor,
+        status: CallsetStatus,
+        reason: RetireReason,
+    ) -> Result<(), CoreError> {
         let stripe = desc.subject.stripe_id()?;
         let local = desc.subject.local_id();
         let slot = SlotKind::of(desc.partition);
@@ -330,10 +387,10 @@ impl WarptileEngine {
             )?,
         };
 
-        let mut deleted = desc.clone();
-        deleted.status = CallsetStatus::Deleted;
+        let mut retired = desc.clone();
+        retired.status = status;
         self.partitions
-            .upsert_callset(deleted, &mut self.dirty_partitions);
+            .upsert_callset(retired, &mut self.dirty_partitions);
 
         let catalog_shard = WalShardKey {
             window: CATALOG_WINDOW,
@@ -342,8 +399,8 @@ impl WarptileEngine {
         self.wal.append(
             catalog_shard,
             WalRecord::RetireCallset {
-                callset_id: callset,
-                reason: RetireReason::Deleted,
+                callset_id: desc.callset_id,
+                reason,
             },
         );
         self.append_wal_records(stripe, retract_records)?;
@@ -417,7 +474,7 @@ impl WarptileEngine {
         cryptor.encrypt_with_aad(subject, raw, &callset_id.0.to_le_bytes())
     }
 
-    fn ensure_not_shredded(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
+    pub(crate) fn ensure_not_shredded(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
         if self.staged.shredded_subjects.contains(&subject)
             || self
                 .cryptor
@@ -429,7 +486,7 @@ impl WarptileEngine {
         Ok(())
     }
 
-    fn ensure_fresh_callset_id(&self, callset_id: CallsetId) -> Result<(), CoreError> {
+    pub(crate) fn ensure_fresh_callset_id(&self, callset_id: CallsetId) -> Result<(), CoreError> {
         if self.partitions.callsets.contains_key(&callset_id) {
             return Err(CoreError::Storage(format!(
                 "callset {} is already registered",
@@ -477,7 +534,15 @@ impl WarptileEngine {
             });
     }
 
-    fn activate_subject_slot(
+    fn vector_of(&mut self, stripe: SubjectStripeId) -> &mut StripeMvccVector {
+        self.dirty_vectors.insert(stripe);
+        self.dirty_partitions.touched_stripes.insert(stripe);
+        self.vectors
+            .entry(stripe)
+            .or_insert_with(|| StripeMvccVector::new(stripe))
+    }
+
+    pub(crate) fn activate_subject_slot(
         &mut self,
         stripe: SubjectStripeId,
         subject: GlobalSubjectId,
@@ -485,10 +550,7 @@ impl WarptileEngine {
         partition: PartitionKind,
     ) {
         let local = subject.local_id();
-        let vector = self
-            .vectors
-            .entry(stripe)
-            .or_insert_with(|| StripeMvccVector::new(stripe));
+        let vector = self.vector_of(stripe);
         vector.untombstone(local);
         match partition {
             PartitionKind::GermlineDiploid => vector.activate(local, modality),
@@ -496,11 +558,9 @@ impl WarptileEngine {
                 vector.register_subject(local);
             }
         }
-        self.dirty_vectors.insert(stripe);
-        self.dirty_partitions.touched_stripes.insert(stripe);
     }
 
-    fn append_wal_records(
+    pub(crate) fn append_wal_records(
         &mut self,
         stripe: SubjectStripeId,
         records: Vec<(WindowId, WalRecord)>,
@@ -513,10 +573,10 @@ impl WarptileEngine {
     }
 }
 
-type FactRecords = Vec<(WindowId, WalRecord)>;
+pub(crate) type FactRecords = Vec<(WindowId, WalRecord)>;
 
 /// Records that retract what only `old` has, and those that add what only `new` has.
-fn encode_fact_changes(
+pub(crate) fn encode_fact_changes(
     old: &BTreeSet<WindowFact>,
     new: &BTreeSet<WindowFact>,
 ) -> Result<(FactRecords, FactRecords), CoreError> {
@@ -528,11 +588,11 @@ fn encode_fact_changes(
     ))
 }
 
-fn ensure_active_callset(desc: &CallsetDescriptor) -> Result<(), CoreError> {
+pub(crate) fn ensure_active_callset(desc: &CallsetDescriptor) -> Result<(), CoreError> {
     match desc.status {
         CallsetStatus::Active => Ok(()),
         CallsetStatus::Shredded => Err(CoreError::CryptoShredded(desc.subject)),
-        CallsetStatus::Deleted | CallsetStatus::Replaced { .. } => {
+        CallsetStatus::Deleted | CallsetStatus::Kept | CallsetStatus::Replaced { .. } => {
             Err(CoreError::Storage(format!(
                 "callset {} is not active ({:?})",
                 desc.callset_id.0, desc.status

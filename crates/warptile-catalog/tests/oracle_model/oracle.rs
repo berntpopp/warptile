@@ -122,6 +122,10 @@ pub struct OracleCallsetMeta {
     pub partition: PartitionKind,
     pub capsule_bytes: Vec<u8>,
     pub status: CallsetStatus,
+    /// What was submitted, from which the callset can become the current one again.
+    pub submission: CallsetSubmission,
+    /// The capsule was erased.
+    pub purged: bool,
 }
 
 /// Scalar per-stripe registration, tombstone, and generation tracking.
@@ -240,7 +244,7 @@ impl ReferenceOracle {
         self.install_callset(new_sub);
     }
 
-    fn install_callset(&mut self, sub: &CallsetSubmission) {
+    pub(super) fn install_callset(&mut self, sub: &CallsetSubmission) {
         let stripe = sub.subject.stripe_id().unwrap();
         let local = sub.subject.local_id();
         let meta = self.stripes.entry(stripe).or_default();
@@ -255,6 +259,8 @@ impl ReferenceOracle {
                 partition: sub.partition,
                 capsule_bytes: sub.capsule_bytes.clone(),
                 status: CallsetStatus::Active,
+                submission: sub.clone(),
+                purged: false,
             },
         );
 
@@ -273,8 +279,13 @@ impl ReferenceOracle {
 
     /// Retracts an active callset and tombstones the subject if no active callsets remain.
     pub fn delete_callset(&mut self, callset_id: CallsetId) {
+        self.retire_callset(callset_id, CallsetStatus::Deleted);
+    }
+
+    /// Removes the genotypes of an active callset, which gets `status`.
+    pub fn retire_callset(&mut self, callset_id: CallsetId, status: CallsetStatus) {
         let meta = self.callsets.get_mut(&callset_id).unwrap();
-        meta.status = CallsetStatus::Deleted;
+        meta.status = status;
         let subject = meta.subject;
         let modality = meta.modality;
         let partition = meta.partition;

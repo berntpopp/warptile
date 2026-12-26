@@ -163,7 +163,14 @@ struct Client {
     told: BTreeMap<u64, Told>,
     /// Outcome of the shred of callset 5: not called, failed, or acknowledged.
     shred: Option<bool>,
+    /// Outcome of erasing the stored version [`VERSION`]: not called, failed, or acknowledged.
+    purge: Option<bool>,
+    /// Exactly one of callset 6 and [`VERSION`] is the current one, whichever calls failed.
+    one_current: bool,
 }
+
+/// Second callset of the slot of callset 6.
+const VERSION: u64 = 140;
 
 impl Client {
     fn note(&mut self, ids: &[u64], ok: bool, then: Told) {
@@ -184,6 +191,13 @@ impl Client {
             }
         }
         assert_eq!(ac(engine), active, "{at}: AC vs active callsets");
+        if self.one_current {
+            let current = [6, VERSION].map(|id| {
+                let desc = engine.callset(CallsetId(id));
+                desc.is_some_and(|d| d.status == CallsetStatus::Active)
+            });
+            assert!(current[0] != current[1], "{at}: one current callset");
+        }
         for (&id, &told) in &self.told {
             let is_active = engine
                 .callset(CallsetId(id))
@@ -251,6 +265,48 @@ async fn ingest_with_retry(e: &mut WarptileEngine, id: u64) -> std::result::Resu
     e.ingest_callset(sub(id, subject_of(id))).await.map(|_| ())
 }
 
+/// Stores a second version of callset 6, uses it, sets it aside, uses the first one, erases it.
+async fn version_step(
+    e: &mut WarptileEngine,
+    client: &mut Client,
+    step: u64,
+) -> std::result::Result<(), CoreError> {
+    let mut first = sub(6, subject_of(6));
+    let mut version = sub(VERSION, subject_of(6));
+    match step {
+        12 => {
+            client.one_current = true;
+            let r = e.keep_callset(&version).await.map(|_| ());
+            client.note(&[VERSION], true, Told::Absent);
+            r
+        }
+        13 | 15 => {
+            let (new, old) = if step == 13 {
+                (&mut version, 6)
+            } else {
+                (&mut first, VERSION)
+            };
+            new.capsule_bytes.clear();
+            let r = e.use_callset(new).await.map(|_| ());
+            client.note(&[new.callset_id.0], r.is_ok(), Told::Present);
+            client.note(&[old], r.is_ok(), Told::Absent);
+            client.one_current |= r.is_ok();
+            r
+        }
+        14 => {
+            client.one_current = false;
+            let r = e.set_aside_callset(CallsetId(VERSION)).await;
+            client.note(&[VERSION], r.is_ok(), Told::Absent);
+            r
+        }
+        _ => {
+            let r = e.purge_callset(CallsetId(VERSION)).await.map(|_| ());
+            client.purge = Some(r.is_ok());
+            r
+        }
+    }
+}
+
 /// Runs every kind of mutation, recording what was acknowledged.
 async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy) {
     const FORCE: CompactionOptions = CompactionOptions { force: true };
@@ -258,7 +314,7 @@ async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy
     let Ok(mut e) = open(Arc::clone(store), s).await else {
         return;
     };
-    for step in 0..12 {
+    for step in 0..17 {
         let result = match step {
             // Fills and seals pack 0, then opens pack 1.
             0..=3 => {
@@ -306,7 +362,8 @@ async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy
                 client.note(&[5], r.is_ok(), Told::Absent);
                 r.map(|_| ())
             }
-            _ => e.gc_unreferenced_objects().await.map(|_| ()),
+            11 => e.gc_unreferenced_objects().await.map(|_| ()),
+            _ => version_step(&mut e, client, step).await,
         };
         if let Err(error) = result {
             recover(&mut e, &error, store, s).await;
@@ -356,6 +413,10 @@ async fn run_case(base: &InMemory, s: CasStrategy, fault: Fault, at: u64) -> u64
         erasure::assert_erased(&dump(&inner).await, victim(), 5, "XXY");
     }
 
+    if client.purge == Some(true) {
+        erasure::assert_capsule_erased(&dump(&inner).await, VERSION);
+    }
+
     // Writing on must work, and must not surface damage that recovery left behind.
     e.ingest_callset(sub(500, subj(0, 500))).await.unwrap();
     client.note(&[500], true, Told::Present);
@@ -363,6 +424,13 @@ async fn run_case(base: &InMemory, s: CasStrategy, fault: Fault, at: u64) -> u64
         e.shred_and_scrub_subject(victim()).await.unwrap();
         client.note(&[5], true, Told::Absent);
         erasure::assert_erased(&dump(&inner).await, victim(), 5, "XXY");
+    }
+    if client.purge == Some(false)
+        && e.callset(CallsetId(VERSION))
+            .is_some_and(|d| d.status != CallsetStatus::Active)
+    {
+        e.purge_callset(CallsetId(VERSION)).await.unwrap();
+        erasure::assert_capsule_erased(&dump(&inner).await, VERSION);
     }
     for stripe in [0, 1] {
         e.compact_stripe(SubjectStripeId(stripe), CompactionOptions { force: true })

@@ -519,6 +519,13 @@ impl WarptileEngine {
             committed_seq: Some(self.committed.seq),
             active_callsets: pcounts.active_callsets,
             total_callsets: pcounts.total_callsets,
+            set_aside_callsets: count(
+                self.partitions
+                    .callsets
+                    .values()
+                    .filter(|c| c.status.is_set_aside() && c.location.is_some())
+                    .count(),
+            ),
             sealed_packs: count(self.packs.descriptors().len()),
             open_pack_capsules: count(self.packs.open_capsule_count()),
             wal_entries: count(self.wal.len()),

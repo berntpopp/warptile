@@ -49,6 +49,7 @@ mod engine_rewrite;
 mod engine_scrub;
 mod engine_shred;
 mod engine_summary;
+mod engine_versions;
 mod engine_writer;
 pub mod facts;
 mod facts_differ;
@@ -122,6 +123,7 @@ pub use engine_bulk::{
 };
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
+pub use engine_versions::UseReceipt;
 pub use facts::{
     BandFact, CallFact, CoverFact, Fact, OwnFact, PhaseFact, PhaseKind, PloidyFact, SlotKind,
     StarFact, WindowFact, WitnessFact, allele_graph_snarl_node, allele_linear_locus,
@@ -143,7 +145,7 @@ pub use memwal::{
     CATALOG_WINDOW, CallsetRegistration, MemWalView, RetireReason, ShardedMemWal,
     WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalSegmentRef, WalShardKey,
 };
-pub use memwal_segment::MAGIC_WAL_V2;
+pub use memwal_segment::{MAGIC_WAL_V2, MAGIC_WAL_V3};
 pub use model::{
     AllelePlane, CONSEQUENCE_CLASS_COUNT, CallsetStatus, CallsetSubmission, CarrierCall,
     ConsequenceClass, ConsequenceSet, EngineSummary, IngestReceipt, LocusQuery, LocusQueryResult,

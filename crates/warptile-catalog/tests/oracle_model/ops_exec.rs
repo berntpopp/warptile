@@ -284,7 +284,7 @@ async fn exec_ingest_or_replace(
     }
 }
 
-const fn alloc_callset_id(next: &mut u64) -> CallsetId {
+pub const fn alloc_callset_id(next: &mut u64) -> CallsetId {
     let id = *next;
     *next += 1;
     CallsetId(id)
@@ -303,7 +303,7 @@ const fn span_bounds(span_kind: u8) -> (u32, u32) {
     }
 }
 
-fn build_germline_submission(
+pub fn build_germline_submission(
     callset_id: CallsetId,
     subject: GlobalSubjectId,
     modality: ModalitySlot,
@@ -411,7 +411,7 @@ fn build_germline_submission(
     sub
 }
 
-fn build_somatic_submission(
+pub fn build_somatic_submission(
     callset_id: CallsetId,
     subject: GlobalSubjectId,
     modality: ModalitySlot,
