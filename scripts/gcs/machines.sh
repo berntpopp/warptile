@@ -99,6 +99,9 @@ add a $bucket 1
 test "$(visible reader $bucket 1 1.vcf)" = 1
 refused "does not have the sample names" on reader $bucket samples
 refused "does not have the sample names" add reader $bucket 2
+# While another command has the files of this machine, "no names" must not look like "nobody".
+refused "being changed right now" flock "$work/reader/warptile_meta/.files.lock" \
+  "$warptile" samples --store $bucket --local-state-dir "$work/reader"
 test "$(visible a $bucket 1 1.vcf 2.vcf)" = 1
 cp -r "$work/a" "$work/b"
 add b $bucket 2

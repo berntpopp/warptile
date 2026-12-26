@@ -335,7 +335,7 @@ pub async fn before_reading(access: &StoreAccessArgs) -> Result<Reading, CoreErr
             && are_known(&meta_root, &name_files(&meta_root)?, &record.names)?;
         if !is_unchanged {
             let Some(_lock) = try_lock_files(&meta_root)? else {
-                if is_latest {
+                if is_latest && record.names_id == head.names.id {
                     // A command on this machine has just published them.
                     return Ok(shared(objects, head, None));
                 }
