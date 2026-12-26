@@ -506,3 +506,102 @@ fn an_interrupted_erasure_of_a_version_is_finished() {
         }
     }
 }
+
+/// A `gVCF` of a man: reference blocks, a deletion with `*` below it, hemizygous and mitochondrial
+/// calls.
+fn gvcf(shift: u32) -> String {
+    let at = |pos: u32| pos + shift;
+    let mut out = format!(
+        "{HEADER}##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n##contig=<ID=chrM,length=16569>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tann\n"
+    );
+    for (contig, pos, alleles, info, call) in [
+        ("chr1", 100, "A\t<NON_REF>", "END=190", "0/0:60:30"),
+        ("chr1", 200, "ACGT\tA,<NON_REF>", ".", "0/1:50:30"),
+        ("chr1", 202, "G\t*,T,<NON_REF>", ".", "1/2:50:30"),
+        ("chr1", 300 + shift, "C\tT,<NON_REF>", ".", "1|1:9:4"),
+        ("chrX", at(50_000_000), "C\tT,<NON_REF>", ".", "1:50:15"),
+        (
+            "chrX",
+            60_000_000,
+            "C\t<NON_REF>",
+            "END=60000090",
+            "0:50:15",
+        ),
+        ("chrM", at(3_000), "C\tT,<NON_REF>", ".", "0/1:50:900"),
+    ] {
+        let _ = writeln!(
+            out,
+            "{contig}\t{pos}\t.\t{alleles}\t.\tPASS\t{info}\tGT:GQ:DP\t{call}"
+        );
+    }
+    out
+}
+
+#[test]
+fn name_sex_and_coverage_stay_with_the_person_and_blocks_with_the_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    fs::write(path("map.tsv"), "sample\tsubject_id\tsex\nann\t5\tM\n").unwrap();
+    fs::write(path("a.g.vcf"), gvcf(0)).unwrap();
+    fs::write(path("b.g.vcf"), gvcf(7)).unwrap();
+    fs::write(
+        path("depth.bed"),
+        "chr1\t0\t1000\t30\nchrX\t0\t70000000\t15\n",
+    )
+    .unwrap();
+    let run = |store: &str, command: &str, args: &[&str]| {
+        let uri = format!("file://{}", path(store));
+        let state = path(&format!("{store}-state"));
+        let access = ["--plaintext", "--store", &uri, "--local-state-dir", &state];
+        let out = common::warptile(&[&[command], &access[..], args].concat());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command} {args:?}: {error}");
+    };
+    let answers = |store: &str| {
+        let out = path("out");
+        let mut text = String::new();
+        run(store, "export", &["--format", "vcf", "--output", &out]);
+        text += &fs::read_to_string(&out).unwrap();
+        for contig in ["chr1", "chrX", "chrM"] {
+            run(
+                store,
+                "query",
+                &["--mode", "summary", "--contig", contig, "--out", &out],
+            );
+            text += &fs::read_to_string(&out).unwrap();
+        }
+        run(store, "coverage", &["--out", &out]);
+        text + &fs::read_to_string(&out).unwrap()
+    };
+    let map = path("map.tsv");
+    let ingest = |store: &str, file: &str, more: &[&str]| {
+        let file = path(file);
+        run(
+            store,
+            "ingest",
+            &[&["--input", &file, "--samples", &map], more].concat(),
+        );
+    };
+    let depth = path("depth.bed");
+    let mut want = Vec::new();
+    for (store, file) in [("a", "a.g.vcf"), ("b", "b.g.vcf")] {
+        run(store, "init", &[]);
+        ingest(store, file, &[]);
+        run(store, "coverage", &["--input", &depth, "--sample", "ann"]);
+        want.push(answers(store));
+    }
+    assert_ne!(want[0], want[1]);
+    run("both", "init", &[]);
+    ingest("both", "a.g.vcf", &[]);
+    run("both", "coverage", &["--input", &depth, "--sample", "ann"]);
+    ingest("both", "b.g.vcf", &["--keep-current"]);
+    assert_eq!(answers("both"), want[0]);
+    run("both", "callsets", &["--use", "2"]);
+    assert_eq!(answers("both"), want[1]);
+    // Without any current callset, the person is still known.
+    run("both", "callsets", &["--set-aside", "2"]);
+    run("both", "compact", &["--force"]);
+    run("both", "callsets", &["--use", "1"]);
+    assert_eq!(answers("both"), want[0]);
+}
