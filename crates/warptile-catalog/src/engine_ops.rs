@@ -38,6 +38,8 @@ pub(crate) struct SlotChange {
     /// The callset is stored beside the current one, if there is one.
     pub(crate) kept: bool,
     pub(crate) replaced: Option<CallsetDescriptor>,
+    /// Capsule for the replaced callset, if it has none and is to be usable later.
+    pub(crate) aside: Option<Vec<u8>>,
     pub(crate) retracted: FactRecords,
     pub(crate) added: FactRecords,
 }
@@ -131,6 +133,21 @@ impl WarptileEngine {
         old_callset: CallsetId,
         new_submission: CallsetSubmission,
     ) -> Result<IngestReceipt, CoreError> {
+        self.replace_with_capsule(old_callset, new_submission, None)
+            .await
+    }
+
+    /// Like [`Self::replace_callset`]. An old callset without a capsule gets `aside`, see
+    /// [`Self::use_callset_facts`]. The new one must then come without a capsule.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::replace_callset`].
+    pub async fn replace_with_capsule(
+        &mut self,
+        old_callset: CallsetId,
+        new_submission: CallsetSubmission,
+        aside: Option<Vec<u8>>,
+    ) -> Result<IngestReceipt, CoreError> {
         self.prepare_mutation().await?;
         let old = self
             .partitions
@@ -158,6 +175,7 @@ impl WarptileEngine {
         let change = SlotChange {
             kept: false,
             replaced: Some(old),
+            aside,
             retracted,
             added,
         };
@@ -221,6 +239,7 @@ impl WarptileEngine {
         let SlotChange {
             kept,
             replaced,
+            aside,
             retracted,
             added,
         } = change;
@@ -230,13 +249,21 @@ impl WarptileEngine {
             stripe,
         };
         let callset_id = submission.callset_id;
-        let (location, sealed, unsealed_capsule) = self
+        if aside.is_some() && !submission.capsule_bytes.is_empty() {
+            return Err(CoreError::Codec(
+                "only one of the two callsets can get a capsule".to_owned(),
+            ));
+        }
+        let (location, mut sealed, unsealed_capsule) = self
             .append_or_skip_capsule(callset_id, submission.subject, &submission.capsule_bytes)
             .await?;
         self.record_header_template(callset_id, submission.header_template_sha256);
 
         let retired_id = replaced.as_ref().map(|old| old.callset_id);
         if let Some(mut old) = replaced {
+            if aside.is_some() {
+                sealed = self.secure_capsule(&mut old, aside.as_deref()).await?;
+            }
             self.wal.append(
                 catalog_shard,
                 WalRecord::RetireCallset {
@@ -280,12 +307,7 @@ impl WarptileEngine {
                 kept,
             }),
         );
-        if let Some(desc) = &sealed {
-            self.wal
-                .append(catalog_shard, WalRecord::SealPack(desc.clone()));
-            self.partitions
-                .insert_pack(desc.clone(), &mut self.dirty_partitions);
-        }
+        self.log_sealed_pack(catalog_shard, sealed.as_ref());
         let retracted_events = self.append_wal_records(stripe, retracted)?;
         let added_events = self.append_wal_records(stripe, added)?;
         if kept {
@@ -305,8 +327,7 @@ impl WarptileEngine {
 
         let sealed_pack = sealed.map(|desc| {
             let pack_id = desc.pack_id;
-            self.packs.commit_staged_seal(desc);
-            self.wal.clear_sealed_capsule_journals(pack_id);
+            self.commit_sealed_pack(desc);
             pack_id
         });
         Ok(IngestReceipt {
@@ -427,7 +448,7 @@ impl WarptileEngine {
 
     /// Appends the capsule to the open pack. If that fills the pack, a sealed copy is uploaded and
     /// its descriptor returned; otherwise the bytes are returned for the `MemWAL` journal.
-    async fn append_or_skip_capsule(
+    pub(crate) async fn append_or_skip_capsule(
         &mut self,
         callset_id: CallsetId,
         subject: GlobalSubjectId,

@@ -17,6 +17,7 @@ use object_store::path::Path;
 use warptile_core::CoreError;
 use warptile_core::wire::{MAGIC_WAL_V1, WireCursor, WireWriter, verify_crc32};
 
+use crate::engine_capsules::CapsuleAttachment;
 use crate::frame::{
     MAX_CONCURRENT_IO, fresh_object_uid, json_err, len_u32, len_u64, put_create_bytes, run_bounded,
     store_err, to_usize,
@@ -264,7 +265,7 @@ fn segment_key(prefix: &str, stem: &str) -> Result<String, CoreError> {
 fn needs_v3(record: &WalRecord) -> bool {
     match record {
         WalRecord::RegisterCallset(reg) => reg.kept,
-        WalRecord::UseCallset { .. } => true,
+        WalRecord::UseCallset { .. } | WalRecord::AttachCapsule(_) => true,
         WalRecord::RetireCallset { reason, .. } => *reason == RetireReason::SetAside,
         _ => false,
     }
@@ -284,20 +285,32 @@ fn read_magic(cur: &mut WireCursor<'_>) -> Result<bool, CoreError> {
 
 /// Splits the raw capsule journal out of `entry` so that it is not serialized as JSON.
 fn split_capsule(entry: &WalEntry) -> (Cow<'_, WalEntry>, Option<&[u8]>) {
-    if let WalRecord::RegisterCallset(reg) = &entry.record
-        && let Some(capsule) = &reg.unsealed_capsule
-    {
-        let meta = WalEntry {
-            lsn: entry.lsn,
-            shard: entry.shard,
-            record: WalRecord::RegisterCallset(CallsetRegistration {
+    let split = match &entry.record {
+        WalRecord::RegisterCallset(reg) => reg.unsealed_capsule.as_ref().map(|capsule| {
+            let reg = CallsetRegistration {
                 unsealed_capsule: None,
                 ..*reg
-            }),
-        };
-        return (Cow::Owned(meta), Some(capsule));
-    }
-    (Cow::Borrowed(entry), None)
+            };
+            (WalRecord::RegisterCallset(reg), capsule)
+        }),
+        WalRecord::AttachCapsule(attached) => attached.unsealed_capsule.as_ref().map(|capsule| {
+            let attached = CapsuleAttachment {
+                unsealed_capsule: None,
+                ..*attached
+            };
+            (WalRecord::AttachCapsule(attached), capsule)
+        }),
+        _ => None,
+    };
+    let Some((record, capsule)) = split else {
+        return (Cow::Borrowed(entry), None);
+    };
+    let meta = WalEntry {
+        lsn: entry.lsn,
+        shard: entry.shard,
+        record,
+    };
+    (Cow::Owned(meta), Some(capsule))
 }
 
 /// Encodes `entries` (LSN-ordered) as a CRC32-framed [`MAGIC_WAL_V2`] or [`MAGIC_WAL_V3`] segment.
@@ -401,13 +414,12 @@ impl<'a> BodyReader<'a> {
         let mut entry: WalEntry = serde_json::from_slice(&json).map_err(|e| json_err(&e))?;
         let [has_capsule] = self.read_exact()?;
         if has_capsule != 0 {
-            let WalRecord::RegisterCallset(reg) = &mut entry.record else {
+            let Some((_, capsule)) = entry.record.capsule_mut() else {
                 return Err(CoreError::Codec(
                     "WAL capsule bytes on a non-registration entry".to_owned(),
                 ));
             };
-            reg.unsealed_capsule =
-                Some(self.read_bytes(MAX_JOURNALED_CAPSULE_BYTES, "WAL capsule")?);
+            *capsule = Some(self.read_bytes(MAX_JOURNALED_CAPSULE_BYTES, "WAL capsule")?);
         }
         Ok(entry)
     }

@@ -1,8 +1,13 @@
 //! Operations on several stored callsets of one slot, mixed with those of [`super::ops`].
 
 use proptest::prelude::*;
-use warptile_catalog::{CallsetStatus, CallsetSubmission, CompactionOptions, WarptileEngine};
-use warptile_core::{CallsetId, CoreError};
+use std::collections::BTreeSet;
+
+use warptile_catalog::{
+    AlleleNumbers, CallsetStatus, CallsetSubmission, CompactionOptions, FactOwner, SlotKind,
+    WarptileEngine, WindowFact, decode_stored_facts, encode_stored_facts,
+};
+use warptile_core::{AlleleUid, CallsetId, CoreError};
 
 use super::ops::{GermlinePayloadGen, Op, SomaticCallGen, arb_op};
 use super::ops_exec::{
@@ -92,7 +97,40 @@ fn submission(
     }
 }
 
+/// A capsule for profiles that store tiles only.
+fn fact_capsule(facts: &BTreeSet<WindowFact>) -> Vec<u8> {
+    let mut numbers = AlleleNumbers::default();
+    let bytes = encode_stored_facts(facts, &mut numbers).unwrap();
+    serde_json::to_vec(&(numbers.alleles(), bytes)).unwrap()
+}
+
+/// The facts in the capsule of a stored callset.
+async fn facts_in_capsule(engine: &WarptileEngine, id: CallsetId) -> BTreeSet<WindowFact> {
+    let capsule = engine.read_callset_capsule(id).await.unwrap();
+    let (alleles, bytes): (Vec<AlleleUid>, Vec<u8>) = serde_json::from_slice(&capsule).unwrap();
+    let desc = &engine.partitions().callsets[&id];
+    let owner = FactOwner {
+        subject: desc.subject,
+        modality: desc.modality,
+        slot: SlotKind::of(desc.partition),
+    };
+    decode_stored_facts(&bytes, owner, &alleles).unwrap()
+}
+
+/// The capsule that the callset `id` needs before it is set aside, if it has none.
+fn capsule_for(engine: &WarptileEngine, id: CallsetId) -> Option<Vec<u8>> {
+    let has = engine.partitions().callsets[&id].location.is_some();
+    (!has).then(|| fact_capsule(&engine.facts_of_current(id).unwrap()))
+}
+
 impl ReferenceOracle {
+    fn note_capsule(&mut self, id: CallsetId, capsule: Option<&Vec<u8>>) {
+        if let Some(capsule) = capsule {
+            let meta = self.callsets.get_mut(&id).unwrap();
+            meta.capsule_bytes.clone_from(capsule);
+        }
+    }
+
     fn picked(
         &self,
         pick: usize,
@@ -131,7 +169,9 @@ impl ReferenceOracle {
         if let Some(old) = old {
             self.callsets.get_mut(&old).unwrap().status = CallsetStatus::Kept;
         }
+        let capsule = self.callsets[&id].capsule_bytes.clone();
         self.install_callset(&sub);
+        self.note_capsule(id, Some(&capsule));
         old
     }
 }
@@ -144,6 +184,7 @@ pub async fn apply_version_op(
     universe: &Universe,
     next: &mut u64,
 ) {
+    let tiles_only = engine.storage_profile().is_locus_only();
     match op {
         VersionOp::Other(op) => {
             apply_op(engine, oracle, op, universe, next).await;
@@ -151,13 +192,21 @@ pub async fn apply_version_op(
             engine.flush().await.unwrap();
         }
         VersionOp::Current(s, m, payload) => {
-            let sub = submission(next, universe, (*s, *m), payload);
+            let mut sub = submission(next, universe, (*s, *m), payload);
+            if tiles_only {
+                sub.capsule_bytes.clear();
+            }
             if oracle.shredded.contains(&sub.subject) {
                 engine.ingest_callset(sub).await.unwrap_err();
             } else if let Some(old) =
                 oracle.active_callset_id(sub.subject, sub.modality, sub.partition)
             {
-                engine.replace_callset(old, sub.clone()).await.unwrap();
+                // Without a capsule the old genotypes are lost, as they are when a file is corrected.
+                let keep = tiles_only && sub.callset_id.0 % 2 == 0;
+                let aside = keep.then(|| capsule_for(engine, old)).flatten();
+                oracle.note_capsule(old, aside.as_ref());
+                let result = engine.replace_with_capsule(old, sub.clone(), aside).await;
+                result.unwrap();
                 oracle.replace_callset(old, &sub);
             } else {
                 engine.ingest_callset(sub.clone()).await.unwrap();
@@ -165,7 +214,10 @@ pub async fn apply_version_op(
             }
         }
         VersionOp::Keep(s, m, payload) => {
-            let sub = submission(next, universe, (*s, *m), payload);
+            let mut sub = submission(next, universe, (*s, *m), payload);
+            if tiles_only {
+                sub.capsule_bytes = fact_capsule(&engine.facts_of_submission(&sub).unwrap());
+            }
             let result = engine.keep_callset(&sub).await;
             if oracle.shredded.contains(&sub.subject) {
                 assert!(matches!(result, Err(CoreError::CryptoShredded(_))));
@@ -183,8 +235,26 @@ pub async fn apply_version_op(
             let meta = oracle.callsets[&id].clone();
             let mut content = meta.submission.clone();
             content.capsule_bytes.clear();
-            let result = engine.use_callset(&content).await;
-            if meta.status.is_set_aside() {
+            let usable = meta.status.is_set_aside() && !meta.capsule_bytes.is_empty();
+            let result = if tiles_only && usable {
+                let facts = facts_in_capsule(engine, id).await;
+                assert_eq!(facts, engine.facts_of_submission(&content).unwrap());
+                let old =
+                    oracle.active_callset_id(content.subject, content.modality, content.partition);
+                let aside = old.and_then(|old| capsule_for(engine, old));
+                if let (Some(old), true) = (old, aside.is_some()) {
+                    // Without a capsule its genotypes would be lost.
+                    engine
+                        .use_callset_facts(id, &facts, None)
+                        .await
+                        .unwrap_err();
+                    oracle.note_capsule(old, aside.as_ref());
+                }
+                engine.use_callset_facts(id, &facts, aside.as_deref()).await
+            } else {
+                engine.use_callset(&content).await
+            };
+            if usable {
                 assert_eq!(result.unwrap().set_aside, oracle.use_callset(id));
             } else {
                 result.unwrap_err();
@@ -192,7 +262,10 @@ pub async fn apply_version_op(
         }
         VersionOp::SetAside(pick) => {
             if let Some(id) = oracle.picked(*pick, |c| c.status == CallsetStatus::Active) {
-                engine.set_aside_callset(id).await.unwrap();
+                let capsule = capsule_for(engine, id);
+                let result = engine.set_aside_with_capsule(id, capsule.as_deref()).await;
+                result.unwrap();
+                oracle.note_capsule(id, capsule.as_ref());
                 oracle.retire_callset(id, CallsetStatus::Kept);
                 engine.set_aside_callset(id).await.unwrap_err();
             }
@@ -207,7 +280,9 @@ pub async fn apply_version_op(
             let result = engine.purge_callset(id).await;
             if !meta.status.is_set_aside() {
                 // Repeating it is allowed, because an error may have interrupted it.
-                assert_eq!(result.is_ok(), meta.purged);
+                let erased = meta.purged || meta.capsule_bytes.is_empty();
+                let repeated = meta.status == CallsetStatus::Deleted && erased;
+                assert_eq!(result.is_ok(), repeated);
                 return;
             }
             result.unwrap();

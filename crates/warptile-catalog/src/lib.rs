@@ -41,6 +41,7 @@ pub mod deletion_vectors;
 pub mod engine;
 mod engine_admin;
 mod engine_bulk;
+mod engine_capsules;
 mod engine_carried;
 mod engine_commit;
 mod engine_compact;
@@ -86,6 +87,7 @@ mod query_resolve;
 mod query_stripe;
 mod query_window;
 pub mod store_uri;
+mod stored_facts;
 mod subject_facts;
 mod tile_aux;
 pub mod tile_cache;
@@ -128,6 +130,7 @@ pub use engine::{DEFAULT_MAX_SHARD_ENTRIES, DEFAULT_MAX_WAL_BYTES, EngineConfig,
 pub use engine_bulk::{
     BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport, BulkWindowIngestSession,
 };
+pub use engine_capsules::CapsuleAttachment;
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
 pub use engine_versions::UseReceipt;
@@ -164,6 +167,9 @@ pub use query_genotypes::{CohortColumns, GenotypeCell};
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use store_uri::StoreUri;
+pub use stored_facts::{
+    AlleleNumbers, FactOwner, decode_stored_facts, encode_stored_facts, facts_kept_by,
+};
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};
 pub use window_summary::{

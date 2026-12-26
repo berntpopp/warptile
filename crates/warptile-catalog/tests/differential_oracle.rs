@@ -13,6 +13,7 @@ mod oracle_model;
 use proptest::prelude::*;
 use tempfile::TempDir;
 use warptile_catalog::WarptileEngine;
+use warptile_core::StorageProfile;
 
 use crate::oracle_model::Universe;
 use crate::oracle_model::adversarial_core;
@@ -112,7 +113,7 @@ proptest! {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 96,
+        cases: 160,
         max_shrink_iters: 1_024,
         failure_persistence: None,
         ..ProptestConfig::default()
@@ -121,11 +122,14 @@ proptest! {
     /// Several stored callsets per slot: after every step, a crash included, the store answers like
     /// one into which only the current callsets were ever ingested.
     #[test]
-    fn differential_stored_versions(ops in arb_version_ops(12, 30)) {
+    fn differential_stored_versions(ops in arb_version_ops(12, 30), tiles_only: bool) {
         block_on(async move {
             let dir = TempDir::new().unwrap();
             let universe = Universe::standard();
-            let cfg = universe.engine_config();
+            let mut cfg = universe.engine_config();
+            if tiles_only {
+                cfg.storage_profile = StorageProfile::LocusBcf;
+            }
             let mut engine = WarptileEngine::open_local(dir.path(), cfg.clone()).await.unwrap();
             let mut oracle = ReferenceOracle::new(&cfg);
             let mut next = 1_u64;
