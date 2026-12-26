@@ -1,6 +1,7 @@
 //! Conditions on genotypes and the samples they count.
 
 use super::*;
+use warptile_capsule::{CallReads, ReadCount, ReadShare};
 
 fn condition(text: &str) -> GenotypeCondition {
     let filter = compile(&format!("any(everyone, {text})"));
@@ -162,4 +163,165 @@ fn groups_come_from_attributes() {
     assert_eq!(names("batch not in (x, 4)"), ["P1", "P2", "6"]);
     assert_eq!(names("40 <= age < 60"), ["P1", "P2"]);
     assert_eq!(names("age < 40"), ["P5"]);
+}
+
+fn reads(depth: Option<u32>, allele: Option<u32>) -> CallReads {
+    CallReads::of_counts(depth, allele)
+}
+
+/// Truth for a heterozygote with `gq` 30.
+fn het_with(condition: &GenotypeCondition, reads: &CallReads) -> Outcomes {
+    let (gq, pass) = (Some(30), true);
+    match condition.verdict(Genotype::Het { gq, pass }, None) {
+        Verdict::Fails => Outcomes::FALSE,
+        Verdict::Holds => Outcomes::TRUE,
+        Verdict::Open(case) => condition.with_reads(case, reads),
+    }
+}
+
+#[test]
+fn reads_are_only_asked_where_the_tiles_leave_it_open() {
+    let good = condition("het and gq >= 20 and dp >= 10 or hom");
+    assert!(good.uses_reads() && good.uses_gq());
+    let verdict = |genotype| good.verdict(genotype, None);
+    let (gq, pass) = (Some(20), false);
+    assert!(matches!(
+        verdict(Genotype::Het { gq, pass }),
+        Verdict::Open(_)
+    ));
+    assert_eq!(verdict(Genotype::Hom { gq, pass }), Verdict::Holds);
+    let gq = Some(19);
+    assert_eq!(verdict(Genotype::Het { gq, pass }), Verdict::Fails);
+    assert_eq!(verdict(Genotype::NonCarrier), Verdict::Fails);
+    assert!(!condition("carrier and (dp >= 10 and het and hom)").uses_reads());
+}
+
+#[test]
+fn comparisons_of_reads_follow_kleene() {
+    let (t, f, u) = (Outcomes::TRUE, Outcomes::FALSE, Outcomes::UNKNOWN);
+    for (text, dp, ad, expected) in [
+        ("dp >= 10", Some(10), None, t),
+        ("dp < 10", Some(10), None, f),
+        ("not (dp < 10)", None, Some(4), u),
+        ("missing(dp)", None, Some(4), t),
+        ("rare(dp, 10)", None, None, t),
+        ("5 <= ad < 8", Some(3), Some(7), t),
+        ("ad != 7", Some(3), Some(7), f),
+        ("ab == 0.25", Some(20), Some(5), t),
+        ("ab == 1", Some(3), Some(7), t),
+        ("ab >= 0", Some(0), Some(0), u),
+        ("missing(ab)", Some(0), Some(0), t),
+        ("missing(ad)", Some(0), Some(0), f),
+        ("(ab > 0.1 or dp >= 5)", Some(9), None, t),
+        ("(ab > 0.1 or dp >= 5)", Some(4), None, u),
+        ("(ab > 0.1 and dp >= 5)", Some(4), None, f),
+        ("not (ab > 0.1 or gq < 20)", Some(100), Some(3), t),
+    ] {
+        let condition = condition(&format!("carrier and {text}"));
+        let found = het_with(&condition, &reads(dp, ad));
+        assert_eq!(found, expected, "{text} for DP {dp:?} and AD {ad:?}");
+    }
+}
+
+#[test]
+fn a_lower_bound_decides_what_it_can() {
+    let (t, f, u) = (Outcomes::TRUE, Outcomes::FALSE, Outcomes::UNKNOWN);
+    // At least 100 reads of the allele, a fifth of all.
+    let known = CallReads {
+        depth: Some(ReadCount::AtLeast(255)),
+        allele: Some(ReadCount::AtLeast(100)),
+        share: Some(ReadShare::Rounded(13_107)),
+    };
+    for (text, expected) in [
+        ("ad >= 100", t),
+        ("ad > 99", t),
+        ("ad > 100", u),
+        ("ad < 100", f),
+        ("ad <= 100", u),
+        ("ad <= 99", f),
+        ("ad == 100", u),
+        ("ad == 99", f),
+        ("ad != 99", t),
+        ("ab == 0.2", t),
+        ("ab > 0.2", f),
+        ("ab < 0.20002", t),
+        ("missing(ad)", f),
+    ] {
+        let condition = condition(&format!("carrier and {text}"));
+        assert_eq!(het_with(&condition, &known), expected, "{text}");
+    }
+}
+
+#[test]
+fn stores_refuse_what_they_cannot_say_about_reads() {
+    let store = Store::new();
+    let message = |reads, text: &str| {
+        let schema = Schema {
+            reads,
+            ..store.schema()
+        };
+        let text = format!("any(everyone, carrier and {text})");
+        let result = compile_with(&text, &schema);
+        result.map_or_else(|err| err.to_string(), |_| String::new())
+    };
+    let nothing = StoredReads::Nothing("locus-gt");
+    for text in ["dp >= 10", "missing(ad)", "0.2 <= ab <= 0.8"] {
+        for name in ["locus-gt", "clinical-dual", "biobank-dual"] {
+            assert!(message(nothing, text).contains(name), "{text}");
+        }
+        assert_eq!(message(StoredReads::Rounded, text), "");
+    }
+    for text in [
+        "dp >= 255",
+        "dp < 255",
+        "dp <= 254",
+        "dp == 254",
+        "dp > 254",
+    ] {
+        assert_eq!(message(StoredReads::Rounded, text), "", "{text}");
+    }
+    for text in [
+        "dp >= 256",
+        "dp > 255",
+        "dp == 255",
+        "dp <= 255",
+        "dp < 256",
+    ] {
+        assert_eq!(message(StoredReads::Exact, text), "", "{text}");
+        let refused = message(StoredReads::Rounded, text);
+        assert!(refused.contains("clinical-dual"), "{text}: {refused}");
+    }
+}
+
+#[test]
+fn open_samples_leave_a_count_open_only_if_they_can_change_it() {
+    let count = |holds, open| {
+        [SampleCount {
+            holds,
+            with_locus: 10,
+            open,
+        }]
+    };
+    let site = Site::new();
+    let both = Outcomes::TRUE_OR_FALSE;
+    for (text, holds, open, expected) in [
+        ("any(everyone, G)", 0, 1, both),
+        ("any(everyone, G)", 1, 3, Outcomes::TRUE),
+        ("none(everyone, G)", 1, 3, Outcomes::FALSE),
+        ("count(everyone, G) >= 5", 1, 3, Outcomes::FALSE),
+        ("count(everyone, G) >= 5", 1, 4, both),
+        ("count(everyone, G) == 3", 1, 5, both),
+        ("count(everyone, G) == 3", 4, 5, Outcomes::FALSE),
+        ("count(everyone, G) != 9", 4, 4, Outcomes::TRUE),
+        ("all(everyone, G)", 8, 1, Outcomes::FALSE),
+        ("all(everyone, G)", 8, 2, both),
+        ("frac(everyone, G) > 0.5", 2, 3, Outcomes::FALSE),
+        ("frac(everyone, G) > 0.5", 2, 4, both),
+    ] {
+        let filter = compile(&text.replace('G', "het and dp >= 10"));
+        let counts = count(holds, open);
+        let found = filter.evaluate(&site, None, Some(&counts));
+        // More than one truth may be listed, but never the final one left out.
+        assert_eq!(found, expected, "{text} with {holds} and {open} open");
+    }
 }

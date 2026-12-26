@@ -1,6 +1,11 @@
 //! Filters on `dp`, `ad` and `ab`, which are read from the capsules. All expected results were worked
 //! out by hand from the tables below.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::many_single_char_names
+)]
 
 mod common;
 

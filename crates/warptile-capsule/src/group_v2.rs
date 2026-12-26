@@ -368,6 +368,7 @@ fn decode_head<'b>(
 
 /// Decodes the identity lanes, which a group without records lacks. Calls `each`
 /// with the index and identity of every record but those of positions that are not `wanted`.
+#[allow(clippy::too_many_lines)]
 fn decode_identities(
     cur: &mut WireCursor<'_>,
     contig: ContigId,

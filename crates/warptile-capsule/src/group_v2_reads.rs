@@ -202,8 +202,8 @@ pub(crate) fn lossless_reads(
             None
         };
         if let Some((_, uid)) = found.next_if(|(wanted, _)| *wanted == idx) {
-            let is_missing = missing_from_presence(presence, 10).contains(MissingQuality::DP);
-            let depth = Some(depth).filter(|_| !is_missing);
+            let missing = missing_from_presence(presence, 10);
+            let depth = (!missing.contains(MissingQuality::DP)).then_some(depth);
             out.push((*uid, CallReads::of_counts(depth, allele)));
         }
     }
