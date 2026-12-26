@@ -99,15 +99,14 @@ impl WindowInput<'_> {
     /// # Errors
     /// Returns storage and decoding errors.
     pub fn counts(&self, engine: &WarptileEngine) -> Result<WindowCounts, CoreError> {
-        let stored = engine.window_summary(self.window, self.class);
+        let (digest, alleles) = (self.sites.digest(), || self.sites.alleles());
+        let stored = engine.window_summary_of(self.window, self.class, digest, alleles);
         let unreadable_summary = stored.is_err();
         if let Err(e) = &stored {
             let start = self.window.start_pos_0based();
             debug!("stored summary of a window at {start}: {e}");
         }
-        if let Ok(Some(summary)) = stored
-            && summary.covers(self.sites.digest())
-        {
+        if let Ok(Some(summary)) = stored {
             let distinct = summary.distinct();
             let rows = summary.rows().iter().map(|row| {
                 let row = usize::try_from(*row).ok()?;

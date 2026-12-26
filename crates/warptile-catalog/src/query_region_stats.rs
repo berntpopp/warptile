@@ -169,7 +169,7 @@ impl RegionSiteSummary {
         }
     }
 
-    pub(super) const fn empty(pos_0based: u32, allele_uid: AlleleUid) -> Self {
+    pub(crate) const fn empty(pos_0based: u32, allele_uid: AlleleUid) -> Self {
         Self {
             pos_0based,
             allele_uid,
@@ -190,7 +190,7 @@ impl RegionSiteSummary {
     }
 
     /// Adds the counts of one stripe.
-    pub(super) fn add_stripe(&mut self, state: &LocusState, dose: &AlleleDose) {
+    pub(crate) fn add_stripe(&mut self, state: &LocusState, dose: &AlleleDose) {
         let add = |slot: &mut u64, value: u64| *slot = slot.saturating_add(value);
         add(&mut self.callable_subjects, state.callable);
         add(&mut self.an_total_with_star, state.an_total);

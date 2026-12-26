@@ -36,7 +36,7 @@ use crate::model::{
     CallsetStatus, CarrierCall, EngineSummary, LocusQuery, LocusQueryResult, PlaneEntry, WitnessHit,
 };
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
-use crate::query::QueryContext;
+use crate::query::{QueryContext, ScanSubjects};
 use crate::tile_cache::{
     DEFAULT_TILE_CACHE_CAPACITY, DEFAULT_TILE_CACHE_MAX_BYTES, LruSuperTileCache,
 };
@@ -477,6 +477,7 @@ impl WarptileEngine {
             tile_cache: &self.tile_cache,
             staged_annotations: &self.staged_annotations,
             wal: self.wal.view(),
+            scanned: ScanSubjects::All,
         }
     }
 

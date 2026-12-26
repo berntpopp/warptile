@@ -1,5 +1,7 @@
 //! Full bit-exact differential assertions comparing [`WarptileEngine`] against [`ReferenceOracle`].
 
+use std::collections::BTreeMap;
+
 use warptile_catalog::{CallsetStatus, CarrierCall, LocusQuery, LocusQueryResult, WarptileEngine};
 use warptile_core::{CoreError, ModalitySlot, PrecedenceOrder, VariantClass};
 
@@ -28,7 +30,7 @@ pub async fn assert_full_equivalence(
     assert_loci_and_witnesses(engine, oracle, universe, step_ctx);
     assert_consequences(engine, oracle, step_ctx);
     super::assert_analytics::assert_region_summaries(engine, oracle, universe, step_ctx);
-    super::assert_analytics::assert_window_summaries(engine, universe, step_ctx);
+    super::assert_analytics::assert_window_summaries(engine, universe, &BTreeMap::new(), step_ctx);
     assert_detached_columns(engine, oracle, universe, step_ctx).await;
     assert_stripes_and_callsets(engine, oracle, universe, step_ctx).await;
 }
@@ -221,6 +223,11 @@ async fn assert_stripes_and_callsets(
             | CallsetStatus::Kept
             | CallsetStatus::Replaced { .. }
             | CallsetStatus::Deleted => {
+                if meta.capsule_bytes.is_empty() {
+                    // Its genotypes are stored in the tiles only.
+                    assert_eq!(desc.location, None, "[{step_ctx}] callset {}", cid.0);
+                    continue;
+                }
                 let bytes = engine.read_callset_capsule(cid).await.unwrap_or_else(|e| {
                     panic!("[{step_ctx}] read_callset_capsule({}) failed: {e:?}", cid.0)
                 });

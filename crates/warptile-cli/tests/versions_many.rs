@@ -66,10 +66,13 @@ fn answers_of_persons(store: &Store) -> Vec<String> {
     store.run("annotate", &["--input", &genes]);
     let out = store.path("persons.tsv");
     let mut found = Vec::new();
-    for filter in [
+    // Tiles do not have the depth of carriers.
+    let has_depth = store.run("inspect", &[])["storage_profile"] != "locus-bcf";
+    let by_depth = [
         "any(\"p3\", carrier and dp >= 20)",
         "count(everyone, carrier and dp < 15) >= 2",
-    ] {
+    ];
+    for filter in by_depth.into_iter().filter(|_| has_depth) {
         store.run("query", &["--where", filter, "--out", &out]);
         found.push(fs::read_to_string(&out).unwrap());
     }
@@ -106,6 +109,8 @@ fn a_change_of_many_persons_answers_like_a_store_that_only_has_the_new_file() {
             vec!["--mode", "lossless"],
             "biobank-dual",
         ),
+        (vec!["--plaintext"], vec![], "locus-bcf"),
+        (vec![], vec!["--bulk-load"], "locus-bcf"),
     ] {
         let context = format!("{flags:?} {load:?} {profile}");
         let plain = ["--profile", profile, "--mode", "lossless"];
@@ -142,7 +147,13 @@ fn a_change_of_many_persons_answers_like_a_store_that_only_has_the_new_file() {
 
 #[test]
 fn many_persons_change_together_or_not_at_all() {
-    let store = store_with(&["--plaintext"], &[], &vcf(1, 6));
+    for profile in ["clinical-dual", "locus-bcf"] {
+        change_together_or_not_at_all(profile);
+    }
+}
+
+fn change_together_or_not_at_all(profile: &str) {
+    let store = store_with(&["--plaintext"], &["--profile", profile], &vcf(1, 6));
     let second = store.write("second.vcf", &vcf(2, 6));
     store.run(
         "ingest",
@@ -160,19 +171,26 @@ fn many_persons_change_together_or_not_at_all() {
         for point in 1.. {
             let copy = store.duplicate();
             if !copy.crash(command, args, point) {
-                assert!(point > 20, "{command}: {point}");
+                assert!(point > 20, "{profile} {command}: {point}");
                 break;
             }
             let finishing = if point % 2 == 0 { "compact" } else { "cleanup" };
             copy.run(finishing, &[]);
-            assert_eq!(outdated(&copy), [0, 0], "{command} point {point}");
+            assert_eq!(outdated(&copy), [0, 0], "{profile} {command} point {point}");
             let got = answers(&copy);
-            assert!(got == before || got == after, "{command} point {point}");
+            assert!(
+                got == before || got == after,
+                "{profile} {command} point {point}"
+            );
             seen[usize::from(got == after)] = true;
             copy.run(command, args);
-            assert_eq!(answers(&copy), after, "{command} point {point}: repeated");
+            assert_eq!(
+                answers(&copy),
+                after,
+                "{profile} {command} point {point}: repeated"
+            );
         }
-        assert_eq!(seen, [true; 2], "{command}");
+        assert_eq!(seen, [true; 2], "{profile} {command}");
     }
 }
 

@@ -124,6 +124,8 @@ pub struct OracleCallsetMeta {
     pub status: CallsetStatus,
     /// What was submitted, from which the callset can become the current one again.
     pub submission: CallsetSubmission,
+    /// `min_dp` of the policy when it was submitted.
+    pub min_dp: u32,
     /// The capsule was erased.
     pub purged: bool,
 }
@@ -260,6 +262,7 @@ impl ReferenceOracle {
                 capsule_bytes: sub.capsule_bytes.clone(),
                 status: CallsetStatus::Active,
                 submission: sub.clone(),
+                min_dp: self.policy.min_dp,
                 purged: false,
             },
         );

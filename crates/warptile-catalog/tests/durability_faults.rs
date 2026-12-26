@@ -335,7 +335,7 @@ async fn batch_step(
 ) -> std::result::Result<(), CoreError> {
     let mut plans = Vec::new();
     for (old, new) in BATCH {
-        plans.push(e.plan_replacement(CallsetId(old), sub(new, subject_of(old)))?);
+        plans.push(e.plan_replacement(CallsetId(old), sub(new, subject_of(old)), None)?);
     }
     let r = e.change_callsets(plans).await.map(|_| ());
     for (old, new) in BATCH {
@@ -443,7 +443,7 @@ async fn run_case(base: &InMemory, s: CasStrategy, fault: Fault, at: u64) -> u64
     });
     let mut client = Client::default();
     client.note(&(0..PRELOADED).collect::<Vec<_>>(), true, Told::Present);
-    workload(&mut client, &faulty, s).await;
+    Box::pin(workload(&mut client, &faulty, s)).await;
 
     let healthy: Arc<dyn ObjectStore> = inner.clone();
     let e = open(Arc::clone(&healthy), s)

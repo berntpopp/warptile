@@ -38,13 +38,14 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
+    meta.site_lists().remove_interrupted(&engine)?;
     let old_id = CallsetId(args.old_callset_id);
     let old_desc = engine
         .callset(old_id)
         .cloned()
         .ok_or_else(|| CoreError::NotFound(format!("callset {}", old_id.0)))?;
     let storage_profile = engine.storage_profile();
-    let old_capsule_bytes = if old_desc.location.is_some() {
+    let old_capsule_bytes = if old_desc.location.is_some() && !storage_profile.is_locus_only() {
         Some(engine.read_callset_capsule(old_id).await?)
     } else {
         None
@@ -111,14 +112,14 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     if storage_profile.is_locus_only() {
         sub.capsule_bytes = Vec::new();
     }
-    let change = engine.plan_replacement(old_id, sub)?;
+    let change = engine.plan_replacement(old_id, sub, None)?;
     let receipts = engine.change_callsets(vec![change]).await?;
     let events = receipts
         .first()
         .map(|r| (r.added_events, r.retracted_events));
     let (added_events, retracted_events) = events.unwrap_or_default();
     let snapshot = engine.flush().await?;
-    erasure.finish(&args.access, &engine, &mut meta).await?;
+    erasure.finish(&args.access, &mut engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
     cleanup::after_change(&mut engine, &args.access).await;
     let differ_events =

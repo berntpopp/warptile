@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
+use croaring::Bitmap;
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_core::{
     AlleleUid, ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind, CoreError,
@@ -26,6 +27,37 @@ use crate::query_stripe::load_live_facts;
 use crate::tile_cache::LruSuperTileCache;
 use crate::tile_codec::TileAuxData;
 
+/// Subjects of a window by stripe, as stripe-local identifiers.
+pub(crate) type StripeSubjectSets = BTreeMap<SubjectStripeId, Bitmap>;
+
+/// The subjects that window scans evaluate.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ScanSubjects<'a> {
+    All,
+    /// These subjects, none of whom has data in the tiles.
+    OnlyUncompacted(&'a StripeSubjectSets),
+    /// Everybody else.
+    Except(&'a StripeSubjectSets),
+}
+
+impl ScanSubjects<'_> {
+    /// Drops the subjects of `stripe` that are not to be evaluated from `subjects`.
+    pub(crate) fn restrict(&self, stripe: SubjectStripeId, subjects: &mut Bitmap) {
+        match self {
+            Self::All => {}
+            Self::OnlyUncompacted(sets) => match sets.get(&stripe) {
+                Some(set) => subjects.and_inplace(set),
+                None => subjects.clear(),
+            },
+            Self::Except(sets) => {
+                if let Some(set) = sets.get(&stripe) {
+                    subjects.andnot_inplace(set);
+                }
+            }
+        }
+    }
+}
+
 /// Borrowed engine state evaluated by the query algebra.
 #[derive(Debug, Clone, Copy)]
 pub struct QueryContext<'a> {
@@ -43,6 +75,8 @@ pub struct QueryContext<'a> {
     pub staged_annotations: &'a BTreeMap<WindowId, BTreeMap<AlleleUid, ConsequenceSet>>,
     /// Snapshot-isolated `MemWAL` view.
     pub wal: MemWalView<'a>,
+    /// Restricts the window scans, which are all that respects it.
+    pub(crate) scanned: ScanSubjects<'a>,
 }
 
 /// Subject resolved by the cascade.

@@ -149,19 +149,14 @@ fn stripe_alleles_at(
         return Ok(alleles.into_iter().map(|(_, a)| a.uid).collect());
     }
     let facts = load_live_facts(ctx, window, stripe)?;
-    Ok(facts.iter().filter_map(fact_allele_uid).collect())
+    Ok(facts.iter().filter_map(Fact::allele_uid).collect())
 }
 
-fn fact_allele_uid(fact: &Fact) -> Option<AlleleUid> {
-    match fact {
-        Fact::Call(c) => Some(c.allele_uid),
-        Fact::Witness(w) => Some(w.allele_uid),
-        Fact::Own(o) => Some(o.allele_uid),
-        _ => None,
-    }
-}
-
-fn summarize_window(
+/// Counts of the alleles of `request` in `window`.
+///
+/// # Errors
+/// Returns `.wtl` storage or decoding errors.
+pub(crate) fn summarize_window(
     ctx: QueryContext<'_>,
     window: WindowId,
     request: &RegionRequest<'_>,

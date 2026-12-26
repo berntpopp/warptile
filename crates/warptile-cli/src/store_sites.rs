@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use warptile_catalog::allele_list_digest;
 use warptile_codec::zstd_decompress_exact;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
-use warptile_core::{ContigId, CoreError, WindowId};
+use warptile_core::{AlleleUid, ContigId, CoreError, WindowId};
 use warptile_io::CohortVariantSite;
 
 use crate::store_meta_bin::ALLELES_WMETA_ZSTD_LEVEL;
@@ -141,6 +141,16 @@ impl SiteBlock {
         let labels = self.labels()?;
         let here = labels.iter().filter(|s| s.pos_0based == pos_0based);
         here.map(materialize_site).collect()
+    }
+
+    /// The identifiers of the alleles in order.
+    ///
+    /// # Errors
+    /// Returns decoding errors.
+    pub fn alleles(&self) -> Result<Vec<AlleleUid>, CoreError> {
+        let labels = self.labels()?;
+        let sites = labels.iter().map(materialize_site);
+        sites.map(|site| Ok(site?.allele_uid)).collect()
     }
 
     /// The complete sites in order.

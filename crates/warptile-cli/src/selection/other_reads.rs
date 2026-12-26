@@ -59,17 +59,19 @@ pub(super) fn members(words: &[u64]) -> impl Iterator<Item = LocalSubjectId> + '
 }
 
 impl OtherReads {
-    /// Finds the site lists of the current callsets.
+    /// Finds the site lists of the current callsets. `have_lines` tells whether capsules have source
+    /// lines.
     pub fn open<'c>(
         lists: &SiteLists,
         coord_system: CoordSystemDigest,
         current: impl IntoIterator<Item = (CallsetId, &'c CallsetDescriptor)>,
+        have_lines: bool,
     ) -> Result<Self, CoreError> {
         let mut callsets = BTreeMap::new();
         for (id, callset) in current {
             let stripe = callset.subject.stripe_id()?;
             let place = ((stripe, callset.modality), callset.subject.local_id());
-            callsets.insert(id, (place, callset.location.is_some()));
+            callsets.insert(id, (place, have_lines && callset.location.is_some()));
         }
         let mut loads = Vec::new();
         for id in lists.ids()? {

@@ -8,15 +8,17 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::io::Read as _;
+use std::io::{BufReader, Read as _};
 use std::sync::Arc;
 
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
+use rayon::prelude::*;
 use warptile_core::CoreError;
 use warptile_core::wire::{MAGIC_WAL_V1, WireCursor, WireWriter, verify_crc32};
 
+use crate::engine_slot_capsules::CapsuleAttachment;
 use crate::frame::{
     MAX_CONCURRENT_IO, fresh_object_uid, json_err, len_u32, len_u64, put_create_bytes, run_bounded,
     store_err, to_usize,
@@ -24,6 +26,7 @@ use crate::frame::{
 use crate::memwal::{
     CallsetRegistration, RetireReason, ShardedMemWal, WalEntry, WalRecord, WalSegmentRef,
 };
+use crate::memwal_fast_entry::read_delta;
 
 /// Magic of binary Zstd `.wal` segments.
 pub const MAGIC_WAL_V2: [u8; 8] = *b"WWAL\x02\x00\x00\x00";
@@ -93,19 +96,22 @@ pub(crate) async fn fetch_segments(
         MAX_CONCURRENT_IO,
         |(idx, seg)| async move {
             let raw = crate::engine_recover::fetch(store, &seg.object_key).await?;
-            let (segment_id, entries) = decode_segment(&raw)?;
-            if segment_id != seg.segment_id {
-                return Err(CoreError::Codec(format!(
-                    "WAL segment object {} declares id {segment_id}",
-                    seg.object_key
-                )));
-            }
-            Ok((idx, entries))
+            Ok((idx, seg, raw))
         },
     )
     .await?;
-    loaded.sort_unstable_by_key(|(idx, _)| *idx);
-    Ok(loaded.into_iter().map(|(_, entries)| entries).collect())
+    loaded.sort_unstable_by_key(|(idx, _, _)| *idx);
+    let decode = |(_, seg, raw): &(usize, &WalSegmentRef, bytes::Bytes)| {
+        let (segment_id, entries) = decode_segment(raw)?;
+        if segment_id != seg.segment_id {
+            return Err(CoreError::Codec(format!(
+                "WAL segment object {} declares id {segment_id}",
+                seg.object_key
+            )));
+        }
+        Ok(entries)
+    };
+    loaded.par_iter().map(decode).collect()
 }
 
 impl ShardedMemWal {
@@ -207,11 +213,14 @@ impl ShardedMemWal {
                     return Ok(None);
                 }
             }
-            let object_key = meta.location.as_ref().to_owned();
             let raw = async { store.get(&meta.location).await?.bytes().await }
                 .await
                 .map_err(|e| read_err(&e))?;
-            let (segment_id, entries) = decode_segment(&raw)?;
+            Ok(Some((meta, raw)))
+        })
+        .await?;
+        let decode = |(meta, raw): &(object_store::ObjectMeta, bytes::Bytes)| {
+            let (segment_id, entries) = decode_segment(raw)?;
             let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
                 return Ok(None);
             };
@@ -220,7 +229,7 @@ impl ShardedMemWal {
             }
             let seg_ref = WalSegmentRef {
                 segment_id,
-                object_key,
+                object_key: meta.location.as_ref().to_owned(),
                 first_lsn: first.lsn,
                 last_lsn: last.lsn,
                 entry_count: len_u32(entries.len(), "recovered WAL entry count")?,
@@ -228,9 +237,11 @@ impl ShardedMemWal {
                 byte_len: meta.size,
             };
             Ok(Some((seg_ref, entries)))
-        })
-        .await?;
-        let mut found: Vec<_> = fetched.into_iter().flatten().collect();
+        };
+        let fetched: Vec<_> = fetched.into_iter().flatten().collect();
+        let decoded = fetched.par_iter().map(decode);
+        let decoded = decoded.collect::<Result<Vec<_>, CoreError>>()?;
+        let mut found: Vec<_> = decoded.into_iter().flatten().collect();
         found.sort_by_key(|(s, _)| (s.first_lsn, s.segment_id));
         Ok(found)
     }
@@ -264,7 +275,7 @@ fn segment_key(prefix: &str, stem: &str) -> Result<String, CoreError> {
 fn needs_v3(record: &WalRecord) -> bool {
     match record {
         WalRecord::RegisterCallset(reg) => reg.kept,
-        WalRecord::UseCallset { .. } => true,
+        WalRecord::UseCallset { .. } | WalRecord::AttachCapsule(_) => true,
         WalRecord::RetireCallset { reason, .. } => *reason == RetireReason::SetAside,
         _ => false,
     }
@@ -281,20 +292,32 @@ fn read_magic(cur: &mut WireCursor<'_>) -> Result<bool, CoreError> {
 
 /// Splits the raw capsule journal out of `entry` so that it is not serialized as JSON.
 fn split_capsule(entry: &WalEntry) -> (Cow<'_, WalEntry>, Option<&[u8]>) {
-    if let WalRecord::RegisterCallset(reg) = &entry.record
-        && let Some(capsule) = &reg.unsealed_capsule
-    {
-        let meta = WalEntry {
-            lsn: entry.lsn,
-            shard: entry.shard,
-            record: WalRecord::RegisterCallset(CallsetRegistration {
+    let split = match &entry.record {
+        WalRecord::RegisterCallset(reg) => reg.unsealed_capsule.as_ref().map(|capsule| {
+            let reg = CallsetRegistration {
                 unsealed_capsule: None,
                 ..*reg
-            }),
-        };
-        return (Cow::Owned(meta), Some(capsule));
-    }
-    (Cow::Borrowed(entry), None)
+            };
+            (WalRecord::RegisterCallset(reg), capsule)
+        }),
+        WalRecord::AttachCapsule(attached) => attached.unsealed_capsule.as_ref().map(|capsule| {
+            let attached = CapsuleAttachment {
+                unsealed_capsule: None,
+                ..*attached
+            };
+            (WalRecord::AttachCapsule(attached), capsule)
+        }),
+        _ => None,
+    };
+    let Some((record, capsule)) = split else {
+        return (Cow::Borrowed(entry), None);
+    };
+    let meta = WalEntry {
+        lsn: entry.lsn,
+        shard: entry.shard,
+        record,
+    };
+    (Cow::Owned(meta), Some(capsule))
 }
 
 /// Encodes `entries` (LSN-ordered) as a CRC32-framed [`MAGIC_WAL_V2`] or [`MAGIC_WAL_V3`] segment.
@@ -349,7 +372,7 @@ fn read_v1_entry(cur: &mut WireCursor<'_>) -> Result<WalEntry, CoreError> {
 /// Decompresses a V2 body entry by entry, so that a damaged segment cannot demand more memory than
 /// its entries may take.
 struct BodyReader<'a> {
-    zstd: zstd::stream::read::Decoder<'a, std::io::BufReader<&'a [u8]>>,
+    zstd: BufReader<zstd::stream::read::Decoder<'a, BufReader<&'a [u8]>>>,
     /// Bytes that the header promises and that were not read yet.
     remaining: u64,
 }
@@ -359,7 +382,9 @@ impl<'a> BodyReader<'a> {
         let remaining = cur.read_u64()?;
         let packed = cur.read_slice(cur.remaining())?;
         Ok(Self {
-            zstd: zstd::stream::read::Decoder::new(packed).map_err(|e| body_err(&e))?,
+            zstd: BufReader::new(
+                zstd::stream::read::Decoder::new(packed).map_err(|e| body_err(&e))?,
+            ),
             remaining,
         })
     }
@@ -395,16 +420,18 @@ impl<'a> BodyReader<'a> {
 
     fn read_entry(&mut self) -> Result<WalEntry, CoreError> {
         let json = self.read_bytes(MAX_ENTRY_JSON_BYTES, "WAL entry")?;
-        let mut entry: WalEntry = serde_json::from_slice(&json).map_err(|e| json_err(&e))?;
+        let mut entry = match read_delta(&json) {
+            Some(entry) => entry,
+            None => serde_json::from_slice(&json).map_err(|e| json_err(&e))?,
+        };
         let [has_capsule] = self.read_exact()?;
         if has_capsule != 0 {
-            let WalRecord::RegisterCallset(reg) = &mut entry.record else {
+            let Some((_, capsule)) = entry.record.capsule_mut() else {
                 return Err(CoreError::Codec(
                     "WAL capsule bytes on a non-registration entry".to_owned(),
                 ));
             };
-            reg.unsealed_capsule =
-                Some(self.read_bytes(MAX_JOURNALED_CAPSULE_BYTES, "WAL capsule")?);
+            *capsule = Some(self.read_bytes(MAX_JOURNALED_CAPSULE_BYTES, "WAL capsule")?);
         }
         Ok(entry)
     }
