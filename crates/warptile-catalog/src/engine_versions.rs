@@ -33,7 +33,7 @@ pub struct UseReceipt {
 
 impl WarptileEngine {
     /// The current callset of the slot of `like`.
-    fn current_beside(&self, like: &CallsetDescriptor) -> Option<CallsetDescriptor> {
+    pub(crate) fn current_beside(&self, like: &CallsetDescriptor) -> Option<CallsetDescriptor> {
         let ids = self.partitions.callsets_of(like.subject).iter();
         ids.filter_map(|id| self.partitions.callsets.get(id))
             .find(|c| {
@@ -102,6 +102,16 @@ impl WarptileEngine {
         content: &CallsetSubmission,
     ) -> Result<UseReceipt, CoreError> {
         self.prepare_mutation().await?;
+        let desc = self.check_use(content)?;
+        let facts = derive_callset_facts(content, self.staged.policy.min_dp)?;
+        self.use_facts(desc, &facts, None).await
+    }
+
+    /// Fails unless the stored callset that `content` describes can become the current one.
+    pub(crate) fn check_use(
+        &self,
+        content: &CallsetSubmission,
+    ) -> Result<CallsetDescriptor, CoreError> {
         let desc = self.usable_callset(content.callset_id)?;
         if (content.subject, content.modality, content.partition)
             != (desc.subject, desc.modality, desc.partition)
@@ -111,8 +121,7 @@ impl WarptileEngine {
                 desc.callset_id.0
             )));
         }
-        let facts = derive_callset_facts(content, self.staged.policy.min_dp)?;
-        self.switch_slot(desc, &facts, None).await
+        Ok(desc)
     }
 
     /// The stored callset `id` if it can become the current one.
@@ -134,7 +143,7 @@ impl WarptileEngine {
 
     /// Makes `desc` with `new_facts` the current callset of its slot. The one that was current gets
     /// the capsule `aside` if it has none.
-    pub(crate) async fn switch_slot(
+    pub(crate) async fn use_facts(
         &mut self,
         mut desc: CallsetDescriptor,
         new_facts: &BTreeSet<WindowFact>,
@@ -275,6 +284,7 @@ impl WarptileEngine {
                 .await?,
             ..Redactions::default()
         };
+        let before = desc.clone();
         desc.status = CallsetStatus::Deleted;
         self.partitions
             .upsert_callset(desc, &mut self.dirty_partitions);
@@ -289,7 +299,13 @@ impl WarptileEngine {
             self.flush().await.map(|_| ())
         };
         self.redactions = None;
-        committed?;
+        if let Err(e) = committed {
+            // Otherwise the next commit of something else would mark the callset as deleted, but leave
+            // its capsule in the store.
+            self.partitions
+                .upsert_callset(before, &mut self.dirty_partitions);
+            return Err(e);
+        }
         crash_point();
         self.purge_unreferenced().await
     }

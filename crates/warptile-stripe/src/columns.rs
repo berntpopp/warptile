@@ -375,6 +375,7 @@ impl DetachedColumn {
                 "double-framed MAGIC_COLUMN_V1 detached column payload".to_owned(),
             ));
         }
+        CoreError::reject_newer(MAGIC_COLUMN_V1, bytes)?;
         let mut cur = WireCursor::new(split_verified(bytes)?);
         cur.expect_magic(MAGIC_COLUMN_V1)?;
         let field_id = FieldId(cur.read_u32()?);
@@ -595,6 +596,7 @@ impl RankCellOverlay {
     /// # Errors
     /// Returns checksum, magic, wire, or validation errors.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        CoreError::reject_newer(MAGIC_OVERLAY_V1, bytes)?;
         let mut cur = WireCursor::new(split_verified(bytes)?);
         cur.expect_magic(MAGIC_OVERLAY_V1)?;
         let field_id = FieldId(cur.read_u32()?);

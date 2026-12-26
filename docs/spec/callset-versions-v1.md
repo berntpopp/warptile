@@ -27,7 +27,9 @@ profiles the capsule has the facts themselves, so no rules apply.
 
 Layouts are those of version 2 in [`.wtl`](wtl-supertile-v1.md), section 11, and
 [`.warp`](warp-capsule-v1.md), section 9. Version 3 only makes older releases refuse what they would
-misread: they report an invalid magic header.
+misread: they report an invalid magic header. From this release on, the message for any catalog file
+with a known magic and a higher version byte says that a newer Warptile wrote the store, and which
+format is needed.
 
 | File | Magic | Written if | Addition |
 | --- | --- | --- | --- |
@@ -47,6 +49,12 @@ Without them, version 2 is written, so older releases can open the store again w
 | `AttachCapsule { callset_id, subject, location, unsealed_capsule }` | A current callset without a capsule gets one, because the batch sets it aside; `location` and `unsealed_capsule` are those of `RegisterCallset` |
 
 Such a record and the deltas of the change are one atomic batch.
+
+A change of many callsets, or one with more facts than the WAL may hold, writes no records. The new
+facts are exchanged while the tiles of the stripe are compacted, and one manifest commits the tiles
+and the status of all these callsets. After a crash either all of them have changed or none. In
+locus-only profiles the capsules of the callsets that are set aside are stored before that manifest, which
+also names their location, in place of `AttachCapsule`.
 
 ## 4. Pending record (`warptile_meta/pending_erasure.bin`)
 

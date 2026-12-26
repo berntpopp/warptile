@@ -23,6 +23,7 @@ def one(seed):
     R=random.Random(seed); t=f'{D}/{seed}'; shutil.rmtree(t,ignore_errors=True); os.makedirs(t)
     prof=R.choice(PROFILES); ps=R.random()<.6; single=R.random()<.35 ; hasgq=prof!='locus-gt' and R.random()<.5
     phased_p=R.choice([0,.3,.8,1]); table=R.random()<.3
+    groups=R.random()<.4; words=ps and R.random()<.2
     # persons
     people=[]; ped={}
     for f in range(R.randint(1,2) if single else R.randint(4,14)):
@@ -93,22 +94,27 @@ def one(seed):
             if sep=='|' and R.random()<.5: g=g[::-1]
             q=R.choice(['.',5,12,19,20,25,29,30,60,99]) if hasgq else None
             s=R.choice(['.',str(recs[max(0,i-R.randint(0,2))][1]),'7']) if ps else None
-            row[n]=(g,sep,s if sep=='|' else '.',q)
+            if words and s=='7': s='a:b'.replace(':','%3A') if R.random()<.5 else 'left'
+            near=recs[max(0,i-R.randint(0,1))]
+            pid=R.choice([f'{near[1]}_{near[2]}_{near[3][0].replace("*","A")}']*3+['x1','.']) if groups else '.'
+            pgt=R.choice(['0|1','0|1','1|0','1|1','.']) if groups else '.'
+            row[n]=(g,sep,s if sep=='|' else '.',q,pgt,pid)
         G.append(row)
     def cell(x):
-        g,sep,s,q=x
+        g,sep,s,q,pgt,pid=x
         v=[sep.join('.' if a is None else str(a) for a in g)]
         if hasgq: v.append(str(q))
+        if groups: v+=[pgt,pid]
         if ps: v.append(s)
         return ':'.join(v)
-    fmt='GT'+(':GQ' if hasgq else '')+(':PS' if ps else '')
-    head='##fileformat=VCFv4.3\n##contig=<ID=chr1,length=248956422>\n##contig=<ID=chrX,length=156040895>\n##contig=<ID=chrM,length=16569>\n##FORMAT=<ID=GT,Number=1,Type=String,Description="g">\n'+('##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="q">\n' if hasgq else '')+('##FORMAT=<ID=PS,Number=1,Type=Integer,Description="p">\n' if ps else '')
+    fmt='GT'+(':GQ' if hasgq else '')+(':PGT:PID' if groups else '')+(':PS' if ps else '')
+    head='##fileformat=VCFv4.'+('2' if words else '3')+'\n##contig=<ID=chr1,length=248956422>\n##contig=<ID=chrX,length=156040895>\n##contig=<ID=chrM,length=16569>\n##FORMAT=<ID=GT,Number=1,Type=String,Description="g">\n'+('##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="q">\n' if hasgq else '')+(f'##FORMAT=<ID=PS,Number=1,Type={"String" if words else "Integer"},Description="p">\n' if ps else '')+('##FORMAT=<ID=PGT,Number=1,Type=String,Description="h">\n##FORMAT=<ID=PID,Number=1,Type=String,Description="i">\n' if groups else '')
     def vcf(path,who,drop=0):
         with open(path,'w') as f:
             f.write(head+'#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t'+'\t'.join(who)+'\n')
             for i,(c,p,ref,alts) in enumerate(recs):
                 if drop and R.random()<drop and not any(d==c and j!=i and q<=p<q+len(r) for j,(d,q,r,_) in enumerate(recs)):  # a line that spans the site also tells the genotype
-                    for n in who: G[i][n]=([None,None],'/','.',None)
+                    for n in who: G[i][n]=([None,None],'/','.',None,'.','.')
                     continue
                 f.write(f'{c}\t{p}\t.\t{ref}\t{",".join(alts)}\t.\tPASS\t.\t{fmt}\t'+'\t'.join(cell(G[i][n]) for n in who)+'\n')
     st=t+'/s'; run('init','--plaintext','--store',st,'--coord-system','grch38','--profile',prof)
@@ -147,10 +153,10 @@ def one(seed):
     x=run(*o); status=json.loads(x.stdout)
     # ---- expected
     def gt(i,n):
-        g,sep,s,q=G[i][n]
+        g,sep,s,q=G[i][n][:4]
         if q not in(None,'.') and q<mingq: return [None]*len(g),sep,s
         return g,sep,s
-    lossless=prof=='clinical-dual'; lines=prof in('clinical-dual','biobank-dual')
+    lines=prof in('clinical-dual','biobank-dual')
     def parent(i,k,n):
         if n not in names: return '?'
         g,_,_=gt(i,n)
@@ -189,8 +195,10 @@ def one(seed):
                     else:
                         ph=None
                         if sep=='|':
-                            if not ps: ph=('all',v[0]==k)
-                            elif lossless: ph=(s,v[0]==k)
+                            if not ps and not groups: ph=('all',v[0]==k)
+                            elif lines: ph=(s if s not in(None,'.') else 'pid '+G[i][n][5] if G[i][n][5]!='.' else 'all',v[0]==k)
+                        elif lines and groups and G[i][n][5]!='.' and G[i][n][4] in('0|1','1|0') and len(v)==2 and None not in v and 0 in v:
+                            ph=('pid '+G[i][n][5],G[i][n][4]=='1|0')
                         star='*' in alts and alts.index('*')+1 in v
                         het.append(dict(al=al,i=i,k=k,o=origin(i,k,n),ph=ph,star=star))
             if not(hom or hemi or len(het)>1): continue
@@ -227,13 +235,13 @@ def one(seed):
                 elif a['o'] in('father','mother') and b['o'] in('father','mother'): r=('trans' if a['o']!=b['o'] else 'cis','parents')
                 elif a['ph'] and b['ph'] and a['ph'][0]==b['ph'][0]: r=('trans' if a['ph'][1]!=b['ph'][1] else 'cis','phase')
                 elif sd(a) and sd(b): r=('trans' if sd(a)!=sd(b) else 'cis','phase+parents')
-                else: r=('unknown','.')
+                else: r=('possible','.')
                 cnt[r[0]]+=1
                 if r[0]=='trans': ev.add(r[1])
                 pairs[(n,g,frozenset([a['al']+(a['o'],),b['al']+(b['o'],)]))]=r
-            cl='hom' if hom else 'hemi' if hemi else 'trans' if cnt['trans'] else 'unknown' if cnt['unknown'] else 'cis'
+            cl='hom' if hom else 'hemi' if hemi else 'trans' if cnt['trans'] else 'possible' if cnt['possible'] else 'cis'
             vs=frozenset([a[0]+('hom',) for a in hom]+[a[0]+('hemi',) for a in hemi]+[h['al']+(h['o'],) for h in het])
-            persons[(n,g)]=(cl,frozenset(ev),len(hom),len(hemi),len(het),cnt['trans'],cnt['unknown'],cnt['cis'],vs)
+            persons[(n,g)]=(cl,frozenset(ev),len(hom),len(hemi),len(het),cnt['trans'],cnt['possible'],cnt['cis'],vs)
     got={}
     for l in list(open(t+'/o.tsv'))[1:]:
         f=l.rstrip('\n').split('\t')
@@ -247,12 +255,12 @@ def one(seed):
     genes={}
     for l in list(open(t+'/genes.tsv'))[1:]:
         f=l.rstrip('\n').split('\t'); genes[int(f[0][1:])]=tuple(map(int,f[6:11]))
-    eg={g:(len(only),*(sum(1 for (n,h),v in persons.items() if h==g and v[0]==c) for c in('hom','hemi','trans','unknown'))) for g in genes}
+    eg={g:(len(only),*(sum(1 for (n,h),v in persons.items() if h==g and v[0]==c) for c in('hom','hemi','trans','possible'))) for g in genes}
     bad=[]
     for what,e,a in (('person',persons,got),('pair',pairs,gp),('gene',eg,genes)):
         for k in sorted(set(e)|set(a),key=str):
             if e.get(k)!=a.get(k): bad.append(f'{what} {k}\n   expected {e.get(k)}\n   got      {a.get(k)}')
-    info=f'{prof} ps={ps} single={single} gq={mingq} n={len(names)} persons={len(persons)} pairs={len(pairs)} {dict(collections.Counter(v for v in pairs.values()))}'
+    info=f'{prof} ps={ps} pid={groups} single={single} gq={mingq} n={len(names)} persons={len(persons)} pairs={len(pairs)} {dict(collections.Counter(v for v in pairs.values()))}'
     if bad: return f'BAD {info}\n'+'\n'.join(bad[:6])+f'\n{len(bad)} differences'
     if not KEEP: shutil.rmtree(t)
     return 'ok '+info

@@ -20,6 +20,7 @@ mod args_sex;
 mod bed_qc;
 mod bigwig;
 mod chromosome_depth;
+mod cleanup;
 mod cmd_analytics;
 mod cmd_annotate;
 mod cmd_bench;
@@ -157,20 +158,21 @@ async fn main() -> ExitCode {
 async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
     match command {
         Command::Init(args) => cmd_write::run_init(&args).await,
-        Command::Ingest(args) => cmd_write::run_ingest(&args).await,
+        Command::Ingest(args) => Box::pin(cmd_write::run_ingest(&args)).await,
         Command::Replace(args) => cmd_replace::run_replace(&args).await,
         Command::Delete(args) => cmd_write::run_delete(&args).await,
         Command::Query(args) => cmd_read::run_query(&args).await,
         Command::An(args) => cmd_read::run_an(&args).await,
         Command::Annotate(args) => cmd_annotate::run_annotate(&args).await,
         Command::Export(args) => cmd_export::run_export(&args).await,
+        Command::Cleanup(args) => cleanup::run_cleanup(&args).await,
         Command::Compact(args) => cmd_write::run_compact(&args).await,
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
         Command::Bench(args) => cmd_read::run_bench(&args).await,
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
-        Command::Callsets(args) => cmd_callsets::run_callsets(&args).await,
+        Command::Callsets(args) => Box::pin(cmd_callsets::run_callsets(&args)).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
         Command::Fields(args) => cmd_fields::run_fields(&args).await,
         Command::Regions(args) => cmd_regions::run_regions(&args).await,

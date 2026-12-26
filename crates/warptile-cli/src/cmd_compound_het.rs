@@ -34,8 +34,12 @@ use crate::subject_table::{SampleLookup, is_missing};
 
 /// Columns of the sample table with the parents.
 const PARENTS: [&str; 2] = ["father", "mother"];
-/// Windows whose genotypes are read together, per worker thread.
+/// Most windows whose genotypes are read together, per worker thread.
 const WINDOWS_PER_THREAD: usize = 16;
+/// Genotypes that should be read together at most, which takes 24 bytes each.
+const CARRIERS_AT_ONCE: usize = 1 << 21;
+/// Lines that are made before they are written.
+const LINES_AT_ONCE: usize = 1 << 19;
 
 /// Executes `warptile compound-het`.
 ///
@@ -88,7 +92,7 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
         },
         totals: Totals::default(),
     };
-    search.run(&mut meta).await?;
+    search.run(&mut meta)?;
     let Search {
         output,
         phase,
@@ -224,6 +228,15 @@ struct Totals {
 }
 
 impl Totals {
+    fn add(&mut self, report: &Report) {
+        self.contradictions = self.contradictions.saturating_add(report.contradictions);
+        self.lost_phase = self.lost_phase.saturating_add(report.lost_phase);
+        for (_, class) in &report.classes {
+            let count = self.classes.entry(*class).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+
     fn describe(&self, status: &mut Value) {
         let classes = Class::COUNTED.iter().map(|class| {
             let count = self.classes.get(class).copied().unwrap_or_default();
@@ -245,15 +258,15 @@ impl Totals {
         }
         if self.lost_phase > 0 {
             warn!(
-                "{} times, a person in the class unknown has phased genotypes, but the store did not \
-                 keep the phase sets of the file (PS), so they prove nothing. A store with lossless \
-                 capsules keeps them",
+                "{} times, a person in the class possible has phased genotypes, but the store did not \
+                 keep the phase sets of the file (PS), so they prove nothing. The profiles \
+                 clinical-dual and biobank-dual keep them, for files imported with this version",
                 self.lost_phase
             );
         }
         set(
             status,
-            "unknown_for_lack_of_phase_sets",
+            "possible_for_lack_of_phase_sets",
             json!(self.lost_phase),
         );
     }
@@ -278,35 +291,41 @@ struct Search<'a> {
 impl Search<'_> {
     /// Goes through the store window by window and finishes each gene after its last window, so that
     /// only unfinished genes are held.
-    async fn run(&mut self, meta: &mut StoreMeta) -> Result<(), CoreError> {
+    fn run(&mut self, meta: &mut StoreMeta) -> Result<(), CoreError> {
         let contigs = meta.contigs.clone();
         let request = self.request();
         let (windows, last_window) = self.plan(&|contig| contigs.is_mitochondrial(contig));
         let mut sites = meta.region_sites()?;
         let mut unfinished: BTreeMap<GeneKey, Vec<Arc<Site>>> = BTreeMap::new();
-        let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
-        let mut on_contig = BTreeSet::new();
-        for windows in windows.chunk_by(|a, b| a.contig == b.contig) {
-            let Some(contig) = windows.first().map(|w| w.contig) else {
+        let threads = rayon::current_num_threads().max(1);
+        let mut batch = threads.saturating_mul(2);
+        for windows_here in windows.chunk_by(|a, b| a.contig == b.contig) {
+            let Some(contig) = windows_here.first().map(|w| w.contig) else {
                 continue;
             };
-            self.phase.enter(contig);
-            on_contig.clear();
-            let here = windows.iter().filter_map(|w| self.selected.in_window(*w));
-            on_contig.extend(here.flatten().copied());
+            let start = windows.partition_point(|w| w.contig < contig);
+            let upcoming = windows.iter().skip(start);
+            let upcoming = upcoming.filter_map(|w| Some((w.contig, self.selected.in_window(*w)?)));
+            self.phase.enter(contig, upcoming);
             let name = contigs.name_or_fallback(contig);
-            for windows in windows.chunks(batch.max(1)) {
-                let Some(now) = windows.last() else {
-                    continue;
-                };
+            let mut left = windows_here;
+            while let Some((windows, rest)) = left.split_at_checked(batch.min(left.len()))
+                && let Some(now) = windows.last()
+            {
+                left = rest;
                 let labels = sites.read_where(|window| windows.binary_search(&window).is_ok())?;
                 let read = windows.par_iter();
                 let read = read.map(|window| self.sites_of(*window, &labels, &request));
-                for site in read
-                    .collect::<Result<Vec<_>, CoreError>>()?
-                    .into_iter()
+                let read = read.collect::<Result<Vec<_>, CoreError>>()?;
+                let carriers = read
+                    .iter()
                     .flatten()
-                {
+                    .map(|site| site.carried.carriers.len());
+                let room = CARRIERS_AT_ONCE.saturating_mul(windows.len());
+                let fitting = room / carriers.sum::<usize>().max(1);
+                let most = threads.saturating_mul(WINDOWS_PER_THREAD);
+                batch = fitting.min(batch.saturating_mul(2)).clamp(threads, most);
+                for site in read.into_iter().flatten() {
                     for gene in self.genes_of(&site.carried.allele_uid) {
                         let sites = unfinished.entry((contig, gene)).or_default();
                         sites.push(Arc::clone(&site));
@@ -325,8 +344,7 @@ impl Search<'_> {
                     let sites = unfinished.remove(&key).unwrap_or_default();
                     (key.1, sites)
                 });
-                self.finish_genes(complete.collect(), &name, &on_contig)
-                    .await?;
+                self.finish_genes(complete.collect(), &name)?;
             }
         }
         self.totals.genes = last_window.len();
@@ -433,54 +451,64 @@ impl Search<'_> {
         Ok(sites.collect())
     }
 
-    async fn finish_genes(
+    fn finish_genes(
         &mut self,
         genes: Vec<(u32, Vec<Arc<Site>>)>,
         contig: &str,
-        on_contig: &BTreeSet<AlleleUid>,
     ) -> Result<(), CoreError> {
         let cohort = &self.cohort;
         let genes: Vec<GeneCarriers> = genes
             .into_par_iter()
             .map(|(gene, sites)| GeneCarriers::new(gene, sites, cohort))
             .collect();
+        let parts = genes.iter().filter_map(GeneCarriers::part);
+        let part = parts.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+        let part = part.unwrap_or_default();
         let unite = |mut a: BTreeSet<_>, mut b: BTreeSet<_>| {
             a.append(&mut b);
             a
         };
         let missing = genes.par_iter().map(|g| g.missing_phase(&self.phase));
         let missing = missing.reduce(BTreeSet::new, unite);
-        self.phase.read(&missing, on_contig).await?;
+        self.phase.read(&missing, part)?;
         let missing = genes
             .par_iter()
             .map(|g| g.missing_lines(&self.phase, cohort));
         let missing = missing.reduce(BTreeSet::new, unite);
-        self.phase.read(&missing, on_contig).await?;
+        self.phase.read(&missing, part)?;
         let header = &self.layer.header;
-        let reports: Vec<Option<(Place<'_>, Report)>> = genes
-            .par_iter()
-            .map(|gene| {
-                let place = Place {
-                    gene: header.gene(gene.gene)?,
-                    contig,
-                };
-                let report = gene.report(&place, &self.phase, cohort, self.wanted);
-                Some((place, report))
-            })
-            .collect();
-        for (gene, report) in genes.iter().zip(reports) {
-            let Some((place, report)) = report else {
-                continue;
-            };
-            let totals = &mut self.totals;
-            totals.impossible = totals.impossible.saturating_add(gene.impossible);
-            totals.contradictions = totals.contradictions.saturating_add(report.contradictions);
-            totals.lost_phase = totals.lost_phase.saturating_add(report.lost_phase);
-            for (_, class) in &report.classes {
-                let count = totals.classes.entry(*class).or_default();
-                *count = count.saturating_add(1);
+        let parts = genes.iter().flat_map(|gene| {
+            let place = header.gene(gene.gene).map(|gene| Place { gene, contig });
+            let parts = gene.parts(self.wanted).into_iter();
+            parts.filter_map(move |(persons, lines)| Some((gene, place?, persons, lines)))
+        });
+        let parts: Vec<_> = parts.collect();
+        let mut lines = 0_usize;
+        // The text of all is far too much for the memory if most alleles are selected.
+        let together = parts.chunk_by(|_, (.., next)| {
+            lines = lines.saturating_add(*next);
+            let is_one = lines < LINES_AT_ONCE;
+            lines = if is_one { lines } else { 0 };
+            is_one
+        });
+        let mut classes = Vec::new();
+        let mut written = parts.iter().skip(1).map(|(gene, ..)| gene.gene);
+        for parts in together {
+            let reports = parts.par_iter().map(|(gene, place, persons, _)| {
+                gene.report(persons.clone(), place, &self.phase, cohort, self.wanted)
+            });
+            let reports: Vec<Report> = reports.collect();
+            for ((gene, place, ..), mut report) in parts.iter().zip(reports) {
+                self.totals.add(&report);
+                self.output.write_persons(&report)?;
+                classes.append(&mut report.classes);
+                if written.next() != Some(gene.gene) {
+                    let impossible = &mut self.totals.impossible;
+                    *impossible = impossible.saturating_add(gene.impossible);
+                    self.output.write_gene(gene, place, &classes)?;
+                    classes.clear();
+                }
             }
-            self.output.write(gene, &place, &report)?;
         }
         Ok(())
     }
@@ -538,16 +566,20 @@ impl Output {
         })
     }
 
-    fn write(
-        &mut self,
-        gene: &GeneCarriers,
-        place: &Place<'_>,
-        report: &Report,
-    ) -> Result<(), CoreError> {
+    fn write_persons(&mut self, report: &Report) -> Result<(), CoreError> {
         put(&mut self.persons, &report.persons)?;
         if let Some(file) = &mut self.pairs {
             put(file, &report.pairs)?;
         }
+        Ok(())
+    }
+
+    fn write_gene(
+        &mut self,
+        gene: &GeneCarriers,
+        place: &Place<'_>,
+        classes: &[(GlobalSubjectId, Class)],
+    ) -> Result<(), CoreError> {
         let (Some(file), Some(first), Some(last)) =
             (&mut self.genes, gene.sites.first(), gene.sites.last())
         else {
@@ -564,7 +596,7 @@ impl Output {
         for group in &self.groups {
             let _ = write!(line, "\t{}", group.len());
             for class in Class::COUNTED {
-                let persons = report.classes.iter();
+                let persons = classes.iter();
                 let persons = persons.filter(|(s, c)| *c == class && group.contains(s));
                 let _ = write!(line, "\t{}", persons.count());
             }

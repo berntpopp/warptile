@@ -41,9 +41,11 @@ mod conditional_put;
 pub mod deletion_vectors;
 pub mod engine;
 mod engine_admin;
+mod engine_batch;
 mod engine_bulk;
 mod engine_capsules;
 mod engine_carried;
+mod engine_cleanup;
 mod engine_commit;
 mod engine_compact;
 mod engine_gc;
@@ -71,6 +73,7 @@ mod hidden_slots;
 mod kept_facts;
 pub mod kv;
 mod kv_object_store;
+mod local_files;
 pub mod manifest;
 mod manifest_manager;
 pub mod memwal;
@@ -90,6 +93,7 @@ pub mod query_region;
 mod query_resolve;
 mod query_stripe;
 mod query_window;
+mod slot_swaps;
 pub mod store_uri;
 mod stored_facts;
 mod subject_facts;
@@ -132,10 +136,12 @@ pub use deletion_vectors::{
     COMPACTION_TOMBSTONE_THRESHOLD, EncodedVector, INLINE_VECTOR_LIMIT, StripeMvccVector,
 };
 pub use engine::{DEFAULT_MAX_SHARD_ENTRIES, DEFAULT_MAX_WAL_BYTES, EngineConfig, WarptileEngine};
+pub use engine_batch::{ChangeReceipt, DEFAULT_MANY_CHANGES, PlannedChange};
 pub use engine_bulk::{
     BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport, BulkWindowIngestSession,
 };
 pub use engine_capsules::CapsuleIndex;
+pub use engine_cleanup::{CleanupReport, CleanupScope, FileCount};
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
 pub use engine_slot_capsules::CapsuleAttachment;

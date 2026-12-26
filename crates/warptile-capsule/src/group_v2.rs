@@ -241,7 +241,7 @@ pub(crate) fn encode_group_v2(
     if n_records > 0 {
         let mut pos_w = WireWriter::new();
         let mut prev = 0_u32;
-        for pos in positions {
+        for &pos in &positions {
             if pos_unsigned {
                 pos_w.write_varint_u64(u64::from(pos.saturating_sub(prev)));
             } else {
@@ -281,7 +281,9 @@ pub(crate) fn encode_group_v2(
         }
         match mode {
             CapsuleMode::LosslessClinical => encode_lossless_lanes(&mut w, &input.records)?,
-            CapsuleMode::QuantizedBiobank => encode_quantized_lanes(&mut w, &input.records)?,
+            CapsuleMode::QuantizedBiobank => {
+                encode_quantized_lanes(&mut w, &input.records, &positions)?;
+            }
         }
     }
 
@@ -303,9 +305,9 @@ pub(crate) fn encode_group_v2(
 }
 
 /// What precedes the lanes of a group.
-struct GroupHead {
+pub(crate) struct GroupHead {
     gflags: u8,
-    n_records: usize,
+    pub(crate) n_records: usize,
     n_blocks: usize,
     n_spans: usize,
     n_witnesses: usize,
@@ -314,9 +316,9 @@ struct GroupHead {
 }
 
 /// Allele, anchor, payload and flags of a record.
-type Identity = (AlleleUid, LocusAnchor, AllelePayload, AlleleFlags);
+pub(crate) type Identity = (AlleleUid, LocusAnchor, AllelePayload, AlleleFlags);
 
-fn decode_head<'b>(
+pub(crate) fn decode_head<'b>(
     bytes: &'b [u8],
     mode: CapsuleMode,
     budget: &mut DecodeBudget,
@@ -367,17 +369,19 @@ fn decode_head<'b>(
 }
 
 /// Decodes the identity lanes, which a group without records lacks. Calls `each`
-/// with the index and identity of every record but those of positions that are not `wanted`.
+/// with the index and identity of every record but those of positions that are not `wanted`, and
+/// returns the positions of all.
 #[allow(clippy::too_many_lines)]
-fn decode_identities(
+pub(crate) fn decode_identities(
     cur: &mut WireCursor<'_>,
     contig: ContigId,
     head: &GroupHead,
     budget: &mut DecodeBudget,
     wanted: impl Fn(u32) -> bool,
     mut each: impl FnMut(usize, Identity),
-) -> Result<(), CoreError> {
+) -> Result<Vec<u32>, CoreError> {
     let n_records = head.n_records;
+    let mut positions = Vec::with_capacity(n_records);
     let pos_unsigned = head.gflags & GFLAG_POS_UNSIGNED != 0;
     let single_coord = head.gflags & GFLAG_SINGLE_COORD != 0;
     let has_explicit_uids = head.gflags & GFLAG_HAS_EXPLICIT_UIDS != 0;
@@ -437,6 +441,7 @@ fn decode_identities(
             get_delta(&mut pos_cur, prev_pos)?
         };
         prev_pos = pos;
+        positions.push(pos);
 
         let coord_i = match coord_idx_cur.as_mut() {
             Some(c) => c.read_varint_u64()?,
@@ -522,7 +527,7 @@ fn decode_identities(
             "trailing bytes in group v2 identity lanes".to_owned(),
         ));
     }
-    Ok(())
+    Ok(positions)
 }
 
 /// The reads of the records at the ascending positions `wanted`, among others, without decoding
@@ -576,14 +581,14 @@ pub(crate) fn decode_group_v2(
     } else {
         let mut identities = Vec::with_capacity(n_records);
         let each = |_, identity| identities.push(identity);
-        decode_identities(&mut cur, contig, &head, budget, |_| true, each)?;
+        let positions = decode_identities(&mut cur, contig, &head, budget, |_| true, each)?;
         match mode {
             CapsuleMode::LosslessClinical => {
                 GroupRecords::Lossless(decode_lossless_lanes(&mut cur, identities, budget)?)
             }
-            CapsuleMode::QuantizedBiobank => {
-                GroupRecords::Quantized(decode_quantized_lanes(&mut cur, identities)?)
-            }
+            CapsuleMode::QuantizedBiobank => GroupRecords::Quantized(decode_quantized_lanes(
+                &mut cur, identities, &positions, budget,
+            )?),
         }
     };
 

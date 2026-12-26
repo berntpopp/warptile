@@ -340,6 +340,7 @@ impl PendingErasure {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        CoreError::reject_newer(MAGIC_FORMER, bytes)?;
         let later = [MAGIC_VERSIONS, MAGIC_FORMER];
         let later = later.into_iter().find(|magic| bytes.starts_with(magic));
         let magic = later.unwrap_or(MAGIC);

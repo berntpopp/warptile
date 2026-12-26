@@ -69,7 +69,10 @@ fn encode_fast_gt(gt: &GenotypeCall) -> Option<u8> {
     }
 }
 
-fn decode_fast_gt(code: u8, ext: &mut WireCursor<'_>) -> Result<GenotypeCall, CoreError> {
+pub(crate) fn decode_fast_gt(
+    code: u8,
+    ext: &mut WireCursor<'_>,
+) -> Result<GenotypeCall, CoreError> {
     match code {
         0..=24 => Ok(GenotypeCall {
             alleles: vec![decode_fast_allele(code / 5), decode_fast_allele(code % 5)],

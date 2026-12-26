@@ -421,6 +421,7 @@ impl RecordDecoder<'_> {
             flags,
             quality: PackedQuality::from_bytes(packed)?,
             source: None,
+            phase_set: None,
         })
     }
 }

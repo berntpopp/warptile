@@ -148,6 +148,7 @@ impl WarptileEngine {
         let registration = BulkRegistration {
             sealed_packs,
             callsets: callset_descs,
+            changed: Vec::new(),
             karyotype,
         };
         let snapshot = self
@@ -426,7 +427,7 @@ fn build_callset_descriptors(
         .collect())
 }
 
-fn seal_capsules_parallel(
+pub(crate) fn seal_capsules_parallel(
     cryptor: Option<&Arc<dyn EnvelopeCryptor>>,
     raw_capsules: Vec<(CallsetId, GlobalSubjectId, Vec<u8>)>,
 ) -> Result<Vec<(CallsetId, Vec<u8>)>, CoreError> {

@@ -19,7 +19,7 @@ use crate::facts::{SlotKind, WindowFact, derive_callset_facts};
 use crate::kept_facts::facts_kept_by;
 use crate::manifest::CallsetDescriptor;
 use crate::memwal::{CATALOG_WINDOW, WalRecord, WalShardKey};
-use crate::model::CallsetSubmission;
+use crate::model::{CallsetSubmission, IngestReceipt};
 
 /// A stored callset got a capsule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +45,22 @@ impl WalRecord {
             _ => None,
         }
     }
+}
+
+/// Fails if `facts` are not those of the slot of `desc`.
+pub(crate) fn ensure_facts_of(
+    desc: &CallsetDescriptor,
+    facts: &BTreeSet<WindowFact>,
+) -> Result<(), CoreError> {
+    let slot = (desc.subject, desc.modality, SlotKind::of(desc.partition));
+    let fits = |(_, fact): &WindowFact| (fact.subject(), fact.modality(), fact.slot()) == slot;
+    if facts.first().is_none_or(fits) {
+        return Ok(());
+    }
+    Err(CoreError::Storage(format!(
+        "the genotypes are not those of callset {}",
+        desc.callset_id.0
+    )))
 }
 
 impl WarptileEngine {
@@ -113,17 +129,44 @@ impl WarptileEngine {
     ) -> Result<UseReceipt, CoreError> {
         self.prepare_mutation().await?;
         let desc = self.usable_callset(callset)?;
-        let slot = SlotKind::of(desc.partition);
-        if let Some((_, first)) = facts.first()
-            && (first.subject(), first.modality(), first.slot())
-                != (desc.subject, desc.modality, slot)
-        {
-            return Err(CoreError::Storage(format!(
-                "the genotypes are not those of callset {}",
-                callset.0
-            )));
+        ensure_facts_of(&desc, facts)?;
+        self.use_facts(desc, facts, aside).await
+    }
+
+    /// Like [`Self::replace_callset`]. An old callset without a capsule gets `aside`, see
+    /// [`Self::use_callset_facts`]. The new one must then come without a capsule.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::replace_callset`].
+    pub async fn replace_with_capsule(
+        &mut self,
+        old_callset: CallsetId,
+        new_submission: CallsetSubmission,
+        aside: Option<Vec<u8>>,
+    ) -> Result<IngestReceipt, CoreError> {
+        self.prepare_mutation().await?;
+        let old = self.check_replacement(old_callset, &new_submission)?;
+        let facts = derive_callset_facts(&new_submission, self.staged.policy.min_dp)?;
+        self.replace_by_facts(old, &new_submission, &facts, aside)
+            .await
+    }
+
+    /// Fails unless `old` can stop being the current callset without losing its genotypes: it needs a
+    /// capsule, or `aside`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if it has neither.
+    pub(crate) fn check_aside(
+        old: &CallsetDescriptor,
+        aside: Option<&[u8]>,
+    ) -> Result<(), CoreError> {
+        if old.location.is_some() || aside.is_some() {
+            return Ok(());
         }
-        self.switch_slot(desc, facts, aside).await
+        Err(CoreError::Storage(format!(
+            "callset {} cannot be set aside: its genotypes are stored only as the current ones",
+            old.callset_id.0
+        )))
     }
 
     /// Stores `raw` as the capsule of `desc`. If that fills the pack, a sealed copy is uploaded and
@@ -161,13 +204,10 @@ impl WarptileEngine {
         desc: &mut CallsetDescriptor,
         aside: Option<&[u8]>,
     ) -> Result<Option<BlobPackDescriptor>, CoreError> {
+        Self::check_aside(desc, aside)?;
         match aside {
-            _ if desc.location.is_some() => Ok(None),
-            Some(raw) => self.attach_capsule(desc, raw).await,
-            None => Err(CoreError::Storage(format!(
-                "callset {} cannot be set aside: its genotypes are stored only as the current ones",
-                desc.callset_id.0
-            ))),
+            Some(raw) if desc.location.is_none() => self.attach_capsule(desc, raw).await,
+            _ => Ok(None),
         }
     }
 

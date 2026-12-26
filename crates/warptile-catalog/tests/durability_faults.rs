@@ -27,7 +27,8 @@ use object_store::{
     ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use warptile_catalog::{
-    CallsetStatus, CasStrategy, CompactionOptions, ObjectStoreCatalogKv, WarptileEngine,
+    CallsetStatus, CasStrategy, CleanupScope, CompactionOptions, EngineConfig,
+    ObjectStoreCatalogKv, WarptileEngine,
 };
 use warptile_core::{CallsetId, CoreError, GlobalSubjectId, SexKaryotype, SubjectStripeId};
 
@@ -146,7 +147,11 @@ async fn open(
     strategy: CasStrategy,
 ) -> std::result::Result<WarptileEngine, CoreError> {
     let kv = ObjectStoreCatalogKv::new(Arc::clone(&store), "catalog", strategy);
-    WarptileEngine::open_with(store, kv, cfg(true)).await
+    let config = EngineConfig {
+        many_changes: BATCH.len(),
+        ..cfg(true)
+    };
+    WarptileEngine::open_with(store, kv, config).await
 }
 
 /// What the client was told about one callset.
@@ -171,6 +176,9 @@ struct Client {
 
 /// Second callset of the slot of callset 6.
 const VERSION: u64 = 140;
+
+/// Callsets of two stripes that are replaced in one step, each with its replacement.
+const BATCH: [(u64, u64); 2] = [(8, 150), (9, 151)];
 
 impl Client {
     fn note(&mut self, ids: &[u64], ok: bool, then: Told) {
@@ -198,6 +206,13 @@ impl Client {
             });
             assert!(current[0] != current[1], "{at}: one current callset");
         }
+        let is_active = |id| {
+            let desc = engine.callset(CallsetId(id));
+            desc.is_some_and(|d| d.status == CallsetStatus::Active)
+        };
+        let replaced = BATCH.map(|(old, new)| (is_active(old), is_active(new)));
+        assert_eq!(replaced[0], replaced[1], "{at}: all of a batch or nothing");
+        assert!(replaced[0].0 != replaced[0].1, "{at}: one current callset");
         for (&id, &told) in &self.told {
             let is_active = engine
                 .callset(CallsetId(id))
@@ -218,6 +233,12 @@ fn victim() -> GlobalSubjectId {
 fn subject_of(id: u64) -> GlobalSubjectId {
     subj((id % 2) as u32, id as u16)
 }
+
+/// No other engine uses the store.
+const ALL: CleanupScope = CleanupScope {
+    exclusive: true,
+    dry_run: false,
+};
 
 /// Callsets already stored, two short of filling pack 0.
 const PRELOADED: u64 = 62;
@@ -307,6 +328,23 @@ async fn version_step(
     }
 }
 
+/// Replaces the callsets of [`BATCH`] in one compaction.
+async fn batch_step(
+    e: &mut WarptileEngine,
+    client: &mut Client,
+) -> std::result::Result<(), CoreError> {
+    let mut plans = Vec::new();
+    for (old, new) in BATCH {
+        plans.push(e.plan_replacement(CallsetId(old), sub(new, subject_of(old)), None)?);
+    }
+    let r = e.change_callsets(plans).await.map(|_| ());
+    for (old, new) in BATCH {
+        client.note(&[old], r.is_ok(), Told::Absent);
+        client.note(&[new], r.is_ok(), Told::Present);
+    }
+    r
+}
+
 /// Runs every kind of mutation, recording what was acknowledged.
 async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy) {
     const FORCE: CompactionOptions = CompactionOptions { force: true };
@@ -314,7 +352,7 @@ async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy
     let Ok(mut e) = open(Arc::clone(store), s).await else {
         return;
     };
-    for step in 0..17 {
+    for step in 0..20 {
         let result = match step {
             // Fills and seals pack 0, then opens pack 1.
             0..=3 => {
@@ -363,6 +401,9 @@ async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy
                 r.map(|_| ())
             }
             11 => e.gc_unreferenced_objects().await.map(|_| ()),
+            17 => batch_step(&mut e, client).await,
+            18 => e.clean_up_superseded().await.map(|_| ()),
+            19 => e.clean_up(ALL).await.map(|_| ()),
             _ => version_step(&mut e, client, step).await,
         };
         if let Err(error) = result {
@@ -402,12 +443,17 @@ async fn run_case(base: &InMemory, s: CasStrategy, fault: Fault, at: u64) -> u64
     });
     let mut client = Client::default();
     client.note(&(0..PRELOADED).collect::<Vec<_>>(), true, Told::Present);
-    workload(&mut client, &faulty, s).await;
+    Box::pin(workload(&mut client, &faulty, s)).await;
 
     let healthy: Arc<dyn ObjectStore> = inner.clone();
-    let mut e = open(Arc::clone(&healthy), s)
+    let e = open(Arc::clone(&healthy), s)
         .await
         .unwrap_or_else(|err| panic!("{label}: reopen failed: {err}"));
+    client.check(&e, &label).await;
+    e.clean_up(ALL).await.unwrap();
+    assert_eq!(e.clean_up(ALL).await.unwrap().total().files, 0, "{label}");
+    drop(e);
+    let mut e = open(Arc::clone(&healthy), s).await.unwrap();
     client.check(&e, &label).await;
     if client.shred == Some(true) {
         erasure::assert_erased(&dump(&inner).await, victim(), 5, "XXY");

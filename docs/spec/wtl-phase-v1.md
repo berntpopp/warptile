@@ -90,7 +90,7 @@ heterozygotes. Scrubbing a subject removes it from all lists and codes the order
 
 ## 5. What Is Not Kept
 
-- Phase sets (`PS`, `PSL`) are only in capsules, so profiles without capsules drop them. Two phased
+- Phase sets (`PS`, `PSL`, `PID`) are only in [capsules](warp-phase-sets.md), so profiles without capsules drop them. Two phased
   calls of a subject in different phase sets are both written with `|`.
 - A `*` inferred from an upstream deletion has no haplotype.
 - There is one state per subject and position. If two lines at a position disagree about a subject

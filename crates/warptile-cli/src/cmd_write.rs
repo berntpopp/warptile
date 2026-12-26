@@ -14,6 +14,7 @@ use warptile_core::{
 };
 
 use crate::args::{CapsuleModeArg, CompactArgs, DeleteArgs, IngestArgs, IngestFormatArg, InitArgs};
+use crate::cleanup;
 use crate::cmd_ingest::{
     ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file,
     resolve_ingest_format,
@@ -92,6 +93,7 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
     }
     let snapshot = engine.flush().await?;
     meta.save()?;
+    cleanup::after_change(&mut engine, &args.access).await;
     info!(
         store = %args.access.store,
         seq = snapshot.seq.0,
@@ -160,7 +162,7 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         karyotype: SexKaryotype::from(args.karyotype),
         storage_profile,
     };
-    match format {
+    let report = match format {
         IngestFormatArg::Rgfa => {
             ingest_rgfa_file(&mut engine, &mut meta, cryptor_ref, args, params).await
         }
@@ -170,7 +172,9 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         IngestFormatArg::Auto | IngestFormatArg::Vcf | IngestFormatArg::Bcf => {
             ingest_vcf_or_bcf_file(&mut engine, &mut meta, cryptor_ref, args, params).await
         }
-    }
+    }?;
+    cleanup::after_change(&mut engine, &args.access).await;
+    Ok(report)
 }
 
 /// Executes `warptile delete` (callset retraction and/or irreversible GDPR subject crypto-shredding,
@@ -261,6 +265,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     let (newly_shredded, gc_deleted_objects) = removed?;
     let pruned_alleles = erasure.finish(&args.access, &engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
+    cleanup::after_change(&mut engine, &args.access).await;
 
     Ok(json!({
         "status": "deleted",
@@ -331,6 +336,7 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
     // Stores of older versions get summaries, and the site format these are matched with.
     meta.save()?;
     refresh_summaries(&mut engine, &meta).await;
+    let cleaned = cleanup::everything(&engine, &args.access).await?;
     let summary: Vec<serde_json::Value> = results
         .iter()
         .map(|r| {
@@ -348,6 +354,7 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
     Ok(json!({
         "status": "compacted",
         "compacted_stripes": summary,
+        "cleanup": cleaned,
         "committed_seq": engine.current_snapshot().seq.0,
     }))
 }

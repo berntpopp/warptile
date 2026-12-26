@@ -31,7 +31,7 @@ pub const CATALOG_WINDOW: WindowId = WindowId {
 pub const WINDOW_GLOBAL_STRIPE: SubjectStripeId = SubjectStripeId(u32::MAX);
 
 /// Approximate baseline memory overhead per `WalEntry` in RAM (`bytes`).
-const ENTRY_BASE_BYTES: u64 = 160;
+pub(crate) const ENTRY_BASE_BYTES: u64 = 160;
 
 /// `MemWAL` shard key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

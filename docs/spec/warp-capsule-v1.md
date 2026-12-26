@@ -210,7 +210,7 @@ that subject to fail closed with `CoreError::CryptoShredded`.
 After stripping the 12-byte `(callset_id, METADATA_SECTION_ID)` prefix, the
 metadata plaintext holds (`METADATA_VERSION = 1`, or `2` with site calls, Section 4.1):
 
-`version: u8 (1) | mode: u8 (0=LosslessClinical, 1=QuantizedBiobank) | partition: u8 (0=GermlineDiploid, 1=SomaticDisjoint) | CallsetProvenanceDiff | spanning_total: varint u64 | witness_total: varint u64`
+`version: u8 (1) | mode: u8 (0=LosslessClinical, 1=QuantizedBiobank, 2=1 with phase sets) | partition: u8 (0=GermlineDiploid, 1=SomaticDisjoint) | CallsetProvenanceDiff | spanning_total: varint u64 | witness_total: varint u64`
 
 Version `2` appends the site calls. Capsules without them are written as version `1`.
 
@@ -471,7 +471,7 @@ allele `1`, any other `2`) does not tell the source genotype, whose `ALT` index 
 `1`, or that have `WARP:` tags (source line and spelling): varint count, then per record
 the varint distance from the previous one, varint `source_alt_index`, the genotype as in
 lossless records with the allele indices of the source line, and the `WARP:` tags.
-The bit for a missing `AD` is also set if `AD` exceeds `DP`.
+The bit for a missing `AD` is also set if `AD` exceeds `DP`. `qflags` `0x20`: [phase sets](warp-phase-sets.md) come last.
 
 #### 5.3.3 Missing Quality
 

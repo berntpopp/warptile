@@ -159,16 +159,16 @@ fn parents_prove_where_two_alleles_lie() {
         classes(&store, "o"),
         [
             "KID AAA trans parents",
-            "KID CCC unknown .",
-            "KID DDD unknown .",
+            "KID CCC possible .",
+            "KID DDD possible .",
             "KID EEE hom .",
-            "KID FFF unknown .",
+            "KID FFF possible .",
             "KID HHH trans parents",
             "KID III trans genotype",
             // Her own parents are not known.
-            "MOM BBB unknown .",
-            "MOM DDD unknown .",
-            "ONE AAA unknown .",
+            "MOM BBB possible .",
+            "MOM DDD possible .",
+            "ONE AAA possible .",
         ]
     );
     assert_eq!(status["with_both_parents"], 1);
@@ -192,7 +192,7 @@ fn parents_prove_where_two_alleles_lie() {
         "N_EVERYONE",
         "HOM_EVERYONE",
         "TRANS_EVERYONE",
-        "UNKNOWN_EVERYONE",
+        "POSSIBLE_EVERYONE",
     ];
     assert_eq!(numbers.map(|c| aaa[c].as_str()), ["4", "0", "1", "1"]);
     assert_eq!(
@@ -231,17 +231,17 @@ fn persons_groups_and_wrong_requests() {
     ];
     store.run("compound-het", &[&args[..], &groups, &define].concat());
     let row = &table(&store, "g")[&("AAA".to_owned(), ".".to_owned())];
-    // Nobody has parents here, so both are unknown.
+    // Nobody has parents here, so both are possible.
     let columns = [
         "N_PATIENTS",
-        "UNKNOWN_PATIENTS",
+        "POSSIBLE_PATIENTS",
         "N_OTHERS",
-        "UNKNOWN_OTHERS",
+        "POSSIBLE_OTHERS",
     ];
     assert_eq!(columns.map(|c| row[c].as_str()), ["1", "1", "2", "1"]);
     let status = store.run("compound-het", &[&args[..], &["--samples", "ONE"]].concat());
     assert_eq!(status["persons"], 1);
-    assert_eq!(classes(&store, "o"), ["ONE AAA unknown ."]);
+    assert_eq!(classes(&store, "o"), ["ONE AAA possible ."]);
 
     let error = store.fail("compound-het", &["--out", &out]);
     assert!(error.contains("--where is needed"), "{error}");
@@ -300,34 +300,82 @@ fn phased(profile: &str, versions: bool) -> Vec<String> {
 
 #[test]
 fn phase_holds_within_a_phase_set() {
+    let with = phased("clinical-dual", false);
     assert_eq!(
-        phased("clinical-dual", false),
+        with,
         [
             // The parents decide only one of the two alleles, the phase the pair.
             "KID AAA trans phase",
             // The gene has no allele that tells whose copy it is.
-            "KID BBB unknown .",
-            "KID CCC unknown .",
+            "KID BBB possible .",
+            "KID CCC possible .",
             // The third allele is from the mother and on the same copy as the second.
             "KID DDD trans parents,phase+parents",
             "ONE AAA trans phase",
-            "ONE BBB unknown .",
-            "ONE CCC unknown .",
-            "ONE DDD unknown .",
+            "ONE BBB possible .",
+            "ONE CCC possible .",
+            "ONE DDD possible .",
         ]
     );
+    assert_eq!(phased("biobank-dual", false), with);
     // This profile does not keep phase sets, so phased genotypes prove nothing.
-    let without = phased("biobank-dual", false);
+    let without = phased("locus-bcf", false);
     let proven: Vec<&String> = without
         .iter()
-        .filter(|line| !line.ends_with("unknown ."))
+        .filter(|line| !line.ends_with("possible ."))
         .collect();
     assert_eq!(proven, ["KID DDD trans parents"]);
 }
 
+/// `PGT` and `PID` of GATK tell the copies where `GT` does not.
+#[test]
+fn physical_phasing_is_read_where_gt_is_not_phased() {
+    const TAGS: &str = "##FORMAT=<ID=PGT,Number=1,Type=String,Description=\"Phase\">\n\
+                        ##FORMAT=<ID=PID,Number=1,Type=String,Description=\"Group\">\n";
+    let vcf = cohort(
+        &format!("{HEADER}{TAGS}"),
+        "ONE TWO",
+        &[
+            "chr1 1000 A G GT:PGT:PID 0/1:0|1:1000_A_G 0/1:0|1:1000_A_G",
+            "chr1 1100 C T GT:PGT:PID 0/1:1|0:1000_A_G 0/1:0|1:1000_A_G",
+            "chr1 5000 A G GT:PGT:PID 0/1:0|1:5000_A_G 0/1",
+            "chr1 5100 C T GT:PGT:PID 0/1:1|0:5100_C_T 0/1:1|0:1000_A_G",
+        ],
+    );
+    let genes = [
+        "chr1 1000 A G AAA HIGH",
+        "chr1 1100 C T AAA HIGH",
+        "chr1 5000 A G BBB HIGH",
+        "chr1 5100 C T BBB HIGH",
+    ];
+    for profile in ["clinical-dual", "biobank-dual", "locus-bcf"] {
+        for bulk in [&[][..], &["--bulk-load"]] {
+            let store = Store::init(&["--plaintext"]);
+            let vcf = store.write("c.vcf", &vcf);
+            let args = [&["--input", &vcf, "--profile", profile][..], bulk].concat();
+            store.run("ingest", &args);
+            let genes = store.write("a.tsv", &annotation(&genes));
+            store.run("annotate", &["--input", &genes]);
+            let out = store.path("o");
+            store.run("compound-het", &["--where", WHERE, "--out", &out, "--cis"]);
+            let expected = if profile == "locus-bcf" {
+                ["possible .", "possible .", "possible .", "possible ."]
+            } else {
+                ["trans phase", "possible .", "cis .", "possible ."]
+            };
+            let people = ["ONE AAA", "ONE BBB", "TWO AAA", "TWO BBB"].iter();
+            let expected: Vec<String> = people
+                .zip(expected)
+                .map(|(who, class)| format!("{who} {class}"))
+                .collect();
+            assert_eq!(classes(&store, "o"), expected, "{profile} {bulk:?}");
+        }
+    }
+}
+
 #[test]
 fn stored_versions_do_not_change_the_result() {
-    for profile in ["clinical-dual", "locus-bcf", "locus-gt"] {
+    for profile in ["clinical-dual", "biobank-dual", "locus-bcf", "locus-gt"] {
         assert_eq!(phased(profile, true), phased(profile, false), "{profile}");
     }
 }
@@ -387,10 +435,10 @@ fn a_poor_genotype_is_missing_in_children_and_parents() {
     store.run("compound-het", &args);
     assert_eq!(
         classes(&store, "o"),
-        ["KID AAA trans parents", "ONE AAA unknown ."]
+        ["KID AAA trans parents", "ONE AAA possible ."]
     );
     store.run("compound-het", &[&args[..], &["--min-gq", "20"]].concat());
-    assert_eq!(classes(&store, "o"), ["KID AAA unknown ."]);
+    assert_eq!(classes(&store, "o"), ["KID AAA possible ."]);
     let row = &table(&store, "o")[&("KID".to_owned(), "AAA".to_owned())];
     assert_eq!(row["VARIANTS"], "1000:A:G:perhaps_father,1100:C:T:mother");
 }

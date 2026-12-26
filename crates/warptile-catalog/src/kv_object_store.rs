@@ -26,7 +26,7 @@ use object_store::path::Path;
 use object_store::{
     ObjectMeta, ObjectStore, ObjectStoreExt as _, PutMode, PutPayload, UpdateVersion,
 };
-use warptile_core::CoreError;
+use warptile_core::{CoreError, crash_point};
 
 use crate::conditional_put::put_conditional;
 use crate::frame::{hex_decode, hex_encode, store_err};
@@ -152,6 +152,29 @@ impl ObjectStoreCatalogKv {
             }
         }
         path
+    }
+
+    /// The object that the creation of `key` writes. Under both strategies it exists as long as the
+    /// key does, and a key that is never swapped has no other one.
+    pub(crate) fn first_object(&self, key: &str) -> Path {
+        match self.strategy {
+            CasStrategy::ConditionalUpdate => self.key_path(key),
+            CasStrategy::VersionedCreate => self.version_path(key, 1),
+        }
+    }
+
+    /// Where the objects of all keys are that begin with `prefix`, which ends with a `/`.
+    pub(crate) fn directory(&self, prefix: &str) -> Path {
+        self.prefix_dir_path(prefix)
+    }
+
+    /// Changes the value of a key that is never swapped, in place and without any condition.
+    pub(crate) async fn overwrite_first(&self, key: &str, value: &[u8]) -> Result<(), CoreError> {
+        crash_point();
+        let payload = PutPayload::from(encode_kv_frame(1, value));
+        let path = self.first_object(key);
+        let put = self.store.put(&path, payload).await;
+        put.map(|_| ()).map_err(|e| store_err(&e))
     }
 
     fn version_path(&self, key: &str, seq: u64) -> Path {

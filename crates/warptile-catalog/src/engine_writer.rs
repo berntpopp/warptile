@@ -16,7 +16,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use warptile_core::CoreError;
+use warptile_core::{CoreError, SnapshotSeq};
 
 use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::frame::fresh_object_uid;
@@ -37,6 +37,10 @@ pub(crate) struct WriterState {
     pub(crate) lost: bool,
     /// Objects that this engine's own commits stopped referencing.
     pub(crate) superseded: BTreeSet<String>,
+    /// Catalog pages that this engine's own commits stopped referencing.
+    pub(crate) superseded_pages: BTreeSet<String>,
+    /// Snapshots that this engine's own commits replaced.
+    pub(crate) superseded_snapshots: Vec<SnapshotSeq>,
     /// Cloned by every open bulk session.
     pub(crate) bulk_sessions: Arc<()>,
 }
@@ -49,6 +53,8 @@ impl WriterState {
             owned: false,
             lost: false,
             superseded: BTreeSet::new(),
+            superseded_pages: BTreeSet::new(),
+            superseded_snapshots: Vec::new(),
             bulk_sessions: Arc::new(()),
         })
     }
@@ -163,6 +169,7 @@ impl WarptileEngine {
             Err(CoreError::CasConflict { .. }) => return Err(self.lost_store_err()),
             Err(e) => return Err(e),
         };
+        self.writer.superseded_snapshots.push(self.committed.seq);
         self.staged.seq = committed.seq;
         self.staged.parent_seq = committed.parent_seq;
         self.staged.created_at_epoch_ms = committed.created_at_epoch_ms;

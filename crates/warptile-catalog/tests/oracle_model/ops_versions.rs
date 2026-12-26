@@ -1,13 +1,13 @@
 //! Operations on several stored callsets of one slot, mixed with those of [`super::ops`].
 
-use proptest::prelude::*;
 use std::collections::BTreeSet;
 
+use proptest::prelude::*;
 use warptile_catalog::{
-    AlleleNumbers, CallsetStatus, CallsetSubmission, CompactionOptions, FactOwner, SlotKind,
-    WarptileEngine, WindowFact, decode_stored_facts, encode_stored_facts,
+    AlleleNumbers, CallsetStatus, CallsetSubmission, CleanupScope, CompactionOptions, FactOwner,
+    SlotKind, WarptileEngine, WindowFact, decode_stored_facts, encode_stored_facts,
 };
-use warptile_core::{AlleleUid, CallsetId, CoreError};
+use warptile_core::{AlleleUid, CallsetId, CoreError, PartitionKind};
 
 use super::ops::{GermlinePayloadGen, Op, SomaticCallGen, arb_op};
 use super::ops_exec::{
@@ -27,6 +27,17 @@ pub enum Payload {
     Somatic(Vec<SomaticCallGen>),
 }
 
+/// Which outdated files to delete.
+#[derive(Debug, Clone, Copy)]
+pub enum Cleaning {
+    /// Those of this engine.
+    Own,
+    /// All of them.
+    Everything,
+    /// All that no snapshot of the last day needs.
+    WithReaders,
+}
+
 /// One step. `pick` chooses among the callsets to which the step applies.
 #[derive(Debug, Clone)]
 pub enum VersionOp {
@@ -36,11 +47,16 @@ pub enum VersionOp {
     Keep(usize, usize, Payload),
     Use(usize),
     SetAside(usize),
+    /// Changes the current callsets of several slots at once: a payload
+    /// replaces the current one, without one a stored callset is used.
+    Batch(Vec<(usize, Option<Payload>)>),
     Purge(usize),
     /// Erases a subject from every object.
     Erase(usize),
     /// Drops the engine without a flush and opens the store again.
     Crash,
+    /// Deletes outdated files.
+    CleanUp(Cleaning),
 }
 
 fn arb_payload() -> impl Strategy<Value = Payload> {
@@ -71,9 +87,17 @@ fn arb_version_op() -> impl Strategy<Value = VersionOp> {
         6 => slot().prop_map(|(s, m, p)| VersionOp::Keep(s, m, p)),
         8 => any::<usize>().prop_map(VersionOp::Use),
         3 => any::<usize>().prop_map(VersionOp::SetAside),
+        6 => prop::collection::vec((any::<usize>(), prop::option::of(arb_payload())), 1..=4)
+            .prop_map(VersionOp::Batch),
         3 => any::<usize>().prop_map(VersionOp::Purge),
         1 => (0..SUBJECTS).prop_map(VersionOp::Erase),
         4 => Just(VersionOp::Crash),
+        5 => prop_oneof![
+            Just(Cleaning::Own),
+            Just(Cleaning::Everything),
+            Just(Cleaning::WithReaders),
+        ]
+        .prop_map(VersionOp::CleanUp),
         8 => arb_other().prop_map(VersionOp::Other),
     ]
 }
@@ -211,6 +235,117 @@ async fn use_stored(engine: &mut WarptileEngine, oracle: &mut ReferenceOracle, p
     }
 }
 
+/// Changes several slots at once, in the log or in one compaction depending on the configuration.
+async fn apply_batch(
+    engine: &mut WarptileEngine,
+    oracle: &mut ReferenceOracle,
+    batch: &[(usize, Option<Payload>)],
+    universe: &Universe,
+    next: &mut u64,
+) {
+    let tiles_only = engine.storage_profile().is_locus_only();
+    let mut slots = BTreeSet::new();
+    let (mut plans, mut expected) = (Vec::new(), Vec::new());
+    for (pick, payload) in batch {
+        let wanted = |c: &OracleCallsetMeta| match payload {
+            Some(_) => c.status == CallsetStatus::Active,
+            None => c.status.is_set_aside() && !c.purged && !c.capsule_bytes.is_empty(),
+        };
+        let Some(id) = oracle.picked(*pick, wanted) else {
+            continue;
+        };
+        let old = oracle.callsets[&id].submission.clone();
+        if !slots.insert((old.subject, old.modality, SlotKind::of(old.partition))) {
+            continue;
+        }
+        let new = payload.as_ref().map(|payload| {
+            let id = alloc_callset_id(next);
+            let (subject, modality) = (old.subject, old.modality);
+            match (payload, old.partition) {
+                (Payload::Germline(p), PartitionKind::GermlineDiploid) => {
+                    build_germline_submission(id, subject, modality, p, universe)
+                }
+                (Payload::Somatic(c), PartitionKind::SomaticDisjoint) => {
+                    build_somatic_submission(id, subject, modality, c, false, universe)
+                }
+                _ => {
+                    let mut same = old.clone();
+                    same.callset_id = id;
+                    same
+                }
+            }
+        });
+        if let Some(mut new) = new {
+            let mut aside = None;
+            if tiles_only {
+                new.capsule_bytes.clear();
+                aside = new.callset_id.0.is_multiple_of(2).then_some(id);
+            }
+            let aside = aside.and_then(|old| capsule_for(engine, old));
+            oracle.note_capsule(id, aside.as_ref());
+            plans.push(engine.plan_replacement(id, new.clone(), aside).unwrap());
+            expected.push((id, Some(new)));
+        } else if tiles_only {
+            let facts = facts_in_capsule(engine, id).await;
+            let former = oracle.active_callset_id(old.subject, old.modality, old.partition);
+            let aside = former.and_then(|former| capsule_for(engine, former));
+            if let (Some(former), true) = (former, aside.is_some()) {
+                let lossy = engine.plan_use_facts(id, facts.clone(), None);
+                assert!(lossy.is_err());
+                oracle.note_capsule(former, aside.as_ref());
+            }
+            plans.push(engine.plan_use_facts(id, facts, aside).unwrap());
+            expected.push((id, None));
+        } else {
+            let mut content = old;
+            content.capsule_bytes.clear();
+            plans.push(engine.plan_use(content).unwrap());
+            expected.push((id, None));
+        }
+    }
+    let stripes: BTreeSet<_> = slots.iter().map(|s| s.0.stripe_id().unwrap()).collect();
+    let generation = |e: &WarptileEngine| -> Vec<_> {
+        let of = stripes.iter().map(|s| (*s, e.stripe_generation(*s)));
+        of.collect()
+    };
+    let before = generation(engine);
+    let receipts = engine.change_callsets(plans).await.unwrap();
+    assert_eq!(receipts.len(), expected.len());
+    for (receipt, (id, new)) in receipts.iter().zip(expected) {
+        if let Some(new) = new {
+            assert_eq!(
+                (receipt.callset_id, receipt.former),
+                (new.callset_id, Some(id))
+            );
+            oracle.replace_callset(id, &new);
+        } else {
+            let former = oracle.use_callset(id);
+            assert_eq!((receipt.callset_id, receipt.former), (id, former));
+        }
+    }
+    for ((stripe, old), (_, new)) in before.into_iter().zip(generation(engine)) {
+        if old != new {
+            oracle.compact_stripe(stripe, CompactionOptions { force: true });
+        }
+    }
+}
+
+/// Deletes all outdated files, which a second cleanup must find gone.
+async fn clean_up(engine: &WarptileEngine, exclusive: bool) {
+    let mut scope = CleanupScope {
+        exclusive,
+        dry_run: true,
+    };
+    let planned = engine.clean_up(scope).await.unwrap();
+    scope.dry_run = false;
+    assert_eq!(engine.clean_up(scope).await.unwrap(), planned);
+    let after = engine.clean_up(scope).await.unwrap();
+    assert_eq!((after.total().files, after.waiting), (0, planned.waiting));
+    if exclusive {
+        assert_eq!(after.waiting.files, 0);
+    }
+}
+
 /// Executes one step on both sides. Crashes are left to the caller.
 pub async fn apply_version_op(
     engine: &mut WarptileEngine,
@@ -275,6 +410,7 @@ pub async fn apply_version_op(
                 engine.set_aside_callset(id).await.unwrap_err();
             }
         }
+        VersionOp::Batch(batch) => apply_batch(engine, oracle, batch, universe, next).await,
         VersionOp::Purge(pick) => {
             let Some(id) = oracle.picked(*pick, |c| c.status != CallsetStatus::Shredded) else {
                 return;
@@ -306,6 +442,12 @@ pub async fn apply_version_op(
             if engine.stripe_generation(stripe) != before {
                 oracle.compact_stripe(stripe, CompactionOptions { force: true });
             }
+        }
+        VersionOp::CleanUp(Cleaning::Own) => {
+            engine.clean_up_superseded().await.unwrap();
+        }
+        VersionOp::CleanUp(cleaning) => {
+            clean_up(engine, matches!(cleaning, Cleaning::Everything)).await;
         }
         VersionOp::Crash => {}
     }

@@ -78,6 +78,10 @@ pub struct WarpCapsuleData {
     /// Genotypes by source line, for samples of a bulk load whose lines are stored once.
     #[serde(default)]
     pub site_calls: Option<SiteCalls>,
+    /// The source file declares phase sets, and the capsule is quantized. It then says that it has
+    /// them. Lossless capsules always do.
+    #[serde(default)]
+    pub keeps_phase_sets: bool,
 }
 
 impl WarpCapsuleData {
@@ -103,6 +107,7 @@ impl WarpCapsuleData {
             spanning_deletions: Vec::new(),
             witnesses: Vec::new(),
             site_calls: None,
+            keeps_phase_sets: false,
         }
     }
 

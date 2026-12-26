@@ -375,3 +375,57 @@ fn replace_and_versions_go_together() {
     store.run("callsets", &["--use", "3"]);
     assert_same(&calls(&store), &solo(2), "again");
 }
+
+/// Cleaning up removes neither the capsules of versions that are not current nor the lists of their
+/// alleles, which exist in no other file.
+#[test]
+fn cleaning_up_keeps_what_the_other_versions_need() {
+    let mut state = 77;
+    for (profile, flags) in [("locus-bcf", &["--plaintext"][..]), ("locus-gt", &[])] {
+        let [first, second] = [(); 2].map(|()| vcf(&mut state, &SAMPLES));
+        let store = fresh(flags, profile, &[&first]);
+        let input = store.write("second.vcf", &second);
+        store.run(
+            "ingest",
+            &["--input", &input, "--keep-current", "--label", "b"],
+        );
+        let old = more_answers(&store);
+        let mut new = Vec::new();
+        for (round, (target, other)) in [("4", "1"), ("1", "4"), ("4", "1"), ("1", "4")]
+            .into_iter()
+            .enumerate()
+        {
+            let context = format!("{profile} round {round}");
+            let first: u64 = target.parse().unwrap();
+            for id in first..first + 3 {
+                store.run("callsets", &["--use", &id.to_string()]);
+            }
+            let lists = |store: &Store| {
+                let root = store.path("store/warptile_meta");
+                files_below(Path::new(&root))
+                    .into_iter()
+                    .filter(|(name, _)| name.contains("site_"))
+                    .collect::<Vec<_>>()
+            };
+            let out = store.path("aside.vcf");
+            let export = ["--format", "vcf", "--callset-id", other, "--output", &out];
+            store.run("export", &export);
+            let (aside, kept) = (fs::read_to_string(&out).unwrap(), lists(&store));
+            assert!(kept.iter().any(|(name, _)| name.contains("site_names")));
+            if round == 2 {
+                store.run("compact", &["--force"]);
+            }
+            store.run("cleanup", &[]);
+            assert_eq!(store.run("cleanup", &["--dry-run"])["outdated_files"], 0);
+            assert!(lists(&store) == kept, "{context}");
+            store.run("export", &export);
+            assert_eq!(fs::read_to_string(&out).unwrap(), aside, "{context}");
+            let got = more_answers(&store);
+            if round == 0 {
+                assert_ne!(got, old);
+                new.clone_from(&got);
+            }
+            assert_same(&got, if target == "1" { &old } else { &new }, &context);
+        }
+    }
+}

@@ -338,6 +338,7 @@ impl QueryContext<'_> {
             order,
             only: None,
             phase: false,
+            positions: None,
         };
         let Some(mut scan) = StripeScan::load(*self, locus.window, stripe, &request)? else {
             return Ok(());

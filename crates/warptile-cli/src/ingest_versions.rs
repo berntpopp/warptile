@@ -24,6 +24,7 @@ use crate::slot_capsule::{Lists, SlotCapsule, encode_list};
 use crate::store_meta::StoreMeta;
 use crate::store_meta_bin::sort_and_dedup_sites;
 use crate::store_prune::is_set_aside;
+use crate::versions::ChangeBatch;
 
 /// Checks what does not depend on the content of the input.
 ///
@@ -393,22 +394,30 @@ async fn store(
 ) -> Result<Vec<Value>, CoreError> {
     let mut out = Vec::new();
     let mut lists = Lists::new(engine, meta.name_lists());
+    let mut batch = ChangeBatch::default();
+    let mut replaced = BTreeMap::new();
     while let Some(callset) = callsets.next_callset(cryptor.filter(|_| tiles.is_none()))? {
         let (id, subject) = (callset.data.callset_id, callset.data.subject);
         let step = steps.get(&id).copied();
         let records = callset.data.records.len();
-        let (status, before, receipt) = match step {
+        let (status, before, events) = match step {
             None | Some(Step::Stored(_)) => continue,
             Some(step) => {
                 let mut sub = into_callset_submission(callset);
-                let mut aside = None;
-                if let Some(tiles) = &mut tiles {
+                if tiles.is_some() {
                     sub.capsule_bytes = Vec::new();
-                    if let Step::Replace(old) = step {
-                        aside = tiles.aside.capsule(engine, meta, &mut lists, old)?;
-                    }
                 }
                 match step {
+                    Step::Replace(old) => {
+                        let aside = match &mut tiles {
+                            Some(tiles) => tiles.aside.capsule(engine, meta, &mut lists, old)?,
+                            None => None,
+                        };
+                        let change = engine.plan_replacement(old, sub, aside)?;
+                        batch.push(engine, change).await?;
+                        replaced.insert(id, out.len());
+                        ("current", Some(old.0), (0, 0))
+                    }
                     Step::Keep => {
                         if let Some(plan) = tiles.as_deref() {
                             let capsule = SlotCapsule::of_submission(
@@ -420,13 +429,15 @@ async fn store(
                             )?;
                             sub.capsule_bytes = capsule.encode()?;
                         }
-                        ("kept", None, engine.keep_callset(&sub).await?)
+                        let receipt = engine.keep_callset(&sub).await?;
+                        let events = (receipt.added_events, receipt.retracted_events);
+                        ("kept", None, events)
                     }
-                    Step::Replace(old) => {
-                        let receipt = engine.replace_with_capsule(old, sub, aside).await?;
-                        ("current", Some(old.0), receipt)
+                    _ => {
+                        let receipt = engine.ingest_callset(sub).await?;
+                        let events = (receipt.added_events, receipt.retracted_events);
+                        ("current", None, events)
                     }
-                    _ => ("current", None, engine.ingest_callset(sub).await?),
                 }
             }
         };
@@ -438,9 +449,17 @@ async fn store(
             "stored_as": status,
             "replaces": before,
             "records": records,
-            "added_events": receipt.added_events,
-            "retracted_events": receipt.retracted_events,
+            "added_events": events.0,
+            "retracted_events": events.1,
         }));
+    }
+    for receipt in batch.finish(engine).await? {
+        let row = replaced.get(&receipt.callset_id);
+        if let Some(Value::Object(row)) = row.and_then(|&i| out.get_mut(i)) {
+            row.insert("added_events".to_owned(), json!(receipt.added_events));
+            let retracted = json!(receipt.retracted_events);
+            row.insert("retracted_events".to_owned(), retracted);
+        }
     }
     Ok(out)
 }

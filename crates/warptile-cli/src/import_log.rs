@@ -144,11 +144,12 @@ impl ImportLog {
     fn read(&self) -> Result<Vec<Import>, CoreError> {
         let path = self.path.display();
         match fs::read(&self.path) {
-            Ok(bytes) => decode_json_frame(MAGIC, &bytes).map_err(|e| {
-                CoreError::Codec(format!(
+            Ok(bytes) => decode_json_frame(MAGIC, &bytes).map_err(|e| match e {
+                CoreError::NewerFormat { .. } => e,
+                _ => CoreError::Codec(format!(
                     "{path} is damaged ({e}). It holds only the names, dates and labels of input \
                      files; without it the store can be used and these are shown as missing"
-                ))
+                )),
             }),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(CoreError::Storage(format!("read {path}: {e}"))),

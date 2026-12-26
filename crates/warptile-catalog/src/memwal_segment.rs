@@ -276,10 +276,7 @@ fn read_magic(cur: &mut WireCursor<'_>) -> Result<bool, CoreError> {
     match cur.read_array::<8>()? {
         MAGIC_WAL_V1 => Ok(false),
         MAGIC_WAL_V2 | MAGIC_WAL_V3 => Ok(true),
-        actual => Err(CoreError::InvalidMagic {
-            expected: MAGIC_WAL_V3,
-            actual,
-        }),
+        actual => Err(CoreError::unknown_magic(MAGIC_WAL_V3, actual)),
     }
 }
 
@@ -452,6 +449,7 @@ fn check_entry_len(len: u64, limit: u64, what: &str) -> Result<(), CoreError> {
 /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], [`CoreError::WireEof`],
 /// or [`CoreError::Codec`] for malformed entries.
 pub fn decode_segment(bytes: &[u8]) -> Result<(u64, Vec<WalEntry>), CoreError> {
+    CoreError::reject_newer(MAGIC_WAL_V3, bytes)?;
     let body_len = bytes.len().checked_sub(4).ok_or(CoreError::WireEof {
         needed: 4,
         remaining: bytes.len(),

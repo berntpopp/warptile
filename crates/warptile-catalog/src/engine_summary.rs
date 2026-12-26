@@ -81,12 +81,17 @@ impl WarptileEngine {
         listed: &[AlleleUid],
     ) -> Result<Option<Vec<u8>>, CoreError> {
         // A missing or damaged summary is written again.
-        if let Ok(Some(current)) = self.window_summary(window, VariantClass::Snv)
+        let read = self.read_window_summary(window, VariantClass::Snv);
+        let stored = read.ok().flatten();
+        if let Some((current, now)) = &stored
+            && current.is_of(*now)
             && current.lists(&allele_list_digest(listed))
         {
             return Ok(None);
         }
-        self.leaving_tile_cache(window, || self.build_window_summary(window, listed))
+        self.leaving_tile_cache(window, || {
+            self.build_window_summary(window, listed, stored.as_ref())
+        })
     }
 
     /// Runs `scan`, which reads the tiles of `window`, and evicts those that were not cached

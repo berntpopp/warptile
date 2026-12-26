@@ -180,3 +180,29 @@ fn damaged_packed_directories_are_rejected_or_decoded_without_panic() {
         }
     }
 }
+
+/// What a thread remembers must not change what it writes: every label gives its own identifier, and
+/// a fresh thread writes the same bytes as one that has just read or written the alleles.
+#[test]
+fn remembered_labels_do_not_change_the_bytes() {
+    let mut alleles = Vec::new();
+    for pos in START..START + 300 {
+        for r in *b"ACGT" {
+            for a in *b"ACGT" {
+                if r != a {
+                    alleles.push(linear(pos, &[r], &[a]));
+                }
+                alleles.push(linear(pos, &[r], &[r, a]));
+                alleles.push(linear(pos, &[r, a], &[r]));
+            }
+        }
+        alleles.push(linear(pos, b"A", b"ATT"));
+    }
+    let distinct: std::collections::BTreeSet<_> = alleles.iter().map(|a| a.uid).collect();
+    assert_eq!(distinct.len(), alleles.len());
+
+    let warm = encode_packed(&alleles, WINDOW).unwrap();
+    assert_eq!(encode_packed(&alleles, WINDOW).unwrap(), warm);
+    let cold = std::thread::spawn(move || encode_packed(&alleles, WINDOW).unwrap());
+    assert_eq!(cold.join().unwrap(), warm);
+}

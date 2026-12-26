@@ -25,7 +25,7 @@ The first that applies:
 | `hom` | both copies have the same allele |
 | `hemi` | the person has one copy, and it has an allele: `chrX` outside the pseudoautosomal regions and `chrY` of a male, and genotypes that the caller wrote with one allele |
 | `trans` | two heterozygous alleles are proven to be on different copies |
-| `unknown` | there are two heterozygous alleles, and nothing tells their copies |
+| `possible` | an assumed compound heterozygous person: there are two heterozygous alleles, and nothing tells their copies |
 | `cis` | all pairs are proven to be on the same copy; only with `--cis` |
 
 Persons with one heterozygous allele are not listed. A half called genotype such as `./1` counts as
@@ -53,10 +53,15 @@ The first that says anything decides:
 If parents and phase disagree, the parents decide, and the pair is counted in the status
 (`pairs_where_parents_and_phase_disagree`).
 
-**Phase sets.** A file that does not declare `PS` or `PSL` has one set per chromosome, as the `VCF`
-specification says, and so have its genotypes without a value if it does. Phase sets are only in the capsules of
-lossless profiles (`clinical-dual`). If a file has them and the store did not keep them, its phased genotypes
-prove nothing, and a warning counts the persons this affects. `PGT` and `PID` of GATK are not read.
+**Phase sets.** They come from `PS` (or `PSL`), or else from `PID` of GATK. All phased genotypes of a
+chromosome without one are in one set, as the `VCF` specification says. A heterozygous genotype with `PGT` and
+`PID` that is not phased itself (`0/1`) takes its set from `PID` and its copy from `PGT`; if the other copy has
+another `ALT` allele, `PGT` does not tell which one it means and is not used.
+
+[Capsules](warp-phase-sets.md) have the phase sets, so the profiles `clinical-dual` and `biobank-dual` do. If a
+file declares them and the store did not keep them (`locus-bcf`, `locus-gt`, and files imported into
+`biobank-dual` by older versions), its phased genotypes prove nothing, and a warning counts the persons this
+affects.
 
 ## Origin of an allele
 
@@ -90,7 +95,7 @@ whose only `ALT` allele is `*`.
 ## Output
 
 `--out` has one line per person and gene: `SAMPLE GENE GENE_ID CHROM START END CLASS EVIDENCE HOM HEMI HET
-TRANS UNKNOWN CIS VARIANTS`. `HOM`, `HEMI` and `HET` count alleles, `TRANS`, `UNKNOWN` and `CIS` pairs of
+TRANS POSSIBLE CIS VARIANTS`. `HOM`, `HEMI` and `HET` count alleles, `TRANS`, `POSSIBLE` and `CIS` pairs of
 heterozygous ones. `EVIDENCE` is what proves the pairs in trans. `VARIANTS` lists `POS:REF:ALT:STATE`, where
 the state is `hom`, `hemi` or the origin; after 100 alleles `+N` follows. Positions are 1-based.
 
@@ -103,17 +108,36 @@ once. A group is `everyone`, `cases`, `controls`, one named by `--group`, or a s
 
 `--samples` restricts all three tables; parents need not be named in it.
 
-Genotypes are read only in windows with a selected allele. Capsules are read, a contig at a time, only for
-persons with two selected alleles of a gene that are phased in a file with phase sets, or that lie within 50
-bases of each other.
+Genotypes are read only in windows with a selected allele, and of these only the blocks of 4 kb and of alleles
+that contain one. Capsules are read only for persons with two selected alleles of a gene that are phased in a
+file with phase sets, or that lie within 50 bases of each other. A capsule must be decompressed as a whole, so
+it is read once for as many contigs as have 2 million selected alleles together, and at most 16 million
+genotypes of all capsules are held at a time.
 
 ## Choices that other programs make differently
 
-- Pairs without proof are not dropped and not mixed with proven ones; they are the class `unknown`.
+- Pairs without proof are not dropped and not mixed with proven ones; they are the class `possible`.
 - The state of health plays no part. `--by cases,controls` counts, and `--where` can use
   `none(controls, hom)`.
-- With one parent missing, the inheritance module of `variantcentrifuge` pairs an allele that the other parent
-  has with one that this parent lacks. Here such a pair is `unknown`, with the origins `perhaps_father` and
-  `not_father`. A parent without a genotype is not taken as without the allele.
 - Homozygous alleles and those on a single copy are classes of the same table, so that recessive inheritance
   is one request.
+
+Compared pair by pair with the inheritance module of `variantcentrifuge` (commit `4ab5191`) on random trios,
+pairs of child and parent, and single persons, with and without phase, no pair is proven to be in trans by one
+and in cis by the other. Its names of the classes, and all differences:
+
+| Here | `variantcentrifuge` |
+|---|---|
+| `trans` | `compound_heterozygous` |
+| `possible` | `compound_heterozygous_possible`, `..._possible_missing_parents`, `..._possible_missing_parent_genotypes`, `..._possible_no_pedigree` |
+| `cis` | not reported |
+
+| Case | Here | `variantcentrifuge` |
+|---|---|---|
+| Both parents are there, and the genotypes are phased | the phase decides where the parents do not | the phase is not used |
+| One parent is homozygous for the allele, the other has it once | it is from the first | `possible`, or no pair |
+| Both alleles are in both parents, or both in the only parent, or both in neither | `possible`, as each could be from the other parent or new, unless phase tells | no pair, also if phase proves trans |
+| `1/2` of one line | `trans` | `possible` unless phased, as the line was split |
+| `PS` of one allele, `PID` and `PGT` of the other | `PS` counts for both | not compared |
+| `0/1` on `chrX` of a male | left out | like any pair |
+| Person who is not affected, without parents | like any person | not looked at |

@@ -35,7 +35,9 @@ pub struct CompoundHetArgs {
     /// Also report pairs that are on the same copy, and persons who have only such pairs.
     #[arg(long)]
     pub cis: bool,
-    /// TSV output file: one line per person and gene.
+    /// TSV output file: one line per person and gene. The class is `hom`, `hemi`, `trans` (compound
+    /// heterozygous, proven), or `possible`: two heterozygous alleles of which nothing tells whether
+    /// they are on different copies, which other programs report as assumed compound heterozygous.
     #[arg(long, visible_alias = "output")]
     pub out: PathBuf,
     /// TSV output file with one line per pair of heterozygous alleles. A person with 1,000 alleles

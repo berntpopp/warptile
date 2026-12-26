@@ -108,6 +108,13 @@ pub fn encode_kv_frame(seq: u64, payload: &[u8]) -> Vec<u8> {
 pub fn decode_kv_frame(bytes: &[u8]) -> Result<(u64, Bytes), CoreError> {
     let mut cur = WireCursor::new(bytes);
     let magic = cur.read_array::<4>()?;
+    if let [b'W', b'K', b'V', version @ b'2'..=b'9'] = magic {
+        return Err(CoreError::NewerFormat {
+            kind: magic,
+            needs: u32::from(version - b'0'),
+            reads: 1,
+        });
+    }
     if magic != MAGIC_KV_VALUE_V1 {
         return Err(CoreError::Codec(format!(
             "invalid catalog KV value magic {magic:?}"

@@ -76,6 +76,11 @@ pub struct WindowSummary {
 }
 
 impl WindowSummary {
+    /// Whether the inputs of the summary are those behind `now`.
+    pub(crate) fn is_of(&self, now: InputsDigest) -> bool {
+        now == Some(self.inputs)
+    }
+
     /// Whether the summary covers exactly the alleles behind `digest`, see
     /// [`allele_list_digest`]. Alleles are ordered by position, then identifier.
     #[must_use]
@@ -224,6 +229,16 @@ impl WarptileEngine {
         window: WindowId,
         class: VariantClass,
     ) -> Result<Option<WindowSummary>, CoreError> {
+        let read = self.read_window_summary(window, class)?;
+        Ok(read.and_then(|(summary, now)| summary.is_of(now).then_some(summary)))
+    }
+
+    /// The stored summary of `window`, outdated or not, with the digest that its inputs have now.
+    pub(crate) fn read_window_summary(
+        &self,
+        window: WindowId,
+        class: VariantClass,
+    ) -> Result<Option<(WindowSummary, InputsDigest)>, CoreError> {
         let ctx = self.query_context();
         let Some(WindowSummaryRef {
             object_key,
@@ -238,15 +253,16 @@ impl WarptileEngine {
         let summary = WindowSummary::decode(&bytes)?;
         let order = PrecedenceOrder::default_for_class(class);
         let now = inputs_digest(ctx, window, order, summary.modalities, &summary.subjects)?;
-        Ok((now == Some(summary.inputs)).then_some(summary))
+        Ok(Some((summary, now)))
     }
 
     /// Evaluates `window` and encodes its summary; `None` while a summary cannot
-    /// apply, see [`inputs_digest`].
+    /// apply, see [`inputs_digest`]. `outdated` is what [`Self::read_window_summary`] returned.
     pub(crate) fn build_window_summary(
         &self,
         window: WindowId,
         listed: &[AlleleUid],
+        outdated: Option<&(WindowSummary, InputsDigest)>,
     ) -> Result<Option<Vec<u8>>, CoreError> {
         let ctx = self.query_context();
         let mut modalities = 0_u8;
@@ -272,7 +288,15 @@ impl WarptileEngine {
         }
         let class = VariantClass::Snv;
         let order = PrecedenceOrder::default_for_class(class);
-        let Some(inputs) = inputs_digest(ctx, window, order, modalities, &subjects)? else {
+        let same = |old: &&(WindowSummary, InputsDigest)| {
+            old.0.modalities == modalities && old.0.subjects == subjects
+        };
+        // Reading many uncompacted records twice would take as long as the evaluation.
+        let inputs = match outdated.filter(same) {
+            Some((_, now)) => *now,
+            None => inputs_digest(ctx, window, order, modalities, &subjects)?,
+        };
+        let Some(inputs) = inputs else {
             return Ok(None);
         };
         let rows = self.query_window_summary(window, &(0..u32::MAX), class, listed)?;
@@ -301,6 +325,9 @@ impl WarptileEngine {
     }
 }
 
+/// See [`inputs_digest`].
+type InputsDigest = Option<[u8; 32]>;
+
 /// Digest of everything that the counts of `window` depend on, for a scan of `modalities` with
 /// `order`. `None` if a summary cannot apply: a stripe has only uncompacted data or much of it, or
 /// is not in `subjects`.
@@ -310,7 +337,7 @@ fn inputs_digest(
     order: PrecedenceOrder,
     modalities: u8,
     subjects: &[StripeSubjects],
-) -> Result<Option<[u8; 32]>, CoreError> {
+) -> Result<InputsDigest, CoreError> {
     let mut w = WireWriter::with_capacity(1024);
     w.write_u32(EVALUATION_VERSION);
     w.write_u16(window.contig.0);

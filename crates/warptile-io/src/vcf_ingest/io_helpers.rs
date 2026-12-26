@@ -3,7 +3,7 @@
 use std::io::Read;
 
 use noodles::{bcf, vcf};
-use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData};
+use warptile_capsule::{CapsuleMode, HeaderTemplateStore, WarpCapsuleData};
 use warptile_core::{CallsetId, CoreError, GlobalSubjectId};
 
 use super::{MAX_VCF_HEADER_BYTES, VcfIngestOptions};
@@ -113,9 +113,17 @@ pub(super) fn init_sample_capsules(
         data.partition = options.partition;
         data.header_template_sha256 = template_sha256;
         data.provenance = provenance;
+        data.keeps_phase_sets =
+            options.mode == CapsuleMode::QuantizedBiobank && declares_phase_sets(header);
         out.push((sample_name, data));
     }
     Ok(out)
+}
+
+/// Whether the calls of a file can have phase sets of their own.
+fn declares_phase_sets(header: &vcf::Header) -> bool {
+    let declared = |key: &str| header.formats().contains_key(key);
+    ["PS", "PSL", "PID"].into_iter().any(declared)
 }
 
 fn split_header_at_chrom(raw_header: &str) -> (String, String) {

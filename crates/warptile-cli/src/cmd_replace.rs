@@ -14,6 +14,7 @@ use warptile_io::{
 
 use crate::args::CapsuleModeArg;
 use crate::args_catalog::ReplaceArgs;
+use crate::cleanup;
 use crate::cmd_ingest::report_notes;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::count_basis::warn_before_ingest;
@@ -111,22 +112,25 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     if storage_profile.is_locus_only() {
         sub.capsule_bytes = Vec::new();
     }
-    let receipt = engine.replace_callset(old_id, sub).await?;
+    let change = engine.plan_replacement(old_id, sub, None)?;
+    let receipts = engine.change_callsets(vec![change]).await?;
+    let events = receipts
+        .first()
+        .map(|r| (r.added_events, r.retracted_events));
+    let (added_events, retracted_events) = events.unwrap_or_default();
     let snapshot = engine.flush().await?;
     erasure.finish(&args.access, &engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
-    let differ_events = differ_events_opt.unwrap_or_else(|| {
-        receipt
-            .added_events
-            .saturating_add(receipt.retracted_events)
-    });
+    cleanup::after_change(&mut engine, &args.access).await;
+    let differ_events =
+        differ_events_opt.unwrap_or_else(|| added_events.saturating_add(retracted_events));
     let mut report = json!({
         "status": "replaced",
         "old_callset_id": old_id.0,
         "new_callset_id": new_id.0,
         "differ_events": differ_events,
-        "added_events": receipt.added_events,
-        "retracted_events": receipt.retracted_events,
+        "added_events": added_events,
+        "retracted_events": retracted_events,
         "committed_seq": snapshot.seq.0,
     });
     report_notes(&options, &mut report);
