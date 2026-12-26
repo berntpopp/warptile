@@ -29,6 +29,20 @@ pub struct TextField {
 }
 
 impl TextField {
+    /// A field with these values, or with one dictionary per window.
+    #[cfg(test)]
+    pub fn new(name: &str, values: Option<&[&str]>) -> Self {
+        let values = values.map(|values| {
+            let mut values: Vec<Arc<str>> = values.iter().map(|v| Arc::from(*v)).collect();
+            values.sort_unstable();
+            values
+        });
+        Self {
+            name: name.to_owned(),
+            values,
+        }
+    }
+
     /// All values of the field, sorted; `None` if there are so many that each window lists its own.
     pub fn known_values(&self) -> Option<&[Arc<str>]> {
         self.values.as_deref()
@@ -64,7 +78,6 @@ impl TextField {
 }
 
 /// Index of `text` in a sorted dictionary.
-#[cfg_attr(not(test), allow(dead_code, reason = "for the filter language"))]
 pub fn find_text(dictionary: &[Arc<str>], text: &str) -> Option<u32> {
     let index = dictionary.binary_search_by(|v| (**v).cmp(text)).ok()?;
     u32::try_from(index).ok()
@@ -305,9 +318,15 @@ impl WindowText {
     }
 
     /// Text of `field` for a table. The values of a gene are separated by commas; genes with
-    /// different values by semicolons, in the order of the row, which has `genes` of them. `NA`
+    /// different values by semicolons, in the order of `genes`, their positions in the row. `NA`
     /// stands for no value.
-    pub fn cell(&self, fields: &[TextField], field: usize, site: usize, genes: usize) -> String {
+    pub fn cell(
+        &self,
+        fields: &[TextField],
+        field: usize,
+        site: usize,
+        genes: impl IntoIterator<Item = usize>,
+    ) -> String {
         let dictionary = self.dictionary(fields, field);
         let group = |gene| {
             let mut indices: Vec<u32> = self.indices(field, site, gene).collect();
@@ -323,10 +342,10 @@ impl WindowText {
                 values.join(",")
             }
         };
-        if genes == 0 {
+        let mut groups: Vec<String> = genes.into_iter().map(|g| group(Some(g))).collect();
+        if groups.is_empty() {
             return group(None);
         }
-        let mut groups: Vec<String> = (0..genes).map(|g| group(Some(g))).collect();
         if groups.iter().all(|g| Some(g) == groups.first()) {
             groups.truncate(1);
         }

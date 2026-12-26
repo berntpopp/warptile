@@ -9,9 +9,10 @@ use super::error::{FilterError, Problem};
 use super::evaluate::{Leaf, NumberTest, Tree};
 use super::outcomes::Outcomes;
 use super::prune::whole;
-use super::schema::{Source, TextField};
+use super::schema::Source;
 use super::syntax::{List, Name, RegionSet, Value};
 use crate::annotation_layer::{Gene, Impact, LofConfidence};
+use crate::annotation_text::{TextField, find_text};
 
 /// Unknown values of a list that a warning names.
 const SHOWN: usize = 10;
@@ -89,16 +90,17 @@ impl<'a> Checker<'a> {
             }
             Field::Text(index) => {
                 let field = self.annotation().texts.get(index);
-                let known = field.map_or(&[][..], |field: &TextField| &field.values);
-                let set: BTreeSet<&str> = known.iter().map(String::as_str).collect();
-                let wanted = self.known_values(
-                    values,
-                    name,
-                    |text| set.contains(text),
-                    || set.iter().copied().collect(),
-                )?;
-                let table = known.iter().map(|value| wanted.contains(value.as_str()));
-                Leaf::Text(index, table.collect())
+                // Fields with very many values do not list them before the data.
+                if let Some(known) = field.and_then(TextField::known_values) {
+                    self.known_values(
+                        values,
+                        name,
+                        |text| find_text(known, text).is_some(),
+                        || known.iter().map(|value| &**value).collect(),
+                    )?;
+                }
+                let wanted = values.iter().map(|value| value.text.clone());
+                Leaf::Text(index, wanted.collect())
             }
         };
         Ok(self.leaf(leaf))

@@ -19,6 +19,7 @@ use warptile_io::ContigRegistry;
 use self::groups::Groups;
 pub use self::window::WindowInput;
 use crate::annotation_layer::LayerHeader;
+use crate::annotation_text::TextField;
 use crate::args::technology_name;
 use crate::args_filter::FilterArgs;
 use crate::filter::{
@@ -31,6 +32,8 @@ use crate::subject_table::SEX;
 /// An expression that is ready to be evaluated on a store.
 pub struct Selection {
     filter: Filter,
+    /// Those of the annotation.
+    text_fields: Vec<TextField>,
     /// Groups and conditions of the expression, in its order.
     plan: Option<(GroupPlan, Vec<GroupTest>)>,
     regions: Option<Vec<Region>>,
@@ -76,11 +79,12 @@ impl Selection {
         let technologies: Vec<String> = groups.technologies().map(technology_name).collect();
         let regions_dir = meta.regions_dir();
         let region_sets = set_names(&regions_dir)?;
+        let text_fields = annotation.map(|header| header.text_fields.clone());
         let annotation = annotation.map(|header| AnnotationSchema {
             genes: &header.genes,
             effects: &header.effects,
             numbers: &header.fields,
-            texts: &[],
+            texts: &header.text_fields,
         });
         let schema = Schema {
             annotation,
@@ -117,6 +121,7 @@ impl Selection {
         let plan = groups.plan(engine, filter.sample_tests())?;
         let without_coverage = groups.without_coverage(filter.sample_tests())?;
         Ok(Some(Self {
+            text_fields: text_fields.unwrap_or_default(),
             regions: filter.regions(),
             filter,
             plan,

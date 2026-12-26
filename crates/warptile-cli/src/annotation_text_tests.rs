@@ -95,7 +95,7 @@ fn text_stays_with_its_gene_whatever_the_order_of_input() {
     assert_eq!(read.indices(1, 0, None).count(), 0);
     assert_eq!(find_text(dictionary, "of"), None);
 
-    let cell = |site, genes| read.cell(&fields, 0, site, genes);
+    let cell = |site, genes| read.cell(&fields, 0, site, 0..genes);
     assert_eq!(cell(0, 2), "of 7,of all;of 3,of all");
     assert_eq!(cell(2, 0), "a,b");
     assert_eq!(cell(3, 1), "of 3");
@@ -111,9 +111,9 @@ fn cells_can_be_divided_again() {
     ];
     let mut text = window(&rows, &[said]);
     let fields = share_dictionaries(&names(1), &mut [&mut text]);
-    assert_eq!(text.cell(&fields, 0, 0, 2), "NA;a%2Cb%3Bc%25%09%0A");
-    assert_eq!(text.cell(&fields, 0, 1, 2), "%4EA");
-    assert_eq!(text.cell(&fields, 0, 2, 1), "p.Leu5= é");
+    assert_eq!(text.cell(&fields, 0, 0, 0..2), "NA;a%2Cb%3Bc%25%09%0A");
+    assert_eq!(text.cell(&fields, 0, 1, 0..2), "%4EA");
+    assert_eq!(text.cell(&fields, 0, 2, 0..1), "p.Leu5= é");
 }
 
 #[test]
@@ -140,8 +140,8 @@ fn large_dictionaries_stay_with_the_windows() {
     assert_eq!(fields[1].known_values().map(<[_]>::len), Some(1));
     let read = decoded(&encoded(&other, &fields), &rows, &fields).unwrap();
     assert_eq!(read.dictionary(&fields, 0).len(), MAX_SHARED_VALUES);
-    assert_eq!(read.cell(&fields, 0, 5, 1), "p.6");
-    assert_eq!(read.cell(&fields, 1, 0, 1), "x");
+    assert_eq!(read.cell(&fields, 0, 5, 0..1), "p.6");
+    assert_eq!(read.cell(&fields, 1, 0, 0..1), "x");
 
     let long = "x".repeat(MAX_SHARED_BYTES + 1);
     let mut text = window(&rows, &[&[(0, None, &*long)]]);
@@ -174,7 +174,7 @@ fn damaged_text_is_an_error() {
                 bad[i] = value;
                 // Either an error or content that can be used.
                 if let Ok(text) = decoded(&bad, &rows, fields) {
-                    let _ = text.cell(fields, 0, 0, 2);
+                    let _ = text.cell(fields, 0, 0, 0..2);
                 }
             }
         }
@@ -306,7 +306,7 @@ fn version_1_is_read_and_written_as_before() {
     let mut cells = String::new();
     layer
         .header
-        .push_columns(&mut cells, Some(&windows[0].1), Some(0));
+        .push_columns(&mut cells, Some(&windows[0].1), Some(0), None);
     assert!(cells.starts_with("\tG1\tE1\tHIGH\tHC\tstop_gained\t31") || cells.starts_with("\tNA"));
     write_layer(dir.path(), "new", &layer.header, &windows).unwrap();
     assert_eq!(fs::read(dir.path().join("new.wann")).unwrap(), old);

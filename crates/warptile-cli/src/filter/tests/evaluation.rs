@@ -214,6 +214,9 @@ fn fields_of_the_annotation() {
             ("CLIN_SIG != Benign", 'f'),
         ],
     );
+    // Values of a field without a list cannot be checked beforehand.
+    assert_eq!(truth("HGVSp == p.Arg3Ter", &site, None), Outcomes::TRUE);
+    assert_eq!(truth("HGVSp == p.Arg4Ter", &site, None), Outcomes::FALSE);
     site.text.clear();
     let cases = [("CLIN_SIG != Benign", 'u'), ("missing(CLIN_SIG)", 't')];
     check(&site, None, &cases);

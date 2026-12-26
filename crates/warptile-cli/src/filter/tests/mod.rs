@@ -16,9 +16,12 @@ mod samples;
 
 use super::error::FilterError;
 use super::evaluate::{Leaf, NumberField};
-use super::schema::TextField;
 use super::*;
 use crate::annotation_layer::{Effect, Gene, Impact, LofConfidence};
+use crate::annotation_text::TextField;
+
+/// Values of `CLIN_SIG`.
+const CLIN_SIG: [&str; 3] = ["Pathogenic", "Benign", "Likely pathogenic"];
 
 fn strings(all: &[&str]) -> Vec<String> {
     all.iter().map(ToString::to_string).collect()
@@ -146,10 +149,10 @@ impl Store {
                 effect(Impact::Modifier, LofConfidence::None, "intron_variant"),
             ],
             numbers: strings(&["CADD_PHRED", "gnomADe_AF", "odd field"]),
-            texts: vec![TextField {
-                name: "CLIN_SIG".to_owned(),
-                values: strings(&["Pathogenic", "Benign", "Likely pathogenic"]),
-            }],
+            texts: vec![
+                TextField::new("CLIN_SIG", Some(&CLIN_SIG)),
+                TextField::new("HGVSp", None),
+            ],
             samples: PEOPLE.iter().map(|p| p.name.to_owned()).collect(),
             attributes: strings(&ATTRIBUTES),
             groups: strings(&["family", "nobody", "broken"]),
@@ -331,9 +334,12 @@ impl SiteValues for Site {
         assert!(self.needs.annotation);
         self.numbers[field]
     }
-    fn text(&self, field: usize) -> &[u32] {
-        assert!(self.needs.annotation && field == 0);
-        &self.text
+    fn texts(&self, field: usize) -> Vec<&str> {
+        assert!(self.needs.annotation);
+        if field > 0 {
+            return vec!["p.Arg3Ter"];
+        }
+        self.text.iter().map(|i| CLIN_SIG[*i as usize]).collect()
     }
 }
 

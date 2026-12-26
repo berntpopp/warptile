@@ -11,6 +11,7 @@ use warptile_io::ContigRegistry;
 
 use super::Selection;
 use crate::annotation_layer::LayerWindow;
+use crate::annotation_text::TextField;
 use crate::filter::{Outcomes, SampleCount, SiteValues, StoredCounts};
 use crate::store_meta_v2::{PendingSite, materialize_site};
 use crate::store_sites::SiteBlock;
@@ -117,12 +118,16 @@ fn own_window(uid: &AlleleUid) -> Option<WindowId> {
     Some(WindowId::from_linear_pos(contig, pos).0)
 }
 
+#[derive(Clone, Copy)]
 struct Site<'a> {
     chrom: &'a str,
     label: &'a PendingSite<'a>,
     counts: &'a LazyCounts<'a>,
     index: usize,
     annotation: Option<(&'a LayerWindow, usize)>,
+    text_fields: &'a [TextField],
+    /// Position of the gene in the row of the annotation.
+    entry: Option<usize>,
 }
 
 /// Counts that are read when an expression first asks for them.
@@ -181,8 +186,14 @@ impl SiteValues for Site<'_> {
         value.unwrap_or(f32::NAN)
     }
 
-    fn text(&self, _field: usize) -> &[u32] {
-        &[]
+    fn texts(&self, field: usize) -> Vec<&str> {
+        let Some((window, site)) = self.annotation else {
+            return Vec::new();
+        };
+        let dictionary = window.text.dictionary(self.text_fields, field);
+        let indices = window.text.indices(field, site, self.entry);
+        let values = indices.map(|i| dictionary.get(usize::try_from(i).ok()?));
+        values.flatten().map(|value| &**value).collect()
     }
 }
 
@@ -223,7 +234,11 @@ impl Selection {
         }
         for (index, entry) in entries.iter().enumerate() {
             let gene = Some((entry.gene, entry.effect));
-            add(Some(index), self.filter.evaluate(site, gene, counts));
+            let site = Site {
+                entry: Some(index),
+                ..*site
+            };
+            add(Some(index), self.filter.evaluate(&site, gene, counts));
         }
         out
     }
@@ -253,6 +268,8 @@ impl Selection {
             label,
             counts: &counts,
             index,
+            text_fields: &self.text_fields,
+            entry: None,
             annotation: input.annotation.zip(located.get(index).copied().flatten()),
         };
         let mut settle = |site: usize, verdict: Verdict| {

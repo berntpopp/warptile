@@ -1,5 +1,7 @@
 //! A checked expression and its truth for one allele and one gene.
 
+use std::collections::BTreeSet;
+
 use super::bed::{Bed, plain_chrom};
 use super::check::{KINDS, compile};
 use super::error::FilterError;
@@ -31,8 +33,8 @@ pub trait SiteValues {
     fn hwe(&self) -> f64;
     /// Value of a numeric field of the annotation by its index; `NaN` if missing.
     fn number(&self, field: usize) -> f32;
-    /// Indices of the values of a text field of the annotation; empty if missing.
-    fn text(&self, field: usize) -> &[u32];
+    /// Values of a text field of the annotation by its index; empty if missing.
+    fn texts(&self, field: usize) -> Vec<&str>;
 }
 
 /// Result of a [`SampleTest`] for one allele.
@@ -97,8 +99,7 @@ pub(super) enum Leaf {
     NumberMissing(NumberField),
     Column(usize, NumberTest<f32>),
     ColumnMissing(usize),
-    /// By index of the value.
-    Text(usize, Vec<bool>),
+    Text(usize, BTreeSet<String>),
     TextMissing(usize),
     /// Truth by index of the gene, and without a gene.
     Gene(Vec<Outcomes>, Outcomes),
@@ -270,14 +271,14 @@ impl Leaf {
             Self::NumberMissing(field) => Outcomes::of(field.value(site).is_nan()),
             Self::Column(field, test) => test.outcome(site.number(*field)),
             Self::ColumnMissing(field) => Outcomes::of(site.number(*field).is_nan()),
-            Self::Text(field, table) => match site.text(*field) {
-                [] => Outcomes::UNKNOWN,
-                values => {
-                    let wanted = |value: &u32| by_index(table, *value).unwrap_or(false);
-                    Outcomes::of(values.iter().any(wanted))
+            Self::Text(field, wanted) => {
+                let values = site.texts(*field);
+                if values.is_empty() {
+                    return Outcomes::UNKNOWN;
                 }
-            },
-            Self::TextMissing(field) => Outcomes::of(site.text(*field).is_empty()),
+                Outcomes::of(values.iter().any(|value| wanted.contains(*value)))
+            }
+            Self::TextMissing(field) => Outcomes::of(site.texts(*field).is_empty()),
             Self::Gene(table, absent) => {
                 let truth = row.gene_effect.and_then(|(gene, _)| by_index(table, gene));
                 truth.unwrap_or(*absent)

@@ -145,8 +145,8 @@ impl Naive<'_> {
             },
             "CLIN_SIG" if site.text.is_empty() => Content::Missing,
             "CLIN_SIG" => {
-                let values = &self.store.texts[0].values;
-                let values = site.text.iter().map(|i| values[*i as usize].clone());
+                let values = site.text.iter();
+                let values = values.map(|i| CLIN_SIG[*i as usize].to_owned());
                 Content::Texts(values.collect())
             }
             other => {

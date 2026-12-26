@@ -295,13 +295,13 @@ impl LayerHeader {
             |_, effect| effect.lof.name().to_owned(),
             |_, effect| effect.terms.clone(),
         ];
+        let wanted = |i: &usize| entries.is_none_or(|entries| entries.contains(i));
         for column in columns {
             out.push('\t');
             let Some(row) = row else {
                 out.push_str("NA");
                 continue;
             };
-            let wanted = |i: &usize| entries.is_none_or(|entries| entries.contains(i));
             let row = row.iter().enumerate().filter(|(i, _)| wanted(i));
             let cells = row.filter_map(|(_, e)| get(e)).map(|(gene, effect)| {
                 let cell = column(gene, effect);
@@ -327,7 +327,8 @@ impl LayerHeader {
             out.push('\t');
             match window.zip(site).zip(row) {
                 Some(((window, site), row)) => {
-                    let cell = window.text.cell(&self.text_fields, i, site, row.len());
+                    let genes = (0..row.len()).filter(wanted);
+                    let cell = window.text.cell(&self.text_fields, i, site, genes);
                     out.push_str(&cell);
                 }
                 None => out.push_str("NA"),

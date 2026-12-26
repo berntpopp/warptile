@@ -5,6 +5,7 @@ use std::fmt;
 use super::outcomes::Outcomes;
 use super::syntax::Op;
 use crate::annotation_layer::{Effect, Gene};
+use crate::annotation_text::TextField;
 
 /// Names and values that the store, the annotation and the sample table have.
 #[derive(Debug, Clone, Copy, Default)]
@@ -35,14 +36,6 @@ pub struct AnnotationSchema<'a> {
     /// Names of the numeric fields.
     pub numbers: &'a [String],
     pub texts: &'a [TextField],
-}
-
-/// A text field of the annotation.
-#[derive(Debug, Clone, Default)]
-pub struct TextField {
-    pub name: String,
-    /// All values that occur.
-    pub values: Vec<String>,
 }
 
 /// Where an expression has text from that is not its own.
