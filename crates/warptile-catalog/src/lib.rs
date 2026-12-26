@@ -102,6 +102,7 @@ mod stored_facts;
 mod subject_facts;
 mod tile_aux;
 pub mod tile_cache;
+mod tile_calls;
 pub mod tile_codec;
 mod tile_extract;
 mod tile_fetch;

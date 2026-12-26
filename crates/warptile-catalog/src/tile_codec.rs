@@ -10,21 +10,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use croaring::Bitmap;
+use rayon::prelude::*;
 use warptile_codec::{PhasePlane, PhaseRun, PhaseRunKind, bitmap_from_u16s};
 use warptile_core::{
-    AlleleUid, AssayScope, CallabilityBand, CoreError, LocalSubjectId, ModalitySlot,
-    SubjectStripeId, SuperTileId, WindowId,
+    AlleleUid, AssayScope, CallabilityBand, CoreError, ModalitySlot, SubjectStripeId, SuperTileId,
+    WindowId,
 };
 use warptile_stripe::{
     BoundaryIndex, BoundarySurrogate, CallabilityPlane, ComplementBsiBuilder, HeteroplasmyEntry,
-    ModalitySection, OwnCalls, PloidyExceptionEntry, SitePlane, SomaticPlane,
-    SpanningDeletionBuilder, StarEntry, SuperTile, SuperTileBuilder, WitnessEntry, dequantize_gq,
-    quantize_gq,
+    ModalitySection, OwnCalls, PloidyExceptionEntry, SomaticPlane, SpanningDeletionBuilder,
+    SpanningDeletionPlane, StarEntry, SuperTile, SuperTileBuilder, WitnessEntry,
 };
 
 use crate::columns::{
-    CallColumn, ColumnarWindow, add_column_attrs, alleles_with_own_calls, carrier_set,
-    column_plane, in_fact_order,
+    CallColumn, ColumnarWindow, LocalSet, add_column_attrs, alleles_with_own_calls, column_plane,
+    in_fact_order,
 };
 use crate::facts::{
     BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
@@ -35,6 +35,7 @@ use crate::facts_star::{StarSpan, star_ploidy_entries};
 use crate::frame::fresh_object_uid;
 use crate::model::{AllelePlane, PlaneEntry};
 pub use crate::tile_aux::TileAuxData;
+use crate::tile_calls::AlleleCalls;
 pub(crate) use crate::tile_extract::extract_subject_facts;
 pub use crate::tile_extract::{extract_facts_from_tile_view, lookup_allele_plane_in_view};
 
@@ -162,10 +163,10 @@ fn call_surrogate(window: WindowId, uid: &AlleleUid) -> Option<BoundarySurrogate
 
 #[derive(Default)]
 struct ModalityBucket<'a> {
-    active: Bitmap,
+    active: LocalSet,
     /// Calls without quality, by allele index. An allele is either here or in `calls`.
     columns: Vec<(u32, &'a CallColumn)>,
-    calls: BTreeMap<u32, Vec<CallFact>>,
+    calls: BTreeMap<u32, Vec<&'a CallFact>>,
     bands: Vec<BandFact>,
     /// Bands that count at `covered` positions only.
     runs: Vec<BandFact>,
@@ -209,6 +210,43 @@ impl PhaseBuilder {
             runs: self.runs.into_iter().map(run).collect(),
         }
     }
+}
+
+/// Callability of the `active` subjects by exact bands, and by runs that count at `covered`
+/// positions only.
+fn callability_plane(
+    window: WindowId,
+    active: Bitmap,
+    (bands, runs, covered): (Vec<BandFact>, &[BandFact], &Bitmap),
+) -> Result<CallabilityPlane, CoreError> {
+    let (win_start, win_end) = (window.start_pos_0based(), window.end_pos_0based());
+    let mut builder = ComplementBsiBuilder::new(window, &AssayScope::FullGenome, active)?;
+    let combined = combine_bands(bands, runs, covered);
+    if let Some(coverage) = combined.coverage {
+        let offset = i64::try_from(win_start).unwrap_or(0);
+        builder = builder.with_coverage(coverage.add_offset(-offset));
+    }
+    for b in combined.bands {
+        let start = u64::from(b.start_0based).max(win_start);
+        let end = u64::from(b.end_0based_excl).min(win_end);
+        if start < end {
+            let start = u32::try_from(start - win_start).unwrap_or(0);
+            let end = u32::try_from(end - win_start).unwrap_or(0);
+            builder.add_offsets(b.subject.local_id(), start, end, b.band)?;
+        }
+    }
+    Ok(CallabilityPlane::from_bsi(window, builder.build()?))
+}
+
+fn deletion_plane(
+    window: WindowId,
+    stars: &[(StarSpan, bool)],
+) -> Result<SpanningDeletionPlane, CoreError> {
+    let mut builder = SpanningDeletionBuilder::new(window);
+    for ((local, start, end, _), is_hom) in stars {
+        builder.add_offsets(*local, *start, *end, *is_hom)?;
+    }
+    builder.build()
 }
 
 /// Builds a binary `.wtl` [`SuperTile`] (and optional `.wtl.col` sidecar) from the live facts of
@@ -305,17 +343,28 @@ fn build_tile(
             surrogates.extend(call_surrogate(window, uid));
             bucket.columns.push((a_idx, column));
         }
-        bucket.active = carrier_set(columns);
+        for column in columns {
+            for carrier in &column.carriers {
+                bucket.active.add(carrier.local().0);
+            }
+        }
     }
 
     // Single pass over `live`: register alleles/surrogates, route germline facts directly into
     // per-modality buckets, and collect somatic calls.
+    let mut last_call: Option<(AlleleUid, u32)> = None;
     for fact in live {
         match *fact {
-            Fact::Call(c) => {
-                let pos = allele_window_pos(window, &c.allele_uid)?;
-                let a_idx = builder.add_allele(c.allele_uid, pos)?;
-                surrogates.extend(call_surrogate(window, &c.allele_uid));
+            Fact::Call(ref c) => {
+                let a_idx = match last_call {
+                    Some((uid, a_idx)) if uid == c.allele_uid => a_idx,
+                    _ => {
+                        let pos = allele_window_pos(window, &c.allele_uid)?;
+                        surrogates.extend(call_surrogate(window, &c.allele_uid));
+                        builder.add_allele(c.allele_uid, pos)?
+                    }
+                };
+                last_call = Some((c.allele_uid, a_idx));
                 if c.somatic {
                     if c.slot == SlotKind::Somatic
                         && c.dosage > 0
@@ -324,22 +373,22 @@ fn build_tile(
                     {
                         let group = som_groups.entry((c.modality, a_idx)).or_default();
                         let local_raw = c.subject.local_id().0;
-                        if let Some(prev) = group.insert(local_raw, c)
+                        if let Some(prev) = group.insert(local_raw, *c)
                             && !opts.skip_aux
                         {
                             aux.extra_somatic.push(prev);
                         }
                     } else if !opts.skip_aux {
-                        aux.extra_somatic.push(c);
+                        aux.extra_somatic.push(*c);
                     }
                 } else if c.slot == SlotKind::Germline
                     && let Some(bucket) = buckets.get_mut(usize::from(c.modality.as_u8()))
                 {
                     let local = c.subject.local_id();
-                    bucket.active.add(u32::from(local.0));
+                    bucket.active.add(local.0);
                     if c.dosage == 0 {
                         if !opts.skip_aux {
-                            aux.zero_dosage_calls.push(c);
+                            aux.zero_dosage_calls.push(*c);
                         }
                         if let Some(level) = c.heteroplasmy {
                             bucket.het.push(HeteroplasmyEntry {
@@ -357,7 +406,7 @@ fn build_tile(
                 let a_idx = builder.add_allele(w.allele_uid, w.pos_0based)?;
                 if let Some(bucket) = buckets.get_mut(usize::from(w.modality.as_u8())) {
                     let local = w.subject.local_id();
-                    bucket.active.add(u32::from(local.0));
+                    bucket.active.add(local.0);
                     bucket.witnesses.push((
                         a_idx,
                         WitnessEntry {
@@ -370,7 +419,7 @@ fn build_tile(
             Fact::Star(s) if is_explicit_star(&s) => {
                 if let Some(bucket) = buckets.get_mut(usize::from(s.modality.as_u8())) {
                     let local = u32::from(s.subject.local_id().0);
-                    bucket.active.add(local);
+                    bucket.active.add(s.subject.local_id().0);
                     let (het, hom) = bucket.explicit_stars.entry(s.start_0based).or_default();
                     if s.is_hom { hom } else { het }.add(local);
                     if s.written_first && !s.is_hom {
@@ -404,7 +453,7 @@ fn build_tile(
                 }
                 if let Some(bucket) = buckets.get_mut(usize::from(s.modality.as_u8())) {
                     let local = s.subject.local_id();
-                    bucket.active.add(u32::from(local.0));
+                    bucket.active.add(local.0);
                     let st = u64::from(s.start_0based).max(win_start);
                     let en = u64::from(s.end_0based_excl).min(win_end);
                     if st < en {
@@ -418,13 +467,13 @@ fn build_tile(
             Fact::Band(b) => {
                 if let Some(bucket) = buckets.get_mut(usize::from(b.modality.as_u8())) {
                     let local = b.subject.local_id();
-                    bucket.active.add(u32::from(local.0));
+                    bucket.active.add(local.0);
                     bucket.bands.push(b);
                 }
             }
             Fact::Run(r) => {
                 if let Some(bucket) = buckets.get_mut(usize::from(r.modality.as_u8())) {
-                    bucket.active.add(u32::from(r.subject.local_id().0));
+                    bucket.active.add(r.subject.local_id().0);
                     bucket.runs.push(r);
                 }
             }
@@ -438,7 +487,7 @@ fn build_tile(
                     && let Some(bucket) = buckets.get_mut(usize::from(p.modality.as_u8()))
                 {
                     let local = p.subject.local_id().0;
-                    bucket.active.add(u32::from(local));
+                    bucket.active.add(local);
                     let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
                     bucket.phase.runs.entry(run).or_default().push(local);
                 }
@@ -448,7 +497,7 @@ fn build_tile(
                 let a_idx = builder.add_allele(own.allele_uid, pos)?;
                 if let Some(bucket) = buckets.get_mut(usize::from(own.modality.as_u8())) {
                     let local = own.subject.local_id().0;
-                    bucket.active.add(u32::from(local));
+                    bucket.active.add(local);
                     let [missing, single] = bucket.own.entry(a_idx).or_default();
                     if own.copies == 0 { missing } else { single }.push(local);
                 }
@@ -456,7 +505,7 @@ fn build_tile(
             Fact::Ploidy(p) => {
                 if let Some(bucket) = buckets.get_mut(usize::from(p.modality.as_u8())) {
                     let local = p.subject.local_id();
-                    bucket.active.add(u32::from(local.0));
+                    bucket.active.add(local.0);
                     bucket.ploidy.push(PloidyExceptionEntry {
                         local,
                         start_0based: p.start_0based,
@@ -483,8 +532,6 @@ fn build_tile(
             continue;
         }
 
-        let mut bsi_builder =
-            ComplementBsiBuilder::new(window, &AssayScope::FullGenome, bucket.active)?;
         bucket.bands.retain(|b| {
             let called = b.band != CallabilityBand::Band0Uncallable;
             if !called && !opts.skip_aux {
@@ -494,30 +541,31 @@ fn build_tile(
             }
             called
         });
-        let combined = combine_bands(bucket.bands, &bucket.runs, &bucket.covered);
-        if let Some(coverage) = combined.coverage {
-            let offset = i64::try_from(win_start).unwrap_or(0);
-            bsi_builder = bsi_builder.with_coverage(coverage.add_offset(-offset));
-        }
-        for b in combined.bands {
-            let st = u64::from(b.start_0based).max(win_start);
-            let en = u64::from(b.end_0based_excl).min(win_end);
-            if st < en {
-                let s_off = u32::try_from(st - win_start).unwrap_or(0);
-                let e_off = u32::try_from(en - win_start).unwrap_or(0);
-                bsi_builder.add_offsets(b.subject.local_id(), s_off, e_off, b.band)?;
-            }
-        }
-        let callability = CallabilityPlane::from_bsi(window, bsi_builder.build()?);
-
-        let mut sdp_builder = SpanningDeletionBuilder::new(window);
-        for ((local, s_off, e_off, _), is_hom) in &bucket.stars {
-            sdp_builder.add_offsets(*local, *s_off, *e_off, *is_hom)?;
-        }
-
-        let mut sites = Vec::with_capacity(bucket.calls.len() + bucket.columns.len());
+        // These parts read different facts and take about the same time.
+        let active = bucket.active.to_bitmap();
+        let bands = (bucket.bands, bucket.runs.as_slice(), &bucket.covered);
+        let calls: Vec<_> = bucket.calls.into_iter().collect();
+        let ((callability, deletions), (planes, calls)) = rayon::join(
+            || {
+                rayon::join(
+                    || callability_plane(window, active, bands),
+                    || deletion_plane(window, &bucket.stars),
+                )
+            },
+            || {
+                let columns = bucket.columns.par_iter();
+                let columns = columns.map(|(a_idx, column)| column_plane(*a_idx, column));
+                let calls = calls.into_par_iter();
+                let calls =
+                    calls.map(|(a_idx, calls)| AlleleCalls::new(a_idx, calls, opts.skip_aux));
+                rayon::join(
+                    || columns.collect::<Result<Vec<_>, _>>(),
+                    || calls.collect::<Result<Vec<_>, _>>(),
+                )
+            },
+        );
+        let (mut sites, calls) = (planes?, calls?);
         for (a_idx, column) in bucket.columns {
-            sites.push(column_plane(a_idx, column)?);
             let first = column.carriers.iter().filter(|c| c.is_written_first());
             let first: Vec<u16> = first.map(|c| c.local().0).collect();
             bucket.phase.first.insert(a_idx, first);
@@ -525,58 +573,22 @@ fn build_tile(
                 add_column_attrs(&mut aux, modality, column);
             }
         }
-        for (a_idx, mut calls) in bucket.calls {
-            calls.sort_by_key(|c| (c.subject.local_id().0, c.dosage));
-            let mut by_local: BTreeMap<u16, CallFact> = BTreeMap::new();
-            for c in calls {
-                by_local.insert(c.subject.local_id().0, c);
+        sites.reserve(calls.len());
+        for mut calls in calls {
+            calls.move_attrs_to(&mut aux, modality);
+            bucket.het.append(&mut calls.het);
+            if !calls.first.is_empty() {
+                bucket
+                    .phase
+                    .first
+                    .insert(calls.plane.allele_idx(), calls.first);
             }
-            let is_common = by_local.len() >= 512;
-            let mut carriers = Bitmap::new();
-            let mut hom_alt = Bitmap::new();
-            let mut phased = Bitmap::new();
-            let mut pass = Bitmap::new();
-            let mut gq_bins = Vec::with_capacity(by_local.len());
-
-            for (&local_raw, c) in &by_local {
-                carriers.add(u32::from(local_raw));
-                // Two copies are stored whatever the total ploidy, so `0/1/1` keeps its count.
-                let stored_hom = c.dosage >= 2;
-                if stored_hom {
-                    hom_alt.add(u32::from(local_raw));
-                }
-                if c.phased {
-                    phased.add(u32::from(local_raw));
-                }
-                if c.written_first && !stored_hom {
-                    let set = bucket.phase.first.entry(a_idx);
-                    set.or_default().push(local_raw);
-                }
-                if c.pass {
-                    pass.add(u32::from(local_raw));
-                }
-                let q_bin = quantize_gq(c.gq);
-                gq_bins.push(q_bin);
-                if !opts.skip_aux {
-                    let inexact = dequantize_gq(q_bin) != c.gq || c.hom != stored_hom;
-                    aux.add_call(c, is_common || inexact);
-                }
-                if let Some(level) = c.heteroplasmy {
-                    bucket.het.push(HeteroplasmyEntry {
-                        allele_idx: a_idx,
-                        local: LocalSubjectId(local_raw),
-                        level,
-                    });
-                }
-            }
-            sites.push(SitePlane::new(
-                a_idx, carriers, hom_alt, phased, pass, gq_bins,
-            )?);
+            sites.push(calls.plane);
         }
 
         bucket.witnesses.sort_by_key(|(a_idx, w)| (*a_idx, w.local));
-        let mut section = ModalitySection::new(stripe, modality, callability)
-            .with_spanning_deletions(sdp_builder.build()?);
+        let mut section = ModalitySection::new(stripe, modality, callability?)
+            .with_spanning_deletions(deletions?);
         section.sites = sites;
         section.stars = bucket
             .explicit_stars

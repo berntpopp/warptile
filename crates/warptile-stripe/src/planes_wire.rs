@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use croaring::Bitmap;
+use rayon::prelude::*;
 use warptile_codec::{
     CommonBlockWireRecord, CommonPlaneBlock, CommonSiteRef, RareMiniBlock, RarePlaneCodec,
     RareSiteEntry, compress_plane_block, is_compressed_plane_block,
@@ -26,6 +27,9 @@ pub(crate) use crate::planes_wire_dir::{
     parse_wstp_split_dir_prefix, split_dir_header_len,
 };
 use crate::wirefmt::{len_u32, to_usize};
+
+/// Blocks of rare alleles that a thread encodes at least.
+const MIN_BLOCKS_PER_TASK: usize = 16;
 
 fn check_zstd_allowed(slice: &[u8], block_zstd: bool) -> Result<(), CoreError> {
     if !block_zstd && is_compressed_plane_block(slice) {
@@ -112,6 +116,14 @@ fn section_uses_legacy_gq(entries: &[RareSiteEntry], has_gq: &[bool]) -> Result<
     Ok(legacy)
 }
 
+fn store_block(raw: Vec<u8>, use_zstd: bool) -> Result<Vec<u8>, CoreError> {
+    if use_zstd {
+        compress_plane_block(&raw)
+    } else {
+        Ok(raw)
+    }
+}
+
 /// Encodes all site planes of a modality section in `FLAG_SPLIT_DIR | FLAG_BLOCK_ZSTD` `WSTP`
 /// layout via [`CommonPlaneBlock`] (`32`-site reset chunks, tight `universe`, zero-clone refs)
 /// and [`RareMiniBlock`] (`< 32 KiB` mini-blocks), each independently Zstd-3 compressed.
@@ -167,15 +179,14 @@ pub(crate) fn encode_sites(
     let block_stride = usize::try_from(PBWT_BLOCK_SITES).unwrap_or(32);
     let mut common_data = WireWriter::new();
     let mut common_dir: Vec<BlockDirEntry> = Vec::new();
-    for chunk in common_refs.chunks(block_stride) {
+    let store = |raw| store_block(raw, use_block_zstd);
+    let blocks: Vec<Vec<u8>> = common_refs
+        .par_chunks(block_stride)
+        .map(|chunk| store(CommonPlaneBlock::encode_refs(universe, chunk)?.bytes))
+        .collect::<Result<_, CoreError>>()?;
+    for (chunk, stored) in common_refs.chunks(block_stride).zip(blocks) {
         let first = chunk.first().map_or(0, |s| s.site_key);
         let last = chunk.last().map_or(0, |s| s.site_key);
-        let raw = CommonPlaneBlock::encode_refs(universe, chunk)?.bytes;
-        let stored = if use_block_zstd {
-            compress_plane_block(&raw)?
-        } else {
-            raw
-        };
         let off = len_u32(common_data.len(), "common block offset")?;
         let len = len_u32(stored.len(), "common block len")?;
         common_data.write_raw(&stored);
@@ -185,13 +196,13 @@ pub(crate) fn encode_sites(
     let mut rare_data = WireWriter::new();
     let mut rare_dir: Vec<BlockDirEntry> = Vec::new();
     if !rare_entries.is_empty() {
-        for block in RarePlaneCodec::pack_miniblocks(&rare_entries)? {
-            let raw = block.encode_wire()?;
-            let stored = if use_block_zstd {
-                compress_plane_block(&raw)?
-            } else {
-                raw
-            };
+        let packed = RarePlaneCodec::pack_miniblocks(&rare_entries)?;
+        let blocks: Vec<Vec<u8>> = packed
+            .par_iter()
+            .with_min_len(MIN_BLOCKS_PER_TASK)
+            .map(|block| store(block.encode_wire()?))
+            .collect::<Result<_, CoreError>>()?;
+        for (block, stored) in packed.iter().zip(blocks) {
             let first = block.entries.first().map_or(0, RareSiteEntry::site_key);
             let last = block.entries.last().map_or(0, RareSiteEntry::site_key);
             let off = len_u32(rare_data.len(), "rare mini-block offset")?;

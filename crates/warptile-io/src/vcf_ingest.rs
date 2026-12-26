@@ -22,6 +22,7 @@ mod gt_cells;
 mod held_capsules;
 mod io_helpers;
 mod notes;
+mod open_facts;
 mod own_calls;
 mod pipeline;
 mod record;

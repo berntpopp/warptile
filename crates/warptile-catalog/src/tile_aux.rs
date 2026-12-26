@@ -152,18 +152,6 @@ impl TileAuxData {
         self.zero_gq.retain(|_, v| !v.is_empty());
     }
 
-    /// Adds what the tile itself does not tell about the attributes of `call`. Calls of an allele
-    /// come in the order of their subjects.
-    pub(crate) fn add_call(&mut self, call: &CallFact, exact: bool) {
-        let (key, local) = ((call.modality, call.allele_uid), call.subject.local_id().0);
-        if exact {
-            self.insert_exact_call_attr(key.0, key.1, local, call.gq, call.hom);
-        }
-        if call.zero_gq {
-            self.zero_gq.entry(key).or_default().push(local);
-        }
-    }
-
     /// Whether the source of a call gives `GQ` as `0`.
     pub(crate) fn is_zero_gq(&self, key: (ModalitySlot, AlleleUid), local: u16) -> bool {
         let locals = self.zero_gq.get(&key);
