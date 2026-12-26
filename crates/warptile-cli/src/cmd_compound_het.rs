@@ -23,6 +23,7 @@ use crate::compound_table::{
     Class, Cohort, GeneCarriers, PAIR_HEADER, PERSON_HEADER, Place, Report, Site, Wanted,
 };
 use crate::count_basis::{state_basis, warn_about_basis};
+use crate::gene_identity::representatives;
 use crate::output::OutputFile;
 use crate::pedigree::Pedigree;
 use crate::selection::{SelectedAlleles, Selection, named_samples};
@@ -82,6 +83,7 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
         engine: &engine,
         layer: &layer,
         selected: &selected,
+        representatives: representatives(&layer.header.genes),
         phase: PhaseSource::new(&engine, &meta),
         min_gq: args.min_gq.as_ref().map_or(0, |gq| gq.parse().unwrap_or(0)),
         output: Output::create(args, &cohort, groups, &live)?,
@@ -280,6 +282,8 @@ struct Search<'a> {
     engine: &'a WarptileEngine,
     layer: &'a AnnotationLayer,
     selected: &'a SelectedAlleles,
+    /// See [`representatives`].
+    representatives: Vec<u32>,
     cohort: Cohort,
     min_gq: u8,
     phase: PhaseSource<'a>,
@@ -368,14 +372,21 @@ impl Search<'_> {
         }
     }
 
-    /// The genes with a name for which an allele was selected.
-    fn genes_of(&self, uid: &AlleleUid) -> impl Iterator<Item = u32> {
+    /// The genes with a name for which an allele was selected, each once.
+    fn genes_of(&self, uid: &AlleleUid) -> BTreeSet<u32> {
         let has_name = |gene: &u32| {
             let gene = self.layer.header.gene(*gene);
             gene.is_some_and(|gene| !gene.symbol.is_empty())
         };
         let genes = self.selected.genes_of(uid).iter().copied();
-        genes.filter(has_name)
+        let genes = genes.filter(has_name);
+        let representative = |gene: u32| {
+            let index = usize::try_from(gene).ok();
+            index.and_then(|index| self.representatives.get(index).copied())
+        };
+        genes
+            .map(|gene| representative(gene).unwrap_or(gene))
+            .collect()
     }
 
     /// The windows to read, and the last one of each gene.
@@ -422,7 +433,7 @@ impl Search<'_> {
         };
         let selected = selected.iter().copied();
         let selected: BTreeSet<AlleleUid> = selected
-            .filter(|uid| self.genes_of(uid).next().is_some())
+            .filter(|uid| !self.genes_of(uid).is_empty())
             .collect();
         let carried = self.engine.allele_carriers(window, &selected, request)?;
         let positions = carried.iter().filter_map(|allele| {

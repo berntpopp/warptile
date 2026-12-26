@@ -14,7 +14,10 @@ warptile compound-het --store "$STORE" --where 'impact >= MODERATE and rare(gnom
 an allele counts only for the genes for which it holds: `HIGH` in one gene and `LOW` in its neighbour counts
 for the first. Alleles without a gene name and those of the mitochondrial genome are left out and counted in
 the status. A gene is a symbol with an identifier on a contig. A file with the transcripts of Ensembl and
-RefSeq has two identifiers for one symbol, and so two lines; `--transcripts-with` at the import avoids this.
+RefSeq has two identifiers for one symbol. They are one gene, with the identifier of Ensembl, so that two
+alleles count together even if one is selected by a transcript of Ensembl and the other by one of RefSeq.
+Only if a symbol has several identifiers of one kind, nothing tells which belong together, and each is a
+gene of its own; `--transcripts-with` at the import avoids this. `gene-test` keeps all identifiers apart.
 
 ## Class of a person in a gene
 
