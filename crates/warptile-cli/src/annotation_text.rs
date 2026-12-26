@@ -13,6 +13,7 @@ use warptile_core::wire::{WireCursor, WireWriter};
 
 use crate::annotation_input::Interner;
 use crate::annotation_layer::GeneEffect;
+use crate::annotation_numbers::join_genes;
 
 /// Most values of a dictionary in the header. Fields with more have one dictionary per window, so
 /// that opening a layer stays cheap.
@@ -342,14 +343,8 @@ impl WindowText {
                 values.join(",")
             }
         };
-        let mut groups: Vec<String> = genes.into_iter().map(|g| group(Some(g))).collect();
-        if groups.is_empty() {
-            return group(None);
-        }
-        if groups.iter().all(|g| Some(g) == groups.first()) {
-            groups.truncate(1);
-        }
-        groups.join(";")
+        let groups = genes.into_iter().map(|g| group(Some(g)));
+        join_genes(groups.collect()).unwrap_or_else(|| group(None))
     }
 
     /// Writes the columns. Dictionaries that `fields` has are left out.

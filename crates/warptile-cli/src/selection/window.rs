@@ -226,10 +226,9 @@ impl SiteValues for Site<'_> {
     }
 
     fn number(&self, field: usize) -> f32 {
-        let value = self
-            .annotation
-            .and_then(|(window, site)| window.values.get(field)?.get(site).copied());
-        value.unwrap_or(f32::NAN)
+        self.annotation.map_or(f32::NAN, |(window, site)| {
+            window.number(field, site, self.entry)
+        })
     }
 
     fn texts(&self, field: usize) -> Vec<&str> {

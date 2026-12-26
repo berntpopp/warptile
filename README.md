@@ -281,8 +281,10 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
   confidence for all alleles compared.
 - Reads VEP `CSQ`, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
-- Effects are kept per allele and gene, so a loss-of-function effect in one gene never counts for its
-  neighbour. `--transcripts-with MANE_SELECT` leaves out other transcripts.
+- Effects and numbers are kept per allele and gene, so a loss-of-function effect or score in one gene never
+  counts for its neighbour. If genes differ, tables separate their numbers by `;` in the order of `GENE`.
+  Numbers imported by older versions are the largest of all genes; commands warn until they are imported
+  again. `--transcripts-with MANE_SELECT` leaves out other transcripts.
 - A missing number stays `NA` and is never zero. Alleles that the input lacks are reported and shown as
   `NA`. `inspect` lists the annotations with the digest of each input and the annotator's versions.
 - `--text-fields CLIN_SIG,HGVSp` keeps text, per allele and gene. Lists such as

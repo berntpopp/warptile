@@ -136,7 +136,7 @@ fn vep_effects_reach_the_allele_and_gene_they_are_about() {
             "100 A T G1 E1 LOW . synonymous_variant 0.25 NA",
             "200 C CAG G1 E1 MODERATE . inframe_insertion NA 2",
             "200 CAG C G1 E1 HIGH LC frameshift_variant NA 1",
-            "300 G A E2,G1 E2,E1 MODIFIER,HIGH .,HC intron_variant&non_coding,stop_gained 0.002 NA",
+            "300 G A E2,G1 E2,E1 MODIFIER,HIGH .,HC intron_variant&non_coding,stop_gained NA;0.002 NA",
             "70000 G A NA NA NA NA NA NA NA",
         ]
     );
@@ -177,7 +177,7 @@ fn tables_and_snpeff_are_read_and_an_import_replaces_the_last() {
     let rows = store.table("chr1", "default");
     assert_eq!(rows[0], "100 A G G1 . HIGH . . 31");
     assert_eq!(rows[3], "200 CAG C G1 . HIGH . . 7");
-    assert_eq!(rows[4], "300 G A G2,G1 .,. LOW,HIGH .,. .,. 12.5");
+    assert_eq!(rows[4], "300 G A G2,G1 .,. LOW,HIGH .,. .,. NA;12.5");
 
     let header = "##fileformat=VCFv4.2\n##SnpEffVersion=\"5.2\"\n##INFO=<ID=ANN,Number=.,Type=String,\
                   Description=\"Functional annotations: 'Allele | Annotation | Annotation_Impact | \

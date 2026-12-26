@@ -37,8 +37,9 @@ pub struct AnnotatedAllele {
     pub ref_bases: Vec<u8>,
     pub alt_bases: Vec<u8>,
     pub effects: Vec<GeneEffect>,
-    /// One per field; `NaN` if missing.
-    pub values: Vec<f32>,
+    /// One per field, `NaN` if missing: first those of the allele as such, then those of each entry of
+    /// `effects`.
+    pub numbers: Vec<f32>,
     pub texts: Vec<AlleleText>,
 }
 
@@ -171,15 +172,22 @@ struct OfGene<'a> {
     lof: LofConfidence,
     terms: BTreeSet<&'a str>,
     texts: Texts<'a>,
+    /// One per numeric field; `NaN` if missing.
+    values: Vec<f32>,
 }
+
+/// The contents of [`AnnotatedAllele::effects`], [`AnnotatedAllele::numbers`] and
+/// [`AnnotatedAllele::texts`].
+type Interned = (Vec<GeneEffect>, Vec<f32>, Vec<AlleleText>);
 
 /// What is said about one allele, collected over transcripts.
 #[derive(Default)]
 struct Collected<'a> {
     /// By symbol and stable identifier.
     genes: BTreeMap<(&'a str, &'a str), OfGene<'a>>,
+    /// Numbers that are not about one gene.
     values: Vec<f32>,
-    /// Texts that are not about one gene.
+    /// The same for texts.
     texts: Texts<'a>,
 }
 
@@ -216,16 +224,17 @@ impl<'a> Collected<'a> {
         gene.terms
             .extend(get(columns.terms).split('&').filter(|t| !t.is_empty()));
         // An entry without a gene, such as one of a regulatory region, is not about the other genes.
-        let texts = if columns.have_genes() {
-            &mut gene.texts
+        let (texts, values) = if columns.have_genes() {
+            gene.values.resize(columns.values.len(), f32::NAN);
+            (&mut gene.texts, &mut gene.values)
         } else {
-            &mut self.texts
+            (&mut self.texts, &mut self.values)
         };
         for (field, (column, rule)) in columns.texts.iter().enumerate() {
             let terms = rule.terms(get(*column));
             texts.extend(terms.into_iter().map(|term| (field, term)));
         }
-        for (value, column) in self.values.iter_mut().zip(&columns.values) {
+        for (value, column) in values.iter_mut().zip(&columns.values) {
             *value = value.max(largest_number(get(*column)));
         }
         Ok(())
@@ -235,7 +244,9 @@ impl<'a> Collected<'a> {
         self,
         genes: &mut Interner<Gene>,
         effects: &mut Interner<Effect>,
-    ) -> Result<(Vec<GeneEffect>, Vec<AlleleText>), CoreError> {
+    ) -> Result<Interned, CoreError> {
+        let mut numbers = self.values;
+        let n_fields = numbers.len();
         let text = |gene, (field, value): (usize, Cow<'a, str>)| AlleleText {
             field,
             gene,
@@ -246,8 +257,11 @@ impl<'a> Collected<'a> {
         for ((symbol, id), of_gene) in self.genes {
             let is_unnamed = id.is_empty() && symbol.is_empty();
             let OfGene { impact, lof, .. } = of_gene;
-            let says_nothing = impact == Impact::Unknown && of_gene.terms.is_empty();
-            if is_unnamed && says_nothing && of_gene.texts.is_empty() {
+            let says_nothing = impact == Impact::Unknown
+                && of_gene.terms.is_empty()
+                && of_gene.texts.is_empty()
+                && of_gene.values.iter().all(|v| v.is_nan());
+            if is_unnamed && says_nothing {
                 continue;
             }
             let terms: Vec<&str> = of_gene.terms.into_iter().collect();
@@ -255,6 +269,9 @@ impl<'a> Collected<'a> {
                 symbol: symbol.to_owned(),
                 id: id.to_owned(),
             })?;
+            let missing = n_fields.saturating_sub(of_gene.values.len());
+            numbers.extend(of_gene.values);
+            numbers.extend(std::iter::repeat_n(f32::NAN, missing));
             texts.extend(of_gene.texts.into_iter().map(|t| text(Some(gene), t)));
             out.push(GeneEffect {
                 gene,
@@ -265,7 +282,7 @@ impl<'a> Collected<'a> {
                 })?,
             });
         }
-        Ok((out, texts))
+        Ok((out, numbers, texts))
     }
 }
 
@@ -551,7 +568,7 @@ impl AnnotationInput {
         &mut self,
         contig: Option<ContigId>,
         [pos, reference, alt]: [&str; 3],
-        mut collected: Collected<'_>,
+        collected: Collected<'_>,
     ) -> Result<(), String> {
         self.alleles = self.alleles.saturating_add(1);
         let position = pos.parse::<u32>();
@@ -571,8 +588,7 @@ impl AnnotationInput {
         };
         let (pos_0based, ref_bases, alt_bases) =
             normalize_linear_allele(position, reference.as_bytes(), alt.as_bytes());
-        let values = std::mem::take(&mut collected.values);
-        let (effects, texts) = collected
+        let (effects, numbers, texts) = collected
             .intern(&mut self.genes, &mut self.effects)
             .map_err(|e| e.to_string())?;
         self.held = self.held.saturating_add(1);
@@ -585,7 +601,7 @@ impl AnnotationInput {
                 ref_bases,
                 alt_bases,
                 effects,
-                values,
+                numbers,
                 texts,
             });
         Ok(())

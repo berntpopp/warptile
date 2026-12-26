@@ -332,6 +332,30 @@ fn own_masks_and_limits() {
 }
 
 #[test]
+fn a_number_counts_only_for_its_gene() {
+    let store = Store::new();
+    let table = store.write(
+        "scores.tsv",
+        "CHROM\tPOS\tREF\tALT\tGENE\tIMPACT\tCADD\n\
+         chr1\t30000\tA\tG\tAAA\tMODERATE\t2\n\
+         chr1\t30000\tA\tG\tBBB\tMODERATE\t30\n",
+    );
+    store.run("annotate", &["--input", &table, "--fields", "CADD"]);
+    let genes = |args: &[&str]| -> Vec<String> {
+        let args = [&["--case-control"], args].concat();
+        let rows = store.table("gene-test", "case.tsv", &args);
+        let tested = rows.iter().filter(|r| r["MASK"] != "ALL");
+        tested.map(|r| r["GENE"].clone()).collect()
+    };
+    assert_eq!(genes(&["--mask", "m=MODERATE+CADD>=20"]), ["BBB"]);
+    assert_eq!(genes(&["--mask", "m=MODERATE+CADD<=5"]), ["AAA"]);
+    assert_eq!(
+        genes(&["--mask", "m=MODERATE", "--rare-in", "CADD=5"]),
+        ["AAA"]
+    );
+}
+
+#[test]
 fn rank_normalisation_only_needs_the_order() {
     let store = Store::new();
     let args = ["--rank-normalize"];

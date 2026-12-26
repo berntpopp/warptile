@@ -244,7 +244,7 @@ fn write(dir: &Path, sites: &[(u32, &str)]) {
             let window = LayerWindow {
                 sites: SiteBlock::for_storage(&[site(*pos, "G")]).unwrap(),
                 rows,
-                values: Vec::new(),
+                numbers: Vec::new(),
                 text,
             };
             (WindowId::from_linear_pos(ContigId(1), *pos).0, window)
