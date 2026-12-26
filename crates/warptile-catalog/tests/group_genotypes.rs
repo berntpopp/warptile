@@ -77,7 +77,7 @@ impl Condition {
         let genotype = match genotype {
             AlleleGenotype::Het { gq, pass } => self.classes[0] && is_good(gq, pass),
             AlleleGenotype::Hom { gq, pass } => self.classes[1] && is_good(gq, pass),
-            AlleleGenotype::NonCarrier => self.classes[2],
+            AlleleGenotype::NonCarrier | AlleleGenotype::FewReads { .. } => self.classes[2],
             AlleleGenotype::NoCall => self.classes[3],
             AlleleGenotype::NoCopy => self.classes[4],
         };

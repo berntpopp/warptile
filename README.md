@@ -346,9 +346,10 @@ warptile gene-test --store "$STORE" --traits status --case-control --where 'lof 
   `type`, `af`, `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
   `annotate`), and genotypes of a person or group (`any`, `all`, `none`, `count`, `frac` of `carrier`, `het`,
   `hom`, `called`, `gq >= 20`, `depth >= 20`). `in_bed(NAME)` or `in_bed(@FILE)` keeps regions.
-- For carriers, `dp`, `ad` and `ab` are the read depth in the VCF, the reads of the allele and the quotient of
+- `dp`, `ad` and `ab` are the read depth in the VCF, the reads of the allele and the quotient of
   both: `any("CHILD", het and dp >= 10 and 0.25 <= ab <= 0.75)`. This needs the profile `clinical-dual` or
   `biobank-dual`; the latter knows depths above 254 only as "255 or more".
+  `none(parents, ad >= 2)` also drops alleles of which a `0/0` parent has reads.
 - Groups come from the sample table (`warptile samples`): `cases`, `controls`, or any condition such as
   `count(age >= 60, carrier) >= 2`. `--define NAME=EXPR` and `--definitions FILE` name parts of expressions.
 - An allele with several genes is tested for each gene by itself, and `GENE` lists those that fit.

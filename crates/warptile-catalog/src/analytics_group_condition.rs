@@ -20,8 +20,14 @@ pub enum AlleleGenotype {
         /// Whether the call passes `FILTER`.
         pass: bool,
     },
-    /// A genotype without the allele.
+    /// A genotype without the allele. Nothing is known about its reads.
     NonCarrier,
+    /// The same, with fewer than 2 reads of the allele. This is asked only if the verdict for
+    /// [`Self::NonCarrier`] is open.
+    FewReads {
+        /// They are also known to be less than 3 % of a `DP` above 0.
+        share: bool,
+    },
     /// No genotype.
     NoCall,
     /// No copy of the locus, such as Y in females.
@@ -35,8 +41,9 @@ pub enum GroupVerdict {
     Fails,
     /// It counts.
     Holds,
-    /// The tiles do not have what decides, such as the reads of a call. The subject is
-    /// [listed](crate::OpenGenotype) with this number instead of counted. Only for carriers.
+    /// The tiles do not have what decides, such as the reads of a call. The subject is listed with
+    /// this number instead of counted: as [`OpenGenotype`](crate::OpenGenotype) if it has the allele
+    /// or a witness, and else in [`OpenSubjects`](crate::OpenSubjects). Only with a genotype.
     Open(u16),
 }
 
@@ -89,7 +96,9 @@ pub(crate) struct ConditionRow {
     /// For calls that fail and pass `FILTER`.
     het: [Qualities; 2],
     hom: [Qualities; 2],
-    noncarrier: bool,
+    noncarrier: GroupVerdict,
+    /// Without and with a known share.
+    few_reads: [GroupVerdict; 2],
     nocall: bool,
     no_copy: bool,
 }
@@ -102,7 +111,8 @@ impl ConditionRow {
         Self {
             het: [false, true].map(het),
             hom: [false, true].map(hom),
-            noncarrier: holds(AlleleGenotype::NonCarrier),
+            noncarrier: verdict(AlleleGenotype::NonCarrier),
+            few_reads: [false, true].map(|share| verdict(AlleleGenotype::FewReads { share })),
             nocall: holds(AlleleGenotype::NoCall),
             no_copy: holds(AlleleGenotype::NoCopy),
         }
@@ -114,7 +124,8 @@ impl ConditionRow {
 
     /// Whether nobody meets the condition.
     pub(crate) fn is_never(&self) -> bool {
-        !(self.noncarrier || self.nocall || self.no_copy)
+        self.noncarrier == GroupVerdict::Fails
+            && !(self.nocall || self.no_copy)
             && self
                 .qualities()
                 .all(|q| *q == Qualities::Every(GroupVerdict::Fails))
@@ -127,6 +138,22 @@ impl ConditionRow {
     /// Whether some carriers have to be listed.
     pub(crate) fn has_open(&self) -> bool {
         self.qualities().any(Qualities::has_open)
+    }
+
+    pub(crate) const fn noncarrier(&self) -> GroupVerdict {
+        self.noncarrier
+    }
+
+    /// Whether the reads of calls without the allele matter.
+    pub(crate) const fn needs_other_reads(&self) -> bool {
+        matches!(self.noncarrier, GroupVerdict::Open(_))
+    }
+
+    /// Verdicts for a call without the allele and without a witness: if nothing is known, if the number
+    /// of its reads is, and if their share is, too.
+    pub(crate) const fn without_witness(&self) -> [GroupVerdict; 3] {
+        let [few, share] = self.few_reads;
+        [self.noncarrier, few, share]
     }
 
     pub(crate) fn needs_filter(&self) -> bool {
@@ -152,7 +179,7 @@ impl ConditionRow {
     /// Subjects without the allele among `counts` that meet the condition.
     pub(crate) fn others(&self, counts: &ClassCounts) -> u32 {
         let classes = [
-            (self.noncarrier, counts.noncarrier),
+            (self.noncarrier == GroupVerdict::Holds, counts.noncarrier),
             (self.nocall, counts.nocall),
             (self.no_copy, counts.no_copy),
         ];
@@ -175,7 +202,7 @@ impl GenotypeCondition {
         Self::with_open(|genotype, reached| holds(genotype, reached).into())
     }
 
-    /// Like [`Self::new`], but the condition can leave carriers [open](GroupVerdict::Open).
+    /// Like [`Self::new`], but the condition can leave genotypes [open](GroupVerdict::Open).
     pub fn with_open(verdict: impl Fn(AlleleGenotype, Option<u8>) -> GroupVerdict) -> Self {
         let mut rows: Vec<(DepthStates, ConditionRow)> = Vec::new();
         for reached in DepthStates::each() {
@@ -203,6 +230,12 @@ impl GenotypeCondition {
     #[must_use]
     pub fn needs_gq(&self) -> bool {
         self.rows.iter().any(|(_, row)| row.needs_gq())
+    }
+
+    /// Whether the condition depends on the reads of calls without the allele.
+    #[must_use]
+    pub fn needs_other_reads(&self) -> bool {
+        self.rows.iter().any(|(_, row)| row.needs_other_reads())
     }
 
     /// Whether the condition leaves some carriers open.

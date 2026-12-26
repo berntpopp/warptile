@@ -2,7 +2,7 @@
 """Compare the filter language of a `warptile` binary with the oracle.
 
 Usage: compare.py WARPTILE [--seed N] [--random N] [--ingest bulk|default]
-                  [--profile clinical-dual|biobank-dual] [--work DIR] [--show N]
+                  [--profile PROFILE] [--work DIR] [--show N]
 
 Makes a cohort, imports it into a store in a new temporary directory, and runs
   1. the counts, genes and numbers of `query --mode summary`, which show errors of the import,
@@ -23,6 +23,7 @@ from store import NUMERIC_FIELDS, TEXT_FIELDS, Failed, Store, read_table
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OPTIONS = ("group", "define", "definitions", "unclear", "reason")
+PROFILES = ("clinical-dual", "biobank-dual", "locus-bcf", "locus-gt")
 EMPTY = ("", ".", "NA")
 
 
@@ -161,7 +162,8 @@ def run_cases(title, cases, store, cohort, out, show, must_fail=False):
     answers = [pool.submit(ask_warptile, store, case, f"{out}.{i}") for i, case in enumerate(cases)]
     for case, answer in zip(cases, answers):
         expected = ask_oracle(cohort, case)
-        if isinstance(expected, str) != must_fail:
+        # Some profiles do not have all fields.
+        if isinstance(expected, str) != must_fail and (must_fail or not cohort.profile.startswith("locus")):
             raise SystemExit(f"error in the oracle's own list: {case}: {expected}")
         found = differences(expected, answer.result())
         if not found:
@@ -182,7 +184,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--random", type=int, default=300)
     parser.add_argument("--ingest", choices=("bulk", "default"), default="bulk")
-    parser.add_argument("--profile", choices=("clinical-dual", "biobank-dual"), default="clinical-dual")
+    parser.add_argument("--profile", choices=PROFILES, default="clinical-dual")
     parser.add_argument("--work", help="directory for the temporary directory")
     parser.add_argument("--show", type=int, default=20, help="differences to print per part")
     args = parser.parse_args()
@@ -190,7 +192,7 @@ def main():
         directory = os.path.join(work, "cohort")
         make_cohort.create(directory, seed=args.seed)
         cohort = load(directory)
-        cohort.rounded = args.profile == "biobank-dual"
+        cohort.profile, cohort.bulk = args.profile, args.ingest == "bulk"
         store, out = Store(args.warptile, directory, os.path.join(work, "store")), os.path.join(work, "out.tsv")
         failures = store.build(args.ingest == "bulk", args.profile)
         for action, message in failures.items():

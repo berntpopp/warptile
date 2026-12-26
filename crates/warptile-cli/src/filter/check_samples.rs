@@ -35,14 +35,24 @@ impl Checker<'_> {
         let condition = GenotypeCondition::new(&condition).or_else(|why| {
             self.fail(match why {
                 Unusable::NotACarrier => {
-                    let message = "this needs gq, pass, dp, ad or ab of samples without the \
-                                   allele, which are not known";
+                    let message = "this needs gq or pass of samples without the allele, which \
+                                   are not known";
                     let help = format!("restrict it to carriers: carrier and ({expr})");
                     Problem::new(expr.at, message).help(help)
                 }
                 Unusable::TooManyCases => Problem::new(expr.at, "too many conditions"),
             })
         })?;
+        if let StoredReads::Witnesses(profile) = self.schema.reads
+            && condition.uses_reads_of_carriers()
+        {
+            let message = format!(
+                "a store with the profile {profile} does not keep dp, ad and ab of carriers"
+            );
+            let help = "clinical-dual and biobank-dual do; here, only calls without the allele can be \
+                        asked, as in none(parents, carrier or ad >= 2)";
+            return self.fail(Problem::new(expr.at, message).help(help));
+        }
         let test = SampleTest {
             group,
             condition,

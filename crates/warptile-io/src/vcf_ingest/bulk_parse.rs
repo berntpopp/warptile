@@ -32,6 +32,11 @@ pub(super) struct HeaderInfo {
 }
 
 impl HeaderInfo {
+    /// Whether the header declares `FORMAT/AD`.
+    pub(super) fn has_allele_depths(&self) -> bool {
+        self.format_types.contains_key("AD")
+    }
+
     pub(super) fn new(header: &vcf::Header) -> Self {
         let info_types = header.infos().iter().map(|(k, m)| {
             let ty = match m.ty() {
@@ -109,6 +114,12 @@ impl HeaderInfo {
 }
 
 impl FormatLayout {
+    /// Whether depths are given for the alleles of each sample only (`LAD`).
+    pub(super) fn has_local_alleles(&self) -> bool {
+        let is_local = |kind: &Field| matches!(kind, Field::Laa | Field::Lad | Field::Lpl);
+        self.kinds.iter().any(is_local)
+    }
+
     /// Parses a `FORMAT` column.
     ///
     /// # Errors
@@ -187,7 +198,7 @@ impl FormatLayout {
             !has(&[Field::PhaseSet, Field::PhaseSetList, Field::PhaseSetOrdinal]);
         out.has_no_extra_tags =
             out.has_no_phase_tags
-                && !has(&[Field::Laa, Field::Lad, Field::Lpl])
+                && !out.has_local_alleles()
                 && out.kinds.iter().enumerate().all(|(idx, k)| {
                     !matches!(k, Field::Extra(..)) || out.shared_reads.contains(&idx)
                 });

@@ -86,10 +86,8 @@ any(cases, carrier and gq <= 20) ;; reason only >= and < are exact
 any(cases, carrier and gq == 20) ;; reason only >= and < are exact
 any(cases, carrier and 20 < gq < 40) ;; reason only >= and < are exact
 
-any(cases, dp >= 10) ;; reason dp is known for carriers only
-any(cases, noncarrier and ad >= 2) ;; reason ad is known for carriers only
-any(cases, not (ab < 0.2)) ;; reason ab is known for carriers only
-any(cases, carrier or missing(ad)) ;; reason ad is known for carriers only
+any(cases, noncarrier and ad >= 2 and gq >= 20) ;; reason gq is known for carriers only
+any(cases, ad >= 2 or pass) ;; reason pass is known for carriers only
 any(cases, carrier and ab >= 25) ;; reason ab is a fraction
 any(cases, carrier and dp in (10, 20)) ;; reason dp is not compared with a list
 any(cases, carrier and ad) ;; reason ad needs a comparison

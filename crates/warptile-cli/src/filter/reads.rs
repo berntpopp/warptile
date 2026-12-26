@@ -1,4 +1,4 @@
-//! Conditions on the reads of a carrier, which the tiles do not have.
+//! Conditions on the reads of a call, of which the tiles have only some.
 
 use warptile_capsule::{CallReads, LARGEST_ROUNDED_DEPTH, ReadCount, ReadShare};
 
@@ -36,6 +36,8 @@ pub enum StoredReads {
     Exact,
     /// `DP` up to [`LARGEST_ROUNDED_DEPTH`], and `AD` as a fraction of it.
     Rounded,
+    /// Only what witnesses tell of calls without the allele, because of the profile with this name.
+    Witnesses(&'static str),
     /// Nothing, because of the storage profile with this name.
     Nothing(&'static str),
 }
@@ -71,7 +73,52 @@ pub(super) fn is_exact_when_rounded(op: Op, limit: f64) -> bool {
     compared(largest, op, limit).is_decided()
 }
 
+/// Reads of a call that does not have this many of an allele.
+pub(super) const FEW_READS: u32 = 2;
+/// Fraction of all reads that such a call does not reach either.
+pub(super) const FEW_SHARE: f64 = 0.03;
+
 impl ReadTest {
+    /// Truth for a call that is only known to have less than [`FEW_READS`], and if `share`, a `DP`
+    /// above 0 and less than [`FEW_SHARE`] of it.
+    fn outcome_of_few(self, share: bool) -> Outcomes {
+        let is_present = |known| {
+            if known {
+                Outcomes::FALSE
+            } else {
+                Outcomes::UNKNOWN
+            }
+        };
+        match self {
+            Self::Missing(ReadField::Allele) => Outcomes::FALSE,
+            Self::Missing(_) => is_present(share),
+            Self::Compare(ReadField::Depth, ..) => Outcomes::UNKNOWN,
+            Self::Compare(ReadField::Allele, op, limit) => {
+                let mut each = (0..FEW_READS).map(|n| op.holds(n.into(), limit));
+                let first = each.next();
+                match first.filter(|first| each.all(|next| next == *first)) {
+                    Some(holds) => Outcomes::of(holds),
+                    None => Outcomes::UNKNOWN,
+                }
+            }
+            Self::Compare(ReadField::Balance, op, limit) => {
+                let is_above = limit >= FEW_SHARE;
+                // 0 is the smallest fraction, and `FEW_SHARE` itself is not reached.
+                let holds = match op {
+                    Op::AtLeast | Op::Below if limit <= 0.0 => op == Op::AtLeast,
+                    Op::Below | Op::AtMost | Op::NotEqual if is_above => true,
+                    Op::AtLeast | Op::Above | Op::Equal if is_above => false,
+                    _ => return Outcomes::UNKNOWN,
+                };
+                if share {
+                    Outcomes::of(holds)
+                } else {
+                    Outcomes::UNKNOWN
+                }
+            }
+        }
+    }
+
     fn outcome(self, reads: &CallReads) -> Outcomes {
         let count = |field| match field {
             ReadField::Depth => reads.depth,
@@ -142,12 +189,31 @@ impl ReadCondition {
         }
     }
 
-    pub fn outcome(&self, reads: &CallReads) -> Outcomes {
+    /// Whether something else than the reads is open.
+    pub fn needs_more(&self) -> bool {
+        match self {
+            Self::Known(outcome) => !outcome.is_decided() && outcome.can_be_true(),
+            Self::Test(_) => false,
+            Self::Not(part) => part.needs_more(),
+            Self::All(parts) => parts.iter().any(Self::needs_more),
+        }
+    }
+
+    fn with(&self, truth: &impl Fn(ReadTest) -> Outcomes) -> Outcomes {
         match self {
             Self::Known(outcome) => *outcome,
-            Self::Test(test) => test.outcome(reads),
-            Self::Not(part) => part.outcome(reads).not(),
-            Self::All(parts) => Outcomes::all(parts.iter().map(|part| part.outcome(reads))),
+            Self::Test(test) => truth(*test),
+            Self::Not(part) => part.with(truth).not(),
+            Self::All(parts) => Outcomes::all(parts.iter().map(|part| part.with(truth))),
         }
+    }
+
+    pub fn outcome(&self, reads: &CallReads) -> Outcomes {
+        self.with(&|test| test.outcome(reads))
+    }
+
+    /// Truth for a call with less than [`FEW_READS`], and if `share`, less than [`FEW_SHARE`].
+    pub fn outcome_of_few(&self, share: bool) -> Outcomes {
+        self.with(&|test| test.outcome_of_few(share))
     }
 }

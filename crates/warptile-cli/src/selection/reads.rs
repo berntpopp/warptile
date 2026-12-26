@@ -1,7 +1,8 @@
-//! Counts that depend on the reads of carriers.
+//! Counts that depend on the reads of calls.
 //!
-//! The tiles decide everything they can first. What they leave open is then looked up in the capsules
-//! of the callsets that have these genotypes, so that each capsule is read once per chromosome.
+//! The tiles decide everything they can first, also with the witnesses of calls without the allele. What
+//! they leave open is then looked up in the capsules of the callsets that have these genotypes, so that
+//! each capsule is read once per chromosome.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -16,15 +17,17 @@ use warptile_catalog::{
     deciding_records,
 };
 use warptile_core::{
-    AlleleUid, AlleleUidHashMap, CallsetId, ContigId, CoreError, GlobalSubjectId, ModalitySlot,
-    PartitionKind, VariantClass, WindowId,
+    AlleleUid, AlleleUidHashMap, CallsetId, ContigId, CoordSystemDigest, CoreError,
+    GlobalSubjectId, ModalitySlot, PartitionKind, VariantClass, WindowId,
 };
 use warptile_io::ContigRegistry;
 
-use super::window::CountedAllele;
+use super::other_reads::{OtherReads, members};
+use super::window::{CountedAllele, OpenCall};
 use super::{Selection, WindowInput};
 use crate::annotation_layer::{AnnotationLayer, LayerWindow};
-use crate::filter::{Filter, Outcomes, SampleCount};
+use crate::filter::{Filter, MAX_CASES, Outcomes, SampleCount};
+use crate::store_open::coord_system_of;
 use crate::store_sites::RegionSites;
 
 /// Windows evaluated together, per worker thread.
@@ -55,6 +58,7 @@ pub(super) struct SettledCounts {
 struct Open {
     row: u32,
     test: u16,
+    /// With [`MAX_CASES`] added for a genotype without the allele.
     case: u16,
 }
 
@@ -100,7 +104,7 @@ impl Selection {
         self.filter.uses_reads()
     }
 
-    /// Reads what the expression asks of the reads of carriers, for all alleles of `scopes`.
+    /// Reads what the expression asks of the reads of calls, for all alleles of `scopes`.
     /// [`Self::select`] needs this for an expression with `dp`, `ad` or `ab`; for others, and after
     /// the first call, nothing happens. `layer` is the annotation of the expression.
     ///
@@ -118,6 +122,15 @@ impl Selection {
             return Ok(());
         }
         let mut work = Work::new(engine, &self.filter)?;
+        let others = if self.filter.uses_reads_of_others() {
+            let callsets = work.capsules.callsets();
+            let current = work.callsets.values().map(|callset| callset.id);
+            let current = current.filter_map(|id| Some((id, callsets.get(&id)?)));
+            let coord_system = CoordSystemDigest::from_descriptor(coord_system_of(engine));
+            Some(OtherReads::open(&self.lists, coord_system, current)?)
+        } else {
+            None
+        };
         let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
         for scope in scopes {
             let same_contig = |a: &WindowId, b: &WindowId| a.contig == b.contig;
@@ -142,13 +155,13 @@ impl Selection {
                             sites: &sites.window(window)?,
                             annotation: annotation.get(&window),
                         };
-                        self.count(engine, contigs, &input)
+                        self.count(engine, contigs, &input, others.as_ref())
                     });
                     for counted in counted.collect::<Result<Vec<_>, CoreError>>()? {
                         work.add(counted)?;
-                    }
-                    if work.n_open >= MAX_OPEN {
-                        work.settle(contig)?;
+                        if work.n_open >= MAX_OPEN {
+                            work.settle(contig)?;
+                        }
                     }
                 }
                 work.settle(contig)?;
@@ -156,8 +169,8 @@ impl Selection {
         }
         if work.unknown > 0 {
             warn!(
-                "the filter asks for dp, ad or ab of {} genotypes for which these are missing or not \
-                 exact enough; such a comparison is not true",
+                "the filter asks for dp, ad or ab of {} genotypes for which these are missing, not \
+                 stored or not exact enough; such a comparison is not true",
                 work.unknown
             );
         }
@@ -206,25 +219,43 @@ impl<'a> Work<'a> {
             let row = self.first_row.saturating_add(self.alleles.len());
             let row = u32::try_from(row).map_err(|_| overflow("alleles of a filter"))?;
             // Where an allele is listed twice, one place can need reads that the other does not.
-            if allele.open.is_empty() && self.settled.rows.contains_key(&allele.uid) {
+            let is_final = allele.open.is_empty() && allele.open_others.is_empty();
+            if is_final && self.settled.rows.contains_key(&allele.uid) {
                 continue;
             }
             self.settled.rows.insert(allele.uid, row);
             self.alleles.push(allele.uid);
             self.settled.counts.extend(allele.counts);
-            for open in allele.open {
-                let callset = self.callsets.get_mut(&(open.subject, open.modality));
-                let callset = callset.ok_or_else(|| {
-                    CoreError::NotFound(format!("current callset of subject {}", open.subject.0))
-                })?;
-                self.n_open = self.n_open.saturating_add(1);
-                callset.open.push(Open {
-                    row,
-                    test: u16::try_from(open.test).map_err(|_| overflow("tests of a filter"))?,
-                    case: open.case,
-                });
+            self.unknown = self.unknown.saturating_add(allele.unknown);
+            for open in &allele.open {
+                self.add_open(row, open)?;
+            }
+            for open in &allele.open_others {
+                for local in members(&open.subjects) {
+                    let call = OpenCall {
+                        test: open.test,
+                        case: open.case + MAX_CASES,
+                        subject: GlobalSubjectId::from_stripe_and_local(open.stripe, local),
+                        modality: open.modality,
+                    };
+                    self.add_open(row, &call)?;
+                }
             }
         }
+        Ok(())
+    }
+
+    fn add_open(&mut self, row: u32, open: &OpenCall) -> Result<(), CoreError> {
+        let callset = self.callsets.get_mut(&(open.subject, open.modality));
+        let callset = callset.ok_or_else(|| {
+            CoreError::NotFound(format!("current callset of subject {}", open.subject.0))
+        })?;
+        self.n_open = self.n_open.saturating_add(1);
+        callset.open.push(Open {
+            row,
+            test: u16::try_from(open.test).map_err(|_| overflow("tests of a filter"))?,
+            case: open.case,
+        });
         Ok(())
     }
 
@@ -246,19 +277,23 @@ impl<'a> Work<'a> {
             for same in callset.open.chunk_by(|a, b| a.row == b.row) {
                 let uid = same.first().and_then(|first| of_row(first.row));
                 let reads = uid.and_then(|uid| reads.get(uid)?.as_ref());
-                let reads = reads.ok_or_else(|| {
-                    CoreError::Codec(format!(
+                if reads.is_none() && same.iter().any(|open| open.case < MAX_CASES) {
+                    return Err(CoreError::Codec(format!(
                         "the capsule of callset {} lacks an allele that the tables have",
                         callset.id.0
-                    ))
-                })?;
+                    )));
+                }
                 let mut is_unknown = false;
                 for open in same {
                     let test = usize::from(open.test);
                     let Some(condition) = self.filter.sample_tests().get(test) else {
                         continue;
                     };
-                    let outcome = condition.condition.with_reads(open.case, reads);
+                    let case = open.case % MAX_CASES;
+                    // Not every capsule has the lines without a carried allele.
+                    let outcome = reads.map_or(Outcomes::UNKNOWN, |reads| {
+                        condition.condition.with_reads(case, reads)
+                    });
                     is_unknown |= outcome == Outcomes::UNKNOWN;
                     let place = self.place(open.row).and_then(|row| row.checked_mul(tests));
                     let place = place.and_then(|row| row.checked_add(test));

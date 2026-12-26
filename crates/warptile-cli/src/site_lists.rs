@@ -40,7 +40,11 @@ impl SiteLists {
         self.dir.join(format!("{list_id:016x}.{EXTENSION}"))
     }
 
-    fn ids(&self) -> Result<Vec<u64>, CoreError> {
+    /// Identifiers of the lists, ascending.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the directory cannot be read.
+    pub fn ids(&self) -> Result<Vec<u64>, CoreError> {
         let entries = match fs::read_dir(&self.dir) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries.map_err(|e| io_error("read", &self.dir, &e))?,

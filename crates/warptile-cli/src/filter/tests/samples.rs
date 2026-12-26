@@ -325,3 +325,77 @@ fn open_samples_leave_a_count_open_only_if_they_can_change_it() {
         assert_eq!(found, expected, "{text} with {holds} and {open} open");
     }
 }
+
+#[test]
+fn few_reads_decide_what_they_can() {
+    let (t, f, u) = (Outcomes::TRUE, Outcomes::FALSE, Outcomes::UNKNOWN);
+    // Truth if nothing is known, for fewer than 2 reads, and if they are also less than 3 % of all.
+    for (text, nothing, few, share) in [
+        ("ad >= 2", u, f, f),
+        ("ad > 1", u, f, f),
+        ("ad < 2", u, t, t),
+        ("ad <= 1", u, t, t),
+        ("ad >= 1", u, u, u),
+        ("ad == 0", u, u, u),
+        ("ad >= 0", u, t, t),
+        ("ad == 5", u, f, f),
+        ("ad != 5", u, t, t),
+        ("dp >= 10", u, u, u),
+        ("missing(ad)", u, f, f),
+        ("missing(dp)", u, u, f),
+        ("missing(ab)", u, u, f),
+        ("rare(ad, 2)", u, t, t),
+        ("ab >= 0.03", u, u, f),
+        ("ab < 0.03", u, u, t),
+        ("ab <= 0.03", u, u, t),
+        ("ab >= 0.05", u, u, f),
+        ("ab >= 0.02", u, u, u),
+        ("ab < 0.02", u, u, u),
+        ("ab >= 0", u, u, t),
+        ("ab > 0", u, u, u),
+        ("ab == 0.5", u, u, f),
+        ("ad >= 2 and dp >= 10", u, f, f),
+        ("(ad < 2 or dp >= 10)", u, t, t),
+        ("not (ad >= 2 or ab >= 0.03)", u, u, t),
+    ] {
+        let condition = condition(&format!("noncarrier and {text}"));
+        let truth = |genotype| match condition.verdict(genotype, None) {
+            Verdict::Fails => f,
+            Verdict::Holds => t,
+            Verdict::Open(_) => u,
+        };
+        let few_reads = |share| truth(Genotype::FewReads { share });
+        let found = (
+            truth(Genotype::NonCarrier),
+            few_reads(false),
+            few_reads(true),
+        );
+        assert_eq!(found, (nothing, few, share), "{text}");
+        assert!(condition.uses_reads_of_others() && !condition.uses_reads_of_carriers());
+    }
+    // The reads of a missing genotype are not known, but nothing is open.
+    let condition = condition("ad >= 2");
+    assert_eq!(condition.verdict(Genotype::NoCall, None), Verdict::Fails);
+}
+
+#[test]
+fn stores_with_witnesses_only_refuse_the_reads_of_carriers() {
+    let store = Store::new();
+    let schema = Schema {
+        reads: StoredReads::Witnesses("locus-bcf"),
+        ..store.schema()
+    };
+    for text in [
+        "carrier or ad >= 2",
+        "noncarrier and ab < 0.03",
+        "not carrier and dp >= 10",
+    ] {
+        let text = format!("any(everyone, {text})");
+        assert!(compile_with(&text, &schema).is_ok(), "{text}");
+    }
+    for text in ["ad >= 2", "het and dp >= 10", "hom or ad >= 2"] {
+        let text = format!("any(everyone, {text})");
+        let message = compile_with(&text, &schema).unwrap_err().to_string();
+        assert!(message.contains("locus-bcf"), "{text}: {message}");
+    }
+}

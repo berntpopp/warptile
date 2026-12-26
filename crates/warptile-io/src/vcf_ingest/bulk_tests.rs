@@ -36,6 +36,7 @@ fn run(
         unit: "VCF line",
         list_cells: false,
         list_sites: false,
+        list_reads: false,
     };
     let lines: Vec<NumberedLine> = LINES
         .iter()
@@ -212,6 +213,7 @@ fn sparse_lines_match_cell_by_cell_conversion() {
                 unit: "VCF line",
                 list_cells: false,
                 list_sites: false,
+                list_reads: false,
             };
             let convert = |sparse: bool, batch: usize| {
                 let mut state = IngestStreamState::default();
@@ -259,4 +261,49 @@ fn sparse_lines_match_cell_by_cell_conversion() {
             }
         }
     }
+}
+
+#[test]
+fn a_line_tells_which_genotypes_lack_reads() {
+    let header = HeaderInfo::new(&HEADER.parse().unwrap());
+    let options = VcfIngestOptions::default();
+    let ctx = LineContext {
+        options: &options,
+        header: &header,
+        unit: "VCF line",
+        list_cells: false,
+        list_sites: true,
+        list_reads: true,
+    };
+    let reads = |info: &str, format: &str, cells: &str| {
+        let line = format!("chr1 9 . A G,T . . {info} {format} {cells}").replace(' ', "\t");
+        let lines = [NumberedLine {
+            number: 3,
+            text: line,
+        }];
+        let (mut state, mut contigs) = (IngestStreamState::default(), ContigRegistry::new());
+        let mut parsed = parse_batch(&lines, ctx, &mut state, &mut contigs).unwrap();
+        let reads = parsed.remove(0).reads;
+        reads.map(|reads| (reads.without_depths, reads.without_total))
+    };
+    let full = "0/0:30:30,0,0";
+    // A missing genotype does not count. An `AD` needs a number for each allele.
+    let cells = format!("{full} ./.:.:. {full} 0/1:20:9,.,9 {full} 0/2:20 {full} {full}");
+    let two_lack = Some((vec![3, 5], Some(vec![])));
+    assert_eq!(reads(".", "GT:DP:AD", &cells), two_lack);
+    let cells = cells.replacen(full, "0/0:0:0,0,0", 1);
+    let cells = cells.replacen(full, "0/0:.:9,0,0", 1);
+    let and_two_depths = Some((vec![3, 5], Some(vec![0, 2])));
+    assert_eq!(reads(".", "GT:DP:AD", &cells), and_two_depths);
+    // Three are too many for eight samples.
+    let without_depths = cells.replacen(full, "0/0:0:0,0,0", 1);
+    let not_recorded = Some((vec![3, 5], None));
+    assert_eq!(reads(".", "GT:DP:AD", &without_depths), not_recorded);
+    assert_eq!(
+        reads(".", "GT:DP:AD", &cells.replacen(full, "0/0:9", 1)),
+        None
+    );
+    assert_eq!(reads(".", "GT:DP", &["0/0:30"; 8].join(" ")), None);
+    let short = ["0/0:9,0,0"; 8].join(" ");
+    assert_eq!(reads(".", "GT:AD", &short), Some((vec![], None)));
 }

@@ -21,7 +21,12 @@ pub enum Genotype {
         gq: Option<u8>,
         pass: bool,
     },
+    /// Another allele or alleles. Nothing is known about reads of this one.
     NonCarrier,
+    /// The same, but with fewer than 2 reads of this allele, and if `share` less than 3 %.
+    FewReads {
+        share: bool,
+    },
     NoCall,
     /// The sample has no copy of the locus, such as females on Y.
     NoCopy,
@@ -67,8 +72,8 @@ struct State {
 }
 
 impl Condition {
-    /// Truth in a state, as far as it does not depend on the reads of a carrier. What needs a detail
-    /// of a sample without the allele is undecided.
+    /// Truth in a state, as far as it does not depend on the reads. What needs another detail of a
+    /// sample without the allele is undecided. The reads of a missing genotype are not known.
     fn outcome(&self, state: State) -> ReadCondition {
         let detail = |known: Outcomes, open: Outcomes| {
             if state.class.is_carrier() {
@@ -90,8 +95,8 @@ impl Condition {
                 known.unwrap_or(Outcomes::UNKNOWN)
             }
             Self::DepthMissing => Outcomes::of(state.depth.is_none()),
-            Self::Reads(test) if state.class.is_carrier() => return ReadCondition::Test(*test),
-            Self::Reads(_) => Outcomes::ANY,
+            Self::Reads(_) if state.class == Class::NoCall => Outcomes::UNKNOWN,
+            Self::Reads(test) => return ReadCondition::Test(*test),
             Self::Not(part) => return part.outcome(state).not(),
             Self::And(parts) => return ReadCondition::all(parts.iter().map(|p| p.outcome(state))),
             Self::Or(parts) => {
@@ -126,7 +131,7 @@ impl Condition {
     }
 }
 
-/// What the tiles tell about a condition for a carrier.
+/// What the tiles tell about a condition for a genotype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Fails,
@@ -135,16 +140,20 @@ pub enum Verdict {
     Open(u16),
 }
 
+/// Number of open cases of a condition, so that a flag fits beside them.
+pub const MAX_CASES: u16 = 1 << 15;
+
 /// Kinds of carriers that a [`Row`] tells apart: with and without `pass`, for a missing `gq`, for one
 /// below the first limit, and from each limit on.
 const DETAILS: usize = 2 * (GQ_LIMITS.len() + 2);
 
-/// Truth at one level of the depth. The verdicts on carriers are ordered as in [`details`].
+/// Truth at one level of the depth. The verdicts on carriers are ordered as in [`details`]. An open one
+/// for `noncarrier` can still be decided by few reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Row {
     het: [Verdict; DETAILS],
     hom: [Verdict; DETAILS],
-    noncarrier: bool,
+    noncarrier: Verdict,
     nocall: bool,
 }
 
@@ -200,35 +209,38 @@ impl GenotypeCondition {
                 })
             };
             let decided = |class| match outcome(class, None, false) {
-                ReadCondition::Known(outcome) if outcome.is_decided() || !outcome.can_be_true() => {
-                    Ok(outcome.is_true())
+                condition if condition.needs_more() => Err(Unusable::NotACarrier),
+                condition => Ok(condition),
+            };
+            let mut verdict = |outcome| {
+                let open = match outcome {
+                    ReadCondition::Known(outcome) if outcome.is_true() => {
+                        return Ok(Verdict::Holds);
+                    }
+                    ReadCondition::Known(_) => return Ok(Verdict::Fails),
+                    open => open,
+                };
+                let known = reads.iter().position(|other| *other == open);
+                let index = known.unwrap_or(reads.len());
+                if known.is_none() {
+                    reads.push(open);
                 }
-                _ => Err(Unusable::NotACarrier),
+                let index = u16::try_from(index).ok().filter(|index| *index < MAX_CASES);
+                index.map(Verdict::Open).ok_or(Unusable::TooManyCases)
             };
             let mut carrier = |class| {
                 let mut verdicts = [Verdict::Fails; DETAILS];
                 for (slot, (gq, pass)) in verdicts.iter_mut().zip(details()) {
-                    *slot = match outcome(class, gq, pass) {
-                        ReadCondition::Known(outcome) if outcome.is_true() => Verdict::Holds,
-                        ReadCondition::Known(_) => Verdict::Fails,
-                        open => {
-                            let known = reads.iter().position(|other| *other == open);
-                            let index = known.unwrap_or(reads.len());
-                            if known.is_none() {
-                                reads.push(open);
-                            }
-                            let index = u16::try_from(index);
-                            Verdict::Open(index.map_err(|_| Unusable::TooManyCases)?)
-                        }
-                    };
+                    *slot = verdict(outcome(class, gq, pass))?;
                 }
                 Ok(verdicts)
             };
+            let (het, hom) = (carrier(Class::Het)?, carrier(Class::Hom)?);
             Ok(Row {
-                het: carrier(Class::Het)?,
-                hom: carrier(Class::Hom)?,
-                noncarrier: decided(Class::NonCarrier)?,
-                nocall: decided(Class::NoCall)?,
+                het,
+                hom,
+                noncarrier: verdict(decided(Class::NonCarrier)?)?,
+                nocall: verdict(decided(Class::NoCall)?)? == Verdict::Holds,
             })
         };
         let no_depth = row(None)?;
@@ -263,6 +275,18 @@ impl GenotypeCondition {
     /// Whether the condition depends on `dp`, `ad` or `ab`.
     pub fn uses_reads(&self) -> bool {
         !self.reads.is_empty()
+    }
+
+    /// Whether the condition depends on the reads of carriers.
+    pub fn uses_reads_of_carriers(&self) -> bool {
+        let mut verdicts = self.carriers().flatten();
+        verdicts.any(|verdict| matches!(verdict, Verdict::Open(_)))
+    }
+
+    /// Whether the condition depends on the reads of calls without the allele.
+    pub fn uses_reads_of_others(&self) -> bool {
+        let mut rows = self.rows.iter().chain([&self.no_depth]);
+        rows.any(|row| matches!(row.noncarrier, Verdict::Open(_)))
     }
 
     fn carriers(&self) -> impl Iterator<Item = &[Verdict; DETAILS]> {
@@ -306,7 +330,19 @@ impl GenotypeCondition {
         let holds = match genotype {
             Genotype::Het { gq, pass } => return of(&row.het, gq, pass),
             Genotype::Hom { gq, pass } => return of(&row.hom, gq, pass),
-            Genotype::NonCarrier => row.noncarrier,
+            Genotype::NonCarrier => return row.noncarrier,
+            Genotype::FewReads { share } => {
+                let Verdict::Open(case) = row.noncarrier else {
+                    return row.noncarrier;
+                };
+                let condition = self.reads.get(usize::from(case));
+                let outcome = condition.map(|c| c.outcome_of_few(share));
+                match outcome {
+                    Some(Outcomes::TRUE) => true,
+                    Some(Outcomes::FALSE) => false,
+                    _ => return row.noncarrier,
+                }
+            }
             Genotype::NoCall => row.nocall,
             Genotype::NoCopy => false,
         };
@@ -325,7 +361,7 @@ impl GenotypeCondition {
         verdict == Verdict::Holds
     }
 
-    /// Truth for a carrier with the verdict [`Verdict::Open`].
+    /// Truth for a genotype with the verdict [`Verdict::Open`].
     pub fn with_reads(&self, open: u16, reads: &CallReads) -> Outcomes {
         let condition = self.reads.get(usize::from(open));
         condition.map_or(Outcomes::UNKNOWN, |condition| condition.outcome(reads))

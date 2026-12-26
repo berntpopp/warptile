@@ -332,20 +332,28 @@ fn reads(profile: StorageProfile) -> [Field; 3] {
         _ => exact.to_owned(),
     };
     let fields = [
-        ("dp", rounded("DP of carriers", "at most 255")),
+        ("dp", rounded("DP of the call", "of carriers at most 255")),
         (
             "ad",
-            rounded("AD of this allele, for carriers", "exact for DP below 255"),
+            rounded(
+                "AD of this allele; without it, 2 reads or 3 % are certain",
+                "of carriers exact for DP below 255",
+            ),
         ),
         (
             "ab",
-            rounded(
-                "ad / dp from 0 to 1, for carriers",
-                "rounded for DP from 255",
-            ),
+            rounded("ad / dp from 0 to 1", "of carriers rounded for DP from 255"),
         ),
     ];
     fields.map(|(name, meaning)| match stored_reads(profile) {
+        StoredReads::Witnesses(profile) => {
+            let meaning = "of calls without the allele, if it has 2 reads or 3 %";
+            Field::new(
+                name,
+                "number",
+                format!("{meaning}; carriers: not in {profile}"),
+            )
+        }
         StoredReads::Nothing(profile) => {
             let meaning = format!("not kept by a store with the {profile} profile");
             let mut field = Field::new(name, "number", meaning);

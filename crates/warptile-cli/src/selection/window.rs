@@ -5,15 +5,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use tracing::debug;
-use warptile_catalog::{OpenGenotype, SiteCounts, WarptileEngine, allele_linear_locus};
-use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
+use warptile_capsule::{CallReads, ReadCount, ReadShare};
+use warptile_catalog::{
+    AlleleGroupCounts, KnownReadsByAllele, OpenSubjects, SiteCounts, WarptileEngine,
+    allele_linear_locus,
+};
+use warptile_core::{
+    AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, SubthresholdWitness, VariantClass,
+    WindowId,
+};
 use warptile_io::ContigRegistry;
 
+use super::other_reads::OtherReads;
 use super::reads::SettledCounts;
 use super::{Counted, Selection};
 use crate::annotation_layer::LayerWindow;
 use crate::annotation_text::TextField;
-use crate::filter::{Outcomes, SampleCount, SiteValues, StoredCounts};
+use crate::filter::{Filter, Outcomes, SampleCount, SiteValues, StoredCounts};
 use crate::store_meta_v2::{PendingSite, materialize_site};
 use crate::store_sites::SiteBlock;
 
@@ -42,8 +50,23 @@ pub struct WindowInput<'a> {
 pub(super) struct CountedAllele {
     pub uid: AlleleUid,
     pub counts: Vec<SampleCount>,
-    /// Genotypes whose reads matter. They are left out if the result does not depend on them.
-    pub open: Vec<OpenGenotype>,
+    /// Carriers whose reads matter. They are left out if the result does not depend on them, as the
+    /// following are.
+    pub open: Vec<OpenCall>,
+    /// The same for subjects without the allele of whom a capsule can have the line.
+    pub open_others: Vec<OpenSubjects>,
+    /// Genotypes without the allele whose reads matter but are not known.
+    pub unknown: u64,
+    /// The same for each test.
+    unknown_by_test: Vec<u32>,
+}
+
+/// A genotype whose reads matter.
+pub(super) struct OpenCall {
+    pub test: usize,
+    pub case: u16,
+    pub subject: GlobalSubjectId,
+    pub modality: ModalitySlot,
 }
 
 /// Result for a window.
@@ -189,7 +212,7 @@ impl LazyCounts<'_> {
         };
         let sites = self.labels.iter().enumerate().filter(|(i, _)| unclear(*i));
         let sites: Vec<_> = sites.collect();
-        let found = count_samples(zygosity, self.engine, self.input, &sites)?;
+        let found = count_samples(zygosity, self.engine, self.input, &sites, None)?;
         let found = sites.iter().zip(found).filter_map(|((site, _), counted)| {
             let mut counts = counted.counts.iter().map(|c| u64::from(c.holds));
             Some((*site, (counts.next()?, counts.next()?)))
@@ -317,9 +340,10 @@ impl Selection {
         engine: &WarptileEngine,
         contigs: &ContigRegistry,
         input: &WindowInput<'_>,
+        others: Option<&OtherReads>,
     ) -> Result<Vec<CountedAllele>, CoreError> {
         let mut out = Vec::new();
-        self.evaluate(engine, contigs, input, Some(&mut out))?;
+        self.evaluate(engine, contigs, input, Some((&mut out, others)))?;
         Ok(out)
     }
 
@@ -329,7 +353,7 @@ impl Selection {
         engine: &WarptileEngine,
         contigs: &ContigRegistry,
         input: &WindowInput<'_>,
-        counted: Option<&mut Vec<CountedAllele>>,
+        counted: Option<(&mut Vec<CountedAllele>, Option<&OtherReads>)>,
     ) -> Result<WindowSelection, CoreError> {
         let mut out = WindowSelection::default();
         let labels = input.sites.labels()?;
@@ -376,13 +400,21 @@ impl Selection {
         if !open.is_empty() {
             let mut found = match (&self.plan, self.settled.get()) {
                 (Some(_), Some(settled)) if counted.is_none() => settled_counts(settled, &open)?,
-                (Some(plan), _) => count_samples(plan, engine, input, &open)?,
+                (Some(plan), _) => {
+                    let others = counted.as_ref().and_then(|(_, others)| *others);
+                    let others = others.map(|others| (others, &self.filter));
+                    count_samples(plan, engine, input, &open, others)?
+                }
                 (None, _) => Vec::new(),
             };
             for ((index, label), found) in open.into_iter().zip(&mut found) {
-                let verdict = self.verdict(&site(index, label), Some(&found.counts));
+                let site = site(index, label);
+                let verdict = self.verdict(&site, Some(&found.counts));
+                if found.unknown > 0 && !self.depends_on_unknown(&site, found) {
+                    found.unknown = 0;
+                }
                 if !verdict.is_open {
-                    found.open = Vec::new();
+                    (found.open, found.open_others) = (Vec::new(), Vec::new());
                 } else if counted.is_none() {
                     return Err(CoreError::Codec(
                         "the reads that a filter asks for were not prepared".to_owned(),
@@ -390,7 +422,7 @@ impl Selection {
                 }
                 settle(index, verdict);
             }
-            if let Some(counted) = counted {
+            if let Some((counted, _)) = counted {
                 *counted = found;
             }
             out.selected.sort_unstable_by_key(|s| s.site);
@@ -398,6 +430,19 @@ impl Selection {
         counts.counted.into_inner().transpose()?;
         out.counts = counts.read.into_inner().transpose()?;
         Ok(out)
+    }
+}
+
+impl Selection {
+    /// Whether the result could be another one if the reads that are not known were.
+    fn depends_on_unknown(&self, site: &Site<'_>, found: &CountedAllele) -> bool {
+        let counts = found.counts.iter().zip(&found.unknown_by_test);
+        let counts = counts.map(|(count, unknown)| SampleCount {
+            open: count.open.saturating_add(*unknown),
+            ..*count
+        });
+        self.verdict(site, Some(&counts.collect::<Vec<_>>()))
+            .is_open
     }
 }
 
@@ -419,6 +464,9 @@ fn settled_counts(
             uid,
             counts: counts.to_vec(),
             open: Vec::new(),
+            open_others: Vec::new(),
+            unknown: 0,
+            unknown_by_test: Vec::new(),
         })
     });
     uids.collect()
@@ -430,6 +478,7 @@ fn count_samples(
     engine: &WarptileEngine,
     input: &WindowInput<'_>,
     open: &[(usize, &PendingSite<'_>)],
+    others: Option<(&OtherReads, &Filter)>,
 ) -> Result<Vec<CountedAllele>, CoreError> {
     let uids = uids_of(open)?;
     let mut wanted: BTreeMap<WindowId, BTreeSet<AlleleUid>> = BTreeMap::new();
@@ -439,24 +488,15 @@ fn count_samples(
     }
     let mut found: HashMap<AlleleUid, CountedAllele> = HashMap::with_capacity(uids.len());
     for (window, alleles) in wanted {
-        for row in engine.group_genotypes(plan, window, &alleles, tests, input.class)? {
-            let counts = row.counts.iter().map(|c| SampleCount {
-                holds: c.count,
-                with_locus: c.with_copy,
-                open: 0,
-            });
-            let mut counts: Vec<SampleCount> = counts.collect();
-            for open in &row.open {
-                if let Some(count) = counts.get_mut(open.test) {
-                    count.open = count.open.saturating_add(1);
-                }
-            }
-            let counted = CountedAllele {
-                uid: row.allele_uid,
-                counts,
-                open: row.open,
-            };
-            found.insert(row.allele_uid, counted);
+        let known = match others {
+            Some((others, _)) => others.of_window(window, &alleles)?,
+            None => KnownReadsByAllele::default(),
+        };
+        let class = input.class;
+        let rows =
+            engine.group_genotypes_with_reads(plan, window, &alleles, tests, class, &known)?;
+        for row in rows {
+            found.insert(row.allele_uid, counted(row, others));
         }
     }
     let counted = uids.iter().map(|uid| {
@@ -468,4 +508,96 @@ fn count_samples(
         })
     });
     counted.collect()
+}
+
+/// Sorts out what the witnesses decide and what the capsules can still tell.
+fn counted(row: AlleleGroupCounts, others: Option<(&OtherReads, &Filter)>) -> CountedAllele {
+    let counts = row.counts.iter().map(|c| SampleCount {
+        holds: c.count,
+        with_locus: c.with_copy,
+        open: 0,
+    });
+    let mut out = CountedAllele {
+        uid: row.allele_uid,
+        unknown_by_test: vec![0; row.counts.len()],
+        counts: counts.collect(),
+        open: Vec::new(),
+        open_others: Vec::new(),
+        unknown: 0,
+    };
+    let mut unknown = BTreeSet::new();
+    for open in row.open {
+        let Some(count) = out.counts.get_mut(open.test) else {
+            continue;
+        };
+        if let (Some(witness), Some((_, filter))) = (&open.witness, others) {
+            let test = filter.sample_tests().get(open.test);
+            let outcome = test.map(|test| {
+                let reads = reads_of(witness);
+                test.condition.with_reads(open.case, &reads)
+            });
+            if outcome == Some(Outcomes::TRUE) {
+                count.holds = count.holds.saturating_add(1);
+            } else if outcome != Some(Outcomes::FALSE) {
+                unknown.insert((open.subject, open.modality));
+                add_to(&mut out.unknown_by_test, open.test, 1);
+            }
+            continue;
+        }
+        count.open = count.open.saturating_add(1);
+        out.open.push(OpenCall {
+            test: open.test,
+            case: open.case,
+            subject: open.subject,
+            modality: open.modality,
+        });
+    }
+    // The same subjects can be open for several tests.
+    let mut masks: BTreeMap<_, Vec<u64>> = BTreeMap::new();
+    for mut open in row.open_others {
+        let place = (open.stripe, open.modality);
+        let without_lines = masks.entry(place).or_default();
+        without_lines.resize(without_lines.len().max(open.subjects.len()), 0);
+        let (mut left, mut lost) = (0_u32, 0_u32);
+        for (nth, (subjects, all)) in open.subjects.iter_mut().zip(without_lines).enumerate() {
+            let lines = others.map_or(0, |(others, _)| others.has_lines(place, nth));
+            *all |= *subjects & !lines;
+            lost = lost.saturating_add((*subjects & !lines).count_ones());
+            *subjects &= lines;
+            left = left.saturating_add(subjects.count_ones());
+        }
+        add_to(&mut out.unknown_by_test, open.test, lost);
+        if left > 0 {
+            if let Some(count) = out.counts.get_mut(open.test) {
+                count.open = count.open.saturating_add(left);
+            }
+            out.open_others.push(open);
+        }
+    }
+    let masks = masks.values().flatten();
+    out.unknown = masks.map(|word| u64::from(word.count_ones())).sum::<u64>()
+        + u64::try_from(unknown.len()).unwrap_or(u64::MAX);
+    out
+}
+
+fn add_to(counts: &mut [u32], nth: usize, more: u32) {
+    if let Some(count) = counts.get_mut(nth) {
+        *count = count.saturating_add(more);
+    }
+}
+
+/// Reads of a call without the allele. A `DP` of 0 also stands for a missing one.
+fn reads_of(witness: &SubthresholdWitness) -> CallReads {
+    let (ad, dp) = (witness.ad_alt, witness.dp);
+    let mut reads = CallReads::of_counts((dp > 0).then_some(dp.into()), Some(ad.into()));
+    // Larger numbers are stored as the largest one.
+    if dp == u16::MAX {
+        reads.depth = Some(ReadCount::AtLeast(dp.into()));
+        let share = f64::from(witness.vaf_bps.min(10_000)) / 10_000.0;
+        reads.share = Some(ReadShare::Exact(share));
+    }
+    if ad == u16::MAX {
+        reads.allele = Some(ReadCount::AtLeast(ad.into()));
+    }
+    reads
 }

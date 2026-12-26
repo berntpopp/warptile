@@ -16,6 +16,7 @@ mod analytics_firth;
 mod analytics_genes;
 mod analytics_group_condition;
 mod analytics_group_members;
+mod analytics_group_reads;
 mod analytics_groups;
 mod analytics_gwas;
 mod analytics_kinship;
@@ -107,6 +108,7 @@ pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
 };
 pub use analytics_group_condition::{AlleleGenotype, GenotypeCondition, GroupVerdict};
+pub use analytics_group_reads::{KnownReads, KnownReadsByAllele, OpenSubjects};
 pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest, OpenGenotype};
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};

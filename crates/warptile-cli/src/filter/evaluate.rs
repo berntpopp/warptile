@@ -224,6 +224,12 @@ impl Filter {
         self.tests.iter().any(|test| test.condition.uses_reads())
     }
 
+    /// Whether the result depends on them for calls without the allele.
+    pub fn uses_reads_of_others(&self) -> bool {
+        let mut conditions = self.tests.iter().map(|test| &test.condition);
+        conditions.any(GenotypeCondition::uses_reads_of_others)
+    }
+
     /// Whether the expression has fields of the annotation.
     pub fn uses_annotation(&self) -> bool {
         self.leaves.iter().any(|leaf| {
