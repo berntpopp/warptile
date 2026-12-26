@@ -21,8 +21,8 @@ use crate::store_meta::SampleEntry;
 
 /// Subjects with the same number after a shift by this share a file.
 pub const SHARD_BITS: u32 = 16;
-const DIRECTORY_FILE: &str = "samples.json";
-const SHARDS_DIR: &str = "samples";
+pub const DIRECTORY_FILE: &str = "samples.json";
+pub const SHARDS_DIR: &str = "samples";
 const FORMAT: u32 = 2;
 /// First line of the directory. Older releases quote it when they refuse the file.
 const NOTICE: &str = "written by a newer Warptile: the samples are in files of format 2, which this version cannot read";
@@ -69,6 +69,8 @@ pub struct SampleTable {
     /// The store has the format of an older release, or no samples yet.
     replaces_older: bool,
     removed: BTreeSet<u64>,
+    /// Why the files are not those of the store, if so.
+    missing: Option<String>,
 }
 
 // Used like the map that it replaces.
@@ -83,11 +85,19 @@ impl SampleTable {
         }
     }
 
+    /// Refuses to read anything, for the reason `missing`.
+    pub fn set_missing(&mut self, missing: Option<String>) {
+        self.missing = missing;
+    }
+
     /// Reads which files there are.
     ///
     /// # Errors
     /// Returns read and decoding errors.
     pub fn open(&mut self) -> Result<(), CoreError> {
+        if let Some(missing) = &self.missing {
+            return Err(CoreError::Storage(missing.clone()));
+        }
         if self.opened {
             return Ok(());
         }

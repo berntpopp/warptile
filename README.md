@@ -135,10 +135,16 @@ Run `cargo run -p warptile-cli -- <subcommand> --help` for full option details.
 All store subcommands encrypt `.warp` capsules by default with `<store>/warptile_meta/keyring.wkey`
 (override with `--keyring <PATH>` or opt out with `--plaintext`) and serialize local mutations
 with an advisory lock on `<store>/warptile_meta/.write.lock`. Writing an encrypted `gs://` store
-requires `--keyring` or `--local-state-dir`. For a `gs://` store, sample names, VCF headers and the
-list of sites are kept only in that local directory: other machines need a copy of it to use names,
-and after `delete --shred-subject` every copy must be replaced, since it still names the subject. Only `init` and `ingest` create a store; every other
+requires `--keyring` or `--local-state-dir`. Only `init` and `ingest` create a store; every other
 command fails when `--store` does not exist.
+
+Several machines can use one `gs://` store. The list of alleles, annotations, coverage and regions are
+kept in the bucket. One machine at a time changes the store; others wait (`--wait-for-writer SECONDS`).
+Sample names, VCF headers and names of input files stay in `--local-state-dir` of the machine that
+wrote last. Commands that need them stop on other machines until its `warptile_meta/` is copied there.
+`init --share-names` keeps them in the bucket too, encrypted unless the store is `--plaintext`. The
+keyring is never uploaded: copy it after every import, and replace every copy after
+`delete --shred-subject`, since it still names the subject. [Details](docs/spec/shared-state-v1.md).
 
 | Subcommand | Purpose |
 | --- | --- |
@@ -408,10 +414,9 @@ the model is a logistic regression:
   p-value is below 0.05, or there are fewer than 10 cases or controls per predictor, Firth's penalised
   regression replaces it (`FIRTH`), which stays reliable with few cases and rare alleles. `BETA` is
   the log odds ratio.
-- `FIRTH_APPROX` is Firth's regression with fixed covariate effects. Traits with fewer than 10 cases or
-  controls per predictor get it for alleles with a p-value of at least 0.1 if the cohort has 1,000 samples
-  or more. `Z` is then usually within 0.05 of the exact test, but up to 0.7 off for very rare alleles and
-  few cases. `--exact-firth` turns it off (about six times as long), and so does `--format gwas-ssf`.
+- `FIRTH_APPROX` keeps the covariate effects fixed, for traits with fewer than 10 cases or controls per
+  predictor and p-values of at least 0.1 in 1,000 or more samples. `Z` is then usually within 0.05 of the
+  exact test, up to 0.8 with few cases and very rare alleles. `--exact-firth` turns it off (6 times as long).
 - `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
   penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
 - For cases and controls the table has the subjects with a genotype, `AC`, `AN` and the subjects
@@ -612,7 +617,6 @@ cargo bench --locked -p warptile-stripe --bench billion_subject_cascade
 ```bash
 # Run Tier D cold GCS GetRange latency benchmark (.blob + .wtl)
 warptile bench --store gs://my-bucket/scratch/tier-d --gcs-iterations 50 --plaintext
-
 # Provision co-located us-central1 bucket + auto-expiring 32-vCPU Spot VM
 GCP_PROJECT=<your-project> ./scripts/gcp/provision_spot_vm.sh
 
@@ -637,6 +641,7 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
 - [Cleanup of Outdated Files](docs/spec/cleanup-v1.md)
+- [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)

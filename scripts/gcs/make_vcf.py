@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Writes a small random cohort VCF. usage: make_vcf.py SAMPLES SITES"""
+"""Writes a small random cohort VCF. usage: make_vcf.py SAMPLES SITES [BATCH]
+
+Every BATCH has other samples and other sites."""
 import random
 import sys
 
 samples, sites = int(sys.argv[1]), int(sys.argv[2])
-rng = random.Random(7)
+batch = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+rng = random.Random(7 + batch)
+prefix = f"B{batch}S" if batch else "S"
 print("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>")
 print('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">')
 print('##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Quality">')
 print('##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">')
-names = "\t".join(f"S{i:03}" for i in range(samples))
+names = "\t".join(f"{prefix}{i:03}" for i in range(samples))
 print(f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{names}")
 pos = 10_000
 for _ in range(sites):

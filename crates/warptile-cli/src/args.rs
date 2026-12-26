@@ -11,6 +11,7 @@ use warptile_core::{
 use crate::args_annotate::AnnotateArgs;
 use crate::args_catalog::{CallsetsArgs, FieldsArgs, RegionsArgs, ReplaceArgs};
 use crate::args_filter::FilterArgs;
+pub use crate::args_store::StoreAccessArgs;
 
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
 #[derive(Debug, Parser)]
@@ -81,60 +82,6 @@ pub enum Command {
     CompoundHet(crate::args_compound::CompoundHetArgs),
 }
 
-/// Shared store URI/path and `WARPENC1` envelope-keyring flags across store commands.
-#[derive(Debug, Clone, Args)]
-pub struct StoreAccessArgs {
-    /// Warptile store location: local directory, `file:///...`, or `gs://bucket[/prefix]`.
-    #[arg(long)]
-    pub store: String,
-    /// Local directory for sidecar metadata (`warptile_meta/`), advisory write lock, and default
-    /// keyring when `--store` is a remote `gs://` URI (defaults to `<store>` for local stores or
-    /// a deterministic cache dir under `$TMPDIR` for `gs://`). Writing an encrypted `gs://` store
-    /// requires this option or `--keyring`, because a key lost with a temporary directory makes
-    /// the data unreadable.
-    #[arg(long)]
-    pub local_state_dir: Option<PathBuf>,
-    /// Path to persistent [`warptile_capsule::FileEnvelopeKeyring`] (defaults to
-    /// `<local_state_dir>/warptile_meta/keyring.wkey`).
-    #[arg(long)]
-    pub keyring: Option<PathBuf>,
-    /// Opt out of `WARPENC1` envelope encryption (`cryptor: None`); disables cryptographic key
-    /// destruction on GDPR shred.
-    #[arg(long, default_value_t = false, conflicts_with = "keyring")]
-    pub plaintext: bool,
-}
-
-impl StoreAccessArgs {
-    /// Returns `true` when `--store` is not a local directory.
-    ///
-    /// # Errors
-    /// Returns [`warptile_core::CoreError::Codec`] for an invalid `--store`.
-    pub fn is_remote(&self) -> Result<bool, warptile_core::CoreError> {
-        Ok(!matches!(
-            warptile_catalog::StoreUri::parse(&self.store)?,
-            warptile_catalog::StoreUri::Local(_)
-        ))
-    }
-
-    /// Resolves the local filesystem root used for `warptile_meta/`, write locks, and the default
-    /// keyring path.
-    ///
-    /// # Errors
-    /// Returns [`warptile_core::CoreError::Codec`] if `--store` is not a valid [`warptile_catalog::StoreUri`].
-    pub fn local_state_root(&self) -> Result<PathBuf, warptile_core::CoreError> {
-        if let Some(dir) = &self.local_state_dir {
-            return Ok(dir.clone());
-        }
-        match warptile_catalog::StoreUri::parse(&self.store)? {
-            warptile_catalog::StoreUri::Local(path) => Ok(path),
-            remote @ warptile_catalog::StoreUri::Gcs { .. } => {
-                Ok(std::env::temp_dir()
-                    .join(format!("warptile-state-{}", remote.fingerprint_hex())))
-            }
-        }
-    }
-}
-
 /// Arguments for `warptile init`.
 #[derive(Debug, Args)]
 pub struct InitArgs {
@@ -152,6 +99,16 @@ pub struct InitArgs {
     /// exists.
     #[arg(long, value_enum)]
     pub profile: Option<StorageProfileArg>,
+    /// Keep the sample names, VCF headers and names of input files of a `gs://` store in the bucket
+    /// too, so that several machines can change it without copying them. They are encrypted with a
+    /// key of the keyring, unless the store is written with `--plaintext`. Cannot be undone for
+    /// copies of the bucket.
+    #[arg(long)]
+    pub share_names: bool,
+    /// Declare the sample names and keys on this machine as those of the `gs://` store, although
+    /// another machine had newer ones. For use when that machine is lost.
+    #[arg(long)]
+    pub adopt_local_names: bool,
 }
 
 /// Arguments for `warptile ingest`.

@@ -23,7 +23,7 @@ use crate::run_record::{name_of, timestamp};
 use crate::store_lock::atomic_write_bytes;
 use crate::store_meta::StoreMeta;
 
-const FILE: &str = "callsets.wmeta";
+pub(crate) const FILE: &str = "callsets.wmeta";
 const MAGIC: [u8; 8] = *b"WCSI\x01\x00\x00\x00";
 /// Longest label in characters.
 const MAX_LABEL: usize = 200;
@@ -166,17 +166,23 @@ fn known_ranges(
 /// The records of a store.
 pub struct ImportLog {
     path: PathBuf,
+    /// Why the records cannot be used, if so.
+    missing: Option<String>,
 }
 
 impl ImportLog {
-    /// Records below the metadata directory `meta_root`.
-    pub fn new(meta_root: &Path) -> Self {
+    /// Records below the metadata directory `meta_root`, unless they are `missing` for some reason.
+    pub fn new(meta_root: &Path, missing: Option<String>) -> Self {
         Self {
             path: meta_root.join(FILE),
+            missing,
         }
     }
 
     fn read(&self) -> Result<Vec<Import>, CoreError> {
+        if let Some(missing) = &self.missing {
+            return Err(CoreError::Storage(missing.clone()));
+        }
         let path = self.path.display();
         match fs::read(&self.path) {
             Ok(bytes) => decode_json_frame(MAGIC, &bytes).map_err(|e| match e {
@@ -304,7 +310,7 @@ mod tests {
         let uri = dir.path().join("store").display().to_string();
         let engine = WarptileEngine::open_uri(&uri, EngineConfig::default());
         let engine = engine.await.unwrap();
-        let log = ImportLog::new(dir.path());
+        let log = ImportLog::new(dir.path(), None);
         assert!(log.by_callset().unwrap().is_empty());
         log.add(&engine, record("a"), [CallsetId(1), CallsetId(2)])
             .unwrap();

@@ -23,11 +23,12 @@ use crate::args::StoreAccessArgs;
 use crate::coverage_layer::Coverage;
 use crate::listed_alleles::{alleles_named_by, still_named};
 use crate::named_sites::named_for_certain;
+use crate::shared_state::publish;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir, try_acquire_write_lock};
 use crate::store_meta::StoreMeta;
 use crate::store_meta_bin::{decode_alleles_wmeta, encode_alleles_wmeta};
 
-const FILE: &str = "pending_erasure.bin";
+pub(crate) const FILE: &str = "pending_erasure.bin";
 const MAGIC: [u8; 8] = *b"WPER\x01\x00\x00\x00";
 /// Record with one of the fields that concern several stored callsets, which older releases would
 /// not finish correctly.
@@ -279,6 +280,7 @@ impl PendingErasure {
         if self.shred.is_some() {
             remove_crash_leftovers(access)?;
         }
+        publish(access, self.shred.is_some()).await?;
         clear(&access.local_state_root()?)?;
         Ok(erased)
     }
@@ -621,7 +623,7 @@ fn remove_crash_leftovers(access: &StoreAccessArgs) -> Result<(), CoreError> {
 
 /// Names given by `tempfile` (`.tmp` and six characters) and by `object_store` (`<name>#<number>`)
 /// to files that are renamed when complete.
-fn is_partial_file(name: &str) -> bool {
+pub(crate) fn is_partial_file(name: &str) -> bool {
     let staged = name.rsplit_once('#').is_some_and(|(_, suffix)| {
         !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
     });

@@ -129,6 +129,8 @@ pub struct WarptileEngine {
     pub(crate) redactions: Option<Redactions>,
     /// What the last bulk import added, until its window summaries are written.
     pub(crate) added_people: Box<AddedPeople>,
+    /// Asked before others can see a change.
+    pub(crate) guard: Option<Arc<dyn crate::CommitGuard>>,
     /// Dropped together with the engine; see [`WarptileEngine::hold`].
     pub(crate) held: Option<Box<dyn std::any::Any + Send + Sync>>,
 }

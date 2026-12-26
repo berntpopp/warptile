@@ -38,6 +38,7 @@ mod blob_pack_rewrite;
 mod callset_table;
 mod catalog_meta;
 mod columns;
+mod commit_guard;
 mod compact_pages;
 pub mod compactor;
 mod conditional_put;
@@ -100,7 +101,9 @@ pub mod query_region;
 mod query_resolve;
 mod query_stripe;
 mod query_window;
+mod shared_objects;
 mod slot_swaps;
+mod store_lease;
 pub mod store_uri;
 mod stored_facts;
 mod subject_facts;
@@ -145,6 +148,7 @@ pub use blob_pack::{
 pub use callset_table::CallsetTable;
 pub use catalog_meta::CatalogMetaChange;
 pub use columns::{CallColumn, Carrier, ColumnarWindow};
+pub use commit_guard::{CommitGuard, Guarded};
 pub use compactor::{
     CompactionDecision, CompactionOptions, PlaneChange, StripeCompactionInput,
     StripeCompactionResult, StripeCompactor,
@@ -199,6 +203,8 @@ pub use query_carriers::{AlleleCarrier, CarriedAllele, CarriedCopies, CarrierReq
 pub use query_genotypes::{CohortColumns, GenotypeCell};
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
+pub use shared_objects::{MAX_PART_BYTES, ObjectVersion, SharedObjects};
+pub use store_lease::{LeaseTimes, StoreLease};
 pub use store_uri::StoreUri;
 pub use stored_facts::{AlleleNumbers, FactOwner, decode_stored_facts, encode_stored_facts};
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};

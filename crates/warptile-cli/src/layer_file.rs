@@ -98,6 +98,42 @@ pub fn open_any(
     Ok(Some((version, header, blocks)))
 }
 
+/// Replaces the header of a file by what `change` makes of it, unless that is `None`. The blocks
+/// stay as they are.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors, checksum or decoding errors, and those of `change`.
+pub fn change_header(
+    path: &Path,
+    change: impl FnOnce(&[u8]) -> Result<Option<Vec<u8>>, CoreError>,
+) -> Result<(), CoreError> {
+    let bytes =
+        fs::read(path).map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    let mut cur = WireCursor::new(&bytes);
+    let magic = cur.read_array::<8>()?;
+    let (len, crc) = (cur.read_u32()?, cur.read_u32()?);
+    let blocks = 16_usize.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+    let (Some(header), Some(blocks)) = (bytes.get(16..blocks), bytes.get(blocks..)) else {
+        return Err(CoreError::Codec(format!("{} is cut off", path.display())));
+    };
+    verify_crc32(header, crc)?;
+    let Some(header) = change(header)? else {
+        return Ok(());
+    };
+    let too_long = |_| CoreError::IntegerOverflow {
+        context: "layer header length",
+    };
+    let mut out = WireWriter::new();
+    out.write_raw(&magic);
+    out.write_u32(u32::try_from(header.len()).map_err(too_long)?);
+    let mut body = WireWriter::new();
+    body.write_raw(&header);
+    out.write_u32(body.crc32());
+    out.write_raw(&header);
+    out.write_raw(blocks);
+    atomic_write_bytes(path, out.as_slice())
+}
+
 fn unknown_format(path: &Path, versions: &[Magic], found: [u8; 8]) -> CoreError {
     let expected = versions.last().map_or([0; 8], |magic| magic.file);
     match CoreError::unknown_magic(expected, found) {

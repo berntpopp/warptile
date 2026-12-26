@@ -162,8 +162,22 @@ impl WarptileEngine {
         Ok(())
     }
 
+    /// Has `guard` called before every change that others can see.
+    pub fn set_commit_guard(&mut self, guard: Arc<dyn crate::CommitGuard>) {
+        self.guard = Some(guard);
+    }
+
+    /// Asks the guard before a commit on top of `latest`.
+    pub(crate) async fn guard_commit(&self, latest: SnapshotSeq) -> Result<(), CoreError> {
+        match &self.guard {
+            Some(guard) => guard.before_commit(latest.0.saturating_add(1)).await,
+            None => Ok(()),
+        }
+    }
+
     /// Commits a snapshot that changes only writer fields and segment references.
     async fn commit_header(&mut self, next: ManifestSnapshot) -> Result<(), CoreError> {
+        self.guard_commit(self.committed.seq).await?;
         let committed = match self.manifests.commit(self.committed.seq, next).await {
             Ok(snapshot) => snapshot,
             Err(CoreError::CasConflict { .. }) => return Err(self.lost_store_err()),
@@ -198,6 +212,9 @@ impl WarptileEngine {
 
     async fn persist_wal_segment(&mut self) -> Result<(), CoreError> {
         self.ensure_writer().await?;
+        if let Some(guard) = &self.guard {
+            guard.before_log().await?;
+        }
         let segment_id = self.staged.next_wal_segment;
         let Some(seg) = self
             .wal

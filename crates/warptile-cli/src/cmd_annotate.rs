@@ -26,7 +26,7 @@ use crate::annotation_source::{ImportPlan, file_entry, plan_refresh};
 use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
 use crate::cleanup::after_change;
-use crate::store_lock::acquire_write_lock;
+use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, open_store_for_write, require_store};
 use crate::store_sites::{RegionSites, SiteBatch, SiteBlock};
@@ -41,11 +41,13 @@ const WINDOWS_PER_BATCH: usize = 64;
 /// Returns [`CoreError::Codec`] or [`CoreError::NotFound`] if target alleles cannot be resolved.
 pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
     require_store(&args.access).await?;
+    changing(&args.access, Box::pin(annotate(args))).await
+}
+
+async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
     if args.refresh || !args.input.is_empty() {
         return import(args).await;
     }
-    let state_root = args.access.local_state_root()?;
-    let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
     let targets = resolve_annotation_targets(args, &meta)?;
     let classes: Vec<ConsequenceClass> = args
@@ -74,8 +76,6 @@ pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, Core
 
 /// Joins the alleles of files with those of the store and writes a layer.
 async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
-    let state_root = args.access.local_state_root()?;
-    let _lock = acquire_write_lock(&state_root)?;
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     let dir = meta.annotations_dir();
     let plan = if args.refresh {
