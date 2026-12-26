@@ -12,9 +12,7 @@ use warptile_core::{
 };
 
 use crate::analytics::u64_to_f64;
-use crate::analytics_case_control::{
-    CaseControlCounts, CaseControlModel, NullCache, Trait, TraitKind,
-};
+use crate::analytics_case_control::{CaseControlCounts, CaseControlModel, NullCache, TraitKind};
 use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
 use crate::analytics_sites::{
     SiteGenotypes, SubjectIndex, expected_copies, for_each_site, map_windows_in_order,
@@ -118,10 +116,10 @@ impl GwasPlan {
         }
     }
 
-    /// Traits whose model can account for relatives.
-    pub(crate) fn traits_mut(&mut self) -> Result<&mut [Trait], CoreError> {
+    /// The model if it can account for relatives.
+    pub(crate) fn related_model_mut(&mut self) -> Result<&mut CaseControlModel, CoreError> {
         match &mut self.model {
-            Model::CaseControl(model) | Model::Related(model) => Ok(&mut model.traits),
+            Model::CaseControl(model) | Model::Related(model) => Ok(model),
             Model::Simple(_) | Model::Adjusted(_) => Err(CoreError::Codec(
                 "this plan cannot account for relatives".to_owned(),
             )),

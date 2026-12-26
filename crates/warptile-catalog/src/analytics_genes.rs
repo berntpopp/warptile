@@ -441,7 +441,9 @@ impl<'a> Fitted<'a> {
                     self.groups,
                     u64::try_from(out.entries.len()).unwrap_or(u64::MAX),
                 );
-                let (test, estimate) = self.of.test(null, &null.recode(&out.entries), effort)?;
+                let (test, estimate) =
+                    self.of
+                        .test(null, &null.recode(&out.entries), effort, None)?;
                 let chi_square = estimate.z * estimate.z;
                 out.p = chi_square_1_tail(chi_square);
                 out.effect = (estimate.beta, estimate.se);

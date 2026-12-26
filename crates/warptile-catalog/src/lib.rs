@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 pub mod analytics;
+mod analytics_allele_test;
+mod analytics_batch;
 mod analytics_blocks;
 mod analytics_case_control;
 mod analytics_covariates;
