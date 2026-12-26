@@ -159,7 +159,7 @@ command fails when `--store` does not exist.
 | `callsets` | List the callsets: person, technology, status, and since this release the name, SHA-256, date and `--label` of the file each was read from. Choose the current one (`--use`, `--use-label`, `--set-aside`) or compare two (`--compare`) |
 | `regions` | Add, remove or list named sets of regions from `BED` files, for `in_bed(NAME)` in filters |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
-| `compound-het` | Finds persons with two selected alleles of a gene on different copies of the chromosome, by genotype, parents or phase; [definitions](docs/spec/compound-het.md) |
+| `compound-het` | Finds persons with two selected alleles of a gene on different copies of the chromosome. Class `trans` is proven by genotype, parents or phase; `possible` means assumed compound heterozygous: two heterozygous alleles without proof. [Definitions](docs/spec/compound-het.md) |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
@@ -213,7 +213,7 @@ warptile bench --stripes 15259 --modalities 4
 - Cohort exports count every called genotype and have no `DP`. Separator (`|` or `/`) and allele
   order are those of the source in `vcf`, `bcf` and `vcz`; `pgen` keeps them for heterozygous calls.
   Data compacted by a version that did not keep phase in tiles is exported unphased. Phase sets
-  (`PS`) are only in capsules. A record's `FILTER` is `PASS` if
+  (`PS`, or `PGT` and `PID`) are only in capsules, and only their exports have them. A record's `FILTER` is `PASS` if
   any carrier passed, `WARP_NONPASS` if none did, and `.` without carriers. A source `FILTER` of `.`
   is stored as passing.
 - A haploid call is exported as `1` and a half-call as `./1` or `1|.`, as in the source. For data

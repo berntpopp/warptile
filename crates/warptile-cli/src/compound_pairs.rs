@@ -152,7 +152,8 @@ pub struct Het<'a> {
 pub enum Relation {
     /// On different copies.
     Trans,
-    Unknown,
+    /// Nothing tells.
+    Possible,
     /// On the same copy.
     Cis,
 }
@@ -161,7 +162,7 @@ impl Relation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Trans => "trans",
-            Self::Unknown => "unknown",
+            Self::Possible => "possible",
             Self::Cis => "cis",
         }
     }
@@ -258,7 +259,7 @@ fn relation(a: &Key, b: &Key) -> (Relation, Evidence) {
     let sides = [a, b].map(|key| key.side.or(key.side_of_set));
     match sides {
         [Some(a), Some(b)] => (compare(a == b), Evidence::PhaseAndParents),
-        _ => (Relation::Unknown, Evidence::None),
+        _ => (Relation::Possible, Evidence::None),
     }
 }
 
@@ -412,7 +413,7 @@ impl<'a> Pairs<'a> {
         }
         match (self.keys.get(i), self.keys.get(j)) {
             (Some(a), Some(b)) => relation(a, b),
-            _ => (Relation::Unknown, Evidence::None),
+            _ => (Relation::Possible, Evidence::None),
         }
     }
 

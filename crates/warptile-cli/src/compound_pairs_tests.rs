@@ -97,7 +97,7 @@ fn alleles_of_one_line_are_apart() {
     };
     let unknown = Pairs::new(hets(None, None));
     assert!(unknown.asks_for_lines());
-    assert_eq!(unknown.relation(0, 1), (Relation::Unknown, Evidence::None));
+    assert_eq!(unknown.relation(0, 1), (Relation::Possible, Evidence::None));
     let known = Pairs::new(hets(Some(&a), Some(&b)));
     assert_eq!(known.relation(0, 1), (Relation::Trans, Evidence::Genotype));
     assert!(!known.asks_for_lines());
@@ -123,7 +123,7 @@ fn the_parents_decide_before_the_phase_and_connect_phase_sets() {
         (0, 3, Relation::Trans, Evidence::Parents),
         (1, 2, Relation::Cis, Evidence::PhaseAndParents),
         (2, 3, Relation::Cis, Evidence::Phase),
-        (3, 4, Relation::Unknown, Evidence::None),
+        (3, 4, Relation::Possible, Evidence::None),
     ];
     for (i, j, relation, evidence) in expected {
         assert_eq!(pairs.relation(i, j), (relation, evidence), "{i} {j}");
@@ -136,7 +136,7 @@ fn the_parents_decide_before_the_phase_and_connect_phase_sets() {
     ]);
     assert_eq!(pairs.relation(0, 1), (Relation::Trans, Evidence::Parents));
     // The set does not tell where its copies come from.
-    assert_eq!(pairs.relation(2, 3), (Relation::Unknown, Evidence::None));
+    assert_eq!(pairs.relation(2, 3), (Relation::Possible, Evidence::None));
     assert_eq!(pairs.counts().contradictions, 1);
 }
 

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 
 use warptile_catalog::{AlleleCarrier, CarriedAllele, CarriedCopies};
@@ -13,9 +14,11 @@ use crate::compound_phase::PhaseSource;
 
 /// Alleles that one line names. `--pairs` has all.
 const LISTED: usize = 100;
+/// Lines of a part of a gene.
+const LINES_OF_PART: usize = 1 << 12;
 
 pub const PERSON_HEADER: &str = "SAMPLE\tGENE\tGENE_ID\tCHROM\tSTART\tEND\tCLASS\tEVIDENCE\tHOM\tHEMI\
-                                 \tHET\tTRANS\tUNKNOWN\tCIS\tVARIANTS\n";
+                                 \tHET\tTRANS\tPOSSIBLE\tCIS\tVARIANTS\n";
 pub const PAIR_HEADER: &str = "SAMPLE\tGENE\tGENE_ID\tCHROM\tPOS_1\tREF_1\tALT_1\tORIGIN_1\tPOS_2\t\
                                REF_2\tALT_2\tORIGIN_2\tRELATION\tEVIDENCE\n";
 
@@ -53,20 +56,20 @@ pub enum Class {
     /// The only copy has an allele.
     Hemi,
     Trans,
-    Unknown,
+    Possible,
     Cis,
 }
 
 impl Class {
     /// Those that `--genes` counts.
-    pub const COUNTED: [Self; 4] = [Self::Hom, Self::Hemi, Self::Trans, Self::Unknown];
+    pub const COUNTED: [Self; 4] = [Self::Hom, Self::Hemi, Self::Trans, Self::Possible];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Hom => "hom",
             Self::Hemi => "hemi",
             Self::Trans => "trans",
-            Self::Unknown => "unknown",
+            Self::Possible => "possible",
             Self::Cis => "cis",
         }
     }
@@ -158,13 +161,20 @@ impl GeneCarriers {
         }
     }
 
+    /// First and last position.
+    pub fn part(&self) -> Option<(u32, u32)> {
+        Some((self.sites.first()?.pos, self.sites.last()?.pos))
+    }
+
     /// Capsules to read for the phase sets.
     pub fn missing_phase(&self, phase: &PhaseSource<'_>) -> BTreeSet<CallsetId> {
         let mut out = BTreeSet::new();
+        let part = self.part().unwrap_or_default();
         for person in &self.persons {
-            let phased = person.hets.iter().filter(|(_, c)| c.first.is_some());
+            let phased = person.hets.iter();
+            let phased = phased.filter(|(_, c)| phase.is_perhaps_phased(c));
             if phased.clone().count() > 1 {
-                out.extend(phased.filter_map(|(_, c)| phase.missing_for_phase(c)));
+                out.extend(phased.filter_map(|(_, c)| phase.missing_for_phase(c, part)));
             }
         }
         out
@@ -173,11 +183,12 @@ impl GeneCarriers {
     /// Capsules to read for the source lines of alleles near each other.
     pub fn missing_lines(&self, phase: &PhaseSource<'_>, cohort: &Cohort) -> BTreeSet<CallsetId> {
         let mut out = BTreeSet::new();
+        let part = self.part().unwrap_or_default();
         for person in &self.persons {
             let mut missing = person.hets.iter();
             let missing: BTreeSet<CallsetId> = missing
                 .by_ref()
-                .filter_map(|(_, c)| phase.missing_for_line(c))
+                .filter_map(|(_, c)| phase.missing_for_line(c, part))
                 .collect();
             if !missing.is_empty() && self.pairs(person, phase, cohort).asks_for_lines() {
                 out.extend(missing);
@@ -207,16 +218,38 @@ impl GeneCarriers {
         Pairs::new(hets.collect())
     }
 
-    /// Lines about all persons.
+    /// Splits the persons into parts of about the same work, at least one, and gives the lines that
+    /// each can have.
+    pub fn parts(&self, wanted: Wanted) -> Vec<(Range<usize>, usize)> {
+        let mut out = Vec::new();
+        let (mut start, mut lines) = (0_usize, 0_usize);
+        for (nth, person) in self.persons.iter().enumerate() {
+            let hets = person.hets.len();
+            let pairs = hets.saturating_mul(hets) / 2;
+            lines = lines.saturating_add(if wanted.pairs { pairs.max(1) } else { 1 });
+            if lines >= LINES_OF_PART {
+                let end = nth.saturating_add(1);
+                out.push((start..end, lines));
+                (start, lines) = (end, 0);
+            }
+        }
+        if lines > 0 || out.is_empty() {
+            out.push((start..self.persons.len(), lines));
+        }
+        out
+    }
+
+    /// Lines about some of the persons.
     pub fn report(
         &self,
+        persons: Range<usize>,
         place: &Place<'_>,
         phase: &PhaseSource<'_>,
         cohort: &Cohort,
         wanted: Wanted,
     ) -> Report {
         let mut out = Report::default();
-        for person in &self.persons {
+        for person in self.persons.get(persons).unwrap_or_default() {
             let Some(subject) = person.subject else {
                 continue;
             };
@@ -229,12 +262,12 @@ impl GeneCarriers {
                 Class::Hemi
             } else if counts.of(Relation::Trans) > 0 {
                 Class::Trans
-            } else if counts.of(Relation::Unknown) > 0 {
-                Class::Unknown
+            } else if counts.of(Relation::Possible) > 0 {
+                Class::Possible
             } else {
                 Class::Cis
             };
-            if class == Class::Unknown {
+            if class == Class::Possible {
                 let lost = person.hets.iter().filter(|(_, c)| phase.is_lost(c));
                 out.lost_phase = out.lost_phase.saturating_add(u64::from(lost.count() > 1));
             }
@@ -287,7 +320,7 @@ impl GeneCarriers {
             person.hemi.len(),
             person.hets.len(),
             counts.of(Relation::Trans),
-            counts.of(Relation::Unknown),
+            counts.of(Relation::Possible),
             counts.of(Relation::Cis),
         );
         for (i, (nth, state)) in alleles.iter().take(LISTED).enumerate() {
@@ -337,6 +370,7 @@ pub struct Wanted {
 }
 
 /// A gene on a contig.
+#[derive(Clone, Copy)]
 pub struct Place<'a> {
     pub gene: &'a Gene,
     pub contig: &'a str,
@@ -362,6 +396,6 @@ pub struct Report {
     pub classes: Vec<(GlobalSubjectId, Class)>,
     /// Pairs for which the parents and the phase disagree.
     pub contradictions: u64,
-    /// Persons in the class `unknown` whose phase sets are not stored.
+    /// Persons in the class `possible` whose phase sets are not stored.
     pub lost_phase: u64,
 }
