@@ -1,4 +1,4 @@
-//! Real binary `.wtl` [`SuperTile`] compaction encoder.
+//! Real binary `.wtl` [`SuperTile`](warptile_stripe::SuperTile) compaction encoder.
 //!
 //! Translates live `(WindowId, SubjectStripeId)` facts into `.wtl` Super-Tiles using
 //! [`warptile_stripe::SuperTileBuilder`] (`CallabilityPlane` `WBSI`, `CommonPlaneBlock` `WCMP`,
@@ -250,7 +250,7 @@ fn deletion_plane(
     builder.build()
 }
 
-/// Builds a binary `.wtl` [`SuperTile`] (and optional `.wtl.col` sidecar) from the live facts of
+/// Builds a binary `.wtl` [`SuperTile`](warptile_stripe::SuperTile) (and optional `.wtl.col` sidecar) from the live facts of
 /// `(window, stripe)`.
 ///
 /// # Errors
@@ -270,7 +270,7 @@ pub fn build_wtl_supertile(
     )
 }
 
-/// Builds a binary `.wtl` [`SuperTile`] in a single pass over `live`, optionally skipping
+/// Builds a binary `.wtl` [`SuperTile`](warptile_stripe::SuperTile) in a single pass over `live`, optionally skipping
 /// Common/Rare plane map construction (`compute_planes = false`) or `.wtl.col` auxiliary sidecar
 /// assembly (`skip_aux = true` for [`warptile_core::StorageProfile::LocusGt`]).
 ///

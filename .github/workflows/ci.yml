@@ -16,8 +16,8 @@ env:
   # The randomised tests take half an hour unoptimised. Assertions and overflow checks stay on.
   CARGO_PROFILE_DEV_OPT_LEVEL: "1"
   RUST_BACKTRACE: "1"
-  # Tests that interrupt a command at each of its writes wait for the disk thousands of times, which
-  # took most of two hours. Memory has no such wait, and an interrupted process loses nothing in it.
+  # Tests that interrupt a command at each of its writes wait for the disk thousands of times.
+  # Memory has no such wait, and an interrupted process loses nothing in it.
   TMPDIR: /dev/shm
 
 jobs:
@@ -31,6 +31,10 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The durability tests abort a command at each of its writes. Ubuntu hands every abort to its
+      # crash reporter, which reads the memory of the process and takes about a second.
+      - name: No crash reports
+        run: sudo sysctl -w kernel.core_pattern=core
       - name: Format, clippy, <650 lines, docs, tests of the libraries
         run: make quality docs test-base
 
@@ -48,6 +52,9 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          cat /proc/sys/kernel/core_pattern
+          sudo sysctl -w kernel.core_pattern=core
       - run: make ${{ matrix.part }}
 
   parity:
