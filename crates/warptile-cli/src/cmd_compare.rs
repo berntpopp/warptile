@@ -12,8 +12,8 @@ use warptile_io::{CohortVariantSite, ContigCalls, StoredCall};
 
 use crate::args::technology_name;
 use crate::args_catalog::CallsetsArgs;
-use crate::cmd_versions::require_versions;
 use crate::output::OutputFile;
+use crate::slot_view::{self, Copies};
 use crate::store_meta::StoreMeta;
 use crate::store_meta_bin::extract_cohort_site;
 use crate::store_open::open_store_for_read;
@@ -58,67 +58,68 @@ enum Outcome {
     Equal,
 }
 
+impl Outcome {
+    fn of(copies: [Option<Copies>; 2]) -> Self {
+        match copies {
+            [Some(a), Some(b)] if a == b => Self::Equal,
+            [Some(_), Some(_)] => Self::Different,
+            [Some(_), None] => Self::OnlyFirst,
+            _ => Self::OnlySecond,
+        }
+    }
+}
+
 /// Compares the callsets `ids` contig by contig, so that memory is bounded by the largest contig.
 ///
 /// # Errors
-/// Returns [`CoreError::NotFound`] for callsets whose genotypes are not stored, [`CoreError::Codec`]
-/// for a store without capsules, and read, decoding and write errors.
+/// Returns [`CoreError::NotFound`] for callsets whose genotypes are not stored, and read, decoding and write errors.
 pub async fn run_compare(args: &CallsetsArgs, ids: &[u64]) -> Result<Value, CoreError> {
     let &[first, second] = ids else {
         return Err(CoreError::Codec("--compare needs two callsets".to_owned()));
     };
     let (engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
-    require_versions(engine.storage_profile())?;
     meta.ensure_samples_loaded()?;
     let ids = [first, second].map(CallsetId);
     let mut out = args.out.as_deref().map(OutputFile::create).transpose()?;
-    let failed = |e: std::io::Error| CoreError::Storage(format!("write the differences: {e}"));
     if let Some(out) = &mut out {
-        out.write_all(HEADER.as_bytes()).map_err(failed)?;
+        out.write_all(HEADER.as_bytes())
+            .map_err(|e| write_failed(&e))?;
     }
-    let mut counts = [Counts::default(); 4];
-    let mut capsules = CapsuleSource::new(&engine, &meta);
+    let mut report = Report {
+        counts: [Counts::default(); 4],
+        out,
+    };
     let [id_1, id_2] = ids;
-    let (capsule_1, capsule_2) = (capsules.open(id_1).await?, capsules.open(id_2).await?);
-    let (stored_1, stored_2) = (capsule_1.read()?, capsule_2.read()?);
-    let mut contigs: BTreeSet<ContigId> = stored_1.reader().list_contigs().into_iter().collect();
-    contigs.extend(stored_2.reader().list_contigs());
-    for contig in contigs {
-        let calls_1 = stored_1.index(stored_1.contig(contig)?)?;
-        let calls_2 = stored_2.index(stored_2.contig(contig)?)?;
-        let name = meta.contigs.name_or_fallback(contig);
-        compare_contig(&calls_1, &calls_2, |site, outcome, genotypes| {
-            let [first, second, different, equal] = &mut counts;
-            let (count, word) = match outcome {
-                Outcome::OnlyFirst => (first, "only_1"),
-                Outcome::OnlySecond => (second, "only_2"),
-                Outcome::Different => (different, "genotype"),
-                Outcome::Equal => (equal, ""),
-            };
-            count.add(site.variant_class);
-            let Some(out) = out.as_mut().filter(|_| outcome != Outcome::Equal) else {
-                return Ok(());
-            };
-            let [gt_1, gt_2] = genotypes;
-            writeln!(
-                out,
-                "{name}\t{}\t{}\t{}\t{}\t{word}\t{gt_1}\t{gt_2}",
-                u64::from(site.pos_0based) + 1,
-                String::from_utf8_lossy(&site.ref_bases),
-                String::from_utf8_lossy(&site.alt_bases),
-                match site.variant_class {
-                    VariantClass::Snv => "snv",
-                    VariantClass::SmallIndel => "indel",
-                    _ => "other",
-                },
-            )
-            .map_err(failed)
-        })?;
+    if engine.storage_profile().is_locus_only() {
+        // They tell the bases of the alleles of a callset that only the tiles have.
+        meta.ensure_alleles_loaded()?;
+        let contigs = &meta.contigs;
+        slot_view::compare(&engine, &meta, ids, |allele| {
+            let name = contigs.name_or_fallback(allele.site.contig);
+            let outcome = Outcome::of(allele.copies);
+            report.add(&name, allele.site, outcome, allele.genotypes)
+        })
+        .await?;
+    } else {
+        let mut capsules = CapsuleSource::new(&engine, &meta);
+        let (capsule_1, capsule_2) = (capsules.open(id_1).await?, capsules.open(id_2).await?);
+        let (stored_1, stored_2) = (capsule_1.read()?, capsule_2.read()?);
+        let mut contigs: BTreeSet<ContigId> =
+            stored_1.reader().list_contigs().into_iter().collect();
+        contigs.extend(stored_2.reader().list_contigs());
+        for contig in contigs {
+            let calls_1 = stored_1.index(stored_1.contig(contig)?)?;
+            let calls_2 = stored_2.index(stored_2.contig(contig)?)?;
+            let name = meta.contigs.name_or_fallback(contig);
+            compare_contig(&calls_1, &calls_2, |site, outcome, genotypes| {
+                report.add(&name, site, outcome, genotypes)
+            })?;
+        }
     }
-    if let Some(out) = out {
+    if let Some(out) = report.out {
         out.commit()?;
     }
-    let [only_1, only_2, different, equal] = counts.map(Counts::report);
+    let [only_1, only_2, different, equal] = report.counts.map(Counts::report);
     Ok(json!({
         "callset_1": describe(&engine, &meta, id_1)?,
         "callset_2": describe(&engine, &meta, id_2)?,
@@ -127,6 +128,51 @@ pub async fn run_compare(args: &CallsetsArgs, ids: &[u64]) -> Result<Value, Core
         "different_genotype": different,
         "equal": equal,
     }))
+}
+
+/// Counts of the alleles, and the table of differences.
+struct Report {
+    counts: [Counts; 4],
+    out: Option<OutputFile>,
+}
+
+impl Report {
+    fn add(
+        &mut self,
+        contig: &str,
+        site: &CohortVariantSite,
+        outcome: Outcome,
+        [gt_1, gt_2]: [String; 2],
+    ) -> Result<(), CoreError> {
+        let [first, second, different, equal] = &mut self.counts;
+        let (count, word) = match outcome {
+            Outcome::OnlyFirst => (first, "only_1"),
+            Outcome::OnlySecond => (second, "only_2"),
+            Outcome::Different => (different, "genotype"),
+            Outcome::Equal => (equal, ""),
+        };
+        count.add(site.variant_class);
+        let Some(out) = self.out.as_mut().filter(|_| outcome != Outcome::Equal) else {
+            return Ok(());
+        };
+        writeln!(
+            out,
+            "{contig}\t{}\t{}\t{}\t{}\t{word}\t{gt_1}\t{gt_2}",
+            u64::from(site.pos_0based) + 1,
+            String::from_utf8_lossy(&site.ref_bases),
+            String::from_utf8_lossy(&site.alt_bases),
+            match site.variant_class {
+                VariantClass::Snv => "snv",
+                VariantClass::SmallIndel => "indel",
+                _ => "other",
+            },
+        )
+        .map_err(|e| write_failed(&e))
+    }
+}
+
+fn write_failed(e: &std::io::Error) -> CoreError {
+    CoreError::Storage(format!("write the differences: {e}"))
 }
 
 fn describe(engine: &WarptileEngine, meta: &StoreMeta, id: CallsetId) -> Result<Value, CoreError> {
@@ -161,12 +207,7 @@ fn compare_contig(
             (calls_1.call(&uid, pos), record_1),
             (calls_2.call(&uid, pos), record_2),
         ];
-        let outcome = match sides.map(|(call, record)| state(call, record)) {
-            [Some(a), Some(b)] if a == b => Outcome::Equal,
-            [Some(_), Some(_)] => Outcome::Different,
-            [Some(_), None] => Outcome::OnlyFirst,
-            _ => Outcome::OnlySecond,
-        };
+        let outcome = Outcome::of(sides.map(|(call, record)| state(call, record)));
         let genotypes = sides.map(|(call, record)| genotype(call, record));
         report(&site, outcome, genotypes)?;
     }
@@ -175,7 +216,7 @@ fn compare_contig(
 
 /// Copies of the allele among the called ones; `None` without the allele. Phase and what else the
 /// person has at the position do not count.
-fn state(call: StoredCall, record: Option<&CapsuleVariantRecord>) -> Option<(u8, bool, u8)> {
+fn state(call: StoredCall, record: Option<&CapsuleVariantRecord>) -> Option<Copies> {
     match (call, record) {
         (StoredCall::Carrier { dosage, hom, .. }, Some(record)) => {
             Some((dosage, hom, record.gt.called_ploidy()))

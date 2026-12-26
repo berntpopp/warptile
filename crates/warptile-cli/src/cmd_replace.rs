@@ -43,7 +43,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         .cloned()
         .ok_or_else(|| CoreError::NotFound(format!("callset {}", old_id.0)))?;
     let storage_profile = engine.storage_profile();
-    let old_capsule_bytes = if old_desc.location.is_some() {
+    let old_capsule_bytes = if old_desc.location.is_some() && !storage_profile.is_locus_only() {
         Some(engine.read_callset_capsule(old_id).await?)
     } else {
         None

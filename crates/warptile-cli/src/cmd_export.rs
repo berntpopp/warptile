@@ -26,6 +26,7 @@ use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::output::{OutputFile, is_stdout};
 use crate::selection::SelectedAlleles;
+use crate::slot_view;
 use crate::store_meta::StoreMeta;
 
 /// Stated in every cohort genotype export.
@@ -153,7 +154,12 @@ async fn export_callset(
     callset: CallsetId,
 ) -> Result<serde_json::Value, CoreError> {
     if engine.storage_profile().is_locus_only() {
-        return export_callset_from_tiles(engine, meta, args, callset);
+        let stored = engine.callset(callset);
+        if stored.is_none_or(|c| c.status == CallsetStatus::Active) {
+            return export_callset_from_tiles(engine, meta, args, callset);
+        }
+        let (view, meta) = slot_view::alone(engine, meta, callset).await?;
+        return export_callset_from_tiles(&view, &meta, args, callset);
     }
     let bytes = engine.read_callset_capsule(callset).await?;
     let data = WarpCapsuleReader::open(&bytes, cryptor)?.read_all()?;
@@ -334,6 +340,13 @@ async fn export_arrow_json(
         config = config.with_consequences(classes);
     }
     let batch = if let Some(cid) = args.callset_id {
+        if engine.storage_profile().is_locus_only() {
+            return Err(CoreError::Codec(format!(
+                "a store with profile {} cannot export a callset as arrow-json, because it does not \
+                 have the lines of the file; use --format vcf or bcf",
+                engine.storage_profile().as_str()
+            )));
+        }
         let bytes = engine.read_callset_capsule(CallsetId(cid)).await?;
         let data = WarpCapsuleReader::open(&bytes, cryptor)?.read_all()?;
         project_capsule_to_record_batch(&data, &meta.contigs, ann_opt, &config)?

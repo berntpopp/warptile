@@ -331,7 +331,9 @@ impl HotOverlay {
                         clip(p.start_0based, p.end_0based_excl),
                     );
                 }
-                Fact::Witness(_) | Fact::Cover(_) | Fact::Phase(_) | Fact::Own(_) => continue,
+                // Missing genotypes can be phased, too, also where nobody has a genotype.
+                Fact::Phase(_) => {}
+                Fact::Witness(_) | Fact::Cover(_) | Fact::Own(_) => continue,
             }
             out.modalities |= fact.modality().bit();
         }

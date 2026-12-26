@@ -13,6 +13,7 @@ use warptile_core::{
 };
 use warptile_io::{CohortVariantSite, SiteList};
 
+use crate::slot_capsule::SlotCapsule;
 use crate::store_lock::{atomic_write_bytes, sync_dir};
 use crate::store_prune::is_set_aside;
 
@@ -85,6 +86,26 @@ impl SiteLists {
     pub fn read(&self, list_id: u64) -> Result<Vec<u8>, CoreError> {
         let path = self.path(list_id);
         fs::read(&path).map_err(|e| io_error("read site list", &path, &e))
+    }
+
+    /// Every list with its identifier.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if one is unreadable.
+    pub fn read_all(&self) -> Result<Vec<(u64, Vec<u8>)>, CoreError> {
+        let lists = self.ids()?.into_iter();
+        lists.map(|id| Ok((id, self.read(id)?))).collect()
+    }
+
+    /// Removes the list `list_id`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on failure.
+    pub fn remove(&self, list_id: u64) -> Result<(), CoreError> {
+        let path = self.path(list_id);
+        crash_point();
+        fs::remove_file(&path).map_err(|e| io_error("remove", &path, &e))?;
+        sync_dir(&self.dir)
     }
 
     /// Sites at which the callsets call `*`, which may have no other carrier. All sites with `*` if
@@ -167,6 +188,14 @@ impl SiteLists {
             let mut stars = stars.clone();
             let mut needed = AlleleUidHashSet::default();
             for callset in list.callsets().intersection(&set_aside) {
+                if engine.storage_profile().is_locus_only() {
+                    let Ok(capsule) = SlotCapsule::read(engine, *callset).await else {
+                        continue;
+                    };
+                    let carried = capsule.carried(engine, *callset)?;
+                    needed.extend(carried.iter().map(|s| s.allele_uid));
+                    continue;
+                }
                 let cryptor = engine.cryptor().map(|c| &**c);
                 let capsule = engine.read_callset_capsule(*callset).await;
                 let data = capsule.and_then(|c| WarpCapsuleReader::open(&c, cryptor)?.read_all());

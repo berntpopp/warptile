@@ -21,6 +21,7 @@ use crate::cmd_ingest::{
 use crate::count_basis::warn_before_ingest;
 use crate::erasure::{self, PendingErasure};
 use crate::ingest_versions;
+use crate::slot_capsule::SlotCapsule;
 use crate::store_meta::{
     StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
 };
@@ -134,7 +135,7 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
     }
     let format = resolve_ingest_format(args.format, &args.input);
     if args.keep_current || args.make_current {
-        ingest_versions::check_possible(storage_profile, format)?;
+        ingest_versions::check_possible(format)?;
     }
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     warn_before_ingest(&engine);
@@ -219,7 +220,18 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     let mut capsules = CapsuleSource::new(&engine, &meta);
     for id in affected_cids.iter().filter(|id| set_aside(id)) {
         // The alleles of the current callset are planned from the tiles.
-        match capsules.with(*id, |stored| sites.collect(stored)).await {
+        let collected = if !engine.storage_profile().is_locus_only() {
+            capsules.with(*id, |stored| sites.collect(stored)).await
+        } else if engine.callset(*id).is_some_and(|c| c.location.is_some()) {
+            match SlotCapsule::read(&engine, *id).await {
+                Ok(capsule) => capsule.carried(&engine, *id).map(|s| sites.extend(s)),
+                Err(e) => Err(e),
+            }
+        } else {
+            // It was replaced without being kept.
+            Ok(())
+        };
+        match collected {
             // A key may be destroyed already when an erasure is repeated.
             Err(e) if shred.is_none() => return Err(e),
             _ => {}

@@ -1,0 +1,262 @@
+//! Several stored callsets per person in the profiles `locus-bcf` and `locus-gt`, which keep only the
+//! tiles of current callsets.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::callers::{answers, carried, next, vcf};
+use common::{Store, files_below};
+
+const SAMPLES: [&str; 3] = ["ann", "bob", "cas"];
+const PROFILES: [&str; 2] = ["locus-bcf", "locus-gt"];
+
+/// The `VCF` `text` with the sample in column `keep` only.
+fn one_sample(text: &str, keep: usize) -> String {
+    let lines = text.lines().map(|line| {
+        if line.starts_with("##") {
+            return format!("{line}\n");
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        format!("{}\t{}\n", f[..9].join("\t"), f[9 + keep])
+    });
+    lines.collect()
+}
+
+/// A new store with `profile` that reads the files one after the other.
+fn fresh(flags: &[&str], profile: &str, files: &[&str]) -> Store {
+    let store = Store::init(flags);
+    for (n, text) in files.iter().enumerate() {
+        let input = store.write(&format!("{n}.vcf"), text);
+        let person = (n + 1).to_string();
+        let args = [
+            "--input",
+            &input,
+            "--profile",
+            profile,
+            "--subject-id",
+            &person,
+        ];
+        let one = text
+            .lines()
+            .any(|l| l.starts_with("#CHROM") && l.split('\t').count() == 10);
+        store.run("ingest", &args[..if one { 6 } else { 4 }]);
+    }
+    store
+}
+
+/// [`answers`] with a list of sites, a filter and a quality limit.
+fn more_answers(store: &Store) -> Vec<String> {
+    let mut out = answers(store).to_vec();
+    let path = store.path("more");
+    for (command, args) in [
+        (
+            "export",
+            &["--format", "vcf", "--sites-only", "--output"][..],
+        ),
+        ("query", &["--where", "carriers >= 1 and ac < 4", "--out"]),
+        (
+            "query",
+            &[
+                "--mode", "summary", "--contig", "chr1", "--min-gq", "20", "--out",
+            ],
+        ),
+    ] {
+        if args.contains(&"--min-gq") && store.run("inspect", &[])["storage_profile"] == "locus-gt"
+        {
+            continue;
+        }
+        store.run(command, &[args, &[path.as_str()]].concat());
+        out.push(fs::read_to_string(&path).unwrap());
+    }
+    out
+}
+
+fn assert_same(got: &[String], want: &[String], context: &str) {
+    for (got, want) in got.iter().zip(want) {
+        let first = got.lines().zip(want.lines()).find(|(a, b)| a != b);
+        assert_eq!(first, None, "{context}");
+        assert_eq!(got.lines().count(), want.lines().count(), "{context}");
+    }
+}
+
+fn count(store: &Store, magic: &[u8]) -> usize {
+    let files = files_below(Path::new(&store.path("store")));
+    let found = |bytes: &Vec<u8>| bytes.windows(magic.len()).filter(|w| *w == magic).count();
+    files.values().map(found).sum()
+}
+
+/// Persons change between three files one by one, in any order. The store always answers like a new
+/// one that read the current file of each person.
+#[test]
+fn any_mixture_of_versions_answers_like_a_new_store() {
+    let mut state = 4_242;
+    for (profile, bulk) in [
+        ("locus-bcf", true),
+        ("locus-bcf", false),
+        ("locus-gt", true),
+    ] {
+        let files: Vec<String> = (0..3).map(|_| vcf(&mut state, &SAMPLES)).collect();
+        let store = Store::init(&["--plaintext"]);
+        for (n, text) in files.iter().enumerate() {
+            let input = store.write(&format!("{n}.vcf"), text);
+            let mut args = vec!["--input", &input, "--profile", profile];
+            args.push(["--make-current", "--keep-current"][usize::from(n == 2)]);
+            if n == 0 {
+                args.pop();
+                args.extend(bulk.then_some("--bulk-load"));
+            }
+            store.run("ingest", &args);
+        }
+        let mut current = [1; 3];
+        for step in 0..8 {
+            if step > 0 {
+                let person = next(&mut state, 3);
+                current[person] = next(&mut state, 3);
+                let id = (3 * current[person] + person + 1).to_string();
+                store.run("callsets", &["--use", &id]);
+            }
+            if step == 4 {
+                store.run("compact", &["--force"]);
+            }
+            let parts = [0, 1, 2].map(|p| one_sample(&files[current[p]], p));
+            let want = fresh(
+                &["--plaintext"],
+                profile,
+                &parts.each_ref().map(String::as_str),
+            );
+            let context = format!("{profile} {bulk} step {step} {current:?}");
+            assert_same(&more_answers(&store), &more_answers(&want), &context);
+        }
+    }
+}
+
+#[test]
+fn a_version_that_is_not_current_is_exported_like_a_current_one() {
+    let mut state = 99;
+    for profile in PROFILES {
+        let [old, new] = std::array::from_fn(|_| vcf(&mut state, &SAMPLES[..1]));
+        let store = fresh(&["--plaintext"], profile, &[&old]);
+        let input = store.write("new.vcf", &new);
+        store.run("ingest", &["--input", &input, "--keep-current"]);
+        let alone = fresh(&["--plaintext"], profile, &[&new]);
+        let path = store.path("one");
+        let export = |store: &Store, id: &str| {
+            let args = ["--format", "vcf", "--callset-id", id, "--output", &path];
+            store.run("export", &args);
+            fs::read_to_string(&path).unwrap()
+        };
+        assert_eq!(export(&store, "2"), export(&alone, "1"), "{profile}");
+        let args = [
+            "--format",
+            "arrow-json",
+            "--callset-id",
+            "2",
+            "--output",
+            &path,
+        ];
+        assert!(store.fail("export", &args).contains(profile));
+    }
+}
+
+/// Persons with one callset have no capsule, and none is left of an erased person.
+#[test]
+fn only_versions_that_are_not_current_have_a_capsule() {
+    let mut state = 12;
+    for profile in PROFILES {
+        let [old, new] = std::array::from_fn(|_| vcf(&mut state, &SAMPLES));
+        let store = fresh(&["--plaintext"], profile, &[&old]);
+        assert_eq!(count(&store, b"WFCT\x01"), 0);
+        assert_eq!(
+            store.run("inspect", &[])["capsule_count"]
+                .as_u64()
+                .unwrap_or(0),
+            0
+        );
+        let input = store.write("new.vcf", &new);
+        store.run("ingest", &["--input", &input, "--make-current"]);
+        assert_eq!(count(&store, b"WFCT\x01"), 3);
+        store.run("delete", &["--shred-subject", "1"]);
+        assert_eq!(count(&store, b"WFCT\x01"), 2, "{profile}");
+        store.run("delete", &["--callset-id", "2"]);
+        assert_eq!(count(&store, b"WFCT\x01"), 1, "{profile}");
+        assert!(store.fail("callsets", &["--use", "1"]).contains("eras"));
+    }
+}
+
+/// The capsules of an encrypted store can only be used with its keys.
+#[test]
+fn an_encrypted_store_keeps_versions_encrypted() {
+    let mut state = 3;
+    let [old, new] = std::array::from_fn(|_| vcf(&mut state, &SAMPLES[..1]));
+    let store = Store::init(&[]);
+    let keys = store.path("keys.json");
+    let input = store.write("old.vcf", &old);
+    let args = [
+        "--input",
+        &input,
+        "--profile",
+        "locus-bcf",
+        "--keyring",
+        &keys,
+    ];
+    store.run("ingest", &args);
+    let before = more_answers(&store);
+    let input = store.write("new.vcf", &new);
+    store.run(
+        "ingest",
+        &["--input", &input, "--make-current", "--keyring", &keys],
+    );
+    assert_eq!(count(&store, b"WFCT\x01"), 0);
+    store.run("callsets", &["--use", "1", "--keyring", &keys]);
+    assert_same(&more_answers(&store), &before, "encrypted");
+    store.run("compact", &["--force", "--keyring", &keys]);
+    assert_eq!(count(&store, b"WFCT\x01"), 0);
+    store.run("callsets", &["--use", "2", "--keyring", &keys]);
+    fs::remove_file(&keys).unwrap();
+    store.fail("callsets", &["--use", "1", "--keyring", &keys]);
+    let export = ["--format", "vcf", "--callset-id", "1", "--output", "-"];
+    store.fail("export", &export);
+}
+
+/// `replace` drops the genotypes of the former callset, whether or not others are kept.
+#[test]
+fn replace_and_versions_go_together() {
+    let mut state = 8;
+    let files: Vec<String> = (0..3).map(|_| vcf(&mut state, &SAMPLES[..1])).collect();
+    let store = fresh(&["--plaintext"], "locus-bcf", &[&files[0]]);
+    let second = store.write("second.vcf", &files[1]);
+    store.run("ingest", &["--input", &second, "--make-current"]);
+    let third = store.write("third.vcf", &files[2]);
+    store.run(
+        "replace",
+        &[
+            "--input",
+            &third,
+            "--old-callset-id",
+            "2",
+            "--new-callset-id",
+            "3",
+        ],
+    );
+    // `replace` leaves the alleles that nobody carries in the site index as they are, and a `*` only
+    // shows where an allele is listed.
+    let calls = |store: &Store| {
+        let mut found = carried(&answers(store)[0]);
+        found.retain(|call| !call.contains(" * "));
+        found
+    };
+    let solo = |n: usize| calls(&fresh(&["--plaintext"], "locus-bcf", &[&files[n]]));
+    assert_same(&calls(&store), &solo(2), "replaced");
+    assert!(
+        store
+            .fail("callsets", &["--use", "2"])
+            .contains("not stored")
+    );
+    store.run("callsets", &["--use", "1"]);
+    assert_same(&calls(&store), &solo(0), "back");
+    store.run("callsets", &["--use", "3"]);
+    assert_same(&calls(&store), &solo(2), "again");
+}

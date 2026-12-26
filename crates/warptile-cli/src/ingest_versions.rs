@@ -5,34 +5,37 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use warptile_catalog::{CallsetDescriptor, CallsetStatus, INGEST_RULES_VERSION, WarptileEngine};
-use warptile_core::{
-    CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, SexKaryotype, StorageProfile,
-};
+use warptile_core::{CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, SexKaryotype};
 use warptile_io::{
-    SpooledCallsets, VcfIngestOptions, into_callset_submission, spool_vcf_or_bcf_path,
+    CohortVariantSite, SiteList, SpooledCallsets, VcfIngestOptions, into_callset_submission,
+    spool_vcf_or_bcf_path,
 };
 
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_ingest::{ResolvedIngestParams, commit_scope_first};
-use crate::cmd_versions::require_versions;
+use crate::cmd_versions::plan_index_change;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::erasure::{PendingErasure, Switch};
 use crate::import_log::{ImportRecord, ImportedFile};
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_identifiers, register_samples};
+use crate::named_sites::{AsidePlan, encode_list, listed_alleles, plan_aside};
+use crate::slot_capsule::SlotCapsule;
 use crate::store_meta::StoreMeta;
+use crate::store_meta_bin::sort_and_dedup_sites;
+use crate::store_prune::is_set_aside;
 
 /// Checks what does not depend on the content of the input.
 ///
 /// # Errors
-/// Returns [`CoreError::Codec`] for a store without capsules and for input that is not `VCF`/`BCF`.
-pub fn check_possible(profile: StorageProfile, format: IngestFormatArg) -> Result<(), CoreError> {
+/// Returns [`CoreError::Codec`] for input that is not `VCF`/`BCF`.
+pub fn check_possible(format: IngestFormatArg) -> Result<(), CoreError> {
     if matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
         return Err(CoreError::Codec(
             "--keep-current and --make-current apply to VCF and BCF input only".to_owned(),
         ));
     }
-    require_versions(profile)
+    Ok(())
 }
 
 /// What happens to the callset of one sample.
@@ -99,7 +102,15 @@ pub async fn ingest(
             &args.resolution_pass,
         )?;
         sync_contig_ploidy_kinds(engine, meta);
-        let erasure = plan_switch(engine, meta, &mut callsets, &new, &steps).await?;
+        let (erasure, mut tiles) = if engine.storage_profile().is_locus_only() {
+            let file = import.sha256.as_deref();
+            let (erasure, tiles) =
+                plan_tiles(engine, meta, &mut callsets, (&new, file), &steps).await?;
+            (erasure, Some(tiles))
+        } else {
+            let erasure = plan_switch(engine, meta, &mut callsets, &new, &steps).await?;
+            (erasure, None)
+        };
         let state_root = args.access.local_state_root()?;
         if let Some(erasure) = &erasure {
             erasure.save(&state_root)?;
@@ -109,7 +120,14 @@ pub async fn ingest(
         meta.import_log().add(engine, import, ids)?;
         meta.save()?;
         commit_scope_first(engine, args).await?;
-        report = store(engine, meta, &mut callsets, &steps, cryptor).await?;
+        report = store(
+            engine,
+            meta,
+            &mut callsets,
+            &steps,
+            (cryptor, tiles.as_mut()),
+        )
+        .await?;
         engine.flush().await?;
         if let Some(erasure) = erasure {
             erasure.finish(&args.access, engine, meta).await?;
@@ -218,8 +236,7 @@ fn steps(
     for (id, c) in engine.callsets() {
         let is_current = c.status == CallsetStatus::Active;
         if (c.modality, c.partition) != (params.modality, params.partition)
-            || c.location.is_none()
-            || !(is_current || c.status.is_set_aside())
+            || !(is_current || is_set_aside(c.status, c.location.is_some()))
         {
             continue;
         }
@@ -283,9 +300,74 @@ async fn plan_switch(
         targets: current.iter().map(|p| p.callset).collect(),
         wanted: in_file,
         added,
+        former: BTreeSet::new(),
     });
     meta.index_sites(sites);
     Ok(Some(erasure))
+}
+
+/// What the capsules of a store need that keeps only the tiles of current callsets.
+struct TilesPlan {
+    /// For the callsets that are replaced.
+    aside: AsidePlan,
+    /// The sorted sites of the file.
+    in_file: Vec<CohortVariantSite>,
+    /// Site list of the file, if it has several callsets.
+    list: Option<u64>,
+    /// Sites of the file that no list has.
+    unlisted: Vec<CohortVariantSite>,
+}
+
+/// Like [`plan_switch`] for a store that keeps only the tiles of current callsets.
+async fn plan_tiles(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    callsets: &mut SpooledCallsets,
+    (new, sha256): (&[PlannedCallset], Option<&str>),
+    steps: &BTreeMap<CallsetId, Step>,
+) -> Result<(Option<PendingErasure>, TilesPlan), CoreError> {
+    let mut in_file = callsets.take_sites();
+    sort_and_dedup_sites(&mut in_file);
+    let former = steps.values().filter_map(|step| match step {
+        Step::Replace(old) => Some(*old),
+        _ => None,
+    });
+    let former = former.collect();
+    let file = sha256.map(|sha256| (sha256, in_file.as_slice()));
+    let aside = plan_aside(engine, meta, &former, file).await?;
+    aside.save_lists(meta)?;
+    let kept = |p: &&PlannedCallset| steps.get(&p.callset) == Some(&Step::Keep);
+    // A list is worth it, and found again, only if a capsule refers to it.
+    let mut unlisted = in_file.clone();
+    let list = if new.len() > 1 && new.iter().any(|p| kept(&p)) {
+        let id = meta.site_lists().next_id()?;
+        let ids = new.iter().map(|p| p.callset).collect();
+        let bytes = encode_list(id, &in_file, &ids)?;
+        let listed = listed_alleles(engine, &SiteList::open(&bytes)?)?;
+        unlisted.retain(|s| !listed.contains(&s.allele_uid));
+        meta.site_lists().save(Some(&bytes))?;
+        Some(id)
+    } else {
+        None
+    };
+    let current = new.iter().filter(|p| !kept(p));
+    let current: Vec<&PlannedCallset> = current.collect();
+    let erasure = (!current.is_empty()).then(|| {
+        let targets: Vec<CallsetId> = current.iter().map(|p| p.callset).collect();
+        let sites = in_file.clone();
+        let mut erasure = plan_index_change(engine, meta, &targets, &former, &aside, sites);
+        erasure.subjects.extend(current.iter().map(|p| p.subject));
+        erasure
+    });
+    Ok((
+        erasure,
+        TilesPlan {
+            aside,
+            in_file,
+            list,
+            unlisted,
+        },
+    ))
 }
 
 /// Registers names and karyotypes. Persons whom the store knows keep their name.
@@ -313,27 +395,44 @@ async fn store(
     meta: &StoreMeta,
     callsets: &mut SpooledCallsets,
     steps: &BTreeMap<CallsetId, Step>,
-    cryptor: Option<&dyn EnvelopeCryptor>,
+    (cryptor, mut tiles): (Option<&dyn EnvelopeCryptor>, Option<&mut TilesPlan>),
 ) -> Result<Vec<Value>, CoreError> {
     let mut out = Vec::new();
-    while let Some(callset) = callsets.next_callset(cryptor)? {
+    while let Some(callset) = callsets.next_callset(cryptor.filter(|_| tiles.is_none()))? {
         let (id, subject) = (callset.data.callset_id, callset.data.subject);
         let step = steps.get(&id).copied();
         let records = callset.data.records.len();
         let (status, before, receipt) = match step {
             None | Some(Step::Stored(_)) => continue,
-            Some(Step::Keep) => {
-                let sub = into_callset_submission(callset);
-                ("kept", None, engine.keep_callset(&sub).await?)
-            }
-            Some(Step::First) => {
-                let sub = into_callset_submission(callset);
-                ("current", None, engine.ingest_callset(sub).await?)
-            }
-            Some(Step::Replace(old)) => {
-                let sub = into_callset_submission(callset);
-                let receipt = engine.replace_callset(old, sub).await?;
-                ("current", Some(old.0), receipt)
+            Some(step) => {
+                let mut sub = into_callset_submission(callset);
+                let mut aside = None;
+                if let Some(tiles) = &mut tiles {
+                    sub.capsule_bytes = Vec::new();
+                    if let Step::Replace(old) = step {
+                        aside = tiles.aside.capsule(engine, meta, old)?;
+                    }
+                }
+                match step {
+                    Step::Keep => {
+                        if let Some(plan) = tiles.as_deref() {
+                            let capsule = SlotCapsule::of_submission(
+                                engine,
+                                &sub,
+                                &plan.in_file,
+                                plan.unlisted.clone(),
+                                plan.list,
+                            )?;
+                            sub.capsule_bytes = capsule.encode()?;
+                        }
+                        ("kept", None, engine.keep_callset(&sub).await?)
+                    }
+                    Step::Replace(old) => {
+                        let receipt = engine.replace_with_capsule(old, sub, aside).await?;
+                        ("current", Some(old.0), receipt)
+                    }
+                    _ => ("current", None, engine.ingest_callset(sub).await?),
+                }
             }
         };
         let name = meta.samples.get(&subject.0).map(|s| s.sample_name.as_str());

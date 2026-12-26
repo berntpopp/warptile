@@ -656,5 +656,6 @@ pub fn facts_kept_by(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 #[path = "stored_facts_tests.rs"]
 mod tests;
