@@ -1,11 +1,12 @@
 //! Operations on several stored callsets of one slot, mixed with those of [`super::ops`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use warptile_catalog::{
-    AlleleNumbers, CallsetStatus, CallsetSubmission, CleanupScope, CompactionOptions, FactOwner,
-    SlotKind, WarptileEngine, WindowFact, decode_stored_facts, encode_stored_facts,
+    AlleleNumbers, BandFact, CallsetStatus, CallsetSubmission, CleanupScope, CompactionOptions,
+    Fact, FactOwner, SlotKind, WarptileEngine, WindowFact, decode_stored_facts,
+    encode_stored_facts,
 };
 use warptile_core::{AlleleUid, CallsetId, CoreError, PartitionKind};
 
@@ -141,6 +142,44 @@ async fn facts_in_capsule(engine: &WarptileEngine, id: CallsetId) -> BTreeSet<Wi
     decode_stored_facts(&bytes, owner, &alleles).unwrap()
 }
 
+/// `facts` of one callset with the reference bands as a tile has them: one band per position, the
+/// highest of those that cover it, whether or not the submitted blocks overlapped.
+fn bands_by_position(facts: &BTreeSet<WindowFact>) -> BTreeSet<WindowFact> {
+    let (mut out, mut blocks) = (BTreeSet::new(), BTreeMap::<_, Vec<BandFact>>::new());
+    for &(window, fact) in facts {
+        if let Fact::Band(band) = fact {
+            blocks.entry(window).or_default().push(band);
+        } else {
+            out.insert((window, fact));
+        }
+    }
+    for (window, blocks) in blocks {
+        let ends = blocks
+            .iter()
+            .flat_map(|b| [b.start_0based, b.end_0based_excl]);
+        let ends: Vec<u32> = ends.collect::<BTreeSet<_>>().into_iter().collect();
+        let mut merged: Vec<BandFact> = Vec::new();
+        for pair in ends.windows(2) {
+            let covers = |b: &&BandFact| b.start_0based <= pair[0] && pair[0] < b.end_0based_excl;
+            let Some(&highest) = blocks.iter().filter(covers).max_by_key(|b| b.band) else {
+                continue;
+            };
+            match merged.last_mut() {
+                Some(l) if l.end_0based_excl == pair[0] && l.band == highest.band => {
+                    l.end_0based_excl = pair[1];
+                }
+                _ => merged.push(BandFact {
+                    start_0based: pair[0],
+                    end_0based_excl: pair[1],
+                    ..highest
+                }),
+            }
+        }
+        out.extend(merged.into_iter().map(|b| (window, Fact::Band(b))));
+    }
+    out
+}
+
 /// The capsule that the callset `id` needs before it is set aside, if it has none.
 fn capsule_for(engine: &WarptileEngine, id: CallsetId) -> Option<Vec<u8>> {
     let has = engine.partitions().callsets[&id].location.is_some();
@@ -213,7 +252,8 @@ async fn use_stored(engine: &mut WarptileEngine, oracle: &mut ReferenceOracle, p
     let usable = meta.status.is_set_aside() && !meta.capsule_bytes.is_empty();
     let result = if tiles_only && usable {
         let facts = facts_in_capsule(engine, id).await;
-        assert_eq!(facts, engine.facts_of_submission(&content).unwrap());
+        let submitted = engine.facts_of_submission(&content).unwrap();
+        assert_eq!(bands_by_position(&facts), bands_by_position(&submitted));
         let old = oracle.active_callset_id(content.subject, content.modality, content.partition);
         let aside = old.and_then(|old| capsule_for(engine, old));
         if let (Some(old), true) = (old, aside.is_some()) {
