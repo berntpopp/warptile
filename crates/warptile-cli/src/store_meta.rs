@@ -14,7 +14,7 @@ use warptile_stripe::AlleleAnnotationTable;
 
 use crate::import_log::ImportLog;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
-pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
+pub use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta_bin::{
     decode_alleles_wmeta, encode_alleles_wmeta, extract_cohort_site, record_is_indexable,
     record_linear_key, sort_and_dedup_sites,
@@ -25,15 +25,15 @@ use crate::site_lists::SiteLists;
 use crate::store_sites::{self, RegionSites, SiteFile, sites_of};
 use crate::subject_table::{SEX, sex_code};
 
-const CONTIGS_FILE: &str = "contigs.json";
-const HEADERS_FILE: &str = "headers.whdr";
-const ALLELES_WMETA_FILE: &str = "alleles.wmeta";
-const LEGACY_ALLELES_JSON_FILE: &str = "alleles.json";
+pub(crate) const CONTIGS_FILE: &str = "contigs.json";
+pub(crate) const HEADERS_FILE: &str = "headers.whdr";
+pub(crate) const ALLELES_WMETA_FILE: &str = "alleles.wmeta";
+pub(crate) const LEGACY_ALLELES_JSON_FILE: &str = "alleles.json";
 const LEGACY_ALLELE_OWNERS_FILE: &str = "allele_owners.json";
-const SAMPLES_FILE: &str = "samples.json";
-const ANNOTATIONS_DIR: &str = "annotations";
-const COVERAGE_DIR: &str = "coverage";
-const REGIONS_DIR: &str = "regions";
+pub(crate) const SAMPLES_FILE: &str = "samples.json";
+pub(crate) const ANNOTATIONS_DIR: &str = "annotations";
+pub(crate) const COVERAGE_DIR: &str = "coverage";
+pub(crate) const REGIONS_DIR: &str = "regions";
 
 /// Persisted sample entry for `.psam` and CLI display.
 #[derive(Debug, Clone)]
@@ -104,6 +104,8 @@ pub struct StoreMeta {
     samples_loaded: bool,
     /// Sites to add to the file, sorted, while `sites` is not loaded.
     added_sites: Vec<CohortVariantSite>,
+    /// Why the files with sample names cannot be used, if so.
+    names_missing: Option<String>,
 }
 
 impl StoreMeta {
@@ -156,7 +158,20 @@ impl StoreMeta {
             alleles_loaded: false,
             samples_loaded: false,
             added_sites: Vec::new(),
+            names_missing: None,
         })
+    }
+
+    /// Refuses everything that needs the files with sample names, for the reason `missing`.
+    pub fn set_names_missing(&mut self, missing: Option<String>) {
+        self.names_missing = missing;
+    }
+
+    fn require_names(&self) -> Result<(), CoreError> {
+        match &self.names_missing {
+            Some(missing) => Err(CoreError::Storage(missing.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Directory of the annotation layers.
@@ -180,7 +195,7 @@ impl StoreMeta {
     /// Records of the input files.
     #[must_use]
     pub fn import_log(&self) -> ImportLog {
-        ImportLog::new(&self.root)
+        ImportLog::new(&self.root, self.names_missing.clone())
     }
 
     /// Site lists of the bulk loads.
@@ -203,6 +218,7 @@ impl StoreMeta {
         if self.headers_loaded {
             return Ok(());
         }
+        self.require_names()?;
         let path = self.root.join(HEADERS_FILE);
         if path.exists() {
             let bytes = fs::read(&path)
@@ -250,6 +266,7 @@ impl StoreMeta {
         if self.samples_loaded {
             return Ok(());
         }
+        self.require_names()?;
         let path = self.root.join(SAMPLES_FILE);
         if path.exists() {
             let text = read_text(&path)?;

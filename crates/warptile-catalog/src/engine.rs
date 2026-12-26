@@ -125,6 +125,8 @@ pub struct WarptileEngine {
     pub(crate) query_override: Option<QueryPolicy>,
     pub(crate) writer: WriterState,
     pub(crate) redactions: Option<Redactions>,
+    /// Asked before others can see a change.
+    pub(crate) guard: Option<Arc<dyn crate::CommitGuard>>,
     /// Dropped together with the engine; see [`WarptileEngine::hold`].
     pub(crate) held: Option<Box<dyn std::any::Any + Send + Sync>>,
 }

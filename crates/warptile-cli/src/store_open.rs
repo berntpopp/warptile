@@ -13,8 +13,13 @@ use warptile_core::{
 use crate::args::StoreAccessArgs;
 use crate::cleanup::{after_change, announce_reader};
 use crate::erasure::{self, PendingErasure};
+use crate::shared_read::{before_reading, busy};
+use crate::shared_state::SharedState;
 use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta::StoreMeta;
+
+/// Attempts to read a remote store that other machines are changing.
+const OPEN_ATTEMPTS: u32 = 10;
 
 fn no_store(access: &StoreAccessArgs) -> CoreError {
     CoreError::NotFound(format!(
@@ -98,6 +103,22 @@ pub async fn finish_pending_erasure(access: &StoreAccessArgs) -> Result<(), Core
     Ok(())
 }
 
+/// Opens or creates a store for a command that changes it. Every change of a remote store publishes
+/// the shared files first.
+///
+/// # Errors
+/// Propagates storage and catalog errors.
+pub async fn open_engine(
+    access: &StoreAccessArgs,
+    config: EngineConfig,
+) -> Result<WarptileEngine, CoreError> {
+    let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    if let Some(shared) = access.shared.get() {
+        engine.set_commit_guard(Arc::<SharedState>::clone(shared));
+    }
+    Ok(engine)
+}
+
 async fn open_for_write(
     access: &StoreAccessArgs,
     bulk_load: bool,
@@ -125,7 +146,7 @@ async fn open_for_write(
         },
         ..EngineConfig::default()
     };
-    let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
+    let mut engine = open_engine(access, config).await?;
     let effective_profile = profile_override.unwrap_or_else(|| engine.storage_profile());
     let keyring = if effective_profile.is_locus_only() && access.keyring.is_none() {
         open_keyring_for_read(access)?
@@ -147,6 +168,30 @@ async fn open_for_write(
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
     require_store(access).await?;
+    with_shared_files(access, || open_for_read(access)).await
+}
+
+/// Opens a store with `open` once its shared files are on this machine, again if another machine
+/// changed both in between.
+async fn with_shared_files<F>(
+    access: &StoreAccessArgs,
+    open: impl Fn() -> F,
+) -> Result<OpenedStore, CoreError>
+where
+    F: Future<Output = Result<OpenedStore, CoreError>>,
+{
+    for _ in 0..OPEN_ATTEMPTS {
+        let shared = before_reading(access).await?;
+        let (engine, mut meta, keyring) = open().await?;
+        if shared.covers(&engine).await? {
+            meta.set_names_missing(shared.names_missing());
+            return Ok((engine, meta, keyring));
+        }
+    }
+    Err(busy())
+}
+
+async fn open_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
     let reader = announce_reader(access)?;
     let state_root = access.local_state_root()?;
     let meta = StoreMeta::load_minimal(&state_root)?;
@@ -171,7 +216,8 @@ pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_query(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
-    open_for_query(access, None).await
+    require_local_dir(access)?;
+    with_shared_files(access, || open_for_query(access, None)).await
 }
 
 /// Like [`open_store_for_query`], but only for the position `pos` of `contig`.
@@ -183,14 +229,14 @@ pub async fn open_store_for_locus(
     contig: &str,
     pos: u32,
 ) -> Result<OpenedStore, CoreError> {
-    open_for_query(access, Some((contig, pos))).await
+    require_local_dir(access)?;
+    with_shared_files(access, || open_for_query(access, Some((contig, pos)))).await
 }
 
 async fn open_for_query(
     access: &StoreAccessArgs,
     locus: Option<(&str, u32)>,
 ) -> Result<OpenedStore, CoreError> {
-    require_local_dir(access)?;
     let reader = announce_reader(access)?;
     let state_root = access.local_state_root()?;
     let meta = StoreMeta::load_minimal(&state_root)?;

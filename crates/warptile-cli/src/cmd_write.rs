@@ -22,13 +22,12 @@ use crate::cmd_ingest::{
 use crate::count_basis::warn_before_ingest;
 use crate::erasure::{self, PendingErasure};
 use crate::ingest_versions;
+use crate::shared_state::{NameOptions, changing, changing_names};
 use crate::slot_capsule::{Lists, SlotCapsule};
-use crate::store_meta::{
-    StoreMeta, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
-};
+use crate::store_meta::{StoreMeta, open_keyring_for_read, open_keyring_for_write};
 use crate::store_open::{
-    existing_manifest, finish_pending_erasure, open_store_for_write, open_store_for_write_mode,
-    require_store, settle_coord_system,
+    existing_manifest, finish_pending_erasure, open_engine, open_store_for_write,
+    open_store_for_write_mode, require_store, settle_coord_system,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
 use crate::versions::{CapsuleSource, CarriedSites};
@@ -38,6 +37,14 @@ use crate::versions::{CapsuleSource, CarriedSites};
 /// # Errors
 /// Returns storage, lock, keyring, or catalog bootstrap errors.
 pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
+    let options = NameOptions {
+        share: args.share_names,
+        adopt_local: args.adopt_local_names,
+    };
+    changing_names(&args.access, options, init(args)).await
+}
+
+async fn init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
     let existing = existing_manifest(&args.access).await?;
     let requested = args.profile.map(StorageProfile::from);
     let (profile, epoch) = if let Some(manifest) = &existing {
@@ -66,7 +73,6 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
     let state_root = args.access.local_state_root()?;
     fs::create_dir_all(&state_root)
         .map_err(|e| CoreError::Storage(format!("create state {}: {e}", state_root.display())))?;
-    let _lock = acquire_write_lock(&state_root)?;
     if existing.is_some() {
         finish_pending_erasure(&args.access).await?;
     }
@@ -82,7 +88,7 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
         storage_profile: profile,
         ..EngineConfig::default()
     };
-    let mut engine = WarptileEngine::open_uri(&args.access.store, config).await?;
+    let mut engine = open_engine(&args.access, config).await?;
     engine.set_storage_profile(profile);
     if args.coord_system.is_some() {
         settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
@@ -117,8 +123,10 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
 /// # Errors
 /// Returns lock, parse, BED/QC, capsule, catalog, or storage errors.
 pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
-    let state_root = args.access.local_state_root()?;
-    let _lock = acquire_write_lock(&state_root)?;
+    changing(&args.access, ingest(args)).await
+}
+
+async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
     let profile_override = args.profile.map(StorageProfile::from);
     let (mut engine, mut meta, keyring) =
         open_store_for_write_mode(&args.access, args.bulk_load, profile_override).await?;
@@ -197,8 +205,11 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         ));
     }
     require_store(&args.access).await?;
+    changing(&args.access, delete(args)).await
+}
+
+async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
     let state_root = args.access.local_state_root()?;
-    let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
@@ -315,8 +326,10 @@ async fn remove_from_engine(
 /// Propagates compaction or manifest commit errors.
 pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     require_store(&args.access).await?;
-    let state_root = args.access.local_state_root()?;
-    let _lock = acquire_write_lock(&state_root)?;
+    changing(&args.access, compact(args)).await
+}
+
+async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
     // Changes replayed from the WAL of an interrupted writer become part of the snapshot.
     engine.flush().await?;

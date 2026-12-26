@@ -7,7 +7,8 @@ use warptile_core::CoreError;
 
 use crate::args_catalog::RegionsArgs;
 use crate::region_set::{RegionSet, check_name, remove_sets, set_names};
-use crate::store_lock::acquire_write_lock;
+use crate::shared_read::before_reading;
+use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::require_store;
 use crate::text_table::{aligned, cell, grouped};
@@ -22,11 +23,17 @@ const LISTED_CONTIGS: usize = 5;
 /// remove, or read and write errors. Nothing is changed if an input file cannot be read.
 pub async fn run_regions(args: &RegionsArgs) -> Result<Value, CoreError> {
     require_store(&args.access).await?;
-    let state_root = args.access.local_state_root()?;
     let changes = !args.add.is_empty() || !args.remove.is_empty();
-    let _lock = changes
-        .then(|| acquire_write_lock(&state_root))
-        .transpose()?;
+    if changes {
+        changing(&args.access, regions(args)).await
+    } else {
+        regions(args).await
+    }
+}
+
+async fn regions(args: &RegionsArgs) -> Result<Value, CoreError> {
+    before_reading(&args.access).await?;
+    let state_root = args.access.local_state_root()?;
     let meta = StoreMeta::load_minimal(&state_root)?;
     let dir = meta.regions_dir();
     for (i, new) in args.add.iter().enumerate() {

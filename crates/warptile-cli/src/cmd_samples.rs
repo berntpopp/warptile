@@ -9,7 +9,7 @@ use warptile_core::{CoreError, GlobalSubjectId, SexKaryotype};
 
 use crate::args_analytics::SamplesArgs;
 use crate::output::OutputFile;
-use crate::store_lock::acquire_write_lock;
+use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, require_store};
 use crate::subject_table::{SEX, SubjectTable, TableKind, read_text};
@@ -27,10 +27,15 @@ const LISTED_VALUES: usize = 50;
 pub async fn run_samples(args: &SamplesArgs) -> Result<serde_json::Value, CoreError> {
     require_store(&args.access).await?;
     let changes = args.input.is_some() || !args.remove.is_empty();
-    let state_root = args.access.local_state_root()?;
-    let _lock = changes
-        .then(|| acquire_write_lock(&state_root))
-        .transpose()?;
+    if changes {
+        changing(&args.access, samples(args)).await
+    } else {
+        samples(args).await
+    }
+}
+
+async fn samples(args: &SamplesArgs) -> Result<serde_json::Value, CoreError> {
+    let changes = args.input.is_some() || !args.remove.is_empty();
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     meta.ensure_samples_loaded()?;
     for name in &args.remove {

@@ -20,7 +20,8 @@ use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::count_basis::warn_before_ingest;
 use crate::erasure::{PendingErasure, Replacement};
 use crate::import_log::ImportedFile;
-use crate::store_meta::{StoreMeta, acquire_write_lock};
+use crate::shared_state::changing;
+use crate::store_meta::StoreMeta;
 use crate::store_open::{
     coord_system_of, open_store_for_write, require_store, settle_coord_system,
 };
@@ -32,8 +33,11 @@ use crate::store_open::{
 /// Returns [`CoreError::NotFound`] if `old_callset_id` does not exist or propagates ingest/replace errors.
 pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     require_store(&args.access).await?;
+    changing(&args.access, replace(args)).await
+}
+
+async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     let state_root = args.access.local_state_root()?;
-    let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);

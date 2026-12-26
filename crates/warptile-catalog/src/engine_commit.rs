@@ -281,6 +281,7 @@ impl WarptileEngine {
             self.verify_objects_exist(new_refs.difference(&old_refs))
                 .await?;
 
+            self.guard_commit(latest.seq).await?;
             match self.manifests.commit(latest.seq, cand.snap).await {
                 Ok(snap) => {
                     old_refs.extend(

@@ -18,7 +18,7 @@ use crate::coverage_input::{read_depth, read_targets};
 use crate::coverage_layer::{Coverage, MAX_LEVELS, TRACKS_PER_FILE, TrackInfo};
 use crate::output::OutputFile;
 use crate::run_record::name_of;
-use crate::store_lock::acquire_write_lock;
+use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, require_store};
 use crate::subject_table::{SampleLookup, TableKind, read_text};
@@ -34,10 +34,14 @@ const LISTED: usize = 5;
 pub async fn run_coverage(args: &CoverageArgs) -> Result<Value, CoreError> {
     require_store(&args.access).await?;
     let changes = args.input.is_some() || args.list.is_some() || !args.remove.is_empty();
-    let state_root = args.access.local_state_root()?;
-    let _lock = changes
-        .then(|| acquire_write_lock(&state_root))
-        .transpose()?;
+    if changes {
+        changing(&args.access, coverage(args)).await
+    } else {
+        coverage(args).await
+    }
+}
+
+async fn coverage(args: &CoverageArgs) -> Result<Value, CoreError> {
     let (engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     meta.ensure_samples_loaded()?;
     let mut coverage = Coverage::open(&meta.coverage_dir())?;

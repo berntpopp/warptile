@@ -17,8 +17,9 @@ use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::erasure::{PendingErasure, Switch};
 use crate::listed_alleles::add_site_lists;
 use crate::named_sites::{AsidePlan, plan_aside};
+use crate::shared_state::changing;
 use crate::slot_capsule::{Lists, SlotCapsule};
-use crate::store_meta::{StoreMeta, acquire_write_lock};
+use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_write, require_store};
 use crate::versions::{CarriedSites, ChangeBatch, read_targets, use_callsets};
 
@@ -30,8 +31,11 @@ use crate::versions::{CarriedSites, ChangeBatch, read_targets, use_callsets};
 /// or [`CoreError::Codec`] for callsets that cannot become current, and read and write errors.
 pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     require_store(&args.access).await?;
+    changing(&args.access, switch(args)).await
+}
+
+async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let state_root = args.access.local_state_root()?;
-    let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
     sync_contig_ploidy_kinds(&mut engine, &meta);
 
