@@ -34,6 +34,8 @@ pub const MAGIC_ALLELES_WMETA_V3: [u8; 8] = *b"WMTA\x03\x00\x00\x00";
 const DIGEST_LEN: usize = 32;
 const ENTRY_LEN: usize = 22;
 const HEADER_LEN: usize = 16;
+/// Bytes between two blocks that are read with them.
+const LARGEST_GAP: u64 = 1 << 16;
 const MAX_BLOCK_BYTES: usize = 1 << 30;
 
 /// Window of a site.
@@ -194,6 +196,12 @@ pub fn pack_blocks(magic: [u8; 8], blocks: &[RawBlock]) -> Result<Vec<u8>, CoreE
         return Err(CoreError::Codec(
             "alleles.wmeta sites must be sorted by position".to_owned(),
         ));
+    }
+    // The reader would refuse it.
+    if blocks.iter().any(|block| block.raw.len() > MAX_BLOCK_BYTES) {
+        return Err(CoreError::IntegerOverflow {
+            context: "size of the data of one window",
+        });
     }
     let packed: Vec<Vec<u8>> = blocks
         .par_iter()
@@ -406,19 +414,30 @@ impl SiteFile {
     /// # Errors
     /// Returns [`CoreError::Storage`] on I/O errors.
     pub fn read(&mut self, entries: &[SiteEntry]) -> Result<SiteBytes, CoreError> {
-        let start = entries.first().map_or(0, |e| e.packed.start);
-        let end = entries.last().map_or(0, |e| e.packed.end);
-        let mut bytes = Vec::new();
-        self.file
-            .seek(SeekFrom::Start(self.body.saturating_add(start)))
-            .and_then(|_| {
-                self.file
-                    .by_ref()
-                    .take(end.saturating_sub(start))
-                    .read_to_end(&mut bytes)
-            })
-            .map_err(|e| storage_err(Path::new("alleles.wmeta"), &e))?;
-        Ok(SiteBytes { bytes, start })
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        for entry in entries {
+            match ranges.last_mut() {
+                Some(last) if entry.packed.start <= last.end.saturating_add(LARGEST_GAP) => {
+                    last.end = last.end.max(entry.packed.end);
+                }
+                _ => ranges.push(entry.packed.clone()),
+            }
+        }
+        let mut runs = Vec::with_capacity(ranges.len());
+        for Range { start, end } in ranges {
+            let mut bytes = Vec::new();
+            self.file
+                .seek(SeekFrom::Start(self.body.saturating_add(start)))
+                .and_then(|_| {
+                    self.file
+                        .by_ref()
+                        .take(end.saturating_sub(start))
+                        .read_to_end(&mut bytes)
+                })
+                .map_err(|e| storage_err(Path::new("alleles.wmeta"), &e))?;
+            runs.push((start, bytes));
+        }
+        Ok(SiteBytes { runs })
     }
 }
 
@@ -428,8 +447,8 @@ fn storage_err(path: &Path, e: &std::io::Error) -> CoreError {
 
 /// Compressed blocks read by [`SiteFile::read`].
 pub struct SiteBytes {
-    bytes: Vec<u8>,
-    start: u64,
+    /// Offset and content, ascending.
+    runs: Vec<(u64, Vec<u8>)>,
 }
 
 impl SiteBytes {
@@ -438,7 +457,7 @@ impl SiteBytes {
     /// # Errors
     /// Returns checksum or decoding errors.
     fn unpack(&self, entry: &SiteEntry) -> Result<SiteBlock, CoreError> {
-        entry.unpack(&self.bytes, self.start)
+        SiteBlock::from_raw(entry.count, self.unpack_raw(entry)?)
     }
 
     /// [`RawBlock::raw`] of `entry`, which must be among those that were read.
@@ -446,7 +465,12 @@ impl SiteBytes {
     /// # Errors
     /// Returns checksum or decompression errors.
     pub fn unpack_raw(&self, entry: &SiteEntry) -> Result<Vec<u8>, CoreError> {
-        entry.unpack_raw(&self.bytes, self.start)
+        let after = self
+            .runs
+            .partition_point(|(start, _)| *start <= entry.packed.start);
+        let run = after.checked_sub(1).and_then(|i| self.runs.get(i));
+        let (start, bytes) = run.map_or((0, &[][..]), |(start, bytes)| (*start, bytes));
+        entry.unpack_raw(bytes, start)
     }
 }
 
@@ -482,6 +506,29 @@ impl<'a> RegionSites<'a> {
                 let mut windows: Vec<WindowId> = sites.iter().map(window_of).collect();
                 windows.dedup();
                 windows
+            }
+        }
+    }
+
+    /// All windows that hold sites, ascending, and a number that no `REF` in it has more bases than.
+    pub fn longest_refs(&self) -> Vec<(WindowId, u64)> {
+        let length = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        match self {
+            // Blocks spell out every base.
+            Self::File(file) => {
+                let entries = file.entries.iter();
+                entries.map(|e| (e.window, length(e.raw_len))).collect()
+            }
+            Self::Loaded(sites) => {
+                let mut out: Vec<(WindowId, u64)> = Vec::new();
+                for site in *sites {
+                    let (window, bases) = (window_of(site), length(site.ref_bases.len()));
+                    match out.last_mut() {
+                        Some((last, longest)) if *last == window => *longest = bases.max(*longest),
+                        _ => out.push((window, bases)),
+                    }
+                }
+                out
             }
         }
     }
@@ -534,14 +581,21 @@ impl<'a> RegionSites<'a> {
     /// # Errors
     /// Returns [`CoreError::Storage`] on I/O errors.
     pub fn read(&mut self, first: WindowId, last: WindowId) -> Result<SiteBatch<'a>, CoreError> {
+        self.read_where(|window| (first..=last).contains(&window))
+    }
+
+    /// Reads the sites of the windows for which `wanted` holds.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on I/O errors.
+    pub fn read_where(
+        &mut self,
+        wanted: impl Fn(WindowId) -> bool,
+    ) -> Result<SiteBatch<'a>, CoreError> {
         match self {
             Self::File(file) => {
-                let entries: Vec<SiteEntry> = file
-                    .entries
-                    .iter()
-                    .filter(|e| (first..=last).contains(&e.window))
-                    .cloned()
-                    .collect();
+                let entries = file.entries.iter().filter(|e| wanted(e.window));
+                let entries: Vec<SiteEntry> = entries.cloned().collect();
                 Ok(SiteBatch::Packed(file.read(&entries)?, entries))
             }
             Self::Loaded(sites) => Ok(SiteBatch::Loaded(sites)),

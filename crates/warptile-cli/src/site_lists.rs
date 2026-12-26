@@ -7,10 +7,14 @@ use std::path::{Path, PathBuf};
 
 use warptile_capsule::WarpCapsuleReader;
 use warptile_catalog::{CallsetStatus, WarptileEngine};
-use warptile_core::{CallsetId, ContigId, CoreError, EnvelopeCryptor, crash_point};
+use warptile_core::{
+    AlleleUidHashSet, CallsetId, ContigId, CoordSystemDigest, CoreError, EnvelopeCryptor,
+    crash_point,
+};
 use warptile_io::{CohortVariantSite, SiteList};
 
 use crate::store_lock::{atomic_write_bytes, sync_dir};
+use crate::store_prune::is_set_aside;
 
 const SITE_LISTS_DIR: &str = "site_lists";
 const EXTENSION: &str = "wslt";
@@ -111,7 +115,7 @@ impl SiteLists {
     ///
     /// # Errors
     /// Returns query, read, decoding, or write errors.
-    pub fn erase_stars(
+    pub async fn erase_stars(
         &self,
         engine: &WarptileEngine,
         mut sites: BTreeSet<(ContigId, u32)>,
@@ -119,50 +123,88 @@ impl SiteLists {
         for live in engine.sites_with_live_star_calls(&sites)? {
             sites.remove(&live);
         }
-        self.erase(&[], &sites)
+        self.erase(engine, &[], &sites).await
     }
 
-    /// Erases alleles that no remaining subject carries.
+    /// Alleles with bases that the lines of the list `id` name.
+    ///
+    /// # Errors
+    /// Returns read and decoding errors.
+    pub fn linear_sites(
+        &self,
+        id: u64,
+        coord_system: CoordSystemDigest,
+    ) -> Result<Vec<CohortVariantSite>, CoreError> {
+        SiteList::open(&self.read(id)?)?.linear_sites(coord_system)
+    }
+
+    /// Erases alleles that no live callset carries. A list keeps those that a callset of its load
+    /// needs that was set aside.
     ///
     /// # Errors
     /// Returns read, decoding, or write errors.
-    pub fn erase_alleles(&self, gone: &[CohortVariantSite]) -> Result<(), CoreError> {
-        self.erase(gone, &BTreeSet::new())
+    pub async fn erase_alleles(
+        &self,
+        engine: &WarptileEngine,
+        gone: &[CohortVariantSite],
+    ) -> Result<(), CoreError> {
+        self.erase(engine, gone, &BTreeSet::new()).await
     }
 
-    fn erase(
+    async fn erase(
         &self,
+        engine: &WarptileEngine,
         gone: &[CohortVariantSite],
         stars: &BTreeSet<(ContigId, u32)>,
     ) -> Result<(), CoreError> {
         if gone.is_empty() && stars.is_empty() {
             return Ok(());
         }
+        let set_aside = engine.callsets_set_aside();
         for id in self.ids()? {
             let bytes = self.read(id)?;
-            if let Some(kept) = SiteList::open(&bytes)?.without_alleles(gone, stars)? {
+            let list = SiteList::open(&bytes)?;
+            let mut stars = stars.clone();
+            let mut needed = AlleleUidHashSet::default();
+            for callset in list.callsets().intersection(&set_aside) {
+                let cryptor = engine.cryptor().map(|c| &**c);
+                let capsule = engine.read_callset_capsule(*callset).await;
+                let data = capsule.and_then(|c| WarpCapsuleReader::open(&c, cryptor)?.read_all());
+                // Without its key the callset is lost anyway, with or without the list.
+                let Ok(data) = data else { continue };
+                for site in list.star_sites(Some(&data))? {
+                    stars.remove(&site);
+                }
+                needed.extend(data.records.iter().map(|r| r.allele_uid));
+            }
+            let gone = gone.iter().filter(|s| !needed.contains(&s.allele_uid));
+            let gone: Vec<CohortVariantSite> = gone.cloned().collect();
+            if let Some(kept) = list.without_alleles(&gone, &stars)? {
                 self.save(Some(&kept))?;
             }
         }
         Ok(())
     }
 
-    /// Removes the lists that no active callset refers to.
+    /// Removes the lists that no stored callset refers to.
     ///
     /// # Errors
     /// Returns read, decoding, or removal errors.
     pub fn remove_unused(&self, engine: &WarptileEngine) -> Result<(), CoreError> {
         let shredded = &engine.staged_snapshot().shredded_subjects;
-        let active: BTreeSet<CallsetId> = engine
+        let stored: BTreeSet<CallsetId> = engine
             .callsets()
-            .filter(|(_, c)| c.status == CallsetStatus::Active && !shredded.contains(&c.subject))
+            .filter(|(_, c)| {
+                (c.status == CallsetStatus::Active || is_set_aside(c.status, c.location.is_some()))
+                    && !shredded.contains(&c.subject)
+            })
             .map(|(id, _)| *id)
             .collect();
         let mut removed = false;
         for id in self.ids()? {
             if SiteList::open(&self.read(id)?)?
                 .callsets()
-                .is_disjoint(&active)
+                .is_disjoint(&stored)
             {
                 let path = self.path(id);
                 crash_point();

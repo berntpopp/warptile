@@ -1,0 +1,304 @@
+//! Which file each callset was read from: name, SHA-256, date and an optional label.
+//!
+//! The records are kept beside the sample names in `callsets.wmeta` and not in the catalog, because
+//! file names and labels can hold the name of a person: the metadata files are rewritten when a
+//! subject is erased, whereas the catalog also has a log and older snapshots. A record is written
+//! before the catalog commits its callsets. If that never happens, readers do not see the record and
+//! the next writer drops it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use warptile_catalog::frame::{decode_json_frame, encode_json_frame};
+use warptile_catalog::{CallsetStatus, WarptileEngine};
+use warptile_core::{CallsetId, CoreError};
+
+use crate::cmd_annotate::sha256_of;
+use crate::run_record::{name_of, timestamp};
+use crate::store_lock::atomic_write_bytes;
+use crate::store_meta::StoreMeta;
+
+const FILE: &str = "callsets.wmeta";
+const MAGIC: [u8; 8] = *b"WCSI\x01\x00\x00\x00";
+/// Longest label in characters.
+const MAX_LABEL: usize = 200;
+
+/// What is known about the import of a callset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRecord {
+    /// Name of the input file without its directory.
+    pub file: String,
+    /// `None` for input that is not a regular file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Time of the import in UTC.
+    pub imported: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// One import and the callsets it made.
+#[derive(Debug, Serialize, Deserialize)]
+struct Import {
+    #[serde(flatten)]
+    record: ImportRecord,
+    /// First and last of each run of consecutive identifiers.
+    callsets: Vec<(u64, u64)>,
+}
+
+/// Checks a `--label`.
+///
+/// # Errors
+/// Returns a message for a label that would not fit a cell of a table.
+pub fn parse_label(text: &str) -> Result<String, String> {
+    if text.trim().is_empty() || text.chars().count() > MAX_LABEL {
+        return Err(format!("a label has 1 to {MAX_LABEL} characters"));
+    }
+    if text.chars().any(char::is_control) {
+        return Err("a label cannot have tabs or line breaks".to_owned());
+    }
+    Ok(text.to_owned())
+}
+
+/// An input file whose SHA-256 is computed on a thread of its own while the file is read.
+pub struct ImportedFile {
+    record: ImportRecord,
+    sha256: Option<JoinHandle<Result<String, CoreError>>>,
+}
+
+impl ImportedFile {
+    /// Starts to read `path`. If the command fails, the thread ends with the process.
+    pub fn new(path: &Path, label: Option<&str>) -> Self {
+        // A pipe can be read only once.
+        let regular = fs::metadata(path).is_ok_and(|m| m.is_file());
+        let owned = path.to_owned();
+        Self {
+            record: ImportRecord {
+                file: name_of(path),
+                sha256: None,
+                imported: timestamp(SystemTime::now()),
+                label: label.map(str::to_owned),
+            },
+            sha256: regular.then(|| std::thread::spawn(move || sha256_of(&owned))),
+        }
+    }
+
+    /// Waits for the SHA-256.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the file could not be read.
+    pub fn finish(self) -> Result<ImportRecord, CoreError> {
+        let mut record = self.record;
+        if let Some(thread) = self.sha256 {
+            let stopped = |_| CoreError::Storage(format!("hashing {} stopped", record.file));
+            record.sha256 = Some(thread.join().map_err(stopped)??);
+        }
+        Ok(record)
+    }
+}
+
+fn runs(callsets: &BTreeSet<u64>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &id in callsets {
+        match out.last_mut() {
+            Some(last) if last.1.checked_add(1) == Some(id) => last.1 = id,
+            _ => out.push((id, id)),
+        }
+    }
+    out
+}
+
+impl Import {
+    /// Keeps the callsets that `keep` accepts. Returns whether some were dropped.
+    fn retain(&mut self, keep: &impl Fn(CallsetId) -> bool) -> bool {
+        let ids = self
+            .callsets
+            .iter()
+            .flat_map(|(first, last)| *first..=*last);
+        let kept: BTreeSet<u64> = ids.filter(|id| keep(CallsetId(*id))).collect();
+        let kept = runs(&kept);
+        let changed = kept != self.callsets;
+        self.callsets = kept;
+        changed
+    }
+}
+
+/// The records of a store.
+pub struct ImportLog {
+    path: PathBuf,
+}
+
+impl ImportLog {
+    /// Records below the metadata directory `meta_root`.
+    pub fn new(meta_root: &Path) -> Self {
+        Self {
+            path: meta_root.join(FILE),
+        }
+    }
+
+    fn read(&self) -> Result<Vec<Import>, CoreError> {
+        let path = self.path.display();
+        match fs::read(&self.path) {
+            Ok(bytes) => decode_json_frame(MAGIC, &bytes).map_err(|e| {
+                CoreError::Codec(format!(
+                    "{path} is damaged ({e}). It holds only the names, dates and labels of input \
+                     files; without it the store can be used and these are shown as missing"
+                ))
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(CoreError::Storage(format!("read {path}: {e}"))),
+        }
+    }
+
+    fn write(&self, imports: &[Import]) -> Result<(), CoreError> {
+        atomic_write_bytes(&self.path, &encode_json_frame(MAGIC, &imports)?)
+    }
+
+    /// Records by callset. Those of callsets that the catalog does not know are of no meaning.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] for a damaged file.
+    pub fn by_callset(&self) -> Result<BTreeMap<CallsetId, ImportRecord>, CoreError> {
+        let mut out = BTreeMap::new();
+        for import in self.read()? {
+            for (first, last) in import.callsets {
+                out.extend((first..=last).map(|id| (CallsetId(id), import.record.clone())));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds the record of `callsets`, which `engine` is about to commit.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::by_callset`], and write errors.
+    pub fn add(
+        &self,
+        engine: &WarptileEngine,
+        record: ImportRecord,
+        callsets: impl IntoIterator<Item = CallsetId>,
+    ) -> Result<(), CoreError> {
+        let new: BTreeSet<u64> = callsets.into_iter().map(|c| c.0).collect();
+        let mut imports = self.read()?;
+        for import in &mut imports {
+            import.retain(&|id| {
+                // An older release erases a subject without knowing of these records.
+                let known = engine.callset(id);
+                !new.contains(&id.0) && known.is_some_and(|c| c.status != CallsetStatus::Shredded)
+            });
+        }
+        imports.retain(|import| !import.callsets.is_empty());
+        imports.push(Import {
+            record,
+            callsets: runs(&new),
+        });
+        self.write(&imports)
+    }
+
+    /// Erases the records of erased subjects, of subjects without a callset, which `meta` has
+    /// forgotten already, and of callsets that were never committed.
+    ///
+    /// # Errors
+    /// Same as [`Self::add`].
+    pub fn erase(&self, engine: &WarptileEngine, meta: &StoreMeta) -> Result<(), CoreError> {
+        let mut imports = self.read()?;
+        let known = |id| {
+            engine.callset(id).is_some_and(|c| {
+                // A callset whose capsule was erased leaves nothing to describe.
+                let purged = c.status == CallsetStatus::Deleted && c.location.is_none();
+                let keeps_capsules = !engine.storage_profile().is_locus_only();
+                c.status != CallsetStatus::Shredded
+                    && !(purged && keeps_capsules)
+                    && meta.samples.contains_key(&c.subject.0)
+            })
+        };
+        let mut changed = false;
+        for import in &mut imports {
+            changed |= import.retain(&known);
+        }
+        if !changed {
+            return Ok(());
+        }
+        imports.retain(|import| !import.callsets.is_empty());
+        self.write(&imports)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use warptile_catalog::EngineConfig;
+
+    use super::*;
+
+    fn record(file: &str) -> ImportRecord {
+        ImportRecord {
+            file: file.to_owned(),
+            sha256: None,
+            imported: "2026-01-31T00:00:00+00:00".to_owned(),
+            label: None,
+        }
+    }
+
+    #[test]
+    fn consecutive_callsets_are_stored_as_runs() {
+        assert_eq!(runs(&[1, 2, 3, 7, 9, 10].into()), [(1, 3), (7, 7), (9, 10)]);
+        let mut import = Import {
+            record: record("a"),
+            callsets: vec![(1, 5), (u64::MAX, u64::MAX)],
+        };
+        assert!(!import.retain(&|_| true));
+        assert!(import.retain(&|id| id.0 != 3));
+        assert_eq!(import.callsets, [(1, 2), (4, 5), (u64::MAX, u64::MAX)]);
+    }
+
+    #[tokio::test]
+    async fn uncommitted_records_are_dropped_and_damage_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("store").display().to_string();
+        let engine = WarptileEngine::open_uri(&uri, EngineConfig::default());
+        let engine = engine.await.unwrap();
+        let log = ImportLog::new(dir.path());
+        assert!(log.by_callset().unwrap().is_empty());
+        log.add(&engine, record("a"), [CallsetId(1), CallsetId(2)])
+            .unwrap();
+        log.add(&engine, record("b"), [CallsetId(2)]).unwrap();
+        let known = log.by_callset().unwrap();
+        assert_eq!(known, [(CallsetId(2), record("b"))].into());
+
+        let path = dir.path().join(FILE);
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.get_mut(30).unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        let err = log.by_callset().unwrap_err().to_string();
+        assert!(err.contains("callsets.wmeta is damaged"), "{err}");
+    }
+
+    #[test]
+    fn labels_fit_a_cell() {
+        assert_eq!(parse_label("deepvariant-1.8").unwrap(), "deepvariant-1.8");
+        for bad in ["", " ", "a\tb", "a\nb", &"x".repeat(201)] {
+            assert!(parse_label(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_directory_has_no_hash_and_a_file_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = ImportedFile::new(dir.path(), None).finish().unwrap();
+        assert_eq!(known.sha256, None);
+        let path = dir.path().join("a.vcf");
+        fs::write(&path, "abc").unwrap();
+        let known = ImportedFile::new(&path, Some("x")).finish().unwrap();
+        assert_eq!(
+            (known.file.as_str(), known.label.as_deref()),
+            ("a.vcf", Some("x"))
+        );
+        assert!(known.sha256.unwrap().starts_with("ba7816bf8f01cfea"));
+    }
+}

@@ -1,0 +1,33 @@
+//! The filter language of `--where`, as `docs/spec/filter-language.md` specifies it.
+//!
+//! This part does not know the store. A caller describes what an expression can refer to in a
+//! [`Schema`], compiles the expression to a [`Filter`], and asks it about one allele and one of its
+//! genes at a time, first without genotypes and again with them if that did not decide.
+
+mod bed;
+mod check;
+mod check_samples;
+mod check_values;
+mod definitions;
+mod error;
+mod evaluate;
+mod genotype;
+mod lexer;
+mod outcomes;
+mod parser;
+mod prune;
+mod sample_filter;
+mod schema;
+mod syntax;
+#[cfg(test)]
+mod tests;
+
+pub use definitions::{parse_definition, parse_definitions};
+pub use evaluate::{Filter, SampleCount, SampleTest, SiteValues, StoredCounts, allele_type};
+pub use genotype::{Genotype, GenotypeCondition};
+pub use outcomes::Outcomes;
+pub use prune::Region;
+pub use sample_filter::SampleFilter;
+pub use schema::{
+    AnnotationSchema, AttributeTest, DepthLevels, Group, GroupFacts, Schema, Source, Sources,
+};

@@ -46,7 +46,9 @@ pub(crate) fn can_scrub_stripe_inplace(engine: &WarptileEngine, stripe: SubjectS
     !view.entries(CATALOG_WINDOW, stripe).any(|e| {
         matches!(
             e.record,
-            WalRecord::RegisterCallset(_) | WalRecord::RetireCallset { .. }
+            WalRecord::RegisterCallset(_)
+                | WalRecord::RetireCallset { .. }
+                | WalRecord::UseCallset { .. }
         )
     })
 }

@@ -29,6 +29,7 @@ pub mod contig;
 pub mod pgen;
 pub mod rgfa;
 pub mod site_list;
+pub mod stored_callset;
 pub mod vcf_export;
 pub mod vcf_ingest;
 pub mod vcf_tags;
@@ -61,6 +62,7 @@ pub use rgfa::{
     parse_gaf_line, parse_gaf_path,
 };
 pub use site_list::{ListedSite, MAGIC_SITE_LIST_V1, SiteList, SiteListBuilder};
+pub use stored_callset::{ContigCalls, ListedPositions, StoredCall, StoredCallset};
 pub use vcf_export::{
     AdPlMode, CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,
     CohortVcfWriter, VcfExportOptions, call_width, export_capsule_bcf, export_capsule_vcf,

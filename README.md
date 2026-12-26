@@ -127,7 +127,7 @@ flowchart TB
 | `warptile-stripe` | `.wtl` `SuperTile` & zero-copy `SuperTileView<B>`, slim `coitrees` `BoundaryIndex`, single-framed `.wtl.col` `DetachedColumn` + `RankCellOverlay`, `.wtl.ann` `AlleleAnnotationTable`, `SomaticPlane`, register-fused `rayon` cascade & `StripeCascadeBenchUnit` |
 | `warptile-catalog` | Compact CAS `ManifestSnapshot` + partitioned KV (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`), `PutMode::Create` `.blob`/`.wtl` objects, durable `WWAL` `ShardedMemWal` with L0 backpressure, batched 5%-tombstone `StripeCompactor`, lazy LRU `SuperTileView` cache, GDPR shred scrub & GC |
 | `warptile-io` | `noodles` VCFv4.2–v4.5 / GVCF (`<NON_REF>`/`<*>`, haploid `PL`, `LAA=.`, `0/0` collapsing, symbolic SV `StructuralClaim`) / BCFv2.2 I/O, streaming bidirected per-contig `rGFA` & `-`-strand `GAF`, `8,192`-row streaming Arrow `RecordBatchReader`, C++ `plink2`-conformant `.pgen` (`vrtype` `{0, 4, 6, 7}`) |
-| `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all 13 subcommands |
+| `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all subcommands |
 
 ## CLI Quickstart (18 Subcommands)
 
@@ -144,8 +144,8 @@ command fails when `--store` does not exist.
 | --- | --- |
 | `init` | Bootstrap a local Warptile MVCC store directory and `0600` `keyring.wkey`; an existing store keeps its profile and epoch |
 | `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags); `--samples map.tsv` assigns subjects and sex per sample; all ids are checked before anything is stored |
-| `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer`; the input must have exactly one sample |
-| `delete` | Retract a callset (`--callset-id`) or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
+| `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer`; the input must have exactly one sample. For more samples see [versions](#several-callsets-of-a-person---keep-current-callsets---use) |
+| `delete` | Retract the current callset, or erase one that is stored beside it (`--callset-id`), or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
 | `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, `consequence`-filtered alleles, or a region `summary` (`--min-gq` as in `an`) |
 | `an` | Compute Three-Factor `AC` / `AN_NON_STAR` / `STAR_AC` for every allele at a position (`alleles` array) and cross-technology concordance; `--min-gq 0\|20\|30` filters hom-ref calls |
 | `annotate` | Import genes, effects and scores for all alleles from VEP, SnpEff or tables (`--input`), without rewriting genotypes; or attach canonical 9-class `ConsequenceClass` annotations (`structural`, `repeat-expansion`, `loss-of-function`, etc.) |
@@ -155,6 +155,9 @@ command fails when `--store` does not exist.
 | `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
 | `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
 | `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
+| `fields` | Show what filters can refer to in this store: fields, values, groups, technologies, region sets |
+| `callsets` | List the callsets: person, technology, status, and since this release the name, SHA-256, date and `--label` of the file each was read from. Choose the current one (`--use`, `--use-label`, `--set-aside`) or compare two (`--compare`) |
+| `regions` | Add, remove or list named sets of regions from `BED` files, for `in_bed(NAME)` in filters |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
@@ -219,6 +222,40 @@ warptile bench --stripes 15259 --modalities 4
 - Output files are replaced only after the export succeeded. `--output -` streams `vcf`, `bcf` and
   `arrow-json` to standard output and prints the JSON status to standard error.
 
+### Several callsets of a person (`--keep-current`, `callsets --use`)
+
+A store can hold several callsets per person, technology and germline or somatic partition, for
+example of two callers or of a newer pipeline. One of them is current. Queries, counts, filters,
+cohort exports and tests use the current ones only, as if the others had never been loaded.
+
+```bash
+warptile ingest --store "$STORE" --input deepvariant.vcf.gz --keep-current --label deepvariant
+warptile callsets --store "$STORE"                              # `active` is current, `kept` is not
+warptile callsets --store "$STORE" --compare 1 3 --out diff.tsv
+warptile callsets --store "$STORE" --use 3                      # or --use-label deepvariant [--sample A,B]
+warptile export --store "$STORE" --callset-id 1 --format vcf --output former.vcf
+warptile delete --store "$STORE" --callset-id 1                 # erases the version for good
+```
+
+- **Profiles.** This needs `clinical-dual` or `biobank-dual`. `locus-bcf` and `locus-gt` keep no
+  genotypes per file, so they have one callset per person and technology and refuse these options.
+- `--keep-current` leaves the current callsets in place, `--make-current` keeps the former ones and
+  makes the new ones current. Both take files with many samples and match them with the store by name;
+  `--samples` or `--subject-id` tell the subjects otherwise. A person without a current callset gets one.
+- Each person changes atomically. After an interruption, repeat the command: finished persons are
+  skipped. Loading the same file again changes nothing.
+- `--set-aside ID` leaves a technology of a person without a current callset. After `delete` of the
+  current one, no other becomes current by itself.
+- `--compare` counts alleles that only one callset has, that both have with different genotypes, and
+  equal ones, for SNVs and indels. Alleles are trimmed but not left-aligned, and phase is ignored.
+- With these options capsules default to `--mode lossless`. A quantized callset can become current,
+  but with rounded `GQ` and `DP`; somatic and mitochondrial ones cannot, as they lack fractions.
+- Sites without a carrier are listed if a file of a current callset has them. If more than 64 files
+  would have to be read to decide this, such sites stay listed with `AC=0`, with a warning.
+- Annotate again after a change brought new alleles. Erasing a version also erases annotations of
+  alleles that only callsets which are not current have.
+- Older releases refuse to open a store with kept callsets. They can again once none is left.
+
 ### Polygenic scores (`prs`)
 
 The dosage of an allele is its number of called copies. A male with a haploid call on `chrX` outside
@@ -252,7 +289,8 @@ callsets (`0` for older releases).
 
 - The subject's genotypes, capsules, key, sample name and annotations of its private alleles are
   erased, and with them every listed allele that only this subject carried. Alleles that nobody
-  carried before stay listed. `delete --callset-id` and `replace` treat the list of alleles alike.
+  carried before stay listed. `delete --callset-id` treats the list of alleles alike. All versions of
+  the subject's callsets are erased.
 - If the command is interrupted, the store refuses to be read until the erasure is finished. Any
   command that writes to the store finishes it first, for example `warptile compact`.
 - An older release that was interrupted during a shred may have left private alleles in the lists.
@@ -278,12 +316,39 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
   confidence for all alleles compared.
 - Reads VEP `CSQ`, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
-- Effects are kept per allele and gene, so a loss-of-function effect in one gene never counts for its
-  neighbour. `--transcripts-with MANE_SELECT` leaves out other transcripts.
+- Effects and numbers are kept per allele and gene, so a loss-of-function effect or score in one gene never
+  counts for its neighbour. If genes differ, tables separate their numbers by `;` in the order of `GENE`.
+  Numbers imported by older versions are the largest of all genes; commands warn until they are imported
+  again. `--transcripts-with MANE_SELECT` leaves out other transcripts.
 - A missing number stays `NA` and is never zero. Alleles that the input lacks are reported and shown as
   `NA`. `inspect` lists the annotations with the digest of each input and the annotator's versions.
+- `--text-fields CLIN_SIG,HGVSp` keeps text, per allele and gene. Lists such as
+  `Pathogenic/Likely_pathogenic` are divided into their terms. ClinVar's `VCF` can be read directly with
+  `--text-fields CLNSIG`.
 - Several annotations can exist side by side (`--name`). The format is described in
   `docs/spec/wann-layer-v1.md`.
+
+### Filters (`--where`)
+
+```bash
+warptile query --store "$STORE" --where 'impact >= MODERATE and rare(gnomADe_AF, 0.001) and none(controls, hom)' --out hits.tsv
+warptile query --store "$STORE" --where 'any("CHILD", het) and none(parents, carrier and gq >= 20)' \
+  --group 'parents=family == 7 and role == parent' --out new.tsv
+warptile export --store "$STORE" --format vcf --where 'gene == PKD1 and af < 0.01' --output pkd1.vcf.gz
+warptile gene-test --store "$STORE" --traits status --case-control --where 'lof == HC or CADD_PHRED >= 25' --out genes.tsv
+```
+
+- One language for `query`, `export`, `gwas` and `gene-test`: fields of the allele (`pos`, `type`, `af`,
+  `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
+  `annotate`), and genotypes of a person or group (`any`, `all`, `none`, `count`, `frac` of `carrier`, `het`,
+  `hom`, `called`, `gq >= 20`, `depth >= 20`). `in_bed(NAME)` or `in_bed(@FILE)` keeps regions.
+- Groups come from the sample table (`warptile samples`): `cases`, `controls`, or any condition such as
+  `count(age >= 60, carrier) >= 2`. `--define NAME=EXPR` and `--definitions FILE` name parts of expressions.
+- An allele with several genes is tested for each gene by itself, and `GENE` lists those that fit.
+- A missing value is neither true nor false. `unknown` in the output counts the alleles that were left out
+  for this reason; `missing(x)` and `rare(x, LIMIT)` handle them. Misspelt names are errors.
+- Only sites, annotation and stored counts are read, and genotypes only for alleles that these leave
+  undecided. The reference is `docs/spec/filter-language.md`.
 
 ### Association tests (`gwas`)
 
@@ -544,5 +609,6 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
+- [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)

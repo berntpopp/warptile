@@ -215,6 +215,16 @@ impl SpooledCallsets {
             .map(|(name, data)| (name, data.callset_id, data.subject))
     }
 
+    /// Gives the callsets the subjects that `subject_of` returns for their sample names.
+    pub fn assign_subjects(&mut self, subject_of: impl Fn(&str) -> Option<GlobalSubjectId>) {
+        debug_assert!(self.ready.is_empty(), "capsules contain their subject");
+        for sample in &mut self.pending {
+            if let Some(subject) = subject_of(&sample.name) {
+                sample.data.subject = subject;
+            }
+        }
+    }
+
     /// `true` once every callset has been taken.
     #[must_use]
     pub fn is_empty(&self) -> bool {

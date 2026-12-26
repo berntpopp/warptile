@@ -37,7 +37,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Annotation Table (`.wtl.ann`) | `WANN\x01\x00\x00\x00` (`MAGIC_ANNOTATION_V1`) | `8 B` | `warptile-stripe/src/annotation.rs` |
 | Root MVCC Catalog Manifest | `WMNF\x01\x00\x00\x00` (`MAGIC_MANIFEST_V1`) | `8 B` | `warptile-catalog/src/manifest.rs` |
 | Catalog KV Partition (`.kvp`) | `WKVP\x01\x00\x00\x00` (`MAGIC_KV_PARTITION_V1`) | `8 B` | `warptile-catalog/src/{frame,partitions}.rs` |
-| Window Count Summary (`.wsum`) | `WSUM\x01\x00\x00\x00` (`MAGIC_WINDOW_SUMMARY_V1`) | `8 B` | `warptile-catalog/src/window_summary.rs` |
+| Window Count Summary (`.wsum`) | `WSUM\x02\x00\x00\x00` (`MAGIC_WINDOW_SUMMARY_V2`) | `8 B` | `warptile-catalog/src/window_summary.rs` |
 | CLI Site Table (`alleles.wmeta`) | `WMTA\x03\x00\x00\x00` (`\x01`, `\x02` read only) | `8 B` | `warptile-cli/src/store_sites.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
@@ -592,7 +592,7 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
    `contig_kinds`, `wal_segments`, LSN watermarks, `QueryPolicy`, and the
    writer fence `writer_epoch`, `writer_id`, `wal_open`, `wal_floor_epoch`
    (`.planning/ADR-0002-single-writer-fencing.md`). `WMNF\x01` manifests have the
-   same layout without the fence and are read as `wal_open = true`, epochs `0`.
+   same layout without the fence and are read as `wal_open = true`, epochs `0`. `WMNF\x03`: see [kept callsets](callset-versions-v1.md).
 4. **Six Content-Addressed CoW KV Partitions (`WKVP\x01\x00\x00\x00`)**: Each
    partition record is framed as
    `MAGIC_KV_PARTITION_V1 (8 B) | body_len: u64 | UTF-8 JSON payload | body_crc32: u32`
@@ -640,6 +640,7 @@ summary query returned for one compacted window:
   policy, precedence order, contig kind, `PAR`, assay scope, site QC, tile object
   keys, WAL records of the window, active subjects, and karyotypes on sex chromosomes).
   A reader recomputes it and evaluates the genotypes if it differs.
+- Version 1 (`WSUM\x01`) can have a wrong `hwe_mid_p`. Readers compute it from the counts.
 - `alleles` is the SHA-256 of the rows' `AlleleUid`s, `listed` of those that had to
   have a row without carriers.
 - Any commit that rewrites a tile of the window drops the reference; garbage

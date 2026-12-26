@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use sha2::{Digest as _, Sha256};
+use warptile_core::popgen::hwe_mid_p;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AlleleUid, AssayScope, ContigPloidyKind, CoreError, ModalitySlot, PrecedenceOrder,
@@ -26,8 +27,13 @@ use crate::query_region::{RegionSiteSummary, SiteCounts};
 
 /// Frame magic of a window summary.
 pub const MAGIC_WINDOW_SUMMARY_V1: [u8; 8] = *b"WSUM\x01\x00\x00\x00";
+
+/// Same layout, with mid-p values that count equally likely outcomes alike on both sides. Those of
+/// version 1 are computed again when it is read.
+pub const MAGIC_WINDOW_SUMMARY_V2: [u8; 8] = *b"WSUM\x02\x00\x00\x00";
 /// Version of the genotype evaluation. Increase it whenever a count or statistic changes for the
-/// same stored data; summaries of other versions are ignored.
+/// same stored data; summaries of other versions are ignored. The magic changes instead if the
+/// reader can correct a summary by itself.
 const EVALUATION_VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 3;
 /// Uncompacted records of a window and stripe up to which a summary may apply. Deleting or
@@ -125,11 +131,17 @@ impl WindowSummary {
         let mut body = WireWriter::with_capacity(packed.len().saturating_add(8));
         body.write_u64(len_u64(raw.len(), "window summary length")?);
         body.write_raw(&packed);
-        encode_frame(MAGIC_WINDOW_SUMMARY_V1, body.as_slice())
+        encode_frame(MAGIC_WINDOW_SUMMARY_V2, body.as_slice())
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        let mut body = WireCursor::new(decode_frame(MAGIC_WINDOW_SUMMARY_V1, bytes)?);
+        let is_first = bytes.starts_with(&MAGIC_WINDOW_SUMMARY_V1);
+        let magic = if is_first {
+            MAGIC_WINDOW_SUMMARY_V1
+        } else {
+            MAGIC_WINDOW_SUMMARY_V2
+        };
+        let mut body = WireCursor::new(decode_frame(magic, bytes)?);
         let raw_len = to_usize(body.read_u64()?, "window summary length")?;
         if raw_len > MAX_BODY_BYTES {
             return Err(CoreError::Codec(format!(
@@ -167,7 +179,13 @@ impl WindowSummary {
             for value in &mut counts {
                 *value = r.read_varint_u64()?;
             }
-            distinct.push(SiteCounts::new(counts, f64::from_bits(r.read_u64()?)));
+            let stored = f64::from_bits(r.read_u64()?);
+            let mut counts = SiteCounts::new(counts, stored);
+            if is_first {
+                let [hom_ref, het, hom_alt] = counts.hwe;
+                counts.hwe_mid_p = hwe_mid_p(hom_ref, het, hom_alt);
+            }
+            distinct.push(counts);
         }
         let row_count = read_len(&mut r, 1)?;
         let mut row_of = Vec::with_capacity(row_count);
@@ -434,7 +452,7 @@ const fn karyotype_code(karyotype: SexKaryotype) -> u8 {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -450,6 +468,27 @@ mod tests {
         body.write_u64(len_u64(raw.len(), "test").unwrap());
         body.write_raw(&zstd::bulk::compress(&raw, 1).unwrap());
         encode_frame(MAGIC_WINDOW_SUMMARY_V1, body.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn mid_p_values_of_the_first_version_are_computed_again() {
+        // Genotype counts 2/4/0, for which the first version had 135 / 495.
+        let counts = SiteCounts::new([4, 4, 12, 0, 6, 4, 0, 2, 4, 0], 135.0 / 495.0);
+        let summary = WindowSummary {
+            inputs: [0; 32],
+            alleles: [0; 32],
+            listed: [0; 32],
+            modalities: 0,
+            subjects: Vec::new(),
+            distinct: vec![counts],
+            row_of: vec![0],
+        };
+        let new = summary.encode().unwrap();
+        let body = decode_frame(MAGIC_WINDOW_SUMMARY_V2, &new).unwrap();
+        let old = encode_frame(MAGIC_WINDOW_SUMMARY_V1, body).unwrap();
+        let mid_p = |bytes: &[u8]| WindowSummary::decode(bytes).unwrap().distinct[0].hwe_mid_p;
+        assert!((mid_p(&new) - 135.0 / 495.0).abs() < 1e-12);
+        assert!((mid_p(&old) - 255.0 / 495.0).abs() < 1e-12);
     }
 
     #[test]

@@ -9,6 +9,8 @@ use warptile_core::{
 };
 
 use crate::args_annotate::AnnotateArgs;
+use crate::args_catalog::{CallsetsArgs, FieldsArgs, RegionsArgs, ReplaceArgs};
+use crate::args_filter::FilterArgs;
 
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
 #[derive(Debug, Parser)]
@@ -59,8 +61,14 @@ pub enum Command {
     Gwas(crate::args_analytics::GwasArgs),
     /// Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics.
     Samples(crate::args_analytics::SamplesArgs),
+    /// Show what filters can refer to in this store: fields, their values, groups and region sets.
+    Fields(FieldsArgs),
+    /// List the callsets: person, technology, status, and the file each was read from.
+    Callsets(CallsetsArgs),
     /// Add, remove or print the sequencing depth of samples or the target regions of capture kits.
     Coverage(crate::args_analytics::CoverageArgs),
+    /// Add, remove or list named sets of regions from `BED` files, which filters can refer to.
+    Regions(RegionsArgs),
     /// Find related and duplicate samples (`KING` kinship), and a set of unrelated ones.
     Relatedness(crate::args_relatedness::RelatednessArgs),
     /// Estimate the sex and sex chromosomes of samples from genotypes, `DP` and coverage files.
@@ -144,6 +152,7 @@ pub struct InitArgs {
 
 /// Arguments for `warptile ingest`.
 #[derive(Debug, Args)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switches")]
 pub struct IngestArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -165,9 +174,9 @@ pub struct IngestArgs {
     /// without a matching sample, or a sample without a row, is an error.
     #[arg(long, conflicts_with_all = ["subject_id", "karyotype"])]
     pub samples: Option<PathBuf>,
-    /// Starting `GlobalSubjectId` (multi-sample inputs increment sequentially).
-    #[arg(long, default_value_t = 1)]
-    pub subject_id: u64,
+    /// Starting `GlobalSubjectId` (multi-sample inputs increment sequentially; default `1`).
+    #[arg(long)]
+    pub subject_id: Option<u64>,
     /// Sequencing/assay modality slot.
     #[arg(long, value_enum, default_value_t = ModalityArg::HifiWgs)]
     pub modality: ModalityArg,
@@ -188,6 +197,9 @@ pub struct IngestArgs {
     /// rejected.
     #[arg(long)]
     pub coord_system: Option<String>,
+    /// Text to tell this import from others in `warptile callsets`, such as `deepvariant-1.8`.
+    #[arg(long, value_parser = crate::import_log::parse_label)]
+    pub label: Option<String>,
     /// Optional 0-based `BED` file defining the static [`warptile_core::AssayScope`] intervals
     /// for `--modality` (e.g., exome capture kit or targeted amplicon panel).
     #[arg(long)]
@@ -208,34 +220,15 @@ pub struct IngestArgs {
     /// writes during the batch, and executes one single-CAS `.wtl` compaction commit at the end.
     #[arg(long, default_value_t = false)]
     pub bulk_load: bool,
-}
-
-/// Arguments for `warptile replace`.
-#[derive(Debug, Args)]
-pub struct ReplaceArgs {
-    /// Store location and keyring options.
-    #[command(flatten)]
-    pub access: StoreAccessArgs,
-    /// Active `CallsetId` (`v1`) to replace.
-    #[arg(long)]
-    pub old_callset_id: u64,
-    /// Fresh `CallsetId` (`v2`) for the replacement.
-    #[arg(long)]
-    pub new_callset_id: u64,
-    /// Replacement `VCF`/`GVCF`/`BCF` input path.
-    #[arg(long)]
-    pub input: PathBuf,
-    /// Capsule fidelity mode (default: `quantized` for `biobank-dual`, otherwise `lossless`).
-    #[arg(long, value_enum)]
-    pub mode: Option<CapsuleModeArg>,
-    /// Coordinate system of the input (`GRCh38`, `GRCh37`, `T2T-CHM13v2.0` or another `seqcol` /
-    /// `pggname` descriptor). Fixed by the first ingest (default `GRCh38`); input of another one is
-    /// rejected.
-    #[arg(long)]
-    pub coord_system: Option<String>,
-    /// Accept an input whose sample has another name than the replaced callset's.
-    #[arg(long)]
-    pub allow_sample_rename: bool,
+    /// Store the callsets beside the current ones of the same technology, which stay current. For
+    /// persons without a current one they become current. Samples are matched with those of the store
+    /// by name, unless `--samples` or `--subject-id` tells the subjects. Persons for whom the same
+    /// file is stored already are skipped, so an interrupted import can be repeated.
+    #[arg(long, conflicts_with_all = ["bulk_load", "make_current"])]
+    pub keep_current: bool,
+    /// Like `--keep-current`, but the new callsets become current and the former ones are kept.
+    #[arg(long, conflicts_with = "bulk_load")]
+    pub make_current: bool,
 }
 
 /// Arguments for `warptile delete`.
@@ -244,7 +237,7 @@ pub struct DeleteArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Retract a specific active `CallsetId`.
+    /// Retract the current callset `CallsetId`, or erase one that is stored but not current.
     #[arg(long)]
     pub callset_id: Option<u64>,
     /// Irreversibly GDPR crypto-shred all data and sidecars for `GlobalSubjectId`.
@@ -258,16 +251,20 @@ pub struct QueryArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Query mode: `carriers`, `witnesses`, `consequence`, or `summary`.
-    #[arg(long, value_enum, default_value_t = QueryModeArg::Carriers)]
-    pub mode: QueryModeArg,
+    /// Query mode: `carriers`, `witnesses`, `consequence`, or `summary`. Defaults to `summary` with
+    /// `--where`, and otherwise to `carriers`.
+    #[arg(long, value_enum)]
+    pub mode: Option<QueryModeArg>,
+    /// Which alleles `--mode summary` lists.
+    #[command(flatten)]
+    pub filter: FilterArgs,
     /// Adds the genes, effects and numbers of this annotation (see `warptile annotate --input`) to
-    /// the table of `--mode summary`.
+    /// the table of `--mode summary`. `--where` uses the annotation `default` without this option.
     #[arg(long, value_name = "NAME")]
     pub annotation: Option<String>,
-    /// Contig name (e.g., `chr1`).
+    /// Contig name (e.g., `chr1`). `summary` can do without, for all contigs.
     #[arg(long)]
-    pub contig: String,
+    pub contig: Option<String>,
     /// Zero-based genomic position (for `carriers` and `witnesses`).
     #[arg(long, default_value_t = 0)]
     pub pos: u32,
@@ -433,6 +430,15 @@ impl From<ModalityArg> for ModalitySlot {
             ModalityArg::GraphGiraffe => Self::GraphGiraffe,
         }
     }
+}
+
+/// Name of a technology as `--modality` takes it.
+#[must_use]
+pub fn technology_name(slot: ModalitySlot) -> String {
+    let mut all = ModalityArg::value_variants().iter();
+    let known = all.find(|m| ModalitySlot::from(**m) == slot);
+    let value = known.and_then(ValueEnum::to_possible_value);
+    value.map_or_else(|| format!("{slot:?}"), |v| v.get_name().to_owned())
 }
 
 /// Germline vs. somatic partition CLI enum.

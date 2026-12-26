@@ -90,3 +90,59 @@ async fn wal_segment_stores_capsules_as_bytes() {
         .unwrap();
     assert_eq!(got.as_ref(), capsule);
 }
+
+fn files_below(dir: &FsPath, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_below(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// Magic bytes of the newest manifest and of every WAL segment.
+fn magics(dir: &FsPath) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut paths = Vec::new();
+    files_below(dir, &mut paths);
+    paths.sort();
+    let heads = paths.iter().filter_map(|p| {
+        let raw = std::fs::read(p).unwrap();
+        // The catalog stores a header of its own before the manifest.
+        let magics = raw.get(..64.min(raw.len()))?.windows(8);
+        magics
+            .filter(|w| w.starts_with(b"WMNF") || w.starts_with(b"WWAL"))
+            .map(<[u8]>::to_vec)
+            .next()
+    });
+    let (manifests, rest): (Vec<_>, Vec<_>) = heads.partition(|m| m.starts_with(b"WMNF"));
+    let wal = rest.into_iter().filter(|m| m.starts_with(b"WWAL"));
+    (manifests.last().cloned().unwrap_or_default(), wal.collect())
+}
+
+/// Only what an older release would misread gets the version that it refuses.
+#[tokio::test]
+async fn stores_with_kept_callsets_have_their_own_version() {
+    let dir = TempDir::new().unwrap();
+    let mut e = open(dir.path(), true).await;
+    e.ingest_callset(sub(1, subj(0, 1))).await.unwrap();
+    e.flush().await.unwrap();
+    let (manifest, wal) = magics(dir.path());
+    assert_eq!(manifest, b"WMNF\x02\0\0\0");
+    assert_eq!(wal, [b"WWAL\x02\0\0\0"]);
+
+    e.keep_callset(&sub(2, subj(0, 1))).await.unwrap();
+    e.flush().await.unwrap();
+    let (manifest, wal) = magics(dir.path());
+    assert_eq!(manifest, b"WMNF\x03\0\0\0");
+    assert!(wal.contains(&b"WWAL\x03\0\0\0".to_vec()));
+    assert_eq!(e.inspect_summary().set_aside_callsets, 1);
+
+    // Without such a callset and with a folded log, older releases can read it again.
+    e.purge_callset(warptile_core::CallsetId(2)).await.unwrap();
+    let (manifest, wal) = magics(dir.path());
+    assert_eq!(manifest, b"WMNF\x02\0\0\0");
+    assert!(wal.iter().all(|m| m == b"WWAL\x02\0\0\0"), "{wal:?}");
+    assert_eq!(ac(&open(dir.path(), true).await), 1);
+}

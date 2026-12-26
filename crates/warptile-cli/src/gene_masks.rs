@@ -50,6 +50,14 @@ fn number(text: &str) -> Result<f32, CoreError> {
 }
 
 impl Mask {
+    /// A mask that all effects pass.
+    pub fn everything(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            terms: vec![Vec::new()],
+        }
+    }
+
     /// Reads `NAME=TERM[,TERM...]`.
     ///
     /// # Errors
@@ -73,7 +81,7 @@ impl Mask {
         })
     }
 
-    /// Whether an effect passes; `value` gives the numbers of the allele, `NaN` if missing.
+    /// Whether an effect passes; `value` gives the numbers of the allele for the gene of the effect, `NaN` if missing.
     pub fn admits(&self, effect: &Effect, value: impl Fn(usize) -> f32) -> bool {
         let holds = |condition: &Condition| match condition {
             Condition::Impact(impact) => effect.impact == *impact,

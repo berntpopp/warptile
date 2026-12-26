@@ -22,9 +22,14 @@ pub struct AnnotateArgs {
     #[arg(long, default_value = "default", requires = "input")]
     pub name: String,
     /// Numeric fields to keep, such as `gnomADe_AF,CADD_PHRED`: of `CSQ`, `INFO`, or the table.
-    /// Transcripts that disagree give the largest number.
+    /// Transcripts of a gene that disagree give the largest number.
     #[arg(long, value_delimiter = ',', requires = "input")]
     pub fields: Vec<String>,
+    /// Text fields to keep, such as `CLIN_SIG,HGVSp`: of `CSQ`, `INFO`, or the table. Lists are
+    /// divided into their terms, and transcripts of a gene united. A `VCF` without `CSQ` and `ANN`,
+    /// such as that of `ClinVar`, needs only these fields in `INFO`.
+    #[arg(long, value_delimiter = ',', requires = "input")]
+    pub text_fields: Vec<String>,
     /// Use only transcripts that have a value in this field, such as `MANE_SELECT` or `CANONICAL`.
     #[arg(long, value_name = "FIELD", requires = "input")]
     pub transcripts_with: Option<String>,

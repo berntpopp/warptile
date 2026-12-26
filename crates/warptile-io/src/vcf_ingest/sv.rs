@@ -151,7 +151,7 @@ pub(super) fn build_symbolic_sv_allele(
     (anchor, payload, flags)
 }
 
-pub(super) fn compute_linear_allele_flags(
+pub(crate) fn compute_linear_allele_flags(
     pos_0based: u32,
     ref_bases: &[u8],
     alt_bases: &[u8],

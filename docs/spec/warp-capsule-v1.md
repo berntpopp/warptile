@@ -619,7 +619,7 @@ Every segment starts with the same header:
 
 | Offset | Size | Field | Description |
 | --- | --- | --- | --- |
-| `0` | `8` | `magic` | `WWAL\x02\x00\x00\x00`, or `WWAL\x01\x00\x00\x00` for V1 |
+| `0` | `8` | `magic` | `WWAL\x02\x00\x00\x00`, `WWAL\x01\x00\x00\x00` for V1, or `WWAL\x03\x00\x00\x00` for the layout of V2 with [records of kept callsets](callset-versions-v1.md) |
 | `8` | `8` | `segment_id` | Monotonic WAL segment identifier (`u64`) |
 | `16` | `8` | `first_lsn` | Lowest `WalEntry.lsn` in segment (`u64`, `0` if empty) |
 | `24` | `8` | `last_lsn` | Highest `WalEntry.lsn` in segment (`u64`, `0` if empty) |
@@ -631,8 +631,8 @@ Every segment starts with the same header:
 
 A `json_len` over 256 MiB or a `capsule_len` over 1 GiB is an error for writers
 and readers. On decode the `segment_crc32` (and in V1 every `entry_crc32`) is verified, and an
-entry with `lsn < first_lsn || lsn > last_lsn` is rejected. Both versions are
-read; only V2 is written.
+entry with `lsn < first_lsn || lsn > last_lsn` is rejected. All versions are
+read; V2 is written, or V3 if a record needs it.
 
 A capsule in a pack that is not sealed yet travels inline with its registration.
 When a registration fills the open pack, the pack is uploaded first and the same

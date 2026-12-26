@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 
 use crate::args::{ModalityArg, StoreAccessArgs};
+use crate::args_filter::FilterArgs;
 
 /// Arguments for `warptile prs` (multi-trait polygenic scores).
 ///
@@ -108,6 +109,12 @@ pub struct GwasArgs {
     /// Traits and covariates.
     #[command(flatten)]
     pub traits: TraitArgs,
+    /// Which alleles to test.
+    #[command(flatten)]
+    pub filter: FilterArgs,
+    /// Annotation whose fields `--where` can use (default: `default`).
+    #[arg(long, value_name = "NAME", requires = "expression")]
+    pub annotation: Option<String>,
     /// Optional contig name filter (e.g., `chr1`).
     #[arg(long)]
     pub contig: Option<String>,
@@ -140,6 +147,10 @@ pub struct GeneTestArgs {
     /// Traits and covariates.
     #[command(flatten)]
     pub traits: TraitArgs,
+    /// Which alleles to test. The expression is evaluated for each gene, and an allele is tested only
+    /// with the genes for which it holds. Without `--mask`, all of these are one mask, `where`.
+    #[command(flatten)]
+    pub filter: FilterArgs,
     /// Annotation with the genes and effects, see `warptile annotate --input`.
     #[arg(long, value_name = "NAME", default_value = "default")]
     pub annotation: String,
@@ -155,7 +166,7 @@ pub struct GeneTestArgs {
     #[arg(long, value_delimiter = ',', default_value = "0.01")]
     pub max_af: Vec<f64>,
     /// Leave out alleles whose number in this annotation field is larger, as `FIELD=LIMIT`, such as
-    /// `gnomADe_AF=0.001`. Alleles without a number count as rare.
+    /// `gnomADe_AF=0.001`. Alleles without a number for the gene count as rare.
     #[arg(long, value_name = "FIELD=LIMIT", value_delimiter = ',')]
     pub rare_in: Vec<String>,
     /// Leave out alleles for which a smaller part of the subjects, with `--case-control` of the cases

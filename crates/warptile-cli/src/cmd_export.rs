@@ -25,6 +25,7 @@ use crate::cmd_write::open_store_for_read;
 use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::output::{OutputFile, is_stdout};
+use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 
 /// Stated in every cohort genotype export.
@@ -46,6 +47,10 @@ const TILES_NOTE: &str = "tiles: one record per allele, only fields kept by the 
 pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreError> {
     check_options(args)?;
     let (mut engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
+    // Before the policy changes, so that the expression means the same as in `query`.
+    let annotation = args.annotation.as_deref();
+    let selected = SelectedAlleles::find(&args.filter, annotation, &engine, &mut meta)?;
+    let chosen = selected.as_ref();
     count_every_call(&mut engine);
     warn_about_basis(&engine, false);
     let cryptor: Option<&dyn EnvelopeCryptor> =
@@ -60,12 +65,20 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
         (ExportFormatArg::Vcf | ExportFormatArg::Bcf, Some(cid)) => {
             export_callset(&engine, &meta, cryptor, args, CallsetId(cid)).await
         }
-        (ExportFormatArg::Vcf | ExportFormatArg::Bcf, None) => export_cohort(&engine, &meta, args),
-        (ExportFormatArg::ArrowJson, _) => export_arrow_json(&engine, &meta, cryptor, args).await,
-        (ExportFormatArg::Pgen, _) => export_pgen(&engine, &meta, args),
-        (ExportFormatArg::Vrs, _) => export_vrs(&meta, args),
-        (ExportFormatArg::Vcz, _) => run_export_vcz(&engine, &meta, args),
+        (ExportFormatArg::Vcf | ExportFormatArg::Bcf, None) => {
+            export_cohort(&engine, &meta, args, chosen)
+        }
+        (ExportFormatArg::ArrowJson, _) => {
+            export_arrow_json(&engine, &meta, cryptor, args, chosen).await
+        }
+        (ExportFormatArg::Pgen, _) => export_pgen(&engine, &meta, args, chosen),
+        (ExportFormatArg::Vrs, _) => export_vrs(&meta, args, chosen),
+        (ExportFormatArg::Vcz, _) => run_export_vcz(&engine, &meta, args, chosen),
     }?;
+    if let Some(selected) = chosen {
+        let sites = select_sites(&meta, &args.regions, None)?;
+        selected.describe(&mut status, sites.iter().map(|s| &s.allele_uid));
+    }
     state_basis(&engine, &mut status);
     Ok(status)
 }
@@ -77,6 +90,13 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
     let arrow = format == ExportFormatArg::ArrowJson;
     let vcz = format == ExportFormatArg::Vcz;
     let vrs = format == ExportFormatArg::Vrs;
+    if args.callset_id.is_some() && args.filter.expression.is_some() {
+        return Err(CoreError::Codec(
+            "--where selects alleles of a cohort export; use --samples instead of --callset-id for \
+             one sample"
+                .to_owned(),
+        ));
+    }
     let ignored = [
         ("--callset-id", args.callset_id.is_some(), vcf || arrow),
         ("--sites-only", args.sites_only, vcf),
@@ -204,7 +224,7 @@ fn export_callset_from_tiles(
             subject.0
         )));
     }
-    let mut scope = CohortScope::resolve(engine, meta, args)?;
+    let mut scope = CohortScope::resolve(engine, meta, args, None)?;
     scope.samples.retain(|s| s.subject == subject);
     if scope.samples.is_empty() {
         return Err(CoreError::NotFound(format!(
@@ -224,12 +244,13 @@ fn export_cohort(
     engine: &WarptileEngine,
     meta: &StoreMeta,
     args: &ExportArgs,
+    selected: Option<&SelectedAlleles>,
 ) -> Result<serde_json::Value, CoreError> {
     write_cohort(
         engine,
         meta,
         args,
-        &CohortScope::resolve(engine, meta, args)?,
+        &CohortScope::resolve(engine, meta, args, selected)?,
     )
 }
 
@@ -288,6 +309,7 @@ async fn export_arrow_json(
     meta: &StoreMeta,
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &ExportArgs,
+    selected: Option<&SelectedAlleles>,
 ) -> Result<serde_json::Value, CoreError> {
     let ann_table = meta.load_merged_annotations()?;
     let ann_opt = (!ann_table.is_empty()).then_some(&ann_table);
@@ -316,10 +338,11 @@ async fn export_arrow_json(
         let data = WarpCapsuleReader::open(&bytes, cryptor)?.read_all()?;
         project_capsule_to_record_batch(&data, &meta.contigs, ann_opt, &config)?
     } else {
-        let rows: Vec<(CohortVariantSite, LocusQueryResult)> = select_sites(meta, &args.regions)?
-            .par_iter()
-            .map(|site| Ok((site.clone(), engine.query_locus_an(&site_query(site))?)))
-            .collect::<Result<_, CoreError>>()?;
+        let rows: Vec<(CohortVariantSite, LocusQueryResult)> =
+            select_sites(meta, &args.regions, selected)?
+                .par_iter()
+                .map(|site| Ok((site.clone(), engine.query_locus_an(&site_query(site))?)))
+                .collect::<Result<_, CoreError>>()?;
         project_locus_results_to_record_batch(&rows, &meta.contigs, ann_opt, &config)?
     };
     let mut out = OutputFile::create(&args.output)?;
@@ -351,8 +374,9 @@ fn export_pgen(
     engine: &WarptileEngine,
     meta: &StoreMeta,
     args: &ExportArgs,
+    selected: Option<&SelectedAlleles>,
 ) -> Result<serde_json::Value, CoreError> {
-    let scope = CohortScope::resolve(engine, meta, args)?;
+    let scope = CohortScope::resolve(engine, meta, args, selected)?;
     let sample_ct = u32::try_from(scope.samples.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "PGEN sample count (u32)",
     })?;

@@ -211,7 +211,16 @@ async fn assert_stripes_and_callsets(
                     meta.subject
                 );
             }
-            CallsetStatus::Active | CallsetStatus::Replaced { .. } | CallsetStatus::Deleted => {
+            CallsetStatus::Deleted if meta.purged => {
+                engine
+                    .read_callset_capsule(cid)
+                    .await
+                    .expect_err("the capsule of a purged callset must be gone");
+            }
+            CallsetStatus::Active
+            | CallsetStatus::Kept
+            | CallsetStatus::Replaced { .. }
+            | CallsetStatus::Deleted => {
                 let bytes = engine.read_callset_capsule(cid).await.unwrap_or_else(|e| {
                     panic!("[{step_ctx}] read_callset_capsule({}) failed: {e:?}", cid.0)
                 });

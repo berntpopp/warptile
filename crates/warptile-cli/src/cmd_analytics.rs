@@ -6,8 +6,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::json;
-use warptile_catalog::{BatchPrsOutput, GwasRegion, PrsOptions};
-use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
+use warptile_catalog::{BatchPrsOutput, GwasRegion, PrsOptions, allele_linear_locus};
+use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::analytics_input::parse_prs_weights_tsv;
 use crate::args_analytics::{GwasArgs, GwasFormatArg, PrsArgs};
@@ -15,6 +15,7 @@ use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::gwas_table::{Layout, test_region};
+use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 use crate::traits::Traits;
 
@@ -87,6 +88,8 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
                 .ok_or_else(|| CoreError::NotFound(format!("contig {name}")))
         })
         .transpose()?;
+    let annotation = args.annotation.as_deref();
+    let selected = SelectedAlleles::find(&args.filter, annotation, &engine, &mut meta)?;
     let modality = args.modality.map(ModalitySlot::from);
     let mut traits = Traits::load(&args.traits, &engine, &mut meta, modality)?;
     let region = GwasRegion {
@@ -124,12 +127,18 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         &engine,
         &mut meta,
         &plan,
-        region,
+        (region, selected.as_ref()),
         &traits.names,
         args.out.as_deref(),
         layout,
     )?;
     let mut result = json!({ "sites": output.sites });
+    if let Some(selected) = &selected {
+        let is_here = |uid: &&AlleleUid| {
+            allele_linear_locus(uid).is_some_and(|(contig, pos, _)| region.contains(contig, pos))
+        };
+        selected.describe(&mut result, selected.alleles().filter(is_here));
+    }
     if layout == Layout::Ssf {
         set(&mut result, "alleles_in_gwas_ssf", json!(output.written));
     }

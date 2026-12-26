@@ -1,0 +1,366 @@
+//! Checks the parts of an expression that count samples.
+
+use super::check::{Checker, GENOTYPE_FIELDS, is_genotype_field};
+use super::error::{FilterError, Problem};
+use super::evaluate::SampleTest;
+use super::genotype::{Class, Condition, GQ_LIMITS, GenotypeCondition};
+use super::prune::whole;
+use super::schema::{AttributeKind, AttributeTest, AttributeValue, DepthLevels, Group, GroupFacts};
+use super::syntax::{Expr, GroupName, Name, Node, Op, Operand, Samples, Value};
+
+/// The attribute that makes cases and controls.
+const STATUS: &str = "status";
+
+impl Checker<'_> {
+    /// Gives the index of the test, which others with the same meaning share.
+    pub(super) fn samples(&mut self, samples: &Samples) -> Result<usize, FilterError> {
+        let (at, group) = self.group(&samples.group)?;
+        let facts = self.facts(at, &group, None)?;
+        if facts.samples == 0 {
+            return self.fail(Problem::new(
+                at,
+                format!("the group {group} has no samples"),
+            ));
+        }
+        let technology = samples.technology.as_ref();
+        let technology = technology.map(|value| self.technology(value, &group));
+        let technology = technology.transpose()?;
+        let expr = &samples.genotype;
+        let condition = self.genotype(expr, &group, &facts)?;
+        if condition.asks_depth() && facts.depth == DepthLevels::NoData {
+            let message = format!("no sample of the group {group} has coverage data");
+            return self.fail(Problem::new(expr.at, message).help("warptile coverage adds it"));
+        }
+        let Some(condition) = GenotypeCondition::new(&condition) else {
+            let message = "this needs gq or pass of samples without the allele, which have none";
+            let help = format!("restrict it to carriers: carrier and ({expr})");
+            return self.fail(Problem::new(expr.at, message).help(help));
+        };
+        let test = SampleTest {
+            group,
+            condition,
+            technology,
+        };
+        if let Some(index) = self.tests.iter().position(|known| *known == test) {
+            return Ok(index);
+        }
+        self.tests.push(test);
+        Ok(self.tests.len() - 1)
+    }
+
+    fn facts(
+        &self,
+        at: usize,
+        group: &Group,
+        technology: Option<&str>,
+    ) -> Result<GroupFacts, FilterError> {
+        let facts = (self.sources.group)(group, technology);
+        facts.or_else(|why| self.fail(Problem::new(at, why)))
+    }
+
+    fn technology(&self, value: &Value, group: &Group) -> Result<String, FilterError> {
+        let known = self.schema.technologies;
+        if !known.contains(&value.text) {
+            let message = format!("the store has no technology {:?}", value.text);
+            let names = known.iter().map(String::as_str);
+            return self.fail(Problem::new(value.at, message).nearest(&value.text, names));
+        }
+        let facts = self.facts(value.at, group, Some(&value.text))?;
+        if facts.samples == 0 {
+            let message = format!("no sample of the group {group} has {}", value.text);
+            return self.fail(Problem::new(value.at, message));
+        }
+        Ok(value.text.clone())
+    }
+
+    fn group(&mut self, group: &GroupName) -> Result<(usize, Group), FilterError> {
+        match group {
+            GroupName::Word(name) => Ok((name.at, self.named_group(name)?)),
+            GroupName::Sample(name) => {
+                if self.schema.samples.contains(&name.text) {
+                    return Ok((name.at, Group::Sample(name.text.clone())));
+                }
+                let problem = Problem::new(name.at, format!("no sample {:?}", name.text));
+                let is_group = matches!(name.text.as_str(), "everyone" | "cases" | "controls")
+                    || self.schema.groups.contains(&name.text);
+                self.fail(if is_group {
+                    problem.help("the name of a group has no quotes")
+                } else {
+                    let names = self.schema.samples.iter().map(String::as_str);
+                    problem.nearest(&name.text, names)
+                })
+            }
+            GroupName::Test(test) => Ok((test.at, Group::Attribute(self.attribute_test(test)?))),
+        }
+    }
+
+    fn named_group(&self, name: &Name) -> Result<Group, FilterError> {
+        let given = self.schema.groups.contains(&name.text);
+        let fixed = match name.text.as_str() {
+            "everyone" => Some(Group::Everyone),
+            "cases" => Some(Group::Cases),
+            "controls" => Some(Group::Controls),
+            _ => None,
+        };
+        match fixed {
+            Some(_) if given => {
+                let message = format!("--group cannot give {name} another meaning");
+                self.fail(Problem::new(name.at, message))
+            }
+            Some(Group::Cases | Group::Controls)
+                if !self.schema.attributes.iter().any(|a| a == STATUS) =>
+            {
+                let message = format!("{name} need the attribute \"{STATUS}\" of the samples");
+                self.fail(Problem::new(name.at, message))
+            }
+            Some(group) => Ok(group),
+            None if given => Ok(Group::Named(name.text.clone())),
+            None => {
+                let problem = Problem::new(name.at, format!("unknown group {:?}", name.text));
+                if self.schema.samples.contains(&name.text) {
+                    return self.fail(problem.help("the name of a sample needs quotes"));
+                }
+                if self.schema.attributes.contains(&name.text) {
+                    let help = format!("compare the attribute, such as {name} == VALUE");
+                    return self.fail(problem.help(help));
+                }
+                let fixed = ["everyone", "cases", "controls"];
+                let known = self.schema.groups.iter().map(String::as_str).chain(fixed);
+                self.fail(problem.nearest(&name.text, known))
+            }
+        }
+    }
+
+    pub(super) fn attribute(&self, name: &Name) -> Result<String, FilterError> {
+        if self.schema.attributes.contains(&name.text) {
+            return Ok(name.text.clone());
+        }
+        let message = format!("the sample table has no attribute {:?}", name.text);
+        let known = self.schema.attributes.iter().map(String::as_str);
+        self.fail(Problem::new(name.at, message).nearest(&name.text, known))
+    }
+
+    fn attribute_values(&self, values: &[Value]) -> Vec<AttributeValue> {
+        let values = values.iter().map(|value| AttributeValue {
+            text: value.text.clone(),
+            number: self.number(value).ok(),
+        });
+        values.collect()
+    }
+
+    pub(super) fn attribute_test(&mut self, test: &Expr) -> Result<AttributeTest, FilterError> {
+        let (attribute, kind) = match &test.node {
+            Node::Compare(Operand::Field(name), op, value) => {
+                let attribute = self.attribute(name)?;
+                let kind = if matches!(op, Op::Equal | Op::NotEqual) {
+                    AttributeKind::Among {
+                        values: self.attribute_values(std::slice::from_ref(value)),
+                        negated: *op == Op::NotEqual,
+                    }
+                } else {
+                    AttributeKind::Order(vec![(*op, self.number(value)?)])
+                };
+                (attribute, kind)
+            }
+            Node::Between(low, first, name, second, high) => {
+                let attribute = self.attribute(name)?;
+                let low = (first.mirrored(), self.number(low)?);
+                let high = (*second, self.number(high)?);
+                (attribute, AttributeKind::Order(vec![low, high]))
+            }
+            Node::In {
+                field,
+                negated,
+                list,
+            } => {
+                let attribute = self.attribute(field)?;
+                let values = self.list(list)?;
+                let kind = AttributeKind::Among {
+                    values: self.attribute_values(&values),
+                    negated: *negated,
+                };
+                (attribute, kind)
+            }
+            _ => {
+                let message = "a group is a name or a comparison on an attribute";
+                return self.fail(Problem::new(test.at, message));
+            }
+        };
+        Ok(AttributeTest {
+            attribute,
+            text: test.to_string(),
+            kind,
+        })
+    }
+
+    fn genotype(
+        &mut self,
+        expr: &Expr,
+        group: &Group,
+        facts: &GroupFacts,
+    ) -> Result<Condition, FilterError> {
+        self.deeper(expr.at, |checker| {
+            let all = |checker: &mut Self, parts: &[Expr]| {
+                let parts = parts.iter().map(|p| checker.genotype(p, group, facts));
+                parts.collect::<Result<Vec<_>, _>>()
+            };
+            match &expr.node {
+                Node::Or(parts) => Ok(Condition::Or(all(checker, parts)?)),
+                Node::And(parts) => Ok(Condition::And(all(checker, parts)?)),
+                Node::Not(part) => {
+                    let part = checker.genotype(part, group, facts)?;
+                    Ok(Condition::Not(Box::new(part)))
+                }
+                Node::Word(word) => checker.genotype_word(expr.at, word, group, facts),
+                Node::Compare(Operand::Field(name), op, value) => {
+                    checker.quality(name, *op, value, group, facts)
+                }
+                Node::Between(low, first, name, second, high) => {
+                    let low = checker.quality(name, first.mirrored(), low, group, facts)?;
+                    let high = checker.quality(name, *second, high, group, facts)?;
+                    Ok(Condition::And(vec![low, high]))
+                }
+                Node::Rare(name, limit) => {
+                    let below = checker.quality(name, Op::Below, limit, group, facts)?;
+                    Ok(Condition::Or(vec![below, checker.no_quality(name)?]))
+                }
+                Node::Missing(name) => checker.no_quality(name),
+                Node::In { field, .. } => match field.text.as_str() {
+                    "gq" => checker.fail(inexact_gq(field.at)),
+                    "depth" => checker.fail(inexact_depth(field.at)),
+                    _ => checker.fail(not_compared(field)),
+                },
+                _ => {
+                    let message = "a condition on genotypes cannot count samples or use regions";
+                    checker.fail(Problem::new(expr.at, message))
+                }
+            }
+        })
+    }
+
+    fn genotype_word(
+        &mut self,
+        at: usize,
+        word: &str,
+        group: &Group,
+        facts: &GroupFacts,
+    ) -> Result<Condition, FilterError> {
+        let classes: &'static [Class] = match word {
+            "carrier" => &[Class::Het, Class::Hom],
+            "het" => &[Class::Het],
+            "hom" => &[Class::Hom],
+            "noncarrier" => &[Class::NonCarrier],
+            "called" => &[Class::Het, Class::Hom, Class::NonCarrier],
+            "nocall" => &[Class::NoCall],
+            "pass" => return Ok(Condition::Pass),
+            "gq" | "depth" => {
+                let message = format!("{word} needs a comparison such as {word} >= 20");
+                return self.fail(Problem::new(at, message));
+            }
+            _ => {
+                let Some(definition) = self.definitions.get(word) else {
+                    return self.fail(self.unknown_genotype_field(at, word));
+                };
+                return self.within(definition, |checker, expr| {
+                    checker.genotype(expr, group, facts)
+                });
+            }
+        };
+        Ok(Condition::Class(classes))
+    }
+
+    fn unknown_genotype_field(&self, at: usize, word: &str) -> Problem {
+        let message = format!("unknown genotype field or definition {word:?}");
+        let defined = self.definitions.keys().map(String::as_str);
+        let known = GENOTYPE_FIELDS.into_iter().chain(["depth"]).chain(defined);
+        Problem::new(at, message).nearest(word, known)
+    }
+
+    /// A comparison of `gq` or `depth` with a limit at which it is exact.
+    fn quality(
+        &self,
+        name: &Name,
+        op: Op,
+        value: &Value,
+        group: &Group,
+        facts: &GroupFacts,
+    ) -> Result<Condition, FilterError> {
+        match name.text.as_str() {
+            "gq" => {
+                let limit = self.number(value)?;
+                let mut limits = GQ_LIMITS.into_iter();
+                let limit = limits.find(|l| f64::from(*l).total_cmp(&limit).is_eq());
+                let at_least = limit.map(Condition::GqAtLeast);
+                match (op, at_least) {
+                    (Op::AtLeast, Some(condition)) => Ok(condition),
+                    (Op::Below, Some(condition)) => Ok(Condition::Not(Box::new(condition))),
+                    _ => self.fail(inexact_gq(value.at)),
+                }
+            }
+            "depth" => {
+                let limit = self.number(value)?;
+                if op != Op::AtLeast {
+                    return self.fail(inexact_depth(name.at));
+                }
+                let level = whole(limit).and_then(|limit| u32::try_from(limit).ok());
+                let stored = |level: &u32| match &facts.depth {
+                    // The caller reports this for the condition as a whole.
+                    DepthLevels::NoData | DepthLevels::Every => true,
+                    DepthLevels::Stored(levels) => levels.contains(level),
+                };
+                match level.filter(stored) {
+                    Some(level) => Ok(Condition::DepthAtLeast(level)),
+                    None => self.fail(no_level(value, group, facts)),
+                }
+            }
+            _ => self.fail(self.not_quality(name)),
+        }
+    }
+
+    fn no_quality(&self, name: &Name) -> Result<Condition, FilterError> {
+        match name.text.as_str() {
+            "gq" => Ok(Condition::GqMissing),
+            "depth" => Ok(Condition::DepthMissing),
+            _ => self.fail(self.not_quality(name)),
+        }
+    }
+
+    fn not_quality(&self, name: &Name) -> Problem {
+        if is_genotype_field(&name.text) {
+            return not_compared(name);
+        }
+        self.unknown_genotype_field(name.at, &name.text)
+    }
+}
+
+fn no_level(value: &Value, group: &Group, facts: &GroupFacts) -> Problem {
+    let message = format!("depth {value} is not a level stored for all of the group {group}");
+    let problem = Problem::new(value.at, message);
+    match &facts.depth {
+        DepthLevels::Stored(levels) if !levels.is_empty() => {
+            let levels: Vec<String> = levels.iter().map(ToString::to_string).collect();
+            problem.help(format!("levels are {}", levels.join(", ")))
+        }
+        _ => problem,
+    }
+}
+
+fn not_compared(name: &Name) -> Problem {
+    let message = format!("{name} is not compared, but used as a word");
+    Problem::new(name.at, message)
+}
+
+fn inexact_gq(at: usize) -> Problem {
+    let limits: Vec<String> = GQ_LIMITS.iter().map(ToString::to_string).collect();
+    let message = "gq is stored rounded, so that this comparison would not be exact";
+    let help = format!(
+        "exact are gq >= L and gq < L with L in {}",
+        limits.join(", ")
+    );
+    Problem::new(at, message).help(help)
+}
+
+fn inexact_depth(at: usize) -> Problem {
+    Problem::new(at, "only depth >= LEVEL is known, no other comparison")
+        .help("not (depth >= LEVEL) asks for less")
+}

@@ -1,0 +1,159 @@
+//! Conditions on genotypes and the samples they count.
+
+use super::*;
+
+fn condition(text: &str) -> GenotypeCondition {
+    let filter = compile(&format!("any(everyone, {text})"));
+    filter.sample_tests()[0].condition.clone()
+}
+
+fn truth(text: &str) -> (bool, bool, bool, bool) {
+    let condition = condition(text);
+    assert!(!condition.uses_gq() && !condition.uses_pass());
+    let (gq, pass) = (None, false);
+    let holds = |genotype| condition.holds(genotype, None);
+    (
+        holds(Genotype::Het { gq, pass }),
+        holds(Genotype::Hom { gq, pass }),
+        holds(Genotype::NonCarrier),
+        holds(Genotype::NoCall),
+    )
+}
+
+#[test]
+fn fields_hold_for_their_classes() {
+    assert_eq!(truth("carrier"), (true, true, false, false));
+    assert_eq!(truth("het"), (true, false, false, false));
+    assert_eq!(truth("hom"), (false, true, false, false));
+    assert_eq!(truth("noncarrier"), (false, false, true, false));
+    assert_eq!(truth("called"), (true, true, true, false));
+    assert_eq!(truth("nocall"), (false, false, false, true));
+    assert_eq!(truth("not het"), (false, true, true, true));
+    assert_eq!(truth("het or nocall"), (true, false, false, true));
+    // Without a copy of the locus nothing holds.
+    assert!(!condition("not carrier").holds(Genotype::NoCopy, None));
+}
+
+#[test]
+fn quality_and_filter_belong_to_carriers() {
+    let het = |gq, pass| Genotype::Het { gq, pass };
+    let hom = |gq, pass| Genotype::Hom { gq, pass };
+    let good = condition("carrier and 20 <= gq < 40 and pass");
+    assert!(good.uses_gq() && good.uses_pass());
+    assert!(good.holds(het(Some(20), true), None) && good.holds(hom(Some(39), true), None));
+    for (gq, pass) in [
+        (Some(19), true),
+        (Some(40), true),
+        (Some(20), false),
+        (None, true),
+    ] {
+        assert!(!good.holds(het(gq, pass), None));
+    }
+    assert!(!good.holds(Genotype::NonCarrier, None) && !good.holds(Genotype::NoCall, None));
+    // A missing quality is neither below nor above a limit.
+    assert!(!condition("carrier and not (gq < 20)").holds(het(None, true), None));
+    assert!(condition("carrier and missing(gq)").holds(het(None, true), None));
+    assert!(condition("carrier and rare(gq, 20)").holds(het(None, true), None));
+    let mixed = condition("hom or het and gq >= 30 or noncarrier");
+    assert!(mixed.holds(hom(None, false), None) && mixed.holds(Genotype::NonCarrier, None));
+    assert!(!mixed.holds(het(Some(29), true), None));
+    assert!(mixed.uses_gq() && !mixed.uses_pass());
+}
+
+#[test]
+fn depth_is_known_for_all_samples_with_coverage() {
+    let deep = condition("noncarrier and depth >= 20");
+    assert_eq!(deep.levels(), [20]);
+    assert!(deep.uses_depth());
+    assert!(deep.holds(Genotype::NonCarrier, Some(1)));
+    assert!(!deep.holds(Genotype::NonCarrier, Some(0)));
+    assert!(!deep.holds(Genotype::NonCarrier, None));
+    assert!(deep.holds(Genotype::NonCarrier, Some(1)));
+    // Neither is known without coverage.
+    let shallow = condition("not depth >= 20");
+    assert!(shallow.holds(Genotype::NoCall, Some(0)) && !shallow.holds(Genotype::NoCall, None));
+    let either = condition("carrier or depth >= 30 or depth >= 10");
+    assert_eq!(either.levels(), [10]);
+    // Coverage belongs to the person: no control with this technology has any, but another has.
+    assert_eq!(
+        compile("any(controls, depth >= 20, srs-wes)")
+            .sample_tests()
+            .len(),
+        1
+    );
+    assert!(condition("missing(depth)").holds(Genotype::NoCall, None));
+    let between = condition("depth >= 10 and not depth >= 30");
+    assert_eq!(between.levels(), [10, 30]);
+    let holds = [0, 1, 2].map(|reached| between.holds(Genotype::NoCall, Some(reached)));
+    assert_eq!(holds, [false, true, false]);
+}
+
+#[test]
+fn equal_tests_are_counted_once() {
+    let filter = compile(
+        "any(cases, carrier) and count(cases, het or hom) < 3 and none(cases, carrier) \
+         and all(cases, carrier, srs-wgs) and any(controls, carrier)",
+    );
+    let tests = filter.sample_tests();
+    assert_eq!(tests.len(), 3);
+    assert_eq!(tests[1].technology.as_deref(), Some("srs-wgs"));
+    assert_eq!(tests[2].group, Group::Controls);
+}
+
+#[test]
+fn counts_decide_what_they_leave_open() {
+    let count = |holds, with_locus| [SampleCount { holds, with_locus }];
+    let site = Site::new();
+    let truth = |text: &str, counts: Option<[SampleCount; 1]>| {
+        let counts = counts.as_ref().map(<[SampleCount; 1]>::as_slice);
+        compile(text).evaluate(&site, None, counts)
+    };
+    for (text, counts, expected) in [
+        ("count(everyone, het) >= 2", count(2, 6), Outcomes::TRUE),
+        ("count(everyone, het) >= 2", count(1, 6), Outcomes::FALSE),
+        ("any(everyone, het)", count(0, 0), Outcomes::FALSE),
+        ("none(everyone, het)", count(0, 0), Outcomes::TRUE),
+        ("all(everyone, het)", count(3, 3), Outcomes::TRUE),
+        ("all(everyone, het)", count(2, 3), Outcomes::FALSE),
+        ("all(everyone, het)", count(0, 0), Outcomes::UNKNOWN),
+        ("frac(everyone, het) >= 0.9", count(9, 10), Outcomes::TRUE),
+        ("frac(everyone, het) < 0.9", count(0, 0), Outcomes::UNKNOWN),
+    ] {
+        assert_eq!(truth(text, Some(counts)), expected, "{text}");
+        assert!(!truth(text, None).is_decided(), "{text}");
+    }
+    assert_eq!(
+        truth("pos == 1 and any(everyone, het)", None),
+        Outcomes::FALSE
+    );
+    assert_eq!(
+        truth("pos == 100 or any(everyone, het)", None),
+        Outcomes::TRUE
+    );
+    let open = truth("missing(pos) or af < 2 and any(everyone, het)", None);
+    assert_eq!(open, Outcomes::TRUE_OR_FALSE);
+    // Not decided, but never selected.
+    let lost = truth("`odd field` > 1 and any(everyone, het)", None);
+    assert!(!lost.is_decided() && !lost.can_be_true());
+}
+
+#[test]
+fn groups_come_from_attributes() {
+    let names = |group: &str| {
+        let filter = compile(&format!("any({group}, het)"));
+        let members = members(&filter.sample_tests()[0].group);
+        members.iter().map(|i| PEOPLE[*i].name).collect::<Vec<_>>()
+    };
+    assert_eq!(names("everyone").len(), 6);
+    assert_eq!(names("cases"), ["P1", "P 4"]);
+    assert_eq!(names("\"P 4\""), ["P 4"]);
+    assert_eq!(names("family"), ["P1", "P2", "P3"]);
+    assert_eq!(names("batch == 3"), ["P1", "P2", "6"]);
+    assert_eq!(names("batch == \"3\""), ["P1", "6"]);
+    // A sample without the attribute is in neither group.
+    assert_eq!(names("batch != 3"), ["P3", "P5"]);
+    assert_eq!(names("batch in (x, 4)"), ["P3", "P5"]);
+    assert_eq!(names("batch not in (x, 4)"), ["P1", "P2", "6"]);
+    assert_eq!(names("40 <= age < 60"), ["P1", "P2"]);
+    assert_eq!(names("age < 40"), ["P5"]);
+}

@@ -1,0 +1,118 @@
+# Expressions that must be refused before any data is read. The options are those of expressions.txt;
+# `;; reason` says why.
+
+af < 0.01 && ac > 1 ;; reason && has other meanings elsewhere, write and
+af < 0.01 || ac > 1 ;; reason || has other meanings elsewhere, write or
+af < 0.01 & ac > 1 ;; reason & is refused, write and
+af < 0.01 | ac > 1 ;; reason | is refused, write or
+!missing(af) ;; reason ! is refused, write not
+gene = PKD1 ;; reason = is refused, write ==
+af < 0.01 AND ac > 1 ;; reason words of the language are lower case
+AF < 0.01 ;; reason unknown field, af is near
+gen == PKD1 ;; reason unknown field, gene is near
+CADD > 20 ;; reason unknown field, CADD_PHRED is near
+impact == SEVERE ;; reason not a value of impact
+impact == high ;; reason the values of impact are upper case
+impact in (HIGH, MEDIUM) ;; reason a list with a value that impact does not have
+lof == OS ;; reason not a value of lof
+type == indel ;; reason not a value of type
+effect == missense ;; reason not a Sequence Ontology term, missense_variant is near ;; unclear effect-names
+impact > 3 ;; reason impact is compared with its values, not with numbers
+af < low ;; reason af needs a number
+pos == PKD1 ;; reason pos needs a number
+CADD_PHRED >= high ;; reason a numeric field of the annotation needs a number
+gene > PKD1 ;; reason text has no order
+effect >= missense_variant ;; reason a set has no order
+type < snv ;; reason a fixed list without an order
+CLIN_SIG > benign ;; reason a set has no order
+0.001 <= af > 0.01 ;; reason a chain in two directions
+0.01 > af <= 0.5 ;; reason a chain in two directions
+0.01 == af == 0.01 ;; reason a chain needs a direction
+0.01 > af ;; reason a value first is only allowed in a chain
+af < 0.1 < 0.2 ;; reason a chain begins with a value
+af ;; reason a field alone is not a condition
+missing(af ;; reason a parenthesis is not closed
+(af < 0.01 ;; reason a parenthesis is not closed
+af < 0.01) ;; reason a parenthesis that was not opened
+af < ;; reason no value
+< 0.01 ;; reason no field
+af < 0.01 ac > 1 ;; reason and or or is missing
+not not af < 0.01 ;; reason not takes a primary
+and af < 0.01 ;; reason begins with and
+gene in () ;; reason an empty list
+gene in PKD1 ;; reason in needs a list
+gene in (PKD1 PKD2) ;; reason a comma is missing
+gene in @empty.txt ;; reason a list without values
+gene in @no_such_file.txt ;; reason the file does not exist
+gene == "PKD1 ;; reason text is not closed
+missing(no_field) ;; reason unknown field
+missing(count(cases, het)) ;; reason missing takes a field
+rare(gene, 0.01) ;; reason rare needs a numeric field
+rare(gnomADe_AF) ;; reason rare needs a limit
+rare(gnomADe_AF, low) ;; reason the limit is a number
+unknown_word and af < 0.1 ;; reason neither a flag nor a definition
+carrier ;; reason a genotype field needs samples
+gq >= 20 ;; reason a genotype field needs samples
+count(cases, het) ;; reason a count needs a comparison
+frac(cases, het) ;; reason a fraction needs a comparison
+count(cases, het) >= many ;; reason a count is compared with a number
+any(cases, het) >= 1 ;; reason any is already a condition
+count(cases) > 1 ;; reason the genotype condition is missing
+count(het) > 1 ;; reason the group is missing
+any(patients, het) ;; reason unknown group
+any("S99", het) ;; reason unknown sample
+any(S01, het) ;; reason a sample needs quotes
+count(colour == red, het) > 1 ;; reason unknown attribute
+count(batch == 99, het) >= 0 ;; reason an empty group
+any(nobody, het) ;; reason an empty group ;; group nobody=batch == 1 and batch == 2
+count(kit > v6, het) > 1 ;; reason a text attribute has no order
+count(batch == b3, het) > 1 ;; reason a numeric attribute needs a number ;; unclear attributes
+count(cases, af < 0.1) > 1 ;; reason a site field inside a genotype condition
+count(cases, impact == HIGH) > 1 ;; reason an annotation field inside a genotype condition
+any(cases, any(controls, het)) ;; reason calls do not nest
+
+# Values that are stored for carriers only
+any(cases, noncarrier and gq >= 20) ;; reason gq is known for carriers only
+any(cases, not (gq < 20)) ;; reason gq is known for carriers only
+any(cases, gq >= 20) ;; reason gq is known for carriers only ;; unclear quality-alone
+any(cases, pass) ;; reason pass is known for carriers only ;; unclear quality-alone
+any(cases, not pass) ;; reason pass is known for carriers only
+any(cases, called and pass) ;; reason pass is known for carriers only
+any(cases, carrier or gq >= 20) ;; reason gq is known for carriers only
+any(cases, carrier and gq >= 18) ;; reason 18 is not a level that is exact
+any(cases, carrier and gq >= 99) ;; reason 99 is not a level that is exact in old stores
+any(cases, carrier and gq > 20) ;; reason only >= and < are exact
+any(cases, carrier and gq <= 20) ;; reason only >= and < are exact
+any(cases, carrier and gq == 20) ;; reason only >= and < are exact
+any(cases, carrier and 20 < gq < 40) ;; reason only >= and < are exact
+
+# Coverage, technologies and regions
+any("S01", depth < 20) ;; reason depth is compared with >= only
+any("S01", depth == 20) ;; reason depth is compared with >= only
+any("S01", depth > 10) ;; reason depth is compared with >= only
+any("S01", depth >= 15) ;; reason the level 15 is not stored
+count(everyone, depth >= 20) > 3 ;; reason one sample of the group has only the level 10
+any("S40", depth >= 10) ;; reason no sample of the group has coverage
+any(cases, noncarrier and gq >= 20 and depth >= 10) ;; reason gq is known for carriers only
+any(cases, carrier, wgs) ;; reason unknown technology, srs-wgs is near
+any(cases, carrier, ont-wgs) ;; reason no sample of the group has this technology
+any("EX-1", carrier, srs-wgs) ;; reason this sample has no such callset
+any("S01", carrier, srs-wes) ;; reason this sample has no such callset
+any(cases, carrier, srs-wgs, srs-wes) ;; reason too many arguments
+in_bed(exome_v9) ;; reason unknown region set, exome_v8 is near
+in_bed(@no_such_file.bed) ;; reason the file does not exist
+in_bed(exome_v8, wide) ;; reason the padding is a number
+in_bed(exome_v8, -20) ;; reason the padding is not negative
+in_bed() ;; reason no regions
+in_bed(exome_v8) == 1 ;; reason in_bed is already a condition
+
+# Groups and definitions
+harmful and af < 0.1 ;; reason a definition that refers to itself ;; define harmful=impact == HIGH or harmful
+first ;; reason definitions that refer to each other ;; define first=second or af < 0.1 ;; define second=not first
+af < 0.1 ;; reason a definition with the name of a field ;; define af=ac < 3
+af < 0.1 ;; reason a definition with the name of a field ;; define impact=ac < 3
+broken ;; reason an error inside a definition ;; define broken=af << 0.1
+common == 1 ;; reason a definition is a condition ;; define common=af > 0.1
+any(cases, common) ;; reason a site condition as a genotype ;; define common=af > 0.1
+solid ;; reason a genotype condition as a site condition ;; define solid=carrier and gq >= 20
+any(old, het) ;; reason unknown attribute in a group ;; group old=age > 60

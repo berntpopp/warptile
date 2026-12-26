@@ -14,6 +14,7 @@ use warptile_core::{
 use warptile_io::{CohortVariantSite, ContigRegistry};
 
 use crate::args_export::ExportArgs;
+use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 
 /// Genotype cells held in memory per batch (6 bytes each).
@@ -76,6 +77,7 @@ impl<'a> CohortScope<'a> {
         engine: &WarptileEngine,
         meta: &'a StoreMeta,
         args: &ExportArgs,
+        selected: Option<&SelectedAlleles>,
     ) -> Result<Self, CoreError> {
         let mut samples: Vec<ScopeSample> =
             active_subjects(engine, Some(PartitionKind::GermlineDiploid))
@@ -100,7 +102,7 @@ impl<'a> CohortScope<'a> {
         }
         Ok(Self {
             samples,
-            sites: select_sites(meta, &args.regions)?,
+            sites: select_sites(meta, &args.regions, selected)?,
         })
     }
 
@@ -178,15 +180,17 @@ fn select_samples(
     Ok(out)
 }
 
-/// Selects the indexed sites overlapping `regions` (all sites when empty).
+/// Selects the indexed sites overlapping `regions` (all sites when empty), and of those only the
+/// `selected` ones if given.
 ///
 /// # Errors
 /// Returns [`CoreError::NotFound`] or [`CoreError::Codec`] for an unknown contig or bad syntax.
 pub fn select_sites<'a>(
     meta: &'a StoreMeta,
     regions: &[String],
+    selected: Option<&SelectedAlleles>,
 ) -> Result<Cow<'a, [CohortVariantSite]>, CoreError> {
-    if regions.is_empty() {
+    if regions.is_empty() && selected.is_none() {
         return Ok(Cow::Borrowed(meta.sorted_sites()));
     }
     let parsed: Vec<(ContigId, u32, u32)> = regions
@@ -199,9 +203,9 @@ pub fn select_sites<'a>(
         .filter(|site| {
             let len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(u32::MAX);
             let end = site.pos_0based.saturating_add(len);
-            parsed
-                .iter()
-                .any(|&(c, lo, hi)| c == site.contig && site.pos_0based < hi && end > lo)
+            let is_here = |&(c, lo, hi): &_| c == site.contig && site.pos_0based < hi && end > lo;
+            (parsed.is_empty() || parsed.iter().any(is_here))
+                && selected.is_none_or(|s| s.contains(&site.allele_uid))
         })
         .cloned()
         .collect())

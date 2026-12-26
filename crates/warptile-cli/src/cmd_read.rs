@@ -12,42 +12,75 @@ use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
 
 use crate::annotation_layer::{AnnotationLayer, layer_names};
+use crate::annotation_text::TextField;
 use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
+use crate::selection::Selection;
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_locus;
-use crate::summary_tsv::{SummaryRegion, summarize_region};
+use crate::summary_tsv::{SummaryRegion, summarize_regions};
+
+/// The mode of a query, after a check that its options belong to it.
+fn query_mode(args: &QueryArgs) -> Result<QueryModeArg, CoreError> {
+    let has_filter = args.filter.expression.is_some();
+    let mode = args.mode.unwrap_or(if has_filter {
+        QueryModeArg::Summary
+    } else {
+        QueryModeArg::Carriers
+    });
+    for (option, given) in [
+        ("--annotation", args.annotation.is_some()),
+        ("--where", has_filter),
+    ] {
+        if given && mode != QueryModeArg::Summary {
+            return Err(CoreError::Codec(format!("{option} needs --mode summary")));
+        }
+    }
+    Ok(mode)
+}
 
 /// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
 ///
 /// # Errors
 /// Returns [`CoreError::NotFound`] or [`CoreError::Codec`] on missing contigs or invalid arguments.
 pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError> {
-    if args.annotation.is_some() && args.mode != QueryModeArg::Summary {
-        return Err(CoreError::Codec(
-            "--annotation needs --mode summary".to_owned(),
-        ));
+    let mode = query_mode(args)?;
+    let wanted = args.contig.as_deref();
+    let everywhere = mode == QueryModeArg::Summary && args.start == 0 && args.end == u32::MAX;
+    if wanted.is_none() && !everywhere {
+        return Err(CoreError::Codec("--contig is missing".to_owned()));
     }
-    let (mut engine, mut meta, _keyring) = match args.mode {
+    let name = wanted.unwrap_or_default();
+    let (mut engine, mut meta, _keyring) = match mode {
         QueryModeArg::Carriers | QueryModeArg::Witnesses => {
-            open_store_for_locus(&args.access, &args.contig, args.pos).await?
+            open_store_for_locus(&args.access, name, args.pos).await?
         }
         QueryModeArg::Consequence | QueryModeArg::Summary => {
             open_store_for_query(&args.access).await?
         }
     };
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
-    let summary = args.mode == QueryModeArg::Summary;
+    let summary = mode == QueryModeArg::Summary;
     if summary {
         warn_about_basis(&engine, args.min_gq.is_some());
     }
-    let contig = resolve_query_contig(&args.contig, &meta.contigs)?;
     let class = VariantClass::from(args.class);
+    if summary {
+        let contigs = match wanted {
+            Some(name) => vec![resolve_query_contig(name, &meta.contigs)?],
+            None => meta.contigs.iter().map(|(contig, _)| contig).collect(),
+        };
+        let mut out = run_region_summary(&engine, &mut meta, &contigs, class, args)?;
+        state_basis(&engine, &mut out);
+        attach_range_fetch_stats(&mut out, &engine);
+        return Ok(out);
+    }
+    let contig = resolve_query_contig(name, &meta.contigs)?;
 
-    let mut out = match args.mode {
+    let mut out = match mode {
         QueryModeArg::Carriers => {
             let alleles = if let Some(hex) = &args.allele {
                 vec![decode_uid_hex(hex)?]
@@ -72,7 +105,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
             }
             json!({
                 "mode": "carriers",
-                "contig": args.contig,
+                "contig": name,
                 "pos_0based": args.pos,
                 "results": results,
             })
@@ -82,7 +115,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
             let hits = engine.query_subthreshold_witnesses(contig, args.pos, allele)?;
             json!({
                 "mode": "witnesses",
-                "contig": args.contig,
+                "contig": name,
                 "pos_0based": args.pos,
                 "witness_count": hits.len(),
                 "witnesses": hits,
@@ -101,18 +134,15 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
             let hexes: Vec<String> = alleles.iter().map(encode_uid_hex).collect();
             json!({
                 "mode": "consequence",
-                "contig": args.contig,
+                "contig": name,
                 "start_0based": args.start,
                 "end_0based_excl": args.end,
                 "count": hexes.len(),
                 "alleles": hexes,
             })
         }
-        QueryModeArg::Summary => run_region_summary(&engine, &mut meta, contig, class, args)?,
+        QueryModeArg::Summary => serde_json::Value::Null,
     };
-    if summary {
-        state_basis(&engine, &mut out);
-    }
     attach_range_fetch_stats(&mut out, &engine);
     Ok(out)
 }
@@ -247,6 +277,8 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
             "origin": layer.header.origin,
             "genes": layer.header.genes.len(),
             "fields": layer.header.fields,
+            "numbers_per_gene": !layer.header.has_united_numbers,
+            "text_fields": layer.header.text_fields.iter().map(describe_text).collect::<Vec<_>>(),
             "alleles": layer.windows().map(|(_, sites)| sites).sum::<usize>(),
         }));
     }
@@ -257,6 +289,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         "encrypted": keyring.is_some(),
         "active_callsets": summary.active_callsets,
         "total_callsets": summary.total_callsets,
+        "kept_callsets": summary.set_aside_callsets,
         "sealed_packs": summary.sealed_packs,
         "open_pack_capsules": summary.open_pack_capsules,
         "wal_entries": summary.wal_entries,
@@ -335,27 +368,35 @@ fn compute_gelem_per_sec(subjects_evaluated: u64, elapsed_secs: f64) -> f64 {
 fn run_region_summary(
     engine: &WarptileEngine,
     meta: &mut StoreMeta,
-    contig: ContigId,
+    contigs: &[ContigId],
     class: VariantClass,
     args: &QueryArgs,
 ) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
-    let region = SummaryRegion {
+    let regions = contigs.iter().map(|&contig| SummaryRegion {
         contig,
         range: args.start..args.end,
         class,
+    });
+    let regions: Vec<SummaryRegion> = regions.collect();
+    let name = args.annotation.as_deref();
+    let filter = Selection::open(&args.filter, name, engine, meta)?;
+    let (selection, layer) = if let Some((selection, layer)) = filter {
+        (Some(selection), layer)
+    } else {
+        let layer = name.map(|name| AnnotationLayer::require(&meta.annotations_dir(), name));
+        (None, layer.transpose()?)
     };
-    let layer = args.annotation.as_deref();
-    let layer = layer.map(|name| AnnotationLayer::require(&meta.annotations_dir(), name));
-    let totals = summarize_region(
+    let totals = summarize_regions(
         engine,
         meta,
-        &region,
+        &regions,
         args.out.as_deref(),
-        layer.transpose()?,
+        layer,
+        selection.as_ref(),
     )?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-    Ok(json!({
+    let mut out = json!({
         "mode": "summary",
         "contig": args.contig,
         "start_0based": args.start,
@@ -370,7 +411,11 @@ fn run_region_summary(
         "out": args.out.as_ref().map(|p| p.display().to_string()),
         "alleles_without_ref_alt": totals.unresolved,
         "carried_alleles_without_ref_alt": totals.unresolved_carried,
-    }))
+    });
+    if let Some(selection) = &selection {
+        selection.describe(&mut out, totals.sites, totals.unknown);
+    }
+    Ok(out)
 }
 
 fn resolve_query_contig(name: &str, contigs: &ContigRegistry) -> Result<ContigId, CoreError> {
@@ -418,4 +463,18 @@ fn attach_range_fetch_stats(out: &mut serde_json::Value, engine: &WarptileEngine
         obj.insert("range_requests".to_owned(), json!(range_requests));
         obj.insert("range_bytes_fetched".to_owned(), json!(range_bytes_fetched));
     }
+}
+
+/// Values that `inspect` lists of a text field.
+const MAX_LISTED_VALUES: usize = 100;
+
+/// Name of a text field with the number of its values and the values, unless there are too many.
+fn describe_text(field: &TextField) -> serde_json::Value {
+    let values = field.known_values();
+    let listed = values.filter(|v| v.len() <= MAX_LISTED_VALUES);
+    json!({
+        "name": field.name,
+        "distinct": values.map(<[_]>::len),
+        "values": listed.map(|v| v.iter().map(|v| &**v).collect::<Vec<_>>()),
+    })
 }

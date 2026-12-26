@@ -24,7 +24,9 @@ use warptile_io::{
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
+use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
+use crate::ingest_versions;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 
@@ -50,9 +52,12 @@ fn check_and_register(
     map: Option<&SampleMap>,
     params: ResolvedIngestParams,
     planned: &[PlannedCallset],
+    input: ImportedFile,
 ) -> Result<(), CoreError> {
     check_new_callsets(engine, map, planned, params.modality, params.partition)?;
     register_samples(engine, meta, map, params.karyotype, planned)?;
+    meta.import_log()
+        .add(engine, input.finish()?, planned.iter().map(|p| p.callset))?;
     meta.save()
 }
 
@@ -63,11 +68,12 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
+    let input = ImportedFile::new(&args.input, args.label.as_deref());
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let options = VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(coord_system_of(engine)),
         base_callset_id: params.callset_id,
-        base_subject_id: GlobalSubjectId(args.subject_id),
+        base_subject_id: GlobalSubjectId(args.subject_id.unwrap_or(1)),
         subject_overrides: sample_map
             .as_ref()
             .map(SampleMap::subjects)
@@ -82,8 +88,10 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         storage_profile: params.storage_profile,
         notes: Arc::default(),
     };
-    let how = (&options, sample_map.as_ref());
-    let mut report = if args.bulk_load {
+    let how = (&options, sample_map.as_ref(), input);
+    let mut report = if args.keep_current || args.make_current {
+        ingest_versions::ingest(engine, meta, cryptor, args, params, how).await?
+    } else if args.bulk_load {
         ingest_vcf_bulk_streaming(engine, meta, cryptor, args, params, how).await?
     } else {
         ingest_vcf_by_callset(engine, meta, cryptor, args, params, how).await?
@@ -123,7 +131,7 @@ async fn ingest_vcf_by_callset(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    (options, sample_map): (&VcfIngestOptions, Option<&SampleMap>),
+    (options, sample_map, input): (&VcfIngestOptions, Option<&SampleMap>, ImportedFile),
 ) -> Result<serde_json::Value, CoreError> {
     let cap_cryptor = if params.storage_profile.is_locus_only() {
         None
@@ -157,7 +165,7 @@ async fn ingest_vcf_by_callset(
         })
         .collect();
     meta.index_sites(callsets.take_sites());
-    check_and_register(engine, meta, sample_map, params, &planned)?;
+    check_and_register(engine, meta, sample_map, params, &planned, input)?;
     commit_scope_first(engine, args).await?;
     let mut per_callset = Vec::with_capacity(callsets.len());
     while !callsets.is_empty() {
@@ -185,7 +193,7 @@ async fn ingest_vcf_bulk_streaming(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    (options, sample_map): (&VcfIngestOptions, Option<&SampleMap>),
+    (options, sample_map, input): (&VcfIngestOptions, Option<&SampleMap>, ImportedFile),
 ) -> Result<serde_json::Value, CoreError> {
     apply_modality_scope_and_qc(
         engine,
@@ -258,7 +266,7 @@ async fn ingest_vcf_bulk_streaming(
     let meta_index_ms = t_meta_idx.elapsed().as_secs_f64() * 1_000.0;
     let t_meta_save = Instant::now();
     meta.site_lists().save(output.site_list.as_deref())?;
-    check_and_register(engine, meta, sample_map, params, &planned)?;
+    check_and_register(engine, meta, sample_map, params, &planned, input)?;
     let meta_save_ms = t_meta_save.elapsed().as_secs_f64() * 1_000.0;
 
     let active_session = if let Some(s) = session {
@@ -305,7 +313,7 @@ fn planned_from_stream<'a>(
 
 /// Commits a scope or `QC` change before the callsets it applies to: callsets reach the write-ahead
 /// log one by one, and a crash must not leave them readable without their scope.
-async fn commit_scope_first(
+pub(crate) async fn commit_scope_first(
     engine: &mut WarptileEngine,
     args: &IngestArgs,
 ) -> Result<(), CoreError> {
@@ -412,10 +420,11 @@ pub(crate) async fn ingest_rgfa_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
+    let input = ImportedFile::new(&args.input, args.label.as_deref());
     let graph = RgfaGraph::from_path(&args.input, coord_system_of(engine))?;
     let snarls = graph.detect_snarls();
     let records = graph.walks_to_records();
-    let subject = GlobalSubjectId(args.subject_id);
+    let subject = GlobalSubjectId(args.subject_id.unwrap_or(1));
     let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
     data.partition = params.partition;
     data.records = records;
@@ -447,7 +456,7 @@ pub(crate) async fn ingest_rgfa_file(
         callset: params.callset_id,
         subject,
     };
-    check_and_register(engine, meta, None, params, &[planned])?;
+    check_and_register(engine, meta, None, params, &[planned], input)?;
     commit_scope_first(engine, args).await?;
     let receipt = engine.ingest_callset(sub).await?;
     let snapshot = engine.flush().await?;
@@ -472,6 +481,7 @@ pub(crate) async fn ingest_gaf_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
+    let input = ImportedFile::new(&args.input, args.label.as_deref());
     let graph = if let Some(rgfa_path) = &args.rgfa {
         RgfaGraph::from_path(rgfa_path, coord_system_of(engine))?
     } else {
@@ -480,7 +490,7 @@ pub(crate) async fn ingest_gaf_file(
     let gaf_file = File::open(&args.input)
         .map_err(|e| CoreError::Storage(format!("open GAF {}: {e}", args.input.display())))?;
     let records = ingest_gaf_reader(&graph, BufReader::new(gaf_file), &BTreeMap::new())?;
-    let subject = GlobalSubjectId(args.subject_id);
+    let subject = GlobalSubjectId(args.subject_id.unwrap_or(1));
     let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
     data.partition = params.partition;
     data.records = records;
@@ -512,7 +522,7 @@ pub(crate) async fn ingest_gaf_file(
         callset: params.callset_id,
         subject,
     };
-    check_and_register(engine, meta, None, params, &[planned])?;
+    check_and_register(engine, meta, None, params, &[planned], input)?;
     commit_scope_first(engine, args).await?;
     let receipt = engine.ingest_callset(sub).await?;
     let snapshot = engine.flush().await?;

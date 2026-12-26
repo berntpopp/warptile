@@ -2,20 +2,16 @@
 //! `samples.json`, and `.wtl.ann` windows) and GDPR subject sidecar scrubbing alongside a
 //! [`warptile_catalog::WarptileEngine`] store directory.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData};
-use warptile_catalog::WarptileEngine;
-use warptile_core::{
-    AlleleUid, ConsequenceClass, ContigId, CoreError, GlobalSubjectId, SexKaryotype, WindowId,
-};
+use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError, SexKaryotype, WindowId};
 use warptile_io::{CohortVariantSite, ContigRegistry};
 use warptile_stripe::AlleleAnnotationTable;
 
-use crate::annotation_layer;
-use crate::cohort_scan::active_subjects;
+use crate::import_log::ImportLog;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta_bin::{
@@ -35,6 +31,7 @@ const LEGACY_ALLELE_OWNERS_FILE: &str = "allele_owners.json";
 const SAMPLES_FILE: &str = "samples.json";
 const ANNOTATIONS_DIR: &str = "annotations";
 const COVERAGE_DIR: &str = "coverage";
+const REGIONS_DIR: &str = "regions";
 
 /// Persisted sample entry for `.psam` and CLI display.
 #[derive(Debug, Clone)]
@@ -70,7 +67,7 @@ pub struct StoreMeta {
     pub headers: HeaderTemplateStore,
     /// Known linear/SV/repeat variant sites sorted and deduplicated by
     /// `(contig, pos_0based, allele_uid)` for `O(log M)` locus and range lookups.
-    sites: Vec<CohortVariantSite>,
+    pub(crate) sites: Vec<CohortVariantSite>,
     /// Known subjects keyed by `GlobalSubjectId.0`.
     pub samples: BTreeMap<u64, SampleEntry>,
     headers_loaded: bool,
@@ -129,22 +126,22 @@ impl StoreMeta {
         self.root.join(COVERAGE_DIR)
     }
 
+    /// Directory of the named region sets.
+    #[must_use]
+    pub fn regions_dir(&self) -> PathBuf {
+        self.root.join(REGIONS_DIR)
+    }
+
+    /// Records of the input files.
+    #[must_use]
+    pub fn import_log(&self) -> ImportLog {
+        ImportLog::new(&self.root)
+    }
+
     /// Site lists of the bulk loads.
     #[must_use]
     pub fn site_lists(&self) -> SiteLists {
         SiteLists::new(&self.root)
-    }
-
-    /// Drops the sites whose allele is in `gone`, from every sidecar file that names them.
-    fn drop_sites(&mut self, gone: &BTreeSet<AlleleUid>) -> Result<usize, CoreError> {
-        let (dropped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sites)
-            .into_iter()
-            .partition(|site| gone.contains(&site.allele_uid));
-        self.sites = kept;
-        self.site_lists().erase_alleles(&dropped)?;
-        self.scrub_annotations(gone)?;
-        annotation_layer::erase_alleles(&self.annotations_dir(), gone)?;
-        Ok(dropped.len())
     }
 
     /// Lazily loads `headers.whdr` if it has not been loaded yet.
@@ -302,33 +299,6 @@ impl StoreMeta {
         uids.filter(|uid| alleles.contains(uid)).collect()
     }
 
-    /// Erases those of `alleles` that no live callset carries, from the site index, the site lists
-    /// and the annotations. Erases all alleles when no subject is left. Returns their number.
-    ///
-    /// # Errors
-    /// Propagates tile, site list, or `.wtl.ann` errors.
-    pub fn prune_alleles(
-        &mut self,
-        engine: &WarptileEngine,
-        alleles: &HashSet<AlleleUid>,
-    ) -> Result<usize, CoreError> {
-        let uids = self.sites.iter().map(|site| site.allele_uid);
-        let gone: BTreeSet<AlleleUid> = if active_subjects(engine, None).is_empty() {
-            uids.collect()
-        } else {
-            let listed: Vec<AlleleUid> = uids.filter(|uid| alleles.contains(uid)).collect();
-            let live = engine.alleles_with_live_calls(&listed, None)?;
-            listed
-                .into_iter()
-                .filter(|uid| !live.contains(uid))
-                .collect()
-        };
-        if gone.is_empty() {
-            return Ok(0);
-        }
-        self.drop_sites(&gone)
-    }
-
     /// Returns the number of loaded variant sites.
     #[must_use]
     pub const fn allele_count(&self) -> usize {
@@ -459,20 +429,6 @@ impl StoreMeta {
         Ok(row)
     }
 
-    /// Forgets the subjects among `candidates` that have no active callset left.
-    pub fn retain_active_samples(
-        &mut self,
-        engine: &WarptileEngine,
-        candidates: &[GlobalSubjectId],
-    ) {
-        let active = active_subjects(engine, None);
-        for subject in candidates {
-            if !active.contains(subject) {
-                self.samples.remove(&subject.0);
-            }
-        }
-    }
-
     /// Records the name and karyotype of a subject.
     pub fn register_sample(&mut self, subject_id: u64, sample_name: &str, karyotype: SexKaryotype) {
         let resolved_name = if sample_name.is_empty() {
@@ -511,57 +467,11 @@ impl StoreMeta {
         atomic_write_bytes(&self.root.join(SAMPLES_FILE), text.as_bytes())
     }
 
-    fn annotation_path(&self, window: WindowId) -> PathBuf {
+    pub(crate) fn annotation_path(&self, window: WindowId) -> PathBuf {
         self.root.join(ANNOTATIONS_DIR).join(format!(
             "c{:05}_w{:010}.wtl.ann",
             window.contig.0, window.window_idx
         ))
-    }
-
-    fn scrub_annotations(&self, pruned_uids: &BTreeSet<AlleleUid>) -> Result<(), CoreError> {
-        let dir = self.root.join(ANNOTATIONS_DIR);
-        if !dir.exists() {
-            return Ok(());
-        }
-        let entries = fs::read_dir(&dir)
-            .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?;
-        for entry_res in entries {
-            let entry =
-                entry_res.map_err(|e| CoreError::Storage(format!("annotation dir entry: {e}")))?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("ann") {
-                continue;
-            }
-            let bytes = fs::read(&path)
-                .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
-            let table = AlleleAnnotationTable::decode(&bytes)?;
-            let mut rebuilt = AlleleAnnotationTable::new(table.window());
-            let mut changed = false;
-            for row_idx in 0..table.len() {
-                let row_u32 = u32::try_from(row_idx).unwrap_or(u32::MAX);
-                if let (Some(uid), Some(set)) =
-                    (table.allele_uid(row_u32), table.consequences(row_u32))
-                {
-                    if pruned_uids.contains(&uid) {
-                        changed = true;
-                    } else {
-                        let classes: Vec<ConsequenceClass> = set.iter().collect();
-                        rebuilt.insert_allele(uid, &classes)?;
-                    }
-                }
-            }
-            if changed {
-                if rebuilt.is_empty() {
-                    fs::remove_file(&path).map_err(|e| {
-                        CoreError::Storage(format!("remove {}: {e}", path.display()))
-                    })?;
-                    sync_dir(&dir)?;
-                } else {
-                    self.save_annotation_table(&rebuilt)?;
-                }
-            }
-        }
-        Ok(())
     }
 }
 

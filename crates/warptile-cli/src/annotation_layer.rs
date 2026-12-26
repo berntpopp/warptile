@@ -7,23 +7,31 @@
 //! `docs/spec/wann-layer-v1.md`.
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use tracing::warn;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
+use crate::annotation_numbers::{NumberColumn, number_cell};
+use crate::annotation_text::{TextField, WindowText, share_dictionaries};
 use crate::layer_file::{self, Magic};
 use crate::store_meta_v2::PendingSite;
 use crate::store_sites::{RawBlock, SiteBlock, SiteFile};
 
-const MAGIC: Magic = Magic {
-    file: *b"WANL\x01\x00\x00\x00",
-    blocks: *b"WANB\x01\x00\x00\x00",
-};
+/// Versions 1 and 2. The second has text fields and numbers per gene, and is written only for layers
+/// that have either.
+const VERSIONS: [Magic; 2] = [
+    Magic {
+        file: *b"WANL\x01\x00\x00\x00",
+        blocks: *b"WANB\x01\x00\x00\x00",
+    },
+    Magic {
+        file: *b"WANL\x02\x00\x00\x00",
+        blocks: *b"WANB\x02\x00\x00\x00",
+    },
+];
 const EXTENSION: &str = "wann";
 
 /// Severity classes shared by VEP and `SnpEff`.
@@ -136,6 +144,11 @@ pub struct LayerHeader {
     pub effects: Vec<Effect>,
     /// Names of the numeric columns.
     pub fields: Vec<String>,
+    /// Text fields.
+    pub text_fields: Vec<TextField>,
+    /// The numbers are the largest over the genes of an allele, as in all files of version 1. Those of
+    /// the single genes are not known.
+    pub has_united_numbers: bool,
 }
 
 /// Annotation of the sites of one window.
@@ -144,8 +157,10 @@ pub struct LayerWindow {
     pub sites: SiteBlock,
     /// Per site, `None` if the input did not have it.
     pub rows: Vec<Option<Vec<GeneEffect>>>,
-    /// `values[field][site]`; `NaN` where the input has no number.
-    pub values: Vec<Vec<f32>>,
+    /// The numeric fields.
+    pub numbers: Vec<NumberColumn>,
+    /// The text fields.
+    pub text: WindowText,
 }
 
 /// Indices into [`LayerHeader::genes`] and [`LayerHeader::effects`].
@@ -156,7 +171,7 @@ pub struct GeneEffect {
 }
 
 impl LayerWindow {
-    fn encode(&self, window: WindowId) -> Result<RawBlock, CoreError> {
+    fn encode(&self, window: WindowId, header: &LayerHeader) -> Result<RawBlock, CoreError> {
         let sites = self.sites.raw();
         let mut w = WireWriter::with_capacity(sites.len().saturating_mul(2));
         w.write_bytes_u32(sites)?;
@@ -168,9 +183,15 @@ impl LayerWindow {
             w.write_varint_u64(entry.gene.into());
             w.write_varint_u64(entry.effect.into());
         }
-        for value in self.values.iter().flatten() {
-            w.write_f32(*value);
+        for column in &self.numbers {
+            column.encode_largest(&mut w);
         }
+        if header.version() > 0 {
+            for column in &self.numbers {
+                column.encode_exceptions(&self.rows, &mut w);
+            }
+        }
+        self.text.encode(&header.text_fields, &mut w);
         Ok(RawBlock {
             window,
             count: self.sites.count(),
@@ -204,11 +225,16 @@ impl LayerWindow {
             }
             rows.push(Some(row));
         }
-        let values = header
-            .fields
-            .iter()
-            .map(|_| (0..count).map(|_| cur.read_f32()).collect())
-            .collect::<Result<_, CoreError>>()?;
+        let numbers = header.fields.iter();
+        let mut numbers = numbers
+            .map(|_| NumberColumn::decode_largest(&mut cur, count))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        if header.version() > 0 {
+            for column in &mut numbers {
+                column.decode_exceptions(&rows, &mut cur)?;
+            }
+        }
+        let text = WindowText::decode(&mut cur, &rows, &header.text_fields)?;
         if !cur.is_eof() {
             return Err(CoreError::Codec(
                 "annotation layer: a block is longer than its content".to_owned(),
@@ -217,8 +243,16 @@ impl LayerWindow {
         Ok(Self {
             sites,
             rows,
-            values,
+            numbers,
+            text,
         })
+    }
+
+    /// The number of `field` for an annotated `site` and the gene at position `gene` of its row, or
+    /// the largest of all its genes without `gene`. `NaN` if there is none.
+    pub fn number(&self, field: usize, site: usize, gene: Option<usize>) -> f32 {
+        let column = self.numbers.get(field);
+        column.map_or(f32::NAN, |c| c.get(site, gene))
     }
 
     /// For each site of `wanted`, its index among the sites of this window. Both lists ascend by
@@ -254,18 +288,21 @@ impl LayerHeader {
     /// Names of the columns that [`Self::push_columns`] writes, each after a tab.
     pub fn column_names(&self) -> String {
         let fixed = ["GENE", "GENE_ID", "IMPACT", "LOF", "CONSEQUENCE"].map(str::to_owned);
-        let names = fixed.iter().chain(&self.fields);
+        let texts = self.text_fields.iter().map(|f| &f.name);
+        let names = fixed.iter().chain(&self.fields).chain(texts);
         names.flat_map(|name| ["\t", name]).collect()
     }
 
-    /// Appends the annotation of `site` of `window`: comma-separated per gene, then the numbers.
+    /// Appends the annotation of `site` of `window`: comma-separated per gene, then the numbers
+    /// and the text fields as [`number_cell`] and [`WindowText::cell`] write them.
     /// `NA` stands for an allele without annotation and for a missing number, `.` for an empty
-    /// text.
+    /// text. `entries` are the indices of the genes to name, if not all.
     pub fn push_columns(
         &self,
         out: &mut String,
         window: Option<&LayerWindow>,
         site: Option<usize>,
+        entries: Option<&[usize]>,
     ) {
         let row = window.zip(site).and_then(|(w, s)| w.rows.get(s)?.as_ref());
         let get = |e: &GeneEffect| {
@@ -279,13 +316,15 @@ impl LayerHeader {
             |_, effect| effect.lof.name().to_owned(),
             |_, effect| effect.terms.clone(),
         ];
+        let wanted = |i: &usize| entries.is_none_or(|entries| entries.contains(i));
         for column in columns {
             out.push('\t');
             let Some(row) = row else {
                 out.push_str("NA");
                 continue;
             };
-            let cells = row.iter().filter_map(get).map(|(gene, effect)| {
+            let row = row.iter().enumerate().filter(|(i, _)| wanted(i));
+            let cells = row.filter_map(|(_, e)| get(e)).map(|(gene, effect)| {
                 let cell = column(gene, effect);
                 if cell.is_empty() {
                     ".".to_owned()
@@ -298,13 +337,33 @@ impl LayerHeader {
             out.push_str(&cells.join(","));
         }
         for i in 0..self.fields.len() {
-            let value = window.zip(site).and_then(|(w, s)| w.values.get(i)?.get(s));
-            // Formatting into a `String` cannot fail.
-            let _ = match value.filter(|v| !v.is_nan()) {
-                Some(value) => write!(out, "\t{value}"),
-                None => write!(out, "\tNA"),
-            };
+            out.push('\t');
+            let column = window.and_then(|w| w.numbers.get(i));
+            match column.zip(site).zip(row) {
+                Some(((column, site), row)) => {
+                    let genes = (0..row.len()).filter(wanted);
+                    out.push_str(&number_cell(column, site, genes));
+                }
+                None => out.push_str("NA"),
+            }
         }
+        for i in 0..self.text_fields.len() {
+            out.push('\t');
+            match window.zip(site).zip(row) {
+                Some(((window, site), row)) => {
+                    let genes = (0..row.len()).filter(wanted);
+                    let cell = window.text.cell(&self.text_fields, i, site, genes);
+                    out.push_str(&cell);
+                }
+                None => out.push_str("NA"),
+            }
+        }
+    }
+
+    /// Position of the text field `name`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "for the filter language"))]
+    pub fn text_field(&self, name: &str) -> Option<usize> {
+        self.text_fields.iter().position(|f| f.name == name)
     }
 }
 
@@ -332,10 +391,10 @@ impl AnnotationLayer {
     /// Returns [`CoreError::Storage`] on I/O errors and checksum or decoding errors.
     pub fn open(dir: &Path, name: &str) -> Result<Option<Self>, CoreError> {
         let path = layer_path(dir, name)?;
-        let Some((header, blocks)) = layer_file::open(&path, MAGIC)? else {
+        let Some((version, header, blocks)) = layer_file::open_any(&path, &VERSIONS)? else {
             return Ok(None);
         };
-        let header = LayerHeader::decode(&header)?;
+        let header = LayerHeader::decode(&header, version)?;
         Ok(Some(Self { header, blocks }))
     }
 
@@ -345,6 +404,13 @@ impl AnnotationLayer {
     /// Same as [`Self::open`], and [`CoreError::NotFound`] with the known names.
     pub fn require(dir: &Path, name: &str) -> Result<Self, CoreError> {
         if let Some(layer) = Self::open(dir, name)? {
+            if layer.header.has_united_numbers {
+                warn!(
+                    "annotation {name:?} was imported by an older version: its numbers are the largest \
+                     over all genes of an allele, not those of each gene. Import it again to separate \
+                     them"
+                );
+            }
             return Ok(layer);
         }
         let known = layer_names(dir)?.join(", ");
@@ -368,9 +434,20 @@ impl AnnotationLayer {
         first: WindowId,
         last: WindowId,
     ) -> Result<Vec<(WindowId, LayerWindow)>, CoreError> {
+        self.load_where(|window| (first..=last).contains(&window))
+    }
+
+    /// Reads the annotation of the windows for which `wanted` holds, ascending.
+    ///
+    /// # Errors
+    /// Same as [`Self::load`].
+    pub fn load_where(
+        &mut self,
+        wanted: impl Fn(WindowId) -> bool,
+    ) -> Result<Vec<(WindowId, LayerWindow)>, CoreError> {
         use rayon::prelude::*;
         let entries = self.blocks.entries().iter();
-        let entries = entries.filter(|e| (first..=last).contains(&e.window));
+        let entries = entries.filter(|e| wanted(e.window));
         let entries: Vec<_> = entries.cloned().collect();
         let bytes = self.blocks.read(&entries)?;
         let header = &self.header;
@@ -386,6 +463,16 @@ impl AnnotationLayer {
 }
 
 impl LayerHeader {
+    /// Position in [`VERSIONS`] of the oldest version that can hold the layer.
+    const fn version(&self) -> usize {
+        let has_numbers_per_gene = !self.fields.is_empty() && !self.has_united_numbers;
+        if has_numbers_per_gene || !self.text_fields.is_empty() {
+            1
+        } else {
+            0
+        }
+    }
+
     fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let mut w = WireWriter::new();
         w.write_str_u32(&self.origin.to_string())?;
@@ -405,10 +492,13 @@ impl LayerHeader {
         for field in &self.fields {
             w.write_str_u32(field)?;
         }
+        if self.version() > 0 {
+            TextField::encode_all(&self.text_fields, &mut w)?;
+        }
         Ok(w.into_bytes())
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+    fn decode(bytes: &[u8], version: usize) -> Result<Self, CoreError> {
         let mut cur = WireCursor::new(bytes);
         let origin = serde_json::from_str(&cur.read_str_u32()?)
             .map_err(|e| CoreError::Codec(format!("annotation layer origin: {e}")))?;
@@ -434,22 +524,21 @@ impl LayerHeader {
         for _ in 0..cur.read_varint_u64()? {
             out.fields.push(cur.read_str_u32()?);
         }
+        out.has_united_numbers = version == 0 && !out.fields.is_empty();
+        if version > 0 {
+            out.text_fields = TextField::decode_all(&mut cur)?;
+            if !cur.is_eof() {
+                return Err(CoreError::Codec(
+                    "annotation layer: the header is longer than its content".to_owned(),
+                ));
+            }
+        }
         Ok(out)
     }
 }
 
-/// Path of the layer `name`.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] for a name that is not made of letters, digits, `-`, `_` and `.`.
 fn layer_path(dir: &Path, name: &str) -> Result<PathBuf, CoreError> {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    if name.is_empty() || name.starts_with('.') || !name.chars().all(allowed) {
-        return Err(CoreError::Codec(format!(
-            "annotation layer name {name:?}: use letters, digits, '-', '_' and '.'"
-        )));
-    }
-    Ok(dir.join(format!("{name}.{EXTENSION}")))
+    layer_file::named_path(dir, name, "annotation layer", EXTENSION)
 }
 
 /// Names of the layers below `dir`, sorted.
@@ -457,23 +546,7 @@ fn layer_path(dir: &Path, name: &str) -> Result<PathBuf, CoreError> {
 /// # Errors
 /// Returns [`CoreError::Storage`] if the directory cannot be read.
 pub fn layer_names(dir: &Path) -> Result<Vec<String>, CoreError> {
-    let io_err = |e| CoreError::Storage(format!("read_dir {}: {e}", dir.display()));
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io_err(e)),
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(io_err)?.path();
-        if path.extension().is_some_and(|e| e == EXTENSION)
-            && let Some(name) = path.file_stem().and_then(|s| s.to_str())
-        {
-            names.push(name.to_owned());
-        }
-    }
-    names.sort_unstable();
-    Ok(names)
+    layer_file::names_in(dir, EXTENSION)
 }
 
 /// Writes the layer `name` below `dir`, replacing one of the same name. Returns its size.
@@ -489,12 +562,28 @@ pub fn write_layer(
     let path = layer_path(dir, name)?;
     let blocks = windows
         .iter()
-        .map(|(id, window)| window.encode(*id))
+        .map(|(id, window)| window.encode(*id, header))
         .collect::<Result<Vec<_>, _>>()?;
-    layer_file::write(&path, MAGIC, &header.encode()?, &blocks)
+    let [first, second] = VERSIONS;
+    let version = if header.version() == 0 { first } else { second };
+    layer_file::write(&path, version, &header.encode()?, &blocks)
 }
 
-/// Removes the alleles in `gone` from every layer below `dir`.
+/// Moves dictionaries of text fields that are small enough from the windows to the header, for which
+/// it returns the fields.
+pub fn share_texts(names: &[String], windows: &mut [(WindowId, LayerWindow)]) -> Vec<TextField> {
+    let mut texts: Vec<&mut WindowText> = windows.iter_mut().map(|(_, w)| &mut w.text).collect();
+    share_dictionaries(names, &mut texts)
+}
+
+/// Keeps the elements with a flag in `keep`.
+pub fn retain<T>(list: &mut Vec<T>, keep: &[bool]) {
+    let mut flags = keep.iter();
+    list.retain(|_| flags.next().copied().unwrap_or(true));
+}
+
+/// Removes the alleles in `gone` from every layer below `dir`, with the numbers and texts that only they
+/// have.
 ///
 /// # Errors
 /// Returns read, decoding and write errors.
@@ -507,33 +596,37 @@ pub fn erase_alleles(dir: &Path, gone: &BTreeSet<AlleleUid>) -> Result<(), CoreE
         let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
             continue;
         };
-        let mut changed = false;
         let mut windows = layer.load(first, last)?;
-        for (_, window) in &mut windows {
-            let mut sites = window.sites.sites()?;
-            let keep: Vec<bool> = sites
-                .iter()
-                .map(|s| !gone.contains(&s.allele_uid))
-                .collect();
-            if keep.iter().all(|k| *k) {
-                continue;
-            }
-            changed = true;
-            let retain = |i: &mut std::slice::Iter<'_, bool>| i.next().copied().unwrap_or(true);
-            let mut flags = keep.iter();
-            sites.retain(|_| retain(&mut flags));
-            flags = keep.iter();
-            window.rows.retain(|_| retain(&mut flags));
-            for column in &mut window.values {
-                flags = keep.iter();
-                column.retain(|_| retain(&mut flags));
-            }
-            window.sites = SiteBlock::for_storage(&sites)?;
+        let keep = windows
+            .iter()
+            .map(|(_, window)| {
+                let sites = window.sites.sites()?.into_iter();
+                Ok(sites.map(|s| !gone.contains(&s.allele_uid)).collect())
+            })
+            .collect::<Result<Vec<Vec<bool>>, CoreError>>()?;
+        if keep.iter().flatten().all(|k| *k) {
+            continue;
         }
-        if changed {
-            windows.retain(|(_, window)| window.sites.count() > 0);
-            write_layer(dir, &name, &layer.header, &windows)?;
+        for ((_, window), keep) in windows.iter_mut().zip(&keep) {
+            // Also those that lose nothing, as the dictionary of the layer can change.
+            let fields = &layer.header.text_fields;
+            let texts = window.text.draft(&window.rows, fields, keep)?;
+            if !keep.iter().all(|k| *k) {
+                let mut sites = window.sites.sites()?;
+                retain(&mut sites, keep);
+                retain(&mut window.rows, keep);
+                for column in &mut window.numbers {
+                    column.retain(keep);
+                }
+                window.sites = SiteBlock::for_storage(&sites)?;
+            }
+            window.text = WindowText::build(&window.rows, texts)?;
         }
+        windows.retain(|(_, window)| window.sites.count() > 0);
+        let names = layer.header.text_fields.iter().map(|f| f.name.clone());
+        let names: Vec<String> = names.collect();
+        layer.header.text_fields = share_texts(&names, &mut windows);
+        write_layer(dir, &name, &layer.header, &windows)?;
     }
     Ok(())
 }

@@ -12,11 +12,13 @@ use warptile_io::{
     IngestedCallset, SiteList, VcfIngestOptions, into_callset_submission, spool_vcf_or_bcf_path,
 };
 
-use crate::args::{CapsuleModeArg, ReplaceArgs};
+use crate::args::CapsuleModeArg;
+use crate::args_catalog::ReplaceArgs;
 use crate::cmd_ingest::report_notes;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::count_basis::warn_before_ingest;
 use crate::erasure::{PendingErasure, Replacement};
+use crate::import_log::ImportedFile;
 use crate::store_meta::{StoreMeta, acquire_write_lock};
 use crate::store_open::{
     coord_system_of, open_store_for_write, require_store, settle_coord_system,
@@ -62,6 +64,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
         storage_profile,
         notes: Arc::default(),
     };
+    let input = ImportedFile::new(&args.input, args.label.as_deref());
     let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
     let ingested = read_one_callset(&args.input, &options, &mut meta, cap_cryptor)?;
     if engine.callset(ingested.data.callset_id).is_some() {
@@ -86,13 +89,18 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     };
     sync_contig_ploidy_kinds(&mut engine, &meta);
     drop(old_capsule_bytes);
-    let stars = meta
-        .site_lists()
-        .star_sites(&engine, cryptor_ref, &[old_id])
-        .await?;
+    // With its capsule the old callset can still be exported, for which it needs its site list.
+    let stars = if storage_profile.is_locus_only() {
+        let lists = meta.site_lists();
+        lists.star_sites(&engine, cryptor_ref, &[old_id]).await?
+    } else {
+        BTreeSet::new()
+    };
     let mut erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
     erasure.replacement = Some(plan_replacement(&meta, &ingested, renames));
     erasure.save(&state_root)?;
+    meta.import_log()
+        .add(&engine, input.finish()?, [ingested.data.callset_id])?;
     // Contig ids, header and sites go to disk before the engine commits the callset using them, the
     // sample name after it.
     meta.index_capsule(&ingested.data);
@@ -104,7 +112,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     }
     let receipt = engine.replace_callset(old_id, sub).await?;
     let snapshot = engine.flush().await?;
-    erasure.finish(&args.access, &engine, &mut meta)?;
+    erasure.finish(&args.access, &engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
     let differ_events = differ_events_opt.unwrap_or_else(|| {
         receipt

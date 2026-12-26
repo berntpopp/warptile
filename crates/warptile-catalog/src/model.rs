@@ -275,10 +275,21 @@ pub enum CallsetStatus {
         /// Replacement callset.
         by: CallsetId,
     },
+    /// Stored with its capsule, but not contributing: another callset of the slot is the current
+    /// one, or none is.
+    Kept,
     /// Deleted (retracted) by request.
     Deleted,
     /// Subject was GDPR crypto-shredded.
     Shredded,
+}
+
+impl CallsetStatus {
+    /// Whether the callset is stored without contributing, and can become the current one.
+    #[must_use]
+    pub const fn is_set_aside(self) -> bool {
+        matches!(self, Self::Kept | Self::Replaced { .. })
+    }
 }
 
 /// High-level engine inventory.
@@ -290,6 +301,9 @@ pub struct EngineSummary {
     pub active_callsets: u64,
     /// All registered callsets (any status).
     pub total_callsets: u64,
+    /// Callsets that are stored without contributing and can become the current one.
+    #[serde(default)]
+    pub set_aside_callsets: u64,
     /// Sealed `.blob` packs.
     pub sealed_packs: u64,
     /// Capsules buffered in the open pack.

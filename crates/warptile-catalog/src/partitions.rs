@@ -102,6 +102,12 @@ impl CatalogPartitions {
                 .map(|c| c.ingest_rules)
                 .min()
                 .unwrap_or(INGEST_RULES_VERSION),
+            kept_callsets: count(
+                self.callsets
+                    .values()
+                    .filter(|c| c.status == CallsetStatus::Kept)
+                    .count(),
+            ),
         }
     }
 

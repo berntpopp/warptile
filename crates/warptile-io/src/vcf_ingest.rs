@@ -32,9 +32,10 @@ pub use self::bulk_stream::{
 };
 pub use self::collapse::collapse_hom_ref_blocks;
 pub use self::notes::IngestNotes;
+pub(crate) use self::record::ploidy_exception;
 pub use self::source::open_text;
 pub use self::spool::{SpooledCallsets, spool_vcf_or_bcf_path};
-pub(crate) use self::sv::normalize_alt_bytes;
+pub(crate) use self::sv::{compute_linear_allele_flags, normalize_alt_bytes};
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Cursor, Read};

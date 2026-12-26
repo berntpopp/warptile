@@ -4,10 +4,15 @@
 mod analytics_input;
 mod annotation_input;
 mod annotation_layer;
+mod annotation_numbers;
+mod annotation_terms;
+mod annotation_text;
 mod args;
 mod args_analytics;
 mod args_annotate;
+mod args_catalog;
 mod args_export;
+mod args_filter;
 mod args_relatedness;
 mod args_sex;
 mod bed_qc;
@@ -16,31 +21,45 @@ mod chromosome_depth;
 mod cmd_analytics;
 mod cmd_annotate;
 mod cmd_bench;
+mod cmd_callsets;
+mod cmd_compare;
 mod cmd_coverage;
 mod cmd_export;
 mod cmd_export_vcz;
 mod cmd_export_vrs;
+mod cmd_fields;
 mod cmd_gene_test;
 mod cmd_ingest;
 mod cmd_read;
+mod cmd_regions;
 mod cmd_relatedness;
 mod cmd_replace;
 mod cmd_samples;
 mod cmd_sex;
+mod cmd_versions;
 mod cmd_write;
 mod cohort_scan;
 mod count_basis;
 mod coverage_input;
 mod coverage_layer;
 mod erasure;
+mod field_catalog;
+mod field_sections;
+mod field_stats;
+mod filter;
 mod gene_masks;
 mod gwas_table;
+mod import_log;
 mod ingest_plan;
+mod ingest_versions;
 mod layer_file;
+mod listed_alleles;
 mod output;
 mod pedigree;
+mod region_set;
 mod relatives_input;
 mod run_record;
+mod selection;
 mod sex_estimate;
 mod site_lists;
 mod store_lock;
@@ -48,10 +67,13 @@ mod store_meta;
 mod store_meta_bin;
 mod store_meta_v2;
 mod store_open;
+mod store_prune;
 mod store_sites;
 mod subject_table;
 mod summary_tsv;
+mod text_table;
 mod traits;
+mod versions;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -83,6 +105,7 @@ async fn main() -> ExitCode {
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
+        Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Gwas(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
         _ => false,
@@ -98,6 +121,8 @@ async fn main() -> ExitCode {
         Err(err) => Err(err),
     };
     match result {
+        // Tables for a person at a terminal.
+        Ok(serde_json::Value::String(text)) => text_table::print(&text),
         Ok(value) => match serde_json::to_string_pretty(&value) {
             Ok(text) if status_to_stderr => {
                 eprintln!("{text}");
@@ -135,7 +160,10 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
+        Command::Callsets(args) => cmd_callsets::run_callsets(&args).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
+        Command::Fields(args) => cmd_fields::run_fields(&args).await,
+        Command::Regions(args) => cmd_regions::run_regions(&args).await,
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,

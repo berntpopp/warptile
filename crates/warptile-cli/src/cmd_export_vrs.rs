@@ -14,6 +14,7 @@ use warptile_io::{CohortVariantSite, encode_uid_hex, open_text};
 use crate::args_export::ExportArgs;
 use crate::cohort_scan::select_sites;
 use crate::output::OutputFile;
+use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 
 const HEADER: &str = "CHROM\tPOS\tREF\tALT\tALLELE_UID\tVRS_ALLELE_ID\tREFGET_ACCESSION\tVRS_START\t\
@@ -35,13 +36,17 @@ struct Without {
 /// # Errors
 /// Returns [`CoreError::Codec`] without a reference or if it does not fit the store, and read and
 /// write errors.
-pub fn export_vrs(meta: &StoreMeta, args: &ExportArgs) -> Result<serde_json::Value, CoreError> {
+pub fn export_vrs(
+    meta: &StoreMeta,
+    args: &ExportArgs,
+    selected: Option<&SelectedAlleles>,
+) -> Result<serde_json::Value, CoreError> {
     let reference = args.reference.as_deref().ok_or_else(|| {
         CoreError::Codec(
             "--format vrs needs --reference with the genome in FASTA format".to_owned(),
         )
     })?;
-    let sites = select_sites(meta, &args.regions)?;
+    let sites = select_sites(meta, &args.regions, selected)?;
     let contigs: BTreeSet<ContigId> = sites.iter().map(|s| s.contig).collect();
     let mut file = OutputFile::create(&args.output)?;
     let failed = |e| CoreError::Storage(format!("write {}: {e}", args.output.display()));

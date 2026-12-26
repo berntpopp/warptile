@@ -11,8 +11,12 @@ mod analytics_blocks;
 mod analytics_case_control;
 mod analytics_covariates;
 mod analytics_depth;
+mod analytics_depth_levels;
 mod analytics_firth;
 mod analytics_genes;
+mod analytics_group_condition;
+mod analytics_group_members;
+mod analytics_groups;
 mod analytics_gwas;
 mod analytics_kinship;
 mod analytics_kinship_tile;
@@ -49,6 +53,7 @@ mod engine_rewrite;
 mod engine_scrub;
 mod engine_shred;
 mod engine_summary;
+mod engine_versions;
 mod engine_writer;
 pub mod facts;
 mod facts_differ;
@@ -95,9 +100,12 @@ pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, Subj
 pub use analytics_case_control::{CaseControlCounts, CaseControlTest, GroupCounts, TraitKind};
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
+pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
 pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
 };
+pub use analytics_group_condition::{AlleleGenotype, GenotypeCondition};
+pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest};
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
@@ -122,6 +130,7 @@ pub use engine_bulk::{
 };
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
+pub use engine_versions::UseReceipt;
 pub use facts::{
     BandFact, CallFact, CoverFact, Fact, OwnFact, PhaseFact, PhaseKind, PloidyFact, SlotKind,
     StarFact, WindowFact, WitnessFact, allele_graph_snarl_node, allele_linear_locus,
@@ -143,7 +152,7 @@ pub use memwal::{
     CATALOG_WINDOW, CallsetRegistration, MemWalView, RetireReason, ShardedMemWal,
     WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalSegmentRef, WalShardKey,
 };
-pub use memwal_segment::MAGIC_WAL_V2;
+pub use memwal_segment::{MAGIC_WAL_V2, MAGIC_WAL_V3};
 pub use model::{
     AllelePlane, CONSEQUENCE_CLASS_COUNT, CallsetStatus, CallsetSubmission, CarrierCall,
     ConsequenceClass, ConsequenceSet, EngineSummary, IngestReceipt, LocusQuery, LocusQueryResult,
@@ -157,4 +166,6 @@ pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use store_uri::StoreUri;
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};
-pub use window_summary::{MAGIC_WINDOW_SUMMARY_V1, WindowSummary, allele_list_digest};
+pub use window_summary::{
+    MAGIC_WINDOW_SUMMARY_V1, MAGIC_WINDOW_SUMMARY_V2, WindowSummary, allele_list_digest,
+};

@@ -1,8 +1,16 @@
-# Annotation layer (`.wann`), version 1
+# Annotation layer (`.wann`), versions 1 and 2
 
 A layer holds what an annotator (VEP, `SnpEff`, or a table) says about the alleles of a store. It is
 one file, `warptile_meta/annotations/<name>.wann`, and refers to alleles only: importing again
 replaces the file and changes no genotype. A store can have any number of layers.
+
+Version 2 adds text fields and numbers per gene. A layer without numeric and text fields is written as
+version 1, byte for byte as before, and both are read. A program that knows only version 1 refuses
+version 2 by its magic.
+
+A numeric field of version 1 has only the largest number over all genes of an allele. Readers give it for
+each gene and warn, as it can be that of another gene; importing again separates them. Such a layer
+stays version 1 when alleles are erased from it.
 
 Integers are little-endian. `varint` is LEB128; `str` is a `u32` length and UTF-8 bytes.
 
@@ -10,11 +18,11 @@ Integers are little-endian. `varint` is LEB128; `str` is a `u32` length and UTF-
 
 | Part | Content |
 |---|---|
-| magic | `WANL\x01\0\0\0` |
+| magic | `WANL\x01\0\0\0`; `WANL\x02\0\0\0` in version 2 |
 | `u32` | header length |
 | `u32` | CRC32 of the header |
 | header | see below |
-| magic | `WANB\x01\0\0\0` |
+| magic | `WANB\x01\0\0\0`; `WANB\x02\0\0\0` in version 2 |
 | `u32`, `u32` | length and CRC32 of the directory |
 | directory | per window: contig `u16`, window `u32`, sites `u32`, raw length `u32`, packed length `u32`, CRC32 of the packed block `u32` |
 | blocks | one Zstd frame per window, in directory order |
@@ -31,6 +39,11 @@ windows. Windows without an annotated allele are left out.
    `u8` loss-of-function confidence (0 none, 1 low, 2 high), and `str` Sequence Ontology terms, sorted
    and joined by `&`.
 4. `varint` count of numeric columns, each `str` name.
+5. Version 2 only: `varint` count of text fields, each `str` name and `u8` place of the dictionary: 1 if
+   it follows here, 0 if each block has its own. Nothing follows the last field.
+
+A dictionary is a `varint` count of values, then each value as `varint` length and UTF-8 bytes. Values
+are not empty and strictly ascend by their bytes, so a text is found by binary search.
 
 ## Block
 
@@ -38,12 +51,26 @@ windows. Windows without an annotated allele are left out.
    `alleles.wmeta` version 3: the digest of the allele list, then positions and alleles.
 2. Per site a `varint`: 0 if the input did not have the allele, otherwise 1 + the number of genes.
 3. Per gene of each annotated site, two `varint`: index of the gene and index of the effect.
-4. Per numeric column, one `f32` per site; NaN if there is no number. A missing number is never zero.
+4. Per numeric column, one `f32` per site: the largest number of the allele over all its genes, or NaN if
+   there is none. A missing number is never zero.
+5. Version 2 only, per numeric column, the genes of part 3 whose number is not that of part 4:
+   1. `varint` count;
+   2. one `varint` per gene: how many genes of part 3 lie between it and the previous one of this list, or
+      before it for the first;
+   3. one `f32` per gene, smaller than that of part 4, or NaN if this gene has no number.
+6. Version 2 only, per text field:
+   1. the dictionary of the block, if the header does not have it;
+   2. one `varint` per slot: the number of its values;
+   3. the values of all slots, each a `varint` index into the dictionary, strictly ascending within a slot.
+
+   Each annotated site has one slot for the allele as such, then one per gene in the order of part 3.
+   A site that the input did not have has no slot.
 
 Because a block repeats the sites, a layer stays valid when later samples add alleles: a reader
 compares the digest with that of the current site list and, if they differ, matches position, `REF`
 and `ALT`. Alleles added since have no annotation until the next import. Erasing a subject removes the
-alleles that only this subject carried from every layer.
+alleles that only this subject carried from every layer, with their numbers, texts and all dictionary entries
+that no other allele uses.
 
 ## Matching
 
@@ -55,4 +82,67 @@ base) and matched by contig, position, `REF` and `ALT`. An effect belongs to one
 - `ANN`: by the allele name of `SnpEff`, which is the `ALT` text.
 
 Transcripts of the same gene are united: highest impact, highest confidence, all terms. Numbers that
-differ between transcripts or records give the largest.
+differ between transcripts or records of a gene, or that one cell joins by `&`, give the largest.
+
+## Numeric fields
+
+Numbers belong to an allele or to an allele and gene in the same way as texts (see below): those of `CSQ`,
+`ANN` and tables that name genes to the gene of their entry, also if the entry has no gene, and those of
+`INFO` and of other tables to the allele, for each of its genes. A gene has the larger of the two, and no
+number if neither exists, whatever its neighbours have.
+
+Most numbers are the same for all genes of an allele, so a column stays one array per window, and only the
+genes that differ are listed beside it. A column in which none does takes one byte more per window.
+
+## Text fields
+
+**Place of the dictionary.** A field has one dictionary in the header if it has at most 4096 distinct
+values of together at most 256 KiB, and otherwise one per block. Classifications, prediction words and the
+like fall under the limit: a filter turns a text into an index once, before it reads any block, and can
+list the known values to report a misspelt one. Values that are nearly unique, such as `HGVSp` or rs
+numbers of a genome, would make a header of gigabytes that every command had to read. In the blocks
+they are compressed and read only with their window, and a filter looks the text up once per block. The
+known values of such a field cannot be listed without reading the layer. The choice and the order depend on
+the values alone, not on the order of the input. Alleles that the store does not have add no value.
+
+**Allele or gene.** A text from `CSQ`, `ANN` or a table that names genes belongs to the allele *and* the
+gene of its entry, as `HGVSp` does. An entry without a gene, such as one of a regulatory region, is kept
+as a gene without a name, and its texts are not given to the other genes. A text from `INFO`, or from a table
+without the columns `GENE` and `GENE_ID`, belongs to the allele as such and holds for each of its genes.
+The two are in different slots. A value that the allele has as such is not repeated for its genes. The
+values of a gene are those of both slots. Transcripts and records of the same gene are united.
+
+**Terms.** A text is divided before it is stored:
+
+| Field | Separators |
+|---|---|
+| classification: `CLNSIG`, `CLIN_SIG`, `ONC`, `SCI`, also as `<source>_CLNSIG`, `<source>_CLIN_SIG` | `&` `\|` `/` `,` `;` |
+| other fields of ClinVar, whose name or its last part begins with `CLN`, such as `CLNDN` | `\|` and those of the next rows |
+| of `CSQ` or `ANN` | `&` |
+| of `INFO` | `,` unless `_` follows |
+| of a table | `&` |
+
+- Names are compared without regard to case. The last part of a name is what follows its last character
+  other than a letter or digit.
+- `Pathogenic/Likely_pathogenic` gives `Pathogenic` and `Likely_pathogenic`. A term is never divided at `_`,
+  so `Conflicting_interpretations_of_pathogenicity` is one term and is not `Pathogenic`.
+- ClinVar writes `_` for a space. Its `,_` divides a classification, and `_` at the beginning of a term
+  is removed: `Pathogenic,_low_penetrance` gives `Pathogenic` and `low_penetrance`. In other fields of `INFO`
+  it is part of the text, as in `Deafness,_autosomal_recessive`.
+- `SIFT` and `PolyPhen` give the word without the score: `tolerated(0.2)` gives `tolerated`.
+- Spaces around a term are removed. Empty terms and `.` are missing, as is a text of only `-`.
+- In a `VCF`, `%3A %3B %3D %25 %2C %0D %0A %09` are decoded once, after the division. Other percent signs
+  stay. Tables have no escapes.
+- Case is kept: VEP writes `pathogenic`, ClinVar `Pathogenic`.
+
+**Values per allele in `INFO`.** With `Number=A` or `R` each allele gets its own value, and another number
+of values is an error. With `Number=1` or another fixed number, all alleles of the record get the text. With
+`Number=.` or `G`, this holds for records with one alternate allele and for single values; a list at a record
+with several alternate alleles is an error, as it does not say which allele each value is about.
+
+**Tables.** `query --mode summary` writes a field as one column. A number is written once if all genes have
+the same, and otherwise one per gene, separated by `;` in the order of `GENE`, with `NA` for none. In a text
+field, values are sorted and separated by
+`,`, genes in the same way. If all genes have the same values, they are written once. `NA` stands
+for no value. In a value, `%`, `,`, `;` and control characters are written as `%` and two hexadecimal digits
+per byte, and the value `NA` as `%4EA`.

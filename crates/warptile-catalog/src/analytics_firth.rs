@@ -5,7 +5,9 @@
     reason = "these functions must become a part of the vectorised caller"
 )]
 
-use crate::analytics_blocks::{self, Block, LANES, Lanes, times, vectorised};
+use fearless_simd::Simd;
+
+use crate::analytics_blocks::{self, Block, LANES, Lanes, Squares, times, with_vectors};
 use crate::analytics_linalg::{
     cholesky, dot, inverse_from_factor, solve_lower, solve_lower_transposed,
 };
@@ -84,6 +86,17 @@ struct Slope {
     lower: Vec<Vec<f64>>,
 }
 
+/// `L L' x` for a triangular `L` given by its rows and an `x` that is 0 beyond its end.
+fn product_with_square(lower: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
+    let mut scaled = vec![0.0; lower.len()];
+    for (line, x) in lower.iter().zip(x) {
+        for (sum, l) in scaled.iter_mut().zip(line) {
+            *sum += l * x;
+        }
+    }
+    lower.iter().map(|line| dot(line, &scaled)).collect()
+}
+
 impl Penalised {
     fn visited(&self) -> Vec<Visited> {
         let rows = self.predictors.chunks(LANES.saturating_mul(self.width));
@@ -95,7 +108,7 @@ impl Penalised {
                 }
                 Visited {
                     predictors: Block::new(rows, self.width),
-                    softplus: analytics_blocks::logistic(&eta).1,
+                    softplus: with_vectors!(simd => analytics_blocks::logistic(simd, &eta)).1,
                     eta,
                     y,
                 }
@@ -104,14 +117,11 @@ impl Penalised {
     }
 
     fn at(&self, visited: &[Visited], change: &[f64]) -> Option<Slope> {
-        vectorised(
-            #[inline(always)]
-            || self.at_with(visited, change),
-        )
+        with_vectors!(simd => self.at_with(simd, visited, change))
     }
 
     #[inline(always)]
-    fn at_with(&self, visited: &[Visited], change: &[f64]) -> Option<Slope> {
+    fn at_with<S: Simd>(&self, simd: S, visited: &[Visited], change: &[f64]) -> Option<Slope> {
         let mut information = self.rest_information.clone();
         let mut gradient = self.rest_gradient.clone();
         let mut value = dot(&gradient, change);
@@ -127,22 +137,24 @@ impl Penalised {
                 *gradient -= v * x;
             }
         }
+        let mut squares = Squares::new(self.width);
         let mut points = Vec::with_capacity(visited.len());
         for block in visited {
-            let mut eta = block.predictors.linear(change);
+            let mut eta = block.predictors.linear(simd, change);
             for ((eta, y), start) in eta.iter_mut().zip(&block.y).zip(&block.eta) {
                 value += y * *eta;
                 *eta += start;
             }
-            let (mu, softplus) = analytics_blocks::logistic(&eta);
+            let (mu, softplus) = analytics_blocks::logistic(simd, &eta);
             value -= softplus - block.softplus;
             let mut weights = mu;
             for weight in &mut weights {
                 *weight *= 1.0 - *weight;
             }
-            block.predictors.add_squares(&weights, &mut information);
+            block.predictors.add_squares(simd, &weights, &mut squares);
             points.push((mu, weights));
         }
+        squares.add_to(&mut information);
         let lower = cholesky(&information, f64::MIN_POSITIVE)?;
         let inverse = inverse_from_factor(&lower);
         value += lower
@@ -150,17 +162,19 @@ impl Penalised {
             .filter_map(|l| l.last())
             .map(|d| d.ln())
             .sum::<f64>();
+        let mut squares = Squares::new(self.width);
         for (block, (mu, weights)) in visited.iter().zip(points) {
-            let penalties = times(&weights, &block.predictors.quadratic_form(&inverse));
+            let penalties = times(&weights, &block.predictors.quadratic_form(simd, &inverse));
             let mut slopes = penalties;
             for ((slope, y), mu) in slopes.iter_mut().zip(&block.y).zip(&mu) {
                 *slope = *slope * (0.5 - mu) + (y - mu);
             }
-            block.predictors.add_products(&slopes, &mut gradient);
+            block.predictors.add_products(simd, &slopes, &mut gradient);
             // The curvature has this weight once more for the penalty.
             let weights = times(&weights, &penalties);
-            block.predictors.add_squares(&weights, &mut information);
+            block.predictors.add_squares(simd, &weights, &mut squares);
         }
+        squares.add_to(&mut information);
         let lower = cholesky(&information, f64::MIN_POSITIVE)?;
         Some(Slope {
             value,
@@ -169,15 +183,16 @@ impl Penalised {
         })
     }
 
-    /// Maximum over the first `free` coefficients from `change`, which holds the result.
+    /// Maximum over the first `free` coefficients from `change`, which holds the result. `now` is the
+    /// likelihood there.
     fn climb(
         &self,
         visited: &[Visited],
         free: usize,
         change: &mut [f64],
+        mut now: Slope,
         precise: Precise,
     ) -> Option<Slope> {
-        let mut now = self.at(visited, change)?;
         let mut before = f64::INFINITY;
         for _ in 0..MAX_ITERATIONS {
             // The factor of the leading part of a matrix is the leading part of its factor.
@@ -203,6 +218,10 @@ impl Penalised {
             let shrinks = before.is_finite() && gain * (gain / before) < precise.left;
             if gain < precise.gain && shrinks && largest <= MAX_STEP {
                 now.value += 0.5 * gain;
+                let lost = product_with_square(&now.lower, &step);
+                for (gradient, lost) in now.gradient.iter_mut().zip(lost) {
+                    *gradient -= lost;
+                }
                 return Some(now);
             }
             before = gain;
@@ -234,10 +253,13 @@ impl Penalised {
             *change = *start;
         }
         let visited = self.visited();
-        let without = self.climb(&visited, self.width.saturating_sub(1), &mut change, VALUE)?;
-        let with = self.climb(&visited, self.width, &mut change, COEFFICIENTS)?;
+        let start = self.at(&visited, &change)?;
+        let covariates = self.width.saturating_sub(1);
+        let without = self.climb(&visited, covariates, &mut change, start, VALUE)?;
+        let value = without.value;
+        let with = self.climb(&visited, self.width, &mut change, without, COEFFICIENTS)?;
         let beta = change.last().copied()?;
-        let ratio = 2.0 * (with.value - without.value);
+        let ratio = 2.0 * (with.value - value);
         Some(Estimate {
             beta,
             se: with.lower.last()?.last()?.recip(),

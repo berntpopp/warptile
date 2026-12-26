@@ -113,7 +113,11 @@ impl SampleMap {
             .collect()
     }
 
-    fn check_matches(&self, planned: &[PlannedCallset]) -> Result<(), CoreError> {
+    /// Fails unless the table and the input have the same samples.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] naming the others.
+    pub fn check_matches(&self, planned: &[PlannedCallset]) -> Result<(), CoreError> {
         let present: BTreeSet<&str> = planned.iter().map(|p| p.sample.as_str()).collect();
         let absent: Vec<&str> = self
             .rows
@@ -156,6 +160,7 @@ pub fn check_new_callsets(
     if let Some(map) = map {
         map.check_matches(planned)?;
     }
+    check_identifiers(engine, planned)?;
     let taken: BTreeMap<GlobalSubjectId, CallsetId> = engine
         .callsets()
         .filter(|(_, c)| {
@@ -163,6 +168,26 @@ pub fn check_new_callsets(
         })
         .map(|(&id, c)| (c.subject, id))
         .collect();
+    for p in planned {
+        if let Some(active) = taken.get(&p.subject) {
+            return Err(CoreError::Storage(format!(
+                "active {partition:?} callset {} already exists for subject {} (sample {}) modality {modality:?}; use replace, or ingest with --keep-current or --make-current to store both; nothing was ingested",
+                active.0, p.subject.0, p.sample
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fails if a planned callset has an identifier that is used already, or the subject of another one
+/// or an erased one.
+///
+/// # Errors
+/// Same as [`check_new_callsets`].
+pub fn check_identifiers(
+    engine: &WarptileEngine,
+    planned: &[PlannedCallset],
+) -> Result<(), CoreError> {
     let mut callsets = BTreeSet::new();
     let mut subjects = BTreeSet::new();
     for p in planned {
@@ -180,12 +205,6 @@ pub fn check_new_callsets(
                 p.callset.0,
                 p.sample,
                 partly_stored(engine, planned)
-            )));
-        }
-        if let Some(active) = taken.get(&p.subject) {
-            return Err(CoreError::Storage(format!(
-                "active {partition:?} callset {} already exists for subject {} (sample {}) modality {modality:?}; use replace; nothing was ingested",
-                active.0, p.subject.0, p.sample
             )));
         }
         if !subjects.insert(p.subject) {

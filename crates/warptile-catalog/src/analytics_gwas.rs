@@ -88,6 +88,12 @@ impl GwasRegion {
     pub(crate) fn range(&self) -> Range<u32> {
         self.start_0based.unwrap_or(0)..self.end_0based_excl.unwrap_or(u32::MAX)
     }
+
+    /// Whether the region has this 0-based position.
+    #[must_use]
+    pub fn contains(&self, contig: ContigId, pos_0based: u32) -> bool {
+        self.contig.is_none_or(|c| c == contig) && self.range().contains(&pos_0based)
+    }
 }
 
 /// Subjects, traits and covariates of a GWAS, ready to be applied to variants.
@@ -314,7 +320,8 @@ impl WarptileEngine {
             .collect()
     }
 
-    /// Tests the alleles of `region` in one window, ascending by position and allele.
+    /// Tests the alleles of `region` in one window, ascending by position and allele: all, or only
+    /// `alleles`.
     ///
     /// # Errors
     /// Returns `.wtl` storage or decoding errors.
@@ -323,6 +330,7 @@ impl WarptileEngine {
         plan: &GwasPlan,
         region: GwasRegion,
         window: WindowId,
+        alleles: Option<&BTreeSet<AlleleUid>>,
     ) -> Result<Vec<GwasSite>, CoreError> {
         let mut out = Vec::new();
         let mut cache = NullCache::new();
@@ -334,7 +342,7 @@ impl WarptileEngine {
             range: region.range(),
             order: PrecedenceOrder::default_for_class(VariantClass::Snv),
             only: plan.modality,
-            alleles: None,
+            alleles,
         };
         let ctx = self.query_context();
         self.leaving_tile_cache(window, || {
@@ -364,7 +372,7 @@ impl WarptileEngine {
         let mut out = Vec::new();
         map_windows_in_order(
             &self.gwas_windows(region),
-            |&window| self.gwas_window(plan, region, window),
+            |&window| self.gwas_window(plan, region, window, None),
             |part| out.extend(part),
         )?;
         Ok(out)

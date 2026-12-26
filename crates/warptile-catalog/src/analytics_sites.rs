@@ -17,8 +17,10 @@ use crate::query::QueryContext;
 use crate::query_stripe::StripeScan;
 use crate::query_window::{RegionRequest, Visit, WindowScan};
 
-/// Most windows that [`map_windows_in_order`] gives to a thread at once.
-const MOST_TOGETHER: usize = 64;
+/// Most windows per thread of which [`map_windows_in_order`] holds results.
+const MOST_PER_THREAD: usize = 256;
+/// Parts of a batch of windows, per thread.
+const PARTS_PER_THREAD: usize = 16;
 
 /// Subjects of an analysis in ascending order, with constant-time lookup by stripe.
 pub(crate) struct SubjectIndex {
@@ -330,19 +332,22 @@ pub(crate) fn map_windows_in_order<T: Sync, R: Send>(
     map: impl Fn(&T) -> Result<R, CoreError> + Sync,
     mut merge: impl FnMut(R),
 ) -> Result<(), CoreError> {
-    let batch = rayon::current_num_threads().saturating_mul(4).max(1);
-    let (mut left, mut together) = (windows, 1_usize);
+    let threads = rayon::current_num_threads().max(1);
+    let (mut left, mut size) = (windows, threads.saturating_mul(4));
     while !left.is_empty() {
-        let (now, later) = left.split_at(batch.saturating_mul(together).min(left.len()));
+        let (now, later) = left.split_at(size.min(left.len()));
         left = later;
         let started = Instant::now();
-        let results = now.par_iter().with_min_len(together).map(&map);
+        // The threads wait for the last part of a batch, so that parts have to be small.
+        let part = (now.len() / threads.saturating_mul(PARTS_PER_THREAD)).max(1);
+        let results = now.par_iter().with_min_len(part).map(&map);
         let results: Vec<R> = results.collect::<Result<_, _>>()?;
         let elapsed = started.elapsed();
-        if elapsed < Duration::from_millis(20) {
-            together = together.saturating_mul(2).min(MOST_TOGETHER);
-        } else if elapsed > Duration::from_millis(100) {
-            together = (together / 2).max(1);
+        if elapsed < Duration::from_millis(100) {
+            let most = threads.saturating_mul(MOST_PER_THREAD);
+            size = size.saturating_mul(2).min(most);
+        } else if elapsed > Duration::from_millis(400) {
+            size = (size / 2).max(threads.saturating_mul(4));
         }
         results.into_iter().for_each(&mut merge);
     }

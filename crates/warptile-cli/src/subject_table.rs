@@ -402,7 +402,7 @@ fn unknown_samples(label: &str, unknown: &[String]) -> CoreError {
     ))
 }
 
-fn is_missing(cell: &str) -> bool {
+pub(crate) fn is_missing(cell: &str) -> bool {
     matches!(cell, "" | ".") || cell.eq_ignore_ascii_case("na") || cell.eq_ignore_ascii_case("nan")
 }
 

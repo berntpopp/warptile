@@ -22,9 +22,14 @@ use std::ops::Range;
 
 use warptile_capsule::{SiteCalls, WarpCapsuleData};
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
-use warptile_core::{CallsetId, ContigId, CoreError, normalize_linear_allele};
+use warptile_core::{
+    AlleleFlags, AllelePayload, AlleleUid, CallsetId, ContigId, CoordSystemDigest, CoreError,
+    LocusAnchor, VariantClass, normalize_linear_allele,
+};
 
+use crate::stored_callset::ListedPositions;
 use crate::vcf_export::CohortVariantSite;
+use crate::vcf_ingest::compute_linear_allele_flags;
 
 /// Magic of a stored site list.
 pub const MAGIC_SITE_LIST_V1: [u8; 8] = *b"WSLT\x01\x00\x00\x00";
@@ -371,29 +376,9 @@ impl<'a> SiteList<'a> {
     /// Returns [`CoreError::Codec`] if the list does not belong to the capsule, and decoding errors.
     pub fn expand_runs(&self, data: &WarpCapsuleData) -> Result<WarpCapsuleData, CoreError> {
         self.check_owner(data)?;
-        let mut positions = BTreeSet::new();
-        for block in self.blocks() {
-            let sites = block?.into_iter().flatten();
-            positions.extend(sites.map(|s| (s.contig, s.pos_0based)));
-        }
         let mut out = data.clone();
         out.site_calls = None;
-        out.ref_blocks.clear();
-        for block in &data.ref_blocks {
-            if !block.attrs.sites_only {
-                out.ref_blocks.push(*block);
-                continue;
-            }
-            // A run ends at every line without a call, so all lines inside it are called.
-            let start = (block.contig, block.start_0based);
-            for &(_, pos) in positions.range(start..(block.contig, block.end_0based_excl)) {
-                let mut site = *block;
-                site.start_0based = pos;
-                site.end_0based_excl = pos.saturating_add(1);
-                site.attrs.sites_only = false;
-                out.ref_blocks.push(site);
-            }
-        }
+        out.ref_blocks = ListedPositions::of(self)?.expand(&data.ref_blocks);
         Ok(out)
     }
 
@@ -426,6 +411,60 @@ impl<'a> SiteList<'a> {
                     }
                 }
                 line = line.saturating_add(1);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The alleles that the lines name with bases, as the ingest listed them. Symbolic alleles are
+    /// left out, because their identity needs `INFO` fields that a list does not have.
+    ///
+    /// # Errors
+    /// Returns decoding errors.
+    pub fn linear_sites(
+        &self,
+        coord_system: CoordSystemDigest,
+    ) -> Result<Vec<CohortVariantSite>, CoreError> {
+        let mut out = Vec::new();
+        for block in self.blocks() {
+            for site in block?.into_iter().flatten() {
+                for alt in site.alts.iter().flatten() {
+                    if alt == "*" || !alt.bytes().all(|b| b.is_ascii_alphabetic()) {
+                        continue;
+                    }
+                    let (contig, pos_0based, ref_bases, alt_bases) = allele_key(
+                        site.contig,
+                        site.pos_0based,
+                        site.ref_bases.as_bytes(),
+                        &alt_bytes(alt),
+                    );
+                    let flags =
+                        compute_linear_allele_flags(pos_0based, &ref_bases, &alt_bases, alt);
+                    let anchor = LocusAnchor::Linear {
+                        contig,
+                        pos_0based,
+                        ref_len: to_u32(ref_bases.len())?,
+                    };
+                    let payload = AllelePayload::LinearAlt {
+                        ref_bases: ref_bases.clone(),
+                        alt_bases: alt_bases.clone(),
+                    };
+                    out.push(CohortVariantSite {
+                        contig,
+                        pos_0based,
+                        ref_bases,
+                        alt_bases,
+                        allele_uid: AlleleUid::compute(coord_system, &anchor, &payload),
+                        variant_class: if flags.contains(AlleleFlags::IS_SV) {
+                            VariantClass::StructuralVariant
+                        } else if flags.contains(AlleleFlags::IS_SNV) {
+                            VariantClass::Snv
+                        } else {
+                            VariantClass::SmallIndel
+                        },
+                        record_id: site.record_id.clone(),
+                    });
+                }
             }
         }
         Ok(out)
