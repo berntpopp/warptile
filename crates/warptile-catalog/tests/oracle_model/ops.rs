@@ -303,14 +303,15 @@ fn arb_germline_payload() -> impl Strategy<Value = GermlinePayloadGen> {
         )
 }
 
-/// Strategy producing one randomized state-machine [`Op`].
-pub fn arb_op() -> impl Strategy<Value = Op> {
+/// Strategy producing an [`Op`] that adds, replaces or removes data of one of the `subjects`.
+pub fn arb_people_op(subjects: Vec<usize>) -> impl Strategy<Value = Op> {
+    let subject = prop::sample::select(subjects);
     prop_oneof![
-        2 => (0_usize..10, arb_karyotype()).prop_map(|(subject_idx, karyotype)| Op::SetKaryotype {
+        2 => (subject.clone(), arb_karyotype()).prop_map(|(subject_idx, karyotype)| Op::SetKaryotype {
             subject_idx,
             karyotype,
         }),
-        8 => (0_usize..10, 0_usize..8, arb_germline_payload()).prop_map(
+        8 => (subject.clone(), 0_usize..8, arb_germline_payload()).prop_map(
             |(subject_idx, modality_idx, payload)| Op::IngestOrReplaceGermline {
                 subject_idx,
                 modality_idx,
@@ -318,7 +319,7 @@ pub fn arb_op() -> impl Strategy<Value = Op> {
             },
         ),
         3 => (
-            0_usize..10,
+            subject.clone(),
             0_usize..8,
             prop::collection::vec(
                 (0_usize..12, 0_u8..2, 1_u8..=255).prop_map(|(locus_idx, alt_idx, vaf_byte)| {
@@ -342,14 +343,21 @@ pub fn arb_op() -> impl Strategy<Value = Op> {
                     }
                 },
             ),
-        3 => (0_usize..10, 0_usize..8, any::<bool>()).prop_map(
+        3 => (subject.clone(), 0_usize..8, any::<bool>()).prop_map(
             |(subject_idx, modality_idx, somatic)| Op::DeleteCallset {
                 subject_idx,
                 modality_idx,
                 somatic,
             },
         ),
-        1 => (0_usize..10).prop_map(|subject_idx| Op::ShredSubject { subject_idx }),
+        1 => subject.prop_map(|subject_idx| Op::ShredSubject { subject_idx }),
+    ]
+}
+
+/// Strategy producing one randomized state-machine [`Op`].
+pub fn arb_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        17 => arb_people_op((0..10).collect()),
         2 => (0_usize..8, 0_u8..5).prop_map(|(modality_idx, scope_kind)| Op::SetAssayScope {
             modality_idx,
             scope_kind,

@@ -10,16 +10,22 @@
 
 mod oracle_model;
 
+use std::collections::BTreeMap;
+
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 use tempfile::TempDir;
 use warptile_catalog::WarptileEngine;
+use warptile_core::{VariantClass, WindowId};
 
 use crate::oracle_model::Universe;
 use crate::oracle_model::adversarial_core;
 use crate::oracle_model::adversarial_safety;
-use crate::oracle_model::assert_analytics::assert_scores_and_associations;
+use crate::oracle_model::assert_analytics::{
+    assert_scores_and_associations, assert_window_summaries,
+};
 use crate::oracle_model::assertions::assert_full_equivalence;
-use crate::oracle_model::ops::{Op, arb_op_sequence};
+use crate::oracle_model::ops::{Op, arb_op_sequence, arb_people_op};
 use crate::oracle_model::ops_exec::apply_op;
 use crate::oracle_model::ops_versions::{VersionOp, apply_version_op, arb_version_ops};
 use crate::oracle_model::oracle::ReferenceOracle;
@@ -144,6 +150,77 @@ proptest! {
             assert_full_equivalence(&reopened, &oracle, &universe, "versions_reopen").await;
         });
     }
+}
+
+/// People added, replaced and removed after the summaries were written: these with the data of the
+/// later people give what the genotypes do.
+#[test]
+fn differential_summaries_with_people_added_later() {
+    const FIRST: [usize; 4] = [0, 3, 5, 8];
+    const LATER: [usize; 6] = [1, 2, 4, 6, 7, 9];
+    let extended = std::cell::Cell::new((0, 0));
+    let config = ProptestConfig {
+        cases: 128,
+        max_shrink_iters: 2_048,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let ops = (
+        prop::collection::vec(arb_people_op(FIRST.to_vec()), 3..=8),
+        prop::collection::vec(
+            prop_oneof![
+                9 => arb_people_op(LATER.to_vec()),
+                1 => arb_people_op(FIRST.to_vec()),
+            ],
+            4..=14,
+        ),
+        any::<bool>(),
+    );
+    let run = |(first, later, list_all): (Vec<Op>, Vec<Op>, bool)| {
+        block_on(async {
+            let universe = Universe::standard();
+            let cfg = universe.engine_config();
+            let mut engine = WarptileEngine::init_in_memory(cfg.clone()).await.unwrap();
+            let mut oracle = ReferenceOracle::new(&cfg);
+            let mut next = 1_u64;
+            for op in &first {
+                apply_op(&mut engine, &mut oracle, op, &universe, &mut next).await;
+            }
+            for stripe_idx in 0..universe.stripes.len() {
+                let force = true;
+                let op = Op::CompactStripe { stripe_idx, force };
+                apply_op(&mut engine, &mut oracle, &op, &universe, &mut next).await;
+            }
+            let listed = |window| {
+                if list_all {
+                    universe.listed_alleles(window)
+                } else {
+                    Vec::new()
+                }
+            };
+            engine.refresh_window_summaries(&listed).await.unwrap();
+            let count = |&window: &WindowId| {
+                let class = VariantClass::Snv;
+                let summary = engine.window_summary(window, class).unwrap();
+                summary.map(|s| (window, s.rows().len()))
+            };
+            let known: BTreeMap<_, _> = universe.windows.iter().filter_map(count).collect();
+            for (idx, op) in later.iter().enumerate() {
+                apply_op(&mut engine, &mut oracle, op, &universe, &mut next).await;
+                let step = format!("later step={idx} op={op:?}");
+                let more = assert_window_summaries(&engine, &universe, &known, &step);
+                let (all, new) = extended.get();
+                extended.set((all + more.0, new + more.1));
+            }
+            // What the summaries were compared with is right.
+            assert_full_equivalence(&engine, &oracle, &universe, "after the last").await;
+        });
+        Ok(())
+    };
+    TestRunner::new(config).run(&ops, run).unwrap();
+    let (all, with_new_alleles) = extended.get();
+    assert!(all > 1_000, "{all}");
+    assert!(with_new_alleles > 100, "{with_new_alleles}");
 }
 
 #[tokio::test]

@@ -16,7 +16,8 @@ const WINDOWS_PER_THREAD: usize = 4;
 
 impl WarptileEngine {
     /// Writes a summary for every compacted window that has no current one, and commits. Returns the
-    /// number of summaries written. Windows with much data that is not compacted are left out.
+    /// number of summaries written. Windows with much data that is not compacted are left out, and
+    /// so are those that only lack the data of subjects added later, which readers add.
     ///
     /// `listed` names the alleles of a window that must have a row even if nobody carries them,
     /// ordered by position and identifier.
@@ -75,6 +76,15 @@ impl WarptileEngine {
         Ok(written)
     }
 
+    /// Whether a compacted window has no summary at all, as after its tiles were rewritten.
+    #[must_use]
+    pub fn has_unsummarized_windows(&self) -> bool {
+        let mut windows = self.partitions.super_tiles.iter();
+        windows.any(|(id, tile)| {
+            !tile.stripes.is_empty() && self.partitions.window_summary(id.window).is_none()
+        })
+    }
+
     fn build_if_outdated(
         &self,
         window: WindowId,
@@ -84,8 +94,8 @@ impl WarptileEngine {
         let read = self.read_window_summary(window, VariantClass::Snv);
         let stored = read.ok().flatten();
         if let Some((current, now)) = &stored
-            && current.is_of(*now)
-            && current.lists(&allele_list_digest(listed))
+            && current.is_of(now)
+            && (!now.later.is_empty() || current.lists(&allele_list_digest(listed)))
         {
             return Ok(None);
         }

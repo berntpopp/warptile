@@ -158,6 +158,11 @@ impl IntervalSweep {
         }
     }
 
+    /// Position up to which the planes stay as they are, exclusive.
+    fn steady_until(&self) -> u32 {
+        self.events.get(self.next).map_or(u32::MAX, |e| e.pos)
+    }
+
     fn plane(&self, group: u8, kind: PlaneKind) -> Option<&CountedPlane> {
         self.planes
             .get(
@@ -351,6 +356,12 @@ impl HotOverlay {
         self.sweep.seek(pos);
         let covered = self.cover.contains(modality, pos);
         self.sweep.add_to(modality.as_u8(), covered, ev);
+    }
+
+    /// Position up to which [`Self::add_to`] adds the same as at the current one, exclusive. Runs,
+    /// which do not occur in uncompacted data, would change it.
+    pub(crate) fn steady_until(&self) -> u32 {
+        self.sweep.steady_until()
     }
 
     /// Uncompacted germline carrier calls of `(pos, uid)`.

@@ -14,7 +14,7 @@ use warptile_core::{
 use warptile_stripe::SitePlane;
 
 use crate::facts::{Fact, allele_scan_locus};
-use crate::query::QueryContext;
+use crate::query::{QueryContext, ScanSubjects};
 use crate::query_stripe::{ScanRequest, StripeScan};
 use crate::tile_codec::extract_subject_facts;
 
@@ -144,13 +144,26 @@ impl<'a> WindowScan<'a> {
         if range.is_empty() {
             return Ok(out);
         }
+        // The other scans of some alleles visit so many that a tile is better decoded at once.
+        let positions = match (ctx.scanned, request.alleles) {
+            (ScanSubjects::Except(_), Some(wanted)) => {
+                let positions = wanted
+                    .iter()
+                    .filter_map(|uid| Some(allele_scan_locus(uid)?.1));
+                let mut positions: Vec<u32> = positions.filter(|p| range.contains(p)).collect();
+                positions.sort_unstable();
+                positions.dedup();
+                Some(positions)
+            }
+            _ => None,
+        };
         let scan_request = ScanRequest {
             contig: request.contig,
             range: range.clone(),
             order: request.order,
             only: request.only,
             phase: false,
-            positions: None,
+            positions,
         };
         let stripes = ctx.stripes_in_window(window).into_iter();
         for stripe in stripes.filter(|&stripe| wanted(stripe)) {

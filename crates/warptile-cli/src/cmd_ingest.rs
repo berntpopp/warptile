@@ -23,7 +23,9 @@ use warptile_io::{
 
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
-use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
+use crate::cmd_write::{
+    has_callset_of, refresh_summaries, refresh_summaries_after_adding, sync_contig_ploidy_kinds,
+};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::ingest_versions;
@@ -164,6 +166,7 @@ async fn ingest_vcf_by_callset(
             subject,
         })
         .collect();
+    let is_known = has_callset_of(engine, planned.iter().map(|p| p.subject));
     meta.index_sites(callsets.take_sites());
     check_and_register(engine, meta, sample_map, params, &planned, input)?;
     commit_scope_first(engine, args).await?;
@@ -178,6 +181,7 @@ async fn ingest_vcf_by_callset(
         per_callset.extend(stream_ingested_callsets(engine, batch, params).await?);
     }
     let snapshot = engine.flush().await?;
+    refresh_summaries_after_adding(engine, meta, is_known).await;
     Ok(json!({
         "status": "ingested",
         "storage_profile": params.storage_profile.as_str(),

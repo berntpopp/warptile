@@ -356,6 +356,27 @@ pub(crate) async fn refresh_summaries(engine: &mut WarptileEngine, meta: &StoreM
     }
 }
 
+/// [`refresh_summaries`] after callsets were added. The summaries stay usable if these are the first
+/// ones of their subjects (`!is_known`) and no tile was rewritten.
+pub(crate) async fn refresh_summaries_after_adding(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    is_known: bool,
+) {
+    if is_known || engine.has_unsummarized_windows() {
+        refresh_summaries(engine, meta).await;
+    }
+}
+
+/// Whether the store has a callset of one of the `subjects`.
+pub(crate) fn has_callset_of(
+    engine: &WarptileEngine,
+    subjects: impl IntoIterator<Item = GlobalSubjectId>,
+) -> bool {
+    let mut subjects = subjects.into_iter();
+    subjects.any(|subject| !engine.callsets_for_subject(subject).is_empty())
+}
+
 pub(crate) fn sync_contig_ploidy_kinds(engine: &mut WarptileEngine, meta: &StoreMeta) {
     for (contig_id, kind) in meta.contigs.ploidy_kind_map() {
         engine.set_contig_ploidy_kind(contig_id, kind);
