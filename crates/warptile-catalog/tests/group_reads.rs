@@ -1,5 +1,11 @@
 //! Tests of sample groups that ask for the reads of calls without the allele.
-#![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation
+)]
 
 #[allow(dead_code)]
 mod oracle_model;

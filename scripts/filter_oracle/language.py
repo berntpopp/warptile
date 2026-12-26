@@ -508,6 +508,23 @@ class Parser:
         self.check_condition(samples, start)
         return samples
 
+    @staticmethod
+    def uses_gq(condition, depths):
+        """Whether the quality of any carrier changes whether it is counted."""
+        for flags in (("called", "carrier", "het"), ("called", "carrier", "hom"), ("called", "carrier")):
+            for passed, *chosen in product((True, False), repeat=len(depths) + 1):
+                def atom(node, gq):
+                    if node[0] == "flag":
+                        return passed if node[1] == "pass" else node[1] in flags
+                    if node[1] == "gq":
+                        if node[0] == "missing":
+                            return gq is None
+                        return None if gq is None else compare(gq, node[2], node[3])
+                    return chosen[depths.index(node)]
+                if len({kleene(condition, lambda n: atom(n, gq)) is True for gq in (None, 0, *GQ_LEVELS)}) > 1:
+                    return True
+        return False
+
     def check_condition(self, samples, token):
         """Refuses conditions that need values which are not stored."""
         condition, profile = samples.condition, self.language.cohort.profile
@@ -533,6 +550,8 @@ class Parser:
                 found = outcomes(flags, given, anything)
                 if True in found and len(found) > 1:
                     self.fail("gq and pass are known for carriers only; add `carrier and`", token)
+        if profile == "locus-gt" and self.uses_gq(condition, depths):
+            self.fail("the profile locus-gt has no gq of every call", token)
         if profile == "locus-bcf":
             for flags in (("called", "carrier", "het"), ("called", "carrier", "hom")):
                 for chosen in product((True, False), repeat=len(depths)):

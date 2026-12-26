@@ -257,20 +257,23 @@ The site list is `warptile_meta/site_lists/<list_id as 16 hex digits>.wslt`
   a Zstd frame of `numbers_len: u32 | numbers | text`.
 - Numbers of a line: `flags: u8`, contig `u16` (if `0x40`), varint difference to the
   previous `POS` in the block (`0` at its start and after a contig change), varint
-  `ALT` count, `QUAL` `f32` (if `0x08`), varint `INFO/END` (if `0x20`). Flag `0x02`:
-  the usual genotype is `0|0`.
+  `ALT` count, `QUAL` `f32` (if `0x08`), varint `INFO/END` (if `0x20`), reads (if `0x80`,
+  for files with `AD`; older releases refuse the list). Flag `0x02`: the usual genotype is `0|0`.
+- Reads: the samples with a genotype that lack `AD` for an allele of the line, then those that
+  have it but no `DP` above 0. A sample is its rank among the callsets, also after others are
+  erased. Each part is a varint count and varint differences to the previous sample; the count of
+  the second is one more, and `0` if it is left out. A line has no `0x80`, or no second part, if
+  that is so for more than `samples / 16 + 2`. Then nothing is known of calls without a witness.
 - Text of a line: `REF`, each `ALT`, `ID` (if `0x04`), `FILTER` (if `0x10`), each
   ended by a line feed.
-- An allele that no remaining subject carries is erased when subjects are shredded,
-  deleted or replaced: its `ALT` becomes empty. The same holds for `*`. A line that is
-  left with `*` only loses its `ID` and `END`, and a line without `ALT`s is reduced to
-  flag `0x01`. Lines keep their numbers.
+- An allele that no remaining subject carries is erased when subjects are shredded, deleted or replaced: its
+  `ALT` becomes empty. The same holds for `*`. A line that is left with `*` only loses its `ID` and `END`,
+  and a line without `ALT`s is reduced to flag `0x01`. Lines keep their numbers.
 
-Capsules without a list may have records whose `ALT` equals `REF`: these are source lines
-without `ALT`, and the blocks made of them are marked as listed, too.
-gVCF reference blocks are not listed; they stay blocks of the capsule. A list is
-removed with the last active callset that refers to it. Depth and quality of a listed
-hom-ref call are not stored per line, so exports give them as missing.
+Capsules without a list may have records whose `ALT` equals `REF`: these are source lines without `ALT`, and
+the blocks made of them are marked as listed, too. gVCF reference blocks are not listed; they stay blocks of
+the capsule. A list is removed with the last active callset that it names. Depth and quality of a listed hom-ref
+call are not stored per line, so exports give them as missing. `locus-bcf` lists only alleles and reads.
 
 ## 5. Seekable Contig Group Payloads & `GT_FLAG_OTHER_ALT`
 
