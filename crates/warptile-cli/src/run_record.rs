@@ -30,9 +30,9 @@ const LOCATIONS: [&str; 5] = [
     "run_record",
 ];
 /// Options that name what is written.
-const OUTPUTS: [&str; 3] = ["out", "output", "unrelated"];
+const OUTPUTS: [&str; 5] = ["out", "output", "unrelated", "pairs", "genes"];
 /// Parts of a status that hold paths.
-const PATH_KEYS: [&str; 5] = ["out", "output", "store", "input", "path"];
+const PATH_KEYS: [&str; 6] = ["out", "output", "store", "input", "path", "refresh_with"];
 /// Files of a `pgen` export, which is given as a prefix.
 const PGEN: [&str; 3] = ["pgen", "pvar", "psam"];
 
@@ -256,8 +256,10 @@ fn make_unique(file: &mut Value, used: &mut BTreeSet<String>) {
 }
 
 fn without_paths(status: &Value) -> Value {
-    let Value::Object(map) = status else {
-        return status.clone();
+    let map = match status {
+        Value::Object(map) => map,
+        Value::Array(list) => return list.iter().map(without_paths).collect(),
+        _ => return status.clone(),
     };
     let kept = map.iter().filter(|(k, _)| !PATH_KEYS.contains(&k.as_str()));
     let kept: Map<String, Value> = kept.map(|(k, v)| (k.clone(), without_paths(v))).collect();
@@ -305,5 +307,7 @@ mod tests {
     fn paths_are_left_out() {
         let status = json!({ "out": "/home/x/a", "n": 1, "a": { "store": "/y", "b": 2 } });
         assert_eq!(without_paths(&status), json!({ "n": 1, "a": { "b": 2 } }));
+        let status = json!([{ "file": "a", "path": "/home/x/a" }]);
+        assert_eq!(without_paths(&status), json!([{ "file": "a" }]));
     }
 }

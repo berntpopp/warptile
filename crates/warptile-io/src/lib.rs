@@ -53,31 +53,34 @@ pub use pgen::{
     PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK, PgenGenotype, PgenHeader, PgenHetPhase, PgenIndex,
     PgenSample, PgenSiteMeta, PgenVariantRecord, decode_pgen_variant_dosages,
     decode_pgen_variant_sparse, encode_pgen_genotypes, encode_pgen_phased_genotypes,
-    parse_pgen_header, sanitize_plink_token, write_pgen, write_plink2_fileset, write_psam,
-    write_pvar, write_pvar_header, write_pvar_row,
+    encode_pgen_planes, parse_pgen_header, sanitize_plink_token, write_pgen, write_plink2_fileset,
+    write_psam, write_pvar, write_pvar_header, write_pvar_row,
 };
 pub use rgfa::{
     GafWalkRecord, MAX_RGFA_LINE_BYTES, NOVEL_PREVIEW_MAX_BP, RgfaGraph, RgfaLink, RgfaSegment,
     RgfaWalk, SnarlSite, ingest_gaf_reader, ingest_gaf_walks, novel_assembly_record,
     parse_gaf_line, parse_gaf_path,
 };
-pub use site_list::{ListedSite, MAGIC_SITE_LIST_V1, SiteList, SiteListBuilder};
+pub use site_list::{
+    AlleleReads, ListedSite, MAGIC_SITE_LIST_V1, SiteList, SiteListBuilder, SiteReads,
+};
 pub use stored_callset::{ContigCalls, ListedPositions, StoredCall, StoredCallset};
 pub use vcf_export::{
     AdPlMode, CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,
     CohortVcfWriter, VcfExportOptions, call_width, export_capsule_bcf, export_capsule_vcf,
     export_capsule_vcf_bgzf, export_capsule_vcf_to_string, export_cohort_summary_bcf,
-    export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
+    export_cohort_summary_vcf, export_cohort_summary_vcf_to_string, site_batches,
 };
 pub use vcf_ingest::open_text;
 pub use vcf_ingest::{
-    IngestNotes, IngestedCallset, MAX_VCF_HEADER_BYTES, SpooledCallsets, StreamedCallsetMeta,
-    StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput, VcfIngestOptions, WindowFactChunk,
-    capsule_to_delete_deltas, capsule_to_insert_deltas, capsule_to_replace_deltas,
-    collapse_hom_ref_blocks, ingest_bcf_reader, ingest_bcf_reader_collapsing, ingest_into_engine,
-    ingest_owned_into_engine, ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing,
-    ingest_vcf_reader, ingest_vcf_reader_collapsing, ingest_vcf_str, ingest_vcf_str_collapsing,
-    into_callset_submission, spool_vcf_or_bcf_path, stream_vcf_bulk_collapsing,
+    HeldCapsules, IngestNotes, IngestedCallset, MAX_VCF_HEADER_BYTES, SpooledCallsets,
+    StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput,
+    VcfIngestOptions, WindowFactChunk, capsule_to_delete_deltas, capsule_to_insert_deltas,
+    capsule_to_replace_deltas, collapse_hom_ref_blocks, ingest_bcf_reader,
+    ingest_bcf_reader_collapsing, ingest_into_engine, ingest_owned_into_engine,
+    ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing, ingest_vcf_reader,
+    ingest_vcf_reader_collapsing, ingest_vcf_str, ingest_vcf_str_collapsing,
+    into_callset_submission, spool_vcf_or_bcf_path, stream_vcf_bulk, stream_vcf_bulk_collapsing,
     stream_vcf_reader_bulk_collapsing, to_callset_submission,
 };
 pub use vcz::{

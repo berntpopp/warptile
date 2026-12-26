@@ -316,6 +316,8 @@ pub(crate) struct CapsuleMetadata {
     pub spanning_total: u64,
     pub witness_total: u64,
     pub site_calls: Option<SiteCalls>,
+    /// Only stored for quantized capsules; lossless ones always have them.
+    pub keeps_phase_sets: bool,
 }
 
 /// Encodes the metadata section plaintext.
@@ -328,7 +330,7 @@ pub(crate) fn encode_metadata(meta: &CapsuleMetadata) -> Result<Vec<u8>, CoreErr
     });
     w.write_u8(match meta.mode {
         CapsuleMode::LosslessClinical => 0,
-        CapsuleMode::QuantizedBiobank => 1,
+        CapsuleMode::QuantizedBiobank => 1 + u8::from(meta.keeps_phase_sets),
     });
     w.write_u8(partition_byte(meta.partition));
     meta.provenance.wire_encode_into(&mut w)?;
@@ -349,9 +351,10 @@ pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<CapsuleMetadata, CoreError
             "unsupported capsule metadata version".to_owned(),
         ));
     }
-    let mode = match cur.read_u8()? {
+    let mode_byte = cur.read_u8()?;
+    let mode = match mode_byte {
         0 => CapsuleMode::LosslessClinical,
-        1 => CapsuleMode::QuantizedBiobank,
+        1 | 2 => CapsuleMode::QuantizedBiobank,
         other => return Err(CoreError::Codec(format!("invalid capsule mode {other}"))),
     };
     let partition = decode_partition(cur.read_u8()?)?;
@@ -375,6 +378,7 @@ pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<CapsuleMetadata, CoreError
         spanning_total,
         witness_total,
         site_calls,
+        keeps_phase_sets: mode_byte == 2,
     })
 }
 

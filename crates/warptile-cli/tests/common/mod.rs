@@ -1,6 +1,8 @@
 //! Runs the `warptile` binary against a temporary store.
 #![allow(dead_code)]
 
+pub mod callers;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;

@@ -5,12 +5,14 @@ mod analytics_input;
 mod annotation_input;
 mod annotation_layer;
 mod annotation_numbers;
+mod annotation_source;
 mod annotation_terms;
 mod annotation_text;
 mod args;
 mod args_analytics;
 mod args_annotate;
 mod args_catalog;
+mod args_compound;
 mod args_export;
 mod args_filter;
 mod args_relatedness;
@@ -18,11 +20,13 @@ mod args_sex;
 mod bed_qc;
 mod bigwig;
 mod chromosome_depth;
+mod cleanup;
 mod cmd_analytics;
 mod cmd_annotate;
 mod cmd_bench;
 mod cmd_callsets;
 mod cmd_compare;
+mod cmd_compound_het;
 mod cmd_coverage;
 mod cmd_export;
 mod cmd_export_vcz;
@@ -39,6 +43,9 @@ mod cmd_sex;
 mod cmd_versions;
 mod cmd_write;
 mod cohort_scan;
+mod compound_pairs;
+mod compound_phase;
+mod compound_table;
 mod count_basis;
 mod coverage_input;
 mod coverage_layer;
@@ -47,6 +54,7 @@ mod field_catalog;
 mod field_sections;
 mod field_stats;
 mod filter;
+mod gene_identity;
 mod gene_masks;
 mod gwas_table;
 mod import_log;
@@ -54,6 +62,7 @@ mod ingest_plan;
 mod ingest_versions;
 mod layer_file;
 mod listed_alleles;
+mod named_sites;
 mod output;
 mod pedigree;
 mod region_set;
@@ -62,6 +71,8 @@ mod run_record;
 mod selection;
 mod sex_estimate;
 mod site_lists;
+mod slot_capsule;
+mod slot_view;
 mod store_lock;
 mod store_meta;
 mod store_meta_bin;
@@ -103,6 +114,7 @@ async fn main() -> ExitCode {
         Command::Relatedness(args) => output::is_stdout(&args.out),
         Command::SexCheck(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
+        Command::CompoundHet(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -147,26 +159,28 @@ async fn main() -> ExitCode {
 async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
     match command {
         Command::Init(args) => cmd_write::run_init(&args).await,
-        Command::Ingest(args) => cmd_write::run_ingest(&args).await,
+        Command::Ingest(args) => Box::pin(cmd_write::run_ingest(&args)).await,
         Command::Replace(args) => cmd_replace::run_replace(&args).await,
         Command::Delete(args) => cmd_write::run_delete(&args).await,
         Command::Query(args) => cmd_read::run_query(&args).await,
         Command::An(args) => cmd_read::run_an(&args).await,
         Command::Annotate(args) => cmd_annotate::run_annotate(&args).await,
         Command::Export(args) => cmd_export::run_export(&args).await,
+        Command::Cleanup(args) => cleanup::run_cleanup(&args).await,
         Command::Compact(args) => cmd_write::run_compact(&args).await,
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
         Command::Bench(args) => cmd_read::run_bench(&args).await,
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
-        Command::Callsets(args) => cmd_callsets::run_callsets(&args).await,
+        Command::Callsets(args) => Box::pin(cmd_callsets::run_callsets(&args)).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
         Command::Fields(args) => cmd_fields::run_fields(&args).await,
         Command::Regions(args) => cmd_regions::run_regions(&args).await,
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
+        Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
     }
 }
 

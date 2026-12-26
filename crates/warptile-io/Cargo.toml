@@ -25,6 +25,7 @@ noodles-bgzf = { workspace = true, optional = true }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 warptile-capsule.workspace = true
 warptile-catalog.workspace = true
 warptile-codec.workspace = true
@@ -34,5 +35,4 @@ zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true
 tokio.workspace = true

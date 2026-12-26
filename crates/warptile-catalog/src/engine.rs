@@ -20,6 +20,7 @@ use warptile_stripe::{AlleleAnnotationTable, SuperTileView};
 use crate::blob_pack::BlobPackManager;
 use crate::compactor::StripeCompactor;
 use crate::deletion_vectors::StripeMvccVector;
+use crate::engine_batch::DEFAULT_MANY_CHANGES;
 use crate::engine_gc::DEFAULT_GC_GRACE;
 pub(crate) use crate::engine_recover::{fetch, load_vectors};
 use crate::engine_shred::Redactions;
@@ -35,7 +36,7 @@ use crate::model::{
     CallsetStatus, CarrierCall, EngineSummary, LocusQuery, LocusQueryResult, PlaneEntry, WitnessHit,
 };
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
-use crate::query::QueryContext;
+use crate::query::{QueryContext, ScanSubjects};
 use crate::tile_cache::{
     DEFAULT_TILE_CACHE_CAPACITY, DEFAULT_TILE_CACHE_MAX_BYTES, LruSuperTileCache,
 };
@@ -77,6 +78,9 @@ pub struct EngineConfig {
     /// Minimum age before garbage collection deletes an unreferenced object that this engine did
     /// not itself supersede. Must exceed the duration of the longest concurrent bulk load.
     pub gc_grace: Duration,
+    /// Number of changes from which on [`WarptileEngine::change_callsets`] applies a batch in one
+    /// compaction, because that costs less than a pass over the tiles for each.
+    pub many_changes: usize,
 }
 
 impl Default for EngineConfig {
@@ -94,6 +98,7 @@ impl Default for EngineConfig {
             tile_cache_capacity: DEFAULT_TILE_CACHE_CAPACITY,
             tile_cache_max_bytes: DEFAULT_TILE_CACHE_MAX_BYTES,
             gc_grace: DEFAULT_GC_GRACE,
+            many_changes: DEFAULT_MANY_CHANGES,
         }
     }
 }
@@ -120,6 +125,8 @@ pub struct WarptileEngine {
     pub(crate) query_override: Option<QueryPolicy>,
     pub(crate) writer: WriterState,
     pub(crate) redactions: Option<Redactions>,
+    /// Dropped together with the engine; see [`WarptileEngine::hold`].
+    pub(crate) held: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for WarptileEngine {
@@ -380,6 +387,11 @@ impl WarptileEngine {
             .flatten()
     }
 
+    /// Keeps `guard` until the engine is dropped, for example a lock on the store.
+    pub fn hold(&mut self, guard: Box<dyn std::any::Any + Send + Sync>) {
+        self.held = Some(guard);
+    }
+
     /// Registered callset descriptor.
     #[must_use]
     pub fn callset(&self, callset: CallsetId) -> Option<&CallsetDescriptor> {
@@ -418,11 +430,17 @@ impl WarptileEngine {
     /// [`CoreError::Codec`] (when ingested in locus-only mode without an Axis 1 capsule), or
     /// storage errors.
     pub async fn read_callset_capsule(&self, callset: CallsetId) -> Result<Bytes, CoreError> {
-        let desc = self
-            .partitions
-            .callsets
-            .get(&callset)
-            .ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
+        let desc = self.partitions.callsets.get(&callset);
+        self.read_capsule_in(&self.packs, callset, desc).await
+    }
+
+    pub(crate) async fn read_capsule_in(
+        &self,
+        packs: &BlobPackManager,
+        callset: CallsetId,
+        desc: Option<&CallsetDescriptor>,
+    ) -> Result<Bytes, CoreError> {
+        let desc = desc.ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
         if desc.status == CallsetStatus::Shredded
             || self.staged.shredded_subjects.contains(&desc.subject)
         {
@@ -439,7 +457,7 @@ impl WarptileEngine {
                 callset.0
             )));
         };
-        let raw = self.packs.read_callset_capsule(location, callset).await?;
+        let raw = packs.read_callset_capsule(location, callset).await?;
         if raw.starts_with(&MAGIC_WARPENC_V1)
             && !raw.starts_with(&MAGIC_WARP_V1)
             && let Some(cryptor) = &self.cryptor
@@ -459,6 +477,7 @@ impl WarptileEngine {
             tile_cache: &self.tile_cache,
             staged_annotations: &self.staged_annotations,
             wal: self.wal.view(),
+            scanned: ScanSubjects::All,
         }
     }
 

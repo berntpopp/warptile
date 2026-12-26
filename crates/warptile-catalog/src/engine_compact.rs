@@ -1,6 +1,7 @@
 //! Single-CAS batched `.wtl` stripe compactions on [`WarptileEngine`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
 use warptile_stripe::SuperTileView;
@@ -9,11 +10,13 @@ use crate::compactor::{
     CompactionDecision, CompactionOptions, PlaneChange, StripeCompactionResult, WindowInput,
     aux_needed_for_an, compact_window, empty_stripe_result, plane_changes,
 };
+use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::engine_commit::StagedStripeCompaction;
 use crate::engine_rewrite::{NewTile, StoredWindow, rewrite_windows};
 use crate::facts::Fact;
 use crate::memwal::{CATALOG_WINDOW, WalEntry};
+use crate::slot_swaps::{SlotSwaps, SwapCount};
 use crate::tile_codec::{TileAuxData, classify_live_planes, extract_facts_from_tile_view};
 
 /// Windows compacted at a time. The facts of a dense window of 3,202 subjects take about 250 MB.
@@ -23,6 +26,7 @@ struct WindowCounts {
     facts_before: u64,
     facts_after: u64,
     plane_changes: Vec<PlaneChange>,
+    swapped: Vec<SwapCount>,
 }
 
 impl WarptileEngine {
@@ -79,13 +83,18 @@ impl WarptileEngine {
         let mut staged = Vec::with_capacity(stripes.len());
         let mut results = Vec::with_capacity(stripes.len());
         for &stripe in stripes {
-            let rewritten = self
-                .rewrite_compacted(stripe, options, wal_snap_lsn)
+            let Some(vector) = self.vectors.get(&stripe) else {
+                continue;
+            };
+            let decision = self.compactor.decide(vector, options);
+            let CompactionDecision::Compact { forced, .. } = decision else {
+                continue;
+            };
+            let (tiles, result, _) = self
+                .rewrite_compacted(vector, forced, wal_snap_lsn, None)
                 .await?;
-            if let Some((tiles, result)) = rewritten {
-                staged.push(tiles);
-                results.push(result);
-            }
+            staged.push(tiles);
+            results.push(result);
         }
         if !staged.is_empty() {
             self.flush_with_compactions(&staged, None).await?;
@@ -93,20 +102,24 @@ impl WarptileEngine {
         Ok(results)
     }
 
-    /// Rewrites `stripe` one window at a time and stores the new tiles without committing them.
-    async fn rewrite_compacted(
+    /// Rewrites the stripe of `vector` one window at a time and stores the new tiles without
+    /// committing them. With `swaps`, some slots get other facts on the way; what each of them lost
+    /// and gained is returned.
+    pub(crate) async fn rewrite_compacted(
         &self,
-        stripe: SubjectStripeId,
-        options: CompactionOptions,
+        vector: &StripeMvccVector,
+        forced: bool,
         wal_snap_lsn: u64,
-    ) -> Result<Option<(StagedStripeCompaction, StripeCompactionResult)>, CoreError> {
-        let Some(vector) = self.vectors.get(&stripe) else {
-            return Ok(None);
-        };
-        let CompactionDecision::Compact { forced, .. } = self.compactor.decide(vector, options)
-        else {
-            return Ok(None);
-        };
+        swaps: Option<Arc<SlotSwaps>>,
+    ) -> Result<
+        (
+            StagedStripeCompaction,
+            StripeCompactionResult,
+            Vec<SwapCount>,
+        ),
+        CoreError,
+    > {
+        let stripe = vector.stripe;
         let folded_lsn = wal_snap_lsn.max(self.partitions.folded_lsn(stripe));
         let mut result = empty_stripe_result(vector, self.partitions.generation(stripe), forced)?;
         let generation = result.generation;
@@ -114,7 +127,8 @@ impl WarptileEngine {
         let wal = self.stripe_wal_by_window(stripe, wal_snap_lsn);
         let mut windows: BTreeMap<WindowId, _> =
             self.stored_windows_of(stripe).into_iter().collect();
-        for &window in wal.keys() {
+        let added = swaps.iter().flat_map(|s| s.windows());
+        for window in wal.keys().copied().chain(added) {
             windows.entry(window).or_insert(None);
         }
         let skip_aux = !self.storage_profile().has_aux_column();
@@ -137,12 +151,14 @@ impl WarptileEngine {
                 generation,
                 base,
                 wal: wal.get(&window).map_or(&[], Vec::as_slice),
+                swaps: swaps.as_deref(),
             };
             let out = compact_window(input, &vector, skip_aux)?;
             let mut counts = WindowCounts {
                 facts_before: out.facts_before,
                 facts_after: out.facts_after,
                 plane_changes: Vec::new(),
+                swapped: out.swapped,
             };
             let tile = out.encoded.map(|encoded| {
                 counts.plane_changes = plane_changes(window, &previous, &encoded.planes);
@@ -159,7 +175,9 @@ impl WarptileEngine {
         let done = rewrite_windows(&self.store, windows, tiles, MAX_WINDOWS, rewrite).await?;
 
         let mut uploaded_tiles = Vec::with_capacity(done.len());
+        let mut swapped = Vec::new();
         for window in done {
+            swapped.extend(window.info.swapped);
             result.add_window(
                 window.info.facts_before,
                 window.info.facts_after,
@@ -178,7 +196,7 @@ impl WarptileEngine {
             uploaded_tiles,
             removed_windows: result.removed_windows.clone(),
         };
-        Ok(Some((staged, result)))
+        Ok((staged, result, swapped))
     }
 
     /// Log entries of `stripe` up to `upper_lsn` by window, in log order.

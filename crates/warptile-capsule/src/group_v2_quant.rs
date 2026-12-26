@@ -9,27 +9,33 @@ use warptile_core::{
     SpanningDeletionInterval, SubthresholdWitness,
 };
 
+use crate::decode_limit::DecodeBudget;
 use crate::format::CapsuleMode;
+use crate::group_v2_reads::decode_quality_lanes;
 use crate::quantize::{PackedQuality, QuantizedCall};
+use crate::quantized_phase::{CallPhaseSet, decode_phase_sets, encode_phase_sets};
 use crate::quantized_source::{QuantizedSource, decode_sources, encode_sources};
 use crate::record_codec::decode_ploidy;
 use crate::wire_ext::{
-    get_bytes, get_delta, get_len, get_span_genotype, get_uid, get_varint_u16, get_varint_u32,
-    put_bytes, put_delta, put_len, put_span_genotype, put_uid,
+    get_bytes, get_delta, get_span_genotype, get_uid, get_varint_u16, get_varint_u32, put_bytes,
+    put_delta, put_len, put_span_genotype, put_uid,
 };
 
-const QFLAG_ALL_LPL_ZERO: u8 = 0x01;
-const QFLAG_LPL_FITS_U8: u8 = 0x02;
-const QFLAG_HAS_VAF_EXCEPTIONS: u8 = 0x04;
+pub(crate) const QFLAG_ALL_LPL_ZERO: u8 = 0x01;
+pub(crate) const QFLAG_LPL_FITS_U8: u8 = 0x02;
+pub(crate) const QFLAG_HAS_VAF_EXCEPTIONS: u8 = 0x04;
 /// A nibble lane of `MissingQuality` bits follows the depth lane.
-const QFLAG_HAS_MISSING: u8 = 0x08;
+pub(crate) const QFLAG_HAS_MISSING: u8 = 0x08;
 /// The lanes are followed by the [`QuantizedSource`]s of some records.
-const QFLAG_HAS_SOURCES: u8 = 0x10;
-const QFLAG_KNOWN_MASK: u8 = QFLAG_ALL_LPL_ZERO
+pub(crate) const QFLAG_HAS_SOURCES: u8 = 0x10;
+/// The [`CallPhaseSet`]s follow at the end.
+pub(crate) const QFLAG_HAS_PHASE_SETS: u8 = 0x20;
+pub(crate) const QFLAG_KNOWN_MASK: u8 = QFLAG_ALL_LPL_ZERO
     | QFLAG_LPL_FITS_U8
     | QFLAG_HAS_VAF_EXCEPTIONS
     | QFLAG_HAS_MISSING
-    | QFLAG_HAS_SOURCES;
+    | QFLAG_HAS_SOURCES
+    | QFLAG_HAS_PHASE_SETS;
 
 /// Reconstructs scaled `vaf` (`0..=65535`) from quantized `ad_alt` and `dp`.
 #[must_use]
@@ -141,6 +147,7 @@ pub(crate) const fn band_floor_dp_gq(band: CallabilityBand) -> (u32, u8) {
 pub(crate) fn encode_quantized_lanes(
     w: &mut WireWriter,
     records: &[&CapsuleVariantRecord],
+    positions: &[u32],
 ) -> Result<(), CoreError> {
     let n = records.len();
     let mut gt_lane = Vec::with_capacity(n);
@@ -152,12 +159,14 @@ pub(crate) fn encode_quantized_lanes(
     let mut missing_lane = Vec::with_capacity(n);
     let mut vaf_exceptions: Vec<(usize, u16)> = Vec::new();
     let mut sources: Vec<(usize, QuantizedSource)> = Vec::new();
+    let mut phase_sets: Vec<Option<CallPhaseSet>> = Vec::with_capacity(n);
     let mut all_lpl_zero = true;
     let mut all_lpl_u8 = true;
 
     for (idx, rec) in records.iter().enumerate() {
         let pq = PackedQuality::from_record(rec);
         sources.extend(QuantizedSource::of(rec, pq).map(|source| (idx, source)));
+        phase_sets.push(CallPhaseSet::of(rec, pq));
         let wire = pq.to_bytes();
         gt_lane.push(wire[6]);
         gq_bins.push(pq.gq_bin);
@@ -195,6 +204,10 @@ pub(crate) fn encode_quantized_lanes(
     if !sources.is_empty() {
         qflags |= QFLAG_HAS_SOURCES;
     }
+    let has_phase_sets = phase_sets.iter().any(Option::is_some);
+    if has_phase_sets {
+        qflags |= QFLAG_HAS_PHASE_SETS;
+    }
     w.write_u8(qflags);
     w.write_raw(&gt_lane);
     w.write_raw(&pack_nibbles(&gq_bins));
@@ -221,6 +234,9 @@ pub(crate) fn encode_quantized_lanes(
     if !sources.is_empty() {
         encode_sources(w, &sources)?;
     }
+    if has_phase_sets {
+        encode_phase_sets(w, &gt_lane, positions, &phase_sets)?;
+    }
     Ok(())
 }
 
@@ -228,47 +244,12 @@ pub(crate) fn encode_quantized_lanes(
 pub(crate) fn decode_quantized_lanes(
     cur: &mut WireCursor<'_>,
     identities: Vec<(AlleleUid, LocusAnchor, AllelePayload, AlleleFlags)>,
+    positions: &[u32],
+    budget: &mut DecodeBudget,
 ) -> Result<Vec<QuantizedCall>, CoreError> {
     let n = identities.len();
-    let qflags = cur.read_u8()?;
-    if qflags & !QFLAG_KNOWN_MASK != 0 {
-        return Err(CoreError::Codec(format!(
-            "unknown quantized lane flags {qflags:#04x}"
-        )));
-    }
-    let gt_lane = cur.read_slice(n)?;
-    let gq_bins = unpack_nibbles(cur.read_slice(n.div_ceil(2))?, n)?;
-    let dp_lane = cur.read_slice(n)?;
-    let missing_lane = if qflags & QFLAG_HAS_MISSING != 0 {
-        unpack_nibbles(cur.read_slice(n.div_ceil(2))?, n)?
-    } else {
-        Vec::new()
-    };
-    let ad_alt_lane = cur.read_slice(n)?;
-    let mut vaf_lane = Vec::with_capacity(n);
-    for (&ad, &dp) in ad_alt_lane.iter().zip(dp_lane.iter()) {
-        vaf_lane.push(vaf_from_ad_dp(ad, dp));
-    }
-    if qflags & QFLAG_HAS_VAF_EXCEPTIONS != 0 {
-        let exc_count = get_len(cur, 3)?;
-        let mut idx = 0_usize;
-        for i in 0..exc_count {
-            let delta = get_len(cur, 0)?;
-            idx = idx.checked_add(delta).ok_or(CoreError::IntegerOverflow {
-                context: "quantized VAF exception index",
-            })?;
-            if i > 0 && delta == 0 {
-                return Err(CoreError::Codec(
-                    "duplicate quantized VAF exception index".to_owned(),
-                ));
-            }
-            let exact_vaf = cur.read_u16()?;
-            let slot = vaf_lane.get_mut(idx).ok_or_else(|| {
-                CoreError::Codec(format!("quantized VAF exception index {idx} out of range"))
-            })?;
-            *slot = exact_vaf;
-        }
-    }
+    let lanes = decode_quality_lanes(cur, n)?;
+    let qflags = lanes.qflags;
     let all_lpl_zero = qflags & QFLAG_ALL_LPL_ZERO != 0;
     let lpl_fits_u8 = qflags & QFLAG_LPL_FITS_U8 != 0;
     let (lpl_lo, lpl_hi) = if all_lpl_zero {
@@ -281,9 +262,9 @@ pub(crate) fn decode_quantized_lanes(
 
     let mut out = Vec::with_capacity(n);
     for (i, (allele_uid, anchor, payload, flags)) in identities.into_iter().enumerate() {
-        let gq_bin = gq_bins.get(i).copied().unwrap_or(0);
-        let dp = dp_lane.get(i).copied().unwrap_or(0);
-        let vaf = vaf_lane.get(i).copied().unwrap_or(0);
+        let gq_bin = lanes.gq_bins.get(i).copied().unwrap_or(0);
+        let dp = lanes.dp.get(i).copied().unwrap_or(0);
+        let vaf = lanes.vaf.get(i).copied().unwrap_or(0);
         let [v0, v1] = vaf.to_le_bytes();
         let l0 = if all_lpl_zero {
             0
@@ -295,8 +276,8 @@ pub(crate) fn decode_quantized_lanes(
         } else {
             lpl_hi.get(i).copied().unwrap_or(0)
         };
-        let gt_byte = gt_lane.get(i).copied().unwrap_or(0);
-        let missing = missing_lane.get(i).copied().unwrap_or(0);
+        let gt_byte = lanes.gt.get(i).copied().unwrap_or(0);
+        let missing = lanes.missing.get(i).copied().unwrap_or(0);
         let q0 = ((gq_bin & 0x0F) << 4) | missing;
         let quality = PackedQuality::from_bytes([q0, dp, v0, v1, l0, l1, gt_byte])?;
         out.push(QuantizedCall {
@@ -306,10 +287,19 @@ pub(crate) fn decode_quantized_lanes(
             flags,
             quality,
             source: None,
+            phase_set: None,
         });
     }
     if qflags & QFLAG_HAS_SOURCES != 0 {
         decode_sources(cur, &mut out)?;
+    }
+    if qflags & QFLAG_HAS_PHASE_SETS != 0 {
+        let each = |idx: usize, set| {
+            if let Some(call) = out.get_mut(idx) {
+                call.phase_set = Some(Box::new(set));
+            }
+        };
+        decode_phase_sets(cur, lanes.gt, positions, budget, |_| true, each)?;
     }
     Ok(out)
 }

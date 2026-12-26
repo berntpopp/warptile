@@ -16,6 +16,7 @@ use warptile_core::{
     LocusAnchor, MissingQuality, PartitionKind, PhaseInfo,
 };
 
+use crate::quantized_phase::CallPhaseSet;
 use crate::quantized_source::QuantizedSource;
 
 /// Bytes of packed quality/likelihood fields (`GQ`, `DP`, `VAF`, `LPL`).
@@ -193,6 +194,11 @@ fn record_vaf(record: &CapsuleVariantRecord) -> u16 {
     u16::try_from(scaled).unwrap_or(u16::MAX)
 }
 
+/// The genotype of the last byte of a packed call.
+pub(crate) fn genotype_of_byte(byte: u8) -> Result<GenotypeCall, CoreError> {
+    Ok(PackedQuality::from_bytes([0, 0, 0, 0, 0, 0, byte])?.genotype())
+}
+
 impl PackedQuality {
     /// Quantizes the quality fields of a lossless record.
     #[must_use]
@@ -213,7 +219,7 @@ impl PackedQuality {
             vaf: record_vaf(record),
             lpl,
             gt_code: encode_gt_code(&record.gt, alt),
-            phased: record.gt.phased || record.phase.phased,
+            phased: record.gt.phased,
             pass: record_passes(record),
             other_alt: has_secondary_alt(&record.gt, alt),
             missing,
@@ -312,6 +318,9 @@ pub struct QuantizedCall {
     /// Source line and alleles, where they are not the plain ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Box<QuantizedSource>>,
+    /// Phase set, if the call has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_set: Option<Box<CallPhaseSet>>,
 }
 
 impl QuantizedCall {
@@ -326,6 +335,7 @@ impl QuantizedCall {
             flags: record.flags,
             quality,
             source: QuantizedSource::of(record, quality).map(Box::new),
+            phase_set: CallPhaseSet::of(record, quality).map(Box::new),
         }
     }
 
@@ -344,7 +354,7 @@ impl QuantizedCall {
         // Only the fraction of the depth is stored, which says nothing without a depth.
         let has_alt_depth = dp > 0 && !q.missing.contains(MissingQuality::AD);
         let source = self.source.as_deref();
-        CapsuleVariantRecord {
+        let mut record = CapsuleVariantRecord {
             allele_uid: self.allele_uid,
             anchor: self.anchor.clone(),
             payload: self.payload.clone(),
@@ -374,7 +384,11 @@ impl QuantizedCall {
             ploidy_override: None,
             missing: q.missing - MissingQuality::AD,
             ext_tags: source.map(|s| s.tags.clone()).unwrap_or_default(),
+        };
+        if let Some(set) = &self.phase_set {
+            set.add_to(&mut record.phase, &mut record.ext_tags);
         }
+        record
     }
 }
 

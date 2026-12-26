@@ -82,6 +82,12 @@ impl Members {
         nth.is_some_and(|nth| word(&self.words, nth) >> (local.0 & 63) & 1 == 1)
     }
 
+    /// Word `nth` of the mask.
+    pub(crate) fn word(&self, nth: usize) -> u64 {
+        let nth = nth.checked_sub(self.skipped);
+        nth.map_or(0, |nth| word(&self.words, nth))
+    }
+
     /// The part of a mask of the stripe that belongs to `words`.
     fn part<'w>(&self, mask: &'w [u64]) -> &'w [u64] {
         mask.get(self.skipped..).unwrap_or_default()

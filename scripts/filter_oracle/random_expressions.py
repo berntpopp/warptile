@@ -6,13 +6,14 @@ Usage: random_expressions.py COHORT_DIR [--count N] [--seed N]
 The limits are taken from the data, so that `<` and `<=` differ. Every line was checked with the parser
 of the oracle; candidates that it refuses, such as those with an empty group, are drawn again.
 """
-import argparse
+import argparse, re
 
 from language import FLAGS, GQ_LEVELS, VALUES, FilterError, Language
 from make_cohort import Lcg
 from model import load
 
 OPS = ("==", "!=", "<", "<=", ">", ">=")
+QUALITY = re.compile(r"\b(gq|pass|dp|ad|ab)\b")
 DECIMALS = ("0", "0.001", "0.005", "0.01", "0.02", "0.05", "0.1", "0.25", "0.5", "1", "1e-4", "2.5e-2")
 
 
@@ -21,6 +22,9 @@ class Generator:
         self.cohort, self.rng = cohort, rng
         self.language = Language(cohort)
         self.alleles = [a for a in cohort.alleles.values() if a.entries]
+        for allele in self.alleles:
+            calls = [c for own in allele.calls.values() for c in own.values()]
+            allele.calls_with_reads = [c for c in calls if c.called and c.dp is not None and c.ad is not None]
         self.with_wes = sorted(cohort.technologies.get("srs-wes", ()))
 
     def pick(self, *items):
@@ -111,7 +115,9 @@ class Generator:
             if name in ("ref", "alt"):
                 return self.quote(getattr(allele, name))
             if name in ("gene", "gene_id"):
-                return self.quote(getattr(entry, name) or "PKD1")
+                # An identifier that no gene has is an error.
+                known = (getattr(e, name) for a in self.alleles for e in a.entries)
+                return self.quote(getattr(entry, name) or next(filter(None, known)))
             return self.quote(self.rng.pick(sorted(entry.texts.get(name) or {"benign"})))
         if name == "gene" and self.rng.chance(15):
             return f"gene {self.pick('in', 'not in')} @genes.txt"
@@ -164,12 +170,35 @@ class Generator:
         def atom():
             if self.rng.chance(12):
                 return "depth >= " + ("10" if group == "everyone" else self.pick("10", "20"))
+            if self.rng.chance(35):
+                return self.reads()
             if self.rng.chance(25):
                 return f"gq {self.pick('>=', '<')} {self.rng.pick(GQ_LEVELS)}"
             return self.rng.pick(FLAGS)
         text = self.combine(atom, self.pick(0, 0, 1, 1, 2))
-        # Conditions on quality are only valid next to `carrier`.
-        return f"{self.pick('carrier', 'het', 'hom')} and ({text})" if "gq" in text or "pass" in text else text
+        # `gq` and `pass` are only valid next to `carrier`, the reads also for others.
+        if QUALITY.search(text) and not re.search(r"\b(gq|pass)\b", text) and self.rng.chance(60):
+            return self.pick(text, f"noncarrier and ({text})", f"carrier or {text}")
+        return f"{self.pick('carrier', 'het', 'hom')} and ({text})" if QUALITY.search(text) else text
+
+
+    def reads(self):
+        """A condition on dp, ad or ab, whose limits are often values of the data."""
+        name = self.pick("dp", "ad", "ab", "ab")
+
+        def value():
+            if name == "ab":
+                return self.pick("0", "0.1", "0.2", "0.25", "0.3", "0.5", "0.5", "0.75", "0.8", "0.35714", "1")
+            call = self.rng.pick(self.rng.pick(self.alleles).calls_with_reads or [None])
+            number = getattr(call, name, None)
+            return self.pick("0", "2", "5", "10", "20", "254", "255") if number is None else str(number)
+        if self.rng.chance(12):
+            return f"missing({name})"
+        if self.rng.chance(12):
+            return f"rare({name}, {value()})"
+        if self.rng.chance(20):
+            return f"{value()} {self.pick('<', '<=')} {name} {self.pick('<', '<=')} {value()}"
+        return f"{name} {self.pick('>=', '>=', '<', '<', '<=', '>', '==', '!=')} {value()}"
 
 
 def generate(cohort, count, seed):

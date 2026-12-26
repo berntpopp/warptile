@@ -5,33 +5,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use tracing::warn;
-use warptile_catalog::{CallsetDescriptor, CallsetStatus, SlotKind, WarptileEngine};
-use warptile_core::{CallsetId, CoreError, GlobalSubjectId, ModalitySlot, StorageProfile};
+use warptile_catalog::{CallsetDescriptor, CallsetStatus, ChangeReceipt, SlotKind, WarptileEngine};
+use warptile_core::{CallsetId, CoreError, GlobalSubjectId, ModalitySlot};
+use warptile_io::CohortVariantSite;
 
 use crate::args::technology_name;
 use crate::args_catalog::CallsetsArgs;
+use crate::cleanup;
 use crate::cmd_coverage::subjects_named;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::erasure::{PendingErasure, Switch};
 use crate::listed_alleles::add_site_lists;
+use crate::named_sites::{AsidePlan, plan_aside};
+use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_meta::{StoreMeta, acquire_write_lock};
 use crate::store_open::{open_store_for_write, require_store};
-use crate::versions::{CapsuleSource, CarriedSites};
-
-/// Fails for a store that has the genotypes of current callsets only.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] for the profiles without capsules.
-pub fn require_versions(profile: StorageProfile) -> Result<(), CoreError> {
-    if profile.is_locus_only() {
-        return Err(CoreError::Codec(format!(
-            "a store with profile {} has one callset per person and technology, because it does not \
-             keep the genotypes of each file; use a store with profile clinical-dual or biobank-dual",
-            profile.as_str()
-        )));
-    }
-    Ok(())
-}
+use crate::versions::{CarriedSites, ChangeBatch, read_targets, use_callsets};
 
 /// Executes the options of `warptile callsets` that change which callset is current. Every person is
 /// changed atomically. After an interruption the command can be repeated.
@@ -44,7 +33,6 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let state_root = args.access.local_state_root()?;
     let _lock = acquire_write_lock(&state_root)?;
     let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
-    require_versions(engine.storage_profile())?;
     sync_contig_ploidy_kinds(&mut engine, &meta);
 
     let targets = targets(&engine, &meta, args)?;
@@ -61,23 +49,22 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
         subjects.insert(stored(&engine, *id)?.subject);
     }
 
+    if engine.storage_profile().is_locus_only() {
+        let switched = switch_tiles(&mut engine, &mut meta, args, &targets, set_aside).await?;
+        return Ok(report(&engine, &meta, &switched, set_aside, &[]));
+    }
+
     // Everything that can be refused is read before the first person is changed.
     let mut rounded = Vec::new();
     let mut sites = CarriedSites::default();
     let mut lists = BTreeSet::new();
-    let kinds = meta.contigs.ploidy_kind_map();
-    let mut capsules = CapsuleSource::new(&engine, &meta);
-    for id in &targets {
-        let read = |stored: &warptile_io::StoredCallset<'_>| {
-            stored.check_usable(&kinds)?;
-            lists.extend(sites.collect_listed(stored)?);
-            Ok(stored.is_quantized())
-        };
-        if capsules.with(*id, read).await? {
-            rounded.push(id.0);
+    let planned = read_targets(&engine, &meta, &targets, &mut sites, |of| {
+        if of.is_rounded {
+            rounded.push(of.callset.0);
         }
-    }
-    drop(capsules);
+        lists.extend(of.site_list);
+    })
+    .await?;
     add_site_lists(&engine, &meta, &lists, &mut sites)?;
     if !rounded.is_empty() {
         warn!(
@@ -104,39 +91,145 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
         targets: targets.iter().copied().collect(),
         wanted,
         added,
+        former: BTreeSet::new(),
     });
     erasure.save(&state_root)?;
     meta.index_sites(sites.into_sorted());
     meta.save()?;
 
-    let mut switched = Vec::new();
-    for id in &targets {
-        let mut capsules = CapsuleSource::new(&engine, &meta).genotypes_only();
-        let content = capsules.with(*id, |s| s.submission(&kinds)).await?;
-        let receipt = engine.use_callset(&content).await?;
-        let mut row = describe(&engine, &meta, *id);
+    let switched = use_callsets(&mut engine, &meta, &targets, planned).await?;
+    if let Some(id) = set_aside {
+        engine.set_aside_callset(id).await?;
+    }
+    engine.flush().await?;
+    erasure.finish(&args.access, &mut engine, &mut meta).await?;
+    refresh_summaries(&mut engine, &meta).await;
+    cleanup::after_change(&mut engine, &args.access).await;
+    Ok(report(&engine, &meta, &switched, set_aside, &rounded))
+}
+
+fn report(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    switched: &[ChangeReceipt],
+    set_aside: Option<CallsetId>,
+    rounded: &[u64],
+) -> Value {
+    let unchanged = switched.is_empty() && set_aside.is_none();
+    let rows = switched.iter().map(|receipt| {
+        let mut row = describe(engine, meta, receipt.callset_id);
         for (key, value) in [
-            ("set_aside", json!(receipt.set_aside.map(|c| c.0))),
+            ("set_aside", json!(receipt.former.map(|c| c.0))),
             ("added_events", json!(receipt.added_events)),
             ("retracted_events", json!(receipt.retracted_events)),
         ] {
             row.insert(key.to_owned(), value);
         }
-        switched.push(row);
-    }
-    if let Some(id) = set_aside {
-        engine.set_aside_callset(id).await?;
-    }
-    let snapshot = engine.flush().await?;
-    erasure.finish(&args.access, &engine, &mut meta).await?;
-    refresh_summaries(&mut engine, &meta).await;
-    Ok(json!({
-        "status": if targets.is_empty() && set_aside.is_none() { "unchanged" } else { "switched" },
-        "current": switched,
-        "set_aside": set_aside.map(|id| describe(&engine, &meta, id)),
+        row
+    });
+    json!({
+        "status": if unchanged { "unchanged" } else { "switched" },
+        "current": rows.collect::<Vec<_>>(),
+        "set_aside": set_aside.map(|id| describe(engine, meta, id)),
         "rounded_callsets": rounded,
-        "committed_seq": snapshot.seq.0,
-    }))
+        "committed_seq": engine.current_snapshot().seq.0,
+    })
+}
+
+/// Changes the current callsets of a store that keeps only their tiles. Every callset that is set
+/// aside gets a capsule with what the tiles have of it, in the same step that sets it aside.
+async fn switch_tiles(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    args: &CallsetsArgs,
+    targets: &[CallsetId],
+    set_aside: Option<CallsetId>,
+) -> Result<Vec<ChangeReceipt>, CoreError> {
+    if targets.is_empty() && set_aside.is_none() {
+        return Ok(Vec::new());
+    }
+    // Everything that can be refused is read before the first person is changed.
+    let mut sites = CarriedSites::default();
+    let mut lists = Lists::new(engine, meta.name_lists());
+    for id in targets {
+        let capsule = SlotCapsule::read(engine, &mut lists, *id).await?;
+        capsule.facts_of(engine, *id)?;
+        sites.extend(capsule.all_sites());
+    }
+    let mut current = BTreeMap::new();
+    for (id, c) in engine.callsets() {
+        if c.status == CallsetStatus::Active {
+            current.insert(slot(engine, *id), *id);
+        }
+    }
+    let mut former: BTreeSet<CallsetId> = set_aside.into_iter().collect();
+    former.extend(
+        targets
+            .iter()
+            .filter_map(|id| current.get(&slot(engine, *id))),
+    );
+    let mut plan = plan_aside(engine, meta, &former, None).await?;
+    let erasure = plan_index_change(engine, meta, targets, &former, &plan, sites.into_sorted());
+    plan.save_lists(meta)?;
+    erasure.save(&args.access.local_state_root()?)?;
+    meta.save()?;
+
+    let mut batch = ChangeBatch::default();
+    for id in targets {
+        let facts = SlotCapsule::read(engine, &mut lists, *id)
+            .await?
+            .facts_of(engine, *id)?;
+        let aside = match current.get(&slot(engine, *id)) {
+            Some(old) => plan.capsule(engine, meta, &mut lists, *old)?,
+            None => None,
+        };
+        let change = engine.plan_use_facts(*id, facts, aside)?;
+        batch.push(engine, change).await?;
+    }
+    let switched = batch.finish(engine).await?;
+    if let Some(id) = set_aside {
+        let capsule = plan.capsule(engine, meta, &mut lists, id)?;
+        engine
+            .set_aside_with_capsule(id, capsule.as_deref())
+            .await?;
+    }
+    engine.flush().await?;
+    erasure.finish(&args.access, engine, meta).await?;
+    refresh_summaries(engine, meta).await;
+    cleanup::after_change(engine, &args.access).await;
+    Ok(switched)
+}
+
+/// The record of a change of current callsets in a store that keeps only their tiles, whose new ones
+/// name `sites`. Adds these to the site index.
+pub fn plan_index_change(
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    targets: &[CallsetId],
+    former: &BTreeSet<CallsetId>,
+    plan: &AsidePlan,
+    sites: Vec<CohortVariantSite>,
+) -> PendingErasure {
+    let wanted: BTreeSet<_> = sites.iter().map(|s| s.allele_uid).collect();
+    let mut added = wanted.clone();
+    for listed in meta.listed_among(&wanted) {
+        added.remove(&listed);
+    }
+    let changed = targets.iter().chain(former);
+    let subjects = changed.filter_map(|id| engine.callset(*id).map(|c| c.subject));
+    let erasure = PendingErasure {
+        subjects: subjects.collect(),
+        alleles: plan.going.clone(),
+        switch: Some(Switch {
+            targets: targets.iter().copied().collect(),
+            wanted,
+            added,
+            former: former.clone(),
+        }),
+        ..PendingErasure::default()
+    };
+    meta.index_sites(sites);
+    erasure
 }
 
 fn stored(engine: &WarptileEngine, id: CallsetId) -> Result<&CallsetDescriptor, CoreError> {

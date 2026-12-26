@@ -16,18 +16,18 @@ use super::bulk_parse::{
     FormatLayout, HeaderInfo, parse_gq, parse_gt_str, parse_raw_info, parse_sample_token,
     parse_u32_opt,
 };
+use super::bulk_reads::{has_alt_witness, reads_of_line};
 use super::bulk_runs::{CallabilityRun, RefEvidence};
-use super::bulk_sparse::{RefPlan, SampleCells, SparseLine, scan_fixed_cells};
+use super::bulk_sparse::{RefPlan, SampleCells, SparseLine, list_cells, scan_fixed_cells};
+use super::coded_cells::CodedCells;
 use super::fields::SampleFields;
-use super::gt_cells::{GtCell, scan_gt_cells};
+use super::gt_cells::GtCell;
 use super::own_calls::{OwnCall, called_copies};
-use super::record::{
-    EmitMode, SampleSink, apply_site_to_sample, is_witness_depth, ploidy_override,
-};
+use super::record::{EmitMode, SampleSink, apply_site_to_sample, ploidy_override};
 use super::site::{IngestStreamState, SiteContext, StagedLine, precompute_site_alts, stage_line};
 use super::source::{NumberedLine, at_line};
 use crate::contig::ContigRegistry;
-use crate::site_list::SiteListBuilder;
+use crate::site_list::{SiteListBuilder, SiteReads};
 
 /// Number of samples processed per `rayon` chunk.
 const SAMPLE_CHUNK_SIZE: usize = 256;
@@ -48,6 +48,8 @@ pub(super) struct ParsedLine<'a> {
     listed: Option<u32>,
     /// Partition of all calls of the line.
     partition: PartitionKind,
+    /// Of which samples the line has the reads, for a site list.
+    reads: Option<SiteReads>,
     /// Calls that are less complete than others at the position of the allele, by sample.
     pub(super) own: Vec<OwnCall>,
 }
@@ -63,6 +65,8 @@ pub(super) struct LineContext<'a> {
     pub(super) list_cells: bool,
     /// Number the lines in a site list.
     pub(super) list_sites: bool,
+    /// Find out which genotypes have reads.
+    pub(super) list_reads: bool,
 }
 
 impl ParsedLine<'_> {
@@ -163,6 +167,7 @@ impl ParsedLine<'_> {
             phased_ref: self.phased_ref,
             listed: self.listed,
             partition: self.partition,
+            reads: None,
             own: Vec::new(),
         })
     }
@@ -170,10 +175,24 @@ impl ParsedLine<'_> {
     /// Adds the line to `list`, unless it is a reference block, which capsules keep themselves.
     pub(super) fn list_in(&mut self, list: &mut SiteListBuilder) -> Result<(), CoreError> {
         if !self.site.is_block_record() {
-            let site = self.site.listed(self.phased_ref);
+            let mut site = self.site.listed(self.phased_ref);
+            site.reads = self.reads.take();
             self.listed = Some(list.push(Some(&site))?);
         }
         Ok(())
+    }
+
+    /// Adds what the line says about reads to `list`, with the alleles it names.
+    pub(super) fn list_reads_in(&mut self, list: &mut SiteListBuilder) -> Result<(), CoreError> {
+        if self.site.is_reference_only() {
+            return Ok(());
+        }
+        let mut site = self.site.listed(false);
+        site.reads = self.reads.take();
+        (site.record_id, site.qual, site.filter, site.end) = (None, None, None, None);
+        // Which samples have a `*` is not to be found out from the list.
+        site.alts.retain(|alt| alt.as_deref() != Some("*"));
+        list.push(Some(&site)).map(|_| ())
     }
 
     /// Notes the genotype of `tok` and the records from `first_record` on, which it produced, in
@@ -258,7 +277,7 @@ fn finish_line<'a>(
 
     let format = format_str.map_or_else(
         || Ok(FormatLayout::default()),
-        |f| FormatLayout::parse(f, options.strip_cohort_info, ctx.header),
+        |f| FormatLayout::parse(f, options, ctx.header),
     )?;
     let expected = ctx.header.sample_count;
     let partition = if site.info_somatic {
@@ -299,6 +318,7 @@ fn finish_line<'a>(
             phased_ref: false,
             listed: None,
             partition,
+            reads: None,
             own: Vec::new(),
         });
     }
@@ -311,17 +331,18 @@ fn finish_line<'a>(
         let sparse = SparseLine { evidence, others };
         (SampleCells::Fixed(tail), Some(sparse))
     } else {
-        let mut cells = Vec::with_capacity(expected);
-        if let Some(tail) = sample_tail {
-            cells.extend(tail.split('\t'));
-        }
-        if cells.len() != expected {
-            return Err(CoreError::Codec(format!(
-                "{} sample columns, but the header names {expected}",
-                cells.len()
-            )));
-        }
-        (SampleCells::Split(cells), None)
+        let coded = sample_tail
+            .filter(|_| fast_eligible)
+            .and_then(|tail| CodedCells::of_line(tail, &site, &format, expected, options));
+        let cells = coded.map_or_else(|| SampleCells::split(sample_tail), SampleCells::Coded);
+        cells.expect_count(expected)?;
+        (cells, None)
+    };
+    let list_reads = ctx.list_reads && partition == PartitionKind::GermlineDiploid;
+    let reads = if list_reads {
+        reads_of_line(&site, &format, &samples)
+    } else {
+        None
     };
     let phased_ref = ctx.list_sites && usual_phase(&samples, sparse.as_ref());
     Ok(ParsedLine {
@@ -336,6 +357,7 @@ fn finish_line<'a>(
         phased_ref,
         listed: None,
         partition,
+        reads,
         own: Vec::new(),
     })
 }
@@ -352,31 +374,9 @@ fn usual_phase(samples: &SampleCells<'_>, sparse: Option<&SparseLine>) -> bool {
             let count = |gt: &str| cells.iter().filter(|c| c.starts_with(gt)).count();
             count("0|0") > count("0/0")
         }
+        (SampleCells::Coded(cells), None) => cells.mostly_phased,
         _ => false,
     }
-}
-
-/// Compact cells of a line whose plain diploid calls follow the standard ploidy and pass every
-/// quality filter; `None` for all other lines.
-fn list_cells(
-    site: &SiteContext,
-    tail: &str,
-    expected: usize,
-    options: &VcfIngestOptions,
-) -> Result<Option<(SampleCells<'static>, SparseLine)>, CoreError> {
-    let ploidy = ploidy_override(site, 2)?;
-    let evidence = RefEvidence::new(None, site.info_dp, ploidy, options);
-    if ploidy.is_some() || site.gvcf_non_ref.is_some() || !evidence.is_high_pass() {
-        return Ok(None);
-    }
-    let Some((cells, ref_phased)) = scan_gt_cells(tail, expected, site.alts.len()) else {
-        return Ok(None);
-    };
-    let sparse = SparseLine {
-        evidence: evidence.with_phased(ref_phased),
-        others: Vec::new(),
-    };
-    Ok(Some((SampleCells::Listed { cells, ref_phased }, sparse)))
 }
 
 /// Applies `lines` to one sample, as [`process_batch`] does for all of them.
@@ -435,6 +435,15 @@ pub(super) fn process_batch(
                     };
                     plan.extend(lines, *done..idx, capsule, run);
                     *done = idx.saturating_add(1);
+                    if collapse_hom_ref
+                        && let SampleCells::Coded(cells) = &line.samples
+                        && line.own_of(sample).is_empty()
+                    {
+                        let usual = line.listed.map(|_| usual_ref(line.phased_ref));
+                        if cells.push_ref(sample, &line.site, usual, ctx.options, run, capsule)? {
+                            return Ok(());
+                        }
+                    }
                     let tok = line.samples.get(sample);
                     let first_record = capsule.records.len();
                     let mut sink = SampleSink { capsule, run };
@@ -576,18 +585,19 @@ fn try_fast_sample(
                 min_dp: tokens.min_dp,
                 ad: tokens.ad,
                 pl: tokens.pl,
+                all: tok,
             };
             return emit_fast_biallelic_alt(site, format, &fast, mode.options, sink);
         }
     };
-    if !gt_only && (!format.has_no_extra_tags || has_alt_witness(tokens.ad, tokens.dp)?) {
-        return Ok(false);
-    }
     let dp = if format.dp.is_none() {
         site.info_dp
     } else {
         parse_u32_opt("FORMAT/DP", tokens.dp)?
     };
+    if !gt_only && (!format.has_no_extra_tags || has_alt_witness(tokens.ad, dp)?) {
+        return Ok(false);
+    }
     let min_dp = parse_u32_opt("FORMAT/MIN_DP", tokens.min_dp)?.or(dp);
     let evidence = RefEvidence::new(
         parse_gq(tokens.gq, &mode.options.notes)?,
@@ -603,22 +613,6 @@ fn try_fast_sample(
     });
     sink.run.push_call(site, evidence, sink.capsule, |_| false);
     Ok(true)
-}
-
-/// `true` when `AD` may support an alternate allele, so the full parser must decide.
-fn has_alt_witness(ad: &str, dp: &str) -> Result<bool, CoreError> {
-    let mut alts = ad.split(',');
-    if ad.is_empty() || ad == "." {
-        return Ok(false);
-    }
-    parse_u32_opt("FORMAT/AD", alts.next().unwrap_or(""))?;
-    let dp = parse_u32_opt("FORMAT/DP", dp)?;
-    for tok in alts {
-        if parse_u32_opt("FORMAT/AD", tok)?.is_some_and(|d| is_witness_depth(d, dp)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]

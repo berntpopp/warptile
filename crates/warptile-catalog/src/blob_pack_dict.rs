@@ -12,7 +12,7 @@
 //! | `24` | `1536` | fixed slot table `(callset_id: u64, offset: u64, length: u32, crc32: u32)` |
 //! | `1560` | `4` | `dict_len` (`<= MAX_BLOB_DICT_BYTES`) |
 //! | `1564` | `4` | `dict_crc32` (IEEE CRC32 of dictionary bytes) |
-//! | `1568` | `dict_len` | shared trained Zstd dictionary bytes |
+//! | `1568` | `dict_len` | shared Zstd dictionary: trained, or for large packs excerpts of its capsules |
 //! | `1568 + dict_len` | ... | per-slot `[raw_len: u32 LE][zstd_dict_compressed_bytes]` |
 //!
 //! Because every capsule slot is compressed independently against the pack's shared dictionary,
@@ -26,6 +26,7 @@ use std::sync::{Arc, RwLock};
 use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
+use rayon::prelude::*;
 use warptile_capsule::format::{MODE_FLAG_ENCRYPTED, MODE_FLAG_RAW_SECTIONS};
 use warptile_core::wire::{MAGIC_WARP_V1, MAGIC_WARPENC_V1, WireCursor, WireWriter, verify_crc32};
 use warptile_core::{BlobPackId, ByteLen, ByteOffset, CAPSULES_PER_BLOB_PACK, CoreError};
@@ -42,6 +43,8 @@ pub const MAGIC_BLOB_PACK_V2: [u8; 8] = *b"WPBL\x02\x00\x00\x00";
 pub const MIN_DICT_PACK_CAPSULES: usize = 8;
 /// Target Zstd dictionary size (`32 KiB`) trained per plaintext `.blob` pack.
 pub const BLOB_DICT_TARGET_BYTES: usize = 32 * 1024;
+/// Capsules of a pack that a thread compresses at least.
+const SLOTS_PER_THREAD: usize = 8;
 /// Minimum Zstd dictionary size (`1 KiB`) requested when packing smaller capsule batches.
 const BLOB_DICT_MIN_BYTES: usize = 1024;
 /// Fixed dictionary header length (`dict_len: u32` + `dict_crc32: u32`).
@@ -52,8 +55,14 @@ pub const MAX_BLOB_DICT_BYTES: u64 = 1024 * 1024;
 pub const MAX_CAPSULE_BYTES: u64 = 256 * 1024 * 1024;
 
 const DICT_ZSTD_LEVEL: i32 = 3;
-const MAX_TRAIN_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-const MIN_SAMPLE_SLICE_BYTES: usize = 4 * 1024;
+/// Size of the capsules of a pack up to which a dictionary is trained. Training takes about ten
+/// times as long as the compression and hardly runs in parallel, because it needs the cache of a
+/// whole core. For larger packs, two excerpts serve nearly as well.
+const MAX_TRAIN_TOTAL_BYTES: usize = 1024 * 1024;
+/// Bytes of each of the two excerpts.
+const EXCERPT_BYTES: usize = 64 * 1024;
+/// First bytes of a trained dictionary (`ZSTD_MAGIC_DICTIONARY`). Any other is used as plain content.
+const TRAINED_DICT_MAGIC: [u8; 4] = [0x37, 0xA4, 0x30, 0xEC];
 const INIT_DECOMPRESS_CAP_MAX: usize = 64 * 1024;
 const WARP_MODE_FLAGS_OFFSET: usize = 27;
 
@@ -111,33 +120,30 @@ pub(crate) fn try_build_dict_pack(
         return Ok(None);
     }
 
-    let train_samples = collect_training_samples(slices, raw_total_bytes);
-    let sample_total: usize = train_samples.iter().map(|s| s.len()).sum();
-    let dict_target = (sample_total / 10).clamp(BLOB_DICT_MIN_BYTES, BLOB_DICT_TARGET_BYTES);
-    let Ok(dict) = zstd::dict::from_samples(&train_samples, dict_target) else {
+    let Some(dict) = make_dict(slices, raw_total_bytes) else {
         return Ok(None);
     };
     if dict.is_empty() || u64::try_from(dict.len()).unwrap_or(u64::MAX) > MAX_BLOB_DICT_BYTES {
         return Ok(None);
     }
 
-    let Ok(mut compressor) = zstd::bulk::Compressor::with_dictionary(DICT_ZSTD_LEVEL, &dict) else {
+    // Capsules of a large file are long enough to compress them at the same time.
+    let compressed: Result<Vec<Option<Vec<u8>>>, CoreError> = slices
+        .par_iter()
+        .with_min_len(SLOTS_PER_THREAD)
+        .map_init(
+            || zstd::bulk::Compressor::with_dictionary(DICT_ZSTD_LEVEL, &dict).ok(),
+            |compressor, plain| {
+                let raw_len = len_u32(plain.len(), "capsule raw length")?;
+                let packed = compressor.as_mut().and_then(|c| c.compress(plain).ok());
+                Ok(packed.map(|packed| [raw_len.to_le_bytes().as_slice(), &packed].concat()))
+            },
+        )
+        .collect();
+    let Some(compressed_slots) = compressed?.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
-
-    let mut compressed_slots: Vec<Vec<u8>> = Vec::with_capacity(slices.len());
-    let mut compressed_slots_total: usize = 0;
-    for &plain in slices {
-        let raw_len = len_u32(plain.len(), "capsule raw length")?;
-        let Ok(zstd_bytes) = compressor.compress(plain) else {
-            return Ok(None);
-        };
-        let mut slot_payload = Vec::with_capacity(4_usize.saturating_add(zstd_bytes.len()));
-        slot_payload.extend_from_slice(&raw_len.to_le_bytes());
-        slot_payload.extend_from_slice(&zstd_bytes);
-        compressed_slots_total = compressed_slots_total.saturating_add(slot_payload.len());
-        compressed_slots.push(slot_payload);
-    }
+    let compressed_slots_total: usize = compressed_slots.iter().map(Vec::len).sum();
 
     let v2_total = u128::try_from(BLOB_DICT_HEADER_LEN)
         .unwrap_or(u128::MAX)
@@ -237,15 +243,17 @@ fn encode_v2_pack(
     })
 }
 
-fn collect_training_samples<'a>(slices: &[&'a [u8]], raw_total_bytes: usize) -> Vec<&'a [u8]> {
+/// A dictionary for `slices`, from nothing but them: a pack without a subject must not have parts of
+/// their data.
+fn make_dict(slices: &[&[u8]], raw_total_bytes: usize) -> Option<Vec<u8>> {
     if raw_total_bytes <= MAX_TRAIN_TOTAL_BYTES {
-        return slices.to_vec();
+        let target = (raw_total_bytes / 10).clamp(BLOB_DICT_MIN_BYTES, BLOB_DICT_TARGET_BYTES);
+        return zstd::dict::from_samples(slices, target).ok();
     }
-    let per_sample = (MAX_TRAIN_TOTAL_BYTES / slices.len().max(1)).max(MIN_SAMPLE_SLICE_BYTES);
-    slices
-        .iter()
-        .map(|&s| s.get(..s.len().min(per_sample)).unwrap_or(s))
-        .collect()
+    let excerpt = |s: &&[u8]| s.get(..EXCERPT_BYTES).unwrap_or(s).to_vec();
+    let of_two = [slices.first()?, slices.get(slices.len() / 2)?].map(excerpt);
+    let dict = of_two.concat();
+    (!dict.starts_with(&TRAINED_DICT_MAGIC)).then_some(dict)
 }
 
 /// Validates and extracts the dictionary bytes from a full v2 `.blob` pack byte buffer.

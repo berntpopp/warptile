@@ -1,4 +1,5 @@
-//! Site lists of bulk loads under `<store>/warptile_meta/site_lists/`, see [`warptile_io::SiteList`].
+//! Site lists under `<store>/warptile_meta/`, see [`warptile_io::SiteList`]: those of bulk loads in
+//! `site_lists/`, and in `site_names/` those that the capsules of locus-only stores refer to.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -13,14 +14,18 @@ use warptile_core::{
 };
 use warptile_io::{CohortVariantSite, SiteList};
 
+use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_lock::{atomic_write_bytes, sync_dir};
 use crate::store_prune::is_set_aside;
 
 const SITE_LISTS_DIR: &str = "site_lists";
+const SITE_NAMES_DIR: &str = "site_names";
 const EXTENSION: &str = "wslt";
 
 /// Directory of the site lists of a store.
+#[derive(Debug, Clone)]
 pub struct SiteLists {
+    meta_root: PathBuf,
     dir: PathBuf,
 }
 
@@ -29,10 +34,19 @@ fn io_error(what: &str, path: &Path, e: &std::io::Error) -> CoreError {
 }
 
 impl SiteLists {
-    /// Site lists under the metadata directory `meta_root`.
+    /// Site lists of the bulk loads under the metadata directory `meta_root`.
     pub fn new(meta_root: &Path) -> Self {
         Self {
             dir: meta_root.join(SITE_LISTS_DIR),
+            meta_root: meta_root.to_path_buf(),
+        }
+    }
+
+    /// Site lists of the capsules of a locus-only store.
+    pub fn names(meta_root: &Path) -> Self {
+        Self {
+            dir: meta_root.join(SITE_NAMES_DIR),
+            meta_root: meta_root.to_path_buf(),
         }
     }
 
@@ -40,7 +54,11 @@ impl SiteLists {
         self.dir.join(format!("{list_id:016x}.{EXTENSION}"))
     }
 
-    fn ids(&self) -> Result<Vec<u64>, CoreError> {
+    /// Identifiers of the lists, ascending.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the directory cannot be read.
+    pub fn ids(&self) -> Result<Vec<u64>, CoreError> {
         let entries = match fs::read_dir(&self.dir) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries.map_err(|e| io_error("read", &self.dir, &e))?,
@@ -85,6 +103,26 @@ impl SiteLists {
     pub fn read(&self, list_id: u64) -> Result<Vec<u8>, CoreError> {
         let path = self.path(list_id);
         fs::read(&path).map_err(|e| io_error("read site list", &path, &e))
+    }
+
+    /// Every list with its identifier.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if one is unreadable.
+    pub fn read_all(&self) -> Result<Vec<(u64, Vec<u8>)>, CoreError> {
+        let lists = self.ids()?.into_iter();
+        lists.map(|id| Ok((id, self.read(id)?))).collect()
+    }
+
+    /// Removes the list `list_id`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on failure.
+    pub fn remove(&self, list_id: u64) -> Result<(), CoreError> {
+        let path = self.path(list_id);
+        crash_point();
+        fs::remove_file(&path).map_err(|e| io_error("remove", &path, &e))?;
+        sync_dir(&self.dir)
     }
 
     /// Sites at which the callsets call `*`, which may have no other carrier. All sites with `*` if
@@ -161,26 +199,53 @@ impl SiteLists {
             return Ok(());
         }
         let set_aside = engine.callsets_set_aside();
+        let mut read = Lists::new(engine, Self::names(&self.meta_root));
         for id in self.ids()? {
             let bytes = self.read(id)?;
             let list = SiteList::open(&bytes)?;
             let mut stars = stars.clone();
             let mut needed = AlleleUidHashSet::default();
-            for callset in list.callsets().intersection(&set_aside) {
-                let cryptor = engine.cryptor().map(|c| &**c);
-                let capsule = engine.read_callset_capsule(*callset).await;
-                let data = capsule.and_then(|c| WarpCapsuleReader::open(&c, cryptor)?.read_all());
-                // Without its key the callset is lost anyway, with or without the list.
-                let Ok(data) = data else { continue };
-                for site in list.star_sites(Some(&data))? {
-                    stars.remove(&site);
+            if engine.storage_profile().is_locus_only() {
+                // Capsules refer to lines, also those of callsets that are current again.
+                for callset in list.callsets() {
+                    if let Ok(capsule) = SlotCapsule::read(engine, &mut read, *callset).await {
+                        needed.extend(capsule.alleles().iter().copied());
+                    }
                 }
-                needed.extend(data.records.iter().map(|r| r.allele_uid));
+            } else {
+                for callset in list.callsets().intersection(&set_aside) {
+                    let cryptor = engine.cryptor().map(|c| &**c);
+                    let capsule = engine.read_callset_capsule(*callset).await;
+                    let data =
+                        capsule.and_then(|c| WarpCapsuleReader::open(&c, cryptor)?.read_all());
+                    // Without its key the callset is lost anyway, with or without the list.
+                    let Ok(data) = data else { continue };
+                    for site in list.star_sites(Some(&data))? {
+                        stars.remove(&site);
+                    }
+                    needed.extend(data.records.iter().map(|r| r.allele_uid));
+                }
             }
             let gone = gone.iter().filter(|s| !needed.contains(&s.allele_uid));
             let gone: Vec<CohortVariantSite> = gone.cloned().collect();
             if let Some(kept) = list.without_alleles(&gone, &stars)? {
                 self.save(Some(&kept))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the lists of loads that were interrupted before the store had their callsets, whose
+    /// numbers are used again. Call this before a command stores new callsets.
+    ///
+    /// # Errors
+    /// Returns read, decoding, or removal errors.
+    pub fn remove_interrupted(&self, engine: &WarptileEngine) -> Result<(), CoreError> {
+        for id in self.ids()? {
+            let bytes = self.read(id)?;
+            let list = SiteList::open(&bytes)?;
+            if list.callsets().iter().all(|c| engine.callset(*c).is_none()) {
+                self.remove(id)?;
             }
         }
         Ok(())

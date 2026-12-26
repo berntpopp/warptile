@@ -1,17 +1,70 @@
-//! Chunk draining and per-sample [`SealedContigChunk`] buffering for
-//! zero-recompression streaming bulk `VCF`/`BCF` ingestion.
+//! Draining of completed windows of one sample in bulk ingestion.
 
 use std::collections::BTreeMap;
 
-use warptile_capsule::{SealedContigChunk, WarpCapsuleData, WarpCapsuleWriter};
+use warptile_capsule::{CapsuleMode, WarpCapsuleData, WarpCapsuleReader, WarpCapsuleWriter};
 use warptile_catalog::{CallsetSubmission, Fact, derive_partial_facts};
-use warptile_core::{ContigId, CoreError, EnvelopeCryptor, SubjectStripeId, WindowId};
+use warptile_core::{
+    CapsuleVariantRecord, ContigId, CoreError, EnvelopeCryptor, SubjectStripeId, WindowId,
+};
 
-/// Per-sample accumulator of pre-sealed contig chunks and monotonic chunk ordinals.
+use super::held_capsules::{HeldParts, PartPacker};
+
+/// Numbers of the next capsule parts of one sample.
 #[derive(Debug, Default)]
 pub(super) struct SampleChunkBuffer {
-    pub(super) chunks: Vec<SealedContigChunk>,
-    pub(super) next_chunk_ord: BTreeMap<ContigId, u16>,
+    next_chunk_ord: BTreeMap<ContigId, u16>,
+    /// Records of the window that were packed to save memory.
+    packed: HeldParts,
+    next_packed_ord: BTreeMap<ContigId, u16>,
+}
+
+/// A capsule like `cap` without rows.
+fn without_rows(cap: &WarpCapsuleData) -> WarpCapsuleData {
+    let mut data = WarpCapsuleData::new(cap.callset_id, cap.subject, cap.modality, cap.mode);
+    data.catalog_epoch = cap.catalog_epoch;
+    data.partition = cap.partition;
+    data.header_template_sha256 = cap.header_template_sha256;
+    data.provenance.clone_from(&cap.provenance);
+    data
+}
+
+/// Packs the records of `cap` without loss. They take many times the memory otherwise.
+pub(super) fn pack_records(
+    cap: &mut WarpCapsuleData,
+    buf: &mut SampleChunkBuffer,
+    packer: &mut PartPacker,
+) -> Result<(), CoreError> {
+    if cap.records.is_empty() {
+        return Ok(());
+    }
+    let mut data = without_rows(cap);
+    data.mode = CapsuleMode::LosslessClinical;
+    data.records = std::mem::take(&mut cap.records);
+    let ords = &mut buf.next_packed_ord;
+    for part in WarpCapsuleWriter::seal_chunks_from_data(&data, None, true, ords)? {
+        buf.packed.add(&part, true, packer)?;
+    }
+    Ok(())
+}
+
+/// All records of the window, in the order of the file.
+fn take_records(
+    cap: &mut WarpCapsuleData,
+    buf: &mut SampleChunkBuffer,
+) -> Result<Vec<CapsuleVariantRecord>, CoreError> {
+    let last = std::mem::take(&mut cap.records);
+    let packed = buf.packed.take(true)?;
+    if packed.is_empty() {
+        return Ok(last);
+    }
+    buf.next_packed_ord.clear();
+    let mut data = without_rows(cap);
+    data.mode = CapsuleMode::LosslessClinical;
+    let bytes = WarpCapsuleWriter::stitch_chunks(&data, packed, None, true)?;
+    let mut records = WarpCapsuleReader::open(&bytes, None)?.read_all()?.records;
+    records.extend(last);
+    Ok(records)
 }
 
 /// Output produced when draining one sample's completed window chunk.
@@ -23,13 +76,14 @@ pub(super) type SampleChunkOut = (SubjectStripeId, usize, usize, Vec<(WindowId, 
 pub(super) fn drain_sample_chunk(
     cap: &mut WarpCapsuleData,
     buf: &mut SampleChunkBuffer,
+    (held, packer): (&mut HeldParts, &mut PartPacker),
     min_dp: u32,
     cryptor: Option<&dyn EnvelopeCryptor>,
     raw_sections: bool,
     skip_capsule_sealing: bool,
 ) -> Result<SampleChunkOut, CoreError> {
     let stripe = cap.subject.stripe_id()?;
-    let recs = std::mem::take(&mut cap.records);
+    let recs = take_records(cap, buf)?;
     let rbs = std::mem::take(&mut cap.ref_blocks);
     let spans = std::mem::take(&mut cap.spanning_deletions);
     let wits = std::mem::take(&mut cap.witnesses);
@@ -46,11 +100,7 @@ pub(super) fn drain_sample_chunk(
     let derived = derive_partial_facts(&sub, min_dp)?;
 
     if !skip_capsule_sealing {
-        let mut temp = WarpCapsuleData::new(cap.callset_id, cap.subject, cap.modality, cap.mode);
-        temp.catalog_epoch = cap.catalog_epoch;
-        temp.partition = cap.partition;
-        temp.header_template_sha256 = cap.header_template_sha256;
-        temp.provenance.clone_from(&cap.provenance);
+        let mut temp = without_rows(cap);
         temp.records = sub.records;
         temp.ref_blocks = sub.ref_blocks;
         temp.spanning_deletions = sub.spanning_deletions;
@@ -61,7 +111,9 @@ pub(super) fn drain_sample_chunk(
             raw_sections,
             &mut buf.next_chunk_ord,
         )?;
-        buf.chunks.extend(sealed);
+        for part in &sealed {
+            held.add(part, raw_sections, packer)?;
+        }
     }
     Ok((stripe, record_count, block_count, derived))
 }

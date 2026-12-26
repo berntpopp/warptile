@@ -204,6 +204,7 @@ fn encode_keyring_bytes(slots: &Slots) -> Zeroizing<Vec<u8>> {
 }
 
 fn decode_keyring_bytes(bytes: &[u8]) -> Result<Slots, CoreError> {
+    CoreError::reject_newer(MAGIC_KEYRING_V1, bytes)?;
     let body_len = bytes.len().checked_sub(4).ok_or(CoreError::WireEof {
         needed: 20,
         remaining: bytes.len(),

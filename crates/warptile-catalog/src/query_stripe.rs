@@ -16,10 +16,12 @@ use warptile_stripe::{
     SuperTileView,
 };
 
+use crate::analytics_group_reads::Witnesses;
+use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{CallFact, Fact, fold_facts, is_fact_live};
 use crate::manifest::StripeStateRef;
 use crate::model::SomaticHit;
-use crate::query::{QueryContext, collect_cold_somatic};
+use crate::query::{QueryContext, ScanSubjects, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
 use crate::query_overlay::{
@@ -40,16 +42,19 @@ pub(crate) struct ScanRequest {
     pub(crate) only: Option<ModalitySlot>,
     /// Loads the phase and allele order of the genotypes.
     pub(crate) phase: bool,
+    /// The only positions that [`StripeScan::seek`] will be asked for, ascending, if they are known.
+    pub(crate) positions: Option<Vec<u32>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ColdSection {
-    pub(crate) section: ModalitySection,
+    pub(crate) section: Arc<ModalitySection>,
     pub(crate) cursor: CallabilityForwardCursor,
     stars: StarForwardCursor,
-    pub(crate) star_entries: HashMap<u32, usize>,
+    pub(crate) star_entries: Arc<HashMap<u32, usize>>,
     pub(crate) ploidy: Option<IntervalSweep>,
     /// Position of each allele's site plane, indexed by tile allele index.
-    site_of: Vec<u32>,
+    site_of: Arc<Vec<u32>>,
     pub(crate) band0: Option<IntervalSweep>,
 }
 
@@ -107,11 +112,11 @@ impl ColdSection {
         Ok(Self {
             cursor,
             stars: StarForwardCursor::new(words),
-            star_entries,
+            star_entries: Arc::new(star_entries),
             ploidy,
-            site_of,
+            site_of: Arc::new(site_of),
             band0,
-            section,
+            section: Arc::new(section),
         })
     }
 
@@ -173,15 +178,16 @@ fn copy_words(dst: &mut Bits, src: &[u64]) {
     }
 }
 
-/// Scan state of one `(window, stripe)`.
+/// Scan state of one `(window, stripe)`. Clones share the decoded planes.
+#[derive(Clone)]
 pub(crate) struct StripeScan<'a> {
     pub(crate) ctx: QueryContext<'a>,
-    window: WindowId,
+    pub(crate) window: WindowId,
     pub(crate) contig: ContigId,
     pub(crate) stripe: SubjectStripeId,
     pub(crate) words: usize,
     /// Compacted tile, when one contributes.
-    pub(crate) view: Option<SuperTileView<Bytes>>,
+    pub(crate) view: Option<Arc<SuperTileView<Bytes>>>,
     pub(crate) aux: Option<Arc<TileAuxData>>,
     pub(crate) cold: Vec<Option<ColdSection>>,
     pub(crate) hot: Option<HotOverlay>,
@@ -198,20 +204,47 @@ pub(crate) struct StripeScan<'a> {
     pub(crate) shared: Option<SharedLocus>,
     pub(crate) dose: AlleleDose,
     pub(crate) phase: Option<PhaseScan>,
+    /// What [`Self::load_witnesses`] found.
+    pub(crate) witnesses: Witnesses,
     pub(crate) pos: u32,
+    only_at: Option<Vec<u32>>,
 }
 
+/// Decodes a section. The facts of subjects with uncompacted deltas are taken from `whole` ones.
 fn load_section(
     view: Option<&SuperTileView<Bytes>>,
     stripe: SubjectStripeId,
     modality: ModalitySlot,
-    phase: bool,
+    request: &ScanRequest,
+    whole: bool,
 ) -> Result<Option<ModalitySection>, CoreError> {
-    match view {
-        Some(view) if phase => view.decode_section_with_phase(stripe, modality),
-        Some(view) => view.decode_section(stripe, modality),
-        None => Ok(None),
+    let Some(view) = view else {
+        return Ok(None);
+    };
+    match request.positions.as_deref().filter(|_| !whole) {
+        Some(at) => view.decode_section_at(stripe, modality, at, request.phase),
+        None if request.phase => view.decode_section_with_phase(stripe, modality),
+        None => view.decode_section(stripe, modality),
     }
+}
+
+/// Modalities of `request` in precedence order with their subjects to evaluate, if there are any.
+fn active_subjects(
+    ctx: QueryContext<'_>,
+    vector: &StripeMvccVector,
+    stripe: SubjectStripeId,
+    request: &ScanRequest,
+) -> Vec<(ModalitySlot, Bitmap)> {
+    let modalities = request.order.0.into_iter();
+    modalities
+        .filter(|m| request.only.is_none_or(|o| o == *m))
+        .map(|m| {
+            let mut active = vector.effective_active(m);
+            ctx.scanned.restrict(stripe, &mut active);
+            (m, active)
+        })
+        .filter(|(_, active)| !active.is_empty())
+        .collect()
 }
 
 /// All subjects except `excluded`.
@@ -236,30 +269,24 @@ impl<'a> StripeScan<'a> {
         let Some(vector) = ctx.vectors.get(&stripe) else {
             return Ok(None);
         };
-        let modalities: Vec<(ModalitySlot, Bitmap)> = request
-            .order
-            .0
-            .into_iter()
-            .filter(|m| request.only.is_none_or(|o| o == *m))
-            .map(|m| (m, vector.effective_active(m)))
-            .filter(|(_, active)| !active.is_empty())
-            .collect();
-        let words = modalities
-            .iter()
-            .map(|(_, active)| words_for(active))
-            .max()
-            .unwrap_or(0);
+        let modalities = active_subjects(ctx, vector, stripe, request);
+        let words = modalities.iter().map(|(_, active)| words_for(active));
+        let words = words.max().unwrap_or(0);
         let min_band = ctx.policy.min_ref_band;
+        let mut hot_subjects = wal_subjects(window, ctx.wal.entries(window, stripe));
+        ctx.scanned.restrict(stripe, &mut hot_subjects);
         let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
-        let hot_subjects = wal_subjects(window, ctx.wal.entries(window, stripe));
+        let tile_ref =
+            tile_ref.filter(|_| !matches!(ctx.scanned, ScanSubjects::OnlyUncompacted(_)));
         let tile = tile_ref
             .map(|sref| load_tile(ctx, sref, !hot_subjects.is_empty()))
             .transpose()?;
-        let tile_view = tile.as_ref().map(|(view, _)| view);
-        let load = |m: &ModalitySlot| load_section(tile_view, stripe, *m, request.phase);
-        let sections = modalities.iter().map(|(modality, _)| load(modality));
-        let sections: Vec<Option<ModalitySection>> = sections.collect::<Result<_, _>>()?;
         let (view, aux) = tile.unzip();
+        let whole = !hot_subjects.is_empty();
+        let sections = modalities
+            .iter()
+            .map(|(m, _)| load_section(view.as_ref(), stripe, *m, request, whole))
+            .collect::<Result<Vec<_>, _>>()?;
         let aux = aux.flatten();
         let mut hot = None;
         let mut hot_facts = Vec::new();
@@ -278,7 +305,11 @@ impl<'a> StripeScan<'a> {
             };
             let mut facts =
                 fold_facts(base, window, ctx.wal.entries(window, stripe), request.phase);
-            facts.retain(|f| is_fact_live(f, Some(vector)));
+            facts.retain(|f| {
+                let is_scanned = matches!(f, Fact::Cover(_))
+                    || hot_subjects.contains(u32::from(f.subject().local_id().0));
+                is_scanned && is_fact_live(f, Some(vector))
+            });
             hot = Some(HotOverlay::new(
                 &facts,
                 words,
@@ -290,11 +321,9 @@ impl<'a> StripeScan<'a> {
             hot_facts = facts;
         }
         let hot_modalities = hot.as_ref().map_or(0, |h| h.modalities);
-        let band0_aux = aux
-            .as_deref()
-            .filter(|_| min_band == CallabilityBand::Band0Uncallable);
-        let mut cold = Vec::new();
-        let mut evidence = Vec::new();
+        let with_band0 = min_band == CallabilityBand::Band0Uncallable;
+        let band0_aux = aux.as_deref().filter(|_| with_band0);
+        let (mut cold, mut evidence) = (Vec::new(), Vec::new());
         for ((modality, active), section) in modalities.into_iter().zip(sections) {
             if section.is_none() && hot_modalities & modality.bit() == 0 {
                 continue;
@@ -309,7 +338,7 @@ impl<'a> StripeScan<'a> {
         }
         let phase = request.phase.then(|| {
             let sections = evidence.iter().zip(&cold);
-            let sections = sections.map(|(e, c)| (e.modality, c.as_ref().map(|c| &c.section)));
+            let sections = sections.map(|(e, c)| (e.modality, c.as_ref().map(|c| &*c.section)));
             let hot = (!hot_subjects.is_empty()).then_some((&hot_subjects, hot_facts.as_slice()));
             PhaseScan::new(sections, window, hot, words)
         });
@@ -319,7 +348,7 @@ impl<'a> StripeScan<'a> {
             contig: request.contig,
             stripe,
             words,
-            view,
+            view: view.map(Arc::new),
             aux,
             state: LocusState::new(evidence.len(), words),
             cold,
@@ -331,7 +360,9 @@ impl<'a> StripeScan<'a> {
             dose: AlleleDose::new(words),
             phase: phase.transpose()?,
             shared: None,
+            witnesses: Witnesses::new(),
             pos: 0,
+            only_at: request.positions.clone(),
         }))
     }
 
@@ -360,7 +391,7 @@ impl<'a> StripeScan<'a> {
 
     /// Compacted germline sections in precedence order.
     pub(crate) fn sections(&self) -> impl Iterator<Item = &ModalitySection> {
-        self.cold.iter().flatten().map(|c| &c.section)
+        self.cold.iter().flatten().map(|c| &*c.section)
     }
 
     /// Resolves the genotypes at `pos`. `tile_alleles` are the tile indices anchored there.
@@ -368,6 +399,10 @@ impl<'a> StripeScan<'a> {
     /// # Errors
     /// Returns [`CoreError::InvalidInterval`] if `pos` lies outside the window.
     pub(crate) fn seek(&mut self, pos: u32, tile_alleles: &[u32]) -> Result<(), CoreError> {
+        let only_at = self.only_at.as_ref();
+        if only_at.is_some_and(|all| all.binary_search(&pos).is_err()) {
+            return Err(CoreError::Codec(format!("position {pos} was not loaded")));
+        }
         self.pos = pos;
         self.shared = None;
         let win_start = u32::try_from(self.window.start_pos_0based()).unwrap_or(0);

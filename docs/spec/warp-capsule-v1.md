@@ -210,7 +210,7 @@ that subject to fail closed with `CoreError::CryptoShredded`.
 After stripping the 12-byte `(callset_id, METADATA_SECTION_ID)` prefix, the
 metadata plaintext holds (`METADATA_VERSION = 1`, or `2` with site calls, Section 4.1):
 
-`version: u8 (1) | mode: u8 (0=LosslessClinical, 1=QuantizedBiobank) | partition: u8 (0=GermlineDiploid, 1=SomaticDisjoint) | CallsetProvenanceDiff | spanning_total: varint u64 | witness_total: varint u64`
+`version: u8 (1) | mode: u8 (0=LosslessClinical, 1=QuantizedBiobank, 2=1 with phase sets) | partition: u8 (0=GermlineDiploid, 1=SomaticDisjoint) | CallsetProvenanceDiff | spanning_total: varint u64 | witness_total: varint u64`
 
 Version `2` appends the site calls. Capsules without them are written as version `1`.
 
@@ -257,20 +257,23 @@ The site list is `warptile_meta/site_lists/<list_id as 16 hex digits>.wslt`
   a Zstd frame of `numbers_len: u32 | numbers | text`.
 - Numbers of a line: `flags: u8`, contig `u16` (if `0x40`), varint difference to the
   previous `POS` in the block (`0` at its start and after a contig change), varint
-  `ALT` count, `QUAL` `f32` (if `0x08`), varint `INFO/END` (if `0x20`). Flag `0x02`:
-  the usual genotype is `0|0`.
+  `ALT` count, `QUAL` `f32` (if `0x08`), varint `INFO/END` (if `0x20`), reads (if `0x80`,
+  for files with `AD`; older releases refuse the list). Flag `0x02`: the usual genotype is `0|0`.
+- Reads: the samples with a genotype that lack `AD` for an allele of the line, then those that
+  have it but no `DP` above 0. A sample is its rank among the callsets, also after others are
+  erased. Each part is a varint count and varint differences to the previous sample; the count of
+  the second is one more, and `0` if it is left out. A line has no `0x80`, or no second part, if
+  that is so for more than `samples / 16 + 2`. Then nothing is known of calls without a witness.
 - Text of a line: `REF`, each `ALT`, `ID` (if `0x04`), `FILTER` (if `0x10`), each
   ended by a line feed.
-- An allele that no remaining subject carries is erased when subjects are shredded,
-  deleted or replaced: its `ALT` becomes empty. The same holds for `*`. A line that is
-  left with `*` only loses its `ID` and `END`, and a line without `ALT`s is reduced to
-  flag `0x01`. Lines keep their numbers.
+- An allele that no remaining subject carries is erased when subjects are shredded, deleted or replaced: its
+  `ALT` becomes empty. The same holds for `*`. A line that is left with `*` only loses its `ID` and `END`,
+  and a line without `ALT`s is reduced to flag `0x01`. Lines keep their numbers.
 
-Capsules without a list may have records whose `ALT` equals `REF`: these are source lines
-without `ALT`, and the blocks made of them are marked as listed, too.
-gVCF reference blocks are not listed; they stay blocks of the capsule. A list is
-removed with the last active callset that refers to it. Depth and quality of a listed
-hom-ref call are not stored per line, so exports give them as missing.
+Capsules without a list may have records whose `ALT` equals `REF`: these are source lines without `ALT`, and
+the blocks made of them are marked as listed, too. gVCF reference blocks are not listed; they stay blocks of
+the capsule. A list is removed with the last active callset that it names. Depth and quality of a listed hom-ref
+call are not stored per line, so exports give them as missing. `locus-bcf` lists only alleles and reads.
 
 ## 5. Seekable Contig Group Payloads & `GT_FLAG_OTHER_ALT`
 
@@ -468,7 +471,7 @@ allele `1`, any other `2`) does not tell the source genotype, whose `ALT` index 
 `1`, or that have `WARP:` tags (source line and spelling): varint count, then per record
 the varint distance from the previous one, varint `source_alt_index`, the genotype as in
 lossless records with the allele indices of the source line, and the `WARP:` tags.
-The bit for a missing `AD` is also set if `AD` exceeds `DP`.
+The bit for a missing `AD` is also set if `AD` exceeds `DP`. `qflags` `0x20`: [phase sets](warp-phase-sets.md) come last.
 
 #### 5.3.3 Missing Quality
 
@@ -583,13 +586,13 @@ header and slot table, followed by a shared Zstd dictionary:
 | --- | --- | --- |
 | `1560` | `4` | `dict_len` (`u32`, at most `1 MiB`) |
 | `1564` | `4` | `dict_crc32` (`u32`, over the dictionary bytes) |
-| `1568` | `dict_len` | Zstd dictionary |
+| `1568` | `dict_len` | Zstd dictionary: trained, or any other bytes as plain content |
 | `1568 + dict_len` | `var` | Per slot: `raw_len: u32` + one Zstd frame using the dictionary |
 
-Slot `offset`, `length` and `crc32` describe the stored slot, `raw_len` prefix
-included; `raw_len <= 256 MiB`. The writer uses this layout only for `8` or more
-capsules that are all unencrypted with `MODE_FLAG_RAW_SECTIONS`, and only if it
-saves at least 5%. Otherwise it writes `WPBL\x01`.
+Slot `offset`, `length` and `crc32` describe the stored slot, `raw_len` prefix included; `raw_len <= 256 MiB`.
+The writer uses this layout only for `8` or more capsules that are all unencrypted with `MODE_FLAG_RAW_SECTIONS`,
+and only if it saves at least 5%. Otherwise it writes `WPBL\x01`. The dictionary comes from the same pack only, so
+other packs have nothing of a subject. It is trained up to `1 MiB` of capsules; for more it is the first `64 KiB` of the first and of the middle capsule.
 
 - **Collision-free `PutMode::Create` persistence**: `BlobPackManager` names every
   sealed pack `{prefix}/packs/{pack_id:020}_{uid128_hex}.blob`, where

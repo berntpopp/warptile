@@ -144,11 +144,12 @@ impl ImportLog {
     fn read(&self) -> Result<Vec<Import>, CoreError> {
         let path = self.path.display();
         match fs::read(&self.path) {
-            Ok(bytes) => decode_json_frame(MAGIC, &bytes).map_err(|e| {
-                CoreError::Codec(format!(
+            Ok(bytes) => decode_json_frame(MAGIC, &bytes).map_err(|e| match e {
+                CoreError::NewerFormat { .. } => e,
+                _ => CoreError::Codec(format!(
                     "{path} is damaged ({e}). It holds only the names, dates and labels of input \
                      files; without it the store can be used and these are shown as missing"
-                ))
+                )),
             }),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(CoreError::Storage(format!("read {path}: {e}"))),
@@ -205,15 +206,20 @@ impl ImportLog {
     ///
     /// # Errors
     /// Same as [`Self::add`].
-    pub fn erase(&self, engine: &WarptileEngine, meta: &StoreMeta) -> Result<(), CoreError> {
+    pub fn erase(
+        &self,
+        engine: &WarptileEngine,
+        meta: &StoreMeta,
+        purged: Option<CallsetId>,
+    ) -> Result<(), CoreError> {
         let mut imports = self.read()?;
         let known = |id| {
             engine.callset(id).is_some_and(|c| {
                 // A callset whose capsule was erased leaves nothing to describe.
-                let purged = c.status == CallsetStatus::Deleted && c.location.is_none();
+                let gone = c.status == CallsetStatus::Deleted && c.location.is_none();
                 let keeps_capsules = !engine.storage_profile().is_locus_only();
                 c.status != CallsetStatus::Shredded
-                    && !(purged && keeps_capsules)
+                    && !(gone && (keeps_capsules || purged == Some(id)))
                     && meta.samples.contains_key(&c.subject.0)
             })
         };

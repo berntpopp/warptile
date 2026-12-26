@@ -44,6 +44,8 @@ pub struct SampleCount {
     pub holds: u32,
     /// Samples of the group with a copy of the locus.
     pub with_locus: u32,
+    /// Further samples for which it may hold, depending on their reads.
+    pub open: u32,
 }
 
 /// Samples that an expression counts.
@@ -83,6 +85,30 @@ impl<T: PartialOrd + Copy> NumberTest<T> {
             Self::Compare(op, limit) => op.holds(value, *limit),
             Self::Among(values) => values.contains(&value),
         })
+    }
+}
+
+impl NumberTest<f64> {
+    /// Every truth that the numbers of 0 to `open` further samples have, and maybe others. The
+    /// number grows with the samples.
+    fn outcomes(&self, open: u32, number: impl Fn(u32) -> f64) -> Outcomes {
+        let first = number(0);
+        let outcome = self.outcome(first);
+        if open == 0 || first.is_nan() {
+            return outcome;
+        }
+        let last = number(open);
+        let may_pass = match self {
+            // Neither end tells about the numbers between them.
+            Self::Compare(Op::Equal | Op::NotEqual, limit) => first <= *limit && *limit <= last,
+            Self::Compare(..) => outcome != self.outcome(last),
+            Self::Among(_) => true,
+        };
+        if may_pass {
+            Outcomes::TRUE_OR_FALSE
+        } else {
+            outcome
+        }
     }
 }
 
@@ -193,6 +219,17 @@ impl Filter {
         self.tests.iter().any(|test| test.condition.uses_gq())
     }
 
+    /// Whether the result depends on `dp`, `ad` or `ab`.
+    pub fn uses_reads(&self) -> bool {
+        self.tests.iter().any(|test| test.condition.uses_reads())
+    }
+
+    /// Whether the result depends on them for calls without the allele.
+    pub fn uses_reads_of_others(&self) -> bool {
+        let mut conditions = self.tests.iter().map(|test| &test.condition);
+        conditions.any(GenotypeCondition::uses_reads_of_others)
+    }
+
     /// Whether the expression has fields of the annotation.
     pub fn uses_annotation(&self) -> bool {
         self.leaves.iter().any(|leaf| {
@@ -228,8 +265,9 @@ impl Filter {
     /// Truth for an allele and the indices of one of its genes and the effect on it. An allele
     /// without genes is evaluated once, with `None`.
     ///
-    /// `counts` has the results of [`Self::sample_tests`] in their order. Without them, the result
-    /// can have several outcomes, among which is the one with them.
+    /// `counts` has the results of [`Self::sample_tests`] in their order. Without them, or if some of
+    /// them are still [open](SampleCount::open), the result can have several outcomes, among which is
+    /// the final one.
     pub fn evaluate<S: SiteValues + ?Sized>(
         &self,
         site: &S,
@@ -320,11 +358,13 @@ impl Leaf {
                 Outcomes::of(bed.overlaps(site.chrom(), site.pos().into(), length))
             }
             Self::Count(test, limit) => count(test).map_or(Outcomes::TRUE_OR_FALSE, |count| {
-                limit.outcome(count.holds.into())
+                limit.outcomes(count.open, |more| count.holds.saturating_add(more).into())
             }),
             Self::Fraction(test, limit) => count(test).map_or(Outcomes::ANY, |count| {
                 // Without samples this is 0 / 0, which is NaN and so missing.
-                limit.outcome(f64::from(count.holds) / f64::from(count.with_locus))
+                let all = f64::from(count.with_locus);
+                let holds = |more| f64::from(count.holds.saturating_add(more));
+                limit.outcomes(count.open, |more| holds(more) / all)
             }),
             Self::Never => Outcomes::FALSE,
         }

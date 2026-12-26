@@ -389,3 +389,41 @@ fn v1_backward_compat_small_batch_fallback_and_v2_crc32_corruption() -> Result<(
     ));
     Ok(())
 }
+
+/// Large packs use excerpts of their own capsules as dictionary: they stay readable, become smaller,
+/// and nothing of a capsule is left when the pack is written again without it.
+#[test]
+fn large_packs_use_excerpts_of_their_own_capsules() -> Result<(), CoreError> {
+    // Lines that differ in their numbers; the first capsule has a word that no other has.
+    let capsule = |i: u64| -> Vec<u8> {
+        let word = if i == 0 { "OnlyInTheFirst" } else { "common" };
+        let lines = (0_u64..2_000).map(|n| {
+            let value = (n * 7_919 + i * 104_729) % 9_973;
+            format!("{word} chr1 {} {value}\n", 1_000_000 + n * 37)
+        });
+        lines.collect::<String>().into_bytes()
+    };
+    let capsules: Vec<Vec<u8>> = (0..40).map(capsule).collect();
+    let raw: usize = capsules.iter().map(Vec::len).sum();
+    assert!(raw > 1024 * 1024);
+    let seal = |first: u64| {
+        let mut builder = BlobPackBuilder::new(BlobPackId(5));
+        for (id, bytes) in (0_u64..).zip(&capsules).filter(|(id, _)| *id >= first) {
+            builder.append_capsule(CallsetId(id), bytes)?;
+        }
+        builder.seal_with_dict("packs/large.blob".to_owned())
+    };
+    let names_first = |bytes: &[u8]| bytes.windows(14).any(|w| w == b"OnlyInTheFirst");
+    for first in [0_u64, 1] {
+        let sealed = seal(first)?;
+        assert!(sealed.bytes.starts_with(&MAGIC_BLOB_PACK_V2));
+        assert!(sealed.bytes.len() < raw / 2, "{}", sealed.bytes.len());
+        assert_eq!(names_first(&sealed.bytes), first == 0);
+        let reader = BlobPackReader::open(&sealed.bytes)?;
+        for (slot, id) in (0_u8..).zip(first..40) {
+            let expected = usize::try_from(id).ok().and_then(|id| capsules.get(id));
+            assert_eq!(Some(&reader.read_capsule(PackSlot(slot))?), expected);
+        }
+    }
+    Ok(())
+}

@@ -23,6 +23,8 @@ pub(super) struct FastAltTokens<'a> {
     pub(super) min_dp: &'a str,
     pub(super) ad: &'a str,
     pub(super) pl: &'a str,
+    /// The whole sample column.
+    pub(super) all: &'a str,
 }
 
 /// `true` when `site` and `format` qualify for the fast path: one non-symbolic ALT on a one-base
@@ -108,6 +110,7 @@ pub(super) fn emit_fast_biallelic_alt(
     let mut ext_tags = Vec::new();
     if !gt_only {
         ext_tags.clone_from(&site.info_ext_tags);
+        format.add_shared_reads(tokens.all, &mut ext_tags);
         if let Some(line_id) = site.line_tag {
             ext_tags.push((
                 TAG_LINE_ID.to_owned(),

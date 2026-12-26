@@ -7,18 +7,20 @@ use std::sync::Arc;
 
 use object_store::path::Path;
 use warptile_core::{
-    AlleleUid, ConsequenceClass, ConsequenceSet, CoreError, SexKaryotype, SubjectStripeId, WindowId,
+    AlleleUid, ConsequenceClass, ConsequenceSet, CoreError, SexKaryotype, SnapshotSeq,
+    SubjectStripeId, WindowId,
 };
 use warptile_stripe::AlleleAnnotationTable;
 
 use crate::blob_pack::{BlobPackBuilder, BlobPackDescriptor};
 use crate::deletion_vectors::{EncodedVector, StripeMvccVector};
 use crate::engine::{DATA_PREFIX, WarptileEngine};
+use crate::engine_gc::page_keys;
 use crate::engine_rebase::{collect_referenced_keys, partition_obsolete_segments};
 use crate::frame::{delete_objects, fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::{
-    AnnotationTableRef, CallsetDescriptor, HeaderTemplateEntry, ManifestSnapshot, StripeStateRef,
-    StripeVectorRecord, VectorRef,
+    AnnotationTableRef, CallsetDescriptor, HeaderTemplateEntry, ManifestSnapshot,
+    PartitionPointers, StripeStateRef, StripeVectorRecord, VectorRef,
 };
 use crate::manifest_manager::jittered_backoff;
 use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalEntry, WalSegmentRef};
@@ -53,6 +55,8 @@ pub(crate) struct BuiltAnnotation {
 pub(crate) struct BulkRegistration {
     pub(crate) sealed_packs: Vec<BlobPackDescriptor>,
     pub(crate) callsets: Vec<CallsetDescriptor>,
+    /// Callsets known before that get another status.
+    pub(crate) changed: Vec<CallsetDescriptor>,
     pub(crate) karyotype: SexKaryotype,
 }
 
@@ -65,6 +69,9 @@ impl BulkRegistration {
     ) {
         for desc in &self.sealed_packs {
             parts.insert_pack(desc.clone(), dirty);
+        }
+        for desc in &self.changed {
+            parts.upsert_callset(desc.clone(), dirty);
         }
         for desc in &self.callsets {
             if let Some(digest) = desc.header_template_sha256 {
@@ -283,6 +290,7 @@ impl WarptileEngine {
                             .map(|s| s.object_key.clone()),
                     );
                     let dropped = old_refs.difference(&new_refs).cloned().collect();
+                    self.note_superseded(latest.seq, &snap.partitions);
                     let next = StagedCommit { snap, ..cand };
                     self.install_commit(next, compactions, annotations, foreign_wal);
                     self.delete_superseded_segments(dropped).await;
@@ -293,6 +301,15 @@ impl WarptileEngine {
             }
         }
         Err(last_err)
+    }
+
+    /// Remembers what the catalog no longer needs after a commit upon snapshot `parent`.
+    fn note_superseded(&mut self, parent: SnapshotSeq, pages: &PartitionPointers) {
+        self.writer.superseded_snapshots.push(parent);
+        let new = page_keys(pages);
+        let old = page_keys(&self.committed.partitions);
+        let dropped = old.difference(&new).map(|key| (*key).to_owned());
+        self.writer.superseded_pages.extend(dropped);
     }
 
     /// Loads the entries of WAL segments that another writer committed and this engine never saw.

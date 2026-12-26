@@ -8,7 +8,7 @@ use warptile_catalog::WarptileEngine;
 use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
 
 use super::window::{WindowSelection, own_window};
-use super::{Selection, WindowInput};
+use super::{Scope, Selection, WindowInput};
 use crate::annotation_layer::{AnnotationLayer, LayerWindow};
 use crate::args_filter::FilterArgs;
 use crate::store_meta::StoreMeta;
@@ -58,6 +58,13 @@ impl SelectedAlleles {
         let mut sites = meta.region_sites()?;
         let windows = selection.windows(sites.longest_refs(), &contigs);
         let windows: Vec<WindowId> = windows.into_iter().collect();
+        let everything = Scope {
+            windows: windows.clone(),
+            range: 0..u32::MAX,
+            class: VariantClass::Snv,
+        };
+        let known = layer.as_deref_mut();
+        selection.prepare(engine, &contigs, &mut sites, known, &[everything])?;
         let mut out = Self {
             samples_without_coverage: selection.without_coverage,
             ..Self::default()
@@ -126,6 +133,18 @@ impl SelectedAlleles {
     /// The selected alleles whose genotypes are in `window`.
     pub fn in_window(&self, window: WindowId) -> Option<&BTreeSet<AlleleUid>> {
         self.windows.get(&window)
+    }
+
+    /// The selected alleles by window, ascending.
+    pub fn windows(&self) -> impl Iterator<Item = (WindowId, &BTreeSet<AlleleUid>)> {
+        self.windows
+            .iter()
+            .map(|(window, alleles)| (*window, alleles))
+    }
+
+    /// The genes of the annotation for which the expression holds for an allele.
+    pub fn genes_of(&self, uid: &AlleleUid) -> &[u32] {
+        self.genes.get(uid).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Whether the expression holds for an allele and this gene of the annotation.

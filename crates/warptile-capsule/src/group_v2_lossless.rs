@@ -18,12 +18,12 @@ use crate::wire_ext::{
     put_bytes, put_ext_tags, put_len, put_str, put_str_list,
 };
 
-const LFLAG_UNIFORM_PARTITION: u8 = 0x01;
-const LFLAG_ALL_DEFAULT_PHASE: u8 = 0x02;
-const LFLAG_SINGLE_FILTER: u8 = 0x04;
-const LFLAG_UNIFORM_PRESENCE: u8 = 0x08;
-const LFLAG_UNIFORM_SOURCE_ALT: u8 = 0x10;
-const LFLAG_KNOWN_MASK: u8 = LFLAG_UNIFORM_PARTITION
+pub(crate) const LFLAG_UNIFORM_PARTITION: u8 = 0x01;
+pub(crate) const LFLAG_ALL_DEFAULT_PHASE: u8 = 0x02;
+pub(crate) const LFLAG_SINGLE_FILTER: u8 = 0x04;
+pub(crate) const LFLAG_UNIFORM_PRESENCE: u8 = 0x08;
+pub(crate) const LFLAG_UNIFORM_SOURCE_ALT: u8 = 0x10;
+pub(crate) const LFLAG_KNOWN_MASK: u8 = LFLAG_UNIFORM_PARTITION
     | LFLAG_ALL_DEFAULT_PHASE
     | LFLAG_SINGLE_FILTER
     | LFLAG_UNIFORM_PRESENCE
@@ -69,7 +69,10 @@ fn encode_fast_gt(gt: &GenotypeCall) -> Option<u8> {
     }
 }
 
-fn decode_fast_gt(code: u8, ext: &mut WireCursor<'_>) -> Result<GenotypeCall, CoreError> {
+pub(crate) fn decode_fast_gt(
+    code: u8,
+    ext: &mut WireCursor<'_>,
+) -> Result<GenotypeCall, CoreError> {
     match code {
         0..=24 => Ok(GenotypeCall {
             alleles: vec![decode_fast_allele(code / 5), decode_fast_allele(code % 5)],
@@ -115,6 +118,15 @@ fn record_presence(rec: &CapsuleVariantRecord) -> u16 {
         | (u16::from(rec.ploidy_override.is_some()) << 8)
         | (u16::from(!rec.ext_tags.is_empty()) << 9)
         | missing_presence_bits(rec.missing, 10)
+}
+
+pub(crate) fn check_presence(mask: u16) -> Result<u16, CoreError> {
+    if mask >> 12 != 0 {
+        return Err(CoreError::Codec(format!(
+            "invalid lossless presence mask {mask:#x}"
+        )));
+    }
+    Ok(mask)
 }
 
 fn phase_kind(phase: &PhaseInfo) -> u8 {
@@ -418,23 +430,13 @@ pub(crate) fn decode_lossless_lanes(
     let mut presences = Vec::with_capacity(n);
     let mut union_mask = 0_u16;
     if lflags & LFLAG_UNIFORM_PRESENCE != 0 {
-        let mask = get_varint_u16(cur)?;
-        if mask >> 12 != 0 {
-            return Err(CoreError::Codec(format!(
-                "invalid lossless presence mask {mask:#x}"
-            )));
-        }
+        let mask = check_presence(get_varint_u16(cur)?)?;
         union_mask = mask;
         presences.resize(n, mask);
     } else {
         let mut pr_cur = WireCursor::new(get_bytes(cur)?);
         for _ in 0..n {
-            let mask = get_varint_u16(&mut pr_cur)?;
-            if mask >> 12 != 0 {
-                return Err(CoreError::Codec(format!(
-                    "invalid lossless presence mask {mask:#x}"
-                )));
-            }
+            let mask = check_presence(get_varint_u16(&mut pr_cur)?)?;
             union_mask |= mask;
             presences.push(mask);
         }

@@ -1,4 +1,4 @@
-//! Reads annotated alleles: `VCF` with VEP's `CSQ` or `SnpEff`'s `ANN`, or a table.
+//! Reads annotated alleles: `VCF` with VEP's `CSQ` (`vep` in gnomAD) or `SnpEff`'s `ANN`, or a table.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -13,7 +13,7 @@ use warptile_io::{ContigRegistry, open_text};
 
 use crate::annotation_layer::{Effect, Gene, GeneEffect, Impact, LofConfidence};
 use crate::annotation_terms::{
-    Definitions, Origin, TermRule, info_text, vep_numbers, vep_spelling,
+    Definitions, Origin, TermRule, entries, info_text, vep_numbers, vep_spelling,
 };
 
 /// Alleles held in memory before they are matched with the store.
@@ -293,7 +293,7 @@ fn largest_number(text: &str) -> f32 {
     numbers.fold(f32::NAN, f32::max)
 }
 
-/// Adds the content of `path` to `input` and returns its format: `CSQ`, `ANN`, `INFO` or `table`.
+/// Adds the content of `path` to `input` and returns its format: `CSQ`, `vep`, `ANN`, `INFO` or `table`.
 /// Calls `take`, which empties [`AnnotationInput::windows`], after every [`MAX_HELD`] alleles and at
 /// the end.
 ///
@@ -349,6 +349,8 @@ enum Source {
     Vcf {
         /// `INFO` key of the transcripts, or `INFO` without any.
         key: &'static str,
+        /// Number of fields of each of its entries.
+        entry_fields: usize,
         columns: Columns,
         fields: Vec<String>,
         /// Name and `Number` of each text field.
@@ -386,17 +388,7 @@ impl Source {
             }
             Some((key, names)) => {
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                let spelling = if *key == "CSQ" {
-                    [
-                        "Allele",
-                        "ALLELE_NUM",
-                        "Consequence",
-                        "IMPACT",
-                        "SYMBOL",
-                        "Gene",
-                        "LoF",
-                    ]
-                } else {
+                let spelling = if *key == "ANN" {
                     [
                         "Allele",
                         "",
@@ -405,6 +397,16 @@ impl Source {
                         "Gene_Name",
                         "Gene_ID",
                         "",
+                    ]
+                } else {
+                    [
+                        "Allele",
+                        "ALLELE_NUM",
+                        "Consequence",
+                        "IMPACT",
+                        "SYMBOL",
+                        "Gene",
+                        "LoF",
                     ]
                 };
                 (Some(*key), Columns::new(&names, options, spelling, is_vcf))
@@ -443,6 +445,7 @@ impl Source {
         Ok(match key {
             Some(key) => Self::Vcf {
                 key,
+                entry_fields: definitions.transcripts.as_ref().map_or(0, |(_, n)| n.len()),
                 columns,
                 fields: options.fields.to_vec(),
                 text_fields,
@@ -478,6 +481,7 @@ impl Source {
             }
             Self::Vcf {
                 key,
+                entry_fields,
                 columns,
                 fields,
                 text_fields,
@@ -493,12 +497,7 @@ impl Source {
                     .filter_map(|item| item.split_once('='))
                     .collect();
                 let value_of = |name: &str| info.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
-                let transcripts: Vec<Vec<&str>> = value_of(key)
-                    .unwrap_or("")
-                    .split(',')
-                    .filter(|t| !t.is_empty())
-                    .map(|t| t.split('|').collect())
-                    .collect();
+                let transcripts = entries(value_of(key).unwrap_or(""), *entry_fields);
                 let alts: Vec<&str> = alts.split(',').collect();
                 let spelled = vep_spelling(reference, &alts);
                 let number = |t: &Vec<&str>| t.get(columns.allele_number?)?.parse::<usize>().ok();

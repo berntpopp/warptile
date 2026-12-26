@@ -6,7 +6,7 @@
 //! witnesses, heteroplasmy entries, and somatic planes in place, then compacts orphaned alleles
 //! and rebuilds the `SoA` allele directory.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use croaring::Bitmap;
 use warptile_core::{
@@ -127,10 +127,9 @@ fn compact_alleles(tile: &mut SuperTile) -> Result<(Vec<AlleleUid>, u32), CoreEr
             }
         }
         // Heteroplasmy may name an allele that has no site plane in this tile.
-        // So may calls of subjects without the allele, but an allele that lost its last carrier goes.
-        let emptied = |idx: u32| section.sites.iter().any(|s| s.allele_idx() == idx);
+        // So may the calls of others on the records of an allele, also after its last carrier went:
+        // without them, the calls at the position would count for the allele.
         let own = section.own_calls.iter().map(|o| o.allele_idx);
-        let own = own.filter(|idx| !emptied(*idx));
         let named = section.heteroplasmy.iter().map(|h| h.allele_idx);
         for allele_idx in named.chain(own) {
             if let Ok(idx) = usize::try_from(allele_idx)
@@ -223,6 +222,26 @@ fn compact_alleles(tile: &mut SuperTile) -> Result<(Vec<AlleleUid>, u32), CoreEr
 
     let remaining_alleles = len_u32(tile.alleles.len(), "remaining alleles")?;
     Ok((pruned_alleles, remaining_alleles))
+}
+
+impl SuperTile {
+    /// Removes the calls on the records of `alleles` ([`crate::OwnCalls`]), and the alleles that
+    /// nothing else names.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] if allele counts overflow `u32`.
+    pub fn forget_own_calls(&mut self, alleles: &BTreeSet<AlleleUid>) -> Result<(), CoreError> {
+        let directory = &self.alleles;
+        let is_forgotten = |idx: u32| {
+            let allele = usize::try_from(idx).ok().and_then(|i| directory.get(i));
+            allele.is_some_and(|a| alleles.contains(&a.uid))
+        };
+        for section in self.sections.values_mut() {
+            section.own_calls.retain(|o| !is_forgotten(o.allele_idx));
+        }
+        compact_alleles(self)?;
+        Ok(())
+    }
 }
 
 /// Returns `true` if a subject still carries a `*` across the part of `surrogate` that lies in

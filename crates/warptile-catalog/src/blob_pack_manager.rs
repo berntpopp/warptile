@@ -84,6 +84,11 @@ impl BlobPackManager {
         self.sealed.get(&pack_id).map(|d| d.object_key.as_str())
     }
 
+    /// Object-store keys of all registered packs.
+    pub(crate) fn object_keys(&self) -> impl Iterator<Item = &str> {
+        self.sealed.values().map(|d| d.object_key.as_str())
+    }
+
     /// Sealed pack directory.
     #[must_use]
     pub const fn descriptors(&self) -> &BTreeMap<BlobPackId, BlobPackDescriptor> {

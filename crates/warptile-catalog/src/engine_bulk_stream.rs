@@ -433,6 +433,7 @@ impl BulkWindowIngestSession {
         let registration = BulkRegistration {
             sealed_packs: self.sealed_packs,
             callsets: descs,
+            changed: Vec::new(),
             karyotype: self.karyotype,
         };
         let snapshot = engine

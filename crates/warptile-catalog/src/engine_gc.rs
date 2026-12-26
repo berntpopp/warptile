@@ -20,7 +20,7 @@ use crate::partitions::CatalogPartitions;
 /// Default minimum age before an object this engine did not supersede may be deleted.
 pub const DEFAULT_GC_GRACE: Duration = Duration::from_hours(24);
 
-const DATA_KINDS: [&str; 7] = [
+pub(crate) const DATA_KINDS: [&str; 7] = [
     "tiles",
     "summaries",
     "columns",
@@ -131,7 +131,8 @@ impl WarptileEngine {
     }
 }
 
-fn page_keys(ptrs: &PartitionPointers) -> BTreeSet<&str> {
+/// Keys of all catalog pages that `ptrs` refers to.
+pub(crate) fn page_keys(ptrs: &PartitionPointers) -> BTreeSet<&str> {
     ptrs.cs
         .values()
         .chain(ptrs.subj.values())
@@ -157,7 +158,8 @@ fn tile_stripe_generation(key: &str) -> Option<(SubjectStripeId, u64)> {
     ))
 }
 
-async fn list_all(
+/// Every object below `root`.
+pub(crate) async fn list_all(
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
     root: &Path,
 ) -> Result<Vec<ObjectMeta>, CoreError> {

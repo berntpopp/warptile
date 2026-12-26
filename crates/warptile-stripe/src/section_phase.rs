@@ -12,6 +12,7 @@ use warptile_core::{AlleleUid, CoreError, ModalitySlot, SubjectStripeId};
 use crate::planes::SitePlane;
 use crate::range_read::split_section_subtoc;
 use crate::section::ModalitySection;
+use crate::section_wire::SectionPart;
 use crate::supertile::{FLAG_HETEROPLASMY, FLAG_PHASE, FLAG_SECTION_SUBTOC};
 use crate::supertile_view::SuperTileView;
 use crate::wirefmt::expect_eof;
@@ -133,7 +134,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         let Some(slice) = self.section_slice(stripe, modality) else {
             return Ok(None);
         };
-        let (mut section, phase) = self.decode_section_slice(slice)?;
+        let (mut section, phase) = self.decode_section_slice(slice, None)?;
         if !phase.is_empty() {
             section.phase = SectionPhase::NotLoaded;
         }
@@ -152,11 +153,61 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         let Some(slice) = self.section_slice(stripe, modality) else {
             return Ok(None);
         };
-        let (mut section, phase) = self.decode_section_slice(slice)?;
+        let (mut section, phase) = self.decode_section_slice(slice, None)?;
         if !phase.is_empty() {
             let plane = PhasePlane::decode_wire(phase, &phase_sites(&section.sites))?;
             section.phase = SectionPhase::Loaded(plane);
         }
+        Ok(Some(section))
+    }
+
+    /// Same as [`Self::decode_section_with_phase`], but only for the genotypes at the ascending
+    /// `positions`, which is much faster if they are few. Do not ask the section about others: it
+    /// lacks a part of their alleles and has no callability there.
+    ///
+    /// # Errors
+    /// Returns wire or codec errors if what is decoded is malformed, and
+    /// [`CoreError::InvalidInterval`] for a position outside the window.
+    pub fn decode_section_at(
+        &self,
+        stripe: SubjectStripeId,
+        modality: ModalitySlot,
+        positions: &[u32],
+        with_phase: bool,
+    ) -> Result<Option<ModalitySection>, CoreError> {
+        let Some(slice) = self.section_slice(stripe, modality) else {
+            return Ok(None);
+        };
+        let (_, stored_phase) = self.split_section(slice)?;
+        let mut phase = SectionPhase::Unknown;
+        let mut needs_all = false;
+        if !stored_phase.is_empty() {
+            phase = SectionPhase::NotLoaded;
+            if with_phase {
+                match PhasePlane::decode_wire_alone(stored_phase)? {
+                    Some(plane) => phase = SectionPhase::Loaded(plane),
+                    // The order of a genotype is predicted from those before it.
+                    None => needs_all = true,
+                }
+            }
+        }
+        let mut alleles = Vec::new();
+        for pos in positions {
+            alleles.extend(self.alleles_at_pos(*pos)?.into_iter().map(|(idx, _)| idx));
+        }
+        alleles.sort_unstable();
+        let part = SectionPart {
+            positions,
+            alleles: (!needs_all).then_some(&alleles),
+        };
+        let (mut section, _) = self.decode_section_slice(slice, Some(&part))?;
+        if needs_all {
+            let sites = phase_sites(&section.sites);
+            let last = alleles.last().copied().unwrap_or(0);
+            let plane = PhasePlane::decode_until(stored_phase, &sites, last)?;
+            phase = SectionPhase::Loaded(plane);
+        }
+        section.phase = phase;
         Ok(Some(section))
     }
 
@@ -169,7 +220,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         let Some(slice) = self.section_slice(stripe, modality) else {
             return Ok(None);
         };
-        let (mut section, phase) = self.decode_section_slice(slice)?;
+        let (mut section, phase) = self.decode_section_slice(slice, None)?;
         if !phase.is_empty() {
             section.phase = SectionPhase::Stored(StoredPhase::parse(phase)?);
         }
@@ -189,6 +240,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
     fn decode_section_slice<'s>(
         &self,
         slice: &'s [u8],
+        part: Option<&SectionPart<'_>>,
     ) -> Result<(ModalitySection, &'s [u8]), CoreError> {
         let with_heteroplasmy = self.header().flags & FLAG_HETEROPLASMY != 0;
         let (body, phase) = self.split_section(slice)?;
@@ -197,7 +249,8 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
             let a = self.allele(idx).ok().flatten()?;
             Some((a.uid, a.pos_0based))
         };
-        let section = ModalitySection::decode_with_alleles(&mut cur, with_heteroplasmy, resolve)?;
+        let section =
+            ModalitySection::decode_with_alleles(&mut cur, with_heteroplasmy, part, resolve)?;
         expect_eof(&cur, "ModalitySection")?;
         Ok((section, phase))
     }

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use warptile_core::wire::{WireCursor, verify_crc32};
-use warptile_core::{ContigId, CoreError, EnvelopeCryptor, PartitionKind};
+use warptile_core::{AlleleUid, ContigId, CoreError, EnvelopeCryptor, PartitionKind};
 
 use crate::chunk::contig_chunk_section_id;
 use crate::decode_limit::DecodeBudget;
@@ -12,12 +12,24 @@ use crate::format::{
     MetadataSection, WARP_FOOTER_LEN, WARP_HEADER_LEN, WarpCapsuleData, WarpFooter, to_usize,
 };
 use crate::group::{DecodedGroup, GroupRecords, decode_group};
+use crate::group_v2_calls::{StoredCall, decode_calls};
+use crate::group_v2_reads::decode_reads;
 use crate::header_store::CallsetProvenanceDiff;
 use crate::quantize::QuantizedCall;
+use crate::reads::CallReads;
 use crate::section::{
     CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, decode_metadata, open_directory, open_section,
 };
 use crate::site_calls::SiteCalls;
+
+/// Decodes a part of the records of a chunk, and counts all.
+type DecodeAt<T> = fn(
+    &[u8],
+    ContigId,
+    CapsuleMode,
+    &[u32],
+    &mut DecodeBudget,
+) -> Result<(Vec<T>, usize), CoreError>;
 
 /// Policy applied while opening and decoding a capsule.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -208,6 +220,14 @@ impl<'a> WarpCapsuleReader<'a> {
         &self.metadata.provenance
     }
 
+    /// Whether the capsule has the phase sets of its source file. Quantized capsules of older
+    /// releases do not, and neither do those of files that declare none.
+    #[must_use]
+    pub const fn keeps_phase_sets(&self) -> bool {
+        matches!(self.metadata.mode, CapsuleMode::LosslessClinical)
+            || self.metadata.keeps_phase_sets
+    }
+
     /// Returns the genotypes by source line, if the capsule has them.
     #[must_use]
     pub const fn site_calls(&self) -> Option<&SiteCalls> {
@@ -240,12 +260,11 @@ impl<'a> WarpCapsuleReader<'a> {
         self.groups_decoded.load(Ordering::Relaxed)
     }
 
-    fn decode_entry(
+    fn open_entry(
         &self,
         entry: &ContigDirectoryEntry,
         chunk_ord: u16,
-        budget: &mut DecodeBudget,
-    ) -> Result<DecodedGroup, CoreError> {
+    ) -> Result<Vec<u8>, CoreError> {
         let ctx = SectionCtx {
             callset: self.header.callset_id,
             subject: self.header.subject,
@@ -264,6 +283,16 @@ impl<'a> WarpCapsuleReader<'a> {
             entry.crc32,
         )?;
         self.groups_decoded.fetch_add(1, Ordering::Relaxed);
+        Ok(plain)
+    }
+
+    fn decode_entry(
+        &self,
+        entry: &ContigDirectoryEntry,
+        chunk_ord: u16,
+        budget: &mut DecodeBudget,
+    ) -> Result<DecodedGroup, CoreError> {
+        let plain = self.open_entry(entry, chunk_ord)?;
         let group = decode_group(&plain, entry.contig, self.metadata.mode, budget)?;
         let record_count = match &group.records {
             GroupRecords::Lossless(r) => r.len(),
@@ -363,6 +392,56 @@ impl<'a> WarpCapsuleReader<'a> {
         Ok(out)
     }
 
+    /// The read depths of all records at the ascending 0-based positions `wanted`, possibly among
+    /// others, in the order of the records. Much faster than [`Self::read_contig`].
+    ///
+    /// # Errors
+    /// Same as [`Self::read_contig`].
+    pub fn read_call_reads(
+        &self,
+        contig: ContigId,
+        wanted: &[u32],
+    ) -> Result<Vec<(AlleleUid, CallReads)>, CoreError> {
+        self.read_at(contig, wanted, decode_reads)
+    }
+
+    /// Genotype and phase of all records at the ascending 0-based positions `wanted`, possibly among
+    /// others, in the order of the records. Much faster than [`Self::read_contig`].
+    ///
+    /// # Errors
+    /// Same as [`Self::read_contig`].
+    pub fn read_stored_calls(
+        &self,
+        contig: ContigId,
+        wanted: &[u32],
+    ) -> Result<Vec<StoredCall>, CoreError> {
+        self.read_at(contig, wanted, decode_calls)
+    }
+
+    /// Decodes something of the records at `wanted` with `decode`, which also returns the number of
+    /// all records of a chunk.
+    fn read_at<T>(
+        &self,
+        contig: ContigId,
+        wanted: &[u32],
+        decode: DecodeAt<T>,
+    ) -> Result<Vec<T>, CoreError> {
+        let mut budget = self.decode_budget();
+        let mut out = Vec::new();
+        for (chunk_ord, entry) in (0_u16..).zip(self.contig_entries(contig)) {
+            let plain = self.open_entry(entry, chunk_ord)?;
+            let mode = self.metadata.mode;
+            let (found, n_records) = decode(&plain, contig, mode, wanted, &mut budget)?;
+            if usize::try_from(entry.record_count).ok() != Some(n_records) {
+                return Err(CoreError::Codec(
+                    "contig group counts disagree with directory".to_owned(),
+                ));
+            }
+            extend_vec(&mut out, found);
+        }
+        Ok(out)
+    }
+
     /// Reads the whole capsule (all contig groups/chunks, ascending `ContigId`).
     ///
     /// # Errors
@@ -379,6 +458,7 @@ impl<'a> WarpCapsuleReader<'a> {
         data.header_template_sha256 = self.header.header_template_sha256;
         data.provenance = self.metadata.provenance.clone();
         data.site_calls.clone_from(&self.metadata.site_calls);
+        data.keeps_phase_sets = self.metadata.keeps_phase_sets;
         let mut budget = self.decode_budget();
         for contig in self.list_contigs() {
             let mut part = self.read_contig_within(contig, &mut budget)?;

@@ -379,4 +379,17 @@ impl CallabilityPlane {
         let bsi = ComplementBsiWindow::decode_wire(raw)?;
         Ok(Self { window, bsi })
     }
+
+    /// As [`Self::decode_from`], but valid only at the ascending `positions`.
+    pub(crate) fn decode_at(
+        cur: &mut WireCursor<'_>,
+        positions: &[u32],
+    ) -> Result<Self, CoreError> {
+        let window = read_window(cur)?;
+        let raw = cur.read_bytes_u32()?;
+        let offsets = positions.iter().map(|pos| window_offset_of(window, *pos));
+        let offsets: Vec<u16> = offsets.collect::<Result<_, _>>()?;
+        let bsi = ComplementBsiWindow::decode_subblocks_at(raw, &offsets)?;
+        Ok(Self { window, bsi })
+    }
 }

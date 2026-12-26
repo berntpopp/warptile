@@ -230,8 +230,11 @@ impl Chromosomes {
         modality: Option<ModalitySlot>,
     ) -> Result<BTreeMap<GlobalSubjectId, CalledDepth>, CoreError> {
         let shredded = &engine.staged_snapshot().shredded_subjects;
+        // Without `.warp` capsules no depth is stored, whether a callset has another capsule or not.
+        let has_depth = !engine.storage_profile().is_locus_only();
         let callsets = engine.callsets().filter(|(_, c)| {
-            c.status == CallsetStatus::Active
+            has_depth
+                && c.status == CallsetStatus::Active
                 && c.location.is_some()
                 && c.partition == PartitionKind::GermlineDiploid
                 && modality.is_none_or(|m| m == c.modality)

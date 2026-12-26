@@ -20,6 +20,12 @@ pub struct StreamingBulkConfig {
     /// shared-dictionary packing avoids double compression. Automatically forced to `false`
     /// whenever an [`warptile_core::EnvelopeCryptor`] is supplied. Defaults to `true`.
     pub raw_sections_for_pack: bool,
+    /// Memory for finished parts of the capsules, after which they move to a temporary file if
+    /// there may be one. Defaults to 256 MB.
+    pub max_held_bytes: usize,
+    /// Records of all samples in unfinished windows after which they are packed, which takes time
+    /// but bounds the memory for dense regions and large cohorts. Defaults to 600,000.
+    pub max_open_records: usize,
     /// Storage fidelity and axis-retention profile. When [`StorageProfile::is_locus_only`] is
     /// `true` (`LocusBcf` / `LocusGt`), Axis 1 `.warp` chunk sealing and capsule stitching are
     /// skipped completely and [`StreamingBulkOutput::capsules`] is returned empty.
@@ -28,8 +34,9 @@ pub struct StreamingBulkConfig {
     /// Applies to germline autosomal data in profiles without capsules. Defaults to `false`.
     pub columnar: bool,
     /// Identifier for a shared list of the file's lines ([`StreamingBulkOutput::site_list`]).
-    /// Capsules then hold the exact genotype of their sample at every line. Has no effect in
-    /// profiles without capsules. Defaults to `None`.
+    /// Capsules then hold the exact genotype of their sample at every line. In the profile
+    /// `locus-bcf`, the list only tells which genotypes have reads, and `locus-gt` has none.
+    /// Defaults to `None`.
     pub site_list: Option<u64>,
 }
 
@@ -38,6 +45,8 @@ impl Default for StreamingBulkConfig {
         Self {
             chunk_windows: 1,
             raw_sections_for_pack: true,
+            max_held_bytes: 256 * 1024 * 1024,
+            max_open_records: 600_000,
             storage_profile: StorageProfile::ClinicalDual,
             columnar: false,
             site_list: None,

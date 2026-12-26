@@ -25,6 +25,14 @@ use crate::wirefmt::{
     to_usize, write_bitmap, write_count, write_uid,
 };
 
+/// Restricts what is decoded of a section.
+pub(crate) struct SectionPart<'a> {
+    /// Ascending. The callability holds only here.
+    pub(crate) positions: &'a [u32],
+    /// Ascending. Other sites can be missing.
+    pub(crate) alleles: Option<&'a [u32]>,
+}
+
 impl ModalitySection {
     /// Appends the section wire form (heteroplasmy only when `with_heteroplasmy`).
     ///
@@ -317,12 +325,13 @@ impl ModalitySection {
         cur: &mut WireCursor<'_>,
         with_heteroplasmy: bool,
     ) -> Result<Self, CoreError> {
-        Self::decode_with_alleles(cur, with_heteroplasmy, |_| None)
+        Self::decode_with_alleles(cur, with_heteroplasmy, None, |_| None)
     }
 
     pub(crate) fn decode_with_alleles<F>(
         cur: &mut WireCursor<'_>,
         with_heteroplasmy: bool,
+        part: Option<&SectionPart<'_>>,
         resolve_allele: F,
     ) -> Result<Self, CoreError>
     where
@@ -346,7 +355,10 @@ impl ModalitySection {
                 resolved,
             });
         }
-        let callability = CallabilityPlane::decode_from(cur)?;
+        let callability = match part {
+            Some(part) => CallabilityPlane::decode_at(cur, part.positions)?,
+            None => CallabilityPlane::decode_from(cur)?,
+        };
         let host_contig = callability.window().contig;
         let mut section = Self::new(stripe, modality, callability);
         section.scope = scope;
@@ -354,7 +366,7 @@ impl ModalitySection {
         section.targeted = targeted;
 
         let mut sites_cur = WireCursor::new(cur.read_bytes_u32()?);
-        section.sites = decode_sites(&mut sites_cur)?;
+        section.sites = decode_sites(&mut sites_cur, part.and_then(|p| p.alleles))?;
         expect_eof(&sites_cur, "ModalitySection sites")?;
 
         let sdp_raw = cur.read_bytes_u32()?;

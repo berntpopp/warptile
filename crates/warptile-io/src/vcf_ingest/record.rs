@@ -351,7 +351,12 @@ fn emit_alt_record(
     let ref_only = fields.gt.is_called_ref_only();
     let depth = fields.dp.unwrap_or(0);
 
-    if ref_only
+    // The same holds for a call of other alleles, such as `0/2` for the first one.
+    let lacks_allele = ref_only
+        || (partition == PartitionKind::GermlineDiploid
+            && dosage == 0
+            && fields.gt.called_ploidy() > 0);
+    if lacks_allele
         && !alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
         && let Some(ad_alt) = alt_depth
         && let Some(witness) =

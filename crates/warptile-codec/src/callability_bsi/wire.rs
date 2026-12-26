@@ -368,6 +368,33 @@ impl ComplementBsiWindow {
     /// # Errors
     /// Returns a wire or codec error for malformed input.
     pub fn decode_wire(bytes: &[u8]) -> Result<Self, CoreError> {
+        Self::decode_sub_blocks(bytes, |_| true)
+    }
+
+    /// Lazily decodes only the `4 kb` sub-blocks that contain one of the window `offsets` from a
+    /// serialized `WBSI` or `WBS2` to `WBS5` payload. Nobody is callable in the others.
+    ///
+    /// # Errors
+    /// Returns a wire or codec error for malformed input.
+    pub fn decode_subblocks_at(bytes: &[u8], offsets: &[u16]) -> Result<Self, CoreError> {
+        let mut wanted = [false; SUBBLOCKS_PER_WINDOW];
+        for offset in offsets {
+            if let Some(is_wanted) = wanted.get_mut(subblock_of(*offset)) {
+                *is_wanted = true;
+            }
+        }
+        Self::decode_sub_blocks(bytes, |i| wanted.get(i).copied().unwrap_or(false))
+    }
+
+    /// Same as [`Self::decode_subblocks_at`] for one offset.
+    ///
+    /// # Errors
+    /// Returns a wire or codec error for malformed input.
+    pub fn decode_subblock_at(bytes: &[u8], offset: u16) -> Result<Self, CoreError> {
+        Self::decode_subblocks_at(bytes, &[offset])
+    }
+
+    fn decode_sub_blocks(bytes: &[u8], wanted: impl Fn(usize) -> bool) -> Result<Self, CoreError> {
         if bytes.is_empty() {
             return Ok(Self::out_of_scope());
         }
@@ -383,6 +410,7 @@ impl ComplementBsiWindow {
         let mut sub_blocks = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
         let mut start = 0_u32;
         for i in 0..SUBBLOCKS_PER_WINDOW {
+            let mut sub_block = BsiSubBlock::absent();
             if (mask >> i) & 1 == 1 {
                 let body = if format.has_upfront_lens() {
                     let len = lens_iter
@@ -392,56 +420,11 @@ impl ComplementBsiWindow {
                 } else {
                     cur.read_bytes_u32()?
                 };
-                sub_blocks.push(decode_sub_block(body, start, &active, format)?);
-            } else {
-                sub_blocks.push(BsiSubBlock::absent());
-            }
-            start += SUBBLOCK_SIZE_BP;
-        }
-        if !cur.is_eof() {
-            return Err(codec_err("trailing bytes after BSI window"));
-        }
-        Ok(Self { active, sub_blocks })
-    }
-
-    /// Lazily decodes ONLY the single `4 kb` sub-block covering `offset` from a serialized
-    /// `WBSI` or `WBS2` to `WBS5` payload, skipping decompression and decoding of the other 15
-    /// sub-blocks.
-    ///
-    /// # Errors
-    /// Returns a wire or codec error for malformed input.
-    pub fn decode_subblock_at(bytes: &[u8], offset: u16) -> Result<Self, CoreError> {
-        if bytes.is_empty() {
-            return Ok(Self::out_of_scope());
-        }
-        let mut cur = WireCursor::new(bytes);
-        let format = BsiFormat::from_tag(cur.read_array::<4>()?)?;
-        let active = read_bitmap(&mut cur)?;
-        ensure_subject_bound(&active, STRIPE_WIDTH)?;
-        let mask = cur.read_u16()?;
-        if mask == 0 {
-            return Err(codec_err("in-scope BSI window without present sub-blocks"));
-        }
-        let mut lens_iter = read_upfront_lens(&mut cur, mask, format)?.into_iter();
-        let target_idx = subblock_of(offset);
-        let mut sub_blocks = vec![BsiSubBlock::absent(); SUBBLOCKS_PER_WINDOW];
-        let mut start = 0_u32;
-        for i in 0..SUBBLOCKS_PER_WINDOW {
-            if (mask >> i) & 1 == 1 {
-                let body = if format.has_upfront_lens() {
-                    let len = lens_iter
-                        .next()
-                        .ok_or_else(|| codec_err("missing BSI sub-block length"))?;
-                    cur.read_slice(len)?
-                } else {
-                    cur.read_bytes_u32()?
-                };
-                if i == target_idx
-                    && let Some(slot) = sub_blocks.get_mut(i)
-                {
-                    *slot = decode_sub_block(body, start, &active, format)?;
+                if wanted(i) {
+                    sub_block = decode_sub_block(body, start, &active, format)?;
                 }
             }
+            sub_blocks.push(sub_block);
             start += SUBBLOCK_SIZE_BP;
         }
         if !cur.is_eof() {

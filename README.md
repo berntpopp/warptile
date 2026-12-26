@@ -156,9 +156,11 @@ command fails when `--store` does not exist.
 | `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
 | `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
 | `fields` | Show what filters can refer to in this store: fields, values, groups, technologies, region sets |
+| `cleanup` | Delete outdated files, which every change of a store leaves behind; `--dry-run` only shows their number and size. Commands that change a store delete what they made outdated unless another command is reading it, and `compact` deletes all of it, so this is for stores of older versions and after interruptions. In `gs://` stores, files that were current in the last 24 hours stay |
 | `callsets` | List the callsets: person, technology, status, and since this release the name, SHA-256, date and `--label` of the file each was read from. Choose the current one (`--use`, `--use-label`, `--set-aside`) or compare two (`--compare`) |
 | `regions` | Add, remove or list named sets of regions from `BED` files, for `in_bed(NAME)` in filters |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
+| `compound-het` | Finds persons with two selected alleles of a gene on different copies of the chromosome. Class `trans` is proven by genotype, parents or phase; `possible` means assumed compound heterozygous: two heterozygous alleles without proof. [Definitions](docs/spec/compound-het.md) |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
@@ -212,7 +214,7 @@ warptile bench --stripes 15259 --modalities 4
 - Cohort exports count every called genotype and have no `DP`. Separator (`|` or `/`) and allele
   order are those of the source in `vcf`, `bcf` and `vcz`; `pgen` keeps them for heterozygous calls.
   Data compacted by a version that did not keep phase in tiles is exported unphased. Phase sets
-  (`PS`) are only in capsules. A record's `FILTER` is `PASS` if
+  (`PS`, or `PGT` and `PID`) are only in capsules, and only their exports have them. A record's `FILTER` is `PASS` if
   any carrier passed, `WARP_NONPASS` if none did, and `.` without carriers. A source `FILTER` of `.`
   is stored as passing.
 - A haploid call is exported as `1` and a half-call as `./1` or `1|.`, as in the source. For data
@@ -237,8 +239,11 @@ warptile export --store "$STORE" --callset-id 1 --format vcf --output former.vcf
 warptile delete --store "$STORE" --callset-id 1                 # erases the version for good
 ```
 
-- **Profiles.** This needs `clinical-dual` or `biobank-dual`. `locus-bcf` and `locus-gt` keep no
-  genotypes per file, so they have one callset per person and technology and refuse these options.
+- **Profiles.** In `locus-bcf` and `locus-gt` a callset that is not current is stored with the fields that
+  the profile keeps. Persons with one callset need no more space than before. A callset that `replace`
+  replaced while it was current for the first time is gone there and cannot become current again.
+- In these two profiles `--compare` and `--callset-id` exports show missing genotypes and sites that a
+  file does not have alike, and `--format arrow-json` works for current callsets only.
 - `--keep-current` leaves the current callsets in place, `--make-current` keeps the former ones and
   makes the new ones current. Both take files with many samples and match them with the store by name;
   `--samples` or `--subject-id` tell the subjects otherwise. A person without a current callset gets one.
@@ -252,7 +257,7 @@ warptile delete --store "$STORE" --callset-id 1                 # erases the ver
   but with rounded `GQ` and `DP`; somatic and mitochondrial ones cannot, as they lack fractions.
 - Sites without a carrier are listed if a file of a current callset has them. If more than 64 files
   would have to be read to decide this, such sites stay listed with `AC=0`, with a warning.
-- Annotate again after a change brought new alleles. Erasing a version also erases annotations of
+- Run `annotate --refresh` after a change brought new alleles. Erasing a version also erases annotations of
   alleles that only callsets which are not current have.
 - Older releases refuse to open a store with kept callsets. They can again once none is left.
 
@@ -285,6 +290,14 @@ Commands that report `AN` or hom-ref genotypes, and commands that add data, warn
 JSON status has the `policy` used and `ingest_rules_version`, the lowest version among the active
 callsets (`0` for older releases).
 
+### What `--bulk-load` does not keep
+
+Use `ingest --bulk-load` for files with many samples: the default import takes far longer and stores much more.
+In every profile it leaves out `INFO`, and of plain hom-ref calls `DP` and the exact `GQ` (a band remains, and
+`AD` if 2 or more reads show the allele). Of calls with an allele, `clinical-dual` keeps `GT`, `GQ`, `DP`, `AD`,
+`PL`, phase sets and `VAF`, but no other fields, such as `SB`, `FT` or a caller's own. The default import into
+`clinical-dual` keeps all of them.
+
 ### Erasing a subject (`delete --shred-subject`)
 
 - The subject's genotypes, capsules, key, sample name and annotations of its private alleles are
@@ -301,6 +314,9 @@ callsets (`0` for older releases).
   although not with the subject's genotype or name. They are not rewritten. With `--bulk-load`, sites
   that a sample does not carry are kept in one site list per file instead, from which the allele is
   erased. To remove the rest, ingest the others again from a file without the subject.
+- Where such a line gives another person no genotype, but the position has a call, `AN` of the allele
+  still leaves that person out after the erasure. In `locus-bcf` and `locus-gt` no capsule keeps the line,
+  so it is forgotten with the last carrier. The allele then has the `AN` of its position.
 
 ### Annotation (`annotate --input`)
 
@@ -314,12 +330,14 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
   The other output formats do not state `REF` and `ALT` and are refused. Files can be compressed with
   `gzip` or `bgzip`. Imports of the test output of vep-rs equal its `JSON` in effects, impact and LOFTEE
   confidence for all alleles compared.
-- Reads VEP `CSQ`, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
+- Reads VEP `CSQ`, the field `vep` of gnomAD, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
 - Effects and numbers are kept per allele and gene, so a loss-of-function effect or score in one gene never
   counts for its neighbour. If genes differ, tables separate their numbers by `;` in the order of `GENE`.
-  Numbers imported by older versions are the largest of all genes; commands warn until they are imported
-  again. `--transcripts-with MANE_SELECT` leaves out other transcripts.
+  `--transcripts-with MANE_SELECT` leaves out other transcripts.
+- `annotate --refresh` repeats the last import of `--name` from the same files, which are checked by SHA-256.
+  Use it after adding samples, and for numbers of older versions, which are the largest of all genes:
+  commands that read them show the command to run.
 - A missing number stays `NA` and is never zero. Alleles that the input lacks are reported and shown as
   `NA`. `inspect` lists the annotations with the digest of each input and the annotator's versions.
 - `--text-fields CLIN_SIG,HGVSp` keeps text, per allele and gene. Lists such as
@@ -334,14 +352,19 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
 warptile query --store "$STORE" --where 'impact >= MODERATE and rare(gnomADe_AF, 0.001) and none(controls, hom)' --out hits.tsv
 warptile query --store "$STORE" --where 'any("CHILD", het) and none(parents, carrier and gq >= 20)' \
   --group 'parents=family == 7 and role == parent' --out new.tsv
+warptile compound-het --store "$STORE" --where 'impact >= HIGH' --pedigree family.ped --out persons.tsv
 warptile export --store "$STORE" --format vcf --where 'gene == PKD1 and af < 0.01' --output pkd1.vcf.gz
 warptile gene-test --store "$STORE" --traits status --case-control --where 'lof == HC or CADD_PHRED >= 25' --out genes.tsv
 ```
 
-- One language for `query`, `export`, `gwas` and `gene-test`: fields of the allele (`pos`, `type`, `af`,
-  `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
+- One language for `query`, `export`, `gwas`, `gene-test` and `compound-het`: fields of the allele (`pos`,
+  `type`, `af`, `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
   `annotate`), and genotypes of a person or group (`any`, `all`, `none`, `count`, `frac` of `carrier`, `het`,
   `hom`, `called`, `gq >= 20`, `depth >= 20`). `in_bed(NAME)` or `in_bed(@FILE)` keeps regions.
+- `dp`, `ad` and `ab` are the read depth in the VCF, the reads of the allele and the quotient of
+  both: `any("CHILD", het and dp >= 10 and 0.25 <= ab <= 0.75)`. This needs the profile `clinical-dual` or
+  `biobank-dual`; the latter knows depths above 254 only as "255 or more".
+  `none(parents, ad >= 2)` also drops alleles of which a `0/0` parent has reads.
 - Groups come from the sample table (`warptile samples`): `cases`, `controls`, or any condition such as
   `count(age >= 60, carrier) >= 2`. `--define NAME=EXPR` and `--definitions FILE` name parts of expressions.
 - An allele with several genes is tested for each gene by itself, and `GENE` lists those that fit.
@@ -609,6 +632,7 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
+- [Cleanup of Outdated Files](docs/spec/cleanup-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)

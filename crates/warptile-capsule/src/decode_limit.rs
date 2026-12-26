@@ -25,6 +25,7 @@ use warptile_core::{
 
 use crate::format::CapsuleMode;
 use crate::group::GroupInput;
+use crate::quantized_phase::CallPhaseSet;
 
 /// Maximum fixed-size record and interval memory of one contig group (`1 GiB`).
 pub const MAX_DECODED_GROUP_BYTES: u64 = 1 << 30;
@@ -139,6 +140,11 @@ impl DecodeBudget {
         self.copied.charge(charged_copy(payload_bytes(payload)))
     }
 
+    /// Charges one copy of a phase set name of `len` bytes.
+    pub(crate) fn charge_name(&mut self, len: usize) -> Result<(), CoreError> {
+        self.copied.charge(charged_copy(as_u64(len)))
+    }
+
     /// Charges one copy of an interned `FILTER` list.
     pub(crate) fn charge_filter(&mut self, filter: &[String]) -> Result<(), CoreError> {
         self.copied.charge(charged_copy(filter_bytes(filter)))
@@ -196,9 +202,11 @@ pub(crate) fn fits_default_limits(
     let mut copied = 0_u64;
     for rec in &input.records {
         copied = copied.saturating_add(charged_copy(payload_bytes(&rec.payload)));
-        if mode == CapsuleMode::LosslessClinical {
-            copied = copied.saturating_add(charged_copy(filter_bytes(&rec.filter)));
-        }
+        let text = match mode {
+            CapsuleMode::LosslessClinical => filter_bytes(&rec.filter),
+            CapsuleMode::QuantizedBiobank => as_u64(CallPhaseSet::name_len(rec)),
+        };
+        copied = copied.saturating_add(charged_copy(text));
     }
     let within = |cost: u64, ratio: u64, cap: u64| {
         cost <= as_u64(payload_len).saturating_mul(ratio).min(cap)

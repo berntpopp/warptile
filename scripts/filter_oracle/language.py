@@ -22,7 +22,8 @@ SITE_FIELDS = {"chrom": CHROM, "ref": TEXT, "alt": TEXT, "pos": NUMBER, "type": 
                "gene_id": TEXT, "impact": ORDERED, "lof": ORDERED, "effect": SET}
 VALUES = {"type": ["snv", "mnv", "ins", "del", "complex", "symbolic"], "impact": IMPACTS, "lof": LOFS}
 FLAGS = ("carrier", "het", "hom", "noncarrier", "called", "nocall", "pass")
-GENOTYPE_FIELDS = ("gq", "depth")
+GENOTYPE_FIELDS = ("gq", "depth", "dp", "ad", "ab")
+LARGEST_DEPTH = 255  # what the profile biobank-dual stores for this and every larger DP
 GQ_LEVELS = (5, 10, 15, 20, 25, 30, 40, 50, 60)
 CALLS = ("missing", "rare", "in_bed", "any", "all", "none")
 COUNTS = ("count", "frac")
@@ -45,8 +46,8 @@ TOKEN = re.compile(r"""\s+ | \#[^\n]* | (?P<string>"[^"\n]*"|'[^'\n]*') | `(?P<q
 HINTS = {"&": "and", "|": "or", "!": "not", "=": "=="}
 
 reading("quality-alone", "`count(cases, gq >= 20)` is an error like `not (gq < 20)`, which means the same: both need "
-        "the quality of samples without the allele. A condition is refused if it is unknown for any genotype "
-        "without the allele once gq and pass are unknown there.")
+        "the quality of samples without the allele. A condition is refused if it can hold or not for a genotype "
+        "without the allele, depending on gq or pass there.")
 reading("effect-names", "`effect` takes the terms of VEP and those of the annotation; others are errors.")
 reading("missing-genotype-fields", "`missing(gq)` and `rare(gq, L)` are accepted together with `carrier`; "
         "`missing(depth)` holds for samples without coverage data.")
@@ -198,6 +199,13 @@ class Language:
         raise FilterError(f"unknown group {name!r}", at)
 
 
+def compare_least(least, op, limit):
+    """Comparison of a number that is only known to be at least `least`; `None` if this does not decide."""
+    if least > limit:
+        return op in (">", ">=", "!=")
+    return {">=": True, "<": False}.get(op) if least == limit else None
+
+
 def compare(a, op, b):
     return {"==": a == b, "!=": a != b}[op] if op in ("==", "!=") else \
         {"<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
@@ -218,6 +226,23 @@ def kleene(node, atom):
             unknown |= value is None
         return None if unknown else not decisive
     return atom(node)
+
+
+def possible(node, values):
+    """All values that a condition can have if each atom has any of its `values`."""
+    if node[0] == "not":
+        return {None if v is None else not v for v in possible(node[1], values)}
+    if node[0] in ("and", "or"):
+        found = {node[0] == "and"}
+        for part in node[1]:
+            own = possible(part, values)
+            found = {kleene((node[0], [a, b]), lambda v: v[0]) for a in map(as_atom, found) for b in map(as_atom, own)}
+        return found
+    return values(node)
+
+
+def as_atom(value):
+    return (value,)
 
 
 class Parser:
@@ -417,6 +442,10 @@ class Parser:
                 self.fail(f"gq can be compared with >= and < and {', '.join(map(str, GQ_LEVELS))}", field)
             if name == "depth" and op != ">=":
                 self.fail("depth can be compared with >= only", field)
+            if name == "ab" and not 0 <= value <= 1:
+                self.fail("ab is a fraction from 0 to 1", field)
+            if name == "dp" and self.language.cohort.rounded and compare_least(LARGEST_DEPTH, op, value) is None:
+                self.fail(f"a DP above {LARGEST_DEPTH} is not stored", field)
         return ("is", name, op, value)
 
     def values(self, field, kind):
@@ -479,19 +508,59 @@ class Parser:
         self.check_condition(samples, start)
         return samples
 
+    @staticmethod
+    def uses_gq(condition, depths):
+        """Whether the quality of any carrier changes whether it is counted."""
+        for flags in (("called", "carrier", "het"), ("called", "carrier", "hom"), ("called", "carrier")):
+            for passed, *chosen in product((True, False), repeat=len(depths) + 1):
+                def atom(node, gq):
+                    if node[0] == "flag":
+                        return passed if node[1] == "pass" else node[1] in flags
+                    if node[1] == "gq":
+                        if node[0] == "missing":
+                            return gq is None
+                        return None if gq is None else compare(gq, node[2], node[3])
+                    return chosen[depths.index(node)]
+                if len({kleene(condition, lambda n: atom(n, gq)) is True for gq in (None, 0, *GQ_LEVELS)}) > 1:
+                    return True
+        return False
+
     def check_condition(self, samples, token):
         """Refuses conditions that need values which are not stored."""
-        atoms = [n for n in walk(samples.condition) if n[0] in ("is", "missing") and n[1] == "depth"]
-        for called in (True, False):
-            for values in product((True, False), repeat=len(atoms)):
-                def atom(node):
-                    if node in atoms:
-                        return values[atoms.index(node)]
-                    if node[0] != "flag" or node[1] == "pass":
-                        return None
-                    return node[1] in (("called", "noncarrier") if called else ("nocall",))
-                if kleene(samples.condition, atom) is None:
+        condition, profile = samples.condition, self.language.cohort.profile
+        atoms = {n for n in walk(condition) if n[0] in ("is", "missing") and n[1] in ("depth", "dp", "ad", "ab")}
+        depths = [n for n in atoms if n[1] == "depth"]
+        reads = [n for n in atoms if n[1] != "depth"]
+        if reads and profile == "locus-gt":
+            self.fail("the profile locus-gt has no dp, ad and ab", token)
+        anything = {True, False, None}
+
+        def outcomes(true_flags, given, quality):
+            def values(node):
+                if node[0] == "flag" and node[1] != "pass":
+                    return {node[1] in true_flags}
+                return given.get(node, quality)
+            return possible(condition, values)
+
+        for flags in (("called", "noncarrier"), ("nocall",)):
+            known = reads if flags != ("nocall",) else []
+            for chosen in product((True, False), repeat=len(depths) + len(known)):
+                given = {n: {None} for n in reads}
+                given.update((n, {v}) for n, v in zip(depths + known, chosen))
+                found = outcomes(flags, given, anything)
+                if True in found and len(found) > 1:
                     self.fail("gq and pass are known for carriers only; add `carrier and`", token)
+        if profile == "locus-gt" and self.uses_gq(condition, depths):
+            self.fail("the profile locus-gt has no gq of every call", token)
+        if profile == "locus-bcf":
+            for flags in (("called", "carrier", "het"), ("called", "carrier", "hom")):
+                for chosen in product((True, False), repeat=len(depths)):
+                    for quality in (True, False):
+                        given = {n: anything for n in reads}
+                        given.update((n, {v}) for n, v in zip(depths, chosen))
+                        found = outcomes(flags, given, {quality})
+                        if True in found and len(found) > 1:
+                            self.fail("the profile locus-bcf has no dp, ad and ab of carriers", token)
         if samples.uses_depth:
             tracks = [self.language.cohort.coverage[n] for n in samples.names if n in self.language.cohort.coverage]
             if not tracks:

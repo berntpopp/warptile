@@ -13,8 +13,8 @@ use warptile_core::{
 
 use crate::blob_pack::BlobPackDescriptor;
 use crate::frame::{
-    MAGIC_KV_PARTITION_V1, MAX_CONCURRENT_IO, decode_json_frame, encode_json_frame, map_as_vec,
-    run_bounded, sha256_hex,
+    MAGIC_KV_PARTITION_V1, MAX_CONCURRENT_IO, decode_json_frame, encode_json_frame,
+    fresh_object_uid, map_as_vec, run_bounded, sha256_hex,
 };
 use crate::kv::CatalogKvStore;
 use crate::manifest::{
@@ -202,7 +202,8 @@ impl CatalogPartitions {
         let written = run_bounded(jobs, MAX_CONCURRENT_IO, |page| async move {
             let key = match self.encode_page(page)? {
                 Some((namespace, framed)) => {
-                    Some(write_kv_page(manifests, &namespace, framed).await?)
+                    let base = page.pointer(base_ptrs);
+                    Some(write_kv_page(manifests, base, &namespace, framed).await?)
                 }
                 None => None,
             };
@@ -307,6 +308,20 @@ enum PageId {
     Ann(WindowId),
 }
 
+impl PageId {
+    /// Key of the page in `ptrs`.
+    fn pointer(self, ptrs: &PartitionPointers) -> Option<&String> {
+        match self {
+            Self::Cs(b) => ptrs.cs.get(&b),
+            Self::Subj(s) => ptrs.subj.get(&s),
+            Self::Pack(b) => ptrs.pack.get(&b),
+            Self::Tile(t) => ptrs.tile.get(&t),
+            Self::Vec(s) => ptrs.vec.get(&s),
+            Self::Ann(w) => ptrs.ann.get(&w),
+        }
+    }
+}
+
 /// Inclusive id range covered by page `bucket`.
 fn bucket_bounds(bucket: u64, shift: u32) -> (u64, u64) {
     let hi = bucket
@@ -327,19 +342,30 @@ fn set_pointer<P: Ord>(map: &mut BTreeMap<P, String>, page: P, key: Option<Strin
     }
 }
 
+/// Writes a page unless `base`, the key that the snapshot below has for it, has this content.
+///
+/// An older snapshot may have had an equal page. That one may be deleted at any moment, so it is not
+/// used again: the new page then gets a key of its own.
 async fn write_kv_page<K: CatalogKvStore>(
     manifests: &ManifestManager<K>,
+    base: Option<&String>,
     namespace: &str,
     framed: Vec<u8>,
 ) -> Result<String, CoreError> {
     let hash = sha256_hex(&framed);
     let key = manifests.prefixed_key(&format!("{namespace}/{hash}.kvp"));
-    match manifests
-        .kv()
-        .put_if_not_exists(&key, Bytes::from(framed))
-        .await
-    {
-        Ok(_) | Err(CoreError::CasConflict { .. }) => Ok(key),
+    if let Some(same) = base.filter(|base| base.contains(&hash)) {
+        return Ok(same.clone());
+    }
+    let framed = Bytes::from(framed);
+    let kv = manifests.kv();
+    match kv.put_if_not_exists(&key, framed.clone()).await {
+        Ok(_) => Ok(key),
+        Err(CoreError::CasConflict { .. }) => {
+            let uid = fresh_object_uid()?;
+            let key = manifests.prefixed_key(&format!("{namespace}/{hash}-{uid}.kvp"));
+            kv.put_if_not_exists(&key, framed).await.map(|_| key)
+        }
         Err(e) => Err(e),
     }
 }

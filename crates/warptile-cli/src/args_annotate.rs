@@ -2,12 +2,13 @@
 
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{ArgGroup, Args};
 
 use crate::args::{ConsequenceArg, StoreAccessArgs};
 
 /// Arguments for `warptile annotate`.
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("import").args(["input", "refresh"]).multiple(true)))]
 pub struct AnnotateArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -18,8 +19,13 @@ pub struct AnnotateArgs {
     /// and those of the store are not rewritten.
     #[arg(long, num_args = 1.., value_name = "FILE", conflicts_with_all = ["allele", "contig", "consequence"])]
     pub input: Vec<PathBuf>,
+    /// Import the annotation `--name` again, with the options of the last import and from the same
+    /// files. Do so after alleles were added to the store, and if a command says that an older version
+    /// wrote the annotation. `--input` names the files if they are not where they were.
+    #[arg(long, conflicts_with_all = ["allele", "contig", "consequence", "fields", "text_fields", "transcripts_with"])]
+    pub refresh: bool,
     /// Name of the annotation. Importing under the same name again replaces it.
-    #[arg(long, default_value = "default", requires = "input")]
+    #[arg(long, default_value = "default", requires = "import")]
     pub name: String,
     /// Numeric fields to keep, such as `gnomADe_AF,CADD_PHRED`: of `CSQ`, `INFO`, or the table.
     /// Transcripts of a gene that disagree give the largest number.
@@ -50,7 +56,7 @@ pub struct AnnotateArgs {
         long,
         value_enum,
         value_delimiter = ',',
-        required_unless_present = "input"
+        required_unless_present_any = ["input", "refresh"]
     )]
     pub consequence: Vec<ConsequenceArg>,
 }

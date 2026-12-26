@@ -8,12 +8,14 @@ use rayon::prelude::*;
 use serde_json::json;
 use tracing::warn;
 use warptile_capsule::WarpCapsuleReader;
-use warptile_catalog::{CallsetStatus, GenotypeCell, LocusQueryResult, WarptileEngine};
-use warptile_core::{CallsetId, ConsequenceClass, CoreError, EnvelopeCryptor};
+use warptile_catalog::{
+    CallsetStatus, GenotypeCell, GenotypePlanes, LocusQueryResult, WarptileEngine,
+};
+use warptile_core::{CallsetId, ConsequenceClass, CoreError, EnvelopeCryptor, SexKaryotype};
 use warptile_io::{
     ArrowColumn, ArrowProjectionConfig, CallsetExport, CohortSample, CohortVariantSite,
-    CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, PgenGenotype, PgenHetPhase, PgenIndex,
-    PgenSample, PgenSiteMeta, SiteList, VcfExportOptions, call_width, encode_pgen_phased_genotypes,
+    CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, PgenGenotype, PgenIndex, PgenSample,
+    PgenSiteMeta, SiteList, VcfExportOptions, call_width, encode_pgen_planes,
     project_capsule_to_record_batch, project_locus_results_to_record_batch,
     record_batch_to_json_string, write_psam, write_pvar_header, write_pvar_row,
 };
@@ -26,6 +28,7 @@ use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::output::{OutputFile, is_stdout};
 use crate::selection::SelectedAlleles;
+use crate::slot_view;
 use crate::store_meta::StoreMeta;
 
 /// Stated in every cohort genotype export.
@@ -153,7 +156,13 @@ async fn export_callset(
     callset: CallsetId,
 ) -> Result<serde_json::Value, CoreError> {
     if engine.storage_profile().is_locus_only() {
-        return export_callset_from_tiles(engine, meta, args, callset);
+        let stored = engine.callset(callset);
+        // Of an erased callset, nothing is left to look for.
+        if !stored.is_some_and(|c| c.status.is_set_aside()) {
+            return export_callset_from_tiles(engine, meta, args, callset);
+        }
+        let (view, meta) = slot_view::alone(engine, meta, callset).await?;
+        return export_callset_from_tiles(&view, &meta, args, callset);
     }
     let bytes = engine.read_callset_capsule(callset).await?;
     let data = WarpCapsuleReader::open(&bytes, cryptor)?.read_all()?;
@@ -283,7 +292,7 @@ fn write_cohort(
         options,
         engine.par_intervals().clone(),
     )?;
-    scope.for_each_batch(engine, |sites, rows| writer.write_sites(sites, rows))?;
+    scope.write_to(engine, &mut writer)?;
     let (out, records) = writer.finish()?;
     out.commit()?;
     let mut status = json!({
@@ -334,6 +343,13 @@ async fn export_arrow_json(
         config = config.with_consequences(classes);
     }
     let batch = if let Some(cid) = args.callset_id {
+        if engine.storage_profile().is_locus_only() {
+            return Err(CoreError::Codec(format!(
+                "a store with profile {} cannot export a callset as arrow-json, because it does not \
+                 have the lines of the file; use --format vcf or bcf",
+                engine.storage_profile().as_str()
+            )));
+        }
         let bytes = engine.read_callset_capsule(CallsetId(cid)).await?;
         let data = WarpCapsuleReader::open(&bytes, cryptor)?.read_all()?;
         project_capsule_to_record_batch(&data, &meta.contigs, ann_opt, &config)?
@@ -400,28 +416,27 @@ fn export_pgen(
     write_psam(&mut psam, &samples)?;
     write_pvar_header(&mut pvar)?;
     let pseudoautosomal = engine.par_intervals().clone();
-    scope.for_each_batch(engine, |sites, rows| {
-        let records: Vec<(u8, Vec<u8>)> = sites
-            .par_iter()
-            .zip(rows)
-            .map(|(site, row)| {
-                let kind = meta.contigs.ploidy_kind(site.contig);
-                let codes: Vec<(PgenGenotype, PgenHetPhase)> = row
-                    .iter()
-                    .zip(&scope.samples)
-                    .map(|(cell, sample)| {
-                        let width = call_width(
-                            (sample.karyotype, kind),
-                            site.pos_0based,
-                            (cell.ploidy, cell.phase.one_copy()),
-                            &pseudoautosomal,
-                        );
-                        (pgen_code(*cell, width), pgen_phase(*cell))
-                    })
-                    .collect();
-                encode_pgen_phased_genotypes(&codes)
-            })
-            .collect::<Result<_, _>>()?;
+    let encode = |site: &CohortVariantSite, planes: &mut GenotypePlanes| {
+        let kind = meta.contigs.ploidy_kind(site.contig);
+        for (column, cell) in std::mem::take(&mut planes.one_copy) {
+            let sample = usize::try_from(column)
+                .ok()
+                .and_then(|c| scope.samples.get(c));
+            let width = call_width(
+                (sample.map_or(SexKaryotype::Unknown, |s| s.karyotype), kind),
+                site.pos_0based,
+                (cell.ploidy, cell.phase.one_copy()),
+                &pseudoautosomal,
+            );
+            match pgen_code(cell, width) {
+                PgenGenotype::HomRef => planes.set_haploid(column, false),
+                PgenGenotype::HomAlt => planes.set_haploid(column, true),
+                PgenGenotype::Het | PgenGenotype::Missing => {}
+            }
+        }
+        encode_pgen_planes(sample_ct, planes)
+    };
+    scope.for_each_made_batch(engine, encode, |sites, records| {
         for (site, (vrtype, payload)) in sites.iter().zip(records) {
             index.push(vrtype, payload.len())?;
             spool
@@ -468,16 +483,6 @@ fn pgen_code(cell: GenotypeCell, width: u8) -> PgenGenotype {
         (ploidy, dosage) if dosage >= ploidy => PgenGenotype::HomAlt,
         (2, _) => PgenGenotype::Het,
         _ => PgenGenotype::Missing,
-    }
-}
-
-const fn pgen_phase(cell: GenotypeCell) -> PgenHetPhase {
-    if !cell.phase.is_phased() {
-        PgenHetPhase::Unphased
-    } else if cell.phase.is_allele_first() {
-        PgenHetPhase::AltFirst
-    } else {
-        PgenHetPhase::RefFirst
     }
 }
 

@@ -161,6 +161,7 @@ impl SiteContext {
             filter: (!self.filter.is_empty()).then(|| self.filter.join(";")),
             end: self.info_end,
             phased_ref,
+            reads: None,
         }
     }
 

@@ -51,6 +51,8 @@ pub enum Command {
     Export(crate::args_export::ExportArgs),
     /// Compact eligible (`>= 5%` tombstone) or explicitly specified stripes.
     Compact(CompactArgs),
+    /// Delete outdated files, which earlier changes left behind.
+    Cleanup(crate::args_catalog::CleanupArgs),
     /// Inspect manifest snapshot sequence, stripe stats, capsule count, and `.blob` packs.
     Inspect(InspectArgs),
     /// Run a cascade-kernel micro-benchmark that repeats one synthetic in-memory stripe.
@@ -75,6 +77,8 @@ pub enum Command {
     SexCheck(crate::args_sex::SexCheckArgs),
     /// Test the rare alleles of each gene together (burden, `SKAT`, `ACAT-V` and their combination).
     GeneTest(crate::args_analytics::GeneTestArgs),
+    /// Find persons with two selected alleles in one gene on different copies (compound heterozygous).
+    CompoundHet(crate::args_compound::CompoundHetArgs),
 }
 
 /// Shared store URI/path and `WARPENC1` envelope-keyring flags across store commands.
@@ -216,8 +220,11 @@ pub struct IngestArgs {
     /// [`warptile_core::ReferenceBlockInterval`]s (`~50-100x` lower RAM on large cohorts).
     #[arg(long, default_value_t = false)]
     pub collapse_hom_ref: bool,
-    /// Bulk biobank cohort ingest mode: implies `--collapse-hom-ref`, disables per-sample WAL
-    /// writes during the batch, and executes one single-CAS `.wtl` compaction commit at the end.
+    /// Fast import for files with many samples, with one commit at the end. Use it for cohort files.
+    /// It does not keep everything: plain hom-ref calls become reference blocks (as with
+    /// `--collapse-hom-ref`), without their `DP` and with their `GQ` as one of a few bands, and
+    /// `INFO` is not stored. Calls of an allele keep the common fields that the profile stores (`GT`,
+    /// `GQ`, `DP`, `AD`, `PL`, `PS`, `VAF`), but not others, such as `SB` or `FT`.
     #[arg(long, default_value_t = false)]
     pub bulk_load: bool,
     /// Store the callsets beside the current ones of the same technology, which stay current. For

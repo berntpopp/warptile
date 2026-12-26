@@ -8,7 +8,7 @@ use warptile_core::{
     PloidyException, SubthresholdWitness, WINDOW_SIZE_BP, WindowId,
 };
 
-pub use crate::facts_differ::{derive_callset_facts, derive_partial_facts};
+pub use crate::facts_differ::{deciding_records, derive_callset_facts, derive_partial_facts};
 pub use crate::facts_fold::{apply_fact_delta, fold_counts, is_fact_live, live_facts};
 pub(crate) use crate::facts_fold::{apply_wal, fold_facts};
 pub use crate::facts_own::OwnFact;
@@ -319,6 +319,16 @@ const fn partition_of(somatic: bool) -> PartitionKind {
 }
 
 impl Fact {
+    /// Allele that the fact is about, if it is one.
+    pub(crate) const fn allele_uid(&self) -> Option<AlleleUid> {
+        match self {
+            Self::Call(c) => Some(c.allele_uid),
+            Self::Witness(w) => Some(w.allele_uid),
+            Self::Own(o) => Some(o.allele_uid),
+            _ => None,
+        }
+    }
+
     /// Subject owning the fact.
     #[must_use]
     pub const fn subject(&self) -> GlobalSubjectId {

@@ -6,6 +6,7 @@ use noodles::vcf;
 use noodles::vcf::header::record::value::map::{format, info};
 use warptile_core::{CoreError, ExtTagValue, GenotypeCall};
 
+use super::VcfIngestOptions;
 use super::fields::{IntList, SampleFields};
 use super::notes::IngestNotes;
 use super::site::SiteContext;
@@ -31,6 +32,11 @@ pub(super) struct HeaderInfo {
 }
 
 impl HeaderInfo {
+    /// Whether the header declares `FORMAT/AD`.
+    pub(super) fn has_allele_depths(&self) -> bool {
+        self.format_types.contains_key("AD")
+    }
+
     pub(super) fn new(header: &vcf::Header) -> Self {
         let info_types = header.infos().iter().map(|(k, m)| {
             let ty = match m.ty() {
@@ -67,6 +73,8 @@ pub(super) struct FormatLayout {
     pub(super) pl: Option<usize>,
     /// `LEN`, the length of a reference block.
     pub(super) len: Option<usize>,
+    /// `PGT` and `PID` of a file of which no other extra field is kept.
+    pub(super) shared_reads: Vec<usize>,
     kinds: Vec<Field>,
     pub(super) has_special_flags: bool,
     pub(super) has_no_extra_tags: bool,
@@ -98,16 +106,30 @@ enum Field {
     Ignored,
 }
 
+impl HeaderInfo {
+    fn extra_field(&self, key: &str) -> Field {
+        let ty = self.format_types.get(key).copied();
+        Field::Extra(format!("{FORMAT_EXT_PREFIX}{key}"), ty)
+    }
+}
+
 impl FormatLayout {
+    /// Whether depths are given for the alleles of each sample only (`LAD`).
+    pub(super) fn has_local_alleles(&self) -> bool {
+        let is_local = |kind: &Field| matches!(kind, Field::Laa | Field::Lad | Field::Lpl);
+        self.kinds.iter().any(is_local)
+    }
+
     /// Parses a `FORMAT` column.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for empty or repeated keys.
     pub(super) fn parse(
         fmt: &str,
-        strip_vendor_format: bool,
+        options: &VcfIngestOptions,
         header: &HeaderInfo,
     ) -> Result<Self, CoreError> {
+        let strip_vendor_format = options.strip_cohort_info;
         let mut out = Self::default();
         let mut seen: Vec<&str> = Vec::new();
         if fmt == "." {
@@ -141,11 +163,14 @@ impl FormatLayout {
                 "M5mC" | "M5MC" => Field::M5mc,
                 "M5hmC" | "M5HMC" => Field::M5hmc,
                 "SOMATIC" => Field::Somatic,
+                "PGT" | "PID"
+                    if strip_vendor_format && !options.storage_profile.is_locus_only() =>
+                {
+                    out.shared_reads.push(idx);
+                    header.extra_field(key)
+                }
                 _ if strip_vendor_format => Field::Ignored,
-                _ => Field::Extra(
-                    format!("{FORMAT_EXT_PREFIX}{key}"),
-                    header.format_types.get(key).copied(),
-                ),
+                _ => header.extra_field(key),
             };
             match kind {
                 Field::Gt => out.gt = Some(idx),
@@ -171,10 +196,27 @@ impl FormatLayout {
         ]);
         out.has_no_phase_tags =
             !has(&[Field::PhaseSet, Field::PhaseSetList, Field::PhaseSetOrdinal]);
-        out.has_no_extra_tags = out.has_no_phase_tags
-            && !has(&[Field::Laa, Field::Lad, Field::Lpl])
-            && !out.kinds.iter().any(|k| matches!(k, Field::Extra(..)));
+        out.has_no_extra_tags =
+            out.has_no_phase_tags
+                && !out.has_local_alleles()
+                && out.kinds.iter().enumerate().all(|(idx, k)| {
+                    !matches!(k, Field::Extra(..)) || out.shared_reads.contains(&idx)
+                });
         Ok(out)
+    }
+
+    /// Adds the tags of the [`Self::shared_reads`] of a sample column.
+    pub(super) fn add_shared_reads(&self, sample: &str, tags: &mut Vec<(String, ExtTagValue)>) {
+        let mut values = sample.split(':').enumerate();
+        for wanted in &self.shared_reads {
+            let value = values.find(|(idx, _)| idx == wanted);
+            let Some((_, value)) = value.filter(|(_, v)| !v.is_empty() && *v != ".") else {
+                continue;
+            };
+            if let Some(Field::Extra(key, ty)) = self.kinds.get(*wanted) {
+                tags.push((key.clone(), raw_to_ext(value, *ty)));
+            }
+        }
     }
 }
 
@@ -219,6 +261,11 @@ pub(super) fn parse_gq(s: &str, notes: &IngestNotes) -> Result<Option<u8>, CoreE
         ))),
     }
 }
+
+/// The `INFO` fields that [`parse_raw_info`] reads in every mode.
+pub(super) const STRUCTURAL_INFO: [&str; 10] = [
+    "END", "DP", "SVLEN", "SVTYPE", "SVCLAIM", "SOMATIC", "M5mC", "M5MC", "M5hmC", "M5HMC",
+];
 
 /// Parses `INFO`; `sample_count` decides whether `DP` can describe a sample.
 ///

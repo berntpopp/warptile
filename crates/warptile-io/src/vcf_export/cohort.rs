@@ -6,7 +6,6 @@
 
 use std::io::Write;
 
-use noodles::bgzf;
 use rayon::prelude::*;
 use warptile_catalog::{GenotypeCell, LocusQueryResult, allele_linear_locus};
 use warptile_core::{
@@ -15,6 +14,7 @@ use warptile_core::{
 
 use super::CohortVariantSite;
 use super::cohort_encode::{encode_bcf, encode_text, header_text};
+use super::parallel_bgzf::ParallelBgzf;
 use crate::contig::ContigRegistry;
 
 /// Allele code of an uncalled copy (`.`).
@@ -99,25 +99,30 @@ pub(super) struct Calls {
     pub(super) phased: Vec<bool>,
     /// `GQ` per sample (`0` = missing); empty when the column is not written.
     pub(super) gq: Vec<Option<u8>>,
+    /// Encoded `BCF` codes that take the place of `alleles` and `phased`, unless empty.
+    pub(super) packed: Vec<u8>,
 }
 
-enum Sink<W: Write> {
+/// Bytes and the number of records in them.
+pub(super) type EncodedRecords = (Vec<u8>, u64);
+
+pub(super) enum Sink<W: Write> {
     Plain(W),
-    Bgzf(bgzf::io::Writer<W>),
+    Bgzf(ParallelBgzf<W>),
 }
 
 /// Streaming cohort `VCF`/`BCF` writer; see the module documentation for genotype semantics.
 pub struct CohortVcfWriter<W: Write> {
-    sink: Sink<W>,
-    layout: Layout,
-    records: u64,
+    pub(super) sink: Sink<W>,
+    pub(super) layout: Layout,
+    pub(super) records: u64,
 }
 
 /// Everything record encoding needs besides the output stream.
-struct Layout {
+pub(super) struct Layout {
     contigs: Vec<(ContigId, String, ContigPloidyKind)>,
-    samples: Vec<CohortSample>,
-    options: CohortVcfOptions,
+    pub(super) samples: Vec<CohortSample>,
+    pub(super) options: CohortVcfOptions,
     par: ParIntervals,
 }
 
@@ -147,7 +152,7 @@ impl<W: Write> CohortVcfWriter<W> {
         let mut sink = if options.format == CohortVcfFormat::Vcf {
             Sink::Plain(writer)
         } else {
-            Sink::Bgzf(bgzf::io::Writer::new(writer))
+            Sink::Bgzf(ParallelBgzf::new(writer))
         };
         if options.format == CohortVcfFormat::Bcf {
             let len = u32::try_from(header.len().saturating_add(1)).map_err(|_| {
@@ -192,16 +197,7 @@ impl<W: Write> CohortVcfWriter<W> {
                 "cohort export: genotype rows do not match sites and samples".to_owned(),
             ));
         }
-        let groups = if self.layout.options.genotypes {
-            group_sites(sites)
-        } else {
-            (0..sites.len()).map(|i| vec![i]).collect()
-        };
-        let encoded: Vec<(Vec<u8>, u64)> = groups
-            .par_iter()
-            .map(|group| self.layout.encode_group(sites, rows, group))
-            .collect::<Result<_, _>>()?;
-        for (bytes, n) in encoded {
+        for (_, (bytes, n)) in self.layout.encode_sites(sites, rows)? {
             self.sink.write(&bytes)?;
             self.records = self.records.saturating_add(n);
         }
@@ -237,12 +233,40 @@ impl<W: Write> CohortVcfWriter<W> {
 }
 
 impl Layout {
-    fn encode(&self, record: &Record<'_>) -> Result<Vec<u8>, CoreError> {
+    pub(super) fn kind_of(&self, site: &CohortVariantSite) -> ContigPloidyKind {
+        self.contigs
+            .iter()
+            .find(|(id, _, _)| *id == site.contig)
+            .map_or(ContigPloidyKind::Autosome, |(_, _, kind)| *kind)
+    }
+
+    pub(super) fn encode(&self, record: &Record<'_>) -> Result<Vec<u8>, CoreError> {
         if self.options.format == CohortVcfFormat::Bcf {
             encode_bcf(record, self.samples.len())
         } else {
             encode_text(record)
         }
+    }
+
+    /// Encodes consecutive sites with their rows into records, each with the index of its first
+    /// site and the number of records in its bytes.
+    pub(super) fn encode_sites(
+        &self,
+        sites: &[CohortVariantSite],
+        rows: &[Vec<GenotypeCell>],
+    ) -> Result<Vec<(usize, EncodedRecords)>, CoreError> {
+        let groups = if self.options.genotypes {
+            group_sites(sites)
+        } else {
+            (0..sites.len()).map(|i| vec![i]).collect()
+        };
+        groups
+            .par_iter()
+            .map(|group| {
+                let first = group.first().copied().unwrap_or(0);
+                Ok((first, self.encode_group(sites, rows, group)?))
+            })
+            .collect()
     }
 
     fn encode_group(
@@ -283,11 +307,7 @@ impl Layout {
         let Some((first, _)) = members.first() else {
             return Ok(Some(Vec::new()));
         };
-        let kind = self
-            .contigs
-            .iter()
-            .find(|(id, _, _)| *id == first.contig)
-            .map_or(ContigPloidyKind::Autosome, |(_, _, kind)| *kind);
+        let kind = self.kind_of(first);
         let mut counts = Counts {
             alts: vec![(0, 0); members.len()],
             ..Counts::default()
@@ -377,6 +397,7 @@ impl Layout {
             alleles: pad_calls(codes, &ends, width),
             phased: separators,
             gq,
+            packed: Vec::new(),
         });
         let sites: Vec<&CohortVariantSite> = members.iter().map(|(site, _)| *site).collect();
         let star_alt = self.options.genotypes && counts.star > 0;
@@ -384,7 +405,7 @@ impl Layout {
         self.encode(&record).map(Some)
     }
 
-    fn record<'a>(
+    pub(super) fn record<'a>(
         &'a self,
         sites: &[&'a CohortVariantSite],
         mut counts: Counts,
@@ -484,7 +505,7 @@ fn joint_phase<'a>(
 }
 
 impl<W: Write> Sink<W> {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+    pub(super) fn write(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         match self {
             Self::Plain(w) => w.write_all(bytes),
             Self::Bgzf(w) => w.write_all(bytes),
@@ -520,6 +541,26 @@ pub fn call_width(
         && !par.is_x_par(pos_0based);
     let expected = if haploid { 1 } else { expected };
     expected.max(ploidy).max(1)
+}
+
+/// Splits `sites` into batches of about `size` that never divide a position.
+pub fn site_batches(
+    sites: &[CohortVariantSite],
+    size: usize,
+) -> impl Iterator<Item = &[CohortVariantSite]> {
+    let size = size.max(1);
+    let mut rest = sites;
+    std::iter::from_fn(move || {
+        let mut end = size.min(rest.len());
+        while let (Some(last), Some(next)) = (rest.get(end.checked_sub(1)?), rest.get(end))
+            && (last.contig, last.pos_0based) == (next.contig, next.pos_0based)
+        {
+            end += 1;
+        }
+        let (batch, tail) = rest.split_at(end);
+        rest = tail;
+        Some(batch)
+    })
 }
 
 /// Groups indices of adjacent sites sharing `(contig, POS, REF)`; symbolic alleles stay alone.

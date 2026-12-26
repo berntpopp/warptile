@@ -19,8 +19,10 @@ pub mod differ;
 pub mod format;
 mod group;
 mod group_v2;
+mod group_v2_calls;
 mod group_v2_lossless;
 mod group_v2_quant;
+mod group_v2_reads;
 pub mod header_store;
 mod keyring_disk;
 mod keyring_file;
@@ -28,8 +30,10 @@ mod keyring_mem;
 #[cfg(test)]
 mod mutation_tests;
 pub mod quantize;
+mod quantized_phase;
 mod quantized_source;
 pub mod reader;
+mod reads;
 pub mod record_codec;
 mod section;
 mod site_calls;
@@ -60,13 +64,16 @@ pub use format::{
     MAX_ASSEMBLY_CONTIG_BYTES, MAX_SECTION_BYTES, MODE_FLAG_ENCRYPTED, MODE_FLAG_HEADER_BOUND,
     MODE_FLAG_RAW_SECTIONS, MetadataSection, WarpCapsuleData, WarpFooter, record_contig,
 };
+pub use group_v2_calls::StoredCall;
 pub use header_store::{
     CallsetProvenanceDiff, HeaderLinePatch, HeaderTemplateStore, VcfHeaderTemplate,
     reconstruct_header, split_vcf_header,
 };
 pub use quantize::{GT_FLAG_OTHER_ALT, PackedQuality, QuantizedCall};
+pub use quantized_phase::CallPhaseSet;
 pub use quantized_source::QuantizedSource;
 pub use reader::{CapsuleOpenOptions, WarpCapsuleReader};
+pub use reads::{CallReads, LARGEST_ROUNDED_DEPTH, ReadCount, ReadShare};
 pub use site_calls::{SiteCall, SiteCallIter, SiteCalls};
 pub use uid_cache::{UidCacheStats, reset_thread_uid_cache_stats, thread_uid_cache_stats};
 pub use writer::WarpCapsuleWriter;

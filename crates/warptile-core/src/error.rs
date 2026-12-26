@@ -25,6 +25,21 @@ pub enum CoreError {
         actual: [u8; 8],
     },
 
+    /// The file is of a known kind, in a version that this release does not know.
+    #[error(
+        "this store was written by a newer Warptile; needs at least format {needs} of {} files, and \
+         this release reads up to {reads}",
+        String::from_utf8_lossy(kind)
+    )]
+    NewerFormat {
+        /// First four bytes of the file, which tell its kind.
+        kind: [u8; 4],
+        /// Version of the file.
+        needs: u32,
+        /// Newest version that this release reads.
+        reads: u32,
+    },
+
     /// CRC32 integrity check failed.
     #[error("checksum mismatch: expected {expected:#010x}, computed {actual:#010x}")]
     ChecksumMismatch {
@@ -94,4 +109,63 @@ pub enum CoreError {
         /// Actual observed sequence number.
         actual: u64,
     },
+}
+
+impl CoreError {
+    /// Error for a file that starts with `actual` where `newest` is the newest known version:
+    /// [`Self::NewerFormat`] if only a version number in the last four bytes is higher, and otherwise
+    /// [`Self::InvalidMagic`].
+    #[cold]
+    #[must_use]
+    pub fn unknown_magic(newest: [u8; 8], actual: [u8; 8]) -> Self {
+        let split = |magic: [u8; 8]| {
+            let [k0, k1, k2, k3, version @ ..] = magic;
+            ([k0, k1, k2, k3], u32::from_le_bytes(version))
+        };
+        let ((known, reads), (kind, needs)) = (split(newest), split(actual));
+        // A magic without a version number has letters there.
+        let is_version = |n: u32| (1..=0xFF).contains(&n);
+        if known == kind && is_version(reads) && is_version(needs) && needs > reads {
+            return Self::NewerFormat { kind, needs, reads };
+        }
+        Self::InvalidMagic {
+            expected: newest,
+            actual,
+        }
+    }
+
+    /// Fails if `bytes` start with a newer version than `newest`, whatever follows. To be called
+    /// before a checksum whose place only the known versions define.
+    ///
+    /// # Errors
+    /// Returns [`Self::NewerFormat`].
+    pub fn reject_newer(newest: [u8; 8], bytes: &[u8]) -> Result<(), Self> {
+        match bytes.first_chunk::<8>() {
+            Some(actual) => match Self::unknown_magic(newest, *actual) {
+                newer @ Self::NewerFormat { .. } => Err(newer),
+                _ => Ok(()),
+            },
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_newer_version_is_told_from_a_foreign_file() {
+        let newest = *b"WMNF\x03\0\0\0";
+        let newer = CoreError::unknown_magic(newest, *b"WMNF\x05\0\0\0").to_string();
+        assert!(newer.contains("written by a newer Warptile"), "{newer}");
+        assert!(newer.contains("at least format 5 of WMNF files"), "{newer}");
+        for other in [*b"WMNX\x05\0\0\0", *b"WMNF\0\0\0\0", *b"WMNF\x05\0\0\x01"] {
+            let error = CoreError::unknown_magic(newest, other);
+            assert!(matches!(error, CoreError::InvalidMagic { .. }), "{error}");
+        }
+        // These have no version number.
+        let error = CoreError::unknown_magic(*b"WARPENC1", *b"WARPEND1");
+        assert!(matches!(error, CoreError::InvalidMagic { .. }));
+    }
 }

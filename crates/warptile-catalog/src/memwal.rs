@@ -18,6 +18,7 @@ use warptile_core::{
 
 use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
 pub use crate::catalog_meta::CatalogMetaChange;
+use crate::engine_slot_capsules::CapsuleAttachment;
 use crate::facts::{OwnFact, PhaseFact, SlotKind};
 pub use crate::memwal_segment::{decode_segment, encode_segment, fresh_segment_key};
 
@@ -30,7 +31,7 @@ pub const CATALOG_WINDOW: WindowId = WindowId {
 pub const WINDOW_GLOBAL_STRIPE: SubjectStripeId = SubjectStripeId(u32::MAX);
 
 /// Approximate baseline memory overhead per `WalEntry` in RAM (`bytes`).
-const ENTRY_BASE_BYTES: u64 = 160;
+pub(crate) const ENTRY_BASE_BYTES: u64 = 160;
 
 /// `MemWAL` shard key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -87,6 +88,8 @@ pub enum RetireReason {
 pub enum WalRecord {
     /// Fresh callset registration.
     RegisterCallset(CallsetRegistration),
+    /// A callset without a capsule got one. Needs `MAGIC_WAL_V3`.
+    AttachCapsule(CapsuleAttachment),
     /// Subject sex-karyotype assignment.
     SetKaryotype {
         /// Subject.
@@ -198,11 +201,15 @@ pub enum WalRecord {
 impl WalRecord {
     pub(crate) fn estimated_bytes(&self) -> u64 {
         match self {
-            Self::RegisterCallset(r) => ENTRY_BASE_BYTES.saturating_add(
-                r.unsealed_capsule
-                    .as_ref()
-                    .map_or(0, |b| u64::try_from(b.len()).unwrap_or(0)),
-            ),
+            Self::RegisterCallset(CallsetRegistration {
+                unsealed_capsule, ..
+            })
+            | Self::AttachCapsule(CapsuleAttachment {
+                unsealed_capsule, ..
+            }) => {
+                let bytes = unsealed_capsule.as_ref().map_or(0, Vec::len);
+                ENTRY_BASE_BYTES.saturating_add(u64::try_from(bytes).unwrap_or(0))
+            }
             Self::FieldSwap {
                 name, object_key, ..
             } => ENTRY_BASE_BYTES
@@ -218,6 +225,7 @@ impl WalRecord {
     pub const fn subject(&self) -> Option<GlobalSubjectId> {
         match self {
             Self::RegisterCallset(r) => Some(r.subject),
+            Self::AttachCapsule(a) => Some(a.subject),
             Self::SetKaryotype { subject, .. }
             | Self::PloidyDelta { subject, .. }
             | Self::TombstoneSubject { subject, .. } => Some(*subject),
@@ -486,9 +494,9 @@ impl ShardedMemWal {
     pub fn clear_sealed_capsule_journals(&mut self, pack_id: BlobPackId) {
         for entries in self.shards.values_mut() {
             for e in entries {
-                if let WalRecord::RegisterCallset(reg) = &mut e.record
-                    && reg.location.is_some_and(|loc| loc.pack == pack_id)
-                    && let Some(bytes) = reg.unsealed_capsule.take()
+                if let Some((location, capsule)) = e.record.capsule_mut()
+                    && location.pack == pack_id
+                    && let Some(bytes) = capsule.take()
                 {
                     let len = u64::try_from(bytes.len()).unwrap_or(0);
                     self.estimated_bytes = self.estimated_bytes.saturating_sub(len);
@@ -497,15 +505,14 @@ impl ShardedMemWal {
         }
     }
 
-    /// Rewrites pack references in buffered `RegisterCallset` entries during CAS pack rebinding.
+    /// Rewrites pack references in buffered entries during CAS pack rebinding.
     pub fn rebind_pack_id(&mut self, old_pack: BlobPackId, new_pack: BlobPackId) {
         for entries in self.shards.values_mut() {
             for e in entries {
-                if let WalRecord::RegisterCallset(reg) = &mut e.record
-                    && let Some(loc) = &mut reg.location
-                    && loc.pack == old_pack
+                if let Some((location, _)) = e.record.capsule_mut()
+                    && location.pack == old_pack
                 {
-                    loc.pack = new_pack;
+                    location.pack = new_pack;
                 }
             }
         }

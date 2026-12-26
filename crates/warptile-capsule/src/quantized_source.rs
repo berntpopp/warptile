@@ -6,7 +6,9 @@ use warptile_core::{CapsuleVariantRecord, CoreError, ExtTagValue, GenotypeCall};
 
 use crate::quantize::{PackedQuality, QuantizedCall};
 use crate::record_codec::{get_gt, put_gt};
-use crate::wire_ext::{get_ext_tags, get_len, get_varint_u16, put_ext_tags, put_len};
+use crate::wire_ext::{
+    get_ext_tags, get_len, get_varint_u16, put_ext_tags, put_len, skip_ext_tags,
+};
 
 /// Prefix of the `ext_tags` that tie a record to its source line and spelling. Quantized capsules
 /// keep these and no others.
@@ -26,14 +28,18 @@ pub struct QuantizedSource {
     pub tags: Vec<(String, ExtTagValue)>,
 }
 
+/// Whether a quantized capsule keeps the tag `key` for the source line.
+pub(crate) fn is_source_tag(key: &str) -> bool {
+    key.starts_with(SOURCE_TAG_PREFIX)
+}
+
 impl QuantizedSource {
     /// The source of `record`, or `None` if its packed form `quality` says it all.
     pub(crate) fn of(record: &CapsuleVariantRecord, quality: PackedQuality) -> Option<Self> {
-        let is_source_tag = |(key, _): &&(String, ExtTagValue)| key.starts_with(SOURCE_TAG_PREFIX);
         let tags: Vec<_> = record
             .ext_tags
             .iter()
-            .filter(is_source_tag)
+            .filter(|(key, _)| is_source_tag(key))
             .cloned()
             .collect();
         let plain = tags.is_empty()
@@ -69,23 +75,48 @@ pub(crate) fn decode_sources(
     cur: &mut WireCursor<'_>,
     calls: &mut [QuantizedCall],
 ) -> Result<(), CoreError> {
-    let mut rest = calls.iter_mut();
-    for i in 0..get_len(cur, 5)? {
+    let n = calls.len();
+    let each = |index: usize, source| {
+        if let Some(call) = calls.get_mut(index) {
+            call.source = Some(Box::new(source));
+        }
+    };
+    read_sources(cur, n, |_| true, each)
+}
+
+/// Reads what [`encode_sources`] writes for `n` records, and gives `each` the index and source of
+/// the records that are `wanted`.
+pub(crate) fn read_sources(
+    cur: &mut WireCursor<'_>,
+    n: usize,
+    wanted: impl Fn(usize) -> bool,
+    mut each: impl FnMut(usize, QuantizedSource),
+) -> Result<(), CoreError> {
+    let mut prev = None;
+    for _ in 0..get_len(cur, 5)? {
         let delta = get_len(cur, 0)?;
-        // `rest` starts behind the previous record.
-        let skip = if i == 0 {
-            Some(delta)
-        } else {
-            delta.checked_sub(1)
-        };
-        let call = skip.and_then(|n| rest.nth(n)).ok_or_else(|| {
+        let index = prev.map_or(Some(delta), |prev: usize| {
+            prev.checked_add(delta).filter(|_| delta > 0)
+        });
+        let index = index.filter(|index| *index < n).ok_or_else(|| {
             CoreError::Codec("quantized source of no or an earlier record".to_owned())
         })?;
-        call.source = Some(Box::new(QuantizedSource {
-            source_alt_index: get_varint_u16(cur)?,
-            gt: get_gt(cur)?,
-            tags: get_ext_tags(cur)?,
-        }));
+        prev = Some(index);
+        let source_alt_index = get_varint_u16(cur)?;
+        let gt = get_gt(cur)?;
+        if wanted(index) {
+            let tags = get_ext_tags(cur)?;
+            each(
+                index,
+                QuantizedSource {
+                    source_alt_index,
+                    gt,
+                    tags,
+                },
+            );
+        } else {
+            skip_ext_tags(cur)?;
+        }
     }
     Ok(())
 }

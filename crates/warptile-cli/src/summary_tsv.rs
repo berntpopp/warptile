@@ -14,7 +14,7 @@ use warptile_io::{CohortVariantSite, ContigRegistry};
 
 use crate::annotation_layer::{AnnotationLayer, LayerHeader, LayerWindow};
 use crate::output::OutputFile;
-use crate::selection::{Selection, WindowInput};
+use crate::selection::{Scope, Selection, WindowInput};
 use crate::store_meta::StoreMeta;
 use crate::store_sites::SiteBlock;
 
@@ -125,6 +125,19 @@ pub fn summarize_regions(
     let contigs = meta.contigs.clone();
     let mut sites = meta.region_sites()?;
     let admitted = selection.map(|s| s.windows(sites.longest_refs(), &contigs));
+    if let (Some(selection), Some(admitted)) = (selection, &admitted) {
+        let scopes = regions.iter().map(|region| {
+            let mut windows = sites.windows(region.contig, &region.range);
+            windows.retain(|window| admitted.contains(window));
+            Scope {
+                windows,
+                range: region.range.clone(),
+                class: region.class,
+            }
+        });
+        let scopes: Vec<Scope> = scopes.collect();
+        selection.prepare(engine, &contigs, &mut sites, layer.as_mut(), &scopes)?;
+    }
     let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
     let mut totals = SummaryTotals::default();
     for region in regions {
@@ -222,7 +235,8 @@ impl<'a> Table<'a> {
         };
         let annotated = |index: usize| annotated.get(index).copied().flatten();
         // Counts repeat, so each distinct set is formatted once.
-        let stored = engine.window_summary(window, region.class);
+        let (digest, alleles) = (sites.digest(), || sites.alleles());
+        let stored = engine.window_summary_of(window, region.class, digest, alleles);
         if let Err(e) = &stored {
             self.totals.unreadable_summaries += 1;
             debug!(
@@ -230,9 +244,7 @@ impl<'a> Table<'a> {
                 window.start_pos_0based()
             );
         }
-        if let Ok(Some(summary)) = stored
-            && summary.covers(sites.digest())
-        {
+        if let Ok(Some(summary)) = stored {
             let distinct = summary.distinct();
             let mut tails: Vec<Option<String>> = vec![None; distinct.len()];
             for (index, (site, &row)) in sites.labels()?.iter().zip(summary.rows()).enumerate() {

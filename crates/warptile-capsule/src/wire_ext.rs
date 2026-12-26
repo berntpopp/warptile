@@ -311,6 +311,41 @@ pub(crate) fn put_ext_tags(
     Ok(())
 }
 
+/// Goes past what [`put_ext_tags`] writes.
+pub(crate) fn skip_ext_tags(cur: &mut WireCursor<'_>) -> Result<(), CoreError> {
+    for _ in 0..get_len(cur, 2)? {
+        get_bytes(cur)?;
+        match cur.read_u8()? {
+            0 => {
+                cur.read_varint_u64()?;
+            }
+            1 => {
+                cur.read_f64()?;
+            }
+            2 => {
+                get_bytes(cur)?;
+            }
+            3 => {}
+            4 => {
+                for _ in 0..get_len(cur, 1)? {
+                    cur.read_varint_u64()?;
+                }
+            }
+            5 => {
+                for _ in 0..get_len(cur, 4)? {
+                    cur.read_f32()?;
+                }
+            }
+            other => {
+                return Err(CoreError::Codec(format!(
+                    "invalid ext tag value type {other}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reads the lossless `ext_tags` passthrough sidecar.
 pub(crate) fn get_ext_tags(
     cur: &mut WireCursor<'_>,

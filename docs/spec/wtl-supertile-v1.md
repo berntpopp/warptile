@@ -37,7 +37,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Annotation Table (`.wtl.ann`) | `WANN\x01\x00\x00\x00` (`MAGIC_ANNOTATION_V1`) | `8 B` | `warptile-stripe/src/annotation.rs` |
 | Root MVCC Catalog Manifest | `WMNF\x01\x00\x00\x00` (`MAGIC_MANIFEST_V1`) | `8 B` | `warptile-catalog/src/manifest.rs` |
 | Catalog KV Partition (`.kvp`) | `WKVP\x01\x00\x00\x00` (`MAGIC_KV_PARTITION_V1`) | `8 B` | `warptile-catalog/src/{frame,partitions}.rs` |
-| Window Count Summary (`.wsum`) | `WSUM\x02\x00\x00\x00` (`MAGIC_WINDOW_SUMMARY_V2`) | `8 B` | `warptile-catalog/src/window_summary.rs` |
+| Window Count Summary (`.wsum`) | `WSUM\x02\x00\x00\x00` (`MAGIC_WINDOW_SUMMARY_V2`), `\x03` if alleles without tile follow | `8 B` | `warptile-catalog/src/window_summary.rs` |
 | CLI Site Table (`alleles.wmeta`) | `WMTA\x03\x00\x00\x00` (`\x01`, `\x02` read only) | `8 B` | `warptile-cli/src/store_sites.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
@@ -431,7 +431,7 @@ padding across attribute planes):
 
 ### 6.5 Compact `WitnessPlane` (`WWIT`, `rare_plane/witness.rs`)
 
-Qualifications require `GT == 0/0`, `AD_alt >= 2 || VAF >= 300 bps` (`3.00%`),
+Qualifications require a genotype without the allele, `AD_alt >= 2 || VAF >= 300 bps`,
 and `vaf_bps <= VAF_BPS_SCALE` (`10_000`). Inside `.wtl` `ModalitySection`s,
 `site_key` is the `u32` Super-Tile `allele_idx` (replacing 64-byte `AlleleUid`s):
 
@@ -596,7 +596,7 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
 4. **Six Content-Addressed CoW KV Partitions (`WKVP\x01\x00\x00\x00`)**: Each
    partition record is framed as
    `MAGIC_KV_PARTITION_V1 (8 B) | body_len: u64 | UTF-8 JSON payload | body_crc32: u32`
-   and written via `put_if_not_exists` under `{prefix}/{namespace}/{sha256_hex}.kvp`
+   and written via `put_if_not_exists` under `{prefix}/{namespace}/{sha256_hex}.kvp`, or `{sha256_hex}-{uid}.kvp` if an [outdated](cleanup-v1.md) page has that key
    (rewriting only dirty buckets on commit):
    - `cs/b{bucket:08}/{sha256}.kvp`: `CallsetDescriptor` buckets
      (`bucket = callset_id >> 10`, `CS_BUCKET_SHIFT = 10`, `1,024`/page; raw
@@ -638,12 +638,12 @@ summary query returned for one compacted window:
 
 - `inputs` is a SHA-256 over every input of that query (evaluation version, query
   policy, precedence order, contig kind, `PAR`, assay scope, site QC, tile object
-  keys, WAL records of the window, active subjects, and karyotypes on sex chromosomes).
-  A reader recomputes it and evaluates the genotypes if it differs.
-- Version 1 (`WSUM\x01`) can have a wrong `hwe_mid_p`. Readers compute it from the counts.
-- `alleles` is the SHA-256 of the rows' `AlleleUid`s, `listed` of those that had to
-  have a row without carriers.
-- Any commit that rewrites a tile of the window drops the reference; garbage
-  collection, which a GDPR shred runs at once, then deletes the object.
+  keys, WAL records of the window, active subjects, karyotypes on sex chromosomes), without subjects
+  not in `subjects`: a reader adds their counts. If `inputs` differs, it evaluates the genotypes.
+- Version 1 (`WSUM\x01`) can have a wrong `hwe_mid_p`. Readers compute it from the counts. Version 3
+  appends `varint u × (varint index | crc32(AlleleUid): u32)` for the rows that no tile mentions.
+- `alleles` is the SHA-256 of the rows' `AlleleUid`s, `listed` of those that need no carrier.
+- A commit that rewrites a tile of the window drops the reference; garbage collection, which a GDPR
+  shred runs at once, then deletes the object.
 
 How a deleted callset stays hidden until then: [`wtl-packed-v1.md`](wtl-packed-v1.md).

@@ -16,14 +16,16 @@ use warptile_core::{
     PartitionKind, SexKaryotype, StorageProfile,
 };
 use warptile_io::{
-    IngestedCallset, RgfaGraph, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig,
-    VcfIngestOptions, ingest_gaf_reader, into_callset_submission, spool_vcf_or_bcf_path,
-    stream_vcf_bulk_collapsing,
+    HeldCapsules, IngestedCallset, RgfaGraph, StreamedCallsetMeta, StreamedCapsule,
+    StreamingBulkConfig, VcfIngestOptions, ingest_gaf_reader, into_callset_submission,
+    spool_vcf_or_bcf_path, stream_vcf_bulk,
 };
 
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
-use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
+use crate::cmd_write::{
+    has_callset_of, refresh_summaries, refresh_summaries_after_adding, sync_contig_ploidy_kinds,
+};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::ingest_versions;
@@ -164,6 +166,7 @@ async fn ingest_vcf_by_callset(
             subject,
         })
         .collect();
+    let is_known = has_callset_of(engine, planned.iter().map(|p| p.subject));
     meta.index_sites(callsets.take_sites());
     check_and_register(engine, meta, sample_map, params, &planned, input)?;
     commit_scope_first(engine, args).await?;
@@ -178,6 +181,7 @@ async fn ingest_vcf_by_callset(
         per_callset.extend(stream_ingested_callsets(engine, batch, params).await?);
     }
     let snapshot = engine.flush().await?;
+    refresh_summaries_after_adding(engine, meta, is_known).await;
     Ok(json!({
         "status": "ingested",
         "storage_profile": params.storage_profile.as_str(),
@@ -217,13 +221,14 @@ async fn ingest_vcf_bulk_streaming(
         ..StreamingBulkConfig::default()
     };
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
-    let output = stream_vcf_bulk_collapsing(
+    let (output, held) = stream_vcf_bulk(
         &args.input,
         options,
         &mut meta.headers,
         &mut meta.contigs,
         cap_cryptor,
         stream_cfg,
+        &args.access.local_state_root()?,
         |chunk| {
             let t_chunk = Instant::now();
             tokio::task::block_in_place(|| {
@@ -284,7 +289,7 @@ async fn ingest_vcf_bulk_streaming(
         active_session,
         engine,
         params.storage_profile,
-        output.capsules,
+        (held, cap_cryptor),
     )
     .await?;
     refresh_summaries(engine, meta).await;
@@ -327,22 +332,28 @@ pub(crate) async fn commit_scope_first(
 }
 
 async fn finish_bulk_session(
-    session: BulkWindowIngestSession,
+    mut session: BulkWindowIngestSession,
     engine: &mut WarptileEngine,
     storage_profile: StorageProfile,
-    capsules: Vec<StreamedCapsule>,
+    (mut held, cryptor): (HeldCapsules, Option<&dyn EnvelopeCryptor>),
 ) -> Result<BulkIngestReport, CoreError> {
     if storage_profile.is_locus_only() {
         session.finish_locus_only(engine).await
     } else {
-        session
-            .finish_with_capsules(
-                engine,
-                capsules
-                    .into_iter()
-                    .map(StreamedCapsule::into_payload_tuple),
-            )
-            .await
+        loop {
+            let capsules = held.next_capsules(cryptor)?;
+            if capsules.is_empty() {
+                break;
+            }
+            let capsules = capsules
+                .into_iter()
+                .map(StreamedCapsule::into_payload_tuple);
+            session
+                .seal_and_upload_capsule_chunk(engine, capsules)
+                .await?;
+        }
+        let none: [(CallsetId, GlobalSubjectId, Vec<u8>); 0] = [];
+        session.finish_with_capsules(engine, none).await
     }
 }
 
