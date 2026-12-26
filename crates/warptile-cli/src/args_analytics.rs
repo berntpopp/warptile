@@ -109,6 +109,13 @@ pub struct GwasArgs {
     /// Traits and covariates.
     #[command(flatten)]
     pub traits: TraitArgs,
+    /// Never approximate Firth's test of case-control traits.
+    ///
+    /// With fewer than 10 cases or controls per predictor and at least 1,000 samples, covariate effects
+    /// are otherwise fixed where the p-value is at least 0.1. `TEST` is then `FIRTH_APPROX`.
+    /// `--format gwas-ssf` implies this option, because it has no such column.
+    #[arg(long, requires = "case_control")]
+    pub exact_firth: bool,
     /// Which alleles to test.
     #[command(flatten)]
     pub filter: FilterArgs,

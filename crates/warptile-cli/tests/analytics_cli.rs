@@ -397,6 +397,7 @@ fn case_control_gwas_equals_plink2_firth() {
         "--covar-names",
         "AGE,PC1",
         "--case-control",
+        "--exact-firth",
         "--min-gq",
         "20",
         "--out",

@@ -408,6 +408,10 @@ the model is a logistic regression:
   p-value is below 0.05, or there are fewer than 10 cases or controls per predictor, Firth's penalised
   regression replaces it (`FIRTH`), which stays reliable with few cases and rare alleles. `BETA` is
   the log odds ratio.
+- `FIRTH_APPROX` is Firth's regression with fixed covariate effects. Traits with fewer than 10 cases or
+  controls per predictor get it for alleles with a p-value of at least 0.1 if the cohort has 1,000 samples
+  or more. `Z` is then usually within 0.05 of the exact test, but up to 0.7 off for very rare alleles and
+  few cases. `--exact-firth` turns it off (about six times as long), and so does `--format gwas-ssf`.
 - `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
   penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
 - For cases and controls the table has the subjects with a genotype, `AC`, `AN` and the subjects

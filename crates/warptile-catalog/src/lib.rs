@@ -28,6 +28,7 @@ mod analytics_planes;
 mod analytics_projection;
 mod analytics_quadratic;
 mod analytics_relatives;
+mod analytics_screen;
 mod analytics_sex;
 mod analytics_sites;
 mod analytics_stats;

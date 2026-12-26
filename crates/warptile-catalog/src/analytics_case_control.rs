@@ -7,6 +7,8 @@
 //! enter by the second-order expansion of their likelihood in the covariate effects, which a rare
 //! allele hardly moves.
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use warptile_core::CoreError;
 
@@ -19,6 +21,7 @@ use crate::analytics_null::{Null, taking_part};
 use crate::analytics_planes::{Coded, Plane, plane_of};
 use crate::analytics_projection::Projection;
 use crate::analytics_relatives::{Relatives, RelativesReport};
+use crate::analytics_screen::Screen;
 use crate::analytics_stats::{Slope, chi_square_1_tail, slope_of};
 
 /// Score p-value below which Firth's test replaces the score test.
@@ -28,6 +31,11 @@ const SUBJECTS_PER_CARRIER: u64 = 10;
 /// With fewer cases or controls per predictor, any allele can move the covariate effects, so that
 /// Firth's likelihood visits every subject and is used for every allele.
 const MIN_GROUP_PER_PREDICTOR: u64 = 10;
+/// Where Firth's test is used for every allele, [`Screen`] comes first, and the exact test follows
+/// below this p-value. It is above [`FIRTH_BELOW`] by more than the error of the approximation.
+const EXACT_BELOW: f64 = 0.1;
+/// With fewer subjects, the exact test is fast enough and the approximation less accurate.
+const MIN_SUBJECTS_TO_SCREEN: u64 = 1000;
 
 /// How the statistics of a [`CaseControlCounts`] row were obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -39,6 +47,8 @@ pub enum CaseControlTest {
     Score,
     /// Firth penalised likelihood ratio test.
     Firth,
+    /// The same with fixed covariate effects, for alleles that are far from significant.
+    ApproximateFirth,
 }
 
 /// Genotypes of one group.
@@ -75,6 +85,8 @@ pub(crate) struct CaseControlModel {
     /// Those that share the work for relatives.
     pub(crate) batches: Vec<Batch>,
     pub(crate) constant_covariates: Vec<Vec<String>>,
+    /// Never approximate Firth's test.
+    pub(crate) exact: bool,
 }
 
 /// Null models for the missing genotypes of the previous site, which neighbours often share.
@@ -97,6 +109,8 @@ pub(crate) struct Trait {
     blocks: Vec<Block>,
     pub(crate) null: Null,
     pub(crate) relatives: Option<Relatives>,
+    /// Made when first needed; `None` inside if there is no solution.
+    screen: OnceLock<Option<Screen>>,
 }
 
 /// How a trait is modelled.
@@ -132,6 +146,7 @@ impl CaseControlModel {
             traits,
             batches: Vec::new(),
             constant_covariates,
+            exact: false,
         })
     }
 
@@ -272,6 +287,7 @@ impl Trait {
             controls,
             null,
             relatives: None,
+            screen: OnceLock::new(),
         })
     }
 
@@ -321,6 +337,7 @@ impl Trait {
              covariates"
                 .to_owned()
         })?;
+        self.screen = OnceLock::new();
         self.relatives = Some(relatives.clone());
         Ok(relatives.report(&self.y, &self.null))
     }
@@ -403,25 +420,88 @@ impl Trait {
             let (beta, se) = (score / variance, variance.sqrt().recip());
             return Some((CaseControlTest::Score, Estimate { beta, se, z }));
         }
-        // Leaving out subjects hardly moves this.
-        let start: &[f64] = if null.fitted && self.null.fitted {
-            &self.null.penalty(&self.rows).step
+        // Leaving out subjects hardly moves these.
+        let mut starts: Vec<&[f64]> = Vec::with_capacity(2);
+        if effort.always_firth
+            && let Some(screen) = self.screen()
+        {
+            starts.push(&screen.step);
+        }
+        if null.fitted && self.null.fitted {
+            starts.push(&self.null.penalty(&self.rows).step);
         } else {
-            &[]
-        };
+            starts.push(&[]);
+        }
         let mut estimate = self
             .likelihood(null, dosage, effort.visit_all)?
-            .maximise(start)?;
+            .maximise(&starts)?;
+        self.allow_for_relatives(&mut estimate, null, dosage, variance)?;
+        Some((CaseControlTest::Firth, estimate))
+    }
+
+    /// Firth's test with fixed covariate effects, if the trait has too few cases or controls for score
+    /// tests. `None` if only [`Self::test`] can tell. `gone` are the subjects to leave out.
+    pub(crate) fn approximate(
+        &self,
+        dosage: &Coded<'_>,
+        groups: [u64; 2],
+        gone: &[u32],
+    ) -> Option<Estimate> {
+        let [cases, controls] = groups;
+        let enough = cases.saturating_add(controls) >= MIN_SUBJECTS_TO_SCREEN;
+        if !enough || !self.effort(groups, 0).always_firth {
+            return None;
+        }
+        self.screen()?.test(&self.blocks, &self.rows, dosage, gone)
+    }
+
+    fn screen(&self) -> Option<&Screen> {
+        if !self.null.fitted {
+            return None;
+        }
+        let screen = self
+            .screen
+            .get_or_init(|| Screen::new(&self.null, &self.y, &self.rows));
+        screen.as_ref()
+    }
+
+    /// The result of [`Self::approximate`] if that is all this allele needs.
+    pub(crate) fn settled(
+        &self,
+        mut estimate: Estimate,
+        null: Option<&Null>,
+        dosage: &Coded<'_>,
+        found: Option<&Projection>,
+    ) -> Option<Estimate> {
+        if self.relatives.is_some() {
+            let null = null?;
+            let variance = match found {
+                Some(found) => found.variance(),
+                None => null.project(&dosage.others, &self.rows)?.variance(),
+            };
+            self.allow_for_relatives(&mut estimate, null, dosage, variance?)?;
+        }
+        (chi_square_1_tail(estimate.z * estimate.z) >= EXACT_BELOW).then_some(estimate)
+    }
+
+    /// The likelihood takes the polygenic effects as known. The score has the same value with and
+    /// without this, so that the ratio of its variances corrects the statistic. `variance` is that
+    /// with relatives.
+    fn allow_for_relatives(
+        &self,
+        estimate: &mut Estimate,
+        null: &Null,
+        dosage: &Coded<'_>,
+        variance: f64,
+    ) -> Option<()> {
         if null.relatives.is_some() {
-            // The likelihood takes the polygenic effects as known. The score has the same value with
-            // and without this, so that the ratio of its variances corrects the statistic.
             let known = null.project_without_relatives(&dosage.others, &self.rows)?;
             let ratio = known.left() / variance;
             estimate.beta *= ratio;
             estimate.se *= ratio.sqrt();
             estimate.z *= ratio.sqrt();
         }
-        Some((CaseControlTest::Firth, estimate))
+        Some(())
     }
 
     /// Subjects with a dosage other than 0 that are not left out of the trait. Those without a

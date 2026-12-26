@@ -122,6 +122,14 @@ impl GwasPlan {
         }
     }
 
+    /// Uses the exact form of Firth's test for every allele that needs it, instead of the approximate
+    /// one of [`CaseControlTest::ApproximateFirth`](crate::CaseControlTest::ApproximateFirth).
+    pub fn require_exact_firth(&mut self) {
+        if let Model::CaseControl(model) = &mut self.model {
+            model.exact = true;
+        }
+    }
+
     /// The model if it can account for relatives.
     pub(crate) fn related_model_mut(&mut self) -> Result<&mut CaseControlModel, CoreError> {
         match &mut self.model {
@@ -261,6 +269,10 @@ impl WarptileEngine {
 
     /// Prepares the case-control test of each trait: a logistic score test per allele, replaced by
     /// Firth's penalised likelihood ratio test where its p-value is below 0.05.
+    ///
+    /// With fewer than 10 cases or controls per predictor, every allele gets Firth's test. In a cohort
+    /// of at least 1,000 subjects, one with fixed covariate effects comes first and is the result if
+    /// its p-value is at least 0.1; see [`GwasPlan::require_exact_firth`].
     ///
     /// Arguments are those of [`Self::gwas_plan`], with 1 for cases and 0 for controls.
     /// [`GwasTraitResult::beta`] is a log odds ratio and [`GwasTraitResult::t_stat`] the signed
