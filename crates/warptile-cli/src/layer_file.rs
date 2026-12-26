@@ -1,8 +1,8 @@
 //! Files that keep something beside the genotypes: a header, then one block per `64 kb` window.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
@@ -77,4 +77,48 @@ pub fn open(path: &Path, magic: Magic) -> Result<Option<(Vec<u8>, SiteFile)>, Co
     let blocks = SiteFile::section(path, file, offset, magic.blocks)?
         .ok_or_else(|| CoreError::Codec(format!("{}: the blocks are missing", path.display())))?;
     Ok(Some((header, blocks)))
+}
+
+/// Path of the file that keeps `name`, which a user chose, below `dir`. `what` says in messages what
+/// is named.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for a name that is not made of letters, digits, `-`, `_` and `.`.
+pub fn named_path(
+    dir: &Path,
+    name: &str,
+    what: &str,
+    extension: &str,
+) -> Result<PathBuf, CoreError> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    if name.is_empty() || name.starts_with('.') || !name.chars().all(allowed) {
+        return Err(CoreError::Codec(format!(
+            "{what} name {name:?}: use letters, digits, '-', '_' and '.'"
+        )));
+    }
+    Ok(dir.join(format!("{name}.{extension}")))
+}
+
+/// Names of the files with `extension` below `dir`, which may not exist, sorted.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] if the directory cannot be read.
+pub fn names_in(dir: &Path, extension: &str) -> Result<Vec<String>, CoreError> {
+    let io_err = |e| CoreError::Storage(format!("read_dir {}: {e}", dir.display()));
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_err(e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(io_err)?.path();
+        if path.extension().is_some_and(|e| e == extension)
+            && let Some(name) = path.file_stem().and_then(|s| s.to_str())
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
 }

@@ -12,7 +12,8 @@ use warptile_io::{
     IngestedCallset, SiteList, VcfIngestOptions, into_callset_submission, spool_vcf_or_bcf_path,
 };
 
-use crate::args::{CapsuleModeArg, ReplaceArgs};
+use crate::args::CapsuleModeArg;
+use crate::args_catalog::ReplaceArgs;
 use crate::cmd_ingest::report_notes;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::count_basis::warn_before_ingest;

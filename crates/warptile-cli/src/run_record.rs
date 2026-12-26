@@ -15,6 +15,7 @@ use clap::ArgMatches;
 use serde_json::{Map, Value, json};
 use warptile_core::CoreError;
 
+use crate::args_catalog::NamedFile;
 use crate::cmd_annotate::sha256_of;
 use crate::output::{OutputFile, is_stdout};
 
@@ -45,7 +46,8 @@ pub struct RunRecord {
     outputs: Vec<PathBuf>,
 }
 
-fn name_of(path: &Path) -> String {
+/// Name of a file without its directory.
+pub fn name_of(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
 }
@@ -105,11 +107,19 @@ impl RunRecord {
             if LOCATIONS.contains(&id) {
                 continue;
             }
-            let is_path = argument.get_value_parser().type_id() == TypeId::of::<PathBuf>();
+            let kind = argument.get_value_parser().type_id();
+            let is_path = kind == TypeId::of::<PathBuf>();
             let mut shown = Vec::new();
             for value in values {
                 if !is_path {
-                    shown.push(value.to_string_lossy().into_owned());
+                    let mut text = value.to_string_lossy().into_owned();
+                    if kind == TypeId::of::<NamedFile>()
+                        && let Ok(file) = NamedFile::parse(&text)
+                    {
+                        text = format!("{}={}", file.name, name_of(&file.path));
+                        out.inputs.extend(describe(&file.path)?);
+                    }
+                    shown.push(text);
                     continue;
                 }
                 let path = PathBuf::from(value);

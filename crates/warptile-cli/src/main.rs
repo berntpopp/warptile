@@ -7,6 +7,7 @@ mod annotation_layer;
 mod args;
 mod args_analytics;
 mod args_annotate;
+mod args_catalog;
 mod args_export;
 mod args_relatedness;
 mod args_sex;
@@ -23,6 +24,7 @@ mod cmd_export_vrs;
 mod cmd_gene_test;
 mod cmd_ingest;
 mod cmd_read;
+mod cmd_regions;
 mod cmd_relatedness;
 mod cmd_replace;
 mod cmd_samples;
@@ -39,6 +41,7 @@ mod ingest_plan;
 mod layer_file;
 mod output;
 mod pedigree;
+mod region_set;
 mod relatives_input;
 mod run_record;
 mod sex_estimate;
@@ -51,6 +54,7 @@ mod store_open;
 mod store_sites;
 mod subject_table;
 mod summary_tsv;
+mod text_table;
 mod traits;
 
 #[cfg(feature = "mimalloc")]
@@ -98,6 +102,8 @@ async fn main() -> ExitCode {
         Err(err) => Err(err),
     };
     match result {
+        // Tables for a person at a terminal.
+        Ok(serde_json::Value::String(text)) => text_table::print(&text),
         Ok(value) => match serde_json::to_string_pretty(&value) {
             Ok(text) if status_to_stderr => {
                 eprintln!("{text}");
@@ -136,6 +142,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
+        Command::Regions(args) => cmd_regions::run_regions(&args).await,
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
