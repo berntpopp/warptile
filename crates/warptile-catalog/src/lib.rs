@@ -34,8 +34,10 @@ mod analytics_stats;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
+mod callset_table;
 mod catalog_meta;
 mod columns;
+mod compact_pages;
 pub mod compactor;
 mod conditional_put;
 pub mod deletion_vectors;
@@ -131,6 +133,7 @@ pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
 };
+pub use callset_table::CallsetTable;
 pub use catalog_meta::CatalogMetaChange;
 pub use columns::{CallColumn, Carrier, ColumnarWindow};
 pub use compactor::{

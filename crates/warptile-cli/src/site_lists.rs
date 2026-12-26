@@ -263,7 +263,7 @@ impl SiteLists {
                 (c.status == CallsetStatus::Active || is_set_aside(c.status, c.location.is_some()))
                     && !shredded.contains(&c.subject)
             })
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id)
             .collect();
         let mut removed = false;
         for id in self.ids()? {

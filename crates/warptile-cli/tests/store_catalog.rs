@@ -8,7 +8,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::Output;
 
-use common::{Store, files_below, one_site_vcf, warptile};
+use common::{Store, contents_below, files_below, one_site_vcf, warptile};
 use serde_json::{Value, json};
 
 /// Standard output of a command that must succeed, as lines.
@@ -303,7 +303,7 @@ fn a_damaged_record_of_the_inputs_is_named_and_can_be_done_without() {
 
 /// Whether a file below `dir` contains `text`.
 fn holds(dir: &str, text: &str) -> bool {
-    let files = files_below(Path::new(dir));
+    let files = contents_below(Path::new(dir));
     let mut contents = files.values();
     contents.any(|b| b.windows(text.len()).any(|w| w == text.as_bytes()))
 }

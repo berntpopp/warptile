@@ -34,21 +34,20 @@ pub struct UseReceipt {
 impl WarptileEngine {
     /// The current callset of the slot of `like`.
     pub(crate) fn current_beside(&self, like: &CallsetDescriptor) -> Option<CallsetDescriptor> {
-        let ids = self.partitions.callsets_of(like.subject).iter();
-        ids.filter_map(|id| self.partitions.callsets.get(id))
+        let ids = self.partitions.callsets_of(like.subject).into_iter();
+        ids.filter_map(|id| self.partitions.callsets.get(&id))
             .find(|c| {
                 c.status == CallsetStatus::Active
                     && c.modality == like.modality
                     && c.partition == like.partition
             })
-            .cloned()
     }
 
     pub(crate) fn stored_callset(
         &self,
         callset: CallsetId,
     ) -> Result<CallsetDescriptor, CoreError> {
-        let desc = self.partitions.callsets.get(&callset).cloned();
+        let desc = self.partitions.callsets.get(&callset);
         let desc = desc.ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
         self.ensure_not_shredded(desc.subject)?;
         Ok(desc)
@@ -322,7 +321,7 @@ impl WarptileEngine {
         let stored = self.partitions.callsets.iter();
         stored
             .filter(|(_, c)| c.status.is_set_aside() && c.location.is_some())
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id)
             .collect()
     }
 }

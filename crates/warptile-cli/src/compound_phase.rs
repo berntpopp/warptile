@@ -202,7 +202,7 @@ impl<'e> PhaseSource<'e> {
                 .or_insert_with(|| Declared::of(meta, digest.as_ref()));
             let has_capsule = has_capsules && callset.location.is_some();
             let entry = Callset {
-                id: *id,
+                id,
                 sets: match (declared.sets, has_capsule) {
                     (false, _) => Sets::None,
                     (true, true) => Sets::InCapsule,

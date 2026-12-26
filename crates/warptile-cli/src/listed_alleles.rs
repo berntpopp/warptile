@@ -89,7 +89,7 @@ pub async fn still_named(
     let current = engine
         .callsets()
         .filter(|(id, c)| c.status == CallsetStatus::Active && !except.contains(id))
-        .map(|(id, _)| *id);
+        .map(|(id, _)| id);
     let files = one_per_file(meta, current)?;
     let complete = files.len() <= MAX_FILES;
     let mut lists = BTreeSet::new();

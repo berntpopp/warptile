@@ -150,3 +150,46 @@ fn callsets_of_an_old_store_have_no_input_file() {
     assert_eq!(found[..2], ["alice 1 NA NA", "carol 3 NA NA"]);
     assert!(found[2].starts_with("dave 4 dave.vcf "), "{found:?}");
 }
+
+/// The first change of an old store replaces its records of persons, and nothing is lost.
+#[test]
+fn an_old_store_gets_compact_records_when_it_changes() {
+    let store = old_store();
+    let root = store.path("store");
+    let has = |part: &str| {
+        let files = common::files_below(Path::new(&root)).into_iter();
+        let mut contents = files.map(|(_, bytes)| bytes);
+        contents.any(|b| b.windows(part.len()).any(|w| w == part.as_bytes()))
+    };
+    let rows = |store: &Store| store.run("callsets", &["--all", "--json"])["callsets"].clone();
+    let before = rows(&store);
+    assert!(has("\"callset_id\"") && has("\"sample_name\""));
+
+    // Interrupted at any point, the store has all persons.
+    for point in 1.. {
+        let copy = store.duplicate();
+        let finished = !copy.crash("compact", &[], point);
+        assert_eq!(rows(&copy), before, "point {point}");
+        copy.run("compact", &[]);
+        assert_eq!(rows(&copy), before, "point {point}");
+        if finished {
+            break;
+        }
+    }
+
+    store.run("compact", &["--force"]);
+    assert_eq!(rows(&store), before);
+    store.run("samples", &["--out", &store.path("table.tsv")]);
+    let table = fs::read_to_string(store.path("table.tsv")).unwrap();
+    assert!(
+        ["alice", "bob", "carol"]
+            .iter()
+            .all(|name| table.contains(name))
+    );
+
+    store.run("delete", &["--shred-subject", "2"]);
+    assert!(!has("\"callset_id\"") && !has("\"sample_name\""));
+    for (name, bytes) in common::contents_below(Path::new(&root)) {
+        assert!(!bytes.windows(3).any(|w| w == b"bob"), "{name}");
+    }
+}

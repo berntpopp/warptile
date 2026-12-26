@@ -147,7 +147,6 @@ impl WarptileEngine {
             .partitions
             .callsets
             .get(&old_callset)
-            .cloned()
             .ok_or_else(|| CoreError::NotFound(format!("callset {}", old_callset.0)))?;
         ensure_active_callset(&old)?;
         self.ensure_not_shredded(old.subject)?;
@@ -389,7 +388,6 @@ impl WarptileEngine {
             .partitions
             .callsets
             .get(&callset)
-            .cloned()
             .ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
         ensure_active_callset(&desc)?;
         self.retire_active(&desc, CallsetStatus::Deleted, RetireReason::Deleted)

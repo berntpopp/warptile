@@ -221,9 +221,9 @@ fn export_callset_from_tiles(
         .filter(|c| c.status == CallsetStatus::Active)
         .ok_or_else(|| CoreError::NotFound(format!("active callset {}", callset.0)))?
         .subject;
-    let others = engine
-        .callsets()
-        .filter(|(_, c)| c.subject == subject && c.status == CallsetStatus::Active);
+    let others = engine.callsets_for_subject(subject).into_iter();
+    let others = others.filter_map(|id| engine.callset(id));
+    let others = others.filter(|c| c.status == CallsetStatus::Active);
     if others.count() > 1 {
         return Err(CoreError::Codec(format!(
             "subject {} has several callsets, which a store without capsules cannot tell apart; \

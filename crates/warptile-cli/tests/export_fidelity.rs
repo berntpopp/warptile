@@ -230,8 +230,13 @@ fn deleted_callsets_leave_the_cohort() {
     let got = rows(&vcf);
     let positions: Vec<&str> = got.iter().map(|r| r.1.as_str()).collect();
     assert_eq!(positions, ["200", "50000000"]);
-    let samples = fs::read_to_string(store.path("store/warptile_meta/samples.json")).unwrap();
-    assert!(!samples.contains("\"A\""), "{samples}");
+    let table = store.path("table.tsv");
+    store.run("samples", &["--out", &table]);
+    let table = fs::read_to_string(table).unwrap();
+    assert!(
+        !table.contains("\nA\t") && table.contains("\nB\t"),
+        "{table}"
+    );
 }
 
 #[test]

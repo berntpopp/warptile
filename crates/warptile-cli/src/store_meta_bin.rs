@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CapsuleVariantRecord, ContigId, CoreError, ExtTagValue,
@@ -422,27 +422,7 @@ pub fn extract_cohort_site(rec: &CapsuleVariantRecord) -> Option<CohortVariantSi
     })
 }
 
-pub(crate) fn encode_samples_json(
-    samples: &BTreeMap<u64, SampleEntry>,
-) -> Result<String, CoreError> {
-    let items: Vec<Value> = samples
-        .values()
-        .map(|s| {
-            let mut item = json!({
-                "subject_id": s.subject_id,
-                "sample_name": s.sample_name,
-                "karyotype": s.karyotype,
-            });
-            if let (false, Some(map)) = (s.attributes.is_empty(), item.as_object_mut()) {
-                map.insert("attributes".to_owned(), json!(s.attributes));
-            }
-            item
-        })
-        .collect();
-    serde_json::to_string_pretty(&items)
-        .map_err(|e| CoreError::Codec(format!("serialize samples.json: {e}")))
-}
-
+/// Reads all samples as written before they were divided, see [`crate::sample_table`].
 pub(crate) fn decode_samples_json(text: &str) -> Result<BTreeMap<u64, SampleEntry>, CoreError> {
     let items: Vec<Value> = serde_json::from_str(text)
         .map_err(|e| CoreError::Codec(format!("parse samples.json: {e}")))?;

@@ -1,11 +1,11 @@
 //! Hierarchical KV partition state (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`),
-//! `subject -> SmallVec<[CallsetId; 8]>` secondary index, and content-addressed copy-on-write
-//! persistence over [`crate::kv::CatalogKvStore`].
+//! and content-addressed copy-on-write persistence over [`crate::kv::CatalogKvStore`].
 
 #[path = "partitions_io.rs"]
 mod partitions_io;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use smallvec::SmallVec;
 use warptile_core::{
@@ -14,26 +14,24 @@ use warptile_core::{
 };
 
 use crate::blob_pack::BlobPackDescriptor;
+pub use crate::callset_table::CS_BUCKET_SHIFT;
+use crate::callset_table::CallsetTable;
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, INGEST_RULES_VERSION, ManifestCounts, StripeStateRef,
     StripeVectorRecord, SuperTileDescriptor, WindowSummaryRef,
 };
 use crate::model::CallsetStatus;
 
-/// Bucket shift for `cs/` callset partition pages (`1,024` callsets per bucket).
-pub const CS_BUCKET_SHIFT: u32 = 10;
 /// Bucket shift for `pack/` `.blob` pack partition pages (`256` packs per bucket).
 pub const PACK_BUCKET_SHIFT: u32 = 8;
 
-/// Materialized in-memory state of the six partitioned KV namespaces plus secondary indexes.
+/// Materialized in-memory state of the six partitioned KV namespaces .
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogPartitions {
     /// Callset registry (`cs/`).
-    pub callsets: BTreeMap<CallsetId, CallsetDescriptor>,
-    /// Secondary index: `subject -> SmallVec<[CallsetId; 8]>` (stack-inline up to 8 callsets).
-    pub subject_callsets: BTreeMap<GlobalSubjectId, SmallVec<[CallsetId; 8]>>,
+    pub callsets: CallsetTable,
     /// Per-stripe non-`Unknown` subject sex karyotypes (`subj/`).
-    pub karyotypes: BTreeMap<SubjectStripeId, BTreeMap<LocalSubjectId, SexKaryotype>>,
+    pub karyotypes: BTreeMap<SubjectStripeId, Arc<BTreeMap<LocalSubjectId, SexKaryotype>>>,
     /// Sealed `.blob` pack descriptors (`pack/`).
     pub blob_packs: BTreeMap<BlobPackId, BlobPackDescriptor>,
     /// Compacted `.wtl` Super-Tile descriptors (`tile/`).
@@ -55,7 +53,7 @@ fn super_tiles_of(window: WindowId) -> std::ops::RangeInclusive<SuperTileId> {
 /// Tracks which KV partition buckets/keys were mutated since the last committed snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct DirtyPartitions {
-    /// Dirty `cs/` buckets (`callset_id >> 10`).
+    /// Dirty `cs/` buckets (`callset_id >> 16`).
     pub cs_buckets: BTreeSet<u64>,
     /// Dirty `subj/` stripes.
     pub subj_stripes: BTreeSet<SubjectStripeId>,
@@ -83,67 +81,56 @@ impl CatalogPartitions {
     #[must_use]
     pub fn counts(&self) -> ManifestCounts {
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-        ManifestCounts {
-            active_callsets: count(
-                self.callsets
-                    .values()
-                    .filter(|c| c.status == CallsetStatus::Active)
-                    .count(),
-            ),
-            total_callsets: count(self.callsets.len()),
+        let mut out = ManifestCounts {
+            active_callsets: 0,
+            total_callsets: 0,
             sealed_packs: count(self.blob_packs.len()),
             stripes: count(self.stripe_vectors.len()),
             super_tiles: count(self.super_tiles.len()),
             annotated_windows: count(self.annotations.len()),
-            oldest_ingest_rules: self
-                .callsets
-                .values()
-                .filter(|c| c.status == CallsetStatus::Active)
-                .map(|c| c.ingest_rules)
-                .min()
-                .unwrap_or(INGEST_RULES_VERSION),
-            kept_callsets: count(
-                self.callsets
-                    .values()
-                    .filter(|c| c.status == CallsetStatus::Kept)
-                    .count(),
-            ),
+            oldest_ingest_rules: INGEST_RULES_VERSION,
+            kept_callsets: 0,
+        };
+        let mut oldest = None;
+        for run in self.callsets.runs() {
+            let len = u64::from(run.len);
+            out.total_callsets = out.total_callsets.saturating_add(len);
+            match run.first.status {
+                CallsetStatus::Active => {
+                    out.active_callsets = out.active_callsets.saturating_add(len);
+                    let rules = run.first.ingest_rules;
+                    oldest = Some(oldest.map_or(rules, |known: u16| known.min(rules)));
+                }
+                CallsetStatus::Kept => {
+                    out.kept_callsets = out.kept_callsets.saturating_add(len);
+                }
+                _ => {}
+            }
         }
+        out.oldest_ingest_rules = oldest.unwrap_or(INGEST_RULES_VERSION);
+        out
     }
 
-    /// Inserts or updates a callset and maintains `subject_callsets`.
+    /// Inserts or updates a callset.
     pub fn upsert_callset(&mut self, desc: CallsetDescriptor, dirty: &mut DirtyPartitions) {
-        let id = desc.callset_id;
-        let subject = desc.subject;
-        self.callsets.insert(id, desc);
-        let list = self.subject_callsets.entry(subject).or_default();
-        if !list.contains(&id) {
-            list.push(id);
-        }
-        dirty.cs_buckets.insert(id.0 >> CS_BUCKET_SHIFT);
-        if let Ok(stripe) = subject.stripe_id() {
+        dirty
+            .cs_buckets
+            .insert(desc.callset_id.0 >> CS_BUCKET_SHIFT);
+        if let Ok(stripe) = desc.subject.stripe_id() {
             dirty.touched_stripes.insert(stripe);
         }
+        self.callsets.insert(desc);
     }
 
     /// Forgets a callset registration that was never committed or acknowledged.
     pub(crate) fn remove_callset(&mut self, id: CallsetId) {
-        if let Some(desc) = self.callsets.remove(&id)
-            && let Some(list) = self.subject_callsets.get_mut(&desc.subject)
-        {
-            list.retain(|c| *c != id);
-            if list.is_empty() {
-                self.subject_callsets.remove(&desc.subject);
-            }
-        }
+        self.callsets.remove(&id);
     }
 
-    /// Callsets registered for `subject` in $O(\log N)$ via the `SmallVec<[CallsetId; 8]>` index.
+    /// Callsets registered for `subject`, ascending.
     #[must_use]
-    pub fn callsets_of(&self, subject: GlobalSubjectId) -> &[CallsetId] {
-        self.subject_callsets
-            .get(&subject)
-            .map_or(&[], SmallVec::as_slice)
+    pub fn callsets_of(&self, subject: GlobalSubjectId) -> SmallVec<[CallsetId; 8]> {
+        self.callsets.of_subject(subject)
     }
 
     /// Sets `subject`'s karyotype in its `subj/` stripe block.
@@ -159,16 +146,14 @@ impl CatalogPartitions {
         let local = subject.local_id();
         if karyotype == SexKaryotype::Unknown {
             if let Some(block) = self.karyotypes.get_mut(&stripe) {
-                block.remove(&local);
+                Arc::make_mut(block).remove(&local);
                 if block.is_empty() {
                     self.karyotypes.remove(&stripe);
                 }
             }
         } else {
-            self.karyotypes
-                .entry(stripe)
-                .or_default()
-                .insert(local, karyotype);
+            let block = self.karyotypes.entry(stripe).or_default();
+            Arc::make_mut(block).insert(local, karyotype);
         }
         dirty.subj_stripes.insert(stripe);
         dirty.touched_stripes.insert(stripe);
@@ -197,7 +182,7 @@ impl CatalogPartitions {
         &self,
         stripe: SubjectStripeId,
     ) -> Option<&BTreeMap<LocalSubjectId, SexKaryotype>> {
-        self.karyotypes.get(&stripe)
+        self.karyotypes.get(&stripe).map(Arc::as_ref)
     }
 
     /// Registers a sealed `.blob` pack descriptor in `pack/`.
@@ -329,16 +314,5 @@ impl CatalogPartitions {
         }
         dirty.tiles.insert(tile_id);
         dirty.touched_stripes.insert(stripe);
-    }
-
-    /// Rebuilds the `subject_callsets` secondary index from `callsets`.
-    pub fn rebuild_subject_index(&mut self) {
-        self.subject_callsets.clear();
-        for (&id, desc) in &self.callsets {
-            let list = self.subject_callsets.entry(desc.subject).or_default();
-            if !list.contains(&id) {
-                list.push(id);
-            }
-        }
     }
 }

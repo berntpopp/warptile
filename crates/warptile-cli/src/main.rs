@@ -67,6 +67,8 @@ mod pedigree;
 mod region_set;
 mod relatives_input;
 mod run_record;
+mod sample_shard;
+mod sample_table;
 mod selection;
 mod sex_estimate;
 mod site_lists;
@@ -125,7 +127,7 @@ async fn main() -> ExitCode {
     let record = cli.run_record.clone();
     let record = record.map(|path| RunRecord::start(path, &definition, &matches));
     let result = match record.transpose() {
-        Ok(record) => dispatch(cli.command).await.and_then(|status| {
+        Ok(record) => Box::pin(dispatch(cli.command)).await.and_then(|status| {
             record.map_or(Ok(()), |r| r.finish(&status))?;
             Ok(status)
         }),

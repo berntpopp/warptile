@@ -92,7 +92,7 @@ impl OpenedState {
     }
 
     fn set_status(&mut self, id: CallsetId, status: CallsetStatus) -> Option<CallsetDescriptor> {
-        let mut desc = self.partitions.callsets.get(&id).cloned()?;
+        let mut desc = self.partitions.callsets.get(&id)?;
         desc.status = status;
         self.partitions
             .upsert_callset(desc.clone(), &mut self.dirty_partitions);
@@ -104,7 +104,7 @@ impl OpenedState {
         match record {
             WalRecord::RegisterCallset(reg) => {
                 if let Some(old_id) = reg.replaces
-                    && let Some(mut old_desc) = self.partitions.callsets.get(&old_id).cloned()
+                    && let Some(mut old_desc) = self.partitions.callsets.get(&old_id)
                 {
                     old_desc.status = CallsetStatus::Replaced { by: reg.callset_id };
                     self.partitions
@@ -157,7 +157,7 @@ impl OpenedState {
                 if let Some(bytes) = &attached.unsealed_capsule {
                     self.packs.restore_open_capsule(location, id, bytes)?;
                 }
-                if let Some(mut desc) = self.partitions.callsets.get(&id).cloned() {
+                if let Some(mut desc) = self.partitions.callsets.get(&id) {
                     desc.location = Some(location);
                     self.partitions
                         .upsert_callset(desc, &mut self.dirty_partitions);
@@ -211,7 +211,7 @@ impl OpenedState {
                         .scrub_karyotype(*subject, &mut self.dirty_partitions);
                     let cids: Vec<CallsetId> = self.partitions.callsets_of(*subject).to_vec();
                     for cid in cids {
-                        if let Some(mut d) = self.partitions.callsets.get(&cid).cloned() {
+                        if let Some(mut d) = self.partitions.callsets.get(&cid) {
                             d.status = CallsetStatus::Shredded;
                             self.partitions
                                 .upsert_callset(d, &mut self.dirty_partitions);

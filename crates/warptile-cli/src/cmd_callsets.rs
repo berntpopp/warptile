@@ -87,15 +87,15 @@ fn rows(
     let mut replaces: BTreeMap<CallsetId, CallsetId> = BTreeMap::new();
     for (id, callset) in engine.callsets() {
         if let CallsetStatus::Replaced { by } = callset.status {
-            replaces.insert(by, *id);
+            replaces.insert(by, id);
         }
     }
-    let mut callsets: Vec<_> = engine.callsets().filter(|(id, _)| wanted(**id)).collect();
-    callsets.sort_by_key(|(id, c)| (c.subject, c.modality, **id));
+    let mut callsets: Vec<_> = engine.callsets().filter(|(id, _)| wanted(*id)).collect();
+    callsets.sort_by_key(|(id, c)| (c.subject, c.modality, *id));
     let rows = callsets.into_iter().map(|(id, callset)| {
         let erased = callset.status == CallsetStatus::Shredded;
         // The record of a callset can outlive an erasure by an older release.
-        let import = imports.get(id).filter(|_| !erased);
+        let import = imports.get(&id).filter(|_| !erased);
         let sample = meta.samples.get(&callset.subject.0).filter(|_| !erased);
         let partition = match callset.partition {
             PartitionKind::GermlineDiploid => "germline",
@@ -115,7 +115,7 @@ fn rows(
             Some(technology_name(callset.modality)),
             Some(partition.to_owned()),
             Some(status.to_owned()),
-            replaces.get(id).map(|old| old.0.to_string()),
+            replaces.get(&id).map(|old| old.0.to_string()),
             import.and_then(|i| i.label.clone()),
             import.map(|i| i.file.clone()),
             import.map(|i| i.imported.clone()),

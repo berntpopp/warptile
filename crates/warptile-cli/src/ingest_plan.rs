@@ -161,15 +161,13 @@ pub fn check_new_callsets(
         map.check_matches(planned)?;
     }
     check_identifiers(engine, planned)?;
-    let taken: BTreeMap<GlobalSubjectId, CallsetId> = engine
-        .callsets()
-        .filter(|(_, c)| {
-            c.status == CallsetStatus::Active && c.modality == modality && c.partition == partition
-        })
-        .map(|(&id, c)| (c.subject, id))
-        .collect();
     for p in planned {
-        if let Some(active) = taken.get(&p.subject) {
+        let stored = engine.callsets_for_subject(p.subject).into_iter();
+        let mut stored = stored.filter_map(|id| engine.callset(id));
+        let active = stored.find(|c| {
+            c.status == CallsetStatus::Active && c.modality == modality && c.partition == partition
+        });
+        if let Some(active) = active.map(|c| c.callset_id) {
             return Err(CoreError::Storage(format!(
                 "active {partition:?} callset {} already exists for subject {} (sample {}) modality {modality:?}; use replace, or ingest with --keep-current or --make-current to store both; nothing was ingested",
                 active.0, p.subject.0, p.sample
@@ -249,6 +247,8 @@ pub fn register_samples(
     default_karyotype: SexKaryotype,
     planned: &[PlannedCallset],
 ) -> Result<(), CoreError> {
+    meta.samples
+        .load_subjects(planned.iter().map(|p| p.subject.0))?;
     for p in planned {
         let given = map
             .and_then(|m| m.rows.get(&p.sample))

@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod callers;
+pub mod samples;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -65,6 +66,17 @@ pub fn files_below(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         }
     }
     out
+}
+
+/// Like [`files_below`], with the text of the sample table instead of its compressed files.
+pub fn contents_below(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = files_below(dir);
+    for bytes in files.values_mut() {
+        if bytes.starts_with(b"WSMP") {
+            *bytes = samples::plain(bytes);
+        }
+    }
+    files
 }
 
 pub struct Store {

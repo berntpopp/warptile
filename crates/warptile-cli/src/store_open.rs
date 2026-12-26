@@ -103,7 +103,7 @@ async fn open_for_write(
     profile_override: Option<StorageProfile>,
 ) -> Result<OpenedStore, CoreError> {
     let state_root = access.local_state_root()?;
-    let meta = StoreMeta::load_or_init(&state_root)?;
+    let meta = StoreMeta::load_for_change(&state_root)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
         durable_wal: !bulk_load,
@@ -277,7 +277,7 @@ mod tests {
     /// Settles an older store, which has one allele of the coordinate system `held`.
     async fn settle(held: &str, requested: Option<&str>) -> Result<String, CoreError> {
         let dir = tempfile::tempdir().unwrap();
-        let mut meta = StoreMeta::load_or_init(&dir.path().join("meta")).unwrap();
+        let mut meta = StoreMeta::load_for_change(&dir.path().join("meta")).unwrap();
         let anchor = LocusAnchor::Linear {
             contig: ContigId(1),
             pos_0based: 5,

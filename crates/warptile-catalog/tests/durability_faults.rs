@@ -191,7 +191,7 @@ impl Client {
     /// an active callset must have its genotype and its own capsule.
     async fn check(&self, engine: &WarptileEngine, at: &str) {
         let mut active = 0;
-        for (&CallsetId(id), desc) in engine.callsets() {
+        for (CallsetId(id), desc) in engine.callsets() {
             assert!(self.told.contains_key(&id), "{at}: unknown callset {id}");
             if desc.status == CallsetStatus::Active {
                 active += 1;
@@ -486,7 +486,7 @@ async fn run_case(base: &InMemory, s: CasStrategy, fault: Fault, at: u64) -> u64
     client.check(&e, &label).await;
     let r = open(healthy, s).await.unwrap();
     client.check(&r, &label).await;
-    let ids: BTreeSet<_> = r.callsets().map(|(id, _)| *id).collect();
+    let ids: BTreeSet<_> = r.callsets().map(|(id, _)| id).collect();
     assert!(ids.contains(&CallsetId(500)), "{label}");
     writes.load(Ordering::SeqCst)
 }

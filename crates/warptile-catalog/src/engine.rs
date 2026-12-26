@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
+use smallvec::SmallVec;
 use warptile_core::wire::{MAGIC_WARP_V1, MAGIC_WARPENC_V1};
 use warptile_core::{
     AlleleUid, CallsetId, CatalogEpochId, ConsequenceClass, ConsequenceSet, ContigId,
@@ -394,18 +395,18 @@ impl WarptileEngine {
 
     /// Registered callset descriptor.
     #[must_use]
-    pub fn callset(&self, callset: CallsetId) -> Option<&CallsetDescriptor> {
+    pub fn callset(&self, callset: CallsetId) -> Option<CallsetDescriptor> {
         self.partitions.callsets.get(&callset)
     }
 
     /// Iterates all registered callsets in ascending `CallsetId` order.
-    pub fn callsets(&self) -> impl Iterator<Item = (&CallsetId, &CallsetDescriptor)> {
+    pub fn callsets(&self) -> impl Iterator<Item = (CallsetId, CallsetDescriptor)> {
         self.partitions.callsets.iter()
     }
 
-    /// Callsets registered for `subject` via the `SmallVec<[CallsetId; 8]>` secondary index.
+    /// Callsets registered for `subject` , ascending.
     #[must_use]
-    pub fn callsets_for_subject(&self, subject: GlobalSubjectId) -> &[CallsetId] {
+    pub fn callsets_for_subject(&self, subject: GlobalSubjectId) -> SmallVec<[CallsetId; 8]> {
         self.partitions.callsets_of(subject)
     }
 
@@ -431,7 +432,8 @@ impl WarptileEngine {
     /// storage errors.
     pub async fn read_callset_capsule(&self, callset: CallsetId) -> Result<Bytes, CoreError> {
         let desc = self.partitions.callsets.get(&callset);
-        self.read_capsule_in(&self.packs, callset, desc).await
+        self.read_capsule_in(&self.packs, callset, desc.as_ref())
+            .await
     }
 
     pub(crate) async fn read_capsule_in(
@@ -538,13 +540,10 @@ impl WarptileEngine {
             committed_seq: Some(self.committed.seq),
             active_callsets: pcounts.active_callsets,
             total_callsets: pcounts.total_callsets,
-            set_aside_callsets: count(
-                self.partitions
-                    .callsets
-                    .values()
-                    .filter(|c| c.status.is_set_aside() && c.location.is_some())
-                    .count(),
-            ),
+            set_aside_callsets: self
+                .partitions
+                .callsets
+                .count_if(|c| c.status.is_set_aside() && c.location.is_some()),
             sealed_packs: count(self.packs.descriptors().len()),
             open_pack_capsules: count(self.packs.open_capsule_count()),
             wal_entries: count(self.wal.len()),

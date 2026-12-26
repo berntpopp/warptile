@@ -248,6 +248,7 @@ impl WarptileEngine {
         self.collect_pages(&pages, out);
         // These refer to no objects.
         pages.cs.clear();
+        pages.callsets.clear();
         pages.subj.clear();
         pages.pack.retain(|_, key| !read.contains(key));
         pages.tile.retain(|_, key| !read.contains(key));
