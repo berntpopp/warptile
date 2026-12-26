@@ -21,6 +21,7 @@ use crate::frame::{
     MAGIC_KV_PARTITION_V1, MAX_CONCURRENT_IO, decode_json_frame, encode_json_frame,
     fresh_object_uid, map_as_vec, run_bounded, sha256_hex,
 };
+use crate::karyotype_block::KaryotypeBlock;
 use crate::kv::CatalogKvStore;
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, ManifestManager, PartitionPointers, StripeVectorRecord,
@@ -63,7 +64,7 @@ enum KvLoadedRecord {
     Cs(CsBucketPayload),
     Callsets(u64, Bytes),
     Pack(Vec<BlobPackDescriptor>),
-    Subj(SubjectStripeId, BTreeMap<LocalSubjectId, SexKaryotype>),
+    Subj(SubjectStripeId, KaryotypeBlock),
     Tile(SuperTileId, SuperTileDescriptor),
     Vec(SubjectStripeId, StripeVectorRecord),
     Ann(WindowId, AnnotationTableRef),
@@ -118,10 +119,10 @@ fn decode_pack_page(raw: &[u8]) -> Result<Vec<BlobPackDescriptor>, CoreError> {
     decode_packs(raw)
 }
 
-fn decode_subject_page(raw: &[u8]) -> Result<BTreeMap<LocalSubjectId, SexKaryotype>, CoreError> {
+fn decode_subject_page(raw: &[u8]) -> Result<KaryotypeBlock, CoreError> {
     if raw.starts_with(&MAGIC_KV_PARTITION_V1) {
         let p: SubjStripePayload = decode_json_frame(MAGIC_KV_PARTITION_V1, raw)?;
-        return Ok(p.entries);
+        return Ok(p.entries.into_iter().collect());
     }
     CoreError::reject_newer(MAGIC_KV_PARTITION_V2, raw)?;
     decode_karyotypes(raw)

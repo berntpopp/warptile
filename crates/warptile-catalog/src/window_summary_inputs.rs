@@ -119,7 +119,7 @@ pub(crate) fn inputs_digest(
         if sex_regions.is_some()
             && let Some(karyotypes) = ctx.partitions.stripe_karyotypes(stripe)
         {
-            for (local, &karyotype) in karyotypes {
+            for (local, karyotype) in karyotypes.iter() {
                 if known.contains(local.0) {
                     w.write_u16(local.0);
                     w.write_u8(karyotype_code(karyotype));

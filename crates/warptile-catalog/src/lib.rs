@@ -73,6 +73,7 @@ mod facts_runs;
 mod facts_star;
 pub mod frame;
 mod hidden_slots;
+mod karyotype_block;
 mod kept_facts;
 pub mod kv;
 mod kv_object_store;

@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 use warptile_core::{
-    BlobPackId, CallsetId, GlobalSubjectId, LocalSubjectId, SexKaryotype, SubjectStripeId,
-    SuperTileId, WindowId,
+    BlobPackId, CallsetId, GlobalSubjectId, SexKaryotype, SubjectStripeId, SuperTileId, WindowId,
 };
 
 use crate::blob_pack::BlobPackDescriptor;
 pub use crate::callset_table::CS_BUCKET_SHIFT;
 use crate::callset_table::CallsetTable;
+use crate::karyotype_block::KaryotypeBlock;
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, INGEST_RULES_VERSION, ManifestCounts, StripeStateRef,
     StripeVectorRecord, SuperTileDescriptor, WindowSummaryRef,
@@ -31,7 +31,7 @@ pub struct CatalogPartitions {
     /// Callset registry (`cs/`).
     pub callsets: CallsetTable,
     /// Per-stripe non-`Unknown` subject sex karyotypes (`subj/`).
-    pub karyotypes: BTreeMap<SubjectStripeId, Arc<BTreeMap<LocalSubjectId, SexKaryotype>>>,
+    pub karyotypes: BTreeMap<SubjectStripeId, Arc<KaryotypeBlock>>,
     /// Sealed `.blob` pack descriptors (`pack/`).
     pub blob_packs: BTreeMap<BlobPackId, BlobPackDescriptor>,
     /// Compacted `.wtl` Super-Tile descriptors (`tile/`).
@@ -146,14 +146,16 @@ impl CatalogPartitions {
         let local = subject.local_id();
         if karyotype == SexKaryotype::Unknown {
             if let Some(block) = self.karyotypes.get_mut(&stripe) {
-                Arc::make_mut(block).remove(&local);
+                if block.get(local) != karyotype {
+                    Arc::make_mut(block).set(local, karyotype);
+                }
                 if block.is_empty() {
                     self.karyotypes.remove(&stripe);
                 }
             }
         } else {
             let block = self.karyotypes.entry(stripe).or_default();
-            Arc::make_mut(block).insert(local, karyotype);
+            Arc::make_mut(block).set(local, karyotype);
         }
         dirty.subj_stripes.insert(stripe);
         dirty.touched_stripes.insert(stripe);
@@ -172,16 +174,12 @@ impl CatalogPartitions {
         };
         self.karyotypes
             .get(&stripe)
-            .and_then(|b| b.get(&subject.local_id()).copied())
-            .unwrap_or(SexKaryotype::Unknown)
+            .map_or(SexKaryotype::Unknown, |b| b.get(subject.local_id()))
     }
 
     /// Non-`Unknown` karyotype assignments in `stripe`.
     #[must_use]
-    pub fn stripe_karyotypes(
-        &self,
-        stripe: SubjectStripeId,
-    ) -> Option<&BTreeMap<LocalSubjectId, SexKaryotype>> {
+    pub fn stripe_karyotypes(&self, stripe: SubjectStripeId) -> Option<&KaryotypeBlock> {
         self.karyotypes.get(&stripe).map(Arc::as_ref)
     }
 

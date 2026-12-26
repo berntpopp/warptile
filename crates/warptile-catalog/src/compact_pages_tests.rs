@@ -1,3 +1,5 @@
+use warptile_core::LocalSubjectId;
+
 use super::*;
 use crate::manifest::INGEST_RULES_VERSION;
 
@@ -100,11 +102,11 @@ fn a_page_of_other_callsets_or_a_damaged_one_is_refused() {
 fn karyotypes_come_back() {
     let mut rng = fastrand::Rng::with_seed(4);
     for locals in [0, 1, 100, 65_536_u32] {
-        let mut known = BTreeMap::new();
+        let mut known = KaryotypeBlock::default();
         for local in 0..locals {
             if rng.u8(0..3) > 0 || local == 65_535 {
                 let karyotype = *rng.choice(&KARYOTYPES).unwrap();
-                known.insert(LocalSubjectId(u16::try_from(local).unwrap()), karyotype);
+                known.set(LocalSubjectId(u16::try_from(local).unwrap()), karyotype);
             }
         }
         let page = encode_karyotypes(&known).unwrap();

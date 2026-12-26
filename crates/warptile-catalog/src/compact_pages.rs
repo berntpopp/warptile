@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     BlobPackId, ByteLen, ByteOffset, CAPSULES_PER_BLOB_PACK, CallsetId, CoreError, GlobalSubjectId,
-    LocalSubjectId, ModalitySlot, PackSlot, PartitionKind, SexKaryotype,
+    ModalitySlot, PackSlot, PartitionKind, SexKaryotype,
 };
 
 use crate::blob_pack::{BlobPackDescriptor, BlobSlotEntry, CapsuleLocation};
 use crate::callset_table::{CALLSETS_PER_PAGE, CS_BUCKET_SHIFT, CallsetPage, CallsetTable, Run};
 use crate::frame::{decode_frame, encode_frame, len_u64, to_usize};
+use crate::karyotype_block::KaryotypeBlock;
 use crate::manifest::CallsetDescriptor;
 use crate::model::CallsetStatus;
 
@@ -268,7 +269,9 @@ pub(crate) fn decode_callsets(
     finish(r)
 }
 
-const KARYOTYPES: [SexKaryotype; 5] = [
+/// By code.
+const KARYOTYPES: [SexKaryotype; 6] = [
+    SexKaryotype::Unknown,
     SexKaryotype::XX,
     SexKaryotype::XY,
     SexKaryotype::XO,
@@ -277,46 +280,34 @@ const KARYOTYPES: [SexKaryotype; 5] = [
 ];
 
 /// Encodes the known karyotypes of a stripe, one byte per subject before compression.
-pub(crate) fn encode_karyotypes(
-    known: &BTreeMap<LocalSubjectId, SexKaryotype>,
-) -> Result<Vec<u8>, CoreError> {
+pub(crate) fn encode_karyotypes(known: &KaryotypeBlock) -> Result<Vec<u8>, CoreError> {
     let mut w = WireWriter::new();
     w.write_u8(KIND_KARYOTYPES);
-    let mut next = 0_u16;
-    let len = known.keys().next_back().map_or(0, |l| u64::from(l.0) + 1);
-    w.write_varint_u64(len);
-    for (local, karyotype) in known {
-        for _ in next..local.0 {
-            w.write_u8(0);
-        }
-        let code = (1_u8..).zip(KARYOTYPES).find(|(_, k)| k == karyotype);
+    let known = known.as_slice();
+    w.write_varint_u64(len_u64(known.len(), "karyotypes of a stripe")?);
+    for karyotype in known {
+        let code = (0_u8..).zip(KARYOTYPES).find(|(_, k)| k == karyotype);
         w.write_u8(code.map_or(0, |(code, _)| code));
-        next = local.0.saturating_add(1);
     }
     seal(&w)
 }
 
 /// Reads what [`encode_karyotypes`] wrote.
-pub(crate) fn decode_karyotypes(
-    bytes: &[u8],
-) -> Result<BTreeMap<LocalSubjectId, SexKaryotype>, CoreError> {
+pub(crate) fn decode_karyotypes(bytes: &[u8]) -> Result<KaryotypeBlock, CoreError> {
     let body = open(bytes)?;
     let r = &mut WireCursor::new(&body);
     expect_kind(r, KIND_KARYOTYPES)?;
     let len = to_usize(r.read_varint_u64()?, "karyotypes of a stripe")?;
-    let codes = r.read_slice(len)?;
-    finish(r)?;
-    let mut out = BTreeMap::new();
-    for (local, code) in codes.iter().enumerate() {
-        let Some(code) = usize::from(*code).checked_sub(1) else {
-            continue;
-        };
-        let karyotype = KARYOTYPES.get(code);
-        let karyotype = karyotype.ok_or_else(|| damaged("unknown karyotype"))?;
-        let local = u16::try_from(local).map_err(|_| damaged("subject outside of the stripe"))?;
-        out.insert(LocalSubjectId(local), *karyotype);
+    if len > usize::from(u16::MAX) + 1 {
+        return Err(damaged("subject outside of the stripe"));
     }
-    Ok(out)
+    let codes = r.read_slice(len)?.iter();
+    let known = codes.map(|code| KARYOTYPES.get(usize::from(*code)).copied());
+    let known: Option<Vec<SexKaryotype>> = known.collect();
+    finish(r)?;
+    Ok(KaryotypeBlock::new(
+        known.ok_or_else(|| damaged("unknown karyotype"))?,
+    ))
 }
 
 /// Encodes the descriptors of sealed packs.
