@@ -80,7 +80,8 @@ An allele can affect several genes. The expression is evaluated for each gene wi
 gene alone, and an allele is selected if it holds for any of them. So
 `gene == PKD1 and impact == HIGH` never joins `PKD1` with the impact on another gene. The output names
 the genes for which it held. An allele without genes is evaluated once with these fields missing.
-A text that the annotation states for the allele as such, such as `CLNSIG` of ClinVar's `INFO`, holds for
+This also holds for the numeric fields: `gene == PKHD1 and REVEL >= 0.5` looks at the score for `PKHD1` only.
+A number or text that the annotation states for the allele as such, such as `CLNSIG` of ClinVar's `INFO`, holds for
 each gene and also for an allele without genes; see `wann-layer-v1.md`.
 
 ## Missing values

@@ -7,19 +7,21 @@
 //! `docs/spec/wann-layer-v1.md`.
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use tracing::warn;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
+use crate::annotation_numbers::{NumberColumn, number_cell};
 use crate::annotation_text::{TextField, WindowText, share_dictionaries};
 use crate::layer_file::{self, Magic};
 use crate::store_meta_v2::PendingSite;
 use crate::store_sites::{RawBlock, SiteBlock, SiteFile};
 
-/// Versions 1 and 2. The second has text fields, and is written only for layers that have any.
+/// Versions 1 and 2. The second has text fields and numbers per gene, and is written only for layers
+/// that have either.
 const VERSIONS: [Magic; 2] = [
     Magic {
         file: *b"WANL\x01\x00\x00\x00",
@@ -144,6 +146,9 @@ pub struct LayerHeader {
     pub fields: Vec<String>,
     /// Text fields.
     pub text_fields: Vec<TextField>,
+    /// The numbers are the largest over the genes of an allele, as in all files of version 1. Those of
+    /// the single genes are not known.
+    pub has_united_numbers: bool,
 }
 
 /// Annotation of the sites of one window.
@@ -152,8 +157,8 @@ pub struct LayerWindow {
     pub sites: SiteBlock,
     /// Per site, `None` if the input did not have it.
     pub rows: Vec<Option<Vec<GeneEffect>>>,
-    /// `values[field][site]`; `NaN` where the input has no number.
-    pub values: Vec<Vec<f32>>,
+    /// The numeric fields.
+    pub numbers: Vec<NumberColumn>,
     /// The text fields.
     pub text: WindowText,
 }
@@ -178,8 +183,13 @@ impl LayerWindow {
             w.write_varint_u64(entry.gene.into());
             w.write_varint_u64(entry.effect.into());
         }
-        for value in self.values.iter().flatten() {
-            w.write_f32(*value);
+        for column in &self.numbers {
+            column.encode_largest(&mut w);
+        }
+        if header.version() > 0 {
+            for column in &self.numbers {
+                column.encode_exceptions(&self.rows, &mut w);
+            }
         }
         self.text.encode(&header.text_fields, &mut w);
         Ok(RawBlock {
@@ -215,11 +225,15 @@ impl LayerWindow {
             }
             rows.push(Some(row));
         }
-        let values = header
-            .fields
-            .iter()
-            .map(|_| (0..count).map(|_| cur.read_f32()).collect())
-            .collect::<Result<_, CoreError>>()?;
+        let numbers = header.fields.iter();
+        let mut numbers = numbers
+            .map(|_| NumberColumn::decode_largest(&mut cur, count))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        if header.version() > 0 {
+            for column in &mut numbers {
+                column.decode_exceptions(&rows, &mut cur)?;
+            }
+        }
         let text = WindowText::decode(&mut cur, &rows, &header.text_fields)?;
         if !cur.is_eof() {
             return Err(CoreError::Codec(
@@ -229,9 +243,16 @@ impl LayerWindow {
         Ok(Self {
             sites,
             rows,
-            values,
+            numbers,
             text,
         })
+    }
+
+    /// The number of `field` for an annotated `site` and the gene at position `gene` of its row, or
+    /// the largest of all its genes without `gene`. `NaN` if there is none.
+    pub fn number(&self, field: usize, site: usize, gene: Option<usize>) -> f32 {
+        let column = self.numbers.get(field);
+        column.map_or(f32::NAN, |c| c.get(site, gene))
     }
 
     /// For each site of `wanted`, its index among the sites of this window. Both lists ascend by
@@ -273,7 +294,7 @@ impl LayerHeader {
     }
 
     /// Appends the annotation of `site` of `window`: comma-separated per gene, then the numbers
-    /// and the text fields as [`WindowText::cell`] writes them.
+    /// and the text fields as [`number_cell`] and [`WindowText::cell`] write them.
     /// `NA` stands for an allele without annotation and for a missing number, `.` for an empty
     /// text. `entries` are the indices of the genes to name, if not all.
     pub fn push_columns(
@@ -316,12 +337,15 @@ impl LayerHeader {
             out.push_str(&cells.join(","));
         }
         for i in 0..self.fields.len() {
-            let value = window.zip(site).and_then(|(w, s)| w.values.get(i)?.get(s));
-            // Formatting into a `String` cannot fail.
-            let _ = match value.filter(|v| !v.is_nan()) {
-                Some(value) => write!(out, "\t{value}"),
-                None => write!(out, "\tNA"),
-            };
+            out.push('\t');
+            let column = window.and_then(|w| w.numbers.get(i));
+            match column.zip(site).zip(row) {
+                Some(((column, site), row)) => {
+                    let genes = (0..row.len()).filter(wanted);
+                    out.push_str(&number_cell(column, site, genes));
+                }
+                None => out.push_str("NA"),
+            }
         }
         for i in 0..self.text_fields.len() {
             out.push('\t');
@@ -370,7 +394,7 @@ impl AnnotationLayer {
         let Some((version, header, blocks)) = layer_file::open_any(&path, &VERSIONS)? else {
             return Ok(None);
         };
-        let header = LayerHeader::decode(&header, version > 0)?;
+        let header = LayerHeader::decode(&header, version)?;
         Ok(Some(Self { header, blocks }))
     }
 
@@ -380,6 +404,13 @@ impl AnnotationLayer {
     /// Same as [`Self::open`], and [`CoreError::NotFound`] with the known names.
     pub fn require(dir: &Path, name: &str) -> Result<Self, CoreError> {
         if let Some(layer) = Self::open(dir, name)? {
+            if layer.header.has_united_numbers {
+                warn!(
+                    "annotation {name:?} was imported by an older version: its numbers are the largest \
+                     over all genes of an allele, not those of each gene. Import it again to separate \
+                     them"
+                );
+            }
             return Ok(layer);
         }
         let known = layer_names(dir)?.join(", ");
@@ -432,6 +463,16 @@ impl AnnotationLayer {
 }
 
 impl LayerHeader {
+    /// Position in [`VERSIONS`] of the oldest version that can hold the layer.
+    const fn version(&self) -> usize {
+        let has_numbers_per_gene = !self.fields.is_empty() && !self.has_united_numbers;
+        if has_numbers_per_gene || !self.text_fields.is_empty() {
+            1
+        } else {
+            0
+        }
+    }
+
     fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let mut w = WireWriter::new();
         w.write_str_u32(&self.origin.to_string())?;
@@ -451,13 +492,13 @@ impl LayerHeader {
         for field in &self.fields {
             w.write_str_u32(field)?;
         }
-        if !self.text_fields.is_empty() {
+        if self.version() > 0 {
             TextField::encode_all(&self.text_fields, &mut w)?;
         }
         Ok(w.into_bytes())
     }
 
-    fn decode(bytes: &[u8], has_text: bool) -> Result<Self, CoreError> {
+    fn decode(bytes: &[u8], version: usize) -> Result<Self, CoreError> {
         let mut cur = WireCursor::new(bytes);
         let origin = serde_json::from_str(&cur.read_str_u32()?)
             .map_err(|e| CoreError::Codec(format!("annotation layer origin: {e}")))?;
@@ -483,7 +524,8 @@ impl LayerHeader {
         for _ in 0..cur.read_varint_u64()? {
             out.fields.push(cur.read_str_u32()?);
         }
-        if has_text {
+        out.has_united_numbers = version == 0 && !out.fields.is_empty();
+        if version > 0 {
             out.text_fields = TextField::decode_all(&mut cur)?;
             if !cur.is_eof() {
                 return Err(CoreError::Codec(
@@ -522,12 +564,8 @@ pub fn write_layer(
         .iter()
         .map(|(id, window)| window.encode(*id, header))
         .collect::<Result<Vec<_>, _>>()?;
-    let [without_text, with_text] = VERSIONS;
-    let version = if header.text_fields.is_empty() {
-        without_text
-    } else {
-        with_text
-    };
+    let [first, second] = VERSIONS;
+    let version = if header.version() == 0 { first } else { second };
     layer_file::write(&path, version, &header.encode()?, &blocks)
 }
 
@@ -539,12 +577,13 @@ pub fn share_texts(names: &[String], windows: &mut [(WindowId, LayerWindow)]) ->
 }
 
 /// Keeps the elements with a flag in `keep`.
-fn retain<T>(list: &mut Vec<T>, keep: &[bool]) {
+pub fn retain<T>(list: &mut Vec<T>, keep: &[bool]) {
     let mut flags = keep.iter();
     list.retain(|_| flags.next().copied().unwrap_or(true));
 }
 
-/// Removes the alleles in `gone` from every layer below `dir`, with the texts that only they have.
+/// Removes the alleles in `gone` from every layer below `dir`, with the numbers and texts that only they
+/// have.
 ///
 /// # Errors
 /// Returns read, decoding and write errors.
@@ -576,8 +615,8 @@ pub fn erase_alleles(dir: &Path, gone: &BTreeSet<AlleleUid>) -> Result<(), CoreE
                 let mut sites = window.sites.sites()?;
                 retain(&mut sites, keep);
                 retain(&mut window.rows, keep);
-                for column in &mut window.values {
-                    retain(column, keep);
+                for column in &mut window.numbers {
+                    column.retain(keep);
                 }
                 window.sites = SiteBlock::for_storage(&sites)?;
             }

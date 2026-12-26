@@ -4,8 +4,13 @@ A layer holds what an annotator (VEP, `SnpEff`, or a table) says about the allel
 one file, `warptile_meta/annotations/<name>.wann`, and refers to alleles only: importing again
 replaces the file and changes no genotype. A store can have any number of layers.
 
-Version 2 adds text fields. A layer without them is written as version 1, byte for byte as before, and
-both are read. A program that knows only version 1 refuses version 2 by its magic.
+Version 2 adds text fields and numbers per gene. A layer without numeric and text fields is written as
+version 1, byte for byte as before, and both are read. A program that knows only version 1 refuses
+version 2 by its magic.
+
+A numeric field of version 1 has only the largest number over all genes of an allele. Readers give it for
+each gene and warn, as it can be that of another gene; importing again separates them. Such a layer
+stays version 1 when alleles are erased from it.
 
 Integers are little-endian. `varint` is LEB128; `str` is a `u32` length and UTF-8 bytes.
 
@@ -46,8 +51,14 @@ are not empty and strictly ascend by their bytes, so a text is found by binary s
    `alleles.wmeta` version 3: the digest of the allele list, then positions and alleles.
 2. Per site a `varint`: 0 if the input did not have the allele, otherwise 1 + the number of genes.
 3. Per gene of each annotated site, two `varint`: index of the gene and index of the effect.
-4. Per numeric column, one `f32` per site; NaN if there is no number. A missing number is never zero.
-5. Version 2 only, per text field:
+4. Per numeric column, one `f32` per site: the largest number of the allele over all its genes, or NaN if
+   there is none. A missing number is never zero.
+5. Version 2 only, per numeric column, the genes of part 3 whose number is not that of part 4:
+   1. `varint` count;
+   2. one `varint` per gene: how many genes of part 3 lie between it and the previous one of this list, or
+      before it for the first;
+   3. one `f32` per gene, smaller than that of part 4, or NaN if this gene has no number.
+6. Version 2 only, per text field:
    1. the dictionary of the block, if the header does not have it;
    2. one `varint` per slot: the number of its values;
    3. the values of all slots, each a `varint` index into the dictionary, strictly ascending within a slot.
@@ -58,7 +69,7 @@ are not empty and strictly ascend by their bytes, so a text is found by binary s
 Because a block repeats the sites, a layer stays valid when later samples add alleles: a reader
 compares the digest with that of the current site list and, if they differ, matches position, `REF`
 and `ALT`. Alleles added since have no annotation until the next import. Erasing a subject removes the
-alleles that only this subject carried from every layer, with their texts and all dictionary entries
+alleles that only this subject carried from every layer, with their numbers, texts and all dictionary entries
 that no other allele uses.
 
 ## Matching
@@ -71,7 +82,17 @@ base) and matched by contig, position, `REF` and `ALT`. An effect belongs to one
 - `ANN`: by the allele name of `SnpEff`, which is the `ALT` text.
 
 Transcripts of the same gene are united: highest impact, highest confidence, all terms. Numbers that
-differ between transcripts or records give the largest.
+differ between transcripts or records of a gene, or that one cell joins by `&`, give the largest.
+
+## Numeric fields
+
+Numbers belong to an allele or to an allele and gene in the same way as texts (see below): those of `CSQ`,
+`ANN` and tables that name genes to the gene of their entry, also if the entry has no gene, and those of
+`INFO` and of other tables to the allele, for each of its genes. A gene has the larger of the two, and no
+number if neither exists, whatever its neighbours have.
+
+Most numbers are the same for all genes of an allele, so a column stays one array per window, and only the
+genes that differ are listed beside it. A column in which none does takes one byte more per window.
 
 ## Text fields
 
@@ -119,7 +140,9 @@ of values is an error. With `Number=1` or another fixed number, all alleles of t
 `Number=.` or `G`, this holds for records with one alternate allele and for single values; a list at a record
 with several alternate alleles is an error, as it does not say which allele each value is about.
 
-**Tables.** `query --mode summary` writes a text field as one column. Values are sorted and separated by
-`,`, genes by `;` in the order of `GENE`. If all genes have the same values, they are written once. `NA` stands
+**Tables.** `query --mode summary` writes a field as one column. A number is written once if all genes have
+the same, and otherwise one per gene, separated by `;` in the order of `GENE`, with `NA` for none. In a text
+field, values are sorted and separated by
+`,`, genes in the same way. If all genes have the same values, they are written once. `NA` stands
 for no value. In a value, `%`, `,`, `;` and control characters are written as `%` and two hexadecimal digits
 per byte, and the value `NA` as `%4EA`.

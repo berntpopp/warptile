@@ -277,6 +277,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
             "origin": layer.header.origin,
             "genes": layer.header.genes.len(),
             "fields": layer.header.fields,
+            "numbers_per_gene": !layer.header.has_united_numbers,
             "text_fields": layer.header.text_fields.iter().map(describe_text).collect::<Vec<_>>(),
             "alleles": layer.windows().map(|(_, sites)| sites).sum::<usize>(),
         }));

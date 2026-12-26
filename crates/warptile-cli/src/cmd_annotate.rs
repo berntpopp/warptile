@@ -20,6 +20,7 @@ use crate::annotation_input::{
 use crate::annotation_layer::{
     Effect, GeneEffect, LayerHeader, LayerWindow, find_site, share_texts, write_layer,
 };
+use crate::annotation_numbers::NumberDraft;
 use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
 use crate::store_lock::acquire_write_lock;
@@ -126,6 +127,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         effects: input.effects.values,
         fields: args.fields.clone(),
         text_fields: share_texts(&args.text_fields, &mut windows),
+        has_united_numbers: false,
     };
     let bytes = write_layer(&dir, &args.name, &header, &windows)?;
     Ok(json!({
@@ -191,8 +193,14 @@ struct Join<'a> {
     total_sites: usize,
     /// Number of numeric and of text fields.
     n_fields: [usize; 2],
-    /// Windows with annotated sites, whose text is separate until all is read.
-    windows: BTreeMap<WindowId, (LayerWindow, Vec<TextDraft>)>,
+    /// Windows with annotated sites.
+    windows: BTreeMap<WindowId, (LayerWindow, Drafts)>,
+}
+
+/// Fields of a window, which are separate until all genes of its sites are known.
+struct Drafts {
+    numbers: Vec<NumberDraft>,
+    texts: Vec<TextDraft>,
 }
 
 impl<'a> Join<'a> {
@@ -244,20 +252,26 @@ impl<'a> Join<'a> {
                 }
                 let count = sites.count();
                 let [n_numbers, n_texts] = self.n_fields;
-                let (window, texts) = self.windows.entry(id).or_insert_with(|| {
+                let (window, drafts) = self.windows.entry(id).or_insert_with(|| {
                     let window = LayerWindow {
                         sites,
                         rows: vec![None; count],
-                        values: vec![vec![f32::NAN; count]; n_numbers],
+                        numbers: Vec::new(),
                         text: WindowText::default(),
                     };
+                    let numbers = std::iter::repeat_with(NumberDraft::default);
                     let texts = std::iter::repeat_with(TextDraft::default);
-                    (window, texts.take(n_texts).collect())
+                    let drafts = Drafts {
+                        numbers: numbers.take(n_numbers).collect(),
+                        texts: texts.take(n_texts).collect(),
+                    };
+                    (window, drafts)
                 });
                 for (site, allele) in found {
+                    add_numbers(&mut drafts.numbers, window, site, allele);
                     set(window, site, allele, &mut input.effects)?;
                     for text in &allele.texts {
-                        if let Some(draft) = texts.get_mut(text.field) {
+                        if let Some(draft) = drafts.texts.get_mut(text.field) {
                             draft.add(site, text.gene, Arc::clone(&text.value))?;
                         }
                     }
@@ -273,26 +287,42 @@ impl<'a> Join<'a> {
             sites: self.total_sites,
             annotated: rows.flatten().count(),
         };
-        let windows = self.windows.into_iter().map(|(id, (mut window, texts))| {
-            window.text = WindowText::build(&window.rows, texts)?;
+        let windows = self.windows.into_iter().map(|(id, (mut window, drafts))| {
+            let numbers = drafts.numbers.into_iter();
+            window.numbers = numbers.map(|n| n.build(&window.rows)).collect();
+            window.text = WindowText::build(&window.rows, drafts.texts)?;
             Ok((id, window))
         });
         Ok((windows.collect::<Result<_, CoreError>>()?, totals))
     }
 }
 
-/// Adds what `allele` says to `site` of `window`.
+/// Adds the numbers of `allele` to `site` of `window`, whose row does not have its genes yet.
+fn add_numbers(
+    drafts: &mut [NumberDraft],
+    window: &LayerWindow,
+    site: usize,
+    allele: &AnnotatedAllele,
+) {
+    let n_fields = drafts.len();
+    let known = window.rows.get(site).and_then(Option::as_deref);
+    for (field, draft) in drafts.iter_mut().enumerate() {
+        let mut numbers = allele.numbers.iter().skip(field).step_by(n_fields).copied();
+        let of_allele = numbers.next().unwrap_or(f32::NAN);
+        let genes = allele.effects.iter().map(|e| e.gene);
+        let of_genes: Vec<(u32, f32)> = genes.zip(numbers).collect();
+        let sites = [site, window.rows.len()];
+        draft.add(sites, of_allele, &of_genes, known.unwrap_or_default());
+    }
+}
+
+/// Adds the effects of `allele` to `site` of `window`.
 fn set(
     window: &mut LayerWindow,
     site: usize,
     allele: &AnnotatedAllele,
     effects: &mut Interner<Effect>,
 ) -> Result<(), CoreError> {
-    for (column, value) in window.values.iter_mut().zip(&allele.values) {
-        if let Some(cell) = column.get_mut(site) {
-            *cell = cell.max(*value);
-        }
-    }
     let Some(row) = window.rows.get_mut(site) else {
         return Ok(());
     };

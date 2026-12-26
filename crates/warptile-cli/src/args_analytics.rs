@@ -155,7 +155,7 @@ pub struct GeneTestArgs {
     #[arg(long, value_delimiter = ',', default_value = "0.01")]
     pub max_af: Vec<f64>,
     /// Leave out alleles whose number in this annotation field is larger, as `FIELD=LIMIT`, such as
-    /// `gnomADe_AF=0.001`. Alleles without a number count as rare.
+    /// `gnomADe_AF=0.001`. Alleles without a number for the gene count as rare.
     #[arg(long, value_name = "FIELD=LIMIT", value_delimiter = ',')]
     pub rare_in: Vec<String>,
     /// Leave out alleles for which a smaller part of the subjects, with `--case-control` of the cases

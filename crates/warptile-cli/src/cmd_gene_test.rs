@@ -229,12 +229,8 @@ impl Selection<'_> {
         let mut out = Vec::new();
         let labels = window.sites.labels()?;
         for (site, (label, row)) in labels.iter().zip(&window.rows).enumerate() {
-            let value = |field: usize| {
-                let cell = window.values.get(field).and_then(|c| c.get(site));
-                cell.copied().unwrap_or(f32::NAN)
-            };
             let mut uid = None;
-            for entry in row.iter().flatten() {
+            for (position, entry) in row.iter().flatten().enumerate() {
                 let wanted = self.genes.as_ref().is_none_or(|g| g.contains(&entry.gene));
                 let (Some(gene), Some(effect)) = layer.header.resolve(*entry) else {
                     continue;
@@ -242,6 +238,7 @@ impl Selection<'_> {
                 if !wanted || gene.symbol.is_empty() {
                     continue;
                 }
+                let value = |field| window.number(field, site, Some(position));
                 let masks = self.masks.iter().zip(0_u32..);
                 let masks = masks.filter(|(mask, _)| mask.admits(effect, value));
                 let masks = masks.fold(0_u64, |bits, (_, i)| bits | 1_u64 << i);
