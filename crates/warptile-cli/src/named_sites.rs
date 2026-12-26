@@ -56,7 +56,7 @@ impl AsidePlan {
     /// # Errors
     /// Returns write errors.
     pub fn save_lists(&self, meta: &StoreMeta) -> Result<(), CoreError> {
-        let lists = meta.site_lists();
+        let lists = meta.name_lists();
         self.lists
             .iter()
             .try_for_each(|list| lists.save(Some(list)))
@@ -128,9 +128,9 @@ impl<'a> Known<'a> {
             .into_iter()
             .filter_map(|(id, import)| Some((id, import.sha256?)))
             .collect();
-        let mut read = Lists::new(engine, meta.site_lists());
+        let mut read = Lists::new(engine, meta.name_lists());
         let mut lists = Vec::new();
-        for (id, bytes) in meta.site_lists().read_all()? {
+        for (id, bytes) in meta.name_lists().read_all()? {
             let list = SiteList::open(&bytes)?;
             let mut sha256 = None;
             for callset in list.callsets().iter().filter(|c| has_capsule(engine, **c)) {
@@ -395,7 +395,7 @@ fn add_file_lists(
     former: &[CallsetId],
 ) -> Result<(), CoreError> {
     let (engine, meta) = (known.engine, known.meta);
-    let mut next_id = meta.site_lists().next_id()?;
+    let mut next_id = meta.name_lists().next_id()?;
     let files = former.iter().filter(|id| known.list_of(**id).is_none());
     let files: BTreeSet<String> = files
         .filter_map(|id| known.files.get(id).cloned())
@@ -507,7 +507,7 @@ pub async fn named_for_certain(
 /// # Errors
 /// Returns read and removal errors.
 async fn remove_orphaned_lists(engine: &WarptileEngine, meta: &StoreMeta) -> Result<(), CoreError> {
-    let lists: SiteLists = meta.site_lists();
+    let lists: SiteLists = meta.name_lists();
     let all: Vec<u64> = lists.read_all()?.into_iter().map(|(id, _)| id).collect();
     if all.is_empty() {
         return Ok(());

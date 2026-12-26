@@ -88,6 +88,124 @@ fn count(store: &Store, magic: &[u8]) -> usize {
     files.values().map(found).sum()
 }
 
+/// The `VCF` `text` with `AD`, which the first sample lacks in some lines.
+fn with_reads(state: &mut u64, text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut f: Vec<String> = line.split('\t').map(str::to_owned).collect();
+        if line.starts_with("#CHROM") {
+            out += "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n";
+        } else if !line.starts_with('#') {
+            f[8] += ":AD";
+            let alts = f[4].split(',').count();
+            for (nth, cell) in f.iter_mut().skip(9).enumerate() {
+                if nth == 0 && next(state, 5) == 0 {
+                    *cell += ":.";
+                    continue;
+                }
+                let depths = (0..=alts).map(|_| [0, 0, 1, 2, 30][next(state, 5)].to_string());
+                *cell = format!("{cell}:{}", depths.collect::<Vec<_>>().join(","));
+            }
+        }
+        out += &f.join("\t");
+        out.push('\n');
+    }
+    out
+}
+
+/// Filters on the reads of calls without the allele.
+const READS: [&str; 6] = [
+    "any(everyone, noncarrier and ad >= 2)",
+    "any(everyone, noncarrier and ab >= 0.1)",
+    "any(everyone, noncarrier and dp >= 100 and ad == 30)",
+    "none(everyone, carrier or ad >= 2)",
+    "any(\"ann\", noncarrier and ad < 2)",
+    "any(\"cas\", carrier) and all(\"bob\", noncarrier and ad < 2)",
+];
+
+/// The result of each of [`READS`].
+fn reads(store: &Store) -> Vec<String> {
+    let path = store.path("reads");
+    let ask = |text: &&str| {
+        store.run("query", &["--where", text, "--out", &path]);
+        fs::read_to_string(&path).unwrap()
+    };
+    READS.iter().map(ask).collect()
+}
+
+/// Filters on the reads of calls without the allele need witnesses and the site list of a bulk load.
+/// Both answer as before when a version is the current one again.
+#[test]
+fn versions_answer_filters_on_reads() {
+    let mut state = 77;
+    for bulk in [true, false] {
+        let files: Vec<String> = (0..2)
+            .map(|_| {
+                let text = vcf(&mut state, &SAMPLES);
+                with_reads(&mut state, &text)
+            })
+            .collect();
+        let mode = ["--profile", "locus-bcf", "--bulk-load"];
+        let mode = &mode[..if bulk { 3 } else { 2 }];
+        let store = Store::init(&["--plaintext"]);
+        let first = store.write("first.vcf", &files[0]);
+        store.run("ingest", &[&["--input", &first], mode].concat());
+        let before = reads(&store);
+        let rows: Vec<usize> = before.iter().map(|r| r.lines().count()).collect();
+        assert!(rows[0] > 5 && rows[2] > 1, "{rows:?}");
+        assert_eq!(rows[4] > 1 && rows[5] > 1, bulk, "{rows:?}");
+
+        let second = store.write("second.vcf", &files[1]);
+        store.run("ingest", &["--input", &second, "--make-current"]);
+        let alone = fresh(&["--plaintext"], "locus-bcf", &[&files[1]]);
+        assert_same(&reads(&store), &reads(&alone), &format!("{bulk} new"));
+        // One person after the other, with the same answers as two loads of their own files.
+        store.run("callsets", &["--use", "1"]);
+        let mixed = Store::init(&["--plaintext"]);
+        for (person, file, mode) in [(1, 0, mode), (2, 1, &mode[..2]), (3, 1, &mode[..2])] {
+            let text = one_sample(&files[file], person - 1);
+            let input = mixed.write(&format!("{person}.vcf"), &text);
+            let person = person.to_string();
+            let args = ["--input", &input, "--subject-id", &person];
+            mixed.run("ingest", &[&args, mode].concat());
+        }
+        assert_same(&reads(&store), &reads(&mixed), &format!("{bulk} mixed"));
+        store.run("callsets", &["--use", "2"]);
+        store.run("compact", &["--force"]);
+        store.run("callsets", &["--use", "3"]);
+        assert_same(&reads(&store), &before, &format!("{bulk} back"));
+    }
+}
+
+/// An interrupted bulk load leaves a site list behind, whose callset numbers are used again.
+#[test]
+fn a_list_of_an_interrupted_load_says_nothing_about_the_next_file() {
+    let mut state = 5;
+    let text = vcf(&mut state, &SAMPLES);
+    let [first, second] = std::array::from_fn(|_| with_reads(&mut state, &text));
+    let empty = Store::init(&["--plaintext"]);
+    let first = empty.write("first.vcf", &first);
+    let second_file = empty.write("second.vcf", &second);
+    let load = ["--input", &first, "--profile", "locus-bcf", "--bulk-load"];
+    let want = reads(&fresh(&["--plaintext"], "locus-bcf", &[&second]));
+    let mut left_behind = 0;
+    for point in 1.. {
+        let store = empty.duplicate();
+        if !store.crash("ingest", &load, point) {
+            break;
+        }
+        let files = files_below(Path::new(&store.path("store")));
+        let has_list = files.keys().any(|path| path.contains("/site_lists/"));
+        if has_list && store.run("inspect", &[])["total_callsets"] == 0 {
+            left_behind += 1;
+            let args = ["--input", &second_file, "--profile", "locus-bcf"];
+            store.run("ingest", &args);
+            assert_same(&reads(&store), &want, &format!("point {point}"));
+        }
+    }
+    assert!(left_behind > 0);
+}
+
 /// Persons change between three files one by one, in any order. The store always answers like a new
 /// one that read the current file of each person.
 #[test]

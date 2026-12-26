@@ -61,7 +61,9 @@ pub use rgfa::{
     RgfaWalk, SnarlSite, ingest_gaf_reader, ingest_gaf_walks, novel_assembly_record,
     parse_gaf_line, parse_gaf_path,
 };
-pub use site_list::{ListedSite, MAGIC_SITE_LIST_V1, SiteList, SiteListBuilder};
+pub use site_list::{
+    AlleleReads, ListedSite, MAGIC_SITE_LIST_V1, SiteList, SiteListBuilder, SiteReads,
+};
 pub use stored_callset::{ContigCalls, ListedPositions, StoredCall, StoredCallset};
 pub use vcf_export::{
     AdPlMode, CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,

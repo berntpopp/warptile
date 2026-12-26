@@ -1,6 +1,7 @@
 //! Conditions on genotypes and the samples they count.
 
 use super::*;
+use warptile_capsule::{CallReads, ReadCount, ReadShare};
 
 fn condition(text: &str) -> GenotypeCondition {
     let filter = compile(&format!("any(everyone, {text})"));
@@ -102,7 +103,13 @@ fn equal_tests_are_counted_once() {
 
 #[test]
 fn counts_decide_what_they_leave_open() {
-    let count = |holds, with_locus| [SampleCount { holds, with_locus }];
+    let count = |holds, with_locus| {
+        [SampleCount {
+            holds,
+            with_locus,
+            open: 0,
+        }]
+    };
     let site = Site::new();
     let truth = |text: &str, counts: Option<[SampleCount; 1]>| {
         let counts = counts.as_ref().map(<[SampleCount; 1]>::as_slice);
@@ -156,4 +163,239 @@ fn groups_come_from_attributes() {
     assert_eq!(names("batch not in (x, 4)"), ["P1", "P2", "6"]);
     assert_eq!(names("40 <= age < 60"), ["P1", "P2"]);
     assert_eq!(names("age < 40"), ["P5"]);
+}
+
+fn reads(depth: Option<u32>, allele: Option<u32>) -> CallReads {
+    CallReads::of_counts(depth, allele)
+}
+
+/// Truth for a heterozygote with `gq` 30.
+fn het_with(condition: &GenotypeCondition, reads: &CallReads) -> Outcomes {
+    let (gq, pass) = (Some(30), true);
+    match condition.verdict(Genotype::Het { gq, pass }, None) {
+        Verdict::Fails => Outcomes::FALSE,
+        Verdict::Holds => Outcomes::TRUE,
+        Verdict::Open(case) => condition.with_reads(case, reads),
+    }
+}
+
+#[test]
+fn reads_are_only_asked_where_the_tiles_leave_it_open() {
+    let good = condition("het and gq >= 20 and dp >= 10 or hom");
+    assert!(good.uses_reads() && good.uses_gq());
+    let verdict = |genotype| good.verdict(genotype, None);
+    let (gq, pass) = (Some(20), false);
+    assert!(matches!(
+        verdict(Genotype::Het { gq, pass }),
+        Verdict::Open(_)
+    ));
+    assert_eq!(verdict(Genotype::Hom { gq, pass }), Verdict::Holds);
+    let gq = Some(19);
+    assert_eq!(verdict(Genotype::Het { gq, pass }), Verdict::Fails);
+    assert_eq!(verdict(Genotype::NonCarrier), Verdict::Fails);
+    assert!(!condition("carrier and (dp >= 10 and het and hom)").uses_reads());
+}
+
+#[test]
+fn comparisons_of_reads_follow_kleene() {
+    let (t, f, u) = (Outcomes::TRUE, Outcomes::FALSE, Outcomes::UNKNOWN);
+    for (text, dp, ad, expected) in [
+        ("dp >= 10", Some(10), None, t),
+        ("dp < 10", Some(10), None, f),
+        ("not (dp < 10)", None, Some(4), u),
+        ("missing(dp)", None, Some(4), t),
+        ("rare(dp, 10)", None, None, t),
+        ("5 <= ad < 8", Some(3), Some(7), t),
+        ("ad != 7", Some(3), Some(7), f),
+        ("ab == 0.25", Some(20), Some(5), t),
+        ("ab == 1", Some(3), Some(7), t),
+        ("ab >= 0", Some(0), Some(0), u),
+        ("missing(ab)", Some(0), Some(0), t),
+        ("missing(ad)", Some(0), Some(0), f),
+        ("(ab > 0.1 or dp >= 5)", Some(9), None, t),
+        ("(ab > 0.1 or dp >= 5)", Some(4), None, u),
+        ("(ab > 0.1 and dp >= 5)", Some(4), None, f),
+        ("not (ab > 0.1 or gq < 20)", Some(100), Some(3), t),
+    ] {
+        let condition = condition(&format!("carrier and {text}"));
+        let found = het_with(&condition, &reads(dp, ad));
+        assert_eq!(found, expected, "{text} for DP {dp:?} and AD {ad:?}");
+    }
+}
+
+#[test]
+fn a_lower_bound_decides_what_it_can() {
+    let (t, f, u) = (Outcomes::TRUE, Outcomes::FALSE, Outcomes::UNKNOWN);
+    // At least 100 reads of the allele, a fifth of all.
+    let known = CallReads {
+        depth: Some(ReadCount::AtLeast(255)),
+        allele: Some(ReadCount::AtLeast(100)),
+        share: Some(ReadShare::Rounded(13_107)),
+    };
+    for (text, expected) in [
+        ("ad >= 100", t),
+        ("ad > 99", t),
+        ("ad > 100", u),
+        ("ad < 100", f),
+        ("ad <= 100", u),
+        ("ad <= 99", f),
+        ("ad == 100", u),
+        ("ad == 99", f),
+        ("ad != 99", t),
+        ("ab == 0.2", t),
+        ("ab > 0.2", f),
+        ("ab < 0.20002", t),
+        ("missing(ad)", f),
+    ] {
+        let condition = condition(&format!("carrier and {text}"));
+        assert_eq!(het_with(&condition, &known), expected, "{text}");
+    }
+}
+
+#[test]
+fn stores_refuse_what_they_cannot_say_about_reads() {
+    let store = Store::new();
+    let message = |reads, text: &str| {
+        let schema = Schema {
+            reads,
+            ..store.schema()
+        };
+        let text = format!("any(everyone, carrier and {text})");
+        let result = compile_with(&text, &schema);
+        result.map_or_else(|err| err.to_string(), |_| String::new())
+    };
+    let nothing = StoredReads::Nothing("locus-gt");
+    for text in ["dp >= 10", "missing(ad)", "0.2 <= ab <= 0.8"] {
+        for name in ["locus-gt", "clinical-dual", "biobank-dual"] {
+            assert!(message(nothing, text).contains(name), "{text}");
+        }
+        assert_eq!(message(StoredReads::Rounded, text), "");
+    }
+    for text in [
+        "dp >= 255",
+        "dp < 255",
+        "dp <= 254",
+        "dp == 254",
+        "dp > 254",
+    ] {
+        assert_eq!(message(StoredReads::Rounded, text), "", "{text}");
+    }
+    for text in [
+        "dp >= 256",
+        "dp > 255",
+        "dp == 255",
+        "dp <= 255",
+        "dp < 256",
+    ] {
+        assert_eq!(message(StoredReads::Exact, text), "", "{text}");
+        let refused = message(StoredReads::Rounded, text);
+        assert!(refused.contains("clinical-dual"), "{text}: {refused}");
+    }
+}
+
+#[test]
+fn open_samples_leave_a_count_open_only_if_they_can_change_it() {
+    let count = |holds, open| {
+        [SampleCount {
+            holds,
+            with_locus: 10,
+            open,
+        }]
+    };
+    let site = Site::new();
+    let both = Outcomes::TRUE_OR_FALSE;
+    for (text, holds, open, expected) in [
+        ("any(everyone, G)", 0, 1, both),
+        ("any(everyone, G)", 1, 3, Outcomes::TRUE),
+        ("none(everyone, G)", 1, 3, Outcomes::FALSE),
+        ("count(everyone, G) >= 5", 1, 3, Outcomes::FALSE),
+        ("count(everyone, G) >= 5", 1, 4, both),
+        ("count(everyone, G) == 3", 1, 5, both),
+        ("count(everyone, G) == 3", 4, 5, Outcomes::FALSE),
+        ("count(everyone, G) != 9", 4, 4, Outcomes::TRUE),
+        ("all(everyone, G)", 8, 1, Outcomes::FALSE),
+        ("all(everyone, G)", 8, 2, both),
+        ("frac(everyone, G) > 0.5", 2, 3, Outcomes::FALSE),
+        ("frac(everyone, G) > 0.5", 2, 4, both),
+    ] {
+        let filter = compile(&text.replace('G', "het and dp >= 10"));
+        let counts = count(holds, open);
+        let found = filter.evaluate(&site, None, Some(&counts));
+        // More than one truth may be listed, but never the final one left out.
+        assert_eq!(found, expected, "{text} with {holds} and {open} open");
+    }
+}
+
+#[test]
+fn few_reads_decide_what_they_can() {
+    let (t, f, u) = (Outcomes::TRUE, Outcomes::FALSE, Outcomes::UNKNOWN);
+    // Truth if nothing is known, for fewer than 2 reads, and if they are also less than 3 % of all.
+    for (text, nothing, few, share) in [
+        ("ad >= 2", u, f, f),
+        ("ad > 1", u, f, f),
+        ("ad < 2", u, t, t),
+        ("ad <= 1", u, t, t),
+        ("ad >= 1", u, u, u),
+        ("ad == 0", u, u, u),
+        ("ad >= 0", u, t, t),
+        ("ad == 5", u, f, f),
+        ("ad != 5", u, t, t),
+        ("dp >= 10", u, u, u),
+        ("missing(ad)", u, f, f),
+        ("missing(dp)", u, u, f),
+        ("missing(ab)", u, u, f),
+        ("rare(ad, 2)", u, t, t),
+        ("ab >= 0.03", u, u, f),
+        ("ab < 0.03", u, u, t),
+        ("ab <= 0.03", u, u, t),
+        ("ab >= 0.05", u, u, f),
+        ("ab >= 0.02", u, u, u),
+        ("ab < 0.02", u, u, u),
+        ("ab >= 0", u, u, t),
+        ("ab > 0", u, u, u),
+        ("ab == 0.5", u, u, f),
+        ("ad >= 2 and dp >= 10", u, f, f),
+        ("(ad < 2 or dp >= 10)", u, t, t),
+        ("not (ad >= 2 or ab >= 0.03)", u, u, t),
+    ] {
+        let condition = condition(&format!("noncarrier and {text}"));
+        let truth = |genotype| match condition.verdict(genotype, None) {
+            Verdict::Fails => f,
+            Verdict::Holds => t,
+            Verdict::Open(_) => u,
+        };
+        let few_reads = |share| truth(Genotype::FewReads { share });
+        let found = (
+            truth(Genotype::NonCarrier),
+            few_reads(false),
+            few_reads(true),
+        );
+        assert_eq!(found, (nothing, few, share), "{text}");
+        assert!(condition.uses_reads_of_others() && !condition.uses_reads_of_carriers());
+    }
+    // The reads of a missing genotype are not known, but nothing is open.
+    let condition = condition("ad >= 2");
+    assert_eq!(condition.verdict(Genotype::NoCall, None), Verdict::Fails);
+}
+
+#[test]
+fn stores_with_witnesses_only_refuse_the_reads_of_carriers() {
+    let store = Store::new();
+    let schema = Schema {
+        reads: StoredReads::Witnesses("locus-bcf"),
+        ..store.schema()
+    };
+    for text in [
+        "carrier or ad >= 2",
+        "noncarrier and ab < 0.03",
+        "not carrier and dp >= 10",
+    ] {
+        let text = format!("any(everyone, {text})");
+        assert!(compile_with(&text, &schema).is_ok(), "{text}");
+    }
+    for text in ["ad >= 2", "het and dp >= 10", "hom or ad >= 2"] {
+        let text = format!("any(everyone, {text})");
+        let message = compile_with(&text, &schema).unwrap_err().to_string();
+        assert!(message.contains("locus-bcf"), "{text}: {message}");
+    }
 }

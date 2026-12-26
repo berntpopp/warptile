@@ -28,8 +28,9 @@ pub struct StreamingBulkConfig {
     /// Applies to germline autosomal data in profiles without capsules. Defaults to `false`.
     pub columnar: bool,
     /// Identifier for a shared list of the file's lines ([`StreamingBulkOutput::site_list`]).
-    /// Capsules then hold the exact genotype of their sample at every line. Has no effect in
-    /// profiles without capsules. Defaults to `None`.
+    /// Capsules then hold the exact genotype of their sample at every line. In the profile
+    /// `locus-bcf`, the list only tells which genotypes have reads, and `locus-gt` has none.
+    /// Defaults to `None`.
     pub site_list: Option<u64>,
 }
 

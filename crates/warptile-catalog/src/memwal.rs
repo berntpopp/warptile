@@ -18,7 +18,7 @@ use warptile_core::{
 
 use crate::blob_pack::{BlobPackDescriptor, CapsuleLocation};
 pub use crate::catalog_meta::CatalogMetaChange;
-use crate::engine_capsules::CapsuleAttachment;
+use crate::engine_slot_capsules::CapsuleAttachment;
 use crate::facts::{OwnFact, PhaseFact, SlotKind};
 pub use crate::memwal_segment::{decode_segment, encode_segment, fresh_segment_key};
 

@@ -198,6 +198,15 @@ impl<'a> WindowScan<'a> {
         stripes.try_for_each(|stripe| stripe.scan.load_exact_quality())
     }
 
+    /// Loads what [`StripeScan::load_witnesses`] does for every stripe.
+    ///
+    /// # Errors
+    /// Returns storage or decoding errors.
+    pub(crate) fn load_witnesses(&mut self) -> Result<(), CoreError> {
+        let mut stripes = self.stripes.iter_mut();
+        stripes.try_for_each(|stripe| stripe.scan.load_witnesses())
+    }
+
     /// Stripes that take part in the scan.
     pub(crate) fn stripe_ids(&self) -> BTreeSet<SubjectStripeId> {
         self.stripes.iter().map(|s| s.scan.stripe).collect()

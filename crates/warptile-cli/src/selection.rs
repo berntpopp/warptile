@@ -2,32 +2,41 @@
 //!
 //! [`Selection::new`] resolves the names in the expression, and [`Selection::select`] evaluates it
 //! for one window: with the sites, their annotation and the stored counts first, and with genotypes
-//! only for alleles that these leave undecided.
+//! only for alleles that these leave undecided. If it asks for the reads of calls, most of which
+//! are only in the capsules, [`Selection::prepare`] reads them for all windows beforehand.
 
 mod alleles;
 mod groups;
+mod other_reads;
+mod reads;
 mod window;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde_json::json;
 use tracing::warn;
 use warptile_catalog::{GroupPlan, GroupTest, WarptileEngine};
-use warptile_core::{CoreError, WINDOW_SIZE_BP, WindowId};
+use warptile_core::{CoreError, GlobalSubjectId, StorageProfile, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 
 pub use self::alleles::SelectedAlleles;
 use self::groups::Groups;
+pub use self::reads::Scope;
+use self::reads::SettledCounts;
 pub use self::window::WindowInput;
 use crate::annotation_layer::{AnnotationLayer, LayerHeader};
+use crate::annotation_source::warn_if_outdated;
 use crate::annotation_text::TextField;
 use crate::args::technology_name;
 use crate::args_filter::FilterArgs;
 use crate::filter::{
-    AnnotationSchema, Filter, Region, Schema, Source, Sources, parse_definition, parse_definitions,
+    AnnotationSchema, Filter, Region, Schema, Source, Sources, StoredReads, parse_definition,
+    parse_definitions,
 };
 use crate::region_set::{RegionSet, set_names};
+use crate::site_lists::SiteLists;
 use crate::store_meta::StoreMeta;
 use crate::subject_table::SEX;
 
@@ -47,14 +56,48 @@ pub struct Selection {
     regions: Option<Vec<Region>>,
     /// Samples without coverage in the groups whose depth matters.
     without_coverage: Option<usize>,
+    /// Tell which genotypes had reads.
+    lists: SiteLists,
+    /// Counts that took reads.
+    settled: OnceLock<SettledCounts>,
 }
 
 fn read_file(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// What a store with this profile knows of the reads of its calls.
+pub fn stored_reads(profile: StorageProfile) -> StoredReads {
+    match profile {
+        StorageProfile::ClinicalDual => StoredReads::Exact,
+        StorageProfile::BiobankDual => StoredReads::Rounded,
+        StorageProfile::LocusBcf => StoredReads::Witnesses("locus-bcf"),
+        StorageProfile::LocusGt => StoredReads::Nothing("locus-gt"),
+    }
+}
+
 /// Annotation that a filter uses if none is named.
 const DEFAULT_ANNOTATION: &str = "default";
+
+/// The samples that each of `names` stands for: `everyone`, `cases`, `controls`, a group of `--group`,
+/// or one sample by name or `id:NUMBER`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for unknown names and malformed groups.
+pub fn named_samples(
+    names: &[String],
+    args: &FilterArgs,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<Vec<BTreeSet<GlobalSubjectId>>, CoreError> {
+    meta.ensure_samples_loaded()?;
+    let mut attributes = meta.attribute_names();
+    attributes.insert(SEX);
+    let attributes: Vec<String> = attributes.into_iter().map(str::to_owned).collect();
+    let groups = Groups::new(engine, meta, &attributes, &args.group)?;
+    let members = names.iter().map(|name| groups.named(name));
+    members.collect::<Result<_, _>>().map_err(CoreError::Codec)
+}
 
 /// Adds what the user should know about the result of a filter to a status.
 fn describe(
@@ -99,6 +142,9 @@ impl Selection {
         Ok(selection.map(|selection| {
             if name.is_none() && !selection.filter.uses_annotation() {
                 layer = None;
+            }
+            if let (None, Some(layer)) = (name, &layer) {
+                warn_if_outdated(&dir, DEFAULT_ANNOTATION, &layer.header);
             }
             (selection, layer)
         }))
@@ -153,6 +199,7 @@ impl Selection {
             technologies: &technologies,
             region_sets: &region_sets,
             definitions: &definitions,
+            reads: stored_reads(engine.storage_profile()),
         };
         let text = |source: Source<'_>| match source {
             Source::File(path) => read_file(Path::new(path)),
@@ -186,6 +233,8 @@ impl Selection {
             zygosity: zygosity.transpose()?,
             plan,
             without_coverage,
+            lists: meta.site_lists(),
+            settled: OnceLock::new(),
         }))
     }
 

@@ -161,7 +161,7 @@ async fn switch_tiles(
     }
     // Everything that can be refused is read before the first person is changed.
     let mut sites = CarriedSites::default();
-    let mut lists = Lists::new(engine, meta.site_lists());
+    let mut lists = Lists::new(engine, meta.name_lists());
     for id in targets {
         let capsule = SlotCapsule::read(engine, &mut lists, *id).await?;
         capsule.facts_of(engine, *id)?;

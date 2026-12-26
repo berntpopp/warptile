@@ -10,22 +10,23 @@ use warptile_core::{
 };
 
 use crate::format::CapsuleMode;
+use crate::group_v2_reads::decode_quality_lanes;
 use crate::quantize::{PackedQuality, QuantizedCall};
 use crate::quantized_source::{QuantizedSource, decode_sources, encode_sources};
 use crate::record_codec::decode_ploidy;
 use crate::wire_ext::{
-    get_bytes, get_delta, get_len, get_span_genotype, get_uid, get_varint_u16, get_varint_u32,
-    put_bytes, put_delta, put_len, put_span_genotype, put_uid,
+    get_bytes, get_delta, get_span_genotype, get_uid, get_varint_u16, get_varint_u32, put_bytes,
+    put_delta, put_len, put_span_genotype, put_uid,
 };
 
 const QFLAG_ALL_LPL_ZERO: u8 = 0x01;
 const QFLAG_LPL_FITS_U8: u8 = 0x02;
-const QFLAG_HAS_VAF_EXCEPTIONS: u8 = 0x04;
+pub(crate) const QFLAG_HAS_VAF_EXCEPTIONS: u8 = 0x04;
 /// A nibble lane of `MissingQuality` bits follows the depth lane.
-const QFLAG_HAS_MISSING: u8 = 0x08;
+pub(crate) const QFLAG_HAS_MISSING: u8 = 0x08;
 /// The lanes are followed by the [`QuantizedSource`]s of some records.
 const QFLAG_HAS_SOURCES: u8 = 0x10;
-const QFLAG_KNOWN_MASK: u8 = QFLAG_ALL_LPL_ZERO
+pub(crate) const QFLAG_KNOWN_MASK: u8 = QFLAG_ALL_LPL_ZERO
     | QFLAG_LPL_FITS_U8
     | QFLAG_HAS_VAF_EXCEPTIONS
     | QFLAG_HAS_MISSING
@@ -230,45 +231,8 @@ pub(crate) fn decode_quantized_lanes(
     identities: Vec<(AlleleUid, LocusAnchor, AllelePayload, AlleleFlags)>,
 ) -> Result<Vec<QuantizedCall>, CoreError> {
     let n = identities.len();
-    let qflags = cur.read_u8()?;
-    if qflags & !QFLAG_KNOWN_MASK != 0 {
-        return Err(CoreError::Codec(format!(
-            "unknown quantized lane flags {qflags:#04x}"
-        )));
-    }
-    let gt_lane = cur.read_slice(n)?;
-    let gq_bins = unpack_nibbles(cur.read_slice(n.div_ceil(2))?, n)?;
-    let dp_lane = cur.read_slice(n)?;
-    let missing_lane = if qflags & QFLAG_HAS_MISSING != 0 {
-        unpack_nibbles(cur.read_slice(n.div_ceil(2))?, n)?
-    } else {
-        Vec::new()
-    };
-    let ad_alt_lane = cur.read_slice(n)?;
-    let mut vaf_lane = Vec::with_capacity(n);
-    for (&ad, &dp) in ad_alt_lane.iter().zip(dp_lane.iter()) {
-        vaf_lane.push(vaf_from_ad_dp(ad, dp));
-    }
-    if qflags & QFLAG_HAS_VAF_EXCEPTIONS != 0 {
-        let exc_count = get_len(cur, 3)?;
-        let mut idx = 0_usize;
-        for i in 0..exc_count {
-            let delta = get_len(cur, 0)?;
-            idx = idx.checked_add(delta).ok_or(CoreError::IntegerOverflow {
-                context: "quantized VAF exception index",
-            })?;
-            if i > 0 && delta == 0 {
-                return Err(CoreError::Codec(
-                    "duplicate quantized VAF exception index".to_owned(),
-                ));
-            }
-            let exact_vaf = cur.read_u16()?;
-            let slot = vaf_lane.get_mut(idx).ok_or_else(|| {
-                CoreError::Codec(format!("quantized VAF exception index {idx} out of range"))
-            })?;
-            *slot = exact_vaf;
-        }
-    }
+    let lanes = decode_quality_lanes(cur, n)?;
+    let qflags = lanes.qflags;
     let all_lpl_zero = qflags & QFLAG_ALL_LPL_ZERO != 0;
     let lpl_fits_u8 = qflags & QFLAG_LPL_FITS_U8 != 0;
     let (lpl_lo, lpl_hi) = if all_lpl_zero {
@@ -281,9 +245,9 @@ pub(crate) fn decode_quantized_lanes(
 
     let mut out = Vec::with_capacity(n);
     for (i, (allele_uid, anchor, payload, flags)) in identities.into_iter().enumerate() {
-        let gq_bin = gq_bins.get(i).copied().unwrap_or(0);
-        let dp = dp_lane.get(i).copied().unwrap_or(0);
-        let vaf = vaf_lane.get(i).copied().unwrap_or(0);
+        let gq_bin = lanes.gq_bins.get(i).copied().unwrap_or(0);
+        let dp = lanes.dp.get(i).copied().unwrap_or(0);
+        let vaf = lanes.vaf.get(i).copied().unwrap_or(0);
         let [v0, v1] = vaf.to_le_bytes();
         let l0 = if all_lpl_zero {
             0
@@ -295,8 +259,8 @@ pub(crate) fn decode_quantized_lanes(
         } else {
             lpl_hi.get(i).copied().unwrap_or(0)
         };
-        let gt_byte = gt_lane.get(i).copied().unwrap_or(0);
-        let missing = missing_lane.get(i).copied().unwrap_or(0);
+        let gt_byte = lanes.gt.get(i).copied().unwrap_or(0);
+        let missing = lanes.missing.get(i).copied().unwrap_or(0);
         let q0 = ((gq_bin & 0x0F) << 4) | missing;
         let quality = PackedQuality::from_bytes([q0, dp, v0, v1, l0, l1, gt_byte])?;
         out.push(QuantizedCall {

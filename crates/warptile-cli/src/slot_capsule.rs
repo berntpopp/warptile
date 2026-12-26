@@ -47,6 +47,7 @@ pub fn encode_list<'s>(
             filter: None,
             end: None,
             phased_ref: false,
+            reads: None,
         }))?;
     }
     list.finish(callsets)

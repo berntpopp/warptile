@@ -144,6 +144,12 @@ impl StoreMeta {
         SiteLists::new(&self.root)
     }
 
+    /// Site lists of the capsules of a locus-only store.
+    #[must_use]
+    pub fn name_lists(&self) -> SiteLists {
+        SiteLists::names(&self.root)
+    }
+
     /// Lazily loads `headers.whdr` if it has not been loaded yet.
     ///
     /// # Errors

@@ -10,6 +10,73 @@ const DISTANT: f64 = 0.03;
 /// Parents by person, as positions in the list of persons.
 type Parents = Vec<[Option<usize>; 2]>;
 
+/// Persons of a `PED` or `FAM` file.
+pub struct Pedigree<'a> {
+    names: Vec<&'a str>,
+    parents: Parents,
+    /// Every person after their parents.
+    order: Vec<usize>,
+}
+
+impl<'a> Pedigree<'a> {
+    /// Reads family, person, father and mother of each line.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on short lines, repeated persons, and persons who are their own
+    /// ancestors.
+    pub fn read(text: &'a str) -> Result<Self, CoreError> {
+        let bad = |what: String| CoreError::Codec(format!("pedigree: {what}"));
+        let mut position: HashMap<&str, usize> = HashMap::new();
+        let mut names: Vec<&str> = Vec::new();
+        let mut parents: Parents = Vec::new();
+        let mut stated: BTreeSet<usize> = BTreeSet::new();
+        for (line, number) in text.lines().zip(1_u32..) {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            let (Some(person), Some(father), Some(mother)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(bad(format!(
+                    "line {number} needs family, sample, father and mother"
+                )));
+            };
+            let mut enter = |name| {
+                *position.entry(name).or_insert_with(|| {
+                    names.push(name);
+                    parents.push([None; 2]);
+                    names.len().saturating_sub(1)
+                })
+            };
+            let child = enter(person);
+            let both =
+                [father, mother].map(|name| (name != "0" && name != ".").then(|| enter(name)));
+            if !stated.insert(child) {
+                return Err(bad(format!("line {number}: {person} occurs twice")));
+            }
+            if let Some(slot) = parents.get_mut(child) {
+                *slot = both;
+            }
+        }
+        let order = ancestors_first(&parents)
+            .ok_or_else(|| bad("a person is an ancestor of themselves".to_owned()))?;
+        Ok(Self {
+            names,
+            parents,
+            order,
+        })
+    }
+
+    /// Persons with a parent, and father and mother.
+    pub fn children(&self) -> impl Iterator<Item = (&'a str, [Option<&'a str>; 2])> {
+        let name = |person: usize| self.names.get(person).copied();
+        let persons = self.names.iter().zip(&self.parents);
+        let persons = persons.map(move |(child, parents)| (*child, parents.map(|p| name(p?))));
+        persons.filter(|(_, parents)| parents.iter().any(Option::is_some))
+    }
+}
+
 /// Reads a `PED` or `FAM` file and returns the kinship of related pairs of `samples`, as indices with
 /// the smaller first. Persons without a sample connect others.
 ///
@@ -20,41 +87,11 @@ pub fn stated_kinship(
     text: &str,
     samples: &HashMap<&str, u32>,
 ) -> Result<BTreeMap<(u32, u32), f64>, CoreError> {
-    let bad = |what: String| CoreError::Codec(format!("pedigree: {what}"));
-    let mut position: HashMap<&str, usize> = HashMap::new();
-    let mut names: Vec<&str> = Vec::new();
-    let mut parents: Parents = Vec::new();
-    let mut stated: BTreeSet<usize> = BTreeSet::new();
-    for (line, number) in text.lines().zip(1_u32..) {
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split_ascii_whitespace().skip(1);
-        let (Some(person), Some(father), Some(mother)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(bad(format!(
-                "line {number} needs family, sample, father and mother"
-            )));
-        };
-        let mut enter = |name| {
-            *position.entry(name).or_insert_with(|| {
-                names.push(name);
-                parents.push([None; 2]);
-                names.len().saturating_sub(1)
-            })
-        };
-        let child = enter(person);
-        let both = [father, mother].map(|name| (name != "0" && name != ".").then(|| enter(name)));
-        if !stated.insert(child) {
-            return Err(bad(format!("line {number}: {person} occurs twice")));
-        }
-        if let Some(slot) = parents.get_mut(child) {
-            *slot = both;
-        }
-    }
-    let order = ancestors_first(&parents)
-        .ok_or_else(|| bad("a person is an ancestor of themselves".to_owned()))?;
+    let Pedigree {
+        names,
+        parents,
+        order,
+    } = Pedigree::read(text)?;
     let families = families(names.len(), &parents);
     let mut out = BTreeMap::new();
     for family in families.into_iter().filter(|f| f.len() > 1) {

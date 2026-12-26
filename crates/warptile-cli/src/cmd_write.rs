@@ -133,6 +133,7 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
         }
         engine.set_storage_profile(storage_profile);
     }
+    meta.site_lists().remove_interrupted(&engine)?;
     let format = resolve_ingest_format(args.format, &args.input);
     if args.keep_current || args.make_current {
         ingest_versions::check_possible(format)?;
@@ -218,7 +219,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
     erasure.purge = args.callset_id.map(CallsetId).filter(set_aside);
     let mut sites = CarriedSites::default();
     let mut capsules = CapsuleSource::new(&engine, &meta);
-    let mut lists = Lists::new(&engine, meta.site_lists());
+    let mut lists = Lists::new(&engine, meta.name_lists());
     for id in affected_cids.iter().filter(|id| set_aside(id)) {
         // The alleles of the current callset are planned from the tiles.
         let collected = if !engine.storage_profile().is_locus_only() {

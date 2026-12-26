@@ -17,7 +17,7 @@ use object_store::path::Path;
 use warptile_core::CoreError;
 use warptile_core::wire::{MAGIC_WAL_V1, WireCursor, WireWriter, verify_crc32};
 
-use crate::engine_capsules::CapsuleAttachment;
+use crate::engine_slot_capsules::CapsuleAttachment;
 use crate::frame::{
     MAX_CONCURRENT_IO, fresh_object_uid, json_err, len_u32, len_u64, put_create_bytes, run_bounded,
     store_err, to_usize,

@@ -337,10 +337,10 @@ async fn plan_tiles(
     let kept = |p: &&PlannedCallset| steps.get(&p.callset) == Some(&Step::Keep);
     // A list is worth it, and found again, only if a capsule refers to it.
     let list = if new.len() > 1 && new.iter().any(|p| kept(&p)) {
-        let id = meta.site_lists().next_id()?;
+        let id = meta.name_lists().next_id()?;
         let ids = new.iter().map(|p| p.callset).collect();
         let bytes = encode_list(id, &in_file, &ids)?;
-        meta.site_lists().save(Some(&bytes))?;
+        meta.name_lists().save(Some(&bytes))?;
         Some(id)
     } else {
         None
@@ -392,7 +392,7 @@ async fn store(
     (cryptor, mut tiles): (Option<&dyn EnvelopeCryptor>, Option<&mut TilesPlan>),
 ) -> Result<Vec<Value>, CoreError> {
     let mut out = Vec::new();
-    let mut lists = Lists::new(engine, meta.site_lists());
+    let mut lists = Lists::new(engine, meta.name_lists());
     while let Some(callset) = callsets.next_callset(cryptor.filter(|_| tiles.is_none()))? {
         let (id, subject) = (callset.data.callset_id, callset.data.subject);
         let step = steps.get(&id).copied();

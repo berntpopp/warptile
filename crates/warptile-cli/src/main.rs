@@ -5,12 +5,14 @@ mod analytics_input;
 mod annotation_input;
 mod annotation_layer;
 mod annotation_numbers;
+mod annotation_source;
 mod annotation_terms;
 mod annotation_text;
 mod args;
 mod args_analytics;
 mod args_annotate;
 mod args_catalog;
+mod args_compound;
 mod args_export;
 mod args_filter;
 mod args_relatedness;
@@ -23,6 +25,7 @@ mod cmd_annotate;
 mod cmd_bench;
 mod cmd_callsets;
 mod cmd_compare;
+mod cmd_compound_het;
 mod cmd_coverage;
 mod cmd_export;
 mod cmd_export_vcz;
@@ -39,6 +42,9 @@ mod cmd_sex;
 mod cmd_versions;
 mod cmd_write;
 mod cohort_scan;
+mod compound_pairs;
+mod compound_phase;
+mod compound_table;
 mod count_basis;
 mod coverage_input;
 mod coverage_layer;
@@ -106,6 +112,7 @@ async fn main() -> ExitCode {
         Command::Relatedness(args) => output::is_stdout(&args.out),
         Command::SexCheck(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
+        Command::CompoundHet(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -170,6 +177,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
+        Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
     }
 }
 

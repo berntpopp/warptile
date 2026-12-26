@@ -266,6 +266,7 @@ impl PendingErasure {
         let lists = meta.site_lists();
         lists.erase_stars(engine, self.stars).await?;
         lists.remove_unused(engine)?;
+        meta.name_lists().remove_unused(engine)?;
         meta.save()?;
         if self.shred.is_some() {
             remove_crash_leftovers(access)?;

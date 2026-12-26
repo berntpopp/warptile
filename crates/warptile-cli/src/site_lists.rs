@@ -1,4 +1,5 @@
-//! Site lists of bulk loads under `<store>/warptile_meta/site_lists/`, see [`warptile_io::SiteList`].
+//! Site lists under `<store>/warptile_meta/`, see [`warptile_io::SiteList`]: those of bulk loads in
+//! `site_lists/`, and in `site_names/` those that the capsules of locus-only stores refer to.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -18,11 +19,13 @@ use crate::store_lock::{atomic_write_bytes, sync_dir};
 use crate::store_prune::is_set_aside;
 
 const SITE_LISTS_DIR: &str = "site_lists";
+const SITE_NAMES_DIR: &str = "site_names";
 const EXTENSION: &str = "wslt";
 
 /// Directory of the site lists of a store.
 #[derive(Debug, Clone)]
 pub struct SiteLists {
+    meta_root: PathBuf,
     dir: PathBuf,
 }
 
@@ -31,10 +34,19 @@ fn io_error(what: &str, path: &Path, e: &std::io::Error) -> CoreError {
 }
 
 impl SiteLists {
-    /// Site lists under the metadata directory `meta_root`.
+    /// Site lists of the bulk loads under the metadata directory `meta_root`.
     pub fn new(meta_root: &Path) -> Self {
         Self {
             dir: meta_root.join(SITE_LISTS_DIR),
+            meta_root: meta_root.to_path_buf(),
+        }
+    }
+
+    /// Site lists of the capsules of a locus-only store.
+    pub fn names(meta_root: &Path) -> Self {
+        Self {
+            dir: meta_root.join(SITE_NAMES_DIR),
+            meta_root: meta_root.to_path_buf(),
         }
     }
 
@@ -42,7 +54,11 @@ impl SiteLists {
         self.dir.join(format!("{list_id:016x}.{EXTENSION}"))
     }
 
-    fn ids(&self) -> Result<Vec<u64>, CoreError> {
+    /// Identifiers of the lists, ascending.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the directory cannot be read.
+    pub fn ids(&self) -> Result<Vec<u64>, CoreError> {
         let entries = match fs::read_dir(&self.dir) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries.map_err(|e| io_error("read", &self.dir, &e))?,
@@ -183,7 +199,7 @@ impl SiteLists {
             return Ok(());
         }
         let set_aside = engine.callsets_set_aside();
-        let mut read = Lists::new(engine, self.clone());
+        let mut read = Lists::new(engine, Self::names(&self.meta_root));
         for id in self.ids()? {
             let bytes = self.read(id)?;
             let list = SiteList::open(&bytes)?;
@@ -214,6 +230,22 @@ impl SiteLists {
             let gone: Vec<CohortVariantSite> = gone.cloned().collect();
             if let Some(kept) = list.without_alleles(&gone, &stars)? {
                 self.save(Some(&kept))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the lists of loads that were interrupted before the store had their callsets, whose
+    /// numbers are used again. Call this before a command stores new callsets.
+    ///
+    /// # Errors
+    /// Returns read, decoding, or removal errors.
+    pub fn remove_interrupted(&self, engine: &WarptileEngine) -> Result<(), CoreError> {
+        for id in self.ids()? {
+            let bytes = self.read(id)?;
+            let list = SiteList::open(&bytes)?;
+            if list.callsets().iter().all(|c| engine.callset(*c).is_none()) {
+                self.remove(id)?;
             }
         }
         Ok(())

@@ -218,7 +218,7 @@ def draw_genotype(rng, record, sex, freq, missing, ambiguous):
     return alleles
 
 
-def cell_text(rng, alleles, fmt):
+def cell_text(rng, alleles, fmt, alts):
     separator = "|" if rng.chance(30) else "/"
     gt = separator.join("." if a is None else str(a) for a in alleles)
     if fmt == "GT":
@@ -228,11 +228,40 @@ def cell_text(rng, alleles, fmt):
     roll = rng.below(100)
     if roll < 4:
         return gt
+    fields = {"GQ": rng.pick(QUALITIES)}
     if roll < 9:
-        return gt + ":."
-    if roll < 13:
-        return gt + ":0"
-    return f"{gt}:{rng.pick(QUALITIES)}"
+        fields["GQ"] = "."
+    elif roll < 13:
+        fields["GQ"] = 0
+    if "DP" in fmt or "AD" in fmt:
+        fields["DP"], fields["AD"] = draw_reads(rng, alleles, alts)
+    texts = [gt] + [str(fields[name]) for name in fmt.split(":")[1:]]
+    # Fields at the end can be left out.
+    while len(texts) > 2 and (texts[-1] == "." and rng.chance(50) or rng.chance(3)):
+        texts.pop()
+    return ":".join(texts)
+
+
+def draw_reads(rng, alleles, alts):
+    """`DP` and `AD` of a call with a genotype. They need not agree, as in real files."""
+    dp = rng.pick([0, 1, 3, 4, 8, 10, 14, 20, 20, 25, 30, 31, 32, 40, 47, 60, 100, 200, 253, 254, 255, 256, 300,
+                   511, 1000, 4000])
+    left, reads = dp, []
+    for number in range(1, alts + 1):
+        copies = alleles.count(number)
+        expected = dp * copies // len(alleles)
+        own = expected + rng.below(7) - 3 if rng.chance(70) else rng.below(dp + 1)
+        if not copies:
+            own = rng.pick([0, 0, 0, 1, 2, 5])
+        own = max(0, min(left, own))
+        left -= own
+        reads.append(own)
+    if reads and rng.chance(4):
+        reads[rng.below(len(reads))] += dp + rng.below(3)  # callers count DP and AD with other filters
+    ad = [str(max(0, left - rng.pick([0, 0, 0, 1, 4])))] + [str(n) for n in reads]
+    if rng.chance(4):
+        ad[rng.below(len(ad))] = "."
+    return "." if rng.chance(6) else dp, "." if rng.chance(6) else ",".join(ad)
 
 
 def draw_calls(rng, records, people, ambiguous):
@@ -243,21 +272,21 @@ def draw_calls(rng, records, people, ambiguous):
         freq = record.get("freq", 0) * 10 or rng.pick([4, 4, 8, 8, 12, 20, 30, 50, 100, 200, 450, 900, 0])
         missing = rng.pick([0, 0, 10, 30, 30, 60, 150, 400, 1000 if rng.chance(20) else 30])
         record["diploid_calls"] = rng.chance(30)
-        record["fmt"] = rng.pick(["GT:GQ"] * 12 + ["GT"])
+        record["fmt"] = rng.pick(["GT:GQ:DP:AD"] * 8 + ["GT:AD:DP:GQ"] * 3 + ["GT:GQ:DP", "GT:GQ:AD", "GT:GQ", "GT:GQ", "GT"])
         filters = ["PASS"] * 8 + ["LowQual", "q10;SB", "."]
         record["filters"] = (rng.pick(filters), rng.pick(filters))
         first = {}
         cells = []
         for name, _, sex, *_ in wgs:
             first[name] = draw_genotype(rng, record, sex, freq, missing, ambiguous)
-            cells.append(cell_text(rng, first[name], record["fmt"]))
+            cells.append(cell_text(rng, first[name], record["fmt"], len(record["alts"])))
         record["wgs"] = cells
         cells = []
         for name, _, sex, *_ in wes:
             own = draw_genotype(rng, record, sex, freq, missing + 40, ambiguous)
             if name in first and record["scope"] == "both" and rng.chance(85) and own[0] is not None:
                 own = first[name]
-            cells.append(cell_text(rng, own, record["fmt"]))
+            cells.append(cell_text(rng, own, record["fmt"], len(record["alts"])))
         record["wes"] = cells
 
 
@@ -282,6 +311,8 @@ def vcf_text(records, samples, technology):
     lines += [f"##contig=<ID={c},length={n}>" for c, n in LENGTHS.items()]
     lines += ['##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
               '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">',
+              '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Read depth">',
+              '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Reads of each allele">',
               "\t".join("#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT".split() + samples)]
     for r in records:
         if r["scope"] in ("both", technology):

@@ -278,7 +278,7 @@ fn fill_row(scan: &StripeScan<'_>, uid: AlleleUid, columns: &[u32], row: &mut [G
         }
     }
     scan.stripe_locus(Some(uid))
-        .for_each_call(state, |local, gq, pass| {
+        .for_each_call(state, |_, local, gq, pass| {
             if let Some(cell) = column_of(columns, local).and_then(|c| row.get_mut(c))
                 && cell.dosage > 0
             {

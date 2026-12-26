@@ -30,7 +30,7 @@ async fn load(
     meta: &StoreMeta,
     id: CallsetId,
 ) -> Result<SlotCapsule, CoreError> {
-    let mut lists = Lists::new(engine, meta.site_lists());
+    let mut lists = Lists::new(engine, meta.name_lists());
     let desc = engine.callset(id);
     let desc = desc.ok_or_else(|| CoreError::NotFound(format!("callset {}", id.0)))?;
     if desc.location.is_some() {

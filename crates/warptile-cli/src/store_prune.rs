@@ -51,8 +51,9 @@ impl StoreMeta {
         }
         let mut dropped = self.unlist(&gone);
         dropped.extend(sites.into_iter().filter(|s| gone.contains(&s.allele_uid)));
-        let lists = self.site_lists();
-        lists.erase_alleles(engine, &dropped).await?;
+        for lists in [self.site_lists(), self.name_lists()] {
+            lists.erase_alleles(engine, &dropped).await?;
+        }
         self.scrub_annotations(&gone)?;
         annotation_layer::erase_alleles(&self.annotations_dir(), &gone)?;
         Ok(gone.len())

@@ -4,14 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_catalog::{CallsetStatus, WarptileEngine};
-use warptile_core::{CoreError, GlobalSubjectId, PartitionKind};
+use warptile_core::{CoreError, GlobalSubjectId, PartitionKind, StorageProfile};
 
 use crate::annotation_layer::{AnnotationLayer, layer_names};
+use crate::annotation_source::{added_since, outdated, refresh_command};
 use crate::args::technology_name;
 use crate::coverage_layer::Coverage;
 use crate::field_catalog::{Field, FieldValue, Presence, Section, counted_values, known_values};
 use crate::field_stats::{AnnotationStats, Tally, count_contigs, count_types};
+use crate::filter::StoredReads;
 use crate::region_set::{RegionSet, set_names};
+use crate::selection::stored_reads;
 use crate::store_meta::{SampleEntry, StoreMeta};
 use crate::subject_table::SEX;
 use crate::text_table::grouped;
@@ -135,7 +138,7 @@ fn annotations(contents: &mut Contents<'_>) -> Result<Vec<Section>, CoreError> {
             CoreError::Storage(_) => e,
             other => CoreError::Codec(format!("annotation {name}: {other}")),
         };
-        let mut layer = AnnotationLayer::require(&dir, &name).map_err(named)?;
+        let mut layer = AnnotationLayer::require_any(&dir, &name).map_err(named)?;
         let mut fields = annotation_fields(&layer, None, total);
         let wanted = |f: &Field| contents.counting.includes(&f.name);
         if fields.iter().any(wanted) {
@@ -150,13 +153,22 @@ fn annotations(contents: &mut Contents<'_>) -> Result<Vec<Section>, CoreError> {
             [only] => format!(", from {only}"),
             [first, others @ ..] => format!(", from {first} and {} more", others.len()),
         };
+        let header = &layer.header;
+        let note = outdated(&dir, &name, header).or_else(|| {
+            let added = added_since(header, total).filter(|added| *added > 0)?;
+            let command = refresh_command(&dir, &name, header);
+            Some(format!(
+                "{} alleles were added to the store since. `{command}` annotates them.",
+                grouped(added)
+            ))
+        });
         out.push(Section {
             id: "annotation",
             title: format!("Annotation {name}{source} (needs --annotation {name})"),
             name: Some(name),
             unit: "alleles",
             fields,
-            note: None,
+            note,
         });
     }
     Ok(out)
@@ -302,6 +314,7 @@ fn genotypes(contents: &mut Contents<'_>) -> Result<Vec<Section>, CoreError> {
         gq.values = known_values(["5", "10", "15", "20", "25", "30", "40", "50", "60"]);
         gq
     });
+    fields.extend(reads(contents.engine.storage_profile()));
     fields.push(depth(contents)?);
     Ok(vec![Section {
         id: "genotypes",
@@ -310,6 +323,45 @@ fn genotypes(contents: &mut Contents<'_>) -> Result<Vec<Section>, CoreError> {
         fields,
         ..Section::default()
     }])
+}
+
+/// The fields that are only in the capsules.
+fn reads(profile: StorageProfile) -> [Field; 3] {
+    let rounded = |exact: &str, rounded: &str| match stored_reads(profile) {
+        StoredReads::Rounded => format!("{exact}, {rounded}"),
+        _ => exact.to_owned(),
+    };
+    let fields = [
+        ("dp", rounded("DP of the call", "of carriers at most 255")),
+        (
+            "ad",
+            rounded(
+                "AD of this allele; without it, 2 reads or 3 % are certain",
+                "of carriers exact for DP below 255",
+            ),
+        ),
+        (
+            "ab",
+            rounded("ad / dp from 0 to 1", "of carriers rounded for DP from 255"),
+        ),
+    ];
+    fields.map(|(name, meaning)| match stored_reads(profile) {
+        StoredReads::Witnesses(profile) => {
+            let meaning = "of calls without the allele, if it has 2 reads or 3 %";
+            Field::new(
+                name,
+                "number",
+                format!("{meaning}; carriers: not in {profile}"),
+            )
+        }
+        StoredReads::Nothing(profile) => {
+            let meaning = format!("not kept by a store with the {profile} profile");
+            let mut field = Field::new(name, "number", meaning);
+            field.present = Some(Presence { count: 0, of: 1 });
+            field
+        }
+        _ => Field::new(name, "number", meaning),
+    })
 }
 
 /// The levels of coverage and how many samples have them.

@@ -14,11 +14,20 @@ import make_cohort
 from model import bare, load, normalise
 from oracle import Oracle
 
+def parents(allele):
+    return [allele.calls["srs-wgs"][name] for name in ("S01", "S02")]
+
+
 # Rules by which bcftools differs. Each takes the cohort and the allele.
 RULES = {
     "women-on-y": ("bcftools counts the empty genotypes of women on chrY as missing; in Warptile they have no "
                    "copy of the locus and are in neither count",
                    lambda c, a: bare(a.chrom) == "Y"),
+    "not-listed": ("a call without a witness is known to have fewer than 2 reads only if its AD is complete and the "
+                   "load has listed the line",
+                   lambda c, a: not all(call.listed[0] or call.own for call in parents(a))),
+    "no-genotype": ("bcftools also reads AD of a sample without a genotype",
+                    lambda c, a: not all(call.called for call in parents(a))),
     "filter-dot": ("bcftools compares the text of FILTER; Warptile stores `.` as passing",
                    lambda c, a: a.filter == "."),
     "footprint": ("`norm` without a reference splits records but does not trim them, so that REF is longer, and a "
@@ -52,6 +61,31 @@ GENOTYPE_CHECKS = [
     ("range of quality", "count(everyone, carrier and 20 <= gq < 40) >= 1", 'COUNT(GT="alt" & GQ>=20 & GQ<40)>=1',
      None),
     ("missing quality", "count(everyone, carrier and missing(gq)) >= 1", 'COUNT(GT="alt" & GQ=".")>=1', None),
+    ("depth of carriers", "count(everyone, carrier and dp >= 20) >= 2", 'COUNT(GT="alt" & FMT/DP>=20)>=2', None),
+    ("shallow carrier", "any(everyone, carrier and dp < 10)", 'COUNT(GT="alt" & FMT/DP<10)>=1', None),
+    ("reads of the allele", "any(everyone, het and ad >= 10)", 'COUNT(GT="het" & FMT/AD[:1]>=10)>=1', None),
+    ("no read of the allele", "any(everyone, carrier and ad == 0)", 'COUNT(GT="alt" & FMT/AD[:1]=0)>=1', None),
+    ("unknown reads", "any(everyone, carrier and missing(ad))", 'COUNT(GT="alt" & FMT/AD[:1]=".")>=1', None),
+    ("allele balance", "count(everyone, het and ab >= 0.25) >= 2",
+     'COUNT(GT="het" & FMT/DP>0 & FMT/AD[:1]/FMT/DP>=0.25)>=2', None),
+    ("both sides", "any(everyone, het and dp >= 10 and 0.3 <= ab <= 0.7)",
+     'COUNT(GT="het" & FMT/DP>=10 & FMT/AD[:1]/FMT/DP>=0.3 & FMT/AD[:1]/FMT/DP<=0.7)>=1', None),
+    ("balance of a child", 'any("S03", het and dp >= 10 and ab >= 0.25) and none("S01", carrier and ad >= 2)',
+     'GT[2]="het" && FMT/DP[2]>=10 && FMT/AD[2:1]/FMT/DP[2]>=0.25 && '
+     '(GT[0]!="alt" || FMT/AD[0:1]="." || FMT/AD[0:1]<2)', None),
+    ("reads without the allele", "any(everyone, noncarrier and ad >= 2)", 'COUNT(GT="ref" & FMT/AD[:1]>=2)>=1', None),
+    ("three such calls", "count(everyone, noncarrier and ad >= 3) >= 3", 'COUNT(GT="ref" & FMT/AD[:1]>=3)>=3', None),
+    ("share without the allele", "any(everyone, noncarrier and ab >= 0.05)",
+     'COUNT(GT="ref" & FMT/DP>0 & FMT/AD[:1]/FMT/DP>=0.05)>=1', None),
+    ("depth of such a call", "any(everyone, noncarrier and ad >= 2 and dp >= 20)",
+     'COUNT(GT="ref" & FMT/AD[:1]>=2 & FMT/DP>=20)>=1', None),
+    ("few reads of parents", 'all("S01", noncarrier and ad < 2) and all("S02", noncarrier and ad < 2)',
+     'GT[0]="ref" && GT[1]="ref" && FMT/AD[0:1]<2 && FMT/AD[1:1]<2 && FMT/AD[0:1]!="." && FMT/AD[1:1]!="."',
+     "not-listed"),
+    ("de novo with clean parents",
+     'any("S03", het and dp >= 10 and ab >= 0.25) and none("S01", ad >= 2) and none("S02", ad >= 2)',
+     'GT[2]="het" && FMT/DP[2]>=10 && FMT/AD[2:1]/FMT/DP[2]>=0.25 && (FMT/AD[0:1]="." || FMT/AD[0:1]<2) && '
+     '(FMT/AD[1:1]="." || FMT/AD[1:1]<2)', "no-genotype"),
     ("filter", "any(everyone, carrier and pass)", 'FILTER="PASS" && COUNT(GT="alt")>=1', "filter-dot"),
     ("one sample", 'any("S03", het and gq >= 20)', 'GT[2]="het" && GQ[2]>=20', None),
     ("de novo", 'any("S03", het) and any("S01", noncarrier) and any("S02", noncarrier)',

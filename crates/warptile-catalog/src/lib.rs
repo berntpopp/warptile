@@ -16,6 +16,7 @@ mod analytics_firth;
 mod analytics_genes;
 mod analytics_group_condition;
 mod analytics_group_members;
+mod analytics_group_reads;
 mod analytics_groups;
 mod analytics_gwas;
 mod analytics_kinship;
@@ -53,6 +54,7 @@ mod engine_replay;
 mod engine_rewrite;
 mod engine_scrub;
 mod engine_shred;
+mod engine_slot_capsules;
 mod engine_summary;
 mod engine_versions;
 mod engine_writer;
@@ -66,6 +68,7 @@ mod facts_runs;
 mod facts_star;
 pub mod frame;
 mod hidden_slots;
+mod kept_facts;
 pub mod kv;
 mod kv_object_store;
 pub mod manifest;
@@ -77,6 +80,7 @@ pub mod partitions;
 pub mod query;
 mod query_bits;
 mod query_called;
+mod query_carriers;
 mod query_eval;
 mod query_genotypes;
 mod query_overlay;
@@ -106,8 +110,9 @@ pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS
 pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
 };
-pub use analytics_group_condition::{AlleleGenotype, GenotypeCondition};
-pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest};
+pub use analytics_group_condition::{AlleleGenotype, GenotypeCondition, GroupVerdict};
+pub use analytics_group_reads::{KnownReads, KnownReadsByAllele, OpenSubjects};
+pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest, OpenGenotype};
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
@@ -130,18 +135,21 @@ pub use engine::{DEFAULT_MAX_SHARD_ENTRIES, DEFAULT_MAX_WAL_BYTES, EngineConfig,
 pub use engine_bulk::{
     BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport, BulkWindowIngestSession,
 };
-pub use engine_capsules::CapsuleAttachment;
+pub use engine_capsules::CapsuleIndex;
 pub use engine_gc::DEFAULT_GC_GRACE;
 pub use engine_scrub::ShredScrubReport;
+pub use engine_slot_capsules::CapsuleAttachment;
 pub use engine_versions::UseReceipt;
 pub use facts::{
     BandFact, CallFact, CoverFact, Fact, OwnFact, PhaseFact, PhaseKind, PloidyFact, SlotKind,
     StarFact, WindowFact, WitnessFact, allele_graph_snarl_node, allele_linear_locus,
-    cut_stars_at_no_calls, derive_callset_facts, derive_partial_facts, explicit_star_origin,
-    graph_snarl_window_pos, is_explicit_star, settle_phase, settled_phase, split_by_window,
+    cut_stars_at_no_calls, deciding_records, derive_callset_facts, derive_partial_facts,
+    explicit_star_origin, graph_snarl_window_pos, is_explicit_star, settle_phase, settled_phase,
+    split_by_window,
 };
 pub use facts_ploidy::settle_ploidy;
 pub use frame::MAGIC_TILE_AUX_V4;
+pub use kept_facts::facts_kept_by;
 pub use kv::{
     CasStrategy, CatalogKvStore, InMemoryCatalogKv, KvValue, KvVersion, ObjectStoreCatalogKv,
 };
@@ -163,13 +171,12 @@ pub use model::{
 };
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
+pub use query_carriers::{AlleleCarrier, CarriedAllele, CarriedCopies, CarrierRequest};
 pub use query_genotypes::{CohortColumns, GenotypeCell};
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use store_uri::StoreUri;
-pub use stored_facts::{
-    AlleleNumbers, FactOwner, decode_stored_facts, encode_stored_facts, facts_kept_by,
-};
+pub use stored_facts::{AlleleNumbers, FactOwner, decode_stored_facts, encode_stored_facts};
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};
 pub use window_summary::{

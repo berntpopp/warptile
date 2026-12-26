@@ -6,13 +6,12 @@ use warptile_core::{
     WindowId,
 };
 
-use super::{
-    AlleleNumbers, FactOwner, PHASE_KINDS, decode_stored_facts, encode_stored_facts, facts_kept_by,
-};
+use super::{AlleleNumbers, FactOwner, PHASE_KINDS, decode_stored_facts, encode_stored_facts};
 use crate::facts::{
     BandFact, CallFact, Fact, OwnFact, PhaseFact, PloidyFact, SlotKind, StarFact, WindowFact,
     WitnessFact, explicit_star_origin,
 };
+use crate::kept_facts::facts_kept_by;
 
 const OWNER: FactOwner = FactOwner {
     subject: GlobalSubjectId(70_001),

@@ -77,13 +77,19 @@ write it once more. A frame as in the catalog files with the magic `WFCT\x01\x00
 
 | Field | Encoding |
 | --- | --- |
-| Site list | `u8`: `0` and a list of its own (`u32` length, `.wslt` format), or `1` and the `u64` number of a list in `site_lists/` |
+| Site list | `u8`: `0` and a list of its own (`u32` length, `.wslt` format), or `1` and the `u64` number of a list in `warptile_meta/site_names/` |
 | Unlisted sites | `u32` length, format of `alleles.wmeta`: alleles of the file that the list cannot name, such as symbolic ones |
 | Alleles by line | varint count, `u32` length, Zstd frame: line numbers of the list from `0`, ascending, each a varint difference to the one before |
 | Further alleles | varint count, `AlleleUid`s (64 B) |
 | Facts | to the end, see below |
 
-Such a list has one `ALT` per line. A line that a capsule refers to is not erased, and lines keep their
+The lists in `site_names/` have the format of those of bulk loads, which stay in `site_lists/` and which no
+such capsule refers to. In `locus-bcf` those tell which calls without an allele have few reads of it, for as
+long as a stored callset of the load is left. Witnesses are among the facts, so that filters on `ad` answer as
+before when a callset becomes current again. `ingest` with `--keep-current` or `--make-current` records no
+reads beyond the witnesses, like an ingest without `--bulk-load`.
+
+A list has one `ALT` per line here. A line that a capsule refers to is not erased, and lines keep their
 number when others are. Facts refer to an allele by its place among the alleles by line, followed by the
 further ones.
 
