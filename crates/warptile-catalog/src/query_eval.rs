@@ -193,6 +193,21 @@ impl ExpectedPloidy {
         matches!(self.kind, ContigPloidyKind::Autosome)
     }
 
+    /// Mask of the subjects without a copy of the locus, inside or outside the pseudoautosomal
+    /// regions. Empty if there are none.
+    pub(crate) fn without_copy(&self, par: bool) -> Vec<u64> {
+        if self.is_autosome() {
+            return Vec::new();
+        }
+        let table = if par { &self.par } else { &self.non_par };
+        let words = table.hap.as_words().iter().zip(table.dip.as_words());
+        let words: Vec<u64> = words.map(|(hap, dip)| !(hap | dip)).collect();
+        if words.iter().all(|&w| w == 0) {
+            return Vec::new();
+        }
+        words
+    }
+
     pub(crate) fn new(
         ctx: QueryContext<'_>,
         contig: ContigId,

@@ -120,6 +120,19 @@ impl<'a> WindowScan<'a> {
         window: WindowId,
         request: &RegionRequest<'_>,
     ) -> Result<Self, CoreError> {
+        Self::load_stripes(ctx, window, request, |_| true)
+    }
+
+    /// [`Self::load`] for those stripes only that `wanted` accepts.
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors.
+    pub(crate) fn load_stripes(
+        ctx: QueryContext<'a>,
+        window: WindowId,
+        request: &RegionRequest<'_>,
+        wanted: impl Fn(SubjectStripeId) -> bool,
+    ) -> Result<Self, CoreError> {
         let clamp = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
         let range = request.range.start.max(clamp(window.start_pos_0based()))
             ..request.range.end.min(clamp(window.end_pos_0based()));
@@ -138,7 +151,8 @@ impl<'a> WindowScan<'a> {
             only: request.only,
             phase: false,
         };
-        for stripe in ctx.stripes_in_window(window) {
+        let stripes = ctx.stripes_in_window(window).into_iter();
+        for stripe in stripes.filter(|&stripe| wanted(stripe)) {
             if let Some(scan) = StripeScan::load(ctx, window, stripe, &scan_request)? {
                 let alleles = stripe_alleles(&scan, request, &range)?;
                 out.sites.extend(alleles.iter().map(|a| (a.pos, a.uid)));
@@ -173,6 +187,15 @@ impl<'a> WindowScan<'a> {
         for stripe in &mut self.stripes {
             stripe.everyone = everyone(stripe.scan.stripe).map(<[u64]>::to_vec);
         }
+    }
+
+    /// Loads what [`StripeScan::load_exact_quality`] does for every stripe.
+    ///
+    /// # Errors
+    /// Returns storage or decoding errors.
+    pub(crate) fn load_exact_quality(&mut self) -> Result<(), CoreError> {
+        let mut stripes = self.stripes.iter_mut();
+        stripes.try_for_each(|stripe| stripe.scan.load_exact_quality())
     }
 
     /// Stripes that take part in the scan.
