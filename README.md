@@ -144,8 +144,8 @@ command fails when `--store` does not exist.
 | --- | --- |
 | `init` | Bootstrap a local Warptile MVCC store directory and `0600` `keyring.wkey`; an existing store keeps its profile and epoch |
 | `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags); `--samples map.tsv` assigns subjects and sex per sample; all ids are checked before anything is stored |
-| `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer`; the input must have exactly one sample |
-| `delete` | Retract a callset (`--callset-id`) or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
+| `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer`; the input must have exactly one sample. For more samples see [versions](#several-callsets-of-a-person---keep-current-callsets---use) |
+| `delete` | Retract the current callset, or erase one that is stored beside it (`--callset-id`), or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
 | `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, `consequence`-filtered alleles, or a region `summary` (`--min-gq` as in `an`) |
 | `an` | Compute Three-Factor `AC` / `AN_NON_STAR` / `STAR_AC` for every allele at a position (`alleles` array) and cross-technology concordance; `--min-gq 0\|20\|30` filters hom-ref calls |
 | `annotate` | Import genes, effects and scores for all alleles from VEP, SnpEff or tables (`--input`), without rewriting genotypes; or attach canonical 9-class `ConsequenceClass` annotations (`structural`, `repeat-expansion`, `loss-of-function`, etc.) |
@@ -156,7 +156,7 @@ command fails when `--store` does not exist.
 | `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
 | `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
 | `fields` | Show what filters can refer to in this store: fields, values, groups, technologies, region sets |
-| `callsets` | List the callsets: person, technology, status, and since this release the name, SHA-256, date and `--label` of the file each was read from |
+| `callsets` | List the callsets: person, technology, status, and since this release the name, SHA-256, date and `--label` of the file each was read from. Choose the current one (`--use`, `--use-label`, `--set-aside`) or compare two (`--compare`) |
 | `regions` | Add, remove or list named sets of regions from `BED` files, for `in_bed(NAME)` in filters |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
@@ -222,6 +222,40 @@ warptile bench --stripes 15259 --modalities 4
 - Output files are replaced only after the export succeeded. `--output -` streams `vcf`, `bcf` and
   `arrow-json` to standard output and prints the JSON status to standard error.
 
+### Several callsets of a person (`--keep-current`, `callsets --use`)
+
+A store can hold several callsets per person, technology and germline or somatic partition, for
+example of two callers or of a newer pipeline. One of them is current. Queries, counts, filters,
+cohort exports and tests use the current ones only, as if the others had never been loaded.
+
+```bash
+warptile ingest --store "$STORE" --input deepvariant.vcf.gz --keep-current --label deepvariant
+warptile callsets --store "$STORE"                              # `active` is current, `kept` is not
+warptile callsets --store "$STORE" --compare 1 3 --out diff.tsv
+warptile callsets --store "$STORE" --use 3                      # or --use-label deepvariant [--sample A,B]
+warptile export --store "$STORE" --callset-id 1 --format vcf --output former.vcf
+warptile delete --store "$STORE" --callset-id 1                 # erases the version for good
+```
+
+- **Profiles.** This needs `clinical-dual` or `biobank-dual`. `locus-bcf` and `locus-gt` keep no
+  genotypes per file, so they have one callset per person and technology and refuse these options.
+- `--keep-current` leaves the current callsets in place, `--make-current` keeps the former ones and
+  makes the new ones current. Both take files with many samples and match them with the store by name;
+  `--samples` or `--subject-id` tell the subjects otherwise. A person without a current callset gets one.
+- Each person changes atomically. After an interruption, repeat the command: finished persons are
+  skipped. Loading the same file again changes nothing.
+- `--set-aside ID` leaves a technology of a person without a current callset. After `delete` of the
+  current one, no other becomes current by itself.
+- `--compare` counts alleles that only one callset has, that both have with different genotypes, and
+  equal ones, for SNVs and indels. Alleles are trimmed but not left-aligned, and phase is ignored.
+- With these options capsules default to `--mode lossless`. A quantized callset can become current,
+  but with rounded `GQ` and `DP`; somatic and mitochondrial ones cannot, as they lack fractions.
+- Sites without a carrier are listed if a file of a current callset has them. If more than 64 files
+  would have to be read to decide this, such sites stay listed with `AC=0`, with a warning.
+- Annotate again after a change brought new alleles. Erasing a version also erases annotations of
+  alleles that only callsets which are not current have.
+- Older releases refuse to open a store with kept callsets. They can again once none is left.
+
 ### Polygenic scores (`prs`)
 
 The dosage of an allele is its number of called copies. A male with a haploid call on `chrX` outside
@@ -255,7 +289,8 @@ callsets (`0` for older releases).
 
 - The subject's genotypes, capsules, key, sample name and annotations of its private alleles are
   erased, and with them every listed allele that only this subject carried. Alleles that nobody
-  carried before stay listed. `delete --callset-id` and `replace` treat the list of alleles alike.
+  carried before stay listed. `delete --callset-id` treats the list of alleles alike. All versions of
+  the subject's callsets are erased.
 - If the command is interrupted, the store refuses to be read until the erasure is finished. Any
   command that writes to the store finishes it first, for example `warptile compact`.
 - An older release that was interrupted during a shred may have left private alleles in the lists.
@@ -574,5 +609,6 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
+- [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)
