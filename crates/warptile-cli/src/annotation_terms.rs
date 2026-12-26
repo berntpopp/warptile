@@ -330,8 +330,10 @@ mod tests {
         );
         assert_eq!(joined("A|x|y,z"), ["A|x|y,z"]);
         assert_eq!(joined(""), Vec::<String>::new());
+        // The number of fields decides, so this is one entry with a comma in its second field.
+        assert_eq!(joined("A|x,T|y"), ["A|x,T|y"]);
         // Entries with another number of fields than the header says are taken as they are.
-        assert_eq!(joined("A|x,T|y"), ["A|x", "T|y"]);
+        assert_eq!(joined("A|x,T"), ["A|x", "T"]);
         assert_eq!(joined("A|x|y|z,T|y|z|a"), ["A|x|y|z", "T|y|z|a"]);
     }
 

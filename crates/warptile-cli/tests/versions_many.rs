@@ -214,6 +214,9 @@ fn outdated_files_wait_for_readers_and_survive_interrupted_cleanups() {
     assert_eq!(outdated(&store), [waiting, 0]);
     let mut left = waiting;
     for point in [1, 2, 5, 9, 20, 40] {
+        // Files are deleted in parallel, so a crash can leave fewer than its point says.
+        let point = point.min(left / 2);
+        assert!(point > 0, "nothing is left to interrupt");
         assert!(store.crash("cleanup", &[], point));
         assert_eq!(answers(&store), want, "point {point}");
         // An interrupted write leaves an unfinished file, which counts as well.
