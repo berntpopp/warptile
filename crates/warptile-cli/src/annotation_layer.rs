@@ -10,11 +10,11 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use tracing::warn;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
 use crate::annotation_numbers::{NumberColumn, number_cell};
+use crate::annotation_source::warn_if_outdated;
 use crate::annotation_text::{TextField, WindowText, share_dictionaries};
 use crate::layer_file::{self, Magic};
 use crate::store_meta_v2::PendingSite;
@@ -403,14 +403,17 @@ impl AnnotationLayer {
     /// # Errors
     /// Same as [`Self::open`], and [`CoreError::NotFound`] with the known names.
     pub fn require(dir: &Path, name: &str) -> Result<Self, CoreError> {
+        let layer = Self::require_any(dir, name)?;
+        warn_if_outdated(dir, name, &layer.header);
+        Ok(layer)
+    }
+
+    /// Same as [`Self::require`], without a warning about a layer of an older version.
+    ///
+    /// # Errors
+    /// Same as [`Self::require`].
+    pub fn require_any(dir: &Path, name: &str) -> Result<Self, CoreError> {
         if let Some(layer) = Self::open(dir, name)? {
-            if layer.header.has_united_numbers {
-                warn!(
-                    "annotation {name:?} was imported by an older version: its numbers are the largest \
-                     over all genes of an allele, not those of each gene. Import it again to separate \
-                     them"
-                );
-            }
             return Ok(layer);
         }
         let known = layer_names(dir)?.join(", ");

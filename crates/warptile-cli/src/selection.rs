@@ -21,6 +21,7 @@ pub use self::alleles::SelectedAlleles;
 use self::groups::Groups;
 pub use self::window::WindowInput;
 use crate::annotation_layer::{AnnotationLayer, LayerHeader};
+use crate::annotation_source::warn_if_outdated;
 use crate::annotation_text::TextField;
 use crate::args::technology_name;
 use crate::args_filter::FilterArgs;
@@ -119,6 +120,9 @@ impl Selection {
         Ok(selection.map(|selection| {
             if name.is_none() && !selection.filter.uses_annotation() {
                 layer = None;
+            }
+            if let (None, Some(layer)) = (name, &layer) {
+                warn_if_outdated(&dir, DEFAULT_ANNOTATION, &layer.header);
             }
             (selection, layer)
         }))

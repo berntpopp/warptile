@@ -7,6 +7,7 @@ use warptile_catalog::{CallsetStatus, WarptileEngine};
 use warptile_core::{CoreError, GlobalSubjectId, PartitionKind};
 
 use crate::annotation_layer::{AnnotationLayer, layer_names};
+use crate::annotation_source::{added_since, outdated, refresh_command};
 use crate::args::technology_name;
 use crate::coverage_layer::Coverage;
 use crate::field_catalog::{Field, FieldValue, Presence, Section, counted_values, known_values};
@@ -135,7 +136,7 @@ fn annotations(contents: &mut Contents<'_>) -> Result<Vec<Section>, CoreError> {
             CoreError::Storage(_) => e,
             other => CoreError::Codec(format!("annotation {name}: {other}")),
         };
-        let mut layer = AnnotationLayer::require(&dir, &name).map_err(named)?;
+        let mut layer = AnnotationLayer::require_any(&dir, &name).map_err(named)?;
         let mut fields = annotation_fields(&layer, None, total);
         let wanted = |f: &Field| contents.counting.includes(&f.name);
         if fields.iter().any(wanted) {
@@ -150,13 +151,22 @@ fn annotations(contents: &mut Contents<'_>) -> Result<Vec<Section>, CoreError> {
             [only] => format!(", from {only}"),
             [first, others @ ..] => format!(", from {first} and {} more", others.len()),
         };
+        let header = &layer.header;
+        let note = outdated(&dir, &name, header).or_else(|| {
+            let added = added_since(header, total).filter(|added| *added > 0)?;
+            let command = refresh_command(&dir, &name, header);
+            Some(format!(
+                "{} alleles were added to the store since. `{command}` annotates them.",
+                grouped(added)
+            ))
+        });
         out.push(Section {
             id: "annotation",
             title: format!("Annotation {name}{source} (needs --annotation {name})"),
             name: Some(name),
             unit: "alleles",
             fields,
-            note: None,
+            note,
         });
     }
     Ok(out)

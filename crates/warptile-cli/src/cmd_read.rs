@@ -12,6 +12,7 @@ use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
 
 use crate::annotation_layer::{AnnotationLayer, layer_names};
+use crate::annotation_source::{added_since, refresh_command};
 use crate::annotation_text::TextField;
 use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
@@ -269,6 +270,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         }
     }
     let dir = meta.annotations_dir();
+    let alleles_in_store = u64::try_from(meta.region_sites()?.count()).unwrap_or(u64::MAX);
     let mut annotations = Vec::new();
     for name in layer_names(&dir)? {
         let layer = AnnotationLayer::require(&dir, &name)?;
@@ -278,6 +280,8 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
             "genes": layer.header.genes.len(),
             "fields": layer.header.fields,
             "numbers_per_gene": !layer.header.has_united_numbers,
+            "alleles_added_since": added_since(&layer.header, alleles_in_store),
+            "refresh_with": refresh_command(&dir, &name, &layer.header),
             "text_fields": layer.header.text_fields.iter().map(describe_text).collect::<Vec<_>>(),
             "alleles": layer.windows().map(|(_, sites)| sites).sum::<usize>(),
         }));
