@@ -37,7 +37,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | Annotation Table (`.wtl.ann`) | `WANN\x01\x00\x00\x00` (`MAGIC_ANNOTATION_V1`) | `8 B` | `warptile-stripe/src/annotation.rs` |
 | Root MVCC Catalog Manifest | `WMNF\x01\x00\x00\x00` (`MAGIC_MANIFEST_V1`) | `8 B` | `warptile-catalog/src/manifest.rs` |
 | Catalog KV Partition (`.kvp`) | `WKVP\x01\x00\x00\x00` (`MAGIC_KV_PARTITION_V1`) | `8 B` | `warptile-catalog/src/{frame,partitions}.rs` |
-| Window Count Summary (`.wsum`) | `WSUM\x02\x00\x00\x00` (`MAGIC_WINDOW_SUMMARY_V2`), `\x03` if alleles without tile follow | `8 B` | `warptile-catalog/src/window_summary.rs` |
+| Window Count Summary (`.wsum`) | `WSUM\x04\x00\x00\x00` ([separate document](wsum-v4.md)); `\x01`..`\x03` read only | `8 B` | `warptile-catalog/src/window_summary_wire.rs` |
 | CLI Site Table (`alleles.wmeta`) | `WMTA\x03\x00\x00\x00` (`\x01`, `\x02` read only) | `8 B` | `warptile-cli/src/store_sites.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
@@ -630,7 +630,7 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
 
 ## 12. Window Count Summaries (`.wsum`)
 
-`data/summaries/c{contig:05}_w{window_idx:010}/{uid}.wsum` stores what the region
+Releases now write [version 4](wsum-v4.md). In versions 1 to 3, `data/summaries/c{contig:05}_w{window_idx:010}/{uid}.wsum` stores what the region
 summary query returned for one compacted window:
 `magic (8 B) | body_len: u64 | body | body_crc32: u32`, where `body` is
 `raw_len: u64 | Zstd frame` of

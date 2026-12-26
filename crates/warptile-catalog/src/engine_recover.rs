@@ -244,6 +244,8 @@ impl WarptileEngine {
             config,
             writer,
             redactions: None,
+            added_people: Box::default(),
+            guard: None,
             held: None,
         }
     }

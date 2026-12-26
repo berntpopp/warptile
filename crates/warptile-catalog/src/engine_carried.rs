@@ -57,6 +57,48 @@ impl WarptileEngine {
         Ok(only)
     }
 
+    /// Alleles with a carrier that `listed` does not have for their window. Reads every tile once.
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors, and those of `listed`.
+    pub fn unlisted_alleles(
+        &self,
+        listed: impl Fn(WindowId) -> Result<Vec<AlleleUid>, CoreError> + Sync,
+    ) -> Result<HashSet<AlleleUid>, CoreError> {
+        let ctx = self.query_context();
+        let mut windows: BTreeSet<WindowId> = BTreeSet::new();
+        for stripe in self.wal.active_stripes() {
+            windows.extend(ctx.wal.windows_of_stripe(stripe));
+        }
+        windows.extend(ctx.partitions.super_tiles.keys().map(|id| id.window));
+        let windows: Vec<WindowId> = windows.into_iter().collect();
+        let unlisted = |window: &WindowId| {
+            let mut stored: HashSet<AlleleUid> = HashSet::new();
+            for tile in ctx.partitions.tiles_of_window(*window) {
+                let view = &ctx.tile_cache.get_or_load_tile(tile)?.view;
+                let alleles = view.alleles_in_range(0, u32::MAX)?;
+                stored.extend(alleles.into_iter().map(|(_, allele)| allele.uid));
+            }
+            for stripe in ctx.wal.stripes_in_window(*window) {
+                for entry in ctx.wal.entries(*window, stripe) {
+                    if let Some((_, Fact::Call(call), _)) = Fact::from_record(&entry.record) {
+                        stored.insert(call.allele_uid);
+                    }
+                }
+            }
+            for uid in listed(*window)? {
+                stored.remove(&uid);
+            }
+            Ok::<_, CoreError>(stored)
+        };
+        let candidates: Vec<HashSet<AlleleUid>> = windows
+            .par_iter()
+            .map(|window| self.leaving_tile_cache(*window, || unlisted(window)))
+            .collect::<Result<_, _>>()?;
+        let candidates: Vec<AlleleUid> = candidates.into_iter().flatten().collect();
+        self.alleles_with_live_calls(&candidates, None)
+    }
+
     fn scan_windows_of<T: Send>(
         &self,
         subject: GlobalSubjectId,

@@ -45,6 +45,7 @@ parity:
 gcs-check:
 	cargo build --locked --release -p warptile-cli
 	./scripts/gcs/run.sh "$${CARGO_TARGET_DIR:-target}/release/warptile"
+	./scripts/gcs/machines.sh "$${CARGO_TARGET_DIR:-target}/release/warptile"
 
 bench:
 	cargo bench --locked -p warptile-codec --bench sfs_postings -- --quick

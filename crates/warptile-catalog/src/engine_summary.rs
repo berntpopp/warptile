@@ -107,13 +107,16 @@ impl WarptileEngine {
         // A missing or damaged summary is written again.
         let read = self.read_window_summary(window, VariantClass::Snv);
         let stored = read.ok().flatten();
-        if let Some((current, now)) = &stored
-            && current.is_of(now)
+        if let Some((current, now, _)) = &stored
+            && now.is_same
             && (!now.later.is_empty() || current.lists(&allele_list_digest(listed)))
         {
             return Ok(None);
         }
         self.leaving_tile_cache(window, || {
+            if let Some(summary) = self.add_to_window_summary(window, listed)? {
+                return Ok(Some(summary));
+            }
             self.build_window_summary(window, listed, stored.as_ref())
         })
     }

@@ -18,8 +18,8 @@ use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_lock::{atomic_write_bytes, sync_dir};
 use crate::store_prune::is_set_aside;
 
-const SITE_LISTS_DIR: &str = "site_lists";
-const SITE_NAMES_DIR: &str = "site_names";
+pub(crate) const SITE_LISTS_DIR: &str = "site_lists";
+pub(crate) const SITE_NAMES_DIR: &str = "site_names";
 const EXTENSION: &str = "wslt";
 
 /// Directory of the site lists of a store.

@@ -177,7 +177,7 @@ pub enum Op {
     Flush,
 }
 
-fn arb_karyotype() -> impl Strategy<Value = SexKaryotype> {
+pub fn arb_karyotype() -> impl Strategy<Value = SexKaryotype> {
     prop_oneof![
         Just(SexKaryotype::XX),
         Just(SexKaryotype::XY),
@@ -241,7 +241,7 @@ fn arb_record_gen() -> impl Strategy<Value = RecordGen> {
         )
 }
 
-fn arb_germline_payload() -> impl Strategy<Value = GermlinePayloadGen> {
+pub fn arb_germline_payload() -> impl Strategy<Value = GermlinePayloadGen> {
     (
         prop::collection::vec(arb_record_gen(), 0..=4),
         prop::collection::vec(

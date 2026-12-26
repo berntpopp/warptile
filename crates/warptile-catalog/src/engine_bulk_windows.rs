@@ -23,6 +23,7 @@ use crate::tile_codec::{
     EncodedStripeTile, TileBuildOptions, assemble_columnar_tile, assemble_tile,
     extract_facts_from_tile_view,
 };
+use crate::window_summary_add::{AddedPeople, AddedWindow};
 
 /// Stored tiles of about this size are replaced before the new ones are uploaded.
 const GROUP_BYTES: u64 = 256 << 20;
@@ -225,7 +226,10 @@ impl BulkWindowIngestSession {
                         done.push((stripe, window, generation, folded_lsn, tile));
                     }
                     Outcome::Unchanged => {}
-                    Outcome::Rebuild(facts) => rebuilt.push((stripe, window, facts)),
+                    Outcome::Rebuild(facts) => {
+                        self.rebuilt_windows.insert(window);
+                        rebuilt.push((stripe, window, facts));
+                    }
                 }
             }
             self.report.fact_and_compact_ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -253,6 +257,41 @@ impl BulkWindowIngestSession {
             }
         }
         Ok(count)
+    }
+}
+
+impl BulkWindowIngestSession {
+    /// Notes what the window summaries need to know, see [`AddedPeople`]. Call it right before the
+    /// commit.
+    pub(super) fn added_people(&self, engine: &WarptileEngine) -> AddedPeople {
+        let mut out = AddedPeople::default();
+        for meta in &self.callsets_meta {
+            if let Ok(stripe) = meta.subject.stripe_id() {
+                let set = out.subjects.entry(stripe).or_default();
+                set.add(u32::from(meta.subject.local_id().0));
+            }
+        }
+        let mut lost = self.rebuilt_windows.clone();
+        for (&stripe, windows) in &self.staged_windows {
+            for (&window, tile) in windows {
+                let Some(summary) = engine.partitions.window_summary(window) else {
+                    continue;
+                };
+                let Some(tile) = tile else {
+                    lost.insert(window);
+                    continue;
+                };
+                let old = engine.partitions.tile_stripe_ref(window, stripe);
+                let keys = (tile.object_key.clone(), old.map(|t| t.object_key.clone()));
+                let window = out.windows.entry(window).or_insert_with(|| AddedWindow {
+                    summary: summary.clone(),
+                    tiles: BTreeMap::new(),
+                });
+                window.tiles.insert(stripe, keys);
+            }
+        }
+        out.windows.retain(|window, _| !lost.contains(window));
+        out
     }
 }
 

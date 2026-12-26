@@ -264,6 +264,7 @@ const fn test_name(test: CaseControlTest) -> &'static str {
         CaseControlTest::Undefined => "NA",
         CaseControlTest::Score => "SCORE",
         CaseControlTest::Firth => "FIRTH",
+        CaseControlTest::ApproximateFirth => "FIRTH_APPROX",
     }
 }
 

@@ -42,6 +42,7 @@ use crate::tile_cache::{
     DEFAULT_TILE_CACHE_CAPACITY, DEFAULT_TILE_CACHE_MAX_BYTES, LruSuperTileCache,
 };
 use crate::tile_codec::lookup_allele_plane_in_view;
+use crate::window_summary_add::AddedPeople;
 
 /// Object-store prefix for catalog data objects (packs, WAL, `.wtl` tiles, vectors, columns, annotations).
 pub(crate) const DATA_PREFIX: &str = "data";
@@ -126,6 +127,10 @@ pub struct WarptileEngine {
     pub(crate) query_override: Option<QueryPolicy>,
     pub(crate) writer: WriterState,
     pub(crate) redactions: Option<Redactions>,
+    /// What the last bulk import added, until its window summaries are written.
+    pub(crate) added_people: Box<AddedPeople>,
+    /// Asked before others can see a change.
+    pub(crate) guard: Option<Arc<dyn crate::CommitGuard>>,
     /// Dropped together with the engine; see [`WarptileEngine::hold`].
     pub(crate) held: Option<Box<dyn std::any::Any + Send + Sync>>,
 }

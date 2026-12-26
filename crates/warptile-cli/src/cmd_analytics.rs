@@ -123,6 +123,10 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         GwasFormatArg::Tsv if args.traits.case_control => Layout::CaseControl,
         GwasFormatArg::Tsv => Layout::Quantitative,
     };
+    // GWAS-SSF has no column that would mark an approximation.
+    if args.exact_firth || layout == Layout::Ssf {
+        plan.require_exact_firth();
+    }
     let output = test_region(
         &engine,
         &mut meta,
