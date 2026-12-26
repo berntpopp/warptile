@@ -262,6 +262,11 @@ pub(super) fn parse_gq(s: &str, notes: &IngestNotes) -> Result<Option<u8>, CoreE
     }
 }
 
+/// The `INFO` fields that [`parse_raw_info`] reads in every mode.
+pub(super) const STRUCTURAL_INFO: [&str; 10] = [
+    "END", "DP", "SVLEN", "SVTYPE", "SVCLAIM", "SOMATIC", "M5mC", "M5MC", "M5hmC", "M5HMC",
+];
+
 /// Parses `INFO`; `sample_count` decides whether `DP` can describe a sample.
 ///
 /// # Errors

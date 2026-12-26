@@ -16,7 +16,7 @@ const HEADER: &str = "##fileformat=VCFv4.2
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC
 ";
 
-fn header() -> vcf::Header {
+pub(in crate::vcf_ingest) fn header() -> vcf::Header {
     let mut header: vcf::Header = HEADER.parse().unwrap();
     *header.string_maps_mut() = vcf::header::StringMaps::try_from(&header).unwrap();
     header

@@ -109,7 +109,7 @@ fn take_field<'a, 'h>(
 }
 
 /// Reads a type descriptor: code of the type and number of values.
-fn take_type(bytes: &mut &[u8]) -> Option<(u8, usize)> {
+pub(super) fn take_type(bytes: &mut &[u8]) -> Option<(u8, usize)> {
     let (&first, rest) = bytes.split_first()?;
     *bytes = rest;
     let kind = first & 0x0f;
@@ -125,7 +125,7 @@ fn take_type(bytes: &mut &[u8]) -> Option<(u8, usize)> {
     Some((kind, usize::try_from(count).ok()?))
 }
 
-fn take_integer(bytes: &mut &[u8], kind: u8) -> Option<i32> {
+pub(super) fn take_integer(bytes: &mut &[u8], kind: u8) -> Option<i32> {
     let width = match kind {
         1 => 1,
         2 => 2,
@@ -188,6 +188,14 @@ fn push_integers(values: impl Iterator<Item = i32>, missing: i32, out: &mut Vec<
 }
 
 fn push_integer(value: i32, out: &mut Vec<u8>) {
+    // Most depths and qualities have two digits.
+    if let Ok(small @ 0..=99) = u8::try_from(value) {
+        if small >= 10 {
+            out.push(b'0' + small / 10);
+        }
+        out.push(b'0' + small % 10);
+        return;
+    }
     if value < 0 {
         out.push(b'-');
     }
