@@ -28,7 +28,7 @@ pub async fn run_samples(args: &SamplesArgs) -> Result<serde_json::Value, CoreEr
     require_store(&args.access).await?;
     let changes = args.input.is_some() || !args.remove.is_empty();
     if changes {
-        changing(&args.access, samples(args)).await
+        changing(&args.access, Box::pin(samples(args))).await
     } else {
         samples(args).await
     }

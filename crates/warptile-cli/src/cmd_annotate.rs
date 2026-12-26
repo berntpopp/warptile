@@ -41,7 +41,7 @@ const WINDOWS_PER_BATCH: usize = 64;
 /// Returns [`CoreError::Codec`] or [`CoreError::NotFound`] if target alleles cannot be resolved.
 pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
     require_store(&args.access).await?;
-    changing(&args.access, annotate(args)).await
+    changing(&args.access, Box::pin(annotate(args))).await
 }
 
 async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {

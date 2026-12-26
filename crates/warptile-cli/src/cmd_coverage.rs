@@ -35,7 +35,7 @@ pub async fn run_coverage(args: &CoverageArgs) -> Result<Value, CoreError> {
     require_store(&args.access).await?;
     let changes = args.input.is_some() || args.list.is_some() || !args.remove.is_empty();
     if changes {
-        changing(&args.access, coverage(args)).await
+        changing(&args.access, Box::pin(coverage(args))).await
     } else {
         coverage(args).await
     }

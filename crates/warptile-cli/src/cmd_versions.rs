@@ -31,7 +31,7 @@ use crate::versions::{CarriedSites, ChangeBatch, read_targets, use_callsets};
 /// or [`CoreError::Codec`] for callsets that cannot become current, and read and write errors.
 pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     require_store(&args.access).await?;
-    changing(&args.access, switch(args)).await
+    changing(&args.access, Box::pin(switch(args))).await
 }
 
 async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {

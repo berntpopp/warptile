@@ -41,7 +41,7 @@ pub async fn run_init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
         share: args.share_names,
         adopt_local: args.adopt_local_names,
     };
-    changing_names(&args.access, options, init(args)).await
+    changing_names(&args.access, options, Box::pin(init(args))).await
 }
 
 async fn init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
@@ -123,7 +123,7 @@ async fn init(args: &InitArgs) -> Result<serde_json::Value, CoreError> {
 /// # Errors
 /// Returns lock, parse, BED/QC, capsule, catalog, or storage errors.
 pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
-    changing(&args.access, ingest(args)).await
+    changing(&args.access, Box::pin(ingest(args))).await
 }
 
 async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
@@ -205,7 +205,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         ));
     }
     require_store(&args.access).await?;
-    changing(&args.access, delete(args)).await
+    changing(&args.access, Box::pin(delete(args))).await
 }
 
 async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
@@ -326,7 +326,7 @@ async fn remove_from_engine(
 /// Propagates compaction or manifest commit errors.
 pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     require_store(&args.access).await?;
-    changing(&args.access, compact(args)).await
+    changing(&args.access, Box::pin(compact(args))).await
 }
 
 async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {

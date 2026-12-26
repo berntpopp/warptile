@@ -111,7 +111,7 @@ pub async fn changing_names<T>(
         return work.await;
     }
     let change = Change::begin(access, options, lock).await?;
-    let result = Box::pin(work).await?;
+    let result = work.await?;
     change.state.publish(None).await?;
     change.state.end().await?;
     Ok(result)
@@ -449,12 +449,11 @@ impl SharedState {
         let mut known = BTreeMap::new();
         for (name, id) in &local {
             let before = record.names.get(name).filter(|known| known.id == *id);
-            let now = match before {
-                Some(before) => before.clone(),
-                None => {
-                    let path = self.meta_root.join(name);
-                    now_known(&path, StoredFile::of(&path)?)?
-                }
+            let now = if let Some(before) = before {
+                before.clone()
+            } else {
+                let path = self.meta_root.join(name);
+                now_known(&path, StoredFile::of(&path)?)?
             };
             known.insert(name.clone(), now);
         }

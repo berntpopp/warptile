@@ -43,7 +43,7 @@ fail() {
   exit 1
 }
 
-for batch in 1 2 3 4 5 6; do
+for batch in 1 2 3 4 5; do
   python3 -I "$here/make_vcf.py" 6 120 "$batch" >"$work/$batch.vcf"
 done
 
@@ -155,6 +155,64 @@ turns encrypted-names
 flags=()
 refused "keyring" on a gs://bucket/turns samples
 
+# A store of an older release has no shared files. $1 gets the catalog and tiles of the store $2.
+older() {
+  local part
+  for part in data catalog; do
+    python3 -I "$here/objects.py" "$GOOGLE_BASE_URL" --copy "bucket/$2/$part/" "bucket/$1/$part/"
+  done
+}
+serve
+rm -rf "$work"/{a,b,reader}
+on a gs://bucket/new init >/dev/null
+add a gs://bucket/new 1
+add a gs://bucket/new 2
+cp -r "$work/a" "$work/b"
+rm "$work"/{a,b}/warptile_meta/.shared.json
+older old new
+bucket=gs://bucket/old
+refused "does not have the list of alleles" on reader $bucket query --mode summary --contig chr1
+test "$(visible a $bucket 2 1.vcf 2.vcf)" = 2
+refused "are not complete" on reader $bucket compact
+on elsewhere $bucket/2 init >/dev/null
+add elsewhere $bucket/2 1
+cp "$work/elsewhere/warptile_meta/alleles.wmeta" "$work/b/warptile_meta/"
+refused "are not complete" on b $bucket compact
+refused "are not complete" add b $bucket 3
+[[ -z $(python3 -I "$here/objects.py" "$GOOGLE_BASE_URL" "bucket/old/meta/(HEAD|files)") ]] ||
+  fail "an incomplete list was published"
+on a $bucket compact >/dev/null
+add a $bucket 3
+add a $bucket 4
+facts a $bucket "$work/older"
+same "$work/four" "$work/older"
+test "$(visible reader $bucket 4 1.vcf 2.vcf 3.vcf 4.vcf)" = 4
+echo "ok: a store of an older release"
+
+# What leaves the machine does not name a person or an input file, unless this is asked for.
+rm -rf "$work"/{a,b,reader}
+bucket=gs://bucket/private
+sed 's/^##contig/##bcftools_viewCommand=view Smith.vcf\n&/' "$work/1.vcf" >"$work/Smith.vcf"
+printf 'chr1\t1\t99999\n' >"$work/Smith.bed"
+printf 'CHROM\tPOS\tREF\tALT\tgene\n' >"$work/Smith.tsv"
+grep -v '^#' "$work/1.vcf" | awk -F'\t' '$5 !~ /,/ {print $1"\t"$2"\t"$4"\t"$5"\tG1"}' >>"$work/Smith.tsv"
+on a $bucket init >/dev/null
+on a $bucket ingest --input "$work/Smith.vcf" --subject-id 100 --label "Smith family" >/dev/null
+on a $bucket regions --add "panel=$work/Smith.bed" >/dev/null
+on a $bucket coverage --input "$work/Smith.bed" --targets --sample B1S001 >/dev/null
+on a $bucket annotate --name genes --input "$work/Smith.tsv" >/dev/null
+for text in Smith B1S0; do
+  found=$(python3 -I "$here/objects.py" "$GOOGLE_BASE_URL" --with $text | grep "^bucket/private/" || true)
+  [[ -z $found ]] || fail "$text is in $found"
+done
+python3 -I "$here/objects.py" "$GOOGLE_BASE_URL" bucket/private/meta/files >"$work/before"
+on a $bucket delete --shred-subject 101 >/dev/null
+test "$(on a $bucket cleanup --dry-run | grep outdated_shared_files | tr -dc 0-9)" = 0
+python3 -I "$here/objects.py" "$GOOGLE_BASE_URL" bucket/private/meta/files >"$work/after"
+# The coverage of the erased subject and the lists with its alleles.
+test "$(comm -23 "$work/before" "$work/after" | wc -l)" -ge 3
+echo "ok: names stay on the machine"
+
 # All at the same time, while a third machine reads.
 flags=(--plaintext)
 serve --latency-ms 3
@@ -178,27 +236,99 @@ echo "ok: at the same time ($reads reads)"
 
 # One that sleeps through its lease must not write any more.
 serve --latency-ms 20
-rm -rf "$work"/{a,b,reader}
-bucket=gs://bucket/slept
-on a $bucket init --share-names >/dev/null
-add a $bucket 1
 stopped=0
-for delay in 0.1 0.2 0.3 0.4 0.5 0.6 0.8; do
+number=0
+for delay in 0.05 0.15 0.25 0.35 0.45 0.55 0.65 0.8 1 1.2; do
+  rm -rf "$work"/{a,b,reader}
+  number=$((number + 1))
+  bucket=gs://bucket/slept$number
+  on a $bucket init --share-names >/dev/null
+  add a $bucket 1
   add a $bucket 2 2>"$work/slept" &
   sleeper=$!
   sleep "$delay"
-  pid=$(pgrep -P $sleeper || echo $sleeper)
-  kill -STOP $pid 2>/dev/null || true
-  add b $bucket 3
-  kill -CONT $pid 2>/dev/null || true
+  pid=$(pgrep -P $sleeper || true)
+  [[ -z $pid ]] || kill -STOP "$pid"
+  add b $bucket 3 2>/dev/null
+  [[ -z $pid ]] || kill -CONT "$pid"
   wait $sleeper || stopped=$((stopped + 1))
   batches=$(visible reader $bucket 2 1.vcf 2.vcf 3.vcf)
   [[ $batches = 3 ]] || add a $bucket 2
-  test "$(visible reader $bucket 3 1.vcf 2.vcf 3.vcf)" = 3
-  for person in 2 3; do
-    for i in 0 1 2 3 4 5; do on a $bucket delete --callset-id $((person * 100 + i)) >/dev/null; done
-  done
-  test "$(visible b $bucket 1 1.vcf 2.vcf 3.vcf)" = 1
-  break
+  add b $bucket 4
+  facts reader $bucket "$work/slept"
+  same "$work/four" "$work/slept"
 done
-echo "ok: a machine that sleeps ($stopped stopped)"
+[[ $stopped -gt 0 ]] || fail "no machine lost its lease"
+echo "ok: a machine that sleeps ($stopped of $number stopped)"
+
+# Objects that no head refers to, after everything a crash can leave behind.
+leftovers() { # machine store
+  on "$1" "$2" cleanup --dry-run | grep outdated_shared_files | tr -dc 0-9
+}
+if WARPTILE_TEST_CRASH_AT=1 "$warptile" init --store "$work/try" >/dev/null 2>&1; then
+  echo "skipped: a crash at every point, which needs a debug build"
+else
+  serve
+  # Stops a command of machine a at every point. Machine b goes on in its place, then machine a.
+  crashes() { # label command...
+    local label=$1 point=0 bucket
+    shift
+    while true; do
+      point=$((point + 1))
+      rm -rf "$work"/{a,b,reader}
+      bucket=gs://bucket/$label$point
+      cp -r "$work/a.$label" "$work/a"
+      python3 -I "$here/objects.py" "$GOOGLE_BASE_URL" --copy "bucket/$label/" "bucket/$label$point/"
+      if WARPTILE_TEST_CRASH_AT=$point on a $bucket "$@" >/dev/null 2>&1; then
+        break
+      fi
+      "after_$label" $bucket
+    done
+    echo "ok: $label stopped at each of $((point - 1)) points"
+  }
+
+  after_import() {
+    local batches
+    batches=$(visible reader "$1" 1 1.vcf 2.vcf 3.vcf)
+    add b "$1" 3
+    batches=$(visible reader "$1" 2 1.vcf 2.vcf 3.vcf)
+    [[ $batches = 3 ]] || add a "$1" 2
+    add b "$1" 4
+    facts reader "$1" "$work/crashed"
+    same "$work/four" "$work/crashed"
+    on b "$1" cleanup >/dev/null
+    test "$(leftovers b "$1")" = 0
+  }
+  rm -rf "$work"/{a,b,reader}
+  on a gs://bucket/import init --share-names >/dev/null
+  add a gs://bucket/import 1
+  mv "$work/a" "$work/a.import"
+  crashes import ingest --input "$work/2.vcf" --bulk-load --subject-id 200 --callset-id 200
+
+  # An erasure that one machine began is finished by another one that has the names.
+  on local2 "$work/erased" init >/dev/null
+  for batch in 1 2; do add local2 "$work/erased" $batch; done
+  on local2 "$work/erased" delete --shred-subject 101 >/dev/null
+  facts local2 "$work/erased" "$work/without"
+  after_erasure() {
+    # Nothing in between is shown: it is all there, or refused.
+    if on reader "$1" query --mode summary --contig chr1 --out "$work/during" >"$work/out" 2>&1; then
+      cmp "$work/during" "$work/with.tsv" || cmp "$work/during" "$work/without.tsv"
+    else
+      grep -q "erasure" "$work/out" || fail "a read said: $(cat "$work/out")"
+    fi
+    on b "$1" compact >/dev/null 2>&1
+    on b "$1" delete --shred-subject 101 >/dev/null
+    facts b "$1" "$work/crashed"
+    same "$work/without" "$work/crashed"
+    test "$(leftovers b "$1")" = 0
+    [[ -z $(python3 -I "$here/objects.py" "$GOOGLE_BASE_URL" --with B1S001 | grep "^${1#gs://}/meta") ]] ||
+      fail "the name of an erased person is in the bucket"
+  }
+  rm -rf "$work"/{a,b,reader}
+  on a gs://bucket/erasure init --share-names >/dev/null
+  for batch in 1 2; do add a gs://bucket/erasure $batch; done
+  facts a gs://bucket/erasure "$work/with"
+  mv "$work/a" "$work/a.erasure"
+  crashes erasure delete --shred-subject 101
+fi

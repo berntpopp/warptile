@@ -143,7 +143,7 @@ fn describe(report: &CleanupReport) -> serde_json::Value {
 /// Propagates the errors of opening the store and of deleting files.
 pub async fn run_cleanup(args: &CleanupArgs) -> Result<serde_json::Value, CoreError> {
     require_store(&args.access).await?;
-    changing(&args.access, cleanup(args)).await
+    changing(&args.access, Box::pin(cleanup(args))).await
 }
 
 async fn cleanup(args: &CleanupArgs) -> Result<serde_json::Value, CoreError> {

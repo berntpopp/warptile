@@ -12,6 +12,8 @@ Fault injection (seeded):
   --lose-rate P   apply a write, then answer 503 (a lost acknowledgement)
 
 GET /_stats returns request counters as JSON, GET /_objects object sizes.
+GET /_copy?from=PREFIX&to=PREFIX copies objects,
+GET /_grep?text=TEXT names those that contain a text.
 """
 import argparse
 import email.utils
@@ -85,6 +87,19 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 sizes = {f"{b}/{k}": len(v[0]) for (b, k), v in OBJECTS.items()}
             return self.reply(200, json.dumps(sizes).encode())
+        if url.path == "/_grep":
+            text = query["text"][0].encode()
+            with LOCK:
+                found = {f"{b}/{k}": 0 for (b, k), v in OBJECTS.items() if text in v[0]}
+            return self.reply(200, json.dumps(found).encode())
+        if url.path == "/_copy":
+            old, new = query["from"][0], query["to"][0]
+            with LOCK:
+                for (bucket, key), value in list(OBJECTS.items()):
+                    if f"{bucket}/{key}".startswith(old):
+                        name = new + f"{bucket}/{key}"[len(old):]
+                        OBJECTS[tuple(name.split("/", 1))] = value
+            return self.reply(200)
         if ARGS.latency_ms:
             time.sleep(ARGS.latency_ms / 1000)
         with LOCK:

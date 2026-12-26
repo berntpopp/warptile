@@ -33,7 +33,7 @@ use crate::store_open::{
 /// Returns [`CoreError::NotFound`] if `old_callset_id` does not exist or propagates ingest/replace errors.
 pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     require_store(&args.access).await?;
-    changing(&args.access, replace(args)).await
+    changing(&args.access, Box::pin(replace(args))).await
 }
 
 async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {

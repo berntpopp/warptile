@@ -25,7 +25,7 @@ pub async fn run_regions(args: &RegionsArgs) -> Result<Value, CoreError> {
     require_store(&args.access).await?;
     let changes = !args.add.is_empty() || !args.remove.is_empty();
     if changes {
-        changing(&args.access, regions(args)).await
+        changing(&args.access, Box::pin(regions(args))).await
     } else {
         regions(args).await
     }

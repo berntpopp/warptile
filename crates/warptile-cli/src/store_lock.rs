@@ -211,6 +211,8 @@ mod tests {
             local_state_dir: None,
             keyring: None,
             plaintext: false,
+            wait_for_writer: 0,
+            shared: std::sync::Arc::default(),
         };
         let err = open_keyring_for_write(&access).unwrap_err().to_string();
         assert!(err.contains("--keyring") && err.contains("--local-state-dir"));

@@ -135,10 +135,16 @@ Run `cargo run -p warptile-cli -- <subcommand> --help` for full option details.
 All store subcommands encrypt `.warp` capsules by default with `<store>/warptile_meta/keyring.wkey`
 (override with `--keyring <PATH>` or opt out with `--plaintext`) and serialize local mutations
 with an advisory lock on `<store>/warptile_meta/.write.lock`. Writing an encrypted `gs://` store
-requires `--keyring` or `--local-state-dir`. For a `gs://` store, sample names, VCF headers and the
-list of sites are kept only in that local directory: other machines need a copy of it to use names,
-and after `delete --shred-subject` every copy must be replaced, since it still names the subject. Only `init` and `ingest` create a store; every other
+requires `--keyring` or `--local-state-dir`. Only `init` and `ingest` create a store; every other
 command fails when `--store` does not exist.
+
+Several machines can use one `gs://` store. The list of alleles, annotations, coverage and regions are
+kept in the bucket. One machine at a time changes the store; others wait (`--wait-for-writer SECONDS`).
+Sample names, VCF headers and names of input files stay in `--local-state-dir` of the machine that
+wrote last. Commands that need them stop on other machines until its `warptile_meta/` is copied there.
+`init --share-names` keeps them in the bucket too, encrypted unless the store is `--plaintext`. The
+keyring is never uploaded: copy it after every import, and replace every copy after
+`delete --shred-subject`, since it still names the subject. [Details](docs/spec/shared-state-v1.md).
 
 | Subcommand | Purpose |
 | --- | --- |
@@ -633,6 +639,7 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
 - [Cleanup of Outdated Files](docs/spec/cleanup-v1.md)
+- [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)
