@@ -32,7 +32,7 @@ pub(crate) struct StripeSubjects {
 }
 
 impl StripeSubjects {
-    fn contains(&self, local: u16) -> bool {
+    pub(crate) fn contains(&self, local: u16) -> bool {
         let word = self.words.get(usize::from(local >> 6));
         word.is_some_and(|w| w >> (local & 63) & 1 == 1)
     }
@@ -59,24 +59,7 @@ pub(crate) fn inputs_digest(
 ) -> Result<InputsNow, CoreError> {
     let mut later = StripeSubjectSets::new();
     let mut w = WireWriter::with_capacity(1024);
-    w.write_u32(EVALUATION_VERSION);
-    w.write_u16(window.contig.0);
-    w.write_u32(window.window_idx);
-    w.write_u8(ctx.policy.min_ref_band as u8);
-    w.write_u32(ctx.policy.min_dp);
-    let (kind, sex_regions) = match ctx.manifest.contig_kind(window.contig) {
-        ContigPloidyKind::Autosome => (0, None),
-        ContigPloidyKind::ChrX => (1, Some(&ctx.manifest.par.x_par)),
-        ContigPloidyKind::ChrY => (2, Some(&ctx.manifest.par.y_par)),
-        ContigPloidyKind::Mitochondrial => (3, None),
-    };
-    w.write_u8(kind);
-    write_intervals(&mut w, sex_regions.into_iter().flatten().copied())?;
-    for modality in order.0 {
-        if modalities & modality.bit() != 0 {
-            write_modality_filters(&mut w, ctx, window, modality)?;
-        }
-    }
+    let has_sex = write_window_inputs(&mut w, ctx, window, order, modalities)?;
     let mut subjects = subjects.iter();
     for stripe in ctx.stripes_in_window(window) {
         let tile = ctx.partitions.tile_stripe_ref(window, stripe);
@@ -116,9 +99,7 @@ pub(crate) fn inputs_digest(
                 w.write_u64(now & then);
             }
         }
-        if sex_regions.is_some()
-            && let Some(karyotypes) = ctx.partitions.stripe_karyotypes(stripe)
-        {
+        if has_sex && let Some(karyotypes) = ctx.partitions.stripe_karyotypes(stripe) {
             for (local, karyotype) in karyotypes.iter() {
                 if known.contains(local.0) {
                     w.write_u16(local.0);
@@ -136,13 +117,64 @@ pub(crate) fn inputs_digest(
     })
 }
 
+/// Digest of what the counts of all subjects of `window` depend on.
+pub(crate) fn window_digest(
+    ctx: QueryContext<'_>,
+    window: WindowId,
+    order: PrecedenceOrder,
+    modalities: u8,
+) -> Result<[u8; 32], CoreError> {
+    let mut w = WireWriter::with_capacity(256);
+    write_window_inputs(&mut w, ctx, window, order, modalities)?;
+    Ok(sha256_bytes(w.as_slice()))
+}
+
+/// Writes what the counts of all subjects of `window` depend on. Tells whether these also depend on
+/// karyotypes.
+fn write_window_inputs(
+    w: &mut WireWriter,
+    ctx: QueryContext<'_>,
+    window: WindowId,
+    order: PrecedenceOrder,
+    modalities: u8,
+) -> Result<bool, CoreError> {
+    w.write_u32(EVALUATION_VERSION);
+    w.write_u16(window.contig.0);
+    w.write_u32(window.window_idx);
+    w.write_u8(ctx.policy.min_ref_band as u8);
+    w.write_u32(ctx.policy.min_dp);
+    let (kind, sex_regions) = match ctx.manifest.contig_kind(window.contig) {
+        ContigPloidyKind::Autosome => (0, None),
+        ContigPloidyKind::ChrX => (1, Some(&ctx.manifest.par.x_par)),
+        ContigPloidyKind::ChrY => (2, Some(&ctx.manifest.par.y_par)),
+        ContigPloidyKind::Mitochondrial => (3, None),
+    };
+    w.write_u8(kind);
+    write_intervals(w, sex_regions.into_iter().flatten().copied())?;
+    for modality in order.0 {
+        if modalities & modality.bit() != 0 {
+            write_modality_filters(w, ctx, window, modality)?;
+        }
+    }
+    Ok(sex_regions.is_some())
+}
+
+/// Subjects of a stripe without a tile in `window` that have uncompacted data there.
+pub(crate) fn unknown_wal_subjects(
+    ctx: QueryContext<'_>,
+    window: WindowId,
+    stripe: SubjectStripeId,
+) -> Bitmap {
+    wal_subjects(window, ctx.wal.entries(window, stripe))
+}
+
 /// Digest of the records of known subjects, if there are any, and the other subjects.
-type WalInputs = (Option<[u8; 32]>, Bitmap);
+pub(crate) type WalInputs = (Option<[u8; 32]>, Bitmap);
 
 /// Digest of the uncompacted records of a stripe apart from those of subjects that are not `known`,
 /// which are returned. `None` if there are too many, or if one is about a modality that is not among
 /// `modalities`.
-fn wal_digest<'a>(
+pub(crate) fn wal_digest<'a>(
     window: WindowId,
     entries: impl Iterator<Item = &'a WalEntry>,
     modalities: u8,
@@ -220,7 +252,7 @@ fn write_intervals(
     Ok(())
 }
 
-const fn karyotype_code(karyotype: SexKaryotype) -> u8 {
+pub(crate) const fn karyotype_code(karyotype: SexKaryotype) -> u8 {
     match karyotype {
         SexKaryotype::XX => 1,
         SexKaryotype::XY => 2,

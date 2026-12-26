@@ -36,16 +36,26 @@ pub(crate) enum ScanSubjects<'a> {
     All,
     /// These subjects, none of whom has data in the tiles.
     OnlyUncompacted(&'a StripeSubjectSets),
+    /// These subjects. Tiles of other stripes are not opened.
+    Only(&'a StripeSubjectSets),
     /// Everybody else.
     Except(&'a StripeSubjectSets),
 }
 
 impl ScanSubjects<'_> {
+    /// Whether any subject of `stripe` can be among them.
+    pub(crate) fn has_stripe(&self, stripe: SubjectStripeId) -> bool {
+        match self {
+            Self::All | Self::Except(_) => true,
+            Self::OnlyUncompacted(sets) | Self::Only(sets) => sets.contains_key(&stripe),
+        }
+    }
+
     /// Drops the subjects of `stripe` that are not to be evaluated from `subjects`.
     pub(crate) fn restrict(&self, stripe: SubjectStripeId, subjects: &mut Bitmap) {
         match self {
             Self::All => {}
-            Self::OnlyUncompacted(sets) => match sets.get(&stripe) {
+            Self::OnlyUncompacted(sets) | Self::Only(sets) => match sets.get(&stripe) {
                 Some(set) => subjects.and_inplace(set),
                 None => subjects.clear(),
             },

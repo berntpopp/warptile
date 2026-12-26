@@ -4,6 +4,7 @@ pub mod adversarial_core;
 pub mod adversarial_safety;
 pub mod assert_analytics;
 pub mod assertions;
+pub mod batches;
 pub mod ops;
 pub mod ops_exec;
 pub mod ops_versions;

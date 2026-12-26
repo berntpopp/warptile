@@ -114,8 +114,12 @@ mod tile_range_cache;
 mod tile_range_query;
 mod uncompacted_counts;
 mod window_summary;
+mod window_summary_add;
 mod window_summary_extend;
 mod window_summary_inputs;
+mod window_summary_stripes;
+mod window_summary_wire;
+mod window_track;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
 pub use analytics_case_control::{CaseControlCounts, CaseControlTest, GroupCounts, TraitKind};
@@ -198,7 +202,8 @@ pub use store_uri::StoreUri;
 pub use stored_facts::{AlleleNumbers, FactOwner, decode_stored_facts, encode_stored_facts};
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};
-pub use window_summary::{
-    MAGIC_WINDOW_SUMMARY_V1, MAGIC_WINDOW_SUMMARY_V2, MAGIC_WINDOW_SUMMARY_V3, WindowSummary,
-    allele_list_digest,
+pub use window_summary::{WindowSummary, allele_list_digest};
+pub use window_summary_wire::{
+    MAGIC_WINDOW_SUMMARY_V1, MAGIC_WINDOW_SUMMARY_V2, MAGIC_WINDOW_SUMMARY_V3,
+    MAGIC_WINDOW_SUMMARY_V4,
 };
