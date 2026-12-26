@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_core::{
     AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, SubjectStripeId,
-    VariantClass, WindowId,
+    SubthresholdWitness, VariantClass, WindowId,
 };
 use warptile_stripe::SitePlane;
 
@@ -17,6 +17,9 @@ use crate::analytics_depth_levels::{
 };
 use crate::analytics_group_condition::{ConditionRow, GenotypeCondition, GroupVerdict};
 use crate::analytics_group_members::{ClassCounts, Members, insert, is_in};
+use crate::analytics_group_reads::{
+    KnownReads, KnownReadsByAllele, OpenLists, OpenSubjects, ReadsPart, add_others,
+};
 use crate::engine::WarptileEngine;
 use crate::facts::allele_scan_locus;
 use crate::query_eval::ExpectedPloidy;
@@ -44,17 +47,19 @@ pub struct GroupCount {
     pub with_copy: u32,
 }
 
-/// A carrier for whom [`GroupVerdict::Open`] leaves a test undecided.
+/// A genotype for which [`GroupVerdict::Open`] leaves a test undecided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenGenotype {
     /// Index of the test.
     pub test: usize,
-    /// The carrier.
+    /// The subject.
     pub subject: GlobalSubjectId,
     /// Technology of the callset with the genotype.
     pub modality: ModalitySlot,
     /// Number that the condition gave.
     pub case: u16,
+    /// Reads of the allele, for a subject without it. `None` for carriers.
+    pub witness: Option<SubthresholdWitness>,
 }
 
 /// Results of all tests for one allele.
@@ -64,10 +69,12 @@ pub struct AlleleGroupCounts {
     pub pos_0based: u32,
     /// Identifier.
     pub allele_uid: AlleleUid,
-    /// One entry per test. Subjects of `open` are not counted.
+    /// One entry per test. Subjects of `open` and `open_others` are not counted.
     pub counts: Vec<GroupCount>,
-    /// Carriers whose tests are not decided.
+    /// Carriers, and others with a witness, whose tests are not decided.
     pub open: Vec<OpenGenotype>,
+    /// Subjects without the allele and without a witness whose tests are not decided.
+    pub open_others: Vec<OpenSubjects>,
 }
 
 struct StripeGroups {
@@ -219,9 +226,15 @@ impl<'t> ScanTests<'t> {
         out
     }
 
+    /// Whether the reads of calls without the allele matter.
+    fn by_other_reads(&self) -> bool {
+        self.parts.iter().any(|part| part.row.needs_other_reads())
+    }
+
     /// Whether [`Visit::Called`] tells enough.
     fn needs_planes_only(&self) -> bool {
-        self.technology.is_none() && !self.by_quality && !self.has_open && self.depths.is_empty()
+        let needs_scan = self.by_quality || self.has_open || self.by_other_reads();
+        self.technology.is_none() && !needs_scan && self.depths.is_empty()
     }
 }
 
@@ -241,6 +254,8 @@ struct Cell<'v, 'a> {
     no_copy: &'v [u64],
     /// Subjects by coverage, one mask for each of [`ScanTests::depths`].
     depth: &'v [Vec<u64>],
+    /// What is known about the reads of the allele.
+    reads: Option<&'v Vec<KnownReads>>,
 }
 
 impl Cell<'_, '_> {
@@ -272,7 +287,7 @@ impl Cell<'_, '_> {
 
     /// Adds the subjects of this stripe to `totals`, where `with_copy` counts those without a copy
     /// until all stripes are done.
-    fn add(&self, tests: &ScanTests<'_>, totals: &mut [GroupCount], open: &mut Vec<OpenGenotype>) {
+    fn add(&self, tests: &ScanTests<'_>, totals: &mut [GroupCount], open: &mut OpenLists<'_>) {
         let mut last = None;
         for &(test, group) in &tests.tests {
             if let (Some(members), Some(total)) = (self.members(group), totals.get_mut(test)) {
@@ -286,6 +301,7 @@ impl Cell<'_, '_> {
         }
         let mut last = None;
         let mut listed = Vec::new();
+        let mut by_reads = Vec::new();
         for part in &tests.parts {
             let Some(members) = self.members(part.group) else {
                 continue;
@@ -299,6 +315,14 @@ impl Cell<'_, '_> {
             };
             last = Some((key, counts));
             let mut met = part.row.others(&counts);
+            if part.row.needs_other_reads() && counts.noncarrier > 0 {
+                by_reads.push(ReadsPart {
+                    test: part.test,
+                    row: part.row,
+                    members,
+                    among,
+                });
+            }
             // Uncompacted calls are listed for `FILTER`, too, as repeated ones can disagree.
             let is_hot = matches!(self.source, Source::Scan(scan, _) if scan.hot.is_some());
             if part.row.needs_gq() || part.row.has_open() || (is_hot && part.row.needs_filter()) {
@@ -311,6 +335,15 @@ impl Cell<'_, '_> {
             if let Some(total) = totals.get_mut(part.test) {
                 total.count = total.count.saturating_add(met);
             }
+        }
+        if let Source::Scan(scan, uid) = self.source
+            && !by_reads.is_empty()
+        {
+            add_others(scan, uid, self.reads, &by_reads, open, |test, met| {
+                if let Some(total) = totals.get_mut(test) {
+                    total.count = total.count.saturating_add(met);
+                }
+            });
         }
         if let Source::Scan(scan, uid) = self.source
             && !listed.is_empty()
@@ -331,11 +364,12 @@ impl Cell<'_, '_> {
                         continue;
                     }
                     if let GroupVerdict::Open(case) = verdict {
-                        open.push(OpenGenotype {
+                        open.genotypes.push(OpenGenotype {
                             test: part.test,
                             subject: GlobalSubjectId::from_stripe_and_local(scan.stripe, local),
                             modality,
                             case,
+                            witness: None,
                         });
                     } else if let Some(total) = totals.get_mut(part.test) {
                         total.count = total.count.saturating_add(1);
@@ -371,6 +405,24 @@ impl WarptileEngine {
         tests: &[GroupTest],
         class: VariantClass,
     ) -> Result<Vec<AlleleGroupCounts>, CoreError> {
+        let known = KnownReadsByAllele::default();
+        self.group_genotypes_with_reads(plan, window, alleles, tests, class, &known)
+    }
+
+    /// Like [`Self::group_genotypes`], for conditions that depend on the reads of calls without the
+    /// allele. `known` tells which of them are known to have few reads if they have no witness.
+    ///
+    /// # Errors
+    /// Same as [`Self::group_genotypes`].
+    pub fn group_genotypes_with_reads(
+        &self,
+        plan: &GroupPlan,
+        window: WindowId,
+        alleles: &BTreeSet<AlleleUid>,
+        tests: &[GroupTest],
+        class: VariantClass,
+        known: &KnownReadsByAllele,
+    ) -> Result<Vec<AlleleGroupCounts>, CoreError> {
         if let Some(test) = tests.iter().find(|t| t.group >= plan.sizes.len()) {
             return Err(CoreError::NotFound(format!("sample group {}", test.group)));
         }
@@ -400,6 +452,7 @@ impl WarptileEngine {
             allele_uid,
             counts: vec![GroupCount::default(); tests.len()],
             open: Vec::new(),
+            open_others: Vec::new(),
         };
         let mut out: Vec<AlleleGroupCounts> = sites.into_iter().map(empty).collect();
         let depth = plan.depth.as_ref().filter(|_| needs_depth);
@@ -417,6 +470,7 @@ impl WarptileEngine {
                     tests: &tests,
                     changes: &changes,
                     without_copy: &without_copy,
+                    known,
                 };
                 self.count_groups(&work, &request, &mut out)
             })
@@ -453,6 +507,9 @@ impl WarptileEngine {
         if tests.by_quality {
             scan.load_exact_quality()?;
         }
+        if tests.by_other_reads() {
+            scan.load_witnesses()?;
+        }
         if tests.needs_planes_only() {
             scan.expect_called(|stripe| stripes.get(&stripe).map(|s| s.live.as_slice()));
         }
@@ -484,8 +541,13 @@ impl WarptileEngine {
                     source,
                     no_copy,
                     depth: depth.as_ref().map_or(&[], |d| d.masks(id)),
+                    reads: work.known.get(&site.allele_uid),
                 };
-                cell.add(tests, &mut site.counts, &mut site.open);
+                let mut open = OpenLists {
+                    genotypes: &mut site.open,
+                    subjects: &mut site.open_others,
+                };
+                cell.add(tests, &mut site.counts, &mut open);
             };
         scan.visit(|event| {
             match event {
@@ -525,4 +587,5 @@ struct GroupScan<'a> {
     tests: &'a ScanTests<'a>,
     changes: &'a [DepthLevelChange],
     without_copy: &'a WithoutCopy,
+    known: &'a KnownReadsByAllele,
 }

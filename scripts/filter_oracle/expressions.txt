@@ -250,6 +250,33 @@ chrom == X and count(sex == 1, hom and dp >= 10) >= 1
 chrom == chrM and any(everyone, carrier and ab >= 0.9)
 any(everyone, carrier and dp >= 255) and none(everyone, carrier and dp < 100)
 
+# Reads of calls without the allele
+any("S03", het and dp >= 10 and ab >= 0.25) and none("S01", ad >= 2) and none("S02", ad >= 2)
+any("S03", carrier) and all("S01", noncarrier and ad < 2) and all("S02", noncarrier and ad < 2)
+any("S03", carrier) and any("S01", noncarrier and ad >= 2)
+any(everyone, noncarrier and ad >= 2)
+count(everyone, noncarrier and ad >= 1) >= 3
+count(everyone, noncarrier and ad < 2) >= 30
+count(everyone, noncarrier and not ad >= 2) >= 30
+count(everyone, noncarrier and ad == 5) >= 2
+any(everyone, noncarrier and ab >= 0.05)
+count(everyone, noncarrier and ab < 0.03) >= 30
+count(everyone, noncarrier and ab < 0.02) >= 3
+count(everyone, noncarrier and dp >= 10) >= 5
+count(everyone, noncarrier and dp >= 10 and ad >= 2) >= 2
+count(everyone, noncarrier and missing(ad)) >= 1
+count(everyone, noncarrier and not missing(ab)) >= 30
+count(everyone, noncarrier and missing(dp)) >= 1
+none(everyone, ad >= 2 or dp >= 200)
+count(everyone, ad >= 2) >= 4
+frac(everyone, ad < 2) >= 0.8
+all(everyone, carrier or nocall or ad < 2)
+any(everyone, carrier or noncarrier and ad >= 3) and af < 0.05
+count(everyone, carrier and gq >= 20 or noncarrier and ad >= 2) >= 3
+any(everyone, noncarrier and ad >= 2 and depth >= 10)
+any(everyone, noncarrier and ad >= 2, srs-wes)
+chrom == X and any(sex == 1, noncarrier and ab >= 0.1)
+
 # Regions
 in_bed(exome_v8)
 in_bed(exome_v8, 20)

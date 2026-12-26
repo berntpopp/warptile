@@ -16,6 +16,7 @@ use warptile_stripe::{
     SuperTileView,
 };
 
+use crate::analytics_group_reads::Witnesses;
 use crate::facts::{CallFact, Fact, fold_facts, is_fact_live};
 use crate::manifest::StripeStateRef;
 use crate::model::SomaticHit;
@@ -176,7 +177,7 @@ fn copy_words(dst: &mut Bits, src: &[u64]) {
 /// Scan state of one `(window, stripe)`.
 pub(crate) struct StripeScan<'a> {
     pub(crate) ctx: QueryContext<'a>,
-    window: WindowId,
+    pub(crate) window: WindowId,
     pub(crate) contig: ContigId,
     pub(crate) stripe: SubjectStripeId,
     pub(crate) words: usize,
@@ -198,6 +199,8 @@ pub(crate) struct StripeScan<'a> {
     pub(crate) shared: Option<SharedLocus>,
     pub(crate) dose: AlleleDose,
     pub(crate) phase: Option<PhaseScan>,
+    /// What [`Self::load_witnesses`] found.
+    pub(crate) witnesses: Witnesses,
     pub(crate) pos: u32,
 }
 
@@ -293,8 +296,7 @@ impl<'a> StripeScan<'a> {
         let band0_aux = aux
             .as_deref()
             .filter(|_| min_band == CallabilityBand::Band0Uncallable);
-        let mut cold = Vec::new();
-        let mut evidence = Vec::new();
+        let (mut cold, mut evidence) = (Vec::new(), Vec::new());
         for ((modality, active), section) in modalities.into_iter().zip(sections) {
             if section.is_none() && hot_modalities & modality.bit() == 0 {
                 continue;
@@ -331,6 +333,7 @@ impl<'a> StripeScan<'a> {
             dose: AlleleDose::new(words),
             phase: phase.transpose()?,
             shared: None,
+            witnesses: Witnesses::new(),
             pos: 0,
         }))
     }

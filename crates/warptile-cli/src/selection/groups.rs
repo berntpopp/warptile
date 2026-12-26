@@ -284,6 +284,7 @@ fn condition(condition: &filter::GenotypeCondition, levels: &[u32]) -> GenotypeC
             AlleleGenotype::Het { gq, pass } => Genotype::Het { gq, pass },
             AlleleGenotype::Hom { gq, pass } => Genotype::Hom { gq, pass },
             AlleleGenotype::NonCarrier => Genotype::NonCarrier,
+            AlleleGenotype::FewReads { share } => Genotype::FewReads { share },
             AlleleGenotype::NoCall => Genotype::NoCall,
             AlleleGenotype::NoCopy => Genotype::NoCopy,
         };

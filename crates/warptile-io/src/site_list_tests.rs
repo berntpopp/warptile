@@ -15,6 +15,7 @@ fn site(pos: u32, ref_bases: &str, alts: &[&str]) -> ListedSite {
         filter: pos.is_multiple_of(7).then(|| "q10;s50".to_owned()),
         end: pos.is_multiple_of(11).then_some(pos + 100),
         phased_ref: pos.is_multiple_of(2),
+        reads: None,
     }
 }
 
@@ -137,4 +138,56 @@ fn erased_alleles_leave_no_trace() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn lines_say_which_samples_have_reads() {
+    let reads = |without_depths: &[u32], without_total: Option<&[u32]>| SiteReads {
+        without_depths: without_depths.to_vec(),
+        without_total: without_total.map(<[u32]>::to_vec),
+    };
+    let known = [
+        reads(&[], Some(&[])),
+        reads(&[0, 3, 70_000], Some(&[1, 2])),
+        reads(&[5], None),
+    ];
+    // Positions 0, 250, ... of the contigs 0 to 2, with every fourth line without reads.
+    let sites = (0..10_000_u32).map(|i| {
+        let mut site = site(i * 250, "AC", &["A", "<DEL>", "AG"]);
+        site.reads = known.get(usize::try_from(i % 4).unwrap()).cloned();
+        Some(site)
+    });
+    let sites: Vec<Option<ListedSite>> = sites.collect();
+    let bytes = encode(&sites);
+    assert_eq!(decode(&bytes), sites);
+    let list = SiteList::open(&bytes).unwrap();
+    let starts = list.block_starts().unwrap();
+    assert!(starts.len() > 1 && starts.iter().all(Option::is_some));
+    let digest = CoordSystemDigest::from_descriptor("t");
+    for (contig, range) in [(0, 0..1_000), (1, 65_536..131_072), (2, 400_000..500_000)] {
+        let found = list
+            .reads_in(&starts, ContigId(contig), &range, digest)
+            .unwrap();
+        // `AC>A` is a deletion at the same base, `AC>AG` a change of the next one.
+        for (i, line) in (0_u32..).zip(sites.iter().flatten()) {
+            if line.contig != ContigId(contig) || !range.contains(&line.pos_0based) {
+                continue;
+            }
+            let pos_0based = line.pos_0based + 1;
+            let anchor = LocusAnchor::Linear {
+                contig: line.contig,
+                pos_0based,
+                ref_len: 1,
+            };
+            let payload = AllelePayload::LinearAlt {
+                ref_bases: "C".into(),
+                alt_bases: "G".into(),
+            };
+            let uid = AlleleUid::compute(digest, &anchor, &payload);
+            let same: Vec<_> = found.iter().filter(|r| r.allele_uid == uid).collect();
+            assert_eq!(same.len(), 1, "line {i}");
+            let own = same.first().unwrap().reads.as_deref();
+            assert_eq!(own, line.reads.as_ref(), "line {i}");
+        }
+    }
 }

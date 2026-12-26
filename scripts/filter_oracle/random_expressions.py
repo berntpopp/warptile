@@ -24,7 +24,7 @@ class Generator:
         self.alleles = [a for a in cohort.alleles.values() if a.entries]
         for allele in self.alleles:
             calls = [c for own in allele.calls.values() for c in own.values()]
-            allele.calls_with_reads = [c for c in calls if c.own and c.dp is not None and c.ad is not None]
+            allele.calls_with_reads = [c for c in calls if c.called and c.dp is not None and c.ad is not None]
         self.with_wes = sorted(cohort.technologies.get("srs-wes", ()))
 
     def pick(self, *items):
@@ -176,7 +176,9 @@ class Generator:
                 return f"gq {self.pick('>=', '<')} {self.rng.pick(GQ_LEVELS)}"
             return self.rng.pick(FLAGS)
         text = self.combine(atom, self.pick(0, 0, 1, 1, 2))
-        # Conditions on quality are only valid next to `carrier`.
+        # `gq` and `pass` are only valid next to `carrier`, the reads also for others.
+        if QUALITY.search(text) and not re.search(r"\b(gq|pass)\b", text) and self.rng.chance(60):
+            return self.pick(text, f"noncarrier and ({text})", f"carrier or {text}")
         return f"{self.pick('carrier', 'het', 'hom')} and ({text})" if QUALITY.search(text) else text
 
 

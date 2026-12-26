@@ -2,11 +2,12 @@
 //!
 //! [`Selection::new`] resolves the names in the expression, and [`Selection::select`] evaluates it
 //! for one window: with the sites, their annotation and the stored counts first, and with genotypes
-//! only for alleles that these leave undecided. If it asks for the reads of carriers, which are only in
-//! the capsules, [`Selection::prepare`] reads them for all windows beforehand.
+//! only for alleles that these leave undecided. If it asks for the reads of calls, most of which
+//! are only in the capsules, [`Selection::prepare`] reads them for all windows beforehand.
 
 mod alleles;
 mod groups;
+mod other_reads;
 mod reads;
 mod window;
 
@@ -35,6 +36,7 @@ use crate::filter::{
     parse_definitions,
 };
 use crate::region_set::{RegionSet, set_names};
+use crate::site_lists::SiteLists;
 use crate::store_meta::StoreMeta;
 use crate::subject_table::SEX;
 
@@ -54,6 +56,8 @@ pub struct Selection {
     regions: Option<Vec<Region>>,
     /// Samples without coverage in the groups whose depth matters.
     without_coverage: Option<usize>,
+    /// Tell which genotypes had reads.
+    lists: SiteLists,
     /// Counts that took reads.
     settled: OnceLock<SettledCounts>,
 }
@@ -67,7 +71,7 @@ pub fn stored_reads(profile: StorageProfile) -> StoredReads {
     match profile {
         StorageProfile::ClinicalDual => StoredReads::Exact,
         StorageProfile::BiobankDual => StoredReads::Rounded,
-        StorageProfile::LocusBcf => StoredReads::Nothing("locus-bcf"),
+        StorageProfile::LocusBcf => StoredReads::Witnesses("locus-bcf"),
         StorageProfile::LocusGt => StoredReads::Nothing("locus-gt"),
     }
 }
@@ -229,6 +233,7 @@ impl Selection {
             zygosity: zygosity.transpose()?,
             plan,
             without_coverage,
+            lists: meta.site_lists(),
             settled: OnceLock::new(),
         }))
     }
