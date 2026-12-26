@@ -326,6 +326,7 @@ fn encode_bcf_calls(calls: &Calls, n_alts: usize) -> Result<Vec<u8>, CoreError> 
         calls.width,
         if wide { BCF_INT16 } else { BCF_INT8 },
     )?;
+    out.extend_from_slice(&calls.packed);
     let width = calls.width.max(1);
     for (i, &allele) in calls.alleles.iter().enumerate() {
         let next = calls.alleles.get(i.saturating_add(1));

@@ -53,8 +53,8 @@ pub use pgen::{
     PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK, PgenGenotype, PgenHeader, PgenHetPhase, PgenIndex,
     PgenSample, PgenSiteMeta, PgenVariantRecord, decode_pgen_variant_dosages,
     decode_pgen_variant_sparse, encode_pgen_genotypes, encode_pgen_phased_genotypes,
-    parse_pgen_header, sanitize_plink_token, write_pgen, write_plink2_fileset, write_psam,
-    write_pvar, write_pvar_header, write_pvar_row,
+    encode_pgen_planes, parse_pgen_header, sanitize_plink_token, write_pgen, write_plink2_fileset,
+    write_psam, write_pvar, write_pvar_header, write_pvar_row,
 };
 pub use rgfa::{
     GafWalkRecord, MAX_RGFA_LINE_BYTES, NOVEL_PREVIEW_MAX_BP, RgfaGraph, RgfaLink, RgfaSegment,
@@ -69,7 +69,7 @@ pub use vcf_export::{
     AdPlMode, CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,
     CohortVcfWriter, VcfExportOptions, call_width, export_capsule_bcf, export_capsule_vcf,
     export_capsule_vcf_bgzf, export_capsule_vcf_to_string, export_cohort_summary_bcf,
-    export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
+    export_cohort_summary_vcf, export_cohort_summary_vcf_to_string, site_batches,
 };
 pub use vcf_ingest::open_text;
 pub use vcf_ingest::{

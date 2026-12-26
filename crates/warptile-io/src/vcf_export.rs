@@ -5,7 +5,9 @@ mod alleles;
 mod blocks;
 mod cohort;
 mod cohort_encode;
+mod cohort_planes;
 mod listed;
+mod parallel_bgzf;
 mod record;
 mod sample;
 mod source_form;
@@ -21,7 +23,7 @@ use warptile_catalog::{LocusQuery, WarptileEngine};
 use warptile_core::{AlleleUid, ContigId, CoreError, VariantClass};
 
 pub use self::cohort::{
-    CohortSample, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, call_width,
+    CohortSample, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, call_width, site_batches,
 };
 use self::listed::for_each_listed_record;
 use self::record::{build_capsule_record_bufs, ensure_header_definitions};

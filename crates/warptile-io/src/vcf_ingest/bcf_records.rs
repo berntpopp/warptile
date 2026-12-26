@@ -15,6 +15,7 @@ use noodles::{bcf, vcf};
 use rayon::prelude::*;
 use warptile_core::CoreError;
 
+use super::bcf_info::keep_info;
 use super::bcf_samples::push_samples;
 use super::source::MAX_RECORD_BYTES;
 
@@ -36,6 +37,8 @@ pub(super) struct BcfRecords<'r> {
     reader: Box<dyn Read + Send + 'r>,
     ready: VecDeque<Record>,
     used: Vec<Record>,
+    /// Names of the `INFO` fields to read, if not all.
+    pub(super) kept_info: Option<&'static [&'static str]>,
 }
 
 impl<'r> BcfRecords<'r> {
@@ -44,6 +47,7 @@ impl<'r> BcfRecords<'r> {
             reader,
             ready: VecDeque::new(),
             used: Vec::new(),
+            kept_info: None,
         }
     }
 
@@ -86,9 +90,13 @@ impl<'r> BcfRecords<'r> {
                 break;
             }
         }
+        let kept_info = self.kept_info;
         self.ready.par_iter_mut().for_each(|record| {
             if record.failed.is_none() {
                 record.line.clear();
+                if let Some(kept) = kept_info {
+                    keep_info(&mut record.bytes, kept, header);
+                }
                 record.failed = write_line(&mut record.bytes, header, &mut record.line).err();
             }
         });
@@ -324,4 +332,4 @@ fn push_genotype(out: &mut String, gt: &Genotype) {
 
 #[cfg(test)]
 #[path = "bcf_records_tests.rs"]
-mod tests;
+pub(super) mod tests;

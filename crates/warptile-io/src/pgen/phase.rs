@@ -11,7 +11,7 @@ use super::PgenGenotype;
 use super::encode::encode_pgen_genotypes;
 
 /// Record type bit of a hardcall phase track.
-const HPHASE: u8 = 0x10;
+pub(super) const HPHASE: u8 = 0x10;
 
 /// Order of the alleles in a heterozygous hardcall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

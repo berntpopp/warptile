@@ -7,11 +7,14 @@
 use std::ops::Range;
 
 use warptile_capsule::WarpCapsuleData;
-use warptile_core::WINDOW_SIZE_BP;
+use warptile_core::{CoreError, WINDOW_SIZE_BP};
 
+use super::VcfIngestOptions;
 use super::bulk::ParsedLine;
 use super::bulk_runs::{CallabilityRun, RefEvidence};
-use super::gt_cells::GtCell;
+use super::coded_cells::CodedCells;
+use super::gt_cells::{GtCell, scan_gt_cells};
+use super::record::ploidy_override;
 use super::site::SiteContext;
 
 /// Bytes of one `a|b` cell with its tab.
@@ -22,6 +25,7 @@ const BLOCK: usize = 16;
 /// Sample columns of one line.
 pub(super) enum SampleCells<'a> {
     Split(Vec<&'a str>),
+    Coded(CodedCells<'a>),
     /// Every column has exactly three bytes.
     Fixed(&'a str),
     /// Cells that are not listed are `0|0` if `ref_phased` is set, else `0/0`.
@@ -31,10 +35,30 @@ pub(super) enum SampleCells<'a> {
     },
 }
 
-impl SampleCells<'_> {
+impl<'a> SampleCells<'a> {
+    pub(super) fn split(tail: Option<&'a str>) -> Self {
+        Self::Split(tail.map_or_else(Vec::new, |tail| tail.split('\t').collect()))
+    }
+
+    /// Checks the number of columns, where the scan has not done so.
+    pub(super) fn expect_count(&self, expected: usize) -> Result<(), CoreError> {
+        let count = match self {
+            Self::Split(cells) => cells.len(),
+            Self::Coded(cells) => cells.len(),
+            Self::Fixed(_) | Self::Listed { .. } => return Ok(()),
+        };
+        if count == expected {
+            return Ok(());
+        }
+        Err(CoreError::Codec(format!(
+            "{count} sample columns, but the header names {expected}"
+        )))
+    }
+
     pub(super) fn get(&self, sample: usize) -> Option<&str> {
         match self {
             Self::Split(cells) => cells.get(sample).copied(),
+            Self::Coded(cells) => cells.get(sample),
             Self::Fixed(tail) => {
                 let start = sample.checked_mul(CELL)?;
                 tail.get(start..start.checked_add(CELL - 1)?)
@@ -176,4 +200,27 @@ fn link_gap(prev: &ParsedLine<'_>, next: &ParsedLine<'_>, bridge: bool) -> Optio
         && end >= b.bridge_floor
         && a.pos_0based / WINDOW_SIZE_BP == b.pos_0based / WINDOW_SIZE_BP;
     bridged.then_some(true)
+}
+
+/// Compact cells of a line whose plain diploid calls follow the standard ploidy and pass every
+/// quality filter; `None` for all other lines.
+pub(super) fn list_cells(
+    site: &SiteContext,
+    tail: &str,
+    expected: usize,
+    options: &VcfIngestOptions,
+) -> Result<Option<(SampleCells<'static>, SparseLine)>, CoreError> {
+    let ploidy = ploidy_override(site, 2)?;
+    let evidence = RefEvidence::new(None, site.info_dp, ploidy, options);
+    if ploidy.is_some() || site.gvcf_non_ref.is_some() || !evidence.is_high_pass() {
+        return Ok(None);
+    }
+    let Some((cells, ref_phased)) = scan_gt_cells(tail, expected, site.alts.len()) else {
+        return Ok(None);
+    };
+    let sparse = SparseLine {
+        evidence: evidence.with_phased(ref_phased),
+        others: Vec::new(),
+    };
+    Ok(Some((SampleCells::Listed { cells, ref_phased }, sparse)))
 }

@@ -5,6 +5,8 @@
 //! once during monotonic window scans. Non-monotonic jumps reset to the target sub-block's
 //! checkpoint. Buffers are only as wide as the highest subject they hold.
 
+use std::sync::Arc;
+
 use croaring::Bitmap;
 use warptile_codec::SpanningDeletionPlane;
 use warptile_core::{CallabilityBand, CoreError, WindowId};
@@ -59,7 +61,8 @@ fn fill_masked(out: &mut [u64], cur: &CallabilityForwardCursor, f: impl Fn(u64, 
 pub struct CallabilityForwardCursor {
     window: WindowId,
     active: Vec<u64>,
-    blocks: Vec<CallabilitySubBlock>,
+    /// Shared by the clones of a cursor.
+    blocks: Arc<Vec<CallabilitySubBlock>>,
     cur_block: Option<usize>,
     next_delta: usize,
     /// `false` when nobody has evidence at the current position.
@@ -87,7 +90,7 @@ impl CallabilityForwardCursor {
         Ok(Self {
             window: plane.window(),
             active,
-            blocks,
+            blocks: Arc::new(blocks),
             cur_block: None,
             next_delta: 0,
             covered: false,

@@ -54,6 +54,7 @@ mod field_catalog;
 mod field_sections;
 mod field_stats;
 mod filter;
+mod gene_identity;
 mod gene_masks;
 mod gwas_table;
 mod import_log;

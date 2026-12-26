@@ -6,6 +6,7 @@
 //! [`WarptileEngine::scan_genotypes`]: crate::engine::WarptileEngine::scan_genotypes
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use croaring::Bitmap;
 use warptile_core::{CoreError, ModalitySlot, OneCopy, WindowId};
@@ -13,7 +14,7 @@ use warptile_stripe::ModalitySection;
 
 use crate::facts::{CallFact, Fact, PhaseKind, is_explicit_star};
 use crate::query_bits::Bits;
-use crate::query_eval::{LocusState, ModEvidence};
+use crate::query_eval::{AlleleDose, LocusState, ModEvidence};
 
 /// Phase and allele order of a [`GenotypeCell`](crate::GenotypeCell). By default a genotype is
 /// unphased and its copies are written in ascending order after the missing ones.
@@ -101,10 +102,11 @@ impl CellPhase {
 }
 
 /// Union of the subject sets whose intervals cover the current position.
+#[derive(Clone)]
 struct SetSweep {
-    sets: Vec<Bitmap>,
+    sets: Arc<Vec<Bitmap>>,
     /// Position, opens, set index.
-    events: Vec<(u32, bool, usize)>,
+    events: Arc<Vec<(u32, bool, usize)>>,
     now: Bits,
     next: usize,
     last_pos: u32,
@@ -123,8 +125,8 @@ impl SetSweep {
         // Closing sorts before opening.
         events.sort_unstable();
         Self {
-            sets,
-            events,
+            sets: Arc::new(sets),
+            events: Arc::new(events),
             now: Bits::new(words),
             next: 0,
             last_pos: 0,
@@ -154,6 +156,7 @@ impl SetSweep {
 }
 
 /// Phase of one modality.
+#[derive(Clone)]
 struct EntryPhase {
     phased: SetSweep,
     phased_no_call: SetSweep,
@@ -161,7 +164,7 @@ struct EntryPhase {
     haploid: SetSweep,
     half: SetSweep,
     /// Subjects whose single explicit `*` is written first, by position.
-    star_first: BTreeMap<u32, Bitmap>,
+    star_first: Arc<BTreeMap<u32, Bitmap>>,
 }
 
 impl EntryPhase {
@@ -213,12 +216,13 @@ impl EntryPhase {
             called_first: sweep(PhaseKind::CalledFirst),
             haploid: sweep(PhaseKind::Haploid),
             half: sweep(PhaseKind::Half),
-            star_first,
+            star_first: Arc::new(star_first),
         })
     }
 }
 
 /// Phase of all entries of a stripe scan and its state at the current position.
+#[derive(Clone)]
 pub(crate) struct PhaseScan {
     entries: Vec<EntryPhase>,
     phased: Bits,
@@ -363,6 +367,23 @@ impl PhaseScan {
             .with_allele_first(self.allele_first.contains(local))
             .with_star_first(self.star_first.contains(local))
             .with_called_first(self.called_first.contains(local))
+    }
+
+    /// Loads into `out` which of the genotypes `called` for the queried allele, and which
+    /// no-calls, are phased.
+    pub(crate) fn genotypes_with_phase(&self, dose: &AlleleDose, called: &Bits, out: &mut Bits) {
+        out.copy_from(&self.phased);
+        out.andnot(&dose.one);
+        out.andnot(&dose.two);
+        out.or_and(&self.allele_phased, &dose.one);
+        out.or_and(&self.allele_phased, &dose.two);
+        out.and(called);
+        out.or(&self.allele_no_call);
+    }
+
+    /// Carriers of the queried allele that write it first.
+    pub(crate) const fn first_carriers(&self) -> &Bits {
+        &self.allele_first
     }
 
     /// Subjects without a genotype for the queried allele whose no-call is phased.

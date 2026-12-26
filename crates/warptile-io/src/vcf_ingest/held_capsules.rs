@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use rayon::prelude::*;
 use warptile_capsule::{SealedContigChunk, WarpCapsuleData, WarpCapsuleWriter};
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor};
+use zstd::bulk::Compressor;
 
 use super::bulk_stream_types::StreamedCapsule;
 
@@ -30,6 +31,21 @@ pub(super) struct HeldParts {
     capsule_len: u64,
 }
 
+/// Compressor of parts, which is costly to create.
+#[derive(Default)]
+pub(super) struct PartPacker(Option<Compressor<'static>>);
+
+impl PartPacker {
+    fn pack(&mut self, part: &[u8]) -> Result<Vec<u8>, CoreError> {
+        let failed = |e: std::io::Error| CoreError::Codec(format!("compress capsule part: {e}"));
+        let compressor = match &mut self.0 {
+            Some(compressor) => compressor,
+            none => none.insert(Compressor::new(LEVEL).map_err(failed)?),
+        };
+        compressor.compress(part).map_err(failed)
+    }
+}
+
 /// Capsules of a bulk load, completed on demand in the order of the samples.
 #[derive(Debug)]
 pub struct HeldCapsules {
@@ -47,13 +63,13 @@ pub struct HeldCapsules {
 
 impl HeldParts {
     /// Adds a part. Only `raw` ones can be compressed.
-    pub(super) fn add(&mut self, part: &SealedContigChunk, raw: bool) -> Result<(), CoreError> {
-        let packed = if raw {
-            let packed = zstd::bulk::compress(&part.stored, LEVEL);
-            Some(packed.map_err(|e| CoreError::Codec(format!("compress capsule part: {e}")))?)
-        } else {
-            None
-        };
+    pub(super) fn add(
+        &mut self,
+        part: &SealedContigChunk,
+        raw: bool,
+        zstd: &mut PartPacker,
+    ) -> Result<(), CoreError> {
+        let packed = raw.then(|| zstd.pack(&part.stored)).transpose()?;
         let stored = packed.as_ref().unwrap_or(&part.stored);
         self.bytes.reserve(stored.len().saturating_add(HEADER));
         self.bytes.extend(part.contig.0.to_le_bytes());
@@ -295,7 +311,8 @@ mod tests {
                 for (n, parts) in (0..).zip(held.parts_mut()) {
                     // The last sample has fewer parts.
                     if n < 4 || ord == 1 {
-                        parts.add(&part(n, ord), raw).unwrap();
+                        let packer = &mut PartPacker::default();
+                        parts.add(&part(n, ord), raw, packer).unwrap();
                     }
                 }
                 if ord < 2 {

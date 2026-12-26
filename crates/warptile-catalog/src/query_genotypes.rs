@@ -1,22 +1,21 @@
 //! Batched per-subject genotype scan for matrix exports (`VCF`, `BCF`, `PGEN`, `VCZ`) and the
 //! window-batched live-carrier check used to prune orphaned alleles after a deletion.
 //!
-//! Genotypes come from the same [`StripeScan`] as region summaries, so exports and counts agree.
+//! Genotypes come from the same `StripeScan` as region summaries, so exports and counts agree.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rayon::prelude::*;
 use warptile_core::{
-    AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId,
-    WindowId,
+    AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, SubjectStripeId, WindowId,
 };
 
 use crate::engine::WarptileEngine;
 use crate::facts::allele_linear_locus;
+use crate::genotype_scanner::GenotypeScanner;
 use crate::model::LocusQuery;
-use crate::query::QueryContext;
+use crate::query_bits::Bits;
 use crate::query_phase::CellPhase;
-use crate::query_stripe::{ScanRequest, StripeScan};
 use crate::subject_facts::{live_in_window, live_stars_in_window};
 
 const NO_COLUMN: u32 = u32::MAX;
@@ -38,10 +37,68 @@ pub struct GenotypeCell {
     pub phase: CellPhase,
 }
 
+/// Output columns of the subjects of one stripe.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StripeColumns {
+    /// Column of each local subject, or [`NO_COLUMN`].
+    by_local: Vec<u32>,
+    /// Stretches `(local, column, length)` in which both ascend by one.
+    runs: Vec<(usize, usize, usize)>,
+}
+
+impl StripeColumns {
+    fn find_runs(&mut self) {
+        for (local, &column) in self.by_local.iter().enumerate() {
+            let Some(column) = known_column(column) else {
+                continue;
+            };
+            match self.runs.last_mut() {
+                Some((l, c, len)) if (*l + *len, *c + *len) == (local, column) => *len += 1,
+                _ => self.runs.push((local, column, 1)),
+            }
+        }
+    }
+
+    pub(crate) fn column_of(&self, local: LocalSubjectId) -> Option<u32> {
+        let column = *self.by_local.get(usize::from(local.0))?;
+        (column != NO_COLUMN).then_some(column)
+    }
+
+    /// Sets the bits of the columns of `subjects` in `out`.
+    pub(crate) fn spread(&self, subjects: &Bits, out: &mut [u64]) {
+        let words = subjects.as_words();
+        let word = |i: usize| words.get(i).copied().unwrap_or(0);
+        for &(local, column, len) in &self.runs {
+            let mut done = 0;
+            while done < len {
+                let (from, to) = (local + done, column + done);
+                let mut bits = word(from / 64) >> (from % 64);
+                if !from.is_multiple_of(64) {
+                    bits |= word(from / 64 + 1) << (64 - from % 64);
+                }
+                let taken = (64 - to % 64).min(len - done);
+                if taken < 64 {
+                    bits &= (1 << taken) - 1;
+                }
+                if let Some(slot) = out.get_mut(to / 64) {
+                    *slot |= bits << (to % 64);
+                }
+                done += taken;
+            }
+        }
+    }
+}
+
+fn known_column(column: u32) -> Option<usize> {
+    (column != NO_COLUMN)
+        .then(|| usize::try_from(column).ok())
+        .flatten()
+}
+
 /// Maps subjects onto dense output columns.
 #[derive(Debug, Clone, Default)]
 pub struct CohortColumns {
-    by_stripe: BTreeMap<SubjectStripeId, Vec<u32>>,
+    by_stripe: BTreeMap<SubjectStripeId, StripeColumns>,
     len: usize,
 }
 
@@ -51,13 +108,13 @@ impl CohortColumns {
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] on an unrepresentable subject or column index.
     pub fn new(subjects: &[GlobalSubjectId]) -> Result<Self, CoreError> {
-        let mut by_stripe: BTreeMap<SubjectStripeId, Vec<u32>> = BTreeMap::new();
+        let mut by_stripe: BTreeMap<SubjectStripeId, StripeColumns> = BTreeMap::new();
         for (idx, subject) in subjects.iter().enumerate() {
             let column = u32::try_from(idx).map_err(|_| CoreError::IntegerOverflow {
                 context: "cohort column index (u32)",
             })?;
             let local = usize::from(subject.local_id().0);
-            let columns = by_stripe.entry(subject.stripe_id()?).or_default();
+            let columns = &mut by_stripe.entry(subject.stripe_id()?).or_default().by_local;
             if columns.len() <= local {
                 columns.resize(local.saturating_add(1), NO_COLUMN);
             }
@@ -65,6 +122,7 @@ impl CohortColumns {
                 *slot = column;
             }
         }
+        by_stripe.values_mut().for_each(StripeColumns::find_runs);
         Ok(Self {
             by_stripe,
             len: subjects.len(),
@@ -82,62 +140,29 @@ impl CohortColumns {
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
-}
 
-fn column_of(columns: &[u32], local: LocalSubjectId) -> Option<usize> {
-    let &column = columns.get(usize::from(local.0))?;
-    (column != NO_COLUMN)
-        .then(|| usize::try_from(column).ok())
-        .flatten()
+    pub(crate) fn stripe(&self, stripe: SubjectStripeId) -> Option<&StripeColumns> {
+        self.by_stripe.get(&stripe)
+    }
 }
-
-/// Input index and query of the loci answered by one set of stripe scans.
-type LocusGroup<'a> = [(usize, &'a LocusQuery)];
 
 impl WarptileEngine {
-    /// Resolves every subject of `columns` at each locus, returning one row of
-    /// [`GenotypeCell`]s (indexed by column) per locus. Each locus must name its allele.
-    ///
-    /// Memory is `loci.len() * columns.len()` cells, so callers batch large regions.
+    /// Reader of the genotypes of `columns` at ascending loci.
+    #[must_use]
+    pub fn genotype_scanner<'a>(&'a self, columns: &'a CohortColumns) -> GenotypeScanner<'a> {
+        GenotypeScanner::new(self.query_context(), columns)
+    }
+
+    /// One call of [`GenotypeScanner::cells`].
     ///
     /// # Errors
-    /// Returns [`CoreError::InvalidAllele`] for a locus whose allele is absent or anchored
-    /// elsewhere, or `.wtl` storage and decoding errors.
+    /// As [`GenotypeScanner::cells`].
     pub fn scan_genotypes(
         &self,
         loci: &[LocusQuery],
         columns: &CohortColumns,
     ) -> Result<Vec<Vec<GenotypeCell>>, CoreError> {
-        let ctx = self.query_context();
-        for query in loci {
-            let anchored = query
-                .allele
-                .as_ref()
-                .and_then(allele_linear_locus)
-                .is_some_and(|(c, p, _)| c == query.contig && p == query.pos_0based);
-            if !anchored {
-                return Err(CoreError::InvalidAllele(format!(
-                    "genotype scan needs an allele anchored at {}:{}",
-                    query.contig.0, query.pos_0based
-                )));
-            }
-        }
-        // One stripe scan moves forward through one window with one modality precedence.
-        let scan_key = |q: &LocusQuery| (window_of(q), q.order().0.map(ModalitySlot::as_u8));
-        let mut sorted: Vec<(usize, &LocusQuery)> = loci.iter().enumerate().collect();
-        sorted.sort_by_key(|&(_, q)| (scan_key(q), q.pos_0based));
-        let groups: Vec<&LocusGroup<'_>> = sorted
-            .chunk_by(|a, b| scan_key(a.1) == scan_key(b.1))
-            .collect();
-        let mut rows: Vec<(usize, Vec<GenotypeCell>)> = groups
-            .par_iter()
-            .map(|group| scan_group(ctx, group, columns))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        rows.sort_unstable_by_key(|&(index, _)| index);
-        Ok(rows.into_iter().map(|(_, row)| row).collect())
+        self.genotype_scanner(columns).cells(loci)
     }
 
     /// Returns the subset of `candidates` that still have a live germline carrier or somatic call,
@@ -190,101 +215,4 @@ impl WarptileEngine {
             .collect::<Result<_, CoreError>>()?;
         Ok(live.into_iter().flatten().collect())
     }
-}
-
-fn window_of(query: &LocusQuery) -> WindowId {
-    WindowId::from_linear_pos(query.contig, query.pos_0based).0
-}
-
-fn scan_group(
-    ctx: QueryContext<'_>,
-    group: &LocusGroup<'_>,
-    columns: &CohortColumns,
-) -> Result<Vec<(usize, Vec<GenotypeCell>)>, CoreError> {
-    let (Some((_, first)), Some((_, last))) = (group.first(), group.last()) else {
-        return Ok(Vec::new());
-    };
-    let request = ScanRequest {
-        contig: first.contig,
-        range: first.pos_0based..last.pos_0based.saturating_add(1),
-        order: first.order(),
-        only: None,
-        phase: true,
-        positions: None,
-    };
-    let window = window_of(first);
-    let mut rows: Vec<(usize, Vec<GenotypeCell>)> = group
-        .iter()
-        .map(|&(index, _)| (index, vec![GenotypeCell::default(); columns.len()]))
-        .collect();
-    for stripe in ctx.stripes_in_window(window) {
-        let Some(stripe_columns) = columns.by_stripe.get(&stripe) else {
-            continue;
-        };
-        let Some(mut scan) = StripeScan::load(ctx, window, stripe, &request)? else {
-            continue;
-        };
-        scan.load_exact_quality()?;
-        let mut indices: Vec<u32> = Vec::new();
-        for ((_, query), (_, row)) in group.iter().zip(&mut rows) {
-            let Some(uid) = query.allele else {
-                continue;
-            };
-            indices.clear();
-            let mut target = None;
-            if let Some(view) = &scan.view {
-                for (idx, allele) in view.alleles_at_pos(query.pos_0based)? {
-                    indices.push(idx);
-                    if allele.uid == uid {
-                        target = Some(idx);
-                    }
-                }
-            }
-            scan.seek(query.pos_0based, &indices)?;
-            scan.load_dose(target, &uid);
-            scan.load_order(target, &uid);
-            fill_row(&scan, uid, stripe_columns, row);
-        }
-    }
-    Ok(rows)
-}
-
-/// Writes the genotypes at the scan's position into the columns of its stripe.
-fn fill_row(scan: &StripeScan<'_>, uid: AlleleUid, columns: &[u32], row: &mut [GenotypeCell]) {
-    let state = &scan.state;
-    let haploid = state
-        .has_hap
-        .then(|| state.hap.iter())
-        .into_iter()
-        .flatten();
-    let called = state
-        .dip
-        .iter()
-        .map(|l| (l, 2))
-        .chain(haploid.map(|l| (l, 1)));
-    for (local, ploidy) in called {
-        if let Some(cell) = column_of(columns, local).and_then(|c| row.get_mut(c)) {
-            cell.ploidy = ploidy;
-            cell.star = state.star_of(local.0);
-            cell.dosage = scan.dose.dosage_of(local.0);
-            if let Some(phase) = &scan.phase {
-                cell.phase = phase.cell(local.0, ploidy, cell.dosage > 0);
-            }
-        }
-    }
-    let no_calls = scan.phase.iter().flat_map(|p| p.phased_no_calls().iter());
-    for local in no_calls {
-        if let Some(cell) = column_of(columns, local).and_then(|c| row.get_mut(c)) {
-            cell.phase = CellPhase::default().with_phased(true);
-        }
-    }
-    scan.stripe_locus(Some(uid))
-        .for_each_call(state, |_, local, gq, pass| {
-            if let Some(cell) = column_of(columns, local).and_then(|c| row.get_mut(c))
-                && cell.dosage > 0
-            {
-                cell.gq = gq;
-                cell.pass = pass;
-            }
-        });
 }
