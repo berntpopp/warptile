@@ -50,6 +50,18 @@ pub fn write(
 /// # Errors
 /// Returns [`CoreError::Storage`] on I/O errors and checksum or decoding errors.
 pub fn open(path: &Path, magic: Magic) -> Result<Option<(Vec<u8>, SiteFile)>, CoreError> {
+    let opened = open_any(path, &[magic])?;
+    Ok(opened.map(|(_, header, blocks)| (header, blocks)))
+}
+
+/// Same as [`open`] for a file in any of several `versions`, of which the position is returned too.
+///
+/// # Errors
+/// Same as [`open`].
+pub fn open_any(
+    path: &Path,
+    versions: &[Magic],
+) -> Result<Option<(usize, Vec<u8>, SiteFile)>, CoreError> {
     let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -66,7 +78,14 @@ pub fn open(path: &Path, magic: Magic) -> Result<Option<(Vec<u8>, SiteFile)>, Co
     };
     let start = read(16)?;
     let mut cur = WireCursor::new(&start);
-    cur.expect_magic(magic.file)?;
+    let found = cur.read_array::<8>()?;
+    let Some((version, magic)) = versions
+        .iter()
+        .enumerate()
+        .find(|(_, magic)| magic.file == found)
+    else {
+        return Err(unknown_format(path, versions, found));
+    };
     let (len, crc) = (cur.read_u32()?, cur.read_u32()?);
     if len > MAX_HEADER_BYTES {
         return Err(CoreError::Codec("layer: header size".to_owned()));
@@ -76,5 +95,24 @@ pub fn open(path: &Path, magic: Magic) -> Result<Option<(Vec<u8>, SiteFile)>, Co
     let offset = 16_u64.saturating_add(len.into());
     let blocks = SiteFile::section(path, file, offset, magic.blocks)?
         .ok_or_else(|| CoreError::Codec(format!("{}: the blocks are missing", path.display())))?;
-    Ok(Some((header, blocks)))
+    Ok(Some((version, header, blocks)))
+}
+
+fn unknown_format(path: &Path, versions: &[Magic], found: [u8; 8]) -> CoreError {
+    let expected = versions.last().map_or([0; 8], |magic| magic.file);
+    let (kind, version) = (expected.first_chunk::<4>(), found.last_chunk::<4>());
+    if kind == found.first_chunk::<4>()
+        && let Some(version) = version
+    {
+        return CoreError::Codec(format!(
+            "{}: this program does not know version {} of the format; a newer one may have written \
+             the file",
+            path.display(),
+            u32::from_le_bytes(*version)
+        ));
+    }
+    CoreError::InvalidMagic {
+        expected,
+        actual: found,
+    }
 }

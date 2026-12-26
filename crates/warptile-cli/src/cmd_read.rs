@@ -12,6 +12,7 @@ use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
 
 use crate::annotation_layer::{AnnotationLayer, layer_names};
+use crate::annotation_text::TextField;
 use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
@@ -247,6 +248,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
             "origin": layer.header.origin,
             "genes": layer.header.genes.len(),
             "fields": layer.header.fields,
+            "text_fields": layer.header.text_fields.iter().map(describe_text).collect::<Vec<_>>(),
             "alleles": layer.windows().map(|(_, sites)| sites).sum::<usize>(),
         }));
     }
@@ -418,4 +420,18 @@ fn attach_range_fetch_stats(out: &mut serde_json::Value, engine: &WarptileEngine
         obj.insert("range_requests".to_owned(), json!(range_requests));
         obj.insert("range_bytes_fetched".to_owned(), json!(range_bytes_fetched));
     }
+}
+
+/// Values that `inspect` lists of a text field.
+const MAX_LISTED_VALUES: usize = 100;
+
+/// Name of a text field with the number of its values and the values, unless there are too many.
+fn describe_text(field: &TextField) -> serde_json::Value {
+    let values = field.known_values();
+    let listed = values.filter(|v| v.len() <= MAX_LISTED_VALUES);
+    json!({
+        "name": field.name,
+        "distinct": values.map(<[_]>::len),
+        "values": listed.map(|v| v.iter().map(|v| &**v).collect::<Vec<_>>()),
+    })
 }

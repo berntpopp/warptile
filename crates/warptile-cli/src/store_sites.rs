@@ -195,6 +195,12 @@ pub fn pack_blocks(magic: [u8; 8], blocks: &[RawBlock]) -> Result<Vec<u8>, CoreE
             "alleles.wmeta sites must be sorted by position".to_owned(),
         ));
     }
+    // The reader would refuse it.
+    if blocks.iter().any(|block| block.raw.len() > MAX_BLOCK_BYTES) {
+        return Err(CoreError::IntegerOverflow {
+            context: "size of the data of one window",
+        });
+    }
     let packed: Vec<Vec<u8>> = blocks
         .par_iter()
         .map(|block| {
