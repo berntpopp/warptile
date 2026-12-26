@@ -78,16 +78,10 @@ pub struct Cohort {
     pub persons: Option<BTreeSet<GlobalSubjectId>>,
     /// Father and mother, if they are in the store.
     pub parents: HashMap<GlobalSubjectId, [Option<GlobalSubjectId>; 2]>,
-    /// Genotypes of a lower quality are missing.
-    pub min_gq: u8,
     pub names: HashMap<GlobalSubjectId, String>,
 }
 
 impl Cohort {
-    fn is_called(&self, carrier: &AlleleCarrier) -> bool {
-        carrier.gq.is_none_or(|gq| gq >= self.min_gq)
-    }
-
     fn origin(&self, child: GlobalSubjectId, allele: &CarriedAllele) -> Origin {
         let Some(parents) = self.parents.get(&child) else {
             return Origin::Unknown;
@@ -99,7 +93,6 @@ impl Cohort {
             let carriers = &allele.carriers;
             let place = carriers.binary_search_by_key(&parent, |c| c.subject);
             match place.ok().and_then(|i| carriers.get(i)) {
-                Some(carrier) if !self.is_called(carrier) => InParent::Unknown,
                 Some(carrier) => match carrier.copies {
                     CarriedCopies::Both | CarriedCopies::Only => InParent::Always,
                     CarriedCopies::One | CarriedCopies::Impossible => InParent::Has,
@@ -143,7 +136,7 @@ impl GeneCarriers {
             for carrier in &site.carried.carriers {
                 let subject = carrier.subject;
                 let is_wanted = cohort.persons.as_ref().is_none_or(|p| p.contains(&subject));
-                if !is_wanted || !cohort.is_called(carrier) {
+                if !is_wanted {
                     continue;
                 }
                 let person = persons.entry(subject).or_default();

@@ -363,7 +363,7 @@ pub struct Pairs<'a> {
     keys: Vec<Key>,
     /// Pairs, smaller index first, that the genotype shows to be on different copies.
     apart: BTreeSet<(usize, usize)>,
-    /// Whether a pair without an answer could be of one line.
+    /// Whether another pair could be of one line.
     asks_for_lines: bool,
 }
 
@@ -398,8 +398,8 @@ impl<'a> Pairs<'a> {
                 let one_line = a.line.zip(b.line).is_some_and(|(a, b)| a.has_both(b));
                 if one_line || exclude_each_other(a, b) {
                     self.apart.insert((i, j));
-                } else if let (Some(a), Some(b)) = (self.keys.get(i), self.keys.get(j)) {
-                    self.asks_for_lines |= relation(a, b).0 == Relation::Unknown;
+                } else {
+                    self.asks_for_lines = true;
                 }
             }
         }

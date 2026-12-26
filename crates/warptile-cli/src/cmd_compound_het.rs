@@ -72,7 +72,6 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
     let cohort = Cohort {
         persons: (!args.samples.is_empty()).then_some(persons),
         parents: families.parents,
-        min_gq: args.min_gq.as_ref().map_or(0, |gq| gq.parse().unwrap_or(0)),
         names: live.iter().map(|s| (*s, name_of(&meta, *s))).collect(),
     };
     let mut search = Search {
@@ -80,6 +79,7 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
         layer: &layer,
         selected: &selected,
         phase: PhaseSource::new(&engine, &meta),
+        min_gq: args.min_gq.as_ref().map_or(0, |gq| gq.parse().unwrap_or(0)),
         output: Output::create(args, &cohort, groups, &live)?,
         cohort,
         wanted: Wanted {
@@ -268,6 +268,7 @@ struct Search<'a> {
     layer: &'a AnnotationLayer,
     selected: &'a SelectedAlleles,
     cohort: Cohort,
+    min_gq: u8,
     phase: PhaseSource<'a>,
     output: Output,
     wanted: Wanted,
@@ -345,6 +346,7 @@ impl Search<'_> {
         CarrierRequest {
             persons: persons.map(|p| p.union(&parents).copied().collect()),
             parents,
+            min_gq: self.min_gq,
         }
     }
 
