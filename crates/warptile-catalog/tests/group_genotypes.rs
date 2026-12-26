@@ -19,8 +19,9 @@ use std::time::Instant;
 use fastrand::Rng;
 use proptest::prelude::*;
 use warptile_catalog::{
-    AlleleGenotype, CohortColumns, DepthLevelChange, DepthLevels, GenotypeCell, GenotypeCondition,
-    GroupPlan, GroupTest, LocusQuery, WarptileEngine, allele_linear_locus,
+    AlleleGenotype, AlleleGroupCounts, CohortColumns, DepthLevelChange, DepthLevels, GenotypeCell,
+    GenotypeCondition, GroupPlan, GroupTest, GroupVerdict, LocusQuery, WarptileEngine,
+    allele_linear_locus,
 };
 use warptile_core::{
     AlleleUid, ContigId, ContigPloidyKind, GlobalSubjectId, ModalitySlot, VariantClass, WindowId,
@@ -76,7 +77,7 @@ impl Condition {
         let genotype = match genotype {
             AlleleGenotype::Het { gq, pass } => self.classes[0] && is_good(gq, pass),
             AlleleGenotype::Hom { gq, pass } => self.classes[1] && is_good(gq, pass),
-            AlleleGenotype::NonCarrier => self.classes[2],
+            AlleleGenotype::NonCarrier | AlleleGenotype::FewReads { .. } => self.classes[2],
             AlleleGenotype::NoCall => self.classes[3],
             AlleleGenotype::NoCopy => self.classes[4],
         };
@@ -89,6 +90,21 @@ impl Condition {
             group,
             technology,
             condition: GenotypeCondition::new(move |genotype, depth| self.holds(genotype, depth)),
+        }
+    }
+
+    /// The same test, which lists carriers instead of counting them.
+    fn listing(self, test: &GroupTest) -> GroupTest {
+        let condition = GenotypeCondition::with_open(move |genotype, depth| {
+            match (self.holds(genotype, depth), genotype) {
+                (true, AlleleGenotype::Het { .. }) => GroupVerdict::Open(1),
+                (true, AlleleGenotype::Hom { .. }) => GroupVerdict::Open(2),
+                (holds, _) => holds.into(),
+            }
+        });
+        GroupTest {
+            condition,
+            ..test.clone()
         }
     }
 }
@@ -178,6 +194,41 @@ fn rows_of(
     alleles.iter().copied().zip(rows).collect()
 }
 
+type Rows = BTreeMap<Option<ModalitySlot>, BTreeMap<AlleleUid, Vec<GenotypeCell>>>;
+
+/// Carriers that are listed must be those that are counted otherwise, once and with the technology of
+/// their genotype.
+fn check_listed(
+    counted: &[AlleleGroupCounts],
+    listed: &[AlleleGroupCounts],
+    rows: &Rows,
+    subjects: &[GlobalSubjectId],
+    tests: &[(Condition, GroupTest)],
+) {
+    assert_eq!(counted.len(), listed.len());
+    for (counted, listed) in counted.iter().zip(listed) {
+        assert_eq!(counted.open.len(), 0);
+        let mut sums = listed.counts.clone();
+        let mut seen = BTreeSet::new();
+        for open in &listed.open {
+            assert!(seen.insert((open.test, open.subject)));
+            sums[open.test].count += 1;
+            let place = subjects.binary_search(&open.subject).unwrap();
+            let technology = tests[open.test].1.technology;
+            assert!(technology.is_none_or(|t| t == open.modality));
+            let cell = rows[&technology][&listed.allele_uid][place];
+            assert_eq!(
+                u16::from(cell.ploidy != 2 || cell.dosage == 2) + 1,
+                open.case
+            );
+            if let Some(single) = rows.get(&Some(open.modality)) {
+                assert_eq!(single[&listed.allele_uid][place], cell);
+            }
+        }
+        assert_eq!(sums, counted.counts);
+    }
+}
+
 /// Compares the counts for random groups and conditions with those from single genotypes. Returns
 /// how many subjects were counted.
 fn check(stores: &Stores, rng: &mut Rng, context: &str) -> u64 {
@@ -239,12 +290,18 @@ fn check(stores: &Stores, rng: &mut Rng, context: &str) -> u64 {
             rows.insert(Some(*technology), of_technology);
         }
         let only: Vec<GroupTest> = tests.iter().map(|(_, test)| test.clone()).collect();
+        let listing = tests
+            .iter()
+            .map(|(condition, test)| condition.listing(test));
+        let listing: Vec<GroupTest> = listing.collect();
         let windows = SITES.map(|(contig, pos)| WindowId::from_linear_pos(contig, pos).0);
         let mut seen = 0;
         for window in BTreeSet::from(windows) {
             let found = engine.group_genotypes(&plan, window, &alleles, &only, class);
             let found = found.unwrap();
             assert!(found.is_sorted_by_key(|a| (a.pos_0based, a.allele_uid)));
+            let open = engine.group_genotypes(&plan, window, &alleles, &listing, class);
+            check_listed(&found, &open.unwrap(), &rows, &subjects, &tests);
             seen += found.len();
             for allele in found {
                 let (contig, pos, _) = allele_linear_locus(&allele.allele_uid).unwrap();

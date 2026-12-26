@@ -12,8 +12,8 @@ reads the rules that the specification leaves open.
 import argparse, sys
 from fractions import Fraction
 
-from language import FilterError, Language, compare, kleene, read_definitions
-from model import IMPACTS, LOFS, READINGS, Entry, bare, is_het, is_hom, load
+from language import LARGEST_DEPTH, FilterError, Language, compare, compare_least, kleene, read_definitions
+from model import IMPACTS, LOFS, READINGS, Call, Entry, bare, is_het, is_hom, is_witness, load
 
 ORDERS = {"impact": IMPACTS, "lof": LOFS}
 
@@ -82,9 +82,11 @@ class Oracle:
             track = self.cohort.coverage.get(name)
             if samples.uses_depth and track:
                 depth = tuple(track.reaches(allele.chrom, allele.pos, level) for level in samples.levels)
-            key = (call.own, call.other, call.unknown, call.gq, call.passed, depth)
+            key = (call.own, call.other, call.unknown, call.gq, call.passed, call.dp, call.ad, call.listed,
+                   call.fraction, depth)
             if key not in samples.memo:
-                samples.memo[key] = kleene(samples.condition, lambda a: genotype_holds(a, call, samples.levels, depth))
+                samples.memo[key] = kleene(samples.condition, lambda a: genotype_holds(
+                    a, call, samples.levels, depth, self.cohort))
             count += samples.memo[key] is True
         return count, present
 
@@ -109,7 +111,64 @@ def field_value(allele, entry, name):
     return entry.texts.get(name) or None
 
 
-def genotype_holds(node, call, levels, depth):
+def step(fraction):
+    """Number of steps of 1 / 65535, rounded half up."""
+    return (fraction * 65535 + Fraction(1, 2)).__floor__()
+
+
+def reads_hold(node, call, rounded):
+    """`dp`, `ad` and `ab` of a carrier."""
+    dp, ad = call.dp, call.ad
+    if rounded and dp is None:
+        ad = None
+    if rounded and not dp and ad:
+        ad = None  # no fraction of 0 reads
+    share = min(Fraction(ad, dp), Fraction(1)) if ad is not None and dp else None
+    if node[0] == "missing":
+        return {"dp": dp, "ad": ad, "ab": share}[node[1]] is None
+    _, name, op, limit = node
+    if name == "ab":
+        if share is None:
+            return None
+        return compare(step(share), op, step(limit)) if rounded and dp >= LARGEST_DEPTH else compare(share, op, limit)
+    value = dp if name == "dp" else ad
+    if value is None:
+        return None
+    if rounded and name == "dp" and dp >= LARGEST_DEPTH:
+        return compare_least(LARGEST_DEPTH, op, limit)
+    if rounded and name == "ad" and ad > dp:
+        return compare_least(min(dp, LARGEST_DEPTH) + 1, op, limit)
+    if rounded and name == "ad" and dp >= LARGEST_DEPTH:
+        least = (step(share) - Fraction(1, 2)) / 65535 * LARGEST_DEPTH
+        return compare_least(max(0, least.__ceil__()), op, limit)
+    return compare(value, op, limit)
+
+
+def reads_of_others_hold(node, call, cohort):
+    """`dp`, `ad` and `ab` of a call without the allele, as far as the store has them."""
+    if call.listed is None:
+        return None
+    if is_witness(call.dp, call.ad) or not cohort.bulk and cohort.profile == "clinical-dual":
+        # A witness does not tell a DP of 0 from a missing one.
+        dp = call.dp or None if is_witness(call.dp, call.ad) else call.dp
+        return reads_hold(node, Call(dp=dp, ad=call.ad), False)
+    if not cohort.bulk or cohort.profile == "locus-gt":
+        # The calls of chrM with reads of the allele are kept with their fraction.
+        return reads_hold(node, call, True) if call.fraction and cohort.rounded else None
+    has_ad, has_dp = call.listed
+    if node[0] == "missing":
+        return False if (has_ad if node[1] == "ad" else has_dp) else None
+    _, name, op, limit = node
+    if name == "dp" or not (has_ad if name == "ad" else has_dp):
+        return None
+    # Fewer than 2 reads and less than 3 % of all. One value on each side of the limit and itself are enough.
+    end = Fraction(3, 100)
+    possible = [0, 1] if name == "ad" else [v for v in (0, limit / 2, limit, (limit + end) / 2) if v < end]
+    found = {compare(v, op, limit) for v in possible}
+    return found.pop() if len(found) == 1 else None
+
+
+def genotype_holds(node, call, levels, depth, cohort):
     if node[0] == "flag":
         return {
             "carrier": call.own > 0, "het": is_het(call), "hom": is_hom(call), "called": call.called,
@@ -120,6 +179,10 @@ def genotype_holds(node, call, levels, depth):
         if node[0] == "missing":
             return depth is None
         return None if depth is None else depth[levels.index(node[3])]
+    if node[1] in ("dp", "ad", "ab"):
+        if call.own:
+            return reads_hold(node, call, cohort.rounded)
+        return reads_of_others_hold(node, call, cohort) if call.called else None
     if node[0] == "missing":
         return call.gq is None if call.own else None
     return None if not call.own or call.gq is None else compare(call.gq, node[2], node[3])
@@ -133,6 +196,8 @@ def main():
     parser.add_argument("--define", action="append", default=[], metavar="NAME=EXPR")
     parser.add_argument("--definitions", metavar="FILE")
     parser.add_argument("--readings", action="store_true")
+    parser.add_argument("--profile", default="clinical-dual")
+    parser.add_argument("--ingest", choices=("bulk", "default"), default="bulk")
     args = parser.parse_args()
     if args.readings:
         for name, text in READINGS.items():
@@ -142,7 +207,9 @@ def main():
         parser.error("COHORT_DIR and EXPR are needed")
     definitions = args.define + (read_definitions(args.definitions) if args.definitions else [])
     try:
-        oracle = Oracle(load(args.cohort), args.group, definitions)
+        cohort = load(args.cohort)
+        cohort.profile, cohort.bulk = args.profile, args.ingest == "bulk"
+        oracle = Oracle(cohort, args.group, definitions)
         selected, unknown = oracle.select(args.expression)
     except FilterError as e:
         sys.exit(f"error: {e}")

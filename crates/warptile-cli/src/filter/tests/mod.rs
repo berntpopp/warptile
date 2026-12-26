@@ -186,6 +186,7 @@ impl Store {
             technologies: &self.technologies,
             region_sets: &self.region_sets,
             definitions: &self.definitions,
+            reads: StoredReads::Exact,
         }
     }
 

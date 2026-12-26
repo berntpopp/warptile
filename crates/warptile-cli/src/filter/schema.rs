@@ -3,6 +3,7 @@
 use std::fmt;
 
 use super::outcomes::Outcomes;
+use super::reads::StoredReads;
 use super::syntax::Op;
 use crate::annotation_layer::{Effect, Gene};
 use crate::annotation_text::TextField;
@@ -26,6 +27,8 @@ pub struct Schema<'a> {
     pub region_sets: &'a [String],
     /// Names and expressions given with `--define` and `--definitions`.
     pub definitions: &'a [(String, String)],
+    /// Whether the store has `dp`, `ad` and `ab` of its calls.
+    pub reads: StoredReads,
 }
 
 /// The parts of an annotation layer. Rows refer to all of them by index.

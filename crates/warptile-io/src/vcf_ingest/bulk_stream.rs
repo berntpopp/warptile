@@ -83,6 +83,7 @@ struct StreamChunkState {
     total_records: usize,
     total_ref_blocks: usize,
     columns: ColumnQueue,
+    /// Lines of the file, or in stores without capsules what they say about reads.
     site_list: Option<SiteListBuilder>,
 }
 
@@ -467,9 +468,12 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     if list_cells {
         state.enable_columns()?;
     }
+    let list_reads = !profile.is_gt_only() && header.has_allele_depths();
     let list_sites = config.site_list.filter(|_| !profile.is_locus_only());
     if let Some(list_id) = list_sites {
         state.enable_site_list(list_id);
+    } else if list_reads && header.sample_count > 0 {
+        state.site_list = config.site_list.map(SiteListBuilder::new);
     }
     let ctx = LineContext {
         options: &options,
@@ -477,6 +481,7 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         unit: source.unit(),
         list_cells,
         list_sites: list_sites.is_some(),
+        list_reads: list_reads && state.site_list.is_some(),
     };
     let run = |on_chunk: &mut dyn FnMut(WindowFactChunk) -> Result<(), CoreError>| {
         run_stream(source, state, ctx, contigs, cryptor, on_chunk)
@@ -500,7 +505,13 @@ fn run_stream(
     for_each_batch(source, |batch| {
         let mut rest = parse_batch(batch.lines(), ctx, &mut stream_state, contigs)?;
         if let Some(list) = &mut state.site_list {
-            rest.iter_mut().try_for_each(|line| line.list_in(list))?;
+            rest.iter_mut().try_for_each(|line| {
+                if ctx.list_sites {
+                    line.list_in(list)
+                } else {
+                    line.list_reads_in(list)
+                }
+            })?;
         }
         while let Some(first) = rest.first() {
             let window = line_window(first);

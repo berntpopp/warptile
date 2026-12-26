@@ -15,21 +15,22 @@
 //!   Flag `0x02` says that the usual hom-ref genotype of the line is `0|0` instead of `0/0`.
 //! - Text of a line: `REF`, each `ALT`, `ID` (if `0x04`), and `FILTER` (if `0x10`), each ended by a
 //!   line feed. An erased `ALT` is empty.
+//! - What a line says about the reads of its genotypes (`0x80`) ends its numbers, see [`SiteReads`].
 //! - An erased line has only the flag `0x01`. It keeps its number, so other lines keep theirs.
+
+#[path = "site_reads.rs"]
+mod reads;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use warptile_capsule::{SiteCalls, WarpCapsuleData};
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
-use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, CallsetId, ContigId, CoordSystemDigest, CoreError,
-    LocusAnchor, VariantClass, normalize_linear_allele,
-};
+use warptile_core::{CallsetId, ContigId, CoreError, normalize_linear_allele};
 
+pub use self::reads::{AlleleReads, SiteReads};
 use crate::stored_callset::ListedPositions;
 use crate::vcf_export::CohortVariantSite;
-use crate::vcf_ingest::compute_linear_allele_flags;
 
 /// Magic of a stored site list.
 pub const MAGIC_SITE_LIST_V1: [u8; 8] = *b"WSLT\x01\x00\x00\x00";
@@ -46,6 +47,7 @@ const FLAG_QUAL: u8 = 0x08;
 const FLAG_FILTER: u8 = 0x10;
 const FLAG_END: u8 = 0x20;
 const FLAG_CONTIG: u8 = 0x40;
+const FLAG_READS: u8 = 0x80;
 
 /// Fixed columns of one source line.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +70,8 @@ pub struct ListedSite {
     pub end: Option<u32>,
     /// The usual hom-ref genotype of the line is `0|0` instead of `0/0`.
     pub phased_ref: bool,
+    /// Of which samples the line gives the reads, `None` if this is not recorded.
+    pub reads: Option<SiteReads>,
 }
 
 /// Allele as compared when erasing: trimmed position, `REF`, and `ALT`.
@@ -212,6 +216,7 @@ impl OpenBlock {
             (FLAG_FILTER, site.filter.is_some()),
             (FLAG_END, site.end.is_some()),
             (FLAG_CONTIG, previous.is_none()),
+            (FLAG_READS, site.reads.is_some()),
         ] {
             if set {
                 flags |= flag;
@@ -234,6 +239,9 @@ impl OpenBlock {
         }
         if let Some(end) = site.end {
             self.numbers.write_varint_u64(u64::from(end));
+        }
+        if let Some(reads) = &site.reads {
+            reads.encode(&mut self.numbers)?;
         }
         let alts = site.alts.iter().map(|a| a.as_deref().unwrap_or_default());
         let texts = std::iter::once(site.ref_bases.as_str())
@@ -416,60 +424,6 @@ impl<'a> SiteList<'a> {
         Ok(out)
     }
 
-    /// The alleles that the lines name with bases, as the ingest listed them. Symbolic alleles are
-    /// left out, because their identity needs `INFO` fields that a list does not have.
-    ///
-    /// # Errors
-    /// Returns decoding errors.
-    pub fn linear_sites(
-        &self,
-        coord_system: CoordSystemDigest,
-    ) -> Result<Vec<CohortVariantSite>, CoreError> {
-        let mut out = Vec::new();
-        for block in self.blocks() {
-            for site in block?.into_iter().flatten() {
-                for alt in site.alts.iter().flatten() {
-                    if alt == "*" || !alt.bytes().all(|b| b.is_ascii_alphabetic()) {
-                        continue;
-                    }
-                    let (contig, pos_0based, ref_bases, alt_bases) = allele_key(
-                        site.contig,
-                        site.pos_0based,
-                        site.ref_bases.as_bytes(),
-                        &alt_bytes(alt),
-                    );
-                    let flags =
-                        compute_linear_allele_flags(pos_0based, &ref_bases, &alt_bases, alt);
-                    let anchor = LocusAnchor::Linear {
-                        contig,
-                        pos_0based,
-                        ref_len: to_u32(ref_bases.len())?,
-                    };
-                    let payload = AllelePayload::LinearAlt {
-                        ref_bases: ref_bases.clone(),
-                        alt_bases: alt_bases.clone(),
-                    };
-                    out.push(CohortVariantSite {
-                        contig,
-                        pos_0based,
-                        ref_bases,
-                        alt_bases,
-                        allele_uid: AlleleUid::compute(coord_system, &anchor, &payload),
-                        variant_class: if flags.contains(AlleleFlags::IS_SV) {
-                            VariantClass::StructuralVariant
-                        } else if flags.contains(AlleleFlags::IS_SNV) {
-                            VariantClass::Snv
-                        } else {
-                            VariantClass::SmallIndel
-                        },
-                        record_id: site.record_id.clone(),
-                    });
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// Checks that the capsule `data` refers to this list and returns its calls.
     ///
     /// # Errors
@@ -559,7 +513,7 @@ fn decode_line<'t>(
     if flags == FLAG_ERASED {
         return Ok(None);
     }
-    if flags & (0x80 | FLAG_ERASED) != 0 {
+    if flags & FLAG_ERASED != 0 {
         return Err(CoreError::Codec(format!(
             "unknown site list flags {flags:#04x}"
         )));
@@ -582,6 +536,9 @@ fn decode_line<'t>(
     } else {
         None
     };
+    let reads = (flags & FLAG_READS != 0)
+        .then(|| SiteReads::decode(numbers))
+        .transpose()?;
     let mut text = || {
         texts
             .next()
@@ -603,6 +560,7 @@ fn decode_line<'t>(
         filter: (flags & FLAG_FILTER != 0).then(&mut text).transpose()?,
         end,
         phased_ref: flags & FLAG_PHASED_REF != 0,
+        reads,
     }))
 }
 

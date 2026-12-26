@@ -9,8 +9,8 @@ version 1, byte for byte as before, and both are read. A program that knows only
 version 2 by its magic.
 
 A numeric field of version 1 has only the largest number over all genes of an allele. Readers give it for
-each gene and warn, as it can be that of another gene; importing again separates them. Such a layer
-stays version 1 when alleles are erased from it.
+each gene and warn, as it can be that of another gene; importing again separates them (see
+[Importing again](#importing-again)). Such a layer stays version 1 when alleles are erased from it.
 
 Integers are little-endian. `varint` is LEB128; `str` is a `u32` length and UTF-8 bytes.
 
@@ -32,8 +32,11 @@ windows. Windows without an annotated allele are left out.
 
 ## Header
 
-1. `str`: JSON with the provenance: name, SHA-256 and format of every input file, the version lines of
-   the annotator, the transcript filter, and the version of Warptile.
+1. `str`: JSON with the provenance: `files` with name (`file`), absolute `path`, `sha256` and `format` of
+   every input file, the version lines of the annotator (`annotator`), the transcript filter
+   (`transcripts_with`), the number of alleles in the store at the time (`alleles_in_store`), and the
+   version of Warptile (`warptile`). Older versions did not write `path` and `alleles_in_store`, and
+   readers do not need them.
 2. `varint` count of genes, each `str` symbol and `str` stable identifier.
 3. `varint` count of effects, each `u8` impact (0 unknown, 1 modifier, 2 low, 3 moderate, 4 high),
    `u8` loss-of-function confidence (0 none, 1 low, 2 high), and `str` Sequence Ontology terms, sorted
@@ -146,3 +149,19 @@ field, values are sorted and separated by
 `,`, genes in the same way. If all genes have the same values, they are written once. `NA` stands
 for no value. In a value, `%`, `,`, `;` and control characters are written as `%` and two hexadecimal digits
 per byte, and the value `NA` as `%4EA`.
+
+## Importing again
+
+`annotate --refresh --name NAME` repeats the import with what the header has: the files, the names of the
+numeric and text fields, and the transcript filter. It is needed after alleles were added to the store, and
+for numbers of version 1.
+
+- Each file is read from its `path`, or from one of the files given with `--input`, whose name and order
+  do not matter. Its SHA-256 must be the recorded one, before and after it is read. Another file is
+  refused, and the message has the options for an ordinary import of it.
+- A layer of an older version has only the name of the file, which the message shows, so `--input` is needed
+  once. After that the path is known.
+- The new layer replaces the old one in one step. If anything fails, the old one stays.
+- The path is only in the layer and in `inspect`; `--run-record` leaves it out.
+- `alleles_in_store` stays as it is when alleles are erased, so the number of alleles added since, which
+  `fields` and `inspect` show, can then be too small.

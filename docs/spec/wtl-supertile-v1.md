@@ -431,7 +431,7 @@ padding across attribute planes):
 
 ### 6.5 Compact `WitnessPlane` (`WWIT`, `rare_plane/witness.rs`)
 
-Qualifications require `GT == 0/0`, `AD_alt >= 2 || VAF >= 300 bps` (`3.00%`),
+Qualifications require a genotype without the allele, `AD_alt >= 2 || VAF >= 300 bps`,
 and `vaf_bps <= VAF_BPS_SCALE` (`10_000`). Inside `.wtl` `ModalitySection`s,
 `site_key` is the `u32` Super-Tile `allele_idx` (replacing 64-byte `AlleleUid`s):
 

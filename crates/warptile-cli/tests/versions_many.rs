@@ -51,6 +51,35 @@ fn answers(store: &Store) -> [String; 3] {
     [fs::read_to_string(export).unwrap(), rows, alleles]
 }
 
+/// Selections by the depth of reads, which come from the capsules of the current callsets, and the
+/// persons with two variants in one gene.
+fn answers_of_persons(store: &Store) -> Vec<String> {
+    let mut genes = "CHROM\tPOS\tREF\tALT\tGENE\tIMPACT\n".to_owned();
+    for site in 0..40 {
+        let contig = if site * 3 < 80 { "chr1" } else { "chrX" };
+        for alt in ["C", "G", "T"] {
+            let pos = 1_000 + site * 9_000;
+            let _ = writeln!(genes, "{contig}\t{pos}\tA\t{alt}\tG{}\tHIGH", site / 5);
+        }
+    }
+    let genes = store.write("genes.tsv", &genes);
+    store.run("annotate", &["--input", &genes]);
+    let out = store.path("persons.tsv");
+    let mut found = Vec::new();
+    for filter in [
+        "any(\"p3\", carrier and dp >= 20)",
+        "count(everyone, carrier and dp < 15) >= 2",
+    ] {
+        store.run("query", &["--where", filter, "--out", &out]);
+        found.push(fs::read_to_string(&out).unwrap());
+    }
+    let pairs = ["--where", "impact >= MODERATE", "--out", &out];
+    store.run("compound-het", &pairs);
+    found.push(fs::read_to_string(&out).unwrap());
+    assert!(found.iter().all(|text| text.lines().count() > 1));
+    found
+}
+
 fn store_with(flags: &[&str], ingest: &[&str], text: &str) -> Store {
     let store = Store::init(flags);
     let input = store.write("first.vcf", text);
@@ -66,6 +95,7 @@ fn outdated(store: &Store) -> [u64; 2] {
 
 #[test]
 fn a_change_of_many_persons_answers_like_a_store_that_only_has_the_new_file() {
+    let all = |store: &Store| (answers(store), answers_of_persons(store));
     let [first, second, third] = [1, 2, 3].map(|seed| vcf(seed, 40));
     for (flags, load, profile) in [
         (vec!["--plaintext"], vec![], "clinical-dual"),
@@ -80,10 +110,10 @@ fn a_change_of_many_persons_answers_like_a_store_that_only_has_the_new_file() {
         let context = format!("{flags:?} {load:?} {profile}");
         let plain = ["--profile", profile, "--mode", "lossless"];
         let [want_second, want_third] =
-            [&second, &third].map(|text| answers(&store_with(&flags, &plain, text)));
+            [&second, &third].map(|text| all(&store_with(&flags, &plain, text)));
         let args = [&load[..], &["--profile", profile, "--label", "a"]].concat();
         let store = store_with(&flags, &args, &first);
-        let want_first = answers(&store);
+        let want_first = all(&store);
 
         let input = store.write("second.vcf", &second);
         store.run(
@@ -94,17 +124,17 @@ fn a_change_of_many_persons_answers_like_a_store_that_only_has_the_new_file() {
         let rows = used["current"].as_array().unwrap();
         assert_eq!(rows.len(), PERSONS, "{context}");
         assert!(rows.iter().all(|r| r["added_events"].as_u64().unwrap() > 0));
-        assert_eq!(answers(&store), want_second, "{context}: used");
+        assert_eq!(all(&store), want_second, "{context}: used");
         let input = store.write("third.vcf", &third);
         store.run("ingest", &["--input", &input, "--make-current"]);
-        assert_eq!(answers(&store), want_third, "{context}: made current");
+        assert_eq!(all(&store), want_third, "{context}: made current");
         store.run("callsets", &["--use-label", "a"]);
-        assert_eq!(answers(&store), want_first, "{context}: back");
+        assert_eq!(all(&store), want_first, "{context}: back");
         store.run("callsets", &["--use-label", "b"]);
         // Every command removed what it made outdated.
         assert_eq!(outdated(&store), [0, 0], "{context}");
         store.run("compact", &["--force"]);
-        assert_eq!(answers(&store), want_second, "{context}: compacted");
+        assert_eq!(all(&store), want_second, "{context}: compacted");
         assert_eq!(outdated(&store), [0, 0], "{context}: compacted");
         store.run("callsets", &["--compare", "1", "10"]);
     }

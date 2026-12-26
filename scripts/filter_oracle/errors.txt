@@ -86,6 +86,14 @@ any(cases, carrier and gq <= 20) ;; reason only >= and < are exact
 any(cases, carrier and gq == 20) ;; reason only >= and < are exact
 any(cases, carrier and 20 < gq < 40) ;; reason only >= and < are exact
 
+any(cases, noncarrier and ad >= 2 and gq >= 20) ;; reason gq is known for carriers only
+any(cases, ad >= 2 or pass) ;; reason pass is known for carriers only
+any(cases, carrier and ab >= 25) ;; reason ab is a fraction
+any(cases, carrier and dp in (10, 20)) ;; reason dp is not compared with a list
+any(cases, carrier and ad) ;; reason ad needs a comparison
+dp >= 10 ;; reason a genotype field needs samples
+af < 0.1 ;; reason a definition with the name of a field ;; define ab=ac < 3
+
 # Coverage, technologies and regions
 any("S01", depth < 20) ;; reason depth is compared with >= only
 any("S01", depth == 20) ;; reason depth is compared with >= only

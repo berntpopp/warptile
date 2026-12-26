@@ -430,11 +430,17 @@ impl WarptileEngine {
     /// [`CoreError::Codec`] (when ingested in locus-only mode without an Axis 1 capsule), or
     /// storage errors.
     pub async fn read_callset_capsule(&self, callset: CallsetId) -> Result<Bytes, CoreError> {
-        let desc = self
-            .partitions
-            .callsets
-            .get(&callset)
-            .ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
+        let desc = self.partitions.callsets.get(&callset);
+        self.read_capsule_in(&self.packs, callset, desc).await
+    }
+
+    pub(crate) async fn read_capsule_in(
+        &self,
+        packs: &BlobPackManager,
+        callset: CallsetId,
+        desc: Option<&CallsetDescriptor>,
+    ) -> Result<Bytes, CoreError> {
+        let desc = desc.ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
         if desc.status == CallsetStatus::Shredded
             || self.staged.shredded_subjects.contains(&desc.subject)
         {
@@ -451,7 +457,7 @@ impl WarptileEngine {
                 callset.0
             )));
         };
-        let raw = self.packs.read_callset_capsule(location, callset).await?;
+        let raw = packs.read_callset_capsule(location, callset).await?;
         if raw.starts_with(&MAGIC_WARPENC_V1)
             && !raw.starts_with(&MAGIC_WARP_V1)
             && let Some(cryptor) = &self.cryptor

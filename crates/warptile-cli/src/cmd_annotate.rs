@@ -18,9 +18,11 @@ use crate::annotation_input::{
     AnnotatedAllele, AnnotationInput, InputOptions, Interner, read_annotations,
 };
 use crate::annotation_layer::{
-    Effect, GeneEffect, LayerHeader, LayerWindow, find_site, share_texts, write_layer,
+    AnnotationLayer, Effect, GeneEffect, LayerHeader, LayerWindow, find_site, share_texts,
+    write_layer,
 };
 use crate::annotation_numbers::NumberDraft;
+use crate::annotation_source::{ImportPlan, file_entry, plan_refresh};
 use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
 use crate::cleanup::after_change;
@@ -39,7 +41,7 @@ const WINDOWS_PER_BATCH: usize = 64;
 /// Returns [`CoreError::Codec`] or [`CoreError::NotFound`] if target alleles cannot be resolved.
 pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
     require_store(&args.access).await?;
-    if !args.input.is_empty() {
+    if args.refresh || !args.input.is_empty() {
         return import(args).await;
     }
     let state_root = args.access.local_state_root()?;
@@ -75,31 +77,45 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let state_root = args.access.local_state_root()?;
     let _lock = acquire_write_lock(&state_root)?;
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
-    check_text_fields(args)?;
+    let dir = meta.annotations_dir();
+    let plan = if args.refresh {
+        let layer = AnnotationLayer::require_any(&dir, &args.name)?;
+        plan_refresh(&dir, &args.name, &layer.header, &args.input, sha256_of)?
+    } else {
+        ImportPlan {
+            inputs: args.input.clone(),
+            fields: args.fields.clone(),
+            text_fields: args.text_fields.clone(),
+            transcripts_with: args.transcripts_with.clone(),
+            digests: Vec::new(),
+        }
+    };
+    check_text_fields(&plan)?;
     let options = InputOptions {
-        fields: &args.fields,
-        text_fields: &args.text_fields,
-        transcript_flag: args.transcripts_with.as_deref(),
+        fields: &plan.fields,
+        text_fields: &plan.text_fields,
+        transcript_flag: plan.transcripts_with.as_deref(),
     };
     let contigs = meta.contigs.clone();
-    let dir = meta.annotations_dir();
     let mut join = Join::new(
         meta.region_sites()?,
-        [args.fields.len(), args.text_fields.len()],
+        [plan.fields.len(), plan.text_fields.len()],
     );
     let mut input = AnnotationInput::default();
     let mut files = Vec::new();
-    for path in &args.input {
+    for (nth, path) in plan.inputs.iter().enumerate() {
         let (read, digest) = rayon::join(
             || read_annotations(path, &contigs, options, &mut input, |input| join.add(input)),
             || sha256_of(path),
         );
-        let format = read?;
-        files.push(json!({
-            "file": path.file_name().map(|n| n.to_string_lossy()),
-            "sha256": digest?,
-            "format": format,
-        }));
+        let (format, digest) = (read?, digest?);
+        if plan.digests.get(nth).is_some_and(|known| *known != digest) {
+            return Err(CoreError::Storage(format!(
+                "{} changed while it was read",
+                path.display()
+            )));
+        }
+        files.push(file_entry(path, &digest, format));
     }
     let (mut windows, totals) = join.finish()?;
     if totals.annotated == 0 {
@@ -121,14 +137,15 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         "warptile": env!("CARGO_PKG_VERSION"),
         "files": files,
         "annotator": input.versions,
-        "transcripts_with": args.transcripts_with,
+        "transcripts_with": plan.transcripts_with,
+        "alleles_in_store": totals.sites,
     });
     let header = LayerHeader {
         origin: origin.clone(),
         genes: input.genes.values,
         effects: input.effects.values,
-        fields: args.fields.clone(),
-        text_fields: share_texts(&args.text_fields, &mut windows),
+        fields: plan.fields,
+        text_fields: share_texts(&plan.text_fields, &mut windows),
         has_united_numbers: false,
     };
     let bytes = write_layer(&dir, &args.name, &header, &windows)?;
@@ -143,15 +160,15 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         "input_symbolic": input.symbolic,
         "genes": header.genes.iter().filter(|g| !g.symbol.is_empty()).count(),
         "fields": header.fields,
-        "text_fields": args.text_fields,
+        "text_fields": plan.text_fields,
         "bytes": bytes,
     }))
 }
 
 /// Refuses names that would stand for two columns.
-fn check_text_fields(args: &AnnotateArgs) -> Result<(), CoreError> {
-    let mut seen: BTreeSet<&String> = args.fields.iter().collect();
-    let twice = args.text_fields.iter().find(|name| !seen.insert(name));
+fn check_text_fields(plan: &ImportPlan) -> Result<(), CoreError> {
+    let mut seen: BTreeSet<&String> = plan.fields.iter().collect();
+    let twice = plan.text_fields.iter().find(|name| !seen.insert(name));
     twice.map_or(Ok(()), |name| {
         Err(CoreError::Codec(format!(
             "{name:?} is named more than once in --fields and --text-fields"

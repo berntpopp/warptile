@@ -76,17 +76,39 @@ def variant_type(ref, alt):
     return "complex"
 
 
+def is_witness(dp, ad):
+    """Whether reads of an allele that the sample lacks are kept: two of them, or 3 % of all."""
+    return ad is not None and (ad >= 2 or bool(dp) and Fraction(ad, dp) >= Fraction(3, 100))
+
+
+def list_reads(called, reads, alleles):
+    """What a bulk load keeps about calls without a witness: for each sample whether it has `AD`, and whether
+    also a `DP` above 0. Lines in which many samples lack one are not listed."""
+    limit = len(called) // 16 + 2
+    has_ad = [len(ad) == alleles and None not in ad for _, ad in reads]
+    if sum(c and not own for c, own in zip(called, has_ad)) > limit:
+        return [(False, False)] * len(called)
+    has_dp = [own and bool(dp) for own, (dp, _) in zip(has_ad, reads)]
+    many = sum(c and a and not d for c, a, d in zip(called, has_ad, has_dp)) > limit
+    return [(a, d and not many) for a, d in zip(has_ad, has_dp)]
+
+
 class Call:
     """Genotype of one sample as seen from one allele."""
-    __slots__ = ("own", "other", "star", "unknown", "gq", "passed")
+    __slots__ = ("own", "other", "star", "unknown", "gq", "passed", "dp", "ad", "listed", "fraction")
 
-    def __init__(self, own=0, other=0, star=0, unknown=0, gq=None, passed=False):
+    def __init__(self, own=0, other=0, star=0, unknown=0, gq=None, passed=False, dp=None, ad=None,
+                 listed=(False, False), fraction=False):
         self.own = own          # copies of the allele
         self.other = other      # called copies of any other allele, including `*`
         self.star = star        # copies of `*`
         self.unknown = unknown  # copies that are not called
         self.gq = gq
         self.passed = passed
+        self.dp = dp            # reads of the call
+        self.ad = ad            # reads of the allele
+        self.listed = listed    # what `list_reads` says; None if the file does not name the allele
+        self.fraction = fraction  # whether it is stored as heteroplasmy
 
     @property
     def called(self):
@@ -148,6 +170,12 @@ class Cohort:
         self.coverage = {}           # sample -> Track
         self.regions = {}            # name -> Regions
         self.directory = "."         # where `@file` is looked up
+        self.profile = "clinical-dual"
+        self.bulk = True             # whether the files are loaded with --bulk-load
+
+    @property
+    def rounded(self):
+        return self.profile == "biobank-dual"
 
     # Genotypes
 
@@ -174,14 +202,16 @@ class Cohort:
         chrom, pos, _, ref, alts, _, filters = row[:7]
         passed = filters in ("PASS", ".")
         keys = row[8].split(":")
-        gt_at, gq_at = keys.index("GT"), keys.index("GQ") if "GQ" in keys else None
+        number_of = lambda text: None if text == "." else int(text)
         genotypes = []
         for cell in row[9:]:
-            parts = cell.split(":")
-            copies = parts[gt_at].replace("|", "/").split("/")
-            gq = parts[gq_at] if gq_at is not None and gq_at < len(parts) else "."
-            genotypes.append(([None if c == "." else int(c) for c in copies], None if gq == "." else int(gq)))
+            given = dict(zip(keys, cell.split(":")))  # fields at the end can be left out
+            copies = [number_of(c) for c in given["GT"].replace("|", "/").split("/")]
+            reads = [number_of(n) for n in given.get("AD", ".").split(",")]
+            genotypes.append((copies, number_of(given.get("GQ", ".")), number_of(given.get("DP", ".")), reads))
         alts = alts.split(",")
+        listed = list_reads([any(c is not None for c in g[0]) for g in genotypes], [g[2:] for g in genotypes],
+                            len(alts) + 1)
         stars = {i for i, alt in enumerate(alts, 1) if alt == "*"}
         for number, alt in enumerate(alts, 1):
             if alt in ("*", "."):
@@ -190,12 +220,16 @@ class Cohort:
             allele = self.alleles.setdefault(key, Allele(*key))
             assert technology not in allele.calls, f"{key} occurs twice in the {technology} file"
             calls = allele.calls[technology] = {}
+            # A list does not have all that identifies a symbolic allele.
+            of_allele = [(False, False)] * len(genotypes) if allele.type == "symbolic" else listed
             self.places.setdefault((technology, chrom, key[1]), []).append(calls)
-            for name, (copies, gq) in zip(names, genotypes):
+            for name, (copies, gq, dp, reads), of_line in zip(names, genotypes, of_allele):
                 own = copies.count(number)
                 unknown = copies.count(None)
                 star = sum(c in stars for c in copies)
-                calls[name] = Call(own, len(copies) - own - unknown, star, unknown, gq, passed)
+                ad = reads[number] if number < len(reads) else None
+                calls[name] = Call(own, len(copies) - own - unknown, star, unknown, gq, passed, dp, ad, of_line,
+                                   bare(chrom) == "M" and bool(ad and dp))
 
     def resolve(self):
         """Chooses the call of each person: the first technology that has a genotype there."""
@@ -213,7 +247,7 @@ class Cohort:
         for calls in self.places.get((technology, allele.chrom, allele.pos), ()):
             call = calls.get(name, NO_CALL)
             if call.own + call.other > best.own + best.other:
-                best = Call(0, call.own + call.other, call.star, call.unknown)
+                best = Call(0, call.own + call.other, call.star, call.unknown, listed=None)
         return best
 
     def _statistics(self, allele):
