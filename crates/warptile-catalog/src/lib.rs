@@ -75,6 +75,7 @@ mod local_files;
 pub mod manifest;
 mod manifest_manager;
 pub mod memwal;
+mod memwal_fast_entry;
 mod memwal_segment;
 pub mod model;
 pub mod partitions;
