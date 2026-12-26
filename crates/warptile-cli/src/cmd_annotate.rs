@@ -1,9 +1,10 @@
 //! `warptile annotate`: annotation of all alleles from files, or of single alleles by hand.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read as _};
 use std::path::Path;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -17,8 +18,9 @@ use crate::annotation_input::{
     AnnotatedAllele, AnnotationInput, InputOptions, Interner, read_annotations,
 };
 use crate::annotation_layer::{
-    Effect, GeneEffect, LayerHeader, LayerWindow, find_site, write_layer,
+    Effect, GeneEffect, LayerHeader, LayerWindow, find_site, share_texts, write_layer,
 };
+use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
 use crate::store_lock::acquire_write_lock;
 use crate::store_meta::StoreMeta;
@@ -70,13 +72,18 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let state_root = args.access.local_state_root()?;
     let _lock = acquire_write_lock(&state_root)?;
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
+    check_text_fields(args)?;
     let options = InputOptions {
         fields: &args.fields,
+        text_fields: &args.text_fields,
         transcript_flag: args.transcripts_with.as_deref(),
     };
     let contigs = meta.contigs.clone();
     let dir = meta.annotations_dir();
-    let mut join = Join::new(meta.region_sites()?, args.fields.len());
+    let mut join = Join::new(
+        meta.region_sites()?,
+        [args.fields.len(), args.text_fields.len()],
+    );
     let mut input = AnnotationInput::default();
     let mut files = Vec::new();
     for path in &args.input {
@@ -91,7 +98,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
             "format": format,
         }));
     }
-    let (windows, totals) = join.finish();
+    let (mut windows, totals) = join.finish()?;
     if totals.annotated == 0 {
         return Err(CoreError::NotFound(format!(
             "none of the {} annotated alleles is in the store; does the file use another genome \
@@ -118,6 +125,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         genes: input.genes.values,
         effects: input.effects.values,
         fields: args.fields.clone(),
+        text_fields: share_texts(&args.text_fields, &mut windows),
     };
     let bytes = write_layer(&dir, &args.name, &header, &windows)?;
     Ok(json!({
@@ -131,8 +139,20 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         "input_symbolic": input.symbolic,
         "genes": header.genes.iter().filter(|g| !g.symbol.is_empty()).count(),
         "fields": header.fields,
+        "text_fields": args.text_fields,
         "bytes": bytes,
     }))
+}
+
+/// Refuses names that would stand for two columns.
+fn check_text_fields(args: &AnnotateArgs) -> Result<(), CoreError> {
+    let mut seen: BTreeSet<&String> = args.fields.iter().collect();
+    let twice = args.text_fields.iter().find(|name| !seen.insert(name));
+    twice.map_or(Ok(()), |name| {
+        Err(CoreError::Codec(format!(
+            "{name:?} is named more than once in --fields and --text-fields"
+        )))
+    })
 }
 
 /// SHA-256 of a file in hexadecimal form.
@@ -169,13 +189,14 @@ struct Join<'a> {
     /// Windows with sites, ascending.
     known: Vec<WindowId>,
     total_sites: usize,
-    n_fields: usize,
-    /// Windows with annotated sites.
-    windows: BTreeMap<WindowId, LayerWindow>,
+    /// Number of numeric and of text fields.
+    n_fields: [usize; 2],
+    /// Windows with annotated sites, whose text is separate until all is read.
+    windows: BTreeMap<WindowId, (LayerWindow, Vec<TextDraft>)>,
 }
 
 impl<'a> Join<'a> {
-    fn new(sites: RegionSites<'a>, n_fields: usize) -> Self {
+    fn new(sites: RegionSites<'a>, n_fields: [usize; 2]) -> Self {
         Self {
             known: sites.all_windows(),
             total_sites: sites.count(),
@@ -222,26 +243,41 @@ impl<'a> Join<'a> {
                     continue;
                 }
                 let count = sites.count();
-                let window = self.windows.entry(id).or_insert_with(|| LayerWindow {
-                    sites,
-                    rows: vec![None; count],
-                    values: vec![vec![f32::NAN; count]; self.n_fields],
+                let [n_numbers, n_texts] = self.n_fields;
+                let (window, texts) = self.windows.entry(id).or_insert_with(|| {
+                    let window = LayerWindow {
+                        sites,
+                        rows: vec![None; count],
+                        values: vec![vec![f32::NAN; count]; n_numbers],
+                        text: WindowText::default(),
+                    };
+                    let texts = std::iter::repeat_with(TextDraft::default);
+                    (window, texts.take(n_texts).collect())
                 });
                 for (site, allele) in found {
                     set(window, site, allele, &mut input.effects)?;
+                    for text in &allele.texts {
+                        if let Some(draft) = texts.get_mut(text.field) {
+                            draft.add(site, text.gene, Arc::clone(&text.value))?;
+                        }
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn finish(self) -> (Vec<(WindowId, LayerWindow)>, JoinTotals) {
-        let rows = self.windows.values().flat_map(|w| &w.rows);
+    fn finish(self) -> Result<(Vec<(WindowId, LayerWindow)>, JoinTotals), CoreError> {
+        let rows = self.windows.values().flat_map(|(w, _)| &w.rows);
         let totals = JoinTotals {
             sites: self.total_sites,
             annotated: rows.flatten().count(),
         };
-        (self.windows.into_iter().collect(), totals)
+        let windows = self.windows.into_iter().map(|(id, (mut window, texts))| {
+            window.text = WindowText::build(&window.rows, texts)?;
+            Ok((id, window))
+        });
+        Ok((windows.collect::<Result<_, CoreError>>()?, totals))
     }
 }
 

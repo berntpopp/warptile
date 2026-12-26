@@ -4,6 +4,8 @@
 mod analytics_input;
 mod annotation_input;
 mod annotation_layer;
+mod annotation_terms;
+mod annotation_text;
 mod args;
 mod args_analytics;
 mod args_annotate;
