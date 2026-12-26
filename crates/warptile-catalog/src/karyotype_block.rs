@@ -71,6 +71,7 @@ impl FromIterator<(LocalSubjectId, SexKaryotype)> for KaryotypeBlock {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use std::collections::BTreeMap;
 
@@ -93,7 +94,7 @@ mod tests {
             } else {
                 rng.u16(u16::MAX - 3..)
             });
-            let karyotype = kinds[rng.usize(..kinds.len())];
+            let karyotype = *rng.choice(&kinds).unwrap();
             block.set(local, karyotype);
             if karyotype == SexKaryotype::Unknown {
                 map.remove(&local);
