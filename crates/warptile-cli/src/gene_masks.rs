@@ -50,6 +50,14 @@ fn number(text: &str) -> Result<f32, CoreError> {
 }
 
 impl Mask {
+    /// A mask that all effects pass.
+    pub fn everything(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            terms: vec![Vec::new()],
+        }
+    }
+
     /// Reads `NAME=TERM[,TERM...]`.
     ///
     /// # Errors

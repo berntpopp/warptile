@@ -16,7 +16,7 @@ def command(action, store, **o):
         "ingest": lambda: ["ingest", "--input", o["vcf"], "--samples", o["map"], "--modality", o["technology"],
                            "--callset-id", str(o["callset"])] + (["--bulk-load"] if o["bulk"] else []),
         "samples": lambda: ["samples", "--input", o["table"]],
-        "annotate": lambda: ["annotate", "--input", o["vcf"], "--fields", ",".join(o["fields"])],
+        "annotate": lambda: ["annotate", "--input", o["vcf"], "--fields", ",".join(NUMERIC_FIELDS), "--text-fields", ",".join(TEXT_FIELDS)],
         "coverage": lambda: ["coverage", "--list", o["list"], "--levels", o["levels"]]
         + (["--targets"] if o["targets"] else []),
         "summary": lambda: ["query", "--mode", "summary", "--contig", o["contig"], "--out", o["out"],
@@ -60,7 +60,7 @@ class Store:
             self.run("ingest", vcf=f"{name}.vcf", map=f"{name}.map.tsv", technology=f"srs-{name}",
                      callset=callset, bulk=bulk)
         self.run("samples", table="samples.tsv")
-        self.run("annotate", vcf="annotation.vcf", fields=NUMERIC_FIELDS + TEXT_FIELDS)
+        self.run("annotate", vcf="annotation.vcf")
         self.run("coverage", list="coverage.tsv", levels="10,20", targets=False)
         self.run("coverage", list="coarse.tsv", levels="10", targets=False)
         self.run("coverage", list="targets.tsv", levels="10,20", targets=True)

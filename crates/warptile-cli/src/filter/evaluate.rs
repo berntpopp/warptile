@@ -193,6 +193,21 @@ impl Filter {
         self.tests.iter().any(|test| test.condition.uses_gq())
     }
 
+    /// Whether the expression has fields of the annotation.
+    pub fn uses_annotation(&self) -> bool {
+        self.leaves.iter().any(|leaf| {
+            matches!(
+                leaf,
+                Leaf::Column(..)
+                    | Leaf::ColumnMissing(_)
+                    | Leaf::Text(..)
+                    | Leaf::TextMissing(_)
+                    | Leaf::Gene(..)
+                    | Leaf::Effect(..)
+            )
+        })
+    }
+
     /// Whether the expression has `hets` or `homs`.
     pub fn uses_hets_or_homs(&self) -> bool {
         self.leaves.iter().any(|leaf| {

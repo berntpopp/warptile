@@ -1,6 +1,7 @@
 # Filter language, version 1
 
-One expression selects alleles, in every command that has `--where`:
+One expression selects alleles, in every command that has `--where` (`query`, `export`, `gwas` and
+`gene-test`):
 
 ```
 gene in (PKD1, PKD2) and impact >= MODERATE and rare(gnomADe_AF, 0.001)
@@ -65,7 +66,7 @@ genotype   = expression over the genotype fields below, of which all but gq and 
 | any numeric field of the annotation | number | by its name, such as `CADD_PHRED` |
 | any text field of the annotation | set of text | by its name, such as `CLIN_SIG`; `==` and `in` hold if any term of the set is one of the values, which are spelled as in the annotation |
 
-Fields of the annotation need `--annotation`. Its names win over definitions, never over the fields above;
+Fields of the annotation come from the one that `--annotation` names, or else from `default`. Its names win over definitions, never over the fields above;
 a definition that is hidden in this way is an error where it is used.
 
 A value of `effect` or of a text field that the annotation does not have is an error, also in a list. Genes
@@ -89,7 +90,9 @@ each gene and also for an allele without genes; see `wann-layer-v1.md`.
 A comparison with a missing value is neither true nor false but *unknown*, and so is its negation.
 `and` and `or` follow Kleene: `false and unknown` is false, `true or unknown` is true, everything else
 with an unknown part is unknown. Only alleles for which the expression is true are selected. The number
-of alleles for which it was unknown is reported, so that none disappears unnoticed.
+of alleles for which of alleles for which it was unknown is reported, so that none disappears unnoticed.
+
+The counts and groups always cover the samples of the store, also in an `export --samples` of a few.
 
 `missing(x)` is never unknown. `rare(x, L)` stands for `x < L or missing(x)`.
 
@@ -142,8 +145,7 @@ So `frac(everyone, depth >= 20) >= 0.9` keeps alleles in regions that are covere
 A person has at most one current callset per technology (`srs-wgs`, `srs-wes`, ..., as in `--modality`).
 Without a technology, the genotype is the one that Warptile resolves by its order of technologies: at
 each position the first technology that has a genotype there decides, also about alleles that only
-another one has. With
-one as the third argument, only callsets of this technology count, and samples without one have no call:
+another one has. With one as the third argument, only callsets of this technology count, and samples without one have no call:
 
 `any("P1", carrier, srs-wgs) and not any("P1", carrier, srs-wes)`
 

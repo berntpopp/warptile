@@ -286,7 +286,7 @@ impl<'a> Table<'a> {
         input: &WindowInput<'_>,
     ) -> Result<(), CoreError> {
         let found = selection.select(engine, contigs, input)?;
-        self.totals.unknown += found.unknown;
+        self.totals.unknown += u64::try_from(found.unknown.len()).unwrap_or(u64::MAX);
         if found.selected.is_empty() {
             let unreadable = found.counts.is_some_and(|c| c.unreadable_summary);
             self.totals.unreadable_summaries += u64::from(unreadable);

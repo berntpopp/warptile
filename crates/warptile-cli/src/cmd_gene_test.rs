@@ -9,7 +9,8 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde_json::json;
 use warptile_catalog::{
-    GeneAllele, GenePlan, GeneTest, GeneTestOptions, TraitKind, WarptileEngine, cauchy_combination,
+    GeneAllele, GenePlan, GeneTest, GeneTestOptions, TraitKind, WarptileEngine,
+    allele_linear_locus, cauchy_combination,
 };
 use warptile_core::{AlleleUid, CoreError, ModalitySlot, WindowId};
 
@@ -21,10 +22,13 @@ use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::gene_masks::{Mask, RareIn};
 use crate::output::OutputFile;
+use crate::selection::{SelectedAlleles, Selection as AlleleFilter};
 use crate::store_meta_v2::materialize_site;
 use crate::traits::Traits;
 
 const DEFAULT_MASKS: [&str; 2] = ["high=HIGH", "high_moderate=HIGH,MODERATE"];
+/// Name of the only mask if there is just an expression.
+const WHERE_MASK: &str = "where";
 /// One bit per mask.
 const MAX_MASKS: usize = 64;
 /// Windows whose annotation or genotypes are read together, per worker thread.
@@ -56,23 +60,15 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
     let mut layer = AnnotationLayer::require(&meta.annotations_dir(), &args.annotation)?;
-    let masks = if args.masks.is_empty() {
-        DEFAULT_MASKS.map(str::to_owned).to_vec()
-    } else {
-        args.masks.clone()
-    };
-    let parse = |text: &String| Mask::parse(text, &layer.header);
-    let masks: Vec<Mask> = masks.iter().map(parse).collect::<Result<_, _>>()?;
-    let names: BTreeSet<&str> = masks.iter().map(|m| m.name.as_str()).collect();
-    if masks.len() > MAX_MASKS || names.len() < masks.len() {
-        return Err(CoreError::Codec(format!(
-            "at most {MAX_MASKS} masks with different names are possible"
-        )));
-    }
+    let filter = AlleleFilter::new(&args.filter, &engine, &mut meta, Some(&layer.header))?;
+    let selected = filter.map(|f| SelectedAlleles::of(&f, Some(&mut layer), &engine, &mut meta));
+    let selected = selected.transpose()?;
+    let masks = masks(args, &layer)?;
     let rare_in = args.rare_in.iter();
     let rare_in = rare_in.map(|text| RareIn::parse(text, &layer.header));
     let selection = Selection {
         masks: &masks,
+        selected: selected.as_ref(),
         rare_in: rare_in.collect::<Result<_, _>>()?,
         genes: selected_genes(&layer, &args.genes)?,
     };
@@ -134,6 +130,13 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         "out": args.out.display().to_string(),
     });
     traits.describe(&mut result);
+    if let Some(selected) = &selected {
+        let is_here = |uid: &&AlleleUid| {
+            let locus = allele_linear_locus(uid);
+            contig.is_none() || locus.map(|(contig, _, _)| contig) == contig
+        };
+        selected.describe(&mut result, selected.alleles().filter(is_here));
+    }
     set(
         &mut result,
         "annotation_origin",
@@ -141,6 +144,29 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     );
     state_basis(&engine, &mut result);
     Ok(finish(result, started, engine.range_fetch_stats()))
+}
+
+/// The masks to test. Without any, those by impact, or one with everything that `--where` selects.
+fn masks(args: &GeneTestArgs, layer: &AnnotationLayer) -> Result<Vec<Mask>, CoreError> {
+    let masks = if args.masks.is_empty() && args.filter.expression.is_some() {
+        Vec::new()
+    } else if args.masks.is_empty() {
+        DEFAULT_MASKS.map(str::to_owned).to_vec()
+    } else {
+        args.masks.clone()
+    };
+    let parse = |text: &String| Mask::parse(text, &layer.header);
+    let mut masks: Vec<Mask> = masks.iter().map(parse).collect::<Result<_, _>>()?;
+    if masks.is_empty() {
+        masks.push(Mask::everything(WHERE_MASK));
+    }
+    let names: BTreeSet<&str> = masks.iter().map(|m| m.name.as_str()).collect();
+    if masks.len() > MAX_MASKS || names.len() < masks.len() {
+        return Err(CoreError::Codec(format!(
+            "at most {MAX_MASKS} masks with different names are possible"
+        )));
+    }
+    Ok(masks)
 }
 
 fn options(args: &GeneTestArgs) -> Result<GeneTestOptions, CoreError> {
@@ -195,6 +221,7 @@ fn selected_genes(
 
 struct Selection<'a> {
     masks: &'a [Mask],
+    selected: Option<&'a SelectedAlleles>,
     rare_in: Vec<RareIn>,
     genes: Option<BTreeSet<u32>>,
 }
@@ -252,6 +279,12 @@ impl Selection<'_> {
                     Some(uid) => uid,
                     None => *uid.insert(materialize_site(label)?.allele_uid),
                 };
+                if self
+                    .selected
+                    .is_some_and(|s| !s.holds_for(&uid, entry.gene))
+                {
+                    continue;
+                }
                 out.push(Pick {
                     gene: entry.gene,
                     uid,

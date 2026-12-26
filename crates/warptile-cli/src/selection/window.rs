@@ -42,8 +42,8 @@ pub struct WindowInput<'a> {
 pub struct WindowSelection {
     /// Ascending by site.
     pub selected: Vec<Selected>,
-    /// Alleles for which the expression is unknown.
-    pub unknown: u64,
+    /// Indices of the alleles for which the expression is unknown.
+    pub unknown: Vec<usize>,
     /// The stored counts, if the expression needed them.
     pub counts: Option<WindowCounts>,
 }
@@ -113,7 +113,7 @@ impl WindowInput<'_> {
 }
 
 /// Window in which the genotypes of an allele are.
-fn own_window(uid: &AlleleUid) -> Option<WindowId> {
+pub(super) fn own_window(uid: &AlleleUid) -> Option<WindowId> {
     let (contig, pos, _) = allele_linear_locus(uid)?;
     Some(WindowId::from_linear_pos(contig, pos).0)
 }
@@ -327,8 +327,8 @@ impl Selection {
                     site,
                     entries: verdict.selected,
                 });
-            } else {
-                out.unknown += u64::from(verdict.is_unknown);
+            } else if verdict.is_unknown {
+                out.unknown.push(site);
             }
         };
         let mut open: Vec<(usize, &PendingSite<'_>)> = Vec::new();

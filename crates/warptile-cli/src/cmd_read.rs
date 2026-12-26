@@ -377,11 +377,14 @@ fn run_region_summary(
         class,
     });
     let regions: Vec<SummaryRegion> = regions.collect();
-    let layer = args.annotation.as_deref();
-    let layer = layer.map(|name| AnnotationLayer::require(&meta.annotations_dir(), name));
-    let layer = layer.transpose()?;
-    let header = layer.as_ref().map(|l| &l.header);
-    let selection = Selection::new(&args.filter, engine, meta, header)?;
+    let name = args.annotation.as_deref();
+    let filter = Selection::open(&args.filter, name, engine, meta)?;
+    let (selection, layer) = if let Some((selection, layer)) = filter {
+        (Some(selection), layer)
+    } else {
+        let layer = name.map(|name| AnnotationLayer::require(&meta.annotations_dir(), name));
+        (None, layer.transpose()?)
+    };
     let totals = summarize_regions(
         engine,
         meta,

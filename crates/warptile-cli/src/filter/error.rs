@@ -116,19 +116,31 @@ pub(super) fn nearest<'a>(name: &str, known: impl IntoIterator<Item = &'a str>) 
     near.min().map(|(_, candidate)| candidate)
 }
 
-/// Levenshtein distance.
+/// Insertions, removals, replacements and swaps of neighbours that make one text the other.
 fn distance(a: &str, b: &str) -> usize {
-    let mut above: Vec<usize> = (0..=b.chars().count()).collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut above: Vec<usize> = (0..=b.len()).collect();
+    // For swaps, the row and the letter before.
+    let mut earlier: Option<(Vec<usize>, char)> = None;
     for (row, x) in a.chars().enumerate() {
         let mut left = row + 1;
         let mut current = vec![left];
-        for (y, pair) in b.chars().zip(above.windows(2)) {
-            let (diagonal, up) = (pair.first(), pair.last());
-            let replaced = diagonal.map_or(usize::MAX, |d| d + usize::from(x != y));
-            left = replaced.min(up.map_or(usize::MAX, |u| u + 1)).min(left + 1);
+        let mut previous = None;
+        for (column, (&y, steps)) in b.iter().zip(above.windows(2)).enumerate() {
+            let &[diagonal, up] = steps else {
+                continue;
+            };
+            left = (diagonal + usize::from(x != y)).min(up.min(left) + 1);
+            if let Some((counts, w)) = &earlier
+                && (previous, Some(*w)) == (Some(x), Some(y))
+                && let Some(before) = column.checked_sub(1).and_then(|c| counts.get(c))
+            {
+                left = left.min(before + 1);
+            }
             current.push(left);
+            previous = Some(y);
         }
-        above = current;
+        earlier = Some((std::mem::replace(&mut above, current), x));
     }
-    above.last().copied().unwrap_or(0)
+    above.last().copied().unwrap_or_default()
 }

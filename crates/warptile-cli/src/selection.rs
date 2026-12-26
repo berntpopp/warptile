@@ -4,6 +4,7 @@
 //! for one window: with the sites, their annotation and the stored counts first, and with genotypes
 //! only for alleles that these leave undecided.
 
+mod alleles;
 mod groups;
 mod window;
 
@@ -16,9 +17,10 @@ use warptile_catalog::{GroupPlan, GroupTest, WarptileEngine};
 use warptile_core::{CoreError, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 
+pub use self::alleles::SelectedAlleles;
 use self::groups::Groups;
 pub use self::window::WindowInput;
-use crate::annotation_layer::LayerHeader;
+use crate::annotation_layer::{AnnotationLayer, LayerHeader};
 use crate::annotation_text::TextField;
 use crate::args::technology_name;
 use crate::args_filter::FilterArgs;
@@ -51,7 +53,57 @@ fn read_file(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Annotation that a filter uses if none is named.
+const DEFAULT_ANNOTATION: &str = "default";
+
+/// Adds what the user should know about the result of a filter to a status.
+fn describe(
+    status: &mut serde_json::Value,
+    selected: u64,
+    unknown: u64,
+    without_coverage: Option<usize>,
+) {
+    let Some(map) = status.as_object_mut() else {
+        return;
+    };
+    map.insert("selected".to_owned(), json!(selected));
+    map.insert("unknown".to_owned(), json!(unknown));
+    if let Some(samples) = without_coverage {
+        map.insert("samples_without_coverage".to_owned(), json!(samples));
+    }
+}
+
 impl Selection {
+    /// Reads and checks the expression of `args`, if there is one, with the annotation `name`, or
+    /// else `default` if the store has it. Returns the annotation if the expression or `name` asks
+    /// for it.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] for an unknown annotation, and the errors of [`Self::new`].
+    pub fn open(
+        args: &FilterArgs,
+        name: Option<&str>,
+        engine: &WarptileEngine,
+        meta: &mut StoreMeta,
+    ) -> Result<Option<(Self, Option<AnnotationLayer>)>, CoreError> {
+        if args.expression.is_none() {
+            return Ok(None);
+        }
+        let dir = meta.annotations_dir();
+        let mut layer = match name {
+            Some(name) => Some(AnnotationLayer::require(&dir, name)?),
+            None => AnnotationLayer::open(&dir, DEFAULT_ANNOTATION)?,
+        };
+        let header = layer.as_ref().map(|layer| &layer.header);
+        let selection = Self::new(args, engine, meta, header)?;
+        Ok(selection.map(|selection| {
+            if name.is_none() && !selection.filter.uses_annotation() {
+                layer = None;
+            }
+            (selection, layer)
+        }))
+    }
+
     /// Reads and checks the expression of `args`, if there is one.
     ///
     /// # Errors
@@ -153,14 +205,7 @@ impl Selection {
 
     /// Adds what the user should know about the result to a status.
     pub fn describe(&self, status: &mut serde_json::Value, selected: u64, unknown: u64) {
-        let Some(map) = status.as_object_mut() else {
-            return;
-        };
-        map.insert("selected".to_owned(), json!(selected));
-        map.insert("unknown".to_owned(), json!(unknown));
-        if let Some(samples) = self.without_coverage {
-            map.insert("samples_without_coverage".to_owned(), json!(samples));
-        }
+        describe(status, selected, unknown, self.without_coverage);
     }
 
     /// Windows with sites that can have selected alleles.

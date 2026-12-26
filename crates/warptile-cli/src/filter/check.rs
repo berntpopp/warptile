@@ -259,7 +259,9 @@ impl<'a> Checker<'a> {
         let problem = Problem::new(at, format!("unknown field or definition {name:?}"));
         let problem = problem.nearest(name, known);
         if problem.help.is_none() && self.schema.annotation.is_none() {
-            return problem.help("fields of an annotation need --annotation");
+            return problem.help(
+                "fields of an annotation need one, see --annotation and `warptile annotate`",
+            );
         }
         problem
     }
@@ -283,7 +285,7 @@ impl<'a> Checker<'a> {
             Field::Gene | Field::GeneId | Field::Impact | Field::Lof | Field::Effect
         );
         if annotated && self.schema.annotation.is_none() {
-            let message = format!("the field {text:?} needs --annotation");
+            let message = format!("the field {text:?} needs an annotation, see --annotation");
             return self.fail(Problem::new(at, message));
         }
         Ok(field)

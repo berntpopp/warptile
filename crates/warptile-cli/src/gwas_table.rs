@@ -14,6 +14,7 @@ use warptile_core::{CoreError, WindowId};
 use warptile_io::encode_uid_hex;
 
 use crate::output::OutputFile;
+use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 use crate::store_sites::SiteBlock;
 
@@ -61,7 +62,7 @@ pub struct GwasOutput {
     pub preview: Vec<serde_json::Value>,
 }
 
-/// Tests every allele of `region` and writes one line per allele and trait to `out_path`,
+/// Tests every allele of `region`, or those `selected`, and writes one line per allele and trait to `out_path`,
 /// ascending by position. Undefined statistics are `NA`; `REF` and `ALT` are `.` when the store
 /// does not list the allele.
 ///
@@ -75,7 +76,7 @@ pub fn test_region(
     engine: &WarptileEngine,
     meta: &mut StoreMeta,
     plan: &GwasPlan,
-    region: GwasRegion,
+    (region, selected): (GwasRegion, Option<&SelectedAlleles>),
     traits: &[String],
     out_path: Option<&Path>,
     layout: Layout,
@@ -92,7 +93,10 @@ pub fn test_region(
     };
     let contigs = meta.contigs.clone();
     let mut labels = meta.region_sites()?;
-    let windows = engine.gwas_windows(region);
+    let mut windows = engine.gwas_windows(region);
+    if let Some(selected) = selected {
+        windows.retain(|window| selected.in_window(*window).is_some());
+    }
     let threads = rayon::current_num_threads();
     let [mut size, min, max] = [
         FIRST_WINDOWS_PER_THREAD,
@@ -119,7 +123,8 @@ pub fn test_region(
         let labels = labels.read(first, last)?;
         let evaluate = |&window: &WindowId| {
             let chrom = contigs.name_or_fallback(window.contig);
-            let sites = engine.gwas_window(plan, region, window)?;
+            let alleles = selected.and_then(|s| s.in_window(window));
+            let sites = engine.gwas_window(plan, region, window, alleles)?;
             let mut part = Part {
                 sites: sites.len(),
                 ..Part::default()

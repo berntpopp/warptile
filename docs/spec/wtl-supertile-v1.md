@@ -640,8 +640,7 @@ summary query returned for one compacted window:
   policy, precedence order, contig kind, `PAR`, assay scope, site QC, tile object
   keys, WAL records of the window, active subjects, and karyotypes on sex chromosomes).
   A reader recomputes it and evaluates the genotypes if it differs.
-- Version 1 (`WSUM\x01`) has the same layout, but its `hwe_mid_p` is wrong if two genotype
-  distributions are equally likely. Readers compute it again from the counts.
+- Version 1 (`WSUM\x01`) can have a wrong `hwe_mid_p`. Readers compute it from the counts.
 - `alleles` is the SHA-256 of the rows' `AlleleUid`s, `listed` of those that had to
   have a row without carriers.
 - Any commit that rewrites a tile of the window drops the reference; garbage

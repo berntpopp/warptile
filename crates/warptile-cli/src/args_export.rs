@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 
 use crate::args::{ConsequenceArg, StoreAccessArgs};
+use crate::args_filter::FilterArgs;
 
 /// Arguments for `warptile export`.
 #[derive(Debug, Args)]
@@ -36,6 +37,13 @@ pub struct ExportArgs {
     /// computed over the selected samples.
     #[arg(long, value_delimiter = ',', conflicts_with = "callset_id")]
     pub samples: Vec<String>,
+    /// Which alleles to export. The expression sees all samples of the store, whatever `--samples`
+    /// says.
+    #[command(flatten)]
+    pub filter: FilterArgs,
+    /// Annotation whose fields `--where` can use (default: `default`).
+    #[arg(long, value_name = "NAME", requires = "expression")]
+    pub annotation: Option<String>,
     /// Optional consequence filter pushed down onto `AlleleAnnotationTable` for `arrow-json`.
     #[arg(long, value_enum, value_delimiter = ',')]
     pub consequence: Vec<ConsequenceArg>,

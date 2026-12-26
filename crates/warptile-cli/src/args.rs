@@ -247,7 +247,7 @@ pub struct QueryArgs {
     #[command(flatten)]
     pub filter: FilterArgs,
     /// Adds the genes, effects and numbers of this annotation (see `warptile annotate --input`) to
-    /// the table of `--mode summary`.
+    /// the table of `--mode summary`. `--where` uses the annotation `default` without this option.
     #[arg(long, value_name = "NAME")]
     pub annotation: Option<String>,
     /// Contig name (e.g., `chr1`). `summary` can do without, for all contigs.

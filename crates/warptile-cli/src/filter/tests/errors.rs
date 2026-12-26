@@ -312,8 +312,8 @@ fn what_the_store_lacks_is_named() {
         let err = compile_with(text, &Schema::default()).unwrap_err();
         err.to_string()
     };
-    assert!(bare("impact == HIGH").contains("\"impact\" needs --annotation"));
-    assert!(bare("CADD_PHRED > 1").contains("need --annotation"));
+    assert!(bare("impact == HIGH").contains("\"impact\" needs an annotation"));
+    assert!(bare("CADD_PHRED > 1").contains("see --annotation"));
     assert!(bare("any(cases, het)").contains("attribute \"status\""));
     let everyone = strings(&["everyone"]);
     let schema = Schema {

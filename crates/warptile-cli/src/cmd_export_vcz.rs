@@ -11,6 +11,7 @@ use crate::args_export::ExportArgs;
 use crate::cmd_export::PHASE_NOTE;
 use crate::cohort_scan::CohortScope;
 use crate::output::OutputDir;
+use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 
 /// VCF Zarr sentinel of an uncalled allele.
@@ -28,8 +29,9 @@ pub fn run_export_vcz(
     engine: &WarptileEngine,
     meta: &StoreMeta,
     args: &ExportArgs,
+    selected: Option<&SelectedAlleles>,
 ) -> Result<serde_json::Value, CoreError> {
-    let scope = CohortScope::resolve(engine, meta, args)?;
+    let scope = CohortScope::resolve(engine, meta, args, selected)?;
     let mut contig_to_idx: BTreeMap<ContigId, i32> = BTreeMap::new();
     let mut contig_ids: Vec<String> = Vec::new();
     for site in scope.sites.iter() {

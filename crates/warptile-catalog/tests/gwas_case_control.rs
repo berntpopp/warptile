@@ -129,7 +129,11 @@ fn test(engine: &WarptileEngine, plan: &GwasPlan) -> Vec<GwasSite> {
     let windows = engine.gwas_windows(GwasRegion::default());
     let sites = windows.into_iter();
     sites
-        .flat_map(|w| engine.gwas_window(plan, GwasRegion::default(), w).unwrap())
+        .flat_map(|w| {
+            engine
+                .gwas_window(plan, GwasRegion::default(), w, None)
+                .unwrap()
+        })
         .collect()
 }
 

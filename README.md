@@ -290,6 +290,28 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
 - Several annotations can exist side by side (`--name`). The format is described in
   `docs/spec/wann-layer-v1.md`.
 
+### Filters (`--where`)
+
+```bash
+warptile query --store "$STORE" --where 'impact >= MODERATE and rare(gnomADe_AF, 0.001) and none(controls, hom)' --out hits.tsv
+warptile query --store "$STORE" --where 'any("CHILD", het) and none(parents, carrier and gq >= 20)' \
+  --group 'parents=family == 7 and role == parent' --out new.tsv
+warptile export --store "$STORE" --format vcf --where 'gene == PKD1 and af < 0.01' --output pkd1.vcf.gz
+warptile gene-test --store "$STORE" --traits status --case-control --where 'lof == HC or CADD_PHRED >= 25' --out genes.tsv
+```
+
+- One language for `query`, `export`, `gwas` and `gene-test`: fields of the allele (`pos`, `type`, `af`,
+  `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
+  `annotate`), and genotypes of a person or group (`any`, `all`, `none`, `count`, `frac` of `carrier`, `het`,
+  `hom`, `called`, `gq >= 20`, `depth >= 20`). `in_bed(NAME)` or `in_bed(@FILE)` keeps regions.
+- Groups come from the sample table (`warptile samples`): `cases`, `controls`, or any condition such as
+  `count(age >= 60, carrier) >= 2`. `--define NAME=EXPR` and `--definitions FILE` name parts of expressions.
+- An allele with several genes is tested for each gene by itself, and `GENE` lists those that fit.
+- A missing value is neither true nor false. `unknown` in the output counts the alleles that were left out
+  for this reason; `missing(x)` and `rare(x, LIMIT)` handle them. Misspelt names are errors.
+- Only sites, annotation and stored counts are read, and genotypes only for alleles that these leave
+  undecided. The reference is `docs/spec/filter-language.md`.
+
 ### Association tests (`gwas`)
 
 ```bash
