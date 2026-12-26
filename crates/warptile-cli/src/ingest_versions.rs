@@ -1,0 +1,352 @@
+//! `warptile ingest --keep-current` and `--make-current`: further callsets of persons who have one of
+//! the same technology already.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+use warptile_catalog::{CallsetDescriptor, CallsetStatus, INGEST_RULES_VERSION, WarptileEngine};
+use warptile_core::{
+    CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, SexKaryotype, StorageProfile,
+};
+use warptile_io::{
+    SpooledCallsets, VcfIngestOptions, into_callset_submission, spool_vcf_or_bcf_path,
+};
+
+use crate::args::{IngestArgs, IngestFormatArg};
+use crate::bed_qc::apply_modality_scope_and_qc;
+use crate::cmd_ingest::{ResolvedIngestParams, commit_scope_first};
+use crate::cmd_versions::require_versions;
+use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
+use crate::erasure::{PendingErasure, Switch};
+use crate::import_log::{ImportRecord, ImportedFile};
+use crate::ingest_plan::{PlannedCallset, SampleMap, check_identifiers, register_samples};
+use crate::store_meta::StoreMeta;
+
+/// Checks what does not depend on the content of the input.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for a store without capsules and for input that is not `VCF`/`BCF`.
+pub fn check_possible(profile: StorageProfile, format: IngestFormatArg) -> Result<(), CoreError> {
+    if matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
+        return Err(CoreError::Codec(
+            "--keep-current and --make-current apply to VCF and BCF input only".to_owned(),
+        ));
+    }
+    require_versions(profile)
+}
+
+/// What happens to the callset of one sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The person has the same file already, as this callset.
+    Stored(CallsetId),
+    /// Stored beside the current one.
+    Keep,
+    /// Becomes the current one; there was none.
+    First,
+    /// Becomes the current one in place of this callset.
+    Replace(CallsetId),
+}
+
+/// Stores the callsets of a file as further ones. Every person is changed atomically, and a repeated
+/// command goes on where an interrupted one stopped.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for samples that cannot be matched with a person, and otherwise the
+/// errors of an ingest.
+pub async fn ingest(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+    (options, map, input): (&VcfIngestOptions, Option<&SampleMap>, ImportedFile),
+) -> Result<Value, CoreError> {
+    let (headers, contigs) = (&mut meta.headers, &mut meta.contigs);
+    let callsets = spool_vcf_or_bcf_path(
+        &args.input,
+        options,
+        args.collapse_hom_ref,
+        headers,
+        contigs,
+    )?;
+    let mut callsets = callsets.without_info_in_rows();
+    let subjects = match map {
+        Some(map) => {
+            map.check_matches(&planned(&callsets))?;
+            map.subjects()
+        }
+        None if args.subject_id.is_some() => numbered(meta, &callsets)?,
+        None => named(meta, &callsets)?,
+    };
+    callsets.assign_subjects(|name| subjects.get(name).copied());
+    let import = input.finish()?;
+    let planned = planned(&callsets);
+    let steps = steps(engine, meta, args, params, &planned, &import)?;
+    let is_new =
+        |p: &&PlannedCallset| !matches!(steps.get(&p.callset), Some(Step::Stored(_)) | None);
+    let new: Vec<PlannedCallset> = planned.iter().filter(is_new).cloned().collect();
+    check_identifiers(engine, &new)?;
+
+    let mut report = Vec::new();
+    if !new.is_empty() {
+        apply_modality_scope_and_qc(
+            engine,
+            &mut meta.contigs,
+            params.modality,
+            args.assay_scope.as_deref(),
+            &args.site_qc_fail,
+            &args.resolution_pass,
+        )?;
+        sync_contig_ploidy_kinds(engine, meta);
+        let erasure = plan_switch(engine, meta, &mut callsets, &new, &steps).await?;
+        let state_root = args.access.local_state_root()?;
+        if let Some(erasure) = &erasure {
+            erasure.save(&state_root)?;
+        }
+        register_keeping_names(engine, meta, map, params.karyotype, &new)?;
+        let ids = new.iter().map(|p| p.callset);
+        meta.import_log().add(engine, import, ids)?;
+        meta.save()?;
+        commit_scope_first(engine, args).await?;
+        report = store(engine, meta, &mut callsets, &steps, cryptor).await?;
+        engine.flush().await?;
+        if let Some(erasure) = erasure {
+            erasure.finish(&args.access, engine, meta).await?;
+            refresh_summaries(engine, meta).await;
+        }
+    }
+    let stored = planned.iter().filter_map(|p| match steps.get(&p.callset) {
+        Some(Step::Stored(id)) => Some(json!({
+            "sample_name": p.sample, "subject_id": p.subject.0, "callset_id": id.0,
+        })),
+        _ => None,
+    });
+    Ok(json!({
+        "status": if new.is_empty() { "unchanged" } else { "ingested" },
+        "storage_profile": params.storage_profile.as_str(),
+        "encrypted": cryptor.is_some(),
+        "committed_seq": engine.current_snapshot().seq.0,
+        "callsets": report,
+        "already_stored": stored.collect::<Vec<_>>(),
+    }))
+}
+
+fn planned(callsets: &SpooledCallsets) -> Vec<PlannedCallset> {
+    let planned = callsets.planned();
+    planned
+        .map(|(sample, callset, subject)| PlannedCallset {
+            sample: sample.to_owned(),
+            callset,
+            subject,
+        })
+        .collect()
+}
+
+/// Subjects with the names of the samples.
+fn named(
+    meta: &StoreMeta,
+    callsets: &SpooledCallsets,
+) -> Result<BTreeMap<String, GlobalSubjectId>, CoreError> {
+    let mut known: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for (subject, entry) in &meta.samples {
+        known.entry(&entry.sample_name).or_default().push(*subject);
+    }
+    let mut out = BTreeMap::new();
+    let (mut unknown, mut ambiguous) = (Vec::new(), Vec::new());
+    for (name, ..) in callsets.planned() {
+        match known.get(name).map(Vec::as_slice) {
+            Some([subject]) => {
+                out.insert(name.to_owned(), GlobalSubjectId(*subject));
+            }
+            None => unknown.push(name),
+            Some(_) => ambiguous.push(name),
+        }
+    }
+    for (what, names) in [
+        ("the store has no person with the name", unknown),
+        ("the store has several persons with the name", ambiguous),
+    ] {
+        if !names.is_empty() {
+            return Err(CoreError::Codec(format!(
+                "{what} of these samples: {}; tell the subject of every sample with --samples; \
+                 nothing was ingested",
+                names.join(", ")
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// Subjects as numbered from `--subject-id`, if the store does not have other names for them.
+fn numbered(
+    meta: &StoreMeta,
+    callsets: &SpooledCallsets,
+) -> Result<BTreeMap<String, GlobalSubjectId>, CoreError> {
+    let mut out = BTreeMap::new();
+    for (name, _, subject) in callsets.planned() {
+        if let Some(known) = meta.samples.get(&subject.0)
+            && known.sample_name != name
+        {
+            return Err(CoreError::Codec(format!(
+                "subject {} is {:?} in the store, but {name:?} in the input; if this is the same \
+                 person, say so with --samples; nothing was ingested",
+                subject.0, known.sample_name
+            )));
+        }
+        out.insert(name.to_owned(), subject);
+    }
+    Ok(out)
+}
+
+fn steps(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+    planned: &[PlannedCallset],
+    import: &ImportRecord,
+) -> Result<BTreeMap<CallsetId, Step>, CoreError> {
+    let imports = meta.import_log().by_callset()?;
+    let same_file = |id: &CallsetId, c: &CallsetDescriptor| {
+        import.sha256.is_some()
+            && imports.get(id).is_some_and(|i| i.sha256 == import.sha256)
+            && c.ingest_rules == INGEST_RULES_VERSION
+    };
+    let mut current = BTreeMap::new();
+    let mut same: BTreeMap<GlobalSubjectId, (CallsetId, bool)> = BTreeMap::new();
+    for (id, c) in engine.callsets() {
+        let is_current = c.status == CallsetStatus::Active;
+        if (c.modality, c.partition) != (params.modality, params.partition)
+            || c.location.is_none()
+            || !(is_current || c.status.is_set_aside())
+        {
+            continue;
+        }
+        if is_current {
+            current.insert(c.subject, *id);
+        }
+        // The current one goes first.
+        if same_file(id, c) && (is_current || !same.contains_key(&c.subject)) {
+            same.insert(c.subject, (*id, is_current));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for p in planned {
+        let step = match (same.get(&p.subject), current.get(&p.subject)) {
+            (Some((id, false)), _) if args.make_current => {
+                return Err(CoreError::Storage(format!(
+                    "this file is stored already for sample {}, as callset {}, which is not \
+                     current; use `warptile callsets --use {}`; nothing was ingested",
+                    p.sample, id.0, id.0
+                )));
+            }
+            (Some((id, _)), _) => Step::Stored(*id),
+            (None, Some(id)) if args.make_current => Step::Replace(*id),
+            (None, Some(_)) => Step::Keep,
+            (None, None) => Step::First,
+        };
+        out.insert(p.callset, step);
+    }
+    Ok(out)
+}
+
+/// Plans what the site index lists afterwards, and adds the alleles of new current callsets to it.
+/// `None` if all callsets are only stored, which changes nothing that readers see.
+async fn plan_switch(
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    callsets: &mut SpooledCallsets,
+    new: &[PlannedCallset],
+    steps: &BTreeMap<CallsetId, Step>,
+) -> Result<Option<PendingErasure>, CoreError> {
+    let becomes_current = |p: &&PlannedCallset| steps.get(&p.callset) != Some(&Step::Keep);
+    let current: Vec<&PlannedCallset> = new.iter().filter(becomes_current).collect();
+    if current.is_empty() {
+        return Ok(None);
+    }
+    let subjects = current.iter().map(|p| p.subject).collect();
+    let mut erasure = PendingErasure::plan(engine, meta, subjects, None, BTreeSet::new())?;
+    let former = steps.values().filter_map(|step| match step {
+        Step::Replace(old) => Some(*old),
+        _ => None,
+    });
+    let former: Vec<CallsetId> = former.collect();
+    erasure.add_named_by(engine, meta, &former).await?;
+    let sites = callsets.take_sites();
+    let in_file: BTreeSet<_> = sites.iter().map(|s| s.allele_uid).collect();
+    let mut added = in_file.clone();
+    for listed in meta.listed_among(&in_file) {
+        added.remove(&listed);
+    }
+    erasure.switch = Some(Switch {
+        targets: current.iter().map(|p| p.callset).collect(),
+        wanted: in_file,
+        added,
+    });
+    meta.index_sites(sites);
+    Ok(Some(erasure))
+}
+
+/// Registers names and karyotypes. Persons whom the store knows keep their name.
+fn register_keeping_names(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    map: Option<&SampleMap>,
+    karyotype: SexKaryotype,
+    new: &[PlannedCallset],
+) -> Result<(), CoreError> {
+    let names = new.iter().filter_map(|p| {
+        let known = meta.samples.get(&p.subject.0)?;
+        Some((p.subject, known.sample_name.clone()))
+    });
+    let names: Vec<(GlobalSubjectId, String)> = names.collect();
+    register_samples(engine, meta, map, karyotype, new)?;
+    for (subject, name) in names {
+        meta.register_sample(subject.0, &name, engine.subject_karyotype(subject));
+    }
+    Ok(())
+}
+
+async fn store(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    callsets: &mut SpooledCallsets,
+    steps: &BTreeMap<CallsetId, Step>,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+) -> Result<Vec<Value>, CoreError> {
+    let mut out = Vec::new();
+    while let Some(callset) = callsets.next_callset(cryptor)? {
+        let (id, subject) = (callset.data.callset_id, callset.data.subject);
+        let step = steps.get(&id).copied();
+        let records = callset.data.records.len();
+        let (status, before, receipt) = match step {
+            None | Some(Step::Stored(_)) => continue,
+            Some(Step::Keep) => {
+                let sub = into_callset_submission(callset);
+                ("kept", None, engine.keep_callset(&sub).await?)
+            }
+            Some(Step::First) => {
+                let sub = into_callset_submission(callset);
+                ("current", None, engine.ingest_callset(sub).await?)
+            }
+            Some(Step::Replace(old)) => {
+                let sub = into_callset_submission(callset);
+                let receipt = engine.replace_callset(old, sub).await?;
+                ("current", Some(old.0), receipt)
+            }
+        };
+        let name = meta.samples.get(&subject.0).map(|s| s.sample_name.as_str());
+        out.push(json!({
+            "callset_id": id.0,
+            "subject_id": subject.0,
+            "sample_name": name,
+            "stored_as": status,
+            "replaces": before,
+            "records": records,
+            "added_events": receipt.added_events,
+            "retracted_events": receipt.retracted_events,
+        }));
+    }
+    Ok(out)
+}

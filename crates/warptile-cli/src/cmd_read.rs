@@ -257,6 +257,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         "encrypted": keyring.is_some(),
         "active_callsets": summary.active_callsets,
         "total_callsets": summary.total_callsets,
+        "kept_callsets": summary.set_aside_callsets,
         "sealed_packs": summary.sealed_packs,
         "open_pack_capsules": summary.open_pack_capsules,
         "wal_entries": summary.wal_entries,

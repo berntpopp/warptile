@@ -209,7 +209,12 @@ impl ImportLog {
         let mut imports = self.read()?;
         let known = |id| {
             engine.callset(id).is_some_and(|c| {
-                c.status != CallsetStatus::Shredded && meta.samples.contains_key(&c.subject.0)
+                // A callset whose capsule was erased leaves nothing to describe.
+                let purged = c.status == CallsetStatus::Deleted && c.location.is_none();
+                let keeps_capsules = !engine.storage_profile().is_locus_only();
+                c.status != CallsetStatus::Shredded
+                    && !(purged && keeps_capsules)
+                    && meta.samples.contains_key(&c.subject.0)
             })
         };
         let mut changed = false;

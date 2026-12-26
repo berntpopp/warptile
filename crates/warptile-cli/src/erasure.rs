@@ -11,20 +11,28 @@ use std::path::{Path, PathBuf};
 
 use tracing::warn;
 use warptile_catalog::frame::{decode_frame, encode_frame};
-use warptile_catalog::{StoreUri, WarptileEngine};
+use warptile_catalog::{CallsetStatus, StoreUri, WarptileEngine};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AlleleUid, CallsetId, ConsequenceSet, ContigId, CoreError, GlobalSubjectId, WindowId,
     crash_point,
 };
+use warptile_io::CohortVariantSite;
 
 use crate::args::StoreAccessArgs;
 use crate::coverage_layer::Coverage;
+use crate::listed_alleles::{alleles_named_by, still_named};
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir, try_acquire_write_lock};
 use crate::store_meta::StoreMeta;
+use crate::store_meta_bin::{decode_alleles_wmeta, encode_alleles_wmeta};
 
 const FILE: &str = "pending_erasure.bin";
 const MAGIC: [u8; 8] = *b"WPER\x01\x00\x00\x00";
+/// Record with one of the fields that concern several stored callsets, which older releases would
+/// not finish correctly.
+const MAGIC_VERSIONS: [u8; 8] = *b"WPER\x02\x00\x00\x00";
+/// Subjects up to which each one's alleles are looked up.
+const FEW_SUBJECTS: usize = 4;
 
 /// What to erase from the metadata files once the engine has committed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +47,24 @@ pub struct PendingErasure {
     pub stars: BTreeSet<(ContigId, u32)>,
     /// The callset that replaces the one of the only subject.
     pub replacement: Option<Replacement>,
+    /// Callsets that become the current ones, or the current one is set aside.
+    pub switch: Option<Switch>,
+    /// Callset that was set aside and is to be erased.
+    pub purge: Option<CallsetId>,
+    /// Alleles of erased callsets that had been set aside, which the site index may not list.
+    pub sites: Vec<CohortVariantSite>,
+}
+
+/// What a change of current callsets does to the site index: it lists what the files of the current
+/// callsets have. Site lists and annotations stay, because no genotype is erased.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Switch {
+    /// Callsets that become current. Empty if one is only set aside.
+    pub targets: BTreeSet<CallsetId>,
+    /// Alleles in the files of the targets, which stay listed even without a carrier.
+    pub wanted: BTreeSet<AlleleUid>,
+    /// Alleles that the store did not list before.
+    pub added: BTreeSet<AlleleUid>,
 }
 
 /// What a replacement changes in the metadata files, so that the sample name and the listed alleles
@@ -71,7 +97,13 @@ impl PendingErasure {
         stars: BTreeSet<(ContigId, u32)>,
     ) -> Result<Self, CoreError> {
         let mut alleles = BTreeSet::new();
-        for &subject in &subjects {
+        let few = subjects.len() <= FEW_SUBJECTS;
+        if !few {
+            // One pass over all tiles instead of one per subject.
+            let listed: Vec<AlleleUid> = meta.sites.iter().map(|s| s.allele_uid).collect();
+            alleles.extend(engine.alleles_with_live_calls(&listed, None)?);
+        }
+        for &subject in subjects.iter().filter(|_| few) {
             // `finish` checks again who carries an allele, so listing too many is harmless. What two
             // of the subjects share must be listed.
             let going = if subjects.len() == 1 {
@@ -87,7 +119,51 @@ impl PendingErasure {
             alleles,
             stars,
             replacement: None,
+            switch: None,
+            purge: None,
+            sites: Vec::new(),
         })
+    }
+
+    /// Adds the listed alleles that the files of the current callsets `former` name, which are to be
+    /// set aside, so that those without a carrier are not left in the site index.
+    ///
+    /// # Errors
+    /// Returns read and decoding errors.
+    pub async fn add_named_by(
+        &mut self,
+        engine: &WarptileEngine,
+        meta: &StoreMeta,
+        former: &[CallsetId],
+    ) -> Result<(), CoreError> {
+        let mut current = engine
+            .callsets()
+            .filter(|(_, c)| c.status == CallsetStatus::Active);
+        if current.all(|(id, _)| former.contains(id)) {
+            // Then every listed allele is examined, see `Switch::settle_index`.
+            return Ok(());
+        }
+        let named = alleles_named_by(engine, meta, former.iter().copied()).await?;
+        self.alleles.extend(meta.listed_among(&named));
+        Ok(())
+    }
+
+    /// Leaves out the alleles that another current file than that of the callset `purged` names.
+    async fn keep_named_by_others(
+        &mut self,
+        engine: &WarptileEngine,
+        meta: &StoreMeta,
+        purged: CallsetId,
+    ) -> Result<(), CoreError> {
+        let imports = meta.import_log().by_callset()?;
+        let file = |id: CallsetId| imports.get(&id).and_then(|i| i.sha256.as_ref());
+        let same = |id: &CallsetId| file(*id).is_some() && file(*id) == file(purged);
+        let same_file = imports.keys().copied().filter(same).collect();
+        let alleles = self.sites.iter().map(|s| s.allele_uid).collect();
+        let listed = meta.listed_among(&alleles).into_iter().collect();
+        let (named, _) = still_named(engine, meta, &listed, &same_file).await?;
+        self.sites.retain(|s| !named.contains(&s.allele_uid));
+        Ok(())
     }
 
     /// Writes the record durably under `state_root`.
@@ -116,7 +192,8 @@ impl PendingErasure {
     /// # Errors
     /// Returns annotation storage or decoding errors.
     pub fn stage_annotation_removal(&self, engine: &mut WarptileEngine) -> Result<(), CoreError> {
-        for uid in &self.alleles {
+        let sites = self.sites.iter().map(|s| &s.allele_uid);
+        for uid in self.alleles.iter().chain(sites) {
             let Some((contig, pos, _)) = warptile_catalog::allele_linear_locus(uid) else {
                 continue;
             };
@@ -136,12 +213,14 @@ impl PendingErasure {
     ///
     /// # Errors
     /// Returns query, read, or write errors; the record then stays for the next writer.
-    pub fn finish(
+    pub async fn finish(
         mut self,
         access: &StoreAccessArgs,
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
     ) -> Result<usize, CoreError> {
+        // The genotypes of a replaced callset stay in its capsule, if there is one.
+        let keeps_old = self.replacement.is_some() && !engine.storage_profile().is_locus_only();
         if let Some(new) = self.replacement.take() {
             if engine.callset(new.callset).is_some() {
                 let karyotype = engine.subject_karyotype(new.subject);
@@ -150,15 +229,23 @@ impl PendingErasure {
                 self.alleles.extend(new.added);
             }
         }
-        let alleles: HashSet<AlleleUid> = self.alleles.into_iter().collect();
-        let erased = meta.prune_alleles(engine, &alleles)?;
-        let subjects: Vec<GlobalSubjectId> = self.subjects.into_iter().collect();
-        meta.retain_active_samples(engine, &subjects);
+        let erased = if let Some(switch) = self.switch.take() {
+            switch.settle_index(engine, meta, &self.alleles).await?
+        } else if keeps_old {
+            meta.unlist_uncarried(engine, |uid| self.alleles.contains(uid))?
+        } else {
+            if let Some(purged) = self.purge.filter(|_| self.shred.is_none()) {
+                self.keep_named_by_others(engine, meta, purged).await?;
+            }
+            let alleles: HashSet<AlleleUid> = self.alleles.into_iter().collect();
+            meta.prune_alleles(engine, &alleles, self.sites).await?
+        };
+        meta.retain_stored_samples(engine, &self.subjects);
         let mut coverage = Coverage::open(&meta.coverage_dir())?;
         coverage.retain(|subject| meta.samples.contains_key(&subject.0))?;
         meta.import_log().erase(engine, meta)?;
         let lists = meta.site_lists();
-        lists.erase_stars(engine, self.stars)?;
+        lists.erase_stars(engine, self.stars).await?;
         lists.remove_unused(engine)?;
         meta.save()?;
         if self.shred.is_some() {
@@ -197,11 +284,32 @@ impl PendingErasure {
                 w.write_raw(&uid.to_bytes());
             }
         }
-        encode_frame(MAGIC, w.as_slice())
+        if self.switch.is_none() && self.purge.is_none() && self.sites.is_empty() {
+            return encode_frame(MAGIC, w.as_slice());
+        }
+        w.write_u8(u8::from(self.switch.is_some()));
+        if let Some(switch) = &self.switch {
+            w.write_varint_u64(count(switch.targets.len())?);
+            for callset in &switch.targets {
+                w.write_u64(callset.0);
+            }
+            for alleles in [&switch.wanted, &switch.added] {
+                w.write_varint_u64(count(alleles.len())?);
+                for uid in alleles {
+                    w.write_raw(&uid.to_bytes());
+                }
+            }
+        }
+        w.write_u8(u8::from(self.purge.is_some()));
+        w.write_u64(self.purge.map_or(0, |c| c.0));
+        w.write_raw(&encode_alleles_wmeta(&self.sites)?);
+        encode_frame(MAGIC_VERSIONS, w.as_slice())
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        let mut r = WireCursor::new(decode_frame(MAGIC, bytes)?);
+        let has_versions = bytes.starts_with(&MAGIC_VERSIONS);
+        let magic = if has_versions { MAGIC_VERSIONS } else { MAGIC };
+        let mut r = WireCursor::new(decode_frame(magic, bytes)?);
         let shreds = r.read_u8()? != 0;
         let subject = GlobalSubjectId(r.read_u64()?);
         let mut out = Self {
@@ -239,7 +347,80 @@ impl PendingErasure {
                 added,
             });
         }
+        if has_versions {
+            out.decode_versions(&mut r)?;
+        }
         Ok(out)
+    }
+
+    fn decode_versions(&mut self, r: &mut WireCursor<'_>) -> Result<(), CoreError> {
+        if r.read_u8()? != 0 {
+            let mut switch = Switch::default();
+            for _ in 0..r.read_varint_u64()? {
+                switch.targets.insert(CallsetId(r.read_u64()?));
+            }
+            for alleles in [&mut switch.wanted, &mut switch.added] {
+                for _ in 0..r.read_varint_u64()? {
+                    alleles.insert(AlleleUid::from_bytes(r.read_array()?)?);
+                }
+            }
+            self.switch = Some(switch);
+        }
+        let purges = r.read_u8()? != 0;
+        let callset = CallsetId(r.read_u64()?);
+        self.purge = purges.then_some(callset);
+        self.sites = decode_alleles_wmeta(r.read_slice(r.remaining())?)?;
+        Ok(())
+    }
+}
+
+impl Switch {
+    /// Drops the alleles from the site index that no current callset has. `carried` are those that
+    /// had carriers among the changed subjects before.
+    async fn settle_index(
+        &self,
+        engine: &WarptileEngine,
+        meta: &mut StoreMeta,
+        carried: &BTreeSet<AlleleUid>,
+    ) -> Result<usize, CoreError> {
+        let current: BTreeSet<CallsetId> = engine
+            .callsets()
+            .filter(|(_, c)| c.status == CallsetStatus::Active)
+            .map(|(id, _)| *id)
+            .collect();
+        let done = self.targets.is_subset(&current);
+        // If no other callset is current, everything else that is listed came from earlier ones.
+        let only = done && current.is_subset(&self.targets);
+        let examined = |uid: &AlleleUid| {
+            (only || carried.contains(uid) || self.added.contains(uid))
+                && !(done && self.wanted.contains(uid))
+        };
+        if only {
+            return meta.unlist_uncarried(engine, examined);
+        }
+        let listed = meta.sites.iter().map(|s| s.allele_uid).filter(&examined);
+        let listed: Vec<AlleleUid> = listed.collect();
+        let live = engine.alleles_with_live_calls(&listed, None)?;
+        let uncarried = listed
+            .into_iter()
+            .filter(|uid| !live.contains(uid))
+            .collect();
+        let except = if done {
+            self.targets.clone()
+        } else {
+            BTreeSet::new()
+        };
+        let (named, complete) = still_named(engine, meta, &uncarried, &except).await?;
+        if !complete {
+            warn!(
+                "some of {} sites without a carrier stay listed, because not all files were examined",
+                uncarried.len()
+            );
+            return Ok(0);
+        }
+        meta.unlist_uncarried(engine, |uid| {
+            uncarried.contains(uid) && !named.contains(uid)
+        })
     }
 }
 
@@ -282,7 +463,7 @@ pub async fn complete(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
 ) -> Result<(), CoreError> {
-    warn!("an earlier delete or replace was interrupted; finishing it first");
+    warn!("an earlier change of callsets was interrupted; finishing it first");
     if let Some(subject) = pending.shred {
         pending.stage_annotation_removal(engine)?;
         engine.shred_and_scrub_subject_detailed(subject).await?;
@@ -290,7 +471,10 @@ pub async fn complete(
     // Opening the store may have replayed a removal from the log that no manifest has yet. Readers do
     // not replay it, so commit it before its alleles disappear from the metadata files.
     engine.flush().await?;
-    pending.finish(access, engine, meta)?;
+    if let Some(callset) = pending.purge {
+        engine.purge_callset(callset).await?;
+    }
+    pending.finish(access, engine, meta).await?;
     Ok(())
 }
 
@@ -389,7 +573,21 @@ mod tests {
                 renames: true,
                 added: [AlleleUid::from_bytes(bytes).unwrap()].into(),
             }),
+            ..PendingErasure::default()
         };
+        assert!(record.encode().unwrap().starts_with(&MAGIC));
+        let switched = PendingErasure {
+            switch: Some(Switch {
+                targets: [CallsetId(3), CallsetId(1)].into(),
+                wanted: [AlleleUid::from_bytes(bytes).unwrap()].into(),
+                added: BTreeSet::new(),
+            }),
+            purge: Some(CallsetId(4)),
+            ..record.clone()
+        };
+        let encoded = switched.encode().unwrap();
+        assert!(encoded.starts_with(&MAGIC_VERSIONS));
+        assert_eq!(PendingErasure::decode(&encoded).unwrap(), switched);
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(PendingErasure::load(dir.path()).unwrap(), None);
         record.save(dir.path()).unwrap();

@@ -9,7 +9,9 @@ use warptile_core::{CallsetId, CoreError, PartitionKind};
 
 use crate::args::technology_name;
 use crate::args_catalog::CallsetsArgs;
+use crate::cmd_compare::run_compare;
 use crate::cmd_coverage::subjects_named;
+use crate::cmd_versions::run_switch;
 use crate::import_log::ImportRecord;
 use crate::output::OutputFile;
 use crate::store_meta::StoreMeta;
@@ -40,6 +42,12 @@ type Row = [Option<String>; 11];
 /// # Errors
 /// Returns [`CoreError::NotFound`] on unknown samples, or read and write errors.
 pub async fn run_callsets(args: &CallsetsArgs) -> Result<Value, CoreError> {
+    if let Some(ids) = &args.compare {
+        return run_compare(args, ids).await;
+    }
+    if args.use_callset.is_some() || args.use_label.is_some() || args.set_aside.is_some() {
+        return run_switch(args).await;
+    }
     let (engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     meta.ensure_samples_loaded()?;
     let wanted = subjects_named(&meta, &args.sample)?;
@@ -47,7 +55,7 @@ pub async fn run_callsets(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let rows = rows(&engine, &meta, &imports, |callset| {
         let desc = engine.callset(callset);
         desc.is_some_and(|c| {
-            (args.all || c.status == CallsetStatus::Active)
+            (args.all || matches!(c.status, CallsetStatus::Active | CallsetStatus::Kept))
                 && (wanted.is_empty() || wanted.contains(&c.subject.0))
         })
     });
@@ -95,6 +103,7 @@ fn rows(
         };
         let status = match callset.status {
             CallsetStatus::Active => "active",
+            CallsetStatus::Kept => "kept",
             CallsetStatus::Replaced { .. } => "replaced",
             CallsetStatus::Deleted => "deleted",
             CallsetStatus::Shredded => "erased",

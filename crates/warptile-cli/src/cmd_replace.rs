@@ -89,10 +89,13 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     };
     sync_contig_ploidy_kinds(&mut engine, &meta);
     drop(old_capsule_bytes);
-    let stars = meta
-        .site_lists()
-        .star_sites(&engine, cryptor_ref, &[old_id])
-        .await?;
+    // With its capsule the old callset can still be exported, for which it needs its site list.
+    let stars = if storage_profile.is_locus_only() {
+        let lists = meta.site_lists();
+        lists.star_sites(&engine, cryptor_ref, &[old_id]).await?
+    } else {
+        BTreeSet::new()
+    };
     let mut erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
     erasure.replacement = Some(plan_replacement(&meta, &ingested, renames));
     erasure.save(&state_root)?;
@@ -109,7 +112,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     }
     let receipt = engine.replace_callset(old_id, sub).await?;
     let snapshot = engine.flush().await?;
-    erasure.finish(&args.access, &engine, &mut meta)?;
+    erasure.finish(&args.access, &engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
     let differ_events = differ_events_opt.unwrap_or_else(|| {
         receipt

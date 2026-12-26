@@ -199,7 +199,13 @@ fn replacing_a_bulk_callset_matches_a_fresh_store() {
         body.map(str::to_owned).collect::<Vec<_>>()
     };
     assert_eq!(cohort(&store), cohort(&fresh));
-    // The other samples of the load keep the lines that still have a carrier.
+    // The replaced callset is still stored, so all of the load keep every line.
+    for n in 1..=3 {
+        assert_eq!(lines(&export(&store, &n.to_string()).1, 9), expected(n));
+    }
+    // Once it is erased, the other samples of the load keep the lines that still have a carrier.
+    store.run("delete", &["--callset-id", "2"]);
+    assert_eq!(cohort(&store), cohort(&fresh));
     let mut want = expected(3);
     want.retain(|l| !l.starts_with("chr1 150 "));
     assert_eq!(lines(&export(&store, "3").1, 9), want);

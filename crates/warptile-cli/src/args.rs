@@ -149,6 +149,7 @@ pub struct InitArgs {
 
 /// Arguments for `warptile ingest`.
 #[derive(Debug, Args)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switches")]
 pub struct IngestArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -170,9 +171,9 @@ pub struct IngestArgs {
     /// without a matching sample, or a sample without a row, is an error.
     #[arg(long, conflicts_with_all = ["subject_id", "karyotype"])]
     pub samples: Option<PathBuf>,
-    /// Starting `GlobalSubjectId` (multi-sample inputs increment sequentially).
-    #[arg(long, default_value_t = 1)]
-    pub subject_id: u64,
+    /// Starting `GlobalSubjectId` (multi-sample inputs increment sequentially; default `1`).
+    #[arg(long)]
+    pub subject_id: Option<u64>,
     /// Sequencing/assay modality slot.
     #[arg(long, value_enum, default_value_t = ModalityArg::HifiWgs)]
     pub modality: ModalityArg,
@@ -216,6 +217,15 @@ pub struct IngestArgs {
     /// writes during the batch, and executes one single-CAS `.wtl` compaction commit at the end.
     #[arg(long, default_value_t = false)]
     pub bulk_load: bool,
+    /// Store the callsets beside the current ones of the same technology, which stay current. For
+    /// persons without a current one they become current. Samples are matched with those of the store
+    /// by name, unless `--samples` or `--subject-id` tells the subjects. Persons for whom the same
+    /// file is stored already are skipped, so an interrupted import can be repeated.
+    #[arg(long, conflicts_with_all = ["bulk_load", "make_current"])]
+    pub keep_current: bool,
+    /// Like `--keep-current`, but the new callsets become current and the former ones are kept.
+    #[arg(long, conflicts_with = "bulk_load")]
+    pub make_current: bool,
 }
 
 /// Arguments for `warptile delete`.
@@ -224,7 +234,7 @@ pub struct DeleteArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Retract a specific active `CallsetId`.
+    /// Retract the current callset `CallsetId`, or erase one that is stored but not current.
     #[arg(long)]
     pub callset_id: Option<u64>,
     /// Irreversibly GDPR crypto-shred all data and sidecars for `GlobalSubjectId`.

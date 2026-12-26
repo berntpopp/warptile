@@ -26,6 +26,7 @@ use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
+use crate::ingest_versions;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 
@@ -72,7 +73,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     let options = VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(coord_system_of(engine)),
         base_callset_id: params.callset_id,
-        base_subject_id: GlobalSubjectId(args.subject_id),
+        base_subject_id: GlobalSubjectId(args.subject_id.unwrap_or(1)),
         subject_overrides: sample_map
             .as_ref()
             .map(SampleMap::subjects)
@@ -88,7 +89,9 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         notes: Arc::default(),
     };
     let how = (&options, sample_map.as_ref(), input);
-    let mut report = if args.bulk_load {
+    let mut report = if args.keep_current || args.make_current {
+        ingest_versions::ingest(engine, meta, cryptor, args, params, how).await?
+    } else if args.bulk_load {
         ingest_vcf_bulk_streaming(engine, meta, cryptor, args, params, how).await?
     } else {
         ingest_vcf_by_callset(engine, meta, cryptor, args, params, how).await?
@@ -310,7 +313,7 @@ fn planned_from_stream<'a>(
 
 /// Commits a scope or `QC` change before the callsets it applies to: callsets reach the write-ahead
 /// log one by one, and a crash must not leave them readable without their scope.
-async fn commit_scope_first(
+pub(crate) async fn commit_scope_first(
     engine: &mut WarptileEngine,
     args: &IngestArgs,
 ) -> Result<(), CoreError> {
@@ -421,7 +424,7 @@ pub(crate) async fn ingest_rgfa_file(
     let graph = RgfaGraph::from_path(&args.input, coord_system_of(engine))?;
     let snarls = graph.detect_snarls();
     let records = graph.walks_to_records();
-    let subject = GlobalSubjectId(args.subject_id);
+    let subject = GlobalSubjectId(args.subject_id.unwrap_or(1));
     let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
     data.partition = params.partition;
     data.records = records;
@@ -487,7 +490,7 @@ pub(crate) async fn ingest_gaf_file(
     let gaf_file = File::open(&args.input)
         .map_err(|e| CoreError::Storage(format!("open GAF {}: {e}", args.input.display())))?;
     let records = ingest_gaf_reader(&graph, BufReader::new(gaf_file), &BTreeMap::new())?;
-    let subject = GlobalSubjectId(args.subject_id);
+    let subject = GlobalSubjectId(args.subject_id.unwrap_or(1));
     let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
     data.partition = params.partition;
     data.records = records;
