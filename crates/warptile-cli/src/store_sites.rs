@@ -10,6 +10,9 @@
 //!   [`allele_list_digest`] of the block's alleles; the payload is a v2 payload, see
 //!   [`crate::store_meta_v2`].
 
+mod merge;
+mod packed;
+
 use std::fs::File;
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::ops::Range;
@@ -18,11 +21,12 @@ use std::path::Path;
 use rayon::prelude::*;
 use warptile_catalog::allele_list_digest;
 use warptile_codec::zstd_decompress_exact;
-use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
+use warptile_core::wire::{WireCursor, verify_crc32};
 use warptile_core::{AlleleUid, ContigId, CoreError, WindowId};
 use warptile_io::CohortVariantSite;
 
-use crate::store_meta_bin::ALLELES_WMETA_ZSTD_LEVEL;
+pub use self::merge::merge;
+pub use self::packed::{RawBlock, pack_blocks};
 use crate::store_meta_v2::{
     PendingSite, decode_alleles_wmeta_v2_payload, decode_v2_pending, encode_v2_payload,
     is_canonical_linear_uid, materialize_site,
@@ -186,72 +190,8 @@ pub fn encode(sites: &[CohortVariantSite]) -> Result<Vec<u8>, CoreError> {
     pack_blocks(MAGIC_ALLELES_WMETA_V3, &blocks)
 }
 
-/// Uncompressed data of one window with `count` sites.
-pub struct RawBlock {
-    /// Window of the sites.
-    pub window: WindowId,
-    /// Number of sites.
-    pub count: usize,
-    /// Content before compression.
-    pub raw: Vec<u8>,
-}
-
-/// Compresses `blocks` and writes them after a directory, as described for this module.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] for blocks that do not ascend by window or
-/// [`CoreError::IntegerOverflow`] if one is too large.
-pub fn pack_blocks(magic: [u8; 8], blocks: &[RawBlock]) -> Result<Vec<u8>, CoreError> {
-    if !blocks.is_sorted_by(|a, b| a.window < b.window) {
-        return Err(CoreError::Codec(
-            "alleles.wmeta sites must be sorted by position".to_owned(),
-        ));
-    }
-    // The reader would refuse it.
-    if blocks.iter().any(|block| block.raw.len() > MAX_BLOCK_BYTES) {
-        return Err(CoreError::IntegerOverflow {
-            context: "size of the data of one window",
-        });
-    }
-    let packed: Vec<Vec<u8>> = blocks
-        .par_iter()
-        .map(|block| {
-            zstd::bulk::compress(&block.raw, ALLELES_WMETA_ZSTD_LEVEL)
-                .map_err(|e| CoreError::Codec(format!("compress alleles.wmeta: {e}")))
-        })
-        .collect::<Result<_, CoreError>>()?;
-    let mut directory = WireWriter::with_capacity(blocks.len().saturating_mul(ENTRY_LEN));
-    for (block, packed) in blocks.iter().zip(&packed) {
-        directory.write_u16(block.window.contig.0);
-        directory.write_u32(block.window.window_idx);
-        directory.write_u32(to_u32(block.count)?);
-        directory.write_u32(to_u32(block.raw.len())?);
-        directory.write_u32(to_u32(packed.len())?);
-        directory.write_u32(crc32(packed));
-    }
-    let body: usize = packed.iter().map(Vec::len).sum();
-    let mut out = WireWriter::with_capacity(HEADER_LEN + directory.len() + body);
-    out.write_raw(&magic);
-    out.write_u32(to_u32(directory.len())?);
-    out.write_u32(directory.crc32());
-    out.write_raw(directory.as_slice());
-    for packed in &packed {
-        out.write_raw(packed);
-    }
-    Ok(out.into_bytes())
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut w = WireWriter::with_capacity(bytes.len());
-    w.write_raw(bytes);
-    w.crc32()
-}
-
-/// Decodes all sites of a v3 file.
-///
-/// # Errors
-/// Returns magic, checksum or decoding errors.
-pub fn decode(bytes: &[u8]) -> Result<Vec<CohortVariantSite>, CoreError> {
+/// Splits a v3 file into its directory and its blocks.
+fn parse(bytes: &[u8]) -> Result<(Vec<SiteEntry>, &[u8]), CoreError> {
     let mut cur = WireCursor::new(bytes);
     cur.expect_magic(MAGIC_ALLELES_WMETA_V3)?;
     let directory_len = to_usize(cur.read_u32()?)?;
@@ -265,6 +205,15 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<CohortVariantSite>, CoreError> {
             body.len()
         )));
     }
+    Ok((entries, body))
+}
+
+/// Decodes all sites of a v3 file.
+///
+/// # Errors
+/// Returns magic, checksum or decoding errors.
+pub fn decode(bytes: &[u8]) -> Result<Vec<CohortVariantSite>, CoreError> {
+    let (entries, body) = parse(bytes)?;
     let per_window: Vec<Vec<CohortVariantSite>> = entries
         .par_iter()
         .map(|entry| entry.unpack(body, 0)?.sites())
@@ -295,11 +244,16 @@ impl SiteEntry {
         SiteBlock::from_raw(self.count, self.unpack_raw(bytes, base)?)
     }
 
-    fn unpack_raw(&self, bytes: &[u8], base: u64) -> Result<Vec<u8>, CoreError> {
+    /// The compressed block in `bytes`, which start at block offset `base`.
+    fn packed_in<'a>(&self, bytes: &'a [u8], base: u64) -> Result<&'a [u8], CoreError> {
         let at = |offset: u64| usize::try_from(offset.saturating_sub(base)).unwrap_or(usize::MAX);
-        let packed = bytes
+        bytes
             .get(at(self.packed.start)..at(self.packed.end))
-            .ok_or_else(|| CoreError::Codec("alleles.wmeta is truncated".to_owned()))?;
+            .ok_or_else(|| CoreError::Codec("alleles.wmeta is truncated".to_owned()))
+    }
+
+    fn unpack_raw(&self, bytes: &[u8], base: u64) -> Result<Vec<u8>, CoreError> {
+        let packed = self.packed_in(bytes, base)?;
         verify_crc32(packed, self.crc32)?;
         zstd_decompress_exact(packed, self.raw_len, usize::MAX, "alleles.wmeta block")
     }
@@ -419,6 +373,21 @@ impl SiteFile {
             .collect()
     }
 
+    /// Reads the block of `window`; `None` if it has no sites.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on I/O errors.
+    pub fn window(
+        &mut self,
+        window: WindowId,
+    ) -> Result<Option<(SiteBytes, SiteEntry)>, CoreError> {
+        let at = self.entries.binary_search_by_key(&window, |e| e.window);
+        let Some(entry) = at.ok().and_then(|at| self.entries.get(at)).cloned() else {
+            return Ok(None);
+        };
+        Ok(Some((self.read(std::slice::from_ref(&entry))?, entry)))
+    }
+
     /// Reads the consecutive blocks of `entries`; [`SiteBytes::unpack`] decodes them.
     ///
     /// # Errors
@@ -466,7 +435,7 @@ impl SiteBytes {
     ///
     /// # Errors
     /// Returns checksum or decoding errors.
-    fn unpack(&self, entry: &SiteEntry) -> Result<SiteBlock, CoreError> {
+    pub fn unpack(&self, entry: &SiteEntry) -> Result<SiteBlock, CoreError> {
         SiteBlock::from_raw(entry.count, self.unpack_raw(entry)?)
     }
 

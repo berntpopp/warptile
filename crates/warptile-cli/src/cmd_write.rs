@@ -140,6 +140,14 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
     if args.keep_current || args.make_current {
         ingest_versions::check_possible(format)?;
     }
+    let only_adds = args.bulk_load
+        && !args.keep_current
+        && !args.make_current
+        && !matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf)
+        && engine.coord_system().is_some();
+    if !only_adds {
+        meta.ensure_alleles_loaded()?;
+    }
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     warn_before_ingest(&engine);
     if args.samples.is_some() && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
@@ -362,12 +370,19 @@ pub async fn run_compact(args: &CompactArgs) -> Result<serde_json::Value, CoreEr
 /// Stores the summaries that `query --mode summary` reads instead of genotypes. They only save time
 /// and the change before them is committed, so a failure is a warning.
 pub(crate) async fn refresh_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) {
-    if let Err(e) = engine
-        .refresh_window_summaries(&|window| meta.alleles_in(window))
-        .await
-    {
+    if let Err(e) = write_summaries(engine, meta).await {
         warn!("window summaries were not written, region summaries will be slower: {e}");
     }
+}
+
+async fn write_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) -> Result<u64, CoreError> {
+    let alleles = meta.window_alleles()?;
+    // A summary for other alleles than the store lists is not used, so this needs no error.
+    let listed = |window| alleles.of(window).unwrap_or_default();
+    let is_changed = |window| meta.has_added_sites(window);
+    engine
+        .refresh_window_summaries_of(&is_changed, &listed)
+        .await
 }
 
 /// [`refresh_summaries`] after callsets were added. The summaries stay usable if these are the first

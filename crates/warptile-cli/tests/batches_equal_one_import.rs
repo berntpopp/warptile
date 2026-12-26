@@ -187,7 +187,12 @@ fn batches_give_the_store_of_one_import() {
             }
         }
         let expected = answers(&whole);
-        assert_same(&answers(&batches), &expected, &format!("{context}"));
+        assert_same(&answers(&batches), &expected, &context);
+        let sites = |store: &Store| fs::read(store.path("store/warptile_meta/alleles.wmeta"));
+        assert!(
+            sites(&batches).unwrap() == sites(&whole).unwrap(),
+            "{context} sites"
+        );
         for store in [&whole, &batches] {
             store.run("compact", &["--force"]);
         }
