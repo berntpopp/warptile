@@ -19,7 +19,7 @@ use warptile_core::{
 use warptile_stripe::{
     BoundaryIndex, BoundarySurrogate, CallabilityPlane, ComplementBsiBuilder, HeteroplasmyEntry,
     ModalitySection, OwnCalls, PloidyExceptionEntry, SomaticPlane, SpanningDeletionBuilder,
-    SpanningDeletionPlane, StarEntry, SuperTile, SuperTileBuilder, WitnessEntry,
+    SpanningDeletionPlane, StarEntry, SuperTileBuilder, WitnessEntry,
 };
 
 use crate::columns::{
@@ -34,6 +34,7 @@ use crate::facts_runs::combine_bands;
 use crate::facts_star::{StarSpan, star_ploidy_entries};
 use crate::frame::fresh_object_uid;
 use crate::model::{AllelePlane, PlaneEntry};
+use crate::tile_assembled::AssembledTile;
 pub use crate::tile_aux::TileAuxData;
 use crate::tile_calls::AlleleCalls;
 pub(crate) use crate::tile_extract::extract_subject_facts;
@@ -282,21 +283,19 @@ pub(crate) fn build_wtl_supertile_with_options(
     live: &[Fact],
     opts: TileBuildOptions,
 ) -> Result<EncodedStripeTile, CoreError> {
-    build_tile(window, stripe, generation, None, live, opts)
+    assemble_tile(window, stripe, None, live, opts)?.encode(generation)
 }
 
-/// Builds the tile of a fresh columnar window; same result as for its
-/// [`ColumnarWindow::into_facts`].
+/// Tile of a columnar window; same result as for its [`ColumnarWindow::into_facts`].
 ///
 /// # Errors
-/// Returns builder, interval, or wire encoding errors.
-pub(crate) fn build_columnar_supertile(
+/// Returns builder or interval errors.
+pub(crate) fn assemble_columnar_tile(
     window: WindowId,
     stripe: SubjectStripeId,
-    generation: u64,
     mut input: ColumnarWindow,
     skip_aux: bool,
-) -> Result<EncodedStripeTile, CoreError> {
+) -> Result<AssembledTile, CoreError> {
     input.normalize()?;
     let mut facts = in_fact_order(&input.facts);
     facts.dedup();
@@ -305,21 +304,20 @@ pub(crate) fn build_columnar_supertile(
         compute_planes: false,
         skip_aux,
     };
-    build_tile(window, stripe, generation, columns, &facts, opts)
+    assemble_tile(window, stripe, columns, &facts, opts)
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "single-pass SuperTile section assembly"
 )]
-fn build_tile(
+pub(crate) fn assemble_tile(
     window: WindowId,
     stripe: SubjectStripeId,
-    generation: u64,
     columns: Option<(ModalitySlot, &[CallColumn])>,
     live: &[Fact],
     opts: TileBuildOptions,
-) -> Result<EncodedStripeTile, CoreError> {
+) -> Result<AssembledTile, CoreError> {
     let tile_id = SuperTileId::from_window_and_stripe(window, stripe);
     let mut builder = SuperTileBuilder::new(tile_id);
     let mut aux = TileAuxData::default();
@@ -624,19 +622,10 @@ fn build_tile(
         builder.add_somatic(SomaticPlane::new(stripe, modality, a_idx, entries)?)?;
     }
 
-    let tile: SuperTile = builder.build()?;
-    let wtl_bytes = tile.encode_wire()?;
-    let (aux_col_bytes, aux_data) = if opts.skip_aux || aux.is_empty() {
-        (None, None)
-    } else {
-        let col_bytes = aux.encode_as_detached_column(window, stripe, generation)?;
-        (Some(col_bytes), Some(aux))
-    };
-
-    Ok(EncodedStripeTile {
-        wtl_bytes,
-        aux_col_bytes,
-        aux_data,
+    Ok(AssembledTile {
+        stripe,
+        tile: builder.build()?,
+        aux: (!opts.skip_aux).then_some(aux),
         planes,
     })
 }

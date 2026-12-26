@@ -31,6 +31,19 @@ impl WarptileEngine {
         &mut self,
         listed: &(dyn Fn(WindowId) -> Vec<AlleleUid> + Sync),
     ) -> Result<u64, CoreError> {
+        self.refresh_window_summaries_of(&|_| true, listed).await
+    }
+
+    /// Same as [`Self::refresh_window_summaries`], but only looks at the windows without a summary
+    /// and those for which `wanted` holds. The others cost nothing, not even reading their summary.
+    ///
+    /// # Errors
+    /// Same as [`Self::refresh_window_summaries`].
+    pub async fn refresh_window_summaries_of(
+        &mut self,
+        wanted: &(dyn Fn(WindowId) -> bool + Sync),
+        listed: &(dyn Fn(WindowId) -> Vec<AlleleUid> + Sync),
+    ) -> Result<u64, CoreError> {
         self.ensure_no_bulk_session()?;
         let windows: BTreeSet<WindowId> = self
             .partitions
@@ -38,7 +51,8 @@ impl WarptileEngine {
             .keys()
             .map(|id| id.window)
             .collect();
-        let windows: Vec<WindowId> = windows.into_iter().collect();
+        let mut windows: Vec<WindowId> = windows.into_iter().collect();
+        windows.retain(|w| self.partitions.window_summary(*w).is_none() || wanted(*w));
         let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
         let mut written = 0_u64;
         for windows in windows.chunks(batch.max(1)) {

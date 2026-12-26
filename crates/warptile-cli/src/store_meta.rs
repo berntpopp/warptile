@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData};
 use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError, SexKaryotype, WindowId};
@@ -15,12 +16,13 @@ use crate::import_log::ImportLog;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{acquire_write_lock, open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta_bin::{
-    decode_alleles_wmeta, decode_samples_json, encode_alleles_wmeta, encode_samples_json,
-    extract_cohort_site, record_is_indexable, record_linear_key, sort_and_dedup_sites,
+    decode_alleles_wmeta, encode_alleles_wmeta, extract_cohort_site, record_is_indexable,
+    record_linear_key, sort_and_dedup_sites,
 };
 
+use crate::samples_json::{decode_samples_json, encode_samples_json};
 use crate::site_lists::SiteLists;
-use crate::store_sites::{RegionSites, SiteFile, sites_of};
+use crate::store_sites::{self, RegionSites, SiteFile, sites_of};
 use crate::subject_table::{SEX, sex_code};
 
 const CONTIGS_FILE: &str = "contigs.json";
@@ -57,6 +59,33 @@ impl SampleEntry {
     }
 }
 
+/// See [`StoreMeta::window_alleles`].
+pub struct WindowAlleles<'a> {
+    loaded: &'a [CohortVariantSite],
+    file: Option<Mutex<SiteFile>>,
+}
+
+impl WindowAlleles<'_> {
+    /// Alleles of `window`, by position and identifier.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on I/O errors, and checksum or decoding errors.
+    pub fn of(&self, window: WindowId) -> Result<Vec<AlleleUid>, CoreError> {
+        let Some(file) = &self.file else {
+            let sites = sites_of(self.loaded, window).iter();
+            return Ok(sites.map(|s| s.allele_uid).collect());
+        };
+        let block = {
+            let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+            file.window(window)?
+        };
+        block.map_or_else(
+            || Ok(Vec::new()),
+            |(bytes, entry)| bytes.unpack(&entry)?.alleles(),
+        )
+    }
+}
+
 /// Sidecar metadata directory accompanying a local Warptile catalog store.
 #[derive(Debug, Clone)]
 pub struct StoreMeta {
@@ -73,6 +102,8 @@ pub struct StoreMeta {
     headers_loaded: bool,
     alleles_loaded: bool,
     samples_loaded: bool,
+    /// Sites to add to the file, sorted, while `sites` is not loaded.
+    added_sites: Vec<CohortVariantSite>,
 }
 
 impl StoreMeta {
@@ -81,10 +112,23 @@ impl StoreMeta {
     /// # Errors
     /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt sidecar files.
     pub fn load_or_init(store_dir: &Path) -> Result<Self, CoreError> {
+        let mut meta = Self::load_for_adding(store_dir)?;
+        meta.ensure_alleles_loaded()?;
+        Ok(meta)
+    }
+
+    /// Loads everything but the sites, unless their file has an older format. Sites can be added
+    /// and saved, everything else needs [`Self::ensure_alleles_loaded`].
+    ///
+    /// # Errors
+    /// Same as [`Self::load_or_init`].
+    pub fn load_for_adding(store_dir: &Path) -> Result<Self, CoreError> {
         let mut meta = Self::load_minimal(store_dir)?;
         meta.ensure_headers_loaded()?;
-        meta.ensure_alleles_loaded()?;
         meta.ensure_samples_loaded()?;
+        if SiteFile::open(&meta.root.join(ALLELES_WMETA_FILE))?.is_none() {
+            meta.ensure_alleles_loaded()?;
+        }
         Ok(meta)
     }
 
@@ -111,6 +155,7 @@ impl StoreMeta {
             headers_loaded: false,
             alleles_loaded: false,
             samples_loaded: false,
+            added_sites: Vec::new(),
         })
     }
 
@@ -192,6 +237,8 @@ impl StoreMeta {
             self.sites = sites;
         }
         self.alleles_loaded = true;
+        let added = std::mem::take(&mut self.added_sites);
+        self.index_sites(added);
         Ok(())
     }
 
@@ -222,7 +269,7 @@ impl StoreMeta {
     /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on serialization/write failures or
     /// if invoked on a partially loaded [`StoreMeta`].
     pub fn save(&self) -> Result<(), CoreError> {
-        if !self.headers_loaded || !self.alleles_loaded || !self.samples_loaded {
+        if !self.headers_loaded || !self.samples_loaded {
             return Err(CoreError::Storage(
                 "refusing to save partially loaded StoreMeta".to_owned(),
             ));
@@ -237,8 +284,7 @@ impl StoreMeta {
         let hdr_bytes = self.headers.wire_encode()?;
         atomic_write_bytes(&self.root.join(HEADERS_FILE), &hdr_bytes)?;
 
-        let wmeta_bytes = encode_alleles_wmeta(&self.sites)?;
-        atomic_write_bytes(&self.root.join(ALLELES_WMETA_FILE), &wmeta_bytes)?;
+        self.save_sites()?;
 
         self.save_samples()?;
 
@@ -250,6 +296,22 @@ impl StoreMeta {
             sync_dir(&self.root)?;
         }
         Ok(())
+    }
+
+    fn save_sites(&self) -> Result<(), CoreError> {
+        let path = self.root.join(ALLELES_WMETA_FILE);
+        if self.alleles_loaded {
+            return atomic_write_bytes(&path, &encode_alleles_wmeta(&self.sites)?);
+        }
+        if self.added_sites.is_empty() {
+            return Ok(());
+        }
+        let stored =
+            fs::read(&path).map_err(|e| CoreError::Storage(format!("read alleles.wmeta: {e}")))?;
+        match store_sites::merge(&stored, &self.added_sites)? {
+            Some(bytes) => atomic_write_bytes(&path, &bytes),
+            None => Ok(()),
+        }
     }
 
     /// Records the non-reference variant sites of a single ingested capsule.
@@ -288,7 +350,10 @@ impl StoreMeta {
 
     /// Merges the distinct sites found by an ingest.
     pub fn index_sites(&mut self, unique_sites: Vec<CohortVariantSite>) {
-        if !unique_sites.is_empty() {
+        if !self.alleles_loaded {
+            self.added_sites.extend(unique_sites);
+            sort_and_dedup_sites(&mut self.added_sites);
+        } else if !unique_sites.is_empty() {
             if self.sites.is_empty() {
                 self.sites = unique_sites;
             } else {
@@ -344,13 +409,26 @@ impl StoreMeta {
         Ok(RegionSites::Loaded(&self.sites))
     }
 
-    /// Loaded alleles of `window`, by position and identifier.
+    /// Reads the alleles of single windows, as saved last.
+    ///
+    /// # Errors
+    /// Same as [`Self::region_sites`].
+    pub fn window_alleles(&self) -> Result<WindowAlleles<'_>, CoreError> {
+        let file = if self.alleles_loaded {
+            None
+        } else {
+            SiteFile::open(&self.root.join(ALLELES_WMETA_FILE))?
+        };
+        Ok(WindowAlleles {
+            loaded: &self.sites,
+            file: file.map(Mutex::new),
+        })
+    }
+
+    /// Whether sites of `window` were added to those on disk.
     #[must_use]
-    pub fn alleles_in(&self, window: WindowId) -> Vec<AlleleUid> {
-        sites_of(&self.sites, window)
-            .iter()
-            .map(|s| s.allele_uid)
-            .collect()
+    pub fn has_added_sites(&self, window: WindowId) -> bool {
+        self.alleles_loaded || !sites_of(&self.added_sites, window).is_empty()
     }
 
     /// Loads (or creates empty) the `.wtl.ann` [`AlleleAnnotationTable`] for `window`.

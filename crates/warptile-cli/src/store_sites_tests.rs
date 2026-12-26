@@ -120,3 +120,33 @@ fn older_and_missing_files_are_not_opened_and_truncated_ones_are_errors() {
     std::fs::write(&path, &bytes[..20]).unwrap();
     assert!(SiteFile::open(&path).is_err());
 }
+
+#[test]
+fn added_sites_give_the_file_of_all_sites() {
+    let all = sites();
+    let whole = encode(&all).unwrap();
+    assert_eq!(merge(&whole, &all).unwrap(), None);
+    assert_eq!(merge(&whole, &[]).unwrap(), None);
+    // Every way to split the sites into those of the file and the added ones.
+    for mask in 0..1_u32 << all.len() {
+        let is_stored = |n: usize| mask >> n & 1 == 1;
+        let part = |stored: bool| {
+            let sites = all.iter().enumerate();
+            let sites = sites.filter(|(n, _)| is_stored(*n) == stored);
+            sites.map(|(_, site)| site.clone()).collect::<Vec<_>>()
+        };
+        let stored = encode(&part(true)).unwrap();
+        let merged = merge(&stored, &part(false)).unwrap();
+        assert_eq!(merged.unwrap_or(stored), whole, "{mask:b}");
+    }
+
+    // The site in the file keeps its name.
+    let mut renamed = all.clone();
+    renamed[0].record_id = Some("other".to_owned());
+    assert_eq!(merge(&whole, &renamed).unwrap(), None);
+    assert!(merge(&whole[..whole.len() - 1], &all).is_err());
+    let mut damaged = whole;
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    assert!(merge(&damaged, &all).is_err());
+}

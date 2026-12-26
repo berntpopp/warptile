@@ -68,6 +68,7 @@ mod pedigree;
 mod region_set;
 mod relatives_input;
 mod run_record;
+mod samples_json;
 mod selection;
 mod sex_estimate;
 mod site_lists;
