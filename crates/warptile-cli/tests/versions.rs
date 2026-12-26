@@ -434,13 +434,14 @@ fn an_interrupted_erasure_of_a_version_is_finished() {
         let second = full.write("second.vcf", &new);
         full.run("ingest", &["--input", &second, "--keep-current"]);
         // Alleles that nobody carries leave a store without capsules with the erased callset, because
-        // it does not know which other file names them.
+        // it does not know which other file names them. A `*` is only shown beside a listed allele.
         let expected = |store: &Store| {
             let all = answers(store);
             if profile == "clinical-dual" {
                 all.to_vec()
             } else {
-                carried(&all[0])
+                let calls = carried(&all[0]).into_iter();
+                calls.filter(|call| !call.contains(" * ")).collect()
             }
         };
         let want = expected(&full);

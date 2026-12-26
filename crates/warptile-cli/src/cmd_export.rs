@@ -155,7 +155,8 @@ async fn export_callset(
 ) -> Result<serde_json::Value, CoreError> {
     if engine.storage_profile().is_locus_only() {
         let stored = engine.callset(callset);
-        if stored.is_none_or(|c| c.status == CallsetStatus::Active) {
+        // Of an erased callset, nothing is left to look for.
+        if !stored.is_some_and(|c| c.status.is_set_aside()) {
             return export_callset_from_tiles(engine, meta, args, callset);
         }
         let (view, meta) = slot_view::alone(engine, meta, callset).await?;

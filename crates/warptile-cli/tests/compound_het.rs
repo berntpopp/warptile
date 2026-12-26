@@ -252,8 +252,9 @@ fn persons_groups_and_wrong_requests() {
     assert!(error.contains("three persons"), "{error}");
 }
 
-/// Two phase sets. The parents tell the copy of one allele in each.
-fn phased(profile: &str) -> Vec<String> {
+/// Two phase sets. The parents tell the copy of one allele in each. With `versions`, the callsets were
+/// set aside for others and are current again.
+fn phased(profile: &str, versions: bool) -> Vec<String> {
     let vcf = cohort(
         &format!("{HEADER}{PHASE_SET}"),
         "KID DAD MOM ONE",
@@ -278,6 +279,16 @@ fn phased(profile: &str) -> Vec<String> {
         "chr1 5100 C T DDD HIGH",
     ];
     let store = store(profile, &vcf, FAMILY, &genes);
+    if versions {
+        let other = vcf
+            .replace("1|0", "0/0")
+            .replace("chr1\t5000", "chr1\t5050");
+        let other = store.write("other.vcf", &other);
+        store.run("ingest", &["--input", &other, "--make-current"]);
+        for id in ["1", "2", "3", "4"] {
+            store.run("callsets", &["--use", id]);
+        }
+    }
     let (ped, out) = (store.write("p.ped", TRIO), store.path("o"));
     let args = ["--where", WHERE, "--pedigree", &ped, "--out", &out, "--cis"];
     store.run("compound-het", &args);
@@ -290,7 +301,7 @@ fn phased(profile: &str) -> Vec<String> {
 #[test]
 fn phase_holds_within_a_phase_set() {
     assert_eq!(
-        phased("clinical-dual"),
+        phased("clinical-dual", false),
         [
             // The parents decide only one of the two alleles, the phase the pair.
             "KID AAA trans phase",
@@ -306,12 +317,19 @@ fn phase_holds_within_a_phase_set() {
         ]
     );
     // This profile does not keep phase sets, so phased genotypes prove nothing.
-    let without = phased("biobank-dual");
+    let without = phased("biobank-dual", false);
     let proven: Vec<&String> = without
         .iter()
         .filter(|line| !line.ends_with("unknown ."))
         .collect();
     assert_eq!(proven, ["KID DDD trans parents"]);
+}
+
+#[test]
+fn stored_versions_do_not_change_the_result() {
+    for profile in ["clinical-dual", "locus-bcf", "locus-gt"] {
+        assert_eq!(phased(profile, true), phased(profile, false), "{profile}");
+    }
 }
 
 #[test]
