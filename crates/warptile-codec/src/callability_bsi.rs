@@ -23,6 +23,7 @@ mod packed;
 pub mod spanning;
 mod spanning_wire;
 pub mod timeline;
+mod unite;
 mod wire;
 
 use std::collections::BTreeMap;

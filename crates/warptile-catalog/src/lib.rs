@@ -99,6 +99,7 @@ mod slot_swaps;
 pub mod store_uri;
 mod stored_facts;
 mod subject_facts;
+mod tile_assembled;
 mod tile_aux;
 pub mod tile_cache;
 pub mod tile_codec;

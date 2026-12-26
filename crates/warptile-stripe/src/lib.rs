@@ -47,6 +47,7 @@ mod supertile_builder;
 pub mod supertile_locus;
 mod supertile_toc;
 pub mod supertile_view;
+mod unite;
 mod wirefmt;
 
 pub use annotation::{
