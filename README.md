@@ -156,6 +156,7 @@ command fails when `--store` does not exist.
 | `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
 | `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
 | `fields` | Show what filters can refer to in this store: fields, values, groups, technologies, region sets |
+| `cleanup` | Delete outdated files, which every change of a store leaves behind; `--dry-run` only shows their number and size. Commands that change a store delete what they made outdated unless another command is reading it, and `compact` deletes all of it, so this is for stores of older versions and after interruptions. In `gs://` stores, files that were current in the last 24 hours stay |
 | `callsets` | List the callsets: person, technology, status, and since this release the name, SHA-256, date and `--label` of the file each was read from. Choose the current one (`--use`, `--use-label`, `--set-aside`) or compare two (`--compare`) |
 | `regions` | Add, remove or list named sets of regions from `BED` files, for `in_bed(NAME)` in filters |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
@@ -609,6 +610,7 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
+- [Cleanup of Outdated Files](docs/spec/cleanup-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)

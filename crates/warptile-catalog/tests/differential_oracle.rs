@@ -121,11 +121,12 @@ proptest! {
     /// Several stored callsets per slot: after every step, a crash included, the store answers like
     /// one into which only the current callsets were ever ingested.
     #[test]
-    fn differential_stored_versions(ops in arb_version_ops(12, 30)) {
+    fn differential_stored_versions(ops in arb_version_ops(12, 30), batches in any::<bool>()) {
         block_on(async move {
             let dir = TempDir::new().unwrap();
             let universe = Universe::standard();
-            let cfg = universe.engine_config();
+            let mut cfg = universe.engine_config();
+            cfg.many_changes = if batches { 1 } else { usize::MAX };
             let mut engine = WarptileEngine::open_local(dir.path(), cfg.clone()).await.unwrap();
             let mut oracle = ReferenceOracle::new(&cfg);
             let mut next = 1_u64;

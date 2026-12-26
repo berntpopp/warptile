@@ -21,6 +21,7 @@ use crate::erasure::{PendingErasure, Switch};
 use crate::import_log::{ImportRecord, ImportedFile};
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_identifiers, register_samples};
 use crate::store_meta::StoreMeta;
+use crate::versions::ChangeBatch;
 
 /// Checks what does not depend on the content of the input.
 ///
@@ -316,24 +317,31 @@ async fn store(
     cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<Vec<Value>, CoreError> {
     let mut out = Vec::new();
+    let mut batch = ChangeBatch::default();
+    let mut replaced = BTreeMap::new();
     while let Some(callset) = callsets.next_callset(cryptor)? {
         let (id, subject) = (callset.data.callset_id, callset.data.subject);
         let step = steps.get(&id).copied();
         let records = callset.data.records.len();
-        let (status, before, receipt) = match step {
+        let (status, before, events) = match step {
             None | Some(Step::Stored(_)) => continue,
             Some(Step::Keep) => {
                 let sub = into_callset_submission(callset);
-                ("kept", None, engine.keep_callset(&sub).await?)
+                let receipt = engine.keep_callset(&sub).await?;
+                let events = (receipt.added_events, receipt.retracted_events);
+                ("kept", None, events)
             }
             Some(Step::First) => {
                 let sub = into_callset_submission(callset);
-                ("current", None, engine.ingest_callset(sub).await?)
+                let receipt = engine.ingest_callset(sub).await?;
+                let events = (receipt.added_events, receipt.retracted_events);
+                ("current", None, events)
             }
             Some(Step::Replace(old)) => {
-                let sub = into_callset_submission(callset);
-                let receipt = engine.replace_callset(old, sub).await?;
-                ("current", Some(old.0), receipt)
+                let change = engine.plan_replacement(old, into_callset_submission(callset))?;
+                batch.push(engine, change).await?;
+                replaced.insert(id, out.len());
+                ("current", Some(old.0), (0, 0))
             }
         };
         let name = meta.samples.get(&subject.0).map(|s| s.sample_name.as_str());
@@ -344,9 +352,17 @@ async fn store(
             "stored_as": status,
             "replaces": before,
             "records": records,
-            "added_events": receipt.added_events,
-            "retracted_events": receipt.retracted_events,
+            "added_events": events.0,
+            "retracted_events": events.1,
         }));
+    }
+    for receipt in batch.finish(engine).await? {
+        let row = replaced.get(&receipt.callset_id);
+        if let Some(Value::Object(row)) = row.and_then(|&i| out.get_mut(i)) {
+            row.insert("added_events".to_owned(), json!(receipt.added_events));
+            let retracted = json!(receipt.retracted_events);
+            row.insert("retracted_events".to_owned(), retracted);
+        }
     }
     Ok(out)
 }

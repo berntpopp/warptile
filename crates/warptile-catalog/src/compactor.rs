@@ -26,6 +26,7 @@ use crate::facts_fold::apply_wal;
 use crate::facts_runs::separate_covers;
 use crate::memwal::{CATALOG_WINDOW, WalEntry};
 use crate::model::{AllelePlane, PlaneEntry};
+use crate::slot_swaps::{SlotSwaps, SwapCount};
 use crate::tile_codec::{EncodedStripeTile, TileBuildOptions, build_wtl_supertile_with_options};
 
 /// Compaction request options.
@@ -194,6 +195,7 @@ impl StripeCompactor {
                     generation: result.generation,
                     base: input.base_facts.get(&window).cloned().unwrap_or_default(),
                     wal: wal.get(&window).map_or(&[], Vec::as_slice),
+                    swaps: None,
                 };
                 compact_window(window_input, &input.vector, skip_aux)
             })
@@ -211,6 +213,8 @@ pub(crate) struct WindowCompactionOutput {
     pub(crate) facts_before: u64,
     pub(crate) facts_after: u64,
     pub(crate) encoded: Option<EncodedStripeTile>,
+    /// What the slots of [`WindowInput::swaps`] lost and gained.
+    pub(crate) swapped: Vec<SwapCount>,
 }
 
 /// Computes `StripeStateRef::aux_needed_for_an` from an encoded tile's optional auxiliary data.
@@ -432,6 +436,8 @@ pub(crate) struct WindowInput<'a> {
     pub(crate) base: BTreeMap<Fact, i64>,
     /// Log entries of the window and stripe to fold in, in log order.
     pub(crate) wal: &'a [WalEntry],
+    /// Callset slots that get other facts after that.
+    pub(crate) swaps: Option<&'a SlotSwaps>,
 }
 
 /// Folds the log entries of one window into its facts and encodes what `vector` keeps.
@@ -445,12 +451,19 @@ pub(crate) fn compact_window(
 ) -> Result<WindowCompactionOutput, CoreError> {
     let mut counts = input.base;
     apply_wal(&mut counts, input.window, input.wal.iter());
+    let swapped = match input.swaps {
+        Some(swaps) => swaps.apply(input.window, &mut counts),
+        None => Vec::new(),
+    };
     let opts = TileBuildOptions {
         compute_planes: true,
         skip_aux,
     };
     let (stripe, window) = (input.stripe, input.window);
-    compact_window_from_counts(stripe, window, input.generation, counts, vector, opts)
+    let mut out =
+        compact_window_from_counts(stripe, window, input.generation, counts, vector, opts)?;
+    out.swapped = swapped;
+    Ok(out)
 }
 
 fn compact_window_from_counts(
@@ -486,6 +499,7 @@ fn encode_window_live_facts(
             facts_before,
             facts_after: 0,
             encoded: None,
+            swapped: Vec::new(),
         });
     }
     let encoded = build_wtl_supertile_with_options(window, stripe, generation, live, opts)?;
@@ -497,6 +511,7 @@ fn encode_window_live_facts(
         facts_before,
         facts_after,
         encoded: Some(encoded),
+        swapped: Vec::new(),
     })
 }
 

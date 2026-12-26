@@ -132,6 +132,17 @@ impl WarptileEngine {
         new_submission: CallsetSubmission,
     ) -> Result<IngestReceipt, CoreError> {
         self.prepare_mutation().await?;
+        let old = self.check_replacement(old_callset, &new_submission)?;
+        let facts = derive_callset_facts(&new_submission, self.staged.policy.min_dp)?;
+        self.replace_by_facts(old, &new_submission, &facts).await
+    }
+
+    /// Fails unless `new_submission` can replace `old_callset`, which is returned.
+    pub(crate) fn check_replacement(
+        &self,
+        old_callset: CallsetId,
+        new_submission: &CallsetSubmission,
+    ) -> Result<CallsetDescriptor, CoreError> {
         let old = self
             .partitions
             .callsets
@@ -150,18 +161,27 @@ impl WarptileEngine {
                 new_submission.callset_id.0, old_callset.0
             )));
         }
+        Ok(old)
+    }
+
+    /// Replaces the callset `old` by `new_submission`, which has `new_facts`.
+    pub(crate) async fn replace_by_facts(
+        &mut self,
+        old: CallsetDescriptor,
+        new_submission: &CallsetSubmission,
+        new_facts: &BTreeSet<WindowFact>,
+    ) -> Result<IngestReceipt, CoreError> {
         let stripe = old.subject.stripe_id()?;
         let slot = SlotKind::of(old.partition);
         let old_facts = self.collect_slot_facts(stripe, old.subject, old.modality, slot)?;
-        let new_facts = derive_callset_facts(&new_submission, self.staged.policy.min_dp)?;
-        let (retracted, added) = encode_fact_changes(&old_facts, &new_facts)?;
+        let (retracted, added) = encode_fact_changes(&old_facts, new_facts)?;
         let change = SlotChange {
             kept: false,
             replaced: Some(old),
             retracted,
             added,
         };
-        self.register_atomically(&new_submission, change).await
+        self.register_atomically(new_submission, change).await
     }
 
     /// State before a change of `stripe` that registers `new` and changes the callsets `before`.

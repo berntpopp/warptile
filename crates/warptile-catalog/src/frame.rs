@@ -38,6 +38,12 @@ pub(crate) fn json_err(err: &serde_json::Error) -> CoreError {
 
 /// Converts an `object_store` failure into [`CoreError::Storage`].
 pub(crate) fn store_err(err: &object_store::Error) -> CoreError {
+    if let object_store::Error::NotFound { path, .. } = err {
+        return CoreError::Storage(format!(
+            "{path} was not found in the store. If another command changed or cleaned up the store \
+             in the meantime, repeat this one"
+        ));
+    }
     CoreError::Storage(format!("object store failure: {err}"))
 }
 

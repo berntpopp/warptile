@@ -10,10 +10,14 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use object_store::path::Path;
 use warptile_core::{CoreError, SnapshotSeq};
 
-use crate::kv::{CatalogKvStore, KvVersion};
+use crate::kv::{CatalogKvStore, KvVersion, ObjectStoreCatalogKv, encode_kv_frame};
 use crate::manifest::ManifestSnapshot;
+
+/// Start of what remains of a snapshot after [`ManifestManager::retire`]; its number follows.
+const MAGIC_RETIRED_SNAPSHOT: [u8; 8] = *b"WMNR\x01\x00\x00\x00";
 
 /// Maximum compare-and-swap attempts when advancing the head pointer.
 const HEAD_ADVANCE_ATTEMPTS: u32 = 16;
@@ -39,6 +43,31 @@ pub fn jittered_backoff(attempt: u32) -> Duration {
 pub struct ManifestManager<K: CatalogKvStore> {
     kv: K,
     prefix: String,
+}
+
+impl ManifestManager<ObjectStoreCatalogKv> {
+    /// Replaces the content of the outdated snapshot `seq` by a short mark. The object itself stays,
+    /// so the number can never be taken again and [`Self::has_successor`] remains reliable.
+    pub(crate) async fn retire(&self, seq: SnapshotSeq) -> Result<(), CoreError> {
+        let mut mark = MAGIC_RETIRED_SNAPSHOT.to_vec();
+        mark.extend_from_slice(&seq.0.to_le_bytes());
+        self.kv.overwrite_first(&self.snap_key(seq), &mark).await
+    }
+
+    /// The object of snapshot `seq`.
+    pub(crate) fn snapshot_object(&self, seq: SnapshotSeq) -> Path {
+        self.kv.first_object(&self.snap_key(seq))
+    }
+
+    /// Where the objects of all snapshots are.
+    pub(crate) fn snapshots_root(&self) -> Path {
+        self.kv.directory(&self.key("snap/"))
+    }
+}
+
+/// Size of the object that remains of a retired snapshot.
+pub(crate) fn retired_size() -> u64 {
+    encode_kv_frame(1, &[0; 16]).len() as u64
 }
 
 impl<K: CatalogKvStore> ManifestManager<K> {
@@ -106,6 +135,12 @@ impl<K: CatalogKvStore> ManifestManager<K> {
             .get(&self.snap_key(seq))
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("manifest snapshot {}", seq.0)))?;
+        if value.value.starts_with(&MAGIC_RETIRED_SNAPSHOT) {
+            return Err(CoreError::NotFound(format!(
+                "manifest snapshot {}, which a cleanup removed after newer ones replaced it",
+                seq.0
+            )));
+        }
         let snapshot = ManifestSnapshot::decode(&value.value)?;
         if snapshot.seq != seq {
             return Err(CoreError::Codec(format!(
@@ -129,8 +164,8 @@ impl<K: CatalogKvStore> ManifestManager<K> {
         }
     }
 
-    /// Returns `true` if a snapshot newer than `seq` was committed. Snapshots are never deleted,
-    /// so this one request is a reliable fence check.
+    /// Returns `true` if a snapshot newer than `seq` was committed. An outdated snapshot loses its
+    /// content at most, never its object, so this one request is a reliable fence check.
     ///
     /// # Errors
     /// Returns KV errors.

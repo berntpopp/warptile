@@ -37,6 +37,17 @@ pub struct ReplaceArgs {
     pub label: Option<String>,
 }
 
+/// Arguments for `warptile cleanup`.
+#[derive(Debug, Args)]
+pub struct CleanupArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// Only show how many files would be deleted and how large they are.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
 /// Arguments for `warptile callsets`.
 #[derive(Debug, Args)]
 pub struct CallsetsArgs {

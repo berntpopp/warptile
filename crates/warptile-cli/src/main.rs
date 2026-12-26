@@ -18,6 +18,7 @@ mod args_sex;
 mod bed_qc;
 mod bigwig;
 mod chromosome_depth;
+mod cleanup;
 mod cmd_analytics;
 mod cmd_annotate;
 mod cmd_bench;
@@ -154,6 +155,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::An(args) => cmd_read::run_an(&args).await,
         Command::Annotate(args) => cmd_annotate::run_annotate(&args).await,
         Command::Export(args) => cmd_export::run_export(&args).await,
+        Command::Cleanup(args) => cleanup::run_cleanup(&args).await,
         Command::Compact(args) => cmd_write::run_compact(&args).await,
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
         Command::Bench(args) => cmd_read::run_bench(&args).await,

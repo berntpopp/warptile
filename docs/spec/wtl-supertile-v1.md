@@ -596,7 +596,7 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
 4. **Six Content-Addressed CoW KV Partitions (`WKVP\x01\x00\x00\x00`)**: Each
    partition record is framed as
    `MAGIC_KV_PARTITION_V1 (8 B) | body_len: u64 | UTF-8 JSON payload | body_crc32: u32`
-   and written via `put_if_not_exists` under `{prefix}/{namespace}/{sha256_hex}.kvp`
+   and written via `put_if_not_exists` under `{prefix}/{namespace}/{sha256_hex}.kvp`, or `{sha256_hex}-{uid}.kvp` if an [outdated](cleanup-v1.md) page has that key
    (rewriting only dirty buckets on commit):
    - `cs/b{bucket:08}/{sha256}.kvp`: `CallsetDescriptor` buckets
      (`bucket = callset_id >> 10`, `CS_BUCKET_SHIFT = 10`, `1,024`/page; raw

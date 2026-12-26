@@ -15,7 +15,7 @@ use crate::compactor::CompactionOptions;
 use crate::engine::WarptileEngine;
 use crate::engine_ops::{SlotChange, encode_fact_changes, ensure_active_callset};
 use crate::engine_shred::Redactions;
-use crate::facts::{SlotKind, derive_callset_facts};
+use crate::facts::{SlotKind, WindowFact, derive_callset_facts};
 use crate::manifest::CallsetDescriptor;
 use crate::memwal::{CATALOG_WINDOW, RetireReason, ShardedMemWal, WalRecord, WalShardKey};
 use crate::model::{CallsetStatus, CallsetSubmission, IngestReceipt};
@@ -33,7 +33,7 @@ pub struct UseReceipt {
 
 impl WarptileEngine {
     /// The current callset of the slot of `like`.
-    fn current_beside(&self, like: &CallsetDescriptor) -> Option<CallsetDescriptor> {
+    pub(crate) fn current_beside(&self, like: &CallsetDescriptor) -> Option<CallsetDescriptor> {
         let ids = self.partitions.callsets_of(like.subject).iter();
         ids.filter_map(|id| self.partitions.callsets.get(id))
             .find(|c| {
@@ -96,7 +96,17 @@ impl WarptileEngine {
         content: &CallsetSubmission,
     ) -> Result<UseReceipt, CoreError> {
         self.prepare_mutation().await?;
-        let mut desc = self.stored_callset(content.callset_id)?;
+        let desc = self.check_use(content)?;
+        let facts = derive_callset_facts(content, self.staged.policy.min_dp)?;
+        self.use_facts(desc, &facts).await
+    }
+
+    /// Fails unless the stored callset that `content` describes can become the current one.
+    pub(crate) fn check_use(
+        &self,
+        content: &CallsetSubmission,
+    ) -> Result<CallsetDescriptor, CoreError> {
+        let desc = self.stored_callset(content.callset_id)?;
         let id = desc.callset_id;
         if !desc.status.is_set_aside() || desc.location.is_none() {
             return Err(CoreError::Storage(format!(
@@ -117,12 +127,21 @@ impl WarptileEngine {
                 id.0
             )));
         }
+        Ok(desc)
+    }
+
+    /// Makes the callset `desc`, which has `new_facts`, the current one.
+    pub(crate) async fn use_facts(
+        &mut self,
+        mut desc: CallsetDescriptor,
+        new_facts: &BTreeSet<WindowFact>,
+    ) -> Result<UseReceipt, CoreError> {
+        let id = desc.callset_id;
         let stripe = desc.subject.stripe_id()?;
         // Also finds what a callset left behind that was deleted or set aside.
         let slot = SlotKind::of(desc.partition);
         let old_facts = self.collect_slot_facts(stripe, desc.subject, desc.modality, slot)?;
-        let new_facts = derive_callset_facts(content, self.staged.policy.min_dp)?;
-        let (retracted, added) = encode_fact_changes(&old_facts, &new_facts)?;
+        let (retracted, added) = encode_fact_changes(&old_facts, new_facts)?;
 
         let current = self.current_beside(&desc);
         let set_aside = current.as_ref().map(|c| c.callset_id);

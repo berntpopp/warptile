@@ -4,14 +4,24 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use warptile_capsule::{CapsuleContigData, CapsuleOpenOptions, SiteCalls, WarpCapsuleReader};
-use warptile_catalog::WarptileEngine;
-use warptile_core::{AlleleFlags, AlleleUid, CallsetId, CoreError, EnvelopeCryptor};
+use rayon::prelude::*;
+use warptile_capsule::{CapsuleOpenOptions, SiteCalls, WarpCapsuleReader};
+use warptile_catalog::{ChangeReceipt, PlannedChange, WarptileEngine};
+use warptile_core::{
+    AlleleFlags, AlleleUid, CallsetId, CapsuleVariantRecord, CoreError, EnvelopeCryptor,
+};
 use warptile_io::{CohortVariantSite, ListedPositions, SiteList, StoredCallset};
 
 use crate::site_lists::SiteLists;
 use crate::store_meta::StoreMeta;
 use crate::store_meta_bin::{extract_cohort_site, record_is_indexable, sort_and_dedup_sites};
+
+/// Capsules that are open and decoded at a time.
+pub const CAPSULES_AT_ONCE: usize = 16;
+
+/// Facts that wait for one commit, about 400 MB. A commit rewrites all tiles of the persons' stripe,
+/// so fewer commits are faster.
+const MAX_FACTS: usize = 3_000_000;
 
 /// Opens the capsules of a store. The site list of a bulk load is read once for all its callsets.
 pub struct CapsuleSource<'e> {
@@ -92,6 +102,155 @@ impl<'e> CapsuleSource<'e> {
     ) -> Result<T, CoreError> {
         read(&self.open(callset).await?.read()?)
     }
+
+    /// Hands each of the open capsules of `callsets` to `read`, several at a time. All of them are in
+    /// memory together, so pass few, see [`CAPSULES_AT_ONCE`].
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::open`] and of `read`.
+    pub async fn with_each<T: Send>(
+        &mut self,
+        callsets: &[CallsetId],
+        read: impl Fn(&StoredCallset<'_>) -> Result<T, CoreError> + Sync,
+    ) -> Result<Vec<T>, CoreError> {
+        let mut open = Vec::with_capacity(callsets.len());
+        for &callset in callsets {
+            open.push(self.open(callset).await?);
+        }
+        open.par_iter()
+            .map(|capsule| read(&capsule.read()?))
+            .collect()
+    }
+}
+
+/// Reads the stored callsets `targets`, which are to become current, and adds the alleles that they
+/// name to `sites`. `each` gets every one of them. Returns the changes of the first callsets, as many
+/// as memory allows, which [`use_callsets`] then need not read again.
+///
+/// # Errors
+/// Returns read and decoding errors and those of [`WarptileEngine::plan_use`].
+pub async fn read_targets(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    targets: &[CallsetId],
+    sites: &mut CarriedSites,
+    mut each: impl FnMut(&StoredCallsetKind),
+) -> Result<Vec<PlannedChange>, CoreError> {
+    let kinds = meta.contigs.ploidy_kind_map();
+    let mut capsules = CapsuleSource::new(engine, meta).genotypes_only();
+    let (mut planned, mut facts, mut fits) = (Vec::new(), 0_usize, true);
+    for ids in targets.chunks(CAPSULES_AT_ONCE) {
+        let read = |stored: &StoredCallset<'_>| {
+            let submission = stored.submission(&kinds)?;
+            let mut named = CarriedSites::default();
+            named.add(&submission.records, true);
+            let kind = StoredCallsetKind {
+                callset: submission.callset_id,
+                is_rounded: stored.is_quantized(),
+                site_list: stored.site_list(),
+            };
+            Ok((kind, named, engine.plan_use(submission)?))
+        };
+        for (kind, named, change) in capsules.with_each(ids, read).await? {
+            each(&kind);
+            sites.merge(named);
+            facts = facts.saturating_add(change.fact_count());
+            fits &= facts <= MAX_FACTS;
+            if fits {
+                planned.push(change);
+            }
+        }
+    }
+    Ok(planned)
+}
+
+/// What [`read_targets`] tells about a callset besides its genotypes.
+#[derive(Debug, Clone, Copy)]
+pub struct StoredCallsetKind {
+    pub callset: CallsetId,
+    /// Whether its qualities and depths are rounded.
+    pub is_rounded: bool,
+    /// List with the alleles of its bulk load that it does not name itself.
+    pub site_list: Option<u64>,
+}
+
+/// Makes the stored callsets `targets` the current ones, in as few commits as memory allows. Each
+/// person changes atomically. `planned` are the changes of the first ones, from [`read_targets`].
+///
+/// # Errors
+/// Returns read and decoding errors and those of [`WarptileEngine::change_callsets`]; persons before
+/// that may have been changed.
+pub async fn use_callsets(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    targets: &[CallsetId],
+    planned: Vec<PlannedChange>,
+) -> Result<Vec<ChangeReceipt>, CoreError> {
+    let kinds = meta.contigs.ploidy_kind_map();
+    let mut batch = ChangeBatch::default();
+    let rest = targets.get(planned.len()..).unwrap_or_default();
+    for change in planned {
+        batch.push(engine, change).await?;
+    }
+    for ids in rest.chunks(CAPSULES_AT_ONCE) {
+        let mut capsules = CapsuleSource::new(engine, meta).genotypes_only();
+        let planned = capsules
+            .with_each(ids, |stored| engine.plan_use(stored.submission(&kinds)?))
+            .await?;
+        for change in planned {
+            batch.push(engine, change).await?;
+        }
+    }
+    batch.finish(engine).await
+}
+
+/// Collects changes of current callsets up to the memory that a commit may take.
+#[derive(Debug, Default)]
+pub struct ChangeBatch {
+    waiting: Vec<PlannedChange>,
+    facts: usize,
+    done: Vec<ChangeReceipt>,
+}
+
+impl ChangeBatch {
+    /// Adds `change`, and applies those before it if there would be too many.
+    ///
+    /// # Errors
+    /// Returns the errors of [`WarptileEngine::change_callsets`].
+    pub async fn push(
+        &mut self,
+        engine: &mut WarptileEngine,
+        change: PlannedChange,
+    ) -> Result<(), CoreError> {
+        let facts = change.fact_count();
+        if self.facts.saturating_add(facts) > MAX_FACTS {
+            self.apply(engine).await?;
+        }
+        self.facts = self.facts.saturating_add(facts);
+        self.waiting.push(change);
+        Ok(())
+    }
+
+    async fn apply(&mut self, engine: &mut WarptileEngine) -> Result<(), CoreError> {
+        self.facts = 0;
+        let changes = std::mem::take(&mut self.waiting);
+        if !changes.is_empty() {
+            self.done.extend(engine.change_callsets(changes).await?);
+        }
+        Ok(())
+    }
+
+    /// Applies the rest. Returns what became of all changes, in their order.
+    ///
+    /// # Errors
+    /// Returns the errors of [`WarptileEngine::change_callsets`].
+    pub async fn finish(
+        mut self,
+        engine: &mut WarptileEngine,
+    ) -> Result<Vec<ChangeReceipt>, CoreError> {
+        self.apply(engine).await?;
+        Ok(self.done)
+    }
 }
 
 /// Bytes of a capsule and what is needed to decode them.
@@ -127,7 +286,7 @@ impl CarriedSites {
     /// Returns decoding errors.
     pub fn collect(&mut self, stored: &StoredCallset<'_>) -> Result<(), CoreError> {
         for contig in stored.reader().list_contigs() {
-            self.add(&stored.reader().read_contig(contig)?, false);
+            self.add(&stored.reader().read_contig(contig)?.records, false);
         }
         Ok(())
     }
@@ -139,9 +298,14 @@ impl CarriedSites {
     /// Returns decoding errors, or that of [`StoredCallset::contig`].
     pub fn collect_listed(&mut self, stored: &StoredCallset<'_>) -> Result<Option<u64>, CoreError> {
         for contig in stored.reader().list_contigs() {
-            self.add(&stored.contig(contig)?, true);
+            self.add(&stored.contig(contig)?.records, true);
         }
         Ok(stored.site_list())
+    }
+
+    /// Adds the alleles of `other`.
+    pub fn merge(&mut self, other: Self) {
+        self.extend(other.sites);
     }
 
     /// Adds `sites`.
@@ -153,8 +317,8 @@ impl CarriedSites {
         }
     }
 
-    fn add(&mut self, data: &CapsuleContigData, uncarried: bool) {
-        for record in &data.records {
+    fn add(&mut self, records: &[CapsuleVariantRecord], uncarried: bool) {
+        for record in records {
             let named = record_is_indexable(record)
                 || (uncarried
                     && !record.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
