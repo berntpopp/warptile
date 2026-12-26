@@ -93,6 +93,45 @@ fn to_usize(len: u32) -> Result<usize, CoreError> {
     })
 }
 
+/// The allele `alt` of the line `site`.
+fn linear_site(
+    site: &ListedSite,
+    alt: &str,
+    coord_system: CoordSystemDigest,
+) -> Result<CohortVariantSite, CoreError> {
+    let (contig, pos_0based, ref_bases, alt_bases) = allele_key(
+        site.contig,
+        site.pos_0based,
+        site.ref_bases.as_bytes(),
+        &alt_bytes(alt),
+    );
+    let flags = compute_linear_allele_flags(pos_0based, &ref_bases, &alt_bases, alt);
+    let anchor = LocusAnchor::Linear {
+        contig,
+        pos_0based,
+        ref_len: to_u32(ref_bases.len())?,
+    };
+    let payload = AllelePayload::LinearAlt {
+        ref_bases: ref_bases.clone(),
+        alt_bases: alt_bases.clone(),
+    };
+    Ok(CohortVariantSite {
+        contig,
+        pos_0based,
+        ref_bases,
+        alt_bases,
+        allele_uid: AlleleUid::compute(coord_system, &anchor, &payload),
+        variant_class: if flags.contains(AlleleFlags::IS_SV) {
+            VariantClass::StructuralVariant
+        } else if flags.contains(AlleleFlags::IS_SNV) {
+            VariantClass::Snv
+        } else {
+            VariantClass::SmallIndel
+        },
+        record_id: site.record_id.clone(),
+    })
+}
+
 /// Collects the lines of a file in order, holding them compressed.
 #[derive(Debug)]
 pub struct SiteListBuilder {
@@ -425,46 +464,33 @@ impl<'a> SiteList<'a> {
         &self,
         coord_system: CoordSystemDigest,
     ) -> Result<Vec<CohortVariantSite>, CoreError> {
+        Ok(self
+            .sites_by_line(coord_system)?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// Like [`Self::linear_sites`], for each line. An erased line has none.
+    ///
+    /// # Errors
+    /// Returns decoding errors.
+    pub fn sites_by_line(
+        &self,
+        coord_system: CoordSystemDigest,
+    ) -> Result<Vec<Vec<CohortVariantSite>>, CoreError> {
         let mut out = Vec::new();
         for block in self.blocks() {
-            for site in block?.into_iter().flatten() {
-                for alt in site.alts.iter().flatten() {
-                    if alt == "*" || !alt.bytes().all(|b| b.is_ascii_alphabetic()) {
-                        continue;
+            for line in block? {
+                let mut sites = Vec::new();
+                if let Some(site) = line {
+                    for alt in site.alts.iter().flatten() {
+                        if alt != "*" && alt.bytes().all(|b| b.is_ascii_alphabetic()) {
+                            sites.push(linear_site(&site, alt, coord_system)?);
+                        }
                     }
-                    let (contig, pos_0based, ref_bases, alt_bases) = allele_key(
-                        site.contig,
-                        site.pos_0based,
-                        site.ref_bases.as_bytes(),
-                        &alt_bytes(alt),
-                    );
-                    let flags =
-                        compute_linear_allele_flags(pos_0based, &ref_bases, &alt_bases, alt);
-                    let anchor = LocusAnchor::Linear {
-                        contig,
-                        pos_0based,
-                        ref_len: to_u32(ref_bases.len())?,
-                    };
-                    let payload = AllelePayload::LinearAlt {
-                        ref_bases: ref_bases.clone(),
-                        alt_bases: alt_bases.clone(),
-                    };
-                    out.push(CohortVariantSite {
-                        contig,
-                        pos_0based,
-                        ref_bases,
-                        alt_bases,
-                        allele_uid: AlleleUid::compute(coord_system, &anchor, &payload),
-                        variant_class: if flags.contains(AlleleFlags::IS_SV) {
-                            VariantClass::StructuralVariant
-                        } else if flags.contains(AlleleFlags::IS_SNV) {
-                            VariantClass::Snv
-                        } else {
-                            VariantClass::SmallIndel
-                        },
-                        record_id: site.record_id.clone(),
-                    });
                 }
+                out.push(sites);
             }
         }
         Ok(out)

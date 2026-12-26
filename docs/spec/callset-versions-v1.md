@@ -1,23 +1,27 @@
 # Kept Callsets v1
 
 A slot is a subject, a modality and a partition (germline or somatic). It has at most one callset
-that is current (`Active`). Others can be stored beside it in stores whose profile keeps capsules
-(`clinical-dual`, `biobank-dual`). Only current callsets have facts in tiles, WAL deltas, MVCC vectors
-and window summaries.
+that is current (`Active`). Others can be stored beside it. Only current callsets have facts in tiles,
+WAL deltas, MVCC vectors and window summaries.
+
+In the profiles `clinical-dual` and `biobank-dual` every callset has a `.warp` capsule. The locus-only
+profiles `locus-bcf` and `locus-gt` keep the tiles of current callsets and nothing else, until a person
+has a second callset; section 5 describes the capsules that they then get.
 
 ## 1. States
 
 | `CallsetStatus` | Current | Capsule | Origin |
 | --- | --- | --- | --- |
-| `Active` | yes | yes, except in locus-only profiles | ingest, `replace`, use |
+| `Active` | yes | yes; in locus-only profiles only if it was `Kept` before | ingest, `replace`, use |
 | `Kept` | no | yes | stored beside the current one, or set aside |
-| `Replaced { superseded_by }` | no | yes, except in locus-only profiles | `replace` |
+| `Replaced { superseded_by }` | no | yes; in locus-only profiles only if it was `Kept` before | `replace` |
 | `Deleted` | no | erased if it was not current when deleted | `delete` |
 | `Shredded` | no | erased | erasure of the subject |
 
 `Kept` and `Replaced` callsets with a capsule can become current. The new facts are derived from the
 capsule by the rules of the running release, whatever release stored it, and only the difference to
-the former callset is written. `ingest_rules` of the descriptor stays that of the ingest.
+the former callset is written. `ingest_rules` of the descriptor stays that of the ingest. In locus-only
+profiles the capsule has the facts themselves, so no rules apply.
 
 ## 2. Versions of the catalog files
 
@@ -40,6 +44,7 @@ Without them, version 2 is written, so older releases can open the store again w
 | `RegisterCallset` with `kept: true` | Stores a callset and its capsule without making it current |
 | `UseCallset { callset_id, sets_aside }` | Makes a stored callset current; `sets_aside` was current and becomes `Kept` |
 | `RetireReason::SetAside` | The current callset becomes `Kept` without a successor |
+| `AttachCapsule { callset_id, subject, location, unsealed_capsule }` | A current callset without a capsule gets one, because the batch sets it aside; `location` and `unsealed_capsule` are those of `RegisterCallset` |
 
 Such a record and the deltas of the change are one atomic batch.
 
@@ -55,6 +60,46 @@ the following fields is used. `WPER\x02\x00\x00\x00` appends them to the body of
 | Callset to erase | `u8` flag, `u64` identifier |
 | Alleles it carried | the format of `alleles.wmeta`, to the end |
 
+`WPER\x03\x00\x00\x00` appends one more field to that of version 2: a varint count and `u64` identifiers
+of the callsets that are set aside. It is written if there are any in a locus-only store.
+
 The site index (`alleles.wmeta`) lists the alleles that files of current callsets name. Site lists of
 bulk loads and annotations are kept while a stored callset needs the list. Site lists lose an allele
 only when the last callset that carries it is erased.
+
+## 5. Capsules of locus-only profiles
+
+A callset is given a capsule when it is stored beside the current one, or in the batch that sets it
+aside. It holds exactly what the tiles had: with `locus-gt` no qualities, for example. It is stored in
+`.blob` packs like a `.warp` capsule, encrypted with the key of the subject if the store has keys, and
+erased like one. It stays when the callset becomes current again, so that the next change does not
+write it once more. A frame as in the catalog files with the magic `WFCT\x01\x00\x00\x00` holds:
+
+| Field | Encoding |
+| --- | --- |
+| Site list | `u8` flag, `u64` number in `site_lists/` (`0` without one) |
+| Carried sites | `u32` length, format of `alleles.wmeta`: sites of the alleles that facts name |
+| Named sites | `u32` length, same format: other alleles of the file that the site list lacks |
+| Further alleles | varint count, `AlleleUid`s (64 B) that facts name and that have no site |
+| Facts | to the end, see below |
+
+Facts refer to alleles by their place among the carried sites followed by the further alleles.
+
+The facts are `format: u8` (`1`), `columns: u8` (`12`), then for each column `raw_len: u32`, `packed_len:
+u32` and the bytes: a Zstd frame, or the raw bytes if `packed_len` is `0`. The columns, their numbers and
+flags are listed at `Column` in `warptile-catalog/src/stored_facts.rs`. Subject, modality and partition
+are those of the descriptor and not repeated.
+
+### Site index
+
+Tiles tell who carries an allele, but not which file named one that nobody carries. When a callset is set
+aside, an allele leaves the index unless
+
+- a site list or capsule of another current callset names it, or
+- a person of a current callset whose file is not known this way has a genotype at its position. The
+  file may have named it then. Such an allele can stay listed with `AC=0` longer than in a new store.
+
+Everything that leaves is named by a capsule or site list of the callsets that are set aside, so that
+making them current again restores it. Callsets of one file share a list, which is made when the first of
+them is set aside. Erasing a callset erases the alleles that only it carried, unless a capsule or list of
+another current callset names them.

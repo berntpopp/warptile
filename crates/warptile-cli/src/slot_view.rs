@@ -15,7 +15,7 @@ use warptile_core::{
 use warptile_io::CohortVariantSite;
 
 use crate::cohort_scan::{count_every_call, site_query};
-use crate::slot_capsule::{SlotCapsule, owner_of};
+use crate::slot_capsule::{Lists, SlotCapsule, owner_of};
 use crate::store_meta::StoreMeta;
 
 /// Sites that are compared at once.
@@ -30,13 +30,14 @@ async fn load(
     meta: &StoreMeta,
     id: CallsetId,
 ) -> Result<SlotCapsule, CoreError> {
+    let mut lists = Lists::new(engine, meta.site_lists());
     let desc = engine.callset(id);
     let desc = desc.ok_or_else(|| CoreError::NotFound(format!("callset {}", id.0)))?;
     if desc.location.is_some() {
-        return SlotCapsule::read(engine, id).await;
+        return SlotCapsule::read(engine, &mut lists, id).await;
     }
     if desc.status == CallsetStatus::Active {
-        return SlotCapsule::of_current(engine, meta, id, Vec::new(), None);
+        return SlotCapsule::of_current(engine, meta, &mut lists, id, (&[], None));
     }
     Err(CoreError::NotFound(format!(
         "genotypes of callset {}: a store with this profile keeps those of current callsets, and of \
@@ -98,7 +99,7 @@ pub async fn alone(
     view.register_subject_karyotype(owner.subject, karyotype)?;
     add(&mut view, &capsule, id, owner).await?;
     let mut only = meta.clone();
-    only.sites = capsule.all_sites(engine, meta)?;
+    only.sites = capsule.all_sites();
     Ok((view, only))
 }
 

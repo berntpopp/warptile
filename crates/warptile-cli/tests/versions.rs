@@ -435,9 +435,8 @@ fn an_interrupted_erasure_of_a_version_is_finished() {
                 out[2].clear();
                 for text in &mut out {
                     *text = text
-                        .lines()
+                        .split_inclusive('\n')
                         .filter(|l| !l.contains("AC=0;"))
-                        .map(|l| format!("{l}\n"))
                         .collect();
                 }
             }

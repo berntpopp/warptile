@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use warptile_catalog::{CallsetDescriptor, CallsetStatus, INGEST_RULES_VERSION, WarptileEngine};
 use warptile_core::{CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, SexKaryotype};
 use warptile_io::{
-    CohortVariantSite, SiteList, SpooledCallsets, VcfIngestOptions, into_callset_submission,
+    CohortVariantSite, SpooledCallsets, VcfIngestOptions, into_callset_submission,
     spool_vcf_or_bcf_path,
 };
 
@@ -19,8 +19,8 @@ use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::erasure::{PendingErasure, Switch};
 use crate::import_log::{ImportRecord, ImportedFile};
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_identifiers, register_samples};
-use crate::named_sites::{AsidePlan, encode_list, listed_alleles, plan_aside};
-use crate::slot_capsule::SlotCapsule;
+use crate::named_sites::{AsidePlan, plan_aside};
+use crate::slot_capsule::{Lists, SlotCapsule, encode_list};
 use crate::store_meta::StoreMeta;
 use crate::store_meta_bin::sort_and_dedup_sites;
 use crate::store_prune::is_set_aside;
@@ -314,8 +314,6 @@ struct TilesPlan {
     in_file: Vec<CohortVariantSite>,
     /// Site list of the file, if it has several callsets.
     list: Option<u64>,
-    /// Sites of the file that no list has.
-    unlisted: Vec<CohortVariantSite>,
 }
 
 /// Like [`plan_switch`] for a store that keeps only the tiles of current callsets.
@@ -338,13 +336,10 @@ async fn plan_tiles(
     aside.save_lists(meta)?;
     let kept = |p: &&PlannedCallset| steps.get(&p.callset) == Some(&Step::Keep);
     // A list is worth it, and found again, only if a capsule refers to it.
-    let mut unlisted = in_file.clone();
     let list = if new.len() > 1 && new.iter().any(|p| kept(&p)) {
         let id = meta.site_lists().next_id()?;
         let ids = new.iter().map(|p| p.callset).collect();
         let bytes = encode_list(id, &in_file, &ids)?;
-        let listed = listed_alleles(engine, &SiteList::open(&bytes)?)?;
-        unlisted.retain(|s| !listed.contains(&s.allele_uid));
         meta.site_lists().save(Some(&bytes))?;
         Some(id)
     } else {
@@ -365,7 +360,6 @@ async fn plan_tiles(
             aside,
             in_file,
             list,
-            unlisted,
         },
     ))
 }
@@ -398,6 +392,7 @@ async fn store(
     (cryptor, mut tiles): (Option<&dyn EnvelopeCryptor>, Option<&mut TilesPlan>),
 ) -> Result<Vec<Value>, CoreError> {
     let mut out = Vec::new();
+    let mut lists = Lists::new(engine, meta.site_lists());
     while let Some(callset) = callsets.next_callset(cryptor.filter(|_| tiles.is_none()))? {
         let (id, subject) = (callset.data.callset_id, callset.data.subject);
         let step = steps.get(&id).copied();
@@ -410,7 +405,7 @@ async fn store(
                 if let Some(tiles) = &mut tiles {
                     sub.capsule_bytes = Vec::new();
                     if let Step::Replace(old) = step {
-                        aside = tiles.aside.capsule(engine, meta, old)?;
+                        aside = tiles.aside.capsule(engine, meta, &mut lists, old)?;
                     }
                 }
                 match step {
@@ -418,9 +413,9 @@ async fn store(
                         if let Some(plan) = tiles.as_deref() {
                             let capsule = SlotCapsule::of_submission(
                                 engine,
+                                &mut lists,
                                 &sub,
                                 &plan.in_file,
-                                plan.unlisted.clone(),
                                 plan.list,
                             )?;
                             sub.capsule_bytes = capsule.encode()?;

@@ -16,7 +16,7 @@ use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::erasure::{PendingErasure, Switch};
 use crate::listed_alleles::add_site_lists;
 use crate::named_sites::{AsidePlan, plan_aside};
-use crate::slot_capsule::SlotCapsule;
+use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_meta::{StoreMeta, acquire_write_lock};
 use crate::store_open::{open_store_for_write, require_store};
 use crate::versions::{CapsuleSource, CarriedSites};
@@ -161,10 +161,11 @@ async fn switch_tiles(
     }
     // Everything that can be refused is read before the first person is changed.
     let mut sites = CarriedSites::default();
+    let mut lists = Lists::new(engine, meta.site_lists());
     for id in targets {
-        let capsule = SlotCapsule::read(engine, *id).await?;
+        let capsule = SlotCapsule::read(engine, &mut lists, *id).await?;
         capsule.facts_of(engine, *id)?;
-        sites.extend(capsule.all_sites(engine, meta)?);
+        sites.extend(capsule.all_sites());
     }
     let mut current = BTreeMap::new();
     for (id, c) in engine.callsets() {
@@ -186,18 +187,18 @@ async fn switch_tiles(
 
     let mut switched = Vec::new();
     for id in targets {
-        let facts = SlotCapsule::read(engine, *id)
+        let facts = SlotCapsule::read(engine, &mut lists, *id)
             .await?
             .facts_of(engine, *id)?;
         let aside = match current.get(&slot(engine, *id)) {
-            Some(old) => plan.capsule(engine, meta, *old)?,
+            Some(old) => plan.capsule(engine, meta, &mut lists, *old)?,
             None => None,
         };
         let receipt = engine.use_callset_facts(*id, &facts, aside.as_deref());
         switched.push((*id, receipt.await?));
     }
     if let Some(id) = set_aside {
-        let capsule = plan.capsule(engine, meta, id)?;
+        let capsule = plan.capsule(engine, meta, &mut lists, id)?;
         engine
             .set_aside_with_capsule(id, capsule.as_deref())
             .await?;

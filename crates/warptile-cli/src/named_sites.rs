@@ -17,16 +17,14 @@ use warptile_catalog::{
     CallsetStatus, CohortColumns, Fact, LocusQuery, WarptileEngine, allele_linear_locus,
 };
 use warptile_core::{
-    AlleleUid, CallabilityBand, CallsetId, ContigId, CoordSystemDigest, CoreError, GlobalSubjectId,
-    PartitionKind,
+    AlleleUid, CallabilityBand, CallsetId, ContigId, CoreError, GlobalSubjectId, PartitionKind,
 };
-use warptile_io::{CohortVariantSite, ListedSite, SiteList, SiteListBuilder};
+use warptile_io::{CohortVariantSite, SiteList};
 
 use crate::cohort_scan::{count_every_call, site_query};
 use crate::site_lists::SiteLists;
-use crate::slot_capsule::SlotCapsule;
+use crate::slot_capsule::{Lists, SlotCapsule, encode_list, shared_list};
 use crate::store_meta::StoreMeta;
-use crate::store_open::coord_system_of;
 
 /// Files whose names are read. More are treated like files with unknown names.
 const MAX_FILES: usize = 64;
@@ -68,12 +66,13 @@ impl AsidePlan {
         &mut self,
         engine: &WarptileEngine,
         meta: &StoreMeta,
+        lists: &mut Lists,
         id: CallsetId,
     ) -> Result<Option<Vec<u8>>, CoreError> {
         let Some((list, named)) = self.names.remove(&id) else {
             return Ok(None);
         };
-        let capsule = SlotCapsule::of_current(engine, meta, id, named, list)?;
+        let capsule = SlotCapsule::of_current(engine, meta, lists, id, (&named, list))?;
         capsule.encode().map(Some)
     }
 }
@@ -94,6 +93,7 @@ struct Known<'a> {
     meta: &'a StoreMeta,
     files: BTreeMap<CallsetId, String>,
     lists: Vec<FileList>,
+    read: Lists,
 }
 
 fn has_capsule(engine: &WarptileEngine, id: CallsetId) -> bool {
@@ -109,19 +109,6 @@ fn current_callsets(engine: &WarptileEngine) -> Vec<CallsetId> {
     current.map(|(id, _)| *id).collect()
 }
 
-/// The alleles that `list` names.
-///
-/// # Errors
-/// Returns decoding errors.
-pub fn listed_alleles(
-    engine: &WarptileEngine,
-    list: &SiteList<'_>,
-) -> Result<HashSet<AlleleUid>, CoreError> {
-    let coord_system = CoordSystemDigest::from_descriptor(coord_system_of(engine));
-    let sites = list.linear_sites(coord_system)?;
-    Ok(sites.into_iter().map(|s| s.allele_uid).collect())
-}
-
 impl<'a> Known<'a> {
     async fn new(engine: &'a WarptileEngine, meta: &'a StoreMeta) -> Result<Self, CoreError> {
         let imports = meta.import_log().by_callset()?;
@@ -129,14 +116,16 @@ impl<'a> Known<'a> {
             .into_iter()
             .filter_map(|(id, import)| Some((id, import.sha256?)))
             .collect();
+        let mut read = Lists::new(engine, meta.site_lists());
         let mut lists = Vec::new();
         for (id, bytes) in meta.site_lists().read_all()? {
             let list = SiteList::open(&bytes)?;
             let mut sha256 = None;
             for callset in list.callsets().iter().filter(|c| has_capsule(engine, **c)) {
                 // The capsule of an erased person cannot be read.
-                if let Ok(capsule) = SlotCapsule::read(engine, *callset).await
-                    && capsule.list() == Some(id)
+                if shared_list(engine, *callset)
+                    .await
+                    .is_ok_and(|l| l == Some(id))
                 {
                     sha256 = files.get(callset).cloned();
                     break;
@@ -147,7 +136,7 @@ impl<'a> Known<'a> {
                     id,
                     sha256,
                     callsets: list.callsets().clone(),
-                    alleles: listed_alleles(engine, &list)?,
+                    alleles: read.get(id)?.alleles().collect(),
                 });
             }
         }
@@ -156,6 +145,7 @@ impl<'a> Known<'a> {
             meta,
             files,
             lists,
+            read,
         })
     }
 
@@ -168,7 +158,7 @@ impl<'a> Known<'a> {
 
     /// The alleles that the files of `callsets` name, and the callsets for which that is not known.
     async fn names(
-        &self,
+        &mut self,
         callsets: &[CallsetId],
     ) -> Result<(HashSet<AlleleUid>, Vec<CallsetId>), CoreError> {
         let mut names = HashSet::new();
@@ -183,18 +173,17 @@ impl<'a> Known<'a> {
                 }
                 continue;
             }
-            let file = self.files.get(&id);
-            if file.is_some_and(|file| files.contains(file)) {
+            let file = self.files.get(&id).cloned();
+            if file.as_ref().is_some_and(|file| files.contains(file)) {
                 continue;
             }
             if !has_capsule(self.engine, id) || files.len() >= MAX_FILES {
                 unknown.push(id);
                 continue;
             }
-            match SlotCapsule::read(self.engine, id).await {
+            match SlotCapsule::read(self.engine, &mut self.read, id).await {
                 Ok(capsule) => {
-                    let sites = capsule.all_sites(self.engine, self.meta)?;
-                    names.extend(sites.into_iter().map(|s| s.allele_uid));
+                    names.extend(capsule.all_sites().into_iter().map(|s| s.allele_uid));
                     files.extend(file);
                 }
                 Err(e) => {
@@ -426,39 +415,15 @@ fn add_file_lists(
             id: next_id,
             sha256,
             callsets,
-            alleles: listed_alleles(engine, &SiteList::open(&bytes)?)?,
+            alleles: {
+                let listed = known.read.decode(&bytes)?;
+                listed.alleles().collect()
+            },
         });
         plan.lists.push(bytes);
         next_id = next_id.saturating_add(1);
     }
     Ok(())
-}
-
-/// A site list that names `sites`, one per line.
-///
-/// # Errors
-/// Returns encoding errors.
-pub fn encode_list<'s>(
-    id: u64,
-    sites: impl IntoIterator<Item = &'s CohortVariantSite>,
-    callsets: &BTreeSet<CallsetId>,
-) -> Result<Vec<u8>, CoreError> {
-    let mut list = SiteListBuilder::new(id);
-    let text = |bases: &[u8]| String::from_utf8_lossy(bases).into_owned();
-    for site in sites {
-        list.push(Some(&ListedSite {
-            contig: site.contig,
-            pos_0based: site.pos_0based,
-            record_id: site.record_id.clone(),
-            ref_bases: text(&site.ref_bases),
-            alts: vec![Some(text(&site.alt_bases))],
-            qual: None,
-            filter: None,
-            end: None,
-            phased_ref: false,
-        }))?;
-    }
-    list.finish(callsets)
 }
 
 /// Assigns the uncarried alleles `left`, which leave the index, to the capsules of `former`: to one of
@@ -513,7 +478,7 @@ pub async fn named_for_certain(
     alleles: &BTreeSet<AlleleUid>,
     except: &BTreeSet<CallsetId>,
 ) -> Result<BTreeSet<AlleleUid>, CoreError> {
-    let known = Known::new(engine, meta).await?;
+    let mut known = Known::new(engine, meta).await?;
     let mut current = current_callsets(engine);
     current.retain(|id| !except.contains(id));
     let (names, _) = known.names(&current).await?;
@@ -541,8 +506,8 @@ async fn remove_orphaned_lists(engine: &WarptileEngine, meta: &StoreMeta) -> Res
         if used.len() == all.len() {
             return Ok(());
         }
-        match SlotCapsule::read(engine, *id).await {
-            Ok(capsule) => used.extend(capsule.list()),
+        match shared_list(engine, *id).await {
+            Ok(list) => used.extend(list),
             Err(CoreError::CryptoShredded(_)) => {}
             // It may refer to any of them.
             Err(_) => return Ok(()),

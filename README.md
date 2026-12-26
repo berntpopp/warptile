@@ -237,8 +237,11 @@ warptile export --store "$STORE" --callset-id 1 --format vcf --output former.vcf
 warptile delete --store "$STORE" --callset-id 1                 # erases the version for good
 ```
 
-- **Profiles.** This needs `clinical-dual` or `biobank-dual`. `locus-bcf` and `locus-gt` keep no
-  genotypes per file, so they have one callset per person and technology and refuse these options.
+- **Profiles.** In `locus-bcf` and `locus-gt` a callset that is not current is stored with the fields that
+  the profile keeps. Persons with one callset need no more space than before. A callset that `replace`
+  replaced while it was current for the first time is gone there and cannot become current again.
+- In these two profiles `--compare` and `--callset-id` exports show missing genotypes and sites that a
+  file does not have alike, and `--format arrow-json` works for current callsets only.
 - `--keep-current` leaves the current callsets in place, `--make-current` keeps the former ones and
   makes the new ones current. Both take files with many samples and match them with the store by name;
   `--samples` or `--subject-id` tell the subjects otherwise. A person without a current callset gets one.

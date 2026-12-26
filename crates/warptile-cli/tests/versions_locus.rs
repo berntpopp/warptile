@@ -250,11 +250,8 @@ fn replace_and_versions_go_together() {
     };
     let solo = |n: usize| calls(&fresh(&["--plaintext"], "locus-bcf", &[&files[n]]));
     assert_same(&calls(&store), &solo(2), "replaced");
-    assert!(
-        store
-            .fail("callsets", &["--use", "2"])
-            .contains("not stored")
-    );
+    let error = store.fail("callsets", &["--use", "2"]);
+    assert!(error.contains("no stored genotypes"), "{error}");
     store.run("callsets", &["--use", "1"]);
     assert_same(&calls(&store), &solo(0), "back");
     store.run("callsets", &["--use", "3"]);

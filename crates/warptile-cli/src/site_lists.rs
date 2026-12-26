@@ -13,7 +13,7 @@ use warptile_core::{
 };
 use warptile_io::{CohortVariantSite, SiteList};
 
-use crate::slot_capsule::SlotCapsule;
+use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_lock::{atomic_write_bytes, sync_dir};
 use crate::store_prune::is_set_aside;
 
@@ -21,6 +21,7 @@ const SITE_LISTS_DIR: &str = "site_lists";
 const EXTENSION: &str = "wslt";
 
 /// Directory of the site lists of a store.
+#[derive(Debug, Clone)]
 pub struct SiteLists {
     dir: PathBuf,
 }
@@ -182,29 +183,32 @@ impl SiteLists {
             return Ok(());
         }
         let set_aside = engine.callsets_set_aside();
+        let mut read = Lists::new(engine, self.clone());
         for id in self.ids()? {
             let bytes = self.read(id)?;
             let list = SiteList::open(&bytes)?;
             let mut stars = stars.clone();
             let mut needed = AlleleUidHashSet::default();
-            for callset in list.callsets().intersection(&set_aside) {
-                if engine.storage_profile().is_locus_only() {
-                    let Ok(capsule) = SlotCapsule::read(engine, *callset).await else {
-                        continue;
-                    };
-                    let carried = capsule.carried(engine, *callset)?;
-                    needed.extend(carried.iter().map(|s| s.allele_uid));
-                    continue;
+            if engine.storage_profile().is_locus_only() {
+                // Capsules refer to lines, also those of callsets that are current again.
+                for callset in list.callsets() {
+                    if let Ok(capsule) = SlotCapsule::read(engine, &mut read, *callset).await {
+                        needed.extend(capsule.alleles().iter().copied());
+                    }
                 }
-                let cryptor = engine.cryptor().map(|c| &**c);
-                let capsule = engine.read_callset_capsule(*callset).await;
-                let data = capsule.and_then(|c| WarpCapsuleReader::open(&c, cryptor)?.read_all());
-                // Without its key the callset is lost anyway, with or without the list.
-                let Ok(data) = data else { continue };
-                for site in list.star_sites(Some(&data))? {
-                    stars.remove(&site);
+            } else {
+                for callset in list.callsets().intersection(&set_aside) {
+                    let cryptor = engine.cryptor().map(|c| &**c);
+                    let capsule = engine.read_callset_capsule(*callset).await;
+                    let data =
+                        capsule.and_then(|c| WarpCapsuleReader::open(&c, cryptor)?.read_all());
+                    // Without its key the callset is lost anyway, with or without the list.
+                    let Ok(data) = data else { continue };
+                    for site in list.star_sites(Some(&data))? {
+                        stars.remove(&site);
+                    }
+                    needed.extend(data.records.iter().map(|r| r.allele_uid));
                 }
-                needed.extend(data.records.iter().map(|r| r.allele_uid));
             }
             let gone = gone.iter().filter(|s| !needed.contains(&s.allele_uid));
             let gone: Vec<CohortVariantSite> = gone.cloned().collect();

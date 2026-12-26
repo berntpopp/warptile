@@ -176,6 +176,41 @@ impl ReferenceOracle {
     }
 }
 
+/// Makes a stored callset the current one.
+async fn use_stored(engine: &mut WarptileEngine, oracle: &mut ReferenceOracle, pick: usize) {
+    let tiles_only = engine.storage_profile().is_locus_only();
+    // Callsets that are not set aside are refused.
+    let Some(id) = oracle.picked(pick, |_| true) else {
+        return;
+    };
+    let meta = oracle.callsets[&id].clone();
+    let mut content = meta.submission.clone();
+    content.capsule_bytes.clear();
+    let usable = meta.status.is_set_aside() && !meta.capsule_bytes.is_empty();
+    let result = if tiles_only && usable {
+        let facts = facts_in_capsule(engine, id).await;
+        assert_eq!(facts, engine.facts_of_submission(&content).unwrap());
+        let old = oracle.active_callset_id(content.subject, content.modality, content.partition);
+        let aside = old.and_then(|old| capsule_for(engine, old));
+        if let (Some(old), true) = (old, aside.is_some()) {
+            // Without a capsule its genotypes would be lost.
+            engine
+                .use_callset_facts(id, &facts, None)
+                .await
+                .unwrap_err();
+            oracle.note_capsule(old, aside.as_ref());
+        }
+        engine.use_callset_facts(id, &facts, aside.as_deref()).await
+    } else {
+        engine.use_callset(&content).await
+    };
+    if usable {
+        assert_eq!(result.unwrap().set_aside, oracle.use_callset(id));
+    } else {
+        result.unwrap_err();
+    }
+}
+
 /// Executes one step on both sides. Crashes are left to the caller.
 pub async fn apply_version_op(
     engine: &mut WarptileEngine,
@@ -202,7 +237,7 @@ pub async fn apply_version_op(
                 oracle.active_callset_id(sub.subject, sub.modality, sub.partition)
             {
                 // Without a capsule the old genotypes are lost, as they are when a file is corrected.
-                let keep = tiles_only && sub.callset_id.0 % 2 == 0;
+                let keep = tiles_only && sub.callset_id.0.is_multiple_of(2);
                 let aside = keep.then(|| capsule_for(engine, old)).flatten();
                 oracle.note_capsule(old, aside.as_ref());
                 let result = engine.replace_with_capsule(old, sub.clone(), aside).await;
@@ -228,37 +263,7 @@ pub async fn apply_version_op(
             }
         }
         VersionOp::Use(pick) => {
-            // Callsets that are not set aside are refused.
-            let Some(id) = oracle.picked(*pick, |_| true) else {
-                return;
-            };
-            let meta = oracle.callsets[&id].clone();
-            let mut content = meta.submission.clone();
-            content.capsule_bytes.clear();
-            let usable = meta.status.is_set_aside() && !meta.capsule_bytes.is_empty();
-            let result = if tiles_only && usable {
-                let facts = facts_in_capsule(engine, id).await;
-                assert_eq!(facts, engine.facts_of_submission(&content).unwrap());
-                let old =
-                    oracle.active_callset_id(content.subject, content.modality, content.partition);
-                let aside = old.and_then(|old| capsule_for(engine, old));
-                if let (Some(old), true) = (old, aside.is_some()) {
-                    // Without a capsule its genotypes would be lost.
-                    engine
-                        .use_callset_facts(id, &facts, None)
-                        .await
-                        .unwrap_err();
-                    oracle.note_capsule(old, aside.as_ref());
-                }
-                engine.use_callset_facts(id, &facts, aside.as_deref()).await
-            } else {
-                engine.use_callset(&content).await
-            };
-            if usable {
-                assert_eq!(result.unwrap().set_aside, oracle.use_callset(id));
-            } else {
-                result.unwrap_err();
-            }
+            use_stored(engine, oracle, *pick).await;
         }
         VersionOp::SetAside(pick) => {
             if let Some(id) = oracle.picked(*pick, |c| c.status == CallsetStatus::Active) {
