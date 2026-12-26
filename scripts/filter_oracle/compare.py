@@ -10,7 +10,7 @@ Makes a cohort, imports it into a store in a new temporary directory, and runs
 through both. Exit code 1 if anything differs. Differences under a reading that the specification leaves
 open (`;; unclear`, see `oracle.py --readings`) are marked and counted apart, but are differences.
 """
-import argparse, os, sys, tempfile
+import argparse, concurrent.futures, os, sys, tempfile
 from collections import Counter
 
 import make_cohort
@@ -71,7 +71,7 @@ def ask_warptile(store, case, out):
         key = (row["CHROM"], int(row["POS"]), row["REF"], row["ALT"])
         if key in selected:
             raise RuntimeError(f"{case}: {key} is listed twice")
-        selected[key] = frozenset(g for g in row["GENE"].split(",") if g not in EMPTY)
+        selected[key] = frozenset(g for g in row.get("GENE", "").split(",") if g not in EMPTY)
     return selected, status
 
 
@@ -132,15 +132,22 @@ def check_import(store, cohort, out):
             expect("HWE", key, number(row["HWE_MID_P"]), hwe)
             genes = {g for g in row["GENE"].split(",") if g not in EMPTY}
             expect("genes", key, genes, {e.gene for e in allele.entries if e.gene})
+            listed = ["" if g in EMPTY else g for g in row["GENE"].split(",")]
+
+            def per_gene(field, read, value):
+                """One cell stands for all genes that are listed."""
+                cells = [read(c) for c in row[field].split(";")]
+                cells = cells * len(listed) if len(cells) == 1 else cells
+                own = Counter(zip(listed, cells, strict=True))
+                expect(field, key, own, Counter((e.gene or "", value(e)) for e in allele.entries)
+                       if allele.entries else Counter({("", read("NA")): 1}))
+
             for field in NUMERIC_FIELDS:
-                values = [e.numbers[field] for e in allele.entries if field in e.numbers]
-                largest = float(max(values)) if values else None
-                expect(field, key, number(row[field]), largest)
+                largest = lambda e: float(e.numbers[field]) if field in e.numbers else None
+                per_gene(field, lambda c: None if c in EMPTY else float(c), largest)
             for field in TEXT_FIELDS:
-                # Genes are joined by `;` and the values of a gene by `,`.
-                own = [frozenset(v.split(",")) for v in row.get(field, "").split(";") if v not in EMPTY]
-                values = [frozenset(e.texts[field]) for e in allele.entries if e.texts.get(field)]
-                expect(field, key, Counter(own), Counter(values))
+                texts = lambda e: frozenset(e.texts.get(field) or ())
+                per_gene(field, lambda c: frozenset() if c in EMPTY else frozenset(c.split(",")), texts)
     for key in sorted(set(cohort.alleles) - seen):
         expect("missing alleles", key, "no row", "a row")
     return [f"{what}: {count} differ; {example[what]}" for what, count in wrong.items()]
@@ -149,11 +156,13 @@ def check_import(store, cohort, out):
 def run_cases(title, cases, store, cohort, out, show, must_fail=False):
     """Returns the numbers of differences without and with an open reading."""
     counts = Counter()
-    for case in cases:
+    pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count())
+    answers = [pool.submit(ask_warptile, store, case, f"{out}.{i}") for i, case in enumerate(cases)]
+    for case, answer in zip(cases, answers):
         expected = ask_oracle(cohort, case)
         if isinstance(expected, str) != must_fail:
             raise SystemExit(f"error in the oracle's own list: {case}: {expected}")
-        found = differences(expected, ask_warptile(store, case, out))
+        found = differences(expected, answer.result())
         if not found:
             continue
         notes = [f"open reading: {r}" for r in case.options["unclear"]]

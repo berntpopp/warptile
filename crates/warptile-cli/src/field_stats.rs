@@ -101,6 +101,14 @@ impl NumberStats {
             return;
         }
         self.present = self.present.saturating_add(1);
+        self.widen(value);
+    }
+
+    /// Takes a number of one of the genes of an allele into the range.
+    fn widen(&mut self, value: f32) {
+        if value.is_nan() {
+            return;
+        }
         let (min, max) = self.range.unwrap_or((value, value));
         self.range = Some((min.min(value), max.max(value)));
     }
@@ -185,9 +193,13 @@ impl AnnotationStats {
                 tally.add(row.iter().map(|e| e.effect));
             }
         }
-        for (stats, column) in self.numbers.iter_mut().zip(&window.values) {
-            for value in column {
-                stats.add(*value);
+        for (field, stats) in self.numbers.iter_mut().enumerate() {
+            for (site, row) in window.rows.iter().enumerate() {
+                let genes = row.as_ref().map_or(0, Vec::len);
+                stats.add(window.number(field, site, None));
+                for gene in 0..genes {
+                    stats.widen(window.number(field, site, Some(gene)));
+                }
             }
         }
     }

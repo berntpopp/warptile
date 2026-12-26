@@ -21,9 +21,8 @@ def command(action, store, **o):
         + (["--targets"] if o["targets"] else []),
         "summary": lambda: ["query", "--mode", "summary", "--contig", o["contig"], "--out", o["out"],
                             "--annotation", "default"],
-        # Specified, but written by others in parallel with this file:
         "regions": lambda: ["regions", "--add", f"{o['name']}={o['bed']}"],
-        "fields": lambda: ["fields", "--annotation", "default"],
+        "fields": lambda: ["fields", "--stats", "--json"],
         "callsets": lambda: ["callsets"],
         "where": lambda: ["query", "--annotation", "default", "--where", o["expression"], "--out", o["out"]]
         + [a for text in o["groups"] for a in ("--group", text)]
