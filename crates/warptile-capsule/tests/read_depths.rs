@@ -128,7 +128,7 @@ fn old_capsules_give_the_same_reads() {
     ] {
         let reader = WarpCapsuleReader::open(bytes, Some(cryptor)).unwrap();
         for contig in reader.contigs() {
-            assert!(!reader.read_contig(contig).unwrap().records.is_empty());
+            assert_ne!(reader.read_contig(contig).unwrap().records.len(), 0);
             check(&reader, contig, &[501, 1010, 1047]);
         }
     }

@@ -283,7 +283,8 @@ impl GenotypeCondition {
 
     #[cfg(test)]
     pub fn uses_pass(&self) -> bool {
-        let differs = |all: &[Verdict; DETAILS]| all.chunks(2).any(|pair| pair[0] != pair[1]);
+        let differs =
+            |all: &[Verdict; DETAILS]| all.chunks(2).any(|pair| pair.first() != pair.last());
         self.carriers().any(differs)
     }
 
@@ -319,11 +320,9 @@ impl GenotypeCondition {
     /// Whether the condition holds, if it does not depend on the reads.
     #[cfg(test)]
     pub fn holds(&self, genotype: Genotype, depth: Option<usize>) -> bool {
-        match self.verdict(genotype, depth) {
-            Verdict::Fails => false,
-            Verdict::Holds => true,
-            Verdict::Open(_) => panic!("this depends on the reads"),
-        }
+        let verdict = self.verdict(genotype, depth);
+        assert!(!matches!(verdict, Verdict::Open(_)), "depends on the reads");
+        verdict == Verdict::Holds
     }
 
     /// Truth for a carrier with the verdict [`Verdict::Open`].

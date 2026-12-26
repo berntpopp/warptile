@@ -169,6 +169,8 @@ else in the expression is decided first, and only capsules of carriers that stil
   - An `AD` above `DP` is only known to be above it, and an `AD` without `DP`, or above a `DP` of 0,
     counts as missing.
 
+A file that was stored with another `--mode` than that of the profile is rounded or exact by its own mode.
+
 Calls without the allele have no `dp` or `ad` here, although a VCF can state them: a bulk load and
 `--collapse-hom-ref` join `0/0` calls into blocks that do not keep the depth of each line. Use `depth` for them.
 

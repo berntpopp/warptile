@@ -207,7 +207,7 @@ fn check_listed(
 ) {
     assert_eq!(counted.len(), listed.len());
     for (counted, listed) in counted.iter().zip(listed) {
-        assert!(counted.open.is_empty());
+        assert_eq!(counted.open.len(), 0);
         let mut sums = listed.counts.clone();
         let mut seen = BTreeSet::new();
         for open in &listed.open {
