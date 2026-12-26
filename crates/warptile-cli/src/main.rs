@@ -33,6 +33,7 @@ mod count_basis;
 mod coverage_input;
 mod coverage_layer;
 mod erasure;
+mod filter;
 mod gene_masks;
 mod gwas_table;
 mod ingest_plan;

@@ -1,0 +1,365 @@
+//! A checked expression and its truth for one allele and one gene.
+
+use super::bed::{Bed, plain_chrom};
+use super::check::{KINDS, compile};
+use super::error::FilterError;
+use super::genotype::GenotypeCondition;
+use super::outcomes::Outcomes;
+use super::prune::{self, Region};
+use super::schema::{Group, Schema, Sources};
+use super::syntax::Op;
+
+/// Counts over all samples of the store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredCounts {
+    pub ac: u64,
+    pub an: u64,
+    pub carriers: u64,
+    pub hets: u64,
+    pub homs: u64,
+}
+
+/// What is known of an allele without its genotypes. Only what the expression asks for is read.
+pub trait SiteValues {
+    fn chrom(&self) -> &str;
+    /// 1-based position of the first base of `REF`.
+    fn pos(&self) -> u32;
+    fn reference(&self) -> &str;
+    fn alternate(&self) -> &str;
+    fn counts(&self) -> StoredCounts;
+    /// Mid-p value of the Hardy-Weinberg test; `NaN` if missing.
+    fn hwe(&self) -> f64;
+    /// Value of a numeric field of the annotation by its index; `NaN` if missing.
+    fn number(&self, field: usize) -> f32;
+    /// Indices of the values of a text field of the annotation; empty if missing.
+    fn text(&self, field: usize) -> &[u32];
+}
+
+/// Result of a [`SampleTest`] for one allele.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SampleCount {
+    /// Samples of the group for which the condition holds.
+    pub holds: u32,
+    /// Samples of the group with a copy of the locus.
+    pub with_locus: u32,
+}
+
+/// Samples that an expression counts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleTest {
+    pub group: Group,
+    pub condition: GenotypeCondition,
+    /// Only callsets of this technology count, if given.
+    pub technology: Option<String>,
+}
+
+/// What has to be read to evaluate an expression.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // Independent answers, not states.
+pub struct Needs {
+    /// Genes, effects or fields of the annotation.
+    pub annotation: bool,
+    /// [`StoredCounts`]
+    pub counts: bool,
+    pub hwe: bool,
+    pub genotypes: bool,
+    pub gq: bool,
+    pub pass: bool,
+    pub depth: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NumberField {
+    Pos,
+    Ac,
+    An,
+    Af,
+    Carriers,
+    Hets,
+    Homs,
+    Hwe,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum NumberTest<T> {
+    Compare(Op, T),
+    Among(Vec<T>),
+}
+
+impl<T: PartialOrd + Copy> NumberTest<T> {
+    /// Truth for a number, unknown for `NaN`.
+    fn outcome(&self, value: T) -> Outcomes {
+        if value.partial_cmp(&value).is_none() {
+            return Outcomes::UNKNOWN;
+        }
+        Outcomes::of(match self {
+            Self::Compare(op, limit) => op.holds(value, *limit),
+            Self::Among(values) => values.contains(&value),
+        })
+    }
+}
+
+/// A condition without parts. Texts of the annotation are compared once, for tables by index.
+#[derive(Debug, Clone)]
+pub(super) enum Leaf {
+    /// Names without `chr`.
+    Chrom(Vec<String>),
+    Ref(Vec<String>),
+    Alt(Vec<String>),
+    /// By index in [`KINDS`].
+    Kind([bool; KINDS.len()]),
+    Number(NumberField, NumberTest<f64>),
+    NumberMissing(NumberField),
+    Column(usize, NumberTest<f32>),
+    ColumnMissing(usize),
+    /// By index of the value.
+    Text(usize, Vec<bool>),
+    TextMissing(usize),
+    /// Truth by index of the gene, and without a gene.
+    Gene(Vec<Outcomes>, Outcomes),
+    /// Truth by index of the effect, and without a gene.
+    Effect(Vec<Outcomes>, Outcomes),
+    InBed(Bed),
+    /// By index of the sample test.
+    Count(usize, NumberTest<f64>),
+    Fraction(usize, NumberTest<f64>),
+    Never,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Tree {
+    /// By index in [`Filter::leaves`].
+    Leaf(usize),
+    Not(Box<Self>),
+    And(Vec<Self>),
+    Or(Vec<Self>),
+}
+
+impl Tree {
+    pub fn negated(self, negated: bool) -> Self {
+        if negated {
+            Self::Not(Box::new(self))
+        } else {
+            self
+        }
+    }
+}
+
+/// An expression that is checked and ready to evaluate.
+#[derive(Debug, Clone)]
+pub struct Filter {
+    pub(super) tree: Tree,
+    pub(super) leaves: Vec<Leaf>,
+    pub(super) tests: Vec<SampleTest>,
+    pub(super) warnings: Vec<String>,
+}
+
+/// What the leaves of one evaluation refer to.
+struct Row<'a, S: ?Sized> {
+    site: &'a S,
+    gene_effect: Option<(u32, u32)>,
+    counts: Option<&'a [SampleCount]>,
+}
+
+impl Filter {
+    /// Reads and checks an expression.
+    ///
+    /// # Errors
+    /// Returns [`FilterError`] with the place of whatever is malformed, unknown or not exact.
+    pub fn compile(
+        text: &str,
+        schema: &Schema<'_>,
+        sources: &Sources<'_>,
+    ) -> Result<Self, FilterError> {
+        compile(text, schema, sources)
+    }
+
+    /// What the user should know although the expression can be used.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// The samples to count for each allele, in the order of the counts of [`Self::evaluate`].
+    pub fn sample_tests(&self) -> &[SampleTest] {
+        &self.tests
+    }
+
+    pub fn needs(&self) -> Needs {
+        let mut needs = Needs {
+            genotypes: !self.tests.is_empty(),
+            gq: self.tests.iter().any(|test| test.condition.uses_gq()),
+            pass: self.tests.iter().any(|test| test.condition.uses_pass()),
+            depth: self.tests.iter().any(|test| test.condition.uses_depth()),
+            ..Needs::default()
+        };
+        for leaf in &self.leaves {
+            match leaf {
+                Leaf::Number(field, _) | Leaf::NumberMissing(field) => match field {
+                    NumberField::Pos => {}
+                    NumberField::Hwe => needs.hwe = true,
+                    _ => needs.counts = true,
+                },
+                Leaf::Column(..)
+                | Leaf::ColumnMissing(_)
+                | Leaf::Text(..)
+                | Leaf::TextMissing(_)
+                | Leaf::Gene(..)
+                | Leaf::Effect(..) => needs.annotation = true,
+                _ => {}
+            }
+        }
+        needs
+    }
+
+    /// Where selected alleles can be, or `None` if anywhere. An allele that no region
+    /// [admits](Region::admits) is never selected.
+    pub fn regions(&self) -> Option<Vec<Region>> {
+        prune::regions(&self.tree, &self.leaves, true)
+    }
+
+    /// Ascending indices of the genes for which the expression can be true, or `None` if it can also
+    /// be for others or without a gene.
+    pub fn genes(&self) -> Option<Vec<u32>> {
+        prune::genes(&self.tree, &self.leaves)
+    }
+
+    /// Truth for an allele and the indices of one of its genes and the effect on it. An allele
+    /// without genes is evaluated once, with `None`.
+    ///
+    /// `counts` has the results of [`Self::sample_tests`] in their order. Without them, the result
+    /// can have several outcomes, among which is the one with them.
+    pub fn evaluate<S: SiteValues + ?Sized>(
+        &self,
+        site: &S,
+        gene_effect: Option<(u32, u32)>,
+        counts: Option<&[SampleCount]>,
+    ) -> Outcomes {
+        let row = Row {
+            site,
+            gene_effect,
+            counts,
+        };
+        self.outcome(&self.tree, &row)
+    }
+
+    fn outcome<S: SiteValues + ?Sized>(&self, tree: &Tree, row: &Row<'_, S>) -> Outcomes {
+        match tree {
+            // All indices come from `compile`; an unknown truth would not select anything.
+            Tree::Leaf(index) => {
+                let leaf = self.leaves.get(*index);
+                leaf.map_or(Outcomes::UNKNOWN, |leaf| leaf.outcome(row))
+            }
+            Tree::Not(part) => self.outcome(part, row).not(),
+            Tree::And(parts) => Outcomes::all(parts.iter().map(|part| self.outcome(part, row))),
+            Tree::Or(parts) => Outcomes::any(parts.iter().map(|part| self.outcome(part, row))),
+        }
+    }
+}
+
+fn by_index<T: Copy>(table: &[T], index: u32) -> Option<T> {
+    table.get(usize::try_from(index).ok()?).copied()
+}
+
+impl Leaf {
+    fn outcome<S: SiteValues + ?Sized>(&self, row: &Row<'_, S>) -> Outcomes {
+        let site = row.site;
+        let one_of = |all: &[String], text: &str| Outcomes::of(all.iter().any(|t| t == text));
+        let count = |test: &usize| row.counts.and_then(|counts| counts.get(*test));
+        match self {
+            Self::Chrom(names) => one_of(names, plain_chrom(site.chrom())),
+            Self::Ref(alleles) => one_of(alleles, site.reference()),
+            Self::Alt(alleles) => one_of(alleles, site.alternate()),
+            Self::Kind(kinds) => {
+                let kind = kind(site.reference(), site.alternate());
+                let wanted = KINDS
+                    .iter()
+                    .zip(kinds)
+                    .any(|(name, on)| *on && *name == kind);
+                Outcomes::of(wanted)
+            }
+            Self::Number(field, test) => test.outcome(field.value(site)),
+            Self::NumberMissing(field) => Outcomes::of(field.value(site).is_nan()),
+            Self::Column(field, test) => test.outcome(site.number(*field)),
+            Self::ColumnMissing(field) => Outcomes::of(site.number(*field).is_nan()),
+            Self::Text(field, table) => match site.text(*field) {
+                [] => Outcomes::UNKNOWN,
+                values => {
+                    let wanted = |value: &u32| by_index(table, *value).unwrap_or(false);
+                    Outcomes::of(values.iter().any(wanted))
+                }
+            },
+            Self::TextMissing(field) => Outcomes::of(site.text(*field).is_empty()),
+            Self::Gene(table, absent) => {
+                let truth = row.gene_effect.and_then(|(gene, _)| by_index(table, gene));
+                truth.unwrap_or(*absent)
+            }
+            Self::Effect(table, absent) => {
+                let truth = row
+                    .gene_effect
+                    .and_then(|(_, effect)| by_index(table, effect));
+                truth.unwrap_or(*absent)
+            }
+            Self::InBed(bed) => {
+                let length = u64::try_from(site.reference().len()).unwrap_or(u64::MAX);
+                Outcomes::of(bed.overlaps(site.chrom(), site.pos().into(), length))
+            }
+            Self::Count(test, limit) => count(test).map_or(Outcomes::TRUE_OR_FALSE, |count| {
+                limit.outcome(count.holds.into())
+            }),
+            Self::Fraction(test, limit) => count(test).map_or(Outcomes::ANY, |count| {
+                // Without samples this is 0 / 0, which is NaN and so missing.
+                limit.outcome(f64::from(count.holds) / f64::from(count.with_locus))
+            }),
+            Self::Never => Outcomes::FALSE,
+        }
+    }
+}
+
+impl NumberField {
+    /// Value of the field, `NaN` if missing.
+    fn value<S: SiteValues + ?Sized>(self, site: &S) -> f64 {
+        // Exact up to 2^53, far above any count of alleles.
+        #[allow(clippy::cast_precision_loss)]
+        let float = |count: u64| count as f64;
+        match self {
+            Self::Pos => site.pos().into(),
+            Self::Ac => float(site.counts().ac),
+            Self::An => float(site.counts().an),
+            Self::Af => {
+                let counts = site.counts();
+                if counts.an == 0 {
+                    return f64::NAN;
+                }
+                float(counts.ac) / float(counts.an)
+            }
+            Self::Carriers => float(site.counts().carriers),
+            Self::Hets => float(site.counts().hets),
+            Self::Homs => float(site.counts().homs),
+            Self::Hwe => site.hwe(),
+        }
+    }
+}
+
+/// Name of the type of an allele, one of [`KINDS`]. Bases that `REF` and `ALT` share at their ends do
+/// not matter, so that `CAA>CA` is a deletion.
+pub(super) fn kind(reference: &str, alternate: &str) -> &'static str {
+    let is_base = |b: u8| b.is_ascii_alphabetic();
+    if alternate.is_empty() || !alternate.bytes().all(is_base) {
+        return "symbolic";
+    }
+    let alike = |(a, b): &(u8, u8)| a.eq_ignore_ascii_case(b);
+    let ends = reference.bytes().rev().zip(alternate.bytes().rev());
+    let suffix = ends.take_while(alike).count();
+    let shorter = reference.len().min(alternate.len());
+    let starts = reference.bytes().zip(alternate.bytes());
+    let prefix = starts.take(shorter - suffix).take_while(alike).count();
+    let changed = |allele: &str| allele.len() - suffix - prefix;
+    match (changed(reference), changed(alternate)) {
+        (1, 1) => "snv",
+        (0, 0) => "complex",
+        (0, _) => "ins",
+        (_, 0) => "del",
+        (from, to) if from == to => "mnv",
+        _ => "complex",
+    }
+}

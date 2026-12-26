@@ -62,6 +62,10 @@ genotype   = expression over the genotype fields below
 
 Fields of the annotation need `--annotation`. Its names win over definitions, never over the fields above.
 
+Numeric fields of the annotation are stored with 32 bits, and a number compared with one is rounded the
+same way, so that `== 0.1` and `<= 0.1` hold for a stored 0.1. All other numbers have 64 bits. For `type`,
+bases that `REF` and `ALT` share at their ends do not count: `CAA` to `CA` is a `del`.
+
 ## One gene at a time
 
 An allele can affect several genes. The expression is evaluated for each gene with the values of that
