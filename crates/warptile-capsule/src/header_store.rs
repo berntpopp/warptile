@@ -461,6 +461,7 @@ impl HeaderTemplateStore {
     /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`],
     /// [`CoreError::WireEof`], or [`CoreError::Codec`] on malformed input.
     pub fn wire_decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        CoreError::reject_newer(MAGIC_HEADER_STORE_V1, bytes)?;
         let body_len = bytes.len().checked_sub(4).ok_or(CoreError::WireEof {
             needed: 4,
             remaining: bytes.len(),

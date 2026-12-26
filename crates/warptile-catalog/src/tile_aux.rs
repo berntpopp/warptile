@@ -289,6 +289,7 @@ impl TileAuxData {
                 .map_err(|e| CoreError::Codec(format!("TileAuxData zstd decompress: {e}")))?;
             wire::decode_binary_v2(&decompressed)
         } else {
+            CoreError::reject_newer(MAGIC_TILE_AUX_V4, raw)?;
             let legacy: LegacyTileAuxV1 = decode_json_frame(MAGIC_TILE_AUX_V1, raw)?;
             let mut out = Self {
                 exact_call_attrs: BTreeMap::new(),

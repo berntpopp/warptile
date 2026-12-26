@@ -316,7 +316,9 @@ fn version_1_is_read_and_written_as_before() {
     fs::write(&path, newer).unwrap();
     let error = AnnotationLayer::open(dir.path(), "old").err().unwrap();
     assert!(
-        error.to_string().contains("does not know version 3"),
+        error
+            .to_string()
+            .contains("needs at least format 3 of WANL"),
         "{error}"
     );
 }

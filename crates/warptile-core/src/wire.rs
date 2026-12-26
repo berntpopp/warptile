@@ -225,7 +225,7 @@ impl<'a> WireCursor<'a> {
     /// Verifies an 8-byte magic header against `expected`.
     ///
     /// # Errors
-    /// Returns [`CoreError::WireEof`] or [`CoreError::InvalidMagic`] on mismatch.
+    /// Returns [`CoreError::WireEof`], and [`CoreError::unknown_magic`] on mismatch.
     #[inline]
     pub fn expect_magic(&mut self, expected: [u8; 8]) -> Result<(), CoreError> {
         let actual = self.read_array::<8>()?;
@@ -399,7 +399,7 @@ fn err_integer_overflow(context: &'static str) -> CoreError {
 #[cold]
 #[inline(never)]
 fn err_invalid_magic(expected: [u8; 8], actual: [u8; 8]) -> CoreError {
-    CoreError::InvalidMagic { expected, actual }
+    CoreError::unknown_magic(expected, actual)
 }
 
 #[cold]

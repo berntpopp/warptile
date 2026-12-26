@@ -398,10 +398,7 @@ impl<'a> BlobPackReader<'a> {
         } else if magic == MAGIC_BLOB_PACK_V2 {
             true
         } else {
-            return Err(CoreError::InvalidMagic {
-                expected: MAGIC_BLOB_PACK_V1,
-                actual: magic,
-            });
+            return Err(CoreError::unknown_magic(MAGIC_BLOB_PACK_V2, magic));
         };
         let pack_id = BlobPackId(cur.read_u64()?);
         let count = to_usize(u64::from(cur.read_u32()?), "capsule count")?;
