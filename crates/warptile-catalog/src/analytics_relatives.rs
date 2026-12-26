@@ -93,7 +93,7 @@ impl GwasPlan {
         pairs: &[RelatedPair],
     ) -> Result<Vec<RelativesReport>, CoreError> {
         let relatives = Relatives::new(pairs, self.index.subjects.len())?;
-        correct(self.traits_mut()?, &relatives)
+        self.related_model_mut()?.correct_for(&relatives)
     }
 }
 
@@ -107,20 +107,25 @@ impl GenePlan {
         pairs: &[RelatedPair],
     ) -> Result<Vec<RelativesReport>, CoreError> {
         let relatives = Relatives::new(pairs, self.index.subjects.len())?;
-        correct(&mut self.traits, &relatives)
+        relatives.correct(&mut self.traits)
     }
 }
 
-fn correct(traits: &mut [Trait], relatives: &Relatives) -> Result<Vec<RelativesReport>, CoreError> {
-    let traits = traits.par_iter_mut().enumerate();
-    let reports = traits.map(|(i, t)| {
-        let report = t.correct_for(relatives);
-        report.map_err(|e| CoreError::Codec(format!("trait column {}: {e}", i.saturating_add(1))))
-    });
-    reports.collect()
-}
-
 impl Relatives {
+    /// Fits `traits` with the covariance.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if a model has no solution.
+    pub(crate) fn correct(&self, traits: &mut [Trait]) -> Result<Vec<RelativesReport>, CoreError> {
+        let traits = traits.par_iter_mut().enumerate();
+        let reports = traits.map(|(i, t)| {
+            let report = t.correct_for(self);
+            let column = i.saturating_add(1);
+            report.map_err(|e| CoreError::Codec(format!("trait column {column}: {e}")))
+        });
+        reports.collect()
+    }
+
     /// Sorts related subjects into groups.
     ///
     /// # Errors

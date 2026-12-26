@@ -437,8 +437,13 @@ impl<'a> Fitted<'a> {
                 (out.p, out.effect) = (slope.p, (slope.beta, slope.se));
             }
             TraitKind::CaseControl if firth => {
-                let effort = self.of.effort(self.groups, out.entries.len());
-                let (test, estimate) = self.of.test(null, &out.entries, effort)?;
+                let effort = self.of.effort(
+                    self.groups,
+                    u64::try_from(out.entries.len()).unwrap_or(u64::MAX),
+                );
+                let (test, estimate) =
+                    self.of
+                        .test(null, &null.recode(&out.entries), effort, None)?;
                 let chi_square = estimate.z * estimate.z;
                 out.p = chi_square_1_tail(chi_square);
                 out.effect = (estimate.beta, estimate.se);

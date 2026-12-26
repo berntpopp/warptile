@@ -11,14 +11,15 @@ use serde::{Deserialize, Serialize};
 use warptile_core::CoreError;
 
 use crate::analytics::{u64_to_f64, usize_to_f64};
+use crate::analytics_batch::Batch;
 use crate::analytics_blocks::Block;
 use crate::analytics_covariates::{AdjustedModel, GwasCovariates};
 use crate::analytics_firth::{Estimate, Penalised};
-use crate::analytics_gwas::GwasTraitResult;
 use crate::analytics_null::{Null, taking_part};
+use crate::analytics_planes::{Coded, Plane, plane_of};
+use crate::analytics_projection::Projection;
 use crate::analytics_relatives::{Relatives, RelativesReport};
-use crate::analytics_sites::SiteGenotypes;
-use crate::analytics_stats::{Slope, chi_square_1_tail, fisher_exact_two_sided, slope_of};
+use crate::analytics_stats::{Slope, chi_square_1_tail, slope_of};
 
 /// Score p-value below which Firth's test replaces the score test.
 const FIRTH_BELOW: f64 = 0.05;
@@ -71,6 +72,8 @@ pub struct CaseControlCounts {
 /// be applied to sites.
 pub(crate) struct CaseControlModel {
     pub(crate) traits: Vec<Trait>,
+    /// Those that share the work for relatives.
+    pub(crate) batches: Vec<Batch>,
     pub(crate) constant_covariates: Vec<Vec<String>>,
 }
 
@@ -84,12 +87,16 @@ pub(crate) struct Trait {
     /// Predictors per subject: the intercept and standardised covariates.
     pub(crate) rows: Vec<f64>,
     pub(crate) width: usize,
-    cases: u64,
-    controls: u64,
+    pub(crate) cases: u64,
+    pub(crate) controls: u64,
+    /// The subjects of both groups. Those with a quantitative trait are in the first.
+    pub(crate) groups: [Plane; 2],
+    pub(crate) everyone: Plane,
+    pub(crate) y_sum: f64,
     /// The same as `rows` of a case-control trait.
     blocks: Vec<Block>,
     pub(crate) null: Null,
-    relatives: Option<Relatives>,
+    pub(crate) relatives: Option<Relatives>,
 }
 
 /// How a trait is modelled.
@@ -123,25 +130,26 @@ impl CaseControlModel {
         let (traits, constant_covariates) = fit_traits(kind, phenotypes, covariates, n_subjects)?;
         Ok(Self {
             traits,
+            batches: Vec::new(),
             constant_covariates,
         })
     }
 
-    pub(crate) fn n_traits(&self) -> usize {
-        self.traits.len()
+    /// Fits all traits with the covariance of relatives.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if a model has no solution.
+    pub(crate) fn correct_for(
+        &mut self,
+        relatives: &Relatives,
+    ) -> Result<Vec<RelativesReport>, CoreError> {
+        let reports = relatives.correct(&mut self.traits)?;
+        self.batches = Batch::all(&self.traits);
+        Ok(reports)
     }
 
-    pub(crate) fn regress(
-        &self,
-        site: &SiteGenotypes,
-        copies: impl Fn(u32) -> u8,
-        cache: &mut NullCache,
-    ) -> (Vec<GwasTraitResult>, Vec<CaseControlCounts>) {
-        cache.resize(self.traits.len(), None);
-        let traits = self.traits.iter().zip(cache);
-        traits
-            .map(|(t, cache)| t.regress(site, &copies, cache))
-            .unzip()
+    pub(crate) fn n_traits(&self) -> usize {
+        self.traits.len()
     }
 }
 
@@ -246,7 +254,15 @@ impl Trait {
             TraitKind::CaseControl => Block::all(&rows, width),
             TraitKind::Quantitative => Vec::new(),
         };
+        let case = |y: &f64| kind == TraitKind::Quantitative || *y > 0.5;
+        let groups = [
+            plane_of(y.iter().map(|y| !y.is_nan() && case(y))),
+            plane_of(y.iter().map(|y| !y.is_nan() && !case(y))),
+        ];
         Ok(Self {
+            groups,
+            everyone: plane_of(y.iter().map(|y| !y.is_nan())),
+            y_sum: y.iter().filter(|y| !y.is_nan()).sum(),
             kind,
             y,
             rows,
@@ -271,143 +287,27 @@ impl Trait {
             .unwrap_or_default()
     }
 
-    /// Gives subjects without a genotype the expected dosage.
-    fn add_expected(
-        &self,
-        carriers: &mut Vec<(usize, f64)>,
-        site: &SiteGenotypes,
-        found: &GwasTraitResult,
-        copies: impl Fn(u32) -> u8,
-    ) {
-        let frequency = u64_to_f64(found.ac) / u64_to_f64(found.an);
-        let missing = site.missing.iter().filter(|s| self.y(**s).is_some());
-        carriers.extend(missing.filter_map(|&s| {
-            let expected = frequency * f64::from(copies(s));
-            Some((usize::try_from(s).ok()?, expected))
-        }));
-    }
-
-    fn is_case(&self, y: f64) -> bool {
+    pub(crate) fn is_case(&self, y: f64) -> bool {
         self.kind == TraitKind::Quantitative || y > 0.5
     }
 
     /// Effect of a dosage on a quantitative trait.
-    fn slope(&self, null: &Null, carriers: &[(usize, f64)]) -> Option<Slope> {
-        let (coded, sign) = null.recode(carriers);
-        let found = null.project(&coded, &self.rows)?;
+    pub(crate) fn slope(
+        &self,
+        null: &Null,
+        dosage: &Coded<'_>,
+        found: Option<Projection>,
+    ) -> Option<Slope> {
+        let found = found.or_else(|| null.project(&dosage.others, &self.rows))?;
         let variance = found.variance()?;
         let subjects = null.precisions().iter().filter(|p| **p > 0.0).count();
         let freedom = usize_to_f64(subjects) - usize_to_f64(self.width) - 1.0;
-        (freedom > 0.0).then(|| slope_of(variance, sign * found.score, null.squares(), freedom))
+        (freedom > 0.0).then(|| slope_of(variance, found.score, null.squares(), freedom))
     }
 
-    fn regress(
-        &self,
-        site: &SiteGenotypes,
-        copies: impl Fn(u32) -> u8,
-        cache: &mut Option<(Vec<u32>, Option<Null>)>,
-    ) -> (GwasTraitResult, CaseControlCounts) {
-        let mut counts = CaseControlCounts::default();
-        let (cases, controls) = (&mut counts.cases, &mut counts.controls);
-        (cases.n, controls.n) = (self.cases, self.controls);
-        // Subjects for whom the covariates are fitted without.
-        let mut missing: Vec<u32> = Vec::new();
-        for &subject in site.missing.iter().chain(&site.absent) {
-            if let Some(y) = self.y(subject) {
-                if self.relatives.is_none() {
-                    missing.push(subject);
-                }
-                let group = if self.is_case(y) {
-                    &mut *cases
-                } else {
-                    &mut *controls
-                };
-                group.n = group.n.saturating_sub(1);
-            }
-        }
-        // A subject without a copy of the locus is left out but not a missing observation.
-        for &subject in &site.missing {
-            if let Some(y) = self.y(subject) {
-                let group = if self.is_case(y) {
-                    &mut *cases
-                } else {
-                    &mut *controls
-                };
-                group.missing = group.missing.saturating_add(1);
-            }
-        }
-        (cases.an, controls.an) = (cases.n.saturating_mul(2), controls.n.saturating_mul(2));
-        for &subject in &site.haploid {
-            if let Some(y) = self.y(subject) {
-                let group = if self.is_case(y) {
-                    &mut *cases
-                } else {
-                    &mut *controls
-                };
-                group.an = group.an.saturating_sub(1);
-            }
-        }
-        let mut carriers: Vec<(usize, f64)> = Vec::with_capacity(site.carriers.len());
-        let mut products = 0.0;
-        for &(subject, dosage) in &site.carriers {
-            if let (Some(y), Ok(s)) = (self.y(subject), usize::try_from(subject)) {
-                let group = if self.is_case(y) {
-                    &mut *cases
-                } else {
-                    &mut *controls
-                };
-                group.ac = group.ac.saturating_add(u64::from(dosage));
-                carriers.push((s, f64::from(dosage)));
-                products += y * f64::from(dosage);
-            }
-        }
-        counts.missing_p = fisher_exact_two_sided(
-            [counts.cases.missing, counts.cases.n],
-            [counts.controls.missing, counts.controls.n],
-        );
-        let mut result = GwasTraitResult {
-            n: counts.cases.n.saturating_add(counts.controls.n),
-            ac: counts.cases.ac.saturating_add(counts.controls.ac),
-            an: counts.cases.an.saturating_add(counts.controls.an),
-            xty: products,
-            ..GwasTraitResult::default()
-        };
-        let compared = self.kind == TraitKind::Quantitative || counts.controls.n > 0;
-        if carriers.is_empty() || counts.cases.n == 0 || !compared {
-            return (result, counts);
-        }
-        if self.relatives.is_some() {
-            missing.extend(site.absent.iter().filter(|s| self.y(**s).is_some()));
-            self.add_expected(&mut carriers, site, &result, copies);
-        }
-        let null = if missing.is_empty() {
-            Some(&self.null)
-        } else {
-            missing.sort_unstable();
-            missing.dedup();
-            if cache.as_ref().is_none_or(|(key, _)| *key != missing) {
-                let null = self.null_without(&missing);
-                *cache = Some((missing, null));
-            }
-            cache.as_ref().and_then(|(_, null)| null.as_ref())
-        };
-        if self.kind == TraitKind::Quantitative {
-            if let Some(slope) = null.and_then(|null| self.slope(null, &carriers)) {
-                (result.beta, result.se) = (Some(slope.beta), Some(slope.se));
-                (result.t_stat, result.p_value) = (Some(slope.t), Some(slope.p));
-            }
-            return (result, counts);
-        }
-        let effort = self.effort([counts.cases.n, counts.controls.n], carriers.len());
-        let tested = null.and_then(|null| self.test(null, &carriers, effort));
-        if let Some((test, estimate)) = tested {
-            counts.test = test;
-            result.beta = Some(estimate.beta);
-            result.se = Some(estimate.se);
-            result.t_stat = Some(estimate.z);
-            result.p_value = Some(chi_square_1_tail(estimate.z * estimate.z));
-        }
-        (result, counts)
+    /// Whether the traits have the same subjects and covariates.
+    pub(crate) fn is_like(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.everyone == other.everyone && self.rows == other.rows
     }
 
     /// Fits the trait with the covariance of relatives. The polygenic part is estimated.
@@ -465,12 +365,11 @@ impl Trait {
     }
 
     /// Work for an allele, given the number of cases, controls and carriers.
-    pub(crate) fn effort(&self, groups: [u64; 2], carriers: usize) -> Effort {
+    pub(crate) fn effort(&self, groups: [u64; 2], carriers: u64) -> Effort {
         let [cases, controls] = groups;
         let predictors = u64::try_from(self.width).unwrap_or(u64::MAX);
         let few = cases.min(controls) < MIN_GROUP_PER_PREDICTOR.saturating_mul(predictors);
-        let common = u64::try_from(carriers).unwrap_or(u64::MAX);
-        let common = common.saturating_mul(SUBJECTS_PER_CARRIER);
+        let common = carriers.saturating_mul(SUBJECTS_PER_CARRIER);
         Effort {
             always_firth: few,
             visit_all: few || common > cases.saturating_add(controls),
@@ -478,32 +377,45 @@ impl Trait {
     }
 
     /// Score test or Firth's test of a dosage in a case-control trait. `None` if it is constant or
-    /// explained by covariates.
+    /// explained by covariates. `found` are the products of `null` with the dosage if they are known.
     pub(crate) fn test(
         &self,
         null: &Null,
-        carriers: &[(usize, f64)],
+        dosage: &Coded<'_>,
         effort: Effort,
+        found: Option<Projection>,
     ) -> Option<(CaseControlTest, Estimate)> {
         let effort = Effort {
             always_firth: effort.always_firth || !null.fitted,
-            visit_all: effort.visit_all || !null.fitted,
+            visit_all: effort.visit_all || !null.fitted || dosage.common > 0.0,
         };
-        let (coded, sign) = null.recode(carriers);
-        let found = null.project(&coded, &self.rows)?;
-        let (score, variance) = (sign * found.score, found.variance()?);
+        let found = if found.is_some() {
+            found
+        } else if null.fitted {
+            null.project(&dosage.others, &self.rows)
+        } else {
+            // Residuals add up to 0 only at the maximum.
+            null.project(&self.uncoded(dosage), &self.rows)
+        }?;
+        let (score, variance) = (found.score, found.variance()?);
         let z = score / variance.sqrt();
         if !effort.always_firth && chi_square_1_tail(z * z) >= FIRTH_BELOW {
             let (beta, se) = (score / variance, variance.sqrt().recip());
             return Some((CaseControlTest::Score, Estimate { beta, se, z }));
         }
+        // Leaving out subjects hardly moves this.
+        let start: &[f64] = if null.fitted && self.null.fitted {
+            &self.null.penalty(&self.rows).step
+        } else {
+            &[]
+        };
         let mut estimate = self
-            .likelihood(null, carriers, effort.visit_all)?
-            .maximise()?;
+            .likelihood(null, dosage, effort.visit_all)?
+            .maximise(start)?;
         if null.relatives.is_some() {
             // The likelihood takes the polygenic effects as known. The score has the same value with
             // and without this, so that the ratio of its variances corrects the statistic.
-            let known = null.project_without_relatives(&coded, &self.rows)?;
+            let known = null.project_without_relatives(&dosage.others, &self.rows)?;
             let ratio = known.left() / variance;
             estimate.beta *= ratio;
             estimate.se *= ratio.sqrt();
@@ -512,12 +424,25 @@ impl Trait {
         Some((CaseControlTest::Firth, estimate))
     }
 
-    fn likelihood(
-        &self,
-        null: &Null,
-        carriers: &[(usize, f64)],
-        visit_all: bool,
-    ) -> Option<Penalised> {
+    /// Subjects with a dosage other than 0 that are not left out of the trait. Those without a
+    /// genotype are not told apart, but have no weight.
+    fn uncoded(&self, dosage: &Coded<'_>) -> Vec<(usize, f64)> {
+        let dosages = self.dosages(dosage).into_iter().enumerate();
+        dosages.filter(|(_, x)| *x != 0.0).collect()
+    }
+
+    /// The dosage of every subject; `common` for those without a genotype.
+    fn dosages(&self, dosage: &Coded<'_>) -> Vec<f64> {
+        let mut out = vec![dosage.common; self.y.len()];
+        for &(s, difference) in dosage.others.iter() {
+            if let Some(out) = out.get_mut(s) {
+                *out += difference;
+            }
+        }
+        out
+    }
+
+    fn likelihood(&self, null: &Null, dosage: &Coded<'_>, visit_all: bool) -> Option<Penalised> {
         let width = self.width.saturating_add(1);
         let mut out = Penalised {
             width,
@@ -527,10 +452,7 @@ impl Trait {
             rest_information: (1..=width).map(|len| vec![0.0; len]).collect(),
         };
         if visit_all {
-            let mut dosages = vec![0.0; self.y.len()];
-            for &(s, dosage) in carriers {
-                *dosages.get_mut(s)? = dosage;
-            }
+            let dosages = self.dosages(dosage);
             let subjects = null.eta.iter().zip(&self.y).zip(&dosages).enumerate();
             for (s, ((&eta, &y), &dosage)) in subjects.filter(|(_, ((eta, _), _))| !eta.is_nan()) {
                 out.predictors.extend_from_slice(self.row(s));
@@ -549,7 +471,7 @@ impl Trait {
         for (line, all) in out.rest_information.iter_mut().zip(&null.information) {
             line.copy_from_slice(all);
         }
-        for &(s, dosage) in carriers {
+        for &(s, dosage) in dosage.others.iter() {
             let row = self.row(s);
             let (weight, slope) = (
                 null.weight.get(s)?,

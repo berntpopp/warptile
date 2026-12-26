@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 pub mod analytics;
+mod analytics_allele_test;
+mod analytics_batch;
 mod analytics_blocks;
 mod analytics_case_control;
 mod analytics_covariates;
@@ -17,6 +19,7 @@ mod analytics_kinship_tile;
 mod analytics_linalg;
 mod analytics_matmul;
 mod analytics_null;
+mod analytics_planes;
 mod analytics_projection;
 mod analytics_quadratic;
 mod analytics_relatives;

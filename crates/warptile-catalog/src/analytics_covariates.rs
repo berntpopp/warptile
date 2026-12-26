@@ -18,7 +18,8 @@ use warptile_core::CoreError;
 use crate::analytics::{u64_to_f64, usize_to_f64};
 use crate::analytics_blocks::vectorised;
 use crate::analytics_gwas::{GwasSite, GwasTraitResult};
-use crate::analytics_linalg::{Collinear, Factor, cholesky, dot, solve_lower};
+use crate::analytics_linalg::{Collinear, Factor, cholesky, collinear_column, dot, solve_lower};
+use crate::analytics_planes::{Plane, Planes, commonest, plane_of};
 use crate::analytics_sites::SiteGenotypes;
 use crate::analytics_stats::{Slope, slope_of};
 
@@ -149,8 +150,9 @@ impl AdjustedModel {
     /// One result per trait, in input order.
     pub(crate) fn regress(&self, site: &SiteGenotypes) -> Vec<GwasTraitResult> {
         let mut out = vec![GwasTraitResult::default(); self.table.phenotypes.len()];
+        let planes = Planes::of(site, self.table.n_subjects);
         for design in &self.designs {
-            design.regress(&self.table, site, &mut out);
+            design.regress(&self.table, site, planes.as_ref(), &mut out);
         }
         out
     }
@@ -229,6 +231,8 @@ struct Design {
     covariates: Vec<usize>,
     members: Vec<usize>,
     included: Vec<bool>,
+    /// The same as `included`.
+    mask: Plane,
     /// Per subject: basis values, then one residual and one raw phenotype per trait; zero for
     /// subjects that are not included.
     rows: Vec<f64>,
@@ -237,6 +241,8 @@ struct Design {
     /// `R` in `[1, C] = Q R`.
     factor: Factor,
     residual_squares: Vec<f64>,
+    /// Sums of the residuals and of the raw phenotypes.
+    raw_sums: Vec<f64>,
 }
 
 impl Design {
@@ -309,6 +315,8 @@ impl Design {
         columns.append(&mut basis);
         columns.append(&mut residuals);
         columns.append(&mut raw);
+        let sums = columns.iter().skip(rank).map(|c| c.iter().sum());
+        let raw_sums = sums.collect();
         let mut rows = vec![0.0; table.n_subjects.saturating_mul(width)];
         for (c, column) in columns.iter().enumerate() {
             for (&s, v) in members.iter().zip(column) {
@@ -321,17 +329,18 @@ impl Design {
             traits,
             covariates,
             members: members.to_vec(),
+            mask: plane_of(included.iter().copied()),
             included,
             rows,
             rank,
             factor,
             residual_squares,
+            raw_sums,
         })
     }
 
     /// Basis values, and residuals followed by raw phenotypes, of an included subject.
-    fn row(&self, subject: u32) -> Option<(&[f64], &[f64])> {
-        let subject = usize::try_from(subject).ok()?;
+    fn row(&self, subject: usize) -> Option<(&[f64], &[f64])> {
         if !*self.included.get(subject)? {
             return None;
         }
@@ -344,46 +353,52 @@ impl Design {
             .split_at_checked(self.rank)
     }
 
-    fn regress(&self, table: &Table, site: &SiteGenotypes, out: &mut [GwasTraitResult]) {
-        let (mut one, mut two) = (0_usize, 0_usize);
-        let mut raw_products = vec![0.0; self.traits.len()];
-        for &(subject, dosage) in &site.carriers {
-            let Some((_, traits)) = self.row(subject) else {
-                continue;
-            };
-            let count = if dosage == 1 { &mut one } else { &mut two };
-            *count = count.saturating_add(1);
-            let raw = traits.iter().skip(self.traits.len());
-            for (sum, y) in raw_products.iter_mut().zip(raw) {
-                *sum += f64::from(dosage) * y;
-            }
-        }
+    fn regress(
+        &self,
+        table: &Table,
+        site: &SiteGenotypes,
+        planes: Option<&Planes>,
+        out: &mut [GwasTraitResult],
+    ) {
+        let row = |s: u32| self.row(usize::try_from(s).ok()?);
         let removed: Vec<(&[f64], &[f64])> = site
             .missing
             .iter()
             .chain(&site.absent)
-            .filter_map(|&s| self.row(s))
+            .filter_map(|&s| row(s))
             .collect();
         let n = self.members.len().saturating_sub(removed.len());
+        let as_count = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+        let (mut common, mut ac) = (0.0, 0_u64);
+        if let Some(planes) = planes {
+            let [one, two] = planes.carriers(&self.mask);
+            let zero = as_count(n).saturating_sub(one).saturating_sub(two);
+            common = commonest(zero, one, two);
+            ac = two.saturating_mul(2).saturating_add(one);
+        } else {
+            for &(_, dosage) in site.carriers.iter().filter(|c| row(c.0).is_some()) {
+                ac = ac.saturating_add(dosage.into());
+            }
+        }
         let sums = vectorised(
             #[inline(always)]
-            || self.site_sums(site, n, one, two),
+            || self.site_sums(site, planes, n, common),
         );
         let slopes = self.slopes(table, site, &sums, &removed);
 
-        let haploid = site
-            .haploid
-            .iter()
-            .filter(|&&s| self.row(s).is_some())
-            .count();
-        let as_count = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+        let haploid = site.haploid.iter().filter(|&&s| row(s).is_some()).count();
         let n = as_count(n);
         let an = n.saturating_mul(2).saturating_sub(as_count(haploid));
-        for ((&t, slope), xty) in self.traits.iter().zip(slopes).zip(raw_products) {
+        let raw = sums.by_trait.iter().zip(&self.raw_sums).enumerate();
+        let raw = raw.skip(self.traits.len()).map(|(i, (difference, all))| {
+            let gone: f64 = removed.iter().filter_map(|(_, y)| y.get(i)).sum();
+            common.mul_add(all - gone, *difference)
+        });
+        for ((&t, slope), xty) in self.traits.iter().zip(slopes).zip(raw) {
             if let Some(result) = out.get_mut(t) {
                 *result = GwasTraitResult {
                     n,
-                    ac: as_count(two.saturating_mul(2).saturating_add(one)),
+                    ac,
                     an,
                     xty,
                     beta: slope.map(|s| s.beta),
@@ -399,43 +414,34 @@ impl Design {
     /// the slope as it is, sums over as few subjects as possible, and avoids cancellation when
     /// nearly everyone carries the allele.
     #[inline(always)]
-    fn site_sums(&self, site: &SiteGenotypes, n: usize, one: usize, two: usize) -> SiteSums {
-        let zero = n.saturating_sub(one).saturating_sub(two);
+    fn site_sums(
+        &self,
+        site: &SiteGenotypes,
+        planes: Option<&Planes>,
+        n: usize,
+        common: f64,
+    ) -> SiteSums {
         let mut sums = SiteSums {
             n,
             onto_basis: vec![0.0; self.rank],
-            by_trait: vec![0.0; self.traits.len()],
+            by_trait: vec![0.0; self.traits.len().saturating_mul(2)],
             ..SiteSums::default()
         };
-        if zero >= one.max(two) {
-            for &(subject, dosage) in &site.carriers {
-                self.add(&mut sums, subject, f64::from(dosage));
-            }
-            return sums;
-        }
-        let common = if two >= one { 2.0 } else { 1.0 };
-        let mut dosages = vec![0.0; self.included.len()];
-        let missing = site.missing.iter().chain(&site.absent);
-        let known = site.carriers.iter().map(|&(s, d)| (s, f64::from(d)));
-        for (subject, dosage) in known.chain(missing.map(|&s| (s, common))) {
-            if let Some(slot) = usize::try_from(subject)
-                .ok()
-                .and_then(|s| dosages.get_mut(s))
-            {
-                *slot = dosage;
-            }
-        }
-        for (subject, dosage) in (0_u32..).zip(dosages) {
-            let difference: f64 = dosage - common;
-            if difference.abs() > 0.5 {
+        if let Some(planes) = planes {
+            for (subject, difference) in planes.others(&self.mask, common) {
                 self.add(&mut sums, subject, difference);
+            }
+        } else {
+            for &(subject, dosage) in &site.carriers {
+                let subject = usize::try_from(subject).unwrap_or(usize::MAX);
+                self.add(&mut sums, subject, f64::from(dosage));
             }
         }
         sums
     }
 
     #[inline(always)]
-    fn add(&self, sums: &mut SiteSums, subject: u32, x: f64) {
+    fn add(&self, sums: &mut SiteSums, subject: usize, x: f64) {
         let Some((basis, traits)) = self.row(subject) else {
             return;
         };
@@ -568,7 +574,8 @@ impl Design {
             carriers: site.carriers.clone(),
             ..SiteGenotypes::default()
         };
-        fresh.regress(table, &complete, &mut out);
+        let planes = Planes::of(&complete, table.n_subjects);
+        fresh.regress(table, &complete, planes.as_ref(), &mut out);
         self.traits
             .iter()
             .map(|&t| {
@@ -593,7 +600,7 @@ struct SiteSums {
     xx: f64,
     /// `Q'x`.
     onto_basis: Vec<f64>,
-    /// `x'e` per trait.
+    /// `x'e` per trait, then `x'y`.
     by_trait: Vec<f64>,
 }
 
@@ -627,23 +634,4 @@ fn test_genotype(
     }
     let slope = |&(xy, yy): &(f64, f64)| (yy > 0.0).then(|| slope_of(left, xy, yy, df));
     Some(traits.iter().map(slope).collect())
-}
-
-/// Names what makes the `nth` fitted covariate an exact combination of the earlier ones.
-fn collinear_column(
-    basis: &[Vec<f64>],
-    z: &[f64],
-    fitted: &[usize],
-    nth: usize,
-    triangle: &[Vec<f64>],
-) -> Collinear {
-    let column = |i: usize| fitted.get(i).copied().unwrap_or(0);
-    let along: Vec<f64> = basis.iter().map(|q| dot(q, z)).collect();
-    for (i, earlier) in triangle.iter().skip(1).enumerate() {
-        let r = dot(earlier.get(1..).unwrap_or_default(), &along);
-        if r.abs() > crate::analytics_linalg::MAX_CORRELATION {
-            return Collinear::Correlated(column(i), column(nth), r);
-        }
-    }
-    Collinear::Inflated(column(nth), f64::INFINITY)
 }

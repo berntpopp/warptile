@@ -43,6 +43,28 @@ pub(crate) struct Penalised {
     pub(crate) rest_information: Vec<Vec<f64>>,
 }
 
+/// When the last step to a maximum needs no evaluation of where it leads. `gain` is the squared length
+/// of the step in standard errors.
+#[derive(Clone, Copy)]
+struct Precise {
+    /// Limit for the gain of the last step.
+    gain: f64,
+    /// Limit for the gain that the step after it would have. Gains shrink by the same factor each
+    /// time or faster.
+    left: f64,
+}
+
+/// The maximum is only needed for its value, whose error is that of the gain.
+const VALUE: Precise = Precise {
+    gain: 1e-9,
+    left: 1e-13,
+};
+/// The coefficients are needed, too.
+const COEFFICIENTS: Precise = Precise {
+    gain: 1e-14,
+    left: 1e-16,
+};
+
 /// Visited subjects of a [`Penalised`] likelihood.
 struct Visited {
     predictors: Block,
@@ -148,8 +170,15 @@ impl Penalised {
     }
 
     /// Maximum over the first `free` coefficients from `change`, which holds the result.
-    fn climb(&self, visited: &[Visited], free: usize, change: &mut [f64]) -> Option<Slope> {
+    fn climb(
+        &self,
+        visited: &[Visited],
+        free: usize,
+        change: &mut [f64],
+        precise: Precise,
+    ) -> Option<Slope> {
         let mut now = self.at(visited, change)?;
+        let mut before = f64::INFINITY;
         for _ in 0..MAX_ITERATIONS {
             // The factor of the leading part of a matrix is the leading part of its factor.
             let lower = now.lower.get(..free)?;
@@ -171,6 +200,12 @@ impl Penalised {
             for (x, s) in change.iter_mut().zip(&step) {
                 *x += s;
             }
+            let shrinks = before.is_finite() && gain * (gain / before) < precise.left;
+            if gain < precise.gain && shrinks && largest <= MAX_STEP {
+                now.value += 0.5 * gain;
+                return Some(now);
+            }
+            before = gain;
             let mut next = self.at(visited, change);
             // Near the maximum the change is below the rounding of the value.
             let floor = now.value - 1e-10 * now.value.abs().max(1.0);
@@ -191,12 +226,16 @@ impl Penalised {
         None
     }
 
-    /// Estimate and signed root of the likelihood ratio statistic.
-    pub(crate) fn maximise(&self) -> Option<Estimate> {
+    /// Estimate and signed root of the likelihood ratio statistic. `start` are changes of the
+    /// covariate effects close to the maximum without the allele.
+    pub(crate) fn maximise(&self, start: &[f64]) -> Option<Estimate> {
         let mut change = vec![0.0; self.width];
+        for (change, start) in change.iter_mut().zip(start) {
+            *change = *start;
+        }
         let visited = self.visited();
-        let without = self.climb(&visited, self.width.saturating_sub(1), &mut change)?;
-        let with = self.climb(&visited, self.width, &mut change)?;
+        let without = self.climb(&visited, self.width.saturating_sub(1), &mut change, VALUE)?;
+        let with = self.climb(&visited, self.width, &mut change, COEFFICIENTS)?;
         let beta = change.last().copied()?;
         let ratio = 2.0 * (with.value - without.value);
         Some(Estimate {
