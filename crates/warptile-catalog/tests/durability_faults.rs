@@ -149,6 +149,8 @@ async fn open(
     let kv = ObjectStoreCatalogKv::new(Arc::clone(&store), "catalog", strategy);
     let config = EngineConfig {
         many_changes: BATCH.len(),
+        // Both ways to read callsets must survive the faults.
+        callsets_on_demand: strategy == CasStrategy::VersionedCreate,
         ..cfg(true)
     };
     WarptileEngine::open_with(store, kv, config).await

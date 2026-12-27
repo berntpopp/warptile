@@ -42,7 +42,12 @@ impl WarptileEngine {
             actual: fresh_snap.seq.0,
         };
         let (cow_snap, cow_parts, cow_dirty) = (&cow.snap, &cow.parts, &cow.dirty);
-        let fresh_parts = &CatalogPartitions::load(&self.manifests, &fresh_snap.partitions).await?;
+        let fresh_parts = &match self.partitions.callsets.stored_pages() {
+            Some(pages) => {
+                CatalogPartitions::load_on_demand(&self.manifests, fresh_snap, pages).await?
+            }
+            None => CatalogPartitions::load(&self.manifests, &fresh_snap.partitions).await?,
+        };
         let ext_stripes = changed_stripes_between(
             &self.committed_partitions,
             fresh_parts,

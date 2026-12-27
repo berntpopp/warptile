@@ -4,233 +4,240 @@
 //! otherwise equal, so that a run of them needs one record. Runs are kept in pages of
 //! [`CALLSETS_PER_PAGE`] callsets. A clone of the table shares the pages; a change copies the page it
 //! concerns.
+//!
+//! Pages can stay in the store until a callset in them is needed, see [`crate::callset_stored`]. An
+//! index of the subjects then tells where their callsets are.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use smallvec::SmallVec;
-use warptile_core::{BlobPackId, CAPSULES_PER_BLOB_PACK, CallsetId, GlobalSubjectId, PackSlot};
+use warptile_core::{CallsetId, CoreError, GlobalSubjectId};
 
-use crate::blob_pack::CapsuleLocation;
-use crate::manifest::CallsetDescriptor;
-use crate::model::CallsetStatus;
+use crate::callset_page::{
+    CALLSETS_PER_PAGE, CHUNK_SHIFT, CS_BUCKET_SHIFT, CallsetPage, Run, STRIPE_SHIFT, Totals,
+    following, in_stripe, lower, place_of,
+};
+use crate::callset_stored::{StoredPage, StoredPages, StoredSubjects, SubjectRun};
+use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION};
 
-/// Page of a callset is its id shifted by this.
-pub const CS_BUCKET_SHIFT: u32 = 16;
-/// Callsets in one page.
-pub const CALLSETS_PER_PAGE: u32 = 1 << CS_BUCKET_SHIFT;
-/// Subjects that share one entry of the index of a page, as a shift.
-const CHUNK_SHIFT: u32 = 8;
-/// Chunks per subject stripe, as a shift.
-const CHUNKS_PER_STRIPE_SHIFT: u32 = 16 - CHUNK_SHIFT;
-
-/// `first` and the `len - 1` callsets that follow it regularly, see [`following`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Run {
-    pub(crate) first: CallsetDescriptor,
-    pub(crate) len: u32,
+/// A page of the table.
+#[derive(Debug, Clone)]
+enum Slot {
+    /// In memory, and perhaps not in the store.
+    Loaded(Arc<CallsetPage>),
+    /// As in the store.
+    Stored(Arc<StoredPage>),
 }
 
-/// The descriptor `steps` after `first` in a run: the ids, the subjects, the places in the packs and
-/// the callsets that replaced them ascend, and everything else is equal.
-fn following(first: &CallsetDescriptor, steps: u32) -> Option<CallsetDescriptor> {
-    let steps = u64::from(steps);
-    let location = match first.location {
-        None => None,
-        Some(place) => {
-            let per_pack = u64::from(CAPSULES_PER_BLOB_PACK);
-            let slot = u64::from(place.slot.0).checked_add(steps)?;
-            Some(CapsuleLocation {
-                pack: BlobPackId(place.pack.0.checked_add(slot / per_pack)?),
-                slot: PackSlot(u8::try_from(slot % per_pack).ok()?),
-            })
-        }
-    };
-    let status = match first.status {
-        CallsetStatus::Replaced { by } => CallsetStatus::Replaced {
-            by: CallsetId(by.0.checked_add(steps)?),
-        },
-        other => other,
-    };
-    Some(CallsetDescriptor {
-        callset_id: CallsetId(first.callset_id.0.checked_add(steps)?),
-        subject: GlobalSubjectId(first.subject.0.checked_add(steps)?),
-        location,
-        status,
-        ..first.clone()
-    })
+impl Slot {
+    fn is_unread(&self) -> bool {
+        matches!(self, Self::Stored(page) if !page.is_read())
+    }
 }
 
-/// Runs of one page by the place of their first callset in the page.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct CallsetPage {
-    runs: BTreeMap<u16, Run>,
-    /// Runs that have a subject of a chunk of subjects.
-    chunks: BTreeMap<u64, SmallVec<[u16; 4]>>,
+/// Pages in the store and what is known about them together.
+#[derive(Debug, Clone)]
+struct OnDemand {
+    pages: Arc<StoredPages>,
+    /// Where the callsets of the subjects of a stripe are. It says nothing about pages that are
+    /// loaded.
+    subjects: BTreeMap<u64, Arc<StoredSubjects>>,
+    /// Totals of the stored pages.
+    totals: Totals,
+    /// Whether a page that had callsets of the oldest rules is no longer among them.
+    is_oldest_gone: bool,
 }
 
-fn chunks_of(run: &Run) -> std::ops::RangeInclusive<u64> {
-    let first = run.first.subject.0;
-    let last = first.saturating_add(u64::from(run.len.saturating_sub(1)));
-    (first >> CHUNK_SHIFT)..=(last >> CHUNK_SHIFT)
+impl OnDemand {
+    /// Takes a page with `gone` out of the stored ones.
+    fn leave(&mut self, gone: Totals) {
+        let left = &mut self.totals;
+        left.total = left.total.saturating_sub(gone.total);
+        left.active = left.active.saturating_sub(gone.active);
+        left.kept = left.kept.saturating_sub(gone.kept);
+        self.is_oldest_gone |= gone.oldest.is_some() && gone.oldest <= left.oldest;
+    }
 }
 
-/// Page of a callset and its place there.
-fn place_of(id: CallsetId) -> (u64, u16) {
-    let place = u16::try_from(id.0 & u64::from(CALLSETS_PER_PAGE - 1)).unwrap_or(u16::MAX);
-    (id.0 >> CS_BUCKET_SHIFT, place)
-}
-
-impl CallsetPage {
-    fn put(&mut self, place: u16, run: Run) {
-        for chunk in chunks_of(&run) {
-            let runs = self.chunks.entry(chunk).or_default();
-            if !runs.contains(&place) {
-                runs.push(place);
-            }
-        }
-        self.runs.insert(place, run);
-    }
-
-    fn take(&mut self, place: u16) -> Option<Run> {
-        let run = self.runs.remove(&place)?;
-        for chunk in chunks_of(&run) {
-            if let Some(runs) = self.chunks.get_mut(&chunk) {
-                runs.retain(|p| *p != place);
-                if runs.is_empty() {
-                    self.chunks.remove(&chunk);
-                }
-            }
-        }
-        Some(run)
-    }
-
-    /// The run that contains `place`, with its own place and the steps from there.
-    fn run_at(&self, place: u16) -> Option<(u16, &Run, u32)> {
-        let (&start, run) = self.runs.range(..=place).next_back()?;
-        let steps = u32::from(place - start);
-        (steps < run.len).then_some((start, run, steps))
-    }
-
-    fn get(&self, place: u16) -> Option<CallsetDescriptor> {
-        let (_, run, steps) = self.run_at(place)?;
-        following(&run.first, steps)
-    }
-
-    fn remove(&mut self, place: u16) -> Option<CallsetDescriptor> {
-        let (start, _, steps) = self.run_at(place)?;
-        let run = self.take(start)?;
-        let removed = following(&run.first, steps);
-        let rest = run.len.saturating_sub(steps).saturating_sub(1);
-        if rest > 0
-            && let Some(first) = following(&run.first, steps.saturating_add(1))
-        {
-            self.put(place.saturating_add(1), Run { first, len: rest });
-        }
-        if steps > 0 {
-            let first = run.first;
-            self.put(start, Run { first, len: steps });
-        }
-        removed
-    }
-
-    fn insert(&mut self, place: u16, desc: CallsetDescriptor) {
-        match self.get(place) {
-            Some(known) if known == desc => return,
-            Some(_) => {
-                self.remove(place);
-            }
-            None => {}
-        }
-        let mut start = place;
-        let mut run = Run {
-            first: desc,
-            len: 1,
-        };
-        let before = place.checked_sub(1).and_then(|p| self.run_at(p));
-        if let Some((at, known, steps)) = before
-            && steps.checked_add(1) == Some(known.len)
-            && following(&known.first, known.len).as_ref() == Some(&run.first)
-        {
-            let after = place.checked_add(1).and_then(|p| self.runs.get(&p));
-            let continues =
-                after.is_some_and(|next| following(&run.first, 1).as_ref() == Some(&next.first));
-            if !continues {
-                self.extend(at);
-                return;
-            }
-            if let Some(known) = self.take(at) {
-                start = at;
-                run = Run {
-                    len: known.len.saturating_add(1),
-                    ..known
-                };
-            }
-        }
-        if let Some(next) = place.checked_add(1)
-            && let Some(after) = self.runs.get(&next)
-            && following(&run.first, run.len).as_ref() == Some(&after.first)
-            && let Some(after) = self.take(next)
-        {
-            run.len = run.len.saturating_add(after.len);
-        }
-        self.put(start, run);
-    }
-
-    /// Adds the callset after the run at `start` to it.
-    fn extend(&mut self, start: u16) {
-        let Some(run) = self.runs.get_mut(&start) else {
-            return;
-        };
-        run.len = run.len.saturating_add(1);
-        let chunk = *chunks_of(run).end();
-        let runs = self.chunks.entry(chunk).or_default();
-        if !runs.contains(&start) {
-            runs.push(start);
-        }
-    }
-
-    pub(crate) fn runs(&self) -> impl Iterator<Item = (u16, &Run)> {
-        self.runs.iter().map(|(&place, run)| (place, run))
-    }
-
-    fn callsets(&self) -> impl Iterator<Item = CallsetDescriptor> {
-        self.runs
-            .values()
-            .flat_map(|run| (0..run.len).filter_map(|steps| following(&run.first, steps)))
-    }
+/// Callsets with consecutive ids that differ only in ids, subjects, places in the packs and the
+/// callset that replaced them.
+#[derive(Debug, Clone, Copy)]
+pub enum CallsetRange<'a> {
+    /// The first of them and their number.
+    Known(&'a CallsetDescriptor, u32),
+    /// First and last id of a page that was not read.
+    Unread(u64, u64),
 }
 
 /// Every callset of a store by its id, see the module documentation.
 #[derive(Debug, Clone, Default)]
 pub struct CallsetTable {
-    pages: BTreeMap<u64, Arc<CallsetPage>>,
-    /// Pages that have, or had, a callset of a subject in the stripe.
+    pages: BTreeMap<u64, Slot>,
+    /// Loaded pages that have, or had, a callset of a subject in the stripe.
     stripes: BTreeMap<u64, BTreeSet<u64>>,
+    stored: Option<Box<OnDemand>>,
 }
 
 impl PartialEq for CallsetTable {
     fn eq(&self, other: &Self) -> bool {
         self.pages.len() == other.pages.len()
-            && self.pages.iter().all(|(page, runs)| {
-                let known = other.pages.get(page);
-                known.is_some_and(|known| same_page(runs, known))
+            && self.pages.iter().all(|(id, page)| {
+                let known = other.pages.get(id);
+                known.is_some_and(|known| self.is_same_page(*id, page, other, known))
             })
     }
 }
 
 impl Eq for CallsetTable {}
 
-/// The runs of a page are as long as possible, so equal content has equal runs.
-fn same_page(a: &Arc<CallsetPage>, b: &Arc<CallsetPage>) -> bool {
-    Arc::ptr_eq(a, b) || a.runs == b.runs
-}
-
 impl CallsetTable {
+    /// The table with the pages `callsets`, none of which is read, and the index `subjects`.
+    /// `totals` are those of all of them.
+    pub(crate) fn on_demand(
+        pages: Arc<StoredPages>,
+        callsets: &BTreeMap<u64, String>,
+        subjects: &BTreeMap<u64, String>,
+        totals: Totals,
+    ) -> Self {
+        let stored = |(id, key): (&u64, &String)| {
+            (*id, Slot::Stored(Arc::new(StoredPage::new(key.clone()))))
+        };
+        let subject =
+            |(stripe, key): (&u64, &String)| (*stripe, Arc::new(StoredSubjects::new(key.clone())));
+        Self {
+            pages: callsets.iter().map(stored).collect(),
+            stripes: BTreeMap::new(),
+            stored: Some(Box::new(OnDemand {
+                pages,
+                subjects: subjects.iter().map(subject).collect(),
+                totals,
+                is_oldest_gone: false,
+            })),
+        }
+    }
+
+    /// Takes the pages of the index over that a commit wrote.
+    pub(crate) fn adopt_index(&mut self, subjects: &BTreeMap<u64, String>) {
+        let Some(stored) = &mut self.stored else {
+            return;
+        };
+        stored
+            .subjects
+            .retain(|stripe, page| subjects.get(stripe) == Some(&page.key));
+        for (stripe, key) in subjects {
+            let new = || Arc::new(StoredSubjects::new(key.clone()));
+            stored.subjects.entry(*stripe).or_insert_with(new);
+        }
+    }
+
+    /// Fails if a page could not be read when it was needed. Answers since then may lack callsets.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] then.
+    pub fn ensure_read(&self) -> Result<(), CoreError> {
+        let stored = self.stored.as_ref();
+        stored.map_or(Ok(()), |stored| stored.pages.ensure_read())
+    }
+
+    fn runs_of<'a>(&'a self, id: u64, page: &'a Slot) -> Option<&'a Arc<CallsetPage>> {
+        match page {
+            Slot::Loaded(runs) => Some(runs),
+            Slot::Stored(page) => Some(page.runs(id, &self.stored.as_ref()?.pages)),
+        }
+    }
+
+    /// The page `id`, read if necessary.
+    pub(crate) fn page(&self, id: u64) -> Option<&CallsetPage> {
+        self.runs_of(id, self.pages.get(&id)?).map(Arc::as_ref)
+    }
+
+    /// All pages. Those that are only in the store are read together first.
+    fn all_pages(&self) -> impl Iterator<Item = &CallsetPage> {
+        if self.pages.values().filter(|page| page.is_unread()).count() > 1 {
+            let read = |(id, page): (&u64, &Slot)| self.runs_of(*id, page).is_some();
+            self.pages.par_iter().map(read).count();
+        }
+        let pages = self.pages.iter();
+        pages.filter_map(|(id, page)| self.runs_of(*id, page).map(Arc::as_ref))
+    }
+
+    fn is_same_page(&self, id: u64, page: &Slot, other: &Self, known: &Slot) -> bool {
+        if let (Slot::Stored(a), Slot::Stored(b)) = (page, known)
+            && a.key == b.key
+        {
+            return true;
+        }
+        // The runs of a page are as long as possible, so equal content has equal runs.
+        let (a, b) = (self.runs_of(id, page), other.runs_of(id, known));
+        a.zip(b)
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b) || a.runs == b.runs)
+    }
+
+    /// Changes the page `id`, which is no longer the stored one then.
+    fn change<T>(&mut self, id: u64, change: impl FnOnce(&mut CallsetPage) -> T) -> T {
+        let mut runs = match (self.pages.remove(&id), &mut self.stored) {
+            (Some(Slot::Loaded(runs)), _) => runs,
+            (Some(Slot::Stored(page)), Some(stored)) => {
+                let runs = Arc::clone(page.runs(id, &stored.pages));
+                stored.leave(Totals::of(runs.runs.values()));
+                for run in runs.runs.values() {
+                    self.stripes_with(run, id);
+                }
+                runs
+            }
+            // Only a table that reads pages has stored ones.
+            (Some(Slot::Stored(_)) | None, _) => Arc::default(),
+        };
+        let out = change(Arc::make_mut(&mut runs));
+        if !runs.runs.is_empty() {
+            self.pages.insert(id, Slot::Loaded(runs));
+        }
+        out
+    }
+
+    fn stripes_with(&mut self, run: &Run, page: u64) {
+        let first = run.first.subject.0;
+        let last = first.saturating_add(u64::from(run.len.saturating_sub(1)));
+        for stripe in first >> STRIPE_SHIFT..=last >> STRIPE_SHIFT {
+            self.stripes.entry(stripe).or_default().insert(page);
+        }
+    }
+
+    /// Numbers of callsets. Reads no page, with rare exceptions.
+    pub(crate) fn totals(&self) -> Totals {
+        let loaded = self.pages.values().filter_map(|page| match page {
+            Slot::Loaded(runs) => Some(runs.runs.values()),
+            Slot::Stored(_) => None,
+        });
+        let mut out = Totals::of(loaded.flatten());
+        let Some(OnDemand {
+            totals,
+            is_oldest_gone,
+            ..
+        }) = self.stored.as_deref()
+        else {
+            return out;
+        };
+        out.total = out.total.saturating_add(totals.total);
+        out.active = out.active.saturating_add(totals.active);
+        out.kept = out.kept.saturating_add(totals.kept);
+        // No active callset has newer rules than this release, except in the store of a newer one.
+        let may_be_newer =
+            *is_oldest_gone && totals.active > 0 && totals.oldest != Some(INGEST_RULES_VERSION);
+        if may_be_newer && out.oldest.is_none_or(|known| Some(known) > totals.oldest) {
+            out.oldest = Totals::of(self.runs()).oldest;
+        } else if totals.active > 0 {
+            out.oldest = lower(out.oldest, totals.oldest);
+        }
+        out
+    }
+
     /// Number of callsets.
     #[must_use]
     pub fn len(&self) -> u64 {
-        self.runs().map(|run| u64::from(run.len)).sum()
+        self.totals().total
     }
 
     /// Whether there is none.
@@ -243,52 +250,56 @@ impl CallsetTable {
     #[must_use]
     pub fn get(&self, id: &CallsetId) -> Option<CallsetDescriptor> {
         let (page, place) = place_of(*id);
-        self.pages.get(&page)?.get(place)
+        self.page(page)?.get(place)
+    }
+
+    /// The callset `id`, which must be known.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`], or [`CoreError::Storage`] if a page could not be read.
+    pub fn known(&self, id: CallsetId) -> Result<CallsetDescriptor, CoreError> {
+        let desc = self.get(&id);
+        self.ensure_read()?;
+        desc.ok_or_else(|| CoreError::NotFound(format!("callset {}", id.0)))
     }
 
     /// Whether `id` is known.
     #[must_use]
     pub fn contains_key(&self, id: &CallsetId) -> bool {
         let (page, place) = place_of(*id);
-        let page = self.pages.get(&page);
+        let page = self.page(page);
         page.is_some_and(|page| page.run_at(place).is_some())
     }
 
     /// Adds a callset, or replaces the one with the same id.
     pub fn insert(&mut self, desc: CallsetDescriptor) {
         let (page, place) = place_of(desc.callset_id);
-        let stripe = desc.subject.0 >> (CHUNK_SHIFT + CHUNKS_PER_STRIPE_SHIFT);
+        let stripe = desc.subject.0 >> STRIPE_SHIFT;
         self.stripes.entry(stripe).or_default().insert(page);
-        let runs = self.pages.entry(page).or_default();
-        Arc::make_mut(runs).insert(place, desc);
+        self.change(page, |page| page.insert(place, desc));
     }
 
     /// Removes the callset `id`.
     pub fn remove(&mut self, id: &CallsetId) -> Option<CallsetDescriptor> {
         let (page, place) = place_of(*id);
-        let runs = self.pages.get_mut(&page)?;
-        let removed = Arc::make_mut(runs).remove(place);
-        if runs.runs.is_empty() {
-            self.pages.remove(&page);
-        }
-        removed
+        self.change(page, |page| page.remove(place))
     }
 
     /// All callsets by ascending id.
     pub fn iter(&self) -> impl Iterator<Item = (CallsetId, CallsetDescriptor)> {
-        let all = self.pages.values().flat_map(|page| page.callsets());
-        all.map(|desc| (desc.callset_id, desc))
+        self.values().map(|desc| (desc.callset_id, desc))
     }
 
     /// All callsets by ascending id.
     pub fn values(&self) -> impl Iterator<Item = CallsetDescriptor> {
-        self.pages.values().flat_map(|page| page.callsets())
+        self.all_pages().flat_map(CallsetPage::callsets)
     }
 
     /// The highest id.
     #[must_use]
     pub fn last_id(&self) -> Option<CallsetId> {
-        let run = self.pages.values().next_back()?.runs.values().next_back()?;
+        let last = self.pages.keys().next_back()?;
+        let run = self.page(*last)?.runs.values().next_back()?;
         following(&run.first, run.len.saturating_sub(1)).map(|desc| desc.callset_id)
     }
 
@@ -297,9 +308,9 @@ impl CallsetTable {
     pub fn of_subject(&self, subject: GlobalSubjectId) -> SmallVec<[CallsetId; 8]> {
         let mut out = SmallVec::new();
         let chunk = subject.0 >> CHUNK_SHIFT;
-        let pages = self.stripes.get(&(chunk >> CHUNKS_PER_STRIPE_SHIFT));
-        for page in pages.into_iter().flatten() {
-            let Some(page) = self.pages.get(page) else {
+        let stripe = subject.0 >> STRIPE_SHIFT;
+        for page in self.stripes.get(&stripe).into_iter().flatten() {
+            let Some(Slot::Loaded(page)) = self.pages.get(page) else {
                 continue;
             };
             for run in page.chunks.get(&chunk).into_iter().flatten() {
@@ -312,19 +323,58 @@ impl CallsetTable {
                 }
             }
         }
+        if let Some(stored) = &self.stored
+            && let Some(index) = stored.subjects.get(&stripe)
+        {
+            let known = index.page(stripe, &stored.pages).find(subject);
+            out.extend(known.filter(|id| self.is_stored(place_of(*id).0)));
+        }
         out.sort_unstable();
         out
+    }
+
+    fn is_stored(&self, page: u64) -> bool {
+        matches!(self.pages.get(&page), Some(Slot::Stored(_)))
+    }
+
+    /// Where the callsets of the subjects of `stripe` are now, by subject.
+    pub(crate) fn subjects_of(&self, stripe: u64) -> Vec<SubjectRun> {
+        let mut out: Vec<SubjectRun> = Vec::new();
+        for page in self.stripes.get(&stripe).into_iter().flatten() {
+            if let Some(Slot::Loaded(page)) = self.pages.get(page) {
+                let runs = page.runs.values();
+                out.extend(runs.filter_map(|run| in_stripe(run, stripe)));
+            }
+        }
+        if let Some(stored) = &self.stored
+            && let Some(index) = stored.subjects.get(&stripe)
+        {
+            let known = index.page(stripe, &stored.pages).runs().iter();
+            // A run of the index is in one page, as those of the table are.
+            out.extend(known.filter(|run| self.is_stored(run.callset >> CS_BUCKET_SHIFT)));
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Stripes with subjects of loaded pages.
+    pub(crate) fn loaded_stripes(&self) -> impl Iterator<Item = u64> {
+        self.stripes.keys().copied()
     }
 
     /// Callsets of this table that `base` lacks or has differently.
     #[must_use]
     pub fn changed_since(&self, base: &Self) -> Vec<CallsetDescriptor> {
         let mut out = Vec::new();
-        for (page, runs) in &self.pages {
-            let known = base.pages.get(page);
-            if known.is_some_and(|known| same_page(runs, known)) {
+        for (id, page) in &self.pages {
+            let known = base.pages.get(id);
+            if known.is_some_and(|known| self.is_same_page(*id, page, base, known)) {
                 continue;
             }
+            let known = base.page(*id);
+            let Some(runs) = self.runs_of(*id, page) else {
+                continue;
+            };
             let changed = runs.callsets().filter(|desc| {
                 let (_, place) = place_of(desc.callset_id);
                 known.and_then(|known| known.get(place)).as_ref() != Some(desc)
@@ -334,136 +384,52 @@ impl CallsetTable {
         out
     }
 
-    /// The first callset and the length of ranges of callsets that differ only in ids, subjects,
-    /// places in the packs and the callset that replaced them, ascending.
-    pub fn ranges(&self) -> impl Iterator<Item = (&CallsetDescriptor, u32)> {
-        self.runs().map(|run| (&run.first, run.len))
+    /// All callsets in ranges, ascending, without reading further pages.
+    pub fn ranges(&self) -> impl Iterator<Item = CallsetRange<'_>> {
+        self.pages.iter().flat_map(|(id, page)| {
+            let unread = page.is_unread().then(|| {
+                let first = id << CS_BUCKET_SHIFT;
+                let last = first.saturating_add(u64::from(CALLSETS_PER_PAGE) - 1);
+                CallsetRange::Unread(first, last)
+            });
+            let page = unread.is_none().then(|| self.runs_of(*id, page));
+            let runs = page.flatten();
+            let runs = runs.into_iter().flat_map(|page| page.runs.values());
+            let known = runs.map(|run| CallsetRange::Known(&run.first, run.len));
+            unread.into_iter().chain(known)
+        })
     }
 
-    /// Number of callsets for which `holds`, which must not look at ids, subjects or places.
-    pub(crate) fn count_if(&self, holds: impl Fn(&CallsetDescriptor) -> bool) -> u64 {
-        let runs = self.runs().filter(|run| holds(&run.first));
+    /// Number of callsets that are set aside with their capsules.
+    pub(crate) fn stored_aside(&self) -> u64 {
+        let aside = |run: &&Run| run.first.status.is_set_aside() && run.first.location.is_some();
+        let runs = self.runs().filter(aside);
         runs.map(|run| u64::from(run.len)).sum()
     }
 
     /// Runs of all pages, ascending. Everything but ids, subjects and places is equal in a run.
     pub(crate) fn runs(&self) -> impl Iterator<Item = &Run> {
-        self.pages.values().flat_map(|page| page.runs.values())
+        self.all_pages().flat_map(|page| page.runs.values())
     }
 
     pub(crate) fn page_ids(&self) -> impl Iterator<Item = u64> {
         self.pages.keys().copied()
     }
 
-    pub(crate) fn page(&self, page: u64) -> Option<&CallsetPage> {
-        self.pages.get(&page).map(Arc::as_ref)
+    /// Adds the page `id`, whose callsets are unknown so far.
+    pub(crate) fn add_page(&mut self, id: u64, page: CallsetPage) {
+        for run in page.runs.values() {
+            self.stripes_with(run, id);
+        }
+        self.pages.insert(id, Slot::Loaded(Arc::new(page)));
     }
 
-    /// Adds a run whose callsets are in one page and unknown so far.
-    pub(crate) fn add_run(&mut self, run: Run) {
-        let (page, place) = place_of(run.first.callset_id);
-        for chunk in chunks_of(&run) {
-            let stripe = chunk >> CHUNKS_PER_STRIPE_SHIFT;
-            self.stripes.entry(stripe).or_default().insert(page);
-        }
-        Arc::make_mut(self.pages.entry(page).or_default()).put(place, run);
+    /// Reads stored pages like this table.
+    pub(crate) fn stored_pages(&self) -> Option<&Arc<StoredPages>> {
+        self.stored.as_ref().map(|stored| &stored.pages)
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use warptile_core::{ModalitySlot, PartitionKind};
-
-    use super::*;
-
-    fn desc(id: u64, subject: u64, status: CallsetStatus, place: Option<u64>) -> CallsetDescriptor {
-        CallsetDescriptor {
-            callset_id: CallsetId(id),
-            subject: GlobalSubjectId(subject),
-            modality: ModalitySlot::SrsWgs,
-            partition: PartitionKind::GermlineDiploid,
-            location: place.map(|n| CapsuleLocation {
-                pack: BlobPackId(n / 64),
-                slot: PackSlot(u8::try_from(n % 64).unwrap()),
-            }),
-            status,
-            header_template_sha256: Some([7; 32]),
-            ingest_rules: 1,
-        }
-    }
-
-    #[test]
-    fn a_cohort_is_one_run_per_page() {
-        for place in [None, Some(60)] {
-            let mut table = CallsetTable::default();
-            for n in 0..200_000 {
-                let place = place.map(|p| p + n);
-                table.insert(desc(n + 1, n + 5, CallsetStatus::Active, place));
-            }
-            assert_eq!(table.len(), 200_000);
-            assert_eq!(table.runs().count(), 4);
-            assert_eq!(table.last_id(), Some(CallsetId(200_000)));
-            let ids = table.of_subject(GlobalSubjectId(100_005));
-            assert_eq!(ids.as_slice(), [CallsetId(100_001)]);
-        }
-    }
-
-    /// Random changes, compared with a plain map after each of them.
-    #[test]
-    fn behaves_like_a_map() {
-        let mut rng = fastrand::Rng::with_seed(5);
-        for _ in 0..30 {
-            let mut table = CallsetTable::default();
-            let mut plain: BTreeMap<CallsetId, CallsetDescriptor> = BTreeMap::new();
-            let base = u64::from(CALLSETS_PER_PAGE) - 20;
-            let mut before = (table.clone(), plain.clone());
-            for step in 0..400 {
-                let id = base + rng.u64(0..40);
-                if rng.u8(0..4) == 0 {
-                    let id = CallsetId(id);
-                    assert_eq!(table.remove(&id), plain.remove(&id));
-                } else {
-                    let status = match rng.u8(0..8) {
-                        0 => CallsetStatus::Deleted,
-                        1 => CallsetStatus::Replaced {
-                            by: CallsetId(id + 100),
-                        },
-                        _ => CallsetStatus::Active,
-                    };
-                    let subject = if rng.u8(0..5) == 0 {
-                        rng.u64(base..base + 40)
-                    } else {
-                        id
-                    };
-                    let place = (rng.u8(0..5) > 0).then_some(id);
-                    let new = desc(id, subject, status, place);
-                    table.insert(new.clone());
-                    plain.insert(new.callset_id, new);
-                }
-                assert!(table.values().eq(plain.values().cloned()), "step {step}");
-                assert_eq!(table.is_empty(), plain.is_empty());
-                assert_eq!(table.last_id(), plain.keys().next_back().copied());
-                for n in base..base + 41 {
-                    assert_eq!(table.get(&CallsetId(n)).as_ref(), plain.get(&CallsetId(n)));
-                    let of = plain.values().filter(|c| c.subject.0 == n);
-                    let of: Vec<CallsetId> = of.map(|c| c.callset_id).collect();
-                    assert_eq!(table.of_subject(GlobalSubjectId(n)).as_slice(), of);
-                }
-                if step % 50 == 0 {
-                    let mut fresh = CallsetTable::default();
-                    for c in plain.values() {
-                        fresh.insert(c.clone());
-                    }
-                    assert_eq!(fresh, table);
-                    let changed = plain.iter().filter(|(id, c)| before.1.get(id) != Some(c));
-                    let changed: Vec<_> = changed.map(|(_, c)| c.clone()).collect();
-                    assert_eq!(table.changed_since(&before.0), changed);
-                    before = (table.clone(), plain.clone());
-                }
-            }
-        }
-    }
-}
+#[path = "callset_table_tests.rs"]
+mod tests;

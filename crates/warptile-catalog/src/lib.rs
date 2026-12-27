@@ -39,6 +39,8 @@ mod analytics_stats;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
+mod callset_page;
+mod callset_stored;
 mod callset_table;
 mod catalog_meta;
 mod columns;
@@ -91,6 +93,7 @@ pub mod memwal;
 mod memwal_fast_entry;
 mod memwal_segment;
 pub mod model;
+mod partition_pointers;
 pub mod partitions;
 pub mod query;
 mod query_bits;
@@ -150,7 +153,7 @@ pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
 };
-pub use callset_table::CallsetTable;
+pub use callset_table::{CallsetRange, CallsetTable};
 pub use catalog_meta::CatalogMetaChange;
 pub use columns::{CallColumn, Carrier, ColumnarWindow};
 pub use commit_guard::{CommitGuard, Guarded};

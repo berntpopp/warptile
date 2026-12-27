@@ -83,6 +83,10 @@ pub struct EngineConfig {
     /// Number of changes from which on [`WarptileEngine::change_callsets`] applies a batch in one
     /// compaction, because that costs less than a pass over the tiles for each.
     pub many_changes: usize,
+    /// Read catalog pages of callsets only when somebody asks for a callset in them. For a writer
+    /// that concerns few people. A page that cannot be read fails the next commit, not the call that
+    /// needs it, see [`CallsetTable::ensure_read`](crate::CallsetTable::ensure_read).
+    pub callsets_on_demand: bool,
 }
 
 impl Default for EngineConfig {
@@ -101,6 +105,7 @@ impl Default for EngineConfig {
             tile_cache_max_bytes: DEFAULT_TILE_CACHE_MAX_BYTES,
             gc_grace: DEFAULT_GC_GRACE,
             many_changes: DEFAULT_MANY_CHANGES,
+            callsets_on_demand: false,
         }
     }
 }
@@ -545,10 +550,7 @@ impl WarptileEngine {
             committed_seq: Some(self.committed.seq),
             active_callsets: pcounts.active_callsets,
             total_callsets: pcounts.total_callsets,
-            set_aside_callsets: self
-                .partitions
-                .callsets
-                .count_if(|c| c.status.is_set_aside() && c.location.is_some()),
+            set_aside_callsets: self.partitions.callsets.stored_aside(),
             sealed_packs: count(self.packs.descriptors().len()),
             open_pack_capsules: count(self.packs.open_capsule_count()),
             wal_entries: count(self.wal.len()),

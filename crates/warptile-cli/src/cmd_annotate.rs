@@ -48,8 +48,8 @@ async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
     if args.refresh || !args.input.is_empty() {
         return import(args).await;
     }
-    let (mut engine, meta, _keyring) = open_store_for_write(&args.access).await?;
-    let targets = resolve_annotation_targets(args, &meta)?;
+    let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
+    let targets = resolve_annotation_targets(args, &mut meta)?;
     let classes: Vec<ConsequenceClass> = args
         .consequence
         .iter()
@@ -373,7 +373,7 @@ fn unite(
 
 fn resolve_annotation_targets(
     args: &AnnotateArgs,
-    meta: &StoreMeta,
+    meta: &mut StoreMeta,
 ) -> Result<Vec<(warptile_core::AlleleUid, WindowId)>, CoreError> {
     if let Some(hex) = &args.allele {
         let uid = decode_uid_hex(hex)?;
@@ -398,7 +398,7 @@ fn resolve_annotation_targets(
         .contigs
         .id_of(contig_name)
         .ok_or_else(|| CoreError::NotFound(format!("contig {contig_name}")))?;
-    let mut sites = meta.sites_at(contig, pos).to_vec();
+    let mut sites = meta.region_sites()?.at(contig, pos)?;
     if let Some(alt_filter) = &args.alt {
         let want = alt_filter.as_bytes().to_ascii_uppercase();
         sites.retain(|s| s.alt_bases.eq_ignore_ascii_case(&want));

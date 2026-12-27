@@ -22,9 +22,7 @@ use crate::erasure::{PendingErasure, Replacement};
 use crate::import_log::ImportedFile;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
-use crate::store_open::{
-    coord_system_of, open_store_for_write, require_store, settle_coord_system,
-};
+use crate::store_open::{coord_system_of, open_store_for_few, require_store, settle_coord_system};
 
 /// Executes `warptile replace` (`v1 -> v2`) using streaming [`CapsuleDiffer::diff_readers`] when
 /// Axis 1 capsules are retained, or direct locus-major replacement in locus-only stores.
@@ -38,15 +36,13 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
 
 async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     let state_root = args.access.local_state_root()?;
-    let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
+    let (mut engine, mut meta, keyring) = open_store_for_few(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     meta.site_lists().remove_interrupted(&engine)?;
     let old_id = CallsetId(args.old_callset_id);
-    let old_desc = engine
-        .callset(old_id)
-        .ok_or_else(|| CoreError::NotFound(format!("callset {}", old_id.0)))?;
+    let old_desc = engine.partitions().callsets.known(old_id)?;
     let storage_profile = engine.storage_profile();
     let old_capsule_bytes = if old_desc.location.is_some() && !storage_profile.is_locus_only() {
         Some(engine.read_callset_capsule(old_id).await?)
@@ -102,7 +98,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         BTreeSet::new()
     };
     let mut erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
-    erasure.replacement = Some(plan_replacement(&meta, &ingested, renames));
+    erasure.replacement = Some(plan_replacement(&meta, &ingested, renames)?);
     erasure.save(&state_root)?;
     meta.import_log()
         .add(&engine, input.finish()?, [ingested.data.callset_id])?;
@@ -161,18 +157,22 @@ fn read_one_callset(
 }
 
 /// What changes in the metadata files once `new` is committed.
-fn plan_replacement(meta: &StoreMeta, new: &IngestedCallset, renames: bool) -> Replacement {
+fn plan_replacement(
+    meta: &StoreMeta,
+    new: &IngestedCallset,
+    renames: bool,
+) -> Result<Replacement, CoreError> {
     let mut added: BTreeSet<_> = new.data.records.iter().map(|r| r.allele_uid).collect();
-    for listed in meta.listed_among(&added) {
+    for listed in meta.listed_among(&added)? {
         added.remove(&listed);
     }
-    Replacement {
+    Ok(Replacement {
         callset: new.data.callset_id,
         subject: new.data.subject,
         sample_name: new.sample_name.clone(),
         renames,
         added,
-    }
+    })
 }
 
 /// Refuses to replace a callset by one of another sample, unless `args` allow it. Returns whether

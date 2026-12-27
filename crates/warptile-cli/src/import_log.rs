@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use warptile_catalog::frame::{decode_json_frame, encode_json_frame};
-use warptile_catalog::{CallsetDescriptor, CallsetStatus, WarptileEngine};
+use warptile_catalog::{CallsetDescriptor, CallsetRange, CallsetStatus, WarptileEngine};
 use warptile_core::{CallsetId, CoreError, GlobalSubjectId};
 
 use crate::cmd_annotate::sha256_of;
@@ -142,14 +142,24 @@ fn known_ranges(
     engine: &WarptileEngine,
     gone: &BTreeSet<u64>,
     keep: impl Fn(&CallsetDescriptor) -> bool,
-) -> Vec<(u64, u64)> {
+) -> Result<Vec<(u64, u64)>, CoreError> {
     let mut out = Vec::new();
-    for (desc, len) in engine.partitions().callsets.ranges() {
-        if !keep(desc) {
-            continue;
-        }
-        let mut first = desc.callset_id.0;
-        let last = first.saturating_add(u64::from(len).saturating_sub(1));
+    let callsets = &engine.partitions().callsets;
+    // Callsets that were never committed are behind all others. This reads the last page.
+    let _ = callsets.last_id();
+    for range in callsets.ranges() {
+        let (mut first, last) = match range {
+            CallsetRange::Known(desc, len) if keep(desc) => {
+                let first = desc.callset_id.0;
+                (
+                    first,
+                    first.saturating_add(u64::from(len).saturating_sub(1)),
+                )
+            }
+            CallsetRange::Known(..) => continue,
+            // This command changes none of them, and the one that did has cleaned up after itself.
+            CallsetRange::Unread(first, last) => (first, last),
+        };
         for id in gone.range(first..=last) {
             if *id > first {
                 push_range(&mut out, (first, id.saturating_sub(1)));
@@ -160,7 +170,8 @@ fn known_ranges(
             push_range(&mut out, (first, last));
         }
     }
-    out
+    callsets.ensure_read()?;
+    Ok(out)
 }
 
 /// The records of a store.
@@ -228,7 +239,7 @@ impl ImportLog {
         let new: BTreeSet<u64> = callsets.into_iter().map(|c| c.0).collect();
         let mut imports = self.read()?;
         // An older release erases a subject without knowing of these records.
-        let kept = known_ranges(engine, &new, |c| c.status != CallsetStatus::Shredded);
+        let kept = known_ranges(engine, &new, |c| c.status != CallsetStatus::Shredded)?;
         for import in &mut imports {
             import.retain(&kept);
         }
@@ -263,7 +274,7 @@ impl ImportLog {
         let keeps_capsules = !engine.storage_profile().is_locus_only();
         let kept = known_ranges(engine, &gone, |c| {
             c.status != CallsetStatus::Shredded && !(is_erased(c) && keeps_capsules)
-        });
+        })?;
         let mut changed = false;
         for import in &mut imports {
             changed |= import.retain(&kept);

@@ -11,10 +11,10 @@ const README_HINT: &str = "see \"Stores of older releases\" in the README";
 /// Lowest rules version among the active callsets, see [`INGEST_RULES_VERSION`].
 fn oldest_rules(engine: &WarptileEngine) -> u16 {
     // A handle for queries does not load the callsets.
-    let counts = if engine.callsets().next().is_some() {
-        engine.partitions().counts()
-    } else {
+    let counts = if engine.partitions().callsets.is_empty() {
         engine.current_snapshot().counts
+    } else {
+        engine.partitions().counts()
     };
     if counts.active_callsets == 0 {
         INGEST_RULES_VERSION

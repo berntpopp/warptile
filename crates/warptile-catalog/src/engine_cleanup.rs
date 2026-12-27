@@ -244,12 +244,8 @@ impl WarptileEngine {
         read: &mut BTreeSet<String>,
         out: &mut BTreeSet<String>,
     ) -> Result<(), CoreError> {
-        let mut pages = snapshot.partitions.clone();
-        self.collect_pages(&pages, out);
-        // These refer to no objects.
-        pages.cs.clear();
-        pages.callsets.clear();
-        pages.subj.clear();
+        self.collect_pages(&snapshot.partitions, out);
+        let mut pages = snapshot.partitions.without_people();
         pages.pack.retain(|_, key| !read.contains(key));
         pages.tile.retain(|_, key| !read.contains(key));
         pages.vec.retain(|_, key| !read.contains(key));
