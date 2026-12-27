@@ -13,12 +13,15 @@ use tracing::warn;
 use warptile_core::CoreError;
 
 use crate::annotation_layer::LayerHeader;
+use crate::annotation_rules::NumberRule;
 
 /// What an import reads.
 #[derive(Debug, Clone, Default)]
 pub struct ImportPlan {
     pub inputs: Vec<PathBuf>,
     pub fields: Vec<String>,
+    /// Which number counts, per numeric field.
+    pub rules: Vec<NumberRule>,
     pub text_fields: Vec<String>,
     pub transcripts_with: Option<String>,
     /// SHA-256 that the inputs must have; empty if any will do.
@@ -111,12 +114,45 @@ pub fn refresh_command(dir: &Path, name: &str, header: &LayerHeader) -> String {
     out
 }
 
+/// The rules of the numeric fields; those of their names if the layer is older than rules.
+fn rules(header: &LayerHeader) -> Vec<NumberRule> {
+    let fields = header.fields.iter().enumerate();
+    let rule = |(i, name): (usize, &String)| {
+        if header.ignores_rules {
+            NumberRule::of_name(name)
+        } else {
+            header.rule(i)
+        }
+    };
+    fields.map(rule).collect()
+}
+
 /// What is wrong with a layer of an older version, and the command that renews it.
 pub fn outdated(dir: &Path, name: &str, header: &LayerHeader) -> Option<String> {
-    header.has_united_numbers.then(|| {
+    let mut problems = Vec::new();
+    if header.has_united_numbers {
+        problems.push(
+            "its numbers are the largest over all genes of an allele, not those of each gene"
+                .to_owned(),
+        );
+    }
+    if header.ignores_rules {
+        let largest = |name: &&String| NumberRule::of_name(name) != NumberRule::Largest;
+        let fields: Vec<&str> = header
+            .fields
+            .iter()
+            .filter(largest)
+            .map(String::as_str)
+            .collect();
+        problems.push(format!(
+            "where transcripts disagree it has the largest {}, though low values count",
+            fields.join(", ")
+        ));
+    }
+    (!problems.is_empty()).then(|| {
         format!(
-            "annotation {name:?} was imported by an older version: its numbers are the largest over all \
-             genes of an allele, not those of each gene. Import it again with `{}`",
+            "annotation {name:?} was imported by an older version: {}. Import it again with `{}`",
+            problems.join("; "),
             refresh_command(dir, name, header)
         )
     })
@@ -188,6 +224,7 @@ pub fn plan_refresh(
     Ok(ImportPlan {
         inputs,
         fields: header.fields.clone(),
+        rules: rules(header),
         text_fields: header.text_fields.iter().map(|f| f.name.clone()).collect(),
         transcripts_with: text("transcripts_with"),
         digests: files.into_iter().map(|file| file.sha256).collect(),
@@ -206,7 +243,16 @@ fn changed(path: &Path, name: &str, header: &LayerHeader) -> CoreError {
         quoted(&path.to_string_lossy())
     );
     let texts: Vec<&str> = header.text_fields.iter().map(|f| f.name.as_str()).collect();
-    let numbers: Vec<&str> = header.fields.iter().map(String::as_str).collect();
+    let rules = rules(header).into_iter();
+    let numbers = header.fields.iter().zip(rules).map(|(name, rule)| {
+        if NumberRule::split(name) == (name.as_str(), rule) {
+            name.clone()
+        } else {
+            format!("{name}:{}", rule.name())
+        }
+    });
+    let numbers: Vec<String> = numbers.collect();
+    let numbers = numbers.iter().map(String::as_str).collect();
     let transcripts = header.origin.get("transcripts_with");
     let transcripts: Vec<&str> = transcripts.and_then(Value::as_str).into_iter().collect();
     for (option, values) in [

@@ -28,7 +28,9 @@ pub struct AnnotateArgs {
     #[arg(long, default_value = "default", requires = "import")]
     pub name: String,
     /// Numeric fields to keep, such as `gnomADe_AF,CADD_PHRED`: of `CSQ`, `INFO`, or the table.
-    /// Transcripts of a gene that disagree give the largest number.
+    /// Transcripts of a gene that disagree give the largest number, or the smallest for scores that
+    /// fall with the damage, such as `SIFT` and `LOEUF`, and for `DISTANCE` the one nearest to zero.
+    /// `NAME:min`, `NAME:max` and `NAME:abs` choose.
     #[arg(long, value_delimiter = ',', requires = "input")]
     pub fields: Vec<String>,
     /// Text fields to keep, such as `CLIN_SIG,HGVSp`: of `CSQ`, `INFO`, or the table. Lists are

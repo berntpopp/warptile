@@ -13,16 +13,18 @@ use serde_json::Value;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
+pub use crate::annotation_effects::{Effect, Impact, LofConfidence};
 use crate::annotation_numbers::{NumberColumn, number_cell};
+use crate::annotation_rules::NumberRule;
 use crate::annotation_source::warn_if_outdated;
 use crate::annotation_text::{TextField, WindowText, share_dictionaries};
 use crate::layer_file::{self, Magic};
 use crate::store_meta_v2::PendingSite;
 use crate::store_sites::{RawBlock, SiteBlock, SiteFile};
 
-/// Versions 1 and 2. The second has text fields and numbers per gene, and is written only for layers
-/// that have either.
-const VERSIONS: [Magic; 2] = [
+/// Versions 1 to 3. The second has text fields and numbers per gene, the third the rules of numeric
+/// fields. Each is written only for layers that need it.
+const VERSIONS: [Magic; 3] = [
     Magic {
         file: *b"WANL\x01\x00\x00\x00",
         blocks: *b"WANB\x01\x00\x00\x00",
@@ -31,98 +33,12 @@ const VERSIONS: [Magic; 2] = [
         file: *b"WANL\x02\x00\x00\x00",
         blocks: *b"WANB\x02\x00\x00\x00",
     },
+    Magic {
+        file: *b"WANL\x03\x00\x00\x00",
+        blocks: *b"WANB\x03\x00\x00\x00",
+    },
 ];
 const EXTENSION: &str = "wann";
-
-/// Severity classes shared by VEP and `SnpEff`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub enum Impact {
-    /// Not stated.
-    #[default]
-    Unknown,
-    Modifier,
-    Low,
-    Moderate,
-    High,
-}
-
-impl Impact {
-    const ALL: [Self; 5] = [
-        Self::Unknown,
-        Self::Modifier,
-        Self::Low,
-        Self::Moderate,
-        Self::High,
-    ];
-
-    /// Spelling of VEP and `SnpEff`; empty if unknown.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Unknown => "",
-            Self::Modifier => "MODIFIER",
-            Self::Low => "LOW",
-            Self::Moderate => "MODERATE",
-            Self::High => "HIGH",
-        }
-    }
-
-    /// Reads the spelling of VEP and `SnpEff`; an empty text is unknown.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "" | "." | "-" => Some(Self::Unknown),
-            "MODIFIER" => Some(Self::Modifier),
-            "LOW" => Some(Self::Low),
-            "MODERATE" => Some(Self::Moderate),
-            "HIGH" => Some(Self::High),
-            _ => None,
-        }
-    }
-}
-
-/// Confidence of a loss-of-function call, as LOFTEE states it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub enum LofConfidence {
-    /// No loss of function, or not stated.
-    #[default]
-    None,
-    Low,
-    High,
-}
-
-impl LofConfidence {
-    const ALL: [Self; 3] = [Self::None, Self::Low, Self::High];
-
-    /// Spelling of LOFTEE; empty for none.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Low => "LC",
-            Self::High => "HC",
-        }
-    }
-}
-
-/// Effect of an allele on one gene, over all transcripts that were read.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-pub struct Effect {
-    /// Most severe impact.
-    pub impact: Impact,
-    /// Highest confidence.
-    pub lof: LofConfidence,
-    /// Sequence Ontology terms, sorted and separated by `&`.
-    pub terms: String,
-}
-
-impl Effect {
-    /// Adds what another transcript or record says about the same gene.
-    pub fn unite(&mut self, other: &Self) {
-        self.impact = self.impact.max(other.impact);
-        self.lof = self.lof.max(other.lof);
-        let terms = self.terms.split('&').chain(other.terms.split('&'));
-        let terms: BTreeSet<&str> = terms.filter(|t| !t.is_empty()).collect();
-        self.terms = terms.into_iter().collect::<Vec<_>>().join("&");
-    }
-}
 
 /// A gene as the annotator names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -144,11 +60,16 @@ pub struct LayerHeader {
     pub effects: Vec<Effect>,
     /// Names of the numeric columns.
     pub fields: Vec<String>,
+    /// Which number counts, per numeric column; the largest where the list ends.
+    pub rules: Vec<NumberRule>,
     /// Text fields.
     pub text_fields: Vec<TextField>,
     /// The numbers are the largest over the genes of an allele, as in all files of version 1. Those of
     /// the single genes are not known.
     pub has_united_numbers: bool,
+    /// A field has the largest number, but another one counts by its name: the version that wrote the
+    /// file had no rules.
+    pub ignores_rules: bool,
 }
 
 /// Annotation of the sites of one window.
@@ -184,7 +105,7 @@ impl LayerWindow {
             w.write_varint_u64(entry.effect.into());
         }
         for column in &self.numbers {
-            column.encode_largest(&mut w);
+            column.encode_best(&mut w);
         }
         if header.version() > 0 {
             for column in &self.numbers {
@@ -227,11 +148,11 @@ impl LayerWindow {
         }
         let numbers = header.fields.iter();
         let mut numbers = numbers
-            .map(|_| NumberColumn::decode_largest(&mut cur, count))
+            .map(|_| NumberColumn::decode_best(&mut cur, count))
             .collect::<Result<Vec<_>, CoreError>>()?;
         if header.version() > 0 {
-            for column in &mut numbers {
-                column.decode_exceptions(&rows, &mut cur)?;
+            for (i, column) in numbers.iter_mut().enumerate() {
+                column.decode_exceptions(&rows, header.rule(i), &mut cur)?;
             }
         }
         let text = WindowText::decode(&mut cur, &rows, &header.text_fields)?;
@@ -249,7 +170,7 @@ impl LayerWindow {
     }
 
     /// The number of `field` for an annotated `site` and the gene at position `gene` of its row, or
-    /// the largest of all its genes without `gene`. `NaN` if there is none.
+    /// the one of all its genes that counts without `gene`. `NaN` if there is none.
     pub fn number(&self, field: usize, site: usize, gene: Option<usize>) -> f32 {
         let column = self.numbers.get(field);
         column.map_or(f32::NAN, |c| c.get(site, gene))
@@ -276,6 +197,18 @@ impl LayerHeader {
     /// The gene with an index.
     pub fn gene(&self, index: u32) -> Option<&Gene> {
         self.genes.get(usize::try_from(index).ok()?)
+    }
+
+    /// Which number of a numeric field counts.
+    pub fn rule(&self, field: usize) -> NumberRule {
+        self.rules.get(field).copied().unwrap_or_default()
+    }
+
+    /// Whether another number than the largest counts for a field, by its rule or its name.
+    fn needs_rules(&self) -> bool {
+        let of_names = self.fields.iter().map(|name| NumberRule::of_name(name));
+        let mut all = self.rules.iter().copied().chain(of_names);
+        all.any(|rule| rule != NumberRule::Largest)
     }
 
     /// Gene and effect of an entry.
@@ -467,13 +400,12 @@ impl AnnotationLayer {
 
 impl LayerHeader {
     /// Position in [`VERSIONS`] of the oldest version that can hold the layer.
-    const fn version(&self) -> usize {
-        let has_numbers_per_gene = !self.fields.is_empty() && !self.has_united_numbers;
-        if has_numbers_per_gene || !self.text_fields.is_empty() {
-            1
-        } else {
-            0
+    fn version(&self) -> usize {
+        if !self.ignores_rules && self.needs_rules() {
+            return 2;
         }
+        let has_numbers_per_gene = !self.fields.is_empty() && !self.has_united_numbers;
+        usize::from(has_numbers_per_gene || !self.text_fields.is_empty())
     }
 
     fn encode(&self) -> Result<Vec<u8>, CoreError> {
@@ -497,6 +429,11 @@ impl LayerHeader {
         }
         if self.version() > 0 {
             TextField::encode_all(&self.text_fields, &mut w)?;
+        }
+        if self.version() > 1 {
+            for field in 0..self.fields.len() {
+                w.write_u8(self.rule(field).code());
+            }
         }
         Ok(w.into_bytes())
     }
@@ -528,8 +465,14 @@ impl LayerHeader {
             out.fields.push(cur.read_str_u32()?);
         }
         out.has_united_numbers = version == 0 && !out.fields.is_empty();
+        out.ignores_rules = version < 2 && out.needs_rules();
         if version > 0 {
             out.text_fields = TextField::decode_all(&mut cur)?;
+            if version > 1 {
+                for _ in &out.fields {
+                    out.rules.push(NumberRule::from_code(cur.read_u8()?)?);
+                }
+            }
             if !cur.is_eof() {
                 return Err(CoreError::Codec(
                     "annotation layer: the header is longer than its content".to_owned(),
@@ -567,8 +510,12 @@ pub fn write_layer(
         .iter()
         .map(|(id, window)| window.encode(*id, header))
         .collect::<Result<Vec<_>, _>>()?;
-    let [first, second] = VERSIONS;
-    let version = if header.version() == 0 { first } else { second };
+    let [first, second, third] = VERSIONS;
+    let version = match header.version() {
+        0 => first,
+        1 => second,
+        _ => third,
+    };
     layer_file::write(&path, version, &header.encode()?, &blocks)
 }
 

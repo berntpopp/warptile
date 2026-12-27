@@ -7,6 +7,7 @@ use warptile_catalog::{CallsetStatus, WarptileEngine};
 use warptile_core::{CoreError, GlobalSubjectId, PartitionKind, StorageProfile};
 
 use crate::annotation_layer::{AnnotationLayer, layer_names};
+use crate::annotation_rules::NumberRule;
 use crate::annotation_source::{added_since, outdated, refresh_command};
 use crate::args::technology_name;
 use crate::coverage_layer::Coverage;
@@ -223,7 +224,12 @@ fn annotation_fields(
         }
     }
     for (i, name) in header.fields.iter().enumerate() {
-        let mut field = Field::new(name.as_str(), "number", "");
+        let about = match header.rule(i) {
+            NumberRule::Largest => "",
+            NumberRule::Smallest => "lowest of the transcripts of a gene",
+            NumberRule::NearestToZero => "of the transcripts of a gene, the nearest to zero",
+        };
+        let mut field = Field::new(name.as_str(), "number", about);
         if let Some(stats) = stats.and_then(|s| s.numbers.get(i)) {
             field.present = Some(Presence {
                 count: stats.present,

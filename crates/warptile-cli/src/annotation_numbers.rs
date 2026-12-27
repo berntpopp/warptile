@@ -1,7 +1,8 @@
 //! Numeric fields of an annotation layer: one number per allele, and the genes that differ from it.
 //!
-//! Most numbers are the same for all genes of an allele. A column therefore holds the largest one of
-//! each allele, and a sorted list of the genes with a smaller number or none.
+//! Most numbers are the same for all genes of an allele. A column therefore holds the one of each allele
+//! that counts by the [`NumberRule`] of the field, mostly the largest, and a sorted list of the genes
+//! with another number or none.
 
 use std::collections::BTreeMap;
 
@@ -9,6 +10,7 @@ use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 
 use crate::annotation_layer::{GeneEffect, retain};
+use crate::annotation_rules::NumberRule;
 
 type Rows = [Option<Vec<GeneEffect>>];
 
@@ -16,30 +18,31 @@ type Rows = [Option<Vec<GeneEffect>>];
 #[derive(Debug, Default, Clone)]
 pub struct NumberColumn {
     /// Per site, over all its genes.
-    largest: Vec<f32>,
-    /// Site, position of the gene in its row, and the number of that gene if it is not the largest.
+    best: Vec<f32>,
+    /// Site, position of the gene in its row, and the number of that gene if it is not the first.
     /// Ascending.
     exceptions: Vec<(usize, usize, f32)>,
 }
 
 impl NumberColumn {
-    /// The number of a site and the gene at position `gene` of its row, or the largest of all genes.
+    /// The number of a site and the gene at position `gene` of its row, or the one of all genes that
+    /// counts.
     /// `NaN` if there is none.
     pub fn get(&self, site: usize, gene: Option<usize>) -> f32 {
-        let largest = || self.largest.get(site).copied().unwrap_or(f32::NAN);
+        let best = || self.best.get(site).copied().unwrap_or(f32::NAN);
         let Some(gene) = gene.filter(|_| !self.exceptions.is_empty()) else {
-            return largest();
+            return best();
         };
         let found = self
             .exceptions
             .binary_search_by_key(&(site, gene), |(s, g, _)| (*s, *g));
         let exception = found.ok().and_then(|i| self.exceptions.get(i));
-        exception.map_or_else(largest, |(.., value)| *value)
+        exception.map_or_else(best, |(.., value)| *value)
     }
 
     /// Keeps the sites with a flag in `keep` and numbers them anew.
     pub fn retain(&mut self, keep: &[bool]) {
-        retain(&mut self.largest, keep);
+        retain(&mut self.best, keep);
         let mut kept = 0_usize;
         let new: Vec<Option<usize>> = keep
             .iter()
@@ -60,18 +63,18 @@ impl NumberColumn {
     ///
     /// # Errors
     /// Returns [`CoreError::WireEof`] if the data end before.
-    pub fn decode_largest(cur: &mut WireCursor<'_>, sites: usize) -> Result<Self, CoreError> {
+    pub fn decode_best(cur: &mut WireCursor<'_>, sites: usize) -> Result<Self, CoreError> {
         Ok(Self {
-            largest: (0..sites)
+            best: (0..sites)
                 .map(|_| cur.read_f32())
                 .collect::<Result<_, _>>()?,
             exceptions: Vec::new(),
         })
     }
 
-    /// Writes what [`Self::decode_largest`] reads.
-    pub fn encode_largest(&self, w: &mut WireWriter) {
-        for value in &self.largest {
+    /// Writes what [`Self::decode_best`] reads.
+    pub fn encode_best(&self, w: &mut WireWriter) {
+        for value in &self.best {
             w.write_f32(*value);
         }
     }
@@ -99,11 +102,12 @@ impl NumberColumn {
     /// Reads what [`Self::encode_exceptions`] wrote.
     ///
     /// # Errors
-    /// Returns decoding errors, also for genes that `rows` does not have and for numbers that are not
-    /// below the largest.
+    /// Returns decoding errors, also for genes that `rows` does not have and for numbers that count
+    /// more than that of the allele by `rule`.
     pub fn decode_exceptions(
         &mut self,
         rows: &Rows,
+        rule: NumberRule,
         cur: &mut WireCursor<'_>,
     ) -> Result<(), CoreError> {
         let damaged = || CoreError::Codec("annotation layer: number of an unknown gene".to_owned());
@@ -127,8 +131,8 @@ impl NumberColumn {
         }
         for (site, _, value) in &mut self.exceptions {
             *value = cur.read_f32()?;
-            let largest = self.largest.get(*site).copied().unwrap_or(f32::NAN);
-            if largest.is_nan() || *value >= largest {
+            let best = self.best.get(*site).copied().unwrap_or(f32::NAN);
+            if best.is_nan() || same(*value, best) || !same(rule.pick(*value, best), best) {
                 return Err(damaged());
             }
         }
@@ -166,9 +170,10 @@ pub fn join_genes(mut cells: Vec<String>) -> Option<String> {
 /// One field in one window while it is collected.
 #[derive(Debug, Default)]
 pub struct NumberDraft {
+    rule: NumberRule,
     /// Per site what is said about the allele as such; empty if nothing is.
     of_allele: Vec<f32>,
-    /// Per site the largest number of its genes; empty if none has any.
+    /// Per site the number that counts of its genes; empty if none has any.
     of_genes: Vec<f32>,
     /// The genes with another number, by site and index of the gene in the header.
     exceptions: BTreeMap<(usize, u32), f32>,
@@ -179,18 +184,26 @@ fn same(a: f32, b: f32) -> bool {
     a.partial_cmp(&b).is_some_and(std::cmp::Ordering::is_eq) || (a.is_nan() && b.is_nan())
 }
 
-/// Raises a number of a column that has none yet if it is empty.
-fn raise(column: &mut Vec<f32>, site: usize, sites: usize, value: f32) {
+/// Adds a number to those of a site. A column without any is empty.
+fn unite(rule: NumberRule, column: &mut Vec<f32>, [site, sites]: [usize; 2], value: f32) {
     if value.is_nan() {
         return;
     }
     column.resize(sites, f32::NAN);
     if let Some(cell) = column.get_mut(site) {
-        *cell = cell.max(value);
+        *cell = rule.pick(*cell, value);
     }
 }
 
 impl NumberDraft {
+    /// A field without numbers.
+    pub fn new(rule: NumberRule) -> Self {
+        Self {
+            rule,
+            ..Self::default()
+        }
+    }
+
     /// Adds what a record says about one of the `sites`: as such, and about each of its genes, also
     /// those without a number. `known` are the genes of earlier records.
     pub fn add(
@@ -200,10 +213,11 @@ impl NumberDraft {
         of_genes: &[(u32, f32)],
         known: &[GeneEffect],
     ) {
-        raise(&mut self.of_allele, site, sites, of_allele);
+        let rule = self.rule;
+        unite(rule, &mut self.of_allele, [site, sites], of_allele);
         let first = of_genes.first().map_or(f32::NAN, |(_, value)| *value);
         if known.is_empty() && of_genes.iter().all(|(_, value)| same(*value, first)) {
-            raise(&mut self.of_genes, site, sites, first);
+            unite(rule, &mut self.of_genes, [site, sites], first);
             return;
         }
         let before = self.of_genes.get(site).copied().unwrap_or(f32::NAN);
@@ -214,12 +228,12 @@ impl NumberDraft {
         }
         for (gene, value) in of_genes {
             let slot = genes.entry(*gene).or_insert(f32::NAN);
-            *slot = slot.max(*value);
+            *slot = rule.pick(*slot, *value);
         }
-        let largest = genes.values().copied().fold(f32::NAN, f32::max);
-        raise(&mut self.of_genes, site, sites, largest);
+        let best = genes.values().fold(f32::NAN, |a, b| rule.pick(a, *b));
+        unite(rule, &mut self.of_genes, [site, sites], best);
         for (gene, value) in genes {
-            if !same(value, largest) {
+            if !same(value, best) {
                 self.exceptions.insert((site, gene), value);
             }
         }
@@ -230,21 +244,18 @@ impl NumberDraft {
     pub fn build(self, rows: &Rows) -> NumberColumn {
         let get = |column: &[f32], site: usize| column.get(site).copied().unwrap_or(f32::NAN);
         let of_allele = |site| get(&self.of_allele, site);
-        let largest: Vec<f32> = (0..rows.len())
-            .map(|site| of_allele(site).max(get(&self.of_genes, site)))
+        let best: Vec<f32> = (0..rows.len())
+            .map(|site| self.rule.pick(of_allele(site), get(&self.of_genes, site)))
             .collect();
         let exceptions = self.exceptions.iter().filter_map(|((site, gene), value)| {
-            let value = value.max(of_allele(*site));
+            let value = self.rule.pick(*value, of_allele(*site));
             let row = rows.get(*site)?.as_ref()?;
             let position = row.iter().position(|e| e.gene == *gene)?;
-            (!same(value, get(&largest, *site))).then_some((*site, position, value))
+            (!same(value, get(&best, *site))).then_some((*site, position, value))
         });
         let mut exceptions: Vec<(usize, usize, f32)> = exceptions.collect();
         exceptions.sort_unstable_by_key(|(site, gene, _)| (*site, *gene));
-        NumberColumn {
-            largest,
-            exceptions,
-        }
+        NumberColumn { best, exceptions }
     }
 }
 
@@ -270,15 +281,15 @@ mod tests {
 
     fn encoded(column: &NumberColumn, rows: &Rows) -> Vec<u8> {
         let mut w = WireWriter::new();
-        column.encode_largest(&mut w);
+        column.encode_best(&mut w);
         column.encode_exceptions(rows, &mut w);
         w.into_bytes()
     }
 
     fn decoded(bytes: &[u8], rows: &Rows) -> Result<NumberColumn, CoreError> {
         let mut cur = WireCursor::new(bytes);
-        let mut out = NumberColumn::decode_largest(&mut cur, rows.len())?;
-        out.decode_exceptions(rows, &mut cur)?;
+        let mut out = NumberColumn::decode_best(&mut cur, rows.len())?;
+        out.decode_exceptions(rows, NumberRule::Largest, &mut cur)?;
         assert!(cur.is_eof());
         Ok(out)
     }
@@ -360,7 +371,7 @@ mod tests {
             let mut cur = WireCursor::new(exceptions);
             let mut column = column.clone();
             column.exceptions.clear();
-            column.decode_exceptions(&rows, &mut cur)
+            column.decode_exceptions(&rows, NumberRule::Largest, &mut cur)
         };
         let number = |value: f32| value.to_le_bytes();
         let one = |gene: u8, value| [&[1, gene][..], &number(value)].concat();

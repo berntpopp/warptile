@@ -1,4 +1,4 @@
-# Annotation layer (`.wann`), versions 1 and 2
+# Annotation layer (`.wann`), versions 1 to 3
 
 A layer holds what an annotator (VEP, `SnpEff`, or a table) says about the alleles of a store. It is
 one file, `warptile_meta/annotations/<name>.wann`, and refers to alleles only: importing again
@@ -7,6 +7,11 @@ replaces the file and changes no genotype. A store can have any number of layers
 Version 2 adds text fields and numbers per gene. A layer without numeric and text fields is written as
 version 1, byte for byte as before, and both are read. A program that knows only version 1 refuses
 version 2 by its magic.
+
+Version 3 adds the rule of each numeric field, which says which number counts if transcripts disagree. It is
+written if the rule of a field, or the one that its name stands for, is not the largest. Versions 1 and 2 have the
+largest number of every field. If another one counts by the name of a field, such as `SIFT`, readers warn, and
+importing again repairs it.
 
 A numeric field of version 1 has only the largest number over all genes of an allele. Readers give it for
 each gene and warn, as it can be that of another gene; importing again separates them (see
@@ -18,11 +23,11 @@ Integers are little-endian. `varint` is LEB128; `str` is a `u32` length and UTF-
 
 | Part | Content |
 |---|---|
-| magic | `WANL\x01\0\0\0`; `WANL\x02\0\0\0` in version 2 |
+| magic | `WANL\x01\0\0\0`; `WANL\x02\0\0\0` in version 2, `WANL\x03\0\0\0` in version 3 |
 | `u32` | header length |
 | `u32` | CRC32 of the header |
 | header | see below |
-| magic | `WANB\x01\0\0\0`; `WANB\x02\0\0\0` in version 2 |
+| magic | `WANB\x01\0\0\0`; `WANB\x02\0\0\0` in version 2, `WANB\x03\0\0\0` in version 3 |
 | `u32`, `u32` | length and CRC32 of the directory |
 | directory | per window: contig `u16`, window `u32`, sites `u32`, raw length `u32`, packed length `u32`, CRC32 of the packed block `u32` |
 | blocks | one Zstd frame per window, in directory order |
@@ -42,8 +47,10 @@ windows. Windows without an annotated allele are left out.
    `u8` loss-of-function confidence (0 none, 1 low, 2 high), and `str` Sequence Ontology terms, sorted
    and joined by `&`.
 4. `varint` count of numeric columns, each `str` name.
-5. Version 2 only: `varint` count of text fields, each `str` name and `u8` place of the dictionary: 1 if
-   it follows here, 0 if each block has its own. Nothing follows the last field.
+5. From version 2: `varint` count of text fields, each `str` name and `u8` place of the dictionary: 1 if
+   it follows here, 0 if each block has its own.
+6. Version 3 only: per numeric column, `u8` rule: 0 largest, 1 smallest, 2 nearest to zero, where of two at
+   the same distance the positive one counts. Nothing follows.
 
 A dictionary is a `varint` count of values, then each value as `varint` length and UTF-8 bytes. Values
 are not empty and strictly ascend by their bytes, so a text is found by binary search.
@@ -54,14 +61,14 @@ are not empty and strictly ascend by their bytes, so a text is found by binary s
    `alleles.wmeta` version 3: the digest of the allele list, then positions and alleles.
 2. Per site a `varint`: 0 if the input did not have the allele, otherwise 1 + the number of genes.
 3. Per gene of each annotated site, two `varint`: index of the gene and index of the effect.
-4. Per numeric column, one `f32` per site: the largest number of the allele over all its genes, or NaN if
-   there is none. A missing number is never zero.
-5. Version 2 only, per numeric column, the genes of part 3 whose number is not that of part 4:
+4. Per numeric column, one `f32` per site: the number of the allele that counts by the rule of the column over all
+   its genes, or NaN if there is none. A missing number is never zero.
+5. From version 2, per numeric column, the genes of part 3 whose number is not that of part 4:
    1. `varint` count;
    2. one `varint` per gene: how many genes of part 3 lie between it and the previous one of this list, or
       before it for the first;
-   3. one `f32` per gene, smaller than that of part 4, or NaN if this gene has no number.
-6. Version 2 only, per text field:
+   3. one `f32` per gene, which counts less than that of part 4, or NaN if this gene has no number.
+6. From version 2, per text field:
    1. the dictionary of the block, if the header does not have it;
    2. one `varint` per slot: the number of its values;
    3. the values of all slots, each a `varint` index into the dictionary, strictly ascending within a slot.
@@ -85,17 +92,30 @@ base) and matched by contig, position, `REF` and `ALT`. An effect belongs to one
 - `ANN`: by the allele name of `SnpEff`, which is the `ALT` text.
 
 Transcripts of the same gene are united: highest impact, highest confidence, all terms. Numbers that
-differ between transcripts or records of a gene, or that one cell joins by `&`, give the largest.
+differ between transcripts or records of a gene, or that one cell joins by `&`, give the one that counts by the rule of the field.
 
 ## Numeric fields
 
 Numbers belong to an allele or to an allele and gene in the same way as texts (see below): those of `CSQ`,
 `ANN` and tables that name genes to the gene of their entry, also if the entry has no gene, and those of
-`INFO` and of other tables to the allele, for each of its genes. A gene has the larger of the two, and no
+`INFO` and of other tables to the allele, for each of its genes. A gene has the one of the two that counts, and no
 number if neither exists, whatever its neighbours have.
 
 Most numbers are the same for all genes of an allele, so a column stays one array per window, and only the
 genes that differ are listed beside it. A column in which none does takes one byte more per window.
+
+**Rules.** `--fields NAME:max`, `NAME:min` and `NAME:abs` choose the largest number, the smallest, and the one
+nearest to zero. Without it, the parts of the name between characters other than letters and digits decide, without
+regard to case. The first row that fits holds:
+
+| Part of the name | Rule |
+|---|---|
+| `rankscore`, `converted`, `mkl`, `xf` | largest |
+| `sift`, `sift4g`, `provean`, `fathmm`, `esm1b`, `loeuf`, `oe` | smallest: low values stand for damage or constraint |
+| `distance` | nearest to zero |
+| any other | largest |
+
+A number can follow a word in brackets, as in `tolerated(0.2)`.
 
 ## Text fields
 
@@ -153,8 +173,8 @@ per byte, and the value `NA` as `%4EA`.
 ## Importing again
 
 `annotate --refresh --name NAME` repeats the import with what the header has: the files, the names of the
-numeric and text fields, and the transcript filter. It is needed after alleles were added to the store, and
-for numbers of version 1.
+numeric and text fields, the rules, and the transcript filter. It is needed after alleles were added to the store, and
+for numbers of version 1. The rules of versions 1 and 2 are those of the names.
 
 - Each file is read from its `path`, or from one of the files given with `--input`, whose name and order
   do not matter. Its SHA-256 must be the recorded one, before and after it is read. Another file is

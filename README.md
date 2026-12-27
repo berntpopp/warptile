@@ -342,8 +342,8 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
   counts for its neighbour. If genes differ, tables separate their numbers by `;` in the order of `GENE`.
   `--transcripts-with MANE_SELECT` leaves out other transcripts.
 - `annotate --refresh` repeats the last import of `--name` from the same files, which are checked by SHA-256.
-  Use it after adding samples, and for numbers of older versions, which are the largest of all genes:
-  commands that read them show the command to run.
+  Use it after adding samples, and if a command says that an older version wrote the annotation.
+- If transcripts disagree, the highest number counts, but the lowest for `SIFT`, `LOEUF` and the like. `--fields X:min` chooses.
 - A missing number stays `NA` and is never zero. Alleles that the input lacks are reported and shown as
   `NA`. `inspect` lists the annotations with the digest of each input and the annotator's versions.
 - `--text-fields CLIN_SIG,HGVSp` keeps text, per allele and gene. Lists such as

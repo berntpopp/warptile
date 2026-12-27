@@ -146,6 +146,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    use crate::annotation_rules::NumberRule;
 
     /// All that is read from `path` with some threads, as text.
     fn read(path: &Path, threads: usize) -> Result<String, String> {
@@ -154,6 +155,7 @@ mod tests {
         let fields = ["AF".to_owned()];
         let options = InputOptions {
             fields: &fields,
+            rules: &[NumberRule::Largest],
             text_fields: &[],
             transcript_flag: None,
         };

@@ -142,3 +142,48 @@ fn numbers_of_an_old_file_are_used_with_a_warning() {
     assert_eq!(known["annotations"][0]["numbers_per_gene"], false);
     assert_eq!(fs::read(layer(&store)).unwrap()[..5], *b"WANL\x01");
 }
+
+/// Low values of `SIFT` and `LOEUF` stand for damage, high ones of `CADD_PHRED`.
+const TRANSCRIPTS: &str = "\
+##fileformat=VCFv4.2
+##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequence annotations from Ensembl VEP. \
+Format: Allele|Consequence|IMPACT|SYMBOL|Gene|SIFT|CADD_PHRED|DISTANCE\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+chr1\t100\t.\tA\tG\t.\t.\tCSQ=G|missense_variant|MODERATE|G1|E1|tolerated(0.85)|12|,\
+G|missense_variant|MODERATE|G1|E1|deleterious(0.01)|25|
+chr1\t300\t.\tG\tA\t.\t.\tCSQ=\
+A|missense_variant|MODERATE|G1|E1|0.85|12|-900,A|missense_variant|MODERATE|G1|E1|0.01|25|40,\
+A|missense_variant|MODERATE|G2|E2|0.6|3|-7,A|intron_variant|MODIFIER|G3|E3|||
+";
+
+#[test]
+fn the_most_damaging_transcript_counts() {
+    let store = store();
+    let vcf = store.write("vep.vcf", TRANSCRIPTS);
+    let fields = "SIFT,CADD_PHRED,DISTANCE";
+    store.run("annotate", &["--input", &vcf, "--fields", fields]);
+    let lowest = [
+        "100 G G1 0.01 25 NA",
+        "300 A G1,G2,G3 0.01;0.6;NA 25;3;NA 40;-7;NA",
+    ];
+    assert_eq!(rows(&store, &SUMMARY), lowest);
+    assert_eq!(fs::read(layer(&store)).unwrap()[..5], *b"WANL\x03");
+    let of = |expression: &str| rows(&store, &["--where", expression]);
+    assert_eq!(of("SIFT < 0.05").len(), 2);
+    assert_eq!(of("gene == G2 and SIFT < 0.05").len(), 0);
+    store.run("annotate", &["--refresh"]);
+    assert_eq!(rows(&store, &SUMMARY), lowest);
+
+    // The rule can be chosen, and importing again keeps it.
+    let given = "SIFT:max,CADD_PHRED:min,DISTANCE:max";
+    store.run("annotate", &["--input", &vcf, "--fields", given]);
+    let chosen = [
+        "100 G G1 0.85 12 NA",
+        "300 A G1,G2,G3 0.85;0.6;NA 12;3;NA 40;-7;NA",
+    ];
+    assert_eq!(rows(&store, &SUMMARY), chosen);
+    store.run("annotate", &["--refresh"]);
+    assert_eq!(rows(&store, &SUMMARY), chosen);
+    store.run("delete", &["--shred-subject", "1"]);
+    assert_eq!(rows(&store, &SUMMARY), chosen[1..]);
+}

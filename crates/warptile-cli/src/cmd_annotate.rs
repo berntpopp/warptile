@@ -21,6 +21,7 @@ use crate::annotation_layer::{
 };
 use crate::annotation_numbers::NumberDraft;
 use crate::annotation_read::read_annotations;
+use crate::annotation_rules::NumberRule;
 use crate::annotation_source::{ImportPlan, file_entry, plan_refresh};
 use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
@@ -81,9 +82,12 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         let layer = AnnotationLayer::require_any(&dir, &args.name)?;
         plan_refresh(&dir, &args.name, &layer.header, &args.input, sha256_of)?
     } else {
+        let names = args.fields.iter().map(|f| NumberRule::split(f));
+        let rules = names.clone().map(|(_, rule)| rule);
         ImportPlan {
             inputs: args.input.clone(),
-            fields: args.fields.clone(),
+            fields: names.map(|(name, _)| name.to_owned()).collect(),
+            rules: rules.collect(),
             text_fields: args.text_fields.clone(),
             transcripts_with: args.transcripts_with.clone(),
             digests: Vec::new(),
@@ -92,13 +96,15 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     check_text_fields(&plan)?;
     let options = InputOptions {
         fields: &plan.fields,
+        rules: &plan.rules,
         text_fields: &plan.text_fields,
         transcript_flag: plan.transcripts_with.as_deref(),
     };
     let contigs = meta.contigs.clone();
     let mut join = Join::new(
         meta.region_sites()?,
-        [plan.fields.len(), plan.text_fields.len()],
+        plan.rules.clone(),
+        plan.text_fields.len(),
     );
     let mut input = AnnotationInput::default();
     let mut files = Vec::new();
@@ -145,7 +151,9 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         effects: input.effects.values,
         fields: plan.fields,
         text_fields: share_texts(&plan.text_fields, &mut windows),
+        rules: plan.rules,
         has_united_numbers: false,
+        ignores_rules: false,
     };
     let bytes = write_layer(&dir, &args.name, &header, &windows)?;
     Ok(json!({
@@ -214,8 +222,10 @@ struct Join<'a> {
     /// Windows with sites, ascending.
     known: Vec<WindowId>,
     total_sites: usize,
-    /// Number of numeric and of text fields.
-    n_fields: [usize; 2],
+    /// Per numeric field, which number counts.
+    rules: Vec<NumberRule>,
+    /// Number of text fields.
+    n_texts: usize,
     /// Windows with annotated sites.
     windows: BTreeMap<WindowId, (LayerWindow, Drafts)>,
 }
@@ -227,12 +237,13 @@ struct Drafts {
 }
 
 impl<'a> Join<'a> {
-    fn new(sites: RegionSites<'a>, n_fields: [usize; 2]) -> Self {
+    fn new(sites: RegionSites<'a>, rules: Vec<NumberRule>, n_texts: usize) -> Self {
         Self {
             known: sites.all_windows(),
             total_sites: sites.count(),
             sites,
-            n_fields,
+            rules,
+            n_texts,
             windows: BTreeMap::new(),
         }
     }
@@ -274,7 +285,6 @@ impl<'a> Join<'a> {
                     continue;
                 }
                 let count = sites.count();
-                let [n_numbers, n_texts] = self.n_fields;
                 let (window, drafts) = self.windows.entry(id).or_insert_with(|| {
                     let window = LayerWindow {
                         sites,
@@ -282,11 +292,10 @@ impl<'a> Join<'a> {
                         numbers: Vec::new(),
                         text: WindowText::default(),
                     };
-                    let numbers = std::iter::repeat_with(NumberDraft::default);
                     let texts = std::iter::repeat_with(TextDraft::default);
                     let drafts = Drafts {
-                        numbers: numbers.take(n_numbers).collect(),
-                        texts: texts.take(n_texts).collect(),
+                        numbers: self.rules.iter().map(|r| NumberDraft::new(*r)).collect(),
+                        texts: texts.take(self.n_texts).collect(),
                     };
                     (window, drafts)
                 });

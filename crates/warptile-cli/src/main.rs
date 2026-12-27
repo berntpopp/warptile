@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 
 mod analytics_input;
+mod annotation_effects;
 mod annotation_input;
 mod annotation_layer;
 mod annotation_numbers;
 mod annotation_read;
+mod annotation_rules;
 mod annotation_source;
 mod annotation_terms;
 mod annotation_text;

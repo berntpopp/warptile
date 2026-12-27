@@ -312,15 +312,37 @@ fn version_1_is_read_and_written_as_before() {
     assert_eq!(fs::read(dir.path().join("new.wann")).unwrap(), old);
 
     let mut newer = old.to_vec();
-    newer[4] = 3;
+    newer[4] = 4;
     fs::write(&path, newer).unwrap();
     let error = AnnotationLayer::open(dir.path(), "old").err().unwrap();
     assert!(
         error
             .to_string()
-            .contains("needs at least format 3 of WANL"),
+            .contains("needs at least format 4 of WANL"),
         "{error}"
     );
+}
+
+/// Version 2 has the largest number of each field, also where low values count.
+#[test]
+fn a_layer_without_rules_says_which_fields_are_wrong() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut header = LayerHeader {
+        fields: ["CADD", "SIFT"].map(str::to_owned).to_vec(),
+        ignores_rules: true,
+        ..LayerHeader::default()
+    };
+    for (ignores_rules, version) in [(true, 2), (false, 3)] {
+        header.ignores_rules = ignores_rules;
+        write_layer(dir.path(), "x", &header, &[]).unwrap();
+        assert_eq!(fs::read(dir.path().join("x.wann")).unwrap()[4], version);
+        let read = AnnotationLayer::require(dir.path(), "x").unwrap().header;
+        assert_eq!(read.ignores_rules, ignores_rules);
+        let problem = crate::annotation_source::outdated(dir.path(), "x", &read);
+        assert_eq!(problem.is_some(), ignores_rules);
+        let named = problem.is_none_or(|p| p.contains("largest SIFT, though"));
+        assert!(named);
+    }
 }
 
 #[test]

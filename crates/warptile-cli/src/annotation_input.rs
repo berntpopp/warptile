@@ -11,6 +11,7 @@ use warptile_core::{ContigId, CoreError, WindowId, normalize_linear_allele};
 use warptile_io::ContigRegistry;
 
 use crate::annotation_layer::{Effect, Gene, GeneEffect, Impact, LofConfidence};
+use crate::annotation_rules::NumberRule;
 use crate::annotation_terms::{
     Definitions, Origin, TermRule, entries, info_text, vep_numbers, vep_spelling,
 };
@@ -20,6 +21,8 @@ use crate::annotation_terms::{
 pub struct InputOptions<'a> {
     /// Numeric fields of the transcripts (`CSQ`), of `INFO`, or of a table.
     pub fields: &'a [String],
+    /// Which number counts, per numeric field.
+    pub rules: &'a [NumberRule],
     /// Text fields of the same places.
     pub text_fields: &'a [String],
     /// Use only transcripts with a value in this field, such as `MANE_SELECT`.
@@ -117,7 +120,7 @@ pub struct Columns {
     lof: Option<usize>,
     flag: Option<usize>,
     /// Per requested field, its position in an entry; `None` for a field of `INFO`.
-    values: Vec<Option<usize>>,
+    values: Vec<(Option<usize>, NumberRule)>,
     /// The same for the text fields, and how to divide them.
     texts: Vec<(Option<usize>, TermRule)>,
 }
@@ -135,7 +138,12 @@ impl Columns {
             gene_id,
             lof,
             flag: options.transcript_flag.and_then(find),
-            values: options.fields.iter().map(|f| find(f)).collect(),
+            values: options
+                .fields
+                .iter()
+                .zip(options.rules)
+                .map(|(name, rule)| (find(name), *rule))
+                .collect(),
             texts: options
                 .text_fields
                 .iter()
@@ -231,8 +239,8 @@ impl<'a> Collected<'a> {
             let terms = rule.terms(get(*column));
             texts.extend(terms.into_iter().map(|term| (field, term)));
         }
-        for (value, column) in values.iter_mut().zip(&columns.values) {
-            *value = value.max(largest_number(get(*column)));
+        for (value, (column, rule)) in values.iter_mut().zip(&columns.values) {
+            *value = rule.pick(*value, rule.read(get(*column)));
         }
         Ok(())
     }
@@ -281,13 +289,6 @@ impl<'a> Collected<'a> {
         }
         Ok((out, numbers, texts))
     }
-}
-
-/// Largest of the numbers in `text`, which annotators separate by `&` when a value differs between
-/// transcripts or records; `NaN` without any.
-fn largest_number(text: &str) -> f32 {
-    let numbers = text.split('&').filter_map(|t| t.parse::<f32>().ok());
-    numbers.fold(f32::NAN, f32::max)
 }
 
 /// How the lines of a file are read.
@@ -374,7 +375,8 @@ impl Source {
                 );
             }
         };
-        let numbers = options.fields.iter().zip(columns.values.iter().copied());
+        let numbers = columns.values.iter().map(|(column, _)| *column);
+        let numbers = options.fields.iter().zip(numbers);
         let texts = columns.texts.iter().map(|(column, _)| *column);
         for (field, column) in numbers.chain(options.text_fields.iter().zip(texts)) {
             if column.is_none() && !in_info(field) {
@@ -482,7 +484,7 @@ impl Source {
                             collected.add(entry, columns)?;
                         }
                     }
-                    for ((value, field), column) in
+                    for ((value, field), (column, rule)) in
                         collected.values.iter_mut().zip(fields).zip(&columns.values)
                     {
                         if column.is_none() {
@@ -499,7 +501,7 @@ impl Source {
                                     alts.len()
                                 ));
                             };
-                            *value = largest_number(per_alt.get(own).copied().unwrap_or(""));
+                            *value = rule.read(per_alt.get(own).copied().unwrap_or(""));
                         }
                     }
                     for (field, ((name, number), (column, rule))) in
