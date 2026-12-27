@@ -40,12 +40,15 @@ pub struct TilePartLimits {
     pub min_bytes: u64,
     /// Tiles that a window and stripe have at most.
     pub max_parts: usize,
+    /// Tiles with fewer than so many times the people added are rewritten.
+    pub growth: u64,
 }
 
 impl TilePartLimits {
     const DEFAULT: Self = Self {
         min_bytes: 64 << 10,
         max_parts: 4,
+        growth: 2,
     };
 }
 
@@ -73,7 +76,7 @@ impl TilePartLimits {
         let mut people = added;
         let mut kept = tiles.len();
         for &(bytes, before) in tiles.iter().rev() {
-            let is_small = bytes <= self.min_bytes || before / 2 < people;
+            let is_small = bytes <= self.min_bytes || before < people.saturating_mul(self.growth);
             if !is_small && kept < self.max_parts {
                 break;
             }

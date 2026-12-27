@@ -34,10 +34,11 @@ use crate::oracle_model::ops_exec::apply_op;
 use crate::oracle_model::ops_versions::{Payload, VersionOp, apply_version_op, arb_version_ops};
 use crate::oracle_model::oracle::ReferenceOracle;
 
-/// Divides tiles of any size into parts.
+/// Adds a part for every import that may have one, until there are three.
 const SMALL_PARTS: TilePartLimits = TilePartLimits {
     min_bytes: 0,
     max_parts: 3,
+    growth: 0,
 };
 
 const PROFILES: [StorageProfile; 4] = [
@@ -308,7 +309,7 @@ fn differential_summaries_after_batches() {
     let everybody: Vec<usize> = (0..10).collect();
     let steps = (
         prop::collection::vec(arb_people_op(vec![0, 3, 5, 8]), 2..=6),
-        prop::collection::vec(arb_step(everybody.clone(), everybody), 3..=8),
+        prop::collection::vec(arb_step(4, everybody.clone(), everybody), 3..=8),
         prop::sample::select(PROFILES.to_vec()),
         any::<bool>(),
     );
@@ -365,7 +366,7 @@ fn differential_tiles_with_parts() {
     };
     let everybody: Vec<usize> = (0..10).collect();
     let steps = (
-        prop::collection::vec(arb_step(everybody.clone(), everybody), 5..=10),
+        prop::collection::vec(arb_step(3, everybody.clone(), everybody), 5..=10),
         prop::sample::select(PROFILES.to_vec()),
     );
     let run = |(steps, profile): (Vec<Step>, StorageProfile)| {
@@ -408,7 +409,7 @@ fn differential_tiles_with_parts() {
     TestRunner::new(config).run(&steps, run).unwrap();
     println!("{:?}", seen.get());
     let (states, changed, _) = seen.get();
-    assert!(states > 40, "{states} states with parts");
+    assert!(states > 60, "{states} states with parts");
     assert!(changed > 10, "{changed} other changes of stores with parts");
 }
 

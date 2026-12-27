@@ -153,6 +153,7 @@ async fn open(
         tile_part_limits: TilePartLimits {
             min_bytes: 0,
             max_parts: 3,
+            growth: 2,
         },
         ..cfg(true)
     };

@@ -30,6 +30,7 @@ async fn open(dir: &Path, profile: StorageProfile) -> WarptileEngine {
     config.tile_part_limits = TilePartLimits {
         min_bytes: 0,
         max_parts: 3,
+        growth: 2,
     };
     WarptileEngine::open_local(dir, config).await.unwrap()
 }
