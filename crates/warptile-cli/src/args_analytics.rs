@@ -65,9 +65,10 @@ pub struct TraitArgs {
     /// the `--levels` of `warptile coverage`, which adds the depth of samples.
     #[arg(long, value_name = "READS")]
     pub min_depth: Option<u32>,
-    /// Treat calls as missing unless this holds for each allele they carry, such as `gq >= 20 and dp >=
-    /// 10 and (hom or 0.25 <= ab <= 0.75)`.
+    /// Treat calls as missing for each allele they carry for which this does not hold, such as `gq >= 20
+    /// and dp >= 10 and (hom or 0.25 <= ab <= 0.75)`.
     ///
+    /// Of a call `1/2`, `ab` can rule out one allele, and `gq` or `dp` both.
     /// Everything the command counts then lacks these calls, also `af` and `hwe` of `--where`. Calls
     /// without an alternate allele are kept, as a store does not keep their numbers: `--min-gq` and
     /// `--min-depth` are for them. `dp`, `ad` and `ab` need the profile `clinical-dual` or
@@ -125,10 +126,11 @@ pub struct GwasArgs {
     /// Traits and covariates.
     #[command(flatten)]
     pub traits: TraitArgs,
-    /// Never approximate Firth's test of case-control traits.
+    /// Calculate Firth's test of case-control traits with every sample, for every allele that needs it.
     ///
-    /// With fewer than 10 cases or controls per predictor and at least 1,000 samples, covariate effects
-    /// are otherwise fixed where the p-value is at least 0.1. `TEST` is then `FIRTH_APPROX`.
+    /// Otherwise, if at most 10 % of the samples carry the allele, the likelihood of the others is expanded
+    /// to second order. With fewer than 10 cases or controls per predictor and at least 1,000 samples,
+    /// covariate effects are fixed where the p-value is at least 0.1; `TEST` is then `FIRTH_APPROX`.
     /// `--format gwas-ssf` implies this option, because it has no such column.
     #[arg(long, requires = "case_control")]
     pub exact_firth: bool,

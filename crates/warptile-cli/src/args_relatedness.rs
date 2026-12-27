@@ -37,7 +37,7 @@ pub struct RelatednessArgs {
     /// Leave out every second position until at most so many remain. 0 uses all.
     #[arg(long, default_value_t = 500_000)]
     pub max_sites: usize,
-    /// Treat genotypes with a quality below this value as missing, as for `gwas`.
+    /// Treat homozygous-reference genotypes with a quality below this value as missing, as for `gwas`.
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
     /// Treat genotypes at positions with fewer reads as missing, as for `gwas`.

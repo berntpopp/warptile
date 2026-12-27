@@ -209,6 +209,10 @@ impl StripeLocus<'_> {
         for (entry, (ev, claimed)) in self.evidence.iter().zip(&state.claimed).enumerate() {
             if let (Some(uid), Some(Some(p))) = (self.allele, self.planes.get(entry)) {
                 let all_pass = p.pass == p.carriers;
+                let exact = self
+                    .aux
+                    .map_or(&[][..], |a| a.exact_calls(ev.modality, uid));
+                let mut exact = exact.iter().peekable();
                 for (rank, raw) in p.carriers.iter().enumerate() {
                     let Ok(local) = u16::try_from(raw) else {
                         continue;
@@ -218,13 +222,12 @@ impl StripeLocus<'_> {
                     {
                         continue;
                     }
-                    let gq = self
-                        .aux
-                        .and_then(|a| a.get_exact_call_attr(ev.modality, &uid, local))
-                        .map_or_else(
-                            || p.gq_bins.get(rank).copied().map_or(0, dequantize_gq),
-                            |(gq, _)| gq,
-                        );
+                    // Both ascend.
+                    while exact.next_if(|(other, ..)| *other < local).is_some() {}
+                    let gq = exact.next_if(|(other, ..)| *other == local).map_or_else(
+                        || p.gq_bins.get(rank).copied().map_or(0, dequantize_gq),
+                        |(_, gq, _)| *gq,
+                    );
                     let zero = || {
                         let key = (ev.modality, uid);
                         self.aux.is_some_and(|a| a.is_zero_gq(key, local))

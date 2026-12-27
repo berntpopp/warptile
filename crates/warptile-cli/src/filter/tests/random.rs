@@ -269,6 +269,7 @@ fn row(random: &mut Random) -> Row {
         },
         hets_and_homs: (random.below(3) as u64, random.below(2) as u64),
         hwe: *random.pick(&[f64::NAN, 0.05, 0.5, 1.0]),
+        bounds: None,
         numbers: vec![
             number(random, &["nan", "20", "25", "25.1", "30"]),
             number(random, &["nan", "0", "0.001", "0.1", "0.5"]),

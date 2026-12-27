@@ -101,7 +101,7 @@ async fn writes_are_repeated_after_a_broken_connection() {
         });
         let shared: Arc<dyn ObjectStore> = store.clone();
         let put = |text: &'static [u8]| put_create_bytes(&shared, "x", Bytes::from_static(text));
-        assert_eq!(put(b"1").await.is_ok(), breaks < 6, "{breaks}");
+        assert!(put(b"1").await.is_ok(), "{breaks}");
         // The object of another writer is neither replaced nor taken for the own one.
         store.breaks.store(breaks.min(5), Ordering::SeqCst);
         assert!(matches!(

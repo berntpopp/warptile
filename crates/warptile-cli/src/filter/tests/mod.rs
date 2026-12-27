@@ -280,6 +280,7 @@ struct Site {
     counts: StoredCounts,
     hets_and_homs: (u64, u64),
     hwe: f64,
+    bounds: Option<AlleleBounds>,
     numbers: Vec<f32>,
     text: Vec<u32>,
 }
@@ -304,6 +305,7 @@ impl Site {
             },
             hets_and_homs: (1, 0),
             hwe: 0.5,
+            bounds: None,
             numbers: vec![25.0, 0.1, f32::NAN],
             text: vec![0],
         }
@@ -334,6 +336,9 @@ impl SiteValues for Site {
     fn hwe(&self) -> f64 {
         assert!(self.needs.hwe);
         self.hwe
+    }
+    fn bounds(&self, _test: usize) -> Option<AlleleBounds> {
+        self.bounds
     }
     fn number(&self, field: usize) -> f32 {
         assert!(self.needs.annotation);

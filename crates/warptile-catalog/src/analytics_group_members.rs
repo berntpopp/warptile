@@ -125,8 +125,14 @@ impl Members {
         mask.get(self.skipped..).unwrap_or_default()
     }
 
-    /// Counts where everybody has two copies and a genotype.
-    pub(crate) fn in_called(&self, plane: Option<&SitePlane>, by_filter: bool) -> ClassCounts {
+    /// Counts where everybody has two copies and a genotype, which is missing for the subjects in
+    /// `rejected`.
+    pub(crate) fn in_called(
+        &self,
+        plane: Option<&SitePlane>,
+        rejected: &[u16],
+        by_filter: bool,
+    ) -> ClassCounts {
         let mut out = ClassCounts::default();
         if let Some(plane) = plane {
             let among = |set: &Bitmap| count(self.set.and_cardinality(set));
@@ -143,6 +149,26 @@ impl Members {
             out.het = [het.saturating_sub(passing_het), passing_het];
         }
         out.noncarrier = self.size.saturating_sub(out.carriers());
+        for local in rejected.iter().copied() {
+            if !self.contains(LocalSubjectId(local)) {
+                continue;
+            }
+            let has = |set: &Bitmap| set.contains(local.into());
+            let class = match plane.filter(|plane| has(plane.carriers())) {
+                Some(plane) => {
+                    let pass = !by_filter || has(plane.pass());
+                    let [failing, passing] = if has(plane.hom_alt()) {
+                        &mut out.hom
+                    } else {
+                        &mut out.het
+                    };
+                    if pass { passing } else { failing }
+                }
+                None => &mut out.noncarrier,
+            };
+            *class = class.saturating_sub(1);
+            out.nocall = out.nocall.saturating_add(1);
+        }
         out
     }
 

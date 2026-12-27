@@ -70,6 +70,11 @@ pub(crate) async fn put_conditional(
         Err(refused @ (Error::AlreadyExists { .. } | Error::Precondition { .. })) => {
             own_write(store, path, &id).await?.ok_or(refused)
         }
+        // The last attempt may have been applied as well.
+        Err(broken) if is_broken_connection(&broken) => {
+            let own = own_write(store, path, &id).await;
+            own.ok().flatten().ok_or(broken)
+        }
         other => other,
     }
 }

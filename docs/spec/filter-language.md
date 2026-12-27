@@ -250,17 +250,23 @@ the test, so those of `--modality`, `--min-gq`, `--min-depth` and `--genotypes`.
 `an(tested)` are thus the columns `AC` and `AN` of `gwas`. Conditions on samples cannot use these groups.
 
 **Genotypes: `--genotypes EXPR`.** A genotype condition such as
-`gq >= 20 and dp >= 10 and (hom or 0.25 <= ab <= 0.75)`, which each call has to meet for every alternate allele it
-carries. Otherwise the call is missing: it never counts as a reference genotype, and no other technology of
-the sample replaces it.
+`gq >= 20 and dp >= 10 and (hom or 0.25 <= ab <= 0.75)`, asked for each alternate allele that a call carries.
+If it does not hold, the call is missing for this allele: it never counts as a reference genotype, and no other
+technology of the sample replaces it.
 
 - An unknown answer fails too, such as `dp >= 10` without a `DP`; a warning counts these calls. Write
   `rare(...)`, `missing(dp) or dp >= 10` and so on to keep them.
+- `*` is no allele here: `0/*` is not asked, while `bcftools` counts it as one with an alternate allele.
 - Calls without an alternate allele are never asked, because stores do not keep `GQ`, `DP` and `AD` of all of
   them. Only `--min-gq` and `--min-depth` make them missing. A strict limit for carriers alone thus lowers
   frequencies a little; use the three options together if this matters.
-- Of a call `1/2`, both alleles have to pass, or both are gone. If the two are at different positions after
-  normalisation, each is judged by itself.
+- Each allele of a call `1/2` is judged by itself, as on the split lines of a VCF. `ab`, `ad`, `pass`, `het` and
+  `hom` belong to an allele: if `ab` rules out one, only this one is missing, and the other keeps its copy.
+- `gq` and `dp` belong to the whole call. If they alone rule it out, it is missing for all alleles of the position,
+  also for those that it does not carry.
+- `ab` is the reads of the allele divided by `dp`, so about 0.5 for each allele of a good `1/2`. After
+  `bcftools norm -m-`, `AD` has only `REF` and one allele, and their ratio is about 1 there; divide by `DP`
+  to get the same numbers.
 - Every number that the command reads sees these calls as missing: `af`, `hwe`, counts and groups in `--where`,
   the alleles that `--loco` predicts from, and the frequencies of `gene-test`. Stored counts are not used, so
   the genotypes of all tested positions are read.

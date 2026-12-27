@@ -12,7 +12,7 @@ AN, BETA, SE and T_STAT, and for cases and controls the counts of each group. Ex
 import argparse, os, sys, tempfile
 
 import make_cohort
-from language import FilterError, Language, Parser, Samples, kleene
+from language import FilterError, Language, Parser, Samples, kleene, possible
 from model import load
 from oracle import Oracle, genotype_holds
 from random_expressions import Generator
@@ -155,7 +155,13 @@ def expected(test, cohort, values, cache):
 
             def holds(call):
                 return kleene(condition, lambda atom: genotype_holds(atom, call, (), None, cohort)) is True
-            cache[test.genotypes] = cohort.without(holds)
+
+            def can_hold(call):
+                """Whether other values of what belongs to one allele could make the condition true."""
+                of_call = lambda atom: atom[1] in ("gq", "dp", "carrier", "noncarrier", "called", "nocall")
+                return True in possible(condition, lambda atom: {genotype_holds(atom, call, (), None, cohort)}
+                                        if of_call(atom) else {True, False, None})
+            cache[test.genotypes] = cohort.without(holds, can_hold)
         cohort = cache[test.genotypes]
     alleles = cohort.alleles
     if test.where:

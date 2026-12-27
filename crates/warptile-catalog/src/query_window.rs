@@ -47,13 +47,15 @@ pub(crate) enum Visit<'v, 'a> {
         scan: &'v StripeScan<'a>,
     },
     /// One site in one stripe where all subjects of [`WindowScan::expect_called`] have a genotype
-    /// with two copies and no `*`.
+    /// with two copies and no `*`, or one that counts as missing.
     Called {
         site: usize,
         known: bool,
         stripe: SubjectStripeId,
         /// Carriers, among them possibly subjects that are no longer active.
         plane: Option<&'v SitePlane>,
+        /// Stripe-local subjects whose genotype counts as missing for the allele, ascending.
+        rejected: &'v [u16],
     },
     /// All stripes were reported for these sites.
     PositionDone(Range<usize>),
@@ -195,7 +197,9 @@ impl<'a> WindowScan<'a> {
         everyone: impl Fn(SubjectStripeId) -> Option<&'e [u64]>,
     ) {
         for stripe in &mut self.stripes {
-            stripe.everyone = everyone(stripe.scan.stripe).map(<[u64]>::to_vec);
+            let everyone = everyone(stripe.scan.stripe);
+            let everyone = everyone.filter(|mask| stripe.scan.is_plain(mask));
+            stripe.everyone = everyone.map(<[u64]>::to_vec);
         }
     }
 
@@ -233,6 +237,7 @@ impl<'a> WindowScan<'a> {
         let mut first_site = 0_usize;
         let mut cursors = vec![0_usize; self.stripes.len()];
         let mut indices: Vec<u32> = Vec::new();
+        let mut rejected: Vec<u16> = Vec::new();
         for group in self.sites.chunk_by(|a, b| a.0 == b.0) {
             let Some(&(pos, _)) = group.first() else {
                 continue;
@@ -250,11 +255,13 @@ impl<'a> WindowScan<'a> {
                         let allele = own.next_if(|a| a.uid == *uid);
                         let idx = allele.and_then(|a| a.tile_idx);
                         let cold = stripe.scan.cold.first().and_then(Option::as_ref);
+                        stripe.scan.rejected_of(pos, *uid, &mut rejected);
                         visit(Visit::Called {
                             site,
                             known: allele.is_some(),
                             stripe: stripe.scan.stripe,
                             plane: idx.zip(cold).and_then(|(idx, cold)| cold.site(idx)),
+                            rejected: &rejected,
                         })?;
                     }
                     continue;

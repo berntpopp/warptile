@@ -249,7 +249,8 @@ impl<'t> ScanTests<'t> {
 #[derive(Clone, Copy)]
 enum Source<'v, 'a> {
     Nothing,
-    Called(Option<&'v SitePlane>),
+    /// The carriers, and the subjects whose genotype is missing.
+    Called(Option<&'v SitePlane>, &'v [u16]),
     Scan(&'v StripeScan<'a>, AlleleUid),
 }
 
@@ -273,7 +274,7 @@ impl Cell<'_, '_> {
     /// Subjects without a copy of the locus.
     fn absent(&self, members: &Members) -> u32 {
         let is_possible = match self.source {
-            Source::Called(_) => false,
+            Source::Called(..) => false,
             Source::Nothing => !self.no_copy.is_empty(),
             Source::Scan(scan, _) => !self.no_copy.is_empty() || scan.state.zero_ploidy > 0,
         };
@@ -287,7 +288,7 @@ impl Cell<'_, '_> {
     fn count(&self, members: &Members, among: Option<&[u64]>, by_filter: bool) -> ClassCounts {
         match self.source {
             Source::Nothing => members.in_nothing(self.no_copy, among),
-            Source::Called(plane) => members.in_called(plane, by_filter),
+            Source::Called(plane, rejected) => members.in_called(plane, rejected, by_filter),
             Source::Scan(scan, _) => members.in_scan(scan, self.no_copy, among, by_filter),
         }
     }
@@ -301,7 +302,7 @@ impl Cell<'_, '_> {
     ) -> AlleleTally {
         match self.source {
             Source::Nothing => AlleleTally::default(),
-            Source::Called(_) => AlleleTally::of_called(counts),
+            Source::Called(..) => AlleleTally::of_called(counts),
             Source::Scan(scan, _) => members.alleles_in_scan(scan, among),
         }
     }
@@ -585,10 +586,11 @@ impl WarptileEngine {
                     site,
                     stripe,
                     plane,
+                    rejected,
                     ..
                 } => {
                     if let Some(site) = out.get_mut(site) {
-                        add(site, stripe, Source::Called(plane));
+                        add(site, stripe, Source::Called(plane, rejected));
                     }
                 }
                 Visit::PositionDone(sites) => {

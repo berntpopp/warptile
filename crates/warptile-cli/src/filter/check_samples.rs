@@ -3,7 +3,7 @@
 use super::check::{Checker, genotype_fields, is_genotype_field};
 use super::error::{FilterError, Problem};
 use super::evaluate::SampleTest;
-use super::genotype::{Class, Condition, GQ_LIMITS, GenotypeCondition, Unusable};
+use super::genotype::{CallCondition, Class, Condition, GQ_LIMITS, GenotypeCondition, Unusable};
 use super::prune::whole;
 use super::reads::{ReadField, ReadTest, StoredReads, is_exact_when_rounded};
 use super::schema::{AttributeKind, AttributeTest, AttributeValue, DepthLevels, Group, GroupFacts};
@@ -73,17 +73,45 @@ impl Checker<'_> {
             let message = format!("no sample of the group {group} has coverage data");
             return self.fail(Problem::new(expr.at, message).help("warptile coverage adds it"));
         }
-        let condition = GenotypeCondition::new(&condition).or_else(|why| {
-            self.fail(match why {
-                Unusable::NotACarrier => {
-                    let message = "this needs gq or pass of samples without the allele, which \
-                                   are not known";
-                    let help = format!("restrict it to carriers: carrier and ({expr})");
-                    Problem::new(expr.at, message).help(help)
-                }
-                Unusable::TooManyCases => Problem::new(expr.at, "too many conditions"),
-            })
-        })?;
+        let condition = GenotypeCondition::new(&condition);
+        let condition = condition.or_else(|why| self.unusable(expr, why))?;
+        self.check_reads(expr, &condition)?;
+        Ok(self.add_test(SampleTest {
+            group,
+            condition,
+            technology,
+            alleles: false,
+        }))
+    }
+
+    /// Gives the condition `expr` on the calls of the carriers among all samples.
+    pub(super) fn calls(&mut self, expr: &Expr) -> Result<CallCondition, FilterError> {
+        let everyone = GroupName::Word(Name {
+            at: expr.at,
+            text: "everyone".to_owned(),
+        });
+        let (group, facts, _) = self.members(&everyone, None)?;
+        let condition = self.genotype(expr, &group, &facts)?;
+        let condition = CallCondition::new(&condition);
+        let condition = condition.or_else(|why| self.unusable(expr, why))?;
+        self.check_reads(expr, &condition.own)?;
+        Ok(condition)
+    }
+
+    fn unusable<T>(&self, expr: &Expr, why: Unusable) -> Result<T, FilterError> {
+        self.fail(match why {
+            Unusable::NotACarrier => {
+                let message = "this needs gq or pass of samples without the allele, which \
+                               are not known";
+                let help = format!("restrict it to carriers: carrier and ({expr})");
+                Problem::new(expr.at, message).help(help)
+            }
+            Unusable::TooManyCases => Problem::new(expr.at, "too many conditions"),
+        })
+    }
+
+    /// Refuses a condition on reads that the store does not keep.
+    fn check_reads(&self, expr: &Expr, condition: &GenotypeCondition) -> Result<(), FilterError> {
         if let StoredReads::Witnesses(profile) = self.schema.reads
             && condition.uses_reads_of_carriers()
         {
@@ -94,12 +122,7 @@ impl Checker<'_> {
                         asked, as in none(parents, carrier or ad >= 2)";
             return self.fail(Problem::new(expr.at, message).help(help));
         }
-        Ok(self.add_test(SampleTest {
-            group,
-            condition,
-            technology,
-            alleles: false,
-        }))
+        Ok(())
     }
 
     fn facts(

@@ -21,7 +21,7 @@ use super::reads::SettledCounts;
 use super::{Counted, Selection};
 use crate::annotation_layer::LayerWindow;
 use crate::annotation_text::TextField;
-use crate::filter::{Filter, Outcomes, SampleCount, SiteValues, StoredCounts};
+use crate::filter::{AlleleBounds, Filter, Outcomes, SampleCount, SiteValues, StoredCounts};
 use crate::store_meta_v2::{PendingSite, materialize_site};
 use crate::store_sites::SiteBlock;
 
@@ -99,24 +99,40 @@ impl WindowInput<'_> {
     /// # Errors
     /// Returns storage and decoding errors.
     pub fn counts(&self, engine: &WarptileEngine) -> Result<WindowCounts, CoreError> {
+        let stored = self.stored_counts(engine);
+        let unreadable_summary = stored.is_err();
+        if let Ok(Some(counts)) = stored {
+            return Ok(counts);
+        }
+        self.counted(engine, unreadable_summary)
+    }
+
+    fn stored_counts(&self, engine: &WarptileEngine) -> Result<Option<WindowCounts>, CoreError> {
         let (digest, alleles) = (self.sites.digest(), || self.sites.alleles());
         let stored = engine.window_summary_of(self.window, self.class, digest, alleles);
-        let unreadable_summary = stored.is_err();
         if let Err(e) = &stored {
             let start = self.window.start_pos_0based();
             debug!("stored summary of a window at {start}: {e}");
         }
-        if let Ok(Some(summary)) = stored {
+        Ok(stored?.map(|summary| {
             let distinct = summary.distinct();
             let rows = summary.rows().iter().map(|row| {
                 let row = usize::try_from(*row).ok()?;
                 distinct.get(row).copied()
             });
-            return Ok(WindowCounts {
+            WindowCounts {
                 rows: rows.collect(),
-                unreadable_summary,
-            });
-        }
+                unreadable_summary: false,
+            }
+        }))
+    }
+
+    /// Counts genotypes.
+    fn counted(
+        &self,
+        engine: &WarptileEngine,
+        unreadable_summary: bool,
+    ) -> Result<WindowCounts, CoreError> {
         let sites = self.sites.sites()?;
         // An allele can be stored in another window than its record if that has shared bases.
         let mut wanted: BTreeMap<WindowId, Vec<AlleleUid>> = BTreeMap::new();
@@ -155,6 +171,8 @@ struct Site<'a> {
     label: &'a PendingSite<'a>,
     counts: &'a LazyCounts<'a>,
     index: usize,
+    /// By sample test, see [`Groups::excluded`](super::groups::Groups::excluded).
+    excluded: &'a [Option<u64>],
     annotation: Option<(&'a LayerWindow, usize)>,
     text_fields: &'a [TextField],
     /// Position of the gene in the row of the annotation.
@@ -168,6 +186,9 @@ type HetsAndHoms = HashMap<usize, (u64, u64)>;
 struct LazyCounts<'a> {
     engine: &'a WarptileEngine,
     input: &'a WindowInput<'a>,
+    /// The stored ones, if there are any.
+    stored: OnceCell<Result<Option<WindowCounts>, CoreError>>,
+    /// The others.
     read: OnceCell<Result<WindowCounts, CoreError>>,
     /// Counts of the genotypes of `zygosity`.
     zygosity: Option<&'a Counted>,
@@ -185,8 +206,18 @@ fn diploid_carriers(counts: &SiteCounts) -> Option<(u64, u64)> {
 impl LazyCounts<'_> {
     /// `None` also stands for an error, which the caller finds in `read` afterwards.
     fn get(&self, site: usize) -> Option<&SiteCounts> {
-        let read = self.read.get_or_init(|| self.input.counts(self.engine));
+        let stored = self.stored();
+        if let Ok(Some(counts)) = stored {
+            return counts.get(site);
+        }
+        let count = || self.input.counted(self.engine, stored.is_err());
+        let read = self.read.get_or_init(count);
         read.as_ref().ok()?.get(site)
+    }
+
+    fn stored(&self) -> &Result<Option<WindowCounts>, CoreError> {
+        self.stored
+            .get_or_init(|| self.input.stored_counts(self.engine))
     }
 
     /// Zeros also stand for an error, as for [`Self::get`].
@@ -254,6 +285,13 @@ impl SiteValues for Site<'_> {
     fn hwe(&self) -> f64 {
         let known = self.counts.get(self.index).filter(|c| c.hwe != [0; 3]);
         known.map_or(f64::NAN, |c| c.hwe_mid_p)
+    }
+
+    fn bounds(&self, test: usize) -> Option<AlleleBounds> {
+        let excluded = (*self.excluded.get(test)?)?;
+        let counts = self.counts.stored().as_ref().ok()?.as_ref()?;
+        let counts = counts.get(self.index)?;
+        Some(AlleleBounds::without(excluded, counts.ac, counts.an()))
     }
 
     fn number(&self, field: usize) -> f32 {
@@ -360,6 +398,7 @@ impl Selection {
         let counts = LazyCounts {
             engine,
             input,
+            stored: OnceCell::new(),
             read: OnceCell::new(),
             zygosity: self.zygosity.as_ref(),
             labels: &labels,
@@ -372,6 +411,7 @@ impl Selection {
             label,
             counts: &counts,
             index,
+            excluded: &self.excluded,
             text_fields: &self.text_fields,
             entry: None,
             annotation: input.annotation.zip(located.get(index).copied().flatten()),
@@ -427,7 +467,11 @@ impl Selection {
             out.selected.sort_unstable_by_key(|s| s.site);
         }
         counts.counted.into_inner().transpose()?;
-        out.counts = counts.read.into_inner().transpose()?;
+        out.counts = match counts.read.into_inner() {
+            Some(counted) => Some(counted?),
+            // An unreadable summary would have been replaced if it were needed.
+            None => counts.stored.into_inner().and_then(Result::ok).flatten(),
+        };
         Ok(out)
     }
 }

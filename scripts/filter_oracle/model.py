@@ -250,17 +250,22 @@ class Cohort:
                 best = Call(0, call.own + call.other, call.star, call.unknown, listed=None)
         return best
 
-    def without(self, holds):
-        """The cohort in which a person has no genotype of a technology at a position if `holds` is false for
-        an allele that the person carries there."""
+    def without(self, holds, can_hold):
+        """The cohort in which a person has no genotype of a technology for an allele that the person carries
+        and for which `holds` is false. If `can_hold` is false too, for the values that all alleles of the call
+        share, the genotype is gone for every allele of the position."""
         out, copies = copy.copy(self), {}
-        rejected = {(place, name) for place, listed in self.places.items() for calls in listed
-                    for name, call in calls.items() if call.own and not holds(call)}
-        out.places = {}
+        carried = [(place, calls, name) for place, listed in self.places.items() for calls in listed
+                   for name, call in calls.items() if call.own and not holds(call)]
+        failing = {(id(calls), name) for _, calls, name in carried}
+        everywhere = {(place, name) for place, calls, name in carried if not can_hold(calls[name])}
+        # The calls at a place tell the genotype for alleles that a file does not list. It is not affected if the
+        # call fails for one that it does list.
+        out.places = {place: [{n: NO_CALL if (place, n) in everywhere else c for n, c in calls.items()}
+                              for calls in listed] for place, listed in self.places.items()}
         for place, listed in self.places.items():
-            own = [{n: NO_CALL if (place, n) in rejected else c for n, c in calls.items()} for calls in listed]
-            out.places[place] = own
-            copies.update((id(before), after) for before, after in zip(listed, own))
+            for before, after in zip(listed, out.places[place]):
+                copies[id(before)] = {n: NO_CALL if (id(before), n) in failing else c for n, c in after.items()}
         out.alleles = {}
         for key, allele in self.alleles.items():
             changed = out.alleles[key] = copy.copy(allele)
@@ -272,7 +277,7 @@ class Cohort:
                 technology = next(first, None)
                 changed.resolved[name] = NO_CALL if technology is None else out.call_of(changed, name, technology)
             changed.stats = self.statistics(allele, list(changed.resolved.items()))
-        out.rejected = rejected
+        out.rejected = {(place, name) for place, _, name in carried}
         return out
 
     def statistics(self, allele, calls):

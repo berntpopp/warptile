@@ -350,6 +350,22 @@ impl<'a> Groups<'a> {
         Ok(Some((plan, out)))
     }
 
+    /// For each of `tests` the number of samples outside of its group, if the counts of all samples
+    /// and of its group are about the same genotypes.
+    pub fn excluded(&self, tests: &[SampleTest]) -> Result<Vec<Option<u64>>, CoreError> {
+        let excluded = tests.iter().map(|test| {
+            let of_test = self.tested.filter(|_| test.group.is_tested());
+            let other_genotypes =
+                of_test.is_some_and(|t| t.technology.is_some() || t.min_depth.is_some());
+            if !test.alleles || test.technology.is_some() || other_genotypes {
+                return Ok(None);
+            }
+            let members = self.members(&test.group).map_err(CoreError::Codec)?;
+            Ok(u64::try_from(self.live.len().saturating_sub(members.len())).ok())
+        });
+        excluded.collect()
+    }
+
     /// Counts of the samples with one of two copies of an allele, and of those with only this allele.
     pub fn zygosity(
         &self,

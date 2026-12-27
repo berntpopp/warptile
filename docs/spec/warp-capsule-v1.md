@@ -589,10 +589,10 @@ header and slot table, followed by a shared Zstd dictionary:
 | `1568` | `dict_len` | Zstd dictionary: any bytes as plain content, or a trained one |
 | `1568 + dict_len` | `var` | Per slot: `raw_len: u32` + one Zstd frame using the dictionary |
 
-Slot `offset`, `length` and `crc32` describe the stored slot, `raw_len` prefix included; `raw_len <= 256 MiB`.
+Slot `offset`, `length` and `crc32` describe the stored slot, `raw_len` prefix included.
 The writer uses this layout only for `8` or more capsules that are all unencrypted with `MODE_FLAG_RAW_SECTIONS`,
 and only if it saves at least 5%. Otherwise it writes `WPBL\x01`. The dictionary comes from the same pack only, so
-other packs have nothing of a subject. It is the first `64 KiB` of the first and of the middle capsule. Older versions trained it for packs of up to `1 MiB`.
+other packs have nothing of a subject. It is the first `64 KiB` of the first and of the middle capsule that is not empty. Older versions trained it for packs of up to `1 MiB`.
 
 - **Collision-free `PutMode::Create` persistence**: `BlobPackManager` names every
   sealed pack `{prefix}/packs/{pack_id:020}_{uid128_hex}.blob`, where

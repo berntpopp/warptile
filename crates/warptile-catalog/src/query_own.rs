@@ -148,21 +148,25 @@ impl StripeScan<'_> {
         let tile_own = |section: &warptile_stripe::ModalitySection| {
             tile_idx.is_some_and(|idx| section.own_calls_of(idx).is_some())
         };
-        if hot_own.is_empty() && !self.sections().any(tile_own) {
+        let has_own_calls = !hot_own.is_empty() || self.sections().any(tile_own);
+        if !has_own_calls && !self.rejects_only(*uid) {
             return;
         }
         let shared = SharedLocus {
             evidence: self.evidence.clone(),
             state: self.state.clone(),
         };
-        for (ev, cold) in self.evidence.iter_mut().zip(&self.cold) {
-            let section = cold.as_ref().map(|c| &*c.section);
-            let tile = section.and_then(|s| s.own_calls_of(tile_idx?));
-            ev.apply_own_calls(tile, self.cold_mask.as_ref(), hot_own);
-        }
         let par = self.ctx.in_par(self.contig, self.pos);
-        self.state.evaluate(&self.evidence, &self.expected, par);
-        self.reject_calls(par);
+        if has_own_calls {
+            for (ev, cold) in self.evidence.iter_mut().zip(&self.cold) {
+                let section = cold.as_ref().map(|c| &*c.section);
+                let tile = section.and_then(|s| s.own_calls_of(tile_idx?));
+                ev.apply_own_calls(tile, self.cold_mask.as_ref(), hot_own);
+            }
+            self.state.evaluate(&self.evidence, &self.expected, par);
+            self.reject_calls(None, par);
+        }
+        self.reject_calls(Some(*uid), par);
         self.shared = Some(shared);
     }
 }

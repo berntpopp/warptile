@@ -1,9 +1,11 @@
 //! Treats genotypes that fail a condition as missing, for all scans of an engine.
 //!
-//! The condition is asked for every allele that a subject carries at a position. If it does not hold
-//! for one of them, the callset has no genotype there: the subject counts as missing, and neither as a
-//! subject without the allele nor with the genotype of another technology. Genotypes without any allele
-//! are kept, as the store has no quality or depth of theirs.
+//! The condition is asked for every allele that a subject carries at a position. An allele for which it
+//! does not hold is missing: the subject counts neither as one without the allele nor with the genotype
+//! of another technology. The other alleles of the position are judged apart, as if each were on a line
+//! of its own. For them the genotype is missing only if values of the whole call, such as its quality,
+//! already rule the condition out. Genotypes without any allele are kept, as the store has no quality
+//! or depth of theirs.
 //!
 //! [`StripeScan`] applies this after the precedence of the technologies, so that every read path sees
 //! the same genotypes.
@@ -13,8 +15,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use warptile_core::{
-    AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, PrecedenceOrder,
-    SubjectStripeId, VariantClass, WindowId,
+    AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, SubjectStripeId,
+    VariantClass, WindowId,
 };
 
 use crate::analytics_group_condition::{GenotypeCondition, GroupVerdict};
@@ -33,52 +35,64 @@ fn offset_in(window: WindowId, pos: u32) -> Option<u16> {
     u16::try_from(offset).ok()
 }
 
+/// A genotype that counts as missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RejectedCall {
+    /// Zero-based position.
+    pub pos_0based: u32,
+    /// The only allele for which it is missing, or `None` if it is for all of the position.
+    pub allele_uid: Option<AlleleUid>,
+    /// The subject.
+    pub subject: GlobalSubjectId,
+    /// Technology of its callset.
+    pub modality: ModalitySlot,
+}
+
+/// Offset in the window, and what else calls have in common. `None` as the allele comes first.
+type Place = (u16, Option<AlleleUid>, SubjectStripeId, ModalitySlot);
+
 /// Genotypes of a window that count as missing.
 #[derive(Debug, Default)]
 pub struct RejectedCalls {
-    /// Offset in the window in the upper half, and the stripe-local subject in the lower one.
-    calls: BTreeMap<(SubjectStripeId, ModalitySlot), Vec<u32>>,
+    /// Stripe-local subjects, which may repeat.
+    calls: BTreeMap<Place, Vec<u16>>,
 }
 
 impl RejectedCalls {
-    /// Collects genotypes as subject, technology and 0-based position in `window`.
+    /// Adds a genotype of `window`.
     ///
     /// # Errors
     /// Returns [`CoreError::InvalidInterval`] for a position outside of the window, and
-    /// [`CoreError::IntegerOverflow`] if a subject cannot map to a stripe.
-    pub fn new(
-        window: WindowId,
-        calls: impl IntoIterator<Item = (GlobalSubjectId, ModalitySlot, u32)>,
-    ) -> Result<Self, CoreError> {
-        let mut out = Self::default();
-        for (subject, modality, pos) in calls {
-            let offset = offset_in(window, pos).ok_or(CoreError::InvalidInterval {
-                start: pos,
-                end: pos.saturating_add(1),
-            })?;
-            out.add(subject.stripe_id()?, modality, offset, subject.local_id());
-        }
-        out.sort();
-        Ok(out)
+    /// [`CoreError::IntegerOverflow`] if the subject cannot map to a stripe.
+    pub fn add(&mut self, window: WindowId, call: &RejectedCall) -> Result<(), CoreError> {
+        let pos = call.pos_0based;
+        let offset = offset_in(window, pos).ok_or(CoreError::InvalidInterval {
+            start: pos,
+            end: pos.saturating_add(1),
+        })?;
+        let stripe = call.subject.stripe_id()?;
+        let place = (offset, call.allele_uid, stripe, call.modality);
+        let calls = self.calls.entry(place).or_default();
+        calls.push(call.subject.local_id().0);
+        Ok(())
     }
 
-    fn add(&mut self, id: SubjectStripeId, by: ModalitySlot, offset: u16, local: LocalSubjectId) {
-        let call = u32::from(offset) << 16 | u32::from(local.0);
-        self.calls.entry((id, by)).or_default().push(call);
-    }
-
-    fn sort(&mut self) {
-        for calls in self.calls.values_mut() {
-            calls.sort_unstable();
-            calls.dedup();
-            calls.shrink_to_fit();
-        }
-    }
-
-    /// Number of genotypes.
+    /// Number of missing genotypes, however many alleles they are missing for.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.calls.values().map(Vec::len).sum()
+        let mut out = 0_usize;
+        let mut here: Vec<(SubjectStripeId, ModalitySlot, u16)> = Vec::new();
+        let mut places = self.calls.iter().peekable();
+        while let Some((&(offset, _, stripe, modality), calls)) = places.next() {
+            here.extend(calls.iter().map(|local| (stripe, modality, *local)));
+            if places.peek().is_none_or(|(next, _)| next.0 != offset) {
+                here.sort_unstable();
+                here.dedup();
+                out = out.saturating_add(here.len());
+                here.clear();
+            }
+        }
+        out
     }
 
     /// Whether no genotype is missing.
@@ -87,23 +101,21 @@ impl RejectedCalls {
         self.calls.is_empty()
     }
 
-    /// Stripe-local subjects with a rejected genotype at an offset.
-    fn at(
-        &self,
-        stripe: SubjectStripeId,
-        modality: ModalitySlot,
-        offset: u16,
-    ) -> impl Iterator<Item = u16> {
-        let calls = self.calls.get(&(stripe, modality));
-        let calls = calls.map(Vec::as_slice).unwrap_or_default();
-        let first = calls.partition_point(|call| call >> 16 < u32::from(offset));
-        let here = calls.iter().skip(first);
-        let here = here.take_while(move |call| *call >> 16 == u32::from(offset));
-        here.filter_map(|call| u16::try_from(call & 0xffff).ok())
+    fn at(&self, place: &Place) -> &[u16] {
+        self.calls.get(place).map_or(&[], Vec::as_slice)
     }
 }
 
-/// A genotype for which the tiles do not decide a condition.
+/// Conditions on a call and an allele that it has.
+#[derive(Debug)]
+pub struct CallConditions {
+    /// Whether the call counts for the allele.
+    pub own: GenotypeCondition,
+    /// Whether it counts for the other alleles of the position. Holds wherever `own` does.
+    pub of_call: GenotypeCondition,
+}
+
+/// A genotype for which the tiles do not decide [`CallConditions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UndecidedCall {
     /// Zero-based position.
@@ -114,14 +126,16 @@ pub struct UndecidedCall {
     pub subject: GlobalSubjectId,
     /// Technology of its callset.
     pub modality: ModalitySlot,
-    /// Number that the condition gave.
-    pub case: u16,
+    /// Verdict of [`CallConditions::own`].
+    pub own: GroupVerdict,
+    /// Verdict of [`CallConditions::of_call`].
+    pub of_call: GroupVerdict,
 }
 
 enum Rejected {
     /// The tiles decide the condition whenever a window is read.
     ByTiles {
-        condition: GenotypeCondition,
+        conditions: CallConditions,
         kept: Mutex<VecDeque<(WindowId, Arc<RejectedCalls>)>>,
     },
     Known(BTreeMap<WindowId, Arc<RejectedCalls>>),
@@ -141,12 +155,12 @@ impl fmt::Debug for CallFilter {
 }
 
 impl CallFilter {
-    /// Rejects genotypes with an allele for which `condition`, which must not depend on the coverage
-    /// or be open for carriers, does not hold.
+    /// Rejects genotypes for which `conditions`, which must not depend on the coverage or be open for
+    /// carriers, do not hold.
     #[must_use]
-    pub fn by_tiles(condition: GenotypeCondition) -> Self {
+    pub fn by_tiles(conditions: CallConditions) -> Self {
         Self::of(Rejected::ByTiles {
-            condition,
+            conditions,
             kept: Mutex::default(),
         })
     }
@@ -181,7 +195,7 @@ impl CallFilter {
     ) -> Result<Arc<RejectedCalls>, CoreError> {
         let calls = match &self.rejected {
             Rejected::Known(calls) => calls.get(&window).cloned().unwrap_or_default(),
-            Rejected::ByTiles { condition, kept } => {
+            Rejected::ByTiles { conditions, kept } => {
                 let find = |kept: &VecDeque<(WindowId, Arc<RejectedCalls>)>| {
                     let mut kept = kept.iter();
                     kept.find(|(id, _)| *id == window).map(|(_, c)| c.clone())
@@ -190,15 +204,8 @@ impl CallFilter {
                 if let Some(calls) = find(&lock()) {
                     return Ok(calls);
                 }
-                let mut calls = RejectedCalls::default();
-                for_each_failing(ctx, window, condition, |stripe, call| {
-                    // Positions of a scan are in its window.
-                    if let Some(offset) = offset_in(window, call.pos) {
-                        calls.add(stripe, call.modality, offset, call.subject.local_id());
-                    }
-                })?;
-                calls.sort();
-                let calls = Arc::new(calls);
+                // There are no open calls.
+                let calls = Arc::new(failing_calls(ctx, window, conditions, |_| {})?);
                 let mut kept = lock();
                 if kept.len() >= KEPT_WINDOWS {
                     kept.pop_front();
@@ -213,25 +220,18 @@ impl CallFilter {
     }
 }
 
-/// A genotype for which a condition does not hold.
-struct Failing {
-    pos: u32,
-    uid: AlleleUid,
-    subject: GlobalSubjectId,
-    modality: ModalitySlot,
-    /// Of [`GroupVerdict::Open`].
-    case: Option<u16>,
-}
-
-/// Visits the carriers of each allele of a window for whom `condition` does not hold, by technology.
-fn for_each_failing(
+/// The genotypes of a window for which `conditions` do not hold, by technology. Those for which the
+/// tiles leave this open go to `open`, ascending by position and allele.
+fn failing_calls(
     ctx: QueryContext<'_>,
     window: WindowId,
-    condition: &GenotypeCondition,
-    mut visit: impl FnMut(SubjectStripeId, Failing),
-) -> Result<(), CoreError> {
-    let Some((_, row)) = condition.rows().first() else {
-        return Ok(());
+    conditions: &CallConditions,
+    mut open: impl FnMut(&UndecidedCall),
+) -> Result<RejectedCalls, CoreError> {
+    let mut out = RejectedCalls::default();
+    let rows = [&conditions.own, &conditions.of_call].map(|c| c.rows().first());
+    let [Some((_, own_row)), Some((_, call_row))] = rows else {
+        return Ok(out);
     };
     let ctx = QueryContext {
         call_filter: None,
@@ -251,7 +251,7 @@ fn for_each_failing(
             alleles: None,
         };
         let mut scan = WindowScan::load(ctx, window, &request)?;
-        if condition.needs_gq() {
+        if conditions.own.needs_gq() || conditions.of_call.needs_gq() {
             scan.load_exact_quality()?;
         }
         let sites = scan.sites.clone();
@@ -266,30 +266,44 @@ fn for_each_failing(
                 return Ok(());
             }
             let calls = scan.stripe_locus(Some(uid));
+            let Some(offset) = offset_in(window, pos) else {
+                return Ok(());
+            };
+            let [mut own_failing, mut call_failing] = [Vec::new(), Vec::new()];
             calls.for_each_call(&scan.state, |modality, local, gq, pass| {
                 let dosage = scan.dose.dosage_of(local.0);
                 if dosage == 0 {
                     return;
                 }
                 let is_het = dosage == 1 && scan.state.dip.contains(local.0);
-                let case = match row.carrier(is_het, pass, gq) {
-                    GroupVerdict::Holds => return,
-                    GroupVerdict::Fails => None,
-                    GroupVerdict::Open(case) => Some(case),
-                };
-                let failing = Failing {
-                    pos,
-                    uid,
-                    subject: GlobalSubjectId::from_stripe_and_local(scan.stripe, local),
-                    modality,
-                    case,
-                };
-                visit(scan.stripe, failing);
+                let own = own_row.carrier(is_het, pass, gq);
+                if own == GroupVerdict::Holds {
+                    return;
+                }
+                let of_call = call_row.carrier(is_het, pass, gq);
+                match (own, of_call) {
+                    (_, GroupVerdict::Fails) => call_failing.push(local.0),
+                    (GroupVerdict::Fails, GroupVerdict::Holds) => own_failing.push(local.0),
+                    _ => open(&UndecidedCall {
+                        pos_0based: pos,
+                        allele_uid: uid,
+                        subject: GlobalSubjectId::from_stripe_and_local(scan.stripe, local),
+                        modality,
+                        own,
+                        of_call,
+                    }),
+                }
             });
+            for (allele, failing) in [(None, call_failing), (Some(uid), own_failing)] {
+                if !failing.is_empty() {
+                    let place = (offset, allele, scan.stripe, modality);
+                    out.calls.entry(place).or_default().extend(failing);
+                }
+            }
             Ok(())
         })?;
     }
-    Ok(())
+    Ok(out)
 }
 
 impl WarptileEngine {
@@ -305,38 +319,20 @@ impl WarptileEngine {
         self.call_filter.as_deref()
     }
 
-    /// Genotypes of a window with an allele for which `condition` fails, as [`RejectedCalls::new`]
-    /// takes them, and those that it leaves open.
+    /// Genotypes of a window for which `conditions` do not hold. Those for which the tiles leave this
+    /// open go to `open`, by technology and ascending by position and allele.
     ///
     /// # Errors
     /// Returns storage and decoding errors.
-    #[expect(clippy::type_complexity, reason = "two plain lists")]
     pub fn failing_calls(
         &self,
         window: WindowId,
-        condition: &GenotypeCondition,
-    ) -> Result<
-        (
-            Vec<(GlobalSubjectId, ModalitySlot, u32)>,
-            Vec<UndecidedCall>,
-        ),
-        CoreError,
-    > {
-        let (mut failing, mut open) = (Vec::new(), Vec::new());
-        for_each_failing(self.query_context(), window, condition, |_, call| {
-            let Some(case) = call.case else {
-                failing.push((call.subject, call.modality, call.pos));
-                return;
-            };
-            open.push(UndecidedCall {
-                pos_0based: call.pos,
-                allele_uid: call.uid,
-                subject: call.subject,
-                modality: call.modality,
-                case,
-            });
-        })?;
-        Ok((failing, open))
+        conditions: &CallConditions,
+        open: impl FnMut(&UndecidedCall),
+    ) -> Result<RejectedCalls, CoreError> {
+        self.leaving_tile_cache(window, || {
+            failing_calls(self.query_context(), window, conditions, open)
+        })
     }
 }
 
@@ -355,15 +351,19 @@ impl RejectedHere {
         Ok(calls.map(|calls| Self { calls, window }))
     }
 
-    pub(crate) fn at(
+    /// Stripe-local subjects whose genotype of `modality` at `pos` is missing for all alleles, or only
+    /// for `allele`.
+    fn at(
         &self,
         stripe: SubjectStripeId,
         modality: ModalitySlot,
         pos: u32,
-    ) -> impl Iterator<Item = u16> {
-        let calls =
-            offset_in(self.window, pos).map(|offset| self.calls.at(stripe, modality, offset));
-        calls.into_iter().flatten()
+        allele: Option<AlleleUid>,
+    ) -> &[u16] {
+        let offset = offset_in(self.window, pos);
+        offset.map_or(&[], |offset| {
+            self.calls.at(&(offset, allele, stripe, modality))
+        })
     }
 }
 
@@ -385,14 +385,15 @@ impl LocusState {
 }
 
 impl StripeScan<'_> {
-    /// Makes rejected genotypes at the current position missing, after an evaluation.
-    pub(crate) fn reject_calls(&mut self, par: bool) {
+    /// Makes genotypes at the current position missing that are rejected for all alleles, or only for
+    /// `allele`, after an evaluation.
+    pub(crate) fn reject_calls(&mut self, allele: Option<AlleleUid>, par: bool) {
         let Some(rejected) = &self.rejected else {
             return;
         };
         let mut found: Option<Bits> = None;
         for (evidence, claimed) in self.evidence.iter().zip(&self.state.claimed) {
-            for local in rejected.at(self.stripe, evidence.modality, self.pos) {
+            for &local in rejected.at(self.stripe, evidence.modality, self.pos, allele) {
                 if claimed.contains(local) {
                     let found = found.get_or_insert_with(|| Bits::new(self.words));
                     found.set(local);
@@ -401,6 +402,31 @@ impl StripeScan<'_> {
         }
         if let Some(found) = found {
             self.state.remove(&found, &self.expected, par);
+        }
+    }
+
+    /// Whether [`Self::reject_calls`] can change something for `allele` alone.
+    pub(crate) fn rejects_only(&self, allele: AlleleUid) -> bool {
+        self.rejected.as_ref().is_some_and(|rejected| {
+            let mut modalities = self.evidence.iter().map(|evidence| evidence.modality);
+            modalities.any(|m| {
+                !rejected
+                    .at(self.stripe, m, self.pos, Some(allele))
+                    .is_empty()
+            })
+        })
+    }
+
+    /// Replaces `out` by the subjects whose genotype at `pos` is rejected for `allele`, ascending,
+    /// where [`Self::seek_called`] holds.
+    pub(crate) fn rejected_of(&self, pos: u32, allele: AlleleUid, out: &mut Vec<u16>) {
+        out.clear();
+        if let (Some(rejected), Some(evidence)) = (&self.rejected, self.evidence.first()) {
+            for allele in [None, Some(allele)] {
+                out.extend(rejected.at(self.stripe, evidence.modality, pos, allele));
+            }
+            out.sort_unstable();
+            out.dedup();
         }
     }
 }

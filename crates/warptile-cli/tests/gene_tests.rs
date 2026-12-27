@@ -308,7 +308,7 @@ fn own_masks_and_limits() {
         "--max-af",
         "0.01,0.1",
         "--genes",
-        "ENSG_AAA",
+        "ENSG_AAA,AAA",
     ];
     let rows = store.table("gene-test", "case.tsv", &args);
     let summary: Vec<_> = rows

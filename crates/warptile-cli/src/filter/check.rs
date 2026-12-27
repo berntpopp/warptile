@@ -6,15 +6,13 @@ use std::rc::Rc;
 use super::definitions::{Definition, parse_all};
 use super::error::{FilterError, Problem};
 use super::evaluate::{Filter, Leaf, NumberField, NumberTest, SampleTest, Tree};
-use super::genotype::GenotypeCondition;
+use super::genotype::CallCondition;
 use super::lexer::is_number;
 use super::outcomes::Outcomes;
 use super::parser::{MAX_DEPTH, parse};
 use super::reads::ReadField;
 use super::schema::{AnnotationSchema, Schema, Sources};
-use super::syntax::{
-    Expr, GroupName, GroupNumber, Name, Node, Op, Operand, Quantifier, Samples, Value,
-};
+use super::syntax::{Expr, GroupNumber, Name, Node, Op, Operand, Quantifier, Value};
 use crate::annotation_layer::{Gene, Impact, LofConfidence};
 
 /// Conditions that an expression can have once its definitions are filled in.
@@ -134,23 +132,15 @@ pub(super) fn compile_calls(
     text: &str,
     schema: &Schema<'_>,
     sources: &Sources<'_>,
-) -> Result<GenotypeCondition, FilterError> {
+) -> Result<CallCondition, FilterError> {
     let definitions = parse_all(schema.definitions)?;
     let expr = parse(text).map_err(|problem| problem.within(name, text))?;
     let mut checker = Checker::new(schema, sources, &definitions, name, text);
     let at = expr.at;
     let node = Node::Word("carrier".to_owned());
     let node = Node::And(vec![Expr { at, node }, expr]);
-    let index = checker.samples(&Samples {
-        group: GroupName::Word(Name {
-            at,
-            text: "everyone".to_owned(),
-        }),
-        genotype: Box::new(Expr { at, node }),
-        technology: None,
-    })?;
-    let condition = checker.tests.swap_remove(index).condition;
-    if condition.uses_depth() {
+    let condition = checker.calls(&Expr { at, node })?;
+    if condition.own.uses_depth() || condition.of_call.uses_depth() {
         let problem = Problem::new(at, "depth cannot be used here");
         return checker.fail(problem.help("--min-depth asks it of all genotypes"));
     }

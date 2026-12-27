@@ -27,8 +27,6 @@ use crate::group_v2_quant::{
     decode_spanning_and_witnesses, encode_quantized_lanes, encode_ref_attrs, encode_ref_blocks_v2,
     encode_ref_marks, encode_spanning_and_witnesses, pack_nibbles, ref_attr_byte, unpack_nibbles,
 };
-use crate::group_v2_reads::{lossless_reads, quantized_reads};
-use crate::reads::CallReads;
 use crate::record_codec::{
     TAG_GRAPH_SNARL, TAG_LINEAR_INDEL, TAG_LINEAR_OTHER, TAG_REGION_REPEAT, decode_payload,
     encode_payload, payload_snv_code, snv_bases,
@@ -67,21 +65,27 @@ const fn mode_byte(mode: CapsuleMode) -> u8 {
 }
 
 fn record_pos_and_code(rec: &warptile_core::CapsuleVariantRecord) -> (u32, u8) {
+    let pos = anchor_pos(&rec.anchor);
     match &rec.anchor {
-        LocusAnchor::Linear {
-            pos_0based,
-            ref_len,
-            ..
-        } => {
+        LocusAnchor::Linear { ref_len, .. } => {
             let code = match (payload_snv_code(&rec.payload), &rec.payload) {
                 (Some(c), _) if *ref_len == 1 => c,
                 (_, AllelePayload::LinearAlt { .. }) => TAG_LINEAR_INDEL,
                 _ => TAG_LINEAR_OTHER,
             };
-            (*pos_0based, code)
+            (pos, code)
         }
-        LocusAnchor::RegionRepeat { start_0based, .. } => (*start_0based, TAG_REGION_REPEAT),
-        LocusAnchor::GraphSnarl { .. } => (0, TAG_GRAPH_SNARL),
+        LocusAnchor::RegionRepeat { .. } => (pos, TAG_REGION_REPEAT),
+        LocusAnchor::GraphSnarl { .. } => (pos, TAG_GRAPH_SNARL),
+    }
+}
+
+/// Position in the lane, 0 for graph alleles.
+pub(crate) const fn anchor_pos(anchor: &LocusAnchor) -> u32 {
+    match anchor {
+        LocusAnchor::Linear { pos_0based, .. } => *pos_0based,
+        LocusAnchor::RegionRepeat { start_0based, .. } => *start_0based,
+        LocusAnchor::GraphSnarl { .. } => 0,
     }
 }
 
@@ -528,32 +532,6 @@ pub(crate) fn decode_identities(
         ));
     }
     Ok(positions)
-}
-
-/// The reads of the records at the ascending positions `wanted`, among others, without decoding
-/// anything else, and the number of records.
-pub(crate) fn decode_reads_v2(
-    bytes: &[u8],
-    contig: ContigId,
-    mode: CapsuleMode,
-    wanted: &[u32],
-    budget: &mut DecodeBudget,
-) -> Result<(Vec<(AlleleUid, CallReads)>, usize), CoreError> {
-    let (head, mut cur) = decode_head(bytes, mode, budget)?;
-    let mut found = Vec::new();
-    if head.n_records > 0 {
-        let is_wanted = |pos| wanted.binary_search(&pos).is_ok();
-        let each = |idx, (uid, ..): Identity| found.push((idx, uid));
-        decode_identities(&mut cur, contig, &head, budget, is_wanted, each)?;
-    }
-    if found.is_empty() {
-        return Ok((Vec::new(), head.n_records));
-    }
-    let reads = match mode {
-        CapsuleMode::LosslessClinical => lossless_reads(&mut cur, head.n_records, &found)?,
-        CapsuleMode::QuantizedBiobank => quantized_reads(&mut cur, head.n_records, &found)?,
-    };
-    Ok((reads, head.n_records))
 }
 
 /// Decodes one contig group's plaintext payload encoded by [`encode_group_v2`].

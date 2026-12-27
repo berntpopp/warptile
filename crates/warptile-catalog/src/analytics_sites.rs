@@ -237,26 +237,43 @@ impl SiteGenotypes {
         }
     }
 
-    /// Adds a stripe where every member has two copies of the locus and a genotype without `*`.
-    /// With `planes`, common alleles go to the planes of so many subjects.
+    /// Adds a stripe where every member has two copies of the locus and a genotype without `*`, which
+    /// is missing for those in `rejected`, in ascending order. With `planes`, common alleles go to the
+    /// planes of so many subjects.
     fn add_called(
         &mut self,
         members: &StripeMembers,
         plane: Option<&SitePlane>,
+        rejected: &[u16],
         planes: Option<usize>,
     ) {
-        self.an = self.an.saturating_add(members.count.saturating_mul(2));
+        let rejected = rejected.iter().map(|local| u32::from(*local));
+        let before = self.missing.len();
+        self.missing
+            .extend(rejected.clone().filter_map(|l| members.index_of(l)));
+        let missing = self.missing.len().saturating_sub(before);
+        let called = members.count.saturating_sub(count(missing));
+        self.an = self.an.saturating_add(called.saturating_mul(2));
         let Some(plane) = plane else {
             return;
         };
+        let left_out = rejected.clone().filter(|l| plane.carriers().contains(*l));
+        let carriers = plane.carriers().cardinality();
+        let carriers = carriers.saturating_sub(count(left_out.count()));
         if let Some(subjects) = planes
             && !members.runs.is_empty()
-            && !is_rare(plane.carriers().cardinality(), members.count)
+            && !is_rare(carriers, members.count)
         {
             let [mut one, mut two] = std::mem::take(&mut self.stripe);
             for (out, set) in [(&mut one, plane.carriers()), (&mut two, plane.hom_alt())] {
                 out.resize(members.words.len(), 0);
                 set.word_range_to_bitset(0, out);
+                for local in rejected.clone() {
+                    let word = usize::try_from(local >> 6).ok();
+                    if let Some(word) = word.and_then(|nth| out.get_mut(nth)) {
+                        *word &= !(1 << (local & 63));
+                    }
+                }
             }
             let mut copies = 0_u64;
             for ((one, two), member) in one.iter_mut().zip(&two).zip(&members.words) {
@@ -274,6 +291,15 @@ impl SiteGenotypes {
         let [all, hom_alt] = &mut self.scratch;
         read_members(plane.carriers(), all);
         read_members(plane.hom_alt(), hom_alt);
+        if rejected.len() > 0 {
+            for list in [&mut *all, &mut *hom_alt] {
+                let mut rejected = rejected.clone().peekable();
+                list.retain(|local| {
+                    while rejected.next_if(|r| r < local).is_some() {}
+                    rejected.peek() != Some(local)
+                });
+            }
+        }
         self.carriers.reserve(all.len());
         let mut hom = hom_alt.iter().peekable();
         for raw in all {
@@ -345,6 +371,10 @@ impl SiteGenotypes {
     }
 }
 
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
 /// Whether lists of so many carriers are shorter than planes of so many subjects.
 pub(crate) const fn is_rare(carriers: u64, subjects: u64) -> bool {
     carriers.saturating_mul(SUBJECTS_PER_CARRIER) < subjects
@@ -409,6 +439,7 @@ pub(crate) fn for_each_site(
             known,
             stripe,
             plane,
+            rejected,
         } => {
             let slot = site.saturating_sub(first);
             ensure(&mut pending, slot);
@@ -416,7 +447,7 @@ pub(crate) fn for_each_site(
                 && let Some(members) = index.by_stripe.get(&stripe)
             {
                 genotypes.known |= known;
-                genotypes.add_called(members, plane, planes);
+                genotypes.add_called(members, plane, rejected, planes);
             }
             Ok(())
         }

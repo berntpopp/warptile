@@ -29,7 +29,7 @@ const SITES: [(u32, &str, [&str; 8]); 3] = [
             "./.:.:.:.",
         ],
     ),
-    // One of both alleles of `A` fails a limit on the fraction of reads.
+    // `T` of `A` fails a limit on the fraction of reads, and `G` one from above.
     (
         2_000,
         "G,T",
@@ -183,10 +183,19 @@ fn failing_genotypes_are_missing() {
     let balanced = "dp >= 10 and (hom or 0.25 <= ab <= 0.75)";
     let (rows, status) = run(&["--genotypes", balanced]);
     assert_eq!(counts(&rows, "1000:G"), "2 4 2 1 6 1");
-    // Both alleles of A are gone, as its genotype is wrong.
+    // Each allele of A fails by itself.
     assert_eq!(counts(&rows, "2000:G"), "1 6 1 0 8 0");
     assert_eq!(counts(&rows, "2000:T"), "1 6 1 1 8 0");
     assert_eq!(status["calls_set_missing"], 3);
+    // `ab` belongs to one allele, so that G stays; `dp` rules the whole genotype out.
+    let (rows, status) = run(&["--genotypes", "ab >= 0.25"]);
+    assert_eq!(counts(&rows, "2000:G"), "2 8 0 0 8 0");
+    assert_eq!(counts(&rows, "2000:T"), "1 6 1 1 8 0");
+    assert_eq!(status["calls_set_missing"], 2);
+    let (rows, _) = run(&["--genotypes", "ab >= 0.25 and dp > 30"]);
+    assert_eq!(counts(&rows, "2000:G"), "0 2 3 0 6 1");
+    assert_eq!(counts(&rows, "2000:T"), "0 2 3 0 6 1");
+    let (rows, _) = run(&["--genotypes", balanced]);
     // Definitions can be used, and filters see the same genotypes.
     let named = [
         "--define",

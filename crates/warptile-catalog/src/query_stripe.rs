@@ -273,6 +273,8 @@ impl<'a> StripeScan<'a> {
         let Some(vector) = vector.filter(|_| ctx.scanned.has_stripe(stripe)) else {
             return Ok(None);
         };
+        // This may scan the window itself, so it comes before anything large is decoded.
+        let rejected = RejectedHere::of(ctx, window)?;
         let modalities = active_subjects(ctx, vector, stripe, request);
         let words = modalities.iter().map(|(_, active)| words_for(active));
         let words = words.max().unwrap_or(0);
@@ -365,7 +367,7 @@ impl<'a> StripeScan<'a> {
             shared: None,
             witnesses: Witnesses::new(),
             pos: 0,
-            rejected: RejectedHere::of(ctx, window)?,
+            rejected,
             only_at: request.positions.clone(),
         }))
     }
@@ -429,7 +431,7 @@ impl<'a> StripeScan<'a> {
         }
         let par = self.ctx.in_par(self.contig, pos);
         self.state.evaluate(&self.evidence, &self.expected, par);
-        self.reject_calls(par);
+        self.reject_calls(None, par);
         if let Some(phase) = &mut self.phase {
             let mask = self.cold_mask.as_ref();
             let cold = self.cold.iter().enumerate().flat_map(|(entry, cold)| {

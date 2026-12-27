@@ -23,7 +23,7 @@ pub struct SexCheckArgs {
     /// those takes some seconds for each whole genome.
     #[arg(long)]
     pub no_genotype_depth: bool,
-    /// Treat genotypes with a quality below this value as missing, as for `gwas`.
+    /// Treat homozygous-reference genotypes with a quality below this value as missing, as for `gwas`.
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
     /// Treat genotypes at positions with fewer reads as missing, as for `gwas`.

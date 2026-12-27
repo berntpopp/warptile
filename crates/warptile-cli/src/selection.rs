@@ -8,6 +8,7 @@
 mod alleles;
 mod calls;
 mod groups;
+mod open_calls;
 mod other_reads;
 mod people;
 mod reads;
@@ -55,6 +56,8 @@ pub struct Selection {
     text_fields: Vec<TextField>,
     /// Groups and conditions of the expression, in its order.
     plan: Option<Counted>,
+    /// By sample test, see [`Groups::excluded`].
+    excluded: Vec<Option<u64>>,
     /// Counts of heterozygous and homozygous samples, if the expression has them. The stored counts
     /// do not tell a sample with one copy on X from a heterozygous one.
     zygosity: Option<Counted>,
@@ -290,6 +293,7 @@ impl Selection {
             }
             let groups = names.groups;
             let plan = groups.plan(engine, filter.sample_tests())?;
+            let excluded = groups.excluded(filter.sample_tests())?;
             let without_coverage = groups.without_coverage(filter.sample_tests())?;
             let zygosity = filter.uses_hets_or_homs().then(|| groups.zygosity(engine));
             Ok(Self {
@@ -298,6 +302,7 @@ impl Selection {
                 filter,
                 zygosity: zygosity.transpose()?,
                 plan,
+                excluded,
                 without_coverage,
                 lists,
                 settled: OnceLock::new(),

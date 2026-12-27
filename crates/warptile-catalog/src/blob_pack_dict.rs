@@ -47,8 +47,8 @@ const SLOTS_PER_THREAD: usize = 8;
 pub const BLOB_DICT_HEADER_LEN: usize = 8;
 /// Hard upper bound (`1 MiB`) on a stored `.blob` pack Zstd dictionary.
 pub const MAX_BLOB_DICT_BYTES: u64 = 1024 * 1024;
-/// Hard upper bound (`256 MiB`) on a single decompressed `.warp` capsule payload.
-pub const MAX_CAPSULE_BYTES: u64 = 256 * 1024 * 1024;
+/// Dictionaries that a [`PackDictCache`] holds.
+const MAX_CACHED_DICTS: usize = 256;
 
 /// A trained dictionary at level 3 takes about 1.6 times the time of the whole import, and the files
 /// are between 3 % smaller and 5 % larger.
@@ -237,11 +237,12 @@ fn encode_v2_pack(
     })
 }
 
-/// The beginnings of two of the `slices` as their dictionary. It is made from nothing but them: a pack
+/// The beginnings of two of the `slices` as their dictionary. Those of erased subjects are empty. It is made from nothing but them: a pack
 /// without a subject must not have parts of their data.
 fn make_dict(slices: &[&[u8]]) -> Option<Vec<u8>> {
     let excerpt = |s: &&[u8]| s.get(..EXCERPT_BYTES).unwrap_or(s).to_vec();
-    let of_two = [slices.first()?, slices.get(slices.len() / 2)?].map(excerpt);
+    let slices: Vec<&&[u8]> = slices.iter().filter(|s| !s.is_empty()).collect();
+    let of_two = [slices.first()?, slices.get(slices.len() / 2)?].map(|s| excerpt(s));
     let dict = of_two.concat();
     (!dict.starts_with(&TRAINED_DICT_MAGIC)).then_some(dict)
 }
@@ -315,7 +316,8 @@ pub(crate) fn dict_block_range(slots: &[BlobSlotEntry]) -> Result<Option<Range<u
     Ok(Some(data_start..first.offset.0))
 }
 
-/// Decompresses a single v2 dictionary-compressed slot payload bounded by [`MAX_CAPSULE_BYTES`].
+/// Decompresses a single v2 dictionary-compressed slot payload to its declared length, which it may
+/// not exceed. Capsules of any length can be written, so that no other limit applies.
 pub(crate) fn decompress_slot_with_dict(
     stored_slot: &[u8],
     dict: &[u8],
@@ -323,11 +325,6 @@ pub(crate) fn decompress_slot_with_dict(
     let mut cur = WireCursor::new(stored_slot);
     let raw_len = cur.read_u32()?;
     let raw_len_u64 = u64::from(raw_len);
-    if raw_len_u64 > MAX_CAPSULE_BYTES {
-        return Err(CoreError::Codec(format!(
-            "blob capsule declared raw length {raw_len_u64} exceeds limit {MAX_CAPSULE_BYTES}"
-        )));
-    }
     let expected_usize = to_usize(raw_len_u64, "blob capsule raw length")?;
     let compressed = cur.read_slice(cur.remaining())?;
     let init_cap = compressed
@@ -338,17 +335,11 @@ pub(crate) fn decompress_slot_with_dict(
     let decoder = zstd::stream::read::Decoder::with_dictionary(compressed, dict).map_err(|e| {
         CoreError::Codec(format!("blob capsule zstd dict decoder init failed: {e}"))
     })?;
-    let take_limit = raw_len_u64.min(MAX_CAPSULE_BYTES).saturating_add(1);
-    let mut bounded = decoder.take(take_limit);
+    let mut bounded = decoder.take(raw_len_u64.saturating_add(1));
     let mut out = Vec::with_capacity(init_cap);
     bounded
         .read_to_end(&mut out)
         .map_err(|e| CoreError::Codec(format!("blob capsule zstd dict decompress failed: {e}")))?;
-    if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_CAPSULE_BYTES {
-        return Err(CoreError::Codec(format!(
-            "blob capsule decompressed payload exceeded limit {MAX_CAPSULE_BYTES}"
-        )));
-    }
     if out.len() != expected_usize {
         return Err(CoreError::Codec(format!(
             "blob capsule length mismatch: expected {expected_usize}, got {}",
@@ -375,6 +366,10 @@ impl PackDictCache {
 
     pub(crate) fn insert(&self, object_key: &str, dict: Arc<[u8]>) {
         if let Ok(mut guard) = self.entries.write() {
+            if guard.len() >= MAX_CACHED_DICTS {
+                // The name begins with the number of the pack, so that this is most often the oldest.
+                guard.pop_first();
+            }
             guard.insert(object_key.to_owned(), dict);
         }
     }

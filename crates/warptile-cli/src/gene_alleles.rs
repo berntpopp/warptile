@@ -200,13 +200,14 @@ fn selected_genes(
     for name in wanted {
         let genes = (0_u32..).zip(&layer.header.genes);
         let same = genes.filter(|(_, g)| g.symbol == *name || g.id == *name);
-        let before = out.len();
-        out.extend(same.map(|(i, _)| i));
-        if out.len() == before {
+        let mut same = same.map(|(i, _)| i).peekable();
+        if same.peek().is_none() {
             return Err(CoreError::NotFound(format!(
                 "gene {name:?} in the annotation"
             )));
         }
+        // It may be known already, by the same or its other name.
+        out.extend(same);
     }
     Ok(Some(out))
 }

@@ -26,7 +26,7 @@ pub(super) struct SampleFields {
     pub(super) laa: IntList,
     pub(super) lad: IntList,
     pub(super) lpl: IntList,
-    /// Whether `LAA`/`LAD`/`LPL` were given (including `LAA=.` on `0/0`).
+    /// Whether `LAA`/`LAD`/`LPL` have a value.
     pub(super) has_local_fields: bool,
     pub(super) m5mc: Option<u8>,
     pub(super) m5hmc: Option<u8>,

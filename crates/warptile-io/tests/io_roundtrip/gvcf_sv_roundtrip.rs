@@ -15,6 +15,28 @@ use warptile_io::{
     ingest_vcf_reader, ingest_vcf_str, ingest_vcf_str_collapsing, novel_assembly_record,
 };
 
+/// Trailing missing values can be left out. That a file has them must make no difference.
+#[test]
+fn a_missing_laa_does_not_make_ad_inexact() {
+    let depth = |sample: &str| {
+        let vcf = format!(
+            "##fileformat=VCFv4.5\n##contig=<ID=chr1,length=1000>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+             ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"a\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n\
+             ##FORMAT=<ID=LAA,Number=.,Type=Integer,Description=\"l\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+             chr1\t100\t.\tA\tC\t.\tPASS\t.\tGT:AD:DP:LAA\t{sample}\n"
+        );
+        let (mut headers, mut contigs) = (HeaderTemplateStore::new(), ContigRegistry::new());
+        let options = VcfIngestOptions::default();
+        let callsets = ingest_vcf_str(&vcf, &options, &mut headers, &mut contigs, None).unwrap();
+        callsets[0].data.records[0].alt_depth
+    };
+    assert_eq!(depth("0/1:5,15:20"), Some(15));
+    assert_eq!(depth("0/1:5,15:20:."), Some(15));
+}
+
 #[test]
 fn gvcf_colisted_non_ref_and_haploid_pl_and_laa_dot_roundtrip() {
     let gvcf = "\

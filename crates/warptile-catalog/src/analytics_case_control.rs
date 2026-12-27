@@ -87,7 +87,7 @@ pub(crate) struct CaseControlModel {
     /// The other traits. Those with the same subjects share the list of dosages.
     pub(crate) alike: Vec<Vec<usize>>,
     pub(crate) constant_covariates: Vec<Vec<String>>,
-    /// Never approximate Firth's test.
+    /// Firth's test visits every subject and is never approximated.
     pub(crate) exact: bool,
 }
 

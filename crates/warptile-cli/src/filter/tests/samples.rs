@@ -447,3 +447,46 @@ fn numbers_of_a_group() {
     assert_eq!(filter.sample_tests().len(), 1);
     assert!(filter.sample_tests()[0].alleles);
 }
+
+/// Whatever genotypes the samples outside of a group have, the bounds must admit the truth.
+#[test]
+fn counts_of_all_samples_bound_those_of_a_group() {
+    let mut decided = 0;
+    for text in [
+        "af(everyone) >= 0.2",
+        "af(everyone) < 0.5",
+        "af(everyone) == 0.25",
+        "ac(everyone) >= 3",
+        "an(everyone) != 4",
+        "not (an(everyone) <= 6)",
+    ] {
+        let filter = compile(text);
+        for (excluded, an) in (0..4_u64).flat_map(|e| (0..9_u64).map(move |an| (e, an))) {
+            for ac in 0..=an {
+                let mut site = Site::new();
+                site.bounds = Some(AlleleBounds::without(excluded, ac, an));
+                let possible = filter.evaluate(&site, None, None);
+                decided += u32::from(possible.is_decided());
+                // The others have at most two alleles each.
+                for (other_an, other_ac) in
+                    (0..=an.min(2 * excluded)).flat_map(|n| (0..=n).map(move |a| (n, a)))
+                {
+                    if other_ac > ac || ac - other_ac > an - other_an {
+                        continue;
+                    }
+                    let counts = [SampleCount {
+                        alleles: AlleleTally {
+                            ac: u32::try_from(ac - other_ac).unwrap(),
+                            an: u32::try_from(an - other_an).unwrap(),
+                            hwe: [0; 3],
+                        },
+                        ..SampleCount::default()
+                    }];
+                    let truth = filter.evaluate(&site, None, Some(&counts));
+                    assert!(possible.contains(truth), "{text} {excluded} {ac}/{an}");
+                }
+            }
+        }
+    }
+    assert!(decided > 300, "{decided}");
+}

@@ -175,7 +175,7 @@ pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
 };
-pub use call_filter::{CallFilter, RejectedCalls, UndecidedCall};
+pub use call_filter::{CallConditions, CallFilter, RejectedCall, RejectedCalls, UndecidedCall};
 pub use callset_table::{CallsetRange, CallsetTable};
 pub use carriers::{Carrier, CarrierPlanes, Carriers};
 pub use catalog_meta::CatalogMetaChange;

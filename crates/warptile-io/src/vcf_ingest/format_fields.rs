@@ -234,11 +234,10 @@ pub(super) fn parse_values<'a>(
     let mut out = SampleFields::default();
     for (idx, kind) in fmt.kinds.iter().enumerate() {
         let Some(value) = value_of(idx) else { break };
-        let is_local = matches!(kind, Field::Laa | Field::Lad | Field::Lpl);
-        out.has_local_fields |= is_local;
         if value.is_missing() {
             continue;
         }
+        out.has_local_fields |= matches!(kind, Field::Laa | Field::Lad | Field::Lpl);
         let is_set = match &value {
             Value::Text(text) => {
                 apply_sample_subfield(&mut out, kind, text, notes)?;

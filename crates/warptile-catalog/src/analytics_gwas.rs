@@ -122,10 +122,11 @@ impl GwasPlan {
         }
     }
 
-    /// Uses the exact form of Firth's test for every allele that needs it, instead of the approximate
-    /// one of [`CaseControlTest::ApproximateFirth`](crate::CaseControlTest::ApproximateFirth).
+    /// Firth's test visits every subject for every allele that needs it. Otherwise the subjects without a
+    /// rare allele are an expansion of their likelihood, and
+    /// [`CaseControlTest::ApproximateFirth`](crate::CaseControlTest::ApproximateFirth) is used.
     pub fn require_exact_firth(&mut self) {
-        if let Model::CaseControl(model) = &mut self.model {
+        if let Model::CaseControl(model) | Model::Related(model) = &mut self.model {
             model.exact = true;
         }
     }
