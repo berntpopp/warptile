@@ -34,6 +34,9 @@ impl HaplotypeOrder {
         for subject in first {
             set_bit(&mut written_first, (*subject).into());
         }
+        if let Some(first) = site.known_first {
+            first.word_range_to_bitset(0, &mut written_first);
+        }
         site.carriers.word_range_to_bitset(0, &mut two);
         site.hom_alt.word_range_to_bitset(0, &mut one);
         for ((one, two), first) in one.iter_mut().zip(&mut two).zip(&written_first) {
@@ -46,7 +49,7 @@ impl HaplotypeOrder {
         copy_bits(&two, 0, &mut self.alleles, subjects, subjects);
     }
 
-    /// [`Self::code_site`] for writers. `first` are heterozygotes of the site.
+    /// [`Self::code_site`] where all haplotypes are known. `first` are heterozygotes of the site.
     pub(super) fn write_dense(
         &mut self,
         site: &SiteCalls<'_>,

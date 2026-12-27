@@ -105,9 +105,9 @@ pub use section::{
 pub use section_phase::SectionPhase;
 pub use somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
 pub use supertile::{
-    AlleleSoaIndex, FLAG_HETEROPLASMY, FLAG_OWN_CALLS, FLAG_PHASE, FLAG_SECTION_SUBTOC,
-    FLAG_SOMATIC, FLAG_STAR_PLOIDY, LocusQuery, PlaneCensus, SectionDirEntry, SuperTile,
-    SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
+    AlleleSoaIndex, FLAG_HAPLOTYPES, FLAG_HETEROPLASMY, FLAG_OWN_CALLS, FLAG_PHASE,
+    FLAG_SECTION_SUBTOC, FLAG_SOMATIC, FLAG_STAR_PLOIDY, LocusQuery, PlaneCensus, SectionDirEntry,
+    SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
 };
 pub use supertile_locus::{LocusSectionSlice, PloidyEntry, SitePosting};
 pub use supertile_view::SuperTileView;

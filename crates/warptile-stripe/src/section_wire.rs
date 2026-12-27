@@ -13,7 +13,9 @@ use warptile_core::{
 
 use crate::bitset::StripeBitset;
 use crate::callability::{CallabilityPlane, decode_lazy_callability_at};
-use crate::planes::{decode_sites, encode_sites, lookup_site_carriers_in_wire};
+use crate::planes::{
+    DecodedHaplotypes, Haplotypes, decode_sites, encode_sites, lookup_site_carriers_in_wire,
+};
 use crate::ploidy_wire::{PloidyItem, add_own_record, read_ploidy, write_ploidy};
 use crate::section::{
     HeteroplasmyEntry, ModalitySection, SparseSectionScratch, StarEntry, TargetedResolution,
@@ -75,6 +77,8 @@ impl ModalitySection {
 
         let subtoc_len = crate::range_read::SECTION_SUBTOC_LEN;
         let callability_off = len_u32(subtoc_len + body.len(), "WSEC callability_off")?;
+        let none = Bitmap::new();
+        let haplotypes = self.haplotypes(&none);
         // The parts of a large section take about equally long. They are independent of each other.
         let (callability, (sites, phase)) = rayon::join(
             || {
@@ -85,12 +89,12 @@ impl ModalitySection {
                 rayon::join(
                     || {
                         let mut part = WireWriter::new();
-                        encode_sites(&self.sites, self.callability.active(), &mut part)
-                            .map(|()| part)
+                        let active = self.callability.active();
+                        encode_sites(&self.sites, active, &haplotypes, &mut part).map(|()| part)
                     },
                     || {
                         let mut part = WireWriter::new();
-                        self.encode_phase(&mut part).map(|()| part)
+                        self.encode_phase(&haplotypes, &mut part).map(|()| part)
                     },
                 )
             },
@@ -164,7 +168,8 @@ impl ModalitySection {
         self.callability.encode_into(w)?;
 
         let mut sites_w = WireWriter::new();
-        encode_sites(&self.sites, self.callability.active(), &mut sites_w)?;
+        let active = self.callability.active();
+        encode_sites(&self.sites, active, &Haplotypes::new(), &mut sites_w)?;
         w.write_bytes_u32(sites_w.as_slice())?;
 
         let sdp_bytes = self.spanning_deletions.encode_wire()?;
@@ -346,6 +351,7 @@ impl ModalitySection {
         with_heteroplasmy: bool,
     ) -> Result<Self, CoreError> {
         Self::decode_with_alleles(cur, with_heteroplasmy, None, |_| None)
+            .map(|(section, _)| section)
     }
 
     pub(crate) fn decode_with_alleles<F>(
@@ -353,7 +359,7 @@ impl ModalitySection {
         with_heteroplasmy: bool,
         part: Option<&SectionPart<'_>>,
         resolve_allele: F,
-    ) -> Result<Self, CoreError>
+    ) -> Result<(Self, DecodedHaplotypes), CoreError>
     where
         F: FnMut(u32) -> Option<(AlleleUid, u32)>,
     {
@@ -386,7 +392,8 @@ impl ModalitySection {
         section.targeted = targeted;
 
         let mut sites_cur = WireCursor::new(cur.read_bytes_u32()?);
-        section.sites = decode_sites(&mut sites_cur, part.and_then(|p| p.alleles))?;
+        let (sites, haplotypes) = decode_sites(&mut sites_cur, part.and_then(|p| p.alleles))?;
+        section.sites = sites;
         expect_eof(&sites_cur, "ModalitySection sites")?;
 
         let sdp_raw = cur.read_bytes_u32()?;
@@ -425,7 +432,7 @@ impl ModalitySection {
                 });
             }
         }
-        Ok(section)
+        Ok((section, haplotypes))
     }
 }
 

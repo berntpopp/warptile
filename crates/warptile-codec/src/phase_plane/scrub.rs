@@ -78,6 +78,7 @@ impl StoredPhase {
                 carriers,
                 hom_alt,
                 phased,
+                first: None,
             })
             .collect();
         *self = Self::parse(&plane.encode_wire(&sites)?)?;

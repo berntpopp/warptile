@@ -8,6 +8,8 @@
 //!   `32`-site `WCMP` block and `< 32 KiB` `RareMiniBlock`, preserving single-block `GetRange`
 //!   partial reads and 100% backward compatibility with legacy uncompressed `WSTP` tiles.
 
+use std::collections::BTreeMap;
+
 use croaring::Bitmap;
 use rayon::prelude::*;
 use warptile_codec::{
@@ -25,6 +27,12 @@ pub(crate) use crate::planes_wire_dir::{
     parse_wstp_split_dir_prefix, split_dir_header_len,
 };
 use crate::wirefmt::{len_u32, to_usize};
+
+/// Carriers of one copy who have it on the first haplotype, by allele, for the sites that are stored
+/// with haplotypes.
+pub(crate) type Haplotypes<'a> = BTreeMap<u32, &'a Bitmap>;
+/// [`Haplotypes`] of the decoded blocks.
+pub(crate) type DecodedHaplotypes = BTreeMap<u32, Bitmap>;
 
 /// Blocks of rare alleles that a thread encodes at least.
 const MIN_BLOCKS_PER_TASK: usize = 16;
@@ -127,10 +135,12 @@ fn store_block(raw: Vec<u8>, use_zstd: bool) -> Result<Vec<u8>, CoreError> {
 /// and [`RareMiniBlock`] (`< 32 KiB` mini-blocks), each independently Zstd-3 compressed.
 ///
 /// Sections decoded from a tile with the legacy `GQ` scale are written back without
-/// `FLAG_BLOCK_ZSTD`, which keeps their `GQ` values exact.
+/// `FLAG_BLOCK_ZSTD`, which keeps their `GQ` values exact. Blocks whose sites are in `haplotypes` store
+/// those.
 pub(crate) fn encode_sites(
     sites: &[SitePlane],
     active: &Bitmap,
+    haplotypes: &Haplotypes<'_>,
     w: &mut WireWriter,
 ) -> Result<(), CoreError> {
     let is_ascending = sites
@@ -167,6 +177,7 @@ pub(crate) fn encode_sites(
                 hom_alt: site.hom_alt(),
                 phased: site.phased(),
                 pass: site.pass(),
+                first: haplotypes.get(&site.allele_idx()).copied(),
             }),
         }
     }
@@ -265,11 +276,12 @@ fn has_any(wanted: Option<&[u32]>, first: u32, last: u32) -> bool {
 pub(crate) fn decode_sites(
     cur: &mut WireCursor<'_>,
     only: Option<&[u32]>,
-) -> Result<Vec<SitePlane>, CoreError> {
+) -> Result<(Vec<SitePlane>, DecodedHaplotypes), CoreError> {
     let wstp_bytes = cur.read_slice(cur.remaining())?;
     let parsed = parse_wstp_full(wstp_bytes)?;
     let only = only.filter(|_| parsed.can_leave_out_blocks());
     let mut planes: Vec<SitePlane> = Vec::new();
+    let mut haplotypes = DecodedHaplotypes::new();
     for &idx in &parsed.empty_idxs {
         let plane = SitePlane::new(
             idx,
@@ -298,13 +310,16 @@ pub(crate) fn decode_sites(
         }
         let block_slice = slice_block(common_payload, off, len, "common block")?;
         check_zstd_allowed(block_slice, parsed.block_zstd)?;
-        let (_, sites, _) = CommonPlaneBlock::decode_sites(block_slice)?;
+        let (_, mut sites, _) = CommonPlaneBlock::decode_sites(block_slice)?;
         if sites.first().map(DecodedCommonSite::site_key) != Some(first)
             || sites.last().map(DecodedCommonSite::site_key) != Some(last)
         {
             return Err(CoreError::Codec(
                 "common block key bounds mismatch".to_owned(),
             ));
+        }
+        for site in &mut sites {
+            haplotypes.extend(site.take_first().map(|first| (site.site_key(), first)));
         }
         planes.extend(sites.into_iter().map(SitePlane::from_decoded));
     }
@@ -345,7 +360,7 @@ pub(crate) fn decode_sites(
         return Err(CoreError::Codec("duplicate site plane".to_owned()));
     }
     let Some(order) = parsed.explicit_order.filter(|_| only.is_none()) else {
-        return Ok(planes);
+        return Ok((planes, haplotypes));
     };
     if order.len() != planes.len() {
         return Err(CoreError::Codec("site order length mismatch".to_owned()));
@@ -358,7 +373,7 @@ pub(crate) fn decode_sites(
     };
     let missing = || CoreError::Codec("site order references missing site".to_owned());
     let sites = order.into_iter().map(|idx| take(idx).ok_or_else(missing));
-    sites.collect()
+    Ok((sites.collect::<Result<_, _>>()?, haplotypes))
 }
 
 /// Zero-copy point lookup of `allele_idx` inside a `WSTP` payload, populating `(het_out, hom_out)`

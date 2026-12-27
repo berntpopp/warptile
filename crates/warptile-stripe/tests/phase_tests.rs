@@ -10,8 +10,8 @@ use warptile_core::{
     LocalSubjectId, LocusAnchor, ModalitySlot, SubjectStripeId, SuperTileId, WindowId,
 };
 use warptile_stripe::{
-    CallabilityPlane, ComplementBsiBuilder, FLAG_PHASE, ModalitySection, SectionPhase, SitePlane,
-    SuperTile, SuperTileBuilder, SuperTileHeader, SuperTileView,
+    CallabilityPlane, ComplementBsiBuilder, FLAG_HAPLOTYPES, FLAG_PHASE, ModalitySection,
+    SectionPhase, SitePlane, SuperTile, SuperTileBuilder, SuperTileHeader, SuperTileView,
 };
 
 const SLOT: ModalitySlot = ModalitySlot::SrsWgs;
@@ -261,5 +261,74 @@ fn a_section_decoded_at_some_positions_equals_the_whole_there() {
         }
         let outside = view.decode_section_at(STRIPE, SLOT, &[65_536], true);
         outside.unwrap_err();
+    }
+}
+
+/// Common sites of a mostly phased tile are stored as haplotypes, of a mostly unphased one as carriers.
+#[test]
+fn phased_common_sites_are_stored_as_haplotypes() {
+    for (unphased_in, is_stored) in [(20_u32, true), (1, false)] {
+        let window = WindowId::from_linear_pos(ContigId(1), 10).0;
+        let id = SuperTileId::from_window_and_stripe(window, STRIPE);
+        let mut builder = SuperTileBuilder::new(id);
+        let active = Bitmap::from_range(0..2_000);
+        let bsi = ComplementBsiBuilder::new(window, &AssayScope::FullGenome, active).unwrap();
+        let callability = CallabilityPlane::from_bsi(window, bsi.build().unwrap());
+        let mut section = ModalitySection::new(STRIPE, SLOT, callability);
+        let mut rng = fastrand::Rng::with_seed(4);
+        let mut first = BTreeMap::new();
+        let mut positions = Vec::new();
+        for nth in 0..90 {
+            let pos = 10 + 7 * nth;
+            let idx = builder.add_allele(uid(pos), pos).unwrap();
+            // Every fifth site is rare.
+            let share = if nth % 5 == 0 { 0.02 } else { 0.4 };
+            let sets: [Bitmap; 2] =
+                std::array::from_fn(|_| (0..2_000).filter(|_| rng.f64() < share).collect());
+            let [a, b] = sets;
+            let carriers = a.or(&b);
+            let phased = carriers.iter().filter(|_| rng.u32(0..unphased_in) != 0);
+            let phased = phased.collect();
+            let pass = carriers.clone();
+            first.insert(idx, a.andnot(&b));
+            let site = SitePlane::new(idx, carriers, a.and(&b), phased, pass, vec![]);
+            section.sites.push(site.unwrap());
+            positions.push(pos);
+        }
+        let section = section.with_phase(PhasePlane {
+            first,
+            star_first: BTreeMap::new(),
+            runs: vec![],
+        });
+        builder
+            .add_section(section, &AssayScope::FullGenome)
+            .unwrap();
+        let mut tile = builder.build().unwrap();
+        let bytes = tile.encode_wire().unwrap();
+        let flags = SuperTileHeader::decode(&bytes).unwrap().flags;
+        assert_eq!(flags & FLAG_HAPLOTYPES != 0, is_stored);
+        assert_eq!(SuperTile::decode_wire(&bytes).unwrap(), tile);
+
+        let view = SuperTileView::open(bytes.clone()).unwrap();
+        for pos in positions {
+            let part = view.decode_section_at(STRIPE, SLOT, &[pos], true);
+            let part = part.unwrap().unwrap();
+            let all = tile.sections().next().unwrap();
+            for (idx, _) in view.alleles_at_pos(pos).unwrap() {
+                assert_eq!(part.site(idx), all.site(idx));
+                let first = |s: &ModalitySection| {
+                    s.phase.plane().unwrap().unwrap().first.get(&idx).cloned()
+                };
+                assert_eq!(first(&part), first(all));
+            }
+        }
+
+        // Removed without decoding the phase first, and with it.
+        let removed: Bitmap = (0..2_000).step_by(7).collect();
+        let mut stored = SuperTile::decode_for_rewrite(&bytes).unwrap();
+        assert_eq!(stored.encode_wire().unwrap(), bytes);
+        stored.scrub_subjects(&removed).unwrap();
+        tile.scrub_subjects(&removed).unwrap();
+        assert!(stored.encode_wire().unwrap() == tile.encode_wire().unwrap());
     }
 }

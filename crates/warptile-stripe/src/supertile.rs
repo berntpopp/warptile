@@ -46,6 +46,8 @@ pub const FLAG_STAR_PLOIDY: u16 = 1 << 4;
 /// Header flag: the ploidy list of some germline sections also has subjects whose call on the record
 /// of an allele is less complete than their call at its position.
 pub const FLAG_OWN_CALLS: u16 = 1 << 5;
+/// Header flag: some blocks of common sites store haplotypes, which the phase block leaves out.
+pub const FLAG_HAPLOTYPES: u16 = 1 << 6;
 
 pub(crate) const TOC_TAG: [u8; 4] = *b"WTOC";
 pub(crate) const TOC_WIRE_LEN: usize = 32;
@@ -129,7 +131,8 @@ impl SuperTileHeader {
                 | FLAG_SECTION_SUBTOC
                 | FLAG_PHASE
                 | FLAG_STAR_PLOIDY
-                | FLAG_OWN_CALLS)
+                | FLAG_OWN_CALLS
+                | FLAG_HAPLOTYPES)
             != 0
         {
             return Err(CoreError::Codec(format!(
@@ -409,6 +412,11 @@ impl SuperTile {
         }
         if self.sections.values().any(|s| !s.own_calls.is_empty()) {
             flags |= FLAG_OWN_CALLS;
+        }
+        let none = croaring::Bitmap::new();
+        let mut sections = self.sections.values();
+        if sections.any(|s| !s.haplotypes(&none).is_empty()) {
+            flags |= FLAG_HAPLOTYPES;
         }
         let overflow = |context| CoreError::IntegerOverflow { context };
         Ok(SuperTileHeader {

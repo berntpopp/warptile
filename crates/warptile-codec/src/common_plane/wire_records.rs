@@ -9,6 +9,7 @@ use croaring::Bitmap;
 use warptile_core::CoreError;
 use warptile_core::wire::WireCursor;
 
+use super::haplotypes::decode_site;
 use super::pbwt::{PbwtState, decode_pbwt_runs};
 use super::subset::{
     SUBSET_DEFICIT, SUBSET_DIRECT, SUBSET_EMPTY, SUBSET_FULL, SUBSET_RANK_BITS,
@@ -165,6 +166,14 @@ fn decode_site_carriers(
     pbwt: &mut Option<(PbwtState, usize)>,
 ) -> Result<(CommonCarriersWire, Option<HomAltWire>, usize), CoreError> {
     match encoding {
+        PostingEncoding::Haplotypes => {
+            let site = decode_site(payload, universe, records.len(), pbwt)?;
+            let carriers = bitmap_from_words(&site.carriers);
+            ensure_subject_bound(&carriers, universe)?;
+            let k = usize::try_from(carriers.cardinality()).unwrap_or(0);
+            let hom_alt = HomAltWire::Direct(bitmap_from_words(&site.hom_alt));
+            Ok((CommonCarriersWire::Bitmap(carriers), Some(hom_alt), k))
+        }
         PostingEncoding::Roaring => {
             let bm = bitmap_from_portable(payload)?;
             ensure_subject_bound(&bm, universe)?;

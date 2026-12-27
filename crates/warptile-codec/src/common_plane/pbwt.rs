@@ -96,6 +96,7 @@ impl RunCounter {
 
 /// Copies `from` to both `zeros` and `ones`, starting in each behind those before it that belong there,
 /// and returns how many belong to `ones`. What is behind the last of each part is overwritten too.
+/// `mask` gets a bit for each value that belongs to `ones`.
 ///
 /// The values follow no pattern, so that this does not branch on them.
 #[inline(always)]
@@ -108,10 +109,13 @@ fn split<const N: usize>(
     zeros: &mut [u32; N],
     ones: &mut [u32; N],
     is_one: impl Fn(u32) -> bool,
+    mask: &mut u64,
 ) -> usize {
     let (mut zero, mut one) = (0_usize, 0_usize);
-    for col in from {
-        let bit = usize::from(is_one(col));
+    for (at, col) in from.into_iter().enumerate() {
+        let is_one = is_one(col);
+        *mask |= u64::from(is_one) << at;
+        let bit = usize::from(is_one);
         if let Some(slot) = ones.get_mut(one % N) {
             *slot = col;
         }
@@ -122,6 +126,26 @@ fn split<const N: usize>(
         zero = zero.wrapping_add(1 - bit);
     }
     one
+}
+
+#[inline]
+fn is_one(bits: &[u64; HAPLOTYPE_WORDS], col: u32) -> bool {
+    let word = usize::try_from(col / 64).unwrap_or(0) % HAPLOTYPE_WORDS;
+    bits.get(word)
+        .is_some_and(|word| (word >> (col % 64)) & 1 == 1)
+}
+
+/// The bits of `all` that belong to first haplotypes, moved together, and their number. The values
+/// follow no pattern, so that this does not branch on them.
+#[inline]
+fn of_first(cols: &[u32], all: u64, universe: u32) -> (u64, u32) {
+    let (mut of_first, mut count) = (0_u64, 0_u32);
+    for (at, &col) in (0_u32..).zip(cols) {
+        let is_first = u32::from(col < universe);
+        of_first |= ((all >> at) & u64::from(is_first)) << count;
+        count += is_first;
+    }
+    (of_first, count)
 }
 
 /// `2W` (`2 × universe`, up to `131,072`) haplotype positional prefix order for PBWT RLE.
@@ -179,26 +203,86 @@ impl PbwtState {
         carriers: &Bitmap,
         hom_alt: &Bitmap,
     ) -> (Vec<u32>, Vec<u32>) {
-        const STEP: usize = 32;
         self.load_site(carriers, hom_alt);
-        let mut runs_1w = RunCounter::new(64);
-        let mut runs_2w = RunCounter::new(128);
-        for cols in self.perm.chunks(STEP) {
-            // Bits and first haplotypes come in no predictable order, so this does not branch on
-            // them.
-            let (mut all, mut of_first, mut count) = (0_u64, 0_u64, 0_u32);
-            for (at, &col) in (0_u32..).zip(cols) {
-                let bit = u64::from(get_word_bit(&self.bits, col));
-                let is_first = u32::from(col < self.universe);
-                all |= bit << at;
-                of_first |= (bit & u64::from(is_first)) << count;
-                count += is_first;
-            }
-            runs_2w.push(all, u32::try_from(cols.len()).unwrap_or(0));
-            runs_1w.push(of_first, count);
+        self.move_with_runs::<true>()
+    }
+
+    /// Runs of the haplotypes that carry the allele, which are the first ones of `first` and `hom_alt`
+    /// and the second ones of the other `carriers` and `hom_alt`. Advances the permutation.
+    pub(super) fn haplotype_runs_and_advance(
+        &mut self,
+        carriers: &Bitmap,
+        hom_alt: &Bitmap,
+        first: &Bitmap,
+    ) -> Vec<u32> {
+        let mut only_first = vec![0_u64; self.subject_words()];
+        first.word_range_to_bitset(0, &mut only_first);
+        self.load_site(hom_alt, carriers);
+        let (ones, twos) = self.planes_mut();
+        for ((one, two), first) in ones.iter_mut().zip(twos).zip(&only_first) {
+            *one |= first;
+            *two &= !first;
         }
-        self.move_carriers();
+        self.move_with_runs::<false>().1
+    }
+
+    /// [`Self::move_carriers`] with the runs of all haplotypes, and those of the first ones if
+    /// `FIRST`. One pass reads the permutation from memory only once.
+    fn move_with_runs<const FIRST: bool>(&mut self) -> (Vec<u32>, Vec<u32>) {
+        const STEP: usize = 32;
+        let mut runs_1w = RunCounter::new(if FIRST { 64 } else { 0 });
+        let mut runs_2w = RunCounter::new(128);
+        let universe = self.universe;
+        let Some(bits) = self.bits.first_chunk::<HAPLOTYPE_WORDS>() else {
+            return (Vec::new(), Vec::new());
+        };
+        let (mut read, mut zeros, mut ones) = (0_usize, 0_usize, 0_usize);
+        while let Some(&from) = self.perm.get(read..).and_then(<[u32]>::first_chunk::<STEP>) {
+            // As in `move_carriers`, nothing is overwritten before it is read.
+            let to = self.perm.get_mut(zeros..);
+            let to = to.and_then(<[u32]>::first_chunk_mut::<STEP>);
+            let tail = self.ones_scratch.get_mut(ones..);
+            let tail = tail.and_then(<[u32]>::first_chunk_mut::<STEP>);
+            let (Some(to), Some(tail)) = (to, tail) else {
+                break;
+            };
+            let mut all = 0_u64;
+            let more = split(from, to, tail, |col| is_one(bits, col), &mut all);
+            runs_2w.push(all, 32);
+            if FIRST {
+                let (of_first, count) = of_first(&from, all, universe);
+                runs_1w.push(of_first, count);
+            }
+            read += STEP;
+            ones += more;
+            zeros += STEP - more;
+        }
+        while let Some(&col) = self.perm.get(read) {
+            let bit = is_one(bits, col);
+            if let Some(dst) = self.ones_scratch.get_mut(ones) {
+                *dst = col;
+            }
+            if let Some(dst) = self.perm.get_mut(zeros) {
+                *dst = col;
+            }
+            runs_2w.push(u64::from(bit), 1);
+            if FIRST && col < universe {
+                runs_1w.push(u64::from(bit), 1);
+            }
+            read += 1;
+            ones += usize::from(bit);
+            zeros += usize::from(!bit);
+        }
+        self.append_ones(zeros, ones);
         (runs_1w.finish(), runs_2w.finish())
+    }
+
+    fn append_ones(&mut self, zeros: usize, ones: usize) {
+        if let (Some(tail), Some(ones)) =
+            (self.perm.get_mut(zeros..), self.ones_scratch.get(..ones))
+        {
+            tail.copy_from_slice(ones);
+        }
     }
 
     pub(super) fn advance(&mut self, carriers: &Bitmap, hom_alt: &Bitmap) {
@@ -223,11 +307,6 @@ impl PbwtState {
         let Some(bits) = self.bits.first_chunk::<HAPLOTYPE_WORDS>() else {
             return;
         };
-        let is_one = |col: u32| {
-            let word = usize::try_from(col / 64).unwrap_or(0) % HAPLOTYPE_WORDS;
-            bits.get(word)
-                .is_some_and(|word| (word >> (col % 64)) & 1 == 1)
-        };
         let (mut read, mut zeros, mut ones) = (0_usize, 0_usize, 0_usize);
         while let Some(&from) = self.perm.get(read..).and_then(<[u32]>::first_chunk::<STEP>) {
             // `zeros` is never ahead of `read`, so this overwrites only what has been read.
@@ -238,13 +317,13 @@ impl PbwtState {
             let (Some(to), Some(tail)) = (to, tail) else {
                 break;
             };
-            let more = split(from, to, tail, is_one);
+            let more = split(from, to, tail, |col| is_one(bits, col), &mut 0);
             read += STEP;
             ones += more;
             zeros += STEP - more;
         }
         while let Some(&col) = self.perm.get(read) {
-            let bit = is_one(col);
+            let bit = is_one(bits, col);
             if let Some(dst) = self.ones_scratch.get_mut(ones) {
                 *dst = col;
             }
@@ -255,16 +334,27 @@ impl PbwtState {
             ones += usize::from(bit);
             zeros += usize::from(!bit);
         }
-        if let (Some(tail), Some(ones)) =
-            (self.perm.get_mut(zeros..), self.ones_scratch.get(..ones))
-        {
-            tail.copy_from_slice(ones);
-        }
+        self.append_ones(zeros, ones);
     }
 
     /// Decodes `(carriers, hom_alt)` from the alternating runs of a site and advances the
     /// permutation past that site, so [`Self::advance`] must not be called for it.
     pub(super) fn decode_2w_and_advance(
+        &mut self,
+        runs: &[u32],
+    ) -> Result<(Words, Words), CoreError> {
+        let (carriers, hom_alt) = self.decode_planes_and_advance(runs)?;
+        if hom_alt.iter().zip(&carriers).any(|(&h, &c)| (h & !c) != 0) {
+            return Err(codec_err(
+                "HOM_ALT haplotype plane in 2W PBWT is not a subset of carriers",
+            ));
+        }
+        Ok((carriers, hom_alt))
+    }
+
+    /// Decodes the subjects whose first and whose second haplotypes are in the runs, and advances the
+    /// permutation past the site.
+    pub(super) fn decode_planes_and_advance(
         &mut self,
         runs: &[u32],
     ) -> Result<(Words, Words), CoreError> {
@@ -294,18 +384,9 @@ impl PbwtState {
         if start != self.perm.len() {
             return Err(codec_err("2W PBWT runs do not cover haplotype universe"));
         }
-        if let (Some(tail), Some(moved)) =
-            (self.perm.get_mut(zeros..), self.ones_scratch.get(..ones))
-        {
-            tail.copy_from_slice(moved);
-        }
-        let (carriers, hom_alt) = self.planes_mut();
-        if hom_alt.iter().zip(&*carriers).any(|(&h, &c)| (h & !c) != 0) {
-            return Err(codec_err(
-                "HOM_ALT haplotype plane in 2W PBWT is not a subset of carriers",
-            ));
-        }
-        Ok((Words::from(&*carriers), Words::from(&*hom_alt)))
+        self.append_ones(zeros, ones);
+        let (first, second) = self.planes_mut();
+        Ok((Words::from(&*first), Words::from(&*second)))
     }
 
     pub(super) fn decode_1w(&mut self, runs: &[u32]) -> Result<Words, CoreError> {
@@ -317,7 +398,7 @@ impl PbwtState {
         for &chunk in chunks {
             let to = self.ones_scratch.get_mut(count..);
             if let Some(to) = to.and_then(<[u32]>::first_chunk_mut::<STEP>) {
-                count += split(chunk, &mut [0; STEP], to, is_first);
+                count += split(chunk, &mut [0; STEP], to, is_first, &mut 0);
             }
         }
         for &col in rest.iter().filter(|col| is_first(**col)) {

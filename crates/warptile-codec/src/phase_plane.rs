@@ -103,6 +103,20 @@ pub struct PhaseSiteRef<'a> {
     pub hom_alt: &'a Bitmap,
     /// Carriers with a phased genotype.
     pub phased: &'a Bitmap,
+    /// Carriers of one copy who have it on the first haplotype, if they are stored with the genotypes.
+    /// The plane then leaves the site out.
+    pub first: Option<&'a Bitmap>,
+}
+
+impl PhaseSiteRef<'_> {
+    /// Heterozygotes whose order bits the plane has.
+    fn coded(&self) -> Bitmap {
+        if self.first.is_some() {
+            Bitmap::new()
+        } else {
+            self.phased.andnot(self.hom_alt)
+        }
+    }
 }
 
 /// Phase and allele order of one section; see the module documentation.
@@ -145,7 +159,7 @@ impl PhasePlane {
         if known.count() != self.first.len() {
             return Err(codec_err("haplotype order of an unknown allele"));
         }
-        let phased_hets = sites.par_iter().map(|s| s.phased.andnot(s.hom_alt));
+        let phased_hets = sites.par_iter().map(PhaseSiteRef::coded);
         let phased_hets: Vec<Bitmap> = phased_hets.collect();
         let known = sites
             .par_iter()
@@ -154,6 +168,11 @@ impl PhasePlane {
                 let Some(set) = self.first.get(&site.site_key) else {
                     return Ok((Vec::new(), None));
                 };
+                if site.first.is_some() {
+                    let is_same = site.first == Some(set);
+                    let differ = || codec_err("haplotypes differ from those of the genotypes");
+                    return is_same.then(|| (Vec::new(), None)).ok_or_else(differ);
+                }
                 if !is_subset_plane(set, &site.carriers.andnot(site.hom_alt)) {
                     return Err(codec_err(format!(
                         "haplotype order of allele {} covers other subjects than its carriers",
@@ -165,10 +184,15 @@ impl PhasePlane {
                 Ok((first, Some(rest).filter(|rest| !rest.is_empty())))
             });
         let known: Vec<(Vec<u16>, Option<Bitmap>)> = known.collect::<Result<_, _>>()?;
-        let mut ordered = Vec::with_capacity(sites.len());
+        // Sites behind the last order bits need not sort the haplotypes.
+        let coded = phased_hets.iter().rposition(|set| !set.is_empty());
+        let coded = coded.map_or(0, |last| last + 1);
+        let mut ordered = Vec::with_capacity(coded);
         for ((site, phased_het), (first, rest)) in sites.iter().zip(&phased_hets).zip(known) {
             unphased.extend(rest.map(|rest| (site.site_key, rest)));
-            ordered.push((site_calls(site, phased_het), first));
+            if ordered.len() < coded {
+                ordered.push((site_calls(site, phased_het), first));
+            }
         }
         let order_bits = encode_order(ordered, subjects)?;
         encode_block(&self.runs, &unphased, &self.star_first, &order_bits)
@@ -203,10 +227,19 @@ impl PhasePlane {
         let mut coder = Coder::Read(Decoder::new(order_bits));
         let mut first = BTreeMap::new();
         let wanted = sites.partition_point(|site| site.site_key <= last);
-        for site in sites.iter().take(wanted) {
-            let phased_het = site.phased.andnot(site.hom_alt);
+        let coded: Vec<Bitmap> = sites.iter().take(wanted).map(PhaseSiteRef::coded).collect();
+        let last_coded = coded.iter().rposition(|set| !set.is_empty());
+        for (nth, (site, phased_het)) in sites.iter().zip(&coded).enumerate() {
             let mut ids = Vec::new();
-            order.code_site(&site_calls(site, &phased_het), &mut ids, &mut coder);
+            if last_coded.is_some_and(|last| nth <= last) {
+                order.code_site(&site_calls(site, phased_het), &mut ids, &mut coder);
+            }
+            if let Some(known) = site.first {
+                if !known.is_empty() {
+                    first.insert(site.site_key, known.clone());
+                }
+                continue;
+            }
             let mut set = u16s_to_bitmap(&ids);
             if let Some(rest) = unphased.remove(&site.site_key) {
                 let unphased_het = site.carriers.andnot(site.hom_alt).andnot(site.phased);
@@ -241,19 +274,20 @@ impl PhasePlane {
 }
 
 impl PhasePlane {
-    /// Decodes a plane that does not need the genotypes of all sites: one without a phased
-    /// heterozygote whose allele is written first. `None` for any other.
+    /// Decodes what does not depend on the genotypes of other sites, and tells whether that is all: no
+    /// phased heterozygote whose order the plane has may have its allele written first.
     ///
     /// # Errors
     /// Returns wire errors, or [`CoreError::Codec`] for an unknown version or invalid content.
-    pub fn decode_wire_alone(bytes: &[u8]) -> Result<Option<Self>, CoreError> {
+    pub fn decode_wire_alone(bytes: &[u8]) -> Result<(Self, bool), CoreError> {
         let (stored, order_bits) = parse_block(bytes)?;
-        // Zeros at the end are left out, and code zero decodes to unset bits only.
-        Ok(order_bits.is_empty().then_some(Self {
+        let plane = Self {
             first: stored.unphased,
             star_first: stored.star_first,
             runs: stored.runs,
-        }))
+        };
+        // Zeros at the end are left out, and code zero decodes to unset bits only.
+        Ok((plane, order_bits.is_empty()))
     }
 }
 
@@ -354,6 +388,7 @@ const fn site_calls<'a>(site: &PhaseSiteRef<'a>, phased_het: &'a Bitmap) -> Site
         carriers: site.carriers,
         hom_alt: site.hom_alt,
         phased_het,
+        known_first: site.first,
     }
 }
 

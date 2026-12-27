@@ -107,6 +107,8 @@ pub(super) struct SiteCalls<'a> {
     pub(super) hom_alt: &'a Bitmap,
     /// Heterozygotes whose order is coded.
     pub(super) phased_het: &'a Bitmap,
+    /// Heterozygotes with the allele on the first haplotype, where that is known without order bits.
+    pub(super) known_first: Option<&'a Bitmap>,
 }
 
 pub(super) struct HaplotypeOrder {
@@ -242,7 +244,8 @@ impl HaplotypeOrder {
         }
         let rarity = rarity(count);
         let writing = !matches!(coder, Coder::Read(_));
-        if writing && ordering && self.is_dense(count) {
+        let has_all = writing || site.known_first.is_some();
+        if has_all && ordering && self.is_dense(count) {
             return self.write_dense(site, first, rarity, coder);
         }
         self.load(site);
@@ -299,6 +302,9 @@ impl HaplotypeOrder {
             set_known(s, 0);
             set_known(subjects + s, 0);
         });
+        if let Some(first) = site.known_first {
+            for_each_below(first, subjects, |s| self.resolve(s, true));
+        }
     }
 
     /// Notes which haplotype of a heterozygote carries the allele; [`Self::load`] assumed the

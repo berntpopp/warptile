@@ -55,6 +55,8 @@ pub enum CommonEncoding {
     LdDiffList = 1,
     /// Run-length encoding of carriers permuted by the `2W` `PBWT` prefix order.
     PbwtRunLength = 2,
+    /// Runs of the haplotypes that carry the allele, in blocks of phased sites.
+    Haplotypes = 3,
 }
 
 impl From<PostingEncoding> for CommonEncoding {
@@ -63,6 +65,7 @@ impl From<PostingEncoding> for CommonEncoding {
             PostingEncoding::Roaring => Self::Roaring,
             PostingEncoding::LdDifflist => Self::LdDiffList,
             PostingEncoding::PbwtRle => Self::PbwtRunLength,
+            PostingEncoding::Haplotypes => Self::Haplotypes,
         }
     }
 }
@@ -73,6 +76,7 @@ impl From<CommonEncoding> for PostingEncoding {
             CommonEncoding::Roaring => Self::Roaring,
             CommonEncoding::LdDiffList => Self::LdDifflist,
             CommonEncoding::PbwtRunLength => Self::PbwtRle,
+            CommonEncoding::Haplotypes => Self::Haplotypes,
         }
     }
 }
@@ -390,4 +394,6 @@ impl SitePlane {
     }
 }
 
-pub(crate) use crate::planes_wire::{decode_sites, encode_sites, lookup_site_carriers_in_wire};
+pub(crate) use crate::planes_wire::{
+    DecodedHaplotypes, Haplotypes, decode_sites, encode_sites, lookup_site_carriers_in_wire,
+};

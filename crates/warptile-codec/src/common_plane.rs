@@ -16,11 +16,14 @@
 //!   1-bit complement flag (`XOR` against `[0..universe) \ anchor`) for negative-LD yin-yang
 //!   haplotypes.
 //! * [`PostingEncoding::Roaring`]: run-optimized portable `croaring::Bitmap` serialization.
+//! * [`PostingEncoding::Haplotypes`]: runs of the haplotypes themselves, for all sites of a block if
+//!   the caller names the haplotypes ([`CommonSiteRef::first`]).
 //!
 //! Subset attribute planes (`PASS` via `fail = carriers \ pass`, `PHASE`, and non-inlined
 //! `HOM_ALT`) auto-select the smallest of `empty`, `full`, `carriers \ plane` deficit Roaring,
 //! direct Roaring, or a `1 bit/carrier` rank-aligned bitslice.
 
+mod haplotypes;
 mod pbwt;
 mod subject_set;
 mod subset;
@@ -65,6 +68,8 @@ pub enum PostingEncoding {
     LdDifflist = 1,
     /// Portable Roaring bitmap.
     Roaring = 2,
+    /// Runs of the haplotypes that carry the allele. All sites of a block or none have it.
+    Haplotypes = 3,
 }
 
 impl PostingEncoding {
@@ -77,6 +82,7 @@ impl PostingEncoding {
             0 => Ok(Self::PbwtRle),
             1 => Ok(Self::LdDifflist),
             2 => Ok(Self::Roaring),
+            3 => Ok(Self::Haplotypes),
             other => Err(codec_err(format!("unknown posting encoding {other}"))),
         }
     }
@@ -116,6 +122,9 @@ pub struct CommonSiteRef<'a> {
     pub phased: &'a Bitmap,
     /// `FILTER == PASS` carriers (subset of `carriers`).
     pub pass: &'a Bitmap,
+    /// Carriers of one copy who have it on the first haplotype. If all sites of a block name them, it
+    /// stores haplotypes.
+    pub first: Option<&'a Bitmap>,
 }
 
 impl CommonSitePosting {
@@ -140,6 +149,7 @@ impl CommonSitePosting {
             hom_alt: &self.hom_alt,
             phased: &self.phased,
             pass: &self.pass,
+            first: None,
         }
     }
 
@@ -158,9 +168,15 @@ pub struct DecodedCommonSite {
     hom_alt: SubjectSet,
     phased: Option<Bitmap>,
     pass: Option<Bitmap>,
+    first: Option<Bitmap>,
 }
 
 impl DecodedCommonSite {
+    /// Carriers of one copy who have it on the first haplotype, if the block stores haplotypes.
+    pub const fn take_first(&mut self) -> Option<Bitmap> {
+        self.first.take()
+    }
+
     /// Key within the block.
     #[must_use]
     pub const fn site_key(&self) -> u32 {
@@ -330,6 +346,9 @@ impl CommonPlaneBlock {
         sites: &[CommonSiteRef<'_>],
     ) -> Result<EncodedCommonBlock, CoreError> {
         validate_refs(universe, sites)?;
+        if !sites.is_empty() && sites.iter().all(|site| site.first.is_some()) {
+            return haplotypes::encode(universe, sites);
+        }
         let mut w = WireWriter::new();
         write_tag(&mut w, COMMON_BLOCK_TAG);
         w.write_u32(universe);
@@ -478,9 +497,19 @@ impl CommonPlaneBlock {
             let payload_len = read_varint_usize(&mut cur, "posting payload length")?;
             let payload = cur.read_slice(payload_len)?;
 
-            let (carriers, inline_hom) = decode_carriers_and_hom(
-                universe, &sites, encoding, payload, &mut pbwt, &encodings,
-            )?;
+            if encodings.last().is_some_and(|last| {
+                (*last == PostingEncoding::Haplotypes) != (encoding == PostingEncoding::Haplotypes)
+            }) {
+                return Err(codec_err("only some sites of a block store haplotypes"));
+            }
+            let mut first = None;
+            let (carriers, inline_hom) = if encoding == PostingEncoding::Haplotypes {
+                let site = haplotypes::decode_site(payload, universe, sites.len(), &mut pbwt)?;
+                first = Some(site.first());
+                (site.carriers, Some(site.hom_alt))
+            } else {
+                decode_carriers_and_hom(universe, &sites, encoding, payload, &mut pbwt, &encodings)?
+            };
             // Each plane is checked to be a part of the carriers.
             let hom_alt = match inline_hom {
                 Some(hom) => Some(hom),
@@ -500,6 +529,7 @@ impl CommonPlaneBlock {
                 hom_alt: SubjectSet::from(hom_alt),
                 phased,
                 pass,
+                first,
             });
             encodings.push(encoding);
         }
@@ -520,6 +550,9 @@ fn decode_carriers_and_hom(
     encodings: &[PostingEncoding],
 ) -> Result<(Words, Option<Words>), CoreError> {
     match encoding {
+        PostingEncoding::Haplotypes => {
+            Err(codec_err("only some sites of a block store haplotypes"))
+        }
         PostingEncoding::Roaring => {
             let carriers = bitmap_from_portable(payload)?;
             ensure_subject_bound(&carriers, universe)?;

@@ -9,7 +9,7 @@ use warptile_codec::{PhasePlane, PhaseSiteRef, StoredPhase};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, ModalitySlot, SubjectStripeId};
 
-use crate::planes::SitePlane;
+use crate::planes::{DecodedHaplotypes, Haplotypes, PBWT_BLOCK_SITES, PlaneKind, SitePlane};
 use crate::range_read::split_section_subtoc;
 use crate::section::ModalitySection;
 use crate::section_wire::SectionPart;
@@ -57,7 +57,7 @@ impl SectionPhase {
     ) -> Result<(), CoreError> {
         match self {
             Self::Unknown | Self::NotLoaded => Ok(()),
-            Self::Stored(stored) => stored.scrub_subjects(shredded, &phase_sites(sites)),
+            Self::Stored(stored) => stored.scrub_subjects(shredded, &phase_sites(sites, |_| None)),
             Self::Loaded(plane) => {
                 plane.scrub_subjects(shredded);
                 Ok(())
@@ -79,8 +79,11 @@ impl SectionPhase {
     }
 }
 
-/// Site planes in the order the phase codec wants.
-fn phase_sites(sites: &[SitePlane]) -> Vec<PhaseSiteRef<'_>> {
+/// Site planes in the order the phase codec wants, with the haplotypes that are stored with them.
+fn phase_sites<'a>(
+    sites: &'a [SitePlane],
+    first: impl Fn(u32) -> Option<&'a Bitmap>,
+) -> Vec<PhaseSiteRef<'a>> {
     let mut refs: Vec<PhaseSiteRef<'_>> = sites
         .iter()
         .map(|s| PhaseSiteRef {
@@ -88,6 +91,7 @@ fn phase_sites(sites: &[SitePlane]) -> Vec<PhaseSiteRef<'_>> {
             carriers: s.carriers(),
             hom_alt: s.hom_alt(),
             phased: s.phased(),
+            first: first(s.allele_idx()),
         })
         .collect();
     refs.sort_unstable_by_key(|s| s.site_key);
@@ -108,11 +112,41 @@ impl ModalitySection {
         self
     }
 
-    pub(crate) fn encode_phase(&self, w: &mut WireWriter) -> Result<(), CoreError> {
+    /// The common sites to store with haplotypes, which are those of the blocks where most carriers are
+    /// phased. `none` is an empty set.
+    ///
+    /// Carriers alone take as long to sort and hardly less space, and the order bits of common sites
+    /// are the larger part of the phase of a cohort.
+    pub(crate) fn haplotypes<'a>(&'a self, none: &'a Bitmap) -> Haplotypes<'a> {
+        let SectionPhase::Loaded(plane) = &self.phase else {
+            return Haplotypes::new();
+        };
+        let common = |site: &&SitePlane| site.kind() == PlaneKind::Common;
+        let mut sites: Vec<&SitePlane> = self.sites.iter().filter(common).collect();
+        sites.sort_unstable_by_key(|site| site.allele_idx());
+        let blocks = sites.chunks(usize::try_from(PBWT_BLOCK_SITES).unwrap_or(32));
+        let is_phased = |block: &&[&SitePlane]| {
+            let phased: u64 = block.iter().map(|s| s.phased().cardinality()).sum();
+            let carriers: u64 = block.iter().map(|s| s.k_stripe()).sum();
+            phased.saturating_mul(2) > carriers
+        };
+        let first = |site: &&SitePlane| {
+            let allele = site.allele_idx();
+            (allele, plane.first.get(&allele).unwrap_or(none))
+        };
+        blocks.filter(is_phased).flatten().map(first).collect()
+    }
+
+    pub(crate) fn encode_phase(
+        &self,
+        haplotypes: &Haplotypes<'_>,
+        w: &mut WireWriter,
+    ) -> Result<(), CoreError> {
         if let SectionPhase::Stored(stored) = &self.phase {
             w.write_raw(&stored.encode_wire()?);
         } else if let Some(plane) = self.phase.plane()? {
-            w.write_raw(&plane.encode_wire(&phase_sites(&self.sites))?);
+            let sites = phase_sites(&self.sites, |allele| haplotypes.get(&allele).copied());
+            w.write_raw(&plane.encode_wire(&sites)?);
         }
         Ok(())
     }
@@ -134,7 +168,7 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         let Some(slice) = self.section_slice(stripe, modality) else {
             return Ok(None);
         };
-        let (mut section, phase) = self.decode_section_slice(slice, None)?;
+        let (mut section, _, phase) = self.decode_section_slice(slice, None)?;
         if !phase.is_empty() {
             section.phase = SectionPhase::NotLoaded;
         }
@@ -153,10 +187,10 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         let Some(slice) = self.section_slice(stripe, modality) else {
             return Ok(None);
         };
-        let (mut section, phase) = self.decode_section_slice(slice, None)?;
+        let (mut section, haplotypes, phase) = self.decode_section_slice(slice, None)?;
         if !phase.is_empty() {
-            let plane = PhasePlane::decode_wire(phase, &phase_sites(&section.sites))?;
-            section.phase = SectionPhase::Loaded(plane);
+            let sites = phase_sites(&section.sites, |allele| haplotypes.get(&allele));
+            section.phase = SectionPhase::Loaded(PhasePlane::decode_wire(phase, &sites)?);
         }
         Ok(Some(section))
     }
@@ -179,39 +213,47 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
             return Ok(None);
         };
         let (_, stored_phase) = self.split_section(slice)?;
-        let mut phase = SectionPhase::Unknown;
-        let mut needs_all = false;
-        if !stored_phase.is_empty() {
-            phase = SectionPhase::NotLoaded;
-            if with_phase {
-                match PhasePlane::decode_wire_alone(stored_phase)? {
-                    Some(plane) => phase = SectionPhase::Loaded(plane),
-                    // The order of a genotype is predicted from those before it.
-                    None => needs_all = true,
-                }
-            }
-        }
         let mut alleles = Vec::new();
         for pos in positions {
             alleles.extend(self.alleles_at_pos(*pos)?.into_iter().map(|(idx, _)| idx));
         }
         alleles.sort_unstable();
-        let part = SectionPart {
+        let mut part = SectionPart {
             positions,
-            alleles: (!needs_all).then_some(&alleles),
+            alleles: Some(&alleles),
         };
-        let (mut section, _) = self.decode_section_slice(slice, Some(&part))?;
-        if needs_all {
-            let sites = phase_sites(&section.sites);
-            let last = alleles.last().copied().unwrap_or(0);
-            let plane = PhasePlane::decode_until(stored_phase, &sites, last)?;
-            phase = SectionPhase::Loaded(plane);
+        let (mut section, haplotypes, _) = self.decode_section_slice(slice, Some(&part))?;
+        if stored_phase.is_empty() {
+            return Ok(Some(section));
         }
-        section.phase = phase;
+        if !with_phase {
+            section.phase = SectionPhase::NotLoaded;
+            return Ok(Some(section));
+        }
+        let (mut plane, is_complete) = PhasePlane::decode_wire_alone(stored_phase)?;
+        let is_known = |site: &SitePlane| {
+            site.phased().is_empty()
+                || haplotypes.contains_key(&site.allele_idx())
+                || alleles.binary_search(&site.allele_idx()).is_err()
+        };
+        if is_complete || section.sites.iter().all(is_known) {
+            let first = haplotypes.into_iter().filter(|(_, set)| !set.is_empty());
+            plane.first.extend(first);
+            section.phase = SectionPhase::Loaded(plane);
+            return Ok(Some(section));
+        }
+        // The order of a genotype is predicted from those before it.
+        part.alleles = None;
+        let (mut section, haplotypes, _) = self.decode_section_slice(slice, Some(&part))?;
+        let sites = phase_sites(&section.sites, |allele| haplotypes.get(&allele));
+        let last = alleles.last().copied().unwrap_or(0);
+        let plane = PhasePlane::decode_until(stored_phase, &sites, last)?;
+        section.phase = SectionPhase::Loaded(plane);
         Ok(Some(section))
     }
 
-    /// Same as [`Self::decode_section`], keeping the phase as [`SectionPhase::Stored`].
+    /// Same as [`Self::decode_section`], keeping the phase as [`SectionPhase::Stored`], or decoded if a
+    /// part of it is stored with the genotypes.
     pub(crate) fn decode_section_for_rewrite(
         &self,
         stripe: SubjectStripeId,
@@ -220,8 +262,11 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         let Some(slice) = self.section_slice(stripe, modality) else {
             return Ok(None);
         };
-        let (mut section, phase) = self.decode_section_slice(slice, None)?;
-        if !phase.is_empty() {
+        let (mut section, haplotypes, phase) = self.decode_section_slice(slice, None)?;
+        if !haplotypes.is_empty() {
+            let sites = phase_sites(&section.sites, |allele| haplotypes.get(&allele));
+            section.phase = SectionPhase::Loaded(PhasePlane::decode_wire(phase, &sites)?);
+        } else if !phase.is_empty() {
             section.phase = SectionPhase::Stored(StoredPhase::parse(phase)?);
         }
         Ok(Some(section))
@@ -236,12 +281,13 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         split_section_subtoc(slice, has(FLAG_SECTION_SUBTOC), has(FLAG_PHASE))
     }
 
-    /// Decodes a section payload and returns its phase block, empty when there is none.
+    /// Decodes a section payload with the haplotypes in it, and returns its phase block, empty when
+    /// there is none.
     fn decode_section_slice<'s>(
         &self,
         slice: &'s [u8],
         part: Option<&SectionPart<'_>>,
-    ) -> Result<(ModalitySection, &'s [u8]), CoreError> {
+    ) -> Result<(ModalitySection, DecodedHaplotypes, &'s [u8]), CoreError> {
         let with_heteroplasmy = self.header().flags & FLAG_HETEROPLASMY != 0;
         let (body, phase) = self.split_section(slice)?;
         let mut cur = WireCursor::new(body);
@@ -249,9 +295,9 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
             let a = self.allele(idx).ok().flatten()?;
             Some((a.uid, a.pos_0based))
         };
-        let section =
+        let (section, haplotypes) =
             ModalitySection::decode_with_alleles(&mut cur, with_heteroplasmy, part, resolve)?;
         expect_eof(&cur, "ModalitySection")?;
-        Ok((section, phase))
+        Ok((section, haplotypes, phase))
     }
 }

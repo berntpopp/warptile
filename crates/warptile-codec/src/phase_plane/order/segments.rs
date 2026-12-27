@@ -248,6 +248,7 @@ mod tests {
                         carriers,
                         hom_alt,
                         phased_het,
+                        known_first: None,
                     };
                     (calls, first.clone())
                 });

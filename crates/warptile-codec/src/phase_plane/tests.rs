@@ -63,6 +63,7 @@ fn refs(sites: &[Site]) -> Vec<PhaseSiteRef<'_>> {
             carriers: &s.carriers,
             hom_alt: &s.hom,
             phased: &s.phased,
+            first: None,
         })
         .collect()
 }
@@ -131,6 +132,37 @@ fn common_and_rare_sites_take_turns() {
         let read = PhasePlane::decode_wire(&bytes, &refs(&sites)).unwrap();
         assert_eq!(read, plane, "{subjects} subjects");
     }
+}
+
+/// Sites whose haplotypes are stored with the genotypes still sort the haplotypes of the others.
+#[test]
+fn sites_with_known_haplotypes_are_left_out() {
+    for (subjects, unphased_in) in [(63, 4), (700, 1_000_000), (3_000, 50)] {
+        let sites = cohort(subjects, 90, 12, unphased_in);
+        let plane = plane(&sites);
+        let mut rng = 3_u64;
+        for known_in in [1, 2, 9] {
+            let mut refs = refs(&sites);
+            for (site, s) in refs.iter_mut().zip(&sites) {
+                site.first = (next(&mut rng, known_in) == 0).then_some(&s.first);
+            }
+            let bytes = plane.encode_wire(&refs).unwrap();
+            assert_eq!(PhasePlane::decode_wire(&bytes, &refs).unwrap(), plane);
+            let (alone, is_complete) = PhasePlane::decode_wire_alone(&bytes).unwrap();
+            assert_eq!(alone.runs, plane.runs);
+            assert!(is_complete || known_in > 1);
+            for last in [0, 30, 200] {
+                let part = PhasePlane::decode_until(&bytes, &refs, last).unwrap();
+                let want = plane.first.range(..=last);
+                assert!(part.first.iter().eq(want), "{subjects} {last}");
+            }
+        }
+    }
+    let sites = cohort(50, 5, 6, 4);
+    let mut refs = refs(&sites);
+    let other = Bitmap::of(&[49]);
+    refs[0].first = Some(&other);
+    plane(&sites).encode_wire(&refs).unwrap_err();
 }
 
 #[test]
