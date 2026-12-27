@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use crate::analytics::u64_to_f64;
 use crate::analytics_batch::{Batch, Found};
 use crate::analytics_case_control::{
-    CaseControlCounts, CaseControlModel, CaseControlTest, NullCache, Trait, TraitKind,
+    CaseControlCounts, CaseControlModel, CaseControlTest, FirthAccuracy, NullCache, Trait,
+    TraitKind,
 };
 use crate::analytics_close::Close;
 use crate::analytics_firth::Estimate;
@@ -118,7 +119,7 @@ impl CaseControlModel {
             for ((&nth, t), without) in numbers.iter().zip(traits).zip(without) {
                 let found = found.next().flatten();
                 let cache = cache.get_mut(nth)?;
-                let result = t.regress(site, without, &dosage, found, cache, self.exact);
+                let result = t.regress(site, without, &dosage, found, cache, self.firth);
                 *out.get_mut(nth)? = Some(result);
                 // Every thread has a fit per trait here. That without a few subjects seldom serves again.
                 let is_seldom = |(gone, _): &(Vec<u32>, _)| {
@@ -307,7 +308,7 @@ impl Trait {
         dosage: &Dosage,
         found: Option<Found>,
         cache: &mut Option<(Vec<u32>, Option<Null>)>,
-        exact: bool,
+        firth: FirthAccuracy,
     ) -> (GwasTraitResult, CaseControlCounts) {
         let Without {
             mut counts,
@@ -330,7 +331,7 @@ impl Trait {
             others: Cow::Borrowed(&dosage.others),
         };
         let groups = [counts.cases.n, counts.controls.n];
-        let screened = if exact || self.kind == TraitKind::Quantitative {
+        let screened = if firth == FirthAccuracy::Exact || self.kind == TraitKind::Quantitative {
             None
         } else {
             self.approximate(&coded, groups, &missing)
@@ -351,7 +352,7 @@ impl Trait {
             return (result, counts);
         }
         let mut effort = self.effort(groups, dosage.carriers);
-        effort.visit_all |= exact;
+        effort.visit_all |= firth != FirthAccuracy::Fast;
         let mut projection = found.map(|found| found.projection);
         if let Some(close) = &close {
             let found = projection.take();

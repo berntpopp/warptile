@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 use warptile_catalog::{
-    DepthFilter, GwasPlan, LocoOptions, LocoPrediction, RelativesReport, WarptileEngine,
+    DepthFilter, FirthAccuracy, GwasPlan, LocoOptions, LocoPrediction, RelativesReport,
+    WarptileEngine,
 };
 use warptile_core::{ContigId, CoreError, ModalitySlot};
 
@@ -20,7 +21,7 @@ pub struct Models<'a> {
     traits: &'a Traits,
     modality: Option<ModalitySlot>,
     case_control: bool,
-    exact_firth: bool,
+    firth: FirthAccuracy,
     depth: Option<DepthFilter>,
     loco: Option<LocoPrediction>,
     first: Option<Described>,
@@ -37,7 +38,7 @@ impl<'a> Models<'a> {
         traits: &'a Traits,
         modality: Option<ModalitySlot>,
         depth: Option<DepthFilter>,
-        exact_firth: bool,
+        firth: FirthAccuracy,
     ) -> Result<Self, CoreError> {
         let options = LocoOptions {
             max_sites: args.loco_sites,
@@ -54,7 +55,7 @@ impl<'a> Models<'a> {
             traits,
             modality,
             case_control: args.traits.case_control,
-            exact_firth,
+            firth,
             depth,
             loco,
             first: None,
@@ -96,9 +97,7 @@ impl<'a> Models<'a> {
         if let Some(depth) = &self.depth {
             plan.require_depth(depth.clone());
         }
-        if self.exact_firth {
-            plan.require_exact_firth();
-        }
+        plan.set_firth(self.firth);
         Ok(plan)
     }
 

@@ -6,7 +6,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::json;
-use warptile_catalog::{BatchPrsOutput, GwasRegion, PrsOptions, allele_linear_locus};
+use warptile_catalog::{
+    BatchPrsOutput, FirthAccuracy, GwasRegion, PrsOptions, allele_linear_locus,
+};
 use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::analytics_input::parse_prs_weights_tsv;
@@ -100,6 +102,19 @@ fn layout(args: &GwasArgs, traits: &Traits) -> Result<Layout, CoreError> {
     }
 }
 
+fn firth_accuracy(args: &GwasArgs, layout: Layout) -> Result<FirthAccuracy, CoreError> {
+    let is_ssf = layout == Layout::Ssf;
+    match (args.fast_firth, args.exact_firth || is_ssf) {
+        (true, true) => Err(CoreError::Codec(
+            "--fast-firth cannot be used with --format gwas-ssf, which has no column to mark approximations"
+                .to_owned(),
+        )),
+        (true, false) => Ok(FirthAccuracy::Fast),
+        (false, true) => Ok(FirthAccuracy::Exact),
+        (false, false) => Ok(FirthAccuracy::Standard),
+    }
+}
+
 /// Executes `warptile gwas`: linear or, for case-control traits, logistic regression of each trait
 /// on the dosage of each allele, with an intercept and optional covariates.
 ///
@@ -135,10 +150,9 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         &mut meta,
     )?;
     let layout = layout(args, &traits)?;
-    // GWAS-SSF has no column that would mark an approximation.
-    let exact_firth = args.exact_firth || layout == Layout::Ssf;
+    let firth = firth_accuracy(args, layout)?;
     let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
-    let mut models = Models::new(&engine, args, &traits, modality, depth, exact_firth)?;
+    let mut models = Models::new(&engine, args, &traits, modality, depth, firth)?;
     let one;
     let mut by_contig;
     let mut plans = if args.loco {

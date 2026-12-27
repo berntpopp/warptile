@@ -124,17 +124,24 @@ fn traits_have_the_same_results_together_as_alone() {
 /// A few subjects lack a genotype. Alleles are rare or common, with and without an effect.
 #[test]
 fn traits_without_relatives_share_work_and_keep_their_results() {
-    for (own, exact) in [(false, false), (true, false), (false, true)] {
-        share_work(own, exact);
+    use FirthAccuracy::{Exact, Fast, Standard};
+    for (own, firth) in [
+        (false, Fast),
+        (true, Fast),
+        (false, Standard),
+        (true, Standard),
+        (false, Exact),
+    ] {
+        share_work(own, firth);
     }
 }
 
-fn share_work(own: bool, exact: bool) {
+fn share_work(own: bool, firth: FirthAccuracy) {
     let mut together = model_with(TraitKind::CaseControl, MANY, own);
-    together.exact = exact;
+    together.firth = firth;
     assert_eq!(together.alike, [vec![0, 1, 2, 3], vec![4]]);
     let mut alone = model_with(TraitKind::CaseControl, MANY, own);
-    alone.exact = exact;
+    alone.firth = firth;
     alone.alike = (0..5).map(|nth| vec![nth]).collect();
     let (mut first_cache, mut second_cache) = (Vec::new(), Vec::new());
     let mut tests = [0; 2];
@@ -180,7 +187,7 @@ fn share_work(own: bool, exact: bool) {
                 };
                 let groups = [counts.cases.n, counts.controls.n];
                 let mut effort = t.effort(groups, u64::try_from(coded.others.len()).unwrap());
-                effort.visit_all |= exact;
+                effort.visit_all |= firth != FirthAccuracy::Fast;
                 let (test, exact) = t.test(&null, &coded, effort, None).unwrap();
                 assert_eq!(test, counts.test);
                 tests[usize::from(test == CaseControlTest::Firth)] += 1;
@@ -234,8 +241,11 @@ fn an_exact_test_does_not_depend_on_the_counted_allele() {
     for n in [SUBJECTS, MANY] {
         let mut model = model(TraitKind::CaseControl, n);
         let mut largest = [0.0_f64; 2];
-        for exact in [false, true] {
-            model.exact = exact;
+        for (nth, firth) in [FirthAccuracy::Fast, FirthAccuracy::Standard]
+            .into_iter()
+            .enumerate()
+        {
+            model.firth = firth;
             for seed in 0..4 {
                 let mut site = SiteGenotypes::default();
                 let mut other = SiteGenotypes::default();
@@ -258,7 +268,7 @@ fn an_exact_test_does_not_depend_on_the_counted_allele() {
                 for ((a, b), counts) in rare.iter().zip(&common).zip(&counts) {
                     if counts.test == CaseControlTest::Firth {
                         let difference = (a.t_stat.unwrap() + b.t_stat.unwrap()).abs();
-                        largest[usize::from(exact)] = largest[usize::from(exact)].max(difference);
+                        largest[nth] = largest[nth].max(difference);
                     }
                 }
             }

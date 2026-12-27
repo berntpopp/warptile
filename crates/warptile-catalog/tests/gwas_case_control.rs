@@ -8,8 +8,8 @@
 )]
 
 use warptile_catalog::{
-    CallsetSubmission, CaseControlTest, CompactionOptions, EngineConfig, GwasCovariates, GwasPlan,
-    GwasRegion, GwasSite, WarptileEngine,
+    CallsetSubmission, CaseControlTest, CompactionOptions, EngineConfig, FirthAccuracy,
+    GwasCovariates, GwasPlan, GwasRegion, GwasSite, WarptileEngine,
 };
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallsetId, CapsuleVariantRecord, ContigId,
@@ -168,16 +168,20 @@ fn score(table: Table) -> (f64, f64) {
 async fn check(tables: &[(Table, CaseControlTest, f64)], cases: usize, n: usize) {
     let sites: Vec<_> = tables.iter().map(|(t, ..)| site(*t, cases, n)).collect();
     let mut engine = store(&sites).await;
-    for (compacted, exact) in [(false, false), (true, false), (true, true)] {
+    for (compacted, firth_accuracy) in [
+        (false, FirthAccuracy::Fast),
+        (true, FirthAccuracy::Fast),
+        (false, FirthAccuracy::Standard),
+        (true, FirthAccuracy::Standard),
+        (true, FirthAccuracy::Exact),
+    ] {
         if compacted {
             compact(&mut engine).await;
         }
         let mut plan = engine
             .case_control_plan(&trait_of(cases, n), None, None)
             .unwrap();
-        if exact {
-            plan.require_exact_firth();
-        }
+        plan.set_firth(firth_accuracy);
         let results = test(&engine, &plan);
         assert_eq!(results.len(), tables.len());
         for (result, &(table, expected, tolerance)) in results.iter().zip(tables) {
@@ -200,10 +204,10 @@ async fn check(tables: &[(Table, CaseControlTest, f64)], cases: usize, n: usize)
                     continue;
                 }
             };
-            let tolerance = if exact {
-                tolerance.min(1e-7)
-            } else {
+            let tolerance = if firth_accuracy == FirthAccuracy::Fast {
                 tolerance
+            } else {
+                tolerance.min(1e-7)
             };
             for (actual, expected) in [(r.beta, beta), (r.t_stat, z)] {
                 let actual = actual.unwrap();
@@ -221,7 +225,7 @@ async fn enough_cases_get_a_score_test_and_firth_where_it_matters() {
     use CaseControlTest::{Firth, Score, Undefined};
     let tables = [
         ([4, 76, 12, 208], Score, 1e-9),
-        // Rare: only the carriers are visited, the rest is an expansion.
+        // Rare: `Fast` visits only the carriers, and the rest is an expansion.
         ([9, 71, 5, 215], Firth, 2e-3),
         ([8, 72, 0, 220], Firth, 2e-3),
         // Common: every subject is visited.
@@ -269,7 +273,7 @@ async fn few_cases_among_many_people_get_an_approximation_far_from_significance(
         .unwrap();
     for exact in [false, true] {
         if exact {
-            plan.require_exact_firth();
+            plan.set_firth(FirthAccuracy::Exact);
         }
         for (result, (table, expected)) in test(&engine, &plan).iter().zip(tables) {
             let kind = result.case_control[0].test;

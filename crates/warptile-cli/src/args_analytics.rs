@@ -126,14 +126,18 @@ pub struct GwasArgs {
     /// Traits and covariates.
     #[command(flatten)]
     pub traits: TraitArgs,
-    /// Calculate Firth's test of case-control traits with every sample, for every allele that needs it.
+    /// Never approximate Firth's test of case-control traits.
     ///
-    /// Otherwise, if at most 10 % of the samples carry the allele, the likelihood of the others is expanded
-    /// to second order. With fewer than 10 cases or controls per predictor and at least 1,000 samples,
-    /// covariate effects are fixed where the p-value is at least 0.1; `TEST` is then `FIRTH_APPROX`.
-    /// `--format gwas-ssf` implies this option, because it has no such column.
+    /// Without this option, traits with fewer than 10 cases or controls per predictor and at least 1,000
+    /// samples have fixed covariate effects where the p-value is at least 0.1; `TEST` is then
+    /// `FIRTH_APPROX`. `--format gwas-ssf` implies this option, because it has no such column.
     #[arg(long, requires = "case_control")]
     pub exact_firth: bool,
+    /// Approximate Firth's test of case-control traits also where at most 10 % of the samples carry the
+    /// allele: the likelihood of the others is expanded to second order. This saves up to a quarter of
+    /// the CPU time and changes `Z` by up to 0.3 %.
+    #[arg(long, requires = "case_control", conflicts_with = "exact_firth")]
+    pub fast_firth: bool,
     /// Account for a prediction of the trait from the common alleles of all other autosomes than that
     /// of the tested allele (LOCO), as REGENIE does.
     ///

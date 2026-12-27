@@ -159,7 +159,9 @@ mod window_summary_wire;
 mod window_track;
 
 pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
-pub use analytics_case_control::{CaseControlCounts, CaseControlTest, GroupCounts, TraitKind};
+pub use analytics_case_control::{
+    CaseControlCounts, CaseControlTest, FirthAccuracy, GroupCounts, TraitKind,
+};
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};

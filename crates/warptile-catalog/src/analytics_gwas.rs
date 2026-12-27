@@ -12,7 +12,9 @@ use warptile_core::{
 };
 
 use crate::analytics::u64_to_f64;
-use crate::analytics_case_control::{CaseControlCounts, CaseControlModel, NullCache, TraitKind};
+use crate::analytics_case_control::{
+    CaseControlCounts, CaseControlModel, FirthAccuracy, NullCache, TraitKind,
+};
 use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::analytics_stats::RegressionSums;
@@ -121,12 +123,10 @@ impl GwasPlan {
         }
     }
 
-    /// Firth's test visits every subject for every allele that needs it. Otherwise the subjects without a
-    /// rare allele are an expansion of their likelihood, and
-    /// [`CaseControlTest::ApproximateFirth`](crate::CaseControlTest::ApproximateFirth) is used.
-    pub fn require_exact_firth(&mut self) {
+    /// Sets where Firth's test may be approximated. It has no effect on quantitative traits.
+    pub fn set_firth(&mut self, accuracy: FirthAccuracy) {
         if let Model::CaseControl(model) | Model::Related(model) = &mut self.model {
-            model.exact = true;
+            model.firth = accuracy;
         }
     }
 
@@ -273,7 +273,7 @@ impl WarptileEngine {
     ///
     /// With fewer than 10 cases or controls per predictor, every allele gets Firth's test. In a cohort
     /// of at least 1,000 subjects, one with fixed covariate effects comes first and is the result if
-    /// its p-value is at least 0.1; see [`GwasPlan::require_exact_firth`].
+    /// its p-value is at least 0.1; see [`GwasPlan::set_firth`].
     ///
     /// Arguments are those of [`Self::gwas_plan`], with 1 for cases and 0 for controls.
     /// [`GwasTraitResult::beta`] is a log odds ratio and [`GwasTraitResult::t_stat`] the signed

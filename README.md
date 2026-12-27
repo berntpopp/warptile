@@ -414,8 +414,8 @@ the model is a logistic regression:
   it (`FIRTH`), which stays reliable with few cases and rare alleles. `BETA` is the log odds ratio.
 - `FIRTH_APPROX` keeps the covariate effects fixed, for traits with fewer than 10 cases or controls per
   predictor and p-values of at least 0.1 in 1,000 or more samples. `Z` is then usually within 0.05 of the exact test,
-  up to 0.8 with few cases and very rare alleles. `FIRTH` expands the likelihood of the others if at most 10 % carry the
-  allele (`Z` 9.03 for 9.00 at worst). `--exact-firth` turns off both: 1.3 times the CPU time, 6 times with few cases.
+  up to 0.8 with few cases and very rare alleles. `--exact-firth` turns it off (6 times the CPU time). `FIRTH` is always
+  exact, unless `--fast-firth` saves up to a quarter of the time for alleles with few carriers (`Z` 9.03 for 9.00 at worst).
 - `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
   penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
 - For cases and controls the table has the subjects with and without a genotype, `AC` and `AN`. `P_MISSING`

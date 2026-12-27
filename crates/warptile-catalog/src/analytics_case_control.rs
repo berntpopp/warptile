@@ -51,6 +51,20 @@ pub enum CaseControlTest {
     ApproximateFirth,
 }
 
+/// Where Firth's test of case-control traits may be approximated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FirthAccuracy {
+    /// In traits with enough cases and controls, the likelihood of the subjects without a rare allele is
+    /// expanded to second order. The others are as with [`Self::Standard`].
+    Fast,
+    /// With few cases or controls, alleles far from significant get
+    /// [`CaseControlTest::ApproximateFirth`]. [`CaseControlTest::Firth`] is always exact.
+    #[default]
+    Standard,
+    /// Nowhere.
+    Exact,
+}
+
 /// Genotypes of one group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GroupCounts {
@@ -87,8 +101,7 @@ pub(crate) struct CaseControlModel {
     /// The other traits. Those with the same subjects share the list of dosages.
     pub(crate) alike: Vec<Vec<usize>>,
     pub(crate) constant_covariates: Vec<Vec<String>>,
-    /// Firth's test visits every subject and is never approximated.
-    pub(crate) exact: bool,
+    pub(crate) firth: FirthAccuracy,
 }
 
 /// Null models for the missing genotypes of the previous site, which neighbours often share.
@@ -155,7 +168,7 @@ impl CaseControlModel {
             batches: Vec::new(),
             alike: Vec::new(),
             constant_covariates,
-            exact: false,
+            firth: FirthAccuracy::default(),
         };
         out.alike = alike(&out.traits, &out.batches);
         Ok(out)
