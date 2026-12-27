@@ -27,8 +27,8 @@ use crate::shared_state::{NameOptions, changing, changing_names};
 use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_meta::{StoreMeta, open_keyring_for_read, open_keyring_for_write};
 use crate::store_open::{
-    existing_manifest, finish_pending_erasure, open_engine, open_store_for_write,
-    open_store_for_write_mode, require_store, settle_coord_system,
+    WriteMode, existing_manifest, finish_pending_erasure, open_engine, open_store_for_few,
+    open_store_for_write, open_store_for_write_mode, require_store, settle_coord_system,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
 use crate::versions::{CapsuleSource, CarriedSites};
@@ -129,12 +129,16 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
 
 async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
     let profile_override = args.profile.map(StorageProfile::from);
+    let mode = WriteMode {
+        bulk_load: args.bulk_load,
+        few_people: !args.keep_current && !args.make_current,
+    };
     let (mut engine, mut meta, keyring) =
-        open_store_for_write_mode(&args.access, args.bulk_load, profile_override).await?;
+        open_store_for_write_mode(&args.access, mode, profile_override).await?;
     let storage_profile = profile_override.unwrap_or_else(|| engine.storage_profile());
     if storage_profile != engine.storage_profile() {
         // The profile describes how to read every callset in the store, not only the new ones.
-        if engine.callsets().next().is_some() {
+        if !engine.partitions().callsets.is_empty() {
             return Err(CoreError::Codec(format!(
                 "store {} already holds callsets with profile {}; --profile {} needs a new store",
                 args.access.store,
@@ -214,7 +218,7 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
 
 async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
     let state_root = args.access.local_state_root()?;
-    let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
+    let (mut engine, mut meta, keyring) = open_store_for_few(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     if let Some(subject) = args.shred_subject.map(GlobalSubjectId) {
@@ -225,6 +229,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
             .contains(&subject)
             || cryptor_ref.is_some_and(|c| c.is_shredded(subject));
         if !shredded && engine.callsets_for_subject(subject).is_empty() {
+            engine.partitions().callsets.ensure_read()?;
             return Err(CoreError::NotFound(format!("subject {}", subject.0)));
         }
     }
@@ -268,6 +273,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
     }
     drop(capsules);
     erasure.sites = sites.into_sorted();
+    engine.partitions().callsets.ensure_read()?;
     erasure.save(&state_root)?;
 
     let removal_state = |engine: &WarptileEngine| {

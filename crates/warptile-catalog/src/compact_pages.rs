@@ -10,7 +10,8 @@ use warptile_core::{
 };
 
 use crate::blob_pack::{BlobPackDescriptor, BlobSlotEntry, CapsuleLocation};
-use crate::callset_table::{CALLSETS_PER_PAGE, CS_BUCKET_SHIFT, CallsetPage, CallsetTable, Run};
+use crate::callset_page::{CALLSETS_PER_PAGE, CS_BUCKET_SHIFT, CallsetPage, Run, STRIPE_SHIFT};
+use crate::callset_stored::{SubjectPage, SubjectRun};
 use crate::frame::{decode_frame, encode_frame, len_u64, to_usize};
 use crate::karyotype_block::KaryotypeBlock;
 use crate::manifest::CallsetDescriptor;
@@ -23,6 +24,7 @@ const ZSTD_LEVEL: i32 = 6;
 const KIND_CALLSETS: u8 = 1;
 const KIND_KARYOTYPES: u8 = 2;
 const KIND_PACKS: u8 = 3;
+const KIND_SUBJECTS: u8 = 4;
 
 const FLAG_SOMATIC: u8 = 1 << 3;
 const FLAG_LOCATION: u8 = 1 << 4;
@@ -171,102 +173,161 @@ pub(crate) fn encode_callsets(id: u64, page: &CallsetPage) -> Result<Vec<u8>, Co
     seal(&w)
 }
 
-/// Adds the callsets of page `id` to `table`.
-pub(crate) fn decode_callsets(
-    id: u64,
-    bytes: &[u8],
-    table: &mut CallsetTable,
-) -> Result<(), CoreError> {
+impl CallsetPage {
+    /// Decodes page `id`.
+    pub(crate) fn decode(id: u64, bytes: &[u8]) -> Result<Self, CoreError> {
+        let body = open(bytes)?;
+        let r = &mut WireCursor::new(&body);
+        expect_kind(r, KIND_CALLSETS)?;
+        if r.read_varint_u64()? != id {
+            return Err(damaged("it belongs to other callsets"));
+        }
+        let mut out = Self::default();
+        let base = id
+            .checked_mul(1 << CS_BUCKET_SHIFT)
+            .ok_or_else(|| damaged("callset number"))?;
+        let headers = to_usize(r.read_varint_u64()?, "headers of a page")?;
+        let headers = column(headers, || r.read_array::<32>())?;
+        let n = to_usize(r.read_varint_u64()?, "runs of a page")?;
+        let gaps = column(n, || r.read_varint_u64())?;
+        let lens = column(n, || r.read_varint_u64())?;
+        let mut places = Vec::new();
+        let mut end = 0_u64;
+        for (gap, len) in gaps.iter().zip(&lens) {
+            let place = end.saturating_add(*gap);
+            end = place.saturating_add(*len);
+            if *len == 0 || end > u64::from(CALLSETS_PER_PAGE) {
+                return Err(damaged("callsets outside of it"));
+            }
+            places.push(u16::try_from(place).map_err(|_| damaged("callsets outside of it"))?);
+        }
+        let mut expected = 0;
+        let mut subjects = Vec::new();
+        for len in &lens {
+            let subject = read_near(r, expected)?;
+            expected = subject.wrapping_add(*len);
+            subjects.push(subject);
+        }
+        let flags = column(n, || r.read_u8())?;
+        let statuses = column(n, || r.read_u8())?;
+        let header_of = column(n, || r.read_varint_u64())?;
+        let rules = column(n, || r.read_varint_u64())?;
+        let per_pack = u64::from(CAPSULES_PER_BLOB_PACK);
+        let mut expected = 0;
+        let mut locations = Vec::new();
+        for (flags, len) in flags.iter().zip(&lens) {
+            if flags & FLAG_LOCATION == 0 {
+                locations.push(None);
+                continue;
+            }
+            let number = read_near(r, expected)?;
+            expected = number.wrapping_add(*len);
+            locations.push(Some(CapsuleLocation {
+                pack: BlobPackId(number / per_pack),
+                slot: PackSlot(u8::try_from(number % per_pack).unwrap_or(0)),
+            }));
+        }
+        let columns = places.iter().zip(&lens).zip(&subjects).zip(&flags);
+        let columns = columns.zip(&statuses).zip(&header_of).zip(&rules);
+        for (((((((place, len), subject), flags), status), header), rules), location) in
+            columns.zip(&locations)
+        {
+            let id = base.saturating_add(u64::from(*place));
+            let header = usize::try_from(*header).ok();
+            let header = match header.map(|n| n.checked_sub(1)) {
+                Some(None) => None,
+                Some(Some(n)) => Some(*headers.get(n).ok_or_else(|| damaged("unknown header"))?),
+                None => return Err(damaged("unknown header")),
+            };
+            let status = match status {
+                0 => CallsetStatus::Active,
+                1 => CallsetStatus::Replaced {
+                    by: CallsetId(read_near(r, id)?),
+                },
+                2 => CallsetStatus::Kept,
+                3 => CallsetStatus::Deleted,
+                4 => CallsetStatus::Shredded,
+                other => return Err(damaged(&format!("unknown status {other}"))),
+            };
+            let run = Run {
+                len: u32::try_from(*len).map_err(|_| damaged("length of a run"))?,
+                first: CallsetDescriptor {
+                    callset_id: CallsetId(id),
+                    subject: GlobalSubjectId(*subject),
+                    modality: ModalitySlot::from_u8(flags & MODALITY_BITS)?,
+                    partition: if flags & FLAG_SOMATIC == 0 {
+                        PartitionKind::GermlineDiploid
+                    } else {
+                        PartitionKind::SomaticDisjoint
+                    },
+                    location: *location,
+                    status,
+                    header_template_sha256: header,
+                    ingest_rules: u16::try_from(*rules).map_err(|_| damaged("ingest rules"))?,
+                },
+            };
+            out.put(*place, run);
+        }
+        finish(r)?;
+        Ok(out)
+    }
+}
+
+/// Encodes where the callsets of the subjects of `stripe` are.
+pub(crate) fn encode_subjects(stripe: u64, runs: &[SubjectRun]) -> Result<Vec<u8>, CoreError> {
+    let mut w = WireWriter::new();
+    w.write_u8(KIND_SUBJECTS);
+    w.write_varint_u64(stripe);
+    w.write_varint_u64(len_u64(runs.len(), "runs of a page")?);
+    let mut before = stripe << STRIPE_SHIFT;
+    for run in runs {
+        // Runs ascend by subject.
+        w.write_varint_u64(run.subject.saturating_sub(before));
+        before = run.subject;
+    }
+    for run in runs {
+        w.write_varint_u64(u64::from(run.len));
+    }
+    let mut expected = 0;
+    for run in runs {
+        write_near(&mut w, run.callset, expected);
+        expected = run.callset.wrapping_add(u64::from(run.len));
+    }
+    seal(&w)
+}
+
+/// Decodes what [`encode_subjects`] wrote.
+pub(crate) fn decode_subjects(stripe: u64, bytes: &[u8]) -> Result<SubjectPage, CoreError> {
     let body = open(bytes)?;
     let r = &mut WireCursor::new(&body);
-    expect_kind(r, KIND_CALLSETS)?;
-    if r.read_varint_u64()? != id {
-        return Err(damaged("it belongs to other callsets"));
+    expect_kind(r, KIND_SUBJECTS)?;
+    if r.read_varint_u64()? != stripe {
+        return Err(damaged("it belongs to other subjects"));
     }
-    let base = id
-        .checked_mul(1 << CS_BUCKET_SHIFT)
-        .ok_or_else(|| damaged("callset number"))?;
-    let headers = to_usize(r.read_varint_u64()?, "headers of a page")?;
-    let headers = column(headers, || r.read_array::<32>())?;
     let n = to_usize(r.read_varint_u64()?, "runs of a page")?;
     let gaps = column(n, || r.read_varint_u64())?;
     let lens = column(n, || r.read_varint_u64())?;
-    let mut places = Vec::new();
-    let mut end = 0_u64;
-    for (gap, len) in gaps.iter().zip(&lens) {
-        let place = end.saturating_add(*gap);
-        end = place.saturating_add(*len);
-        if *len == 0 || end > u64::from(CALLSETS_PER_PAGE) {
-            return Err(damaged("callsets outside of it"));
+    let first = stripe
+        .checked_mul(1 << STRIPE_SHIFT)
+        .ok_or_else(|| damaged("subject"))?;
+    let (mut subject, mut expected) = (first, 0);
+    let mut runs = Vec::new();
+    for (gap, len) in gaps.into_iter().zip(lens) {
+        subject = subject.saturating_add(gap);
+        let end = subject.saturating_add(len).saturating_sub(first);
+        if len == 0 || end > 1 << STRIPE_SHIFT {
+            return Err(damaged("subjects outside of it"));
         }
-        places.push(base.saturating_add(place));
-    }
-    let mut expected = 0;
-    let mut subjects = Vec::new();
-    for len in &lens {
-        let subject = read_near(r, expected)?;
-        expected = subject.wrapping_add(*len);
-        subjects.push(subject);
-    }
-    let flags = column(n, || r.read_u8())?;
-    let statuses = column(n, || r.read_u8())?;
-    let header_of = column(n, || r.read_varint_u64())?;
-    let rules = column(n, || r.read_varint_u64())?;
-    let per_pack = u64::from(CAPSULES_PER_BLOB_PACK);
-    let mut expected = 0;
-    let mut locations = Vec::new();
-    for (flags, len) in flags.iter().zip(&lens) {
-        if flags & FLAG_LOCATION == 0 {
-            locations.push(None);
-            continue;
-        }
-        let number = read_near(r, expected)?;
-        expected = number.wrapping_add(*len);
-        locations.push(Some(CapsuleLocation {
-            pack: BlobPackId(number / per_pack),
-            slot: PackSlot(u8::try_from(number % per_pack).unwrap_or(0)),
-        }));
-    }
-    let columns = places.iter().zip(&lens).zip(&subjects).zip(&flags);
-    let columns = columns.zip(&statuses).zip(&header_of).zip(&rules);
-    for (((((((id, len), subject), flags), status), header), rules), location) in
-        columns.zip(&locations)
-    {
-        let header = usize::try_from(*header).ok();
-        let header = match header.map(|n| n.checked_sub(1)) {
-            Some(None) => None,
-            Some(Some(n)) => Some(*headers.get(n).ok_or_else(|| damaged("unknown header"))?),
-            None => return Err(damaged("unknown header")),
-        };
-        let status = match status {
-            0 => CallsetStatus::Active,
-            1 => CallsetStatus::Replaced {
-                by: CallsetId(read_near(r, *id)?),
-            },
-            2 => CallsetStatus::Kept,
-            3 => CallsetStatus::Deleted,
-            4 => CallsetStatus::Shredded,
-            other => return Err(damaged(&format!("unknown status {other}"))),
-        };
-        table.add_run(Run {
-            len: u32::try_from(*len).map_err(|_| damaged("length of a run"))?,
-            first: CallsetDescriptor {
-                callset_id: CallsetId(*id),
-                subject: GlobalSubjectId(*subject),
-                modality: ModalitySlot::from_u8(flags & MODALITY_BITS)?,
-                partition: if flags & FLAG_SOMATIC == 0 {
-                    PartitionKind::GermlineDiploid
-                } else {
-                    PartitionKind::SomaticDisjoint
-                },
-                location: *location,
-                status,
-                header_template_sha256: header,
-                ingest_rules: u16::try_from(*rules).map_err(|_| damaged("ingest rules"))?,
-            },
+        let callset = read_near(r, expected)?;
+        expected = callset.wrapping_add(len);
+        runs.push(SubjectRun {
+            subject,
+            callset,
+            len: u32::try_from(len).map_err(|_| damaged("length of a run"))?,
         });
     }
-    finish(r)
+    finish(r)?;
+    Ok(SubjectPage::new(runs))
 }
 
 /// By code.

@@ -343,7 +343,7 @@ async fn adversarial_boundary_crossing_spanning_deletion_window_0_to_1() {
 
 #[tokio::test]
 async fn adversarial_common_rare_promotion_demotion_5pct_compaction_sibling_isolation() {
-    adversarial_core::run_common_rare_promotion_demotion_5pct_compaction().await;
+    Box::pin(adversarial_core::run_common_rare_promotion_demotion_5pct_compaction()).await;
 }
 
 #[tokio::test]

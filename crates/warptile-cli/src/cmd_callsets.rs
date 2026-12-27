@@ -43,7 +43,7 @@ type Row = [Option<String>; 11];
 /// Returns [`CoreError::NotFound`] on unknown samples, or read and write errors.
 pub async fn run_callsets(args: &CallsetsArgs) -> Result<Value, CoreError> {
     if let Some(ids) = &args.compare {
-        return run_compare(args, ids).await;
+        return Box::pin(run_compare(args, ids)).await;
     }
     if args.use_callset.is_some() || args.use_label.is_some() || args.set_aside.is_some() {
         return run_switch(args).await;

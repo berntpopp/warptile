@@ -237,8 +237,10 @@ impl PendingErasure {
         let tiles_only = engine.storage_profile().is_locus_only();
         let keeps_old = self.replacement.as_ref().is_some_and(|new| {
             let by = CallsetStatus::Replaced { by: new.callset };
-            let mut stored = engine.callsets();
-            !tiles_only || stored.any(|(_, c)| c.status == by && c.location.is_some())
+            let persons = self.subjects.iter().copied().chain([new.subject]);
+            let stored = persons.flat_map(|person| engine.callsets_for_subject(person));
+            let mut stored = stored.filter_map(|id| engine.callset(id));
+            !tiles_only || stored.any(|c| c.status == by && c.location.is_some())
         });
         if let Some(new) = self.replacement.take() {
             if engine.callset(new.callset).is_some() {
@@ -248,6 +250,7 @@ impl PendingErasure {
                 self.alleles.extend(new.added);
             }
         }
+        engine.partitions().callsets.ensure_read()?;
         let erased = if let Some(switch) = self.switch.take() {
             if tiles_only {
                 switch.settle_planned(engine, meta, &self.alleles)?
@@ -260,6 +263,7 @@ impl PendingErasure {
             if let Some(purged) = self.purge.filter(|_| self.shred.is_none()) {
                 self.keep_named_by_others(engine, meta, purged).await?;
             }
+            engine.partitions().callsets.ensure_read()?;
             let gone = meta.prune_alleles(engine, &self.alleles, self.sites);
             let gone = gone.await?;
             // Without capsules only the tiles would still name them, for others without a call.
@@ -269,6 +273,7 @@ impl PendingErasure {
             gone.len()
         };
         meta.retain_stored_samples(engine, &self.subjects);
+        engine.partitions().callsets.ensure_read()?;
         let mut coverage = Coverage::open(&meta.coverage_dir())?;
         coverage.retain(|subject| !meta.samples.was_removed(subject.0))?;
         meta.import_log().erase(engine, meta, self.purge)?;

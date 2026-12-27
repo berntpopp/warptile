@@ -71,7 +71,31 @@ pub type OpenedStore = (WarptileEngine, StoreMeta, Option<Arc<FileEnvelopeKeyrin
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
-    open_store_for_write_mode(access, false, None).await
+    open_store_for_write_mode(access, WriteMode::default(), None).await
+}
+
+/// Like [`open_store_for_write`], for a command that changes the callsets of few people. Pages with
+/// other callsets are not read.
+///
+/// # Errors
+/// Propagates storage, keyring, catalog, or sidecar metadata errors.
+pub async fn open_store_for_few(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    let mode = WriteMode {
+        few_people: true,
+        ..WriteMode::default()
+    };
+    open_store_for_write_mode(access, mode, None).await
+}
+
+/// What a command that changes the store does with it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WriteMode {
+    /// It is a bulk load.
+    pub bulk_load: bool,
+    /// It looks only at callsets of the people that it changes, so that others are not read. See
+    /// `EngineConfig::callsets_on_demand`: before it removes something because no callset needs it, it
+    /// must ask whether all pages could be read.
+    pub few_people: bool,
 }
 
 /// Like [`open_store_for_write`], for a bulk load or with a storage profile override.
@@ -82,11 +106,11 @@ pub async fn open_store_for_write(access: &StoreAccessArgs) -> Result<OpenedStor
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_write_mode(
     access: &StoreAccessArgs,
-    bulk_load: bool,
+    mode: WriteMode,
     profile_override: Option<StorageProfile>,
 ) -> Result<OpenedStore, CoreError> {
     finish_pending_erasure(access).await?;
-    open_for_write(access, bulk_load, profile_override).await
+    open_for_write(access, mode, profile_override).await
 }
 
 /// Finishes an erasure that a crashed command left behind. The caller must hold the write lock.
@@ -95,7 +119,12 @@ pub async fn open_store_for_write_mode(
 /// Propagates the errors of opening the store and of the erasure.
 pub async fn finish_pending_erasure(access: &StoreAccessArgs) -> Result<(), CoreError> {
     if let Some(pending) = PendingErasure::load(&access.local_state_root()?)? {
-        let (mut engine, mut meta, _keyring) = open_for_write(access, false, None).await?;
+        let mode = WriteMode {
+            // A switch concerns all callsets that are the current ones.
+            few_people: pending.switch.is_none(),
+            ..WriteMode::default()
+        };
+        let (mut engine, mut meta, _keyring) = open_for_write(access, mode, None).await?;
         erasure::complete(pending, access, &mut engine, &mut meta).await?;
         after_change(&mut engine, access).await;
     }
@@ -120,7 +149,10 @@ pub async fn open_engine(
 
 async fn open_for_write(
     access: &StoreAccessArgs,
-    bulk_load: bool,
+    WriteMode {
+        bulk_load,
+        few_people,
+    }: WriteMode,
     profile_override: Option<StorageProfile>,
 ) -> Result<OpenedStore, CoreError> {
     let state_root = access.local_state_root()?;
@@ -128,6 +160,7 @@ async fn open_for_write(
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
         durable_wal: !bulk_load,
+        callsets_on_demand: few_people,
         max_wal_bytes: if bulk_load {
             u64::MAX
         } else {
