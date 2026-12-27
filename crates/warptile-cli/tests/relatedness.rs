@@ -551,11 +551,14 @@ fn loco_accounts_for_the_other_chromosomes() {
     for contig in ["chr1", "chr2", "chrX"] {
         let (own, plain) = (on(&rows, contig), on(&plain, contig));
         let known = |row: &&Row| row["SE"] != "NA";
-        assert!(!own.is_empty());
+        assert_eq!(own.len(), plain.len());
+        let mut compared = 0;
         for (row, plain) in own.iter().zip(&plain).filter(|(_, p)| known(p)) {
             assert_eq!((&row["POS"], &row["N"]), (&plain["POS"], &plain["N"]));
             assert!(number(row, "SE") < number(plain, "SE"), "{row:?}");
+            compared += 1;
         }
+        assert_ne!(compared, 0, "{contig}");
     }
 
     let fewer = [&loco[..], &["--loco-sites", "300"]].concat();
