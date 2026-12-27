@@ -6,9 +6,9 @@ use std::io::{BufReader, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 
+use aws_lc_rs::digest::{Context, SHA256};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tracing::warn;
 use warptile_catalog::{allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos};
 use warptile_core::{ConsequenceClass, ConsequenceSet, CoreError, WindowId};
@@ -176,7 +176,8 @@ fn check_text_fields(plan: &ImportPlan) -> Result<(), CoreError> {
     })
 }
 
-/// SHA-256 of a file in hexadecimal form.
+/// SHA-256 of a file in hexadecimal form. Large imports wait for it, and without instructions of the
+/// processor for SHA `aws-lc` takes half the time of `sha2`.
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] on I/O errors.
@@ -184,7 +185,7 @@ pub fn sha256_of(path: &Path) -> Result<String, CoreError> {
     use std::fmt::Write as _;
     let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
     let mut reader = BufReader::new(File::open(path).map_err(io_err)?);
-    let mut hash = Sha256::new();
+    let mut hash = Context::new(&SHA256);
     let mut buffer = vec![0_u8; 1 << 20];
     loop {
         let len = reader.read(&mut buffer).map_err(io_err)?;
@@ -193,10 +194,14 @@ pub fn sha256_of(path: &Path) -> Result<String, CoreError> {
         }
         hash.update(buffer.get(..len).unwrap_or_default());
     }
-    Ok(hash.finalize().iter().fold(String::new(), |mut text, b| {
-        let _ = write!(text, "{b:02x}");
-        text
-    }))
+    Ok(hash
+        .finish()
+        .as_ref()
+        .iter()
+        .fold(String::new(), |mut text, b| {
+            let _ = write!(text, "{b:02x}");
+            text
+        }))
 }
 
 struct JoinTotals {

@@ -7,7 +7,7 @@ use tempfile::TempDir;
 use warptile_codec::filters::bitround_f32_slice;
 use warptile_core::CoreError;
 use warptile_io::{
-    VCZ_FILTER_BYTE_SHUFFLE, VczExportOptions, VczStreamingWriter, VczVariantRecord,
+    VCZ_FILTER_BYTE_SHUFFLE, VczExportOptions, VczSite, VczStreamingWriter, VczVariantRecord,
     read_vcz_store, write_vcz_store,
 };
 
@@ -466,5 +466,86 @@ fn vcz_streaming_push_flat_variant_matches_write_vcz_store_exact() -> TestResult
         &read_vcz_store(&empty_stream)?,
         &read_vcz_store(&empty_batch)?,
     );
+    Ok(())
+}
+
+/// Rows filled together over several slabs give the files of rows appended one by one, with any
+/// number of threads. Exports with the former name of the shuffle filter stay readable.
+#[test]
+fn vcz_rows_filled_together_match_single_rows() -> TestResult {
+    let dir = TempDir::new()?;
+    let samples: Vec<String> = (0..5).map(|i| format!("s{i}")).collect();
+    let contigs = ["1".to_owned()];
+    let opts = VczExportOptions {
+        chunk_variants: 3,
+        chunk_samples: 2,
+        ..VczExportOptions::default()
+    };
+    let value =
+        |row: usize, sample: usize| i8::try_from((row * 7 + sample * 3) % 4).map_or(0, |v| v - 1);
+    let sites: Vec<VczSite<'_>> = (1..=200)
+        .map(|position_1based| VczSite {
+            contig_index: 0,
+            position_1based,
+            ref_allele: "A",
+            alt_allele: if position_1based == 77 { "CGT" } else { "C" },
+        })
+        .collect();
+    let single = dir.path().join("single");
+    let mut writer = VczStreamingWriter::create(&single, &contigs, &samples, true, opts)?;
+    for (row, site) in sites.iter().enumerate() {
+        let genotypes: Vec<i8> = (0..10).map(|s| value(row, s)).collect();
+        let phased: Vec<bool> = (0..5).map(|s| value(row, s) > 0).collect();
+        let dosages: Vec<f32> = (0..5).map(|s| f32::from(value(row, s))).collect();
+        let (reference, alt) = (site.ref_allele, site.alt_allele);
+        let (contig, pos) = (site.contig_index, site.position_1based);
+        let values = (&genotypes, &phased, Some(dosages.as_slice()));
+        writer.push_flat_variant(contig, pos, reference, alt, values.0, values.1, values.2)?;
+    }
+    let expected = writer.finish()?;
+    for threads in [1, 7] {
+        let together = dir.path().join(format!("together{threads}"));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()?;
+        let report = pool.install(|| {
+            let mut writer = VczStreamingWriter::create(&together, &contigs, &samples, true, opts)?;
+            for (part, sites) in sites.chunks(83).enumerate() {
+                writer.push_rows(sites, |index, out| {
+                    let row = part * 83 + index;
+                    for (s, slot) in out.genotypes.iter_mut().enumerate() {
+                        *slot = value(row, s);
+                    }
+                    for (s, slot) in out.phased.iter_mut().enumerate() {
+                        *slot = value(row, s) > 0;
+                    }
+                    for (s, slot) in out.dosages.into_iter().flatten().enumerate() {
+                        *slot = f32::from(value(row, s));
+                    }
+                    Ok(())
+                })?;
+            }
+            writer.finish()
+        })?;
+        assert_eq!(report, expected);
+        for array in fs::read_dir(&single)?.collect::<Result<Vec<_>, _>>()? {
+            if array.file_type()?.is_dir() {
+                for file in fs::read_dir(array.path())?.collect::<Result<Vec<_>, _>>()? {
+                    let other = together.join(array.file_name()).join(file.file_name());
+                    assert_eq!(fs::read(file.path())?, fs::read(other)?, "{file:?}");
+                }
+            }
+        }
+    }
+
+    let before = read_vcz_store(&single)?;
+    let meta = single.join("variant_position/.zarray");
+    let text = fs::read_to_string(&meta)?;
+    assert!(text.contains("\"shuffle\""));
+    fs::write(
+        &meta,
+        text.replace("\"shuffle\"", "\"warptile-byte-shuffle\""),
+    )?;
+    assert_datasets_bit_exact(&read_vcz_store(&single)?, &before);
     Ok(())
 }

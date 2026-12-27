@@ -19,6 +19,7 @@ pub use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
 #[path = "store_meta_sites.rs"]
 mod sites;
 use sites::SiteIndex;
+pub use sites::WindowAlleles;
 
 pub(crate) const CONTIGS_FILE: &str = "contigs.json";
 pub(crate) const HEADERS_FILE: &str = "headers.whdr";

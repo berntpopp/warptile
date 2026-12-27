@@ -8,8 +8,6 @@
 //!   `32`-site `WCMP` block and `< 32 KiB` `RareMiniBlock`, preserving single-block `GetRange`
 //!   partial reads and 100% backward compatibility with legacy uncompressed `WSTP` tiles.
 
-use std::collections::HashMap;
-
 use croaring::Bitmap;
 use rayon::prelude::*;
 use warptile_codec::{
@@ -271,7 +269,7 @@ pub(crate) fn decode_sites(
     let wstp_bytes = cur.read_slice(cur.remaining())?;
     let parsed = parse_wstp_full(wstp_bytes)?;
     let only = only.filter(|_| parsed.can_leave_out_blocks());
-    let mut by_idx: HashMap<u32, SitePlane> = HashMap::new();
+    let mut planes: Vec<SitePlane> = Vec::new();
     for &idx in &parsed.empty_idxs {
         let plane = SitePlane::new(
             idx,
@@ -281,7 +279,7 @@ pub(crate) fn decode_sites(
             Bitmap::new(),
             Vec::new(),
         )?;
-        by_idx.insert(idx, plane);
+        planes.push(plane);
     }
 
     let common_payload = wstp_bytes
@@ -308,14 +306,7 @@ pub(crate) fn decode_sites(
                 "common block key bounds mismatch".to_owned(),
             ));
         }
-        for site in sites {
-            let plane = SitePlane::from_decoded(site);
-            if by_idx.insert(plane.allele_idx(), plane).is_some() {
-                return Err(CoreError::Codec(
-                    "duplicate site plane across encodings".to_owned(),
-                ));
-            }
-        }
+        planes.extend(sites.into_iter().map(SitePlane::from_decoded));
     }
 
     if parsed.rare_count > 0 {
@@ -341,33 +332,33 @@ pub(crate) fn decode_sites(
         if only.is_none() && rare_entries.len() != parsed.rare_count {
             return Err(CoreError::Codec("rare site count mismatch".to_owned()));
         }
+        planes.reserve(rare_entries.len());
         for (i, entry) in rare_entries.iter().enumerate() {
-            let plane = SitePlane::from_rare_entry(entry, parsed.has_gq(i))?;
-            if by_idx.insert(plane.allele_idx(), plane).is_some() {
-                return Err(CoreError::Codec(
-                    "duplicate rare/common site plane".to_owned(),
-                ));
-            }
+            planes.push(SitePlane::from_rare_entry(entry, parsed.has_gq(i))?);
         }
     }
 
-    if let Some(order) = parsed.explicit_order.filter(|_| only.is_none()) {
-        if order.len() != by_idx.len() {
-            return Err(CoreError::Codec("site order length mismatch".to_owned()));
-        }
-        let mut out = Vec::with_capacity(order.len());
-        for idx in order {
-            let site = by_idx
-                .remove(&idx)
-                .ok_or_else(|| CoreError::Codec("site order references missing site".to_owned()))?;
-            out.push(site);
-        }
-        Ok(out)
-    } else {
-        let mut out: Vec<SitePlane> = by_idx.into_values().collect();
-        out.sort_unstable_by_key(SitePlane::allele_idx);
-        Ok(out)
+    // The empty, common and rare ones are three ascending runs, which a stable sort only merges.
+    planes.sort_by_key(SitePlane::allele_idx);
+    let is_twice = |pair: &[SitePlane]| matches!(pair, [a, b] if a.allele_idx() == b.allele_idx());
+    if planes.windows(2).any(is_twice) {
+        return Err(CoreError::Codec("duplicate site plane".to_owned()));
     }
+    let Some(order) = parsed.explicit_order.filter(|_| only.is_none()) else {
+        return Ok(planes);
+    };
+    if order.len() != planes.len() {
+        return Err(CoreError::Codec("site order length mismatch".to_owned()));
+    }
+    let indices: Vec<u32> = planes.iter().map(SitePlane::allele_idx).collect();
+    let mut planes: Vec<Option<SitePlane>> = planes.into_iter().map(Some).collect();
+    let mut take = |idx: u32| {
+        let at = indices.binary_search(&idx).ok()?;
+        planes.get_mut(at)?.take()
+    };
+    let missing = || CoreError::Codec("site order references missing site".to_owned());
+    let sites = order.into_iter().map(|idx| take(idx).ok_or_else(missing));
+    sites.collect()
 }
 
 /// Zero-copy point lookup of `allele_idx` inside a `WSTP` payload, populating `(het_out, hom_out)`

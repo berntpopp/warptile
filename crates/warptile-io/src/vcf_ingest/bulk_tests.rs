@@ -38,12 +38,12 @@ fn run(
         list_sites: false,
         list_reads: false,
     };
-    let lines: Vec<NumberedLine> = LINES
+    let lines: Vec<NumberedLine<'_>> = LINES
         .iter()
         .zip(3_u64..)
         .map(|(text, number)| NumberedLine {
             number,
-            text: (*text).to_owned(),
+            text: (*text).into(),
             columns: None,
         })
         .collect();
@@ -113,8 +113,11 @@ fn plain_calls_match_the_full_parser() {
 /// alleles can share a position. No `REF` is longer than three bases.
 ///
 /// [`VariantSource`]: super::source::VariantSource
-fn whole_positions(lines: &[NumberedLine], batch: usize) -> Vec<&[NumberedLine]> {
-    let place = |line: &NumberedLine| {
+fn whole_positions<'l, 't>(
+    lines: &'l [NumberedLine<'t>],
+    batch: usize,
+) -> Vec<&'l [NumberedLine<'t>]> {
+    let place = |line: &NumberedLine<'_>| {
         let mut cols = line.text.split('\t');
         let contig = cols.next().unwrap().to_owned();
         (contig, cols.next().unwrap().parse::<u64>().unwrap())
@@ -184,12 +187,12 @@ fn sparse_text(seed: u64) -> Vec<String> {
 fn sparse_lines_match_cell_by_cell_conversion() {
     let header = HeaderInfo::new(&HEADER.parse().unwrap());
     for seed in 0..60 {
-        let lines: Vec<NumberedLine> = sparse_text(seed)
+        let lines: Vec<NumberedLine<'_>> = sparse_text(seed)
             .into_iter()
             .zip(3..)
             .map(|(text, number)| NumberedLine {
                 number,
-                text,
+                text: text.into(),
                 columns: None,
             })
             .collect();
@@ -267,7 +270,7 @@ fn a_line_tells_which_genotypes_lack_reads() {
         let line = format!("chr1 9 . A G,T . . {info} {format} {cells}").replace(' ', "\t");
         let lines = [NumberedLine {
             number: 3,
-            text: line,
+            text: line.into(),
             columns: None,
         }];
         let (mut state, mut contigs) = (IngestStreamState::default(), ContigRegistry::new());
@@ -313,7 +316,7 @@ fn site_lists_have_the_usual_phase_of_a_line() {
         let line = format!("chr1 9 . A G . . . GT {cells}").replace(' ', "\t");
         let lines = [NumberedLine {
             number: 3,
-            text: line,
+            text: line.into(),
             columns: None,
         }];
         let (mut state, mut contigs) = (IngestStreamState::default(), ContigRegistry::new());
@@ -345,7 +348,7 @@ fn contradicting_calls_are_counted_in_every_form_of_a_line() {
         let text = format!("chr1 9 . A G . PASS . GT {cells}").replace(' ', "\t");
         NumberedLine {
             number,
-            text,
+            text: text.into(),
             columns: None,
         }
     });

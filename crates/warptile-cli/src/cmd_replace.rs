@@ -132,7 +132,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         "retracted_events": retracted_events,
         "committed_seq": snapshot.seq.0,
     });
-    report_notes(&options, &mut report);
+    report_notes(Path::new(&args.input), &options, &mut report)?;
     Ok(report)
 }
 

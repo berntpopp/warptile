@@ -1,11 +1,8 @@
-//! `BCF` records as the site columns of a `VCF` line and the columns of the samples. Records are read
-//! one after another and converted in parallel.
+//! `BCF` records as the site columns of a `VCF` line and the columns of the samples. Every
+//! record can be converted on its own.
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::io::Read;
-use std::panic::resume_unwind;
-use std::thread;
+use std::ops::Range;
 
 use noodles::vcf::variant::RecordBuf;
 use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
@@ -15,155 +12,64 @@ use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
 use noodles::vcf::variant::record_buf::samples::sample::value::Array as SampleArray;
 use noodles::vcf::variant::record_buf::samples::sample::value::Genotype;
 use noodles::{bcf, vcf};
-use rayon::prelude::*;
 use warptile_core::CoreError;
 
 use super::bcf_columns::{BcfColumns, has_field_without_values};
 use super::bcf_info::keep_info;
 use super::source::MAX_RECORD_BYTES;
 
-/// Records converted at once, unless they are long.
-const RECORDS_AHEAD: usize = 1024;
-/// Size at which records are converted at once with fewer of them. Text is a few times longer.
-const BYTES_AHEAD: usize = 8 * 1024 * 1024;
-
-/// Buffers of one record.
-#[derive(Default)]
-struct Record {
-    bytes: Vec<u8>,
-    line: String,
-    columns: Option<BcfColumns>,
-    failed: Option<CoreError>,
-}
-
-/// The records of a `BCF` file.
-pub(super) struct BcfRecords<'r> {
-    reader: Box<dyn Read + Send + 'r>,
-    ready: VecDeque<Record>,
-    /// Records that are not converted yet.
-    next: Vec<Record>,
-    /// Nothing was read yet.
-    unread: bool,
-    used: Vec<Record>,
-    /// Names of the `INFO` fields to read, if not all.
-    pub(super) kept_info: Option<&'static [&'static str]>,
-}
-
-impl<'r> BcfRecords<'r> {
-    pub(super) fn new(reader: Box<dyn Read + Send + 'r>) -> Self {
-        Self {
-            reader,
-            ready: VecDeque::new(),
-            next: Vec::new(),
-            unread: true,
-            used: Vec::new(),
-            kept_info: None,
-        }
-    }
-
-    /// Puts the next record into `line`, and its samples into `columns` unless `line` has them;
-    /// `false` at end of input.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] for overlong, truncated, or malformed records, in their order.
-    pub(super) fn next_line(
-        &mut self,
-        header: &vcf::Header,
-        line: &mut String,
-        columns: &mut Option<BcfColumns>,
-    ) -> Result<bool, CoreError> {
-        if self.ready.is_empty() {
-            self.convert_ahead(header);
-        }
-        let Some(mut record) = self.ready.pop_front() else {
-            return Ok(false);
+/// The place of every whole record at the start of `bytes`, and the length of all of them. The last
+/// record can be cut off if there is `more`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for overlong or truncated records, with the number of those before.
+#[allow(clippy::type_complexity)]
+pub(super) fn split_records(
+    bytes: &[u8],
+    more: bool,
+) -> Result<(Vec<Range<usize>>, usize), (u64, CoreError)> {
+    let mut places = Vec::new();
+    let mut at = 0_usize;
+    while at < bytes.len() {
+        let length = |from: usize| word(bytes, at.saturating_add(from)).map(u64::from);
+        let whole = length(0).zip(length(4)).map(|(a, b)| a.saturating_add(b));
+        let failed = |text| {
+            let count = u64::try_from(places.len()).unwrap_or(u64::MAX);
+            Err((count, CoreError::Codec(text)))
         };
-        if let Some(e) = record.failed.take() {
-            return Err(e);
+        if let Some(length) = whole.filter(|len| *len > MAX_RECORD_BYTES) {
+            return failed(format!(
+                "record length {length} exceeds {MAX_RECORD_BYTES} bytes"
+            ));
         }
-        std::mem::swap(line, &mut record.line);
-        if let Some(done) = std::mem::replace(columns, record.columns.take()) {
-            record.bytes = done.into_record();
+        let end = whole.and_then(|len| at.checked_add(usize::try_from(len).ok()?)?.checked_add(8));
+        match end.filter(|end| *end <= bytes.len()) {
+            Some(end) => {
+                places.push(at..end);
+                at = end;
+            }
+            None if more => break,
+            None => return failed("record is truncated".to_owned()),
         }
-        self.used.push(record);
-        Ok(true)
     }
-
-    /// Converts the records read last, and reads the ones after them meanwhile.
-    fn convert_ahead(&mut self, header: &vcf::Header) {
-        if self.unread {
-            self.unread = false;
-            self.next = read_ahead(&mut self.reader, std::mem::take(&mut self.used));
-        }
-        let mut records = std::mem::take(&mut self.next);
-        let is_last = records.is_empty() || records.iter().any(|r| r.failed.is_some());
-        let kept_info = self.kept_info;
-        let (reader, used) = (&mut self.reader, std::mem::take(&mut self.used));
-        // Reading mostly waits for other threads, so it gets a thread of its own.
-        self.next = thread::scope(|scope| {
-            let next = (!is_last).then(|| scope.spawn(|| read_ahead(reader, used)));
-            records.par_iter_mut().for_each(|record| {
-                if record.failed.is_none() {
-                    record.line.clear();
-                    if let Some(kept) = kept_info {
-                        keep_info(&mut record.bytes, kept, header);
-                    }
-                    let bytes = std::mem::take(&mut record.bytes);
-                    match convert(bytes, header, &mut record.line) {
-                        Ok(columns) => record.columns = columns,
-                        Err(e) => record.failed = Some(e),
-                    }
-                }
-            });
-            let next = next.map(|next| next.join().unwrap_or_else(|e| resume_unwind(e)));
-            next.unwrap_or_default()
-        });
-        self.ready = records.into();
-    }
+    Ok((places, at))
 }
 
-/// Reads the next records into the buffers `used`: none at the end, and nothing after an error.
-fn read_ahead(reader: &mut dyn Read, mut used: Vec<Record>) -> Vec<Record> {
-    let mut records = Vec::new();
-    let mut bytes = 0_usize;
-    while records.len() < RECORDS_AHEAD && bytes < BYTES_AHEAD {
-        let mut record = used.pop().unwrap_or_default();
-        match read_record(reader, &mut record.bytes) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => record.failed = Some(e),
-        }
-        bytes = bytes.saturating_add(record.bytes.len());
-        let failed = record.failed.is_some();
-        records.push(record);
-        if failed {
-            break;
-        }
-    }
-    records
-}
-
-/// Reads one record with its two lengths into `bytes`; `false` at end of input.
-fn read_record(reader: &mut dyn Read, bytes: &mut Vec<u8>) -> Result<bool, CoreError> {
-    let io_err = |e: std::io::Error| CoreError::Codec(format!("cannot read record: {e}"));
-    bytes.clear();
-    reader.take(8).read_to_end(bytes).map_err(io_err)?;
-    if bytes.is_empty() {
-        return Ok(false);
-    }
-    let truncated = || CoreError::Codec("record is truncated".to_owned());
-    let length = |at| word(bytes, at).map(u64::from).ok_or_else(truncated);
-    let body_len = length(0)?.saturating_add(length(4)?);
-    if body_len > MAX_RECORD_BYTES {
-        return Err(CoreError::Codec(format!(
-            "record length {body_len} exceeds {MAX_RECORD_BYTES} bytes"
-        )));
-    }
-    let got = reader.take(body_len).read_to_end(bytes).map_err(io_err)?;
-    if u64::try_from(got).unwrap_or(0) != body_len {
-        return Err(truncated());
-    }
-    Ok(true)
+/// `record` as the columns of a `VCF` line: all of them, or those before the samples and
+/// the samples. Of `INFO` only the fields `kept` are read, if given.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for a malformed record.
+pub(super) fn line_of_record(
+    record: &[u8],
+    kept: Option<&[&str]>,
+    header: &vcf::Header,
+) -> Result<(String, Option<BcfColumns>), CoreError> {
+    let bytes = kept.and_then(|kept| keep_info(record, kept, header));
+    let bytes = bytes.unwrap_or_else(|| record.to_vec());
+    let mut line = String::new();
+    let columns = convert(bytes, header, &mut line)?;
+    Ok((line, columns))
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {

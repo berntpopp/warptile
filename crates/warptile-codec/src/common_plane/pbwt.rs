@@ -5,24 +5,15 @@ use croaring::Bitmap;
 use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 
-use crate::bitmap_from_u16s;
-use crate::is_subset_plane;
-use crate::wire_ext::{
-    codec_err, portable_bytes, read_subject_bitmap, read_varint_u32, read_varint_usize,
-    varint_len_u64, write_len,
-};
+use super::Words;
+use crate::wire_ext::{codec_err, read_varint_u32, read_varint_usize, write_len};
 
-const STRIPE_WORDS: usize = 1024;
+pub(super) const STRIPE_WORDS: usize = 1024;
 /// Words with a bit for both haplotypes of every subject of a stripe.
 const HAPLOTYPE_WORDS: usize = 2 * STRIPE_WORDS;
-pub(super) const SUBSET_EMPTY: u8 = 0;
-pub(super) const SUBSET_FULL: u8 = 1;
-pub(super) const SUBSET_DEFICIT: u8 = 2;
-pub(super) const SUBSET_DIRECT: u8 = 3;
-pub(super) const SUBSET_RANK_BITS: u8 = 4;
 
 #[inline]
-fn set_word_bit(words: &mut [u64], bit_idx: u32) {
+pub(super) fn set_word_bit(words: &mut [u64], bit_idx: u32) {
     let w = usize::try_from(bit_idx / 64).unwrap_or(0);
     let s = bit_idx % 64;
     if let Some(slot) = words.get_mut(w) {
@@ -31,26 +22,10 @@ fn set_word_bit(words: &mut [u64], bit_idx: u32) {
 }
 
 #[inline]
-fn get_word_bit(words: &[u64], bit_idx: u32) -> bool {
+pub(super) fn get_word_bit(words: &[u64], bit_idx: u32) -> bool {
     let w = usize::try_from(bit_idx / 64).unwrap_or(0);
     let s = bit_idx % 64;
     words.get(w).is_some_and(|&word| ((word >> s) & 1) == 1)
-}
-
-/// Set of the subjects in `words`, at most [`STRIPE_WORDS`] of them.
-fn words_to_bitmap(words: &[u64], scratch: &mut Vec<u16>) -> Bitmap {
-    scratch.clear();
-    for (index, &word_init) in (0..=u16::MAX >> 6).zip(words) {
-        let base = index << 6;
-        let mut word = word_init;
-        while word != 0 {
-            // Below 64, so the sum stays inside the stripe.
-            let bit = u16::try_from(word.trailing_zeros()).unwrap_or(0);
-            scratch.push(base | bit);
-            word &= word - 1;
-        }
-    }
-    bitmap_from_u16s(scratch)
 }
 
 /// Lengths of the alternating runs of a bit sequence that starts with a (possibly empty) run of
@@ -160,7 +135,6 @@ pub(super) struct PbwtState {
     ones_scratch: Vec<u32>,
     /// One bit per haplotype.
     bits: Vec<u64>,
-    decode_ids: Vec<u16>,
 }
 
 impl PbwtState {
@@ -177,7 +151,6 @@ impl PbwtState {
             ones_scratch: vec![0_u32; perm.len()],
             perm,
             bits: vec![0_u64; HAPLOTYPE_WORDS],
-            decode_ids: Vec::new(),
         })
     }
 
@@ -233,6 +206,17 @@ impl PbwtState {
         self.move_carriers();
     }
 
+    /// [`Self::advance`] for sets with one bit per subject.
+    pub(super) fn advance_words(&mut self, carriers: &[u64], hom_alt: &[u64]) {
+        let (first, second) = self.planes_mut();
+        for (to, from) in [(first, carriers), (second, hom_alt)] {
+            for (to, from) in to.iter_mut().zip(from) {
+                *to = *from;
+            }
+        }
+        self.move_carriers();
+    }
+
     /// Moves the haplotypes without the allele before those with it, by the bits of the site.
     fn move_carriers(&mut self) {
         const STEP: usize = 8;
@@ -283,7 +267,7 @@ impl PbwtState {
     pub(super) fn decode_2w_and_advance(
         &mut self,
         runs: &[u32],
-    ) -> Result<(Bitmap, Bitmap), CoreError> {
+    ) -> Result<(Words, Words), CoreError> {
         let (first, second) = self.planes_mut();
         first.fill(0);
         second.fill(0);
@@ -315,19 +299,16 @@ impl PbwtState {
         {
             tail.copy_from_slice(moved);
         }
-        let mut ids = std::mem::take(&mut self.decode_ids);
         let (carriers, hom_alt) = self.planes_mut();
         if hom_alt.iter().zip(&*carriers).any(|(&h, &c)| (h & !c) != 0) {
             return Err(codec_err(
                 "HOM_ALT haplotype plane in 2W PBWT is not a subset of carriers",
             ));
         }
-        let planes = [carriers, hom_alt].map(|words| words_to_bitmap(words, &mut ids));
-        self.decode_ids = ids;
-        Ok(planes.into())
+        Ok((Words::from(&*carriers), Words::from(&*hom_alt)))
     }
 
-    pub(super) fn decode_1w(&mut self, runs: &[u32]) -> Result<Bitmap, CoreError> {
+    pub(super) fn decode_1w(&mut self, runs: &[u32]) -> Result<Words, CoreError> {
         const STEP: usize = 8;
         // The first haplotypes in their order.
         let mut count = 0_usize;
@@ -362,7 +343,7 @@ impl PbwtState {
         if !left.is_empty() {
             return Err(codec_err("PBWT runs do not cover universe"));
         }
-        Ok(words_to_bitmap(&car_words, &mut self.decode_ids))
+        Ok(car_words.into())
     }
 }
 
@@ -429,155 +410,12 @@ pub(super) fn decode_pbwt_runs(
     Ok((inline_hom_alt, runs))
 }
 
-fn pack_rank_subset(carriers: &Bitmap, plane: &Bitmap, carrier_count: usize) -> Vec<u8> {
-    let mut plane_words = [0_u64; STRIPE_WORDS];
-    for s in plane.to_vec() {
-        set_word_bit(&mut plane_words, s);
-    }
-    let rank_bytes = carrier_count.div_ceil(8);
-    let mut out = Vec::with_capacity(1 + rank_bytes);
-    out.push(SUBSET_RANK_BITS);
-    out.resize(1 + rank_bytes, 0);
-    if let Some(packed) = out.get_mut(1..) {
-        for (rank, s) in carriers.to_vec().into_iter().enumerate() {
-            if get_word_bit(&plane_words, s)
-                && let Some(byte) = packed.get_mut(rank / 8)
-            {
-                *byte |= 1_u8 << (rank % 8);
-            }
-        }
-    }
-    out
-}
-
-/// Encodes a subset bitmap (`plane ⊆ carriers`) using the smallest of:
-/// empty (`1 B`), full (`1 B`), rank-aligned 1-bit/carrier slice (`1 + ceil(k/8) B`),
-/// deficit `carriers \ plane` (e.g. `fail = carriers \ pass`), or direct portable Roaring.
-pub(super) fn encode_subset_plane(carriers: &Bitmap, plane: &Bitmap) -> Result<Vec<u8>, CoreError> {
-    let plane_card = plane.cardinality();
-    if plane_card == 0 {
-        return Ok(vec![SUBSET_EMPTY]);
-    }
-    let carrier_card = carriers.cardinality();
-    if plane_card == carrier_card {
-        return Ok(vec![SUBSET_FULL]);
-    }
-    let deficit_card = carrier_card - plane_card;
-    let (mode, roaring_raw) = if deficit_card <= plane_card {
-        (SUBSET_DEFICIT, portable_bytes(&carriers.andnot(plane)))
-    } else {
-        (SUBSET_DIRECT, portable_bytes(plane))
-    };
-    let k = usize::try_from(carrier_card).unwrap_or(0);
-    let rank_total = 1 + k.div_ceil(8);
-    let roaring_total =
-        1 + varint_len_u64(u64::try_from(roaring_raw.len()).unwrap_or(0)) + roaring_raw.len();
-    if rank_total < roaring_total {
-        return Ok(pack_rank_subset(carriers, plane, k));
-    }
-    let mut w = WireWriter::with_capacity(roaring_total);
-    w.write_u8(mode);
-    write_len(&mut w, roaring_raw.len(), "subset bitmap length")?;
-    w.write_raw(&roaring_raw);
-    Ok(w.into_bytes())
-}
-
-/// Members of `carriers` whose rank has its bit set in `raw`.
-fn select_ranks(carriers: &Bitmap, raw: &[u8]) -> Bitmap {
-    let ids = carriers.to_vec();
-    let mut selected = vec![0_u16; ids.len()];
-    let mut count = 0_usize;
-    for (byte, ids) in raw.iter().zip(ids.chunks(8)) {
-        for (rank, &id) in (0..8).zip(ids) {
-            // Not branching on the bit, which follows no pattern.
-            if let Some(slot) = selected.get_mut(count) {
-                *slot = u16::try_from(id).unwrap_or(u16::MAX);
-            }
-            count += usize::from((byte >> rank) & 1);
-        }
-    }
-    selected.truncate(count);
-    bitmap_from_u16s(&selected)
-}
-
-/// `None` stands for all carriers.
-pub(super) fn read_subset_plane(
-    cur: &mut WireCursor<'_>,
-    carriers: &Bitmap,
-    bound: u32,
-    name: &str,
-) -> Result<Option<Bitmap>, CoreError> {
-    match cur.read_u8()? {
-        SUBSET_EMPTY => Ok(Some(Bitmap::new())),
-        SUBSET_FULL => Ok(None),
-        SUBSET_DEFICIT => {
-            let deficit = read_subject_bitmap(cur, bound)?;
-            if deficit.is_empty() || !is_subset_plane(&deficit, carriers) {
-                return Err(codec_err(format!(
-                    "{name} deficit plane is invalid or not a subset of its carriers"
-                )));
-            }
-            Ok(Some(carriers.andnot(&deficit)))
-        }
-        SUBSET_DIRECT => {
-            let direct = read_subject_bitmap(cur, bound)?;
-            if direct.is_empty() || !is_subset_plane(&direct, carriers) {
-                return Err(codec_err(format!(
-                    "{name} plane is invalid or not a subset of its carriers"
-                )));
-            }
-            Ok(Some(direct))
-        }
-        SUBSET_RANK_BITS => decode_rank_bits_subset(cur, carriers, name).map(Some),
-        other => Err(codec_err(format!("invalid {name} subset mode {other}"))),
-    }
-}
-
-pub(super) fn decode_rank_bits_subset(
-    cur: &mut WireCursor<'_>,
-    carriers: &Bitmap,
-    name: &str,
-) -> Result<Bitmap, CoreError> {
-    let k = usize::try_from(carriers.cardinality()).unwrap_or(0);
-    let raw = cur.read_slice(k.div_ceil(8))?;
-    let rem = k % 8;
-    if rem != 0 && raw.last().is_some_and(|&b| (b >> rem) != 0) {
-        return Err(codec_err(format!(
-            "non-zero padding bits in {name} rank plane"
-        )));
-    }
-    let bm = select_ranks(carriers, raw);
-    if bm.is_empty() || bm.cardinality() == carriers.cardinality() {
-        return Err(codec_err(format!("non-canonical {name} rank plane")));
-    }
-    Ok(bm)
-}
-
-pub(super) fn skip_subset_plane(
-    cur: &mut WireCursor<'_>,
-    carrier_count: usize,
-    name: &str,
-) -> Result<(), CoreError> {
-    match cur.read_u8()? {
-        SUBSET_EMPTY | SUBSET_FULL => Ok(()),
-        SUBSET_DEFICIT | SUBSET_DIRECT => {
-            let len = read_varint_usize(cur, "subset bitmap length")?;
-            let _ = cur.read_slice(len)?;
-            Ok(())
-        }
-        SUBSET_RANK_BITS => {
-            let _ = cur.read_slice(carrier_count.div_ceil(8))?;
-            Ok(())
-        }
-        other => Err(codec_err(format!("invalid {name} subset mode {other}"))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::bitmap_from_words;
 
     /// The decoder must follow the encoder's permutation site by site.
     #[test]
@@ -627,6 +465,7 @@ mod tests {
             let (carriers, homs) = (Bitmap::of(&carriers), Bitmap::of(&homs));
             let (_, runs) = encoder.runs_and_advance(&carriers, &homs);
             let planes = decoder.decode_2w_and_advance(&runs).unwrap();
+            let planes = (bitmap_from_words(&planes.0), bitmap_from_words(&planes.1));
             assert_eq!(planes, (carriers, homs));
             assert_eq!(decoder.perm, encoder.perm, "after site {step}");
         }

@@ -31,6 +31,7 @@ pub mod rgfa;
 pub mod site_list;
 pub mod stored_callset;
 pub mod vcf_export;
+mod vcf_header;
 pub mod vcf_ingest;
 pub mod vcf_tags;
 pub mod vcz;
@@ -72,7 +73,6 @@ pub use vcf_export::{
     export_cohort_summary_bcf, export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
     site_batches,
 };
-pub use vcf_ingest::open_text;
 pub use vcf_ingest::{
     HeldCapsules, IngestNotes, IngestedCallset, MAX_VCF_HEADER_BYTES, SpooledCallsets,
     StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput,
@@ -84,9 +84,10 @@ pub use vcf_ingest::{
     into_callset_submission, spool_vcf_or_bcf_path, stream_vcf_bulk, stream_vcf_bulk_collapsing,
     stream_vcf_reader_bulk_collapsing, to_callset_submission,
 };
+pub use vcf_ingest::{open_text, unusual_source};
 pub use vcz::{
     VCZ_COMPRESSOR_ZSTD, VCZ_FILTER_BYTE_SHUFFLE, VCZ_MAX_ALLELES, VCZ_MAX_CHUNK_BYTES,
     VCZ_MAX_META_BYTES, VCZ_MAX_PLOIDY, VCZ_MAX_SAMPLES, VCZ_MAX_STRING_WIDTH, VCZ_MAX_TOTAL_CALLS,
-    VCZ_MAX_VARIANTS, VCZ_SCHEMA_VERSION, VczDataset, VczExportOptions, VczExportReport,
-    VczStreamingWriter, VczVariantRecord, read_vcz_store, write_vcz_store,
+    VCZ_MAX_VARIANTS, VCZ_SCHEMA_VERSION, VczDataset, VczExportOptions, VczExportReport, VczRow,
+    VczSite, VczStreamingWriter, VczVariantRecord, read_vcz_store, write_vcz_store,
 };

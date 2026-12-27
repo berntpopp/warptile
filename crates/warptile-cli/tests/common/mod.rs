@@ -121,7 +121,7 @@ impl Store {
         path
     }
 
-    fn command(&self, command: &str, args: &[&str]) -> Command {
+    pub fn command(&self, command: &str, args: &[&str]) -> Command {
         let mut out = Command::new(env!("CARGO_BIN_EXE_warptile"));
         out.args([command, "--store", &self.path("store")]);
         out.args(&self.flags).args(args);

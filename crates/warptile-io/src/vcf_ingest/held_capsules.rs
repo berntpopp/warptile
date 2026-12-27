@@ -226,7 +226,14 @@ impl HeldCapsules {
             .map(|((name, data), bytes)| {
                 let parts = read_parts(&bytes)?;
                 drop(bytes);
-                let capsule_bytes = WarpCapsuleWriter::stitch_chunks(data, parts, cryptor, raw)?;
+                // An envelope takes more space than the calls of a window. Without one, joining
+                // saves too little for the time it takes.
+                let write = if cryptor.is_some() {
+                    WarpCapsuleWriter::join_chunks
+                } else {
+                    WarpCapsuleWriter::stitch_chunks
+                };
+                let capsule_bytes = write(data, parts, cryptor, raw)?;
                 data.site_calls = None;
                 Ok(StreamedCapsule {
                     sample_name: std::mem::take(name),

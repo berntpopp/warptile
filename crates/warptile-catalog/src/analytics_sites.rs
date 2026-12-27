@@ -1,11 +1,10 @@
 //! Per-site genotypes of a chosen list of subjects, shared by polygenic scoring and GWAS.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 use croaring::Bitmap;
-use rayon::prelude::*;
-use warptile_core::bits::copy_bits;
+use warptile_codec::SubjectSet;
+use warptile_core::bits::{copy_bits, numbers};
 use warptile_core::{
     AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot,
     SubjectStripeId, WindowId, expected_ploidy,
@@ -19,10 +18,6 @@ use crate::query_bits::Bits;
 use crate::query_stripe::StripeScan;
 use crate::query_window::{RegionRequest, Visit, WindowScan};
 
-/// Most windows per thread of which [`map_windows_in_order`] holds results.
-const MOST_PER_THREAD: usize = 256;
-/// Parts of a batch of windows, per thread.
-const PARTS_PER_THREAD: usize = 16;
 /// With fewer carriers than one in so many subjects, lists are shorter than planes.
 const SUBJECTS_PER_CARRIER: u64 = 16;
 
@@ -213,7 +208,13 @@ pub(crate) struct SiteGenotypes {
 }
 
 /// Replaces `out` by the members of `set`, ascending.
-fn read_members(set: &Bitmap, out: &mut Vec<u32>) {
+fn read_members(set: &SubjectSet, out: &mut Vec<u32>) {
+    if let Some(words) = set.words() {
+        out.clear();
+        out.extend(numbers(words));
+        return;
+    }
+    let set = set.bitmap();
     // Reading all at once is several times faster than stepping through them.
     out.resize(usize::try_from(set.cardinality()).unwrap_or(0), 0);
     let read = set.iter().next_many(out);
@@ -258,16 +259,22 @@ impl SiteGenotypes {
             return;
         };
         let left_out = rejected.clone().filter(|l| plane.carriers().contains(*l));
-        let carriers = plane.carriers().cardinality();
+        let carriers = plane.k_stripe();
         let carriers = carriers.saturating_sub(count(left_out.count()));
         if let Some(subjects) = planes
             && !members.runs.is_empty()
             && !is_rare(carriers, members.count)
         {
             let [mut one, mut two] = std::mem::take(&mut self.stripe);
-            for (out, set) in [(&mut one, plane.carriers()), (&mut two, plane.hom_alt())] {
+            for (out, set) in [&mut one, &mut two].into_iter().zip(plane.sets()) {
+                out.clear();
+                if let Some(words) = set.words() {
+                    out.extend_from_slice(words);
+                }
                 out.resize(members.words.len(), 0);
-                set.word_range_to_bitset(0, out);
+                if set.words().is_none() {
+                    set.bitmap().word_range_to_bitset(0, out);
+                }
                 for local in rejected.clone() {
                     let word = usize::try_from(local >> 6).ok();
                     if let Some(word) = word.and_then(|nth| out.get_mut(nth)) {
@@ -289,12 +296,11 @@ impl SiteGenotypes {
         }
         let first = self.carriers.len();
         let [all, hom_alt] = &mut self.scratch;
-        read_members(plane.carriers(), all);
-        read_members(plane.hom_alt(), hom_alt);
-        if rejected.len() > 0 {
-            for list in [&mut *all, &mut *hom_alt] {
+        for (set, out) in plane.sets().into_iter().zip([&mut *all, &mut *hom_alt]) {
+            read_members(set, out);
+            if rejected.len() > 0 {
                 let mut rejected = rejected.clone().peekable();
-                list.retain(|local| {
+                out.retain(|local| {
                     while rejected.next_if(|r| r < local).is_some() {}
                     rejected.peek() != Some(local)
                 });
@@ -474,40 +480,6 @@ pub(crate) fn for_each_site(
             Ok(())
         }
     })
-}
-
-/// Maps `windows` in parallel and hands the results to `merge` in window order, holding only a few
-/// results at a time, so floating-point sums do not depend on scheduling.
-///
-/// A thread gets several windows at once if they take little time, as those of chip data do.
-///
-/// # Errors
-/// Returns the first error of `map`.
-pub(crate) fn map_windows_in_order<T: Sync, R: Send>(
-    windows: &[T],
-    map: impl Fn(&T) -> Result<R, CoreError> + Sync,
-    mut merge: impl FnMut(R),
-) -> Result<(), CoreError> {
-    let threads = rayon::current_num_threads().max(1);
-    let (mut left, mut size) = (windows, threads.saturating_mul(4));
-    while !left.is_empty() {
-        let (now, later) = left.split_at(size.min(left.len()));
-        left = later;
-        let started = Instant::now();
-        // The threads wait for the last part of a batch, so that parts have to be small.
-        let part = (now.len() / threads.saturating_mul(PARTS_PER_THREAD)).max(1);
-        let results = now.par_iter().with_min_len(part).map(&map);
-        let results: Vec<R> = results.collect::<Result<_, _>>()?;
-        let elapsed = started.elapsed();
-        if elapsed < Duration::from_millis(100) {
-            let most = threads.saturating_mul(MOST_PER_THREAD);
-            size = size.saturating_mul(2).min(most);
-        } else if elapsed > Duration::from_millis(400) {
-            size = (size / 2).max(threads.saturating_mul(4));
-        }
-        results.into_iter().for_each(&mut merge);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

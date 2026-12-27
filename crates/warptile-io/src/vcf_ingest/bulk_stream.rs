@@ -2,9 +2,9 @@
 //! `O(chunk_windows * samples)` instead of `O(whole_chromosome * samples)`.
 //!
 //! Each completed window batch seals per-contig chunks once via
-//! [`WarpCapsuleWriter::seal_chunks_from_data`] and stitches them verbatim at EOF via
-//! [`WarpCapsuleWriter::stitch_chunks`] with zero decompression, zero re-compression, and zero
-//! re-encryption.
+//! [`WarpCapsuleWriter::seal_chunks_from_data`]. At the end of the file the chunks are
+//! stitched together, small encrypted ones after they are joined
+//! ([`WarpCapsuleWriter::join_chunks`]).
 
 #[path = "bulk_stream_columns.rs"]
 mod columns;
@@ -289,11 +289,10 @@ impl StreamChunkState {
     fn finalize(mut self) -> Result<(StreamingBulkOutput, HeldCapsules), CoreError> {
         let unique_sites = self.sites.into_sites();
         let site_list = if let Some(list) = self.site_list {
-            for (_, capsule) in &mut self.capsules {
-                if let Some(calls) = &mut capsule.site_calls {
-                    calls.finish(list.lines())?;
-                }
-            }
+            self.capsules.par_iter_mut().try_for_each(|(_, capsule)| {
+                let calls = capsule.site_calls.as_mut();
+                calls.map_or(Ok(()), |calls| calls.finish(list.lines()))
+            })?;
             let callsets = self.callsets_meta.iter().map(|m| m.callset_id).collect();
             Some(list.finish(&callsets)?)
         } else {
@@ -496,8 +495,8 @@ fn run_stream(
     mut on_chunk: &mut dyn FnMut(ParsedChunk) -> Result<(), CoreError>,
 ) -> Result<(StreamingBulkOutput, HeldCapsules), CoreError> {
     let mut stream_state = IngestStreamState::default();
-    for_each_batch(source, |batch| {
-        let mut rest = parse_batch(batch.lines(), ctx, &mut stream_state, contigs)?;
+    for_each_batch(source, |lines| {
+        let mut rest = parse_batch(lines, ctx, &mut stream_state, contigs)?;
         if let Some(list) = &mut state.site_list {
             rest.iter_mut().try_for_each(|line| {
                 if ctx.list_sites {

@@ -20,7 +20,7 @@ use crate::analytics_case_control::Trait;
 use crate::analytics_genes::GenePlan;
 use crate::analytics_gwas::GwasPlan;
 use crate::analytics_linalg::{
-    cholesky, dot, inverse_from_factor, solve_lower, solve_lower_transposed,
+    cholesky, dot, large_inverse_from_factor, solve_lower, solve_lower_transposed,
 };
 use crate::analytics_null::Null;
 
@@ -242,7 +242,7 @@ impl Relatives {
                 let lower = cholesky(&rows, 1e-9)?;
                 let pivots = lower.iter().filter_map(|row| row.last());
                 let log_determinant = 2.0 * pivots.map(|v| v.ln()).sum::<f64>();
-                Some((members, inverse_from_factor(&lower), log_determinant))
+                Some((members, large_inverse_from_factor(&lower), log_determinant))
             })
             .collect();
         for block in blocks {

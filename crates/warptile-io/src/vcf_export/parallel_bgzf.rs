@@ -2,6 +2,8 @@
 //! [`bgzf::io::Writer`], so the bytes do not depend on the number of threads.
 
 use std::io::{self, Write};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread;
 
 use noodles::bgzf::{
     self,
@@ -14,12 +16,19 @@ const BLOCK_BYTES: usize = 65_495;
 /// Blocks that a thread compresses in a row.
 const RUN_BYTES: usize = 8 * BLOCK_BYTES;
 
-/// Collects output and compresses it in parallel. [`Self::finish`] ends the stream; without it the
+/// Compressed blocks, and the memory of the bytes that were compressed.
+type Compressed = (io::Result<Vec<Vec<u8>>>, Vec<u8>);
+
+/// Collects output and compresses it in parallel, while the caller makes more. [`Self::finish`] ends the stream; without it the
 /// file has no end marker, as after an error.
 pub struct ParallelBgzf<W: Write> {
     inner: W,
     /// Not yet compressed.
     pending: Vec<u8>,
+    /// Blocks that the pool compresses now. They come before `pending`.
+    running: Option<Receiver<Compressed>>,
+    /// Memory to use again.
+    spare: Vec<u8>,
     limit: usize,
     level: CompressionLevel,
 }
@@ -31,6 +40,8 @@ impl<W: Write> ParallelBgzf<W> {
         Self {
             inner,
             pending: Vec::new(),
+            running: None,
+            spare: Vec::new(),
             limit: RUN_BYTES
                 .saturating_mul(rayon::current_num_threads())
                 .saturating_mul(4),
@@ -46,23 +57,35 @@ impl<W: Write> ParallelBgzf<W> {
         out
     }
 
+    /// Starts to compress the first `len` bytes, after the ones before are written.
     fn compress(&mut self, len: usize) -> io::Result<()> {
+        self.write_running()?;
+        let mut ready = std::mem::take(&mut self.spare);
+        std::mem::swap(&mut ready, &mut self.pending);
+        self.pending
+            .extend_from_slice(ready.get(len..).unwrap_or_default());
+        ready.truncate(len);
         let level = self.level;
-        let ready = self.pending.get(..len).unwrap_or_default();
-        let runs = ready
-            .par_chunks(RUN_BYTES)
-            .map(|run| {
-                let builder = Builder::default().set_compression_level(level);
-                let mut writer = builder.build_from_writer(Vec::new());
-                writer.write_all(run)?;
-                writer.flush()?;
-                Ok(writer.into_inner())
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        for run in runs {
+        let (sender, receiver) = channel();
+        rayon::spawn(move || {
+            let runs = compress_runs(&ready, level);
+            ready.clear();
+            // Nobody waits after an error.
+            let _ = sender.send((runs, ready));
+        });
+        self.running = Some(receiver);
+        Ok(())
+    }
+
+    fn write_running(&mut self) -> io::Result<()> {
+        let Some(receiver) = self.running.take() else {
+            return Ok(());
+        };
+        let (runs, spare) = wait(&receiver)?;
+        self.spare = spare;
+        for run in runs? {
             self.inner.write_all(&run)?;
         }
-        self.pending.drain(..len);
         Ok(())
     }
 
@@ -72,8 +95,38 @@ impl<W: Write> ParallelBgzf<W> {
     /// Returns the errors of the writer.
     pub fn finish(mut self) -> io::Result<W> {
         self.compress(self.pending.len())?;
+        self.write_running()?;
         bgzf::io::Writer::new(self.inner).finish()
     }
+}
+
+fn compress_runs(bytes: &[u8], level: CompressionLevel) -> io::Result<Vec<Vec<u8>>> {
+    bytes
+        .par_chunks(RUN_BYTES)
+        .map(|run| {
+            let builder = Builder::default().set_compression_level(level);
+            let mut writer = builder.build_from_writer(Vec::new());
+            writer.write_all(run)?;
+            writer.flush()?;
+            Ok(writer.into_inner())
+        })
+        .collect()
+}
+
+/// Waits for the blocks. A thread of the pool works meanwhile, since it may be the only one.
+fn wait(receiver: &Receiver<Compressed>) -> io::Result<Compressed> {
+    loop {
+        match receiver.try_recv() {
+            Ok(done) => return Ok(done),
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => match rayon::yield_now() {
+                Some(rayon::Yield::Executed) => {}
+                Some(rayon::Yield::Idle) => thread::yield_now(),
+                None => return receiver.recv().map_err(io::Error::other),
+            },
+        }
+    }
+    Err(io::Error::other("the compression of a block failed"))
 }
 
 impl<W: Write> Write for ParallelBgzf<W> {
@@ -97,6 +150,19 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn one_thread_that_writes_and_compresses_does_not_wait_for_itself() {
+        let data = vec![7; 5 * RUN_BYTES];
+        let write = || {
+            let mut out = ParallelBgzf::new(Vec::new());
+            out.limit = RUN_BYTES;
+            { data.chunks(70_000) }.for_each(|part| out.write_all(part).unwrap());
+            out.finish().unwrap()
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+        assert!(pool.unwrap().install(write) == write());
+    }
 
     #[test]
     fn bytes_are_those_of_the_serial_writer() {

@@ -71,15 +71,6 @@ impl BcfColumns {
         }
     }
 
-    pub(super) fn into_record(self) -> Vec<u8> {
-        self.record
-    }
-
-    /// Size of the record.
-    pub(super) const fn len(&self) -> usize {
-        self.record.len()
-    }
-
     /// Reads the cells of a line with `alleles` alleles. `depth` counts for cells of a line without
     /// depths.
     pub(super) fn read(

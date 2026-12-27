@@ -4,11 +4,10 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
-use rayon::prelude::*;
 use serde_json::json;
 use warptile_catalog::{
     CaseControlTest, GroupCounts, GwasPlan, GwasRegion, GwasSite, WarptileEngine,
-    allele_list_digest,
+    allele_list_digest, map_in_order,
 };
 use warptile_core::{ContigId, CoreError, WindowId};
 use warptile_io::encode_uid_hex;
@@ -63,14 +62,6 @@ pub struct Results<'a> {
 /// Sites returned as JSON when no file is written.
 const PREVIEW_LIMIT: usize = 50;
 
-/// Windows evaluated between two writes, per worker thread, at first and at least and most. The
-/// threads wait for the last of them, so that there should be many.
-const FIRST_WINDOWS_PER_THREAD: usize = 4;
-const MIN_WINDOWS_PER_THREAD: usize = 2;
-const MAX_WINDOWS_PER_THREAD: usize = 256;
-/// Bytes of rows between two writes. They depend on the sites per window and on the traits.
-const ROWS_BETWEEN_WRITES: usize = 16 << 20;
-
 /// The plan for each contig.
 pub enum Plans<'a> {
     One(&'a GwasPlan),
@@ -115,31 +106,22 @@ pub fn test_region(
     let mut file = out_path
         .map(|path| Ok::<_, CoreError>((path, TableFile::create(path)?)))
         .transpose()?;
-    let mut write = |parts: &[Part]| match &mut file {
-        Some((path, writer)) => parts
-            .iter()
-            .try_for_each(|part| writer.write_all(part.text.as_bytes()))
+    let mut write = |text: &str| match &mut file {
+        Some((path, writer)) => writer
+            .write_all(text.as_bytes())
             .map_err(|e| CoreError::Storage(format!("write {}: {e}", path.display()))),
         None => Ok(()),
     };
+    write(layout.header())?;
     let contigs = meta.contigs.clone();
-    let mut labels = meta.region_sites()?;
+    // Loads the index if its format cannot be read window by window.
+    meta.region_sites()?;
+    let labels = meta.window_alleles()?;
     let mut windows = engine.gwas_windows(region);
     if let Some(selected) = selected {
         windows.retain(|window| selected.in_window(*window).is_some());
     }
-    let threads = rayon::current_num_threads();
-    let [mut size, min, max] = [
-        FIRST_WINDOWS_PER_THREAD,
-        MIN_WINDOWS_PER_THREAD,
-        MAX_WINDOWS_PER_THREAD,
-    ]
-    .map(|windows| threads.saturating_mul(windows).max(1));
     let mut output = GwasOutput::default();
-    let mut unwritten = vec![Part {
-        text: layout.header().to_owned(),
-        ..Part::default()
-    }];
     let format = Format {
         layout,
         to_file: out_path.is_some(),
@@ -159,48 +141,24 @@ pub fn test_region(
                 &of_contig
             }
         };
-        let mut left = windows;
-        while !left.is_empty() {
-            let (windows, later) = left.split_at(size.min(left.len()));
-            left = later;
-            let (Some(&first), Some(&last)) = (windows.first(), windows.last()) else {
-                continue;
-            };
-            let labels = labels.read(first, last)?;
-            let evaluate = |&window: &WindowId| {
+        map_in_order(
+            windows,
+            |&window| {
                 let alleles = selected.and_then(|s| s.in_window(window));
                 let sites = engine.gwas_window(plan, region, window, alleles)?;
-                let labels = labels.window(window)?;
+                let labels = labels.labels_of(window)?;
                 let chrom = contigs.name_or_fallback(window.contig);
                 Part::new(&chrom, &labels, &sites, traits, format)
-            };
-            // The rows of one batch are written while the next one is evaluated.
-            let (written, parts) = rayon::join(
-                || write(&unwritten),
-                || {
-                    windows
-                        .par_iter()
-                        .map(evaluate)
-                        .collect::<Result<Vec<Part>, CoreError>>()
-                },
-            );
-            written?;
-            unwritten = parts?;
-            let rows: usize = unwritten.iter().map(|part| part.text.len()).sum();
-            if rows > ROWS_BETWEEN_WRITES {
-                size = (size / 2).max(min);
-            } else if rows < ROWS_BETWEEN_WRITES / 2 {
-                size = size.saturating_mul(2).min(max);
-            }
-            for part in &mut unwritten {
+            },
+            |mut part| {
                 output.sites = output.sites.saturating_add(part.sites);
                 output.written = output.written.saturating_add(part.written);
                 output.preview.append(&mut part.preview);
-            }
-            output.preview.truncate(PREVIEW_LIMIT);
-        }
+                output.preview.truncate(PREVIEW_LIMIT);
+                write(&part.text)
+            },
+        )?;
     }
-    write(&unwritten)?;
     if let Some((_, writer)) = file {
         writer.commit()?;
     }

@@ -286,3 +286,69 @@ fn shredding_needs_a_known_subject() {
         }
     }
 }
+
+/// Files whose header differs from the specification are read and written like others.
+#[test]
+fn unusual_headers_and_files_are_read_with_warnings() {
+    let row = "chr1 100 . A C . PASS . GT:GQ 0/1:35.4 0/0:20";
+    let text = vcf(2, &[row.to_owned()]);
+    let version = text.lines().next().unwrap().to_owned();
+    let text = text.replace(&version, "##fileformat=VCFv4.3");
+    let gq = text
+        .lines()
+        .find(|l| l.contains("<ID=GQ"))
+        .unwrap()
+        .to_owned();
+    let text = text.replace(
+        &gq,
+        "##FORMAT=<ID=GQ,Number=1,Type=Float,Description=\"q\">",
+    );
+    let warnings = |text: &str, bulk: bool| {
+        let store = Store::init(&["--plaintext"]);
+        let input = store.write("in.vcf", text);
+        let mut args = vec!["--input", &input, "--subject-id", "1", "--callset-id", "1"];
+        args.extend(bulk.then_some("--bulk-load"));
+        let out = store.command("ingest", &args).output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{err}");
+        (store, err)
+    };
+    for bulk in [false, true] {
+        let (store, err) = warnings(&text, bulk);
+        assert!(!err.contains("warning"), "{err}");
+        let got = exported(&store, &["--callset-id", "1"]);
+        assert!(got[0].ends_with("GT:GQ:DP 0/1:35:."), "{got:?}");
+        let bcf = store.path("out.bcf");
+        store.run(
+            "export",
+            &["--format", "bcf", "--callset-id", "1", "--output", &bcf],
+        );
+        let copy = Store::init(&["--plaintext"]);
+        copy.run(
+            "ingest",
+            &["--input", &bcf, "--subject-id", "1", "--callset-id", "1"],
+        );
+        assert_eq!(exported(&copy, &["--callset-id", "1"]), got);
+    }
+    let (_, err) = warnings(text.trim_end(), false);
+    assert!(err.contains("may be cut off"), "{err}");
+    let columns: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if l.starts_with("##") {
+                l.to_owned()
+            } else {
+                l.split('\t').take(8).collect::<Vec<_>>().join("\t")
+            }
+        })
+        .collect();
+    let (_, err) = warnings(&(columns.join("\n") + "\n"), false);
+    assert!(err.contains("no samples"), "{err}");
+    let store = Store::init(&["--plaintext"]);
+    let input = store.write("in.vcf", &text.replace(",Type=Float", ""));
+    let err = store.fail("ingest", &["--input", &input, "--subject-id", "1"]);
+    assert!(
+        err.contains("header line") && err.contains("<ID=GQ"),
+        "{err}"
+    );
+}

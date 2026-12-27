@@ -618,9 +618,19 @@ proptest! {
         let mut next_ord = BTreeMap::new();
         let mut chunks = WarpCapsuleWriter::seal_chunks_from_data(&b1, crypt_opt, false, &mut next_ord).unwrap();
         chunks.extend(WarpCapsuleWriter::seal_chunks_from_data(&b2, crypt_opt, false, &mut next_ord).unwrap());
-        let stitched = WarpCapsuleWriter::stitch_chunks(&data, chunks, crypt_opt, false).unwrap();
+        let stitched = WarpCapsuleWriter::stitch_chunks(&data, chunks.clone(), crypt_opt, false).unwrap();
         let rd_stitched = WarpCapsuleReader::open(&stitched, crypt_opt).unwrap();
         prop_assert_eq!(rd_stitched.read_all().unwrap(), rd_v2.read_all().unwrap());
         prop_assert!(CapsuleDiffer::diff_readers(&rd_stitched, &rd_v2).unwrap().is_empty());
+
+        // Joined chunks have the same content in fewer parts.
+        let joined = WarpCapsuleWriter::join_chunks(&data, chunks, crypt_opt, false).unwrap();
+        let rd_joined = WarpCapsuleReader::open(&joined, crypt_opt).unwrap();
+        prop_assert_eq!(rd_joined.directory().len(), rd_joined.contigs().len());
+        prop_assert_eq!(rd_joined.read_all().unwrap(), rd_stitched.read_all().unwrap());
+        for c in rd_joined.contigs() {
+            let calls = rd_joined.read_quantized_contig(c).unwrap();
+            prop_assert_eq!(calls, rd_stitched.read_quantized_contig(c).unwrap());
+        }
     }
 }

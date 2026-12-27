@@ -21,10 +21,12 @@ use super::super::sample_slots::SampleSlots;
 use super::super::sv::{called_ploidy, compute_spanning_deletion};
 use super::StreamChunkState;
 
-/// Listed cells and lines queued before the waiting windows are transposed.
-const MAX_QUEUED_CELLS: usize = 3_000_000;
-/// Number of windows transposed at once.
-const MAX_QUEUED_WINDOWS: usize = 16;
+/// Number of windows, and of listed cells and lines, that are queued before the waiting windows are
+/// transposed. Much of the work on a window needs one thread, so that all threads must have some.
+fn queue_limits() -> (usize, usize) {
+    let threads = rayon::current_num_threads();
+    (threads.clamp(8, 64) * 2, threads.clamp(3, 32) * 1_000_000)
+}
 
 /// Deletions of `lines` that reach beyond `window`, one interval per carrier.
 fn crossing_deletions(
@@ -250,8 +252,8 @@ impl StreamChunkState {
         on_chunk: &mut F,
     ) -> Result<(), CoreError> {
         let queue = &mut self.columns;
-        let full =
-            queue.waiting_cells >= MAX_QUEUED_CELLS || queue.waiting.len() >= MAX_QUEUED_WINDOWS;
+        let (windows, cells) = queue_limits();
+        let full = queue.waiting_cells >= cells || queue.waiting.len() >= windows;
         let nothing = queue.waiting.is_empty() && queue.facts.is_empty();
         let Some(slots) = queue
             .slots

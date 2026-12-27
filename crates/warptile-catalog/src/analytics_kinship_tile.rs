@@ -12,6 +12,8 @@ pub(crate) const SUBJECTS_PER_BLOCK: usize = 128;
 const WORDS: usize = 128;
 /// Subjects of the second block that are counted together, so that they stay in the fastest cache.
 const SUBJECTS_AT_ONCE: usize = 8;
+/// Sites whose lists a thread distributes over the blocks at once.
+const LISTS_PER_PART: usize = 1 << 14;
 const SITES_PER_CHUNK: usize = 64 * WORDS;
 const PAIRS: usize = SUBJECTS_PER_BLOCK * SUBJECTS_PER_BLOCK;
 
@@ -22,7 +24,7 @@ type Words = [u64; WORDS];
 /// three, missing.
 #[derive(Default)]
 pub(crate) struct Dense<const PLANES: usize> {
-    /// Sites since the last chunk.
+    /// Sites that are not in a chunk yet.
     waiting: Vec<Vec<u64>>,
     /// Per chunk of sites, the planes of each subject.
     chunks: Vec<Vec<[Words; PLANES]>>,
@@ -30,19 +32,23 @@ pub(crate) struct Dense<const PLANES: usize> {
 
 impl<const PLANES: usize> Dense<PLANES> {
     /// Adds a site, given by one bit per subject for each plane. [`Self::finish`] has to follow.
-    pub(crate) fn push(&mut self, site: Vec<u64>, subjects: usize) {
+    pub(crate) fn push(&mut self, site: Vec<u64>) {
         self.waiting.push(site);
-        if self.waiting.len() == SITES_PER_CHUNK {
-            self.finish(subjects);
+    }
+
+    /// Turns the sites into chunks, one after the other, because both have the same size.
+    pub(crate) fn finish(&mut self, subjects: usize) {
+        let mut waiting = std::mem::take(&mut self.waiting).into_iter();
+        loop {
+            let sites: Vec<Vec<u64>> = waiting.by_ref().take(SITES_PER_CHUNK).collect();
+            if sites.is_empty() {
+                return;
+            }
+            self.chunks.push(Self::chunk(&sites, subjects));
         }
     }
 
-    /// Turns the sites since the last chunk into one.
-    pub(crate) fn finish(&mut self, subjects: usize) {
-        let sites = std::mem::take(&mut self.waiting);
-        if sites.is_empty() {
-            return;
-        }
+    fn chunk(sites: &[Vec<u64>], subjects: usize) -> Vec<[Words; PLANES]> {
         let words = subjects.div_ceil(64);
         let mut chunk = vec![[[0; WORDS]; PLANES]; subjects];
         let parts = chunk.par_chunks_mut(64).enumerate();
@@ -64,7 +70,7 @@ impl<const PLANES: usize> Dense<PLANES> {
                 }
             }
         });
-        self.chunks.push(chunk);
+        chunk
     }
 
     fn block(chunk: &[[Words; PLANES]], nth: usize) -> &[[Words; PLANES]] {
@@ -112,10 +118,23 @@ pub(crate) struct Block {
 
 impl Block {
     /// Distributes the entries of sites, each a subject times four plus its genotype, over blocks.
-    pub(crate) fn from_lists<'a>(
-        lists: impl Iterator<Item = &'a [u32]>,
-        blocks: usize,
-    ) -> Vec<Self> {
+    pub(crate) fn from_lists(lists: &[&[u32]], blocks: usize) -> Vec<Self> {
+        let parts = lists.par_chunks(LISTS_PER_PART).enumerate();
+        let parts = parts.map(|(nth, lists)| {
+            let first = u32::try_from(nth.saturating_mul(LISTS_PER_PART)).unwrap_or(u32::MAX);
+            Self::from_part((first..).zip(lists.iter().copied()), blocks)
+        });
+        let parts: Vec<Vec<Self>> = parts.collect();
+        let mut out = Self::empty(blocks);
+        out.par_iter_mut().enumerate().for_each(|(nth, block)| {
+            for part in parts.iter().filter_map(|part| part.get(nth)) {
+                block.append(part);
+            }
+        });
+        out
+    }
+
+    fn empty(blocks: usize) -> Vec<Self> {
         let mut out: Vec<Self> = Vec::with_capacity(blocks);
         out.resize_with(blocks, || Self {
             het: vec![0; SUBJECTS_PER_BLOCK],
@@ -123,7 +142,31 @@ impl Block {
             missing: vec![0; SUBJECTS_PER_BLOCK],
             ..Self::default()
         });
-        for (site, list) in (0_u32..).zip(lists) {
+        out
+    }
+
+    /// Adds later sites of the same subjects.
+    fn append(&mut self, later: &Self) {
+        let before = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        let sites = later.sites.iter();
+        self.sites
+            .extend(sites.map(|&(site, end)| (site, end.saturating_add(before))));
+        self.entries.extend_from_slice(&later.entries);
+        for (sums, more) in [
+            (&mut self.het, &later.het),
+            (&mut self.listed_hom, &later.listed_hom),
+            (&mut self.missing, &later.missing),
+        ] {
+            for (sum, more) in sums.iter_mut().zip(more) {
+                *sum = sum.saturating_add(*more);
+            }
+        }
+    }
+
+    /// [`Self::from_lists`] for some sites, given with their numbers.
+    fn from_part<'a>(lists: impl Iterator<Item = (u32, &'a [u32])>, blocks: usize) -> Vec<Self> {
+        let mut out = Self::empty(blocks);
+        for (site, list) in lists {
             for entry in list {
                 let (subject, genotype) = split(*entry);
                 let Some(block) = out.get_mut(subject / SUBJECTS_PER_BLOCK) else {

@@ -41,16 +41,34 @@ pub(super) fn copy_fixed_str(dst: &mut [u8], text: &str) {
     }
 }
 
-pub(super) fn write_sample_id_array(
+/// Writes `sample_id`, and `contig_id`, which other readers want as an array.
+pub(super) fn write_name_arrays(
     root: &Path,
+    contig_ids: &[String],
     sample_ids: &[String],
     options: &VczExportOptions,
 ) -> Result<u64, CoreError> {
-    let dir = create_array_dir(root, "sample_id")?;
-    let width = sample_ids.iter().map(String::len).max().unwrap_or(1).max(1);
-    let c0 = options.chunk_samples;
+    let contigs = (contig_ids, contig_ids.len().max(1));
+    let samples = (sample_ids, options.chunk_samples);
+    let contigs = write_name_array(root, ("contig_id", "contigs"), contigs, options)?;
+    Ok(contigs.saturating_add(write_name_array(
+        root,
+        ("sample_id", "samples"),
+        samples,
+        options,
+    )?))
+}
+
+fn write_name_array(
+    root: &Path,
+    (array, dimension): (&str, &str),
+    (names, c0): (&[String], usize),
+    options: &VczExportOptions,
+) -> Result<u64, CoreError> {
+    let dir = create_array_dir(root, array)?;
+    let width = names.iter().map(String::len).max().unwrap_or(1).max(1);
     let meta = build_zarray_meta(
-        vec![sample_ids.len()],
+        vec![names.len()],
         vec![c0],
         format!("|S{width}"),
         json!(""),
@@ -59,16 +77,16 @@ pub(super) fn write_sample_id_array(
     );
     let chunk_bytes = checked_chunk_bytes(&meta.chunks, width)?;
     write_json_file(&dir.join(".zarray"), &meta)?;
-    write_array_attrs(&dir, &["samples"], None)?;
+    write_array_attrs(&dir, &[dimension], None)?;
 
     let mut total = 0_u64;
     let mut raw = vec![0_u8; chunk_bytes];
-    for cs in 0..sample_ids.len().div_ceil(c0) {
+    for cs in 0..names.len().div_ceil(c0) {
         raw.fill(0);
         let base = cs.saturating_mul(c0);
-        let take = sample_ids.len().saturating_sub(base).min(c0);
+        let take = names.len().saturating_sub(base).min(c0);
         for local in 0..take {
-            if let Some(name) = sample_ids.get(base.saturating_add(local)) {
+            if let Some(name) = names.get(base.saturating_add(local)) {
                 let start = local.saturating_mul(width);
                 if let Some(slot) = raw.get_mut(start..start.saturating_add(width)) {
                     copy_fixed_str(slot, name);

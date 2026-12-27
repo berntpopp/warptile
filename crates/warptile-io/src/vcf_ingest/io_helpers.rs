@@ -7,6 +7,7 @@ use warptile_capsule::{CapsuleMode, HeaderTemplateStore, WarpCapsuleData};
 use warptile_core::{CallsetId, CoreError, GlobalSubjectId};
 
 use super::{MAX_VCF_HEADER_BYTES, VcfIngestOptions};
+use crate::vcf_header::{parse_header, parse_string_maps};
 
 pub(crate) fn read_bounded_header_string<R: Read>(
     reader: R,
@@ -58,13 +59,8 @@ pub(super) fn read_bcf_header_with_raw<R: Read>(
         )));
     }
     let clean = raw_header.trim_end_matches('\0').to_owned();
-    let mut header: vcf::Header = clean
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("BCF VCF header parse: {e}")))?;
-    let string_maps: vcf::header::StringMaps = clean
-        .parse()
-        .map_err(|e| CoreError::Codec(format!("BCF string maps: {e}")))?;
-    *header.string_maps_mut() = string_maps;
+    let mut header = parse_header(&clean)?;
+    *header.string_maps_mut() = parse_string_maps(&clean)?;
     Ok((clean, header))
 }
 

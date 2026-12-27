@@ -84,7 +84,7 @@ Every stored section carries a `u32` section identifier:
   `chunk_ord <= 65,534` (`GRAPH_CONTIG = ContigId(0xFFFF)`). The first chunk of a
   contig has `chunk_ord = 0`. A contig may have several chunks: the streaming
   writer appends them as input arrives, and a group is split when it would exceed
-  `MAX_SECTION_BYTES` or the decode limits of Section 5.4.
+  `MAX_SECTION_BYTES` or Section 5.4's limits. Encrypted bulk loads join small ones.
 - **Encrypted contig directory**: `DIRECTORY_SECTION_ID = u32::MAX - 1`
   (`0xFFFF_FFFE`).
 - **Capsule metadata section**: `METADATA_SECTION_ID = u32::MAX` (`0xFFFF_FFFF`).

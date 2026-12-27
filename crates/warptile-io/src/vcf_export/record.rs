@@ -7,10 +7,13 @@ use noodles::core::Position;
 use noodles::vcf;
 use noodles::vcf::header::FileFormat;
 use noodles::vcf::header::record::value::Map;
+use noodles::vcf::header::record::value::map::format::Type as FormatType;
 use noodles::vcf::header::record::value::map::info::{Number as InfoNumber, Type as InfoType};
 use noodles::vcf::header::record::value::map::{Contig, Filter, Info as HeaderInfo};
 use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
 use noodles::vcf::variant::record_buf::info::field::value::Array as InfoArray;
+use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
+use noodles::vcf::variant::record_buf::samples::sample::value::Array;
 use noodles::vcf::variant::record_buf::{AlternateBases, Filters, Ids, Info, RecordBuf};
 use warptile_capsule::{CapsuleMode, WarpCapsuleData};
 use warptile_core::{
@@ -541,7 +544,17 @@ pub(super) fn ensure_header_definitions(header: &mut vcf::Header, records: &[Rec
         }
         for sample in rec.samples().values() {
             for (key, opt_val) in sample.keys().as_ref().iter().zip(sample.values().iter()) {
-                if !header.formats().contains_key(key) {
+                let is_integer = matches!(
+                    opt_val,
+                    Some(SampleValue::Integer(_) | SampleValue::Array(Array::Integer(_)))
+                );
+                if let Some(map) = header.formats_mut().get_mut(key) {
+                    // Known fields are integers, whatever the source calls them, and BCF needs their
+                    // true type.
+                    if is_integer {
+                        *map.type_mut() = FormatType::Integer;
+                    }
+                } else {
                     let map = default_format_header_map(key, opt_val.as_ref());
                     header.formats_mut().insert(key.clone(), map);
                 }

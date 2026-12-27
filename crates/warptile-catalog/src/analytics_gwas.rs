@@ -14,11 +14,10 @@ use warptile_core::{
 use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::{CaseControlCounts, CaseControlModel, NullCache, TraitKind};
 use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
-use crate::analytics_sites::{
-    SiteGenotypes, SubjectIndex, expected_copies, for_each_site, map_windows_in_order,
-};
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::analytics_stats::RegressionSums;
 use crate::engine::WarptileEngine;
+use crate::ordered::map_in_order;
 use crate::query_window::{RegionRequest, windows_in_range};
 
 /// Per-site multi-trait `X^T · Y` vector returned by [`WarptileEngine::gwas_xty`].
@@ -404,10 +403,13 @@ impl WarptileEngine {
 
     fn gwas_sites(&self, plan: &GwasPlan, region: GwasRegion) -> Result<Vec<GwasSite>, CoreError> {
         let mut out = Vec::new();
-        map_windows_in_order(
+        map_in_order(
             &self.gwas_windows(region),
             |&window| self.gwas_window(plan, region, window, None),
-            |part| out.extend(part),
+            |part| {
+                out.extend(part);
+                Ok(())
+            },
         )?;
         Ok(out)
     }

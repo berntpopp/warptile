@@ -221,8 +221,9 @@ impl<'a> Collected<'a> {
         let gene = self.genes.entry((symbol.unwrap_or(id), id)).or_default();
         gene.impact = gene.impact.max(impact);
         gene.lof = gene.lof.max(lof);
-        gene.terms
-            .extend(get(columns.terms).split('&').filter(|t| !t.is_empty()));
+        // Tables of VEP have commas. No term of the Sequence Ontology has one.
+        let terms = get(columns.terms).split(['&', ',']).map(str::trim);
+        gene.terms.extend(terms.filter(|t| !t.is_empty()));
         // An entry without a gene, such as one of a regulatory region, is not about the other genes.
         let (texts, values) = if columns.have_genes() {
             gene.values.resize(columns.values.len(), f32::NAN);

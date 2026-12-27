@@ -76,6 +76,20 @@ pub struct SealedContigChunk {
     pub stored: Vec<u8>,
 }
 
+impl SealedContigChunk {
+    /// Number of records and intervals.
+    pub(crate) fn items(&self) -> usize {
+        let counts = [
+            self.record_count,
+            self.ref_block_count,
+            self.spanning_count,
+            self.witness_count,
+        ];
+        let counts = counts.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        counts.into_iter().fold(0, usize::saturating_add)
+    }
+}
+
 /// Groups every list of `data` by contig (ascending), preserving relative order.
 pub(crate) fn group_by_contig(data: &WarpCapsuleData) -> BTreeMap<ContigId, GroupInput<'_>> {
     let mut groups: BTreeMap<ContigId, GroupInput<'_>> = BTreeMap::new();
@@ -142,7 +156,7 @@ pub(crate) fn seal_chunks_from_data_v1(
 }
 
 /// One encoded chunk of a contig group before sealing.
-struct EncodedPart<'a> {
+pub(crate) struct EncodedPart<'a> {
     contig: ContigId,
     chunk_ord: u16,
     input: GroupInput<'a>,
@@ -177,6 +191,44 @@ fn encode_within_limits<'a>(
     encode_within_limits(contig, tail, mode, encoder, out)
 }
 
+/// The chunks of `input`, numbered from `first_ord` on.
+pub(crate) fn encode_parts(
+    contig: ContigId,
+    input: GroupInput<'_>,
+    mode: CapsuleMode,
+    encoder: fn(&GroupInput<'_>, CapsuleMode) -> Result<Vec<u8>, CoreError>,
+    first_ord: u16,
+) -> Result<Vec<EncodedPart<'_>>, CoreError> {
+    let mut parts = Vec::new();
+    encode_within_limits(contig, input, mode, encoder, &mut parts)?;
+    let mut chunk_ord = first_ord;
+    for part in &mut parts {
+        part.chunk_ord = chunk_ord;
+        chunk_ord = chunk_ord.saturating_add(1);
+    }
+    Ok(parts)
+}
+
+pub(crate) fn seal_part(
+    ctx: SectionCtx<'_>,
+    part: EncodedPart<'_>,
+) -> Result<SealedContigChunk, CoreError> {
+    let input = part.input;
+    let section_id = contig_chunk_section_id(part.contig, part.chunk_ord)?;
+    let sealed = seal_section(ctx, section_id, &part.plain)?;
+    Ok(SealedContigChunk {
+        contig: part.contig,
+        chunk_ord: part.chunk_ord,
+        record_count: wire_u32(input.records.len(), "group record count")?,
+        ref_block_count: wire_u32(input.ref_blocks.len(), "group ref block count")?,
+        spanning_count: wire_u32(input.spanning.len(), "group spanning count")?,
+        witness_count: wire_u32(input.witnesses.len(), "group witness count")?,
+        raw_len: sealed.raw_len,
+        crc32: sealed.crc32,
+        stored: sealed.stored,
+    })
+}
+
 fn seal_chunks_with_encoder(
     data: &WarpCapsuleData,
     cryptor: Option<&dyn EnvelopeCryptor>,
@@ -195,36 +247,11 @@ fn seal_chunks_with_encoder(
     };
     let mut parts = Vec::with_capacity(groups.len());
     for (contig, input) in groups {
-        let mut chunk_ord = next_chunk_ord.get(&contig).copied().unwrap_or(0);
-        let first = parts.len();
-        encode_within_limits(contig, input, data.mode, encoder, &mut parts)?;
-        for part in parts.iter_mut().skip(first) {
-            part.chunk_ord = chunk_ord;
-            chunk_ord = chunk_ord.saturating_add(1);
-        }
+        let first_ord = next_chunk_ord.get(&contig).copied().unwrap_or(0);
+        parts.extend(encode_parts(contig, input, data.mode, encoder, first_ord)?);
     }
-    let mut chunks = Vec::with_capacity(parts.len());
-    for EncodedPart {
-        contig,
-        chunk_ord,
-        input,
-        plain,
-    } in parts
-    {
-        let section_id = contig_chunk_section_id(contig, chunk_ord)?;
-        let sealed = seal_section(ctx, section_id, &plain)?;
-        chunks.push(SealedContigChunk {
-            contig,
-            chunk_ord,
-            record_count: wire_u32(input.records.len(), "group record count")?,
-            ref_block_count: wire_u32(input.ref_blocks.len(), "group ref block count")?,
-            spanning_count: wire_u32(input.spanning.len(), "group spanning count")?,
-            witness_count: wire_u32(input.witnesses.len(), "group witness count")?,
-            raw_len: sealed.raw_len,
-            crc32: sealed.crc32,
-            stored: sealed.stored,
-        });
-    }
+    let chunks = parts.into_iter().map(|part| seal_part(ctx, part));
+    let chunks = chunks.collect::<Result<Vec<_>, _>>()?;
     for chunk in &chunks {
         next_chunk_ord.insert(chunk.contig, chunk.chunk_ord.saturating_add(1));
     }

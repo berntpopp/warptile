@@ -28,8 +28,14 @@ use super::text_cells::{TextColumns, list_genotypes};
 use crate::contig::ContigRegistry;
 use crate::site_list::{SiteListBuilder, SiteReads};
 
-/// Number of samples processed per `rayon` chunk.
-const SAMPLE_CHUNK_SIZE: usize = 256;
+/// Largest number of samples that a thread takes through all lines of a batch in a row.
+const MAX_SAMPLE_CHUNK: usize = 256;
+
+/// Samples per chunk, so that all threads have work in cohorts of some thousands too.
+fn sample_chunk(samples: usize) -> usize {
+    let chunks = rayon::current_num_threads().saturating_mul(4);
+    samples.div_ceil(chunks).clamp(16, MAX_SAMPLE_CHUNK)
+}
 
 pub(super) struct ParsedLine<'a> {
     pub(super) number: u64,
@@ -232,7 +238,7 @@ impl ParsedLine<'_> {
 
 /// Parses a batch of lines: contig and ordering state sequentially, everything else in parallel.
 pub(super) fn parse_batch<'a>(
-    lines: &'a [NumberedLine],
+    lines: &'a [NumberedLine<'_>],
     ctx: LineContext<'_>,
     state: &mut IngestStreamState,
     contigs: &mut ContigRegistry,
@@ -418,12 +424,13 @@ pub(super) fn process_batch(
         kept: &[],
     };
     let plan = RefPlan::new(lines, run_states.first().is_some_and(|r| r.bridge));
+    let chunk = sample_chunk(capsules.len());
     capsules
-        .par_chunks_mut(SAMPLE_CHUNK_SIZE)
-        .zip(run_states.par_chunks_mut(SAMPLE_CHUNK_SIZE))
+        .par_chunks_mut(chunk)
+        .zip(run_states.par_chunks_mut(chunk))
         .enumerate()
         .try_for_each(|(chunk_idx, (cap_chunk, run_chunk))| {
-            let base = chunk_idx.saturating_mul(SAMPLE_CHUNK_SIZE);
+            let base = chunk_idx.saturating_mul(chunk);
             // Lines applied so far, per sample. Skipped lines are hom-ref for that sample.
             let count = cap_chunk.len();
             let mut done = vec![0_usize; count];

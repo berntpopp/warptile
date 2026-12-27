@@ -43,6 +43,8 @@ pub(crate) struct GroupInput<'a> {
     pub ref_blocks: Vec<&'a ReferenceBlockInterval>,
     pub spanning: Vec<&'a SpanningDeletionInterval>,
     pub witnesses: Vec<&'a SubthresholdWitness>,
+    /// Quality of each record as it was stored before, or empty.
+    pub packed: Vec<PackedQuality>,
 }
 
 impl GroupInput<'_> {
@@ -64,6 +66,7 @@ impl GroupInput<'_> {
             ref_blocks: half(&mut self.ref_blocks),
             spanning: half(&mut self.spanning),
             witnesses: half(&mut self.witnesses),
+            packed: half(&mut self.packed),
         }
     }
 }

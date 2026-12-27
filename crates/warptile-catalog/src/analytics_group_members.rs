@@ -1,6 +1,7 @@
 //! The subjects of one group in one stripe, and how many of them have each kind of genotype.
 
 use croaring::Bitmap;
+use warptile_codec::SubjectSet;
 use warptile_core::LocalSubjectId;
 use warptile_stripe::SitePlane;
 
@@ -125,6 +126,15 @@ impl Members {
         mask.get(self.skipped..).unwrap_or_default()
     }
 
+    /// Number of members in `set`.
+    fn count_in(&self, set: &SubjectSet) -> u32 {
+        let Some(words) = set.words() else {
+            return count(self.set.and_cardinality(set.bitmap()));
+        };
+        let both = self.part(words).iter().zip(&self.words);
+        both.map(|(a, b)| (a & b).count_ones()).sum()
+    }
+
     /// Counts where everybody has two copies and a genotype, which is missing for the subjects in
     /// `rejected`.
     pub(crate) fn in_called(
@@ -136,8 +146,9 @@ impl Members {
         let mut out = ClassCounts::default();
         if let Some(plane) = plane {
             let among = |set: &Bitmap| count(self.set.and_cardinality(set));
-            let all = among(plane.carriers());
-            let hom = if all == 0 { 0 } else { among(plane.hom_alt()) };
+            let [all, hom] = plane.sets();
+            let all = self.count_in(all);
+            let hom = if all == 0 { 0 } else { self.count_in(hom) };
             let (mut passing, mut passing_hom) = (all, hom);
             if by_filter && all > 0 && plane.pass() != plane.carriers() {
                 passing = among(plane.pass());

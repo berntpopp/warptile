@@ -105,6 +105,7 @@ pub mod memwal;
 mod memwal_fast_entry;
 mod memwal_segment;
 pub mod model;
+mod ordered;
 mod pack_files;
 mod pack_table;
 mod packed;
@@ -229,6 +230,7 @@ pub use model::{
     ConsequenceClass, ConsequenceSet, EngineSummary, IngestReceipt, LocusQuery, LocusQueryResult,
     PairwiseConcordance, PlaneEntry, PloidyInterval, SomaticHit, WitnessHit,
 };
+pub use ordered::map_in_order;
 pub use pack_table::PackTable;
 pub use packed::{PackLimits, read_stored};
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};

@@ -17,8 +17,9 @@ use crate::analytics_folds::{Folds, Variant};
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_loco::LocoOptions;
 use crate::analytics_loco_memory::as_u64;
-use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site, map_windows_in_order};
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::engine::WarptileEngine;
+use crate::ordered::map_in_order;
 use crate::query_window::RegionRequest;
 
 /// Most parts of a window on average.
@@ -114,7 +115,7 @@ impl<'a> Sites<'a> {
         let mut by_contig: Vec<(ContigId, Vec<Site>)> = Vec::new();
         let mut genotypes: Vec<Vec<Variant>> = Vec::new();
         let (keep, mut used) = (AtomicBool::new(true), 0_u64);
-        map_windows_in_order(
+        map_in_order(
             &by_window,
             |parts| {
                 let (mut found, complete) = out.read(parts, folds)?;
@@ -128,7 +129,7 @@ impl<'a> Sites<'a> {
                 complete &= all;
                 let part = sites.first().and_then(|site| out.parts.get(site.part));
                 let Some(contig) = part.map(|part| part.window.contig) else {
-                    return;
+                    return Ok(());
                 };
                 if by_contig.last().is_none_or(|(last, _)| *last != contig) {
                     by_contig.push((contig, Vec::new()));
@@ -149,6 +150,7 @@ impl<'a> Sites<'a> {
                         *kept = Vec::new();
                     }
                 }
+                Ok(())
             },
         )?;
         out.by_contig = by_contig;

@@ -18,8 +18,9 @@ use crate::analytics::{u64_to_f64, usize_to_f64};
 use crate::analytics_depth::DepthFilter;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_kinship_tile::{Block, Dense, PairCounts, SUBJECTS_PER_BLOCK};
-use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site, map_windows_in_order};
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::engine::WarptileEngine;
+use crate::ordered::map_in_order;
 use crate::query_window::RegionRequest;
 
 /// Sites whose number is a multiple of a power of two up to this one are kept apart.
@@ -143,7 +144,8 @@ impl Site {
         // Most alleles are too rare, which their carriers alone show.
         let without = site.missing.len().saturating_add(site.absent.len());
         let called = usize_to_f64(subjects.saturating_sub(without));
-        if usize_to_f64(site.carriers.len()) < options.min_maf * called * 0.99 {
+        let is_listed = site.planes.iter().all(Vec::is_empty);
+        if is_listed && usize_to_f64(site.carriers.len()) < options.min_maf * called * 0.99 {
             return None;
         }
         let words = subjects.div_ceil(64);
@@ -158,6 +160,11 @@ impl Site {
         };
         for &(subject, dosage) in &site.carriers {
             mark(if dosage == 1 { &mut *het } else { &mut *hom }, subject);
+        }
+        for (plane, more) in [&mut *het, &mut *hom].into_iter().zip(&site.planes) {
+            for (word, more) in plane.iter_mut().zip(more) {
+                *word |= more;
+            }
         }
         // Half of a genotype and `*` say too little about a pair.
         for list in [&site.missing, &site.absent, &site.haploid, &site.star] {
@@ -223,8 +230,10 @@ impl WarptileEngine {
         options: KinshipOptions,
         modality: Option<ModalitySlot>,
     ) -> Result<KinshipPlan, CoreError> {
+        let mut index = SubjectIndex::live(self, modality)?;
+        index.accept_planes();
         Ok(KinshipPlan {
-            index: SubjectIndex::live(self, modality)?,
+            index,
             modality,
             options,
             wanted: BTreeSet::new(),
@@ -255,7 +264,7 @@ impl WarptileEngine {
         levels.resize_with(LEVELS, Level::default);
         let (mut usable_sites, mut kept, mut lowest) = (0_usize, 0_usize, 0_usize);
         let mut contigs = BTreeSet::new();
-        map_windows_in_order(
+        map_in_order(
             &windows,
             |&window| Ok((window.contig, self.kinship_sites(plan, region, window)?)),
             |(contig, sites)| {
@@ -270,7 +279,7 @@ impl WarptileEngine {
                         continue;
                     }
                     if let Some(level) = levels.get_mut(level) {
-                        level.add(site, subjects);
+                        level.add(site);
                         kept = kept.saturating_add(1);
                     }
                     while kept > limit && lowest < LEVELS.saturating_sub(1) {
@@ -281,6 +290,7 @@ impl WarptileEngine {
                         lowest = lowest.saturating_add(1);
                     }
                 }
+                Ok(())
             },
         )?;
         for level in &mut levels {
@@ -337,13 +347,13 @@ impl WarptileEngine {
 }
 
 impl Level {
-    fn add(&mut self, site: Site, subjects: usize) {
+    fn add(&mut self, site: Site) {
         self.sites = self.sites.saturating_add(1);
         self.expected_ibs0 += site.expected_ibs0;
         match site.genotypes {
             Genotypes::Listed(entries) => self.lists.push(entries),
-            Genotypes::Complete(row) => self.complete.push(row, subjects),
-            Genotypes::Incomplete(row) => self.incomplete.push(row, subjects),
+            Genotypes::Complete(row) => self.complete.push(row),
+            Genotypes::Incomplete(row) => self.incomplete.push(row),
         }
     }
 }
@@ -352,8 +362,8 @@ fn summarise(plan: &KinshipPlan, levels: &[Level], usable_sites: usize) -> Kinsh
     let n = plan.index.subjects.len();
     let sites: usize = levels.iter().map(|l| l.sites).sum();
     let blocks = n.div_ceil(SUBJECTS_PER_BLOCK);
-    let lists = || levels.iter().flat_map(|l| &l.lists).map(Vec::as_slice);
-    let mut blocks: Vec<Block> = Block::from_lists(lists(), blocks);
+    let lists = levels.iter().flat_map(|l| &l.lists).map(Vec::as_slice);
+    let mut blocks: Vec<Block> = Block::from_lists(&lists.collect::<Vec<_>>(), blocks);
     blocks.par_iter_mut().enumerate().for_each(|(nth, block)| {
         for level in levels {
             block.add_totals(nth, &level.complete);

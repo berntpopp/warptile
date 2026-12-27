@@ -41,6 +41,7 @@ pub use callability_bsi::{
 pub use common_plane::{
     CommonBlockWireRecord, CommonCarriersWire, CommonPlaneBlock, CommonSitePosting, CommonSiteRef,
     DecodedCommonSite, EncodedCommonBlock, HomAltWire, LD_ANCHOR_WINDOW, PostingEncoding,
+    SubjectSet,
 };
 pub use filters::{bitround_f32, bitround_f32_slice, byte_shuffle, byte_unshuffle};
 pub use fsst::indel::{IndelAllele, IndelDictionaryCodec};

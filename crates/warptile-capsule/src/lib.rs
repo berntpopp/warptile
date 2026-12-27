@@ -27,6 +27,7 @@ pub mod header_store;
 mod keyring_disk;
 mod keyring_file;
 mod keyring_mem;
+mod merge;
 #[cfg(test)]
 mod mutation_tests;
 pub mod quantize;

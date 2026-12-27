@@ -302,11 +302,11 @@ fn records_keep_their_order_and_errors_come_in_place() {
     }
     file.extend([1, 0, 0]);
     assert!(expected.len() > 2_000);
-    let mut records = BcfRecords::new(Box::new(file.as_slice()));
-    let (mut line, mut columns) = (String::new(), None);
+    let (places, used) = split_records(&file, true).map_err(|e| e.1).unwrap();
+    assert_eq!((places.len(), used), (expected.len(), file.len() - 3));
     let mut direct = 0;
-    for expected in &expected {
-        assert!(records.next_line(&header, &mut line, &mut columns).unwrap());
+    for (place, expected) in places.into_iter().zip(&expected) {
+        let (line, columns) = line_of_record(&file[place], None, &header).unwrap();
         if let Some(columns) = &columns {
             direct += 1;
             assert!(expected.starts_with(&format!("{line}\t")));
@@ -316,7 +316,7 @@ fn records_keep_their_order_and_errors_come_in_place() {
         }
     }
     assert!(direct > 500, "{direct}");
-    let err = records.next_line(&header, &mut line, &mut columns);
-    let err = err.unwrap_err();
+    let (count, err) = split_records(&file, false).unwrap_err();
+    assert_eq!(count, u64::try_from(expected.len()).unwrap());
     assert!(err.to_string().contains("truncated"), "{err}");
 }
