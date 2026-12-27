@@ -68,7 +68,7 @@ pub use site_list::{
 pub use stored_callset::{ContigCalls, ListedPositions, StoredCall, StoredCallset};
 pub use vcf_export::{
     AdPlMode, CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,
-    CohortVcfWriter, ParallelBgzf, VcfExportOptions, call_width, export_capsule_bcf,
+    CohortVcfWriter, FileIndex, ParallelBgzf, VcfExportOptions, call_width, export_capsule_bcf,
     export_capsule_vcf, export_capsule_vcf_bgzf, export_capsule_vcf_to_string,
     export_cohort_summary_bcf, export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
     site_batches,

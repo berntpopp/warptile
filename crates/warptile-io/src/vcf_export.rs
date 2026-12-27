@@ -7,9 +7,8 @@ mod cohort;
 mod cohort_encode;
 mod cohort_planes;
 mod listed;
+mod output;
 mod parallel_bgzf;
-
-pub use parallel_bgzf::ParallelBgzf;
 mod record;
 mod sample;
 mod source_form;
@@ -17,7 +16,9 @@ mod source_form;
 use std::io::Write;
 
 use noodles::vcf::variant::RecordBuf;
-use noodles::vcf::variant::io::Write as _;
+use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
+use noodles::vcf::variant::record_buf::info::field::value::Array as InfoArray;
+use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
 use noodles::{bcf, vcf};
 use serde::{Deserialize, Serialize};
 use warptile_capsule::{VcfHeaderTemplate, WarpCapsuleData, reconstruct_header};
@@ -28,6 +29,9 @@ pub use self::cohort::{
     CohortSample, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, call_width, site_batches,
 };
 use self::listed::for_each_listed_record;
+pub use self::output::FileIndex;
+use self::output::Output;
+pub use self::parallel_bgzf::ParallelBgzf;
 use self::record::{build_capsule_record_bufs, ensure_header_definitions};
 use crate::contig::ContigRegistry;
 use crate::site_list::SiteList;
@@ -96,17 +100,50 @@ impl CallsetExport<'_> {
     /// Returns [`CoreError::Codec`] if the site list does not belong to the capsule and for header
     /// or record failures, and [`CoreError::Storage`] on I/O errors.
     pub fn write<W: Write>(&self, writer: W, format: CohortVcfFormat) -> Result<(), CoreError> {
-        match format {
-            CohortVcfFormat::Vcf => self.write_vcf(writer),
-            CohortVcfFormat::VcfGz => {
-                let mut bgzf = noodles::bgzf::io::Writer::new(writer);
-                self.write_vcf(&mut bgzf)?;
-                bgzf.finish()
-                    .map(|_| ())
-                    .map_err(|e| CoreError::Storage(format!("finish BGZF stream: {e}")))
-            }
-            CohortVcfFormat::Bcf => self.write_bcf(writer),
+        self.write_records(writer, format, false).map(|_| ())
+    }
+
+    /// As [`Self::write`], and returns an index of a compressed file. There is none if the records
+    /// are not sorted.
+    ///
+    /// # Errors
+    /// As [`Self::write`].
+    pub fn write_with_index<W: Write>(
+        &self,
+        writer: W,
+        format: CohortVcfFormat,
+    ) -> Result<Option<FileIndex>, CoreError> {
+        self.write_records(writer, format, true)
+    }
+
+    fn write_records<W: Write>(
+        &self,
+        writer: W,
+        format: CohortVcfFormat,
+        with_index: bool,
+    ) -> Result<Option<FileIndex>, CoreError> {
+        let (text, header, records) = self.records()?;
+        let mut out = Output::new(writer, format);
+        if with_index {
+            out.start_index(records.end);
         }
+        let mut out = if format == CohortVcfFormat::Bcf {
+            let mut out = bcf::io::Writer::from(out);
+            out.write_header(&header)
+                .map_err(|e| CoreError::Storage(format!("write BCF header: {e}")))?;
+            records.write_to(&mut out, bcf::io::Writer::get_mut, &header)?;
+            out.into_inner()
+        } else {
+            let text = with_added_definitions(text, &records.source, &header)?;
+            out.put(text.as_bytes())?;
+            let mut out = vcf::io::Writer::new(out);
+            records.write_to(&mut out, vcf::io::Writer::get_mut, &header)?;
+            out.into_inner()
+        };
+        out.flush()
+            .map_err(|e| CoreError::Storage(format!("write export: {e}")))?;
+        let (_, index) = out.finish(header.contigs().keys().map(String::as_str))?;
+        Ok(index)
     }
 
     fn header(&self) -> Result<(String, vcf::Header), CoreError> {
@@ -127,49 +164,24 @@ impl CallsetExport<'_> {
                 self.options,
             )?),
         };
-        let records = Records {
+        let mut records = Records {
             export: self,
             source,
             built,
+            end: 0,
         };
         let mut header = records.source.clone();
+        let mut end = 0;
         records.for_each_batch(&mut |batch| {
             ensure_header_definitions(&mut header, batch);
+            end = batch
+                .iter()
+                .map(|rec| record_span(rec).1)
+                .fold(end, u32::max);
             Ok(())
         })?;
+        records.end = end;
         Ok((text, header, records))
-    }
-
-    fn write_vcf<W: Write>(&self, mut writer: W) -> Result<(), CoreError> {
-        let (text, header, records) = self.records()?;
-        let text = with_added_definitions(text, &records.source, &header)?;
-        writer
-            .write_all(text.as_bytes())
-            .map_err(|e| CoreError::Storage(format!("write VCF header: {e}")))?;
-        let mut out = vcf::io::Writer::new(writer);
-        records.for_each_batch(&mut |batch| {
-            for rec in batch {
-                out.write_variant_record(&header, rec)
-                    .map_err(|e| CoreError::Storage(format!("write VCF record: {e}")))?;
-            }
-            Ok(())
-        })
-    }
-
-    fn write_bcf<W: Write>(&self, writer: W) -> Result<(), CoreError> {
-        let (_, header, records) = self.records()?;
-        let mut out = bcf::io::Writer::new(writer);
-        out.write_header(&header)
-            .map_err(|e| CoreError::Storage(format!("write BCF header: {e}")))?;
-        records.for_each_batch(&mut |batch| {
-            for rec in batch {
-                out.write_variant_record(&header, rec)
-                    .map_err(|e| CoreError::Storage(format!("write BCF record: {e}")))?;
-            }
-            Ok(())
-        })?;
-        out.try_finish()
-            .map_err(|e| CoreError::Storage(format!("finish BCF stream: {e}")))
     }
 }
 
@@ -179,9 +191,30 @@ struct Records<'a> {
     /// Header as in the source file, which decides about the fields that are written.
     source: vcf::Header,
     built: Option<Vec<RecordBuf>>,
+    /// End of the last position that a record spans.
+    end: u32,
 }
 
 impl Records<'_> {
+    /// Writes all records to `out`, whose destination is `inner`.
+    fn write_to<W: Write, O: vcf::variant::io::Write>(
+        &self,
+        out: &mut O,
+        inner: fn(&mut O) -> &mut Output<W>,
+        header: &vcf::Header,
+    ) -> Result<(), CoreError> {
+        self.for_each_batch(&mut |batch| {
+            for rec in batch {
+                let from = inner(out).position();
+                out.write_variant_record(header, rec)
+                    .map_err(|e| CoreError::Storage(format!("write record: {e}")))?;
+                let contig = rec.reference_sequence_name();
+                inner(out).index_records(contig, record_span(rec), 1, from);
+            }
+            Ok(())
+        })
+    }
+
     /// Passes all records to `sink` in order, in batches.
     fn for_each_batch(
         &self,
@@ -199,6 +232,34 @@ impl Records<'_> {
         }
         sink(self.built.as_deref().unwrap_or_default())
     }
+}
+
+/// Zero-based start and exclusive end of `rec`. Readers do not agree on which of `END`, `SVLEN` and
+/// `LEN` count, so the end is that of the longest.
+fn record_span(rec: &RecordBuf) -> (u32, u32) {
+    let whole = |n: i32| usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
+    let start = rec.variant_start().map_or(0, |p| usize::from(p) - 1);
+    let mut end = start.saturating_add(rec.reference_bases().len());
+    if let Some(Some(InfoValue::Integer(n))) = rec.info().get("END") {
+        end = end.max(whole(*n.max(&0)));
+    }
+    let longest = match rec.info().get("SVLEN") {
+        Some(Some(InfoValue::Integer(n))) => whole(*n),
+        Some(Some(InfoValue::Array(InfoArray::Integer(all)))) => {
+            all.iter().flatten().map(|n| whole(*n)).max().unwrap_or(0)
+        }
+        _ => 0,
+    };
+    // The base before a structural variant is not part of its length.
+    end = end.max(start.saturating_add(longest).saturating_add(1));
+    let samples = rec.samples().select("LEN");
+    for sample in samples.iter().flat_map(|s| (0..).map_while(|i| s.get(i))) {
+        if let Some(SampleValue::Integer(n)) = sample {
+            end = end.max(start.saturating_add(whole(*n)));
+        }
+    }
+    let position = |p| u32::try_from(p).unwrap_or(u32::MAX);
+    (position(start), position(end))
 }
 
 /// `text`, the form of `source`, with the lines that only `complete` has before `#CHROM`.

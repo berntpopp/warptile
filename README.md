@@ -211,8 +211,7 @@ warptile bench --stripes 15259 --modalities 4
   detected. `hg38` is stored as `GRCh38`, and `hg19` and `b37` as `GRCh37`; the `chrM` of UCSC
   `hg19` differs from the others. `GRCh38`, `GRCh37` and `T2T-CHM13` set the pseudoautosomal regions
   of `chrX` and `chrY`; other names have none.
-- A modality has one assay scope for all its callsets. `--assay-scope` is refused when active
-  callsets of that modality use a different scope or none.
+- A modality has one assay scope; `--assay-scope` is refused if its active callsets have another or none.
 - Capsules default to `--mode quantized` in a `biobank-dual` store and to `lossless` otherwise.
 - Cohort `vcf`/`bcf` contain one column per active germline sample with `GT` (and `GQ` of carriers).
   `--sites-only` writes only the counts. `--regions chr:start-end[,...]` (1-based, inclusive,
@@ -228,7 +227,8 @@ warptile bench --stripes 15259 --modalities 4
 - Uncalled genotypes are missing in every format. A half-call such as `./1` keeps its called allele
   in `vcf`, `bcf` and `vcz`; a `pgen` hardcall cannot express it and is written as missing.
 - Output files are replaced only after the export succeeded. `--output -` streams `vcf`, `bcf` and
-  `arrow-json` to standard output and prints the JSON status to standard error.
+  `arrow-json` to standard output, and the JSON status goes to standard error. A `.vcf.gz` file gets a
+  `.tbi` index (`.csi` for positions beyond 512 Mb) and a `bcf` file a `.csi`, unless `--no-index`.
 
 ### Several callsets of a person (`--keep-current`, `callsets --use`)
 
