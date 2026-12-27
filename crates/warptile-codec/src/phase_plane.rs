@@ -227,9 +227,9 @@ impl PhasePlane {
         let mut coder = Coder::Read(Decoder::new(order_bits));
         let mut first = BTreeMap::new();
         let wanted = sites.partition_point(|site| site.site_key <= last);
-        let coded: Vec<Bitmap> = sites.iter().take(wanted).map(PhaseSiteRef::coded).collect();
-        let last_coded = coded.iter().rposition(|set| !set.is_empty());
-        for (nth, (site, phased_het)) in sites.iter().zip(&coded).enumerate() {
+        let hets: Vec<Bitmap> = sites.iter().take(wanted).map(PhaseSiteRef::coded).collect();
+        let last_coded = hets.iter().rposition(|set| !set.is_empty());
+        for (nth, (site, phased_het)) in sites.iter().zip(&hets).enumerate() {
             let mut ids = Vec::new();
             if last_coded.is_some_and(|last| nth <= last) {
                 order.code_site(&site_calls(site, phased_het), &mut ids, &mut coder);
