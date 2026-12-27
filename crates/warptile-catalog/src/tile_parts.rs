@@ -45,7 +45,7 @@ pub struct TilePartLimits {
 impl TilePartLimits {
     const DEFAULT: Self = Self {
         min_bytes: 64 << 10,
-        max_parts: 8,
+        max_parts: 4,
     };
 }
 
@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn people_are_rewritten_a_logarithmic_number_of_times() {
-        for (batch, parts, times) in [(5_000, 4, 4.0), (2_000, 5, 5.5), (200, 8, 9.5)] {
+        for (batch, parts, times) in [(5_000, 3, 2.5), (2_000, 4, 4.0), (200, 4, 9.0)] {
             let (most, written) = simulate(TilePartLimits::DEFAULT, batch, 32);
             assert!(most <= parts, "{batch}: {most} parts");
             assert!(written < times, "{batch}: written {written} times");

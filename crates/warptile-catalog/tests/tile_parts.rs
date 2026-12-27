@@ -1,6 +1,12 @@
 //! Tiles divided into parts by imports: where they appear, that nothing of an erased person stays in
 //! any of them, and which releases can read the store.
-#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation
+)]
 
 mod durability;
 #[path = "durability/erasure.rs"]

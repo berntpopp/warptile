@@ -33,7 +33,7 @@ An import with `n` new people in the stripe goes through the parts from the newe
 
 - it is at most 64 KiB, or
 - it has less than twice the people united so far, or
-- there would be more than 8 tiles.
+- there would be more than 4 tiles, as each costs readers another request and another decoding.
 
 A person is thus rewritten at most about `log2(65,536 / n)` times, and not once per import.
 

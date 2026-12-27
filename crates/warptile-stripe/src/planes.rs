@@ -176,6 +176,31 @@ impl SitePlane {
         })
     }
 
+    /// Union with the carriers `other` of the same allele, who are other subjects. The qualities of
+    /// both are given.
+    pub(crate) fn unite(mut self, other: Self, gq_bins: Vec<u8>) -> Result<Self, CoreError> {
+        let partial = |ours: Option<Bitmap>, theirs: Option<Bitmap>| {
+            if ours.is_none() && theirs.is_none() {
+                return None;
+            }
+            let mut plane = ours.unwrap_or_else(|| self.carriers.clone());
+            plane.or_inplace(theirs.as_ref().unwrap_or(&other.carriers));
+            Some(plane)
+        };
+        let phased = partial(self.phased.take(), other.phased);
+        let pass = partial(self.pass.take(), other.pass);
+        self.carriers.or_inplace(&other.carriers);
+        self.hom_alt.or_inplace(&other.hom_alt);
+        Self::from_parts(
+            self.allele_idx,
+            self.carriers,
+            self.hom_alt,
+            phased,
+            pass,
+            gq_bins,
+        )
+    }
+
     /// Converts a [`CommonSitePosting`] into a [`SitePlane`].
     ///
     /// # Errors

@@ -252,17 +252,17 @@ impl ModalitySection {
         if self.scope != other.scope {
             return Err(mismatch("different scope"));
         }
+        let is_loaded = |s: &Self| !matches!(s.phase, SectionPhase::NotLoaded);
+        let is_loaded = is_loaded(&self) && is_loaded(&other);
         let window = self.callability.window();
-        let bsi = self.callability.bsi().clone();
-        let bsi = bsi.unite(other.callability.bsi().clone());
+        let bsi = self.callability.into_bsi();
+        let bsi = bsi.unite(other.callability.into_bsi());
         let bsi = bsi.ok_or_else(|| mismatch("shared subjects"))?;
         let callability = CallabilityPlane::from_bsi(window, bsi);
         let plane = |phase| match phase {
             SectionPhase::Loaded(plane) => plane,
             _ => warptile_codec::PhasePlane::default(),
         };
-        let is_loaded = |s: &Self| !matches!(s.phase, SectionPhase::NotLoaded);
-        let is_loaded = is_loaded(&self) && is_loaded(&other);
         let phase = plane(self.phase).unite(plane(other.phase));
 
         let mut out = Self::new(self.stripe, self.modality, callability);
@@ -324,7 +324,14 @@ fn merged<T, K: Ord>(
 }
 
 fn unite_sites(a: Vec<SitePlane>, b: Vec<SitePlane>) -> Result<Vec<SitePlane>, CoreError> {
-    merged(a, b, SitePlane::allele_idx, |a, b| a.unite(&b))
+    merged(a, b, SitePlane::allele_idx, |a, b| {
+        let carriers = a.k_stripe().saturating_add(b.k_stripe());
+        let gq_bins = match PlaneKind::classify(carriers) {
+            PlaneKind::Common => Vec::new(),
+            PlaneKind::Rare => united_bins(&a, &b)?,
+        };
+        a.unite(b, gq_bins)
+    })
 }
 
 fn unite_stars(a: Vec<StarEntry>, b: Vec<StarEntry>) -> Vec<StarEntry> {
@@ -346,23 +353,6 @@ fn unite_own_calls(a: Vec<OwnCalls>, b: Vec<OwnCalls>) -> Vec<OwnCalls> {
 }
 
 impl SitePlane {
-    /// Union with the carriers `other` of the same allele, who are other subjects.
-    fn unite(&self, other: &Self) -> Result<Self, CoreError> {
-        let carriers = self.carriers().or(other.carriers());
-        let gq_bins = match PlaneKind::classify(carriers.cardinality()) {
-            PlaneKind::Common => Vec::new(),
-            PlaneKind::Rare => united_bins(self, other)?,
-        };
-        Self::new(
-            self.allele_idx(),
-            carriers,
-            self.hom_alt().or(other.hom_alt()),
-            self.phased().or(other.phased()),
-            self.pass().or(other.pass()),
-            gq_bins,
-        )
-    }
-
     /// Quality bin of every carrier, also where the plane stores none.
     fn all_bins(&self) -> Result<Vec<u8>, CoreError> {
         if self.gq_bins().is_empty() {

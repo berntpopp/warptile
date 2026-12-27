@@ -592,7 +592,7 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
    `contig_kinds`, `wal_segments`, LSN watermarks, `QueryPolicy`, and the
    writer fence `writer_epoch`, `writer_id`, `wal_open`, `wal_floor_epoch`
    (`.planning/ADR-0002-single-writer-fencing.md`). `WMNF\x01` manifests have the
-   same layout without the fence and are read as `wal_open = true`, epochs `0`. `WMNF\x03`: see [kept callsets](callset-versions-v1.md). `WMNF\x04`: [compact pages](catalog-pages-v2.md) for `cs/`, `subj/`, `pack/`.
+   same layout without the fence and are read as `wal_open = true`, epochs `0`. `WMNF\x03`: see [kept callsets](callset-versions-v1.md). `WMNF\x04`: [compact pages](catalog-pages-v2.md) for `cs/`, `subj/`, `pack/`. `WMNF\x05`: [tiles in parts](tile-parts-v1.md).
 4. **Six Content-Addressed CoW KV Partitions (`WKVP\x01\x00\x00\x00`)**: Each
    partition record is framed as
    `MAGIC_KV_PARTITION_V1 (8 B) | body_len: u64 | UTF-8 JSON payload | body_crc32: u32`
