@@ -60,6 +60,13 @@ pub(crate) struct PendingSite<'a> {
     record_id: Option<&'a str>,
 }
 
+impl PendingSite<'_> {
+    /// Whether the identifier follows from the alleles.
+    pub(crate) const fn is_computed(&self) -> bool {
+        matches!(self.uid, PendingUid::Computed(_))
+    }
+}
+
 /// Encodes `sorted_sites` (sorted by `(contig, pos_0based, allele_uid)`) into a compact v2
 /// CRC32-verified, Zstd-compressed `alleles.wmeta` payload.
 ///

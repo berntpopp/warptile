@@ -10,7 +10,7 @@ use warptile_catalog::{
     CaseControlTest, GroupCounts, GwasPlan, GwasRegion, GwasSite, WarptileEngine,
     allele_list_digest,
 };
-use warptile_core::{CoreError, WindowId};
+use warptile_core::{ContigId, CoreError, WindowId};
 use warptile_io::encode_uid_hex;
 
 use crate::output::OutputFile;
@@ -51,6 +51,13 @@ const MAX_WINDOWS_PER_THREAD: usize = 256;
 /// Bytes of rows between two writes. They depend on the sites per window and on the traits.
 const ROWS_BETWEEN_WRITES: usize = 16 << 20;
 
+/// The plan for each contig.
+pub enum Plans<'a> {
+    One(&'a GwasPlan),
+    /// Makes one that depends on the contig.
+    ByContig(&'a mut dyn FnMut(ContigId) -> Result<GwasPlan, CoreError>),
+}
+
 /// What [`test_region`] found.
 #[derive(Default)]
 pub struct GwasOutput {
@@ -75,7 +82,7 @@ pub struct GwasOutput {
 pub fn test_region(
     engine: &WarptileEngine,
     meta: &mut StoreMeta,
-    plan: &GwasPlan,
+    plans: &mut Plans<'_>,
     (region, selected): (GwasRegion, Option<&SelectedAlleles>),
     traits: &[String],
     out_path: Option<&Path>,
@@ -113,59 +120,61 @@ pub fn test_region(
         },
         ..Part::default()
     }];
-    let mut left = windows.as_slice();
-    while !left.is_empty() {
-        let (windows, later) = left.split_at(size.min(left.len()));
-        left = later;
-        let (Some(&first), Some(&last)) = (windows.first(), windows.last()) else {
+    let by_contig = matches!(plans, Plans::ByContig(_));
+    let together = |a: &WindowId, b: &WindowId| !by_contig || a.contig == b.contig;
+    for windows in windows.chunk_by(together) {
+        let Some(contig) = windows.first().map(|w| w.contig) else {
             continue;
         };
-        let labels = labels.read(first, last)?;
-        let evaluate = |&window: &WindowId| {
-            let chrom = contigs.name_or_fallback(window.contig);
-            let alleles = selected.and_then(|s| s.in_window(window));
-            let sites = engine.gwas_window(plan, region, window, alleles)?;
-            let mut part = Part {
-                sites: sites.len(),
-                ..Part::default()
-            };
-            let limit = out_path.map_or(PREVIEW_LIMIT, |_| usize::MAX);
-            let shown = sites.get(..limit).unwrap_or(&sites);
-            for_each_labelled(shown, &labels.window(window)?, |site, alleles| {
-                if layout == Layout::Ssf {
-                    part.push_ssf(&chrom, alleles, site);
-                } else if out_path.is_some() {
-                    part.push_lines(&chrom, alleles, traits, site);
-                } else {
-                    part.preview.push(site_json(&chrom, alleles, traits, site));
-                }
-            })?;
-            Ok(part)
+        let of_contig;
+        let plan = match plans {
+            Plans::One(plan) => *plan,
+            Plans::ByContig(make) => {
+                of_contig = make(contig)?;
+                &of_contig
+            }
         };
-        // The rows of one batch are written while the next one is evaluated.
-        let (written, parts) = rayon::join(
-            || write(&unwritten),
-            || {
-                windows
-                    .par_iter()
-                    .map(evaluate)
-                    .collect::<Result<Vec<Part>, CoreError>>()
-            },
-        );
-        written?;
-        unwritten = parts?;
-        let rows: usize = unwritten.iter().map(|part| part.text.len()).sum();
-        if rows > ROWS_BETWEEN_WRITES {
-            size = (size / 2).max(min);
-        } else if rows < ROWS_BETWEEN_WRITES / 2 {
-            size = size.saturating_mul(2).min(max);
+        let mut left = windows;
+        while !left.is_empty() {
+            let (windows, later) = left.split_at(size.min(left.len()));
+            left = later;
+            let (Some(&first), Some(&last)) = (windows.first(), windows.last()) else {
+                continue;
+            };
+            let labels = labels.read(first, last)?;
+            let evaluate = |&window: &WindowId| {
+                let alleles = selected.and_then(|s| s.in_window(window));
+                let sites = engine.gwas_window(plan, region, window, alleles)?;
+                let labels = labels.window(window)?;
+                let chrom = contigs.name_or_fallback(window.contig);
+                let to_file = out_path.is_some();
+                Part::new(&chrom, &labels, &sites, traits, (layout, to_file))
+            };
+            // The rows of one batch are written while the next one is evaluated.
+            let (written, parts) = rayon::join(
+                || write(&unwritten),
+                || {
+                    windows
+                        .par_iter()
+                        .map(evaluate)
+                        .collect::<Result<Vec<Part>, CoreError>>()
+                },
+            );
+            written?;
+            unwritten = parts?;
+            let rows: usize = unwritten.iter().map(|part| part.text.len()).sum();
+            if rows > ROWS_BETWEEN_WRITES {
+                size = (size / 2).max(min);
+            } else if rows < ROWS_BETWEEN_WRITES / 2 {
+                size = size.saturating_mul(2).min(max);
+            }
+            for part in &mut unwritten {
+                output.sites = output.sites.saturating_add(part.sites);
+                output.written = output.written.saturating_add(part.written);
+                output.preview.append(&mut part.preview);
+            }
+            output.preview.truncate(PREVIEW_LIMIT);
         }
-        for part in &mut unwritten {
-            output.sites = output.sites.saturating_add(part.sites);
-            output.written = output.written.saturating_add(part.written);
-            output.preview.append(&mut part.preview);
-        }
-        output.preview.truncate(PREVIEW_LIMIT);
     }
     write(&unwritten)?;
     if let Some((_, writer)) = file {
@@ -185,6 +194,28 @@ struct Part {
 }
 
 impl Part {
+    /// `format` is the layout and whether there is a file.
+    fn new(
+        chrom: &str,
+        labels: &SiteBlock,
+        sites: &[GwasSite],
+        traits: &[String],
+        format: (Layout, bool),
+    ) -> Result<Self, CoreError> {
+        let mut part = Self {
+            sites: sites.len(),
+            ..Self::default()
+        };
+        let limit = if format.1 { usize::MAX } else { PREVIEW_LIMIT };
+        let shown = sites.get(..limit).unwrap_or(sites);
+        for_each_labelled(shown, labels, |site, alleles| match format {
+            (Layout::Ssf, _) => part.push_ssf(chrom, alleles, site),
+            (_, true) => part.push_lines(chrom, alleles, traits, site),
+            (_, false) => part.preview.push(site_json(chrom, alleles, traits, site)),
+        })?;
+        Ok(part)
+    }
+
     fn push_lines(&mut self, chrom: &str, alleles: Alleles, traits: &[String], site: &GwasSite) {
         let pos = u64::from(site.pos_0based) + 1;
         let [reference, alt] = alleles.map(String::from_utf8_lossy);

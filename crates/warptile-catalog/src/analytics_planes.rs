@@ -96,15 +96,11 @@ impl Planes {
     }
 
     /// Subjects of `mask` with a genotype other than `common`, ascending, and the difference to it.
-    pub(crate) fn others(&self, mask: &Plane, common: f64) -> impl Iterator<Item = (usize, f64)> {
-        let words = self
-            .one
-            .iter()
-            .zip(&self.two)
-            .zip(self.gone.iter().zip(mask));
-        words
-            .zip((0_usize..).step_by(64))
-            .flat_map(move |(((one, two), (gone, mask)), start)| {
+    pub(crate) fn others(&self, mask: &Plane, common: f64) -> Vec<(usize, f64)> {
+        let words = || {
+            let copies = self.one.iter().zip(&self.two);
+            let words = copies.zip(self.gone.iter().zip(mask));
+            words.map(|((one, two), (gone, mask))| {
                 let same = if common > 1.5 {
                     *two
                 } else if common > 0.5 {
@@ -112,20 +108,25 @@ impl Planes {
                 } else {
                     !(one | two)
                 };
-                let mut left = mask & !gone & !same;
-                std::iter::from_fn(move || {
-                    let bit = (left != 0).then(|| left.trailing_zeros())?;
-                    left &= left - 1;
-                    let copies = (one >> bit & 1) + 2 * (two >> bit & 1);
-                    let copies = [0.0, 1.0, 2.0]
-                        .get(usize::try_from(copies).ok()?)
-                        .copied()?;
-                    Some((
-                        start.saturating_add(usize::try_from(bit).ok()?),
-                        copies - common,
-                    ))
-                })
+                (mask & !gone & !same, *two, *one)
             })
+        };
+        let differences = [0.0, 1.0, 2.0].map(|copies| copies - common);
+        let count = |(others, ..): (u64, u64, u64)| u64::from(others.count_ones());
+        let count = usize::try_from(words().map(count).sum::<u64>()).unwrap_or(0);
+        let mut out = Vec::with_capacity(count);
+        for ((mut left, is_two, is_one), start) in words().zip((0_usize..).step_by(64)) {
+            while left != 0 {
+                let bit = left.trailing_zeros();
+                left &= left - 1;
+                let copies = (is_one >> bit & 1) + 2 * (is_two >> bit & 1);
+                let difference = differences.get(usize::try_from(copies).unwrap_or(0));
+                let difference = difference.copied().unwrap_or(0.0);
+                let bit = usize::try_from(bit).unwrap_or(0);
+                out.push((start.saturating_add(bit), difference));
+            }
+        }
+        out
     }
 }
 
@@ -169,7 +170,7 @@ mod tests {
                         (usize::try_from(s).unwrap(), difference)
                     })
                     .collect();
-                let others: Vec<_> = planes.others(&mask, common.into()).collect();
+                let others = planes.others(&mask, common.into());
                 assert_eq!(others, expected);
             }
         }

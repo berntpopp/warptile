@@ -67,7 +67,7 @@ the following fields is used. `WPER\x02\x00\x00\x00` appends them to the body of
 | --- | --- |
 | Change of current callsets | `u8` flag; if `1`: varint count and `u64` identifiers of the callsets that become current; varint count and `AlleleUid`s (64 B) that their files name; the same for alleles that the store did not list before |
 | Callset to erase | `u8` flag, `u64` identifier |
-| Alleles it carried | the format of `alleles.wmeta`, to the end |
+| Alleles it carried | the format of `alleles.wmeta` version 3, to the end |
 
 `WPER\x03\x00\x00\x00` appends one more field to that of version 2: a varint count and `u64` identifiers
 of the callsets that are set aside. It is written if there are any in a locus-only store.
@@ -87,7 +87,7 @@ write it once more. A frame as in the catalog files with the magic `WFCT\x01\x00
 | Field | Encoding |
 | --- | --- |
 | Site list | `u8`: `0` and a list of its own (`u32` length, `.wslt` format), or `1` and the `u64` number of a list in `warptile_meta/site_names/` |
-| Unlisted sites | `u32` length, format of `alleles.wmeta`: alleles of the file that the list cannot name, such as symbolic ones |
+| Unlisted sites | `u32` length, format of `alleles.wmeta` version 3: alleles of the file that the list cannot name, such as symbolic ones |
 | Alleles by line | varint count, `u32` length, Zstd frame: line numbers of the list from `0`, ascending, each a varint difference to the one before |
 | Further alleles | varint count, `AlleleUid`s (64 B) |
 | Facts | to the end, see below |

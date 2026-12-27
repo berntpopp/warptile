@@ -20,6 +20,7 @@ use crate::blob_pack::CapsuleLocation;
 use crate::frame::{json_err, len_u64, map_as_vec, to_usize};
 use crate::memwal::WalSegmentRef;
 use crate::model::CallsetStatus;
+pub use crate::partition_pointers::PartitionPointers;
 use crate::tile_parts::TilePart;
 
 pub use crate::manifest_manager::ManifestManager;
@@ -244,45 +245,6 @@ const fn is_zero(count: &u64) -> bool {
     *count == 0
 }
 
-/// Hierarchical KV partition root pointers (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PartitionPointers {
-    /// Callset pages of stores from before version 4 (`callset_id >> 10` -> `cs/...` KV key). The next
-    /// commit replaces them by `callsets`.
-    #[serde(with = "map_as_vec")]
-    pub cs: BTreeMap<u64, String>,
-    /// Compact callset pages (`callset_id >> 16` -> `cs/...` KV key).
-    #[serde(
-        default,
-        with = "map_as_vec",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub callsets: BTreeMap<u64, String>,
-    /// Per-stripe subject karyotype blocks (`stripe` -> `subj/...` KV key).
-    #[serde(with = "map_as_vec")]
-    pub subj: BTreeMap<SubjectStripeId, String>,
-    /// Sealed `.blob` pack descriptor buckets (`pack_id >> 8` -> `pack/...` KV key).
-    #[serde(with = "map_as_vec")]
-    pub pack: BTreeMap<u64, String>,
-    /// Per-Super-Tile `.wtl` descriptors (`tile_id` -> `tile/...` KV key).
-    #[serde(with = "map_as_vec")]
-    pub tile: BTreeMap<SuperTileId, String>,
-    /// Per-stripe MVCC vector + generation records (`stripe` -> `vec/...` KV key).
-    #[serde(with = "map_as_vec")]
-    pub vec: BTreeMap<SubjectStripeId, String>,
-    /// Per-window `.wtl.ann` annotation pointers (`window` -> `ann/...` KV key).
-    #[serde(with = "map_as_vec")]
-    pub ann: BTreeMap<WindowId, String>,
-}
-
-impl PartitionPointers {
-    /// Whether a release that writes compact pages wrote any of callsets, karyotypes or packs.
-    fn is_compact(&self) -> bool {
-        self.cs.is_empty()
-            && !(self.callsets.is_empty() && self.subj.is_empty() && self.pack.is_empty())
-    }
-}
-
 /// Locus query policy persisted with the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryPolicy {
@@ -407,6 +369,9 @@ pub const MAGIC_MANIFEST_V3: [u8; 8] = *b"WMNF\x03\x00\x00\x00";
 /// Manifest magic of a store with compact catalog pages (see `docs/spec/catalog-pages-v2.md`), which
 /// older releases would overlook.
 pub const MAGIC_MANIFEST_V4: [u8; 8] = *b"WMNF\x04\x00\x00\x00";
+/// Manifest magic of a store with an index of the subjects, which older releases would not keep up to
+/// date.
+pub const MAGIC_MANIFEST_V5: [u8; 8] = *b"WMNF\x05\x00\x00\x00";
 /// Manifest magic of a store with [divided tiles](StripeStateRef::parts), of which older releases would
 /// read the first part only (see `docs/spec/tile-parts-v1.md`).
 pub const MAGIC_MANIFEST_V6: [u8; 8] = *b"WMNF\x06\x00\x00\x00";
@@ -495,6 +460,8 @@ impl ManifestSnapshot {
         let mut w = WireWriter::with_capacity(body.len().saturating_add(48));
         w.write_raw(if self.counts.divided_tiles > 0 {
             &MAGIC_MANIFEST_V6
+        } else if !self.partitions.subjects.is_empty() {
+            &MAGIC_MANIFEST_V5
         } else if self.partitions.is_compact() {
             &MAGIC_MANIFEST_V4
         } else if self.counts.kept_callsets > 0 {
@@ -534,6 +501,7 @@ impl ManifestSnapshot {
             MAGIC_MANIFEST_V2,
             MAGIC_MANIFEST_V3,
             MAGIC_MANIFEST_V4,
+            MAGIC_MANIFEST_V5,
             MAGIC_MANIFEST_V6,
         ];
         if !known.contains(&magic) {

@@ -198,7 +198,10 @@ impl SiteLists {
         if gone.is_empty() && stars.is_empty() {
             return Ok(());
         }
-        let set_aside = engine.callsets_set_aside();
+        let is_aside = |id: &&CallsetId| {
+            let callset = engine.callset(**id);
+            callset.is_some_and(|c| c.status.is_set_aside() && c.location.is_some())
+        };
         let mut read = Lists::new(engine, Self::names(&self.meta_root));
         for id in self.ids()? {
             let bytes = self.read(id)?;
@@ -213,7 +216,7 @@ impl SiteLists {
                     }
                 }
             } else {
-                for callset in list.callsets().intersection(&set_aside) {
+                for callset in list.callsets().iter().filter(is_aside) {
                     let cryptor = engine.cryptor().map(|c| &**c);
                     let capsule = engine.read_callset_capsule(*callset).await;
                     let data =
@@ -226,6 +229,7 @@ impl SiteLists {
                     needed.extend(data.records.iter().map(|r| r.allele_uid));
                 }
             }
+            engine.partitions().callsets.ensure_read()?;
             let gone = gone.iter().filter(|s| !needed.contains(&s.allele_uid));
             let gone: Vec<CohortVariantSite> = gone.cloned().collect();
             if let Some(kept) = list.without_alleles(&gone, &stars)? {
@@ -245,6 +249,7 @@ impl SiteLists {
             let bytes = self.read(id)?;
             let list = SiteList::open(&bytes)?;
             if list.callsets().iter().all(|c| engine.callset(*c).is_none()) {
+                engine.partitions().callsets.ensure_read()?;
                 self.remove(id)?;
             }
         }
@@ -257,20 +262,18 @@ impl SiteLists {
     /// Returns read, decoding, or removal errors.
     pub fn remove_unused(&self, engine: &WarptileEngine) -> Result<(), CoreError> {
         let shredded = &engine.staged_snapshot().shredded_subjects;
-        let stored: BTreeSet<CallsetId> = engine
-            .callsets()
-            .filter(|(_, c)| {
+        let is_stored = |id: &CallsetId| {
+            engine.callset(*id).is_some_and(|c| {
                 (c.status == CallsetStatus::Active || is_set_aside(c.status, c.location.is_some()))
                     && !shredded.contains(&c.subject)
             })
-            .map(|(id, _)| id)
-            .collect();
+        };
         let mut removed = false;
         for id in self.ids()? {
-            if SiteList::open(&self.read(id)?)?
-                .callsets()
-                .is_disjoint(&stored)
-            {
+            let bytes = self.read(id)?;
+            let list = SiteList::open(&bytes)?;
+            if !list.callsets().iter().any(is_stored) {
+                engine.partitions().callsets.ensure_read()?;
                 let path = self.path(id);
                 crash_point();
                 fs::remove_file(&path).map_err(|e| io_error("remove", &path, &e))?;

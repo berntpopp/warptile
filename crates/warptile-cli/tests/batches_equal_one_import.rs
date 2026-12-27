@@ -193,11 +193,17 @@ fn batches_give_the_store_of_one_import() {
         assert_same(&answers(&batches), &expected, &context);
         assert_same(&answers(&parts), &expected, &format!("{context} parts"));
         assert!(tiles(&parts).len() > tiles(&batches).len(), "{context}");
-        let sites = |store: &Store| fs::read(store.path("store/warptile_meta/alleles.wmeta"));
-        assert!(
-            sites(&batches).unwrap() == sites(&whole).unwrap(),
-            "{context} sites"
-        );
+        let sites = |store: &Store| {
+            let files = common::files_below(Path::new(&store.path("store/warptile_meta")));
+            let files = files
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("alleles"));
+            files.collect::<Vec<_>>()
+        };
+        assert!(sites(&whole).len() > 1, "{context} files of sites");
+        for store in [&batches, &parts] {
+            assert!(sites(store) == sites(&whole), "{context} sites");
+        }
         for store in [&whole, &batches, &parts] {
             store.run("compact", &["--force"]);
         }

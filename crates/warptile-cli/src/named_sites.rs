@@ -76,7 +76,7 @@ impl AsidePlan {
         if self.names.contains_key(&id) {
             // A change of one person leaves the tiles of the others as they are, and reading them for
             // several persons takes little longer than for one.
-            let several = (FACTS_AT_ONCE / meta.sites.len().max(1)).clamp(1, 32);
+            let several = (FACTS_AT_ONCE / meta.sorted_sites()?.len().max(1)).clamp(1, 32);
             let next = self.names.range(id..).take(several);
             let next: Vec<CallsetId> = next.map(|(id, _)| *id).collect();
             for (id, facts) in next.iter().zip(engine.facts_of_several(&next)?) {
@@ -358,7 +358,7 @@ async fn plan_with_every_call(
         .copied()
         .collect();
     let (named, unknown) = known.names(&others).await?;
-    let sites = meta.sites.iter().enumerate();
+    let sites = meta.sorted_sites()?.iter().enumerate();
     let mut left: Vec<(usize, &CohortVariantSite)> = sites
         .filter(|(_, s)| !named.contains(&s.allele_uid))
         .collect();
@@ -410,9 +410,10 @@ fn add_file_lists(
             continue;
         }
         let named: Vec<&CohortVariantSite> = if members.len() == current.len() {
-            meta.sites.iter().collect()
+            meta.sorted_sites()?.iter().collect()
         } else {
-            let sites: Vec<(usize, &CohortVariantSite)> = meta.sites.iter().enumerate().collect();
+            let sites: Vec<(usize, &CohortVariantSite)> =
+                meta.sorted_sites()?.iter().enumerate().collect();
             let mut called = HashSet::new();
             for_each_call(engine, &sites, &members, |site, _| {
                 called.insert(site);
@@ -468,9 +469,10 @@ fn share_names(
     if let Some(first) = names.first_mut() {
         first.append(&mut nobody);
     }
+    let all = known.meta.sorted_sites()?;
     for (id, places) in former.iter().zip(names) {
         let listed = known.list_of(*id).map(|l| &l.alleles);
-        let sites = places.iter().filter_map(|p| known.meta.sites.get(*p));
+        let sites = places.iter().filter_map(|p| all.get(*p));
         let sites = sites.filter(|s| listed.is_none_or(|l| !l.contains(&s.allele_uid)));
         if let Some((_, named)) = plan.names.get_mut(id) {
             named.extend(sites.cloned());

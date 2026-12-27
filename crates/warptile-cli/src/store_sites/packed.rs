@@ -44,12 +44,21 @@ pub fn pack_blocks(magic: [u8; 8], blocks: &[RawBlock]) -> Result<Vec<u8>, CoreE
 }
 
 /// A block as it is in the file.
-pub(super) struct PackedBlock<'a> {
+pub struct PackedBlock<'a> {
     pub(super) window: WindowId,
     pub(super) count: usize,
     pub(super) raw_len: usize,
     pub(super) crc32: u32,
     pub(super) bytes: Cow<'a, [u8]>,
+}
+
+impl PackedBlock<'static> {
+    pub(super) fn borrowed(&self) -> PackedBlock<'_> {
+        PackedBlock {
+            bytes: Cow::Borrowed(&self.bytes),
+            ..*self
+        }
+    }
 }
 
 pub(super) fn pack(block: &RawBlock) -> Result<PackedBlock<'static>, CoreError> {

@@ -15,10 +15,12 @@ use std::collections::BTreeMap;
 
 use warptile_core::CoreError;
 
-use crate::analytics::{u64_to_f64, usize_to_f64};
+use crate::analytics::usize_to_f64;
 use crate::analytics_blocks::vectorised;
 use crate::analytics_gwas::{GwasSite, GwasTraitResult};
-use crate::analytics_linalg::{Collinear, Factor, cholesky, collinear_column, dot, solve_lower};
+use crate::analytics_linalg::{
+    Collinear, Factor, cholesky, collinear_column, dot, orthogonalise, solve_lower, subtract_mean,
+};
 use crate::analytics_planes::{Plane, Planes, commonest, plane_of};
 use crate::analytics_sites::SiteGenotypes;
 use crate::analytics_stats::{Slope, slope_of};
@@ -197,31 +199,8 @@ fn centred(column: &[f64], members: &[usize]) -> Vec<f64> {
     out
 }
 
-fn subtract_mean(values: &mut [f64]) {
-    // The second pass removes the rounding error of the first.
-    for _ in 0..2 {
-        let mut mean = 0.0;
-        for (v, n) in values.iter().zip(1_u64..) {
-            mean += (v - mean) / u64_to_f64(n);
-        }
-        for v in values.iter_mut() {
-            *v -= mean;
-        }
-    }
-}
-
-/// Removes from `values` its projection onto each orthonormal column, twice for full precision.
-fn orthogonalise(values: &mut [f64], basis: &[Vec<f64>]) {
-    for _ in 0..2 {
-        for q in basis {
-            let along = dot(values, q);
-            for (v, q) in values.iter_mut().zip(q) {
-                *v -= along * q;
-            }
-        }
-        subtract_mean(values);
-    }
-}
+/// Values of a subject that are added to their sums at once.
+type Columns = [f64; 8];
 
 /// The analysed subjects of some traits, with an orthonormal basis of `[1, covariates]`.
 struct Design {
@@ -234,8 +213,9 @@ struct Design {
     /// The same as `included`.
     mask: Plane,
     /// Per subject: basis values, then one residual and one raw phenotype per trait; zero for
-    /// subjects that are not included.
-    rows: Vec<f64>,
+    /// subjects that are not included, and at the end of the last [`Columns`] of a subject.
+    rows: Vec<Columns>,
+    per_subject: usize,
     /// Width of the basis: covariates plus intercept.
     rank: usize,
     /// `R` in `[1, C] = Q R`.
@@ -317,10 +297,14 @@ impl Design {
         columns.append(&mut raw);
         let sums = columns.iter().skip(rank).map(|c| c.iter().sum());
         let raw_sums = sums.collect();
-        let mut rows = vec![0.0; table.n_subjects.saturating_mul(width)];
+        let at_once = Columns::default().len();
+        let per_subject = width.div_ceil(at_once);
+        let stored = per_subject.saturating_mul(at_once);
+        let mut rows = vec![Columns::default(); table.n_subjects.saturating_mul(per_subject)];
+        let values = rows.as_flattened_mut();
         for (c, column) in columns.iter().enumerate() {
             for (&s, v) in members.iter().zip(column) {
-                if let Some(slot) = rows.get_mut(s.saturating_mul(width).saturating_add(c)) {
+                if let Some(slot) = values.get_mut(s.saturating_mul(stored).saturating_add(c)) {
                     *slot = *v;
                 }
             }
@@ -332,6 +316,7 @@ impl Design {
             mask: plane_of(included.iter().copied()),
             included,
             rows,
+            per_subject,
             rank,
             factor,
             residual_squares,
@@ -347,10 +332,8 @@ impl Design {
         let width = self
             .rank
             .saturating_add(self.traits.len().saturating_mul(2));
-        let start = subject.saturating_mul(width);
-        self.rows
-            .get(start..start.saturating_add(width))?
-            .split_at_checked(self.rank)
+        let row = self.rows.chunks_exact(self.per_subject).nth(subject)?;
+        row.as_flattened().get(..width)?.split_at_checked(self.rank)
     }
 
     fn regress(
@@ -428,8 +411,28 @@ impl Design {
             ..SiteSums::default()
         };
         if let Some(planes) = planes {
-            for (subject, difference) in planes.others(&self.mask, common) {
-                self.add(&mut sums, subject, difference);
+            let others = planes.others(&self.mask, common);
+            for &(_, x) in &others {
+                sums.x += x;
+                sums.xx += x * x;
+            }
+            // The sums of a few columns fit into registers.
+            let per_subject = self.per_subject;
+            let values = (0..per_subject).flat_map(|nth| {
+                let mut sums = Columns::default();
+                for &(subject, x) in &others {
+                    let at = subject.saturating_mul(per_subject).saturating_add(nth);
+                    if let Some(columns) = self.rows.get(at) {
+                        for (sum, v) in sums.iter_mut().zip(columns) {
+                            *sum += x * v;
+                        }
+                    }
+                }
+                sums
+            });
+            let out = sums.onto_basis.iter_mut().chain(&mut sums.by_trait);
+            for (out, value) in out.zip(values) {
+                *out = value;
             }
         } else {
             for &(subject, dosage) in &site.carriers {

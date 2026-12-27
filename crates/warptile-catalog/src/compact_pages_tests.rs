@@ -1,6 +1,7 @@
 use warptile_core::LocalSubjectId;
 
 use super::*;
+use crate::callset_table::CallsetTable;
 use crate::manifest::INGEST_RULES_VERSION;
 
 fn callset(rng: &mut fastrand::Rng, id: u64) -> CallsetDescriptor {
@@ -38,7 +39,7 @@ fn roundtrip(table: &CallsetTable) -> (CallsetTable, usize) {
     for id in table.page_ids() {
         let page = encode_callsets(id, table.page(id).unwrap()).unwrap();
         size += page.len();
-        decode_callsets(id, &page, &mut out).unwrap();
+        out.add_page(id, CallsetPage::decode(id, &page).unwrap());
     }
     (out, size)
 }
@@ -84,18 +85,16 @@ fn a_page_of_other_callsets_or_a_damaged_one_is_refused() {
     let mut table = CallsetTable::default();
     table.insert(callset(&mut fastrand::Rng::with_seed(1), 5));
     let page = encode_callsets(0, table.page(0).unwrap()).unwrap();
-    let mut out = CallsetTable::default();
-    assert!(decode_callsets(1, &page, &mut out).is_err());
+    assert!(CallsetPage::decode(1, &page).is_err());
     assert!(decode_karyotypes(&page).is_err());
     let mut damaged = page;
     if let Some(byte) = damaged.get_mut(20) {
         *byte ^= 1;
     }
     assert!(matches!(
-        decode_callsets(0, &damaged, &mut out),
+        CallsetPage::decode(0, &damaged),
         Err(CoreError::ChecksumMismatch { .. })
     ));
-    assert!(out.is_empty());
 }
 
 #[test]

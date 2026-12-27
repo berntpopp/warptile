@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 use warptile_core::{CoreError, SubjectStripeId};
 
 use crate::blob_pack::BlobPackManager;
+use crate::callset_stored::StoredPages;
 use crate::compactor::StripeCompactor;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::{DATA_PREFIX, EngineConfig, WarptileEngine};
@@ -146,11 +147,12 @@ impl WarptileEngine {
         writer: WriterState,
         config: EngineConfig,
     ) -> Result<Self, CoreError> {
+        let on_demand = config.callsets_on_demand;
         let mut attempt = 1;
         loop {
             let snapshot = load_existing(&manifests).await?;
             let seq = snapshot.seq;
-            match Self::load_state(&store, &manifests, snapshot).await {
+            match Box::pin(Self::load_state(&store, &manifests, snapshot, on_demand)).await {
                 Ok(state) => {
                     return Ok(Self::from_state(store, manifests, writer, config, state));
                 }
@@ -169,8 +171,17 @@ impl WarptileEngine {
         store: &Arc<dyn ObjectStore>,
         manifests: &ManifestManager<ObjectStoreCatalogKv>,
         snapshot: ManifestSnapshot,
+        on_demand: bool,
     ) -> Result<OpenedState, CoreError> {
-        let partitions = CatalogPartitions::load(manifests, &snapshot.partitions).await?;
+        let partitions = if on_demand {
+            let pages = StoredPages::new(store, manifests.kv());
+            Box::pin(CatalogPartitions::load_on_demand(
+                manifests, &snapshot, &pages,
+            ))
+            .await?
+        } else {
+            Box::pin(CatalogPartitions::load(manifests, &snapshot.partitions)).await?
+        };
         let vectors = load_vectors(store, &partitions).await?;
         let (live, mut unapplied) = load_referenced_wal(store, &snapshot, &partitions).await?;
         let mut state = OpenedState {
@@ -288,14 +299,17 @@ impl WarptileEngine {
         snapshot: ManifestSnapshot,
     ) -> Result<OpenedState, CoreError> {
         if snapshot.wal_open && !unreferenced_tail(store, &snapshot).await?.is_empty() {
-            return Self::load_state(store, manifests, snapshot).await;
+            return Box::pin(Self::load_state(store, manifests, snapshot, false)).await;
         }
-        let partitions =
-            CatalogPartitions::load_query_minimal(manifests, &snapshot.partitions).await?;
+        let partitions = Box::pin(CatalogPartitions::load_query_minimal(
+            manifests,
+            &snapshot.partitions,
+        ))
+        .await?;
         let vectors = load_vectors(store, &partitions).await?;
         let (live, unapplied) = load_referenced_wal(store, &snapshot, &partitions).await?;
         if !unapplied.is_empty() {
-            return Self::load_state(store, manifests, snapshot).await;
+            return Box::pin(Self::load_state(store, manifests, snapshot, false)).await;
         }
         Ok(OpenedState {
             wal: wal_after(&snapshot, live),

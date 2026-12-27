@@ -155,6 +155,8 @@ async fn open(
             max_parts: 3,
             growth: 2,
         },
+        // Both ways to read callsets must survive the faults.
+        callsets_on_demand: strategy == CasStrategy::VersionedCreate,
         ..cfg(true)
     };
     WarptileEngine::open_with(store, kv, config).await

@@ -261,7 +261,7 @@ impl WarptileEngine {
                 return Err(self.lost_store_err());
             }
             let mut cand = if rebased {
-                self.rebase_onto_fresh(&latest, &cow).await?
+                Box::pin(self.rebase_onto_fresh(&latest, &cow)).await?
             } else {
                 cow.clone()
             };
@@ -273,6 +273,7 @@ impl WarptileEngine {
                 .write_dirty_to_kv(&self.manifests, &cand.snap.partitions, &cand.dirty)
                 .await?;
             cand.snap.counts = cand.parts.counts();
+            cand.parts.callsets.ensure_read()?;
             cand.snap.wal_open = self.writer.claimed && self.config.durable_wal;
 
             let mut new_refs = BTreeSet::new();
@@ -335,7 +336,7 @@ impl WarptileEngine {
     /// Switches the in-memory state to a committed snapshot. Infallible by design.
     fn install_commit(
         &mut self,
-        next: StagedCommit,
+        mut next: StagedCommit,
         compactions: &[StagedStripeCompaction],
         annotations: BTreeMap<WindowId, Option<BuiltAnnotation>>,
         foreign_wal: Vec<WalEntry>,
@@ -369,6 +370,8 @@ impl WarptileEngine {
         if !next.snap.wal_open {
             self.writer.claimed = false;
         }
+        let index = &next.snap.partitions.subjects;
+        next.parts.callsets.adopt_index(index);
         self.vectors = next.vectors;
         self.dirty_vectors.clear();
         self.dirty_partitions.clear();
