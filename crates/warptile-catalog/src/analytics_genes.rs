@@ -154,7 +154,7 @@ impl WarptileEngine {
     ) -> Result<GenePlan, CoreError> {
         let index = SubjectIndex::live(self, modality)?;
         let (traits, constant_covariates) =
-            fit_traits(kind, phenotypes, covariates, index.subjects.len())?;
+            fit_traits(kind, phenotypes, covariates, &[], index.subjects.len())?;
         Ok(GenePlan {
             index,
             modality,
