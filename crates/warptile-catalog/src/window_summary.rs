@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use sha2::{Digest as _, Sha256};
+use warptile_core::popgen::hwe_mid_p;
 use warptile_core::{
     AlleleUid, CoreError, PrecedenceOrder, SubjectStripeId, VariantClass, WindowId,
 };
@@ -19,11 +20,13 @@ use crate::manifest::WindowSummaryRef;
 use crate::query::{QueryContext, StripeSubjectSets};
 use crate::query_bits::{Bits, words_for};
 use crate::query_region::{RegionSiteSummary, SiteCounts};
+use crate::window_summary_add::{add_alleles, counts_of_each};
+use crate::window_summary_extend::with_counts;
 use crate::window_summary_inputs::{StripeSubjects, inputs_digest, window_digest};
 use crate::window_summary_stripes::{
     StripeInputs, StripesNow, TilesBefore, compare, stripe_digest,
 };
-use crate::window_track::CallableTrack;
+use crate::window_track::{CallableTrack, StripeCounts, count_stripe};
 
 /// Digest identifying a list of alleles, in order.
 #[must_use]
@@ -256,22 +259,71 @@ impl WarptileEngine {
         }
         let class = VariantClass::Snv;
         let order = PrecedenceOrder::default_for_class(class);
-        let rows = self.query_window_summary(window, &(0..u32::MAX), class, listed)?;
-        let mut counts = DistinctCounts::default();
-        let row_of = rows.iter().map(|row| counts.index_of(row.site_counts()));
-        let row_of = row_of.collect();
+        let (alleles, counts, track) = match Self::count_window(ctx, window, order, listed)? {
+            Some(counted) => counted,
+            None => self.count_window_with_log(ctx, window, class, listed)?,
+        };
+        let mut distinct = DistinctCounts::default();
+        let row_of = counts.into_iter().map(|c| distinct.index_of(c)).collect();
         let summary = WindowSummary {
             inputs: Inputs::Stripes(window_digest(ctx, window, order, modalities)?, inputs),
             untiled: Vec::new(),
-            marks: rows.iter().map(|r| allele_mark(&r.allele_uid)).collect(),
-            track: Some(CallableTrack::count(ctx, window, order)?),
-            alleles: allele_list_digest(rows.iter().map(|r: &RegionSiteSummary| &r.allele_uid)),
+            marks: alleles.iter().map(allele_mark).collect(),
+            track: Some(track),
+            alleles: allele_list_digest(&alleles),
             listed: allele_list_digest(listed),
             modalities,
-            distinct: counts.distinct,
+            distinct: distinct.distinct,
             row_of,
         };
         summary.encode().map(Some)
+    }
+}
+
+/// Alleles of a window, ordered by position and identifier, with their counts, and the counts for all
+/// others.
+type CountedWindow = (Vec<AlleleUid>, Vec<SiteCounts>, CallableTrack);
+
+impl WarptileEngine {
+    /// Counts the genotypes of a window in one pass over its tiles. `None` if it has uncompacted data,
+    /// which may bring alleles of its own.
+    fn count_window(
+        ctx: QueryContext<'_>,
+        window: WindowId,
+        order: PrecedenceOrder,
+        listed: &[AlleleUid],
+    ) -> Result<Option<CountedWindow>, CoreError> {
+        let mut all = StripeCounts::default();
+        for stripe in ctx.stripes_in_window(window) {
+            if ctx.wal.has_entries(window, stripe) {
+                return Ok(None);
+            }
+            all.add(count_stripe(ctx, window, stripe, order)?);
+        }
+        let mut alleles = Vec::with_capacity(listed.len());
+        add_alleles(window, listed.iter().chain(&all.listed), &mut alleles);
+        let Some(counts) = counts_of_each(&alleles, &all) else {
+            return Ok(None);
+        };
+        let nobody = SiteCounts::new([0; SiteCounts::FIELDS], hwe_mid_p(0, 0, 0));
+        let counts = counts.into_iter().map(|c| with_counts(&nobody, c));
+        let uids = alleles.iter().map(|a| a.1).collect();
+        Ok(Some((uids, counts.collect(), all.track)))
+    }
+
+    /// [`Self::count_window`] for a window with uncompacted data.
+    fn count_window_with_log(
+        &self,
+        ctx: QueryContext<'_>,
+        window: WindowId,
+        class: VariantClass,
+        listed: &[AlleleUid],
+    ) -> Result<CountedWindow, CoreError> {
+        let rows = self.query_window_summary(window, &(0..u32::MAX), class, listed)?;
+        let order = PrecedenceOrder::default_for_class(class);
+        let track = CallableTrack::count(ctx, window, order)?;
+        let counts = rows.iter().map(RegionSiteSummary::site_counts).collect();
+        Ok((rows.iter().map(|r| r.allele_uid).collect(), counts, track))
     }
 }
 
