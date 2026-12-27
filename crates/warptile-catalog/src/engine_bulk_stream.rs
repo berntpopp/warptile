@@ -446,6 +446,7 @@ impl BulkWindowIngestSession {
                 purged_vector: vector,
                 uploaded_tiles,
                 removed_windows,
+                summaries: Vec::new(),
             });
         }
         let registration = BulkRegistration {

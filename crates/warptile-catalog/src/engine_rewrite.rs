@@ -21,44 +21,68 @@ use crate::tile_assembled::AssembledTile;
 use crate::tile_codec::TileAuxData;
 use crate::tile_writer::{TileFiles, TileWriter};
 
-/// One window of a stripe before the rewrite.
-pub(crate) struct StoredWindow {
-    pub(crate) window: WindowId,
-    /// Bytes of the `.wtl` tile and of its `.wtl.col` sidecar. Parts are united.
-    pub(crate) tile: Option<TileBytes>,
+/// Windows of which the facts of everybody are in memory at a time. Those of a dense window of 3,202
+/// subjects take about 250 MB.
+const MAX_WINDOWS_AS_FACTS: usize = 4;
+
+/// How much memory a rewrite may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room {
+    /// That of the planes. As many windows as there are threads are rewritten at a time.
+    Planes,
+    /// That of the facts of everybody.
+    Facts,
 }
 
-type TileBytes = (Bytes, Option<Bytes>);
+/// Result of a rewrite: the new tile, if anything is left, and what else there is to tell.
+/// `None` asks to be called again with [`Room::Facts`].
+pub(crate) type Rewritten<T> = Option<(Option<NewTile>, T)>;
 
-/// The tile with the data of all `parts`, if there are any.
-fn one_tile(
-    mut parts: Vec<TileBytes>,
-    stripe: SubjectStripeId,
-    generation: u64,
+/// One window of a stripe before the rewrite.
+#[derive(Clone)]
+pub(crate) struct StoredWindow {
+    pub(crate) window: WindowId,
+    /// The parts of its tile, none for a new window.
+    pub(crate) parts: Vec<TileBytes>,
     has_aux: bool,
-) -> Result<Option<TileBytes>, CoreError> {
-    if parts.len() < 2 {
-        return Ok(parts.pop());
+}
+
+/// Bytes of a tile and its sidecar.
+pub(crate) type TileBytes = (Bytes, Option<Bytes>);
+
+impl StoredWindow {
+    /// The tile with the data of all parts, if there are any.
+    pub(crate) fn one_tile(
+        self,
+        stripe: SubjectStripeId,
+        generation: u64,
+    ) -> Result<Option<TileBytes>, CoreError> {
+        let Self {
+            mut parts, has_aux, ..
+        } = self;
+        if parts.len() < 2 {
+            return Ok(parts.pop());
+        }
+        let decode = |(wtl, aux): TileBytes| {
+            let aux = aux.map(|raw| TileAuxData::decode_from_detached_column(&raw));
+            Ok::<_, CoreError>(AssembledTile {
+                stripe,
+                tile: SuperTile::decode_wire(&wtl)?,
+                aux: has_aux.then_some(aux.transpose()?.unwrap_or_default()),
+                planes: BTreeMap::new(),
+            })
+        };
+        let mut parts = parts.into_iter().rev().map(decode);
+        let Some(last) = parts.next().transpose()? else {
+            return Ok(None);
+        };
+        let united = parts.try_fold(last, |later, part| part?.unite(later))?;
+        let united = united.encode(generation)?;
+        Ok(Some((
+            united.wtl_bytes.into(),
+            united.aux_col_bytes.map(Bytes::from),
+        )))
     }
-    let decode = |(wtl, aux): TileBytes| {
-        let aux = aux.map(|raw| TileAuxData::decode_from_detached_column(&raw));
-        Ok::<_, CoreError>(AssembledTile {
-            stripe,
-            tile: SuperTile::decode_wire(&wtl)?,
-            aux: has_aux.then_some(aux.transpose()?.unwrap_or_default()),
-            planes: BTreeMap::new(),
-        })
-    };
-    let mut parts = parts.into_iter().rev().map(decode);
-    let Some(last) = parts.next().transpose()? else {
-        return Ok(None);
-    };
-    let united = parts.try_fold(last, |later, part| part?.unite(later))?;
-    let united = united.encode(generation)?;
-    Ok(Some((
-        united.wtl_bytes.into(),
-        united.aux_col_bytes.map(Bytes::from),
-    )))
 }
 
 /// Encoded replacement of a tile.
@@ -165,8 +189,28 @@ async fn load_run(
     Ok(out)
 }
 
-/// Loads each of `windows`, passes it to `rewrite` on a worker thread, at most `max_workers` at a
-/// time, and stores the new tile as part of `generation`. Returns the windows in ascending order. Nothing refers to the new objects
+/// Runs `work` on a thread of the pool as soon as `permits` of `workers` are free. The threads of the
+/// pool reuse their memory; short-lived ones would each keep some.
+async fn on_worker<T: Send + 'static>(
+    workers: &Semaphore,
+    permits: u32,
+    work: impl FnOnce() -> Result<T, CoreError> + Send + 'static,
+) -> Result<T, CoreError> {
+    let permit = workers.acquire_many(permits).await;
+    let permit = permit.map_err(|e| CoreError::Storage(format!("tile rewrite queue: {e}")))?;
+    let (send, result) = oneshot::channel();
+    rayon::spawn(move || {
+        // The receiver is gone if another window failed.
+        let _ = send.send(work());
+    });
+    let stopped = |_| CoreError::Storage("a tile rewrite task was stopped".to_owned());
+    let done = result.await.map_err(stopped)?;
+    drop(permit);
+    done
+}
+
+/// Loads each of `windows`, passes it to `rewrite` on a worker thread, and stores the new tile as
+/// part of `generation`. Returns the windows in ascending order. Nothing refers to the new objects
 /// until the caller commits them.
 ///
 /// # Errors
@@ -175,12 +219,13 @@ pub(crate) async fn rewrite_windows<T: Send + 'static>(
     (store, limits): (&Arc<dyn ObjectStore>, PackLimits),
     mut windows: Vec<OldWindow>,
     (stripe, generation, folded_lsn): (SubjectStripeId, u64, u64),
-    max_workers: usize,
-    rewrite: impl Fn(StoredWindow) -> Result<(Option<NewTile>, T), CoreError> + Send + Sync + 'static,
+    rewrite: impl Fn(StoredWindow, Room) -> Result<Rewritten<T>, CoreError> + Send + Sync + 'static,
 ) -> Result<Vec<RewrittenWindow<T>>, CoreError> {
     let rewrite = Arc::new(rewrite);
-    let workers = max_workers.min(rayon::current_num_threads()).max(1);
-    let workers = Arc::new(Semaphore::new(workers));
+    let threads = rayon::current_num_threads().clamp(1, Semaphore::MAX_PERMITS);
+    let share = threads.div_ceil(MAX_WINDOWS_AS_FACTS);
+    let share = u32::try_from(share).unwrap_or(u32::MAX);
+    let workers = Arc::new(Semaphore::new(threads));
     let mut writer = TileWriter::new(store, (stripe, generation, folded_lsn), limits)?;
     let mut done = Vec::with_capacity(windows.len());
     windows.sort_unstable_by_key(|(window, _)| *window);
@@ -195,24 +240,25 @@ pub(crate) async fn rewrite_windows<T: Send + 'static>(
                 (window, parts, has_aux)
             });
             let mut rewritten = run_bounded(windows, RUN_WINDOWS, |(window, parts, has_aux)| {
-                let (rewrite, workers) = (Arc::clone(&rewrite), &workers);
+                let (rewrite, workers) = (&rewrite, &workers);
                 async move {
-                    let permit = workers
-                        .acquire()
-                        .await
-                        .map_err(|e| CoreError::Storage(format!("tile rewrite queue: {e}")))?;
-                    // The threads of the pool reuse their memory; short-lived ones would each keep some.
-                    let (send, result) = oneshot::channel();
-                    rayon::spawn(move || {
-                        // The receiver is gone if another window failed.
-                        let tile = one_tile(parts, stripe, generation, has_aux);
-                        let _ =
-                            send.send(tile.and_then(|tile| rewrite(StoredWindow { window, tile })));
-                    });
-                    let stopped =
-                        |_| CoreError::Storage("a tile rewrite task was stopped".to_owned());
-                    let (tile, info) = result.await.map_err(stopped)??;
-                    drop(permit);
+                    let first = Arc::clone(rewrite);
+                    let work = move || {
+                        let stored = StoredWindow {
+                            window,
+                            parts,
+                            has_aux,
+                        };
+                        Ok((first(stored.clone(), Room::Planes)?, stored))
+                    };
+                    let (mut done, stored) = on_worker(workers, 1, work).await?;
+                    if done.is_none() {
+                        let again = Arc::clone(rewrite);
+                        let work = move || again(stored, Room::Facts);
+                        done = on_worker(workers, share, work).await?;
+                    }
+                    let missing = || CoreError::Storage("a tile was not rewritten".to_owned());
+                    let (tile, info) = done.ok_or_else(missing)?;
                     Ok((window, tile, info))
                 }
             })

@@ -4,18 +4,19 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 
 use serde_json::{Value, json};
-use warptile_catalog::{CallsetStatus, WarptileEngine};
-use warptile_core::{CallsetId, CoreError, PartitionKind};
+use warptile_catalog::{CallsetDescriptor, CallsetStatus};
+use warptile_core::{CallsetId, CoreError, GlobalSubjectId, PartitionKind};
 
 use crate::args::technology_name;
 use crate::args_catalog::CallsetsArgs;
 use crate::cmd_compare::run_compare;
 use crate::cmd_coverage::subjects_named;
 use crate::cmd_versions::run_switch;
-use crate::import_log::ImportRecord;
 use crate::output::OutputFile;
+use crate::sample_lookup::NUMERIC_ID_PREFIX;
+use crate::sample_table::SampleTable;
 use crate::store_meta::StoreMeta;
-use crate::store_open::open_store_for_read;
+use crate::store_open::{open_store_for_people, open_store_for_read};
 use crate::text_table::{aligned, cell};
 
 /// Digits of a SHA-256 in the table for a person; the other forms have all.
@@ -48,17 +49,23 @@ pub async fn run_callsets(args: &CallsetsArgs) -> Result<Value, CoreError> {
     if args.use_callset.is_some() || args.use_label.is_some() || args.set_aside.is_some() {
         return run_switch(args).await;
     }
-    let (engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
-    meta.ensure_samples_loaded()?;
-    let wanted = subjects_named(&meta, &args.sample)?;
-    let imports = meta.import_log().by_callset()?;
-    let rows = rows(&engine, &meta, &imports, |callset| {
-        let desc = engine.callset(callset);
-        desc.is_some_and(|c| {
-            (args.all || matches!(c.status, CallsetStatus::Active | CallsetStatus::Kept))
-                && (wanted.is_empty() || wanted.contains(&c.subject.0))
-        })
-    });
+    let listed = |status| args.all || matches!(status, CallsetStatus::Active | CallsetStatus::Kept);
+    let rows = if args.sample.is_empty() {
+        let (engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
+        meta.ensure_samples_loaded()?;
+        rows(engine.callsets().map(|(_, c)| c), &meta, listed)?
+    } else {
+        let (engine, mut meta, _keyring) = open_store_for_people(&args.access).await?;
+        load_named(&mut meta.samples, &args.sample)?;
+        let wanted = subjects_named(&meta, &args.sample)?;
+        let ids = wanted.into_iter().flat_map(|subject| {
+            let ids = engine.callsets_for_subject(GlobalSubjectId(subject));
+            ids.into_iter()
+        });
+        let rows = rows(ids.filter_map(|id| engine.callset(id)), &meta, listed)?;
+        engine.partitions().ensure_read()?;
+        rows
+    };
     if let Some(path) = &args.out {
         let mut file = OutputFile::create(path)?;
         file.write_all(tsv(&rows).as_bytes())
@@ -77,22 +84,35 @@ pub async fn run_callsets(args: &CallsetsArgs) -> Result<Value, CoreError> {
     Ok(table(&rows).into())
 }
 
-/// Rows by subject, technology and callset.
+/// Loads the samples that are named or numbered in `list`.
+fn load_named(samples: &mut SampleTable, list: &[String]) -> Result<(), CoreError> {
+    samples.load_names(&list.iter().map(String::as_str).collect())?;
+    let number = |token: &String| token.strip_prefix(NUMERIC_ID_PREFIX)?.parse().ok();
+    samples.load_subjects(list.iter().filter_map(number))
+}
+
+/// Rows by subject, technology and callset. `callsets` has all of each person, whatever their status.
 fn rows(
-    engine: &WarptileEngine,
+    callsets: impl Iterator<Item = CallsetDescriptor>,
     meta: &StoreMeta,
-    imports: &BTreeMap<CallsetId, ImportRecord>,
-    wanted: impl Fn(CallsetId) -> bool,
-) -> Vec<Row> {
+    listed: impl Fn(CallsetStatus) -> bool,
+) -> Result<Vec<Row>, CoreError> {
     let mut replaces: BTreeMap<CallsetId, CallsetId> = BTreeMap::new();
-    for (id, callset) in engine.callsets() {
+    let mut rows = Vec::new();
+    for callset in callsets {
         if let CallsetStatus::Replaced { by } = callset.status {
-            replaces.insert(by, id);
+            replaces.insert(by, callset.callset_id);
+        }
+        if listed(callset.status) {
+            rows.push(callset);
         }
     }
-    let mut callsets: Vec<_> = engine.callsets().filter(|(id, _)| wanted(*id)).collect();
-    callsets.sort_by_key(|(id, c)| (c.subject, c.modality, *id));
-    let rows = callsets.into_iter().map(|(id, callset)| {
+    rows.sort_by_key(|c| (c.subject, c.modality, c.callset_id));
+    let mut ids: Vec<CallsetId> = rows.iter().map(|c| c.callset_id).collect();
+    ids.sort_unstable();
+    let imports = meta.import_log().of(&ids)?;
+    let rows = rows.into_iter().map(|callset| {
+        let id = callset.callset_id;
         let erased = callset.status == CallsetStatus::Shredded;
         // The record of a callset can outlive an erasure by an older release.
         let import = imports.get(&id).filter(|_| !erased);
@@ -122,7 +142,7 @@ fn rows(
             import.and_then(|i| i.sha256.clone()),
         ]
     });
-    rows.collect()
+    Ok(rows.collect())
 }
 
 fn tsv(rows: &[Row]) -> String {

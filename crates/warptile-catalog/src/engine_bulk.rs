@@ -468,6 +468,7 @@ fn prepare_tile_upload_tasks(
             purged_vector: res.vector,
             uploaded_tiles: Vec::new(),
             removed_windows: res.removed_windows,
+            summaries: Vec::new(),
         };
         (staged, res.tiles.into_iter().collect())
     });

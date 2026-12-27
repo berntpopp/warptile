@@ -476,7 +476,7 @@ fn check_each_subject(engine: &WarptileEngine, universe: &Universe) {
                     let kind = universe.contig_kinds[&window.contig];
                     let counts = allele.counts.chunks(per_group);
                     for ((subject, cell), counts) in subjects.iter().zip(&rows[&uid]).zip(counts) {
-                        let karyotype = engine.subject_karyotype(*subject);
+                        let karyotype = engine.subject_karyotype(*subject).unwrap();
                         let copies = expected_ploidy(karyotype, kind, pos, &universe.par);
                         let mut genotype = class_of(*cell, copies);
                         // A ploidy exception can take away the locus, which the cell does not show.

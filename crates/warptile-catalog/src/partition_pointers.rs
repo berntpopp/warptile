@@ -40,9 +40,17 @@ pub struct PartitionPointers {
     /// `tile/...` KV key). The next commit replaces them by `tiles`.
     #[serde(with = "map_as_vec")]
     pub tile: BTreeMap<SuperTileId, String>,
-    /// Per-stripe MVCC vector + generation records (`stripe` -> `vec/...` KV key).
+    /// Per-stripe MVCC vector + generation records, a page per stripe as up to version 7 (`stripe` ->
+    /// `vec/...` KV key). The next commit replaces them by `vectors`.
     #[serde(with = "map_as_vec")]
     pub vec: BTreeMap<SubjectStripeId, String>,
+    /// Pages with the vectors of 256 stripes (`stripe >> 8` -> `vec/g...` KV key).
+    #[serde(
+        default,
+        with = "map_as_vec",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub vectors: BTreeMap<u32, String>,
     /// Where the `.wtl.ann` annotation tables are, a page per window as up to version 6 (`window` ->
     /// `ann/...` KV key). The next commit replaces them by `annotations`.
     #[serde(with = "map_as_vec")]
@@ -70,6 +78,7 @@ impl PartitionPointers {
         Self {
             tile: self.tile.clone(),
             vec: self.vec.clone(),
+            vectors: self.vectors.clone(),
             ann: self.ann.clone(),
             tiles: self.tiles.clone(),
             annotations: self.annotations.clone(),

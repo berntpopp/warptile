@@ -378,6 +378,9 @@ pub const MAGIC_MANIFEST_V6: [u8; 8] = *b"WMNF\x06\x00\x00\x00";
 /// Manifest magic of a store whose tiles lie together in larger objects, which older releases cannot
 /// find (see `docs/spec/packed-objects-v1.md`).
 pub const MAGIC_MANIFEST_V7: [u8; 8] = *b"WMNF\x07\x00\x00\x00";
+/// Manifest magic of a store with pages of the vectors of many stripes, which older releases would
+/// overlook (see `docs/spec/catalog-pages-v2.md`).
+pub const MAGIC_MANIFEST_V8: [u8; 8] = *b"WMNF\x08\x00\x00\x00";
 
 impl ManifestSnapshot {
     /// Creates an empty bootstrap snapshot (`seq = 0`).
@@ -461,7 +464,9 @@ impl ManifestSnapshot {
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let body = serde_json::to_vec(self).map_err(|e| json_err(&e))?;
         let mut w = WireWriter::with_capacity(body.len().saturating_add(48));
-        w.write_raw(if self.partitions.is_packed() {
+        w.write_raw(if !self.partitions.vectors.is_empty() {
+            &MAGIC_MANIFEST_V8
+        } else if self.partitions.is_packed() {
             &MAGIC_MANIFEST_V7
         } else if self.counts.divided_tiles > 0 {
             &MAGIC_MANIFEST_V6
@@ -491,7 +496,7 @@ impl ManifestSnapshot {
     /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], [`CoreError::WireEof`],
     /// or [`CoreError::Codec`] when header and body disagree.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        CoreError::reject_newer(MAGIC_MANIFEST_V7, bytes)?;
+        CoreError::reject_newer(MAGIC_MANIFEST_V8, bytes)?;
         let framed_len = bytes.len().checked_sub(4).ok_or(CoreError::WireEof {
             needed: 4,
             remaining: bytes.len(),
@@ -509,9 +514,10 @@ impl ManifestSnapshot {
             MAGIC_MANIFEST_V5,
             MAGIC_MANIFEST_V6,
             MAGIC_MANIFEST_V7,
+            MAGIC_MANIFEST_V8,
         ];
         if !known.contains(&magic) {
-            return Err(CoreError::unknown_magic(MAGIC_MANIFEST_V7, magic));
+            return Err(CoreError::unknown_magic(MAGIC_MANIFEST_V8, magic));
         }
         let seq = cur.read_u64()?;
         let epoch = cur.read_u16()?;

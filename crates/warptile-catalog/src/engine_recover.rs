@@ -161,14 +161,14 @@ impl WarptileEngine {
         snapshot: ManifestSnapshot,
         on_demand: bool,
     ) -> Result<OpenedState, CoreError> {
+        let pages = StoredPages::new(store, manifests.kv());
         let partitions = if on_demand {
-            let pages = StoredPages::new(store, manifests.kv());
-            Box::pin(CatalogPartitions::load_on_demand(
-                manifests, &snapshot, &pages,
-            ))
-            .await?
+            let load = CatalogPartitions::load_on_demand(manifests, &snapshot, &pages);
+            Box::pin(load).await?
         } else {
-            Box::pin(CatalogPartitions::load(manifests, &snapshot.partitions)).await?
+            let pointers = &snapshot.partitions;
+            let load = CatalogPartitions::load_for_reading(manifests, pointers, pages, true);
+            Box::pin(load).await?
         };
         let vectors = load_vectors(store, &partitions).await?;
         let (live, mut unapplied) = load_referenced_wal(store, &snapshot, &partitions).await?;
@@ -253,9 +253,9 @@ impl WarptileEngine {
     }
 
     /// Opens an existing catalog in read-only fast-query mode without bootstrapping, skipping
-    /// `cs/` and `pack/` KV partitions via [`CatalogPartitions::load_query_minimal`] and avoiding
-    /// double-cloning partition maps. While a writer is active, or after one was interrupted, the
-    /// acknowledged changes that no snapshot holds yet are replayed as in a normal open.
+    /// the pages of callsets and packs and avoiding double-cloning partition maps. While a writer is
+    /// active, or after one was interrupted, the acknowledged changes that no snapshot holds yet are
+    /// replayed as in a normal open.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if the catalog manifest has not been initialized, or
@@ -292,11 +292,10 @@ impl WarptileEngine {
         if snapshot.wal_open && !unreferenced_tail(store, &snapshot).await?.is_empty() {
             return Box::pin(Self::load_state(store, manifests, snapshot, false)).await;
         }
-        let partitions = Box::pin(CatalogPartitions::load_query_minimal(
-            manifests,
-            &snapshot.partitions,
-        ))
-        .await?;
+        let pages = StoredPages::new(store, manifests.kv());
+        let pointers = &snapshot.partitions;
+        let load = CatalogPartitions::load_for_reading(manifests, pointers, pages, false);
+        let partitions = Box::pin(load).await?;
         let vectors = load_vectors(store, &partitions).await?;
         let (live, unapplied) = load_referenced_wal(store, &snapshot, &partitions).await?;
         if !unapplied.is_empty() {

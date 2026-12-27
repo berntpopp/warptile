@@ -307,7 +307,7 @@ impl WarptileEngine {
     /// Compacted `.wtl` Super-Tile descriptor for `id`, if present.
     #[must_use]
     pub fn super_tile(&self, id: SuperTileId) -> Option<&SuperTileDescriptor> {
-        self.partitions.super_tiles.get(&id)
+        self.partitions.super_tiles.get(&id).map(Arc::as_ref)
     }
 
     /// Persisted [`VectorRef`] (`Inline` or `Puffin`) of `stripe` in the `vec/` partition.
@@ -338,8 +338,10 @@ impl WarptileEngine {
     }
 
     /// Registered sex karyotype of `subject` (`Unknown` if unset or GDPR-scrubbed).
-    #[must_use]
-    pub fn subject_karyotype(&self, subject: GlobalSubjectId) -> SexKaryotype {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the page with it cannot be read.
+    pub fn subject_karyotype(&self, subject: GlobalSubjectId) -> Result<SexKaryotype, CoreError> {
         self.partitions.karyotype(subject)
     }
 

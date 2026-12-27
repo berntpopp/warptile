@@ -2,13 +2,14 @@
 //! live-object reference collection for [`WarptileEngine`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use warptile_core::{BlobPackId, CoreError, SubjectStripeId};
+use warptile_core::{BlobPackId, CoreError, SubjectStripeId, SuperTileId};
 
 use crate::engine::{WarptileEngine, load_vectors};
 use crate::engine_commit::StagedCommit;
 use crate::manifest::{
-    DetachedColumnDescriptor, HeaderTemplateEntry, ManifestSnapshot, StripeStateRef, VectorRef,
+    DetachedColumnDescriptor, HeaderTemplateEntry, ManifestSnapshot, SuperTileDescriptor, VectorRef,
 };
 use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalSegmentRef};
 use crate::packed::object_of;
@@ -110,14 +111,9 @@ impl WarptileEngine {
         }
 
         for &stripe in &cow_dirty.subj_stripes {
-            match cow_parts.karyotypes.get(&stripe) {
-                Some(kmap) => {
-                    merged_parts.karyotypes.insert(stripe, kmap.clone());
-                }
-                None => {
-                    merged_parts.karyotypes.remove(&stripe);
-                }
-            }
+            merged_parts
+                .karyotypes
+                .copy_from(&cow_parts.karyotypes, stripe);
             merged_dirty.subj_stripes.insert(stripe);
         }
         for &stripe in &cow_dirty.vec_stripes {
@@ -293,11 +289,34 @@ pub(crate) fn collect_referenced_keys(
     parts: &CatalogPartitions,
     out: &mut BTreeSet<String>,
 ) {
-    let tiles = || parts.super_tiles.values().flat_map(|t| t.stripes.values());
-    let summaries = tiles().filter_map(|t| t.window_summary.as_ref());
-    let keys = tiles()
-        .flat_map(StripeStateRef::object_keys)
-        .chain(summaries.map(|s| &s.object_key))
+    collect_keys_beside(snap, parts, None, out);
+}
+
+fn keys_of_tile(tile: &SuperTileDescriptor) -> impl Iterator<Item = &String> {
+    tile.stripes.values().flat_map(|t| {
+        let summary = t.window_summary.as_ref();
+        t.object_keys().chain(summary.map(|s| &s.object_key))
+    })
+}
+
+/// Whether `tile` is one that a clone of its catalog shares with `other`.
+fn is_shared(id: &SuperTileId, tile: &Arc<SuperTileDescriptor>, other: &CatalogPartitions) -> bool {
+    let known = other.super_tiles.get(id);
+    known.is_some_and(|known| Arc::ptr_eq(known, tile))
+}
+
+/// [`collect_referenced_keys`] without the objects of tiles that `parts` shares with `other`: a change
+/// of a few must not list those of the whole cohort.
+pub(crate) fn collect_keys_beside(
+    snap: &ManifestSnapshot,
+    parts: &CatalogPartitions,
+    other: Option<&CatalogPartitions>,
+    out: &mut BTreeSet<String>,
+) {
+    let tiles = parts.super_tiles.iter();
+    let tiles = tiles.filter(|(id, tile)| other.is_none_or(|other| !is_shared(id, tile, other)));
+    let keys = tiles
+        .flat_map(|(_, tile)| keys_of_tile(tile))
         .chain(parts.annotations.values().map(|a| &a.object_key));
     // Neighbours mostly lie in the same object.
     let mut last = "";
@@ -320,6 +339,27 @@ pub(crate) fn collect_referenced_keys(
     }
     for seg in &snap.wal_segments {
         out.insert(seg.object_key.clone());
+    }
+}
+
+/// Leaves out of `objects` those of tiles that `parts` shares with `other`.
+pub(crate) fn retain_unshared(
+    objects: &mut BTreeSet<String>,
+    parts: &CatalogPartitions,
+    other: &CatalogPartitions,
+) {
+    let tiles = parts.super_tiles.iter();
+    let shared = tiles.filter(|(id, tile)| is_shared(id, tile, other));
+    let mut last = "";
+    for key in shared.flat_map(|(_, tile)| keys_of_tile(tile)) {
+        if objects.is_empty() {
+            return;
+        }
+        let object = object_of(key);
+        if object != last {
+            objects.remove(object);
+        }
+        last = object;
     }
 }
 
@@ -354,16 +394,7 @@ pub(crate) fn changed_stripes_between(
             out.insert(s);
         }
     }
-    for (&s, kmap) in &fresh_parts.karyotypes {
-        if base_parts.karyotypes.get(&s) != Some(kmap) {
-            out.insert(s);
-        }
-    }
-    for &s in base_parts.karyotypes.keys() {
-        if !fresh_parts.karyotypes.contains_key(&s) {
-            out.insert(s);
-        }
-    }
+    out.extend(fresh_parts.karyotypes.changed_since(&base_parts.karyotypes));
     for (&s, vrec) in &fresh_parts.stripe_vectors {
         if base_parts.stripe_vectors.get(&s) != Some(vrec) {
             out.insert(s);
@@ -371,6 +402,9 @@ pub(crate) fn changed_stripes_between(
     }
     for (&tid, desc) in &fresh_parts.super_tiles {
         let base_tile = base_parts.super_tiles.get(&tid);
+        if base_tile.is_some_and(|base| Arc::ptr_eq(base, desc)) {
+            continue;
+        }
         for (&off, sref) in &desc.stripes {
             if base_tile.and_then(|t| t.stripes.get(&off)) != Some(sref) {
                 out.insert(sref.stripe);

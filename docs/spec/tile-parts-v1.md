@@ -16,16 +16,18 @@ written. The field is absent if there are none, so that a store without parts ha
 
 `generation` and `folded_lsn` belong to the whole. The manifest counts the divided tiles in `counts.divided_tiles` (absent if zero). While
 there are any, its magic is `WMNF\x06\0\0\0`; when all are united it is again the one from before. Stores with [packed objects](packed-objects-v1.md)
-always have `WMNF\x07\0\0\0`.
+have `WMNF\x07\0\0\0` or a later one.
 
 ## Rules
 
 1. **Parts do not share people**, whatever the modality. A writer adds a part only if nobody of the import was known to the stripe, no
    callset of the stripe was deleted since its last compaction, and the log has nothing for the window. Otherwise it writes one tile.
+   The same holds when a full log is folded into the tiles: its people get a part if all of them were registered in this log and nobody of
+   the stripe was deleted.
 2. **All parts can be united**: they are in the current form (whole callability planes, phase as planes, sidecar with the origin of every
    `*`). The first tile is checked when it gets its first part.
 3. A reader that finds rule 1 or 2 broken reports an error.
-4. Whatever rewrites a tile (compaction, replacing, erasing, purging) unites all parts and writes one tile. So nothing of an erased person is
+4. Whatever rewrites a tile for another reason (compaction on request, replacing, erasing, purging) unites all parts and writes one tile. So nothing of an erased person is
    left in any part once the old objects are deleted.
 
 ## When parts are united

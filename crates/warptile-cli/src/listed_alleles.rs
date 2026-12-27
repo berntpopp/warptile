@@ -22,7 +22,9 @@ fn one_per_file(
     meta: &StoreMeta,
     callsets: impl IntoIterator<Item = CallsetId>,
 ) -> Result<Vec<CallsetId>, CoreError> {
-    let imports = meta.import_log().by_callset()?;
+    let mut callsets: Vec<CallsetId> = callsets.into_iter().collect();
+    callsets.sort_unstable();
+    let imports = meta.import_log().of(&callsets)?;
     let mut by_file: BTreeMap<String, CallsetId> = BTreeMap::new();
     let mut out = Vec::new();
     for id in callsets {

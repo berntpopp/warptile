@@ -237,7 +237,12 @@ fn steps(
     planned: &[PlannedCallset],
     import: &ImportRecord,
 ) -> Result<BTreeMap<CallsetId, Step>, CoreError> {
-    let imports = meta.import_log().by_callset()?;
+    let stored = planned.iter().map(|p| p.subject).collect::<BTreeSet<_>>();
+    let stored = stored.into_iter();
+    let stored = stored.flat_map(|subject| engine.callsets_for_subject(subject));
+    let mut stored: Vec<CallsetId> = stored.collect();
+    stored.sort_unstable();
+    let imports = meta.import_log().of(&stored)?;
     let same_file = |id: &CallsetId, c: &CallsetDescriptor| {
         import.sha256.is_some()
             && imports.get(id).is_some_and(|i| i.sha256 == import.sha256)
@@ -245,7 +250,10 @@ fn steps(
     };
     let mut current = BTreeMap::new();
     let mut same: BTreeMap<GlobalSubjectId, (CallsetId, bool)> = BTreeMap::new();
-    for (id, c) in engine.callsets() {
+    for (id, c) in stored
+        .iter()
+        .filter_map(|id| Some((*id, engine.callset(*id)?)))
+    {
         let is_current = c.status == CallsetStatus::Active;
         if (c.modality, c.partition) != (params.modality, params.partition)
             || !(is_current || is_set_aside(c.status, c.location.is_some()))
@@ -394,7 +402,7 @@ fn register_keeping_names(
     let names: Vec<(GlobalSubjectId, String)> = names.collect();
     register_samples(engine, meta, map, karyotype, new)?;
     for (subject, name) in names {
-        meta.register_sample(subject.0, &name, engine.subject_karyotype(subject))?;
+        meta.register_sample(subject.0, &name, engine.subject_karyotype(subject)?)?;
     }
     Ok(())
 }

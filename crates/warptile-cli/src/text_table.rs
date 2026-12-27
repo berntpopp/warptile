@@ -1,4 +1,4 @@
-//! Tables for a person at a terminal, as opposed to the `JSON` status of most commands.
+//! Output for a person at a terminal: tables, as opposed to the `JSON` status of most commands.
 
 use std::io::{ErrorKind, Write as _};
 use std::process::ExitCode;
@@ -8,7 +8,7 @@ pub const LINE_WIDTH: usize = 100;
 /// Space between columns.
 const GAP: usize = 2;
 
-/// Writes a table to standard output. A reader that stops early, such as `head`, is no error.
+/// Writes a table or status to standard output. A reader that stops early, such as `head`, is no error.
 pub fn print(text: &str) -> ExitCode {
     let mut out = std::io::stdout().lock();
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {

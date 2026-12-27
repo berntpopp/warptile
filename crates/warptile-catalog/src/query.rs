@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use croaring::Bitmap;
+use rayon::prelude::*;
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_core::{
     AlleleUid, ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind, CoreError,
@@ -27,6 +28,9 @@ use crate::query_resolve::LocusCollector;
 use crate::query_stripe::load_live_facts;
 use crate::tile_cache::LruSuperTileCache;
 use crate::tile_codec::TileAuxData;
+
+/// Stripes of a locus that one task evaluates one after the other.
+pub(crate) const STRIPES_AT_ONCE: usize = 8;
 
 /// Subjects of a window by stripe, as stripe-local identifiers.
 pub(crate) type StripeSubjectSets = BTreeMap<SubjectStripeId, Bitmap>;
@@ -207,7 +211,7 @@ impl QueryContext<'_> {
             window,
             allele: query.allele,
         };
-        let mut out = LocusCollector {
+        let empty = || LocusCollector {
             totals: LocusQueryResult {
                 contig: query.contig,
                 pos_0based: query.pos_0based,
@@ -226,8 +230,19 @@ impl QueryContext<'_> {
             discordant: BTreeSet::new(),
             materialize,
         };
-        for stripe in self.stripes_in_window(window) {
-            self.collect_stripe(locus, query.order(), stripe, &mut out)?;
+        // A tile of its own for each stripe, of which a large cohort has thousands.
+        let stripes = Vec::from_iter(self.stripes_in_window(window));
+        let parts = stripes.par_chunks(STRIPES_AT_ONCE).map(|stripes| {
+            let mut out = empty();
+            for &stripe in stripes {
+                self.collect_stripe(locus, query.order(), stripe, &mut out)?;
+            }
+            Ok(out)
+        });
+        let parts: Vec<LocusCollector> = parts.collect::<Result<_, CoreError>>()?;
+        let mut out = empty();
+        for part in parts {
+            out.append(part);
         }
         Ok(out.finish())
     }

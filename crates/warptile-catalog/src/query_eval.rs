@@ -17,7 +17,8 @@
 
 use croaring::Bitmap;
 use warptile_core::{
-    ContigId, ContigPloidyKind, ModalitySlot, SexKaryotype, SubjectStripeId, expected_ploidy,
+    ContigId, ContigPloidyKind, CoreError, ModalitySlot, SexKaryotype, SubjectStripeId,
+    expected_ploidy,
 };
 
 use crate::query::QueryContext;
@@ -213,15 +214,15 @@ impl ExpectedPloidy {
         contig: ContigId,
         stripe: SubjectStripeId,
         words: usize,
-    ) -> Self {
+    ) -> Result<Self, CoreError> {
         let kind = ctx.manifest.contig_kind(contig);
         let mut known: Vec<(u16, SexKaryotype)> = Vec::new();
         if matches!(kind, ContigPloidyKind::ChrX | ContigPloidyKind::ChrY)
-            && let Some(map) = ctx.partitions.stripe_karyotypes(stripe)
+            && let Some(map) = ctx.partitions.stripe_karyotypes(stripe)?
         {
             known.extend(map.iter().map(|(local, karyotype)| (local.0, karyotype)));
         }
-        Self::from_karyotypes(kind, &known, words)
+        Ok(Self::from_karyotypes(kind, &known, words))
     }
 
     /// Ploidy table for `kind`; subjects missing from `known` have an unknown karyotype.

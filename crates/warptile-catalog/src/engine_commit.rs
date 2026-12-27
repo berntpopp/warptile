@@ -16,12 +16,12 @@ use crate::blob_pack::{BlobPackBuilder, BlobPackDescriptor};
 use crate::deletion_vectors::{EncodedVector, StripeMvccVector};
 use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::engine_gc::page_keys;
-use crate::engine_rebase::{collect_referenced_keys, partition_obsolete_segments};
+use crate::engine_rebase::{collect_keys_beside, partition_obsolete_segments, retain_unshared};
 use crate::engine_repack::{ANNOTATION_EXTENSION, ANNOTATIONS};
 use crate::frame::{delete_objects, fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, HeaderTemplateEntry, ManifestSnapshot,
-    PartitionPointers, StripeStateRef, StripeVectorRecord, VectorRef,
+    PartitionPointers, StripeStateRef, StripeVectorRecord, VectorRef, WindowSummaryRef,
 };
 use crate::manifest_manager::jittered_backoff;
 use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalSegmentRef};
@@ -37,6 +37,8 @@ pub(crate) struct StagedStripeCompaction {
     pub(crate) purged_vector: StripeMvccVector,
     pub(crate) uploaded_tiles: Vec<(WindowId, StripeStateRef)>,
     pub(crate) removed_windows: Vec<WindowId>,
+    /// Summaries that are right once the tiles are stored.
+    pub(crate) summaries: Vec<(WindowId, WindowSummaryRef)>,
 }
 
 impl StagedStripeCompaction {
@@ -184,6 +186,9 @@ impl WarptileEngine {
             for (window, sref) in &comp.uploaded_tiles {
                 parts.set_tile_stripe(*window, comp.stripe, Some(sref.clone()), &mut dirty);
             }
+            for (window, summary) in &comp.summaries {
+                parts.set_window_summary(*window, summary.clone(), &mut dirty);
+            }
         }
         for (&window, built) in annotations {
             if let Some(b) = built {
@@ -243,9 +248,6 @@ impl WarptileEngine {
             .stage_commit(compactions, bulk, staged_seal.as_ref(), &annotations)
             .await?;
 
-        let mut old_refs = BTreeSet::new();
-        collect_referenced_keys(&self.committed, &self.committed_partitions, &mut old_refs);
-
         let base_seq = self.committed.seq;
         let mut last_err = CoreError::CasConflict {
             expected: base_seq.0,
@@ -280,7 +282,10 @@ impl WarptileEngine {
             cand.snap.wal_open = self.writer.claimed && self.config.durable_wal;
 
             let mut new_refs = BTreeSet::new();
-            collect_referenced_keys(&cand.snap, &cand.parts, &mut new_refs);
+            let mut old_refs = BTreeSet::new();
+            let (before, now) = (&self.committed_partitions, &cand.parts);
+            collect_keys_beside(&cand.snap, now, Some(before), &mut new_refs);
+            collect_keys_beside(&self.committed, before, Some(now), &mut old_refs);
             // Pages of packs that this commit does not change need no look.
             let (new, old) = (
                 &cand.parts.blob_packs,
@@ -303,6 +308,7 @@ impl WarptileEngine {
                     );
                     let mut dropped: BTreeSet<String> =
                         old_refs.difference(&new_refs).cloned().collect();
+                    retain_unshared(&mut dropped, &cand.parts, &self.committed_partitions);
                     dropped.extend(dropped_packs);
                     self.note_superseded(latest.seq, &snap.partitions);
                     let next = StagedCommit { snap, ..cand };

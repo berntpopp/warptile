@@ -361,7 +361,7 @@ impl<'a> StripeScan<'a> {
             hot_subjects: (!hot_subjects.is_empty()).then_some(hot_subjects),
             cold_mask,
             evidence,
-            expected: ExpectedPloidy::new(ctx, request.contig, stripe, words),
+            expected: ExpectedPloidy::new(ctx, request.contig, stripe, words)?,
             dose: AlleleDose::new(words),
             phase: phase.transpose()?,
             shared: None,

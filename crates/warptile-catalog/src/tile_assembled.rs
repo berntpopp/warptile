@@ -78,8 +78,7 @@ impl AssembledTile {
         let aux = with_aux.then(|| aux.map_or_else(TileAuxData::default, Arc::unwrap_or_clone));
         // The plane says where a `*` is, the sidecar why. If it does not, the facts are made up
         // from the plane for all subjects or for none.
-        let has_stars = || tile.sections().any(|s| !s.spanning_deletions.is_empty());
-        if aux.as_ref().is_some_and(|a| a.star_facts.is_empty()) && has_stars() {
+        if aux.as_ref().is_some_and(|a| a.star_facts.is_empty()) && tile.has_stars() {
             return None;
         }
         Some(Self {
@@ -203,4 +202,4 @@ fn keep_exact_attrs(aux: &mut TileAuxData, tile: &SuperTile, other: &SuperTile) 
 
 #[cfg(test)]
 #[path = "tile_assembled_tests.rs"]
-mod tests;
+pub(crate) mod tests;

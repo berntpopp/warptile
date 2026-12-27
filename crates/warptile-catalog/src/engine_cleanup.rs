@@ -279,6 +279,7 @@ impl WarptileEngine {
         let mut pages = snapshot.partitions.without_people();
         pages.tile.retain(|_, key| !read.contains(key));
         pages.vec.retain(|_, key| !read.contains(key));
+        pages.vectors.retain(|_, key| !read.contains(key));
         pages.ann.retain(|_, key| !read.contains(key));
         pages.tiles.retain(|_, key| !read.contains(key));
         pages.annotations.retain(|_, key| !read.contains(key));

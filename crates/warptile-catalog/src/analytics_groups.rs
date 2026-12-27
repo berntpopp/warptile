@@ -483,7 +483,7 @@ impl WarptileEngine {
         let depth = plan.depth.as_ref().filter(|_| needs_depth);
         let changes = depth.map(|d| d.changes(window)).transpose()?;
         let changes = changes.unwrap_or_default();
-        let without_copy = self.without_copy(plan, window);
+        let without_copy = self.without_copy(plan, window)?;
         let technologies: BTreeSet<_> = tests.iter().map(|t| t.technology).collect();
         self.leaving_tile_cache(window, || {
             technologies.into_iter().try_for_each(|technology| {
@@ -509,11 +509,11 @@ impl WarptileEngine {
         Ok(out)
     }
 
-    fn without_copy(&self, plan: &GroupPlan, window: WindowId) -> WithoutCopy {
+    fn without_copy(&self, plan: &GroupPlan, window: WindowId) -> Result<WithoutCopy, CoreError> {
         let ctx = self.query_context();
         let stripes = plan.stripes.iter().map(|(&id, stripe)| {
-            let expected = ExpectedPloidy::new(ctx, window.contig, id, stripe.live.len());
-            (id, [false, true].map(|par| expected.without_copy(par)))
+            let expected = ExpectedPloidy::new(ctx, window.contig, id, stripe.live.len())?;
+            Ok((id, [false, true].map(|par| expected.without_copy(par))))
         });
         stripes.collect()
     }

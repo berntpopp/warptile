@@ -3,21 +3,17 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
-use std::io::BufRead;
-use std::path::Path;
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use tracing::warn;
 use warptile_core::{ContigId, CoreError, WindowId, normalize_linear_allele};
-use warptile_io::{ContigRegistry, open_text};
+use warptile_io::ContigRegistry;
 
 use crate::annotation_layer::{Effect, Gene, GeneEffect, Impact, LofConfidence};
 use crate::annotation_terms::{
     Definitions, Origin, TermRule, entries, info_text, vep_numbers, vep_spelling,
 };
-
-/// Alleles held in memory before they are matched with the store.
-const MAX_HELD: usize = 1 << 16;
 
 /// What to read besides genes and effects.
 #[derive(Debug, Clone, Copy)]
@@ -56,9 +52,9 @@ pub struct AlleleText {
 /// Content of an annotation file.
 #[derive(Debug, Default)]
 pub struct AnnotationInput {
-    /// Alleles by window, in input order, until the caller of [`read_annotations`] takes them.
+    /// Alleles by window, in input order, until the caller of
+    /// [`read_annotations`](crate::annotation_read::read_annotations) takes them.
     pub windows: BTreeMap<WindowId, Vec<AnnotatedAllele>>,
-    held: usize,
     pub genes: Interner<Gene>,
     pub effects: Interner<Effect>,
     /// Header lines that name the annotator and its databases.
@@ -111,7 +107,7 @@ impl<T: Clone + Eq + Hash> Interner<T> {
 
 /// Fields of one transcript entry, as positions in it.
 #[derive(Debug, Clone, Default)]
-struct Columns {
+pub struct Columns {
     allele: Option<usize>,
     allele_number: Option<usize>,
     terms: Option<usize>,
@@ -294,59 +290,8 @@ fn largest_number(text: &str) -> f32 {
     numbers.fold(f32::NAN, f32::max)
 }
 
-/// Adds the content of `path` to `input` and returns its format: `CSQ`, `vep`, `ANN`, `INFO` or `table`.
-/// Calls `take`, which empties [`AnnotationInput::windows`], after every [`MAX_HELD`] alleles and at
-/// the end.
-///
-/// # Errors
-/// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] on input without
-/// annotation, on a requested field that it lacks, and on malformed lines.
-pub fn read_annotations(
-    path: &Path,
-    contigs: &ContigRegistry,
-    options: InputOptions,
-    input: &mut AnnotationInput,
-    mut take: impl FnMut(&mut AnnotationInput) -> Result<(), CoreError>,
-) -> Result<&'static str, CoreError> {
-    let mut reader = open_text(path)?;
-    let mut source: Option<Source> = None;
-    let mut definitions = Definitions::default();
-    let mut line = String::new();
-    let mut number = 0_u64;
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
-        if read == 0 {
-            break;
-        }
-        number = number.saturating_add(1);
-        let text = line.trim_end_matches(['\n', '\r']);
-        let result = if let Some(source) = &source {
-            source.parse(text, contigs, options.fields.len(), input)
-        } else if text.starts_with("##") {
-            definitions.read(text, &mut input.versions);
-            Ok(())
-        } else {
-            Source::new(text, &definitions, options).map(|new| source = Some(new))
-        };
-        result.map_err(|e| CoreError::Codec(format!("{} line {number}: {e}", path.display())))?;
-        if input.held >= MAX_HELD {
-            take(input)?;
-            input.held = 0;
-        }
-    }
-    take(input)?;
-    input.held = 0;
-    match source {
-        Some(Source::Vcf { key, .. }) => Ok(key),
-        Some(Source::Table { .. }) => Ok("table"),
-        None => Err(CoreError::Codec(format!("{} is empty", path.display()))),
-    }
-}
-
-enum Source {
+/// How the lines of a file are read.
+pub(crate) enum Source {
     Vcf {
         /// `INFO` key of the transcripts, or `INFO` without any.
         key: &'static str,
@@ -366,7 +311,11 @@ enum Source {
 
 impl Source {
     /// Reads the line with the column names.
-    fn new(line: &str, definitions: &Definitions, options: InputOptions) -> Result<Self, String> {
+    pub fn new(
+        line: &str,
+        definitions: &Definitions,
+        options: InputOptions,
+    ) -> Result<Self, String> {
         let names: Vec<&str> = line.trim_start_matches('#').split('\t').collect();
         let find = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));
         let site = [find("CHROM"), find("POS"), find("REF"), find("ALT")];
@@ -458,7 +407,16 @@ impl Source {
         })
     }
 
-    fn parse(
+    /// What the file is made of: `CSQ`, `vep`, `ANN`, `INFO` or `table`.
+    pub const fn format(&self) -> &'static str {
+        match self {
+            Self::Vcf { key, .. } => key,
+            Self::Table { .. } => "table",
+        }
+    }
+
+    /// Adds the alleles of a line to `input`.
+    pub fn parse(
         &self,
         line: &str,
         contigs: &ContigRegistry,
@@ -564,6 +522,51 @@ impl Source {
 }
 
 impl AnnotationInput {
+    /// Adds what was read from the parts of the text that follows, as if it had been read into
+    /// `self`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] past `u32::MAX` different genes or effects.
+    pub fn append(&mut self, mut parts: Vec<Self>) -> Result<(), CoreError> {
+        let mut numbers = Vec::with_capacity(parts.len());
+        for part in &mut parts {
+            let genes = std::mem::take(&mut part.genes).values.into_iter();
+            let genes = genes.map(|gene| self.genes.index_of(gene));
+            let genes: Vec<u32> = genes.collect::<Result<_, _>>()?;
+            let effects = std::mem::take(&mut part.effects).values.into_iter();
+            let effects = effects.map(|effect| self.effects.index_of(effect));
+            numbers.push((genes, effects.collect::<Result<Vec<u32>, _>>()?));
+        }
+        let parts_with_numbers = parts.par_iter_mut().zip(&numbers);
+        parts_with_numbers.for_each(|(part, (genes, effects))| part.renumber(genes, effects));
+        for part in parts {
+            for (window, mut alleles) in part.windows {
+                self.windows.entry(window).or_default().append(&mut alleles);
+            }
+            self.versions.extend(part.versions);
+            self.alleles = self.alleles.saturating_add(part.alleles);
+            self.unknown_contig = self.unknown_contig.saturating_add(part.unknown_contig);
+            self.symbolic = self.symbolic.saturating_add(part.symbolic);
+        }
+        Ok(())
+    }
+
+    /// Replaces the indices of genes and effects in the alleles by those of the tables.
+    fn renumber(&mut self, genes: &[u32], effects: &[u32]) {
+        let renumber = |index: &mut u32, known: &[u32]| {
+            let new = usize::try_from(*index).ok().and_then(|i| known.get(i));
+            *index = new.copied().unwrap_or(u32::MAX);
+        };
+        for allele in self.windows.values_mut().flatten() {
+            for entry in &mut allele.effects {
+                renumber(&mut entry.gene, genes);
+                renumber(&mut entry.effect, effects);
+            }
+            let genes_of_texts = allele.texts.iter_mut().filter_map(|t| t.gene.as_mut());
+            genes_of_texts.for_each(|gene| renumber(gene, genes));
+        }
+    }
+
     fn push(
         &mut self,
         contig: Option<ContigId>,
@@ -591,7 +594,6 @@ impl AnnotationInput {
         let (effects, numbers, texts) = collected
             .intern(&mut self.genes, &mut self.effects)
             .map_err(|e| e.to_string())?;
-        self.held = self.held.saturating_add(1);
         let window = WindowId::from_linear_pos(contig, pos_0based).0;
         self.windows
             .entry(window)

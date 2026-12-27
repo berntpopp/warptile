@@ -133,7 +133,7 @@ pub(crate) fn stripe_digest(
     }
     let kind = ctx.manifest.contig_kind(window.contig);
     if matches!(kind, ContigPloidyKind::ChrX | ContigPloidyKind::ChrY)
-        && let Some(karyotypes) = ctx.partitions.stripe_karyotypes(stripe)
+        && let Some(karyotypes) = ctx.partitions.stripe_karyotypes(stripe)?
     {
         for (local, karyotype) in karyotypes.iter() {
             if subjects.contains(local.0) {

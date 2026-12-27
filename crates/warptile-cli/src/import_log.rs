@@ -215,7 +215,7 @@ impl ImportLog {
     /// Records by callset. Those of callsets that the catalog does not know are of no meaning.
     ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] for a damaged file.
+    /// Same as [`Self::of`].
     pub fn by_callset(&self) -> Result<BTreeMap<CallsetId, ImportRecord>, CoreError> {
         let mut out = BTreeMap::new();
         for import in self.read()? {
@@ -226,10 +226,29 @@ impl ImportLog {
         Ok(out)
     }
 
+    /// The records of `callsets`, which are in ascending order.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] for a damaged file.
+    pub fn of(
+        &self,
+        callsets: &[CallsetId],
+    ) -> Result<BTreeMap<CallsetId, ImportRecord>, CoreError> {
+        let mut out = BTreeMap::new();
+        for import in self.read()? {
+            for (first, last) in import.callsets {
+                let from = callsets.partition_point(|id| id.0 < first);
+                let listed = callsets.iter().skip(from).take_while(|id| id.0 <= last);
+                out.extend(listed.map(|id| (*id, import.record.clone())));
+            }
+        }
+        Ok(out)
+    }
+
     /// Adds the record of `callsets`, which `engine` is about to commit.
     ///
     /// # Errors
-    /// Returns the errors of [`Self::by_callset`], and write errors.
+    /// Returns the errors of [`Self::of`], and write errors.
     pub fn add(
         &self,
         engine: &WarptileEngine,
@@ -327,6 +346,12 @@ mod tests {
             .unwrap();
         log.add(&engine, record("b"), [CallsetId(2)]).unwrap();
         let known = log.by_callset().unwrap();
+        for some in [&[][..], &[4], &[0, 1, 3, 9]] {
+            let some: Vec<CallsetId> = some.iter().map(|id| CallsetId(*id)).collect();
+            let mut expected = known.clone();
+            expected.retain(|id, _| some.contains(id));
+            assert_eq!(log.of(&some).unwrap(), expected);
+        }
         assert_eq!(known, [(CallsetId(2), record("b"))].into());
 
         let path = dir.path().join(FILE);

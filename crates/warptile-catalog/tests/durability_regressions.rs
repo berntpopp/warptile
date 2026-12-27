@@ -507,7 +507,7 @@ async fn committed_karyotypes_are_not_logged_as_well() {
             } else {
                 SexKaryotype::XY
             };
-            assert_eq!(e.subject_karyotype(subject), expected);
+            assert_eq!(e.subject_karyotype(subject).unwrap(), expected);
         }
         assert_eq!(ac(&e), u64::from(with_callset));
     }

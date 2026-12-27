@@ -213,6 +213,14 @@ impl StripeStateRef {
         out
     }
 
+    /// The tiles after the first `n`, `None` if there are none.
+    pub(crate) fn without_first(&self, n: usize) -> Option<Self> {
+        let mut tiles = self.tiles().into_owned().into_iter().skip(n);
+        let first = tiles.next()?;
+        let parts = self.parts.get(n..).unwrap_or_default().to_vec();
+        Some(Self { parts, ..first })
+    }
+
     /// The first `kept` tiles of `self` followed by `new`, a single tile that has the data of all
     /// others and of `added` more people.
     ///

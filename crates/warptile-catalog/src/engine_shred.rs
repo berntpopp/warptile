@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_core::{
     AlleleUid, BlobPackId, CallsetId, CoreError, GlobalSubjectId, ModalitySlot, SubjectStripeId,
+    WindowId,
 };
 use warptile_stripe::DetachedColumn;
 
@@ -21,6 +22,7 @@ use crate::memwal::{CATALOG_WINDOW, WalRecord, WalSegmentRef, WalShardKey};
 use crate::memwal_segment::{fetch_segments, write_segment};
 use crate::model::CallsetStatus;
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
+use crate::window_summary_carry::Listed;
 
 /// Rewritten objects that the shredding commit swaps in, computed before the commit so that one
 /// snapshot switches from "subject present" to "subject erased everywhere".
@@ -117,6 +119,7 @@ impl WarptileEngine {
         if let Some(vector) = self.vectors.get_mut(&stripe)
             && vector.is_registered(local)
         {
+            self.deactivated.note(vector);
             for m in ModalitySlot::ALL {
                 vector.deactivate(local, m);
             }
@@ -176,6 +179,28 @@ impl WarptileEngine {
         &mut self,
         subject: GlobalSubjectId,
     ) -> Result<ShredScrubReport, CoreError> {
+        self.shred_and_scrub(subject, None).await
+    }
+
+    /// [`Self::shred_and_scrub_subject_detailed`] that also keeps the summaries of the windows, without
+    /// evaluating the genotypes of everybody else. `listed` is as in
+    /// [`Self::refresh_window_summaries`], before the erasure. This takes one more commit.
+    ///
+    /// # Errors
+    /// Same as [`Self::shred_and_scrub_subject_detailed`].
+    pub async fn shred_and_scrub_with_summaries(
+        &mut self,
+        subject: GlobalSubjectId,
+        listed: &(dyn Fn(WindowId) -> Vec<AlleleUid> + Sync),
+    ) -> Result<ShredScrubReport, CoreError> {
+        self.shred_and_scrub(subject, Some(listed)).await
+    }
+
+    async fn shred_and_scrub(
+        &mut self,
+        subject: GlobalSubjectId,
+        listed: Option<Listed<'_>>,
+    ) -> Result<ShredScrubReport, CoreError> {
         self.ensure_no_bulk_session()?;
         let stripe = subject.stripe_id()?;
         // Erasure deletes objects without a grace period, so no other writer may be active.
@@ -183,6 +208,13 @@ impl WarptileEngine {
         let columns = self.redact_columns(subject, stripe).await?;
 
         let newly_shredded = self.shred_subject(subject)?;
+        if let Some(listed) = listed.filter(|_| can_scrub_stripe_inplace(self, stripe)) {
+            // First the summaries lose the person, then the tiles.
+            let windows: BTreeSet<WindowId> =
+                self.stored_windows_of(stripe).iter().map(|w| w.0).collect();
+            let wanted = |window| windows.contains(&window);
+            self.refresh_window_summaries_of(&wanted, listed).await?;
+        }
         let mut redactions = Redactions {
             callsets: self.partitions.callsets_of(subject).to_vec(),
             columns,
@@ -194,7 +226,7 @@ impl WarptileEngine {
             .await?;
 
         self.redactions = Some(Box::new(redactions));
-        let committed = self.commit_scrubbed_stripe(subject, stripe).await;
+        let committed = self.commit_scrubbed_stripe(subject, stripe, listed).await;
         self.redactions = None;
         let pruned_alleles = committed?;
 
@@ -210,9 +242,10 @@ impl WarptileEngine {
         &mut self,
         subject: GlobalSubjectId,
         stripe: SubjectStripeId,
+        listed: Option<Listed<'_>>,
     ) -> Result<Vec<AlleleUid>, CoreError> {
         if can_scrub_stripe_inplace(self, stripe) {
-            return shred_and_scrub_stripe_inplace(self, stripe, subject.local_id()).await;
+            return shred_and_scrub_stripe_inplace(self, stripe, subject.local_id(), listed).await;
         }
         if self.vectors.contains_key(&stripe) {
             let _ = self

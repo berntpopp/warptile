@@ -198,7 +198,7 @@ impl Families {
 
     fn check_sexes(&self, engine: &WarptileEngine) {
         let wrong = |parent: &Option<GlobalSubjectId>, sex| {
-            parent.is_some_and(|p| engine.subject_karyotype(p) == sex)
+            parent.is_some_and(|p| engine.subject_karyotype(p).is_ok_and(|known| known == sex))
         };
         let swapped = self.parents.values().filter(|[father, mother]| {
             wrong(father, SexKaryotype::XX) || wrong(mother, SexKaryotype::XY)

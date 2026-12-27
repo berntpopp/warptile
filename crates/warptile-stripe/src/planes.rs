@@ -352,6 +352,17 @@ impl SitePlane {
         self.allele_idx = new_idx;
     }
 
+    /// Sets the quality bins of a rare site that has none, which was common before.
+    pub(crate) fn fill_rare_gq(&mut self, gq: impl Fn(u16) -> u8) {
+        if self.gq_bins.is_empty() && self.kind() == PlaneKind::Rare {
+            let locals = self
+                .carriers()
+                .iter()
+                .filter_map(|id| u16::try_from(id).ok());
+            self.gq_bins = locals.map(|local| quantize_gq(gq(local))).collect();
+        }
+    }
+
     pub(crate) fn scrub_subjects(&mut self, shredded: &Bitmap) {
         if shredded.is_empty() || !self.carriers().intersect(shredded) {
             return;

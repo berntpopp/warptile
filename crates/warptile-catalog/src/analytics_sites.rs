@@ -7,7 +7,7 @@ use warptile_codec::SubjectSet;
 use warptile_core::bits::{copy_bits, numbers};
 use warptile_core::{
     AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot,
-    SubjectStripeId, WindowId, expected_ploidy,
+    SexKaryotype, SubjectStripeId, WindowId, expected_ploidy,
 };
 use warptile_stripe::SitePlane;
 
@@ -386,7 +386,11 @@ pub(crate) const fn is_rare(carriers: u64, subjects: u64) -> bool {
     carriers.saturating_mul(SUBJECTS_PER_CARRIER) < subjects
 }
 
-/// Copies of the locus expected for each subject, used to impute missing genotypes.
+/// Copies of the locus expected for each subject, used to impute missing genotypes. They can be wrong
+/// if a page of karyotypes cannot be read; then [`KaryotypeTable::ensure_read`] fails, which
+/// [`for_each_site`] calls.
+///
+/// [`KaryotypeTable::ensure_read`]: crate::karyotype_table::KaryotypeTable::ensure_read
 pub(crate) fn expected_copies(
     ctx: QueryContext<'_>,
     window: WindowId,
@@ -396,7 +400,9 @@ pub(crate) fn expected_copies(
     match ctx.manifest.contig_kind(window.contig) {
         ContigPloidyKind::Autosome => 2,
         kind => expected_ploidy(
-            ctx.partitions.karyotype(subject),
+            ctx.partitions
+                .karyotype(subject)
+                .unwrap_or(SexKaryotype::Unknown),
             kind,
             pos,
             &ctx.manifest.par,
@@ -479,7 +485,9 @@ pub(crate) fn for_each_site(
             }
             Ok(())
         }
-    })
+    })?;
+    // What `visit` asked for with `expected_copies`.
+    ctx.partitions.karyotypes.ensure_read()
 }
 
 #[cfg(test)]

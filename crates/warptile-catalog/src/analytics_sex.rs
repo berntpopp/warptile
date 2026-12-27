@@ -9,6 +9,7 @@ use crate::analytics_depth::DepthFilter;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::engine::WarptileEngine;
+use crate::karyotype_table::KaryotypeTable;
 use crate::ordered::map_in_order;
 use crate::query::QueryContext;
 use crate::query_window::RegionRequest;
@@ -261,7 +262,7 @@ impl WarptileEngine {
         }
         // A subject registered without chrY would otherwise be absent there.
         let mut partitions = self.partitions.clone();
-        partitions.karyotypes.clear();
+        partitions.karyotypes = KaryotypeTable::default();
         let ctx = QueryContext {
             partitions: &partitions,
             ..self.query_context()

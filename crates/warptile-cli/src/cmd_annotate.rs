@@ -14,14 +14,13 @@ use warptile_catalog::{allele_graph_snarl_node, allele_linear_locus, graph_snarl
 use warptile_core::{ConsequenceClass, ConsequenceSet, CoreError, WindowId};
 use warptile_io::{decode_uid_hex, encode_uid_hex};
 
-use crate::annotation_input::{
-    AnnotatedAllele, AnnotationInput, InputOptions, Interner, read_annotations,
-};
+use crate::annotation_input::{AnnotatedAllele, AnnotationInput, InputOptions, Interner};
 use crate::annotation_layer::{
     AnnotationLayer, Effect, GeneEffect, LayerHeader, LayerWindow, find_site, share_texts,
     write_layer,
 };
 use crate::annotation_numbers::NumberDraft;
+use crate::annotation_read::read_annotations;
 use crate::annotation_source::{ImportPlan, file_entry, plan_refresh};
 use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
@@ -241,7 +240,7 @@ impl<'a> Join<'a> {
     /// Takes the alleles out of `input`. What it says about an allele is united with what earlier
     /// calls found, so the order of the input does not matter.
     fn add(&mut self, input: &mut AnnotationInput) -> Result<(), CoreError> {
-        let taken = std::mem::take(&mut input.windows).into_iter();
+        let taken = std::mem::take(&mut input.windows).into_par_iter();
         let taken = taken.filter(|(id, _)| self.known.binary_search(id).is_ok());
         let work: Vec<(WindowId, Vec<AnnotatedAllele>)> = taken.collect();
         for work in work.chunks(WINDOWS_PER_BATCH) {
@@ -302,6 +301,7 @@ impl<'a> Join<'a> {
                 }
             }
         }
+        work.into_par_iter().for_each(drop);
         Ok(())
     }
 

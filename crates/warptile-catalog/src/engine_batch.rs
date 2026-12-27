@@ -254,7 +254,9 @@ impl WarptileEngine {
                 continue;
             };
             let swaps = Some(Arc::new(swaps));
-            let (tiles, _, swapped) = self.rewrite_compacted(vector, true, lsn, swaps).await?;
+            let (tiles, _, swapped) = self
+                .rewrite_compacted(vector, true, lsn, (swaps, None))
+                .await?;
             staged.push(tiles);
             for count in swapped {
                 if let Some(receipt) = exchange.receipts.get_mut(&count.slot) {

@@ -256,7 +256,7 @@ pub fn register_samples(
         let given = map
             .and_then(|m| m.rows.get(&p.sample))
             .map_or(default_karyotype, |&(_, karyotype)| karyotype);
-        let known = engine.subject_karyotype(p.subject);
+        let known = engine.subject_karyotype(p.subject)?;
         let karyotype = if given == SexKaryotype::Unknown {
             known
         } else {

@@ -1,5 +1,6 @@
 //! Opening a store for reading, querying or writing.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use tracing::warn;
@@ -195,7 +196,7 @@ async fn open_for_write(
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
 pub async fn open_store_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
     require_store(access).await?;
-    with_shared_files(access, || open_for_read(access)).await
+    with_shared_files(access, || open_for_read(access, false)).await
 }
 
 /// Opens a store with `open` once its shared files are on this machine, again if another machine
@@ -218,13 +219,27 @@ where
     Err(busy())
 }
 
-async fn open_for_read(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+/// Like [`open_store_for_read`], for the callsets of a few people. The command must ask at its end
+/// whether all pages that it needed could be read.
+///
+/// # Errors
+/// Same as [`open_store_for_read`].
+pub async fn open_store_for_people(access: &StoreAccessArgs) -> Result<OpenedStore, CoreError> {
+    require_store(access).await?;
+    with_shared_files(access, || open_for_read(access, true)).await
+}
+
+async fn open_for_read(
+    access: &StoreAccessArgs,
+    few_people: bool,
+) -> Result<OpenedStore, CoreError> {
     let reader = announce_reader(access)?;
     let state_root = access.local_state_root()?;
     let meta = StoreMeta::load_minimal(&state_root)?;
     let keyring = open_keyring_for_read(access)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
+        callsets_on_demand: few_people,
         ..EngineConfig::default()
     };
     let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
@@ -247,22 +262,22 @@ pub async fn open_store_for_query(access: &StoreAccessArgs) -> Result<OpenedStor
     with_shared_files(access, || open_for_query(access, None)).await
 }
 
-/// Like [`open_store_for_query`], but only for the position `pos` of `contig`.
+/// Like [`open_store_for_query`], but only for `range` of `contig`.
 ///
 /// # Errors
 /// Propagates storage, keyring, catalog, or sidecar metadata errors.
-pub async fn open_store_for_locus(
+pub async fn open_store_for_region(
     access: &StoreAccessArgs,
     contig: &str,
-    pos: u32,
+    range: &Range<u32>,
 ) -> Result<OpenedStore, CoreError> {
     require_local_dir(access)?;
-    with_shared_files(access, || open_for_query(access, Some((contig, pos)))).await
+    with_shared_files(access, || open_for_query(access, Some((contig, range)))).await
 }
 
 async fn open_for_query(
     access: &StoreAccessArgs,
-    locus: Option<(&str, u32)>,
+    region: Option<(&str, &Range<u32>)>,
 ) -> Result<OpenedStore, CoreError> {
     let reader = announce_reader(access)?;
     let state_root = access.local_state_root()?;
@@ -273,12 +288,14 @@ async fn open_for_query(
         ..EngineConfig::default()
     };
     let parsed_uri = warptile_catalog::StoreUri::parse(&access.store)?;
-    let window = locus.and_then(|(name, pos)| {
+    let windows = region.and_then(|(name, range)| {
         let id = meta.contigs.id_of(name)?;
-        Some(WindowId::from_linear_pos(id, pos).0)
+        let last = range.end.saturating_sub(1).max(range.start);
+        let window = |pos| WindowId::from_linear_pos(id, pos).0;
+        Some(window(range.start)..=window(last))
     });
-    let opened = match window {
-        Some(window) => WarptileEngine::open_readonly_window(&parsed_uri, config, window).await,
+    let opened = match windows {
+        Some(windows) => WarptileEngine::open_readonly_windows(&parsed_uri, config, windows).await,
         None => WarptileEngine::open_readonly_uri(&parsed_uri, config).await,
     };
     let mut engine = opened.map_err(|e| match e {

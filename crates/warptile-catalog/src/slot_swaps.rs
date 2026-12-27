@@ -123,6 +123,11 @@ impl SlotSwaps {
         Ok(())
     }
 
+    /// Those whose slots get other facts.
+    pub(crate) fn subjects(&self) -> impl Iterator<Item = GlobalSubjectId> + '_ {
+        self.slots.keys().map(|(subject, ..)| *subject)
+    }
+
     /// Windows in which a slot gets facts.
     pub(crate) fn windows(&self) -> impl Iterator<Item = WindowId> + '_ {
         self.added.keys().copied()

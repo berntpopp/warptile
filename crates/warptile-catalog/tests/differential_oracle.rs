@@ -10,13 +10,13 @@
 
 mod oracle_model;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use tempfile::TempDir;
-use warptile_catalog::WarptileEngine;
 use warptile_catalog::tile_parts::TilePartLimits;
+use warptile_catalog::{CompactionOptions, WarptileEngine, allele_list_digest};
 use warptile_core::{AlleleUid, CallabilityBand, StorageProfile, VariantClass, WindowId};
 
 use crate::oracle_model::Universe;
@@ -426,8 +426,108 @@ fn differential_summaries_after_deletions() {
     assert!(all > 100 && beside_newcomers > 30, "{:?}", changed.get());
 }
 
-/// Tiles divided into parts by imports, between changes of any other kind, answer every question
-/// like the reference after every step, also when the store is opened again.
+/// First changes, newcomers, erased people, profile, and whether the alleles of the erased are unlisted.
+type Erasures = (Vec<Op>, Vec<Option<Op>>, Vec<usize>, StorageProfile, bool);
+
+/// People erased one after the other: the summaries that lose them, before and with the rewrite of
+/// their tiles, are those of the genotypes, and do not keep the alleles that only they had.
+#[test]
+fn differential_summaries_after_erasures() {
+    let carried = std::cell::Cell::new((0, 0, 0));
+    let config = ProptestConfig {
+        cases: 48,
+        max_shrink_iters: 2_048,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let people: Vec<usize> = (0..10).collect();
+    // Two of them come later, so that the stored summaries do not have them.
+    let first = vec![0, 2, 3, 4, 5, 7, 8, 9];
+    let newcomer = prop::option::of(arb_people_op(vec![1, 6]));
+    let steps = (
+        prop::collection::vec(arb_people_op(first), 10..=30),
+        prop::collection::vec(newcomer, 8),
+        prop::sample::subsequence(people, 2..=8).prop_shuffle(),
+        prop::sample::select(PROFILES.to_vec()),
+        any::<bool>(),
+    );
+    let run = |(first, newcomers, erased, profile, unlists): Erasures| {
+        block_on(async {
+            let universe = Universe::standard();
+            let mut cfg = universe.engine_config();
+            cfg.storage_profile = profile;
+            let mut engine = WarptileEngine::init_in_memory(cfg.clone()).await.unwrap();
+            let mut oracle = ReferenceOracle::new(&cfg);
+            let mut next = 1_u64;
+            for op in &first {
+                apply_op(&mut engine, &mut oracle, op, &universe, &mut next).await;
+            }
+            for stripe_idx in 0..universe.stripes.len() {
+                let force = true;
+                let op = Op::CompactStripe { stripe_idx, force };
+                apply_op(&mut engine, &mut oracle, &op, &universe, &mut next).await;
+            }
+            let mut gone = BTreeSet::new();
+            for (person, newcomer) in erased.into_iter().zip(newcomers) {
+                let listed = |window| {
+                    let mut all = universe.listed_alleles(window);
+                    all.retain(|uid| !gone.contains(uid));
+                    all
+                };
+                engine.refresh_window_summaries(&listed).await.unwrap();
+                let has_newcomer = newcomer.is_some();
+                if let Some(op) = newcomer {
+                    apply_op(&mut engine, &mut oracle, &op, &universe, &mut next).await;
+                }
+                let subject = universe.subjects[person % universe.subjects.len()];
+                let only = engine.alleles_carried_only_by(subject).unwrap();
+                let stripe = subject.stripe_id().unwrap();
+                let before = engine.stripe_generation(stripe);
+                engine
+                    .shred_and_scrub_with_summaries(subject, &listed)
+                    .await
+                    .unwrap();
+                oracle.shred_subject(subject);
+                if engine.stripe_generation(stripe) != before {
+                    oracle.compact_stripe(stripe, CompactionOptions { force: true });
+                }
+                let ctx = format!("erased {subject:?}");
+                let (mut now, mut beside_newcomers) = (0, 0);
+                for window in &universe.windows {
+                    let mut rest = universe.listed_alleles(*window);
+                    rest.retain(|uid| !gone.contains(uid) && !only.contains(uid));
+                    let class = VariantClass::Snv;
+                    let Some(summary) = engine.window_summary(*window, class).unwrap() else {
+                        let digest = allele_list_digest(&rest);
+                        let usable =
+                            engine.window_summary_of(*window, class, &digest, || Ok(rest.clone()));
+                        let usable = usable.unwrap().is_some();
+                        beside_newcomers += u64::from(has_newcomer && usable);
+                        continue;
+                    };
+                    // It has others that somebody has a few reads of.
+                    now += u64::from(summary.covers(&allele_list_digest(&rest)));
+                }
+                let (all, pruned, beside) = carried.get();
+                let pruned = pruned + usize::from(!only.is_empty() && now > 0);
+                carried.set((all + now, pruned, beside + beside_newcomers));
+                assert_window_summaries(&engine, &universe, &BTreeMap::new(), &ctx);
+                if unlists {
+                    gone.extend(only);
+                }
+            }
+            assert_full_equivalence(&engine, &oracle, &universe, "after the last").await;
+        });
+        Ok(())
+    };
+    TestRunner::new(config).run(&steps, run).unwrap();
+    let (all, pruned, beside_newcomers) = carried.get();
+    let enough = all > 200 && pruned > 20 && beside_newcomers > 20;
+    assert!(enough, "{:?}", carried.get());
+}
+
+/// Tiles divided into parts by imports and by folding the log, between changes of any other kind,
+/// answer every question like the reference after every step, also when the store is opened again.
 #[test]
 fn differential_tiles_with_parts() {
     let seen = std::cell::Cell::new((0, 0, 0));
@@ -441,14 +541,19 @@ fn differential_tiles_with_parts() {
     let steps = (
         prop::collection::vec(arb_step(3, everybody.clone(), everybody), 5..=10),
         prop::sample::select(PROFILES.to_vec()),
+        any::<bool>(),
     );
-    let run = |(steps, profile): (Vec<Step>, StorageProfile)| {
+    let run = |(steps, profile, folds): (Vec<Step>, StorageProfile, bool)| {
         block_on(async {
             let dir = TempDir::new().unwrap();
             let universe = Universe::standard();
             let mut cfg = universe.engine_config();
             cfg.storage_profile = profile;
             cfg.tile_part_limits = SMALL_PARTS;
+            if folds {
+                // Every change goes from the log into the tiles at once.
+                cfg.max_wal_bytes = 1;
+            }
             let mut engine = WarptileEngine::open_local(dir.path(), cfg.clone())
                 .await
                 .unwrap();
@@ -458,6 +563,13 @@ fn differential_tiles_with_parts() {
                 let ctx = format!("parts step={idx} {step:?}");
                 let before = engine.current_snapshot().counts.divided_tiles;
                 apply_step(&mut engine, &mut oracle, &universe, step, &mut next).await;
+                for &stripe in universe.stripes.iter().filter(|_| folds) {
+                    // The reference does not fold by itself.
+                    while oracle.stripe_generation(stripe) < engine.stripe_generation(stripe) {
+                        let forced = warptile_catalog::CompactionOptions { force: true };
+                        oracle.compact_stripe(stripe, forced).unwrap();
+                    }
+                }
                 assert_full_equivalence(&engine, &oracle, &universe, &ctx).await;
                 assert_scores_and_associations(&engine, &oracle, &universe, &ctx);
                 let after = engine.current_snapshot().counts.divided_tiles;

@@ -65,10 +65,14 @@ pub fn scope_samples(
     table: &SampleTable,
     list: &[String],
 ) -> Result<Vec<ScopeSample>, CoreError> {
-    let sample = |subject: GlobalSubjectId, name: String| ScopeSample {
-        subject,
-        name,
-        karyotype: engine.subject_karyotype(subject),
+    let sample = |subject: GlobalSubjectId, name: String| {
+        engine
+            .subject_karyotype(subject)
+            .map(|karyotype| ScopeSample {
+                subject,
+                name,
+                karyotype,
+            })
     };
     let default_name = |subject: GlobalSubjectId| format!("S{}", subject.0);
     if list.is_empty() {
@@ -78,7 +82,7 @@ pub fn scope_samples(
             let name = entry.map_or_else(|| default_name(subject), |s| s.name().to_owned());
             sample(subject, name)
         });
-        let mut samples: Vec<ScopeSample> = named.collect();
+        let mut samples: Vec<ScopeSample> = named.collect::<Result<_, _>>()?;
         make_names_unique(&mut samples);
         return Ok(samples);
     }
@@ -94,7 +98,7 @@ pub fn scope_samples(
         .chain(unnamed.map(|subject| (subject, default_name(subject))))
         .filter(|(subject, _)| is_active(engine, *subject))
         .map(|(subject, name)| sample(subject, name))
-        .collect();
+        .collect::<Result<_, _>>()?;
     samples.sort_by_key(|s| s.subject);
     make_names_unique(&mut samples);
     select_samples(&samples, list)

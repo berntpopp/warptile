@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use common::{HEADER, Store};
+use common::{HEADER, Store, files_below};
 use serde_json::Value;
 
 fn old_store() -> Store {
@@ -101,7 +101,15 @@ fn data_added_to_an_old_store_does_not_hide_the_old_data() {
         ),
     );
     let args = ["--input", &vcf, "--subject-id", "4", "--callset-id", "4"];
+    // Pages of the vectors, by the first letter of their names in hex digits: `s` or `g`.
+    let vectors = |kind: &str| {
+        let files = files_below(Path::new(&store.path("store")));
+        let pages = files.into_keys().filter(|f| f.contains(kind));
+        pages.count()
+    };
+    assert_eq!((vectors("k766563/k73"), vectors("k766563/k67")), (1, 0));
     let (_, data, policy) = run(&store, "ingest", &args);
+    assert!(vectors("k766563/k67") > 0);
     assert_eq!((data, policy), (1, 1));
     let every_gq = [&SUMMARY[..], &["--min-gq", "0"]].concat();
     let (status, data, _) = run(&store, "query", &every_gq);

@@ -13,7 +13,7 @@ use warptile_core::{
 use crate::engine::WarptileEngine;
 use crate::facts::{Fact, allele_linear_locus};
 use crate::manifest::StripeStateRef;
-use crate::query::QueryContext;
+use crate::query::{QueryContext, STRIPES_AT_ONCE};
 use crate::query_stripe::load_live_facts;
 use crate::query_window::{RegionRequest, Visit, WindowScan, windows_in_range};
 
@@ -39,14 +39,17 @@ impl WarptileEngine {
         let anchored = |uid: &AlleleUid| {
             allele_linear_locus(uid).is_some_and(|(c, p, _)| c == contig && p == pos_0based)
         };
-        let mut out: BTreeSet<AlleleUid> = BTreeSet::new();
-        for stripe in ctx.stripes_in_window(window) {
-            out.extend(
-                stripe_alleles_at(ctx, window, stripe, pos_0based)?
-                    .into_iter()
-                    .filter(anchored),
-            );
-        }
+        let stripes = Vec::from_iter(ctx.stripes_in_window(window));
+        let found = stripes.par_chunks(STRIPES_AT_ONCE).map(|stripes| {
+            let mut out: BTreeSet<AlleleUid> = BTreeSet::new();
+            for &stripe in stripes {
+                let alleles = stripe_alleles_at(ctx, window, stripe, pos_0based)?;
+                out.extend(alleles.into_iter().filter(anchored));
+            }
+            Ok(out)
+        });
+        let found: Vec<BTreeSet<AlleleUid>> = found.collect::<Result<_, CoreError>>()?;
+        let out: BTreeSet<AlleleUid> = found.into_iter().flatten().collect();
         Ok(out.into_iter().collect())
     }
 

@@ -155,6 +155,7 @@ pub(crate) fn page_keys(ptrs: &PartitionPointers) -> BTreeSet<&str> {
         .chain(ptrs.pack.values())
         .chain(ptrs.tile.values())
         .chain(ptrs.vec.values())
+        .chain(ptrs.vectors.values())
         .chain(ptrs.ann.values())
         .chain(ptrs.tiles.values())
         .chain(ptrs.annotations.values())

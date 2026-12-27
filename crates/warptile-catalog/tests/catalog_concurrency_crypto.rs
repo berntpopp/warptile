@@ -208,8 +208,8 @@ async fn concurrent_two_engine_writers_disjoint_stripes_cas_rebase_and_same_stri
     let q = LocusQuery::at(CHR1, pos, VariantClass::Snv).with_allele(allele);
     let res = reader.query_locus_an(&q).unwrap();
     assert_eq!((res.ac, res.an.callable_subjects), (3, 2));
-    assert_eq!(reader.subject_karyotype(sa), SexKaryotype::XY);
-    assert_eq!(reader.subject_karyotype(sb), SexKaryotype::XX);
+    assert_eq!(reader.subject_karyotype(sa).unwrap(), SexKaryotype::XY);
+    assert_eq!(reader.subject_karyotype(sb).unwrap(), SexKaryotype::XX);
     assert_eq!(
         reader
             .read_callset_capsule(CallsetId(101))
@@ -325,7 +325,7 @@ async fn durable_wal_crash_recovery_reopen_before_explicit_flush() {
         (res.ac, res.hom_alt_subjects, res.an.callable_subjects),
         (2, 1, 1)
     );
-    assert_eq!(re.subject_karyotype(s), SexKaryotype::XY);
+    assert_eq!(re.subject_karyotype(s).unwrap(), SexKaryotype::XY);
     assert_eq!(
         re.callset(CallsetId(10)).unwrap().status,
         CallsetStatus::Replaced { by: CallsetId(11) }
@@ -455,8 +455,11 @@ async fn envelope_cryptor_gdpr_shred_scrubs_wal_wtl_karyotypes_and_gc_cleans_blo
 
     assert!(eng.shred_and_scrub_subject(victim).await.unwrap());
     assert!(cryptor.is_shredded(victim));
-    assert_eq!(eng.subject_karyotype(victim), SexKaryotype::Unknown);
-    assert_eq!(eng.subject_karyotype(keeper), SexKaryotype::XX);
+    assert_eq!(
+        eng.subject_karyotype(victim).unwrap(),
+        SexKaryotype::Unknown
+    );
+    assert_eq!(eng.subject_karyotype(keeper).unwrap(), SexKaryotype::XX);
     assert!(matches!(
         eng.read_callset_capsule(CallsetId(1)).await,
         Err(CoreError::CryptoShredded(s)) if s == victim

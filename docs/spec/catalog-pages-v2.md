@@ -1,8 +1,8 @@
-# Compact Catalog Pages (`WKVP\x02`, manifest `WMNF\x04` and `WMNF\x05`)
+# Compact Catalog Pages (`WKVP\x02`, manifest `WMNF\x04`, `WMNF\x05` and `WMNF\x08`)
 
 Pages `cs/`, `subj/` and `pack/` of the [catalog](wtl-supertile-v1.md) have one record per callset,
-subject or capsule. Since manifest version 4 they hold columns instead of JSON. The other namespaces
-(`tile/`, `vec/`, `ann/`) are still JSON pages (`WKVP\x01`).
+subject or capsule. Since manifest version 4 they hold columns instead of JSON, and since version 8
+the pages `vec/` do too.
 
 ## Frame
 
@@ -90,3 +90,27 @@ A page that cannot be read fails the command before it commits or removes anythi
 
 An opened engine keeps runs, not callsets, and with an index only those of the pages it needed. Runs are shared between the committed and the staged state;
 a change copies the page it concerns. Reading pages takes time and memory in proportion to the runs.
+- With pages of the vectors of 256 stripes it is written as `WMNF\x08`, since older releases would find
+  no vectors. Every store gets them with its next commit.
+
+## Vectors of subject stripes (kind 7)
+
+`partitions.vectors` of the manifest maps `stripe >> 8` to the key of a page (`vec/g{group:08}/...`)
+with the records of up to 256 subject stripes: which subjects are registered and which are removed.
+A store of 1 billion people has 60 such pages.
+
+| Field | Coding |
+| --- | --- |
+| group, `stripe >> 8` | varint |
+| number of stripes `n` | varint |
+| then `n` times, ascending by stripe: | |
+| stripe | varint, minus `group << 8` |
+| generation | varint |
+| last folded log sequence number | varint |
+| place of the vector | `u8` 0: `u32` length and the bytes; 1: `u32` length and object key, then the length of the object (varint) |
+
+Up to version 7, `partitions.vec` maps each stripe to a JSON page of its own (`vec/s{stripe:010}/...`).
+Readers accept both. The next commit writes all vectors as pages of this kind and empties `vec`.
+
+Opening a store reads the pages of the vectors and none of the karyotypes: the page of a stripe
+(kind 2) is read when a question concerns a sex chromosome or a person of the stripe.

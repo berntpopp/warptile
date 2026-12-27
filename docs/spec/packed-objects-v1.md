@@ -51,7 +51,7 @@ entries are in another order or belong to another page, and a piece beyond the `
 - **Annotation table**: contig, window, key, `byte_len`, `allele_count`.
 
 All numbers are varints unless stated otherwise. The first commit of this version replaces the pages of one window each (`partitions.tile`,
-`partitions.ann`) by these. The manifest then has the magic `WMNF\x07\0\0\0`, and older releases refuse the store.
+`partitions.ann`) by these. The manifest then has the magic `WMNF\x07\0\0\0` or a later one, and older releases refuse the store.
 
 ## Unused space
 

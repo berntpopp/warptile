@@ -95,7 +95,7 @@ pub async fn alone(
     let capsule = load(engine, meta, id).await?;
     let owner = owner_of(engine, id)?;
     let mut view = engine_like(engine).await?;
-    let karyotype = engine.subject_karyotype(owner.subject);
+    let karyotype = engine.subject_karyotype(owner.subject)?;
     view.register_subject_karyotype(owner.subject, karyotype)?;
     add(&mut view, &capsule, id, owner).await?;
     let mut only = meta.clone();
@@ -228,7 +228,7 @@ pub async fn compare(
             subject: GlobalSubjectId(number),
             ..stored
         };
-        let karyotype = engine.subject_karyotype(stored.subject);
+        let karyotype = engine.subject_karyotype(stored.subject)?;
         view.register_subject_karyotype(owner.subject, karyotype)?;
         add(&mut view, &capsule, CallsetId(number), owner).await?;
         carried.extend(capsule.carried(engine, id)?);

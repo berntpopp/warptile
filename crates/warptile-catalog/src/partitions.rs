@@ -17,6 +17,7 @@ pub use crate::callset_page::CS_BUCKET_SHIFT;
 use crate::callset_page::STRIPE_SHIFT;
 use crate::callset_table::CallsetTable;
 use crate::karyotype_block::KaryotypeBlock;
+use crate::karyotype_table::KaryotypeTable;
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, INGEST_RULES_VERSION, ManifestCounts, StripeStateRef,
     StripeVectorRecord, SuperTileDescriptor, WindowSummaryRef,
@@ -33,11 +34,12 @@ pub struct CatalogPartitions {
     /// Callset registry (`cs/`).
     pub callsets: CallsetTable,
     /// Per-stripe non-`Unknown` subject sex karyotypes (`subj/`).
-    pub karyotypes: BTreeMap<SubjectStripeId, Arc<KaryotypeBlock>>,
+    pub karyotypes: KaryotypeTable,
     /// Sealed `.blob` pack descriptors (`pack/`).
     pub blob_packs: PackTable,
-    /// Compacted `.wtl` Super-Tile descriptors (`tile/`).
-    pub super_tiles: BTreeMap<SuperTileId, SuperTileDescriptor>,
+    /// Compacted `.wtl` Super-Tile descriptors (`tile/`). They take most of the memory of a catalog, so
+    /// a clone shares them and a change copies those that it concerns.
+    pub super_tiles: BTreeMap<SuperTileId, Arc<SuperTileDescriptor>>,
     /// Per-stripe MVCC vector, compaction generation, and folded LSN records (`vec/`).
     pub stripe_vectors: BTreeMap<SubjectStripeId, StripeVectorRecord>,
     /// Co-partitioned `.wtl.ann` window annotation references (`ann/`).
@@ -50,6 +52,13 @@ fn super_tiles_of(window: WindowId) -> std::ops::RangeInclusive<SuperTileId> {
         stripe_group,
     };
     id(0)..=id(u32::MAX)
+}
+
+fn no_tiles(id: SuperTileId) -> Arc<SuperTileDescriptor> {
+    Arc::new(SuperTileDescriptor {
+        id,
+        stripes: BTreeMap::new(),
+    })
 }
 
 /// Tracks which KV partition buckets/keys were mutated since the last committed snapshot.
@@ -145,19 +154,7 @@ impl CatalogPartitions {
             return;
         };
         let local = subject.local_id();
-        if karyotype == SexKaryotype::Unknown {
-            if let Some(block) = self.karyotypes.get_mut(&stripe) {
-                if block.get(local) != karyotype {
-                    Arc::make_mut(block).set(local, karyotype);
-                }
-                if block.is_empty() {
-                    self.karyotypes.remove(&stripe);
-                }
-            }
-        } else {
-            let block = self.karyotypes.entry(stripe).or_default();
-            Arc::make_mut(block).set(local, karyotype);
-        }
+        self.karyotypes.set(stripe, local, karyotype);
         dirty.subj_stripes.insert(stripe);
         dirty.touched_stripes.insert(stripe);
     }
@@ -168,20 +165,26 @@ impl CatalogPartitions {
     }
 
     /// Looks up `subject`'s karyotype (`Unknown` if unset or scrubbed).
-    #[must_use]
-    pub fn karyotype(&self, subject: GlobalSubjectId) -> SexKaryotype {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the page with it cannot be read.
+    pub fn karyotype(&self, subject: GlobalSubjectId) -> Result<SexKaryotype, CoreError> {
         let Ok(stripe) = subject.stripe_id() else {
-            return SexKaryotype::Unknown;
+            return Ok(SexKaryotype::Unknown);
         };
-        self.karyotypes
-            .get(&stripe)
-            .map_or(SexKaryotype::Unknown, |b| b.get(subject.local_id()))
+        let block = self.karyotypes.get(stripe)?;
+        Ok(block.map_or(SexKaryotype::Unknown, |b| b.get(subject.local_id())))
     }
 
     /// Non-`Unknown` karyotype assignments in `stripe`.
-    #[must_use]
-    pub fn stripe_karyotypes(&self, stripe: SubjectStripeId) -> Option<&KaryotypeBlock> {
-        self.karyotypes.get(&stripe).map(Arc::as_ref)
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the page with them cannot be read.
+    pub fn stripe_karyotypes(
+        &self,
+        stripe: SubjectStripeId,
+    ) -> Result<Option<&KaryotypeBlock>, CoreError> {
+        self.karyotypes.get(stripe)
     }
 
     /// Fails if a page that is read on demand could not be read when it was needed. Answers since then
@@ -190,6 +193,7 @@ impl CatalogPartitions {
     /// # Errors
     /// Returns [`CoreError::Storage`] then.
     pub fn ensure_read(&self) -> Result<(), CoreError> {
+        self.karyotypes.ensure_read()?;
         self.callsets.ensure_read()?;
         self.blob_packs.ensure_read()
     }
@@ -236,10 +240,10 @@ impl CatalogPartitions {
         dirty: &mut DirtyPartitions,
     ) {
         self.clear_window_summary(window, dirty);
-        let first = self
-            .super_tiles
-            .range_mut(super_tiles_of(window))
-            .find_map(|(&id, tile)| Some((id, tile.stripes.values_mut().next()?)));
+        let mut tiles = self.super_tiles.range_mut(super_tiles_of(window));
+        let first = tiles.find(|(_, tile)| !tile.stripes.is_empty());
+        let first = first
+            .and_then(|(&id, tile)| Some((id, Arc::make_mut(tile).stripes.values_mut().next()?)));
         if let Some((id, tile)) = first {
             tile.window_summary = Some(summary);
             let page = WindowPageId::of_tile(window, tile.stripe);
@@ -253,7 +257,10 @@ impl CatalogPartitions {
     pub(crate) fn clear_window_summary(&mut self, window: WindowId, dirty: &mut DirtyPartitions) {
         dirty.cleared_summaries.insert(window);
         for (&id, tile) in self.super_tiles.range_mut(super_tiles_of(window)) {
-            for sref in tile.stripes.values_mut() {
+            if tile.stripes.values().all(|t| t.window_summary.is_none()) {
+                continue;
+            }
+            for sref in Arc::make_mut(tile).stripes.values_mut() {
                 if sref.window_summary.take().is_some() {
                     let page = WindowPageId::of_tile(window, sref.stripe);
                     dirty.tile_pages.insert(page);
@@ -310,14 +317,12 @@ impl CatalogPartitions {
                 let tile = self
                     .super_tiles
                     .entry(tile_id)
-                    .or_insert_with(|| SuperTileDescriptor {
-                        id: tile_id,
-                        stripes: BTreeMap::new(),
-                    });
-                tile.stripes.insert(off, r);
+                    .or_insert_with(|| no_tiles(tile_id));
+                Arc::make_mut(tile).stripes.insert(off, r);
             }
             None => {
                 if let Some(tile) = self.super_tiles.get_mut(&tile_id) {
+                    let tile = Arc::make_mut(tile);
                     tile.stripes.remove(&off);
                     if tile.stripes.is_empty() {
                         self.super_tiles.remove(&tile_id);

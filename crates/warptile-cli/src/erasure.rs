@@ -221,7 +221,7 @@ impl PendingErasure {
         });
         if let Some(new) = self.replacement.take() {
             if engine.callset(new.callset).is_some() {
-                let karyotype = engine.subject_karyotype(new.subject);
+                let karyotype = engine.subject_karyotype(new.subject)?;
                 meta.register_sample(new.subject.0, &new.sample_name, karyotype)?;
             } else {
                 self.alleles.extend(new.added);

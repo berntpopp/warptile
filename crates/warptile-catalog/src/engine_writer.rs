@@ -254,8 +254,7 @@ impl WarptileEngine {
         if active.is_empty() {
             self.flush().await?;
         } else {
-            self.compact_stripes_batch(&active, crate::CompactionOptions { force: true })
-                .await?;
+            self.fold_log(&active).await?;
         }
         Ok(())
     }
