@@ -32,6 +32,38 @@ impl ClassCounts {
     }
 }
 
+/// Alleles of the subjects of one group that have a genotype.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AlleleTally {
+    /// Copies of the allele.
+    pub ac: u32,
+    /// Copies of the locus, with those of `*`.
+    pub an: u32,
+    /// Subjects without, with one, and with two copies, as [`crate::SiteCounts::hwe`].
+    pub hwe: [u32; 3],
+}
+
+impl AlleleTally {
+    pub(crate) fn add(&mut self, more: Self) {
+        self.ac = self.ac.saturating_add(more.ac);
+        self.an = self.an.saturating_add(more.an);
+        for (n, more) in self.hwe.iter_mut().zip(more.hwe) {
+            *n = n.saturating_add(more);
+        }
+    }
+
+    /// Where all subjects have two copies and a genotype.
+    pub(crate) fn of_called(counts: &ClassCounts) -> Self {
+        let [het, hom] = [counts.het, counts.hom].map(|c| c.iter().sum::<u32>());
+        let all = counts.noncarrier.saturating_add(het).saturating_add(hom);
+        Self {
+            ac: het.saturating_add(hom.saturating_mul(2)),
+            an: all.saturating_mul(2),
+            hwe: [counts.noncarrier, het, hom],
+        }
+    }
+}
+
 fn count(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -162,6 +194,41 @@ impl Members {
                 add(|c| &mut c.hom[0], hom & !pass);
                 add(|c| &mut c.hom[1], hom & pass);
             }
+        }
+        out
+    }
+
+    /// Alleles at the position and allele of `scan`, among the subjects of `among` if given.
+    pub(crate) fn alleles_in_scan(
+        &self,
+        scan: &StripeScan<'_>,
+        among: Option<&[u64]>,
+    ) -> AlleleTally {
+        let (state, dose) = (&scan.state, &scan.dose);
+        let hap = if state.has_hap {
+            state.hap.as_words()
+        } else {
+            &[]
+        };
+        let planes = [
+            dose.one.as_words(),
+            dose.two.as_words(),
+            state.dip.as_words(),
+            state.hwe.as_words(),
+            hap,
+        ];
+        let planes = planes.map(|plane| self.part(plane));
+        let among = among.map(|mask| self.part(mask));
+        let mut out = AlleleTally::default();
+        for (nth, group) in self.words.iter().enumerate() {
+            let group = group & among.map_or(u64::MAX, |mask| word(mask, nth));
+            let [one, two, dip, hwe, hap] = planes.map(|plane| group & word(plane, nth));
+            let [het, hom] = [one, two].map(|dose| (hwe & dose).count_ones());
+            out.add(AlleleTally {
+                ac: one.count_ones() + 2 * two.count_ones(),
+                an: hap.count_ones() + 2 * dip.count_ones(),
+                hwe: [hwe.count_ones() - het - hom, het, hom],
+            });
         }
         out
     }

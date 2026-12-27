@@ -22,7 +22,8 @@ use warptile_catalog::kv::CatalogKvStore;
 use warptile_catalog::{
     BulkCallsetMeta, BulkCapsulePayload, CallsetStatus, CompactionOptions, ConsequenceClass,
     ConsequenceSet, EngineConfig, Fact, InMemoryCatalogKv, KvValue, KvVersion, ManifestManager,
-    ManifestSnapshot, ObjectStoreCatalogKv, QueryPolicy, WarptileEngine, derive_callset_facts,
+    ManifestSnapshot, ObjectStoreCatalogKv, PackLimits, QueryPolicy, WarptileEngine,
+    derive_callset_facts,
 };
 use warptile_core::{
     AssayScope, CallabilityBand, CallsetId, CatalogEpochId, ContigId, ContigPloidyKind, CoreError,
@@ -125,11 +126,23 @@ async fn second_durable_writer_fences_the_first_and_loses_nothing() {
     assert!(r.callset(CallsetId(3)).is_none());
 }
 
+/// An engine whose bulk imports store each window in an object of its own, and at once.
+async fn uploading_each_window(dir: &std::path::Path) -> WarptileEngine {
+    let config = EngineConfig {
+        pack_limits: PackLimits {
+            object_bytes: 1,
+            ..PackLimits::default()
+        },
+        ..cfg(false)
+    };
+    WarptileEngine::open_local(dir, config).await.unwrap()
+}
+
 #[tokio::test]
 async fn gc_spares_another_writers_bulk_load_in_progress() {
     let dir = TempDir::new().unwrap();
     let a = open(dir.path(), false).await;
-    let mut b = open(dir.path(), false).await;
+    let mut b = uploading_each_window(dir.path()).await;
     let s = sub(2, subj(1, 1));
     let mut chunk: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>> = BTreeMap::new();
     for (w, f) in derive_callset_facts(&s, 0).unwrap() {
@@ -154,7 +167,7 @@ async fn gc_spares_another_writers_bulk_load_in_progress() {
 
     // Even a collector without any grace period cannot make a commit reference deleted objects.
     let dir = TempDir::new().unwrap();
-    let mut b = open(dir.path(), false).await;
+    let mut b = uploading_each_window(dir.path()).await;
     let config = EngineConfig {
         gc_grace: Duration::ZERO,
         ..cfg(false)
@@ -461,4 +474,41 @@ async fn folded_wal_segments_are_deleted_after_flush() {
     e.compact_stripe(SubjectStripeId(0), FORCE).await.unwrap();
     assert_eq!(std::fs::read_dir(&wal).unwrap().count(), 0);
     assert_eq!(ac(&open(dir.path(), true).await), 10);
+}
+
+/// The pages of a commit have the karyotypes. The log does not repeat them for every later command.
+#[tokio::test]
+async fn committed_karyotypes_are_not_logged_as_well() {
+    for (durable, with_callset) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = TempDir::new().unwrap();
+        let mut e = open(dir.path(), durable).await;
+        let people = |n: u16| (0..n).map(|i| subj(u32::from(i % 2), i));
+        for subject in people(500) {
+            e.register_subject_karyotype(subject, SexKaryotype::XY)
+                .unwrap();
+        }
+        e.flush().await.unwrap();
+        assert_eq!(e.current_snapshot().wal_segments, []);
+        for subject in people(9) {
+            e.register_subject_karyotype(subject, SexKaryotype::XX)
+                .unwrap();
+        }
+        if with_callset {
+            // With durable logs this writes a segment first, which has the karyotypes too.
+            e.ingest_callset(sub(1, subj(0, 0))).await.unwrap();
+        }
+        e.flush().await.unwrap();
+        assert_eq!(e.current_snapshot().wal_segments.is_empty(), !with_callset);
+        drop(e);
+        let e = open(dir.path(), durable).await;
+        for (subject, n) in people(500).zip(0..) {
+            let expected = if n < 9 {
+                SexKaryotype::XX
+            } else {
+                SexKaryotype::XY
+            };
+            assert_eq!(e.subject_karyotype(subject), expected);
+        }
+        assert_eq!(ac(&e), u64::from(with_callset));
+    }
 }

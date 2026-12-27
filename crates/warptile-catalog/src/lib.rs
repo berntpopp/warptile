@@ -9,6 +9,7 @@ mod analytics_allele_test;
 mod analytics_batch;
 mod analytics_blocks;
 mod analytics_case_control;
+mod analytics_columns;
 mod analytics_covariates;
 mod analytics_dense;
 mod analytics_depth;
@@ -25,6 +26,8 @@ mod analytics_kinship;
 mod analytics_kinship_tile;
 mod analytics_linalg;
 mod analytics_loco;
+mod analytics_loco_memory;
+mod analytics_loco_sites;
 mod analytics_matmul;
 mod analytics_null;
 mod analytics_planes;
@@ -32,6 +35,7 @@ mod analytics_projection;
 mod analytics_quadratic;
 mod analytics_relatives;
 mod analytics_ridge;
+mod analytics_ridge_combine;
 mod analytics_screen;
 mod analytics_sex;
 mod analytics_sites;
@@ -39,9 +43,11 @@ mod analytics_stats;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
+mod call_filter;
 mod callset_page;
 mod callset_stored;
 mod callset_table;
+mod carriers;
 mod catalog_meta;
 mod columns;
 mod commit_guard;
@@ -63,6 +69,7 @@ mod engine_gc;
 mod engine_ops;
 mod engine_rebase;
 mod engine_recover;
+mod engine_repack;
 mod engine_replay;
 mod engine_rewrite;
 mod engine_scrub;
@@ -93,6 +100,9 @@ pub mod memwal;
 mod memwal_fast_entry;
 mod memwal_segment;
 pub mod model;
+mod pack_files;
+mod pack_table;
+mod packed;
 mod partition_pointers;
 pub mod partitions;
 pub mod query;
@@ -116,17 +126,22 @@ mod stored_facts;
 mod subject_facts;
 mod tile_assembled;
 mod tile_aux;
+mod tile_bucket;
 pub mod tile_cache;
 mod tile_calls;
 pub mod tile_codec;
 mod tile_extract;
 mod tile_fetch;
+mod tile_pages;
 pub mod tile_parts;
 mod tile_range_cache;
 mod tile_range_query;
+mod tile_read_ahead;
+mod tile_writer;
 mod uncompacted_counts;
 mod window_summary;
 mod window_summary_add;
+mod window_summary_change;
 mod window_summary_extend;
 mod window_summary_inputs;
 mod window_summary_stripes;
@@ -142,6 +157,7 @@ pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
 };
 pub use analytics_group_condition::{AlleleGenotype, GenotypeCondition, GroupVerdict};
+pub use analytics_group_members::AlleleTally;
 pub use analytics_group_reads::{KnownReads, KnownReadsByAllele, OpenSubjects};
 pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest, OpenGenotype};
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
@@ -154,9 +170,11 @@ pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
 };
+pub use call_filter::{CallFilter, RejectedCalls, UndecidedCall};
 pub use callset_table::{CallsetRange, CallsetTable};
+pub use carriers::{Carrier, CarrierPlanes, Carriers};
 pub use catalog_meta::CatalogMetaChange;
-pub use columns::{CallColumn, Carrier, ColumnarWindow};
+pub use columns::{CallColumn, ColumnarWindow, SharedFact};
 pub use commit_guard::{CommitGuard, Guarded};
 pub use compactor::{
     CompactionDecision, CompactionOptions, PlaneChange, StripeCompactionInput,
@@ -206,6 +224,8 @@ pub use model::{
     ConsequenceClass, ConsequenceSet, EngineSummary, IngestReceipt, LocusQuery, LocusQueryResult,
     PairwiseConcordance, PlaneEntry, PloidyInterval, SomaticHit, WitnessHit,
 };
+pub use pack_table::PackTable;
+pub use packed::{PackLimits, read_stored};
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
 pub use query_carriers::{AlleleCarrier, CarriedAllele, CarriedCopies, CarrierRequest};

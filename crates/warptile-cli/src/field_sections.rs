@@ -431,7 +431,7 @@ fn groups(contents: &Contents<'_>) -> Vec<Section> {
 
 fn attributes(contents: &Contents<'_>) -> Vec<Section> {
     let samples = &contents.meta.samples;
-    let names = contents.meta.attribute_names();
+    let names = contents.meta.samples.attribute_names();
     let mut fields: Vec<Field> = names.into_iter().map(|n| attribute(n, samples)).collect();
     if samples.values().any(|s| s.attribute(SEX).is_some()) {
         let mut sex = attribute(SEX, samples);

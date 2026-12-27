@@ -8,6 +8,9 @@ use warptile_catalog::{BlobPackReader, WalRecord};
 use warptile_core::{GlobalSubjectId, PackSlot};
 use warptile_stripe::SuperTile;
 
+#[path = "../../../warptile-core/tests/support/pieces.rs"]
+pub mod pieces;
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -79,7 +82,7 @@ pub fn assert_erased(
     assert_ne!(objects.len(), 0, "nothing to search");
     let capsule = super::durability::capsule(id);
     let registration = format!("\"callset_id\":{id},\"subject\":{}", subject.0);
-    let own_tiles = format!("s{:010}_", subject.stripe_id().unwrap().0);
+    let own_stripe = subject.stripe_id().unwrap();
     let local = u32::from(subject.local_id().0);
     for (name, raw) in objects {
         for bytes in bodies(name, raw) {
@@ -105,10 +108,13 @@ pub fn assert_erased(
                 );
             }
         }
-        if has_suffix(name, ".wtl") && name.contains(&own_tiles) {
-            for section in SuperTile::decode_wire(raw).unwrap().sections() {
+        for (name, raw) in pieces::pieces_of(name, raw) {
+            if !has_suffix(&name, ".wtl") {
+                continue;
+            }
+            for section in SuperTile::decode_wire(&raw).unwrap().sections() {
                 let active = section.callability.active().contains(local);
-                assert!(!active, "active in {name}");
+                assert!(!active || section.stripe != own_stripe, "active in {name}");
             }
         }
     }

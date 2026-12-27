@@ -95,7 +95,7 @@ fn merging_two_cohorts_keeps_each_to_its_own_sites() {
 fn exact_bands_of_others_do_not_extend_runs() {
     let combined = combine_bands(
         vec![run(2, 15, 20)],
-        &[run(1, 10, 31)],
+        (&[run(1, 10, 31)], &[]),
         &Bitmap::of(&[10, 30]),
     );
     let coverage = combined.coverage.unwrap();

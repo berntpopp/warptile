@@ -4,6 +4,7 @@ use super::{
     CoreError, EngineConfig, ManifestManager, OPEN_ATTEMPTS, StoreUri, WarptileEngine, WriterState,
     load_existing,
 };
+use crate::partition_pointers::WindowPageId;
 use warptile_core::WindowId;
 
 impl WarptileEngine {
@@ -25,8 +26,19 @@ impl WarptileEngine {
             let seq = snapshot.seq;
             snapshot.partitions.tile.retain(|id, _| id.window == window);
             snapshot.partitions.ann.retain(|id, _| *id == window);
+            let has_window = |page: &WindowPageId| page.has_window(window);
+            snapshot.partitions.tiles.retain(|id, _| has_window(id));
+            snapshot
+                .partitions
+                .annotations
+                .retain(|id, _| has_window(id));
             match Self::load_query_state(&store, &manifests, snapshot).await {
-                Ok(state) => {
+                Ok(mut state) => {
+                    // The pages have neighbouring windows too.
+                    for parts in [&mut state.partitions, &mut state.committed_partitions] {
+                        parts.super_tiles.retain(|id, _| id.window == window);
+                        parts.annotations.retain(|id, _| *id == window);
+                    }
                     let writer = WriterState::new()?;
                     return Ok(Self::from_state(store, manifests, writer, config, state));
                 }

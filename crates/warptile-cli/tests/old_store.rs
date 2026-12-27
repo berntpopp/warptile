@@ -4,6 +4,9 @@
 //! wrote it with `init --plaintext` and `ingest --plaintext --bulk-load --subject-id 1
 //! --callset-id 1` from `chr1:100 A>G` (`GT:GQ:DP` `0/1:50:30`, `0/0:10:8`, `0/0:50:30`) and
 //! `chr1:200 C>T` (`GT` `0/1`, `0/0`, `0/0`) of alice, bob and carol.
+//!
+//! Commit `0857bac` wrote `fixtures/store_0857bac.json` in the same way from [`FOUR_WINDOWS`]. It is
+//! the last one that made files for each window.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
@@ -16,11 +19,14 @@ use common::{HEADER, Store};
 use serde_json::Value;
 
 fn old_store() -> Store {
+    store_of(include_str!("fixtures/store_9c19180.json"))
+}
+
+fn store_of(fixture: &str) -> Store {
     let store = Store::init(&["--plaintext"]);
     let root = store.path("store");
     fs::remove_dir_all(&root).unwrap();
-    let files: BTreeMap<String, String> =
-        serde_json::from_str(include_str!("fixtures/store_9c19180.json")).unwrap();
+    let files: BTreeMap<String, String> = serde_json::from_str(fixture).unwrap();
     for (name, hex) in files {
         let path = Path::new(&root).join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -192,4 +198,85 @@ fn an_old_store_gets_compact_records_when_it_changes() {
     for (name, bytes) in common::contents_below(Path::new(&root)) {
         assert!(!bytes.windows(3).any(|w| w == b"bob"), "{name}");
     }
+}
+
+/// Windows of the four sites, and the genotypes of alice, bob and carol.
+const FOUR_WINDOWS: [(u32, [&str; 3]); 4] = [
+    (0, ["0/1", "0/0", "1/1"]),
+    (1, ["0/0", "0|1", "0/0"]),
+    (300, ["./.", "0/1", "0/0"]),
+    (301, ["1/1", "0/0", "0/1"]),
+];
+
+/// Reads the counts and the genotypes of a store.
+fn everything(store: &Store) -> [String; 2] {
+    let [table, export] = ["rows.tsv", "out.vcf"].map(|name| store.path(name));
+    store.run("query", &["--mode", "summary", "--out", &table]);
+    store.run("export", &["--format", "vcf", "--output", &export]);
+    [table, export].map(|path| fs::read_to_string(path).unwrap())
+}
+
+/// The first change moves the catalog of a store with files per window to pages of many windows. Tiles
+/// stay where they are until they change.
+#[test]
+fn a_store_with_files_per_window_gets_packed_objects() {
+    let vcf = |names: &str, dave: bool| {
+        let mut text =
+            format!("{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{names}\n");
+        for (window, calls) in FOUR_WINDOWS {
+            let pos = window * 65_536 + 100;
+            let calls = calls.iter().zip([":50:30", ":40:20", ":45:25"]);
+            let calls = calls.map(|(gt, rest)| format!("\t{gt}{rest}"));
+            let calls = if dave {
+                "\t0/1:33:21".to_owned()
+            } else {
+                calls.collect()
+            };
+            if !dave || window == 300 {
+                let site = format!("chr1\t{pos}\t.\tA\tG\t50\tPASS\t.\tGT:GQ:DP{calls}\n");
+                text.push_str(&site);
+            }
+        }
+        text
+    };
+    let store = store_of(include_str!("fixtures/store_0857bac.json"));
+    let fresh = Store::init(&["--plaintext"]);
+    let all = fresh.write("all.vcf", &vcf("alice\tbob\tcarol", false));
+    let ids = ["--subject-id", "1", "--callset-id", "1", "--bulk-load"];
+    fresh.run("ingest", &[&["--input", all.as_str()][..], &ids].concat());
+    let before = everything(&fresh);
+    assert_eq!(everything(&store), before);
+
+    let ids = ["--subject-id", "4", "--callset-id", "4", "--bulk-load"];
+    let dave = fresh.write("dave.vcf", &vcf("dave", true));
+    let add = [&["--input", dave.as_str()][..], &ids].concat();
+    fresh.run("ingest", &add);
+    let after = everything(&fresh);
+    assert_ne!(after, before);
+    for point in 1.. {
+        let copy = store.duplicate();
+        let finished = !copy.crash("ingest", &add, point);
+        let found = everything(&copy);
+        assert!(found == before || found == after, "point {point}");
+        if finished {
+            assert_eq!(found, after);
+            break;
+        }
+    }
+
+    store.run("ingest", &add);
+    let names = |extension: &str| {
+        let files = common::files_below(Path::new(&store.path("store/data"))).into_keys();
+        files.filter(|name| name.ends_with(extension)).count()
+    };
+    assert_eq!((names(".wtl"), names(".wtls")), (3, 1));
+    for store in [&store, &fresh] {
+        store.run("delete", &["--shred-subject", "2"]);
+        store.run("compact", &["--force"]);
+    }
+    assert_eq!(everything(&store), everything(&fresh));
+    assert_eq!(
+        (names(".wtl"), names(".wtl.col"), names(".wsum")),
+        (0, 0, 0)
+    );
 }

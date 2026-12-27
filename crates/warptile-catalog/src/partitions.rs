@@ -2,14 +2,14 @@
 //! and content-addressed copy-on-write persistence over [`crate::kv::CatalogKvStore`].
 
 #[path = "partitions_io.rs"]
-mod partitions_io;
+pub(crate) mod partitions_io;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use smallvec::SmallVec;
 use warptile_core::{
-    BlobPackId, CallsetId, GlobalSubjectId, SexKaryotype, SubjectStripeId, SuperTileId, WindowId,
+    CallsetId, CoreError, GlobalSubjectId, SexKaryotype, SubjectStripeId, SuperTileId, WindowId,
 };
 
 use crate::blob_pack::BlobPackDescriptor;
@@ -21,6 +21,8 @@ use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, INGEST_RULES_VERSION, ManifestCounts, StripeStateRef,
     StripeVectorRecord, SuperTileDescriptor, WindowSummaryRef,
 };
+use crate::pack_table::{PackTable, bucket_of};
+use crate::tile_pages::WindowPageId;
 
 /// Bucket shift for `pack/` `.blob` pack partition pages (`256` packs per bucket).
 pub const PACK_BUCKET_SHIFT: u32 = 8;
@@ -33,7 +35,7 @@ pub struct CatalogPartitions {
     /// Per-stripe non-`Unknown` subject sex karyotypes (`subj/`).
     pub karyotypes: BTreeMap<SubjectStripeId, Arc<KaryotypeBlock>>,
     /// Sealed `.blob` pack descriptors (`pack/`).
-    pub blob_packs: BTreeMap<BlobPackId, BlobPackDescriptor>,
+    pub blob_packs: PackTable,
     /// Compacted `.wtl` Super-Tile descriptors (`tile/`).
     pub super_tiles: BTreeMap<SuperTileId, SuperTileDescriptor>,
     /// Per-stripe MVCC vector, compaction generation, and folded LSN records (`vec/`).
@@ -64,12 +66,16 @@ pub struct DirtyPartitions {
     pub pack_buckets: BTreeSet<u64>,
     /// Dirty `tile/` Super-Tiles.
     pub tiles: BTreeSet<SuperTileId>,
+    /// Pages of `tile/` with a dirty tile or summary.
+    pub tile_pages: BTreeSet<WindowPageId>,
     /// Dirty `vec/` stripes.
     pub vec_stripes: BTreeSet<SubjectStripeId>,
     /// Dirty `ann/` windows.
     pub ann_windows: BTreeSet<WindowId>,
     /// Subject stripes logically mutated since the base snapshot (used for CAS conflict rebase).
     pub touched_stripes: BTreeSet<SubjectStripeId>,
+    /// Windows that lost their summary, which any stripe may have kept.
+    pub cleared_summaries: BTreeSet<WindowId>,
 }
 
 impl DirtyPartitions {
@@ -90,7 +96,7 @@ impl CatalogPartitions {
         ManifestCounts {
             active_callsets: callsets.active,
             total_callsets: callsets.total,
-            sealed_packs: count(self.blob_packs.len()),
+            sealed_packs: self.blob_packs.len(),
             stripes: count(self.stripe_vectors.len()),
             super_tiles: count(self.super_tiles.len()),
             annotated_windows: count(self.annotations.len()),
@@ -178,11 +184,20 @@ impl CatalogPartitions {
         self.karyotypes.get(&stripe).map(Arc::as_ref)
     }
 
+    /// Fails if a page that is read on demand could not be read when it was needed. Answers since then
+    /// may lack callsets or packs.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] then.
+    pub fn ensure_read(&self) -> Result<(), CoreError> {
+        self.callsets.ensure_read()?;
+        self.blob_packs.ensure_read()
+    }
+
     /// Registers a sealed `.blob` pack descriptor in `pack/`.
     pub fn insert_pack(&mut self, desc: BlobPackDescriptor, dirty: &mut DirtyPartitions) {
-        let id = desc.pack_id;
-        self.blob_packs.insert(id, desc);
-        dirty.pack_buckets.insert(id.0 >> PACK_BUCKET_SHIFT);
+        dirty.pack_buckets.insert(bucket_of(desc.pack_id));
+        self.blob_packs.insert(desc);
     }
 
     /// Compaction generation of `stripe` (`0` if never compacted).
@@ -227,6 +242,8 @@ impl CatalogPartitions {
             .find_map(|(&id, tile)| Some((id, tile.stripes.values_mut().next()?)));
         if let Some((id, tile)) = first {
             tile.window_summary = Some(summary);
+            let page = WindowPageId::of_tile(window, tile.stripe);
+            dirty.tile_pages.insert(page);
             dirty.tiles.insert(id);
             dirty.touched_stripes.insert(tile.stripe);
         }
@@ -234,9 +251,12 @@ impl CatalogPartitions {
 
     /// Drops the summary of `window`, whose data is changing.
     pub(crate) fn clear_window_summary(&mut self, window: WindowId, dirty: &mut DirtyPartitions) {
+        dirty.cleared_summaries.insert(window);
         for (&id, tile) in self.super_tiles.range_mut(super_tiles_of(window)) {
             for sref in tile.stripes.values_mut() {
                 if sref.window_summary.take().is_some() {
+                    let page = WindowPageId::of_tile(window, sref.stripe);
+                    dirty.tile_pages.insert(page);
                     dirty.tiles.insert(id);
                 }
             }
@@ -306,6 +326,8 @@ impl CatalogPartitions {
             }
         }
         dirty.tiles.insert(tile_id);
+        let page = WindowPageId::of_tile(window, stripe);
+        dirty.tile_pages.insert(page);
         dirty.touched_stripes.insert(stripe);
     }
 }

@@ -182,7 +182,7 @@ impl BulkWindowIngestSession {
             Stored::Nothing => {
                 let encoded = match added {
                     Added::Columns(columns) => {
-                        let tile = assemble_columnar_tile(window, stripe, columns, opts.skip_aux)?;
+                        let tile = assemble_columnar_tile(window, stripe, &columns, opts.skip_aux)?;
                         Some(tile.encode(generation)?)
                     }
                     Added::Facts(facts) => {
@@ -263,6 +263,10 @@ impl BulkWindowIngestSession {
                 bytes = bytes.saturating_add(tile.map_or(0, StripeStateRef::tile_bytes));
                 group.push(next);
             }
+            if group.iter().any(|w| self.waits(w.stripe, w.window)) {
+                // A window that comes again is united with its staged tile, which must be there to read.
+                self.place_tiles().await?;
+            }
             let started = Instant::now();
             let session = &*self;
             let outcomes: Vec<(SubjectStripeId, WindowId, Outcome)> = group
@@ -279,12 +283,10 @@ impl BulkWindowIngestSession {
             for (stripe, window, outcome) in outcomes {
                 match outcome {
                     Outcome::Replaced(tile) => {
-                        let (generation, folded_lsn) = self.meta_of(stripe)?;
-                        done.push((stripe, window, generation, folded_lsn, tile));
+                        done.push((stripe, window, tile));
                     }
                     Outcome::Added(kept, tile) => {
-                        let (generation, folded_lsn) = self.meta_of(stripe)?;
-                        done.push((stripe, window, generation, folded_lsn, Some(tile)));
+                        done.push((stripe, window, Some(tile)));
                         after.insert((stripe, window), kept);
                     }
                     Outcome::Unchanged => {}
@@ -295,7 +297,7 @@ impl BulkWindowIngestSession {
                 }
             }
             self.report.fact_and_compact_ms += started.elapsed().as_secs_f64() * 1000.0;
-            count = count.saturating_add(self.upload_compacted(&engine.store, done).await?);
+            count = count.saturating_add(self.upload_compacted(engine, done).await?);
             for ((stripe, window), kept) in after {
                 self.keep_parts(engine, stripe, window, kept)?;
             }
@@ -308,17 +310,17 @@ impl BulkWindowIngestSession {
                 let done = few
                     .into_par_iter()
                     .map(|(stripe, window, added)| {
-                        let (generation, folded_lsn) = session.meta_of(stripe)?;
+                        let (generation, _) = session.meta_of(stripe)?;
                         let base = session.stored_facts(engine, stripe, window)?;
                         let vector = session.vector_of(stripe)?;
                         let out = compact_window_direct_facts(
                             stripe, window, generation, base, added, vector, opts,
                         )?;
-                        Ok((stripe, window, generation, folded_lsn, out.encoded))
+                        Ok((stripe, window, out.encoded))
                     })
                     .collect::<Result<Vec<CompactedWin>, CoreError>>()?;
                 self.report.fact_and_compact_ms += started.elapsed().as_secs_f64() * 1000.0;
-                count = count.saturating_add(self.upload_compacted(&engine.store, done).await?);
+                count = count.saturating_add(self.upload_compacted(engine, done).await?);
             }
         }
         Ok(count)
@@ -395,7 +397,7 @@ fn assemble(
 ) -> Result<(AssembledTile, Added), CoreError> {
     match added {
         Added::Columns(columns) => {
-            let tile = assemble_columnar_tile(window, stripe, columns.clone(), opts.skip_aux)?;
+            let tile = assemble_columnar_tile(window, stripe, &columns, opts.skip_aux)?;
             Ok((tile, Added::Columns(columns)))
         }
         Added::Facts(mut facts) => {

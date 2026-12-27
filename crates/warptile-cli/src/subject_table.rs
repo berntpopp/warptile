@@ -1,16 +1,15 @@
 //! Tables with one row per sample: traits, covariates and sample attributes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use warptile_core::{CoreError, GlobalSubjectId, SexKaryotype};
 
+use crate::sample_lookup::{NUMERIC_ID_PREFIX, SampleLookup};
 use crate::store_meta::StoreMeta;
 
 /// Rows quoted in a message about unmatched input.
 const LISTED_ROWS: usize = 20;
-/// Prefix that marks a numeric subject identifier, as opposed to a sample name.
-const NUMERIC_ID_PREFIX: &str = "id:";
 /// Values of a category above which it is probably a list of names.
 const MAX_LEVELS: usize = 50;
 /// Column of the karyotype given at ingest: 1 for `XY` and 2 for `XX`, as in PLINK files.
@@ -92,7 +91,8 @@ impl TableKind<'_> {
 }
 
 impl<'a> SubjectTable<'a> {
-    /// Reads `text`: one row per sample, the sample first and then one column per value.
+    /// Reads `text`: one row per sample, the sample first and then one column per value. `subjects`
+    /// are in ascending order.
     ///
     /// Samples are looked up by name; `id:<number>` selects a subject by its numeric identifier.
     /// `NA`, `nan`, `.` and empty cells are missing values, as is a subject without a row.
@@ -103,20 +103,17 @@ impl<'a> SubjectTable<'a> {
     pub fn read(
         text: &'a str,
         subjects: &[GlobalSubjectId],
-        meta: &StoreMeta,
-        kind: TableKind<'_>,
-    ) -> Result<Self, CoreError> {
-        Self::parse(text, subjects, &SampleLookup::new(meta, subjects), kind)
-    }
-
-    fn parse(
-        text: &'a str,
-        subjects: &[GlobalSubjectId],
         samples: &SampleLookup<'_>,
         kind: TableKind<'_>,
     ) -> Result<Self, CoreError> {
-        let positions: HashMap<GlobalSubjectId, usize> =
-            subjects.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+        // Most tables have the subjects in their order.
+        let mut next = 0_usize;
+        let mut position = |subject: GlobalSubjectId| {
+            let found = Some(next).filter(|i| subjects.get(*i) == Some(&subject));
+            let found = found.or_else(|| subjects.binary_search(&subject).ok());
+            next = found.map_or(next, |i| i.saturating_add(1));
+            found
+        };
         let label = kind.label();
         let mut out = Self {
             label,
@@ -129,7 +126,7 @@ impl<'a> SubjectTable<'a> {
         };
         let mut width = 0_usize;
         let mut chosen: Vec<usize> = Vec::new();
-        let mut seen: HashSet<GlobalSubjectId> = HashSet::new();
+        let mut others: HashSet<GlobalSubjectId> = HashSet::new();
         let mut unknown: Vec<String> = Vec::new();
         for (i, raw_line) in text.lines().enumerate() {
             let line_no = i.saturating_add(1);
@@ -174,16 +171,18 @@ impl<'a> SubjectTable<'a> {
                 unknown.push(format!("{sample:?} (line {line_no})"));
                 continue;
             };
-            if !seen.insert(subject) {
+            let idx = position(subject);
+            let is_new = match idx.and_then(|idx| out.listed.get_mut(idx)) {
+                Some(listed) => !std::mem::replace(listed, true),
+                None => others.insert(subject),
+            };
+            if !is_new {
                 return Err(bad(format!("sample {sample:?} occurs more than once")));
             }
-            let Some(&idx) = positions.get(&subject) else {
+            let Some(idx) = idx else {
                 out.others = out.others.saturating_add(1);
                 continue;
             };
-            if let Some(listed) = out.listed.get_mut(idx) {
-                *listed = true;
-            }
             out.matched_subjects = out.matched_subjects.saturating_add(1);
             for (column, &c) in out.cells.iter_mut().zip(&chosen) {
                 if let (Some(slot), Some(&value)) = (column.get_mut(idx), values.get(c)) {
@@ -212,10 +211,10 @@ impl<'a> SubjectTable<'a> {
                 let what = format!("sample table: {name:?} is named more than once");
                 return Err(CoreError::Codec(what));
             }
-            let cell = |s: &GlobalSubjectId| meta.samples.get(&s.0)?.attribute(name);
+            let cell = |s: &GlobalSubjectId| meta.samples.get(s.0)?.attribute(name);
             let column: Vec<Option<&str>> = subjects.iter().map(cell).collect();
             if column.iter().all(Option::is_none) {
-                let known = meta.attribute_names();
+                let known = meta.samples.attribute_names();
                 let known: Vec<&str> = known.into_iter().chain([SEX]).collect();
                 return Err(CoreError::NotFound(format!(
                     "attribute {name:?} of any sample; the sample table has {}. Add columns with \
@@ -406,69 +405,18 @@ pub(crate) fn is_missing(cell: &str) -> bool {
     matches!(cell, "" | ".") || cell.eq_ignore_ascii_case("na") || cell.eq_ignore_ascii_case("nan")
 }
 
-/// Finds subjects by sample name.
-pub struct SampleLookup<'a> {
-    /// `None` marks a name shared by several subjects.
-    by_name: HashMap<&'a str, Option<GlobalSubjectId>>,
-    ids: HashSet<GlobalSubjectId>,
-}
-
-impl<'a> SampleLookup<'a> {
-    pub fn new(meta: &'a StoreMeta, live_subjects: &[GlobalSubjectId]) -> Self {
-        let mut out = Self {
-            by_name: HashMap::with_capacity(meta.samples.len()),
-            ids: live_subjects.iter().copied().collect(),
-        };
-        for entry in meta.samples.values() {
-            let subject = GlobalSubjectId(entry.subject_id);
-            out.ids.insert(subject);
-            out.by_name
-                .entry(entry.sample_name.as_str())
-                .and_modify(|s| *s = None)
-                .or_insert(Some(subject));
-        }
-        out
-    }
-
-    /// Subject for a sample name or `id:<number>`; `None` when the store has no such subject.
-    ///
-    /// # Errors
-    /// Returns a message for a name that several subjects share.
-    pub fn resolve(&self, token: &str) -> Result<Option<GlobalSubjectId>, String> {
-        if let Some(hit) = self.by_name.get(token) {
-            return hit.map(Some).ok_or_else(|| {
-                format!("sample name {token:?} is shared by several subjects; use id:<number>")
-            });
-        }
-        let numeric = token
-            .strip_prefix(NUMERIC_ID_PREFIX)
-            .and_then(|n| n.parse::<u64>().ok())
-            .map(GlobalSubjectId);
-        Ok(numeric.filter(|id| self.ids.contains(id)))
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::sample_table::SampleTable;
 
     /// Subjects 1 and 2 are named "2" and "BOB"; subject 3 has no name; "TWIN" is ambiguous.
-    fn lookup() -> SampleLookup<'static> {
-        SampleLookup {
-            by_name: HashMap::from([
-                ("2", Some(GlobalSubjectId(1))),
-                ("BOB", Some(GlobalSubjectId(2))),
-                ("TWIN", None),
-            ]),
-            ids: [1, 2, 3, 9].map(GlobalSubjectId).into(),
-        }
-    }
-
     const LIVE: [GlobalSubjectId; 3] = [GlobalSubjectId(1), GlobalSubjectId(2), GlobalSubjectId(3)];
 
     fn parse<'a>(text: &'a str, kind: TableKind<'_>) -> Result<SubjectTable<'a>, CoreError> {
-        SubjectTable::parse(text, &LIVE, &lookup(), kind)
+        let table = SampleTable::of(&[(1, "2"), (2, "BOB"), (4, "TWIN"), (5, "TWIN"), (9, "S9")]);
+        SubjectTable::read(text, &LIVE, &SampleLookup::of(&table, &LIVE), kind)
     }
 
     #[test]

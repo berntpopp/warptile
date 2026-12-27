@@ -40,7 +40,7 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
     meta.ensure_samples_loaded()?;
     let modality = args.modality.map(ModalitySlot::from);
     let filter = args.min_depth.map(|depth| {
-        let subjects = meta.samples.keys().map(|s| GlobalSubjectId(*s));
+        let subjects = meta.samples.keys().map(GlobalSubjectId);
         depth_filter(&meta, depth, subjects)
     });
     let evidence = engine.sex_evidence(modality, filter.transpose()?)?;

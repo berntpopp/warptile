@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use warptile_core::CoreError;
 
 use crate::manifest::StripeStateRef;
+use crate::packed::data_id;
 
 /// A further tile of a window and stripe, see [`StripeStateRef::parts`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,18 +151,33 @@ impl StripeStateRef {
         }
     }
 
-    /// Names the data of all parts: other data never has the same name. For a single tile it is its
-    /// object key.
+    /// Names the data of all parts: other data never has the same name, and it does not change when a
+    /// tile moves to another object. For a tile with an object of its own it is the key of that.
     pub(crate) fn data_key(&self) -> Cow<'_, str> {
         if self.parts.is_empty() {
-            return Cow::Borrowed(&self.object_key);
+            return Cow::Borrowed(data_id(&self.object_key));
         }
-        let mut key = self.object_key.clone();
+        let mut key = data_id(&self.object_key).to_owned();
         for part in &self.parts {
             key.push('+');
-            key.push_str(&part.object_key);
+            key.push_str(data_id(&part.object_key));
         }
         Cow::Owned(key)
+    }
+
+    /// Whether the newest tile is stored already.
+    pub(crate) fn is_placed(&self) -> bool {
+        !self.newest().object_key.is_empty()
+    }
+
+    /// Takes over from `stored` where the newest tile and its sidecar are.
+    pub(crate) fn place_newest(&mut self, stored: Self) {
+        let (tile, sidecar) = match self.parts.last_mut() {
+            Some(part) => (&mut part.object_key, &mut part.aux_column_key),
+            None => (&mut self.object_key, &mut self.aux_column_key),
+        };
+        *tile = stored.object_key;
+        *sidecar = stored.aux_column_key;
     }
 
     /// Object keys of all tiles and sidecars.

@@ -5,9 +5,13 @@
 //! - Hom-ref calls that are callable at their own records and nowhere else
 //! - Batch KEK provisioning via `FileEnvelopeKeyring` before streaming encryption
 
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
+
 use std::io::Cursor;
 use std::path::Path;
 
+use pieces::count_with_suffix;
 use tempfile::TempDir;
 use warptile_capsule::{FileEnvelopeKeyring, HeaderTemplateStore, WarpCapsuleReader};
 use warptile_catalog::{EngineConfig, LocusQuery, WarptileEngine};
@@ -18,30 +22,6 @@ use warptile_io::{
     ContigRegistry, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, VcfIngestOptions,
     ingest_vcf_str_collapsing, stream_vcf_reader_bulk_collapsing,
 };
-
-fn count_files_with_suffix(dir: &Path, suffix: &str) -> Result<usize, CoreError> {
-    fn walk(path: &Path, suffix: &str, total: &mut usize) -> Result<(), CoreError> {
-        let entries = std::fs::read_dir(path)
-            .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", path.display())))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| CoreError::Storage(e.to_string()))?;
-            let p = entry.path();
-            if p.is_dir() {
-                walk(&p, suffix, total)?;
-            } else if p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name.ends_with(suffix))
-            {
-                *total = total.saturating_add(1);
-            }
-        }
-        Ok(())
-    }
-    let mut total = 0_usize;
-    walk(dir, suffix, &mut total)?;
-    Ok(total)
-}
 
 const MULTI_WINDOW_COHORT_VCF: &str = "\
 ##fileformat=VCFv4.2
@@ -183,13 +163,13 @@ async fn locus_bcf_and_locus_gt_match_dual_axis_and_omit_blobs_and_aux() -> Resu
     // - ClinicalDual writes `.blob` packs AND `.wtl.col` sidecars.
     // - LocusBcf writes 0 `.blob` packs AND keeps `.wtl.col` sidecars.
     // - LocusGt writes 0 `.blob` packs AND 0 `.wtl.col` sidecars.
-    assert!(count_files_with_suffix(dir_dual.path(), ".blob")? > 0);
-    assert!(count_files_with_suffix(dir_dual.path(), ".wtl.col")? > 0);
-    assert_eq!(count_files_with_suffix(dir_bcf.path(), ".blob")?, 0);
-    assert!(count_files_with_suffix(dir_bcf.path(), ".wtl.col")? > 0);
-    assert_eq!(count_files_with_suffix(dir_gt.path(), ".blob")?, 0);
-    assert_eq!(count_files_with_suffix(dir_gt.path(), ".wtl.col")?, 0);
-    assert!(count_files_with_suffix(dir_gt.path(), ".wtl")? > 0);
+    assert!(count_with_suffix(dir_dual.path(), ".blob") > 0);
+    assert!(count_with_suffix(dir_dual.path(), ".wtl.col") > 0);
+    assert_eq!(count_with_suffix(dir_bcf.path(), ".blob"), 0);
+    assert!(count_with_suffix(dir_bcf.path(), ".wtl.col") > 0);
+    assert_eq!(count_with_suffix(dir_gt.path(), ".blob"), 0);
+    assert_eq!(count_with_suffix(dir_gt.path(), ".wtl.col"), 0);
+    assert!(count_with_suffix(dir_gt.path(), ".wtl") > 0);
 
     // Exact AN, AC, and carrier parity across every site!
     for site in &sites {

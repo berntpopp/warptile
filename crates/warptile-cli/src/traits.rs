@@ -3,16 +3,16 @@
 use serde_json::json;
 use tracing::warn;
 use warptile_catalog::{DepthFilter, GwasCovariates, RelatedPair, RelativesReport, WarptileEngine};
-use warptile_core::{CoreError, ModalitySlot};
+use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_analytics::TraitArgs;
 use crate::cmd_analytics::set;
 use crate::cmd_coverage::depth_filter;
 use crate::relatives_input::{read_keep, read_pairs};
+use crate::sample_lookup::SampleLookup;
+use crate::selection::{Chosen, LeftOut, Tested, choose};
 use crate::store_meta::StoreMeta;
-use crate::subject_table::{
-    Covariate, SampleLookup, SubjectTable, TableKind, is_missing, read_text,
-};
+use crate::subject_table::{Covariate, SubjectTable, TableKind, is_missing, read_text};
 
 /// Excess kurtosis above which a trait gets a warning, that of the Laplace distribution.
 const HEAVY_TAILS: f64 = 3.0;
@@ -27,6 +27,10 @@ pub struct Traits {
     pub covariates: Option<GwasCovariates>,
     /// Pairs of relatives, if they are to be accounted for.
     pub related: Option<Vec<RelatedPair>>,
+    /// The subjects.
+    subjects: Vec<GlobalSubjectId>,
+    /// Whether a subject has all covariates and at least one trait.
+    is_tested: Vec<bool>,
     report: Vec<(&'static str, serde_json::Value)>,
 }
 
@@ -38,23 +42,26 @@ impl Traits {
         self.report.push(("relatives", json!(reports)));
     }
 
-    /// Reads the files that `args` names.
+    /// Reads the files that `args` names. `groups` are those of `--group`.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on unreadable or malformed files.
     pub fn load(
         args: &TraitArgs,
+        groups: &[String],
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
         modality: Option<ModalitySlot>,
     ) -> Result<Self, CoreError> {
         let live_subjects = engine.live_subjects(modality)?;
         meta.ensure_samples_loaded()?;
+        let meta = &*meta;
+        let lookup = SampleLookup::new(meta, &live_subjects);
         let kind = TableKind::Phenotypes;
         let text = args.phenotypes.as_deref().map(|p| read_text(p, kind));
         let text = text.transpose()?;
         let mut table = match &text {
-            Some(text) => SubjectTable::read(text, &live_subjects, meta, kind)?,
+            Some(text) => SubjectTable::read(text, &live_subjects, &lookup, kind)?,
             None => SubjectTable::stored(&args.traits, &live_subjects, meta)?,
         };
         if args.case_control {
@@ -62,36 +69,13 @@ impl Traits {
                 code_words(column);
             }
         }
-        let lookup = SampleLookup::new(meta, &live_subjects);
         let related = args.related.as_deref();
         let related = related.map(|path| read_pairs(path, &lookup, &live_subjects));
         let names = table.names.clone();
         let mut columns = table.numbers()?;
-        if let Some(path) = &args.keep {
-            keep_only(&read_keep(path, &lookup, &live_subjects)?, &mut columns);
-        }
-        if args.case_control {
-            for (name, column) in names.iter().zip(&mut columns) {
-                code_as_zero_and_one(name, column)?;
-            }
-        } else if args.rank_normalize {
-            for column in &mut columns {
-                to_normal_ranks(column);
-            }
-        } else {
-            let heavy = names
-                .iter()
-                .zip(&columns)
-                .filter(|(_, c)| excess_kurtosis(c) > HEAVY_TAILS);
-            let heavy: Vec<&str> = heavy.map(|(name, _)| name.as_str()).collect();
-            if !heavy.is_empty() {
-                warn!(
-                    "extreme values in {}: small p-values of rare alleles will be too small. \
-                     Consider --rank-normalize",
-                    heavy.join(", ")
-                );
-            }
-        }
+        let chosen_people = People::choose(args, groups, engine, meta, &lookup, &live_subjects)?;
+        chosen_people.keep_only(&mut columns);
+        prepare(args, &names, &mut columns)?;
         let model = if args.case_control {
             "logistic"
         } else {
@@ -109,7 +93,7 @@ impl Traits {
         let text = args.covariates.as_deref().map(|p| read_text(p, kind));
         let text = text.transpose()?;
         let table = match (&text, chosen) {
-            (Some(text), _) => Some(SubjectTable::read(text, &live_subjects, meta, kind)?),
+            (Some(text), _) => Some(SubjectTable::read(text, &live_subjects, &lookup, kind)?),
             (None, Some(chosen)) => Some(SubjectTable::stored(chosen, &live_subjects, meta)?),
             (None, None) if args.categorical.is_empty() => None,
             (None, None) => {
@@ -117,6 +101,7 @@ impl Traits {
                 return Err(CoreError::Codec(what.to_owned()));
             }
         };
+        let mut has_all = vec![true; live_subjects.len()];
         let covariates = match table {
             Some(table) => {
                 let found = table.covariates(&args.categorical)?;
@@ -125,8 +110,7 @@ impl Traits {
                 }
                 let subjects = 0..live_subjects.len();
                 let has = |c: &Covariate, s: usize| matches!(c.values.get(s), Some(Some(_)));
-                let has_all: Vec<bool> =
-                    subjects.map(|s| found.iter().all(|c| has(c, s))).collect();
+                has_all = subjects.map(|s| found.iter().all(|c| has(c, s))).collect();
                 if args.case_control {
                     refuse_one_sided(&table, &found, &has_all, &names, &columns)?;
                 }
@@ -139,13 +123,48 @@ impl Traits {
             }
             None => None,
         };
+        let has_trait = |nth: usize| columns.iter().any(|c| matches!(c.get(nth), Some(Some(_))));
+        let has_trait: Vec<bool> = (0..live_subjects.len()).map(has_trait).collect();
+        report.extend(chosen_people.describe(&has_all, &has_trait));
+        let both = has_all.iter().zip(&has_trait);
+        let is_tested = both.map(|(covariates, a_trait)| *covariates && *a_trait);
+        let is_tested = is_tested.collect();
         Ok(Self {
             names,
             columns,
             covariates,
             related: related.transpose()?,
+            subjects: live_subjects,
+            is_tested,
             report,
         })
+    }
+
+    /// The people of the test, for expressions about them.
+    pub fn tested(&self, args: &TraitArgs, technology: Option<ModalitySlot>) -> Tested {
+        let people = self.subjects.iter().zip(&self.is_tested);
+        let people = people.enumerate().filter(|(_, (_, is_tested))| **is_tested);
+        let people: Vec<(usize, GlobalSubjectId)> = people.map(|(i, (s, _))| (i, *s)).collect();
+        let by_status = match self.columns.as_slice() {
+            [status] if args.case_control => {
+                let with = |wanted: f64| {
+                    let is_wanted = |i: usize| {
+                        let status = status.get(i).copied().flatten();
+                        status.is_some_and(|status| status.to_bits() == wanted.to_bits())
+                    };
+                    let people = people.iter().filter(|(i, _)| is_wanted(*i));
+                    people.map(|(_, subject)| *subject).collect()
+                };
+                Some([with(0.0), with(1.0)])
+            }
+            _ => None,
+        };
+        Tested {
+            everyone: people.into_iter().map(|(_, subject)| subject).collect(),
+            by_status,
+            min_depth: args.min_depth,
+            technology,
+        }
     }
 
     /// The filter for `--min-depth`, if there is one.
@@ -199,6 +218,90 @@ impl Traits {
     }
 }
 
+/// Whom `--keep` and `--samples` choose, in the order of the live subjects.
+struct People {
+    kept: Option<Vec<bool>>,
+    by_expression: Option<Chosen>,
+}
+
+impl People {
+    fn choose(
+        args: &TraitArgs,
+        groups: &[String],
+        engine: &WarptileEngine,
+        meta: &StoreMeta,
+        lookup: &SampleLookup<'_>,
+        subjects: &[GlobalSubjectId],
+    ) -> Result<Self, CoreError> {
+        let kept = args.keep.as_deref();
+        let kept = kept.map(|path| read_keep(path, lookup, subjects));
+        let by_expression = args.samples.as_deref();
+        let by_expression = by_expression.map(|text| choose(text, groups, engine, meta, subjects));
+        Ok(Self {
+            kept: kept.transpose()?,
+            by_expression: by_expression.transpose()?,
+        })
+    }
+
+    /// Removes the values of the other subjects.
+    fn keep_only(&self, columns: &mut [Vec<Option<f64>>]) {
+        if let Some(kept) = &self.kept {
+            keep_only(&kept.iter().copied(), columns);
+        }
+        if let Some(chosen) = &self.by_expression {
+            keep_only(&chosen.truths.iter().map(|t| t.is_true()), columns);
+        }
+    }
+
+    /// How many subjects are left out and why, for a status, if there is an expression.
+    fn describe(
+        &self,
+        has_covariates: &[bool],
+        has_trait: &[bool],
+    ) -> Option<(&'static str, serde_json::Value)> {
+        let chosen = self.by_expression.as_ref()?;
+        let mut left_out = LeftOut::default();
+        let has = has_covariates.iter().zip(has_trait);
+        for (nth, (has_covariates, has_trait)) in has.enumerate() {
+            let kept = self.kept.as_ref().and_then(|kept| kept.get(nth).copied());
+            let truth = chosen.truths.get(nth).copied();
+            left_out.add(kept.unwrap_or(true), truth, *has_covariates, *has_trait);
+        }
+        Some(("people", left_out.describe(&chosen.missing)))
+    }
+}
+
+/// Codes cases and controls as 1 and 0, and normalises or checks quantitative traits.
+fn prepare(
+    args: &TraitArgs,
+    names: &[String],
+    columns: &mut [Vec<Option<f64>>],
+) -> Result<(), CoreError> {
+    if args.case_control {
+        for (name, column) in names.iter().zip(&mut *columns) {
+            code_as_zero_and_one(name, column)?;
+        }
+    } else if args.rank_normalize {
+        for column in columns {
+            to_normal_ranks(column);
+        }
+    } else {
+        let heavy = names
+            .iter()
+            .zip(&*columns)
+            .filter(|(_, c)| excess_kurtosis(c) > HEAVY_TAILS);
+        let heavy: Vec<&str> = heavy.map(|(name, _)| name.as_str()).collect();
+        if !heavy.is_empty() {
+            warn!(
+                "extreme values in {}: small p-values of rare alleles will be too small. \
+                 Consider --rank-normalize",
+                heavy.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Refuses categories in which a trait has only cases or only controls.
 fn refuse_one_sided(
     table: &SubjectTable<'_>,
@@ -223,10 +326,13 @@ fn refuse_one_sided(
     Ok(())
 }
 
-/// Removes the values of the other subjects.
-fn keep_only(kept: &[bool], columns: &mut [Vec<Option<f64>>]) {
+fn keep_only(kept: &(impl Iterator<Item = bool> + Clone), columns: &mut [Vec<Option<f64>>]) {
     for column in columns {
-        for (value, _) in column.iter_mut().zip(kept).filter(|(_, kept)| !**kept) {
+        for (value, _) in column
+            .iter_mut()
+            .zip(kept.clone())
+            .filter(|(_, kept)| !kept)
+        {
             *value = None;
         }
     }
@@ -349,7 +455,7 @@ fn to_normal_ranks(column: &mut [Option<f64>]) {
 
 /// Quantile of the standard normal distribution for `0 < p < 1`, by Acklam's rational
 /// approximation (relative error below 1.2e-9).
-fn normal_quantile(p: f64) -> f64 {
+pub fn normal_quantile(p: f64) -> f64 {
     let horner = |c: &[f64], x: f64| c.iter().fold(0.0_f64, |sum, c| sum.mul_add(x, *c));
     let tail = |p: f64| {
         let q = (-2.0 * p.ln()).sqrt();

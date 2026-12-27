@@ -144,6 +144,35 @@ async fn every_input_change_outdates_the_summary() {
     assert!(!is_used(&e));
 }
 
+/// A person added without compaction stays out of the summary, and does not hinder a removal.
+#[tokio::test]
+async fn a_removal_beside_uncompacted_people_changes_the_summary() {
+    let dir = TempDir::new().unwrap();
+    let mut e = summarized(dir.path()).await;
+    let w = window(&e);
+    e.ingest_callset(sub(11, subj(1, 11))).await.unwrap();
+    e.delete_callset(CallsetId(1)).unwrap();
+    assert!(refresh(&mut e).await > 0);
+    assert_eq!(e.window_summaries_changed(), 1);
+    let rows = e
+        .query_window_summary(w, &(0..u32::MAX), VariantClass::Snv, &[])
+        .unwrap();
+    let alleles: Vec<_> = rows.iter().map(|row| row.allele_uid).collect();
+    let digest = warptile_catalog::allele_list_digest(&alleles);
+    let summary = e
+        .window_summary_of(w, VariantClass::Snv, &digest, || Ok(alleles))
+        .unwrap()
+        .expect("the changed summary applies");
+    let found = summary
+        .rows()
+        .iter()
+        .map(|&row| summary.distinct()[row as usize]);
+    let expected = rows
+        .iter()
+        .map(warptile_catalog::RegionSiteSummary::site_counts);
+    assert!(found.eq(expected));
+}
+
 /// Removed and replaced callsets leave records in the log. Summaries written then count them.
 #[tokio::test]
 async fn summaries_apply_again_after_a_removal_without_compaction() {
@@ -169,6 +198,7 @@ async fn summaries_apply_again_after_a_removal_without_compaction() {
     assert!(refresh(&mut e).await > 0);
     assert_eq!(stored(&e), rows(&e));
     assert_ne!(stored(&e), before);
+    assert_eq!(e.window_summaries_changed(), 1, "not counted again");
     assert_eq!(refresh(&mut e).await, 0, "still current");
 
     let mut without_calls = sub(10, subj(0, 0));

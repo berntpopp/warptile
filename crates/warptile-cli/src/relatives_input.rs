@@ -7,7 +7,7 @@ use tracing::warn;
 use warptile_catalog::RelatedPair;
 use warptile_core::{CoreError, GlobalSubjectId};
 
-use crate::subject_table::SampleLookup;
+use crate::sample_lookup::SampleLookup;
 
 fn read(path: &Path) -> Result<String, CoreError> {
     std::fs::read_to_string(path)

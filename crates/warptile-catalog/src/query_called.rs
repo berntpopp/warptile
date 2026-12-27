@@ -40,6 +40,10 @@ impl StripeScan<'_> {
         let (Some(modality), Some(Some(cold))) = (modality, self.cold.first_mut()) else {
             return Ok(false);
         };
+        let rejected = self.rejected.as_ref();
+        if rejected.is_some_and(|r| r.at(self.stripe, modality, pos).next().is_some()) {
+            return Ok(false);
+        }
         if cold.star_entries.contains_key(&pos)
             || !self.ctx.locus_in_scope(modality, self.contig, pos)
         {

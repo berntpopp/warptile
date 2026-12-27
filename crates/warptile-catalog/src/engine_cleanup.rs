@@ -25,6 +25,7 @@ use crate::local_files;
 use crate::manifest::{ManifestSnapshot, PartitionPointers};
 use crate::manifest_manager::{now_epoch_ms, retired_size};
 use crate::memwal::ShardedMemWal;
+use crate::pack_files::{PackOwners, PackUse};
 use crate::partitions::CatalogPartitions;
 
 /// Namespaces of the catalog pages.
@@ -97,6 +98,21 @@ struct Needed {
     recent: BTreeSet<String>,
     /// These snapshots.
     snapshots: BTreeSet<SnapshotSeq>,
+    /// Pages of packs of these snapshots. The packs in them are not in the other fields.
+    recent_packs: BTreeMap<u64, BTreeSet<String>>,
+}
+
+impl Needed {
+    fn user(&self, file: StoredFile) -> (StoredFile, PackUse) {
+        let user = if self.current.contains(&file.path) {
+            PackUse::Current
+        } else if self.recent.contains(&file.path) {
+            PackUse::Recent
+        } else {
+            PackUse::Nobody
+        };
+        (file, user)
+    }
 }
 
 impl WarptileEngine {
@@ -125,10 +141,19 @@ impl WarptileEngine {
         let mut report = CleanupReport::default();
         let mut doomed = Vec::new();
         for (kind, files) in files {
-            for file in files {
-                if needed.current.contains(&file.path) {
+            let files = if kind == "packs" {
+                let owners = PackOwners {
+                    latest: &latest,
+                    recent: &needed.recent_packs,
+                };
+                self.users_of_packs(files, &owners).await?
+            } else {
+                files.into_iter().map(|f| needed.user(f)).collect()
+            };
+            for (file, user) in files {
+                if user == PackUse::Current {
                     report.live.add(file.bytes);
-                } else if file.changed_ms < cutoff && !needed.recent.contains(&file.path) {
+                } else if file.changed_ms < cutoff && user == PackUse::Nobody {
                     report.removed.entry(kind).or_default().add(file.bytes);
                     doomed.push(file.path);
                 } else {
@@ -174,8 +199,9 @@ impl WarptileEngine {
         let doomed: Vec<String> = objects
             .into_iter()
             .chain(pages)
-            .filter(|path| !needed.contains(path))
+            .filter(|path| !needed.contains(path) && !self.uses_pack(path))
             .collect();
+        self.partitions.ensure_read()?;
         let count = len_u64(doomed.len(), "outdated files")?;
         let snapshots = std::mem::take(&mut self.writer.superseded_snapshots);
         self.retire_snapshots(snapshots).await?;
@@ -183,11 +209,10 @@ impl WarptileEngine {
         Ok(count)
     }
 
-    /// Paths that the state of this engine refers to, committed or not.
+    /// Paths that the state of this engine refers to, committed or not, without packs.
     fn collect_own(&self, out: &mut BTreeSet<String>) {
         collect_referenced_keys(&self.committed, &self.committed_partitions, out);
         collect_referenced_keys(&self.staged, &self.partitions, out);
-        out.extend(self.packs.object_keys().map(str::to_owned));
         self.collect_pages(&self.committed.partitions, out);
         self.collect_pages(&self.staged.partitions, out);
     }
@@ -228,7 +253,13 @@ impl WarptileEngine {
             out.snapshots.insert(seq);
             let mut paths = BTreeSet::new();
             match self.collect_snapshot(&older, &mut read, &mut paths).await {
-                Ok(()) => out.recent.append(&mut paths),
+                Ok(()) => {
+                    out.recent.append(&mut paths);
+                    for (page, key) in &older.partitions.pack {
+                        let keys = out.recent_packs.entry(*page).or_default();
+                        keys.insert(key.clone());
+                    }
+                }
                 // An erasure removed its pages, so nobody can open it.
                 Err(CoreError::NotFound(_)) => {}
                 Err(e) => return Err(e),
@@ -237,7 +268,7 @@ impl WarptileEngine {
         Ok(out)
     }
 
-    /// Adds what `snapshot` refers to. Pages in `read` were followed before.
+    /// Adds what `snapshot` refers to, without packs. Pages in `read` were followed before.
     async fn collect_snapshot(
         &self,
         snapshot: &ManifestSnapshot,
@@ -246,10 +277,11 @@ impl WarptileEngine {
     ) -> Result<(), CoreError> {
         self.collect_pages(&snapshot.partitions, out);
         let mut pages = snapshot.partitions.without_people();
-        pages.pack.retain(|_, key| !read.contains(key));
         pages.tile.retain(|_, key| !read.contains(key));
         pages.vec.retain(|_, key| !read.contains(key));
         pages.ann.retain(|_, key| !read.contains(key));
+        pages.tiles.retain(|_, key| !read.contains(key));
+        pages.annotations.retain(|_, key| !read.contains(key));
         let parts = CatalogPartitions::load(&self.manifests, &pages).await?;
         collect_referenced_keys(snapshot, &parts, out);
         read.extend(page_keys(&pages).into_iter().map(str::to_owned));
@@ -290,7 +322,7 @@ impl WarptileEngine {
         Ok(out)
     }
 
-    async fn list_files(&self, root: Path) -> Result<Vec<StoredFile>, CoreError> {
+    pub(crate) async fn list_files(&self, root: Path) -> Result<Vec<StoredFile>, CoreError> {
         if let Some(local) = self.manifests.kv().local_root_of(&self.store) {
             return local_files::list(local, root).await;
         }
@@ -303,12 +335,13 @@ impl WarptileEngine {
         Ok(files.collect())
     }
 
-    async fn delete_files(&self, doomed: Vec<String>) -> Result<(), CoreError> {
+    /// Deletes objects of the store and returns how many of them there were.
+    pub(crate) async fn delete_files(&self, doomed: Vec<String>) -> Result<u64, CoreError> {
         if let Some(root) = self.manifests.kv().local_root_of(&self.store) {
             return local_files::delete(root, doomed).await;
         }
         let doomed = doomed.iter().map(|path| Path::from(path.as_str()));
-        delete_objects(&self.store, doomed).await.map(|_| ())
+        delete_objects(&self.store, doomed).await
     }
 
     async fn retire_snapshots(&self, outdated: Vec<SnapshotSeq>) -> Result<(), CoreError> {

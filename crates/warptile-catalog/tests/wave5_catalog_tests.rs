@@ -15,9 +15,12 @@
     clippy::too_many_lines
 )]
 
-use std::collections::BTreeMap;
-use std::path::Path;
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
 
+use std::collections::BTreeMap;
+
+use pieces::count_with_suffix;
 use warptile_catalog::{
     BandFact, BatchPrsTraitSpec, BulkCallsetMeta, CallFact, CallsetSubmission, EngineConfig, Fact,
     LocusQuery, MAGIC_TILE_AUX_V4, SlotKind, StarFact, TileAuxData, WarptileEngine,
@@ -84,29 +87,6 @@ fn make_snv_record(
         missing: warptile_core::MissingQuality::empty(),
         ext_tags: Vec::new(),
     }
-}
-
-fn count_files_with_suffix(root: &Path, suffix: &str) -> usize {
-    let mut stack = vec![root.to_path_buf()];
-    let mut count = 0_usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(suffix))
-            {
-                count += 1;
-            }
-        }
-    }
-    count
 }
 
 fn build_multi_window_facts(
@@ -256,12 +236,12 @@ async fn run_locus_only_profile_e2e(profile: StorageProfile) {
     assert!(report.committed_seq >= 1);
 
     // Zero .blob packs allocated in both LocusBcf and LocusGt!
-    assert_eq!(count_files_with_suffix(dir.path(), ".blob"), 0);
+    assert_eq!(count_with_suffix(dir.path(), ".blob"), 0);
     assert_eq!(engine.inspect_summary().sealed_packs, 0);
     assert_eq!(engine.inspect_summary().open_pack_capsules, 0);
 
     // LocusGt skips .wtl.col completely; LocusBcf keeps .wtl.col for non-quantized GQ / star_facts.
-    let col_count = count_files_with_suffix(dir.path(), ".wtl.col");
+    let col_count = count_with_suffix(dir.path(), ".wtl.col");
     if profile == StorageProfile::LocusGt {
         assert_eq!(col_count, 0, "LocusGt must produce 0 .wtl.col files");
     } else {
@@ -415,9 +395,9 @@ async fn run_locus_only_profile_e2e(profile: StorageProfile) {
     assert_eq!(reopened.gc_unreferenced_objects().await.unwrap(), 0);
 
     // Verify LocusGt STILL has 0 .blob and 0 .wtl.col files after scrub!
-    assert_eq!(count_files_with_suffix(dir.path(), ".blob"), 0);
+    assert_eq!(count_with_suffix(dir.path(), ".blob"), 0);
     if profile == StorageProfile::LocusGt {
-        assert_eq!(count_files_with_suffix(dir.path(), ".wtl.col"), 0);
+        assert_eq!(count_with_suffix(dir.path(), ".wtl.col"), 0);
     }
 
     // Post-scrub queries reflect subject 0 removal: AC drops from 9 -> 7, AN from 24 -> 22.
@@ -448,12 +428,12 @@ async fn run_locus_only_profile_e2e(profile: StorageProfile) {
 
 #[tokio::test]
 async fn locus_bcf_bulk_ingest_queries_and_bounded_scrub_e2e() {
-    run_locus_only_profile_e2e(StorageProfile::LocusBcf).await;
+    Box::pin(run_locus_only_profile_e2e(StorageProfile::LocusBcf)).await;
 }
 
 #[tokio::test]
 async fn locus_gt_bulk_ingest_zero_aux_zero_blob_and_scrub_e2e() {
-    run_locus_only_profile_e2e(StorageProfile::LocusGt).await;
+    Box::pin(run_locus_only_profile_e2e(StorageProfile::LocusGt)).await;
 }
 
 #[test]
@@ -618,8 +598,8 @@ async fn locus_only_single_callset_ingest_and_replace_skip_blob_packs() {
         .await
         .unwrap();
 
-    assert_eq!(count_files_with_suffix(dir.path(), ".blob"), 0);
-    assert_eq!(count_files_with_suffix(dir.path(), ".wtl.col"), 0);
+    assert_eq!(count_with_suffix(dir.path(), ".blob"), 0);
+    assert_eq!(count_with_suffix(dir.path(), ".wtl.col"), 0);
     let q1 = engine
         .query_locus_an(&LocusQuery::at(contig, 1_000, VariantClass::Snv).with_allele(a1))
         .unwrap();

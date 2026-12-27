@@ -25,7 +25,8 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use warptile_catalog::{
-    CallsetStatus, CasStrategy, CompactionOptions, LocusQuery, ObjectStoreCatalogKv, WarptileEngine,
+    CallsetStatus, CasStrategy, CompactionOptions, LocusQuery, ObjectStoreCatalogKv, PackLimits,
+    WarptileEngine,
 };
 use warptile_core::{CallsetId, CoreError, SexKaryotype, SubjectStripeId, VariantClass};
 
@@ -126,6 +127,12 @@ async fn open(store: &Arc<dyn ObjectStore>, durable: bool) -> WarptileEngine {
     let config = warptile_catalog::EngineConfig {
         // Engines without a log also rebase upon the pages of the other one.
         callsets_on_demand: !durable,
+        // Objects hold few tiles and are replaced often.
+        pack_limits: PackLimits {
+            object_bytes: 4_000,
+            min_used_percent: 80,
+            max_small: 1,
+        },
         ..cfg(durable)
     };
     WarptileEngine::open_with(Arc::clone(store), kv, config)
@@ -261,6 +268,14 @@ impl Client {
                 self.engine = open(store, self.durable).await;
                 self.pending.clear();
                 Ok(())
+            }
+            17..=18 => {
+                let r = self.engine.repack().await;
+                // Without objects to replace, nothing is committed.
+                if matches!(r, Ok(1..)) {
+                    self.flushed(model);
+                }
+                r.map(|_| ())
             }
             20..=23 => self.version_step(rng, model, new_id).await,
             _ => {

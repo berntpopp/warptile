@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use warptile_core::{AlleleUid, CoreError, SubjectStripeId, WindowId};
+use warptile_core::{AlleleUid, ConsequenceSet, CoreError, SubjectStripeId, WindowId};
 use warptile_stripe::SuperTile;
 
 use crate::compactor::CompactionOptions;
@@ -90,7 +90,7 @@ impl WarptileEngine {
         let gone = by_window.clone();
         let forget = move |stored: StoredWindow| Ok((forget_in_window(stored, &gone)?, ()));
         let tiles = (stripe, generation, folded_lsn);
-        let done = rewrite_windows(&self.store, windows, tiles, usize::MAX, forget).await?;
+        let done = rewrite_windows(self.packing(), windows, tiles, usize::MAX, forget).await?;
         let uploaded = done
             .into_iter()
             .filter_map(|w| Some((w.window, w.state_ref?)));
@@ -133,6 +133,39 @@ impl WarptileEngine {
             }
         }
         Ok(out)
+    }
+
+    /// Removes the annotations of `alleles` from the catalog, with the next commit. Returns whether there
+    /// were any.
+    ///
+    /// # Errors
+    /// Returns annotation storage or decoding errors.
+    pub fn stage_annotation_removal(
+        &mut self,
+        alleles: &BTreeSet<AlleleUid>,
+    ) -> Result<bool, CoreError> {
+        let mut found = false;
+        for uid in alleles {
+            let Some((contig, pos, _)) = allele_linear_locus(uid) else {
+                continue;
+            };
+            let window = WindowId::from_linear_pos(contig, pos).0;
+            let table = self.load_window_annotation_table(window)?;
+            if table.is_some_and(|table| table.row_id(uid).is_some()) {
+                self.set_allele_consequence_in_window(window, *uid, ConsequenceSet::EMPTY);
+                found = true;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Where the window summaries are stored.
+    #[must_use]
+    pub fn summary_keys(&self) -> BTreeSet<String> {
+        let tiles = self.partitions.super_tiles.values();
+        let tiles = tiles.flat_map(|tile| tile.stripes.values());
+        let summaries = tiles.filter_map(|tile| tile.window_summary.as_ref());
+        summaries.map(|s| s.object_key.clone()).collect()
     }
 
     /// Deletes every object and catalog page that the current snapshot does not need, without a grace

@@ -6,8 +6,10 @@
 //! are only in the capsules, [`Selection::prepare`] reads them for all windows beforehand.
 
 mod alleles;
+mod calls;
 mod groups;
 mod other_reads;
+mod people;
 mod reads;
 mod window;
 
@@ -18,11 +20,14 @@ use std::sync::OnceLock;
 use serde_json::json;
 use tracing::warn;
 use warptile_catalog::{GroupPlan, GroupTest, WarptileEngine};
-use warptile_core::{CoreError, GlobalSubjectId, StorageProfile, WINDOW_SIZE_BP, WindowId};
+use warptile_core::{CoreError, StorageProfile, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 
-pub use self::alleles::SelectedAlleles;
+pub use self::alleles::{SelectedAlleles, touches};
+pub use self::calls::{describe_rejected, reject_genotypes};
 use self::groups::Groups;
+pub use self::groups::Members;
+pub use self::people::{Chosen, LeftOut, Tested, choose};
 pub use self::reads::Scope;
 use self::reads::SettledCounts;
 pub use self::window::WindowInput;
@@ -77,7 +82,97 @@ pub fn stored_reads(profile: StorageProfile) -> StoredReads {
 }
 
 /// Annotation that a filter uses if none is named.
-const DEFAULT_ANNOTATION: &str = "default";
+pub const DEFAULT_ANNOTATION: &str = "default";
+
+/// The names that conditions on samples can use.
+fn attribute_names(meta: &StoreMeta) -> Vec<String> {
+    let mut attributes = meta.samples.attribute_names();
+    attributes.insert(SEX);
+    attributes.into_iter().map(str::to_owned).collect()
+}
+
+/// How errors call the expression of `--where`.
+pub const ORIGIN: &str = "filter";
+
+/// What an expression can refer to.
+struct Names<'a> {
+    schema: Schema<'a>,
+    sources: Sources<'a>,
+    groups: &'a Groups<'a>,
+}
+
+/// Passes the names that expressions can use with the options of `args` to `compile`.
+fn with_names<T>(
+    args: &FilterArgs,
+    tested: Option<&Tested>,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    annotation: Option<&LayerHeader>,
+    compile: impl FnOnce(Names<'_>) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    meta.ensure_samples_loaded()?;
+    let meta = &*meta;
+    let mut definitions = Vec::new();
+    for path in &args.definitions {
+        let text = read_file(path).map_err(CoreError::Storage)?;
+        definitions.extend(parse_definitions(&text)?);
+    }
+    for text in &args.define {
+        definitions.push(parse_definition(text)?);
+    }
+    let attributes = attribute_names(meta);
+    let live = engine.live_subjects(None)?;
+    let groups = Groups::new(engine, meta, &live, &attributes, &args.group, tested)?;
+    let contigs: Vec<String> = meta.contigs.iter().map(|(_, n)| n.to_owned()).collect();
+    let technologies: Vec<String> = groups.technologies().map(technology_name).collect();
+    let regions_dir = meta.regions_dir();
+    let region_sets = set_names(&regions_dir)?;
+    let annotation = annotation.map(|header| AnnotationSchema {
+        genes: &header.genes,
+        effects: &header.effects,
+        numbers: &header.fields,
+        texts: &header.text_fields,
+    });
+    let schema = Schema {
+        annotation,
+        contigs: &contigs,
+        attributes: &attributes,
+        groups: groups.names(),
+        technologies: &technologies,
+        region_sets: &region_sets,
+        definitions: &definitions,
+        reads: stored_reads(engine.storage_profile()),
+    };
+    let text = |source: Source<'_>| match source {
+        Source::File(path) => read_file(Path::new(path)),
+        Source::RegionSet(name) => RegionSet::require(&regions_dir, name)
+            .map(|set| set.to_bed(&meta.contigs))
+            .map_err(|e| e.to_string()),
+    };
+    let describe = |group: &_, technology: Option<&str>| groups.describe(group, technology);
+    let sources = Sources {
+        samples: &groups,
+        text: &text,
+        group: &describe,
+    };
+    compile(Names {
+        schema,
+        sources,
+        groups: &groups,
+    })
+}
+
+/// Refuses conditions on `gq` where it is not stored.
+fn check_gq(engine: &WarptileEngine, is_used: bool) -> Result<(), CoreError> {
+    if is_used && engine.current_snapshot().storage_profile.is_gt_only() {
+        return Err(CoreError::Codec(
+            "a store with the profile locus-gt does not keep the genotype quality of every call, so \
+             that a filter cannot use gq"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
 
 /// The samples that each of `names` stands for: `everyone`, `cases`, `controls`, a group of `--group`,
 /// or one sample by name or `id:NUMBER`.
@@ -89,12 +184,17 @@ pub fn named_samples(
     args: &FilterArgs,
     engine: &WarptileEngine,
     meta: &mut StoreMeta,
-) -> Result<Vec<BTreeSet<GlobalSubjectId>>, CoreError> {
+) -> Result<Vec<Members>, CoreError> {
     meta.ensure_samples_loaded()?;
-    let mut attributes = meta.attribute_names();
-    attributes.insert(SEX);
-    let attributes: Vec<String> = attributes.into_iter().map(str::to_owned).collect();
-    let groups = Groups::new(engine, meta, &attributes, &args.group)?;
+    let live = engine.live_subjects(None)?;
+    let groups = Groups::new(
+        engine,
+        meta,
+        &live,
+        &attribute_names(meta),
+        &args.group,
+        None,
+    )?;
     let members = names.iter().map(|name| groups.named(name));
     members.collect::<Result<_, _>>().map_err(CoreError::Codec)
 }
@@ -119,13 +219,14 @@ fn describe(
 impl Selection {
     /// Reads and checks the expression of `args`, if there is one, with the annotation `name`, or
     /// else `default` if the store has it. Returns the annotation if the expression or `name` asks
-    /// for it.
+    /// for it. `tested` are the people of an association test.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown annotation, and the errors of [`Self::new`].
     pub fn open(
         args: &FilterArgs,
         name: Option<&str>,
+        tested: Option<&Tested>,
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
     ) -> Result<Option<(Self, Option<AnnotationLayer>)>, CoreError> {
@@ -138,7 +239,7 @@ impl Selection {
             None => AnnotationLayer::open(&dir, DEFAULT_ANNOTATION)?,
         };
         let header = layer.as_ref().map(|layer| &layer.header);
-        let selection = Self::new(args, engine, meta, header)?;
+        let selection = Self::new(args, tested, engine, meta, header)?;
         Ok(selection.map(|selection| {
             if name.is_none() && !selection.filter.uses_annotation() {
                 layer = None;
@@ -157,85 +258,51 @@ impl Selection {
     /// expression refers to.
     pub fn new(
         args: &FilterArgs,
+        tested: Option<&Tested>,
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
         annotation: Option<&LayerHeader>,
     ) -> Result<Option<Self>, CoreError> {
-        let Some(expression) = &args.expression else {
-            return Ok(None);
-        };
-        meta.ensure_samples_loaded()?;
-        let meta = &*meta;
-        let mut definitions = Vec::new();
-        for path in &args.definitions {
-            let text = read_file(path).map_err(CoreError::Storage)?;
-            definitions.extend(parse_definitions(&text)?);
-        }
-        for text in &args.define {
-            definitions.push(parse_definition(text)?);
-        }
-        let mut attributes = meta.attribute_names();
-        attributes.insert(SEX);
-        let attributes: Vec<String> = attributes.into_iter().map(str::to_owned).collect();
-        let groups = Groups::new(engine, meta, &attributes, &args.group)?;
-        let contigs: Vec<String> = meta.contigs.iter().map(|(_, n)| n.to_owned()).collect();
-        let samples = groups.sample_names();
-        let technologies: Vec<String> = groups.technologies().map(technology_name).collect();
-        let regions_dir = meta.regions_dir();
-        let region_sets = set_names(&regions_dir)?;
+        let expression = args.expression.as_deref();
+        let new = |text| Self::of_text((ORIGIN, text), args, tested, engine, meta, annotation);
+        expression.map(new).transpose()
+    }
+
+    /// Reads and checks an expression with the names of `args`. `origin` is how errors call it.
+    ///
+    /// # Errors
+    /// Same as [`Self::new`].
+    pub fn of_text(
+        (origin, text): (&str, &str),
+        args: &FilterArgs,
+        tested: Option<&Tested>,
+        engine: &WarptileEngine,
+        meta: &mut StoreMeta,
+        annotation: Option<&LayerHeader>,
+    ) -> Result<Self, CoreError> {
         let text_fields = annotation.map(|header| header.text_fields.clone());
-        let annotation = annotation.map(|header| AnnotationSchema {
-            genes: &header.genes,
-            effects: &header.effects,
-            numbers: &header.fields,
-            texts: &header.text_fields,
-        });
-        let schema = Schema {
-            annotation,
-            contigs: &contigs,
-            samples: &samples,
-            attributes: &attributes,
-            groups: groups.names(),
-            technologies: &technologies,
-            region_sets: &region_sets,
-            definitions: &definitions,
-            reads: stored_reads(engine.storage_profile()),
-        };
-        let text = |source: Source<'_>| match source {
-            Source::File(path) => read_file(Path::new(path)),
-            Source::RegionSet(name) => RegionSet::require(&regions_dir, name)
-                .map(|set| set.to_bed(&meta.contigs))
-                .map_err(|e| e.to_string()),
-        };
-        let describe = |group: &_, technology: Option<&str>| groups.describe(group, technology);
-        let sources = Sources {
-            text: &text,
-            group: &describe,
-        };
-        let filter = Filter::compile(expression, &schema, &sources)?;
-        if filter.uses_gq() && engine.current_snapshot().storage_profile.is_gt_only() {
-            return Err(CoreError::Codec(
-                "a store with the profile locus-gt does not keep the genotype quality of every call, \
-                 so that a filter cannot use gq"
-                    .to_owned(),
-            ));
-        }
-        for warning in filter.warnings() {
-            warn!("{warning}");
-        }
-        let plan = groups.plan(engine, filter.sample_tests())?;
-        let without_coverage = groups.without_coverage(filter.sample_tests())?;
-        let zygosity = filter.uses_hets_or_homs().then(|| groups.zygosity(engine));
-        Ok(Some(Self {
-            text_fields: text_fields.unwrap_or_default(),
-            regions: filter.regions(),
-            filter,
-            zygosity: zygosity.transpose()?,
-            plan,
-            without_coverage,
-            lists: meta.site_lists(),
-            settled: OnceLock::new(),
-        }))
+        let lists = meta.site_lists();
+        with_names(args, tested, engine, meta, annotation, |names| {
+            let filter = Filter::compile(origin, text, &names.schema, &names.sources)?;
+            check_gq(engine, filter.uses_gq())?;
+            for warning in filter.warnings() {
+                warn!("{warning}");
+            }
+            let groups = names.groups;
+            let plan = groups.plan(engine, filter.sample_tests())?;
+            let without_coverage = groups.without_coverage(filter.sample_tests())?;
+            let zygosity = filter.uses_hets_or_homs().then(|| groups.zygosity(engine));
+            Ok(Self {
+                text_fields: text_fields.unwrap_or_default(),
+                regions: filter.regions(),
+                filter,
+                zygosity: zygosity.transpose()?,
+                plan,
+                without_coverage,
+                lists,
+                settled: OnceLock::new(),
+            })
+        })
     }
 
     /// Whether a window can have selected alleles if its longest `REF` has at most `longest_ref`

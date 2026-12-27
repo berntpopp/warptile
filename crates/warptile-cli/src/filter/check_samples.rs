@@ -7,15 +7,19 @@ use super::genotype::{Class, Condition, GQ_LIMITS, GenotypeCondition, Unusable};
 use super::prune::whole;
 use super::reads::{ReadField, ReadTest, StoredReads, is_exact_when_rounded};
 use super::schema::{AttributeKind, AttributeTest, AttributeValue, DepthLevels, Group, GroupFacts};
-use super::syntax::{Expr, GroupName, Name, Node, Op, Operand, Samples, Value};
+use super::syntax::{Expr, GroupName, GroupNumber, Name, Node, Op, Operand, Samples, Value};
 
 /// The attribute that makes cases and controls.
 const STATUS: &str = "status";
 
 impl Checker<'_> {
-    /// Gives the index of the test, which others with the same meaning share.
-    pub(super) fn samples(&mut self, samples: &Samples) -> Result<usize, FilterError> {
-        let (at, group) = self.group(&samples.group)?;
+    /// A group with samples, and its technology.
+    fn members(
+        &mut self,
+        group: &GroupName,
+        technology: Option<&Value>,
+    ) -> Result<(Group, GroupFacts, Option<String>), FilterError> {
+        let (at, group) = self.group(group)?;
         let facts = self.facts(at, &group, None)?;
         if facts.samples == 0 {
             return self.fail(Problem::new(
@@ -23,9 +27,46 @@ impl Checker<'_> {
                 format!("the group {group} has no samples"),
             ));
         }
-        let technology = samples.technology.as_ref();
         let technology = technology.map(|value| self.technology(value, &group));
-        let technology = technology.transpose()?;
+        Ok((group, facts, technology.transpose()?))
+    }
+
+    /// Gives the index of the test that has the genotypes of a group.
+    pub(super) fn genotypes_of(
+        &mut self,
+        group: &GroupName,
+        technology: Option<&Value>,
+        number: GroupNumber,
+    ) -> Result<usize, FilterError> {
+        let (group, _, technology) = self.members(group, technology)?;
+        Ok(self.add_test(SampleTest {
+            group,
+            condition: GenotypeCondition::called(),
+            technology,
+            alleles: number != GroupNumber::CallRate,
+        }))
+    }
+
+    /// Gives the index of the test, which others with the same meaning share.
+    fn add_test(&mut self, test: SampleTest) -> usize {
+        let is_same = |known: &SampleTest| {
+            let of = |t: &SampleTest| (t.group.clone(), t.technology.clone());
+            of(known) == of(&test) && known.condition == test.condition
+        };
+        if let Some(index) = self.tests.iter().position(is_same) {
+            if let Some(known) = self.tests.get_mut(index) {
+                known.alleles |= test.alleles;
+            }
+            return index;
+        }
+        self.tests.push(test);
+        self.tests.len() - 1
+    }
+
+    /// Gives the index of the test.
+    pub(super) fn samples(&mut self, samples: &Samples) -> Result<usize, FilterError> {
+        let technology = samples.technology.as_ref();
+        let (group, facts, technology) = self.members(&samples.group, technology)?;
         let expr = &samples.genotype;
         let condition = self.genotype(expr, &group, &facts)?;
         if condition.asks_depth() && facts.depth == DepthLevels::NoData {
@@ -53,16 +94,12 @@ impl Checker<'_> {
                         asked, as in none(parents, carrier or ad >= 2)";
             return self.fail(Problem::new(expr.at, message).help(help));
         }
-        let test = SampleTest {
+        Ok(self.add_test(SampleTest {
             group,
             condition,
             technology,
-        };
-        if let Some(index) = self.tests.iter().position(|known| *known == test) {
-            return Ok(index);
-        }
-        self.tests.push(test);
-        Ok(self.tests.len() - 1)
+            alleles: false,
+        }))
     }
 
     fn facts(
@@ -94,32 +131,26 @@ impl Checker<'_> {
         match group {
             GroupName::Word(name) => Ok((name.at, self.named_group(name)?)),
             GroupName::Sample(name) => {
-                if self.schema.samples.contains(&name.text) {
+                if self.sources.samples.has(&name.text) {
                     return Ok((name.at, Group::Sample(name.text.clone())));
                 }
                 let problem = Problem::new(name.at, format!("no sample {:?}", name.text));
-                let is_group = matches!(name.text.as_str(), "everyone" | "cases" | "controls")
-                    || self.schema.groups.contains(&name.text);
+                let is_group =
+                    Group::fixed(&name.text).is_some() || self.schema.groups.contains(&name.text);
                 self.fail(if is_group {
                     problem.help("the name of a group has no quotes")
                 } else {
-                    let names = self.schema.samples.iter().map(String::as_str);
-                    problem.nearest(&name.text, names)
+                    let names = self.sources.samples.all();
+                    problem.nearest(&name.text, names.iter().map(String::as_str))
                 })
             }
             GroupName::Test(test) => Ok((test.at, Group::Attribute(self.attribute_test(test)?))),
         }
     }
 
-    fn named_group(&self, name: &Name) -> Result<Group, FilterError> {
+    pub(super) fn named_group(&self, name: &Name) -> Result<Group, FilterError> {
         let given = self.schema.groups.contains(&name.text);
-        let fixed = match name.text.as_str() {
-            "everyone" => Some(Group::Everyone),
-            "cases" => Some(Group::Cases),
-            "controls" => Some(Group::Controls),
-            _ => None,
-        };
-        match fixed {
+        match Group::fixed(&name.text) {
             Some(_) if given => {
                 let message = format!("--group cannot give {name} another meaning");
                 self.fail(Problem::new(name.at, message))
@@ -134,14 +165,14 @@ impl Checker<'_> {
             None if given => Ok(Group::Named(name.text.clone())),
             None => {
                 let problem = Problem::new(name.at, format!("unknown group {:?}", name.text));
-                if self.schema.samples.contains(&name.text) {
+                if self.sources.samples.has(&name.text) {
                     return self.fail(problem.help("the name of a sample needs quotes"));
                 }
                 if self.schema.attributes.contains(&name.text) {
                     let help = format!("compare the attribute, such as {name} == VALUE");
                     return self.fail(problem.help(help));
                 }
-                let fixed = ["everyone", "cases", "controls"];
+                let fixed = Group::FIXED.iter().map(|(name, _)| *name);
                 let known = self.schema.groups.iter().map(String::as_str).chain(fixed);
                 self.fail(problem.nearest(&name.text, known))
             }

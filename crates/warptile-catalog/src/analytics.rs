@@ -118,7 +118,7 @@ impl WarptileEngine {
         }
 
         let index = match subjects {
-            Some(list) => SubjectIndex::new(list.iter().copied().collect())?,
+            Some(list) => SubjectIndex::new(list.to_vec())?,
             None => SubjectIndex::live(self, None)?,
         };
         let mut accumulators = vec![ScoreAcc::default(); index.subjects.len()];

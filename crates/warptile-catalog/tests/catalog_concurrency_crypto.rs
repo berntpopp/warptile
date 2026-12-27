@@ -10,6 +10,9 @@
     clippy::too_many_lines
 )]
 
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -467,7 +470,8 @@ async fn envelope_cryptor_gdpr_shred_scrubs_wal_wtl_karyotypes_and_gc_cleans_blo
     );
 
     let all_keys = list_all_data_objects(eng.object_store()).await;
-    assert!(!all_keys.contains(&old_wtl_key));
+    let old_object = old_wtl_key.split('#').next().unwrap();
+    assert!(all_keys.iter().all(|key| key != old_object));
     for key in &all_keys {
         let bytes = eng
             .object_store()
@@ -483,14 +487,15 @@ async fn envelope_cryptor_gdpr_shred_scrubs_wal_wtl_karyotypes_and_gc_cleans_blo
                 .any(|w| w == secret_marker),
             "plaintext capsule bytes leaked in {key}"
         );
-        if std::path::Path::new(key)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wtl"))
-        {
+        for (piece, bytes) in pieces::pieces_of(key, &bytes) {
+            let extension = std::path::Path::new(&piece).extension();
+            if extension.is_none_or(|e| e != "wtl") {
+                continue;
+            }
             let tile = SuperTile::decode_wire(&bytes).unwrap();
             assert!(
                 tile.alleles().iter().all(|a| a.uid != victim_allele),
-                "shredded victim allele leaked in compacted .wtl {key}"
+                "shredded victim allele leaked in {piece}"
             );
         }
     }

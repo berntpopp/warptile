@@ -10,6 +10,7 @@ a run against a real bucket.
 Fault injection (seeded):
   --fail-rate P   answer 503 without applying the request
   --lose-rate P   apply a write, then answer 503 (a lost acknowledgement)
+  --break-rate P  close the connection of a request, half of them before it is applied
 
 GET /_stats returns numbers of requests and bytes as JSON, GET /_objects object sizes.
 GET /_copy?from=PREFIX&to=PREFIX copies objects,
@@ -109,6 +110,11 @@ class Handler(BaseHTTPRequestHandler):
             count(self.command)
             count("received_bytes", len(body))
             write = self.command != "GET" and self.command != "HEAD"
+            broken = RNG.random() < ARGS.break_rate
+            if broken and RNG.random() < 0.5:
+                count("injected_break")
+                self.close_connection = True
+                return None
             draw = RNG.random()
             if draw < ARGS.fail_rate:
                 count("injected_fail")
@@ -122,7 +128,11 @@ class Handler(BaseHTTPRequestHandler):
             if lose:
                 count("injected_lost_ack")
                 answer = (503, b"<Error><Code>ServiceUnavailable</Code></Error>")
-        self.reply(*answer)
+        if broken:
+            count("injected_break")
+            self.close_connection = True
+            return None
+        return self.reply(*answer)
 
     do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = handle_any
 
@@ -262,6 +272,7 @@ def main():
     parser.add_argument("--port", type=int, default=4443)
     parser.add_argument("--fail-rate", type=float, default=0.0)
     parser.add_argument("--lose-rate", type=float, default=0.0)
+    parser.add_argument("--break-rate", type=float, default=0.0)
     parser.add_argument("--latency-ms", type=float, default=0.0)
     parser.add_argument("--page-size", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=1)

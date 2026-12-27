@@ -7,8 +7,8 @@ use warptile_catalog::{Fact, PhaseFact, PhaseKind, settled_phase};
 use warptile_core::{AlleleFlags, GlobalSubjectId, WindowId};
 
 use super::bulk::ParsedLine;
-use super::columns::StripeBuilder;
-use super::gt_cells::{GtCell, GtKind};
+use super::columns::{LINES_AT_ONCE, StripeBuilder, add_shared};
+use super::genotype::{GtCell, GtKind};
 use super::sample_slots::SampleSlots;
 
 /// Samples whose phase one task joins.
@@ -32,18 +32,28 @@ pub(super) fn add_phase(
     let mut unusual = vec![!uniform; slots.count()];
     let mut no_calls: Vec<(u32, u32)> = Vec::new();
     if uniform {
-        for line in lines {
-            for cell in line.listed_cells().unwrap_or(&[]) {
-                let index = usize::try_from(cell.sample).unwrap_or(usize::MAX);
-                observe(line, Some(*cell), |pos, kind| {
-                    if kind == PhaseKind::PhasedNoCall {
-                        no_calls.push((cell.sample, pos));
-                    } else if kind != usual
-                        && let Some(slot) = unusual.get_mut(index)
-                    {
-                        *slot = true;
-                    }
-                });
+        let parts = lines.par_chunks(LINES_AT_ONCE).map(|lines| {
+            let (mut others, mut no_calls) = (Vec::new(), Vec::new());
+            for line in lines {
+                for cell in line.listed_cells().unwrap_or(&[]) {
+                    observe(line, Some(*cell), |pos, kind| {
+                        if kind == PhaseKind::PhasedNoCall {
+                            no_calls.push((cell.sample, pos));
+                        } else if kind != usual {
+                            others.push(cell.sample);
+                        }
+                    });
+                }
+            }
+            (others, no_calls)
+        });
+        for (others, mut part) in parts.collect::<Vec<_>>() {
+            no_calls.append(&mut part);
+            for sample in others {
+                let index = usize::try_from(sample).unwrap_or(usize::MAX);
+                if let Some(slot) = unusual.get_mut(index) {
+                    *slot = true;
+                }
             }
         }
     }
@@ -71,15 +81,22 @@ pub(super) fn add_phase(
             builder.facts.push(Fact::Phase(fact));
         }
     };
-    if all_phased {
-        for sample in samples().filter(|s| !is_unusual(*s)) {
-            push(sample, whole, PhaseKind::Phased);
-        }
-    }
     for (sample, pos) in no_calls {
         if !is_replayed(sample) && !is_unusual(sample) {
             push(sample, at(pos), PhaseKind::PhasedNoCall);
         }
+    }
+    if all_phased {
+        let usual: Vec<u32> = samples().filter(|s| !is_unusual(*s)).collect();
+        add_shared(&usual, slots, build, |subject| {
+            vec![Fact::Phase(PhaseFact {
+                subject,
+                modality: slots.modality,
+                start_0based: whole.0,
+                end_0based_excl: whole.1,
+                kind: PhaseKind::Phased,
+            })]
+        });
     }
 }
 
@@ -132,13 +149,13 @@ fn add_joined(
         .chunks(SAMPLES_AT_ONCE)
         .map(|s| (s, Vec::new()))
         .collect();
+    let all_cells: Vec<_> = lines.iter().map(ParsedLine::all_cells).collect();
     chunks.par_iter_mut().for_each(|(samples, out)| {
         // Next listed cell of every line, which all lie at or behind the current sample.
         let first = samples.first().copied().unwrap_or(0);
-        let mut rest: Vec<&[GtCell]> = lines
+        let mut rest: Vec<&[GtCell]> = all_cells
             .iter()
-            .map(|line| {
-                let cells = line.listed_cells().unwrap_or(&[]);
+            .map(|cells| {
                 let from = cells.partition_point(|c| c.sample < first);
                 cells.get(from..).unwrap_or(&[])
             })
@@ -183,8 +200,8 @@ fn observe(line: &ParsedLine<'_>, cell: Option<GtCell>, mut report: impl FnMut(u
         positions.for_each(|pos| report(pos, kind_of(line.unlisted_phased())));
         return;
     };
-    match cell.kind() {
-        GtKind::Missing if cell.is_phased() => {
+    match cell.gt.kind() {
+        GtKind::Missing if cell.gt.is_phased() => {
             positions.for_each(|pos| report(pos, PhaseKind::PhasedNoCall));
         }
         GtKind::Missing | GtKind::Other => {}

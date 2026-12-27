@@ -15,6 +15,7 @@ use warptile_stripe::{
 };
 
 use crate::analytics_group_reads::Witnesses;
+use crate::call_filter::RejectedHere;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{CallFact, Fact, fold_facts, is_fact_live};
 use crate::manifest::StripeStateRef;
@@ -28,6 +29,7 @@ use crate::query_overlay::{
 use crate::query_own::SharedLocus;
 use crate::query_phase::{CarrierPhase, PhaseScan, hot_carriers};
 use crate::query_resolve::{EntryPlanes, StripeLocus};
+use crate::query_window::is_few;
 use crate::tile_codec::{TileAuxData, extract_subject_facts};
 
 /// Which loci and modalities a scan covers.
@@ -205,7 +207,9 @@ pub(crate) struct StripeScan<'a> {
     /// What [`Self::load_witnesses`] found.
     pub(crate) witnesses: Witnesses,
     pub(crate) pos: u32,
-    only_at: Option<Vec<u32>>,
+    pub(crate) rejected: Option<RejectedHere>,
+    /// The only positions that may be asked for, if they are limited.
+    pub(crate) only_at: Option<Vec<u32>>,
 }
 
 /// Decodes a section. The facts of subjects with uncompacted deltas are taken from `whole` ones.
@@ -219,7 +223,8 @@ fn load_section(
     let Some(view) = view else {
         return Ok(None);
     };
-    match request.positions.as_deref().filter(|_| !whole) {
+    let positions = request.positions.as_deref();
+    match positions.filter(|positions| !whole && is_few(positions, view)) {
         Some(at) => view.decode_section_at(stripe, modality, at, request.phase),
         None if request.phase => view.decode_section_with_phase(stripe, modality),
         None => view.decode_section(stripe, modality),
@@ -360,6 +365,7 @@ impl<'a> StripeScan<'a> {
             shared: None,
             witnesses: Witnesses::new(),
             pos: 0,
+            rejected: RejectedHere::of(ctx, window)?,
             only_at: request.positions.clone(),
         }))
     }
@@ -423,6 +429,7 @@ impl<'a> StripeScan<'a> {
         }
         let par = self.ctx.in_par(self.contig, pos);
         self.state.evaluate(&self.evidence, &self.expected, par);
+        self.reject_calls(par);
         if let Some(phase) = &mut self.phase {
             let mask = self.cold_mask.as_ref();
             let cold = self.cold.iter().enumerate().flat_map(|(entry, cold)| {

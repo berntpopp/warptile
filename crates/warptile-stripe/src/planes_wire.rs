@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use croaring::Bitmap;
 use rayon::prelude::*;
 use warptile_codec::{
-    CommonBlockWireRecord, CommonPlaneBlock, CommonSiteRef, RareMiniBlock, RarePlaneCodec,
-    RareSiteEntry, compress_plane_block, is_compressed_plane_block,
+    CommonBlockWireRecord, CommonPlaneBlock, CommonSiteRef, DecodedCommonSite, RareMiniBlock,
+    RarePlaneCodec, RareSiteEntry, compress_plane_block, is_compressed_plane_block,
 };
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, STRIPE_WIDTH};
@@ -299,20 +299,18 @@ pub(crate) fn decode_sites(
             continue;
         }
         let block_slice = slice_block(common_payload, off, len, "common block")?;
-        let decoded = decode_common_block(block_slice, parsed.block_zstd)?;
-        if decoded.sites.first().map(|s| s.site_key) != Some(first)
-            || decoded.sites.last().map(|s| s.site_key) != Some(last)
+        check_zstd_allowed(block_slice, parsed.block_zstd)?;
+        let (_, sites, _) = CommonPlaneBlock::decode_sites(block_slice)?;
+        if sites.first().map(DecodedCommonSite::site_key) != Some(first)
+            || sites.last().map(DecodedCommonSite::site_key) != Some(last)
         {
             return Err(CoreError::Codec(
                 "common block key bounds mismatch".to_owned(),
             ));
         }
-        for posting in decoded.sites {
-            let key = posting.site_key;
-            if by_idx
-                .insert(key, SitePlane::from_common_posting(posting)?)
-                .is_some()
-            {
+        for site in sites {
+            let plane = SitePlane::from_decoded(site);
+            if by_idx.insert(plane.allele_idx(), plane).is_some() {
                 return Err(CoreError::Codec(
                     "duplicate site plane across encodings".to_owned(),
                 ));

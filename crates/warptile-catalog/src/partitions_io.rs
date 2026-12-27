@@ -29,9 +29,13 @@ use crate::karyotype_block::KaryotypeBlock;
 use crate::kv::CatalogKvStore;
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, ManifestManager, ManifestSnapshot, PartitionPointers,
-    StripeVectorRecord, SuperTileDescriptor,
+    StripeStateRef, StripeVectorRecord, SuperTileDescriptor,
 };
-use crate::partitions::{CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
+use crate::pack_table::{PackPage, PackTable, bucket_of};
+use crate::partitions::{CatalogPartitions, DirtyPartitions};
+use crate::tile_pages::{
+    WindowPageId, decode_annotations, decode_tiles, encode_annotations, encode_tiles,
+};
 
 /// Page with 1,024 callsets, as written up to version 3 of the manifest.
 #[derive(Deserialize)]
@@ -61,11 +65,13 @@ const PAGES_AT_ONCE: usize = 4_096;
 enum KvLoadJob<'a> {
     Cs(&'a str),
     Callsets(u64, &'a str),
-    Pack(&'a str),
+    Pack(u64, &'a str),
     Subj(SubjectStripeId, &'a str),
     Tile(SuperTileId, &'a str),
     Vec(SubjectStripeId, &'a str),
     Ann(WindowId, &'a str),
+    Tiles(WindowPageId, &'a str),
+    Annotations(WindowPageId, &'a str),
 }
 
 impl<'a> KvLoadJob<'a> {
@@ -73,11 +79,13 @@ impl<'a> KvLoadJob<'a> {
         match self {
             Self::Cs(key)
             | Self::Callsets(_, key)
-            | Self::Pack(key)
+            | Self::Pack(_, key)
             | Self::Subj(_, key)
             | Self::Tile(_, key)
             | Self::Vec(_, key)
-            | Self::Ann(_, key) => key,
+            | Self::Ann(_, key)
+            | Self::Tiles(_, key)
+            | Self::Annotations(_, key) => key,
         }
     }
 
@@ -88,11 +96,15 @@ impl<'a> KvLoadJob<'a> {
                 CoreError::reject_newer(MAGIC_KV_PARTITION_V2, raw)?;
                 KvLoadedRecord::Callsets(page, CallsetPage::decode(page, raw)?)
             }
-            Self::Pack(_) => KvLoadedRecord::Pack(decode_pack_page(raw)?),
+            Self::Pack(bucket, _) => KvLoadedRecord::Pack(bucket, decode_pack_page(bucket, raw)?),
             Self::Subj(stripe, _) => KvLoadedRecord::Subj(stripe, decode_subject_page(raw)?),
             Self::Tile(tile, _) => KvLoadedRecord::Tile(tile, decode_page(raw)?),
             Self::Vec(stripe, _) => KvLoadedRecord::Vec(stripe, decode_page(raw)?),
             Self::Ann(window, _) => KvLoadedRecord::Ann(window, decode_page(raw)?),
+            Self::Tiles(page, _) => KvLoadedRecord::Tiles(decode_tiles(page, raw)?),
+            Self::Annotations(page, _) => {
+                KvLoadedRecord::Annotations(decode_annotations(page, raw)?)
+            }
         })
     }
 }
@@ -100,11 +112,13 @@ impl<'a> KvLoadJob<'a> {
 enum KvLoadedRecord {
     Cs(CsBucketPayload),
     Callsets(u64, CallsetPage),
-    Pack(Vec<BlobPackDescriptor>),
+    Pack(u64, PackPage),
     Subj(SubjectStripeId, KaryotypeBlock),
     Tile(SuperTileId, SuperTileDescriptor),
     Vec(SubjectStripeId, StripeVectorRecord),
     Ann(WindowId, AnnotationTableRef),
+    Tiles(Vec<(WindowId, StripeStateRef)>),
+    Annotations(Vec<AnnotationTableRef>),
 }
 
 fn load_jobs(ptrs: &PartitionPointers, include_cs_and_pack: bool) -> Vec<KvLoadJob<'_>> {
@@ -114,6 +128,8 @@ fn load_jobs(ptrs: &PartitionPointers, include_cs_and_pack: bool) -> Vec<KvLoadJ
             .saturating_add(ptrs.tile.len())
             .saturating_add(ptrs.vec.len())
             .saturating_add(ptrs.ann.len())
+            .saturating_add(ptrs.tiles.len())
+            .saturating_add(ptrs.annotations.len())
             .saturating_add(if include_cs_and_pack {
                 let callsets = ptrs.cs.len().saturating_add(ptrs.callsets.len());
                 callsets.saturating_add(ptrs.pack.len())
@@ -128,8 +144,8 @@ fn load_jobs(ptrs: &PartitionPointers, include_cs_and_pack: bool) -> Vec<KvLoadJ
         for (&page, key) in &ptrs.callsets {
             jobs.push(KvLoadJob::Callsets(page, key.as_str()));
         }
-        for key in ptrs.pack.values() {
-            jobs.push(KvLoadJob::Pack(key.as_str()));
+        for (&bucket, key) in &ptrs.pack {
+            jobs.push(KvLoadJob::Pack(bucket, key.as_str()));
         }
     }
     for (&stripe, key) in &ptrs.subj {
@@ -144,16 +160,37 @@ fn load_jobs(ptrs: &PartitionPointers, include_cs_and_pack: bool) -> Vec<KvLoadJ
     for (&window, key) in &ptrs.ann {
         jobs.push(KvLoadJob::Ann(window, key.as_str()));
     }
+    let pages = ptrs.tiles.iter();
+    jobs.extend(pages.map(|(&page, key)| KvLoadJob::Tiles(page, key)));
+    let pages = ptrs.annotations.iter();
+    jobs.extend(pages.map(|(&page, key)| KvLoadJob::Annotations(page, key)));
     jobs
 }
 
-fn decode_pack_page(raw: &[u8]) -> Result<Vec<BlobPackDescriptor>, CoreError> {
-    if raw.starts_with(&MAGIC_KV_PARTITION_V1) {
+fn decode_pack_page(bucket: u64, raw: &[u8]) -> Result<PackPage, CoreError> {
+    let packs = if raw.starts_with(&MAGIC_KV_PARTITION_V1) {
         let p: PackBucketPayload = decode_json_frame(MAGIC_KV_PARTITION_V1, raw)?;
-        return Ok(p.entries.into_values().collect());
+        p.entries
+    } else {
+        CoreError::reject_newer(MAGIC_KV_PARTITION_V2, raw)?;
+        let packs = decode_packs(raw)?.into_iter();
+        packs.map(|pack| (pack.pack_id, pack)).collect()
+    };
+    if packs.keys().any(|id| bucket_of(*id) != bucket) {
+        return Err(CoreError::Codec(format!(
+            "catalog page {bucket} of the packs has packs of another page"
+        )));
     }
-    CoreError::reject_newer(MAGIC_KV_PARTITION_V2, raw)?;
-    decode_packs(raw)
+    Ok(packs)
+}
+
+/// Reads the page `bucket` of the packs, without keeping it.
+pub(crate) async fn read_pack_page<K: CatalogKvStore>(
+    kv: &K,
+    bucket: u64,
+    key: &str,
+) -> Result<PackPage, CoreError> {
+    decode_pack_page(bucket, &read_kv_page(kv, key).await?)
 }
 
 fn decode_subject_page(raw: &[u8]) -> Result<KaryotypeBlock, CoreError> {
@@ -178,7 +215,7 @@ impl CatalogPartitions {
         Self::load_with_scope(manifests, ptrs, true).await
     }
 
-    /// Like [`Self::load`] of the pages of `snapshot`, but callsets are read when they are needed,
+    /// Like [`Self::load`] of the pages of `snapshot`, but callsets and packs are read when they are needed,
     /// if the store has an index of the subjects.
     pub(crate) async fn load_on_demand<K: CatalogKvStore>(
         manifests: &ManifestManager<K>,
@@ -198,9 +235,16 @@ impl CatalogPartitions {
             kept: counts.kept_callsets,
             oldest: (counts.active_callsets > 0).then_some(counts.oldest_ingest_rules),
         };
+        let packs = std::mem::take(&mut ptrs.pack);
         let mut out = Self::load(manifests, &ptrs).await?;
         out.callsets =
             CallsetTable::on_demand(Arc::clone(pages), &callsets, &ptrs.subjects, totals);
+        out.blob_packs = PackTable::on_demand(
+            Arc::clone(pages),
+            decode_pack_page,
+            &packs,
+            counts.sealed_packs,
+        );
         Ok(out)
     }
 
@@ -248,10 +292,7 @@ impl CatalogPartitions {
                 }
             }
             KvLoadedRecord::Callsets(id, page) => self.callsets.add_page(id, page),
-            KvLoadedRecord::Pack(packs) => {
-                let packs = packs.into_iter().map(|p| (p.pack_id, p));
-                self.blob_packs.extend(packs);
-            }
+            KvLoadedRecord::Pack(bucket, packs) => self.blob_packs.add_page(bucket, packs),
             KvLoadedRecord::Subj(stripe, p) => {
                 if !p.is_empty() {
                     self.karyotypes.insert(stripe, Arc::new(p));
@@ -265,6 +306,15 @@ impl CatalogPartitions {
             }
             KvLoadedRecord::Ann(window, rec) => {
                 self.annotations.insert(window, rec);
+            }
+            KvLoadedRecord::Tiles(tiles) => {
+                for (window, tile) in tiles {
+                    self.insert_tile(window, tile);
+                }
+            }
+            KvLoadedRecord::Annotations(tables) => {
+                let tables = tables.into_iter().map(|table| (table.window, table));
+                self.annotations.extend(tables);
             }
         }
     }
@@ -297,9 +347,21 @@ impl CatalogPartitions {
         jobs.extend(stripes.into_iter().map(PageId::Subjects));
         jobs.extend(dirty.subj_stripes.iter().copied().map(PageId::Subj));
         jobs.extend(dirty.pack_buckets.iter().copied().map(PageId::Pack));
-        jobs.extend(dirty.tiles.iter().copied().map(PageId::Tile));
+        let tiles: BTreeSet<WindowPageId> = if base_ptrs.tile.is_empty() {
+            dirty.tile_pages.clone()
+        } else {
+            self.tile_pages().collect()
+        };
+        jobs.extend(tiles.into_iter().map(PageId::Tiles));
         jobs.extend(dirty.vec_stripes.iter().copied().map(PageId::Vec));
-        jobs.extend(dirty.ann_windows.iter().copied().map(PageId::Ann));
+        let annotated = dirty.ann_windows.iter().copied();
+        let annotated: BTreeSet<WindowPageId> = if base_ptrs.ann.is_empty() {
+            annotated.map(WindowPageId::of_annotation).collect()
+        } else {
+            let all = self.annotations.keys().copied().chain(annotated);
+            all.map(WindowPageId::of_annotation).collect()
+        };
+        jobs.extend(annotated.into_iter().map(PageId::Annotations));
 
         let written = run_bounded(jobs, MAX_CONCURRENT_IO, |page| async move {
             let key = match self.encode_page(page)? {
@@ -315,15 +377,17 @@ impl CatalogPartitions {
 
         let mut ptrs = base_ptrs.clone();
         ptrs.cs.clear();
+        ptrs.tile.clear();
+        ptrs.ann.clear();
         for (page, key) in written {
             match page {
                 PageId::Callsets(p) => set_pointer(&mut ptrs.callsets, p, key),
                 PageId::Subjects(s) => set_pointer(&mut ptrs.subjects, s, key),
                 PageId::Subj(s) => set_pointer(&mut ptrs.subj, s, key),
                 PageId::Pack(b) => set_pointer(&mut ptrs.pack, b, key),
-                PageId::Tile(t) => set_pointer(&mut ptrs.tile, t, key),
+                PageId::Tiles(p) => set_pointer(&mut ptrs.tiles, p, key),
                 PageId::Vec(s) => set_pointer(&mut ptrs.vec, s, key),
-                PageId::Ann(w) => set_pointer(&mut ptrs.ann, w, key),
+                PageId::Annotations(p) => set_pointer(&mut ptrs.annotations, p, key),
             }
         }
         Ok(ptrs)
@@ -345,8 +409,7 @@ impl CatalogPartitions {
                 frame(format!("cs/i{stripe:010}"), encode_subjects(stripe, &runs))
             }
             PageId::Pack(bucket) => {
-                let (lo, hi) = bucket_bounds(bucket, PACK_BUCKET_SHIFT);
-                let packs = self.blob_packs.range(BlobPackId(lo)..=BlobPackId(hi));
+                let packs = self.blob_packs.page(bucket).into_iter().flatten();
                 let packs: Vec<&BlobPackDescriptor> = packs.map(|(_, pack)| pack).collect();
                 if packs.is_empty() {
                     return Ok(None);
@@ -359,16 +422,17 @@ impl CatalogPartitions {
                 }
                 _ => Ok(None),
             },
-            PageId::Tile(id) => match self.super_tiles.get(&id) {
-                Some(desc) if !desc.stripes.is_empty() => frame(
-                    format!(
-                        "tile/c{:05}_w{:010}_g{:010}",
-                        id.window.contig.0, id.window.window_idx, id.stripe_group
-                    ),
-                    encode_json_frame(MAGIC_KV_PARTITION_V1, desc),
-                ),
-                _ => Ok(None),
-            },
+            PageId::Tiles(id) => {
+                let tiles = self.tiles_of_page(id);
+                if tiles.is_empty() {
+                    return Ok(None);
+                }
+                let namespace = format!(
+                    "tile/p{:05}_{:08}_{:08}",
+                    id.contig.0, id.windows, id.stripes
+                );
+                frame(namespace, encode_tiles(&tiles))
+            }
             PageId::Vec(stripe) => match self.stripe_vectors.get(&stripe) {
                 Some(rec) => frame(
                     format!("vec/s{:010}", stripe.0),
@@ -376,14 +440,54 @@ impl CatalogPartitions {
                 ),
                 None => Ok(None),
             },
-            PageId::Ann(window) => match self.annotations.get(&window) {
-                Some(rec) => frame(
-                    format!("ann/c{:05}_w{:010}", window.contig.0, window.window_idx),
-                    encode_json_frame(MAGIC_KV_PARTITION_V1, rec),
-                ),
-                None => Ok(None),
-            },
+            PageId::Annotations(id) => {
+                let (first, last) = id.windows();
+                let tables = self.annotations.range(first..=last);
+                let tables: Vec<&AnnotationTableRef> = tables.map(|(_, table)| table).collect();
+                if tables.is_empty() {
+                    return Ok(None);
+                }
+                let namespace = format!("ann/p{:05}_{:08}", id.contig.0, id.windows);
+                frame(namespace, encode_annotations(&tables))
+            }
         }
+    }
+
+    fn tile_pages(&self) -> impl Iterator<Item = WindowPageId> {
+        let tiles = self.super_tiles.iter();
+        tiles.flat_map(|(id, tile)| {
+            let stripes = tile.stripes.values().map(|t| t.stripe);
+            stripes.map(|stripe| WindowPageId::of_tile(id.window, stripe))
+        })
+    }
+
+    /// The tiles of a page, ascending by window and stripe.
+    fn tiles_of_page(&self, page: WindowPageId) -> Vec<(WindowId, &StripeStateRef)> {
+        let stripe_group = page.stripe_group();
+        let (first, last) = page.windows();
+        let id = |window| SuperTileId {
+            window,
+            stripe_group,
+        };
+        let tiles = self.super_tiles.range(id(first)..=id(last));
+        let tiles = tiles.filter(|(id, _)| id.stripe_group == stripe_group);
+        tiles
+            .flat_map(|(id, tile)| tile.stripes.values().map(|t| (id.window, t)))
+            .filter(|(_, tile)| page.has_stripe(tile.stripe))
+            .collect()
+    }
+
+    /// Adds a tile that was read from the catalog.
+    fn insert_tile(&mut self, window: WindowId, tile: StripeStateRef) {
+        let id = SuperTileId::from_window_and_stripe(window, tile.stripe);
+        let of_window = self.super_tiles.entry(id);
+        let of_window = of_window.or_insert_with(|| SuperTileDescriptor {
+            id,
+            stripes: BTreeMap::new(),
+        });
+        of_window
+            .stripes
+            .insert(tile.stripe.offset_in_group(), tile);
     }
 }
 
@@ -394,9 +498,9 @@ enum PageId {
     Subjects(u64),
     Subj(SubjectStripeId),
     Pack(u64),
-    Tile(SuperTileId),
+    Tiles(WindowPageId),
     Vec(SubjectStripeId),
-    Ann(WindowId),
+    Annotations(WindowPageId),
 }
 
 impl PageId {
@@ -407,20 +511,11 @@ impl PageId {
             Self::Subjects(s) => ptrs.subjects.get(&s),
             Self::Subj(s) => ptrs.subj.get(&s),
             Self::Pack(b) => ptrs.pack.get(&b),
-            Self::Tile(t) => ptrs.tile.get(&t),
+            Self::Tiles(p) => ptrs.tiles.get(&p),
             Self::Vec(s) => ptrs.vec.get(&s),
-            Self::Ann(w) => ptrs.ann.get(&w),
+            Self::Annotations(p) => ptrs.annotations.get(&p),
         }
     }
-}
-
-/// Inclusive id range covered by page `bucket`.
-fn bucket_bounds(bucket: u64, shift: u32) -> (u64, u64) {
-    let hi = bucket
-        .checked_add(1)
-        .and_then(|b| b.checked_mul(1_u64 << shift))
-        .map_or(u64::MAX, |v| v.saturating_sub(1));
-    (bucket << shift, hi)
 }
 
 fn set_pointer<P: Ord>(map: &mut BTreeMap<P, String>, page: P, key: Option<String>) {

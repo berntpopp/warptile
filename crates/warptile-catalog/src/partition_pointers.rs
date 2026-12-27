@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use warptile_core::{SubjectStripeId, SuperTileId, WindowId};
 
 use crate::frame::map_as_vec;
+pub use crate::tile_pages::WindowPageId;
 
 /// Hierarchical KV partition root pointers (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,27 +36,50 @@ pub struct PartitionPointers {
     /// Sealed `.blob` pack descriptor buckets (`pack_id >> 8` -> `pack/...` KV key).
     #[serde(with = "map_as_vec")]
     pub pack: BTreeMap<u64, String>,
-    /// Per-Super-Tile `.wtl` descriptors (`tile_id` -> `tile/...` KV key).
+    /// Where the tiles are, a page per window and stripe group as up to version 6 (`tile_id` ->
+    /// `tile/...` KV key). The next commit replaces them by `tiles`.
     #[serde(with = "map_as_vec")]
     pub tile: BTreeMap<SuperTileId, String>,
     /// Per-stripe MVCC vector + generation records (`stripe` -> `vec/...` KV key).
     #[serde(with = "map_as_vec")]
     pub vec: BTreeMap<SubjectStripeId, String>,
-    /// Per-window `.wtl.ann` annotation pointers (`window` -> `ann/...` KV key).
+    /// Where the `.wtl.ann` annotation tables are, a page per window as up to version 6 (`window` ->
+    /// `ann/...` KV key). The next commit replaces them by `annotations`.
     #[serde(with = "map_as_vec")]
     pub ann: BTreeMap<WindowId, String>,
+    /// Pages that say where the tiles of 256 windows are (-> `tile/p...` KV key).
+    #[serde(
+        default,
+        with = "map_as_vec",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub tiles: BTreeMap<WindowPageId, String>,
+    /// Pages that say where the annotation tables of 256 windows are (-> `ann/p...` KV key).
+    #[serde(
+        default,
+        with = "map_as_vec",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub annotations: BTreeMap<WindowPageId, String>,
 }
 
 impl PartitionPointers {
-    /// Without the pages of callsets, subjects and karyotypes, which refer to no objects.
+    /// Without the pages of callsets, subjects and karyotypes, which refer to no objects, and of
+    /// packs, which [`crate::pack_files`] looks at one after the other.
     pub(crate) fn without_people(&self) -> Self {
         Self {
-            pack: self.pack.clone(),
             tile: self.tile.clone(),
             vec: self.vec.clone(),
             ann: self.ann.clone(),
+            tiles: self.tiles.clone(),
+            annotations: self.annotations.clone(),
             ..Self::default()
         }
+    }
+
+    /// Whether there are pages of many windows, whose entries can name parts of packed objects.
+    pub(crate) fn is_packed(&self) -> bool {
+        !(self.tiles.is_empty() && self.annotations.is_empty())
     }
 
     /// Whether a release that writes compact pages wrote any of callsets, karyotypes or packs.

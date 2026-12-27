@@ -366,7 +366,7 @@ warptile gene-test --store "$STORE" --traits status --case-control --where 'lof 
 - One language for `query`, `export`, `gwas`, `gene-test` and `compound-het`: fields of the allele (`pos`,
   `type`, `af`, `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
   `annotate`), and genotypes of a person or group (`any`, `all`, `none`, `count`, `frac` of `carrier`, `het`,
-  `hom`, `called`, `gq >= 20`, `depth >= 20`). `in_bed(NAME)` or `in_bed(@FILE)` keeps regions.
+  `hom`, `called`, `gq >= 20`, `depth >= 20`) and `af`, `hwe` and `callrate` of a group. `in_bed(NAME)` or `in_bed(@FILE)` keeps regions.
 - `dp`, `ad` and `ab` are the read depth in the VCF, the reads of the allele and the quotient of
   both: `any("CHILD", het and dp >= 10 and 0.25 <= ab <= 0.75)`. This needs the profile `clinical-dual` or
   `biobank-dual`; the latter knows depths above 254 only as "255 or more".
@@ -392,8 +392,8 @@ warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates covariates.t
   autosomal sites. A multi-allelic site is tested one allele at a time; `plink2` fits its alleles
   jointly.
 - Both tables have the sample name (or `id:<number>`) first and then numeric columns. `NA`, `nan`,
-  `.` and empty cells are missing. `-9` is a number. `--covar-names` picks covariate columns; the
-  default is all of them.
+  `.` and empty cells are missing. `-9` is a number. `--covar-names` picks covariate columns (default: all).
+  A name for `--out` that ends in `.gz` compresses the table (`BGZF`) to about a quarter.
 - A subject takes part if it has the trait, every covariate and a genotype at the site. The t
   distribution has `N - k - 2` degrees of freedom for `k` covariates.
 - A covariate with one value among the subjects of a trait is ignored for it and listed in
@@ -429,6 +429,19 @@ A store with the `locus-gt` profile keeps no qualities, so there the option is a
 Extreme values of a quantitative trait make p-values of rare alleles far too small. Warptile warns about
 such traits; `--rank-normalize` replaces the values by normal quantiles of their ranks.
 
+People, alleles and genotypes are chosen with the language of [Filters](#filters---where), here and in `gene-test`:
+
+```bash
+warptile gwas --store "$STORE" --traits status --case-control --samples 'sex == 2 and age >= 60 and batch != 3' \
+  --where 'af(tested) >= 0.01 and callrate(tested) >= 0.98 and hwe(tested_controls) >= 1e-6' \
+  --genotypes 'gq >= 20 and dp >= 10 and (hom or 0.25 <= ab <= 0.75)' --max-p 1e-5 --out hits.tsv
+```
+
+- `--samples` leaves out people without the attribute, and the status tells how many. `tested` is who is left.
+- `--genotypes` makes a call missing, never `0/0`, if an allele it carries fails. It asks calls with an alternate allele
+  only; `--min-gq` and `--min-depth` are for all. Then every tested genotype has to be read.
+- `--max-p` writes fewer lines; the status has the number of all tests and their inflation (`lambda_gc`).
+
 ### Relatives (`relatedness`)
 
 ```bash
@@ -457,10 +470,10 @@ in proportion to their kinship. The status has its share of the variance (`polyg
 - Only the listed pairs are related. Add principal components as covariates for different ancestry. A group
   of relatives has at most 2,000 people.
 
-`gwas --loco` also accounts for a prediction of the trait from the common alleles of all other autosomes, by
-ridge regression as in REGENIE. Many small effects then inflate the test less and hide fewer alleles. It
-needs genome-wide data of some hundred people or more. Quantitative traits (and `XTY`) are tested less the
-prediction; for case-control traits it is a covariate. Add `--related` if there are many close relatives.
+`gwas --loco` also accounts for a prediction of the trait from common alleles of all other autosomes, by ridge
+regression as in REGENIE. Many small effects then inflate the test less and hide fewer alleles. It needs data of the
+whole genome and some hundred people. It plans with half of the free memory (`--loco-memory`). Quantitative traits (and
+`XTY`) are tested less the prediction; for case-control traits it is a covariate. Add `--related` for close relatives.
 
 ### Sex (`sex-check`)
 
@@ -552,7 +565,8 @@ warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --cov
 
 - Needs an annotation (`annotate --input`) but no annotated or multi-sample VCF. A mask names the
   effects to test together: terms separated by `,` are alternatives, `+` joins conditions. Quote masks
-  with `>`. The default is `high=HIGH` and `high_moderate=HIGH,MODERATE`.
+  with `>`. The default is `high=HIGH` and `high_moderate=HIGH,MODERATE`. `--mask-where 'NAME=EXPR'` takes a filter.
+- `--regions FILE` tests the regions of a `BED` file, by the names in its fourth column, instead of genes.
 - An effect counts only for the gene it is about. An allele without a score does not pass a limit on
   it; an allele without a population frequency counts as rare.
 - `P_BURDEN` tests the largest dosage over the alleles, with `BETA` and `SE`. `P_SKAT` allows effects in
@@ -567,11 +581,6 @@ warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --cov
 
 ## Verification Contract
 
-All workspace crates target **Rust Edition 2024** with `#![forbid(unsafe_code)]`,
-strict `clippy::all` + `clippy::pedantic` + denied `unwrap`/`expect`/`panic`/
-indexing/truncation in non-test code, explicit fixed-width wire types, IEEE
-CRC32 framing, and a `< 650` physical-line gate (`scripts/check_file_size.sh`).
-
 ```bash
 make dev        # Verify toolchain and fetch locked dependencies
 make quality    # rustfmt check, clippy --all-targets -D warnings, <=649-line gate
@@ -583,22 +592,13 @@ make bench      # Quick Criterion smoke run across all benchmark suites
 ## Criterion Benchmark Suites
 
 ```bash
-# Quick smoke run across codec, capsule, and billion-subject cascade suites
-cargo bench --locked -p warptile-codec --bench sfs_postings -- --quick
+cargo bench --locked -p warptile-codec --bench sfs_postings -- --quick   # omit `-- --quick` for all samples
 cargo bench --locked -p warptile-capsule --bench capsule_differ -- --quick
 cargo bench --locked -p warptile-stripe --bench billion_subject_cascade -- --quick
-
-# Full Criterion statistical sampling (omit -- --quick)
-cargo bench --locked -p warptile-codec --bench sfs_postings
-cargo bench --locked -p warptile-capsule --bench capsule_differ
-cargo bench --locked -p warptile-stripe --bench billion_subject_cascade
 ```
 
 - `sfs_postings`: SFS compression ratios (`bytes/carrier`) and throughput across
-  `RareMiniBlock` v2 Singleton (`k=1`, **`~2.78 B/carrier`**), Ultra-Rare (`k=10`),
-  and Rare (`k=250`), plus `CommonPlaneBlock` (`k=2,000` 16-hop complement LD &
-  `k≈20,000` `2W` PBWT at **`~0.34–0.46 B/carrier`**), LUT `AlleleSnvCodec`,
-  `EpochDeltaStream`, L1d `FsstSymbolTable` (**`> 1.1 GiB/s`** decompress), and
+  `RareMiniBlock` v2 and `CommonPlaneBlock`, `AlleleSnvCodec`, `EpochDeltaStream`, `FsstSymbolTable`, and
   vectorized `ComplementBsiWindow`.
 - `capsule_differ`: $O(|E_{v1}| + |E_{v2}|)$ `CapsuleDiffer::diff_replace`,
   `diff_delete`, and streaming `diff_readers` at `1,000` and `10,000` records
@@ -628,13 +628,12 @@ gcloud compute ssh warptile-spot-bench --zone=us-central1-a -- \
 GCP_PROJECT=<your-project> ./scripts/gcp/teardown.sh
 ```
 
-`make gcs-check` runs a store lifecycle against `scripts/gcs/fake_gcs.py`, a local stand-in for the
-Cloud Storage calls Warptile makes. It requires the same results as a local store with a clean
-network, tiny list pages, failed requests and lost replies, then checks recovery after `kill -9` and
-that a GDPR shred removes the subject's objects. The stand-in follows Google's public documentation;
-it does not test authentication, quotas, real latency, or bucket settings such as soft delete and
-object versioning. **Soft delete is on by default for new buckets and keeps deleted objects for
-7 days**, so turn it off (and leave versioning off) if a shred must take effect immediately.
+`make gcs-check` runs a store lifecycle and several machines against `scripts/gcs/fake_gcs.py`, a local
+stand-in for Cloud Storage. The results must equal those of a local store, also with failed requests,
+lost replies and `kill -9`. `scripts/gcs/real.sh` does the same on a real bucket: a lifecycle, crashes at
+every point, two machines at once, and commands that outlast a sign-in. **Soft delete is on by default
+for new buckets and keeps deleted objects for 7 days**, so turn it off (and leave versioning off) if a
+shred must take effect immediately.
 
 ## Binary Format Specifications
 
@@ -645,5 +644,5 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
-- [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md) and [Tiles Divided into Parts](docs/spec/tile-parts-v1.md)
+- [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), and [Packed Objects](docs/spec/packed-objects-v1.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)

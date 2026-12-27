@@ -12,16 +12,16 @@ reads the rules that the specification leaves open.
 import argparse, sys
 from fractions import Fraction
 
-from language import LARGEST_DEPTH, FilterError, Language, compare, compare_least, kleene, read_definitions
+from language import LARGEST_DEPTH, NUMBERS, FilterError, Language, compare, compare_least, kleene, read_definitions
 from model import IMPACTS, LOFS, READINGS, Call, Entry, bare, is_het, is_hom, is_witness, load
 
 ORDERS = {"impact": IMPACTS, "lof": LOFS}
 
 
 class Oracle:
-    def __init__(self, cohort, groups=(), definitions=()):
+    def __init__(self, cohort, groups=(), definitions=(), tested=None):
         self.cohort = cohort
-        self.language = Language(cohort, groups, definitions)
+        self.language = Language(cohort, groups, definitions, tested)
 
     def select(self, text):
         """Selected alleles as {(chrom, pos, ref, alt): genes}, and the set of unknown ones."""
@@ -48,7 +48,11 @@ class Oracle:
             if id(samples) not in counts:
                 counts[id(samples)] = self.count(samples, allele)
             count, present = counts[id(samples)]
-            if function == "frac":
+            if function in NUMBERS and function != "callrate":
+                calls = [(n, self.call(allele, n, samples.technology)) for n in samples.names]
+                value = self.cohort.statistics(allele, calls)[function]
+                return None if value is None else compare(value, op, number)
+            if function in ("frac", "callrate"):
                 if not present:
                     return None
                 count = Fraction(count, present)
@@ -67,6 +71,9 @@ class Oracle:
             return (node[3] in value) == (node[2] == "==")
         return compare(value, node[2], node[3])
 
+    def call(self, allele, name, technology):
+        return allele.resolved[name] if technology is None else self.cohort.call_of(allele, name, technology)
+
     def count(self, samples, allele):
         """Samples that meet the condition, and samples with a copy of the locus."""
         count = present = 0
@@ -74,10 +81,7 @@ class Oracle:
             if not self.cohort.has_copy(name, allele):
                 continue
             present += 1
-            if samples.technology is None:
-                call = allele.resolved[name]
-            else:
-                call = self.cohort.call_of(allele, name, samples.technology)
+            call = self.call(allele, name, samples.technology)
             depth = None
             track = self.cohort.coverage.get(name)
             if samples.uses_depth and track:

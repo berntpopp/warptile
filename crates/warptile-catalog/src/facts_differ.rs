@@ -36,7 +36,8 @@ pub fn derive_callset_facts(
     sub: &CallsetSubmission,
     min_dp: u32,
 ) -> Result<BTreeSet<WindowFact>, CoreError> {
-    let (mut facts, seen) = derive_facts(sub, min_dp)?;
+    let (facts, seen) = derive_facts(sub, min_dp)?;
+    let mut facts: BTreeSet<WindowFact> = facts.into_iter().collect();
     let mut by_window: BTreeMap<WindowId, Vec<PhaseFact>> = BTreeMap::new();
     for (window, phase) in seen {
         by_window.entry(window).or_default().push(phase);
@@ -64,7 +65,8 @@ pub fn derive_partial_facts(
     Ok(facts.into_iter().chain(seen).collect())
 }
 
-type DerivedFacts = (BTreeSet<WindowFact>, Vec<(WindowId, PhaseFact)>);
+/// Facts in ascending order, each once, and the observed phase of calls without an allele.
+type DerivedFacts = (Vec<WindowFact>, Vec<(WindowId, PhaseFact)>);
 
 #[expect(
     clippy::too_many_lines,
@@ -73,7 +75,7 @@ type DerivedFacts = (BTreeSet<WindowFact>, Vec<(WindowId, PhaseFact)>);
 fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, CoreError> {
     let slot = SlotKind::of(sub.partition);
     let germline = slot == SlotKind::Germline;
-    let mut facts: BTreeSet<WindowFact> = BTreeSet::new();
+    let mut facts: Vec<WindowFact> = Vec::with_capacity(sub.records.len());
     let mut phase = PhaseObservations::new(sub);
     let mut records_by_uid: AlleleUidHashMap<&CapsuleVariantRecord> = AlleleUidHashMap::default();
     let mut ploidy_intervals: Vec<PloidyInterval> = if germline {
@@ -108,7 +110,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                 })?;
                 let band = CallabilityBand::from_call(rec.gq_opt(), rec.dp_opt(), min_dp);
                 for (w, s, e) in split_by_window(contig, pos, end)? {
-                    facts.insert((
+                    facts.push((
                         w,
                         Fact::Band(BandFact {
                             subject: sub.subject,
@@ -183,7 +185,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                 } else {
                     Fact::Band(band)
                 };
-                facts.insert((w, fact));
+                facts.push((w, fact));
                 phase.add_block(block, w, s, e);
             }
             if block.band != CallabilityBand::Band0Uncallable {
@@ -245,7 +247,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
         }
         for p in &merge_touching(ploidy_intervals) {
             for (w, s, e) in split_by_window(p.contig, p.start_0based, p.end_0based_excl)? {
-                facts.insert((
+                facts.push((
                     w,
                     Fact::Ploidy(PloidyFact {
                         subject: sub.subject,
@@ -258,6 +260,8 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
             }
         }
     }
+    facts.sort_unstable();
+    facts.dedup();
     Ok((facts, phase.seen))
 }
 
@@ -364,7 +368,7 @@ fn merge_overlapping(mut intervals: Vec<(ContigId, u32, u32)>) -> Vec<(ContigId,
 /// Records the `*` copies written in a genotype. They are observed alleles, so they are kept apart
 /// from the `*` inferred from an upstream deletion.
 fn insert_explicit_star(
-    facts: &mut BTreeSet<WindowFact>,
+    facts: &mut Vec<WindowFact>,
     sub: &CallsetSubmission,
     rec: &CapsuleVariantRecord,
 ) {
@@ -376,7 +380,7 @@ fn insert_explicit_star(
     if dosage == 0 {
         return;
     }
-    facts.insert((
+    facts.push((
         WindowId::from_linear_pos(contig, pos).0,
         Fact::Star(StarFact {
             subject: sub.subject,
@@ -518,12 +522,12 @@ fn merge_touching(mut intervals: Vec<PloidyInterval>) -> Vec<PloidyInterval> {
 }
 
 fn insert_witness_fact(
-    facts: &mut BTreeSet<WindowFact>,
+    facts: &mut Vec<WindowFact>,
     sub: &CallsetSubmission,
     w: SubthresholdWitness,
 ) {
     let win = WindowId::from_linear_pos(w.contig, w.pos_0based).0;
-    facts.insert((
+    facts.push((
         win,
         Fact::Witness(WitnessFact {
             subject: sub.subject,

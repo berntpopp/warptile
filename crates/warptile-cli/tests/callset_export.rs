@@ -4,10 +4,13 @@
 
 mod common;
 
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
+
 use std::fs;
 use std::path::Path;
 
-use common::{HEADER, Store, files_below};
+use common::{HEADER, Store};
 use warptile_stripe::SuperTile;
 
 /// `chr1:300 G>T` is carried by A alone, and so is the `G` allele of `chr1:400`.
@@ -333,7 +336,7 @@ fn erased_alleles_leave_the_tiles_of_stores_without_capsules() {
             assert_eq!(shred["pruned_alleles"], 1, "{profile} {load:?}");
             store.run("compact", &["--force"]);
             let root = store.path("store/data");
-            let tiles = files_below(Path::new(&root)).into_iter();
+            let tiles = pieces::pieces_below(Path::new(&root)).into_iter();
             let mut tiles =
                 tiles.filter(|(name, _)| Path::new(name).extension().is_some_and(|e| e == "wtl"));
             let (_, tile) = tiles.next().unwrap();

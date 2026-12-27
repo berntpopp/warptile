@@ -138,6 +138,31 @@ impl CommonSitePosting {
     }
 }
 
+/// A decoded site. Its other planes are checked to be parts of its carriers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedCommonSite {
+    site_key: u32,
+    carriers: Bitmap,
+    hom_alt: Bitmap,
+    phased: Option<Bitmap>,
+    pass: Option<Bitmap>,
+}
+
+impl DecodedCommonSite {
+    /// Key within the block.
+    #[must_use]
+    pub const fn site_key(&self) -> u32 {
+        self.site_key
+    }
+
+    /// Carriers, homozygous carriers, and phased and passing ones, where `None` stands for all
+    /// carriers.
+    #[must_use]
+    pub fn into_planes(self) -> (Bitmap, Bitmap, Option<Bitmap>, Option<Bitmap>) {
+        (self.carriers, self.hom_alt, self.phased, self.pass)
+    }
+}
+
 /// Result of encoding a [`CommonPlaneBlock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedCommonBlock {
@@ -208,6 +233,16 @@ fn best_anchor(
     Some((index - j, is_comp, diff))
 }
 
+fn ensure_common(site_key: u32, carriers: &Bitmap) -> Result<(), CoreError> {
+    let count = carriers.cardinality();
+    if count < u64::from(COMMON_PLANE_THRESHOLD) {
+        return Err(codec_err(format!(
+            "site {site_key} has k_stripe {count} < {COMMON_PLANE_THRESHOLD}; route to Rare Plane",
+        )));
+    }
+    Ok(())
+}
+
 fn validate_refs(universe: u32, sites: &[CommonSiteRef<'_>]) -> Result<(), CoreError> {
     if universe == 0 || universe > STRIPE_WIDTH {
         return Err(codec_err("common-plane universe outside 1..=65536"));
@@ -218,13 +253,7 @@ fn validate_refs(universe: u32, sites: &[CommonSiteRef<'_>]) -> Result<(), CoreE
             return Err(codec_err("common-plane site keys must strictly increase"));
         }
         prev = Some(site.site_key);
-        let count = site.carriers.cardinality();
-        if count < u64::from(COMMON_PLANE_THRESHOLD) {
-            return Err(codec_err(format!(
-                "site {} has k_stripe {count} < {COMMON_PLANE_THRESHOLD}; route to Rare Plane",
-                site.site_key,
-            )));
-        }
+        ensure_common(site.site_key, site.carriers)?;
         ensure_subject_bound(site.carriers, universe)?;
         for (name, plane) in [
             ("HOM_ALT", site.hom_alt),
@@ -397,42 +426,63 @@ impl CommonPlaneBlock {
     /// # Errors
     /// Returns a wire or codec error for malformed input.
     pub fn decode_with_encodings(bytes: &[u8]) -> Result<(Self, Vec<PostingEncoding>), CoreError> {
+        let (universe, sites, encodings) = Self::decode_sites(bytes)?;
+        let posting = |site: DecodedCommonSite| CommonSitePosting {
+            site_key: site.site_key,
+            phased: site.phased.unwrap_or_else(|| site.carriers.clone()),
+            pass: site.pass.unwrap_or_else(|| site.carriers.clone()),
+            carriers: site.carriers,
+            hom_alt: site.hom_alt,
+        };
+        let sites = sites.into_iter().map(posting).collect();
+        Ok((Self { universe, sites }, encodings))
+    }
+
+    /// Decodes and checks the universe and sites of a block and the posting encoding of each site.
+    ///
+    /// # Errors
+    /// Returns a wire or codec error for malformed input.
+    pub fn decode_sites(
+        bytes: &[u8],
+    ) -> Result<(u32, Vec<DecodedCommonSite>, Vec<PostingEncoding>), CoreError> {
         let raw = decompress_plane_block(bytes, MAX_COMMON_BLOCK_RAW_BYTES)?;
         let mut cur = WireCursor::new(&raw);
         expect_tag(&mut cur, COMMON_BLOCK_TAG)?;
-        let mut block = Self::new(cur.read_u32()?)?;
+        let Self { universe, .. } = Self::new(cur.read_u32()?)?;
         let count = read_count(&mut cur, 6, "common-plane site count")?;
         let mut pbwt: Option<(PbwtState, usize)> = None;
+        let mut sites: Vec<DecodedCommonSite> = Vec::with_capacity(count);
         let mut encodings: Vec<PostingEncoding> = Vec::with_capacity(count);
-        let mut prev_key: Option<u32> = None;
 
         for _ in 0..count {
             let gap = read_varint_u32(&mut cur, "site key gap")?;
-            let site_key = match prev_key {
+            let site_key = match sites.last().map(|site| site.site_key) {
                 None => gap,
                 Some(p) if gap > 0 => p.checked_add(gap).ok_or(CoreError::IntegerOverflow {
                     context: "site key accumulation",
                 })?,
                 Some(_) => return Err(codec_err("zero site key gap")),
             };
-            prev_key = Some(site_key);
             let encoding = PostingEncoding::from_u8(cur.read_u8()?)?;
             let payload_len = read_varint_usize(&mut cur, "posting payload length")?;
             let payload = cur.read_slice(payload_len)?;
 
-            let (carriers, inline_hom) =
-                block.decode_carriers_and_hom(encoding, payload, &mut pbwt, &encodings)?;
-            ensure_subject_bound(&carriers, block.universe)?;
+            let (carriers, inline_hom) = decode_carriers_and_hom(
+                universe, &sites, encoding, payload, &mut pbwt, &encodings,
+            )?;
+            ensure_subject_bound(&carriers, universe)?;
+            ensure_common(site_key, &carriers)?;
+            // Each plane is checked to be a part of the carriers.
             let hom_alt = if let Some(hom) = inline_hom {
-                ensure_subject_bound(&hom, block.universe)?;
                 hom
             } else {
-                read_subset_plane(&mut cur, &carriers, block.universe, "HOM_ALT")?
+                read_subset_plane(&mut cur, &carriers, universe, "HOM_ALT")?
+                    .unwrap_or_else(|| carriers.clone())
             };
-            let phased = read_subset_plane(&mut cur, &carriers, block.universe, "PHASE")?;
-            let pass = read_subset_plane(&mut cur, &carriers, block.universe, "PASS")?;
+            let phased = read_subset_plane(&mut cur, &carriers, universe, "PHASE")?;
+            let pass = read_subset_plane(&mut cur, &carriers, universe, "PASS")?;
 
-            block.sites.push(CommonSitePosting {
+            sites.push(DecodedCommonSite {
                 site_key,
                 carriers,
                 hom_alt,
@@ -445,69 +495,68 @@ impl CommonPlaneBlock {
         if !cur.is_eof() {
             return Err(codec_err("trailing bytes after common-plane block"));
         }
-        block.validate()?;
-        Ok((block, encodings))
+        Ok((universe, sites, encodings))
     }
+}
 
-    fn decode_carriers_and_hom(
-        &self,
-        encoding: PostingEncoding,
-        payload: &[u8],
-        pbwt: &mut Option<(PbwtState, usize)>,
-        encodings: &[PostingEncoding],
-    ) -> Result<(Bitmap, Option<Bitmap>), CoreError> {
-        match encoding {
-            PostingEncoding::Roaring => Ok((bitmap_from_portable(payload)?, None)),
-            PostingEncoding::PbwtRle => {
-                if pbwt.is_none() {
-                    *pbwt = Some((PbwtState::identity(self.universe)?, 0));
-                }
-                let Some((state, applied)) = pbwt.as_mut() else {
-                    return Err(codec_err("missing PBWT state"));
-                };
-                while *applied < self.sites.len() {
-                    if let Some(prev_site) = self.sites.get(*applied) {
-                        state.advance(&prev_site.carriers, &prev_site.hom_alt);
-                    }
-                    *applied += 1;
-                }
-                let (inline_hom_alt, runs) = decode_pbwt_runs(payload, self.universe)?;
-                if inline_hom_alt {
-                    let (carriers, hom_alt) = state.decode_2w_and_advance(&runs)?;
-                    *applied += 1;
-                    Ok((carriers, Some(hom_alt)))
-                } else {
-                    Ok((state.decode_1w(&runs)?, None))
-                }
+fn decode_carriers_and_hom(
+    universe: u32,
+    sites: &[DecodedCommonSite],
+    encoding: PostingEncoding,
+    payload: &[u8],
+    pbwt: &mut Option<(PbwtState, usize)>,
+    encodings: &[PostingEncoding],
+) -> Result<(Bitmap, Option<Bitmap>), CoreError> {
+    match encoding {
+        PostingEncoding::Roaring => Ok((bitmap_from_portable(payload)?, None)),
+        PostingEncoding::PbwtRle => {
+            if pbwt.is_none() {
+                *pbwt = Some((PbwtState::identity(universe)?, 0));
             }
-            PostingEncoding::LdDifflist => {
-                let mut cur = WireCursor::new(payload);
-                let tag = read_varint_usize(&mut cur, "LD anchor distance")?;
-                let is_comp = (tag & 1) == 1;
-                let back = tag >> 1;
-                let diff = u16s_to_bitmap(&read_u16_gaps(&mut cur)?);
-                if !cur.is_eof() {
-                    return Err(codec_err("trailing bytes in LD-difflist payload"));
+            let Some((state, applied)) = pbwt.as_mut() else {
+                return Err(codec_err("missing PBWT state"));
+            };
+            while *applied < sites.len() {
+                if let Some(prev_site) = sites.get(*applied) {
+                    state.advance(&prev_site.carriers, &prev_site.hom_alt);
                 }
-                let index = self.sites.len();
-                let anchor_idx = index
-                    .checked_sub(back)
-                    .filter(|_| back > 0)
-                    .ok_or_else(|| codec_err("LD anchor distance out of block"))?;
-                if encodings.get(anchor_idx) == Some(&PostingEncoding::LdDifflist) {
-                    return Err(codec_err("LD-difflist anchor must not be a difflist"));
-                }
-                let anchor = self
-                    .sites
-                    .get(anchor_idx)
-                    .ok_or_else(|| codec_err("LD anchor site missing"))?;
-                if is_comp {
-                    ensure_subject_bound(&diff, self.universe)?;
-                    let inv = Bitmap::from_range(0..self.universe).andnot(&anchor.carriers);
-                    Ok((inv.xor(&diff), None))
-                } else {
-                    Ok((anchor.carriers.xor(&diff), None))
-                }
+                *applied += 1;
+            }
+            let (inline_hom_alt, runs) = decode_pbwt_runs(payload, universe)?;
+            if inline_hom_alt {
+                let (carriers, hom_alt) = state.decode_2w_and_advance(&runs)?;
+                *applied += 1;
+                Ok((carriers, Some(hom_alt)))
+            } else {
+                Ok((state.decode_1w(&runs)?, None))
+            }
+        }
+        PostingEncoding::LdDifflist => {
+            let mut cur = WireCursor::new(payload);
+            let tag = read_varint_usize(&mut cur, "LD anchor distance")?;
+            let is_comp = (tag & 1) == 1;
+            let back = tag >> 1;
+            let diff = u16s_to_bitmap(&read_u16_gaps(&mut cur)?);
+            if !cur.is_eof() {
+                return Err(codec_err("trailing bytes in LD-difflist payload"));
+            }
+            let index = sites.len();
+            let anchor_idx = index
+                .checked_sub(back)
+                .filter(|_| back > 0)
+                .ok_or_else(|| codec_err("LD anchor distance out of block"))?;
+            if encodings.get(anchor_idx) == Some(&PostingEncoding::LdDifflist) {
+                return Err(codec_err("LD-difflist anchor must not be a difflist"));
+            }
+            let anchor = sites
+                .get(anchor_idx)
+                .ok_or_else(|| codec_err("LD anchor site missing"))?;
+            if is_comp {
+                ensure_subject_bound(&diff, universe)?;
+                let inv = Bitmap::from_range(0..universe).andnot(&anchor.carriers);
+                Ok((inv.xor(&diff), None))
+            } else {
+                Ok((anchor.carriers.xor(&diff), None))
             }
         }
     }

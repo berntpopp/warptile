@@ -1,4 +1,4 @@
-//! Shared trained Zstd dictionary `.blob` pack v2 codec, encryption auto-bypass, and pack-dict
+//! Shared Zstd dictionary `.blob` pack v2 codec, encryption auto-bypass, and pack-dict
 //! cache.
 //!
 //! Layout of a v2 dictionary-compressed `.blob` pack (little-endian):
@@ -12,7 +12,7 @@
 //! | `24` | `1536` | fixed slot table `(callset_id: u64, offset: u64, length: u32, crc32: u32)` |
 //! | `1560` | `4` | `dict_len` (`<= MAX_BLOB_DICT_BYTES`) |
 //! | `1564` | `4` | `dict_crc32` (IEEE CRC32 of dictionary bytes) |
-//! | `1568` | `dict_len` | shared Zstd dictionary: trained, or for large packs excerpts of its capsules |
+//! | `1568` | `dict_len` | shared Zstd dictionary: excerpts of two capsules; older versions trained it |
 //! | `1568 + dict_len` | ... | per-slot `[raw_len: u32 LE][zstd_dict_compressed_bytes]` |
 //!
 //! Because every capsule slot is compressed independently against the pack's shared dictionary,
@@ -39,14 +39,10 @@ use crate::frame::{len_u32, len_u64, store_err, to_usize};
 
 /// Magic header for `.blob` v2 dictionary-compressed capsule packs.
 pub const MAGIC_BLOB_PACK_V2: [u8; 8] = *b"WPBL\x02\x00\x00\x00";
-/// Minimum number of capsules in a pack before dictionary training is attempted.
+/// Minimum number of capsules in a pack for which it gets a dictionary.
 pub const MIN_DICT_PACK_CAPSULES: usize = 8;
-/// Target Zstd dictionary size (`32 KiB`) trained per plaintext `.blob` pack.
-pub const BLOB_DICT_TARGET_BYTES: usize = 32 * 1024;
 /// Capsules of a pack that a thread compresses at least.
 const SLOTS_PER_THREAD: usize = 8;
-/// Minimum Zstd dictionary size (`1 KiB`) requested when packing smaller capsule batches.
-const BLOB_DICT_MIN_BYTES: usize = 1024;
 /// Fixed dictionary header length (`dict_len: u32` + `dict_crc32: u32`).
 pub const BLOB_DICT_HEADER_LEN: usize = 8;
 /// Hard upper bound (`1 MiB`) on a stored `.blob` pack Zstd dictionary.
@@ -54,11 +50,9 @@ pub const MAX_BLOB_DICT_BYTES: u64 = 1024 * 1024;
 /// Hard upper bound (`256 MiB`) on a single decompressed `.warp` capsule payload.
 pub const MAX_CAPSULE_BYTES: u64 = 256 * 1024 * 1024;
 
-const DICT_ZSTD_LEVEL: i32 = 3;
-/// Size of the capsules of a pack up to which a dictionary is trained. Training takes about ten
-/// times as long as the compression and hardly runs in parallel, because it needs the cache of a
-/// whole core. For larger packs, two excerpts serve nearly as well.
-const MAX_TRAIN_TOTAL_BYTES: usize = 1024 * 1024;
+/// A trained dictionary at level 3 takes about 1.6 times the time of the whole import, and the files
+/// are between 3 % smaller and 5 % larger.
+const DICT_ZSTD_LEVEL: i32 = 7;
 /// Bytes of each of the two excerpts.
 const EXCERPT_BYTES: usize = 64 * 1024;
 /// First bytes of a trained dictionary (`ZSTD_MAGIC_DICTIONARY`). Any other is used as plain content.
@@ -69,7 +63,7 @@ const WARP_MODE_FLAGS_OFFSET: usize = 27;
 /// Returns `true` if `bytes` is a `WARPENC1` AEAD envelope or an encrypted `.warp` v1 capsule.
 ///
 /// High-entropy encrypted ciphertexts cannot benefit from dictionary compression and automatically
-/// bypass training to avoid wasted CPU.
+/// have none.
 #[must_use]
 pub fn is_encrypted_warp_capsule(bytes: &[u8]) -> bool {
     if bytes.starts_with(&MAGIC_WARPENC_V1) {
@@ -86,8 +80,8 @@ pub fn is_encrypted_warp_capsule(bytes: &[u8]) -> bool {
 /// Returns `true` if `bytes` is a `.warp` v1 capsule whose sections are already individually
 /// Zstd-compressed (`MODE_FLAG_RAW_SECTIONS` is clear).
 ///
-/// Running outer `.blob` v2 Zstd dictionary training over already-Zstd payloads wastes CPU with
-/// zero compression gain and automatically bypasses training.
+/// Running outer `.blob` v2 Zstd compression over already-Zstd payloads wastes CPU with
+/// zero compression gain, so it is left out.
 #[must_use]
 pub fn is_already_zstd_warp_capsule(bytes: &[u8]) -> bool {
     if bytes.starts_with(&MAGIC_WARP_V1)
@@ -101,7 +95,7 @@ pub fn is_already_zstd_warp_capsule(bytes: &[u8]) -> bool {
 /// Attempts to build a v2 dictionary-compressed `.blob` pack from plaintext raw-section capsules.
 ///
 /// Returns `Ok(None)` when the pack has fewer than [`MIN_DICT_PACK_CAPSULES`] capsules, contains
-/// any encrypted or already-Zstd-compressed `.warp` capsule, dictionary training fails, or
+/// any encrypted or already-Zstd-compressed `.warp` capsule, has no usable dictionary, or
 /// dictionary packing does not save at least 5% relative to raw payload bytes
 /// (`dict_header + dict + compressed_slots < raw_total * 95 / 100`).
 pub(crate) fn try_build_dict_pack(
@@ -120,7 +114,7 @@ pub(crate) fn try_build_dict_pack(
         return Ok(None);
     }
 
-    let Some(dict) = make_dict(slices, raw_total_bytes) else {
+    let Some(dict) = make_dict(slices) else {
         return Ok(None);
     };
     if dict.is_empty() || u64::try_from(dict.len()).unwrap_or(u64::MAX) > MAX_BLOB_DICT_BYTES {
@@ -243,13 +237,9 @@ fn encode_v2_pack(
     })
 }
 
-/// A dictionary for `slices`, from nothing but them: a pack without a subject must not have parts of
-/// their data.
-fn make_dict(slices: &[&[u8]], raw_total_bytes: usize) -> Option<Vec<u8>> {
-    if raw_total_bytes <= MAX_TRAIN_TOTAL_BYTES {
-        let target = (raw_total_bytes / 10).clamp(BLOB_DICT_MIN_BYTES, BLOB_DICT_TARGET_BYTES);
-        return zstd::dict::from_samples(slices, target).ok();
-    }
+/// The beginnings of two of the `slices` as their dictionary. It is made from nothing but them: a pack
+/// without a subject must not have parts of their data.
+fn make_dict(slices: &[&[u8]]) -> Option<Vec<u8>> {
     let excerpt = |s: &&[u8]| s.get(..EXCERPT_BYTES).unwrap_or(s).to_vec();
     let of_two = [slices.first()?, slices.get(slices.len() / 2)?].map(excerpt);
     let dict = of_two.concat();
@@ -368,29 +358,24 @@ pub(crate) fn decompress_slot_with_dict(
     Ok(out)
 }
 
-/// Thread-safe in-memory cache of verified v2 pack dictionaries keyed by [`BlobPackId`].
+/// Thread-safe in-memory cache of verified v2 pack dictionaries by the key of the pack object. An id
+/// may get another object, but an object never changes.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PackDictCache {
-    entries: Arc<RwLock<BTreeMap<BlobPackId, Arc<[u8]>>>>,
+    entries: Arc<RwLock<BTreeMap<String, Arc<[u8]>>>>,
 }
 
 impl PackDictCache {
-    pub(crate) fn get(&self, pack_id: BlobPackId) -> Option<Arc<[u8]>> {
+    pub(crate) fn get(&self, object_key: &str) -> Option<Arc<[u8]>> {
         self.entries
             .read()
             .ok()
-            .and_then(|guard| guard.get(&pack_id).cloned())
+            .and_then(|guard| guard.get(object_key).cloned())
     }
 
-    pub(crate) fn remove(&self, pack_id: BlobPackId) {
+    pub(crate) fn insert(&self, object_key: &str, dict: Arc<[u8]>) {
         if let Ok(mut guard) = self.entries.write() {
-            guard.remove(&pack_id);
-        }
-    }
-
-    pub(crate) fn insert(&self, pack_id: BlobPackId, dict: Arc<[u8]>) {
-        if let Ok(mut guard) = self.entries.write() {
-            guard.insert(pack_id, dict);
+            guard.insert(object_key.to_owned(), dict);
         }
     }
 }
@@ -401,7 +386,6 @@ pub(crate) async fn fetch_verified_slot(
     store: &Arc<dyn ObjectStore>,
     dict_cache: &PackDictCache,
     key: &str,
-    pack_id: BlobPackId,
     slots: &[BlobSlotEntry],
     entry: &BlobSlotEntry,
     use_cache: bool,
@@ -414,7 +398,7 @@ pub(crate) async fn fetch_verified_slot(
     let Some(dict_range) = dict_block_range(slots)? else {
         return Ok(bytes);
     };
-    let dict = if use_cache && let Some(cached) = dict_cache.get(pack_id) {
+    let dict = if use_cache && let Some(cached) = dict_cache.get(key) {
         cached
     } else {
         let slot0_offset = dict_range.end;
@@ -425,7 +409,7 @@ pub(crate) async fn fetch_verified_slot(
         let dict_slice = parse_dict_block_slice(&region, Some(slot0_offset))?;
         let loaded: Arc<[u8]> = Arc::from(dict_slice);
         if use_cache {
-            dict_cache.insert(pack_id, Arc::clone(&loaded));
+            dict_cache.insert(key, Arc::clone(&loaded));
         }
         loaded
     };

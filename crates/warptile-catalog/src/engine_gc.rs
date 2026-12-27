@@ -1,6 +1,6 @@
 //! Garbage collection of unreferenced objects on [`WarptileEngine`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use object_store::path::Path;
@@ -15,6 +15,7 @@ use crate::manifest::PartitionPointers;
 use crate::manifest_manager::now_epoch_ms;
 use crate::memwal::ShardedMemWal;
 use crate::memwal_segment::{is_segment_key, segment_epoch};
+use crate::pack_files::{PackOwners, PackUse};
 use crate::partitions::CatalogPartitions;
 
 /// Default minimum age before an object this engine did not supersede may be deleted.
@@ -48,10 +49,16 @@ impl WarptileEngine {
 
     pub(crate) async fn collect_garbage(&self, grace: Duration) -> Result<u64, CoreError> {
         // List before loading the manifest: whatever is committed in between is seen as live.
-        let mut objects: Vec<ObjectMeta> = Vec::new();
+        let (mut objects, mut packs) = (Vec::new(), Vec::new());
         for kind in DATA_KINDS {
             let root = Path::from(format!("{DATA_PREFIX}/{kind}"));
-            objects.extend(list_all(&self.store, &root).await?);
+            let files = self.list_files(root).await?;
+            let list = if kind == "packs" {
+                &mut packs
+            } else {
+                &mut objects
+            };
+            list.extend(files);
         }
 
         let mut live = BTreeSet::new();
@@ -76,22 +83,28 @@ impl WarptileEngine {
         live.extend(tail.into_iter().map(|(seg, _)| seg.object_key));
 
         let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
-        let cutoff = i64::try_from(now_epoch_ms().saturating_sub(grace_ms)).unwrap_or(0);
-        let doomed = objects.into_iter().filter(|obj| {
-            let key = obj.location.as_ref();
-            if live.contains(key) {
-                return false;
-            }
+        let cutoff = now_epoch_ms().saturating_sub(grace_ms);
+        let owners = PackOwners {
+            latest: &latest,
+            recent: &BTreeMap::new(),
+        };
+        let packs = self.users_of_packs(packs, &owners).await?.into_iter();
+        let packs = packs.filter(|(_, user)| *user == PackUse::Nobody);
+        objects.retain(|file| !live.contains(&file.path));
+        objects.extend(packs.map(|(file, _)| file));
+        let doomed = objects.into_iter().filter(|file| {
+            let key = file.path.as_str();
             self.writer.superseded.contains(key)
                 || grace.is_zero()
-                || obj.last_modified.timestamp_millis() < cutoff
+                || file.changed_ms < cutoff
                 || tile_stripe_generation(key).is_some_and(|(stripe, generation)| {
                     generation <= latest_parts.generation(stripe)
                 })
                 || (is_segment_key(key)
                     && segment_epoch(key).is_some_and(|e| e < latest.wal_floor_epoch))
         });
-        delete_objects(&self.store, doomed.map(|obj| obj.location)).await
+        self.delete_files(doomed.map(|file| file.path).collect())
+            .await
     }
 
     /// Fails unless every key exists. Guards a commit against objects that another engine's
@@ -143,6 +156,8 @@ pub(crate) fn page_keys(ptrs: &PartitionPointers) -> BTreeSet<&str> {
         .chain(ptrs.tile.values())
         .chain(ptrs.vec.values())
         .chain(ptrs.ann.values())
+        .chain(ptrs.tiles.values())
+        .chain(ptrs.annotations.values())
         .map(String::as_str)
         .collect()
 }

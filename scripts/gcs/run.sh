@@ -71,6 +71,7 @@ compare small-pages --page-size 2
 compare failed-requests --fail-rate 0.1
 for seed in 1 2 3; do
   compare "lost-replies-$seed" --lose-rate 0.1 --seed "$seed"
+  compare "broken-connections-$seed" --break-rate 0.1 --seed "$seed"
 done
 
 serve

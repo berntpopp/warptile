@@ -515,6 +515,7 @@ fn counted(row: AlleleGroupCounts, others: Option<(&OtherReads, &Filter)>) -> Co
         holds: c.count,
         with_locus: c.with_copy,
         open: 0,
+        alleles: c.alleles,
     });
     let mut out = CountedAllele {
         uid: row.allele_uid,

@@ -25,24 +25,26 @@ const KIND_CALLSETS: u8 = 1;
 const KIND_KARYOTYPES: u8 = 2;
 const KIND_PACKS: u8 = 3;
 const KIND_SUBJECTS: u8 = 4;
+pub(crate) const KIND_TILES: u8 = 5;
+pub(crate) const KIND_ANNOTATIONS: u8 = 6;
 
 const FLAG_SOMATIC: u8 = 1 << 3;
 const FLAG_LOCATION: u8 = 1 << 4;
 const MODALITY_BITS: u8 = FLAG_SOMATIC - 1;
 
-fn seal(w: &WireWriter) -> Result<Vec<u8>, CoreError> {
+pub(crate) fn seal(w: &WireWriter) -> Result<Vec<u8>, CoreError> {
     let packed = zstd::bulk::compress(w.as_slice(), ZSTD_LEVEL)
         .map_err(|e| CoreError::Codec(format!("compress a catalog page: {e}")))?;
     encode_frame(MAGIC_KV_PARTITION_V2, &packed)
 }
 
-fn open(bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
+pub(crate) fn open(bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
     let body = decode_frame(MAGIC_KV_PARTITION_V2, bytes)?;
     zstd::stream::decode_all(body)
         .map_err(|e| CoreError::Codec(format!("decompress a catalog page: {e}")))
 }
 
-fn expect_kind(r: &mut WireCursor<'_>, kind: u8) -> Result<(), CoreError> {
+pub(crate) fn expect_kind(r: &mut WireCursor<'_>, kind: u8) -> Result<(), CoreError> {
     let found = r.read_u8()?;
     if found == kind {
         return Ok(());
@@ -50,24 +52,24 @@ fn expect_kind(r: &mut WireCursor<'_>, kind: u8) -> Result<(), CoreError> {
     Err(damaged(&format!("kind {found} instead of {kind}")))
 }
 
-fn finish(r: &WireCursor<'_>) -> Result<(), CoreError> {
+pub(crate) fn finish(r: &WireCursor<'_>) -> Result<(), CoreError> {
     if r.is_eof() {
         return Ok(());
     }
     Err(damaged("trailing bytes"))
 }
 
-fn damaged(what: &str) -> CoreError {
+pub(crate) fn damaged(what: &str) -> CoreError {
     CoreError::Codec(format!("catalog page: {what}"))
 }
 
 /// Writes how far `value` is from `expected`, in few bytes if it is near.
-fn write_near(w: &mut WireWriter, value: u64, expected: u64) {
+pub(crate) fn write_near(w: &mut WireWriter, value: u64, expected: u64) {
     let distance = value.wrapping_sub(expected).cast_signed();
     w.write_varint_u64(((distance << 1) ^ (distance >> 63)).cast_unsigned());
 }
 
-fn read_near(r: &mut WireCursor<'_>, expected: u64) -> Result<u64, CoreError> {
+pub(crate) fn read_near(r: &mut WireCursor<'_>, expected: u64) -> Result<u64, CoreError> {
     let coded = r.read_varint_u64()?;
     let distance = (coded >> 1) ^ (coded & 1).wrapping_neg();
     Ok(expected.wrapping_add(distance))

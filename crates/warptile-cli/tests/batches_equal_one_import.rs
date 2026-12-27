@@ -3,6 +3,9 @@
 
 mod common;
 
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
+
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -137,10 +140,10 @@ fn answers(store: &Store) -> String {
     out + &fs::read_to_string(export).unwrap()
 }
 
-/// Contents of the tiles that are not outdated.
+/// Contents of the tiles that are not outdated, if each has an object of its own.
 fn tiles(store: &Store) -> BTreeSet<Vec<u8>> {
     store.run("cleanup", &[]);
-    let files = common::files_below(Path::new(&store.path("store/data")));
+    let files = pieces::pieces_below(Path::new(&store.path("store/data")));
     let tiles = files.into_iter().filter(|(name, _)| name.contains(".wtl"));
     let tiles: BTreeSet<_> = tiles.map(|(_, content)| content).collect();
     assert!(!tiles.is_empty());
@@ -174,12 +177,16 @@ fn batches_give_the_store_of_one_import() {
     for (profile, skip) in PROFILES.into_iter().flat_map(|p| [(p, false), (p, true)]) {
         let lines = records(&mut state);
         let context = format!("{profile} {skip}");
-        let whole = Store::init(&["--plaintext"]);
+        let whole = Store::init(&["--plaintext"]).with_object_per_tile();
         add(&whole, &vcf(&lines, 0, PEOPLE, false), profile, 0);
-        let batches = Store::init(&["--plaintext"]);
+        let batches = Store::init(&["--plaintext"]).with_object_per_tile();
         // The second and the last batch become parts of their own.
-        let parts = Store::init(&["--plaintext"]).with_small_parts();
-        let versions = Store::init(&["--plaintext"]).with_small_parts();
+        let parts = Store::init(&["--plaintext"])
+            .with_object_per_tile()
+            .with_small_parts();
+        let versions = Store::init(&["--plaintext"])
+            .with_object_per_tile()
+            .with_small_parts();
         for (n, range) in BATCHES.windows(2).enumerate() {
             let text = vcf(&lines, range[0], range[1], skip);
             add(&batches, &text, profile, range[0]);

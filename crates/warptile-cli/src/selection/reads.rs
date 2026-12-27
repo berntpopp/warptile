@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use tokio::runtime::Handle;
@@ -26,12 +26,12 @@ use super::other_reads::{OtherReads, members};
 use super::window::{CountedAllele, OpenCall};
 use super::{Selection, WindowInput};
 use crate::annotation_layer::{AnnotationLayer, LayerWindow};
-use crate::filter::{Filter, MAX_CASES, Outcomes, SampleCount};
+use crate::filter::{Filter, GenotypeCondition, MAX_CASES, Outcomes, SampleCount};
 use crate::store_open::coord_system_of;
 use crate::store_sites::RegionSites;
 
 /// Windows evaluated together, per worker thread.
-const WINDOWS_PER_THREAD: usize = 16;
+pub(super) const WINDOWS_PER_THREAD: usize = 16;
 /// Open genotypes kept before the capsules are read, which bounds the memory. Each takes 8 bytes.
 const MAX_OPEN: usize = 16 << 20;
 
@@ -68,17 +68,31 @@ struct Callset {
     open: Vec<Open>,
 }
 
-/// Counts that are not final.
-struct Work<'a> {
+/// Truth of a condition for a genotype of [`OpenCalls`].
+pub(super) struct Decided {
+    pub row: u32,
+    pub test: usize,
+    pub subject: GlobalSubjectId,
+    pub modality: ModalitySlot,
+    pub outcome: Outcomes,
+}
+
+/// Genotypes whose reads matter, by callset.
+pub(super) struct OpenCalls<'a> {
     engine: &'a WarptileEngine,
     capsules: CapsuleIndex<'a>,
-    filter: &'a Filter,
     runtime: Handle,
     /// Current callsets by person and technology.
     callsets: HashMap<(GlobalSubjectId, ModalitySlot), Callset>,
-    settled: SettledCounts,
     /// Number of open genotypes of all callsets.
     n_open: usize,
+}
+
+/// Counts that are not final.
+struct Work<'a> {
+    calls: OpenCalls<'a>,
+    filter: &'a Filter,
+    settled: SettledCounts,
     /// First row that is not final.
     first_row: usize,
     /// Alleles of the rows from there on.
@@ -123,8 +137,8 @@ impl Selection {
         }
         let mut work = Work::new(engine, &self.filter)?;
         let others = if self.filter.uses_reads_of_others() {
-            let callsets = work.capsules.callsets();
-            let current = work.callsets.values().map(|callset| callset.id);
+            let callsets = work.calls.capsules.callsets();
+            let current = work.calls.callsets.values().map(|callset| callset.id);
             let current = current.filter_map(|id| Some((id, callsets.get(&id)?)));
             // Without `.warp` capsules, a stored version has only what the tiles have.
             let have_lines = !engine.storage_profile().is_locus_only();
@@ -166,7 +180,7 @@ impl Selection {
                     });
                     for counted in counted.collect::<Result<Vec<_>, CoreError>>()? {
                         work.add(counted)?;
-                        if work.n_open >= MAX_OPEN {
+                        if work.calls.is_full() {
                             work.settle(contig)?;
                         }
                     }
@@ -187,8 +201,8 @@ impl Selection {
     }
 }
 
-impl<'a> Work<'a> {
-    fn new(engine: &'a WarptileEngine, filter: &'a Filter) -> Result<Self, CoreError> {
+impl<'a> OpenCalls<'a> {
+    pub fn new(engine: &'a WarptileEngine) -> Result<Self, CoreError> {
         let runtime = Handle::try_current().map_err(|e| CoreError::Storage(e.to_string()))?;
         // This thread belongs to the runtime, so that it must not wait for it.
         let capsules = rayon::scope(|_| runtime.block_on(engine.capsules()))?;
@@ -204,52 +218,19 @@ impl<'a> Work<'a> {
         Ok(Self {
             engine,
             capsules,
-            filter,
             runtime,
             callsets,
-            settled: SettledCounts {
-                tests: filter.sample_tests().len(),
-                ..SettledCounts::default()
-            },
             n_open: 0,
-            first_row: 0,
-            alleles: Vec::new(),
-            unknown: 0,
         })
     }
 
-    fn add(&mut self, counted: Vec<CountedAllele>) -> Result<(), CoreError> {
-        for allele in counted {
-            let row = self.first_row.saturating_add(self.alleles.len());
-            let row = u32::try_from(row).map_err(|_| overflow("alleles of a filter"))?;
-            // Where an allele is listed twice, one place can need reads that the other does not.
-            let is_final = allele.open.is_empty() && allele.open_others.is_empty();
-            if is_final && self.settled.rows.contains_key(&allele.uid) {
-                continue;
-            }
-            self.settled.rows.insert(allele.uid, row);
-            self.alleles.push(allele.uid);
-            self.settled.counts.extend(allele.counts);
-            self.unknown = self.unknown.saturating_add(allele.unknown);
-            for open in &allele.open {
-                self.add_open(row, open)?;
-            }
-            for open in &allele.open_others {
-                for local in members(&open.subjects) {
-                    let call = OpenCall {
-                        test: open.test,
-                        case: open.case + MAX_CASES,
-                        subject: GlobalSubjectId::from_stripe_and_local(open.stripe, local),
-                        modality: open.modality,
-                    };
-                    self.add_open(row, &call)?;
-                }
-            }
-        }
-        Ok(())
+    /// Whether [`Self::decide`] is due, which bounds the memory.
+    pub const fn is_full(&self) -> bool {
+        self.n_open >= MAX_OPEN
     }
 
-    fn add_open(&mut self, row: u32, open: &OpenCall) -> Result<(), CoreError> {
+    /// Adds a genotype for the allele with the number `row`, by ascending row.
+    pub fn add(&mut self, row: u32, open: &OpenCall) -> Result<(), CoreError> {
         let callset = self.callsets.get_mut(&(open.subject, open.modality));
         let callset = callset.ok_or_else(|| {
             CoreError::NotFound(format!("current callset of subject {}", open.subject.0))
@@ -263,23 +244,26 @@ impl<'a> Work<'a> {
         Ok(())
     }
 
-    /// Makes all counts final. The open genotypes are on `contig`.
-    fn settle(&mut self, contig: ContigId) -> Result<(), CoreError> {
-        let tests = self.settled.tests;
-        let rows = self.alleles.len();
-        let more: Vec<AtomicU32> = std::iter::repeat_with(AtomicU32::default)
-            .take(rows.saturating_mul(tests))
-            .collect();
+    /// Passes the truth of `conditions` for all genotypes, which are on `contig`, to `visit`, and
+    /// forgets them. `allele_of` gives the allele of a row. Returns how many genotypes have an unknown
+    /// one.
+    pub fn decide<'u>(
+        &mut self,
+        contig: ContigId,
+        conditions: &[&GenotypeCondition],
+        allele_of: impl Fn(u32) -> Option<&'u AlleleUid> + Sync,
+        visit: impl Fn(&Decided) + Sync,
+    ) -> Result<u64, CoreError> {
         let unknown = AtomicU64::new(0);
-        let settle = |callset: &Callset| {
+        let decide = |(&(subject, modality), callset): (&(GlobalSubjectId, _), &Callset)| {
             if callset.open.is_empty() {
                 return Ok(());
             }
-            let of_row = |row| self.alleles.get(self.place(row)?);
-            let wanted = callset.open.iter().filter_map(|open| of_row(open.row));
+            let wanted = callset.open.iter();
+            let wanted = wanted.filter_map(|open| allele_of(open.row));
             let reads = self.reads(callset.id, contig, wanted)?;
             for same in callset.open.chunk_by(|a, b| a.row == b.row) {
-                let uid = same.first().and_then(|first| of_row(first.row));
+                let uid = same.first().and_then(|first| allele_of(first.row));
                 let reads = uid.and_then(|uid| reads.get(uid)?.as_ref());
                 if reads.is_none() && same.iter().any(|open| open.case < MAX_CASES) {
                     return Err(CoreError::Codec(format!(
@@ -290,64 +274,33 @@ impl<'a> Work<'a> {
                 let mut is_unknown = false;
                 for open in same {
                     let test = usize::from(open.test);
-                    let Some(condition) = self.filter.sample_tests().get(test) else {
+                    let Some(condition) = conditions.get(test) else {
                         continue;
                     };
                     let case = open.case % MAX_CASES;
                     // Not every capsule has the lines without a carried allele.
-                    let outcome = reads.map_or(Outcomes::UNKNOWN, |reads| {
-                        condition.condition.with_reads(case, reads)
-                    });
+                    let outcome =
+                        reads.map_or(Outcomes::UNKNOWN, |reads| condition.with_reads(case, reads));
                     is_unknown |= outcome == Outcomes::UNKNOWN;
-                    let place = self.place(open.row).and_then(|row| row.checked_mul(tests));
-                    let place = place.and_then(|row| row.checked_add(test));
-                    if outcome.is_true()
-                        && let Some(count) = place.and_then(|place| more.get(place))
-                    {
-                        count.fetch_add(1, Ordering::Relaxed);
-                    }
+                    visit(&Decided {
+                        row: open.row,
+                        test,
+                        subject,
+                        modality,
+                        outcome,
+                    });
                 }
                 unknown.fetch_add(u64::from(is_unknown), Ordering::Relaxed);
             }
             Ok::<(), CoreError>(())
         };
         // A single callset would otherwise be read in this thread, which belongs to the runtime.
-        rayon::scope(|_| {
-            self.callsets
-                .par_iter()
-                .map(|(_, c)| c)
-                .try_for_each(settle)
-        })?;
-        let mut is_read = vec![false; rows];
-        for open in self.callsets.values().flat_map(|callset| &callset.open) {
-            let place = self.place(open.row);
-            if let Some(is_read) = place.and_then(|row| is_read.get_mut(row)) {
-                *is_read = true;
-            }
-        }
-        // The counts of other alleles may stay open, as the result does not depend on that.
-        let start = self.first_row.saturating_mul(tests);
-        let counts = self.settled.counts.iter_mut().skip(start).zip(more);
-        let is_read = is_read
-            .into_iter()
-            .flat_map(|read| std::iter::repeat_n(read, tests));
-        for ((count, more), _) in counts.zip(is_read).filter(|(_, is_read)| *is_read) {
-            count.holds = count.holds.saturating_add(more.into_inner());
-            count.open = 0;
-        }
-        self.unknown = self.unknown.saturating_add(unknown.into_inner());
-        self.first_row = self.first_row.saturating_add(rows);
-        self.alleles.clear();
+        rayon::scope(|_| self.callsets.par_iter().try_for_each(decide))?;
         for callset in self.callsets.values_mut() {
             callset.open.clear();
         }
         self.n_open = 0;
-        Ok(())
-    }
-
-    /// Index of a row in [`Self::alleles`].
-    fn place(&self, row: u32) -> Option<usize> {
-        usize::try_from(row).ok()?.checked_sub(self.first_row)
+        Ok(unknown.into_inner())
     }
 
     /// The reads of some calls of a callset. Runs outside the threads of the runtime.
@@ -382,6 +335,102 @@ impl<'a> Work<'a> {
             replace_repeated(&reader, contig, &mut found)?;
         }
         Ok(found)
+    }
+}
+
+impl<'a> Work<'a> {
+    fn new(engine: &'a WarptileEngine, filter: &'a Filter) -> Result<Self, CoreError> {
+        Ok(Self {
+            calls: OpenCalls::new(engine)?,
+            filter,
+            settled: SettledCounts {
+                tests: filter.sample_tests().len(),
+                ..SettledCounts::default()
+            },
+            first_row: 0,
+            alleles: Vec::new(),
+            unknown: 0,
+        })
+    }
+
+    fn add(&mut self, counted: Vec<CountedAllele>) -> Result<(), CoreError> {
+        for allele in counted {
+            let row = self.first_row.saturating_add(self.alleles.len());
+            let row = u32::try_from(row).map_err(|_| overflow("alleles of a filter"))?;
+            // Where an allele is listed twice, one place can need reads that the other does not.
+            let is_final = allele.open.is_empty() && allele.open_others.is_empty();
+            if is_final && self.settled.rows.contains_key(&allele.uid) {
+                continue;
+            }
+            self.settled.rows.insert(allele.uid, row);
+            self.alleles.push(allele.uid);
+            self.settled.counts.extend(allele.counts);
+            self.unknown = self.unknown.saturating_add(allele.unknown);
+            for open in &allele.open {
+                self.calls.add(row, open)?;
+            }
+            for open in &allele.open_others {
+                for local in members(&open.subjects) {
+                    let call = OpenCall {
+                        test: open.test,
+                        case: open.case + MAX_CASES,
+                        subject: GlobalSubjectId::from_stripe_and_local(open.stripe, local),
+                        modality: open.modality,
+                    };
+                    self.calls.add(row, &call)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes all counts final. The open genotypes are on `contig`.
+    fn settle(&mut self, contig: ContigId) -> Result<(), CoreError> {
+        let tests = self.settled.tests;
+        let rows = self.alleles.len();
+        let more: Vec<AtomicU32> = std::iter::repeat_with(AtomicU32::default)
+            .take(rows.saturating_mul(tests))
+            .collect();
+        let is_read: Vec<AtomicBool> = std::iter::repeat_with(AtomicBool::default)
+            .take(rows)
+            .collect();
+        let tested = self.filter.sample_tests().iter();
+        let conditions: Vec<&GenotypeCondition> = tested.map(|test| &test.condition).collect();
+        let (alleles, first_row) = (&self.alleles, self.first_row);
+        // Index of a row in `alleles`.
+        let place = |row: u32| usize::try_from(row).ok()?.checked_sub(first_row);
+        let allele_of = |row| alleles.get(place(row)?);
+        let unknown = self
+            .calls
+            .decide(contig, &conditions, allele_of, |decided| {
+                let Some(row) = place(decided.row) else {
+                    return;
+                };
+                if let Some(is_read) = is_read.get(row) {
+                    is_read.store(true, Ordering::Relaxed);
+                }
+                let place = row.checked_mul(tests);
+                let place = place.and_then(|first| first.checked_add(decided.test));
+                if decided.outcome.is_true()
+                    && let Some(count) = place.and_then(|place| more.get(place))
+                {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            })?;
+        // The counts of other alleles may stay open, as the result does not depend on that.
+        let start = self.first_row.saturating_mul(tests);
+        let counts = self.settled.counts.iter_mut().skip(start).zip(more);
+        let is_read = is_read
+            .into_iter()
+            .flat_map(|read| std::iter::repeat_n(read.into_inner(), tests));
+        for ((count, more), _) in counts.zip(is_read).filter(|(_, is_read)| *is_read) {
+            count.holds = count.holds.saturating_add(more.into_inner());
+            count.open = 0;
+        }
+        self.unknown = self.unknown.saturating_add(unknown);
+        self.first_row = self.first_row.saturating_add(rows);
+        self.alleles.clear();
+        Ok(())
     }
 }
 

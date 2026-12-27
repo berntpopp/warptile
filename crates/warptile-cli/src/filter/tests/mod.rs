@@ -108,7 +108,6 @@ struct Store {
     effects: Vec<Effect>,
     numbers: Vec<String>,
     texts: Vec<TextField>,
-    samples: Vec<String>,
     attributes: Vec<String>,
     groups: Vec<String>,
     technologies: Vec<String>,
@@ -153,7 +152,6 @@ impl Store {
                 TextField::new("CLIN_SIG", Some(&CLIN_SIG)),
                 TextField::new("HGVSp", None),
             ],
-            samples: PEOPLE.iter().map(|p| p.name.to_owned()).collect(),
             attributes: strings(&ATTRIBUTES),
             groups: strings(&["family", "nobody", "broken"]),
             technologies: strings(&["srs-wgs", "srs-wes", "lrs-wgs"]),
@@ -180,7 +178,6 @@ impl Store {
                 texts: &self.texts,
             }),
             contigs: &self.contigs,
-            samples: &self.samples,
             attributes: &self.attributes,
             groups: &self.groups,
             technologies: &self.technologies,
@@ -196,11 +193,13 @@ impl Store {
 }
 
 fn compile_with(text: &str, schema: &Schema<'_>) -> Result<Filter, FilterError> {
+    let samples: Vec<String> = PEOPLE.iter().map(|p| p.name.to_owned()).collect();
     let sources = Sources {
+        samples: &samples,
         text: &read,
         group: &describe,
     };
-    Filter::compile(text, schema, &sources)
+    Filter::compile("filter", text, schema, &sources)
 }
 
 fn compile(text: &str) -> Filter {
@@ -243,6 +242,7 @@ fn members(group: &Group) -> Vec<usize> {
         Group::Controls => person.attributes[0] == Some("1"),
         Group::Named(name) => name == "family" && person.in_family,
         Group::Sample(name) => person.name == name,
+        Group::Tested | Group::TestedCases | Group::TestedControls => false,
         Group::Attribute(test) => {
             let index = ATTRIBUTES.iter().position(|a| *a == test.attribute);
             test.admits(person.attributes[index.unwrap()])

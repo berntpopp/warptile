@@ -9,23 +9,26 @@ use std::collections::BTreeMap;
 use rayon::prelude::*;
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::{
-    BandFact, CallColumn, Carrier, ColumnarWindow, CoverFact, Fact, PhaseFact, StarFact,
-    cut_stars_at_no_calls, explicit_star_origin, is_explicit_star, settle_phase, split_by_window,
+    BandFact, CallColumn, Carrier, ColumnarWindow, Fact, PhaseFact, SharedFact,
+    cut_stars_at_no_calls, is_explicit_star, settle_phase,
 };
+use warptile_codec::bitmap_from_u16s;
+use warptile_core::bits::set_bit;
 use warptile_core::{
     AlleleFlags, AlleleUidHashMap, AlleleUidHashSet, CallabilityBand, CoreError, GlobalSubjectId,
-    ModalitySlot, SubjectStripeId, WindowId,
+    LocalSubjectId, SubjectStripeId, WindowId,
 };
 
 use super::bulk::{LineContext, ParsedLine, process_one_sample};
 use super::bulk_chunks::{SampleChunkBuffer, drain_sample_chunk};
 use super::bulk_runs::CallabilityRun;
+use super::columns_calls::{Plain, add_line, diploid_carrier};
+use super::columns_coverage::Coverage;
 use super::columns_phase::add_phase;
-use super::gt_cells::{GtCell, GtKind};
-use super::held_capsules::{HeldParts, PartPacker};
+use super::genotype::GtKind;
+use super::held_capsules::HeldParts;
 use super::sample_slots::SampleSlots;
-use super::site::PrecomputedAlt;
-use super::sv::{called_ploidy, compute_spanning_deletion};
+use super::sv::compute_spanning_deletion;
 
 /// Facts of windows that are still being read, by stripe.
 pub(super) type StripeFacts = BTreeMap<SubjectStripeId, Vec<Fact>>;
@@ -62,70 +65,30 @@ pub(super) fn can_transpose(lines: &[ParsedLine<'_>], window: WindowId) -> bool 
     })
 }
 
-/// Sorted positions the lines of a window say something about.
-struct Coverage {
-    positions: Vec<u32>,
-    /// Number of lines per position.
-    lines: Vec<u32>,
-}
-
-impl Coverage {
-    fn new(lines: &[ParsedLine<'_>]) -> Self {
-        let mut all: Vec<u32> = lines
-            .iter()
-            .flat_map(|l| l.site.call_positions.iter().copied())
-            .collect();
-        all.sort_unstable();
-        let groups = all.chunk_by(|a, b| a == b);
-        let (positions, lines) = groups
-            .filter_map(|g| Some((*g.first()?, u32::try_from(g.len()).ok()?)))
-            .unzip();
-        Self { positions, lines }
-    }
-
-    /// Runs of positions without the ones at which all lines are in `missing`, which holds one
-    /// sorted entry per line and position.
-    fn runs(&self, missing: &[u32]) -> Vec<(u32, u32)> {
-        // Only the few positions in `missing` can end a run.
-        let mut runs = Vec::new();
-        let mut rest = self.positions.as_slice();
-        let mut rest_lines = self.lines.as_slice();
-        for same in missing.chunk_by(|a, b| a == b) {
-            let Some(pos) = same.first() else { continue };
-            let before = rest.partition_point(|p| p < pos);
-            let lines = rest_lines.get(before).copied().unwrap_or(u32::MAX);
-            if rest.get(before) != Some(pos) || u32::try_from(same.len()).is_ok_and(|n| n < lines) {
-                continue;
-            }
-            runs.extend(run_over(rest.get(..before)));
-            rest = rest.get(before + 1..).unwrap_or(&[]);
-            rest_lines = rest_lines.get(before + 1..).unwrap_or(&[]);
-        }
-        runs.extend(run_over(Some(rest)));
-        runs
-    }
-
-    fn facts(&self, stripe: SubjectStripeId, modality: ModalitySlot) -> Vec<Fact> {
-        let touching = self.positions.chunk_by(|a, b| a.saturating_add(1) == *b);
-        touching
-            .filter_map(|g| Some((*g.first()?, g.last()?.saturating_add(1))))
-            .map(|(start, end)| Fact::Cover(CoverFact::new(stripe, modality, start, end)))
-            .collect()
-    }
-}
-
-/// The interval from the first to the last of `positions`.
-fn run_over(positions: Option<&[u32]>) -> Option<(u32, u32)> {
-    let positions = positions?;
-    Some((*positions.first()?, positions.last()?.saturating_add(1)))
-}
+/// Lines of a window that one task turns into columns.
+pub(super) const LINES_AT_ONCE: usize = 256;
+/// Samples that are replayed before their facts are added to the others.
+const SAMPLES_AT_ONCE: usize = 1024;
 
 /// Output of one stripe under construction.
 pub(super) struct StripeBuilder {
-    columns: Vec<CallColumn>,
+    pub(super) columns: Vec<CallColumn>,
     pub(super) facts: Vec<Fact>,
+    /// Facts of many subjects.
+    pub(super) shared: Vec<SharedFact>,
     /// Phase in its final form, of subjects without a phase in `facts`.
     pub(super) phase: Vec<PhaseFact>,
+}
+
+impl StripeBuilder {
+    const fn with_facts(facts: Vec<Fact>) -> Self {
+        Self {
+            columns: Vec::new(),
+            facts,
+            shared: Vec::new(),
+            phase: Vec::new(),
+        }
+    }
 }
 
 /// Transposes `input`; see the module documentation. `template` returns the empty capsule of a
@@ -143,11 +106,8 @@ pub(super) fn transpose(
     } = input;
     let mut build: Vec<StripeBuilder> = Vec::with_capacity(slots.stripes.len());
     for stripe in &slots.stripes {
-        build.push(StripeBuilder {
-            columns: Vec::new(),
-            facts: spilled.remove(stripe).unwrap_or_default(),
-            phase: Vec::new(),
-        });
+        let facts = spilled.remove(stripe).unwrap_or_default();
+        build.push(StripeBuilder::with_facts(facts));
     }
 
     let (replayed, mut no_calls) = sort_samples(&lines, slots.count());
@@ -163,10 +123,29 @@ pub(super) fn transpose(
     let deleted = mark_no_calls_in_deletions(&lines, &no_calls, slots, &mut build);
 
     let mut out = Totals::default();
-    for line in &lines {
-        let listed = line.listed_cells().unwrap_or(&[]).iter();
-        let listed = listed.filter(|c| !any_replayed || !is_replayed(c.sample));
-        add_line(line, &listed, window, slots, &mut build, &mut out)?;
+    let alleles = lines.iter().flat_map(|l| &l.site.precomputed_alts);
+    let alleles = alleles.filter(|a| !a.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR));
+    out.column_of = alleles.map(|a| a.allele_uid).zip(0..).collect();
+    let plain = Plain {
+        slots,
+        replayed: any_replayed.then(|| set_of(&replayed)),
+    };
+    let parts = lines.par_chunks(LINES_AT_ONCE).map(|lines| {
+        let empty = || StripeBuilder::with_facts(Vec::new());
+        let mut part: Vec<_> = slots.stripes.iter().map(|_| empty()).collect();
+        let mut count = 0_usize;
+        for line in lines {
+            let added = add_line(line, window, &plain, &mut part)?;
+            count = count.saturating_add(added);
+        }
+        Ok((part, count))
+    });
+    for (part, count) in parts.collect::<Result<Vec<_>, CoreError>>()? {
+        out.records = out.records.saturating_add(count);
+        for (all, mut part) in build.iter_mut().zip(part) {
+            all.columns.append(&mut part.columns);
+            all.facts.append(&mut part.facts);
+        }
     }
 
     let coverage = Coverage::new(&lines);
@@ -180,22 +159,25 @@ pub(super) fn transpose(
     );
     add_phase(&lines, window, &is_replayed, slots, &mut build);
     let samples = (0_u32..).take(slots.count());
-    for sample in samples.filter(|s| is_replayed(*s)) {
-        let (Some((index, _)), Some(capsule)) = (slots.get(sample), template(sample)) else {
-            continue;
-        };
-        let Some(builder) = build.get_mut(index) else {
-            continue;
-        };
-        let mut run = CallabilityRun::bridging(false);
-        if let Some(end) = deleted.get(&(index, capsule.subject)) {
-            run.note_deletion(window.contig, *end);
+    let samples: Vec<u32> = samples.filter(|s| is_replayed(*s)).collect();
+    for samples in samples.chunks(SAMPLES_AT_ONCE) {
+        let replayed = samples.par_iter().filter_map(|&sample| {
+            let ((index, _), capsule) = slots.get(sample).zip(template(sample))?;
+            let mut run = CallabilityRun::bridging(false);
+            if let Some(end) = deleted.get(&(index, capsule.subject)) {
+                run.note_deletion(window.contig, *end);
+            }
+            let replayed = replay(&lines, ctx, sample, capsule, run);
+            Some(replayed.map(|replayed| (index, replayed)))
+        });
+        for (index, replayed) in replayed.collect::<Result<Vec<_>, _>>()? {
+            if let Some(builder) = build.get_mut(index) {
+                add_replayed(replayed, window, builder, &mut out)?;
+            }
         }
-        let replayed = replay(&lines, ctx, sample, capsule, run)?;
-        add_replayed(replayed, window, builder, &mut out)?;
     }
 
-    let stripes = slots.stripes.iter().zip(build);
+    let stripes = slots.stripes.par_iter().zip(build);
     let stripes = stripes
         .filter_map(|(stripe, b)| {
             Some((
@@ -217,7 +199,7 @@ pub(super) fn transpose(
 struct Totals {
     records: usize,
     runs: usize,
-    /// Index of every allele's column.
+    /// Index of every allele's column, which `*` does not have.
     column_of: AlleleUidHashMap<usize>,
 }
 
@@ -225,55 +207,39 @@ struct Totals {
 fn sort_samples(lines: &[ParsedLine<'_>], samples: usize) -> (Vec<bool>, Vec<(u32, usize)>) {
     let mut replayed = vec![false; samples];
     let mut no_calls = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        for cell in line.listed_cells().unwrap_or(&[]) {
-            match cell.kind() {
-                GtKind::Diploid { .. } => {}
-                GtKind::Missing => no_calls.push((cell.sample, idx)),
-                GtKind::Other => {
-                    let index = usize::try_from(cell.sample).unwrap_or(usize::MAX);
-                    if let Some(slot) = replayed.get_mut(index) {
-                        *slot = true;
-                    }
+    let numbered: Vec<(usize, &ParsedLine<'_>)> = lines.iter().enumerate().collect();
+    let parts = numbered.par_chunks(LINES_AT_ONCE).map(|lines| {
+        let (mut others, mut no_calls) = (Vec::new(), Vec::new());
+        for (idx, line) in lines {
+            for cell in line.listed_cells().unwrap_or(&[]) {
+                match cell.gt.kind() {
+                    GtKind::Diploid { .. } => {}
+                    GtKind::Missing => no_calls.push((cell.sample, *idx)),
+                    GtKind::Other => others.push(cell.sample),
                 }
+            }
+        }
+        (others, no_calls)
+    });
+    for (others, mut part) in parts.collect::<Vec<_>>() {
+        no_calls.append(&mut part);
+        for sample in others {
+            let index = usize::try_from(sample).unwrap_or(usize::MAX);
+            if let Some(slot) = replayed.get_mut(index) {
+                *slot = true;
             }
         }
     }
     (replayed, no_calls)
 }
 
-/// Adds the plain diploid calls among `listed` for all alleles of `line`.
-fn add_line<'c>(
-    line: &ParsedLine<'_>,
-    listed: &(impl Iterator<Item = &'c GtCell> + Clone),
-    window: WindowId,
-    slots: &SampleSlots,
-    build: &mut [StripeBuilder],
-    out: &mut Totals,
-) -> Result<(), CoreError> {
-    let pass = line.site.filter.iter().all(|f| f == "PASS");
-    // Usually exact, and at most what the line itself takes.
-    let shares = build.len().saturating_mul(line.site.precomputed_alts.len());
-    let expected = line.listed_cells().map_or(0, <[_]>::len) / shares.max(1);
-    for alt in &line.site.precomputed_alts {
-        out.column_of.insert(alt.allele_uid, out.column_of.len());
-        for b in build.iter_mut() {
-            b.columns.push(CallColumn {
-                allele_uid: alt.allele_uid,
-                pass,
-                carriers: Vec::with_capacity(expected),
-            });
-        }
-        let calls = listed.clone();
-        let calls = calls.filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
-        let count = if alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR) {
-            add_explicit_stars(calls, line, alt, slots, build)
-        } else {
-            add_carriers(calls, line, alt, window, slots, build)?
-        };
-        out.records = out.records.saturating_add(count);
+/// Set of the positions that are `true`.
+pub(super) fn set_of(members: &[bool]) -> Vec<u64> {
+    let mut set = vec![0; members.len().div_ceil(64)];
+    for (sample, _) in (0..).zip(members).filter(|(_, is_in)| **is_in) {
+        set_bit(&mut set, sample);
     }
-    Ok(())
+    set
 }
 
 /// Moves the facts of a replayed sample to the columns.
@@ -317,131 +283,32 @@ fn finish(
     let StripeBuilder {
         mut columns,
         mut facts,
+        shared,
         phase,
     } = builder;
     columns.retain(|c| !c.carriers.is_empty());
     if any_replayed || !slots.ascending {
         for column in &mut columns {
-            column.carriers.sort_unstable();
+            column.carriers.sort();
         }
     }
-    if facts.iter().any(|f| matches!(f, Fact::Run(_))) {
+    let shared_facts = shared.iter().map(|s| &s.fact);
+    if { facts.iter() }
+        .chain(shared_facts)
+        .any(|f| matches!(f, Fact::Run(_)))
+    {
         facts.extend(coverage.facts(stripe, slots.modality));
     }
     cut_stars_at_no_calls(&mut facts);
     settle_phase(window, &mut facts);
     facts.extend(phase.into_iter().map(Fact::Phase));
-    (!columns.is_empty() || !facts.is_empty()).then_some(ColumnarWindow {
+    let is_empty = columns.is_empty() && facts.is_empty() && shared.is_empty();
+    (!is_empty).then_some(ColumnarWindow {
         modality: slots.modality,
         columns,
+        shared,
         facts,
     })
-}
-
-/// A plain diploid call that carries the allele in question.
-#[derive(Clone, Copy)]
-struct DiploidCarrier {
-    sample: u32,
-    two_copies: bool,
-    phased: bool,
-    /// The single copy is the first allele.
-    first: bool,
-}
-
-/// The call of `cell` if it is a plain diploid one that carries allele `alt`.
-#[inline]
-fn diploid_carrier(cell: GtCell, alt: u16) -> Option<DiploidCarrier> {
-    let GtKind::Diploid {
-        first,
-        second,
-        phased,
-    } = cell.kind()
-    else {
-        return None;
-    };
-    let (first, second) = (u16::from(first) == alt, u16::from(second) == alt);
-    (first || second).then_some(DiploidCarrier {
-        sample: cell.sample,
-        two_copies: first && second,
-        phased,
-        first: first && !second,
-    })
-}
-
-fn add_carriers(
-    calls: impl Iterator<Item = DiploidCarrier>,
-    line: &ParsedLine<'_>,
-    alt: &PrecomputedAlt,
-    window: WindowId,
-    slots: &SampleSlots,
-    build: &mut [StripeBuilder],
-) -> Result<usize, CoreError> {
-    let ploidy = called_ploidy(&line.site, 2);
-    let star = match compute_spanning_deletion(&line.site, alt, false, 2) {
-        Some(d) => split_by_window(d.contig, d.start_0based, d.end_0based_excl)?
-            .into_iter()
-            .find(|(w, _, _)| *w == window),
-        None => None,
-    };
-    let mut count = 0_usize;
-    for call in calls {
-        let sample = call.sample;
-        let Some((index, local)) = slots.get(sample) else {
-            continue;
-        };
-        let Some(builder) = build.get_mut(index) else {
-            continue;
-        };
-        let two = call.two_copies;
-        if let Some(column) = builder.columns.last_mut() {
-            let carrier = Carrier::new(local, two, two, call.phased);
-            column.carriers.push(carrier.with_written_first(call.first));
-        }
-        if let Some((_, start_0based, end_0based_excl)) = star
-            && let Some(subject) = slots.subject(sample)
-        {
-            builder.facts.push(Fact::Star(StarFact {
-                subject,
-                modality: slots.modality,
-                start_0based,
-                end_0based_excl,
-                is_hom: two,
-                origin_allele: alt.allele_uid,
-                written_first: false,
-                called_ploidy: ploidy,
-            }));
-        }
-        count = count.saturating_add(1);
-    }
-    Ok(count)
-}
-
-fn add_explicit_stars(
-    calls: impl Iterator<Item = DiploidCarrier>,
-    line: &ParsedLine<'_>,
-    alt: &PrecomputedAlt,
-    slots: &SampleSlots,
-    build: &mut [StripeBuilder],
-) -> usize {
-    let start_0based = alt.pos_0based;
-    let mut count = 0_usize;
-    for call in calls {
-        let builder = slots.get(call.sample).and_then(|(i, _)| build.get_mut(i));
-        if let (Some(builder), Some(subject)) = (builder, slots.subject(call.sample)) {
-            builder.facts.push(Fact::Star(StarFact {
-                subject,
-                modality: slots.modality,
-                start_0based,
-                end_0based_excl: start_0based.saturating_add(1),
-                is_hom: call.two_copies,
-                origin_allele: explicit_star_origin(line.site.contig, start_0based),
-                written_first: call.first,
-                called_ploidy: None,
-            }));
-            count = count.saturating_add(1);
-        }
-    }
-    count
 }
 
 /// Adds the uncallable positions of no-calls inside a deletion of the same sample, so that no `*` is
@@ -471,7 +338,8 @@ fn mark_no_calls_in_deletions(
     for (idx, line) in lines.iter().enumerate() {
         for alt in &line.site.precomputed_alts {
             if let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) {
-                let cells = line.listed_cells().unwrap_or(&[]).iter();
+                let cells = line.all_cells();
+                let cells = cells.iter();
                 let carriers = cells.filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
                 deletions.extend(carriers.map(|c| (c.sample, idx, span.end_0based_excl)));
             }
@@ -518,48 +386,91 @@ fn add_runs(
     lines: &[ParsedLine<'_>],
     coverage: &Coverage,
     no_calls: &[(u32, usize)],
-    is_replayed: &dyn Fn(u32) -> bool,
+    is_replayed: &(dyn Fn(u32) -> bool + Sync),
     slots: &SampleSlots,
     build: &mut [StripeBuilder],
 ) -> usize {
     let everywhere = coverage.runs(&[]);
+    // Runs of a sample whose lines `own` are no-calls.
+    let runs_of = |own: &[(u32, usize)]| {
+        let lines = own.iter().filter_map(|(_, idx)| lines.get(*idx));
+        let positions = lines.flat_map(|l| l.site.call_positions.iter().copied());
+        let mut missing: Vec<u32> = positions.collect();
+        missing.sort_unstable();
+        coverage.runs(&missing)
+    };
+    let with_gaps = no_calls.par_chunk_by(|a, b| a.0 == b.0);
+    let with_gaps = with_gaps.filter_map(|own| Some((own.first()?.0, runs_of(own))));
+    let with_gaps: Vec<(u32, Vec<(u32, u32)>)> = with_gaps.collect();
+    let mut with_gaps = with_gaps.iter().peekable();
     let mut count = 0_usize;
-    let mut rest = no_calls;
-    let mut missing: Vec<u32> = Vec::new();
+    let mut whole = Vec::new();
     for sample in (0_u32..).take(slots.count()) {
-        let own = rest.iter().take_while(|n| n.0 == sample).count();
-        let (own, later) = rest.split_at_checked(own).unwrap_or((rest, &[]));
-        rest = later;
+        let gaps = with_gaps.next_if(|own| own.0 == sample);
         if is_replayed(sample) {
             continue;
         }
-        let gaps;
-        let runs = if own.is_empty() {
-            &everywhere
-        } else {
-            missing.clear();
-            let lines = own.iter().filter_map(|(_, idx)| lines.get(*idx));
-            missing.extend(lines.flat_map(|l| l.site.call_positions.iter().copied()));
-            missing.sort_unstable();
-            gaps = coverage.runs(&missing);
-            &gaps
+        let Some((_, runs)) = gaps else {
+            whole.push(sample);
+            count = count.saturating_add(everywhere.len());
+            continue;
         };
         let builder = slots.get(sample).and_then(|(i, _)| build.get_mut(i));
         let (Some(builder), Some(subject)) = (builder, slots.subject(sample)) else {
             continue;
         };
         count = count.saturating_add(runs.len());
-        builder.facts.extend(runs.iter().map(|&(start, end)| {
-            Fact::Run(BandFact {
-                subject,
-                modality: slots.modality,
-                start_0based: start,
-                end_0based_excl: end,
-                band: CallabilityBand::Band3HighPass,
-            })
-        }));
+        let runs = runs.iter().map(|run| run_fact(subject, slots, *run));
+        builder.facts.extend(runs);
     }
+    add_shared(&whole, slots, build, |subject| {
+        { everywhere.iter() }
+            .map(|run| run_fact(subject, slots, *run))
+            .collect()
+    });
     count
+}
+
+fn run_fact(
+    subject: GlobalSubjectId,
+    slots: &SampleSlots,
+    (start_0based, end_0based_excl): (u32, u32),
+) -> Fact {
+    Fact::Run(BandFact {
+        subject,
+        modality: slots.modality,
+        start_0based,
+        end_0based_excl,
+        band: CallabilityBand::Band3HighPass,
+    })
+}
+
+/// Adds facts that all of `samples` have; `facts` returns those of a subject.
+pub(super) fn add_shared(
+    samples: &[u32],
+    slots: &SampleSlots,
+    build: &mut [StripeBuilder],
+    facts: impl Fn(GlobalSubjectId) -> Vec<Fact>,
+) {
+    let mut ids = vec![Vec::new(); build.len()];
+    for (index, local) in samples.iter().filter_map(|sample| slots.get(*sample)) {
+        if let Some(ids) = ids.get_mut(index) {
+            ids.push(local.0);
+        }
+    }
+    for ((stripe, builder), ids) in slots.stripes.iter().zip(build).zip(ids) {
+        if ids.is_empty() {
+            continue;
+        }
+        let subjects = bitmap_from_u16s(&ids);
+        let any = GlobalSubjectId::from_stripe_and_local(*stripe, LocalSubjectId(0));
+        builder
+            .shared
+            .extend(facts(any).into_iter().map(|fact| SharedFact {
+                fact,
+                subjects: subjects.clone(),
+            }));
+    }
 }
 
 /// What the general per-sample code makes of one sample.
@@ -583,7 +494,7 @@ fn replay(
     let (_, records, blocks, facts) = drain_sample_chunk(
         &mut capsule,
         &mut unused,
-        (&mut HeldParts::default(), &mut PartPacker::default()),
+        &mut HeldParts::default(),
         min_dp,
         None,
         false,
@@ -594,34 +505,4 @@ fn replay(
         blocks,
         facts,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn runs_end_only_where_all_lines_are_missing() {
-        let (positions, lines) = (vec![3, 4, 9, 10], vec![1, 2, 1, 1]);
-        let coverage = Coverage { positions, lines };
-        // Every choice of up to two missing entries per position.
-        for choice in 0..3_u32.pow(4) {
-            let missing_at = |i: u32| choice / 3_u32.pow(i) % 3;
-            let mut missing = Vec::new();
-            let mut expected: Vec<(u32, u32)> = Vec::new();
-            let mut open = false;
-            let all = coverage.positions.iter().zip(&coverage.lines);
-            for (i, (&pos, &lines)) in (0..).zip(all) {
-                missing.extend((0..missing_at(i)).map(|_| pos));
-                let called = missing_at(i) < lines;
-                match expected.last_mut().filter(|_| open) {
-                    Some(run) if called => run.1 = pos + 1,
-                    None if called => expected.push((pos, pos + 1)),
-                    _ => {}
-                }
-                open = called;
-            }
-            assert_eq!(coverage.runs(&missing), expected, "{missing:?}");
-        }
-    }
 }

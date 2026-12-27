@@ -1,7 +1,6 @@
 //! [`BlobPackManager`]: allocates `.blob` packs, seals them into `object_store` strictly with
 //! `PutMode::Create` and collision-free 128-bit IDs, and serves single-capsule `GetRange` reads.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -15,6 +14,7 @@ use crate::blob_pack::{
     CapsuleLocation, PackDictCache, SealedBlobPack, fetch_verified_slot, slot_missing,
 };
 use crate::frame::{fresh_object_uid, len_u64, put_create_bytes, store_err};
+use crate::pack_table::PackTable;
 
 /// Maximum concurrent object-store `.blob` pack uploads during batch ingest.
 const MAX_CONCURRENT_PACK_UPLOADS: usize = 16;
@@ -27,8 +27,9 @@ pub struct BlobPackManager {
     pub(super) store: Arc<dyn ObjectStore>,
     prefix: String,
     pub(super) open: Option<BlobPackBuilder>,
+    /// Lower limit of the id of the next pack, see [`Self::next_free_id`].
     pub(super) next_pack_id: u64,
-    pub(super) sealed: BTreeMap<BlobPackId, BlobPackDescriptor>,
+    pub(super) sealed: PackTable,
     dict_cache: PackDictCache,
 }
 
@@ -41,7 +42,7 @@ impl BlobPackManager {
             prefix: prefix.trim_matches('/').to_owned(),
             open: None,
             next_pack_id: 0,
-            sealed: BTreeMap::new(),
+            sealed: PackTable::default(),
             dict_cache: PackDictCache::default(),
         }
     }
@@ -53,12 +54,27 @@ impl BlobPackManager {
         prefix: &str,
         descriptors: impl IntoIterator<Item = BlobPackDescriptor>,
     ) -> Self {
-        let mut manager = Self::new(store, prefix);
-        for d in descriptors {
-            manager.next_pack_id = manager.next_pack_id.max(d.pack_id.0.saturating_add(1));
-            manager.sealed.insert(d.pack_id, d);
+        Self::with_packs(store, prefix, descriptors.into_iter().collect())
+    }
+
+    /// Restores a manager for the `sealed` packs. The first new pack follows the last of them.
+    pub(crate) fn with_packs(store: Arc<dyn ObjectStore>, prefix: &str, sealed: PackTable) -> Self {
+        Self {
+            sealed,
+            ..Self::new(store, prefix)
         }
-        manager
+    }
+
+    /// Takes the packs of a commit over.
+    pub(crate) fn adopt(&mut self, sealed: &PackTable) {
+        self.sealed = sealed.clone();
+    }
+
+    /// Id of the next pack. Only now this needs the last page of the packs.
+    fn next_free_id(&self) -> Result<u64, CoreError> {
+        let next = self.next_pack_id.max(self.sealed.next_id());
+        self.sealed.ensure_read()?;
+        Ok(next)
     }
 
     fn packs_dir(&self) -> String {
@@ -81,32 +97,18 @@ impl BlobPackManager {
     /// Returns the known object-store key of `pack_id`, if registered.
     #[must_use]
     pub fn object_key(&self, pack_id: BlobPackId) -> Option<&str> {
-        self.sealed.get(&pack_id).map(|d| d.object_key.as_str())
-    }
-
-    /// Object-store keys of all registered packs.
-    pub(crate) fn object_keys(&self) -> impl Iterator<Item = &str> {
-        self.sealed.values().map(|d| d.object_key.as_str())
+        self.sealed.get(pack_id).map(|d| d.object_key.as_str())
     }
 
     /// Sealed pack directory.
     #[must_use]
-    pub const fn descriptors(&self) -> &BTreeMap<BlobPackId, BlobPackDescriptor> {
+    pub const fn descriptors(&self) -> &PackTable {
         &self.sealed
     }
 
     /// Registers an externally loaded or rebased sealed pack descriptor.
     pub fn register_descriptor(&mut self, descriptor: BlobPackDescriptor) {
-        self.next_pack_id = self
-            .next_pack_id
-            .max(descriptor.pack_id.0.saturating_add(1));
-        let pack_id = descriptor.pack_id;
-        let key = descriptor.object_key.clone();
-        if let Some(old) = self.sealed.insert(pack_id, descriptor)
-            && old.object_key != key
-        {
-            self.dict_cache.remove(pack_id);
-        }
+        self.sealed.insert(descriptor);
     }
 
     /// Number of capsules buffered in the open (unsealed) pack.
@@ -146,7 +148,9 @@ impl BlobPackManager {
         capsule: &[u8],
     ) -> Result<(CapsuleLocation, bool), CoreError> {
         if self.open.is_none() {
-            self.open = Some(BlobPackBuilder::new(alloc_pack_id(&mut self.next_pack_id)?));
+            let mut next = self.next_free_id()?;
+            self.open = Some(BlobPackBuilder::new(alloc_pack_id(&mut next)?));
+            self.next_pack_id = next;
         }
         let builder = self
             .open
@@ -167,7 +171,7 @@ impl BlobPackManager {
         callset_id: CallsetId,
         capsule: &[u8],
     ) -> Result<(), CoreError> {
-        if self.sealed.contains_key(&location.pack) {
+        if self.sealed.get(location.pack).is_some() {
             return Ok(());
         }
         self.next_pack_id = self.next_pack_id.max(location.pack.0.saturating_add(1));
@@ -266,7 +270,7 @@ impl BlobPackManager {
             return Ok((Vec::new(), Vec::new()));
         }
         let mut locations = Vec::with_capacity(items.len());
-        let mut next_pack_id = self.next_pack_id;
+        let mut next_pack_id = self.next_free_id()?;
         let mut open_builder = self.open.clone();
         let mut pre_sealed: Vec<(BlobPackBuilder, String)> = Vec::new();
 
@@ -402,7 +406,7 @@ impl BlobPackManager {
             Some(open) if open.pack_id() == location.pack => open.entries().get(slot),
             _ => self
                 .sealed
-                .get(&location.pack)
+                .get(location.pack)
                 .and_then(|d| d.slots.get(slot)),
         };
         if let Some(found) = entry
@@ -428,9 +432,10 @@ impl BlobPackManager {
                 .map(Bytes::copy_from_slice)
                 .ok_or_else(|| slot_missing(location.pack, location.slot));
         }
-        let descriptor = self
-            .sealed
-            .get(&location.pack)
+        let descriptor = self.sealed.get(location.pack);
+        // Otherwise a page that could not be read looks like a missing pack.
+        self.sealed.ensure_read()?;
+        let descriptor = descriptor
             .ok_or_else(|| CoreError::NotFound(format!("blob pack {}", location.pack.0)))?;
         let entry = descriptor
             .entry(location.slot)
@@ -439,7 +444,6 @@ impl BlobPackManager {
             &self.store,
             &self.dict_cache,
             &descriptor.object_key,
-            location.pack,
             &descriptor.slots,
             entry,
             true,
@@ -448,9 +452,10 @@ impl BlobPackManager {
     }
 
     pub(super) async fn resolve_pack_key(&self, pack_id: BlobPackId) -> Result<String, CoreError> {
-        if let Some(d) = self.sealed.get(&pack_id) {
+        if let Some(d) = self.sealed.get(pack_id) {
             return Ok(d.object_key.clone());
         }
+        self.sealed.ensure_read()?;
         let dir = Path::from(self.packs_dir().as_str());
         let listing = self
             .store
@@ -509,16 +514,7 @@ impl BlobPackManager {
         let entry = entries
             .get(usize::from(slot.0))
             .ok_or_else(|| slot_missing(pack_id, slot))?;
-        fetch_verified_slot(
-            &self.store,
-            &self.dict_cache,
-            &key,
-            pack_id,
-            &entries,
-            entry,
-            false,
-        )
-        .await
+        fetch_verified_slot(&self.store, &self.dict_cache, &key, &entries, entry, false).await
     }
 }
 

@@ -250,9 +250,10 @@ impl WarptileEngine {
         covariates: Option<&GwasCovariates>,
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError> {
-        let index = SubjectIndex::live(self, modality)?;
+        let mut index = SubjectIndex::live(self, modality)?;
         let n_subjects = index.subjects.len();
         let model = if let Some(covariates) = covariates {
+            index.accept_planes();
             let model = AdjustedModel::new(phenotypes, covariates, n_subjects)?;
             Model::Adjusted(Box::new(model))
         } else {
@@ -302,7 +303,8 @@ impl WarptileEngine {
         own: &[Vec<Option<f64>>],
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError> {
-        let index = SubjectIndex::live(self, modality)?;
+        let mut index = SubjectIndex::live(self, modality)?;
+        index.accept_planes();
         let kind = TraitKind::CaseControl;
         let n = index.subjects.len();
         let model = CaseControlModel::new(kind, phenotypes, covariates, own, n)?;
@@ -324,7 +326,8 @@ impl WarptileEngine {
         covariates: Option<&GwasCovariates>,
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError> {
-        let index = SubjectIndex::live(self, modality)?;
+        let mut index = SubjectIndex::live(self, modality)?;
+        index.accept_planes();
         let kind = TraitKind::Quantitative;
         let n = index.subjects.len();
         let model = CaseControlModel::new(kind, phenotypes, covariates, &[], n)?;
@@ -376,7 +379,8 @@ impl WarptileEngine {
         let ctx = self.query_context();
         self.leaving_tile_cache(window, || {
             for_each_site(ctx, &plan.index, window, &request, |site| {
-                if let Some(allele_uid) = site.uid {
+                // An allele that is asked for can be one that a scan of all does not have.
+                if let Some(allele_uid) = site.uid.filter(|_| site.known) {
                     let copies = |subject: u32| {
                         let subject = usize::try_from(subject).ok();
                         let subject = subject.and_then(|s| plan.index.subjects.get(s));

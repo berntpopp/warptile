@@ -137,6 +137,11 @@ fn sum(before: &SiteCounts, added: &Counts) -> SiteCounts {
     for (sum, value) in counts.iter_mut().zip(added) {
         *sum = sum.saturating_add(*value);
     }
+    with_counts(before, counts)
+}
+
+/// `counts` with their Hardy-Weinberg test, which is that of `before` if the genotypes are the same.
+pub(crate) fn with_counts(before: &SiteCounts, counts: Counts) -> SiteCounts {
     let sum = SiteCounts::new(counts, before.hwe_mid_p);
     if sum.hwe == before.hwe {
         return sum;

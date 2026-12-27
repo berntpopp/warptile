@@ -104,7 +104,7 @@ pub(crate) async fn shred_and_scrub_stripe_inplace(
     let scrub =
         move |stored: StoredWindow| scrub_window(stored, stripe, generation, &shred_bm, skip_aux);
     let tiles = (stripe, generation, folded_lsn);
-    let done = rewrite_windows(&engine.store, windows, tiles, usize::MAX, scrub).await?;
+    let done = rewrite_windows(engine.packing(), windows, tiles, usize::MAX, scrub).await?;
 
     let mut pruned: BTreeSet<AlleleUid> = BTreeSet::new();
     let mut staged = StagedStripeCompaction {

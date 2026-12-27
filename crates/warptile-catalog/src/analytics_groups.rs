@@ -16,7 +16,7 @@ use crate::analytics_depth_levels::{
     DepthCursor, DepthLevelChange, DepthLevels, DepthStates, IndexedLevels,
 };
 use crate::analytics_group_condition::{ConditionRow, GenotypeCondition, GroupVerdict};
-use crate::analytics_group_members::{ClassCounts, Members, insert, is_in};
+use crate::analytics_group_members::{AlleleTally, ClassCounts, Members, insert, is_in};
 use crate::analytics_group_reads::{
     KnownReads, KnownReadsByAllele, OpenLists, OpenSubjects, ReadsPart, add_others,
 };
@@ -36,6 +36,8 @@ pub struct GroupTest {
     pub technology: Option<ModalitySlot>,
     /// Which subjects count.
     pub condition: GenotypeCondition,
+    /// Also gives [`GroupCount::alleles`].
+    pub alleles: bool,
 }
 
 /// Result of a [`GroupTest`] for one allele.
@@ -45,6 +47,8 @@ pub struct GroupCount {
     pub count: u32,
     /// Subjects of the group with a copy of the locus.
     pub with_copy: u32,
+    /// Alleles of the subjects with a genotype whose coverage meets the condition, if asked for.
+    pub alleles: AlleleTally,
 }
 
 /// A genotype for which [`GroupVerdict::Open`] leaves a test undecided.
@@ -97,10 +101,10 @@ impl GroupPlan {
     ///
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] if a subject cannot map to a stripe.
-    pub fn new(
-        engine: &WarptileEngine,
-        groups: &[BTreeSet<GlobalSubjectId>],
-    ) -> Result<Self, CoreError> {
+    pub fn new<G>(engine: &WarptileEngine, groups: &[G]) -> Result<Self, CoreError>
+    where
+        for<'g> &'g G: IntoIterator<Item = &'g GlobalSubjectId>,
+    {
         let mut live: BTreeMap<SubjectStripeId, Vec<u64>> = BTreeMap::new();
         for subject in engine.live_subjects(None)? {
             let words = live.entry(subject.stripe_id()?).or_default();
@@ -180,6 +184,8 @@ struct Part<'t> {
     row: &'t ConditionRow,
     /// Index into [`ScanTests::depths`], or `None` if the coverage does not matter.
     depth: Option<usize>,
+    /// Whether to count alleles, too.
+    alleles: bool,
 }
 
 impl<'t> ScanTests<'t> {
@@ -217,6 +223,7 @@ impl<'t> ScanTests<'t> {
                     group: of.group,
                     row,
                     depth,
+                    alleles: of.alleles && row.noncarrier() == GroupVerdict::Holds,
                 });
             }
         }
@@ -285,6 +292,20 @@ impl Cell<'_, '_> {
         }
     }
 
+    /// Alleles of `members`, of whom `counts` are the genotypes.
+    fn alleles(
+        &self,
+        members: &Members,
+        among: Option<&[u64]>,
+        counts: &ClassCounts,
+    ) -> AlleleTally {
+        match self.source {
+            Source::Nothing => AlleleTally::default(),
+            Source::Called(_) => AlleleTally::of_called(counts),
+            Source::Scan(scan, _) => members.alleles_in_scan(scan, among),
+        }
+    }
+
     /// Adds the subjects of this stripe to `totals`, where `with_copy` counts those without a copy
     /// until all stripes are done.
     fn add(&self, tests: &ScanTests<'_>, totals: &mut [GroupCount], open: &mut OpenLists<'_>) {
@@ -334,6 +355,9 @@ impl Cell<'_, '_> {
             }
             if let Some(total) = totals.get_mut(part.test) {
                 total.count = total.count.saturating_add(met);
+                if part.alleles {
+                    total.alleles.add(self.alleles(members, among, &counts));
+                }
             }
         }
         if let Source::Scan(scan, uid) = self.source

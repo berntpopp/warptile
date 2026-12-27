@@ -23,6 +23,7 @@ mimalloc = ["dep:mimalloc"]
 flate2 = { workspace = true }
 bytes.workspace = true
 clap.workspace = true
+hashbrown.workspace = true
 mimalloc = { workspace = true, optional = true }
 object_store.workspace = true
 rayon.workspace = true
@@ -42,3 +43,5 @@ warptile-stripe.workspace = true
 zmij.workspace = true
 zstd.workspace = true
 
+[dev-dependencies]
+fastrand.workspace = true

@@ -551,6 +551,10 @@ impl AlleleDose {
         self.one.popcnt().saturating_add(two)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.one.is_empty() && self.two.is_empty()
+    }
+
     pub(crate) fn counts(&self) -> DoseCounts {
         let (one, two) = (self.one.popcnt(), self.two.popcnt());
         if one == 0 && two == 0 {

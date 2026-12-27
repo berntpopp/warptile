@@ -162,6 +162,7 @@ impl StripeScan<'_> {
         }
         let par = self.ctx.in_par(self.contig, self.pos);
         self.state.evaluate(&self.evidence, &self.expected, par);
+        self.reject_calls(par);
         self.shared = Some(shared);
     }
 }

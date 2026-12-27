@@ -346,7 +346,7 @@ impl WarptileEngine {
         {
             // The full pack may already be listed as sealed; nothing references it any more.
             let pack_id = open.pack_id();
-            self.partitions.blob_packs.remove(&pack_id);
+            self.partitions.blob_packs.remove(pack_id);
         }
         self.packs.rollback_to(undo.packs);
         if let Some(new) = undo.new {
@@ -422,6 +422,7 @@ impl WarptileEngine {
         self.append_wal_records(stripe, retract_records)?;
         let still_active = self.has_any_active_callset(desc.subject);
         if let Some(vector) = self.vectors.get_mut(&stripe) {
+            self.deactivated.note(vector);
             if slot == SlotKind::Germline {
                 vector.deactivate(local, desc.modality);
             }

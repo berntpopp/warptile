@@ -245,22 +245,26 @@ pub(crate) fn separate_covers(base: &mut BTreeMap<Fact, i64>, added: &mut Vec<Fa
 /// Bands and coverage of one modality as a tile stores them.
 pub(crate) struct CoveredBands {
     pub(crate) bands: Vec<BandFact>,
+    /// Pieces of each shared run.
+    pub(crate) shared: Vec<Vec<BandFact>>,
     /// Absolute covered positions; `None` when the bands are exact everywhere.
     pub(crate) coverage: Option<Bitmap>,
 }
 
-/// Combines exact `bands` with `runs` that count at `covered` positions only.
+/// Combines exact `bands` with `runs`, and with those that many subjects share, that count at
+/// `covered` positions only.
 ///
 /// The result covers both the run positions and the exact bands, so runs are cut where only an
 /// exact band of somebody else is evidence.
 pub(crate) fn combine_bands(
     mut bands: Vec<BandFact>,
-    runs: &[BandFact],
+    (runs, shared): (&[BandFact], &[BandFact]),
     covered: &Bitmap,
 ) -> CoveredBands {
-    if runs.is_empty() {
+    if runs.is_empty() && shared.is_empty() {
         return CoveredBands {
             bands,
+            shared: Vec::new(),
             coverage: None,
         };
     }
@@ -278,6 +282,7 @@ pub(crate) fn combine_bands(
     }
     CoveredBands {
         bands,
+        shared: shared.iter().map(|run| cut(run, &holes)).collect(),
         coverage: Some(covered.or(&exact)),
     }
 }

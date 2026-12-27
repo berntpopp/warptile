@@ -30,7 +30,7 @@ use super::bulk_runs::CallabilityRun;
 pub use super::bulk_stream_types::{
     StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput, WindowFactChunk,
 };
-use super::held_capsules::{HeldCapsules, PartPacker};
+use super::held_capsules::HeldCapsules;
 use super::io_helpers::init_sample_capsules;
 use super::open_facts::{OpenFacts, ParsedChunk, finish_chunks};
 use super::pipeline::{for_each_batch, produce_ahead};
@@ -203,8 +203,7 @@ impl StreamChunkState {
             .par_iter_mut()
             .zip(&mut self.chunk_buffers)
             .zip(self.held.parts_mut())
-            .map_init(PartPacker::default, |packer, (((_, c), b), held)| {
-                let held = (held, packer);
+            .map(|(((_, c), b), held)| {
                 drain_sample_chunk(c, b, held, min_dp, cryptor, raw_sections, skip_sealing)
             })
             .collect::<Result<_, _>>()?;
@@ -284,9 +283,7 @@ impl StreamChunkState {
         self.capsules
             .par_iter_mut()
             .zip(&mut self.chunk_buffers)
-            .try_for_each_init(PartPacker::default, |packer, ((_, capsule), buffer)| {
-                pack_records(capsule, buffer, packer)
-            })
+            .try_for_each(|((_, capsule), buffer)| pack_records(capsule, buffer))
     }
 
     fn finalize(mut self) -> Result<(StreamingBulkOutput, HeldCapsules), CoreError> {
@@ -458,9 +455,6 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         && options.partition == PartitionKind::GermlineDiploid
         && header.sample_count > 0;
     if list_cells {
-        if profile.is_gt_only() {
-            source.drop_other_fields();
-        }
         state.enable_columns()?;
     }
     let list_reads = !profile.is_gt_only() && header.has_allele_depths();

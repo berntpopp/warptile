@@ -24,6 +24,7 @@ use warptile_stripe::{
 };
 
 use crate::manifest::StripeStateRef;
+use crate::packed::data_id;
 use crate::tile_cache::LruSuperTileCache;
 
 /// Initial prefix prefetch size (`16 KiB`) for `parse_tile_prefix` (avoids over-fetching
@@ -52,7 +53,8 @@ pub(crate) struct CachedSectionMeta {
 }
 
 fn section_meta_cache_key(object_key: &str, entry: &SectionDirEntry) -> String {
-    format!("{object_key}:{}:{}", entry.stripe.0, entry.modality.as_u8())
+    let id = data_id(object_key);
+    format!("{id}:{}:{}", entry.stripe.0, entry.modality.as_u8())
 }
 
 struct LeafPlanSlot {
@@ -141,7 +143,7 @@ impl LruSuperTileCache {
         state_ref: &StripeStateRef,
     ) -> Result<Arc<CachedTilePrefix>, CoreError> {
         if let Ok(mut guard) = self.prefix_cache.lock()
-            && let Some(hit) = guard.get(&state_ref.object_key)
+            && let Some(hit) = guard.get(data_id(&state_ref.object_key))
         {
             return Ok(hit);
         }
@@ -177,7 +179,7 @@ impl LruSuperTileCache {
             initial_bytes,
         });
         if let Ok(mut guard) = self.prefix_cache.lock() {
-            guard.insert(state_ref.object_key.clone(), Arc::clone(&arc));
+            guard.insert(data_id(&state_ref.object_key).to_owned(), Arc::clone(&arc));
         }
         Ok(arc)
     }

@@ -1,6 +1,6 @@
-//! Catalog pages of callsets that are read when somebody asks for a callset in them.
+//! Catalog pages of callsets and packs that are read when somebody asks for something in them.
 //!
-//! Looking a callset up cannot fail, so a page that cannot be read counts as empty, which is
+//! Looking something up cannot fail, so a page that cannot be read counts as empty, which is
 //! remembered: [`StoredPages::ensure_read`] then fails, and with it every commit.
 
 use std::collections::BTreeMap;
@@ -50,7 +50,12 @@ impl StoredPages {
         Ok(page)
     }
 
-    fn page<T: Default>(&self, key: &str, decode: impl FnOnce(&[u8]) -> Result<T, CoreError>) -> T {
+    /// Reads the page `key`. If that fails, it counts as empty.
+    pub(crate) fn page<T: Default>(
+        &self,
+        key: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, CoreError>,
+    ) -> T {
         self.read(key)
             .and_then(|page| decode(&page))
             .unwrap_or_else(|e| {
@@ -60,7 +65,7 @@ impl StoredPages {
             })
     }
 
-    /// Fails if a page could not be read, so that a callset may have been taken for unknown.
+    /// Fails if a page could not be read, so that a callset or a pack may have been taken for unknown.
     pub(crate) fn ensure_read(&self) -> Result<(), CoreError> {
         let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         failed.as_ref().map_or(Ok(()), |what| {

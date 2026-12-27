@@ -172,7 +172,7 @@ impl WarptileEngine {
         };
         let tiles = (stripe, generation, folded_lsn);
         let windows = windows.into_iter().collect();
-        let done = rewrite_windows(&self.store, windows, tiles, MAX_WINDOWS, rewrite).await?;
+        let done = rewrite_windows(self.packing(), windows, tiles, MAX_WINDOWS, rewrite).await?;
 
         let mut uploaded_tiles = Vec::with_capacity(done.len());
         let mut swapped = Vec::new();

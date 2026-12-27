@@ -1,18 +1,18 @@
-//! Bounded readers turning `VCF`, `BGZF` `VCF`, and `BCF` input into batches of `VCF` data lines,
-//! so every format goes through the same parser and the same validation.
+//! Bounded readers turning `VCF`, `BGZF` `VCF`, and `BCF` input into batches of data lines. The site
+//! columns of all formats go through the same parser and the same validation.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::path::Path;
-use std::sync::Arc;
 
 use flate2::bufread::MultiGzDecoder;
 use noodles::{bcf, bgzf, vcf};
 use warptile_core::CoreError;
 
 use super::MAX_VCF_HEADER_BYTES;
-use super::bcf_records::{BcfRecords, FullLine};
+use super::bcf_columns::BcfColumns;
+use super::bcf_records::BcfRecords;
 use super::bulk_parse::STRUCTURAL_INFO;
 use super::io_helpers::{read_bcf_header_with_raw, read_bounded_header_string};
 
@@ -41,9 +41,10 @@ pub(super) struct LineBatch {
 #[derive(Default)]
 pub(super) struct NumberedLine {
     pub(super) number: u64,
+    /// All columns, or those before the samples.
     pub(super) text: String,
-    /// All columns, if `text` has only the genotypes of the samples.
-    pub(super) full: Option<FullLine>,
+    /// The samples, if `text` does not have them.
+    pub(super) columns: Option<BcfColumns>,
 }
 
 impl LineBatch {
@@ -166,14 +167,6 @@ impl<'r> VariantSource<'r> {
         }
     }
 
-    /// Leaves out all fields of the samples but `GT`, where that saves time and `GT` comes first.
-    /// [`NumberedLine::full`] still has them.
-    pub(super) fn drop_other_fields(&mut self) {
-        if let Body::Bcf(records) = &mut self.body {
-            records.genotypes_only = Some(Arc::new(self.header.clone()));
-        }
-    }
-
     /// What [`NumberedLine::number`] counts.
     pub(super) const fn unit(&self) -> &'static str {
         match self.body {
@@ -197,8 +190,10 @@ impl<'r> VariantSource<'r> {
             if !self.next_line(slot)? {
                 return Ok(batch.len > 0);
             }
-            let full = slot.full.as_ref().map_or(0, FullLine::len);
-            bytes = bytes.saturating_add(slot.text.len()).saturating_add(full);
+            let columns = slot.columns.as_ref().map_or(0, BcfColumns::len);
+            bytes = bytes
+                .saturating_add(slot.text.len())
+                .saturating_add(columns);
             batch.len = batch.len.saturating_add(1);
         }
         let mut reach = Reach::default();
@@ -233,7 +228,7 @@ impl<'r> VariantSource<'r> {
             let more = match &mut self.body {
                 Body::Text(reader) => read_text_line(reader, &mut slot.text),
                 Body::Bcf(records) => {
-                    records.next_line(&self.header, &mut slot.text, &mut slot.full)
+                    records.next_line(&self.header, &mut slot.text, &mut slot.columns)
                 }
             }
             .map_err(|e| at_line(e, unit, self.number))?;
@@ -385,7 +380,7 @@ fn is_bgzf(path: &Path, file: &mut File) -> Result<bool, CoreError> {
 fn multithreaded(file: File) -> bgzf::io::MultithreadedReader<File> {
     // One worker inflates about 1 GB of text per second, which the parser can outrun.
     let cores = std::thread::available_parallelism().map_or(1, NonZero::get);
-    let workers = NonZero::new(cores.div_ceil(2).min(4)).unwrap_or(NonZero::<usize>::MIN);
+    let workers = NonZero::new(cores.min(6)).unwrap_or(NonZero::<usize>::MIN);
     bgzf::io::MultithreadedReader::with_worker_count(workers, file)
 }
 

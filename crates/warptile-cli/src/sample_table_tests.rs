@@ -15,13 +15,17 @@ fn older(samples: &[(u64, &str)]) -> String {
     serde_json::to_string_pretty(&rows.collect::<Vec<_>>()).unwrap()
 }
 
-fn entry(id: u64, name: &str) -> SampleEntry {
-    SampleEntry {
-        subject_id: id,
-        sample_name: name.to_owned(),
-        karyotype: SexKaryotype::XX,
-        attributes: [("batch".to_owned(), "b1".to_owned())].into(),
-    }
+/// Sets name, karyotype and batch of a subject.
+fn set(table: &mut SampleTable, id: u64, name: &str) {
+    table.set(id, name, SexKaryotype::XX).unwrap();
+    table.set_attribute(id, "batch", Some("b1")).unwrap();
+}
+
+fn is_complete(table: &SampleTable, id: u64, name: &str) -> bool {
+    table.get(id).is_some_and(|s| {
+        let found = (s.name(), s.karyotype(), s.attribute("batch"));
+        found == (name, SexKaryotype::XX, Some("b1"))
+    })
 }
 
 /// Table with the subjects 1, 2, 70,000 and 200,000 in three files.
@@ -34,7 +38,7 @@ fn table(root: &Path) -> SampleTable {
         (70_000, "carl"),
         (200_000, "anna"),
     ] {
-        table.insert(id, entry(id, name));
+        set(&mut table, id, name);
     }
     table.save().unwrap();
     table
@@ -55,7 +59,7 @@ fn opened(root: &Path) -> SampleTable {
 
 fn read(table: &SampleTable) -> Vec<(u64, &str)> {
     let all = table.iter();
-    all.map(|(id, s)| (*id, s.sample_name.as_str())).collect()
+    all.map(|(id, s)| (id, s.name())).collect()
 }
 
 #[test]
@@ -69,7 +73,7 @@ fn a_change_reads_and_writes_one_file() {
     assert_eq!(table.len(), 4);
     table.load_subjects([2]).unwrap();
     assert_eq!(read(&table), [(1, "anna"), (2, "bert")]);
-    table.insert(3, entry(3, "dora"));
+    set(&mut table, 3, "dora");
     assert_eq!(table.len(), 5);
     table.save().unwrap();
 
@@ -86,7 +90,7 @@ fn a_change_reads_and_writes_one_file() {
         (200_000, "anna"),
     ];
     assert_eq!(read(&table), expected);
-    assert_eq!(table.get(&3), Some(&entry(3, "dora")));
+    assert!(is_complete(&table, 3, "dora"));
 }
 
 #[test]
@@ -113,10 +117,10 @@ fn a_store_of_an_older_release_is_converted_when_it_changes() {
     let mut table = opened(dir.path());
     table.load_all().unwrap();
     assert_eq!(read(&table), [(1, "anna"), (70_000, "carl")]);
-    assert_eq!(table.get(&1), Some(&entry(1, "anna")));
+    assert!(is_complete(&table, 1, "anna"));
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
 
-    table.remove(&1);
+    table.remove(1);
     table.save().unwrap();
     assert_eq!(files(dir.path()).len(), 1);
     let mut table = opened(dir.path());
@@ -142,9 +146,9 @@ fn a_newer_directory_is_refused() {
 fn nothing_of_a_removed_sample_stays() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = table(dir.path());
-    assert!(table.remove(&2).is_some());
+    assert!(table.remove(2));
     assert!(table.was_removed(2));
-    table.remove(&70_000);
+    table.remove(70_000);
     table.save().unwrap();
     let files = files(dir.path());
     assert_eq!(files.len(), 2);
@@ -152,7 +156,7 @@ fn nothing_of_a_removed_sample_stays() {
         let bytes = fs::read(dir.path().join(SHARDS_DIR).join(file)).unwrap();
         let shard: u64 = file.get(1..11).unwrap().parse().unwrap();
         let samples = sample_shard::decode(shard, &bytes).unwrap();
-        assert!(samples.values().all(|s| s.sample_name == "anna"));
+        assert!(samples.iter().all(|(_, s)| s.name() == "anna"));
     }
     let directory = fs::read_to_string(dir.path().join(DIRECTORY_FILE)).unwrap();
     assert!(!directory.contains("bert") && !directory.contains("carl"));
@@ -179,8 +183,8 @@ fn a_reader_follows_a_writer_that_replaces_its_files() {
     let mut writer = table(dir.path());
     let mut reader = opened(dir.path());
     reader.load_subjects([1]).unwrap();
-    writer.insert(1, entry(1, "emma"));
-    writer.insert(70_000, entry(70_000, "fritz"));
+    set(&mut writer, 1, "emma");
+    set(&mut writer, 70_000, "fritz");
     writer.save().unwrap();
     // The reader never mixes the states before and after.
     reader.load_subjects([70_000]).unwrap();

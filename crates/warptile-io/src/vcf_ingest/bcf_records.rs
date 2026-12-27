@@ -1,9 +1,11 @@
-//! `BCF` records as `VCF` lines. Records are read one after another and written as text in parallel.
+//! `BCF` records as the site columns of a `VCF` line and the columns of the samples. Records are read
+//! one after another and converted in parallel.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Read;
-use std::sync::{Arc, OnceLock};
+use std::panic::resume_unwind;
+use std::thread;
 
 use noodles::vcf::variant::RecordBuf;
 use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
@@ -16,8 +18,8 @@ use noodles::{bcf, vcf};
 use rayon::prelude::*;
 use warptile_core::CoreError;
 
+use super::bcf_columns::{BcfColumns, has_field_without_values};
 use super::bcf_info::keep_info;
-use super::bcf_samples::push_samples;
 use super::source::MAX_RECORD_BYTES;
 
 /// Records converted at once, unless they are long.
@@ -30,48 +32,21 @@ const BYTES_AHEAD: usize = 8 * 1024 * 1024;
 struct Record {
     bytes: Vec<u8>,
     line: String,
-    /// `line` has only the genotypes of the samples.
-    is_short: bool,
+    columns: Option<BcfColumns>,
     failed: Option<CoreError>,
-}
-
-/// All columns of a record whose line has only the genotypes of the samples.
-pub(super) struct FullLine {
-    header: Arc<vcf::Header>,
-    record: Vec<u8>,
-    line: OnceLock<String>,
-}
-
-impl FullLine {
-    /// Size of the record.
-    pub(super) const fn len(&self) -> usize {
-        self.record.len()
-    }
-
-    /// Sample columns with all fields.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] for a malformed record.
-    pub(super) fn samples(&self) -> Result<Option<&str>, CoreError> {
-        if self.line.get().is_none() {
-            let mut line = String::new();
-            write_line(&self.record, &self.header, false, &mut line)?;
-            // Another thread can only have written the same.
-            let _ = self.line.set(line);
-        }
-        Ok(self.line.get().and_then(|l| l.splitn(10, '\t').nth(9)))
-    }
 }
 
 /// The records of a `BCF` file.
 pub(super) struct BcfRecords<'r> {
     reader: Box<dyn Read + Send + 'r>,
     ready: VecDeque<Record>,
+    /// Records that are not converted yet.
+    next: Vec<Record>,
+    /// Nothing was read yet.
+    unread: bool,
     used: Vec<Record>,
     /// Names of the `INFO` fields to read, if not all.
     pub(super) kept_info: Option<&'static [&'static str]>,
-    /// The header, if lines get only the genotypes of the samples.
-    pub(super) genotypes_only: Option<Arc<vcf::Header>>,
 }
 
 impl<'r> BcfRecords<'r> {
@@ -79,14 +54,15 @@ impl<'r> BcfRecords<'r> {
         Self {
             reader,
             ready: VecDeque::new(),
+            next: Vec::new(),
+            unread: true,
             used: Vec::new(),
             kept_info: None,
-            genotypes_only: None,
         }
     }
 
-    /// Puts the next record into `line`, and into `full` if columns are left out; `false` at end of
-    /// input.
+    /// Puts the next record into `line`, and its samples into `columns` unless `line` has them;
+    /// `false` at end of input.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for overlong, truncated, or malformed records, in their order.
@@ -94,7 +70,7 @@ impl<'r> BcfRecords<'r> {
         &mut self,
         header: &vcf::Header,
         line: &mut String,
-        full: &mut Option<FullLine>,
+        columns: &mut Option<BcfColumns>,
     ) -> Result<bool, CoreError> {
         if self.ready.is_empty() {
             self.convert_ahead(header);
@@ -106,49 +82,65 @@ impl<'r> BcfRecords<'r> {
             return Err(e);
         }
         std::mem::swap(line, &mut record.line);
-        *full = None;
-        if let Some(header) = self.genotypes_only.as_ref().filter(|_| record.is_short) {
-            *full = Some(FullLine {
-                header: Arc::clone(header),
-                record: std::mem::take(&mut record.bytes),
-                line: OnceLock::new(),
-            });
+        if let Some(done) = std::mem::replace(columns, record.columns.take()) {
+            record.bytes = done.into_record();
         }
         self.used.push(record);
         Ok(true)
     }
 
+    /// Converts the records read last, and reads the ones after them meanwhile.
     fn convert_ahead(&mut self, header: &vcf::Header) {
-        let mut bytes = 0_usize;
-        while self.ready.len() < RECORDS_AHEAD && bytes < BYTES_AHEAD {
-            let mut record = self.used.pop().unwrap_or_default();
-            match read_record(&mut self.reader, &mut record.bytes) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => record.failed = Some(e),
-            }
-            bytes = bytes.saturating_add(record.bytes.len());
-            let failed = record.failed.is_some();
-            self.ready.push_back(record);
-            if failed {
-                break;
-            }
+        if self.unread {
+            self.unread = false;
+            self.next = read_ahead(&mut self.reader, std::mem::take(&mut self.used));
         }
-        self.used.clear();
-        let (kept_info, short) = (self.kept_info, self.genotypes_only.is_some());
-        self.ready.par_iter_mut().for_each(|record| {
-            if record.failed.is_none() {
-                record.line.clear();
-                if let Some(kept) = kept_info {
-                    keep_info(&mut record.bytes, kept, header);
+        let mut records = std::mem::take(&mut self.next);
+        let is_last = records.is_empty() || records.iter().any(|r| r.failed.is_some());
+        let kept_info = self.kept_info;
+        let (reader, used) = (&mut self.reader, std::mem::take(&mut self.used));
+        // Reading mostly waits for other threads, so it gets a thread of its own.
+        self.next = thread::scope(|scope| {
+            let next = (!is_last).then(|| scope.spawn(|| read_ahead(reader, used)));
+            records.par_iter_mut().for_each(|record| {
+                if record.failed.is_none() {
+                    record.line.clear();
+                    if let Some(kept) = kept_info {
+                        keep_info(&mut record.bytes, kept, header);
+                    }
+                    let bytes = std::mem::take(&mut record.bytes);
+                    match convert(bytes, header, &mut record.line) {
+                        Ok(columns) => record.columns = columns,
+                        Err(e) => record.failed = Some(e),
+                    }
                 }
-                match write_line(&record.bytes, header, short, &mut record.line) {
-                    Ok(is_short) => record.is_short = is_short,
-                    Err(e) => record.failed = Some(e),
-                }
-            }
+            });
+            let next = next.map(|next| next.join().unwrap_or_else(|e| resume_unwind(e)));
+            next.unwrap_or_default()
         });
+        self.ready = records.into();
     }
+}
+
+/// Reads the next records into the buffers `used`: none at the end, and nothing after an error.
+fn read_ahead(reader: &mut dyn Read, mut used: Vec<Record>) -> Vec<Record> {
+    let mut records = Vec::new();
+    let mut bytes = 0_usize;
+    while records.len() < RECORDS_AHEAD && bytes < BYTES_AHEAD {
+        let mut record = used.pop().unwrap_or_default();
+        match read_record(reader, &mut record.bytes) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => record.failed = Some(e),
+        }
+        bytes = bytes.saturating_add(record.bytes.len());
+        let failed = record.failed.is_some();
+        records.push(record);
+        if failed {
+            break;
+        }
+    }
+    records
 }
 
 /// Reads one record with its two lengths into `bytes`; `false` at end of input.
@@ -183,38 +175,49 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
 /// the numbers of `INFO` fields and alleles, four bytes each.
 const COUNTS_AT: usize = 28;
 
-/// Appends the record as a `VCF` line. The genotype columns are written straight from the record if
-/// they have the usual form, or else by way of the general decoder. Returns whether the samples got
-/// only their genotypes, which `genotypes_only` allows.
-fn write_line(
-    bytes: &[u8],
+/// Writes the columns of the site, and the names of the fields, as those of a `VCF` line. A record of
+/// which the samples do not have the usual form becomes a whole line by way of the general decoder.
+fn convert(
+    bytes: Vec<u8>,
     header: &vcf::Header,
-    genotypes_only: bool,
     line: &mut String,
-) -> Result<bool, CoreError> {
-    let mut columns = String::new();
-    if let (Some(shared), Some(counts)) = (word(bytes, 0), word(bytes, COUNTS_AT))
-        && let Some(split) = usize::try_from(shared).ok().and_then(|n| n.checked_add(8))
-        && split >= COUNTS_AT + 4
-        && let Some(samples) = bytes.get(split..)
-        && let Some(is_short) = push_samples(samples, counts, header, genotypes_only, &mut columns)
-    {
-        // A record without genotypes.
-        let mut site = bytes.get(..split).unwrap_or_default().to_vec();
-        for at in [4, COUNTS_AT] {
-            if let Some(field) = site.get_mut(at..at + 4) {
-                field.fill(0);
-            }
-        }
-        write_general(&site, header, line)?;
-        line.push_str(&columns);
-        return Ok(is_short);
+) -> Result<Option<BcfColumns>, CoreError> {
+    let shared = word(&bytes, 0).and_then(|n| usize::try_from(n).ok());
+    let (Some(start), Some(counts)) = (
+        shared.and_then(|n| n.checked_add(8)),
+        word(&bytes, COUNTS_AT),
+    ) else {
+        return write_general(&bytes, header, line).map(|()| None);
+    };
+    if start < COUNTS_AT + 4 || counts >> 24 == 0 {
+        return write_general(&bytes, header, line).map(|()| None);
     }
-    write_general(bytes, header, line)?;
-    Ok(false)
+    let mut site = bytes.get(..start).unwrap_or(&bytes).to_vec();
+    let mut format = String::new();
+    match BcfColumns::of_record(bytes, start, counts, header, &mut format) {
+        Ok(columns) => {
+            // A record without genotypes.
+            for at in [4, COUNTS_AT] {
+                if let Some(field) = site.get_mut(at..at + 4) {
+                    field.fill(0);
+                }
+            }
+            write_general(&site, header, line)?;
+            line.push_str(&format);
+            Ok(Some(columns))
+        }
+        Err(bytes) => write_general(&bytes, header, line).map(|()| None),
+    }
 }
 
 fn write_general(bytes: &[u8], header: &vcf::Header, line: &mut String) -> Result<(), CoreError> {
+    let counts = word(bytes, COUNTS_AT).unwrap_or(0);
+    let shared = word(bytes, 0).and_then(|n| usize::try_from(n).ok());
+    let samples = shared.and_then(|n| bytes.get(n.checked_add(8)?..));
+    if samples.and_then(|s| has_field_without_values(s, counts, header)) == Some(true) {
+        let text = "malformed record: a FORMAT field without a type".to_owned();
+        return Err(CoreError::Codec(text));
+    }
     let mut record = RecordBuf::default();
     bcf::io::Reader::from(bytes)
         .read_record_buf(header, &mut record)

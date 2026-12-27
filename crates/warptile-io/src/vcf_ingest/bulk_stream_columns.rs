@@ -30,7 +30,7 @@ const MAX_QUEUED_WINDOWS: usize = 16;
 fn crossing_deletions(
     lines: &[ParsedLine<'_>],
     window: WindowId,
-) -> Result<Vec<(u32, SpanningDeletionInterval)>, CoreError> {
+) -> Vec<(u32, SpanningDeletionInterval)> {
     let mut out = Vec::new();
     for line in lines {
         for alt in &line.site.precomputed_alts {
@@ -40,8 +40,8 @@ fn crossing_deletions(
             if u64::from(span.end_0based_excl) <= window.end_pos_0based() {
                 continue;
             }
-            for cell in line.listed_cells().unwrap_or(&[]) {
-                let gt = super::super::bulk_parse::parse_gt_str(cell.text())?;
+            for cell in line.all_cells().iter() {
+                let Some(gt) = cell.gt.call() else { continue };
                 if gt.alt_dosage_for(alt.alt_idx_1based) > 0 {
                     let mut span = span;
                     span.is_hom = gt.is_hom_alt(alt.alt_idx_1based);
@@ -51,7 +51,7 @@ fn crossing_deletions(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Columnar side of the stream state.
@@ -127,14 +127,14 @@ impl StreamChunkState {
 
     fn process_lines(
         &mut self,
-        mut lines: Vec<ParsedLine<'_>>,
+        lines: Vec<ParsedLine<'_>>,
         ctx: LineContext<'_>,
     ) -> Result<(), CoreError> {
         if lines.is_empty() {
             return Ok(());
         }
-        lines.iter_mut().for_each(ParsedLine::index_listed_cells);
         self.note_coverage(&lines);
+        let lines: Vec<_> = lines.into_iter().map(ParsedLine::without_planes).collect();
         process_batch(&lines, ctx, true, &mut self.capsules, &mut self.run_states)
     }
 
@@ -194,7 +194,7 @@ impl StreamChunkState {
             }
         }
         self.active_windows.clear();
-        let cells = lines.iter().filter_map(|l| Some(l.listed_cells()?.len()));
+        let cells = lines.iter().filter_map(|l| Some(l.samples.list()?.len()));
         let size = cells.sum::<usize>().saturating_add(lines.len());
         self.columns.waiting_cells = self.columns.waiting_cells.saturating_add(size);
         self.columns.waiting.push(ListedWindow {
@@ -211,7 +211,7 @@ impl StreamChunkState {
         lines: &[ParsedLine<'_>],
         window: WindowId,
     ) -> Result<(), CoreError> {
-        for (sample, del) in crossing_deletions(lines, window)? {
+        for (sample, del) in crossing_deletions(lines, window) {
             let index = usize::try_from(sample).unwrap_or(usize::MAX);
             let (Some(run), Some(meta)) = (
                 self.run_states.get_mut(index),

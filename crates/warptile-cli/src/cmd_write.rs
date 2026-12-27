@@ -292,8 +292,11 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         erasure::clear(&state_root)?;
     }
     let (newly_shredded, gc_deleted_objects) = removed?;
+    let erases = erasure.shred.is_some() || erasure.purge.is_some();
     let pruned_alleles = erasure.finish(&args.access, &mut engine, &mut meta).await?;
-    refresh_summaries(&mut engine, &meta).await;
+    if !erases {
+        refresh_summaries(&mut engine, &meta).await;
+    }
     cleanup::after_change(&mut engine, &args.access).await;
 
     Ok(json!({
@@ -324,7 +327,8 @@ async fn remove_from_engine(
         engine.flush().await?;
         return Ok((false, purged_objects));
     };
-    erasure.stage_annotation_removal(engine)?;
+    // Alleles of callsets that were set aside may have other carriers, see `PendingErasure::finish`.
+    engine.stage_annotation_removal(&erasure.alleles)?;
     let report = engine.shred_and_scrub_subject_detailed(subject).await?;
     let objects = report.gc_deleted_objects.saturating_add(purged_objects);
     Ok((report.newly_shredded, objects))
@@ -367,7 +371,7 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     // Stores of older versions get summaries, and the site format these are matched with.
     meta.save()?;
     refresh_summaries(&mut engine, &meta).await;
-    let cleaned = cleanup::everything(&engine, &args.access).await?;
+    let cleaned = cleanup::everything(&mut engine, &args.access).await?;
     let summary: Vec<serde_json::Value> = results
         .iter()
         .map(|r| {

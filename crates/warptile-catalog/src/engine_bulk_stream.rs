@@ -10,34 +10,30 @@ mod columns;
 #[path = "engine_bulk_windows.rs"]
 mod windows;
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bytes::Bytes;
 use croaring::Bitmap;
-use object_store::ObjectStore;
-use tokio::task::JoinSet;
 use warptile_core::{
     CallsetId, CoreError, GlobalSubjectId, PartitionKind, SexKaryotype, SubjectStripeId, WindowId,
 };
 
 use super::types::{BulkCallsetMeta, BulkCapsulePayload};
-use super::{
-    BulkIngestReport, MAX_CONCURRENT_TILE_UPLOADS, build_tile_state_ref, collect_one_upload,
-    seal_capsules_parallel,
-};
+use super::{BulkIngestReport, seal_capsules_parallel};
 use crate::blob_pack::{BlobPackDescriptor, BlobPackManager, CapsuleLocation};
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
 use crate::facts::Fact;
-use crate::frame::{len_u64, put_create_bytes};
+use crate::frame::len_u64;
 use crate::hidden_slots::HiddenSlots;
 use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::CallsetStatus;
 use crate::tile_codec::EncodedStripeTile;
+use crate::tile_writer::TileWriter;
 use windows::{Added, Newcomers, WindowWork};
 
 /// Stateful streaming bulk-ingest session compacting and uploading `.wtl` Super-Tiles
@@ -63,6 +59,8 @@ pub struct BulkWindowIngestSession {
     stripe_meta: BTreeMap<SubjectStripeId, (u64, u64)>,
     /// Per-stripe staged window outcomes: `Some(sref)` uploaded tile, `None` removed window.
     staged_windows: BTreeMap<SubjectStripeId, BTreeMap<WindowId, Option<StripeStateRef>>>,
+    /// Tiles on their way to the store.
+    writers: BTreeMap<SubjectStripeId, TileWriter<WindowId>>,
     /// Windows with a tile that was built again from facts, which tells nothing about what it has
     /// in common with the stored one.
     rebuilt_windows: BTreeSet<WindowId>,
@@ -71,21 +69,7 @@ pub struct BulkWindowIngestSession {
     report: BulkIngestReport,
 }
 
-type UploadedTile = (SubjectStripeId, WindowId, StripeStateRef);
-type CompactedWin = (
-    SubjectStripeId,
-    WindowId,
-    u64,
-    u64,
-    Option<EncodedStripeTile>,
-);
-type UploadTask = (
-    SubjectStripeId,
-    WindowId,
-    StripeStateRef,
-    Bytes,
-    Option<Vec<u8>>,
-);
+type CompactedWin = (SubjectStripeId, WindowId, Option<EncodedStripeTile>);
 
 fn newcomers(
     engine: &WarptileEngine,
@@ -205,6 +189,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         open_guard: Arc::clone(&engine.writer.bulk_sessions),
         stripe_meta,
         staged_windows: BTreeMap::new(),
+        writers: BTreeMap::new(),
         rebuilt_windows: BTreeSet::new(),
         capsule_locations: HashMap::new(),
         sealed_packs: Vec::new(),
@@ -219,7 +204,7 @@ impl BulkWindowIngestSession {
         self.report.total_ref_blocks = self.report.total_ref_blocks.saturating_add(ref_blocks);
     }
 
-    /// Returns the number of `(stripe, window)` `.wtl` tiles uploaded so far in this session.
+    /// Returns the number of `(stripe, window)` `.wtl` tiles built so far in this session.
     #[must_use]
     pub fn compacted_tile_count(&self) -> usize {
         self.staged_windows
@@ -236,13 +221,29 @@ impl BulkWindowIngestSession {
     }
 
     /// Compacts only the `(stripe, window)` entries in `window_facts` in parallel via `rayon`,
-    /// uploads their `.wtl` + `.wtl.col` objects concurrently (bounded 16-way `JoinSet`), records
-    /// their [`StripeStateRef`]s, and immediately drops `window_facts` and raw `.wtl` buffers.
+    /// adds their `.wtl` tiles and `.wtl.col` sidecars to packed objects, and drops `window_facts`. Every
+    /// object that is full is stored when this returns. The commit stores the rest.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for unregistered stripes or `.wtl` encoding failures, or
     /// [`CoreError::Storage`] on object-store upload failures.
     pub async fn compact_and_upload_window_chunk(
+        &mut self,
+        engine: &mut WarptileEngine,
+        window_facts: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
+    ) -> Result<usize, CoreError> {
+        let count = self.start_window_chunk(engine, window_facts).await?;
+        let started = Instant::now();
+        for writer in self.writers.values_mut() {
+            writer.wait_for_uploads().await?;
+        }
+        self.report.upload_and_commit_ms += started.elapsed().as_secs_f64() * 1000.0;
+        Ok(count)
+    }
+
+    /// As [`Self::compact_and_upload_window_chunk`], but uploads may go on until the commit, which
+    /// waits for them.
+    pub(super) async fn start_window_chunk(
         &mut self,
         engine: &mut WarptileEngine,
         window_facts: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
@@ -416,6 +417,7 @@ impl BulkWindowIngestSession {
             ));
         }
         self.compact_untouched_incremental_windows(engine).await?;
+        self.place_tiles().await?;
 
         let added_people = Box::new(self.added_people(engine));
         let t_commit = Instant::now();
@@ -507,64 +509,61 @@ impl BulkWindowIngestSession {
         Ok(())
     }
 
+    /// Hands new tiles over to be stored. They stay [unplaced](StripeStateRef::is_placed) until
+    /// [`Self::place_tiles`].
     async fn upload_compacted(
         &mut self,
-        store: &Arc<dyn ObjectStore>,
+        engine: &WarptileEngine,
         compacted: Vec<CompactedWin>,
     ) -> Result<usize, CoreError> {
         let t_upload = Instant::now();
-        let mut tasks = Vec::with_capacity(compacted.len());
-        for (stripe, window, generation, folded_lsn, encoded) in compacted {
+        let mut count = 0_usize;
+        for (stripe, window, encoded) in compacted {
+            let staged = self.staged_windows.entry(stripe).or_default();
             let Some(encoded) = encoded else {
-                self.staged_windows
-                    .entry(stripe)
-                    .or_default()
-                    .insert(window, None);
+                staged.insert(window, None);
                 continue;
             };
-            let sref = build_tile_state_ref(window, stripe, generation, folded_lsn, &encoded)?;
-            tasks.push((
-                stripe,
-                window,
-                sref,
-                Bytes::from(encoded.wtl_bytes),
-                encoded.aux_col_bytes,
-            ));
-        }
-        let uploaded = upload_stream_tiles_concurrent(store, tasks).await?;
-        let count = uploaded.len();
-        for (stripe, window, state_ref) in uploaded {
-            self.staged_windows
-                .entry(stripe)
-                .or_default()
-                .insert(window, Some(state_ref));
+            let (store, limits) = engine.packing();
+            let limits = limits.shared_by(self.working_vectors.len());
+            let meta = self.stripe_meta.get(&stripe).copied();
+            let (generation, folded_lsn) = meta.unwrap_or((1, self.wal_snap_lsn));
+            let writer = match self.writers.entry(stripe) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => {
+                    let tiles = (stripe, generation, folded_lsn);
+                    new.insert(TileWriter::new(store, tiles, limits)?)
+                }
+            };
+            let state = writer.add(&encoded.files(), window).await?;
+            staged.insert(window, Some(state));
+            count = count.saturating_add(1);
         }
         self.report.upload_and_commit_ms += t_upload.elapsed().as_secs_f64() * 1000.0;
         Ok(count)
     }
-}
 
-async fn upload_stream_tiles_concurrent(
-    store: &Arc<dyn ObjectStore>,
-    tasks: Vec<UploadTask>,
-) -> Result<Vec<UploadedTile>, CoreError> {
-    let mut results = Vec::with_capacity(tasks.len());
-    let mut join_set: JoinSet<Result<UploadedTile, CoreError>> = JoinSet::new();
-    for (stripe, window, sref, wtl_bytes, aux_bytes) in tasks {
-        while join_set.len() >= MAX_CONCURRENT_TILE_UPLOADS {
-            collect_one_upload(&mut join_set, &mut results).await?;
-        }
-        let store_ref = Arc::clone(store);
-        join_set.spawn(async move {
-            put_create_bytes(&store_ref, &sref.object_key, wtl_bytes).await?;
-            if let (Some(k), Some(b)) = (&sref.aux_column_key, aux_bytes) {
-                put_create_bytes(&store_ref, k, b).await?;
+    /// Whether the tile of a window waits to be stored.
+    fn waits(&self, stripe: SubjectStripeId, window: WindowId) -> bool {
+        let staged = self
+            .staged_windows
+            .get(&stripe)
+            .and_then(|m| m.get(&window));
+        let staged = staged.and_then(Option::as_ref);
+        staged.is_some_and(|tile| !tile.is_placed())
+    }
+
+    /// Waits until all tiles are stored, and notes where.
+    async fn place_tiles(&mut self) -> Result<(), CoreError> {
+        for (stripe, writer) in &mut self.writers {
+            let mut staged = self.staged_windows.get_mut(stripe);
+            for (stored, window) in writer.finish().await? {
+                let tile = staged.as_mut().and_then(|m| m.get_mut(&window)?.as_mut());
+                if let Some(tile) = tile {
+                    tile.place_newest(stored);
+                }
             }
-            Ok((stripe, window, sref))
-        });
+        }
+        Ok(())
     }
-    while !join_set.is_empty() {
-        collect_one_upload(&mut join_set, &mut results).await?;
-    }
-    Ok(results)
 }

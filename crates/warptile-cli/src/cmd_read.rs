@@ -384,7 +384,7 @@ fn run_region_summary(
     });
     let regions: Vec<SummaryRegion> = regions.collect();
     let name = args.annotation.as_deref();
-    let filter = Selection::open(&args.filter, name, engine, meta)?;
+    let filter = Selection::open(&args.filter, name, None, engine, meta)?;
     let (selection, layer) = if let Some((selection, layer)) = filter {
         (Some(selection), layer)
     } else {

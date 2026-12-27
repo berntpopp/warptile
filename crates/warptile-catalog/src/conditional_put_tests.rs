@@ -1,12 +1,13 @@
-//! A store that applies every conditional write and then behaves as if the reply was lost.
+//! Stores that lose the reply to a conditional write, or the connection before or after it.
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
+use object_store::client::{HttpError, HttpErrorKind};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -23,6 +24,8 @@ use crate::kv_object_store::{CasStrategy, ObjectStoreCatalogKv};
 struct LostReply {
     inner: InMemory,
     lose: AtomicBool,
+    /// Writes until the connection holds again. Every second one is applied before it breaks.
+    breaks: AtomicU32,
 }
 
 impl fmt::Display for LostReply {
@@ -34,6 +37,18 @@ impl fmt::Display for LostReply {
 #[async_trait]
 impl ObjectStore for LostReply {
     async fn put_opts(&self, at: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        let left = self.breaks.load(Ordering::SeqCst);
+        if left > 0 {
+            self.breaks.store(left - 1, Ordering::SeqCst);
+            if left.is_multiple_of(2) {
+                let _ = self.inner.put_opts(at, data, opts).await;
+            }
+            let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: Box::new(HttpError::new(HttpErrorKind::Interrupted, reset)),
+            });
+        }
         let first = self.inner.put_opts(at, data.clone(), opts.clone()).await?;
         if self.lose.load(Ordering::SeqCst) {
             // The client never saw `first`, so it sends the same request again.
@@ -72,7 +87,31 @@ fn lossy() -> Arc<dyn ObjectStore> {
     Arc::new(LostReply {
         inner: InMemory::new(),
         lose: AtomicBool::new(true),
+        breaks: AtomicU32::new(0),
     })
+}
+
+#[tokio::test(start_paused = true)]
+async fn writes_are_repeated_after_a_broken_connection() {
+    for breaks in 0..=6 {
+        let store = Arc::new(LostReply {
+            inner: InMemory::new(),
+            lose: AtomicBool::new(false),
+            breaks: AtomicU32::new(breaks),
+        });
+        let shared: Arc<dyn ObjectStore> = store.clone();
+        let put = |text: &'static [u8]| put_create_bytes(&shared, "x", Bytes::from_static(text));
+        assert_eq!(put(b"1").await.is_ok(), breaks < 6, "{breaks}");
+        // The object of another writer is neither replaced nor taken for the own one.
+        store.breaks.store(breaks.min(5), Ordering::SeqCst);
+        assert!(matches!(
+            put(b"1").await,
+            Err(CoreError::CasConflict { .. })
+        ));
+        let at = Path::from("x");
+        let kept = store.inner.get_opts(&at, GetOptions::default()).await;
+        assert_eq!(kept.unwrap().bytes().await.unwrap(), "1");
+    }
 }
 
 #[tokio::test]

@@ -34,7 +34,7 @@ pub async fn check_local_files(access: &StoreAccessArgs) -> Result<(), CoreError
         .map(|(_, c)| c.subject)
         .filter(|subject| !shredded.contains(subject))
         .map(|subject| subject.0)
-        .filter(|subject| !meta.samples.contains_key(subject))
+        .filter(|subject| !meta.samples.contains(*subject))
         .collect();
     if alleles == 0 && subjects.is_empty() {
         return Ok(());

@@ -15,8 +15,6 @@ pub struct Schema<'a> {
     pub annotation: Option<AnnotationSchema<'a>>,
     /// Names of the chromosomes of the store.
     pub contigs: &'a [String],
-    /// Names of the samples.
-    pub samples: &'a [String],
     /// Names of the attributes of the sample table.
     pub attributes: &'a [String],
     /// Names given with `--group`.
@@ -50,12 +48,31 @@ pub enum Source<'a> {
     RegionSet(&'a str),
 }
 
+/// Names that an expression can have for a single sample.
+pub trait SampleNames {
+    /// Whether exactly one sample has the name.
+    fn has(&self, name: &str) -> bool;
+    /// All names, to suggest one.
+    fn all(&self) -> Vec<String>;
+}
+
+impl SampleNames for Vec<String> {
+    fn has(&self, name: &str) -> bool {
+        self.iter().any(|own| own == name)
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.clone()
+    }
+}
+
 /// Describes a group, or its samples with a technology.
 pub type DescribeGroup<'a> = dyn Fn(&Group, Option<&str>) -> Result<GroupFacts, String> + 'a;
 
 /// What the caller looks up while an expression is compiled. Errors are shown with the place.
 #[derive(Clone, Copy)]
 pub struct Sources<'a> {
+    pub samples: &'a dyn SampleNames,
     pub text: &'a dyn Fn(Source<'_>) -> Result<String, String>,
     /// Describes the samples of a group: all without a technology, and otherwise those that have a
     /// callset of it. The depth is asked for without a technology, as coverage belongs to the person.
@@ -87,10 +104,39 @@ pub enum Group {
     /// By the attribute `status`.
     Cases,
     Controls,
+    /// Those that an association test uses.
+    Tested,
+    TestedCases,
+    TestedControls,
     /// Given with `--group`.
     Named(String),
     Sample(String),
     Attribute(AttributeTest),
+}
+
+impl Group {
+    /// The groups that are there without `--group`.
+    pub const FIXED: [(&'static str, Self); 6] = [
+        ("everyone", Self::Everyone),
+        ("cases", Self::Cases),
+        ("controls", Self::Controls),
+        ("tested", Self::Tested),
+        ("tested_cases", Self::TestedCases),
+        ("tested_controls", Self::TestedControls),
+    ];
+
+    /// Whether these are people of the association test that asks.
+    pub const fn is_tested(&self) -> bool {
+        matches!(
+            self,
+            Self::Tested | Self::TestedCases | Self::TestedControls
+        )
+    }
+
+    pub fn fixed(name: &str) -> Option<Self> {
+        let mut fixed = Self::FIXED.into_iter();
+        fixed.find(|(own, _)| *own == name).map(|(_, group)| group)
+    }
 }
 
 impl fmt::Display for Group {
@@ -99,6 +145,9 @@ impl fmt::Display for Group {
             Self::Everyone => f.write_str("everyone"),
             Self::Cases => f.write_str("cases"),
             Self::Controls => f.write_str("controls"),
+            Self::Tested => f.write_str("tested"),
+            Self::TestedCases => f.write_str("tested_cases"),
+            Self::TestedControls => f.write_str("tested_controls"),
             Self::Named(name) => f.write_str(name),
             Self::Sample(name) => write!(f, "{name:?}"),
             Self::Attribute(test) => f.write_str(&test.text),

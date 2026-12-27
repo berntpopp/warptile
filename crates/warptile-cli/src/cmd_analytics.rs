@@ -15,8 +15,9 @@ use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::gwas_models::Models;
-use crate::gwas_table::{Layout, Plans, test_region};
-use crate::selection::SelectedAlleles;
+use crate::gwas_summary::TestSummary;
+use crate::gwas_table::{Layout, Plans, Results, test_region};
+use crate::selection::{SelectedAlleles, describe_rejected, reject_genotypes};
 use crate::store_meta::StoreMeta;
 use crate::traits::Traits;
 
@@ -69,6 +70,36 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
+/// Positions of a contig by name, start and end.
+///
+/// # Errors
+/// Returns [`CoreError::NotFound`] for a contig that the store does not have.
+pub fn region(
+    (contig, start_0based, end_0based_excl): (&Option<String>, Option<u32>, Option<u32>),
+    meta: &StoreMeta,
+) -> Result<GwasRegion, CoreError> {
+    let contig = contig.as_ref().map(|name| {
+        let known = meta.contigs.id_of(name);
+        known.ok_or_else(|| CoreError::NotFound(format!("contig {name}")))
+    });
+    Ok(GwasRegion {
+        contig: contig.transpose()?,
+        start_0based,
+        end_0based_excl,
+    })
+}
+
+fn layout(args: &GwasArgs, traits: &Traits) -> Result<Layout, CoreError> {
+    match args.format {
+        GwasFormatArg::GwasSsf if args.out.is_none() || traits.names.len() != 1 => Err(
+            CoreError::Codec("--format gwas-ssf needs --out and one trait".to_owned()),
+        ),
+        GwasFormatArg::GwasSsf => Ok(Layout::Ssf),
+        GwasFormatArg::Tsv if args.traits.case_control => Ok(Layout::CaseControl),
+        GwasFormatArg::Tsv => Ok(Layout::Quantitative),
+    }
+}
+
 /// Executes `warptile gwas`: linear or, for case-control traits, logistic regression of each trait
 /// on the dosage of each allele, with an intercept and optional covariates.
 ///
@@ -80,34 +111,30 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
-    let contig = args
-        .contig
-        .as_ref()
-        .map(|name| {
-            meta.contigs
-                .id_of(name)
-                .ok_or_else(|| CoreError::NotFound(format!("contig {name}")))
-        })
-        .transpose()?;
-    let annotation = args.annotation.as_deref();
-    let selected = SelectedAlleles::find(&args.filter, annotation, &engine, &mut meta)?;
     let modality = args.modality.map(ModalitySlot::from);
-    let mut traits = Traits::load(&args.traits, &engine, &mut meta, modality)?;
-    let region = GwasRegion {
-        contig,
-        start_0based: args.start,
-        end_0based_excl: args.end,
-    };
-    let layout = match args.format {
-        GwasFormatArg::GwasSsf if args.out.is_none() || traits.names.len() != 1 => {
-            return Err(CoreError::Codec(
-                "--format gwas-ssf needs --out and one trait".to_owned(),
-            ));
-        }
-        GwasFormatArg::GwasSsf => Layout::Ssf,
-        GwasFormatArg::Tsv if args.traits.case_control => Layout::CaseControl,
-        GwasFormatArg::Tsv => Layout::Quantitative,
-    };
+    let groups = &args.filter.group;
+    let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
+    let region = region((&args.contig, args.start, args.end), &meta)?;
+    if let Some(text) = &args.traits.genotypes {
+        // A prediction uses alleles of all chromosomes.
+        let read = if args.loco { None } else { Some(region) };
+        reject_genotypes(
+            text,
+            &args.filter,
+            read.unwrap_or_default(),
+            &mut engine,
+            &mut meta,
+        )?;
+    }
+    let selected = SelectedAlleles::find(
+        &args.filter,
+        args.annotation.as_deref(),
+        region,
+        Some(&traits.tested(&args.traits, modality)),
+        &engine,
+        &mut meta,
+    )?;
+    let layout = layout(args, &traits)?;
     // GWAS-SSF has no column that would mark an approximation.
     let exact_firth = args.exact_firth || layout == Layout::Ssf;
     let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
@@ -121,15 +148,22 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         one = models.plan(None)?;
         Plans::One(&one)
     };
+    let summary = args
+        .max_p
+        .map(|max_p| TestSummary::new(&traits.names, max_p));
     let output = test_region(
         &engine,
         &mut meta,
         &mut plans,
         (region, selected.as_ref()),
         &traits.names,
-        args.out.as_deref(),
-        layout,
+        Results {
+            out_path: args.out.as_deref(),
+            layout,
+            summary: summary.as_ref(),
+        },
     )?;
+    let all_tests = summary.map(|summary| summary.describe());
     let (described, loco) = models.describe();
     if let Some((relatives, constant)) = described {
         if let Some(relatives) = relatives {
@@ -147,9 +181,17 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         };
         selected.describe(&mut result, selected.alleles().filter(is_here));
     }
+    if let Some(all_tests) = all_tests {
+        set(&mut result, "max_p", json!(args.max_p));
+        set(&mut result, "all_tests", all_tests);
+        if args.out.is_some() {
+            set(&mut result, "lines_written", json!(output.written));
+        }
+    }
     if layout == Layout::Ssf {
         set(&mut result, "alleles_in_gwas_ssf", json!(output.written));
     }
+    describe_rejected(&mut result, &engine);
     traits.describe(&mut result);
     if let Some(out_path) = &args.out {
         set(&mut result, "out", json!(out_path.display().to_string()));
@@ -184,8 +226,8 @@ fn write_error(path: &Path, error: &std::io::Error) -> CoreError {
 
 fn sample_name(meta: &StoreMeta, subject: GlobalSubjectId) -> &str {
     meta.samples
-        .get(&subject.0)
-        .map_or(".", |entry| entry.sample_name.as_str())
+        .get(subject.0)
+        .map_or(".", |sample| sample.name())
 }
 
 fn write_prs_tsv(

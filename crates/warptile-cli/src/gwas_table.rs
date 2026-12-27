@@ -13,7 +13,8 @@ use warptile_catalog::{
 use warptile_core::{ContigId, CoreError, WindowId};
 use warptile_io::encode_uid_hex;
 
-use crate::output::OutputFile;
+use crate::gwas_summary::TestSummary;
+use crate::output::TableFile;
 use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 use crate::store_sites::SiteBlock;
@@ -40,6 +41,25 @@ pub enum Layout {
     Ssf,
 }
 
+impl Layout {
+    const fn header(self) -> &'static str {
+        match self {
+            Self::Quantitative => HEADER,
+            Self::CaseControl => CASE_CONTROL_HEADER,
+            Self::Ssf => SSF_HEADER,
+        }
+    }
+}
+
+/// Where results go, and which.
+#[derive(Clone, Copy)]
+pub struct Results<'a> {
+    pub out_path: Option<&'a Path>,
+    pub layout: Layout,
+    /// Counts all results and says which lines to leave out.
+    pub summary: Option<&'a TestSummary<'a>>,
+}
+
 /// Sites returned as JSON when no file is written.
 const PREVIEW_LIMIT: usize = 50;
 
@@ -63,14 +83,14 @@ pub enum Plans<'a> {
 pub struct GwasOutput {
     /// Tested alleles.
     pub sites: usize,
-    /// Lines in `GWAS-SSF`.
+    /// Lines of the file.
     pub written: usize,
     /// The first alleles, if no file was written.
     pub preview: Vec<serde_json::Value>,
 }
 
-/// Tests every allele of `region`, or those `selected`, and writes one line per allele and trait to `out_path`,
-/// ascending by position. Undefined statistics are `NA`; `REF` and `ALT` are `.` when the store
+/// Tests every allele of `region`, or those `selected`, and writes one line per allele and trait to `results.out_path`,
+/// ascending by position, compressed if it is called `.gz`. Undefined statistics are `NA`; `REF` and `ALT` are `.` when the store
 /// does not list the allele.
 ///
 /// With [`Layout::Ssf`] the `ALT` allele is the effect allele, and alleles that the format cannot
@@ -85,11 +105,15 @@ pub fn test_region(
     plans: &mut Plans<'_>,
     (region, selected): (GwasRegion, Option<&SelectedAlleles>),
     traits: &[String],
-    out_path: Option<&Path>,
-    layout: Layout,
+    results: Results<'_>,
 ) -> Result<GwasOutput, CoreError> {
+    let Results {
+        out_path,
+        layout,
+        summary,
+    } = results;
     let mut file = out_path
-        .map(|path| Ok::<_, CoreError>((path, OutputFile::create(path)?)))
+        .map(|path| Ok::<_, CoreError>((path, TableFile::create(path)?)))
         .transpose()?;
     let mut write = |parts: &[Part]| match &mut file {
         Some((path, writer)) => parts
@@ -113,13 +137,14 @@ pub fn test_region(
     .map(|windows| threads.saturating_mul(windows).max(1));
     let mut output = GwasOutput::default();
     let mut unwritten = vec![Part {
-        text: match layout {
-            Layout::Quantitative => HEADER.to_owned(),
-            Layout::CaseControl => CASE_CONTROL_HEADER.to_owned(),
-            Layout::Ssf => SSF_HEADER.to_owned(),
-        },
+        text: layout.header().to_owned(),
         ..Part::default()
     }];
+    let format = Format {
+        layout,
+        to_file: out_path.is_some(),
+        summary,
+    };
     let by_contig = matches!(plans, Plans::ByContig(_));
     let together = |a: &WindowId, b: &WindowId| !by_contig || a.contig == b.contig;
     for windows in windows.chunk_by(together) {
@@ -147,8 +172,7 @@ pub fn test_region(
                 let sites = engine.gwas_window(plan, region, window, alleles)?;
                 let labels = labels.window(window)?;
                 let chrom = contigs.name_or_fallback(window.contig);
-                let to_file = out_path.is_some();
-                Part::new(&chrom, &labels, &sites, traits, (layout, to_file))
+                Part::new(&chrom, &labels, &sites, traits, format)
             };
             // The rows of one batch are written while the next one is evaluated.
             let (written, parts) = rayon::join(
@@ -183,45 +207,98 @@ pub fn test_region(
     Ok(output)
 }
 
+#[derive(Clone, Copy)]
+struct Format<'a> {
+    layout: Layout,
+    to_file: bool,
+    summary: Option<&'a TestSummary<'a>>,
+}
+
+impl Format<'_> {
+    fn is_written(&self, p: Option<f64>) -> bool {
+        self.summary.is_none_or(|summary| summary.is_written(p))
+    }
+
+    fn has_line(&self, site: &GwasSite) -> bool {
+        let mut results = site.traits.iter();
+        self.summary.is_none() || results.any(|r| self.is_written(r.p_value))
+    }
+}
+
 /// Results of one window.
 #[derive(Default)]
 struct Part {
     sites: usize,
-    /// Lines in `GWAS-SSF`.
+    /// Lines of the file.
     written: usize,
     text: String,
     preview: Vec<serde_json::Value>,
 }
 
 impl Part {
-    /// `format` is the layout and whether there is a file.
     fn new(
         chrom: &str,
         labels: &SiteBlock,
         sites: &[GwasSite],
         traits: &[String],
-        format: (Layout, bool),
+        format: Format<'_>,
     ) -> Result<Self, CoreError> {
         let mut part = Self {
             sites: sites.len(),
             ..Self::default()
         };
-        let limit = if format.1 { usize::MAX } else { PREVIEW_LIMIT };
+        if let Some(summary) = format.summary {
+            summary.add(sites);
+            if !sites.iter().any(|site| format.has_line(site)) {
+                return Ok(part);
+            }
+        }
+        // Of these, the first are enough to fill the preview.
+        let limit = if format.to_file || format.summary.is_some() {
+            usize::MAX
+        } else {
+            PREVIEW_LIMIT
+        };
         let shown = sites.get(..limit).unwrap_or(sites);
-        for_each_labelled(shown, labels, |site, alleles| match format {
-            (Layout::Ssf, _) => part.push_ssf(chrom, alleles, site),
-            (_, true) => part.push_lines(chrom, alleles, traits, site),
-            (_, false) => part.preview.push(site_json(chrom, alleles, traits, site)),
+        for_each_labelled(shown, labels, |site, alleles| {
+            if !format.has_line(site) {
+                return;
+            }
+            match format {
+                Format {
+                    layout: Layout::Ssf,
+                    ..
+                } => part.push_ssf(chrom, alleles, site),
+                Format { to_file: true, .. } => {
+                    part.push_lines(chrom, alleles, traits, site, format);
+                }
+                _ if part.preview.len() < PREVIEW_LIMIT => {
+                    part.preview
+                        .push(site_json(chrom, alleles, traits, site, format));
+                }
+                _ => {}
+            }
         })?;
         Ok(part)
     }
 
-    fn push_lines(&mut self, chrom: &str, alleles: Alleles, traits: &[String], site: &GwasSite) {
+    fn push_lines(
+        &mut self,
+        chrom: &str,
+        alleles: Alleles,
+        traits: &[String],
+        site: &GwasSite,
+        format: Format<'_>,
+    ) {
         let pos = u64::from(site.pos_0based) + 1;
         let [reference, alt] = alleles.map(String::from_utf8_lossy);
         let uid = encode_uid_hex(&site.allele_uid);
         let allele = format!("{chrom}\t{pos}\t{reference}\t{alt}\t{uid}\t");
         for (i, (name, r)) in traits.iter().zip(&site.traits).enumerate() {
+            if !format.is_written(r.p_value) {
+                continue;
+            }
+            self.written = self.written.saturating_add(1);
             let groups = site.case_control.get(i);
             self.text.push_str(&allele);
             self.text.push_str(name);
@@ -348,12 +425,14 @@ fn site_json(
     alleles: Alleles,
     traits: &[String],
     site: &GwasSite,
+    format: Format<'_>,
 ) -> serde_json::Value {
     let [reference, alt] = alleles.map(String::from_utf8_lossy);
     let results: Vec<serde_json::Value> = traits
         .iter()
         .zip(&site.traits)
         .enumerate()
+        .filter(|(_, (_, r))| format.is_written(r.p_value))
         .map(|(i, (name, r))| {
             let mut out = json!({
                 "trait": name, "n": r.n, "ac": r.ac, "an": r.an, "beta": r.beta, "se": r.se,

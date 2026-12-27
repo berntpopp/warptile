@@ -11,10 +11,10 @@ use warptile_core::{
     AlleleUid, ContigId, CoreError, ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId,
     WindowId,
 };
-use warptile_stripe::SitePlane;
+use warptile_stripe::{SitePlane, TileView};
 
 use crate::facts::{Fact, allele_scan_locus};
-use crate::query::{QueryContext, ScanSubjects};
+use crate::query::QueryContext;
 use crate::query_stripe::{ScanRequest, StripeScan};
 use crate::tile_codec::extract_subject_facts;
 
@@ -144,19 +144,15 @@ impl<'a> WindowScan<'a> {
         if range.is_empty() {
             return Ok(out);
         }
-        // The other scans of some alleles visit so many that a tile is better decoded at once.
-        let positions = match (ctx.scanned, request.alleles) {
-            (ScanSubjects::Except(_), Some(wanted)) => {
-                let positions = wanted
-                    .iter()
-                    .filter_map(|uid| Some(allele_scan_locus(uid)?.1));
-                let mut positions: Vec<u32> = positions.filter(|p| range.contains(p)).collect();
-                positions.sort_unstable();
-                positions.dedup();
-                Some(positions)
-            }
-            _ => None,
-        };
+        let positions = request.alleles.map(|wanted| {
+            let positions = wanted.iter().filter_map(allele_scan_locus);
+            let positions = positions.filter(|(contig, _)| *contig == request.contig);
+            let positions = positions.map(|(_, pos)| pos).filter(|p| range.contains(p));
+            let mut positions: Vec<u32> = positions.collect();
+            positions.sort_unstable();
+            positions.dedup();
+            positions
+        });
         let scan_request = ScanRequest {
             contig: request.contig,
             range: range.clone(),
@@ -290,6 +286,13 @@ impl<'a> WindowScan<'a> {
     }
 }
 
+/// Whether decoding `positions` alone is faster than decoding the whole tile.
+pub(crate) fn is_few(positions: &[u32], view: &TileView) -> bool {
+    const ALLELES_PER_POSITION: usize = 4;
+    let alleles = usize::try_from(view.allele_count()).unwrap_or(usize::MAX);
+    positions.len().saturating_mul(ALLELES_PER_POSITION) <= alleles
+}
+
 /// Site list of one stripe, ascending by `(position, allele)`.
 fn stripe_alleles(
     scan: &StripeScan<'_>,
@@ -303,7 +306,18 @@ fn stripe_alleles(
     let mut out = Vec::new();
     if let Some(view) = &scan.view {
         let supported = scan.cold_allele_support()?;
-        for (idx, allele) in view.alleles_in_range(range.start, range.end)? {
+        let listed = match scan
+            .only_at
+            .as_deref()
+            .filter(|positions| is_few(positions, view))
+        {
+            Some(positions) => {
+                let here = positions.iter().map(|pos| view.alleles_at_pos(*pos));
+                here.collect::<Result<Vec<_>, _>>()?.concat()
+            }
+            None => view.alleles_in_range(range.start, range.end)?,
+        };
+        for (idx, allele) in listed {
             if in_range(&allele.uid)
                 && wanted(&allele.uid)
                 && supported

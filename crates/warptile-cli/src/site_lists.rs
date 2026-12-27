@@ -240,18 +240,20 @@ impl SiteLists {
     }
 
     /// Removes the lists of loads that were interrupted before the store had their callsets, whose
-    /// numbers are used again. Call this before a command stores new callsets.
+    /// numbers are used again. Every command calls this before it stores new callsets, so that only the
+    /// newest lists can be of this kind.
     ///
     /// # Errors
     /// Returns read, decoding, or removal errors.
     pub fn remove_interrupted(&self, engine: &WarptileEngine) -> Result<(), CoreError> {
-        for id in self.ids()? {
+        for id in self.ids()?.into_iter().rev() {
             let bytes = self.read(id)?;
             let list = SiteList::open(&bytes)?;
-            if list.callsets().iter().all(|c| engine.callset(*c).is_none()) {
-                engine.partitions().callsets.ensure_read()?;
-                self.remove(id)?;
+            if list.callsets().iter().any(|c| engine.callset(*c).is_some()) {
+                break;
             }
+            engine.partitions().callsets.ensure_read()?;
+            self.remove(id)?;
         }
         Ok(())
     }

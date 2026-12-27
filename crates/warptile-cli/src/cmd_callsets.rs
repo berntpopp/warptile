@@ -96,7 +96,7 @@ fn rows(
         let erased = callset.status == CallsetStatus::Shredded;
         // The record of a callset can outlive an erasure by an older release.
         let import = imports.get(&id).filter(|_| !erased);
-        let sample = meta.samples.get(&callset.subject.0).filter(|_| !erased);
+        let sample = meta.samples.get(callset.subject.0).filter(|_| !erased);
         let partition = match callset.partition {
             PartitionKind::GermlineDiploid => "germline",
             PartitionKind::SomaticDisjoint => "somatic",
@@ -110,7 +110,7 @@ fn rows(
         };
         [
             Some(callset.subject.0.to_string()),
-            sample.map(|s| s.sample_name.clone()),
+            sample.map(|s| s.name().to_owned()),
             Some(id.0.to_string()),
             Some(technology_name(callset.modality)),
             Some(partition.to_owned()),

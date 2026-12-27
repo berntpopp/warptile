@@ -23,7 +23,8 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
-pub use definitions::{parse_definition, parse_definitions};
+pub use bed::plain_chrom;
+pub use definitions::{is_name, parse_definition, parse_definitions};
 pub use evaluate::{Filter, SampleCount, SampleTest, SiteValues, StoredCounts, allele_type};
 pub use genotype::{Genotype, GenotypeCondition, MAX_CASES, Verdict};
 pub use outcomes::Outcomes;
@@ -31,5 +32,6 @@ pub use prune::Region;
 pub use reads::StoredReads;
 pub use sample_filter::SampleFilter;
 pub use schema::{
-    AnnotationSchema, AttributeTest, DepthLevels, Group, GroupFacts, Schema, Source, Sources,
+    AnnotationSchema, AttributeTest, DepthLevels, Group, GroupFacts, SampleNames, Schema, Source,
+    Sources,
 };

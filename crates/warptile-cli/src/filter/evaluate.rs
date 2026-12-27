@@ -9,7 +9,9 @@ use super::genotype::GenotypeCondition;
 use super::outcomes::Outcomes;
 use super::prune::{self, Region};
 use super::schema::{Group, Schema, Sources};
-use super::syntax::Op;
+use super::syntax::{GroupNumber, Op};
+use warptile_catalog::AlleleTally;
+use warptile_core::popgen::hwe_mid_p;
 
 /// Counts over all samples of the store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,6 +48,8 @@ pub struct SampleCount {
     pub with_locus: u32,
     /// Further samples for which it may hold, depending on their reads.
     pub open: u32,
+    /// Alleles of the samples with a genotype, for [`SampleTest::alleles`].
+    pub alleles: AlleleTally,
 }
 
 /// Samples that an expression counts.
@@ -55,6 +59,8 @@ pub struct SampleTest {
     pub condition: GenotypeCondition,
     /// Only callsets of this technology count, if given.
     pub technology: Option<String>,
+    /// Whether their alleles are needed, too.
+    pub alleles: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +141,8 @@ pub(super) enum Leaf {
     /// By index of the sample test.
     Count(usize, NumberTest<f64>),
     Fraction(usize, NumberTest<f64>),
+    /// About the alleles of a sample test.
+    GroupNumber(usize, GroupNumber, NumberTest<f64>),
     Never,
 }
 
@@ -192,16 +200,17 @@ struct Row<'a, S: ?Sized> {
 }
 
 impl Filter {
-    /// Reads and checks an expression.
+    /// Reads and checks an expression, which errors call `name`.
     ///
     /// # Errors
     /// Returns [`FilterError`] with the place of whatever is malformed, unknown or not exact.
     pub fn compile(
+        name: &str,
         text: &str,
         schema: &Schema<'_>,
         sources: &Sources<'_>,
     ) -> Result<Self, FilterError> {
-        compile(text, schema, sources)
+        compile(name, text, schema, sources)
     }
 
     /// What the user should know although the expression can be used.
@@ -310,7 +319,7 @@ impl Leaf {
             | Self::Never
             | Self::Chrom(_) => 0,
             Self::Number(..) | Self::NumberMissing(_) => 2,
-            Self::Count(..) | Self::Fraction(..) => 3,
+            Self::Count(..) | Self::Fraction(..) | Self::GroupNumber(..) => 3,
             _ => 1,
         }
     }
@@ -366,7 +375,30 @@ impl Leaf {
                 let holds = |more| f64::from(count.holds.saturating_add(more));
                 limit.outcomes(count.open, |more| holds(more) / all)
             }),
+            Self::GroupNumber(test, number, limit) => count(test).map_or(Outcomes::ANY, |count| {
+                limit.outcome(number.value(&count.alleles))
+            }),
             Self::Never => Outcomes::FALSE,
+        }
+    }
+}
+
+impl GroupNumber {
+    /// `NaN` if missing.
+    fn value(self, alleles: &AlleleTally) -> f64 {
+        let AlleleTally { ac, an, hwe } = *alleles;
+        match self {
+            Self::Ac => ac.into(),
+            Self::An => an.into(),
+            // 0 / 0 without genotypes.
+            Self::Af => f64::from(ac) / f64::from(an),
+            Self::Hwe if hwe == [0; 3] => f64::NAN,
+            Self::Hwe => {
+                let [reference, het, hom] = hwe.map(u64::from);
+                rounded(hwe_mid_p(reference, het, hom))
+            }
+            // Comes from the number of samples.
+            Self::CallRate => f64::NAN,
         }
     }
 }

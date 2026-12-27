@@ -265,7 +265,7 @@ pub fn register_samples(
         if karyotype != known {
             engine.register_subject_karyotype(p.subject, karyotype)?;
         }
-        meta.register_sample(p.subject.0, &p.sample, karyotype);
+        meta.register_sample(p.subject.0, &p.sample, karyotype)?;
     }
     Ok(())
 }

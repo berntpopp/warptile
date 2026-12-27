@@ -26,8 +26,6 @@ pub mod timeline;
 mod unite;
 mod wire;
 
-use std::collections::BTreeMap;
-
 use croaring::Bitmap;
 use warptile_core::{
     AssayScope, CallabilityBand, CoreError, LocalSubjectId, ReferenceBlockInterval, STRIPE_WIDTH,
@@ -42,7 +40,7 @@ pub use timeline::{
     scope_window_ranges,
 };
 use timeline::{
-    PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, SubjectSegments, Timeline,
+    PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, Segment, Timeline,
     apply_plane_transitions, apply_transitions, empty_planes, intersect_ranges, subblock_of,
 };
 pub use wire::{BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG, open_bsi_body};
@@ -53,8 +51,12 @@ pub struct ComplementBsiBuilder {
     window: WindowId,
     scope_ranges: Vec<(u32, u32)>,
     active: Bitmap,
+    /// Bit for every id in `active`: one test per interval in the bitmap would search its ids.
+    is_active: Vec<u64>,
     coverage: Option<Bitmap>,
-    pieces: BTreeMap<u16, Vec<(u32, u32, u8)>>,
+    pieces: Vec<(u16, Segment)>,
+    /// Subjects with the same intervals, of whom `pieces` has none.
+    alike: Option<(Bitmap, Vec<Segment>)>,
 }
 
 impl ComplementBsiBuilder {
@@ -64,12 +66,21 @@ impl ComplementBsiBuilder {
     /// Returns an error if `active` contains ids `>= 65_536` or the scope is malformed.
     pub fn new(window: WindowId, scope: &AssayScope, active: Bitmap) -> Result<Self, CoreError> {
         ensure_subject_bound(&active, STRIPE_WIDTH)?;
+        let mut is_active = vec![0_u64; 1024];
+        for id in active.iter() {
+            let word = usize::try_from(id >> 6).unwrap_or(usize::MAX);
+            if let Some(word) = is_active.get_mut(word) {
+                *word |= 1 << (id & 63);
+            }
+        }
         Ok(Self {
             window,
             scope_ranges: scope_window_ranges(scope, window)?,
             active,
+            is_active,
             coverage: None,
-            pieces: BTreeMap::new(),
+            pieces: Vec::new(),
+            alike: None,
         })
     }
 
@@ -96,7 +107,8 @@ impl ComplementBsiBuilder {
         if start > end || end > WINDOW_SIZE_BP {
             return Err(CoreError::InvalidInterval { start, end });
         }
-        if !self.active.contains(u32::from(subject.0)) {
+        let word = self.is_active.get(usize::from(subject.0 >> 6));
+        if word.is_none_or(|word| (word >> (subject.0 & 63)) & 1 == 0) {
             return Err(codec_err(format!(
                 "subject {} is not active in this window",
                 subject.0
@@ -105,11 +117,68 @@ impl ComplementBsiBuilder {
         if band == CallabilityBand::Band0Uncallable {
             return Ok(());
         }
-        let list = self.pieces.entry(subject.0).or_default();
+        let pieces = &mut self.pieces;
         intersect_ranges(start, end, &self.scope_ranges, |a, b| {
-            list.push((a, b, band as u8));
+            pieces.push((subject.0, (a, b, band as u8)));
         });
         Ok(())
+    }
+
+    /// Adds window-relative band intervals that all of `subjects` have.
+    ///
+    /// # Errors
+    /// Returns an error for inactive subjects or ranges outside `[0, 65_536]`.
+    pub fn add_offsets_of_all(
+        &mut self,
+        subjects: Bitmap,
+        intervals: &[(u32, u32, CallabilityBand)],
+    ) -> Result<(), CoreError> {
+        // The bands of a set are joined once for all of it, which works for one set.
+        if self.alike.is_some() {
+            return self.add_offsets_of_each(&subjects, intervals);
+        }
+        if !subjects.is_subset(&self.active) {
+            return Err(codec_err("subjects are not active in this window"));
+        }
+        let mut segments = Vec::new();
+        for &(start, end, band) in intervals {
+            if start > end || end > WINDOW_SIZE_BP {
+                return Err(CoreError::InvalidInterval { start, end });
+            }
+            if band != CallabilityBand::Band0Uncallable {
+                intersect_ranges(start, end, &self.scope_ranges, |a, b| {
+                    segments.push((a, b, band as u8));
+                });
+            }
+        }
+        self.alike = Some((subjects, segments));
+        Ok(())
+    }
+
+    fn add_offsets_of_each(
+        &mut self,
+        subjects: &Bitmap,
+        intervals: &[(u32, u32, CallabilityBand)],
+    ) -> Result<(), CoreError> {
+        for subject in subjects.iter().filter_map(|id| u16::try_from(id).ok()) {
+            for &(start, end, band) in intervals {
+                self.add_offsets(LocalSubjectId(subject), start, end, band)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the subjects of [`Self::alike`] who also have pieces their own ones.
+    fn separate_alike(&mut self) {
+        let Some((subjects, segments)) = &mut self.alike else {
+            return;
+        };
+        let with_pieces: Vec<u32> = self.pieces.iter().map(|p| p.0.into()).collect();
+        let apart = subjects.and(&Bitmap::of(&with_pieces));
+        subjects.andnot_inplace(&apart);
+        for id in apart.iter().filter_map(|id| u16::try_from(id).ok()) {
+            self.pieces.extend(segments.iter().map(|s| (id, *s)));
+        }
     }
 
     /// Adds a genomic reference-block interval; returns `false` if it misses the window.
@@ -138,28 +207,25 @@ impl ComplementBsiBuilder {
     ///
     /// # Errors
     /// Returns an error if internal timeline invariants are violated.
-    pub fn build(self) -> Result<ComplementBsiWindow, CoreError> {
+    pub fn build(mut self) -> Result<ComplementBsiWindow, CoreError> {
         if self.scope_ranges.is_empty() {
             return Ok(ComplementBsiWindow::out_of_scope());
         }
+        self.separate_alike();
         let next_covered = self.coverage.as_ref().map(next_covered_table);
-        let mut segments = SubjectSegments::new();
-        for (subject, pieces) in &self.pieces {
+        let alike = self.alike.unwrap_or_default();
+        let timeline = Timeline::build(self.pieces, &alike, |pieces| {
             let segs = resolve_segments(pieces, |counts| {
                 (1..=3_u8)
                     .rev()
                     .find(|&b| counts.get(usize::from(b)).is_some_and(|&c| c > 0))
                     .unwrap_or(0)
             });
-            let segs = match &next_covered {
+            match &next_covered {
                 Some(next) => snap_segments(&segs, next),
                 None => segs,
-            };
-            if !segs.is_empty() {
-                segments.insert(*subject, segs);
             }
-        }
-        let timeline = Timeline::build(&segments)?;
+        })?;
         let mut sub_blocks = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
         let mut start = 0_u32;
         for (checkpoint, transitions) in timeline.checkpoints.into_iter().zip(timeline.transitions)
@@ -197,14 +263,14 @@ fn next_covered_table(coverage: &Bitmap) -> Vec<u32> {
 }
 
 /// Moves segment borders to the next covered offset, which closes the gaps between them.
-fn snap_segments(segments: &[(u32, u32, u8)], next_covered: &[u32]) -> Vec<(u32, u32, u8)> {
+fn snap_segments(segments: &[Segment], next_covered: &[u32]) -> Vec<Segment> {
     let snap = |offset: u32| {
         usize::try_from(offset)
             .ok()
             .and_then(|i| next_covered.get(i).copied())
             .unwrap_or(WINDOW_SIZE_BP)
     };
-    let mut out: Vec<(u32, u32, u8)> = Vec::new();
+    let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
     for &(start, end, state) in segments {
         let (start, end) = (snap(start), snap(end));
         if start >= end {

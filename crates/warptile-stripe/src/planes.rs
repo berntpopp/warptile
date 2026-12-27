@@ -15,7 +15,7 @@ pub use warptile_codec::{
     RareMiniBlock, RarePlaneCodec, RareSiteEntry, WitnessEntry as CodecWitnessEntry, WitnessPlane,
     dequantize_gq, quantize_gq,
 };
-use warptile_codec::{bitmap_from_u16s, is_subset_plane};
+use warptile_codec::{DecodedCommonSite, bitmap_from_u16s, is_subset_plane};
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};
 
 use crate::wirefmt::{check_local_bitmap, count_u64};
@@ -201,19 +201,20 @@ impl SitePlane {
         )
     }
 
-    /// Converts a [`CommonSitePosting`] into a [`SitePlane`].
-    ///
-    /// # Errors
-    /// Propagates [`Self::new`] validation errors.
-    pub fn from_common_posting(posting: CommonSitePosting) -> Result<Self, CoreError> {
-        Self::new(
-            posting.site_key,
-            posting.carriers,
-            posting.hom_alt,
-            posting.phased,
-            posting.pass,
-            Vec::new(),
-        )
+    /// From a decoded site, whose planes have been checked.
+    pub(crate) fn from_decoded(site: DecodedCommonSite) -> Self {
+        let allele_idx = site.site_key();
+        let (carriers, hom_alt, phased, pass) = site.into_planes();
+        let n = carriers.cardinality();
+        let partial = |plane: &Bitmap| plane.cardinality() != n;
+        Self {
+            allele_idx,
+            carriers,
+            hom_alt,
+            phased: phased.filter(partial),
+            pass: pass.filter(partial),
+            gq_bins: Vec::new(),
+        }
     }
 
     /// Converts this site plane into a [`CommonSitePosting`].

@@ -90,6 +90,7 @@ impl Condition {
             group,
             technology,
             condition: GenotypeCondition::new(move |genotype, depth| self.holds(genotype, depth)),
+            alleles: false,
         }
     }
 
@@ -380,7 +381,7 @@ async fn bad_tests_are_refused_and_unknown_alleles_counted() {
         changes: false,
     };
     let engine = Stores::new(&mut rng, shape).await.all;
-    let everyone = engine.live_subjects(None).unwrap().into_iter().collect();
+    let everyone = engine.live_subjects(None).unwrap();
     let plan = GroupPlan::new(&engine, &[everyone]).unwrap();
     // A window without any data.
     let uid = make_snv_uid(CHRY, 900_000, b"C");
@@ -530,7 +531,7 @@ async fn time_of_group_counts() {
                 .iter()
                 .copied()
                 .filter(|s| (s.0 % 2 == 1) == odd)
-                .collect()
+                .collect::<Vec<_>>()
         };
         let plan = GroupPlan::new(&engine, &[half(false), half(true)]).unwrap();
         let sites = SITES

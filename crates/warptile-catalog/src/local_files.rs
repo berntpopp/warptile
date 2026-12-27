@@ -63,34 +63,37 @@ pub(crate) async fn list(root: PathBuf, directory: Path) -> Result<Vec<StoredFil
     .await
 }
 
-/// Deletes `files` of the store in `root` and the directories that become empty.
-pub(crate) async fn delete(root: PathBuf, files: Vec<String>) -> Result<(), CoreError> {
+/// Deletes `files` of the store in `root` and the directories that become empty. Returns how many of
+/// the files there were.
+pub(crate) async fn delete(root: PathBuf, files: Vec<String>) -> Result<u64, CoreError> {
     let size = files.len().div_ceil(MAX_CONCURRENT_IO).max(1);
     let mut tasks = Vec::new();
     let mut files = files.into_iter().peekable();
     while files.peek().is_some() {
         let (root, part) = (root.clone(), files.by_ref().take(size).collect::<Vec<_>>());
         tasks.push(tokio::spawn(blocking(move || {
+            let mut deleted = 0_u64;
             for file in part {
-                delete_one(&root, &root.join(file))?;
+                deleted += u64::from(delete_one(&root, &root.join(file))?);
             }
-            Ok(())
+            Ok(deleted)
         })));
     }
+    let mut deleted = 0_u64;
     for task in tasks {
-        task.await
-            .map_err(|e| CoreError::Storage(format!("file task failed: {e}")))??;
+        let of_task = task.await;
+        deleted += of_task.map_err(|e| CoreError::Storage(format!("file task failed: {e}")))??;
     }
-    Ok(())
+    Ok(deleted)
 }
 
-fn delete_one(root: &FsPath, file: &FsPath) -> Result<(), CoreError> {
+fn delete_one(root: &FsPath, file: &FsPath) -> Result<bool, CoreError> {
     crash_point();
-    match fs::remove_file(file) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+    let existed = match fs::remove_file(file) {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(e) => return Err(failed("delete", file, &e)),
-    }
+    };
     let mut parent = file.parent();
     while let Some(directory) = parent.filter(|p| *p != root) {
         // Fails if something else is in it.
@@ -99,7 +102,7 @@ fn delete_one(root: &FsPath, file: &FsPath) -> Result<(), CoreError> {
         }
         parent = directory.parent();
     }
-    Ok(())
+    Ok(existed)
 }
 
 /// Removes the empty directories of the catalog and the data of the store in `root`, which older

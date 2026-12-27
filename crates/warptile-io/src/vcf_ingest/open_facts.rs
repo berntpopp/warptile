@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
-use warptile_catalog::{CoverFact, Fact, cut_stars_at_no_calls, settle_phase, settle_ploidy};
+use warptile_catalog::{
+    ColumnarWindow, CoverFact, Fact, cut_stars_at_no_calls, settle_phase, settle_ploidy,
+};
 use warptile_core::{SubjectStripeId, WindowId};
 
 use super::bulk_stream_types::WindowFactChunk;
@@ -137,12 +139,14 @@ pub(super) struct ParsedChunk {
 impl ParsedChunk {
     /// Memory of the facts and calls.
     pub(super) fn bytes(&self) -> usize {
-        let facts = self.chunk.facts_by_stripe_window.values().map(Vec::len);
+        let facts = self.chunk.facts_by_stripe_window.values();
+        let facts = facts.map(Vec::capacity).sum::<usize>();
         let columns = self.chunk.columns_by_stripe_window.values();
-        // A call of a column takes less than a fact.
-        let count = facts.chain(columns.map(|c| c.event_count() / 16));
-        let count = count.sum::<usize>().saturating_mul(size_of::<Fact>());
-        count.saturating_add(self.open.bytes())
+        let columns = columns.map(ColumnarWindow::bytes).sum::<usize>();
+        let facts = facts.saturating_mul(size_of::<Fact>());
+        facts
+            .saturating_add(columns)
+            .saturating_add(self.open.bytes())
     }
 
     fn finish(self) -> WindowFactChunk {

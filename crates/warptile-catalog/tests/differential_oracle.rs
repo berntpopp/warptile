@@ -17,7 +17,7 @@ use proptest::test_runner::TestRunner;
 use tempfile::TempDir;
 use warptile_catalog::WarptileEngine;
 use warptile_catalog::tile_parts::TilePartLimits;
-use warptile_core::{CallabilityBand, StorageProfile, VariantClass, WindowId};
+use warptile_core::{AlleleUid, CallabilityBand, StorageProfile, VariantClass, WindowId};
 
 use crate::oracle_model::Universe;
 use crate::oracle_model::adversarial_core;
@@ -351,6 +351,79 @@ fn differential_summaries_after_batches() {
     let (added, compared, _) = used.get();
     assert!(added > 100, "{added}");
     assert!(compared > 500, "{compared}");
+}
+
+/// Callsets deleted one after the other: the summaries from which they were subtracted are those of the
+/// genotypes, whatever else the persons have.
+#[test]
+fn differential_summaries_after_deletions() {
+    let changed = std::cell::Cell::new((0, 0));
+    let config = ProptestConfig {
+        cases: 64,
+        max_shrink_iters: 2_048,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let people = vec![0, 3, 5, 8];
+    let delete = (0..people.len(), 0_usize..8, any::<bool>());
+    let first = prop::collection::vec(arb_people_op(people.clone()), 6..=20);
+    // People whom the stored summaries do not have, with data that is not compacted.
+    let newcomer = prop::option::of(arb_people_op(vec![1, 2, 6, 7]));
+    let later = prop::collection::vec((newcomer, delete, any::<bool>()), 4..=12);
+    let run = |(first, later, profile): (Vec<Op>, Vec<_>, StorageProfile)| {
+        block_on(async {
+            let universe = Universe::standard();
+            let mut cfg = universe.engine_config();
+            cfg.storage_profile = profile;
+            let mut engine = WarptileEngine::init_in_memory(cfg.clone()).await.unwrap();
+            let mut oracle = ReferenceOracle::new(&cfg);
+            let mut next = 1_u64;
+            for op in first.iter().chain([&Op::WriteSummaries]) {
+                apply_op(&mut engine, &mut oracle, op, &universe, &mut next).await;
+            }
+            let listed = |window| universe.listed_alleles(window);
+            let mut has_newcomers = false;
+            for (newcomer, (person, modality_idx, somatic), refresh) in later {
+                if let Some(op) = newcomer {
+                    has_newcomers |= matches!(op, Op::IngestOrReplaceGermline { .. });
+                    apply_op(&mut engine, &mut oracle, &op, &universe, &mut next).await;
+                }
+                let before = engine.window_summaries_changed();
+                let op = Op::DeleteCallset {
+                    subject_idx: people[person],
+                    modality_idx,
+                    somatic,
+                };
+                apply_op(&mut engine, &mut oracle, &op, &universe, &mut next).await;
+                if refresh {
+                    engine.refresh_window_summaries(&listed).await.unwrap();
+                }
+                let now = engine.window_summaries_changed() - before;
+                let (all, beside_newcomers) = changed.get();
+                changed.set((
+                    all + now,
+                    beside_newcomers + if has_newcomers { now } else { 0 },
+                ));
+                for subject in universe.subjects.iter().copied() {
+                    let mut only = engine.alleles_carried_by(subject).unwrap();
+                    let uids: Vec<AlleleUid> = only.iter().copied().collect();
+                    let shared = engine
+                        .alleles_with_live_calls(&uids, Some(subject))
+                        .unwrap();
+                    only.retain(|uid| !shared.contains(uid));
+                    assert_eq!(engine.alleles_carried_only_by(subject).unwrap(), only);
+                }
+                let ctx = format!("after {op:?}");
+                assert_window_summaries(&engine, &universe, &BTreeMap::new(), &ctx);
+            }
+            assert_full_equivalence(&engine, &oracle, &universe, "after the last").await;
+        });
+        Ok(())
+    };
+    let steps = (first, later, prop::sample::select(PROFILES.to_vec()));
+    TestRunner::new(config).run(&steps, run).unwrap();
+    let (all, beside_newcomers) = changed.get();
+    assert!(all > 100 && beside_newcomers > 30, "{:?}", changed.get());
 }
 
 /// Tiles divided into parts by imports, between changes of any other kind, answer every question

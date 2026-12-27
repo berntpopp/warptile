@@ -22,7 +22,7 @@ use crate::analytics_planes::{Coded, Plane, plane_of};
 use crate::analytics_projection::Projection;
 use crate::analytics_relatives::{Relatives, RelativesReport};
 use crate::analytics_screen::Screen;
-use crate::analytics_stats::{Slope, chi_square_1_tail, slope_of};
+use crate::analytics_stats::{Slope, StudentT, chi_square_1_tail, slope_of};
 
 /// Score p-value below which Firth's test replaces the score test.
 const FIRTH_BELOW: f64 = 0.05;
@@ -332,7 +332,8 @@ impl Trait {
         let variance = found.variance()?;
         let subjects = null.precisions().iter().filter(|p| **p > 0.0).count();
         let freedom = usize_to_f64(subjects) - usize_to_f64(self.width) - 1.0;
-        (freedom > 0.0).then(|| slope_of(variance, found.score, null.squares(), freedom))
+        let residuals = StudentT::new(freedom);
+        (freedom > 0.0).then(|| slope_of(variance, found.score, null.squares(), &residuals))
     }
 
     /// Whether the traits have the same subjects and covariates.

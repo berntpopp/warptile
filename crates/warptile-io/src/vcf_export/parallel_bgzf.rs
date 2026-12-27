@@ -3,7 +3,10 @@
 
 use std::io::{self, Write};
 
-use noodles::bgzf;
+use noodles::bgzf::{
+    self,
+    io::writer::{Builder, CompressionLevel},
+};
 use rayon::prelude::*;
 
 /// Uncompressed bytes per block of [`bgzf::io::Writer`].
@@ -13,30 +16,44 @@ const RUN_BYTES: usize = 8 * BLOCK_BYTES;
 
 /// Collects output and compresses it in parallel. [`Self::finish`] ends the stream; without it the
 /// file has no end marker, as after an error.
-pub(super) struct ParallelBgzf<W: Write> {
+pub struct ParallelBgzf<W: Write> {
     inner: W,
     /// Not yet compressed.
     pending: Vec<u8>,
     limit: usize,
+    level: CompressionLevel,
 }
 
 impl<W: Write> ParallelBgzf<W> {
-    pub(super) fn new(inner: W) -> Self {
+    /// With the usual effort.
+    #[must_use]
+    pub fn new(inner: W) -> Self {
         Self {
             inner,
             pending: Vec::new(),
             limit: RUN_BYTES
                 .saturating_mul(rayon::current_num_threads())
                 .saturating_mul(4),
+            level: CompressionLevel::default(),
         }
     }
 
+    /// Compresses less well, in a third of the time.
+    #[must_use]
+    pub fn fast(inner: W) -> Self {
+        let mut out = Self::new(inner);
+        out.level = CompressionLevel::FAST;
+        out
+    }
+
     fn compress(&mut self, len: usize) -> io::Result<()> {
+        let level = self.level;
         let ready = self.pending.get(..len).unwrap_or_default();
         let runs = ready
             .par_chunks(RUN_BYTES)
             .map(|run| {
-                let mut writer = bgzf::io::Writer::new(Vec::new());
+                let builder = Builder::default().set_compression_level(level);
+                let mut writer = builder.build_from_writer(Vec::new());
                 writer.write_all(run)?;
                 writer.flush()?;
                 Ok(writer.into_inner())
@@ -50,7 +67,10 @@ impl<W: Write> ParallelBgzf<W> {
     }
 
     /// Writes the rest and the end marker.
-    pub(super) fn finish(mut self) -> io::Result<W> {
+    ///
+    /// # Errors
+    /// Returns the errors of the writer.
+    pub fn finish(mut self) -> io::Result<W> {
         self.compress(self.pending.len())?;
         bgzf::io::Writer::new(self.inner).finish()
     }

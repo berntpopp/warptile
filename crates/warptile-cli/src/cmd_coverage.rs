@@ -18,10 +18,11 @@ use crate::coverage_input::{read_depth, read_targets};
 use crate::coverage_layer::{Coverage, MAX_LEVELS, TRACKS_PER_FILE, TrackInfo};
 use crate::output::OutputFile;
 use crate::run_record::name_of;
+use crate::sample_lookup::SampleLookup;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, require_store};
-use crate::subject_table::{SampleLookup, TableKind, read_text};
+use crate::subject_table::{TableKind, read_text};
 
 /// Samples quoted in a message.
 const LISTED: usize = 5;
@@ -197,9 +198,9 @@ fn table(meta: &StoreMeta, coverage: &Coverage) -> String {
         let _ = write!(text, "\tbases_{level}x");
     }
     text.push('\n');
-    for entry in meta.samples.values() {
-        text.push_str(&entry.sample_name);
-        let own = subjects.get(&GlobalSubjectId(entry.subject_id));
+    for (subject, sample) in meta.samples.iter() {
+        text.push_str(sample.name());
+        let own = subjects.get(&GlobalSubjectId(subject));
         for level in &levels {
             let index = own.and_then(|c| c.levels.iter().position(|l| l == level));
             let bases = index.and_then(|i| own?.track.bases.get(i));
@@ -228,8 +229,8 @@ pub fn depth_filter(
     let without: Vec<GlobalSubjectId> = needed.filter(|s| !known.contains_key(s)).collect();
     if !without.is_empty() {
         let names = without.iter().take(LISTED).map(|s| {
-            let entry = meta.samples.get(&s.0);
-            entry.map_or_else(|| format!("id:{}", s.0), |e| e.sample_name.clone())
+            let entry = meta.samples.get(s.0);
+            entry.map_or_else(|| format!("id:{}", s.0), |e| e.name().to_owned())
         });
         let names: Vec<String> = names.collect();
         let more = if without.len() > LISTED { ", ..." } else { "" };

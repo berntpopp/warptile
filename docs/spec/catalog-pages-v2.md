@@ -69,7 +69,9 @@ A page changes when a callset of its subjects is added, not when a status change
 callsets but no such page, there is no index; the next commit writes all of it.
 
 A command that concerns few people reads the page of the callsets that it asks for, by their id or by
-the index, and the last page for a new id. The counts of the manifest replace a look at the others.
+the index, and the last page for a new id. It reads the page of a pack to find a capsule or to replace
+the pack, and the last page for a new pack. The counts of the manifest replace a look at the others,
+and a commit compares only the pages of packs that it writes with those before.
 A page that cannot be read fails the command before it commits or removes anything.
 
 ## Versions

@@ -3,7 +3,7 @@
 
 use noodles::vcf;
 
-use super::bcf_samples::{take_integer, take_type};
+use super::bcf_columns::{take_integer, take_type};
 
 /// Offset of the number of `INFO` fields, after the lengths of both parts, and of the lower half of
 /// the number of alleles.

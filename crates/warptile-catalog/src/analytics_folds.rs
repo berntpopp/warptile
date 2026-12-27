@@ -11,6 +11,7 @@ use std::ops::Range;
 
 use crate::analytics::usize_to_f64;
 use crate::analytics_dense::{Matrix, dot};
+use crate::analytics_loco_memory::as_u64;
 
 const FOLDS: usize = 5;
 /// Fewer people cannot be predicted from each other.
@@ -93,6 +94,7 @@ impl Folds {
 }
 
 /// Genotypes of a site for everybody who takes part, counted for the rarer allele.
+#[derive(Clone)]
 pub(crate) struct Variant {
     /// By word, people with one or two copies, with two copies, and, if there are any, without a
     /// genotype.
@@ -168,6 +170,12 @@ impl Variant {
             missing: usize::try_from(counts.last().copied()?).ok()?,
             mean,
         })
+    }
+
+    /// Size of the genotypes.
+    pub(crate) fn bytes(&self) -> u64 {
+        let words: usize = self.planes.iter().map(Vec::len).sum();
+        as_u64(words).saturating_mul(8)
     }
 
     pub(crate) const fn missing(&self) -> usize {

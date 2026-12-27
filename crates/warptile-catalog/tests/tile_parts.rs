@@ -15,6 +15,7 @@ mod erasure;
 use std::path::Path;
 
 use durability::{ac, assert_capsule, cfg, import, sub, subj};
+use erasure::pieces;
 use tempfile::TempDir;
 use warptile_catalog::tile_parts::TilePartLimits;
 use warptile_catalog::{CompactionOptions, WarptileEngine};
@@ -62,11 +63,7 @@ fn objects(dir: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 fn tiles(dir: &Path) -> usize {
-    let objects = objects(dir).into_iter();
-    let names = objects.map(|(name, _)| name);
-    names
-        .filter(|n| n.contains(".wtl") && !n.contains(".col"))
-        .count()
+    pieces::count_with_suffix(dir, ".wtl")
 }
 
 fn has(dir: &Path, text: &[u8]) -> bool {
@@ -129,20 +126,24 @@ async fn only_new_people_get_a_part() {
     assert_eq!((divided(&e), ac(&e)), (0, 14));
 }
 
-/// Only while it has parts does a store have what older releases refuse.
+/// Releases that would read the first part only refuse the store.
 #[tokio::test]
-async fn a_store_without_parts_looks_as_before() {
+async fn older_releases_refuse_a_store_with_parts() {
     let dir = TempDir::new().unwrap();
     let mut e = open(dir.path(), StorageProfile::LocusGt).await;
-    let is_new = |dir: &Path| (has(dir, b"WMNF\x06"), has(dir, b"\"parts\""));
+    let manifest = |e: &WarptileEngine| {
+        let bytes = e.current_snapshot().encode().unwrap();
+        let counts_them = String::from_utf8_lossy(&bytes).contains("divided");
+        (bytes[..8].to_vec(), counts_them)
+    };
+    let packed = b"WMNF\x07\0\0\0".to_vec();
     add(&mut e, 0..8).await;
-    assert_eq!(is_new(dir.path()), (false, false));
+    assert_eq!(manifest(&e), (packed.clone(), false));
     add(&mut e, 8..10).await;
-    assert!(is_new(dir.path()).0);
+    assert_eq!(manifest(&e), (packed.clone(), true));
+    assert!(has(dir.path(), &packed));
     let stripe = SubjectStripeId(0);
     e.compact_stripe(stripe, FORCE).await.unwrap();
     assert_eq!((divided(&e), ac(&e)), (0, 10));
-    let manifest = e.current_snapshot().encode().unwrap();
-    assert!(!manifest.starts_with(b"WMNF\x06"));
-    assert!(!String::from_utf8_lossy(&manifest).contains("divided"));
+    assert_eq!(manifest(&e), (packed, false));
 }

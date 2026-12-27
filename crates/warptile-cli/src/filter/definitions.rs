@@ -22,6 +22,11 @@ pub fn parse_definition(text: &str) -> Result<(String, String), FilterError> {
     Ok((name.trim().to_owned(), expr.trim().to_owned()))
 }
 
+/// Whether a definition can have this name.
+pub fn is_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(is_word_char) && !is_number(name)
+}
+
 /// Reads the text of `--definitions`: a definition per line, which indented lines continue.
 ///
 /// # Errors
@@ -65,14 +70,14 @@ pub(super) fn parse_all(
     for (name, text) in given {
         let origin = format!("definition of {name}");
         let refuse = |why: &str| Err(Problem::new(0, why).within(&origin, name));
-        if !name.chars().all(is_word_char) || name.is_empty() || is_number(name) {
+        if !is_name(name) {
             return refuse("a name has only letters, digits, \"_\", \".\", \"-\" and \":\"");
-        }
-        if RESERVED.contains(&name.as_str()) || FUNCTIONS.contains(&name.as_str()) {
-            return refuse("this is a word of the language");
         }
         if is_field_name(name) {
             return refuse("this is the name of a field");
+        }
+        if RESERVED.contains(&name.as_str()) || FUNCTIONS.contains(&name.as_str()) {
+            return refuse("this is a word of the language");
         }
         if all.contains_key(name) {
             return refuse("this name is defined twice");

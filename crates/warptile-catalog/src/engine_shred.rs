@@ -3,7 +3,6 @@
 //! registration metadata. What remains is the marker that the subject was shredded.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use warptile_core::{
     AlleleUid, BlobPackId, CallsetId, CoreError, GlobalSubjectId, ModalitySlot, SubjectStripeId,
@@ -194,15 +193,12 @@ impl WarptileEngine {
             .redact_segments(stripe, |record| record.is_erased_by_shred(subject))
             .await?;
 
-        self.redactions = Some(redactions);
+        self.redactions = Some(Box::new(redactions));
         let committed = self.commit_scrubbed_stripe(subject, stripe).await;
         self.redactions = None;
         let pruned_alleles = committed?;
 
-        let gc_deleted_objects = self
-            .collect_garbage(Duration::ZERO)
-            .await?
-            .saturating_add(self.purge_catalog_history().await?);
+        let gc_deleted_objects = self.purge_unreferenced().await?;
         Ok(ShredScrubReport {
             newly_shredded,
             pruned_alleles,
@@ -242,9 +238,10 @@ impl WarptileEngine {
         }
         let mut rewritten = Vec::with_capacity(by_pack.len());
         for (pack, erased) in by_pack {
-            if let Some(desc) = self.packs.descriptors().get(&pack).cloned() {
+            if let Some(desc) = self.packs.descriptors().get(pack).cloned() {
                 rewritten.push(self.packs.rewrite_without(&desc, &erased).await?);
             } else {
+                self.partitions.ensure_read()?;
                 self.packs.erase_from_open(&erased)?;
             }
         }

@@ -9,36 +9,35 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use croaring::Bitmap;
 use rayon::prelude::*;
-use warptile_codec::{PhasePlane, PhaseRun, PhaseRunKind, bitmap_from_u16s};
+use warptile_codec::bitmap_from_u16s;
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, CoreError, ModalitySlot, SubjectStripeId, SuperTileId,
     WindowId,
 };
 use warptile_stripe::{
-    BoundaryIndex, BoundarySurrogate, CallabilityPlane, ComplementBsiBuilder, HeteroplasmyEntry,
-    ModalitySection, OwnCalls, PloidyExceptionEntry, SomaticPlane, SpanningDeletionBuilder,
-    SpanningDeletionPlane, StarEntry, SuperTileBuilder, WitnessEntry,
+    BoundaryIndex, BoundarySurrogate, HeteroplasmyEntry, ModalitySection, OwnCalls,
+    PloidyExceptionEntry, SomaticPlane, StarEntry, SuperTileBuilder, WitnessEntry,
 };
 
 use crate::columns::{
-    CallColumn, ColumnarWindow, LocalSet, add_column_attrs, alleles_with_own_calls, column_plane,
+    ColumnarWindow, SharedFact, add_column_attrs, alleles_with_own_calls, column_plane,
     in_fact_order,
 };
+use crate::compactor::aux_needed_for_an;
 use crate::facts::{
-    BandFact, CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus,
-    copies_to_exception, graph_snarl_window_pos, is_explicit_star,
+    CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus, copies_to_exception,
+    graph_snarl_window_pos, is_explicit_star,
 };
-use crate::facts_runs::combine_bands;
-use crate::facts_star::{StarSpan, star_ploidy_entries};
-use crate::frame::fresh_object_uid;
+use crate::facts_star::star_ploidy_entries;
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::tile_assembled::AssembledTile;
 pub use crate::tile_aux::TileAuxData;
+use crate::tile_bucket::{ModalityBucket, callability_plane, deletion_plane};
 use crate::tile_calls::AlleleCalls;
 pub(crate) use crate::tile_extract::extract_subject_facts;
 pub use crate::tile_extract::{extract_facts_from_tile_view, lookup_allele_plane_in_view};
+use crate::tile_writer::TileFiles;
 
 /// Encoded `.wtl` Super-Tile artifact produced by single-stripe compaction.
 #[derive(Debug, Clone)]
@@ -53,29 +52,13 @@ pub struct EncodedStripeTile {
     pub planes: BTreeMap<AlleleUid, PlaneEntry>,
 }
 
-/// Generates a collision-free `.wtl` object key for `(window, stripe, generation)`.
-///
-/// # Errors
-/// Returns [`CoreError::Storage`] if CSPRNG generation fails.
-pub fn fresh_wtl_object_key(
-    prefix: &str,
-    window: WindowId,
-    stripe: SubjectStripeId,
-    generation: u64,
-) -> Result<String, CoreError> {
-    let uid = fresh_object_uid()?;
-    let prefix = prefix.trim_matches('/');
-    let tail = format!(
-        "tiles/c{:05}_w{:010}_g{:010}/s{:010}_gen{generation:010}_{uid}.wtl",
-        window.contig.0,
-        window.window_idx,
-        stripe.stripe_group(),
-        stripe.0
-    );
-    if prefix.is_empty() {
-        Ok(tail)
-    } else {
-        Ok(format!("{prefix}/{tail}"))
+impl EncodedStripeTile {
+    pub(crate) fn files(&self) -> TileFiles<'_> {
+        TileFiles {
+            wtl: &self.wtl_bytes,
+            sidecar: self.aux_col_bytes.as_deref(),
+            aux_needed_for_an: aux_needed_for_an(self),
+        }
     }
 }
 
@@ -162,94 +145,6 @@ fn call_surrogate(window: WindowId, uid: &AlleleUid) -> Option<BoundarySurrogate
     })
 }
 
-#[derive(Default)]
-struct ModalityBucket<'a> {
-    active: LocalSet,
-    /// Calls without quality, by allele index. An allele is either here or in `calls`.
-    columns: Vec<(u32, &'a CallColumn)>,
-    calls: BTreeMap<u32, Vec<&'a CallFact>>,
-    bands: Vec<BandFact>,
-    /// Bands that count at `covered` positions only.
-    runs: Vec<BandFact>,
-    covered: Bitmap,
-    /// Inferred `*` pieces.
-    stars: Vec<(StarSpan, bool)>,
-    /// Explicit `*` genotypes per position: `(*/x, */*)` subjects.
-    explicit_stars: BTreeMap<u32, (Bitmap, Bitmap)>,
-    witnesses: Vec<(u32, WitnessEntry)>,
-    ploidy: Vec<PloidyExceptionEntry>,
-    het: Vec<HeteroplasmyEntry>,
-    phase: PhaseBuilder,
-    /// Subjects called on no / one copy on the record of an allele, by allele index.
-    own: BTreeMap<u32, [Vec<u16>; 2]>,
-}
-
-/// Phase of one section under construction.
-#[derive(Default)]
-struct PhaseBuilder {
-    first: BTreeMap<u32, Vec<u16>>,
-    star_first: BTreeMap<u32, Vec<u16>>,
-    runs: BTreeMap<(PhaseRunKind, u32, u32), Vec<u16>>,
-}
-
-impl PhaseBuilder {
-    fn build(self) -> PhasePlane {
-        let sets = |map: BTreeMap<u32, Vec<u16>>| {
-            let sets = map.into_iter().filter(|(_, ids)| !ids.is_empty());
-            sets.map(|(key, ids)| (key, bitmap_from_u16s(&ids)))
-                .collect()
-        };
-        let run = |((kind, start, end), ids): (_, Vec<u16>)| PhaseRun {
-            kind,
-            start,
-            end,
-            subjects: bitmap_from_u16s(&ids),
-        };
-        PhasePlane {
-            first: sets(self.first),
-            star_first: sets(self.star_first),
-            runs: self.runs.into_iter().map(run).collect(),
-        }
-    }
-}
-
-/// Callability of the `active` subjects by exact bands, and by runs that count at `covered`
-/// positions only.
-fn callability_plane(
-    window: WindowId,
-    active: Bitmap,
-    (bands, runs, covered): (Vec<BandFact>, &[BandFact], &Bitmap),
-) -> Result<CallabilityPlane, CoreError> {
-    let (win_start, win_end) = (window.start_pos_0based(), window.end_pos_0based());
-    let mut builder = ComplementBsiBuilder::new(window, &AssayScope::FullGenome, active)?;
-    let combined = combine_bands(bands, runs, covered);
-    if let Some(coverage) = combined.coverage {
-        let offset = i64::try_from(win_start).unwrap_or(0);
-        builder = builder.with_coverage(coverage.add_offset(-offset));
-    }
-    for b in combined.bands {
-        let start = u64::from(b.start_0based).max(win_start);
-        let end = u64::from(b.end_0based_excl).min(win_end);
-        if start < end {
-            let start = u32::try_from(start - win_start).unwrap_or(0);
-            let end = u32::try_from(end - win_start).unwrap_or(0);
-            builder.add_offsets(b.subject.local_id(), start, end, b.band)?;
-        }
-    }
-    Ok(CallabilityPlane::from_bsi(window, builder.build()?))
-}
-
-fn deletion_plane(
-    window: WindowId,
-    stars: &[(StarSpan, bool)],
-) -> Result<SpanningDeletionPlane, CoreError> {
-    let mut builder = SpanningDeletionBuilder::new(window);
-    for ((local, start, end, _), is_hom) in stars {
-        builder.add_offsets(*local, *start, *end, *is_hom)?;
-    }
-    builder.build()
-}
-
 /// Builds a binary `.wtl` [`SuperTile`](warptile_stripe::SuperTile) (and optional `.wtl.col` sidecar) from the live facts of
 /// `(window, stripe)`.
 ///
@@ -286,25 +181,23 @@ pub(crate) fn build_wtl_supertile_with_options(
     assemble_tile(window, stripe, None, live, opts)?.encode(generation)
 }
 
-/// Tile of a columnar window; same result as for its [`ColumnarWindow::into_facts`].
+/// Tile of a normalized columnar window; same result as for its [`ColumnarWindow::into_facts`].
 ///
 /// # Errors
 /// Returns builder or interval errors.
 pub(crate) fn assemble_columnar_tile(
     window: WindowId,
     stripe: SubjectStripeId,
-    mut input: ColumnarWindow,
+    input: &ColumnarWindow,
     skip_aux: bool,
 ) -> Result<AssembledTile, CoreError> {
-    input.normalize()?;
     let mut facts = in_fact_order(&input.facts);
     facts.dedup();
-    let columns = Some((input.modality, input.columns.as_slice()));
     let opts = TileBuildOptions {
         compute_planes: false,
         skip_aux,
     };
-    assemble_tile(window, stripe, columns, &facts, opts)
+    assemble_tile(window, stripe, Some(input), &facts, opts)
 }
 
 #[expect(
@@ -314,7 +207,7 @@ pub(crate) fn assemble_columnar_tile(
 pub(crate) fn assemble_tile(
     window: WindowId,
     stripe: SubjectStripeId,
-    columns: Option<(ModalitySlot, &[CallColumn])>,
+    columnar: Option<&ColumnarWindow>,
     live: &[Fact],
     opts: TileBuildOptions,
 ) -> Result<AssembledTile, CoreError> {
@@ -329,21 +222,34 @@ pub(crate) fn assemble_tile(
     let mut buckets: [ModalityBucket<'_>; 8] = std::array::from_fn(|_| ModalityBucket::default());
     let mut som_groups: BTreeMap<(ModalitySlot, u32), BTreeMap<u16, CallFact>> = BTreeMap::new();
 
-    for uid in alleles_with_own_calls(columns.map_or(&[], |c| c.1), live) {
+    for uid in alleles_with_own_calls(columnar.map_or(&[], |c| &c.columns), live) {
         builder.add_allele(uid, allele_window_pos(window, &uid)?)?;
     }
-    if let Some((modality, columns)) = columns
-        && let Some(bucket) = buckets.get_mut(usize::from(modality.as_u8()))
+    if let Some(columnar) = columnar
+        && let Some(bucket) = buckets.get_mut(usize::from(columnar.modality.as_u8()))
     {
-        for column in columns {
+        for column in &columnar.columns {
             let uid = &column.allele_uid;
             let a_idx = builder.add_allele(*uid, allele_window_pos(window, uid)?)?;
             surrogates.extend(call_surrogate(window, uid));
             bucket.columns.push((a_idx, column));
         }
-        for column in columns {
-            for carrier in &column.carriers {
-                bucket.active.add(carrier.local().0);
+        for column in &columnar.columns {
+            column.carriers.add_to(&mut bucket.active);
+        }
+        for SharedFact { fact, subjects } in &columnar.shared {
+            let locals = || subjects.iter().filter_map(|id| u16::try_from(id).ok());
+            locals().for_each(|id| bucket.active.add(id));
+            match fact {
+                Fact::Run(run) => bucket.shared_runs.push((*run, subjects)),
+                Fact::Phase(p) => {
+                    if let Some(kind) = p.kind.stored() {
+                        let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
+                        let ids = bucket.phase.runs.entry(run).or_default();
+                        ids.extend(locals());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -541,12 +447,13 @@ pub(crate) fn assemble_tile(
         });
         // These parts read different facts and take about the same time.
         let active = bucket.active.to_bitmap();
-        let bands = (bucket.bands, bucket.runs.as_slice(), &bucket.covered);
+        let (bands, runs) = (bucket.bands, bucket.runs.as_slice());
+        let runs = (runs, bucket.shared_runs.as_slice(), &bucket.covered);
         let calls: Vec<_> = bucket.calls.into_iter().collect();
         let ((callability, deletions), (planes, calls)) = rayon::join(
             || {
                 rayon::join(
-                    || callability_plane(window, active, bands),
+                    || callability_plane(window, active, bands, runs),
                     || deletion_plane(window, &bucket.stars),
                 )
             },
@@ -562,16 +469,15 @@ pub(crate) fn assemble_tile(
                 )
             },
         );
-        let (mut sites, calls) = (planes?, calls?);
-        for (a_idx, column) in bucket.columns {
-            let first = column.carriers.iter().filter(|c| c.is_written_first());
-            let first: Vec<u16> = first.map(|c| c.local().0).collect();
+        let (planes, calls) = (planes?, calls?);
+        let mut sites = Vec::with_capacity(planes.len().saturating_add(calls.len()));
+        for ((a_idx, column), (plane, first)) in bucket.columns.into_iter().zip(planes) {
             bucket.phase.first.insert(a_idx, first);
+            sites.push(plane);
             if !opts.skip_aux {
                 add_column_attrs(&mut aux, modality, column);
             }
         }
-        sites.reserve(calls.len());
         for mut calls in calls {
             calls.move_attrs_to(&mut aux, modality);
             bucket.het.append(&mut calls.het);
@@ -579,7 +485,7 @@ pub(crate) fn assemble_tile(
                 bucket
                     .phase
                     .first
-                    .insert(calls.plane.allele_idx(), calls.first);
+                    .insert(calls.plane.allele_idx(), bitmap_from_u16s(&calls.first));
             }
             sites.push(calls.plane);
         }

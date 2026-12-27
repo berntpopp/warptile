@@ -1,17 +1,17 @@
 //! Finished parts of the capsules of a bulk load, until the end of the file completes the capsules.
 //!
-//! Every window adds a part per sample. Parts are kept compressed, and move to a temporary file
-//! when they take too much memory. In the end the capsules are completed in groups, because
+//! Every window adds a part per sample. Most are too small to compress them on their own. When they
+//! take too much memory, they move to a temporary file, compressed for many samples at once. In the
+//! end the capsules are completed in groups, because
 //! together they take many times the memory of the file.
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use rayon::prelude::*;
 use warptile_capsule::{SealedContigChunk, WarpCapsuleData, WarpCapsuleWriter};
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor};
-use zstd::bulk::Compressor;
 
 use super::bulk_stream_types::StreamedCapsule;
 
@@ -31,19 +31,12 @@ pub(super) struct HeldParts {
     capsule_len: u64,
 }
 
-/// Compressor of parts, which is costly to create.
-#[derive(Default)]
-pub(super) struct PartPacker(Option<Compressor<'static>>);
-
-impl PartPacker {
-    fn pack(&mut self, part: &[u8]) -> Result<Vec<u8>, CoreError> {
-        let failed = |e: std::io::Error| CoreError::Codec(format!("compress capsule part: {e}"));
-        let compressor = match &mut self.0 {
-            Some(compressor) => compressor,
-            none => none.insert(Compressor::new(LEVEL).map_err(failed)?),
-        };
-        compressor.compress(part).map_err(failed)
-    }
+/// Parts that were moved to the file, compressed for [`GROUP`] samples at a time.
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    at: u64,
+    len: usize,
+    raw_len: usize,
 }
 
 /// Capsules of a bulk load, completed on demand in the order of the samples.
@@ -54,24 +47,15 @@ pub struct HeldCapsules {
     /// Without it, everything stays in memory.
     directory: Option<PathBuf>,
     file: Option<File>,
-    /// For each move to the file, where the parts of every sample start, and the end.
-    moves: Vec<Vec<u64>>,
+    /// For each move to the file, one frame for every [`GROUP`] samples.
+    moves: Vec<Vec<Frame>>,
     max_held: usize,
     raw_sections: bool,
     next: usize,
 }
 
 impl HeldParts {
-    /// Adds a part. Only `raw` ones can be compressed.
-    pub(super) fn add(
-        &mut self,
-        part: &SealedContigChunk,
-        raw: bool,
-        zstd: &mut PartPacker,
-    ) -> Result<(), CoreError> {
-        let packed = raw.then(|| zstd.pack(&part.stored)).transpose()?;
-        let stored = packed.as_ref().unwrap_or(&part.stored);
-        self.bytes.reserve(stored.len().saturating_add(HEADER));
+    pub(super) fn add(&mut self, part: &SealedContigChunk) -> Result<(), CoreError> {
         self.bytes.extend(part.contig.0.to_le_bytes());
         self.bytes.extend(part.chunk_ord.to_le_bytes());
         for n in [
@@ -82,26 +66,22 @@ impl HeldParts {
             part.raw_len,
             part.crc32,
             length(part.stored.len())?,
-            length(stored.len())?,
         ] {
             self.bytes.extend(n.to_le_bytes());
         }
-        self.bytes.extend(stored);
+        self.bytes.extend(&part.stored);
         let len = u64::try_from(part.stored.len()).unwrap_or(u64::MAX);
         self.capsule_len = self.capsule_len.saturating_add(len);
         Ok(())
     }
-}
 
-impl HeldParts {
-    /// Takes the parts, which were added with this `raw`.
-    pub(super) fn take(&mut self, raw: bool) -> Result<Vec<SealedContigChunk>, CoreError> {
-        read_parts(&std::mem::take(self).bytes, raw)
+    pub(super) fn take(&mut self) -> Result<Vec<SealedContigChunk>, CoreError> {
+        read_parts(&std::mem::take(self).bytes)
     }
 }
 
 /// Bytes before the stored ones of a part.
-const HEADER: usize = 36;
+const HEADER: usize = 32;
 
 fn length(len: usize) -> Result<u32, CoreError> {
     u32::try_from(len).map_err(|_| CoreError::IntegerOverflow {
@@ -109,7 +89,7 @@ fn length(len: usize) -> Result<u32, CoreError> {
     })
 }
 
-fn read_parts(mut bytes: &[u8], raw: bool) -> Result<Vec<SealedContigChunk>, CoreError> {
+fn read_parts(mut bytes: &[u8]) -> Result<Vec<SealedContigChunk>, CoreError> {
     let broken = || CoreError::Codec("temporary capsule parts are damaged".to_owned());
     let mut parts = Vec::new();
     while !bytes.is_empty() {
@@ -129,17 +109,9 @@ fn read_parts(mut bytes: &[u8], raw: bool) -> Result<Vec<SealedContigChunk>, Cor
             crc32: number()?,
             stored: Vec::new(),
         };
-        let as_usize = |n: u32| usize::try_from(n).map_err(|_| broken());
-        let (len, packed_len) = (as_usize(number()?)?, as_usize(number()?)?);
-        let (packed, rest) = rest.split_at_checked(packed_len).ok_or_else(broken)?;
-        part.stored = if raw {
-            zstd::bulk::decompress(packed, len).map_err(|_| broken())?
-        } else {
-            packed.to_vec()
-        };
-        if part.stored.len() != len {
-            return Err(broken());
-        }
+        let len = usize::try_from(number()?).map_err(|_| broken())?;
+        let (stored, rest) = rest.split_at_checked(len).ok_or_else(broken)?;
+        part.stored = stored.to_vec();
         parts.push(part);
         bytes = rest;
     }
@@ -184,17 +156,25 @@ impl HeldCapsules {
             none => none.insert(tempfile::tempfile_in(directory).map_err(failed)?),
         };
         let mut at = file.stream_position().map_err(failed)?;
-        let mut out = BufWriter::with_capacity(1 << 20, file);
-        let mut places = Vec::with_capacity(self.parts.len().saturating_add(1));
-        for part in &mut self.parts {
-            places.push(at);
-            out.write_all(&part.bytes).map_err(failed)?;
-            at = at.saturating_add(u64::try_from(part.bytes.len()).unwrap_or(u64::MAX));
-            part.bytes = Vec::new();
+        let mut frames = Vec::with_capacity(self.parts.len().div_ceil(GROUP));
+        // A few at a time, so that the compressed ones take little memory.
+        for parts in self
+            .parts
+            .chunks_mut(GROUP * rayon::current_num_threads().max(1))
+        {
+            let packed: Vec<_> = parts
+                .par_chunks_mut(GROUP)
+                .map(pack_group)
+                .collect::<std::io::Result<_>>()
+                .map_err(failed)?;
+            for (raw_len, packed) in packed {
+                file.write_all(&packed).map_err(failed)?;
+                let len = packed.len();
+                frames.push(Frame { at, len, raw_len });
+                at = at.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+            }
         }
-        out.flush().map_err(failed)?;
-        places.push(at);
-        self.moves.push(places);
+        self.moves.push(frames);
         Ok(())
     }
 
@@ -220,8 +200,10 @@ impl HeldCapsules {
         let count = count.min(left);
         let mut bytes = vec![Vec::new(); count];
         if let Some(file) = &mut self.file {
-            for places in &self.moves {
-                read_move(file, places.get(self.next..), &mut bytes)
+            // Groups start at multiples of their size.
+            let first = self.next / GROUP;
+            for frames in &self.moves {
+                read_move(file, frames.get(first..), &mut bytes)
                     .map_err(|e| CoreError::Storage(format!("read temporary file: {e}")))?;
             }
         }
@@ -242,7 +224,7 @@ impl HeldCapsules {
             .into_par_iter()
             .zip(bytes)
             .map(|((name, data), bytes)| {
-                let parts = read_parts(&bytes, raw)?;
+                let parts = read_parts(&bytes)?;
                 drop(bytes);
                 let capsule_bytes = WarpCapsuleWriter::stitch_chunks(data, parts, cryptor, raw)?;
                 data.site_calls = None;
@@ -259,28 +241,56 @@ impl HeldCapsules {
     }
 }
 
-/// Appends the parts of consecutive samples, whose places come first in `places`.
+/// Takes the parts of up to [`GROUP`] samples. Returns their compressed form, in which the lengths
+/// come first, and its size before.
+fn pack_group(parts: &mut [HeldParts]) -> std::io::Result<(usize, Vec<u8>)> {
+    let len: usize = parts.iter().map(|p| p.bytes.len() + LENGTH).sum();
+    let mut raw = Vec::with_capacity(len);
+    for part in &*parts {
+        let len = u64::try_from(part.bytes.len()).unwrap_or(u64::MAX);
+        raw.extend(len.to_le_bytes());
+    }
+    for part in parts {
+        raw.append(&mut part.bytes);
+        part.bytes = Vec::new();
+    }
+    Ok((raw.len(), zstd::bulk::compress(&raw, LEVEL)?))
+}
+
+/// Bytes of a length in a frame.
+const LENGTH: usize = 8;
+
+/// Appends the parts of consecutive samples, whose groups come first in `frames`.
 fn read_move(
     file: &mut File,
-    places: Option<&[u64]>,
+    frames: Option<&[Frame]>,
     bytes: &mut [Vec<u8>],
 ) -> std::io::Result<()> {
-    let places = places.unwrap_or_default();
-    let Some(first) = places.first() else {
-        return Ok(());
-    };
-    file.seek(SeekFrom::Start(*first))?;
-    for (bytes, (start, end)) in bytes
-        .iter_mut()
-        .zip(places.iter().zip(places.iter().skip(1)))
-    {
-        let len = end.saturating_sub(*start);
-        let got = Read::by_ref(file).take(len).read_to_end(bytes)?;
-        if u64::try_from(got).unwrap_or(0) != len {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
+    let groups = bytes.chunks_mut(GROUP).zip(frames.unwrap_or_default());
+    let mut read = Vec::new();
+    for (group, frame) in groups {
+        let mut packed = vec![0; frame.len];
+        file.seek(SeekFrom::Start(frame.at))?;
+        file.read_exact(&mut packed)?;
+        read.push((group, packed, frame.raw_len));
     }
-    Ok(())
+    read.into_par_iter()
+        .try_for_each(|(group, packed, raw_len)| {
+            let raw = zstd::bulk::decompress(&packed, raw_len)?;
+            unpack_group(&raw, group).ok_or_else(|| ErrorKind::InvalidData.into())
+        })
+}
+
+/// Appends the parts in the frame `raw` to those of its samples. `None` if it is damaged.
+fn unpack_group(raw: &[u8], group: &mut [Vec<u8>]) -> Option<()> {
+    let (lengths, mut raw) = raw.split_at_checked(group.len().checked_mul(LENGTH)?)?;
+    for (bytes, len) in group.iter_mut().zip(lengths.as_chunks().0) {
+        let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+        let (parts, rest) = raw.split_at_checked(len)?;
+        bytes.extend(parts);
+        raw = rest;
+    }
+    raw.is_empty().then_some(())
 }
 
 #[cfg(test)]
@@ -305,14 +315,16 @@ mod tests {
     #[test]
     fn parts_come_back_from_memory_and_file_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        for raw in [true, false] {
-            let mut held = HeldCapsules::new(5, Some(dir.path().to_owned()), 1, raw);
+        // The samples from `first` on are read, which start a group.
+        for (samples, first) in [(5_usize, 0_usize), (150, 64), (150, 128)] {
+            let mut held = HeldCapsules::new(samples, Some(dir.path().to_owned()), 1, true);
+            let has = |n: usize, ord: u16| n + 1 < samples || ord == 1;
+            let number = |n: usize| u8::try_from(n).unwrap();
             for ord in 0..3_u16 {
-                for (n, parts) in (0..).zip(held.parts_mut()) {
+                for (n, parts) in held.parts_mut().iter_mut().enumerate() {
                     // The last sample has fewer parts.
-                    if n < 4 || ord == 1 {
-                        let packer = &mut PartPacker::default();
-                        parts.add(&part(n, ord), raw, packer).unwrap();
+                    if has(n, ord) {
+                        parts.add(&part(number(n), ord)).unwrap();
                     }
                 }
                 if ord < 2 {
@@ -320,21 +332,27 @@ mod tests {
                 }
             }
             assert_eq!(held.moves.len(), 2);
-            let mut bytes = vec![Vec::new(); 3];
+            let mut bytes = vec![Vec::new(); samples - first];
             let file = held.file.as_mut().unwrap();
-            for places in &held.moves {
-                read_move(file, places.get(2..), &mut bytes).unwrap();
+            for frames in &held.moves {
+                read_move(file, frames.get(first / GROUP..), &mut bytes).unwrap();
             }
-            for (at, bytes) in bytes.iter_mut().enumerate() {
-                bytes.append(&mut held.parts[2 + at].bytes);
-                let n = u8::try_from(2 + at).unwrap();
-                let expected: Vec<_> = (0..3)
-                    .filter(|ord| n < 4 || *ord == 1)
-                    .map(|ord| part(n, ord))
-                    .collect();
-                assert_eq!(read_parts(bytes, raw).unwrap(), expected);
-                assert!(read_parts(&bytes[..bytes.len() - 1], raw).is_err());
+            for (n, bytes) in (first..).zip(&mut bytes) {
+                bytes.append(&mut held.parts[n].bytes);
+                let ords = (0..3).filter(|ord| has(n, *ord));
+                let expected: Vec<_> = ords.map(|ord| part(number(n), ord)).collect();
+                assert_eq!(read_parts(bytes).unwrap(), expected);
+                assert!(read_parts(&bytes[..bytes.len() - 1]).is_err());
             }
+            // Frames of another number of samples, or cut ones.
+            let raw = pack_group(&mut held.parts[..3]).unwrap();
+            let raw = zstd::bulk::decompress(&raw.1, raw.0).unwrap();
+            assert_eq!(unpack_group(&raw, &mut vec![Vec::new(); 3]), Some(()));
+            assert_eq!(
+                unpack_group(&raw[..raw.len() - 1], &mut vec![Vec::new(); 3]),
+                None
+            );
+            assert_eq!(unpack_group(&raw, &mut vec![Vec::new(); 2]), None);
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }

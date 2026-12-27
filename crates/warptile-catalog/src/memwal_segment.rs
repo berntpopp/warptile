@@ -95,7 +95,7 @@ pub(crate) async fn fetch_segments(
         segments.iter().enumerate(),
         MAX_CONCURRENT_IO,
         |(idx, seg)| async move {
-            let raw = crate::engine_recover::fetch(store, &seg.object_key).await?;
+            let raw = crate::engine::fetch(store, &seg.object_key).await?;
             Ok((idx, seg, raw))
         },
     )

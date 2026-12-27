@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use warptile_core::{AssayScope, CallabilityBand, ContigId, LocalSubjectId, WindowId};
 
@@ -146,4 +146,63 @@ fn planes_that_cannot_be_united_are_refused() {
             .is_none()
     );
     assert!(plane(0..5).unite(plane(5..9)).is_some());
+}
+
+#[test]
+fn intervals_of_a_set_count_for_each_of_its_subjects() {
+    let mut rng = Random(5);
+    let bands = [
+        CallabilityBand::Band0Uncallable,
+        CallabilityBand::Band1Low,
+        CallabilityBand::Band3HighPass,
+    ];
+    for round in 0..60 {
+        let active = Bitmap::from_range(0..300);
+        let covered: Bitmap = (0..40).map(|_| rng.below(9_000)).collect();
+        let covered = (round % 2 == 0).then_some(covered);
+        let mut single = Intervals::new();
+        for _ in 0..rng.below(30) {
+            let (start, len) = (rng.below(8_000), rng.below(5_000));
+            let id = u16::try_from(rng.below(300)).unwrap();
+            single.push((id, start, start + len, bands[round % 3]));
+        }
+        let mut builder =
+            ComplementBsiBuilder::new(window(), &AssayScope::FullGenome, active.clone()).unwrap();
+        if let Some(covered) = &covered {
+            builder = builder.with_coverage(covered.clone());
+        }
+        let mut each = single.clone();
+        for _ in 0..rng.below(4) {
+            let set: Bitmap = (0..300).filter(|_| rng.below(3) > 0).collect();
+            let pieces: Vec<_> = (0..rng.below(3))
+                .map(|at| {
+                    let start = at * 3_000 + rng.below(3_000);
+                    (start, start + rng.below(4_000), bands[1 + round % 2])
+                })
+                .collect();
+            for id in set.iter() {
+                let id = u16::try_from(id).unwrap();
+                each.extend(
+                    pieces
+                        .iter()
+                        .map(|(start, end, band)| (id, *start, *end, *band)),
+                );
+            }
+            builder.add_offsets_of_all(set, &pieces).unwrap();
+        }
+        for (id, start, end, band) in single {
+            builder
+                .add_offsets(LocalSubjectId(id), start, end, band)
+                .unwrap();
+        }
+        let expected = build(&active, covered.as_ref(), &each);
+        assert_eq!(builder.build().unwrap(), expected, "round {round}");
+    }
+    let mut builder =
+        ComplementBsiBuilder::new(window(), &AssayScope::FullGenome, Bitmap::of(&[1])).unwrap();
+    assert!(
+        builder
+            .add_offsets_of_all(Bitmap::of(&[1, 2]), &[])
+            .is_err()
+    );
 }

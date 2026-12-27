@@ -69,3 +69,14 @@ window again unless all of this holds:
 - All rows of the previous summary are found among the alleles of the new one.
 
 Stripes without a changed tile keep `inputs` and `mask`.
+
+## 5. Subtracting Deactivated Callsets
+
+A deleted callset stays in the tiles, and only the vector of its stripe tells that it does not count. The writer that
+deactivated callsets keeps the vectors from before. It counts the people whose active callsets changed twice, with
+the vectors from before and with those of now, and changes the counts and the track by the difference. This is exact, as
+the counts of different people add up. It evaluates the window again unless all of this holds:
+
+- All digests are equal to those of the store with the vectors from before.
+- All rows are found again. The listed alleles are the same, unless there are subjects outside `mask`.
+- The WAL records of the window in the stripes of these people are of subjects outside `mask`. Their alleles may lack a row.

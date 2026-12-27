@@ -46,6 +46,19 @@ impl SampleFields {
         }
     }
 
+    /// A cell with nothing but a genotype.
+    pub(super) fn of_genotype(gt: GenotypeCall) -> Self {
+        let phase = PhaseInfo {
+            phased: gt.phased,
+            ..PhaseInfo::default()
+        };
+        Self {
+            gt,
+            phase,
+            ..Self::default()
+        }
+    }
+
     /// Depth that qualifies the call: `MIN_DP` of a reference block, else `DP`.
     pub(super) fn min_depth(&self) -> Option<u32> {
         self.min_dp.or(self.dp)

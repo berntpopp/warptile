@@ -305,3 +305,20 @@ harmful and any(cases, solid) ;; define harmful=impact >= MODERATE and rare(gnom
 candidate and any(cases, solid) ;; definitions definitions.txt
 not harmful or kidney ;; definitions definitions.txt
 common_here and not common_there ;; define common_here=af > 0.05 ;; define common_there=gnomADe_AF > 0.01
+
+# Numbers of a group
+ac(everyone) == 0
+af(everyone) >= 0.01 and callrate(everyone) >= 0.9 and hwe(everyone) >= 1e-6
+af(cases) > 0.1 and af(controls) < 0.05
+af(batch == 3) > 0.2 or an(batch != 3, srs-wes) == 0
+ac("S01") == 2
+an("S01", srs-wgs) < 2
+not af(cases) < 0.05
+missing(af) and an(everyone) == 0
+hwe(sex == 2) < 0.05
+callrate(sex == 2) < 1 and chrom == chrY
+callrate(everyone, srs-wes) > 0.2
+ac(everyone, srs-wgs) != 0 and ac(everyone, srs-wes) == 0
+ac(women) > 0 and af(women) < 0.1 ;; group women=sex == 2
+ac(few) > 0 ;; group ill=cases ;; group few=ill and not batch == 3
+af(others) > 0.01 ;; group ill=status == case ;; group others=not ill and everyone

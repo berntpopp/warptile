@@ -13,6 +13,7 @@ use warptile_stripe::SuperTile;
 use crate::engine::WarptileEngine;
 use crate::facts::{CallFact, Fact};
 use crate::query::QueryContext;
+use crate::query_overlay::wal_subjects;
 use crate::subject_facts::load_live_facts_of;
 
 /// Whether a call says that its subject has the allele: as a genotype, a somatic observation, or a
@@ -46,11 +47,8 @@ impl WarptileEngine {
         let mut only = BTreeSet::new();
         let mut undecided = Vec::new();
         for unshared in found {
-            if unshared.window_is_settled {
-                only.extend(unshared.alleles);
-            } else {
-                undecided.extend(unshared.alleles);
-            }
+            only.extend(unshared.settled);
+            undecided.extend(unshared.undecided);
         }
         let live = self.alleles_with_live_calls(&undecided, Some(subject))?;
         only.extend(undecided.into_iter().filter(|uid| !live.contains(uid)));
@@ -123,10 +121,12 @@ impl WarptileEngine {
 }
 
 /// Alleles of one window for which the subject's own tile shows no other carrier.
+#[derive(Default)]
 struct Unshared {
-    alleles: Vec<AlleleUid>,
-    /// Whether the tile shows every call of the window.
-    window_is_settled: bool,
+    /// Nobody else has a live call of these.
+    settled: Vec<AlleleUid>,
+    /// Somebody may have one in another stripe or in the log.
+    undecided: Vec<AlleleUid>,
 }
 
 fn unshared_in_window(
@@ -135,9 +135,11 @@ fn unshared_in_window(
     stripe: SubjectStripeId,
     subject: GlobalSubjectId,
 ) -> Result<Unshared, CoreError> {
+    let changed = wal_subjects(window, ctx.wal.entries(window, stripe));
+    let local = u32::from(subject.local_id().0);
     if let Some(sref) = ctx.partitions.tile_stripe_ref(window, stripe)
         && ctx.stripes_in_window(window).len() == 1
-        && !ctx.wal.has_entries(window, stripe)
+        && !changed.contains(local)
         && let Some(vector) = ctx.vectors.get(&stripe)
     {
         let cached = ctx.tile_cache.get_or_load_tile(sref)?;
@@ -146,7 +148,8 @@ fn unshared_in_window(
             let mut shared = HashSet::new();
             for section in tile.sections() {
                 let mut others = vector.effective_active(section.modality);
-                others.remove(u32::from(subject.local_id().0));
+                others.remove(local);
+                others.andnot_inplace(&changed);
                 let sites = section.sites.iter();
                 shared.extend(
                     sites
@@ -160,17 +163,35 @@ fn unshared_in_window(
                         .map(|h| h.allele_idx),
                 );
             }
+            // What people with uncompacted data have now, the log and the tile tell only together.
+            let mut in_doubt = HashSet::new();
+            if !changed.is_empty() {
+                for section in tile.sections() {
+                    let sites = section.sites.iter();
+                    let sites = sites.filter(|s| s.carriers().intersect(&changed));
+                    in_doubt.extend(sites.map(warptile_stripe::SitePlane::allele_idx));
+                    let fractions = section.heteroplasmy.iter();
+                    let fractions = fractions.filter(|h| changed.contains(u32::from(h.local.0)));
+                    in_doubt.extend(fractions.map(|h| h.allele_idx));
+                }
+                for entry in ctx.wal.entries(window, stripe) {
+                    if let Some((_, Fact::Call(call), _)) = Fact::from_record(&entry.record) {
+                        in_doubt.extend(cached.view.allele_index(&call.allele_uid));
+                    }
+                }
+            }
             let mut indices = carried_indices(&tile, stripe, subject.local_id());
             indices.retain(|index| !shared.contains(index));
+            let (undecided, settled) = indices.iter().partition(|index| in_doubt.contains(index));
             return Ok(Unshared {
-                alleles: alleles_at(&tile, indices),
-                window_is_settled: true,
+                settled: alleles_at(&tile, settled),
+                undecided: alleles_at(&tile, undecided),
             });
         }
     }
     Ok(Unshared {
-        alleles: carried_in_window(ctx, window, stripe, subject)?,
-        window_is_settled: false,
+        undecided: carried_in_window(ctx, window, stripe, subject)?,
+        ..Unshared::default()
     })
 }
 
@@ -181,8 +202,10 @@ fn carried_in_window(
     subject: GlobalSubjectId,
 ) -> Result<Vec<AlleleUid>, CoreError> {
     let only = Bitmap::of(&[u32::from(subject.local_id().0)]);
+    let changed = wal_subjects(window, ctx.wal.entries(window, stripe));
     match ctx.partitions.tile_stripe_ref(window, stripe) {
-        Some(sref) if !ctx.wal.has_entries(window, stripe) => {
+        // The tile is right about everybody without a change in the log.
+        Some(sref) if !changed.intersect(&only) => {
             let cached = ctx.tile_cache.get_or_load_tile(sref)?;
             let tile = cached.view.decode_without_phase()?;
             let mut carried = alleles_at(&tile, carried_indices(&tile, stripe, subject.local_id()));

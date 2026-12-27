@@ -41,6 +41,7 @@ impl<'a> Models<'a> {
     ) -> Result<Self, CoreError> {
         let options = LocoOptions {
             max_sites: args.loco_sites,
+            memory: args.loco_memory.map(bytes),
             ..LocoOptions::default()
         };
         let predict = || {
@@ -115,4 +116,14 @@ impl<'a> Models<'a> {
         });
         (self.first, loco)
     }
+}
+
+/// Bytes of some gigabytes.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clap has checked that the number is not negative, and `as` stops at the largest one"
+)]
+fn bytes(gigabytes: f64) -> u64 {
+    (gigabytes * 1e9) as u64
 }

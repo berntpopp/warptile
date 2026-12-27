@@ -13,6 +13,7 @@ use warptile_core::{
 };
 use warptile_stripe::TileView;
 
+use crate::call_filter::CallFilter;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::facts::{CallFact, Fact, allele_graph_snarl_node, allele_linear_locus};
@@ -39,6 +40,8 @@ pub(crate) enum ScanSubjects<'a> {
     /// These subjects, who came with the last import: their data is in the newest tile of each window
     /// and stripe. Others are not opened.
     LastImported(&'a StripeSubjectSets),
+    /// These subjects, wherever their data is.
+    Only(&'a StripeSubjectSets),
     /// Everybody else.
     Except(&'a StripeSubjectSets),
 }
@@ -48,7 +51,9 @@ impl ScanSubjects<'_> {
     pub(crate) fn has_stripe(&self, stripe: SubjectStripeId) -> bool {
         match self {
             Self::All | Self::Except(_) => true,
-            Self::OnlyUncompacted(sets) | Self::LastImported(sets) => sets.contains_key(&stripe),
+            Self::OnlyUncompacted(sets) | Self::LastImported(sets) | Self::Only(sets) => {
+                sets.contains_key(&stripe)
+            }
         }
     }
 
@@ -57,7 +62,7 @@ impl ScanSubjects<'_> {
         match self {
             Self::OnlyUncompacted(_) => None,
             Self::LastImported(_) => Some(tile.newest()),
-            Self::All | Self::Except(_) => Some(Cow::Borrowed(tile)),
+            Self::All | Self::Only(_) | Self::Except(_) => Some(Cow::Borrowed(tile)),
         }
     }
 
@@ -65,10 +70,12 @@ impl ScanSubjects<'_> {
     pub(crate) fn restrict(&self, stripe: SubjectStripeId, subjects: &mut Bitmap) {
         match self {
             Self::All => {}
-            Self::OnlyUncompacted(sets) | Self::LastImported(sets) => match sets.get(&stripe) {
-                Some(set) => subjects.and_inplace(set),
-                None => subjects.clear(),
-            },
+            Self::OnlyUncompacted(sets) | Self::LastImported(sets) | Self::Only(sets) => {
+                match sets.get(&stripe) {
+                    Some(set) => subjects.and_inplace(set),
+                    None => subjects.clear(),
+                }
+            }
             Self::Except(sets) => {
                 if let Some(set) = sets.get(&stripe) {
                     subjects.andnot_inplace(set);
@@ -97,6 +104,8 @@ pub struct QueryContext<'a> {
     pub wal: MemWalView<'a>,
     /// Restricts the window scans, which are all that respects it.
     pub(crate) scanned: ScanSubjects<'a>,
+    /// Genotypes that count as missing in them.
+    pub(crate) call_filter: Option<&'a CallFilter>,
 }
 
 /// Subject resolved by the cascade.

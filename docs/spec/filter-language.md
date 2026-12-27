@@ -1,7 +1,8 @@
 # Filter language, version 1
 
 One expression selects alleles, in every command that has `--where` (`query`, `export`, `gwas`,
-`gene-test` and `compound-het`):
+`gene-test` and `compound-het`). Parts of it also choose people and genotypes, see
+[Association tests](#association-tests):
 
 ```
 gene in (PKD1, PKD2) and impact >= MODERATE and rare(gnomADe_AF, 0.001)
@@ -27,6 +28,7 @@ call       = "missing(" FIELD ")" | "rare(" FIELD "," NUMBER ")"
            | "in_bed(" ( "@" FILE | NAME ) [ "," NUMBER ] ")"
            | ( "any" | "all" | "none" ) "(" samples ")"
 operand    = FIELD | ( "count" | "frac" ) "(" samples ")"
+           | ( "ac" | "an" | "af" | "hwe" | "callrate" ) "(" group [ "," TECHNOLOGY ] ")"
 samples    = group "," genotype [ "," TECHNOLOGY ]
 group      = WORD | STRING | comparison on an attribute of the sample table
 genotype   = expression over the genotype fields below, of which all but gq and depth are
@@ -93,7 +95,7 @@ each gene and also for an allele without genes; see `wann-layer-v1.md`.
 A comparison with a missing value is neither true nor false but *unknown*, and so is its negation.
 `and` and `or` follow Kleene: `false and unknown` is false, `true or unknown` is true, everything else
 with an unknown part is unknown. Only alleles for which the expression is true are selected. The number
-of alleles for which of alleles for which it was unknown is reported, so that none disappears unnoticed.
+of alleles for which it was unknown is reported, so that none disappears unnoticed.
 
 The counts and groups always cover the samples of the store, also in an `export --samples` of a few.
 
@@ -108,8 +110,10 @@ missing if there are none. `all` stands for `frac(...) == 1`. An empty group is 
 
 A group is `everyone`, one sample in quotes, a group given by `--group NAME=EXPR`, a comparison on
 an attribute of the sample table (`count(batch == 3, het)`), or `cases` and `controls`, which come from
-the attribute `status` with the coding that `gwas` accepts. `--group` cannot give `everyone`, `cases` or
-`controls` another meaning.
+the attribute `status` with the coding that `gwas` accepts. In `gwas` and `gene-test` there is also `tested`,
+see [Association tests](#association-tests). `--group` cannot give one of these names another meaning. The
+expression of a `--group` can use `everyone`, `cases`, `controls` and the groups given before it as conditions:
+`--group 'old=age >= 60' --group 'old_cases=old and cases'`.
 
 A number without quotes equals an attribute however it is written, so that `batch == 3` finds `3.0`, while
 `batch == "3"` finds only this text. A sample without a value is in neither `batch == 3` nor `batch != 3`.
@@ -141,6 +145,20 @@ A number without quotes equals an attribute however it is written, so that `batc
   sample is not counted; their number is reported, and a group in which no sample has coverage is an error.
   `missing(depth)` holds for samples without coverage data. Coverage belongs to the person, so it does not
   depend on a technology that is given.
+
+### Numbers of a group
+
+`af(controls) < 0.001 and callrate(everyone) >= 0.98 and hwe(controls) >= 1e-6`
+
+| Function | Meaning |
+|---|---|
+| `ac(GROUP)`, `an(GROUP)`, `af(GROUP)` | as the fields `ac`, `an` and `af`, over the samples of the group |
+| `hwe(GROUP)` | as the field `hwe`: complete genotypes with two copies, so no men on chrX outside the pseudoautosomal regions |
+| `callrate(GROUP)` | samples with a genotype, divided by the samples that have a copy of the locus |
+
+They stand first in a comparison with a number, which cannot be a chain. `af(everyone)` equals `af`. `af`, `hwe` and
+`callrate` are missing if no sample of the group counts, such as `callrate` on Y in a group of women. A
+technology as the second argument has the meaning of [that of `count`](#several-vcfs-of-one-person).
 
 ### Reads of a call
 
@@ -213,6 +231,44 @@ another one has. With one as the third argument, only callsets of this technolog
 
 finds what the genome of P1 has and the exome does not. A technology that no sample of the group has is
 an error.
+
+## Association tests
+
+`gwas` and `gene-test` use the language in more places than `--where`. All options work together and with
+`--keep`, `--related`, `--covariates`, `--case-control`, `--min-depth` and `--loco`.
+
+**People: `--samples EXPR`.** An expression over the sample table, with the names of `--group`, `cases` and
+`controls` as conditions: `--samples 'sex == 2 and age >= 60 and batch != 3'`. Only samples for which it is true
+are tested. A missing attribute is unknown here too, so its sample is left out also by `batch != 3`; the
+status (`people`) counts for how many samples this was so and which attributes they lack.
+
+**The groups `tested`, `tested_cases` and `tested_controls`.** `tested` are the samples that pass `--keep` and
+`--samples` and have every covariate and a value for at least one trait. With several traits it is the same group for all:
+a sample that lacks one of the traits still counts, although the test of this trait leaves it out. `tested_cases` and
+`tested_controls` need `--case-control` and a single trait. The numbers of these groups use the genotypes of
+the test, so those of `--modality`, `--min-gq`, `--min-depth` and `--genotypes`. For one trait `ac(tested)` and
+`an(tested)` are thus the columns `AC` and `AN` of `gwas`. Conditions on samples cannot use these groups.
+
+**Genotypes: `--genotypes EXPR`.** A genotype condition such as
+`gq >= 20 and dp >= 10 and (hom or 0.25 <= ab <= 0.75)`, which each call has to meet for every alternate allele it
+carries. Otherwise the call is missing: it never counts as a reference genotype, and no other technology of
+the sample replaces it.
+
+- An unknown answer fails too, such as `dp >= 10` without a `DP`; a warning counts these calls. Write
+  `rare(...)`, `missing(dp) or dp >= 10` and so on to keep them.
+- Calls without an alternate allele are never asked, because stores do not keep `GQ`, `DP` and `AD` of all of
+  them. Only `--min-gq` and `--min-depth` make them missing. A strict limit for carriers alone thus lowers
+  frequencies a little; use the three options together if this matters.
+- Of a call `1/2`, both alleles have to pass, or both are gone. If the two are at different positions after
+  normalisation, each is judged by itself.
+- Every number that the command reads sees these calls as missing: `af`, `hwe`, counts and groups in `--where`,
+  the alleles that `--loco` predicts from, and the frequencies of `gene-test`. Stored counts are not used, so
+  the genotypes of all tested positions are read.
+- `gq` needs any profile but `locus-gt`; `dp`, `ad` and `ab` need `clinical-dual` or `biobank-dual`. Other stores
+  give an error. `depth` is refused, as `--min-depth` asks it of all genotypes.
+
+**Masks: `gene-test --mask-where NAME=EXPR`.** Like `--where`, evaluated for each gene, but it makes one of
+several masks.
 
 ## Definitions
 

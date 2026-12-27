@@ -1,6 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+use warptile_core::StorageProfile;
+
 use super::*;
+use crate::vcf_ingest::VcfIngestOptions;
+use crate::vcf_ingest::bulk_parse::HeaderInfo;
+use crate::vcf_ingest::cells::Samples;
+use crate::vcf_ingest::format_fields::FormatLayout;
+use crate::vcf_ingest::genotype::ListedGts;
+use crate::vcf_ingest::notes::IngestNotes;
+use crate::vcf_ingest::text_cells::{TextColumns, list_genotypes};
 
 const HEADER: &str = "##fileformat=VCFv4.2
 ##FILTER=<ID=PASS,Description=\"\">
@@ -106,13 +115,7 @@ fn random_field(key: u8, r: &mut Random, out: &mut Vec<u8>) {
 }
 
 fn random_record(r: &mut Random) -> Vec<u8> {
-    let mut shared = Vec::new();
-    shared.extend(0_i32.to_le_bytes());
-    shared.extend(9_i32.to_le_bytes());
-    shared.extend(1_i32.to_le_bytes());
-    shared.extend(0x7f80_0001_u32.to_le_bytes());
     let info = u32::try_from(r.below(2)).unwrap();
-    shared.extend(((2 << 16) | info).to_le_bytes());
     let mut samples = Vec::new();
     let mut fields = 0_u32;
     for key in [2, 3, 4, 5, 6, 7, 8] {
@@ -121,17 +124,28 @@ fn random_record(r: &mut Random) -> Vec<u8> {
             fields += 1;
         }
     }
+    if r.below(50) == 0 {
+        samples.pop();
+    }
+    record_with(&samples, fields, info)
+}
+
+/// A record of three samples with the `fields` fields `samples`, and `info` fields for the site.
+fn record_with(samples: &[u8], fields: u32, info: u32) -> Vec<u8> {
+    let mut shared = Vec::new();
+    shared.extend(0_i32.to_le_bytes());
+    shared.extend(9_i32.to_le_bytes());
+    shared.extend(1_i32.to_le_bytes());
+    shared.extend(0x7f80_0001_u32.to_le_bytes());
+    shared.extend(((2 << 16) | info).to_le_bytes());
     shared.extend(((fields << 24) | 3).to_le_bytes());
     // No identifier, A>C, PASS.
     shared.extend([0x07, 0x17, b'A', 0x17, b'C', 0x11, 0x00]);
     if info == 1 {
         shared.extend([0x11, 0x01, 0x11, 0x05]);
     }
-    if r.below(50) == 0 {
-        samples.pop();
-    }
     let mut out = Vec::new();
-    for part in [&shared, &samples] {
+    for part in [shared.as_slice(), samples] {
         out.extend(u32::try_from(part.len()).unwrap().to_le_bytes());
     }
     out.extend(shared);
@@ -139,54 +153,137 @@ fn random_record(r: &mut Random) -> Vec<u8> {
     out
 }
 
+/// Compares the samples of a record, of which `line` is the text, with those of the text.
+fn assert_same_samples(columns: &BcfColumns, line: &str, header: &vcf::Header) {
+    let info = HeaderInfo::new(header);
+    let cols: Vec<&str> = line.splitn(10, '\t').collect();
+    for profile in [StorageProfile::ClinicalDual, StorageProfile::LocusGt] {
+        for strip_cohort_info in [false, true] {
+            let options = VcfIngestOptions {
+                storage_profile: profile,
+                strip_cohort_info,
+                ..VcfIngestOptions::default()
+            };
+            let format = FormatLayout::parse(cols[8], &options, &info).unwrap();
+            for (alleles, depth) in [(2, None), (3, Some(5))] {
+                let of_text = TextColumns::read(cols[9], &format, (3, alleles), depth).unwrap();
+                let of_record = columns.read(&format, alleles, depth);
+                for sample in 0..4 {
+                    let cell = of_text.cell(sample);
+                    assert_eq!(of_record.cell(sample), cell, "{line}");
+                    let genotype = of_text.genotype(sample, &format);
+                    assert_eq!(of_record.genotype(sample, &format), genotype, "{line}");
+                    for field in (0..=format.roles.len()).filter(|at| format.gt != Some(*at)) {
+                        let number = of_text.number(sample, field);
+                        assert_eq!(of_record.number(sample, field), number, "{line} {field}");
+                    }
+                    if cell.is_some() {
+                        let fields = |samples: &Samples<'_>| {
+                            let notes = IngestNotes::default();
+                            let fields = samples.fields(sample, &format, &notes);
+                            (format!("{fields:?}"), notes.capped_gq())
+                        };
+                        assert_eq!(fields(&of_record), fields(&of_text), "{line}");
+                    }
+                }
+            }
+            if format.gt == Some(0) {
+                for max_allele in [0, 1, 70] {
+                    let list = list_genotypes(cols[9], 3, max_allele);
+                    let of_record = columns.list_genotypes(3, max_allele);
+                    let of_record = of_record.map(ListedGts::without_planes);
+                    assert_eq!(of_record, list, "{line}");
+                    assert_eq!(columns.list_genotypes(2, max_allele), None);
+                }
+            }
+        }
+    }
+}
+
 #[test]
-fn direct_text_equals_that_of_the_general_decoder() {
+fn samples_of_records_equal_those_of_their_text() {
     let header = header();
     let mut r = Random(0x9e37_79b9_7f4a_7c15);
-    let (mut direct, mut valid, mut failed, mut short) = (0, 0, 0, 0);
+    let (mut direct, mut valid, mut failed) = (0, 0, 0);
     for _ in 0..20_000 {
         let bytes = random_record(&mut r);
         let mut expected = String::new();
         let general = write_general(&bytes, &header, &mut expected);
-        let split = 8 + usize::try_from(word(&bytes, 0).unwrap()).unwrap();
-        let counts = word(&bytes, COUNTS_AT).unwrap();
-        let is_direct = push_samples(&bytes[split..], counts, &header, false, &mut String::new());
-        direct += usize::from(is_direct.is_some());
         let mut line = String::new();
-        match (write_line(&bytes, &header, false, &mut line), general) {
-            (Ok(false), Ok(())) => {
+        match (convert(bytes, &header, &mut line), general) {
+            (Ok(Some(columns)), Ok(())) => {
+                direct += 1;
+                let (site, _) = expected
+                    .match_indices('\t')
+                    .nth(8)
+                    .map(|m| expected.split_at(m.0))
+                    .unwrap();
+                assert_eq!(line, site);
+                assert_same_samples(&columns, &expected, &header);
+            }
+            (Ok(None), Ok(())) => {
                 valid += 1;
                 assert_eq!(line, expected);
-                let mut line = String::new();
-                if write_line(&bytes, &header, true, &mut line).unwrap() {
-                    short += 1;
-                    assert_eq!(line, genotypes_of(&expected));
-                } else {
-                    assert_eq!(line, expected);
-                }
             }
             (Err(a), Err(b)) => {
                 failed += 1;
-                assert!(is_direct.is_none(), "{b}");
                 assert_eq!(a.to_string(), b.to_string());
             }
-            (a, b) => panic!("{a:?} {b:?}"),
+            (a, b) => panic!("{:?} {b:?}", a.map(|_| ())),
         }
     }
     assert!(
-        direct > 3_000 && valid > direct && failed > 100 && short > 500,
-        "{direct} {valid} {failed} {short}"
+        direct > 3_000 && valid > 1_000 && failed > 100,
+        "{direct} {valid} {failed}"
     );
 }
 
-/// `line` with cells that end after the first field.
-fn genotypes_of(line: &str) -> String {
-    let columns = line.split('\t').enumerate();
-    let columns = columns.map(|(at, column)| match at {
-        0..9 => column,
-        _ => column.split(':').next().unwrap(),
-    });
-    columns.collect::<Vec<_>>().join("\t")
+/// Every genotype of two codes says the same as its text, among others and alone.
+#[test]
+fn all_pairs_of_genotype_codes() {
+    let header = header();
+    let mut listed = 0;
+    for a in 0..=u8::MAX {
+        for b in 0..=u8::MAX {
+            let seed = usize::from(a) * 7 + usize::from(b);
+            let others = [[2, 3], [3, 3], [2, 2], [4, 3], [0, 0], [2, 0x81]];
+            let mut codes = [0, 1, 2].map(|n| others[(n * n + seed) % (1 + seed % 6)]);
+            codes[seed % 3] = [a, b];
+            let mut samples = vec![0x11, 2, 0x21];
+            samples.extend(codes.as_flattened());
+            let bytes = record_with(&samples, 1, 0);
+            let mut text = String::new();
+            let general = write_general(&bytes, &header, &mut text);
+            if let Some(columns) = convert(bytes, &header, &mut String::new()).unwrap_or(None) {
+                general.unwrap();
+                listed += 1;
+                assert_same_samples(&columns, &text, &header);
+            }
+        }
+    }
+    assert!(listed > 10_000, "{listed}");
+}
+
+#[test]
+fn broken_records_do_not_panic() {
+    let header = header();
+    let mut r = Random(0x51_7cc1_b727_2202);
+    let mut refused = 0;
+    for _ in 0..40_000 {
+        let mut bytes = random_record(&mut r);
+        for _ in 0..=r.below(3) {
+            // Not the lengths, which are those of the parts read, nor the number of samples.
+            let at = 8 + r.below(bytes.len() - 8);
+            let of_samples = COUNTS_AT..COUNTS_AT + 3;
+            if !of_samples.contains(&at) {
+                let any = u8::try_from(r.below(256)).unwrap();
+                bytes[at] = r.pick(&[0, 1, 3, 0x10, 0x11, 0x20, 0x71, 0x80, 0x81, 0xff, any]);
+            }
+        }
+        let is_read = convert(bytes, &header, &mut String::new());
+        refused += usize::from(is_read.is_err());
+    }
+    assert!(refused > 5_000, "{refused}");
 }
 
 #[test]
@@ -205,24 +302,21 @@ fn records_keep_their_order_and_errors_come_in_place() {
     }
     file.extend([1, 0, 0]);
     assert!(expected.len() > 2_000);
-    for genotypes_only in [false, true] {
-        let mut records = BcfRecords::new(Box::new(file.as_slice()));
-        records.genotypes_only = genotypes_only.then(|| Arc::new(header.clone()));
-        let (mut line, mut full) = (String::new(), None);
-        let mut short = 0;
-        for expected in &expected {
-            assert!(records.next_line(&header, &mut line, &mut full).unwrap());
-            if let Some(full) = &full {
-                short += 1;
-                assert_eq!(line, genotypes_of(expected));
-                assert_eq!(full.samples().unwrap(), expected.splitn(10, '\t').nth(9));
-            } else {
-                assert_eq!(&line, expected);
-            }
+    let mut records = BcfRecords::new(Box::new(file.as_slice()));
+    let (mut line, mut columns) = (String::new(), None);
+    let mut direct = 0;
+    for expected in &expected {
+        assert!(records.next_line(&header, &mut line, &mut columns).unwrap());
+        if let Some(columns) = &columns {
+            direct += 1;
+            assert!(expected.starts_with(&format!("{line}\t")));
+            assert_same_samples(columns, expected, &header);
+        } else {
+            assert_eq!(&line, expected);
         }
-        assert_eq!(short > 200, genotypes_only);
-        let err = records.next_line(&header, &mut line, &mut full);
-        let err = err.unwrap_err();
-        assert!(err.to_string().contains("truncated"), "{err}");
     }
+    assert!(direct > 500, "{direct}");
+    let err = records.next_line(&header, &mut line, &mut columns);
+    let err = err.unwrap_err();
+    assert!(err.to_string().contains("truncated"), "{err}");
 }

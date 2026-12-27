@@ -91,7 +91,7 @@ impl BlobPackManager {
     }
 
     /// Uploads a copy of a sealed pack in which the `erased` capsules are empty. A shared Zstd
-    /// dictionary is retrained without them.
+    /// dictionary is made again without them.
     pub(crate) async fn rewrite_without(
         &self,
         desc: &BlobPackDescriptor,

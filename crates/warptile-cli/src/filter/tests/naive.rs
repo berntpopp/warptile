@@ -2,7 +2,7 @@
 
 use super::super::parser::parse;
 use super::super::syntax::{
-    Expr, GroupName, List, Node, Op, Operand, Quantifier, RegionSet, Samples, Value,
+    Expr, GroupName, GroupNumber, List, Node, Op, Operand, Quantifier, RegionSet, Samples, Value,
 };
 use super::*;
 
@@ -199,6 +199,10 @@ impl Naive<'_> {
                     Some(compared(&fraction, *op, &number(value)))
                 }
             },
+            Node::Compare(Operand::Number(what, group, technology), op, value) => {
+                let found = self.group_number(*what, group, technology.as_ref());
+                found.map(|found| compared(&found, *op, &number(value)))
+            }
             Node::Between(low, first, field, second, high) => and(
                 self.compare(&field.text, exchanged(*first), &low.text),
                 self.compare(&field.text, *second, &high.text),
@@ -277,6 +281,43 @@ impl Naive<'_> {
         counts
     }
 
+    /// All people have two copies here.
+    fn group_number(
+        &self,
+        number: GroupNumber,
+        group: &GroupName,
+        technology: Option<&Value>,
+    ) -> Option<f64> {
+        let (mut with_copy, mut copies) = (0_u32, Vec::new());
+        for (person, call) in PEOPLE.iter().zip(&self.row.calls) {
+            if !belongs(person, group) {
+                continue;
+            }
+            match call.genotype(technology.map(|t| t.text.as_str())) {
+                Genotype::NoCopy => continue,
+                Genotype::NoCall => {}
+                Genotype::NonCarrier | Genotype::FewReads { .. } => copies.push(0_u32),
+                Genotype::Het { .. } => copies.push(1),
+                Genotype::Hom { .. } => copies.push(2),
+            }
+            with_copy += 1;
+        }
+        let called = u32::try_from(copies.len()).unwrap();
+        let ac = f64::from(copies.iter().sum::<u32>());
+        match number {
+            GroupNumber::Ac => Some(ac),
+            GroupNumber::An => Some(f64::from(2 * called)),
+            GroupNumber::Af => (called > 0).then(|| ac / f64::from(2 * called)),
+            GroupNumber::CallRate => {
+                (with_copy > 0).then(|| f64::from(called) / f64::from(with_copy))
+            }
+            GroupNumber::Hwe => {
+                let with = |n: u32| copies.iter().filter(|c| **c == n).count() as u64;
+                (called > 0).then(|| hwe_by_enumeration(with(0), with(1), with(2)))
+            }
+        }
+    }
+
     fn genotype(&self, expr: &Expr, genotype: Genotype, depth: Option<u32>) -> Truth {
         let recurse = |part: &Expr| self.genotype(part, genotype, depth);
         let (gq, pass) = match genotype {
@@ -317,6 +358,30 @@ impl Naive<'_> {
             _ => panic!("{expr}"),
         }
     }
+}
+
+/// Sum over all genotypes with these alleles that are less likely, and half of those as likely.
+fn hwe_by_enumeration(none: u64, one: u64, two: u64) -> f64 {
+    let factorial = |n: u64| {
+        (1..=u32::try_from(n).unwrap())
+            .map(f64::from)
+            .product::<f64>()
+    };
+    let (samples, alleles) = (none + one + two, 2 * two + one);
+    let weight = |het: u64| {
+        let hom = (alleles - het) / 2;
+        2_f64.powi(i32::try_from(het).unwrap())
+            / (factorial(het) * factorial(hom) * factorial(samples - het - hom))
+    };
+    let hets = (0..=alleles.min(2 * samples - alleles)).filter(|het| het % 2 == alleles % 2);
+    let weights: Vec<f64> = hets.map(weight).collect();
+    let own = weight(one);
+    let parts = weights.iter().map(|w| match w / own {
+        ratio if (ratio - 1.0).abs() < 1e-9 => w / 2.0,
+        ratio if ratio < 1.0 => *w,
+        _ => 0.0,
+    });
+    parts.sum::<f64>() / weights.iter().sum::<f64>()
 }
 
 fn same_chrom(a: &str, b: &str) -> bool {

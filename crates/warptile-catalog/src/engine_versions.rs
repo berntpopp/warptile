@@ -289,7 +289,7 @@ impl WarptileEngine {
         self.wal.forget_registration(stripe, callset);
 
         crash_point();
-        self.redactions = Some(redactions);
+        self.redactions = Some(Box::new(redactions));
         let committed = if folds {
             let force = CompactionOptions { force: true };
             self.compact_stripe(stripe, force).await.map(|_| ())
@@ -308,8 +308,9 @@ impl WarptileEngine {
         self.purge_unreferenced().await
     }
 
-    /// Deletes every object that the current manifest does not refer to.
+    /// Deletes everything that the current manifest does not refer to, also parts of objects.
     pub(crate) async fn purge_unreferenced(&mut self) -> Result<u64, CoreError> {
+        self.repack_every_gap().await?;
         let objects = self.collect_garbage(Duration::ZERO).await?;
         Ok(objects.saturating_add(self.purge_catalog_history().await?))
     }

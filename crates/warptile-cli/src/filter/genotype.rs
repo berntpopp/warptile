@@ -2,8 +2,11 @@
 
 use warptile_capsule::CallReads;
 
+use super::check::compile_calls;
+use super::error::FilterError;
 use super::outcomes::Outcomes;
 use super::reads::{ReadCondition, ReadTest};
+use super::schema::{Schema, Sources};
 
 /// The only limits of `gq` that rounding does not move.
 pub(super) const GQ_LIMITS: [u8; 9] = [5, 10, 15, 20, 25, 30, 40, 50, 60];
@@ -193,6 +196,36 @@ pub(super) enum Unusable {
 }
 
 impl GenotypeCondition {
+    /// Reads and checks a condition that is asked only for alleles that a sample carries. `name` is
+    /// how errors call it.
+    ///
+    /// # Errors
+    /// Returns [`FilterError`] with the place of whatever is malformed, unknown or not exact.
+    pub fn compile(
+        name: &str,
+        text: &str,
+        schema: &Schema<'_>,
+        sources: &Sources<'_>,
+    ) -> Result<Self, FilterError> {
+        compile_calls(name, text, schema, sources)
+    }
+
+    /// Whether there is a genotype.
+    pub(super) fn called() -> Self {
+        let row = Row {
+            het: [Verdict::Holds; DETAILS],
+            hom: [Verdict::Holds; DETAILS],
+            noncarrier: Verdict::Holds,
+            nocall: false,
+        };
+        Self {
+            levels: Vec::new(),
+            no_depth: row,
+            rows: vec![row],
+            reads: Vec::new(),
+        }
+    }
+
     pub(super) fn new(condition: &Condition) -> Result<Self, Unusable> {
         let mut all = Vec::new();
         condition.collect_levels(&mut all);

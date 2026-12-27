@@ -8,6 +8,8 @@ mod cohort_encode;
 mod cohort_planes;
 mod listed;
 mod parallel_bgzf;
+
+pub use parallel_bgzf::ParallelBgzf;
 mod record;
 mod sample;
 mod source_form;

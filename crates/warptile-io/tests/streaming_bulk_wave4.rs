@@ -261,7 +261,8 @@ async fn streaming_bulk_matches_monolithic_across_modes_raw_and_encrypted() -> R
     for &(mode, raw_pack, encrypted) in cases {
         let crypt_opt: Option<&dyn EnvelopeCryptor> =
             encrypted.then_some(&cryptor as &dyn EnvelopeCryptor);
-        verify_streaming_case(&vcf, n_samples, mode, raw_pack, crypt_opt).await?;
+        let case = verify_streaming_case(&vcf, n_samples, mode, raw_pack, crypt_opt);
+        Box::pin(case).await?;
     }
     Ok(())
 }

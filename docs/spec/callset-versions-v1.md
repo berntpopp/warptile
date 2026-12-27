@@ -118,8 +118,8 @@ aside, an allele leaves the index unless
 
 Everything that leaves is named by a capsule or site list of the callsets that are set aside, so that
 making them current again restores it. Callsets of one file share a list, which is made when the first of
-them is set aside. Erasing a callset erases the alleles that only it carried, unless a capsule or list of
-another current callset names them.
+them is set aside. Erasing a callset erases the alleles that only it carried, with their annotations, unless a capsule or list
+of another current callset names them.
 
 ## 6. Alleles without a carrier after an erasure
 

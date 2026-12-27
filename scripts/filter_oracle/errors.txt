@@ -124,3 +124,15 @@ common == 1 ;; reason a definition is a condition ;; define common=af > 0.1
 any(cases, common) ;; reason a site condition as a genotype ;; define common=af > 0.1
 solid ;; reason a genotype condition as a site condition ;; define solid=carrier and gq >= 20
 any(old, het) ;; reason unknown attribute in a group ;; group old=age > 60
+any(young, het) ;; reason a group that is defined later ;; group young=not old ;; group old=batch == 3
+any(young, het) ;; reason a group named in itself ;; group young=not young
+any(tested, het) ;; reason only association tests have tested
+af(tested) > 0.1 ;; reason only association tests have tested
+any(young, het) ;; reason only association tests have tested ;; group young=tested and batch == 3
+any(tested, het) ;; reason a built-in group ;; group tested=batch == 3
+0.1 < af(cases) < 0.2 ;; reason a function stands first
+af(cases) ;; reason not a condition
+af(cases, het) > 0.1 ;; reason het is no technology
+callrate() > 0.1 ;; reason no group
+callrate(nobody) > 0.1 ;; reason unknown group
+af(cases) in (0.1, 0.2) ;; reason functions have no lists

@@ -7,9 +7,12 @@ use warptile_core::{BlobPackId, CoreError, SubjectStripeId};
 
 use crate::engine::{WarptileEngine, load_vectors};
 use crate::engine_commit::StagedCommit;
-use crate::manifest::{DetachedColumnDescriptor, HeaderTemplateEntry, ManifestSnapshot, VectorRef};
+use crate::manifest::{
+    DetachedColumnDescriptor, HeaderTemplateEntry, ManifestSnapshot, StripeStateRef, VectorRef,
+};
 use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalSegmentRef};
-use crate::partitions::{CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
+use crate::packed::object_of;
+use crate::partitions::{CatalogPartitions, DirtyPartitions};
 
 /// Three-way merge of one setting: takes this engine's value if it changed it since `base`.
 fn merge_setting<T: PartialEq + Clone>(
@@ -63,27 +66,25 @@ impl WarptileEngine {
         let mut merged_dirty = DirtyPartitions::default();
 
         let mut pack_remap: BTreeMap<BlobPackId, BlobPackId> = BTreeMap::new();
-        let mut next_free_pack = fresh_parts
-            .blob_packs
-            .keys()
-            .chain(cow_parts.blob_packs.keys())
-            .map(|p| p.0.saturating_add(1))
-            .max()
-            .unwrap_or(0);
-
-        for (&pid, desc) in &cow_parts.blob_packs {
-            let base = self.committed_partitions.blob_packs.get(&pid);
-            if base == Some(desc) {
-                continue;
-            }
-            let existing = fresh_parts.blob_packs.get(&pid);
+        let mut next_free_pack = None;
+        let base_packs = &self.committed_partitions.blob_packs;
+        for desc in cow_parts.blob_packs.changed_since(base_packs) {
+            let pid = desc.pack_id;
+            let base = base_packs.get(pid);
+            let existing = fresh_parts.blob_packs.get(pid);
+            fresh_parts.ensure_read()?;
             if base.is_some() && existing != base {
                 return Err(conflict());
             }
             if let (None, Some(existing)) = (base, existing) {
                 if existing.object_key != desc.object_key {
-                    let new_pid = BlobPackId(next_free_pack);
-                    next_free_pack = next_free_pack.saturating_add(1);
+                    let after_all = || {
+                        let ours = cow_parts.blob_packs.next_id();
+                        ours.max(fresh_parts.blob_packs.next_id())
+                    };
+                    let new_pid = BlobPackId(next_free_pack.unwrap_or_else(after_all));
+                    next_free_pack = Some(new_pid.0.saturating_add(1));
+                    fresh_parts.ensure_read()?;
                     let rebound = self.packs.rebind_pack_id(desc, new_pid).await?;
                     pack_remap.insert(pid, new_pid);
                     merged_parts.insert_pack(rebound, &mut merged_dirty);
@@ -124,6 +125,10 @@ impl WarptileEngine {
                 merged_parts.stripe_vectors.insert(stripe, vrec.clone());
                 merged_dirty.vec_stripes.insert(stripe);
             }
+        }
+        // The tile with the summary can belong to a stripe that this commit leaves alone.
+        for &window in &cow_dirty.cleared_summaries {
+            merged_parts.clear_window_summary(window, &mut merged_dirty);
         }
         for &stripe in &cow_dirty.touched_stripes {
             let off = stripe.offset_in_group();
@@ -270,13 +275,6 @@ impl WarptileEngine {
         let (_, live_segs) = partition_obsolete_segments(&merged_snap, &merged_parts);
         merged_snap.wal_segments = live_segs;
 
-        merged_dirty.pack_buckets.extend(
-            merged_parts
-                .blob_packs
-                .keys()
-                .map(|p| p.0 >> PACK_BUCKET_SHIFT),
-        );
-
         let vectors = load_vectors(&self.store, &merged_parts).await?;
         Ok(StagedCommit {
             snap: merged_snap,
@@ -288,29 +286,32 @@ impl WarptileEngine {
     }
 }
 
+/// Adds the objects that a snapshot refers to, other than its packs, which are in as many pages as
+/// the people of the store need.
 pub(crate) fn collect_referenced_keys(
     snap: &ManifestSnapshot,
     parts: &CatalogPartitions,
     out: &mut BTreeSet<String>,
 ) {
-    for pack in parts.blob_packs.values() {
-        out.insert(pack.object_key.clone());
-    }
-    for tile in parts.super_tiles.values() {
-        for sref in tile.stripes.values() {
-            out.extend(sref.object_keys().cloned());
-            if let Some(summary) = &sref.window_summary {
-                out.insert(summary.object_key.clone());
-            }
+    let tiles = || parts.super_tiles.values().flat_map(|t| t.stripes.values());
+    let summaries = tiles().filter_map(|t| t.window_summary.as_ref());
+    let keys = tiles()
+        .flat_map(StripeStateRef::object_keys)
+        .chain(summaries.map(|s| &s.object_key))
+        .chain(parts.annotations.values().map(|a| &a.object_key));
+    // Neighbours mostly lie in the same object.
+    let mut last = "";
+    for key in keys {
+        let object = object_of(key);
+        if object != last && !out.contains(object) {
+            out.insert(object.to_owned());
         }
+        last = object;
     }
     for rec in parts.stripe_vectors.values() {
         if let VectorRef::Puffin { object_key, .. } = &rec.vector {
             out.insert(object_key.clone());
         }
-    }
-    for ann in parts.annotations.values() {
-        out.insert(ann.object_key.clone());
     }
     for col in snap.columns.values() {
         for vref in col.versions.values() {

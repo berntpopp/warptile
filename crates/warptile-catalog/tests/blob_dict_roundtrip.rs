@@ -1,4 +1,4 @@
-//! Integration tests for `.blob` Pack v2 shared trained Zstd dictionaries, encryption bypass,
+//! Integration tests for `.blob` Pack v2 shared Zstd dictionaries, encryption bypass,
 //! backward-compatible v1 decoding, and CRC32 corruption detection.
 
 use std::sync::Arc;
@@ -219,7 +219,7 @@ async fn already_zstd_warp_capsules_auto_bypass_dict_to_v1() -> Result<(), CoreE
         raw_capsules.push((CallsetId(10_500 + i), raw_bytes));
     }
 
-    // Already-Zstd .warp capsules bypass dictionary training cleanly and emit .blob v1.
+    // Already-Zstd .warp capsules get no dictionary and emit .blob v1.
     let mut zstd_builder = BlobPackBuilder::new(BlobPackId(10));
     for (cid, bytes) in &zstd_capsules {
         zstd_builder.append_capsule(*cid, bytes)?;

@@ -5,9 +5,14 @@
 //! usually share a haplotype and therefore the next allele. Carriers and hom-alt calls are known
 //! before the order bits are read, so only heterozygotes have to be resolved.
 
+mod dense;
+mod segments;
+
 use croaring::Bitmap;
 use warptile_core::CoreError;
 
+use self::dense::DenseScratch;
+pub(super) use self::segments::encode_order;
 use super::range_coder::{Decoder, Encoder, Prob};
 use crate::wire_ext::codec_err;
 
@@ -68,9 +73,22 @@ type Contexts = [[Prob; SCORES]; RARITIES];
 pub(super) enum Coder<'a> {
     Write(Encoder),
     Read(Decoder<'a>),
+    /// Notes each bit with its context, for an encoder that gets them later: the context in the
+    /// upper bits, the bit in the lowest.
+    Note(Vec<u8>),
 }
 
 impl Coder<'_> {
+    /// Writes `bit` with the context of `score`.
+    fn write(&mut self, contexts: &mut Contexts, rarity: usize, score: i8, bit: bool) {
+        if let Self::Note(notes) = self {
+            let context = rarity * SCORES + usize::try_from(4 + score).unwrap_or(0);
+            notes.push(u8::try_from(2 * context).unwrap_or(0) | u8::from(bit));
+        } else {
+            code_order(contexts, rarity, score, |prob| self.code(prob, bit));
+        }
+    }
+
     fn code(&mut self, prob: &mut Prob, bit: bool) -> bool {
         match self {
             Self::Write(enc) => {
@@ -78,6 +96,7 @@ impl Coder<'_> {
                 bit
             }
             Self::Read(dec) => dec.decode(prob),
+            Self::Note(_) => bit,
         }
     }
 }
@@ -108,6 +127,9 @@ pub(super) struct HaplotypeOrder {
     /// Per haplotype `1` if it carries the allele, `-1` if not, `0` while that is not known.
     known: Vec<i8>,
     contexts: Contexts,
+    /// Whether `rank` and `moves` belong to `sorted`.
+    has_ranks: bool,
+    dense: DenseScratch,
 }
 
 fn index(value: u32) -> usize {
@@ -190,7 +212,19 @@ impl HaplotypeOrder {
             alleles: vec![0; words],
             known: vec![-1; index(both)],
             contexts: [[Prob::EVEN; SCORES]; RARITIES],
+            has_ranks: true,
+            dense: DenseScratch::default(),
         })
+    }
+
+    /// Starts with the haplotypes in the order `sorted`.
+    fn start_with(&mut self, sorted: Vec<u32>) {
+        self.sorted = sorted;
+        for (rank, &hap) in (0_u32..).zip(&self.sorted) {
+            if let Some(slot) = self.rank.get_mut(index(hap)) {
+                *slot = (rank, 0);
+            }
+        }
     }
 
     /// Codes the order bit of every phased heterozygote of `site`. When writing, `first` holds the
@@ -206,21 +240,28 @@ impl HaplotypeOrder {
         if site.phased_het.is_empty() && !ordering {
             return;
         }
+        let rarity = rarity(count);
+        let writing = !matches!(coder, Coder::Read(_));
+        if writing && ordering && self.is_dense(count) {
+            return self.write_dense(site, first, rarity, coder);
+        }
         self.load(site);
         if !site.phased_het.is_empty() {
-            let rarity = rarity(count);
-            let writing = matches!(coder, Coder::Write(_));
             let known = std::mem::take(first);
             let mut known = known.into_iter().peekable();
             for_each_below(site.phased_het, self.subjects, |subject| {
                 let score = self.score(subject) - self.score(self.subjects + subject);
                 let is_first = known.next_if(|s| u32::from(*s) == subject).is_some();
-                let is_first = code_order(&mut self.contexts, rarity, score, |prob| {
-                    coder.code(prob, is_first)
-                });
-                if is_first && !writing {
-                    first.extend(u16::try_from(subject).ok());
-                }
+                let is_first = if writing {
+                    coder.write(&mut self.contexts, rarity, score, is_first);
+                    is_first
+                } else {
+                    let is_first = code_order(&mut self.contexts, rarity, score, |prob| {
+                        coder.code(prob, false)
+                    });
+                    first.extend(is_first.then(|| u16::try_from(subject).ok()).flatten());
+                    is_first
+                };
                 self.resolve(subject, is_first);
             });
         }
@@ -232,7 +273,8 @@ impl HaplotypeOrder {
     /// Alleles as far as the genotypes tell them. An unphased heterozygote counts as `0/1`.
     fn load(&mut self, site: &SiteCalls<'_>) {
         let subjects = self.subjects;
-        if site.carriers.cardinality().saturating_mul(4) > u64::from(subjects) {
+        let is_common = site.carriers.cardinality().saturating_mul(4) > u64::from(subjects);
+        if is_common || !self.has_ranks {
             self.update_all_ranks();
         } else if !self.moves.is_empty() {
             for_each_below(site.carriers, subjects, |s| self.update_ranks_of(s));
@@ -293,9 +335,10 @@ impl HaplotypeOrder {
     }
 
     fn update_all_ranks(&mut self) {
-        if self.moves.is_empty() {
+        if self.moves.is_empty() && self.has_ranks {
             return;
         }
+        self.has_ranks = true;
         for (rank, &hap) in (0_u32..).zip(&self.sorted) {
             if let Some(slot) = self.rank.get_mut(index(hap)) {
                 *slot = (rank, 0);

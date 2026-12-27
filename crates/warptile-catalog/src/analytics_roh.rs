@@ -261,7 +261,7 @@ impl WarptileEngine {
             return Ok(Vec::new());
         }
 
-        let index = SubjectIndex::new([subject].into())?;
+        let index = SubjectIndex::new(vec![subject])?;
         let ctx = self.query_context();
         let request = RegionRequest {
             contig,

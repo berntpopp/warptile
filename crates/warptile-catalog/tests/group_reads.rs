@@ -92,6 +92,7 @@ fn ask(engine: &WarptileEngine, few: GroupVerdict) -> AlleleGroupCounts {
             AlleleGenotype::FewReads { share: true } => few,
             _ => GroupVerdict::Fails,
         }),
+        alleles: false,
     };
     let uid = make_snv_uid(CHR1, POS, b"G");
     let known = KnownReads {

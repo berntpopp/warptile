@@ -3,7 +3,7 @@
 Nothing here comes from the code of Warptile. Decisions that the specification leaves open are marked
 with `READING` and are listed by `oracle.py --readings`.
 """
-import bisect, os
+import bisect, copy, os
 from fractions import Fraction
 
 IMPACTS = ["MODIFIER", "LOW", "MODERATE", "HIGH"]
@@ -237,7 +237,7 @@ class Cohort:
             for name in self.samples:
                 own = (self.call_of(allele, name, t) for t in TECHNOLOGIES if t in self.technologies)
                 allele.resolved[name] = next((c for c in own if c.called), NO_CALL)
-            allele.stats = self._statistics(allele)
+            allele.stats = self.statistics(allele, [(name, allele.resolved[name]) for name in self.samples])
 
     def call_of(self, allele, name, technology):
         """Call of a person by one technology, whose file may list only other alleles at the position."""
@@ -250,8 +250,33 @@ class Cohort:
                 best = Call(0, call.own + call.other, call.star, call.unknown, listed=None)
         return best
 
-    def _statistics(self, allele):
-        calls = [(name, allele.resolved[name]) for name in self.samples]
+    def without(self, holds):
+        """The cohort in which a person has no genotype of a technology at a position if `holds` is false for
+        an allele that the person carries there."""
+        out, copies = copy.copy(self), {}
+        rejected = {(place, name) for place, listed in self.places.items() for calls in listed
+                    for name, call in calls.items() if call.own and not holds(call)}
+        out.places = {}
+        for place, listed in self.places.items():
+            own = [{n: NO_CALL if (place, n) in rejected else c for n, c in calls.items()} for calls in listed]
+            out.places[place] = own
+            copies.update((id(before), after) for before, after in zip(listed, own))
+        out.alleles = {}
+        for key, allele in self.alleles.items():
+            changed = out.alleles[key] = copy.copy(allele)
+            changed.calls = {t: copies[id(calls)] for t, calls in allele.calls.items()}
+            changed.resolved = {}
+            for name in self.samples:
+                # The first technology with a genotype decides, also if its genotype is rejected.
+                first = (t for t in TECHNOLOGIES if t in self.technologies and self.call_of(allele, name, t).called)
+                technology = next(first, None)
+                changed.resolved[name] = NO_CALL if technology is None else out.call_of(changed, name, technology)
+            changed.stats = self.statistics(allele, list(changed.resolved.items()))
+        out.rejected = rejected
+        return out
+
+    def statistics(self, allele, calls):
+        """Numbers of an allele among samples, as pairs of a name and a call."""
         ac = sum(c.own for _, c in calls)
         an = sum(c.own + c.other for _, c in calls)
         test = [0, 0, 0]

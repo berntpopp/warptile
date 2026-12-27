@@ -319,7 +319,8 @@ else
   after_erasure() {
     # Nothing in between is shown: it is all there, or refused.
     if on reader "$1" query --mode summary --contig chr1 --out "$work/during" >"$work/out" 2>&1; then
-      cmp "$work/during" "$work/with.tsv" || cmp "$work/during" "$work/without.tsv"
+      cmp -s "$work/during" "$work/with.tsv" || cmp "$work/during" "$work/without.tsv" ||
+        fail "a read during an erasure showed something in between"
     else
       grep -q "erasure" "$work/out" || fail "a read said: $(cat "$work/out")"
     fi

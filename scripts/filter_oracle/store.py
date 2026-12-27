@@ -24,6 +24,7 @@ def command(action, store, **o):
         "regions": lambda: ["regions", "--add", f"{o['name']}={o['bed']}"],
         "fields": lambda: ["fields", "--stats", "--json"],
         "callsets": lambda: ["callsets"],
+        "gwas": lambda: ["gwas", "--out", o["out"]] + o["options"],
         "where": lambda: ["query", "--annotation", "default", "--where", o["expression"], "--out", o["out"]]
         + [a for text in o["groups"] for a in ("--group", text)]
         + [a for text in o["definitions"] for a in ("--define", text)]

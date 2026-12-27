@@ -275,14 +275,21 @@ impl RareSiteEntry {
         if plane.iter().all(|&byte| byte == 0) {
             return CarrierSubset::Some(Vec::new());
         }
+        // Usually all are in the set, which is told from whole bytes.
+        let (whole, last) = self.carriers.as_chunks::<8>();
+        let is_full = |byte: Option<&u8>, len: usize| {
+            byte.is_some_and(|byte| usize::try_from(byte.trailing_ones()).is_ok_and(|n| n >= len))
+        };
+        let full = plane.iter().take(whole.len()).all(|&byte| byte == u8::MAX);
+        if full
+            && plane.len() >= whole.len()
+            && (last.is_empty() || is_full(plane.get(whole.len()), last.len()))
+        {
+            return CarrierSubset::All;
+        }
         let ranked = self.carriers.iter().enumerate();
         let set = ranked.filter(|&(rank, _)| get_bit(plane, rank));
-        let ids: Vec<u16> = set.map(|(_, &id)| id).collect();
-        if ids.len() == self.carriers.len() {
-            CarrierSubset::All
-        } else {
-            CarrierSubset::Some(ids)
-        }
+        CarrierSubset::Some(set.map(|(_, &id)| id).collect())
     }
 
     /// Returns `k_stripe`.
