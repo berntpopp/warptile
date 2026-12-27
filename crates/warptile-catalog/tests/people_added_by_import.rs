@@ -14,7 +14,6 @@ use std::path::Path;
 
 use durability::{CHR1, open, sub, subj};
 use tempfile::TempDir;
-use warptile_catalog::facts::derive_callset_facts;
 use warptile_catalog::{
     CallsetSubmission, CompactionOptions, RegionSiteSummary, SiteCounts, WarptileEngine,
     allele_list_digest,
@@ -28,24 +27,7 @@ const SNV: VariantClass = VariantClass::Snv;
 const FORCE: CompactionOptions = CompactionOptions { force: true };
 
 async fn import(e: &mut WarptileEngine, callsets: Vec<CallsetSubmission>) {
-    let mut chunks = std::collections::BTreeMap::new();
-    for sub in &callsets {
-        let stripe = sub.subject.stripe_id().unwrap();
-        for (window, fact) in derive_callset_facts(sub, 1).unwrap() {
-            let facts: &mut Vec<_> = chunks.entry((stripe, window)).or_default();
-            facts.push(fact);
-        }
-    }
-    let meta = callsets
-        .iter()
-        .map(|s| (s.callset_id, s.subject, s.modality, s.partition, None));
-    let meta: Vec<_> = meta.collect();
-    let capsules = callsets
-        .iter()
-        .map(|s| (s.callset_id, s.subject, s.capsule_bytes.clone()));
-    e.ingest_bulk_window_stream(meta, SexKaryotype::XX, [chunks], capsules)
-        .await
-        .unwrap();
+    durability::import(e, &callsets).await.unwrap();
 }
 
 /// Two people in each of the stripes 0 and 1 with a summary, then one more in stripe 0 and the

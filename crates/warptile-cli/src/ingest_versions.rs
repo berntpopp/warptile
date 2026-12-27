@@ -303,7 +303,7 @@ async fn plan_switch(
     let sites = callsets.take_sites();
     let in_file: BTreeSet<_> = sites.iter().map(|s| s.allele_uid).collect();
     let mut added = in_file.clone();
-    for listed in meta.listed_among(&in_file) {
+    for listed in meta.listed_among(&in_file)? {
         added.remove(&listed);
     }
     erasure.switch = Some(Switch {
@@ -357,13 +357,14 @@ async fn plan_tiles(
     };
     let current = new.iter().filter(|p| !kept(p));
     let current: Vec<&PlannedCallset> = current.collect();
-    let erasure = (!current.is_empty()).then(|| {
+    let plan = || {
         let targets: Vec<CallsetId> = current.iter().map(|p| p.callset).collect();
         let sites = in_file.clone();
-        let mut erasure = plan_index_change(engine, meta, &targets, &former, &aside, sites);
+        let mut erasure = plan_index_change(engine, meta, &targets, &former, &aside, sites)?;
         erasure.subjects.extend(current.iter().map(|p| p.subject));
-        erasure
-    });
+        Ok::<_, CoreError>(erasure)
+    };
+    let erasure = (!current.is_empty()).then(plan).transpose()?;
     Ok((
         erasure,
         TilesPlan {

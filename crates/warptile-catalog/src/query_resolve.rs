@@ -3,15 +3,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use croaring::Bitmap;
 use warptile_core::{
-    AlleleUid, CallabilityBand, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot,
-    PrecedenceOrder, SubjectStripeId,
+    AlleleUid, COMMON_PLANE_THRESHOLD, CallabilityBand, CoreError, GlobalSubjectId, LocalSubjectId,
+    ModalitySlot, PrecedenceOrder, SubjectStripeId,
 };
-use warptile_stripe::{LocusSectionSlice, SitePlane, SitePosting, SuperTileView, dequantize_gq};
+use warptile_stripe::{
+    LocusSectionSlice, SitePlane, SitePosting, SuperTileView, TileView, dequantize_gq,
+};
 
+use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{CallFact, SlotKind};
 use crate::manifest::StripeStateRef;
 use crate::model::{LocusQueryResult, SomaticHit};
@@ -369,37 +373,63 @@ impl QueryContext<'_> {
         let Some(vector) = self.vectors.get(&stripe) else {
             return Ok(());
         };
+        let has_listed = out.materialize;
+        let read = |tile: &StripeStateRef| self.tile_locus(locus, stripe, tile, has_listed);
+        let mut found = sref.of_each_tile(&read)?;
+        if found.len() > 1 && has_listed && !sref.may_have_aux() {
+            drop_common_bins(&mut found);
+        }
+        // Parts have different people, so their counts add up.
+        for tile in &found {
+            out.resolution.somatic.extend_from_slice(&tile.somatic);
+            self.collect_tile(locus, order, vector, tile, out);
+        }
+        Ok(())
+    }
+
+    /// Reads what a tile without parts has at `locus`.
+    fn tile_locus(
+        &self,
+        locus: Locus,
+        stripe: SubjectStripeId,
+        sref: &StripeStateRef,
+        materialize: bool,
+    ) -> Result<TileLocus, CoreError> {
         let band0 = self.policy.min_ref_band == CallabilityBand::Band0Uncallable;
         let need_aux =
-            sref.aux_column_key.is_some() && (out.materialize || band0 || sref.needs_aux_for_an());
-        let mut aux = None;
-        let mut fetched = None;
-        let mut view: Option<SuperTileView<Bytes>> = None;
+            sref.aux_column_key.is_some() && (materialize || band0 || sref.needs_aux_for_an());
+        let mut out = TileLocus::default();
         if need_aux {
-            let cached = self.tile_cache.get_or_load_tile(sref)?;
-            view = Some(cached.view);
-            aux = cached.aux;
-        } else {
-            fetched = self.fetch_locus_slices_partial(locus, stripe, sref)?;
-            if fetched.is_none() {
-                view = Some(self.tile_cache.get_or_load_view(sref)?);
-            }
+            out.aux = self.tile_cache.get_or_load_tile(sref)?.aux;
+        } else if let Some(found) = self.fetch_locus_slices_partial(locus, stripe, sref)? {
+            (out.slices, out.target) = (found.slices, found.target_idx);
+            return Ok(out);
         }
-        let (slices, target) = if let Some(view) = &view {
-            if let Some(uid) = locus.allele {
-                collect_cold_somatic(
-                    stripe,
-                    uid,
-                    view,
-                    aux.as_deref(),
-                    vector,
-                    &mut out.resolution.somatic,
-                )?;
-            }
-            self.decode_locus_slices(locus, stripe, view)?
-        } else {
-            fetched.map_or_else(|| (Vec::new(), None), |f| (f.slices, f.target_idx))
-        };
+        let view = self.tile_cache.get_or_load_part(sref)?;
+        (out.slices, out.target) = self.decode_locus_slices(locus, stripe, &view)?;
+        if let (Some(uid), Some(vector)) = (locus.allele, self.vectors.get(&stripe)) {
+            let (view, aux) = (TileView::from(view), out.aux.as_deref());
+            collect_cold_somatic(stripe, uid, &view, aux, vector, &mut out.somatic)?;
+        }
+        Ok(out)
+    }
+
+    fn collect_tile(
+        &self,
+        locus: Locus,
+        order: PrecedenceOrder,
+        vector: &StripeMvccVector,
+        tile: &TileLocus,
+        out: &mut LocusCollector,
+    ) {
+        let stripe = vector.stripe;
+        let band0 = self.policy.min_ref_band == CallabilityBand::Band0Uncallable;
+        let TileLocus {
+            slices,
+            target,
+            aux,
+            ..
+        } = tile;
         let mut present: Vec<(ModalitySlot, Bitmap, &LocusSectionSlice)> = Vec::new();
         for modality in order.0 {
             if let Some((_, slice)) = slices.iter().find(|(m, _)| *m == modality) {
@@ -408,7 +438,7 @@ impl QueryContext<'_> {
         }
         let words = present.iter().map(|(_, a, _)| words_for(a)).max();
         let Some(words) = words.filter(|&w| w > 0) else {
-            return Ok(());
+            return;
         };
         let mut evidence = Vec::with_capacity(present.len());
         let mut planes = Vec::with_capacity(present.len());
@@ -426,7 +456,7 @@ impl QueryContext<'_> {
             if let Some(own) = slice
                 .own_calls
                 .iter()
-                .find(|o| Some(o.allele_idx) == target)
+                .find(|o| Some(o.allele_idx) == *target)
             {
                 ev.apply_own_calls(Some(own), None, &[]);
             }
@@ -447,7 +477,6 @@ impl QueryContext<'_> {
             aux: aux.as_deref(),
         }
         .collect(out);
-        Ok(())
     }
 
     fn decode_locus_slices(
@@ -478,6 +507,38 @@ impl QueryContext<'_> {
             }
         }
         Ok((slices, target))
+    }
+}
+
+/// What one tile has at a locus.
+#[derive(Default)]
+struct TileLocus {
+    slices: LocusSlices,
+    /// Tile index of the queried allele.
+    target: Option<u32>,
+    aux: Option<Arc<TileAuxData>>,
+    somatic: Vec<SomaticHit>,
+}
+
+/// Drops the qualities of the queried allele where one tile would not have any, because the allele
+/// has many carriers in all parts together.
+fn drop_common_bins(parts: &mut [TileLocus]) {
+    let mut carriers: BTreeMap<ModalitySlot, u64> = BTreeMap::new();
+    for part in &*parts {
+        for (modality, slice) in &part.slices {
+            let site = part.target.and_then(|idx| slice.site(idx));
+            let count = site.map_or(0, |s| s.carriers.cardinality());
+            let sum = carriers.entry(*modality).or_default();
+            *sum = sum.saturating_add(count);
+        }
+    }
+    for part in parts {
+        for (modality, slice) in &mut part.slices {
+            let count = carriers.get(modality).copied().unwrap_or(0);
+            if count >= u64::from(COMMON_PLANE_THRESHOLD) {
+                slice.sites.iter_mut().for_each(|(_, s)| s.gq_bins.clear());
+            }
+        }
     }
 }
 

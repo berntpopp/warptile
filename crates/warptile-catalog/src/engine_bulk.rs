@@ -536,6 +536,7 @@ fn build_tile_state_ref(
         byte_len,
         aux_needed_for_an,
         window_summary: None,
+        parts: Vec::new(),
     })
 }
 

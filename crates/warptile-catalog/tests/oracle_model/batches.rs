@@ -21,7 +21,12 @@ pub enum Step {
     Other(Op),
 }
 
-pub fn arb_step(people: Vec<usize>, others: Vec<usize>) -> impl Strategy<Value = Step> {
+/// `batches` of five steps are imports on average.
+pub fn arb_step(
+    batches: u32,
+    people: Vec<usize>,
+    others: Vec<usize>,
+) -> impl Strategy<Value = Step> {
     // Most people come with their first data, as in an import.
     let callset = (
         prop::sample::select(people),
@@ -30,8 +35,8 @@ pub fn arb_step(people: Vec<usize>, others: Vec<usize>) -> impl Strategy<Value =
     );
     let batch = (prop::collection::vec(callset, 1..=3), arb_karyotype());
     prop_oneof![
-        4 => batch.prop_map(|(callsets, karyotype)| Step::Batch(callsets, karyotype)),
-        1 => arb_people_op(others).prop_map(Step::Other),
+        batches => batch.prop_map(|(callsets, karyotype)| Step::Batch(callsets, karyotype)),
+        5 - batches => arb_people_op(others).prop_map(Step::Other),
     ]
 }
 

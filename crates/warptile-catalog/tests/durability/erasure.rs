@@ -1,6 +1,8 @@
 //! Proof that no stored object holds a shredded subject's data. `.blob` slots, `.wal` segments, and
 //! `.wtl` tiles are decoded before they are searched; every other object is searched as stored.
 
+use std::io::Read as _;
+
 use warptile_catalog::memwal::decode_segment;
 use warptile_catalog::{BlobPackReader, WalRecord};
 use warptile_core::{GlobalSubjectId, PackSlot};
@@ -14,9 +16,31 @@ fn has_suffix(key: &str, suffix: &str) -> bool {
     key.ends_with(suffix)
 }
 
-/// An object as stored, and the capsules of a `.blob`.
+/// The object with every `zstd` frame decompressed: compressed bytes say nothing, and may look like a
+/// short text by chance.
+fn plain(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(byte) = rest.first() {
+        if rest.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            let mut frame = zstd::stream::read::Decoder::with_buffer(rest).unwrap();
+            frame = frame.single_frame();
+            let mut text = Vec::new();
+            if frame.read_to_end(&mut text).is_ok() {
+                out.extend(text);
+                rest = frame.finish();
+                continue;
+            }
+        }
+        out.push(*byte);
+        rest = &rest[1..];
+    }
+    out
+}
+
+/// An object, and the capsules of a `.blob`.
 fn bodies(name: &str, raw: &[u8]) -> Vec<Vec<u8>> {
-    let mut bodies = vec![raw.to_vec()];
+    let mut bodies = vec![plain(raw)];
     if has_suffix(name, ".blob") {
         let reader = BlobPackReader::open(raw).unwrap();
         for slot in 0..reader.entries().len() {

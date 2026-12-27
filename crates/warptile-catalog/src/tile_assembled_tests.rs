@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
 
 use bytes::Bytes;
 use std::collections::BTreeSet;
@@ -7,7 +7,7 @@ use warptile_core::{
     AllelePayload, CallabilityBand, ContigId, CoordSystemDigest, GlobalSubjectId, LocalSubjectId,
     LocusAnchor, LogHeteroplasmy, LogMicroVaf, ModalitySlot, WindowId,
 };
-use warptile_stripe::SuperTileView;
+use warptile_stripe::{SuperTileView, TileAllele};
 
 use super::*;
 use crate::compactor::compact_window_direct_facts;
@@ -229,7 +229,9 @@ fn cached(tile: &EncodedStripeTile) -> CachedSuperTile {
     let aux = tile.aux_col_bytes.as_ref();
     let aux = aux.map(|raw| Arc::new(TileAuxData::decode_from_detached_column(raw).unwrap()));
     CachedSuperTile {
-        view: SuperTileView::open(Bytes::from(tile.wtl_bytes.clone())).unwrap(),
+        view: SuperTileView::open(Bytes::from(tile.wtl_bytes.clone()))
+            .unwrap()
+            .into(),
         aux,
     }
 }
@@ -317,4 +319,74 @@ fn tiles_with_hidden_people_are_built_again() {
     vector.activate(LocalSubjectId(12), ModalitySlot::SrsWgs);
     vector.tombstone(LocalSubjectId(13));
     assert!(!usable(&vector));
+}
+
+/// Three parts viewed as one are the tile that has all their people.
+#[test]
+fn parts_look_like_their_union() {
+    let mut random = Random(5);
+    let opts = TileBuildOptions {
+        compute_planes: false,
+        skip_aux: false,
+    };
+    for round in 0..6 {
+        let mut part = |third: u16| {
+            let people: Vec<u16> = (0..PEOPLE).filter(|id| id % 3 == third).collect();
+            let form = if round % 2 == 0 {
+                Form::Runs
+            } else {
+                Form::Bands
+            };
+            let part = u32::from(third) + 2;
+            let facts = facts_of(&mut random, &people, form, |n| round < 2 || n % part != 0);
+            encoded(&facts, opts)
+        };
+        let parts = [part(0), part(1), part(2)];
+        let union = parts.iter().rev().map(|p| {
+            let stored = AssembledTile::of_stored(cached(p), &everybody(), true);
+            stored.unwrap().unwrap()
+        });
+        let union = union.reduce(|later, part| part.unite(later).unwrap());
+        let union = cached(&union.unwrap().encode(3).unwrap());
+
+        let views = parts.iter().map(|p| cached(p).view.parts()[0].clone());
+        let view = TileView::of_parts(views.collect()).unwrap();
+        let aux = parts.iter().map(|p| cached(p).aux.unwrap());
+        let aux = aux.map(Arc::unwrap_or_clone).collect();
+        let aux = unite_aux(STRIPE, &view, aux).unwrap();
+        assert!(Some(&aux) == union.aux.as_deref(), "round {round}");
+        assert_eq!(view.window(), union.view.window());
+        assert_eq!(view.has_somatic(), union.view.has_somatic());
+        assert_eq!(view.allele_count(), union.view.allele_count());
+        let sorted = |v: &TileView, start: u32, end: u32| {
+            let mut found = v.alleles_in_range(start, end).unwrap();
+            found.sort_unstable_by_key(|(_, allele)| allele.uid);
+            found
+        };
+        let uids = |found: &[(u32, TileAllele)]| -> Vec<AlleleUid> {
+            found.iter().map(|(_, allele)| allele.uid).collect()
+        };
+        let all = sorted(&view, 0, u32::MAX);
+        let expected = sorted(&union.view, 0, u32::MAX);
+        assert_eq!(uids(&all), uids(&expected));
+        for (idx, allele) in &all {
+            assert_eq!(view.allele(*idx).unwrap(), Some(*allele));
+            assert_eq!(view.allele_index(&allele.uid), Some(*idx));
+            let pos = allele.pos_0based;
+            let here = view.alleles_at_pos(pos).unwrap();
+            assert_eq!(here, view.alleles_in_range(pos, pos + 1).unwrap());
+            assert!(here.contains(&(*idx, *allele)));
+        }
+        let sections = union.view.section_directory().unwrap();
+        assert_eq!(view.section_directory().unwrap(), sections);
+        for key in sections {
+            let section = view.decode_section(key.stripe, key.modality).unwrap();
+            assert!(section.is_some());
+        }
+        // The alleles have other numbers, so the sections are compared by what they say.
+        let facts = |view, aux| extract_facts_from_tile_view(STRIPE, view, aux).unwrap();
+        let expected = facts(&union.view, union.aux.as_deref());
+        assert!(facts(&view, Some(&aux)) == expected, "round {round}");
+        assert_eq!(view.decode().unwrap(), union.view.decode().unwrap());
+    }
 }

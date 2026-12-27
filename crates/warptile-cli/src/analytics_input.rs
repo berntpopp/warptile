@@ -138,7 +138,7 @@ fn resolve_locus_allele(
     let as_written = (pos_0based, ref_bases.as_bytes(), alt_bases.as_bytes());
     for (p, r, a) in [as_written, (pos, reference.as_slice(), alt.as_slice())] {
         let hit = meta
-            .sites_at(contig, p)
+            .sites_at(contig, p)?
             .iter()
             .find(|s| s.ref_bases.eq_ignore_ascii_case(r) && s.alt_bases.eq_ignore_ascii_case(a));
         if let Some(site) = hit {

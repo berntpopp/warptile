@@ -287,9 +287,25 @@ impl WarptileEngine {
         covariates: Option<&GwasCovariates>,
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError> {
+        self.case_control_plan_with(phenotypes, covariates, &[], modality)
+    }
+
+    /// [`Self::case_control_plan`] with one more covariate for each trait, such as
+    /// [`LocoPrediction::without`](crate::LocoPrediction::without). Its missing values count as 0.
+    ///
+    /// # Errors
+    /// Same as [`Self::case_control_plan`].
+    pub fn case_control_plan_with(
+        &self,
+        phenotypes: &[Vec<Option<f64>>],
+        covariates: Option<&GwasCovariates>,
+        own: &[Vec<Option<f64>>],
+        modality: Option<ModalitySlot>,
+    ) -> Result<GwasPlan, CoreError> {
         let index = SubjectIndex::live(self, modality)?;
         let kind = TraitKind::CaseControl;
-        let model = CaseControlModel::new(kind, phenotypes, covariates, index.subjects.len())?;
+        let n = index.subjects.len();
+        let model = CaseControlModel::new(kind, phenotypes, covariates, own, n)?;
         Ok(GwasPlan {
             index,
             modality,
@@ -310,7 +326,8 @@ impl WarptileEngine {
     ) -> Result<GwasPlan, CoreError> {
         let index = SubjectIndex::live(self, modality)?;
         let kind = TraitKind::Quantitative;
-        let model = CaseControlModel::new(kind, phenotypes, covariates, index.subjects.len())?;
+        let n = index.subjects.len();
+        let model = CaseControlModel::new(kind, phenotypes, covariates, &[], n)?;
         Ok(GwasPlan {
             index,
             modality,

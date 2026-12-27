@@ -1,6 +1,6 @@
 //! Removal of alleles and samples from the metadata files, see [`crate::erasure`].
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
 
 use warptile_catalog::{CallsetStatus, WarptileEngine};
@@ -13,11 +13,10 @@ use crate::store_lock::sync_dir;
 use crate::store_meta::StoreMeta;
 
 /// Those of `alleles` that no live callset carries.
-fn without_carrier<'a>(
+fn without_carrier(
     engine: &WarptileEngine,
-    alleles: impl Iterator<Item = &'a AlleleUid>,
+    alleles: Vec<AlleleUid>,
 ) -> Result<BTreeSet<AlleleUid>, CoreError> {
-    let alleles: Vec<AlleleUid> = alleles.copied().collect();
     let live = engine.alleles_with_live_calls(&alleles, None)?;
     Ok(alleles.into_iter().filter(|a| !live.contains(a)).collect())
 }
@@ -32,23 +31,22 @@ impl StoreMeta {
     pub async fn prune_alleles(
         &mut self,
         engine: &WarptileEngine,
-        alleles: &HashSet<AlleleUid>,
+        alleles: &BTreeSet<AlleleUid>,
         sites: Vec<CohortVariantSite>,
     ) -> Result<BTreeSet<AlleleUid>, CoreError> {
-        let listed = self.sites.iter().map(|site| &site.allele_uid);
         let mut gone: BTreeSet<AlleleUid> = if engine.partitions().counts().active_callsets == 0 {
-            listed.copied().collect()
+            self.every_listed()?
         } else {
-            without_carrier(engine, listed.filter(|uid| alleles.contains(uid)))?
+            without_carrier(engine, self.listed_among(alleles)?)?
         };
         gone.extend(without_carrier(
             engine,
-            sites.iter().map(|s| &s.allele_uid),
+            sites.iter().map(|s| s.allele_uid).collect(),
         )?);
         if gone.is_empty() {
             return Ok(gone);
         }
-        let mut dropped = self.unlist(&gone);
+        let mut dropped = self.unlist(&gone)?;
         dropped.extend(sites.into_iter().filter(|s| gone.contains(&s.allele_uid)));
         for lists in [self.site_lists(), self.name_lists()] {
             lists.erase_alleles(engine, &dropped).await?;
@@ -58,28 +56,18 @@ impl StoreMeta {
         Ok(gone)
     }
 
-    /// Removes the alleles `gone` from the site index and returns their sites.
-    fn unlist(&mut self, gone: &BTreeSet<AlleleUid>) -> Vec<CohortVariantSite> {
-        let (dropped, kept) = std::mem::take(&mut self.sites)
-            .into_iter()
-            .partition(|site| gone.contains(&site.allele_uid));
-        self.sites = kept;
-        dropped
-    }
-
-    /// Removes the listed alleles that `candidate` accepts and no live callset carries from the site
+    /// Removes those of `candidates` that are listed and that no live callset carries from the site
     /// index only, because a callset that was set aside may have them. Returns their number.
     ///
     /// # Errors
-    /// Returns tile storage or decoding errors.
+    /// Returns read, storage or decoding errors.
     pub fn unlist_uncarried(
         &mut self,
         engine: &WarptileEngine,
-        candidate: impl Fn(&AlleleUid) -> bool,
+        candidates: &BTreeSet<AlleleUid>,
     ) -> Result<usize, CoreError> {
-        let listed = self.sites.iter().map(|site| &site.allele_uid);
-        let gone = without_carrier(engine, listed.filter(|uid| candidate(uid)))?;
-        Ok(self.unlist(&gone).len())
+        let gone = without_carrier(engine, self.listed_among(candidates)?)?;
+        Ok(self.unlist(&gone)?.len())
     }
 
     /// Forgets the subjects among `candidates` of whom no callset is stored any more.

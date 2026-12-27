@@ -139,9 +139,11 @@ impl CaseControlModel {
         kind: TraitKind,
         phenotypes: &[Vec<Option<f64>>],
         covariates: Option<&GwasCovariates>,
+        own: &[Vec<Option<f64>>],
         n_subjects: usize,
     ) -> Result<Self, CoreError> {
-        let (traits, constant_covariates) = fit_traits(kind, phenotypes, covariates, n_subjects)?;
+        let (traits, constant_covariates) =
+            fit_traits(kind, phenotypes, covariates, own, n_subjects)?;
         Ok(Self {
             traits,
             batches: Vec::new(),
@@ -168,7 +170,8 @@ impl CaseControlModel {
     }
 }
 
-/// Fits the covariates of every trait. Returns the names of those that are constant, too.
+/// Fits the covariates of every trait. Returns the names of those that are constant, too. `own` can
+/// have a further covariate for each trait, whose missing values count as 0.
 ///
 /// # Errors
 /// Same as [`CaseControlModel::new`].
@@ -176,6 +179,7 @@ pub(crate) fn fit_traits(
     kind: TraitKind,
     phenotypes: &[Vec<Option<f64>>],
     covariates: Option<&GwasCovariates>,
+    own: &[Vec<Option<f64>>],
     n_subjects: usize,
 ) -> Result<(Vec<Trait>, Vec<Vec<String>>), CoreError> {
     let none = GwasCovariates::default();
@@ -187,9 +191,11 @@ pub(crate) fn fit_traits(
     let traits = traits
         .map(|(i, (y, constant))| {
             let columns = covariates.names.iter().zip(&covariates.columns);
+            let own = own.get(i).filter(|own| varies(own, y));
             let columns: Vec<&Vec<Option<f64>>> = columns
                 .filter(|(name, _)| !constant.contains(name))
                 .map(|(_, column)| column)
+                .chain(own)
                 .collect();
             Trait::new(kind, y, &covariates.columns, &columns).map_err(|problem| {
                 CoreError::Codec(format!("trait column {}: {problem}", i.saturating_add(1)))
@@ -197,6 +203,14 @@ pub(crate) fn fit_traits(
         })
         .collect::<Result<_, _>>()?;
     Ok((traits, constant_covariates))
+}
+
+/// Whether a covariate has two values among the subjects of a trait.
+fn varies(column: &[Option<f64>], y: &[Option<f64>]) -> bool {
+    let mut values = column.iter().zip(y).filter_map(|(x, y)| y.and(*x));
+    values
+        .next()
+        .is_some_and(|first| values.any(|x| (x - first).abs() > 0.0))
 }
 
 impl Trait {

@@ -290,7 +290,7 @@ async fn partial_get_range_matches_full_tile_oracle_and_saves_bandwidth() {
         .load_super_tile_view(win, SubjectStripeId(0))
         .unwrap()
         .unwrap();
-    assert!(full_view.header().flags & warptile_stripe::FLAG_SECTION_SUBTOC != 0);
+    assert!(full_view.parts()[0].header().flags & warptile_stripe::FLAG_SECTION_SUBTOC != 0);
     assert_eq!(ro_partial.cold_tile_fetches(), 0);
     assert_eq!(ro_partial.range_fetch_stats(), (0, 0));
 

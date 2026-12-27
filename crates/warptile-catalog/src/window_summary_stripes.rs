@@ -3,6 +3,7 @@
 //! A summary keeps one digest for the window and one per stripe. So a stripe that only gained
 //! people can be told from one in which anything else changed, and the digests of all others stay.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use croaring::Bitmap;
@@ -10,6 +11,7 @@ use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{ContigPloidyKind, CoreError, ModalitySlot, SubjectStripeId, WindowId};
 
 use crate::frame::{len_u64, sha256_bytes, to_usize};
+use crate::manifest::StripeStateRef;
 use crate::query::{QueryContext, StripeSubjectSets};
 use crate::query_bits::Bits;
 use crate::window_summary_inputs::{
@@ -29,7 +31,7 @@ pub(crate) struct StripeInputs {
 }
 
 /// Stripes whose tile was replaced by one that has the same data and that of new subjects, with the
-/// key of the tile before, if there was one.
+/// [`data_key`](StripeStateRef::data_key) of the tile before, if there was one.
 pub(crate) type TilesBefore = BTreeMap<SubjectStripeId, Option<String>>;
 
 /// The stripes of a summary compared with the store.
@@ -58,8 +60,10 @@ pub(crate) fn compare(
     let mut stored = stripes.iter().peekable();
     for stripe in ctx.stripes_in_window(window) {
         let tile = ctx.partitions.tile_stripe_ref(window, stripe);
-        let tile = tile.map(|t| t.object_key.as_str());
-        let tile = before.get(&stripe).map_or(tile, Option::as_deref);
+        let tile = match before.get(&stripe) {
+            Some(before) => before.as_deref().map(Cow::Borrowed),
+            None => tile.map(StripeStateRef::data_key),
+        };
         let Some(known) = stored.next_if(|s| s.subjects.stripe == stripe) else {
             if tile.is_some() {
                 return Ok(now);
@@ -73,7 +77,7 @@ pub(crate) fn compare(
         let Some(tile) = tile else {
             return Ok(now);
         };
-        let digest = stripe_digest(ctx, window, modalities, &known.subjects, tile)?;
+        let digest = stripe_digest(ctx, window, modalities, &known.subjects, &tile)?;
         let Some((digest, added)) = digest else {
             return Ok(now);
         };
@@ -89,7 +93,7 @@ pub(crate) fn compare(
     Ok(now)
 }
 
-/// [`StripeInputs::digest`] for `subjects` and the tile with the key `tile`, and the subjects with
+/// [`StripeInputs::digest`] for `subjects` and the tile whose data has the name `tile`, and the subjects with
 /// uncompacted data that are not among them. `None` if a summary cannot apply, see [`wal_digest`].
 ///
 /// # Errors

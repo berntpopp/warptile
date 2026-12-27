@@ -1,4 +1,4 @@
-# Compact Catalog Pages (`WKVP\x02`, manifest `WMNF\x04`)
+# Compact Catalog Pages (`WKVP\x02`, manifest `WMNF\x04` and `WMNF\x05`)
 
 Pages `cs/`, `subj/` and `pack/` of the [catalog](wtl-supertile-v1.md) have one record per callset,
 subject or capsule. Since manifest version 4 they hold columns instead of JSON. The other namespaces
@@ -50,10 +50,34 @@ A page per 256 packs. Varint number of packs; pack ids as `near(id before + 1)`;
 of all packs: callset as `near(callset before + 1)`, offset as `near(end of the slot before)` (0 at the
 start of a pack), length (varint), CRC32 (`u32`).
 
+## Index of the subjects (kind 4)
+
+`partitions.subjects` of the manifest maps `subject >> 16` to the key of a page (`cs/i{stripe:010}/...`)
+that says which callsets the subjects of the stripe have, in any status. A **run** is a sequence of
+subjects ascending by 1 whose callsets ascend by 1 and are in one page of callsets. Runs ascend by
+subject, then by callset; a subject with several callsets is in several runs.
+
+| Field | Coding |
+| --- | --- |
+| subject stripe | varint |
+| number of runs `n` | varint |
+| first subject | varint, minus that of the run before; at first minus `stripe << 16`; `n` times |
+| length | varint, `n` times |
+| first callset | `near(callset after the run before)`, 0 at first, `n` times |
+
+A page changes when a callset of its subjects is added, not when a status changes. If a manifest has
+callsets but no such page, there is no index; the next commit writes all of it.
+
+A command that concerns few people reads the page of the callsets that it asks for, by their id or by
+the index, and the last page for a new id. The counts of the manifest replace a look at the others.
+A page that cannot be read fails the command before it commits or removes anything.
+
 ## Versions
 
 - A manifest is written as `WMNF\x04` once the catalog has such a page. Older releases refuse it and
   say that a newer Warptile wrote it.
+- With an index of the subjects it is written as `WMNF\x05`, since a release that does not know the
+  index would leave it outdated.
 - Stores of older releases stay readable. They have callsets in `partitions.cs`, in JSON pages by
   `callset_id >> 10`. The next commit replaces all of these by compact pages and leaves `partitions.cs`
   empty. JSON pages of karyotypes and packs are replaced when their content changes; the magic of each
@@ -62,5 +86,5 @@ start of a pack), length (varint), CRC32 (`u32`).
 
 ## Memory
 
-An opened engine keeps runs, not callsets. Runs are shared between the committed and the staged state;
+An opened engine keeps runs, not callsets, and with an index only those of the pages it needed. Runs are shared between the committed and the staged state;
 a change copies the page it concerns. Reading pages takes time and memory in proportion to the runs.

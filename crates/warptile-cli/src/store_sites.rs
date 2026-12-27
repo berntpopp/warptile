@@ -1,5 +1,7 @@
-//! `alleles.wmeta` v3: the sites of a store in one independently readable block per `64 kb`
-//! window, so that a region needs neither the rest of the file nor its allele identifiers.
+//! The site index of a store: one independently readable block per `64 kb` window, so that a region
+//! needs neither the other sites nor its allele identifiers. The blocks are in files of the format
+//! below, which `alleles.wmeta` v4 lists, see [`mod@parts`]. Older releases have one such file, named
+//! `alleles.wmeta`, and layers of annotations and coverage have it as a section.
 //!
 //! Layout, integers little-endian (`MAGIC_ALLELES_WMETA_V3 = b"WMTA\x03\x00\x00\x00"`):
 //! - `magic[8] | directory_len(u32) | directory_crc32(u32) | directory | blocks`
@@ -10,13 +12,15 @@
 //!   [`allele_list_digest`] of the block's alleles; the payload is a v2 payload, see
 //!   [`crate::store_meta_v2`].
 
-mod merge;
+mod edit;
 mod packed;
+mod parts;
+mod region;
 
 use std::fs::File;
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use warptile_catalog::allele_list_digest;
@@ -25,14 +29,16 @@ use warptile_core::wire::{WireCursor, verify_crc32};
 use warptile_core::{AlleleUid, ContigId, CoreError, WindowId};
 use warptile_io::CohortVariantSite;
 
-pub use self::merge::merge;
-pub use self::packed::{RawBlock, pack_blocks};
+pub use self::edit::{edit, find};
+pub use self::packed::{PackedBlock, RawBlock, pack_blocks};
+pub use self::parts::{Changes, MAGIC_ALLELES_WMETA_V4, PARTS_DIR, write};
+pub use self::region::{RegionSites, SiteBatch, sites_of};
 use crate::store_meta_v2::{
     PendingSite, decode_alleles_wmeta_v2_payload, decode_v2_pending, encode_v2_payload,
     is_canonical_linear_uid, materialize_site,
 };
 
-/// Magic of `alleles.wmeta` v3.
+/// Magic of `alleles.wmeta` v3 and of the files that v4 lists.
 pub const MAGIC_ALLELES_WMETA_V3: [u8; 8] = *b"WMTA\x03\x00\x00\x00";
 
 const DIGEST_LEN: usize = 32;
@@ -41,6 +47,8 @@ const HEADER_LEN: usize = 16;
 /// Bytes between two blocks that are read with them.
 const LARGEST_GAP: u64 = 1 << 16;
 const MAX_BLOCK_BYTES: usize = 1 << 30;
+/// Windows whose blocks are in memory together while many are decoded.
+const WINDOWS_AT_ONCE: usize = 256;
 
 /// Window of a site.
 pub fn window_of(site: &CohortVariantSite) -> WindowId {
@@ -125,6 +133,19 @@ impl SiteBlock {
         &self.digest
     }
 
+    fn pack(self, window: WindowId) -> Result<PackedBlock<'static>, CoreError> {
+        if self.raw.len() > MAX_BLOCK_BYTES {
+            return Err(CoreError::IntegerOverflow {
+                context: "size of the data of one window",
+            });
+        }
+        packed::pack(&RawBlock {
+            window,
+            count: self.count,
+            raw: self.raw,
+        })
+    }
+
     fn payload(&self) -> &[u8] {
         self.raw.get(DIGEST_LEN..).unwrap_or_default()
     }
@@ -172,22 +193,45 @@ impl SiteBlock {
 /// Returns [`CoreError::Codec`] for unsorted sites or [`CoreError::IntegerOverflow`] if a window
 /// is too large.
 pub fn encode(sites: &[CohortVariantSite]) -> Result<Vec<u8>, CoreError> {
+    let blocks = per_window(sites, |window, sites| {
+        let block = SiteBlock::for_storage(sites)?;
+        Ok(RawBlock {
+            window,
+            count: block.count,
+            raw: block.raw,
+        })
+    })?;
+    pack_blocks(MAGIC_ALLELES_WMETA_V3, &blocks)
+}
+
+/// All windows of `sites`, which must be sorted, for [`write()`].
+///
+/// # Errors
+/// Same as [`encode`].
+pub fn all_windows(sites: &[CohortVariantSite]) -> Result<Changes, CoreError> {
+    let blocks = per_window(sites, |window, sites| {
+        Ok((window, Some(SiteBlock::for_storage(sites)?.pack(window)?)))
+    })?;
+    if !blocks.is_sorted_by(|a, b| a.0 < b.0) {
+        return Err(CoreError::Codec(
+            "alleles.wmeta sites must be sorted by position".to_owned(),
+        ));
+    }
+    Ok(blocks.into_iter().collect())
+}
+
+fn per_window<T: Send>(
+    sites: &[CohortVariantSite],
+    encode: impl Fn(WindowId, &[CohortVariantSite]) -> Result<T, CoreError> + Sync,
+) -> Result<Vec<T>, CoreError> {
     let windows: Vec<&[CohortVariantSite]> = sites
         .chunk_by(|a, b| window_of(a) == window_of(b))
         .collect();
-    let blocks: Vec<RawBlock> = windows
-        .par_iter()
-        .filter_map(|sites| sites.first().map(|first| (window_of(first), sites)))
-        .map(|(window, sites)| {
-            let block = SiteBlock::for_storage(sites)?;
-            Ok(RawBlock {
-                window,
-                count: block.count,
-                raw: block.raw,
-            })
-        })
-        .collect::<Result<_, CoreError>>()?;
-    pack_blocks(MAGIC_ALLELES_WMETA_V3, &blocks)
+    let windows = windows.par_iter();
+    let windows = windows.filter_map(|sites| sites.first().map(|s| (window_of(s), *sites)));
+    windows
+        .map(|(window, sites)| encode(window, sites))
+        .collect()
 }
 
 /// Splits a v3 file into its directory and its blocks.
@@ -290,29 +334,56 @@ fn decode_directory(bytes: &[u8], crc: u32) -> Result<Vec<SiteEntry>, CoreError>
     Ok(entries)
 }
 
-/// An open v3 file from which single windows are read.
+/// An open site index, or a section of blocks in another file, from which single windows are read.
 pub struct SiteFile {
-    file: File,
-    /// Ascending by window.
+    /// Ascending by window. Their blocks are numbered through all files.
     entries: Vec<SiteEntry>,
+    parts: Vec<SitePart>,
+}
+
+/// A file with blocks.
+struct SitePart {
+    /// `None` if it is opened for every read.
+    file: Option<File>,
+    path: PathBuf,
     /// Offset of the first block in the file.
     body: u64,
+    /// The blocks in it, numbered through all files.
+    packed: Range<u64>,
+    /// Their [`SiteFile::entries`].
+    entries: Range<usize>,
+    /// Entry in the list of files, unless this is the only one.
+    listed: Option<parts::PartRef>,
+}
+
+impl SitePart {
+    /// Reads the blocks at `range`.
+    fn read(&mut self, range: &Range<u64>) -> Result<Vec<u8>, CoreError> {
+        let mut opened = None;
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => opened.insert(self.reopen()?),
+        };
+        let mut bytes = Vec::new();
+        let start = range.start.saturating_sub(self.packed.start);
+        file.seek(SeekFrom::Start(self.body.saturating_add(start)))
+            .and_then(|_| {
+                file.take(range.end.saturating_sub(range.start))
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|e| storage_err(&self.path, &e))?;
+        Ok(bytes)
+    }
 }
 
 impl SiteFile {
-    /// Opens `path` and reads its directory; `None` if the file does not exist or has an older
-    /// format.
+    /// Opens the site index `path` and reads its directory; `None` if the file does not exist or
+    /// has a format older than v3.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] on I/O errors and checksum or decoding errors.
     pub fn open(path: &Path) -> Result<Option<Self>, CoreError> {
-        match File::open(path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            opened => {
-                let file = opened.map_err(|e| storage_err(path, &e))?;
-                Self::section(path, file, 0, MAGIC_ALLELES_WMETA_V3)
-            }
-        }
+        parts::open(path)
     }
 
     /// Reads the directory of what [`pack_blocks`] wrote at `offset` of `file`; `None` if there is
@@ -345,12 +416,20 @@ impl SiteFile {
             .take(u64::from(directory_len))
             .read_to_end(&mut directory)
             .map_err(io_err)?;
-        Ok(Some(Self {
-            entries: decode_directory(&directory, crc)?,
-            file,
+        let entries = decode_directory(&directory, crc)?;
+        let part = SitePart {
+            file: Some(file),
+            path: path.to_owned(),
             body: offset
                 .saturating_add(16)
                 .saturating_add(directory_len.into()),
+            packed: 0..entries.last().map_or(0, |e| e.packed.end),
+            entries: 0..entries.len(),
+            listed: None,
+        };
+        Ok(Some(Self {
+            entries,
+            parts: vec![part],
         }))
     }
 
@@ -393,30 +472,70 @@ impl SiteFile {
     /// # Errors
     /// Returns [`CoreError::Storage`] on I/O errors.
     pub fn read(&mut self, entries: &[SiteEntry]) -> Result<SiteBytes, CoreError> {
-        let mut ranges: Vec<Range<u64>> = Vec::new();
+        // Ranges with the end of the part that they are in.
+        let mut ranges: Vec<(Range<u64>, u64)> = Vec::new();
         for entry in entries {
             match ranges.last_mut() {
-                Some(last) if entry.packed.start <= last.end.saturating_add(LARGEST_GAP) => {
+                Some((last, end))
+                    if entry.packed.end <= *end
+                        && entry.packed.start <= last.end.saturating_add(LARGEST_GAP) =>
+                {
                     last.end = last.end.max(entry.packed.end);
                 }
-                _ => ranges.push(entry.packed.clone()),
+                _ => {
+                    let end = self.part_of(entry).map_or(0, |part| part.packed.end);
+                    ranges.push((entry.packed.clone(), end));
+                }
             }
         }
         let mut runs = Vec::with_capacity(ranges.len());
-        for Range { start, end } in ranges {
-            let mut bytes = Vec::new();
-            self.file
-                .seek(SeekFrom::Start(self.body.saturating_add(start)))
-                .and_then(|_| {
-                    self.file
-                        .by_ref()
-                        .take(end.saturating_sub(start))
-                        .read_to_end(&mut bytes)
-                })
-                .map_err(|e| storage_err(Path::new("alleles.wmeta"), &e))?;
-            runs.push((start, bytes));
+        for (range, end) in ranges {
+            let part = self.parts.partition_point(|part| part.packed.end < end);
+            if let Some(part) = self.parts.get_mut(part) {
+                runs.push((range.start, part.read(&range)?));
+            }
         }
         Ok(SiteBytes { runs })
+    }
+
+    fn part_of(&self, entry: &SiteEntry) -> Option<&SitePart> {
+        let at = self
+            .parts
+            .partition_point(|part| part.packed.end < entry.packed.end);
+        self.parts.get(at)
+    }
+
+    /// Every site.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on I/O errors, and checksum or decoding errors.
+    pub fn sites(&mut self) -> Result<Vec<CohortVariantSite>, CoreError> {
+        self.decode_all(SiteBlock::sites)
+    }
+
+    /// The identifiers of all alleles.
+    ///
+    /// # Errors
+    /// Same as [`Self::sites`].
+    pub fn alleles(&mut self) -> Result<Vec<AlleleUid>, CoreError> {
+        self.decode_all(SiteBlock::alleles)
+    }
+
+    fn decode_all<T: Send>(
+        &mut self,
+        decode: impl Fn(&SiteBlock) -> Result<Vec<T>, CoreError> + Sync,
+    ) -> Result<Vec<T>, CoreError> {
+        let mut out = Vec::with_capacity(self.entries.iter().map(SiteEntry::count).sum());
+        let entries = self.entries.clone();
+        for entries in entries.chunks(WINDOWS_AT_ONCE) {
+            let bytes = self.read(entries)?;
+            let decoded: Vec<Vec<T>> = entries
+                .par_iter()
+                .map(|entry| decode(&bytes.unpack(entry)?))
+                .collect::<Result<_, CoreError>>()?;
+            out.extend(decoded.into_iter().flatten());
+        }
+        Ok(out)
     }
 }
 
@@ -444,157 +563,30 @@ impl SiteBytes {
     /// # Errors
     /// Returns checksum or decompression errors.
     pub fn unpack_raw(&self, entry: &SiteEntry) -> Result<Vec<u8>, CoreError> {
+        let (start, bytes) = self.run_of(entry);
+        entry.unpack_raw(bytes, start)
+    }
+
+    fn run_of(&self, entry: &SiteEntry) -> (u64, &[u8]) {
         let after = self
             .runs
             .partition_point(|(start, _)| *start <= entry.packed.start);
         let run = after.checked_sub(1).and_then(|i| self.runs.get(i));
-        let (start, bytes) = run.map_or((0, &[][..]), |(start, bytes)| (*start, bytes));
-        entry.unpack_raw(bytes, start)
-    }
-}
-
-/// Part of `sites`, which must be sorted, in `window`.
-pub fn sites_of(sites: &[CohortVariantSite], window: WindowId) -> &[CohortVariantSite] {
-    let lo = sites.partition_point(|s| window_of(s) < window);
-    let hi = sites.partition_point(|s| window_of(s) <= window);
-    sites.get(lo..hi).unwrap_or_default()
-}
-
-/// The sites of a store, read window by window.
-pub enum RegionSites<'a> {
-    /// Read on demand.
-    File(SiteFile),
-    /// All sites, sorted.
-    Loaded(&'a [CohortVariantSite]),
-}
-
-/// Sites of a run of windows, see [`RegionSites::read`].
-pub enum SiteBatch<'a> {
-    /// Compressed blocks and their entries, ascending by window.
-    Packed(SiteBytes, Vec<SiteEntry>),
-    /// All sites, sorted.
-    Loaded(&'a [CohortVariantSite]),
-}
-
-impl<'a> RegionSites<'a> {
-    /// All windows that hold sites, ascending.
-    pub fn all_windows(&self) -> Vec<WindowId> {
-        match self {
-            Self::File(file) => file.entries.iter().map(|e| e.window).collect(),
-            Self::Loaded(sites) => {
-                let mut windows: Vec<WindowId> = sites.iter().map(window_of).collect();
-                windows.dedup();
-                windows
-            }
-        }
+        run.map_or((0, &[][..]), |(start, bytes)| (*start, bytes))
     }
 
-    /// All windows that hold sites, ascending, and a number that no `REF` in it has more bases than.
-    pub fn longest_refs(&self) -> Vec<(WindowId, u64)> {
-        let length = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-        match self {
-            // Blocks spell out every base.
-            Self::File(file) => {
-                let entries = file.entries.iter();
-                entries.map(|e| (e.window, length(e.raw_len))).collect()
-            }
-            Self::Loaded(sites) => {
-                let mut out: Vec<(WindowId, u64)> = Vec::new();
-                for site in *sites {
-                    let (window, bases) = (window_of(site), length(site.ref_bases.len()));
-                    match out.last_mut() {
-                        Some((last, longest)) if *last == window => *longest = bases.max(*longest),
-                        _ => out.push((window, bases)),
-                    }
-                }
-                out
-            }
-        }
-    }
-
-    /// Number of sites.
-    pub fn count(&self) -> usize {
-        match self {
-            Self::File(file) => file.entries.iter().map(SiteEntry::count).sum(),
-            Self::Loaded(sites) => sites.len(),
-        }
-    }
-
-    /// Windows of `contig` overlapping `range` that hold sites, ascending.
-    pub fn windows(&self, contig: ContigId, range: &Range<u32>) -> Vec<WindowId> {
-        match self {
-            Self::File(file) => file
-                .entries_in(contig, range)
-                .iter()
-                .map(|e| e.window)
-                .collect(),
-            Self::Loaded(sites) => {
-                let before =
-                    |pos| sites.partition_point(|s| (s.contig, s.pos_0based) < (contig, pos));
-                let here = sites.get(before(range.start)..before(range.end));
-                let mut windows: Vec<WindowId> =
-                    here.unwrap_or_default().iter().map(window_of).collect();
-                windows.dedup();
-                windows
-            }
-        }
-    }
-
-    /// Sites at `pos` of `contig`, read from the block of its window alone.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] on I/O errors, and checksum or decoding errors.
-    pub fn at(&mut self, contig: ContigId, pos: u32) -> Result<Vec<CohortVariantSite>, CoreError> {
-        let window = WindowId::from_linear_pos(contig, pos).0;
-        if self
-            .windows(contig, &(pos..pos.saturating_add(1)))
-            .is_empty()
-        {
-            return Ok(Vec::new());
-        }
-        self.read(window, window)?.window(window)?.sites_at(pos)
-    }
-
-    /// Reads the sites of all windows from `first` to `last` of one contig.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] on I/O errors.
-    pub fn read(&mut self, first: WindowId, last: WindowId) -> Result<SiteBatch<'a>, CoreError> {
-        self.read_where(|window| (first..=last).contains(&window))
-    }
-
-    /// Reads the sites of the windows for which `wanted` holds.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] on I/O errors.
-    pub fn read_where(
-        &mut self,
-        wanted: impl Fn(WindowId) -> bool,
-    ) -> Result<SiteBatch<'a>, CoreError> {
-        match self {
-            Self::File(file) => {
-                let entries = file.entries.iter().filter(|e| wanted(e.window));
-                let entries: Vec<SiteEntry> = entries.cloned().collect();
-                Ok(SiteBatch::Packed(file.read(&entries)?, entries))
-            }
-            Self::Loaded(sites) => Ok(SiteBatch::Loaded(sites)),
-        }
-    }
-}
-
-impl SiteBatch<'_> {
-    /// Sites of `window`, which must be among those that were read.
-    ///
-    /// # Errors
-    /// Returns checksum or decoding errors.
-    pub fn window(&self, window: WindowId) -> Result<SiteBlock, CoreError> {
-        match self {
-            Self::Packed(bytes, entries) => entries
-                .iter()
-                .find(|e| e.window == window)
-                .map_or_else(|| SiteBlock::from_sites(&[]), |entry| bytes.unpack(entry)),
-            Self::Loaded(sites) => SiteBlock::from_sites(sites_of(sites, window)),
-        }
+    /// The block of `entry` as it is, which must be among those that were read.
+    fn packed(&self, entry: &SiteEntry) -> Result<PackedBlock<'_>, CoreError> {
+        let (start, bytes) = self.run_of(entry);
+        let bytes = entry.packed_in(bytes, start)?;
+        verify_crc32(bytes, entry.crc32)?;
+        Ok(PackedBlock {
+            window: entry.window,
+            count: entry.count,
+            raw_len: entry.raw_len,
+            crc32: entry.crc32,
+            bytes: bytes.into(),
+        })
     }
 }
 

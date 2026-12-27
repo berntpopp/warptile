@@ -47,8 +47,7 @@ impl WarptileEngine {
         &self,
         callset: CallsetId,
     ) -> Result<CallsetDescriptor, CoreError> {
-        let desc = self.partitions.callsets.get(&callset);
-        let desc = desc.ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
+        let desc = self.partitions.callsets.known(callset)?;
         self.ensure_not_shredded(desc.subject)?;
         Ok(desc)
     }

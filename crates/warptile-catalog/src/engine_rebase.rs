@@ -42,7 +42,12 @@ impl WarptileEngine {
             actual: fresh_snap.seq.0,
         };
         let (cow_snap, cow_parts, cow_dirty) = (&cow.snap, &cow.parts, &cow.dirty);
-        let fresh_parts = &CatalogPartitions::load(&self.manifests, &fresh_snap.partitions).await?;
+        let fresh_parts = &match self.partitions.callsets.stored_pages() {
+            Some(pages) => {
+                CatalogPartitions::load_on_demand(&self.manifests, fresh_snap, pages).await?
+            }
+            None => CatalogPartitions::load(&self.manifests, &fresh_snap.partitions).await?,
+        };
         let ext_stripes = changed_stripes_between(
             &self.committed_partitions,
             fresh_parts,
@@ -293,10 +298,7 @@ pub(crate) fn collect_referenced_keys(
     }
     for tile in parts.super_tiles.values() {
         for sref in tile.stripes.values() {
-            out.insert(sref.object_key.clone());
-            if let Some(aux) = &sref.aux_column_key {
-                out.insert(aux.clone());
-            }
+            out.extend(sref.object_keys().cloned());
             if let Some(summary) = &sref.window_summary {
                 out.insert(summary.object_key.clone());
             }

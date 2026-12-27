@@ -9,10 +9,14 @@ lock on it; nothing of this applies to it.
 
 | Files | In the bucket |
 | --- | --- |
-| `contigs.json`, `alleles.wmeta`, `annotations/`, `coverage/`, `regions/`, `site_lists/`, `site_names/` | yes |
+| `contigs.json`, `alleles.wmeta`, `alleles/`, `annotations/`, `coverage/`, `regions/`, `site_lists/`, `site_names/` | yes |
 | `samples.json`, `samples/`, `headers.whdr`, `callsets.wmeta` (names of input files), `pending_erasure.bin` | only a random identifier, unless the store shares its names |
 | `keyring.wkey` | never; only the SHA-256 of a keyring with keys |
 | anything else | never |
+
+`alleles.wmeta` lists the files in `alleles/`, which are named by their content and never changed. A
+change writes and uploads only those with changed sites, before the list. Older releases stop at
+these names and say that they cannot read them.
 
 Files that are shared lose what can name a person before they are uploaded: the names and paths of
 input files of annotations, coverage and regions, and the command lines of annotators. Their SHA-256

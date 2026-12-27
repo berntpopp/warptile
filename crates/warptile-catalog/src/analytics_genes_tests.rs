@@ -54,7 +54,8 @@ impl Cohort {
         let n = self.y.len();
         let subjects: BTreeSet<GlobalSubjectId> = (0..n as u64).map(GlobalSubjectId).collect();
         let y = std::slice::from_ref(&self.y);
-        let (traits, constant_covariates) = fit_traits(kind, y, Some(&self.covariates), n).unwrap();
+        let (traits, constant_covariates) =
+            fit_traits(kind, y, Some(&self.covariates), &[], n).unwrap();
         GenePlan {
             index: SubjectIndex::new(subjects).unwrap(),
             modality: None,

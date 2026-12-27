@@ -2,21 +2,21 @@
 //!
 //! Per-stripe resolution lives in `query_resolve`; the genotype rules live in `query_eval`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bytes::Bytes;
 use croaring::Bitmap;
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_core::{
     AlleleUid, ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind, CoreError,
     GlobalSubjectId, LocusAnSummary, ModalitySlot, SubjectStripeId, WindowId,
 };
-use warptile_stripe::{SuperTile, SuperTileView};
+use warptile_stripe::TileView;
 
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::facts::{CallFact, Fact, allele_graph_snarl_node, allele_linear_locus};
-use crate::manifest::{ManifestSnapshot, QueryPolicy};
+use crate::manifest::{ManifestSnapshot, QueryPolicy, StripeStateRef};
 use crate::memwal::MemWalView;
 use crate::model::{
     CarrierCall, LocusQuery, LocusQueryResult, PairwiseConcordance, SomaticHit, WitnessHit,
@@ -36,8 +36,9 @@ pub(crate) enum ScanSubjects<'a> {
     All,
     /// These subjects, none of whom has data in the tiles.
     OnlyUncompacted(&'a StripeSubjectSets),
-    /// These subjects. Tiles of other stripes are not opened.
-    Only(&'a StripeSubjectSets),
+    /// These subjects, who came with the last import: their data is in the newest tile of each window
+    /// and stripe. Others are not opened.
+    LastImported(&'a StripeSubjectSets),
     /// Everybody else.
     Except(&'a StripeSubjectSets),
 }
@@ -47,7 +48,16 @@ impl ScanSubjects<'_> {
     pub(crate) fn has_stripe(&self, stripe: SubjectStripeId) -> bool {
         match self {
             Self::All | Self::Except(_) => true,
-            Self::OnlyUncompacted(sets) | Self::Only(sets) => sets.contains_key(&stripe),
+            Self::OnlyUncompacted(sets) | Self::LastImported(sets) => sets.contains_key(&stripe),
+        }
+    }
+
+    /// The part of a stored tile that has their data, if any has.
+    pub(crate) fn tile_of<'t>(&self, tile: &'t StripeStateRef) -> Option<Cow<'t, StripeStateRef>> {
+        match self {
+            Self::OnlyUncompacted(_) => None,
+            Self::LastImported(_) => Some(tile.newest()),
+            Self::All | Self::Except(_) => Some(Cow::Borrowed(tile)),
         }
     }
 
@@ -55,7 +65,7 @@ impl ScanSubjects<'_> {
     pub(crate) fn restrict(&self, stripe: SubjectStripeId, subjects: &mut Bitmap) {
         match self {
             Self::All => {}
-            Self::OnlyUncompacted(sets) | Self::Only(sets) => match sets.get(&stripe) {
+            Self::OnlyUncompacted(sets) | Self::LastImported(sets) => match sets.get(&stripe) {
                 Some(set) => subjects.and_inplace(set),
                 None => subjects.clear(),
             },
@@ -385,15 +395,13 @@ impl QueryContext<'_> {
 pub(crate) fn collect_cold_somatic(
     stripe: SubjectStripeId,
     target_uid: AlleleUid,
-    view: &SuperTileView<Bytes>,
+    view: &TileView,
     aux: Option<&TileAuxData>,
     vector: &StripeMvccVector,
     out: &mut Vec<SomaticHit>,
 ) -> Result<(), CoreError> {
-    if view.header().flags & warptile_stripe::FLAG_SOMATIC != 0
-        && view.allele_index(&target_uid).is_some()
-    {
-        let tile = SuperTile::decode_wire(view.as_bytes())?;
+    if view.has_somatic() && view.allele_index(&target_uid).is_some() {
+        let tile = view.decode_without_phase()?;
         for plane in tile.somatic_for(stripe, &target_uid) {
             for &(local, vaf) in plane.entries() {
                 if !vector.is_tombstoned(local) {

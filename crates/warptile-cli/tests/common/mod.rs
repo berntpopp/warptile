@@ -82,6 +82,8 @@ pub fn contents_below(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 pub struct Store {
     dir: TempDir,
     flags: Vec<String>,
+    /// Whether imports divide tiles of any size into parts.
+    small_parts: bool,
 }
 
 impl Store {
@@ -90,9 +92,16 @@ impl Store {
         let store = Self {
             dir: tempfile::tempdir().unwrap(),
             flags: flags.iter().map(|&f| f.to_owned()).collect(),
+            small_parts: false,
         };
         store.run("init", &[]);
         store
+    }
+
+    /// From now on, imports divide tiles of any size into parts.
+    pub const fn with_small_parts(mut self) -> Self {
+        self.small_parts = true;
+        self
     }
 
     pub fn path(&self, name: &str) -> String {
@@ -109,6 +118,9 @@ impl Store {
         let mut out = Command::new(env!("CARGO_BIN_EXE_warptile"));
         out.args([command, "--store", &self.path("store")]);
         out.args(&self.flags).args(args);
+        if self.small_parts {
+            out.env("WARPTILE_TEST_PART_BYTES", "0");
+        }
         out
     }
 
@@ -137,6 +149,7 @@ impl Store {
         let copy = Self {
             dir: tempfile::tempdir().unwrap(),
             flags: self.flags.clone(),
+            small_parts: self.small_parts,
         };
         copy_dir(self.dir.path(), copy.dir.path());
         copy

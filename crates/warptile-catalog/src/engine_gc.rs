@@ -62,7 +62,8 @@ impl WarptileEngine {
             .load_latest()
             .await?
             .ok_or_else(|| CoreError::NotFound("manifest disappeared".to_owned()))?;
-        let latest_parts = CatalogPartitions::load(&self.manifests, &latest.partitions).await?;
+        let pages = latest.partitions.without_people();
+        let latest_parts = CatalogPartitions::load(&self.manifests, &pages).await?;
         collect_referenced_keys(&latest, &latest_parts, &mut live);
         let tail = ShardedMemWal::discover_tail(
             &self.store,
@@ -136,6 +137,7 @@ pub(crate) fn page_keys(ptrs: &PartitionPointers) -> BTreeSet<&str> {
     ptrs.cs
         .values()
         .chain(ptrs.callsets.values())
+        .chain(ptrs.subjects.values())
         .chain(ptrs.subj.values())
         .chain(ptrs.pack.values())
         .chain(ptrs.tile.values())

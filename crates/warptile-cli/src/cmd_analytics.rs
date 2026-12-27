@@ -14,7 +14,8 @@ use crate::args_analytics::{GwasArgs, GwasFormatArg, PrsArgs};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
-use crate::gwas_table::{Layout, test_region};
+use crate::gwas_models::Models;
+use crate::gwas_table::{Layout, Plans, test_region};
 use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 use crate::traits::Traits;
@@ -97,22 +98,6 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         start_0based: args.start,
         end_0based_excl: args.end,
     };
-    let covariates = traits.covariates.as_ref();
-    let mut plan = if args.traits.case_control {
-        engine.case_control_plan(&traits.columns, covariates, modality)?
-    } else if traits.related.is_some() {
-        engine.related_plan(&traits.columns, covariates, modality)?
-    } else {
-        engine.gwas_plan(&traits.columns, covariates, modality)?
-    };
-    if let Some(pairs) = &traits.related {
-        let reports = plan.correct_for_relatives(pairs)?;
-        traits.report_relatives(&reports);
-    }
-    traits.report_constant(plan.constant_covariates());
-    if let Some(filter) = traits.depth_filter(&args.traits, &engine, &meta, modality)? {
-        plan.require_depth(filter);
-    }
     let layout = match args.format {
         GwasFormatArg::GwasSsf if args.out.is_none() || traits.names.len() != 1 => {
             return Err(CoreError::Codec(
@@ -124,19 +109,38 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         GwasFormatArg::Tsv => Layout::Quantitative,
     };
     // GWAS-SSF has no column that would mark an approximation.
-    if args.exact_firth || layout == Layout::Ssf {
-        plan.require_exact_firth();
-    }
+    let exact_firth = args.exact_firth || layout == Layout::Ssf;
+    let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
+    let mut models = Models::new(&engine, args, &traits, modality, depth, exact_firth)?;
+    let one;
+    let mut by_contig;
+    let mut plans = if args.loco {
+        by_contig = |contig| models.plan(Some(contig));
+        Plans::ByContig(&mut by_contig)
+    } else {
+        one = models.plan(None)?;
+        Plans::One(&one)
+    };
     let output = test_region(
         &engine,
         &mut meta,
-        &plan,
+        &mut plans,
         (region, selected.as_ref()),
         &traits.names,
         args.out.as_deref(),
         layout,
     )?;
+    let (described, loco) = models.describe();
+    if let Some((relatives, constant)) = described {
+        if let Some(relatives) = relatives {
+            traits.report_relatives(&relatives);
+        }
+        traits.report_constant(&constant);
+    }
     let mut result = json!({ "sites": output.sites });
+    if let Some(loco) = loco {
+        set(&mut result, "loco", loco);
+    }
     if let Some(selected) = &selected {
         let is_here = |uid: &&AlleleUid| {
             allele_linear_locus(uid).is_some_and(|(contig, pos, _)| region.contains(contig, pos))

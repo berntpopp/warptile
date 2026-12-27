@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
+use croaring::Bitmap;
 use object_store::ObjectStore;
 use tokio::task::JoinSet;
 use warptile_core::{
@@ -37,7 +38,7 @@ use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::CallsetStatus;
 use crate::tile_codec::EncodedStripeTile;
-use windows::{Added, WindowWork};
+use windows::{Added, Newcomers, WindowWork};
 
 /// Stateful streaming bulk-ingest session compacting and uploading `.wtl` Super-Tiles
 /// window-chunk by window-chunk before committing one atomic MVCC CAS manifest snapshot.
@@ -52,6 +53,8 @@ pub struct BulkWindowIngestSession {
     working_vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
     /// Engine vectors at session start, to detect changes that the session's tiles would miss.
     base_vectors: BTreeMap<SubjectStripeId, Option<StripeMvccVector>>,
+    /// Stripes to which only other people belong so far.
+    newcomers: BTreeMap<SubjectStripeId, Newcomers>,
     /// Session-private copy of the pack allocator, so that an abandoned session leaves the engine's
     /// open pack as it was.
     packs: BlobPackManager,
@@ -83,6 +86,22 @@ type UploadTask = (
     Bytes,
     Option<Vec<u8>>,
 );
+
+fn newcomers(
+    engine: &WarptileEngine,
+    callsets: &[BulkCallsetMeta],
+) -> Result<BTreeMap<SubjectStripeId, Newcomers>, CoreError> {
+    let mut added: BTreeMap<SubjectStripeId, Bitmap> = BTreeMap::new();
+    for meta in callsets {
+        let of_stripe = added.entry(meta.subject.stripe_id()?).or_default();
+        of_stripe.add(u32::from(meta.subject.local_id().0));
+    }
+    let known = added.iter().filter_map(|(&stripe, added)| {
+        let before = engine.vectors.get(&stripe);
+        Some((stripe, Newcomers::of(before, added)?))
+    });
+    Ok(known.collect())
+}
 
 pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
     engine: &WarptileEngine,
@@ -155,6 +174,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         .keys()
         .map(|&s| (s, engine.vectors.get(&s).cloned()))
         .collect();
+    let newcomers = newcomers(engine, &meta_list)?;
     let wal_snap_lsn = engine.wal.last_lsn();
     let mut stripe_meta = BTreeMap::new();
     for &stripe in working_vectors.keys() {
@@ -179,6 +199,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         wal_snap_lsn,
         working_vectors,
         hidden,
+        newcomers,
         base_vectors,
         packs: engine.packs.clone(),
         open_guard: Arc::clone(&engine.writer.bulk_sessions),

@@ -396,11 +396,10 @@ warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates covariates.t
   default is all of them.
 - A subject takes part if it has the trait, every covariate and a genotype at the site. The t
   distribution has `N - k - 2` degrees of freedom for `k` covariates.
-- A covariate with one value among the subjects of a trait is ignored for that trait and listed in
-  `constant_covariates_ignored`. Covariates that correlate above 0.999, or whose variance inflation
-  factor exceeds 50, are an error. If the genotype or the missing genotypes of a site push the
-  predictors over these limits, its statistics are `NA`. The limits are the `plink2` defaults.
-  Covariates need no rescaling.
+- A covariate with one value among the subjects of a trait is ignored for it and listed in
+  `constant_covariates_ignored`. Covariates that correlate above 0.999, or whose variance inflation factor
+  exceeds 50, are an error (the `plink2` defaults). If the genotype or the missing genotypes of a site push the
+  predictors over these limits, its statistics are `NA`. Covariates need no rescaling.
 - Without `--case-control` every trait is treated as quantitative, including one with only two values.
   Sex is not added on `chrX`.
 - A covariate column of text, such as a batch, is a category, as in `plink2`: every value but the most
@@ -410,25 +409,22 @@ warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates covariates.t
 With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as in PLINK files) and
 the model is a logistic regression:
 
-- Every allele gets a score test (`TEST` = `SCORE`; `BETA` is then a one-step estimate). If its
-  p-value is below 0.05, or there are fewer than 10 cases or controls per predictor, Firth's penalised
-  regression replaces it (`FIRTH`), which stays reliable with few cases and rare alleles. `BETA` is
-  the log odds ratio.
+- Every allele gets a score test (`TEST` = `SCORE`; `BETA` is then a one-step estimate). If its p-value is
+  below 0.05, or there are fewer than 10 cases or controls per predictor, Firth's penalised regression replaces
+  it (`FIRTH`), which stays reliable with few cases and rare alleles. `BETA` is the log odds ratio.
 - `FIRTH_APPROX` keeps the covariate effects fixed, for traits with fewer than 10 cases or controls per
   predictor and p-values of at least 0.1 in 1,000 or more samples. `Z` is then usually within 0.05 of the
   exact test, up to 0.8 with few cases and very rare alleles. `--exact-firth` turns it off (6 times as long).
 - `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
   penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
-- For cases and controls the table has the subjects with a genotype, `AC`, `AN` and the subjects
-  without a genotype. `P_MISSING` is Fisher's exact test of missing genotypes against the trait.
-  A small value means that the groups were not sequenced equally well at the site, so its association
-  can be an artefact.
+- For cases and controls the table has the subjects with and without a genotype, `AC` and `AN`. `P_MISSING`
+  is Fisher's exact test of missing genotypes against the trait. With a small value, the groups were not
+  sequenced equally well at the site, so its association can be an artefact.
 - Relatives need a correction, see [Relatives](#relatives-relatedness).
 
-`--min-gq 20` (or `30`) treats homozygous-reference calls of lower quality as missing. Consider it for
-gVCF input: some callers write `0/0` with `GQ=0` where no read covers the site, and by default such a
-call counts, as in the source file. A store with the `locus-gt` profile keeps no qualities, so there
-the option is an error.
+`--min-gq 20` (or `30`) treats homozygous-reference calls of lower quality as missing. Consider it for gVCF
+input: some callers write `0/0` with `GQ=0` where no read covers the site, and by default such a call counts.
+A store with the `locus-gt` profile keeps no qualities, so there the option is an error.
 
 Extreme values of a quantitative trait make p-values of rare alleles far too small. Warptile warns about
 such traits; `--rank-normalize` replaces the values by normal quantiles of their ranks.
@@ -445,9 +441,8 @@ warptile gwas --store "$STORE" --phenotypes traits.tsv --keep keep.txt --out gwa
 kinship equal `plink2 --make-king-table` on the same positions. These are positions on autosomes with one
 alternative allele, `--min-maf` 0.01 and `--min-call-rate` 0.95, thinned evenly to 500,000.
 
-- `RELATION` is `duplicate` (or identical twin), `parent_child`, `siblings`, `second_degree` or
-  `third_degree`. Data of a few chromosomes, or of small panels, cannot tell distant relatives from
-  unrelated people; a warning says so.
+- `RELATION` is `duplicate` (or identical twin), `parent_child`, `siblings`, `second_degree` or `third_degree`.
+  A warning says if there are too few data to tell distant relatives from unrelated people.
 - `--unrelated` writes a large set of samples of which no two are related.
 - `--pedigree` lists the pairs whose stated relationship differs. This finds swapped samples.
 
@@ -459,8 +454,13 @@ in proportion to their kinship. The status has its share of the variance (`polyg
   regression as without relatives. The model is known to underestimate `polygenic_share` for such traits,
   which are often better served by `--keep` if a family has several cases.
 - Missing genotypes count as the mean dosage.
-- Only the listed pairs are related. Different ancestry is not corrected: add principal components as
-  covariates. A group of relatives has at most 2,000 people.
+- Only the listed pairs are related. Add principal components as covariates for different ancestry. A group
+  of relatives has at most 2,000 people.
+
+`gwas --loco` also accounts for a prediction of the trait from the common alleles of all other autosomes, by
+ridge regression as in REGENIE. Many small effects then inflate the test less and hide fewer alleles. It
+needs genome-wide data of some hundred people or more. Quantitative traits (and `XTY`) are tested less the
+prediction; for case-control traits it is a covariate. Add `--related` if there are many close relatives.
 
 ### Sex (`sex-check`)
 
@@ -645,5 +645,5 @@ object versioning. **Soft delete is on by default for new buckets and keeps dele
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
-- [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md)
+- [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md) and [Tiles Divided into Parts](docs/spec/tile-parts-v1.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)

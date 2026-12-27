@@ -212,6 +212,7 @@ impl WarptileEngine {
 
     async fn persist_wal_segment(&mut self) -> Result<(), CoreError> {
         self.ensure_writer().await?;
+        self.partitions.callsets.ensure_read()?;
         if let Some(guard) = &self.guard {
             guard.before_log().await?;
         }

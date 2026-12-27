@@ -1,9 +1,8 @@
-//! Zero-copy `.wtl` [`SuperTileView`] plane lookup and cold-tier fact extraction for hybrid
+//! Zero-copy `.wtl` [`TileView`] plane lookup and cold-tier fact extraction for hybrid
 //! `.wtl + MemWAL` folding, re-compaction, and post-compaction `v1 -> v2` callset diffing.
 
 use std::collections::BTreeMap;
 
-use bytes::Bytes;
 use croaring::Bitmap;
 use warptile_codec::PhasePlane;
 use warptile_core::{
@@ -11,8 +10,7 @@ use warptile_core::{
     ModalitySlot, SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
-    CallabilityPlane, CallabilitySubBlock, ModalitySection, SectionPhase, SuperTile, SuperTileView,
-    dequantize_gq,
+    CallabilityPlane, CallabilitySubBlock, ModalitySection, SectionPhase, TileView, dequantize_gq,
 };
 
 use crate::facts::{
@@ -24,13 +22,13 @@ use crate::model::{AllelePlane, PlaneEntry};
 use crate::tile_codec::TileAuxData;
 
 /// Computes the [`PlaneEntry`] (`Common` vs `Rare` and `k_stripe`) of `allele` for `stripe`
-/// directly from a zero-copy `.wtl` [`SuperTileView`].
+/// directly from a zero-copy `.wtl` [`TileView`].
 ///
 /// # Errors
 /// Returns wire or section decoding errors.
 pub fn lookup_allele_plane_in_view(
     stripe: SubjectStripeId,
-    view: &SuperTileView<Bytes>,
+    view: &TileView,
     allele: &AlleleUid,
 ) -> Result<Option<PlaneEntry>, CoreError> {
     let Some(a_idx) = view.allele_index(allele) else {
@@ -58,13 +56,13 @@ pub fn lookup_allele_plane_in_view(
 }
 
 /// Reconstructs the canonical window-clipped fact multiset (`fact -> 1`) of `stripe` from a `.wtl`
-/// [`SuperTileView`] (and optional `.wtl.col` [`TileAuxData`]).
+/// [`TileView`] (and optional `.wtl.col` [`TileAuxData`]).
 ///
 /// # Errors
 /// Returns wire or section decoding errors.
 pub fn extract_facts_from_tile_view(
     stripe: SubjectStripeId,
-    view: &SuperTileView<Bytes>,
+    view: &TileView,
     aux: Option<&TileAuxData>,
 ) -> Result<BTreeMap<Fact, i64>, CoreError> {
     let mut sections = Vec::new();
@@ -88,7 +86,7 @@ pub fn extract_facts_from_tile_view(
 /// Returns wire or section decoding errors.
 pub(crate) fn extract_subject_facts<'s>(
     stripe: SubjectStripeId,
-    view: &SuperTileView<Bytes>,
+    view: &TileView,
     aux: Option<&TileAuxData>,
     sections: impl IntoIterator<Item = &'s ModalitySection>,
     only: Option<&Bitmap>,
@@ -190,7 +188,7 @@ pub(crate) fn extract_subject_facts<'s>(
 
 fn extract_site_facts(
     ctx: SectionCtx,
-    view: &SuperTileView<Bytes>,
+    view: &TileView,
     aux: Option<&TileAuxData>,
     (section, plane): (&ModalitySection, Option<&PhasePlane>),
     only: Option<&Bitmap>,
@@ -251,7 +249,7 @@ fn extract_site_facts(
 
 fn extract_own_facts(
     ctx: SectionCtx,
-    view: &SuperTileView<Bytes>,
+    view: &TileView,
     section: &ModalitySection,
     only: Option<&Bitmap>,
     out: &mut Vec<Fact>,
@@ -301,14 +299,14 @@ fn extract_phase_facts(
 
 fn extract_somatic_facts(
     stripe: SubjectStripeId,
-    view: &SuperTileView<Bytes>,
+    view: &TileView,
     wanted: &impl Fn(LocalSubjectId) -> bool,
     out: &mut Vec<Fact>,
 ) -> Result<(), CoreError> {
-    if view.header().flags & warptile_stripe::FLAG_SOMATIC == 0 {
+    if !view.has_somatic() {
         return Ok(());
     }
-    let tile = SuperTile::decode_wire(view.as_bytes())?;
+    let tile = view.decode_without_phase()?;
     for plane in tile.somatic().iter().filter(|p| p.stripe() == stripe) {
         let Some(tile_allele) = usize::try_from(plane.allele_idx())
             .ok()

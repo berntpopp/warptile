@@ -3,23 +3,59 @@
 //! A decoded window takes many times its stored size, so only a few are decoded at a time, and a new
 //! tile leaves memory as soon as it is stored.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use object_store::ObjectStore;
 use tokio::sync::{Semaphore, oneshot};
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
+use warptile_stripe::SuperTile;
 
 use crate::engine::{DATA_PREFIX, WarptileEngine, fetch};
 use crate::frame::{MAX_CONCURRENT_IO, fresh_object_uid, len_u64, put_create_bytes, run_bounded};
 use crate::manifest::StripeStateRef;
-use crate::tile_codec::fresh_wtl_object_key;
+use crate::tile_assembled::AssembledTile;
+use crate::tile_codec::{TileAuxData, fresh_wtl_object_key};
 
 /// One window of a stripe before the rewrite.
 pub(crate) struct StoredWindow {
     pub(crate) window: WindowId,
-    /// Bytes of the `.wtl` tile and of its `.wtl.col` sidecar.
-    pub(crate) tile: Option<(Bytes, Option<Bytes>)>,
+    /// Bytes of the `.wtl` tile and of its `.wtl.col` sidecar. Parts are united.
+    pub(crate) tile: Option<TileBytes>,
+}
+
+type TileBytes = (Bytes, Option<Bytes>);
+
+/// The tile with the data of all `parts`, if there are any.
+fn one_tile(
+    mut parts: Vec<TileBytes>,
+    stripe: SubjectStripeId,
+    generation: u64,
+    has_aux: bool,
+) -> Result<Option<TileBytes>, CoreError> {
+    if parts.len() < 2 {
+        return Ok(parts.pop());
+    }
+    let decode = |(wtl, aux): TileBytes| {
+        let aux = aux.map(|raw| TileAuxData::decode_from_detached_column(&raw));
+        Ok::<_, CoreError>(AssembledTile {
+            stripe,
+            tile: SuperTile::decode_wire(&wtl)?,
+            aux: has_aux.then_some(aux.transpose()?.unwrap_or_default()),
+            planes: BTreeMap::new(),
+        })
+    };
+    let mut parts = parts.into_iter().rev().map(decode);
+    let Some(last) = parts.next().transpose()? else {
+        return Ok(None);
+    };
+    let united = parts.try_fold(last, |later, part| part?.unite(later))?;
+    let united = united.encode(generation)?;
+    Ok(Some((
+        united.wtl_bytes.into(),
+        united.aux_col_bytes.map(Bytes::from),
+    )))
 }
 
 /// Encoded replacement of a tile.
@@ -64,6 +100,7 @@ pub(crate) fn new_tile_ref(
         byte_len: len_u64(tile.wtl_bytes.len(), ".wtl Super-Tile length")?,
         aux_needed_for_an: Some(tile.aux_needed_for_an),
         window_summary: None,
+        parts: Vec::new(),
     })
 }
 
@@ -102,17 +139,16 @@ pub(crate) async fn rewrite_windows<T: Send + 'static>(
     let mut done = run_bounded(windows, MAX_CONCURRENT_IO, |(window, old)| {
         let (rewrite, workers) = (Arc::clone(&rewrite), &workers);
         async move {
-            let tile = match old {
-                Some(old) => {
-                    let wtl = fetch(store, &old.object_key).await?;
-                    let aux = match &old.aux_column_key {
-                        Some(key) => Some(fetch(store, key).await?),
-                        None => None,
-                    };
-                    Some((wtl, aux))
-                }
-                None => None,
-            };
+            let has_aux = old.as_ref().is_some_and(StripeStateRef::may_have_aux);
+            let mut parts = Vec::new();
+            for tile in old.iter().flat_map(|old| old.tiles().into_owned()) {
+                let wtl = fetch(store, &tile.object_key).await?;
+                let aux = match &tile.aux_column_key {
+                    Some(key) => Some(fetch(store, key).await?),
+                    None => None,
+                };
+                parts.push((wtl, aux));
+            }
             let failed = |_| CoreError::Storage("a tile rewrite task was stopped".to_owned());
             // The threads of the pool reuse their memory; short-lived ones would each keep some.
             let permit = workers
@@ -122,7 +158,8 @@ pub(crate) async fn rewrite_windows<T: Send + 'static>(
             let (send, result) = oneshot::channel();
             rayon::spawn(move || {
                 // The receiver is gone if another window failed.
-                let _ = send.send(rewrite(StoredWindow { window, tile }));
+                let tile = one_tile(parts, stripe, generation, has_aux);
+                let _ = send.send(tile.and_then(|tile| rewrite(StoredWindow { window, tile })));
             });
             let (tile, info) = result.await.map_err(failed)??;
             drop(permit);

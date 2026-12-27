@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
-use warptile_stripe::SuperTileView;
+use warptile_stripe::{SuperTileView, TileView};
 
 use crate::compactor::{
     CompactionDecision, CompactionOptions, PlaneChange, StripeCompactionResult, WindowInput,
@@ -137,7 +137,7 @@ impl WarptileEngine {
             let window = stored.window;
             let base = match stored.tile {
                 Some((wtl, aux)) => {
-                    let view = SuperTileView::open(wtl)?;
+                    let view = TileView::from(SuperTileView::open(wtl)?);
                     let aux = aux.map(|raw| TileAuxData::decode_from_detached_column(&raw));
                     extract_facts_from_tile_view(stripe, &view, aux.transpose()?.as_ref())?
                 }

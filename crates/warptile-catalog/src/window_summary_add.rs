@@ -42,7 +42,8 @@ pub(crate) struct AddedPeople {
 pub(crate) struct AddedWindow {
     /// The summary from before the import.
     pub(crate) summary: WindowSummaryRef,
-    /// Keys of the tiles that the import wrote, and of those they replaced.
+    /// [Names](crate::manifest::StripeStateRef::data_key) of the tiles that the import wrote or added
+    /// to, and of those from before.
     pub(crate) tiles: BTreeMap<SubjectStripeId, (String, Option<String>)>,
 }
 
@@ -63,7 +64,7 @@ impl WarptileEngine {
         let ctx = self.query_context();
         let is_still = |stripe: &SubjectStripeId, key: &str| {
             let tile = ctx.partitions.tile_stripe_ref(window, *stripe);
-            tile.is_some_and(|t| t.object_key == key) && !ctx.wal.has_entries(window, *stripe)
+            tile.is_some_and(|t| t.data_key() == key) && !ctx.wal.has_entries(window, *stripe)
         };
         if !added
             .tiles
@@ -117,6 +118,20 @@ fn shares(subjects: &Bitmap, known: &StripeSubjects) -> bool {
     locals.any(|local| u16::try_from(local).is_ok_and(|local| known.contains(local)))
 }
 
+/// Adds those of `uids` that belong to `window` to `alleles`, which stay ascending and distinct.
+fn add_alleles<'u>(
+    window: WindowId,
+    uids: impl Iterator<Item = &'u AlleleUid>,
+    alleles: &mut Vec<(u32, AlleleUid)>,
+) {
+    alleles.extend(uids.filter_map(|uid| {
+        let (contig, pos) = allele_scan_locus(uid)?;
+        (WindowId::from_linear_pos(contig, pos).0 == window).then_some((pos, *uid))
+    }));
+    alleles.sort_unstable();
+    alleles.dedup();
+}
+
 fn add(
     ctx: QueryContext<'_>,
     window: WindowId,
@@ -130,7 +145,7 @@ fn add(
         return Ok(None);
     };
     let only = QueryContext {
-        scanned: ScanSubjects::Only(subjects),
+        scanned: ScanSubjects::LastImported(subjects),
         ..ctx
     };
     let mut new = StripeCounts::default();
@@ -138,18 +153,24 @@ fn add(
         new.add(count_stripe(only, window, *stripe, order)?);
     }
     let listed_digest = allele_list_digest(listed);
-    let mut alleles: Vec<(u32, AlleleUid)> = Vec::with_capacity(listed.len());
-    for uid in listed.iter().chain(&new.listed) {
-        if let Some((contig, pos)) = allele_scan_locus(uid)
-            && WindowId::from_linear_pos(contig, pos).0 == window
-        {
-            alleles.push((pos, *uid));
+    let mut alleles = Vec::with_capacity(listed.len());
+    add_alleles(window, listed.iter().chain(&new.listed), &mut alleles);
+    let mut uids: Vec<AlleleUid> = alleles.iter().map(|a| a.1).collect();
+    let mut found = find_marked(summary, &uids);
+    if found.is_none() {
+        // Older parts have alleles that nobody listed.
+        for stripe in added.tiles.keys() {
+            let tile = ctx.partitions.tile_stripe_ref(window, *stripe);
+            if let Some(tile) = tile.filter(|t| !t.parts.is_empty()) {
+                let view = ctx.tile_cache.get_or_load_view(tile)?;
+                let all = view.alleles_in_range(0, u32::MAX)?;
+                add_alleles(window, all.iter().map(|(_, a)| &a.uid), &mut alleles);
+            }
         }
+        uids = alleles.iter().map(|a| a.1).collect();
+        found = find_marked(summary, &uids);
     }
-    alleles.sort_unstable();
-    alleles.dedup();
-    let uids: Vec<AlleleUid> = alleles.iter().map(|a| a.1).collect();
-    let Some((before, unknown)) = find_marked(summary, &uids) else {
+    let Some((before, unknown)) = found else {
         return Ok(None);
     };
     let mut carried = new.alleles.iter().peekable();

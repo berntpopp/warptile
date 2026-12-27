@@ -123,7 +123,12 @@ fn active_ids(engine: &WarptileEngine) -> Vec<u64> {
 async fn open(store: &Arc<dyn ObjectStore>, durable: bool) -> WarptileEngine {
     let kv =
         ObjectStoreCatalogKv::new(Arc::clone(store), "catalog", CasStrategy::ConditionalUpdate);
-    WarptileEngine::open_with(Arc::clone(store), kv, cfg(durable))
+    let config = warptile_catalog::EngineConfig {
+        // Engines without a log also rebase upon the pages of the other one.
+        callsets_on_demand: !durable,
+        ..cfg(durable)
+    };
+    WarptileEngine::open_with(Arc::clone(store), kv, config)
         .await
         .unwrap()
 }
@@ -280,6 +285,12 @@ impl Client {
 
     async fn check(&self, at: &str, may_be_outdated: bool) {
         let active = active_ids(&self.engine);
+        // The other engine may have deleted a page that this one had not read yet. No commit is
+        // possible then.
+        match self.engine.partitions().callsets.ensure_read() {
+            Err(error) if may_be_outdated && is_outdated(&error) => return,
+            other => other.unwrap(),
+        }
         let query = LocusQuery::at(CHR1, POS, VariantClass::Snv).with_allele(snv());
         match self.engine.query_locus_an(&query) {
             Err(error) if may_be_outdated && is_outdated(&error) => return,
