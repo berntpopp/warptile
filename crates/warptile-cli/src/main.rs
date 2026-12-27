@@ -3,7 +3,9 @@
 
 mod analytics_input;
 mod annotation_effects;
+mod annotation_event;
 mod annotation_input;
+mod annotation_interner;
 mod annotation_layer;
 mod annotation_numbers;
 mod annotation_read;

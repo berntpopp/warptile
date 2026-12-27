@@ -30,7 +30,8 @@ pub(super) fn is_symbolic_sv_alt(alt: &str) -> bool {
 /// Normalizes a `VCF` `ALT` token to canonical bytes while preserving exact mate-contig name
 /// casing inside `VCFv4.2`–`v4.5` breakend (`BND`) brackets (e.g., `g]chr1_Alt:100]` ->
 /// `G]chr1_Alt:100]`).
-pub(crate) fn normalize_alt_bytes(alt_str: &str) -> Vec<u8> {
+#[must_use]
+pub fn normalize_alt_bytes(alt_str: &str) -> Vec<u8> {
     if alt_str.starts_with('<') || alt_str == "*" {
         return alt_str.as_bytes().to_vec();
     }
@@ -57,24 +58,22 @@ pub(crate) fn normalize_alt_bytes(alt_str: &str) -> Vec<u8> {
     bytes.to_ascii_uppercase()
 }
 
-/// Input descriptor for symbolic SV allele construction.
-pub(super) struct SymbolicSvInput<'a> {
-    pub(super) contig: ContigId,
-    pub(super) pos_0based: u32,
-    pub(super) ref_bases: &'a [u8],
-    pub(super) alt_str: &'a str,
-    pub(super) info_end: Option<u32>,
-    pub(super) info_svlen: Option<i32>,
-    pub(super) info_svtype: Option<&'a str>,
-    pub(super) info_svclaim: Option<SvClaim>,
+/// What a `VCF` record says about a symbolic allele.
+#[derive(Debug, Clone, Copy)]
+#[allow(missing_docs, reason = "named as the fields of `INFO`")]
+pub struct SymbolicSvInput<'a> {
+    pub contig: ContigId,
+    pub pos_0based: u32,
+    pub ref_bases: &'a [u8],
+    pub alt_str: &'a str,
+    pub info_end: Option<u32>,
+    pub info_svlen: Option<i32>,
+    pub info_svtype: Option<&'a str>,
+    pub info_svclaim: Option<SvClaim>,
 }
 
-/// Builds `(LocusAnchor, AllelePayload::StructuralClaim, AlleleFlags)` for a symbolic SV so that
-/// distinct event types, `END` coordinates, and `SVLEN` spans at the same `POS` always receive
-/// distinct `AlleleUid`s and proper `IS_BOUNDARY_CROSSING` flags.
-pub(super) fn build_symbolic_sv_allele(
-    sv: &SymbolicSvInput<'_>,
-) -> (LocusAnchor, AllelePayload, AlleleFlags) {
+/// Type of the event in capitals, and its length: negative for deletions, 0 if unknown.
+fn type_and_length(sv: &SymbolicSvInput<'_>) -> (String, i32) {
     let raw_sym = sv
         .alt_str
         .strip_prefix('<')
@@ -108,9 +107,18 @@ pub(super) fn build_symbolic_sv_allele(
     } else {
         0
     };
+    (svtype, length_bp)
+}
 
+/// Number of reference bases from `POS` to the end of a symbolic allele, by which the store tells
+/// events of one type at the same position apart. An insertion has those of `REF`.
+#[must_use]
+pub fn symbolic_span(sv: &SymbolicSvInput<'_>) -> u32 {
+    let (svtype, length_bp) = type_and_length(sv);
+    let raw_sym = sv.alt_str.trim_start_matches('<').trim_end_matches('>');
+    let is_ins = svtype.starts_with("INS") || raw_sym.eq_ignore_ascii_case("INS");
     let base_ref_len = u32::try_from(sv.ref_bases.len().max(1)).unwrap_or(1);
-    let ref_len: u32 = if is_ins {
+    if is_ins {
         base_ref_len
     } else if let Some(end_1based) = sv.info_end
         && end_1based > sv.pos_0based
@@ -120,7 +128,17 @@ pub(super) fn build_symbolic_sv_allele(
         length_bp.unsigned_abs().saturating_add(1)
     } else {
         base_ref_len
-    };
+    }
+}
+
+/// Builds `(LocusAnchor, AllelePayload::StructuralClaim, AlleleFlags)` for a symbolic SV so that
+/// distinct event types, `END` coordinates, and `SVLEN` spans at the same `POS` always receive
+/// distinct `AlleleUid`s and proper `IS_BOUNDARY_CROSSING` flags.
+pub(super) fn build_symbolic_sv_allele(
+    sv: &SymbolicSvInput<'_>,
+) -> (LocusAnchor, AllelePayload, AlleleFlags) {
+    let (svtype, length_bp) = type_and_length(sv);
+    let ref_len = symbolic_span(sv);
 
     let claim = sv.info_svclaim.unwrap_or_else(|| default_sv_claim(&svtype));
     let sv_cluster_id = compute_sv_cluster_id(

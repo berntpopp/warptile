@@ -271,8 +271,8 @@ impl<'a> Join<'a> {
                     let found = alleles
                         .iter()
                         .filter_map(|a| {
-                            let key =
-                                (a.pos_0based, a.ref_bases.as_slice(), a.alt_bases.as_slice());
+                            let (reference, alt) = (&a.ref_bases, &a.alt_bases);
+                            let key = (a.pos_0based, &reference[..], &alt[..], a.span);
                             Some((find_site(&labels, key)?, a))
                         })
                         .collect();

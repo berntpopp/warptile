@@ -1,15 +1,16 @@
 //! Reads annotated alleles: `VCF` with VEP's `CSQ` (`vep` in gnomAD) or `SnpEff`'s `ANN`, or a table.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::Hash;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rayon::prelude::*;
 use tracing::warn;
 use warptile_core::{ContigId, CoreError, WindowId, normalize_linear_allele};
-use warptile_io::ContigRegistry;
+use warptile_io::{ContigRegistry, normalize_alt_bytes};
 
+use crate::annotation_event::Event;
+pub use crate::annotation_interner::Interner;
 use crate::annotation_layer::{Effect, Gene, GeneEffect, Impact, LofConfidence};
 use crate::annotation_rules::NumberRule;
 use crate::annotation_terms::{
@@ -35,6 +36,8 @@ pub struct AnnotatedAllele {
     pub pos_0based: u32,
     pub ref_bases: Vec<u8>,
     pub alt_bases: Vec<u8>,
+    /// The reference bases that a symbolic allele spans.
+    pub span: Option<u32>,
     pub effects: Vec<GeneEffect>,
     /// One per field, `NaN` if missing: first those of the allele as such, then those of each entry of
     /// `effects`.
@@ -65,47 +68,9 @@ pub struct AnnotationInput {
     pub alleles: u64,
     /// Alleles on contigs that the store does not know.
     pub unknown_contig: u64,
-    /// Symbolic alleles and breakends, which cannot be matched by their bases, and telomeres.
+    /// Symbolic alleles of tables, which do not state their end, and those that no transcript of a
+    /// record with several alleles names; also telomeres.
     pub symbolic: u64,
-}
-
-/// Distinct values and their indices.
-#[derive(Debug)]
-pub struct Interner<T> {
-    pub values: Vec<T>,
-    index: HashMap<T, u32>,
-}
-
-impl<T> Default for Interner<T> {
-    fn default() -> Self {
-        Self {
-            values: Vec::new(),
-            index: HashMap::new(),
-        }
-    }
-}
-
-impl<T: Clone + Eq + Hash> Interner<T> {
-    /// The value with `index`.
-    pub fn get(&self, index: u32) -> Option<&T> {
-        self.values.get(usize::try_from(index).ok()?)
-    }
-
-    /// Index of `value`, which is added if it is new.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] past `u32::MAX` values.
-    pub fn index_of(&mut self, value: T) -> Result<u32, CoreError> {
-        if let Some(&index) = self.index.get(&value) {
-            return Ok(index);
-        }
-        let index = u32::try_from(self.values.len()).map_err(|_| CoreError::IntegerOverflow {
-            context: "annotation dictionary",
-        })?;
-        self.values.push(value.clone());
-        self.index.insert(value, index);
-        Ok(index)
-    }
 }
 
 /// Fields of one transcript entry, as positions in it.
@@ -291,6 +256,26 @@ impl<'a> Collected<'a> {
     }
 }
 
+/// The part of `text`, the value of `field` in `INFO`, for alternate allele `nth` of `alts`: its own or
+/// the one of all.
+fn value_of_alt<'a>(
+    field: &str,
+    text: &'a str,
+    [nth, alts]: [usize; 2],
+) -> Result<&'a str, String> {
+    let values: Vec<&str> = text.split(',').collect();
+    let own = match values.len() {
+        n if n == alts => nth,
+        1 => 0,
+        n => {
+            return Err(format!(
+                "{field} has {n} values for {alts} alternate alleles"
+            ));
+        }
+    };
+    Ok(values.get(own).copied().unwrap_or(""))
+}
+
 /// How the lines of a file are read.
 pub(crate) enum Source {
     Vcf {
@@ -438,7 +423,7 @@ impl Source {
                 };
                 let mut collected = Collected::new(n_fields);
                 collected.add(&cells, columns)?;
-                input.push(contigs.id_of(chrom), [pos, reference, alt], collected)
+                input.push(contigs.id_of(chrom), [pos, reference, alt], None, collected)
             }
             Self::Vcf {
                 key,
@@ -468,6 +453,7 @@ impl Source {
                     if matches!(*alt, "*" | "." | "<*>" | "<NON_REF>") {
                         continue;
                     }
+                    let mut is_named = transcripts.is_empty();
                     let mut collected = Collected::new(n_fields);
                     let ordinal = ordinals.get(i).map(ToString::to_string);
                     for entry in &transcripts {
@@ -481,6 +467,7 @@ impl Source {
                                     .is_some_and(|a| a == *alt || Some(&a) == spelled.get(i)),
                             };
                         if applies {
+                            is_named = true;
                             collected.add(entry, columns)?;
                         }
                     }
@@ -488,20 +475,8 @@ impl Source {
                         collected.values.iter_mut().zip(fields).zip(&columns.values)
                     {
                         if column.is_none() {
-                            let per_alt: Vec<&str> =
-                                value_of(field).unwrap_or("").split(',').collect();
-                            let own = if per_alt.len() == alts.len() {
-                                i
-                            } else if per_alt.len() == 1 {
-                                0
-                            } else {
-                                return Err(format!(
-                                    "{field} has {} values for {} alternate alleles",
-                                    per_alt.len(),
-                                    alts.len()
-                                ));
-                            };
-                            *value = rule.read(per_alt.get(own).copied().unwrap_or(""));
+                            let text = value_of(field).unwrap_or("");
+                            *value = rule.read(value_of_alt(field, text, [i, alts.len()])?);
                         }
                     }
                     for (field, ((name, number), (column, rule))) in
@@ -515,7 +490,17 @@ impl Source {
                             collected.texts.extend(terms.map(|term| (field, term)));
                         }
                     }
-                    input.push(contig, [pos, reference, alt], collected)?;
+                    if alt.starts_with('<') && !is_named {
+                        // VEP writes `deletion` for `<DEL>`, which can stand for two alleles.
+                        input.symbolic = input.symbolic.saturating_add(1);
+                        continue;
+                    }
+                    input.push(
+                        contig,
+                        [pos, reference, alt],
+                        Some(Event::of(&value_of, i)),
+                        collected,
+                    )?;
                 }
                 Ok(())
             }
@@ -573,6 +558,7 @@ impl AnnotationInput {
         &mut self,
         contig: Option<ContigId>,
         [pos, reference, alt]: [&str; 3],
+        event: Option<Event<'_>>,
         collected: Collected<'_>,
     ) -> Result<(), String> {
         self.alleles = self.alleles.saturating_add(1);
@@ -586,13 +572,19 @@ impl AnnotationInput {
         // Position 0 is the telomere, at which the store holds no alleles.
         let position = position
             .checked_sub(1)
-            .filter(|_| is_sequence(reference) && is_sequence(alt));
+            .filter(|_| is_sequence(reference) && (is_sequence(alt) || event.is_some()));
         let Some(position) = position else {
             self.symbolic = self.symbolic.saturating_add(1);
             return Ok(());
         };
-        let (pos_0based, ref_bases, alt_bases) =
-            normalize_linear_allele(position, reference.as_bytes(), alt.as_bytes());
+        let (pos_0based, ref_bases, alt_bases) = if is_sequence(alt) {
+            normalize_linear_allele(position, reference.as_bytes(), alt.as_bytes())
+        } else {
+            let ref_bases = reference.to_ascii_uppercase().into_bytes();
+            (position, ref_bases, normalize_alt_bytes(alt))
+        };
+        let event = event.filter(|_| alt.starts_with('<'));
+        let span = event.map(|event| event.span(contig, position, &ref_bases, alt));
         let (effects, numbers, texts) = collected
             .intern(&mut self.genes, &mut self.effects)
             .map_err(|e| e.to_string())?;
@@ -604,6 +596,7 @@ impl AnnotationInput {
                 pos_0based,
                 ref_bases,
                 alt_bases,
+                span,
                 effects,
                 numbers,
                 texts,

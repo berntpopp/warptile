@@ -48,7 +48,8 @@ pub use self::notes::IngestNotes;
 pub(crate) use self::record::ploidy_exception;
 pub use self::source::{open_text, unusual_source};
 pub use self::spool::{SpooledCallsets, spool_vcf_or_bcf_path};
-pub(crate) use self::sv::{compute_linear_allele_flags, normalize_alt_bytes};
+pub(crate) use self::sv::compute_linear_allele_flags;
+pub use self::sv::{SymbolicSvInput, normalize_alt_bytes, symbolic_span};
 pub use held_capsules::HeldCapsules;
 
 use std::collections::BTreeMap;

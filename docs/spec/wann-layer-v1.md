@@ -85,7 +85,10 @@ that no other allele uses.
 ## Matching
 
 Input alleles are trimmed in the same way as on ingest (shared suffix, then shared prefix, keeping one
-base) and matched by contig, position, `REF` and `ALT`. An effect belongs to one allele and one gene:
+base) and matched by contig, position, `REF` and `ALT`. Symbolic alleles such as `<DEL>` also need the same end, from
+`END` or else `SVLEN`, because a store can have several of one type at a position. Tables do not state it, so their
+symbolic alleles are left out and counted, as are those that VEP names only by type in records with several
+alternate alleles without `ALLELE_NUM`. An effect belongs to one allele and one gene:
 
 - `CSQ`: by `ALLELE_NUM` if present, otherwise by the allele name of VEP, which leaves out the first
   base of insertions and deletions.
