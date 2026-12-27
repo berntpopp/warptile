@@ -351,7 +351,7 @@ mod tests {
             .collect();
         let relatives = Relatives::new(&pairs, subjects).unwrap();
         let mut model =
-            CaseControlModel::new(kind, &phenotypes, Some(&covariates), subjects).unwrap();
+            CaseControlModel::new(kind, &phenotypes, Some(&covariates), &[], subjects).unwrap();
         model.correct_for(&relatives).unwrap();
         model
     }

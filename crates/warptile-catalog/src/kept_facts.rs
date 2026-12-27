@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 use rayon::prelude::*;
 use warptile_core::{CoreError, StorageProfile};
-use warptile_stripe::SuperTileView;
+use warptile_stripe::{SuperTileView, TileView};
 
 use crate::facts::{Fact, WindowFact};
 use crate::tile_codec::{
@@ -39,7 +39,7 @@ pub fn facts_kept_by(
             let stripe = first.subject().stripe_id()?;
             let live: Vec<Fact> = group.iter().map(|(_, fact)| *fact).collect();
             let tile = build_wtl_supertile_with_options(*window, stripe, 0, &live, options)?;
-            let view = SuperTileView::open(Bytes::from(tile.wtl_bytes))?;
+            let view = TileView::from(SuperTileView::open(Bytes::from(tile.wtl_bytes))?);
             let facts = extract_facts_from_tile_view(stripe, &view, tile.aux_data.as_ref())?;
             Ok(facts.into_keys().map(|fact| (*window, fact)).collect())
         })

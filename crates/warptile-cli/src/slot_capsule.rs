@@ -240,7 +240,7 @@ impl SlotCapsule {
         facts: &BTreeSet<WindowFact>,
         (named, shared): (&[CohortVariantSite], Option<u64>),
     ) -> Result<Self, CoreError> {
-        Self::new(lists, facts, &meta.sites, named, shared)
+        Self::new(lists, facts, meta.sorted_sites()?, named, shared)
     }
 
     /// A callset as the tiles would have it if it were current. `in_file` are the sorted sites of its

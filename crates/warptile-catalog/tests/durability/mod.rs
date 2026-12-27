@@ -4,11 +4,12 @@
 
 use std::path::Path as FsPath;
 
+use warptile_catalog::facts::derive_callset_facts;
 use warptile_catalog::{CallsetSubmission, EngineConfig, LocusQuery, WarptileEngine};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallsetId, CapsuleVariantRecord, ContigId,
-    CoordSystemDigest, GenotypeCall, GlobalSubjectId, LocalSubjectId, LocusAnchor, ModalitySlot,
-    PartitionKind, PhaseInfo, SubjectStripeId, VariantClass,
+    CoordSystemDigest, CoreError, GenotypeCall, GlobalSubjectId, LocalSubjectId, LocusAnchor,
+    ModalitySlot, PartitionKind, PhaseInfo, SexKaryotype, SubjectStripeId, VariantClass,
 };
 
 pub const CHR1: ContigId = ContigId(1);
@@ -92,6 +93,30 @@ pub async fn open(dir: &FsPath, durable_wal: bool) -> WarptileEngine {
     WarptileEngine::open_local(dir, cfg(durable_wal))
         .await
         .expect("open store")
+}
+
+/// Adds everybody in one bulk session.
+pub async fn import(
+    e: &mut WarptileEngine,
+    callsets: &[CallsetSubmission],
+) -> Result<(), CoreError> {
+    let mut chunks = std::collections::BTreeMap::new();
+    for sub in callsets {
+        let stripe = sub.subject.stripe_id()?;
+        for (window, fact) in derive_callset_facts(sub, 1)? {
+            let facts: &mut Vec<_> = chunks.entry((stripe, window)).or_default();
+            facts.push(fact);
+        }
+    }
+    let meta = callsets
+        .iter()
+        .map(|s| (s.callset_id, s.subject, s.modality, s.partition, None));
+    let meta: Vec<_> = meta.collect();
+    let capsules = callsets
+        .iter()
+        .map(|s| (s.callset_id, s.subject, s.capsule_bytes.clone()));
+    let done = e.ingest_bulk_window_stream(meta, SexKaryotype::XX, [chunks], capsules);
+    done.await.map(|_| ())
 }
 
 pub fn ac(engine: &WarptileEngine) -> u64 {

@@ -17,6 +17,7 @@ use warptile_stripe::{BoundaryIndex, SuperTile};
 use crate::engine::WarptileEngine;
 use crate::engine_commit::StagedStripeCompaction;
 use crate::engine_rewrite::{NewTile, StoredWindow, rewrite_windows};
+use crate::manifest::StripeStateRef;
 use crate::memwal::{CATALOG_WINDOW, WalRecord};
 use crate::tile_codec::TileAuxData;
 
@@ -99,10 +100,7 @@ pub(crate) async fn shred_and_scrub_stripe_inplace(
     let skip_aux = !engine.storage_profile().has_aux_column();
 
     let windows = engine.stored_windows_of(stripe);
-    let old_keys: Vec<String> = windows
-        .iter()
-        .filter_map(|(_, tile)| Some(tile.as_ref()?.object_key.clone()))
-        .collect();
+    let old: Vec<StripeStateRef> = windows.iter().filter_map(|w| w.1.clone()).collect();
     let scrub =
         move |stored: StoredWindow| scrub_window(stored, stripe, generation, &shred_bm, skip_aux);
     let tiles = (stripe, generation, folded_lsn);
@@ -125,8 +123,8 @@ pub(crate) async fn shred_and_scrub_stripe_inplace(
         }
     }
     engine.flush_with_compactions(&[staged], None).await?;
-    for key in old_keys {
-        engine.tile_cache.invalidate(&key);
+    for tile in &old {
+        engine.tile_cache.invalidate_tile(tile);
     }
     Ok(pruned.into_iter().collect())
 }

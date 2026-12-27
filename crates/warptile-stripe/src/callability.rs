@@ -190,6 +190,12 @@ impl CallabilityPlane {
         &self.bsi
     }
 
+    /// The underlying [`ComplementBsiWindow`] itself.
+    #[must_use]
+    pub fn into_bsi(self) -> ComplementBsiWindow {
+        self.bsi
+    }
+
     /// Builds the plane from per-subject band intervals via [`ComplementBsiBuilder`]; uncovered
     /// positions default to [`CallabilityBand::Band0Uncallable`].
     ///

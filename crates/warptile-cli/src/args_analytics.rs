@@ -116,6 +116,24 @@ pub struct GwasArgs {
     /// `--format gwas-ssf` implies this option, because it has no such column.
     #[arg(long, requires = "case_control")]
     pub exact_firth: bool,
+    /// Account for a prediction of the trait from the common alleles of all other autosomes than that
+    /// of the tested allele (LOCO), as REGENIE does.
+    ///
+    /// This removes the inflation that many small effects, ancestry and distant relatives cause, and
+    /// finds more alleles for heritable traits. It needs sites of the whole genome and a few hundred
+    /// people or more. A quantitative trait is tested less its prediction, which `XTY` is then about;
+    /// for a case-control trait, the prediction is a covariate. Can be combined with `--related`.
+    #[arg(long)]
+    pub loco: bool,
+    /// Most sites for `--loco`; 0 means all. If more have a frequency of the rarer allele of 1 % and a
+    /// call rate of 95 %, they are thinned out evenly.
+    #[arg(
+        long,
+        value_name = "SITES",
+        default_value_t = 100_000,
+        requires = "loco"
+    )]
+    pub loco_sites: usize,
     /// Which alleles to test.
     #[command(flatten)]
     pub filter: FilterArgs,

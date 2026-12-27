@@ -182,7 +182,7 @@ test "$(visible a $bucket 2 1.vcf 2.vcf)" = 2
 refused "are not complete" on reader $bucket compact
 on elsewhere $bucket/2 init >/dev/null
 add elsewhere $bucket/2 1
-cp "$work/elsewhere/warptile_meta/alleles.wmeta" "$work/b/warptile_meta/"
+cp -r "$work/elsewhere/warptile_meta/"{alleles.wmeta,alleles} "$work/b/warptile_meta/"
 refused "are not complete" on b $bucket compact
 refused "are not complete" add b $bucket 3
 [[ -z $(python3 -I "$here/objects.py" "$GOOGLE_BASE_URL" "bucket/old/meta/(HEAD|files)") ]] ||

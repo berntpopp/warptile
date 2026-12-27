@@ -1,5 +1,7 @@
 //! Small dense triangular systems and the collinearity checks of `plink2 --glm`.
 
+use crate::analytics::u64_to_f64;
+
 /// Largest absolute correlation of two predictors (`plink2 --max-corr` default).
 pub(crate) const MAX_CORRELATION: f64 = 0.999;
 /// Largest variance inflation factor of a predictor (`plink2 --vif` default).
@@ -215,4 +217,30 @@ pub(crate) fn collinear_column(
         }
     }
     Collinear::Inflated(column(nth), f64::INFINITY)
+}
+/// Shifts the values to mean zero.
+pub(crate) fn subtract_mean(values: &mut [f64]) {
+    // The second pass removes the rounding error of the first.
+    for _ in 0..2 {
+        let mut mean = 0.0;
+        for (v, n) in values.iter().zip(1_u64..) {
+            mean += (v - mean) / u64_to_f64(n);
+        }
+        for v in values.iter_mut() {
+            *v -= mean;
+        }
+    }
+}
+
+/// Removes from `values` its projection onto each orthonormal column, twice for full precision.
+pub(crate) fn orthogonalise(values: &mut [f64], basis: &[Vec<f64>]) {
+    for _ in 0..2 {
+        for q in basis {
+            let along = dot(values, q);
+            for (v, q) in values.iter_mut().zip(q) {
+                *v -= along * q;
+            }
+        }
+        subtract_mean(values);
+    }
 }

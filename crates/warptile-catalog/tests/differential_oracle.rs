@@ -16,6 +16,7 @@ use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use tempfile::TempDir;
 use warptile_catalog::WarptileEngine;
+use warptile_catalog::tile_parts::TilePartLimits;
 use warptile_core::{CallabilityBand, StorageProfile, VariantClass, WindowId};
 
 use crate::oracle_model::Universe;
@@ -32,6 +33,20 @@ use crate::oracle_model::ops::{
 use crate::oracle_model::ops_exec::apply_op;
 use crate::oracle_model::ops_versions::{Payload, VersionOp, apply_version_op, arb_version_ops};
 use crate::oracle_model::oracle::ReferenceOracle;
+
+/// Adds a part for every import that may have one, until there are three.
+const SMALL_PARTS: TilePartLimits = TilePartLimits {
+    min_bytes: 0,
+    max_parts: 3,
+    growth: 0,
+};
+
+const PROFILES: [StorageProfile; 4] = [
+    StorageProfile::ClinicalDual,
+    StorageProfile::BiobankDual,
+    StorageProfile::LocusBcf,
+    StorageProfile::LocusGt,
+];
 
 fn block_on<F: std::future::Future<Output = ()>>(fut: F) {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -294,15 +309,17 @@ fn differential_summaries_after_batches() {
     let everybody: Vec<usize> = (0..10).collect();
     let steps = (
         prop::collection::vec(arb_people_op(vec![0, 3, 5, 8]), 2..=6),
-        prop::collection::vec(arb_step(everybody.clone(), everybody), 3..=8),
+        prop::collection::vec(arb_step(4, everybody.clone(), everybody), 3..=8),
+        prop::sample::select(PROFILES.to_vec()),
         any::<bool>(),
     );
-    let run = |(first, steps, tiles_only): (Vec<Op>, Vec<Step>, bool)| {
+    let run = |(first, steps, profile, parts): (Vec<Op>, Vec<Step>, StorageProfile, bool)| {
         block_on(async {
             let universe = Universe::standard();
             let mut cfg = universe.engine_config();
-            if tiles_only {
-                cfg.storage_profile = StorageProfile::LocusGt;
+            cfg.storage_profile = profile;
+            if parts {
+                cfg.tile_part_limits = SMALL_PARTS;
             }
             let mut engine = WarptileEngine::init_in_memory(cfg.clone()).await.unwrap();
             let mut oracle = ReferenceOracle::new(&cfg);
@@ -336,6 +353,66 @@ fn differential_summaries_after_batches() {
     assert!(compared > 500, "{compared}");
 }
 
+/// Tiles divided into parts by imports, between changes of any other kind, answer every question
+/// like the reference after every step, also when the store is opened again.
+#[test]
+fn differential_tiles_with_parts() {
+    let seen = std::cell::Cell::new((0, 0, 0));
+    let config = ProptestConfig {
+        cases: 32,
+        max_shrink_iters: 2_048,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let everybody: Vec<usize> = (0..10).collect();
+    let steps = (
+        prop::collection::vec(arb_step(3, everybody.clone(), everybody), 5..=10),
+        prop::sample::select(PROFILES.to_vec()),
+    );
+    let run = |(steps, profile): (Vec<Step>, StorageProfile)| {
+        block_on(async {
+            let dir = TempDir::new().unwrap();
+            let universe = Universe::standard();
+            let mut cfg = universe.engine_config();
+            cfg.storage_profile = profile;
+            cfg.tile_part_limits = SMALL_PARTS;
+            let mut engine = WarptileEngine::open_local(dir.path(), cfg.clone())
+                .await
+                .unwrap();
+            let mut oracle = ReferenceOracle::new(&cfg);
+            let mut next = 1_u64;
+            for (idx, step) in steps.iter().enumerate() {
+                let ctx = format!("parts step={idx} {step:?}");
+                let before = engine.current_snapshot().counts.divided_tiles;
+                apply_step(&mut engine, &mut oracle, &universe, step, &mut next).await;
+                assert_full_equivalence(&engine, &oracle, &universe, &ctx).await;
+                assert_scores_and_associations(&engine, &oracle, &universe, &ctx);
+                let after = engine.current_snapshot().counts.divided_tiles;
+                let (states, changed, most) = seen.get();
+                seen.set((
+                    states + usize::from(after > 0),
+                    changed + usize::from(before > 0 && matches!(step, Step::Other(_))),
+                    most.max(after),
+                ));
+                if idx % 3 == 2 {
+                    engine.flush().await.unwrap();
+                    drop(engine);
+                    engine = WarptileEngine::open_local(dir.path(), cfg.clone())
+                        .await
+                        .unwrap();
+                    assert_full_equivalence(&engine, &oracle, &universe, &ctx).await;
+                }
+            }
+        });
+        Ok(())
+    };
+    TestRunner::new(config).run(&steps, run).unwrap();
+    println!("{:?}", seen.get());
+    let (states, changed, _) = seen.get();
+    assert!(states > 60, "{states} states with parts");
+    assert!(changed > 10, "{changed} other changes of stores with parts");
+}
+
 #[tokio::test]
 async fn adversarial_boundary_crossing_spanning_deletion_window_0_to_1() {
     adversarial_core::run_boundary_crossing_spanning_deletion().await;
@@ -343,7 +420,7 @@ async fn adversarial_boundary_crossing_spanning_deletion_window_0_to_1() {
 
 #[tokio::test]
 async fn adversarial_common_rare_promotion_demotion_5pct_compaction_sibling_isolation() {
-    adversarial_core::run_common_rare_promotion_demotion_5pct_compaction().await;
+    Box::pin(adversarial_core::run_common_rare_promotion_demotion_5pct_compaction()).await;
 }
 
 #[tokio::test]

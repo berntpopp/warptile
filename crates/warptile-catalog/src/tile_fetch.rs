@@ -39,11 +39,6 @@ enum FetchRequest {
         key: String,
         reply: mpsc::SyncSender<Result<Bytes, CoreError>>,
     },
-    Pair {
-        key_a: String,
-        key_b: String,
-        reply: mpsc::SyncSender<Result<(Bytes, Bytes), CoreError>>,
-    },
     Range {
         key: String,
         range: Range<u64>,
@@ -54,6 +49,11 @@ enum FetchRequest {
         ranges: Vec<Range<u64>>,
         reply: mpsc::SyncSender<Result<Vec<Bytes>, CoreError>>,
     },
+}
+
+fn received(reply: &mpsc::Receiver<Result<Bytes, CoreError>>) -> Result<Bytes, CoreError> {
+    let reply = reply.recv();
+    reply.map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
 }
 
 async fn fetch_object(store: &Arc<dyn ObjectStore>, key: &str) -> Result<Bytes, CoreError> {
@@ -122,17 +122,6 @@ impl Fetcher {
                                 let res = fetch_object(&store, &key).await;
                                 let _ = reply.send(res);
                             }
-                            FetchRequest::Pair {
-                                key_a,
-                                key_b,
-                                reply,
-                            } => {
-                                let res = tokio::try_join!(
-                                    fetch_object(&store, &key_a),
-                                    fetch_object(&store, &key_b),
-                                );
-                                let _ = reply.send(res);
-                            }
                             FetchRequest::Range { key, range, reply } => {
                                 let res = fetch_range(&store, &key, range).await;
                                 let _ = reply.send(res);
@@ -168,39 +157,27 @@ impl Fetcher {
         if let Some(found) = self.local(key, read_all) {
             return Ok(found);
         }
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(FetchRequest::Single {
-                key: key.to_owned(),
-                reply: reply_tx,
-            })
-            .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
+        received(&self.request(key)?)
     }
 
-    pub(crate) fn fetch_pair_sync(
-        &self,
-        key_a: &str,
-        key_b: &str,
-    ) -> Result<(Bytes, Bytes), CoreError> {
-        if let Some(a) = self.local(key_a, read_all)
-            && let Some(b) = self.local(key_b, read_all)
-        {
-            return Ok((a, b));
+    /// Reads objects at the same time.
+    pub(crate) fn fetch_all_sync(&self, keys: &[&str]) -> Result<Vec<Bytes>, CoreError> {
+        let local = keys.iter().map(|key| self.local(key, read_all));
+        if let Some(found) = local.collect() {
+            return Ok(found);
         }
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let replies = keys.iter().map(|key| self.request(key));
+        let replies = replies.collect::<Result<Vec<_>, _>>()?;
+        replies.iter().map(received).collect()
+    }
+
+    fn request(&self, key: &str) -> Result<mpsc::Receiver<Result<Bytes, CoreError>>, CoreError> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        let key = key.to_owned();
         self.tx
-            .send(FetchRequest::Pair {
-                key_a: key_a.to_owned(),
-                key_b: key_b.to_owned(),
-                reply: reply_tx,
-            })
+            .send(FetchRequest::Single { key, reply })
             .map_err(|_| CoreError::Storage("tile cache I/O worker shut down".to_owned()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| CoreError::Storage("tile cache I/O worker dropped reply".to_owned()))?
+        Ok(receiver)
     }
 
     pub(crate) fn fetch_range_sync(
@@ -268,6 +245,9 @@ mod tests {
             assert_eq!(fetcher.fetch_range_sync("a.wtl", 2..5).unwrap(), "234");
             let parts = fetcher.fetch_ranges_sync("a.wtl", vec![8..10, 0..1]);
             assert_eq!(parts.unwrap(), ["89", "0"]);
+            let all = fetcher.fetch_all_sync(&["a.wtl", "a.wtl"]);
+            assert_eq!(all.unwrap(), ["0123456789", "0123456789"]);
+            assert!(fetcher.fetch_all_sync(&["a.wtl", "b.wtl"]).is_err());
             assert!(fetcher.fetch_sync("b.wtl").is_err());
             assert!(fetcher.fetch_range_sync("a.wtl", 20..21).is_err());
         }

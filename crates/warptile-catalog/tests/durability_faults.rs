@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use durability::{ac, assert_capsule, cfg, sub, subj};
+use durability::{ac, assert_capsule, cfg, import, sub, subj};
 use futures_util::stream::{BoxStream, StreamExt as _, TryStreamExt as _};
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -26,6 +26,7 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
+use warptile_catalog::tile_parts::TilePartLimits;
 use warptile_catalog::{
     CallsetStatus, CasStrategy, CleanupScope, CompactionOptions, EngineConfig,
     ObjectStoreCatalogKv, WarptileEngine,
@@ -149,6 +150,13 @@ async fn open(
     let kv = ObjectStoreCatalogKv::new(Arc::clone(&store), "catalog", strategy);
     let config = EngineConfig {
         many_changes: BATCH.len(),
+        tile_part_limits: TilePartLimits {
+            min_bytes: 0,
+            max_parts: 3,
+            growth: 2,
+        },
+        // Both ways to read callsets must survive the faults.
+        callsets_on_demand: strategy == CasStrategy::VersionedCreate,
         ..cfg(true)
     };
     WarptileEngine::open_with(store, kv, config).await
@@ -172,6 +180,8 @@ struct Client {
     purge: Option<bool>,
     /// Exactly one of callset 6 and [`VERSION`] is the current one, whichever calls failed.
     one_current: bool,
+    /// Tiles that had parts when a person was erased and when others were replaced.
+    divided: [u64; 2],
 }
 
 /// Second callset of the slot of callset 6.
@@ -352,7 +362,14 @@ async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy
     let Ok(mut e) = open(Arc::clone(store), s).await else {
         return;
     };
-    for step in 0..20 {
+    let steps = (0..10).chain([20, 21, 10, 11, 22, 23]).chain(12..20);
+    for step in steps {
+        let divided = e.current_snapshot().counts.divided_tiles;
+        match step {
+            10 => client.divided[0] = divided,
+            17 => client.divided[1] = divided,
+            _ => {}
+        }
         let result = match step {
             // Fills and seals pack 0, then opens pack 1.
             0..=3 => {
@@ -402,6 +419,15 @@ async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy
             }
             11 => e.gc_unreferenced_objects().await.map(|_| ()),
             17 => batch_step(&mut e, client).await,
+            // Each adds a part to the tile of stripe 1.
+            20..=23 => {
+                let ids = [2 * step + 121, 2 * step + 221];
+                let people = ids.map(|id| sub(id, subject_of(id)));
+                let r = import(&mut e, &people[..=usize::from(step == 20)]).await;
+                let ids = &ids[..=usize::from(step == 20)];
+                client.note(ids, r.is_ok(), Told::Present);
+                r
+            }
             18 => e.clean_up_superseded().await.map(|_| ()),
             19 => e.clean_up(ALL).await.map(|_| ()),
             _ => version_step(&mut e, client, step).await,
@@ -488,6 +514,10 @@ async fn run_case(base: &InMemory, s: CasStrategy, fault: Fault, at: u64) -> u64
     client.check(&r, &label).await;
     let ids: BTreeSet<_> = r.callsets().map(|(id, _)| id).collect();
     assert!(ids.contains(&CallsetId(500)), "{label}");
+    if at == u64::MAX {
+        let divided = client.divided;
+        assert!(divided.iter().all(|&n| n > 0), "no parts: {divided:?}");
+    }
     writes.load(Ordering::SeqCst)
 }
 

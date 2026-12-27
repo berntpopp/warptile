@@ -420,10 +420,10 @@ impl LruSuperTileCache {
         query: &StripeLocusQuery<'_>,
         config: &CascadeConfig,
     ) -> Result<CascadeCounts, CoreError> {
-        if let Some(view) = self.get_cached_view(&state_ref.object_key) {
+        if let Some(view) = self.get_cached_view(state_ref) {
             return view.query_locus_counts(query, config);
         }
-        if state_ref.byte_len <= PARTIAL_FETCH_MIN_TILE_BYTES {
+        if !state_ref.parts.is_empty() || state_ref.byte_len <= PARTIAL_FETCH_MIN_TILE_BYTES {
             let view = self.get_or_load_view(state_ref)?;
             return view.query_locus_counts(query, config);
         }
@@ -458,12 +458,12 @@ impl LruSuperTileCache {
         query: &StripeLocusQuery<'_>,
         config: &CascadeConfig,
     ) -> Result<(CascadeCounts, CascadeResult), CoreError> {
-        if let Some(view) = self.get_cached_view(&state_ref.object_key) {
+        if let Some(view) = self.get_cached_view(state_ref) {
             let counts = view.query_locus_counts(query, config)?;
             let result = view.query_locus_an(query, config)?;
             return Ok((counts, result));
         }
-        if state_ref.byte_len <= PARTIAL_FETCH_MIN_TILE_BYTES {
+        if !state_ref.parts.is_empty() || state_ref.byte_len <= PARTIAL_FETCH_MIN_TILE_BYTES {
             let view = self.get_or_load_view(state_ref)?;
             let counts = view.query_locus_counts(query, config)?;
             let result = view.query_locus_an(query, config)?;

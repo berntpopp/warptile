@@ -219,7 +219,7 @@ fn is_used(site: &[Option<u32>]) -> bool {
     let called: Vec<u32> = site.iter().flatten().copied().collect();
     let count = |n: usize| f64::from(u32::try_from(n).unwrap());
     let frequency = f64::from(called.iter().sum::<u32>()) / (2.0 * count(called.len()));
-    frequency.min(1.0 - frequency) >= 0.01 && count(called.len()) >= 0.95 * count(PEOPLE)
+    frequency.min(1.0 - frequency) >= 0.01 && count(called.len()) >= 0.95 * count(site.len())
 }
 
 fn number(row: &Row, column: &str) -> f64 {
@@ -502,5 +502,108 @@ fn keep_and_unusable_files() {
             "{error}"
         );
         assert!(!out.exists());
+    }
+}
+
+/// Rows of a chromosome.
+fn on(rows: &[Row], contig: &str) -> Vec<Row> {
+    let rows = rows.iter().filter(|row| row["CHROM"] == contig);
+    rows.cloned().collect()
+}
+
+#[test]
+fn loco_accounts_for_the_other_chromosomes() {
+    let store = Store::new();
+    let mut random = Random(5);
+    // Many small effects on both chromosomes.
+    let mut values = vec![0.0; PEOPLE];
+    for site in store.dosages.iter().step_by(2) {
+        let effect = random.noise();
+        for (value, dosage) in values.iter_mut().zip(site) {
+            *value += effect * f64::from(dosage.unwrap_or(1));
+        }
+    }
+    let (mut level, mut status) = ("sample\tlevel\n".to_owned(), "sample\tstatus\n".to_owned());
+    let mean = values.iter().sum::<f64>() / 160.0;
+    for (person, value) in values.iter().enumerate().skip(2) {
+        writeln!(level, "{}\t{value:.4}", name(person)).unwrap();
+        let case = if *value > mean { "case" } else { "control" };
+        writeln!(status, "{}\t{case}", name(person)).unwrap();
+    }
+    let (level, status) = (
+        store.write("own.tsv", &level),
+        store.write("own_status.tsv", &status),
+    );
+    let quantitative = ["--phenotypes", &level];
+    let (_, plain) = store.table("gwas", &quantitative);
+    let loco = [&quantitative[..], &["--loco"]].concat();
+    let (described, rows) = store.table("gwas", &loco);
+    // The first two people have no trait.
+    let used = store.dosages.iter().filter(|site| is_used(&site[2..]));
+    let used = used.count();
+    assert_eq!(described["loco"]["sites"], used);
+    assert_eq!(described["loco"]["usable_sites"], used);
+    assert_eq!(described["loco"]["chromosomes"], 2);
+    let explained = &described["loco"]["explained_variance"]["level"];
+    assert!(explained.as_f64().unwrap() > 0.2, "{explained}");
+    // The same alleles, tested with less noise.
+    assert_eq!(rows.len(), plain.len());
+    for contig in ["chr1", "chr2", "chrX"] {
+        let (own, plain) = (on(&rows, contig), on(&plain, contig));
+        let known = |row: &&Row| row["SE"] != "NA";
+        assert_eq!(own.len(), plain.len());
+        let mut compared = 0;
+        for (row, plain) in own.iter().zip(&plain).filter(|(_, p)| known(p)) {
+            assert_eq!((&row["POS"], &row["N"]), (&plain["POS"], &plain["N"]));
+            assert!(number(row, "SE") < number(plain, "SE"), "{row:?}");
+            compared += 1;
+        }
+        assert_ne!(compared, 0, "{contig}");
+    }
+
+    let fewer = [&loco[..], &["--loco-sites", "300"]].concat();
+    let (described, rows) = store.table("gwas", &fewer);
+    let kept = described["loco"]["sites"].as_u64().unwrap();
+    assert!((150..=300).contains(&kept));
+    assert_eq!(described["loco"]["usable_sites"], used);
+
+    // The prediction is from the whole genome for a part of it, too.
+    let args = [&fewer[..], &["--contig", "chr2"]].concat();
+    assert_eq!(store.table("gwas", &args).1, on(&rows, "chr2"));
+
+    let relatives = store.relatives();
+    let cases = ["--phenotypes", &status, "--case-control"];
+    let (_, plain) = store.table("gwas", &cases);
+    let loco = ["--loco", "--loco-sites", "300"];
+    for more in [&loco[..], &[&loco[..], &["--related", &relatives]].concat()] {
+        let (_, rows) = store.table("gwas", &[&cases[..], more].concat());
+        assert_eq!(rows.len(), plain.len());
+        let tested = rows.iter().filter(|row| row["P"] != "NA");
+        assert!(tested.count() > SITES * 9 / 10);
+        assert_ne!(rows, plain);
+    }
+}
+
+#[test]
+fn loco_needs_people_and_chromosomes() {
+    let store = Store::new();
+    let mut few = "sample\tlevel\n".to_owned();
+    for person in 0..40 {
+        writeln!(few, "{}\t{}", name(person), person % 7).unwrap();
+    }
+    let few = store.write("few.tsv", &few);
+    let [level, _] = store.traits();
+    for (args, message) in [
+        (vec!["--phenotypes", &few, "--loco"], "more people"),
+        (
+            vec!["--phenotypes", &level, "--loco", "--loco-sites", "1"],
+            "at least two autosomes",
+        ),
+        (vec!["--phenotypes", &level, "--loco-sites", "9"], "--loco"),
+    ] {
+        let output = store.output("gwas", &args);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
     }
 }

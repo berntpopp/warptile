@@ -263,6 +263,17 @@ impl SuperTile {
         })
     }
 
+    /// Same as [`Self::decode_wire`] without the haplotype order. The tile can be read and united with
+    /// others, but not written again.
+    ///
+    /// # Errors
+    /// Same as [`Self::decode_wire`].
+    pub fn decode_without_phase(bytes: &[u8]) -> Result<Self, CoreError> {
+        Self::decode_sections(bytes, |view, stripe, modality| {
+            view.decode_section(stripe, modality)
+        })
+    }
+
     fn decode_sections<'a>(
         bytes: &'a [u8],
         decode: impl Fn(

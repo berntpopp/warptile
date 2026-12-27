@@ -235,7 +235,7 @@ impl WarptileEngine {
             ) else {
                 return Ok(None);
             };
-            stripes.push((subjects, tile.object_key.as_str()));
+            stripes.push((subjects, tile.data_key()));
             for entry in ctx.tile_cache.get_or_load_view(tile)?.section_directory()? {
                 modalities |= entry.modality.bit();
             }
@@ -246,7 +246,7 @@ impl WarptileEngine {
             let known = outdated.and_then(|old| known_digest(old, modalities, &subjects));
             let digest = match known {
                 Some(digest) => digest,
-                None => match stripe_digest(ctx, window, modalities, &subjects, tile)? {
+                None => match stripe_digest(ctx, window, modalities, &subjects, &tile)? {
                     Some((digest, _)) => digest,
                     None => return Ok(None),
                 },

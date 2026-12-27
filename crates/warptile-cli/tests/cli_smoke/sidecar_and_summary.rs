@@ -63,7 +63,7 @@ chr22\t140000\trs_w2\tC\tT\t99\tPASS\t.\tGT:GQ:DP\t1/1:90:40\t1/1:90:40\t0/1:85:
     assert!(!meta_dir.join("alleles.json").exists());
     assert!(!meta_dir.join("allele_owners.json").exists());
     let wmeta_bytes = fs::read(meta_dir.join("alleles.wmeta")).unwrap();
-    assert!(wmeta_bytes.starts_with(b"WMTA\x03\x00\x00\x00"));
+    assert!(wmeta_bytes.starts_with(b"WMTA\x04\x00\x00\x00"));
 
     // Query full region summary across all 3 windows with TSV output.
     let tsv_path = tmp.path().join("region_summary.tsv");

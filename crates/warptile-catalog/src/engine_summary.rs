@@ -8,6 +8,7 @@ use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
 
 use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::frame::{MAX_CONCURRENT_IO, fresh_object_uid, len_u64, put_create_bytes, run_bounded};
+use crate::manifest::StripeStateRef;
 use crate::manifest::WindowSummaryRef;
 use crate::window_summary::allele_list_digest;
 
@@ -125,15 +126,14 @@ impl WarptileEngine {
     /// before. For passes over many windows, which would otherwise fill the cache with tiles they
     /// need only once.
     pub(crate) fn leaving_tile_cache<T>(&self, window: WindowId, scan: impl FnOnce() -> T) -> T {
-        let tiles: Vec<&String> = self
+        let tiles: Vec<&StripeStateRef> = self
             .partitions
             .tiles_of_window(window)
-            .map(|tile| &tile.object_key)
-            .filter(|key| self.tile_cache.get_cached_view(key).is_none())
+            .filter(|tile| self.tile_cache.get_cached_view(tile).is_none())
             .collect();
         let result = scan();
-        for key in tiles {
-            self.tile_cache.invalidate(key);
+        for tile in tiles {
+            self.tile_cache.invalidate_tile(tile);
         }
         result
     }

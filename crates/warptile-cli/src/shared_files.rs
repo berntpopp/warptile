@@ -22,6 +22,7 @@ use crate::store_meta::{
     ALLELES_WMETA_FILE, ANNOTATIONS_DIR, CONTIGS_FILE, COVERAGE_DIR, HEADERS_FILE,
     LEGACY_ALLELES_JSON_FILE, REGIONS_DIR,
 };
+use crate::store_sites::PARTS_DIR;
 
 /// Object that names the current shared files.
 pub const HEAD: &str = "HEAD";
@@ -30,7 +31,8 @@ const RECORD_FILE: &str = ".shared.json";
 /// Files without any name of a person. Everything that is not listed here never leaves the machine
 /// unasked.
 const SHARED_FILES: [&str; 3] = [CONTIGS_FILE, ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE];
-const SHARED_DIRS: [&str; 5] = [
+const SHARED_DIRS: [&str; 6] = [
+    PARTS_DIR,
     ANNOTATIONS_DIR,
     COVERAGE_DIR,
     REGIONS_DIR,
@@ -322,6 +324,6 @@ pub fn now_known(path: &Path, content: StoredFile) -> Result<Known, CoreError> {
 
 /// Whether the name of the file has the hash of its content, so that it never changes.
 pub fn is_named_by_content(name: &str) -> bool {
-    name.strip_prefix(SHARDS_DIR)
-        .is_some_and(|rest| rest.starts_with('/'))
+    let dir = name.split_once('/').map(|(dir, _)| dir);
+    dir.is_some_and(|dir| dir == SHARDS_DIR || dir == PARTS_DIR)
 }

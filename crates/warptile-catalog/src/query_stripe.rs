@@ -5,15 +5,13 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use croaring::Bitmap;
 use warptile_core::{
     AlleleUid, CallabilityBand, ContigId, CoreError, ModalitySlot, PrecedenceOrder,
     SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
-    CallabilityForwardCursor, ModalitySection, SectionPhase, SitePlane, StarForwardCursor,
-    SuperTileView,
+    CallabilityForwardCursor, ModalitySection, SectionPhase, SitePlane, StarForwardCursor, TileView,
 };
 
 use crate::analytics_group_reads::Witnesses;
@@ -21,7 +19,7 @@ use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{CallFact, Fact, fold_facts, is_fact_live};
 use crate::manifest::StripeStateRef;
 use crate::model::SomaticHit;
-use crate::query::{QueryContext, ScanSubjects, collect_cold_somatic};
+use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
 use crate::query_overlay::{
@@ -187,7 +185,7 @@ pub(crate) struct StripeScan<'a> {
     pub(crate) stripe: SubjectStripeId,
     pub(crate) words: usize,
     /// Compacted tile, when one contributes.
-    pub(crate) view: Option<Arc<SuperTileView<Bytes>>>,
+    pub(crate) view: Option<Arc<TileView>>,
     pub(crate) aux: Option<Arc<TileAuxData>>,
     pub(crate) cold: Vec<Option<ColdSection>>,
     pub(crate) hot: Option<HotOverlay>,
@@ -212,7 +210,7 @@ pub(crate) struct StripeScan<'a> {
 
 /// Decodes a section. The facts of subjects with uncompacted deltas are taken from `whole` ones.
 fn load_section(
-    view: Option<&SuperTileView<Bytes>>,
+    view: Option<&TileView>,
     stripe: SubjectStripeId,
     modality: ModalitySlot,
     request: &ScanRequest,
@@ -276,11 +274,10 @@ impl<'a> StripeScan<'a> {
         let min_band = ctx.policy.min_ref_band;
         let mut hot_subjects = wal_subjects(window, ctx.wal.entries(window, stripe));
         ctx.scanned.restrict(stripe, &mut hot_subjects);
-        let tile_ref = ctx.partitions.tile_stripe_ref(window, stripe);
-        let tile_ref =
-            tile_ref.filter(|_| !matches!(ctx.scanned, ScanSubjects::OnlyUncompacted(_)));
-        let tile = tile_ref
-            .map(|sref| load_tile(ctx, sref, !hot_subjects.is_empty()))
+        let tile = ctx.partitions.tile_stripe_ref(window, stripe);
+        let tile = tile
+            .and_then(|sref| ctx.scanned.tile_of(sref))
+            .map(|sref| load_tile(ctx, &sref, !hot_subjects.is_empty()))
             .transpose()?;
         let (view, aux) = tile.unzip();
         let whole = !hot_subjects.is_empty();
@@ -378,7 +375,7 @@ impl<'a> StripeScan<'a> {
             .tile_stripe_ref(self.window, self.stripe);
         if self.aux.is_none()
             && let Some(sref) = tile_ref
-            && sref.aux_column_key.is_some()
+            && sref.may_have_aux()
         {
             self.aux = self.ctx.tile_cache.get_or_load_tile(sref)?.aux;
         }
@@ -604,9 +601,9 @@ fn load_tile(
     ctx: QueryContext<'_>,
     sref: &StripeStateRef,
     has_wal: bool,
-) -> Result<(SuperTileView<Bytes>, Option<Arc<TileAuxData>>), CoreError> {
+) -> Result<(TileView, Option<Arc<TileAuxData>>), CoreError> {
     let band0 = ctx.policy.min_ref_band == CallabilityBand::Band0Uncallable;
-    if sref.aux_column_key.is_some() && (band0 || has_wal) {
+    if sref.may_have_aux() && (band0 || has_wal) {
         let cached = ctx.tile_cache.get_or_load_tile(sref)?;
         Ok((cached.view, cached.aux))
     } else {

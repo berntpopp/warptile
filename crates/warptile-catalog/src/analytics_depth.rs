@@ -1,6 +1,7 @@
 //! Treats the genotypes of subjects without enough reads at a position as missing.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use warptile_core::{CoreError, GlobalSubjectId, WindowId};
 
@@ -26,9 +27,10 @@ type Read = dyn Fn(WindowId) -> Result<Vec<CoverageChange>, CoreError> + Send + 
 ///
 /// Coverage is stored as tracks, and subjects can share one, such as the target regions of a
 /// capture kit.
+#[derive(Clone)]
 pub struct DepthFilter {
     track_of: BTreeMap<GlobalSubjectId, u32>,
-    read: Box<Read>,
+    read: Arc<Read>,
 }
 
 impl DepthFilter {
@@ -40,7 +42,7 @@ impl DepthFilter {
     ) -> Self {
         Self {
             track_of,
-            read: Box::new(read),
+            read: Arc::new(read),
         }
     }
 }

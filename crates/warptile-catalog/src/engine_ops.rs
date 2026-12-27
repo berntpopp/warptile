@@ -143,11 +143,7 @@ impl WarptileEngine {
         old_callset: CallsetId,
         new_submission: &CallsetSubmission,
     ) -> Result<CallsetDescriptor, CoreError> {
-        let old = self
-            .partitions
-            .callsets
-            .get(&old_callset)
-            .ok_or_else(|| CoreError::NotFound(format!("callset {}", old_callset.0)))?;
+        let old = self.partitions.callsets.known(old_callset)?;
         ensure_active_callset(&old)?;
         self.ensure_not_shredded(old.subject)?;
         self.ensure_fresh_callset_id(new_submission.callset_id)?;
@@ -384,11 +380,7 @@ impl WarptileEngine {
     /// [`CoreError::Storage`] if already inactive.
     pub fn delete_callset(&mut self, callset: CallsetId) -> Result<(), CoreError> {
         self.ensure_no_bulk_session()?;
-        let desc = self
-            .partitions
-            .callsets
-            .get(&callset)
-            .ok_or_else(|| CoreError::NotFound(format!("callset {}", callset.0)))?;
+        let desc = self.partitions.callsets.known(callset)?;
         ensure_active_callset(&desc)?;
         self.retire_active(&desc, CallsetStatus::Deleted, RetireReason::Deleted)
     }

@@ -99,7 +99,7 @@ pub async fn alone(
     view.register_subject_karyotype(owner.subject, karyotype)?;
     add(&mut view, &capsule, id, owner).await?;
     let mut only = meta.clone();
-    only.sites = capsule.all_sites();
+    only.set_sites(capsule.all_sites());
     Ok((view, only))
 }
 

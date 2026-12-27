@@ -14,9 +14,12 @@ use warptile_core::{
 };
 
 use crate::blob_pack::BlobPackDescriptor;
+use crate::callset_page::{CallsetPage, Totals};
+use crate::callset_stored::StoredPages;
+use crate::callset_table::CallsetTable;
 use crate::compact_pages::{
-    MAGIC_KV_PARTITION_V2, decode_callsets, decode_karyotypes, decode_packs, encode_callsets,
-    encode_karyotypes, encode_packs,
+    MAGIC_KV_PARTITION_V2, decode_karyotypes, decode_packs, encode_callsets, encode_karyotypes,
+    encode_packs, encode_subjects,
 };
 use crate::frame::{
     MAGIC_KV_PARTITION_V1, MAX_CONCURRENT_IO, decode_json_frame, encode_json_frame,
@@ -25,8 +28,8 @@ use crate::frame::{
 use crate::karyotype_block::KaryotypeBlock;
 use crate::kv::CatalogKvStore;
 use crate::manifest::{
-    AnnotationTableRef, CallsetDescriptor, ManifestManager, PartitionPointers, StripeVectorRecord,
-    SuperTileDescriptor,
+    AnnotationTableRef, CallsetDescriptor, ManifestManager, ManifestSnapshot, PartitionPointers,
+    StripeVectorRecord, SuperTileDescriptor,
 };
 use crate::partitions::{CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
 
@@ -78,22 +81,25 @@ impl<'a> KvLoadJob<'a> {
         }
     }
 
-    fn decode(self, raw: Bytes) -> Result<KvLoadedRecord, CoreError> {
+    fn decode(self, raw: &[u8]) -> Result<KvLoadedRecord, CoreError> {
         Ok(match self {
-            Self::Cs(_) => KvLoadedRecord::Cs(decode_page(&raw)?),
-            Self::Callsets(page, _) => KvLoadedRecord::Callsets(page, raw),
-            Self::Pack(_) => KvLoadedRecord::Pack(decode_pack_page(&raw)?),
-            Self::Subj(stripe, _) => KvLoadedRecord::Subj(stripe, decode_subject_page(&raw)?),
-            Self::Tile(tile, _) => KvLoadedRecord::Tile(tile, decode_page(&raw)?),
-            Self::Vec(stripe, _) => KvLoadedRecord::Vec(stripe, decode_page(&raw)?),
-            Self::Ann(window, _) => KvLoadedRecord::Ann(window, decode_page(&raw)?),
+            Self::Cs(_) => KvLoadedRecord::Cs(decode_page(raw)?),
+            Self::Callsets(page, _) => {
+                CoreError::reject_newer(MAGIC_KV_PARTITION_V2, raw)?;
+                KvLoadedRecord::Callsets(page, CallsetPage::decode(page, raw)?)
+            }
+            Self::Pack(_) => KvLoadedRecord::Pack(decode_pack_page(raw)?),
+            Self::Subj(stripe, _) => KvLoadedRecord::Subj(stripe, decode_subject_page(raw)?),
+            Self::Tile(tile, _) => KvLoadedRecord::Tile(tile, decode_page(raw)?),
+            Self::Vec(stripe, _) => KvLoadedRecord::Vec(stripe, decode_page(raw)?),
+            Self::Ann(window, _) => KvLoadedRecord::Ann(window, decode_page(raw)?),
         })
     }
 }
 
 enum KvLoadedRecord {
     Cs(CsBucketPayload),
-    Callsets(u64, Bytes),
+    Callsets(u64, CallsetPage),
     Pack(Vec<BlobPackDescriptor>),
     Subj(SubjectStripeId, KaryotypeBlock),
     Tile(SuperTileId, SuperTileDescriptor),
@@ -172,6 +178,32 @@ impl CatalogPartitions {
         Self::load_with_scope(manifests, ptrs, true).await
     }
 
+    /// Like [`Self::load`] of the pages of `snapshot`, but callsets are read when they are needed,
+    /// if the store has an index of the subjects.
+    pub(crate) async fn load_on_demand<K: CatalogKvStore>(
+        manifests: &ManifestManager<K>,
+        snapshot: &ManifestSnapshot,
+        pages: &Arc<StoredPages>,
+    ) -> Result<Self, CoreError> {
+        let mut ptrs = snapshot.partitions.clone();
+        let is_indexed = ptrs.callsets.is_empty() || !ptrs.subjects.is_empty();
+        if !(ptrs.cs.is_empty() && is_indexed) {
+            return Self::load(manifests, &ptrs).await;
+        }
+        let callsets = std::mem::take(&mut ptrs.callsets);
+        let counts = &snapshot.counts;
+        let totals = Totals {
+            total: counts.total_callsets,
+            active: counts.active_callsets,
+            kept: counts.kept_callsets,
+            oldest: (counts.active_callsets > 0).then_some(counts.oldest_ingest_rules),
+        };
+        let mut out = Self::load(manifests, &ptrs).await?;
+        out.callsets =
+            CallsetTable::on_demand(Arc::clone(pages), &callsets, &ptrs.subjects, totals);
+        Ok(out)
+    }
+
     /// Concurrently loads only the query-essential partition namespaces (`subj/`, `tile/`, `vec/`,
     /// `ann/`), skipping `cs/` and `pack/` completely for fast read-only opens.
     ///
@@ -199,26 +231,23 @@ impl CatalogPartitions {
             .await?;
             let loaded: Vec<KvLoadedRecord> = raw
                 .into_par_iter()
-                .map(|(job, raw)| job.decode(raw))
+                .map(|(job, raw)| job.decode(&raw))
                 .collect::<Result<_, _>>()?;
             for item in loaded {
-                out.insert_loaded(item)?;
+                out.insert_loaded(item);
             }
         }
         Ok(out)
     }
 
-    fn insert_loaded(&mut self, item: KvLoadedRecord) -> Result<(), CoreError> {
+    fn insert_loaded(&mut self, item: KvLoadedRecord) {
         match item {
             KvLoadedRecord::Cs(p) => {
                 for desc in p.entries.into_values() {
                     self.callsets.insert(desc);
                 }
             }
-            KvLoadedRecord::Callsets(page, raw) => {
-                CoreError::reject_newer(MAGIC_KV_PARTITION_V2, &raw)?;
-                decode_callsets(page, &raw, &mut self.callsets)?;
-            }
+            KvLoadedRecord::Callsets(id, page) => self.callsets.add_page(id, page),
             KvLoadedRecord::Pack(packs) => {
                 let packs = packs.into_iter().map(|p| (p.pack_id, p));
                 self.blob_packs.extend(packs);
@@ -238,7 +267,6 @@ impl CatalogPartitions {
                 self.annotations.insert(window, rec);
             }
         }
-        Ok(())
     }
 
     /// Persists all dirty partition pages as immutable content-addressed KV records (`PutMode::Create`,
@@ -260,6 +288,13 @@ impl CatalogPartitions {
             self.callsets.page_ids().collect()
         };
         jobs.extend(callsets.into_iter().map(PageId::Callsets));
+        // Without a page there is no index yet. All callsets are in memory then.
+        let stripes: BTreeSet<u64> = if base_ptrs.subjects.is_empty() {
+            self.callsets.loaded_stripes().collect()
+        } else {
+            dirty.index_stripes.clone()
+        };
+        jobs.extend(stripes.into_iter().map(PageId::Subjects));
         jobs.extend(dirty.subj_stripes.iter().copied().map(PageId::Subj));
         jobs.extend(dirty.pack_buckets.iter().copied().map(PageId::Pack));
         jobs.extend(dirty.tiles.iter().copied().map(PageId::Tile));
@@ -283,6 +318,7 @@ impl CatalogPartitions {
         for (page, key) in written {
             match page {
                 PageId::Callsets(p) => set_pointer(&mut ptrs.callsets, p, key),
+                PageId::Subjects(s) => set_pointer(&mut ptrs.subjects, s, key),
                 PageId::Subj(s) => set_pointer(&mut ptrs.subj, s, key),
                 PageId::Pack(b) => set_pointer(&mut ptrs.pack, b, key),
                 PageId::Tile(t) => set_pointer(&mut ptrs.tile, t, key),
@@ -301,6 +337,13 @@ impl CatalogPartitions {
                 Some(page) => frame(format!("cs/p{id:08}"), encode_callsets(id, page)),
                 None => Ok(None),
             },
+            PageId::Subjects(stripe) => {
+                let runs = self.callsets.subjects_of(stripe);
+                if runs.is_empty() {
+                    return Ok(None);
+                }
+                frame(format!("cs/i{stripe:010}"), encode_subjects(stripe, &runs))
+            }
             PageId::Pack(bucket) => {
                 let (lo, hi) = bucket_bounds(bucket, PACK_BUCKET_SHIFT);
                 let packs = self.blob_packs.range(BlobPackId(lo)..=BlobPackId(hi));
@@ -348,6 +391,7 @@ impl CatalogPartitions {
 #[derive(Debug, Clone, Copy)]
 enum PageId {
     Callsets(u64),
+    Subjects(u64),
     Subj(SubjectStripeId),
     Pack(u64),
     Tile(SuperTileId),
@@ -360,6 +404,7 @@ impl PageId {
     fn pointer(self, ptrs: &PartitionPointers) -> Option<&String> {
         match self {
             Self::Callsets(p) => ptrs.callsets.get(&p),
+            Self::Subjects(s) => ptrs.subjects.get(&s),
             Self::Subj(s) => ptrs.subj.get(&s),
             Self::Pack(b) => ptrs.pack.get(&b),
             Self::Tile(t) => ptrs.tile.get(&t),

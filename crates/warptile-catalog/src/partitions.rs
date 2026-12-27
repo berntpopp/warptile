@@ -13,14 +13,14 @@ use warptile_core::{
 };
 
 use crate::blob_pack::BlobPackDescriptor;
-pub use crate::callset_table::CS_BUCKET_SHIFT;
+pub use crate::callset_page::CS_BUCKET_SHIFT;
+use crate::callset_page::STRIPE_SHIFT;
 use crate::callset_table::CallsetTable;
 use crate::karyotype_block::KaryotypeBlock;
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, INGEST_RULES_VERSION, ManifestCounts, StripeStateRef,
     StripeVectorRecord, SuperTileDescriptor, WindowSummaryRef,
 };
-use crate::model::CallsetStatus;
 
 /// Bucket shift for `pack/` `.blob` pack partition pages (`256` packs per bucket).
 pub const PACK_BUCKET_SHIFT: u32 = 8;
@@ -55,6 +55,9 @@ fn super_tiles_of(window: WindowId) -> std::ops::RangeInclusive<SuperTileId> {
 pub struct DirtyPartitions {
     /// Dirty `cs/` buckets (`callset_id >> 16`).
     pub cs_buckets: BTreeSet<u64>,
+    /// Stripes of subjects whose callsets changed other than in their description, see
+    /// [`CallsetTable`].
+    pub index_stripes: BTreeSet<u64>,
     /// Dirty `subj/` stripes.
     pub subj_stripes: BTreeSet<SubjectStripeId>,
     /// Dirty `pack/` buckets (`pack_id >> 8`).
@@ -81,34 +84,20 @@ impl CatalogPartitions {
     #[must_use]
     pub fn counts(&self) -> ManifestCounts {
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-        let mut out = ManifestCounts {
-            active_callsets: 0,
-            total_callsets: 0,
+        let callsets = self.callsets.totals();
+        let tiles = self.super_tiles.values().flat_map(|t| t.stripes.values());
+        let divided = tiles.filter(|t| !t.parts.is_empty()).count();
+        ManifestCounts {
+            active_callsets: callsets.active,
+            total_callsets: callsets.total,
             sealed_packs: count(self.blob_packs.len()),
             stripes: count(self.stripe_vectors.len()),
             super_tiles: count(self.super_tiles.len()),
             annotated_windows: count(self.annotations.len()),
-            oldest_ingest_rules: INGEST_RULES_VERSION,
-            kept_callsets: 0,
-        };
-        let mut oldest = None;
-        for run in self.callsets.runs() {
-            let len = u64::from(run.len);
-            out.total_callsets = out.total_callsets.saturating_add(len);
-            match run.first.status {
-                CallsetStatus::Active => {
-                    out.active_callsets = out.active_callsets.saturating_add(len);
-                    let rules = run.first.ingest_rules;
-                    oldest = Some(oldest.map_or(rules, |known: u16| known.min(rules)));
-                }
-                CallsetStatus::Kept => {
-                    out.kept_callsets = out.kept_callsets.saturating_add(len);
-                }
-                _ => {}
-            }
+            oldest_ingest_rules: callsets.oldest.unwrap_or(INGEST_RULES_VERSION),
+            kept_callsets: callsets.kept,
+            divided_tiles: count(divided),
         }
-        out.oldest_ingest_rules = oldest.unwrap_or(INGEST_RULES_VERSION);
-        out
     }
 
     /// Inserts or updates a callset.
@@ -118,6 +107,12 @@ impl CatalogPartitions {
             .insert(desc.callset_id.0 >> CS_BUCKET_SHIFT);
         if let Ok(stripe) = desc.subject.stripe_id() {
             dirty.touched_stripes.insert(stripe);
+        }
+        let known = self.callsets.get(&desc.callset_id).map(|c| c.subject);
+        if known != Some(desc.subject) {
+            let subjects = known.into_iter().chain([desc.subject]);
+            let stripes = subjects.map(|subject| subject.0 >> STRIPE_SHIFT);
+            dirty.index_stripes.extend(stripes);
         }
         self.callsets.insert(desc);
     }

@@ -44,7 +44,7 @@ struct SectionLeafRequest {
 }
 
 impl QueryContext<'_> {
-    /// Attempts to read the sections of a cold `.wtl` stripe at one locus via coalesced `GetRange`
+    /// Attempts to read the sections of a cold `.wtl` tile without parts at one locus via coalesced `GetRange`
     /// partial reads without fetching the full `.wtl` object.
     ///
     /// Returns `Ok(None)` to signal a clean fallback to full-tile [`crate::tile_cache::LruSuperTileCache::get_or_load_view`] (cached
@@ -59,7 +59,7 @@ impl QueryContext<'_> {
         stripe: SubjectStripeId,
         sref: &StripeStateRef,
     ) -> Result<Option<ColdLocusSlices>, CoreError> {
-        if self.tile_cache.get_cached_view(&sref.object_key).is_some()
+        if self.tile_cache.get_cached_view(sref).is_some()
             || sref.byte_len <= PARTIAL_FETCH_MIN_TILE_BYTES
         {
             return Ok(None);

@@ -17,6 +17,7 @@ use crate::engine_commit::StagedStripeCompaction;
 use crate::engine_rewrite::{NewTile, StoredWindow, rewrite_windows};
 use crate::engine_scrub::can_scrub_stripe_inplace;
 use crate::facts::allele_linear_locus;
+use crate::manifest::StripeStateRef;
 use crate::memwal::WalRecord;
 use crate::tile_codec::TileAuxData;
 
@@ -76,10 +77,7 @@ impl WarptileEngine {
         }
         let mut windows = self.stored_windows_of(stripe);
         windows.retain(|(window, _)| affected.contains(window));
-        let old_keys: Vec<String> = windows
-            .iter()
-            .filter_map(|(_, tile)| Some(tile.as_ref()?.object_key.clone()))
-            .collect();
+        let old: Vec<StripeStateRef> = windows.iter().filter_map(|w| w.1.clone()).collect();
         let generation = self.partitions.generation(stripe).checked_add(1);
         let generation = generation.ok_or(CoreError::IntegerOverflow {
             context: "compaction generation",
@@ -105,8 +103,8 @@ impl WarptileEngine {
             removed_windows: Vec::new(),
         };
         self.flush_with_compactions(&[staged], None).await?;
-        for key in old_keys {
-            self.tile_cache.invalidate(&key);
+        for tile in &old {
+            self.tile_cache.invalidate_tile(tile);
         }
         Ok(true)
     }

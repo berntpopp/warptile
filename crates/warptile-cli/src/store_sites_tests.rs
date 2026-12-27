@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use warptile_core::{
     AllelePayload, AlleleUid, CoordSystemDigest, LocusAnchor, VariantClass, WINDOW_SIZE_BP,
 };
@@ -121,32 +123,166 @@ fn older_and_missing_files_are_not_opened_and_truncated_ones_are_errors() {
     assert!(SiteFile::open(&path).is_err());
 }
 
+/// Every file of the site index at `path`, by name.
+fn files(path: &Path) -> BTreeMap<String, Vec<u8>> {
+    let parts = std::fs::read_dir(path.with_file_name(PARTS_DIR)).into_iter();
+    let parts = parts.flatten().map(|entry| entry.unwrap().path());
+    let all = parts.chain([path.to_owned()]);
+    let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+    all.map(|path| (name(&path), std::fs::read(&path).unwrap()))
+        .collect()
+}
+
+fn write_all(path: &Path, sites: &[CohortVariantSite]) {
+    write(path, None, &all_windows(sites).unwrap()).unwrap();
+}
+
+fn uids(sites: &[CohortVariantSite]) -> BTreeSet<AlleleUid> {
+    sites.iter().map(|s| s.allele_uid).collect()
+}
+
+fn change(path: &Path, added: &[CohortVariantSite], removed: &BTreeSet<AlleleUid>) -> usize {
+    let mut file = SiteFile::open(path).unwrap().unwrap();
+    let changes = edit(&mut file, added, removed).unwrap();
+    let windows = changes.len();
+    write(path, Some(file), &changes).unwrap();
+    windows
+}
+
+fn read_all(path: &Path) -> Vec<CohortVariantSite> {
+    let mut file = SiteFile::open(path).unwrap().unwrap();
+    assert_eq!(
+        file.alleles().unwrap().into_iter().collect::<BTreeSet<_>>(),
+        uids(&file.sites().unwrap())
+    );
+    file.sites().unwrap()
+}
+
 #[test]
-fn added_sites_give_the_file_of_all_sites() {
+fn a_change_gives_the_files_of_the_sites_after_it() {
     let all = sites();
-    let whole = encode(&all).unwrap();
-    assert_eq!(merge(&whole, &all).unwrap(), None);
-    assert_eq!(merge(&whole, &[]).unwrap(), None);
-    // Every way to split the sites into those of the file and the added ones.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alleles.wmeta");
+    write_all(&path, &all);
+    let whole = files(&path);
+    assert_eq!(read_all(&path), all);
+    // Every way to split the sites into those of the store and the added ones, and back.
     for mask in 0..1_u32 << all.len() {
-        let is_stored = |n: usize| mask >> n & 1 == 1;
         let part = |stored: bool| {
             let sites = all.iter().enumerate();
-            let sites = sites.filter(|(n, _)| is_stored(*n) == stored);
+            let sites = sites.filter(|(n, _)| (mask >> n & 1 == 1) == stored);
             sites.map(|(_, site)| site.clone()).collect::<Vec<_>>()
         };
-        let stored = encode(&part(true)).unwrap();
-        let merged = merge(&stored, &part(false)).unwrap();
-        assert_eq!(merged.unwrap_or(stored), whole, "{mask:b}");
+        let (stored, other) = (part(true), part(false));
+        // Also from the format of older releases.
+        std::fs::remove_dir_all(dir.path().join(PARTS_DIR)).ok();
+        std::fs::write(&path, encode(&stored).unwrap()).unwrap();
+        assert_eq!(read_all(&path), stored);
+        change(&path, &other, &BTreeSet::new());
+        assert_eq!(files(&path), whole, "{mask:b} added to a v3 file");
+        change(&path, &[], &uids(&other));
+        let after = files(&path);
+        assert_eq!(read_all(&path), stored);
+        write_all(&path, &stored);
+        assert_eq!(files(&path), after, "{mask:b} removed");
+        change(&path, &other, &BTreeSet::new());
+        assert_eq!(files(&path), whole, "{mask:b} added");
+        let mut file = SiteFile::open(&path).unwrap().unwrap();
+        assert_eq!(find(&mut file, &uids(&other)).unwrap(), other);
     }
 
-    // The site in the file keeps its name.
+    // The site in the store keeps its name.
     let mut renamed = all.clone();
     renamed[0].record_id = Some("other".to_owned());
-    assert_eq!(merge(&whole, &renamed).unwrap(), None);
-    assert!(merge(&whole[..whole.len() - 1], &all).is_err());
-    let mut damaged = whole;
-    let last = damaged.len() - 1;
-    damaged[last] ^= 1;
-    assert!(merge(&damaged, &all).is_err());
+    assert_eq!(change(&path, &renamed, &BTreeSet::new()), 0);
+    assert_eq!(files(&path), whole);
+}
+
+#[test]
+fn only_files_with_changed_sites_are_written() {
+    let bases = |n: u32| {
+        // So long that some windows have more than fits into one file, and hard to compress.
+        let mut state = u64::from(n) + 1;
+        let next = |_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            char::from(b"ACGT"[(state >> 40) as usize % 4])
+        };
+        (0..1_500_000).map(next).collect::<String>()
+    };
+    let mut all: Vec<_> = (0..24)
+        .map(|n| site(1, n * 30 * WINDOW_SIZE_BP, &bases(n), None))
+        .collect();
+    all.push(site(1, 5000 * WINDOW_SIZE_BP, "C", None));
+    all.push(site(2, 5, "C", None));
+    sort_and_dedup_sites(&mut all);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alleles.wmeta");
+    write_all(&path, &all);
+    assert_eq!(read_all(&path), all);
+    let before = files(&path);
+    // The 18 windows in the first 512, those in the second 512, and two far away.
+    assert!(before.len() > 5, "{} files", before.len());
+    let blocks = 5 << 20;
+    assert!(before.values().all(|bytes| bytes.len() < blocks));
+
+    let new = site(1, 5000 * WINDOW_SIZE_BP + 1, "G", None);
+    assert_eq!(
+        change(&path, std::slice::from_ref(&new), &BTreeSet::new()),
+        1
+    );
+    let after = files(&path);
+    let written = after.keys().filter(|name| !before.contains_key(*name));
+    assert_eq!(written.count(), 1);
+    assert_eq!(after.len(), before.len());
+    // A file whose only window has no site any more is gone.
+    change(&path, &[], &uids(&all[all.len() - 1..]));
+    assert_eq!(files(&path).len(), before.len() - 1);
+    all.pop();
+    all.push(new.clone());
+    assert_eq!(read_all(&path), all);
+    change(&path, &[], &uids(&all));
+    assert_eq!(files(&path).len(), 1);
+    assert_eq!(read_all(&path), []);
+}
+
+#[test]
+fn a_reader_keeps_its_files_and_damage_is_noticed() {
+    let all = sites();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alleles.wmeta");
+    write_all(&path, &all);
+    let mut open = SiteFile::open(&path).unwrap().unwrap();
+    change(&path, &[], &uids(&all));
+    assert_eq!(open.sites().unwrap(), all);
+
+    write_all(&path, &all);
+    let whole = files(&path);
+    let list = whole["alleles.wmeta"].clone();
+    for len in 1..list.len() {
+        std::fs::write(&path, &list[..len]).unwrap();
+        let read = SiteFile::open(&path);
+        // Less than the version is taken for an older format, which is then refused.
+        assert!(read.is_err() || len < 8, "{len} bytes");
+    }
+    std::fs::write(&path, &list).unwrap();
+    for (name, bytes) in whole.iter().filter(|(name, _)| **name != "alleles.wmeta") {
+        let part = dir.path().join(PARTS_DIR).join(name);
+        for at in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 1;
+            std::fs::write(&part, damaged).unwrap();
+            let read = SiteFile::open(&path).and_then(|file| file.unwrap().sites());
+            assert!(read.is_err(), "byte {at} of {name}");
+        }
+        std::fs::remove_file(&part).unwrap();
+        let error = SiteFile::open(&path).err().unwrap().to_string();
+        assert!(
+            error.contains(name.as_str()) && error.contains("missing"),
+            "{error}"
+        );
+        std::fs::write(&part, bytes).unwrap();
+    }
+    assert_eq!(read_all(&path), all);
 }

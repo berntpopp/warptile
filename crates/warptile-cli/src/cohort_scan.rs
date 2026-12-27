@@ -190,14 +190,14 @@ pub fn select_sites<'a>(
     selected: Option<&SelectedAlleles>,
 ) -> Result<Cow<'a, [CohortVariantSite]>, CoreError> {
     if regions.is_empty() && selected.is_none() {
-        return Ok(Cow::Borrowed(meta.sorted_sites()));
+        return Ok(Cow::Borrowed(meta.sorted_sites()?));
     }
     let parsed: Vec<(ContigId, u32, u32)> = regions
         .iter()
         .map(|r| parse_region(r.trim(), &meta.contigs))
         .collect::<Result<_, _>>()?;
     Ok(meta
-        .sorted_sites()
+        .sorted_sites()?
         .iter()
         .filter(|site| {
             let len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(u32::MAX);

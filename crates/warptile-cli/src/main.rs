@@ -58,6 +58,7 @@ mod field_stats;
 mod filter;
 mod gene_identity;
 mod gene_masks;
+mod gwas_models;
 mod gwas_table;
 mod import_log;
 mod ingest_plan;

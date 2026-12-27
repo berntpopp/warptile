@@ -17,7 +17,7 @@ use warptile_io::CohortVariantSite;
 use warptile_io::vcf_tags::{TAG_ORIG_REF, TAG_SYM_ALT};
 
 use crate::store_meta_v2::{MAGIC_ALLELES_WMETA_V2, decode_alleles_wmeta_v2_payload};
-use crate::store_sites::{self, MAGIC_ALLELES_WMETA_V3};
+use crate::store_sites::{self, MAGIC_ALLELES_WMETA_V3, MAGIC_ALLELES_WMETA_V4};
 
 /// Magic header for legacy v1 binary Zstd-compressed `alleles.wmeta` sidecar files.
 pub const MAGIC_ALLELES_WMETA_V1: [u8; 8] = *b"WMTA\x01\x00\x00\x00";
@@ -141,7 +141,7 @@ pub fn decode_alleles_wmeta(bytes: &[u8]) -> Result<Vec<CohortVariantSite>, Core
     } else if magic == MAGIC_ALLELES_WMETA_V1 {
         false
     } else {
-        return Err(CoreError::unknown_magic(MAGIC_ALLELES_WMETA_V3, magic));
+        return Err(CoreError::unknown_magic(MAGIC_ALLELES_WMETA_V4, magic));
     };
     let entry_count = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
         context: "alleles.wmeta entry_count (usize)",

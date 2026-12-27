@@ -607,7 +607,7 @@ async fn region_summary_and_locus_an_parity_for_band0_and_chrx_karyotypes() {
     let in_range = view.alleles_in_range(pos_par - 10, pos_par + 10).unwrap();
     assert_eq!(in_range.len(), 1);
     let idx = in_range[0].0;
-    let slice = view
+    let slice = view.parts()[0]
         .decode_locus_section_slice(
             SubjectStripeId(0),
             ModalitySlot::SrsWgs,

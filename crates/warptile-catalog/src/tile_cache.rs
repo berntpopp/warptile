@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use object_store::ObjectStore;
 use warptile_core::CoreError;
-use warptile_stripe::{AlleleAnnotationTable, SuperTileView};
+use warptile_stripe::{AlleleAnnotationTable, SuperTileView, TileView};
 
 use crate::manifest::{AnnotationTableRef, StripeStateRef};
+use crate::tile_assembled::unite_aux;
 use crate::tile_codec::TileAuxData;
 use crate::tile_fetch::Fetcher;
 use crate::tile_range_cache::{CachedSectionMeta, CachedTilePrefix};
@@ -26,8 +27,8 @@ pub const DEFAULT_TILE_CACHE_MAX_BYTES: usize = 1 << 30;
 /// Cached zero-copy `.wtl` view plus its optional decoded `.wtl.col` fidelity sidecar.
 #[derive(Debug, Clone)]
 pub struct CachedSuperTile {
-    /// Zero-copy `Bytes`-backed `.wtl` view.
-    pub view: SuperTileView<Bytes>,
+    /// Zero-copy `Bytes`-backed `.wtl` view, or the union of several.
+    pub view: TileView,
     /// Optional decoded `.wtl.col` auxiliary metadata.
     pub aux: Option<Arc<TileAuxData>>,
 }
@@ -124,7 +125,7 @@ impl<V: Clone> BoundedLru<V> {
 #[derive(Debug)]
 pub struct LruSuperTileCache {
     fetcher: Fetcher,
-    tiles: Mutex<BoundedLru<SuperTileView<Bytes>>>,
+    tiles: Mutex<BoundedLru<TileView>>,
     aux_cache: Mutex<BoundedLru<Arc<TileAuxData>>>,
     annotations: Mutex<BoundedLru<Arc<AlleleAnnotationTable>>>,
     pub(crate) prefix_cache: Mutex<BoundedLru<Arc<CachedTilePrefix>>>,
@@ -209,8 +210,9 @@ impl LruSuperTileCache {
     }
 
     /// Returns a full cached `.wtl` view if already resident in RAM without issuing any I/O.
-    pub(crate) fn get_cached_view(&self, object_key: &str) -> Option<SuperTileView<Bytes>> {
-        self.tiles.lock().ok().and_then(|mut g| g.get(object_key))
+    pub(crate) fn get_cached_view(&self, state_ref: &StripeStateRef) -> Option<TileView> {
+        let key = state_ref.data_key();
+        self.tiles.lock().ok().and_then(|mut g| g.get(&key))
     }
 
     pub(crate) fn fetch_range_tracked(
@@ -249,6 +251,16 @@ impl LruSuperTileCache {
         Ok(chunks)
     }
 
+    /// Invalidates everything cached of a tile and its parts.
+    pub(crate) fn invalidate_tile(&self, state_ref: &StripeStateRef) {
+        for tile in state_ref.tiles().iter() {
+            self.invalidate(&tile.object_key);
+        }
+        if !state_ref.parts.is_empty() {
+            self.invalidate(&state_ref.data_key());
+        }
+    }
+
     /// Invalidates all cached full-tile, auxiliary, prefix, and section metadata for `object_key`.
     pub fn invalidate(&self, object_key: &str) {
         if let Ok(mut g) = self.tiles.lock() {
@@ -277,11 +289,9 @@ impl LruSuperTileCache {
         wtl_bytes: Bytes,
         aux: Option<TileAuxData>,
     ) -> Result<CachedSuperTile, CoreError> {
-        let view = SuperTileView::open(wtl_bytes)?;
+        let view = TileView::from(SuperTileView::open(wtl_bytes)?);
         let aux_arc = aux.map(Arc::new);
-        if let Ok(mut guard) = self.tiles.lock() {
-            guard.insert_sized(object_key.clone(), view.clone(), view.as_bytes().len());
-        }
+        self.cache_view(object_key.clone(), &view);
         if let Some(a) = &aux_arc
             && let Ok(mut guard) = self.aux_cache.lock()
         {
@@ -316,36 +326,75 @@ impl LruSuperTileCache {
         }
     }
 
-    /// Lazily loads and CRC-verifies ONLY the `.wtl` [`SuperTileView<Bytes>`] on cache miss,
-    /// without fetching or Zstd-decompressing any companion `.wtl.col` sidecar.
+    fn cache_view(&self, key: String, view: &TileView) {
+        if let Ok(mut guard) = self.tiles.lock() {
+            guard.insert_sized(key, view.clone(), view.byte_len());
+        }
+    }
+
+    fn cache_aux(&self, key: String, aux: &Arc<TileAuxData>) {
+        if let Ok(mut guard) = self.aux_cache.lock() {
+            guard.insert_sized(key, Arc::clone(aux), aux.approx_bytes());
+        }
+    }
+
+    fn get_cached_aux(&self, key: &str) -> Option<Arc<TileAuxData>> {
+        self.aux_cache.lock().ok().and_then(|mut g| g.get(key))
+    }
+
+    /// Lazily loads and CRC-verifies ONLY the `.wtl` tile, or its parts, on cache miss, without
+    /// fetching or Zstd-decompressing any companion `.wtl.col` sidecar.
     ///
     /// # Errors
     /// Returns object-store I/O or `.wtl` framing/checksum errors.
-    pub fn get_or_load_view(
-        &self,
-        state_ref: &StripeStateRef,
-    ) -> Result<SuperTileView<Bytes>, CoreError> {
-        if let Ok(mut guard) = self.tiles.lock()
-            && let Some(hit) = guard.get(&state_ref.object_key)
-        {
+    pub fn get_or_load_view(&self, state_ref: &StripeStateRef) -> Result<TileView, CoreError> {
+        if let Some(hit) = self.get_cached_view(state_ref) {
             return Ok(hit);
         }
-        self.tile_fetches.fetch_add(1, Ordering::Relaxed);
-        let raw_wtl = self.fetcher.fetch_sync(&state_ref.object_key)?;
-        let view = SuperTileView::open(raw_wtl)?;
-        if let Ok(mut guard) = self.tiles.lock() {
-            guard.insert_sized(
-                state_ref.object_key.clone(),
-                view.clone(),
-                view.as_bytes().len(),
-            );
-        }
+        let view = if state_ref.parts.is_empty() {
+            self.tile_fetches.fetch_add(1, Ordering::Relaxed);
+            let raw_wtl = self.fetcher.fetch_sync(&state_ref.object_key)?;
+            SuperTileView::open(raw_wtl)?.into()
+        } else {
+            TileView::of_parts(self.load_parts(&state_ref.tiles())?)?
+        };
+        self.cache_view(state_ref.data_key().into_owned(), &view);
         Ok(view)
     }
 
-    /// Lazily loads and CRC-verifies a `.wtl` [`SuperTileView<Bytes>`] together with its optional
-    /// `.wtl.col` [`TileAuxData`]. When both miss cache, `.wtl` and `.wtl.col` are fetched
-    /// concurrently via `tokio::try_join!`.
+    /// The view of a tile without parts.
+    pub(crate) fn get_or_load_part(
+        &self,
+        tile: &StripeStateRef,
+    ) -> Result<SuperTileView<Bytes>, CoreError> {
+        match self.get_or_load_view(tile)? {
+            TileView::Stored(view) => Ok(view),
+            TileView::United(_) => Err(CoreError::Codec("a part has parts itself".to_owned())),
+        }
+    }
+
+    /// Loads tiles at the same time. They are cached only as a part of their union.
+    fn load_parts(&self, tiles: &[StripeStateRef]) -> Result<Vec<SuperTileView<Bytes>>, CoreError> {
+        let cached = tiles.iter().map(|tile| self.get_cached_view(tile));
+        let cached: Vec<Option<TileView>> = cached.collect();
+        let missing = tiles.iter().zip(&cached).filter(|(_, c)| c.is_none());
+        let missing: Vec<&str> = missing.map(|(t, _)| t.object_key.as_str()).collect();
+        let count = u64::try_from(missing.len()).unwrap_or(u64::MAX);
+        self.tile_fetches.fetch_add(count, Ordering::Relaxed);
+        let mut loaded = self.fetcher.fetch_all_sync(&missing)?.into_iter();
+        let mut out = Vec::with_capacity(tiles.len());
+        for view in cached {
+            match view {
+                Some(view) => out.extend_from_slice(view.parts()),
+                None => out.extend(loaded.next().map(SuperTileView::open).transpose()?),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lazily loads and CRC-verifies a `.wtl` tile together with its optional `.wtl.col`
+    /// [`TileAuxData`], or the union of its parts. When both miss cache, they are fetched at the same
+    /// time.
     ///
     /// # Errors
     /// Returns object-store I/O or `.wtl` / `.wtl.col` framing/checksum errors.
@@ -353,81 +402,61 @@ impl LruSuperTileCache {
         &self,
         state_ref: &StripeStateRef,
     ) -> Result<CachedSuperTile, CoreError> {
-        let cached_view = self
-            .tiles
-            .lock()
-            .ok()
-            .and_then(|mut g| g.get(&state_ref.object_key));
-        let Some(aux_key) = &state_ref.aux_column_key else {
-            let view = match cached_view {
-                Some(v) => v,
-                None => self.get_or_load_view(state_ref)?,
-            };
+        if !state_ref.may_have_aux() {
+            let view = self.get_or_load_view(state_ref)?;
             return Ok(CachedSuperTile { view, aux: None });
-        };
-
-        let cached_aux = self
-            .aux_cache
-            .lock()
-            .ok()
-            .and_then(|mut g| g.get(&state_ref.object_key));
-
-        match (cached_view, cached_aux) {
-            (Some(view), Some(aux)) => Ok(CachedSuperTile {
+        }
+        let key = state_ref.data_key();
+        if let Some(aux) = self.get_cached_aux(&key) {
+            let view = self.get_or_load_view(state_ref)?;
+            return Ok(CachedSuperTile {
                 view,
                 aux: Some(aux),
-            }),
-            (Some(view), None) => {
-                self.aux_fetches.fetch_add(1, Ordering::Relaxed);
-                let raw_aux = self.fetcher.fetch_sync(aux_key)?;
-                let aux = Arc::new(TileAuxData::decode_from_detached_column(&raw_aux)?);
-                if let Ok(mut guard) = self.aux_cache.lock() {
-                    guard.insert_sized(
-                        state_ref.object_key.clone(),
-                        Arc::clone(&aux),
-                        aux.approx_bytes(),
-                    );
-                }
-                Ok(CachedSuperTile {
-                    view,
-                    aux: Some(aux),
-                })
-            }
-            (None, Some(aux)) => {
-                let view = self.get_or_load_view(state_ref)?;
-                Ok(CachedSuperTile {
-                    view,
-                    aux: Some(aux),
-                })
-            }
-            (None, None) => {
-                self.tile_fetches.fetch_add(1, Ordering::Relaxed);
-                self.aux_fetches.fetch_add(1, Ordering::Relaxed);
-                let (raw_wtl, raw_aux) = self
-                    .fetcher
-                    .fetch_pair_sync(&state_ref.object_key, aux_key)?;
-                let view = SuperTileView::open(raw_wtl)?;
-                let aux = Arc::new(TileAuxData::decode_from_detached_column(&raw_aux)?);
-                if let Ok(mut guard) = self.tiles.lock() {
-                    guard.insert_sized(
-                        state_ref.object_key.clone(),
-                        view.clone(),
-                        view.as_bytes().len(),
-                    );
-                }
-                if let Ok(mut guard) = self.aux_cache.lock() {
-                    guard.insert_sized(
-                        state_ref.object_key.clone(),
-                        Arc::clone(&aux),
-                        aux.approx_bytes(),
-                    );
-                }
-                Ok(CachedSuperTile {
-                    view,
-                    aux: Some(aux),
-                })
-            }
+            });
         }
+        let tiles = state_ref.tiles();
+        let cached = self.get_cached_view(state_ref);
+        let aux_keys = tiles.iter().filter_map(|t| t.aux_column_key.as_deref());
+        let aux_keys: Vec<&str> = aux_keys.collect();
+        let count = u64::try_from(aux_keys.len()).unwrap_or(u64::MAX);
+        self.aux_fetches.fetch_add(count, Ordering::Relaxed);
+        let (view, raw_aux) = match cached {
+            Some(view) => (view, self.fetcher.fetch_all_sync(&aux_keys)?),
+            None if state_ref.parts.is_empty() => {
+                self.tile_fetches.fetch_add(1, Ordering::Relaxed);
+                let mut keys = vec![state_ref.object_key.as_str()];
+                keys.extend(aux_keys);
+                let mut raw = self.fetcher.fetch_all_sync(&keys)?.into_iter();
+                let view = raw.next().map(SuperTileView::open).transpose()?;
+                let view = view.ok_or_else(|| CoreError::NotFound(state_ref.object_key.clone()))?;
+                (view.into(), raw.collect())
+            }
+            None => (
+                self.get_or_load_view(state_ref)?,
+                self.fetcher.fetch_all_sync(&aux_keys)?,
+            ),
+        };
+        let mut decoded = raw_aux
+            .iter()
+            .map(|raw| TileAuxData::decode_from_detached_column(raw))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
+        let mut aux_of_parts = tiles.iter().map(|tile| {
+            let aux = tile.aux_column_key.as_ref().and_then(|_| decoded.next());
+            aux.unwrap_or_default()
+        });
+        let aux = if state_ref.parts.is_empty() {
+            aux_of_parts.next().unwrap_or_default()
+        } else {
+            unite_aux(state_ref.stripe, &view, aux_of_parts.collect())?
+        };
+        let aux = Arc::new(aux);
+        self.cache_view(key.to_string(), &view);
+        self.cache_aux(key.into_owned(), &aux);
+        Ok(CachedSuperTile {
+            view,
+            aux: Some(aux),
+        })
     }
 
     /// Lazily loads and CRC-verifies a `.wtl.ann` [`AlleleAnnotationTable`] on cache miss.

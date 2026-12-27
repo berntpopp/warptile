@@ -48,6 +48,7 @@ pub mod supertile_locus;
 mod supertile_toc;
 pub mod supertile_view;
 mod unite;
+pub mod united_view;
 mod wirefmt;
 
 pub use annotation::{
@@ -110,3 +111,4 @@ pub use supertile::{
 };
 pub use supertile_locus::{LocusSectionSlice, PloidyEntry, SitePosting};
 pub use supertile_view::SuperTileView;
+pub use united_view::{SectionKey, TileView, UnitedView};
