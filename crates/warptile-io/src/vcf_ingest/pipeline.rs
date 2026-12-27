@@ -8,7 +8,7 @@ use std::thread;
 
 use warptile_core::CoreError;
 
-use super::source::{LineBatch, VariantSource};
+use super::source::{LineBatch, NumberedLine, VariantSource};
 
 /// Batches of lines read ahead of the parser.
 const LINES_AHEAD: usize = 4;
@@ -19,14 +19,14 @@ const LINES_AHEAD: usize = 4;
 /// Returns the first error of the source or of `parse`, in input order.
 pub(super) fn for_each_batch(
     mut source: VariantSource<'_>,
-    mut parse: impl FnMut(&LineBatch) -> Result<(), CoreError>,
+    mut parse: impl FnMut(&[NumberedLine<'_>]) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     thread::scope(|scope| {
         let (full_tx, full_rx) = sync_channel(LINES_AHEAD);
         let (used_tx, used_rx) = channel::<LineBatch>();
         scope.spawn(move || {
             loop {
-                let mut batch = used_rx.try_recv().unwrap_or_else(|_| LineBatch::new());
+                let mut batch = used_rx.try_recv().unwrap_or_default();
                 let item = match source.next_batch(&mut batch) {
                     Ok(true) => Ok(batch),
                     Ok(false) => return,
@@ -41,7 +41,7 @@ pub(super) fn for_each_batch(
         });
         for item in full_rx {
             let batch = item?;
-            parse(&batch)?;
+            batch.with_lines(&mut parse)?;
             // Without a reader there is nobody to reuse the buffers.
             let _ = used_tx.send(batch);
         }
@@ -184,8 +184,8 @@ mod tests {
     #[test]
     fn batches_arrive_in_order_and_errors_stop_the_reader() {
         let mut next = 4;
-        for_each_batch(source(5_000), |batch| {
-            for line in batch.lines() {
+        for_each_batch(source(500_000), |lines| {
+            for line in lines {
                 assert_eq!(line.number, next);
                 assert!(line.text.starts_with(&format!("chr1\t{}\t", next - 3)));
                 next += 1;
@@ -193,9 +193,9 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(next, 5_004);
+        assert_eq!(next, 500_004);
         let mut seen = 0;
-        let err = for_each_batch(source(5_000), |_| {
+        let err = for_each_batch(source(500_000), |_| {
             seen += 1;
             Err(CoreError::Codec("stop".to_owned()))
         });

@@ -101,6 +101,38 @@ fn phased_unphased_and_mixed_sections_round_trip() {
     }
 }
 
+/// Common sites are written in one pass over all haplotypes, and rare ones and everything that is
+/// read by one subject after another. Both have to see the same neighbours.
+#[test]
+fn common_and_rare_sites_take_turns() {
+    for (subjects, unphased_in) in [(63, 4), (64, 1_000_000), (65, 4), (3_000, 50)] {
+        let mut sites = cohort(subjects, 90, 12, unphased_in);
+        let mut rng = 5_u64;
+        for site in &mut sites {
+            if next(&mut rng, 2) == 0 {
+                let kept = 20 + next(&mut rng, 100);
+                let kept: Bitmap = site
+                    .carriers
+                    .iter()
+                    .filter(|_| next(&mut rng, u64::from(subjects)) < kept)
+                    .collect();
+                for set in [
+                    &mut site.carriers,
+                    &mut site.hom,
+                    &mut site.phased,
+                    &mut site.first,
+                ] {
+                    *set &= &kept;
+                }
+            }
+        }
+        let plane = plane(&sites);
+        let bytes = plane.encode_wire(&refs(&sites)).unwrap();
+        let read = PhasePlane::decode_wire(&bytes, &refs(&sites)).unwrap();
+        assert_eq!(read, plane, "{subjects} subjects");
+    }
+}
+
 #[test]
 fn shared_haplotypes_make_the_order_predictable() {
     let sites = cohort(700, 80, 12, u64::MAX);

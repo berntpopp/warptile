@@ -119,7 +119,7 @@ fn shares(subjects: &Bitmap, known: &StripeSubjects) -> bool {
 }
 
 /// Adds those of `uids` that belong to `window` to `alleles`, which stay ascending and distinct.
-fn add_alleles<'u>(
+pub(crate) fn add_alleles<'u>(
     window: WindowId,
     uids: impl Iterator<Item = &'u AlleleUid>,
     alleles: &mut Vec<(u32, AlleleUid)>,
@@ -130,6 +130,30 @@ fn add_alleles<'u>(
     }));
     alleles.sort_unstable();
     alleles.dedup();
+}
+
+/// The part of `counts` in each of `alleles`, which are ordered by position and identifier. `None` if
+/// it has others.
+pub(crate) fn counts_of_each(
+    alleles: &[(u32, AlleleUid)],
+    counts: &StripeCounts,
+) -> Option<Vec<Counts>> {
+    let mut carried = counts.alleles.iter().peekable();
+    let mut out: Vec<Counts> = Vec::with_capacity(alleles.len());
+    let mut last: Option<(u32, Counts)> = None;
+    for (pos, uid) in alleles {
+        if let Some((_, _, own)) = carried.next_if(|(p, u, _)| (p, u) == (pos, uid)) {
+            out.push(*own);
+            continue;
+        }
+        let of_others = match last {
+            Some((at, counts)) if at == *pos => counts,
+            _ => counts.track.levels_at(*pos),
+        };
+        last = Some((*pos, of_others));
+        out.push(of_others);
+    }
+    carried.next().is_none().then_some(out)
 }
 
 fn add(
@@ -173,24 +197,12 @@ fn add(
     let Some((before, unknown)) = found else {
         return Ok(None);
     };
-    let mut carried = new.alleles.iter().peekable();
-    let mut counts: Vec<Counts> = Vec::with_capacity(alleles.len());
-    let mut last: Option<(u32, Counts)> = None;
-    for (pos, uid) in &alleles {
-        if let Some((_, _, own)) = carried.next_if(|(p, u, _)| (p, u) == (pos, uid)) {
-            counts.push(*own);
-            continue;
-        }
-        let of_others = match last {
-            Some((at, counts)) if at == *pos => counts,
-            _ => new.track.levels_at(*pos),
-        };
-        last = Some((*pos, of_others));
-        counts.push(of_others);
-    }
+    let Some(counts) = counts_of_each(&alleles, &new) else {
+        return Ok(None);
+    };
     let unknown = track.counts_of(window, &unknown);
     let rows = add_counts(summary.distinct(), &unknown, before, &counts);
-    let Some((distinct, row_of)) = rows.filter(|_| carried.next().is_none()) else {
+    let Some((distinct, row_of)) = rows else {
         return Ok(None);
     };
     let modalities = summary.modalities | new.modalities;
@@ -222,7 +234,7 @@ fn add(
 
 impl StripeCounts {
     /// Adds the counts of another stripe.
-    fn add(&mut self, other: Self) {
+    pub(crate) fn add(&mut self, other: Self) {
         let mut alleles: BTreeMap<(u32, AlleleUid), Counts> = BTreeMap::new();
         for (these, others) in [(&*self, &other), (&other, &*self)] {
             for (pos, uid, own) in &these.alleles {

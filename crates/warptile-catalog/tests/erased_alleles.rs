@@ -3,6 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod durability;
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -50,14 +52,8 @@ fn counts(engine: &WarptileEngine) -> (u64, u64, u64) {
 fn files_naming_it(store: &Path) -> Vec<String> {
     let digest = snv().vrs_digest;
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(store).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            out.extend(files_naming_it(&path));
-            continue;
-        }
-        let bytes = std::fs::read(&path).unwrap();
-        let extension = path.extension().and_then(|e| e.to_str());
+    for (name, bytes) in pieces::pieces_below(store) {
+        let extension = Path::new(&name).extension().and_then(|e| e.to_str());
         let names_it = match extension {
             Some("wtl") => {
                 let tile = SuperTile::decode_wire(&bytes).unwrap();
@@ -70,7 +66,7 @@ fn files_naming_it(store: &Path) -> Vec<String> {
             _ => bytes.windows(digest.len()).any(|w| w == digest),
         };
         if names_it {
-            out.push(path.display().to_string());
+            out.push(name);
         }
     }
     out

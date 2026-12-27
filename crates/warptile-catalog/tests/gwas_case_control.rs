@@ -168,13 +168,16 @@ fn score(table: Table) -> (f64, f64) {
 async fn check(tables: &[(Table, CaseControlTest, f64)], cases: usize, n: usize) {
     let sites: Vec<_> = tables.iter().map(|(t, ..)| site(*t, cases, n)).collect();
     let mut engine = store(&sites).await;
-    for compacted in [false, true] {
+    for (compacted, exact) in [(false, false), (true, false), (true, true)] {
         if compacted {
             compact(&mut engine).await;
         }
-        let plan = engine
+        let mut plan = engine
             .case_control_plan(&trait_of(cases, n), None, None)
             .unwrap();
+        if exact {
+            plan.require_exact_firth();
+        }
         let results = test(&engine, &plan);
         assert_eq!(results.len(), tables.len());
         for (result, &(table, expected, tolerance)) in results.iter().zip(tables) {
@@ -196,6 +199,11 @@ async fn check(tables: &[(Table, CaseControlTest, f64)], cases: usize, n: usize)
                     assert_eq!((r.beta, r.p_value), (None, None));
                     continue;
                 }
+            };
+            let tolerance = if exact {
+                tolerance.min(1e-7)
+            } else {
+                tolerance
             };
             for (actual, expected) in [(r.beta, beta), (r.t_stat, z)] {
                 let actual = actual.unwrap();

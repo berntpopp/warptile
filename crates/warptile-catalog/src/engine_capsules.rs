@@ -37,8 +37,8 @@ impl WarptileEngine {
             ..PartitionPointers::default()
         };
         let partitions = CatalogPartitions::load(&self.manifests, &pointers).await?;
-        let packs = partitions.blob_packs.values().cloned();
-        let packs = BlobPackManager::with_descriptors(self.store.clone(), DATA_PREFIX, packs);
+        let packs = partitions.blob_packs.clone();
+        let packs = BlobPackManager::with_packs(self.store.clone(), DATA_PREFIX, packs);
         Ok(CapsuleIndex {
             engine: self,
             loaded: Some((partitions, packs)),

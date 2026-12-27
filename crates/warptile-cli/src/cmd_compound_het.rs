@@ -26,12 +26,13 @@ use crate::count_basis::{state_basis, warn_about_basis};
 use crate::gene_identity::representatives;
 use crate::output::OutputFile;
 use crate::pedigree::Pedigree;
-use crate::selection::{SelectedAlleles, Selection, named_samples};
+use crate::sample_lookup::SampleLookup;
+use crate::selection::{Members, SelectedAlleles, Selection, named_samples};
 use crate::store_meta::StoreMeta;
 use crate::store_meta_v2::materialize_site;
 use crate::store_open::open_store_for_read;
 use crate::store_sites::SiteBatch;
-use crate::subject_table::{SampleLookup, is_missing};
+use crate::subject_table::is_missing;
 
 /// Columns of the sample table with the parents.
 const PARENTS: [&str; 2] = ["father", "mother"];
@@ -62,7 +63,7 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
     meta.ensure_samples_loaded()?;
     meta.ensure_headers_loaded()?;
     let mut layer = AnnotationLayer::require(&meta.annotations_dir(), &args.annotation)?;
-    let selection = Selection::new(&args.filter, &engine, &mut meta, Some(&layer.header))?;
+    let selection = Selection::new(&args.filter, None, &engine, &mut meta, Some(&layer.header))?;
     let Some(selection) = selection else {
         return Err(CoreError::Codec("--where is empty".to_owned()));
     };
@@ -70,7 +71,13 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
     let mut named = |names| named_samples(names, &args.filter, &engine, &mut meta);
     let persons = named(&args.samples)?.into_iter().flatten().collect();
     let groups = named(&args.by)?;
-    let selected = SelectedAlleles::of(&selection, Some(&mut layer), &engine, &mut meta)?;
+    let selected = SelectedAlleles::of(
+        &selection,
+        Some(&mut layer),
+        |_, _| true,
+        &engine,
+        &mut meta,
+    )?;
 
     let live = engine.live_subjects(None)?;
     let mut status = families.describe(&live);
@@ -169,7 +176,7 @@ impl Families {
             }
         } else {
             for child in &live {
-                let entry = meta.samples.get(&child.0);
+                let entry = meta.samples.get(child.0);
                 let names = PARENTS.map(|column| {
                     let name = entry.and_then(|entry| entry.attribute(column));
                     name.filter(|name| !is_missing(name) && *name != "0")
@@ -191,7 +198,7 @@ impl Families {
 
     fn check_sexes(&self, engine: &WarptileEngine) {
         let wrong = |parent: &Option<GlobalSubjectId>, sex| {
-            parent.is_some_and(|p| engine.subject_karyotype(p) == sex)
+            parent.is_some_and(|p| engine.subject_karyotype(p).is_ok_and(|known| known == sex))
         };
         let swapped = self.parents.values().filter(|[father, mother]| {
             wrong(father, SexKaryotype::XX) || wrong(mother, SexKaryotype::XY)
@@ -531,7 +538,7 @@ struct Output {
     pairs: Option<OutputFile>,
     genes: Option<OutputFile>,
     /// Members of the groups that the genes are counted for.
-    groups: Vec<BTreeSet<GlobalSubjectId>>,
+    groups: Vec<Members>,
 }
 
 fn put(file: &mut OutputFile, text: &str) -> Result<(), CoreError> {
@@ -543,12 +550,13 @@ impl Output {
     fn create(
         args: &CompoundHetArgs,
         cohort: &Cohort,
-        mut groups: Vec<BTreeSet<GlobalSubjectId>>,
+        mut groups: Vec<Members>,
         live: &[GlobalSubjectId],
     ) -> Result<Self, CoreError> {
         for group in &mut groups {
             let persons = cohort.persons.as_ref();
-            group.retain(|s| live.contains(s) && persons.is_none_or(|p| p.contains(s)));
+            group
+                .retain(|s| live.binary_search(s).is_ok() && persons.is_none_or(|p| p.contains(s)));
         }
         let mut persons = OutputFile::create(&args.out)?;
         put(&mut persons, PERSON_HEADER)?;
@@ -608,7 +616,8 @@ impl Output {
             let _ = write!(line, "\t{}", group.len());
             for class in Class::COUNTED {
                 let persons = classes.iter();
-                let persons = persons.filter(|(s, c)| *c == class && group.contains(s));
+                let persons =
+                    persons.filter(|(s, c)| *c == class && group.binary_search(s).is_ok());
                 let _ = write!(line, "\t{}", persons.count());
             }
         }

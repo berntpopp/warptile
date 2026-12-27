@@ -2,25 +2,37 @@
 
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{ArgGroup, Args};
+
+/// Options that `--group` is of use for. A command can add its own to `--where`.
+pub const USES_GROUPS: &str = "uses_groups";
+/// The same for `--define` and `--definitions`.
+pub const USES_DEFINITIONS: &str = "uses_definitions";
 
 /// An expression and the names in it.
 #[derive(Debug, Args)]
 #[command(next_help_heading = "Filter")]
+#[command(group(ArgGroup::new(USES_GROUPS).multiple(true)))]
+#[command(group(ArgGroup::new(USES_DEFINITIONS).multiple(true)))]
 pub struct FilterArgs {
     /// Keep only alleles for which this holds, such as `impact >= MODERATE and af < 0.01 and
     /// none(controls, carrier)`. The language is described in docs/spec/filter-language.md.
-    #[arg(long = "where", value_name = "EXPR", allow_hyphen_values = true)]
+    #[arg(
+        long = "where",
+        value_name = "EXPR",
+        allow_hyphen_values = true,
+        groups = [USES_GROUPS, USES_DEFINITIONS]
+    )]
     pub expression: Option<String>,
-    /// Names a group of samples by a condition on the sample table, as in 'old=age >= 60'. Can be
-    /// repeated.
-    #[arg(long, value_name = "NAME=EXPR", requires = "expression")]
+    /// Names a group of samples by a condition on the sample table, as in 'old=age >= 60'. It can
+    /// use the names of groups before it. Can be repeated.
+    #[arg(long, value_name = "NAME=EXPR", requires = USES_GROUPS)]
     pub group: Vec<String>,
     /// Names an expression that --where can use as a word, as in 'coding=impact >= LOW'. Can be
     /// repeated.
-    #[arg(long, value_name = "NAME=EXPR", requires = "expression")]
+    #[arg(long, value_name = "NAME=EXPR", requires = USES_DEFINITIONS)]
     pub define: Vec<String>,
     /// File with one such definition per line. Can be repeated.
-    #[arg(long, value_name = "FILE", requires = "expression")]
+    #[arg(long, value_name = "FILE", requires = USES_DEFINITIONS)]
     pub definitions: Vec<PathBuf>,
 }

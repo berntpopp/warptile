@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 /// One name for all ways to write a chromosome: without `chr`, and `MT` for `M`.
-pub(super) fn plain_chrom(name: &str) -> &str {
+pub fn plain_chrom(name: &str) -> &str {
     match name.strip_prefix("chr").unwrap_or(name) {
         "M" => "MT",
         plain => plain,

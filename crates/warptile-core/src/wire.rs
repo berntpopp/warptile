@@ -36,6 +36,12 @@ impl WireWriter {
         Self { buf: Vec::new() }
     }
 
+    /// Creates a writer that appends to `buf`.
+    #[must_use]
+    pub const fn after(buf: Vec<u8>) -> Self {
+        Self { buf }
+    }
+
     /// Creates a writer with preallocated capacity.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {

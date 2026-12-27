@@ -6,9 +6,14 @@
 //! a random identifier in its object metadata: after a refusal the object is looked up, and the
 //! write succeeded exactly when the stored identifier is ours. Comparing contents instead would
 //! let two writers that wrote equal bytes both believe they had won.
+//!
+//! The client does not repeat a conditional write whose connection broke, since it cannot know
+//! whether the write was applied. With the identifier this is known, so it is repeated here.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use object_store::client::{HttpError, HttpErrorKind};
 use object_store::path::Path;
 use object_store::{
     Attribute, AttributeValue, Error, GetOptions, ObjectStore, PutMode, PutOptions, PutPayload,
@@ -20,6 +25,15 @@ use warptile_core::crash_point;
 use crate::frame::fresh_object_uid;
 
 const WRITE_ID: Attribute = Attribute::Metadata(std::borrow::Cow::Borrowed("warptile-write-id"));
+
+/// Pauses before a write whose connection broke is repeated.
+const PAUSES: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
 
 /// Writes `payload` to `path` under the precondition `mode`.
 ///
@@ -40,7 +54,15 @@ pub(crate) async fn put_conditional(
         .attributes
         .insert(WRITE_ID, AttributeValue::from(id.clone()));
     crash_point();
-    match store.put_opts(path, payload.clone(), tagged).await {
+    let mut written = store.put_opts(path, payload.clone(), tagged.clone()).await;
+    for pause in PAUSES {
+        if !written.as_ref().is_err_and(is_broken_connection) {
+            break;
+        }
+        tokio::time::sleep(pause).await;
+        written = store.put_opts(path, payload.clone(), tagged.clone()).await;
+    }
+    match written {
         // Local file systems store no metadata; they also cannot lose an acknowledgement.
         Err(Error::NotImplemented { .. } | Error::NotSupported { .. }) => {
             store.put_opts(path, payload, PutOptions::from(mode)).await
@@ -48,8 +70,21 @@ pub(crate) async fn put_conditional(
         Err(refused @ (Error::AlreadyExists { .. } | Error::Precondition { .. })) => {
             own_write(store, path, &id).await?.ok_or(refused)
         }
+        // The last attempt may have been applied as well.
+        Err(broken) if is_broken_connection(&broken) => {
+            let own = own_write(store, path, &id).await;
+            own.ok().flatten().ok_or(broken)
+        }
         other => other,
     }
+}
+
+/// Whether a request ended without an answer, so that it may have been applied or not.
+fn is_broken_connection(error: &Error) -> bool {
+    let first: &(dyn std::error::Error + 'static) = error;
+    std::iter::successors(Some(first), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<HttpError>())
+        .any(|e| e.kind() != HttpErrorKind::InvalidRequest)
 }
 
 /// Returns the stored version of `path` if it was written with identifier `id`.

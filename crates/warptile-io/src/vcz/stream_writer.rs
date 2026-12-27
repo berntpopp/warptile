@@ -1,8 +1,8 @@
 //! Streaming chunked VCF Zarr v2 (`vcz`) writer with bounded slab memory and `rayon`-parallel
 //! chunk compression.
 //!
-//! Buffers at most `options.chunk_variants` rows in flat row-major slabs (`O(chunk_variants *
-//! n_samples)` RAM) and flushes each completed variant-chunk slab in parallel across sample chunks.
+//! Rows are filled by all threads into a flat row-major slab of a few variant chunks, just enough to
+//! give every thread some chunks to compress. A completed slab is written in parallel.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,8 +18,35 @@ use super::codec::{
 use super::stream_chunks::{
     AlleleArena, write_dosage_chunk, write_genotype_chunk, write_i32_chunk, write_phased_chunk,
 };
-use super::writer::{create_array_dir, write_array_attrs, write_sample_id_array};
+use super::writer::{create_array_dir, write_array_attrs, write_name_arrays};
 use super::{VczExportOptions, VczExportReport, VczVariantRecord};
+
+/// Variant chunks per slab at most, which bounds its memory for few samples.
+const MAX_SLAB_CHUNKS: usize = 16;
+
+/// Site of one biallelic row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VczSite<'a> {
+    /// Zero-based index into the contig names.
+    pub contig_index: i32,
+    /// One-based `VCF` `POS`.
+    pub position_1based: i32,
+    /// `REF`.
+    pub ref_allele: &'a str,
+    /// `ALT`.
+    pub alt_allele: &'a str,
+}
+
+/// Values of one variant, which have those of an earlier variant until they are set.
+#[derive(Debug)]
+pub struct VczRow<'a> {
+    /// Allele indices, `ploidy` per sample.
+    pub genotypes: &'a mut [i8],
+    /// One per sample.
+    pub phased: &'a mut [bool],
+    /// One per sample if the store has dosages.
+    pub dosages: Option<&'a mut [f32]>,
+}
 
 #[derive(Clone, Copy)]
 enum SlabTask {
@@ -30,10 +57,35 @@ enum SlabTask {
     Dosage(usize),
 }
 
+/// Rows of a slab that make a variant chunk.
+#[derive(Clone, Copy)]
+struct SlabChunk {
+    number: usize,
+    start: usize,
+    rows: usize,
+}
+
+impl SlabChunk {
+    /// The part of a buffer with `width` values per row.
+    fn of<T>(self, buffer: &[T], width: usize) -> &[T] {
+        let start = self.start.saturating_mul(width);
+        let end = start.saturating_add(self.rows.saturating_mul(width));
+        buffer.get(start..end).unwrap_or_default()
+    }
+}
+
+/// Dosages that are not known are missing.
+fn set_dosages(row: Option<&mut [f32]>, dosages: Option<&[f32]>) {
+    match (row, dosages) {
+        (Some(row), Some(dosages)) => row.copy_from_slice(dosages),
+        (Some(row), None) => row.fill(f32::NAN),
+        (None, _) => {}
+    }
+}
+
 /// Streaming chunked VCF Zarr v2 (`vcz`) directory store writer.
 ///
-/// Holds at most one variant-chunk slab (`options.chunk_variants` rows) in flat contiguous buffers
-/// and compresses/writes each completed slab in parallel via `rayon`. Final `.zarray` metadata and
+/// Holds at most one slab of rows in flat contiguous buffers and compresses/writes each completed slab in parallel via `rayon`. Final `.zarray` metadata and
 /// `variant_allele` chunks (whose fixed string width depends on the longest allele across the
 /// store) are finalized in [`VczStreamingWriter::finish`].
 pub struct VczStreamingWriter {
@@ -54,9 +106,12 @@ pub struct VczStreamingWriter {
     dosage_chunk_bytes: usize,
     buf_contigs: Vec<i32>,
     buf_positions: Vec<i32>,
-    buf_gt: Vec<u8>,
-    buf_phased: Vec<u8>,
+    /// Buffers of `slab_rows` rows, of which `filled` are in use.
+    buf_gt: Vec<i8>,
+    buf_phased: Vec<bool>,
     buf_dosages: Vec<f32>,
+    slab_rows: usize,
+    filled: usize,
     alleles: AlleleArena,
     next_variant_chunk: usize,
     total_variants: usize,
@@ -116,7 +171,7 @@ impl VczStreamingWriter {
             },
         )?;
 
-        let sample_bytes = write_sample_id_array(dir, sample_ids, &options)?;
+        let sample_bytes = write_name_arrays(dir, contig_ids, sample_ids, &options)?;
         let dir_contig = create_array_dir(dir, "variant_contig")?;
         let dir_position = create_array_dir(dir, "variant_position")?;
         let dir_allele = create_array_dir(dir, "variant_allele")?;
@@ -127,11 +182,18 @@ impl VczStreamingWriter {
             .transpose()?;
 
         let n_samples = sample_ids.len();
-        let slab_sample_cap = c0
-            .checked_mul(n_samples)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "VCZ streaming sample slab capacity",
-            })?;
+        let tasks = n_samples.div_ceil(c1).saturating_mul(3).saturating_add(2);
+        let slab_chunks = rayon::current_num_threads()
+            .saturating_mul(4)
+            .div_ceil(tasks)
+            .clamp(1, MAX_SLAB_CHUNKS);
+        let slab_rows = c0.saturating_mul(slab_chunks);
+        let slab_sample_cap =
+            slab_rows
+                .checked_mul(n_samples)
+                .ok_or(CoreError::IntegerOverflow {
+                    context: "VCZ streaming sample slab capacity",
+                })?;
         let slab_gt_cap =
             slab_sample_cap
                 .checked_mul(ploidy)
@@ -157,9 +219,11 @@ impl VczStreamingWriter {
             dosage_chunk_bytes,
             buf_contigs: Vec::with_capacity(c0),
             buf_positions: Vec::with_capacity(c0),
-            buf_gt: Vec::with_capacity(slab_gt_cap),
-            buf_phased: Vec::with_capacity(slab_sample_cap),
-            buf_dosages: Vec::with_capacity(if has_dosages { slab_sample_cap } else { 0 }),
+            buf_gt: vec![0; slab_gt_cap],
+            buf_phased: vec![false; slab_sample_cap],
+            buf_dosages: vec![0.0; if has_dosages { slab_sample_cap } else { 0 }],
+            slab_rows,
+            filled: 0,
             alleles: AlleleArena::new(),
             next_variant_chunk: 0,
             total_variants: 0,
@@ -196,27 +260,72 @@ impl VczStreamingWriter {
         Ok(())
     }
 
-    fn finish_pushed_row(
+    fn add_site<'a>(
         &mut self,
         contig_index: i32,
         position_1based: i32,
-        phased: &[bool],
-        dosages: Option<&[f32]>,
+        alleles: impl IntoIterator<Item = &'a str>,
     ) -> Result<(), CoreError> {
+        self.alleles.push_strs(alleles)?;
         self.buf_contigs.push(contig_index);
         self.buf_positions.push(position_1based);
-        self.buf_phased.extend(phased.iter().map(|&p| u8::from(p)));
-        if self.has_dosages {
-            if let Some(ds) = dosages {
-                self.buf_dosages.extend_from_slice(ds);
-            } else {
-                let new_len = self.buf_dosages.len().saturating_add(self.n_samples);
-                self.buf_dosages.resize(new_len, f32::NAN);
-            }
-        }
-        self.total_variants = self.total_variants.saturating_add(1);
-        if self.buf_contigs.len() == self.options.chunk_variants {
+        Ok(())
+    }
+
+    /// Fills the rows of the sites added last, which must fit into the slab.
+    fn fill_rows(
+        &mut self,
+        fill: impl Fn(usize, VczRow<'_>) -> Result<(), CoreError> + Sync,
+    ) -> Result<(), CoreError> {
+        let (first, end) = (self.filled, self.buf_contigs.len());
+        // Without samples there are no rows.
+        let samples = self.n_samples.max(1);
+        let alleles = samples.saturating_mul(self.ploidy);
+        let genotypes = { self.buf_gt.chunks_mut(alleles) }.skip(first);
+        let phased = { self.buf_phased.chunks_mut(samples) }.skip(first);
+        let mut dosages = { self.buf_dosages.chunks_mut(samples) }.skip(first);
+        let rows: Vec<VczRow<'_>> = genotypes
+            .zip(phased)
+            .take(end.saturating_sub(first))
+            .map(|(genotypes, phased)| VczRow {
+                genotypes,
+                phased,
+                dosages: dosages.next(),
+            })
+            .collect();
+        rows.into_par_iter()
+            .enumerate()
+            .try_for_each(|(index, row)| fill(index, row))?;
+        self.filled = end;
+        self.total_variants = self
+            .total_variants
+            .saturating_add(end.saturating_sub(first));
+        if self.filled >= self.slab_rows {
             self.flush_slab()?;
+        }
+        Ok(())
+    }
+
+    /// Appends a biallelic row per site. `fill` sets all values of the row of a site, on any thread.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on NUL bytes in alleles, [`CoreError::Storage`] when a slab
+    /// cannot be written, and errors of `fill`. The writer cannot be used after an error.
+    pub fn push_rows(
+        &mut self,
+        sites: &[VczSite<'_>],
+        fill: impl Fn(usize, VczRow<'_>) -> Result<(), CoreError> + Sync,
+    ) -> Result<(), CoreError> {
+        let mut done = 0_usize;
+        while let Some(left) = sites.get(done..).filter(|left| !left.is_empty()) {
+            let room = self.slab_rows.saturating_sub(self.filled).max(1);
+            let part = left.get(..room).unwrap_or(left);
+            for site in part {
+                let alleles = [site.ref_allele, site.alt_allele];
+                self.add_site(site.contig_index, site.position_1based, alleles)?;
+            }
+            self.fill_rows(|index, row| fill(done.saturating_add(index), row))?;
+            done = done.saturating_add(part.len());
         }
         Ok(())
     }
@@ -224,7 +333,7 @@ impl VczStreamingWriter {
     /// Appends one biallelic variant row from flat row-major slices (`gt_flat` length must equal
     /// `n_samples * ploidy`, `phased` length must equal `n_samples`).
     ///
-    /// Flushes the buffered slab in parallel when `chunk_variants` rows accumulate.
+    /// Writes the buffered slab in parallel when it is full.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] on slice length mismatches, NUL bytes in alleles, or dosage
@@ -252,10 +361,13 @@ impl VczStreamingWriter {
             )));
         }
         self.validate_row_tail(phased.len(), dosages)?;
-        self.alleles.push_strs([ref_allele, alt_allele])?;
-        self.buf_gt
-            .extend(gt_flat.iter().map(|&g| u8::from_le_bytes(g.to_le_bytes())));
-        self.finish_pushed_row(contig_index, position_1based, phased, dosages)
+        self.add_site(contig_index, position_1based, [ref_allele, alt_allele])?;
+        self.fill_rows(|_, row| {
+            row.genotypes.copy_from_slice(gt_flat);
+            row.phased.copy_from_slice(phased);
+            set_dosages(row.dosages, dosages);
+            Ok(())
+        })
     }
 
     /// Appends one [`VczVariantRecord`] (supporting multi-allelic rows and shorter haploid calls
@@ -284,69 +396,60 @@ impl VczStreamingWriter {
                 )));
             }
         }
-        self.alleles
-            .push_strs(rec.alleles.iter().map(String::as_str))?;
-        let pad_byte = u8::from_le_bytes((-2_i8).to_le_bytes());
-        for gt in &rec.genotypes {
-            for &allele in gt {
-                self.buf_gt.push(u8::from_le_bytes(allele.to_le_bytes()));
+        let alleles = rec.alleles.iter().map(String::as_str);
+        self.add_site(rec.contig_index, rec.position_1based, alleles)?;
+        let ploidy = self.ploidy;
+        self.fill_rows(|_, row| {
+            for (slots, gt) in row.genotypes.chunks_mut(ploidy).zip(&rec.genotypes) {
+                let padded = gt.iter().copied().chain(std::iter::repeat(-2));
+                slots.iter_mut().zip(padded).for_each(|(s, g)| *s = g);
             }
-            for _ in gt.len()..self.ploidy {
-                self.buf_gt.push(pad_byte);
-            }
-        }
-        self.finish_pushed_row(
-            rec.contig_index,
-            rec.position_1based,
-            &rec.phased,
-            rec.dosages.as_deref(),
-        )
+            row.phased.copy_from_slice(&rec.phased);
+            set_dosages(row.dosages, rec.dosages.as_deref());
+            Ok(())
+        })
     }
 
     fn flush_slab(&mut self) -> Result<(), CoreError> {
-        let v_take = self.buf_contigs.len();
-        if v_take == 0 {
-            return Ok(());
-        }
-        let cv = self.next_variant_chunk;
-        self.next_variant_chunk = self.next_variant_chunk.saturating_add(1);
-
-        let n_s_chunks = if self.n_samples > 0 {
-            self.n_samples.div_ceil(self.options.chunk_samples)
-        } else {
-            0
-        };
-        let mut tasks = Vec::with_capacity(2_usize.saturating_add(n_s_chunks.saturating_mul(3)));
-        tasks.push(SlabTask::Contig);
-        tasks.push(SlabTask::Position);
-        for cs in 0..n_s_chunks {
-            tasks.push(SlabTask::Genotype(cs));
-            tasks.push(SlabTask::Phased(cs));
-            if self.has_dosages {
-                tasks.push(SlabTask::Dosage(cs));
+        let rows = std::mem::take(&mut self.filled);
+        let c0 = self.options.chunk_variants;
+        let n_s_chunks = self.n_samples.div_ceil(self.options.chunk_samples);
+        let mut tasks = Vec::new();
+        for start in (0..rows).step_by(c0) {
+            let chunk = SlabChunk {
+                number: self.next_variant_chunk,
+                start,
+                rows: rows.saturating_sub(start).min(c0),
+            };
+            self.next_variant_chunk = self.next_variant_chunk.saturating_add(1);
+            tasks.push((chunk, SlabTask::Contig));
+            tasks.push((chunk, SlabTask::Position));
+            for cs in 0..n_s_chunks {
+                tasks.push((chunk, SlabTask::Genotype(cs)));
+                tasks.push((chunk, SlabTask::Phased(cs)));
+                if self.has_dosages {
+                    tasks.push((chunk, SlabTask::Dosage(cs)));
+                }
             }
         }
-
         let slab_bytes = tasks
             .into_par_iter()
-            .map(|task| self.write_slab_task(cv, v_take, task))
+            .with_max_len(1)
+            .map(|(chunk, task)| self.write_slab_task(chunk, task))
             .try_reduce(|| 0_u64, |a, b| Ok(a.saturating_add(b)))?;
         self.total_chunk_bytes = self.total_chunk_bytes.saturating_add(slab_bytes);
-
         self.buf_contigs.clear();
         self.buf_positions.clear();
-        self.buf_gt.clear();
-        self.buf_phased.clear();
-        self.buf_dosages.clear();
         Ok(())
     }
 
-    fn write_slab_task(&self, cv: usize, v_take: usize, task: SlabTask) -> Result<u64, CoreError> {
+    fn write_slab_task(&self, chunk: SlabChunk, task: SlabTask) -> Result<u64, CoreError> {
+        let (cv, v_take) = (chunk.number, chunk.rows);
         match task {
             SlabTask::Contig => write_i32_chunk(
                 &self.dir_contig,
                 cv,
-                &self.buf_contigs,
+                chunk.of(&self.buf_contigs, 1),
                 -1,
                 self.contig_chunk_bytes,
                 &self.options,
@@ -354,7 +457,7 @@ impl VczStreamingWriter {
             SlabTask::Position => write_i32_chunk(
                 &self.dir_position,
                 cv,
-                &self.buf_positions,
+                chunk.of(&self.buf_positions, 1),
                 0,
                 self.contig_chunk_bytes,
                 &self.options,
@@ -367,7 +470,7 @@ impl VczStreamingWriter {
                 self.n_samples,
                 self.ploidy,
                 self.gt_chunk_bytes,
-                &self.buf_gt,
+                chunk.of(&self.buf_gt, self.n_samples.saturating_mul(self.ploidy)),
                 &self.options,
             ),
             SlabTask::Phased(cs) => write_phased_chunk(
@@ -377,7 +480,7 @@ impl VczStreamingWriter {
                 cs,
                 self.n_samples,
                 self.phased_chunk_bytes,
-                &self.buf_phased,
+                chunk.of(&self.buf_phased, self.n_samples),
                 &self.options,
             ),
             SlabTask::Dosage(cs) => {
@@ -391,7 +494,7 @@ impl VczStreamingWriter {
                     cs,
                     self.n_samples,
                     self.dosage_chunk_bytes,
-                    &self.buf_dosages,
+                    chunk.of(&self.buf_dosages, self.n_samples),
                     &self.options,
                 )
             }

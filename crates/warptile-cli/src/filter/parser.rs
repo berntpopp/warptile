@@ -3,8 +3,8 @@
 use super::error::Problem;
 use super::lexer::{Token, tokens};
 use super::syntax::{
-    Expr, FUNCTIONS, GroupName, List, Name, Node, Op, Operand, Quantifier, RESERVED, RegionSet,
-    Samples, Value,
+    Expr, FUNCTIONS, GroupName, GroupNumber, List, Name, Node, Op, Operand, Quantifier, RESERVED,
+    RegionSet, Samples, Value,
 };
 
 /// Parentheses within parentheses that an expression can have, so that none exhausts the stack.
@@ -185,13 +185,14 @@ impl Parser {
         self.comparison()
     }
 
-    /// Reads a call that is a condition of its own; `count` and `frac` are left to `comparison`.
+    /// Reads a call that is a condition of its own; those that give a number are left to `comparison`.
     fn call(&mut self, word: &str) -> Result<Option<Node>, Problem> {
         let quantifier = match word {
             "any" => Some(Quantifier::Any),
             "all" => Some(Quantifier::All),
             "none" => Some(Quantifier::None),
             "count" | "frac" => return Ok(None),
+            _ if GroupNumber::find(word).is_some() => return Ok(None),
             _ if RESERVED.contains(&word) => return Err(self.expected("a condition")),
             _ => None,
         };
@@ -283,11 +284,15 @@ impl Parser {
                     "frac" => Some(Operand::Fraction),
                     _ => None,
                 };
-                if let Some(make) = make
-                    && self.peek_second() == Some(&Token::Open)
-                {
-                    self.next += 1;
-                    return Ok(Side::Samples(make(self.samples()?)));
+                if self.peek_second() == Some(&Token::Open) {
+                    if let Some(make) = make {
+                        self.next += 1;
+                        return Ok(Side::Samples(make(self.samples()?)));
+                    }
+                    if let Some(number) = GroupNumber::find(&text) {
+                        self.next += 1;
+                        return Ok(Side::Samples(self.group_number(number)?));
+                    }
                 }
                 Some(Side::Word(Name { at, text }))
             }
@@ -348,6 +353,14 @@ impl Parser {
     /// Reads what follows the first operator of a comparison.
     fn compared(&mut self, left: Side, op: Op) -> Result<Node, Problem> {
         let right_at = self.at();
+        if self.peek_second() == Some(&Token::Open)
+            && matches!(self.peek(), Some(Token::Word(w)) if FUNCTIONS.contains(&w.as_str()))
+        {
+            let message = "a function stands at the start of a comparison";
+            let help =
+                "join two comparisons with \"and\", such as af(cases) > 0 and af(cases) < 0.1";
+            return Err(Problem::new(right_at, message).help(help));
+        }
         // The name in the middle of a chain can need backticks, which no value has.
         let backticks = matches!(self.peek(), Some(Token::Name(_)));
         let middle = if backticks {
@@ -430,12 +443,32 @@ impl Parser {
         Err(self.expected("\",\" or \")\""))
     }
 
-    /// Reads `(group, genotype[, technology])`.
-    fn samples(&mut self) -> Result<Samples, Problem> {
+    /// Reads `(group[, technology])`.
+    fn group_number(&mut self, number: GroupNumber) -> Result<Operand, Problem> {
         self.require(&Token::Open)?;
+        let group = self.group()?;
+        let technology = self.technology()?;
+        Ok(Operand::Number(number, group, technology))
+    }
+
+    /// Reads `[, technology])`.
+    fn technology(&mut self) -> Result<Option<Value>, Problem> {
+        let technology = if self.take(&Token::Comma) {
+            Some(self.value()?)
+        } else {
+            None
+        };
+        if self.take(&Token::Close) {
+            Ok(technology)
+        } else {
+            Err(self.expected_joint("\")\""))
+        }
+    }
+
+    fn group(&mut self) -> Result<GroupName, Problem> {
         let at = self.at();
-        let alone = self.peek_second() == Some(&Token::Comma);
-        let group = match self.peek() {
+        let alone = matches!(self.peek_second(), Some(Token::Comma | Token::Close));
+        Ok(match self.peek() {
             Some(Token::Text(text)) if alone => {
                 let text = text.clone();
                 self.next += 1;
@@ -453,24 +486,28 @@ impl Parser {
                 }
                 if matches!(
                     test.node,
-                    Node::Compare(Operand::Count(_) | Operand::Fraction(_), ..)
+                    Node::Compare(
+                        Operand::Count(_) | Operand::Fraction(_) | Operand::Number(..),
+                        ..
+                    )
                 ) {
                     let message = "a group is a name or a comparison on an attribute";
                     return Err(Problem::new(at, message));
                 }
                 GroupName::Test(Box::new(test))
             }
-        };
-        self.require(&Token::Comma)?;
-        let genotype = Box::new(self.nested(Self::expr)?);
-        let technology = if self.take(&Token::Comma) {
-            Some(self.value()?)
-        } else {
-            None
-        };
-        if !self.take(&Token::Close) {
-            return Err(self.expected_joint("\")\""));
+        })
+    }
+
+    /// Reads `(group, genotype[, technology])`.
+    fn samples(&mut self) -> Result<Samples, Problem> {
+        self.require(&Token::Open)?;
+        let group = self.group()?;
+        if !self.take(&Token::Comma) {
+            return Err(self.expected("\",\" and a condition on genotypes"));
         }
+        let genotype = Box::new(self.nested(Self::expr)?);
+        let technology = self.technology()?;
         Ok(Samples {
             group,
             genotype,

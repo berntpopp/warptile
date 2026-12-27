@@ -4,13 +4,14 @@ use std::collections::HashMap;
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CapsuleVariantRecord, ContigId,
-    CoreError, LocusAnchor, MissingQuality, OneCopy, RefBlockAttrs, ReferenceBlockInterval,
-    SpanningDeletionInterval, SubthresholdWitness,
+    AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, ContigId, CoreError, LocusAnchor,
+    MissingQuality, OneCopy, RefBlockAttrs, ReferenceBlockInterval, SpanningDeletionInterval,
+    SubthresholdWitness,
 };
 
 use crate::decode_limit::DecodeBudget;
 use crate::format::CapsuleMode;
+use crate::group::GroupInput;
 use crate::group_v2_reads::decode_quality_lanes;
 use crate::quantize::{PackedQuality, QuantizedCall};
 use crate::quantized_phase::{CallPhaseSet, decode_phase_sets, encode_phase_sets};
@@ -146,9 +147,10 @@ pub(crate) const fn band_floor_dp_gq(band: CallabilityBand) -> (u32, u8) {
 /// Encodes `QuantizedBiobank` per-record quality lanes in columnar `SoA` layout.
 pub(crate) fn encode_quantized_lanes(
     w: &mut WireWriter,
-    records: &[&CapsuleVariantRecord],
+    input: &GroupInput<'_>,
     positions: &[u32],
 ) -> Result<(), CoreError> {
+    let records = &input.records;
     let n = records.len();
     let mut gt_lane = Vec::with_capacity(n);
     let mut gq_bins = Vec::with_capacity(n);
@@ -164,7 +166,8 @@ pub(crate) fn encode_quantized_lanes(
     let mut all_lpl_u8 = true;
 
     for (idx, rec) in records.iter().enumerate() {
-        let pq = PackedQuality::from_record(rec);
+        let stored = input.packed.get(idx).copied();
+        let pq = stored.unwrap_or_else(|| PackedQuality::from_record(rec));
         sources.extend(QuantizedSource::of(rec, pq).map(|source| (idx, source)));
         phase_sets.push(CallPhaseSet::of(rec, pq));
         let wire = pq.to_bytes();

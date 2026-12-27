@@ -592,7 +592,7 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
    `contig_kinds`, `wal_segments`, LSN watermarks, `QueryPolicy`, and the
    writer fence `writer_epoch`, `writer_id`, `wal_open`, `wal_floor_epoch`
    (`.planning/ADR-0002-single-writer-fencing.md`). `WMNF\x01` manifests have the
-   same layout without the fence and are read as `wal_open = true`, epochs `0`. `WMNF\x03`: see [kept callsets](callset-versions-v1.md). `WMNF\x04`: [compact pages](catalog-pages-v2.md) for `cs/`, `subj/`, `pack/`. `WMNF\x05`: with an index of the subjects (same page). `WMNF\x06`: [tiles in parts](tile-parts-v1.md).
+   same layout without the fence and are read as `wal_open = true`, epochs `0`. `WMNF\x03`: see [kept callsets](callset-versions-v1.md). `WMNF\x04`: [compact pages](catalog-pages-v2.md) for `cs/`, `subj/`, `pack/`. `WMNF\x05`: with an index of the subjects (same page). `WMNF\x06`: [tiles in parts](tile-parts-v1.md). `WMNF\x07`: [packed objects](packed-objects-v1.md) and pages of many windows. `WMNF\x08`: [vectors of 256 stripes in a page](catalog-pages-v2.md#vectors-of-subject-stripes-kind-7).
 4. **Six Content-Addressed CoW KV Partitions (`WKVP\x01\x00\x00\x00`)**: Each
    partition record is framed as
    `MAGIC_KV_PARTITION_V1 (8 B) | body_len: u64 | UTF-8 JSON payload | body_crc32: u32`
@@ -610,7 +610,7 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
      `StripeStateRef`s (`object_key`, optional `aux_column_key`, `generation`,
      `folded_lsn`, `byte_len`). The lowest stripe of a window may carry
      `window_summary` (`object_key`, `byte_len`), see section 12.
-   - `vec/s{stripe:010}/{sha256}.kvp`: `StripeVectorRecord` (`stripe`,
+   - `vec/s{stripe:010}/{sha256}.kvp` (up to `WMNF\x07`): `StripeVectorRecord` (`stripe`,
      `generation`, `folded_lsn`, `VectorRef`).
    - `ann/c{contig:05}_w{window_idx:010}/{sha256}.kvp`: `AnnotationTableRef`
      (`window`, `.wtl.ann` `object_key`, `byte_len`, `allele_count`).

@@ -38,6 +38,7 @@ fn contig_one(d: &WarpCapsuleData) -> GroupInput<'_> {
             .filter(|s| s.contig == one)
             .collect(),
         witnesses: d.witnesses.iter().filter(|w| w.contig == one).collect(),
+        packed: Vec::new(),
     }
 }
 

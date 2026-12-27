@@ -17,6 +17,7 @@ use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::erasure::{PendingErasure, Switch};
 use crate::listed_alleles::add_site_lists;
 use crate::named_sites::{AsidePlan, plan_aside};
+use crate::sample_columns::Sample;
 use crate::shared_state::changing;
 use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_meta::StoreMeta;
@@ -258,11 +259,11 @@ fn slot(
 /// Person, technology and callset, for a report.
 fn describe(engine: &WarptileEngine, meta: &StoreMeta, id: CallsetId) -> Map<String, Value> {
     let desc = engine.callset(id);
-    let sample = desc.as_ref().and_then(|c| meta.samples.get(&c.subject.0));
+    let sample = desc.as_ref().and_then(|c| meta.samples.get(c.subject.0));
     let fields = [
         ("callset_id", json!(id.0)),
         ("subject_id", json!(desc.as_ref().map(|c| c.subject.0))),
-        ("sample_name", json!(sample.map(|s| &s.sample_name))),
+        ("sample_name", json!(sample.map(Sample::name))),
         (
             "technology",
             json!(desc.map(|c| technology_name(c.modality))),

@@ -8,80 +8,15 @@
 use std::collections::BTreeSet;
 
 use croaring::Bitmap;
-use warptile_codec::bitmap_from_u16s;
 use warptile_core::{
     AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId,
 };
 
 use warptile_stripe::{SitePlane, quantize_gq};
 
-use crate::facts::{CallFact, Fact, SlotKind};
+use crate::carriers::{CarrierSets, Carriers, LocalSet};
+use crate::facts::{BandFact, CallFact, Fact, PhaseFact, SlotKind};
 use crate::tile_codec::TileAuxData;
-
-/// One germline carrier of an allele: its stripe-local id and genotype flags in one word, so
-/// carriers sort by id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Carrier(u32);
-
-impl Carrier {
-    const PHASED: u32 = 1;
-    const TWO_COPIES: u32 = 2;
-    const HOM: u32 = 4;
-    const WRITTEN_FIRST: u32 = 8;
-    const FLAG_BITS: u32 = 8;
-
-    /// Carrier `local` with one or two copies (`two_copies`); `hom` when every allele of the
-    /// genotype is this one, which also holds for a haploid call.
-    #[must_use]
-    pub fn new(local: LocalSubjectId, two_copies: bool, hom: bool, phased: bool) -> Self {
-        let flag = |set: bool, bit: u32| if set { bit } else { 0 };
-        Self(
-            (u32::from(local.0) << Self::FLAG_BITS)
-                | flag(phased, Self::PHASED)
-                | flag(two_copies, Self::TWO_COPIES)
-                | flag(hom, Self::HOM),
-        )
-    }
-
-    /// Marks the single copy as the first allele of the genotype: `1|0`.
-    #[must_use]
-    pub const fn with_written_first(mut self, first: bool) -> Self {
-        if first {
-            self.0 |= Self::WRITTEN_FIRST;
-        }
-        self
-    }
-
-    /// Stripe-local subject.
-    #[must_use]
-    pub fn local(self) -> LocalSubjectId {
-        LocalSubjectId(u16::try_from(self.0 >> Self::FLAG_BITS).unwrap_or(u16::MAX))
-    }
-
-    /// `true` for two copies of the allele.
-    #[must_use]
-    pub const fn two_copies(self) -> bool {
-        self.0 & Self::TWO_COPIES != 0
-    }
-
-    /// `true` when every allele of the genotype is this one.
-    #[must_use]
-    pub const fn is_hom(self) -> bool {
-        self.0 & Self::HOM != 0
-    }
-
-    /// `true` when the single copy is the first allele of the genotype.
-    #[must_use]
-    pub const fn is_written_first(self) -> bool {
-        self.0 & Self::WRITTEN_FIRST != 0
-    }
-
-    /// `true` for a phased genotype.
-    #[must_use]
-    pub const fn is_phased(self) -> bool {
-        self.0 & Self::PHASED != 0
-    }
-}
 
 /// All carriers of one allele in one stripe, without genotype quality.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,19 +25,43 @@ pub struct CallColumn {
     pub allele_uid: AlleleUid,
     /// `FILTER == PASS` (or no filter) on the allele's record.
     pub pass: bool,
-    /// Carriers in strictly ascending order of their local id.
-    pub carriers: Vec<Carrier>,
+    /// Everybody who carries it.
+    pub carriers: Carriers,
 }
 
 /// Calls and other facts of one fresh `(stripe, window)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnarWindow {
     /// Modality of all columns.
     pub modality: ModalitySlot,
     /// Germline calls, at most one column per allele.
     pub columns: Vec<CallColumn>,
+    /// Facts that hold for many subjects alike.
+    pub shared: Vec<SharedFact>,
     /// Everything else. Holds no [`Fact::Call`].
     pub facts: Vec<Fact>,
+}
+
+/// A [`Fact::Run`] or [`Fact::Phase`] of many subjects of a stripe.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedFact {
+    /// The fact; its subject is any of the stripe.
+    pub fact: Fact,
+    /// Local ids of the subjects for whom it holds.
+    pub subjects: Bitmap,
+}
+
+impl SharedFact {
+    fn facts(&self, stripe: SubjectStripeId) -> impl Iterator<Item = Fact> {
+        let ids = self.subjects.iter().filter_map(|id| id.try_into().ok());
+        let subjects =
+            ids.map(move |id| GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(id)));
+        subjects.filter_map(|subject| match self.fact {
+            Fact::Run(run) => Some(Fact::Run(BandFact { subject, ..run })),
+            Fact::Phase(phase) => Some(Fact::Phase(PhaseFact { subject, ..phase })),
+            _ => None,
+        })
+    }
 }
 
 impl ColumnarWindow {
@@ -110,11 +69,8 @@ impl ColumnarWindow {
     pub(crate) fn normalize(&mut self) -> Result<(), CoreError> {
         self.columns.sort_unstable_by_key(|c| c.allele_uid);
         let repeated = |pair: &[CallColumn]| matches!(pair, [a, b] if a.allele_uid == b.allele_uid);
-        let unsorted = |c: &CallColumn| {
-            let mut pairs = c.carriers.windows(2);
-            pairs.any(|p| matches!(p, [a, b] if a.local() >= b.local()))
-        };
-        if self.columns.windows(2).any(repeated) || self.columns.iter().any(unsorted) {
+        let mut columns = self.columns.iter();
+        if self.columns.windows(2).any(repeated) || !columns.all(|c| c.carriers.is_ascending()) {
             return Err(CoreError::Codec(
                 "call columns repeat an allele or a carrier".to_owned(),
             ));
@@ -124,14 +80,34 @@ impl ColumnarWindow {
                 "columnar window holds single calls".to_owned(),
             ));
         }
+        let is_shareable = |s: &SharedFact| matches!(s.fact, Fact::Run(_) | Fact::Phase(_));
+        if !self.shared.iter().all(is_shareable) {
+            return Err(CoreError::Codec(
+                "columnar window shares a fact of one subject".to_owned(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Memory of the calls and facts.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let carriers = self.columns.iter().map(|c| c.carriers.bytes());
+        let carriers = carriers.sum::<usize>();
+        let columns = self.columns.capacity();
+        let columns = columns.saturating_mul(size_of::<CallColumn>());
+        let facts = self.facts.capacity().saturating_mul(size_of::<Fact>());
+        carriers.saturating_add(columns).saturating_add(facts)
     }
 
     /// Number of calls and facts.
     #[must_use]
     pub fn event_count(&self) -> usize {
         let calls = self.columns.iter().map(|c| c.carriers.len());
-        calls.sum::<usize>().saturating_add(self.facts.len())
+        let shared = self.shared.iter().map(|s| s.subjects.cardinality());
+        let shared = shared.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let count = calls.chain(shared).fold(0, usize::saturating_add);
+        count.saturating_add(self.facts.len())
     }
 
     /// The same window as single facts of `stripe`.
@@ -139,6 +115,7 @@ impl ColumnarWindow {
     pub fn into_facts(self, stripe: SubjectStripeId) -> Vec<Fact> {
         let modality = self.modality;
         let mut facts = self.facts;
+        facts.extend(self.shared.iter().flat_map(|shared| shared.facts(stripe)));
         for column in self.columns {
             facts.extend(column.carriers.iter().map(|c| {
                 Fact::Call(CallFact {
@@ -191,41 +168,11 @@ pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
     order.into_iter().map(|(_, f)| *f).collect()
 }
 
-/// Set of stripe-local ids that takes them in any order without a search.
-#[derive(Debug, Default)]
-pub(crate) struct LocalSet(Vec<u64>);
-
-impl LocalSet {
-    pub(crate) fn add(&mut self, local: u16) {
-        if self.0.is_empty() {
-            self.0.resize(1024, 0);
-        }
-        if let Some(word) = self.0.get_mut(usize::from(local >> 6)) {
-            *word |= 1 << (local & 63);
-        }
-    }
-
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(crate) fn to_bitmap(&self) -> Bitmap {
-        let mut ids: Vec<u16> = Vec::new();
-        for (base, word) in (0..=u16::MAX).step_by(64).zip(&self.0) {
-            if *word != 0 {
-                let is_set = |bit: &u16| (word >> bit) & 1 == 1;
-                ids.extend((0..64).filter(is_set).map(|bit| base | bit));
-            }
-        }
-        bitmap_from_u16s(&ids)
-    }
-}
-
 /// Local ids of everybody who carries an allele of `columns`.
 pub(crate) fn carrier_set(columns: &[CallColumn]) -> Bitmap {
     let mut set = LocalSet::default();
-    for carrier in columns.iter().flat_map(|c| &c.carriers) {
-        set.add(carrier.local().0);
+    for column in columns {
+        column.carriers.add_to(&mut set);
     }
     set.to_bitmap()
 }
@@ -248,45 +195,32 @@ pub(crate) fn alleles_with_own_calls(columns: &[CallColumn], live: &[Fact]) -> B
         .collect()
 }
 
-/// Site plane of one column, as built from the equivalent [`CallFact`]s.
-pub(crate) fn column_plane(allele_idx: u32, column: &CallColumn) -> Result<SitePlane, CoreError> {
-    let count = column.carriers.len();
-    let mut ids: Vec<u16> = Vec::with_capacity(count);
-    let mut two_copies: Vec<u16> = Vec::new();
-    let mut is_phased: Vec<u16> = Vec::with_capacity(count);
-    for c in &column.carriers {
-        let id = c.local().0;
-        ids.push(id);
-        if c.two_copies() {
-            two_copies.push(id);
-        }
-        if c.is_phased() {
-            is_phased.push(id);
-        }
-    }
-    let carriers = bitmap_from_u16s(&ids);
-    let subset = |part: &[u16]| {
-        if part.len() == count {
-            carriers.clone()
-        } else {
-            bitmap_from_u16s(part)
-        }
-    };
-    let hom_alt = subset(&two_copies);
-    let phased = subset(&is_phased);
+/// Site plane of one column, as built from the equivalent [`CallFact`]s, and the subjects whose
+/// single copy is written first.
+pub(crate) fn column_plane(
+    allele_idx: u32,
+    column: &CallColumn,
+) -> Result<(SitePlane, Bitmap), CoreError> {
+    let CarrierSets {
+        carriers,
+        two_copies,
+        phased,
+        written_first,
+    } = column.carriers.sets();
     let pass = if column.pass {
         carriers.clone()
     } else {
         Bitmap::new()
     };
-    let gq_bins = vec![quantize_gq(0); count];
-    SitePlane::new(allele_idx, carriers, hom_alt, phased, pass, gq_bins)
+    let gq_bins = vec![quantize_gq(0); column.carriers.len()];
+    let plane = SitePlane::new(allele_idx, carriers, two_copies, phased, pass, gq_bins)?;
+    Ok((plane, written_first))
 }
 
 /// Keeps what the site plane of `column` does not store, by the same rule as for single calls.
 pub(crate) fn add_column_attrs(aux: &mut TileAuxData, modality: ModalitySlot, column: &CallColumn) {
     let is_common = column.carriers.len() >= 512;
-    for c in &column.carriers {
+    for c in column.carriers.iter() {
         if is_common || c.is_hom() != c.two_copies() {
             aux.insert_exact_call_attr(modality, column.allele_uid, c.local().0, 0, c.is_hom());
         }
@@ -300,6 +234,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::carriers::Carrier;
     use crate::facts::{BandFact, CoverFact, OwnFact, PhaseFact, PhaseKind, PloidyFact, StarFact};
     use crate::facts_star::explicit_star_origin;
 
@@ -320,7 +255,7 @@ mod tests {
         };
         let column = |pos| CallColumn {
             allele_uid: uid(pos),
-            carriers: Vec::new(),
+            carriers: Carriers::default(),
             pass: true,
         };
         let columns = [column(3), column(9)];
@@ -421,14 +356,32 @@ mod tests {
     }
 
     #[test]
+    fn every_fact_counts_with_its_full_size() {
+        let cover = Fact::Cover(crate::facts::CoverFact {
+            subject: GlobalSubjectId(0),
+            modality: ModalitySlot::SrsWgs,
+            start_0based: 1,
+            end_0based_excl: 2,
+        });
+        let window = ColumnarWindow {
+            modality: ModalitySlot::SrsWgs,
+            columns: Vec::new(),
+            shared: Vec::new(),
+            facts: vec![cover; 100],
+        };
+        assert!(window.bytes() >= 100 * size_of::<Fact>());
+    }
+
+    #[test]
     fn carriers_of_all_columns_are_found() {
         let column = |ids: &[u16]| CallColumn {
             allele_uid: explicit_star_origin(ContigId(1), 1),
             pass: true,
-            carriers: ids
-                .iter()
-                .map(|id| Carrier::new(LocalSubjectId(*id), false, false, true))
-                .collect(),
+            carriers: Carriers::List(
+                ids.iter()
+                    .map(|id| Carrier::new(LocalSubjectId(*id), false, false, true))
+                    .collect(),
+            ),
         };
         let set = carrier_set(&[
             column(&[0, 63, 64, 65_535]),

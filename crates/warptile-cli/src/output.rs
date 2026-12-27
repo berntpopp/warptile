@@ -8,16 +8,82 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::{self, JoinHandle};
 
 use tempfile::{NamedTempFile, TempDir};
 use warptile_core::CoreError;
+use warptile_io::ParallelBgzf;
 
 const BUFFER_BYTES: usize = 1 << 20;
+/// Bytes after which the disk starts to store them. A kernel can otherwise keep gigabytes in memory
+/// until [`OutputFile::commit`], which then has to wait for them.
+const EARLY_SYNC_BYTES: usize = 64 << 20;
+
+/// Stores a file while it is being written.
+struct EarlySync {
+    ask: SyncSender<()>,
+    thread: JoinHandle<io::Result<()>>,
+}
+
+impl EarlySync {
+    fn start(file: &File) -> io::Result<Self> {
+        let file = file.try_clone()?;
+        let (ask, asked) = sync_channel(1);
+        let store = move || asked.iter().try_for_each(|()| file.sync_data());
+        let thread = thread::Builder::new().spawn(store)?;
+        Ok(Self { ask, thread })
+    }
+
+    /// Waits for the thread. The kernel reports an error only once, so that the caller of the last
+    /// `sync_all` would not learn of one that is reported here.
+    fn finish(self) -> io::Result<()> {
+        drop(self.ask);
+        let stopped = |_| io::Error::other("the thread that stores the file stopped");
+        self.thread.join().map_err(stopped)?
+    }
+}
+
+/// New file that takes the place of the target in the end.
+struct TempOutput {
+    file: NamedTempFile,
+    /// Bytes since the last request to store them.
+    unstored: usize,
+    sync: Option<EarlySync>,
+}
+
+impl TempOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(buf)?;
+        self.unstored = self.unstored.saturating_add(written);
+        if self.unstored >= EARLY_SYNC_BYTES {
+            self.unstored = 0;
+            let sync = match self.sync.take() {
+                Some(sync) => sync,
+                None => EarlySync::start(self.file.as_file())?,
+            };
+            // Nothing is lost if a request is still waiting: it is for the whole file.
+            let _ = sync.ask.try_send(());
+            self.sync = Some(sync);
+        }
+        Ok(written)
+    }
+
+    fn persist(self, path: &Path) -> Result<(), CoreError> {
+        let stored = self.sync.map_or(Ok(()), EarlySync::finish);
+        stored
+            .and_then(|()| self.file.as_file().sync_all())
+            .map_err(|e| fail("sync", path, &e))?;
+        let persisted = self.file.persist(path);
+        persisted.map_err(|e| fail("replace", path, &e.error))?;
+        Ok(())
+    }
+}
 
 enum Target {
     Stdout(io::Stdout),
     InPlace(File),
-    Temp(NamedTempFile),
+    Temp(TempOutput),
 }
 
 impl Write for Target {
@@ -33,7 +99,7 @@ impl Write for Target {
         match self {
             Self::Stdout(w) => w.flush(),
             Self::InPlace(w) => w.flush(),
-            Self::Temp(w) => w.flush(),
+            Self::Temp(w) => w.file.flush(),
         }
     }
 }
@@ -98,6 +164,11 @@ impl OutputFile {
         let temp = builder
             .tempfile_in(parent_of(&path))
             .map_err(|e| fail("create temporary file for", &path, &e))?;
+        let temp = TempOutput {
+            file: temp,
+            unstored: 0,
+            sync: None,
+        };
         Ok(Self::new(path, Target::Temp(temp)))
     }
 
@@ -126,14 +197,7 @@ impl OutputFile {
         match target {
             Target::Stdout(mut w) => w.flush().map_err(|e| fail("write", &path, &e)),
             Target::InPlace(mut w) => w.flush().map_err(|e| fail("write", &path, &e)),
-            Target::Temp(temp) => {
-                temp.as_file()
-                    .sync_all()
-                    .map_err(|e| fail("sync", &path, &e))?;
-                temp.persist(&path)
-                    .map(|_| ())
-                    .map_err(|e| fail("replace", &path, &e.error))
-            }
+            Target::Temp(temp) => temp.persist(&path),
         }
     }
 }
@@ -146,6 +210,60 @@ impl Write for OutputFile {
     fn flush(&mut self) -> io::Result<()> {
         self.writer.flush().map_err(|e| self.named(&e))
     }
+}
+
+/// Table that is compressed as `BGZF` if its name ends in `.gz` or `.bgz`.
+pub enum TableFile {
+    Plain(OutputFile),
+    Compressed(ParallelBgzf<OutputFile>),
+}
+
+impl TableFile {
+    /// # Errors
+    /// Same as [`OutputFile::create`].
+    pub fn create(path: &Path) -> Result<Self, CoreError> {
+        let file = OutputFile::create(path)?;
+        Ok(if is_bgzf_name(path) {
+            Self::Compressed(ParallelBgzf::fast(file))
+        } else {
+            Self::Plain(file)
+        })
+    }
+
+    /// # Errors
+    /// Same as [`OutputFile::commit`].
+    pub fn commit(self) -> Result<(), CoreError> {
+        let file = match self {
+            Self::Plain(file) => file,
+            Self::Compressed(file) => file
+                .finish()
+                .map_err(|e| CoreError::Storage(format!("write {e}")))?,
+        };
+        file.commit()
+    }
+}
+
+impl Write for TableFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(w) => w.write(buf),
+            Self::Compressed(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Compressed(w) => w.flush(),
+        }
+    }
+}
+
+/// Whether a file of this name is expected to be compressed.
+#[must_use]
+pub fn is_bgzf_name(path: &Path) -> bool {
+    let extension = path.extension().and_then(|e| e.to_str());
+    extension.is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("bgz"))
 }
 
 /// Directory counterpart of [`OutputFile`] for exports that are a directory tree.
@@ -231,6 +349,38 @@ mod tests {
         out.write_all(b"new").unwrap();
         out.commit().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_long_file_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long");
+        let mut out = OutputFile::create(&path).unwrap();
+        let block: Vec<u8> = (0..=u8::MAX).cycle().take(5 << 20).collect();
+        for _ in 0..30 {
+            out.write_all(&block).unwrap();
+        }
+        out.commit().unwrap();
+        let read = fs::read(&path).unwrap();
+        assert_eq!(read.len(), 30 * block.len());
+        assert!(read.chunks(block.len()).all(|part| part == block));
+    }
+
+    #[test]
+    fn the_name_decides_on_compression() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, compressed) in [("a.tsv", false), ("a.tsv.gz", true), ("a.BGZ", true)] {
+            let path = dir.path().join(name);
+            let mut out = TableFile::create(&path).unwrap();
+            out.write_all(b"POS\tP\n1\t0.5\n").unwrap();
+            out.commit().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes.starts_with(&[0x1f, 0x8b]), compressed, "{name}");
+            let mut text = String::new();
+            let mut file = warptile_io::open_text(&path).unwrap();
+            std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+            assert_eq!(text, "POS\tP\n1\t0.5\n");
+        }
     }
 
     #[test]

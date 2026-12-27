@@ -125,8 +125,8 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
 }
 
 pub fn name_of(meta: &StoreMeta, subject: GlobalSubjectId) -> String {
-    let entry = meta.samples.get(&subject.0);
-    entry.map_or_else(|| format!("id:{}", subject.0), |e| e.sample_name.clone())
+    let entry = meta.samples.get(subject.0);
+    entry.map_or_else(|| format!("id:{}", subject.0), |e| e.name().to_owned())
 }
 
 pub fn read(path: &Path) -> Result<String, CoreError> {

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 
 use crate::args::{ModalityArg, StoreAccessArgs};
-use crate::args_filter::FilterArgs;
+use crate::args_filter::{FilterArgs, USES_DEFINITIONS, USES_GROUPS};
 
 /// Arguments for `warptile prs` (multi-trait polygenic scores).
 ///
@@ -65,6 +65,16 @@ pub struct TraitArgs {
     /// the `--levels` of `warptile coverage`, which adds the depth of samples.
     #[arg(long, value_name = "READS")]
     pub min_depth: Option<u32>,
+    /// Treat calls as missing for each allele they carry for which this does not hold, such as `gq >= 20
+    /// and dp >= 10 and (hom or 0.25 <= ab <= 0.75)`.
+    ///
+    /// Of a call `1/2`, `ab` can rule out one allele, and `gq` or `dp` both.
+    /// Everything the command counts then lacks these calls, also `af` and `hwe` of `--where`. Calls
+    /// without an alternate allele are kept, as a store does not keep their numbers: `--min-gq` and
+    /// `--min-depth` are for them. `dp`, `ad` and `ab` need the profile `clinical-dual` or
+    /// `biobank-dual`, and `gq` any but `locus-gt`.
+    #[arg(long, value_name = "EXPR", allow_hyphen_values = true, group = USES_DEFINITIONS)]
+    pub genotypes: Option<String>,
     /// Covariate TSV (`SAMPLE\t<covariate1>[\t<covariate2>...]`) to adjust for, with the sample and
     /// missing-value rules of `--phenotypes`.
     ///
@@ -89,6 +99,13 @@ pub struct TraitArgs {
     /// --unrelated`.
     #[arg(long, value_name = "FILE")]
     pub keep: Option<PathBuf>,
+    /// Use only the samples for which this holds in the sample table, such as `sex == 2 and age >= 60
+    /// and batch != 3`. `cases`, `controls` and the names of `--group` are conditions, too.
+    ///
+    /// A sample without the attribute is left out, also by `!=` and `not`. The status tells how many
+    /// samples were left out and why. Combines with `--keep`: a sample needs both.
+    #[arg(long, value_name = "EXPR", allow_hyphen_values = true, group = USES_GROUPS)]
+    pub samples: Option<String>,
 }
 
 /// Layout of the result table of `warptile gwas`.
@@ -109,10 +126,11 @@ pub struct GwasArgs {
     /// Traits and covariates.
     #[command(flatten)]
     pub traits: TraitArgs,
-    /// Never approximate Firth's test of case-control traits.
+    /// Calculate Firth's test of case-control traits with every sample, for every allele that needs it.
     ///
-    /// With fewer than 10 cases or controls per predictor and at least 1,000 samples, covariate effects
-    /// are otherwise fixed where the p-value is at least 0.1. `TEST` is then `FIRTH_APPROX`.
+    /// Otherwise, if at most 10 % of the samples carry the allele, the likelihood of the others is expanded
+    /// to second order. With fewer than 10 cases or controls per predictor and at least 1,000 samples,
+    /// covariate effects are fixed where the p-value is at least 0.1; `TEST` is then `FIRTH_APPROX`.
     /// `--format gwas-ssf` implies this option, because it has no such column.
     #[arg(long, requires = "case_control")]
     pub exact_firth: bool,
@@ -125,8 +143,10 @@ pub struct GwasArgs {
     /// for a case-control trait, the prediction is a covariate. Can be combined with `--related`.
     #[arg(long)]
     pub loco: bool,
-    /// Most sites for `--loco`; 0 means all. If more have a frequency of the rarer allele of 1 % and a
-    /// call rate of 95 %, they are thinned out evenly.
+    /// Most sites for `--loco`; 0 means all.
+    ///
+    /// The genome is cut into up to this many parts. The first sites of each part with a frequency of
+    /// the rarer allele of 5 % and a call rate of 95 % predict.
     #[arg(
         long,
         value_name = "SITES",
@@ -134,6 +154,13 @@ pub struct GwasArgs {
         requires = "loco"
     )]
     pub loco_sites: usize,
+    /// Most memory for the prediction of `--loco` in GB [default: half of what is free].
+    ///
+    /// The result does not depend on it. With less, genotypes are read twice, and intermediate results
+    /// go to the directory for temporary files (`TMPDIR`). If even that needs more, the command stops
+    /// and tells how many sites fit.
+    #[arg(long, value_name = "GB", value_parser = parse_gigabytes, requires = "loco")]
+    pub loco_memory: Option<f64>,
     /// Which alleles to test.
     #[command(flatten)]
     pub filter: FilterArgs,
@@ -153,12 +180,17 @@ pub struct GwasArgs {
     /// that called it).
     #[arg(long, value_enum)]
     pub modality: Option<ModalityArg>,
+    /// Write only results with a p-value up to this, such as `1e-5`. The status still has the number of
+    /// all tests of each trait and their inflation (`lambda_gc`).
+    #[arg(long, value_name = "P", value_parser = parse_p_value)]
+    pub max_p: Option<f64>,
     /// Layout of `--out`: all results, or `GWAS-SSF`, the format of the GWAS catalog, for one trait.
     /// It has the alleles with an effect, which is the log odds ratio with `--case-control`.
     #[arg(long, value_enum, default_value_t = GwasFormatArg::Tsv)]
     pub format: GwasFormatArg,
     /// Optional TSV output file path: one line per allele and trait with N, AC, AN, BETA, SE,
-    /// `T_STAT` and P (1-based `POS`), and with `--case-control` the counts of each group.
+    /// `T_STAT` and P (1-based `POS`), and with `--case-control` the counts of each group. A path that
+    /// ends in `.gz` is compressed (`BGZF`), to about a quarter of the size.
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
 }
@@ -187,6 +219,16 @@ pub struct GeneTestArgs {
     /// Default: `high=HIGH` and `high_moderate=HIGH,MODERATE`.
     #[arg(long = "mask", value_name = "NAME=TERMS")]
     pub masks: Vec<String>,
+    /// Another mask, of the alleles for which an expression as in `--where` holds, such as
+    /// `damaging=lof == HC or CADD_PHRED >= 25`. As there, it is evaluated for each gene. Can be
+    /// repeated and combined with `--mask`.
+    #[arg(long = "mask-where", value_name = "NAME=EXPR", groups = [USES_GROUPS, USES_DEFINITIONS])]
+    pub masks_where: Vec<String>,
+    /// Test regions instead of genes: a `BED` file with a name in the fourth column. Lines with the
+    /// same name are one region, and regions can overlap. An allele belongs to a region if one of the
+    /// bases of its `REF` does. Without `--mask-where`, all alleles that `--where` selects are one mask.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["masks", "rare_in", "genes"])]
+    pub regions: Option<PathBuf>,
     /// Largest frequency of the alleles in the store. Several values are tested separately.
     #[arg(long, value_delimiter = ',', default_value = "0.01")]
     pub max_af: Vec<f64>,
@@ -271,4 +313,17 @@ pub struct CoverageArgs {
     /// reads this table.
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
+}
+
+fn parse_p_value(text: &str) -> Result<f64, String> {
+    let value = text.parse::<f64>().ok();
+    let value = value.filter(|p| *p > 0.0 && *p <= 1.0);
+    value.ok_or_else(|| "a p-value is above 0 and at most 1".to_owned())
+}
+
+fn parse_gigabytes(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(number) if number.is_finite() && number > 0.0 => Ok(number),
+        _ => Err("expected a number above 0".to_owned()),
+    }
 }

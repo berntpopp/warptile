@@ -212,6 +212,27 @@ pub(crate) fn times(a: &Lanes, b: &Lanes) -> Lanes {
     out
 }
 
+/// Adds products by lane, so that the compiler can use vector instructions.
+#[inline(always)]
+pub(crate) fn add_times(sums: &mut Lanes, a: &Lanes, b: &Lanes) {
+    for ((sum, a), b) in sums.iter_mut().zip(a).zip(b) {
+        *sum += a * b;
+    }
+}
+
+/// Values of a block. Lanes without a subject have the value `rest`.
+#[inline(always)]
+pub(crate) fn lanes(values: &[f64], rest: f64) -> Lanes {
+    let mut out = [rest; LANES];
+    if let Ok(all) = values.try_into() {
+        return all;
+    }
+    for (to, from) in out.iter_mut().zip(values) {
+        *to = *from;
+    }
+    out
+}
+
 /// Taylor coefficients of the exponential function, from the 13th to the first.
 const EXPONENTIAL: [f64; 13] = {
     let mut out = [1.0; 13];
@@ -272,6 +293,46 @@ pub(crate) fn logistic<S: Simd>(simd: S, eta: &Lanes) -> (Lanes, f64) {
     (mu, positive + product.ln())
 }
 
+/// Parts of a sum of `ln(1 + exp(x))`, by lane.
+pub(crate) struct Softplus {
+    positive: Values,
+    product: Values,
+}
+
+impl Softplus {
+    pub(crate) const fn new() -> Self {
+        Self {
+            positive: [0.0; VECTOR],
+            product: [1.0; VECTOR],
+        }
+    }
+
+    pub(crate) fn sum(&self) -> f64 {
+        self.positive.iter().sum::<f64>() + self.product.iter().product::<f64>().ln()
+    }
+
+    /// Probabilities as from [`logistic`]. At most 1,000 subjects may go into one sum.
+    #[inline(always)]
+    pub(crate) fn logistic<S: Simd>(&mut self, simd: S, eta: &Lanes) -> Lanes {
+        let mut mu = [0.0; LANES];
+        let vectors = mu.as_chunks_mut::<VECTOR>().0.iter_mut();
+        for (mu, eta) in vectors.zip(eta.as_chunks::<VECTOR>().0) {
+            let size = f64x8::simd_from(simd, eta.map(|eta| -eta.abs()));
+            let small: Values = exponential(simd, size).into();
+            for ((mu, eta), small) in mu.iter_mut().zip(eta).zip(&small) {
+                *mu = if *eta >= 0.0 { 1.0 } else { *small } / (1.0 + small);
+            }
+            for (sum, eta) in self.positive.iter_mut().zip(eta) {
+                *sum += eta.max(0.0);
+            }
+            for (product, small) in self.product.iter_mut().zip(small) {
+                *product *= 1.0 + small;
+            }
+        }
+        mu
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp, clippy::indexing_slicing)]
 mod tests {
@@ -328,6 +389,9 @@ mod tests {
                 expected_sum += softplus(0.0);
             }
             assert!((sum - expected_sum).abs() < 1e-11);
+            let mut apart = Softplus::new();
+            assert_eq!(with_vectors!(simd => apart.logistic(simd, &linear)), mu);
+            assert!((apart.sum() - expected_sum).abs() < 1e-11);
         }
         let all = squares.iter().flatten().chain(&products);
         for (a, b) in all.zip(expected_squares.iter().flatten().chain(&expected_products)) {

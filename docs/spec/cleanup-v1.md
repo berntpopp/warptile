@@ -13,6 +13,10 @@ An object is needed if one of these refers to it:
 - the WAL: acknowledged segments that no manifest references yet;
 - the state of the engine that cleans up, committed or not.
 
+Packs are compared with one page of the catalog after the other, so that memory does not hold all of
+their descriptors. An erasure reads all of these pages too (about 5 MB for a million people): only so
+it surely finds an abandoned upload with the identifier of a pack whose object was lost.
+
 The pending record (`warptile_meta/pending_erasure.bin`) names callsets, not objects. The command that
 finds it finishes its change first and cleans up afterwards.
 

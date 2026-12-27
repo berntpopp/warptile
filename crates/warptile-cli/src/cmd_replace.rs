@@ -132,7 +132,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         "retracted_events": retracted_events,
         "committed_seq": snapshot.seq.0,
     });
-    report_notes(&options, &mut report);
+    report_notes(Path::new(&args.input), &options, &mut report)?;
     Ok(report)
 }
 
@@ -184,8 +184,8 @@ fn check_sample_name(
     args: &ReplaceArgs,
 ) -> Result<bool, CoreError> {
     meta.samples.load_subjects([old.subject.0])?;
-    let known = meta.samples.get(&old.subject.0);
-    let Some(known) = known.filter(|k| k.sample_name != new.sample_name) else {
+    let known = meta.samples.get(old.subject.0);
+    let Some(known) = known.filter(|k| k.name() != new.sample_name) else {
         return Ok(false);
     };
     if args.allow_sample_rename {
@@ -195,7 +195,7 @@ fn check_sample_name(
         "callset {} is of sample {:?}, but {} has sample {:?}; nothing was replaced. Give \
          --allow-sample-rename if this is the same person",
         args.old_callset_id,
-        known.sample_name,
+        known.name(),
         args.input.display(),
         new.sample_name
     )))

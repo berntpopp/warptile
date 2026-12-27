@@ -9,6 +9,7 @@ use warptile_core::{CoreError, GlobalSubjectId, SexKaryotype};
 
 use crate::args_analytics::SamplesArgs;
 use crate::output::OutputFile;
+use crate::sample_lookup::SampleLookup;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, require_store};
@@ -39,14 +40,12 @@ async fn samples(args: &SamplesArgs) -> Result<serde_json::Value, CoreError> {
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     meta.ensure_samples_loaded()?;
     for name in &args.remove {
-        if !meta.attribute_names().contains(name.as_str()) {
+        if !meta.samples.attribute_names().contains(name.as_str()) {
             return Err(CoreError::NotFound(format!(
                 "column {name:?} in the sample table"
             )));
         }
-        for entry in meta.samples.values_mut() {
-            entry.attributes.remove(name);
-        }
+        meta.samples.remove_attribute(name);
     }
     let mut updated = 0;
     if let Some(path) = &args.input {
@@ -71,8 +70,13 @@ async fn samples(args: &SamplesArgs) -> Result<serde_json::Value, CoreError> {
 
 /// Stores the values of a table and returns the number of its samples.
 fn add(meta: &mut StoreMeta, text: &str) -> Result<usize, CoreError> {
-    let subjects: Vec<GlobalSubjectId> = meta.samples.keys().map(|s| GlobalSubjectId(*s)).collect();
-    let table = SubjectTable::read(text, &subjects, meta, TableKind::Samples)?;
+    let subjects: Vec<GlobalSubjectId> = meta.samples.keys().map(GlobalSubjectId).collect();
+    let table = SubjectTable::read(
+        text,
+        &subjects,
+        &SampleLookup::new(meta, &subjects),
+        TableKind::Samples,
+    )?;
     for name in &table.names {
         if name.is_empty()
             || name.contains(',')
@@ -89,14 +93,7 @@ fn add(meta: &mut StoreMeta, text: &str) -> Result<usize, CoreError> {
             if cell.is_none() && !listed {
                 continue;
             }
-            let Some(entry) = meta.samples.get_mut(&subject.0) else {
-                continue;
-            };
-            if let Some(cell) = cell {
-                entry.attributes.insert(name.clone(), (*cell).to_owned());
-            } else {
-                entry.attributes.remove(name);
-            }
+            meta.samples.set_attribute(subject.0, name, *cell)?;
         }
     }
     Ok(table.matched_subjects)
@@ -105,7 +102,7 @@ fn add(meta: &mut StoreMeta, text: &str) -> Result<usize, CoreError> {
 /// Number of samples per value of each column, or the number of values and their range.
 fn columns(meta: &StoreMeta) -> serde_json::Value {
     let mut out = serde_json::Map::new();
-    for name in meta.attribute_names() {
+    for name in meta.samples.attribute_names() {
         let values = meta.samples.values().filter_map(|s| s.attribute(name));
         let numbers: Option<Vec<f64>> = values.clone().map(|v| v.parse().ok()).collect();
         let summary = if let Some(numbers) = numbers {
@@ -130,23 +127,23 @@ fn columns(meta: &StoreMeta) -> serde_json::Value {
 }
 
 fn table(meta: &StoreMeta) -> String {
-    let names: Vec<&str> = meta.attribute_names().into_iter().collect();
+    let names: Vec<&str> = meta.samples.attribute_names().into_iter().collect();
     let mut text = FIXED.join("\t");
     for name in &names {
         text.push('\t');
         text.push_str(name);
     }
     text.push('\n');
-    for entry in meta.samples.values() {
-        let sex = match entry.karyotype {
+    for (subject, sample) in meta.samples.iter() {
+        let sex = match sample.karyotype() {
             SexKaryotype::Unknown => "NA".to_owned(),
             known => format!("{known:?}"),
         };
         // Formatting into a `String` cannot fail.
-        let _ = write!(text, "{}\t{}\t{sex}", entry.sample_name, entry.subject_id);
+        let _ = write!(text, "{}\t{}\t{sex}", sample.name(), subject);
         for name in &names {
             text.push('\t');
-            text.push_str(entry.attribute(name).unwrap_or("NA"));
+            text.push_str(sample.attribute(name).unwrap_or("NA"));
         }
         text.push('\n');
     }

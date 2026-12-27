@@ -212,6 +212,16 @@ impl TileAuxData {
         }
     }
 
+    /// Exact `(local, gq, raw_hom_flag)` overrides of an allele, by ascending subject.
+    pub(crate) fn exact_calls(
+        &self,
+        modality: ModalitySlot,
+        allele_uid: AlleleUid,
+    ) -> &[(u16, u8, bool)] {
+        let calls = self.exact_call_attrs.get(&(modality, allele_uid));
+        calls.map_or(&[], Vec::as_slice)
+    }
+
     /// Looks up an exact `(gq, raw_hom_flag)` override in $O(\log k)$ binary search.
     #[must_use]
     pub fn get_exact_call_attr(
@@ -220,7 +230,7 @@ impl TileAuxData {
         allele_uid: &AlleleUid,
         local: u16,
     ) -> Option<(u8, bool)> {
-        let entries = self.exact_call_attrs.get(&(modality, *allele_uid))?;
+        let entries = self.exact_calls(modality, *allele_uid);
         let idx = entries.binary_search_by_key(&local, |&(l, _, _)| l).ok()?;
         let &(_, gq, hom) = entries.get(idx)?;
         Some((gq, hom))

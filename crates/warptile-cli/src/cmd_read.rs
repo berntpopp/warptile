@@ -1,5 +1,6 @@
 //! Read-path and utility CLI command handlers: `query`, `an`, `inspect`, `bench`.
 
+use std::ops::Range;
 use std::time::Instant;
 
 use serde_json::json;
@@ -16,16 +17,17 @@ use crate::annotation_source::{added_since, refresh_command};
 use crate::annotation_text::TextField;
 use crate::args::{AnArgs, BenchArgs, InspectArgs, QueryArgs, QueryModeArg};
 use crate::bed_qc::apply_qc_overrides;
+use crate::carriers_json;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
 use crate::selection::Selection;
 use crate::store_meta::StoreMeta;
-use crate::store_open::open_store_for_locus;
+use crate::store_open::open_store_for_region;
 use crate::summary_tsv::{SummaryRegion, summarize_regions};
 
 /// The mode of a query, after a check that its options belong to it.
-fn query_mode(args: &QueryArgs) -> Result<QueryModeArg, CoreError> {
+pub fn query_mode(args: &QueryArgs) -> Result<QueryModeArg, CoreError> {
     let has_filter = args.filter.expression.is_some();
     let mode = args.mode.unwrap_or(if has_filter {
         QueryModeArg::Summary
@@ -43,6 +45,11 @@ fn query_mode(args: &QueryArgs) -> Result<QueryModeArg, CoreError> {
     Ok(mode)
 }
 
+/// The range with `pos` alone.
+const fn at(pos: u32) -> Range<u32> {
+    pos..pos.saturating_add(1)
+}
+
 /// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
 ///
 /// # Errors
@@ -57,10 +64,14 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
     let name = wanted.unwrap_or_default();
     let (mut engine, mut meta, _keyring) = match mode {
         QueryModeArg::Carriers | QueryModeArg::Witnesses => {
-            open_store_for_locus(&args.access, name, args.pos).await?
+            open_store_for_region(&args.access, name, &at(args.pos)).await?
         }
         QueryModeArg::Consequence | QueryModeArg::Summary => {
-            open_store_for_query(&args.access).await?
+            let range = args.start..args.end;
+            match wanted {
+                Some(name) => open_store_for_region(&args.access, name, &range).await?,
+                None => open_store_for_query(&args.access).await?,
+            }
         }
     };
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
@@ -94,22 +105,13 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
                     direct
                 }
             };
-            let mut results = Vec::new();
+            let mut found = Vec::new();
             for uid in alleles {
                 let q = LocusQuery::at(contig, args.pos, class).with_allele(uid);
-                let carriers = engine.query_carriers(&q)?;
-                results.push(json!({
-                    "allele_uid": encode_uid_hex(&uid),
-                    "carrier_count": carriers.len(),
-                    "carriers": carriers,
-                }));
+                found.push((uid, engine.query_carriers(&q)?));
             }
-            json!({
-                "mode": "carriers",
-                "contig": name,
-                "pos_0based": args.pos,
-                "results": results,
-            })
+            let (place, stats) = ((name, args.pos), engine.range_fetch_stats());
+            return carriers_json::write(std::io::stdout().lock(), place, &found, stats);
         }
         QueryModeArg::Witnesses => {
             let allele = args.allele.as_deref().map(decode_uid_hex).transpose()?;
@@ -154,7 +156,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
 /// Returns [`CoreError::NotFound`] or propagates [`WarptileEngine::query_locus_an`] errors.
 pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
     let (mut engine, mut meta, _keyring) =
-        open_store_for_locus(&args.access, &args.contig, args.pos).await?;
+        open_store_for_region(&args.access, &args.contig, &at(args.pos)).await?;
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
     warn_about_basis(&engine, args.min_gq.is_some());
     apply_ad_hoc_an_qc(&mut engine, &mut meta.contigs, args)?;
@@ -384,7 +386,7 @@ fn run_region_summary(
     });
     let regions: Vec<SummaryRegion> = regions.collect();
     let name = args.annotation.as_deref();
-    let filter = Selection::open(&args.filter, name, engine, meta)?;
+    let filter = Selection::open(&args.filter, name, None, engine, meta)?;
     let (selection, layer) = if let Some((selection, layer)) = filter {
         (Some(selection), layer)
     } else {

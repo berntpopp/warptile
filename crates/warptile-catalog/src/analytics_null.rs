@@ -10,13 +10,15 @@ use std::sync::OnceLock;
 
 use fearless_simd::Simd;
 
-use crate::analytics_blocks::{self, Block, LANES, Squares, with_vectors};
+use crate::analytics_blocks::{self, Block, LANES, lanes, with_vectors};
 use crate::analytics_firth::{logistic, softplus};
 use crate::analytics_linalg::{
     cholesky, dot, inverse_from_factor, quadratic_form, solve_lower, solve_lower_transposed,
 };
+use crate::analytics_orders::Faster;
 use crate::analytics_planes::{Coded, commonest};
 use crate::analytics_relatives::Precision;
+use crate::analytics_singles::{CHUNK, Singles, put};
 
 const MAX_ITERATIONS: usize = 100;
 
@@ -132,10 +134,10 @@ impl Null {
         &self,
         y: &[f64],
         rows: &[f64],
-        blocks: &[Block],
+        faster: &Faster,
         excluded: &[u32],
     ) -> Option<Self> {
-        with_vectors!(simd => self.without_with(simd, y, rows, blocks, excluded))
+        with_vectors!(simd => self.without_with(simd, y, rows, faster, excluded))
     }
 
     #[inline(always)]
@@ -144,22 +146,33 @@ impl Null {
         simd: S,
         y: &[f64],
         rows: &[f64],
-        blocks: &[Block],
+        faster: &Faster,
         excluded: &[u32],
     ) -> Option<Self> {
         let width = self.coefficients.len();
         if !self.fitted || self.relatives.is_some() {
             return None;
         }
-        let mut out = self.clone();
-        out.penalty = OnceLock::new();
+        let mut out = Self {
+            coefficients: self.coefficients.clone(),
+            information: Vec::new(),
+            lower: Vec::new(),
+            eta: self.eta.clone(),
+            residual: self.residual.clone(),
+            weight: self.weight.clone(),
+            fitted: true,
+            penalty: OnceLock::new(),
+            relatives: None,
+        };
+        // Information of the others at the old fit.
+        let mut others = self.information.clone();
         let mut gradient = vec![0.0; width];
         for &s in excluded {
             let s = usize::try_from(s).ok()?;
             let start = s.checked_mul(width)?;
             let row = rows.get(start..start.checked_add(width)?)?;
             let (weight, residual) = (*self.weight.get(s)?, *self.residual.get(s)?);
-            for ((line, gradient), x) in out.information.iter_mut().zip(&mut gradient).zip(row) {
+            for ((line, gradient), x) in others.iter_mut().zip(&mut gradient).zip(row) {
                 *gradient -= residual * x;
                 for (sum, other) in line.iter_mut().zip(row) {
                     *sum -= weight * x * other;
@@ -169,63 +182,96 @@ impl Null {
             (*out.residual.get_mut(s)?, *out.weight.get_mut(s)?) = (0.0, 0.0);
         }
         let smallest = |out: &Self| 1e-8 * out.weight.iter().sum::<f64>();
-        let near = cholesky(&out.information, smallest(&out))?;
-        let mut before = f64::INFINITY;
+        let least = smallest(&out);
+        // The information along a step is that in its middle. This leads so close to the maximum that
+        // one visit of the subjects is enough for most sites.
+        let mut step = vec![0.0; width];
+        for _ in 0..3 {
+            let mut middle = others.clone();
+            faster.add_change(&step, 0.5, &mut middle);
+            let lower = cholesky(&middle, least)?;
+            step = solve_lower_transposed(&lower, &solve_lower(&lower, &gradient));
+        }
+        let mut before = 1.0;
         loop {
-            let step = solve_lower_transposed(&near, &solve_lower(&near, &gradient));
             let largest = step.iter().fold(0.0_f64, |m, s| m.max(s.abs()));
-            // Residuals have to cancel for alleles that almost everybody has.
-            if largest < 1e-12 {
+            // The square of this one does not count, so that its effect is linear. Residuals have to
+            // cancel for alleles that almost everybody has.
+            if !out.information.is_empty() && largest < 1e-6 {
                 break;
             }
             // Far from the maximum, the curvature changes and the steps do not shrink.
-            if largest.is_nan() || largest > 0.25 * before.min(1.0) {
+            if largest.is_nan() || largest > 0.25 * before {
                 return None;
             }
-            // Every step is smaller by the same factor. If the one after this does not count, neither
-            // do the squares of this one, so that its effect is linear.
-            let last = largest < 1e-6 && before.is_finite() && largest * (largest / before) < 1e-12;
             before = largest;
             for (coefficient, step) in out.coefficients.iter_mut().zip(&step) {
                 *coefficient += step;
             }
-            if last {
-                out.shift(simd, y, blocks, &step);
-                break;
-            }
+            out.information.clone_from(&others);
             gradient.fill(0.0);
-            let values = out.eta.chunks_mut(LANES).zip(y.chunks(LANES));
-            let values = values.zip(out.residual.chunks_mut(LANES));
-            let values = values.zip(out.weight.chunks_mut(LANES));
-            for (block, (((eta, y), residual), weight)) in blocks.iter().zip(values) {
-                let linear = block.linear(simd, &out.coefficients);
-                let (mu, _) = analytics_blocks::logistic(simd, &linear);
-                let mut slopes = [0.0; LANES];
-                let subjects = eta.iter_mut().zip(y).zip(residual.iter_mut().zip(weight));
-                let lanes = linear.iter().zip(&mu).zip(&mut slopes);
-                for (((eta, y), (residual, weight)), ((linear, mu), slope)) in subjects.zip(lanes) {
-                    if !eta.is_nan() {
-                        (*eta, *residual, *weight) = (*linear, y - mu, mu * (1.0 - mu));
-                        *slope = *residual;
-                    }
-                }
-                block.add_products(simd, &slopes, &mut gradient);
-            }
+            out.visit(simd, y, faster, &self.weight, &mut gradient);
+            out.lower = cholesky(&out.information, smallest(&out))?;
+            step = solve_lower_transposed(&out.lower, &solve_lower(&out.lower, &gradient));
         }
-        for line in &mut out.information {
-            line.fill(0.0);
+        for (coefficient, step) in out.coefficients.iter_mut().zip(&step) {
+            *coefficient += step;
         }
-        let mut squares = Squares::new(width);
-        for (block, weight) in blocks.iter().zip(out.weight.chunks(LANES)) {
-            let mut weights = [0.0; LANES];
-            for (to, from) in weights.iter_mut().zip(weight) {
-                *to = *from;
-            }
-            block.add_squares(simd, &weights, &mut squares);
-        }
-        squares.add_to(&mut out.information);
+        out.shift(simd, y, &faster.views.blocks, &step);
+        faster.add_change(&step, 1.0, &mut out.information);
         out.lower = cholesky(&out.information, smallest(&out))?;
         Some(out)
+    }
+
+    /// Values per subject and the gradient at the coefficients. Adds the change of the information since
+    /// the weights were `old`.
+    #[inline(always)]
+    fn visit<S: Simd>(
+        &mut self,
+        simd: S,
+        y: &[f64],
+        faster: &Faster,
+        old: &[f64],
+        gradient: &mut [f64],
+    ) {
+        let values = self.eta.chunks_mut(LANES).zip(y.chunks(LANES));
+        let values = values.zip(self.residual.chunks_mut(LANES));
+        let values = values.zip(self.weight.chunks_mut(LANES).zip(old.chunks(LANES)));
+        let mut values = faster.views.blocks.iter().zip(values);
+        for columns in &faster.views.columns {
+            let mut changed: Singles = [0.0; CHUNK];
+            for (changed, (block, (((eta, y), residual), (weight, old)))) in changed
+                .as_chunks_mut::<LANES>()
+                .0
+                .iter_mut()
+                .zip(values.by_ref())
+            {
+                let linear = block.linear(simd, &self.coefficients);
+                let (mu, _) = analytics_blocks::logistic(simd, &linear);
+                // Arrays of a known length and choices without a jump, so that the compiler can use
+                // vector instructions.
+                let (present, traits) = (lanes(eta, f64::NAN), lanes(y, 0.0));
+                let (mut slopes, mut weights) = ([0.0; LANES], [0.0; LANES]);
+                let values = slopes.iter_mut().zip(&mut weights).zip(&mu);
+                for (((slope, weight), mu), (eta, y)) in values.zip(present.iter().zip(&traits)) {
+                    *slope = if eta.is_nan() { 0.0 } else { y - mu };
+                    *weight = if eta.is_nan() { 0.0 } else { mu * (1.0 - mu) };
+                }
+                for (eta, linear) in eta.iter_mut().zip(&linear) {
+                    *eta = if eta.is_nan() { f64::NAN } else { *linear };
+                }
+                let mut more = weights;
+                for (more, (old, eta)) in more.iter_mut().zip(lanes(old, 0.0).iter().zip(&present))
+                {
+                    *more -= if eta.is_nan() { 0.0 } else { *old };
+                }
+                residual.copy_from_slice(slopes.get(..residual.len()).unwrap_or_default());
+                weight.copy_from_slice(weights.get(..weight.len()).unwrap_or_default());
+                block.add_products(simd, &slopes, gradient);
+                put(changed, &more);
+            }
+            columns.add_squares(simd, &changed, &mut self.information);
+        }
     }
 
     /// Changes the values per subject for a tiny `step` of the coefficients.
@@ -238,16 +284,23 @@ impl Null {
                 .zip(self.weight.chunks_mut(LANES)),
         );
         for (block, ((eta, y), (residual, weight))) in blocks.iter().zip(values) {
-            let subjects = eta.iter_mut().zip(y).zip(residual.iter_mut().zip(weight));
-            for (((eta, y), (residual, weight)), change) in subjects.zip(block.linear(simd, step)) {
-                if eta.is_nan() {
-                    continue;
-                }
-                let mu = y - *residual;
-                let more = *weight * change;
+            // For subjects left out, both products are 0 and `eta` stays `NaN`.
+            let changes = block.linear(simd, step);
+            let mut more = lanes(weight, 0.0);
+            for (more, change) in more.iter_mut().zip(&changes) {
+                *more *= change;
+            }
+            let from = lanes(y, 0.0).into_iter().zip(lanes(residual, 0.0));
+            let values = weight.iter_mut().zip(from).zip(&more);
+            for ((weight, (y, residual)), more) in values {
+                let slope = more * (1.0 - 2.0 * (y - residual));
+                *weight += if *weight > 0.0 { slope } else { 0.0 };
+            }
+            for ((eta, residual), (change, more)) in
+                eta.iter_mut().zip(residual).zip(changes.iter().zip(&more))
+            {
                 *eta += change;
                 *residual -= more;
-                *weight += more * (1.0 - 2.0 * mu);
             }
         }
     }
@@ -419,7 +472,7 @@ mod tests {
         let all = Null::fit(&y, &rows, None, &[0.0; 3], &taking_part(&y, &[])).unwrap();
         for excluded in [vec![0], vec![3, 40, 41, 299], (100..130).collect()] {
             let quick = all
-                .without(&y, &rows, &Block::all(&rows, 3), &excluded)
+                .without(&y, &rows, &Faster::alone(&all, &rows), &excluded)
                 .unwrap();
             let part = taking_part(&y, &excluded);
             let full = Null::fit(&y, &rows, None, &[0.0; 3], &part).unwrap();

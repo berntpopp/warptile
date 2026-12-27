@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use croaring::Bitmap;
 use serde::{Deserialize, Serialize};
 use warptile_core::{AlleleUid, CoreError, LocalSubjectId, SubjectStripeId};
-use warptile_stripe::{BoundaryIndex, SuperTile};
+use warptile_stripe::{BoundaryIndex, SuperTile, dequantize_gq, quantize_gq};
 
 use crate::engine::WarptileEngine;
 use crate::engine_commit::StagedStripeCompaction;
@@ -20,6 +20,7 @@ use crate::engine_rewrite::{NewTile, StoredWindow, rewrite_windows};
 use crate::manifest::StripeStateRef;
 use crate::memwal::{CATALOG_WINDOW, WalRecord};
 use crate::tile_codec::TileAuxData;
+use crate::window_summary_carry::{Listed, ScrubbedStripe};
 
 /// Detailed GDPR crypto-shred + scrub + GC report returned by
 /// [`WarptileEngine::shred_and_scrub_subject_detailed`].
@@ -87,6 +88,7 @@ pub(crate) async fn shred_and_scrub_stripe_inplace(
     engine: &mut WarptileEngine,
     stripe: SubjectStripeId,
     shredded_local: LocalSubjectId,
+    listed: Option<Listed<'_>>,
 ) -> Result<Vec<AlleleUid>, CoreError> {
     let (purged_vector, shred_bm) = prepare_scrub_vector(engine, stripe, shredded_local)?;
     let generation = engine.partitions.generation(stripe).checked_add(1);
@@ -101,10 +103,11 @@ pub(crate) async fn shred_and_scrub_stripe_inplace(
 
     let windows = engine.stored_windows_of(stripe);
     let old: Vec<StripeStateRef> = windows.iter().filter_map(|w| w.1.clone()).collect();
-    let scrub =
-        move |stored: StoredWindow| scrub_window(stored, stripe, generation, &shred_bm, skip_aux);
+    let scrub = move |stored: StoredWindow, _| {
+        scrub_window(stored, stripe, generation, &shred_bm, skip_aux).map(Some)
+    };
     let tiles = (stripe, generation, folded_lsn);
-    let done = rewrite_windows(&engine.store, windows, tiles, usize::MAX, scrub).await?;
+    let done = rewrite_windows(engine.packing(), windows, tiles, scrub).await?;
 
     let mut pruned: BTreeSet<AlleleUid> = BTreeSet::new();
     let mut staged = StagedStripeCompaction {
@@ -114,6 +117,7 @@ pub(crate) async fn shred_and_scrub_stripe_inplace(
         purged_vector,
         uploaded_tiles: Vec::new(),
         removed_windows: Vec::new(),
+        summaries: Vec::new(),
     };
     for window in done {
         pruned.extend(window.info);
@@ -122,6 +126,15 @@ pub(crate) async fn shred_and_scrub_stripe_inplace(
             None => staged.removed_windows.push(window.window),
         }
     }
+    if let Some(listed) = listed {
+        let scrubbed = ScrubbedStripe {
+            stripe,
+            vector: &staged.purged_vector,
+            tiles: &staged.uploaded_tiles,
+            pruned: &pruned,
+        };
+        staged.summaries = engine.carry_window_summaries(&scrubbed, listed).await?;
+    }
     engine.flush_with_compactions(&[staged], None).await?;
     for tile in &old {
         engine.tile_cache.invalidate_tile(tile);
@@ -129,7 +142,7 @@ pub(crate) async fn shred_and_scrub_stripe_inplace(
     Ok(pruned.into_iter().collect())
 }
 
-fn tile_is_empty(tile: &SuperTile, aux: Option<&TileAuxData>) -> bool {
+pub(crate) fn tile_is_empty(tile: &SuperTile, aux: Option<&TileAuxData>) -> bool {
     if aux.is_some_and(|a| !a.is_empty())
         || !tile.alleles().is_empty()
         || !tile.somatic().is_empty()
@@ -198,6 +211,63 @@ fn rebuild_scrubbed_tile(
     builder.build()
 }
 
+/// Removes the subjects of `people` from a tile and its sidecar. Also returns the alleles that
+/// nobody else has.
+pub(crate) fn without_people(
+    mut tile: SuperTile,
+    mut aux: Option<TileAuxData>,
+    people: &Bitmap,
+) -> Result<(SuperTile, Option<TileAuxData>, Vec<AlleleUid>), CoreError> {
+    let mut report = tile.scrub_subjects(people)?;
+    if let Some(aux) = &mut aux {
+        aux.scrub_subjects(people);
+        // The sidecar names the deletion behind every remaining `*`, so the index can be exact.
+        let origins: BTreeSet<AlleleUid> = aux.star_facts.iter().map(|s| s.origin_allele).collect();
+        let alleles: BTreeSet<AlleleUid> = tile.alleles().iter().map(|a| a.uid).collect();
+        tile.retain_boundary(|s| {
+            alleles.contains(&s.allele_uid) || origins.contains(&s.allele_uid)
+        })?;
+    }
+    keep_gq_in_tile(&mut tile, aux.as_mut());
+    let star_origins = aux
+        .iter()
+        .flat_map(|aux| aux.star_facts.iter().map(|s| s.origin_allele))
+        .collect();
+    let tile = rebuild_scrubbed_tile(tile, &star_origins, &mut report.pruned_alleles)?;
+    Ok((tile, aux, report.pruned_alleles))
+}
+
+/// Moves the qualities of the sites that are no longer common from the sidecar to the tile, where
+/// queries look for them.
+fn keep_gq_in_tile(tile: &mut SuperTile, aux: Option<&mut TileAuxData>) {
+    let Some(aux) = aux else {
+        tile.fill_rare_gq(|_, _, _| 0);
+        return;
+    };
+    tile.fill_rare_gq(|modality, uid, local| {
+        let exact = aux.get_exact_call_attr(modality, uid, local);
+        exact.map_or(0, |(gq, _)| gq)
+    });
+    for section in tile.sections() {
+        for site in section.sites.iter().filter(|s| !s.gq_bins().is_empty()) {
+            let index = usize::try_from(site.allele_idx()).ok();
+            let Some(allele) = index.and_then(|i| tile.alleles().get(i)) else {
+                continue;
+            };
+            let key = (section.modality, allele.uid);
+            if let Some(exact) = aux.exact_call_attrs.get_mut(&key) {
+                exact.retain(|&(local, gq, hom)| {
+                    dequantize_gq(quantize_gq(gq)) != gq
+                        || hom != site.hom_alt().contains(u32::from(local))
+                });
+                if exact.is_empty() {
+                    aux.exact_call_attrs.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 /// Returns the tile without the subjects of `shred_bm`, and the alleles that nobody else has.
 fn scrub_window(
     stored: StoredWindow,
@@ -206,43 +276,26 @@ fn scrub_window(
     shred_bm: &Bitmap,
     skip_aux: bool,
 ) -> Result<(Option<NewTile>, Vec<AlleleUid>), CoreError> {
-    let Some((raw_wtl, raw_aux)) = stored.tile else {
+    let window = stored.window;
+    let Some((raw_wtl, raw_aux)) = stored.one_tile(stripe, generation)? else {
         return Ok((None, Vec::new()));
     };
-    let mut tile = SuperTile::decode_for_rewrite(&raw_wtl)?;
-    let mut report = tile.scrub_subjects(shred_bm)?;
-
-    let scrubbed_aux = match raw_aux {
-        Some(raw) if !skip_aux => {
-            let mut aux = TileAuxData::decode_from_detached_column(&raw)?;
-            aux.scrub_subjects(shred_bm);
-            // The sidecar names the deletion behind every remaining `*`, so the index can be exact.
-            let origins: BTreeSet<AlleleUid> =
-                aux.star_facts.iter().map(|s| s.origin_allele).collect();
-            let alleles: BTreeSet<AlleleUid> = tile.alleles().iter().map(|a| a.uid).collect();
-            tile.retain_boundary(|s| {
-                alleles.contains(&s.allele_uid) || origins.contains(&s.allele_uid)
-            })?;
-            (!aux.is_empty()).then_some(aux)
-        }
-        _ => None,
-    };
-    let star_origins = scrubbed_aux
-        .iter()
-        .flat_map(|aux| aux.star_facts.iter().map(|s| s.origin_allele))
-        .collect();
-    tile = rebuild_scrubbed_tile(tile, &star_origins, &mut report.pruned_alleles)?;
-    if tile_is_empty(&tile, scrubbed_aux.as_ref()) {
-        return Ok((None, report.pruned_alleles));
+    let tile = SuperTile::decode_for_rewrite(&raw_wtl)?;
+    let aux = raw_aux.filter(|_| !skip_aux);
+    let aux = aux.map(|raw| TileAuxData::decode_from_detached_column(&raw));
+    let (tile, aux, pruned) = without_people(tile, aux.transpose()?, shred_bm)?;
+    let aux = aux.filter(|aux| !aux.is_empty());
+    if tile_is_empty(&tile, aux.as_ref()) {
+        return Ok((None, pruned));
     }
-    let aux_col_bytes = scrubbed_aux
+    let aux_col_bytes = aux
         .as_ref()
-        .map(|aux| aux.encode_as_detached_column(stored.window, stripe, generation))
+        .map(|aux| aux.encode_as_detached_column(window, stripe, generation))
         .transpose()?;
     let tile = NewTile {
         wtl_bytes: tile.encode_wire()?,
         aux_col_bytes,
-        aux_needed_for_an: scrubbed_aux.is_some_and(|aux| aux.needs_aux_for_an()),
+        aux_needed_for_an: aux.is_some_and(|aux| aux.needs_aux_for_an()),
     };
-    Ok((Some(tile), report.pruned_alleles))
+    Ok((Some(tile), pruned))
 }

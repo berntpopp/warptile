@@ -151,6 +151,10 @@ class Generator:
         technology = self.pick("", "", "", ", srs-wgs", ", srs-wes")
         group = self.group(technology)
         arguments = f"{group}, {self.genotype(group)}{technology}"
+        if self.rng.chance(25):
+            function = self.pick("ac", "an", "af", "hwe", "callrate")
+            limits = ("0", "1", "3", "20", "60", "100") if function in ("ac", "an") else (*DECIMALS, "0.9", "0.98")
+            return f"{function}({group}{technology}) {self.rng.pick(OPS)} {self.rng.pick(limits)}"
         function = self.pick("count", "count", "frac", "any", "all", "none")
         if function == "count":
             return f"count({arguments}) {self.rng.pick(OPS)} {self.pick(0, 1, 1, 2, 3, 5, 10, 20)}"

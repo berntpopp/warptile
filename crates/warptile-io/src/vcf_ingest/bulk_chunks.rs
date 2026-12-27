@@ -8,7 +8,7 @@ use warptile_core::{
     CapsuleVariantRecord, ContigId, CoreError, EnvelopeCryptor, SubjectStripeId, WindowId,
 };
 
-use super::held_capsules::{HeldParts, PartPacker};
+use super::held_capsules::HeldParts;
 
 /// Numbers of the next capsule parts of one sample.
 #[derive(Debug, Default)]
@@ -33,7 +33,6 @@ fn without_rows(cap: &WarpCapsuleData) -> WarpCapsuleData {
 pub(super) fn pack_records(
     cap: &mut WarpCapsuleData,
     buf: &mut SampleChunkBuffer,
-    packer: &mut PartPacker,
 ) -> Result<(), CoreError> {
     if cap.records.is_empty() {
         return Ok(());
@@ -43,7 +42,7 @@ pub(super) fn pack_records(
     data.records = std::mem::take(&mut cap.records);
     let ords = &mut buf.next_packed_ord;
     for part in WarpCapsuleWriter::seal_chunks_from_data(&data, None, true, ords)? {
-        buf.packed.add(&part, true, packer)?;
+        buf.packed.add(&part)?;
     }
     Ok(())
 }
@@ -54,7 +53,7 @@ fn take_records(
     buf: &mut SampleChunkBuffer,
 ) -> Result<Vec<CapsuleVariantRecord>, CoreError> {
     let last = std::mem::take(&mut cap.records);
-    let packed = buf.packed.take(true)?;
+    let packed = buf.packed.take()?;
     if packed.is_empty() {
         return Ok(last);
     }
@@ -76,7 +75,7 @@ pub(super) type SampleChunkOut = (SubjectStripeId, usize, usize, Vec<(WindowId, 
 pub(super) fn drain_sample_chunk(
     cap: &mut WarpCapsuleData,
     buf: &mut SampleChunkBuffer,
-    (held, packer): (&mut HeldParts, &mut PartPacker),
+    held: &mut HeldParts,
     min_dp: u32,
     cryptor: Option<&dyn EnvelopeCryptor>,
     raw_sections: bool,
@@ -112,7 +111,7 @@ pub(super) fn drain_sample_chunk(
             &mut buf.next_chunk_ord,
         )?;
         for part in &sealed {
-            held.add(part, raw_sections, packer)?;
+            held.add(part)?;
         }
     }
     Ok((stripe, record_count, block_count, derived))

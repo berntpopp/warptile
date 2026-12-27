@@ -84,7 +84,7 @@ Every stored section carries a `u32` section identifier:
   `chunk_ord <= 65,534` (`GRAPH_CONTIG = ContigId(0xFFFF)`). The first chunk of a
   contig has `chunk_ord = 0`. A contig may have several chunks: the streaming
   writer appends them as input arrives, and a group is split when it would exceed
-  `MAX_SECTION_BYTES` or the decode limits of Section 5.4.
+  `MAX_SECTION_BYTES` or Section 5.4's limits. Encrypted bulk loads join small ones.
 - **Encrypted contig directory**: `DIRECTORY_SECTION_ID = u32::MAX - 1`
   (`0xFFFF_FFFE`).
 - **Capsule metadata section**: `METADATA_SECTION_ID = u32::MAX` (`0xFFFF_FFFF`).
@@ -586,13 +586,13 @@ header and slot table, followed by a shared Zstd dictionary:
 | --- | --- | --- |
 | `1560` | `4` | `dict_len` (`u32`, at most `1 MiB`) |
 | `1564` | `4` | `dict_crc32` (`u32`, over the dictionary bytes) |
-| `1568` | `dict_len` | Zstd dictionary: trained, or any other bytes as plain content |
+| `1568` | `dict_len` | Zstd dictionary: any bytes as plain content, or a trained one |
 | `1568 + dict_len` | `var` | Per slot: `raw_len: u32` + one Zstd frame using the dictionary |
 
-Slot `offset`, `length` and `crc32` describe the stored slot, `raw_len` prefix included; `raw_len <= 256 MiB`.
+Slot `offset`, `length` and `crc32` describe the stored slot, `raw_len` prefix included.
 The writer uses this layout only for `8` or more capsules that are all unencrypted with `MODE_FLAG_RAW_SECTIONS`,
 and only if it saves at least 5%. Otherwise it writes `WPBL\x01`. The dictionary comes from the same pack only, so
-other packs have nothing of a subject. It is trained up to `1 MiB` of capsules; for more it is the first `64 KiB` of the first and of the middle capsule.
+other packs have nothing of a subject. It is the first `64 KiB` of the first and of the middle capsule that is not empty. Older versions trained it for packs of up to `1 MiB`.
 
 - **Collision-free `PutMode::Create` persistence**: `BlobPackManager` names every
   sealed pack `{prefix}/packs/{pack_id:020}_{uid128_hex}.blob`, where

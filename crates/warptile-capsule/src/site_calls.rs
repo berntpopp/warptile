@@ -154,8 +154,13 @@ impl SiteCalls {
             return Ok(());
         }
         self.flush_repeats();
-        let listed = distinct_alts(gt) != records;
-        let mut w = WireWriter::new();
+        let has_alts = gt.alleles.iter().flatten().any(|a| *a > 0);
+        let listed = if records.is_empty() {
+            has_alts
+        } else {
+            distinct_alts(gt) != records
+        };
+        let mut w = WireWriter::after(std::mem::take(&mut self.stream));
         if let Some(code) = code {
             w.write_varint_u64(code | if listed { HAS_RECORD_LIST } else { 0 });
             w.write_varint_u64(u64::from(skipped));
@@ -170,16 +175,16 @@ impl SiteCalls {
                 w.write_varint_u64(u64::from(alt));
             }
         }
-        self.stream.extend_from_slice(w.as_slice());
+        self.stream = w.into_bytes();
         self.writer.last = code;
         Ok(())
     }
 
     fn flush_repeats(&mut self) {
         if self.writer.repeats > 0 {
-            let mut w = WireWriter::new();
+            let mut w = WireWriter::after(std::mem::take(&mut self.stream));
             w.write_varint_u64((u64::from(self.writer.repeats) << 2) | KIND_OTHER);
-            self.stream.extend_from_slice(w.as_slice());
+            self.stream = w.into_bytes();
             self.writer.repeats = 0;
         }
     }

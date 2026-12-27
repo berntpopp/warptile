@@ -1,7 +1,5 @@
 //! What the genotypes on the sex chromosomes say about the sex of the subjects.
 
-use std::collections::BTreeSet;
-
 use warptile_core::{
     ContigPloidyKind, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, VariantClass,
     WindowId,
@@ -9,8 +7,10 @@ use warptile_core::{
 
 use crate::analytics_depth::DepthFilter;
 use crate::analytics_gwas::GwasRegion;
-use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site, map_windows_in_order};
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::engine::WarptileEngine;
+use crate::karyotype_table::KaryotypeTable;
+use crate::ordered::map_in_order;
 use crate::query::QueryContext;
 use crate::query_window::RegionRequest;
 
@@ -62,6 +62,17 @@ struct Counts {
     y_sites: u32,
     /// Subjects without a genotype at the current position.
     without: Vec<bool>,
+    /// Subjects with one copy of the locus at the last position, which are usually those of the next.
+    haploid: Vec<u32>,
+    /// The same as one flag for each subject.
+    is_haploid: Vec<bool>,
+    /// Positions counted for all of `haploid` but not yet in the genotypes.
+    haploid_sites: u32,
+}
+
+fn is_set(flags: &[bool], subject: u32) -> bool {
+    let index = usize::try_from(subject).ok();
+    index.and_then(|i| flags.get(i)) == Some(&true)
 }
 
 fn increase(count: &mut u32) {
@@ -76,6 +87,9 @@ impl Counts {
             x_expected_hom: 0.0,
             y_sites: 0,
             without: vec![false; subjects],
+            haploid: Vec::new(),
+            is_haploid: vec![false; subjects],
+            haploid_sites: 0,
         }
     }
 
@@ -99,8 +113,34 @@ impl Counts {
     }
 
     fn is_missing(&self, subject: u32) -> bool {
-        let index = usize::try_from(subject).ok();
-        index.and_then(|i| self.without.get(i)) == Some(&true)
+        is_set(&self.without, subject)
+    }
+
+    fn set_haploid(&mut self, haploid: &[u32]) {
+        if self.haploid == haploid {
+            return;
+        }
+        self.count_haploid();
+        for (list, value) in [(self.haploid.as_slice(), false), (haploid, true)] {
+            for subject in list {
+                let flag = usize::try_from(*subject).ok();
+                if let Some(flag) = flag.and_then(|i| self.is_haploid.get_mut(i)) {
+                    *flag = value;
+                }
+            }
+        }
+        self.haploid.clear();
+        self.haploid.extend_from_slice(haploid);
+    }
+
+    /// Counts the positions since the last call, or since the haploid subjects changed.
+    fn count_haploid(&mut self) {
+        let sites = std::mem::take(&mut self.haploid_sites);
+        for (genotypes, haploid) in self.genotypes.iter_mut().zip(&self.is_haploid) {
+            if *haploid {
+                genotypes.x_haploid = genotypes.x_haploid.wrapping_add(sites);
+            }
+        }
     }
 
     fn done(&mut self, missing: &[u32]) {
@@ -115,8 +155,9 @@ impl Counts {
     fn add_x(&mut self, site: &SiteGenotypes) {
         let missing = self.missing(site);
         let number = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
-        let haploid: BTreeSet<u32> = site.haploid.iter().copied().collect();
-        let haploid_called = haploid.iter().filter(|s| !self.is_missing(**s)).count();
+        self.set_haploid(&site.haploid);
+        let without = missing.iter().filter(|s| is_set(&self.is_haploid, **s));
+        let haploid_called = self.haploid.len().saturating_sub(without.count());
         let called = self.genotypes.len().saturating_sub(missing.len());
         // Copies of the chromosome with a genotype, and those with the other allele.
         let copies = 2.0 * number(called) - number(haploid_called);
@@ -132,18 +173,16 @@ impl Counts {
             let het = 2.0 * frequency * (1.0 - frequency) * copies / (copies - 1.0);
             increase(&mut self.x_sites);
             self.x_expected_hom += 1.0 - het;
-            for subject in &haploid {
-                if !self.is_missing(*subject)
-                    && let Some(genotypes) = self.get(*subject)
-                {
-                    increase(&mut genotypes.x_haploid);
-                }
-            }
+            increase(&mut self.haploid_sites);
             for subject in &missing {
+                let is_haploid = is_set(&self.is_haploid, *subject);
                 if let Some(genotypes) = self.get(*subject) {
                     // Turned around when all counts are summed up.
                     increase(&mut genotypes.x_called);
                     genotypes.x_expected_hom += 1.0 - het;
+                    // `count_haploid` adds this position for them, too.
+                    let less = genotypes.x_haploid.wrapping_sub(is_haploid.into());
+                    genotypes.x_haploid = less;
                 }
             }
         }
@@ -152,7 +191,7 @@ impl Counts {
             if self.is_missing(*subject) {
                 continue;
             }
-            let het = *dosage == 1 && !haploid.contains(subject);
+            let het = *dosage == 1 && !is_set(&self.is_haploid, *subject);
             if let Some(genotypes) = self.get(*subject) {
                 increase(if het {
                     &mut genotypes.x_het
@@ -223,7 +262,7 @@ impl WarptileEngine {
         }
         // A subject registered without chrY would otherwise be absent there.
         let mut partitions = self.partitions.clone();
-        partitions.karyotypes.clear();
+        partitions.karyotypes = KaryotypeTable::default();
         let ctx = QueryContext {
             partitions: &partitions,
             ..self.query_context()
@@ -232,7 +271,7 @@ impl WarptileEngine {
         let mut windows = self.gwas_windows(GwasRegion::default());
         windows.retain(|w| matches!(kind(w), ContigPloidyKind::ChrX | ContigPloidyKind::ChrY));
         let mut all = Counts::new(index.subjects.len());
-        map_windows_in_order(
+        map_in_order(
             &windows,
             |window| {
                 let on_x = kind(window) == ContigPloidyKind::ChrX;
@@ -240,7 +279,10 @@ impl WarptileEngine {
                     sex_counts(ctx, &index, *window, modality, on_x)
                 })
             },
-            |counts| all.merge(&counts),
+            |counts| {
+                all.merge(&counts);
+                Ok(())
+            },
         )?;
         Ok(all.finish(index.subjects))
     }
@@ -291,5 +333,36 @@ fn sex_counts(
         Ok(())
     })?;
     add(waiting);
+    counts.count_haploid();
     Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn counts_of_subjects_with_one_copy_follow_their_changes() {
+        let mut counts = Counts::new(4);
+        let sites: [(&[u32], &[u32]); 4] =
+            [(&[1, 3], &[]), (&[1, 3], &[3, 0]), (&[1], &[]), (&[], &[1])];
+        for (haploid, missing) in sites {
+            counts.add_x(&SiteGenotypes {
+                haploid: haploid.to_vec(),
+                missing: missing.to_vec(),
+                carriers: vec![(1, 1), (2, 1)],
+                ..SiteGenotypes::default()
+            });
+        }
+        counts.count_haploid();
+        let found = counts.finish(Vec::new()).genotypes;
+        let haploid: Vec<u32> = found.iter().map(|g| g.x_haploid).collect();
+        assert_eq!(haploid, [0, 3, 0, 1]);
+        let called: Vec<u32> = found.iter().map(|g| g.x_called).collect();
+        assert_eq!(called, [3, 3, 4, 3]);
+        let het: Vec<u32> = found.iter().map(|g| g.x_het).collect();
+        assert_eq!(het, [0, 0, 4, 0]);
+    }
 }

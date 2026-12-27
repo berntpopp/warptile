@@ -37,36 +37,54 @@ impl RegressionSums {
         if sxx <= 1e-12 * self.xx || syy <= 1e-12 * self.yy {
             return None;
         }
-        Some(slope_of(sxx, sxy, syy, df))
+        Some(slope_of(sxx, sxy, syy, &StudentT::new(df)))
     }
 }
 
-/// Slope from sums of squares and products left after removing all other predictors, with `df`
-/// residual degrees of freedom.
-pub(crate) fn slope_of(sxx: f64, sxy: f64, syy: f64, df: f64) -> Slope {
+/// Slope from sums of squares and products left after removing all other predictors. `residuals` has
+/// the residual degrees of freedom.
+pub(crate) fn slope_of(sxx: f64, sxy: f64, syy: f64, residuals: &StudentT) -> Slope {
     let beta = sxy / sxx;
     let residual = beta.mul_add(-sxy, syy).max(0.0);
-    let se = (residual / df / sxx).sqrt();
+    let se = (residual / residuals.df / sxx).sqrt();
     let t = beta / se;
     Slope {
         beta,
         se,
         t,
-        p: student_t_two_sided_p(t, df),
+        p: residuals.two_sided_p(t),
     }
 }
 
-/// Two-sided tail probability `P(|T| >= |t|)` of Student's t distribution.
-pub(crate) fn student_t_two_sided_p(t: f64, df: f64) -> f64 {
-    if t.is_nan() {
-        return f64::NAN;
+/// Student's t distribution.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StudentT {
+    pub(crate) df: f64,
+    /// `-ln B(df / 2, 1 / 2)` with the beta function `B`, which takes longer than the rest.
+    scale: f64,
+}
+
+impl StudentT {
+    pub(crate) fn new(df: f64) -> Self {
+        Self {
+            df,
+            scale: ln_inverse_beta(0.5 * df, 0.5),
+        }
     }
-    if t.is_infinite() {
-        return 0.0;
+
+    /// Two-sided tail probability `P(|T| >= |t|)`.
+    pub(crate) fn two_sided_p(&self, t: f64) -> f64 {
+        if t.is_nan() {
+            return f64::NAN;
+        }
+        if t.is_infinite() {
+            return 0.0;
+        }
+        let (df, t2) = (self.df, t * t);
+        // P = I_x(df/2, 1/2) with x = df / (df + t^2); 1 - x is formed directly to stay exact near 1.
+        let (x, y) = (df / (df + t2), t2 / (df + t2));
+        incomplete_beta(0.5 * df, 0.5, x, y, self.scale)
     }
-    let t2 = t * t;
-    // P = I_x(df/2, 1/2) with x = df / (df + t^2); 1 - x is formed directly to stay exact near 1.
-    incomplete_beta(0.5 * df, 0.5, df / (df + t2), t2 / (df + t2))
 }
 
 /// Tail probability `P(X >= x)` of the chi-square distribution with one degree of freedom.
@@ -140,8 +158,14 @@ pub(crate) fn fisher_exact_two_sided([a, b]: [u64; 2], [c, d]: [u64; 2]) -> f64 
     }
 }
 
-/// Regularized incomplete beta function `I_x(a, b)`; `y` must equal `1 - x`.
-fn incomplete_beta(a: f64, b: f64, x: f64, y: f64) -> f64 {
+/// Logarithm of the inverse of the beta function.
+fn ln_inverse_beta(a: f64, b: f64) -> f64 {
+    ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b)
+}
+
+/// Regularized incomplete beta function `I_x(a, b)`; `y` must equal `1 - x`, and `scale`
+/// [`ln_inverse_beta`].
+fn incomplete_beta(a: f64, b: f64, x: f64, y: f64, scale: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -150,12 +174,7 @@ fn incomplete_beta(a: f64, b: f64, x: f64, y: f64) -> f64 {
     }
     let ln_y = if y < 0.5 { y.ln() } else { (-x).ln_1p() };
     let ln_x = if x < 0.5 { x.ln() } else { (-y).ln_1p() };
-    let front = b
-        .mul_add(
-            ln_y,
-            a.mul_add(ln_x, ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b)),
-        )
-        .exp();
+    let front = b.mul_add(ln_y, a.mul_add(ln_x, scale)).exp();
     if x < (a + 1.0) / (a + b + 2.0) {
         front * beta_fraction(a, b, x) / a
     } else {
@@ -211,6 +230,10 @@ fn ln_gamma(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn student_t_two_sided_p(t: f64, df: f64) -> f64 {
+        StudentT::new(df).two_sided_p(t)
+    }
 
     fn close(actual: f64, expected: f64, tol: f64) {
         assert!(

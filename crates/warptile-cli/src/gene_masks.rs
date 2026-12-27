@@ -49,6 +49,15 @@ fn number(text: &str) -> Result<f32, CoreError> {
     value.ok_or_else(|| problem(text, "not a number"))
 }
 
+/// # Errors
+/// Returns [`CoreError::Codec`] for a name that cannot be in the table of results.
+pub fn check_mask_name(name: &str) -> Result<(), CoreError> {
+    if name.is_empty() || name == "ALL" || name.contains(char::is_whitespace) {
+        return Err(problem(name, "not usable as the name of a mask"));
+    }
+    Ok(())
+}
+
 impl Mask {
     /// A mask that all effects pass.
     pub fn everything(name: &str) -> Self {
@@ -68,9 +77,7 @@ impl Mask {
             .split_once('=')
             .filter(|(name, terms)| !name.contains(['>', '<']) && !terms.is_empty())
             .ok_or_else(|| problem(text, "a mask is written as NAME=TERM[,TERM...]"))?;
-        if name.is_empty() || name == "ALL" || name.contains(char::is_whitespace) {
-            return Err(problem(name, "not usable as the name of a mask"));
-        }
+        check_mask_name(name)?;
         let terms = terms.split(',').map(|term| {
             let conditions = term.split('+').map(|c| Condition::parse(c.trim(), header));
             conditions.collect()

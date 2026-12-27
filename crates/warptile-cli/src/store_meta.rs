@@ -2,7 +2,6 @@
 //! the [`SampleTable`], and `.wtl.ann` windows) and GDPR subject sidecar scrubbing alongside a
 //! [`warptile_catalog::WarptileEngine`] store directory.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,11 +15,11 @@ use crate::sample_table::SampleTable;
 use crate::site_lists::SiteLists;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
-use crate::subject_table::{SEX, sex_code};
 
 #[path = "store_meta_sites.rs"]
 mod sites;
 use sites::SiteIndex;
+pub use sites::WindowAlleles;
 
 pub(crate) const CONTIGS_FILE: &str = "contigs.json";
 pub(crate) const HEADERS_FILE: &str = "headers.whdr";
@@ -30,30 +29,6 @@ const LEGACY_ALLELE_OWNERS_FILE: &str = "allele_owners.json";
 pub(crate) const ANNOTATIONS_DIR: &str = "annotations";
 pub(crate) const COVERAGE_DIR: &str = "coverage";
 pub(crate) const REGIONS_DIR: &str = "regions";
-
-/// Persisted sample entry for `.psam` and CLI display.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SampleEntry {
-    /// Subject identifier.
-    pub subject_id: u64,
-    /// Original sample name (or synthetic `S<id>`).
-    pub sample_name: String,
-    /// Registered sex karyotype.
-    pub karyotype: SexKaryotype,
-    /// Further columns of the sample table, such as `batch`.
-    pub attributes: BTreeMap<String, String>,
-}
-
-impl SampleEntry {
-    /// Value of a column of the sample table.
-    #[must_use]
-    pub fn attribute(&self, name: &str) -> Option<&str> {
-        if name == SEX {
-            return sex_code(self.karyotype);
-        }
-        self.attributes.get(name).map(String::as_str)
-    }
-}
 
 /// Sidecar metadata directory accompanying a local Warptile catalog store.
 #[derive(Debug, Clone)]
@@ -311,29 +286,20 @@ impl StoreMeta {
     }
 
     /// Records the name and karyotype of a subject.
-    pub fn register_sample(&mut self, subject_id: u64, sample_name: &str, karyotype: SexKaryotype) {
-        let resolved_name = if sample_name.is_empty() {
-            format!("S{subject_id}")
-        } else {
-            sample_name.to_owned()
-        };
-        let known = self.samples.remove(&subject_id);
-        self.samples.insert(
-            subject_id,
-            SampleEntry {
-                subject_id,
-                sample_name: resolved_name,
-                karyotype,
-                attributes: known.map(|entry| entry.attributes).unwrap_or_default(),
-            },
-        );
-    }
-
-    /// Names of all attributes, sorted.
-    #[must_use]
-    pub fn attribute_names(&self) -> BTreeSet<&str> {
-        let names = self.samples.values().flat_map(|s| s.attributes.keys());
-        names.map(String::as_str).collect()
+    ///
+    /// # Errors
+    /// Same as [`SampleTable::set`].
+    pub fn register_sample(
+        &mut self,
+        subject_id: u64,
+        sample_name: &str,
+        karyotype: SexKaryotype,
+    ) -> Result<(), CoreError> {
+        if sample_name.is_empty() {
+            let name = format!("S{subject_id}");
+            return self.samples.set(subject_id, &name, karyotype);
+        }
+        self.samples.set(subject_id, sample_name, karyotype)
     }
 
     pub(crate) fn annotation_path(&self, window: WindowId) -> PathBuf {

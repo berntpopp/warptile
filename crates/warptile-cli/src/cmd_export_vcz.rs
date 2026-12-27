@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use warptile_catalog::{GenotypeCell, WarptileEngine};
 use warptile_core::{ContigId, CoreError};
-use warptile_io::{VczExportOptions, VczExportReport, VczStreamingWriter, call_width};
+use warptile_io::{VczExportOptions, VczExportReport, VczSite, VczStreamingWriter, call_width};
 
 use crate::args_export::ExportArgs;
 use crate::cmd_export::PHASE_NOTE;
@@ -59,23 +59,44 @@ pub fn run_export_vcz(
     )?;
 
     let pseudoautosomal = engine.par_intervals().clone();
-    let mut genotypes: Vec<i8> = Vec::new();
-    let mut dosages: Vec<f32> = Vec::new();
-    let mut phased: Vec<bool> = Vec::with_capacity(sample_ids.len());
     scope.for_each_batch(engine, |sites, rows| {
-        for (site, row) in sites.iter().zip(rows) {
+        let names: Vec<_> = sites
+            .iter()
+            .map(|s| (&s.ref_bases, &s.alt_bases))
+            .map(|(r, a)| (String::from_utf8_lossy(r), String::from_utf8_lossy(a)))
+            .collect();
+        let places = sites.iter().zip(&names).map(|(site, (reference, alt))| {
+            let position = i32::try_from(site.pos_0based.saturating_add(1)).map_err(|_| {
+                CoreError::IntegerOverflow {
+                    context: "VCZ variant_position (i32)",
+                }
+            })?;
+            Ok(VczSite {
+                contig_index: contig_to_idx.get(&site.contig).copied().unwrap_or(0),
+                position_1based: position,
+                ref_allele: reference,
+                alt_allele: alt,
+            })
+        });
+        let places: Vec<VczSite<'_>> = places.collect::<Result<_, CoreError>>()?;
+        writer.push_rows(&places, |index, out| {
+            let (Some(site), Some(row)) = (sites.get(index), rows.get(index)) else {
+                return Err(CoreError::Codec("VCZ export: row without a site".to_owned()));
+            };
             let kind = meta.contigs.ploidy_kind(site.contig);
-            genotypes.clear();
-            dosages.clear();
-            phased.clear();
-            for (cell, sample) in row.iter().zip(&scope.samples) {
+            let (pairs, _) = out.genotypes.as_chunks_mut::<2>();
+            let slots = pairs.iter_mut().zip(out.phased);
+            let slots = slots.zip(out.dosages.into_iter().flatten());
+            for ((cell, sample), ((pair, phased), dosage)) in
+                row.iter().zip(&scope.samples).zip(slots)
+            {
                 let width = call_width(
                     (sample.karyotype, kind),
                     site.pos_0based,
                     (cell.ploidy, cell.phase.one_copy()),
                     &pseudoautosomal,
                 );
-                let (pair, dosage) = vcz_call(*cell, width).ok_or_else(|| {
+                (*pair, *dosage) = vcz_call(*cell, width).ok_or_else(|| {
                     CoreError::Codec(format!(
                         "sample {} has {width} copies at contig {} position {}; VCZ export holds at most 2",
                         sample.name,
@@ -83,26 +104,10 @@ pub fn run_export_vcz(
                         site.pos_0based.saturating_add(1)
                     ))
                 })?;
-                genotypes.extend_from_slice(&pair);
-                dosages.push(dosage);
-                phased.push(cell.phase.is_phased());
+                *phased = cell.phase.is_phased();
             }
-            let position = i32::try_from(site.pos_0based.saturating_add(1)).map_err(|_| {
-                CoreError::IntegerOverflow {
-                    context: "VCZ variant_position (i32)",
-                }
-            })?;
-            writer.push_flat_variant(
-                contig_to_idx.get(&site.contig).copied().unwrap_or(0),
-                position,
-                &String::from_utf8_lossy(&site.ref_bases),
-                &String::from_utf8_lossy(&site.alt_bases),
-                &genotypes,
-                &phased,
-                Some(&dosages),
-            )?;
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     let report = writer.finish()?;
     output.commit()?;
@@ -158,7 +163,8 @@ fn vcz_call(cell: GenotypeCell, width: u8) -> Option<([i8; 2], f32)> {
 fn count_vcz_chunks(report: &VczExportReport, options: &VczExportOptions) -> u64 {
     let s_chunks = report.sample_count.div_ceil(options.chunk_samples);
     let v_chunks = report.variant_count.div_ceil(options.chunk_variants);
-    let mut total = s_chunks.saturating_add(v_chunks.saturating_mul(2));
+    let names = s_chunks.saturating_add(report.contig_count.min(1));
+    let mut total = names.saturating_add(v_chunks.saturating_mul(2));
     if report.variant_count > 0 && report.max_alleles > 0 {
         total = total.saturating_add(v_chunks);
     }

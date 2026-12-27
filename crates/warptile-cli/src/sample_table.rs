@@ -5,19 +5,20 @@
 //! one takes its place, and the old one is deleted once the directory no longer has it. Releases
 //! that expect all samples in `samples.json` stop at its first line and show it.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_catalog::frame::sha256_hex;
-use warptile_core::{CoreError, crash_point};
+use warptile_core::{CoreError, SexKaryotype, crash_point};
 
+use crate::sample_columns::{Sample, SampleColumns};
 use crate::sample_shard;
 use crate::samples_json::decode_samples_json;
 use crate::store_lock::{atomic_write_bytes, sync_dir};
-use crate::store_meta::SampleEntry;
 
 /// Subjects with the same number after a shift by this share a file.
 pub const SHARD_BITS: u32 = 16;
@@ -29,8 +30,16 @@ const NOTICE: &str = "written by a newer Warptile: the samples are in files of f
 /// Attempts at reading while other commands replace files.
 const ATTEMPTS: u32 = 5;
 
-/// Samples by subject.
-pub type Samples = BTreeMap<u64, SampleEntry>;
+/// Number of the file that has a subject, and the bits that tell it from the others there.
+fn place_of(id: u64) -> (u64, u16) {
+    let local = id & ((1 << SHARD_BITS) - 1);
+    (id >> SHARD_BITS, u16::try_from(local).unwrap_or(u16::MAX))
+}
+
+/// The subject at such a place.
+pub fn subject_of(shard: u64, local: u16) -> u64 {
+    (shard << SHARD_BITS) | u64::from(local)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Directory {
@@ -53,7 +62,7 @@ struct Shard {
     /// What the directory says, unless the shard is new.
     stored: Option<StoredShard>,
     /// `None` until read.
-    samples: Option<Samples>,
+    samples: Option<SampleColumns>,
     changed: bool,
 }
 
@@ -73,8 +82,6 @@ pub struct SampleTable {
     missing: Option<String>,
 }
 
-// Used like the map that it replaces.
-#[allow(clippy::trivially_copy_pass_by_ref)]
 impl SampleTable {
     /// Table under the metadata directory `root`, of which nothing is read yet.
     #[must_use]
@@ -83,6 +90,20 @@ impl SampleTable {
             root: root.to_owned(),
             ..Self::default()
         }
+    }
+
+    /// Table with these subjects and names that belongs to no store.
+    #[cfg(test)]
+    pub fn of(samples: &[(u64, &str)]) -> Self {
+        let mut out = Self {
+            opened: true,
+            ..Self::default()
+        };
+        for (id, name) in samples {
+            let set = out.set(*id, name, SexKaryotype::Unknown);
+            assert!(set.is_ok());
+        }
+        out
     }
 
     /// Refuses to read anything, for the reason `missing`.
@@ -110,8 +131,13 @@ impl SampleTable {
         self.shards.clear();
         self.replaces_older = text.trim_start().starts_with('[');
         if self.replaces_older {
-            for (id, entry) in decode_samples_json(&text)? {
-                self.shard_mut(id).insert(id, entry);
+            for sample in decode_samples_json(&text)? {
+                let (shard, local) = place_of(sample.subject_id);
+                let samples = self.shard_mut(shard);
+                samples.set(local, &sample.name, sample.karyotype)?;
+                for (name, value) in &sample.attributes {
+                    samples.set_attribute(local, name, Some(value))?;
+                }
             }
         } else {
             for stored in read_directory(&text)?.shards {
@@ -177,43 +203,39 @@ impl SampleTable {
 
     fn try_load(&mut self, wanted: &impl Fn(&StoredShard) -> bool) -> Result<(), CoreError> {
         let dir = self.root.join(SHARDS_DIR);
-        for shard in self.shards.values_mut() {
-            let Some(stored) = shard.stored.as_ref().filter(|s| wanted(s)) else {
-                continue;
+        let missing = self.shards.values_mut().filter(|shard| {
+            let stored = shard.stored.as_ref();
+            shard.samples.is_none() && stored.is_some_and(wanted)
+        });
+        let missing: Vec<&mut Shard> = missing.collect();
+        missing.into_par_iter().try_for_each(|shard| {
+            let Some(stored) = &shard.stored else {
+                return Ok(());
             };
-            if shard.samples.is_none() {
-                let path = dir.join(&stored.file);
-                let bytes = fs::read(&path).map_err(|e| {
-                    let text = format!("read {}: {e}", path.display());
-                    if e.kind() == ErrorKind::NotFound {
-                        CoreError::NotFound(text)
-                    } else {
-                        CoreError::Storage(text)
-                    }
-                })?;
-                shard.samples = Some(sample_shard::decode(stored.shard, &bytes)?);
-            }
-        }
-        Ok(())
+            let path = dir.join(&stored.file);
+            let bytes = fs::read(&path).map_err(|e| {
+                let text = format!("read {}: {e}", path.display());
+                if e.kind() == ErrorKind::NotFound {
+                    CoreError::NotFound(text)
+                } else {
+                    CoreError::Storage(text)
+                }
+            })?;
+            shard.samples = Some(sample_shard::decode(stored.shard, &bytes)?);
+            Ok(())
+        })
     }
 
     fn is_changed(&self) -> bool {
         self.shards.values().any(|shard| shard.changed)
     }
 
-    fn loaded(&self, id: u64) -> Option<&Samples> {
-        debug_assert!(self.opened, "the samples were not opened");
-        let shard = self.shards.get(&(id >> SHARD_BITS))?;
-        debug_assert!(shard.samples.is_some(), "sample {id} was not loaded");
-        shard.samples.as_ref()
-    }
-
-    /// Samples of the shard of `id`, which are going to change.
-    fn shard_mut(&mut self, id: u64) -> &mut Samples {
-        let shard = self.shards.entry(id >> SHARD_BITS).or_default();
+    /// Samples of a file, which are going to change.
+    fn shard_mut(&mut self, id: u64) -> &mut SampleColumns {
+        let shard = self.shards.entry(id).or_default();
         debug_assert!(
             shard.samples.is_some() || shard.stored.is_none(),
-            "sample {id} was not loaded"
+            "the samples of file {id} were not loaded"
         );
         shard.changed = true;
         shard.samples.get_or_insert_default()
@@ -232,37 +254,60 @@ impl SampleTable {
 
     /// Whether the subject has an entry.
     #[must_use]
-    pub fn contains_key(&self, id: &u64) -> bool {
+    pub fn contains(&self, id: u64) -> bool {
         self.get(id).is_some()
     }
 
     /// Entry of a subject.
     #[must_use]
-    pub fn get(&self, id: &u64) -> Option<&SampleEntry> {
-        self.loaded(*id)?.get(id)
+    pub fn get(&self, id: u64) -> Option<Sample<'_>> {
+        debug_assert!(self.opened, "the samples were not opened");
+        let (shard, local) = place_of(id);
+        let shard = self.shards.get(&shard)?;
+        debug_assert!(shard.samples.is_some(), "sample {id} was not loaded");
+        shard.samples.as_ref()?.get(local)
     }
 
-    /// Entry of a subject, which is going to change.
-    pub fn get_mut(&mut self, id: &u64) -> Option<&mut SampleEntry> {
-        if !self.contains_key(id) {
-            return None;
-        }
-        self.shard_mut(*id).get_mut(id)
-    }
-
-    /// Adds or replaces the entry of a subject.
-    pub fn insert(&mut self, id: u64, entry: SampleEntry) -> Option<SampleEntry> {
+    /// Adds a subject without attributes, or changes the name and karyotype of the one there is.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] if the names of a file get too long.
+    pub fn set(&mut self, id: u64, name: &str, karyotype: SexKaryotype) -> Result<(), CoreError> {
         self.removed.remove(&id);
-        self.shard_mut(id).insert(id, entry)
+        let (shard, local) = place_of(id);
+        self.shard_mut(shard).set(local, name, karyotype)
     }
 
-    /// Removes the entry of a subject.
-    pub fn remove(&mut self, id: &u64) -> Option<SampleEntry> {
-        self.removed.insert(*id);
-        if !self.contains_key(id) {
-            return None;
+    /// Sets or removes an attribute of a subject, if it has an entry.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] if the values of a file get too long.
+    pub fn set_attribute(
+        &mut self,
+        id: u64,
+        name: &str,
+        value: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let (shard, local) = place_of(id);
+        if !self.shards.contains_key(&shard) {
+            return Ok(());
         }
-        self.shard_mut(*id).remove(id)
+        self.shard_mut(shard).set_attribute(local, name, value)
+    }
+
+    /// Removes an attribute of all loaded entries.
+    pub fn remove_attribute(&mut self, name: &str) {
+        for shard in self.shards.values_mut() {
+            let samples = shard.samples.as_mut();
+            shard.changed |= samples.is_some_and(|s| s.attributes.remove(name).is_some());
+        }
+    }
+
+    /// Removes the entry of a subject and tells whether there was one.
+    pub fn remove(&mut self, id: u64) -> bool {
+        self.removed.insert(id);
+        let (shard, local) = place_of(id);
+        self.contains(id) && self.shard_mut(shard).remove(local)
     }
 
     /// Subjects for which [`Self::was_removed`] holds.
@@ -277,29 +322,30 @@ impl SampleTable {
     }
 
     /// The loaded entries by ascending subject.
-    pub fn iter(&self) -> impl Iterator<Item = (&u64, &SampleEntry)> + Clone {
-        self.shards
-            .values()
-            .flat_map(|s| s.samples.iter().flatten())
+    pub fn iter(&self) -> impl Iterator<Item = (u64, Sample<'_>)> + Clone {
+        let loaded = self.shards.iter();
+        let loaded = loaded.filter_map(|(id, shard)| Some((*id, shard.samples.as_ref()?)));
+        loaded.flat_map(|(shard, samples)| {
+            let samples = samples.iter();
+            samples.map(move |(local, sample)| (subject_of(shard, local), sample))
+        })
     }
 
     /// The loaded entries by ascending subject.
-    pub fn values(&self) -> impl Iterator<Item = &SampleEntry> + Clone {
-        self.iter().map(|(_, entry)| entry)
+    pub fn values(&self) -> impl Iterator<Item = Sample<'_>> + Clone {
+        self.iter().map(|(_, sample)| sample)
     }
 
     /// The subjects of the loaded entries, ascending.
-    pub fn keys(&self) -> impl Iterator<Item = &u64> + Clone {
+    pub fn keys(&self) -> impl Iterator<Item = u64> + Clone {
         self.iter().map(|(id, _)| id)
     }
 
-    /// The loaded entries, all of which are going to change.
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut SampleEntry> {
-        self.shards.values_mut().flat_map(|shard| {
-            shard.changed = true;
-            let samples = shard.samples.iter_mut();
-            samples.flat_map(btree_map::BTreeMap::values_mut)
-        })
+    /// Names of the attributes of the loaded entries.
+    #[must_use]
+    pub fn attribute_names(&self) -> BTreeSet<&str> {
+        let loaded = self.shards.values().filter_map(|s| s.samples.as_ref());
+        loaded.flat_map(SampleColumns::attribute_names).collect()
     }
 
     /// Writes the changed files, then the directory, and deletes files that it does not have, also
@@ -317,11 +363,16 @@ impl SampleTable {
                 let left = shard.samples.as_ref().is_none_or(|s| !s.is_empty());
                 left && (shard.samples.is_some() || shard.stored.is_some())
             });
-            for (&id, shard) in &mut self.shards {
-                let Some(samples) = shard.samples.as_ref().filter(|_| shard.changed) else {
+            let changed: Vec<_> = self.shards.iter_mut().filter(|(_, s)| s.changed).collect();
+            let encoded = changed.into_par_iter().filter_map(|(&id, shard)| {
+                let bytes = sample_shard::encode(id, shard.samples.as_ref()?);
+                Some((id, shard, bytes))
+            });
+            let encoded: Vec<_> = encoded.collect();
+            for (id, shard, bytes) in encoded {
+                let (bytes, Some(samples)) = (bytes?, &shard.samples) else {
                     continue;
                 };
-                let bytes = sample_shard::encode(samples)?;
                 let hash: String = sha256_hex(&bytes).chars().take(32).collect();
                 let file = format!("s{id:010}-{hash}.wsmp");
                 if shard.stored.as_ref().is_none_or(|s| s.file != file) {
@@ -363,17 +414,8 @@ impl SampleTable {
     }
 }
 
-impl<'a> IntoIterator for &'a SampleTable {
-    type Item = (&'a u64, &'a SampleEntry);
-    type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        Box::new(self.iter())
-    }
-}
-
-fn describe(shard: u64, file: String, samples: &Samples) -> StoredShard {
-    let names = || samples.values().map(|s| s.sample_name.as_str());
+fn describe(shard: u64, file: String, samples: &SampleColumns) -> StoredShard {
+    let names = || samples.iter().map(|(_, sample)| sample.name());
     let own = |name: Option<&str>| name.unwrap_or_default().to_owned();
     StoredShard {
         shard,

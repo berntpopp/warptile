@@ -99,7 +99,7 @@ pub(crate) fn inputs_digest(
                 w.write_u64(now & then);
             }
         }
-        if has_sex && let Some(karyotypes) = ctx.partitions.stripe_karyotypes(stripe) {
+        if has_sex && let Some(karyotypes) = ctx.partitions.stripe_karyotypes(stripe)? {
             for (local, karyotype) in karyotypes.iter() {
                 if known.contains(local.0) {
                     w.write_u16(local.0);

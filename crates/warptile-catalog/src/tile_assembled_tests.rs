@@ -17,15 +17,15 @@ use crate::facts::{
 };
 use crate::tile_codec::{TileBuildOptions, assemble_tile, extract_facts_from_tile_view};
 
-const STRIPE: SubjectStripeId = SubjectStripeId(5);
-const WINDOW: WindowId = WindowId {
+pub(crate) const STRIPE: SubjectStripeId = SubjectStripeId(5);
+pub(crate) const WINDOW: WindowId = WindowId {
     contig: ContigId(7),
     window_idx: 2,
 };
 const START: u32 = 2 * 65_536;
-const PEOPLE: u16 = 700;
+pub(crate) const PEOPLE: u16 = 700;
 
-struct Random(u64);
+pub(crate) struct Random(pub(crate) u64);
 
 impl Random {
     fn below(&mut self, bound: u32) -> u32 {
@@ -58,13 +58,13 @@ fn allele(pos: u32, ref_len: usize, alt: &[u8]) -> AlleleUid {
 
 /// How the callability of a file is given.
 #[derive(Clone, Copy, PartialEq)]
-enum Form {
+pub(crate) enum Form {
     Bands,
     Runs,
 }
 
 /// Everything one file says about `ids`. `sites` picks the alleles of the file.
-fn facts_of(
+pub(crate) fn facts_of(
     random: &mut Random,
     ids: &[u16],
     form: Form,
@@ -220,12 +220,12 @@ fn facts_of(
     facts.into_iter().collect()
 }
 
-fn encoded(facts: &[Fact], opts: TileBuildOptions) -> EncodedStripeTile {
+pub(crate) fn encoded(facts: &[Fact], opts: TileBuildOptions) -> EncodedStripeTile {
     let tile = assemble_tile(WINDOW, STRIPE, None, facts, opts).unwrap();
     tile.encode(3).unwrap()
 }
 
-fn cached(tile: &EncodedStripeTile) -> CachedSuperTile {
+pub(crate) fn cached(tile: &EncodedStripeTile) -> CachedSuperTile {
     let aux = tile.aux_col_bytes.as_ref();
     let aux = aux.map(|raw| Arc::new(TileAuxData::decode_from_detached_column(raw).unwrap()));
     CachedSuperTile {
@@ -236,7 +236,7 @@ fn cached(tile: &EncodedStripeTile) -> CachedSuperTile {
     }
 }
 
-fn everybody() -> StripeMvccVector {
+pub(crate) fn everybody() -> StripeMvccVector {
     let mut vector = StripeMvccVector::new(STRIPE);
     for local in 0..PEOPLE {
         vector.activate(LocalSubjectId(local), ModalitySlot::SrsWgs);
@@ -245,7 +245,7 @@ fn everybody() -> StripeMvccVector {
     vector
 }
 
-fn facts_in(tile: &EncodedStripeTile) -> BTreeMap<Fact, i64> {
+pub(crate) fn facts_in(tile: &EncodedStripeTile) -> BTreeMap<Fact, i64> {
     let tile = cached(tile);
     extract_facts_from_tile_view(STRIPE, &tile.view, tile.aux.as_deref()).unwrap()
 }

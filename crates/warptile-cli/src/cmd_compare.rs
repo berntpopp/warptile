@@ -13,6 +13,7 @@ use warptile_io::{CohortVariantSite, ContigCalls, StoredCall};
 use crate::args::technology_name;
 use crate::args_catalog::CallsetsArgs;
 use crate::output::OutputFile;
+use crate::sample_columns::Sample;
 use crate::slot_view::{self, Copies};
 use crate::store_meta::StoreMeta;
 use crate::store_meta_bin::extract_cohort_site;
@@ -177,11 +178,11 @@ fn write_failed(e: &std::io::Error) -> CoreError {
 
 fn describe(engine: &WarptileEngine, meta: &StoreMeta, id: CallsetId) -> Result<Value, CoreError> {
     let desc = engine.callset(id);
-    let import = meta.import_log().by_callset()?.remove(&id);
-    let sample = desc.as_ref().and_then(|c| meta.samples.get(&c.subject.0));
+    let import = meta.import_log().of(&[id])?.remove(&id);
+    let sample = desc.as_ref().and_then(|c| meta.samples.get(c.subject.0));
     Ok(json!({
         "callset_id": id.0,
-        "sample": sample.map(|s| s.sample_name.as_str()),
+        "sample": sample.map(Sample::name),
         "technology": desc.map(|c| technology_name(c.modality)),
         "label": import.as_ref().and_then(|i| i.label.clone()),
         "file": import.map(|i| i.file),

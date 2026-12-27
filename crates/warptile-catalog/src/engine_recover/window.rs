@@ -1,21 +1,24 @@
-//! Read-only open for queries of a single window.
+//! Read-only open for queries of some windows.
+
+use std::ops::RangeInclusive;
 
 use super::{
     CoreError, EngineConfig, ManifestManager, OPEN_ATTEMPTS, StoreUri, WarptileEngine, WriterState,
     load_existing,
 };
+use crate::partition_pointers::WindowPageId;
 use warptile_core::WindowId;
 
 impl WarptileEngine {
-    /// Like [`Self::open_readonly_uri`], but loads the tile descriptors of `window` alone, of which
-    /// a whole catalog has one per window. Queries of other windows find no tiles.
+    /// Like [`Self::open_readonly_uri`], but loads the tile descriptors of `windows` alone, of which
+    /// a whole catalog has one per window and stripe. Queries of other windows find no tiles.
     ///
     /// # Errors
     /// Returns object-store initialization, [`CoreError::NotFound`], or decoding errors.
-    pub async fn open_readonly_window(
+    pub async fn open_readonly_windows(
         uri: &StoreUri,
         config: EngineConfig,
-        window: WindowId,
+        windows: RangeInclusive<WindowId>,
     ) -> Result<Self, CoreError> {
         let (store, kv) = uri.build_existing()?;
         let manifests = ManifestManager::new(kv, "");
@@ -23,10 +26,29 @@ impl WarptileEngine {
         loop {
             let mut snapshot = load_existing(&manifests).await?;
             let seq = snapshot.seq;
-            snapshot.partitions.tile.retain(|id, _| id.window == window);
-            snapshot.partitions.ann.retain(|id, _| *id == window);
+            snapshot
+                .partitions
+                .tile
+                .retain(|id, _| windows.contains(&id.window));
+            snapshot.partitions.ann.retain(|id, _| windows.contains(id));
+            let has_window = |page: &WindowPageId| {
+                let (first, last) = page.windows();
+                first <= *windows.end() && last >= *windows.start()
+            };
+            snapshot.partitions.tiles.retain(|id, _| has_window(id));
+            snapshot
+                .partitions
+                .annotations
+                .retain(|id, _| has_window(id));
             match Self::load_query_state(&store, &manifests, snapshot).await {
-                Ok(state) => {
+                Ok(mut state) => {
+                    // The pages have neighbouring windows too.
+                    for parts in [&mut state.partitions, &mut state.committed_partitions] {
+                        parts
+                            .super_tiles
+                            .retain(|id, _| windows.contains(&id.window));
+                        parts.annotations.retain(|id, _| windows.contains(id));
+                    }
                     let writer = WriterState::new()?;
                     return Ok(Self::from_state(store, manifests, writer, config, state));
                 }

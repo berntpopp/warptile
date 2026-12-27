@@ -289,12 +289,13 @@ impl<'a> SiteList<'a> {
         let mut head = WireCursor::new(header);
         let list_id = head.read_u64()?;
         let lines = head.read_u32()?;
-        let mut callsets = BTreeSet::new();
         let mut callset = 0_u64;
-        for _ in 0..head.read_varint_u64()? {
+        let callsets = (0..head.read_varint_u64()?).map(|_| {
             callset = callset.saturating_add(head.read_varint_u64()?);
-            callsets.insert(CallsetId(callset));
-        }
+            Ok(CallsetId(callset))
+        });
+        // A set is made much faster of all of them than one after the other.
+        let callsets = callsets.collect::<Result<BTreeSet<_>, CoreError>>()?;
         let mut blocks = Vec::new();
         let mut total = 0_u64;
         while !cur.is_eof() {

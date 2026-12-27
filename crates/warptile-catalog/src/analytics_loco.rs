@@ -6,22 +6,17 @@
 //! prediction without the chromosome of the allele. [`crate::analytics_ridge`] has the regressions.
 //! They read genotypes as bit planes, so that nothing has to be converted or written.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
-use warptile_core::{
-    ContigId, ContigPloidyKind, CoreError, ModalitySlot, PrecedenceOrder, VariantClass, WindowId,
-};
+use warptile_core::{ContigId, CoreError, ModalitySlot};
 
-use crate::analytics::usize_to_f64;
 use crate::analytics_covariates::GwasCovariates;
 use crate::analytics_depth::DepthFilter;
-use crate::analytics_folds::{Cohort, Folds, Variant};
-use crate::analytics_gwas::GwasRegion;
+use crate::analytics_folds::{Cohort, Folds};
+use crate::analytics_loco_memory::{Size, as_u64, half_of_free_memory};
+use crate::analytics_loco_sites::Sites;
 use crate::analytics_ridge::predict;
-use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site, map_windows_in_order};
+use crate::analytics_sites::SubjectIndex;
 use crate::engine::WarptileEngine;
-use crate::query_window::RegionRequest;
 
 /// Which sites predict.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -30,16 +25,21 @@ pub struct LocoOptions {
     pub min_maf: f64,
     /// Smallest part of the subjects with a genotype.
     pub min_call_rate: f64,
-    /// With more sites, every second one is left out until fewer remain. 0 means no limit.
+    /// The genome is cut into up to this many parts, and the first sites of each are taken. 0 means
+    /// no limit.
     pub max_sites: usize,
+    /// Most bytes of memory; `None` for half of what is free. The result does not depend on it: what
+    /// does not fit is read twice, or written to the directory for temporary files.
+    pub memory: Option<u64>,
 }
 
 impl Default for LocoOptions {
     fn default() -> Self {
         Self {
-            min_maf: 0.01,
+            min_maf: 0.05,
             min_call_rate: 0.95,
             max_sites: 100_000,
+            memory: None,
         }
     }
 }
@@ -49,8 +49,8 @@ impl Default for LocoOptions {
 pub struct LocoPrediction {
     /// Sites that predict.
     pub sites: usize,
-    /// Sites that passed the limits on frequency and call rate.
-    pub usable_sites: usize,
+    /// Sites within the limits on frequency and call rate; `None` if not all were looked at.
+    pub usable_sites: Option<usize>,
     /// Per trait, the part of its variance (after covariates) that all chromosomes together predict.
     /// It is a little too high, because the second step of the fit to other people saw predictions
     /// that knew everybody: 0.02 for random traits of 4,000 people.
@@ -109,9 +109,6 @@ impl LocoPrediction {
     }
 }
 
-/// Usable sites of a contig or window.
-type Found = (ContigId, Vec<Variant>);
-
 impl WarptileEngine {
     /// Predicts `phenotypes` from common alleles of the autosomes, for people with all covariates.
     /// Arguments are those of [`Self::gwas_plan`]; cases and controls are 1 and 0.
@@ -119,8 +116,8 @@ impl WarptileEngine {
     /// Everybody's prediction comes from a fit to other people.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] if there are too few people or no usable sites on two autosomes,
-    /// and `.wtl` storage or decoding errors.
+    /// Returns [`CoreError::Codec`] if there are too few people, no usable sites on two autosomes or too
+    /// little memory, and `.wtl` storage or decoding errors.
     pub fn loco_prediction(
         &self,
         phenotypes: &[Vec<Option<f64>>],
@@ -143,9 +140,18 @@ impl WarptileEngine {
             CoreError::Codec("a LOCO prediction needs more people with a trait".to_owned())
         })?;
         let cohort = Cohort::new(folds, phenotypes, covariates);
-        let (variants, usable_sites) = self.loco_sites(&index, &cohort.folds, options, modality)?;
-        let mut contigs: Vec<ContigId> = variants.iter().map(|(contig, _)| *contig).collect();
-        contigs.dedup();
+        let memory = options.memory.unwrap_or_else(half_of_free_memory);
+        let mut size = Size {
+            people: as_u64(cohort.folds.subjects()),
+            slots: as_u64(cohort.folds.n_slots()),
+            covariates: as_u64(cohort.covariates),
+            traits: as_u64(phenotypes.len()),
+            contigs: 22,
+        };
+        let for_genotypes = size.for_genotypes(memory);
+        let folds = &cohort.folds;
+        let mut sites = Sites::find(self, &index, folds, options, modality, for_genotypes)?;
+        let contigs = sites.contigs();
         if contigs.len() < 2 {
             return Err(CoreError::Codec(format!(
                 "a LOCO prediction needs sites on at least two autosomes with a frequency of the \
@@ -153,117 +159,23 @@ impl WarptileEngine {
                 options.min_maf, options.min_call_rate
             )));
         }
-        let sites = variants.iter().map(|(_, v)| v.len()).sum();
-        let predicted = predict(&cohort, &variants);
+        size.contigs = as_u64(contigs.len());
+        let count = as_u64(sites.count());
+        let plan = size.plan(count, sites.held(), memory).or_else(|| {
+            sites.forget();
+            size.plan(count, 0, memory)
+        });
+        let plan = plan.ok_or_else(|| size.too_little(count, memory))?;
+        let read = |contig: usize, wanted: &_| sites.genotypes(folds, contig, wanted);
+        let predicted = predict(&cohort, &sites.counts(), read, plan)?;
         Ok(LocoPrediction {
-            sites,
-            usable_sites,
+            sites: sites.count(),
+            usable_sites: sites.usable,
             explained: predicted.iter().map(|p| p.explained).collect(),
             contigs,
             parts: predicted.into_iter().map(|p| p.parts).collect(),
         })
     }
-
-    /// Usable sites by contig, and how many there were before every second one was left out.
-    fn loco_sites(
-        &self,
-        index: &SubjectIndex,
-        folds: &Folds,
-        options: &LocoOptions,
-        modality: Option<ModalitySlot>,
-    ) -> Result<(Vec<Found>, usize), CoreError> {
-        let ctx = self.query_context();
-        let mut windows = self.gwas_windows(GwasRegion::default());
-        windows.retain(|w| ctx.manifest.contig_kind(w.contig) == ContigPloidyKind::Autosome);
-        let limit = match options.max_sites {
-            0 => usize::MAX,
-            limit => limit,
-        };
-        // Sites whose number is a multiple of `step` are kept.
-        let (mut usable, mut kept, mut step) = (0_usize, 0_usize, 1_usize);
-        let mut by_contig: BTreeMap<ContigId, Vec<(usize, Variant)>> = BTreeMap::new();
-        map_windows_in_order(
-            &windows,
-            |&window| {
-                Ok((
-                    window.contig,
-                    self.loco_window(index, folds, options, modality, window)?,
-                ))
-            },
-            |(contig, variants)| {
-                for variant in variants {
-                    if usable.is_multiple_of(step) {
-                        by_contig.entry(contig).or_default().push((usable, variant));
-                        kept = kept.saturating_add(1);
-                    }
-                    usable = usable.saturating_add(1);
-                    if kept > limit {
-                        step = step.saturating_mul(2);
-                        kept = 0;
-                        for variants in by_contig.values_mut() {
-                            variants.retain(|(nth, _)| nth.is_multiple_of(step));
-                            kept = kept.saturating_add(variants.len());
-                        }
-                    }
-                }
-            },
-        )?;
-        let by_contig = by_contig.into_iter().filter(|(_, v)| !v.is_empty());
-        let by_contig = by_contig.map(|(c, v)| (c, v.into_iter().map(|(_, v)| v).collect()));
-        Ok((by_contig.collect(), usable))
-    }
-
-    /// Usable sites of a window that have one alternative allele.
-    fn loco_window(
-        &self,
-        index: &SubjectIndex,
-        folds: &Folds,
-        options: &LocoOptions,
-        modality: Option<ModalitySlot>,
-        window: WindowId,
-    ) -> Result<Vec<Variant>, CoreError> {
-        let request = RegionRequest {
-            contig: window.contig,
-            range: GwasRegion::default().range(),
-            order: PrecedenceOrder::default_for_class(VariantClass::Snv),
-            only: modality,
-            alleles: None,
-        };
-        let mut out: Vec<Variant> = Vec::new();
-        // The position before, and whether its only allele is the last of `out`.
-        let mut before: Option<(u32, bool)> = None;
-        self.leaving_tile_cache(window, || {
-            for_each_site(self.query_context(), index, window, &request, |site| {
-                if let Some((pos, kept)) = &mut before
-                    && *pos == site.pos
-                {
-                    if std::mem::take(kept) {
-                        out.pop();
-                    }
-                    return Ok(());
-                }
-                let found = usable(site, folds, options);
-                before = Some((site.pos, found.is_some()));
-                out.extend(found);
-                Ok(())
-            })
-        })?;
-        Ok(out)
-    }
-}
-
-fn usable(site: &SiteGenotypes, folds: &Folds, options: &LocoOptions) -> Option<Variant> {
-    // Most alleles are too rare, which their carriers alone show.
-    let everybody = usize_to_f64(folds.subjects());
-    if usize_to_f64(site.carriers.len()) < options.min_maf * options.min_call_rate * everybody {
-        return None;
-    }
-    let without = [&site.missing, &site.absent, &site.haploid, &site.star];
-    let without = without.into_iter().flatten().copied();
-    let variant = Variant::new(folds, &site.carriers, without)?;
-    let called = everybody - usize_to_f64(variant.missing());
-    (called >= options.min_call_rate * everybody && 0.5 * variant.mean() >= options.min_maf)
-        .then_some(variant)
 }
 
 #[cfg(test)]
@@ -274,7 +186,7 @@ mod tests {
     fn a_contig_does_not_take_part_in_its_own_prediction() {
         let loco = LocoPrediction {
             sites: 3,
-            usable_sites: 3,
+            usable_sites: Some(3),
             explained: vec![0.5],
             contigs: [1, 2, 5].map(ContigId).to_vec(),
             parts: vec![vec![

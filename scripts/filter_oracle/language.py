@@ -27,7 +27,9 @@ LARGEST_DEPTH = 255  # what the profile biobank-dual stores for this and every l
 GQ_LEVELS = (5, 10, 15, 20, 25, 30, 40, 50, 60)
 CALLS = ("missing", "rare", "in_bed", "any", "all", "none")
 COUNTS = ("count", "frac")
-WORDS = {"and", "or", "not", "in", *CALLS, *COUNTS}
+NUMBERS = ("ac", "an", "af", "hwe", "callrate")  # of a group; most are fields, too
+GROUPS = ("everyone", "cases", "controls", "tested", "tested_cases", "tested_controls")
+WORDS = {"and", "or", "not", "in", "callrate", *CALLS, *COUNTS}
 FLIPPED = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
 # Terms that VEP and SnpEff write; those of the loaded annotation are accepted as well.
 EFFECTS = set("""transcript_ablation splice_acceptor_variant splice_donor_variant stop_gained frameshift_variant
@@ -129,8 +131,9 @@ def read_definitions(path):
 class Language:
     """The names that an expression can use: fields of a cohort, groups and definitions."""
 
-    def __init__(self, cohort, groups=(), definitions=()):
-        self.cohort = cohort
+    def __init__(self, cohort, groups=(), definitions=(), tested=None):
+        """`tested` has the names of the groups about an association test and their samples."""
+        self.cohort, self.tested = cohort, tested or {}
         self.fields = dict(SITE_FIELDS)
         for names, kind in ((cohort.numeric_fields, NUMBER), (cohort.text_fields, SET)):
             for name in names:
@@ -147,10 +150,12 @@ class Language:
             self.check_cycles(name, ())
         self.groups = {}
         for name, body in map(split_definition, groups):
-            if name in ("everyone", "cases", "controls") or name in self.groups:
+            if name in GROUPS or name in self.groups:
                 raise FilterError(f"the group {name!r} exists already")
-            node = Parser(self, body, "attribute").whole()
-            self.groups[name] = [s for s in cohort.samples if self.attribute_holds(node, s) is True]
+            self.groups[name] = Parser(self, body, "attribute").whole()
+
+    def where(self, node):
+        return [s for s in self.cohort.samples if self.attribute_holds(node, s) is True]
 
     def check_cycles(self, name, above):
         if name in above:
@@ -172,6 +177,8 @@ class Language:
 
     def attribute_holds(self, node, sample):
         def atom(node):
+            if node[0] == "group":
+                return self.belongs(node[1], sample)
             cell = self.cohort.attribute(node[1]).get(sample)
             if node[0] == "missing":
                 return cell is None
@@ -182,9 +189,22 @@ class Language:
             return compare(cell, node[2], node[3]) if node[0] == "is" else cell in node[2]
         return kleene(node, atom)
 
+    def belongs(self, name, sample):
+        """Whether a sample is in a group; `None` if that is not known."""
+        if name in self.groups:
+            return self.attribute_holds(self.groups[name], sample)
+        if name in ("cases", "controls"):
+            both = [sample in self.named_group(n, None) for n in ("cases", "controls")]
+            return both[name == "controls"] if any(both) else None
+        return True
+
     def named_group(self, name, at):
         if name in self.groups:
-            return self.groups[name]
+            return self.where(self.groups[name])
+        if name in self.tested:
+            return self.tested[name]
+        if name in GROUPS[3:]:
+            raise FilterError(f"{name} is about an association test", at)
         if name == "everyone":
             return list(self.cohort.samples)
         if name in ("cases", "controls"):
@@ -314,7 +334,7 @@ class Parser:
             node = self.expr()
             self.expect(")")
             return node
-        if kind == "word" and word in WORDS:
+        if kind == "word" and (word in WORDS or word in NUMBERS and self.peek(1)[:2] == ("mark", "(")):
             return self.function()
         if self.kind_of(token):
             return self.comparison()
@@ -324,6 +344,10 @@ class Parser:
         if kind == "word" and self.context != "attribute" and word in self.language.definitions:
             self.next()
             return Parser(self.language, self.language.definitions[word], self.context).whole()
+        if kind == "word" and self.context == "attribute" and (word in self.language.groups or word in GROUPS[:3]):
+            self.next()
+            self.language.named_group(word, token[2])  # which can be an error
+            return ("group", word)
         if kind in ("word", "string") and self.peek(1)[0] == "op" and self.kind_of(self.peek(2)):
             return self.chain()
         if kind in ("word", "quoted"):
@@ -333,7 +357,7 @@ class Parser:
     def function(self):
         token = self.next()
         name = token[1]
-        if name not in CALLS and name not in COUNTS:
+        if name not in CALLS and name not in COUNTS and name not in NUMBERS:
             self.fail(f"unexpected {name!r}", token)
         if self.context != "site" and name not in ("missing", "rare"):
             self.fail(f"{name!r} cannot be used here", token)
@@ -352,7 +376,7 @@ class Parser:
             return node
         if name == "in_bed":
             return self.in_bed()
-        samples = self.samples()
+        samples = self.samples(name in NUMBERS)
         self.expect(")")
         if name in ("any", "all", "none"):
             function, op, number = {"any": ("count", ">=", 1), "none": ("count", "==", 0),
@@ -472,15 +496,17 @@ class Parser:
 
     # Samples
 
-    def samples(self):
+    def samples(self, all_called=False):
+        """Group, condition and technology. `all_called` is for functions without a condition."""
         token = self.peek()
         cohort = self.language.cohort
-        if token[0] == "string" and self.peek(1)[1] == ",":
+        ends = (("mark", ","), ("mark", ")"))
+        if token[0] == "string" and self.peek(1)[:2] in ends:
             self.next()
             if token[1] not in cohort.sex:
                 self.fail(f"unknown sample {token[1]!r}", token)
             names = [token[1]]
-        elif token[0] == "word" and self.peek(1)[:2] == ("mark", ","):
+        elif token[0] == "word" and self.peek(1)[:2] in ends:
             self.next()
             names = self.language.named_group(token[1], token[2])
         else:
@@ -488,14 +514,17 @@ class Parser:
             node = self.comparison() if self.kind_of(token) else self.chain() if self.kind_of(self.peek(2)) \
                 else self.fail(f"unknown attribute {token[1]!r}")
             self.context = outside
-            names = [s for s in cohort.samples if self.language.attribute_holds(node, s) is True]
+            names = self.language.where(node)
         if not names:
             self.fail("the group is empty", token)
-        self.expect(",")
         start = self.peek()
-        self.context, outside = "genotype", self.context
-        condition = self.expr()
-        self.context = outside
+        condition = ("flag", "called")
+        if not all_called:
+            self.expect(",")
+            start = self.peek()
+            self.context, outside = "genotype", self.context
+            condition = self.expr()
+            self.context = outside
         technology = None
         if self.accept(","):
             word = self.next()

@@ -14,10 +14,14 @@
     clippy::too_many_lines
 )]
 
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use pieces::count_with_suffix;
 use serde_json::Value;
 use warptile_io::read_vcz_store;
 
@@ -50,32 +54,6 @@ fn run_warptile_err(args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stdout)
     );
     String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-fn count_files_with_suffix(root: &Path, suffix: &str) -> usize {
-    if !root.exists() {
-        return 0;
-    }
-    let mut total = 0;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(suffix))
-            {
-                total += 1;
-            }
-        }
-    }
-    total
 }
 
 fn write_three_sample_vcf(path: &Path) {
@@ -132,13 +110,10 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
     assert_eq!(ingest_out["callset_count"], 3);
 
     // Verify 0 .blob files under data/packs/, .wtl tiles & .wtl.col sidecars exist, and v4 alleles.wmeta.
-    assert_eq!(
-        count_files_with_suffix(&store.join("data/packs"), ".blob"),
-        0
-    );
-    assert_eq!(count_files_with_suffix(&store, ".blob"), 0);
-    assert!(count_files_with_suffix(&store, ".wtl") >= 2);
-    assert!(count_files_with_suffix(&store, ".wtl.col") >= 2);
+    assert_eq!(count_with_suffix(&store.join("data/packs"), ".blob"), 0);
+    assert_eq!(count_with_suffix(&store, ".blob"), 0);
+    assert!(count_with_suffix(&store, ".wtl") >= 2);
+    assert!(count_with_suffix(&store, ".wtl.col") >= 2);
     let wmeta_raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
     assert!(wmeta_raw.starts_with(b"WMTA\x04\x00\x00\x00"));
 
@@ -262,7 +237,7 @@ fn cli_locus_bcf_full_workflow_and_shred_gc() {
         del_out["gc_deleted_objects"].as_u64().unwrap() > 0,
         "expected gc_deleted_objects > 0 from shred_and_scrub_subject_detailed, got: {del_out}"
     );
-    assert_eq!(count_files_with_suffix(&store, ".blob"), 0);
+    assert_eq!(count_with_suffix(&store, ".blob"), 0);
 
     // Post-shred summary verifies S1's allele at pos 70000 is gone and AN dropped from 6 to 4.
     let post_summary = run_warptile(&[
@@ -303,8 +278,8 @@ fn cli_locus_gt_zero_blobs_zero_aux_and_exact_an_ac_parity_with_clinical_dual() 
         "xx",
     ]);
     assert_eq!(dual_ing["storage_profile"], "clinical-dual");
-    assert!(count_files_with_suffix(&dual_store, ".blob") >= 1);
-    assert!(count_files_with_suffix(&dual_store, ".wtl.col") >= 2);
+    assert!(count_with_suffix(&dual_store, ".blob") >= 1);
+    assert!(count_with_suffix(&dual_store, ".wtl.col") >= 2);
 
     // LocusGt store.
     let gt_store = tmp.path().join("locus_gt_store");
@@ -324,9 +299,9 @@ fn cli_locus_gt_zero_blobs_zero_aux_and_exact_an_ac_parity_with_clinical_dual() 
     assert_eq!(gt_ing["storage_profile"], "locus-gt");
 
     // Assert 0 .blob files AND 0 .wtl.col files.
-    assert_eq!(count_files_with_suffix(&gt_store, ".blob"), 0);
-    assert_eq!(count_files_with_suffix(&gt_store, ".wtl.col"), 0);
-    assert!(count_files_with_suffix(&gt_store, ".wtl") >= 2);
+    assert_eq!(count_with_suffix(&gt_store, ".blob"), 0);
+    assert_eq!(count_with_suffix(&gt_store, ".wtl.col"), 0);
+    assert!(count_with_suffix(&gt_store, ".wtl") >= 2);
 
     // Inspect confirms locus-gt profile persisted in manifest.
     let gt_inspect = run_warptile(&["inspect", "--store", gt_str]);
@@ -426,7 +401,7 @@ chr1\t500\tsv_del\tC\t<DEL>\t95\tPASS\tSVTYPE=DEL;END=1500\tGT:DP\t0/1:30
         "xx",
     ]);
     assert_eq!(ing["storage_profile"], "locus-bcf");
-    assert_eq!(count_files_with_suffix(&store, ".blob"), 0);
+    assert_eq!(count_with_suffix(&store, ".blob"), 0);
 
     // Verify alleles.wmeta v4 persisted both canonical linear SNV and non-canonical SV losslessly.
     let wmeta_raw = fs::read(store.join("warptile_meta/alleles.wmeta")).unwrap();
@@ -485,7 +460,7 @@ chr1\t100\trs_snv\tA\tG\t95\tPASS\t.\tGT:DP\t1/1:35
     ]);
     assert_eq!(rep["status"], "replaced");
     assert_eq!(rep["new_callset_id"], 2);
-    assert_eq!(count_files_with_suffix(&store, ".blob"), 0);
+    assert_eq!(count_with_suffix(&store, ".blob"), 0);
 
     let an_after = run_warptile(&[
         "an",

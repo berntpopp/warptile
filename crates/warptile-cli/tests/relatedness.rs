@@ -214,12 +214,12 @@ impl Store {
     }
 }
 
-/// The defaults: a MAF of 0.01 and a call rate of 0.95.
-fn is_used(site: &[Option<u32>]) -> bool {
+/// Whether the rarer allele has a frequency of `least` and the call rate is 0.95.
+fn is_used(site: &[Option<u32>], least: f64) -> bool {
     let called: Vec<u32> = site.iter().flatten().copied().collect();
     let count = |n: usize| f64::from(u32::try_from(n).unwrap());
     let frequency = f64::from(called.iter().sum::<u32>()) / (2.0 * count(called.len()));
-    frequency.min(1.0 - frequency) >= 0.01 && count(called.len()) >= 0.95 * count(site.len())
+    frequency.min(1.0 - frequency) >= least && count(called.len()) >= 0.95 * count(site.len())
 }
 
 fn number(row: &Row, column: &str) -> f64 {
@@ -237,7 +237,7 @@ fn kinship_equals_its_definition() {
     let store = Store::new();
     let (status, rows) = store.table("relatedness", &["--min-kinship", "-99"]);
     assert_eq!(rows.len(), PEOPLE * (PEOPLE - 1) / 2);
-    let used: Vec<_> = store.dosages.iter().filter(|s| is_used(s)).collect();
+    let used: Vec<_> = store.dosages.iter().filter(|s| is_used(s, 0.01)).collect();
     assert!(used.len() > 1_000 && used.len() < SITES);
     assert_eq!(status["sites"], used.len());
     for row in &rows {
@@ -539,8 +539,8 @@ fn loco_accounts_for_the_other_chromosomes() {
     let loco = [&quantitative[..], &["--loco"]].concat();
     let (described, rows) = store.table("gwas", &loco);
     // The first two people have no trait.
-    let used = store.dosages.iter().filter(|site| is_used(&site[2..]));
-    let used = used.count();
+    let used = |site: &&Vec<Option<u32>>| is_used(&site[2..], 0.05);
+    let used = store.dosages.iter().filter(used).count();
     assert_eq!(described["loco"]["sites"], used);
     assert_eq!(described["loco"]["usable_sites"], used);
     assert_eq!(described["loco"]["chromosomes"], 2);
@@ -565,7 +565,7 @@ fn loco_accounts_for_the_other_chromosomes() {
     let (described, rows) = store.table("gwas", &fewer);
     let kept = described["loco"]["sites"].as_u64().unwrap();
     assert!((150..=300).contains(&kept));
-    assert_eq!(described["loco"]["usable_sites"], used);
+    assert_eq!(described["loco"]["usable_sites"], Value::Null);
 
     // The prediction is from the whole genome for a part of it, too.
     let args = [&fewer[..], &["--contig", "chr2"]].concat();
@@ -598,6 +598,10 @@ fn loco_needs_people_and_chromosomes() {
         (
             vec!["--phenotypes", &level, "--loco", "--loco-sites", "1"],
             "at least two autosomes",
+        ),
+        (
+            vec!["--phenotypes", &level, "--loco", "--loco-memory", "0.001"],
+            "and it may use 0.00 GB",
         ),
         (vec!["--phenotypes", &level, "--loco-sites", "9"], "--loco"),
     ] {

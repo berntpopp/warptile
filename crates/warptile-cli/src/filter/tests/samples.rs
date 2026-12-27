@@ -2,6 +2,7 @@
 
 use super::*;
 use warptile_capsule::{CallReads, ReadCount, ReadShare};
+use warptile_catalog::AlleleTally;
 
 fn condition(text: &str) -> GenotypeCondition {
     let filter = compile(&format!("any(everyone, {text})"));
@@ -108,6 +109,7 @@ fn counts_decide_what_they_leave_open() {
             holds,
             with_locus,
             open: 0,
+            ..SampleCount::default()
         }]
     };
     let site = Site::new();
@@ -300,6 +302,7 @@ fn open_samples_leave_a_count_open_only_if_they_can_change_it() {
             holds,
             with_locus: 10,
             open,
+            ..SampleCount::default()
         }]
     };
     let site = Site::new();
@@ -398,4 +401,92 @@ fn stores_with_witnesses_only_refuse_the_reads_of_carriers() {
         let message = compile_with(&text, &schema).unwrap_err().to_string();
         assert!(message.contains("locus-bcf"), "{text}: {message}");
     }
+}
+
+#[test]
+fn numbers_of_a_group() {
+    let count = |holds, alleles| {
+        [SampleCount {
+            holds,
+            with_locus: 10,
+            open: 0,
+            alleles,
+        }]
+    };
+    let some = AlleleTally {
+        ac: 5,
+        an: 16,
+        hwe: [4, 3, 1],
+    };
+    let none = AlleleTally::default();
+    let site = Site::new();
+    for (text, holds, alleles, expected) in [
+        ("ac(cases) == 5", 8, some, Outcomes::TRUE),
+        ("an(cases) == 16", 8, some, Outcomes::TRUE),
+        ("af(cases) == 0.3125", 8, some, Outcomes::TRUE),
+        ("af(cases, srs-wgs) < 0.3", 8, some, Outcomes::FALSE),
+        ("callrate(cases) == 0.8", 8, some, Outcomes::TRUE),
+        ("hwe(cases) > 0.743", 8, some, Outcomes::TRUE),
+        ("hwe(cases) < 0.744", 8, some, Outcomes::TRUE),
+        ("ac(cases) == 0", 0, none, Outcomes::TRUE),
+        ("af(cases) == 0", 0, none, Outcomes::UNKNOWN),
+        ("hwe(cases) >= 0", 0, none, Outcomes::UNKNOWN),
+        ("not callrate(cases) > 0", 0, none, Outcomes::TRUE),
+    ] {
+        let filter = compile(text);
+        assert_eq!(filter.evaluate(&site, None, None), Outcomes::ANY, "{text}");
+        let counts = count(holds, alleles);
+        assert_eq!(
+            filter.evaluate(&site, None, Some(&counts)),
+            expected,
+            "{text}"
+        );
+    }
+    // One test gives all numbers of a group.
+    let filter = compile("af(cases) < 1 and callrate(cases) > 0 and count(cases, called) > 1");
+    assert_eq!(filter.sample_tests().len(), 1);
+    assert!(filter.sample_tests()[0].alleles);
+}
+
+/// Whatever genotypes the samples outside of a group have, the bounds must admit the truth.
+#[test]
+fn counts_of_all_samples_bound_those_of_a_group() {
+    let mut decided = 0;
+    for text in [
+        "af(everyone) >= 0.2",
+        "af(everyone) < 0.5",
+        "af(everyone) == 0.25",
+        "ac(everyone) >= 3",
+        "an(everyone) != 4",
+        "not (an(everyone) <= 6)",
+    ] {
+        let filter = compile(text);
+        for (excluded, an) in (0..4_u64).flat_map(|e| (0..9_u64).map(move |an| (e, an))) {
+            for ac in 0..=an {
+                let mut site = Site::new();
+                site.bounds = Some(AlleleBounds::without(excluded, ac, an));
+                let possible = filter.evaluate(&site, None, None);
+                decided += u32::from(possible.is_decided());
+                // The others have at most two alleles each.
+                for (other_an, other_ac) in
+                    (0..=an.min(2 * excluded)).flat_map(|n| (0..=n).map(move |a| (n, a)))
+                {
+                    if other_ac > ac || ac - other_ac > an - other_an {
+                        continue;
+                    }
+                    let counts = [SampleCount {
+                        alleles: AlleleTally {
+                            ac: u32::try_from(ac - other_ac).unwrap(),
+                            an: u32::try_from(an - other_an).unwrap(),
+                            hwe: [0; 3],
+                        },
+                        ..SampleCount::default()
+                    }];
+                    let truth = filter.evaluate(&site, None, Some(&counts));
+                    assert!(possible.contains(truth), "{text} {excluded} {ac}/{an}");
+                }
+            }
+        }
+    }
+    assert!(decided > 300, "{decided}");
 }

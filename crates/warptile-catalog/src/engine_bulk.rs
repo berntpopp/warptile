@@ -23,8 +23,6 @@ pub use self::stream::BulkWindowIngestSession;
 pub use self::types::{BulkCallsetMeta, BulkCapsulePayload, BulkIngestReport};
 
 use bytes::Bytes;
-use object_store::ObjectStore;
-use tokio::task::JoinSet;
 use warptile_core::wire::{MAGIC_WARP_V1, MAGIC_WARPENC_V1};
 use warptile_core::{
     AlleleUid, CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, PartitionKind, SexKaryotype,
@@ -32,42 +30,20 @@ use warptile_core::{
 };
 
 use crate::blob_pack::CapsuleLocation;
-use crate::compactor::{
-    StripeCompactionResult, aux_needed_for_an, compact_stripe_from_window_facts,
-};
+use crate::compactor::{StripeCompactionResult, compact_stripe_from_window_facts};
 use crate::deletion_vectors::StripeMvccVector;
-use crate::engine::{DATA_PREFIX, WarptileEngine};
+use crate::engine::WarptileEngine;
 use crate::engine_commit::{BulkRegistration, StagedStripeCompaction};
 use crate::facts::{Fact, apply_wal, derive_callset_facts};
-use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
+use crate::frame::len_u64;
 use crate::hidden_slots::HiddenSlots;
-use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
+use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::{CallsetStatus, CallsetSubmission, PlaneEntry};
-use crate::tile_codec::{
-    EncodedStripeTile, TileAuxData, classify_live_planes, extract_facts_from_tile_view,
-    fresh_wtl_object_key,
-};
+use crate::tile_codec::{EncodedStripeTile, classify_live_planes, extract_facts_from_tile_view};
+use crate::tile_writer::{TileFiles, TileWriter};
 
-/// Maximum concurrent `.wtl` / `.wtl.col` uploads during bulk compaction.
-const MAX_CONCURRENT_TILE_UPLOADS: usize = 16;
-
-struct TileUploadTask {
-    stripe_idx: usize,
-    window: WindowId,
-    state_ref: StripeStateRef,
-    wtl_bytes: Bytes,
-    aux_col_bytes: Option<Vec<u8>>,
-    aux_data: Option<TileAuxData>,
-}
-
-struct TileUploadResult {
-    stripe_idx: usize,
-    window: WindowId,
-    state_ref: StripeStateRef,
-    wtl_bytes: Bytes,
-    aux_data: Option<TileAuxData>,
-}
+type TileUploadTask = (WindowId, EncodedStripeTile);
 
 type StripeBaseState = (
     BTreeMap<WindowId, BTreeMap<Fact, i64>>,
@@ -141,9 +117,8 @@ impl WarptileEngine {
         // Step D: Concurrent .wtl + .wtl.col upload & single atomic CAS manifest commit.
         let t_upload = Instant::now();
         let compacted_stripes = compacted_results.len();
-        let (staged_batch, upload_tasks) = prepare_tile_upload_tasks(compacted_results)?;
-        let uploaded = upload_tiles_concurrent(&self.store, upload_tasks).await?;
-        let staged_batch = self.finish_uploaded_tiles(staged_batch, uploaded)?;
+        let (mut staged_batch, upload_tasks) = prepare_tile_upload_tasks(compacted_results);
+        upload_tiles(self, &mut staged_batch, upload_tasks).await?;
 
         let registration = BulkRegistration {
             sealed_packs,
@@ -200,7 +175,7 @@ impl WarptileEngine {
     ) -> Result<BulkIngestReport, CoreError> {
         let mut session = self.begin_bulk_window_ingest(callsets_meta, karyotype)?;
         for chunk in window_chunks {
-            let _ = session.compact_and_upload_window_chunk(self, chunk).await?;
+            let _ = session.start_window_chunk(self, chunk).await?;
         }
         session.finish_with_capsules(self, capsules).await
     }
@@ -359,29 +334,6 @@ impl WarptileEngine {
         }
         Ok((base_facts, prev_planes))
     }
-
-    fn finish_uploaded_tiles(
-        &self,
-        mut staged: Vec<StagedStripeCompaction>,
-        uploaded: Vec<TileUploadResult>,
-    ) -> Result<Vec<StagedStripeCompaction>, CoreError> {
-        let mut by_stripe: Vec<BTreeMap<WindowId, StripeStateRef>> =
-            vec![BTreeMap::new(); staged.len()];
-        for item in uploaded {
-            self.tile_cache.put_encoded_tile(
-                item.state_ref.object_key.clone(),
-                item.wtl_bytes,
-                item.aux_data,
-            )?;
-            if let Some(slot) = by_stripe.get_mut(item.stripe_idx) {
-                slot.insert(item.window, item.state_ref);
-            }
-        }
-        for (comp, tiles_map) in staged.iter_mut().zip(by_stripe) {
-            comp.uploaded_tiles = tiles_map.into_iter().collect();
-        }
-        Ok(staged)
-    }
 }
 
 fn build_locus_only_descriptors(submissions: &[CallsetSubmission]) -> Vec<CallsetDescriptor> {
@@ -505,131 +457,54 @@ fn derive_stripe_window_facts_parallel(
         )
 }
 
-fn build_tile_state_ref(
-    window: WindowId,
-    stripe: SubjectStripeId,
-    generation: u64,
-    folded_lsn: u64,
-    encoded: &EncodedStripeTile,
-) -> Result<StripeStateRef, CoreError> {
-    let object_key = fresh_wtl_object_key(DATA_PREFIX, window, stripe, generation)?;
-    let byte_len = len_u64(encoded.wtl_bytes.len(), ".wtl Super-Tile length")?;
-    let aux_needed_for_an = Some(aux_needed_for_an(encoded));
-    let aux_column_key = if encoded.aux_col_bytes.is_some() {
-        let uid = fresh_object_uid()?;
-        Some(format!(
-            "{DATA_PREFIX}/tiles/c{:05}_w{:010}_g{:010}/s{:010}_gen{generation:010}_{uid}.wtl.col",
-            window.contig.0,
-            window.window_idx,
-            stripe.stripe_group(),
-            stripe.0,
-        ))
-    } else {
-        None
-    };
-    Ok(StripeStateRef {
-        stripe,
-        object_key,
-        aux_column_key,
-        generation,
-        folded_lsn,
-        byte_len,
-        aux_needed_for_an,
-        window_summary: None,
-        parts: Vec::new(),
-    })
-}
-
 fn prepare_tile_upload_tasks(
     compacted_results: Vec<(StripeCompactionResult, u64)>,
-) -> Result<(Vec<StagedStripeCompaction>, Vec<TileUploadTask>), CoreError> {
-    let mut staged = Vec::with_capacity(compacted_results.len());
-    let mut tasks = Vec::new();
-
-    for (stripe_idx, (res, folded_lsn)) in compacted_results.into_iter().enumerate() {
-        let stripe = res.stripe;
-        let generation = res.generation;
-        staged.push(StagedStripeCompaction {
-            stripe,
-            generation,
+) -> (Vec<StagedStripeCompaction>, Vec<Vec<TileUploadTask>>) {
+    let results = compacted_results.into_iter().map(|(res, folded_lsn)| {
+        let staged = StagedStripeCompaction {
+            stripe: res.stripe,
+            generation: res.generation,
             folded_lsn,
             purged_vector: res.vector,
             uploaded_tiles: Vec::new(),
             removed_windows: res.removed_windows,
-        });
-        for (window, encoded) in res.tiles {
-            let state_ref = build_tile_state_ref(window, stripe, generation, folded_lsn, &encoded)?;
-            tasks.push(TileUploadTask {
-                stripe_idx,
-                window,
-                state_ref,
-                wtl_bytes: Bytes::from(encoded.wtl_bytes),
-                aux_col_bytes: encoded.aux_col_bytes,
-                aux_data: encoded.aux_data,
-            });
-        }
-    }
-    Ok((staged, tasks))
+            summaries: Vec::new(),
+        };
+        (staged, res.tiles.into_iter().collect())
+    });
+    results.unzip()
 }
 
-async fn upload_tiles_concurrent(
-    store: &Arc<dyn ObjectStore>,
-    tasks: Vec<TileUploadTask>,
-) -> Result<Vec<TileUploadResult>, CoreError> {
-    let mut results = Vec::with_capacity(tasks.len());
-    let mut join_set: JoinSet<Result<TileUploadResult, CoreError>> = JoinSet::new();
-
-    for task in tasks {
-        while join_set.len() >= MAX_CONCURRENT_TILE_UPLOADS {
-            collect_one_upload(&mut join_set, &mut results).await?;
-        }
-        let store_ref = Arc::clone(store);
-        join_set.spawn(async move {
-            put_create_bytes(
-                &store_ref,
-                &task.state_ref.object_key,
-                task.wtl_bytes.clone(),
-            )
-            .await?;
-            if let (Some(k), Some(b)) = (&task.state_ref.aux_column_key, task.aux_col_bytes) {
-                put_create_bytes(&store_ref, k, b).await?;
-            }
-            Ok(TileUploadResult {
-                stripe_idx: task.stripe_idx,
-                window: task.window,
-                state_ref: task.state_ref,
-                wtl_bytes: task.wtl_bytes,
-                aux_data: task.aux_data,
-            })
-        });
-    }
-    while !join_set.is_empty() {
-        collect_one_upload(&mut join_set, &mut results).await?;
-    }
-    Ok(results)
-}
-
-async fn collect_one_upload<T: 'static>(
-    join_set: &mut JoinSet<Result<T, CoreError>>,
-    results: &mut Vec<T>,
+/// Stores the tiles of each of `staged` and notes where they are.
+async fn upload_tiles(
+    engine: &WarptileEngine,
+    staged: &mut [StagedStripeCompaction],
+    tasks: Vec<Vec<TileUploadTask>>,
 ) -> Result<(), CoreError> {
-    let Some(joined) = join_set.join_next().await else {
-        return Ok(());
-    };
-    match joined {
-        Ok(Ok(res)) => {
-            results.push(res);
-            Ok(())
+    let (store, limits) = engine.packing();
+    for (staged, mut tasks) in staged.iter_mut().zip(tasks) {
+        tasks.sort_unstable_by_key(|(window, _)| *window);
+        let tiles = (staged.stripe, staged.generation, staged.folded_lsn);
+        let mut writer = TileWriter::new(store, tiles, limits)?;
+        for (window, mut tile) in tasks {
+            let kept = (
+                Bytes::from(std::mem::take(&mut tile.wtl_bytes)),
+                tile.aux_data.take(),
+            );
+            let files = TileFiles {
+                wtl: &kept.0.clone(),
+                ..tile.files()
+            };
+            writer.add(&files, (window, kept)).await?;
         }
-        Ok(Err(err)) => {
-            join_set.abort_all();
-            Err(err)
+        for (state, (window, (wtl, aux))) in writer.finish().await? {
+            let key = state.object_key.clone();
+            engine.tile_cache.put_encoded_tile(&key, wtl, aux)?;
+            staged.uploaded_tiles.push((window, state));
         }
-        Err(join_err) => {
-            join_set.abort_all();
-            Err(CoreError::Storage(format!(
-                "super-tile upload task failed: {join_err}"
-            )))
-        }
+        staged
+            .uploaded_tiles
+            .sort_unstable_by_key(|(window, _)| *window);
     }
+    Ok(())
 }

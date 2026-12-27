@@ -9,14 +9,14 @@ use std::sync::{Mutex, PoisonError};
 
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::allele_list_digest;
-use warptile_core::{AlleleUid, ContigId, CoreError, WindowId};
+use warptile_core::{AlleleUid, CoreError, WindowId};
 use warptile_io::CohortVariantSite;
 
 use super::{ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE, StoreMeta, read_text};
 use crate::store_meta_bin::{
     decode_alleles_wmeta, extract_cohort_site, record_is_indexable, sort_and_dedup_sites,
 };
-use crate::store_sites::{self, RegionSites, SiteFile, sites_of};
+use crate::store_sites::{self, RegionSites, SiteBlock, SiteFile, sites_of};
 
 /// The sites on disk and what changes in them.
 #[derive(Debug, Clone, Default)]
@@ -41,15 +41,24 @@ pub struct WindowAlleles<'a> {
 }
 
 impl WindowAlleles<'_> {
-    fn block(
-        file: &Mutex<SiteFile>,
-        window: WindowId,
-    ) -> Result<Option<store_sites::SiteBlock>, CoreError> {
+    fn block(file: &Mutex<SiteFile>, window: WindowId) -> Result<Option<SiteBlock>, CoreError> {
         let block = {
             let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
             file.window(window)?
         };
         block.map(|(bytes, entry)| bytes.unpack(&entry)).transpose()
+    }
+
+    /// The sites of `window` with their alleles.
+    ///
+    /// # Errors
+    /// Same as [`Self::of`].
+    pub fn labels_of(&self, window: WindowId) -> Result<SiteBlock, CoreError> {
+        let block = match &self.file {
+            Some(file) => Self::block(file, window)?,
+            None => None,
+        };
+        block.map_or_else(|| SiteBlock::from_sites(sites_of(self.loaded, window)), Ok)
     }
 
     /// Alleles of `window`, by position and identifier.
@@ -300,22 +309,6 @@ impl StoreMeta {
             loaded: &self.index.sites,
             file: file.map(Mutex::new),
         })
-    }
-
-    /// Returns all sites anchored at `(contig, pos_0based)` in `O(log M)` time.
-    ///
-    /// # Errors
-    /// Same as [`Self::sorted_sites`].
-    pub fn sites_at(
-        &self,
-        contig: ContigId,
-        pos_0based: u32,
-    ) -> Result<&[CohortVariantSite], CoreError> {
-        let sites = self.sorted_sites()?;
-        let place = (contig, pos_0based);
-        let lo = sites.partition_point(|s| (s.contig, s.pos_0based) < place);
-        let hi = sites.partition_point(|s| (s.contig, s.pos_0based) <= place);
-        Ok(sites.get(lo..hi).unwrap_or_default())
     }
 
     /// Notes that the command only adds callsets. The summary of a window whose alleles stay the same

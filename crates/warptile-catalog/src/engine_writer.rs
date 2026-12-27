@@ -212,7 +212,7 @@ impl WarptileEngine {
 
     async fn persist_wal_segment(&mut self) -> Result<(), CoreError> {
         self.ensure_writer().await?;
-        self.partitions.callsets.ensure_read()?;
+        self.partitions.ensure_read()?;
         if let Some(guard) = &self.guard {
             guard.before_log().await?;
         }
@@ -254,8 +254,7 @@ impl WarptileEngine {
         if active.is_empty() {
             self.flush().await?;
         } else {
-            self.compact_stripes_batch(&active, crate::CompactionOptions { force: true })
-                .await?;
+            self.fold_log(&active).await?;
         }
         Ok(())
     }

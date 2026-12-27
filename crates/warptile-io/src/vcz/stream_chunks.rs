@@ -175,7 +175,7 @@ pub(super) fn write_genotype_chunk(
     n_samples: usize,
     ploidy: usize,
     chunk_bytes: usize,
-    buf_gt: &[u8],
+    buf_gt: &[i8],
     options: &VczExportOptions,
 ) -> Result<u64, CoreError> {
     let c1 = options.chunk_samples;
@@ -195,7 +195,7 @@ pub(super) fn write_genotype_chunk(
             buf_gt.get(src_start..src_start.saturating_add(copy_len)),
             raw.get_mut(dst_start..dst_start.saturating_add(copy_len)),
         ) {
-            dst.copy_from_slice(src);
+            { dst.iter_mut().zip(src) }.for_each(|(d, s)| *d = s.cast_unsigned());
         }
     }
     write_chunk_file(
@@ -217,7 +217,7 @@ pub(super) fn write_phased_chunk(
     cs: usize,
     n_samples: usize,
     chunk_bytes: usize,
-    buf_phased: &[u8],
+    buf_phased: &[bool],
     options: &VczExportOptions,
 ) -> Result<u64, CoreError> {
     let c1 = options.chunk_samples;
@@ -232,7 +232,7 @@ pub(super) fn write_phased_chunk(
             buf_phased.get(src_start..src_start.saturating_add(s_take)),
             raw.get_mut(dst_start..dst_start.saturating_add(s_take)),
         ) {
-            dst.copy_from_slice(src);
+            { dst.iter_mut().zip(src) }.for_each(|(d, s)| *d = u8::from(*s));
         }
     }
     write_chunk_file(

@@ -14,6 +14,7 @@ use warptile_core::CoreError;
 use warptile_stripe::{AlleleAnnotationTable, SuperTileView, TileView};
 
 use crate::manifest::{AnnotationTableRef, StripeStateRef};
+use crate::packed::data_id;
 use crate::tile_assembled::unite_aux;
 use crate::tile_codec::TileAuxData;
 use crate::tile_fetch::Fetcher;
@@ -23,6 +24,8 @@ use crate::tile_range_cache::{CachedSectionMeta, CachedTilePrefix};
 pub const DEFAULT_TILE_CACHE_CAPACITY: usize = 256;
 /// Default byte bound of the cached `.wtl` tiles, and separately of the decoded sidecars.
 pub const DEFAULT_TILE_CACHE_MAX_BYTES: usize = 1 << 30;
+/// Blocks read ahead get one part in this many of the byte bound.
+const READ_AHEAD_SHARE: usize = 8;
 
 /// Cached zero-copy `.wtl` view plus its optional decoded `.wtl.col` fidelity sidecar.
 #[derive(Debug, Clone)]
@@ -164,11 +167,14 @@ impl LruSuperTileCache {
         self
     }
 
-    /// Bounds the cached `.wtl` tiles, and separately their decoded sidecars, to `max_bytes`.
+    /// Bounds the cached `.wtl` tiles together with the blocks read ahead, and separately their
+    /// decoded sidecars, to `max_bytes`.
     #[must_use]
-    pub fn with_max_bytes(self, max_bytes: usize) -> Self {
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        let ahead = max_bytes / READ_AHEAD_SHARE;
+        self.fetcher.ahead.max_bytes = u64::try_from(ahead).unwrap_or(u64::MAX);
         if let Ok(mut g) = self.tiles.lock() {
-            g.max_bytes = max_bytes;
+            g.max_bytes = max_bytes.saturating_sub(ahead);
         }
         if let Ok(mut g) = self.aux_cache.lock() {
             g.max_bytes = max_bytes;
@@ -207,6 +213,12 @@ impl LruSuperTileCache {
             self.range_requests.load(Ordering::Relaxed),
             self.range_bytes_fetched.load(Ordering::Relaxed),
         )
+    }
+
+    /// Requests to the object store for tiles, sidecars, summaries and annotation tables since open.
+    #[must_use]
+    pub fn store_requests(&self) -> u64 {
+        self.fetcher.requests()
     }
 
     /// Returns a full cached `.wtl` view if already resident in RAM without issuing any I/O.
@@ -263,6 +275,7 @@ impl LruSuperTileCache {
 
     /// Invalidates all cached full-tile, auxiliary, prefix, and section metadata for `object_key`.
     pub fn invalidate(&self, object_key: &str) {
+        let object_key = data_id(object_key);
         if let Ok(mut g) = self.tiles.lock() {
             g.remove(object_key);
         }
@@ -285,11 +298,12 @@ impl LruSuperTileCache {
     /// Returns `.wtl` header/CRC verification errors.
     pub fn put_encoded_tile(
         &self,
-        object_key: String,
+        object_key: &str,
         wtl_bytes: Bytes,
         aux: Option<TileAuxData>,
     ) -> Result<CachedSuperTile, CoreError> {
         let view = TileView::from(SuperTileView::open(wtl_bytes)?);
+        let object_key = data_id(object_key).to_owned();
         let aux_arc = aux.map(Arc::new);
         self.cache_view(object_key.clone(), &view);
         if let Some(a) = &aux_arc

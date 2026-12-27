@@ -9,38 +9,20 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde_json::json;
 use warptile_catalog::{
-    GeneAllele, GenePlan, GeneTest, GeneTestOptions, TraitKind, WarptileEngine,
-    allele_linear_locus, cauchy_combination,
+    GeneAllele, GenePlan, GeneTest, GeneTestOptions, TraitKind, WarptileEngine, cauchy_combination,
 };
 use warptile_core::{AlleleUid, CoreError, ModalitySlot, WindowId};
 
-use crate::annotation_layer::{AnnotationLayer, LayerWindow};
 use crate::args_analytics::GeneTestArgs;
-use crate::cmd_analytics::{finish, set};
+use crate::cmd_analytics::{finish, region};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
-use crate::gene_masks::{Mask, RareIn};
+use crate::gene_alleles::TestedAlleles;
+use crate::gene_sets::{Pick, Sets, batch_size};
 use crate::output::OutputFile;
-use crate::selection::{SelectedAlleles, Selection as AlleleFilter};
-use crate::store_meta_v2::materialize_site;
+use crate::selection::{describe_rejected, reject_genotypes};
 use crate::traits::Traits;
-
-const DEFAULT_MASKS: [&str; 2] = ["high=HIGH", "high_moderate=HIGH,MODERATE"];
-/// Name of the only mask if there is just an expression.
-const WHERE_MASK: &str = "where";
-/// One bit per mask.
-const MAX_MASKS: usize = 64;
-/// Windows whose annotation or genotypes are read together, per worker thread.
-const WINDOWS_PER_THREAD: usize = 16;
-
-/// An allele that passes a mask.
-struct Pick {
-    /// Index in the annotation.
-    gene: u32,
-    uid: AlleleUid,
-    masks: u64,
-}
 
 /// Genotypes read so far of a gene.
 #[derive(Default)]
@@ -59,33 +41,16 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
-    let mut layer = AnnotationLayer::require(&meta.annotations_dir(), &args.annotation)?;
-    let filter = AlleleFilter::new(&args.filter, &engine, &mut meta, Some(&layer.header))?;
-    let selected = filter.map(|f| SelectedAlleles::of(&f, Some(&mut layer), &engine, &mut meta));
-    let selected = selected.transpose()?;
-    let masks = masks(args, &layer)?;
-    let rare_in = args.rare_in.iter();
-    let rare_in = rare_in.map(|text| RareIn::parse(text, &layer.header));
-    let selection = Selection {
-        masks: &masks,
-        selected: selected.as_ref(),
-        rare_in: rare_in.collect::<Result<_, _>>()?,
-        genes: selected_genes(&layer, &args.genes)?,
-    };
-    let contig = match &args.contig {
-        Some(name) => Some(
-            meta.contigs
-                .id_of(name)
-                .ok_or_else(|| CoreError::NotFound(format!("contig {name}")))?,
-        ),
-        None => None,
-    };
-    let mut windows: Vec<WindowId> = layer.windows().map(|(id, _)| id).collect();
-    windows.retain(|id| contig.is_none_or(|c| c == id.contig));
-    let picks = selection.pick(&mut layer, &windows)?;
-
     let modality = args.modality.map(ModalitySlot::from);
-    let mut traits = Traits::load(&args.traits, &engine, &mut meta, modality)?;
+    let groups = &args.filter.group;
+    let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
+    let region = region((&args.contig, None, None), &meta)?;
+    if let Some(text) = &args.traits.genotypes {
+        reject_genotypes(text, &args.filter, region, &mut engine, &mut meta)?;
+    }
+    let tested = traits.tested(&args.traits, modality);
+    let alleles = TestedAlleles::find(args, region, &tested, &engine, &mut meta)?;
+    let names: Vec<&str> = alleles.masks.iter().map(String::as_str).collect();
     let kind = if args.traits.case_control {
         TraitKind::CaseControl
     } else {
@@ -103,8 +68,8 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     }
 
     let table = Table {
-        layer: &layer,
-        masks: &masks,
+        sets: alleles.sets()?,
+        masks: &names,
         max_af: &args.max_af,
         traits: &traits.names,
         case_control: args.traits.case_control,
@@ -118,55 +83,26 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     };
     write(table.header())?;
     let name = |id: WindowId| meta.contigs.name_or_fallback(id.contig);
-    let genes = table.run(&engine, &picks, name, &mut write)?;
+    let tested_sets = table.run(&engine, &alleles.picks, name, &mut write)?;
     file.commit()?;
 
+    let kind = if args.regions.is_some() {
+        "regions"
+    } else {
+        "genes"
+    };
     let mut result = json!({
-        "genes": genes,
-        "annotation": args.annotation,
-        "masks": masks.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
-        "alleles_in_masks": picks.iter().map(|(_, p)| p.len()).sum::<usize>(),
+        kind: tested_sets,
+        "masks": names,
+        "alleles_in_masks": alleles.picks.iter().map(|(_, p)| p.len()).sum::<usize>(),
         "options": options,
         "out": args.out.display().to_string(),
     });
+    describe_rejected(&mut result, &engine);
     traits.describe(&mut result);
-    if let Some(selected) = &selected {
-        let is_here = |uid: &&AlleleUid| {
-            let locus = allele_linear_locus(uid);
-            contig.is_none() || locus.map(|(contig, _, _)| contig) == contig
-        };
-        selected.describe(&mut result, selected.alleles().filter(is_here));
-    }
-    set(
-        &mut result,
-        "annotation_origin",
-        layer.header.origin.clone(),
-    );
+    alleles.describe(&mut result, region);
     state_basis(&engine, &mut result);
     Ok(finish(result, started, engine.range_fetch_stats()))
-}
-
-/// The masks to test. Without any, those by impact, or one with everything that `--where` selects.
-fn masks(args: &GeneTestArgs, layer: &AnnotationLayer) -> Result<Vec<Mask>, CoreError> {
-    let masks = if args.masks.is_empty() && args.filter.expression.is_some() {
-        Vec::new()
-    } else if args.masks.is_empty() {
-        DEFAULT_MASKS.map(str::to_owned).to_vec()
-    } else {
-        args.masks.clone()
-    };
-    let parse = |text: &String| Mask::parse(text, &layer.header);
-    let mut masks: Vec<Mask> = masks.iter().map(parse).collect::<Result<_, _>>()?;
-    if masks.is_empty() {
-        masks.push(Mask::everything(WHERE_MASK));
-    }
-    let names: BTreeSet<&str> = masks.iter().map(|m| m.name.as_str()).collect();
-    if masks.len() > MAX_MASKS || names.len() < masks.len() {
-        return Err(CoreError::Codec(format!(
-            "at most {MAX_MASKS} masks with different names are possible"
-        )));
-    }
-    Ok(masks)
 }
 
 fn options(args: &GeneTestArgs) -> Result<GeneTestOptions, CoreError> {
@@ -196,112 +132,9 @@ fn options(args: &GeneTestArgs) -> Result<GeneTestOptions, CoreError> {
     })
 }
 
-/// Indices of the genes with these symbols or identifiers; `None` for all.
-fn selected_genes(
-    layer: &AnnotationLayer,
-    wanted: &[String],
-) -> Result<Option<BTreeSet<u32>>, CoreError> {
-    if wanted.is_empty() {
-        return Ok(None);
-    }
-    let mut out = BTreeSet::new();
-    for name in wanted {
-        let genes = (0_u32..).zip(&layer.header.genes);
-        let same = genes.filter(|(_, g)| g.symbol == *name || g.id == *name);
-        let before = out.len();
-        out.extend(same.map(|(i, _)| i));
-        if out.len() == before {
-            return Err(CoreError::NotFound(format!(
-                "gene {name:?} in the annotation"
-            )));
-        }
-    }
-    Ok(Some(out))
-}
-
-struct Selection<'a> {
-    masks: &'a [Mask],
-    selected: Option<&'a SelectedAlleles>,
-    rare_in: Vec<RareIn>,
-    genes: Option<BTreeSet<u32>>,
-}
-
-impl Selection<'_> {
-    /// Alleles that pass a mask, by window.
-    fn pick(
-        &self,
-        layer: &mut AnnotationLayer,
-        windows: &[WindowId],
-    ) -> Result<Vec<(WindowId, Vec<Pick>)>, CoreError> {
-        let mut out = Vec::new();
-        for ids in windows.chunks(batch_size()) {
-            let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
-                continue;
-            };
-            let loaded = layer.load(first, last)?;
-            let picked = loaded
-                .par_iter()
-                .map(|(id, window)| Ok((*id, self.pick_in(layer, window)?)))
-                .collect::<Result<Vec<_>, CoreError>>()?;
-            out.extend(picked.into_iter().filter(|(_, picks)| !picks.is_empty()));
-        }
-        Ok(out)
-    }
-
-    fn pick_in(
-        &self,
-        layer: &AnnotationLayer,
-        window: &LayerWindow,
-    ) -> Result<Vec<Pick>, CoreError> {
-        let mut out = Vec::new();
-        let labels = window.sites.labels()?;
-        for (site, (label, row)) in labels.iter().zip(&window.rows).enumerate() {
-            let mut uid = None;
-            for (position, entry) in row.iter().flatten().enumerate() {
-                let wanted = self.genes.as_ref().is_none_or(|g| g.contains(&entry.gene));
-                let (Some(gene), Some(effect)) = layer.header.resolve(*entry) else {
-                    continue;
-                };
-                if !wanted || gene.symbol.is_empty() {
-                    continue;
-                }
-                let value = |field| window.number(field, site, Some(position));
-                let masks = self.masks.iter().zip(0_u32..);
-                let masks = masks.filter(|(mask, _)| mask.admits(effect, value));
-                let masks = masks.fold(0_u64, |bits, (_, i)| bits | 1_u64 << i);
-                if masks == 0 || !self.rare_in.iter().all(|r| r.admits(value)) {
-                    continue;
-                }
-                let uid = match uid {
-                    Some(uid) => uid,
-                    None => *uid.insert(materialize_site(label)?.allele_uid),
-                };
-                if self
-                    .selected
-                    .is_some_and(|s| !s.holds_for(&uid, entry.gene))
-                {
-                    continue;
-                }
-                out.push(Pick {
-                    gene: entry.gene,
-                    uid,
-                    masks,
-                });
-            }
-        }
-        Ok(out)
-    }
-}
-
-fn batch_size() -> usize {
-    rayon::current_num_threads()
-        .saturating_mul(WINDOWS_PER_THREAD)
-        .max(1)
-}
-
 struct Table<'a> {
-    layer: &'a AnnotationLayer,
-    masks: &'a [Mask],
+    sets: Sets<'a>,
+    masks: &'a [&'a str],
     max_af: &'a [f64],
     traits: &'a [String],
     case_control: bool,
@@ -334,7 +167,7 @@ impl Table<'_> {
         let mut last_window = HashMap::new();
         for (id, picks) in picks {
             for pick in picks {
-                last_window.insert((id.contig, pick.gene), *id);
+                last_window.insert((id.contig, pick.set), *id);
             }
         }
         let highest = self.max_af.iter().copied().fold(0.0, f64::max);
@@ -352,7 +185,7 @@ impl Table<'_> {
                 .collect::<Result<Vec<_>, CoreError>>()?;
             for ((id, picks), alleles) in picks.iter().zip(read) {
                 for pick in picks {
-                    let gene = unfinished.entry((id.contig, pick.gene)).or_default();
+                    let gene = unfinished.entry((id.contig, pick.set)).or_default();
                     if let Some(allele) = alleles.get(&pick.uid) {
                         gene.alleles.push((Arc::clone(allele), pick.masks));
                     }
@@ -391,15 +224,14 @@ impl Table<'_> {
         let (Some((first, _)), Some((last, _))) = (alleles.first(), alleles.last()) else {
             return text;
         };
-        let Some(name) = self.layer.header.gene(gene) else {
+        let Some((name, id)) = self.sets.name(gene) else {
             return text;
         };
-        let id = if name.id.is_empty() { "." } else { &name.id };
         let place = format!(
             "{contig}\t{}\t{}\t{}\t{id}",
             u64::from(first.pos_0based).saturating_add(1),
             u64::from(last.pos_0based).saturating_add(1),
-            name.symbol,
+            name,
         );
         let mut sets = Vec::new();
         for (bit, mask) in (0_u32..).zip(self.masks) {
@@ -420,7 +252,7 @@ impl Table<'_> {
                     continue;
                 }
                 ps.extend(result.p.map(|p| (p, 1.0)));
-                let _ = write!(text, "{place}\t{}\t{max_af}\t{trait_name}", mask.name);
+                let _ = write!(text, "{place}\t{mask}\t{max_af}\t{trait_name}");
                 self.push_result(&mut text, result);
             }
             if sets.len() > 1 && !ps.is_empty() {

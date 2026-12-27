@@ -6,22 +6,21 @@ use std::io::{BufReader, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 
+use aws_lc_rs::digest::{Context, SHA256};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tracing::warn;
 use warptile_catalog::{allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos};
 use warptile_core::{ConsequenceClass, ConsequenceSet, CoreError, WindowId};
 use warptile_io::{decode_uid_hex, encode_uid_hex};
 
-use crate::annotation_input::{
-    AnnotatedAllele, AnnotationInput, InputOptions, Interner, read_annotations,
-};
+use crate::annotation_input::{AnnotatedAllele, AnnotationInput, InputOptions, Interner};
 use crate::annotation_layer::{
     AnnotationLayer, Effect, GeneEffect, LayerHeader, LayerWindow, find_site, share_texts,
     write_layer,
 };
 use crate::annotation_numbers::NumberDraft;
+use crate::annotation_read::read_annotations;
 use crate::annotation_source::{ImportPlan, file_entry, plan_refresh};
 use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
@@ -176,7 +175,8 @@ fn check_text_fields(plan: &ImportPlan) -> Result<(), CoreError> {
     })
 }
 
-/// SHA-256 of a file in hexadecimal form.
+/// SHA-256 of a file in hexadecimal form. Large imports wait for it, and without instructions of the
+/// processor for SHA `aws-lc` takes half the time of `sha2`.
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] on I/O errors.
@@ -184,7 +184,7 @@ pub fn sha256_of(path: &Path) -> Result<String, CoreError> {
     use std::fmt::Write as _;
     let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
     let mut reader = BufReader::new(File::open(path).map_err(io_err)?);
-    let mut hash = Sha256::new();
+    let mut hash = Context::new(&SHA256);
     let mut buffer = vec![0_u8; 1 << 20];
     loop {
         let len = reader.read(&mut buffer).map_err(io_err)?;
@@ -193,10 +193,14 @@ pub fn sha256_of(path: &Path) -> Result<String, CoreError> {
         }
         hash.update(buffer.get(..len).unwrap_or_default());
     }
-    Ok(hash.finalize().iter().fold(String::new(), |mut text, b| {
-        let _ = write!(text, "{b:02x}");
-        text
-    }))
+    Ok(hash
+        .finish()
+        .as_ref()
+        .iter()
+        .fold(String::new(), |mut text, b| {
+            let _ = write!(text, "{b:02x}");
+            text
+        }))
 }
 
 struct JoinTotals {
@@ -236,7 +240,7 @@ impl<'a> Join<'a> {
     /// Takes the alleles out of `input`. What it says about an allele is united with what earlier
     /// calls found, so the order of the input does not matter.
     fn add(&mut self, input: &mut AnnotationInput) -> Result<(), CoreError> {
-        let taken = std::mem::take(&mut input.windows).into_iter();
+        let taken = std::mem::take(&mut input.windows).into_par_iter();
         let taken = taken.filter(|(id, _)| self.known.binary_search(id).is_ok());
         let work: Vec<(WindowId, Vec<AnnotatedAllele>)> = taken.collect();
         for work in work.chunks(WINDOWS_PER_BATCH) {
@@ -297,6 +301,7 @@ impl<'a> Join<'a> {
                 }
             }
         }
+        work.into_par_iter().for_each(drop);
         Ok(())
     }
 

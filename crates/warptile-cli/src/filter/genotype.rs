@@ -2,8 +2,11 @@
 
 use warptile_capsule::CallReads;
 
+use super::check::compile_calls;
+use super::error::FilterError;
 use super::outcomes::Outcomes;
 use super::reads::{ReadCondition, ReadTest};
+use super::schema::{Schema, Sources};
 
 /// The only limits of `gq` that rounding does not move.
 pub(super) const GQ_LIMITS: [u8; 9] = [5, 10, 15, 20, 25, 30, 40, 50, 60];
@@ -107,6 +110,35 @@ impl Condition {
         ReadCondition::Known(known)
     }
 
+    /// Whether the condition can hold for some allele of a carrier's call, as far as the values of the
+    /// whole call tell: `gq`, `dp` and the coverage. Every other part, such as `hom` or `ab`, belongs to
+    /// one allele and can turn out either way.
+    fn of_call(&self) -> Self {
+        self.within(true)
+    }
+
+    /// Replaces the parts about one allele by what makes the condition as true as `possible`, or else as
+    /// false.
+    fn within(&self, possible: bool) -> Self {
+        let each = |parts: &[Self]| parts.iter().map(|part| part.within(possible)).collect();
+        match self {
+            Self::GqAtLeast(_) | Self::GqMissing | Self::DepthAtLeast(_) | Self::DepthMissing => {
+                self.clone()
+            }
+            Self::Reads(test) if test.is_of_call() => self.clone(),
+            Self::Class(classes)
+                if classes.contains(&Class::Het) == classes.contains(&Class::Hom) =>
+            {
+                self.clone()
+            }
+            Self::Not(part) => Self::Not(Box::new(part.within(!possible))),
+            Self::And(parts) => Self::And(each(parts)),
+            Self::Or(parts) => Self::Or(each(parts)),
+            Self::Class(_) | Self::Pass | Self::Reads(_) if possible => Self::And(Vec::new()),
+            Self::Class(_) | Self::Pass | Self::Reads(_) => Self::Or(Vec::new()),
+        }
+    }
+
     /// Whether any part is one of `depth`.
     pub fn asks_depth(&self) -> bool {
         match self {
@@ -184,6 +216,38 @@ pub struct GenotypeCondition {
     reads: Vec<ReadCondition>,
 }
 
+/// A condition that is asked only for alleles that a sample carries, and decides whether its call
+/// counts.
+#[derive(Debug, Clone)]
+pub struct CallCondition {
+    /// Whether the call counts for the allele.
+    pub own: GenotypeCondition,
+    /// Whether it counts for all other alleles of the position. Holds wherever `own` does.
+    pub of_call: GenotypeCondition,
+}
+
+impl CallCondition {
+    pub(super) fn new(condition: &Condition) -> Result<Self, Unusable> {
+        Ok(Self {
+            own: GenotypeCondition::new(condition)?,
+            of_call: GenotypeCondition::new(&condition.of_call())?,
+        })
+    }
+
+    /// Reads and checks a condition. `name` is how errors call it.
+    ///
+    /// # Errors
+    /// Returns [`FilterError`] with the place of whatever is malformed, unknown or not exact.
+    pub fn compile(
+        name: &str,
+        text: &str,
+        schema: &Schema<'_>,
+        sources: &Sources<'_>,
+    ) -> Result<Self, FilterError> {
+        compile_calls(name, text, schema, sources)
+    }
+}
+
 /// Why a condition cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unusable {
@@ -193,6 +257,22 @@ pub(super) enum Unusable {
 }
 
 impl GenotypeCondition {
+    /// Whether there is a genotype.
+    pub(super) fn called() -> Self {
+        let row = Row {
+            het: [Verdict::Holds; DETAILS],
+            hom: [Verdict::Holds; DETAILS],
+            noncarrier: Verdict::Holds,
+            nocall: false,
+        };
+        Self {
+            levels: Vec::new(),
+            no_depth: row,
+            rows: vec![row],
+            reads: Vec::new(),
+        }
+    }
+
     pub(super) fn new(condition: &Condition) -> Result<Self, Unusable> {
         let mut all = Vec::new();
         condition.collect_levels(&mut all);
@@ -359,6 +439,12 @@ impl GenotypeCondition {
         let verdict = self.verdict(genotype, depth);
         assert!(!matches!(verdict, Verdict::Open(_)), "depends on the reads");
         verdict == Verdict::Holds
+    }
+
+    /// Number of cases of [`Verdict::Open`].
+    pub fn open_cases(&self) -> u16 {
+        // There are at most `MAX_CASES`.
+        u16::try_from(self.reads.len()).unwrap_or(MAX_CASES)
     }
 
     /// Truth for a genotype with the verdict [`Verdict::Open`].

@@ -18,6 +18,10 @@ use crate::query_stripe::{ScanRequest, StripeScan};
 /// Fewest loci for which a thread gets its own cursors.
 const MIN_SEGMENT: usize = 8;
 
+/// Windows that are open at once at most if a batch lies in few of them. One thread decodes most of a
+/// window with many people, so the next ones are decoded beside it.
+const WINDOWS_AHEAD: usize = 4;
+
 /// One stripe scan moves forward through one window with one modality precedence.
 type ScanKey = (WindowId, [u8; 8]);
 
@@ -140,7 +144,10 @@ struct OpenWindow<'a> {
 pub struct GenotypeScanner<'a> {
     ctx: QueryContext<'a>,
     columns: &'a CohortColumns,
-    open: Option<OpenWindow<'a>>,
+    /// The last window read, and some after it.
+    open: Vec<OpenWindow<'a>>,
+    /// First locus of every window that will be read, in order.
+    expected: Vec<LocusQuery>,
     /// Whether windows are opened with exact qualities.
     quality: bool,
 }
@@ -160,9 +167,48 @@ impl<'a> GenotypeScanner<'a> {
         Self {
             ctx,
             columns,
-            open: None,
+            open: Vec::new(),
+            expected: Vec::new(),
             quality: false,
         }
+    }
+
+    /// Tells the loci that will be read, in their order, so that windows can be decoded ahead.
+    #[must_use]
+    pub fn expecting(mut self, loci: impl Iterator<Item = LocusQuery>) -> Self {
+        for locus in loci {
+            let last = self.expected.last();
+            if last.is_none_or(|last| scan_key(last) != scan_key(&locus)) {
+                self.expected.push(locus);
+            }
+        }
+        self
+    }
+
+    /// Opens the windows of `groups` together with those expected after them, unless a batch has
+    /// enough windows for all threads anyway.
+    fn open_ahead(&mut self, groups: &[&[IndexedLocus<'_>]]) -> Result<(), CoreError> {
+        let quality = self.quality;
+        self.open.retain(|open| open.quality == quality);
+        let ahead = WINDOWS_AHEAD.min(rayon::current_num_threads());
+        let firsts = groups.iter().filter_map(|group| Some(group.first()?.1));
+        let mut wanted: Vec<&LocusQuery> = firsts.collect();
+        let is_open = |q: &&LocusQuery| self.open.iter().any(|open| open.key == scan_key(q));
+        if wanted.len() >= ahead || wanted.iter().all(is_open) {
+            return Ok(());
+        }
+        let last = wanted.last().map(|q| scan_key(q));
+        let at = self.expected.iter().position(|q| Some(scan_key(q)) == last);
+        let later = at.map_or(self.expected.len(), |at| at.saturating_add(1));
+        wanted.extend(self.expected.iter().skip(later));
+        wanted.truncate(ahead);
+        wanted.retain(|q| !is_open(q));
+        let (ctx, columns) = (self.ctx, self.columns);
+        let opened = wanted.into_par_iter();
+        let opened = opened.map(|first| open_window(ctx, first, columns, quality));
+        let opened = opened.collect::<Result<Vec<_>, _>>()?;
+        self.open.extend(opened);
+        Ok(())
     }
 
     /// Resolves every column at each locus, returning one row of cells per locus. Each locus must
@@ -236,7 +282,8 @@ impl<'a> GenotypeScanner<'a> {
         // Batches may alternate between planes and cells.
         self.quality |= kind.quality;
         let quality = self.quality;
-        let kept = self.open.take();
+        self.open_ahead(&groups)?;
+        let kept = std::mem::take(&mut self.open);
         let (ctx, columns) = (self.ctx, self.columns);
         let last = groups.len().saturating_sub(1);
         let scanned = groups
@@ -247,18 +294,18 @@ impl<'a> GenotypeScanner<'a> {
                     return Ok((Vec::new(), None));
                 };
                 let opened;
-                let window = match &kept {
-                    Some(kept) if kept.key == scan_key(first) && kept.quality == quality => kept,
-                    _ => {
-                        opened = open_window(ctx, first, columns, quality)?;
-                        &opened
-                    }
+                let is_kept = kept.iter().find(|open| open.key == scan_key(first));
+                let window = if let Some(window) = is_kept {
+                    window
+                } else {
+                    opened = open_window(ctx, first, columns, quality)?;
+                    &opened
                 };
                 let rows = group
                     .par_chunks(segment)
                     .map(|part| scan_segment(window, part, kind, &start, &make))
                     .collect::<Result<Vec<_>, _>>()?;
-                let keep = (index == last).then(|| OpenWindow {
+                let keep = (index == last && is_kept.is_none()).then(|| OpenWindow {
                     key: window.key,
                     quality: window.quality,
                     stripes: window.stripes.clone(),
@@ -267,9 +314,15 @@ impl<'a> GenotypeScanner<'a> {
             })
             .collect::<Result<Vec<_>, CoreError>>()?;
         let mut rows = Vec::with_capacity(loci.len());
+        self.open = kept;
         for (part, keep) in scanned {
             rows.extend(part.into_iter().flatten());
-            self.open = keep.or(self.open.take());
+            self.open.extend(keep);
+        }
+        // Loci ascend, so windows before the last one are not needed again.
+        let newest = groups.last().and_then(|group| group.first());
+        if let Some(newest) = newest.map(|(_, first)| scan_key(first)) {
+            self.open.retain(|open| open.key.0 >= newest.0);
         }
         rows.sort_unstable_by_key(|&(index, _)| index);
         Ok(rows.into_iter().map(|(_, row)| row).collect())

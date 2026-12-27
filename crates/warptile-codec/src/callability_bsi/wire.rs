@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 
 use croaring::Bitmap;
+use rayon::prelude::*;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, STRIPE_WIDTH};
 
@@ -138,8 +139,6 @@ fn encode_bodies(
     window: &ComplementBsiWindow,
     format: BsiFormat,
 ) -> Result<Vec<Vec<u8>>, CoreError> {
-    let blocks = (0_u32..).step_by(4096).zip(&window.sub_blocks);
-    let present = blocks.filter(|(_, block)| block.present);
     let body = |(start, block): (u32, &BsiSubBlock)| {
         if format.is_compact() {
             encode_subblock_compact(block, start, format.has_coverage())
@@ -147,7 +146,14 @@ fn encode_bodies(
             encode_subblock_v2(block, start)
         }
     };
-    present.map(body).collect()
+    present_blocks(window).into_par_iter().map(body).collect()
+}
+
+/// Blocks that are present, with their start. There are few, and in a large cohort each is much
+/// work, so they are encoded in parallel.
+fn present_blocks(window: &ComplementBsiWindow) -> Vec<(u32, &BsiSubBlock)> {
+    let blocks = (0_u32..).step_by(4096).zip(&window.sub_blocks);
+    blocks.filter(|(_, block)| block.present).collect()
 }
 
 fn encode_indexed_window(
@@ -175,19 +181,18 @@ fn encode_indexed_window(
 
 /// Replaces the `bodies` that are smaller when packed; `false` when there are none.
 fn pack_bodies(window: &ComplementBsiWindow, bodies: &mut [Vec<u8>]) -> bool {
-    let blocks = (0_u32..).step_by(4096).zip(&window.sub_blocks);
-    let present = blocks.filter(|(_, block)| block.present);
-    let mut any = false;
-    for ((start, block), body) in present.zip(bodies) {
+    let pack = |((start, block), body): ((u32, &BsiSubBlock), &mut Vec<u8>)| {
         let packed = packed::pack(block, start);
-        if packed.len() + 1 < body.len() {
+        let is_smaller = packed.len() + 1 < body.len();
+        if is_smaller {
             body.clear();
             body.push(PACKED_BODY);
             body.extend_from_slice(&packed);
-            any = true;
         }
-    }
-    any
+        is_smaller
+    };
+    let blocks = present_blocks(window).into_par_iter();
+    blocks.zip(bodies).map(pack).reduce(|| false, |a, b| a | b)
 }
 
 /// Raw body of a `WBS3`, `WBS4`, or `WBS5` sub-block, given its tag.

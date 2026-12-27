@@ -64,7 +64,7 @@ impl OpenedState {
             if let WalRecord::RegisterCallset(reg) = &entry.record
                 && let (Some(location), None) = (reg.location, &reg.unsealed_capsule)
                 && !logged.contains(&location.pack)
-                && !self.packs.descriptors().contains_key(&location.pack)
+                && self.packs.descriptors().get(location.pack).is_none()
             {
                 let desc = self
                     .packs

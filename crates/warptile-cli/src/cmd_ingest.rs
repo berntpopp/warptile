@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,7 +19,7 @@ use warptile_core::{
 use warptile_io::{
     HeldCapsules, IngestedCallset, RgfaGraph, StreamedCallsetMeta, StreamedCapsule,
     StreamingBulkConfig, VcfIngestOptions, ingest_gaf_reader, into_callset_submission,
-    spool_vcf_or_bcf_path, stream_vcf_bulk,
+    spool_vcf_or_bcf_path, stream_vcf_bulk, unusual_source,
 };
 
 use crate::args::{IngestArgs, IngestFormatArg};
@@ -98,12 +99,20 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     } else {
         ingest_vcf_by_callset(engine, meta, cryptor, args, params, how).await?
     };
-    report_notes(&options, &mut report);
+    report_notes(&args.input, &options, &mut report)?;
     Ok(report)
 }
 
-/// Warns about values that were not stored as written, and adds their number to `report`.
-pub(crate) fn report_notes(options: &VcfIngestOptions, report: &mut serde_json::Value) {
+/// Warns if `file` is unusual or had values that were not stored as written, and adds the number of
+/// these to `report`.
+pub(crate) fn report_notes(
+    file: &Path,
+    options: &VcfIngestOptions,
+    report: &mut serde_json::Value,
+) -> Result<(), CoreError> {
+    for remark in unusual_source(file)? {
+        eprintln!("warning: {}: {remark}", file.display());
+    }
     // Without quality fields there is nothing to cap.
     let capped = if options.storage_profile.is_gt_only() {
         0
@@ -124,6 +133,7 @@ pub(crate) fn report_notes(options: &VcfIngestOptions, report: &mut serde_json::
         report.insert("capped_gq_calls".to_owned(), capped.into());
         report.insert("conflicting_duplicate_calls".to_owned(), conflicting.into());
     }
+    Ok(())
 }
 
 /// Default ingest: every sample gets its capsule and its facts one after the other.

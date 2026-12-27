@@ -14,11 +14,10 @@ use warptile_core::{
 use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::{CaseControlCounts, CaseControlModel, NullCache, TraitKind};
 use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
-use crate::analytics_sites::{
-    SiteGenotypes, SubjectIndex, expected_copies, for_each_site, map_windows_in_order,
-};
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::analytics_stats::RegressionSums;
 use crate::engine::WarptileEngine;
+use crate::ordered::map_in_order;
 use crate::query_window::{RegionRequest, windows_in_range};
 
 /// Per-site multi-trait `X^T · Y` vector returned by [`WarptileEngine::gwas_xty`].
@@ -122,10 +121,11 @@ impl GwasPlan {
         }
     }
 
-    /// Uses the exact form of Firth's test for every allele that needs it, instead of the approximate
-    /// one of [`CaseControlTest::ApproximateFirth`](crate::CaseControlTest::ApproximateFirth).
+    /// Firth's test visits every subject for every allele that needs it. Otherwise the subjects without a
+    /// rare allele are an expansion of their likelihood, and
+    /// [`CaseControlTest::ApproximateFirth`](crate::CaseControlTest::ApproximateFirth) is used.
     pub fn require_exact_firth(&mut self) {
-        if let Model::CaseControl(model) = &mut self.model {
+        if let Model::CaseControl(model) | Model::Related(model) = &mut self.model {
             model.exact = true;
         }
     }
@@ -250,9 +250,10 @@ impl WarptileEngine {
         covariates: Option<&GwasCovariates>,
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError> {
-        let index = SubjectIndex::live(self, modality)?;
+        let mut index = SubjectIndex::live(self, modality)?;
         let n_subjects = index.subjects.len();
         let model = if let Some(covariates) = covariates {
+            index.accept_planes();
             let model = AdjustedModel::new(phenotypes, covariates, n_subjects)?;
             Model::Adjusted(Box::new(model))
         } else {
@@ -302,7 +303,8 @@ impl WarptileEngine {
         own: &[Vec<Option<f64>>],
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError> {
-        let index = SubjectIndex::live(self, modality)?;
+        let mut index = SubjectIndex::live(self, modality)?;
+        index.accept_planes();
         let kind = TraitKind::CaseControl;
         let n = index.subjects.len();
         let model = CaseControlModel::new(kind, phenotypes, covariates, own, n)?;
@@ -324,7 +326,8 @@ impl WarptileEngine {
         covariates: Option<&GwasCovariates>,
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError> {
-        let index = SubjectIndex::live(self, modality)?;
+        let mut index = SubjectIndex::live(self, modality)?;
+        index.accept_planes();
         let kind = TraitKind::Quantitative;
         let n = index.subjects.len();
         let model = CaseControlModel::new(kind, phenotypes, covariates, &[], n)?;
@@ -376,7 +379,8 @@ impl WarptileEngine {
         let ctx = self.query_context();
         self.leaving_tile_cache(window, || {
             for_each_site(ctx, &plan.index, window, &request, |site| {
-                if let Some(allele_uid) = site.uid {
+                // An allele that is asked for can be one that a scan of all does not have.
+                if let Some(allele_uid) = site.uid.filter(|_| site.known) {
                     let copies = |subject: u32| {
                         let subject = usize::try_from(subject).ok();
                         let subject = subject.and_then(|s| plan.index.subjects.get(s));
@@ -399,10 +403,13 @@ impl WarptileEngine {
 
     fn gwas_sites(&self, plan: &GwasPlan, region: GwasRegion) -> Result<Vec<GwasSite>, CoreError> {
         let mut out = Vec::new();
-        map_windows_in_order(
+        map_in_order(
             &self.gwas_windows(region),
             |&window| self.gwas_window(plan, region, window, None),
-            |part| out.extend(part),
+            |part| {
+                out.extend(part);
+                Ok(())
+            },
         )?;
         Ok(out)
     }

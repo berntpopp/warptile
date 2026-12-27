@@ -9,7 +9,7 @@ use serde_json::json;
 use tracing::warn;
 use warptile_capsule::WarpCapsuleReader;
 use warptile_catalog::{
-    CallsetStatus, GenotypeCell, GenotypePlanes, LocusQueryResult, WarptileEngine,
+    CallsetStatus, GenotypeCell, GenotypePlanes, GwasRegion, LocusQueryResult, WarptileEngine,
 };
 use warptile_core::{CallsetId, ConsequenceClass, CoreError, EnvelopeCryptor, SexKaryotype};
 use warptile_io::{
@@ -27,7 +27,7 @@ use crate::cmd_write::open_store_for_read;
 use crate::cohort_names::load_wanted;
 use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query};
 use crate::count_basis::{state_basis, warn_about_basis};
-use crate::output::{OutputFile, is_stdout};
+use crate::output::{OutputFile, is_bgzf_name, is_stdout};
 use crate::selection::SelectedAlleles;
 use crate::slot_view;
 use crate::store_meta::StoreMeta;
@@ -53,7 +53,9 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
     let (mut engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
     // Before the policy changes, so that the expression means the same as in `query`.
     let annotation = args.annotation.as_deref();
-    let selected = SelectedAlleles::find(&args.filter, annotation, &engine, &mut meta)?;
+    let region = GwasRegion::default();
+    let selected =
+        SelectedAlleles::find(&args.filter, annotation, region, None, &engine, &mut meta)?;
     let chosen = selected.as_ref();
     count_every_call(&mut engine);
     warn_about_basis(&engine, false);
@@ -130,11 +132,7 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
 }
 
 fn vcf_format(args: &ExportArgs) -> CohortVcfFormat {
-    let compressed = args
-        .output
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("bgz"));
+    let compressed = is_bgzf_name(&args.output);
     match args.format {
         ExportFormatArg::Bcf => CohortVcfFormat::Bcf,
         _ if compressed => CohortVcfFormat::VcfGz,

@@ -1,6 +1,7 @@
 //! The subjects of one group in one stripe, and how many of them have each kind of genotype.
 
 use croaring::Bitmap;
+use warptile_codec::SubjectSet;
 use warptile_core::LocalSubjectId;
 use warptile_stripe::SitePlane;
 
@@ -29,6 +30,38 @@ pub(crate) struct ClassCounts {
 impl ClassCounts {
     pub(crate) fn carriers(&self) -> u32 {
         self.het.iter().chain(&self.hom).sum()
+    }
+}
+
+/// Alleles of the subjects of one group that have a genotype.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AlleleTally {
+    /// Copies of the allele.
+    pub ac: u32,
+    /// Copies of the locus, with those of `*`.
+    pub an: u32,
+    /// Subjects without, with one, and with two copies, as [`crate::SiteCounts::hwe`].
+    pub hwe: [u32; 3],
+}
+
+impl AlleleTally {
+    pub(crate) fn add(&mut self, more: Self) {
+        self.ac = self.ac.saturating_add(more.ac);
+        self.an = self.an.saturating_add(more.an);
+        for (n, more) in self.hwe.iter_mut().zip(more.hwe) {
+            *n = n.saturating_add(more);
+        }
+    }
+
+    /// Where all subjects have two copies and a genotype.
+    pub(crate) fn of_called(counts: &ClassCounts) -> Self {
+        let [het, hom] = [counts.het, counts.hom].map(|c| c.iter().sum::<u32>());
+        let all = counts.noncarrier.saturating_add(het).saturating_add(hom);
+        Self {
+            ac: het.saturating_add(hom.saturating_mul(2)),
+            an: all.saturating_mul(2),
+            hwe: [counts.noncarrier, het, hom],
+        }
     }
 }
 
@@ -93,13 +126,29 @@ impl Members {
         mask.get(self.skipped..).unwrap_or_default()
     }
 
-    /// Counts where everybody has two copies and a genotype.
-    pub(crate) fn in_called(&self, plane: Option<&SitePlane>, by_filter: bool) -> ClassCounts {
+    /// Number of members in `set`.
+    fn count_in(&self, set: &SubjectSet) -> u32 {
+        let Some(words) = set.words() else {
+            return count(self.set.and_cardinality(set.bitmap()));
+        };
+        let both = self.part(words).iter().zip(&self.words);
+        both.map(|(a, b)| (a & b).count_ones()).sum()
+    }
+
+    /// Counts where everybody has two copies and a genotype, which is missing for the subjects in
+    /// `rejected`.
+    pub(crate) fn in_called(
+        &self,
+        plane: Option<&SitePlane>,
+        rejected: &[u16],
+        by_filter: bool,
+    ) -> ClassCounts {
         let mut out = ClassCounts::default();
         if let Some(plane) = plane {
             let among = |set: &Bitmap| count(self.set.and_cardinality(set));
-            let all = among(plane.carriers());
-            let hom = if all == 0 { 0 } else { among(plane.hom_alt()) };
+            let [all, hom] = plane.sets();
+            let all = self.count_in(all);
+            let hom = if all == 0 { 0 } else { self.count_in(hom) };
             let (mut passing, mut passing_hom) = (all, hom);
             if by_filter && all > 0 && plane.pass() != plane.carriers() {
                 passing = among(plane.pass());
@@ -111,6 +160,26 @@ impl Members {
             out.het = [het.saturating_sub(passing_het), passing_het];
         }
         out.noncarrier = self.size.saturating_sub(out.carriers());
+        for local in rejected.iter().copied() {
+            if !self.contains(LocalSubjectId(local)) {
+                continue;
+            }
+            let has = |set: &Bitmap| set.contains(local.into());
+            let class = match plane.filter(|plane| has(plane.carriers())) {
+                Some(plane) => {
+                    let pass = !by_filter || has(plane.pass());
+                    let [failing, passing] = if has(plane.hom_alt()) {
+                        &mut out.hom
+                    } else {
+                        &mut out.het
+                    };
+                    if pass { passing } else { failing }
+                }
+                None => &mut out.noncarrier,
+            };
+            *class = class.saturating_sub(1);
+            out.nocall = out.nocall.saturating_add(1);
+        }
         out
     }
 
@@ -162,6 +231,41 @@ impl Members {
                 add(|c| &mut c.hom[0], hom & !pass);
                 add(|c| &mut c.hom[1], hom & pass);
             }
+        }
+        out
+    }
+
+    /// Alleles at the position and allele of `scan`, among the subjects of `among` if given.
+    pub(crate) fn alleles_in_scan(
+        &self,
+        scan: &StripeScan<'_>,
+        among: Option<&[u64]>,
+    ) -> AlleleTally {
+        let (state, dose) = (&scan.state, &scan.dose);
+        let hap = if state.has_hap {
+            state.hap.as_words()
+        } else {
+            &[]
+        };
+        let planes = [
+            dose.one.as_words(),
+            dose.two.as_words(),
+            state.dip.as_words(),
+            state.hwe.as_words(),
+            hap,
+        ];
+        let planes = planes.map(|plane| self.part(plane));
+        let among = among.map(|mask| self.part(mask));
+        let mut out = AlleleTally::default();
+        for (nth, group) in self.words.iter().enumerate() {
+            let group = group & among.map_or(u64::MAX, |mask| word(mask, nth));
+            let [one, two, dip, hwe, hap] = planes.map(|plane| group & word(plane, nth));
+            let [het, hom] = [one, two].map(|dose| (hwe & dose).count_ones());
+            out.add(AlleleTally {
+                ac: one.count_ones() + 2 * two.count_ones(),
+                an: hap.count_ones() + 2 * dip.count_ones(),
+                hwe: [hwe.count_ones() - het - hom, het, hom],
+            });
         }
         out
     }

@@ -79,6 +79,14 @@ pub(super) const FEW_READS: u32 = 2;
 pub(super) const FEW_SHARE: f64 = 0.03;
 
 impl ReadTest {
+    /// Whether the test asks the same of every allele of a call.
+    pub const fn is_of_call(self) -> bool {
+        matches!(
+            self,
+            Self::Compare(ReadField::Depth, ..) | Self::Missing(ReadField::Depth)
+        )
+    }
+
     /// Truth for a call that is only known to have less than [`FEW_READS`], and if `share`, a `DP`
     /// above 0 and less than [`FEW_SHARE`] of it.
     fn outcome_of_few(self, share: bool) -> Outcomes {

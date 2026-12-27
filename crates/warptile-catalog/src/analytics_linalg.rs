@@ -1,5 +1,7 @@
 //! Small dense triangular systems and the collinearity checks of `plink2 --glm`.
 
+use rayon::prelude::*;
+
 use crate::analytics::u64_to_f64;
 
 /// Largest absolute correlation of two predictors (`plink2 --max-corr` default).
@@ -61,16 +63,30 @@ pub(crate) fn solve_lower_transposed(lower: &[Vec<f64>], b: &[f64]) -> Vec<f64> 
 
 /// Lower rows of the inverse of `L L'`.
 pub(crate) fn inverse_from_factor(lower: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    (0..lower.len())
-        .map(|i| {
-            let unit: Vec<f64> = (0..lower.len())
-                .map(|j| f64::from(u8::from(i == j)))
-                .collect();
-            let mut row = solve_lower_transposed(lower, &solve_lower(lower, &unit));
-            row.truncate(i.saturating_add(1));
-            row
-        })
-        .collect()
+    (0..lower.len()).map(|i| inverse_row(lower, i)).collect()
+}
+
+/// [`inverse_from_factor`] for hundreds of rows, by several threads.
+pub(crate) fn large_inverse_from_factor(lower: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let rows = (0..lower.len()).into_par_iter().with_min_len(16);
+    rows.map(|i| inverse_row(lower, i)).collect()
+}
+
+/// Row `i` of the inverse of `L L'` up to the diagonal.
+fn inverse_row(lower: &[Vec<f64>], i: usize) -> Vec<f64> {
+    // Solves `L x = unit vector`, whose first `i` values are zero.
+    let mut x = vec![0.0; i];
+    x.reserve(lower.len().saturating_sub(i));
+    for row in lower.iter().skip(i) {
+        let unit = f64::from(u8::from(x.len() == i));
+        let pivot = row.last().copied().unwrap_or(f64::NAN);
+        let known = x.get(i..).unwrap_or_default();
+        let sum = dot(known, row.get(i..).unwrap_or_default());
+        x.push((unit - sum) / pivot);
+    }
+    let mut row = solve_lower_transposed(lower, &x);
+    row.truncate(i.saturating_add(1));
+    row
 }
 
 /// `x' A x` for a symmetric `A` given by its lower rows.
@@ -218,6 +234,7 @@ pub(crate) fn collinear_column(
     }
     Collinear::Inflated(column(nth), f64::INFINITY)
 }
+
 /// Shifts the values to mean zero.
 pub(crate) fn subtract_mean(values: &mut [f64]) {
     // The second pass removes the rounding error of the first.
@@ -242,5 +259,34 @@ pub(crate) fn orthogonalise(values: &mut [f64], basis: &[Vec<f64>]) {
             }
         }
         subtract_mean(values);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn an_inverse_does_not_depend_on_the_threads() {
+        let mut next = 1_u32;
+        let mut value = || {
+            next = next.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            f64::from(next >> 16) / 65_536.0 - 0.5
+        };
+        // Large diagonals make the matrix positive definite.
+        let rows: Vec<Vec<f64>> = (0..70_u32)
+            .map(|n| (0..n).map(|_| value()).chain([40.0]).collect())
+            .collect();
+        let lower = cholesky(&rows, 1e-9).unwrap();
+        let inverse = inverse_from_factor(&lower);
+        assert_eq!(large_inverse_from_factor(&lower), inverse);
+        let at =
+            |m: &[Vec<f64>], i: usize, j: usize| *m.get(i.max(j)).unwrap().get(i.min(j)).unwrap();
+        for (i, j) in (0..70).flat_map(|i| (0..70).map(move |j| (i, j))) {
+            let product: f64 = (0..70).map(|k| at(&rows, i, k) * at(&inverse, k, j)).sum();
+            assert!((product - f64::from(u8::from(i == j))).abs() < 1e-12);
+        }
     }
 }

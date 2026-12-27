@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use croaring::Bitmap;
+use rayon::prelude::*;
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_core::{
     AlleleUid, ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind, CoreError,
@@ -13,6 +14,7 @@ use warptile_core::{
 };
 use warptile_stripe::TileView;
 
+use crate::call_filter::CallFilter;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::facts::{CallFact, Fact, allele_graph_snarl_node, allele_linear_locus};
@@ -27,6 +29,9 @@ use crate::query_stripe::load_live_facts;
 use crate::tile_cache::LruSuperTileCache;
 use crate::tile_codec::TileAuxData;
 
+/// Stripes of a locus that one task evaluates one after the other.
+pub(crate) const STRIPES_AT_ONCE: usize = 8;
+
 /// Subjects of a window by stripe, as stripe-local identifiers.
 pub(crate) type StripeSubjectSets = BTreeMap<SubjectStripeId, Bitmap>;
 
@@ -39,6 +44,8 @@ pub(crate) enum ScanSubjects<'a> {
     /// These subjects, who came with the last import: their data is in the newest tile of each window
     /// and stripe. Others are not opened.
     LastImported(&'a StripeSubjectSets),
+    /// These subjects, wherever their data is.
+    Only(&'a StripeSubjectSets),
     /// Everybody else.
     Except(&'a StripeSubjectSets),
 }
@@ -48,7 +55,9 @@ impl ScanSubjects<'_> {
     pub(crate) fn has_stripe(&self, stripe: SubjectStripeId) -> bool {
         match self {
             Self::All | Self::Except(_) => true,
-            Self::OnlyUncompacted(sets) | Self::LastImported(sets) => sets.contains_key(&stripe),
+            Self::OnlyUncompacted(sets) | Self::LastImported(sets) | Self::Only(sets) => {
+                sets.contains_key(&stripe)
+            }
         }
     }
 
@@ -57,7 +66,7 @@ impl ScanSubjects<'_> {
         match self {
             Self::OnlyUncompacted(_) => None,
             Self::LastImported(_) => Some(tile.newest()),
-            Self::All | Self::Except(_) => Some(Cow::Borrowed(tile)),
+            Self::All | Self::Only(_) | Self::Except(_) => Some(Cow::Borrowed(tile)),
         }
     }
 
@@ -65,10 +74,12 @@ impl ScanSubjects<'_> {
     pub(crate) fn restrict(&self, stripe: SubjectStripeId, subjects: &mut Bitmap) {
         match self {
             Self::All => {}
-            Self::OnlyUncompacted(sets) | Self::LastImported(sets) => match sets.get(&stripe) {
-                Some(set) => subjects.and_inplace(set),
-                None => subjects.clear(),
-            },
+            Self::OnlyUncompacted(sets) | Self::LastImported(sets) | Self::Only(sets) => {
+                match sets.get(&stripe) {
+                    Some(set) => subjects.and_inplace(set),
+                    None => subjects.clear(),
+                }
+            }
             Self::Except(sets) => {
                 if let Some(set) = sets.get(&stripe) {
                     subjects.andnot_inplace(set);
@@ -97,6 +108,8 @@ pub struct QueryContext<'a> {
     pub wal: MemWalView<'a>,
     /// Restricts the window scans, which are all that respects it.
     pub(crate) scanned: ScanSubjects<'a>,
+    /// Genotypes that count as missing in them.
+    pub(crate) call_filter: Option<&'a CallFilter>,
 }
 
 /// Subject resolved by the cascade.
@@ -198,7 +211,7 @@ impl QueryContext<'_> {
             window,
             allele: query.allele,
         };
-        let mut out = LocusCollector {
+        let empty = || LocusCollector {
             totals: LocusQueryResult {
                 contig: query.contig,
                 pos_0based: query.pos_0based,
@@ -217,8 +230,19 @@ impl QueryContext<'_> {
             discordant: BTreeSet::new(),
             materialize,
         };
-        for stripe in self.stripes_in_window(window) {
-            self.collect_stripe(locus, query.order(), stripe, &mut out)?;
+        // A tile of its own for each stripe, of which a large cohort has thousands.
+        let stripes = Vec::from_iter(self.stripes_in_window(window));
+        let parts = stripes.par_chunks(STRIPES_AT_ONCE).map(|stripes| {
+            let mut out = empty();
+            for &stripe in stripes {
+                self.collect_stripe(locus, query.order(), stripe, &mut out)?;
+            }
+            Ok(out)
+        });
+        let parts: Vec<LocusCollector> = parts.collect::<Result<_, CoreError>>()?;
+        let mut out = empty();
+        for part in parts {
+            out.append(part);
         }
         Ok(out.finish())
     }

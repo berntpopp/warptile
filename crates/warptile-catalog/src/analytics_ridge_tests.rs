@@ -98,9 +98,9 @@ fn predictions_equal_those_of_dense_matrices() {
         .collect();
 
     let folds = Folds::new(&taking_part).unwrap();
-    let variants = sites.iter().zip([ContigId(3), ContigId(8)]);
-    let variants: Vec<(ContigId, Vec<Variant>)> = variants
-        .map(|(sites, contig)| {
+    let variants: Vec<Vec<Variant>> = sites
+        .iter()
+        .map(|sites| {
             let variant = |site: &Vec<Option<u8>>| {
                 let subjects = || (0_u32..).zip(site);
                 let carriers: Vec<(u32, u8)> = subjects()
@@ -110,11 +110,32 @@ fn predictions_equal_those_of_dense_matrices() {
                 let without = subjects().filter(|(_, x)| x.is_none()).map(|(s, _)| s);
                 Variant::new(&folds, &carriers, without).unwrap()
             };
-            (contig, sites.iter().map(variant).collect())
+            sites.iter().map(variant).collect()
         })
         .collect();
     let cohort = Cohort::new(folds, &traits, std::slice::from_ref(&covariate));
-    let found = predict(&cohort, &variants);
+    let read = |contig: usize, wanted: &Range<usize>| {
+        let some: &[Variant] = &variants[contig][wanted.clone()];
+        Ok(Cow::Borrowed(some))
+    };
+    let calculate = |plan| predict(&cohort, &[34, 21], read, plan).unwrap();
+    let mut plan = Plan {
+        to_file: true,
+        blocks: 1,
+        traits: 1,
+        fits: 1,
+    };
+    let from_file = calculate(plan);
+    (plan.to_file, plan.blocks, plan.traits, plan.fits) = (false, 9, 2, 7);
+    let found = calculate(plan);
+    for (a, b) in found.iter().zip(&from_file) {
+        assert_eq!(a.explained.to_bits(), b.explained.to_bits());
+        let bits = |p: &Predicted| -> Vec<u32> {
+            let values = p.parts.iter().flatten();
+            values.map(|x| x.to_bits()).collect()
+        };
+        assert_eq!(bits(a), bits(b));
+    }
 
     // The same with a dense matrix of everybody who takes part.
     let fold_of: Vec<usize> = (0..members.len()).map(|nth| nth % 5).collect();

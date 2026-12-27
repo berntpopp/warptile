@@ -103,6 +103,13 @@ impl SuperTile {
         self.sections.values().all(ModalitySection::is_unitable)
     }
 
+    /// Whether somebody has a `*` from a deletion that starts further left.
+    #[must_use]
+    pub fn has_stars(&self) -> bool {
+        let mut sections = self.sections.values();
+        sections.any(|s| !s.spanning_deletions.is_empty())
+    }
+
     /// Subjects with germline data, by stripe and modality.
     pub fn subjects(&self) -> impl Iterator<Item = (SubjectStripeId, ModalitySlot, &Bitmap)> {
         let sections = self.sections.values();

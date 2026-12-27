@@ -11,7 +11,7 @@ use crate::query_stripe::StripeScan;
 impl StripeScan<'_> {
     /// Whether the stripe holds nothing that could make a genotype differ from the stored planes:
     /// one compacted modality with exactly the subjects `everyone`, on an autosome.
-    fn is_plain(&self, everyone: &[u64]) -> bool {
+    pub(crate) fn is_plain(&self, everyone: &[u64]) -> bool {
         let ([ev], [Some(cold)]) = (self.evidence.as_slice(), self.cold.as_slice()) else {
             return false;
         };
@@ -26,15 +26,14 @@ impl StripeScan<'_> {
     }
 
     /// Returns `true` if all of `everyone`, who are the subjects of interest as a bit mask, are
-    /// active, have two copies of the locus at `pos`, and have a genotype there without `*`. The
-    /// planes of an allele then hold its dosages. Otherwise the position needs [`Self::seek`].
+    /// active, have two copies of the locus at `pos`, and have a genotype there without `*`, apart from
+    /// [rejected ones](Self::rejected_of). The planes of an allele then hold its dosages. Otherwise the
+    /// position needs [`Self::seek`].
+    /// The stripe has to be plain, see [`Self::is_plain`].
     ///
     /// # Errors
     /// Returns [`CoreError::InvalidInterval`] if `pos` lies outside the window.
     pub(crate) fn seek_called(&mut self, pos: u32, everyone: &[u64]) -> Result<bool, CoreError> {
-        if !self.is_plain(everyone) {
-            return Ok(false);
-        }
         let floor = self.ctx.policy.min_ref_band.max(CallabilityBand::Band1Low);
         let modality = self.evidence.first().map(|ev| ev.modality);
         let (Some(modality), Some(Some(cold))) = (modality, self.cold.first_mut()) else {

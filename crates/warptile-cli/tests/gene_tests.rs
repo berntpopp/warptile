@@ -308,7 +308,7 @@ fn own_masks_and_limits() {
         "--max-af",
         "0.01,0.1",
         "--genes",
-        "ENSG_AAA",
+        "ENSG_AAA,AAA",
     ];
     let rows = store.table("gene-test", "case.tsv", &args);
     let summary: Vec<_> = rows
@@ -329,6 +329,73 @@ fn own_masks_and_limits() {
     let args = ["--case-control", "--genes", "AAA", "--rare-in", "CADD=5"];
     let rows = store.table("gene-test", "case.tsv", &args);
     assert_eq!(find(&rows, "AAA", "high_moderate")["ALLELES"], "3");
+}
+
+/// Statistics and counts, without the names of the set and the mask.
+fn numbers(row: &Row) -> Row {
+    let is_name = |column: &str| ["GENE", "GENE_ID", "MASK"].contains(&column);
+    let cells = row.iter().filter(|(column, _)| !is_name(column));
+    cells.map(|(c, v)| (c.clone(), v.clone())).collect()
+}
+
+#[test]
+fn expressions_make_the_same_masks() {
+    let store = Store::new();
+    let args = [
+        "--case-control",
+        "--mask",
+        "a=HIGH,missense_variant+CADD>=20",
+        "--mask-where",
+        "b=impact == HIGH or effect == missense_variant and CADD >= 20",
+        "--mask-where",
+        "c = ac(controls_only) >= 1 and impact >= MODERATE",
+        "--group",
+        "controls_only=index >= 100",
+    ];
+    let mut index = String::from("SAMPLE\tindex\n");
+    for i in 0..PEOPLE {
+        let _ = writeln!(index, "P{i}\t{i}");
+    }
+    let index = store.write("index.tsv", &index);
+    store.run("samples", &["--input", &index]);
+    let rows = store.table("gene-test", "case.tsv", &args);
+    for gene in ["AAA", "BBB", "CCC"] {
+        assert_eq!(
+            numbers(find(&rows, gene, "a")),
+            numbers(find(&rows, gene, "b"))
+        );
+    }
+    // Only 1200 and 70100, which is too frequent, have carriers among them.
+    assert_eq!(find(&rows, "AAA", "c")["ALLELES"], "1");
+}
+
+#[test]
+fn regions_are_tested_like_genes() {
+    let store = Store::new();
+    let bed = store.write(
+        "regions.bed",
+        "chr1\t999\t1200\tsplit\nchr1\t29999\t30000\tpoint\nchr1\t69000\t71000\tsplit\n\
+         chr1\t29000\t31000\twide\nchr1\t5\t9\tempty\n",
+    );
+    let genes = store.table("gene-test", "case.tsv", &["--case-control"]);
+    let run = |args: &[&str]| {
+        let args = [&["--case-control", "--regions", &bed], args].concat();
+        store.table("gene-test", "case.tsv", &args)
+    };
+    let all = run(&[]);
+    let same = |rows: &[Row], region, mask, gene, gene_mask| {
+        let (region, gene) = (find(rows, region, mask), find(&genes, gene, gene_mask));
+        assert_eq!(numbers(region), numbers(gene));
+        assert_eq!(region["GENE_ID"], ".");
+    };
+    same(&all, "split", "all", "AAA", "high_moderate");
+    same(&all, "point", "all", "BBB", "high");
+    same(&all, "wide", "all", "BBB", "high");
+    assert!(all.iter().all(|row| row["GENE"] != "empty"));
+    let high = run(&["--mask-where", "high=impact == HIGH"]);
+    same(&high, "split", "high", "AAA", "high");
+    let one = run(&["--where", "pos != 1200 and pos != 1100"]);
+    same(&one, "split", "where", "AAA", "high");
 }
 
 #[test]
@@ -389,6 +456,10 @@ fn unusable_input_is_refused_without_output() {
         (&["--max-af", "0"], "--max-af"),
         (&["--weights", "1"], "--weights"),
         (&["--min-call-rate", "90"], "--min-call-rate"),
+        (&["--mask-where", "m=REVEL >= 0.5"], "mask m"),
+        (&["--mask-where", "impact >= HIGH"], "NAME=EXPR"),
+        (&["--mask-where", "ALL=pos > 1"], "ALL"),
+        (&["--regions", "missing.bed"], "missing.bed"),
     ] {
         let error = store.error(&[&["--case-control"][..], args].concat());
         assert!(error.contains(message), "{args:?}: {error}");

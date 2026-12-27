@@ -20,11 +20,12 @@ mod unite;
 use std::collections::BTreeMap;
 
 use croaring::Bitmap;
+use rayon::prelude::*;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, STRIPE_WIDTH};
 
-use self::order::{Coder, HaplotypeOrder, SiteCalls};
-use self::range_coder::{Decoder, Encoder};
+use self::order::{Coder, HaplotypeOrder, SiteCalls, encode_order};
+use self::range_coder::Decoder;
 pub use self::scrub::StoredPhase;
 use crate::is_subset_plane;
 use crate::wire_ext::{
@@ -136,38 +137,40 @@ impl PhasePlane {
     /// their site, if a run is empty, or if `sites` are not in ascending order.
     pub fn encode_wire(&self, sites: &[PhaseSiteRef<'_>]) -> Result<Vec<u8>, CoreError> {
         let subjects = subject_bound(sites)?;
-        let mut order = HaplotypeOrder::new(subjects)?;
-        let mut coder = Coder::Write(Encoder::new());
         // Order of calls that are not phased, so nothing predicts it.
         let mut unphased: BTreeMap<u32, Bitmap> = BTreeMap::new();
-        let mut known = 0_usize;
-        for site in sites {
-            let phased_het = site.phased.andnot(site.hom_alt);
-            let mut first = Vec::new();
-            if let Some(set) = self.first.get(&site.site_key) {
-                known += 1;
+        let known = sites
+            .iter()
+            .filter(|s| self.first.contains_key(&s.site_key));
+        if known.count() != self.first.len() {
+            return Err(codec_err("haplotype order of an unknown allele"));
+        }
+        let phased_hets = sites.par_iter().map(|s| s.phased.andnot(s.hom_alt));
+        let phased_hets: Vec<Bitmap> = phased_hets.collect();
+        let known = sites
+            .par_iter()
+            .zip(&phased_hets)
+            .map(|(site, phased_het)| {
+                let Some(set) = self.first.get(&site.site_key) else {
+                    return Ok((Vec::new(), None));
+                };
                 if !is_subset_plane(set, &site.carriers.andnot(site.hom_alt)) {
                     return Err(codec_err(format!(
                         "haplotype order of allele {} covers other subjects than its carriers",
                         site.site_key
                     )));
                 }
-                first = bitmap_to_u16s(&set.and(&phased_het))?;
-                let rest = set.andnot(&phased_het);
-                if !rest.is_empty() {
-                    unphased.insert(site.site_key, rest);
-                }
-            }
-            order.code_site(&site_calls(site, &phased_het), &mut first, &mut coder);
+                let rest = set.andnot(phased_het);
+                let first = bitmap_to_u16s(&set.and(phased_het))?;
+                Ok((first, Some(rest).filter(|rest| !rest.is_empty())))
+            });
+        let known: Vec<(Vec<u16>, Option<Bitmap>)> = known.collect::<Result<_, _>>()?;
+        let mut ordered = Vec::with_capacity(sites.len());
+        for ((site, phased_het), (first, rest)) in sites.iter().zip(&phased_hets).zip(known) {
+            unphased.extend(rest.map(|rest| (site.site_key, rest)));
+            ordered.push((site_calls(site, phased_het), first));
         }
-        if known != self.first.len() {
-            return Err(codec_err("haplotype order of an unknown allele"));
-        }
-
-        let order_bits = match coder {
-            Coder::Write(encoder) => encoder.finish(),
-            Coder::Read(_) => Vec::new(),
-        };
+        let order_bits = encode_order(ordered, subjects)?;
         encode_block(&self.runs, &unphased, &self.star_first, &order_bits)
     }
 

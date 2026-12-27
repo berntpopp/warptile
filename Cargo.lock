@@ -2754,9 +2754,12 @@ dependencies = [
 name = "warptile-cli"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "clap",
+ "fastrand",
  "flate2",
+ "hashbrown",
  "mimalloc",
  "object_store",
  "rayon",
@@ -2785,6 +2788,7 @@ dependencies = [
  "croaring",
  "fastrand",
  "proptest",
+ "rayon",
  "serde",
  "smallvec",
  "warptile-core",

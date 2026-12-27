@@ -2,6 +2,7 @@
 //! panic-free wire framing, and shared trait boundaries for Warptile.
 
 pub mod allele;
+pub mod bits;
 pub mod consequence;
 pub mod crash;
 pub mod error;

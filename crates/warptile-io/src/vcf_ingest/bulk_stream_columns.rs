@@ -21,16 +21,18 @@ use super::super::sample_slots::SampleSlots;
 use super::super::sv::{called_ploidy, compute_spanning_deletion};
 use super::StreamChunkState;
 
-/// Listed cells and lines queued before the waiting windows are transposed.
-const MAX_QUEUED_CELLS: usize = 3_000_000;
-/// Number of windows transposed at once.
-const MAX_QUEUED_WINDOWS: usize = 16;
+/// Number of windows, and of listed cells and lines, that are queued before the waiting windows are
+/// transposed. Much of the work on a window needs one thread, so that all threads must have some.
+fn queue_limits() -> (usize, usize) {
+    let threads = rayon::current_num_threads();
+    (threads.clamp(8, 64) * 2, threads.clamp(3, 32) * 1_000_000)
+}
 
 /// Deletions of `lines` that reach beyond `window`, one interval per carrier.
 fn crossing_deletions(
     lines: &[ParsedLine<'_>],
     window: WindowId,
-) -> Result<Vec<(u32, SpanningDeletionInterval)>, CoreError> {
+) -> Vec<(u32, SpanningDeletionInterval)> {
     let mut out = Vec::new();
     for line in lines {
         for alt in &line.site.precomputed_alts {
@@ -40,8 +42,8 @@ fn crossing_deletions(
             if u64::from(span.end_0based_excl) <= window.end_pos_0based() {
                 continue;
             }
-            for cell in line.listed_cells().unwrap_or(&[]) {
-                let gt = super::super::bulk_parse::parse_gt_str(cell.text())?;
+            for cell in line.all_cells().iter() {
+                let Some(gt) = cell.gt.call() else { continue };
                 if gt.alt_dosage_for(alt.alt_idx_1based) > 0 {
                     let mut span = span;
                     span.is_hom = gt.is_hom_alt(alt.alt_idx_1based);
@@ -51,7 +53,7 @@ fn crossing_deletions(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Columnar side of the stream state.
@@ -127,14 +129,14 @@ impl StreamChunkState {
 
     fn process_lines(
         &mut self,
-        mut lines: Vec<ParsedLine<'_>>,
+        lines: Vec<ParsedLine<'_>>,
         ctx: LineContext<'_>,
     ) -> Result<(), CoreError> {
         if lines.is_empty() {
             return Ok(());
         }
-        lines.iter_mut().for_each(ParsedLine::index_listed_cells);
         self.note_coverage(&lines);
+        let lines: Vec<_> = lines.into_iter().map(ParsedLine::without_planes).collect();
         process_batch(&lines, ctx, true, &mut self.capsules, &mut self.run_states)
     }
 
@@ -194,7 +196,7 @@ impl StreamChunkState {
             }
         }
         self.active_windows.clear();
-        let cells = lines.iter().filter_map(|l| Some(l.listed_cells()?.len()));
+        let cells = lines.iter().filter_map(|l| Some(l.samples.list()?.len()));
         let size = cells.sum::<usize>().saturating_add(lines.len());
         self.columns.waiting_cells = self.columns.waiting_cells.saturating_add(size);
         self.columns.waiting.push(ListedWindow {
@@ -211,7 +213,7 @@ impl StreamChunkState {
         lines: &[ParsedLine<'_>],
         window: WindowId,
     ) -> Result<(), CoreError> {
-        for (sample, del) in crossing_deletions(lines, window)? {
+        for (sample, del) in crossing_deletions(lines, window) {
             let index = usize::try_from(sample).unwrap_or(usize::MAX);
             let (Some(run), Some(meta)) = (
                 self.run_states.get_mut(index),
@@ -250,8 +252,8 @@ impl StreamChunkState {
         on_chunk: &mut F,
     ) -> Result<(), CoreError> {
         let queue = &mut self.columns;
-        let full =
-            queue.waiting_cells >= MAX_QUEUED_CELLS || queue.waiting.len() >= MAX_QUEUED_WINDOWS;
+        let (windows, cells) = queue_limits();
+        let full = queue.waiting_cells >= cells || queue.waiting.len() >= windows;
         let nothing = queue.waiting.is_empty() && queue.facts.is_empty();
         let Some(slots) = queue
             .slots

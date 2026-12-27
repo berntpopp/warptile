@@ -8,6 +8,8 @@ mod cohort_encode;
 mod cohort_planes;
 mod listed;
 mod parallel_bgzf;
+
+pub use parallel_bgzf::ParallelBgzf;
 mod record;
 mod sample;
 mod source_form;
@@ -29,6 +31,7 @@ use self::listed::for_each_listed_record;
 use self::record::{build_capsule_record_bufs, ensure_header_definitions};
 use crate::contig::ContigRegistry;
 use crate::site_list::SiteList;
+use crate::vcf_header::parse_header;
 
 /// Controls whether single-callset export emits global `AD`/`PL`, `VCFv4.5` `LAA`/`LAD`/`LPL`,
 /// or automatically matches the source header.
@@ -108,9 +111,7 @@ impl CallsetExport<'_> {
 
     fn header(&self) -> Result<(String, vcf::Header), CoreError> {
         let text = reconstruct_header(self.template, &self.data.provenance);
-        let parsed = text
-            .parse()
-            .map_err(|e| CoreError::Codec(format!("reconstructed header parse: {e}")))?;
+        let parsed = parse_header(&text)?;
         Ok((text, parsed))
     }
 

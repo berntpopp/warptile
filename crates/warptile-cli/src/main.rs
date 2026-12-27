@@ -5,6 +5,7 @@ mod analytics_input;
 mod annotation_input;
 mod annotation_layer;
 mod annotation_numbers;
+mod annotation_read;
 mod annotation_source;
 mod annotation_terms;
 mod annotation_text;
@@ -20,6 +21,7 @@ mod args_sex;
 mod args_store;
 mod bed_qc;
 mod bigwig;
+mod carriers_json;
 mod chromosome_depth;
 mod cleanup;
 mod cmd_analytics;
@@ -56,9 +58,12 @@ mod field_catalog;
 mod field_sections;
 mod field_stats;
 mod filter;
+mod gene_alleles;
 mod gene_identity;
 mod gene_masks;
+mod gene_sets;
 mod gwas_models;
+mod gwas_summary;
 mod gwas_table;
 mod import_log;
 mod ingest_plan;
@@ -71,6 +76,8 @@ mod pedigree;
 mod region_set;
 mod relatives_input;
 mod run_record;
+mod sample_columns;
+mod sample_lookup;
 mod sample_shard;
 mod sample_table;
 mod samples_json;
@@ -134,6 +141,10 @@ async fn main() -> ExitCode {
         _ => false,
     };
 
+    // Its answer can be long and is written by the command.
+    let is_written = matches!(&cli.command, Command::Query(args)
+        if matches!(cmd_read::query_mode(args), Ok(args::QueryModeArg::Carriers)));
+
     let record = cli.run_record.clone();
     let record = record.map(|path| RunRecord::start(path, &definition, &matches));
     let result = match record.transpose() {
@@ -144,6 +155,7 @@ async fn main() -> ExitCode {
         Err(err) => Err(err),
     };
     match result {
+        Ok(_) if is_written => ExitCode::SUCCESS,
         // Tables for a person at a terminal.
         Ok(serde_json::Value::String(text)) => text_table::print(&text),
         Ok(value) => match serde_json::to_string_pretty(&value) {
@@ -151,10 +163,7 @@ async fn main() -> ExitCode {
                 eprintln!("{text}");
                 ExitCode::SUCCESS
             }
-            Ok(text) => {
-                println!("{text}");
-                ExitCode::SUCCESS
-            }
+            Ok(text) => text_table::print(&format!("{text}\n")),
             Err(err) => {
                 eprintln!("warptile: failed to format JSON output: {err}");
                 ExitCode::FAILURE
@@ -176,7 +185,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Query(args) => cmd_read::run_query(&args).await,
         Command::An(args) => cmd_read::run_an(&args).await,
         Command::Annotate(args) => cmd_annotate::run_annotate(&args).await,
-        Command::Export(args) => cmd_export::run_export(&args).await,
+        Command::Export(args) => Box::pin(cmd_export::run_export(&args)).await,
         Command::Cleanup(args) => cleanup::run_cleanup(&args).await,
         Command::Compact(args) => cmd_write::run_compact(&args).await,
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,

@@ -29,7 +29,7 @@ use object_store::{
 use warptile_catalog::tile_parts::TilePartLimits;
 use warptile_catalog::{
     CallsetStatus, CasStrategy, CleanupScope, CompactionOptions, EngineConfig,
-    ObjectStoreCatalogKv, WarptileEngine,
+    ObjectStoreCatalogKv, PackLimits, WarptileEngine,
 };
 use warptile_core::{CallsetId, CoreError, GlobalSubjectId, SexKaryotype, SubjectStripeId};
 
@@ -155,6 +155,11 @@ async fn open(
             max_parts: 3,
             growth: 2,
         },
+        pack_limits: PackLimits {
+            object_bytes: 4_000,
+            min_used_percent: 80,
+            max_small: 1,
+        },
         // Both ways to read callsets must survive the faults.
         callsets_on_demand: strategy == CasStrategy::VersionedCreate,
         ..cfg(true)
@@ -182,6 +187,8 @@ struct Client {
     one_current: bool,
     /// Tiles that had parts when a person was erased and when others were replaced.
     divided: [u64; 2],
+    /// Bytes copied because objects were small or had unused parts.
+    repacked: [u64; 2],
 }
 
 /// Second callset of the slot of callset 6.
@@ -362,7 +369,9 @@ async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy
     let Ok(mut e) = open(Arc::clone(store), s).await else {
         return;
     };
-    let steps = (0..10).chain([20, 21, 10, 11, 22, 23]).chain(12..20);
+    let steps = (0..10)
+        .chain([20, 21, 24, 10, 11, 22, 23, 25])
+        .chain(12..20);
     for step in steps {
         let divided = e.current_snapshot().counts.divided_tiles;
         match step {
@@ -427,6 +436,11 @@ async fn workload(client: &mut Client, faulty: &Arc<FaultyStore>, s: CasStrategy
                 let ids = &ids[..=usize::from(step == 20)];
                 client.note(ids, r.is_ok(), Told::Present);
                 r
+            }
+            24 | 25 => {
+                let r = e.repack().await;
+                client.repacked[(step - 24) as usize] = *r.as_ref().unwrap_or(&0);
+                r.map(|_| ())
             }
             18 => e.clean_up_superseded().await.map(|_| ()),
             19 => e.clean_up(ALL).await.map(|_| ()),
@@ -517,6 +531,8 @@ async fn run_case(base: &InMemory, s: CasStrategy, fault: Fault, at: u64) -> u64
     if at == u64::MAX {
         let divided = client.divided;
         assert!(divided.iter().all(|&n| n > 0), "no parts: {divided:?}");
+        let repacked = client.repacked;
+        assert!(repacked.iter().all(|&n| n > 0), "not copied: {repacked:?}");
     }
     writes.load(Ordering::SeqCst)
 }

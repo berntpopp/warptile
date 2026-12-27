@@ -1,6 +1,6 @@
 //! Read depths of a stored call, with what a quantized capsule still knows of them.
 
-use warptile_core::{CapsuleVariantRecord, MissingQuality};
+use warptile_core::{AlleleUid, CapsuleVariantRecord, MissingQuality};
 
 use crate::quantize::PackedQuality;
 
@@ -31,6 +31,17 @@ pub struct CallReads {
     pub allele: Option<ReadCount>,
     /// Quotient of both.
     pub share: Option<ReadShare>,
+}
+
+/// The reads of a record of a capsule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoredReads {
+    /// Zero-based position, 0 for graph alleles.
+    pub pos_0based: u32,
+    /// Allele, or `None` if this is the only record at the position and one allele was asked for there.
+    pub allele_uid: Option<AlleleUid>,
+    /// What the record says.
+    pub reads: CallReads,
 }
 
 /// The largest `DP` of a quantized call, which stands for every larger one, too.

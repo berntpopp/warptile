@@ -65,10 +65,6 @@ impl RefEvidence {
         Self { one_copy, ..self }
     }
 
-    pub(super) const fn is_phased(self) -> bool {
-        self.phased
-    }
-
     /// `true` for evidence of the highest band.
     pub(super) const fn is_high_pass(self) -> bool {
         matches!(self.band, CallabilityBand::Band3HighPass)

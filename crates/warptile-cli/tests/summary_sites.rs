@@ -4,6 +4,9 @@
 
 mod common;
 
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
+
 use std::fs;
 
 use common::{HEADER, Store};
@@ -116,10 +119,14 @@ fn stored_summaries_answer_after_bulk_loads_and_compaction() {
         assert_ne!(objects.len(), 0);
         assert_eq!(summary(&store, "0", "10000000"), expected);
         for path in objects {
-            let mut bytes = fs::read(&path).unwrap();
-            let last = bytes.len() - 1;
-            bytes[last] ^= 1;
-            fs::write(&path, bytes).unwrap();
+            // One bit of each summary in the object.
+            let name = path.to_str().unwrap();
+            let mut summaries = pieces::pieces_of(name, &fs::read(&path).unwrap());
+            for (_, bytes) in &mut summaries {
+                *bytes.last_mut().unwrap() ^= 1;
+            }
+            let damaged: Vec<Vec<u8>> = summaries.into_iter().map(|(_, bytes)| bytes).collect();
+            fs::write(&path, damaged.concat()).unwrap();
         }
         let query = [
             "--mode", "summary", "--contig", "chr1", "--start", "0", "--end", "1000",

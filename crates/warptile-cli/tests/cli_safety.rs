@@ -374,3 +374,23 @@ fn blob_bytes(dir: &std::path::Path) -> u64 {
         })
         .sum()
 }
+
+#[test]
+fn a_reader_that_stops_early_is_no_error() {
+    let store = Store::init(&["--plaintext"]);
+    let vcf = store.write("many.vcf", &three_sample_vcf("chr2"));
+    store.run("ingest", &["--input", &vcf]);
+    let mut listing = std::process::Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .args(["callsets", "--plaintext", "--json", "--store"])
+        .arg(store.path("store"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // As `head` does, but before the first line.
+    drop(listing.stdout.take());
+    let done = listing.wait_with_output().unwrap();
+    let messages = String::from_utf8(done.stderr).unwrap();
+    assert!(done.status.success(), "{messages}");
+    assert!(!messages.contains("panicked"), "{messages}");
+}

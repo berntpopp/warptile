@@ -26,7 +26,7 @@ use crate::analytics_linalg::dot;
 use crate::analytics_null::Null;
 use crate::analytics_quadratic::{mixture_tail, symmetric_eigenvalues};
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
-use crate::analytics_stats::{chi_square_1_tail, slope_of};
+use crate::analytics_stats::{StudentT, chi_square_1_tail, slope_of};
 use crate::engine::WarptileEngine;
 use crate::query_window::RegionRequest;
 
@@ -433,7 +433,7 @@ impl<'a> Fitted<'a> {
         match self.of.kind {
             TraitKind::Quantitative => {
                 let left = null.squares();
-                let slope = slope_of(variance, score, left, self.freedom(1)?);
+                let slope = slope_of(variance, score, left, &StudentT::new(self.freedom(1)?));
                 (out.p, out.effect) = (slope.p, (slope.beta, slope.se));
             }
             TraitKind::CaseControl if firth => {

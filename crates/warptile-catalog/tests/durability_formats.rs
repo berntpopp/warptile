@@ -38,7 +38,7 @@ async fn version_1_store_opens_with_every_acknowledged_write() {
         for id in 0..70 {
             assert_capsule(&e, id).await;
         }
-        assert_eq!(e.subject_karyotype(subj(0, 2)), SexKaryotype::XX);
+        assert_eq!(e.subject_karyotype(subj(0, 2)).unwrap(), SexKaryotype::XX);
         assert_eq!(
             e.staged_snapshot().contig_kinds.get(&ContigId(23)),
             Some(&ContigPloidyKind::ChrX)
@@ -121,8 +121,8 @@ fn magics(dir: &FsPath) -> (Vec<u8>, Vec<Vec<u8>>) {
     (manifests.last().cloned().unwrap_or_default(), wal.collect())
 }
 
-/// The index of the subjects makes every manifest version 5. A log segment gets a version that older
-/// releases refuse only if they would misread it.
+/// The pages of vectors make a manifest version 8. A log segment gets a version that older releases
+/// refuse only if they would misread it.
 #[tokio::test]
 async fn stores_with_kept_callsets_have_their_own_version() {
     let dir = TempDir::new().unwrap();
@@ -130,20 +130,20 @@ async fn stores_with_kept_callsets_have_their_own_version() {
     e.ingest_callset(sub(1, subj(0, 1))).await.unwrap();
     e.flush().await.unwrap();
     let (manifest, wal) = magics(dir.path());
-    assert_eq!(manifest, b"WMNF\x05\0\0\0");
+    assert_eq!(manifest, b"WMNF\x08\0\0\0");
     assert_eq!(wal, [b"WWAL\x02\0\0\0"]);
 
     e.keep_callset(&sub(2, subj(0, 1))).await.unwrap();
     e.flush().await.unwrap();
     let (manifest, wal) = magics(dir.path());
-    assert_eq!(manifest, b"WMNF\x05\0\0\0");
+    assert_eq!(manifest, b"WMNF\x08\0\0\0");
     assert!(wal.contains(&b"WWAL\x03\0\0\0".to_vec()));
     assert_eq!(e.inspect_summary().set_aside_callsets, 1);
 
     // Without such a callset and with a folded log, the segments are back at version 2.
     e.purge_callset(warptile_core::CallsetId(2)).await.unwrap();
     let (manifest, wal) = magics(dir.path());
-    assert_eq!(manifest, b"WMNF\x05\0\0\0");
+    assert_eq!(manifest, b"WMNF\x08\0\0\0");
     assert!(wal.iter().all(|m| m == b"WWAL\x02\0\0\0"), "{wal:?}");
     assert_eq!(ac(&open(dir.path(), true).await), 1);
 }

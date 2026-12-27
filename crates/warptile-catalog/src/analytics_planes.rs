@@ -3,12 +3,14 @@
 //! Counts then need a few instructions per 64 subjects, for any number of traits, and a regression
 //! visits only subjects that differ from the commonest genotype.
 
+#![allow(
+    clippy::inline_always,
+    reason = "these functions must become a part of the vectorised caller"
+)]
+
 use std::borrow::Cow;
 
-use crate::analytics_sites::SiteGenotypes;
-
-/// With fewer carriers than one in so many subjects, the lists of the site are shorter than planes.
-const SUBJECTS_PER_CARRIER: usize = 16;
+use crate::analytics_sites::{SiteGenotypes, is_rare};
 
 /// One bit per subject.
 pub(crate) type Plane = Vec<u64>;
@@ -46,7 +48,7 @@ pub(crate) fn plane_of(members: impl Iterator<Item = bool>) -> Plane {
     plane
 }
 
-fn add(plane: &mut Plane, subject: u32) {
+fn add(plane: &mut [u64], subject: u32) {
     let word = usize::try_from(subject / 64).unwrap_or(usize::MAX);
     if let Some(word) = plane.get_mut(word) {
         *word |= 1 << (subject % 64);
@@ -54,32 +56,42 @@ fn add(plane: &mut Plane, subject: u32) {
 }
 
 /// Genotypes of all subjects at a site.
-pub(crate) struct Planes {
-    one: Plane,
-    two: Plane,
-    /// Subjects without a genotype or without a copy of the locus.
+pub(crate) struct Planes<'a> {
+    one: Cow<'a, [u64]>,
+    two: Cow<'a, [u64]>,
+    /// Subjects without a genotype or without a copy of the locus; empty if there are none.
     gone: Plane,
 }
 
-impl Planes {
+impl<'a> Planes<'a> {
     /// `None` if the allele is rare.
-    pub(crate) fn of(site: &SiteGenotypes, subjects: usize) -> Option<Self> {
-        if site.carriers.len().saturating_mul(SUBJECTS_PER_CARRIER) < subjects {
+    pub(crate) fn of(site: &'a SiteGenotypes, subjects: usize) -> Option<Self> {
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let [one, two] = &site.planes;
+        let words = subjects.div_ceil(64);
+        let mut out = if one.len() == words && two.len() == words && words > 0 {
+            Self {
+                one: Cow::Borrowed(one),
+                two: Cow::Borrowed(two),
+                gone: Plane::new(),
+            }
+        } else if is_rare(count(site.carriers.len()), count(subjects)) {
             return None;
-        }
-        let empty = || vec![0; subjects.div_ceil(64)];
-        let mut out = Self {
-            one: empty(),
-            two: empty(),
-            gone: empty(),
+        } else {
+            Self {
+                one: Cow::Owned(vec![0; words]),
+                two: Cow::Owned(vec![0; words]),
+                gone: Plane::new(),
+            }
         };
-        for &(subject, dosage) in &site.carriers {
-            let plane = if dosage == 1 {
-                &mut out.one
-            } else {
-                &mut out.two
-            };
-            add(plane, subject);
+        if !site.carriers.is_empty() {
+            let [one, two] = [out.one.to_mut(), out.two.to_mut()];
+            for &(subject, dosage) in &site.carriers {
+                add(if dosage == 1 { &mut *one } else { &mut *two }, subject);
+            }
+        }
+        if !site.missing.is_empty() || !site.absent.is_empty() {
+            out.gone.resize(words, 0);
         }
         for &subject in site.missing.iter().chain(&site.absent) {
             add(&mut out.gone, subject);
@@ -95,22 +107,27 @@ impl Planes {
         })
     }
 
+    /// For 64 subjects at a time, those of `mask` with a genotype other than `common`, and all with two
+    /// copies and with one.
+    #[inline(always)]
+    pub(crate) fn words(&self, mask: &Plane, common: f64) -> impl Iterator<Item = (u64, u64, u64)> {
+        let gone = self.gone.iter().copied().chain(std::iter::repeat(0));
+        let words = self.one.iter().zip(self.two.iter()).zip(mask).zip(gone);
+        words.map(move |(((one, two), mask), gone)| {
+            let same = if common > 1.5 {
+                *two
+            } else if common > 0.5 {
+                *one
+            } else {
+                !(one | two)
+            };
+            (mask & !gone & !same, *two, *one)
+        })
+    }
+
     /// Subjects of `mask` with a genotype other than `common`, ascending, and the difference to it.
     pub(crate) fn others(&self, mask: &Plane, common: f64) -> Vec<(usize, f64)> {
-        let words = || {
-            let copies = self.one.iter().zip(&self.two);
-            let words = copies.zip(self.gone.iter().zip(mask));
-            words.map(|((one, two), (gone, mask))| {
-                let same = if common > 1.5 {
-                    *two
-                } else if common > 0.5 {
-                    *one
-                } else {
-                    !(one | two)
-                };
-                (mask & !gone & !same, *two, *one)
-            })
-        };
+        let words = || self.words(mask, common);
         let differences = [0.0, 1.0, 2.0].map(|copies| copies - common);
         let count = |(others, ..): (u64, u64, u64)| u64::from(others.count_ones());
         let count = usize::try_from(words().map(count).sum::<u64>()).unwrap_or(0);

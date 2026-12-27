@@ -131,8 +131,8 @@ impl SpooledCallsets {
             list_sites: false,
             list_reads: false,
         };
-        for_each_batch(source, |batch| {
-            let mut lines = parse_batch(batch.lines(), ctx, &mut state, contigs)?;
+        for_each_batch(source, |lines| {
+            let mut lines = parse_batch(lines, ctx, &mut state, contigs)?;
             if keep_info {
                 for line in &mut lines {
                     let site = i64::try_from(site_info.len()).unwrap_or(i64::MAX);

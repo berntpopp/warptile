@@ -79,6 +79,9 @@ fn syntax_errors() {
         ("any(everyone)", ")", "and a condition on genotypes"),
         ("any(everyone, het", "^", "or \")\""),
         ("any(6, het)", "6", "needs quotes"),
+        ("af(everyone)", "^", "a comparison"),
+        ("af(everyone, srs-wgs, x) < 1", ", x", "\")\""),
+        ("af(af(everyone) > 1) < 1", "af(e", "a group is"),
         ("any(count(everyone, het) > 1, het)", "count", "a group is"),
     ]);
 }

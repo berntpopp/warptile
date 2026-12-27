@@ -2,15 +2,16 @@
 
 use std::collections::BTreeSet;
 
-use bytes::Bytes;
 use rayon::prelude::*;
 use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
 
-use crate::engine::{DATA_PREFIX, WarptileEngine};
-use crate::frame::{MAX_CONCURRENT_IO, fresh_object_uid, len_u64, put_create_bytes, run_bounded};
-use crate::manifest::StripeStateRef;
-use crate::manifest::WindowSummaryRef;
+use crate::engine::WarptileEngine;
+use crate::engine_repack::{SUMMARIES, SUMMARY_EXTENSION};
+use crate::frame::len_u64;
+use crate::manifest::{StripeStateRef, WindowSummaryRef};
+use crate::packed::Packer;
 use crate::window_summary::allele_list_digest;
+use crate::window_summary_change::ChangedPeople;
 
 /// Windows evaluated between two uploads, per worker thread.
 const WINDOWS_PER_THREAD: usize = 4;
@@ -54,32 +55,33 @@ impl WarptileEngine {
             .collect();
         let mut windows: Vec<WindowId> = windows.into_iter().collect();
         windows.retain(|w| self.partitions.window_summary(*w).is_none() || wanted(*w));
+        let changed = self.changed_people();
         let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
         let mut written = 0_u64;
+        let (store, limits) = self.packing();
+        let mut packer = Packer::new(store, SUMMARIES.to_owned(), SUMMARY_EXTENSION, limits);
         for windows in windows.chunks(batch.max(1)) {
             let built: Vec<(WindowId, Option<Vec<u8>>)> = windows
                 .par_iter()
-                .map(|&window| Ok((window, self.build_if_outdated(window, &listed(window))?)))
+                .map(|&window| {
+                    Ok((
+                        window,
+                        self.build_if_outdated(window, &listed(window), changed.as_ref())?,
+                    ))
+                })
                 .collect::<Result<_, CoreError>>()?;
-            let mut uploads = Vec::new();
             for (window, bytes) in built {
                 let Some(bytes) = bytes else { continue };
-                let summary = WindowSummaryRef {
-                    object_key: format!(
-                        "{DATA_PREFIX}/summaries/c{:05}_w{:010}/{}.wsum",
-                        window.contig.0,
-                        window.window_idx,
-                        fresh_object_uid()?
-                    ),
-                    byte_len: len_u64(bytes.len(), "window summary length")?,
-                };
-                uploads.push((window, summary, Bytes::from(bytes)));
+                let byte_len = len_u64(bytes.len(), "window summary length")?;
+                packer.add((window, byte_len), &[&bytes]).await?;
             }
-            run_bounded(&uploads, MAX_CONCURRENT_IO, |(_, summary, bytes)| {
-                put_create_bytes(&self.store, &summary.object_key, bytes.clone())
-            })
-            .await?;
-            for (window, summary, _) in uploads {
+        }
+        for ((window, byte_len), keys) in packer.finish().await? {
+            for object_key in keys {
+                let summary = WindowSummaryRef {
+                    object_key,
+                    byte_len,
+                };
                 self.partitions
                     .set_window_summary(window, summary, &mut self.dirty_partitions);
                 written = written.saturating_add(1);
@@ -88,6 +90,7 @@ impl WarptileEngine {
         if written > 0 {
             self.flush().await?;
         }
+        self.deactivated.clear();
         Ok(written)
     }
 
@@ -104,6 +107,7 @@ impl WarptileEngine {
         &self,
         window: WindowId,
         listed: &[AlleleUid],
+        changed: Option<&ChangedPeople>,
     ) -> Result<Option<Vec<u8>>, CoreError> {
         // A missing or damaged summary is written again.
         let read = self.read_window_summary(window, VariantClass::Snv);
@@ -116,6 +120,12 @@ impl WarptileEngine {
         }
         self.leaving_tile_cache(window, || {
             if let Some(summary) = self.add_to_window_summary(window, listed)? {
+                return Ok(Some(summary));
+            }
+            if let (Some(stored), Some(changed)) = (&stored, changed)
+                && let Some(summary) =
+                    self.change_window_summary(window, listed, stored, changed)?
+            {
                 return Ok(Some(summary));
             }
             self.build_window_summary(window, listed, stored.as_ref())

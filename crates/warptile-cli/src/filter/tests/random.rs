@@ -162,7 +162,7 @@ fn condition(random: &mut Random) -> String {
     let (text, texts) = *random.pick(&TEXTS);
     let (rank, ranks) = *random.pick(&RANKS);
     let not = if random.chance(30) { "not " } else { "" };
-    match random.below(17) {
+    match random.below(19) {
         0..=2 => format!("{number} {} {}", random.pick(&OPS), random.pick(numbers)),
         3 => chain(random, number, numbers),
         4 => format!("{number} {not}in {}", list(random, numbers)),
@@ -197,12 +197,27 @@ fn condition(random: &mut Random) -> String {
             random.pick(&OPS),
             random.below(4)
         ),
-        _ => format!(
+        15 | 16 => format!(
             "{}{}",
             random.pick(&["any", "all", "none"]),
             samples(random)
         ),
+        _ => group_number(random),
     }
+}
+
+fn group_number(random: &mut Random) -> String {
+    let group = random.pick(&["everyone", "cases", "family", "\"P1\"", "batch == 3"]);
+    let technology = random.pick(&["", ", srs-wgs"]);
+    let (name, limits) = random.pick(&[
+        ("ac", ["0", "1", "3"]),
+        ("an", ["0", "4", "7"]),
+        ("af", ["0", "0.25", "0.4"]),
+        ("hwe", ["0.1", "0.3", "0.5"]),
+        ("callrate", ["0.5", "0.8", "1"]),
+    ]);
+    let (op, limit) = (random.pick(&OPS), random.pick(limits));
+    format!("{name}({group}{technology}) {op} {limit}")
 }
 
 fn genotype_of(random: &mut Random) -> Genotype {
@@ -254,6 +269,7 @@ fn row(random: &mut Random) -> Row {
         },
         hets_and_homs: (random.below(3) as u64, random.below(2) as u64),
         hwe: *random.pick(&[f64::NAN, 0.05, 0.5, 1.0]),
+        bounds: None,
         numbers: vec![
             number(random, &["nan", "20", "25", "25.1", "30"]),
             number(random, &["nan", "0", "0.001", "0.1", "0.5"]),
@@ -281,6 +297,15 @@ fn counts(filter: &Filter, row: &Row) -> Vec<SampleCount> {
             let holds = test.condition.holds(genotype, depth);
             count.holds += u32::from(holds);
             count.with_locus += u32::from(genotype != Genotype::NoCopy);
+            let copies = match genotype {
+                Genotype::NonCarrier | Genotype::FewReads { .. } => 0,
+                Genotype::Het { .. } => 1,
+                Genotype::Hom { .. } => 2,
+                Genotype::NoCall | Genotype::NoCopy => continue,
+            };
+            count.alleles.ac += copies;
+            count.alleles.an += 2;
+            count.alleles.hwe[copies as usize] += 1;
         }
         count
     };

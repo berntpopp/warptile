@@ -10,6 +10,9 @@
     clippy::too_many_lines
 )]
 
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -205,8 +208,8 @@ async fn concurrent_two_engine_writers_disjoint_stripes_cas_rebase_and_same_stri
     let q = LocusQuery::at(CHR1, pos, VariantClass::Snv).with_allele(allele);
     let res = reader.query_locus_an(&q).unwrap();
     assert_eq!((res.ac, res.an.callable_subjects), (3, 2));
-    assert_eq!(reader.subject_karyotype(sa), SexKaryotype::XY);
-    assert_eq!(reader.subject_karyotype(sb), SexKaryotype::XX);
+    assert_eq!(reader.subject_karyotype(sa).unwrap(), SexKaryotype::XY);
+    assert_eq!(reader.subject_karyotype(sb).unwrap(), SexKaryotype::XX);
     assert_eq!(
         reader
             .read_callset_capsule(CallsetId(101))
@@ -322,7 +325,7 @@ async fn durable_wal_crash_recovery_reopen_before_explicit_flush() {
         (res.ac, res.hom_alt_subjects, res.an.callable_subjects),
         (2, 1, 1)
     );
-    assert_eq!(re.subject_karyotype(s), SexKaryotype::XY);
+    assert_eq!(re.subject_karyotype(s).unwrap(), SexKaryotype::XY);
     assert_eq!(
         re.callset(CallsetId(10)).unwrap().status,
         CallsetStatus::Replaced { by: CallsetId(11) }
@@ -452,8 +455,11 @@ async fn envelope_cryptor_gdpr_shred_scrubs_wal_wtl_karyotypes_and_gc_cleans_blo
 
     assert!(eng.shred_and_scrub_subject(victim).await.unwrap());
     assert!(cryptor.is_shredded(victim));
-    assert_eq!(eng.subject_karyotype(victim), SexKaryotype::Unknown);
-    assert_eq!(eng.subject_karyotype(keeper), SexKaryotype::XX);
+    assert_eq!(
+        eng.subject_karyotype(victim).unwrap(),
+        SexKaryotype::Unknown
+    );
+    assert_eq!(eng.subject_karyotype(keeper).unwrap(), SexKaryotype::XX);
     assert!(matches!(
         eng.read_callset_capsule(CallsetId(1)).await,
         Err(CoreError::CryptoShredded(s)) if s == victim
@@ -467,7 +473,8 @@ async fn envelope_cryptor_gdpr_shred_scrubs_wal_wtl_karyotypes_and_gc_cleans_blo
     );
 
     let all_keys = list_all_data_objects(eng.object_store()).await;
-    assert!(!all_keys.contains(&old_wtl_key));
+    let old_object = old_wtl_key.split('#').next().unwrap();
+    assert!(all_keys.iter().all(|key| key != old_object));
     for key in &all_keys {
         let bytes = eng
             .object_store()
@@ -483,14 +490,15 @@ async fn envelope_cryptor_gdpr_shred_scrubs_wal_wtl_karyotypes_and_gc_cleans_blo
                 .any(|w| w == secret_marker),
             "plaintext capsule bytes leaked in {key}"
         );
-        if std::path::Path::new(key)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wtl"))
-        {
+        for (piece, bytes) in pieces::pieces_of(key, &bytes) {
+            let extension = std::path::Path::new(&piece).extension();
+            if extension.is_none_or(|e| e != "wtl") {
+                continue;
+            }
             let tile = SuperTile::decode_wire(&bytes).unwrap();
             assert!(
                 tile.alleles().iter().all(|a| a.uid != victim_allele),
-                "shredded victim allele leaked in compacted .wtl {key}"
+                "shredded victim allele leaked in {piece}"
             );
         }
     }

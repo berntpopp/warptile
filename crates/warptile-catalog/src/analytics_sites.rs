@@ -1,32 +1,33 @@
 //! Per-site genotypes of a chosen list of subjects, shared by polygenic scoring and GWAS.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
 
 use croaring::Bitmap;
-use rayon::prelude::*;
+use warptile_codec::SubjectSet;
+use warptile_core::bits::{copy_bits, numbers};
 use warptile_core::{
     AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot,
-    SubjectStripeId, WindowId, expected_ploidy,
+    SexKaryotype, SubjectStripeId, WindowId, expected_ploidy,
 };
 use warptile_stripe::SitePlane;
 
 use crate::analytics_depth::{DepthFilter, IndexedDepth};
 use crate::engine::WarptileEngine;
 use crate::query::QueryContext;
+use crate::query_bits::Bits;
 use crate::query_stripe::StripeScan;
 use crate::query_window::{RegionRequest, Visit, WindowScan};
 
-/// Most windows per thread of which [`map_windows_in_order`] holds results.
-const MOST_PER_THREAD: usize = 256;
-/// Parts of a batch of windows, per thread.
-const PARTS_PER_THREAD: usize = 16;
+/// With fewer carriers than one in so many subjects, lists are shorter than planes.
+const SUBJECTS_PER_CARRIER: u64 = 16;
 
 /// Subjects of an analysis in ascending order, with constant-time lookup by stripe.
 pub(crate) struct SubjectIndex {
     pub(crate) subjects: Vec<GlobalSubjectId>,
     by_stripe: BTreeMap<SubjectStripeId, StripeMembers>,
     depth: Option<IndexedDepth>,
+    /// Whether [`SiteGenotypes::planes`] may replace long lists of carriers.
+    planes: bool,
 }
 
 #[derive(Default)]
@@ -36,10 +37,28 @@ struct StripeMembers {
     /// Subject index by stripe-local subject (`u32::MAX` for non-members).
     index: Vec<u32>,
     count: u64,
+    /// Members with consecutive numbers here and in the index. Empty if there are too many such runs to
+    /// copy bits instead of listing subjects.
+    runs: Vec<Run>,
+}
+
+/// Neighbouring subjects.
+struct Run {
+    /// Stripe-local number of the first.
+    local: usize,
+    /// Its number in [`SubjectIndex::subjects`].
+    index: usize,
+    len: usize,
 }
 
 impl SubjectIndex {
-    pub(crate) fn new(subjects: BTreeSet<GlobalSubjectId>) -> Result<Self, CoreError> {
+    /// `subjects` in any order; those that repeat count once.
+    pub(crate) fn new(mut subjects: Vec<GlobalSubjectId>) -> Result<Self, CoreError> {
+        if !subjects.is_sorted() {
+            subjects.sort_unstable();
+        }
+        subjects.dedup();
+        subjects.shrink_to_fit();
         let mut by_stripe: BTreeMap<SubjectStripeId, StripeMembers> = BTreeMap::new();
         for (&subject, idx) in subjects.iter().zip(0_u32..) {
             let members = by_stripe.entry(subject.stripe_id()?).or_default();
@@ -59,11 +78,20 @@ impl SubjectIndex {
                 *w |= 1_u64 << (local & 63);
             }
         }
+        for members in by_stripe.values_mut() {
+            members.runs = members.find_runs();
+        }
         Ok(Self {
-            subjects: subjects.into_iter().collect(),
+            subjects,
             by_stripe,
             depth: None,
+            planes: false,
         })
+    }
+
+    /// Lets [`for_each_site`] give the carriers of common alleles as [`SiteGenotypes::planes`].
+    pub(crate) const fn accept_planes(&mut self) {
+        self.planes = true;
     }
 
     /// Makes [`for_each_site`] treat genotypes without enough reads as missing.
@@ -76,7 +104,7 @@ impl SubjectIndex {
         engine: &WarptileEngine,
         modality: Option<ModalitySlot>,
     ) -> Result<Self, CoreError> {
-        let mut subjects = BTreeSet::new();
+        let mut subjects = Vec::new();
         for (&stripe, vector) in &engine.vectors {
             let mut active = Bitmap::new();
             for m in ModalitySlot::ALL {
@@ -97,6 +125,36 @@ impl SubjectIndex {
 }
 
 impl StripeMembers {
+    fn find_runs(&self) -> Vec<Run> {
+        let mut runs: Vec<Run> = Vec::new();
+        for (local, &index) in self.index.iter().enumerate() {
+            let Some(index) = usize::try_from(index).ok().filter(|_| index != u32::MAX) else {
+                continue;
+            };
+            let is_full = runs.len() >= self.words.len();
+            match runs.last_mut() {
+                Some(run) if local == run.local.saturating_add(run.len) => {
+                    run.len = run.len.saturating_add(1);
+                }
+                _ if is_full => return Vec::new(),
+                _ => runs.push(Run {
+                    local,
+                    index,
+                    len: 1,
+                }),
+            }
+        }
+        runs
+    }
+
+    /// Copies the bits of the members in `from`, which has one bit per stripe-local subject, to a
+    /// plane of all subjects.
+    fn copy_bits(&self, from: &[u64], out: &mut [u64]) {
+        for run in &self.runs {
+            copy_bits(from, run.local, out, run.index, run.len);
+        }
+    }
+
     fn index_of(&self, local: u32) -> Option<u32> {
         self.index
             .get(usize::try_from(local).ok()?)
@@ -130,8 +188,11 @@ pub(crate) struct SiteGenotypes {
     pub(crate) ac: u64,
     pub(crate) an: u64,
     pub(crate) star_ac: u64,
-    /// Subjects with one or two copies.
+    /// Subjects with one or two copies, without those in `planes`.
     pub(crate) carriers: Vec<(u32, u8)>,
+    /// More subjects with one and with two copies, as one bit per subject. Empty unless
+    /// [`SubjectIndex::accept_planes`] was called.
+    pub(crate) planes: [Vec<u64>; 2],
     /// Subjects without a genotype.
     pub(crate) missing: Vec<u32>,
     /// Subjects without a copy of the locus (such as chrY in females).
@@ -142,10 +203,18 @@ pub(crate) struct SiteGenotypes {
     pub(crate) star: Vec<u32>,
     /// Memory for the carriers and homozygous carriers of a plane.
     pub(crate) scratch: [Vec<u32>; 2],
+    /// Memory for those of a stripe as bits.
+    pub(crate) stripe: [Vec<u64>; 2],
 }
 
 /// Replaces `out` by the members of `set`, ascending.
-fn read_members(set: &Bitmap, out: &mut Vec<u32>) {
+fn read_members(set: &SubjectSet, out: &mut Vec<u32>) {
+    if let Some(words) = set.words() {
+        out.clear();
+        out.extend(numbers(words));
+        return;
+    }
+    let set = set.bitmap();
     // Reading all at once is several times faster than stepping through them.
     out.resize(usize::try_from(set.cardinality()).unwrap_or(0), 0);
     let read = set.iter().next_many(out);
@@ -158,6 +227,7 @@ impl SiteGenotypes {
         (self.pos, self.uid, self.known) = (0, None, false);
         (self.ac, self.an, self.star_ac) = (0, 0, 0);
         self.carriers.clear();
+        self.planes.iter_mut().for_each(Vec::clear);
         for list in [
             &mut self.missing,
             &mut self.absent,
@@ -168,16 +238,74 @@ impl SiteGenotypes {
         }
     }
 
-    /// Adds a stripe where every member has two copies of the locus and a genotype without `*`.
-    fn add_called(&mut self, members: &StripeMembers, plane: Option<&SitePlane>) {
-        self.an = self.an.saturating_add(members.count.saturating_mul(2));
+    /// Adds a stripe where every member has two copies of the locus and a genotype without `*`, which
+    /// is missing for those in `rejected`, in ascending order. With `planes`, common alleles go to the
+    /// planes of so many subjects.
+    fn add_called(
+        &mut self,
+        members: &StripeMembers,
+        plane: Option<&SitePlane>,
+        rejected: &[u16],
+        planes: Option<usize>,
+    ) {
+        let rejected = rejected.iter().map(|local| u32::from(*local));
+        let before = self.missing.len();
+        self.missing
+            .extend(rejected.clone().filter_map(|l| members.index_of(l)));
+        let missing = self.missing.len().saturating_sub(before);
+        let called = members.count.saturating_sub(count(missing));
+        self.an = self.an.saturating_add(called.saturating_mul(2));
         let Some(plane) = plane else {
             return;
         };
+        let left_out = rejected.clone().filter(|l| plane.carriers().contains(*l));
+        let carriers = plane.k_stripe();
+        let carriers = carriers.saturating_sub(count(left_out.count()));
+        if let Some(subjects) = planes
+            && !members.runs.is_empty()
+            && !is_rare(carriers, members.count)
+        {
+            let [mut one, mut two] = std::mem::take(&mut self.stripe);
+            for (out, set) in [&mut one, &mut two].into_iter().zip(plane.sets()) {
+                out.clear();
+                if let Some(words) = set.words() {
+                    out.extend_from_slice(words);
+                }
+                out.resize(members.words.len(), 0);
+                if set.words().is_none() {
+                    set.bitmap().word_range_to_bitset(0, out);
+                }
+                for local in rejected.clone() {
+                    let word = usize::try_from(local >> 6).ok();
+                    if let Some(word) = word.and_then(|nth| out.get_mut(nth)) {
+                        *word &= !(1 << (local & 63));
+                    }
+                }
+            }
+            let mut copies = 0_u64;
+            for ((one, two), member) in one.iter_mut().zip(&two).zip(&members.words) {
+                let carriers = u64::from((*one & member).count_ones());
+                copies = copies.saturating_add(carriers);
+                copies = copies.saturating_add((two & member).count_ones().into());
+                *one &= !two;
+            }
+            self.add_planes(members, subjects, [&one, &two]);
+            self.stripe = [one, two];
+            self.ac = self.ac.saturating_add(copies);
+            return;
+        }
         let first = self.carriers.len();
         let [all, hom_alt] = &mut self.scratch;
-        read_members(plane.carriers(), all);
-        read_members(plane.hom_alt(), hom_alt);
+        for (set, out) in plane.sets().into_iter().zip([&mut *all, &mut *hom_alt]) {
+            read_members(set, out);
+            if rejected.len() > 0 {
+                let mut rejected = rejected.clone().peekable();
+                out.retain(|local| {
+                    while rejected.next_if(|r| r < local).is_some() {}
+                    rejected.peek() != Some(local)
+                });
+            }
+        }
         self.carriers.reserve(all.len());
         let mut hom = hom_alt.iter().peekable();
         for raw in all {
@@ -194,7 +322,21 @@ impl SiteGenotypes {
         self.ac = self.ac.saturating_add(copies.sum());
     }
 
-    fn add_stripe(&mut self, members: Option<&StripeMembers>, known: bool, scan: &StripeScan<'_>) {
+    /// Adds the members of a stripe with one and with two copies to the planes of all `subjects`.
+    fn add_planes(&mut self, members: &StripeMembers, subjects: usize, copies: [&[u64]; 2]) {
+        for (plane, from) in self.planes.iter_mut().zip(copies) {
+            plane.resize(subjects.div_ceil(64), 0);
+            members.copy_bits(from, plane);
+        }
+    }
+
+    fn add_stripe(
+        &mut self,
+        members: Option<&StripeMembers>,
+        known: bool,
+        scan: &StripeScan<'_>,
+        planes: Option<usize>,
+    ) {
         let state = &scan.state;
         self.known |= known;
         self.an = self.an.saturating_add(state.an_total);
@@ -203,11 +345,19 @@ impl SiteGenotypes {
         let Some(members) = members else {
             return;
         };
-        for (bits, dosage) in [(&scan.dose.one, 1), (&scan.dose.two, 2)] {
-            self.carriers.extend(
-                bits.iter()
-                    .filter_map(|l| Some((members.index_of(u32::from(l.0))?, dosage))),
-            );
+        let doses = [&scan.dose.one, &scan.dose.two];
+        if let Some(subjects) = planes
+            && !members.runs.is_empty()
+            && !is_rare(doses.iter().map(|bits| bits.popcnt()).sum(), members.count)
+        {
+            self.add_planes(members, subjects, doses.map(Bits::as_words));
+        } else {
+            for (bits, dosage) in doses.into_iter().zip([1, 2]) {
+                self.carriers.extend(
+                    bits.iter()
+                        .filter_map(|l| Some((members.index_of(u32::from(l.0))?, dosage))),
+                );
+            }
         }
         let word = |bits: &[u64], i: usize| bits.get(i).copied().unwrap_or(0);
         let taken = state.taken.as_words();
@@ -227,7 +377,20 @@ impl SiteGenotypes {
     }
 }
 
-/// Copies of the locus expected for each subject, used to impute missing genotypes.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// Whether lists of so many carriers are shorter than planes of so many subjects.
+pub(crate) const fn is_rare(carriers: u64, subjects: u64) -> bool {
+    carriers.saturating_mul(SUBJECTS_PER_CARRIER) < subjects
+}
+
+/// Copies of the locus expected for each subject, used to impute missing genotypes. They can be wrong
+/// if a page of karyotypes cannot be read; then [`KaryotypeTable::ensure_read`] fails, which
+/// [`for_each_site`] calls.
+///
+/// [`KaryotypeTable::ensure_read`]: crate::karyotype_table::KaryotypeTable::ensure_read
 pub(crate) fn expected_copies(
     ctx: QueryContext<'_>,
     window: WindowId,
@@ -237,7 +400,9 @@ pub(crate) fn expected_copies(
     match ctx.manifest.contig_kind(window.contig) {
         ContigPloidyKind::Autosome => 2,
         kind => expected_ploidy(
-            ctx.partitions.karyotype(subject),
+            ctx.partitions
+                .karyotype(subject)
+                .unwrap_or(SexKaryotype::Unknown),
             kind,
             pos,
             &ctx.manifest.par,
@@ -261,6 +426,7 @@ pub(crate) fn for_each_site(
     let sites = scan.sites.clone();
     let scanned = scan.stripe_ids();
     let depth = index.depth.as_ref();
+    let planes = (index.planes && depth.is_none()).then_some(index.subjects.len());
     let mut depth = depth.map(|d| d.window(window)).transpose()?;
     let mut first = 0_usize;
     // One entry per allele of the position. Entries are used again to save allocations.
@@ -275,7 +441,8 @@ pub(crate) fn for_each_site(
             let slot = site.saturating_sub(first);
             ensure(&mut pending, slot);
             if let Some(genotypes) = pending.get_mut(slot) {
-                genotypes.add_stripe(index.by_stripe.get(&scan.stripe), known, scan);
+                let members = index.by_stripe.get(&scan.stripe);
+                genotypes.add_stripe(members, known, scan, planes);
             }
             Ok(())
         }
@@ -284,6 +451,7 @@ pub(crate) fn for_each_site(
             known,
             stripe,
             plane,
+            rejected,
         } => {
             let slot = site.saturating_sub(first);
             ensure(&mut pending, slot);
@@ -291,7 +459,7 @@ pub(crate) fn for_each_site(
                 && let Some(members) = index.by_stripe.get(&stripe)
             {
                 genotypes.known |= known;
-                genotypes.add_called(members, plane);
+                genotypes.add_called(members, plane, rejected, planes);
             }
             Ok(())
         }
@@ -317,39 +485,53 @@ pub(crate) fn for_each_site(
             }
             Ok(())
         }
-    })
+    })?;
+    // What `visit` asked for with `expected_copies`.
+    ctx.partitions.karyotypes.ensure_read()
 }
 
-/// Maps `windows` in parallel and hands the results to `merge` in window order, holding only a few
-/// results at a time, so floating-point sums do not depend on scheduling.
-///
-/// A thread gets several windows at once if they take little time, as those of chip data do.
-///
-/// # Errors
-/// Returns the first error of `map`.
-pub(crate) fn map_windows_in_order<T: Sync, R: Send>(
-    windows: &[T],
-    map: impl Fn(&T) -> Result<R, CoreError> + Sync,
-    mut merge: impl FnMut(R),
-) -> Result<(), CoreError> {
-    let threads = rayon::current_num_threads().max(1);
-    let (mut left, mut size) = (windows, threads.saturating_mul(4));
-    while !left.is_empty() {
-        let (now, later) = left.split_at(size.min(left.len()));
-        left = later;
-        let started = Instant::now();
-        // The threads wait for the last part of a batch, so that parts have to be small.
-        let part = (now.len() / threads.saturating_mul(PARTS_PER_THREAD)).max(1);
-        let results = now.par_iter().with_min_len(part).map(&map);
-        let results: Vec<R> = results.collect::<Result<_, _>>()?;
-        let elapsed = started.elapsed();
-        if elapsed < Duration::from_millis(100) {
-            let most = threads.saturating_mul(MOST_PER_THREAD);
-            size = size.saturating_mul(2).min(most);
-        } else if elapsed > Duration::from_millis(400) {
-            size = (size / 2).max(threads.saturating_mul(4));
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::*;
+
+    #[test]
+    fn bits_are_copied_to_the_numbers_of_the_subjects() {
+        // Two stripes, the first with a gap at the start and one or more in between.
+        for gap in [1_u64, 63, 64, 65, 200] {
+            let first = (gap..400).filter(|s| !(gap + 70..gap + 75).contains(s));
+            let second = (65_536..65_536 + 130).filter(|s| s % 97 != 0);
+            let subjects: Vec<u64> = first.chain(second).collect();
+            let set = subjects.iter().map(|&s| GlobalSubjectId(s)).collect();
+            let index = SubjectIndex::new(set).unwrap();
+            let mut plane = vec![0_u64; subjects.len().div_ceil(64)];
+            let has = |s: u64| (s * s) % 7 < 3;
+            for (stripe, members) in &index.by_stripe {
+                assert!(!members.runs.is_empty());
+                let mut local = vec![0_u64; members.words.len()];
+                for s in 0..u64::try_from(local.len()).unwrap() * 64 {
+                    let global = u64::from(stripe.0) * 65_536 + s;
+                    local[usize::try_from(s / 64).unwrap()] |= u64::from(has(global)) << (s % 64);
+                }
+                members.copy_bits(&local, &mut plane);
+            }
+            for (i, &s) in subjects.iter().enumerate() {
+                assert_eq!(plane[i / 64] >> (i % 64) & 1, u64::from(has(s)), "{s}");
+            }
+            let last = plane.last().unwrap();
+            assert_eq!(
+                last.checked_shr(u32::try_from(subjects.len() % 64).unwrap())
+                    .unwrap_or(0),
+                0
+            );
         }
-        results.into_iter().for_each(&mut merge);
     }
-    Ok(())
+
+    #[test]
+    fn scattered_subjects_are_listed() {
+        let subjects = (0..500).filter(|s| s % 2 == 0).map(GlobalSubjectId);
+        let index = SubjectIndex::new(subjects.collect()).unwrap();
+        assert!(index.by_stripe.values().all(|m| m.runs.is_empty()));
+    }
 }

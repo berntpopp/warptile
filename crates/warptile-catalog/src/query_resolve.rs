@@ -209,6 +209,10 @@ impl StripeLocus<'_> {
         for (entry, (ev, claimed)) in self.evidence.iter().zip(&state.claimed).enumerate() {
             if let (Some(uid), Some(Some(p))) = (self.allele, self.planes.get(entry)) {
                 let all_pass = p.pass == p.carriers;
+                let exact = self
+                    .aux
+                    .map_or(&[][..], |a| a.exact_calls(ev.modality, uid));
+                let mut exact = exact.iter().peekable();
                 for (rank, raw) in p.carriers.iter().enumerate() {
                     let Ok(local) = u16::try_from(raw) else {
                         continue;
@@ -218,13 +222,12 @@ impl StripeLocus<'_> {
                     {
                         continue;
                     }
-                    let gq = self
-                        .aux
-                        .and_then(|a| a.get_exact_call_attr(ev.modality, &uid, local))
-                        .map_or_else(
-                            || p.gq_bins.get(rank).copied().map_or(0, dequantize_gq),
-                            |(gq, _)| gq,
-                        );
+                    // Both ascend.
+                    while exact.next_if(|(other, ..)| *other < local).is_some() {}
+                    let gq = exact.next_if(|(other, ..)| *other == local).map_or_else(
+                        || p.gq_bins.get(rank).copied().map_or(0, dequantize_gq),
+                        |(_, gq, _)| *gq,
+                    );
                     let zero = || {
                         let key = (ev.modality, uid);
                         self.aux.is_some_and(|a| a.is_zero_gq(key, local))
@@ -382,7 +385,7 @@ impl QueryContext<'_> {
         // Parts have different people, so their counts add up.
         for tile in &found {
             out.resolution.somatic.extend_from_slice(&tile.somatic);
-            self.collect_tile(locus, order, vector, tile, out);
+            self.collect_tile(locus, order, vector, tile, out)?;
         }
         Ok(())
     }
@@ -421,7 +424,7 @@ impl QueryContext<'_> {
         vector: &StripeMvccVector,
         tile: &TileLocus,
         out: &mut LocusCollector,
-    ) {
+    ) -> Result<(), CoreError> {
         let stripe = vector.stripe;
         let band0 = self.policy.min_ref_band == CallabilityBand::Band0Uncallable;
         let TileLocus {
@@ -438,7 +441,7 @@ impl QueryContext<'_> {
         }
         let words = present.iter().map(|(_, a, _)| words_for(a)).max();
         let Some(words) = words.filter(|&w| w > 0) else {
-            return;
+            return Ok(());
         };
         let mut evidence = Vec::with_capacity(present.len());
         let mut planes = Vec::with_capacity(present.len());
@@ -463,7 +466,7 @@ impl QueryContext<'_> {
             evidence.push(ev);
             planes.push(site.map(EntryPlanes::from));
         }
-        let expected = ExpectedPloidy::new(*self, locus.contig, stripe, words);
+        let expected = ExpectedPloidy::new(*self, locus.contig, stripe, words)?;
         StripeLocus {
             stripe,
             words,
@@ -477,6 +480,7 @@ impl QueryContext<'_> {
             aux: aux.as_deref(),
         }
         .collect(out);
+        Ok(())
     }
 
     fn decode_locus_slices(
@@ -566,6 +570,35 @@ fn slice_evidence(slice: &LocusSectionSlice, ev: &mut ModEvidence) {
 }
 
 impl LocusCollector {
+    /// Adds what was collected from later stripes.
+    pub(crate) fn append(&mut self, later: Self) {
+        let (totals, more) = (&mut self.totals, later.totals);
+        add(&mut totals.an.an_non_star, more.an.an_non_star);
+        add(&mut totals.an.star_ac, more.an.star_ac);
+        let (all, with_star) = (
+            &mut totals.an.an_total_with_star,
+            more.an.an_total_with_star,
+        );
+        add(all, with_star);
+        add(&mut totals.an.callable_subjects, more.an.callable_subjects);
+        add(&mut totals.ac, more.ac);
+        add(&mut totals.ac_pass, more.ac_pass);
+        add(&mut totals.hom_alt_subjects, more.hom_alt_subjects);
+        add(&mut totals.carrier_subjects, more.carrier_subjects);
+        add(&mut totals.zero_ploidy_subjects, more.zero_ploidy_subjects);
+        let by_modality = totals.resolved_by_modality.iter_mut();
+        for (all, more) in by_modality.zip(more.resolved_by_modality) {
+            add(all, more);
+        }
+        let (found, more) = (&mut self.resolution, later.resolution);
+        found.resolved.extend(more.resolved);
+        found.somatic.extend(more.somatic);
+        let (pairs, more) = (&mut found.concordance, more.concordance);
+        add(&mut pairs.compared_pairs, more.compared_pairs);
+        add(&mut pairs.concordant_pairs, more.concordant_pairs);
+        self.discordant.extend(later.discordant);
+    }
+
     pub(crate) fn finish(mut self) -> (LocusQueryResult, LocusResolution) {
         self.resolution.resolved.sort_by_key(|r| r.subject);
         self.resolution

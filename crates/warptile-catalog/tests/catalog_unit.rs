@@ -382,11 +382,7 @@ async fn single_stripe_5pct_compaction_demotes_common_to_rare_and_isolates_sibli
     let sib_key_before = eng.super_tile(tile1).unwrap().stripes[&s1.offset_in_group()]
         .object_key
         .clone();
-    assert!(
-        std::path::Path::new(&sib_key_before)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wtl"))
-    );
+    assert!(sib_key_before.contains(".wtls#"), "{sib_key_before}");
 
     // 25 / 513 = 4.87% < 5% -> skipped.
     for i in 0_u16..25 {

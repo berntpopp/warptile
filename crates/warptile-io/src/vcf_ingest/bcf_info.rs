@@ -3,7 +3,7 @@
 
 use noodles::vcf;
 
-use super::bcf_samples::{take_integer, take_type};
+use super::bcf_columns::{take_integer, take_type};
 
 /// Offset of the number of `INFO` fields, after the lengths of both parts, and of the lower half of
 /// the number of alleles.
@@ -11,13 +11,9 @@ const COUNT_AT: usize = 24;
 /// Offset of the identifier.
 const STRINGS_AT: usize = 32;
 
-/// Removes all fields but those with the names `kept`. A record of unknown form stays as it is, so
-/// that the general decoder finds its errors.
-pub(super) fn keep_info(record: &mut Vec<u8>, kept: &[&str], header: &vcf::Header) {
-    let _ = try_keep(record, kept, header);
-}
-
-fn try_keep(record: &mut Vec<u8>, kept: &[&str], header: &vcf::Header) -> Option<()> {
+/// A copy of `record` without all fields but those with the names `kept`. `None` for a record of
+/// unknown form, in which the general decoder finds the errors.
+pub(super) fn keep_info(record: &[u8], kept: &[&str], header: &vcf::Header) -> Option<Vec<u8>> {
     let shared = u32::from_le_bytes(*record.first_chunk()?);
     let shared_end = usize::try_from(shared).ok()?.checked_add(8)?;
     let counts: [u8; 4] = *record.get(COUNT_AT..)?.first_chunk()?;
@@ -28,7 +24,7 @@ fn try_keep(record: &mut Vec<u8>, kept: &[&str], header: &vcf::Header) -> Option
         skip_value(&mut rest)?;
     }
     let start = shared_end.checked_sub(rest.len())?;
-    let mut left = Vec::new();
+    let mut left: Vec<u8> = Vec::new();
     let mut count = 0_u16;
     for _ in 0..u16::from_le_bytes([info_low, info_high]) {
         let field = rest;
@@ -47,13 +43,15 @@ fn try_keep(record: &mut Vec<u8>, kept: &[&str], header: &vcf::Header) -> Option
         return None;
     }
     let length = u32::try_from(start.checked_add(left.len())?.checked_sub(8)?).ok()?;
-    record.splice(start..shared_end, left);
-    record
-        .first_chunk_mut()
-        .map(|to| *to = length.to_le_bytes())?;
-    let to = record.get_mut(COUNT_AT..)?.first_chunk_mut::<2>()?;
+    let samples = record.get(shared_end..)?;
+    let mut out = Vec::with_capacity(start + left.len() + samples.len());
+    out.extend_from_slice(record.get(..start)?);
+    out.extend(left);
+    out.extend_from_slice(samples);
+    out.first_chunk_mut().map(|to| *to = length.to_le_bytes())?;
+    let to = out.get_mut(COUNT_AT..)?.first_chunk_mut::<2>()?;
     *to = count.to_le_bytes();
-    Some(())
+    Some(out)
 }
 
 fn skip_value(bytes: &mut &[u8]) -> Option<()> {
@@ -110,9 +108,7 @@ mod tests {
             (vec![], record(&[])),
             (vec!["AC", "GQ", "PID"], all.clone()),
         ] {
-            let mut found = all.clone();
-            keep_info(&mut found, &kept, &header);
-            assert_eq!(found, expected);
+            assert_eq!(keep_info(&all, &kept, &header), Some(expected));
         }
         // Cut within the fields, an unknown key, or an unknown type.
         let mut short = all.clone();
@@ -124,9 +120,7 @@ mod tests {
         let at = odd.len() - 6;
         odd[at] = 0x14;
         for broken in [short, unknown, odd, all[..30].to_vec(), Vec::new()] {
-            let mut found = broken.clone();
-            keep_info(&mut found, &[], &header);
-            assert_eq!(found, broken);
+            assert_eq!(keep_info(&broken, &[], &header), None);
         }
     }
 }

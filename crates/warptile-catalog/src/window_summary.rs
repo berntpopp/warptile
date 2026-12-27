@@ -197,7 +197,8 @@ impl WarptileEngine {
         class: VariantClass,
     ) -> Result<Option<StoredSummary>, CoreError> {
         let ctx = self.query_context();
-        let Some(stored) = ctx.partitions.window_summary(window) else {
+        let stored = ctx.partitions.window_summary(window);
+        let Some(stored) = stored.filter(|_| ctx.call_filter.is_none()) else {
             return Ok(None);
         };
         let summary = self.fetch_summary(stored)?;

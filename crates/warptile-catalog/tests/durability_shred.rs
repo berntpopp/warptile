@@ -112,7 +112,7 @@ async fn shred_erases_every_copy() {
                 r.register_subject_karyotype(victim, SexKaryotype::XY),
                 Err(CoreError::CryptoShredded(_))
             ));
-            assert_eq!(r.subject_karyotype(victim), SexKaryotype::Unknown);
+            assert_eq!(r.subject_karyotype(victim).unwrap(), SexKaryotype::Unknown);
         }
     }
 }

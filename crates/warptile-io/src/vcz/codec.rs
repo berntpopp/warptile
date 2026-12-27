@@ -1,4 +1,4 @@
-//! Zarr v2 metadata JSON schemas, bounded Zstd chunk codec, and `warptile-byte-shuffle` filter
+//! Zarr v2 metadata JSON schemas, bounded Zstd chunk codec, and byte shuffle filter
 //! helpers for [`crate::vcz`].
 
 use std::fs::{self, File};
@@ -13,8 +13,11 @@ use warptile_core::CoreError;
 pub const VCZ_MAX_META_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum permitted decompressed bytes for any single Zarr chunk: `64 MiB`.
 pub const VCZ_MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
-/// Filter identifier recorded in `.zarray` when lossless byte-shuffling is enabled.
-pub const VCZ_FILTER_BYTE_SHUFFLE: &str = "warptile-byte-shuffle";
+/// Filter identifier recorded in `.zarray` when lossless byte-shuffling is enabled: the one of
+/// `numcodecs`, whose bytes are the same, so that other programs can read the store.
+pub const VCZ_FILTER_BYTE_SHUFFLE: &str = "shuffle";
+/// Name of the same filter in older exports.
+const OLD_FILTER_BYTE_SHUFFLE: &str = "warptile-byte-shuffle";
 /// Zstd compressor identifier recorded in `.zarray`.
 pub const VCZ_COMPRESSOR_ZSTD: &str = "zstd";
 /// VCF Zarr schema version recorded in root `.zattrs`.
@@ -173,7 +176,7 @@ pub(super) fn read_chunk_file(
     }
     if let Some(filters) = &meta.filters {
         for flt in filters.iter().rev() {
-            if flt.id == VCZ_FILTER_BYTE_SHUFFLE {
+            if [VCZ_FILTER_BYTE_SHUFFLE, OLD_FILTER_BYTE_SHUFFLE].contains(&flt.id.as_str()) {
                 let elem_size = flt.elementsize.ok_or_else(|| {
                     CoreError::Codec(format!(
                         "VCZ filter '{}' missing elementsize in {}",

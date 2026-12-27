@@ -8,10 +8,12 @@ use crate::analytics_batch::{Batch, Found};
 use crate::analytics_case_control::{
     CaseControlCounts, CaseControlModel, CaseControlTest, NullCache, Trait, TraitKind,
 };
+use crate::analytics_close::Close;
 use crate::analytics_firth::Estimate;
 use crate::analytics_gwas::GwasTraitResult;
 use crate::analytics_null::Null;
 use crate::analytics_planes::{Coded, Planes, commonest};
+use crate::analytics_shared::{Fitted, by_block, project};
 use crate::analytics_sites::SiteGenotypes;
 use crate::analytics_stats::{chi_square_1_tail, fisher_exact_two_sided};
 
@@ -25,6 +27,50 @@ struct Dosage {
     known: usize,
     /// Subjects whose dosage is not 0.
     carriers: u64,
+}
+
+/// The same subjects often lack the next site as well if they are more than one of this many, as on chrY.
+const SUBJECTS_PER_REPEATED: usize = 100;
+
+/// A trait at a site: its counts and the fit without the subjects that lack a genotype.
+struct Without<'a> {
+    counts: CaseControlCounts,
+    /// Those subjects, ascending.
+    gone: Vec<u32>,
+    /// `None` if nobody lacks one, or if the fit is not close to that of everybody.
+    close: Option<Close<'a>>,
+}
+
+/// Products of a dosage with all traits that need no new fit, `None` if a list of carriers is faster.
+fn project_together(
+    traits: &[&Trait],
+    without: &[Without<'_>],
+    dosage: &Dosage,
+) -> Vec<Option<Found>> {
+    let can = |t: &Trait, without: &Without<'_>| {
+        let is_fitted = without.gone.is_empty() || without.close.is_some();
+        t.can_be_close() && t.null.fitted && is_fitted
+    };
+    let pairs = || traits.iter().zip(without);
+    let subjects = traits.first().map_or(0, |t| t.y.len());
+    let dosages = if pairs().any(|(t, without)| can(t, without)) {
+        by_block(subjects, &dosage.others)
+    } else {
+        None
+    };
+    let Some(dosages) = dosages else {
+        return traits.iter().map(|_| None).collect();
+    };
+    let fitted = pairs().filter(|(t, without)| can(t, without));
+    let fitted = fitted.map(|(t, without)| Fitted {
+        y: &t.y,
+        null: &t.null,
+        columns: &t.faster().views.columns,
+        close: without.close.as_ref(),
+    });
+    let mut found = project(&dosages, &fitted.collect::<Vec<_>>()).into_iter();
+    let out = pairs().map(|(t, without)| if can(t, without) { found.next() } else { None });
+    out.collect()
 }
 
 impl CaseControlModel {
@@ -44,31 +90,51 @@ impl CaseControlModel {
             let dosage = first.dosage(site, planes.as_ref(), &counts, &copies);
             // The covariates of the batch are fitted with everybody.
             let complete = !site.absent.iter().any(|s| first.y(*s).is_some());
-            let found = batch.filter(|_| complete && dosage.carriers > 0);
-            let found = found.and_then(|batch| batch.project(&dosage.others, dosage.known));
-            let mut found = found.into_iter().flatten();
-            for &nth in numbers {
-                let t = self.traits.get(nth)?;
-                let counted = t.count(site, planes.as_ref());
-                let result = t.regress(
-                    site,
-                    counted,
-                    &dosage,
-                    found.next(),
-                    cache.get_mut(nth)?,
-                    self.exact,
-                );
+            let fitted: Vec<Option<&Trait>> =
+                numbers.iter().map(|nth| self.traits.get(*nth)).collect();
+            let traits: Vec<&Trait> = fitted.into_iter().collect::<Option<_>>()?;
+            let without: Vec<Without<'_>> = traits
+                .iter()
+                .map(|t| {
+                    let (counts, mut gone) = t.count(site, planes.as_ref());
+                    gone.sort_unstable();
+                    gone.dedup();
+                    let close = (!gone.is_empty()).then(|| t.close(&gone)).flatten();
+                    Without {
+                        counts,
+                        gone,
+                        close,
+                    }
+                })
+                .collect();
+            let found: Vec<Option<Found>> = if let Some(batch) = batch {
+                let found = (complete && dosage.carriers > 0).then_some(batch);
+                let found = found.and_then(|batch| batch.project(&dosage.others, dosage.known));
+                found.into_iter().flatten().map(Some).collect()
+            } else {
+                project_together(&traits, &without, &dosage)
+            };
+            let mut found = found.into_iter();
+            for ((&nth, t), without) in numbers.iter().zip(traits).zip(without) {
+                let found = found.next().flatten();
+                let cache = cache.get_mut(nth)?;
+                let result = t.regress(site, without, &dosage, found, cache, self.exact);
                 *out.get_mut(nth)? = Some(result);
+                // Every thread has a fit per trait here. That without a few subjects seldom serves again.
+                let is_seldom = |(gone, _): &(Vec<u32>, _)| {
+                    gone.len().saturating_mul(SUBJECTS_PER_REPEATED) < t.y.len()
+                };
+                if t.can_be_close() && cache.as_ref().is_some_and(is_seldom) {
+                    *cache = None;
+                }
             }
             Some(())
         };
         for batch in &self.batches {
             visit(&batch.traits, Some(batch));
         }
-        for nth in 0..self.traits.len() {
-            if !self.batches.iter().any(|b| b.traits.contains(&nth)) {
-                visit(&[nth], None);
-            }
+        for alike in &self.alike {
+            visit(alike, None);
         }
         out.into_iter().map(Option::unwrap_or_default).unzip()
     }
@@ -206,41 +272,58 @@ impl Trait {
         out
     }
 
-    /// Tests the trait. `found` are the products with the dosage if they are known.
-    fn regress(
+    /// Counts and the product of the dosage with the trait, without a test.
+    fn sums(
         &self,
         site: &SiteGenotypes,
-        (counts, mut missing): (CaseControlCounts, Vec<u32>),
+        counts: &CaseControlCounts,
         dosage: &Dosage,
-        found: Option<Found>,
-        cache: &mut Option<(Vec<u32>, Option<Null>)>,
-        exact: bool,
-    ) -> (GwasTraitResult, CaseControlCounts) {
-        let mut counts = counts;
-        let absent = site.absent.iter().filter(|s| self.y(**s).is_some());
+        found: Option<&Found>,
+    ) -> GwasTraitResult {
         let gone = site.missing.iter().chain(&site.absent);
         let gone: f64 = gone.filter_map(|s| self.y(*s)).sum();
         let known = dosage.others.iter().take(dosage.known);
-        let differences = found.as_ref().map_or_else(
+        let differences = found.map_or_else(
             || {
                 let known = known.map(|(s, x)| self.y.get(*s).copied().unwrap_or(0.0) * x);
                 known.sum()
             },
             |found| found.xty,
         );
-        let mut result = GwasTraitResult {
+        GwasTraitResult {
             n: counts.cases.n.saturating_add(counts.controls.n),
             ac: counts.cases.ac.saturating_add(counts.controls.ac),
             an: counts.cases.an.saturating_add(counts.controls.an),
             xty: dosage.common.mul_add(self.y_sum - gone, differences),
             ..GwasTraitResult::default()
-        };
+        }
+    }
+
+    /// Tests the trait. `found` are the products with the dosage if they are known.
+    fn regress(
+        &self,
+        site: &SiteGenotypes,
+        without: Without<'_>,
+        dosage: &Dosage,
+        found: Option<Found>,
+        cache: &mut Option<(Vec<u32>, Option<Null>)>,
+        exact: bool,
+    ) -> (GwasTraitResult, CaseControlCounts) {
+        let Without {
+            mut counts,
+            gone: mut missing,
+            close,
+        } = without;
+        let absent = site.absent.iter().filter(|s| self.y(**s).is_some());
+        let mut result = self.sums(site, &counts, dosage, found.as_ref());
         let compared = self.kind == TraitKind::Quantitative || counts.controls.n > 0;
         if dosage.carriers == 0 || counts.cases.n == 0 || !compared {
             return (result, counts);
         }
         if self.relatives.is_some() {
             missing.extend(absent);
+            missing.sort_unstable();
+            missing.dedup();
         }
         let coded = Coded {
             common: dosage.common,
@@ -267,18 +350,39 @@ impl Trait {
             finish(CaseControlTest::ApproximateFirth, &estimate);
             return (result, counts);
         }
+        let mut effort = self.effort(groups, dosage.carriers);
+        effort.visit_all |= exact;
+        let mut projection = found.map(|found| found.projection);
+        if let Some(close) = &close {
+            let found = projection.take();
+            let tested = self.test_without(close, &missing, &coded, effort, found);
+            if let Some((test, estimate)) = tested {
+                finish(test, &estimate);
+                return (result, counts);
+            }
+        }
+        let refit = |cache: &mut Option<(Vec<u32>, Option<Null>)>| {
+            if cache.as_ref().is_none_or(|(key, _)| *key != missing) {
+                *cache = Some((missing.clone(), self.null_without(&missing)));
+            }
+        };
+        if !missing.is_empty() {
+            let found = || {
+                refit(cache);
+                let null = cache.as_ref()?.1.as_ref().filter(|null| null.fitted)?;
+                null.project(&coded.others, &self.rows)
+            };
+            if let Some((test, estimate)) = self.test_apart(&missing, &coded, effort, found) {
+                finish(test, &estimate);
+                return (result, counts);
+            }
+        }
         let null = if missing.is_empty() {
             Some(&self.null)
         } else {
-            missing.sort_unstable();
-            missing.dedup();
-            if cache.as_ref().is_none_or(|(key, _)| *key != missing) {
-                let null = self.null_without(&missing);
-                *cache = Some((missing, null));
-            }
+            refit(cache);
             cache.as_ref().and_then(|(_, null)| null.as_ref())
         };
-        let projection = found.map(|found| found.projection);
         if self.kind == TraitKind::Quantitative {
             if let Some(slope) = null.and_then(|null| self.slope(null, &coded, projection)) {
                 (result.beta, result.se) = (Some(slope.beta), Some(slope.se));
@@ -296,7 +400,6 @@ impl Trait {
             finish(CaseControlTest::ApproximateFirth, &estimate);
             return (result, counts);
         }
-        let effort = self.effort(groups, dosage.carriers);
         if let Some((test, estimate)) = self.test(null, &coded, effort, projection) {
             finish(test, &estimate);
         }
@@ -305,103 +408,5 @@ impl Trait {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-
-    use super::*;
-    use crate::analytics_covariates::GwasCovariates;
-    use crate::analytics_relatives::Relatives;
-
-    const SUBJECTS: u32 = 240;
-
-    /// A number between 0 and 1 without a pattern.
-    fn noise(seed: u32) -> f64 {
-        ((f64::from(seed) * 12.9898).sin() * 43_758.545)
-            .fract()
-            .abs()
-    }
-
-    fn model(kind: TraitKind) -> CaseControlModel {
-        let value = |t: u32, s: u32| {
-            // Families of three share a part of the trait.
-            let value = noise(1_000 * t + s) + noise(7_777 + 100 * t + s / 3);
-            // The last trait has other subjects.
-            let is_left_out = s % 11 == 4 || (t == 4 && s.is_multiple_of(7));
-            let value = match kind {
-                TraitKind::Quantitative => value,
-                TraitKind::CaseControl => f64::from(u8::from(value > 1.1)),
-            };
-            (!is_left_out).then_some(value)
-        };
-        let phenotypes: Vec<Vec<Option<f64>>> = (0..5)
-            .map(|t| (0..SUBJECTS).map(|s| value(t, s)).collect())
-            .collect();
-        let covariates = GwasCovariates {
-            names: vec!["age".to_owned(), "sex".to_owned()],
-            columns: vec![
-                (0..SUBJECTS).map(|s| Some(noise(90_000 + s))).collect(),
-                (0..SUBJECTS).map(|s| Some(f64::from(s % 2))).collect(),
-            ],
-        };
-        let subjects = usize::try_from(SUBJECTS).unwrap();
-        // Half of the families are known to be related.
-        let families = (0..SUBJECTS / 6).map(|f| 3 * f);
-        let pairs: Vec<(u32, u32, f64)> = families
-            .flat_map(|f| [(f, f + 1, 0.25), (f + 1, f + 2, 0.125), (f, f + 2, 0.25)])
-            .collect();
-        let relatives = Relatives::new(&pairs, subjects).unwrap();
-        let mut model =
-            CaseControlModel::new(kind, &phenotypes, Some(&covariates), &[], subjects).unwrap();
-        model.correct_for(&relatives).unwrap();
-        model
-    }
-
-    /// `frequency` of the allele, and whether some subjects lack a copy of the locus.
-    fn site(seed: u32, frequency: f64, some_absent: bool) -> SiteGenotypes {
-        let mut site = SiteGenotypes::default();
-        for s in 0..SUBJECTS {
-            let copies = [1, 2].map(|k| u8::from(noise(seed * 5_000 + k * 1_300 + s) < frequency));
-            if some_absent && s % 23 == 5 {
-                site.absent.push(s);
-            } else if s % 19 == 7 {
-                site.missing.push(s);
-            } else if copies[0] + copies[1] > 0 {
-                site.carriers.push((s, copies[0] + copies[1]));
-            }
-        }
-        site
-    }
-
-    #[test]
-    fn traits_have_the_same_results_together_as_alone() {
-        for kind in [TraitKind::Quantitative, TraitKind::CaseControl] {
-            let together = model(kind);
-            let sizes: Vec<usize> = together.batches.iter().map(|b| b.traits.len()).collect();
-            assert_eq!(sizes, [4], "the trait with other subjects is on its own");
-            let mut alone = model(kind);
-            alone.batches.clear();
-            let (mut first_cache, mut second_cache) = (Vec::new(), Vec::new());
-            let mut tested = 0;
-            for (nth, frequency) in [0.0, 0.01, 0.03, 0.2, 0.5, 0.8, 0.97].iter().enumerate() {
-                for some_absent in [false, true] {
-                    let site = site(u32::try_from(nth).unwrap(), *frequency, some_absent);
-                    let (first, first_counts) = together.regress(&site, |_| 2, &mut first_cache);
-                    let (second, second_counts) = alone.regress(&site, |_| 2, &mut second_cache);
-                    assert_eq!(first_counts, second_counts);
-                    for (a, b) in first.iter().zip(&second) {
-                        assert_eq!([a.n, a.ac, a.an], [b.n, b.ac, b.an]);
-                        assert!((a.xty - b.xty).abs() < 1e-9);
-                        let statistics = |r: &GwasTraitResult| [r.beta, r.se, r.t_stat, r.p_value];
-                        for (a, b) in statistics(a).into_iter().zip(statistics(b)) {
-                            assert_eq!(a.is_some(), b.is_some());
-                            let (a, b) = (a.unwrap_or(0.0), b.unwrap_or(0.0));
-                            assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0), "{a} {b}");
-                        }
-                        tested += usize::from(a.beta.is_some());
-                    }
-                }
-            }
-            assert!(tested >= 50, "{tested}");
-        }
-    }
-}
+#[path = "analytics_allele_test_tests.rs"]
+mod tests;

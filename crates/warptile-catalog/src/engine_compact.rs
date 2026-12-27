@@ -1,10 +1,12 @@
 //! Single-CAS batched `.wtl` stripe compactions on [`WarptileEngine`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use warptile_core::{CoreError, SubjectStripeId, WindowId};
-use warptile_stripe::{SuperTileView, TileView};
+use croaring::Bitmap;
+use warptile_core::{
+    CallsetId, CoreError, GlobalSubjectId, LocalSubjectId, SubjectStripeId, WindowId,
+};
 
 use crate::compactor::{
     CompactionDecision, CompactionOptions, PlaneChange, StripeCompactionResult, WindowInput,
@@ -13,20 +15,108 @@ use crate::compactor::{
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::engine_commit::StagedStripeCompaction;
-use crate::engine_rewrite::{NewTile, StoredWindow, rewrite_windows};
+use crate::engine_rewrite::{NewTile, Room, StoredWindow, TileBytes, rewrite_windows};
 use crate::facts::Fact;
-use crate::memwal::{CATALOG_WINDOW, WalEntry};
+use crate::manifest::StripeStateRef;
+use crate::memwal::{CATALOG_WINDOW, WalEntry, WalRecord};
+use crate::query_overlay::wal_subjects;
 use crate::slot_swaps::{SlotSwaps, SwapCount};
-use crate::tile_codec::{TileAuxData, classify_live_planes, extract_facts_from_tile_view};
+use crate::tile_codec::{classify_live_planes, extract_facts_from_tile_view};
+use crate::tile_exchange::{Changes, ExchangedTile, Part};
 
-/// Windows compacted at a time. The facts of a dense window of 3,202 subjects take about 250 MB.
-const MAX_WINDOWS: usize = 4;
+/// People in the log of a stripe of whom its tiles have nothing.
+#[derive(Clone, Copy)]
+pub(crate) struct Newcomers {
+    /// People of the stripe without them.
+    before: u64,
+    added: u64,
+}
+
+impl Newcomers {
+    /// Parts of `tile` that stay as they are.
+    fn kept(self, tile: &StripeStateRef, engine: &WarptileEngine) -> usize {
+        let limits = engine.config.tile_part_limits;
+        limits.kept(&tile.sizes(self.before), self.added)
+    }
+}
 
 struct WindowCounts {
-    facts_before: u64,
-    facts_after: u64,
+    /// Whether [`Followed::kept`] applies.
+    is_part: bool,
     plane_changes: Vec<PlaneChange>,
     swapped: Vec<SwapCount>,
+}
+
+/// Tiles that stay when new people get a part of their own.
+struct Followed {
+    tile: StripeStateRef,
+    /// How many of its parts stay. The others are united with the new one.
+    kept: usize,
+}
+
+impl Followed {
+    /// Drops what stays from `stored` and returns `true`, or returns `false` if [`Changes`] need all of
+    /// it. What has parts already was looked at when it got the first one.
+    fn follow(&self, stored: &mut Vec<TileBytes>, skip_aux: bool) -> Result<bool, CoreError> {
+        if !self.tile.parts.is_empty() {
+            return Ok(true);
+        }
+        for (wtl, aux) in stored.iter() {
+            if !Part::decode(wtl.clone(), aux.clone(), skip_aux)?.can_exchange() {
+                return Ok(false);
+            }
+        }
+        stored.clear();
+        Ok(true)
+    }
+
+    /// What has to be read of the tile.
+    fn to_read(&self) -> Option<StripeStateRef> {
+        if self.tile.parts.is_empty() {
+            return Some(self.tile.clone());
+        }
+        self.tile.without_first(self.kept)
+    }
+}
+
+/// Applies `changes` to one window. Returns `None` if there is too little `room` for the facts of
+/// everybody, which only tiles in an older form need.
+fn compact_stored(
+    place: (SubjectStripeId, WindowId, u64),
+    stored: StoredWindow,
+    changes: &Changes<'_>,
+    (skip_aux, room): (bool, Room),
+) -> Result<Option<ExchangedTile>, CoreError> {
+    let (stripe, window, generation) = place;
+    if room == Room::Planes {
+        let parts = stored.parts.into_iter();
+        let parts = parts.map(|(wtl, aux)| Part::decode(wtl, aux, skip_aux));
+        let parts: Vec<Part> = parts.collect::<Result<_, _>>()?;
+        if !parts.iter().all(Part::can_exchange) {
+            return Ok(None);
+        }
+        return changes.apply(place, parts, skip_aux).map(Some);
+    }
+    let mut base = BTreeMap::new();
+    if let Some((wtl, aux)) = stored.one_tile(stripe, generation)? {
+        let part = Part::decode(wtl, aux, skip_aux)?;
+        base = extract_facts_from_tile_view(stripe, &part.view, part.aux.as_ref())?;
+    }
+    let previous: Vec<Fact> = base.keys().copied().collect();
+    let input = WindowInput {
+        stripe,
+        window,
+        generation,
+        base,
+        wal: changes.wal,
+        swaps: changes.swaps,
+    };
+    let out = compact_window(input, changes.vector, skip_aux)?;
+    Ok(Some(ExchangedTile {
+        encoded: out.encoded,
+        previous: classify_live_planes(&previous),
+        swapped: out.swapped,
+    }))
 }
 
 impl WarptileEngine {
@@ -75,6 +165,23 @@ impl WarptileEngine {
         stripes: &[SubjectStripeId],
         options: CompactionOptions,
     ) -> Result<Vec<StripeCompactionResult>, CoreError> {
+        self.compact_stripes_with(stripes, options, false).await
+    }
+
+    /// Folds the log of `stripes` into their tiles. If it has only people who are new, they get a
+    /// part of their own, so that the tiles of the others need not be written again.
+    pub(crate) async fn fold_log(&mut self, stripes: &[SubjectStripeId]) -> Result<(), CoreError> {
+        let options = CompactionOptions { force: true };
+        self.compact_stripes_with(stripes, options, true).await?;
+        Ok(())
+    }
+
+    async fn compact_stripes_with(
+        &mut self,
+        stripes: &[SubjectStripeId],
+        options: CompactionOptions,
+        into_parts: bool,
+    ) -> Result<Vec<StripeCompactionResult>, CoreError> {
         if stripes.is_empty() {
             return Ok(Vec::new());
         }
@@ -90,8 +197,14 @@ impl WarptileEngine {
             let CompactionDecision::Compact { forced, .. } = decision else {
                 continue;
             };
+            let newcomers = if into_parts {
+                self.newcomers_in_log(vector, wal_snap_lsn)?
+            } else {
+                None
+            };
+            let more = (None, newcomers);
             let (tiles, result, _) = self
-                .rewrite_compacted(vector, forced, wal_snap_lsn, None)
+                .rewrite_compacted(vector, forced, wal_snap_lsn, more)
                 .await?;
             staged.push(tiles);
             results.push(result);
@@ -104,13 +217,14 @@ impl WarptileEngine {
 
     /// Rewrites the stripe of `vector` one window at a time and stores the new tiles without
     /// committing them. With `swaps`, some slots get other facts on the way; what each of them lost
-    /// and gained is returned.
+    /// and gained is returned. `newcomers` get parts of their own where the tile of the others is
+    /// large.
     pub(crate) async fn rewrite_compacted(
         &self,
         vector: &StripeMvccVector,
         forced: bool,
         wal_snap_lsn: u64,
-        swaps: Option<Arc<SlotSwaps>>,
+        (swaps, newcomers): (Option<Arc<SlotSwaps>>, Option<Newcomers>),
     ) -> Result<
         (
             StagedStripeCompaction,
@@ -131,61 +245,76 @@ impl WarptileEngine {
         for window in wal.keys().copied().chain(added) {
             windows.entry(window).or_insert(None);
         }
+        let mut followed: BTreeMap<WindowId, Followed> = BTreeMap::new();
+        if let Some(people) = newcomers {
+            windows.retain(|window, _| wal.contains_key(window));
+            for (window, old) in &mut windows {
+                let Some(tile) = old.take_if(|tile| people.kept(tile, self) > 0) else {
+                    continue;
+                };
+                let kept = people.kept(&tile, self);
+                let tile = Followed { tile, kept };
+                *old = tile.to_read();
+                followed.insert(*window, tile);
+            }
+        }
+        let followed = Arc::new(followed);
+        let of_window = Arc::clone(&followed);
         let skip_aux = !self.storage_profile().has_aux_column();
         let vector = vector.clone();
-        let rewrite = move |stored: StoredWindow| {
+        let rewrite = move |mut stored: StoredWindow, room| {
             let window = stored.window;
-            let base = match stored.tile {
-                Some((wtl, aux)) => {
-                    let view = TileView::from(SuperTileView::open(wtl)?);
-                    let aux = aux.map(|raw| TileAuxData::decode_from_detached_column(&raw));
-                    extract_facts_from_tile_view(stripe, &view, aux.transpose()?.as_ref())?
-                }
-                None => BTreeMap::new(),
+            let is_part = match of_window.get(&window) {
+                Some(followed) => followed.follow(&mut stored.parts, skip_aux)?,
+                None => false,
             };
-            let previous: Vec<Fact> = base.keys().copied().collect();
-            let previous = classify_live_planes(&previous);
-            let input = WindowInput {
-                stripe,
-                window,
-                generation,
-                base,
+            let changes = Changes {
+                vector: &vector,
                 wal: wal.get(&window).map_or(&[], Vec::as_slice),
                 swaps: swaps.as_deref(),
             };
-            let out = compact_window(input, &vector, skip_aux)?;
+            let place = (stripe, window, generation);
+            let out = compact_stored(place, stored, &changes, (skip_aux, room))?;
+            let Some(out) = out else {
+                return Ok(None);
+            };
             let mut counts = WindowCounts {
-                facts_before: out.facts_before,
-                facts_after: out.facts_after,
+                is_part,
                 plane_changes: Vec::new(),
                 swapped: out.swapped,
             };
             let tile = out.encoded.map(|encoded| {
-                counts.plane_changes = plane_changes(window, &previous, &encoded.planes);
+                counts.plane_changes = plane_changes(window, &out.previous, &encoded.planes);
                 NewTile {
                     aux_needed_for_an: aux_needed_for_an(&encoded),
                     wtl_bytes: encoded.wtl_bytes,
                     aux_col_bytes: encoded.aux_col_bytes,
                 }
             });
-            Ok((tile, counts))
+            Ok(Some((tile, counts)))
         };
         let tiles = (stripe, generation, folded_lsn);
         let windows = windows.into_iter().collect();
-        let done = rewrite_windows(&self.store, windows, tiles, MAX_WINDOWS, rewrite).await?;
+        let done = rewrite_windows(self.packing(), windows, tiles, rewrite).await?;
 
         let mut uploaded_tiles = Vec::with_capacity(done.len());
         let mut swapped = Vec::new();
         for window in done {
             swapped.extend(window.info.swapped);
-            result.add_window(
-                window.info.facts_before,
-                window.info.facts_after,
-                window.info.plane_changes,
-            );
-            match window.state_ref {
-                Some(state) => uploaded_tiles.push((window.window, state)),
-                None => result.removed_windows.push(window.window),
+            result.add_window(window.info.plane_changes);
+            let followed = followed.get(&window.window);
+            let followed = followed.filter(|_| window.info.is_part).zip(newcomers);
+            match (window.state_ref, followed) {
+                (Some(new), Some((old, people))) => {
+                    let state = old
+                        .tile
+                        .followed_by(old.kept, new, people.added, !skip_aux)?;
+                    uploaded_tiles.push((window.window, state));
+                }
+                (Some(state), None) => uploaded_tiles.push((window.window, state)),
+                // Nothing was added to the old parts.
+                (None, Some(_)) => {}
+                (None, None) => result.removed_windows.push(window.window),
             }
         }
         let staged = StagedStripeCompaction {
@@ -195,8 +324,53 @@ impl WarptileEngine {
             purged_vector: result.vector.clone(),
             uploaded_tiles,
             removed_windows: result.removed_windows.clone(),
+            summaries: Vec::new(),
         };
         Ok((staged, result, swapped))
+    }
+
+    /// The people of `vector` in its log if they have nothing in the tiles, and nobody was deleted.
+    fn newcomers_in_log(
+        &self,
+        vector: &StripeMvccVector,
+        upper_lsn: u64,
+    ) -> Result<Option<Newcomers>, CoreError> {
+        if vector.tombstone_count() > 0 {
+            return Ok(None);
+        }
+        let log = self.wal.view_at(upper_lsn);
+        // A registration leaves the log together with the facts of its callset.
+        let registered = log.entries(CATALOG_WINDOW, vector.stripe);
+        let registered = registered.filter_map(|entry| match &entry.record {
+            WalRecord::RegisterCallset(new) if !new.kept && new.replaces.is_none() => {
+                Some(new.callset_id)
+            }
+            _ => None,
+        });
+        let registered: BTreeSet<CallsetId> = registered.collect();
+        let mut people = Bitmap::new();
+        for window in log.windows_of_stripe(vector.stripe) {
+            if window != CATALOG_WINDOW {
+                people.or_inplace(&wal_subjects(window, log.entries(window, vector.stripe)));
+            }
+        }
+        for local in people.iter() {
+            let local = u16::try_from(local).map_err(|_| CoreError::IntegerOverflow {
+                context: "subject of a log entry",
+            })?;
+            let local = LocalSubjectId(local);
+            let subject = GlobalSubjectId::from_stripe_and_local(vector.stripe, local);
+            let callsets = self.partitions.callsets_of(subject);
+            if callsets.is_empty() || !callsets.iter().all(|id| registered.contains(id)) {
+                return Ok(None);
+            }
+        }
+        let added = people.cardinality();
+        let before = vector.registered_subjects.cardinality();
+        Ok(Some(Newcomers {
+            before: before.saturating_sub(added),
+            added,
+        }))
     }
 
     /// Log entries of `stripe` up to `upper_lsn` by window, in log order.

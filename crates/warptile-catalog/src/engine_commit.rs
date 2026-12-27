@@ -16,15 +16,17 @@ use crate::blob_pack::{BlobPackBuilder, BlobPackDescriptor};
 use crate::deletion_vectors::{EncodedVector, StripeMvccVector};
 use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::engine_gc::page_keys;
-use crate::engine_rebase::{collect_referenced_keys, partition_obsolete_segments};
+use crate::engine_rebase::{collect_keys_beside, partition_obsolete_segments, retain_unshared};
+use crate::engine_repack::{ANNOTATION_EXTENSION, ANNOTATIONS};
 use crate::frame::{delete_objects, fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, HeaderTemplateEntry, ManifestSnapshot,
-    PartitionPointers, StripeStateRef, StripeVectorRecord, VectorRef,
+    PartitionPointers, StripeStateRef, StripeVectorRecord, VectorRef, WindowSummaryRef,
 };
 use crate::manifest_manager::jittered_backoff;
-use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalEntry, WalSegmentRef};
+use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalSegmentRef};
 use crate::memwal_segment::{fetch_segments, is_segment_key, write_segment};
+use crate::packed::Packer;
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
 
 /// Pre-uploaded immutable artifacts for a batch of compacted stripes, applied atomically in one CAS.
@@ -35,6 +37,8 @@ pub(crate) struct StagedStripeCompaction {
     pub(crate) purged_vector: StripeMvccVector,
     pub(crate) uploaded_tiles: Vec<(WindowId, StripeStateRef)>,
     pub(crate) removed_windows: Vec<WindowId>,
+    /// Summaries that are right once the tiles are stored.
+    pub(crate) summaries: Vec<(WindowId, WindowSummaryRef)>,
 }
 
 impl StagedStripeCompaction {
@@ -118,7 +122,8 @@ impl WarptileEngine {
     }
 
     /// Uploads the pending `MemWAL` entries that `compactions` do not fold, as a segment that is
-    /// live only once the manifest references it.
+    /// live only once the manifest references it. Karyotypes are complete in the pages of the same
+    /// commit, and nothing else asks for them, while a cohort file may have one for each person.
     async fn stage_pending_segment(
         &self,
         compactions: &[StagedStripeCompaction],
@@ -133,6 +138,7 @@ impl WarptileEngine {
             .into_iter()
             .filter(|e| {
                 e.shard.stripe != WINDOW_GLOBAL_STRIPE
+                    && !matches!(e.record, WalRecord::SetKaryotype { .. })
                     && folded.get(&e.shard.stripe).is_none_or(|&lsn| e.lsn > lsn)
             })
             .collect();
@@ -179,6 +185,9 @@ impl WarptileEngine {
             }
             for (window, sref) in &comp.uploaded_tiles {
                 parts.set_tile_stripe(*window, comp.stripe, Some(sref.clone()), &mut dirty);
+            }
+            for (window, summary) in &comp.summaries {
+                parts.set_window_summary(*window, summary.clone(), &mut dirty);
             }
         }
         for (&window, built) in annotations {
@@ -239,9 +248,6 @@ impl WarptileEngine {
             .stage_commit(compactions, bulk, staged_seal.as_ref(), &annotations)
             .await?;
 
-        let mut old_refs = BTreeSet::new();
-        collect_referenced_keys(&self.committed, &self.committed_partitions, &mut old_refs);
-
         let base_seq = self.committed.seq;
         let mut last_err = CoreError::CasConflict {
             expected: base_seq.0,
@@ -273,11 +279,21 @@ impl WarptileEngine {
                 .write_dirty_to_kv(&self.manifests, &cand.snap.partitions, &cand.dirty)
                 .await?;
             cand.snap.counts = cand.parts.counts();
-            cand.parts.callsets.ensure_read()?;
             cand.snap.wal_open = self.writer.claimed && self.config.durable_wal;
 
             let mut new_refs = BTreeSet::new();
-            collect_referenced_keys(&cand.snap, &cand.parts, &mut new_refs);
+            let mut old_refs = BTreeSet::new();
+            let (before, now) = (&self.committed_partitions, &cand.parts);
+            collect_keys_beside(&cand.snap, now, Some(before), &mut new_refs);
+            collect_keys_beside(&self.committed, before, Some(now), &mut old_refs);
+            // Pages of packs that this commit does not change need no look.
+            let (new, old) = (
+                &cand.parts.blob_packs,
+                &self.committed_partitions.blob_packs,
+            );
+            new_refs.extend(new.objects_missing_in(old, &cand.dirty.pack_buckets));
+            let dropped_packs = old.objects_missing_in(new, &cand.dirty.pack_buckets);
+            cand.parts.ensure_read()?;
             self.verify_objects_exist(new_refs.difference(&old_refs))
                 .await?;
 
@@ -290,7 +306,10 @@ impl WarptileEngine {
                             .iter()
                             .map(|s| s.object_key.clone()),
                     );
-                    let dropped = old_refs.difference(&new_refs).cloned().collect();
+                    let mut dropped: BTreeSet<String> =
+                        old_refs.difference(&new_refs).cloned().collect();
+                    retain_unshared(&mut dropped, &cand.parts, &self.committed_partitions);
+                    dropped.extend(dropped_packs);
                     self.note_superseded(latest.seq, &snap.partitions);
                     let next = StagedCommit { snap, ..cand };
                     self.install_commit(next, compactions, annotations, foreign_wal);
@@ -346,9 +365,7 @@ impl WarptileEngine {
             self.wal.clear_sealed_capsule_journals(open.pack_id());
         }
         self.packs.discard_open();
-        for desc in next.parts.blob_packs.values() {
-            self.packs.register_descriptor(desc.clone());
-        }
+        self.packs.adopt(&next.parts.blob_packs);
         let head_lsn = self.wal.last_lsn();
         self.wal.mark_durable(head_lsn);
         self.wal.evict_stripe_up_to(WINDOW_GLOBAL_STRIPE, head_lsn);
@@ -398,6 +415,9 @@ impl WarptileEngine {
         &self,
     ) -> Result<BTreeMap<WindowId, Option<BuiltAnnotation>>, CoreError> {
         let mut out = BTreeMap::new();
+        let (store, limits) = self.packing();
+        let prefix = ANNOTATIONS.to_owned();
+        let mut packer = Packer::new(store, prefix, ANNOTATION_EXTENSION, limits);
         for (&window, staged_map) in &self.staged_annotations {
             let mut merged: BTreeMap<AlleleUid, ConsequenceSet> = BTreeMap::new();
             if let Some(existing_ref) = self.partitions.annotations.get(&window) {
@@ -430,25 +450,21 @@ impl WarptileEngine {
             }
             let bytes = table.encode()?;
             let byte_len = len_u64(bytes.len(), "annotation table length")?;
-            let uid_tok = fresh_object_uid()?;
-            let object_key = format!(
-                "{DATA_PREFIX}/annotations/c{:05}_w{:010}/{uid_tok}.wtl.ann",
-                window.contig.0, window.window_idx
-            );
-            put_create_bytes(&self.store, &object_key, bytes).await?;
-            let allele_count = u32::try_from(table.len()).unwrap_or(u32::MAX);
-            out.insert(
+            let reference = AnnotationTableRef {
                 window,
-                Some(BuiltAnnotation {
-                    reference: AnnotationTableRef {
-                        window,
-                        object_key,
-                        byte_len,
-                        allele_count,
-                    },
-                    table: Arc::new(table),
-                }),
-            );
+                object_key: String::new(),
+                byte_len,
+                allele_count: u32::try_from(table.len()).unwrap_or(u32::MAX),
+            };
+            let table = Arc::new(table);
+            let built = BuiltAnnotation { reference, table };
+            packer.add(built, &[&bytes]).await?;
+        }
+        for (mut built, keys) in packer.finish().await? {
+            for object_key in keys {
+                built.reference.object_key = object_key;
+            }
+            out.insert(built.reference.window, Some(built));
         }
         Ok(out)
     }

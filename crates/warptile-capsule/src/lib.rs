@@ -27,6 +27,7 @@ pub mod header_store;
 mod keyring_disk;
 mod keyring_file;
 mod keyring_mem;
+mod merge;
 #[cfg(test)]
 mod mutation_tests;
 pub mod quantize;
@@ -73,7 +74,7 @@ pub use quantize::{GT_FLAG_OTHER_ALT, PackedQuality, QuantizedCall};
 pub use quantized_phase::CallPhaseSet;
 pub use quantized_source::QuantizedSource;
 pub use reader::{CapsuleOpenOptions, WarpCapsuleReader};
-pub use reads::{CallReads, LARGEST_ROUNDED_DEPTH, ReadCount, ReadShare};
+pub use reads::{CallReads, LARGEST_ROUNDED_DEPTH, ReadCount, ReadShare, StoredReads};
 pub use site_calls::{SiteCall, SiteCallIter, SiteCalls};
 pub use uid_cache::{UidCacheStats, reset_thread_uid_cache_stats, thread_uid_cache_stats};
 pub use writer::WarpCapsuleWriter;

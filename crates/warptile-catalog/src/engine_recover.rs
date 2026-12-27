@@ -4,10 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use object_store::ObjectStore;
-use object_store::ObjectStoreExt as _;
-use object_store::path::Path;
 use tokio::task::JoinSet;
 use warptile_core::{CoreError, SubjectStripeId};
 
@@ -15,10 +12,9 @@ use crate::blob_pack::BlobPackManager;
 use crate::callset_stored::StoredPages;
 use crate::compactor::StripeCompactor;
 use crate::deletion_vectors::StripeMvccVector;
-use crate::engine::{DATA_PREFIX, EngineConfig, WarptileEngine};
+use crate::engine::{DATA_PREFIX, EngineConfig, WarptileEngine, fetch};
 use crate::engine_replay::OpenedState;
 use crate::engine_writer::WriterState;
-use crate::frame::store_err;
 use crate::kv::ObjectStoreCatalogKv;
 use crate::manifest::{ManifestManager, ManifestSnapshot, VectorRef};
 use crate::memwal::WalSegmentRef;
@@ -72,14 +68,6 @@ pub(crate) async fn load_vectors(
         out.insert(stripe, vector);
     }
     Ok(out)
-}
-
-pub(crate) async fn fetch(store: &Arc<dyn ObjectStore>, key: &str) -> Result<Bytes, CoreError> {
-    let result = store
-        .get(&Path::from(key))
-        .await
-        .map_err(|e| store_err(&e))?;
-    result.bytes().await.map_err(|e| store_err(&e))
 }
 
 /// Loads the referenced WAL segments of `snapshot`, split into entries whose catalog changes the
@@ -173,23 +161,23 @@ impl WarptileEngine {
         snapshot: ManifestSnapshot,
         on_demand: bool,
     ) -> Result<OpenedState, CoreError> {
+        let pages = StoredPages::new(store, manifests.kv());
         let partitions = if on_demand {
-            let pages = StoredPages::new(store, manifests.kv());
-            Box::pin(CatalogPartitions::load_on_demand(
-                manifests, &snapshot, &pages,
-            ))
-            .await?
+            let load = CatalogPartitions::load_on_demand(manifests, &snapshot, &pages);
+            Box::pin(load).await?
         } else {
-            Box::pin(CatalogPartitions::load(manifests, &snapshot.partitions)).await?
+            let pointers = &snapshot.partitions;
+            let load = CatalogPartitions::load_for_reading(manifests, pointers, pages, true);
+            Box::pin(load).await?
         };
         let vectors = load_vectors(store, &partitions).await?;
         let (live, mut unapplied) = load_referenced_wal(store, &snapshot, &partitions).await?;
         let mut state = OpenedState {
             wal: wal_after(&snapshot, live),
-            packs: BlobPackManager::with_descriptors(
+            packs: BlobPackManager::with_packs(
                 store.clone(),
                 DATA_PREFIX,
-                partitions.blob_packs.values().cloned(),
+                partitions.blob_packs.clone(),
             ),
             staged: snapshot.clone(),
             committed_partitions: partitions.clone(),
@@ -220,6 +208,7 @@ impl WarptileEngine {
         unapplied.sort_by_key(|e| e.lsn);
         state.find_unlogged_packs(&unapplied).await?;
         state.replay(unapplied)?;
+        state.partitions.ensure_read()?;
         Ok(state)
     }
 
@@ -237,6 +226,7 @@ impl WarptileEngine {
             .with_local_root(manifests.kv().local_root_of(&store));
         Self {
             query_override: None,
+            call_filter: None,
             store,
             manifests,
             packs: state.packs,
@@ -256,15 +246,16 @@ impl WarptileEngine {
             writer,
             redactions: None,
             added_people: Box::default(),
+            deactivated: Box::default(),
             guard: None,
             held: None,
         }
     }
 
     /// Opens an existing catalog in read-only fast-query mode without bootstrapping, skipping
-    /// `cs/` and `pack/` KV partitions via [`CatalogPartitions::load_query_minimal`] and avoiding
-    /// double-cloning partition maps. While a writer is active, or after one was interrupted, the
-    /// acknowledged changes that no snapshot holds yet are replayed as in a normal open.
+    /// the pages of callsets and packs and avoiding double-cloning partition maps. While a writer is
+    /// active, or after one was interrupted, the acknowledged changes that no snapshot holds yet are
+    /// replayed as in a normal open.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if the catalog manifest has not been initialized, or
@@ -301,11 +292,10 @@ impl WarptileEngine {
         if snapshot.wal_open && !unreferenced_tail(store, &snapshot).await?.is_empty() {
             return Box::pin(Self::load_state(store, manifests, snapshot, false)).await;
         }
-        let partitions = Box::pin(CatalogPartitions::load_query_minimal(
-            manifests,
-            &snapshot.partitions,
-        ))
-        .await?;
+        let pages = StoredPages::new(store, manifests.kv());
+        let pointers = &snapshot.partitions;
+        let load = CatalogPartitions::load_for_reading(manifests, pointers, pages, false);
+        let partitions = Box::pin(load).await?;
         let vectors = load_vectors(store, &partitions).await?;
         let (live, unapplied) = load_referenced_wal(store, &snapshot, &partitions).await?;
         if !unapplied.is_empty() {
@@ -313,11 +303,7 @@ impl WarptileEngine {
         }
         Ok(OpenedState {
             wal: wal_after(&snapshot, live),
-            packs: BlobPackManager::with_descriptors(
-                store.clone(),
-                DATA_PREFIX,
-                std::iter::empty(),
-            ),
+            packs: BlobPackManager::new(store.clone(), DATA_PREFIX),
             staged: snapshot.clone(),
             committed: snapshot,
             committed_partitions: CatalogPartitions::default(),

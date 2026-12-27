@@ -19,11 +19,12 @@ use warptile_core::{
 use warptile_stripe::{AlleleAnnotationTable, TileView};
 
 use crate::blob_pack::BlobPackManager;
+use crate::call_filter::CallFilter;
 use crate::compactor::StripeCompactor;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine_batch::DEFAULT_MANY_CHANGES;
 use crate::engine_gc::DEFAULT_GC_GRACE;
-pub(crate) use crate::engine_recover::{fetch, load_vectors};
+pub(crate) use crate::engine_recover::load_vectors;
 use crate::engine_shred::Redactions;
 use crate::engine_writer::WriterState;
 use crate::kv::{CasStrategy, ObjectStoreCatalogKv};
@@ -36,6 +37,8 @@ use crate::memwal::ShardedMemWal;
 use crate::model::{
     CallsetStatus, CarrierCall, EngineSummary, LocusQuery, LocusQueryResult, PlaneEntry, WitnessHit,
 };
+use crate::packed::PackLimits;
+pub(crate) use crate::packed::read_stored as fetch;
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
 use crate::query::{QueryContext, ScanSubjects};
 use crate::tile_cache::{
@@ -44,6 +47,7 @@ use crate::tile_cache::{
 use crate::tile_codec::lookup_allele_plane_in_view;
 use crate::tile_parts::TilePartLimits;
 use crate::window_summary_add::AddedPeople;
+use crate::window_summary_change::DeactivatedPeople;
 
 /// Object-store prefix for catalog data objects (packs, WAL, `.wtl` tiles, vectors, columns, annotations).
 pub(crate) const DATA_PREFIX: &str = "data";
@@ -86,6 +90,8 @@ pub struct EngineConfig {
     pub many_changes: usize,
     /// When bulk imports add a part to a tile instead of writing it again.
     pub tile_part_limits: TilePartLimits,
+    /// How much data is packed into one object.
+    pub pack_limits: PackLimits,
     /// Read catalog pages of callsets only when somebody asks for a callset in them. For a writer
     /// that concerns few people. A page that cannot be read fails the next commit, not the call that
     /// needs it, see [`CallsetTable::ensure_read`](crate::CallsetTable::ensure_read).
@@ -109,6 +115,7 @@ impl Default for EngineConfig {
             gc_grace: DEFAULT_GC_GRACE,
             many_changes: DEFAULT_MANY_CHANGES,
             tile_part_limits: TilePartLimits::default(),
+            pack_limits: PackLimits::default(),
             callsets_on_demand: false,
         }
     }
@@ -134,10 +141,12 @@ pub struct WarptileEngine {
     pub(crate) config: EngineConfig,
     /// Policy used by queries instead of the stored one; never persisted.
     pub(crate) query_override: Option<QueryPolicy>,
+    pub(crate) call_filter: Option<Box<CallFilter>>,
     pub(crate) writer: WriterState,
-    pub(crate) redactions: Option<Redactions>,
+    pub(crate) redactions: Option<Box<Redactions>>,
     /// What the last bulk import added, until its window summaries are written.
     pub(crate) added_people: Box<AddedPeople>,
+    pub(crate) deactivated: Box<DeactivatedPeople>,
     /// Asked before others can see a change.
     pub(crate) guard: Option<Arc<dyn crate::CommitGuard>>,
     /// Dropped together with the engine; see [`WarptileEngine::hold`].
@@ -298,7 +307,7 @@ impl WarptileEngine {
     /// Compacted `.wtl` Super-Tile descriptor for `id`, if present.
     #[must_use]
     pub fn super_tile(&self, id: SuperTileId) -> Option<&SuperTileDescriptor> {
-        self.partitions.super_tiles.get(&id)
+        self.partitions.super_tiles.get(&id).map(Arc::as_ref)
     }
 
     /// Persisted [`VectorRef`] (`Inline` or `Puffin`) of `stripe` in the `vec/` partition.
@@ -329,8 +338,10 @@ impl WarptileEngine {
     }
 
     /// Registered sex karyotype of `subject` (`Unknown` if unset or GDPR-scrubbed).
-    #[must_use]
-    pub fn subject_karyotype(&self, subject: GlobalSubjectId) -> SexKaryotype {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the page with it cannot be read.
+    pub fn subject_karyotype(&self, subject: GlobalSubjectId) -> Result<SexKaryotype, CoreError> {
         self.partitions.karyotype(subject)
     }
 
@@ -494,6 +505,7 @@ impl WarptileEngine {
             staged_annotations: &self.staged_annotations,
             wal: self.wal.view(),
             scanned: ScanSubjects::All,
+            call_filter: self.call_filter.as_deref(),
         }
     }
 
@@ -555,7 +567,7 @@ impl WarptileEngine {
             active_callsets: pcounts.active_callsets,
             total_callsets: pcounts.total_callsets,
             set_aside_callsets: self.partitions.callsets.stored_aside(),
-            sealed_packs: count(self.packs.descriptors().len()),
+            sealed_packs: self.packs.descriptors().len(),
             open_pack_capsules: count(self.packs.open_capsule_count()),
             wal_entries: count(self.wal.len()),
             pending_wal_entries: count(self.wal.pending().len()),

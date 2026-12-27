@@ -15,15 +15,16 @@ use std::collections::BTreeMap;
 
 use warptile_core::CoreError;
 
-use crate::analytics::usize_to_f64;
+use crate::analytics::{u64_to_f64, usize_to_f64};
 use crate::analytics_blocks::vectorised;
+use crate::analytics_columns::Rows;
 use crate::analytics_gwas::{GwasSite, GwasTraitResult};
 use crate::analytics_linalg::{
     Collinear, Factor, cholesky, collinear_column, dot, orthogonalise, solve_lower, subtract_mean,
 };
 use crate::analytics_planes::{Plane, Planes, commonest, plane_of};
 use crate::analytics_sites::SiteGenotypes;
-use crate::analytics_stats::{Slope, slope_of};
+use crate::analytics_stats::{Slope, StudentT, slope_of};
 
 /// Smallest share of a predictor's or trait's variation that a downdate may leave. Below it,
 /// rounding of the removed part matters and the site is fitted afresh.
@@ -199,9 +200,6 @@ fn centred(column: &[f64], members: &[usize]) -> Vec<f64> {
     out
 }
 
-/// Values of a subject that are added to their sums at once.
-type Columns = [f64; 8];
-
 /// The analysed subjects of some traits, with an orthonormal basis of `[1, covariates]`.
 struct Design {
     /// Columns of the phenotype table.
@@ -213,13 +211,14 @@ struct Design {
     /// The same as `included`.
     mask: Plane,
     /// Per subject: basis values, then one residual and one raw phenotype per trait; zero for
-    /// subjects that are not included, and at the end of the last [`Columns`] of a subject.
-    rows: Vec<Columns>,
-    per_subject: usize,
+    /// subjects that are not included.
+    rows: Rows,
     /// Width of the basis: covariates plus intercept.
     rank: usize,
     /// `R` in `[1, C] = Q R`.
     factor: Factor,
+    /// For a genotype without missing values.
+    complete: StudentT,
     residual_squares: Vec<f64>,
     /// Sums of the residuals and of the raw phenotypes.
     raw_sums: Vec<f64>,
@@ -297,18 +296,13 @@ impl Design {
         columns.append(&mut raw);
         let sums = columns.iter().skip(rank).map(|c| c.iter().sum());
         let raw_sums = sums.collect();
-        let at_once = Columns::default().len();
-        let per_subject = width.div_ceil(at_once);
-        let stored = per_subject.saturating_mul(at_once);
-        let mut rows = vec![Columns::default(); table.n_subjects.saturating_mul(per_subject)];
-        let values = rows.as_flattened_mut();
+        let mut rows = Rows::new(table.n_subjects, width);
         for (c, column) in columns.iter().enumerate() {
             for (&s, v) in members.iter().zip(column) {
-                if let Some(slot) = values.get_mut(s.saturating_mul(stored).saturating_add(c)) {
-                    *slot = *v;
-                }
+                rows.set(s, c, *v);
             }
         }
+        let complete = StudentT::new(degrees_of_freedom(members.len(), covariates.len()));
         Ok(Self {
             traits,
             covariates,
@@ -316,8 +310,8 @@ impl Design {
             mask: plane_of(included.iter().copied()),
             included,
             rows,
-            per_subject,
             rank,
+            complete,
             factor,
             residual_squares,
             raw_sums,
@@ -332,8 +326,10 @@ impl Design {
         let width = self
             .rank
             .saturating_add(self.traits.len().saturating_mul(2));
-        let row = self.rows.chunks_exact(self.per_subject).nth(subject)?;
-        row.as_flattened().get(..width)?.split_at_checked(self.rank)
+        self.rows
+            .of(subject)?
+            .get(..width)?
+            .split_at_checked(self.rank)
     }
 
     fn regress(
@@ -353,20 +349,18 @@ impl Design {
         let n = self.members.len().saturating_sub(removed.len());
         let as_count = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
         let (mut common, mut ac) = (0.0, 0_u64);
-        if let Some(planes) = planes {
+        let sums = if let Some(planes) = planes {
             let [one, two] = planes.carriers(&self.mask);
             let zero = as_count(n).saturating_sub(one).saturating_sub(two);
             common = commonest(zero, one, two);
             ac = two.saturating_mul(2).saturating_add(one);
+            self.sums_of_planes(planes, n, [zero, one, two], common)
         } else {
             for &(_, dosage) in site.carriers.iter().filter(|c| row(c.0).is_some()) {
                 ac = ac.saturating_add(dosage.into());
             }
-        }
-        let sums = vectorised(
-            #[inline(always)]
-            || self.site_sums(site, planes, n, common),
-        );
+            self.sums_of_carriers(site, n)
+        };
         let slopes = self.slopes(table, site, &sums, &removed);
 
         let haploid = site.haploid.iter().filter(|&&s| row(s).is_some()).count();
@@ -396,50 +390,43 @@ impl Design {
     /// Projections of the genotype, coded as the difference from the commonest dosage. This leaves
     /// the slope as it is, sums over as few subjects as possible, and avoids cancellation when
     /// nearly everyone carries the allele.
-    #[inline(always)]
-    fn site_sums(
-        &self,
-        site: &SiteGenotypes,
-        planes: Option<&Planes>,
-        n: usize,
-        common: f64,
-    ) -> SiteSums {
+    ///
+    /// `counts` are the subjects with 0, 1 and 2 copies.
+    fn sums_of_planes(&self, planes: &Planes, n: usize, counts: [u64; 3], common: f64) -> SiteSums {
+        let values = self.rows.weighted_sums(planes, &self.mask, common);
+        let mut values = values.as_flattened().iter().copied();
+        let mut sums = SiteSums {
+            n,
+            onto_basis: values.by_ref().take(self.rank).collect(),
+            by_trait: values.take(self.traits.len().saturating_mul(2)).collect(),
+            ..SiteSums::default()
+        };
+        // Whole numbers, so that this is exact.
+        for (count, copies) in counts.into_iter().zip([0.0, 1.0, 2.0]) {
+            let x = copies - common;
+            sums.x += u64_to_f64(count) * x;
+            sums.xx += u64_to_f64(count) * x * x;
+        }
+        sums
+    }
+
+    /// Projections of the dosage of a rare allele.
+    fn sums_of_carriers(&self, site: &SiteGenotypes, n: usize) -> SiteSums {
         let mut sums = SiteSums {
             n,
             onto_basis: vec![0.0; self.rank],
             by_trait: vec![0.0; self.traits.len().saturating_mul(2)],
             ..SiteSums::default()
         };
-        if let Some(planes) = planes {
-            let others = planes.others(&self.mask, common);
-            for &(_, x) in &others {
-                sums.x += x;
-                sums.xx += x * x;
-            }
-            // The sums of a few columns fit into registers.
-            let per_subject = self.per_subject;
-            let values = (0..per_subject).flat_map(|nth| {
-                let mut sums = Columns::default();
-                for &(subject, x) in &others {
-                    let at = subject.saturating_mul(per_subject).saturating_add(nth);
-                    if let Some(columns) = self.rows.get(at) {
-                        for (sum, v) in sums.iter_mut().zip(columns) {
-                            *sum += x * v;
-                        }
-                    }
+        vectorised(
+            #[inline(always)]
+            || {
+                for &(subject, dosage) in &site.carriers {
+                    let subject = usize::try_from(subject).unwrap_or(usize::MAX);
+                    self.add(&mut sums, subject, f64::from(dosage));
                 }
-                sums
-            });
-            let out = sums.onto_basis.iter_mut().chain(&mut sums.by_trait);
-            for (out, value) in out.zip(values) {
-                *out = value;
-            }
-        } else {
-            for &(subject, dosage) in &site.carriers {
-                let subject = usize::try_from(subject).unwrap_or(usize::MAX);
-                self.add(&mut sums, subject, f64::from(dosage));
-            }
-        }
+            },
+        );
         sums
     }
 
@@ -480,8 +467,14 @@ impl Design {
                 .zip(&sums.by_trait)
                 .map(|(&yy, &xy)| (xy, yy))
                 .collect::<Vec<_>>();
-            return test_genotype(&self.factor, &sums.onto_basis, sums, &unchanged, df)
-                .unwrap_or(undefined);
+            return test_genotype(
+                &self.factor,
+                &sums.onto_basis,
+                sums,
+                &unchanged,
+                &self.complete,
+            )
+            .unwrap_or(undefined);
         }
         self.downdate(sums, removed).map_or_else(
             || self.refit(table, site, sums),
@@ -489,8 +482,15 @@ impl Design {
                 let Ok(factor) = reduced.factor else {
                     return undefined.clone();
                 };
-                test_genotype(&factor, &reduced.onto_basis, sums, &reduced.traits, df)
-                    .unwrap_or_else(|| undefined.clone())
+                let residuals = StudentT::new(df);
+                test_genotype(
+                    &factor,
+                    &reduced.onto_basis,
+                    sums,
+                    &reduced.traits,
+                    &residuals,
+                )
+                .unwrap_or_else(|| undefined.clone())
             },
         )
     }
@@ -575,6 +575,7 @@ impl Design {
         let mut out = vec![GwasTraitResult::default(); table.phenotypes.len()];
         let complete = SiteGenotypes {
             carriers: site.carriers.clone(),
+            planes: site.planes.clone(),
             ..SiteGenotypes::default()
         };
         let planes = Planes::of(&complete, table.n_subjects);
@@ -627,7 +628,7 @@ fn test_genotype(
     onto_basis: &[f64],
     sums: &SiteSums,
     traits: &[(f64, f64)],
-    df: f64,
+    residuals: &StudentT,
 ) -> Option<Vec<Option<Slope>>> {
     let (intercept, along) = onto_basis.split_first()?;
     let total = intercept.mul_add(-*intercept, sums.xx);
@@ -635,6 +636,6 @@ fn test_genotype(
     if !factor.admits(along, total, left) {
         return None;
     }
-    let slope = |&(xy, yy): &(f64, f64)| (yy > 0.0).then(|| slope_of(left, xy, yy, df));
+    let slope = |&(xy, yy): &(f64, f64)| (yy > 0.0).then(|| slope_of(left, xy, yy, residuals));
     Some(traits.iter().map(slope).collect())
 }

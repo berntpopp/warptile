@@ -136,7 +136,7 @@ impl WarptileEngine {
                 };
                 persons.read(&mut loaded, &located, &copies, &mut out)?;
             }
-            Ok::<_, CoreError>(())
+            ctx.partitions.karyotypes.ensure_read()
         })?;
         out.retain(|allele| !allele.carriers.is_empty());
         Ok(out)

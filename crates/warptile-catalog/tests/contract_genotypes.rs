@@ -3,6 +3,9 @@
 //! is the same before and after compaction.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
+
 use std::collections::BTreeMap;
 
 use warptile_catalog::{
@@ -492,32 +495,32 @@ fn remove_tiles_and_annotations(root: &std::path::Path) {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == "wtl" || e == "ann") {
+            } else if path
+                .extension()
+                .is_some_and(|e| e == "wtls" || e == "wanns")
+            {
                 std::fs::remove_file(path).unwrap();
             }
         }
     }
 }
 
-/// Number of `.wtl` files below `root` whose allele or boundary directory names `uid`.
+/// Number of `.wtl` tiles below `root` whose allele or boundary directory names `uid`.
 fn tiles_naming(root: &std::path::Path, uid: &AlleleUid) -> usize {
     let mut count = 0;
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == "wtl") {
-                let tile = SuperTile::decode_wire(&std::fs::read(&path).unwrap()).unwrap();
-                let named = tile.alleles().iter().any(|a| a.uid == *uid)
-                    || tile
-                        .boundary()
-                        .surrogates()
-                        .iter()
-                        .any(|s| s.allele_uid == *uid);
-                count += usize::from(named);
-            }
+    for (name, raw) in pieces::pieces_below(root) {
+        if std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|e| e == "wtl")
+        {
+            let tile = SuperTile::decode_wire(&raw).unwrap();
+            let named = tile.alleles().iter().any(|a| a.uid == *uid)
+                || tile
+                    .boundary()
+                    .surrogates()
+                    .iter()
+                    .any(|s| s.allele_uid == *uid);
+            count += usize::from(named);
         }
     }
     count

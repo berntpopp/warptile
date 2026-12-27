@@ -80,6 +80,16 @@ impl CallableTrack {
 
     /// The track of the subjects of both, who must be different ones.
     pub(crate) fn plus(&self, other: &Self) -> Self {
+        let sum = self.combined(other, |a, b| Some(a.saturating_add(b)));
+        sum.unwrap_or_default()
+    }
+
+    /// The track without the subjects of `other`. `None` if they were not all in it.
+    pub(crate) fn minus(&self, other: &Self) -> Option<Self> {
+        self.combined(other, u64::checked_sub)
+    }
+
+    fn combined(&self, other: &Self, with: impl Fn(u64, u64) -> Option<u64>) -> Option<Self> {
         let mut out = Self::default();
         let (mut a, mut b) = (self.steps.iter().peekable(), other.steps.iter().peekable());
         let (mut of_a, mut of_b): (Level, Level) = Default::default();
@@ -97,11 +107,11 @@ impl CallableTrack {
             }
             let mut sum = of_a;
             for (sum, value) in sum.iter_mut().zip(of_b) {
-                *sum = sum.saturating_add(value);
+                *sum = with(*sum, value)?;
             }
             out.push(pos, sum);
         }
-        out
+        Some(out)
     }
 
     /// Counts the subjects of `ctx.scanned`.
@@ -391,6 +401,9 @@ mod tests {
             let both: Vec<u64> = a.iter().zip(b).map(|(a, b)| a + b).collect();
             assert_eq!(sum.levels_at(pos).as_slice(), both, "{pos}");
         }
+        assert_eq!(sum.minus(&b), Some(a.clone()));
+        assert_eq!(sum.minus(&sum), Some(CallableTrack::default()));
+        assert_eq!(a.minus(&b), None);
         // The first person is no longer called where the second one starts to be.
         let after = track(&[(9, [3, 6, 0, 3]), (11, [0; 4])]);
         let joined = track(&[(5, [3, 6, 0, 3]), (9, [0; 4])]).plus(&after);

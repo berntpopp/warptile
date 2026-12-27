@@ -9,8 +9,9 @@ use warptile_core::{
 };
 
 use crate::analytics::u64_to_f64;
-use crate::analytics_sites::{SubjectIndex, for_each_site, map_windows_in_order};
+use crate::analytics_sites::{SubjectIndex, for_each_site};
 use crate::engine::WarptileEngine;
+use crate::ordered::map_in_order;
 use crate::query::QueryContext;
 use crate::query_window::{RegionRequest, windows_in_range};
 
@@ -261,7 +262,7 @@ impl WarptileEngine {
             return Ok(Vec::new());
         }
 
-        let index = SubjectIndex::new([subject].into())?;
+        let index = SubjectIndex::new(vec![subject])?;
         let ctx = self.query_context();
         let request = RegionRequest {
             contig,
@@ -272,10 +273,13 @@ impl WarptileEngine {
         };
         let windows = windows_in_range(ctx, contig, &request.range);
         let mut observed: Vec<ObservedSite> = Vec::new();
-        map_windows_in_order(
+        map_in_order(
             &windows,
             |&window| observe_window(ctx, &index, window, &request, params.default_error_rate),
-            |part| observed.extend(part),
+            |part| {
+                observed.extend(part);
+                Ok(())
+            },
         )?;
         Ok(run_viterbi_roh(contig, &observed, params))
     }

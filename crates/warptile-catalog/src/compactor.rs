@@ -25,7 +25,6 @@ use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{Fact, apply_fact_delta, is_fact_live};
 use crate::facts_fold::apply_wal;
 use crate::facts_runs::separate_covers;
-use crate::frame::len_u64;
 use crate::memwal::{CATALOG_WINDOW, WalEntry};
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::slot_swaps::{SlotSwaps, SwapCount};
@@ -111,10 +110,6 @@ pub struct StripeCompactionResult {
     pub promoted: Vec<PlaneChange>,
     /// Common -> Rare transitions (`k_stripe` dropped `< 512`).
     pub demoted: Vec<PlaneChange>,
-    /// Folded fact entries before filtering.
-    pub facts_before: u64,
-    /// Live facts after compaction.
-    pub facts_after: u64,
 }
 
 /// Single-stripe `.wtl` compactor with the 5% tombstone threshold.
@@ -212,8 +207,6 @@ type WindowWorkItem = (WindowId, Option<BTreeMap<Fact, i64>>, Vec<Fact>);
 /// Output of compacting one `(window, stripe)` slice into an optional `.wtl` Super-Tile.
 pub(crate) struct WindowCompactionOutput {
     pub(crate) window: WindowId,
-    pub(crate) facts_before: u64,
-    pub(crate) facts_after: u64,
     pub(crate) encoded: Option<EncodedStripeTile>,
     /// What the slots of [`WindowInput::swaps`] lost and gained.
     pub(crate) swapped: Vec<SwapCount>,
@@ -272,12 +265,11 @@ pub(crate) fn compact_window_direct_facts(
     // A dense window of a large cohort has millions. Equal facts are the same in every respect.
     added_facts.par_sort_unstable();
     added_facts.dedup();
-    let facts_before = len_u64(added_facts.len(), "compaction fact count")?;
     let is_live = |fact: &Fact| is_fact_live(fact, Some(vector));
     if !added_facts.par_iter().all(is_live) {
         added_facts.retain(is_live);
     }
-    encode_window_live_facts(stripe, window, generation, facts_before, &added_facts, opts)
+    encode_window_live_facts(stripe, window, generation, &added_facts, opts)
 }
 
 /// Compacts one stripe directly from pre-partitioned per-window facts (plus any pre-folded
@@ -374,15 +366,11 @@ pub(crate) fn empty_stripe_result(
             .collect(),
         promoted: Vec::new(),
         demoted: Vec::new(),
-        facts_before: 0,
-        facts_after: 0,
     })
 }
 
 impl StripeCompactionResult {
-    pub(crate) fn add_window(&mut self, before: u64, after: u64, changes: Vec<PlaneChange>) {
-        self.facts_before = self.facts_before.saturating_add(before);
-        self.facts_after = self.facts_after.saturating_add(after);
+    pub(crate) fn add_window(&mut self, changes: Vec<PlaneChange>) {
         let (promoted, demoted): (Vec<_>, Vec<_>) = changes
             .into_iter()
             .partition(|change| change.after.plane == AllelePlane::Common);
@@ -401,7 +389,7 @@ impl StripeCompactionResult {
                 (Some(before), Some(after)) => plane_changes(out.window, before, &after.planes),
                 _ => Vec::new(),
             };
-            self.add_window(out.facts_before, out.facts_after, changes);
+            self.add_window(changes);
             if let Some(encoded) = out.encoded {
                 self.tiles.insert(out.window, encoded);
             } else {
@@ -475,42 +463,31 @@ fn compact_window_from_counts(
     vector: &StripeMvccVector,
     opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
-    let facts_before = u64::try_from(counts.len()).map_err(|_| CoreError::IntegerOverflow {
-        context: "compaction fact count",
-    })?;
     let live: Vec<Fact> = counts
         .into_iter()
         .filter(|(fact, count)| *count > 0 && is_fact_live(fact, Some(vector)))
         .map(|(fact, _)| fact)
         .collect();
-    encode_window_live_facts(stripe, window, generation, facts_before, &live, opts)
+    encode_window_live_facts(stripe, window, generation, &live, opts)
 }
 
 fn encode_window_live_facts(
     stripe: SubjectStripeId,
     window: WindowId,
     generation: u64,
-    facts_before: u64,
     live: &[Fact],
     opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
     if live.iter().all(|f| matches!(f, Fact::Cover(_))) {
         return Ok(WindowCompactionOutput {
             window,
-            facts_before,
-            facts_after: 0,
             encoded: None,
             swapped: Vec::new(),
         });
     }
     let encoded = build_wtl_supertile_with_options(window, stripe, generation, live, opts)?;
-    let facts_after = u64::try_from(live.len()).map_err(|_| CoreError::IntegerOverflow {
-        context: "compaction fact count",
-    })?;
     Ok(WindowCompactionOutput {
         window,
-        facts_before,
-        facts_after,
         encoded: Some(encoded),
         swapped: Vec::new(),
     })

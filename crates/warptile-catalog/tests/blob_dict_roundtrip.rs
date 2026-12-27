@@ -1,4 +1,4 @@
-//! Integration tests for `.blob` Pack v2 shared trained Zstd dictionaries, encryption bypass,
+//! Integration tests for `.blob` Pack v2 shared Zstd dictionaries, encryption bypass,
 //! backward-compatible v1 decoding, and CRC32 corruption detection.
 
 use std::sync::Arc;
@@ -219,7 +219,7 @@ async fn already_zstd_warp_capsules_auto_bypass_dict_to_v1() -> Result<(), CoreE
         raw_capsules.push((CallsetId(10_500 + i), raw_bytes));
     }
 
-    // Already-Zstd .warp capsules bypass dictionary training cleanly and emit .blob v1.
+    // Already-Zstd .warp capsules get no dictionary and emit .blob v1.
     let mut zstd_builder = BlobPackBuilder::new(BlobPackId(10));
     for (cid, bytes) in &zstd_capsules {
         zstd_builder.append_capsule(*cid, bytes)?;
@@ -425,5 +425,55 @@ fn large_packs_use_excerpts_of_their_own_capsules() -> Result<(), CoreError> {
             assert_eq!(Some(&reader.read_capsule(PackSlot(slot))?), expected);
         }
     }
+    Ok(())
+}
+
+/// Erased capsules stay in the pack as empty slots. Wherever they are, the others are still compressed.
+#[test]
+fn erased_capsules_do_not_cost_a_pack_its_dictionary() -> Result<(), CoreError> {
+    let text = |i: u64| -> Vec<u8> {
+        let lines = (0..500).map(|n| format!("chr1 {} {}\n", n * 37, (n * 7_919 + i) % 997));
+        lines.collect::<String>().into_bytes()
+    };
+    for erased in [
+        vec![0],
+        vec![10],
+        vec![0, 10],
+        (0..15).collect::<Vec<u64>>(),
+    ] {
+        let mut builder = BlobPackBuilder::new(BlobPackId(6));
+        let mut raw = 0;
+        for id in 0..20 {
+            let capsule = if erased.contains(&id) {
+                Vec::new()
+            } else {
+                text(id)
+            };
+            raw += capsule.len();
+            builder.append_capsule(CallsetId(id), &capsule)?;
+        }
+        let sealed = builder.seal_with_dict("packs/erased.blob".to_owned())?;
+        assert!(sealed.bytes.starts_with(&MAGIC_BLOB_PACK_V2), "{erased:?}");
+        assert!(sealed.bytes.len() < raw, "{erased:?}");
+        let reader = BlobPackReader::open(&sealed.bytes)?;
+        assert_eq!(reader.read_capsule(PackSlot(19))?, text(19));
+    }
+    Ok(())
+}
+
+/// A person with very many calls or long insertions has a capsule of more than 256 MiB.
+#[test]
+fn capsules_of_any_length_can_be_read_again() -> Result<(), CoreError> {
+    let long = vec![7_u8; 257 * 1024 * 1024];
+    let mut builder = BlobPackBuilder::new(BlobPackId(7));
+    builder.append_capsule(CallsetId(0), &long)?;
+    for id in 1..8 {
+        builder.append_capsule(CallsetId(id), b"short")?;
+    }
+    let sealed = builder.seal_with_dict("packs/long.blob".to_owned())?;
+    assert!(sealed.bytes.starts_with(&MAGIC_BLOB_PACK_V2));
+    let reader = BlobPackReader::open(&sealed.bytes)?;
+    assert!(reader.read_capsule(PackSlot(0))? == long);
+    assert_eq!(reader.read_capsule(PackSlot(7))?, b"short");
     Ok(())
 }

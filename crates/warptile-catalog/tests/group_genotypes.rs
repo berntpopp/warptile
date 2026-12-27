@@ -90,6 +90,7 @@ impl Condition {
             group,
             technology,
             condition: GenotypeCondition::new(move |genotype, depth| self.holds(genotype, depth)),
+            alleles: false,
         }
     }
 
@@ -380,7 +381,7 @@ async fn bad_tests_are_refused_and_unknown_alleles_counted() {
         changes: false,
     };
     let engine = Stores::new(&mut rng, shape).await.all;
-    let everyone = engine.live_subjects(None).unwrap().into_iter().collect();
+    let everyone = engine.live_subjects(None).unwrap();
     let plan = GroupPlan::new(&engine, &[everyone]).unwrap();
     // A window without any data.
     let uid = make_snv_uid(CHRY, 900_000, b"C");
@@ -475,7 +476,7 @@ fn check_each_subject(engine: &WarptileEngine, universe: &Universe) {
                     let kind = universe.contig_kinds[&window.contig];
                     let counts = allele.counts.chunks(per_group);
                     for ((subject, cell), counts) in subjects.iter().zip(&rows[&uid]).zip(counts) {
-                        let karyotype = engine.subject_karyotype(*subject);
+                        let karyotype = engine.subject_karyotype(*subject).unwrap();
                         let copies = expected_ploidy(karyotype, kind, pos, &universe.par);
                         let mut genotype = class_of(*cell, copies);
                         // A ploidy exception can take away the locus, which the cell does not show.
@@ -530,7 +531,7 @@ async fn time_of_group_counts() {
                 .iter()
                 .copied()
                 .filter(|s| (s.0 % 2 == 1) == odd)
-                .collect()
+                .collect::<Vec<_>>()
         };
         let plan = GroupPlan::new(&engine, &[half(false), half(true)]).unwrap();
         let sites = SITES

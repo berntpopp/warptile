@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
 use tracing::warn;
-use warptile_catalog::WarptileEngine;
+use warptile_catalog::{GwasRegion, WarptileEngine};
 use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
 
 use super::window::{WindowSelection, own_window};
-use super::{Scope, Selection, WindowInput};
+use super::{Scope, Selection, Tested, WindowInput};
 use crate::annotation_layer::{AnnotationLayer, LayerWindow};
 use crate::args_filter::FilterArgs;
 use crate::store_meta::StoreMeta;
@@ -28,35 +28,44 @@ pub struct SelectedAlleles {
 }
 
 impl SelectedAlleles {
-    /// Selects with the expression of `args`, if there is one, and the annotation `name`.
+    /// Selects with the expression of `args`, if there is one, and the annotation `name`, among the
+    /// alleles of `region`. `tested` are the people of an association test.
     ///
     /// # Errors
     /// Same as [`Selection::open`], and storage and decoding errors.
     pub fn find(
         args: &FilterArgs,
         name: Option<&str>,
+        region: GwasRegion,
+        tested: Option<&Tested>,
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
     ) -> Result<Option<Self>, CoreError> {
-        let Some((selection, mut layer)) = Selection::open(args, name, engine, meta)? else {
+        let Some((selection, mut layer)) = Selection::open(args, name, tested, engine, meta)?
+        else {
             return Ok(None);
         };
-        Self::of(&selection, layer.as_mut(), engine, meta).map(Some)
+        let is_wanted = |window, longest_ref| touches(region, window, longest_ref);
+        Self::of(&selection, layer.as_mut(), is_wanted, engine, meta).map(Some)
     }
 
-    /// Evaluates `selection` for every allele of the store. `layer` is its annotation.
+    /// Evaluates `selection` for every allele of the store in the windows that `is_wanted` accepts,
+    /// which is asked with the length of the longest `REF`. `layer` is its annotation.
     ///
     /// # Errors
     /// Returns storage and decoding errors.
     pub fn of(
         selection: &Selection,
         mut layer: Option<&mut AnnotationLayer>,
+        is_wanted: impl Fn(WindowId, u64) -> bool,
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
     ) -> Result<Self, CoreError> {
         let contigs = meta.contigs.clone();
         let mut sites = meta.region_sites()?;
-        let windows = selection.windows(sites.longest_refs(), &contigs);
+        let mut listed = sites.longest_refs();
+        listed.retain(|(window, longest_ref)| is_wanted(*window, *longest_ref));
+        let windows = selection.windows(listed, &contigs);
         let windows: Vec<WindowId> = windows.into_iter().collect();
         let everything = Scope {
             windows: windows.clone(),
@@ -173,6 +182,16 @@ impl SelectedAlleles {
     pub fn alleles(&self) -> impl Iterator<Item = &AlleleUid> {
         self.windows.values().flatten().chain(&self.unknown)
     }
+}
+
+/// Whether alleles of a window can lie in `region`. Shared bases of `REF` and `ALT` can move an allele
+/// up by the length of its `REF`.
+pub fn touches(region: GwasRegion, window: WindowId, longest_ref: u64) -> bool {
+    let range = region.start_0based.map_or(0, u64::from)
+        ..region.end_0based_excl.map_or(u64::MAX, u64::from);
+    region.contig.is_none_or(|contig| contig == window.contig)
+        && window.start_pos_0based() < range.end
+        && window.end_pos_0based().saturating_add(longest_ref) > range.start
 }
 
 /// Results of one window.

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use warptile_core::wire::{WireCursor, verify_crc32};
-use warptile_core::{AlleleUid, ContigId, CoreError, EnvelopeCryptor, PartitionKind};
+use warptile_core::{ContigId, CoreError, EnvelopeCryptor, PartitionKind};
 
 use crate::chunk::contig_chunk_section_id;
 use crate::decode_limit::DecodeBudget;
@@ -13,23 +13,18 @@ use crate::format::{
 };
 use crate::group::{DecodedGroup, GroupRecords, decode_group};
 use crate::group_v2_calls::{StoredCall, decode_calls};
-use crate::group_v2_reads::decode_reads;
+use crate::group_v2_reads::{Wanted, decode_reads};
 use crate::header_store::CallsetProvenanceDiff;
 use crate::quantize::QuantizedCall;
-use crate::reads::CallReads;
+use crate::reads::StoredReads;
 use crate::section::{
     CapsuleMetadata, METADATA_SECTION_ID, SectionCtx, decode_metadata, open_directory, open_section,
 };
 use crate::site_calls::SiteCalls;
 
 /// Decodes a part of the records of a chunk, and counts all.
-type DecodeAt<T> = fn(
-    &[u8],
-    ContigId,
-    CapsuleMode,
-    &[u32],
-    &mut DecodeBudget,
-) -> Result<(Vec<T>, usize), CoreError>;
+type DecodeAt<W, T> =
+    fn(&[u8], ContigId, CapsuleMode, W, &mut DecodeBudget) -> Result<(Vec<T>, usize), CoreError>;
 
 /// Policy applied while opening and decoding a capsule.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -395,14 +390,37 @@ impl<'a> WarpCapsuleReader<'a> {
     /// The read depths of all records at the ascending 0-based positions `wanted`, possibly among
     /// others, in the order of the records. Much faster than [`Self::read_contig`].
     ///
+    /// A position repeats in `wanted` for each allele that is asked for there. The allele of a record
+    /// is only given where a position leaves a choice, or everywhere with `all_alleles`.
+    ///
     /// # Errors
     /// Same as [`Self::read_contig`].
     pub fn read_call_reads(
         &self,
         contig: ContigId,
         wanted: &[u32],
-    ) -> Result<Vec<(AlleleUid, CallReads)>, CoreError> {
-        self.read_at(contig, wanted, decode_reads)
+        all_alleles: bool,
+    ) -> Result<Vec<StoredReads>, CoreError> {
+        let read = |all_alleles| {
+            let wanted = Wanted {
+                positions: wanted,
+                all_alleles,
+            };
+            self.read_at(contig, wanted, decode_reads)
+        };
+        let found = read(all_alleles)?;
+        // A record is the only one at its position in its chunk, but another chunk can have more.
+        let is_unclear = |pair: &[StoredReads]| match pair {
+            [a, b] => {
+                let is_named = a.allele_uid.is_some() && b.allele_uid.is_some();
+                a.pos_0based > b.pos_0based || a.pos_0based == b.pos_0based && !is_named
+            }
+            _ => false,
+        };
+        if !all_alleles && found.windows(2).any(is_unclear) {
+            return read(true);
+        }
+        Ok(found)
     }
 
     /// Genotype and phase of all records at the ascending 0-based positions `wanted`, possibly among
@@ -420,11 +438,11 @@ impl<'a> WarpCapsuleReader<'a> {
 
     /// Decodes something of the records at `wanted` with `decode`, which also returns the number of
     /// all records of a chunk.
-    fn read_at<T>(
+    fn read_at<W: Copy, T>(
         &self,
         contig: ContigId,
-        wanted: &[u32],
-        decode: DecodeAt<T>,
+        wanted: W,
+        decode: DecodeAt<W, T>,
     ) -> Result<Vec<T>, CoreError> {
         let mut budget = self.decode_budget();
         let mut out = Vec::new();

@@ -75,15 +75,34 @@ impl ModalitySection {
 
         let subtoc_len = crate::range_read::SECTION_SUBTOC_LEN;
         let callability_off = len_u32(subtoc_len + body.len(), "WSEC callability_off")?;
+        // The parts of a large section take about equally long. They are independent of each other.
+        let (callability, (sites, phase)) = rayon::join(
+            || {
+                let mut part = WireWriter::new();
+                self.callability.encode_into(&mut part).map(|()| part)
+            },
+            || {
+                rayon::join(
+                    || {
+                        let mut part = WireWriter::new();
+                        encode_sites(&self.sites, self.callability.active(), &mut part)
+                            .map(|()| part)
+                    },
+                    || {
+                        let mut part = WireWriter::new();
+                        self.encode_phase(&mut part).map(|()| part)
+                    },
+                )
+            },
+        );
+        let (callability, sites, phase) = (callability?, sites?, phase?);
         let cal_start = body.len();
-        self.callability.encode_into(&mut body)?;
+        body.write_raw(callability.as_slice());
         let callability_len = len_u32(body.len() - cal_start, "WSEC callability_len")?;
 
         let sites_off = len_u32(subtoc_len + body.len(), "WSEC sites_off")?;
         let sites_start = body.len();
-        let mut sites_w = WireWriter::new();
-        encode_sites(&self.sites, self.callability.active(), &mut sites_w)?;
-        body.write_bytes_u32(sites_w.as_slice())?;
+        body.write_bytes_u32(sites.as_slice())?;
         let sites_len = len_u32(body.len() - sites_start, "WSEC sites_len")?;
 
         let tail_off = len_u32(subtoc_len + body.len(), "WSEC tail_off")?;
@@ -119,7 +138,8 @@ impl ModalitySection {
         };
         w.write_raw(&subtoc.encode());
         w.write_raw(body.as_slice());
-        self.encode_phase(w)
+        w.write_raw(phase.as_slice());
+        Ok(())
     }
 
     pub(crate) fn encode_with_alleles(

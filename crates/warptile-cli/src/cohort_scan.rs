@@ -109,7 +109,8 @@ impl<'a> CohortScope<'a> {
         mut visit: impl FnMut(&[CohortVariantSite], &[Vec<GenotypeCell>]) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         let columns = self.columns()?;
-        let mut scanner = engine.genotype_scanner(&columns);
+        let scanner = engine.genotype_scanner(&columns);
+        let mut scanner = scanner.expecting(self.sites.iter().map(site_query));
         for sites in site_batches(&self.sites, batch_size(BATCH_CELLS, &columns)) {
             let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
             visit(sites, &scanner.cells(&loci)?)?;
@@ -127,7 +128,8 @@ impl<'a> CohortScope<'a> {
         writer: &mut CohortVcfWriter<W>,
     ) -> Result<(), CoreError> {
         let columns = self.columns()?;
-        let mut scanner = engine.genotype_scanner(&columns);
+        let scanner = engine.genotype_scanner(&columns);
+        let mut scanner = scanner.expecting(self.sites.iter().map(site_query));
         for sites in site_batches(&self.sites, batch_size(BATCH_GENOTYPES / 8, &columns)) {
             let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
             writer.write_scanned(sites, &loci, &mut scanner)?;
@@ -147,7 +149,8 @@ impl<'a> CohortScope<'a> {
         mut visit: impl FnMut(&[CohortVariantSite], Vec<T>) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         let columns = self.columns()?;
-        let mut scanner = engine.genotype_scanner(&columns);
+        let scanner = engine.genotype_scanner(&columns);
+        let mut scanner = scanner.expecting(self.sites.iter().map(site_query));
         for sites in site_batches(&self.sites, batch_size(BATCH_GENOTYPES, &columns)) {
             let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
             let results = scanner.planes(&loci, |index, planes| {

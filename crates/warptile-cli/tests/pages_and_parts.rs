@@ -4,11 +4,14 @@
 
 mod common;
 
+#[path = "../../warptile-core/tests/support/pieces.rs"]
+mod pieces;
+
 use std::ops::Range;
 use std::path::Path;
 
+use common::Store;
 use common::callers::{answers, vcf};
-use common::{Store, files_below};
 
 /// Callsets in one page of the catalog.
 const PAGE: u64 = 1 << 16;
@@ -52,7 +55,7 @@ fn callset(person: usize, page: u64) -> String {
 /// A new store with `people`, of whom the `deleted` were deleted. It has one page of callsets, and
 /// one tile per window.
 fn fresh(text: &str, people: &[usize], deleted: &[usize], profile: &str) -> Store {
-    let store = Store::init(&["--plaintext"]);
+    let store = Store::init(&["--plaintext"]).with_object_per_tile();
     for &person in people {
         add(&store, text, person..person + 1, 0, profile);
     }
@@ -63,17 +66,17 @@ fn fresh(text: &str, people: &[usize], deleted: &[usize], profile: &str) -> Stor
     store
 }
 
-/// Number of tiles that are not outdated.
+/// Number of tiles that are not outdated. Each has an object of its own.
 fn tiles(store: &Store) -> usize {
     store.run("cleanup", &[]);
-    let files = files_below(Path::new(&store.path("store/data")));
-    let names = files.into_keys().filter(|name| name.contains(".wtl"));
-    names.filter(|name| !name.contains(".col")).count()
+    pieces::count_with_suffix(Path::new(&store.path("store/data")), ".wtl")
 }
 
 /// A store with three pages of callsets and up to three tiles per window.
 fn divided(text: &str, profile: &str) -> Store {
-    let store = Store::init(&["--plaintext"]).with_small_parts();
+    let store = Store::init(&["--plaintext"])
+        .with_object_per_tile()
+        .with_small_parts();
     for (page, people) in (0..).zip(BATCHES) {
         add(&store, text, people, page, profile);
     }
@@ -106,7 +109,7 @@ fn changes_in_pages_and_parts_give_the_store_of_those_left() {
     for profile in ["clinical-dual", "biobank-dual", "locus-bcf", "locus-gt"] {
         let store = divided(&text, profile);
         // The same changes in one page and undivided tiles.
-        let plain = Store::init(&["--plaintext"]);
+        let plain = Store::init(&["--plaintext"]).with_object_per_tile();
         for people in BATCHES {
             add(&plain, &text, people, 0, profile);
         }

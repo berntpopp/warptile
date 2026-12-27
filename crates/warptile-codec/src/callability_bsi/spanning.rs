@@ -6,8 +6,6 @@
 //! Two overlapping heterozygous deletions in one subject must lie on different haplotypes
 //! (a single haplotype cannot carry overlapping deletions), so their overlap is `*/*`.
 
-use std::collections::BTreeMap;
-
 use croaring::Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
@@ -17,9 +15,8 @@ use warptile_core::{
 };
 
 use super::timeline::{
-    PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, SubjectSegments, Timeline,
-    apply_transitions, decode_transitions, empty_planes, encode_transitions, subblock_of,
-    xor_planes,
+    PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, Segment, Timeline, apply_transitions,
+    decode_transitions, empty_planes, encode_transitions, subblock_of, xor_planes,
 };
 use super::{ComplementBsiWindow, clip_interval_to_window, resolve_segments, spanning_wire};
 use crate::wire_ext::{codec_err, expect_tag, read_subject_bitmap, write_bitmap, write_tag};
@@ -32,7 +29,7 @@ const STATE_HOM: u8 = 2;
 #[derive(Debug, Clone)]
 pub struct SpanningDeletionBuilder {
     window: WindowId,
-    pieces: BTreeMap<u16, Vec<(u32, u32, u8)>>,
+    pieces: Vec<(u16, Segment)>,
 }
 
 impl SpanningDeletionBuilder {
@@ -41,7 +38,7 @@ impl SpanningDeletionBuilder {
     pub fn new(window: WindowId) -> Self {
         Self {
             window,
-            pieces: BTreeMap::new(),
+            pieces: Vec::new(),
         }
     }
 
@@ -61,10 +58,7 @@ impl SpanningDeletionBuilder {
         }
         if start < end {
             let state = if is_hom { STATE_HOM } else { STATE_HET };
-            self.pieces
-                .entry(subject.0)
-                .or_default()
-                .push((start, end, state));
+            self.pieces.push((subject.0, (start, end, state)));
         }
         Ok(())
     }
@@ -96,9 +90,8 @@ impl SpanningDeletionBuilder {
     /// # Errors
     /// Returns an error if internal timeline invariants are violated.
     pub fn build(self) -> Result<SpanningDeletionPlane, CoreError> {
-        let mut segments = SubjectSegments::new();
-        for (subject, pieces) in &self.pieces {
-            let segs = resolve_segments(pieces, |counts| {
+        let timeline = Timeline::build(self.pieces, &<_>::default(), |pieces| {
+            resolve_segments(pieces, |counts| {
                 let het = counts.get(usize::from(STATE_HET)).copied().unwrap_or(0);
                 let hom = counts.get(usize::from(STATE_HOM)).copied().unwrap_or(0);
                 if hom > 0 || het >= 2 {
@@ -108,12 +101,8 @@ impl SpanningDeletionBuilder {
                 } else {
                     0
                 }
-            });
-            if !segs.is_empty() {
-                segments.insert(*subject, segs);
-            }
-        }
-        let timeline = Timeline::build(&segments)?;
+            })
+        })?;
         Ok(SpanningDeletionPlane {
             checkpoints: timeline.checkpoints,
             transitions: timeline.transitions,

@@ -11,6 +11,7 @@ use warptile_core::{ContigId, CoreError, EnvelopeCryptor};
 
 use crate::chunk::{self, SealedContigChunk};
 use crate::format::WarpCapsuleData;
+use crate::merge;
 
 /// Stateless writer producing immutable `.warp` v1 capsule bytes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -108,5 +109,21 @@ impl WarpCapsuleWriter {
         raw_sections: bool,
     ) -> Result<Vec<u8>, CoreError> {
         chunk::stitch_chunks(template, chunks, cryptor, raw_sections)
+    }
+
+    /// As [`Self::stitch_chunks`], but joins small consecutive chunks of a contig before. A capsule
+    /// with a chunk for each of many windows gets much smaller by that.
+    ///
+    /// # Errors
+    /// Those of [`Self::stitch_chunks`], and errors for damaged chunks.
+    pub fn join_chunks(
+        template: &WarpCapsuleData,
+        mut chunks: Vec<SealedContigChunk>,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+        raw_sections: bool,
+    ) -> Result<Vec<u8>, CoreError> {
+        chunks.sort_by_key(|c| (c.contig, c.chunk_ord));
+        let joined = merge::join_chunks(template, chunks, cryptor, raw_sections)?;
+        chunk::stitch_chunks(template, joined, cryptor, raw_sections)
     }
 }

@@ -285,15 +285,18 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         )
     };
     let before = removal_state(&engine);
-    let removed = remove_from_engine(&mut engine, args, &erasure).await;
+    let removed = remove_from_engine(&mut engine, &meta, args, &erasure).await;
     if removed.is_err() && removal_state(&engine) == before {
         // The engine refused before it removed anything. After any later error the removal may be in
         // the log or in a manifest, so the record stays.
         erasure::clear(&state_root)?;
     }
     let (newly_shredded, gc_deleted_objects) = removed?;
+    let erases = erasure.shred.is_some() || erasure.purge.is_some();
     let pruned_alleles = erasure.finish(&args.access, &mut engine, &mut meta).await?;
-    refresh_summaries(&mut engine, &meta).await;
+    if !erases {
+        refresh_summaries(&mut engine, &meta).await;
+    }
     cleanup::after_change(&mut engine, &args.access).await;
 
     Ok(json!({
@@ -311,6 +314,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
 /// newly shredded, and the number of deleted objects.
 async fn remove_from_engine(
     engine: &mut WarptileEngine,
+    meta: &StoreMeta,
     args: &DeleteArgs,
     erasure: &PendingErasure,
 ) -> Result<(bool, u64), CoreError> {
@@ -324,8 +328,13 @@ async fn remove_from_engine(
         engine.flush().await?;
         return Ok((false, purged_objects));
     };
-    erasure.stage_annotation_removal(engine)?;
-    let report = engine.shred_and_scrub_subject_detailed(subject).await?;
+    // Alleles of callsets that were set aside may have other carriers, see `PendingErasure::finish`.
+    engine.stage_annotation_removal(&erasure.alleles)?;
+    let alleles = meta.window_alleles()?;
+    let listed = |window| alleles.of(window).unwrap_or_default();
+    let report = engine
+        .shred_and_scrub_with_summaries(subject, &listed)
+        .await?;
     let objects = report.gc_deleted_objects.saturating_add(purged_objects);
     Ok((report.newly_shredded, objects))
 }
@@ -367,7 +376,7 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     // Stores of older versions get summaries, and the site format these are matched with.
     meta.save()?;
     refresh_summaries(&mut engine, &meta).await;
-    let cleaned = cleanup::everything(&engine, &args.access).await?;
+    let cleaned = cleanup::everything(&mut engine, &args.access).await?;
     let summary: Vec<serde_json::Value> = results
         .iter()
         .map(|r| {
@@ -377,8 +386,6 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
                 "tombstone_ratio_before": r.tombstone_ratio_before,
                 "forced": r.forced,
                 "purged_subjects": r.purged_subjects.len(),
-                "facts_before": r.facts_before,
-                "facts_after": r.facts_after,
             })
         })
         .collect();

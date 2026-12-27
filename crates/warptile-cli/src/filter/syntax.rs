@@ -7,9 +7,40 @@ use super::lexer::{is_file_char, is_number, is_word_char};
 /// Words that have a meaning wherever they stand.
 pub(super) const RESERVED: [&str; 4] = ["and", "or", "not", "in"];
 /// Words that have a meaning before an opening parenthesis.
-pub(super) const FUNCTIONS: [&str; 8] = [
-    "missing", "rare", "in_bed", "any", "all", "none", "count", "frac",
+pub(super) const FUNCTIONS: [&str; 13] = [
+    "missing", "rare", "in_bed", "any", "all", "none", "count", "frac", "ac", "an", "af", "hwe",
+    "callrate",
 ];
+
+/// Numbers about the genotypes of a group, by the name of their function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GroupNumber {
+    Ac,
+    An,
+    Af,
+    Hwe,
+    CallRate,
+}
+
+impl GroupNumber {
+    const ALL: [(&str, Self); 5] = [
+        ("ac", Self::Ac),
+        ("an", Self::An),
+        ("af", Self::Af),
+        ("hwe", Self::Hwe),
+        ("callrate", Self::CallRate),
+    ];
+
+    pub fn find(name: &str) -> Option<Self> {
+        let known = Self::ALL.iter().find(|(known, _)| *known == name);
+        known.map(|(_, number)| *number)
+    }
+
+    fn name(self) -> &'static str {
+        let known = Self::ALL.iter().find(|(_, number)| *number == self);
+        known.map_or("", |(name, _)| name)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -127,6 +158,7 @@ pub(super) enum Operand {
     Field(Name),
     Count(Samples),
     Fraction(Samples),
+    Number(GroupNumber, GroupName, Option<Value>),
 }
 
 #[derive(Debug, Clone)]
@@ -201,17 +233,19 @@ fn write_file(f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
     }
 }
 
+impl fmt::Display for GroupName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Word(name) => write!(f, "{name}"),
+            Self::Sample(name) => write_quoted(f, &name.text),
+            Self::Test(test) => write!(f, "{test}"),
+        }
+    }
+}
+
 impl fmt::Display for Samples {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.group {
-            GroupName::Word(name) => write!(f, "({name}")?,
-            GroupName::Sample(name) => {
-                f.write_str("(")?;
-                write_quoted(f, &name.text)?;
-            }
-            GroupName::Test(test) => write!(f, "({test}")?,
-        }
-        write!(f, ", {}", self.genotype)?;
+        write!(f, "({}, {}", self.group, self.genotype)?;
         if let Some(technology) = &self.technology {
             write!(f, ", {technology}")?;
         }
@@ -225,6 +259,10 @@ impl fmt::Display for Operand {
             Self::Field(name) => write!(f, "{name}"),
             Self::Count(samples) => write!(f, "count{samples}"),
             Self::Fraction(samples) => write!(f, "frac{samples}"),
+            Self::Number(number, group, None) => write!(f, "{}({group})", number.name()),
+            Self::Number(number, group, Some(technology)) => {
+                write!(f, "{}({group}, {technology})", number.name())
+            }
         }
     }
 }

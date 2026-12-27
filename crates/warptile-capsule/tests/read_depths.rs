@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::{basic_record, empty_capsule, ref_block, rich_record, span, witness};
 use proptest::prelude::*;
 use warptile_capsule::{
@@ -45,10 +47,25 @@ fn check(reader: &WarpCapsuleReader<'_>, contig: ContigId, some: &[u32]) {
     all.dedup();
     for wanted in [&all[..], some, &[]] {
         // Records at other positions may be listed, too.
-        let mut found = reader.read_call_reads(contig, wanted).unwrap();
-        let place = |uid: &AlleleUid| records.iter().find(|r| r.allele_uid == *uid).map(start);
-        found.retain(|(uid, _)| wanted.contains(&place(uid).unwrap()));
-        assert_eq!(found, expected(wanted), "{:?} {wanted:?}", reader.mode());
+        let read = |wanted: &[u32], all_alleles| {
+            let mut found = reader.read_call_reads(contig, wanted, all_alleles).unwrap();
+            found.retain(|found| wanted.contains(&found.pos_0based));
+            found
+        };
+        let found = read(wanted, true);
+        let named = found.iter().map(|f| (f.allele_uid.unwrap(), f.reads));
+        let expected = expected(wanted);
+        assert_eq!(named.collect::<Vec<_>>(), expected, "{:?}", reader.mode());
+        // Only a single record at a position can stay without its allele.
+        let few = read(wanted, false);
+        assert_eq!(few.len(), expected.len());
+        for (found, (uid, reads)) in few.iter().zip(&expected) {
+            assert_eq!(found.reads, *reads);
+            let here = few.iter().filter(|f| f.pos_0based == found.pos_0based);
+            assert!(found.allele_uid == Some(*uid) || here.count() == 1);
+        }
+        let twice: Vec<u32> = wanted.iter().flat_map(|pos| [*pos; 2]).collect();
+        assert_eq!(read(&twice, false), found);
     }
 }
 
@@ -90,6 +107,17 @@ fn capsule(records: Vec<CapsuleVariantRecord>, mode: CapsuleMode) -> WarpCapsule
     data
 }
 
+fn in_chunks(records: &[CapsuleVariantRecord], mode: CapsuleMode) -> Vec<u8> {
+    let (mut chunks, mut next) = (Vec::new(), BTreeMap::new());
+    for part in records.chunks(7) {
+        let mut data = empty_capsule(mode);
+        data.records = part.to_vec();
+        let sealed = WarpCapsuleWriter::seal_chunks_from_data(&data, None, false, &mut next);
+        chunks.extend(sealed.unwrap());
+    }
+    WarpCapsuleWriter::stitch_chunks(&empty_capsule(mode), chunks, None, false).unwrap()
+}
+
 proptest! {
     #[test]
     fn reads_equal_those_of_the_records(
@@ -99,9 +127,14 @@ proptest! {
         let some: Vec<u32> = some.into_iter().collect();
         for mode in [CapsuleMode::LosslessClinical, CapsuleMode::QuantizedBiobank] {
             let data = capsule(records.clone(), mode);
+            // Bulk loads write several chunks. Those of a sorted file meet at one position at most.
+            let mut sorted = records.clone();
+            sorted.sort_by_key(start);
             for bytes in [
                 WarpCapsuleWriter::write(&data, None).unwrap(),
                 WarpCapsuleWriter::write_raw_sections(&data).unwrap(),
+                in_chunks(&records, mode),
+                in_chunks(&sorted, mode),
             ] {
                 let reader = WarpCapsuleReader::open(&bytes, None).unwrap();
                 check(&reader, ContigId(1), &some);

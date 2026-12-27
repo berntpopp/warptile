@@ -16,7 +16,7 @@ use crate::analytics_depth_levels::{
     DepthCursor, DepthLevelChange, DepthLevels, DepthStates, IndexedLevels,
 };
 use crate::analytics_group_condition::{ConditionRow, GenotypeCondition, GroupVerdict};
-use crate::analytics_group_members::{ClassCounts, Members, insert, is_in};
+use crate::analytics_group_members::{AlleleTally, ClassCounts, Members, insert, is_in};
 use crate::analytics_group_reads::{
     KnownReads, KnownReadsByAllele, OpenLists, OpenSubjects, ReadsPart, add_others,
 };
@@ -36,6 +36,8 @@ pub struct GroupTest {
     pub technology: Option<ModalitySlot>,
     /// Which subjects count.
     pub condition: GenotypeCondition,
+    /// Also gives [`GroupCount::alleles`].
+    pub alleles: bool,
 }
 
 /// Result of a [`GroupTest`] for one allele.
@@ -45,6 +47,8 @@ pub struct GroupCount {
     pub count: u32,
     /// Subjects of the group with a copy of the locus.
     pub with_copy: u32,
+    /// Alleles of the subjects with a genotype whose coverage meets the condition, if asked for.
+    pub alleles: AlleleTally,
 }
 
 /// A genotype for which [`GroupVerdict::Open`] leaves a test undecided.
@@ -97,10 +101,10 @@ impl GroupPlan {
     ///
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] if a subject cannot map to a stripe.
-    pub fn new(
-        engine: &WarptileEngine,
-        groups: &[BTreeSet<GlobalSubjectId>],
-    ) -> Result<Self, CoreError> {
+    pub fn new<G>(engine: &WarptileEngine, groups: &[G]) -> Result<Self, CoreError>
+    where
+        for<'g> &'g G: IntoIterator<Item = &'g GlobalSubjectId>,
+    {
         let mut live: BTreeMap<SubjectStripeId, Vec<u64>> = BTreeMap::new();
         for subject in engine.live_subjects(None)? {
             let words = live.entry(subject.stripe_id()?).or_default();
@@ -180,6 +184,8 @@ struct Part<'t> {
     row: &'t ConditionRow,
     /// Index into [`ScanTests::depths`], or `None` if the coverage does not matter.
     depth: Option<usize>,
+    /// Whether to count alleles, too.
+    alleles: bool,
 }
 
 impl<'t> ScanTests<'t> {
@@ -217,6 +223,7 @@ impl<'t> ScanTests<'t> {
                     group: of.group,
                     row,
                     depth,
+                    alleles: of.alleles && row.noncarrier() == GroupVerdict::Holds,
                 });
             }
         }
@@ -242,7 +249,8 @@ impl<'t> ScanTests<'t> {
 #[derive(Clone, Copy)]
 enum Source<'v, 'a> {
     Nothing,
-    Called(Option<&'v SitePlane>),
+    /// The carriers, and the subjects whose genotype is missing.
+    Called(Option<&'v SitePlane>, &'v [u16]),
     Scan(&'v StripeScan<'a>, AlleleUid),
 }
 
@@ -266,7 +274,7 @@ impl Cell<'_, '_> {
     /// Subjects without a copy of the locus.
     fn absent(&self, members: &Members) -> u32 {
         let is_possible = match self.source {
-            Source::Called(_) => false,
+            Source::Called(..) => false,
             Source::Nothing => !self.no_copy.is_empty(),
             Source::Scan(scan, _) => !self.no_copy.is_empty() || scan.state.zero_ploidy > 0,
         };
@@ -280,8 +288,22 @@ impl Cell<'_, '_> {
     fn count(&self, members: &Members, among: Option<&[u64]>, by_filter: bool) -> ClassCounts {
         match self.source {
             Source::Nothing => members.in_nothing(self.no_copy, among),
-            Source::Called(plane) => members.in_called(plane, by_filter),
+            Source::Called(plane, rejected) => members.in_called(plane, rejected, by_filter),
             Source::Scan(scan, _) => members.in_scan(scan, self.no_copy, among, by_filter),
+        }
+    }
+
+    /// Alleles of `members`, of whom `counts` are the genotypes.
+    fn alleles(
+        &self,
+        members: &Members,
+        among: Option<&[u64]>,
+        counts: &ClassCounts,
+    ) -> AlleleTally {
+        match self.source {
+            Source::Nothing => AlleleTally::default(),
+            Source::Called(..) => AlleleTally::of_called(counts),
+            Source::Scan(scan, _) => members.alleles_in_scan(scan, among),
         }
     }
 
@@ -334,6 +356,9 @@ impl Cell<'_, '_> {
             }
             if let Some(total) = totals.get_mut(part.test) {
                 total.count = total.count.saturating_add(met);
+                if part.alleles {
+                    total.alleles.add(self.alleles(members, among, &counts));
+                }
             }
         }
         if let Source::Scan(scan, uid) = self.source
@@ -458,7 +483,7 @@ impl WarptileEngine {
         let depth = plan.depth.as_ref().filter(|_| needs_depth);
         let changes = depth.map(|d| d.changes(window)).transpose()?;
         let changes = changes.unwrap_or_default();
-        let without_copy = self.without_copy(plan, window);
+        let without_copy = self.without_copy(plan, window)?;
         let technologies: BTreeSet<_> = tests.iter().map(|t| t.technology).collect();
         self.leaving_tile_cache(window, || {
             technologies.into_iter().try_for_each(|technology| {
@@ -484,11 +509,11 @@ impl WarptileEngine {
         Ok(out)
     }
 
-    fn without_copy(&self, plan: &GroupPlan, window: WindowId) -> WithoutCopy {
+    fn without_copy(&self, plan: &GroupPlan, window: WindowId) -> Result<WithoutCopy, CoreError> {
         let ctx = self.query_context();
         let stripes = plan.stripes.iter().map(|(&id, stripe)| {
-            let expected = ExpectedPloidy::new(ctx, window.contig, id, stripe.live.len());
-            (id, [false, true].map(|par| expected.without_copy(par)))
+            let expected = ExpectedPloidy::new(ctx, window.contig, id, stripe.live.len())?;
+            Ok((id, [false, true].map(|par| expected.without_copy(par))))
         });
         stripes.collect()
     }
@@ -561,10 +586,11 @@ impl WarptileEngine {
                     site,
                     stripe,
                     plane,
+                    rejected,
                     ..
                 } => {
                     if let Some(site) = out.get_mut(site) {
-                        add(site, stripe, Source::Called(plane));
+                        add(site, stripe, Source::Called(plane, rejected));
                     }
                 }
                 Visit::PositionDone(sites) => {

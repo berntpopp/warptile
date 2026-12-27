@@ -6,12 +6,12 @@
 //! `XOR` deltas. Reconstructing the planes at any offset therefore touches one checkpoint plus
 //! the transitions of a single sub-block, never the full 65,536-base window.
 
-use std::collections::BTreeMap;
-
 use croaring::Bitmap;
+use rayon::prelude::*;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, WINDOW_SIZE_BP};
 
+use crate::bitmap_from_ids;
 use crate::wire_ext::{
     bitmap_to_u16s, codec_err, ensure_subject_bound, read_count, read_subject_bitmap,
     read_u16_gaps, read_varint_u32, u16s_to_bitmap, write_bitmap, write_len, write_u16_gaps,
@@ -30,8 +30,8 @@ pub const COMPACT_SET_SPARSE_U16: u8 = 1;
 /// `WBS3` compact subject-set tag: portable Roaring bitmap (`k >= 512`).
 pub const COMPACT_SET_ROARING: u8 = 2;
 
-/// Disjoint, sorted `(start, end_excl, state)` segments per subject (`state != 0`).
-pub(crate) type SubjectSegments = BTreeMap<u16, Vec<(u32, u32, u8)>>;
+/// Interval `(start, end_excl, state)` of window offsets.
+pub(crate) type Segment = (u32, u32, u8);
 
 /// Sparse per-plane `XOR` delta applied at one window offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,33 +89,56 @@ fn decode_toggle_key(key: u64) -> (u32, u32, u8) {
     (pos, subject, bits)
 }
 
-fn collect_toggles(segments: &SubjectSegments) -> Result<Vec<u64>, CoreError> {
-    let total_segs: usize = segments.values().map(Vec::len).sum();
-    let mut events: Vec<u64> = Vec::with_capacity(total_segs.saturating_mul(2));
-    for (&subject, segs) in segments {
-        let mut cur: u8 = 0;
-        let mut end: u32 = 0;
-        for &(s, e, st) in segs {
-            if s < end || s >= e || e > WINDOW_SIZE_BP || st == 0 || st > 3 {
-                return Err(codec_err(format!(
-                    "invalid timeline segment [{s}, {e}) state {st} for subject {subject}"
-                )));
-            }
-            if cur != 0 && s > end {
-                push_toggle(&mut events, end, cur, subject);
-                cur = 0;
-            }
-            if st != cur {
-                push_toggle(&mut events, s, cur ^ st, subject);
-                cur = st;
-            }
-            end = e;
+/// Adds the changes of one subject, given its disjoint and sorted segments of `state != 0`.
+fn add_toggles(events: &mut Vec<u64>, subject: u16, segments: &[Segment]) -> Result<(), CoreError> {
+    let mut cur: u8 = 0;
+    let mut end: u32 = 0;
+    for &(s, e, st) in segments {
+        if s < end || s >= e || e > WINDOW_SIZE_BP || st == 0 || st > 3 {
+            return Err(codec_err(format!(
+                "invalid timeline segment [{s}, {e}) state {st} for subject {subject}"
+            )));
         }
-        if cur != 0 {
-            push_toggle(&mut events, end, cur, subject);
+        if cur != 0 && s > end {
+            push_toggle(events, end, cur, subject);
+            cur = 0;
         }
+        if st != cur {
+            push_toggle(events, s, cur ^ st, subject);
+            cur = st;
+        }
+        end = e;
     }
-    events.sort_unstable();
+    if cur != 0 {
+        push_toggle(events, end, cur, subject);
+    }
+    Ok(())
+}
+
+/// The changes of all subjects by position, given pieces of theirs in any order. `resolve` turns
+/// the pieces of one subject into disjoint segments.
+fn collect_toggles(
+    mut pieces: Vec<(u16, Segment)>,
+    resolve: impl Fn(&[(u16, Segment)]) -> Vec<Segment> + Sync,
+) -> Result<Vec<u64>, CoreError> {
+    if !pieces.is_sorted() {
+        pieces.par_sort_unstable();
+    }
+    let subjects = pieces.par_chunk_by(|a, b| a.0 == b.0);
+    let parts = subjects.try_fold(Vec::new, |mut events, of_one| {
+        if let Some((subject, _)) = of_one.first() {
+            add_toggles(&mut events, *subject, &resolve(of_one))?;
+        }
+        Ok::<_, CoreError>(events)
+    });
+    let mut events = parts.try_reduce(Vec::new, |mut all, mut more| {
+        if all.is_empty() {
+            return Ok(more);
+        }
+        all.append(&mut more);
+        Ok(all)
+    })?;
+    events.par_sort_unstable();
     Ok(events)
 }
 
@@ -127,82 +150,79 @@ pub(crate) fn xor_planes(state: &mut [Bitmap; 2], delta: &[Bitmap; 2]) {
     }
 }
 
-fn drain_pos_group(
-    events: &[u64],
-    idx: &mut usize,
-    buf0: &mut Vec<u32>,
-    buf1: &mut Vec<u32>,
-) -> Option<(u32, [Bitmap; 2])> {
-    let &first = events.get(*idx)?;
-    let (pos, _, _) = decode_toggle_key(first);
-    buf0.clear();
-    buf1.clear();
-    while let Some(&key) = events.get(*idx) {
-        let (p, subj, bits) = decode_toggle_key(key);
-        if p != pos {
-            break;
+/// Position and planes of the `events` of one position.
+fn delta_of(events: &[u64]) -> (u32, [Bitmap; 2]) {
+    let mut at = 0;
+    let mut subjects = [Vec::new(), Vec::new()];
+    for &key in events {
+        let (pos, subject, bits) = decode_toggle_key(key);
+        at = pos;
+        for (plane, list) in subjects.iter_mut().enumerate() {
+            if (bits >> plane) & 1 != 0 {
+                list.push(subject);
+            }
         }
-        if bits & 1 != 0 {
-            buf0.push(subj);
-        }
-        if bits & 2 != 0 {
-            buf1.push(subj);
-        }
-        *idx += 1;
     }
-    let d0 = if buf0.is_empty() {
-        Bitmap::new()
-    } else {
-        Bitmap::of(buf0)
-    };
-    let d1 = if buf1.is_empty() {
-        Bitmap::new()
-    } else {
-        Bitmap::of(buf1)
-    };
-    Some((pos, [d0, d1]))
+    (at, subjects.each_ref().map(|list| bitmap_from_ids(list)))
+}
+
+/// Adds the `events` of one subject for each of `subjects` to `deltas`, which are by position.
+fn add_deltas_of_all(deltas: &mut Vec<(u32, [Bitmap; 2])>, subjects: &Bitmap, events: &[u64]) {
+    for &event in events {
+        let (pos, _, bits) = decode_toggle_key(event);
+        let at = deltas.partition_point(|delta| delta.0 < pos);
+        if deltas.get(at).is_none_or(|delta| delta.0 != pos) {
+            deltas.insert(at, (pos, empty_planes()));
+        }
+        let planes = deltas
+            .get_mut(at)
+            .into_iter()
+            .flat_map(|delta| &mut delta.1);
+        for (_, plane) in (0..).zip(planes).filter(|(k, _)| (bits >> k) & 1 == 1) {
+            plane.or_inplace(subjects);
+        }
+    }
 }
 
 impl Timeline {
-    /// Builds checkpoints and transitions from per-subject segments.
-    pub(crate) fn build(segments: &SubjectSegments) -> Result<Self, CoreError> {
-        let events = collect_toggles(segments)?;
+    /// Builds checkpoints and transitions from intervals of the subjects, see [`collect_toggles`],
+    /// and from those that all of the subjects `alike` have, who are not in `pieces`.
+    pub(crate) fn build(
+        pieces: Vec<(u16, Segment)>,
+        (alike, segments): &(Bitmap, Vec<Segment>),
+        resolve: impl Fn(&[(u16, Segment)]) -> Vec<Segment> + Sync,
+    ) -> Result<Self, CoreError> {
+        let segments: Vec<_> = segments.iter().map(|s| (0, *s)).collect();
+        let events_alike = if alike.is_empty() {
+            Vec::new()
+        } else {
+            collect_toggles(segments, &resolve)?
+        };
+        let events = collect_toggles(pieces, resolve)?;
+        let positions =
+            events.par_chunk_by(|a, b| decode_toggle_key(*a).0 == decode_toggle_key(*b).0);
+        let mut deltas: Vec<_> = positions.map(delta_of).collect();
+        add_deltas_of_all(&mut deltas, alike, &events_alike);
+        let mut deltas = deltas.into_iter().peekable();
         let mut state = empty_planes();
         let mut timeline = Self {
             checkpoints: Vec::with_capacity(SUBBLOCKS_PER_WINDOW),
             transitions: Vec::with_capacity(SUBBLOCKS_PER_WINDOW),
         };
-        let mut idx = 0_usize;
-        let mut buf0: Vec<u32> = Vec::new();
-        let mut buf1: Vec<u32> = Vec::new();
         let mut start: u32 = 0;
-
         for _ in 0..SUBBLOCKS_PER_WINDOW {
             let end = start + SUBBLOCK_SIZE_BP;
-            while let Some(&key) = events.get(idx) {
-                let (pos, _, _) = decode_toggle_key(key);
-                if pos > start {
-                    break;
-                }
-                if let Some((_, delta)) = drain_pos_group(&events, &mut idx, &mut buf0, &mut buf1) {
-                    xor_planes(&mut state, &delta);
-                }
+            while let Some((_, delta)) = deltas.next_if(|(pos, _)| *pos <= start) {
+                xor_planes(&mut state, &delta);
             }
             timeline.checkpoints.push(state.clone());
             let mut transitions = Vec::new();
-            while let Some(&key) = events.get(idx) {
-                let (pos, _, _) = decode_toggle_key(key);
-                if pos >= end {
-                    break;
-                }
-                if let Some((pos, delta)) = drain_pos_group(&events, &mut idx, &mut buf0, &mut buf1)
-                {
-                    xor_planes(&mut state, &delta);
-                    let offset = u16::try_from(pos).map_err(|_| CoreError::IntegerOverflow {
-                        context: "timeline offset",
-                    })?;
-                    transitions.push(PlaneTransition { offset, delta });
-                }
+            while let Some((pos, delta)) = deltas.next_if(|(pos, _)| *pos < end) {
+                xor_planes(&mut state, &delta);
+                let offset = u16::try_from(pos).map_err(|_| CoreError::IntegerOverflow {
+                    context: "timeline offset",
+                })?;
+                transitions.push(PlaneTransition { offset, delta });
             }
             timeline.transitions.push(transitions);
             start = end;
@@ -456,11 +476,23 @@ pub fn scope_window_ranges(
 /// Resolves overlapping `(start, end, state)` pieces into disjoint segments via `resolve`,
 /// which maps per-state coverage counts (`counts[s]` for state `s`) to the effective state.
 pub(crate) fn resolve_segments(
-    pieces: &[(u32, u32, u8)],
+    pieces: &[(u16, Segment)],
     resolve: impl Fn(&[u32; 4]) -> u8,
-) -> Vec<(u32, u32, u8)> {
+) -> Vec<Segment> {
+    if let [(_, (s, e, st))] = *pieces {
+        let mut counts = [0; 4];
+        if let Some(count) = counts.get_mut(usize::from(st)) {
+            *count = 1;
+        }
+        let state = resolve(&counts);
+        return if s < e && state != 0 {
+            vec![(s, e, state)]
+        } else {
+            Vec::new()
+        };
+    }
     let mut events: Vec<(u32, u8, bool)> = Vec::with_capacity(pieces.len() * 2);
-    for &(s, e, st) in pieces {
+    for &(_, (s, e, st)) in pieces {
         if s < e {
             events.push((s, st, true));
             events.push((e, st, false));
@@ -468,7 +500,7 @@ pub(crate) fn resolve_segments(
     }
     events.sort_unstable();
     let mut counts = [0_u32; 4];
-    let mut out: Vec<(u32, u32, u8)> = Vec::new();
+    let mut out: Vec<Segment> = Vec::new();
     let mut idx = 0;
     while let Some(&(pos, _, _)) = events.get(idx) {
         while let Some(&(p, st, open)) = events.get(idx)

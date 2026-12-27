@@ -2,18 +2,24 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
-use warptile_catalog::BatchPrsTraitSpec;
+use rayon::prelude::*;
+use warptile_catalog::{BatchPrsTraitSpec, map_in_order};
 use warptile_core::{
-    AllelePayload, AlleleUid, CoordSystemDigest, CoreError, LocusAnchor, normalize_linear_allele,
+    AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, LocusAnchor, WindowId,
+    normalize_linear_allele,
 };
-use warptile_io::decode_uid_hex;
+use warptile_io::{ContigRegistry, decode_uid_hex};
 
-use crate::store_meta::StoreMeta;
+use crate::store_meta::{StoreMeta, WindowAlleles};
+use crate::store_meta_v2::{PendingSite, materialize_site};
 
 /// Rows quoted in a message about unmatched input.
 const LISTED_ROWS: usize = 20;
+/// Bytes of the file that a thread reads at once.
+const PIECE: usize = 1 << 18;
 
 /// Weights per trait, and the input loci the store does not know.
 #[derive(Debug, Default)]
@@ -23,6 +29,35 @@ pub struct ParsedWeights {
     pub unknown_rows: usize,
     /// The first of those rows as `TRAIT CHROM:POS:REF:ALT`.
     pub unknown_examples: Vec<String>,
+}
+
+/// A row of the file.
+struct Row<'a> {
+    trait_name: &'a str,
+    allele: Allele<'a>,
+    weight: f64,
+}
+
+#[derive(Clone, Copy)]
+enum Allele<'a> {
+    Uid(AlleleUid),
+    /// On a contig that the store does not have.
+    Unknown {
+        chrom: &'a str,
+        locus: Locus<'a>,
+    },
+    Named {
+        contig: ContigId,
+        chrom: &'a str,
+        locus: Locus<'a>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Locus<'a> {
+    pos_0based: u32,
+    ref_bases: &'a str,
+    alt_bases: &'a str,
 }
 
 /// Reads `TRAIT CHROM POS_1BASED REF ALT WEIGHT` or `TRAIT ALLELE_UID_HEX WEIGHT` rows.
@@ -35,59 +70,206 @@ pub fn parse_prs_weights_tsv(
 ) -> Result<ParsedWeights, CoreError> {
     let text = fs::read_to_string(path)
         .map_err(|e| CoreError::Storage(format!("read weights TSV {}: {e}", path.display())))?;
+    let is_data = |line: &str| !line.is_empty() && !line.starts_with('#');
+    let first = text.split_inclusive('\n').scan(0_usize, |end, line| {
+        *end = end.saturating_add(line.len());
+        Some((*end, line.trim()))
+    });
+    let header = { first }
+        .find(|(_, line)| is_data(line))
+        .filter(|(_, line)| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            is_weights_header(&cols)
+        });
+    let pieces = line_pieces(&text, header.map_or(0, |(end, _)| end));
+    let contigs = &meta.contigs;
+    let mut rows: Vec<Row<'_>> = Vec::new();
+    map_in_order(
+        &pieces,
+        |piece| {
+            let lines = text.get(piece.clone()).unwrap_or_default().lines();
+            let mut rows = Vec::new();
+            for (nth, line) in lines.map(str::trim).enumerate().filter(|(_, l)| is_data(l)) {
+                rows.push(parse_row(contigs, line).map_err(|what| {
+                    let before = text.get(..piece.start).unwrap_or_default().lines().count();
+                    let number = before.saturating_add(nth).saturating_add(1);
+                    CoreError::Codec(format!("weights TSV line {number}: {what}"))
+                })?);
+            }
+            Ok::<_, CoreError>(rows)
+        },
+        |part: Vec<Row<'_>>| {
+            if rows.is_empty() {
+                // Pieces have about the same size.
+                rows.reserve(part.len().saturating_mul(pieces.len()));
+            }
+            rows.extend(part);
+            Ok(())
+        },
+    )?;
+    // Loads the index if its format cannot be read window by window.
+    meta.region_sites()?;
+    let found = find_alleles(&rows, &meta.window_alleles()?)?;
+
     let mut out = ParsedWeights::default();
-    let mut trait_indices: HashMap<String, usize> = HashMap::new();
-    let rows = text
-        .lines()
-        .enumerate()
-        .map(|(i, line)| (i.saturating_add(1), line.trim()))
-        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
-    for (nth, (line_no, line)) in rows.enumerate() {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if nth == 0 && is_weights_header(&cols) {
-            continue;
-        }
-        let bad = |what: String| CoreError::Codec(format!("weights TSV line {line_no}: {what}"));
-        match cols.as_slice() {
-            [trait_name, uid_hex, weight] => {
-                let uid = decode_uid_hex(uid_hex).map_err(|e| bad(format!("allele_uid: {e}")))?;
-                let weight = parse_finite_f64(weight, "weights TSV", line_no)?;
-                push_trait_weight(
-                    &mut out.specs,
-                    &mut trait_indices,
-                    trait_name,
-                    Some(uid),
-                    weight,
-                );
+    let mut trait_indices: HashMap<&str, usize> = HashMap::new();
+    // The rows of a trait usually follow each other.
+    let mut last: Option<(&str, usize)> = None;
+    for (row, (uid, is_known)) in rows.iter().zip(found) {
+        if let (false, Allele::Unknown { chrom, locus } | Allele::Named { chrom, locus, .. }) =
+            (is_known, row.allele)
+        {
+            out.unknown_rows = out.unknown_rows.saturating_add(1);
+            if out.unknown_examples.len() < LISTED_ROWS {
+                out.unknown_examples.push(format!(
+                    "{} {chrom}:{}:{}:{}",
+                    row.trait_name,
+                    u64::from(locus.pos_0based).saturating_add(1),
+                    locus.ref_bases,
+                    locus.alt_bases
+                ));
             }
-            [trait_name, chrom, pos, ref_bases, alt_bases, weight] => {
-                meta.ensure_alleles_loaded()?;
-                let pos_0based = pos
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(|p| p.checked_sub(1))
-                    .ok_or_else(|| bad(format!("invalid POS_1BASED {pos:?}")))?;
-                let weight = parse_finite_f64(weight, "weights TSV", line_no)?;
-                let (uid, known) =
-                    resolve_locus_allele(meta, chrom, pos_0based, ref_bases, alt_bases)?;
-                if !known {
-                    out.unknown_rows = out.unknown_rows.saturating_add(1);
-                    if out.unknown_examples.len() < LISTED_ROWS {
-                        out.unknown_examples.push(format!(
-                            "{trait_name} {chrom}:{pos}:{ref_bases}:{alt_bases}"
-                        ));
-                    }
+        }
+        let idx = match last {
+            Some((name, idx)) if name == row.trait_name => idx,
+            _ => *trait_indices.entry(row.trait_name).or_insert_with(|| {
+                out.specs.push(BatchPrsTraitSpec {
+                    name: row.trait_name.to_owned(),
+                    weights: Vec::new(),
+                });
+                out.specs.len().saturating_sub(1)
+            }),
+        };
+        last = Some((row.trait_name, idx));
+        if let (Some(spec), Some(uid)) = (out.specs.get_mut(idx), uid) {
+            spec.weights.push((uid, row.weight));
+        }
+    }
+    Ok(out)
+}
+
+/// Parts of the text behind `start` that end with a line.
+fn line_pieces(text: &str, start: usize) -> Vec<Range<usize>> {
+    let mut pieces = Vec::new();
+    let mut start = start;
+    while start < text.len() {
+        let rest = text.as_bytes().get(start.saturating_add(PIECE)..);
+        let rest = rest.unwrap_or_default();
+        let end = rest.iter().position(|byte| *byte == b'\n');
+        let end = end.map_or(text.len(), |at| {
+            start
+                .saturating_add(PIECE)
+                .saturating_add(at)
+                .saturating_add(1)
+        });
+        pieces.push(start..end);
+        start = end;
+    }
+    pieces
+}
+
+/// The error says what is wrong with the line.
+fn parse_row<'a>(contigs: &ContigRegistry, line: &'a str) -> Result<Row<'a>, String> {
+    let cols: Vec<&'a str> = line.split('\t').collect();
+    match *cols.as_slice() {
+        [trait_name, uid_hex, weight] => Ok(Row {
+            trait_name,
+            allele: Allele::Uid(decode_uid_hex(uid_hex).map_err(|e| format!("allele_uid: {e}"))?),
+            weight: parse_finite_f64(weight)?,
+        }),
+        [trait_name, chrom, pos, ref_bases, alt_bases, weight] => {
+            let pos_0based = pos
+                .parse::<u32>()
+                .ok()
+                .and_then(|p| p.checked_sub(1))
+                .ok_or_else(|| format!("invalid POS_1BASED {pos:?}"))?;
+            let locus = Locus {
+                pos_0based,
+                ref_bases,
+                alt_bases,
+            };
+            let allele = match contigs.id_of(chrom) {
+                Some(contig) => Allele::Named {
+                    contig,
+                    chrom,
+                    locus,
+                },
+                None => Allele::Unknown { chrom, locus },
+            };
+            Ok(Row {
+                trait_name,
+                allele,
+                weight: parse_finite_f64(weight)?,
+            })
+        }
+        _ => Err(format!(
+            "expected 3 (TRAIT, ALLELE_UID_HEX, WEIGHT) or 6 (TRAIT, CHROM, POS_1BASED, \
+             REF, ALT, WEIGHT) tab-separated columns, found {}",
+            cols.len()
+        )),
+    }
+}
+
+/// An identifier, unless the contig is unknown, and whether the store lists the allele.
+type Found = (Option<AlleleUid>, bool);
+
+/// Finds the alleles of all rows, one window of the store after the other.
+fn find_alleles(rows: &[Row<'_>], sites: &WindowAlleles<'_>) -> Result<Vec<Found>, CoreError> {
+    let mut out: Vec<Found> = Vec::with_capacity(rows.len());
+    let mut named: Vec<(ContigId, u32, usize)> = Vec::new();
+    for (nth, row) in rows.iter().enumerate() {
+        out.push(match row.allele {
+            Allele::Uid(uid) => (Some(uid), true),
+            Allele::Unknown { .. } => (None, false),
+            Allele::Named { contig, locus, .. } => {
+                named.push((contig, locus.pos_0based, nth));
+                (None, false)
+            }
+        });
+    }
+    named.par_sort_unstable();
+    let window = |of: &(ContigId, u32, usize)| WindowId::from_linear_pos(of.0, of.1).0;
+    let windows: Vec<_> = named.chunk_by(|a, b| window(a) == window(b)).collect();
+    map_in_order(
+        &windows,
+        |here| find_in_window(rows, here, sites),
+        |found| {
+            for (nth, found) in found {
+                if let Some(slot) = out.get_mut(nth) {
+                    *slot = found;
                 }
-                push_trait_weight(&mut out.specs, &mut trait_indices, trait_name, uid, weight);
             }
-            _ => {
-                return Err(bad(format!(
-                    "expected 3 (TRAIT, ALLELE_UID_HEX, WEIGHT) or 6 (TRAIT, CHROM, POS_1BASED, \
-                     REF, ALT, WEIGHT) tab-separated columns, found {}",
-                    cols.len()
-                )));
-            }
-        }
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+/// Finds the alleles of the rows `here`, which name one window.
+fn find_in_window(
+    rows: &[Row<'_>],
+    here: &[(ContigId, u32, usize)],
+    sites: &WindowAlleles<'_>,
+) -> Result<Vec<(usize, Found)>, CoreError> {
+    let Some(&(contig, pos, _)) = here.first() else {
+        return Ok(Vec::new());
+    };
+    let window = WindowId::from_linear_pos(contig, pos).0;
+    let block = sites.labels_of(window)?;
+    let labels = block.labels()?;
+    let mut out: Vec<(usize, Found)> = Vec::with_capacity(here.len());
+    // Often there is one weight for each of several traits.
+    let mut last: Option<(Locus<'_>, Found)> = None;
+    for &(_, _, nth) in here {
+        let Some(Allele::Named { locus, .. }) = rows.get(nth).map(|row| row.allele) else {
+            continue;
+        };
+        let found = match last {
+            Some((of, found)) if of == locus => found,
+            _ => find_allele(contig, locus, (window, &labels), sites)?,
+        };
+        last = Some((locus, found));
+        out.push((nth, found));
     }
     Ok(out)
 }
@@ -100,50 +282,29 @@ fn is_weights_header(cols: &[&str]) -> bool {
     }
 }
 
-fn push_trait_weight(
-    specs: &mut Vec<BatchPrsTraitSpec>,
-    trait_indices: &mut HashMap<String, usize>,
-    trait_name: &str,
-    uid: Option<AlleleUid>,
-    weight: f64,
-) {
-    let idx = *trait_indices
-        .entry(trait_name.to_owned())
-        .or_insert_with(|| {
-            specs.push(BatchPrsTraitSpec {
-                name: trait_name.to_owned(),
-                weights: Vec::new(),
-            });
-            specs.len().saturating_sub(1)
-        });
-    if let (Some(spec), Some(uid)) = (specs.get_mut(idx), uid) {
-        spec.weights.push((uid, weight));
-    }
-}
-
 /// Finds the stored allele for a VCF-style locus, as written or after trimming shared bases.
-/// Returns its identifier (`None` on an unknown contig) and whether the store lists the site.
-fn resolve_locus_allele(
-    meta: &StoreMeta,
-    chrom: &str,
-    pos_0based: u32,
-    ref_bases: &str,
-    alt_bases: &str,
-) -> Result<(Option<AlleleUid>, bool), CoreError> {
-    let (pos, reference, alt) =
-        normalize_linear_allele(pos_0based, ref_bases.as_bytes(), alt_bases.as_bytes());
-    let Some(contig) = meta.contigs.id_of(chrom) else {
-        return Ok((None, false));
+/// `labels` are the sites of the window that it is in as written.
+fn find_allele(
+    contig: ContigId,
+    locus: Locus<'_>,
+    (window, labels): (WindowId, &[PendingSite<'_>]),
+    sites: &WindowAlleles<'_>,
+) -> Result<Found, CoreError> {
+    let as_written = [locus.ref_bases, locus.alt_bases].map(str::as_bytes);
+    if let Some(uid) = stored_allele(labels, locus.pos_0based, as_written)? {
+        return Ok((Some(uid), true));
+    }
+    let [reference, alt] = as_written;
+    let (pos, reference, alt) = normalize_linear_allele(locus.pos_0based, reference, alt);
+    let trimmed = [reference.as_slice(), alt.as_slice()];
+    let trimmed_window = WindowId::from_linear_pos(contig, pos).0;
+    let hit = if trimmed_window == window {
+        stored_allele(labels, pos, trimmed)?
+    } else {
+        stored_allele(&sites.labels_of(trimmed_window)?.labels()?, pos, trimmed)?
     };
-    let as_written = (pos_0based, ref_bases.as_bytes(), alt_bases.as_bytes());
-    for (p, r, a) in [as_written, (pos, reference.as_slice(), alt.as_slice())] {
-        let hit = meta
-            .sites_at(contig, p)?
-            .iter()
-            .find(|s| s.ref_bases.eq_ignore_ascii_case(r) && s.alt_bases.eq_ignore_ascii_case(a));
-        if let Some(site) = hit {
-            return Ok((Some(site.allele_uid), true));
-        }
+    if let Some(uid) = hit {
+        return Ok((Some(uid), true));
     }
     let ref_len = u32::try_from(reference.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "PRS REF allele length (u32)",
@@ -161,14 +322,30 @@ fn resolve_locus_allele(
     Ok((Some(AlleleUid::compute(coord, &anchor, &payload)), false))
 }
 
-fn parse_finite_f64(raw: &str, ctx: &str, line_no: usize) -> Result<f64, CoreError> {
-    let val: f64 = raw.parse().map_err(|e| {
-        CoreError::Codec(format!("{ctx} line {line_no} invalid float {raw:?}: {e}"))
-    })?;
-    if !val.is_finite() {
-        return Err(CoreError::Codec(format!(
-            "{ctx} line {line_no}: non-finite value {raw:?}"
-        )));
+/// The first of `labels` at `pos` with these alleles.
+fn stored_allele(
+    labels: &[PendingSite<'_>],
+    pos: u32,
+    [reference, alt]: [&[u8]; 2],
+) -> Result<Option<AlleleUid>, CoreError> {
+    let first = labels.partition_point(|site| site.pos_0based < pos);
+    let mut here = labels.iter().skip(first);
+    let site = here
+        .by_ref()
+        .take_while(|site| site.pos_0based == pos)
+        .find(|site| {
+            site.ref_bases.eq_ignore_ascii_case(reference)
+                && site.alt_bases.eq_ignore_ascii_case(alt)
+        });
+    site.map(|site| Ok(materialize_site(site)?.allele_uid))
+        .transpose()
+}
+
+fn parse_finite_f64(raw: &str) -> Result<f64, String> {
+    let value: Result<f64, _> = raw.parse();
+    let value = value.map_err(|e| format!("invalid float {raw:?}: {e}"))?;
+    if !value.is_finite() {
+        return Err(format!("non-finite value {raw:?}"));
     }
-    Ok(val)
+    Ok(value)
 }

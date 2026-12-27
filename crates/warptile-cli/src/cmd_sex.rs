@@ -40,7 +40,7 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
     meta.ensure_samples_loaded()?;
     let modality = args.modality.map(ModalitySlot::from);
     let filter = args.min_depth.map(|depth| {
-        let subjects = meta.samples.keys().map(|s| GlobalSubjectId(*s));
+        let subjects = meta.samples.keys().map(GlobalSubjectId);
         depth_filter(&meta, depth, subjects)
     });
     let evidence = engine.sex_evidence(modality, filter.transpose()?)?;
@@ -76,17 +76,17 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
             );
             let stated = match &stated {
                 Some(stated) => stated.get(name.as_str()).copied().unwrap_or("NA"),
-                None => karyotype_name(engine.subject_karyotype(*subject)),
+                None => karyotype_name(engine.subject_karyotype(*subject)?),
             };
-            Sample {
+            Ok(Sample {
                 estimate: cohort.estimate(genotypes, depth.as_ref()),
                 genotypes: *genotypes,
                 name,
                 stated,
                 depth,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, CoreError>>()?;
     if evidence.x_sites == 0 && evidence.y_sites == 0 && samples.iter().all(|s| s.depth.is_none()) {
         return Err(CoreError::Codec(
             "the store has neither genotypes nor depths of chrX and chrY".to_owned(),

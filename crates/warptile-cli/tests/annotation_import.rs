@@ -166,16 +166,19 @@ fn tables_and_snpeff_are_read_and_an_import_replaces_the_last() {
     // One row per gene, not sorted, and the variant at 200 is written with more bases than needed.
     let table = store.write(
         "a.tsv",
-        "gene\tchrom\tpos\tref\talt\timpact\tCADD\n\
-         G2\t1\t300\tG\tA\tLOW\t.\n\
-         G1\t1\t100\tA\tG\tHIGH\t31\n\
-         G1\t1\t300\tG\tA\tHIGH\t12.5\n\
-         G1\t1\t199\tTCAGG\tTCG\tHIGH\t7\n",
+        "gene\tchrom\tpos\tref\talt\timpact\tCADD\tconsequence\n\
+         G2\t1\t300\tG\tA\tLOW\t.\t.\n\
+         G1\t1\t100\tA\tG\tHIGH\t31\tstop_gained,splice_region_variant\n\
+         G1\t1\t300\tG\tA\tHIGH\t12.5\t.\n\
+         G1\t1\t199\tTCAGG\tTCG\tHIGH\t7\t.\n",
     );
     let report = store.run("annotate", &["--input", &table, "--fields", "CADD"]);
     assert_eq!(report["alleles_annotated"], 3);
     let rows = store.table("chr1", "default");
-    assert_eq!(rows[0], "100 A G G1 . HIGH . . 31");
+    assert_eq!(
+        rows[0],
+        "100 A G G1 . HIGH . splice_region_variant&stop_gained 31"
+    );
     assert_eq!(rows[3], "200 CAG C G1 . HIGH . . 7");
     assert_eq!(rows[4], "300 G A G2,G1 .,. LOW,HIGH .,. .,. NA;12.5");
 

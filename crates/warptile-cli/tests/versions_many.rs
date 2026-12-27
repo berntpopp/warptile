@@ -199,6 +199,8 @@ fn change_together_or_not_at_all(profile: &str) {
 #[test]
 fn outdated_files_wait_for_readers_and_survive_interrupted_cleanups() {
     let store = store_with(&["--plaintext"], &["--label", "a"], &vcf(1, 12));
+    // Many files, so that there is something to interrupt.
+    let store = store.with_object_per_tile();
     let second = store.write("second.vcf", &vcf(2, 12));
     store.run(
         "ingest",

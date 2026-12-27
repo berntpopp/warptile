@@ -22,7 +22,7 @@ fn run(
     profile: StorageProfile,
     strip_cohort_info: bool,
     bridge: bool,
-    convert: impl Fn(&ParsedLine<'_>, &str, EmitMode<'_>, &mut SampleSink<'_>),
+    convert: impl Fn(&ParsedLine<'_>, usize, EmitMode<'_>, &mut SampleSink<'_>),
 ) -> Vec<Sample> {
     let options = VcfIngestOptions {
         storage_profile: profile,
@@ -38,13 +38,13 @@ fn run(
         list_sites: false,
         list_reads: false,
     };
-    let lines: Vec<NumberedLine> = LINES
+    let lines: Vec<NumberedLine<'_>> = LINES
         .iter()
         .zip(3_u64..)
         .map(|(text, number)| NumberedLine {
             number,
-            text: (*text).to_owned(),
-            full: None,
+            text: (*text).into(),
+            columns: None,
         })
         .collect();
     let mut state = IngestStreamState::default();
@@ -73,28 +73,15 @@ fn run(
                 capsule: &mut capsule,
                 run: &mut state,
             };
-            convert(line, line.samples.get(sample).unwrap(), mode, &mut sink);
+            convert(line, sample, mode, &mut sink);
         }
         out.push((capsule, state));
     }
     out
 }
 
-fn facts(data: &WarpCapsuleData) -> Vec<warptile_catalog::WindowFact> {
-    let mut sub = warptile_catalog::CallsetSubmission::new(
-        data.callset_id,
-        data.subject,
-        data.modality,
-        PartitionKind::GermlineDiploid,
-    );
-    sub.records.clone_from(&data.records);
-    sub.ref_blocks.clone_from(&data.ref_blocks);
-    let facts = warptile_catalog::derive_callset_facts(&sub, 1).unwrap();
-    facts.into_iter().collect()
-}
-
 #[test]
-fn fast_paths_match_the_full_parser() {
+fn plain_calls_match_the_full_parser() {
     for profile in [
         StorageProfile::ClinicalDual,
         StorageProfile::BiobankDual,
@@ -102,21 +89,17 @@ fn fast_paths_match_the_full_parser() {
         StorageProfile::LocusGt,
     ] {
         for (strip, bridge) in [(false, false), (true, false), (false, true), (true, true)] {
-            let fast = run(profile, strip, bridge, |line, tok, mode, sink| {
-                if !(line.fast_eligible && try_fast_sample(line, tok, mode, sink).unwrap()) {
-                    process_full_sample(line, tok, mode, sink).unwrap();
+            let fast = run(profile, strip, bridge, |line, sample, mode, sink| {
+                let cell = line.samples.cell(sample).unwrap();
+                if !(line.fast_eligible && apply_plain_cell(line, cell, mode, sink).unwrap()) {
+                    process_full_sample(line, sample, mode, sink).unwrap();
                 }
             });
-            let full = run(profile, strip, bridge, |line, tok, mode, sink| {
-                process_full_sample(line, tok, mode, sink).unwrap();
+            let full = run(profile, strip, bridge, |line, sample, mode, sink| {
+                process_full_sample(line, sample, mode, sink).unwrap();
             });
             for (sample, ((a, _), (b, _))) in fast.iter().zip(&full).enumerate() {
                 let context = format!("{profile:?} strip={strip} bridge={bridge} sample={sample}");
-                if profile == StorageProfile::LocusGt {
-                    // This profile keeps genotypes only, so annotations may differ.
-                    assert_eq!(facts(a), facts(b), "{context}");
-                    continue;
-                }
                 assert_eq!(a.records, b.records, "{context}");
                 assert_eq!(a.ref_blocks, b.ref_blocks, "{context}");
                 assert_eq!(a.spanning_deletions, b.spanning_deletions, "{context}");
@@ -130,8 +113,11 @@ fn fast_paths_match_the_full_parser() {
 /// alleles can share a position. No `REF` is longer than three bases.
 ///
 /// [`VariantSource`]: super::source::VariantSource
-fn whole_positions(lines: &[NumberedLine], batch: usize) -> Vec<&[NumberedLine]> {
-    let place = |line: &NumberedLine| {
+fn whole_positions<'l, 't>(
+    lines: &'l [NumberedLine<'t>],
+    batch: usize,
+) -> Vec<&'l [NumberedLine<'t>]> {
+    let place = |line: &NumberedLine<'_>| {
         let mut cols = line.text.split('\t');
         let contig = cols.next().unwrap().to_owned();
         (contig, cols.next().unwrap().parse::<u64>().unwrap())
@@ -201,13 +187,13 @@ fn sparse_text(seed: u64) -> Vec<String> {
 fn sparse_lines_match_cell_by_cell_conversion() {
     let header = HeaderInfo::new(&HEADER.parse().unwrap());
     for seed in 0..60 {
-        let lines: Vec<NumberedLine> = sparse_text(seed)
+        let lines: Vec<NumberedLine<'_>> = sparse_text(seed)
             .into_iter()
             .zip(3..)
             .map(|(text, number)| NumberedLine {
                 number,
-                text,
-                full: None,
+                text: text.into(),
+                columns: None,
             })
             .collect();
         for bridge in [false, true] {
@@ -243,10 +229,10 @@ fn sparse_lines_match_cell_by_cell_conversion() {
                 let mut sparse_lines = 0;
                 for part in whole_positions(&lines, batch) {
                     let mut parsed = parse_batch(part, ctx, &mut state, &mut contigs).unwrap();
-                    sparse_lines += parsed.iter().filter(|l| l.sparse.is_some()).count();
+                    sparse_lines += parsed.iter().filter(|l| l.usual.is_some()).count();
                     if !sparse {
                         for line in &mut parsed {
-                            line.sparse = None;
+                            line.usual = None;
                         }
                     }
                     process_batch(&parsed, ctx, true, &mut capsules, &mut runs).unwrap();
@@ -284,8 +270,8 @@ fn a_line_tells_which_genotypes_lack_reads() {
         let line = format!("chr1 9 . A G,T . . {info} {format} {cells}").replace(' ', "\t");
         let lines = [NumberedLine {
             number: 3,
-            text: line,
-            full: None,
+            text: line.into(),
+            columns: None,
         }];
         let (mut state, mut contigs) = (IngestStreamState::default(), ContigRegistry::new());
         let mut parsed = parse_batch(&lines, ctx, &mut state, &mut contigs).unwrap();
@@ -312,4 +298,77 @@ fn a_line_tells_which_genotypes_lack_reads() {
     assert_eq!(reads(".", "GT:DP", &["0/0:30"; 8].join(" ")), None);
     let short = ["0/0:9,0,0"; 8].join(" ");
     assert_eq!(reads(".", "GT:AD", &short), Some((vec![], None)));
+}
+
+#[test]
+fn site_lists_have_the_usual_phase_of_a_line() {
+    let header = HeaderInfo::new(&HEADER.parse().unwrap());
+    let options = VcfIngestOptions::default();
+    let ctx = LineContext {
+        options: &options,
+        header: &header,
+        unit: "VCF line",
+        list_cells: false,
+        list_sites: true,
+        list_reads: true,
+    };
+    let is_phased = |cells: &str| {
+        let line = format!("chr1 9 . A G . . . GT {cells}").replace(' ', "\t");
+        let lines = [NumberedLine {
+            number: 3,
+            text: line.into(),
+            columns: None,
+        }];
+        let (mut state, mut contigs) = (IngestStreamState::default(), ContigRegistry::new());
+        let parsed = parse_batch(&lines, ctx, &mut state, &mut contigs).unwrap();
+        parsed.first().unwrap().usual_ref.is_phased()
+    };
+    // That of the first hom-ref genotype, if all have two alleles.
+    assert!(is_phased("./. 0|0 0/0 0/0 0/1 0/0 0/0 0/0"));
+    assert!(!is_phased("./. 0/0 0|0 0|0 0/1 0|0 0|0 0|0"));
+    assert!(is_phased("0/1 0/1 0/1 0/1 0/1 0/1 0/1 0/1"));
+    // The most frequent one otherwise.
+    assert!(!is_phased("0 0|0 0/0 0/0 0/1 0/0 0/0 0/0"));
+    assert!(is_phased("0 0/0 0|0 0|0 0/1 0|0 0|0 0|0"));
+    assert!(!is_phased("0 0 0 1 0 1 ./. .|."));
+}
+
+#[test]
+fn contradicting_calls_are_counted_in_every_form_of_a_line() {
+    let header = HeaderInfo::new(&HEADER.parse().unwrap());
+    let options = VcfIngestOptions {
+        storage_profile: StorageProfile::LocusGt,
+        ..VcfIngestOptions::default()
+    };
+    let lines = [
+        "0|1 0|1 0|0 1|1 0|0 ./. 0|0 0|0",
+        "0|1 1|0 0|1 0|1 0|0 1|1 0|0 ./.",
+    ];
+    let lines = [3, 4].into_iter().zip(lines).map(|(number, cells)| {
+        let text = format!("chr1 9 . A G . PASS . GT {cells}").replace(' ', "\t");
+        NumberedLine {
+            number,
+            text: text.into(),
+            columns: None,
+        }
+    });
+    let lines: Vec<_> = lines.collect();
+    for list_cells in [false, true] {
+        let ctx = LineContext {
+            options: &options,
+            header: &header,
+            unit: "VCF line",
+            list_cells,
+            list_sites: false,
+            list_reads: false,
+        };
+        let (mut state, mut contigs) = (IngestStreamState::default(), ContigRegistry::new());
+        let parsed = parse_batch(&lines, ctx, &mut state, &mut contigs).unwrap();
+        let has_planes = |line: &ParsedLine<'_>| line.samples.list().unwrap().planes.is_some();
+        assert!(parsed.iter().all(|line| has_planes(line) == list_cells));
+        let notes = super::super::notes::IngestNotes::default();
+        super::super::notes::RepeatedAlleles::default().check(&parsed, 8, &notes);
+        // Another phase, a further copy, and one less. Missing genotypes contradict nothing.
+        assert_eq!(notes.conflicting_calls(), 3, "{list_cells}");
+    }
 }

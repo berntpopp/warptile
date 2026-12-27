@@ -82,8 +82,8 @@ pub fn contents_below(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 pub struct Store {
     dir: TempDir,
     flags: Vec<String>,
-    /// Whether imports divide tiles of any size into parts.
-    small_parts: bool,
+    /// Further environment variables of every command.
+    environment: Vec<(&'static str, &'static str)>,
 }
 
 impl Store {
@@ -92,15 +92,22 @@ impl Store {
         let store = Self {
             dir: tempfile::tempdir().unwrap(),
             flags: flags.iter().map(|&f| f.to_owned()).collect(),
-            small_parts: false,
+            environment: Vec::new(),
         };
         store.run("init", &[]);
         store
     }
 
     /// From now on, imports divide tiles of any size into parts.
-    pub const fn with_small_parts(mut self) -> Self {
-        self.small_parts = true;
+    pub fn with_small_parts(mut self) -> Self {
+        self.environment.push(("WARPTILE_TEST_PART_BYTES", "0"));
+        self
+    }
+
+    /// From now on, every tile gets an object of its own, so that a cleanup removes those that are
+    /// outdated.
+    pub fn with_object_per_tile(mut self) -> Self {
+        self.environment.push(("WARPTILE_TEST_PACK_BYTES", "1"));
         self
     }
 
@@ -114,13 +121,11 @@ impl Store {
         path
     }
 
-    fn command(&self, command: &str, args: &[&str]) -> Command {
+    pub fn command(&self, command: &str, args: &[&str]) -> Command {
         let mut out = Command::new(env!("CARGO_BIN_EXE_warptile"));
         out.args([command, "--store", &self.path("store")]);
         out.args(&self.flags).args(args);
-        if self.small_parts {
-            out.env("WARPTILE_TEST_PART_BYTES", "0");
-        }
+        out.envs(self.environment.iter().copied());
         out
     }
 
@@ -149,7 +154,7 @@ impl Store {
         let copy = Self {
             dir: tempfile::tempdir().unwrap(),
             flags: self.flags.clone(),
-            small_parts: self.small_parts,
+            environment: self.environment.clone(),
         };
         copy_dir(self.dir.path(), copy.dir.path());
         copy

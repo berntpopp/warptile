@@ -64,14 +64,7 @@ impl Block<'_, '_> {
 
 /// Copies and end that the reference block `line` gives a sample.
 fn block_call(line: &ParsedLine<'_>, sample: usize) -> Option<(u8, u32)> {
-    let copies = called_copies(line.gt_text(sample)?);
-    Some((copies, line.block_end(sample)))
-}
-
-/// Called copies of a genotype, at most [`COMPLETE`]. The parser reports malformed ones later.
-pub(super) fn called_copies(gt: &str) -> u8 {
-    let called = gt.split(['/', '|']).filter(|a| !matches!(*a, "" | "."));
-    called.take(2).fold(0, |n, _| n + 1)
+    Some((line.called_copies(sample)?, line.block_end(sample)))
 }
 
 /// All that a batch says about one position.
@@ -251,25 +244,4 @@ fn highest<'r>(rows: impl Iterator<Item = &'r Vec<u8>>, samples: usize) -> Vec<u
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::called_copies;
-
-    #[test]
-    fn copies() {
-        for (gt, copies) in [
-            (".", 0),
-            ("./.", 0),
-            ("0", 1),
-            ("./1", 1),
-            ("1|.", 1),
-            ("0/12", 2),
-            ("/0/1", 2),
-            ("0/1/1", 2),
-        ] {
-            assert_eq!(called_copies(gt), copies, "{gt}");
-        }
-    }
 }

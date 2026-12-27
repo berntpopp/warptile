@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use croaring::Bitmap;
 use warptile_core::{
-    AlleleUid, AlleleUidBuildHasher, AlleleUidHashMap, CoreError, SubjectStripeId,
+    AlleleUid, AlleleUidBuildHasher, AlleleUidHashMap, CoreError, ModalitySlot, SubjectStripeId,
 };
 
 use crate::boundary::{BoundaryIndex, BoundarySurrogate};
@@ -268,6 +268,27 @@ fn has_star_across(tile: &SuperTile, surrogate: &BoundarySurrogate) -> bool {
 }
 
 impl SuperTile {
+    /// Drops the germline sections in which nobody is left.
+    pub fn drop_empty_sections(&mut self) {
+        let is_used = |s: &ModalitySection| !s.callability.active().is_empty();
+        self.sections
+            .retain(|_, s| is_used(s) || !s.site_qc_fail.is_empty());
+    }
+
+    /// Gives every site that became rare the quality bins that it did not need before. `gq` returns
+    /// the quality of a carrier.
+    pub fn fill_rare_gq(&mut self, gq: impl Fn(ModalitySlot, &AlleleUid, u16) -> u8) {
+        for section in self.sections.values_mut() {
+            for site in &mut section.sites {
+                let allele = usize::try_from(site.allele_idx()).ok();
+                let Some(allele) = allele.and_then(|i| self.alleles.get(i)) else {
+                    continue;
+                };
+                site.fill_rare_gq(|local| gq(section.modality, &allele.uid, local));
+            }
+        }
+    }
+
     /// Keeps only the boundary surrogates for which `keep` returns `true`.
     ///
     /// # Errors

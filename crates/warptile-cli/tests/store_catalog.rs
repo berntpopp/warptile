@@ -327,7 +327,8 @@ fn erasure_removes_file_names_and_labels() {
     ];
     full.run("replace", &args);
     let known = callsets(&full, &["--sample", "id:1"]);
-    assert!(holds(&full.path("store"), "Zoe"));
+    assert!(holds(&full.path("store"), "Zoe_Example"));
+    assert!(holds(&full.path("store"), "Zoe E."));
 
     let mut crashes = 0;
     for point in 1.. {
@@ -343,7 +344,13 @@ fn erasure_removes_file_names_and_labels() {
         } else {
             store.run("delete", &shred);
         }
-        assert!(!holds(&store.path("store"), "Zoe"), "point {point}");
+        // Three letters alone also occur by chance in compressed data.
+        for name in ["Zoe_Example", "Zoe E."] {
+            assert!(
+                !holds(&store.path("store"), name),
+                "{name} at point {point}"
+            );
+        }
         let erased = |id: u8| format!("2 NA {id} hifi-wgs germline erased");
         let rows = callsets(&store, &["--all"]);
         assert_eq!(rows[0], known[0]);

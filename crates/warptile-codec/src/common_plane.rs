@@ -22,8 +22,11 @@
 //! direct Roaring, or a `1 bit/carrier` rank-aligned bitslice.
 
 mod pbwt;
+mod subject_set;
+mod subset;
 mod wire_records;
 
+pub use subject_set::SubjectSet;
 pub use wire_records::{CommonBlockWireRecord, CommonCarriersWire, HomAltWire};
 
 use croaring::Bitmap;
@@ -31,13 +34,22 @@ use serde::{Deserialize, Serialize};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, STRIPE_WIDTH};
 
+use crate::bitmap_from_words;
 use crate::wire_ext::{
     bitmap_from_portable, bitmap_to_u16s, codec_err, ensure_subject_bound, expect_tag,
-    portable_bytes, read_count, read_u16_gaps, read_varint_u32, read_varint_usize, u16s_to_bitmap,
-    write_len, write_tag, write_u16_gaps,
+    portable_bytes, read_count, read_u16_gaps, read_varint_u32, read_varint_usize, write_len,
+    write_tag, write_u16_gaps,
 };
 use crate::zstd_block::{MAX_COMMON_BLOCK_RAW_BYTES, decompress_plane_block};
-use pbwt::{PbwtState, decode_pbwt_runs, encode_subset_plane, pbwt_payload, read_subset_plane};
+use pbwt::{PbwtState, decode_pbwt_runs, pbwt_payload};
+use subset::{encode_subset_plane, read_subset_plane, words_of};
+
+/// One bit per subject.
+type Words = Box<[u64]>;
+
+fn words_for(universe: u32) -> usize {
+    usize::try_from(universe.div_ceil(64)).unwrap_or(0)
+}
 
 const COMMON_BLOCK_TAG: [u8; 4] = *b"WCMP";
 /// Number of preceding non-difflist sites considered as LD-difflist anchors.
@@ -138,6 +150,31 @@ impl CommonSitePosting {
     }
 }
 
+/// A decoded site. Its other planes are checked to be parts of its carriers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedCommonSite {
+    site_key: u32,
+    carriers: SubjectSet,
+    hom_alt: SubjectSet,
+    phased: Option<Bitmap>,
+    pass: Option<Bitmap>,
+}
+
+impl DecodedCommonSite {
+    /// Key within the block.
+    #[must_use]
+    pub const fn site_key(&self) -> u32 {
+        self.site_key
+    }
+
+    /// Carriers, homozygous carriers, and phased and passing ones, where `None` stands for all
+    /// carriers.
+    #[must_use]
+    pub fn into_planes(self) -> (SubjectSet, SubjectSet, Option<Bitmap>, Option<Bitmap>) {
+        (self.carriers, self.hom_alt, self.phased, self.pass)
+    }
+}
+
 /// Result of encoding a [`CommonPlaneBlock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedCommonBlock {
@@ -208,6 +245,15 @@ fn best_anchor(
     Some((index - j, is_comp, diff))
 }
 
+fn ensure_common(site_key: u32, count: u64) -> Result<(), CoreError> {
+    if count < u64::from(COMMON_PLANE_THRESHOLD) {
+        return Err(codec_err(format!(
+            "site {site_key} has k_stripe {count} < {COMMON_PLANE_THRESHOLD}; route to Rare Plane",
+        )));
+    }
+    Ok(())
+}
+
 fn validate_refs(universe: u32, sites: &[CommonSiteRef<'_>]) -> Result<(), CoreError> {
     if universe == 0 || universe > STRIPE_WIDTH {
         return Err(codec_err("common-plane universe outside 1..=65536"));
@@ -218,13 +264,7 @@ fn validate_refs(universe: u32, sites: &[CommonSiteRef<'_>]) -> Result<(), CoreE
             return Err(codec_err("common-plane site keys must strictly increase"));
         }
         prev = Some(site.site_key);
-        let count = site.carriers.cardinality();
-        if count < u64::from(COMMON_PLANE_THRESHOLD) {
-            return Err(codec_err(format!(
-                "site {} has k_stripe {count} < {COMMON_PLANE_THRESHOLD}; route to Rare Plane",
-                site.site_key,
-            )));
-        }
+        ensure_common(site.site_key, site.carriers.cardinality())?;
         ensure_subject_bound(site.carriers, universe)?;
         for (name, plane) in [
             ("HOM_ALT", site.hom_alt),
@@ -397,45 +437,67 @@ impl CommonPlaneBlock {
     /// # Errors
     /// Returns a wire or codec error for malformed input.
     pub fn decode_with_encodings(bytes: &[u8]) -> Result<(Self, Vec<PostingEncoding>), CoreError> {
+        let (universe, sites, encodings) = Self::decode_sites(bytes)?;
+        let posting = |site: DecodedCommonSite| CommonSitePosting {
+            site_key: site.site_key,
+            phased: (site.phased).unwrap_or_else(|| site.carriers.bitmap().clone()),
+            pass: (site.pass).unwrap_or_else(|| site.carriers.bitmap().clone()),
+            carriers: site.carriers.into_bitmap(),
+            hom_alt: site.hom_alt.into_bitmap(),
+        };
+        let sites = sites.into_iter().map(posting).collect();
+        Ok((Self { universe, sites }, encodings))
+    }
+
+    /// Decodes and checks the universe and sites of a block and the posting encoding of each site.
+    ///
+    /// # Errors
+    /// Returns a wire or codec error for malformed input.
+    pub fn decode_sites(
+        bytes: &[u8],
+    ) -> Result<(u32, Vec<DecodedCommonSite>, Vec<PostingEncoding>), CoreError> {
         let raw = decompress_plane_block(bytes, MAX_COMMON_BLOCK_RAW_BYTES)?;
         let mut cur = WireCursor::new(&raw);
         expect_tag(&mut cur, COMMON_BLOCK_TAG)?;
-        let mut block = Self::new(cur.read_u32()?)?;
+        let Self { universe, .. } = Self::new(cur.read_u32()?)?;
         let count = read_count(&mut cur, 6, "common-plane site count")?;
         let mut pbwt: Option<(PbwtState, usize)> = None;
+        let mut sites: Vec<DecodedCommonSite> = Vec::with_capacity(count);
         let mut encodings: Vec<PostingEncoding> = Vec::with_capacity(count);
-        let mut prev_key: Option<u32> = None;
 
         for _ in 0..count {
             let gap = read_varint_u32(&mut cur, "site key gap")?;
-            let site_key = match prev_key {
+            let site_key = match sites.last().map(|site| site.site_key) {
                 None => gap,
                 Some(p) if gap > 0 => p.checked_add(gap).ok_or(CoreError::IntegerOverflow {
                     context: "site key accumulation",
                 })?,
                 Some(_) => return Err(codec_err("zero site key gap")),
             };
-            prev_key = Some(site_key);
             let encoding = PostingEncoding::from_u8(cur.read_u8()?)?;
             let payload_len = read_varint_usize(&mut cur, "posting payload length")?;
             let payload = cur.read_slice(payload_len)?;
 
-            let (carriers, inline_hom) =
-                block.decode_carriers_and_hom(encoding, payload, &mut pbwt, &encodings)?;
-            ensure_subject_bound(&carriers, block.universe)?;
-            let hom_alt = if let Some(hom) = inline_hom {
-                ensure_subject_bound(&hom, block.universe)?;
-                hom
-            } else {
-                read_subset_plane(&mut cur, &carriers, block.universe, "HOM_ALT")?
+            let (carriers, inline_hom) = decode_carriers_and_hom(
+                universe, &sites, encoding, payload, &mut pbwt, &encodings,
+            )?;
+            // Each plane is checked to be a part of the carriers.
+            let hom_alt = match inline_hom {
+                Some(hom) => Some(hom),
+                None => read_subset_plane(&mut cur, &carriers, universe, "HOM_ALT")?,
             };
-            let phased = read_subset_plane(&mut cur, &carriers, block.universe, "PHASE")?;
-            let pass = read_subset_plane(&mut cur, &carriers, block.universe, "PASS")?;
-
-            block.sites.push(CommonSitePosting {
+            let hom_alt = hom_alt.unwrap_or_else(|| carriers.clone());
+            let mut part = |name| {
+                let part = read_subset_plane(&mut cur, &carriers, universe, name)?;
+                Ok::<_, CoreError>(part.map(|words| bitmap_from_words(&words)))
+            };
+            let (phased, pass) = (part("PHASE")?, part("PASS")?);
+            let carriers = SubjectSet::from(carriers);
+            ensure_common(site_key, carriers.count())?;
+            sites.push(DecodedCommonSite {
                 site_key,
                 carriers,
-                hom_alt,
+                hom_alt: SubjectSet::from(hom_alt),
                 phased,
                 pass,
             });
@@ -445,70 +507,86 @@ impl CommonPlaneBlock {
         if !cur.is_eof() {
             return Err(codec_err("trailing bytes after common-plane block"));
         }
-        block.validate()?;
-        Ok((block, encodings))
+        Ok((universe, sites, encodings))
     }
+}
 
-    fn decode_carriers_and_hom(
-        &self,
-        encoding: PostingEncoding,
-        payload: &[u8],
-        pbwt: &mut Option<(PbwtState, usize)>,
-        encodings: &[PostingEncoding],
-    ) -> Result<(Bitmap, Option<Bitmap>), CoreError> {
-        match encoding {
-            PostingEncoding::Roaring => Ok((bitmap_from_portable(payload)?, None)),
-            PostingEncoding::PbwtRle => {
-                if pbwt.is_none() {
-                    *pbwt = Some((PbwtState::identity(self.universe)?, 0));
+fn decode_carriers_and_hom(
+    universe: u32,
+    sites: &[DecodedCommonSite],
+    encoding: PostingEncoding,
+    payload: &[u8],
+    pbwt: &mut Option<(PbwtState, usize)>,
+    encodings: &[PostingEncoding],
+) -> Result<(Words, Option<Words>), CoreError> {
+    match encoding {
+        PostingEncoding::Roaring => {
+            let carriers = bitmap_from_portable(payload)?;
+            ensure_subject_bound(&carriers, universe)?;
+            Ok((words_of(&carriers, words_for(universe)), None))
+        }
+        PostingEncoding::PbwtRle => {
+            if pbwt.is_none() {
+                *pbwt = Some((PbwtState::identity(universe)?, 0));
+            }
+            let Some((state, applied)) = pbwt.as_mut() else {
+                return Err(codec_err("missing PBWT state"));
+            };
+            while *applied < sites.len() {
+                if let Some(prev_site) = sites.get(*applied) {
+                    let [carriers, hom_alt] = [&prev_site.carriers, &prev_site.hom_alt]
+                        .map(|set| set.words().unwrap_or_default());
+                    state.advance_words(carriers, hom_alt);
                 }
-                let Some((state, applied)) = pbwt.as_mut() else {
-                    return Err(codec_err("missing PBWT state"));
-                };
-                while *applied < self.sites.len() {
-                    if let Some(prev_site) = self.sites.get(*applied) {
-                        state.advance(&prev_site.carriers, &prev_site.hom_alt);
-                    }
-                    *applied += 1;
-                }
-                let (inline_hom_alt, runs) = decode_pbwt_runs(payload, self.universe)?;
-                if inline_hom_alt {
-                    let (carriers, hom_alt) = state.decode_2w_and_advance(&runs)?;
-                    *applied += 1;
-                    Ok((carriers, Some(hom_alt)))
-                } else {
-                    Ok((state.decode_1w(&runs)?, None))
+                *applied += 1;
+            }
+            let (inline_hom_alt, runs) = decode_pbwt_runs(payload, universe)?;
+            if inline_hom_alt {
+                let (carriers, hom_alt) = state.decode_2w_and_advance(&runs)?;
+                *applied += 1;
+                Ok((carriers, Some(hom_alt)))
+            } else {
+                Ok((state.decode_1w(&runs)?, None))
+            }
+        }
+        PostingEncoding::LdDifflist => {
+            let mut cur = WireCursor::new(payload);
+            let tag = read_varint_usize(&mut cur, "LD anchor distance")?;
+            let is_comp = (tag & 1) == 1;
+            let back = tag >> 1;
+            let diff = read_u16_gaps(&mut cur)?;
+            if !cur.is_eof() {
+                return Err(codec_err("trailing bytes in LD-difflist payload"));
+            }
+            let index = sites.len();
+            let anchor_idx = index
+                .checked_sub(back)
+                .filter(|_| back > 0)
+                .ok_or_else(|| codec_err("LD anchor distance out of block"))?;
+            if encodings.get(anchor_idx) == Some(&PostingEncoding::LdDifflist) {
+                return Err(codec_err("LD-difflist anchor must not be a difflist"));
+            }
+            let anchor = sites
+                .get(anchor_idx)
+                .ok_or_else(|| codec_err("LD anchor site missing"))?;
+            if let Some(last) = diff.last().filter(|last| u32::from(**last) >= universe) {
+                return Err(codec_err(format!(
+                    "subject {last} exceeds stripe-local universe bound {universe}"
+                )));
+            }
+            let mut words = Words::from(anchor.carriers.words().unwrap_or_default());
+            if is_comp {
+                words.iter_mut().for_each(|word| *word = !*word);
+                if let Some(word) = words.last_mut().filter(|_| !universe.is_multiple_of(64)) {
+                    *word &= (1 << (universe % 64)) - 1;
                 }
             }
-            PostingEncoding::LdDifflist => {
-                let mut cur = WireCursor::new(payload);
-                let tag = read_varint_usize(&mut cur, "LD anchor distance")?;
-                let is_comp = (tag & 1) == 1;
-                let back = tag >> 1;
-                let diff = u16s_to_bitmap(&read_u16_gaps(&mut cur)?);
-                if !cur.is_eof() {
-                    return Err(codec_err("trailing bytes in LD-difflist payload"));
-                }
-                let index = self.sites.len();
-                let anchor_idx = index
-                    .checked_sub(back)
-                    .filter(|_| back > 0)
-                    .ok_or_else(|| codec_err("LD anchor distance out of block"))?;
-                if encodings.get(anchor_idx) == Some(&PostingEncoding::LdDifflist) {
-                    return Err(codec_err("LD-difflist anchor must not be a difflist"));
-                }
-                let anchor = self
-                    .sites
-                    .get(anchor_idx)
-                    .ok_or_else(|| codec_err("LD anchor site missing"))?;
-                if is_comp {
-                    ensure_subject_bound(&diff, self.universe)?;
-                    let inv = Bitmap::from_range(0..self.universe).andnot(&anchor.carriers);
-                    Ok((inv.xor(&diff), None))
-                } else {
-                    Ok((anchor.carriers.xor(&diff), None))
+            for id in diff {
+                if let Some(word) = words.get_mut(usize::from(id / 64)) {
+                    *word ^= 1 << (id % 64);
                 }
             }
+            Ok((words, None))
         }
     }
 }

@@ -4,18 +4,19 @@
 //! scope, site QC, ploidy and `*` alleles behave exactly as in `AC`/`AN` queries.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_core::{
     AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, VariantClass, WindowId,
 };
 
 use crate::analytics::u64_to_f64;
-use crate::analytics_sites::{
-    SiteGenotypes, SubjectIndex, expected_copies, for_each_site, map_windows_in_order,
-};
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::engine::WarptileEngine;
 use crate::facts::allele_scan_locus;
+use crate::ordered::map_in_order;
 use crate::query::QueryContext;
 use crate::query_window::RegionRequest;
 
@@ -73,22 +74,72 @@ pub(crate) fn group_by_window<'u>(uids: impl IntoIterator<Item = &'u AlleleUid>)
     out
 }
 
-type AlleleWeights = BTreeMap<AlleleUid, BTreeMap<usize, f64>>;
+/// An allele with its weights, sorted by trait.
+struct WeightedAllele {
+    uid: AlleleUid,
+    window: WindowId,
+    /// Part of [`AlleleWeights::weights`].
+    weights: Range<usize>,
+}
 
-fn collect_weights(traits: &[BatchPrsTraitSpec]) -> Result<AlleleWeights, CoreError> {
-    let mut out = AlleleWeights::new();
-    for (trait_idx, spec) in traits.iter().enumerate() {
-        for &(uid, weight) in &spec.weights {
-            if !weight.is_finite() {
+/// Weights by allele.
+struct AlleleWeights {
+    /// Ascending by window and identifier.
+    alleles: Vec<WeightedAllele>,
+    /// Number of the trait and weight.
+    weights: Vec<(usize, f64)>,
+}
+
+impl AlleleWeights {
+    fn new(traits: &[BatchPrsTraitSpec]) -> Result<Self, CoreError> {
+        for spec in traits {
+            if let Some((_, weight)) = spec.weights.iter().find(|(_, w)| !w.is_finite()) {
                 return Err(CoreError::Codec(format!(
                     "non-finite batch PRS weight {weight} for trait '{}'",
                     spec.name
                 )));
             }
-            *out.entry(uid).or_default().entry(trait_idx).or_insert(0.0) += weight;
         }
+        let all = traits.par_iter().enumerate().flat_map(|(nth, spec)| {
+            let weights = spec.weights.par_iter();
+            weights.filter_map(move |(uid, weight)| {
+                let (contig, pos) = allele_scan_locus(uid)?;
+                let window = WindowId::from_linear_pos(contig, pos).0;
+                Some((window, uid, nth, *weight))
+            })
+        });
+        let mut all: Vec<(WindowId, &AlleleUid, usize, f64)> = all.collect();
+        // Weights that repeat are added in the order in which they were given.
+        all.par_sort_by_key(|&(window, uid, nth, _)| (window, uid, nth));
+        let mut out = Self {
+            alleles: Vec::new(),
+            weights: Vec::with_capacity(all.len()),
+        };
+        for of_allele in all.chunk_by(|a, b| a.1 == b.1) {
+            let Some(&(window, uid, ..)) = of_allele.first() else {
+                continue;
+            };
+            let start = out.weights.len();
+            for of_trait in of_allele.chunk_by(|a, b| a.2 == b.2) {
+                let sum = of_trait.iter().fold(0.0, |sum, (.., weight)| sum + weight);
+                let nth = of_trait.first().map(|&(_, _, nth, _)| nth);
+                out.weights.extend(nth.map(|nth| (nth, sum)));
+            }
+            out.alleles.push(WeightedAllele {
+                uid: *uid,
+                window,
+                weights: start..out.weights.len(),
+            });
+        }
+        Ok(out)
     }
-    Ok(out)
+
+    /// The weights of an allele among `alleles`, which are those of a window.
+    fn of(&self, alleles: &[WeightedAllele], uid: &AlleleUid) -> Option<&[(usize, f64)]> {
+        let at = alleles.binary_search_by_key(&uid, |allele| &allele.uid);
+        let allele = alleles.get(at.ok()?)?;
+        self.weights.get(allele.weights.clone())
+    }
 }
 
 /// Scores of one window: a dense `subjects * traits` matrix.
@@ -107,13 +158,23 @@ impl WindowScores {
         }
     }
 
-    fn add(&mut self, n_traits: usize, subject: u32, dosage: f64, weights: &BTreeMap<usize, f64>) {
+    fn add(&mut self, n_traits: usize, subject: u32, dosage: f64, weights: &[(usize, f64)]) {
         let Ok(subject) = usize::try_from(subject) else {
             return;
         };
-        let row = subject.saturating_mul(n_traits);
-        for (&trait_idx, weight) in weights {
-            if let Some(slot) = self.scores.get_mut(row.saturating_add(trait_idx)) {
+        let start = subject.saturating_mul(n_traits);
+        let end = start.saturating_add(n_traits);
+        let Some(row) = self.scores.get_mut(start..end) else {
+            return;
+        };
+        if weights.len() == n_traits {
+            for (slot, (_, weight)) in row.iter_mut().zip(weights) {
+                *slot += weight * dosage;
+            }
+            return;
+        }
+        for &(trait_idx, weight) in weights {
+            if let Some(slot) = row.get_mut(trait_idx) {
                 *slot += weight * dosage;
             }
         }
@@ -170,20 +231,19 @@ impl WarptileEngine {
         options: PrsOptions,
     ) -> Result<BatchPrsOutput, CoreError> {
         let n_traits = traits.len();
-        let weights = collect_weights(traits)?;
+        let weights = AlleleWeights::new(traits)?;
         let index = SubjectIndex::live(self, modality)?;
         let ctx = self.query_context();
         let mut total = WindowScores::new(index.subjects.len(), n_traits);
-        let windows: Vec<(WindowId, BTreeSet<AlleleUid>)> =
-            group_by_window(weights.keys()).into_iter().collect();
-        map_windows_in_order(
+        let windows = weights.alleles.chunk_by(|a, b| a.window == b.window);
+        let windows: Vec<&[WeightedAllele]> = windows.collect();
+        map_in_order(
             &windows,
-            |(window, alleles)| {
-                score_window(
-                    ctx, &index, *window, alleles, &weights, n_traits, modality, options,
-                )
+            |alleles| score_window(ctx, &index, alleles, &weights, n_traits, modality, options),
+            |part| {
+                total.merge(&part);
+                Ok(())
             },
-            |part| total.merge(&part),
         )?;
         let scores = if n_traits == 0 {
             vec![Vec::new(); index.subjects.len()]
@@ -212,33 +272,35 @@ impl WarptileEngine {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "one parallel work item")]
 fn score_window(
     ctx: QueryContext<'_>,
     index: &SubjectIndex,
-    window: WindowId,
-    alleles: &BTreeSet<AlleleUid>,
+    alleles: &[WeightedAllele],
     weights: &AlleleWeights,
     n_traits: usize,
     modality: Option<ModalitySlot>,
     options: PrsOptions,
 ) -> Result<WindowScores, CoreError> {
     let mut out = WindowScores::new(index.subjects.len(), n_traits);
+    let Some(window) = alleles.first().map(|allele| allele.window) else {
+        return Ok(out);
+    };
+    let wanted: BTreeSet<AlleleUid> = alleles.iter().map(|allele| allele.uid).collect();
     let request = RegionRequest {
         contig: window.contig,
         range: 0..u32::MAX,
         order: PrecedenceOrder::default_for_class(VariantClass::Snv),
         only: modality,
-        alleles: Some(alleles),
+        alleles: Some(&wanted),
     };
     for_each_site(ctx, index, window, &request, |site| {
-        let Some(site_weights) = site.uid.and_then(|uid| weights.get(&uid)) else {
+        let Some(site_weights) = site.uid.and_then(|uid| weights.of(alleles, &uid)) else {
             return Ok(());
         };
         if !site.known {
             return Ok(());
         }
-        for &trait_idx in site_weights.keys() {
+        for &(trait_idx, _) in site_weights {
             if let Some(n) = out.matched.get_mut(trait_idx) {
                 *n = n.saturating_add(1);
             }

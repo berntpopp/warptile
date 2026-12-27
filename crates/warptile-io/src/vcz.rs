@@ -6,7 +6,7 @@
 //! precision reduction ([`warptile_codec::filters::bitround_f32_slice`]) on `call_DS` dosages:
 //!
 //! * Root `.zgroup` (`{"zarr_format": 2}`) and `.zattrs` (`vcf_zarr_version: "0.2"`, `contig_id`).
-//! * `sample_id` (`|S<max_len>`, 1D UTF-8 null-padded, Zstd).
+//! * `sample_id` and `contig_id` (`|S<max_len>`, 1D UTF-8 null-padded, Zstd).
 //! * `variant_contig` (`<i4`, 1D chunked, byte-shuffled + Zstd).
 //! * `variant_position` (`<i4`, 1D chunked 1-based VCF `POS`, byte-shuffled + Zstd).
 //! * `variant_allele` (`|S<max_len>`, 2D `[n_variants, max_alleles]` chunked, Zstd).
@@ -32,12 +32,12 @@ pub use self::codec::{
     VCZ_SCHEMA_VERSION,
 };
 pub use self::reader::read_vcz_store;
-pub use self::stream_writer::VczStreamingWriter;
+pub use self::stream_writer::{VczRow, VczSite, VczStreamingWriter};
 
 use self::codec::{RootZAttrs, ZGroupMeta, write_json_file};
 use self::writer::{
-    write_call_dosage_array, write_call_genotype_array, write_call_phased_array,
-    write_sample_id_array, write_variant_allele_array, write_variant_i32_array,
+    write_call_dosage_array, write_call_genotype_array, write_call_phased_array, write_name_arrays,
+    write_variant_allele_array, write_variant_i32_array,
 };
 
 /// Maximum permitted variant count in [`read_vcz_store`] (`10_000_000`).
@@ -63,7 +63,7 @@ pub struct VczExportOptions {
     pub chunk_samples: usize,
     /// Zstd compression level (`1..=22`). Defaults to `3`.
     pub zstd_level: i32,
-    /// Apply lossless lane-transposition byte-shuffle (`warptile-byte-shuffle`) to multi-byte
+    /// Apply lossless lane-transposition byte-shuffle (`shuffle` of `numcodecs`) to multi-byte
     /// numeric arrays (`variant_contig`, `variant_position`, `call_DS`). Defaults to `true`.
     pub byte_shuffle: bool,
     /// Optional IEEE-754 mantissa `BitRound` kept bits (`1..=23`) applied to `call_DS` before
@@ -170,7 +170,8 @@ pub fn write_vcz_store(
     let has_dosages = variants.iter().any(|v| v.dosages.is_some());
 
     let mut total_bytes = 0_u64;
-    total_bytes = total_bytes.saturating_add(write_sample_id_array(dir, sample_ids, options)?);
+    total_bytes =
+        total_bytes.saturating_add(write_name_arrays(dir, contig_ids, sample_ids, options)?);
     total_bytes = total_bytes.saturating_add(write_variant_i32_array(
         dir,
         "variant_contig",

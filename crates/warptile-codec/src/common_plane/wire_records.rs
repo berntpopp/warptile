@@ -9,11 +9,13 @@ use croaring::Bitmap;
 use warptile_core::CoreError;
 use warptile_core::wire::WireCursor;
 
-use super::pbwt::{
-    PbwtState, SUBSET_DEFICIT, SUBSET_DIRECT, SUBSET_EMPTY, SUBSET_FULL, SUBSET_RANK_BITS,
-    decode_pbwt_runs, decode_rank_bits_subset, skip_subset_plane,
+use super::pbwt::{PbwtState, decode_pbwt_runs};
+use super::subset::{
+    SUBSET_DEFICIT, SUBSET_DIRECT, SUBSET_EMPTY, SUBSET_FULL, SUBSET_RANK_BITS,
+    decode_rank_bits_subset, skip_subset_plane, words_of,
 };
-use super::{COMMON_BLOCK_TAG, CommonPlaneBlock, PostingEncoding};
+use super::{COMMON_BLOCK_TAG, CommonPlaneBlock, PostingEncoding, words_for};
+use crate::bitmap_from_words;
 use crate::wire_ext::{
     bitmap_from_portable, codec_err, ensure_subject_bound, expect_tag, read_count,
     read_subject_bitmap, read_u16_gaps, read_varint_u32, read_varint_usize, u16s_to_bitmap,
@@ -147,9 +149,9 @@ fn decode_hom_alt_wire(
         SUBSET_DEFICIT => Ok(HomAltWire::Deficit(read_subject_bitmap(cur, universe)?)),
         SUBSET_RANK_BITS => {
             let mat = materialize_carriers(universe, carriers, records)?;
-            Ok(HomAltWire::Direct(decode_rank_bits_subset(
-                cur, &mat, "HOM_ALT",
-            )?))
+            let mat = words_of(&mat, words_for(universe));
+            let hom = decode_rank_bits_subset(cur, &mat, "HOM_ALT")?;
+            Ok(HomAltWire::Direct(bitmap_from_words(&hom)))
         }
         other => Err(codec_err(format!("invalid HOM_ALT subset mode {other}"))),
     }
@@ -187,6 +189,7 @@ fn decode_site_carriers(
             let (inline_hom_alt, runs) = decode_pbwt_runs(payload, universe)?;
             if inline_hom_alt {
                 let (c_bm, h_bm) = state.decode_2w_and_advance(&runs)?;
+                let (c_bm, h_bm) = (bitmap_from_words(&c_bm), bitmap_from_words(&h_bm));
                 *applied += 1;
                 ensure_subject_bound(&c_bm, universe)?;
                 ensure_subject_bound(&h_bm, universe)?;
@@ -200,7 +203,7 @@ fn decode_site_carriers(
                 };
                 Ok((CommonCarriersWire::Bitmap(c_bm), Some(hom), k))
             } else {
-                let c_bm = state.decode_1w(&runs)?;
+                let c_bm = bitmap_from_words(&state.decode_1w(&runs)?);
                 ensure_subject_bound(&c_bm, universe)?;
                 let k = usize::try_from(c_bm.cardinality()).unwrap_or(0);
                 Ok((CommonCarriersWire::Bitmap(c_bm), None, k))

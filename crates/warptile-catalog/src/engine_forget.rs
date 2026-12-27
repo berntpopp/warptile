@@ -8,13 +8,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use warptile_core::{AlleleUid, CoreError, SubjectStripeId, WindowId};
+use warptile_core::{AlleleUid, ConsequenceSet, CoreError, SubjectStripeId, WindowId};
 use warptile_stripe::SuperTile;
 
 use crate::compactor::CompactionOptions;
 use crate::engine::WarptileEngine;
 use crate::engine_commit::StagedStripeCompaction;
-use crate::engine_rewrite::{NewTile, StoredWindow, rewrite_windows};
+use crate::engine_rewrite::{NewTile, StoredWindow, TileBytes, rewrite_windows};
 use crate::engine_scrub::can_scrub_stripe_inplace;
 use crate::facts::allele_linear_locus;
 use crate::manifest::StripeStateRef;
@@ -88,9 +88,13 @@ impl WarptileEngine {
         let vector =
             vector.ok_or_else(|| CoreError::NotFound(format!("stripe vector {}", stripe.0)))?;
         let gone = by_window.clone();
-        let forget = move |stored: StoredWindow| Ok((forget_in_window(stored, &gone)?, ()));
+        let forget = move |stored: StoredWindow, _| {
+            let window = stored.window;
+            let tile = stored.one_tile(stripe, generation)?;
+            Ok(Some((forget_in_window(tile, gone.get(&window))?, ())))
+        };
         let tiles = (stripe, generation, folded_lsn);
-        let done = rewrite_windows(&self.store, windows, tiles, usize::MAX, forget).await?;
+        let done = rewrite_windows(self.packing(), windows, tiles, forget).await?;
         let uploaded = done
             .into_iter()
             .filter_map(|w| Some((w.window, w.state_ref?)));
@@ -101,6 +105,7 @@ impl WarptileEngine {
             purged_vector: vector,
             uploaded_tiles: uploaded.collect(),
             removed_windows: Vec::new(),
+            summaries: Vec::new(),
         };
         self.flush_with_compactions(&[staged], None).await?;
         for tile in &old {
@@ -135,6 +140,39 @@ impl WarptileEngine {
         Ok(out)
     }
 
+    /// Removes the annotations of `alleles` from the catalog, with the next commit. Returns whether there
+    /// were any.
+    ///
+    /// # Errors
+    /// Returns annotation storage or decoding errors.
+    pub fn stage_annotation_removal(
+        &mut self,
+        alleles: &BTreeSet<AlleleUid>,
+    ) -> Result<bool, CoreError> {
+        let mut found = false;
+        for uid in alleles {
+            let Some((contig, pos, _)) = allele_linear_locus(uid) else {
+                continue;
+            };
+            let window = WindowId::from_linear_pos(contig, pos).0;
+            let table = self.load_window_annotation_table(window)?;
+            if table.is_some_and(|table| table.row_id(uid).is_some()) {
+                self.set_allele_consequence_in_window(window, *uid, ConsequenceSet::EMPTY);
+                found = true;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Where the window summaries are stored.
+    #[must_use]
+    pub fn summary_keys(&self) -> BTreeSet<String> {
+        let tiles = self.partitions.super_tiles.values();
+        let tiles = tiles.flat_map(|tile| tile.stripes.values());
+        let summaries = tiles.filter_map(|tile| tile.window_summary.as_ref());
+        summaries.map(|s| s.object_key.clone()).collect()
+    }
+
     /// Deletes every object and catalog page that the current snapshot does not need, without a grace
     /// period. Older snapshots can then no longer be loaded. Returns the number of deleted objects.
     ///
@@ -146,13 +184,13 @@ impl WarptileEngine {
     }
 }
 
-/// The tile without the calls on the records of the alleles of its window in `gone`. The rest of a
+/// The tile without the calls on the records of the alleles in `gone`. The rest of a
 /// tile stays, so it is never empty.
 fn forget_in_window(
-    stored: StoredWindow,
-    gone: &BTreeMap<WindowId, BTreeSet<AlleleUid>>,
+    tile: Option<TileBytes>,
+    gone: Option<&BTreeSet<AlleleUid>>,
 ) -> Result<Option<NewTile>, CoreError> {
-    let (Some((wtl, aux)), Some(gone)) = (stored.tile, gone.get(&stored.window)) else {
+    let (Some((wtl, aux)), Some(gone)) = (tile, gone) else {
         return Ok(None);
     };
     let mut tile = SuperTile::decode_for_rewrite(&wtl)?;

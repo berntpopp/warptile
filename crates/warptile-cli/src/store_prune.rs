@@ -85,7 +85,7 @@ impl StoreMeta {
                     || is_set_aside(c.status, c.location.is_some())
             });
             if !is_stored {
-                self.samples.remove(&subject.0);
+                self.samples.remove(subject.0);
             }
         }
     }

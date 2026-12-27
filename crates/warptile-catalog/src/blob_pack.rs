@@ -30,9 +30,8 @@ mod blob_pack_dict;
 
 pub use crate::blob_pack_manager::BlobPackManager;
 pub use blob_pack_dict::{
-    BLOB_DICT_HEADER_LEN, BLOB_DICT_TARGET_BYTES, MAGIC_BLOB_PACK_V2, MAX_BLOB_DICT_BYTES,
-    MAX_CAPSULE_BYTES, MIN_DICT_PACK_CAPSULES, is_already_zstd_warp_capsule,
-    is_encrypted_warp_capsule,
+    BLOB_DICT_HEADER_LEN, MAGIC_BLOB_PACK_V2, MAX_BLOB_DICT_BYTES, MIN_DICT_PACK_CAPSULES,
+    is_already_zstd_warp_capsule, is_encrypted_warp_capsule,
 };
 pub(crate) use blob_pack_dict::{PackDictCache, decompress_slot_with_dict, fetch_verified_slot};
 
@@ -312,12 +311,12 @@ impl BlobPackBuilder {
         })
     }
 
-    /// Seals the pack using a shared trained Zstd dictionary (v2) when the pack holds at least
+    /// Seals the pack using a shared Zstd dictionary (v2) when the pack holds at least
     /// [`MIN_DICT_PACK_CAPSULES`] plaintext capsules and dictionary compression saves more than 5%;
     /// otherwise transparently falls back to standard v1 [`Self::finish`].
     ///
-    /// High-entropy encrypted (`WARPENC1` or `.warp` `MODE_FLAG_ENCRYPTED`) capsules bypass
-    /// dictionary training automatically.
+    /// High-entropy encrypted (`WARPENC1` or `.warp` `MODE_FLAG_ENCRYPTED`) capsules have
+    /// none.
     ///
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] if lengths overflow wire widths.

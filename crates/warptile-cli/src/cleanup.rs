@@ -74,6 +74,9 @@ fn is_exclusive(access: &StoreAccessArgs) -> Result<bool, CoreError> {
 /// Deletes what the commits of `engine` made outdated, unless another command still reads the store.
 /// The change before is committed, so a failure is a warning.
 pub(crate) async fn after_change(engine: &mut WarptileEngine, access: &StoreAccessArgs) {
+    if let Err(e) = Box::pin(engine.repack()).await {
+        warn!("outdated data stays in objects that are still in use, until the next change: {e}");
+    }
     let result = match is_exclusive(access) {
         Ok(true) => engine.clean_up_superseded().await.map(|_| ()),
         Ok(false) => Ok(()),
@@ -86,9 +89,10 @@ pub(crate) async fn after_change(engine: &mut WarptileEngine, access: &StoreAcce
 
 /// Deletes all outdated files, whoever left them behind, and describes them.
 pub(crate) async fn everything(
-    engine: &WarptileEngine,
+    engine: &mut WarptileEngine,
     access: &StoreAccessArgs,
 ) -> Result<serde_json::Value, CoreError> {
+    Box::pin(engine.repack()).await?;
     let scope = CleanupScope {
         exclusive: is_exclusive(access)?,
         dry_run: false,
@@ -160,8 +164,8 @@ async fn cleanup(args: &CleanupArgs) -> Result<serde_json::Value, CoreError> {
             describe_all(&engine.clean_up(scope).await?, access, true).await?,
         )
     } else {
-        let (engine, _meta, _keyring) = open_store_for_write(access).await?;
-        ("cleaned", everything(&engine, access).await?)
+        let (mut engine, _meta, _keyring) = open_store_for_write(access).await?;
+        ("cleaned", everything(&mut engine, access).await?)
     };
     if let Some(answer) = answer.as_object_mut() {
         answer.insert("status".to_owned(), json!(status));

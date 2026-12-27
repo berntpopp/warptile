@@ -288,11 +288,7 @@ pub async fn run_common_rare_promotion_demotion_5pct_compaction() {
     let sib_key_gen1 = eng.super_tile(tile1).unwrap().stripes[&s1.offset_in_group()]
         .object_key
         .clone();
-    assert!(
-        std::path::Path::new(&sib_key_gen1)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wtl"))
-    );
+    assert!(sib_key_gen1.contains(".wtls#"), "{sib_key_gen1}");
 
     // Add 5 carriers in Stripe 0 -> 515 >= 512 => Rare -> Common promotion.
     ingest_sparse_carriers(

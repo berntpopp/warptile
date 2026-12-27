@@ -20,6 +20,7 @@ use crate::erasure::{PendingErasure, Switch};
 use crate::import_log::{ImportRecord, ImportedFile};
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_identifiers, register_samples};
 use crate::named_sites::{AsidePlan, plan_aside};
+use crate::sample_columns::Sample;
 use crate::slot_capsule::{Lists, SlotCapsule, encode_list};
 use crate::store_meta::StoreMeta;
 use crate::store_meta_bin::sort_and_dedup_sites;
@@ -177,8 +178,8 @@ fn named(
     callsets: &SpooledCallsets,
 ) -> Result<BTreeMap<String, GlobalSubjectId>, CoreError> {
     let mut known: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-    for (subject, entry) in &meta.samples {
-        known.entry(&entry.sample_name).or_default().push(*subject);
+    for (subject, sample) in meta.samples.iter() {
+        known.entry(sample.name()).or_default().push(subject);
     }
     let mut out = BTreeMap::new();
     let (mut unknown, mut ambiguous) = (Vec::new(), Vec::new());
@@ -213,13 +214,14 @@ fn numbered(
 ) -> Result<BTreeMap<String, GlobalSubjectId>, CoreError> {
     let mut out = BTreeMap::new();
     for (name, _, subject) in callsets.planned() {
-        if let Some(known) = meta.samples.get(&subject.0)
-            && known.sample_name != name
+        if let Some(known) = meta.samples.get(subject.0)
+            && known.name() != name
         {
             return Err(CoreError::Codec(format!(
                 "subject {} is {:?} in the store, but {name:?} in the input; if this is the same \
                  person, say so with --samples; nothing was ingested",
-                subject.0, known.sample_name
+                subject.0,
+                known.name()
             )));
         }
         out.insert(name.to_owned(), subject);
@@ -235,7 +237,12 @@ fn steps(
     planned: &[PlannedCallset],
     import: &ImportRecord,
 ) -> Result<BTreeMap<CallsetId, Step>, CoreError> {
-    let imports = meta.import_log().by_callset()?;
+    let stored = planned.iter().map(|p| p.subject).collect::<BTreeSet<_>>();
+    let stored = stored.into_iter();
+    let stored = stored.flat_map(|subject| engine.callsets_for_subject(subject));
+    let mut stored: Vec<CallsetId> = stored.collect();
+    stored.sort_unstable();
+    let imports = meta.import_log().of(&stored)?;
     let same_file = |id: &CallsetId, c: &CallsetDescriptor| {
         import.sha256.is_some()
             && imports.get(id).is_some_and(|i| i.sha256 == import.sha256)
@@ -243,7 +250,10 @@ fn steps(
     };
     let mut current = BTreeMap::new();
     let mut same: BTreeMap<GlobalSubjectId, (CallsetId, bool)> = BTreeMap::new();
-    for (id, c) in engine.callsets() {
+    for (id, c) in stored
+        .iter()
+        .filter_map(|id| Some((*id, engine.callset(*id)?)))
+    {
         let is_current = c.status == CallsetStatus::Active;
         if (c.modality, c.partition) != (params.modality, params.partition)
             || !(is_current || is_set_aside(c.status, c.location.is_some()))
@@ -386,13 +396,13 @@ fn register_keeping_names(
     meta.samples
         .load_subjects(new.iter().map(|p| p.subject.0))?;
     let names = new.iter().filter_map(|p| {
-        let known = meta.samples.get(&p.subject.0)?;
-        Some((p.subject, known.sample_name.clone()))
+        let known = meta.samples.get(p.subject.0)?;
+        Some((p.subject, known.name().to_owned()))
     });
     let names: Vec<(GlobalSubjectId, String)> = names.collect();
     register_samples(engine, meta, map, karyotype, new)?;
     for (subject, name) in names {
-        meta.register_sample(subject.0, &name, engine.subject_karyotype(subject));
+        meta.register_sample(subject.0, &name, engine.subject_karyotype(subject)?)?;
     }
     Ok(())
 }
@@ -453,7 +463,7 @@ async fn store(
                 }
             }
         };
-        let name = meta.samples.get(&subject.0).map(|s| s.sample_name.as_str());
+        let name = meta.samples.get(subject.0).map(Sample::name);
         out.push(json!({
             "callset_id": id.0,
             "subject_id": subject.0,

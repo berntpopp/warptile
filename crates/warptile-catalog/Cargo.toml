@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 smallvec.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 warptile-capsule.workspace = true
 warptile-codec.workspace = true
@@ -32,7 +33,7 @@ warptile-stripe.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 proptest.workspace = true
-tempfile.workspace = true

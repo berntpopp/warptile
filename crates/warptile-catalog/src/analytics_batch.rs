@@ -9,6 +9,8 @@
     reason = "these functions must become a part of the vectorised caller"
 )]
 
+use std::sync::Arc;
+
 use crate::analytics_blocks::vectorised;
 use crate::analytics_case_control::Trait;
 use crate::analytics_linalg::solve_lower;
@@ -35,7 +37,7 @@ pub(crate) struct Batch {
     /// The diagonal of everybody without relatives, by trait, if it is the same for all.
     alone: Option<Vec<f64>>,
     /// Covariates per subject.
-    rows: Vec<f64>,
+    rows: Arc<Vec<f64>>,
     /// Factor of the information on the covariates, by trait.
     lower: Vec<Vec<Vec<f64>>>,
 }
@@ -58,6 +60,29 @@ fn add_scaled(sums: &mut [f64], scale: f64, values: &[f64]) {
     for (sum, value) in sums.iter_mut().zip(values) {
         *sum += scale * value;
     }
+}
+
+/// Groups the traits that are in no batch by their subjects.
+pub(crate) fn alike(traits: &[Trait], batches: &[Batch]) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for (nth, t) in traits.iter().enumerate() {
+        if batches.iter().any(|b| b.traits.contains(&nth)) {
+            continue;
+        }
+        // Expected dosages for relatives depend on more than who takes part.
+        let is_like = |group: &&mut Vec<usize>| {
+            let first = group.first().and_then(|first| traits.get(*first));
+            first.is_some_and(|first| {
+                let has_relatives = first.relatives.is_some() || t.relatives.is_some();
+                !has_relatives && first.everyone == t.everyone
+            })
+        };
+        match out.iter_mut().find(is_like) {
+            Some(group) => group.push(nth),
+            None => out.push(vec![nth]),
+        }
+    }
+    out
 }
 
 impl Batch {
@@ -98,7 +123,7 @@ impl Batch {
             links: Vec::with_capacity(subjects),
             shared: Vec::new(),
             alone: None,
-            rows: first.rows.clone(),
+            rows: Arc::clone(&first.rows),
             lower: precisions.iter().map(|p| p.lower.clone()).collect(),
             traits: numbers,
         };

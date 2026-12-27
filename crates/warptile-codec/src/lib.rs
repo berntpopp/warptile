@@ -25,7 +25,7 @@ pub mod snv;
 mod wire_ext;
 pub mod zstd_block;
 
-pub use bitmap_build::{bitmap_from_ids, bitmap_from_u16s, is_subset_plane};
+pub use bitmap_build::{bitmap_from_ids, bitmap_from_u16s, bitmap_from_words, is_subset_plane};
 pub use callability_bsi::spanning::{
     LocusPloidyMasks, SpanningDeletionBuilder, SpanningDeletionPlane, locus_an_summary,
     locus_an_summary_masked,
@@ -40,7 +40,8 @@ pub use callability_bsi::{
 };
 pub use common_plane::{
     CommonBlockWireRecord, CommonCarriersWire, CommonPlaneBlock, CommonSitePosting, CommonSiteRef,
-    EncodedCommonBlock, HomAltWire, LD_ANCHOR_WINDOW, PostingEncoding,
+    DecodedCommonSite, EncodedCommonBlock, HomAltWire, LD_ANCHOR_WINDOW, PostingEncoding,
+    SubjectSet,
 };
 pub use filters::{bitround_f32, bitround_f32_slice, byte_shuffle, byte_unshuffle};
 pub use fsst::indel::{IndelAllele, IndelDictionaryCodec};

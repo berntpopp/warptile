@@ -11,13 +11,11 @@
     clippy::too_many_lines
 )]
 
-use object_store::ObjectStoreExt as _;
-use object_store::path::Path;
 use tempfile::TempDir;
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_catalog::{
     CallsetSubmission, CatalogKvStore, CompactionOptions, ConsequenceClass, ConsequenceSet,
-    EngineConfig, LocusQuery, ModalityQcState, WarptileEngine,
+    EngineConfig, LocusQuery, ModalityQcState, WarptileEngine, read_stored,
 };
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, AssayScope, CallsetId, CapsuleVariantRecord, ContigId,
@@ -242,12 +240,7 @@ async fn wtl_supertile_lazy_lru_single_framed_col_graph_snarl_ann_and_witness_ga
         .unwrap()
         .stripes[&0]
         .clone();
-    let raw_wtl = re
-        .object_store()
-        .get(&Path::from(w1_ref.object_key.as_str()))
-        .await
-        .unwrap()
-        .bytes()
+    let raw_wtl = read_stored(re.object_store(), &w1_ref.object_key)
         .await
         .unwrap();
     let decoded_tile = SuperTile::decode_wire(&raw_wtl).unwrap();
@@ -255,12 +248,7 @@ async fn wtl_supertile_lazy_lru_single_framed_col_graph_snarl_ann_and_witness_ga
     let zero_copy_view = SuperTileView::open(raw_wtl).unwrap();
     assert_eq!(zero_copy_view.section_count(), 1);
 
-    let raw_col = re
-        .object_store()
-        .get(&Path::from(col_ref.object_key.as_str()))
-        .await
-        .unwrap()
-        .bytes()
+    let raw_col = read_stored(re.object_store(), &col_ref.object_key)
         .await
         .unwrap();
     let decoded_col = DetachedColumn::decode(&raw_col).unwrap();
@@ -274,12 +262,7 @@ async fn wtl_supertile_lazy_lru_single_framed_col_graph_snarl_ann_and_witness_ga
     );
 
     let ann_ref = re.partitions().annotations.get(&w0).unwrap();
-    let raw_ann = re
-        .object_store()
-        .get(&Path::from(ann_ref.object_key.as_str()))
-        .await
-        .unwrap()
-        .bytes()
+    let raw_ann = read_stored(re.object_store(), &ann_ref.object_key)
         .await
         .unwrap();
     let decoded_ann = AlleleAnnotationTable::decode(&raw_ann).unwrap();

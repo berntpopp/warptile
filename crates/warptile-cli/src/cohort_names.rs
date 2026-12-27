@@ -65,36 +65,40 @@ pub fn scope_samples(
     table: &SampleTable,
     list: &[String],
 ) -> Result<Vec<ScopeSample>, CoreError> {
-    let sample = |subject: GlobalSubjectId, name: String| ScopeSample {
-        subject,
-        name,
-        karyotype: engine.subject_karyotype(subject),
+    let sample = |subject: GlobalSubjectId, name: String| {
+        engine
+            .subject_karyotype(subject)
+            .map(|karyotype| ScopeSample {
+                subject,
+                name,
+                karyotype,
+            })
     };
     let default_name = |subject: GlobalSubjectId| format!("S{}", subject.0);
     if list.is_empty() {
         let active = active_subjects(engine, Some(PartitionKind::GermlineDiploid));
         let named = active.into_iter().map(|subject| {
-            let entry = table.get(&subject.0);
-            let name = entry.map_or_else(|| default_name(subject), |s| s.sample_name.clone());
+            let entry = table.get(subject.0);
+            let name = entry.map_or_else(|| default_name(subject), |s| s.name().to_owned());
             sample(subject, name)
         });
-        let mut samples: Vec<ScopeSample> = named.collect();
+        let mut samples: Vec<ScopeSample> = named.collect::<Result<_, _>>()?;
         make_names_unique(&mut samples);
         return Ok(samples);
     }
     let wanted = Wanted::new(list);
-    let named = table.iter().filter_map(|(id, entry)| {
-        let name = entry.sample_name.as_str();
+    let named = table.iter().filter_map(|(id, sample)| {
+        let name = sample.name();
         let is_wanted = wanted.names.contains(name);
-        is_wanted.then(|| (GlobalSubjectId(*id), name.to_owned()))
+        is_wanted.then(|| (GlobalSubjectId(id), name.to_owned()))
     });
     let unnamed = wanted.subjects.iter().map(|id| GlobalSubjectId(*id));
-    let unnamed = unnamed.filter(|subject| table.get(&subject.0).is_none());
+    let unnamed = unnamed.filter(|subject| !table.contains(subject.0));
     let mut samples: Vec<ScopeSample> = named
         .chain(unnamed.map(|subject| (subject, default_name(subject))))
         .filter(|(subject, _)| is_active(engine, *subject))
         .map(|(subject, name)| sample(subject, name))
-        .collect();
+        .collect::<Result<_, _>>()?;
     samples.sort_by_key(|s| s.subject);
     make_names_unique(&mut samples);
     select_samples(&samples, list)

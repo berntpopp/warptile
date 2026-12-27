@@ -15,6 +15,7 @@ mod erasure;
 use std::path::Path;
 
 use durability::{ac, assert_capsule, cfg, import, sub, subj};
+use erasure::pieces;
 use tempfile::TempDir;
 use warptile_catalog::tile_parts::TilePartLimits;
 use warptile_catalog::{CompactionOptions, WarptileEngine};
@@ -62,11 +63,7 @@ fn objects(dir: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 fn tiles(dir: &Path) -> usize {
-    let objects = objects(dir).into_iter();
-    let names = objects.map(|(name, _)| name);
-    names
-        .filter(|n| n.contains(".wtl") && !n.contains(".col"))
-        .count()
+    pieces::count_with_suffix(dir, ".wtl")
 }
 
 fn has(dir: &Path, text: &[u8]) -> bool {
@@ -129,20 +126,71 @@ async fn only_new_people_get_a_part() {
     assert_eq!((divided(&e), ac(&e)), (0, 14));
 }
 
-/// Only while it has parts does a store have what older releases refuse.
+/// The log is folded after each person, who is new until person 3 comes again.
 #[tokio::test]
-async fn a_store_without_parts_looks_as_before() {
+async fn new_people_of_the_log_get_a_part() {
+    let mut stores = Vec::new();
+    for max_parts in [1, 3] {
+        let dir = TempDir::new().unwrap();
+        let mut e = open(dir.path(), StorageProfile::ClinicalDual).await;
+        add(&mut e, 0..8).await;
+        drop(e);
+        let mut config = cfg(true);
+        config.storage_profile = StorageProfile::ClinicalDual;
+        config.max_wal_bytes = 1;
+        config.tile_part_limits = TilePartLimits {
+            min_bytes: 0,
+            max_parts,
+            growth: 2,
+        };
+        let mut e = WarptileEngine::open_local(dir.path(), config)
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        for n in 8..14 {
+            e.ingest_callset(sub(u64::from(n), subj(0, n)))
+                .await
+                .unwrap();
+            seen.push((divided(&e), ac(&e)));
+        }
+        e.flush().await.unwrap();
+        stores.push((dir, e, seen));
+    }
+    let divided_after = |store: usize| stores[store].2.iter().map(|s| s.0).collect::<Vec<_>>();
+    assert_eq!(divided_after(0), [0; 6]);
+    assert_eq!(divided_after(1), [1; 6]);
+    assert_eq!(ac(&stores[0].1), ac(&stores[1].1));
+
+    let (_dir, e, _) = &mut stores[1];
+    e.ingest_callset(sub(50, subj(0, 50))).await.unwrap();
+    // Person 50 is new, but person 3 is not.
+    e.delete_callset(CallsetId(3)).unwrap();
+    e.ingest_callset(sub(51, subj(0, 3))).await.unwrap();
+    assert_eq!((divided(e), ac(e)), (0, 15));
+    e.ingest_callset(sub(52, subj(0, 52))).await.unwrap();
+    assert_eq!((divided(e), ac(e)), (1, 16));
+    e.compact_stripe(SubjectStripeId(0), FORCE).await.unwrap();
+    assert_eq!((divided(e), ac(e)), (0, 16));
+}
+
+/// Releases that would read the first part only refuse the store.
+#[tokio::test]
+async fn older_releases_refuse_a_store_with_parts() {
     let dir = TempDir::new().unwrap();
     let mut e = open(dir.path(), StorageProfile::LocusGt).await;
-    let is_new = |dir: &Path| (has(dir, b"WMNF\x06"), has(dir, b"\"parts\""));
+    let manifest = |e: &WarptileEngine| {
+        let bytes = e.current_snapshot().encode().unwrap();
+        let counts_them = String::from_utf8_lossy(&bytes).contains("divided");
+        (bytes[..8].to_vec(), counts_them)
+    };
+    let packed = b"WMNF\x08\0\0\0".to_vec();
     add(&mut e, 0..8).await;
-    assert_eq!(is_new(dir.path()), (false, false));
+    assert_eq!(manifest(&e), (packed.clone(), false));
     add(&mut e, 8..10).await;
-    assert!(is_new(dir.path()).0);
+    assert_eq!(manifest(&e), (packed.clone(), true));
+    assert!(has(dir.path(), &packed));
     let stripe = SubjectStripeId(0);
     e.compact_stripe(stripe, FORCE).await.unwrap();
     assert_eq!((divided(&e), ac(&e)), (0, 10));
-    let manifest = e.current_snapshot().encode().unwrap();
-    assert!(!manifest.starts_with(b"WMNF\x06"));
-    assert!(!String::from_utf8_lossy(&manifest).contains("divided"));
+    assert_eq!(manifest(&e), (packed, false));
 }

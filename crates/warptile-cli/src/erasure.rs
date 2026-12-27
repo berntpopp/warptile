@@ -13,13 +13,11 @@ use tracing::warn;
 use warptile_catalog::frame::{decode_frame, encode_frame};
 use warptile_catalog::{CallsetStatus, StoreUri, WarptileEngine};
 use warptile_core::wire::{WireCursor, WireWriter};
-use warptile_core::{
-    AlleleUid, CallsetId, ConsequenceSet, ContigId, CoreError, GlobalSubjectId, WindowId,
-    crash_point,
-};
+use warptile_core::{AlleleUid, CallsetId, ContigId, CoreError, GlobalSubjectId, crash_point};
 use warptile_io::CohortVariantSite;
 
 use crate::args::StoreAccessArgs;
+use crate::cmd_write::refresh_summaries;
 use crate::coverage_layer::Coverage;
 use crate::listed_alleles::{alleles_named_by, still_named};
 use crate::named_sites::named_for_certain;
@@ -198,27 +196,6 @@ impl PendingErasure {
         }
     }
 
-    /// Removes the annotations of the alleles from the catalog, with the next commit.
-    ///
-    /// # Errors
-    /// Returns annotation storage or decoding errors.
-    pub fn stage_annotation_removal(&self, engine: &mut WarptileEngine) -> Result<(), CoreError> {
-        let sites = self.sites.iter().map(|s| &s.allele_uid);
-        for uid in self.alleles.iter().chain(sites) {
-            let Some((contig, pos, _)) = warptile_catalog::allele_linear_locus(uid) else {
-                continue;
-            };
-            let window = WindowId::from_linear_pos(contig, pos).0;
-            let annotated = engine
-                .load_window_annotation_table(window)?
-                .is_some_and(|table| table.row_id(uid).is_some());
-            if annotated {
-                engine.set_allele_consequence_in_window(window, *uid, ConsequenceSet::EMPTY);
-            }
-        }
-        Ok(())
-    }
-
     /// Erases the planned alleles, `*` sites and sample names from the metadata files, then the
     /// record itself. Returns the number of alleles erased. Safe to repeat after a crash.
     ///
@@ -244,8 +221,8 @@ impl PendingErasure {
         });
         if let Some(new) = self.replacement.take() {
             if engine.callset(new.callset).is_some() {
-                let karyotype = engine.subject_karyotype(new.subject);
-                meta.register_sample(new.subject.0, &new.sample_name, karyotype);
+                let karyotype = engine.subject_karyotype(new.subject)?;
+                meta.register_sample(new.subject.0, &new.sample_name, karyotype)?;
             } else {
                 self.alleles.extend(new.added);
             }
@@ -267,8 +244,19 @@ impl PendingErasure {
             let gone = meta.prune_alleles(engine, &self.alleles, self.sites);
             let gone = gone.await?;
             // Without capsules only the tiles would still name them, for others without a call.
-            if tiles_only && Box::pin(engine.forget_alleles(&gone)).await? && self.shred.is_some() {
-                Box::pin(engine.erase_history()).await?;
+            let mut found = tiles_only && Box::pin(engine.forget_alleles(&gone)).await?;
+            if self.shred.is_some() || self.purge.is_some() {
+                if engine.stage_annotation_removal(&gone)? {
+                    engine.flush().await?;
+                    found = true;
+                }
+                let before = engine.summary_keys();
+                Box::pin(refresh_summaries(engine, meta)).await;
+                // Tiles, tables and summaries were replaced, but are still in their objects. After a
+                // crash the repeated removal in `complete` deletes them.
+                if found || !before.is_subset(&engine.summary_keys()) {
+                    Box::pin(engine.erase_history()).await?;
+                }
             }
             gone.len()
         };
@@ -554,7 +542,7 @@ pub async fn complete(
 ) -> Result<(), CoreError> {
     warn!("an earlier change of callsets was interrupted; finishing it first");
     if let Some(subject) = pending.shred {
-        pending.stage_annotation_removal(engine)?;
+        engine.stage_annotation_removal(&pending.alleles)?;
         engine.shred_and_scrub_subject_detailed(subject).await?;
     }
     // Opening the store may have replayed a removal from the log that no manifest has yet. Readers do

@@ -9,7 +9,9 @@ use super::genotype::GenotypeCondition;
 use super::outcomes::Outcomes;
 use super::prune::{self, Region};
 use super::schema::{Group, Schema, Sources};
-use super::syntax::Op;
+use super::syntax::{GroupNumber, Op};
+use warptile_catalog::AlleleTally;
+use warptile_core::popgen::hwe_mid_p;
 
 /// Counts over all samples of the store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -17,6 +19,25 @@ pub struct StoredCounts {
     pub ac: u64,
     pub an: u64,
     pub carriers: u64,
+}
+
+/// Least and largest numbers of alleles that a group can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlleleBounds {
+    pub ac: [u64; 2],
+    pub an: [u64; 2],
+}
+
+impl AlleleBounds {
+    /// Those of all samples but `excluded` ones, who have two copies of a locus at most, if all
+    /// samples have `ac` of `an` alleles.
+    pub fn without(excluded: u64, ac: u64, an: u64) -> Self {
+        let missing = excluded.saturating_mul(2);
+        Self {
+            ac: [ac.saturating_sub(missing), ac],
+            an: [an.saturating_sub(missing), an],
+        }
+    }
 }
 
 /// What is known of an allele without its genotypes. Only what the expression asks for is read.
@@ -31,6 +52,11 @@ pub trait SiteValues {
     fn hets_and_homs(&self) -> (u64, u64);
     /// Mid-p value of the Hardy-Weinberg test; `NaN` if missing.
     fn hwe(&self) -> f64;
+    /// Alleles of a [`SampleTest`] by its index, as far as the counts of all samples tell. Only if
+    /// they are stored, as counting genotypes for this would be no gain.
+    fn bounds(&self, _test: usize) -> Option<AlleleBounds> {
+        None
+    }
     /// Value of a numeric field of the annotation by its index; `NaN` if missing.
     fn number(&self, field: usize) -> f32;
     /// Values of a text field of the annotation by its index; empty if missing.
@@ -46,6 +72,8 @@ pub struct SampleCount {
     pub with_locus: u32,
     /// Further samples for which it may hold, depending on their reads.
     pub open: u32,
+    /// Alleles of the samples with a genotype, for [`SampleTest::alleles`].
+    pub alleles: AlleleTally,
 }
 
 /// Samples that an expression counts.
@@ -55,6 +83,8 @@ pub struct SampleTest {
     pub condition: GenotypeCondition,
     /// Only callsets of this technology count, if given.
     pub technology: Option<String>,
+    /// Whether their alleles are needed, too.
+    pub alleles: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,12 +122,15 @@ impl NumberTest<f64> {
     /// Every truth that the numbers of 0 to `open` further samples have, and maybe others. The
     /// number grows with the samples.
     fn outcomes(&self, open: u32, number: impl Fn(u32) -> f64) -> Outcomes {
-        let first = number(0);
+        self.between(number(0), number(open))
+    }
+
+    /// Every truth that the numbers from `first` to `last` have, and maybe others.
+    fn between(&self, first: f64, last: f64) -> Outcomes {
         let outcome = self.outcome(first);
-        if open == 0 || first.is_nan() {
+        if first.is_nan() || first.total_cmp(&last).is_eq() {
             return outcome;
         }
-        let last = number(open);
         let may_pass = match self {
             // Neither end tells about the numbers between them.
             Self::Compare(Op::Equal | Op::NotEqual, limit) => first <= *limit && *limit <= last,
@@ -135,6 +168,8 @@ pub(super) enum Leaf {
     /// By index of the sample test.
     Count(usize, NumberTest<f64>),
     Fraction(usize, NumberTest<f64>),
+    /// About the alleles of a sample test.
+    GroupNumber(usize, GroupNumber, NumberTest<f64>),
     Never,
 }
 
@@ -192,16 +227,17 @@ struct Row<'a, S: ?Sized> {
 }
 
 impl Filter {
-    /// Reads and checks an expression.
+    /// Reads and checks an expression, which errors call `name`.
     ///
     /// # Errors
     /// Returns [`FilterError`] with the place of whatever is malformed, unknown or not exact.
     pub fn compile(
+        name: &str,
         text: &str,
         schema: &Schema<'_>,
         sources: &Sources<'_>,
     ) -> Result<Self, FilterError> {
-        compile(text, schema, sources)
+        compile(name, text, schema, sources)
     }
 
     /// What the user should know although the expression can be used.
@@ -310,7 +346,7 @@ impl Leaf {
             | Self::Never
             | Self::Chrom(_) => 0,
             Self::Number(..) | Self::NumberMissing(_) => 2,
-            Self::Count(..) | Self::Fraction(..) => 3,
+            Self::Count(..) | Self::Fraction(..) | Self::GroupNumber(..) => 3,
             _ => 1,
         }
     }
@@ -366,7 +402,47 @@ impl Leaf {
                 let holds = |more| f64::from(count.holds.saturating_add(more));
                 limit.outcomes(count.open, |more| holds(more) / all)
             }),
+            Self::GroupNumber(test, number, limit) => {
+                if let Some(count) = count(test) {
+                    return limit.outcome(number.value(&count.alleles));
+                }
+                let bounds = site.bounds(*test).and_then(|bounds| number.within(bounds));
+                bounds.map_or(Outcomes::ANY, |[first, last]| limit.between(first, last))
+            }
             Self::Never => Outcomes::FALSE,
+        }
+    }
+}
+
+impl GroupNumber {
+    /// Least and largest value, if the bounds tell. Not if it can be missing.
+    fn within(self, bounds: AlleleBounds) -> Option<[f64; 2]> {
+        // Exact up to 2^53, far above any count of alleles.
+        #[allow(clippy::cast_precision_loss)]
+        let [ac, an] = [bounds.ac, bounds.an].map(|both| both.map(|count| count as f64));
+        match self {
+            Self::Ac => Some(ac),
+            Self::An => Some(an),
+            Self::Af if bounds.an[0] > 0 => Some([ac[0] / an[1], ac[1] / an[0]]),
+            _ => None,
+        }
+    }
+
+    /// `NaN` if missing.
+    fn value(self, alleles: &AlleleTally) -> f64 {
+        let AlleleTally { ac, an, hwe } = *alleles;
+        match self {
+            Self::Ac => ac.into(),
+            Self::An => an.into(),
+            // 0 / 0 without genotypes.
+            Self::Af => f64::from(ac) / f64::from(an),
+            Self::Hwe if hwe == [0; 3] => f64::NAN,
+            Self::Hwe => {
+                let [reference, het, hom] = hwe.map(u64::from);
+                rounded(hwe_mid_p(reference, het, hom))
+            }
+            // Comes from the number of samples.
+            Self::CallRate => f64::NAN,
         }
     }
 }
