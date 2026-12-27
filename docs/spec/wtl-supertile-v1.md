@@ -72,7 +72,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | --- | --- | --- | --- |
 | `0` | `8` | `magic` | `MAGIC_WTL_V1` (`WTL1\x01\x00\x00\x00`) |
 | `8` | `2` | `contig_id` | `ContigId(u16)` (`0xFFFF` for `GRAPH_CONTIG`) |
-| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`), `FLAG_PHASE` (`0x0008`, see [phase](wtl-phase-v1.md)), `FLAG_STAR_PLOIDY` (`0x0010`), `FLAG_OWN_CALLS` (`0x0020`); bits `6..16` must be `0` |
+| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`), `FLAG_PHASE` (`0x0008`, see [phase](wtl-phase-v1.md)), `FLAG_STAR_PLOIDY` (`0x0010`), `FLAG_OWN_CALLS` (`0x0020`), `FLAG_HAPLOTYPES` (`0x0040`, some `WCMP` blocks have encoding 3); bits `7..16` must be `0` |
 | `12` | `4` | `window_idx` | `64 kb` window index (`start = window_idx * 65536`) |
 | `16` | `4` | `stripe_group` | `SubjectStripeId / 256` (`u32`) |
 | `20` | `2` | `stripe_count` | Distinct active stripes in this tile (`u16`, `<= 256`) |
@@ -328,8 +328,7 @@ Empty planes encode to **`0` bytes**. Others are written as [`WSD2`](wtl-packed-
 
 using the Section 6.1 `transitions` encoding with Portable Roaring sets (as in
 `WBSI`). `star_het ∩ star_hom == ∅` must hold for every checkpoint and after every
-transition; decoding fails otherwise, since `AN` would count a subject twice (two overlapping heterozygous deletions on distinct
-haplotypes coalesce to `star_hom` `*/*`).
+transition; decoding fails otherwise, since `AN` would count a subject twice (two overlapping heterozygous deletions on distinct haplotypes coalesce to `star_hom` `*/*`).
 
 ### 6.3 `CommonPlaneBlock` (`WCMP`, `k_stripe >= 512`, `common_plane.rs`)
 
@@ -360,6 +359,7 @@ Carrier `PostingEncoding` (`encoding: u8`, minimum total wire size auto-selected
   (`1 <= back_distance <= 16`) followed by
   `diff_count: varint | diff_count × varint u16 gaps` (first absolute, rest `> 0`).
 - **`2 = Roaring`**: Run-optimized portable Roaring bitmap (`payload_len` bytes).
+- **`3 = Haplotypes`**: All sites of a block or none, see [phase](wtl-phase-v1.md#6-sites-stored-as-haplotypes).
 
 Each **Subset Attribute Plane** (`HOM_ALT`, `PHASE`, `PASS`; `pbwt.rs`) begins
 with a 1-byte mode tag choosing the smallest representation:

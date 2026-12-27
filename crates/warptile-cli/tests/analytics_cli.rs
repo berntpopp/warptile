@@ -469,6 +469,23 @@ fn case_control_gwas_equals_plink2_firth() {
         assert!((number(&s[6]) - frequency).abs() < 1e-12);
         assert_eq!([&s[0], &s[7], &s[8], &s[9]], ["1", of("P"), of("N"), "OA"]);
     }
+
+    // The same without asking for it. So few people always get the exact test.
+    let inexact = options.iter().copied().filter(|o| *o != "--exact-firth");
+    let inexact: Vec<&str> = inexact.collect();
+    let gwas = [&["gwas"][..], &common, &inputs, &inexact].concat();
+    let fast = [&gwas[..], &["--fast-firth"]].concat();
+    for args in [&gwas, &fast] {
+        run_warptile(args);
+        assert_eq!(table(&out), ours);
+    }
+    for more in [&["--exact-firth"][..], &["--format", "gwas-ssf"]] {
+        let bin = Command::new(env!("CARGO_BIN_EXE_warptile"))
+            .args([&fast[..], more].concat())
+            .output();
+        let error = String::from_utf8(bin.unwrap().stderr).unwrap();
+        assert!(error.contains("--fast-firth"), "{more:?}: {error}");
+    }
 }
 
 /// `0/0` with `GQ=0` counts by default, is left out on request, and a store without qualities

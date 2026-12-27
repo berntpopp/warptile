@@ -65,6 +65,8 @@ probabilities `p`, all `2048` at first.
 
 **For each site**, with `k` carriers (sites with `k < 16` and no phased heterozygote are skipped):
 
+0. The haplotypes of a site of [section 6](#6-sites-stored-as-haplotypes) are known. It has no bits, and only
+   step 3 applies. Behind the last site with bits nothing has to be done.
 1. Set the alleles that are known: both haplotypes of a hom-alt subject carry the allele; an unphased
    single copy lies on the second haplotype; subjects that are not carriers have none. Both
    haplotypes of a phased heterozygote are unresolved.
@@ -97,3 +99,21 @@ heterozygotes. Scrubbing a subject removes it from all lists and codes the order
   without either allele, as with `0|0` and `0/0`, phased wins.
 - Of three or more copies only "this allele is written first" is kept.
 - `.` and `./.` are the same no-call; the exported number of copies follows the karyotype.
+
+## 6. Sites Stored as Haplotypes
+
+If most carriers of the common sites of a `WCMP` block are phased, the block stores the haplotypes
+that carry the allele. This takes less space than carriers with order bits, and both needed a sorted
+order of the haplotypes. The tile then has the header flag `FLAG_HAPLOTYPES` (`0x0040`), so releases
+that do not know such blocks reject it.
+
+All sites of such a block have the encoding `3`. The payload is that of `PbwtRle` with
+`inline_hom_alt = 1`, and the columns are the true haplotypes: column `s` is the first one of subject
+`s`, and `universe + s` the second. An unphased `0/1` lies on the second and `1/0` on the first. So
+
+- carriers have the allele on any of both, and hom-alt subjects on both;
+- the subjects with the allele on the first one alone are those of which the `WPHS` block tells for
+  other sites that their allele is written first.
+
+The `WPHS` block has neither order bits nor `unphased_first` entries for these sites. The subset planes
+`PHASE` and `PASS` follow as usual, and no `HOM_ALT` plane.
