@@ -20,6 +20,7 @@ use crate::blob_pack::CapsuleLocation;
 use crate::frame::{json_err, len_u64, map_as_vec, to_usize};
 use crate::memwal::WalSegmentRef;
 use crate::model::CallsetStatus;
+use crate::tile_parts::TilePart;
 
 pub use crate::manifest_manager::ManifestManager;
 
@@ -48,6 +49,9 @@ pub struct StripeStateRef {
     /// Stored summary of the whole window, kept by one of its stripes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_summary: Option<WindowSummaryRef>,
+    /// Further tiles, with the data of other people, from the oldest on. See [`TilePart`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<TilePart>,
 }
 
 /// Reference to a stored `.wsum` summary, see [`crate::WindowSummary`].
@@ -57,14 +61,6 @@ pub struct WindowSummaryRef {
     pub object_key: String,
     /// Object length in bytes.
     pub byte_len: u64,
-}
-
-impl StripeStateRef {
-    /// Returns `true` when `query_locus_an` must fetch `aux_column_key` for exact `AN`/`AC`.
-    #[must_use]
-    pub fn needs_aux_for_an(&self) -> bool {
-        self.aux_column_key.is_some() && self.aux_needed_for_an.unwrap_or(true)
-    }
 }
 
 /// Super-Tile descriptor stored under `tile/` in [`crate::kv::CatalogKvStore`].
@@ -235,6 +231,9 @@ pub struct ManifestCounts {
     /// Callsets with [`CallsetStatus::Kept`].
     #[serde(default, skip_serializing_if = "is_zero")]
     pub kept_callsets: u64,
+    /// Tiles of a window and stripe that have [`StripeStateRef::parts`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub divided_tiles: u64,
 }
 
 #[expect(
@@ -408,6 +407,9 @@ pub const MAGIC_MANIFEST_V3: [u8; 8] = *b"WMNF\x03\x00\x00\x00";
 /// Manifest magic of a store with compact catalog pages (see `docs/spec/catalog-pages-v2.md`), which
 /// older releases would overlook.
 pub const MAGIC_MANIFEST_V4: [u8; 8] = *b"WMNF\x04\x00\x00\x00";
+/// Manifest magic of a store with [divided tiles](StripeStateRef::parts), of which older releases would
+/// read the first part only (see `docs/spec/tile-parts-v1.md`).
+pub const MAGIC_MANIFEST_V5: [u8; 8] = *b"WMNF\x05\x00\x00\x00";
 
 impl ManifestSnapshot {
     /// Creates an empty bootstrap snapshot (`seq = 0`).
@@ -491,7 +493,9 @@ impl ManifestSnapshot {
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let body = serde_json::to_vec(self).map_err(|e| json_err(&e))?;
         let mut w = WireWriter::with_capacity(body.len().saturating_add(48));
-        w.write_raw(if self.partitions.is_compact() {
+        w.write_raw(if self.counts.divided_tiles > 0 {
+            &MAGIC_MANIFEST_V5
+        } else if self.partitions.is_compact() {
             &MAGIC_MANIFEST_V4
         } else if self.counts.kept_callsets > 0 {
             &MAGIC_MANIFEST_V3
@@ -515,7 +519,7 @@ impl ManifestSnapshot {
     /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], [`CoreError::WireEof`],
     /// or [`CoreError::Codec`] when header and body disagree.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        CoreError::reject_newer(MAGIC_MANIFEST_V4, bytes)?;
+        CoreError::reject_newer(MAGIC_MANIFEST_V5, bytes)?;
         let framed_len = bytes.len().checked_sub(4).ok_or(CoreError::WireEof {
             needed: 4,
             remaining: bytes.len(),
@@ -530,9 +534,10 @@ impl ManifestSnapshot {
             MAGIC_MANIFEST_V2,
             MAGIC_MANIFEST_V3,
             MAGIC_MANIFEST_V4,
+            MAGIC_MANIFEST_V5,
         ];
         if !known.contains(&magic) {
-            return Err(CoreError::unknown_magic(MAGIC_MANIFEST_V4, magic));
+            return Err(CoreError::unknown_magic(MAGIC_MANIFEST_V5, magic));
         }
         let seq = cur.read_u64()?;
         let epoch = cur.read_u16()?;

@@ -365,7 +365,7 @@ mod tests {
         let view = SuperTileView::open(Bytes::from(built.wtl_bytes)).unwrap();
         assert_ne!(view.header().flags & FLAG_STAR_PLOIDY, 0);
         for aux in [None, built.aux_data.as_ref()] {
-            let got = extract_facts_from_tile_view(stripe, &view, aux).unwrap();
+            let got = extract_facts_from_tile_view(stripe, &view.clone().into(), aux).unwrap();
             assert_eq!(
                 got.into_keys().collect::<Vec<_>>(),
                 facts,

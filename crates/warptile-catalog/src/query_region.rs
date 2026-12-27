@@ -12,6 +12,7 @@ use warptile_core::{
 
 use crate::engine::WarptileEngine;
 use crate::facts::{Fact, allele_linear_locus};
+use crate::manifest::StripeStateRef;
 use crate::query::QueryContext;
 use crate::query_stripe::load_live_facts;
 use crate::query_window::{RegionRequest, Visit, WindowScan, windows_in_range};
@@ -137,16 +138,18 @@ fn stripe_alleles_at(
     if let Some(sref) = tile_ref
         && !ctx.wal.has_entries(window, stripe)
     {
-        let cached = ctx.tile_cache.get_cached_view(&sref.object_key);
-        let alleles = if let Some(view) = cached {
-            view.alleles_at_pos(pos)?
-        } else if sref.byte_len > crate::tile_range_cache::PARTIAL_FETCH_MIN_TILE_BYTES {
-            let prefix = ctx.tile_cache.get_or_fetch_prefix(sref)?;
-            prefix.index.alleles_at_pos(pos)?
-        } else {
-            ctx.tile_cache.get_or_load_view(sref)?.alleles_at_pos(pos)?
+        let alleles_of = |tile: &StripeStateRef| {
+            if let Some(view) = ctx.tile_cache.get_cached_view(tile) {
+                view.alleles_at_pos(pos)
+            } else if tile.byte_len > crate::tile_range_cache::PARTIAL_FETCH_MIN_TILE_BYTES {
+                let prefix = ctx.tile_cache.get_or_fetch_prefix(tile)?;
+                prefix.index.alleles_at_pos(pos)
+            } else {
+                ctx.tile_cache.get_or_load_view(tile)?.alleles_at_pos(pos)
+            }
         };
-        return Ok(alleles.into_iter().map(|(_, a)| a.uid).collect());
+        let alleles = sref.of_each_tile(&alleles_of)?;
+        return Ok(alleles.into_iter().flatten().map(|(_, a)| a.uid).collect());
     }
     let facts = load_live_facts(ctx, window, stripe)?;
     Ok(facts.iter().filter_map(Fact::allele_uid).collect())

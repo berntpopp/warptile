@@ -16,7 +16,7 @@ use warptile_core::{
     ContigPloidyKind, CoreError, EnvelopeCryptor, GlobalSubjectId, ParIntervals, SexKaryotype,
     StorageProfile, SubjectStripeId, SuperTileId, WindowId,
 };
-use warptile_stripe::{AlleleAnnotationTable, SuperTileView};
+use warptile_stripe::{AlleleAnnotationTable, TileView};
 
 use crate::blob_pack::BlobPackManager;
 use crate::compactor::StripeCompactor;
@@ -42,6 +42,7 @@ use crate::tile_cache::{
     DEFAULT_TILE_CACHE_CAPACITY, DEFAULT_TILE_CACHE_MAX_BYTES, LruSuperTileCache,
 };
 use crate::tile_codec::lookup_allele_plane_in_view;
+use crate::tile_parts::TilePartLimits;
 use crate::window_summary_add::AddedPeople;
 
 /// Object-store prefix for catalog data objects (packs, WAL, `.wtl` tiles, vectors, columns, annotations).
@@ -73,7 +74,7 @@ pub struct EngineConfig {
     pub max_wal_bytes: u64,
     /// Maximum entries in any `(WindowId, SubjectStripeId)` shard before automatic L0 -> `.wtl` compaction.
     pub max_shard_entries: usize,
-    /// Maximum number of `.wtl` `SuperTileView<Bytes>` instances cached in RAM.
+    /// Maximum number of `.wtl` `TileView` instances cached in RAM.
     pub tile_cache_capacity: usize,
     /// Maximum total size of the cached `.wtl` tiles, and separately of their decoded sidecars.
     pub tile_cache_max_bytes: usize,
@@ -83,6 +84,8 @@ pub struct EngineConfig {
     /// Number of changes from which on [`WarptileEngine::change_callsets`] applies a batch in one
     /// compaction, because that costs less than a pass over the tiles for each.
     pub many_changes: usize,
+    /// When bulk imports add a part to a tile instead of writing it again.
+    pub tile_part_limits: TilePartLimits,
 }
 
 impl Default for EngineConfig {
@@ -101,6 +104,7 @@ impl Default for EngineConfig {
             tile_cache_max_bytes: DEFAULT_TILE_CACHE_MAX_BYTES,
             gc_grace: DEFAULT_GC_GRACE,
             many_changes: DEFAULT_MANY_CHANGES,
+            tile_part_limits: TilePartLimits::default(),
         }
     }
 }
@@ -349,7 +353,7 @@ impl WarptileEngine {
         &self.tile_cache
     }
 
-    /// Lazily opens and returns the zero-copy `.wtl` [`SuperTileView<Bytes>`] of compacted `(window, stripe)`.
+    /// Lazily opens and returns the zero-copy `.wtl` [`TileView`] of compacted `(window, stripe)`.
     ///
     /// # Errors
     /// Returns object-store or `.wtl` verification errors.
@@ -357,7 +361,7 @@ impl WarptileEngine {
         &self,
         window: WindowId,
         stripe: SubjectStripeId,
-    ) -> Result<Option<SuperTileView<Bytes>>, CoreError> {
+    ) -> Result<Option<TileView>, CoreError> {
         let Some(sref) = self.partitions.tile_stripe_ref(window, stripe) else {
             return Ok(None);
         };

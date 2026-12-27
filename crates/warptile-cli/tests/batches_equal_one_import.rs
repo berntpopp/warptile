@@ -177,10 +177,13 @@ fn batches_give_the_store_of_one_import() {
         let whole = Store::init(&["--plaintext"]);
         add(&whole, &vcf(&lines, 0, PEOPLE, false), profile, 0);
         let batches = Store::init(&["--plaintext"]);
-        let versions = Store::init(&["--plaintext"]);
+        // The second and the last batch become parts of their own.
+        let parts = Store::init(&["--plaintext"]).with_small_parts();
+        let versions = Store::init(&["--plaintext"]).with_small_parts();
         for (n, range) in BATCHES.windows(2).enumerate() {
             let text = vcf(&lines, range[0], range[1], skip);
             add(&batches, &text, profile, range[0]);
+            add(&parts, &text, profile, range[0]);
             add(&versions, &text, profile, range[0]);
             if n == 1 {
                 replace(&versions, &lines);
@@ -188,12 +191,14 @@ fn batches_give_the_store_of_one_import() {
         }
         let expected = answers(&whole);
         assert_same(&answers(&batches), &expected, &context);
+        assert_same(&answers(&parts), &expected, &format!("{context} parts"));
+        assert!(tiles(&parts).len() > tiles(&batches).len(), "{context}");
         let sites = |store: &Store| fs::read(store.path("store/warptile_meta/alleles.wmeta"));
         assert!(
             sites(&batches).unwrap() == sites(&whole).unwrap(),
             "{context} sites"
         );
-        for store in [&whole, &batches] {
+        for store in [&whole, &batches, &parts] {
             store.run("compact", &["--force"]);
         }
         assert_same(
@@ -201,12 +206,15 @@ fn batches_give_the_store_of_one_import() {
             &expected,
             &format!("{context} compacted"),
         );
+        let context_parts = format!("{context} parts compacted");
+        assert_same(&answers(&parts), &expected, &context_parts);
         // The number of compactions is in the tiles.
         for _ in 2..BATCHES.len() {
             whole.run("compact", &["--force"]);
         }
         if !skip {
             assert!(tiles(&batches) == tiles(&whole), "{context} tiles");
+            assert!(tiles(&parts) == tiles(&whole), "{context} tiles of parts");
         }
 
         replace(&whole, &lines);

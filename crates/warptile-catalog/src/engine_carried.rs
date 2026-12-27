@@ -141,7 +141,7 @@ fn unshared_in_window(
         && let Some(vector) = ctx.vectors.get(&stripe)
     {
         let cached = ctx.tile_cache.get_or_load_tile(sref)?;
-        let tile = SuperTile::decode_for_rewrite(cached.view.as_bytes())?;
+        let tile = cached.view.decode_without_phase()?;
         if cached.aux.is_none() && tile.somatic().is_empty() {
             let mut shared = HashSet::new();
             for section in tile.sections() {
@@ -184,7 +184,7 @@ fn carried_in_window(
     match ctx.partitions.tile_stripe_ref(window, stripe) {
         Some(sref) if !ctx.wal.has_entries(window, stripe) => {
             let cached = ctx.tile_cache.get_or_load_tile(sref)?;
-            let tile = SuperTile::decode_for_rewrite(cached.view.as_bytes())?;
+            let tile = cached.view.decode_without_phase()?;
             let mut carried = alleles_at(&tile, carried_indices(&tile, stripe, subject.local_id()));
             if let Some(aux) = cached.aux.as_deref() {
                 let calls = aux.extra_somatic.iter().chain(&aux.zero_dosage_calls);

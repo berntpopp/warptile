@@ -5,9 +5,10 @@
 //! [`Fact`](crate::facts::Fact)s, which would take hundreds of bytes each.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use warptile_core::{AlleleUid, CoreError, SubjectStripeId};
-use warptile_stripe::{SuperTile, dequantize_gq};
+use warptile_stripe::{SuperTile, TileView, dequantize_gq};
 
 use crate::deletion_vectors::StripeMvccVector;
 use crate::model::PlaneEntry;
@@ -42,32 +43,51 @@ impl AssembledTile {
         vector: &StripeMvccVector,
         with_aux: bool,
     ) -> Result<Option<Self>, CoreError> {
-        let tile = SuperTile::decode_wire(stored.view.as_bytes())?;
+        let tile = stored.view.decode()?;
+        Ok(Self::of_decoded(tile, stored.aux, vector, with_aux))
+    }
+
+    /// Whether other tiles can be added to a stored one, see [`Self::of_stored`].
+    ///
+    /// # Errors
+    /// Returns wire or section decoding errors.
+    pub(crate) fn can_have_parts(
+        stored: &CachedSuperTile,
+        vector: &StripeMvccVector,
+        with_aux: bool,
+    ) -> Result<bool, CoreError> {
+        let tile = stored.view.decode_without_phase()?;
+        Ok(Self::of_decoded(tile, stored.aux.clone(), vector, with_aux).is_some())
+    }
+
+    fn of_decoded(
+        tile: SuperTile,
+        aux: Option<Arc<TileAuxData>>,
+        vector: &StripeMvccVector,
+        with_aux: bool,
+    ) -> Option<Self> {
         if !tile.is_unitable() || !tile.somatic().is_empty() && vector.tombstone_count() > 0 {
-            return Ok(None);
+            return None;
         }
         let hides_some = tile.subjects().any(|(stripe, modality, subjects)| {
             stripe != vector.stripe || !subjects.is_subset(&vector.effective_active(modality))
         });
         if hides_some {
-            return Ok(None);
+            return None;
         }
-        let aux = with_aux.then(|| {
-            let aux = stored.aux;
-            aux.map_or_else(TileAuxData::default, std::sync::Arc::unwrap_or_clone)
-        });
+        let aux = with_aux.then(|| aux.map_or_else(TileAuxData::default, Arc::unwrap_or_clone));
         // The plane says where a `*` is, the sidecar why. If it does not, the facts are made up
         // from the plane for all subjects or for none.
         let has_stars = || tile.sections().any(|s| !s.spanning_deletions.is_empty());
         if aux.as_ref().is_some_and(|a| a.star_facts.is_empty()) && has_stars() {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Self {
+        Some(Self {
             stripe: vector.stripe,
             tile,
             aux,
             planes: BTreeMap::new(),
-        }))
+        })
     }
 
     /// Whether some subject has data of the same kind in both tiles.
@@ -116,6 +136,31 @@ impl AssembledTile {
             planes: self.planes,
         })
     }
+}
+
+/// The sidecar of the union of the parts of `view`, which have the sidecars `aux`.
+///
+/// # Errors
+/// Returns decoding errors, and [`CoreError::Codec`] if the parts cannot be united.
+pub(crate) fn unite_aux(
+    stripe: SubjectStripeId,
+    view: &TileView,
+    aux: Vec<TileAuxData>,
+) -> Result<TileAuxData, CoreError> {
+    let parts = view.parts().iter().zip(aux).rev();
+    let mut parts = parts.map(|(part, aux)| {
+        Ok(AssembledTile {
+            stripe,
+            tile: SuperTile::decode_without_phase(part.as_bytes())?,
+            aux: Some(aux),
+            planes: BTreeMap::new(),
+        })
+    });
+    let last = parts.next().transpose()?;
+    let united = parts.try_fold(last, |later, part: Result<AssembledTile, CoreError>| {
+        later.map(|later| part?.unite(later)).transpose()
+    })?;
+    Ok(united.and_then(|tile| tile.aux).unwrap_or_default())
 }
 
 /// Copies the `GQ` of rare sites of `tile` to `aux` where the site gets common with `other`.

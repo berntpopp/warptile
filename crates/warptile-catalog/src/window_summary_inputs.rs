@@ -80,7 +80,7 @@ pub(crate) fn inputs_digest(
             return Ok(InputsNow::default());
         };
         w.write_u32(stripe.0);
-        w.write_str_u32(&tile.object_key)?;
+        w.write_str_u32(&tile.data_key())?;
         if ctx.wal.has_entries(window, stripe) {
             let Some((records, added)) = wal_digest(window, entries, modalities, known)? else {
                 return Ok(InputsNow::default());

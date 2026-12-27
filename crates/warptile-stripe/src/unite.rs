@@ -12,20 +12,25 @@ use crate::boundary::{BoundaryIndex, BoundarySurrogate};
 use crate::callability::CallabilityPlane;
 use crate::own_calls::OwnCalls;
 use crate::planes::{LEGACY_GQ_BIN_BASE, PlaneKind, SitePlane, quantize_gq};
-use crate::section::{ModalitySection, StarEntry};
+use crate::section::{ModalitySection, StarEntry, WitnessEntry};
 use crate::section_phase::SectionPhase;
 use crate::somatic::SomaticPlane;
 use crate::supertile::{SuperTile, SuperTileBuilder, TileAllele};
 use crate::wirefmt::to_usize;
 
-fn mismatch(what: &str) -> CoreError {
+pub(crate) fn mismatch(what: &str) -> CoreError {
     CoreError::Codec(format!("tiles cannot be united: {what}"))
 }
 
 /// New directory index of each allele, by its index in one of the two tiles.
-struct Renumbering(Vec<u32>);
+#[derive(Debug)]
+pub(crate) struct Renumbering(Vec<u32>);
 
 impl Renumbering {
+    pub(crate) const fn new(numbers: Vec<u32>) -> Self {
+        Self(numbers)
+    }
+
     fn get(&self, old: u32) -> Option<u32> {
         self.0.get(usize::try_from(old).ok()?).copied()
     }
@@ -91,7 +96,8 @@ impl SuperTile {
     }
 
     /// Whether [`Self::unite`] can add other subjects to this tile. It cannot to tiles in an older
-    /// form, which must be built again from their calls.
+    /// form, which must be built again from their calls. A tile that was decoded without its phase
+    /// can be united, but not encoded.
     #[must_use]
     pub fn is_unitable(&self) -> bool {
         self.sections.values().all(ModalitySection::is_unitable)
@@ -199,21 +205,24 @@ impl SuperTile {
     fn sort_witnesses(&mut self) {
         let numbers = &self.uid_to_idx;
         for section in self.sections.values_mut() {
-            section.witnesses.sort_by_cached_key(|w| {
-                let idx = numbers.get(&w.witness.allele_uid).copied();
-                (idx.unwrap_or(u32::MAX), w.local)
-            });
+            section.sort_witnesses(|uid| numbers.get(uid).copied());
         }
     }
 }
 
 impl ModalitySection {
-    fn is_unitable(&self) -> bool {
+    /// Orders the witnesses by the number of their allele, then by subject.
+    pub(crate) fn sort_witnesses(&mut self, number: impl Fn(&AlleleUid) -> Option<u32>) {
+        let key = |w: &WitnessEntry| (number(&w.witness.allele_uid).unwrap_or(u32::MAX), w.local);
+        self.witnesses.sort_by_cached_key(key);
+    }
+
+    pub(crate) fn is_unitable(&self) -> bool {
         let phase_is_known = match &self.phase {
-            SectionPhase::Loaded(_) => true,
+            SectionPhase::Loaded(_) | SectionPhase::NotLoaded => true,
             // Without phased calls there was nothing to store.
             SectionPhase::Unknown => self.sites.iter().all(|s| s.phased().is_empty()),
-            SectionPhase::NotLoaded | SectionPhase::Stored(_) => false,
+            SectionPhase::Stored(_) => false,
         };
         let has_legacy_gq = |s: &SitePlane| s.gq_bins().first() >= Some(&LEGACY_GQ_BIN_BASE);
         phase_is_known
@@ -223,7 +232,7 @@ impl ModalitySection {
             && !self.sites.iter().any(has_legacy_gq)
     }
 
-    fn renumber(&mut self, numbers: &Renumbering) -> Result<(), CoreError> {
+    pub(crate) fn renumber(&mut self, numbers: &Renumbering) -> Result<(), CoreError> {
         for site in &mut self.sites {
             site.set_allele_idx(numbers.of(site.allele_idx())?);
         }
@@ -239,7 +248,7 @@ impl ModalitySection {
     }
 
     /// Union with a section of other subjects, whose alleles have the same numbers.
-    fn unite(self, other: Self) -> Result<Self, CoreError> {
+    pub(crate) fn unite(self, other: Self) -> Result<Self, CoreError> {
         if self.scope != other.scope {
             return Err(mismatch("different scope"));
         }
@@ -252,6 +261,8 @@ impl ModalitySection {
             SectionPhase::Loaded(plane) => plane,
             _ => warptile_codec::PhasePlane::default(),
         };
+        let is_loaded = |s: &Self| !matches!(s.phase, SectionPhase::NotLoaded);
+        let is_loaded = is_loaded(&self) && is_loaded(&other);
         let phase = plane(self.phase).unite(plane(other.phase));
 
         let mut out = Self::new(self.stripe, self.modality, callability);
@@ -276,6 +287,10 @@ impl ModalitySection {
         };
         levels.sort_by_cached_key(|h| (carries(h.allele_idx, h.local), h.allele_idx, h.local));
         out.heteroplasmy = levels;
+        if !is_loaded {
+            out.phase = SectionPhase::NotLoaded;
+            return Ok(out);
+        }
         Ok(out.with_phase(phase))
     }
 }

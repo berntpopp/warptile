@@ -293,10 +293,7 @@ pub(crate) fn collect_referenced_keys(
     }
     for tile in parts.super_tiles.values() {
         for sref in tile.stripes.values() {
-            out.insert(sref.object_key.clone());
-            if let Some(aux) = &sref.aux_column_key {
-                out.insert(aux.clone());
-            }
+            out.extend(sref.object_keys().cloned());
             if let Some(summary) = &sref.window_summary {
                 out.insert(summary.object_key.clone());
             }

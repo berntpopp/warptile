@@ -114,6 +114,7 @@ mod tile_calls;
 pub mod tile_codec;
 mod tile_extract;
 mod tile_fetch;
+pub mod tile_parts;
 mod tile_range_cache;
 mod tile_range_query;
 mod uncompacted_counts;

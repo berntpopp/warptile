@@ -90,7 +90,10 @@ impl CatalogPartitions {
             annotated_windows: count(self.annotations.len()),
             oldest_ingest_rules: INGEST_RULES_VERSION,
             kept_callsets: 0,
+            divided_tiles: 0,
         };
+        let tiles = self.super_tiles.values().flat_map(|t| t.stripes.values());
+        out.divided_tiles = count(tiles.filter(|t| !t.parts.is_empty()).count());
         let mut oldest = None;
         for run in self.callsets.runs() {
             let len = u64::from(run.len);
