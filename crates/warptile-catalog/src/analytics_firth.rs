@@ -47,29 +47,85 @@ pub(crate) struct Penalised {
     pub(crate) rest_information: Vec<Vec<f64>>,
 }
 
+impl Penalised {
+    pub(crate) fn new(width: usize) -> Self {
+        Self {
+            width,
+            predictors: Vec::new(),
+            subjects: Vec::new(),
+            rest_gradient: vec![0.0; width],
+            rest_information: (1..=width).map(|len| vec![0.0; len]).collect(),
+        }
+    }
+
+    /// Visits a subject that is part of the rest until now, with this weight and slope.
+    pub(crate) fn visit_apart(
+        &mut self,
+        row: &[f64],
+        dosage: f64,
+        subject: (f64, f64),
+        weight: f64,
+        slope: f64,
+    ) {
+        let rest = self
+            .rest_information
+            .iter_mut()
+            .zip(&mut self.rest_gradient);
+        for ((line, gradient), x) in rest.zip(row) {
+            *gradient -= slope * x;
+            for (sum, other) in line.iter_mut().zip(row) {
+                *sum -= weight * x * other;
+            }
+        }
+        self.predictors.extend_from_slice(row);
+        self.predictors.push(dosage);
+        self.subjects.push(subject);
+    }
+}
+
 /// When the last step to a maximum needs no evaluation of where it leads. `gain` is the squared length
 /// of the step in standard errors.
 #[derive(Clone, Copy)]
-struct Precise {
+pub(crate) struct Precise {
     /// Limit for the gain of the last step.
     gain: f64,
     /// Limit for the gain that the step after it would have. Gains shrink by the same factor each
     /// time or faster.
     left: f64,
+    /// Largest error of the value from rounding, relative to it. A smaller fall is none.
+    rounding: f64,
+    /// Whether the curvature is corrected by how the gradient changed along earlier steps.
+    learns: bool,
+}
+
+impl Precise {
+    /// For [`Screen::exact`](crate::analytics_screen::Screen::exact), whose sums are partly in single
+    /// precision.
+    pub(crate) const fn near(self) -> Self {
+        Self {
+            rounding: 1e-8,
+            learns: true,
+            ..self
+        }
+    }
 }
 
 /// A start within this squared distance of a maximum, in standard errors, leads to the same one.
-const SAME_MAXIMUM: f64 = 0.25;
+pub(crate) const SAME_MAXIMUM: f64 = 0.25;
 
 /// The maximum is only needed for its value, whose error is that of the gain.
-const VALUE: Precise = Precise {
+pub(crate) const VALUE: Precise = Precise {
     gain: 1e-7,
     left: 1e-11,
+    rounding: 1e-10,
+    learns: false,
 };
 /// The coefficients are needed, too.
-const COEFFICIENTS: Precise = Precise {
+pub(crate) const COEFFICIENTS: Precise = Precise {
     gain: 1e-10,
     left: 1e-14,
+    rounding: 1e-10,
+    learns: false,
 };
 
 /// Visited subjects of a [`Penalised`] likelihood.
@@ -82,19 +138,34 @@ struct Visited {
 }
 
 /// A [`Penalised`] likelihood at one point.
-struct Slope {
+pub(crate) struct Slope {
     /// Up to a constant.
-    value: f64,
-    gradient: Vec<f64>,
+    pub(crate) value: f64,
+    pub(crate) gradient: Vec<f64>,
     /// Cholesky factor of the curvature. The information alone is a poor guide to the maximum when
     /// an allele has few carriers: with one carrier it is half the curvature.
-    lower: Vec<Vec<f64>>,
+    pub(crate) lower: Vec<Vec<f64>>,
 }
 
 impl Slope {
     /// Whether this is another maximum, and not the same one with a rounding error.
-    fn differs_from(&self, other: &Self) -> bool {
+    pub(crate) fn differs_from(&self, other: &Self) -> bool {
         (self.value - other.value).abs() > 1e-7
+    }
+
+    /// Whether a point at the distance `x` leads to the same maximum.
+    pub(crate) fn is_close(&self, x: impl Iterator<Item = f64>) -> bool {
+        squared_length(&self.lower, x) < SAME_MAXIMUM
+    }
+
+    /// The test from the maximum with the allele and its effect `beta` there, and the largest value without.
+    pub(crate) fn estimate(&self, beta: f64, without: f64) -> Option<Estimate> {
+        let ratio = 2.0 * (self.value - without);
+        Some(Estimate {
+            beta,
+            se: self.lower.last()?.last()?.recip(),
+            z: ratio.max(0.0).sqrt().copysign(beta),
+        })
     }
 }
 
@@ -118,6 +189,117 @@ fn product_with_square(lower: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
         }
     }
     lower.iter().map(|line| dot(line, &scaled)).collect()
+}
+
+/// Steps and the changes of the gradient that they led to.
+#[derive(Default)]
+struct Learned(Vec<(Vec<f64>, Vec<f64>)>);
+
+impl Learned {
+    /// The step for the curvature `L L'`, corrected so that it explains all earlier
+    /// changes of the gradient (the two loops of the BFGS method).
+    fn step(&self, lower: &[Vec<f64>], gradient: &[f64]) -> Vec<f64> {
+        let mut rest = gradient.to_vec();
+        let mut shares = Vec::with_capacity(self.0.len());
+        for (step, change) in self.0.iter().rev() {
+            let share = dot(step, &rest) / dot(step, change);
+            for (rest, change) in rest.iter_mut().zip(change) {
+                *rest -= share * change;
+            }
+            shares.push(share);
+        }
+        let mut out = solve_lower_transposed(lower, &solve_lower(lower, &rest));
+        for ((step, change), share) in self.0.iter().zip(shares.iter().rev()) {
+            let more = share - dot(change, &out) / dot(step, change);
+            for (out, step) in out.iter_mut().zip(step) {
+                *out += more * step;
+            }
+        }
+        out
+    }
+
+    fn add(&mut self, step: Vec<f64>, before: &[f64], after: &[f64]) {
+        let change: Vec<f64> = before.iter().zip(after).map(|(a, b)| a - b).collect();
+        // Otherwise the likelihood bends the other way.
+        if dot(&step, &change) > 0.0 {
+            self.0.push((step, change));
+        }
+    }
+}
+
+/// Maximum over the first `free` coefficients from `change`, which holds the result. `now` is the
+/// likelihood there, and `at` gives it anywhere.
+pub(crate) fn climb(
+    at: impl Fn(&[f64]) -> Option<Slope>,
+    free: usize,
+    change: &mut [f64],
+    mut now: Slope,
+    precise: Precise,
+) -> Option<Slope> {
+    let mut before = f64::INFINITY;
+    let mut learned = Learned::default();
+    for _ in 0..MAX_ITERATIONS {
+        // The factor of the leading part of a matrix is the leading part of its factor.
+        let lower = now.lower.get(..free)?;
+        let gradient = now.gradient.get(..free)?;
+        let (mut step, gain) = if learned.0.is_empty() {
+            let scaled = solve_lower(lower, gradient);
+            (
+                solve_lower_transposed(lower, &scaled),
+                dot(&scaled, &scaled),
+            )
+        } else {
+            let step = learned.step(lower, gradient);
+            let gain = dot(&step, gradient);
+            (step, gain)
+        };
+        if gain.is_nan() {
+            return None;
+        }
+        if gain < 1e-16 {
+            return Some(now);
+        }
+        let largest = step.iter().fold(0.0_f64, |m, s| m.max(s.abs()));
+        if largest > MAX_STEP {
+            for s in &mut step {
+                *s *= MAX_STEP / largest;
+            }
+        }
+        for (x, s) in change.iter_mut().zip(&step) {
+            *x += s;
+        }
+        let shrinks = before.is_finite() && gain * (gain / before) < precise.left;
+        if gain < precise.gain && shrinks && largest <= MAX_STEP {
+            now.value += 0.5 * gain;
+            let lost = product_with_square(&now.lower, &step);
+            for (gradient, lost) in now.gradient.iter_mut().zip(lost) {
+                *gradient -= lost;
+            }
+            return Some(now);
+        }
+        before = gain;
+        let mut next = at(change);
+        // Near the maximum the change is below the rounding of the value.
+        let floor = now.value - precise.rounding * now.value.abs().max(1.0);
+        let mut halvings = 0..30;
+        while next
+            .as_ref()
+            .is_none_or(|n| n.value.is_nan() || n.value < floor)
+        {
+            halvings.next()?;
+            for (x, s) in change.iter_mut().zip(&mut step) {
+                *s *= 0.5;
+                *x -= *s;
+            }
+            next = at(change);
+        }
+        let next = next?;
+        if precise.learns {
+            learned.add(step, now.gradient.get(..free)?, &next.gradient);
+        }
+        now = next;
+    }
+    None
 }
 
 impl Penalised {
@@ -206,68 +388,6 @@ impl Penalised {
         })
     }
 
-    /// Maximum over the first `free` coefficients from `change`, which holds the result. `now` is the
-    /// likelihood there.
-    fn climb(
-        &self,
-        visited: &[Visited],
-        free: usize,
-        change: &mut [f64],
-        mut now: Slope,
-        precise: Precise,
-    ) -> Option<Slope> {
-        let mut before = f64::INFINITY;
-        for _ in 0..MAX_ITERATIONS {
-            // The factor of the leading part of a matrix is the leading part of its factor.
-            let lower = now.lower.get(..free)?;
-            let scaled = solve_lower(lower, now.gradient.get(..free)?);
-            let gain = dot(&scaled, &scaled);
-            if gain.is_nan() {
-                return None;
-            }
-            if gain < 1e-16 {
-                return Some(now);
-            }
-            let mut step = solve_lower_transposed(lower, &scaled);
-            let largest = step.iter().fold(0.0_f64, |m, s| m.max(s.abs()));
-            if largest > MAX_STEP {
-                for s in &mut step {
-                    *s *= MAX_STEP / largest;
-                }
-            }
-            for (x, s) in change.iter_mut().zip(&step) {
-                *x += s;
-            }
-            let shrinks = before.is_finite() && gain * (gain / before) < precise.left;
-            if gain < precise.gain && shrinks && largest <= MAX_STEP {
-                now.value += 0.5 * gain;
-                let lost = product_with_square(&now.lower, &step);
-                for (gradient, lost) in now.gradient.iter_mut().zip(lost) {
-                    *gradient -= lost;
-                }
-                return Some(now);
-            }
-            before = gain;
-            let mut next = self.at(visited, change);
-            // Near the maximum the change is below the rounding of the value.
-            let floor = now.value - 1e-10 * now.value.abs().max(1.0);
-            let mut halvings = 0..30;
-            while next
-                .as_ref()
-                .is_none_or(|n| n.value.is_nan() || n.value < floor)
-            {
-                halvings.next()?;
-                for (x, s) in change.iter_mut().zip(&mut step) {
-                    *s *= 0.5;
-                    *x -= *s;
-                }
-                next = self.at(visited, change);
-            }
-            now = next?;
-        }
-        None
-    }
-
     /// Covariates without an allele, for the subjects of `null`.
     pub(crate) fn of_covariates(null: &Null, y: &[f64], rows: &[f64]) -> Self {
         let width = null.coefficients.len();
@@ -290,8 +410,9 @@ impl Penalised {
     pub(crate) fn coefficients(&self, start: &[f64]) -> Option<Vec<f64>> {
         let mut change = start.to_vec();
         let visited = self.visited();
-        let now = self.at(&visited, &change)?;
-        self.climb(&visited, self.width, &mut change, now, COEFFICIENTS)?;
+        let at = |change: &[f64]| self.at(&visited, change);
+        let now = at(&change)?;
+        climb(at, self.width, &mut change, now, COEFFICIENTS)?;
         Some(change)
     }
 
@@ -302,6 +423,7 @@ impl Penalised {
     /// case. The highest one that the starts lead to counts, with and without the allele.
     pub(crate) fn maximise(&self, starts: &[&[f64]]) -> Option<Estimate> {
         let visited = self.visited();
+        let at = |change: &[f64]| self.at(&visited, change);
         let covariates = self.width.saturating_sub(1);
         let mut without: Vec<(Vec<f64>, Slope)> = Vec::with_capacity(starts.len());
         for start in starts {
@@ -309,15 +431,13 @@ impl Penalised {
             for (change, start) in change.iter_mut().zip(*start) {
                 *change = *start;
             }
-            let from = |(found, slope): &(Vec<f64>, Slope)| {
-                squared_length(&slope.lower, change.iter().zip(found).map(|(a, b)| a - b))
+            let is_close = |(found, slope): &(Vec<f64>, Slope)| {
+                slope.is_close(change.iter().zip(found).map(|(a, b)| a - b))
             };
-            if without.iter().any(|w| from(w) < SAME_MAXIMUM) {
+            if without.iter().any(is_close) {
                 continue;
             }
-            let found = self
-                .at(&visited, &change)
-                .and_then(|now| self.climb(&visited, covariates, &mut change, now, VALUE));
+            let found = at(&change).and_then(|now| climb(at, covariates, &mut change, now, VALUE));
             if let Some(found) = found
                 && without.iter().all(|(_, w)| w.differs_from(&found))
             {
@@ -327,7 +447,7 @@ impl Penalised {
         let value = without.iter().map(|(_, w)| w.value).reduce(f64::max)?;
         let mut with: Option<(f64, Slope)> = None;
         for (mut change, start) in without {
-            let found = self.climb(&visited, self.width, &mut change, start, COEFFICIENTS);
+            let found = climb(at, self.width, &mut change, start, COEFFICIENTS);
             if let Some(found) = found
                 && with.as_ref().is_none_or(|(_, w)| found.value > w.value)
             {
@@ -335,12 +455,7 @@ impl Penalised {
             }
         }
         let (beta, with) = with?;
-        let ratio = 2.0 * (with.value - value);
-        Some(Estimate {
-            beta,
-            se: with.lower.last()?.last()?.recip(),
-            z: ratio.max(0.0).sqrt().copysign(beta),
-        })
+        with.estimate(beta, value)
     }
 }
 

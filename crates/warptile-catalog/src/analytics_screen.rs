@@ -38,29 +38,44 @@ const LAST_STEP: f64 = 0.01;
 const SUBJECTS_PER_MISSING: usize = 20;
 
 /// Subjects of a [`Block`].
-struct Subjects {
+pub(crate) struct Subjects {
     /// Linear predictor of the covariates; 0 for subjects left out.
-    eta: Lanes,
-    y: Lanes,
+    pub(crate) eta: Lanes,
+    pub(crate) y: Lanes,
     /// Probability of being a case at `eta`.
-    mu: Lanes,
+    pub(crate) mu: Lanes,
     /// 1 for subjects that take part, 0 for others.
-    present: Lanes,
+    pub(crate) present: Lanes,
     /// `x' (X' W X)^-1 x` of the covariates.
-    leverage: Lanes,
+    pub(crate) leverage: Lanes,
     /// Curvature of the likelihood with its penalty by the linear predictor.
-    curvature: Lanes,
+    pub(crate) curvature: Lanes,
 }
 
 /// A trait and its covariates, fitted with Firth's penalty.
 pub(crate) struct Screen {
-    subjects: Vec<Subjects>,
+    pub(crate) subjects: Vec<Subjects>,
+    /// Lower rows of the information on the covariate effects, and of its inverse.
+    pub(crate) information: Vec<Vec<f64>>,
+    pub(crate) inverse: Vec<Vec<f64>>,
     /// Lower rows of the curvature by the covariate effects.
     curvature: Vec<Vec<f64>>,
     /// Changes of the covariate effects of [`Null`] to the maximum with the penalty.
     pub(crate) step: Vec<f64>,
     /// Sum of `ln(1 + exp(eta))`.
-    softplus: f64,
+    pub(crate) softplus: f64,
+}
+
+/// An allele in the subjects of a [`Screen`].
+pub(crate) struct Allele {
+    /// Dosages less what the covariates explain, 0 for subjects left out.
+    pub(crate) dosages: Vec<Lanes>,
+    /// 1 for subjects that take part, 0 for others.
+    pub(crate) present: Vec<Lanes>,
+    /// Lower rows of the curvature by the covariate effects, from the subjects that take part.
+    pub(crate) curvature: Vec<Vec<f64>>,
+    /// Largest change of the effect in one iteration.
+    largest_step: f64,
 }
 
 /// Sums over the subjects at one effect of the allele.
@@ -151,30 +166,40 @@ impl Screen {
             softplus: subjects.iter().map(softplus).sum(),
             subjects,
             curvature: gram(&penalised),
+            information,
+            inverse,
             step,
         })
     }
 
-    /// Tests a dosage. `gone` are the subjects to leave out, for lack of a genotype. `None` if only the exact test can tell.
-    pub(crate) fn test(
+    /// Prepares a dosage. `gone` are the subjects to leave out, for lack of a genotype. `None` if the
+    /// covariates explain too much of it or too many subjects lack a genotype.
+    pub(crate) fn allele(
         &self,
         blocks: &[Block],
         rows: &[f64],
         dosage: &Coded<'_>,
         gone: &[u32],
-    ) -> Option<Estimate> {
-        with_vectors!(simd => self.test_with(simd, blocks, rows, dosage, gone))
+    ) -> Option<Allele> {
+        with_vectors!(simd => self.allele_with(simd, blocks, rows, dosage, gone))
+    }
+
+    /// Tests an allele. `None` if only the exact test can tell.
+    pub(crate) fn test(&self, allele: &Allele) -> Option<Estimate> {
+        with_vectors!(simd => {
+            self.climb(simd, &allele.dosages, &allele.present, allele.largest_step)
+        })
     }
 
     #[inline(always)]
-    fn test_with<S: Simd>(
+    fn allele_with<S: Simd>(
         &self,
         simd: S,
         blocks: &[Block],
         rows: &[f64],
         dosage: &Coded<'_>,
         gone: &[u32],
-    ) -> Option<Estimate> {
+    ) -> Option<Allele> {
         let width = self.curvature.len();
         let subjects = self.subjects.len().saturating_mul(LANES);
         if gone.len().saturating_mul(SUBJECTS_PER_MISSING) > subjects {
@@ -233,7 +258,12 @@ impl Screen {
                 largest = largest.max(left.abs());
             }
         }
-        self.climb(simd, &left, &present, MAX_STEP / largest.max(1.0))
+        Some(Allele {
+            dosages: left,
+            present,
+            curvature,
+            largest_step: MAX_STEP / largest.max(1.0),
+        })
     }
 
     /// Newton's method from an effect of 0.
@@ -365,6 +395,7 @@ mod tests {
 
     use super::*;
     use crate::analytics_null::taking_part;
+    use crate::analytics_orders::Views;
 
     /// A number between 0 and 1 without a pattern.
     fn noise(seed: usize) -> f64 {
@@ -406,6 +437,9 @@ mod tests {
         let null = Null::fit(&y, &rows, None, &[0.0; WIDTH], &taking_part(&y, &[])).unwrap();
         let screen = Screen::new(&null, &y, &rows).unwrap();
         let blocks = Block::all(&rows, WIDTH);
+        let views = Views::new(&rows, WIDTH);
+        let other = null.penalty(&rows).step.clone();
+        let mut found = 0;
         for (nth, frequency) in [0.004, 0.02, 0.1, 0.4, 0.8].into_iter().enumerate() {
             for gone in [vec![], vec![3, 90, 1_999], (100..190).collect()] {
                 let copies = |s: usize| {
@@ -419,9 +453,19 @@ mod tests {
                     common,
                     others: Cow::Owned(others.filter(|(_, x)| *x != 0.0).collect()),
                 };
-                let quick = screen.test(&blocks, &rows, &coded, &gone).unwrap();
+                let allele = screen.allele(&blocks, &rows, &coded, &gone).unwrap();
+                let quick = screen.test(&allele).unwrap();
                 let exact = exact(&null, &y, &rows, &dosages, &gone);
                 assert!((quick.z - exact.z).abs() < 0.05, "{} {}", quick.z, exact.z);
+                let near = screen.exact(&views, &allele, &rows, &gone, &other, None);
+                if let Some(near) = near {
+                    found += 1;
+                    // Close to 0, z is the root of a tiny difference of likelihoods.
+                    let squares = near.z * near.z - exact.z * exact.z;
+                    assert!(squares.abs() < 1e-6, "{} {}", near.z, exact.z);
+                    assert!((near.beta - exact.beta).abs() < 1e-6 * exact.se);
+                    assert!((near.se / exact.se - 1.0).abs() < 1e-5);
+                }
                 // Beyond this, the exact test follows.
                 if quick.z.abs() < 1.64 {
                     assert!((quick.beta - exact.beta).abs() < 0.05 * exact.se);
@@ -433,7 +477,9 @@ mod tests {
                 common: 0.0,
                 others: Cow::Owned(vec![(200, 1.0), (300, 1.0)]),
             };
-            assert!(screen.test(&blocks, &rows, &dosage, &many).is_none());
+            assert!(screen.allele(&blocks, &rows, &dosage, &many).is_none());
         }
+        // Others need the search from further away.
+        assert!(found >= 12, "{found}");
     }
 }

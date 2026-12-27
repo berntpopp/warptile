@@ -7,17 +7,17 @@
 //! enter by the second-order expansion of their likelihood in the covariate effects, which a rare
 //! allele hardly moves.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use warptile_core::CoreError;
 
 use crate::analytics::{u64_to_f64, usize_to_f64};
-use crate::analytics_batch::Batch;
-use crate::analytics_blocks::Block;
+use crate::analytics_batch::{Batch, alike};
 use crate::analytics_covariates::{AdjustedModel, GwasCovariates};
 use crate::analytics_firth::{Estimate, Penalised};
 use crate::analytics_null::{Null, taking_part};
+use crate::analytics_orders::{Faster, Orders, Views};
 use crate::analytics_planes::{Coded, Plane, plane_of};
 use crate::analytics_projection::Projection;
 use crate::analytics_relatives::{Relatives, RelativesReport};
@@ -84,6 +84,8 @@ pub(crate) struct CaseControlModel {
     pub(crate) traits: Vec<Trait>,
     /// Those that share the work for relatives.
     pub(crate) batches: Vec<Batch>,
+    /// The other traits. Those with the same subjects share the list of dosages.
+    pub(crate) alike: Vec<Vec<usize>>,
     pub(crate) constant_covariates: Vec<Vec<String>>,
     /// Never approximate Firth's test.
     pub(crate) exact: bool,
@@ -97,7 +99,9 @@ pub(crate) struct Trait {
     /// `NaN` for subjects that do not take part; 1 for cases and 0 for controls.
     pub(crate) y: Vec<f64>,
     /// Predictors per subject: the intercept and standardised covariates.
-    pub(crate) rows: Vec<f64>,
+    pub(crate) rows: Arc<Vec<f64>>,
+    /// Made when first needed.
+    views: Arc<OnceLock<Arc<Views>>>,
     pub(crate) width: usize,
     pub(crate) cases: u64,
     pub(crate) controls: u64,
@@ -105,12 +109,14 @@ pub(crate) struct Trait {
     pub(crate) groups: [Plane; 2],
     pub(crate) everyone: Plane,
     pub(crate) y_sum: f64,
-    /// The same as `rows` of a case-control trait.
-    blocks: Vec<Block>,
     pub(crate) null: Null,
     pub(crate) relatives: Option<Relatives>,
     /// Made when first needed; `None` inside if there is no solution.
     screen: OnceLock<Option<Screen>>,
+    /// The same as `rows` of a case-control trait, made when first needed.
+    faster: OnceLock<Faster>,
+    /// The information close to the fit of `screen`, made when first needed.
+    pub(crate) orders: OnceLock<Orders>,
 }
 
 /// How a trait is modelled.
@@ -144,12 +150,15 @@ impl CaseControlModel {
     ) -> Result<Self, CoreError> {
         let (traits, constant_covariates) =
             fit_traits(kind, phenotypes, covariates, own, n_subjects)?;
-        Ok(Self {
+        let mut out = Self {
             traits,
             batches: Vec::new(),
+            alike: Vec::new(),
             constant_covariates,
             exact: false,
-        })
+        };
+        out.alike = alike(&out.traits, &out.batches);
+        Ok(out)
     }
 
     /// Fits all traits with the covariance of relatives.
@@ -162,6 +171,7 @@ impl CaseControlModel {
     ) -> Result<Vec<RelativesReport>, CoreError> {
         let reports = relatives.correct(&mut self.traits)?;
         self.batches = Batch::all(&self.traits);
+        self.alike = alike(&self.traits, &self.batches);
         Ok(reports)
     }
 
@@ -202,7 +212,29 @@ pub(crate) fn fit_traits(
             })
         })
         .collect::<Result<_, _>>()?;
+    let mut traits: Vec<Trait> = traits;
+    share_rows(&mut traits);
     Ok((traits, constant_covariates))
+}
+
+/// The score test, `None` if the allele needs Firth's test.
+pub(crate) fn score_test(effort: Effort, score: f64, variance: f64) -> Option<Estimate> {
+    let z = score / variance.sqrt();
+    let is_enough = !effort.always_firth && chi_square_1_tail(z * z) >= FIRTH_BELOW;
+    let (beta, se) = (score / variance, variance.sqrt().recip());
+    is_enough.then_some(Estimate { beta, se, z })
+}
+
+/// Traits with the same subjects and covariates need the predictors only once.
+fn share_rows(traits: &mut [Trait]) {
+    for nth in 1..traits.len() {
+        let (before, rest) = traits.split_at_mut(nth);
+        if let Some(t) = rest.first_mut()
+            && let Some(same) = before.iter().find(|other| other.rows == t.rows)
+        {
+            (t.rows, t.views) = (Arc::clone(&same.rows), Arc::clone(&same.views));
+        }
+    }
 }
 
 /// Whether a covariate has two values among the subjects of a trait.
@@ -279,10 +311,6 @@ impl Trait {
              cannot be tested; remove the covariate that does"
                 .to_owned()
         })?;
-        let blocks = match kind {
-            TraitKind::CaseControl => Block::all(&rows, width),
-            TraitKind::Quantitative => Vec::new(),
-        };
         let case = |y: &f64| kind == TraitKind::Quantitative || *y > 0.5;
         let groups = [
             plane_of(y.iter().map(|y| !y.is_nan() && case(y))),
@@ -294,14 +322,16 @@ impl Trait {
             y_sum: y.iter().filter(|y| !y.is_nan()).sum(),
             kind,
             y,
-            rows,
-            blocks,
+            rows: Arc::new(rows),
+            views: Arc::default(),
             width,
             cases,
             controls,
             null,
             relatives: None,
             screen: OnceLock::new(),
+            faster: OnceLock::new(),
+            orders: OnceLock::new(),
         })
     }
 
@@ -352,7 +382,8 @@ impl Trait {
              covariates"
                 .to_owned()
         })?;
-        self.screen = OnceLock::new();
+        (self.screen, self.faster) = (OnceLock::new(), OnceLock::new());
+        self.orders = OnceLock::new();
         self.relatives = Some(relatives.clone());
         Ok(relatives.report(&self.y, &self.null))
     }
@@ -374,12 +405,20 @@ impl Trait {
         }
     }
 
+    pub(crate) fn faster(&self) -> &Faster {
+        self.faster.get_or_init(|| {
+            let views = || Arc::new(Views::new(&self.rows, self.width));
+            let views = Arc::clone(self.views.get_or_init(views));
+            Faster::new(&self.null, &self.rows, views)
+        })
+    }
+
     /// The covariates alone, fitted without the subjects of `excluded` (ascending).
     pub(crate) fn null_without(&self, excluded: &[u32]) -> Option<Null> {
         if self.kind == TraitKind::CaseControl
             && let Some(null) = self
                 .null
-                .without(&self.y, &self.rows, &self.blocks, excluded)
+                .without(&self.y, &self.rows, self.faster(), excluded)
         {
             return Some(null);
         }
@@ -430,10 +469,16 @@ impl Trait {
             null.project(&self.uncoded(dosage), &self.rows)
         }?;
         let (score, variance) = (found.score, found.variance()?);
-        let z = score / variance.sqrt();
-        if !effort.always_firth && chi_square_1_tail(z * z) >= FIRTH_BELOW {
-            let (beta, se) = (score / variance, variance.sqrt().recip());
-            return Some((CaseControlTest::Score, Estimate { beta, se, z }));
+        if let Some(estimate) = score_test(effort, score, variance) {
+            return Some((CaseControlTest::Score, estimate));
+        }
+        // Without some subjects, their relatives have other polygenic effects.
+        if effort.visit_all
+            && std::ptr::eq(null, &raw const self.null)
+            && let Some(mut estimate) = self.near(dosage, &[], None)
+        {
+            self.allow_for_relatives(&mut estimate, null, dosage, variance)?;
+            return Some((CaseControlTest::Firth, estimate));
         }
         // Leaving out subjects hardly moves these.
         let mut starts: Vec<&[f64]> = Vec::with_capacity(2);
@@ -467,10 +512,11 @@ impl Trait {
         if !enough || !self.effort(groups, 0).always_firth {
             return None;
         }
-        self.screen()?.test(&self.blocks, &self.rows, dosage, gone)
+        let screen = self.screen()?;
+        screen.test(&screen.allele(&self.faster().views.blocks, &self.rows, dosage, gone)?)
     }
 
-    fn screen(&self) -> Option<&Screen> {
+    pub(crate) fn screen(&self) -> Option<&Screen> {
         if !self.null.fitted {
             return None;
         }
@@ -539,13 +585,7 @@ impl Trait {
 
     fn likelihood(&self, null: &Null, dosage: &Coded<'_>, visit_all: bool) -> Option<Penalised> {
         let width = self.width.saturating_add(1);
-        let mut out = Penalised {
-            width,
-            predictors: Vec::new(),
-            subjects: Vec::new(),
-            rest_gradient: vec![0.0; width],
-            rest_information: (1..=width).map(|len| vec![0.0; len]).collect(),
-        };
+        let mut out = Penalised::new(width);
         if visit_all {
             let dosages = self.dosages(dosage);
             let subjects = null.eta.iter().zip(&self.y).zip(&dosages).enumerate();
@@ -572,20 +612,8 @@ impl Trait {
                 null.weight.get(s)?,
                 null.residual.get(s)? + penalty.slopes.get(s)?,
             );
-            for ((line, gradient), x) in out
-                .rest_information
-                .iter_mut()
-                .zip(&mut out.rest_gradient)
-                .zip(row)
-            {
-                *gradient -= slope * x;
-                for (sum, other) in line.iter_mut().zip(row) {
-                    *sum -= weight * x * other;
-                }
-            }
-            out.predictors.extend_from_slice(row);
-            out.predictors.push(dosage);
-            out.subjects.push((*null.eta.get(s)?, *self.y.get(s)?));
+            let subject = (*null.eta.get(s)?, *self.y.get(s)?);
+            out.visit_apart(row, dosage, subject, *weight, slope);
         }
         Some(out)
     }
