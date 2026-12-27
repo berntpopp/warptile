@@ -204,7 +204,7 @@ pub fn encode(sites: &[CohortVariantSite]) -> Result<Vec<u8>, CoreError> {
     pack_blocks(MAGIC_ALLELES_WMETA_V3, &blocks)
 }
 
-/// All windows of `sites`, which must be sorted, for [`write`].
+/// All windows of `sites`, which must be sorted, for [`write()`].
 ///
 /// # Errors
 /// Same as [`encode`].
