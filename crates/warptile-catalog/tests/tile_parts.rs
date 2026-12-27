@@ -133,7 +133,7 @@ async fn only_new_people_get_a_part() {
 async fn a_store_without_parts_looks_as_before() {
     let dir = TempDir::new().unwrap();
     let mut e = open(dir.path(), StorageProfile::LocusGt).await;
-    let is_new = |dir: &Path| (has(dir, b"WMNF\x05"), has(dir, b"\"parts\""));
+    let is_new = |dir: &Path| (has(dir, b"WMNF\x06"), has(dir, b"\"parts\""));
     add(&mut e, 0..8).await;
     assert_eq!(is_new(dir.path()), (false, false));
     add(&mut e, 8..10).await;
@@ -142,6 +142,6 @@ async fn a_store_without_parts_looks_as_before() {
     e.compact_stripe(stripe, FORCE).await.unwrap();
     assert_eq!((divided(&e), ac(&e)), (0, 10));
     let manifest = e.current_snapshot().encode().unwrap();
-    assert!(!manifest.starts_with(b"WMNF\x05"));
+    assert!(!manifest.starts_with(b"WMNF\x06"));
     assert!(!String::from_utf8_lossy(&manifest).contains("divided"));
 }

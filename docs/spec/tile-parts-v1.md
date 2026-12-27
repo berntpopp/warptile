@@ -15,7 +15,7 @@ written. The field is absent if there are none, so that a store without parts ha
 | `has_sidecar` | the profile keeps sidecars, so a part without one has nothing to tell there |
 
 `generation` and `folded_lsn` belong to the whole. The manifest counts the divided tiles in `counts.divided_tiles` (absent if zero). While
-there are any, its magic is `WMNF\x05\0\0\0`; when all are united it is again the one from before.
+there are any, its magic is `WMNF\x06\0\0\0`; when all are united it is again the one from before.
 
 ## Rules
 
