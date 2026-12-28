@@ -158,7 +158,7 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | `export` | Export a single callset (`vcf`, `bcf`, `arrow-json`) or the cohort (`vcf`, `bcf`, `arrow-json`, PLINK 2 `pgen`, VCF Zarr `vcz`) |
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes; `--force` also restores the speed of region summaries after a `delete` or `replace` |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
-| `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
+| `prs` | Polygenic scores: per subject and trait, the sum of weight times copies or imputed dosage (`--weights`) |
 | `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
 | `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
 | `fields` | Show what filters can refer to in this store: fields, values, groups, technologies, region sets |
@@ -267,11 +267,13 @@ warptile delete --store "$STORE" --callset-id 1                 # erases the ver
   alleles that only callsets which are not current have.
 - Older releases refuse to open a store with kept callsets. They can again once none is left.
 
-### Polygenic scores (`prs`)
+### Imputed dosages (`ingest --dosages`) and scores (`prs`)
 
-The dosage of an allele is its number of called copies. A male with a haploid call on `chrX` outside
-the pseudoautosomal regions therefore has dosage 0 or 1. `plink2 --score` counts such a call as 0 or
-2 by default, so `chrX` contributions of males are half of those from `plink2`.
+`ingest --dosages` also stores `FORMAT/DS`, or else `GP`, for `gwas` and `prs`, which then use dosages in place of
+whole copies (`--hard-calls`: not) and `gwas` adds `ALT_FREQ` and `R2`. Missing genotypes stay missing. Other
+commands, `--where` and step 1 of `--loco` use whole copies. An allele without any copy in `GT` is not analysed.
+Results equal those of `plink2` with `--vcf FILE dosage=DS` ([format](docs/spec/wdos-layer-v1.md)). A male with
+a haploid call on `chrX` has dosage 0 to 1, as with `--xchr-model 1`; by default, `plink2` doubles it.
 
 ### Stores of older releases
 
@@ -288,13 +290,11 @@ differ from those of a new store in four ways:
 - **Several records at one position.** `AN` of each allele rests on the most complete call of a sample at
   the position, not on the record of that allele. Only a new store corrects this.
 - **Policy.** The store keeps its saved policy, which leaves hom-ref genotypes with `GQ` below 20 out of
-  `AN`. `query` and `an` count them with `--min-gq 0`. `prs` and `gwas` always use the saved policy, so
-  they need a new store. The policy also applies to data
-  added later, and stores its hom-ref genotypes with `DP=0` as not called.
+  `AN`, and stores those added later with `DP=0` as not called. `query` and `an` count them with
+  `--min-gq 0`. `prs` and `gwas` always use the saved policy, so they need a new store.
 
-Commands that report `AN` or hom-ref genotypes, and commands that add data, warn about this. Their
-JSON status has the `policy` used and `ingest_rules_version`, the lowest version among the active
-callsets (`0` for older releases).
+Commands that report `AN` or hom-ref genotypes, or add data, warn about this. Their JSON status has the
+`policy` used and `ingest_rules_version`, the lowest one of the active callsets (`0`: older releases).
 
 ### What `--bulk-load` does not keep
 
