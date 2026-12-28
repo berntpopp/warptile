@@ -122,6 +122,58 @@ fn a_line_without_alt_keeps_its_columns() {
     }
 }
 
+/// A call without the only allele at a position says that it is covered, which is stored as a
+/// block. The export has no line for it, and blocks of the source beside it stay as they are.
+#[test]
+fn calls_without_an_allele_of_the_line_add_no_lines() {
+    let calls = [
+        "100 G <NON_REF> 0/0", // END=149
+        "150 C *,A,<NON_REF> 0/1",
+        "151 G <NON_REF> 0/0", // END=199
+        "200 C *,A 0/1",
+        "201 TCC *,T 1|0",
+        "210 C A,* 0/2",
+        "220 C * 0/1",
+        "230 C *,A ./1",
+        "240 GCTA G,GCTC 0/1",
+        "250 GCTA G,GCTC 0/2",
+        "260 C *,A 0/2",
+        "270 C *,A 0/0",
+        "280 C A 0/1",
+    ];
+    let rows = calls.map(|call| {
+        let [pos, bases, alt, gt] = call.split(' ').collect::<Vec<_>>()[..] else {
+            unreachable!()
+        };
+        let info = match pos {
+            "100" => "END=149",
+            "151" => "END=199",
+            _ => ".",
+        };
+        format!("chr1 {pos} . {bases} {alt} . PASS {info} GT:GQ:DP {gt}:99:42")
+    });
+    let info = "##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n\
+        ##ALT=<ID=NON_REF,Description=\"n\">\n#CHROM";
+    let text = vcf(1, &rows).replace("#CHROM", info);
+    let store = Store::init(&["--plaintext"]);
+    load(&store, &text, &[]);
+    for compacted in [false, true] {
+        if compacted {
+            store.run("compact", &["--force"]);
+        }
+        let got = exported(&store, &["--callset-id", "1"]);
+        // The base and filter of a block are not kept.
+        let want = rows.clone().map(|row| {
+            if row.contains("END=") {
+                row.replace(" G <NON_REF> . PASS", " N <NON_REF> . .")
+            } else {
+                row
+            }
+        });
+        assert_eq!(got, want, "{compacted}");
+    }
+}
+
 /// Collapsed reference calls come back as blocks with `INFO/END`, which the source does not define.
 #[test]
 fn every_exported_field_is_defined_in_the_header() {
