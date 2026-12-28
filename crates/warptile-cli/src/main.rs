@@ -24,6 +24,7 @@ mod args_catalog;
 mod args_compound;
 mod args_export;
 mod args_filter;
+mod args_pca;
 mod args_relatedness;
 mod args_roh;
 mod args_sex;
@@ -38,6 +39,7 @@ mod cmd_analytics;
 mod cmd_annotate;
 mod cmd_bench;
 mod cmd_callsets;
+mod cmd_clump;
 mod cmd_compare;
 mod cmd_compound_het;
 mod cmd_coverage;
@@ -49,6 +51,7 @@ mod cmd_fields;
 mod cmd_gene_test;
 mod cmd_heteroplasmy;
 mod cmd_ingest;
+mod cmd_ld;
 mod cmd_read;
 mod cmd_regions;
 mod cmd_relatedness;
@@ -90,6 +93,7 @@ mod layer_file;
 mod listed_alleles;
 mod named_sites;
 mod output;
+mod pca_loadings;
 mod pedigree;
 mod region_set;
 mod relatives_input;
@@ -150,6 +154,7 @@ async fn main() -> ExitCode {
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
         Command::Relatedness(args) => output::is_stdout(&args.out),
+        Command::Ld(args) => output::is_stdout(&args.out),
         Command::SexCheck(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::CompoundHet(args) => output::is_stdout(&args.out),
@@ -222,6 +227,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Fields(args) => cmd_fields::run_fields(&args).await,
         Command::Regions(args) => cmd_regions::run_regions(&args).await,
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
+        Command::Ld(args) => cmd_ld::run_ld(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,

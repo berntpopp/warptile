@@ -223,23 +223,16 @@ fn named<'a>(
 /// Returns [`CoreError::Codec`] on other text, and [`CoreError::NotFound`] if the store does not have
 /// an allele.
 pub fn named_alleles(texts: &[String], meta: &mut StoreMeta) -> Result<Vec<AlleleUid>, CoreError> {
-    // Loads the index if its format cannot be read window by window.
-    meta.region_sites()?;
-    let mut rows = Vec::with_capacity(texts.len());
+    let mut named = Vec::with_capacity(texts.len());
     for text in texts {
         // Names of contigs can have a colon.
         let mut parts: Vec<&str> = text.rsplitn(4, ':').collect();
         parts.reverse();
         let parts = <[&str; 4]>::try_from(parts)
             .map_err(|_| CoreError::Codec(format!("{text:?} is not chr:pos:ref:alt")))?;
-        let allele = named(&meta.contigs, parts);
-        rows.push(Row {
-            trait_name: "",
-            allele: allele.map_err(|what| CoreError::Codec(format!("{text:?}: {what}")))?,
-            weight: 0.0,
-        });
+        named.push(parts);
     }
-    let found = find_alleles(&rows, &meta.window_alleles()?)?;
+    let found = find_named(&named, meta)?;
     let known = texts.iter().zip(found).map(|(text, (uid, is_known))| {
         let uid = uid.filter(|_| is_known);
         uid.ok_or_else(|| CoreError::NotFound(format!("allele {text}")))
@@ -247,8 +240,28 @@ pub fn named_alleles(texts: &[String], meta: &mut StoreMeta) -> Result<Vec<Allel
     known.collect()
 }
 
+/// Finds alleles given as contig, 1-based position, `REF` and `ALT`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on a malformed position, and errors of reading the site index.
+pub fn find_named(alleles: &[[&str; 4]], meta: &mut StoreMeta) -> Result<Vec<Found>, CoreError> {
+    // Loads the index if its format cannot be read window by window.
+    meta.region_sites()?;
+    let mut rows = Vec::with_capacity(alleles.len());
+    for &parts in alleles {
+        let allele = named(&meta.contigs, parts);
+        rows.push(Row {
+            trait_name: "",
+            allele: allele
+                .map_err(|what| CoreError::Codec(format!("{}: {what}", parts.join(":"))))?,
+            weight: 0.0,
+        });
+    }
+    find_alleles(&rows, &meta.window_alleles()?)
+}
+
 /// An identifier, unless the contig is unknown, and whether the store lists the allele.
-type Found = (Option<AlleleUid>, bool);
+pub type Found = (Option<AlleleUid>, bool);
 
 /// Finds the alleles of all rows, one window of the store after the other.
 fn find_alleles(rows: &[Row<'_>], sites: &WindowAlleles<'_>) -> Result<Vec<Found>, CoreError> {
