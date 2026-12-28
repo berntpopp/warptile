@@ -29,7 +29,9 @@ use crate::cmd_write::{
 };
 use crate::dosage_import::{self, FileWithDosages, Source, prepare};
 use crate::import_log::ImportedFile;
-use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
+use crate::ingest_plan::{
+    PlannedCallset, SampleMap, check_new_callsets, register_samples, with_callsets,
+};
 use crate::ingest_versions;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
@@ -365,18 +367,18 @@ async fn ingest_vcf_bulk_streaming(
     .await?;
     refresh_summaries(engine, meta).await;
 
-    let mut out = format_bulk_streaming_response(
+    let out = format_bulk_streaming_response(
         &report,
         output.chunks_emitted,
         params.storage_profile,
         (cap_cryptor.is_some(), dosages),
         (parse_ms, stream_compact_ms, meta_index_ms, meta_save_ms),
     );
-    if let (false, Some(out)) = (args.bulk_load, out.as_object_mut()) {
-        let callset = |p: &PlannedCallset| json!({"callset_id": p.callset.0, "subject_id": p.subject.0, "sample_name": p.sample});
-        out.insert("callsets".to_owned(), planned.iter().map(callset).collect());
-    }
-    Ok(out)
+    Ok(if args.bulk_load {
+        out
+    } else {
+        with_callsets(out, &planned)
+    })
 }
 
 fn planned_from_stream<'a>(

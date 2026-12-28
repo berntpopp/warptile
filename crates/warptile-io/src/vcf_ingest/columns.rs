@@ -13,7 +13,7 @@ use warptile_catalog::{
     cut_stars_at_no_calls, is_explicit_star, settle_phase,
 };
 use warptile_codec::bitmap_from_u16s;
-use warptile_core::bits::set_bit;
+use warptile_core::bits::{has_bit, set_bit};
 use warptile_core::{
     AlleleFlags, AlleleUidHashMap, AlleleUidHashSet, CallabilityBand, CoreError, GlobalSubjectId,
     LocalSubjectId, SubjectStripeId, WindowId,
@@ -333,13 +333,18 @@ fn mark_no_calls_in_deletions(
     if no_calls.is_empty() {
         return earlier;
     }
-    // (sample, line, end) of the deletions in this window.
+    let last = no_calls.last().map_or(0, |(sample, _)| *sample);
+    let mut asked = vec![0; usize::try_from(last / 64).unwrap_or(0).saturating_add(1)];
+    no_calls
+        .iter()
+        .for_each(|(sample, _)| set_bit(&mut asked, *sample));
+    // (sample, line, end) of the deletions in this window, of samples with a no-call.
     let mut deletions: Vec<(u32, usize, u32)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         for alt in &line.site.precomputed_alts {
             if let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) {
                 let cells = line.all_cells();
-                let cells = cells.iter();
+                let cells = cells.iter().filter(|cell| has_bit(&asked, cell.sample));
                 let carriers = cells.filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
                 deletions.extend(carriers.map(|c| (c.sample, idx, span.end_0based_excl)));
             }

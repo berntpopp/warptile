@@ -179,14 +179,17 @@ pub(crate) fn sort_facts(facts: &mut [Fact]) {
         a.0.cmp(&b.0)
             .then_with(|| facts.get(a.1).cmp(&facts.get(b.1)))
     });
-    // Where the fact that belongs here was moved to by the swaps before.
-    for to in 0..facts.len() {
-        let next = |at: usize| order.get(at).map_or(to, |(_, from)| *from);
-        let mut from = next(to);
-        while from < to {
-            from = next(from);
+    // Follows each cycle of the permutation once. A place that has its fact points to itself.
+    for first in 0..order.len() {
+        let mut to = first;
+        while let Some((_, from)) = order.get_mut(to) {
+            let from = std::mem::replace(from, to);
+            if from == first || from == to {
+                break;
+            }
+            facts.swap(to, from);
+            to = from;
         }
-        facts.swap(to, from);
     }
 }
 
@@ -294,7 +297,7 @@ mod tests {
         assert_eq!(all, [uid(3), uid(5), uid(9)]);
     }
 
-    fn call(subject: GlobalSubjectId, modality: ModalitySlot, pos: u32, gq: u32) -> CallFact {
+    fn call(subject: GlobalSubjectId, modality: ModalitySlot, pos: u32, gq: u8) -> CallFact {
         CallFact {
             allele_uid: explicit_star_origin(ContigId(1), pos),
             subject,
@@ -305,7 +308,7 @@ mod tests {
             phased: true,
             written_first: false,
             pass: true,
-            gq: u8::try_from(gq).unwrap(),
+            gq,
             zero_gq: false,
             somatic: false,
             somatic_vaf: None,
@@ -337,7 +340,12 @@ mod tests {
                 },
             };
             facts.push(match digit(19, 8) {
-                7 => Fact::Call(call(subject, modality, digit(11, 4), digit(13, 3))),
+                7 => Fact::Call(call(
+                    subject,
+                    modality,
+                    digit(11, 4),
+                    u8::try_from(digit(13, 3)).unwrap(),
+                )),
                 6 => Fact::Own(OwnFact {
                     subject,
                     modality,

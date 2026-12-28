@@ -273,6 +273,10 @@ fn an_import_at_once_is_one_person_after_the_other() {
                 assert_eq!(callsets[1]["callset_id"], from + 2);
             }
             let reads = |store: &Store| {
+                // A store of genotypes alone refuses filters on reads.
+                if profile == "locus-gt" {
+                    return answers(store);
+                }
                 let table = store.path("reads.tsv");
                 let few = "count(everyone, noncarrier and ad < 2) >= 1";
                 store.run("query", &["--where", few, "--out", &table]);
