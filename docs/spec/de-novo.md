@@ -61,10 +61,15 @@ sample or a wrong parent. A value that the store does not know is `NA` and passe
 | `locus-gt` | none, and no `GQ` | none: every allele is `reads_unknown` |
 
 All need `AD` in the imported files. The command warns if the profile lacks reads, and if alleles are
-`reads_unknown`. Without `DP` of the parents, `--parent-dp` has no effect; `--min-depth` then helps.
+`reads_unknown`. Without `DP` of the parents, `--parent-dp` has no effect; `--min-depth` then helps. In raw calls of
+602 trios of the 1000 Genomes Project (0.9 Mb), 161 of 1,455 listed alleles had a parent with fewer than 10 reads
+that the store did not know of.
 
 ## Limits
 
+- `--child-ab` compares `AD` with `DP`. In some files `DP` also counts reads that `AD` leaves out, such as those of
+  other data sets in the benchmark calls of Genome in a Bottle: there 0.25 leaves out 1,188 of 1,427 new alleles.
+  The command warns if `--child-ab` alone leaves out more than it lists (`left_out_by_child_ab`); lower it then.
 - Alleles are compared as they are stored. If the files of child and parent write one change differently, such
   as `AC>GT` and two single bases, it looks new. Call families together or normalize the files.
 - If the child is `1/1` and one parent has the allele, a second new copy, a deletion and uniparental disomy look
