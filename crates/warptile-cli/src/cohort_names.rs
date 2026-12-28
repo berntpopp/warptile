@@ -201,7 +201,8 @@ mod tests {
         for (text, files) in [
             ("anna", 1),
             ("anna,emma", 2),
-            ("id:70000", 1),
+            // Its name lies between those of the first file, which could have it too.
+            ("id:70000", 2),
             ("anna.S1", 1),
             // A list in a file only has samples.
             (list.as_str(), 1),

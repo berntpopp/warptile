@@ -253,9 +253,10 @@ fn an_export_of_a_few_knows_the_names_of_all() {
         ];
         store.run("ingest", &[&args[..], tag].concat());
     };
+    // A tag cannot get the name of a sample, but a later sample that of a tag.
+    add("c.vcf", ["EMMA", "FRITZ"], "140000", &["--tag", "BERT"]);
     add("a.vcf", ["ANNA", "BERT"], "1", &[]);
     add("b.vcf", ["CARL", "ANNA"], "70000", &[]);
-    add("c.vcf", ["EMMA", "FRITZ"], "140000", &["--tag", "BERT"]);
     let out = store.path("few.vcf");
     let export = |samples: &str| {
         store.run(
