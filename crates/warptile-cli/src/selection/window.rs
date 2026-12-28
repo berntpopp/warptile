@@ -7,8 +7,7 @@ use std::ops::Range;
 use tracing::debug;
 use warptile_capsule::{CallReads, ReadCount, ReadShare};
 use warptile_catalog::{
-    AlleleGroupCounts, KnownReadsByAllele, OpenSubjects, SiteCounts, WarptileEngine,
-    allele_linear_locus,
+    AlleleGroupCounts, KnownReadsByAllele, OpenSubjects, SiteCounts, WarptileEngine, allele_window,
 };
 use warptile_core::{
     AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, SubthresholdWitness, VariantClass,
@@ -83,7 +82,7 @@ pub struct WindowSelection {
 /// Counts over all samples for the alleles of a window, by index.
 #[derive(Debug)]
 pub struct WindowCounts {
-    rows: Vec<Option<SiteCounts>>,
+    pub(super) rows: Vec<Option<SiteCounts>>,
     pub unreadable_summary: bool,
 }
 
@@ -138,7 +137,7 @@ impl WindowInput<'_> {
         let mut wanted: BTreeMap<WindowId, Vec<AlleleUid>> = BTreeMap::new();
         for site in &sites {
             wanted
-                .entry(own_window(&site.allele_uid).unwrap_or(self.window))
+                .entry(allele_window(&site.allele_uid).unwrap_or(self.window))
                 .or_default()
                 .push(site.allele_uid);
         }
@@ -157,12 +156,6 @@ impl WindowInput<'_> {
             unreadable_summary,
         })
     }
-}
-
-/// Window in which the genotypes of an allele are.
-pub(super) fn own_window(uid: &AlleleUid) -> Option<WindowId> {
-    let (contig, pos, _) = allele_linear_locus(uid)?;
-    Some(WindowId::from_linear_pos(contig, pos).0)
 }
 
 #[derive(Clone, Copy)]
@@ -516,7 +509,7 @@ fn settled_counts(
 }
 
 /// Counts the samples that each condition asks for, for some alleles of a window.
-fn count_samples(
+pub(super) fn count_samples(
     (plan, tests): &Counted,
     engine: &WarptileEngine,
     input: &WindowInput<'_>,
@@ -526,7 +519,7 @@ fn count_samples(
     let uids = uids_of(open)?;
     let mut wanted: BTreeMap<WindowId, BTreeSet<AlleleUid>> = BTreeMap::new();
     for uid in &uids {
-        let window = own_window(uid).unwrap_or(input.window);
+        let window = allele_window(uid).unwrap_or(input.window);
         wanted.entry(window).or_default().insert(*uid);
     }
     let mut found: HashMap<AlleleUid, CountedAllele> = HashMap::with_capacity(uids.len());

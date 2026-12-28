@@ -4,14 +4,12 @@
 //! mostly share the next allele as well. Carriers, carriers of two copies and the order of the alleles
 //! all follow from the runs, and the phase plane leaves these sites out.
 
-use croaring::Bitmap;
 use warptile_core::CoreError;
 use warptile_core::wire::WireWriter;
 
 use super::pbwt::{PbwtState, decode_pbwt_runs, pbwt_payload};
 use super::subset::encode_subset_plane;
 use super::{COMMON_BLOCK_TAG, CommonSiteRef, EncodedCommonBlock, PostingEncoding, Words};
-use crate::bitmap_from_words;
 use crate::wire_ext::{codec_err, write_len, write_tag};
 
 /// Encodes `sites`, which all name the carriers with the allele on the first haplotype.
@@ -58,20 +56,14 @@ pub(super) struct HaplotypeSite {
     pub(super) carriers: Words,
     pub(super) hom_alt: Words,
     /// Carriers of one copy who have it on the first haplotype.
-    first: Words,
+    pub(super) first: Words,
 }
 
-impl HaplotypeSite {
-    pub(super) fn first(&self) -> Bitmap {
-        bitmap_from_words(&self.first)
-    }
-}
-
-/// Decodes the site at `index` with the order after those before it.
+/// Decodes the site at `index` of `count` with the order after those before it.
 pub(super) fn decode_site(
     payload: &[u8],
     universe: u32,
-    index: usize,
+    (index, count): (usize, usize),
     state: &mut Option<(PbwtState, usize)>,
 ) -> Result<HaplotypeSite, CoreError> {
     let (is_complete, runs) = decode_pbwt_runs(payload, universe)?;
@@ -85,7 +77,7 @@ pub(super) fn decode_site(
     let Some((order, applied)) = known else {
         return Err(codec_err("only some sites of a block store haplotypes"));
     };
-    let (mut first, second) = order.decode_planes_and_advance(&runs)?;
+    let (mut first, second) = order.decode_planes_and_advance(&runs, index + 1 == count)?;
     *applied += 1;
     let or = |(a, b): (&u64, &u64)| a | b;
     let and = |(a, b): (&u64, &u64)| a & b;
@@ -104,6 +96,8 @@ pub(super) fn decode_site(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use croaring::Bitmap;
 
     use super::super::CommonPlaneBlock;
     use super::*;
@@ -171,7 +165,7 @@ mod tests {
             let (_, records) = CommonPlaneBlock::decode_wire_records(&block.bytes).unwrap();
             assert_eq!(read.len(), sites.len());
             for (nth, (mut site, want)) in read.into_iter().zip(&sites).enumerate() {
-                assert_eq!(site.take_first().unwrap(), want[2]);
+                assert_eq!(*site.take_first().unwrap().bitmap(), want[2]);
                 let posting = &whole.sites[nth];
                 let got = [
                     &posting.carriers,

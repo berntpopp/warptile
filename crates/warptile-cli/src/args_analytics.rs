@@ -20,6 +20,15 @@ pub struct PrsArgs {
     /// `TRAIT\tALLELE_UID_HEX\tWEIGHT`).
     #[arg(long)]
     pub weights: PathBuf,
+    /// Write only the scores of these samples: samples or groups between commas, `@FILE` with a sample
+    /// per line, or a condition on the sample table such as 'ukb and not withdrawn'. A missing genotype
+    /// still counts as the mean of all, so that a score does not depend on who else is chosen.
+    #[arg(long, value_name = "LIST|EXPR|@FILE", allow_hyphen_values = true)]
+    pub samples: Vec<String>,
+    /// Names a group for `--samples` by a condition on the sample table, as in 'old=age >= 60'. Can be
+    /// repeated.
+    #[arg(long, value_name = "NAME=EXPR", requires = "samples")]
+    pub group: Vec<String>,
     /// Optional sequencing/assay modality filter (omit to use, at each locus, the highest-precedence modality
     /// that called it).
     #[arg(long, value_enum)]
@@ -104,12 +113,45 @@ pub struct TraitArgs {
     #[arg(long, value_name = "FILE")]
     pub keep: Option<PathBuf>,
     /// Use only the samples for which this holds in the sample table, such as `sex == 2 and age >= 60
-    /// and batch != 3`. `cases`, `controls` and the names of `--group` are conditions, too.
+    /// and batch != 3`. Tags, saved groups, `cases`, `controls` and the names of `--group` are
+    /// conditions, too. It can also be a list of samples and groups, or `@FILE` with a sample per line.
     ///
     /// A sample without the attribute is left out, also by `!=` and `not`. The status tells how many
     /// samples were left out and why. Combines with `--keep`: a sample needs both.
-    #[arg(long, value_name = "EXPR", allow_hyphen_values = true, group = USES_GROUPS)]
+    #[arg(long, value_name = "LIST|EXPR|@FILE", allow_hyphen_values = true, group = USES_GROUPS)]
     pub samples: Option<String>,
+}
+
+/// Prediction of traits from the other chromosomes.
+#[derive(Debug, Args)]
+pub struct LocoArgs {
+    /// Account for a prediction of the trait from the common alleles of all other autosomes than that
+    /// of the tested allele (LOCO), as REGENIE does.
+    ///
+    /// This removes the inflation that many small effects, ancestry and distant relatives cause, and
+    /// finds more alleles for heritable traits. It needs sites of the whole genome and a few hundred
+    /// people or more. A quantitative trait is tested less its prediction, which `XTY` is then about;
+    /// for a case-control trait, the prediction is a covariate. Can be combined with `--related`.
+    #[arg(long)]
+    pub loco: bool,
+    /// Most sites for `--loco`; 0 means all.
+    ///
+    /// The genome is cut into up to this many parts. The first sites of each part with a frequency of
+    /// the rarer allele of 5 % and a call rate of 95 % predict.
+    #[arg(
+        long,
+        value_name = "SITES",
+        default_value_t = 100_000,
+        requires = "loco"
+    )]
+    pub loco_sites: usize,
+    /// Most memory for the prediction of `--loco` in GB [default: half of what is free].
+    ///
+    /// The result does not depend on it. With less, genotypes are read twice, and intermediate results
+    /// go to the directory for temporary files (`TMPDIR`). If even that needs more, the command stops
+    /// and tells how many sites fit.
+    #[arg(long, value_name = "GB", value_parser = parse_gigabytes, requires = "loco")]
+    pub loco_memory: Option<f64>,
 }
 
 /// Layout of the result table of `warptile gwas`.
@@ -136,7 +178,6 @@ pub enum GeneticModelArg {
 
 /// Arguments for `warptile gwas` (regression of each trait on each allele).
 #[derive(Debug, Args)]
-#[expect(clippy::struct_excessive_bools, reason = "independent switches")]
 pub struct GwasArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -165,37 +206,13 @@ pub struct GwasArgs {
     #[arg(long, requires = "case_control")]
     pub exact_firth: bool,
     /// Approximate Firth's test of case-control traits also where at most 10 % of the samples carry the
-    /// allele: the likelihood of the others is expanded to second order. This saves up to a quarter of
+    /// allele: the likelihood of the others is expanded to second order. This saves less than a fifth of
     /// the CPU time and changes `Z` by up to 0.3 %.
     #[arg(long, requires = "case_control", conflicts_with = "exact_firth")]
     pub fast_firth: bool,
-    /// Account for a prediction of the trait from the common alleles of all other autosomes than that
-    /// of the tested allele (LOCO), as REGENIE does.
-    ///
-    /// This removes the inflation that many small effects, ancestry and distant relatives cause, and
-    /// finds more alleles for heritable traits. It needs sites of the whole genome and a few hundred
-    /// people or more. A quantitative trait is tested less its prediction, which `XTY` is then about;
-    /// for a case-control trait, the prediction is a covariate. Can be combined with `--related`.
-    #[arg(long)]
-    pub loco: bool,
-    /// Most sites for `--loco`; 0 means all.
-    ///
-    /// The genome is cut into up to this many parts. The first sites of each part with a frequency of
-    /// the rarer allele of 5 % and a call rate of 95 % predict.
-    #[arg(
-        long,
-        value_name = "SITES",
-        default_value_t = 100_000,
-        requires = "loco"
-    )]
-    pub loco_sites: usize,
-    /// Most memory for the prediction of `--loco` in GB [default: half of what is free].
-    ///
-    /// The result does not depend on it. With less, genotypes are read twice, and intermediate results
-    /// go to the directory for temporary files (`TMPDIR`). If even that needs more, the command stops
-    /// and tells how many sites fit.
-    #[arg(long, value_name = "GB", value_parser = parse_gigabytes, requires = "loco")]
-    pub loco_memory: Option<f64>,
+    /// Prediction from the other chromosomes.
+    #[command(flatten)]
+    pub loco: LocoArgs,
     /// Which alleles to test.
     #[command(flatten)]
     pub filter: FilterArgs,
@@ -243,6 +260,9 @@ pub struct GeneTestArgs {
     /// Traits and covariates.
     #[command(flatten)]
     pub traits: TraitArgs,
+    /// Prediction from the other chromosomes, as for `gwas`.
+    #[command(flatten)]
+    pub loco: LocoArgs,
     /// Which alleles to test. The expression is evaluated for each gene, and an allele is tested only
     /// with the genes for which it holds. Without `--mask`, all of these are one mask, `where`.
     #[command(flatten)]
@@ -268,6 +288,29 @@ pub struct GeneTestArgs {
     /// bases of its `REF` does. Without `--mask-where`, all alleles that `--where` selects are one mask.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["masks", "rare_in", "genes"])]
     pub regions: Option<PathBuf>,
+    /// Take the sets of alleles from a file of REGENIE instead of the annotation: lines of a set, its
+    /// chromosome and position, and its alleles as `chr:pos:ref:alt`, joined by commas. Alleles that the
+    /// store does not have are counted in the status.
+    #[arg(long, value_name = "FILE", requires_all = ["anno_file", "mask_def"],
+          conflicts_with_all = ["masks", "masks_where", "rare_in", "regions"])]
+    pub set_list: Option<PathBuf>,
+    /// Category of each allele for a set, as for REGENIE: lines of allele, set and category. Further
+    /// columns with weights are not used.
+    #[arg(long, value_name = "FILE", requires = "set_list")]
+    pub anno_file: Option<PathBuf>,
+    /// Masks, as for REGENIE: lines of a name and its categories, joined by commas. `NULL` are the
+    /// alleles of a set without a category. Limits of frequency are those of `--max-af`.
+    #[arg(long, value_name = "FILE", requires = "set_list")]
+    pub mask_def: Option<PathBuf>,
+    /// Add a column with the p-value of SKAT-O, the best mixture of SKAT and a weighted burden test. `P`
+    /// stays the combination of the other three.
+    #[arg(long)]
+    pub skat_o: bool,
+    /// For genes with several masks or limits, add `P_SBAT`, the test of all burdens together with
+    /// effects in one direction (quantitative traits), and `P_GENE`, which combines it with SKAT-O,
+    /// ACAT-V and the burden tests like `GENE_P` of REGENIE. Implies `--skat-o`.
+    #[arg(long)]
+    pub gene_p: bool,
     /// Largest frequency of the alleles in the store. Several values are tested separately.
     #[arg(long, value_delimiter = ',', default_value = "0.01")]
     pub max_af: Vec<f64>,
@@ -287,7 +330,7 @@ pub struct GeneTestArgs {
     /// weights all alike.
     #[arg(long, value_delimiter = ',', num_args = 1, default_value = "1,25")]
     pub weights: Vec<f64>,
-    /// Test only these genes (symbols or identifiers).
+    /// Test only these genes (symbols or identifiers) or sets of `--set-list`.
     #[arg(long, value_delimiter = ',')]
     pub genes: Vec<String>,
     /// Test only alleles on this contig.
@@ -300,25 +343,6 @@ pub struct GeneTestArgs {
     /// combines those of a gene and trait.
     #[arg(long, visible_alias = "output")]
     pub out: PathBuf,
-}
-
-/// Arguments for `warptile samples` (attributes of samples, for use as traits and covariates).
-#[derive(Debug, Args)]
-pub struct SamplesArgs {
-    /// Store location and keyring options.
-    #[command(flatten)]
-    pub access: StoreAccessArgs,
-    /// Table to add: a header, then one row per sample, with the sample name (or `id:<number>`)
-    /// first. Columns are free, such as `status`, `batch`, `kit` or `mean_depth`. Values replace
-    /// those stored before; `NA`, `.` and empty cells remove them. Other samples and columns stay.
-    #[arg(long, value_name = "FILE")]
-    pub input: Option<PathBuf>,
-    /// Remove these columns, before `--input` is read.
-    #[arg(long, value_delimiter = ',', value_name = "NAME")]
-    pub remove: Vec<String>,
-    /// Write the sample table with name, subject and sex of every sample.
-    #[arg(long, visible_alias = "output")]
-    pub out: Option<PathBuf>,
 }
 
 /// Arguments for `warptile coverage` (sequencing depth of samples, for `--min-depth`).

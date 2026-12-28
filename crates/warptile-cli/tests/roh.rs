@@ -19,7 +19,7 @@ use common::trios::{Random, cohort, sexes};
 const PERSONS: usize = 60;
 /// Every third person is male, and one is of unknown sex.
 const UNKNOWN: usize = 5;
-const GAP: u32 = 1_000_000;
+const GAP: u32 = 3_000_000;
 
 /// A site with the genotypes as written.
 struct Site {
@@ -43,12 +43,13 @@ fn is_planted(contig: &str, person: usize, pos: u32) -> bool {
     contig != "chr2" && person % 4 == 1 && (start..start + 4_000_000).contains(&pos)
 }
 
-fn simulate() -> Vec<Site> {
+/// With `lists_all`, also the persons without an alternate allele have a genotype.
+fn simulate(lists_all: bool) -> Vec<Site> {
     let mut random = Random::new(11);
     let mut out = Vec::new();
-    // `chr1` has a gap from 20 to 22 Mb.
+    // `chr1` has a gap from 20 to 24 Mb.
     let chr1 = (1..4000_u32).map(|n| ("chr1", n * 10_000));
-    let chr1 = chr1.filter(|(_, pos)| !(20_000_000..22_000_000).contains(pos));
+    let chr1 = chr1.filter(|(_, pos)| !(20_000_000..24_000_000).contains(pos));
     let chr2 = (1..500_u32).map(|n| ("chr2", n * 10_000));
     let chr_x = (1..1500_u32).map(|n| ("chrX", n * 10_000));
     for (contig, pos) in chr1.chain(chr2).chain(chr_x) {
@@ -72,11 +73,12 @@ fn simulate() -> Vec<Site> {
             }
             let is_one = is_male(person) && is_x_alone(contig, pos);
             match random.below(100) {
-                0 => "./.".to_owned(),
-                1 => format!("{one}/."),
+                1 if one > 0 || lists_all => format!("{one}/."),
+                0 | 1 => "./.".to_owned(),
                 // Some callers write two alleles for the X of a male.
                 _ if is_one && person > 30 => format!("{one}/{one}"),
                 _ if is_one => one.to_string(),
+                _ if !lists_all && one + two == 0 => "./.".to_owned(),
                 _ => format!("{one}/{two}"),
             }
         });
@@ -100,8 +102,8 @@ fn copies(site: &Site, person: usize) -> Option<[usize; 2]> {
     (!is_left_out && !copies.iter().any(|copy| is_star(*copy))).then_some(copies)
 }
 
-/// Frequencies of all alleles, without `*`, the reference first.
-fn frequencies(site: &Site) -> Vec<f64> {
+/// Frequencies of all alleles, without `*`, the reference first, and whether only carriers have a genotype.
+fn frequencies(site: &Site) -> (Vec<f64>, bool) {
     let mut counts = vec![0_u32; site.alts.split(',').count() + 1];
     // As written, also where a male has two alleles on X. So are `AC` and `AN` of `query`.
     for call in &site.calls {
@@ -115,21 +117,38 @@ fn frequencies(site: &Site) -> Vec<f64> {
     if site.alts.ends_with('*') {
         counts.pop();
     }
-    let all = f64::from(counts.iter().sum::<u32>());
-    counts.iter().map(|n| f64::from(*n) / all).collect()
+    let called = counts.iter().sum::<u32>();
+    // The number of the only alternate allele that somebody has.
+    let present: Vec<usize> = (1..counts.len()).filter(|n| counts[*n] > 0).collect();
+    let only = (present.len() == 1).then(|| present[0].to_string());
+    let has_only = |call: &&String| call.split('/').any(|copy| Some(copy) == only.as_deref());
+    let carriers = site.calls.iter().filter(has_only).count();
+    let has_carriers_only = only.is_some()
+        && !is_x_alone(site.contig, site.pos)
+        && usize::try_from(called).unwrap() <= 2 * carriers;
+    let mut out: Vec<f64> = counts
+        .iter()
+        .map(|n| f64::from(*n) / f64::from(called))
+        .collect();
+    if has_carriers_only {
+        // `AC / AN` of carriers is `(2 p^2 + 2 p q) / (2 p^2 + 4 p q) = 1 / (2 - p)`.
+        out[present[0]] = (2.0 - 1.0 / out[present[0]]).max(0.0);
+        out[0] = 1.0 - out[present[0]];
+    }
+    (out, has_carriers_only)
 }
 
 /// Position, copies, and logarithms of the probabilities of the genotype outside and in a run.
 type Observed = (u32, [usize; 2], [f64; 2]);
 /// A site with [`frequencies`].
-type Known<'a> = (&'a Site, Vec<f64>);
+type Known<'a> = (&'a Site, (Vec<f64>, bool));
 
 /// Runs of a person on a contig: first and last position, sites, homozygous for an alternate allele,
 /// heterozygous, quality. The path is found forwards and then followed back.
 fn runs(sites: &[Known<'_>], person: usize) -> Vec<(u32, u32, usize, usize, usize, f64)> {
     let observed: Vec<Observed> = sites
         .iter()
-        .filter_map(|(site, all)| {
+        .filter_map(|(site, (all, has_carriers_only))| {
             let [a, b] = copies(site, person)?;
             let largest = all.iter().copied().fold(0.0, f64::max);
             if 1.0 - largest < 0.01 {
@@ -140,24 +159,31 @@ fn runs(sites: &[Known<'_>], person: usize) -> Vec<(u32, u32, usize, usize, usiz
             } else {
                 [1.0 - all.iter().map(|p| p * p).sum::<f64>(), 0.0]
             };
-            Some((
-                site.pos,
-                [a, b],
-                both.map(|p| (0.999 * p + 0.0005 * (1.0 - p)).ln()),
-            ))
+            let observed = |p: f64| 0.998 * p + 0.001 * (1.0 - p);
+            let hom_ref = [all[0] * all[0], all[0]];
+            let share = |state: usize| {
+                let seen = 1.0 - f64::from(*has_carriers_only) * observed(hom_ref[state]);
+                (observed(both[state]) / seen).ln()
+            };
+            Some((site.pos, [a, b], [share(0), share(1)]))
         })
         .collect();
     let mut out = Vec::new();
     for part in observed.chunk_by(|a, b| b.0 - a.0 <= GAP) {
-        let mut scores = [0.99_f64.ln() + part[0].2[0], 0.01_f64.ln() + part[0].2[1]];
+        // 5 runs begin in 1000 Mb, and one ends in 10 Mb.
+        let inside = 5.0 / 105.0;
+        let mut scores = [
+            f64::ln(1.0 - inside) + part[0].2[0],
+            f64::ln(inside) + part[0].2[1],
+        ];
         let mut before = vec![[0, 1]];
         for pair in part.windows(2) {
-            let change = 1.0 - (-2e-8 * f64::from(pair[1].0 - pair[0].0)).exp();
+            let change = 1.0 - (-1.05e-7 * f64::from(pair[1].0 - pair[0].0)).exp();
             let step = |from: usize, to: usize| match (from, to) {
-                (0, 0) => (1.0 - change * 0.01).ln(),
-                (0, _) => (change * 0.01).ln(),
-                (_, 0) => (change * 0.99).ln(),
-                _ => (1.0 - change * 0.99).ln(),
+                (0, 0) => (1.0 - change * inside).ln(),
+                (0, _) => (change * inside).ln(),
+                (_, 0) => (change * (1.0 - inside)).ln(),
+                _ => (1.0 - change * (1.0 - inside)).ln(),
             };
             let best = [0, 1].map(|to| {
                 let of = |from: usize| scores[from] + step(from, to);
@@ -195,13 +221,22 @@ fn runs(sites: &[Known<'_>], person: usize) -> Vec<(u32, u32, usize, usize, usiz
             ));
         }
     }
-    out.retain(|run| run.2 >= 50 && run.1 + 1 - run.0 >= 1_000_000);
+    out.retain(|run| run.2 >= 10 && run.1 + 1 - run.0 >= 1_000_000);
     out
 }
 
 #[test]
 fn runs_agree_with_a_plain_evaluation() {
-    let sites = simulate();
+    check_runs(true);
+}
+
+#[test]
+fn runs_are_found_where_only_carriers_have_genotypes() {
+    check_runs(false);
+}
+
+fn check_runs(lists_all: bool) {
+    let sites = simulate(lists_all);
     let person = |n: usize| match n {
         UNKNOWN => format!("P{n}:unknown"),
         _ if is_male(n) => format!("P{n}:M"),
@@ -231,16 +266,19 @@ fn runs_agree_with_a_plain_evaluation() {
             for (first, last, sites, hom, het, quality) in runs(here, person) {
                 planted += usize::from(is_planted(contig, person, u32::midpoint(first, last)));
                 assert!(*contig != "chrX" || !is_male(person) || last < 2_781_479);
-                assert!(last < 20_000_000 || first >= 22_000_000 || *contig != "chr1");
+                assert!(last < 20_000_000 || first >= 24_000_000 || *contig != "chr1");
                 let place = format!("{name} {contig} {first} {last} {}", last - first + 1);
                 expected.push((format!("{place} {sites} {hom} {het}"), quality));
             }
         }
     }
-    // All the planted ones that are not cut by the gap or by an end of a contig.
+    // All the planted ones that are not cut by the gap or by an end of a contig. With carriers alone, one
+    // that is cut to 1 Mb has too few sites.
+    let least = if lists_all { 20 } else { 19 };
     assert!(
-        planted >= 20 && expected.len() <= planted + 2,
-        "{expected:?}"
+        planted >= least && expected.len() <= planted + 2,
+        "{planted} of {}: {expected:?}",
+        expected.len()
     );
 
     for bulk in [false, true] {
@@ -329,4 +367,84 @@ fn few_persons_need_a_fixed_frequency() {
     let place = [runs[0][2], runs[0][3]].map(|pos| pos.parse::<u32>().unwrap());
     assert!(place[0].abs_diff(1_000_000) <= 50_000, "{text}");
     assert!(place[1].abs_diff(4_990_000) <= 50_000, "{text}");
+}
+
+#[test]
+fn a_run_of_1_mb_with_few_sites_is_found() {
+    // One site in 25 kb, as on small arrays, and 44 of them in the run.
+    let mut random = Random::new(3);
+    let run = 10_000_000..11_100_000;
+    let line = |n: u32| {
+        let calls = (0..PERSONS).map(|person| {
+            let one = u8::from(random.happens(0.3));
+            let two = u8::from(random.happens(0.3));
+            let is_same = person == 7 && run.contains(&(n * 25_000));
+            format!("{one}/{}", if is_same { one } else { two })
+        });
+        let calls: Vec<String> = calls.collect();
+        format!("chr1 {} A G GT {}", n * 25_000, calls.join(" "))
+    };
+    let lines: Vec<String> = (1..1000).map(line).collect();
+    let names: Vec<String> = (0..PERSONS).map(|n| format!("P{n}")).collect();
+    let store = Store::init(&["--plaintext"]);
+    let input = store.write("c.vcf", &cohort(&names.join(" "), &lines));
+    let map = store.write("map.tsv", &sexes(&(names.join(":F ") + ":F")));
+    store.run("ingest", &["--input", &input, "--samples", &map]);
+    let out = store.path("o");
+    store.run("roh", &["--out", &out]);
+    let text = fs::read_to_string(&out).unwrap();
+    let runs: Vec<Vec<&str>> = text
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').collect())
+        .collect();
+    assert_eq!(runs.len(), 1, "{text}");
+    assert_eq!(runs[0][0], "P7");
+    let [first, last] = [runs[0][2], runs[0][3]].map(|pos| pos.parse::<u32>().unwrap());
+    assert!(first <= 10_000_000 && last >= 11_075_000, "{text}");
+}
+
+#[test]
+fn an_impossible_sum_of_frequencies_does_not_hide_runs() {
+    // Files without `0/0`, and two alleles of a position on lines of their own: persons 0 to 9 have one copy
+    // of both, the others two of `G`. AC / AN is 110 / 120 for `G` and 10 / 20 for `C`, and the sum of the
+    // squares is above 1. Person 0 has a run from 1 to 4 Mb.
+    let mut random = Random::new(5);
+    let mut lines = Vec::new();
+    for n in 1..=600_u32 {
+        if n == 50 {
+            let line = |alt: &str, call: &dyn Fn(usize) -> &'static str| {
+                let calls: Vec<&str> = (0..PERSONS).map(call).collect();
+                format!("chr1 500000 A {alt} GT {}", calls.join(" "))
+            };
+            lines.push(line("C", &|p| if p < 10 { "0/1" } else { "./." }));
+            lines.push(line("G", &|p| if p < 10 { "0/1" } else { "1/1" }));
+            continue;
+        }
+        let calls = (0..PERSONS).map(|person| {
+            let one = random.happens(0.4);
+            let is_same = person == 0 && (100..=400).contains(&n);
+            match (one, if is_same { one } else { random.happens(0.4) }) {
+                (true, true) => "1/1",
+                (false, false) => "./.",
+                _ => "0/1",
+            }
+        });
+        let calls: Vec<&str> = calls.collect();
+        lines.push(format!("chr1 {} A G GT {}", n * 10_000, calls.join(" ")));
+    }
+    let names: Vec<String> = (0..PERSONS).map(|n| format!("P{n}")).collect();
+    let store = Store::init(&["--plaintext"]);
+    let input = store.write("c.vcf", &cohort(&names.join(" "), &lines));
+    let map = store.write("map.tsv", &sexes(&(names.join(":F ") + ":F")));
+    store.run("ingest", &["--input", &input, "--samples", &map]);
+    let out = store.path("o");
+    store.run("roh", &["--out", &out]);
+    let text = fs::read_to_string(&out).unwrap();
+    let run: Vec<&str> = text.lines().find(|l| l.starts_with("P0\t")).map_or_else(
+        || panic!("no run of P0: {text}"),
+        |line| line.split('\t').collect(),
+    );
+    let [first, last] = [run[2], run[3]].map(|pos| pos.parse::<u32>().unwrap());
+    assert!(first <= 1_100_000 && last >= 3_900_000, "{text}");
 }

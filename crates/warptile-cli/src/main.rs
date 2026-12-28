@@ -19,13 +19,16 @@ mod annotation_text;
 mod annotation_vep;
 mod args;
 mod args_analytics;
+mod args_ancestry;
 mod args_annotate;
 mod args_catalog;
 mod args_compound;
 mod args_export;
 mod args_filter;
+mod args_pca;
 mod args_relatedness;
 mod args_roh;
+mod args_samples;
 mod args_sex;
 mod args_store;
 mod args_trios;
@@ -35,9 +38,11 @@ mod carriers_json;
 mod chromosome_depth;
 mod cleanup;
 mod cmd_analytics;
+mod cmd_ancestry;
 mod cmd_annotate;
 mod cmd_bench;
 mod cmd_callsets;
+mod cmd_clump;
 mod cmd_compare;
 mod cmd_compound_het;
 mod cmd_coverage;
@@ -49,6 +54,8 @@ mod cmd_fields;
 mod cmd_gene_test;
 mod cmd_heteroplasmy;
 mod cmd_ingest;
+mod cmd_ld;
+mod cmd_pca;
 mod cmd_read;
 mod cmd_regions;
 mod cmd_relatedness;
@@ -77,6 +84,7 @@ mod field_sections;
 mod field_stats;
 mod filter;
 mod gene_alleles;
+mod gene_files;
 mod gene_identity;
 mod gene_masks;
 mod gene_sets;
@@ -88,8 +96,10 @@ mod ingest_plan;
 mod ingest_versions;
 mod layer_file;
 mod listed_alleles;
+mod loco_traits;
 mod named_sites;
 mod output;
+mod pca_loadings;
 mod pedigree;
 mod region_set;
 mod relatives_input;
@@ -98,7 +108,9 @@ mod sample_columns;
 mod sample_lookup;
 mod sample_shard;
 mod sample_table;
+mod sample_values;
 mod samples_json;
+mod saved_groups;
 mod selection;
 mod sex_estimate;
 mod shared_check;
@@ -118,6 +130,7 @@ mod store_prune;
 mod store_sites;
 mod subject_table;
 mod summary_tsv;
+mod tags;
 mod text_table;
 mod traits;
 mod trio_people;
@@ -137,8 +150,27 @@ use warptile_core::CoreError;
 use crate::args::{Cli, Command};
 use crate::run_record::RunRecord;
 
+/// Stack of a thread of the pool. A task that waits for parts of its work does other tasks meanwhile, on the
+/// same stack, so that up to one task per thread lies on it, such as the tiles of an import. With the
+/// default of 2 MiB, 32 threads exceeded it. Only what is used takes memory.
+const STACK_PER_THREAD: usize = 256 << 10;
+const LEAST_STACK: usize = 8 << 20;
+
+/// Sets up the threads of the pool.
+fn start_pool() {
+    let pool = rayon::ThreadPoolBuilder::new();
+    // `RAYON_NUM_THREADS` can ask for more than there are processors.
+    let asked = std::env::var("RAYON_NUM_THREADS").ok();
+    let asked = asked.and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+    let present = std::thread::available_parallelism().map_or(1, usize::from);
+    let stack = asked.max(present).saturating_mul(STACK_PER_THREAD);
+    // It fails only if the pool is there already, which then stays as it is.
+    let _ = pool.stack_size(stack.max(LEAST_STACK)).build_global();
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    start_pool();
     let definition = Cli::command();
     let matches = definition.clone().get_matches();
     let cli = match Cli::from_arg_matches(&matches) {
@@ -150,6 +182,9 @@ async fn main() -> ExitCode {
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
         Command::Relatedness(args) => output::is_stdout(&args.out),
+        Command::Ld(args) => output::is_stdout(&args.out),
+        Command::Pca(args) => output::is_stdout(&args.out),
+        Command::Ancestry(args) => output::is_stdout(&args.out),
         Command::SexCheck(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::CompoundHet(args) => output::is_stdout(&args.out),
@@ -222,6 +257,9 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Fields(args) => cmd_fields::run_fields(&args).await,
         Command::Regions(args) => cmd_regions::run_regions(&args).await,
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
+        Command::Ld(args) => cmd_ld::run_ld(&args).await,
+        Command::Pca(args) => cmd_pca::run_pca(&args).await,
+        Command::Ancestry(args) => cmd_ancestry::run_ancestry(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,

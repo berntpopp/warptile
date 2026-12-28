@@ -21,12 +21,13 @@ use crate::analytics_columns::Rows;
 use crate::analytics_dosages::DosageSummary;
 use crate::analytics_gwas::{GwasSite, GwasTraitResult};
 use crate::analytics_linalg::{
-    Collinear, Factor, cholesky, collinear_column, dot, orthogonalise, solve_lower, subtract_mean,
+    Collinear, Factor, cholesky, collinear_column, dot, orthogonalise, solve_lower,
 };
 use crate::analytics_planes::{Plane, Planes, commonest, plane_of};
 use crate::analytics_site_sums::{Reduced, SiteSums, degrees_of_freedom, test_genotype};
 use crate::analytics_sites::SiteGenotypes;
 use crate::analytics_stats::{Slope, StudentT};
+use crate::analytics_table::{Table, centred, dense_columns, is_constant, value};
 
 /// Smallest share of a predictor's or trait's variation that a downdate may leave. Below it,
 /// rounding of the removed part matters and the site is fitted afresh.
@@ -50,13 +51,6 @@ pub struct AdjustedGwas {
     pub sites: Vec<GwasSite>,
     /// Per trait, the covariates left out because all its subjects share one value.
     pub constant_covariates: Vec<Vec<String>>,
-}
-
-/// Phenotype and covariate values of one GWAS; `NaN` marks a missing value.
-struct Table {
-    n_subjects: usize,
-    phenotypes: Vec<Vec<f64>>,
-    covariates: Vec<Vec<f64>>,
 }
 
 /// Regressions of a GWAS with covariates, ready to be applied to sites.
@@ -152,54 +146,17 @@ impl AdjustedModel {
         self.table.phenotypes.len()
     }
 
-    /// One result per trait, in input order.
-    pub(crate) fn regress(&self, site: &SiteGenotypes) -> Vec<GwasTraitResult> {
-        let mut out = vec![GwasTraitResult::default(); self.table.phenotypes.len()];
-        let planes = Planes::of(site, self.table.n_subjects);
+    /// Per site, one result per trait, in input order.
+    pub(crate) fn regress(&self, sites: &[SiteGenotypes]) -> Vec<Vec<GwasTraitResult>> {
+        let mut out =
+            vec![vec![GwasTraitResult::default(); self.table.phenotypes.len()]; sites.len()];
+        let planes = |site| Planes::of(site, self.table.n_subjects);
+        let planes: Vec<Option<Planes<'_>>> = sites.iter().map(planes).collect();
         for design in &self.designs {
-            design.regress(&self.table, site, planes.as_ref(), &mut out);
+            design.regress_sites(&self.table, sites, &planes, &mut out);
         }
         out
     }
-}
-
-fn dense_columns(
-    what: &str,
-    columns: &[Vec<Option<f64>>],
-    n_subjects: usize,
-) -> Result<Vec<Vec<f64>>, CoreError> {
-    let dense = |(i, column): (usize, &Vec<Option<f64>>)| {
-        if column.len() != n_subjects {
-            return Err(CoreError::Codec(format!(
-                "{what} {i} length {} does not match live subject count {n_subjects}",
-                column.len()
-            )));
-        }
-        if let Some(bad) = column.iter().flatten().find(|v| !v.is_finite()) {
-            return Err(CoreError::Codec(format!(
-                "non-finite value {bad} in {what} {i}"
-            )));
-        }
-        Ok(column.iter().map(|v| v.unwrap_or(f64::NAN)).collect())
-    };
-    columns.iter().enumerate().map(dense).collect()
-}
-
-fn value(column: &[f64], subject: usize) -> f64 {
-    column.get(subject).copied().unwrap_or(f64::NAN)
-}
-
-fn is_constant(column: &[f64], members: &[usize]) -> bool {
-    let mut values = members.iter().map(|&s| value(column, s));
-    let first = values.next();
-    values.all(|v| Some(v) == first)
-}
-
-/// Values of `members`, shifted to mean zero.
-fn centred(column: &[f64], members: &[usize]) -> Vec<f64> {
-    let mut out: Vec<f64> = members.iter().map(|&s| value(column, s)).collect();
-    subtract_mean(&mut out);
-    out
 }
 
 /// The analysed subjects of some traits, with an orthonormal basis of `[1, covariates]`.
@@ -224,6 +181,14 @@ struct Design {
     residual_squares: Vec<f64>,
     /// Sums of the residuals and of the raw phenotypes.
     raw_sums: Vec<f64>,
+}
+
+/// The analysed subjects with a genotype.
+struct Counts {
+    /// Those with 0, 1 and 2 copies.
+    by_copies: [u64; 3],
+    /// The dosage that most of them have.
+    common: f64,
 }
 
 impl Design {
@@ -334,11 +299,53 @@ impl Design {
             .split_at_checked(self.rank)
     }
 
+    fn regress_sites(
+        &self,
+        table: &Table,
+        sites: &[SiteGenotypes],
+        planes: &[Option<Planes<'_>>],
+        out: &mut [Vec<GwasTraitResult>],
+    ) {
+        let counts = planes.iter().zip(sites);
+        let counts = counts.map(|(planes, site)| Some(self.count(planes.as_ref()?, site)));
+        let counts: Vec<Option<Counts>> = counts.collect();
+        let common = planes.iter().zip(&counts);
+        let common = common.filter_map(|(p, counts)| Some((p.as_ref()?, counts.as_ref()?.common)));
+        let sums = self
+            .rows
+            .weighted_sums(&common.collect::<Vec<_>>(), &self.mask);
+        let mut sums = sums.into_iter();
+        for ((site, counts), out) in sites.iter().zip(counts).zip(out) {
+            let found = counts.and_then(|counts| Some((sums.next()?, counts)));
+            self.regress(table, site, found, out);
+        }
+    }
+
+    fn count(&self, planes: &Planes<'_>, site: &SiteGenotypes) -> Counts {
+        let is_member = |s: &&u32| {
+            let included = usize::try_from(**s).ok().and_then(|s| self.included.get(s));
+            included.is_some_and(|included| *included)
+        };
+        let removed = site.missing.iter().chain(&site.absent);
+        let n = self
+            .members
+            .len()
+            .saturating_sub(removed.filter(is_member).count());
+        let [one, two] = planes.carriers(&self.mask);
+        let zero = u64::try_from(n).unwrap_or(u64::MAX);
+        let zero = zero.saturating_sub(one).saturating_sub(two);
+        Counts {
+            by_copies: [zero, one, two],
+            common: commonest(zero, one, two),
+        }
+    }
+
+    /// `found` are the counts and sums of a site with planes.
     fn regress(
         &self,
         table: &Table,
         site: &SiteGenotypes,
-        planes: Option<&Planes>,
+        found: Option<(Vec<[f64; 8]>, Counts)>,
         out: &mut [GwasTraitResult],
     ) {
         let row = |s: u32| self.row(usize::try_from(s).ok()?);
@@ -351,12 +358,11 @@ impl Design {
         let n = self.members.len().saturating_sub(removed.len());
         let as_count = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
         let (mut common, mut ac) = (0.0, 0_u64);
-        let mut sums = if let Some(planes) = planes {
-            let [one, two] = planes.carriers(&self.mask);
-            let zero = as_count(n).saturating_sub(one).saturating_sub(two);
-            common = commonest(zero, one, two);
+        let mut sums = if let Some((values, counts)) = found {
+            let [_, one, two] = counts.by_copies;
+            common = counts.common;
             ac = two.saturating_mul(2).saturating_add(one);
-            self.sums_of_planes(planes, n, [zero, one, two], common)
+            self.sums_of_planes(&values, n, &counts)
         } else {
             for &(_, dosage) in site.carriers.iter().filter(|c| row(c.0).is_some()) {
                 ac = ac.saturating_add(dosage.into());
@@ -402,10 +408,7 @@ impl Design {
     /// Projections of the genotype, coded as the difference from the commonest dosage. This leaves
     /// the slope as it is, sums over as few subjects as possible, and avoids cancellation when
     /// nearly everyone carries the allele.
-    ///
-    /// `counts` are the subjects with 0, 1 and 2 copies.
-    fn sums_of_planes(&self, planes: &Planes, n: usize, counts: [u64; 3], common: f64) -> SiteSums {
-        let values = self.rows.weighted_sums(planes, &self.mask, common);
+    fn sums_of_planes(&self, values: &[[f64; 8]], n: usize, counts: &Counts) -> SiteSums {
         let mut values = values.as_flattened().iter().copied();
         let mut sums = SiteSums {
             n,
@@ -414,8 +417,8 @@ impl Design {
             ..SiteSums::default()
         };
         // Whole numbers, so that this is exact.
-        for (count, copies) in counts.into_iter().zip([0.0, 1.0, 2.0]) {
-            let x = copies - common;
+        for (count, copies) in counts.by_copies.into_iter().zip([0.0, 1.0, 2.0]) {
+            let x = copies - counts.common;
             sums.x += u64_to_f64(count) * x;
             sums.xx += u64_to_f64(count) * x * x;
         }
@@ -590,15 +593,18 @@ impl Design {
         ) else {
             return undefined;
         };
-        let mut out = vec![GwasTraitResult::default(); table.phenotypes.len()];
-        let complete = SiteGenotypes {
+        let mut out = [vec![GwasTraitResult::default(); table.phenotypes.len()]];
+        let complete = [SiteGenotypes {
             carriers: site.carriers.clone(),
             planes: site.planes.clone(),
             differences: site.differences.clone(),
             ..SiteGenotypes::default()
-        };
-        let planes = Planes::of(&complete, table.n_subjects);
-        fresh.regress(table, &complete, planes.as_ref(), &mut out);
+        }];
+        let planes = complete
+            .each_ref()
+            .map(|site| Planes::of(site, table.n_subjects));
+        fresh.regress_sites(table, &complete, &planes, &mut out);
+        let [out] = out;
         self.traits
             .iter()
             .map(|&t| {

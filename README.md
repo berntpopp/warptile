@@ -159,7 +159,7 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes; `--force` also restores the speed of region summaries after a `delete` or `replace` |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
 | `prs` | Polygenic scores: per subject and trait, the sum of weight times copies or imputed dosage (`--weights`) |
-| `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
+| `samples` | Tags (cohorts), attributes (case status, batch, quality metrics) and saved groups of samples: add, change, remove or print them |
 | `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
 | `fields` | Show what filters can refer to in this store: fields, values, groups, technologies, region sets |
 | `cleanup` | Delete outdated files, which every change of a store leaves behind; `--dry-run` only shows their number and size. Commands that change a store delete what they made outdated unless another command is reading it, and `compact` deletes all of it, so this is for stores of older versions and after interruptions. In `gs://` stores, files that were current in the last 24 hours stay |
@@ -168,8 +168,8 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `compound-het` | Finds persons with two selected alleles of a gene on different copies of the chromosome. Class `trans` is proven by genotype, parents or phase; `possible` means assumed compound heterozygous: two heterozygous alleles without proof. [Definitions](docs/spec/compound-het.md) |
 | `de-novo` | Finds alleles that children have and their parents do not, for all trios of a pedigree in one pass. The class tells whether a parent has reads of the allele (`possible_mosaic`). [Definitions](docs/spec/de-novo.md) |
-| `roh` | Finds runs of homozygosity of all persons in one pass (`--out`), with their total length for each person (`--totals`). [Method](docs/spec/roh.md) |
-| `upd` | Finds uniparental disomy in trios: isodisomy and heterodisomy with the sites that only one parent explains. [Method](docs/spec/upd.md) |
+| `roh`, `upd` | `roh` finds runs of homozygosity of all persons in one pass (`--out`), with their total length for each person (`--totals`, [method](docs/spec/roh.md)). `upd` finds uniparental disomy in trios: isodisomy and heterodisomy with the sites that only one parent explains ([method](docs/spec/upd.md)) |
+| `ld`, `pca`, `ancestry` | Lists nearly independent alleles (`--indep-pairwise`) or groups those of a `gwas` table (`--clump`) as `plink2` does, and calculates principal components of ancestry or places further people among them. `ancestry` gives the [genetic similarity to labelled reference groups](docs/spec/ancestry.md) |
 | `heteroplasmy` | Shows the fraction of each mitochondrial allele in children beside that in their mothers. [Definitions](docs/spec/heteroplasmy.md) |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
@@ -302,11 +302,11 @@ Commands that report `AN` or hom-ref genotypes, or add data, warn about this. Th
 
 ### What `--bulk-load` does not keep
 
-Use `ingest --bulk-load` for files with many samples: the default import takes far longer and stores much more.
-In every profile it leaves out `INFO`, and of plain hom-ref calls `DP` and the exact `GQ` (a band remains, and
+Use `ingest --bulk-load` for files with many samples in `clinical-dual` and `biobank-dual`: their default import
+takes far longer and stores much more. `locus-bcf` and `locus-gt` import more than 16 samples at once anyway. In
+every profile it leaves out `INFO`, and of plain hom-ref calls `DP` and the exact `GQ` (a band remains, and
 `AD` if 2 or more reads show the allele). Of calls with an allele, `clinical-dual` keeps `GT`, `GQ`, `DP`, `AD`,
-`PL`, phase sets and `VAF`, but no other fields, such as `SB`, `FT` or a caller's own. The default import into
-`clinical-dual` keeps all of them.
+`PL`, phase sets and `VAF`, but not `SB`, `FT` or others. The default import into it keeps them all.
 
 ### Erasing a subject (`delete --shred-subject`)
 
@@ -422,7 +422,7 @@ With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as
 - `FIRTH_APPROX` keeps the covariate effects fixed, for traits with fewer than 10 cases or controls per
   predictor and p-values of at least 0.1 in 1,000 or more samples. `Z` is then usually within 0.05 of the exact test,
   up to 0.8 with few cases and very rare alleles. `--exact-firth` turns it off (6 times the CPU time). `FIRTH` is always
-  exact, unless `--fast-firth` saves up to a quarter of the time for alleles with few carriers (`Z` 9.03 for 9.00 at worst).
+  exact, unless `--fast-firth` saves less than a fifth of the time for alleles with few carriers (`Z` 9.03 for 9.00 at worst).
 - `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
   penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
 - For cases and controls the table has the subjects with and without a genotype, `AC` and `AN`. A small `P_MISSING`
@@ -444,17 +444,17 @@ warptile gwas --store "$STORE" --traits status --case-control --samples 'sex == 
   --genotypes 'gq >= 20 and dp >= 10 and (hom or 0.25 <= ab <= 0.75)' --max-p 1e-5 --out hits.tsv
 ```
 
-- `--samples` leaves out people without the attribute, and the status tells how many. `tested` is who is left.
+- `--samples` leaves out people without the attribute, and the status tells how many. All commands take it alike.
 - `--genotypes` makes a call missing, never `0/0`, for each allele that fails; `gq` and `dp` rule out all its alleles.
   It asks calls with an alternate allele only and `--min-gq` the others, so give both; `--min-depth` is for all.
-- `--max-p` writes fewer lines; the status has the number of all tests and their inflation (`lambda_gc`).
+- `--max-p` writes fewer lines; the status has the number of all tests and `lambda_gc`.
 
 ### Relatives (`relatedness`)
 
 ```bash
 warptile relatedness --store "$STORE" --out related.tsv --unrelated keep.txt --pedigree family.ped
 warptile gwas --store "$STORE" --phenotypes traits.tsv --related related.tsv --out gwas.tsv   # keeps everybody
-warptile gwas --store "$STORE" --phenotypes traits.tsv --keep keep.txt --out gwas.tsv         # one per family
+warptile pca --store "$STORE" --keep keep.txt --out pcs.tsv     # ancestry, for --covariates; relatives are projected
 ```
 
 `relatedness` calculates the kinship of all pairs with the robust KING estimator. The counts and the
@@ -462,9 +462,8 @@ kinship equal `plink2 --make-king-table` on the same positions. These are positi
 alternative allele, `--min-maf` 0.01 and `--min-call-rate` 0.95, thinned evenly to 500,000.
 
 - `RELATION` is `duplicate` (or identical twin), `parent_child`, `siblings`, `second_degree` or `third_degree`.
-  A warning says if there are too few data to tell distant relatives from unrelated people.
-- `--unrelated` writes a large set of samples of which no two are related.
-- `--pedigree` lists the pairs whose stated relationship differs. This finds swapped samples.
+  With raw calls add `--min-gq 20`, else errors make `parent_child` look like `siblings`. A warning tells of too few data.
+- `--unrelated` writes many samples of which no two are related. `--pedigree` lists pairs that differ from it (swaps).
 
 With `--related`, `gwas` and `gene-test` fit a mixed model per trait: relatives share a polygenic effect
 in proportion to their kinship. The status has its share of the variance (`polygenic_share`).
@@ -474,7 +473,8 @@ in proportion to their kinship. The status has its share of the variance (`polyg
   regression as without relatives. The model is known to underestimate `polygenic_share` for such traits,
   which are often better served by `--keep` if a family has several cases.
 - Missing genotypes count as the mean dosage.
-- Only the listed pairs are related, best those with a kinship above 0.0442. Add principal components for ancestry.
+- Only the listed pairs are related, best those with a kinship above 0.0442. Add ancestry with `--covariates pcs.tsv`
+  from `pca`: ten components of the common alleles that `ld` would list ([method](docs/spec/pca-loadings-v1.md)).
 
 `gwas --loco` also accounts for a prediction of the trait from common alleles of all other autosomes, by ridge
 regression as in REGENIE. Many small effects then inflate the test less and hide fewer alleles. It needs data of the
@@ -503,7 +503,7 @@ The estimate never uses the stated sex. It combines, outside the pseudoautosomal
 - `KARYOTYPE` is `NA` if the depth is between two numbers of copies, as in a mosaic, or if the evidence
   does not decide. `SEX` is `unclear` if one chrX and no chrY show in genotypes only, or if a man's
   single chrX is heterozygous, which points to DNA of two people.
-- A man who lost chrY in all sequenced cells looks like `X0`.
+- A man who lost chrY in all sequenced cells looks like `X0`. One copy needs data from about 15 Mb of chrX or more.
 - `X_HAPLOID` is the part of the genotypes on chrX that the variant caller wrote with one copy. It did
   so because it was told or assumed the sex, so these are not taken as evidence of a man.
 
@@ -511,15 +511,15 @@ The estimate never uses the stated sex. It combines, outside the pseudoautosomal
 
 ```bash
 warptile samples --store "$STORE" --input samples.tsv     # sample  status  batch  kit  mean_depth ...
-warptile gwas --store "$STORE" --traits status --case-control --covar-names sex,batch,mean_depth --out gwas.tsv
+warptile samples --store "$STORE" --add-tag ukb --set batch=7 --samples @ids.txt
+warptile samples --store "$STORE" --save-group 'eur_cases=ancestry == EUR and status == 2'
+warptile samples --store "$STORE" --add-tag freeze1 --samples 'eur_cases and ukb'     # now a fixed list
 ```
 
-- Columns are free and optional. Adding a table changes the listed samples and columns only.
-- `sex` comes from the karyotype given at ingest: 1 for `XY`, 2 for `XX`.
-- A category with only cases or only controls is an error that names it: there is nothing to compare
-  within such a batch, and no covariate repairs that.
-- The table is kept in `warptile_meta/samples/` with the sample names (`docs/spec/sample-table-v2.md`),
-  is **not encrypted**, and is erased with the subject.
+- Columns are free; `sex` is the karyotype given at ingest. A category with only cases or controls is an error.
+- A **tag** is a fixed list of persons, a **saved group** a condition that follows the data. Both are groups in all
+  filters (`af(ukb) < 0.01`). `ingest` and `replace` also take `--tag`, `--set` and `--sample-info TABLE`.
+- The table (`docs/spec/sample-table-v2.md`) is **not encrypted** (no diagnoses in tag names!), and is erased with the subject.
 
 ### Coverage and capture kits (`coverage`, optional)
 
@@ -572,12 +572,12 @@ warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --cov
 - Needs an annotation (`annotate --input`) but no annotated or multi-sample VCF. A mask names the
   effects to test together: terms separated by `,` are alternatives, `+` joins conditions. Quote masks
   with `>`. The default is `high=HIGH` and `high_moderate=HIGH,MODERATE`. `--mask-where 'NAME=EXPR'` takes a filter.
-- `--regions FILE` tests the regions of a `BED` file, by the names in its fourth column, instead of genes.
-- An effect counts only for the gene it is about. An allele without a score does not pass a limit on
-  it; an allele without a population frequency counts as rare.
+- `--regions FILE` tests the regions of a `BED` file. `--set-list`, `--anno-file` and `--mask-def` read the files of REGENIE.
+- An effect counts only for its gene. Without a score an allele fails a limit; without a population frequency it is rare.
+- `--loco` accounts for the other chromosomes as in `gwas`. `--gene-p` adds SBAT and `P_GENE`, the `GENE_P` of REGENIE.
 - `P_BURDEN` tests the largest dosage over the alleles, with `BETA` and `SE`. `P_SKAT` allows effects in
   both directions and `P_ACATV` finds a few strong alleles among many; both weight alleles by frequency
-  (`--weights`). `P` combines the three, and the line `ALL` combines the masks and limits of a gene.
+  (`--weights`), as does SKAT-O (`--skat-o`). `P` combines the three, and the line `ALL` combines the masks and limits of a gene.
   Alleles with up to 10 copies are first collapsed into one, as in REGENIE.
 - Alleles with a genotype in less than 90% of the cases or of the controls are left out
   (`--min-call-rate`, column `LOW_CALL_RATE`), because such differences look like association.
@@ -644,6 +644,6 @@ shred must take effect immediately.
 ## Binary Format Specifications
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md) and [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
-- [Cleanup of Outdated Files](docs/spec/cleanup-v1.md) and [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
+- [Independent Alleles and Clumping](docs/spec/ld-pruning.md), [PCA Loadings](docs/spec/pca-loadings-v1.md), [Cleanup of Outdated Files](docs/spec/cleanup-v1.md) and [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md), [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md) and [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), [Packed Objects](docs/spec/packed-objects-v1.md), and the [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)

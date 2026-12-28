@@ -5,10 +5,11 @@
 //! are made to be shared.
 
 use std::any::TypeId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
@@ -43,6 +44,33 @@ const OUTPUTS: [&str; 7] = [
 const PATH_KEYS: [&str; 6] = ["out", "output", "store", "input", "path", "refresh_with"];
 /// Files of a `pgen` export, which is given as a prefix.
 const PGEN: [&str; 3] = ["pgen", "pvar", "psam"];
+
+/// Groups and `--samples` that the command used, if a record is wanted. A process runs one command.
+static USED: Mutex<Option<BTreeMap<&'static str, Map<String, Value>>>> = Mutex::new(None);
+
+/// Whether the command writes a record.
+pub fn is_wanted() -> bool {
+    persons_used().is_some()
+}
+
+fn persons_used() -> MutexGuard<'static, Option<BTreeMap<&'static str, Map<String, Value>>>> {
+    USED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Notes for the record who the persons of `name` are, which is a part of `section`.
+pub fn note(section: &'static str, name: &str, what: Value) {
+    if let Some(used) = persons_used().as_mut() {
+        used.entry(section)
+            .or_default()
+            .insert(name.to_owned(), what);
+    }
+}
+
+/// `@FILE` without the directory, or the text itself.
+pub fn without_directory(text: &str) -> String {
+    let file = text.strip_prefix('@').map(|path| name_of(Path::new(path)));
+    file.map_or_else(|| text.to_owned(), |name| format!("@{name}"))
+}
 
 /// A run whose record is written at its end.
 pub struct RunRecord {
@@ -101,6 +129,7 @@ impl RunRecord {
             inputs: Vec::new(),
             outputs: Vec::new(),
         };
+        *persons_used() = Some(BTreeMap::new());
         let Some((name, matches)) = matches.subcommand() else {
             return Ok(out);
         };
@@ -127,6 +156,12 @@ impl RunRecord {
                         text = format!("{}={}", file.name, name_of(&file.path));
                         out.inputs.extend(describe(&file.path)?);
                     }
+                    if id == "samples" {
+                        if let Some(file) = text.strip_prefix('@') {
+                            out.inputs.extend(describe(Path::new(file))?);
+                        }
+                        text = without_directory(&text);
+                    }
                     shown.push(text);
                     continue;
                 }
@@ -144,11 +179,8 @@ impl RunRecord {
         Ok(out)
     }
 
-    /// Writes the record of a run that succeeded with `status`.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] if an output file cannot be read or the record not written.
-    pub fn finish(self, status: &Value) -> Result<(), CoreError> {
+    /// The output files. A prefix stands for the files of PLINK 2.
+    fn describe_outputs(&self) -> Result<Vec<Value>, CoreError> {
         let mut outputs = Vec::new();
         for path in self.outputs.iter().filter(|p| !is_stdout(p)) {
             let found = describe(path)?;
@@ -161,6 +193,15 @@ impl RunRecord {
             }
             outputs.extend(found);
         }
+        Ok(outputs)
+    }
+
+    /// Writes the record of a run that succeeded with `status`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if an output file cannot be read or the record not written.
+    pub fn finish(self, status: &Value) -> Result<(), CoreError> {
+        let outputs = self.describe_outputs()?;
         let mut used = BTreeSet::new();
         let mut files = Vec::new();
         let mut add = |list: Vec<Value>| {
@@ -186,6 +227,13 @@ impl RunRecord {
             "@id": "#status", "@type": "PropertyValue", "name": "status",
             "value": without_paths(status).to_string(),
         }));
+        if let Some(used) = persons_used().as_ref().filter(|used| !used.is_empty()) {
+            results.push(json!({ "@id": "#persons" }));
+            files.push(json!({
+                "@id": "#persons", "@type": "PropertyValue", "name": "persons",
+                "value": json!(used).to_string(),
+            }));
+        }
         let version = env!("CARGO_PKG_VERSION");
         let ended = SystemTime::now();
         let mut graph = vec![

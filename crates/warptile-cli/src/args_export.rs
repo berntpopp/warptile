@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 
 use crate::args::{ConsequenceArg, StoreAccessArgs};
-use crate::args_filter::FilterArgs;
+use crate::args_filter::{FilterArgs, USES_GROUPS};
 
 /// Arguments for `warptile export`.
 #[derive(Debug, Args)]
@@ -37,9 +37,10 @@ pub struct ExportArgs {
     /// `chr:pos`, or `chr:start-end` (1-based, inclusive, as in `bcftools -r`).
     #[arg(long, value_delimiter = ',', conflicts_with = "callset_id")]
     pub regions: Vec<String>,
-    /// Restrict a cohort export to these comma-separated sample names, in this order. Counts are
-    /// computed over the selected samples.
-    #[arg(long, value_delimiter = ',', conflicts_with = "callset_id")]
+    /// Restrict a cohort export to these samples: names between commas, in this order, a tag or group,
+    /// `@FILE` with a name per line, or a condition on the sample table such as 'ukb and age >= 60'.
+    /// Counts are computed over the selected samples.
+    #[arg(long, value_name = "LIST|EXPR|@FILE", conflicts_with = "callset_id", group = USES_GROUPS)]
     pub samples: Vec<String>,
     /// Which alleles to export. The expression sees all samples of the store, whatever `--samples`
     /// says.

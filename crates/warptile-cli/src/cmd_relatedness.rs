@@ -18,6 +18,7 @@ use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
 use crate::output::OutputFile;
 use crate::pedigree::{groups, stated_kinship, unlinked};
+use crate::selection::chosen_samples;
 use crate::store_meta::StoreMeta;
 
 /// Smallest kinship of each degree of relatives, from identical genomes on.
@@ -70,6 +71,10 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
         min_kinship: args.min_kinship,
     };
     let mut plan = engine.kinship_plan(options, args.modality.map(ModalitySlot::from))?;
+    if let Some(chosen) = chosen_samples(&args.samples, &args.group, &engine, &mut meta)? {
+        plan.keep_only(&chosen)?;
+    }
+    plan.restrict(region);
     if let Some(depth) = args.min_depth {
         let subjects = plan.subjects().iter().copied();
         let filter = depth_filter(&meta, depth, subjects)?;
@@ -87,7 +92,7 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
     if let Some(pedigree) = &pedigree {
         plan.always_return(pedigree.keys().copied().collect());
     }
-    let kinship = engine.kinship(&plan, region)?;
+    let kinship = engine.kinship(&plan)?;
     if kinship.sites == 0 {
         return Err(CoreError::Codec(
             "no position on an autosome passes --min-maf and --min-call-rate".to_owned(),

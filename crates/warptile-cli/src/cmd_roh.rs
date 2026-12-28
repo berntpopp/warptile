@@ -14,7 +14,7 @@ use crate::cmd_coverage::depth_filter;
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, write_file};
 use crate::count_basis::{state_basis, warn_about_basis};
-use crate::selection::{SelectedAlleles, Selection, named_samples};
+use crate::selection::{SelectedAlleles, Selection, chosen_samples};
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_read;
 
@@ -42,12 +42,8 @@ pub async fn run_roh(args: &RohArgs) -> Result<Value, CoreError> {
             live.len()
         );
     }
-    let subjects = if args.samples.is_empty() {
-        live
-    } else {
-        let wanted = named_samples(&args.samples, &args.filter, &engine, &mut meta)?;
-        wanted.into_iter().flatten().collect()
-    };
+    let chosen = chosen_samples(&args.samples, &args.filter.group, &engine, &mut meta)?;
+    let subjects = chosen.unwrap_or(live);
     let depth = args
         .min_depth
         .map(|depth| depth_filter(&meta, depth, subjects.iter().copied()));

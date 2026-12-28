@@ -75,6 +75,11 @@ impl SampleFilter {
         condition(&mut checker, &expr).map(Self)
     }
 
+    /// Whether a sample is in a group.
+    pub const fn of_members(group: Group) -> Self {
+        Self(Condition::Group(group))
+    }
+
     /// Truth for a sample with these values of its attributes, and this membership of other groups.
     pub fn outcome<'v>(
         &self,

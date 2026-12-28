@@ -17,7 +17,7 @@ is listed if one of the two has at least `--min-fraction` (0.01) of it, whatever
 
 The fraction is `HF` of the file, else `VAF`, else `AD / DP`. The store keeps it in one byte on a logarithmic
 scale from 0.01 % to 100 %, in steps of 3.7 % of the value: 0.5 can be shown as 0.5021. Where the store has the
-reads and they agree, their exact quotient is shown.
+reads and they agree, their exact quotient is shown and compared with `--min-fraction`.
 
 All profiles keep fractions, but `locus-gt` only for genotypes that have the allele. The command then warns, as a
 small fraction in the mother is `NA`, or not listed at all.

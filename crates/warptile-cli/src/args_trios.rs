@@ -14,9 +14,9 @@ pub struct TrioArgs {
     /// from the columns `father` and `mother` of the sample table, see `warptile samples`.
     #[arg(long, value_name = "FILE")]
     pub pedigree: Option<PathBuf>,
-    /// Look only at these children: samples, or the groups `cases`, `controls` and those of
-    /// `--group`. Parents need not be named.
-    #[arg(long, value_name = "NAME", value_delimiter = ',', group = USES_GROUPS)]
+    /// Look only at these children: samples or groups between commas, `@FILE` with a sample per line,
+    /// or a condition on the sample table such as 'ukb and not withdrawn'. Parents need not be named.
+    #[arg(long, value_name = "LIST|EXPR|@FILE", group = USES_GROUPS)]
     pub samples: Vec<String>,
 }
 

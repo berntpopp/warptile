@@ -13,6 +13,10 @@ const X_HET_RATIO: [f64; 2] = [0.1, 0.4];
 const COHORT: usize = 20;
 /// Genotypes needed for a statement.
 const FEW_GENOTYPES: u32 = 100;
+/// Parts of chrX of 5 Mb over which they must spread to show a single copy, see
+/// [`SexGenotypes::x_parts`]. In one region, both copies of a woman are often the same: of the 1,604 women
+/// of the 1000 Genomes Project, 11 % look like men by 250 kb, and 0.6 % by 6 Mb.
+const FEW_X_PARTS: f64 = 3.0;
 const FEW_Y_SITES: u32 = 20;
 /// Depth of chrX per depth of the autosomes, up to and from which there are so many copies.
 const X_DEPTH: [(f64, f64, u8); 3] = [(0.35, 0.58, 1), (0.8, 1.2, 2), (1.35, 1.7, 3)];
@@ -84,11 +88,12 @@ impl RelativeDepth {
     /// The calls of variants have an exact depth, but those on chrY of somebody without one are
     /// errors. The blocks of a gVCF cover chrY, but have only their lowest depth, which is too low
     /// by an amount that depends on their length.
-    fn of_genotypes(CalledDepth { blocks, variants }: &CalledDepth) -> Option<Self> {
-        let [autosomes, x, y] = variants;
+    fn of_genotypes(called: &CalledDepth) -> Option<Self> {
+        let blocks = &called.blocks;
+        let [autosomes, x] = &called.variants;
         let autosomes = autosomes.median(FEW_CALLS).filter(|d| *d > 0.0)?;
         let x = x.median(FEW_CALLS)? / autosomes;
-        let y = y.median(FEW_CALLS).map(|y| y / autosomes);
+        let y = called.y_median(FEW_CALLS).map(|y| y / autosomes);
         let has_blocks = blocks.x.bases >= FEW_BASES;
         Some(Self {
             source: if has_blocks { "gvcf" } else { "variants" },
@@ -156,6 +161,11 @@ pub struct Estimate {
 impl Cohort {
     /// Whether the genotypes on chrX show a single copy.
     fn one_x(&self, genotypes: &SexGenotypes) -> Option<bool> {
+        let one = self.looks_like_one_x(genotypes)?;
+        (!one || genotypes.x_parts >= FEW_X_PARTS).then_some(one)
+    }
+
+    fn looks_like_one_x(&self, genotypes: &SexGenotypes) -> Option<bool> {
         if genotypes.x_called < FEW_GENOTYPES {
             return None;
         }
@@ -164,6 +174,11 @@ impl Cohort {
         }
         let ratio = het_ratio(genotypes)?;
         beyond(ratio, X_HET_RATIO).map(|two| !two)
+    }
+
+    /// Whether the genotypes on chrX would show a single copy if they were not all in one region.
+    pub fn is_one_region_of_x(&self, genotypes: &SexGenotypes) -> bool {
+        self.looks_like_one_x(genotypes) == Some(true) && genotypes.x_parts < FEW_X_PARTS
     }
 
     /// Whether the genotypes on chrY show a copy. They cannot if nobody has most of them, as after
@@ -202,6 +217,17 @@ impl Cohort {
         };
         // Genotypes with one copy tell only what the caller of the variants assumed.
         let assumed = genotypes.x_haploid >= genotypes.x_called.div_ceil(2);
+        // Without data of chrY, a woman who lost one chrX in many cells, as in cell lines, and a man with
+        // two (XXY) show in genotypes that do not fit the depth.
+        let is_mixed = genotypes.x_called >= FEW_GENOTYPES
+            && match x_by_depth {
+                Some(1) => self.looks_like_one_x(genotypes).is_none(),
+                Some(_) => one_x == Some(true) || assumed,
+                None => false,
+            };
+        if has_y.is_none() && is_mixed {
+            return unclear(Sex::Unclear);
+        }
         if assumed && has_y.is_none() && x_by_depth.is_none() {
             return unclear(Sex::Unclear);
         }
@@ -259,6 +285,7 @@ mod tests {
             x_hom_alt: 200,
             x_haploid: 0,
             x_expected_hom,
+            x_parts: 30.0,
             y_called,
         }
     }
@@ -287,6 +314,46 @@ mod tests {
     fn one_x_without_y_needs_depth() {
         let found = cohort(50, (0.0, 1.0)).estimate(&genotypes(0, 700.0, 0), None);
         assert_eq!((found.sex, found.karyotype), (Sex::Unclear, None));
+    }
+
+    #[test]
+    fn a_single_region_of_x_does_not_make_women_men() {
+        let cohort = cohort(50, (0.0, 0.0));
+        let mut same = genotypes(0, 700.0, 0);
+        assert_eq!(cohort.estimate(&same, None).sex, Sex::Male);
+        same.x_parts = 1.4;
+        assert_eq!(cohort.estimate(&same, None).sex, Sex::Unclear);
+        assert!(cohort.is_one_region_of_x(&same));
+        // Two different copies are two wherever they are.
+        let mut differ = genotypes(300, 700.0, 0);
+        differ.x_parts = 1.0;
+        assert_eq!(cohort.estimate(&differ, None).sex, Sex::Female);
+        assert!(!cohort.is_one_region_of_x(&differ));
+    }
+
+    #[test]
+    fn genotypes_that_do_not_fit_the_depth_need_chr_y() {
+        // As in the calls of the 1000 Genomes Project: HG00361, a woman whose cells lost one chrX (F 0.5 and
+        // half of the depth), and HG01683, a man with two (F 1 and the depth of two).
+        let cohort = cohort(50, (0.0, 0.0));
+        let depth = |x, y_reads| RelativeDepth {
+            source: "variants",
+            x: Some(x),
+            y: None,
+            y_reads,
+            whole_x: false,
+        };
+        let (lost, two) = (genotypes(150, 700.0, 0), genotypes(0, 700.0, 0));
+        let sex = |of, depth| cohort.estimate(of, Some(&depth)).sex;
+        assert_eq!(sex(&lost, depth(0.55, None)), Sex::Unclear);
+        assert_eq!(sex(&two, depth(1.0, None)), Sex::Unclear);
+        let found = cohort.estimate(&two, Some(&depth(1.0, Some(0.06))));
+        assert_eq!((found.sex, found.karyotype), (Sex::Male, Some("XXY")));
+        assert_eq!(sex(&two, depth(0.5, None)), Sex::Male);
+        assert_eq!(
+            sex(&genotypes(300, 700.0, 0), depth(1.0, None)),
+            Sex::Female
+        );
     }
 
     #[test]

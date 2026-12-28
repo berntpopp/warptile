@@ -14,7 +14,7 @@ use warptile_io::{CohortVariantSite, ContigRegistry};
 
 use crate::annotation_layer::{AnnotationLayer, LayerHeader, LayerWindow};
 use crate::output::OutputFile;
-use crate::selection::{Scope, Selection, WindowInput};
+use crate::selection::{ChosenCounts, Scope, Selection, WindowInput};
 use crate::store_meta::StoreMeta;
 use crate::store_sites::SiteBlock;
 
@@ -97,7 +97,8 @@ pub struct SummaryRegion {
 /// allele to `out_path`, in the order of the regions and by position.
 ///
 /// Columns of the annotation `layer` follow if there is one. With a `selection`, only the alleles for
-/// which it holds are summarized, with only those of their genes for which it does.
+/// which it holds are summarized, with only those of their genes for which it does. The counts are those
+/// of all samples or of `chosen`; what a filter counts does not depend on `chosen`.
 ///
 /// `HWE_MID_P` and `INBREEDING_F` are `NA` when no subject qualifies for the test.
 ///
@@ -110,6 +111,7 @@ pub fn summarize_regions(
     out_path: Option<&Path>,
     mut layer: Option<AnnotationLayer>,
     selection: Option<&Selection>,
+    chosen: Option<&ChosenCounts>,
 ) -> Result<SummaryTotals, CoreError> {
     let mut output = out_path
         .map(|path| Ok::<_, CoreError>((path, OutputFile::create(path)?)))
@@ -168,10 +170,10 @@ pub fn summarize_regions(
                     let mut table = Table::new(out_path.map(|_| chrom.as_str()));
                     table.annotation = header.map(|header| (header, known));
                     let sites = sites.window(window)?;
-                    let Some(selection) = selection else {
+                    if selection.is_none() && chosen.is_none() {
                         table.add_window(engine, region, window, &sites)?;
                         return Ok(table);
-                    };
+                    }
                     let input = WindowInput {
                         window,
                         class: region.class,
@@ -179,7 +181,7 @@ pub fn summarize_regions(
                         sites: &sites,
                         annotation: known,
                     };
-                    table.add_selected(engine, selection, &contigs, &input)?;
+                    table.add_selected(engine, (selection, chosen), &contigs, &input)?;
                     Ok(table)
                 })
                 .collect::<Result<_, CoreError>>()?;
@@ -289,45 +291,60 @@ impl<'a> Table<'a> {
         Ok(())
     }
 
-    /// Adds the alleles of a window for which a filter holds.
+    /// Adds the alleles of a window for which a filter holds, or all of them without one, with the
+    /// counts of the chosen samples.
     fn add_selected(
         &mut self,
         engine: &WarptileEngine,
-        selection: &Selection,
+        (selection, chosen): (Option<&Selection>, Option<&ChosenCounts>),
         contigs: &ContigRegistry,
         input: &WindowInput<'_>,
     ) -> Result<(), CoreError> {
-        let found = selection.select(engine, contigs, input)?;
-        self.totals.unknown += u64::try_from(found.unknown.len()).unwrap_or(u64::MAX);
-        if found.selected.is_empty() {
-            let unreadable = found.counts.is_some_and(|c| c.unreadable_summary);
+        let labels = input.sites.labels()?;
+        // Sites with the entries of their annotation to write if not all.
+        let mut sites: Vec<(usize, Option<Vec<usize>>)> = Vec::new();
+        let mut counts = None;
+        if let Some(selection) = selection {
+            let found = selection.select(engine, contigs, input)?;
+            self.totals.unknown += u64::try_from(found.unknown.len()).unwrap_or(u64::MAX);
+            let selected = found.selected.into_iter();
+            sites.extend(selected.map(|s| (s.site, Some(s.entries))));
+            counts = found.counts;
+        } else {
+            let here = labels.iter().zip(0..);
+            let here = here.filter(|(label, _)| input.range.contains(&label.pos_0based));
+            sites.extend(here.map(|(_, index)| (index, None)));
+        }
+        let unreadable = counts.as_ref().is_some_and(|c| c.unreadable_summary);
+        if sites.is_empty() {
             self.totals.unreadable_summaries += u64::from(unreadable);
             return Ok(());
         }
-        let counts = match found.counts {
-            Some(counts) => counts,
-            None => input.counts(engine)?,
+        let counts = match (chosen, counts) {
+            (Some(chosen), _) => {
+                self.totals.unreadable_summaries += u64::from(unreadable);
+                chosen.of_window(engine, input, sites.iter().map(|(index, _)| *index))?
+            }
+            (None, Some(counts)) => counts,
+            (None, None) => input.counts(engine)?,
         };
         self.totals.unreadable_summaries += u64::from(counts.unreadable_summary);
         let annotated = input.annotation.map(|a| a.locate(input.sites));
         let annotated = annotated.transpose()?.unwrap_or_default();
-        let labels = input.sites.labels()?;
-        for selected in found.selected {
-            let (Some(site), Some(row)) = (labels.get(selected.site), counts.get(selected.site))
-            else {
+        for (index, entries) in sites {
+            let (Some(site), Some(row)) = (labels.get(index), counts.get(index)) else {
                 self.totals.unresolved += 1;
                 continue;
             };
             self.totals.add_row(row);
             let alleles = [site.ref_bases, site.alt_bases];
-            let annotated = annotated.get(selected.site).copied().flatten();
-            let entries = Some(selected.entries.as_slice());
+            let annotated = annotated.get(index).copied().flatten();
             self.push_line(
                 site.pos_0based,
                 alleles,
                 &count_columns(row),
                 annotated,
-                entries,
+                entries.as_deref(),
             );
         }
         Ok(())

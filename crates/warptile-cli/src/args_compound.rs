@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Args;
 
 use crate::args::StoreAccessArgs;
-use crate::args_filter::FilterArgs;
+use crate::args_filter::{FilterArgs, USES_GROUPS};
 
 /// Arguments for `warptile compound-het` (persons without an intact copy of a gene).
 #[derive(Debug, Args)]
@@ -24,9 +24,9 @@ pub struct CompoundHetArgs {
     /// from the columns `father` and `mother` of the sample table, see `warptile samples`.
     #[arg(long, value_name = "FILE")]
     pub pedigree: Option<PathBuf>,
-    /// Look only for these persons: samples, or the groups `cases`, `controls` and those of
-    /// `--group`. Parents need not be named.
-    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    /// Look only for these persons: samples or groups between commas, `@FILE` with a sample per line,
+    /// or a condition on the sample table such as 'ukb and not withdrawn'. Parents need not be named.
+    #[arg(long, value_name = "LIST|EXPR|@FILE", group = USES_GROUPS)]
     pub samples: Vec<String>,
     /// Treat genotypes with a lower quality as missing, also those without the allele in parents.
     /// Callers can write `0/0` where no read covers the site, which would prove a wrong origin.

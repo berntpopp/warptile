@@ -20,7 +20,7 @@ use crate::dosage_use::{self, UsedDosages};
 use crate::gwas_models::Models;
 use crate::gwas_summary::TestSummary;
 use crate::gwas_table::{GwasOutput, Layout, Plans, Results, test_region};
-use crate::selection::{SelectedAlleles, describe_rejected, reject_genotypes};
+use crate::selection::{SelectedAlleles, chosen_samples, describe_rejected, reject_genotypes};
 use crate::store_meta::StoreMeta;
 use crate::traits::Traits;
 
@@ -42,7 +42,12 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     let modality = args.modality.map(Into::into);
     let dosages = UsedDosages::find(&engine, &meta, modality, args.hard_calls)?;
     let source = dosages.source.clone();
-    let output = engine.score_prs_batch_dosages(&weights.specs, modality, options, source)?;
+    let chosen = chosen_samples(&args.samples, &args.group, &engine, &mut meta)?;
+    let mut output = engine.score_prs_batch_dosages(&weights.specs, modality, options, source)?;
+    if let Some(chosen) = chosen {
+        // Only now, so that a score does not depend on who else is chosen.
+        keep_scores(&mut output, &chosen);
+    }
     let mut result = json!({
         "traits": output.trait_names,
         "subjects": output.subjects.len(),
@@ -75,6 +80,19 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     }
     state_basis(&engine, &mut result);
     Ok(finish(result, started, engine.range_fetch_stats()))
+}
+
+/// Leaves the scores of these persons, who are ascending.
+fn keep_scores(output: &mut BatchPrsOutput, chosen: &[GlobalSubjectId]) {
+    let is_chosen = |subject: &GlobalSubjectId| chosen.binary_search(subject).is_ok();
+    let is_left: Vec<bool> = output.subjects.iter().map(is_chosen).collect();
+    let mut left = is_left.iter();
+    output.scores.retain(|_| left.next() == Some(&true));
+    let mut left = is_left.iter();
+    output
+        .missing_genotypes
+        .retain(|_| left.next() == Some(&true));
+    output.subjects.retain(is_chosen);
 }
 
 /// Positions of a contig by name, start and end.
@@ -170,7 +188,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let region = region((&args.contig, args.start, args.end), &meta)?;
     if let Some(text) = &args.traits.genotypes {
         // A prediction uses alleles of all chromosomes, and a condition can name any.
-        let read = if args.loco || !args.condition.is_empty() {
+        let read = if args.loco.loco || !args.condition.is_empty() {
             None
         } else {
             Some(region)
@@ -204,7 +222,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let mut models = Models::new(&engine, args, &traits, modality, filters, firth)?;
     let one;
     let mut by_contig;
-    let mut plans = if args.loco {
+    let mut plans = if args.loco.loco {
         by_contig = |contig| models.plan(Some(contig));
         Plans::ByContig(&mut by_contig)
     } else {

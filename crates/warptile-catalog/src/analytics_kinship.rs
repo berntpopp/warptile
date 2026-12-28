@@ -9,19 +9,16 @@ use std::collections::BTreeSet;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use warptile_core::{
-    ContigPloidyKind, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, VariantClass,
-    WindowId,
-};
+use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
-use crate::analytics::{u64_to_f64, usize_to_f64};
+use crate::analytics::u64_to_f64;
 use crate::analytics_depth::DepthFilter;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_kinship_tile::{Block, Dense, PairCounts, SUBJECTS_PER_BLOCK};
-use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
+use crate::analytics_site_planes::{SiteLimits, SitePlan, SitePlanes};
+use crate::analytics_sites::SubjectIndex;
 use crate::engine::WarptileEngine;
 use crate::ordered::map_in_order;
-use crate::query_window::RegionRequest;
 
 /// Sites whose number is a multiple of a power of two up to this one are kept apart.
 const LEVELS: usize = 24;
@@ -89,17 +86,33 @@ pub struct Kinship {
 
 /// Preparation of [`WarptileEngine::kinship`].
 pub struct KinshipPlan {
-    index: SubjectIndex,
-    modality: Option<ModalitySlot>,
+    sites: SitePlan,
     options: KinshipOptions,
     wanted: BTreeSet<(u32, u32)>,
 }
 
 impl KinshipPlan {
+    /// Uses only the positions of `region`.
+    pub fn restrict(&mut self, region: GwasRegion) {
+        self.sites.restrict(region, None);
+    }
+
     /// Subjects in the order of the results.
     #[must_use]
     pub fn subjects(&self) -> &[GlobalSubjectId] {
-        &self.index.subjects
+        self.sites.subjects()
+    }
+
+    /// Leaves out all subjects but `chosen`, which are ascending. Call this before the other methods.
+    ///
+    /// # Errors
+    /// Returns errors of the subject registry.
+    pub fn keep_only(&mut self, chosen: &[GlobalSubjectId]) -> Result<(), CoreError> {
+        let mut subjects = std::mem::take(&mut self.sites.index.subjects);
+        subjects.retain(|subject| chosen.binary_search(subject).is_ok());
+        self.sites.index = SubjectIndex::new(subjects)?;
+        self.sites.index.accept_planes();
+        Ok(())
     }
 
     /// Returns these pairs, the smaller index first, whatever their kinship is.
@@ -109,7 +122,7 @@ impl KinshipPlan {
 
     /// Treats genotypes without enough reads as missing.
     pub fn require_depth(&mut self, filter: DepthFilter) {
-        self.index.require_depth(filter);
+        self.sites.index.require_depth(filter);
     }
 }
 
@@ -139,64 +152,23 @@ struct Level {
     incomplete: Dense<3>,
 }
 
-impl Site {
-    fn new(site: &SiteGenotypes, subjects: usize, options: &KinshipOptions) -> Option<Self> {
-        // Most alleles are too rare, which their carriers alone show.
-        let without = site.missing.len().saturating_add(site.absent.len());
-        let called = usize_to_f64(subjects.saturating_sub(without));
-        let is_listed = site.planes.iter().all(Vec::is_empty);
-        if is_listed && usize_to_f64(site.carriers.len()) < options.min_maf * called * 0.99 {
-            return None;
-        }
-        let words = subjects.div_ceil(64);
-        let mut planes = vec![0_u64; words.saturating_mul(3)];
-        let (het, others) = planes.split_at_mut(words);
-        let (hom, missing) = others.split_at_mut(words);
-        let mark = |plane: &mut [u64], subject: u32| {
-            let word = usize::try_from(subject >> 6).ok();
-            if let Some(word) = word.and_then(|i| plane.get_mut(i)) {
-                *word |= 1 << (subject & 63);
-            }
-        };
-        for &(subject, dosage) in &site.carriers {
-            mark(if dosage == 1 { &mut *het } else { &mut *hom }, subject);
-        }
-        for (plane, more) in [&mut *het, &mut *hom].into_iter().zip(&site.planes) {
-            for (word, more) in plane.iter_mut().zip(more) {
-                *word |= more;
-            }
-        }
-        // Half of a genotype and `*` say too little about a pair.
-        for list in [&site.missing, &site.absent, &site.haploid, &site.star] {
-            for subject in list {
-                mark(missing, *subject);
-            }
-        }
-        let mut counts = [0_u32; 3];
-        for ((het, hom), missing) in het.iter_mut().zip(hom).zip(missing) {
-            (*het, *hom) = (*het & !*missing, *hom & !*missing);
-            for (count, word) in counts.iter_mut().zip([*het, *hom, *missing]) {
-                *count = count.saturating_add(word.count_ones());
-            }
-        }
-        let [het, hom, missing] = counts.map(f64::from);
-        let called = usize_to_f64(subjects) - missing;
-        let frequency = (0.5 * het + hom) / called;
-        let rarer = frequency.min(1.0 - frequency);
-        let usable = called >= options.min_call_rate * usize_to_f64(subjects)
-            && rarer >= options.min_maf
-            && rarer > 0.0;
-        usable.then(|| Self {
-            expected_ibs0: 2.0 * (frequency * (1.0 - frequency)).powi(2),
-            genotypes: if (het + hom + missing) * DENSE_FROM < usize_to_f64(subjects) {
-                Genotypes::Listed(list(&planes, words))
-            } else if missing > 0.0 {
-                Genotypes::Incomplete(planes)
+impl From<SitePlanes> for Site {
+    fn from(mut site: SitePlanes) -> Self {
+        let words = site.planes.len() / 3;
+        let [_, _, missing] = site.counts;
+        let subjects = f64::from(site.called) + f64::from(missing);
+        let without: f64 = site.counts.map(f64::from).iter().sum();
+        Self {
+            expected_ibs0: 2.0 * (site.frequency * (1.0 - site.frequency)).powi(2),
+            genotypes: if without * DENSE_FROM < subjects {
+                Genotypes::Listed(list(&site.planes, words))
+            } else if missing > 0 {
+                Genotypes::Incomplete(site.planes)
             } else {
-                planes.truncate(words.saturating_mul(2));
-                Genotypes::Complete(planes)
+                site.planes.truncate(words.saturating_mul(2));
+                Genotypes::Complete(site.planes)
             },
-        })
+        }
     }
 }
 
@@ -230,32 +202,30 @@ impl WarptileEngine {
         options: KinshipOptions,
         modality: Option<ModalitySlot>,
     ) -> Result<KinshipPlan, CoreError> {
-        let mut index = SubjectIndex::live(self, modality)?;
-        index.accept_planes();
         Ok(KinshipPlan {
-            index,
-            modality,
+            sites: SitePlan::new(self.live_subjects(modality)?, modality)?,
             options,
             wanted: BTreeSet::new(),
         })
     }
 
-    /// Kinship of all pairs, from the positions of `region` on autosomes that have one alternative
-    /// allele.
+    /// Kinship of all pairs, from the positions on autosomes that have one alternative allele.
     ///
     /// # Errors
     /// Returns `.wtl` storage or decoding errors, and [`CoreError::IntegerOverflow`] for more than
     /// 2^30 subjects.
-    pub fn kinship(&self, plan: &KinshipPlan, region: GwasRegion) -> Result<Kinship, CoreError> {
-        let subjects = plan.index.subjects.len();
+    pub fn kinship(&self, plan: &KinshipPlan) -> Result<Kinship, CoreError> {
+        let subjects = plan.sites.subjects().len();
         if u32::try_from(subjects).map_or(true, |n| n >= 1 << 30) {
             return Err(CoreError::IntegerOverflow {
                 context: "subjects of a kinship matrix (30 bits)",
             });
         }
-        let ctx = self.query_context();
-        let mut windows = self.gwas_windows(region);
-        windows.retain(|w| ctx.manifest.contig_kind(w.contig) == ContigPloidyKind::Autosome);
+        let windows = self.common_windows(&plan.sites);
+        let limits = SiteLimits {
+            min_maf: plan.options.min_maf,
+            min_call_rate: plan.options.min_call_rate,
+        };
         let limit = match plan.options.max_sites {
             0 => usize::MAX,
             limit => limit,
@@ -266,7 +236,12 @@ impl WarptileEngine {
         let mut contigs = BTreeSet::new();
         map_in_order(
             &windows,
-            |&window| Ok((window.contig, self.kinship_sites(plan, region, window)?)),
+            |&window| {
+                let sites = self.common_sites(&plan.sites, window, |site| {
+                    SitePlanes::within(limits, site, subjects).map(Site::from)
+                });
+                Ok((window.contig, sites?))
+            },
             |(contig, sites)| {
                 if !sites.is_empty() {
                     contigs.insert(contig);
@@ -302,48 +277,6 @@ impl WarptileEngine {
             ..summarise(plan, &levels, usable_sites)
         })
     }
-
-    fn kinship_sites(
-        &self,
-        plan: &KinshipPlan,
-        region: GwasRegion,
-        window: WindowId,
-    ) -> Result<Vec<Site>, CoreError> {
-        let request = RegionRequest {
-            contig: window.contig,
-            range: region.range(),
-            order: PrecedenceOrder::default_for_class(VariantClass::Snv),
-            only: plan.modality,
-            alleles: None,
-        };
-        let subjects = plan.index.subjects.len();
-        let mut out: Vec<Site> = Vec::new();
-        // The position before, and whether its only allele is the last of `out`.
-        let mut before: Option<(u32, bool)> = None;
-        self.leaving_tile_cache(window, || {
-            for_each_site(
-                self.query_context(),
-                &plan.index,
-                window,
-                &request,
-                |site| {
-                    if let Some((pos, kept)) = &mut before
-                        && *pos == site.pos
-                    {
-                        if std::mem::take(kept) {
-                            out.pop();
-                        }
-                        return Ok(());
-                    }
-                    let found = Site::new(site, subjects, &plan.options);
-                    before = Some((site.pos, found.is_some()));
-                    out.extend(found);
-                    Ok(())
-                },
-            )
-        })?;
-        Ok(out)
-    }
 }
 
 impl Level {
@@ -359,7 +292,7 @@ impl Level {
 }
 
 fn summarise(plan: &KinshipPlan, levels: &[Level], usable_sites: usize) -> Kinship {
-    let n = plan.index.subjects.len();
+    let n = plan.sites.subjects().len();
     let sites: usize = levels.iter().map(|l| l.sites).sum();
     let blocks = n.div_ceil(SUBJECTS_PER_BLOCK);
     let lists = levels.iter().flat_map(|l| &l.lists).map(Vec::as_slice);
@@ -422,7 +355,7 @@ fn summarise(plan: &KinshipPlan, levels: &[Level], usable_sites: usize) -> Kinsh
     let all = u32::try_from(sites).unwrap_or(u32::MAX);
     let expected: f64 = levels.iter().map(|l| l.expected_ibs0).sum();
     Kinship {
-        subjects: plan.index.subjects.clone(),
+        subjects: plan.sites.subjects().to_vec(),
         called: missing.map(|m| all.saturating_sub(*m)).collect(),
         sites,
         usable_sites,
