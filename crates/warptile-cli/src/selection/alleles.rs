@@ -144,6 +144,11 @@ impl SelectedAlleles {
         self.windows.get(&window)
     }
 
+    /// The selected alleles by window.
+    pub const fn by_window(&self) -> &BTreeMap<WindowId, BTreeSet<AlleleUid>> {
+        &self.windows
+    }
+
     /// The selected alleles by window, ascending.
     pub fn windows(&self) -> impl Iterator<Item = (WindowId, &BTreeSet<AlleleUid>)> {
         self.windows

@@ -19,6 +19,7 @@ mod args_compound;
 mod args_export;
 mod args_filter;
 mod args_relatedness;
+mod args_roh;
 mod args_sex;
 mod args_store;
 mod args_trios;
@@ -45,6 +46,7 @@ mod cmd_read;
 mod cmd_regions;
 mod cmd_relatedness;
 mod cmd_replace;
+mod cmd_roh;
 mod cmd_samples;
 mod cmd_sex;
 mod cmd_versions;
@@ -141,6 +143,7 @@ async fn main() -> ExitCode {
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::CompoundHet(args) => output::is_stdout(&args.out),
         Command::DeNovo(args) => output::is_stdout(&args.out),
+        Command::Roh(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -210,6 +213,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
         Command::DeNovo(args) => cmd_de_novo::run_de_novo(&args).await,
+        Command::Roh(args) => cmd_roh::run_roh(&args).await,
     }
 }
 

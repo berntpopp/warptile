@@ -82,6 +82,8 @@ pub enum Command {
     CompoundHet(crate::args_compound::CompoundHetArgs),
     /// Find alleles that children have and their parents do not (de novo), for all trios at once.
     DeNovo(crate::args_trios::DeNovoArgs),
+    /// Find runs of homozygosity of all persons.
+    Roh(crate::args_roh::RohArgs),
 }
 
 /// Arguments for `warptile init`.

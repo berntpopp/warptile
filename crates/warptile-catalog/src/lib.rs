@@ -95,6 +95,7 @@ mod facts_star;
 pub mod frame;
 mod genotype_scanner;
 mod hidden_slots;
+mod hmm;
 mod karyotype_block;
 mod karyotype_table;
 mod kept_facts;
@@ -160,7 +161,9 @@ mod window_summary_stripes;
 mod window_summary_wire;
 mod window_track;
 
-pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
+pub use analytics::{
+    PrsCohortReport, PrsWeightEntry, RohParams, RohRequest, RohSegment, SubjectPrsScore,
+};
 pub use analytics_case_control::{
     CaseControlCounts, CaseControlTest, FirthAccuracy, GroupCounts, TraitKind,
 };
