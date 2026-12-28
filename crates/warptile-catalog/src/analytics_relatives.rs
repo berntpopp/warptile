@@ -2,30 +2,35 @@
 //!
 //! A trait is the sum of covariate effects, a polygenic effect with the covariance `s K`, where `K`
 //! holds twice the kinship, and independent noise. Only relatives share a part of `K`, so that it
-//! falls into one block per group of them. All blocks are inverted exactly. A test of an allele then
-//! needs, besides the sums over its carriers, only the pairs of carriers who are relatives.
+//! falls into one block per group of them. Small blocks are inverted exactly. A test of an allele then
+//! needs, besides the sums over its carriers, only the pairs of carriers who are relatives. Large
+//! groups are chains of relatives of relatives. Their inverse would have an entry for every pair, but
+//! their factor is sparse, and as exact ([`crate::analytics_sparse`]).
 //!
 //! The polygenic variance is estimated once per trait without the alleles, by restricted maximum
 //! likelihood. For case-control traits this alternates with a linearisation of the logistic model
 //! (penalised quasi-likelihood, as in GMMAT, Chen et al. 2016).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_core::CoreError;
 
-use crate::analytics::{u64_to_f64, usize_to_f64};
+use crate::analytics::usize_to_f64;
 use crate::analytics_case_control::Trait;
+use crate::analytics_clans::{Clan, ClanPrecision};
 use crate::analytics_genes::GenePlan;
 use crate::analytics_gwas::GwasPlan;
+use crate::analytics_least::least;
 use crate::analytics_linalg::{
     cholesky, dot, large_inverse_from_factor, solve_lower, solve_lower_transposed,
 };
 use crate::analytics_null::Null;
 
-/// Larger groups of relatives would take too long to invert.
-const MAX_GROUP: usize = 2_000;
+/// Larger groups of relatives get a sparse factor instead of an inverse.
+const MAX_INVERTED: usize = 128;
 /// Largest share of the polygenic effect in the variance.
 const MAX_SHARE: f64 = 0.99;
 const MAX_ROUNDS: usize = 100;
@@ -49,6 +54,7 @@ pub struct RelativesReport {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Relatives {
     groups: Vec<Group>,
+    clans: Vec<Arc<Clan>>,
     grouped: Vec<bool>,
 }
 
@@ -63,10 +69,13 @@ struct Group {
 /// covariates fitted with it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Precision {
-    /// Per subject, 0 for those left out.
+    /// Per subject, 0 for those left out. Those of large groups are not known before the last step of a
+    /// fit.
     pub(crate) diagonal: Vec<f64>,
     /// Per subject, the relatives and the entries off the diagonal.
     pub(crate) links: Vec<Vec<(usize, f64)>>,
+    /// What replaces `links` in large groups.
+    pub(crate) clans: Arc<Vec<ClanPrecision>>,
     /// The product with the covariates, by subject.
     pub(crate) rows: Vec<f64>,
     /// Cholesky factor of the information on the covariates.
@@ -87,12 +96,12 @@ impl GwasPlan {
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] on traits of [`WarptileEngine::gwas_plan`](crate::WarptileEngine::gwas_plan),
-    /// on groups of relatives that are too large, and if a model has no solution.
+    /// on groups of relatives that need too much memory, and if a model has no solution.
     pub fn correct_for_relatives(
         &mut self,
         pairs: &[RelatedPair],
     ) -> Result<Vec<RelativesReport>, CoreError> {
-        let relatives = Relatives::new(pairs, self.index.subjects.len())?;
+        let relatives = Relatives::new(pairs, self.index.subjects.len());
         self.related_model_mut()?.correct_for(&relatives)
     }
 }
@@ -106,7 +115,7 @@ impl GenePlan {
         &mut self,
         pairs: &[RelatedPair],
     ) -> Result<Vec<RelativesReport>, CoreError> {
-        let relatives = Relatives::new(pairs, self.index.subjects.len())?;
+        let relatives = Relatives::new(pairs, self.index.subjects.len());
         relatives.correct(&mut self.traits)
     }
 }
@@ -115,8 +124,9 @@ impl Relatives {
     /// Fits `traits` with the covariance.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] if a model has no solution.
+    /// Returns [`CoreError::Codec`] if a model has no solution, or if the memory is not enough.
     pub(crate) fn correct(&self, traits: &mut [Trait]) -> Result<Vec<RelativesReport>, CoreError> {
+        Clan::ensure_fit(&self.clans, traits.len())?;
         let traits = traits.par_iter_mut().enumerate();
         let reports = traits.map(|(i, t)| {
             let report = t.correct_for(self);
@@ -127,10 +137,12 @@ impl Relatives {
     }
 
     /// Sorts related subjects into groups.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] on groups that are too large.
-    pub(crate) fn new(pairs: &[RelatedPair], subjects: usize) -> Result<Self, CoreError> {
+    pub(crate) fn new(pairs: &[RelatedPair], subjects: usize) -> Self {
+        Self::with_limit(pairs, subjects, MAX_INVERTED)
+    }
+
+    /// `inverted`: the most members of a group that gets an inverse.
+    pub(crate) fn with_limit(pairs: &[RelatedPair], subjects: usize, inverted: usize) -> Self {
         let mut neighbours: BTreeMap<usize, BTreeMap<usize, f64>> = BTreeMap::new();
         for &(a, b, kinship) in pairs {
             let index = |v: u32| usize::try_from(v).ok().filter(|v| *v < subjects);
@@ -144,8 +156,8 @@ impl Relatives {
             }
         }
         let mut out = Self {
-            groups: Vec::new(),
             grouped: vec![false; subjects],
+            ..Self::default()
         };
         for &start in neighbours.keys() {
             let mut members = Vec::new();
@@ -161,15 +173,11 @@ impl Relatives {
             if members.is_empty() {
                 continue;
             }
-            if members.len() > MAX_GROUP {
-                return Err(CoreError::Codec(format!(
-                    "{} subjects are linked by relatives of relatives, and at most {MAX_GROUP} are \
-                     possible. Use a larger kinship as the limit for relatives, or more positions to \
-                     find them",
-                    members.len()
-                )));
-            }
             members.sort_unstable();
+            if members.len() > inverted {
+                out.clans.push(Arc::new(Clan::new(members, &neighbours)));
+                continue;
+            }
             let shared = members.iter().enumerate().map(|(nth, a)| {
                 let own = neighbours.get(a);
                 let others = members.iter().take(nth);
@@ -181,15 +189,18 @@ impl Relatives {
                 members,
             });
         }
-        Ok(out)
+        out
+    }
+
+    /// The members of each group.
+    fn members(&self) -> impl Iterator<Item = &[usize]> {
+        let small = self.groups.iter().map(|group| group.members.as_slice());
+        small.chain(self.clans.iter().map(|clan| clan.members.as_slice()))
     }
 
     pub(crate) fn report(&self, y: &[f64], null: &Null) -> RelativesReport {
         let takes_part = |s: &&usize| y.get(**s).is_some_and(|y| !y.is_nan());
-        let sizes = self
-            .groups
-            .iter()
-            .map(|g| g.members.iter().filter(takes_part).count());
+        let sizes = self.members().map(|g| g.iter().filter(takes_part).count());
         let sizes: Vec<usize> = sizes.filter(|n| *n > 1).collect();
         let polygenic = null.relatives.as_ref().map_or(0.0, |p| p.polygenic);
         // The variance of the logistic distribution is pi^2 / 3.
@@ -220,11 +231,11 @@ impl Relatives {
             *diagonal = (noise + polygenic).recip();
             out.log_determinant += (noise + polygenic).ln();
         }
+        let used = |s: &usize| noise.get(*s).is_some_and(|n| *n > 0.0);
         let blocks: Vec<Option<Inverse>> = self
             .groups
             .par_iter()
             .map(|group| {
-                let used = |s: &usize| noise.get(*s).is_some_and(|n| *n > 0.0);
                 let kept: Vec<bool> = group.members.iter().map(used).collect();
                 let members: Vec<usize> = group.members.iter().copied().filter(used).collect();
                 let rows = group.shared.iter().zip(&kept).filter(|(_, kept)| **kept);
@@ -262,14 +273,24 @@ impl Relatives {
         for links in &mut out.links {
             links.sort_unstable_by_key(|link| link.0);
         }
+        let clans = self.clans.iter().map(|c| c.precision(noise, polygenic));
+        let clans: Vec<ClanPrecision> = clans.collect::<Option<_>>()?;
+        for clan in &clans {
+            out.log_determinant += clan.log_determinant();
+            for &s in clan.members().iter().filter(|s| used(s)) {
+                *out.diagonal.get_mut(s)? = f64::NAN;
+            }
+        }
+        out.clans = Arc::new(clans);
         Some(out)
     }
 
     /// No polygenic effect if none of the subjects are related, as it could not be told from noise.
     fn none_without_relatives(&self, taking_part: &[bool]) -> Option<f64> {
         let takes_part = |s: &&usize| taking_part.get(**s) == Some(&true);
-        let mut groups = self.groups.iter();
-        let related = groups.any(|g| g.members.iter().filter(takes_part).count() > 1);
+        let related = self
+            .members()
+            .any(|g| g.iter().filter(takes_part).count() > 1);
         (!related).then_some(0.0)
     }
 
@@ -301,9 +322,10 @@ impl Relatives {
         let share = match share {
             Some(share) => share,
             None if freedom <= 0.0 => 0.0,
-            None => least(MAX_SHARE, |share| at(share).as_ref().map(deviance)),
+            None => least(MAX_SHARE, None, |share| at(share).as_ref().map(deviance)),
         };
-        let (precision, coefficients, residual) = at(share)?;
+        let (mut precision, coefficients, residual) = at(share)?;
+        precision.finish()?;
         Some(Null {
             coefficients,
             residual,
@@ -327,6 +349,7 @@ impl Relatives {
         let mut effect = vec![0.0; y.len()];
         let mut null = Null::fit(y, rows, Some(&effect), &start.coefficients, taking_part)?;
         let mut before = f64::INFINITY;
+        let mut near = None;
         for _ in 0..MAX_ROUNDS {
             // The trait on the scale of the linear predictor, with the variance of its noise.
             let noise: Vec<f64> = null
@@ -348,10 +371,14 @@ impl Relatives {
             let at = |size: f64| self.precision(&noise, size)?.fit(&working, rows, width);
             let size_of = |share: f64| share / (1.0 - share);
             let size = polygenic.unwrap_or_else(|| {
-                size_of(least(0.95, |share| {
+                let share = least(0.95, near, |share| {
                     let (p, _, _) = at(size_of(share))?;
                     Some(p.log_determinant + p.information_determinant() + p.squares)
-                }))
+                });
+                // The next round moves it less.
+                let moved = near.map_or(0.05, |(last, _)| (share - last).abs());
+                near = Some((share, moved.max(1e-4)));
+                size_of(share)
             });
             let (precision, coefficients, scaled) = at(size)?;
             self.polygenic_effect(&scaled, size, &mut effect);
@@ -365,6 +392,7 @@ impl Relatives {
                 // The information without relatives, at the same place.
                 null = Null::fit(y, rows, Some(&effect), &null.coefficients, taking_part)?;
                 let mut precision = precision;
+                precision.finish()?;
                 precision.squares = 0.0;
                 null.relatives = Some(Box::new(precision));
                 return Some(null);
@@ -382,6 +410,9 @@ impl Relatives {
     fn polygenic_effect(&self, scaled: &[f64], size: f64, out: &mut [f64]) {
         for (out, r) in out.iter_mut().zip(scaled) {
             *out = size * r;
+        }
+        for clan in &self.clans {
+            clan.add_effect(size, scaled, out);
         }
         for group in &self.groups {
             for (row, &a) in group.shared.iter().zip(&group.members) {
@@ -409,14 +440,20 @@ impl Precision {
             rows.get(start..start.saturating_add(width))
                 .unwrap_or_default()
         };
+        let by_clans = self.product_of_clans(rows, width)?;
         self.rows = Vec::with_capacity(rows.len());
         let mut information: Vec<Vec<f64>> = (1..=width).map(|len| vec![0.0; len]).collect();
         let mut products = vec![0.0; width];
         let mut weighted = vec![0.0; width];
         let subjects = self.diagonal.iter().zip(&self.links).enumerate();
         for (s, (diagonal, links)) in subjects {
-            for (sum, x) in weighted.iter_mut().zip(row(s)) {
-                *sum = diagonal * x;
+            if diagonal.is_nan() {
+                let start = s.saturating_mul(width);
+                weighted.copy_from_slice(by_clans.get(start..start.saturating_add(width))?);
+            } else {
+                for (sum, x) in weighted.iter_mut().zip(row(s)) {
+                    *sum = diagonal * x;
+                }
             }
             for (other, value) in links {
                 for (sum, x) in weighted.iter_mut().zip(row(*other)) {
@@ -451,15 +488,39 @@ impl Precision {
                 }
             })
             .collect();
-        let scaled = left.iter().zip(&self.diagonal).zip(&self.links);
+        let by_clans = self.product_of_clans(&left, 1)?;
+        let scaled = left.iter().zip(&self.diagonal).zip(&self.links).enumerate();
         let scaled: Vec<f64> = scaled
-            .map(|((left_here, diagonal), links)| {
+            .map(|(s, ((left_here, diagonal), links))| {
+                if diagonal.is_nan() {
+                    return by_clans.get(s).copied().unwrap_or(f64::NAN);
+                }
                 let others = links.iter().filter_map(|(s, v)| Some(left.get(*s)? * v));
                 left_here.mul_add(*diagonal, others.sum())
             })
             .collect();
         self.squares = dot(&left, &scaled);
         Some((self, coefficients, scaled))
+    }
+
+    /// The product of the inverse covariance of large groups with some columns, by subject. Empty
+    /// without such groups.
+    fn product_of_clans(&self, columns: &[f64], width: usize) -> Option<Vec<f64>> {
+        if self.clans.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut out = vec![0.0; columns.len()];
+        for clan in self.clans.iter() {
+            clan.add_product(columns, width, &self.diagonal, &mut out)?;
+        }
+        Some(out)
+    }
+
+    /// Prepares the tests of alleles.
+    fn finish(&mut self) -> Option<()> {
+        let diagonal = &mut self.diagonal;
+        let clans = Arc::make_mut(&mut self.clans).iter_mut();
+        clans.map(|clan| clan.finish(diagonal)).collect()
     }
 
     fn information_determinant(&self) -> f64 {
@@ -514,45 +575,8 @@ impl Null {
                 }
             }
         }
-    }
-}
-
-/// Where `deviance` is least between 0 and `end`; points where it is `None` are not possible.
-fn least(end: f64, deviance: impl Fn(f64) -> Option<f64>) -> f64 {
-    const STEPS: u32 = 10;
-    let value = |x: f64| deviance(x).filter(|v| !v.is_nan()).unwrap_or(f64::INFINITY);
-    let grid = |i: u32| end * u64_to_f64(u64::from(i)) / f64::from(STEPS);
-    let mut best = (0, f64::INFINITY);
-    for i in 0..=STEPS {
-        let found = value(grid(i));
-        if found < best.1 {
-            best = (i, found);
+        for clan in precision.clans.iter() {
+            clan.add_products(entries, &precision.diagonal, covariance);
         }
-    }
-    let (mut low, mut high) = (
-        grid(best.0.saturating_sub(1)),
-        grid((best.0 + 1).min(STEPS)),
-    );
-    // Golden section search.
-    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
-    let (mut a, mut b) = (high - ratio * (high - low), low + ratio * (high - low));
-    let (mut at_a, mut at_b) = (value(a), value(b));
-    while high - low > 1e-7 {
-        if at_a <= at_b {
-            (high, b, at_b) = (b, a, at_a);
-            a = high - ratio * (high - low);
-            at_a = value(a);
-        } else {
-            (low, a, at_a) = (a, b, at_b);
-            b = low + ratio * (high - low);
-            at_b = value(b);
-        }
-    }
-    let middle = f64::midpoint(low, high);
-    // At a border the search only comes close.
-    if best.0 == 0 && best.1 <= value(middle) {
-        0.0
-    } else {
-        middle
     }
 }

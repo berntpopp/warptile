@@ -59,7 +59,7 @@ fn model_with(kind: TraitKind, n: u32, own: bool) -> CaseControlModel {
     let pairs: Vec<(u32, u32, f64)> = families
         .flat_map(|f| [(f, f + 1, 0.25), (f + 1, f + 2, 0.125), (f, f + 2, 0.25)])
         .collect();
-    let relatives = Relatives::new(&pairs, subjects).unwrap();
+    let relatives = Relatives::new(&pairs, subjects);
     let own: Vec<Vec<Option<f64>>> = (0..if own { 5 } else { 0 })
         .map(|t| (0..n).map(|s| Some(noise(40_000 * t + s))).collect())
         .collect();
@@ -275,5 +275,38 @@ fn an_exact_test_does_not_depend_on_the_counted_allele() {
         }
         assert!(largest[0] > 1e-5, "{largest:?}");
         assert!(largest[1] < 1e-6, "{largest:?}");
+    }
+}
+
+/// Everybody is linked by relatives of relatives, with a sparse factor or an inverse.
+#[test]
+fn a_large_group_of_relatives_has_the_same_results() {
+    let families = (0..SUBJECTS / 3).map(|f| 3 * f);
+    let pairs =
+        families.flat_map(|f| [(f, f + 1, 0.25), (f + 1, f + 2, 0.125), (f + 2, f + 3, 0.1)]);
+    let pairs: Vec<_> = pairs.collect();
+    let subjects = usize::try_from(SUBJECTS).unwrap();
+    for kind in [TraitKind::Quantitative, TraitKind::CaseControl] {
+        let results = [1, usize::MAX].map(|limit| {
+            let mut model = model(kind, SUBJECTS);
+            let relatives = Relatives::with_limit(&pairs, subjects, limit);
+            model.correct_for(&relatives).unwrap();
+            assert_eq!(model.batches.len(), 1);
+            let mut cache = Vec::new();
+            let sites = [0.01, 0.1, 0.5, 0.97].into_iter().zip(0..);
+            let sites = sites.flat_map(|(f, nth)| [site(nth, f, false), site(nth, f, true)]);
+            let results = sites.flat_map(|site| model.regress(&site, |_| 2, &mut cache).0);
+            results.collect::<Vec<_>>()
+        });
+        let [sparse, inverted] = &results;
+        let mut tested = 0;
+        for (a, b) in sparse.iter().zip(inverted) {
+            assert_eq!(a.beta.is_some(), b.beta.is_some());
+            if let (Some(z), Some(expected)) = (a.t_stat, b.t_stat) {
+                assert!((z - expected).abs() < 1e-6, "{z} {expected}");
+                tested += 1;
+            }
+        }
+        assert!(tested >= 30, "{tested}");
     }
 }

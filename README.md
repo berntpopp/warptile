@@ -468,8 +468,8 @@ in proportion to their kinship. The status has its share of the variance (`polyg
   regression as without relatives. The model is known to underestimate `polygenic_share` for such traits,
   which are often better served by `--keep` if a family has several cases.
 - Missing genotypes count as the mean dosage.
-- Only the listed pairs are related. Add principal components as covariates for different ancestry. A group
-  of relatives has at most 2,000 people.
+- Only the listed pairs are related. Add principal components as covariates for different ancestry. Large
+  connected groups need a file that lists only close pairs, such as those with a kinship of at least 0.0442.
 
 `gwas --loco` also accounts for a prediction of the trait from common alleles of all other autosomes, by ridge
 regression as in REGENIE. Many small effects then inflate the test less and hide fewer alleles. It needs data of the

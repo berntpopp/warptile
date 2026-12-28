@@ -144,12 +144,12 @@ pub(crate) fn dot_wide(a: &[f32], b: &[f32]) -> f64 {
 }
 
 /// Rows of a factor that are updated together, so that their sums fill the vector registers.
-const ROWS: usize = 6;
+pub(crate) const ROWS: usize = 6;
 /// Columns whose products are added at once, so that they stay in the fastest cache.
-const BEFORE: usize = 256;
+pub(crate) const BEFORE: usize = 256;
 
 macro_rules! cholesky {
-    ($factorise:ident, $columns:ident, $update:ident, $solve:ident, $dot:ident, $number:ty, $vector:ident, $width:literal) => {
+    ($factorise:ident, $columns:ident, $update:ident, $products:ident, $solve:ident, $dot:ident, $number:ty, $vector:ident, $width:literal) => {
         /// Replaces the lower half of a positive definite matrix by its Cholesky factor `L`,
         /// `A = L L'`. The upper half is not used.
         pub(crate) fn $factorise(values: &mut [$number], width: usize) {
@@ -246,22 +246,14 @@ macro_rules! cholesky {
             }
         }
 
-        /// Takes products with columns before `columns` from some rows. `strip` starts with the column
-        /// `before`.
+        /// Products of some rows, which can be missing, with a strip of columns.
         #[inline(always)]
-        fn $update<S: Simd>(
+        pub(crate) fn $products<S: Simd>(
             simd: S,
-            rows: &mut [$number],
-            width: usize,
-            columns: Range<usize>,
-            (before, strip): (usize, &[[$number; $width]]),
-        ) {
+            factors: [&[$number]; ROWS],
+            strip: &[[$number; $width]],
+        ) -> [[$number; $width]; ROWS] {
             let mut sums = [$vector::splat(simd, 0.0); ROWS];
-            let mut parts = rows.chunks_exact(width);
-            let factors: [&[$number]; ROWS] = std::array::from_fn(|_| {
-                let part = parts.next().and_then(|row| row.get(before..)?.get(..strip.len()));
-                part.unwrap_or_default()
-            });
             let [a, b, c, d, e, f] = factors;
             if f.len() == strip.len() {
                 let factors = a.iter().zip(b).zip(c.iter().zip(d)).zip(e.iter().zip(f));
@@ -278,8 +270,26 @@ macro_rules! cholesky {
                     }
                 }
             }
+            sums.map(Into::into)
+        }
+
+        /// Takes products with columns before `columns` from some rows. `strip` starts with the column
+        /// `before`.
+        #[inline(always)]
+        fn $update<S: Simd>(
+            simd: S,
+            rows: &mut [$number],
+            width: usize,
+            columns: Range<usize>,
+            (before, strip): (usize, &[[$number; $width]]),
+        ) {
+            let mut parts = rows.chunks_exact(width);
+            let factors: [&[$number]; ROWS] = std::array::from_fn(|_| {
+                let part = parts.next().and_then(|row| row.get(before..)?.get(..strip.len()));
+                part.unwrap_or_default()
+            });
+            let sums = $products(simd, factors, strip);
             for (row, sums) in rows.chunks_exact_mut(width).zip(sums) {
-                let sums: [$number; $width] = sums.into();
                 let row = row.get_mut(columns.clone()).unwrap_or_default();
                 for (x, sum) in row.iter_mut().zip(sums) {
                     *x -= sum;
@@ -311,11 +321,14 @@ macro_rules! cholesky {
         }
     };
 }
-cholesky!(factorise, columns, update, solve, dot, f64, f64x8, 8);
+cholesky!(
+    factorise, columns, update, products, solve, dot, f64, f64x8, 8
+);
 cholesky!(
     factorise_single,
     columns_single,
     update_single,
+    products_single,
     solve_single,
     dot_single,
     f32,

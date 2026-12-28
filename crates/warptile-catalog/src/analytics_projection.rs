@@ -75,6 +75,9 @@ impl Null {
                 *sum += dosage * x;
             }
         }
+        for clan in precision.clans.iter() {
+            total += clan.around(carriers, &dosages, &precision.diagonal)?;
+        }
         Some(Projection {
             score,
             total,
@@ -143,7 +146,7 @@ mod tests {
         }
         let everyone = vec![true; subjects];
         let pairs: Vec<_> = (0..20).map(|i| (3 * i, 3 * i + 1, 0.25)).collect();
-        let related = Relatives::new(&pairs, subjects).unwrap();
+        let related = Relatives::new(&pairs, subjects);
         let nulls = [
             Null::linear(&y, &rows, 2, &everyone).unwrap(),
             related.linear(&y, &rows, 2, &everyone, Some(0.5)).unwrap(),
