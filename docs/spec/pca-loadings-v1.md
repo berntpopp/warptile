@@ -25,13 +25,14 @@ seed. It ends when `|A u - v u| <= tolerance * v` for every component `u` with t
 about `tolerance * v / gap`, where `gap` is the distance to the next eigenvalue: components with nearly the same
 eigenvalue can be mixed. The result does not depend on the number of threads or on `--keep-genotypes`.
 
-Neither `X` nor `A` is held. `--keep-genotypes` allows some memory for genotypes that would be read again in
-each pass.
+Neither `X` nor `A` is held. Genotypes that would be read again in each pass are kept in memory, 3 bits for a
+person and an allele, up to `--keep-genotypes` (1024 MiB) and a quarter of the free memory. What does not fit is
+read in each pass.
 
 Cost with 20,000 simulated people of five populations, 500 of them children, and 19,618 alleles, in seconds of
 CPU time (`plink2` v2.0.0-b.1.4 with the same alleles):
 
-| Calculation | `pca` | `--keep-genotypes 2000` | `plink2 --pca approx` | `plink2 --pca` |
+| Calculation | `--keep-genotypes 0` | `--keep-genotypes 2000` | `plink2 --pca approx` | `plink2 --pca` |
 |---|---|---|---|---|
 | 4 components, 1 thread | 65 s, 0.11 GB | | 457 s, 0.19 GB | |
 | 10 components, 19,500 people, several threads | 1,211 s, 0.52 GB | 159 s, 0.69 GB | 607 s, 1.3 GB | 10,300 s, 3.8 GB |

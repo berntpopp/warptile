@@ -66,6 +66,8 @@ pub(crate) struct Correlated {
     two: Vec<u64>,
     /// People without a genotype, empty if there are none.
     missing: Vec<u64>,
+    /// Their number.
+    without: i64,
     sums: Sums,
     /// Copies of the rarer allele, and of both.
     pub(crate) rarer: u64,
@@ -87,6 +89,15 @@ impl Sums {
         self.people
             .saturating_mul(self.xx)
             .saturating_sub(self.x.saturating_mul(self.x))
+    }
+
+    /// No more than [`Self::spread`] with any `without` people fewer.
+    fn least_spread(self, without: i64) -> i64 {
+        let x = self.x.saturating_abs().saturating_add(without);
+        let [people, xx] = [self.people, self.xx].map(|n| n.saturating_sub(without).max(0));
+        people
+            .saturating_mul(xx)
+            .saturating_sub(x.saturating_mul(x))
     }
 }
 
@@ -115,6 +126,7 @@ impl From<&SitePlanes> for Correlated {
             } else {
                 missing.to_vec()
             },
+            without,
             sums: Sums {
                 people,
                 x: twos.saturating_mul(2).saturating_sub(homozygous),
@@ -153,7 +165,7 @@ impl Correlated {
         let homozygous = shared(&self.homozygous, &other.missing);
         let two = shared(&self.two, &other.missing);
         let both = shared(&self.missing, &other.missing);
-        let missing = other.sums_missing().saturating_sub(both);
+        let missing = other.without.saturating_sub(both);
         Sums {
             people: self.sums.people.saturating_sub(missing),
             x: self
@@ -164,47 +176,65 @@ impl Correlated {
         }
     }
 
-    fn sums_missing(&self) -> i64 {
-        let count = self.missing.iter().map(|w| i64::from(w.count_ones()));
-        count.sum()
+    /// Sum of the products of the copies less one.
+    #[allow(clippy::inline_always, reason = "part of the vectorised caller")]
+    #[inline(always)]
+    fn product(&self, other: &Self) -> i64 {
+        let own = self.homozygous.iter().zip(&self.two);
+        let others = other.homozygous.iter().zip(&other.two);
+        let (mut both, mut unlike) = (0_u64, 0_u64);
+        for ((a, two_a), (b, two_b)) in own.zip(others) {
+            let same = a & b;
+            both = both.wrapping_add(u64::from(same.count_ones()));
+            let unlike_here = same & (two_a ^ two_b);
+            unlike = unlike.wrapping_add(u64::from(unlike_here.count_ones()));
+        }
+        let [both, unlike] = [both, unlike].map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+        both.saturating_sub(unlike.saturating_mul(2))
     }
 
-    /// Covariance and variances of the copies of two alleles, each times the squared number of people.
-    fn products(&self, other: &Self) -> (i64, i64, i64) {
+    /// Whether the squared correlation with another allele is above `limit`. It is 0 if one of them does
+    /// not vary.
+    pub(crate) fn is_above(&self, other: &Self, limit: f64) -> bool {
         vectorised(
             #[inline(always)]
             || {
-                let mut both = 0_u64;
-                let mut unlike = 0_u64;
-                let own = self.homozygous.iter().zip(&self.two);
-                let others = other.homozygous.iter().zip(&other.two);
-                for ((a, two_a), (b, two_b)) in own.zip(others) {
-                    let same = a & b;
-                    both = both.wrapping_add(u64::from(same.count_ones()));
-                    let unlike_here = same & (two_a ^ two_b);
-                    unlike = unlike.wrapping_add(u64::from(unlike_here.count_ones()));
+                let xy = self.product(other);
+                if self.is_surely_below(other, xy, limit) {
+                    return false;
                 }
-                let [both, unlike] = [both, unlike].map(|n| i64::try_from(n).unwrap_or(i64::MAX));
-                let xy = both.saturating_sub(unlike.saturating_mul(2));
                 let (x, y) = (self.sums_with(other), other.sums_with(self));
-                let covariance = x
-                    .people
-                    .saturating_mul(xy)
-                    .saturating_sub(x.x.saturating_mul(y.x));
-                (covariance, x.spread(), y.spread())
+                let covariance = x.people.saturating_mul(xy);
+                let covariance = covariance.saturating_sub(x.x.saturating_mul(y.x));
+                let [covariance, x, y] =
+                    [covariance, x.spread(), y.spread()].map(|v| u64_to_f64(v.unsigned_abs()));
+                x * y > 0.0 && covariance * covariance / (x * y) > limit
             },
         )
     }
 
-    /// Squared correlation with another allele, 0 if one of them does not vary.
-    pub(crate) fn r2(&self, other: &Self) -> f64 {
-        let (covariance, x, y) = self.products(other);
-        let [covariance, x, y] = [covariance, x, y].map(|v| u64_to_f64(v.unsigned_abs()));
-        if x * y > 0.0 {
-            covariance * covariance / (x * y)
-        } else {
-            0.0
-        }
+    /// Whether the squared correlation is below `limit` whoever of the people has no genotype. Most
+    /// pairs are far below, and it takes longer to count those people than to calculate `xy`, the
+    /// [product](Self::product).
+    fn is_surely_below(&self, other: &Self, xy: i64, limit: f64) -> bool {
+        // At most so many people have a genotype of the one allele alone.
+        let (of_x, of_y) = (other.without, self.without);
+        let ([x, y], people) = ([self.sums, other.sums], self.sums.people);
+        let covariance = |people: i64| {
+            people
+                .saturating_mul(xy)
+                .saturating_sub(x.x.saturating_mul(y.x))
+        };
+        let covariance = covariance(people)
+            .saturating_abs()
+            .max(covariance(people.saturating_sub(of_x)).saturating_abs())
+            .saturating_add(x.x.saturating_abs().saturating_mul(of_y))
+            .saturating_add(y.x.saturating_abs().saturating_mul(of_x))
+            .saturating_add(of_x.saturating_mul(of_y));
+        let [covariance, x, y] = [covariance, x.least_spread(of_x), y.least_spread(of_y)]
+            .map(|v| u64_to_f64(u64::try_from(v).unwrap_or(0)));
+        // The factor is for rounding.
+        covariance * covariance < limit * x * y * (1.0 - 1e-9)
     }
 
     /// Whether the rarer allele of this site is rarer than that of `other`.
@@ -302,7 +332,7 @@ impl Pruner {
             let from = new_from.max(i.saturating_add(1));
             let later = self.held.iter().zip(&mut without).enumerate().skip(from);
             for (j, (other, is_without)) in later.rev() {
-                if *is_without || held.site.r2(&other.site) <= self.max_r2 {
+                if *is_without || !held.site.is_above(&other.site, self.max_r2) {
                     continue;
                 }
                 if held.site.is_rarer(&other.site) {
@@ -396,4 +426,75 @@ pub(crate) fn too_long(sites: usize, people: usize, bytes: u64) -> CoreError {
          quarter of the free memory ({:.1} GB): choose a shorter window or fewer sites",
         usize_to_f64(usize::try_from(bytes).unwrap_or(usize::MAX)) / 1e9
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analytics_sites::SiteGenotypes;
+
+    /// Sites of 200 people of which some have no genotype, and their numbers of copies.
+    fn sites() -> Vec<(Correlated, Vec<Option<i64>>)> {
+        let mut state = 7_u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005);
+            state = state.wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let shared: Vec<u64> = (0..200).map(|_| below(3)).collect();
+        let mut out = Vec::new();
+        for missing in [0, 1, 5, 40, 90] {
+            for own in [0, 3, 10, 30, 60, 100] {
+                let copies = shared.iter().map(|&shared| {
+                    let copies = if below(100) < own { below(3) } else { shared };
+                    (below(100) >= missing).then_some(copies)
+                });
+                let copies: Vec<Option<u64>> = copies.collect();
+                let with = |wanted: Option<u64>| {
+                    let people = (0_u32..).zip(&copies).filter(|(_, c)| **c == wanted);
+                    people.map(|(person, _)| person).collect::<Vec<u32>>()
+                };
+                let ones = with(Some(1)).into_iter().map(|person| (person, 1));
+                let twos = with(Some(2)).into_iter().map(|person| (person, 2));
+                let site = SiteGenotypes {
+                    carriers: ones.chain(twos).collect(),
+                    missing: with(None),
+                    ..SiteGenotypes::default()
+                };
+                let site = Correlated::from(&SitePlanes::new(&site, 200));
+                let copies = copies.iter().map(|c| c.and_then(|c| i64::try_from(c).ok()));
+                out.push((site, copies.collect()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_correlation_is_above_a_limit_as_by_its_definition() {
+        let sites = sites();
+        let mut found = [0, 0];
+        for (a, copies_a) in &sites {
+            for (b, copies_b) in &sites {
+                let both = copies_a.iter().zip(copies_b);
+                let both: Vec<(i64, i64)> = both.filter_map(|(a, b)| a.zip(*b)).collect();
+                let sum = |of: fn(&(i64, i64)) -> i64| both.iter().map(of).sum::<i64>();
+                let n = sum(|_| 1);
+                let covariance = n * sum(|(a, b)| a * b) - sum(|(a, _)| *a) * sum(|(_, b)| *b);
+                let x = n * sum(|(a, _)| a * a) - sum(|(a, _)| *a).pow(2);
+                let y = n * sum(|(_, b)| b * b) - sum(|(_, b)| *b).pow(2);
+                for (limit, hundredths) in [(0.0, 0), (0.1, 10), (0.2, 20), (0.5, 50), (0.9, 90)] {
+                    let expected = 100 * covariance.pow(2) > hundredths * x * y;
+                    assert_eq!(
+                        a.is_above(b, limit),
+                        expected,
+                        "{covariance} {x} {y} {limit}"
+                    );
+                    if let Some(found) = found.get_mut(usize::from(expected)) {
+                        *found += 1;
+                    }
+                }
+            }
+        }
+        assert!(found.iter().all(|n| *n > 500), "{found:?}");
+    }
 }
