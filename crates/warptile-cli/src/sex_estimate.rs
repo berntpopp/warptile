@@ -88,11 +88,12 @@ impl RelativeDepth {
     /// The calls of variants have an exact depth, but those on chrY of somebody without one are
     /// errors. The blocks of a gVCF cover chrY, but have only their lowest depth, which is too low
     /// by an amount that depends on their length.
-    fn of_genotypes(CalledDepth { blocks, variants }: &CalledDepth) -> Option<Self> {
-        let [autosomes, x, y] = variants;
+    fn of_genotypes(called: &CalledDepth) -> Option<Self> {
+        let blocks = &called.blocks;
+        let [autosomes, x] = &called.variants;
         let autosomes = autosomes.median(FEW_CALLS).filter(|d| *d > 0.0)?;
         let x = x.median(FEW_CALLS)? / autosomes;
-        let y = y.median(FEW_CALLS).map(|y| y / autosomes);
+        let y = called.y_median(FEW_CALLS).map(|y| y / autosomes);
         let has_blocks = blocks.x.bases >= FEW_BASES;
         Some(Self {
             source: if has_blocks { "gvcf" } else { "variants" },
@@ -216,6 +217,17 @@ impl Cohort {
         };
         // Genotypes with one copy tell only what the caller of the variants assumed.
         let assumed = genotypes.x_haploid >= genotypes.x_called.div_ceil(2);
+        // Without data of chrY, a woman who lost one chrX in many cells, as in cell lines, and a man with
+        // two (XXY) show in genotypes that do not fit the depth.
+        let is_mixed = genotypes.x_called >= FEW_GENOTYPES
+            && match x_by_depth {
+                Some(1) => self.looks_like_one_x(genotypes).is_none(),
+                Some(_) => one_x == Some(true) || assumed,
+                None => false,
+            };
+        if has_y.is_none() && is_mixed {
+            return unclear(Sex::Unclear);
+        }
         if assumed && has_y.is_none() && x_by_depth.is_none() {
             return unclear(Sex::Unclear);
         }
@@ -317,6 +329,31 @@ mod tests {
         differ.x_parts = 1.0;
         assert_eq!(cohort.estimate(&differ, None).sex, Sex::Female);
         assert!(!cohort.is_one_region_of_x(&differ));
+    }
+
+    #[test]
+    fn genotypes_that_do_not_fit_the_depth_need_chr_y() {
+        // As in the calls of the 1000 Genomes Project: HG00361, a woman whose cells lost one chrX (F 0.5 and
+        // half of the depth), and HG01683, a man with two (F 1 and the depth of two).
+        let cohort = cohort(50, (0.0, 0.0));
+        let depth = |x, y_reads| RelativeDepth {
+            source: "variants",
+            x: Some(x),
+            y: None,
+            y_reads,
+            whole_x: false,
+        };
+        let (lost, two) = (genotypes(150, 700.0, 0), genotypes(0, 700.0, 0));
+        let sex = |of, depth| cohort.estimate(of, Some(&depth)).sex;
+        assert_eq!(sex(&lost, depth(0.55, None)), Sex::Unclear);
+        assert_eq!(sex(&two, depth(1.0, None)), Sex::Unclear);
+        let found = cohort.estimate(&two, Some(&depth(1.0, Some(0.06))));
+        assert_eq!((found.sex, found.karyotype), (Sex::Male, Some("XXY")));
+        assert_eq!(sex(&two, depth(0.5, None)), Sex::Male);
+        assert_eq!(
+            sex(&genotypes(300, 700.0, 0), depth(1.0, None)),
+            Sex::Female
+        );
     }
 
     #[test]
