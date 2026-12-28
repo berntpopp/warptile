@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use croaring::Bitmap;
+use croaring::{Bitmap, Portable};
 use rayon::prelude::*;
 use warptile_core::{
     AlleleUid, AlleleUidHashMap, AlleleUidHashSet, CoreError, GlobalSubjectId, LocalSubjectId,
@@ -18,6 +18,7 @@ use warptile_stripe::{SitePlane, quantize_gq};
 
 use crate::carriers::{CarrierSets, Carriers, LocalSet};
 use crate::facts::{BandFact, CallFact, Fact, PhaseFact, SlotKind};
+use crate::facts_star::{StarFact, is_explicit_star};
 use crate::tile_codec::TileAuxData;
 
 /// All carriers of one allele in one stripe, without genotype quality.
@@ -44,7 +45,7 @@ pub struct ColumnarWindow {
     pub facts: Vec<Fact>,
 }
 
-/// A [`Fact::Run`] or [`Fact::Phase`] of many subjects of a stripe.
+/// A [`Fact::Run`], a [`Fact::Phase`] or an inferred [`Fact::Star`] of many subjects of a stripe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedFact {
     /// The fact; its subject is any of the stripe.
@@ -54,13 +55,15 @@ pub struct SharedFact {
 }
 
 impl SharedFact {
-    fn facts(&self, stripe: SubjectStripeId) -> impl Iterator<Item = Fact> {
+    /// The same as single facts of `stripe`.
+    pub fn facts(&self, stripe: SubjectStripeId) -> impl Iterator<Item = Fact> {
         let ids = self.subjects.iter().filter_map(|id| id.try_into().ok());
         let subjects =
             ids.map(move |id| GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(id)));
         subjects.filter_map(|subject| match self.fact {
             Fact::Run(run) => Some(Fact::Run(BandFact { subject, ..run })),
             Fact::Phase(phase) => Some(Fact::Phase(PhaseFact { subject, ..phase })),
+            Fact::Star(star) => Some(Fact::Star(StarFact { subject, ..star })),
             _ => None,
         })
     }
@@ -82,7 +85,11 @@ impl ColumnarWindow {
                 "columnar window holds single calls".to_owned(),
             ));
         }
-        let is_shareable = |s: &SharedFact| matches!(s.fact, Fact::Run(_) | Fact::Phase(_));
+        let is_shareable = |s: &SharedFact| match &s.fact {
+            Fact::Run(_) | Fact::Phase(_) => true,
+            Fact::Star(star) => !is_explicit_star(star) && star.called_ploidy.is_none(),
+            _ => false,
+        };
         if !self.shared.iter().all(is_shareable) {
             return Err(CoreError::Codec(
                 "columnar window shares a fact of one subject".to_owned(),
@@ -99,7 +106,15 @@ impl ColumnarWindow {
         let columns = self.columns.capacity();
         let columns = columns.saturating_mul(size_of::<CallColumn>());
         let facts = self.facts.capacity().saturating_mul(size_of::<Fact>());
-        carriers.saturating_add(columns).saturating_add(facts)
+        let shared = self.shared.iter().map(|s| {
+            let set = s.subjects.get_serialized_size_in_bytes::<Portable>();
+            set.saturating_add(size_of::<SharedFact>())
+        });
+        let shared = shared.sum::<usize>();
+        carriers
+            .saturating_add(columns)
+            .saturating_add(facts)
+            .saturating_add(shared)
     }
 
     /// Number of calls and facts.
@@ -110,6 +125,15 @@ impl ColumnarWindow {
         let shared = shared.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
         let count = calls.chain(shared).fold(0, usize::saturating_add);
         count.saturating_add(self.facts.len())
+    }
+
+    /// The shared `*` as single facts of `stripe`.
+    pub(crate) fn shared_stars(&self, stripe: SubjectStripeId) -> impl Iterator<Item = Fact> {
+        let stars = self
+            .shared
+            .iter()
+            .filter(|s| matches!(s.fact, Fact::Star(_)));
+        stars.flat_map(move |shared| shared.facts(stripe))
     }
 
     /// The same window as single facts of `stripe`.
@@ -344,7 +368,7 @@ mod tests {
                     subject,
                     modality,
                     digit(11, 4),
-                    u8::try_from(digit(13, 3)).unwrap(),
+                    if digit(13, 2) == 0 { 0 } else { 40 },
                 )),
                 6 => Fact::Own(OwnFact {
                     subject,

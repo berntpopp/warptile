@@ -150,8 +150,21 @@ pub(crate) fn xor_planes(state: &mut [Bitmap; 2], delta: &[Bitmap; 2]) {
     }
 }
 
+/// A position and who changes there, by plane.
+pub(crate) type Delta = (u32, [Bitmap; 2]);
+
+/// The changes of all subjects by position, see [`collect_toggles`].
+pub(crate) fn deltas_of(
+    pieces: Vec<(u16, Segment)>,
+    resolve: impl Fn(&[(u16, Segment)]) -> Vec<Segment> + Sync,
+) -> Result<Vec<Delta>, CoreError> {
+    let events = collect_toggles(pieces, resolve)?;
+    let positions = events.par_chunk_by(|a, b| decode_toggle_key(*a).0 == decode_toggle_key(*b).0);
+    Ok(positions.map(delta_of).collect())
+}
+
 /// Position and planes of the `events` of one position.
-fn delta_of(events: &[u64]) -> (u32, [Bitmap; 2]) {
+fn delta_of(events: &[u64]) -> Delta {
     let mut at = 0;
     let mut subjects = [Vec::new(), Vec::new()];
     for &key in events {
@@ -167,7 +180,7 @@ fn delta_of(events: &[u64]) -> (u32, [Bitmap; 2]) {
 }
 
 /// Adds the `events` of one subject for each of `subjects` to `deltas`, which are by position.
-fn add_deltas_of_all(deltas: &mut Vec<(u32, [Bitmap; 2])>, subjects: &Bitmap, events: &[u64]) {
+fn add_deltas_of_all(deltas: &mut Vec<Delta>, subjects: &Bitmap, events: &[u64]) {
     for &event in events {
         let (pos, _, bits) = decode_toggle_key(event);
         let at = deltas.partition_point(|delta| delta.0 < pos);
@@ -198,11 +211,13 @@ impl Timeline {
         } else {
             collect_toggles(segments, &resolve)?
         };
-        let events = collect_toggles(pieces, resolve)?;
-        let positions =
-            events.par_chunk_by(|a, b| decode_toggle_key(*a).0 == decode_toggle_key(*b).0);
-        let mut deltas: Vec<_> = positions.map(delta_of).collect();
+        let mut deltas = deltas_of(pieces, resolve)?;
         add_deltas_of_all(&mut deltas, alike, &events_alike);
+        Self::from_deltas(deltas)
+    }
+
+    /// Builds checkpoints and transitions from the changes at ascending positions.
+    pub(crate) fn from_deltas(deltas: Vec<Delta>) -> Result<Self, CoreError> {
         let mut deltas = deltas.into_iter().peekable();
         let mut state = empty_planes();
         let mut timeline = Self {

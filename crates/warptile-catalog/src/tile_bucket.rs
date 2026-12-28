@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use croaring::Bitmap;
 use warptile_codec::{PhasePlane, PhaseRun, PhaseRunKind, bitmap_from_u16s};
-use warptile_core::{AssayScope, CoreError, WindowId};
+use warptile_core::{AssayScope, CoreError, LocalSubjectId, WindowId};
 use warptile_stripe::{
     CallabilityPlane, ComplementBsiBuilder, HeteroplasmyEntry, PloidyExceptionEntry,
     SpanningDeletionBuilder, SpanningDeletionPlane, WitnessEntry,
@@ -15,6 +15,9 @@ use crate::columns::CallColumn;
 use crate::facts::{BandFact, CallFact};
 use crate::facts_runs::combine_bands;
 use crate::facts_star::StarSpan;
+
+/// Window offsets of an inferred `*`, whether it is `*/*`, and who has it.
+pub(crate) type SharedStar<'a> = (u32, u32, bool, &'a Bitmap);
 
 #[derive(Default)]
 pub(crate) struct ModalityBucket<'a> {
@@ -30,6 +33,8 @@ pub(crate) struct ModalityBucket<'a> {
     pub(crate) covered: Bitmap,
     /// Inferred `*` pieces.
     pub(crate) stars: Vec<(StarSpan, bool)>,
+    /// Inferred `*` that many subjects share.
+    pub(crate) shared_stars: Vec<SharedStar<'a>>,
     /// Explicit `*` genotypes per position: `(*/x, */*)` subjects.
     pub(crate) explicit_stars: BTreeMap<u32, (Bitmap, Bitmap)>,
     pub(crate) witnesses: Vec<(u32, WitnessEntry)>,
@@ -110,8 +115,22 @@ pub(crate) fn callability_plane(
 pub(crate) fn deletion_plane(
     window: WindowId,
     stars: &[(StarSpan, bool)],
+    shared: &[SharedStar<'_>],
 ) -> Result<SpanningDeletionPlane, CoreError> {
     let mut builder = SpanningDeletionBuilder::new(window);
+    let mut own = LocalSet::default();
+    for ((local, ..), _) in stars {
+        own.add(local.0);
+    }
+    let own = own.to_bitmap();
+    for &(start, end, is_hom, subjects) in shared {
+        // All spans of one subject have to come the same way.
+        for local in subjects.and(&own).iter() {
+            let local = LocalSubjectId(u16::try_from(local).unwrap_or(u16::MAX));
+            builder.add_offsets(local, start, end, is_hom)?;
+        }
+        builder.add_offsets_of_all(subjects.andnot(&own), (start, end), is_hom)?;
+    }
     for ((local, start, end, _), is_hom) in stars {
         builder.add_offsets(*local, *start, *end, *is_hom)?;
     }

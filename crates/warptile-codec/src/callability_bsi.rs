@@ -21,6 +21,7 @@
 
 mod packed;
 pub mod spanning;
+mod spanning_build;
 mod spanning_wire;
 pub mod timeline;
 mod unite;
