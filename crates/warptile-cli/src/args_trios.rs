@@ -114,3 +114,26 @@ pub struct UpdArgs {
     #[arg(long, value_name = "FILE")]
     pub counts: Option<PathBuf>,
 }
+
+/// Arguments for `warptile heteroplasmy` (mitochondrial alleles of children and their mothers).
+#[derive(Debug, Args)]
+pub struct HeteroplasmyArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// The children. Only their mothers must be in the store.
+    #[command(flatten)]
+    pub trios: TrioArgs,
+    /// Which alleles to look at, by default all.
+    #[command(flatten)]
+    pub filter: FilterArgs,
+    /// Annotation for `--where`, see `warptile annotate`.
+    #[arg(long, value_name = "NAME")]
+    pub annotation: Option<String>,
+    /// List an allele if child or mother has at least this fraction of it.
+    #[arg(long, value_name = "FRACTION", default_value_t = 0.01)]
+    pub min_fraction: f64,
+    /// TSV output file with one line per child and allele.
+    #[arg(long, visible_alias = "output")]
+    pub out: PathBuf,
+}

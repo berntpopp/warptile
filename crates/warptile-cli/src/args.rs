@@ -86,6 +86,8 @@ pub enum Command {
     Roh(crate::args_roh::RohArgs),
     /// Find uniparental disomy: chromosomes or parts of them that a child has from one parent only.
     Upd(crate::args_trios::UpdArgs),
+    /// Show the fractions of mitochondrial alleles in children beside those in their mothers.
+    Heteroplasmy(crate::args_trios::HeteroplasmyArgs),
 }
 
 /// Arguments for `warptile init`.

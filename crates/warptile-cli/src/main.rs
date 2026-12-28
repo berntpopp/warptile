@@ -41,6 +41,7 @@ mod cmd_export_vcz;
 mod cmd_export_vrs;
 mod cmd_fields;
 mod cmd_gene_test;
+mod cmd_heteroplasmy;
 mod cmd_ingest;
 mod cmd_read;
 mod cmd_regions;
@@ -146,6 +147,7 @@ async fn main() -> ExitCode {
         Command::DeNovo(args) => output::is_stdout(&args.out),
         Command::Roh(args) => output::is_stdout(&args.out),
         Command::Upd(args) => output::is_stdout(&args.out),
+        Command::Heteroplasmy(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -217,6 +219,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::DeNovo(args) => cmd_de_novo::run_de_novo(&args).await,
         Command::Roh(args) => cmd_roh::run_roh(&args).await,
         Command::Upd(args) => cmd_upd::run_upd(&args).await,
+        Command::Heteroplasmy(args) => cmd_heteroplasmy::run_heteroplasmy(&args).await,
     }
 }
 

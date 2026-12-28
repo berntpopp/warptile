@@ -170,6 +170,7 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | `de-novo` | Finds alleles that children have and their parents do not, for all trios of a pedigree in one pass. The class tells whether a parent has reads of the allele (`possible_mosaic`). [Definitions](docs/spec/de-novo.md) |
 | `roh` | Finds runs of homozygosity of all persons in one pass (`--out`), with their total length for each person (`--totals`). [Method](docs/spec/roh.md) |
 | `upd` | Finds uniparental disomy in trios: isodisomy and heterodisomy with the sites that only one parent explains. [Method](docs/spec/upd.md) |
+| `heteroplasmy` | Shows the fraction of each mitochondrial allele in children beside that in their mothers. [Definitions](docs/spec/heteroplasmy.md) |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
@@ -645,5 +646,4 @@ shred must take effect immediately.
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md) and [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
 - [Cleanup of Outdated Files](docs/spec/cleanup-v1.md) and [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md), [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
-- [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md) and [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), and [Packed Objects](docs/spec/packed-objects-v1.md)
-- [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)
+- [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md) and [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), [Packed Objects](docs/spec/packed-objects-v1.md), and the [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)
