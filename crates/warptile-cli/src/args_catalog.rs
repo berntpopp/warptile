@@ -38,6 +38,9 @@ pub struct ReplaceArgs {
     /// Text to tell this import from others in `warptile callsets`, such as `2026-reanalysis`.
     #[arg(long, value_parser = crate::import_log::parse_label)]
     pub label: Option<String>,
+    /// Store imputed dosages too, see `warptile ingest`.
+    #[arg(long)]
+    pub dosages: bool,
 }
 
 /// Arguments for `warptile cleanup`.

@@ -169,6 +169,7 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
     let of_vcf = [
         ("--samples", args.samples.is_some()),
         ("--reference", args.reference.is_some()),
+        ("--dosages", args.dosages),
     ];
     if let Some((option, _)) = of_vcf.iter().find(|(_, given)| *given)
         && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf)

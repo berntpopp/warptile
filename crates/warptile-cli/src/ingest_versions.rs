@@ -2,6 +2,7 @@
 //! the same technology already.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde_json::{Value, json};
 use warptile_catalog::{CallsetDescriptor, CallsetStatus, INGEST_RULES_VERSION, WarptileEngine};
@@ -13,11 +14,13 @@ use warptile_io::{
 
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
-use crate::cmd_ingest::{ResolvedIngestParams, commit_scope_first};
+use crate::cmd_ingest::{Input, ResolvedIngestParams, commit_scope_first};
 use crate::cmd_versions::plan_index_change;
 use crate::cmd_write::{has_callset_of, refresh_summaries_after_adding, sync_contig_ploidy_kinds};
+use crate::dosage_import::{self, Source, prepare};
+use crate::dosage_layer::Person;
 use crate::erasure::{PendingErasure, Switch};
-use crate::import_log::{ImportRecord, ImportedFile};
+use crate::import_log::ImportRecord;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_identifiers, register_samples};
 use crate::named_sites::{AsidePlan, plan_aside};
 use crate::sample_columns::Sample;
@@ -65,7 +68,7 @@ pub async fn ingest(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    (options, map, input): (&VcfIngestOptions, Option<&SampleMap>, ImportedFile),
+    (options, map, (input, file)): (&VcfIngestOptions, Option<&SampleMap>, Input<'_>),
 ) -> Result<Value, CoreError> {
     let (headers, contigs) = (&mut meta.headers, &mut meta.contigs);
     let callsets = spool_vcf_or_bcf_path(
@@ -100,6 +103,8 @@ pub async fn ingest(
         |p: &&PlannedCallset| !matches!(steps.get(&p.callset), Some(Step::Stored(_)) | None);
     let new: Vec<PlannedCallset> = planned.iter().filter(is_new).cloned().collect();
     check_identifiers(engine, &new)?;
+    let source = file.map(|file| dosages_of(file, &planned, &steps));
+    let dosages = prepare(meta, new.iter().map(|p| p.callset), source)?;
 
     let mut report = Vec::new();
     if !new.is_empty() {
@@ -152,14 +157,35 @@ pub async fn ingest(
         })),
         _ => None,
     });
-    Ok(json!({
+    let report = json!({
         "status": if new.is_empty() { "unchanged" } else { "ingested" },
         "storage_profile": params.storage_profile.as_str(),
         "encrypted": cryptor.is_some(),
         "committed_seq": engine.current_snapshot().seq.0,
         "callsets": report,
         "already_stored": stored.collect::<Vec<_>>(),
-    }))
+    });
+    Ok(dosage_import::state(report, dosages))
+}
+
+/// Persons for whom the same file is stored get its dosages too.
+fn dosages_of<'a>(
+    (file, options): (&'a Path, &'a VcfIngestOptions),
+    planned: &[PlannedCallset],
+    steps: &BTreeMap<CallsetId, Step>,
+) -> Source<'a> {
+    let people = planned.iter().map(|p| Person {
+        callset: match steps.get(&p.callset) {
+            Some(Step::Stored(id)) => *id,
+            _ => p.callset,
+        },
+        subject: p.subject,
+    });
+    Source {
+        file,
+        options,
+        people: people.collect(),
+    }
 }
 
 fn planned(callsets: &SpooledCallsets) -> Vec<PlannedCallset> {

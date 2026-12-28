@@ -8,6 +8,7 @@ use warptile_core::{
     CallsetId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype,
 };
 
+use crate::dosage_layer::Person;
 use crate::store_meta::StoreMeta;
 
 const MAP_COLUMNS: [&str; 3] = ["sample", "subject_id", "sex"];
@@ -21,6 +22,16 @@ pub struct PlannedCallset {
     pub callset: CallsetId,
     /// Target subject.
     pub subject: GlobalSubjectId,
+}
+
+impl PlannedCallset {
+    /// Whose dosages those of this callset are.
+    pub const fn person(&self) -> Person {
+        Person {
+            subject: self.subject,
+            callset: self.callset,
+        }
+    }
 }
 
 /// Parsed `--samples` table.

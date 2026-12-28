@@ -59,6 +59,7 @@ mod compound_table;
 mod count_basis;
 mod coverage_input;
 mod coverage_layer;
+mod dosage_import;
 mod dosage_layer;
 mod erasure;
 mod field_catalog;
