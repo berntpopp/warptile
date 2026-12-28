@@ -284,17 +284,33 @@ fn nibble_lut_and_bitsliced_match_exact_dot_products() {
     let approx = proj.dot_diploid(&masked_het, &masked_hom);
     assert!((approx - exp_dot[0]).abs() < 0.05);
 
-    // M3: Tail-word masking past n_subjects + mixed diploid/haploid AN calculation.
+    // M3: Tail-word masking past n_subjects + mixed diploid/haploid AN & haploid 1/1 folding.
     let ys_tail: Vec<[f64; 1]> = vec![[1.0]; 100];
     let lut_tail = NibbleLut::new(&ys_tail);
     let all_ones = [u64::MAX; 2];
-    let hap_mask = [0x0000_0000_0000_00FF_u64, 0]; // 8 haploid subjects
+    let hap_mask = [0x0000_0000_0000_00FF_u64, 0]; // 8 haploid subjects (ids 0..8)
+    // Mark all 8 haploid subjects as hom_alt (`1/1`) to verify they fold to 1 copy (not 2).
+    let hom_hap = [0x0000_0000_0000_00FF_u64, 0];
+    let het_dip = [0xFFFF_FFFF_FFFF_FF00_u64, u64::MAX];
     let (tail_stats, tail_dot) =
-        lut_tail.fused_qc_and_dot_with_haploid(&all_ones, &[0; 2], &all_ones, &hap_mask);
+        lut_tail.fused_qc_and_dot_with_haploid(&het_dip, &hom_hap, &all_ones, &hap_mask);
     assert_eq!(tail_stats.n_called, 100);
     assert_eq!(tail_stats.n_haploid, 8);
+    assert_eq!(tail_stats.n_het, 100);
+    assert_eq!(tail_stats.n_hom_alt, 0);
     assert_eq!(tail_stats.an(), 192); // 2 * (100 - 8) + 8
+    assert_eq!(tail_stats.ac(), 100); // 92 diploid het + 8 folded haploid 1/1 -> 1
     assert!((tail_dot[0] - 100.0).abs() < 1e-12);
+    // Single haploid 1/1 subject: AC = 1, AN = 1, AF = 1.0, MAC = 0, dot = 1.0 * y[0].
+    let (single_hap, single_dot) =
+        lut_tail.fused_qc_and_dot_with_haploid(&[0, 0], &[1, 0], &[1, 0], &[1, 0]);
+    assert_eq!(single_hap.n_called, 1);
+    assert_eq!(single_hap.n_haploid, 1);
+    assert_eq!(single_hap.ac(), 1);
+    assert_eq!(single_hap.an(), 1);
+    assert_eq!(single_hap.mac(), 0);
+    assert!((single_hap.af() - 1.0).abs() < 1e-12);
+    assert!((single_dot[0] - 1.0).abs() < 1e-12);
 
     // M5: BitSlicedProjection handles NaN, Inf, and subnormal values cleanly.
     let non_finite = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 3.0, -1.0];
@@ -484,16 +500,39 @@ fn wsyl_gray_order_and_corrupt_wire_invariants() {
     bad_unph[len - 3..len].copy_from_slice(&e0);
     assert!(WsylBlock::decode_wire(&bad_unph).is_err());
 
-    // M1: Corrupt dict[0] != 0 and stray high bits (>= site_count) rejected.
-    let mut bad_d0 = blk.encode_wire().unwrap();
-    // Header(14) + site_keys(4*1=4) + dict_len(4) + comp_flag(1) = offset 23 for dict[0] u32.
-    if bad_d0[22] == 0 {
-        bad_d0[23] = 1; // dict[0] = 1 != 0
-        assert!(WsylBlock::decode_wire(&bad_d0).is_err());
-        let mut bad_hi = blk.encode_wire().unwrap();
-        bad_hi[23 + 4] |= 0x80; // bit 7 >= site_count(4)
-        assert!(WsylBlock::decode_wire(&bad_hi).is_err());
-    }
+    // M1: Unconditionally construct raw (COMP_FLAG_RAW = 0) WSYL frames to test dict[0] != 0
+    // and stray high bits (>= site_count) regardless of Zstd compression decisions.
+    let make_raw_wsyl = |dict_entries: &[u32]| -> Vec<u8> {
+        let mut w = warptile_core::wire::WireWriter::new();
+        w.write_raw(&warptile_codec::WSYL_TAG);
+        w.write_u8(warptile_codec::WSYL_VERSION);
+        w.write_u8(0); // flags
+        w.write_u32(2); // universe = 2
+        w.write_u8(4); // site_count = 4 (dict_width = 4)
+        w.write_u16(u16::try_from(dict_entries.len()).unwrap());
+        w.write_u8(1); // bits_per_id = 1 for dict_len = 2
+        for k in [0_u64, 1, 1, 1] {
+            w.write_varint_u64(k);
+        }
+        let mut dict_raw = vec![warptile_codec::COMP_FLAG_RAW];
+        let mut prev = 0_u32;
+        for &pat in dict_entries {
+            dict_raw.extend_from_slice(&(pat ^ prev).to_le_bytes());
+            prev = pat;
+        }
+        w.write_bytes_u32(&dict_raw).unwrap();
+        // 2 subjects x 1 bit = 1 byte per haplotype -> 2 bytes total (all zeros).
+        w.write_bytes_u32(&[warptile_codec::COMP_FLAG_RAW, 0, 0])
+            .unwrap();
+        w.write_varint_u64(0); // 0 unphased exceptions
+        w.into_bytes()
+    };
+    // Sanity: valid raw WSYL decodes cleanly.
+    assert!(WsylBlock::decode_wire(&make_raw_wsyl(&[0, 0b0101])).is_ok());
+    // dict[0] != 0 MUST be rejected.
+    assert!(WsylBlock::decode_wire(&make_raw_wsyl(&[1, 0b0101])).is_err());
+    // Stray high bit (bit 4 >= site_count 4) MUST be rejected.
+    assert!(WsylBlock::decode_wire(&make_raw_wsyl(&[0, 0b1_0001])).is_err());
 
     // Out-of-range unphased subject rejected on encode.
     let bad_inp = [WsylSiteInput {
@@ -507,23 +546,67 @@ fn wsyl_gray_order_and_corrupt_wire_invariants() {
 
 #[test]
 fn adaptive_split_handles_over_u16_max_unique_64bit_haplotypes() {
-    // H3: 40,000 subjects => 80,000 haplotypes (> 65,535 unique 64-bit patterns), which would
-    // fail if encode_adaptive called encode() before splitting.
-    let universe = 40_000_u32;
-    let raw = synthetic_founder_cohort(universe, 64, 100_000);
-    let inputs: Vec<WsylSiteInput<'_>> = raw
-        .iter()
-        .map(|(k, h0, h1, u)| WsylSiteInput {
-            site_key: *k,
-            hap0: h0,
-            hap1: h1,
-            unphased: u,
+    // H3: Deterministically generate 70,000 strictly distinct 64-bit haplotypes (> u16::MAX =
+    // 65,535) across 35,000 subjects so single-block WsylBlock::encode overflows u16::MAX while
+    // WsylBlock::encode_adaptive splits recursively and round-trips every genotype.
+    let universe = 35_000_u32;
+    let words = usize::try_from(universe).unwrap().div_ceil(64);
+    let mut h0 = vec![vec![0_u64; words]; 64];
+    let mut h1 = vec![vec![0_u64; words]; 64];
+    let mut distinct = std::collections::HashSet::with_capacity(70_000);
+    for s in 0..usize::try_from(universe).unwrap() {
+        let k0 = u64::try_from(s * 2 + 1).unwrap();
+        let k1 = u64::try_from(s * 2 + 2).unwrap();
+        // Spread pattern bits across both low (0..17) and high (32..49) halves.
+        let p0 = (k0 & 0x1_FFFF) | ((k0.wrapping_mul(2_654_435_761) & 0x1_FFFF) << 32);
+        let p1 = (k1 & 0x1_FFFF) | ((k1.wrapping_mul(2_654_435_761) & 0x1_FFFF) << 32);
+        distinct.insert(p0);
+        distinct.insert(p1);
+        let (w, mask) = (s >> 6, 1_u64 << (s & 63));
+        for b in 0..64_usize {
+            if (p0 >> b) & 1 != 0 {
+                h0[b][w] |= mask;
+            }
+            if (p1 >> b) & 1 != 0 {
+                h1[b][w] |= mask;
+            }
+        }
+    }
+    assert!(
+        distinct.len() > usize::from(u16::MAX),
+        "precondition failed: only {} unique 64-bit patterns",
+        distinct.len()
+    );
+    let inputs: Vec<WsylSiteInput<'_>> = (0..64_usize)
+        .map(|b| WsylSiteInput {
+            site_key: u32::try_from(b).unwrap(),
+            hap0: &h0[b],
+            hap1: &h1[b],
+            unphased: &[],
         })
         .collect();
+    // Direct 64-site encode MUST fail because unique patterns exceed u16::MAX.
+    assert!(WsylBlock::encode(universe, &inputs).is_err());
+    // Adaptive encode MUST split cleanly before failing and preserve all 64 sites.
     let blocks = WsylBlock::encode_adaptive(universe, &inputs).unwrap();
     assert!(blocks.len() >= 2);
     let total_sites: usize = blocks.iter().map(|b| b.site_keys().len()).sum();
     assert_eq!(total_sites, 64);
+    // Spot-check round-trip dosage parity on first and last subject across all blocks.
+    let mut site_offset = 0_usize;
+    for blk in &blocks {
+        for (bit_idx, &key) in blk.site_keys().iter().enumerate() {
+            assert_eq!(usize::try_from(key).unwrap(), site_offset + bit_idx);
+            let b_u8 = u8::try_from(bit_idx).unwrap();
+            for s in [0_u16, 17, 19_999, 34_999] {
+                let s_idx = usize::from(s);
+                let exp0 = (h0[site_offset + bit_idx][s_idx >> 6] >> (s_idx & 63)) & 1 != 0;
+                let exp1 = (h1[site_offset + bit_idx][s_idx >> 6] >> (s_idx & 63)) & 1 != 0;
+                assert_eq!(blk.haplotypes(b_u8, s), (exp0, exp1));
+            }
+        }
+        site_offset += blk.site_keys().len();
+    }
 }
 
 #[test]

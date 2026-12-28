@@ -291,8 +291,8 @@ impl RareSiteBacking {
             .collect()
     }
 
-    /// Populates `het_words` and `hom_words` directly from inline `u16` slices; returns
-    /// `(has_het, has_hom)`.
+    /// ORs `het` and `hom` carrier bits from the inline `u16` slices into caller-zeroed word
+    /// buffers; returns `(has_het, has_hom)`.
     pub fn fill_het_hom_words(&self, het_words: &mut [u64], hom_words: &mut [u64]) -> (bool, bool) {
         if self.carriers.is_empty() {
             return (false, false);

@@ -214,11 +214,14 @@ impl<const T: usize> NibbleLut<T> {
                 continue;
             }
             n_called = n_called.wrapping_add(u64::from(mask.count_ones()));
-            if let Some(&hap_w) = haploid_mask.get(w_idx) {
-                n_haploid = n_haploid.wrapping_add(u64::from((hap_w & mask).count_ones()));
-            }
-            let w_het = het.get(w_idx).copied().unwrap_or(0) & mask;
-            let w_hom = hom.get(w_idx).copied().unwrap_or(0) & mask;
+            let hap = haploid_mask.get(w_idx).copied().unwrap_or(0) & mask;
+            n_haploid = n_haploid.wrapping_add(u64::from(hap.count_ones()));
+            let raw_het = het.get(w_idx).copied().unwrap_or(0) & mask;
+            let raw_hom = hom.get(w_idx).copied().unwrap_or(0) & mask;
+            // Haploid subjects (e.g. chrX non-PAR males) carry at most 1 copy: fold `1/1` into
+            // single-copy `1` so AC, AN, AF, MAC, and dosage dot products match cascade_kernel.
+            let w_hom = raw_hom & !hap;
+            let w_het = (raw_het & !w_hom) | (raw_hom & hap);
             if w_het != 0 {
                 n_het = n_het.wrapping_add(u64::from(w_het.count_ones()));
                 accum_word_nibble(groups, w_het, &mut het_even, &mut het_odd);

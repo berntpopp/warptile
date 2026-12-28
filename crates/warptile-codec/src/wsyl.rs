@@ -8,7 +8,7 @@
 //! * **Bit-packed haplotype syllable IDs** `h0_syl: Vec<u16>`, `h1_syl: Vec<u16>` (`ceil(log2 U)`
 //!   bits per haplotype) + lightweight sparse unphased-het exception list.
 //! * **$O(1)$ point & `--samples` subset dosage lookup** with zero PBWT prefix scan.
-//! * **$O(1)$ GDPR subject scrub** with zero-refcount dictionary compaction.
+//! * **$O(W + U)$ GDPR subject scrub** with zero-refcount dictionary compaction.
 //! * **L1D dictionary-factored Mailman matmul (`X^T Y`)** in `O((2W + popcnt(D)) * T)`.
 //!
 //! Wire-compatible behind opt-in versioned flag [`WSYL_WSTP_FLAG`]; existing `.wtl` readers
