@@ -11,6 +11,7 @@ use warptile_core::{AlleleUid, CoreError, PartitionKind, WindowId};
 use super::VcfIngestOptions;
 use super::bcf_columns::BcfColumns;
 use super::bulk_parse::{HeaderInfo, TagType, parse_raw_info};
+use super::format_fields::parse_gt_str;
 use super::genotype::{Gt, GtKind};
 use super::pipeline::for_each_batch;
 use super::site::{IngestStreamState, StagedLine, precompute_site_alts, stage_line};
@@ -246,6 +247,11 @@ impl Context<'_> {
         }
         precompute_site_alts(&mut site, self.options)?;
         let alleles = site.precomputed_alts.len();
+        if alleles > usize::from(u16::MAX) {
+            return Err(refused(format!(
+                "FORMAT/{name} on a site with {alleles} ALT alleles exceeds u16::MAX"
+            )));
+        }
         let none = || Differences {
             has_copies: false,
             is_thousandths: true,
@@ -255,10 +261,10 @@ impl Context<'_> {
         let mut differences: Vec<Differences> = (0..alleles).map(|_| none()).collect();
         let mut dosages = Vec::with_capacity(alleles);
         let mut samples = 0_usize;
-        let add = |sample: u32, gt: Gt, values: &[f64]| {
+        let add = |sample: u32, called: Option<(u8, [u16; 2])>, values: &[f64]| {
             samples = samples.saturating_add(1);
             let has_dosage = !values.is_empty() && !values.iter().any(|v| v.is_nan());
-            let Some((copies, called)) = called_alleles(gt)? else {
+            let Some((copies, called)) = called else {
                 counts.without_genotype += u64::from(has_dosage);
                 return Ok(());
             };
@@ -267,8 +273,8 @@ impl Context<'_> {
                 return Ok(());
             }
             self.dosages(values, copies, alleles, &mut dosages)?;
-            for ((of_allele, dosage), number) in differences.iter_mut().zip(&dosages).zip(1_u8..) {
-                let has = |allele: &u8| i32::from(*allele == number);
+            for ((of_allele, dosage), number) in differences.iter_mut().zip(&dosages).zip(1_u16..) {
+                let has = |allele: &u16| i32::from(*allele == number);
                 let whole = called.iter().take(copies.into()).map(has).sum();
                 of_allele.push(sample, *dosage, whole, copies);
             }
@@ -393,14 +399,39 @@ impl Context<'_> {
 }
 
 /// Number of copies and alleles of a genotype; `None` if one is missing.
-fn called_alleles(gt: Gt) -> Result<Option<(u8, [u8; 2])>, CoreError> {
+fn called_alleles(gt: Gt) -> Result<Option<(u8, [u16; 2])>, CoreError> {
     match gt.kind() {
-        GtKind::Diploid { first, second, .. } => Ok(Some((2, [first, second]))),
+        GtKind::Diploid { first, second, .. } => {
+            Ok(Some((2, [u16::from(first), u16::from(second)])))
+        }
         GtKind::Other if gt.is_long() => Err(refused(
             "dosages of a genotype with more than two alleles are not supported",
         )),
-        GtKind::Other if gt.is_haploid() => Ok(Some((1, [gt.max_allele(), 0]))),
+        GtKind::Other if gt.is_haploid() => Ok(Some((1, [u16::from(gt.max_allele()), 0]))),
         GtKind::Missing | GtKind::Other => Ok(None),
+    }
+}
+
+/// Parses a text genotype, supporting `VCFv4.4+` leading phase (`|0|1`) and allele indices `> 254`.
+fn called_alleles_text(genotype: &[u8]) -> Result<Option<(u8, [u16; 2])>, CoreError> {
+    let stripped = match genotype {
+        [b'|' | b'/', rest @ ..] if !rest.is_empty() => rest,
+        other => other,
+    };
+    let gt = Gt::of_text(stripped);
+    if !gt.is_long() {
+        return called_alleles(gt);
+    }
+    let text =
+        std::str::from_utf8(genotype).map_err(|_| refused("dosage genotype is not valid UTF-8"))?;
+    let call = parse_gt_str(text)?;
+    match call.alleles.as_slice() {
+        [] => Ok(None),
+        [a] => Ok(a.map(|a| (1, [a, 0]))),
+        [a, b] => Ok(a.zip(*b).map(|(a, b)| (2, [a, b]))),
+        _ => Err(refused(
+            "dosages of a genotype with more than two alleles are not supported",
+        )),
     }
 }
 
@@ -448,7 +479,7 @@ fn read_text(
     tail: &str,
     gt: usize,
     field: usize,
-    mut add: impl FnMut(u32, Gt, &[f64]) -> Result<(), CoreError>,
+    mut add: impl FnMut(u32, Option<(u8, [u16; 2])>, &[f64]) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     let mut values = Vec::new();
     for (cell, sample) in tail.as_bytes().split(|b| *b == b'\t').zip(0_u32..) {
@@ -463,7 +494,7 @@ fn read_text(
                 }
             }
         }
-        add(sample, Gt::of_text(genotype), &values)?;
+        add(sample, called_alleles_text(genotype)?, &values)?;
     }
     Ok(())
 }
@@ -473,7 +504,7 @@ fn read_record(
     columns: &BcfColumns,
     gt: usize,
     field: usize,
-    mut add: impl FnMut(u32, Gt, &[f64]) -> Result<(), CoreError>,
+    mut add: impl FnMut(u32, Option<(u8, [u16; 2])>, &[f64]) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     let mut values = Vec::new();
     let mut sample = 0_u32;
@@ -486,7 +517,7 @@ fn read_record(
         if values.iter().any(|v| v.is_infinite()) {
             return Err(refused("a dosage is infinite"));
         }
-        add(sample, gt, &values)?;
+        add(sample, called_alleles(gt)?, &values)?;
         sample = sample.saturating_add(1);
     }
     Ok(())
@@ -495,3 +526,61 @@ fn read_record(
 #[cfg(test)]
 #[path = "dosages_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod extra_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    #[test]
+    fn leading_phase_and_high_multiallelic_dosages_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = String::from(
+            "##fileformat=VCFv4.4\n\
+             ##contig=<ID=1,length=1000000>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"\">\n\
+             ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+             1\t100\t.\tA\tC\t.\t.\t.\tGT:DS\t|0|1:0.9\t/1/1:1.8\n",
+        );
+        // 260 distinct ALT alleles (indices 1..=260, crossing the old u8 boundary at 255).
+        let alts: Vec<String> = (0..260)
+            .map(|i| format!("A{}", "C".repeat(i + 1)))
+            .collect();
+        let mut ds_s1 = vec!["0"; 260];
+        let mut ds_s2 = vec!["0"; 260];
+        ds_s1[259] = "0.9";
+        ds_s2[259] = "0.2";
+        writeln!(
+            text,
+            "1\t200\t.\tA\t{}\t.\t.\t.\tGT:DS\t0/260:{}\t0/0:{}",
+            alts.join(","),
+            ds_s1.join(","),
+            ds_s2.join(",")
+        )
+        .unwrap();
+        let path = dir.path().join("high.vcf");
+        std::fs::write(&path, &text).unwrap();
+        let mut alleles = Vec::new();
+        let (_, counts) = read_dosages(
+            &path,
+            &VcfIngestOptions::default(),
+            &mut ContigRegistry::new(),
+            |batch| {
+                alleles.extend(batch);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(counts.alleles, 261);
+        assert_eq!(alleles.len(), 261);
+        // Leading-phase site: |0|1 (whole=1, ds=0.9 -> -100), /1/1 (whole=2, ds=1.8 -> -200).
+        assert_eq!(alleles[0].differences, vec![(0, -100), (1, -200)]);
+        // 260th ALT allele (index 259 in 0-based alt vec -> allele #260):
+        // S1 has 0/260 (whole=1, ds=0.9 -> -100), S2 has 0/0 (whole=0, ds=0.2 -> +200).
+        assert_eq!(alleles[260].differences, vec![(0, -100), (1, 200)]);
+    }
+}

@@ -5,6 +5,7 @@
 //! state before. If there is one, or if the store is remote and nobody can know, the files stay.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -29,13 +30,16 @@ fn readers_lock(access: &StoreAccessArgs) -> Result<Option<PathBuf>, CoreError> 
     })
 }
 
-fn open_lock_file(path: &Path) -> std::io::Result<File> {
+fn open_reader_lock_file(path: &Path) -> std::io::Result<File> {
     // The lock needs no permission to write, which a reader may not have.
-    File::open(path).or_else(|_| {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        options.open(path)
-    })
+    File::open(path).or_else(|_| open_writer_lock_file(path))
+}
+
+fn open_writer_lock_file(path: &Path) -> std::io::Result<File> {
+    // Exclusive `flock` requires a writable fd on NFSv4 (`EBADF` on `O_RDONLY`).
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    options.open(path)
 }
 
 /// Tells other commands that this one reads the store, until the result is dropped. Must be called
@@ -45,12 +49,92 @@ pub(crate) fn announce_reader(access: &StoreAccessArgs) -> Result<Option<File>, 
     let Some(path) = readers_lock(access)? else {
         return Ok(None);
     };
-    let file = open_lock_file(&path).ok();
+    let file = open_reader_lock_file(&path).ok();
     Ok(file.filter(|file| file.lock_shared().is_ok()))
+}
+
+/// Network and cluster filesystems whose clients may cache directory listings (`acdirmin` /
+/// `acdirmax` on `NFSv4`) across nodes, so immediate deletion of newly superseded files can cause
+/// transient `ENOENT` on remote readers even when no reader currently holds `.readers.lock`.
+#[cfg(target_os = "linux")]
+const NETWORK_FS_TYPES: &[&str] = &[
+    "nfs",
+    "nfs4",
+    "ceph",
+    "fuse.ceph",
+    "lustre",
+    "beegfs",
+    "gpfs",
+    "cifs",
+    "smb3",
+    "sshfs",
+    "glusterfs",
+    "panfs",
+    "wekafs",
+];
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+#[cfg(target_os = "linux")]
+fn mountinfo_fs_type(mountinfo: &str, canonical_path: &Path) -> Option<String> {
+    let target = canonical_path.to_str()?;
+    let mut best: Option<(usize, String)> = None;
+    for line in mountinfo.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(raw_mount) = pre.split(' ').nth(4) else {
+            continue;
+        };
+        let Some(fs_type) = post.split(' ').next() else {
+            continue;
+        };
+        let mount = unescape_mountinfo_path(raw_mount);
+        let matches = mount == "/"
+            || target == mount
+            || target
+                .strip_prefix(mount.as_str())
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matches && best.as_ref().is_none_or(|(len, _)| mount.len() > *len) {
+            best = Some((mount.len(), fs_type.to_owned()));
+        }
+    }
+    best.map(|(_, fs_type)| fs_type)
+}
+
+#[cfg(target_os = "linux")]
+fn is_network_filesystem(path: &Path) -> bool {
+    let existing = path
+        .ancestors()
+        .find(|p| p.exists())
+        .and_then(|p| p.canonicalize().ok());
+    let Some(canonical) = existing else {
+        return false;
+    };
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    mountinfo_fs_type(&mountinfo, &canonical)
+        .is_some_and(|fs_type| NETWORK_FS_TYPES.contains(&fs_type.as_str()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_network_filesystem(_path: &Path) -> bool {
+    false
 }
 
 /// Whether no other command uses the store. One that starts later sees the current state, so this
 /// remains true for everything that is outdated now. The caller must hold the write lock.
+///
+/// Always returns `false` on network/cluster filesystems (`NFSv4`, `CephFS`, Lustre, `BeeGFS`, GPFS)
+/// where other nodes can hold cached directory listings for up to `acdirmax` seconds; outdated
+/// objects there are reclaimed after `gc_grace` by `warptile cleanup`.
 fn is_exclusive(access: &StoreAccessArgs) -> Result<bool, CoreError> {
     let Some(path) = readers_lock(access)? else {
         return Ok(false);
@@ -64,11 +148,22 @@ fn is_exclusive(access: &StoreAccessArgs) -> Result<bool, CoreError> {
     {
         return Ok(false);
     }
+    if is_network_filesystem(&path) {
+        return Ok(false);
+    }
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)
             .map_err(|e| CoreError::Storage(format!("create {}: {e}", directory.display())))?;
     }
-    Ok(open_lock_file(&path).is_ok_and(|file| file.try_lock().is_ok()))
+    let file = match open_writer_lock_file(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => match File::open(&path) {
+            Ok(file) => file,
+            Err(_) => return Ok(false),
+        },
+        Err(_) => return Ok(false),
+    };
+    Ok(file.try_lock().is_ok())
 }
 
 /// Deletes what the commits of `engine` made outdated, unless another command still reads the store.
@@ -171,4 +266,75 @@ async fn cleanup(args: &CleanupArgs) -> Result<serde_json::Value, CoreError> {
         answer.insert("status".to_owned(), json!(status));
     }
     Ok(answer)
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn is_exclusive_falls_back_to_readonly_open_on_permission_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dir = dir.path().join(META_DIR);
+        fs::create_dir_all(&meta_dir).unwrap();
+        let lock_path = meta_dir.join(READERS_LOCK_FILE);
+        fs::write(&lock_path, b"").unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let access = StoreAccessArgs {
+            store: dir.path().display().to_string(),
+            local_state_dir: None,
+            keyring: None,
+            plaintext: true,
+            wait_for_writer: 0,
+            shared: std::sync::Arc::default(),
+        };
+        assert!(is_exclusive(&access).unwrap());
+        let reader = announce_reader(&access).unwrap();
+        assert!(reader.is_some());
+        assert!(!is_exclusive(&access).unwrap());
+        drop(reader);
+        assert!(is_exclusive(&access).unwrap());
+
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_detects_network_and_local_filesystems() {
+        let sample = "\
+22 1 253:0 / / rw,relatime shared:1 - xfs /dev/root rw
+89 22 0:42 / /home rw,relatime shared:40 - nfs4 srv:/scratch/user rw
+90 22 0:43 / /home/local-nvme rw,relatime shared:41 - ext4 /dev/nvme0n1 rw
+91 22 0:44 / /mnt/cluster-fs rw,relatime shared:42 - ceph 192.0.2.10:/hpc rw
+92 22 0:45 / /mnt/beegfs\\040scratch rw,relatime shared:43 - beegfs beegfs_nodev rw
+";
+        assert_eq!(
+            mountinfo_fs_type(sample, Path::new("/tmp/store")).as_deref(),
+            Some("xfs")
+        );
+        assert_eq!(
+            mountinfo_fs_type(sample, Path::new("/home/user/store")).as_deref(),
+            Some("nfs4")
+        );
+        assert_eq!(
+            mountinfo_fs_type(sample, Path::new("/home/local-nvme/store")).as_deref(),
+            Some("ext4")
+        );
+        assert_eq!(
+            mountinfo_fs_type(sample, Path::new("/mnt/cluster-fs/scratch/wt")).as_deref(),
+            Some("ceph")
+        );
+        assert_eq!(
+            mountinfo_fs_type(sample, Path::new("/mnt/beegfs scratch/wt")).as_deref(),
+            Some("beegfs")
+        );
+        assert_eq!(
+            mountinfo_fs_type(sample, Path::new("/home2/user")).as_deref(),
+            Some("xfs")
+        );
+    }
 }

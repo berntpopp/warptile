@@ -14,6 +14,36 @@ const FALLBACK: u64 = 4 << 30;
 /// one for each fold and their sum.
 const PRODUCTS: u64 = 6;
 
+/// Parses reclaimable file page-cache bytes (`inactive_file` on cgroup v2, `total_inactive_file`
+/// on cgroup v1) from a cgroup `memory.stat` file.
+fn parse_cgroup_inactive_file(stat_text: &str, key: &str) -> u64 {
+    stat_text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let name = parts.next()?;
+            let value = parts.next()?;
+            (name == key).then(|| value.parse::<u64>().ok()).flatten()
+        })
+        .unwrap_or(0)
+}
+
+/// Computes remaining cgroup memory headroom, excluding reclaimable file cache.
+fn cgroup_free_bytes(
+    max_text: &str,
+    current_text: Option<&str>,
+    stat_text: Option<&str>,
+    stat_key: &str,
+) -> Option<u64> {
+    let max = max_text.trim().parse::<u64>().ok()?;
+    let current = current_text
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let inactive_file = stat_text.map_or(0, |text| parse_cgroup_inactive_file(text, stat_key));
+    let used = current.saturating_sub(inactive_file);
+    Some(max.saturating_sub(used))
+}
+
 /// Half of the memory that is free.
 pub(crate) fn half_of_free_memory() -> u64 {
     let number = |text: &str| text.trim().parse::<u64>().ok();
@@ -21,13 +51,34 @@ pub(crate) fn half_of_free_memory() -> u64 {
         let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"));
         number(line?.trim_end_matches("kB")).map(|kb| kb.saturating_mul(1024))
     });
-    // The limit of a container.
-    let paths = [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ];
-    let limits = paths.iter().filter_map(|path| read_to_string(path).ok());
-    let limits = limits.filter_map(|text| number(&text));
+    // The remaining headroom under a container limit (cgroup v2, then v1).
+    let cgroup_free = |max_path: &str, current_path: &str, stat_path: &str, stat_key: &str| {
+        let max_text = read_to_string(max_path).ok()?;
+        let current_text = read_to_string(current_path).ok();
+        let stat_text = read_to_string(stat_path).ok();
+        cgroup_free_bytes(
+            &max_text,
+            current_text.as_deref(),
+            stat_text.as_deref(),
+            stat_key,
+        )
+    };
+    let limits = [
+        cgroup_free(
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory.current",
+            "/sys/fs/cgroup/memory.stat",
+            "inactive_file",
+        ),
+        cgroup_free(
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+            "/sys/fs/cgroup/memory/memory.stat",
+            "total_inactive_file",
+        ),
+    ]
+    .into_iter()
+    .flatten();
     system
         .into_iter()
         .chain(limits)
@@ -235,5 +286,62 @@ mod tests {
         assert!(size.plan(fit + 2_000, 0, memory).is_none());
         let error = size.too_little(10, 1_000).to_string();
         assert!(error.ends_with("fewer sites do not help"), "{error}");
+    }
+
+    #[test]
+    fn cgroup_free_memory_excludes_reclaimable_page_cache() {
+        let gib: u64 = 1 << 30;
+        let v2_stat = "\
+anon 1073741824
+file 6442450944
+inactive_anon 0
+active_anon 1073741824
+inactive_file 5368709120
+active_file 1073741824
+";
+        assert_eq!(
+            parse_cgroup_inactive_file(v2_stat, "inactive_file"),
+            5 * gib
+        );
+        // 8 GiB limit, 7 GiB current (5 GiB warm page cache + 2 GiB active) -> 6 GiB free.
+        assert_eq!(
+            cgroup_free_bytes(
+                &(8 * gib).to_string(),
+                Some(&(7 * gib).to_string()),
+                Some(v2_stat),
+                "inactive_file",
+            ),
+            Some(6 * gib)
+        );
+        // Cgroup v1 uses `total_inactive_file` and must not confuse it with `inactive_file`.
+        let v1_stat = "\
+inactive_file 1073741824
+total_cache 6442450944
+total_inactive_file 5368709120
+";
+        assert_eq!(
+            cgroup_free_bytes(
+                &(8 * gib).to_string(),
+                Some(&(7 * gib).to_string()),
+                Some(v1_stat),
+                "total_inactive_file",
+            ),
+            Some(6 * gib)
+        );
+        // Unlimited cgroup v2 (`max`) returns `None`.
+        assert_eq!(
+            cgroup_free_bytes("max\n", Some("1000"), Some(v2_stat), "inactive_file"),
+            None
+        );
+        // Missing `memory.stat` falls back cleanly to `limit - current`.
+        assert_eq!(
+            cgroup_free_bytes(
+                &(8 * gib).to_string(),
+                Some(&(7 * gib).to_string()),
+                None,
+                "inactive_file",
+            ),
+            Some(gib)
+        );
     }
 }

@@ -167,48 +167,51 @@ pub(crate) fn second_step(
     let known = cohort.known.get(nth).map_or(&[][..], Vec::as_slice);
     let effects = combine(cohort, predictions, nth, &y, plan.fits)?;
 
-    // What each amount of shrinkage leaves unexplained.
-    let mut left = vec![0.0_f64; effects.len()];
-    for (fold, range) in folds.ranges().enumerate() {
-        for piece in pieces(&range) {
-            let columns = predictions.read(of, &piece)?;
-            let values = y.get(piece.clone()).unwrap_or_default();
-            let known = known.get(piece.clone()).unwrap_or_default();
-            for (left, effects) in left.iter_mut().zip(&effects) {
-                let mut whole = vec![0.0_f64; piece.len()];
-                for (column, effect) in columns.iter().zip(effects.get(fold).into_iter().flatten())
-                {
-                    for (sum, x) in whole.iter_mut().zip(column.iter()) {
-                        *sum += effect * f64::from(*x);
-                    }
-                }
-                let values = values.iter().zip(&whole).zip(known);
-                let values = values.filter(|(_, known)| **known);
-                *left += values.map(|((y, x), _)| (y - x) * (y - x)).sum::<f64>();
-            }
-        }
-    }
+    let ranges: Vec<Range<usize>> = folds.ranges().collect();
+    let min_len = if predictions.in_file() {
+        ranges.len()
+    } else {
+        1
+    };
+    let left = unexplained(predictions, of, &y, known, &effects, &ranges)?;
     let best = left.iter().zip(&effects);
     let best = best.min_by(|a, b| a.0.total_cmp(b.0));
     let (left, effects) = best.map_or((0.0, &[][..]), |(left, e)| (*left, e.as_slice()));
 
     let of_contig = predictions.predictors();
-    let mut parts = vec![vec![0_f32; slots]; contigs];
-    for (effects, range) in effects.iter().zip(folds.ranges()) {
-        for piece in pieces(&range) {
-            let columns = predictions.read(of, &piece)?;
-            let mut sums = vec![vec![0.0_f64; piece.len()]; contigs];
-            for ((contig, column), effect) in of_contig.iter().zip(&columns).zip(effects) {
-                let sums = sums.get_mut(*contig).into_iter().flatten();
-                for (sum, x) in sums.zip(column.iter()) {
-                    *sum += effect * f64::from(*x);
+    let scale = cohort.scales.get(nth).copied().unwrap_or(1.0);
+    let fold_parts: Vec<Vec<Vec<f32>>> = effects
+        .par_iter()
+        .zip(&ranges)
+        .with_min_len(min_len)
+        .map(|(effects, range)| {
+            let mut fold_out = vec![vec![0_f32; range.len()]; contigs];
+            for piece in pieces(range) {
+                let columns = predictions.read(of, &piece)?;
+                let mut sums = vec![vec![0.0_f64; piece.len()]; contigs];
+                for ((contig, column), effect) in of_contig.iter().zip(&columns).zip(effects) {
+                    let sums = sums.get_mut(*contig).into_iter().flatten();
+                    for (sum, x) in sums.zip(column.iter()) {
+                        *sum += effect * f64::from(*x);
+                    }
+                }
+                let local =
+                    piece.start.saturating_sub(range.start)..piece.end.saturating_sub(range.start);
+                for (part, sums) in fold_out.iter_mut().zip(&sums) {
+                    let part = part.get_mut(local.clone()).into_iter().flatten();
+                    for (out, sum) in part.zip(sums) {
+                        *out = single(*sum * scale);
+                    }
                 }
             }
-            for (part, sums) in parts.iter_mut().zip(&sums) {
-                let part = part.get_mut(piece.clone()).into_iter().flatten();
-                for (out, sum) in part.zip(sums) {
-                    *out = single(*sum);
-                }
+            Ok(fold_out)
+        })
+        .collect::<Result<_, CoreError>>()?;
+    let mut parts = vec![vec![0_f32; slots]; contigs];
+    for (fold_out, range) in fold_parts.into_iter().zip(&ranges) {
+        for (part, from) in parts.iter_mut().zip(fold_out) {
+            for (dst, src) in part.get_mut(range.clone()).into_iter().flatten().zip(from) {
+                *dst = src;
             }
         }
     }
@@ -225,6 +228,58 @@ pub(crate) fn second_step(
         explained: 1.0 - left / dot(&y, &y).max(f64::MIN_POSITIVE),
         parts: parts.collect(),
     })
+}
+
+/// What each amount of shrinkage leaves unexplained (per piece, summed in order for bit-exactness).
+fn unexplained(
+    predictions: &Predictions,
+    of: (usize, usize),
+    y: &[f64],
+    known: &[bool],
+    effects: &[Vec<Vec<f64>>],
+    ranges: &[Range<usize>],
+) -> Result<Vec<f64>, CoreError> {
+    let min_len = if predictions.in_file() {
+        ranges.len()
+    } else {
+        1
+    };
+    let by_fold: Vec<Vec<Vec<f64>>> = ranges
+        .par_iter()
+        .enumerate()
+        .with_min_len(min_len)
+        .map(|(fold, range)| {
+            let mut per_shrinkage = vec![Vec::new(); effects.len()];
+            for piece in pieces(range) {
+                let columns = predictions.read(of, &piece)?;
+                let values = y.get(piece.clone()).unwrap_or_default();
+                let known = known.get(piece.clone()).unwrap_or_default();
+                for (out, effects) in per_shrinkage.iter_mut().zip(effects) {
+                    let mut whole = vec![0.0_f64; piece.len()];
+                    for (column, effect) in
+                        columns.iter().zip(effects.get(fold).into_iter().flatten())
+                    {
+                        for (sum, x) in whole.iter_mut().zip(column.iter()) {
+                            *sum += effect * f64::from(*x);
+                        }
+                    }
+                    let values = values.iter().zip(&whole).zip(known);
+                    let values = values.filter(|(_, known)| **known);
+                    out.push(values.map(|((y, x), _)| (y - x) * (y - x)).sum::<f64>());
+                }
+            }
+            Ok(per_shrinkage)
+        })
+        .collect::<Result<_, CoreError>>()?;
+    let mut left = vec![0.0_f64; effects.len()];
+    for fold_pieces in by_fold {
+        for (left, pieces) in left.iter_mut().zip(fold_pieces) {
+            for part in pieces {
+                *left += part;
+            }
+        }
+    }
+    Ok(left)
 }
 
 /// Effects of the predictors on a trait, fitted to the other folds.

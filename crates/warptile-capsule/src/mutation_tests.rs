@@ -39,6 +39,7 @@ fn contig_one(d: &WarpCapsuleData) -> GroupInput<'_> {
             .collect(),
         witnesses: d.witnesses.iter().filter(|w| w.contig == one).collect(),
         packed: Vec::new(),
+        shared: Vec::new(),
     }
 }
 

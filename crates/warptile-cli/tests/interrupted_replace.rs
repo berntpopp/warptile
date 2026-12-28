@@ -97,7 +97,7 @@ fn names_alleles_and_genotypes_belong_together_after_any_crash() {
             let after = state(&store);
             let committed = after != before;
             if committed {
-                assert_eq!(after.0, ["200:2", "300:2"], "{context}");
+                assert_eq!(after.0, ["100:0", "200:2", "300:2"], "{context}");
                 assert_eq!(after.1, ["new=0/1", "other=0/1"], "{context}");
             }
             seen[usize::from(committed)] = true;

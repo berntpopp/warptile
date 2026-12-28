@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use warptile_core::CoreError;
 
 use crate::analytics::{u64_to_f64, usize_to_f64};
@@ -300,6 +301,27 @@ impl Design {
     }
 
     fn regress_sites(
+        &self,
+        table: &Table,
+        sites: &[SiteGenotypes],
+        planes: &[Option<Planes<'_>>],
+        out: &mut [Vec<GwasTraitResult>],
+    ) {
+        const CHUNK: usize = 32;
+        if sites.len() >= 64 {
+            sites
+                .par_chunks(CHUNK)
+                .zip(planes.par_chunks(CHUNK))
+                .zip(out.par_chunks_mut(CHUNK))
+                .for_each(|((sites, planes), out)| {
+                    self.regress_chunk(table, sites, planes, out);
+                });
+        } else {
+            self.regress_chunk(table, sites, planes, out);
+        }
+    }
+
+    fn regress_chunk(
         &self,
         table: &Table,
         sites: &[SiteGenotypes],

@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 
+use crate::analytics_blocks::vectorised;
 use crate::analytics_sites::{SiteGenotypes, is_rare};
 
 /// One bit per subject.
@@ -101,10 +102,17 @@ impl<'a> Planes<'a> {
 
     /// Subjects of `mask` with one and with two copies.
     pub(crate) fn carriers(&self, mask: &Plane) -> [u64; 2] {
-        [&self.one, &self.two].map(|plane| {
-            let words = plane.iter().zip(mask);
-            words.map(|(a, b)| u64::from((a & b).count_ones())).sum()
-        })
+        vectorised(
+            #[inline(always)]
+            || {
+                let (mut one, mut two) = (0_u64, 0_u64);
+                for ((&a, &b), &m) in self.one.iter().zip(self.two.iter()).zip(mask) {
+                    one = one.wrapping_add(u64::from((a & m).count_ones()));
+                    two = two.wrapping_add(u64::from((b & m).count_ones()));
+                }
+                [one, two]
+            },
+        )
     }
 
     /// For 64 subjects at a time, those of `mask` with a genotype other than `common`, and all with two

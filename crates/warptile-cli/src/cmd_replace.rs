@@ -9,8 +9,8 @@ use warptile_capsule::{CapsuleDiffer, CapsuleOpenOptions, WarpCapsuleReader};
 use warptile_catalog::{CallsetDescriptor, WarptileEngine};
 use warptile_core::{CallsetId, CoordSystemDigest, CoreError, EnvelopeCryptor};
 use warptile_io::{
-    IngestedCallset, ReferenceGenome, SiteList, VcfIngestOptions, into_callset_submission,
-    spool_vcf_or_bcf_path,
+    CohortVariantSite, IngestedCallset, ReferenceGenome, SiteList, VcfIngestOptions,
+    into_callset_submission, spool_vcf_or_bcf_path,
 };
 
 use crate::args::CapsuleModeArg;
@@ -18,17 +18,24 @@ use crate::args_catalog::ReplaceArgs;
 use crate::cleanup;
 use crate::cmd_analytics::set;
 use crate::cmd_ingest::{open_genome, report_notes};
-use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
+use crate::cmd_versions::plan_index_change;
+use crate::cmd_write::{
+    finish_sites_after_commit, prepare_sites_for_commit, refresh_summaries_for_stripes, stripes_of,
+    sync_contig_ploidy_kinds,
+};
 use crate::count_basis::warn_before_ingest;
 use crate::dosage_import::{self, Source, prepare};
 use crate::dosage_layer::Person;
-use crate::erasure::{PendingErasure, Replacement};
+use crate::erasure::{PendingErasure, Replacement, Switch};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::PlannedCallset;
+use crate::named_sites::plan_aside;
 use crate::sample_values::{self, ImportValues, PendingValues};
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
-use crate::store_open::{coord_system_of, open_store_for_few, require_store, settle_coord_system};
+use crate::store_open::{
+    coord_system_of, open_store_for_write, require_store, settle_coord_system,
+};
 
 /// Executes `warptile replace` (`v1 -> v2`) using streaming [`CapsuleDiffer::diff_readers`] when
 /// Axis 1 capsules are retained, or direct locus-major replacement in locus-only stores.
@@ -42,7 +49,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
 
 async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     let state_root = args.access.local_state_root()?;
-    let (mut engine, mut meta, keyring) = open_store_for_few(&args.access).await?;
+    let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
@@ -61,7 +68,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     dosage_import::check(&args.input, args.dosages)?;
     let input = ImportedFile::new(&args.input, args.label.as_deref()).aligned_to(genome.as_deref());
     let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
-    let ingested = read_one_callset(&args.input, &options, &mut meta, cap_cryptor)?;
+    let (ingested, sites) = read_one_callset(&args.input, &options, &mut meta, cap_cryptor)?;
     if engine.callset(ingested.data.callset_id).is_some() {
         return Err(CoreError::Storage(format!(
             "callset {} is already registered; nothing was replaced",
@@ -90,18 +97,25 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     } else {
         BTreeSet::new()
     };
-    let mut erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
-    erasure.replacement = Some(plan_replacement(&meta, &ingested, renames)?);
+    let erasure = plan_replace_erasure(
+        &mut engine,
+        &mut meta,
+        old_id,
+        &old_desc,
+        &ingested,
+        sites,
+        renames,
+        stars,
+    )
+    .await?;
     erasure.save(&state_root)?;
     if let Some(values) = values {
         values.save(&meta)?;
     }
     meta.import_log()
         .add(&engine, input.finish()?, [ingested.data.callset_id])?;
-    // Contig ids, header and sites go to disk before the engine commits the callset using them, the
-    // sample name after it.
-    meta.index_capsule(&ingested.data);
-    meta.save()?;
+    meta.save_without_sites()?;
+    prepare_sites_for_commit(&args.access, &engine, &mut meta)?;
     let mut sub = into_callset_submission(ingested);
     if storage_profile.is_locus_only() {
         sub.capsule_bytes = Vec::new();
@@ -113,10 +127,36 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         .map(|r| (r.added_events, r.retracted_events));
     let (added_events, retracted_events) = events.unwrap_or_default();
     let snapshot = engine.flush().await?;
+    finish_sites_after_commit(&args.access, &mut meta)?;
     erasure.finish(&args.access, &mut engine, &mut meta).await?;
     let values = sample_values::settle(&engine, &mut meta)?;
-    refresh_summaries(&mut engine, &meta).await;
+    let touched = stripes_of([old_desc.subject]);
+    refresh_summaries_for_stripes(&mut engine, &meta, Some(&touched)).await;
     cleanup::after_change(&mut engine, &args.access).await;
+    let report = build_replace_report(
+        old_id,
+        args,
+        differ_events_opt,
+        (added_events, retracted_events),
+        snapshot.seq.0,
+        dosages,
+        values,
+        &options,
+    )?;
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_replace_report(
+    old_id: CallsetId,
+    args: &ReplaceArgs,
+    differ_events_opt: Option<u64>,
+    (added_events, retracted_events): (u64, u64),
+    committed_seq: u64,
+    dosages: Option<serde_json::Value>,
+    values: Option<serde_json::Value>,
+    options: &VcfIngestOptions,
+) -> Result<serde_json::Value, CoreError> {
     let differ_events =
         differ_events_opt.unwrap_or_else(|| added_events.saturating_add(retracted_events));
     let report = json!({
@@ -126,14 +166,74 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         "differ_events": differ_events,
         "added_events": added_events,
         "retracted_events": retracted_events,
-        "committed_seq": snapshot.seq.0,
+        "committed_seq": committed_seq,
     });
     let mut report = dosage_import::state(report, dosages);
     if let Some(values) = values {
         set(&mut report, "sample_values", values);
     }
-    report_notes(Path::new(&args.input), &options, &mut report)?;
+    report_notes(Path::new(&args.input), options, &mut report)?;
     Ok(report)
+}
+
+/// Plans the site-index switch and sample-name replacement record using the same `Switch` path as
+/// `ingest --make-current` and `callsets --use`.
+#[allow(clippy::too_many_arguments)]
+async fn plan_replace_erasure(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    old_id: CallsetId,
+    old_desc: &CallsetDescriptor,
+    ingested: &IngestedCallset,
+    sites: Vec<CohortVariantSite>,
+    renames: bool,
+    stars: BTreeSet<(warptile_core::ContigId, u32)>,
+) -> Result<PendingErasure, CoreError> {
+    let mut erasure = if engine.storage_profile().is_locus_only() {
+        meta.ensure_alleles_loaded()?;
+        let former: BTreeSet<CallsetId> = [old_id].into();
+        let plan = plan_aside(engine, meta, &former, None).await?;
+        let mut planned = plan_index_change(
+            engine,
+            meta,
+            &[ingested.data.callset_id],
+            &former,
+            &plan,
+            sites,
+        )?;
+        planned.stars = stars;
+        planned
+    } else {
+        let mut planned =
+            PendingErasure::plan(engine, meta, [old_desc.subject].into(), None, stars)?;
+        planned.add_named_by(engine, meta, &[old_id]).await?;
+        let wanted: BTreeSet<_> = sites.iter().map(|s| s.allele_uid).collect();
+        let mut added = wanted.clone();
+        for listed in meta.listed_among(&wanted)? {
+            added.remove(&listed);
+        }
+        planned.switch = Some(Switch {
+            targets: [ingested.data.callset_id].into(),
+            wanted,
+            added,
+            former: BTreeSet::new(),
+        });
+        meta.index_sites(sites);
+        planned
+    };
+    let added = erasure
+        .switch
+        .as_ref()
+        .map(|s| s.added.clone())
+        .unwrap_or_default();
+    erasure.replacement = Some(Replacement {
+        callset: ingested.data.callset_id,
+        subject: ingested.data.subject,
+        sample_name: ingested.sample_name.clone(),
+        renames,
+        added,
+    });
+    Ok(erasure)
 }
 
 fn options_for(
@@ -208,43 +308,25 @@ fn import_dosages(
     prepare(meta, [options.base_callset_id].into_iter(), source)
 }
 
-/// Reads the callset of a file that has exactly one sample.
+/// Reads the callset and all variant sites (including `0/0` sites) of a single-sample file.
 fn read_one_callset(
     path: &Path,
     options: &VcfIngestOptions,
     meta: &mut StoreMeta,
     cryptor: Option<&dyn EnvelopeCryptor>,
-) -> Result<IngestedCallset, CoreError> {
+) -> Result<(IngestedCallset, Vec<CohortVariantSite>), CoreError> {
     let callsets =
         spool_vcf_or_bcf_path(path, options, false, &mut meta.headers, &mut meta.contigs)?;
     let mut callsets = callsets.without_info_in_rows();
     let samples = callsets.len();
+    let sites = callsets.take_sites();
     match callsets.next_callset(cryptor)? {
-        Some(callset) if samples == 1 => Ok(callset),
+        Some(callset) if samples == 1 => Ok((callset, sites)),
         _ => Err(CoreError::Codec(format!(
             "replace needs an input with exactly one sample, {} has {samples}",
             path.display()
         ))),
     }
-}
-
-/// What changes in the metadata files once `new` is committed.
-fn plan_replacement(
-    meta: &StoreMeta,
-    new: &IngestedCallset,
-    renames: bool,
-) -> Result<Replacement, CoreError> {
-    let mut added: BTreeSet<_> = new.data.records.iter().map(|r| r.allele_uid).collect();
-    for listed in meta.listed_among(&added)? {
-        added.remove(&listed);
-    }
-    Ok(Replacement {
-        callset: new.data.callset_id,
-        subject: new.data.subject,
-        sample_name: new.sample_name.clone(),
-        renames,
-        added,
-    })
 }
 
 /// Refuses to replace a callset by one of another sample, unless `args` allow it. Returns whether

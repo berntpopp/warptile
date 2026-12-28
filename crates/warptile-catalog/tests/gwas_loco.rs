@@ -148,3 +148,73 @@ async fn memory_does_not_change_the_prediction() {
         }
     }
 }
+
+#[tokio::test]
+async fn quantitative_prediction_scales_linearly_with_trait() {
+    let copy = |site: usize, seed: usize| u16::from(noise(seed) < 0.15 + 0.7 * noise(site));
+    let dosage = |site: usize, person: usize| {
+        let seed = (site * PEOPLE + person) * 2 + 2_000;
+        copy(site, seed) + copy(site, seed + 1)
+    };
+    let of_site = |site| (0..PEOPLE).map(|person| dosage(site, person)).collect();
+    let sites: Vec<Vec<u16>> = (0..SITES).map(of_site).collect();
+    let engine = store(&sites).await;
+    // Leave out a subset of subjects to also exercise compact taking_part indexing.
+    let raw: Vec<Option<f64>> = (0..PEOPLE)
+        .map(|person| {
+            if person % 11 == 3 {
+                return None;
+            }
+            let genetic: u16 = sites.iter().step_by(4).map(|site| site[person]).sum();
+            Some(f64::from(genetic) + 0.5 * noise(person + 9_000))
+        })
+        .collect();
+    let factor = 100.0;
+    let scaled: Vec<Option<f64>> = raw.iter().map(|y| y.map(|v| v * factor)).collect();
+    let options = LocoOptions {
+        max_sites: 0,
+        ..LocoOptions::default()
+    };
+    let one = engine
+        .loco_prediction(std::slice::from_ref(&raw), None, &options, None, None)
+        .unwrap();
+    let hundred = engine
+        .loco_prediction(std::slice::from_ref(&scaled), None, &options, None, None)
+        .unwrap();
+    assert!((one.explained[0] - hundred.explained[0]).abs() < 1e-6);
+    assert!(one.explained[0] > 0.1, "{:?}", one.explained);
+    for contig in [1, 2, 3].map(ContigId) {
+        let a = one.without(contig, 0);
+        let b = hundred.without(contig, 0);
+        assert_eq!(a.len(), PEOPLE);
+        assert_eq!(b.len(), PEOPLE);
+        for (s, (x1, x100)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x1.is_some(), x100.is_some(), "mismatch at subject {s}");
+            if let (Some(v1), Some(v100)) = (x1, x100) {
+                assert!(
+                    (v100 - factor * v1).abs() < 1e-3 * (factor * v1.abs()).max(1.0),
+                    "contig {contig:?} subject {s}: {v100} vs {}",
+                    factor * v1
+                );
+            } else {
+                assert_eq!(s % 11, 3);
+            }
+        }
+        let rem1 = one.remove_from(std::slice::from_ref(&raw), contig);
+        let rem100 = hundred.remove_from(std::slice::from_ref(&scaled), contig);
+        for (s, (r1, r100)) in rem1[0].iter().zip(&rem100[0]).enumerate() {
+            assert_eq!(
+                r1.is_some(),
+                r100.is_some(),
+                "remove_from mismatch at subject {s}"
+            );
+            if let (Some(v1), Some(v100)) = (r1, r100) {
+                assert!(
+                    (v100 - factor * v1).abs() < 1e-3 * (factor * v1.abs()).max(1.0),
+                    "remove_from contig {contig:?} subject {s}: {v100} vs {}",
+                    factor * v1
+                );
+            }
+        }
+    }
+}

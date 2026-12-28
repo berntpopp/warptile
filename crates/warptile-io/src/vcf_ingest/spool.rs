@@ -10,8 +10,8 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use warptile_capsule::{
-    CapsuleMode, HeaderTemplateStore, SealedContigChunk, WarpCapsuleData, WarpCapsuleReader,
-    WarpCapsuleWriter,
+    CapsuleMode, HeaderTemplateStore, SealedContigChunk, SharedTags, WarpCapsuleData,
+    WarpCapsuleReader, WarpCapsuleWriter,
 };
 use warptile_core::{
     CallsetId, CapsuleVariantRecord, ContigId, CoreError, EnvelopeCryptor, ExtTagValue,
@@ -19,24 +19,30 @@ use warptile_core::{
 };
 
 use super::bulk::{LineContext, parse_batch, process_batch};
-use super::bulk_parse::{HeaderInfo, info_tags};
+use super::bulk_parse::HeaderInfo;
 use super::bulk_runs::CallabilityRun;
 use super::io_helpers::init_sample_capsules;
 use super::pipeline::for_each_batch;
 use super::site::IngestStreamState;
 use super::site_index::SiteIndex;
+use super::site_info::SiteInfo;
 use super::source::VariantSource;
 use super::{IngestedCallset, VcfIngestOptions};
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
 
-/// Buffered records and reference blocks, over all samples, that trigger sealing.
+/// Minimum buffered records and reference blocks, over all samples, that trigger sealing.
 const SPOOL_ROWS: usize = 250_000;
-/// Callsets rebuilt together, to use the available cores.
-const REBUILD_BATCH: usize = 16;
-/// Total `INFO` text up to which the parsed form is kept for all samples to copy. It takes several
-/// times as much memory.
-const MAX_PARSED_INFO: usize = 16 * 1024 * 1024;
+/// Upper bound on buffered rows before sealing.
+const MAX_SPOOL_ROWS: usize = 1_000_000;
+/// Minimum callsets rebuilt together, to use the available cores.
+const MIN_REBUILD_BATCH: usize = 16;
+
+fn rebuild_batch() -> usize {
+    rayon::current_num_threads().max(MIN_REBUILD_BATCH)
+}
+/// Records that get their `INFO` back together.
+const INFO_ROWS: usize = 4_096;
 /// `INFO` text after which the rows of a capsule are encoded as a chunk of their own.
 const CHUNK_INFO: usize = 4 * 1024 * 1024;
 /// Placeholder tag naming the site whose `INFO` text a spooled record refers to.
@@ -48,18 +54,15 @@ const TAG_SITE: &str = "WARP:SITE";
 pub struct SpooledCallsets {
     pending: VecDeque<SpooledSample>,
     ready: VecDeque<IngestedCallset>,
-    /// `INFO` column per parsed site; empty when `INFO` is not kept.
-    site_info: Vec<Box<str>>,
-    /// Parsed form of `site_info`, unless that is too large.
-    parsed_info: Vec<InfoTags>,
-    header: HeaderInfo,
+    /// `INFO` per site; empty when `INFO` is not kept and once all callsets are rebuilt.
+    site_info: SiteInfo,
     sites: Vec<CohortVariantSite>,
     info_in_rows: bool,
     /// See [`CHUNK_INFO`].
     chunk_info: usize,
+    /// Average spooled rows (records + reference blocks) per callset.
+    avg_records_per_callset: usize,
 }
-
-type InfoTags = Vec<(String, ExtTagValue)>;
 
 struct SpooledSample {
     name: String,
@@ -94,16 +97,17 @@ impl SpooledCallsets {
         header_store: &mut HeaderTemplateStore,
         contigs: &mut ContigRegistry,
     ) -> Result<Self, CoreError> {
-        Self::parse_with_limit(
+        Self::parse_inner(
             source,
             options,
             collapse_hom_ref,
             header_store,
             contigs,
-            SPOOL_ROWS,
+            None,
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn parse_with_limit(
         source: VariantSource<'_>,
         options: &VcfIngestOptions,
@@ -112,19 +116,48 @@ impl SpooledCallsets {
         contigs: &mut ContigRegistry,
         max_rows: usize,
     ) -> Result<Self, CoreError> {
+        Self::parse_inner(
+            source,
+            options,
+            collapse_hom_ref,
+            header_store,
+            contigs,
+            Some(max_rows),
+        )
+    }
+
+    fn parse_inner(
+        source: VariantSource<'_>,
+        options: &VcfIngestOptions,
+        collapse_hom_ref: bool,
+        header_store: &mut HeaderTemplateStore,
+        contigs: &mut ContigRegistry,
+        max_rows: Option<usize>,
+    ) -> Result<Self, CoreError> {
         contigs.register_vcf_header(&source.header)?;
         let header = HeaderInfo::new(&source.header);
         let mut capsules =
             init_sample_capsules(&source.raw_header, &source.header, options, header_store)?;
-        let keep_info = !options.strip_cohort_info;
-        let mut site_info: Vec<Box<str>> = Vec::new();
+        let max_rows = max_rows.unwrap_or_else(|| {
+            capsules
+                .len()
+                .saturating_mul(1024)
+                .clamp(SPOOL_ROWS, MAX_SPOOL_ROWS)
+        });
+        let keep_info = !options.strip_cohort_info && options.mode == CapsuleMode::LosslessClinical;
+        let mut parse_options = options.clone();
+        if options.mode == CapsuleMode::QuantizedBiobank {
+            parse_options.strip_cohort_info = true;
+        }
+        let mut site_info = SiteInfo::default();
         let mut spools: Vec<(Vec<SealedContigChunk>, BTreeMap<ContigId, u16>)> =
             capsules.iter().map(|_| Default::default()).collect();
         let mut runs = vec![CallabilityRun::default(); capsules.len()];
         let mut state = IngestStreamState::default();
         let mut sites = SiteIndex::default();
+        let mut sealed_rows = 0_usize;
         let ctx = LineContext {
-            options,
+            options: &parse_options,
             header: &header,
             unit: source.unit(),
             list_cells: false,
@@ -134,10 +167,15 @@ impl SpooledCallsets {
         for_each_batch(source, options, |lines| {
             let mut lines = parse_batch(lines, ctx, &mut state, contigs)?;
             if keep_info {
-                for line in &mut lines {
-                    let site = i64::try_from(site_info.len()).unwrap_or(i64::MAX);
-                    line.site.info_ext_tags = vec![(TAG_SITE.to_owned(), ExtTagValue::Int(site))];
-                    site_info.push(line.info.into());
+                let tags: Vec<(usize, &[(String, ExtTagValue)])> = lines
+                    .iter()
+                    .map(|line| (line.info.len(), line.site.info_ext_tags.as_slice()))
+                    .collect();
+                let places = site_info.add_tags(&tags)?;
+                for (line, site) in lines.iter_mut().zip(places) {
+                    let site = site.and_then(|site| i64::try_from(site).ok());
+                    let tag = site.map(|site| (TAG_SITE.to_owned(), ExtTagValue::Int(site)));
+                    line.site.info_ext_tags = tag.into_iter().collect();
                 }
             }
             sites.add_lines(&lines);
@@ -147,6 +185,11 @@ impl SpooledCallsets {
                 .map(|(_, d)| d.records.len().saturating_add(d.ref_blocks.len()))
                 .sum();
             if rows >= max_rows {
+                let kept_open = capsules
+                    .iter()
+                    .filter(|(_, d)| !d.ref_blocks.is_empty())
+                    .count();
+                sealed_rows = sealed_rows.saturating_add(rows.saturating_sub(kept_open));
                 capsules.par_iter_mut().zip(&mut spools).try_for_each(
                     |((_, data), (chunks, ords))| {
                         // The last block may still grow with the next line.
@@ -159,6 +202,11 @@ impl SpooledCallsets {
             }
             Ok(())
         })?;
+        let tail_rows: usize = capsules
+            .iter()
+            .map(|(_, d)| d.records.len().saturating_add(d.ref_blocks.len()))
+            .sum();
+        let avg_records_per_callset = sealed_rows.saturating_add(tail_rows) / capsules.len().max(1);
         let pending = capsules
             .into_iter()
             .zip(spools)
@@ -169,22 +217,15 @@ impl SpooledCallsets {
                 next_chunk_ord,
             })
             .collect();
-        let info_len: usize = site_info.iter().map(|info| info.len()).sum();
-        let parsed_info = if info_len <= MAX_PARSED_INFO {
-            let info = site_info.par_iter();
-            info.map(|info| info_tags(info, &header)).collect()
-        } else {
-            Vec::new()
-        };
+        site_info.finish()?;
         Ok(Self {
             pending,
             ready: VecDeque::new(),
             site_info,
-            parsed_info,
-            header,
             sites: sites.into_sites(),
             info_in_rows: true,
             chunk_info: CHUNK_INFO,
+            avg_records_per_callset,
         })
     }
 
@@ -207,6 +248,12 @@ impl SpooledCallsets {
         self.pending.len().saturating_add(self.ready.len())
     }
 
+    /// Average spooled rows (records and reference blocks) per callset in this file.
+    #[must_use]
+    pub const fn avg_records_per_callset(&self) -> usize {
+        self.avg_records_per_callset
+    }
+
     /// Sample name, callset, and subject of every callset not taken yet, in order.
     pub fn planned(&self) -> impl Iterator<Item = (&str, CallsetId, GlobalSubjectId)> {
         let ready = self.ready.iter().map(|c| (c.sample_name.as_str(), &c.data));
@@ -214,6 +261,13 @@ impl SpooledCallsets {
         ready
             .chain(pending)
             .map(|(name, data)| (name, data.callset_id, data.subject))
+    }
+
+    /// Header template digest of every callset not taken yet, in sample order.
+    pub fn planned_header_digests(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        let ready = self.ready.iter().map(|c| c.header_template_sha256);
+        let pending = self.pending.iter().map(|s| s.data.header_template_sha256);
+        ready.chain(pending)
     }
 
     /// Gives the callsets the subjects that `subject_of` returns for their sample names.
@@ -241,19 +295,52 @@ impl SpooledCallsets {
         cryptor: Option<&dyn EnvelopeCryptor>,
     ) -> Result<Option<IngestedCallset>, CoreError> {
         if self.ready.is_empty() && !self.pending.is_empty() {
-            let take = REBUILD_BATCH.min(self.pending.len());
-            let batch: Vec<SpooledSample> = self.pending.drain(..take).collect();
-            if let Some(cryptor) = cryptor {
-                let subjects: Vec<GlobalSubjectId> = batch.iter().map(|s| s.data.subject).collect();
-                cryptor.provision_subjects_batch(&subjects)?;
-            }
-            let built: Vec<IngestedCallset> = batch
-                .into_par_iter()
-                .map(|sample| self.rebuild(sample, cryptor))
-                .collect::<Result<_, _>>()?;
-            self.ready = built.into();
+            let take = rebuild_batch().min(self.pending.len());
+            self.ready = self.rebuild_pending(take, cryptor)?.into();
         }
         Ok(self.ready.pop_front())
+    }
+
+    /// Rebuilds up to `max_count` callsets in parallel in sample order and encodes their capsules.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] from capsule encoding or `cryptor`.
+    pub fn next_callset_batch(
+        &mut self,
+        max_count: usize,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+    ) -> Result<Vec<IngestedCallset>, CoreError> {
+        let mut out = Vec::with_capacity(max_count.min(self.len()));
+        while out.len() < max_count
+            && let Some(ready) = self.ready.pop_front()
+        {
+            out.push(ready);
+        }
+        let need = max_count.saturating_sub(out.len()).min(self.pending.len());
+        if need > 0 {
+            out.extend(self.rebuild_pending(need, cryptor)?);
+        }
+        Ok(out)
+    }
+
+    fn rebuild_pending(
+        &mut self,
+        take: usize,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+    ) -> Result<Vec<IngestedCallset>, CoreError> {
+        let batch: Vec<SpooledSample> = self.pending.drain(..take).collect();
+        if let Some(cryptor) = cryptor {
+            let subjects: Vec<GlobalSubjectId> = batch.iter().map(|s| s.data.subject).collect();
+            cryptor.provision_subjects_batch(&subjects)?;
+        }
+        let built: Vec<IngestedCallset> = batch
+            .into_par_iter()
+            .map(|sample| self.rebuild(sample, cryptor))
+            .collect::<Result<_, _>>()?;
+        if self.pending.is_empty() {
+            self.site_info = SiteInfo::default();
+        }
+        Ok(built)
     }
 
     pub(super) fn collect(
@@ -265,11 +352,6 @@ impl SpooledCallsets {
             out.push(callset);
         }
         Ok(out)
-    }
-
-    fn info_of(&self, site: usize) -> Option<InfoTags> {
-        let parse = || Some(info_tags(self.site_info.get(site)?, &self.header));
-        self.parsed_info.get(site).cloned().or_else(parse)
     }
 
     fn rebuild(
@@ -292,12 +374,10 @@ impl SpooledCallsets {
             data.mode = mode;
             data.keeps_phase_sets = keeps_phase_sets;
         }
-        let capsule_bytes = self.write_capsule(&mut data, cryptor)?;
-        for rec in &mut data.records {
-            let info = self.take_site(rec);
-            if self.info_in_rows {
-                self.add_info(rec, info);
-            }
+        let places: Vec<Option<TagPlace>> = data.records.iter_mut().map(take_site).collect();
+        let capsule_bytes = self.write_capsule(&data, &places, cryptor)?;
+        if self.info_in_rows {
+            self.add_info(&mut data.records, &places)?;
         }
         Ok(IngestedCallset {
             sample_name: name,
@@ -309,62 +389,88 @@ impl SpooledCallsets {
     }
 }
 
+/// Number of a record's tags before its `INFO`, and the site that has the `INFO`.
+type TagPlace = (usize, usize);
+
+/// Removes the placeholder of the `INFO` of `rec`.
+fn take_site(rec: &mut CapsuleVariantRecord) -> Option<TagPlace> {
+    let at = rec.ext_tags.iter().position(|(k, _)| k == TAG_SITE)?;
+    let (_, ExtTagValue::Int(site)) = rec.ext_tags.get(at)? else {
+        return None;
+    };
+    let site = usize::try_from(*site).ok()?;
+    rec.ext_tags.remove(at);
+    Some((at, site))
+}
+
 impl SpooledCallsets {
-    /// Encodes the capsule of `data` with the `INFO` its rows refer to, a chunk of rows at a time.
+    /// Encodes the capsule of `data` with the `INFO` of the `places` of its rows, a chunk of rows at
+    /// a time.
     fn write_capsule(
         &self,
-        data: &mut WarpCapsuleData,
+        data: &WarpCapsuleData,
+        places: &[Option<TagPlace>],
         cryptor: Option<&dyn EnvelopeCryptor>,
     ) -> Result<Vec<u8>, CoreError> {
         if self.site_info.is_empty() {
             return WarpCapsuleWriter::write(data, cryptor);
         }
-        let records = std::mem::take(&mut data.records);
-        let mut part = data.clone();
         let mut ords = BTreeMap::new();
         let mut chunks = Vec::new();
-        let mut buffered = 0_usize;
-        for rec in &records {
-            let mut rec = rec.clone();
-            let info = self.take_site(&mut rec);
-            let text = info.and_then(|(_, site)| self.site_info.get(site));
-            buffered = buffered.saturating_add(text.map_or(0, |t| t.len()));
-            self.add_info(&mut rec, info);
-            part.records.push(rec);
-            if buffered >= self.chunk_info {
-                chunks.extend(WarpCapsuleWriter::seal_chunks_from_data(
-                    &part, cryptor, false, &mut ords,
-                )?);
-                clear_rows(&mut part);
-                buffered = 0;
+        let mut start = 0_usize;
+        while start < places.len() || start == 0 {
+            let rest = places.get(start..).unwrap_or(&[]);
+            let mut text = 0_usize;
+            let full = rest.iter().position(|place| {
+                let len = place.map_or(0, |(_, site)| self.site_info.text_len(site));
+                text = text.saturating_add(len);
+                text >= self.chunk_info
+            });
+            let part = full.map_or(rest, |last| rest.get(..=last).unwrap_or(rest));
+            let end = start.saturating_add(part.len());
+            let info;
+            let shared: Vec<Option<SharedTags<'_>>> = match data.mode {
+                CapsuleMode::LosslessClinical => {
+                    info = self.site_info.load(part.iter().flatten().map(|p| p.1))?;
+                    let tags = |p: &Option<TagPlace>| p.map(|(at, site)| info.tags(site, at));
+                    let tags = part.iter().map(|p| tags(p).transpose());
+                    tags.collect::<Result<_, _>>()?
+                }
+                CapsuleMode::QuantizedBiobank => Vec::new(),
+            };
+            chunks.extend(WarpCapsuleWriter::seal_chunks_with_tags(
+                data,
+                start..end,
+                &shared,
+                cryptor,
+                &mut ords,
+            )?);
+            if part.is_empty() {
+                break;
             }
+            start = end;
         }
-        chunks.extend(WarpCapsuleWriter::seal_chunks_from_data(
-            &part, cryptor, false, &mut ords,
-        )?);
-        data.records = records;
         WarpCapsuleWriter::stitch_chunks(data, chunks, cryptor, false)
     }
 
-    /// Removes the placeholder of the `INFO` of `rec`. Returns its place and the site.
-    fn take_site(&self, rec: &mut CapsuleVariantRecord) -> Option<(usize, usize)> {
-        let at = rec.ext_tags.iter().position(|(k, _)| k == TAG_SITE)?;
-        let (_, ExtTagValue::Int(site)) = rec.ext_tags.get(at)? else {
-            return None;
-        };
-        let site = usize::try_from(*site).ok()?;
-        self.site_info.get(site)?;
-        rec.ext_tags.remove(at);
-        Some((at, site))
-    }
-
-    /// Inserts the `INFO` of the site that [`Self::take_site`] returned.
-    fn add_info(&self, rec: &mut CapsuleVariantRecord, place: Option<(usize, usize)>) {
-        if let Some((at, site)) = place
-            && let Some(info) = self.info_of(site)
-        {
-            rec.ext_tags.splice(at..at, info).for_each(drop);
+    /// Inserts the `INFO` of the `places` of `records`.
+    fn add_info(
+        &self,
+        records: &mut [CapsuleVariantRecord],
+        places: &[Option<TagPlace>],
+    ) -> Result<(), CoreError> {
+        let parts = records.chunks_mut(INFO_ROWS).zip(places.chunks(INFO_ROWS));
+        for (records, places) in parts {
+            let info = self.site_info.load(places.iter().flatten().map(|p| p.1))?;
+            for (rec, place) in records.iter_mut().zip(places) {
+                if let Some((at, site)) = *place {
+                    rec.ext_tags
+                        .splice(at..at, info.decoded(site)?)
+                        .for_each(drop);
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -382,10 +488,8 @@ fn seal(
     next_chunk_ord: &mut BTreeMap<ContigId, u16>,
 ) -> Result<(), CoreError> {
     let mode = std::mem::replace(&mut data.mode, CapsuleMode::LosslessClinical);
-    chunks.extend(WarpCapsuleWriter::seal_chunks_from_data(
+    chunks.extend(WarpCapsuleWriter::seal_passing_chunks(
         data,
-        None,
-        false,
         next_chunk_ord,
     )?);
     data.mode = mode;

@@ -1,0 +1,163 @@
+//! `rGFA` and `GAF` graph ingest handlers for `warptile ingest`.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::BufReader;
+
+use serde_json::json;
+use warptile_capsule::{WarpCapsuleData, WarpCapsuleWriter};
+use warptile_catalog::{CallsetSubmission, WarptileEngine};
+use warptile_core::{CapsuleVariantRecord, CoreError, EnvelopeCryptor, GlobalSubjectId};
+use warptile_io::{RgfaGraph, ingest_gaf_reader};
+
+use super::{ResolvedIngestParams, check_and_register, commit_scope_first};
+use crate::args::{IngestArgs, IngestFormatArg};
+use crate::bed_qc::apply_modality_scope_and_qc;
+use crate::cmd_write::{
+    finish_sites_after_commit, prepare_sites_for_commit, sync_contig_ploidy_kinds,
+};
+use crate::import_log::ImportedFile;
+use crate::ingest_plan::PlannedCallset;
+use crate::sample_values::ImportValues;
+use crate::store_meta::StoreMeta;
+use crate::store_open::coord_system_of;
+
+async fn ingest_graph_records(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+    prefix: &str,
+    records: Vec<CapsuleVariantRecord>,
+) -> Result<(usize, u64, u64), CoreError> {
+    let input = ImportedFile::new(args.input_path()?, args.label.as_deref());
+    let values = ImportValues::read(&args.values, meta)?;
+    let subject = GlobalSubjectId(args.subject_id.unwrap_or(1));
+    let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
+    data.partition = params.partition;
+    data.records = records;
+    let capsule_bytes = if params.storage_profile.is_locus_only() {
+        Vec::new()
+    } else {
+        WarpCapsuleWriter::write(&data, cryptor)?
+    };
+    apply_modality_scope_and_qc(
+        engine,
+        &mut meta.contigs,
+        params.modality,
+        args.assay_scope.as_deref(),
+        &args.site_qc_fail,
+        &args.resolution_pass,
+    )?;
+    sync_contig_ploidy_kinds(engine, meta);
+    let mut sub = CallsetSubmission::new(
+        params.callset_id,
+        subject,
+        params.modality,
+        params.partition,
+    );
+    sub.capsule_bytes = capsule_bytes;
+    sub.records.clone_from(&data.records);
+    meta.index_capsule(&data);
+    let planned = PlannedCallset {
+        sample: format!("{prefix}_{}", subject.0),
+        callset: params.callset_id,
+        subject,
+    };
+    check_and_register(
+        engine,
+        meta,
+        None,
+        params,
+        &[planned],
+        (input, None, values.as_ref()),
+    )?;
+    commit_scope_first(engine, args).await?;
+    prepare_sites_for_commit(&args.access, engine, meta)?;
+    let receipt = engine.ingest_callset(sub).await?;
+    let snapshot = engine.flush().await?;
+    finish_sites_after_commit(&args.access, meta)?;
+    Ok((data.records.len(), receipt.added_events, snapshot.seq.0))
+}
+
+pub(crate) async fn ingest_rgfa_file(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+) -> Result<serde_json::Value, CoreError> {
+    let graph = RgfaGraph::from_path(args.input_path()?, coord_system_of(engine))?;
+    let snarls = graph.detect_snarls();
+    let (records, added_events, committed_seq) = ingest_graph_records(
+        engine,
+        meta,
+        cryptor,
+        args,
+        params,
+        "rgfa",
+        graph.walks_to_records(),
+    )
+    .await?;
+    Ok(json!({
+        "status": "ingested",
+        "format": "rgfa",
+        "storage_profile": params.storage_profile.as_str(),
+        "encrypted": !params.storage_profile.is_locus_only() && cryptor.is_some(),
+        "callset_id": params.callset_id.0,
+        "nodes": graph.node_count(),
+        "snarls": snarls.len(),
+        "records": records,
+        "added_events": added_events,
+        "committed_seq": committed_seq,
+    }))
+}
+
+pub(crate) async fn ingest_gaf_file(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+) -> Result<serde_json::Value, CoreError> {
+    let graph = if let Some(rgfa_path) = &args.rgfa {
+        RgfaGraph::from_path(rgfa_path, coord_system_of(engine))?
+    } else {
+        RgfaGraph::parse_str("", coord_system_of(engine))?
+    };
+    let input_path = args.input_path()?;
+    let gaf_file = File::open(input_path)
+        .map_err(|e| CoreError::Storage(format!("open GAF {}: {e}", input_path.display())))?;
+    let records = ingest_gaf_reader(&graph, BufReader::new(gaf_file), &BTreeMap::new())?;
+    let (records, added_events, committed_seq) =
+        ingest_graph_records(engine, meta, cryptor, args, params, "gaf", records).await?;
+    Ok(json!({
+        "status": "ingested",
+        "format": "gaf",
+        "storage_profile": params.storage_profile.as_str(),
+        "encrypted": !params.storage_profile.is_locus_only() && cryptor.is_some(),
+        "callset_id": params.callset_id.0,
+        "nodes_unchanged": graph.node_count(),
+        "records": records,
+        "added_events": added_events,
+        "committed_seq": committed_seq,
+    }))
+}
+
+pub(crate) fn resolve_ingest_format(
+    explicit: IngestFormatArg,
+    path: &std::path::Path,
+) -> IngestFormatArg {
+    if explicit != IngestFormatArg::Auto {
+        return explicit;
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("rgfa") || ext.eq_ignore_ascii_case("gfa") => {
+            IngestFormatArg::Rgfa
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("gaf") => IngestFormatArg::Gaf,
+        Some(ext) if ext.eq_ignore_ascii_case("bcf") => IngestFormatArg::Bcf,
+        _ => IngestFormatArg::Auto,
+    }
+}

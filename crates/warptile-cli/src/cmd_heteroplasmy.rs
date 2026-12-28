@@ -219,7 +219,8 @@ fn bases(
         .collect())
 }
 
-/// The quotient of the reads, if the stored fraction, which is rounded, comes from them.
+/// The quotient of the reads, if no fraction was stored (e.g. a hom-ref call with low-level alt
+/// reads) or the stored fraction, which is rounded, comes from them.
 fn exact(stored: Option<f64>, reads: &Reads) -> Option<f64> {
     let Reads::Counted(CallReads {
         share: Some(ReadShare::Exact(share)),
@@ -228,8 +229,12 @@ fn exact(stored: Option<f64>, reads: &Reads) -> Option<f64> {
     else {
         return None;
     };
-    let is_same =
-        stored.map(LogHeteroplasmy::from_fraction) == Some(LogHeteroplasmy::from_fraction(*share));
+    let is_same = match stored {
+        Some(stored) => {
+            LogHeteroplasmy::from_fraction(stored) == LogHeteroplasmy::from_fraction(*share)
+        }
+        None => *share > 0.0,
+    };
     is_same.then_some(*share)
 }
 
@@ -258,5 +263,32 @@ const fn has_allele(call: PersonCall) -> &'static str {
             modality: Some(_), ..
         } => "no",
         _ => "NA",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use warptile_capsule::{CallReads, ReadCount, ReadShare};
+
+    use super::{exact, fraction};
+    use crate::trio_reads::Reads;
+
+    #[test]
+    fn hom_ref_with_low_level_alt_reads_reports_exact_fraction() {
+        let low_alt = Reads::Counted(CallReads {
+            depth: Some(ReadCount::Exact(1000)),
+            allele: Some(ReadCount::Exact(5)),
+            share: Some(ReadShare::Exact(0.005)),
+        });
+        assert_eq!(exact(None, &low_alt), Some(0.005));
+        assert_eq!(fraction(None, &low_alt), "0.0050");
+
+        let zero_alt = Reads::Counted(CallReads {
+            depth: Some(ReadCount::Exact(1000)),
+            allele: Some(ReadCount::Exact(0)),
+            share: Some(ReadShare::Exact(0.0)),
+        });
+        assert_eq!(exact(None, &zero_alt), None);
+        assert_eq!(fraction(None, &zero_alt), "0");
     }
 }

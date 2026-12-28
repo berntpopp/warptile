@@ -246,8 +246,8 @@ fn read_members(set: &SubjectSet, out: &mut Vec<u32>) {
 
 impl SiteGenotypes {
     /// Forgets the site but keeps the memory of its lists.
-    fn reset(&mut self) {
-        (self.pos, self.uid, self.known) = (0, None, false);
+    pub(crate) fn reset(&mut self) {
+        (self.pos, self.uid, self.known, self.has_dosages) = (0, None, false, false);
         (self.ac, self.an, self.star_ac, self.with_copies) = (0, 0, 0, 0);
         self.carriers.clear();
         self.differences.clear();

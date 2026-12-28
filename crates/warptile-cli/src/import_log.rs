@@ -235,6 +235,67 @@ impl ImportLog {
         atomic_write_bytes(&self.path, &encode_json_frame(MAGIC, &imports)?)
     }
 
+    /// Whether the log holds no callsets, without expanding ranges.
+    ///
+    /// # Errors
+    /// Same as [`Self::of`].
+    pub fn is_empty(&self) -> Result<bool, CoreError> {
+        Ok(self.read()?.iter().all(|i| i.callsets.is_empty()))
+    }
+
+    /// Callsets imported with `label`, filtering `Import` entries before expanding `(first, last)`
+    /// ranges.
+    ///
+    /// # Errors
+    /// Same as [`Self::of`].
+    pub fn callsets_with_label(&self, label: &str) -> Result<Vec<CallsetId>, CoreError> {
+        let mut out = Vec::new();
+        for import in self.read()? {
+            if import.record.label.as_deref() != Some(label) {
+                continue;
+            }
+            for (first, last) in import.callsets {
+                out.extend((first..=last).map(CallsetId));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Callsets imported from the same source (SHA-256 + reference) as `target`, filtering before
+    /// expanding ranges. Empty if `target` has no recorded source.
+    ///
+    /// # Errors
+    /// Same as [`Self::of`].
+    pub fn callsets_of_same_source(
+        &self,
+        target: CallsetId,
+    ) -> Result<BTreeSet<CallsetId>, CoreError> {
+        let imports = self.read()?;
+        let contains = |i: &Import| {
+            i.callsets
+                .iter()
+                .any(|&(first, last)| (first..=last).contains(&target.0))
+        };
+        let Some(source) = imports
+            .iter()
+            .rev()
+            .find(|i| contains(i))
+            .and_then(|i| i.record.source())
+        else {
+            return Ok(BTreeSet::new());
+        };
+        let mut out = BTreeSet::new();
+        for import in imports {
+            if import.record.source().as_deref() != Some(source.as_str()) {
+                continue;
+            }
+            for (first, last) in import.callsets {
+                out.extend((first..=last).map(CallsetId));
+            }
+        }
+        Ok(out)
+    }
+
     /// Records by callset. Those of callsets that the catalog does not know are of no meaning.
     ///
     /// # Errors
@@ -279,17 +340,53 @@ impl ImportLog {
         callsets: impl IntoIterator<Item = CallsetId>,
     ) -> Result<(), CoreError> {
         let new: BTreeSet<u64> = callsets.into_iter().map(|c| c.0).collect();
+        self.add_entries(engine, vec![(record, new)])
+    }
+
+    /// Adds several `(record, callsets)` entries in one atomic rewrite of `callsets.wmeta`.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::of`], and write errors.
+    pub(crate) fn add_many(
+        &self,
+        engine: &WarptileEngine,
+        entries: Vec<(ImportRecord, Vec<CallsetId>)>,
+    ) -> Result<(), CoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let entries = entries
+            .into_iter()
+            .map(|(record, callsets)| {
+                let ids: BTreeSet<u64> = callsets.into_iter().map(|c| c.0).collect();
+                (record, ids)
+            })
+            .collect();
+        self.add_entries(engine, entries)
+    }
+
+    fn add_entries(
+        &self,
+        engine: &WarptileEngine,
+        entries: Vec<(ImportRecord, BTreeSet<u64>)>,
+    ) -> Result<(), CoreError> {
+        let all_new: BTreeSet<u64> = entries
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
         let mut imports = self.read()?;
         // An older release erases a subject without knowing of these records.
-        let kept = known_ranges(engine, &new, |c| c.status != CallsetStatus::Shredded)?;
+        let kept = known_ranges(engine, &all_new, |c| c.status != CallsetStatus::Shredded)?;
         for import in &mut imports {
             import.retain(&kept);
         }
         imports.retain(|import| !import.callsets.is_empty());
-        imports.push(Import {
-            record,
-            callsets: runs(&new),
-        });
+        for (record, ids) in entries {
+            imports.push(Import {
+                record,
+                callsets: runs(&ids),
+            });
+        }
         self.write(&imports)
     }
 
@@ -378,6 +475,24 @@ mod tests {
         }
         assert_eq!(known, [(CallsetId(2), record("b"))].into());
 
+        log.add_many(
+            &engine,
+            vec![
+                (record("c"), vec![CallsetId(10), CallsetId(11)]),
+                (record("d"), vec![CallsetId(12)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            log.by_callset().unwrap(),
+            [
+                (CallsetId(10), record("c")),
+                (CallsetId(11), record("c")),
+                (CallsetId(12), record("d")),
+            ]
+            .into()
+        );
+
         let path = dir.path().join(FILE);
         let mut bytes = fs::read(&path).unwrap();
         *bytes.get_mut(30).unwrap() ^= 1;
@@ -419,5 +534,54 @@ mod tests {
             ("a.vcf", Some("x"))
         );
         assert!(known.sha256.unwrap().starts_with("ba7816bf8f01cfea"));
+    }
+
+    #[test]
+    fn filtered_lookups_match_label_and_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = ImportLog::new(dir.path(), None);
+        assert!(log.is_empty().unwrap());
+        let mut a = record("a.vcf");
+        a.sha256 = Some("aaa".to_owned());
+        a.label = Some("v1".to_owned());
+        let mut b = record("b.vcf");
+        b.sha256 = Some("bbb".to_owned());
+        b.label = Some("v2".to_owned());
+        let mut a2 = record("a_copy.vcf");
+        a2.sha256 = Some("aaa".to_owned());
+        a2.label = Some("v2".to_owned());
+        log.write(&[
+            Import {
+                record: a,
+                callsets: vec![(1, 3)],
+            },
+            Import {
+                record: b,
+                callsets: vec![(4, 5)],
+            },
+            Import {
+                record: a2,
+                callsets: vec![(10, 11)],
+            },
+        ])
+        .unwrap();
+        assert!(!log.is_empty().unwrap());
+        assert_eq!(
+            log.callsets_with_label("v1").unwrap(),
+            vec![CallsetId(1), CallsetId(2), CallsetId(3)]
+        );
+        assert_eq!(
+            log.callsets_with_label("v2").unwrap(),
+            vec![CallsetId(4), CallsetId(5), CallsetId(10), CallsetId(11)]
+        );
+        assert_eq!(
+            log.callsets_of_same_source(CallsetId(2)).unwrap(),
+            [1, 2, 3, 10, 11].into_iter().map(CallsetId).collect()
+        );
+        assert!(
+            log.callsets_of_same_source(CallsetId(99))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

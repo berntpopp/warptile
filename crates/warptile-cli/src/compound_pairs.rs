@@ -399,7 +399,7 @@ impl<'a> Pairs<'a> {
                 let one_line = a.line.zip(b.line).is_some_and(|(a, b)| a.has_both(b));
                 if one_line || exclude_each_other(a, b) {
                     self.apart.insert((i, j));
-                } else {
+                } else if self.relation(i, j).0 != Relation::Trans {
                     self.asks_for_lines = true;
                 }
             }

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use rayon::prelude::*;
 use warptile_catalog::{
-    ColumnarWindow, Fact, OwnFact, StarFact, cut_stars_at_no_calls, settle_phase, split_by_window,
+    ColumnarWindow, Fact, StarFact, cut_stars_at_no_calls, settle_phase, split_by_window,
 };
 use warptile_core::{CoreError, SpanningDeletionInterval, SubjectStripeId, WindowId};
 
@@ -16,7 +16,7 @@ use super::super::bulk::{LineContext, ParsedLine, process_batch};
 use super::super::bulk_stream_types::WindowFactChunk;
 use super::super::columns::{ListedWindow, TransposedWindow, can_transpose, transpose};
 use super::super::open_facts::{FactMap, OpenFacts, ParsedChunk};
-use super::super::own_calls::COMPLETE;
+use super::super::own_calls::collect_own_facts;
 use super::super::sample_slots::SampleSlots;
 use super::super::sv::{called_ploidy, compute_spanning_deletion};
 use super::StreamChunkState;
@@ -92,30 +92,13 @@ impl StreamChunkState {
     /// Adds the calls that differ on the line of an allele to the facts of its window. A window sees
     /// its records in parts, which could not tell.
     fn store_own_calls(&mut self, lines: &mut [ParsedLine<'_>]) -> Result<(), CoreError> {
-        for line in lines {
-            for own in line.own.iter().filter(|o| o.first && o.copies < COMPLETE) {
-                let index = usize::try_from(own.sample).unwrap_or(usize::MAX);
-                let alts = line.site.precomputed_alts.iter();
-                let alt = { alts }.find(|a| a.alt_idx_1based == own.alt);
-                let (Some(meta), Some(alt)) = (self.callsets_meta.get(index), alt) else {
-                    continue;
-                };
-                let window = WindowId::from_linear_pos(line.site.contig, alt.pos_0based).0;
-                let key = (meta.subject.stripe_id()?, window);
-                self.spillover
-                    .entry(key)
-                    .or_default()
-                    .push(Fact::Own(OwnFact {
-                        subject: meta.subject,
-                        modality: meta.modality,
-                        allele_uid: alt.allele_uid,
-                        copies: own.copies,
-                    }));
-            }
-            if self.storage_profile.is_locus_only() {
-                // Only capsules need the records.
-                line.own.clear();
-            }
+        let clear = self.storage_profile.is_locus_only();
+        for (index, window, fact) in collect_own_facts(lines, &self.callsets_meta, clear) {
+            let Some(meta) = self.callsets_meta.get(index) else {
+                continue;
+            };
+            let key = (meta.subject.stripe_id()?, window);
+            self.spillover.entry(key).or_default().push(fact);
         }
         Ok(())
     }

@@ -9,18 +9,28 @@ use std::time::Duration;
 use bytes::Bytes;
 use tracing::warn;
 use warptile_catalog::frame::sha256_hex;
-use warptile_catalog::{MAX_PART_BYTES, SharedObjects, StoreUri, WarptileEngine};
+use warptile_catalog::{
+    LeaseTimes, MAX_PART_BYTES, SharedObjects, StoreLease, StoreUri, WarptileEngine,
+};
 use warptile_core::{CoreError, EnvelopeCryptor as _, GlobalSubjectId};
 
 use crate::args::StoreAccessArgs;
 use crate::erasure::PendingErasure;
 use crate::shared_files::{
     HEAD, Head, Known, Record, StoredFile, are_known, is_expected, is_named_by_content, name_files,
-    now_known, shared_files,
+    names_aad, now_known, shared_files,
 };
-use crate::shared_state::{NAMES_SUBJECT, names_aad};
-use crate::store_lock::{META_DIR, atomic_write_bytes, open_keyring_for_read, sync_dir};
+use crate::shared_state::NAMES_SUBJECT;
+use crate::store_lock::{
+    META_DIR, atomic_write_bytes, machine_hostname, open_keyring_for_read, sync_dir,
+};
 use crate::store_meta::{ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE, StoreMeta};
+
+/// Names of the last holders of the lease on this machine.
+const LEASE_FILE: &str = ".lease";
+/// Seconds after which others may take the lease of a process that died.
+const LEASE_SECONDS_VAR: &str = "WARPTILE_LEASE_SECONDS";
+const DEFAULT_LEASE_SECONDS: u64 = 60;
 
 /// Held while the files change: by a command that changes the store, or shortly by a reader.
 const FILES_LOCK: &str = ".files.lock";
@@ -47,6 +57,54 @@ pub(crate) fn lock_files(meta_root: &Path) -> Result<File, CoreError> {
     file.lock()
         .map_err(|e| CoreError::Storage(format!("lock {}: {e}", meta_root.display())))?;
     Ok(file)
+}
+
+fn lease_times(access: &StoreAccessArgs) -> LeaseTimes {
+    let seconds = std::env::var(LEASE_SECONDS_VAR).ok();
+    let seconds = seconds.and_then(|s| s.parse().ok()).filter(|s| *s > 0);
+    LeaseTimes {
+        ttl: Duration::from_secs(seconds.unwrap_or(DEFAULT_LEASE_SECONDS)),
+        wait: Duration::from_secs(access.wait_for_writer),
+    }
+}
+
+/// Takes the bucket lease. Entries from other hosts sharing the directory over NFS/CephFS are
+/// preserved untouched so a remote live writer's lease is never stolen.
+pub(crate) async fn take_lease(
+    access: &StoreAccessArgs,
+    meta_root: &Path,
+) -> Result<StoreLease, CoreError> {
+    let path = meta_root.join(LEASE_FILE);
+    let host = machine_hostname();
+    let raw = fs::read_to_string(&path).unwrap_or_default();
+    let mut ended: Vec<String> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        if let Some((entry_host, entry_owner)) = line.split_once('\t') {
+            if entry_host == host {
+                ended.push(entry_owner.to_owned());
+            } else if others.len() < 16 {
+                others.push(line.to_owned());
+            }
+        }
+    }
+    let owner = StoreLease::new_owner()?;
+    ended.truncate(4);
+    let own_entry = format!("{host}\t{owner}");
+    let mut known: Vec<String> = Vec::with_capacity(1 + ended.len() + others.len());
+    known.push(own_entry.clone());
+    known.extend(ended.iter().map(|e| format!("{host}\t{e}")));
+    known.extend(others.iter().cloned());
+    atomic_write_bytes(&path, known.join("\n").as_bytes())?;
+    let uri = StoreUri::parse(&access.store)?;
+    let connect = move || SharedObjects::open(&uri);
+    let on_wait = || warn!("another machine or process is changing this store; waiting for it");
+    let times = lease_times(access);
+    let lease = StoreLease::acquire(connect, owner, &ended, times, on_wait).await?;
+    let mut settled = vec![own_entry];
+    settled.extend(others);
+    atomic_write_bytes(&path, settled.join("\n").as_bytes())?;
+    Ok(lease)
 }
 
 fn try_lock_files(meta_root: &Path) -> Result<Option<File>, CoreError> {
@@ -85,7 +143,7 @@ pub(crate) fn has_no_names(state_root: &Path) -> Result<bool, CoreError> {
     meta.ensure_headers_loaded()?;
     Ok(meta.samples.len() == 0
         && meta.headers.is_empty()
-        && meta.import_log().by_callset()?.is_empty()
+        && meta.import_log().is_empty()?
         && PendingErasure::load(state_root)?.is_none())
 }
 
@@ -112,12 +170,32 @@ pub(crate) async fn bring_up_to_date(
         )));
     }
     // What a command changed and did not publish before it stopped was never of use to anybody.
+    let shared_key = if head.files.values().any(|f| f.encrypted) {
+        open_keyring_for_read(access)?.filter(|key| key.has_active_kek(NAMES_SUBJECT))
+    } else {
+        None
+    };
+    let decode_shared = |name: &str, file: &StoredFile, part: usize, bytes: Bytes| {
+        if !file.encrypted {
+            return Ok(bytes);
+        }
+        let Some(key) = &shared_key else {
+            return Err(CoreError::Storage(
+                "coverage and dosage files of this store are encrypted with a key that this \
+                 machine does not have; name the keyring of the store with --keyring"
+                    .to_owned(),
+            ));
+        };
+        let aad = names_aad(&head.store_id, name, part);
+        key.decrypt_with_aad(NAMES_SUBJECT, &bytes, &aad)
+            .map(Bytes::from)
+    };
     let known = download(
         objects,
         meta_root,
         (&head.files, &shared_files(meta_root)?, &record.files),
         false,
-        |_, _, bytes| Ok(bytes),
+        decode_shared,
     )
     .await?;
     let missing = bring_names(objects, access, meta_root, head, record).await?;
@@ -143,7 +221,7 @@ async fn download(
     meta_root: &Path,
     (wanted, local, known): Files<'_>,
     with_names: bool,
-    decode: impl Fn(&str, usize, Bytes) -> Result<Bytes, CoreError>,
+    decode: impl Fn(&str, &StoredFile, usize, Bytes) -> Result<Bytes, CoreError>,
 ) -> Result<BTreeMap<String, Known>, CoreError> {
     let mut out = BTreeMap::new();
     let mut batch: Vec<(&String, &StoredFile)> = Vec::new();
@@ -165,8 +243,8 @@ async fn download(
             }
             let content = match known {
                 Some(known) => known.content.clone(),
-                // Names are encrypted, so that their content cannot be compared.
-                None if with_names => StoredFile::default(),
+                // Encrypted files cannot be compared by plaintext content hash.
+                None if with_names || file.encrypted => StoredFile::default(),
                 None => StoredFile::of(&path)?,
             };
             if content == *file && !with_names {
@@ -198,7 +276,7 @@ async fn fetch(
     objects: &SharedObjects,
     meta_root: &Path,
     batch: &[(&String, &StoredFile)],
-    decode: &impl Fn(&str, usize, Bytes) -> Result<Bytes, CoreError>,
+    decode: &impl Fn(&str, &StoredFile, usize, Bytes) -> Result<Bytes, CoreError>,
     out: &mut BTreeMap<String, Known>,
 ) -> Result<(), CoreError> {
     let digests: Vec<String> = batch
@@ -212,15 +290,20 @@ async fn fetch(
     for (name, file) in batch {
         let mut bytes = Vec::new();
         for (nth, part) in parts.by_ref().take(file.parts.len()).enumerate() {
-            bytes.extend_from_slice(&decode(name, nth, part)?);
+            bytes.extend_from_slice(&decode(name, file, nth, part)?);
         }
         let path = meta_root.join(name);
         atomic_write_bytes(&path, &bytes)?;
-        let mut content = StoredFile::default();
-        for part in bytes.chunks(MAX_PART_BYTES) {
-            let part = Bytes::copy_from_slice(part);
-            content.push(sha256_hex(&part), &part);
-        }
+        let content = if file.encrypted {
+            (*file).clone()
+        } else {
+            let mut content = StoredFile::default();
+            for part in bytes.chunks(MAX_PART_BYTES) {
+                let part = Bytes::copy_from_slice(part);
+                content.push(sha256_hex(&part), &part);
+            }
+            content
+        };
         out.insert((*name).clone(), now_known(&path, content)?);
     }
     Ok(())
@@ -262,7 +345,7 @@ async fn bring_names(
                     .to_owned(),
             ));
         }
-        let decode = |name: &str, part: usize, bytes: Bytes| match &key {
+        let decode = |name: &str, _file: &StoredFile, part: usize, bytes: Bytes| match &key {
             None => Ok(bytes),
             Some(key) => {
                 let aad = names_aad(&head.store_id, name, part);

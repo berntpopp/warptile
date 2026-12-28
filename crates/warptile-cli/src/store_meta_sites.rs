@@ -4,19 +4,60 @@
 //! saving decodes and writes the windows concerned only.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use sha2::{Digest as _, Sha256};
 use warptile_capsule::WarpCapsuleData;
-use warptile_catalog::allele_list_digest;
-use warptile_core::{AlleleUid, CoreError, WindowId};
+use warptile_catalog::frame::{decode_frame, encode_frame};
+use warptile_catalog::{ManifestSnapshot, WarptileEngine, allele_list_digest};
+use warptile_core::wire::{WireCursor, WireWriter};
+use warptile_core::{AlleleUid, CoreError, WindowId, crash_point};
 use warptile_io::CohortVariantSite;
 
-use super::{ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE, StoreMeta, read_text};
+use super::{
+    ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE, StoreMeta, read_text, remove_file_if_exists,
+};
+use crate::store_lock::{LockProbe, META_DIR, atomic_write_bytes, probe_write_lock, sync_dir};
 use crate::store_meta_bin::{
-    decode_alleles_wmeta, extract_cohort_site, record_is_indexable, sort_and_dedup_sites,
+    decode_alleles_wmeta, encode_alleles_wmeta, extract_cohort_site, record_is_indexable,
+    sort_and_dedup_sites,
 };
 use crate::store_sites::{self, RegionSites, SiteBlock, SiteFile, sites_of};
+
+const PENDING_SITES_FILE: &str = "pending_sites.wmeta";
+const MAGIC_PENDING_SITES: [u8; 8] = *b"WPST\x02\x00\x00\x00";
+
+/// Staged sites awaiting catalog commit, bound to the pre-commit snapshot's data state so
+/// header-only writer-claim snapshots (`ensure_writer`) never satisfy the commit check early.
+pub(crate) struct PendingSites {
+    pub(crate) before_seq: u64,
+    pub(crate) before_data_digest: [u8; 32],
+    pub(crate) sites: Vec<CohortVariantSite>,
+}
+
+impl PendingSites {
+    /// Returns `true` only when `snapshot` is strictly newer than the pre-commit snapshot AND its
+    /// data state (`last_lsn`, `counts`, `partitions`) changed.
+    pub(crate) fn is_committed_in(&self, snapshot: &ManifestSnapshot) -> Result<bool, CoreError> {
+        Ok(snapshot.seq.0 > self.before_seq && self.has_data_changes(snapshot)?)
+    }
+
+    /// Returns `true` when `snapshot`'s data state (`last_lsn`, `counts`, `partitions`) differs
+    /// from the pre-commit snapshot (e.g., durable WAL entries replayed into `staged_snapshot()`
+    /// before `flush()`). Header-only writer-claim snapshots (`ensure_writer`) return `false`.
+    pub(crate) fn has_data_changes(&self, snapshot: &ManifestSnapshot) -> Result<bool, CoreError> {
+        Ok(snapshot_data_digest(snapshot)? != self.before_data_digest)
+    }
+}
+
+fn snapshot_data_digest(snapshot: &ManifestSnapshot) -> Result<[u8; 32], CoreError> {
+    let payload = serde_json::to_vec(&(&snapshot.last_lsn, &snapshot.counts, &snapshot.partitions))
+        .map_err(|e| CoreError::Codec(format!("encode snapshot data digest: {e}")))?;
+    Ok(Sha256::digest(&payload).into())
+}
 
 /// The sites on disk and what changes in them.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +68,8 @@ pub(super) struct SiteIndex {
     sites: Vec<CohortVariantSite>,
     /// Sorted sites that join those on disk, unless all are loaded.
     added: Vec<CohortVariantSite>,
+    /// Newly indexed sites awaiting commit to `alleles.wmeta` (used for local crash-safe staging).
+    staged: Vec<CohortVariantSite>,
     /// Alleles that leave those on disk, unless all are loaded.
     removed: BTreeSet<AlleleUid>,
     /// Windows whose sites were changed and saved.
@@ -137,21 +180,93 @@ impl StoreMeta {
     }
 
     /// Writes the windows whose sites changed, or all if they are loaded.
-    pub(super) fn save_sites(&mut self) -> Result<(), CoreError> {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on write failure.
+    pub fn save_sites(&mut self) -> Result<(), CoreError> {
         let path = self.sites_path();
         if self.index.is_loaded {
             let all = store_sites::all_windows(&self.index.sites)?;
-            return store_sites::write(&path, None, &all);
+            store_sites::write(&path, None, &all)?;
+            self.index.staged.clear();
+        } else {
+            let mut stored = self.open_sites()?;
+            let changes = match &mut stored {
+                Some(file) => store_sites::edit(file, &self.index.added, &self.index.removed)?,
+                None => return Err(CoreError::NotFound(path.display().to_string())),
+            };
+            store_sites::write(&path, stored, &changes)?;
+            self.index.changed.extend(changes.into_keys());
+            self.index.added.clear();
+            self.index.staged.clear();
+            self.index.removed.clear();
         }
-        let mut stored = self.open_sites()?;
-        let changes = match &mut stored {
-            Some(file) => store_sites::edit(file, &self.index.added, &self.index.removed)?,
-            None => return Err(CoreError::NotFound(path.display().to_string())),
+        if remove_file_if_exists(&self.root.join(LEGACY_ALLELES_JSON_FILE))? {
+            sync_dir(&self.root)?;
+        }
+        Ok(())
+    }
+
+    /// Durably stages newly indexed sites to `pending_sites.wmeta` before a local catalog commit,
+    /// leaving `alleles.wmeta` untouched while the commit runs so concurrent readers never see
+    /// uncommitted `AC=0, AN=0` sites.
+    ///
+    /// # Errors
+    /// Returns encoding or write errors.
+    pub fn stage_pending_sites(&mut self, snapshot: &ManifestSnapshot) -> Result<(), CoreError> {
+        if self.index.staged.is_empty() {
+            return Ok(());
+        }
+        sort_and_dedup_sites(&mut self.index.staged);
+        let mut w = WireWriter::new();
+        w.write_u64(snapshot.seq.0);
+        w.write_raw(&snapshot_data_digest(snapshot)?);
+        w.write_raw(&encode_alleles_wmeta(&self.index.staged)?);
+        let bytes = encode_frame(MAGIC_PENDING_SITES, w.as_slice())?;
+        atomic_write_bytes(&self.root.join(PENDING_SITES_FILE), &bytes)
+    }
+
+    /// Commits staged sites into `alleles.wmeta` after the catalog manifest has committed, then
+    /// removes `pending_sites.wmeta`.
+    ///
+    /// # Errors
+    /// Returns storage or encoding errors.
+    pub fn commit_staged_sites(&mut self) -> Result<(), CoreError> {
+        self.save_sites()?;
+        clear_pending_sites_in(&self.root)
+    }
+
+    /// Overlays staged sites onto a reader's `StoreMeta` only when the snapshot already includes
+    /// them (a real data commit after staging) or a crashed writer left live WAL calls behind.
+    /// While a writer is still running pre-commit (including after `ensure_writer()`'s header-only
+    /// claim commit), returns without touching `self` so no `AC=0, AN=0` sites leak.
+    ///
+    /// # Errors
+    /// Returns read, decoding, or tile query errors.
+    pub fn overlay_pending_sites(
+        &mut self,
+        state_root: &Path,
+        engine: &WarptileEngine,
+    ) -> Result<(), CoreError> {
+        let Some(mut pending) = load_pending_sites(state_root)? else {
+            return Ok(());
         };
-        store_sites::write(&path, stored, &changes)?;
-        self.index.changed.extend(changes.into_keys());
-        self.index.added.clear();
-        self.index.removed.clear();
+        if pending.sites.is_empty() {
+            return Ok(());
+        }
+        if !pending.is_committed_in(&engine.current_snapshot())? {
+            if probe_write_lock(state_root) != LockProbe::Free {
+                return Ok(());
+            }
+            let uids: Vec<AlleleUid> = pending.sites.iter().map(|s| s.allele_uid).collect();
+            let live = engine.alleles_with_live_calls(&uids, None)?;
+            pending.sites.retain(|s| live.contains(&s.allele_uid));
+            if pending.sites.is_empty() {
+                return Ok(());
+            }
+        }
+        self.ensure_alleles_loaded()?;
+        self.index_sites(pending.sites);
         Ok(())
     }
 
@@ -171,6 +286,7 @@ impl StoreMeta {
             return;
         }
         let index = &mut self.index;
+        index.staged.extend(unique_sites.iter().cloned());
         let sites = if index.is_loaded {
             &mut index.sites
         } else {
@@ -327,6 +443,51 @@ impl StoreMeta {
     #[must_use]
     pub fn has_changed_sites(&self, window: WindowId) -> bool {
         self.index.is_loaded || self.index.changed.contains(&window)
+    }
+}
+
+/// Reads `pending_sites.wmeta` if an interrupted local write staged new sites before crashing.
+///
+/// # Errors
+/// Returns read or decoding errors.
+pub(crate) fn load_pending_sites(state_root: &Path) -> Result<Option<PendingSites>, CoreError> {
+    let path = state_root.join(META_DIR).join(PENDING_SITES_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CoreError::Storage(format!("read {}: {e}", path.display()))),
+    };
+    CoreError::reject_newer(MAGIC_PENDING_SITES, &bytes)?;
+    let body = decode_frame(MAGIC_PENDING_SITES, &bytes)?;
+    let mut cur = WireCursor::new(body);
+    let before_seq = cur.read_u64()?;
+    let before_data_digest = cur.read_array::<32>()?;
+    let sites = decode_alleles_wmeta(cur.read_slice(cur.remaining())?)?;
+    Ok(Some(PendingSites {
+        before_seq,
+        before_data_digest,
+        sites,
+    }))
+}
+
+/// Removes `pending_sites.wmeta` durably after recovery or commit.
+///
+/// # Errors
+/// Returns removal errors.
+pub(crate) fn clear_pending_sites(state_root: &Path) -> Result<(), CoreError> {
+    clear_pending_sites_in(&state_root.join(META_DIR))
+}
+
+fn clear_pending_sites_in(meta_root: &Path) -> Result<(), CoreError> {
+    let path = meta_root.join(PENDING_SITES_FILE);
+    crash_point();
+    match fs::remove_file(&path) {
+        Ok(()) => sync_dir(meta_root),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CoreError::Storage(format!(
+            "remove {}: {e}",
+            path.display()
+        ))),
     }
 }
 

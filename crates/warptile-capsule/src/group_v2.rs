@@ -284,7 +284,7 @@ pub(crate) fn encode_group_v2(
             }
         }
         match mode {
-            CapsuleMode::LosslessClinical => encode_lossless_lanes(&mut w, &input.records)?,
+            CapsuleMode::LosslessClinical => encode_lossless_lanes(&mut w, input)?,
             CapsuleMode::QuantizedBiobank => {
                 encode_quantized_lanes(&mut w, input, &positions)?;
             }

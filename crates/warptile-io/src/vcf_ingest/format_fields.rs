@@ -77,6 +77,13 @@ impl FormatLayout {
         self.kinds.contains(&Field::Ad)
     }
 
+    /// `PL` or `LPL` is among the fields.
+    pub(super) fn has_likelihoods(&self) -> bool {
+        self.kinds
+            .iter()
+            .any(|kind| matches!(kind, Field::Pl | Field::Lpl))
+    }
+
     /// Whether depths are given for the alleles of each sample only (`LAD`).
     pub(super) fn has_local_alleles(&self) -> bool {
         let is_local = |kind: &Field| matches!(kind, Field::Laa | Field::Lad | Field::Lpl);
@@ -374,7 +381,7 @@ fn parse_gq(out: &mut SampleFields, s: &str, notes: &IngestNotes) -> Result<(), 
                 notes.add_capped_gq();
             }
             let rounded = f.min(255.0).round();
-            out.gq = format!("{rounded:.0}").parse::<u8>().ok();
+            out.gq = Some(f64_to_u8_clamped(rounded));
             keep_gq(out, ExtTagValue::Float(f));
             Ok(())
         }
@@ -382,6 +389,11 @@ fn parse_gq(out: &mut SampleFields, s: &str, notes: &IngestNotes) -> Result<(), 
             "FORMAT/GQ '{s}' is not a non-negative number"
         ))),
     }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_u8_clamped(val: f64) -> u8 {
+    val.clamp(0.0, 255.0) as u8
 }
 
 /// Parses a `GT` string; `VCFv4.4+` allows a leading phasing separator.

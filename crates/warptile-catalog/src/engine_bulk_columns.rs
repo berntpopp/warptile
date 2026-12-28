@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use rayon::prelude::*;
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
 
 use super::BulkWindowIngestSession;
@@ -11,7 +10,6 @@ use crate::carriers::LocalSet;
 use crate::columns::{ColumnarWindow, carrier_set};
 use crate::engine::WarptileEngine;
 use crate::facts::Fact;
-use crate::frame::len_u64;
 
 impl BulkWindowIngestSession {
     /// Builds and uploads the tiles of columnar windows without a fact per call.
@@ -28,37 +26,14 @@ impl BulkWindowIngestSession {
         windows: BTreeMap<(SubjectStripeId, WindowId), ColumnarWindow>,
         mut facts: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
     ) -> Result<usize, CoreError> {
-        let windows: Vec<_> = windows
-            .into_iter()
-            .map(|(key, columns)| (key, columns, facts.remove(&key)))
-            .collect();
-        let session = &*self;
-        let work = windows
-            .into_par_iter()
-            .map(|((stripe, window), mut columns, others)| {
-                columns.normalize()?;
-                session.check_active(stripe, &columns)?;
-                let added = if let Some(others) = others {
-                    let mut all = columns.into_facts(stripe);
-                    all.extend(others);
-                    Added::Facts(all)
-                } else {
-                    Added::Columns(columns)
-                };
-                Ok(WindowWork {
-                    stripe,
-                    window,
-                    added,
-                })
-            })
-            .collect::<Result<Vec<_>, CoreError>>()?;
-        for item in &work {
-            let count = match &item.added {
-                Added::Columns(columns) => columns.event_count(),
-                Added::Facts(facts) => facts.len(),
-            };
-            let count = len_u64(count, "streaming bulk fact count")?;
-            self.report.total_added_events = self.report.total_added_events.saturating_add(count);
+        let mut work = Vec::with_capacity(windows.len());
+        for ((stripe, window), columns) in windows {
+            let others = facts.remove(&(stripe, window));
+            work.push(WindowWork {
+                stripe,
+                window,
+                added: Added::Columns(columns, others),
+            });
         }
         let count = self.compact_and_upload_work(engine, work).await?;
         let others = self.start_window_chunk(engine, facts).await?;
@@ -66,7 +41,7 @@ impl BulkWindowIngestSession {
     }
 
     /// Columns are not filtered by visibility, so every subject must be visible.
-    fn check_active(
+    pub(super) fn check_active(
         &self,
         stripe: SubjectStripeId,
         input: &ColumnarWindow,

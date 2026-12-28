@@ -26,12 +26,12 @@ pub fn encode_pgen_planes(
             planes.het.len()
         )));
     }
-    let count = |plane: &[u64]| -> u64 { plane.iter().map(|w| u64::from(w.count_ones())).sum() };
-    let (hom_ref, het, hom_alt) = (
-        count(&planes.hom_ref),
-        count(&planes.het),
-        count(&planes.hom_alt),
-    );
+    let (mut hom_ref, mut het, mut hom_alt) = (0_u64, 0_u64, 0_u64);
+    for (_, _, r, h, a) in words(planes, sample_ct) {
+        hom_ref += u64::from(r.count_ones());
+        het += u64::from(h.count_ones());
+        hom_alt += u64::from(a.count_ones());
+    }
     let all = u64::from(sample_ct);
     let missing = all.saturating_sub(hom_ref + het + hom_alt);
     let allowed = u64::from(sample_ct / PGEN_MAX_DIFFLIST_DIVISOR);
@@ -52,8 +52,10 @@ pub fn encode_pgen_planes(
             }
             None => (0, genovec(planes, sample_ct, samples.div_ceil(4))),
         };
-    let words = planes.het.iter().zip(&planes.phased);
-    let phased: u64 = words.map(|(h, p)| u64::from((h & p).count_ones())).sum();
+    let phased: u64 = words(planes, sample_ct)
+        .zip(&planes.phased)
+        .map(|((_, _, _, h, _), &p)| u64::from((h & p).count_ones()))
+        .sum();
     if phased == 0 {
         return Ok((vrtype, payload));
     }
@@ -61,8 +63,10 @@ pub fn encode_pgen_planes(
     let mut first = BitWriter::default();
     first.push(explicit);
     let mut second = BitWriter::default();
-    let words = planes.het.iter().zip(&planes.phased);
-    for ((&het, &phased), &alt_first) in words.zip(&planes.allele_first) {
+    for (((_, _, _, het, _), &phased), &alt_first) in words(planes, sample_ct)
+        .zip(&planes.phased)
+        .zip(&planes.allele_first)
+    {
         for bit in bits_of(het) {
             let (is_phased, alt_first) = (phased & bit != 0, alt_first & bit != 0);
             if !explicit {
@@ -80,7 +84,7 @@ pub fn encode_pgen_planes(
     Ok((vrtype | HPHASE, payload))
 }
 
-/// `(first sample, samples as a mask, hom_ref, het, hom_alt)` of each word.
+/// `(first sample, samples as a mask, hom_ref, het, hom_alt)` of each word, masked to `sample_ct`.
 fn words(
     planes: &GenotypePlanes,
     sample_ct: u32,
@@ -90,7 +94,7 @@ fn words(
     starts.zip(rows).map(move |(start, ((&r, &h), &a))| {
         let left = sample_ct - start;
         let mask = if left < 64 { (1 << left) - 1 } else { u64::MAX };
-        (start, mask, r, h, a)
+        (start, mask, r & mask, h & mask, a & mask)
     })
 }
 
@@ -240,5 +244,47 @@ mod tests {
             [0, 4, 6, 7, 16, 20, 22, 23]
         );
         assert!(encode_pgen_planes(65, &GenotypePlanes::empty(64)).is_err());
+    }
+
+    #[test]
+    fn dirty_tail_bits_past_sample_ct_are_masked() {
+        for samples in [1_u32, 3, 7, 63, 65] {
+            let n = usize::try_from(samples).unwrap();
+            let word_ct = n.div_ceil(64);
+            let mut planes = GenotypePlanes::empty(word_ct * 64);
+            let mut calls = Vec::with_capacity(n);
+            for i in 0..n {
+                let bit = 1_u64 << (i % 64);
+                let (gt, het) = match i % 4 {
+                    0 => {
+                        planes.hom_ref[i / 64] |= bit;
+                        (PgenGenotype::HomRef, PgenHetPhase::Unphased)
+                    }
+                    1 => {
+                        planes.het[i / 64] |= bit;
+                        planes.phased[i / 64] |= bit;
+                        planes.allele_first[i / 64] |= bit;
+                        (PgenGenotype::Het, PgenHetPhase::AltFirst)
+                    }
+                    2 => {
+                        planes.hom_alt[i / 64] |= bit;
+                        (PgenGenotype::HomAlt, PgenHetPhase::Unphased)
+                    }
+                    _ => (PgenGenotype::Missing, PgenHetPhase::Unphased),
+                };
+                calls.push((gt, het));
+            }
+            // Corrupt every tail bit past `sample_ct` in every plane.
+            let tail = !((1_u64 << (samples % 64)) - 1);
+            let last = word_ct - 1;
+            planes.hom_ref[last] |= tail;
+            planes.het[last] |= tail;
+            planes.hom_alt[last] |= tail;
+            planes.phased[last] |= tail;
+            planes.allele_first[last] |= tail;
+
+            let expected = encode_pgen_phased_genotypes(&calls).unwrap();
+            assert_eq!(encode_pgen_planes(samples, &planes).unwrap(), expected);
+        }
     }
 }

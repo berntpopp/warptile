@@ -49,30 +49,26 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let groups = &args.filter.group;
     let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
     let region = region((&args.contig, None, None), &meta)?;
-    if let Some(text) = &args.traits.genotypes {
-        // A prediction uses alleles of all chromosomes.
-        let read = (!args.loco.loco).then_some(region);
-        let read = read.unwrap_or_default();
-        reject_genotypes(text, &args.filter, read, &mut engine, &mut meta)?;
-    }
+    let call_filter = setup_call_filter(args, region, &mut engine, &mut meta)?;
     let tested = traits.tested(&args.traits, modality);
     let alleles = TestedAlleles::find(args, region, &tested, &engine, &mut meta)?;
     let names: Vec<&str> = alleles.masks.iter().map(String::as_str).collect();
     let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
     let loco = LocoTraits::new(&engine, &args.loco, &traits, modality, depth.as_ref())?;
+    if let Some(f) = call_filter.filter(|_| args.loco.loco) {
+        f.reset_for_region(&mut engine, region)?;
+    }
     let mut first: Option<Described> = None;
     let mut plan = |contig: Option<ContigId>| {
-        let (columns, own) = loco.of(contig);
-        let covariates = traits.covariates.as_ref();
-        let mut plan = engine.gene_plan(traits.kind, &columns, covariates, &own, modality)?;
-        let related = traits.related.as_ref();
-        let reports = related.map(|pairs| plan.correct_for_relatives(pairs));
-        let reports = reports.transpose()?;
-        first.get_or_insert_with(|| (reports, plan.constant_covariates.clone()));
-        if let Some(depth) = &depth {
-            plan.require_depth(depth.clone());
-        }
-        Ok::<_, CoreError>(plan)
+        build_gene_plan(
+            &engine,
+            &traits,
+            &loco,
+            modality,
+            depth.as_ref(),
+            contig,
+            &mut first,
+        )
     };
 
     let table = Table {
@@ -137,6 +133,52 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     alleles.describe(&mut result, region);
     state_basis(&engine, &mut result);
     Ok(finish(result, started, engine.range_fetch_stats()))
+}
+
+fn build_gene_plan(
+    engine: &WarptileEngine,
+    traits: &Traits,
+    loco: &LocoTraits<'_>,
+    modality: Option<ModalitySlot>,
+    depth: Option<&warptile_catalog::DepthFilter>,
+    contig: Option<ContigId>,
+    first: &mut Option<Described>,
+) -> Result<GenePlan, CoreError> {
+    let (columns, own) = loco.of(contig);
+    let mut plan = engine.gene_plan(
+        traits.kind,
+        &columns,
+        traits.covariates.as_ref(),
+        &own,
+        modality,
+    )?;
+    let reports = traits
+        .related
+        .as_ref()
+        .map(|p| plan.correct_for_relatives(p))
+        .transpose()?;
+    first.get_or_insert_with(|| (reports, plan.constant_covariates.clone()));
+    if let Some(depth) = depth {
+        plan.require_depth(depth.clone());
+    }
+    Ok(plan)
+}
+
+fn setup_call_filter(
+    args: &GeneTestArgs,
+    region: warptile_catalog::GwasRegion,
+    engine: &mut WarptileEngine,
+    meta: &mut crate::store_meta::StoreMeta,
+) -> Result<Option<crate::selection::CallFilterScope>, CoreError> {
+    let Some(text) = args.traits.genotypes.as_deref() else {
+        return Ok(None);
+    };
+    let read = if args.loco.loco {
+        warptile_catalog::GwasRegion::default()
+    } else {
+        region
+    };
+    reject_genotypes(text, &args.filter, read, engine, meta).map(Some)
 }
 
 fn options(args: &GeneTestArgs) -> Result<GeneTestOptions, CoreError> {

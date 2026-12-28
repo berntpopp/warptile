@@ -6,6 +6,8 @@
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, ExtTagValue, SpanningDeletionInterval};
 
+use crate::shared_tags::put_tags;
+
 /// Converts a `usize` length to `u64` for varint framing.
 pub(crate) fn len_u64(len: usize) -> Result<u64, CoreError> {
     u64::try_from(len).map_err(|_| CoreError::IntegerOverflow {
@@ -304,11 +306,7 @@ pub(crate) fn put_ext_tags(
     tags: &[(String, ExtTagValue)],
 ) -> Result<(), CoreError> {
     put_len(w, tags.len())?;
-    for (key, value) in tags {
-        put_str(w, key)?;
-        put_ext_value(w, value)?;
-    }
-    Ok(())
+    put_tags(w, tags)
 }
 
 /// Goes past what [`put_ext_tags`] writes.

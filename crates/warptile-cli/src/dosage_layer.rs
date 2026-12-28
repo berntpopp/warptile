@@ -17,6 +17,7 @@ use warptile_io::{AlleleDosages, DosageField};
 
 use self::codec::{Digest, Packed, Window, block, digest_of};
 use crate::layer_file::{self, Magic};
+use crate::store_lock::sync_dir;
 use crate::store_sites::{RawBlock, SiteFile};
 
 mod codec;
@@ -164,7 +165,12 @@ fn write(path: &Path, header: &Header, blocks: &[RawBlock]) -> Result<usize, Cor
 }
 
 fn remove(path: &Path) -> Result<(), CoreError> {
-    fs::remove_file(path).map_err(|e| CoreError::Storage(format!("remove {}: {e}", path.display())))
+    fs::remove_file(path)
+        .map_err(|e| CoreError::Storage(format!("remove {}: {e}", path.display())))?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// All dosages of a store.
@@ -424,10 +430,14 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
+        if self.written.is_empty() {
+            return;
+        }
         for path in &self.written {
             // The next writer removes what is left.
             let _ = fs::remove_file(path);
         }
+        let _ = sync_dir(&self.dir);
     }
 }
 

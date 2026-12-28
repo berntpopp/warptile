@@ -185,16 +185,20 @@ impl Declared {
 }
 
 impl<'e> PhaseSource<'e> {
-    pub fn new(engine: &'e WarptileEngine, meta: &StoreMeta) -> Self {
+    pub fn new(
+        engine: &'e WarptileEngine,
+        meta: &StoreMeta,
+        persons: Option<&BTreeSet<GlobalSubjectId>>,
+    ) -> Self {
         // Without `.warp` capsules, a stored version has no phase sets and lines either.
         let has_capsules = !engine.storage_profile().is_locus_only();
         let mut by_header = HashMap::new();
         let mut callsets = HashMap::new();
-        for (id, callset) in engine.callsets() {
+        let mut insert = |id: CallsetId, callset: warptile_catalog::CallsetDescriptor| {
             if callset.status != CallsetStatus::Active
                 || callset.partition != PartitionKind::GermlineDiploid
             {
-                continue;
+                return;
             }
             let digest = callset.header_template_sha256;
             let declared = *by_header
@@ -212,6 +216,19 @@ impl<'e> PhaseSource<'e> {
                 has_groups: declared.groups && has_capsule,
             };
             callsets.insert((callset.subject, callset.modality), entry);
+        };
+        if let Some(persons) = persons {
+            for &subject in persons {
+                for id in engine.callsets_for_subject(subject) {
+                    if let Some(callset) = engine.callset(id) {
+                        insert(id, callset);
+                    }
+                }
+            }
+        } else {
+            for (id, callset) in engine.callsets() {
+                insert(id, callset);
+            }
         }
         Self {
             engine,

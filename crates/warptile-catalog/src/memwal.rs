@@ -483,8 +483,11 @@ impl ShardedMemWal {
         let mut out: Vec<&WalEntry> = self
             .shards
             .values()
-            .flatten()
-            .filter(|e| e.lsn > self.durable_lsn)
+            .flat_map(|list| {
+                // Each list is in LSN order, and all but its end is persisted already.
+                let first = list.partition_point(|e| e.lsn <= self.durable_lsn);
+                list.iter().skip(first)
+            })
             .collect();
         out.sort_by_key(|e| e.lsn);
         out

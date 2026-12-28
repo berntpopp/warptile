@@ -92,6 +92,45 @@ impl StripeBuilder {
 }
 
 /// Transposes `input`; see the module documentation. `template` returns the empty capsule of a
+fn collect_plain_lines(
+    lines: &[ParsedLine<'_>],
+    window: WindowId,
+    plain: &Plain<'_>,
+    in_pool: bool,
+    build: &mut [StripeBuilder],
+) -> Result<usize, CoreError> {
+    let map_lines = |chunk: &[ParsedLine<'_>]| -> Result<(Vec<StripeBuilder>, usize), CoreError> {
+        let empty = || StripeBuilder::with_facts(Vec::new());
+        let mut part: Vec<_> = plain.slots.stripes.iter().map(|_| empty()).collect();
+        let mut count = 0_usize;
+        for line in chunk {
+            count = count.saturating_add(add_line(line, window, plain, &mut part)?);
+        }
+        Ok((part, count))
+    };
+    let parts: Vec<_> = if in_pool || lines.len() <= LINES_AT_ONCE {
+        lines
+            .chunks(LINES_AT_ONCE)
+            .map(map_lines)
+            .collect::<Result<_, _>>()?
+    } else {
+        lines
+            .par_chunks(LINES_AT_ONCE)
+            .map(map_lines)
+            .collect::<Result<_, _>>()?
+    };
+    let mut records = 0_usize;
+    for (part, count) in parts {
+        records = records.saturating_add(count);
+        for (all, mut part) in build.iter_mut().zip(part) {
+            all.columns.append(&mut part.columns);
+            all.facts.append(&mut part.facts);
+            all.shared.append(&mut part.shared);
+        }
+    }
+    Ok(records)
+}
+
 /// sample.
 pub(super) fn transpose(
     input: ListedWindow,
@@ -119,7 +158,12 @@ pub(super) fn transpose(
     if any_replayed {
         no_calls.retain(|(sample, _)| !is_replayed(*sample));
     }
-    no_calls.par_sort_unstable();
+    let in_pool = rayon::current_thread_index().is_some();
+    if in_pool || no_calls.len() < 4096 {
+        no_calls.sort_unstable();
+    } else {
+        no_calls.par_sort_unstable();
+    }
     let deleted = mark_no_calls_in_deletions(&lines, &no_calls, slots, &mut build);
 
     let mut out = Totals::default();
@@ -130,24 +174,7 @@ pub(super) fn transpose(
         slots,
         replayed: any_replayed.then(|| set_of(&replayed)),
     };
-    let parts = lines.par_chunks(LINES_AT_ONCE).map(|lines| {
-        let empty = || StripeBuilder::with_facts(Vec::new());
-        let mut part: Vec<_> = slots.stripes.iter().map(|_| empty()).collect();
-        let mut count = 0_usize;
-        for line in lines {
-            let added = add_line(line, window, &plain, &mut part)?;
-            count = count.saturating_add(added);
-        }
-        Ok((part, count))
-    });
-    for (part, count) in parts.collect::<Result<Vec<_>, CoreError>>()? {
-        out.records = out.records.saturating_add(count);
-        for (all, mut part) in build.iter_mut().zip(part) {
-            all.columns.append(&mut part.columns);
-            all.facts.append(&mut part.facts);
-            all.shared.append(&mut part.shared);
-        }
-    }
+    out.records = collect_plain_lines(&lines, window, &plain, in_pool, &mut build)?;
 
     let coverage = Coverage::new(&lines);
     out.runs = add_runs(
@@ -162,7 +189,7 @@ pub(super) fn transpose(
     let samples = (0_u32..).take(slots.count());
     let samples: Vec<u32> = samples.filter(|s| is_replayed(*s)).collect();
     for samples in samples.chunks(SAMPLES_AT_ONCE) {
-        let replayed = samples.par_iter().filter_map(|&sample| {
+        let replay_one = |&sample: &u32| {
             let ((index, _), capsule) = slots.get(sample).zip(template(sample))?;
             let mut run = CallabilityRun::bridging(false);
             if let Some(end) = deleted.get(&(index, capsule.subject)) {
@@ -170,29 +197,58 @@ pub(super) fn transpose(
             }
             let replayed = replay(&lines, ctx, sample, capsule, run);
             Some(replayed.map(|replayed| (index, replayed)))
-        });
-        for (index, replayed) in replayed.collect::<Result<Vec<_>, _>>()? {
+        };
+        let replayed: Vec<_> = if in_pool || samples.len() <= 1 {
+            samples
+                .iter()
+                .filter_map(replay_one)
+                .collect::<Result<_, _>>()?
+        } else {
+            samples
+                .par_iter()
+                .filter_map(replay_one)
+                .collect::<Result<_, _>>()?
+        };
+        for (index, replayed) in replayed {
             if let Some(builder) = build.get_mut(index) {
                 add_replayed(replayed, window, builder, &mut out)?;
             }
         }
     }
 
-    let stripes = slots.stripes.par_iter().zip(build);
-    let stripes = stripes
-        .filter_map(|(stripe, b)| {
-            Some((
-                *stripe,
-                finish(window, *stripe, b, &coverage, slots, any_replayed)?,
-            ))
-        })
-        .collect();
+    let stripes = finish_stripes(window, slots, build, &coverage, any_replayed, in_pool);
     Ok(TransposedWindow {
         window,
         stripes,
         record_count: out.records,
         ref_block_count: out.runs,
     })
+}
+
+fn finish_stripes(
+    window: WindowId,
+    slots: &SampleSlots,
+    build: Vec<StripeBuilder>,
+    coverage: &Coverage,
+    any_replayed: bool,
+    in_pool: bool,
+) -> Vec<(SubjectStripeId, ColumnarWindow)> {
+    let one = |(stripe, b): (&SubjectStripeId, StripeBuilder)| {
+        Some((
+            *stripe,
+            finish(window, *stripe, b, coverage, slots, any_replayed)?,
+        ))
+    };
+    if !in_pool && slots.stripes.len() > 1 {
+        slots
+            .stripes
+            .par_iter()
+            .zip(build)
+            .filter_map(one)
+            .collect()
+    } else {
+        slots.stripes.iter().zip(build).filter_map(one).collect()
+    }
 }
 
 /// Counts and alleles collected by [`transpose`].
@@ -209,7 +265,7 @@ fn sort_samples(lines: &[ParsedLine<'_>], samples: usize) -> (Vec<bool>, Vec<(u3
     let mut replayed = vec![false; samples];
     let mut no_calls = Vec::new();
     let numbered: Vec<(usize, &ParsedLine<'_>)> = lines.iter().enumerate().collect();
-    let parts = numbered.par_chunks(LINES_AT_ONCE).map(|lines| {
+    let scan = |lines: &[(usize, &ParsedLine<'_>)]| {
         let (mut others, mut no_calls) = (Vec::new(), Vec::new());
         for (idx, line) in lines {
             for cell in line.listed_cells().unwrap_or(&[]) {
@@ -221,8 +277,14 @@ fn sort_samples(lines: &[ParsedLine<'_>], samples: usize) -> (Vec<bool>, Vec<(u3
             }
         }
         (others, no_calls)
-    });
-    for (others, mut part) in parts.collect::<Vec<_>>() {
+    };
+    let parts: Vec<_> =
+        if rayon::current_thread_index().is_some() || numbered.len() <= LINES_AT_ONCE {
+            numbered.chunks(LINES_AT_ONCE).map(scan).collect()
+        } else {
+            numbered.par_chunks(LINES_AT_ONCE).map(scan).collect()
+        };
+    for (others, mut part) in parts {
         no_calls.append(&mut part);
         for sample in others {
             let index = usize::try_from(sample).unwrap_or(usize::MAX);
@@ -438,9 +500,18 @@ fn add_runs(
         missing.sort_unstable();
         coverage.runs(&missing)
     };
-    let with_gaps = no_calls.par_chunk_by(|a, b| a.0 == b.0);
-    let with_gaps = with_gaps.filter_map(|own| Some((own.first()?.0, runs_of(own))));
-    let with_gaps: Vec<(u32, Vec<(u32, u32)>)> = with_gaps.collect();
+    let with_gaps: Vec<(u32, Vec<(u32, u32)>)> =
+        if rayon::current_thread_index().is_some() || no_calls.len() < 1024 {
+            no_calls
+                .chunk_by(|a, b| a.0 == b.0)
+                .filter_map(|own| Some((own.first()?.0, runs_of(own))))
+                .collect()
+        } else {
+            no_calls
+                .par_chunk_by(|a, b| a.0 == b.0)
+                .filter_map(|own| Some((own.first()?.0, runs_of(own))))
+                .collect()
+        };
     let mut with_gaps = with_gaps.iter().peekable();
     let mut count = 0_usize;
     let mut whole = Vec::new();

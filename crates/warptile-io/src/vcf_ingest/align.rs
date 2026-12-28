@@ -10,6 +10,9 @@ use super::reference::{Aligned, Bases, GenomeReader, MAX_SHIFT, ReferenceGenome,
 use super::site::unsorted;
 use super::source::{LineBatch, NumberedLine, VariantSource, at_line, last_split};
 
+/// Maximum genomic gap within one reference fetch chunk so sparse inputs do not load whole contigs.
+const MAX_GAP_BP: usize = 1_000_000;
+
 /// A line and its place in the sorted file.
 struct PlacedLine {
     /// Number of the contig in the order of the file.
@@ -173,7 +176,9 @@ impl<'g> Aligner<'g> {
                 }
                 self.last = site.pos;
                 let end = site.pos.saturating_add(site.reference.len());
-                match parts.last_mut().filter(|(name, ..)| name == contig) {
+                match parts.last_mut().filter(|(name, _, last)| {
+                    name == contig && site.pos.saturating_sub(*last) <= MAX_GAP_BP
+                }) {
                     Some((_, lines, last)) => {
                         lines.end = out.len().saturating_add(1);
                         *last = end.max(*last);
@@ -300,5 +305,48 @@ mod tests {
         let rest = "30\tPASS\tXEND=5;END=9;AC=1\tGT\t0/1";
         assert_eq!(with_end(rest, 4), "30\tPASS\tXEND=5;END=4;AC=1\tGT\t0/1");
         assert_eq!(with_end(".\t.\t.", 4), ".\t.\t.");
+    }
+
+    #[test]
+    fn sparse_sites_across_large_gap_align_in_subchunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.fa");
+        // 1.1 Mb contig with a homopolymer near the start and another past MAX_GAP_BP.
+        let mut seq = vec![b'C'; 1_100_000];
+        seq[10..20].fill(b'A');
+        seq[1_050_010..1_050_020].fill(b'A');
+        let seq_str = std::str::from_utf8(&seq).unwrap();
+        std::fs::write(&path, format!(">chr1\n{seq_str}\n")).unwrap();
+        let len = seq.len();
+        std::fs::write(
+            dir.path().join("sparse.fa.fai"),
+            format!("chr1\t{len}\t6\t{len}\t{}\n", len + 1),
+        )
+        .unwrap();
+        let genome = ReferenceGenome::open(&path).unwrap();
+        let vcf = "\
+##fileformat=VCFv4.2
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+chr1\t19\t.\tAA\tA\t.\t.\t.
+chr1\t1050019\t.\tAA\tA\t.\t.\t.
+";
+        let mut source = VariantSource::from_vcf(vcf.as_bytes()).unwrap();
+        let notes = IngestNotes::default();
+        let mut aligner = Aligner::new(&genome, &notes).unwrap();
+        let mut batch = LineBatch::default();
+        let mut positions = Vec::new();
+        while aligner.next_batch(&mut source, &mut batch).unwrap() {
+            batch
+                .with_lines(|lines| {
+                    for line in lines {
+                        let pos: usize = line.text.split('\t').nth(1).unwrap().parse().unwrap();
+                        positions.push(pos);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(positions, [10, 1_050_010]);
+        assert_eq!(notes.aligned_lines(), 2);
     }
 }

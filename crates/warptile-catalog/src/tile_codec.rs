@@ -460,25 +460,43 @@ pub(crate) fn assemble_tile(
         let (bands, runs) = (bucket.bands, bucket.runs.as_slice());
         let runs = (runs, bucket.shared_runs.as_slice(), &bucket.covered);
         let calls: Vec<_> = bucket.calls.into_iter().collect();
-        let ((callability, deletions), (planes, calls)) = rayon::join(
-            || {
-                rayon::join(
-                    || callability_plane(window, active, bands, runs),
-                    || deletion_plane(window, &bucket.stars, &bucket.shared_stars),
-                )
-            },
-            || {
-                let columns = bucket.columns.par_iter();
-                let columns = columns.map(|(a_idx, column)| column_plane(*a_idx, column));
-                let calls = calls.into_par_iter();
-                let calls =
-                    calls.map(|(a_idx, calls)| AlleleCalls::new(a_idx, calls, opts.skip_aux));
-                rayon::join(
-                    || columns.collect::<Result<Vec<_>, _>>(),
-                    || calls.collect::<Result<Vec<_>, _>>(),
-                )
-            },
-        );
+        let ((callability, deletions), (planes, calls)) = if rayon::current_thread_index().is_none()
+        {
+            rayon::join(
+                || {
+                    rayon::join(
+                        || callability_plane(window, active, bands, runs),
+                        || deletion_plane(window, &bucket.stars, &bucket.shared_stars),
+                    )
+                },
+                || {
+                    let columns = bucket
+                        .columns
+                        .par_iter()
+                        .map(|(a_idx, column)| column_plane(*a_idx, column));
+                    let calls = calls
+                        .into_par_iter()
+                        .map(|(a_idx, calls)| AlleleCalls::new(a_idx, calls, opts.skip_aux));
+                    rayon::join(
+                        || columns.collect::<Result<Vec<_>, _>>(),
+                        || calls.collect::<Result<Vec<_>, _>>(),
+                    )
+                },
+            )
+        } else {
+            let callability = callability_plane(window, active, bands, runs);
+            let deletions = deletion_plane(window, &bucket.stars, &bucket.shared_stars);
+            let planes = bucket
+                .columns
+                .iter()
+                .map(|(a_idx, column)| column_plane(*a_idx, column))
+                .collect::<Result<Vec<_>, _>>();
+            let calls = calls
+                .into_iter()
+                .map(|(a_idx, calls)| AlleleCalls::new(a_idx, calls, opts.skip_aux))
+                .collect::<Result<Vec<_>, _>>();
+            ((callability, deletions), (planes, calls))
+        };
         let (planes, calls) = (planes?, calls?);
         let mut sites = Vec::with_capacity(planes.len().saturating_add(calls.len()));
         for ((a_idx, column), (plane, first)) in bucket.columns.into_iter().zip(planes) {

@@ -68,11 +68,12 @@ fn out_of_fold(
     out
 }
 
-fn standardise(column: &mut [f64], n: f64) {
+fn standardise(column: &mut [f64], n: f64) -> f64 {
     let deviation = (column.iter().map(|x| x * x).sum::<f64>() / n).sqrt();
     for x in column {
         *x /= deviation;
     }
+    deviation
 }
 
 #[test]
@@ -173,7 +174,7 @@ fn predictions_equal_those_of_dense_matrices() {
         for (y, _) in y.iter_mut().zip(&known).filter(|(_, known)| !**known) {
             *y = 0.0;
         }
-        standardise(&mut y, n_known);
+        let scale = standardise(&mut y, n_known);
         let mut predictors: Vec<(usize, Vec<f64>)> = Vec::new();
         for (contig, sites) in sites.iter().enumerate() {
             let columns: Vec<Vec<f64>> = sites.iter().map(dense).collect();
@@ -204,7 +205,7 @@ fn predictions_equal_those_of_dense_matrices() {
         for (found, expected) in found.parts.iter().zip(&best.1) {
             for (s, x) in found.iter().enumerate() {
                 match members.binary_search(&s) {
-                    Ok(at) => assert!((f64::from(*x) - expected[at]).abs() < 1e-4),
+                    Ok(at) => assert!((f64::from(*x) - expected[at] * scale).abs() < 1e-4 * scale),
                     Err(_) => assert!(x.is_nan()),
                 }
             }

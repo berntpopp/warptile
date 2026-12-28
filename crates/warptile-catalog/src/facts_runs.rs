@@ -12,9 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use croaring::Bitmap;
 use serde::{Deserialize, Serialize};
-use warptile_core::{GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId};
+use warptile_core::{
+    ContigId, GlobalSubjectId, LocalSubjectId, ModalitySlot, ReferenceBlockInterval,
+    SubjectStripeId, WindowId,
+};
 
-use crate::facts::{BandFact, Fact, SlotKind};
+use crate::facts::{BandFact, Fact, SlotKind, WindowFact};
 
 /// Positions `[start, end)` at which every run of `modality` in the same stripe and window counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -287,6 +290,271 @@ pub(crate) fn combine_bands(
     }
 }
 
+/// Coalesces strictly touching same-band intervals of the same `(subject, modality)` when no other
+/// interval starts inside the merged span `[prev.start_0based, next.end_0based_excl)`.
+///
+/// Preserves both maximum-band and later-start-wins overlap semantics.
+pub(crate) fn coalesce_bands(mut bands: Vec<BandFact>) -> Vec<BandFact> {
+    if bands.len() < 2 {
+        return bands;
+    }
+    bands.sort_unstable_by_key(|b| {
+        (
+            b.subject,
+            b.modality,
+            b.start_0based,
+            b.end_0based_excl,
+            b.band,
+        )
+    });
+    bands.dedup();
+    let mut out: Vec<BandFact> = Vec::with_capacity(bands.len());
+    let mut prev_shared_start = false;
+    let mut iter = bands.into_iter().peekable();
+    while let Some(next) = iter.next() {
+        let same_slot =
+            |a: &BandFact, b: &BandFact| a.subject == b.subject && a.modality == b.modality;
+        let next_starts_inside = iter.peek().is_some_and(|after| {
+            same_slot(&next, after) && after.start_0based < next.end_0based_excl
+        });
+        if !prev_shared_start
+            && !next_starts_inside
+            && let Some(prev) = out.last_mut()
+            && same_slot(prev, &next)
+            && prev.band == next.band
+            && prev.end_0based_excl == next.start_0based
+        {
+            prev.end_0based_excl = next.end_0based_excl;
+            continue;
+        }
+        prev_shared_start = out
+            .last()
+            .is_some_and(|prev| same_slot(prev, &next) && prev.start_0based == next.start_0based);
+        out.push(next);
+    }
+    out
+}
+
+/// Window-scoped buffer that coalesces touching same-band [`Fact::Band`]s as blocks arrive,
+/// bounding peak memory to active windows while preserving overlap semantics.
+pub(crate) struct WindowBandCoalescer {
+    sorted: bool,
+    by_window: BTreeMap<WindowId, Vec<BandFact>>,
+}
+
+impl WindowBandCoalescer {
+    /// Creates a coalescer that flushes finished windows on the fly when `blocks` is sorted by
+    /// `(contig, start_0based)`.
+    pub(crate) fn for_blocks(blocks: &[ReferenceBlockInterval]) -> Self {
+        Self {
+            sorted: blocks.is_sorted_by_key(|b| (b.contig, b.start_0based)),
+            by_window: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, window: WindowId, band: BandFact) {
+        self.by_window.entry(window).or_default().push(band);
+    }
+
+    /// Emits completed windows strictly before the window containing `(contig, start_0based)`.
+    pub(crate) fn flush_before_block(
+        &mut self,
+        contig: ContigId,
+        start_0based: u32,
+        out: &mut Vec<WindowFact>,
+    ) {
+        if !self.sorted {
+            return;
+        }
+        let before = WindowId::from_linear_pos(contig, start_0based).0;
+        while let Some((&window, _)) = self.by_window.first_key_value()
+            && window < before
+        {
+            if let Some(bands) = self.by_window.remove(&window) {
+                emit_coalesced(window, bands, out);
+            }
+        }
+    }
+
+    /// Emits all remaining buffered windows into `out`.
+    pub(crate) fn finish(self, out: &mut Vec<WindowFact>) {
+        for (window, bands) in self.by_window {
+            emit_coalesced(window, bands, out);
+        }
+    }
+}
+
+fn emit_coalesced(window: WindowId, bands: Vec<BandFact>, out: &mut Vec<WindowFact>) {
+    out.extend(
+        coalesce_bands(bands)
+            .into_iter()
+            .map(|band| (window, Fact::Band(band))),
+    );
+}
+
 #[cfg(test)]
 #[path = "facts_runs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod coalesce_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use warptile_core::{
+        CallabilityBand, CallsetId, PartitionKind, RefBlockAttrs, ReferenceBlockInterval,
+    };
+
+    use super::*;
+    use crate::facts_differ::{derive_callset_facts, derive_partial_facts};
+    use crate::model::CallsetSubmission;
+
+    const MODALITY: ModalitySlot = ModalitySlot::HiFiWgs;
+
+    fn band(start: u32, end: u32, band: CallabilityBand) -> BandFact {
+        BandFact {
+            subject: GlobalSubjectId(1),
+            modality: MODALITY,
+            start_0based: start,
+            end_0based_excl: end,
+            band,
+        }
+    }
+
+    /// Resolves per-base bands under "later start wins" (`end = end.min(next_start)`).
+    fn resolve_later_start_wins(mut bands: Vec<BandFact>, pos: u32) -> Option<CallabilityBand> {
+        bands.sort_unstable_by_key(|b| (b.start_0based, b.end_0based_excl, b.band));
+        let mut iter = bands.iter().peekable();
+        while let Some(cur) = iter.next() {
+            let mut end = cur.end_0based_excl;
+            if let Some(next) = iter.peek() {
+                end = end.min(next.start_0based);
+            }
+            if cur.start_0based <= pos && pos < end {
+                return Some(cur.band);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn coalesces_contiguous_same_band_intervals() {
+        let input = vec![
+            band(100, 150, CallabilityBand::Band3HighPass),
+            band(150, 200, CallabilityBand::Band3HighPass),
+            band(200, 260, CallabilityBand::Band3HighPass),
+            band(260, 300, CallabilityBand::Band1Low),
+            band(300, 350, CallabilityBand::Band1Low),
+            band(360, 400, CallabilityBand::Band1Low),
+        ];
+        let got = coalesce_bands(input);
+        assert_eq!(
+            got,
+            vec![
+                band(100, 260, CallabilityBand::Band3HighPass),
+                band(260, 350, CallabilityBand::Band1Low),
+                band(360, 400, CallabilityBand::Band1Low),
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_later_start_wins_on_overlapping_intervals() {
+        let cases = [
+            // Interval starting inside the first of two touching same-band blocks.
+            vec![
+                band(100, 150, CallabilityBand::Band3HighPass),
+                band(120, 180, CallabilityBand::Band1Low),
+                band(150, 200, CallabilityBand::Band3HighPass),
+            ],
+            // Interval starting inside the second of two touching same-band blocks.
+            vec![
+                band(100, 150, CallabilityBand::Band3HighPass),
+                band(150, 200, CallabilityBand::Band3HighPass),
+                band(170, 220, CallabilityBand::Band1Low),
+            ],
+            // Co-starting interval at the first block's start.
+            vec![
+                band(100, 120, CallabilityBand::Band1Low),
+                band(100, 150, CallabilityBand::Band3HighPass),
+                band(150, 200, CallabilityBand::Band3HighPass),
+            ],
+            // Earlier interval ending inside a touching pair.
+            vec![
+                band(50, 170, CallabilityBand::Band1Low),
+                band(100, 150, CallabilityBand::Band3HighPass),
+                band(150, 200, CallabilityBand::Band3HighPass),
+            ],
+        ];
+        for input in cases {
+            let got = coalesce_bands(input.clone());
+            for pos in 40..230 {
+                assert_eq!(
+                    resolve_later_start_wins(got.clone(), pos),
+                    resolve_later_start_wins(input.clone(), pos),
+                    "mismatch at pos {pos}: {input:?} -> {got:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn derive_facts_coalesces_ref_blocks_and_phase_observations() {
+        let mut sub = CallsetSubmission::new(
+            CallsetId(1),
+            GlobalSubjectId(1),
+            MODALITY,
+            PartitionKind::GermlineDiploid,
+        );
+        let mk = |start, end, band| ReferenceBlockInterval {
+            contig: ContigId(0),
+            start_0based: start,
+            end_0based_excl: end,
+            band,
+            min_dp: 30,
+            min_gq: 40,
+            attrs: RefBlockAttrs::default(),
+        };
+        sub.ref_blocks = vec![
+            mk(100, 200, CallabilityBand::Band3HighPass),
+            mk(200, 350, CallabilityBand::Band3HighPass),
+            mk(350, 500, CallabilityBand::Band3HighPass),
+            mk(500, 600, CallabilityBand::Band1Low),
+            mk(600, 700, CallabilityBand::Band1Low),
+        ];
+
+        let partial = derive_partial_facts(&sub, 10).unwrap();
+        let bands: Vec<BandFact> = partial
+            .iter()
+            .filter_map(|(_, f)| match *f {
+                Fact::Band(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        let phases: Vec<_> = partial
+            .iter()
+            .filter_map(|(_, f)| match *f {
+                Fact::Phase(p) => Some((p.start_0based, p.end_0based_excl)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bands,
+            vec![
+                band(100, 500, CallabilityBand::Band3HighPass),
+                band(500, 700, CallabilityBand::Band1Low),
+            ]
+        );
+        // All 5 touching unphased blocks coalesce into 1 intermediate PhaseFact.
+        assert_eq!(phases, vec![(100, 700)]);
+
+        let full = derive_callset_facts(&sub, 10).unwrap();
+        let full_bands: Vec<BandFact> = full
+            .iter()
+            .filter_map(|(_, f)| match *f {
+                Fact::Band(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(full_bands, bands);
+    }
+}

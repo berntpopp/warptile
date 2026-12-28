@@ -150,7 +150,7 @@ impl Faster {
 impl Orders {
     fn new(null: &Null, rows: &[f64], views: &Views) -> Self {
         let probabilities = probabilities(null);
-        let changes = (0..null.coefficients.len()).map(|nth| {
+        let changes = on_threads(null.coefficients.len(), |nth| {
             weighted_squares(
                 null,
                 &probabilities,
@@ -160,7 +160,7 @@ impl Orders {
             )
         });
         Self {
-            changes: changes.collect(),
+            changes,
             bends: OnceLock::new(),
             slopes: OnceLock::new(),
             penalties: None,
@@ -263,7 +263,7 @@ impl Orders {
         self.slopes.get_or_init(|| {
             let inverse = inverse_from_factor(&null.lower);
             let probabilities = probabilities(null);
-            let sums = (0..null.coefficients.len()).map(|nth| {
+            on_threads(null.coefficients.len(), |nth| {
                 weighted_squares(
                     null,
                     &probabilities,
@@ -274,16 +274,16 @@ impl Orders {
                         derivatives(weight, mu).2 * quadratic_form(&inverse, row) * x
                     },
                 )
-            });
-            sums.collect()
+            })
         })
     }
 
     pub(crate) fn bends(&self, null: &Null, rows: &[f64], views: &Views) -> &[Packed] {
         self.bends.get_or_init(|| {
-            let width = null.coefficients.len();
+            let pairs: Vec<(usize, usize)> = pairs(null.coefficients.len()).collect();
             let probabilities = probabilities(null);
-            let sums = pairs(width).map(|(a, b)| {
+            on_threads(pairs.len(), |nth| {
+                let (a, b) = pairs.get(nth).copied().unwrap_or_default();
                 weighted_squares(
                     null,
                     &probabilities,
@@ -294,8 +294,7 @@ impl Orders {
                         derivatives(weight, mu).1 * product
                     },
                 )
-            });
-            sums.collect()
+            })
         })
     }
 }

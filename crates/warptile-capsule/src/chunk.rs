@@ -7,15 +7,18 @@
 //! and zero re-encryption.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use warptile_core::wire::WireWriter;
-use warptile_core::{ByteLen, ByteOffset, ContigId, CoreError, EnvelopeCryptor, PartitionKind};
+use warptile_core::{
+    ByteLen, ByteOffset, CapsuleVariantRecord, ContigId, CoreError, EnvelopeCryptor, PartitionKind,
+};
 
 use crate::decode_limit::fits_default_limits;
 use crate::format::{
     CapsuleHeader, CapsuleMode, ContigDirectoryEntry, MAX_SECTION_BYTES, MODE_FLAG_ENCRYPTED,
     MODE_FLAG_HEADER_BOUND, MODE_FLAG_QUANTIZED, MODE_FLAG_RAW_SECTIONS, MODE_FLAG_SOMATIC,
-    MetadataSection, WarpCapsuleData, WarpFooter, record_contig, to_usize,
+    MetadataSection, WarpCapsuleData, WarpFooter, ZSTD_LEVEL, record_contig, to_usize,
     validate_raw_and_encrypted, wire_u32,
 };
 use crate::group::{GroupInput, encode_group, encode_group_v1};
@@ -23,6 +26,7 @@ use crate::section::{
     CapsuleMetadata, METADATA_SECTION_ID, SECTION_PREFIX_LEN, SectionCtx, encode_metadata,
     seal_directory, seal_section,
 };
+use crate::shared_tags::SharedTags;
 use crate::wire_ext::len_u64;
 
 /// Maximum valid chunk ordinal per contig (`65_534`, i.e., strictly `< 65_535`).
@@ -90,15 +94,23 @@ impl SealedContigChunk {
     }
 }
 
-/// Groups every list of `data` by contig (ascending), preserving relative order.
-pub(crate) fn group_by_contig(data: &WarpCapsuleData) -> BTreeMap<ContigId, GroupInput<'_>> {
-    let mut groups: BTreeMap<ContigId, GroupInput<'_>> = BTreeMap::new();
-    for rec in &data.records {
-        groups
-            .entry(record_contig(rec))
-            .or_default()
-            .records
-            .push(rec);
+/// Groups `records`, which are some of `data`, by contig (ascending) with their `shared` tags if
+/// there are any, preserving relative order. The other lists of `data` are added `with_rest`.
+fn group_part<'a>(
+    data: &'a WarpCapsuleData,
+    records: &'a [CapsuleVariantRecord],
+    shared: &[Option<SharedTags<'a>>],
+    with_rest: bool,
+) -> BTreeMap<ContigId, GroupInput<'a>> {
+    let mut groups: BTreeMap<ContigId, GroupInput<'a>> = BTreeMap::new();
+    let mut shared = shared.iter();
+    for rec in records {
+        let group = groups.entry(record_contig(rec)).or_default();
+        group.records.push(rec);
+        group.shared.extend(shared.next().copied());
+    }
+    if !with_rest {
+        return groups;
     }
     for block in &data.ref_blocks {
         groups
@@ -142,7 +154,11 @@ pub(crate) fn seal_chunks_from_data(
     raw_sections: bool,
     next_chunk_ord: &mut BTreeMap<ContigId, u16>,
 ) -> Result<Vec<SealedContigChunk>, CoreError> {
-    seal_chunks_with_encoder(data, cryptor, raw_sections, next_chunk_ord, encode_group)
+    let how = Sealing {
+        raw_sections,
+        ..Sealing::default()
+    };
+    seal_chunks_with(data, cryptor, how, next_chunk_ord)
 }
 
 /// Same as [`seal_chunks_from_data`] but encodes each contig group in legacy `group v1` format.
@@ -152,7 +168,12 @@ pub(crate) fn seal_chunks_from_data_v1(
     raw_sections: bool,
     next_chunk_ord: &mut BTreeMap<ContigId, u16>,
 ) -> Result<Vec<SealedContigChunk>, CoreError> {
-    seal_chunks_with_encoder(data, cryptor, raw_sections, next_chunk_ord, encode_group_v1)
+    let how = Sealing {
+        raw_sections,
+        encoder: encode_group_v1,
+        ..Sealing::default()
+    };
+    seal_chunks_with(data, cryptor, how, next_chunk_ord)
 }
 
 /// One encoded chunk of a contig group before sealing.
@@ -169,7 +190,7 @@ fn encode_within_limits<'a>(
     contig: ContigId,
     mut input: GroupInput<'a>,
     mode: CapsuleMode,
-    encoder: fn(&GroupInput<'_>, CapsuleMode) -> Result<Vec<u8>, CoreError>,
+    encoder: Encoder,
     out: &mut Vec<EncodedPart<'a>>,
 ) -> Result<(), CoreError> {
     let plain = encoder(&input, mode)?;
@@ -196,7 +217,7 @@ pub(crate) fn encode_parts(
     contig: ContigId,
     input: GroupInput<'_>,
     mode: CapsuleMode,
-    encoder: fn(&GroupInput<'_>, CapsuleMode) -> Result<Vec<u8>, CoreError>,
+    encoder: Encoder,
     first_ord: u16,
 ) -> Result<Vec<EncodedPart<'_>>, CoreError> {
     let mut parts = Vec::new();
@@ -229,21 +250,61 @@ pub(crate) fn seal_part(
     })
 }
 
-fn seal_chunks_with_encoder(
+/// Encoder of the payload of a contig group.
+type Encoder = fn(&GroupInput<'_>, CapsuleMode) -> Result<Vec<u8>, CoreError>;
+
+/// How [`seal_chunks_with`] writes chunks.
+pub(crate) struct Sealing<'a> {
+    pub raw_sections: bool,
+    pub zstd_level: i32,
+    /// The records to write, all if `None`.
+    pub rows: Option<Range<usize>>,
+    /// Tags of each of these records besides its own, or empty.
+    pub shared: &'a [Option<SharedTags<'a>>],
+    pub encoder: Encoder,
+}
+
+impl Default for Sealing<'_> {
+    fn default() -> Self {
+        Self {
+            raw_sections: false,
+            zstd_level: ZSTD_LEVEL,
+            rows: None,
+            shared: &[],
+            encoder: encode_group,
+        }
+    }
+}
+
+pub(crate) fn seal_chunks_with(
     data: &WarpCapsuleData,
     cryptor: Option<&dyn EnvelopeCryptor>,
-    raw_sections: bool,
+    how: Sealing<'_>,
     next_chunk_ord: &mut BTreeMap<ContigId, u16>,
-    encoder: fn(&GroupInput<'_>, CapsuleMode) -> Result<Vec<u8>, CoreError>,
 ) -> Result<Vec<SealedContigChunk>, CoreError> {
+    let Sealing {
+        raw_sections,
+        zstd_level,
+        rows,
+        shared,
+        encoder,
+    } = how;
     validate_raw_and_encrypted(raw_sections, cryptor.is_some())?;
-    let groups = group_by_contig(data);
+    let rows = rows.unwrap_or(0..data.records.len());
+    let with_rest = rows.start == 0;
+    let records = data.records.get(rows);
+    let records = records.filter(|r| shared.is_empty() || shared.len() == r.len());
+    let records = records.ok_or_else(|| {
+        CoreError::Codec("shared tags do not match the records of a capsule".to_owned())
+    })?;
+    let groups = group_part(data, records, shared, with_rest);
     let ctx = SectionCtx {
         callset: data.callset_id,
         subject: data.subject,
         cryptor,
         raw_sections,
         bound_header: None,
+        zstd_level,
     };
     let mut parts = Vec::with_capacity(groups.len());
     for (contig, input) in groups {
@@ -351,6 +412,7 @@ pub(crate) fn stitch_chunks(
         cryptor,
         raw_sections,
         bound_header: header.is_header_bound().then_some(header_bytes.as_slice()),
+        zstd_level: ZSTD_LEVEL,
     };
     let mut out = WireWriter::new();
     out.write_raw(&header_bytes);

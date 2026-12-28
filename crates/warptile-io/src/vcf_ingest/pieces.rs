@@ -180,7 +180,7 @@ fn whole_blocks(packed: &[u8], size: usize) -> io::Result<(Vec<Run>, usize, usiz
 }
 
 /// Appends the data of `runs` to `to`.
-fn decompress(packed: &[u8], runs: &[Run], to: &mut Buffer) -> io::Result<()> {
+fn decompress<'a>(packed: &'a [u8], runs: &[Run], to: &mut Buffer) -> io::Result<()> {
     let mut left = to.grow(runs.iter().map(|r| r.1).sum());
     let mut start = 0;
     let mut work = Vec::with_capacity(runs.len());
@@ -189,15 +189,25 @@ fn decompress(packed: &[u8], runs: &[Run], to: &mut Buffer) -> io::Result<()> {
         work.push((packed.get(start..end).unwrap_or_default(), out));
         (left, start) = (rest, end);
     }
-    work.into_par_iter().try_for_each(|(packed, out)| {
-        let mut reader = bgzf::io::Reader::new(packed);
+    let empty: &'a [u8] = &[];
+    let inflate = |reader: &mut bgzf::io::Reader<&'a [u8]>,
+                   (packed, out): (&'a [u8], &mut [u8])| {
+        *reader.get_mut() = packed;
         reader.read_exact(out)?;
         // Blocks behind the last data are checked too.
         match reader.fill_buf()? {
             [] => Ok(()),
             _ => Err(ErrorKind::InvalidData.into()),
         }
-    })
+    };
+    if work.len() <= 1 || rayon::current_thread_index().is_some() {
+        let mut reader = bgzf::io::Reader::new(empty);
+        work.into_iter()
+            .try_for_each(|item| inflate(&mut reader, item))
+    } else {
+        work.into_par_iter()
+            .try_for_each_init(|| bgzf::io::Reader::new(empty), inflate)
+    }
 }
 
 impl Read for Pieces<'_> {

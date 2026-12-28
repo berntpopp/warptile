@@ -32,7 +32,7 @@ pub(super) fn add_phase(
     let mut unusual = vec![!uniform; slots.count()];
     let mut no_calls: Vec<(u32, u32)> = Vec::new();
     if uniform {
-        let parts = lines.par_chunks(LINES_AT_ONCE).map(|lines| {
+        let scan = |lines: &[ParsedLine<'_>]| {
             let (mut others, mut no_calls) = (Vec::new(), Vec::new());
             for line in lines {
                 for cell in line.listed_cells().unwrap_or(&[]) {
@@ -46,8 +46,14 @@ pub(super) fn add_phase(
                 }
             }
             (others, no_calls)
-        });
-        for (others, mut part) in parts.collect::<Vec<_>>() {
+        };
+        let parts: Vec<_> =
+            if rayon::current_thread_index().is_some() || lines.len() <= LINES_AT_ONCE {
+                lines.chunks(LINES_AT_ONCE).map(scan).collect()
+            } else {
+                lines.par_chunks(LINES_AT_ONCE).map(scan).collect()
+            };
+        for (others, mut part) in parts {
             no_calls.append(&mut part);
             for sample in others {
                 let index = usize::try_from(sample).unwrap_or(usize::MAX);
@@ -150,7 +156,7 @@ fn add_joined(
         .map(|s| (s, Vec::new()))
         .collect();
     let all_cells: Vec<_> = lines.iter().map(ParsedLine::all_cells).collect();
-    chunks.par_iter_mut().for_each(|(samples, out)| {
+    let join_chunk = |(samples, out): &mut (&[u32], Vec<PhaseFact>)| {
         // Next listed cell of every line, which all lie at or behind the current sample.
         let first = samples.first().copied().unwrap_or(0);
         let mut rest: Vec<&[GtCell]> = all_cells
@@ -174,7 +180,12 @@ fn add_joined(
             }
             out.append(&mut settled_phase(window, seen));
         }
-    });
+    };
+    if rayon::current_thread_index().is_some() || chunks.len() <= 1 {
+        chunks.iter_mut().for_each(join_chunk);
+    } else {
+        chunks.par_iter_mut().for_each(join_chunk);
+    }
     for fact in chunks.into_iter().flat_map(|(_, facts)| facts) {
         let index = fact.subject.stripe_id().ok();
         let index = index.and_then(|s| slots.stripes.binary_search(&s).ok());

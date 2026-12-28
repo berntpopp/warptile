@@ -66,6 +66,16 @@ fn provision_batch_keks_if_needed(
     Ok(())
 }
 
+/// Tracks whether the open chunk is buffered in the single-window columnar queue or on the
+/// general per-sample path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ColumnarState {
+    #[default]
+    Fresh,
+    Current,
+    General,
+}
+
 struct StreamChunkState {
     capsules: Vec<(String, WarpCapsuleData)>,
     chunk_buffers: Vec<SampleChunkBuffer>,
@@ -87,6 +97,7 @@ struct StreamChunkState {
     total_records: usize,
     total_ref_blocks: usize,
     columns: ColumnQueue,
+    columnar_state: ColumnarState,
     /// Lines of the file, or in stores without capsules what they say about reads.
     site_list: Option<SiteListBuilder>,
 }
@@ -134,6 +145,7 @@ impl StreamChunkState {
             total_records: 0,
             total_ref_blocks: 0,
             columns: ColumnQueue::default(),
+            columnar_state: ColumnarState::Fresh,
             site_list: None,
         }
     }
@@ -152,10 +164,27 @@ impl StreamChunkState {
         if let Some(first) = self.callsets_meta.first() {
             let subjects = self.callsets_meta.iter().map(|m| m.subject);
             self.columns.slots = Some(SampleSlots::new(subjects, first.modality)?);
-            // The columnar path handles one window at a time.
-            self.chunk_windows = 1;
         }
         Ok(())
+    }
+
+    fn note_window_lines(&mut self, lines: &[ParsedLine<'_>]) {
+        let columnar = self.columns.slots.is_some()
+            && self.columnar_state != ColumnarState::General
+            && !lines.is_empty()
+            && lines.iter().all(|l| l.listed_cells().is_some());
+        self.columnar_state = if columnar {
+            ColumnarState::Current
+        } else {
+            ColumnarState::General
+        };
+    }
+
+    fn open_rows(&self) -> usize {
+        self.capsules
+            .iter()
+            .map(|(_, c)| c.records.len().saturating_add(c.ref_blocks.len()))
+            .sum()
     }
 
     fn needs_flush_before(&self, next: WindowId) -> Option<bool> {
@@ -163,9 +192,15 @@ impl StreamChunkState {
         if prev.contig != next.contig {
             return Some(true);
         }
-        (prev != next
-            && !self.active_windows.contains(&next)
-            && self.active_windows.len() >= self.chunk_windows)
+        if prev == next {
+            return None;
+        }
+        if self.columnar_state == ColumnarState::Current {
+            return Some(false);
+        }
+        (!self.active_windows.contains(&next)
+            && (self.active_windows.len() >= self.chunk_windows
+                || (self.max_open_records > 0 && self.open_rows() >= self.max_open_records)))
             .then_some(false)
     }
 
@@ -189,6 +224,7 @@ impl StreamChunkState {
         cryptor: Option<&dyn EnvelopeCryptor>,
         on_chunk: &mut F,
     ) -> Result<(), CoreError> {
+        self.columnar_state = ColumnarState::Fresh;
         if self.queue_window(contig_end, ctx)? {
             return self.emit_queued(false, ctx, on_chunk);
         }
@@ -517,6 +553,7 @@ fn run_stream(
             state.active_windows.insert(window);
             state.current_window = Some(window);
             state.sites.add_lines(&rest);
+            state.note_window_lines(&rest);
             state.add_lines(rest, ctx)?;
             state.bound_records()?;
             rest = later;
@@ -535,3 +572,70 @@ fn line_window(line: &ParsedLine<'_>) -> WindowId {
 #[cfg(test)]
 #[path = "bulk_stream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod chunk_window_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn columnar_gvcf_respects_chunk_windows_and_open_row_bound() {
+        assert_eq!(StreamingBulkConfig::default().chunk_windows, 1);
+
+        let mut gvcf = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=500000>\n\
+             ##ALT=<ID=NON_REF,Description=\"Non-ref\">\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"G\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"D\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Q\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\n",
+        );
+        for win in 0_u32..5 {
+            let start = win * 65_536 + 100;
+            writeln!(
+                gvcf,
+                "chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={}\tGT:DP:GQ\t0/0:30:40",
+                start + 1_000
+            )
+            .unwrap();
+        }
+        let opts = VcfIngestOptions {
+            storage_profile: StorageProfile::LocusGt,
+            ..VcfIngestOptions::default()
+        };
+        let cfg = StreamingBulkConfig {
+            chunk_windows: 4,
+            storage_profile: StorageProfile::LocusGt,
+            columnar: true,
+            ..StreamingBulkConfig::default()
+        };
+        let run = |c: StreamingBulkConfig| {
+            let (mut hs, mut contigs) = (HeaderTemplateStore::new(), ContigRegistry::new());
+            stream_vcf_reader_bulk_collapsing(
+                Cursor::new(gvcf.as_bytes()),
+                &opts,
+                &mut hs,
+                &mut contigs,
+                None,
+                c,
+                |_| Ok(()),
+            )
+            .unwrap()
+            .chunks_emitted
+        };
+        assert_eq!(run(cfg), 2);
+        // Hitting `max_open_records` flushes before `chunk_windows` to bound memory.
+        assert_eq!(
+            run(StreamingBulkConfig {
+                max_open_records: 2,
+                ..cfg
+            }),
+            3
+        );
+    }
+}

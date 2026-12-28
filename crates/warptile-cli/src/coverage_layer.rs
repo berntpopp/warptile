@@ -19,6 +19,7 @@ use warptile_core::{CoreError, GlobalSubjectId, WINDOW_SIZE_BP, WindowId};
 use crate::chromosome_depth::ChromosomeDepth;
 use crate::coverage_input::Track;
 use crate::layer_file::{self, Magic};
+use crate::store_lock::sync_dir;
 use crate::store_sites::{RawBlock, SiteFile};
 
 mod levels;
@@ -246,6 +247,7 @@ impl Coverage {
                 fs::remove_file(&part.path).map_err(|e| {
                     CoreError::Storage(format!("remove {}: {e}", part.path.display()))
                 })?;
+                sync_dir(&self.dir)?;
                 continue;
             }
             let entries = part.blocks.entries().to_vec();

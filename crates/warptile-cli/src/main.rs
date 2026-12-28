@@ -54,6 +54,7 @@ mod cmd_fields;
 mod cmd_gene_test;
 mod cmd_heteroplasmy;
 mod cmd_ingest;
+mod cmd_ingest_multi;
 mod cmd_ld;
 mod cmd_pca;
 mod cmd_read;
@@ -156,21 +157,45 @@ use crate::run_record::RunRecord;
 const STACK_PER_THREAD: usize = 256 << 10;
 const LEAST_STACK: usize = 8 << 20;
 
-/// Sets up the threads of the pool.
-fn start_pool() {
-    let pool = rayon::ThreadPoolBuilder::new();
-    // `RAYON_NUM_THREADS` can ask for more than there are processors.
-    let asked = std::env::var("RAYON_NUM_THREADS").ok();
-    let asked = asked.and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
-    let present = std::thread::available_parallelism().map_or(1, usize::from);
-    let stack = asked.max(present).saturating_mul(STACK_PER_THREAD);
-    // It fails only if the pool is there already, which then stays as it is.
-    let _ = pool.stack_size(stack.max(LEAST_STACK)).build_global();
+/// Effective thread count: honors `RAYON_NUM_THREADS` when set to a positive integer, otherwise
+/// defaults to [`std::thread::available_parallelism`].
+fn effective_threads() -> usize {
+    let asked = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    start_pool();
+/// Sets up the threads of the pool.
+fn start_pool(threads: usize) {
+    let pool = rayon::ThreadPoolBuilder::new();
+    let stack = threads.saturating_mul(STACK_PER_THREAD);
+    // It fails only if the pool is there already, which then stays as it is.
+    let _ = pool
+        .num_threads(threads)
+        .stack_size(stack.max(LEAST_STACK))
+        .build_global();
+}
+
+fn main() -> ExitCode {
+    let threads = effective_threads();
+    start_pool(threads);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads.min(4))
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("warptile: failed to start async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let definition = Cli::command();
     let matches = definition.clone().get_matches();
     let cli = match Cli::from_arg_matches(&matches) {

@@ -284,6 +284,46 @@ pub fn register_samples(
     Ok(())
 }
 
+/// Fails (or warns when `allow_empty` is set) if a non-empty germline file with samples has zero
+/// called genotypes (all `./.` / `.|.`), such as GATK4 `CombineGVCFs` output.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] when all genotypes are uncalled and `allow_empty` is `false`.
+pub(crate) fn check_empty_genotypes(
+    path: &Path,
+    sample_count: usize,
+    partition: PartitionKind,
+    notes: &warptile_io::IngestNotes,
+    allow_empty: bool,
+) -> Result<bool, CoreError> {
+    if sample_count == 0
+        || notes.data_lines() == 0
+        || notes.called_genotypes() > 0
+        || partition == PartitionKind::SomaticDisjoint
+    {
+        return Ok(false);
+    }
+    let lines = notes.data_lines();
+    let gvcf_hint = notes.gvcf_non_ref_lines() > 0 || notes.uncalled_with_evidence() > 0;
+    let detail = if gvcf_hint {
+        "GATK4 CombineGVCFs strips GT to ./. even when DP/GQ/PL are present; ingest \
+         pre-CombineGVCFs HaplotypeCaller -ERC GVCF files (individually or via --input-list), \
+         run GenotypeGVCFs first, or pass --allow-empty-genotypes"
+    } else {
+        "pass --allow-empty-genotypes to ingest uncalled genotypes anyway"
+    };
+    let msg = format!(
+        "{}: all genotypes across {lines} data lines are uncalled (./. or .|.); {detail}",
+        path.display()
+    );
+    if allow_empty {
+        eprintln!("warptile warning: {msg}");
+        Ok(true)
+    } else {
+        Err(CoreError::Codec(msg))
+    }
+}
+
 /// People of a file up to which a store without capsules takes them one after the other.
 const FEW_PEOPLE: u64 = 16;
 
@@ -298,7 +338,7 @@ pub(crate) fn takes_all_at_once(
     if args.bulk_load || !profile.is_locus_only() {
         return Ok(args.bulk_load);
     }
-    let people = sample_count(&args.input)?;
+    let people = sample_count(args.input_path()?)?;
     let stored = engine.partitions().callsets.len();
     Ok(people > FEW_PEOPLE && people.saturating_mul(100) >= stored)
 }
@@ -342,5 +382,47 @@ mod tests {
         ] {
             assert!(SampleMap::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn empty_genotypes_check_rejects_combine_gvcfs_unless_allowed() {
+        use warptile_capsule::HeaderTemplateStore;
+        use warptile_io::{ContigRegistry, VcfIngestOptions, ingest_vcf_str};
+
+        let gvcf = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##ALT=<ID=NON_REF,Description=\"Any non-ref allele\">\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
+            "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n",
+            "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+            "chr1\t100\t.\tA\tG,<NON_REF>\t.\t.\t.\tGT:DP:GQ:PL\t./.:20:50:0,50,500,50,500,500\n",
+        );
+        let opts = VcfIngestOptions::default();
+        let mut headers = HeaderTemplateStore::default();
+        let mut contigs = ContigRegistry::new();
+        ingest_vcf_str(gvcf, &opts, &mut headers, &mut contigs, None).unwrap();
+
+        let p = Path::new("cohort.g.vcf.gz");
+        let err = check_empty_genotypes(p, 1, PartitionKind::GermlineDiploid, &opts.notes, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cohort.g.vcf.gz"), "{err}");
+        assert!(err.contains("CombineGVCFs"), "{err}");
+        assert!(err.contains("--input-list"), "{err}");
+        assert!(err.contains("--allow-empty-genotypes"), "{err}");
+
+        assert!(
+            check_empty_genotypes(p, 1, PartitionKind::GermlineDiploid, &opts.notes, true).unwrap()
+        );
+        assert!(
+            !check_empty_genotypes(p, 0, PartitionKind::GermlineDiploid, &opts.notes, false)
+                .unwrap()
+        );
+        assert!(
+            !check_empty_genotypes(p, 1, PartitionKind::SomaticDisjoint, &opts.notes, false)
+                .unwrap()
+        );
     }
 }

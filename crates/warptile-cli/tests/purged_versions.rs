@@ -142,3 +142,65 @@ fn no_object_names_the_alleles_of_an_erased_version() {
         }
     }
 }
+
+#[test]
+fn purge_scrubs_unreferenced_vcf_header_templates() {
+    let store = Store::init(&["--plaintext"]);
+    let v1_vcf = format!(
+        "##fileformat=VCFv4.2\n\
+         ##purged_only_header=secret_v1_tag\n\
+         ##contig=<ID=chr1,length=248956422>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         {COLUMNS}\talice\n\
+         chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
+    );
+    let v2_vcf = format!(
+        "##fileformat=VCFv4.2\n\
+         ##kept_v2_header=active_v2_tag\n\
+         ##contig=<ID=chr1,length=248956422>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         {COLUMNS}\talice\n\
+         chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\n"
+    );
+    let p1 = store.write("v1.vcf", &v1_vcf);
+    let p2 = store.write("v2.vcf", &v2_vcf);
+    store.run("ingest", &["--input", &p1, "--callset-id", "1"]);
+    store.run(
+        "replace",
+        &[
+            "--old-callset-id",
+            "1",
+            "--new-callset-id",
+            "2",
+            "--input",
+            &p2,
+        ],
+    );
+    assert_eq!(
+        store.run("inspect", &[])["header_templates"]
+            .as_u64()
+            .unwrap(),
+        2
+    );
+
+    // Purge the replaced (set-aside) callset 1.
+    store.run("delete", &["--callset-id", "1"]);
+    assert_eq!(
+        store.run("inspect", &[])["header_templates"]
+            .as_u64()
+            .unwrap(),
+        1
+    );
+    let hdr_bytes = std::fs::read(store.path("store/warptile_meta/headers.whdr")).unwrap();
+    let hdr_text = String::from_utf8_lossy(&hdr_bytes);
+    assert!(
+        !hdr_text.contains("secret_v1_tag"),
+        "purged callset header must be scrubbed from headers.whdr"
+    );
+
+    // Remaining active callset export still succeeds.
+    let out = store.path("exported.vcf");
+    store.run("export", &["--format", "vcf", "--output", &out]);
+    let exported = std::fs::read_to_string(&out).unwrap();
+    assert!(exported.contains("1/1"));
+}

@@ -14,7 +14,9 @@ use warptile_core::{
     PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId, VariantClass, WindowId,
 };
 
-use crate::args::{CapsuleModeArg, CompactArgs, DeleteArgs, IngestArgs, IngestFormatArg, InitArgs};
+use crate::args::{
+    CapsuleModeArg, CompactArgs, DeleteArgs, IngestArgs, IngestFormatArg, InitArgs, StoreAccessArgs,
+};
 use crate::cleanup;
 use crate::cmd_analytics::set;
 use crate::cmd_ingest::{
@@ -130,6 +132,10 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
 }
 
 async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
+    if args.input_list.is_some() {
+        return Box::pin(crate::cmd_ingest_multi::ingest_vcf_list(args)).await;
+    }
+    let input_path = args.input_path()?;
     let profile_override = args.profile.map(StorageProfile::from);
     let mode = WriteMode {
         bulk_load: args.bulk_load,
@@ -137,21 +143,9 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
     };
     let (mut engine, mut meta, keyring) =
         open_store_for_write_mode(&args.access, mode, profile_override).await?;
-    let storage_profile = profile_override.unwrap_or_else(|| engine.storage_profile());
-    if storage_profile != engine.storage_profile() {
-        // The profile describes how to read every callset in the store, not only the new ones.
-        if !engine.partitions().callsets.is_empty() {
-            return Err(CoreError::Codec(format!(
-                "store {} already holds callsets with profile {}; --profile {} needs a new store",
-                args.access.store,
-                engine.storage_profile().as_str(),
-                storage_profile.as_str()
-            )));
-        }
-        engine.set_storage_profile(storage_profile);
-    }
+    let storage_profile = settle_ingest_profile(&mut engine, &args.access.store, profile_override)?;
     meta.site_lists().remove_interrupted(&engine)?;
-    let format = resolve_ingest_format(args.format, &args.input);
+    let format = resolve_ingest_format(args.format, input_path);
     if args.keep_current || args.make_current {
         ingest_versions::check_possible(format)?;
     }
@@ -160,7 +154,7 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
         && !args.make_current
         && !matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf)
         && engine.coord_system().is_some();
-    if args.keep_current || args.make_current {
+    if args.make_current && storage_profile.is_locus_only() {
         meta.ensure_alleles_loaded()?;
     }
     if only_adds {
@@ -252,13 +246,15 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         .star_sites(&engine, cryptor_ref, &affected_cids)
         .await?;
     let shred = args.shred_subject.map(GlobalSubjectId);
-    let subjects = affected_cids
+    let subjects: BTreeSet<GlobalSubjectId> = affected_cids
         .iter()
         .filter_map(|&cid| engine.callset(cid))
         .map(|c| c.subject)
         .chain(shred)
         .collect();
+    let touched_stripes = stripes_of(subjects.iter().copied());
     let mut erasure = PendingErasure::plan(&engine, &meta, subjects, shred, stars)?;
+    add_deleted_named(&mut erasure, &engine, &meta, &affected_cids, shred).await?;
     let set_aside = |id: &CallsetId| engine.callset(*id).is_some_and(|c| c.status.is_set_aside());
     erasure.purge = args.callset_id.map(CallsetId).filter(set_aside);
     let mut sites = CarriedSites::default();
@@ -307,7 +303,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
     let erases = erasure.shred.is_some() || erasure.purge.is_some();
     let pruned_alleles = erasure.finish(&args.access, &mut engine, &mut meta).await?;
     if !erases {
-        refresh_summaries(&mut engine, &meta).await;
+        refresh_summaries_for_stripes(&mut engine, &meta, Some(&touched_stripes)).await;
     }
     cleanup::after_change(&mut engine, &args.access).await;
 
@@ -320,6 +316,38 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         "gc_deleted_objects": gc_deleted_objects,
         "committed_seq": engine.current_snapshot().seq.0,
     }))
+}
+
+async fn add_deleted_named(
+    erasure: &mut PendingErasure,
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    affected_cids: &[CallsetId],
+    shred: Option<GlobalSubjectId>,
+) -> Result<(), CoreError> {
+    if engine.storage_profile().is_locus_only() {
+        return Ok(());
+    }
+    let active_deleted_cids: Vec<CallsetId> = affected_cids
+        .iter()
+        .copied()
+        .filter(|id| {
+            engine
+                .callset(*id)
+                .is_some_and(|c| c.status == CallsetStatus::Active)
+        })
+        .collect();
+    if active_deleted_cids.is_empty() {
+        return Ok(());
+    }
+    // When an erasure is repeated after a crash, a shredded subject's key may already be gone.
+    match erasure
+        .add_named_by_deleted(engine, meta, &active_deleted_cids)
+        .await
+    {
+        Err(e) if shred.is_none() => Err(e),
+        Ok(()) | Err(_) => Ok(()),
+    }
 }
 
 /// Removes the callset and the subject named by `args` and commits. Returns whether the subject was
@@ -409,15 +437,73 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     }))
 }
 
+/// Stages site-index changes before a local commit (so concurrent readers do not see uncommitted
+/// `AC=0, AN=0` sites), or persists `alleles.wmeta` immediately on `gs://` so
+/// `CommitGuard::before_commit` publishes it before the manifest.
+///
+/// # Errors
+/// Returns storage or encoding errors.
+pub(crate) fn prepare_sites_for_commit(
+    access: &StoreAccessArgs,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<(), CoreError> {
+    if access.is_remote()? {
+        meta.save_sites()
+    } else {
+        meta.stage_pending_sites(&engine.current_snapshot())
+    }
+}
+
+/// Persists staged local site-index changes into `alleles.wmeta` immediately after the catalog
+/// manifest commits, and deletes `pending_sites.wmeta`.
+///
+/// # Errors
+/// Returns storage or encoding errors.
+pub(crate) fn finish_sites_after_commit(
+    access: &StoreAccessArgs,
+    meta: &mut StoreMeta,
+) -> Result<(), CoreError> {
+    if access.is_remote()? {
+        Ok(())
+    } else {
+        meta.commit_staged_sites()
+    }
+}
+
+/// Stripes containing `subjects`.
+pub(crate) fn stripes_of(
+    subjects: impl IntoIterator<Item = GlobalSubjectId>,
+) -> BTreeSet<SubjectStripeId> {
+    subjects
+        .into_iter()
+        .filter_map(|subject| subject.stripe_id().ok())
+        .collect()
+}
+
 /// Stores the summaries that `query --mode summary` reads instead of genotypes. They only save time
 /// and the change before them is committed, so a failure is a warning.
 pub(crate) async fn refresh_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) {
-    if let Err(e) = write_summaries(engine, meta).await {
+    refresh_summaries_for_stripes(engine, meta, None).await;
+}
+
+/// Like [`refresh_summaries`], restricting the outdated-summary scan to windows of `stripes` when
+/// given (plus windows whose site index changed).
+pub(crate) async fn refresh_summaries_for_stripes(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    stripes: Option<&BTreeSet<SubjectStripeId>>,
+) {
+    if let Err(e) = write_summaries(engine, meta, stripes).await {
         warn!("window summaries were not written, region summaries will be slower: {e}");
     }
 }
 
-async fn write_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) -> Result<u64, CoreError> {
+async fn write_summaries(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    stripes: Option<&BTreeSet<SubjectStripeId>>,
+) -> Result<u64, CoreError> {
     let alleles = meta.window_alleles()?;
     // A summary for other alleles than the store lists is not used, so this needs no error.
     let listed = |window| alleles.of(window).unwrap_or_default();
@@ -429,8 +515,18 @@ async fn write_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) -> Resul
             let listed = alleles.digest_of(*window);
             !matches!((summary, listed), (Ok(Some(summary)), Ok(listed)) if summary.covers(&listed))
         };
-        let tiles = engine.partitions().super_tiles.keys();
-        let windows: BTreeSet<WindowId> = tiles.map(|id| id.window).collect();
+        let windows: BTreeSet<WindowId> = match stripes {
+            Some(stripes) => stripes
+                .iter()
+                .flat_map(|stripe| engine.partitions().compacted_windows_of_stripe(*stripe))
+                .collect(),
+            None => engine
+                .partitions()
+                .super_tiles
+                .keys()
+                .map(|id| id.window)
+                .collect(),
+        };
         outdated = windows.into_par_iter().filter(is_outdated).collect();
     }
     let is_changed = |window| outdated.contains(&window) || meta.has_changed_sites(window);
@@ -439,15 +535,16 @@ async fn write_summaries(engine: &mut WarptileEngine, meta: &StoreMeta) -> Resul
         .await
 }
 
-/// [`refresh_summaries`] after callsets were added. The summaries stay usable if these are the first
-/// ones of their subjects (`!is_known`) and no tile was rewritten.
+/// [`refresh_summaries_for_stripes`] after callsets were added. The summaries stay usable if these
+/// are the first ones of their subjects (`!is_known`) and no tile was rewritten.
 pub(crate) async fn refresh_summaries_after_adding(
     engine: &mut WarptileEngine,
     meta: &StoreMeta,
     is_known: bool,
+    stripes: Option<&BTreeSet<SubjectStripeId>>,
 ) {
     if is_known || engine.has_unsummarized_windows() {
-        refresh_summaries(engine, meta).await;
+        refresh_summaries_for_stripes(engine, meta, stripes).await;
     }
 }
 
@@ -466,7 +563,44 @@ pub(crate) fn sync_contig_ploidy_kinds(engine: &mut WarptileEngine, meta: &Store
     }
 }
 
-fn next_callset_id(engine: &WarptileEngine) -> u64 {
+pub(crate) fn apply_scope_and_sync(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+    args: &IngestArgs,
+    modality: ModalitySlot,
+) -> Result<(), CoreError> {
+    crate::bed_qc::apply_modality_scope_and_qc(
+        engine,
+        &mut meta.contigs,
+        modality,
+        args.assay_scope.as_deref(),
+        &args.site_qc_fail,
+        &args.resolution_pass,
+    )?;
+    sync_contig_ploidy_kinds(engine, meta);
+    Ok(())
+}
+
+pub(crate) fn settle_ingest_profile(
+    engine: &mut WarptileEngine,
+    store: &str,
+    profile_override: Option<StorageProfile>,
+) -> Result<StorageProfile, CoreError> {
+    let profile = profile_override.unwrap_or_else(|| engine.storage_profile());
+    if profile != engine.storage_profile() {
+        if !engine.partitions().callsets.is_empty() {
+            return Err(CoreError::Codec(format!(
+                "store {store} already holds callsets with profile {}; --profile {} needs a new store",
+                engine.storage_profile().as_str(),
+                profile.as_str()
+            )));
+        }
+        engine.set_storage_profile(profile);
+    }
+    Ok(profile)
+}
+
+pub(crate) fn next_callset_id(engine: &WarptileEngine) -> u64 {
     let last = engine.partitions().callsets.last_id();
     last.map_or(1, |id| id.0.saturating_add(1))
 }

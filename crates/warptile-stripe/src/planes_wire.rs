@@ -130,6 +130,79 @@ fn store_block(raw: Vec<u8>, use_zstd: bool) -> Result<Vec<u8>, CoreError> {
     }
 }
 
+fn encode_common_blocks(
+    common_refs: &[CommonSiteRef<'_>],
+    universe: u32,
+    use_block_zstd: bool,
+    run_parallel: bool,
+) -> Result<(WireWriter, Vec<BlockDirEntry>), CoreError> {
+    let block_stride = usize::try_from(PBWT_BLOCK_SITES).unwrap_or(32);
+    let encode_common = |chunk: &[CommonSiteRef<'_>]| {
+        store_block(
+            CommonPlaneBlock::encode_refs(universe, chunk)?.bytes,
+            use_block_zstd,
+        )
+    };
+    let blocks: Vec<Vec<u8>> = if run_parallel {
+        common_refs
+            .par_chunks(block_stride)
+            .map(encode_common)
+            .collect::<Result<_, CoreError>>()?
+    } else {
+        common_refs
+            .chunks(block_stride)
+            .map(encode_common)
+            .collect::<Result<_, CoreError>>()?
+    };
+    let mut common_data = WireWriter::new();
+    let mut common_dir: Vec<BlockDirEntry> = Vec::with_capacity(blocks.len());
+    for (chunk, stored) in common_refs.chunks(block_stride).zip(blocks) {
+        let first = chunk.first().map_or(0, |s| s.site_key);
+        let last = chunk.last().map_or(0, |s| s.site_key);
+        let off = len_u32(common_data.len(), "common block offset")?;
+        let len = len_u32(stored.len(), "common block len")?;
+        common_data.write_raw(&stored);
+        common_dir.push((first, last, off, len));
+    }
+    Ok((common_data, common_dir))
+}
+
+fn encode_rare_blocks(
+    rare_entries: &[RareSiteEntry],
+    use_block_zstd: bool,
+    run_parallel: bool,
+) -> Result<(WireWriter, Vec<BlockDirEntry>), CoreError> {
+    let mut rare_data = WireWriter::new();
+    let mut rare_dir: Vec<BlockDirEntry> = Vec::new();
+    if rare_entries.is_empty() {
+        return Ok((rare_data, rare_dir));
+    }
+    let packed = RarePlaneCodec::pack_miniblocks(rare_entries)?;
+    let encode_rare = |block: &RareMiniBlock| store_block(block.encode_wire()?, use_block_zstd);
+    let blocks: Vec<Vec<u8>> = if run_parallel {
+        packed
+            .par_iter()
+            .with_min_len(MIN_BLOCKS_PER_TASK)
+            .map(encode_rare)
+            .collect::<Result<_, CoreError>>()?
+    } else {
+        packed
+            .iter()
+            .map(encode_rare)
+            .collect::<Result<_, CoreError>>()?
+    };
+    rare_dir.reserve(blocks.len());
+    for (block, stored) in packed.iter().zip(blocks) {
+        let first = block.entries.first().map_or(0, RareSiteEntry::site_key);
+        let last = block.entries.last().map_or(0, RareSiteEntry::site_key);
+        let off = len_u32(rare_data.len(), "rare mini-block offset")?;
+        let len = len_u32(stored.len(), "rare mini-block len")?;
+        rare_data.write_raw(&stored);
+        rare_dir.push((first, last, off, len));
+    }
+    Ok((rare_data, rare_dir))
+}
+
 /// Encodes all site planes of a modality section in `FLAG_SPLIT_DIR | FLAG_BLOCK_ZSTD` `WSTP`
 /// layout via [`CommonPlaneBlock`] (`32`-site reset chunks, tight `universe`, zero-clone refs)
 /// and [`RareMiniBlock`] (`< 32 KiB` mini-blocks), each independently Zstd-3 compressed.
@@ -183,43 +256,11 @@ pub(crate) fn encode_sites(
     }
 
     let use_block_zstd = !section_uses_legacy_gq(&rare_entries, &rare_has_gq)?;
-
     let universe = compute_common_universe(active, &common_refs);
-    let block_stride = usize::try_from(PBWT_BLOCK_SITES).unwrap_or(32);
-    let mut common_data = WireWriter::new();
-    let mut common_dir: Vec<BlockDirEntry> = Vec::new();
-    let store = |raw| store_block(raw, use_block_zstd);
-    let blocks: Vec<Vec<u8>> = common_refs
-        .par_chunks(block_stride)
-        .map(|chunk| store(CommonPlaneBlock::encode_refs(universe, chunk)?.bytes))
-        .collect::<Result<_, CoreError>>()?;
-    for (chunk, stored) in common_refs.chunks(block_stride).zip(blocks) {
-        let first = chunk.first().map_or(0, |s| s.site_key);
-        let last = chunk.last().map_or(0, |s| s.site_key);
-        let off = len_u32(common_data.len(), "common block offset")?;
-        let len = len_u32(stored.len(), "common block len")?;
-        common_data.write_raw(&stored);
-        common_dir.push((first, last, off, len));
-    }
-
-    let mut rare_data = WireWriter::new();
-    let mut rare_dir: Vec<BlockDirEntry> = Vec::new();
-    if !rare_entries.is_empty() {
-        let packed = RarePlaneCodec::pack_miniblocks(&rare_entries)?;
-        let blocks: Vec<Vec<u8>> = packed
-            .par_iter()
-            .with_min_len(MIN_BLOCKS_PER_TASK)
-            .map(|block| store(block.encode_wire()?))
-            .collect::<Result<_, CoreError>>()?;
-        for (block, stored) in packed.iter().zip(blocks) {
-            let first = block.entries.first().map_or(0, RareSiteEntry::site_key);
-            let last = block.entries.last().map_or(0, RareSiteEntry::site_key);
-            let off = len_u32(rare_data.len(), "rare mini-block offset")?;
-            let len = len_u32(stored.len(), "rare mini-block len")?;
-            rare_data.write_raw(&stored);
-            rare_dir.push((first, last, off, len));
-        }
-    }
+    let run_parallel = rayon::current_thread_index().is_none();
+    let (common_data, common_dir) =
+        encode_common_blocks(&common_refs, universe, use_block_zstd, run_parallel)?;
+    let (rare_data, rare_dir) = encode_rare_blocks(&rare_entries, use_block_zstd, run_parallel)?;
 
     let dir_bytes = encode_split_dir_bytes(&SplitDirInputs {
         sites,

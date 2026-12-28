@@ -176,7 +176,9 @@ impl WarptileEngine {
         if !scope.dry_run {
             self.retire_snapshots(retired).await?;
             self.delete_files(doomed).await?;
-            if let Some(root) = self.manifests.kv().local_root_of(&self.store) {
+            if scope.exclusive
+                && let Some(root) = self.manifests.kv().local_root_of(&self.store)
+            {
                 local_files::remove_empty_directories(root).await?;
             }
         }

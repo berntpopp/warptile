@@ -62,7 +62,8 @@ impl Clan {
         };
         let bytes = clans.iter().map(|clan| clan.shared.bytes_of_factor());
         let needed = bytes.fold(0_usize, usize::saturating_add);
-        let needed = needed.saturating_mul(traits);
+        // `Factor::diagonal()` allocates a second factor-sized buffer while `self.values` is live.
+        let needed = needed.saturating_mul(2).saturating_mul(traits);
         let free = usize::try_from(free).unwrap_or(usize::MAX);
         if needed <= free {
             return Ok(());

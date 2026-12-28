@@ -8,6 +8,7 @@
 //!   `contig_delta(varint) | pos_delta(varint) | allele_uid[64] | meta_byte(u8) |
 //!    ref_bases(varint_bytes) | alt_bases(varint_bytes) | [record_id(varint_bytes)]`.
 
+use rayon::prelude::*;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CapsuleVariantRecord, ContigId, CoreError, ExtTagValue,
@@ -29,12 +30,17 @@ const VARIANT_CLASS_MASK: u8 = 0x0f;
 
 /// Sorts and deduplicates `sites` in canonical `(contig, pos_0based, allele_uid)` order.
 pub fn sort_and_dedup_sites(sites: &mut Vec<CohortVariantSite>) {
-    sites.sort_by(|a, b| {
+    let cmp = |a: &CohortVariantSite, b: &CohortVariantSite| {
         a.contig
             .cmp(&b.contig)
             .then_with(|| a.pos_0based.cmp(&b.pos_0based))
             .then_with(|| a.allele_uid.cmp(&b.allele_uid))
-    });
+    };
+    if sites.len() >= 4096 && rayon::current_thread_index().is_none() {
+        sites.par_sort_by(cmp);
+    } else {
+        sites.sort_by(cmp);
+    }
     sites.dedup_by(|a, b| {
         a.contig == b.contig && a.pos_0based == b.pos_0based && a.allele_uid == b.allele_uid
     });

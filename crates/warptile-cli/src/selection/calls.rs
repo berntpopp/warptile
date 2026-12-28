@@ -24,6 +24,37 @@ const OPTION: &str = "--genotypes";
 /// Windows whose undecided calls are collected together, per worker thread.
 const WINDOWS_PER_THREAD: usize = 2;
 
+/// Reusable compiled `--genotypes` condition so callers can reset `CallFilter` counts to the
+/// tested region after whole-genome `--loco` or `--condition` scans finish.
+pub struct CallFilterScope {
+    wanted: CallCondition,
+    uses_reads: bool,
+}
+
+impl CallFilterScope {
+    /// Installs a fresh [`CallFilter`] scoped to `region` with zeroed rejection counters.
+    ///
+    /// # Errors
+    /// Propagates read or decoding errors when the condition uses per-call read depths.
+    pub fn reset_for_region(
+        &self,
+        engine: &mut WarptileEngine,
+        region: GwasRegion,
+    ) -> Result<(), CoreError> {
+        let table = CallConditions {
+            own: condition(&self.wanted.own, &[], None),
+            of_call: condition(&self.wanted.of_call, &[], None),
+        };
+        let filter = if self.uses_reads {
+            CallFilter::known(by_reads(&self.wanted, &table, engine, region, false)?)
+        } else {
+            CallFilter::by_tiles(table)
+        };
+        engine.set_call_filter(Some(filter));
+        Ok(())
+    }
+}
+
 /// Lets `engine` treat calls as missing for each allele that they carry and for which `text` does not
 /// hold, and for the other alleles if a value of the whole call rules it out. The definitions of `args`
 /// can be used. Calls outside of `region` need not be read.
@@ -37,7 +68,7 @@ pub fn reject_genotypes(
     region: GwasRegion,
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
-) -> Result<(), CoreError> {
+) -> Result<CallFilterScope, CoreError> {
     let wanted = with_names(args, None, engine, meta, None, |names| {
         let condition = CallCondition::compile(OPTION, text, &names.schema, &names.sources)?;
         check_gq(
@@ -50,13 +81,14 @@ pub fn reject_genotypes(
         own: condition(&wanted.own, &[], None),
         of_call: condition(&wanted.of_call, &[], None),
     };
-    let filter = if wanted.own.uses_reads() || wanted.of_call.uses_reads() {
-        CallFilter::known(by_reads(&wanted, &table, engine, region)?)
+    let uses_reads = wanted.own.uses_reads() || wanted.of_call.uses_reads();
+    let filter = if uses_reads {
+        CallFilter::known(by_reads(&wanted, &table, engine, region, true)?)
     } else {
         CallFilter::by_tiles(table)
     };
     engine.set_call_filter(Some(filter));
-    Ok(())
+    Ok(CallFilterScope { wanted, uses_reads })
 }
 
 /// Both verdicts of an open call as one case, for [`CallCondition`]s whose second part has `cases`
@@ -111,6 +143,7 @@ fn by_reads(
     tables: &CallConditions,
     engine: &WarptileEngine,
     region: GwasRegion,
+    warn_unknown: bool,
 ) -> Result<BTreeMap<WindowId, RejectedCalls>, CoreError> {
     let windows = engine.gwas_windows(region);
     let mut open = OpenCalls::new(engine)?;
@@ -194,7 +227,7 @@ fn by_reads(
             alleles.clear();
         }
     }
-    if unknown > 0 {
+    if warn_unknown && unknown > 0 {
         warn!(
             "{OPTION}: {unknown} calls count as missing because their dp, ad or ab is missing or not \
              exact enough"

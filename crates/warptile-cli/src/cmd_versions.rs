@@ -13,7 +13,10 @@ use crate::args::technology_name;
 use crate::args_catalog::CallsetsArgs;
 use crate::cleanup;
 use crate::cmd_coverage::subjects_named;
-use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
+use crate::cmd_write::{
+    finish_sites_after_commit, prepare_sites_for_commit, refresh_summaries_for_stripes, stripes_of,
+    sync_contig_ploidy_kinds,
+};
 use crate::erasure::{PendingErasure, Switch};
 use crate::listed_alleles::add_site_lists;
 use crate::named_sites::{AsidePlan, plan_aside};
@@ -38,7 +41,6 @@ pub async fn run_switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
 async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let state_root = args.access.local_state_root()?;
     let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
-    meta.ensure_alleles_loaded()?;
     meta.ensure_samples_loaded()?;
     sync_contig_ploidy_kinds(&mut engine, &meta);
 
@@ -57,7 +59,8 @@ async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     }
 
     if engine.storage_profile().is_locus_only() {
-        let switched = switch_tiles(&mut engine, &mut meta, args, &targets, set_aside).await?;
+        let switched =
+            switch_tiles(&mut engine, &mut meta, args, &targets, set_aside, &subjects).await?;
         return Ok(report(&engine, &meta, &switched, set_aside, &[]));
     }
 
@@ -81,13 +84,20 @@ async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
         );
     }
 
-    let mut erasure = PendingErasure::plan(&engine, &meta, subjects, None, BTreeSet::new())?;
+    let touched = stripes_of(subjects.iter().copied());
     let slots: BTreeSet<_> = changed.iter().filter_map(|id| slot(&engine, *id)).collect();
     let is_former = |id: &CallsetId| slot(&engine, *id).is_some_and(|s| slots.contains(&s));
-    let former = engine
-        .callsets()
-        .filter(|(_, c)| c.status == CallsetStatus::Active);
-    let former: Vec<CallsetId> = former.map(|(id, _)| id).filter(is_former).collect();
+    let former: Vec<CallsetId> = subjects
+        .iter()
+        .flat_map(|s| engine.callsets_for_subject(*s))
+        .filter(|id| {
+            engine
+                .callset(*id)
+                .is_some_and(|c| c.status == CallsetStatus::Active)
+                && is_former(id)
+        })
+        .collect();
+    let mut erasure = PendingErasure::plan(&engine, &meta, subjects, None, BTreeSet::new())?;
     erasure.add_named_by(&engine, &meta, &former).await?;
     let wanted = sites.alleles();
     let mut added = wanted.clone();
@@ -102,15 +112,17 @@ async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     });
     erasure.save(&state_root)?;
     meta.index_sites(sites.into_sorted());
-    meta.save()?;
+    meta.save_without_sites()?;
+    prepare_sites_for_commit(&args.access, &engine, &mut meta)?;
 
     let switched = use_callsets(&mut engine, &meta, &targets, planned).await?;
     if let Some(id) = set_aside {
         engine.set_aside_callset(id).await?;
     }
     engine.flush().await?;
+    finish_sites_after_commit(&args.access, &mut meta)?;
     erasure.finish(&args.access, &mut engine, &mut meta).await?;
-    refresh_summaries(&mut engine, &meta).await;
+    refresh_summaries_for_stripes(&mut engine, &meta, Some(&touched)).await;
     cleanup::after_change(&mut engine, &args.access).await;
     Ok(report(&engine, &meta, &switched, set_aside, &rounded))
 }
@@ -151,10 +163,12 @@ async fn switch_tiles(
     args: &CallsetsArgs,
     targets: &[CallsetId],
     set_aside: Option<CallsetId>,
+    subjects: &BTreeSet<GlobalSubjectId>,
 ) -> Result<Vec<ChangeReceipt>, CoreError> {
     if targets.is_empty() && set_aside.is_none() {
         return Ok(Vec::new());
     }
+    meta.ensure_alleles_loaded()?;
     // Everything that can be refused is read before the first person is changed.
     let mut sites = CarriedSites::default();
     let mut lists = Lists::new(engine, meta.name_lists());
@@ -164,9 +178,14 @@ async fn switch_tiles(
         sites.extend(capsule.all_sites());
     }
     let mut current = BTreeMap::new();
-    for (id, c) in engine.callsets() {
-        if c.status == CallsetStatus::Active {
-            current.insert(slot(engine, id), id);
+    for &subject in subjects {
+        for id in engine.callsets_for_subject(subject) {
+            if engine
+                .callset(id)
+                .is_some_and(|c| c.status == CallsetStatus::Active)
+            {
+                current.insert(slot(engine, id), id);
+            }
         }
     }
     let mut former: BTreeSet<CallsetId> = set_aside.into_iter().collect();
@@ -179,7 +198,8 @@ async fn switch_tiles(
     let erasure = plan_index_change(engine, meta, targets, &former, &plan, sites.into_sorted())?;
     plan.save_lists(meta)?;
     erasure.save(&args.access.local_state_root()?)?;
-    meta.save()?;
+    meta.save_without_sites()?;
+    prepare_sites_for_commit(&args.access, engine, meta)?;
 
     let mut batch = ChangeBatch::default();
     for id in targets {
@@ -201,8 +221,10 @@ async fn switch_tiles(
             .await?;
     }
     engine.flush().await?;
+    finish_sites_after_commit(&args.access, meta)?;
     erasure.finish(&args.access, engine, meta).await?;
-    refresh_summaries(engine, meta).await;
+    let touched = stripes_of(subjects.iter().copied());
+    refresh_summaries_for_stripes(engine, meta, Some(&touched)).await;
     cleanup::after_change(engine, &args.access).await;
     Ok(switched)
 }
@@ -296,14 +318,13 @@ fn targets(
     };
     let wanted = subjects_named(meta, &args.sample)?;
     let mut by_slot: BTreeMap<_, Vec<(CallsetId, CallsetStatus)>> = BTreeMap::new();
-    for (id, import) in meta.import_log().by_callset()? {
+    for id in meta.import_log().callsets_with_label(label)? {
         let Some(desc) = engine.callset(id) else {
             continue;
         };
         let usable = desc.location.is_some()
             && (desc.status == CallsetStatus::Active || desc.status.is_set_aside());
-        if import.label.as_ref() == Some(label)
-            && usable
+        if usable
             && (wanted.is_empty() || wanted.contains(&desc.subject.0))
             && let Some(slot) = slot(engine, id)
         {

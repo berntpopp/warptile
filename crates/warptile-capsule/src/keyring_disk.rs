@@ -11,7 +11,8 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use warptile_core::wire::{WireCursor, verify_crc32};
 use warptile_core::{CoreError, GlobalSubjectId};
@@ -104,27 +105,64 @@ fn private_options() -> OpenOptions {
     opts
 }
 
+const ALLOW_LEASE_LOCK_VAR: &str = "WARPTILE_ALLOW_LEASE_LOCK";
+const LEASE_FALLBACK_WAIT: Duration = Duration::from_secs(10);
+
+fn allow_lease_only_lock() -> bool {
+    std::env::var(ALLOW_LEASE_LOCK_VAR).is_ok_and(|v| v.trim() == "1")
+}
+
 /// Exclusive cross-process writer lock, released when dropped.
 #[derive(Debug)]
 pub(crate) struct KeyringLock {
-    _file: File,
+    _file: Option<File>,
+    lease_path: Option<PathBuf>,
+}
+
+impl Drop for KeyringLock {
+    fn drop(&mut self) {
+        if let Some(path) = self.lease_path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 impl KeyringLock {
     /// Blocks until the exclusive writer lock of the keyring at `path` is held.
     pub(crate) fn acquire(path: &Path) -> Result<Self, CoreError> {
-        Self::try_open(path).map_err(|e| storage_err("lock keyring", path, &e))
+        match Self::try_open(path) {
+            Ok(lock) => Ok(lock),
+            Err(e) if e.kind() == ErrorKind::Unsupported => {
+                if !allow_lease_only_lock() {
+                    return Err(CoreError::Storage(format!(
+                        "refusing to write keyring {}: cross-node file locking (flock) is \
+                         unsupported on this filesystem ({e}). Mount with flock enabled (e.g. \
+                         Lustre `-o flock`) or set {ALLOW_LEASE_LOCK_VAR}=1 to opt in to \
+                         lease-file locking",
+                        path.display()
+                    )));
+                }
+                Self::acquire_lease_fallback(path)
+            }
+            Err(e) => Err(storage_err("lock keyring", path, &e)),
+        }
     }
 
     /// Like [`Self::acquire`], but returns `None` where this process may not write next to the
-    /// keyring (read-only media or directory), so read-only use keeps working.
+    /// keyring (read-only media or directory) or advisory locks are unsupported (`ENOSYS`, e.g.
+    /// Lustre without `-o flock`), so read-only use keeps working.
     pub(crate) fn acquire_if_writable(path: &Path) -> Result<Option<Self>, CoreError> {
         match Self::try_open(path) {
             Ok(lock) => Ok(Some(lock)),
+            Err(e) if e.kind() == ErrorKind::Unsupported && allow_lease_only_lock() => {
+                Self::acquire_lease_fallback(path).map(Some)
+            }
             Err(e)
                 if matches!(
                     e.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                    ErrorKind::PermissionDenied
+                        | ErrorKind::ReadOnlyFilesystem
+                        | ErrorKind::Unsupported
                 ) =>
             {
                 Ok(None)
@@ -139,7 +177,35 @@ impl KeyringLock {
             .truncate(false)
             .open(sibling(path, ".lock"))?;
         file.lock()?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: Some(file),
+            lease_path: None,
+        })
+    }
+
+    fn acquire_lease_fallback(path: &Path) -> Result<Self, CoreError> {
+        let lease_path = sibling(path, ".lease");
+        let started = Instant::now();
+        loop {
+            match private_options().create_new(true).open(&lease_path) {
+                Ok(_file) => {
+                    return Ok(Self {
+                        _file: None,
+                        lease_path: Some(lease_path),
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if started.elapsed() >= LEASE_FALLBACK_WAIT {
+                        return Err(CoreError::Storage(format!(
+                            "timed out waiting for keyring lease {}",
+                            lease_path.display()
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(storage_err("lock keyring", path, &e)),
+            }
+        }
     }
 }
 
@@ -165,9 +231,11 @@ pub(crate) fn remove_stale_temps(path: &Path, _lock: &KeyringLock) -> Result<(),
             .is_some_and(|hex| !hex.is_empty() && hex.iter().all(u8::is_ascii_hexdigit));
         if is_temp {
             let stale = entry.path();
-            fs::remove_file(&stale)
-                .map_err(|e| storage_err("remove stale keyring temp file", &stale, &e))?;
-            removed = true;
+            match fs::remove_file(&stale) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(storage_err("remove stale keyring temp file", &stale, &e)),
+            }
         }
     }
     if removed {

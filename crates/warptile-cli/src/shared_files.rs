@@ -10,7 +10,7 @@ use std::time::UNIX_EPOCH;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use warptile_catalog::MAX_PART_BYTES;
-use warptile_catalog::frame::{decode_json_frame, sha256_hex};
+use warptile_catalog::frame::{decode_json_frame, encode_json_frame, fresh_object_uid, sha256_hex};
 use warptile_core::CoreError;
 
 use crate::erasure::{self, is_partial_file};
@@ -28,6 +28,8 @@ use crate::{sample_values, saved_groups};
 /// Object that names the current shared files.
 pub const HEAD: &str = "HEAD";
 pub const HEAD_MAGIC: [u8; 8] = *b"WSTH\x01\x00\x00\x00";
+/// `HEAD` magic when any non-name [`StoredFile`] is encrypted, so older binaries reject it cleanly.
+pub const HEAD_MAGIC_V2: [u8; 8] = *b"WSTH\x02\x00\x00\x00";
 const RECORD_FILE: &str = ".shared.json";
 /// Files without any name of a person. Everything that is not listed here never leaves the machine
 /// unasked.
@@ -58,6 +60,9 @@ pub struct StoredFile {
     pub bytes: u64,
     /// SHA-256 of its parts, each of which is an object of this name.
     pub parts: Vec<String>,
+    /// Whether the parts in the bucket are envelope-encrypted with the store keyring.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
 }
 
 /// The files with names, of which others know only when they changed.
@@ -102,8 +107,45 @@ pub struct Head {
 }
 
 impl Head {
+    pub fn first() -> Result<Self, CoreError> {
+        Ok(Self {
+            revision: 0,
+            store_id: fresh_object_uid()?,
+            publish_id: String::new(),
+            covers_snapshot: 0,
+            warptile: String::new(),
+            files: BTreeMap::new(),
+            names: Names {
+                id: String::new(),
+                blank: true,
+                shared: None,
+            },
+            keyring: None,
+            erasing: None,
+        })
+    }
+
+    #[must_use]
+    pub fn magic(&self) -> [u8; 8] {
+        if self.files.values().any(|f| f.encrypted) {
+            HEAD_MAGIC_V2
+        } else {
+            HEAD_MAGIC
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        encode_json_frame(self.magic(), self)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        decode_json_frame(HEAD_MAGIC, bytes)
+        CoreError::reject_newer(HEAD_MAGIC_V2, bytes)?;
+        let magic = if bytes.starts_with(&HEAD_MAGIC_V2) {
+            HEAD_MAGIC_V2
+        } else {
+            HEAD_MAGIC
+        };
+        decode_json_frame(magic, bytes)
     }
 
     /// Digests of all objects that the head refers to.
@@ -330,4 +372,141 @@ pub fn now_known(path: &Path, content: StoredFile) -> Result<Known, CoreError> {
 pub fn is_named_by_content(name: &str) -> bool {
     let dir = name.split_once('/').map(|(dir, _)| dir);
     dir.is_some_and(|dir| dir == SHARDS_DIR || dir == PARTS_DIR)
+}
+
+/// Whether a shared file holds per-subject data (`coverage/` or `dosages/`) that must be encrypted
+/// in the bucket whenever the store is encrypted.
+pub fn is_encrypted_shared(name: &str) -> bool {
+    let dir = name.split_once('/').map(|(dir, _)| dir);
+    dir.is_some_and(|dir| dir == COVERAGE_DIR || dir == DOSAGES_DIR)
+}
+
+/// Binds an encrypted part to its place.
+pub(crate) fn names_aad(store_id: &str, name: &str, part: usize) -> Vec<u8> {
+    format!("{store_id}\n{name}\n{part}").into_bytes()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use warptile_capsule::FileEnvelopeKeyring;
+    use warptile_catalog::{SharedObjects, StoreUri};
+
+    use super::*;
+    use crate::shared_state::SharedState;
+    use crate::store_lock::META_DIR;
+
+    fn sample_head(encrypted_coverage: bool) -> Head {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "coverage/c.bin".to_owned(),
+            StoredFile {
+                bytes: 16,
+                parts: vec!["abc".to_owned()],
+                encrypted: encrypted_coverage,
+            },
+        );
+        Head {
+            revision: 1,
+            store_id: "store-1".to_owned(),
+            publish_id: "pub-1".to_owned(),
+            covers_snapshot: 1,
+            warptile: "0.1.0".to_owned(),
+            files,
+            names: Names {
+                id: "n-1".to_owned(),
+                blank: false,
+                shared: Some(SharedNames {
+                    encrypted: false,
+                    files: BTreeMap::new(),
+                }),
+            },
+            keyring: None,
+            erasing: None,
+        }
+    }
+
+    #[test]
+    fn head_uses_v1_when_plaintext_and_v2_when_non_name_file_is_encrypted() {
+        let plain = sample_head(false);
+        let plain_bytes = plain.encode().unwrap();
+        assert!(plain_bytes.starts_with(&HEAD_MAGIC));
+        assert_eq!(Head::decode(&plain_bytes).unwrap(), plain);
+
+        let enc = sample_head(true);
+        let enc_bytes = enc.encode().unwrap();
+        assert!(enc_bytes.starts_with(&HEAD_MAGIC_V2));
+        assert_eq!(Head::decode(&enc_bytes).unwrap(), enc);
+        assert!(
+            decode_json_frame::<Head>(HEAD_MAGIC, &enc_bytes).is_err(),
+            "older v1-only binaries must reject v2 encrypted HEAD"
+        );
+
+        let future = encode_json_frame(*b"WSTH\x03\x00\x00\x00", &enc).unwrap();
+        assert!(Head::decode(&future).is_err());
+    }
+
+    #[test]
+    fn shared_encryption_key_never_creates_missing_keyring() {
+        let bucket = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let missing_keyring = state_dir.path().join("ephemeral.wkey");
+        let objects = SharedObjects::open(&StoreUri::Local(bucket.path().to_path_buf())).unwrap();
+        let state = SharedState::new_for_test(
+            objects,
+            state_dir.path().to_path_buf(),
+            Some(missing_keyring.clone()),
+        );
+        assert!(state.test_shared_encryption_key().unwrap().is_none());
+        assert!(
+            !missing_keyring.exists(),
+            "shared_encryption_key must not create an ephemeral keyring on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_coverage_does_not_flip_plaintext_shared_names() {
+        let bucket = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let meta_root = state_dir.path().join(META_DIR);
+        fs::create_dir_all(meta_root.join(COVERAGE_DIR)).unwrap();
+        fs::write(meta_root.join(COVERAGE_DIR).join("s1.cov"), b"cov-payload").unwrap();
+        let mut headers = warptile_capsule::HeaderTemplateStore::new();
+        headers.register(
+            warptile_capsule::VcfHeaderTemplate::new(
+                vec!["##fileformat=VCFv4.2".to_owned()],
+                vec!["#CHROM".to_owned()],
+            )
+            .unwrap(),
+        );
+        fs::write(meta_root.join(HEADERS_FILE), headers.wire_encode().unwrap()).unwrap();
+
+        let keyring_path = state_dir.path().join("store.wkey");
+        drop(FileEnvelopeKeyring::open(&keyring_path).unwrap());
+
+        let objects = SharedObjects::open(&StoreUri::Local(bucket.path().to_path_buf())).unwrap();
+        let state =
+            SharedState::new_for_test(objects, state_dir.path().to_path_buf(), Some(keyring_path));
+        let mut head = Head::first().unwrap();
+        head.names.shared = Some(SharedNames {
+            encrypted: false,
+            files: BTreeMap::new(),
+        });
+        let mut record = Record::default();
+        state
+            .test_add_shared_and_names(&mut head, &mut record)
+            .await
+            .unwrap();
+
+        let cov = head.files.get("coverage/s1.cov").unwrap();
+        assert!(cov.encrypted, "coverage file should be encrypted");
+        assert_eq!(head.magic(), HEAD_MAGIC_V2);
+
+        let shared_names = head.names.shared.as_ref().unwrap();
+        assert!(
+            !shared_names.encrypted,
+            "plaintext shared names must stay encrypted: false even when coverage is encrypted"
+        );
+        assert!(shared_names.files.contains_key(HEADERS_FILE));
+    }
 }

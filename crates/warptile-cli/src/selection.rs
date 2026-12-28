@@ -26,7 +26,7 @@ use warptile_core::{CoreError, StorageProfile, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 
 pub use self::alleles::{SelectedAlleles, touches};
-pub use self::calls::{describe_rejected, reject_genotypes};
+pub use self::calls::{CallFilterScope, describe_rejected, reject_genotypes};
 pub use self::chosen_counts::ChosenCounts;
 pub use self::groups::{Groups, Members};
 pub use self::open_calls::{OpenCalls, Question};
