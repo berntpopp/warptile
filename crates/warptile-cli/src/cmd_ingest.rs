@@ -155,7 +155,12 @@ pub(crate) fn report_notes(
     };
     let conflicting = options.notes.conflicting_calls();
     if capped > 0 {
-        eprintln!("warning: {capped} calls have GQ above 255, which is stored as 255");
+        let kept = if options.storage_profile == StorageProfile::ClinicalDual {
+            "filters and cohort exports use 255, and only an export of one callset has the value"
+        } else {
+            "it is stored as 255"
+        };
+        eprintln!("warning: {capped} calls have GQ above 255: {kept}");
     }
     if conflicting > 0 {
         eprintln!(

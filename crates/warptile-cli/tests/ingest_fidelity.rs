@@ -194,6 +194,45 @@ fn a_quality_above_255_is_reported() {
     }
 }
 
+/// Modes that keep all columns of calls with an allele give back the quality as it was written.
+#[test]
+fn a_quality_that_does_not_fit_is_exported_as_written() {
+    let calls = ["0/1:256:9", "1/1:625:9", "0/1:255:9", "0/1:99:9", "0/1:.:9"];
+    let row = format!("chr1 100 . A C . PASS . GT:GQ:DP {}", calls.join(" "));
+    let fractions = [
+        "0/1:300.5:9",
+        "1/1:40.25:9",
+        "0/1:0.5:9",
+        "0/1:99:9",
+        "0/1:.:9",
+    ];
+    let of_fractions = format!("chr1 100 . A C . PASS . GT:GQ:DP {}", fractions.join(" "));
+    let float = HEADER.replace("ID=GQ,Number=1,Type=Integer", "ID=GQ,Number=1,Type=Float");
+    assert_ne!(float, HEADER);
+    let text = vcf(5, &[row]);
+    let with_fractions = vcf(5, &[of_fractions]).replace(HEADER, &float);
+    for mode in [&[][..], &["--collapse-hom-ref"], &["--bulk-load"]] {
+        for (text, calls) in [(&text, calls), (&with_fractions, fractions)] {
+            let store = Store::init(&["--plaintext"]);
+            load(&store, text, mode);
+            for compacted in [false, true] {
+                if compacted {
+                    store.run("compact", &["--force"]);
+                }
+                for (id, want) in (1..).zip(calls) {
+                    let id = i32::to_string(&id);
+                    let got = exported(&store, &["--callset-id", &id]);
+                    let columns: Vec<&str> = got[0].split(' ').collect();
+                    assert_eq!(columns[8..], ["GT:GQ:DP", want], "{mode:?} {compacted}");
+                    let bcf = store.path("out.bcf");
+                    let args = ["--format", "bcf", "--output", &bcf, "--callset-id", &id];
+                    store.run("export", &args);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn contradicting_calls_of_one_allele_are_reported() {
     let rows = [
@@ -317,7 +356,7 @@ fn unusual_headers_and_files_are_read_with_warnings() {
         let (store, err) = warnings(&text, bulk);
         assert!(!err.contains("warning"), "{err}");
         let got = exported(&store, &["--callset-id", "1"]);
-        assert!(got[0].ends_with("GT:GQ:DP 0/1:35:."), "{got:?}");
+        assert!(got[0].ends_with("GT:GQ:DP 0/1:35.4:."), "{got:?}");
         let bcf = store.path("out.bcf");
         store.run(
             "export",

@@ -19,7 +19,7 @@ pub struct IngestNotes {
 }
 
 impl IngestNotes {
-    /// Calls with `GQ` above 255, which is stored as 255.
+    /// Calls with `GQ` above 255. All but a tag of lossless capsules have 255 instead.
     #[must_use]
     pub fn capped_gq(&self) -> u64 {
         self.capped_gq.load(Ordering::Relaxed)
