@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -160,24 +159,7 @@ impl Coverage {
     /// # Errors
     /// Returns [`CoreError::Storage`] on I/O errors and checksum or decoding errors.
     pub fn open(dir: &Path) -> Result<Self, CoreError> {
-        let io_err = |e| CoreError::Storage(format!("read_dir {}: {e}", dir.display()));
-        let mut paths = BTreeMap::new();
-        match fs::read_dir(dir) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            entries => {
-                for entry in entries.map_err(io_err)? {
-                    let path = entry.map_err(io_err)?.path();
-                    let number = path
-                        .file_stem()
-                        .and_then(|s| s.to_str()?.parse::<u64>().ok());
-                    if let Some(number) = number
-                        && path.extension().is_some_and(|e| e == EXTENSION)
-                    {
-                        paths.insert(number, path);
-                    }
-                }
-            }
-        }
+        let paths = layer_file::numbered_in(dir, EXTENSION)?;
         let parts = paths.into_values().map(|path| Part::open(path).transpose());
         Ok(Self {
             dir: dir.to_owned(),
