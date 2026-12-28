@@ -100,11 +100,26 @@ With fewer alleles, for the 452 people of the first fifth and 157 of ACB and ASW
 With 5 % of the alleles or fewer, uncertain places make the groups so wide that **many people with mixed ancestry
 get a group**. The 609 people took 0.6 to 3.2 s of CPU time and 130 to 220 MB.
 
+## Measured with other people: HGDP
+
+916 people of the Human Genome Diversity Project (gnomAD's phased HGDP and 1000 Genomes set, version 2, not used for
+any choice), none of them a reference person. It took 7.1 s of CPU time and 360 MB. **Nobody got the group of another region.**
+
+| Region in HGDP | People | Assigned | `unassigned` |
+|---|---|---|---|
+| Africa | 103 | 54 AFR | Biaka, Mbuti, San, Bantu of South Africa |
+| America | 61 | 58 AMR | 3 |
+| Central and South Asia | 183 | 86 SAS | Burusho, Hazara, most Makrani, half of Balochi and Brahui |
+| East Asia | 231 | 138 EAS | Yakut, Oroqen, Daur, Hezhen, Xibo, Uygur, most Mongolians and Tu |
+| Europe | 151 | 103 EUR | Sardinian, Adygei, 5 Russians |
+| Middle East | 157 | 0 | all |
+| Oceania | 30 | 0 | all |
+
 ## Limits
 
-- The alleles were taken from the same data set as the people who were left out. Other laboratories, callers
-  and populations that the 1000 Genomes Project did not sample (the Middle East, Oceania, Siberia, large parts of Africa) were
-  not measured. Such people should be `unassigned`, but that is not shown.
+- All data were whole genomes. Arrays and real exomes, with other errors and missing genotypes, were not measured.
+- People of a region without reference people, or whose population drifted apart, are mostly `unassigned`
+  although they have a clear origin.
 - The coding alleles of a real exome were simulated by leaving out all others.
 - The reference is only for GRCh38, and only for autosomes.
 - A person of the reference is recognised by the name of the sample.
