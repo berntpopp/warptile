@@ -28,6 +28,8 @@ pub use self::alleles::{SelectedAlleles, touches};
 pub use self::calls::{describe_rejected, reject_genotypes};
 use self::groups::Groups;
 pub use self::groups::Members;
+pub use self::open_calls::{OpenCalls, Question};
+pub use self::other_reads::OtherReads;
 pub use self::people::{Chosen, LeftOut, Tested, choose};
 pub use self::reads::Scope;
 use self::reads::SettledCounts;

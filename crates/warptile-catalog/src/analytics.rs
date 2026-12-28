@@ -19,7 +19,7 @@ use crate::query_window::RegionRequest;
 
 pub use crate::analytics_gwas::{GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
 pub use crate::analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
-pub use roh::{RohParams, RohSegment};
+pub use roh::{RohParams, RohRequest, RohSegment};
 
 /// One weighted allele entry for Polygenic Risk Score evaluation keyed by canonical [`AlleleUid`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

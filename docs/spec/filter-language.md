@@ -1,7 +1,7 @@
 # Filter language, version 1
 
 One expression selects alleles, in every command that has `--where` (`query`, `export`, `gwas`,
-`gene-test` and `compound-het`). Parts of it also choose people and genotypes, see
+`gene-test`, `compound-het` and `de-novo`). Parts of it also choose people and genotypes, see
 [Association tests](#association-tests):
 
 ```

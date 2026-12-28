@@ -1,5 +1,6 @@
 //! The sites of a store, read window by window or all in memory.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use warptile_core::{ContigId, CoreError, WindowId};
@@ -106,7 +107,8 @@ impl<'a> RegionSites<'a> {
         {
             return Ok(Vec::new());
         }
-        self.read(window, window)?.window(window)?.sites_at(pos)
+        let sites = self.read(window, window)?.window(window)?;
+        sites.sites_at(&BTreeSet::from([pos]))
     }
 
     /// Reads the sites of all windows from `first` to `last` of one contig.

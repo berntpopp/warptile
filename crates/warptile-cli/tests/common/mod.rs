@@ -3,6 +3,7 @@
 
 pub mod callers;
 pub mod samples;
+pub mod trios;
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -17,6 +17,7 @@ mod packed;
 mod parts;
 mod region;
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::Range;
@@ -158,13 +159,13 @@ impl SiteBlock {
         decode_v2_pending(self.payload(), self.count)
     }
 
-    /// The complete sites at one position.
+    /// The complete sites at some positions.
     ///
     /// # Errors
     /// Returns decoding errors.
-    fn sites_at(&self, pos_0based: u32) -> Result<Vec<CohortVariantSite>, CoreError> {
+    pub fn sites_at(&self, positions: &BTreeSet<u32>) -> Result<Vec<CohortVariantSite>, CoreError> {
         let labels = self.labels()?;
-        let here = labels.iter().filter(|s| s.pos_0based == pos_0based);
+        let here = labels.iter().filter(|s| positions.contains(&s.pos_0based));
         here.map(materialize_site).collect()
     }
 

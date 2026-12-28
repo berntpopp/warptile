@@ -1,0 +1,332 @@
+//! `warptile roh` against a plain evaluation of simulated genotypes.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cast_precision_loss
+)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+
+use common::Store;
+use common::trios::{Random, cohort, sexes};
+
+const PERSONS: usize = 60;
+/// Every third person is male, and one is of unknown sex.
+const UNKNOWN: usize = 5;
+const GAP: u32 = 1_000_000;
+
+/// A site with the genotypes as written.
+struct Site {
+    contig: &'static str,
+    pos: u32,
+    alts: &'static str,
+    calls: Vec<String>,
+}
+
+const fn is_male(person: usize) -> bool {
+    person.is_multiple_of(3)
+}
+
+const fn is_x_alone(contig: &str, pos: u32) -> bool {
+    contig.as_bytes()[3] == b'X' && pos > 2_781_479
+}
+
+/// Persons with planted runs: person `n` has one on `chr1` from `n` Mb on, 4 Mb long.
+fn is_planted(contig: &str, person: usize, pos: u32) -> bool {
+    let start = u32::try_from(person % 40).unwrap() * 1_000_000;
+    contig != "chr2" && person % 4 == 1 && (start..start + 4_000_000).contains(&pos)
+}
+
+fn simulate() -> Vec<Site> {
+    let mut random = Random::new(11);
+    let mut out = Vec::new();
+    // `chr1` has a gap from 20 to 22 Mb.
+    let chr1 = (1..4000_u32).map(|n| ("chr1", n * 10_000));
+    let chr1 = chr1.filter(|(_, pos)| !(20_000_000..22_000_000).contains(pos));
+    let chr2 = (1..500_u32).map(|n| ("chr2", n * 10_000));
+    let chr_x = (1..1500_u32).map(|n| ("chrX", n * 10_000));
+    for (contig, pos) in chr1.chain(chr2).chain(chr_x) {
+        let alts = ["G", "G", "G", "G,T", "G,*"][random.below(5)];
+        let common = [0.0005, 0.1, 0.3, 0.45][random.below(4)];
+        let number = alts.split(',').count();
+        let calls = (0..PERSONS).map(|person| {
+            let mut copy = || {
+                if random.happens(common) {
+                    1 + random.below(number)
+                } else {
+                    0
+                }
+            };
+            let (one, mut two) = (copy(), copy());
+            if is_planted(contig, person, pos) {
+                two = one;
+            }
+            if random.happens(0.002) {
+                two = 1;
+            }
+            let is_one = is_male(person) && is_x_alone(contig, pos);
+            match random.below(100) {
+                0 => "./.".to_owned(),
+                1 => format!("{one}/."),
+                // Some callers write two alleles for the X of a male.
+                _ if is_one && person > 30 => format!("{one}/{one}"),
+                _ if is_one => one.to_string(),
+                _ => format!("{one}/{two}"),
+            }
+        });
+        out.push(Site {
+            contig,
+            pos,
+            alts,
+            calls: calls.collect(),
+        });
+    }
+    out
+}
+
+/// The two copies of a genotype, unless it is missing, half called, haploid or has a `*`.
+fn copies(site: &Site, person: usize) -> Option<[usize; 2]> {
+    let copies = site.calls[person].split_once('/')?;
+    let copies = [copies.0.parse().ok()?, copies.1.parse().ok()?];
+    let alts: Vec<&str> = site.alts.split(',').collect();
+    let is_star = |copy: usize| copy > 0 && alts[copy - 1] == "*";
+    let is_left_out = is_x_alone(site.contig, site.pos) && (is_male(person) || person == UNKNOWN);
+    (!is_left_out && !copies.iter().any(|copy| is_star(*copy))).then_some(copies)
+}
+
+/// Frequencies of all alleles, without `*`, the reference first.
+fn frequencies(site: &Site) -> Vec<f64> {
+    let mut counts = vec![0_u32; site.alts.split(',').count() + 1];
+    // As written, also where a male has two alleles on X. So are `AC` and `AN` of `query`.
+    for call in &site.calls {
+        for copy in call
+            .split('/')
+            .filter_map(|copy| copy.parse::<usize>().ok())
+        {
+            counts[copy] += 1;
+        }
+    }
+    if site.alts.ends_with('*') {
+        counts.pop();
+    }
+    let all = f64::from(counts.iter().sum::<u32>());
+    counts.iter().map(|n| f64::from(*n) / all).collect()
+}
+
+/// Position, copies, and logarithms of the probabilities of the genotype outside and in a run.
+type Observed = (u32, [usize; 2], [f64; 2]);
+/// A site with [`frequencies`].
+type Known<'a> = (&'a Site, Vec<f64>);
+
+/// Runs of a person on a contig: first and last position, sites, homozygous for an alternate allele,
+/// heterozygous, quality. The path is found forwards and then followed back.
+fn runs(sites: &[Known<'_>], person: usize) -> Vec<(u32, u32, usize, usize, usize, f64)> {
+    let observed: Vec<Observed> = sites
+        .iter()
+        .filter_map(|(site, all)| {
+            let [a, b] = copies(site, person)?;
+            let largest = all.iter().copied().fold(0.0, f64::max);
+            if 1.0 - largest < 0.01 {
+                return None;
+            }
+            let both = if a == b {
+                [all[a] * all[a], all[a]]
+            } else {
+                [1.0 - all.iter().map(|p| p * p).sum::<f64>(), 0.0]
+            };
+            Some((
+                site.pos,
+                [a, b],
+                both.map(|p| (0.999 * p + 0.0005 * (1.0 - p)).ln()),
+            ))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for part in observed.chunk_by(|a, b| b.0 - a.0 <= GAP) {
+        let mut scores = [0.99_f64.ln() + part[0].2[0], 0.01_f64.ln() + part[0].2[1]];
+        let mut before = vec![[0, 1]];
+        for pair in part.windows(2) {
+            let change = 1.0 - (-2e-8 * f64::from(pair[1].0 - pair[0].0)).exp();
+            let step = |from: usize, to: usize| match (from, to) {
+                (0, 0) => (1.0 - change * 0.01).ln(),
+                (0, _) => (change * 0.01).ln(),
+                (_, 0) => (change * 0.99).ln(),
+                _ => (1.0 - change * 0.99).ln(),
+            };
+            let best = [0, 1].map(|to| {
+                let of = |from: usize| scores[from] + step(from, to);
+                if of(1 - to) > of(to) {
+                    (1 - to, of(1 - to))
+                } else {
+                    (to, of(to))
+                }
+            });
+            before.push(best.map(|(from, _)| from));
+            scores = [best[0].1 + pair[1].2[0], best[1].1 + pair[1].2[1]];
+        }
+        let mut state = usize::from(scores[1] > scores[0]);
+        let mut path = vec![state];
+        for before in before.iter().skip(1).rev() {
+            state = before[state];
+            path.push(state);
+        }
+        path.reverse();
+        let states: Vec<(usize, &Observed)> = path.into_iter().zip(part).collect();
+        for run in states
+            .chunk_by(|a, b| a.0 == b.0)
+            .filter(|run| run[0].0 == 1)
+        {
+            let count =
+                |keep: &dyn Fn([usize; 2]) -> bool| run.iter().filter(|(_, s)| keep(s.1)).count();
+            let gain: f64 = run.iter().map(|(_, site)| site.2[1] - site.2[0]).sum();
+            out.push((
+                run[0].1.0,
+                run[run.len() - 1].1.0,
+                run.len(),
+                count(&|[a, b]| a == b && a > 0),
+                count(&|[a, b]| a != b),
+                10.0 * gain.max(0.0) / std::f64::consts::LN_10,
+            ));
+        }
+    }
+    out.retain(|run| run.2 >= 50 && run.1 + 1 - run.0 >= 1_000_000);
+    out
+}
+
+#[test]
+fn runs_agree_with_a_plain_evaluation() {
+    let sites = simulate();
+    let person = |n: usize| match n {
+        UNKNOWN => format!("P{n}:unknown"),
+        _ if is_male(n) => format!("P{n}:M"),
+        _ => format!("P{n}:F"),
+    };
+    let people: Vec<String> = (0..PERSONS).map(person).collect();
+    let names: Vec<String> = (0..PERSONS).map(|n| format!("P{n}")).collect();
+    let line = |s: &Site| {
+        format!(
+            "{} {} A {} GT {}",
+            s.contig,
+            s.pos,
+            s.alts,
+            s.calls.join(" ")
+        )
+    };
+    let lines: Vec<String> = sites.iter().map(line).collect();
+    let mut expected = Vec::new();
+    let mut planted = 0;
+    let of_contig = |contig: &'static str| {
+        let here = sites.iter().filter(|site| site.contig == contig);
+        (contig, here.map(|site| (site, frequencies(site))).collect())
+    };
+    let contigs: [(&str, Vec<Known<'_>>); 3] = ["chr1", "chr2", "chrX"].map(of_contig);
+    for (person, name) in names.iter().enumerate() {
+        for (contig, here) in &contigs {
+            for (first, last, sites, hom, het, quality) in runs(here, person) {
+                planted += usize::from(is_planted(contig, person, u32::midpoint(first, last)));
+                assert!(*contig != "chrX" || !is_male(person) || last < 2_781_479);
+                assert!(last < 20_000_000 || first >= 22_000_000 || *contig != "chr1");
+                let place = format!("{name} {contig} {first} {last} {}", last - first + 1);
+                expected.push((format!("{place} {sites} {hom} {het}"), quality));
+            }
+        }
+    }
+    // All the planted ones that are not cut by the gap or by an end of a contig.
+    assert!(
+        planted >= 20 && expected.len() <= planted + 2,
+        "{expected:?}"
+    );
+
+    for bulk in [false, true] {
+        let store = Store::init(&["--plaintext"]);
+        let input = store.write("c.vcf", &cohort(&names.join(" "), &lines));
+        let map = store.write("map.tsv", &sexes(&people.join(" ")));
+        let mut args = vec!["--input", &input, "--samples", &map];
+        args.extend(bulk.then_some("--bulk-load"));
+        store.run("ingest", &args);
+        let (out, totals) = (store.path("o"), store.path("t"));
+        let args = ["--out", &out, "--totals", &totals];
+        let status = store.run("roh", &args);
+        assert_eq!(status["runs"], expected.len());
+        assert_eq!(status["persons_of_unknown_sex"], 1);
+        let text = fs::read_to_string(&out).unwrap();
+        let mut lengths: BTreeMap<String, u64> = BTreeMap::new();
+        for (line, (values, quality)) in text.lines().skip(1).zip(&expected) {
+            let (found, phred) = line.rsplit_once('\t').unwrap();
+            assert_eq!(found.replace('\t', " "), *values);
+            assert!(
+                (phred.parse::<f64>().unwrap() - quality).abs() < 0.051,
+                "{line}"
+            );
+            let fields: Vec<&str> = line.split('\t').collect();
+            *lengths.entry(fields[0].to_owned()).or_default() += fields[4].parse::<u64>().unwrap();
+        }
+        let totals = fs::read_to_string(&totals).unwrap();
+        assert_eq!(totals.lines().count(), PERSONS + 1);
+        for line in totals.lines().skip(1) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let expected = lengths.get(fields[0]).copied().unwrap_or(0);
+            assert_eq!(fields[2], expected.to_string(), "{line}");
+        }
+
+        // Of one person, with the frequencies of all.
+        store.run("roh", &[&args[..], &["--samples", "P1"]].concat());
+        let one = fs::read_to_string(&out).unwrap();
+        let own: String =
+            text.lines()
+                .filter(|l| l.starts_with("P1\t"))
+                .fold(String::new(), |mut all, line| {
+                    writeln!(all, "{line}").unwrap();
+                    all
+                });
+        assert!(
+            !own.is_empty()
+                && one.ends_with(&own)
+                && one.lines().count() == own.lines().count() + 1
+        );
+        store.run("roh", &[&args[..], &["--where", "chrom == chr2"]].concat());
+        assert_eq!(fs::read_to_string(&out).unwrap().lines().count(), 1);
+        let error = store.fail("roh", &[&args[..], &["--fixed-af", "1.5"]].concat());
+        assert!(error.contains("fixed_af"), "{error}");
+    }
+}
+
+#[test]
+fn few_persons_need_a_fixed_frequency() {
+    // A single person, homozygous from 1 to 5 Mb: the store alone cannot tell that these are common.
+    let line = |n: u32| {
+        let is_same = (100..500).contains(&n);
+        let genotype = match n % 5 {
+            0 | 1 | 3 if !is_same => "0/1",
+            0 | 2 | 4 => "1/1",
+            _ => "0/0",
+        };
+        format!("chr1 {} A G GT {genotype}", n * 10_000)
+    };
+    let lines: Vec<String> = (1..1000).map(line).collect();
+    let store = Store::init(&["--plaintext"]);
+    let input = store.write("c.vcf", &cohort("ONE", &lines));
+    let map = store.write("map.tsv", &sexes("ONE:F"));
+    store.run("ingest", &["--input", &input, "--samples", &map]);
+    let out = store.path("o");
+    let output = store.output("roh", &["--out", &out]);
+    let warning = String::from_utf8(output.stderr).unwrap();
+    assert!(warning.contains("--fixed-af"), "{warning}");
+    store.run("roh", &["--out", &out, "--fixed-af", "0.4"]);
+    let text = fs::read_to_string(&out).unwrap();
+    let runs: Vec<Vec<&str>> = text
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').collect())
+        .collect();
+    assert_eq!(runs.len(), 1, "{text}");
+    let place = [runs[0][2], runs[0][3]].map(|pos| pos.parse::<u32>().unwrap());
+    assert!(place[0].abs_diff(1_000_000) <= 50_000, "{text}");
+    assert!(place[1].abs_diff(4_990_000) <= 50_000, "{text}");
+}

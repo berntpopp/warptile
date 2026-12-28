@@ -80,6 +80,14 @@ pub enum Command {
     GeneTest(crate::args_analytics::GeneTestArgs),
     /// Find persons with two selected alleles in one gene on different copies (compound heterozygous).
     CompoundHet(crate::args_compound::CompoundHetArgs),
+    /// Find alleles that children have and their parents do not (de novo), for all trios at once.
+    DeNovo(crate::args_trios::DeNovoArgs),
+    /// Find runs of homozygosity of all persons.
+    Roh(crate::args_roh::RohArgs),
+    /// Find uniparental disomy: chromosomes or parts of them that a child has from one parent only.
+    Upd(crate::args_trios::UpdArgs),
+    /// Show the fractions of mitochondrial alleles in children beside those in their mothers.
+    Heteroplasmy(crate::args_trios::HeteroplasmyArgs),
 }
 
 /// Arguments for `warptile init`.
