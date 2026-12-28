@@ -90,6 +90,8 @@ pub struct PlannedFile {
 pub struct WaveOutput {
     /// Per-file `(path, sample_count, notes)` in wave order for post-wave checks and warnings.
     pub file_notes: Vec<(PathBuf, usize, Arc<IngestNotes>)>,
+    /// Per-file lowercase hex SHA-256 computed on the fly during the single ingest pass (#65.1).
+    pub file_sha256: Vec<Option<String>>,
     /// Deduplicated cohort variant sites across all files in this wave.
     pub unique_sites: Vec<CohortVariantSite>,
     /// Number of [`WindowFactChunk`] callbacks emitted during this wave.
@@ -305,7 +307,6 @@ pub fn stream_vcf_wave_bulk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         skip_sealing,
         initial_chunk_windows,
         max_open_records,
-        total_samples,
     };
     let totals = sweep_wave(
         &mut cursors,
@@ -315,6 +316,10 @@ pub fn stream_vcf_wave_bulk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         cfg,
         &mut on_window_chunk,
     )?;
+    let file_sha256: Vec<Option<String>> = cursors
+        .iter_mut()
+        .map(FileCursor::finish_sha256)
+        .collect::<Result<_, _>>()?;
     if !skip_sealing {
         let mut all_capsules = Vec::with_capacity(total_samples);
         for c in cursors {
@@ -331,6 +336,7 @@ pub fn stream_vcf_wave_bulk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     Ok((
         WaveOutput {
             file_notes,
+            file_sha256,
             unique_sites: totals.unique_sites,
             chunks_emitted: totals.chunks_emitted,
             total_records: totals.total_records,

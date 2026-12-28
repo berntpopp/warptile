@@ -51,8 +51,14 @@ pub(super) fn for_each_batch(
             }
         });
         for item in full_rx {
-            let batch = item?;
-            batch.with_lines(&mut parse)?;
+            let mut batch = item?;
+            batch.with_filtered_lines(&options.regions, |lines| {
+                if lines.is_empty() {
+                    Ok(())
+                } else {
+                    parse(lines)
+                }
+            })?;
             // Without a reader there is nobody to reuse the buffers.
             let _ = used_tx.send(batch);
         }

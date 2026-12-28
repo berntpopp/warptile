@@ -17,9 +17,9 @@ use warptile_core::{
     PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId, WindowId,
 };
 use warptile_io::{
-    HeldCapsules, IngestedCallset, ReferenceGenome, SpooledCallsets, StreamedCallsetMeta,
-    StreamedCapsule, StreamingBulkConfig, VcfIngestOptions, into_callset_submission,
-    spool_vcf_or_bcf_path, stream_vcf_bulk, unusual_source,
+    HeldCapsules, IngestRegion, IngestedCallset, ReferenceGenome, SpooledCallsets,
+    StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, VcfIngestOptions,
+    into_callset_submission, is_stdin_path, spool_vcf_or_bcf_path, stream_vcf_bulk,
 };
 
 use crate::args::IngestArgs;
@@ -41,7 +41,9 @@ use crate::ingest_versions;
 use crate::sample_values::ImportValues;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
-pub(crate) use graph::{ingest_gaf_file, ingest_rgfa_file, resolve_ingest_format};
+pub(crate) use graph::{
+    emit_note_warnings, ingest_gaf_file, ingest_rgfa_file, report_notes, resolve_ingest_format,
+};
 
 /// Callsets up to which default ingest streams one after the other through the WAL.
 const FEW_CALLSETS: usize = 16;
@@ -97,8 +99,13 @@ pub(crate) fn build_vcf_options(
     params: ResolvedIngestParams,
     sample_map: Option<&SampleMap>,
     reference: Option<Arc<ReferenceGenome>>,
-) -> VcfIngestOptions {
-    VcfIngestOptions {
+) -> Result<VcfIngestOptions, CoreError> {
+    let regions: Vec<IngestRegion> = args
+        .regions
+        .iter()
+        .map(|r| IngestRegion::parse(r))
+        .collect::<Result<_, _>>()?;
+    Ok(VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(coord_system_of(engine)),
         base_callset_id: params.callset_id,
         base_subject_id: GlobalSubjectId(args.subject_id.unwrap_or(1)),
@@ -112,7 +119,8 @@ pub(crate) fn build_vcf_options(
         storage_profile: params.storage_profile,
         notes: Arc::default(),
         reference,
-    }
+        regions,
+    })
 }
 
 pub(crate) async fn ingest_vcf_or_bcf_file(
@@ -128,7 +136,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     let genome = open_genome(args.reference.as_deref())?;
     let input = ImportedFile::new(input_path, args.label.as_deref()).aligned_to(genome.as_deref());
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
-    let options = build_vcf_options(engine, args, params, sample_map.as_ref(), genome);
+    let options = build_vcf_options(engine, args, params, sample_map.as_ref(), genome)?;
     let file = args.dosages.then_some((input_path, &options));
     let how = (
         &options,
@@ -150,59 +158,6 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
 pub(crate) fn open_genome(path: Option<&Path>) -> Result<Option<Arc<ReferenceGenome>>, CoreError> {
     let genome = path.map(ReferenceGenome::open).transpose()?;
     Ok(genome.map(Arc::new))
-}
-
-/// Emits standard ingest quality/conflict/alignment warnings to stderr.
-pub(crate) fn emit_note_warnings(
-    profile: StorageProfile,
-    (capped, conflicting, unaligned): (u64, u64, u64),
-) {
-    if capped > 0 {
-        let kept = if profile == StorageProfile::ClinicalDual {
-            "filters and cohort exports use 255, and only an export of one callset has the value"
-        } else {
-            "it is stored as 255"
-        };
-        eprintln!("warning: {capped} calls have GQ above 255: {kept}");
-    }
-    if conflicting > 0 {
-        eprintln!(
-            "warning: {conflicting} calls differ from the call of the same sample and allele on an earlier line; their copies were added up"
-        );
-    }
-    if unaligned > 0 {
-        eprintln!(
-            "warning: {unaligned} records have an indel that could be moved to the left and are stored as written, because they also have an allele such as `*` or `<NON_REF>`, or the repeat has more than 1000 bases"
-        );
-    }
-}
-
-/// Warns if `file` is unusual or had values that were not stored as written, and adds counts.
-pub(crate) fn report_notes(
-    file: &Path,
-    options: &VcfIngestOptions,
-    report: &mut serde_json::Value,
-) -> Result<(), CoreError> {
-    for remark in unusual_source(file)? {
-        eprintln!("warning: {}: {remark}", file.display());
-    }
-    let n = &options.notes;
-    let capped = if options.storage_profile.is_gt_only() {
-        0
-    } else {
-        n.capped_gq()
-    };
-    let (conflicting, unaligned) = (n.conflicting_calls(), n.unaligned_lines());
-    emit_note_warnings(options.storage_profile, (capped, conflicting, unaligned));
-    if let Some(obj) = report.as_object_mut() {
-        obj.insert("capped_gq_calls".to_owned(), capped.into());
-        obj.insert("conflicting_duplicate_calls".to_owned(), conflicting.into());
-        if options.reference.is_some() {
-            obj.insert("left_aligned_records".to_owned(), n.aligned_lines().into());
-            obj.insert("records_not_left_aligned".to_owned(), unaligned.into());
-        }
-    }
-    Ok(())
 }
 
 /// Default ingest: every sample gets its capsule and its facts one after the other.
@@ -243,10 +198,42 @@ async fn ingest_vcf_by_callset(
         &options.notes,
         args.allow_empty_genotypes,
     )?;
+    let (mut import_file, dosage_src, import_vals) = input;
+    let incoming_sites = callsets.take_sites();
+    if dosage_src.is_none() && import_vals.is_none() {
+        match crate::cmd_ingest_chrom::try_append_disjoint_chromosomes(
+            engine,
+            meta,
+            cap_cryptor,
+            args,
+            params,
+            sample_map,
+            &mut callsets,
+            &incoming_sites,
+            import_file,
+        )
+        .await?
+        {
+            Ok(mut report) => {
+                if all_missing && let Some(obj) = report.as_object_mut() {
+                    obj.insert("all_genotypes_missing".to_owned(), true.into());
+                }
+                return Ok(report);
+            }
+            Err(returned_file) => import_file = returned_file,
+        }
+    }
     let is_known = has_callset_of(engine, planned.iter().map(|p| p.subject));
     let touched = stripes_of(planned.iter().map(|p| p.subject));
-    meta.index_sites(callsets.take_sites());
-    let dosages = check_and_register(engine, meta, sample_map, params, &planned, input)?;
+    meta.index_sites(incoming_sites);
+    let dosages = check_and_register(
+        engine,
+        meta,
+        sample_map,
+        params,
+        &planned,
+        (import_file, dosage_src, import_vals),
+    )?;
     commit_scope_first(engine, args).await?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let (committed_seq, per_callset) = if callsets.len() > FEW_CALLSETS {
@@ -306,17 +293,10 @@ async fn ingest_vcf_bulk_streaming(
         .bulk_load
         .then(|| meta.site_lists().next_id())
         .transpose()?;
-    let sample_count =
-        usize::try_from(warptile_io::sample_count(input_path)?).unwrap_or(usize::MAX);
-    let stream_cfg = StreamingBulkConfig {
-        chunk_windows: (64_000_usize / sample_count.max(1)).clamp(1, 256),
-        storage_profile: params.storage_profile,
-        columnar: sample_count > 1,
-        site_list: list_id,
-        max_waiting_bytes: MAX_WAITING_BYTES,
-        ..StreamingBulkConfig::default()
-    };
+    let (sample_count, stream_cfg) =
+        build_bulk_stream_cfg(input_path, params.storage_profile, list_id)?;
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
+    let spool_dir = crate::cmd_ingest_multi::held_capsules_spool_dir();
     let (output, mut held) = stream_vcf_bulk(
         input_path,
         options,
@@ -324,7 +304,7 @@ async fn ingest_vcf_bulk_streaming(
         &mut meta.contigs,
         cap_cryptor,
         stream_cfg,
-        &args.access.local_state_root()?,
+        &spool_dir,
         |chunk| {
             let t_chunk = Instant::now();
             let res = tokio::task::block_in_place(|| {
@@ -643,4 +623,25 @@ async fn stream_ingested_callsets(
         per_callset.push(entry);
     }
     Ok(per_callset)
+}
+
+fn build_bulk_stream_cfg(
+    input_path: &Path,
+    storage_profile: StorageProfile,
+    list_id: Option<u64>,
+) -> Result<(usize, StreamingBulkConfig), CoreError> {
+    let sample_count = if is_stdin_path(input_path) {
+        1
+    } else {
+        usize::try_from(warptile_io::sample_count(input_path)?).unwrap_or(usize::MAX)
+    };
+    let cfg = StreamingBulkConfig {
+        chunk_windows: (64_000_usize / sample_count.max(1)).clamp(1, 256),
+        storage_profile,
+        columnar: sample_count > 1 && !is_stdin_path(input_path),
+        site_list: list_id,
+        max_waiting_bytes: MAX_WAITING_BYTES,
+        ..StreamingBulkConfig::default()
+    };
+    Ok((sample_count, cfg))
 }

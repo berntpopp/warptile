@@ -380,7 +380,7 @@ pub fn stream_vcf_bulk_collapsing<F: FnMut(WindowFactChunk) -> Result<(), CoreEr
     config: StreamingBulkConfig,
     on_window_chunk: F,
 ) -> Result<StreamingBulkOutput, CoreError> {
-    let source = VariantSource::open(path)?;
+    let source = VariantSource::open_in_regions(path, &options.regions)?;
     let streamed = stream_source(
         source,
         options,

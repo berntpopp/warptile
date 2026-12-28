@@ -158,6 +158,61 @@ pub(crate) fn resolve_ingest_format(
         }
         Some(ext) if ext.eq_ignore_ascii_case("gaf") => IngestFormatArg::Gaf,
         Some(ext) if ext.eq_ignore_ascii_case("bcf") => IngestFormatArg::Bcf,
+        Some(ext) if ext.eq_ignore_ascii_case("bgen") => IngestFormatArg::Bgen,
+        Some(ext) if ext.eq_ignore_ascii_case("pgen") => IngestFormatArg::Pgen,
         _ => IngestFormatArg::Auto,
     }
+}
+
+/// Emits standard ingest quality/conflict/alignment warnings to stderr.
+pub(crate) fn emit_note_warnings(
+    profile: warptile_core::StorageProfile,
+    (capped, conflicting, unaligned): (u64, u64, u64),
+) {
+    if capped > 0 {
+        let kept = if profile == warptile_core::StorageProfile::ClinicalDual {
+            "filters and cohort exports use 255, and only an export of one callset has the value"
+        } else {
+            "it is stored as 255"
+        };
+        eprintln!("warning: {capped} calls have GQ above 255: {kept}");
+    }
+    if conflicting > 0 {
+        eprintln!(
+            "warning: {conflicting} calls differ from the call of the same sample and allele on an earlier line; their copies were added up"
+        );
+    }
+    if unaligned > 0 {
+        eprintln!(
+            "warning: {unaligned} records have an indel that could be moved to the left and are stored as written, because they also have an allele such as `*` or `<NON_REF>`, or the repeat has more than 1000 bases"
+        );
+    }
+}
+
+/// Warns if `file` is unusual or had values that were not stored as written, and adds counts.
+pub(crate) fn report_notes(
+    file: &std::path::Path,
+    options: &warptile_io::VcfIngestOptions,
+    report: &mut serde_json::Value,
+) -> Result<(), CoreError> {
+    for remark in warptile_io::unusual_source(file)? {
+        eprintln!("warning: {}: {remark}", file.display());
+    }
+    let n = &options.notes;
+    let capped = if options.storage_profile.is_gt_only() {
+        0
+    } else {
+        n.capped_gq()
+    };
+    let (conflicting, unaligned) = (n.conflicting_calls(), n.unaligned_lines());
+    emit_note_warnings(options.storage_profile, (capped, conflicting, unaligned));
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("capped_gq_calls".to_owned(), capped.into());
+        obj.insert("conflicting_duplicate_calls".to_owned(), conflicting.into());
+        if options.reference.is_some() {
+            obj.insert("left_aligned_records".to_owned(), n.aligned_lines().into());
+            obj.insert("records_not_left_aligned".to_owned(), unaligned.into());
+        }
+    }
+    Ok(())
 }

@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::{Fact, settle_ploidy};
 use warptile_core::{
-    AlleleUid, ContigId, CoreError, EnvelopeCryptor, StorageProfile, SubjectStripeId, WindowId,
+    ContigId, CoreError, EnvelopeCryptor, StorageProfile, SubjectStripeId, WindowId,
 };
 
 use super::VcfIngestOptions;
@@ -24,8 +24,9 @@ use super::notes::IngestNotes;
 use super::open_facts::{OpenFacts, ParsedChunk, finish_chunks};
 use super::own_calls::collect_own_facts;
 use super::reference::ReferenceGenome;
+use super::region::filter_and_clip_line;
 use super::site::IngestStreamState;
-use super::site_index::SiteIndex;
+use super::site_index::{SiteIndex, merge_site_indices_parallel};
 use super::source::{LineBatch, NumberedLine, VariantSource};
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
@@ -43,7 +44,6 @@ pub(super) struct SweepConfig<'a> {
     pub(super) skip_sealing: bool,
     pub(super) initial_chunk_windows: u32,
     pub(super) max_open_records: usize,
-    pub(super) total_samples: usize,
 }
 
 /// Totals and deduplicated variant sites accumulated across one wave sweep.
@@ -82,7 +82,7 @@ impl<'g> FileCursor<'g> {
         genome: Option<&'g ReferenceGenome>,
         contigs: &ContigRegistry,
     ) -> Result<Self, CoreError> {
-        let mut source = VariantSource::open(&pf.path)?;
+        let mut source = VariantSource::open_in_regions(&pf.path, &options.regions)?;
         if options.strip_cohort_info {
             source.drop_other_info();
         }
@@ -149,13 +149,34 @@ impl<'g> FileCursor<'g> {
                 self.eof = true;
                 return Ok(false);
             }
-            self.lookahead.extend(
-                self.batch_buf
-                    .take_lines()
-                    .map_err(|e| with_ctx(&self.path, e))?,
-            );
+            let lines = self
+                .batch_buf
+                .take_lines()
+                .map_err(|e| with_ctx(&self.path, e))?;
+            if self.options.regions.is_empty() {
+                self.lookahead.extend(lines);
+            } else {
+                for line in lines {
+                    if let Some(clipped) = filter_and_clip_line(&line.text, &self.options.regions) {
+                        self.lookahead.push_back(NumberedLine {
+                            number: line.number,
+                            text: std::borrow::Cow::Owned(clipped.into_owned()),
+                            columns: line.columns,
+                        });
+                    }
+                }
+            }
         }
         Ok(!self.lookahead.is_empty())
+    }
+
+    pub(super) fn finish_sha256(&mut self) -> Result<Option<String>, CoreError> {
+        if !self.options.regions.is_empty() {
+            return Ok(None);
+        }
+        self.source
+            .finish_sha256()
+            .map_err(|e| with_ctx(&self.path, e))
     }
 
     fn peek_front(
@@ -302,11 +323,11 @@ fn pick_next_step(
 
 fn adjust_chunk_windows(
     chunk_windows: u32,
+    open_records: usize,
     step_lines: usize,
     active: usize,
     cfg: SweepConfig<'_>,
 ) -> u32 {
-    let open_records = step_lines.saturating_mul(cfg.total_samples.max(1));
     let denom = active
         .saturating_mul(usize::try_from(chunk_windows).unwrap_or(1))
         .max(1);
@@ -329,7 +350,7 @@ pub(super) fn sweep_wave<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
     on_chunk: &mut F,
 ) -> Result<SweepTotals, CoreError> {
     let mut spill: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>> = BTreeMap::new();
-    let mut wave_sites: BTreeMap<AlleleUid, CohortVariantSite> = BTreeMap::new();
+    let mut wave_sites: Vec<CohortVariantSite> = Vec::new();
     let mut prev_ctg: Option<ContigId> = None;
     let mut chunk_windows = cfg.initial_chunk_windows;
     let (mut chunks, mut records, mut blocks) = (0_usize, 0_usize, 0_usize);
@@ -346,6 +367,12 @@ pub(super) fn sweep_wave<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
                 ..OpenFacts::default()
             };
             emit_open(open, (0, 0), &mut chunks, on_chunk)?;
+            // #65.2: Flush & parallel-merge per-cursor SiteIndex once per finished contig.
+            let indices: Vec<SiteIndex> = cursors
+                .iter_mut()
+                .map(|c| std::mem::take(&mut c.sites))
+                .collect();
+            wave_sites.extend(merge_site_indices_parallel(indices));
         }
         prev_ctg = Some(min_ctg);
         let cutoff = min_win.saturating_add(chunk_windows);
@@ -368,11 +395,6 @@ pub(super) fn sweep_wave<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
             .zip(slices)
             .map(|(c, p)| c.drain_and_process((min_ctg, cutoff), cfg, p))
             .collect::<Result<_, _>>()?;
-        for c in &mut *cursors {
-            for site in std::mem::take(&mut c.sites).into_sites() {
-                wave_sites.entry(site.allele_uid).or_insert(site);
-            }
-        }
         held.bound_memory()?;
         let (mut r_ct, mut b_ct, mut step_lines, mut active, mut samples) =
             (0_usize, 0_usize, 0_usize, 0_usize, Vec::new());
@@ -388,7 +410,8 @@ pub(super) fn sweep_wave<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
                 }
             }
         }
-        chunk_windows = adjust_chunk_windows(chunk_windows, step_lines, active, cfg);
+        let open_records = r_ct.saturating_add(b_ct);
+        chunk_windows = adjust_chunk_windows(chunk_windows, open_records, step_lines, active, cfg);
         (records, blocks) = (records.saturating_add(r_ct), blocks.saturating_add(b_ct));
         let mut open = OpenFacts::new(samples);
         for (key, mut facts) in open.split_off(|w| w.contig == min_ctg && w.window_idx >= cutoff) {
@@ -408,13 +431,18 @@ pub(super) fn sweep_wave<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         ..OpenFacts::default()
     };
     emit_open(open, (0, 0), &mut chunks, on_chunk)?;
-    let mut unique_sites: Vec<CohortVariantSite> = wave_sites.into_values().collect();
-    unique_sites.sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
+    let final_indices: Vec<SiteIndex> = cursors
+        .iter_mut()
+        .map(|c| std::mem::take(&mut c.sites))
+        .collect();
+    wave_sites.extend(merge_site_indices_parallel(final_indices));
+    wave_sites.sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
+    wave_sites.dedup_by_key(|s| s.allele_uid);
     Ok(SweepTotals {
         chunks_emitted: chunks,
         total_records: records,
         total_ref_blocks: blocks,
-        unique_sites,
+        unique_sites: wave_sites,
     })
 }
 
@@ -495,5 +523,29 @@ mod tests {
         // Undeclared contigs fall after ranked contigs, ordered by ContigId.
         assert!(sweep_key((ContigId(2), 99), &rank) < sweep_key((ContigId(1), 0), &rank));
         assert!(sweep_key((ContigId(1), 5), &rank) < sweep_key((ContigId(3), 0), &rank));
+    }
+
+    #[test]
+    fn adjust_chunk_windows_uses_actual_sample_records_and_batches_sparse_waves() {
+        let cfg = SweepConfig {
+            collapse_hom_ref: true,
+            cryptor: None,
+            raw_sections: false,
+            skip_sealing: false,
+            initial_chunk_windows: 64,
+            max_open_records: 600_000,
+        };
+        // 256 single-sample exome files draining 20 lines each = 5,120 total lines/records.
+        // Previously `5_120 * 256 = 1_310_720 > 600_000` halved chunk_windows down to 1.
+        let mut cw = cfg.initial_chunk_windows;
+        for _ in 0..8 {
+            cw = adjust_chunk_windows(cw, 5_120, 5_120, 256, cfg);
+        }
+        assert!(
+            cw >= 128,
+            "sparse 256-file wave should batch >= 128 windows, got {cw}"
+        );
+        // Dense step exceeding `max_open_records` still shrinks promptly.
+        assert_eq!(adjust_chunk_windows(64, 700_000, 700_000, 256, cfg), 32);
     }
 }

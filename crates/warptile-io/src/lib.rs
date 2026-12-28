@@ -25,6 +25,8 @@ use noodles_bgzf as _;
 
 pub mod arrow_export;
 pub mod bgen;
+pub mod bgen_ingest;
+mod bgen_write;
 pub mod contig;
 pub mod pgen;
 pub mod rgfa;
@@ -39,22 +41,35 @@ pub mod vcz;
 pub use arrow_export::{
     ArrowColumn, ArrowProjectionConfig, ArrowRecordBatchReader, CapsuleArrowBatchIter,
     CarrierArrowBatchIter, DEFAULT_ARROW_BATCH_ROWS, FIELD_AC, FIELD_AN_NON_STAR,
-    FIELD_CONSEQUENCE, FIELD_HOM_ALT, FIELD_STAR_AC, LocusArrowBatchIter, consequence_class_name,
-    decode_uid_hex, encode_uid_hex, export_arrow_batch, export_arrow_batches,
-    export_carrier_arrow_batches, export_locus_arrow_batches, format_capsule_record_gt,
-    format_carrier_gt, project_capsule_to_record_batch, project_carriers_to_record_batch,
+    FIELD_CONSEQUENCE, FIELD_HOM_ALT, FIELD_STAR_AC, LocusArrowBatchIter, ParquetCompression,
+    ParquetExportOptions, consequence_class_name, decode_uid_hex, encode_uid_hex,
+    export_arrow_batch, export_arrow_batches, export_carrier_arrow_batches,
+    export_locus_arrow_batches, format_capsule_record_gt, format_carrier_gt,
+    project_capsule_to_record_batch, project_carriers_to_record_batch,
     project_locus_results_to_record_batch, record_batch_to_json, record_batch_to_json_string,
+    write_arrow_ipc_batches, write_parquet_batches,
 };
 pub use bgen::{
-    BgenFile, BgenGenotypeProb, BgenHeader, BgenVariantRecord, read_bgen_v12, write_bgen_v12,
+    BGEN_FLAG_ZLIB, BGEN_V12_ZLIB_FLAGS, BgenFile, BgenGenotypeProb, BgenHeader, BgenVariantRecord,
+    read_bgen_v12, write_bgen_v12,
+};
+pub use bgen_ingest::{
+    BgenCompression, BgenSample, DEFAULT_RESIDUAL_THRESHOLD, ImputedIngestOutput,
+    VariantInfoSummary, bgen_to_dosage_column, ingest_bgen_file, mach_info_r2,
+    parse_bgen_sample_file, write_bgen_v12_with_compression,
 };
 pub use contig::{ContigRegistry, canonical_human_contig_id, classify_contig_ploidy};
 pub use pgen::{
-    PGEN_DIFFLIST_GROUP_SIZE, PGEN_MAGIC, PGEN_MAX_SAMPLE_CT, PGEN_MAX_VARIANT_CT,
-    PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK, PgenGenotype, PgenHeader, PgenHetPhase, PgenIndex,
-    PgenSample, PgenSiteMeta, PgenVariantRecord, decode_pgen_variant_dosages,
-    decode_pgen_variant_sparse, encode_pgen_genotypes, encode_pgen_phased_genotypes,
-    encode_pgen_planes, parse_pgen_header, sanitize_plink_token, write_pgen, write_plink2_fileset,
+    PGEN_DIFFLIST_GROUP_SIZE, PGEN_DOSAGE_MAX_U16, PGEN_DOSAGE_MISSING_U16, PGEN_DOSAGE_SCALE,
+    PGEN_MAGIC, PGEN_MAX_SAMPLE_CT, PGEN_MAX_VARIANT_CT, PGEN_MODE_FIXED_DOSAGE,
+    PGEN_MODE_FIXED_HARDCALL, PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK,
+    PGEN_VRTYPE_DOSAGE_DENSE, PGEN_VRTYPE_DOSAGE_PRESENT, PGEN_VRTYPE_DOSAGE_SPARSE, PgenGenotype,
+    PgenHeader, PgenHetPhase, PgenIndex, PgenSample, PgenSiteMeta, PgenVariantRecord,
+    decode_pgen_dosage_u16, decode_pgen_variant_dosages, decode_pgen_variant_imputed_dosages,
+    decode_pgen_variant_sparse, encode_pgen_dosage_u16, encode_pgen_genotypes,
+    encode_pgen_phased_genotypes, encode_pgen_planes, ingest_pgen_fileset, parse_pgen_header,
+    parse_psam_or_fam, parse_pvar_or_bim, pgen_to_dosage_column, sanitize_plink_token, write_pgen,
+    write_pgen_dosage_0x03, write_pgen_dosage_0x10, write_pgen_fixed_0x02, write_plink2_fileset,
     write_psam, write_pvar, write_pvar_header, write_pvar_row,
 };
 pub use rgfa::{
@@ -89,7 +104,8 @@ pub use vcf_ingest::{
     to_callset_submission, wave_file_limit,
 };
 pub use vcf_ingest::{
-    SymbolicSvInput, normalize_alt_bytes, open_text, sample_count, symbolic_span, unusual_source,
+    IngestRegion, SymbolicSvInput, is_stdin_path, normalize_alt_bytes, open_text, sample_count,
+    sample_names, symbolic_span, unusual_source,
 };
 pub use vcz::{
     VCZ_COMPRESSOR_ZSTD, VCZ_FILTER_BYTE_SHUFFLE, VCZ_MAX_ALLELES, VCZ_MAX_CHUNK_BYTES,

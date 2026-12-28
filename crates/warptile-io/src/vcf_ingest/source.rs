@@ -3,13 +3,11 @@
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::num::NonZero;
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
-use flate2::bufread::MultiGzDecoder;
-use noodles::{bcf, bgzf, vcf};
+use noodles::{bcf, vcf};
 use rayon::prelude::*;
 use warptile_core::CoreError;
 
@@ -19,6 +17,8 @@ use super::bcf_records::{line_of_record, split_records};
 use super::bulk_parse::STRUCTURAL_INFO;
 use super::io_helpers::{read_bcf_header_with_raw, read_bounded_header_string};
 use super::pieces::{Buffer, Pieces};
+use super::region::{IngestRegion, filter_and_clip_line};
+use super::source_open::open_path_with_regions;
 use crate::vcf_header::parse_header;
 
 /// Number of lines in a batch, as far as its size allows.
@@ -96,6 +96,48 @@ impl LineBatch {
         parse(&lines.into_iter().collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Passes lines overlapping `regions` (clipping `<NON_REF>` `END=` blocks to region bounds).
+    ///
+    /// # Errors
+    /// Same as [`Self::with_lines`].
+    pub(super) fn with_filtered_lines<T>(
+        &mut self,
+        regions: &[IngestRegion],
+        parse: impl FnOnce(&[NumberedLine<'_>]) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        if regions.is_empty() {
+            return self.with_lines(parse);
+        }
+        if self.places.is_empty() {
+            let kept: Vec<NumberedLine<'_>> = std::mem::take(&mut self.records)
+                .into_iter()
+                .filter_map(|line| {
+                    let text = filter_and_clip_line(&line.text, regions)?.into_owned();
+                    Some(NumberedLine {
+                        number: line.number,
+                        text: Cow::Owned(text),
+                        columns: line.columns,
+                    })
+                })
+                .collect();
+            return parse(&kept);
+        }
+        self.with_lines(|lines| {
+            let kept: Vec<NumberedLine<'_>> = lines
+                .iter()
+                .filter_map(|line| {
+                    let text = filter_and_clip_line(&line.text, regions)?;
+                    Some(NumberedLine {
+                        number: line.number,
+                        text,
+                        columns: None,
+                    })
+                })
+                .collect();
+            parse(&kept)
+        })
+    }
+
     /// Takes the lines out, with the errors of [`Self::with_lines`].
     ///
     /// # Errors
@@ -154,31 +196,41 @@ pub(super) struct VariantSource<'r> {
 const TEXT_UNIT: &str = "VCF line";
 
 impl<'r> VariantSource<'r> {
-    /// Opens a plain `VCF`, `BGZF` `VCF`, or `BCF` file by content.
+    /// Opens a plain `VCF`, `BGZF` `VCF`, `BCF`, or stdin (`-`) source by content.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] for unsupported
     /// compression, a truncated `BGZF` file, or a malformed header.
     pub(super) fn open(path: &Path) -> Result<Self, CoreError> {
-        let io_err =
-            |e: std::io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
-        let mut file = File::open(path)
-            .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
-        if !is_bgzf(path, &mut file)? {
-            return Self::from_vcf(BufReader::with_capacity(256 * 1024, file));
-        }
-        let mut magic = Vec::with_capacity(3);
-        bgzf::io::Reader::new(&mut file)
-            .take(3)
-            .read_to_end(&mut magic)
-            .map_err(io_err)?;
-        file.rewind().map_err(io_err)?;
-        let pieces = Pieces::compressed(file);
-        if magic == b"BCF" {
-            Self::bcf_of(pieces)
-        } else {
-            Self::vcf_of(pieces)
-        }
+        open_path_with_regions(path, &[])
+    }
+
+    /// Opens a source restricted to `regions`, using a companion `.tbi`/`.csi` index when present.
+    ///
+    /// # Errors
+    /// Same as [`Self::open`].
+    pub(super) fn open_in_regions(
+        path: &Path,
+        regions: &[IngestRegion],
+    ) -> Result<Self, CoreError> {
+        open_path_with_regions(path, regions)
+    }
+
+    /// Replaces the underlying body stream (used after reading a header before indexed seeking).
+    pub(super) fn replace_body(&mut self, body: Pieces<'r>) {
+        self.body = body;
+        self.rest.truncate(0);
+        self.records.clear();
+    }
+
+    /// Finalizes the on-the-fly raw-file SHA-256 digest computed during reading (#65.1).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if draining any unread EOF bytes fails.
+    pub(super) fn finish_sha256(&mut self) -> Result<Option<String>, CoreError> {
+        self.body
+            .finish_sha256()
+            .map_err(|e| CoreError::Storage(format!("finalize input sha256: {e}")))
     }
 
     /// Reads the header of an uncompressed `VCF` stream.
@@ -189,7 +241,7 @@ impl<'r> VariantSource<'r> {
         Self::vcf_of(Pieces::plain(reader))
     }
 
-    fn vcf_of(reader: Pieces<'r>) -> Result<Self, CoreError> {
+    pub(super) fn vcf_of(reader: Pieces<'r>) -> Result<Self, CoreError> {
         let mut vcf_reader = vcf::io::Reader::new(reader);
         let raw_header = read_bounded_header_string(
             vcf_reader.header_reader(),
@@ -215,7 +267,7 @@ impl<'r> VariantSource<'r> {
         Self::bcf_of(Pieces::plain(reader))
     }
 
-    fn bcf_of(reader: Pieces<'r>) -> Result<Self, CoreError> {
+    pub(super) fn bcf_of(reader: Pieces<'r>) -> Result<Self, CoreError> {
         let mut bcf_reader = bcf::io::Reader::from(reader);
         let (raw_header, header) = read_bcf_header_with_raw(&mut bcf_reader)?;
         Ok(Self {
@@ -471,10 +523,10 @@ fn newline_end(bytes: &[u8]) -> Option<usize> {
 }
 
 /// First bytes of a `gzip` member, with which `BGZF` starts too.
-const GZIP: [u8; 2] = [0x1f, 0x8b];
+pub(super) const GZIP: [u8; 2] = [0x1f, 0x8b];
 
 /// The first bytes of `file`, which is rewound.
-fn read_probe(path: &Path, file: &mut File) -> Result<Vec<u8>, CoreError> {
+pub(super) fn read_probe(path: &Path, file: &mut File) -> Result<Vec<u8>, CoreError> {
     let io_err = |e: std::io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
     let mut probe = Vec::with_capacity(18);
     file.take(18).read_to_end(&mut probe).map_err(io_err)?;
@@ -483,12 +535,12 @@ fn read_probe(path: &Path, file: &mut File) -> Result<Vec<u8>, CoreError> {
 }
 
 /// Whether a `gzip` header has the field of `BGZF`.
-fn names_bgzf(probe: &[u8]) -> bool {
+pub(super) fn names_bgzf(probe: &[u8]) -> bool {
     probe.get(12..14) == Some(b"BC")
 }
 
 /// Whether `file`, which is read from its start, is `BGZF`; `false` for uncompressed text.
-fn is_bgzf(path: &Path, file: &mut File) -> Result<bool, CoreError> {
+pub(super) fn is_bgzf(path: &Path, file: &mut File) -> Result<bool, CoreError> {
     let io_err = |e: std::io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
     let probe = read_probe(path, file)?;
     if probe.starts_with(b"BCF") {
@@ -519,66 +571,6 @@ fn is_bgzf(path: &Path, file: &mut File) -> Result<bool, CoreError> {
         )));
     }
     Ok(true)
-}
-
-/// Number of samples of the variant file `path`.
-///
-/// # Errors
-/// Same as [`unusual_source`].
-pub fn sample_count(path: &Path) -> Result<u64, CoreError> {
-    let samples = VariantSource::open(path)?.header.sample_names().len();
-    Ok(u64::try_from(samples).unwrap_or(u64::MAX))
-}
-
-/// What is unusual about the variant file `path` as a source of genotypes, for a warning.
-///
-/// # Errors
-/// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] for a malformed header.
-pub fn unusual_source(path: &Path) -> Result<Vec<&'static str>, CoreError> {
-    let io_err = |e: std::io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
-    let header = VariantSource::open(path)?.header;
-    let mut out = Vec::new();
-    if header.sample_names().is_empty() {
-        out.push("it has no samples, so it adds one person without genotypes");
-    } else if !header.formats().contains_key("GT") {
-        out.push("its header defines no genotypes (FORMAT/GT)");
-    }
-    let mut file = File::open(path).map_err(io_err)?;
-    if !is_bgzf(path, &mut file)? {
-        let mut last = Vec::new();
-        file.seek(SeekFrom::End(-1)).map_err(io_err)?;
-        file.read_to_end(&mut last).map_err(io_err)?;
-        if last != b"\n" {
-            out.push("its last line has no end, so the file may be cut off");
-        }
-    }
-    Ok(out)
-}
-
-fn multithreaded(file: File) -> bgzf::io::MultithreadedReader<File> {
-    // One worker inflates about 1 GB of text per second, which the parser can outrun.
-    let cores = std::thread::available_parallelism().map_or(1, NonZero::get);
-    let workers = NonZero::new(cores.min(6)).unwrap_or(NonZero::<usize>::MIN);
-    bgzf::io::MultithreadedReader::with_worker_count(workers, file)
-}
-
-/// Opens a text file that can be compressed with `bgzip` or `gzip`. A truncated `gzip` file gives an
-/// error when its end is read.
-///
-/// # Errors
-/// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] on a truncated `BGZF` file.
-pub fn open_text(path: &Path) -> Result<Box<dyn BufRead + Send>, CoreError> {
-    let mut file = File::open(path)
-        .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
-    let probe = read_probe(path, &mut file)?;
-    Ok(if probe.starts_with(&GZIP) && !names_bgzf(&probe) {
-        let text = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, file));
-        Box::new(BufReader::with_capacity(256 * 1024, text))
-    } else if is_bgzf(path, &mut file)? {
-        Box::new(multithreaded(file))
-    } else {
-        Box::new(BufReader::with_capacity(256 * 1024, file))
-    })
 }
 
 #[cfg(test)]

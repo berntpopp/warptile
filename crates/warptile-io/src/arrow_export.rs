@@ -2,6 +2,7 @@
 //! column selection, [`AlleleAnnotationTable`] consequence-bitmap predicate pushdown, haploid &
 //! spanning-deletion (`*`) `GT` formatting, and `JSON` export.
 
+mod binary;
 mod stream;
 
 use std::collections::BTreeSet;
@@ -20,6 +21,9 @@ use warptile_core::{
 };
 use warptile_stripe::{AlleleAnnotationTable, ConsequenceClass};
 
+pub use self::binary::{
+    ParquetCompression, ParquetExportOptions, write_arrow_ipc_batches, write_parquet_batches,
+};
 pub use self::stream::{
     ArrowRecordBatchReader, CapsuleArrowBatchIter, CarrierArrowBatchIter, LocusArrowBatchIter,
 };

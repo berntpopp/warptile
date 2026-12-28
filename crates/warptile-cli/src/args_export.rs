@@ -13,16 +13,16 @@ pub struct ExportArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Output format (`vcf`, `bcf`, `arrow-json`, `pgen`, `vcz`, `vrs`).
+    /// Output format (`vcf`, `bcf`, `arrow-json`, `parquet`, `arrow-ipc`, `pgen`, `vcz`, `vrs`).
     #[arg(long, value_enum)]
     pub format: ExportFormatArg,
     /// Output file path (output prefix for `--format pgen`, or directory for `--format vcz`).
-    /// `-` streams `vcf`, `bcf` or `arrow-json` to standard output and the status to standard
-    /// error. A `.gz`/`.bgz` path makes `vcf` output `BGZF`-compressed.
+    /// `-` streams `vcf`, `bcf`, `arrow-json`, `parquet`, `arrow-ipc`, or `vrs` to standard output
+    /// and the status to standard error. A `.gz`/`.bgz` path makes `vcf` output `BGZF`-compressed.
     #[arg(long, visible_alias = "output-prefix")]
     pub output: PathBuf,
-    /// Optional `CallsetId` for single-callset `vcf`, `bcf` or `arrow-json` export (omit for
-    /// cohort export).
+    /// Optional `CallsetId` for single-callset `vcf`, `bcf`, `arrow-json`, `parquet`, or
+    /// `arrow-ipc` export (omit for cohort export).
     #[arg(long)]
     pub callset_id: Option<u64>,
     /// Do not write an index beside a compressed `vcf` or a `bcf` file. By default there is one:
@@ -72,6 +72,10 @@ pub enum ExportFormatArg {
     Bcf,
     /// Apache Arrow `RecordBatch` serialized as JSON rows.
     ArrowJson,
+    /// Streaming binary Apache Parquet (Zstd-compressed, `8,192`-row batches).
+    Parquet,
+    /// Streaming binary Apache Arrow IPC (Feather v2 `.arrow`, `8,192`-row batches).
+    ArrowIpc,
     /// PLINK 2 `.pgen` / `.pvar` / `.psam` fileset.
     Pgen,
     /// VCF Zarr v2 (`vcz`) directory store.

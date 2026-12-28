@@ -258,6 +258,7 @@ fn options_for(
         storage_profile,
         notes: Arc::default(),
         reference: genome,
+        regions: Vec::new(),
     }
 }
 

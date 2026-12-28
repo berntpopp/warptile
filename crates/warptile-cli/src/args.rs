@@ -131,12 +131,23 @@ pub struct IngestArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Path to input `VCF`, `.vcf.gz`, `.bcf`, `.rgfa`, or `.gaf` file.
+    /// Path(s) to input `VCF`, `.vcf.gz`, `.bcf`, `.bgen`, `.pgen`, `.rgfa`, or `.gaf` file(s).
+    /// Pass `-` to stream `VCF`/`BGZF`/`BCF` from standard input, or repeat `--input` for
+    /// multi-file / per-chromosome cohort ingest.
     #[arg(long, required_unless_present = "input_list")]
-    pub input: Option<PathBuf>,
-    /// Text file with one input `VCF`/`gVCF`/`BCF` path per line for streaming multi-`gVCF` ingest.
+    pub input: Vec<PathBuf>,
+    /// Text file with one input `VCF`/`gVCF`/`BCF` path per line for streaming multi-`gVCF` or
+    /// per-chromosome cohort ingest.
     #[arg(long, conflicts_with_all = ["input", "rgfa", "dosages", "keep_current", "make_current"])]
     pub input_list: Option<PathBuf>,
+    /// Optional companion Oxford `.sample` file when `--format bgen`.
+    #[arg(long)]
+    pub sample_file: Option<PathBuf>,
+    /// Restrict ingest to variants/reference blocks overlapping these comma-separated 1-based
+    /// inclusive regions (`chr`, `chr:pos`, or `chr:start-end`), clipping `<NON_REF>` blocks to
+    /// region bounds and using `.tbi`/`.csi` indexes when present.
+    #[arg(long = "region", visible_alias = "regions", value_delimiter = ',')]
+    pub regions: Vec<String>,
     /// Input format override (`auto` infers from magic bytes / extension).
     #[arg(long, value_enum, default_value_t = IngestFormatArg::Auto)]
     pub format: IngestFormatArg,
@@ -224,7 +235,8 @@ impl IngestArgs {
     /// Returns [`CoreError::Codec`] when `--input` was not supplied.
     pub fn input_path(&self) -> Result<&std::path::Path, CoreError> {
         self.input
-            .as_deref()
+            .first()
+            .map(PathBuf::as_path)
             .ok_or_else(|| CoreError::Codec("missing --input path".to_owned()))
     }
 }
@@ -383,12 +395,16 @@ pub struct BenchArgs {
 /// Input format selector for `warptile ingest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum IngestFormatArg {
-    /// Auto-detect `VCF`, `.vcf.gz`, `BCF`, `rGFA`, or `GAF`.
+    /// Auto-detect `VCF`, `.vcf.gz`, `BCF`, `BGEN`, `PGEN`, `rGFA`, or `GAF`.
     Auto,
     /// `VCFv4.2`–`v4.5` or `GVCF`.
     Vcf,
     /// `BCFv2.2`.
     Bcf,
+    /// UK Biobank `BGEN v1.2` (`zlib` / `zstd` / uncompressed) with optional `.sample`.
+    Bgen,
+    /// PLINK 2 `.pgen` (`0x02`/`0x03`/`0x10`) fileset (`.pgen`/`.pvar`/`.psam`).
+    Pgen,
     /// `rGFA` pangenome graph.
     Rgfa,
     /// `GAF` graph alignment walk.

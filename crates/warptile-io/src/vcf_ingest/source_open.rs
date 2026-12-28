@@ -1,0 +1,237 @@
+//! Source opening helpers for `VariantSource`: stdin (`-`) streaming detection, on-the-fly
+//! raw-file SHA-256 hashing (#65.1), and `.tbi`/`.csi` indexed BGZF region seeking (#40).
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::num::NonZero;
+use std::path::Path;
+
+use flate2::bufread::MultiGzDecoder;
+use noodles::bgzf;
+use warptile_core::CoreError;
+
+use super::pieces::Pieces;
+use super::region::{IndexedBgzfBody, IngestRegion};
+use super::source::{GZIP, VariantSource, is_bgzf, names_bgzf, read_probe};
+
+/// Returns `true` when `path` denotes standard input (`-`).
+#[must_use]
+pub fn is_stdin_path(path: &Path) -> bool {
+    path.as_os_str() == "-"
+}
+
+/// Opens a `VCF`, `BGZF` `VCF`, `BCF`, or stdin (`-`) variant source, enabling on-the-fly
+/// SHA-256 hashing for regular files (#65.1) and `.tbi`/`.csi` indexed BGZF chunk seeking when
+/// `regions` is non-empty and a companion index exists (#40).
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors or [`CoreError::Codec`] for unsupported
+/// compression, truncated `BGZF`, or malformed headers.
+pub(super) fn open_path_with_regions(
+    path: &Path,
+    regions: &[IngestRegion],
+) -> Result<VariantSource<'static>, CoreError> {
+    if is_stdin_path(path) {
+        return open_stdin();
+    }
+    let io_err = |e: io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
+    let mut file = File::open(path)
+        .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
+    if !is_bgzf(path, &mut file)? {
+        return VariantSource::vcf_of(Pieces::plain_hashed(BufReader::with_capacity(
+            256 * 1024,
+            file,
+        )));
+    }
+    let mut magic = Vec::with_capacity(3);
+    bgzf::io::Reader::new(&mut file)
+        .take(3)
+        .read_to_end(&mut magic)
+        .map_err(io_err)?;
+    file.rewind().map_err(io_err)?;
+    let is_bcf = magic == b"BCF";
+
+    if let Some(indexed_body) = IndexedBgzfBody::try_open(path, regions)? {
+        // Read header from the start of the BGZF stream, then swap body to indexed chunks.
+        let mut header_src = if is_bcf {
+            VariantSource::bcf_of(Pieces::plain(bgzf::io::Reader::new(file)))?
+        } else {
+            VariantSource::vcf_of(Pieces::plain(bgzf::io::Reader::new(file)))?
+        };
+        header_src.replace_body(Pieces::plain(indexed_body));
+        return Ok(header_src);
+    }
+
+    let pieces = Pieces::compressed_hashed(file);
+    if is_bcf {
+        VariantSource::bcf_of(pieces)
+    } else {
+        VariantSource::vcf_of(pieces)
+    }
+}
+
+fn open_stdin() -> Result<VariantSource<'static>, CoreError> {
+    let io_err = |e: io::Error| CoreError::Storage(format!("read stdin: {e}"));
+    let mut stdin = io::stdin();
+    let mut probe = Vec::with_capacity(18);
+    stdin
+        .by_ref()
+        .take(18)
+        .read_to_end(&mut probe)
+        .map_err(io_err)?;
+    if probe.starts_with(b"BCF") {
+        return Err(CoreError::Codec(
+            "stdin is uncompressed BCF; pipe BGZF BCF (`bcftools view -Ob`) or VCF".to_owned(),
+        ));
+    }
+    let chained = Cursor::new(probe.clone()).chain(stdin);
+    if !probe.starts_with(&GZIP) {
+        return VariantSource::vcf_of(Pieces::plain(BufReader::with_capacity(256 * 1024, chained)));
+    }
+    let mut gz = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, chained));
+    let mut inner_magic = Vec::with_capacity(3);
+    gz.by_ref()
+        .take(3)
+        .read_to_end(&mut inner_magic)
+        .map_err(io_err)?;
+    let is_bcf = inner_magic == b"BCF";
+    let decoded = Cursor::new(inner_magic).chain(gz);
+    if is_bcf {
+        VariantSource::bcf_of(Pieces::plain(decoded))
+    } else {
+        VariantSource::vcf_of(Pieces::plain(decoded))
+    }
+}
+
+/// Number of samples of the variant file `path`.
+///
+/// # Errors
+/// Same as [`unusual_source`].
+pub fn sample_count(path: &Path) -> Result<u64, CoreError> {
+    let samples = VariantSource::open(path)?.header.sample_names().len();
+    Ok(u64::try_from(samples).unwrap_or(u64::MAX))
+}
+
+/// Sample names declared in the header of a `VCF`, `BGZF` `VCF`, or `BCF` file.
+///
+/// # Errors
+/// Same as [`unusual_source`].
+pub fn sample_names(path: &Path) -> Result<Vec<String>, CoreError> {
+    Ok(VariantSource::open(path)?
+        .header
+        .sample_names()
+        .iter()
+        .cloned()
+        .collect())
+}
+
+/// What is unusual about the variant file `path` as a source of genotypes, for a warning.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] for a malformed header.
+pub fn unusual_source(path: &Path) -> Result<Vec<&'static str>, CoreError> {
+    if is_stdin_path(path) {
+        return Ok(Vec::new());
+    }
+    let io_err = |e: io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
+    let header = VariantSource::open(path)?.header;
+    let mut out = Vec::new();
+    if header.sample_names().is_empty() {
+        out.push("it has no samples, so it adds one person without genotypes");
+    } else if !header.formats().contains_key("GT") {
+        out.push("its header defines no genotypes (FORMAT/GT)");
+    }
+    let mut file = File::open(path).map_err(io_err)?;
+    if !is_bgzf(path, &mut file)? {
+        let mut last = Vec::new();
+        file.seek(SeekFrom::End(-1)).map_err(io_err)?;
+        file.read_to_end(&mut last).map_err(io_err)?;
+        if last != b"\n" {
+            out.push("its last line has no end, so the file may be cut off");
+        }
+    }
+    Ok(out)
+}
+
+fn multithreaded(file: File) -> bgzf::io::MultithreadedReader<File> {
+    let cores = std::thread::available_parallelism().map_or(1, NonZero::get);
+    let workers = NonZero::new(cores.min(6)).unwrap_or(NonZero::<usize>::MIN);
+    bgzf::io::MultithreadedReader::with_worker_count(workers, file)
+}
+
+/// Opens a text file that can be compressed with `bgzip` or `gzip`. A truncated `gzip` file gives an
+/// error when its end is read.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] on a truncated `BGZF` file.
+pub fn open_text(path: &Path) -> Result<Box<dyn BufRead + Send>, CoreError> {
+    let mut file = File::open(path)
+        .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
+    let probe = read_probe(path, &mut file)?;
+    Ok(if probe.starts_with(&GZIP) && !names_bgzf(&probe) {
+        let text = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, file));
+        Box::new(BufReader::with_capacity(256 * 1024, text))
+    } else if is_bgzf(path, &mut file)? {
+        Box::new(multithreaded(file))
+    } else {
+        Box::new(BufReader::with_capacity(256 * 1024, file))
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::Write as _;
+
+    use aws_lc_rs::digest::{Context, SHA256};
+
+    use super::*;
+    use crate::vcf_ingest::source::LineBatch;
+
+    fn expected_sha256(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut ctx = Context::new(&SHA256);
+        ctx.update(bytes);
+        let d = ctx.finish();
+        let mut out = String::with_capacity(64);
+        for b in d.as_ref() {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    #[test]
+    fn on_the_fly_sha256_matches_raw_file_for_plain_and_bgzf() {
+        let dir = tempfile::tempdir().unwrap();
+        let vcf = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=100000>\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+            "chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n",
+            "chr1\t200\t.\tC\tT\t.\tPASS\t.\tGT\t1/1\n",
+        );
+
+        let plain_path = dir.path().join("plain.vcf");
+        std::fs::write(&plain_path, vcf).unwrap();
+        let mut src = open_path_with_regions(&plain_path, &[]).unwrap();
+        let mut batch = LineBatch::default();
+        while src.next_batch(&mut batch).unwrap() {}
+        assert_eq!(
+            src.finish_sha256().unwrap().as_deref(),
+            Some(expected_sha256(vcf.as_bytes()).as_str())
+        );
+
+        let bgz_path = dir.path().join("packed.vcf.gz");
+        let mut w = bgzf::io::Writer::new(Vec::new());
+        w.write_all(vcf.as_bytes()).unwrap();
+        let gz_bytes = w.finish().unwrap();
+        std::fs::write(&bgz_path, &gz_bytes).unwrap();
+        let mut src_gz = open_path_with_regions(&bgz_path, &[]).unwrap();
+        while src_gz.next_batch(&mut batch).unwrap() {}
+        assert_eq!(
+            src_gz.finish_sha256().unwrap().as_deref(),
+            Some(expected_sha256(&gz_bytes).as_str())
+        );
+    }
+}

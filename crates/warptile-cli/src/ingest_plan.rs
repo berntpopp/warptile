@@ -8,7 +8,7 @@ use warptile_core::{
     CallsetId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype,
     StorageProfile,
 };
-use warptile_io::sample_count;
+use warptile_io::{is_stdin_path, sample_count};
 
 use crate::args::IngestArgs;
 use crate::dosage_layer::Person;
@@ -335,10 +335,14 @@ pub(crate) fn takes_all_at_once(
     args: &IngestArgs,
     profile: StorageProfile,
 ) -> Result<bool, CoreError> {
+    let input = args.input_path()?;
+    if is_stdin_path(input) {
+        return Ok(args.bulk_load);
+    }
     if args.bulk_load || !profile.is_locus_only() {
         return Ok(args.bulk_load);
     }
-    let people = sample_count(args.input_path()?)?;
+    let people = sample_count(input)?;
     let stored = engine.partitions().callsets.len();
     Ok(people > FEW_PEOPLE && people.saturating_mul(100) >= stored)
 }

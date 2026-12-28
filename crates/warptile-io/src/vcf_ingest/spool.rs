@@ -85,7 +85,7 @@ pub fn spool_vcf_or_bcf_path(
     header_store: &mut HeaderTemplateStore,
     contigs: &mut ContigRegistry,
 ) -> Result<SpooledCallsets, CoreError> {
-    let source = VariantSource::open(path)?;
+    let source = VariantSource::open_in_regions(path, &options.regions)?;
     SpooledCallsets::parse(source, options, collapse_hom_ref, header_store, contigs)
 }
 

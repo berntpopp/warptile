@@ -240,7 +240,10 @@ impl BulkWindowIngestSession {
 
     /// As [`Self::compact_and_upload_window_chunk`], but uploads may go on until the commit, which
     /// waits for them.
-    pub(super) async fn start_window_chunk(
+    ///
+    /// # Errors
+    /// Same as [`Self::compact_and_upload_window_chunk`].
+    pub async fn start_window_chunk(
         &mut self,
         engine: &mut WarptileEngine,
         window_facts: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
