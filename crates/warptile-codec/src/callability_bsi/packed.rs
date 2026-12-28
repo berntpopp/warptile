@@ -23,11 +23,7 @@ type Words = Vec<u64>;
 
 fn to_words(set: &Bitmap, len: usize) -> Words {
     let mut words = vec![0_u64; len];
-    for id in set.iter() {
-        if let Some(word) = words.get_mut(usize::try_from(id / 64).unwrap_or(usize::MAX)) {
-            *word |= 1 << (id % 64);
-        }
-    }
+    set.word_range_to_bitset(0, &mut words);
     words
 }
 
@@ -212,8 +208,18 @@ pub(super) fn unpack(bytes: &[u8], start: u32) -> Result<BsiSubBlock, CoreError>
         }
         let [old_low, old_high] = &state;
         let [low, high] = &next;
-        let delta = [(old_low, low), (old_high, high)]
-            .map(|(old, new)| to_set(old.iter().zip(new).map(|(a, b)| a ^ b), &mut ids));
+        let mut change = |old: &Words, new: &Words| {
+            let words = old.iter().zip(new);
+            to_set(words.map(|(a, b)| a ^ b), &mut ids)
+        };
+        let high_delta = change(old_high, high);
+        // Usually both planes are the same.
+        let low_delta = if old_low == old_high && low == high {
+            high_delta.clone()
+        } else {
+            change(old_low, low)
+        };
+        let delta = [low_delta, high_delta];
         let offset = u16::try_from(start + offset)
             .map_err(|_| codec_err("packed callability change outside window"))?;
         transitions.push(PlaneTransition { offset, delta });

@@ -22,8 +22,8 @@ use crate::model::{LocusQueryResult, SomaticHit};
 use crate::query::{Locus, LocusResolution, QueryContext, ResolvedSubject, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
-use crate::query_overlay::ploidy_kind;
-use crate::query_stripe::{ScanRequest, StripeScan, add_hot_calls};
+use crate::query_overlay::{add_hot_calls, ploidy_kind};
+use crate::query_stripe::{ScanRequest, StripeScan};
 use crate::tile_codec::TileAuxData;
 
 /// Carrier bitplanes of the queried allele in one modality.
@@ -90,7 +90,8 @@ impl StripeLocus<'_> {
         let mut dose = AlleleDose::new(self.words);
         for (slot, entry) in entries.clone().enumerate() {
             if let Some(Some(p)) = self.planes.get(entry) {
-                dose.add_carriers(state, slot, self.cold_mask, p.carriers, p.hom_alt, p.pass);
+                let pass = (p.pass != p.carriers).then_some(p.pass);
+                dose.add_carriers(state, slot, self.cold_mask, p.carriers, p.hom_alt, pass);
             }
         }
         if let Some(evidence) = self.evidence.get(entries) {

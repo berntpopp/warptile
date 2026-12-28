@@ -141,7 +141,7 @@ pub(crate) struct Trait {
     /// The same as `rows` of a case-control trait, made when first needed.
     faster: OnceLock<Faster>,
     /// The information close to the fit of `screen`, made when first needed.
-    pub(crate) orders: OnceLock<Orders>,
+    pub(crate) orders: OnceLock<Option<Orders>>,
 }
 
 /// How a trait is modelled.
@@ -271,7 +271,7 @@ fn varies(column: &[Option<f64>], y: &[Option<f64>]) -> bool {
 }
 
 impl Trait {
-    fn new(
+    pub(crate) fn new(
         kind: TraitKind,
         y: &[Option<f64>],
         all: &[Vec<Option<f64>>],

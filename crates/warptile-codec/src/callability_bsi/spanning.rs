@@ -10,105 +10,20 @@ use croaring::Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     CallabilityBand, ContigPloidyKind, CoreError, LocalSubjectId, LocusAnSummary, ParIntervals,
-    PloidyException, STRIPE_WIDTH, SexKaryotype, SpanningDeletionInterval, WINDOW_SIZE_BP,
-    WindowId, expected_ploidy,
+    PloidyException, STRIPE_WIDTH, SexKaryotype, expected_ploidy,
 };
 
+pub use super::spanning_build::SpanningDeletionBuilder;
 use super::timeline::{
-    PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, Segment, Timeline, apply_transitions,
+    PlaneTransition, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW, Timeline, apply_transitions,
     decode_transitions, empty_planes, encode_transitions, subblock_of, xor_planes,
 };
-use super::{ComplementBsiWindow, clip_interval_to_window, resolve_segments, spanning_wire};
+use super::{ComplementBsiWindow, spanning_wire};
 use crate::wire_ext::{codec_err, expect_tag, read_subject_bitmap, write_bitmap, write_tag};
 
 const SDP_TAG: [u8; 4] = *b"WSDP";
-const STATE_HET: u8 = 1;
-const STATE_HOM: u8 = 2;
-
-/// Builder collecting per-subject spanning-deletion intervals for one window.
-#[derive(Debug, Clone)]
-pub struct SpanningDeletionBuilder {
-    window: WindowId,
-    pieces: Vec<(u16, Segment)>,
-}
-
-impl SpanningDeletionBuilder {
-    /// Creates a builder for `window`.
-    #[must_use]
-    pub fn new(window: WindowId) -> Self {
-        Self {
-            window,
-            pieces: Vec::new(),
-        }
-    }
-
-    /// Adds a window-relative `[start, end)` span.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::InvalidInterval`] for ranges outside `[0, 65_536]`.
-    pub fn add_offsets(
-        &mut self,
-        subject: LocalSubjectId,
-        start: u32,
-        end: u32,
-        is_hom: bool,
-    ) -> Result<(), CoreError> {
-        if start > end || end > WINDOW_SIZE_BP {
-            return Err(CoreError::InvalidInterval { start, end });
-        }
-        if start < end {
-            let state = if is_hom { STATE_HOM } else { STATE_HET };
-            self.pieces.push((subject.0, (start, end, state)));
-        }
-        Ok(())
-    }
-
-    /// Adds a genomic spanning-deletion interval; returns `false` if it misses the window.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::InvalidInterval`] for `start > end`.
-    pub fn add_interval(
-        &mut self,
-        subject: LocalSubjectId,
-        interval: &SpanningDeletionInterval,
-    ) -> Result<bool, CoreError> {
-        if interval.contig != self.window.contig {
-            return Ok(false);
-        }
-        match clip_interval_to_window(self.window, interval.start_0based, interval.end_0based_excl)?
-        {
-            Some((s, e)) => {
-                self.add_offsets(subject, s, e, interval.is_hom)?;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-
-    /// Builds the plane.
-    ///
-    /// # Errors
-    /// Returns an error if internal timeline invariants are violated.
-    pub fn build(self) -> Result<SpanningDeletionPlane, CoreError> {
-        let timeline = Timeline::build(self.pieces, &<_>::default(), |pieces| {
-            resolve_segments(pieces, |counts| {
-                let het = counts.get(usize::from(STATE_HET)).copied().unwrap_or(0);
-                let hom = counts.get(usize::from(STATE_HOM)).copied().unwrap_or(0);
-                if hom > 0 || het >= 2 {
-                    STATE_HOM
-                } else if het == 1 {
-                    STATE_HET
-                } else {
-                    0
-                }
-            })
-        })?;
-        Ok(SpanningDeletionPlane {
-            checkpoints: timeline.checkpoints,
-            transitions: timeline.transitions,
-        })
-    }
-}
+pub(super) const STATE_HET: u8 = 1;
+pub(super) const STATE_HOM: u8 = 2;
 
 /// Decoded spanning-deletion plane for one `64 kb` window.
 #[derive(Debug, Clone, PartialEq, Eq)]

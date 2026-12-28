@@ -5,7 +5,7 @@
 //! fetch or parse it.
 
 use croaring::Bitmap;
-use warptile_codec::{PhasePlane, PhaseSiteRef, StoredPhase};
+use warptile_codec::{PhasePlane, PhaseSiteRef, StoredPhase, SubjectSet};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, ModalitySlot, SubjectStripeId};
 
@@ -189,7 +189,9 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         };
         let (mut section, haplotypes, phase) = self.decode_section_slice(slice, None)?;
         if !phase.is_empty() {
-            let sites = phase_sites(&section.sites, |allele| haplotypes.get(&allele));
+            let sites = phase_sites(&section.sites, |allele| {
+                haplotypes.get(&allele).map(SubjectSet::bitmap)
+            });
             section.phase = SectionPhase::Loaded(PhasePlane::decode_wire(phase, &sites)?);
         }
         Ok(Some(section))
@@ -237,7 +239,8 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
                 || alleles.binary_search(&site.allele_idx()).is_err()
         };
         if is_complete || section.sites.iter().all(is_known) {
-            let first = haplotypes.into_iter().filter(|(_, set)| !set.is_empty());
+            let first = haplotypes.into_iter().filter(|(_, set)| set.count() > 0);
+            let first = first.map(|(allele, set)| (allele, set.into_bitmap()));
             plane.first.extend(first);
             section.phase = SectionPhase::Loaded(plane);
             return Ok(Some(section));
@@ -245,7 +248,9 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         // The order of a genotype is predicted from those before it.
         part.alleles = None;
         let (mut section, haplotypes, _) = self.decode_section_slice(slice, Some(&part))?;
-        let sites = phase_sites(&section.sites, |allele| haplotypes.get(&allele));
+        let sites = phase_sites(&section.sites, |allele| {
+            haplotypes.get(&allele).map(SubjectSet::bitmap)
+        });
         let last = alleles.last().copied().unwrap_or(0);
         let plane = PhasePlane::decode_until(stored_phase, &sites, last)?;
         section.phase = SectionPhase::Loaded(plane);
@@ -264,7 +269,9 @@ impl<B: AsRef<[u8]>> SuperTileView<B> {
         };
         let (mut section, haplotypes, phase) = self.decode_section_slice(slice, None)?;
         if !haplotypes.is_empty() {
-            let sites = phase_sites(&section.sites, |allele| haplotypes.get(&allele));
+            let sites = phase_sites(&section.sites, |allele| {
+                haplotypes.get(&allele).map(SubjectSet::bitmap)
+            });
             section.phase = SectionPhase::Loaded(PhasePlane::decode_wire(phase, &sites)?);
         } else if !phase.is_empty() {
             section.phase = SectionPhase::Stored(StoredPhase::parse(phase)?);

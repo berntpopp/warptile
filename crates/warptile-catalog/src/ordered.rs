@@ -56,6 +56,16 @@ pub fn map_in_order<T: Sync, R: Send, E: Send>(
     map: impl Fn(&T) -> Result<R, E> + Sync,
     take: impl FnMut(R) -> Result<(), E> + Send,
 ) -> Result<(), E> {
+    map_few_in_order(items, usize::MAX, map, take)
+}
+
+/// [`map_in_order`] that holds at most `most` results, for results that take much memory.
+pub(crate) fn map_few_in_order<T: Sync, R: Send, E: Send>(
+    items: &[T],
+    most: usize,
+    map: impl Fn(&T) -> Result<R, E> + Sync,
+    take: impl FnMut(R) -> Result<(), E> + Send,
+) -> Result<(), E> {
     let progress = Mutex::new(Progress {
         next: 0,
         taken: 0,
@@ -67,6 +77,7 @@ pub fn map_in_order<T: Sync, R: Send, E: Send>(
     let take = Mutex::new(take);
     let moved = Condvar::new();
     let ahead = rayon::current_num_threads().saturating_mul(AHEAD_PER_THREAD);
+    let ahead = ahead.min(most.max(1));
     rayon::broadcast(|_| {
         let _alarm = Alarm {
             progress: &progress,

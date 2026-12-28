@@ -74,6 +74,10 @@ pub enum Command {
     Regions(RegionsArgs),
     /// Find related and duplicate samples (`KING` kinship), and a set of unrelated ones.
     Relatedness(crate::args_relatedness::RelatednessArgs),
+    /// List nearly independent alleles (pruning by linkage disequilibrium).
+    Ld(crate::args_pca::LdArgs),
+    /// Calculate the principal components of ancestry, or place further people among them.
+    Pca(crate::args_pca::PcaArgs),
     /// Estimate the sex and sex chromosomes of samples from genotypes, `DP` and coverage files.
     SexCheck(crate::args_sex::SexCheckArgs),
     /// Test the rare alleles of each gene together (burden, `SKAT`, `ACAT-V` and their combination).
@@ -195,7 +199,9 @@ pub struct IngestArgs {
     /// It does not keep everything: plain hom-ref calls become reference blocks (as with
     /// `--collapse-hom-ref`), without their `DP` and with their `GQ` as one of a few bands, and
     /// `INFO` is not stored. Calls of an allele keep the common fields that the profile stores (`GT`,
-    /// `GQ`, `DP`, `AD`, `PL`, `PS`, `VAF`), but not others, such as `SB` or `FT`.
+    /// `GQ`, `DP`, `AD`, `PL`, `PS`, `VAF`), but not others, such as `SB` or `FT`. `locus-bcf` and
+    /// `locus-gt` take the same fast way for more than 16 samples without it. With it, `locus-bcf` also
+    /// stores how many reads of an allele its noncarriers have.
     #[arg(long, default_value_t = false)]
     pub bulk_load: bool,
     /// Store the callsets beside the current ones of the same technology, which stay current. For
