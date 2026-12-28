@@ -19,7 +19,7 @@ use warptile_core::{
 use warptile_io::{
     HeldCapsules, IngestedCallset, ReferenceGenome, RgfaGraph, StreamedCallsetMeta,
     StreamedCapsule, StreamingBulkConfig, VcfIngestOptions, ingest_gaf_reader,
-    into_callset_submission, sample_count, spool_vcf_or_bcf_path, stream_vcf_bulk, unusual_source,
+    into_callset_submission, spool_vcf_or_bcf_path, stream_vcf_bulk, unusual_source,
 };
 
 use crate::args::{IngestArgs, IngestFormatArg};
@@ -30,15 +30,14 @@ use crate::cmd_write::{
 use crate::dosage_import::{self, FileWithDosages, Source, prepare};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{
-    PlannedCallset, SampleMap, check_new_callsets, register_samples, with_callsets,
+    PlannedCallset, SampleMap, check_new_callsets, register_samples, takes_all_at_once,
+    with_callsets,
 };
 use crate::ingest_versions;
 use crate::sample_values::ImportValues;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 
-/// People of a file up to which a store without capsules takes them one after the other.
-const FEW_PEOPLE: u64 = 16;
 /// Callsets held uncompressed at a time during default ingest.
 const CALLSET_BATCH: usize = 16;
 
@@ -81,22 +80,6 @@ fn check_and_register(
         .add(engine, input.finish()?, planned.iter().map(|p| p.callset))?;
     meta.save()?;
     Ok(dosages)
-}
-
-/// Whether the people of the file are imported together, as with `--bulk-load`. Stores without
-/// capsules give the same answers either way, so that the faster way is taken: one after the other
-/// for a few people, whose tiles are written later.
-fn takes_all_at_once(
-    engine: &WarptileEngine,
-    args: &IngestArgs,
-    profile: StorageProfile,
-) -> Result<bool, CoreError> {
-    if args.bulk_load || !profile.is_locus_only() {
-        return Ok(args.bulk_load);
-    }
-    let people = sample_count(&args.input)?;
-    let stored = engine.partitions().callsets.len();
-    Ok(people > FEW_PEOPLE && people.saturating_mul(100) >= stored)
 }
 
 pub(crate) async fn ingest_vcf_or_bcf_file(
