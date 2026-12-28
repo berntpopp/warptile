@@ -2,7 +2,9 @@
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{DepthFilter, GwasCovariates, RelatedPair, RelativesReport, WarptileEngine};
+use warptile_catalog::{
+    DepthFilter, GwasCovariates, RelatedPair, RelativesReport, TraitKind, WarptileEngine,
+};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_analytics::TraitArgs;
@@ -19,6 +21,7 @@ const HEAVY_TAILS: f64 = 3.0;
 
 /// Traits and covariates of an association analysis, in the order of the live subjects.
 pub struct Traits {
+    pub kind: TraitKind,
     /// Names of the traits.
     pub names: Vec<String>,
     /// Values per trait and subject; 1 for cases and 0 for controls.
@@ -76,10 +79,10 @@ impl Traits {
         let chosen_people = People::choose(args, groups, engine, meta, &lookup, &live_subjects)?;
         chosen_people.keep_only(&mut columns);
         prepare(args, &names, &mut columns)?;
-        let model = if args.case_control {
-            "logistic"
+        let (kind_of_trait, model) = if args.case_control {
+            (TraitKind::CaseControl, "logistic")
         } else {
-            "linear"
+            (TraitKind::Quantitative, "linear")
         };
         let mut report = vec![
             ("model", json!(model)),
@@ -130,6 +133,7 @@ impl Traits {
         let is_tested = both.map(|(covariates, a_trait)| *covariates && *a_trait);
         let is_tested = is_tested.collect();
         Ok(Self {
+            kind: kind_of_trait,
             names,
             columns,
             covariates,

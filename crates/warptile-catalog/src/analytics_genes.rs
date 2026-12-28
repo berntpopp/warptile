@@ -141,7 +141,8 @@ struct Usable<'a> {
 }
 
 impl WarptileEngine {
-    /// Prepares gene tests. Arguments are those of [`Self::gwas_plan`].
+    /// Prepares gene tests. Arguments are those of [`Self::case_control_plan_with`],
+    /// also for quantitative traits.
     ///
     /// # Errors
     /// Same as [`Self::gwas_plan`] and [`Self::case_control_plan`].
@@ -150,11 +151,12 @@ impl WarptileEngine {
         kind: TraitKind,
         phenotypes: &[Vec<Option<f64>>],
         covariates: Option<&GwasCovariates>,
+        own: &[Vec<Option<f64>>],
         modality: Option<ModalitySlot>,
     ) -> Result<GenePlan, CoreError> {
         let index = SubjectIndex::live(self, modality)?;
         let (traits, constant_covariates) =
-            fit_traits(kind, phenotypes, covariates, &[], index.subjects.len())?;
+            fit_traits(kind, phenotypes, covariates, own, index.subjects.len())?;
         Ok(GenePlan {
             index,
             modality,

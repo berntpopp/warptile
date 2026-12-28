@@ -170,7 +170,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let region = region((&args.contig, args.start, args.end), &meta)?;
     if let Some(text) = &args.traits.genotypes {
         // A prediction uses alleles of all chromosomes, and a condition can name any.
-        let read = if args.loco || !args.condition.is_empty() {
+        let read = if args.loco.loco || !args.condition.is_empty() {
             None
         } else {
             Some(region)
@@ -204,7 +204,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let mut models = Models::new(&engine, args, &traits, modality, filters, firth)?;
     let one;
     let mut by_contig;
-    let mut plans = if args.loco {
+    let mut plans = if args.loco.loco {
         by_contig = |contig| models.plan(Some(contig));
         Plans::ByContig(&mut by_contig)
     } else {

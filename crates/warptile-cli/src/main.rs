@@ -88,6 +88,7 @@ mod ingest_plan;
 mod ingest_versions;
 mod layer_file;
 mod listed_alleles;
+mod loco_traits;
 mod named_sites;
 mod output;
 mod pedigree;

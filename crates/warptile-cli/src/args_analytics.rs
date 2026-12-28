@@ -112,6 +112,38 @@ pub struct TraitArgs {
     pub samples: Option<String>,
 }
 
+/// Prediction of traits from the other chromosomes.
+#[derive(Debug, Args)]
+pub struct LocoArgs {
+    /// Account for a prediction of the trait from the common alleles of all other autosomes than that
+    /// of the tested allele (LOCO), as REGENIE does.
+    ///
+    /// This removes the inflation that many small effects, ancestry and distant relatives cause, and
+    /// finds more alleles for heritable traits. It needs sites of the whole genome and a few hundred
+    /// people or more. A quantitative trait is tested less its prediction, which `XTY` is then about;
+    /// for a case-control trait, the prediction is a covariate. Can be combined with `--related`.
+    #[arg(long)]
+    pub loco: bool,
+    /// Most sites for `--loco`; 0 means all.
+    ///
+    /// The genome is cut into up to this many parts. The first sites of each part with a frequency of
+    /// the rarer allele of 5 % and a call rate of 95 % predict.
+    #[arg(
+        long,
+        value_name = "SITES",
+        default_value_t = 100_000,
+        requires = "loco"
+    )]
+    pub loco_sites: usize,
+    /// Most memory for the prediction of `--loco` in GB [default: half of what is free].
+    ///
+    /// The result does not depend on it. With less, genotypes are read twice, and intermediate results
+    /// go to the directory for temporary files (`TMPDIR`). If even that needs more, the command stops
+    /// and tells how many sites fit.
+    #[arg(long, value_name = "GB", value_parser = parse_gigabytes, requires = "loco")]
+    pub loco_memory: Option<f64>,
+}
+
 /// Layout of the result table of `warptile gwas`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum GwasFormatArg {
@@ -136,7 +168,6 @@ pub enum GeneticModelArg {
 
 /// Arguments for `warptile gwas` (regression of each trait on each allele).
 #[derive(Debug, Args)]
-#[expect(clippy::struct_excessive_bools, reason = "independent switches")]
 pub struct GwasArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -169,33 +200,9 @@ pub struct GwasArgs {
     /// the CPU time and changes `Z` by up to 0.3 %.
     #[arg(long, requires = "case_control", conflicts_with = "exact_firth")]
     pub fast_firth: bool,
-    /// Account for a prediction of the trait from the common alleles of all other autosomes than that
-    /// of the tested allele (LOCO), as REGENIE does.
-    ///
-    /// This removes the inflation that many small effects, ancestry and distant relatives cause, and
-    /// finds more alleles for heritable traits. It needs sites of the whole genome and a few hundred
-    /// people or more. A quantitative trait is tested less its prediction, which `XTY` is then about;
-    /// for a case-control trait, the prediction is a covariate. Can be combined with `--related`.
-    #[arg(long)]
-    pub loco: bool,
-    /// Most sites for `--loco`; 0 means all.
-    ///
-    /// The genome is cut into up to this many parts. The first sites of each part with a frequency of
-    /// the rarer allele of 5 % and a call rate of 95 % predict.
-    #[arg(
-        long,
-        value_name = "SITES",
-        default_value_t = 100_000,
-        requires = "loco"
-    )]
-    pub loco_sites: usize,
-    /// Most memory for the prediction of `--loco` in GB [default: half of what is free].
-    ///
-    /// The result does not depend on it. With less, genotypes are read twice, and intermediate results
-    /// go to the directory for temporary files (`TMPDIR`). If even that needs more, the command stops
-    /// and tells how many sites fit.
-    #[arg(long, value_name = "GB", value_parser = parse_gigabytes, requires = "loco")]
-    pub loco_memory: Option<f64>,
+    /// Prediction from the other chromosomes.
+    #[command(flatten)]
+    pub loco: LocoArgs,
     /// Which alleles to test.
     #[command(flatten)]
     pub filter: FilterArgs,
@@ -243,6 +250,9 @@ pub struct GeneTestArgs {
     /// Traits and covariates.
     #[command(flatten)]
     pub traits: TraitArgs,
+    /// Prediction from the other chromosomes, as for `gwas`.
+    #[command(flatten)]
+    pub loco: LocoArgs,
     /// Which alleles to test. The expression is evaluated for each gene, and an allele is tested only
     /// with the genes for which it holds. Without `--mask`, all of these are one mask, `where`.
     #[command(flatten)]
