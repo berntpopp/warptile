@@ -74,6 +74,10 @@ pub enum Command {
     Regions(RegionsArgs),
     /// Find related and duplicate samples (`KING` kinship), and a set of unrelated ones.
     Relatedness(crate::args_relatedness::RelatednessArgs),
+    /// List nearly independent alleles (pruning by linkage disequilibrium).
+    Ld(crate::args_pca::LdArgs),
+    /// Calculate the principal components of ancestry, or place further people among them.
+    Pca(crate::args_pca::PcaArgs),
     /// Estimate the sex and sex chromosomes of samples from genotypes, `DP` and coverage files.
     SexCheck(crate::args_sex::SexCheckArgs),
     /// Test the rare alleles of each gene together (burden, `SKAT`, `ACAT-V` and their combination).

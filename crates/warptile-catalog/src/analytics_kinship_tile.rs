@@ -6,6 +6,8 @@
 use fearless_simd::{Level, Simd as _, dispatch};
 use rayon::prelude::*;
 
+use crate::analytics_site_planes::transpose;
+
 /// Subjects whose pairs are counted together.
 pub(crate) const SUBJECTS_PER_BLOCK: usize = 128;
 /// Words of 64 sites that are stored together for each subject.
@@ -77,23 +79,6 @@ impl<const PLANES: usize> Dense<PLANES> {
         let start = nth.saturating_mul(SUBJECTS_PER_BLOCK);
         let end = start.saturating_add(SUBJECTS_PER_BLOCK).min(chunk.len());
         chunk.get(start..end).unwrap_or_default()
-    }
-}
-
-/// Swaps the rows and columns of 64 x 64 bits.
-fn transpose(square: &mut [u64; 64]) {
-    let (mut width, mut mask) = (32_usize, 0xFFFF_FFFF_u64);
-    while width > 0 {
-        for rows in square.chunks_exact_mut(2 * width) {
-            let (upper, lower) = rows.split_at_mut(width);
-            for (a, b) in upper.iter_mut().zip(lower) {
-                let swapped = (*a >> width ^ *b) & mask;
-                *a ^= swapped << width;
-                *b ^= swapped;
-            }
-        }
-        width /= 2;
-        mask ^= mask << width;
     }
 }
 
