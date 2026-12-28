@@ -203,6 +203,8 @@ pub struct IngestArgs {
     ///
     /// The input is read twice. A dosage is the expected number of copies, from 0 to that of the
     /// alleles in `GT`; values that do not fit `GT` are an error. Missing genotypes stay missing.
+    /// Calls of `--modality snp-array` count only in the regions of `--resolution-pass`, so imputed
+    /// genomes need another one.
     #[arg(long)]
     pub dosages: bool,
 }

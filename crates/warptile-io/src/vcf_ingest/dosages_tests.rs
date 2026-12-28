@@ -101,6 +101,8 @@ fn dosages_become_differences_from_the_genotypes() {
         counts,
         DosageCounts {
             alleles: 7,
+            // T at 400 and `*` are in genotypes.
+            only_dosages: 0,
             ..DosageCounts::default()
         }
     );
@@ -112,15 +114,17 @@ fn missing_values_are_counted() {
         "DS",
         &[
             "1 100 A C GT:DS 0|0:. ./.:0.8 .|1:1.2",
+            "1 150 A C GT:DS 0|0:0.1 0|0:0 .|.:.",
             "1 200 A C GT 0|0 0|1 0|1",
             "1 300 A . GT 0|0 0|0 0|0",
         ],
     )
     .unwrap();
-    assert_eq!(alleles.len(), 1);
+    assert_eq!(alleles.len(), 2);
     assert_eq!(alleles[0].differences, []);
     let expected = DosageCounts {
-        alleles: 1,
+        alleles: 2,
+        only_dosages: 1,
         lines_without: 1,
         without_dosage: 1,
         without_genotype: 2,

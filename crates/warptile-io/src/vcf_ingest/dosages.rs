@@ -67,6 +67,9 @@ pub struct AlleleDosages {
 pub struct DosageCounts {
     /// Alternate alleles on lines with the field.
     pub alleles: u64,
+    /// Those that no genotype has, although a dosage is above 0. A store does not know such an allele
+    /// unless another file has it.
+    pub only_dosages: u64,
     /// Lines with alternate alleles, but without the field.
     pub lines_without: u64,
     /// Genotypes without a dosage, which keep their whole copies.
@@ -78,6 +81,7 @@ pub struct DosageCounts {
 impl DosageCounts {
     const fn add(&mut self, other: &Self) {
         self.alleles = self.alleles.saturating_add(other.alleles);
+        self.only_dosages = self.only_dosages.saturating_add(other.only_dosages);
         self.lines_without = self.lines_without.saturating_add(other.lines_without);
         self.without_dosage = self.without_dosage.saturating_add(other.without_dosage);
         self.without_genotype = self.without_genotype.saturating_add(other.without_genotype);
@@ -173,6 +177,8 @@ struct Context<'a> {
 
 /// Differences of an allele in thousandths and in parts of [`DOSAGE_UNITS`].
 struct Differences {
+    /// Whether a genotype with a dosage has a copy.
+    has_copies: bool,
     is_thousandths: bool,
     thousandths: Vec<(u32, i32)>,
     parts: Vec<(u32, i32)>,
@@ -180,6 +186,7 @@ struct Differences {
 
 impl Differences {
     fn push(&mut self, sample: u32, dosage: f64, copies: i32, alleles: u8) {
+        self.has_copies |= copies > 0;
         let in_units = |units: i32| {
             // At most two copies, so that this fits.
             #[allow(clippy::cast_possible_truncation)]
@@ -235,6 +242,7 @@ impl Context<'_> {
         precompute_site_alts(&mut site, self.options)?;
         let alleles = site.precomputed_alts.len();
         let none = || Differences {
+            has_copies: false,
             is_thousandths: true,
             thousandths: Vec::new(),
             parts: Vec::new(),
@@ -271,18 +279,25 @@ impl Context<'_> {
         counts.alleles = u64::try_from(alleles).unwrap_or(u64::MAX);
         let read = site.precomputed_alts.iter().zip(differences);
         let read = read.filter(|(allele, _)| allele.alt_str != "*");
-        let read = read.map(|(allele, of_allele)| AlleleDosages {
-            window: WindowId::from_linear_pos(site.contig, allele.pos_0based).0,
-            pos: allele.pos_0based,
-            allele: allele.allele_uid,
-            is_thousandths: of_allele.is_thousandths,
-            differences: if of_allele.is_thousandths {
+        let read = read.map(|(allele, of_allele)| {
+            let differences = if of_allele.is_thousandths {
                 of_allele.thousandths
             } else {
                 of_allele.parts
-            },
+            };
+            if !of_allele.has_copies && !differences.is_empty() {
+                counts.only_dosages += 1;
+            }
+            AlleleDosages {
+                window: WindowId::from_linear_pos(site.contig, allele.pos_0based).0,
+                pos: allele.pos_0based,
+                allele: allele.allele_uid,
+                is_thousandths: of_allele.is_thousandths,
+                differences,
+            }
         });
-        Ok((read.collect(), counts))
+        let read = read.collect();
+        Ok((read, counts))
     }
 
     /// Fills `out` with the dosage of every alternate allele of a genotype with so many `copies`.

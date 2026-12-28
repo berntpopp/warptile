@@ -102,6 +102,13 @@ pub fn prepare(
             counts.without_genotype
         );
     }
+    if counts.only_dosages > 0 {
+        warn!(
+            "{} alleles have dosages, but no genotype has a copy; they are not analysed unless \
+             another file has copies of them",
+            counts.only_dosages
+        );
+    }
     if counts.lines_without > 0 {
         warn!(
             "{} lines have no FORMAT/{}; their whole copies are used",
@@ -112,6 +119,7 @@ pub fn prepare(
     Ok(Some(json!({
         "field": field.name(),
         "alleles": counts.alleles,
+        "alleles_without_copies": counts.only_dosages,
         "dosages_other_than_genotype": differences,
         "genotypes_without_dosage": counts.without_dosage,
         "dosages_without_genotype": counts.without_genotype,
