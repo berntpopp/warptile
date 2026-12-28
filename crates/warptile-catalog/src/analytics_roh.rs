@@ -218,6 +218,12 @@ impl Collector<'_> {
                 *p = (2.0 - p.recip()).max(0.0);
             }
         }
+        // Alleles on lines of their own can have genotypes of other persons, so that their parts add up to
+        // more than 1. The probability to be heterozygous must not be negative.
+        let above = frequencies.iter().sum::<f64>().max(1.0);
+        for p in &mut frequencies {
+            *p /= above;
+        }
         let sum: f64 = frequencies.iter().sum();
         let largest = frequencies.iter().fold(1.0 - sum, |a, b| a.max(*b));
         let is_rare = self.params.fixed_af.is_none() && 1.0 - largest < self.params.min_af;
