@@ -7,7 +7,8 @@ use serde_json::json;
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_catalog::{LocusQuery, LocusQueryResult, QueryPolicy, WarptileEngine};
 use warptile_core::{
-    AlleleUid, ConsequenceClass, ContigId, CoreError, ModalitySlot, STRIPE_WIDTH, VariantClass,
+    AlleleUid, ConsequenceClass, ContigId, CoreError, GlobalSubjectId, ModalitySlot, STRIPE_WIDTH,
+    VariantClass,
 };
 use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
@@ -21,7 +22,7 @@ use crate::carriers_json;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
-use crate::selection::Selection;
+use crate::selection::{Selection, chosen_samples};
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_region;
 use crate::summary_tsv::{SummaryRegion, summarize_regions};
@@ -41,6 +42,15 @@ pub fn query_mode(args: &QueryArgs) -> Result<QueryModeArg, CoreError> {
         if given && mode != QueryModeArg::Summary {
             return Err(CoreError::Codec(format!("{option} needs --mode summary")));
         }
+    }
+    let lists_persons = matches!(mode, QueryModeArg::Carriers | QueryModeArg::Witnesses);
+    if !args.samples.is_empty() && !lists_persons {
+        return Err(CoreError::Codec(
+            "query --samples lists carriers and witnesses among these persons. For their counts and \
+             frequencies use `warptile export --sites-only --samples`, or af(GROUP) and similar in \
+             --where"
+                .to_owned(),
+        ));
     }
     Ok(mode)
 }
@@ -91,6 +101,11 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
         return Ok(out);
     }
     let contig = resolve_query_contig(name, &meta.contigs)?;
+    let chosen = chosen_samples(&args.samples, &args.filter.group, &engine, &mut meta)?;
+    let is_chosen = |subject: &GlobalSubjectId| {
+        let chosen = chosen.as_ref();
+        chosen.is_none_or(|chosen| chosen.binary_search(subject).is_ok())
+    };
 
     let mut out = match mode {
         QueryModeArg::Carriers => {
@@ -108,14 +123,17 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
             let mut found = Vec::new();
             for uid in alleles {
                 let q = LocusQuery::at(contig, args.pos, class).with_allele(uid);
-                found.push((uid, engine.query_carriers(&q)?));
+                let mut carriers = engine.query_carriers(&q)?;
+                carriers.retain(|carrier| is_chosen(&carrier.subject));
+                found.push((uid, carriers));
             }
             let (place, stats) = ((name, args.pos), engine.range_fetch_stats());
             return carriers_json::write(std::io::stdout().lock(), place, &found, stats);
         }
         QueryModeArg::Witnesses => {
             let allele = args.allele.as_deref().map(decode_uid_hex).transpose()?;
-            let hits = engine.query_subthreshold_witnesses(contig, args.pos, allele)?;
+            let mut hits = engine.query_subthreshold_witnesses(contig, args.pos, allele)?;
+            hits.retain(|hit| is_chosen(&hit.subject));
             json!({
                 "mode": "witnesses",
                 "contig": name,

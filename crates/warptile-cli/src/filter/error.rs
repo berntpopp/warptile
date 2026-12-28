@@ -99,7 +99,7 @@ impl From<FilterError> for CoreError {
 }
 
 /// The known name that needs the fewest edits, if that are few for its length.
-pub(super) fn nearest<'a>(name: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+pub fn nearest<'a>(name: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     let name = name.to_lowercase();
     let length = name.chars().count();
     let limit = (length / 3).clamp(1, 3);

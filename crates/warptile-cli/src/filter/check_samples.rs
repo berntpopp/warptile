@@ -207,6 +207,10 @@ impl Checker<'_> {
             return Ok(name.text.clone());
         }
         let message = format!("the sample table has no attribute {:?}", name.text);
+        if self.schema.groups.contains(&name.text) {
+            let help = format!("{name} is a group, which stands without a comparison");
+            return self.fail(Problem::new(name.at, message).help(help));
+        }
         let known = self.schema.attributes.iter().map(String::as_str);
         self.fail(Problem::new(name.at, message).nearest(&name.text, known))
     }

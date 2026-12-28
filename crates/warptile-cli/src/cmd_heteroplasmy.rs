@@ -15,7 +15,7 @@ use crate::cmd_analytics::{finish, set};
 use crate::cmd_relatedness::{name_of, write_file};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::families::Families;
-use crate::selection::{SelectedAlleles, Selection, named_samples};
+use crate::selection::{SelectedAlleles, Selection, chosen_samples};
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_read;
 use crate::store_sites::RegionSites;
@@ -80,12 +80,15 @@ fn mothers(
     meta: &mut StoreMeta,
 ) -> Result<(Vec<Pair>, Value), CoreError> {
     let families = Families::read(args.trios.pedigree.as_deref(), engine, meta)?;
-    let wanted = named_samples(&args.trios.samples, &args.filter, engine, meta)?;
-    let wanted: BTreeSet<GlobalSubjectId> = wanted.into_iter().flatten().collect();
+    let wanted = chosen_samples(&args.trios.samples, &args.filter.group, engine, meta)?;
     let status = families.describe(&engine.live_subjects(None)?);
     let pairs = families.parents.iter();
     let pairs = pairs.filter_map(|(child, [_, mother])| Some([*child, (*mother)?]));
-    let is_wanted = |[child, _]: &Pair| args.trios.samples.is_empty() || wanted.contains(child);
+    let is_wanted = |[child, _]: &Pair| {
+        wanted
+            .as_ref()
+            .is_none_or(|w| w.binary_search(child).is_ok())
+    };
     let mut pairs: Vec<Pair> = pairs.filter(is_wanted).collect();
     pairs.sort_unstable();
     if pairs.is_empty() {

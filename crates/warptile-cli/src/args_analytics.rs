@@ -104,11 +104,12 @@ pub struct TraitArgs {
     #[arg(long, value_name = "FILE")]
     pub keep: Option<PathBuf>,
     /// Use only the samples for which this holds in the sample table, such as `sex == 2 and age >= 60
-    /// and batch != 3`. `cases`, `controls` and the names of `--group` are conditions, too.
+    /// and batch != 3`. Tags, saved groups, `cases`, `controls` and the names of `--group` are
+    /// conditions, too. It can also be a list of samples and groups, or `@FILE` with a sample per line.
     ///
     /// A sample without the attribute is left out, also by `!=` and `not`. The status tells how many
     /// samples were left out and why. Combines with `--keep`: a sample needs both.
-    #[arg(long, value_name = "EXPR", allow_hyphen_values = true, group = USES_GROUPS)]
+    #[arg(long, value_name = "LIST|EXPR|@FILE", allow_hyphen_values = true, group = USES_GROUPS)]
     pub samples: Option<String>,
 }
 
@@ -300,25 +301,6 @@ pub struct GeneTestArgs {
     /// combines those of a gene and trait.
     #[arg(long, visible_alias = "output")]
     pub out: PathBuf,
-}
-
-/// Arguments for `warptile samples` (attributes of samples, for use as traits and covariates).
-#[derive(Debug, Args)]
-pub struct SamplesArgs {
-    /// Store location and keyring options.
-    #[command(flatten)]
-    pub access: StoreAccessArgs,
-    /// Table to add: a header, then one row per sample, with the sample name (or `id:<number>`)
-    /// first. Columns are free, such as `status`, `batch`, `kit` or `mean_depth`. Values replace
-    /// those stored before; `NA`, `.` and empty cells remove them. Other samples and columns stay.
-    #[arg(long, value_name = "FILE")]
-    pub input: Option<PathBuf>,
-    /// Remove these columns, before `--input` is read.
-    #[arg(long, value_delimiter = ',', value_name = "NAME")]
-    pub remove: Vec<String>,
-    /// Write the sample table with name, subject and sex of every sample.
-    #[arg(long, visible_alias = "output")]
-    pub out: Option<PathBuf>,
 }
 
 /// Arguments for `warptile coverage` (sequencing depth of samples, for `--min-depth`).

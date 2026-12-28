@@ -2,7 +2,6 @@
 //! the same technology already.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use serde_json::{Value, json};
 use warptile_catalog::{CallsetDescriptor, CallsetStatus, INGEST_RULES_VERSION, WarptileEngine};
@@ -18,7 +17,6 @@ use crate::cmd_ingest::{Input, ResolvedIngestParams, commit_scope_first};
 use crate::cmd_versions::plan_index_change;
 use crate::cmd_write::{has_callset_of, refresh_summaries_after_adding, sync_contig_ploidy_kinds};
 use crate::dosage_import::{self, Source, prepare};
-use crate::dosage_layer::Person;
 use crate::erasure::{PendingErasure, Switch};
 use crate::import_log::ImportRecord;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_identifiers, register_samples};
@@ -68,7 +66,7 @@ pub async fn ingest(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    (options, map, (input, file)): (&VcfIngestOptions, Option<&SampleMap>, Input<'_>),
+    (options, map, (input, file, values)): (&VcfIngestOptions, Option<&SampleMap>, Input<'_>),
 ) -> Result<Value, CoreError> {
     let (headers, contigs) = (&mut meta.headers, &mut meta.contigs);
     let callsets = spool_vcf_or_bcf_path(
@@ -103,7 +101,23 @@ pub async fn ingest(
         |p: &&PlannedCallset| !matches!(steps.get(&p.callset), Some(Step::Stored(_)) | None);
     let new: Vec<PlannedCallset> = planned.iter().filter(is_new).cloned().collect();
     check_identifiers(engine, &new)?;
-    let source = file.map(|file| dosages_of(file, &planned, &steps));
+    // Persons for whom the same file is stored get its dosages and values too.
+    let stored = |p: &PlannedCallset| match steps.get(&p.callset) {
+        Some(Step::Stored(callset)) => PlannedCallset {
+            callset: *callset,
+            ..p.clone()
+        },
+        _ => p.clone(),
+    };
+    let people: Vec<PlannedCallset> = planned.iter().map(stored).collect();
+    if let Some(values) = values {
+        values.plan(&meta.samples, &people)?.save(meta)?;
+    }
+    let source = file.map(|(file, options)| Source {
+        file,
+        options,
+        people: people.iter().map(PlannedCallset::person).collect(),
+    });
     let dosages = prepare(meta, new.iter().map(|p| p.callset), source)?;
 
     let mut report = Vec::new();
@@ -166,26 +180,6 @@ pub async fn ingest(
         "already_stored": stored.collect::<Vec<_>>(),
     });
     Ok(dosage_import::state(report, dosages))
-}
-
-/// Persons for whom the same file is stored get its dosages too.
-fn dosages_of<'a>(
-    (file, options): (&'a Path, &'a VcfIngestOptions),
-    planned: &[PlannedCallset],
-    steps: &BTreeMap<CallsetId, Step>,
-) -> Source<'a> {
-    let people = planned.iter().map(|p| Person {
-        callset: match steps.get(&p.callset) {
-            Some(Step::Stored(id)) => *id,
-            _ => p.callset,
-        },
-        subject: p.subject,
-    });
-    Source {
-        file,
-        options,
-        people: people.collect(),
-    }
 }
 
 fn planned(callsets: &SpooledCallsets) -> Vec<PlannedCallset> {

@@ -102,6 +102,18 @@ impl KinshipPlan {
         &self.index.subjects
     }
 
+    /// Leaves out all subjects but `chosen`, which are ascending. Call this before the other methods.
+    ///
+    /// # Errors
+    /// Returns errors of the subject registry.
+    pub fn keep_only(&mut self, chosen: &[GlobalSubjectId]) -> Result<(), CoreError> {
+        let mut subjects = std::mem::take(&mut self.index.subjects);
+        subjects.retain(|subject| chosen.binary_search(subject).is_ok());
+        self.index = SubjectIndex::new(subjects)?;
+        self.index.accept_planes();
+        Ok(())
+    }
+
     /// Returns these pairs, the smaller index first, whatever their kinship is.
     pub fn always_return(&mut self, pairs: BTreeSet<(u32, u32)>) {
         self.wanted = pairs;

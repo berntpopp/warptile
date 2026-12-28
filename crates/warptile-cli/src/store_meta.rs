@@ -12,6 +12,8 @@ use warptile_stripe::AlleleAnnotationTable;
 
 use crate::import_log::ImportLog;
 use crate::sample_table::SampleTable;
+use crate::sample_values;
+use crate::saved_groups::SavedGroups;
 use crate::site_lists::SiteLists;
 use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 pub use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
@@ -130,6 +132,18 @@ impl StoreMeta {
     #[must_use]
     pub fn import_log(&self) -> ImportLog {
         ImportLog::new(&self.root, self.names_missing.clone())
+    }
+
+    /// The groups that are saved with the store.
+    #[must_use]
+    pub fn saved_groups(&self) -> SavedGroups {
+        SavedGroups::new(&self.root)
+    }
+
+    /// File of the values of an import that is not finished.
+    #[must_use]
+    pub fn pending_values(&self) -> PathBuf {
+        self.root.join(sample_values::FILE)
     }
 
     /// Site lists of the bulk loads.

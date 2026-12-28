@@ -15,6 +15,7 @@ use warptile_io::{
 use crate::args::CapsuleModeArg;
 use crate::args_catalog::ReplaceArgs;
 use crate::cleanup;
+use crate::cmd_analytics::set;
 use crate::cmd_ingest::{open_genome, report_notes};
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::count_basis::warn_before_ingest;
@@ -22,6 +23,8 @@ use crate::dosage_import::{self, Source, prepare};
 use crate::dosage_layer::Person;
 use crate::erasure::{PendingErasure, Replacement};
 use crate::import_log::ImportedFile;
+use crate::ingest_plan::PlannedCallset;
+use crate::sample_values::{self, ImportValues};
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{coord_system_of, open_store_for_few, require_store, settle_coord_system};
@@ -80,6 +83,15 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         )));
     }
     let renames = check_sample_name(&mut meta, &old_desc, &ingested, args)?;
+    let planned = PlannedCallset {
+        sample: ingested.sample_name.clone(),
+        callset: ingested.data.callset_id,
+        subject: ingested.data.subject,
+    };
+    let values = ImportValues::read(&args.values, &mut meta)?;
+    let values = values
+        .map(|v| v.plan(&meta.samples, &[planned]))
+        .transpose()?;
     let dosages = import_dosages(&mut meta, args, &options)?;
 
     warn_before_ingest(&engine);
@@ -106,6 +118,9 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     let mut erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
     erasure.replacement = Some(plan_replacement(&meta, &ingested, renames)?);
     erasure.save(&state_root)?;
+    if let Some(values) = values {
+        values.save(&meta)?;
+    }
     meta.import_log()
         .add(&engine, input.finish()?, [ingested.data.callset_id])?;
     // Contig ids, header and sites go to disk before the engine commits the callset using them, the
@@ -124,6 +139,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     let (added_events, retracted_events) = events.unwrap_or_default();
     let snapshot = engine.flush().await?;
     erasure.finish(&args.access, &mut engine, &mut meta).await?;
+    let values = sample_values::settle(&engine, &mut meta)?;
     refresh_summaries(&mut engine, &meta).await;
     cleanup::after_change(&mut engine, &args.access).await;
     let differ_events =
@@ -138,6 +154,9 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         "committed_seq": snapshot.seq.0,
     });
     let mut report = dosage_import::state(report, dosages);
+    if let Some(values) = values {
+        set(&mut report, "sample_values", values);
+    }
     report_notes(Path::new(&args.input), &options, &mut report)?;
     Ok(report)
 }

@@ -16,9 +16,11 @@ use crate::field_stats::{AnnotationStats, Tally, count_contigs, count_types};
 use crate::filter::StoredReads;
 use crate::region_set::{RegionSet, set_names};
 use crate::sample_table::SampleTable;
-use crate::selection::stored_reads;
+use crate::saved_groups::SavedGroup;
+use crate::selection::{Groups, Members, attribute_names, stored_reads};
 use crate::store_meta::StoreMeta;
 use crate::subject_table::SEX;
+use crate::tags::count_tags;
 use crate::text_table::grouped;
 use crate::traits::case_status;
 
@@ -64,7 +66,7 @@ const SECTIONS: [SectionMaker; 7] = [
     annotations,
     regions,
     genotypes,
-    |contents| Ok(groups(contents)),
+    |contents| groups(contents),
     |contents| Ok(attributes(contents)),
     |contents| Ok(technologies(contents)),
 ];
@@ -404,7 +406,7 @@ fn depth(contents: &Contents<'_>) -> Result<Field, CoreError> {
     Ok(field)
 }
 
-fn groups(contents: &Contents<'_>) -> Vec<Section> {
+fn groups(contents: &Contents<'_>) -> Result<Vec<Section>, CoreError> {
     let samples = &contents.meta.samples;
     let total = length(samples.len());
     let group = |name: &str, meaning: &str, count: u64| {
@@ -425,14 +427,36 @@ fn groups(contents: &Contents<'_>) -> Vec<Section> {
             Err(e) => note = format!("{note} No cases and controls: {e}."),
         }
     }
-    vec![Section {
+    for (tag, count) in count_tags(samples) {
+        fields.push(group(tag, "a tag", length(count)));
+    }
+    let saved = contents.meta.saved_groups().read()?;
+    let everybody: Members = samples.keys().map(GlobalSubjectId).collect();
+    let attributes = attribute_names(contents.meta);
+    let named = Groups::with_saved(
+        contents.engine,
+        contents.meta,
+        &everybody,
+        &attributes,
+        &saved,
+    )?;
+    for SavedGroup { name, condition } in &saved {
+        match named.named(name) {
+            Ok(members) => {
+                let meaning = format!("saved: {condition}");
+                fields.push(group(name, &meaning, length(members.len())));
+            }
+            Err(problem) => note = format!("{note} Not {name}: {problem}."),
+        }
+    }
+    Ok(vec![Section {
         id: "groups",
         title: "Groups of samples".to_owned(),
         unit: "samples",
         fields,
         note: Some(note),
         name: None,
-    }]
+    }])
 }
 
 fn attributes(contents: &Contents<'_>) -> Vec<Section> {

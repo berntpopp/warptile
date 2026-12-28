@@ -13,9 +13,10 @@ pub struct RohArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Look only at these persons: samples, or the groups `cases`, `controls` and those of `--group`.
-    /// Allele frequencies are still those of the whole store.
-    #[arg(long, value_name = "NAME", value_delimiter = ',', group = USES_GROUPS)]
+    /// Look only at these persons: samples or groups between commas, `@FILE` with a sample per line,
+    /// or a condition on the sample table such as 'ukb and not withdrawn'. Allele frequencies are still
+    /// those of the whole store.
+    #[arg(long, value_name = "LIST|EXPR|@FILE", group = USES_GROUPS)]
     pub samples: Vec<String>,
     /// Which alleles to look at, by default all. Common single bases such as `type == snv and af >=
     /// 0.05` are enough for long runs.
