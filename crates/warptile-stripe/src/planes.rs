@@ -328,6 +328,12 @@ impl SitePlane {
         self.pass.as_ref().unwrap_or_else(|| self.carriers())
     }
 
+    /// [`Self::pass`] if some carrier fails, `None` if all pass.
+    #[must_use]
+    pub const fn pass_if_partial(&self) -> Option<&Bitmap> {
+        self.pass.as_ref()
+    }
+
     /// Rank-aligned `GQ` bins (Rare sites only), to be read with [`dequantize_gq`].
     #[must_use]
     pub fn gq_bins(&self) -> &[u8] {

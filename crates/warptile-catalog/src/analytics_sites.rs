@@ -266,7 +266,7 @@ impl SiteGenotypes {
         let Some(plane) = plane else {
             return;
         };
-        let left_out = rejected.clone().filter(|l| plane.carriers().contains(*l));
+        let left_out = rejected.clone().filter(|l| plane.sets()[0].contains(*l));
         let carriers = plane.k_stripe();
         let carriers = carriers.saturating_sub(count(left_out.count()));
         if let Some(subjects) = planes
