@@ -55,8 +55,16 @@ state.
 
 ## What to know
 
-- The share of the genome in runs (F_ROH) is `AUTOSOMAL_LENGTH` in `--totals`, divided by the length of the
-  autosomes that the data cover (about 2.8 Gb for a whole genome).
+- `--totals` appends `F_ROH` (`AUTOSOMAL_LENGTH` divided by the gap-excluded autosomal covered span, where
+  gaps wider than `--max-gap` are omitted from the denominator, or divided by `--autosome-length` when
+  provided; `NA` if the denominator is 0, error if `--autosome-length 0` or numerator exceeds denominator).
+- `--preset wgs|exome|short-run` selects tuned defaults (`wgs`: `min-length 1 Mb`, `max-gap 3 Mb`, no LD
+  weighting; `exome`: `min-length 500 kb`, `min-sites 20`, `max-gap 1 Mb`, 50 kb LD weighting; `short-run`:
+  `min-length 500 kb`, `min-sites 8`, `max-gap 2 Mb`, 25 kb LD weighting). Explicit flags override presets.
+- `--ld-window-bp BP` enables pairwise linkage-disequilibrium composite-likelihood weighting
+  `w_i = clamp(1 - max r^2_adj, 0.05, 1.0)` over a fixed store-wide cohort panel (up to 4,096 live subjects,
+  invariant to `--samples`) using a lookback of 4 preceding sites within `BP` and finite-sample `1/(n-1)`
+  bias-corrected diploid `r^2`. Requires at least 20 live subjects in the store (`--ld-window-bp 0` disables).
 - With few persons, the frequencies of the store are poor. The command warns below 50. Then choose common
   alleles by the frequency of an annotation and give `--fixed-af 0.4`.
 - A deletion of one copy looks like a run of homozygosity if the caller writes `1/1`.

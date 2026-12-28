@@ -1,6 +1,8 @@
-//! Native `TRGT` / `ExpansionHunter` / `GangSTR` tandem-repeat allele length & motif catalog
-//! with robust cohort outlier queries and clinical pathogenic expansion thresholds.
+//! Native `TRGT` / `ExpansionHunter` / `GangSTR` tandem-repeat allele length & per-motif catalog
+//! with robust leave-one-out cohort outlier queries and motif/inheritance-aware clinical thresholds.
 
+#[path = "analytics_tr_clinical.rs"]
+mod clinical;
 #[path = "analytics_tr_vcf.rs"]
 mod vcf;
 
@@ -10,52 +12,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use warptile_core::{AllelePayload, ContigId, GlobalSubjectId, LocusAnchor};
 
-pub use vcf::parse_trgt_vcf;
+pub use clinical::{
+    ClinicalRepeatThreshold, RepeatInheritance, TrClinicalClass, canonical_motif,
+    known_pathogenic_units, match_clinical_threshold,
+};
+use clinical::{
+    robust_scale_loo, sorted_median, sorted_median_f64, sorted_quantile, u32_to_f64_len,
+};
+pub use vcf::{parse_trgt_vcf, parse_trgt_vcf_reader};
 
-/// Magic header for binary `.wtr` tandem-repeat catalog files.
+/// Magic header for multi-chunk binary `.wtr` tandem-repeat catalog files.
 pub const MAGIC_TR_V1: [u8; 8] = *b"WTRG\x01\x00\x00\x00";
-const MAD_TO_SIGMA: f64 = 1.482_602_218_505_602;
-
-/// Well-known clinical pathogenic tandem-repeat expansion thresholds (repeat units).
-const CLINICAL_TR_THRESHOLDS: &[(&str, u32)] = &[
-    ("FMR1", 200),
-    ("HTT", 40),
-    ("C9ORF72", 60),
-    ("RFC1", 400),
-    ("ATXN1", 39),
-    ("ATXN2", 33),
-    ("ATXN3", 60),
-    ("CACNA1A", 20),
-    ("ATXN7", 37),
-    ("ATXN8OS", 80),
-    ("ATXN10", 800),
-    ("DMPK", 50),
-    ("CNBP", 75),
-    ("FXN", 66),
-    ("PABPN1", 11),
-    ("AR", 38),
-    ("ATN1", 48),
-    ("NOTCH2NLC", 60),
-    ("FGF14", 250),
-    ("PRDM12", 18),
-    ("CSTB", 30),
-    ("EPM1", 30),
-    ("JPH3", 41),
-    ("TBP", 47),
-];
-
-/// Returns the built-in clinical pathogenic threshold (repeat units) for a `TRID` if recognized.
-#[must_use]
-pub fn known_pathogenic_units(trid: &str) -> Option<u32> {
-    let upper = trid.trim().to_ascii_uppercase();
-    CLINICAL_TR_THRESHOLDS.iter().find_map(|(gene, units)| {
-        let exact = upper == *gene;
-        let prefixed = upper.strip_prefix(gene).is_some_and(|rest| {
-            rest.starts_with('_') || rest.starts_with('-') || rest.starts_with(':')
-        });
-        (exact || prefixed).then_some(*units)
-    })
-}
 
 /// Computes an 8-byte truncated SHA-256 digest of `trid` + primary motif for [`LocusAnchor::RegionRepeat`].
 #[must_use]
@@ -72,61 +39,104 @@ pub fn repeat_motif_digest(trid: &str, primary_motif: &str) -> [u8; 8] {
     out
 }
 
-/// One sample's tandem-repeat genotype call at a [`TrLocusRecord`].
+/// One haplotype's called tandem-repeat allele at a [`TrLocusRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrAlleleCall {
+    /// Allele length in base pairs.
+    pub length_bp: u32,
+    /// Per-motif repeat unit counts aligned to [`TrLocusRecord::motifs`].
+    pub motif_counts: Vec<u32>,
+    /// Spanning read depth (`FORMAT/SD` or `FORMAT/ADSP`), if reported.
+    pub span_reads: Option<u16>,
+    /// Mean `CpG` methylation in basis points (`0..=10_000`, from `FORMAT/AM`).
+    pub meth_bps: Option<u16>,
+}
+
+impl TrAlleleCall {
+    /// Repeat unit count for `motif_idx` (falls back to first motif or `0`).
+    #[must_use]
+    pub fn units_for(&self, motif_idx: usize) -> u32 {
+        self.motif_counts
+            .get(motif_idx)
+            .copied()
+            .or_else(|| self.motif_counts.first().copied())
+            .unwrap_or(0)
+    }
+}
+
+/// One sample's tandem-repeat genotype call at a [`TrLocusRecord`], preserving missing alleles
+/// (`None`) so per-haplotype methylation (`AM`) and spanning depth (`SD`/`ADSP`) stay aligned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrSampleCall {
-    /// Subject identifier.
     pub subject_id: GlobalSubjectId,
-    /// Sample name (from VCF header).
+    /// Sample name (cleared to empty string in persisted `.wtr` shards; hydrated on query).
     pub sample_name: String,
-    /// Haplotype 1 allele length in base pairs.
-    pub hap1_bp: u32,
-    /// Haplotype 2 allele length in base pairs (`None` for hemizygous/haploid loci).
-    pub hap2_bp: Option<u32>,
-    /// Haplotype 1 repeat unit copy count.
-    pub hap1_units: u32,
-    /// Haplotype 2 repeat unit copy count (`None` for hemizygous/haploid loci).
-    pub hap2_units: Option<u32>,
-    /// Spanning read depth for haplotype 1 (`FORMAT/SD`).
-    pub hap1_span_reads: u16,
-    /// Spanning read depth for haplotype 2 (`FORMAT/SD`).
-    pub hap2_span_reads: Option<u16>,
-    /// Mean `CpG` methylation on haplotype 1 in basis points (`0..=10_000`, from `FORMAT/AM`).
-    pub hap1_meth_bps: Option<u16>,
-    /// Mean `CpG` methylation on haplotype 2 in basis points (`0..=10_000`, from `FORMAT/AM`).
-    pub hap2_meth_bps: Option<u16>,
+    /// Per-haplotype allele calls (`None` for missing `.` allele slot).
+    pub alleles: Vec<Option<TrAlleleCall>>,
     /// Whether the genotype was phased (`|`).
     pub phased: bool,
 }
 
 impl TrSampleCall {
-    /// Longest allele length in base pairs across haplotypes.
+    /// Haplotype 1 call, if called.
+    #[must_use]
+    pub fn hap1(&self) -> Option<&TrAlleleCall> {
+        self.alleles.first().and_then(Option::as_ref)
+    }
+
+    /// Haplotype 2 call, if present and called.
+    #[must_use]
+    pub fn hap2(&self) -> Option<&TrAlleleCall> {
+        self.alleles.get(1).and_then(Option::as_ref)
+    }
+
+    /// Iterator over called (non-missing) alleles.
+    pub fn called_alleles(&self) -> impl Iterator<Item = &TrAlleleCall> {
+        self.alleles.iter().filter_map(Option::as_ref)
+    }
+
+    /// Longest called allele length in base pairs.
     #[must_use]
     pub fn max_bp(&self) -> u32 {
-        self.hap2_bp.map_or(self.hap1_bp, |h2| self.hap1_bp.max(h2))
+        self.called_alleles()
+            .map(|a| a.length_bp)
+            .max()
+            .unwrap_or(0)
     }
 
-    /// Longest allele repeat-unit count across haplotypes.
+    /// Longest called repeat-unit count for `motif_idx`.
     #[must_use]
-    pub fn max_units(&self) -> u32 {
-        self.hap2_units
-            .map_or(self.hap1_units, |h2| self.hap1_units.max(h2))
+    pub fn max_units_for(&self, motif_idx: usize) -> u32 {
+        self.called_alleles()
+            .map(|a| a.units_for(motif_idx))
+            .max()
+            .unwrap_or(0)
     }
 
-    /// Minimum spanning read support across called haplotypes.
+    /// Minimum reported spanning read depth across called alleles (`None` if unreported).
     #[must_use]
-    pub fn min_span_reads(&self) -> u16 {
-        self.hap2_span_reads
-            .map_or(self.hap1_span_reads, |h2| self.hap1_span_reads.min(h2))
-    }
-
-    /// Canonical [`AllelePayload::RepeatDiplotype`] representation.
-    #[must_use]
-    pub fn as_repeat_diplotype(&self, trid: &str) -> AllelePayload {
-        let mut counts = vec![u16::try_from(self.hap1_units).unwrap_or(u16::MAX)];
-        if let Some(h2) = self.hap2_units {
-            counts.push(u16::try_from(h2).unwrap_or(u16::MAX));
+    pub fn min_span_reads(&self) -> Option<u16> {
+        let mut min_sd: Option<u16> = None;
+        for a in self.called_alleles() {
+            let sd = a.span_reads?;
+            min_sd = Some(min_sd.map_or(sd, |prev| prev.min(sd)));
         }
+        min_sd
+    }
+
+    /// Whether all called alleles satisfy `min_sd` (always true when `min_sd == 0`).
+    #[must_use]
+    pub fn meets_span_reads(&self, min_sd: u16) -> bool {
+        min_sd == 0 || self.min_span_reads().is_some_and(|sd| sd >= min_sd)
+    }
+
+    /// Canonical [`AllelePayload::RepeatDiplotype`] representation for `motif_idx`.
+    #[must_use]
+    pub fn as_repeat_diplotype(&self, trid: &str, motif_idx: usize) -> AllelePayload {
+        let counts = self
+            .called_alleles()
+            .map(|a| u16::try_from(a.units_for(motif_idx)).unwrap_or(u16::MAX))
+            .collect();
         AllelePayload::RepeatDiplotype {
             repeat_unit_counts: counts,
             star_allele_tag: Some(trid.to_owned()),
@@ -137,32 +147,40 @@ impl TrSampleCall {
 /// One tandem-repeat locus with all ingested cohort sample calls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrLocusRecord {
-    /// Tandem repeat locus identifier (`INFO/TRID` or `contig:start-end`).
     pub trid: String,
-    /// Contig name (e.g., `chrX`, `chr4`).
     pub contig: String,
-    /// Contig identifier.
     pub contig_id: ContigId,
-    /// Inclusive 0-based start coordinate.
     pub start_0based: u32,
-    /// Exclusive 0-based end coordinate.
     pub end_0based_excl: u32,
-    /// Repeat motif sequences (`INFO/MOTIFS` or `INFO/RU`).
     pub motifs: Vec<String>,
-    /// Optional pathogenic threshold in repeat units.
     pub pathogenic_units: Option<u32>,
-    /// Per-sample calls sorted by `sample_name`.
+    /// Per-sample calls sorted by `subject_id`.
     pub calls: Vec<TrSampleCall>,
 }
 
 impl TrLocusRecord {
-    /// Primary repeat motif (or `"N"` if unspecified).
+    /// Clinical threshold and target motif index for this locus, if recognized.
     #[must_use]
-    pub fn primary_motif(&self) -> &str {
-        self.motifs.first().map_or("N", String::as_str)
+    pub fn clinical_threshold(&self) -> Option<(ClinicalRepeatThreshold, usize)> {
+        match_clinical_threshold(&self.trid, &self.motifs)
     }
 
-    /// Primary motif length in base pairs (at least `1`).
+    /// Target motif index (pathogenic motif when recognized, else primary motif `0`).
+    #[must_use]
+    pub fn target_motif_idx(&self) -> usize {
+        self.clinical_threshold().map_or(0, |(_, idx)| idx)
+    }
+
+    /// Primary or target pathogenic repeat motif.
+    #[must_use]
+    pub fn primary_motif(&self) -> &str {
+        self.motifs
+            .get(self.target_motif_idx())
+            .or_else(|| self.motifs.first())
+            .map_or("N", String::as_str)
+    }
+
+    /// Target motif length in base pairs (at least `1`).
     #[must_use]
     pub fn primary_motif_bp(&self) -> u32 {
         u32::try_from(self.primary_motif().len().max(1)).unwrap_or(1)
@@ -179,18 +197,77 @@ impl TrLocusRecord {
         }
     }
 
+    /// Classifies `call` against this locus's motif-specific threshold and inheritance mode.
+    #[must_use]
+    pub fn classify_call(&self, call: &TrSampleCall) -> TrClinicalClass {
+        let Some((thresh, motif_idx)) = self.clinical_threshold() else {
+            return if self
+                .pathogenic_units
+                .is_some_and(|t| call.max_units_for(0) >= t)
+            {
+                TrClinicalClass::Pathogenic
+            } else {
+                TrClinicalClass::Benign
+            };
+        };
+        let counts: Vec<u32> = call
+            .called_alleles()
+            .map(|a| a.units_for(motif_idx))
+            .collect();
+        if counts.is_empty() {
+            return TrClinicalClass::Benign;
+        }
+        let expanded = counts
+            .iter()
+            .filter(|&&c| c >= thresh.pathogenic_units)
+            .count();
+        let has_pre = thresh
+            .premutation_units
+            .is_some_and(|p| counts.iter().any(|&c| c >= p));
+        match thresh.inheritance {
+            RepeatInheritance::Recessive => {
+                if expanded >= 2 {
+                    TrClinicalClass::Pathogenic
+                } else if expanded == 1 {
+                    TrClinicalClass::Carrier
+                } else if has_pre {
+                    TrClinicalClass::Premutation
+                } else {
+                    TrClinicalClass::Benign
+                }
+            }
+            RepeatInheritance::Dominant | RepeatInheritance::XLinked => {
+                if expanded >= 1 {
+                    TrClinicalClass::Pathogenic
+                } else if has_pre {
+                    TrClinicalClass::Premutation
+                } else {
+                    TrClinicalClass::Benign
+                }
+            }
+        }
+    }
+
     /// Computes cohort-wide allele length & repeat-unit summary statistics at this locus.
     #[must_use]
-    pub fn stats(&self, min_span_reads: u16) -> TrLocusStats {
+    pub fn stats(
+        &self,
+        min_span_reads: u16,
+        live_subjects: Option<&BTreeSet<GlobalSubjectId>>,
+    ) -> TrLocusStats {
         let mut lengths: Vec<u32> = Vec::with_capacity(self.calls.len().saturating_mul(2));
+        let mut n_samples = 0_u32;
         for call in &self.calls {
-            if call.hap1_span_reads >= min_span_reads {
-                lengths.push(call.hap1_bp);
+            if live_subjects.is_some_and(|live| !live.contains(&call.subject_id)) {
+                continue;
             }
-            if let Some(h2) = call.hap2_bp
-                && call.hap2_span_reads.unwrap_or(call.hap1_span_reads) >= min_span_reads
-            {
-                lengths.push(h2);
+            if call.meets_span_reads(min_span_reads) && call.called_alleles().next().is_some() {
+                n_samples = n_samples.saturating_add(1);
+            }
+            for a in call.called_alleles() {
+                if min_span_reads == 0 || a.span_reads.is_some_and(|sd| sd >= min_span_reads) {
+                    lengths.push(a.length_bp);
+                }
             }
         }
         lengths.sort_unstable();
@@ -228,13 +305,6 @@ impl TrLocusRecord {
             .map(|&v| (f64::from(v) - mean_bp).powi(2))
             .sum::<f64>()
             / f64::from(n_alleles);
-        let n_samples = u32::try_from(
-            self.calls
-                .iter()
-                .filter(|c| c.min_span_reads() >= min_span_reads)
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
         TrLocusStats {
             trid: self.trid.clone(),
             contig: self.contig.clone(),
@@ -291,6 +361,8 @@ pub struct TrOutlierQuery {
     pub pathogenic_only: bool,
     pub min_span_reads: u16,
     pub samples: Option<BTreeSet<String>>,
+    /// If set, excludes erased/inactive subjects from both background stats and hits.
+    pub live_subjects: Option<BTreeSet<GlobalSubjectId>>,
 }
 
 /// One tandem-repeat outlier or query hit.
@@ -303,26 +375,26 @@ pub struct TrOutlierHit {
     pub motif: String,
     pub sample_name: String,
     pub subject_id: GlobalSubjectId,
-    pub hap1_bp: u32,
+    pub hap1_bp: Option<u32>,
     pub hap2_bp: Option<u32>,
-    pub hap1_units: u32,
+    pub hap1_units: Option<u32>,
     pub hap2_units: Option<u32>,
     pub max_bp: u32,
     pub max_units: u32,
-    pub min_span_reads: u16,
+    pub min_span_reads: Option<u16>,
     pub hap1_meth: Option<f64>,
     pub hap2_meth: Option<f64>,
     pub z_score: f64,
     pub empirical_percentile: f64,
     pub cohort_median_bp: f64,
     pub cohort_p99_bp: u32,
+    pub clinical_class: TrClinicalClass,
     pub pathogenic_flag: bool,
 }
 
 /// Persistent tandem-repeat catalog storing loci keyed by `TRID`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrCatalog {
-    /// Loci keyed deterministically by `TRID`.
     pub loci: BTreeMap<String, TrLocusRecord>,
 }
 
@@ -351,19 +423,53 @@ impl TrCatalog {
         self.loci.values().map(|locus| locus.calls.len()).sum()
     }
 
-    /// Merges `other` into `self`, replacing calls with matching `sample_name` at existing loci.
+    /// Clears `sample_name` from all calls prior to persisting on disk.
+    pub fn strip_sample_names(&mut self) {
+        for locus in self.loci.values_mut() {
+            for call in &mut locus.calls {
+                call.sample_name.clear();
+            }
+        }
+    }
+
+    /// Populates `sample_name` on all calls using `resolve(subject_id)`.
+    pub fn hydrate_sample_names(&mut self, resolve: impl Fn(GlobalSubjectId) -> Option<String>) {
+        for locus in self.loci.values_mut() {
+            for call in &mut locus.calls {
+                if let Some(name) = resolve(call.subject_id) {
+                    call.sample_name = name;
+                }
+            }
+        }
+    }
+
+    /// Retains only calls belonging to subjects in `keep`, dropping empty loci.
+    pub fn retain_subjects(&mut self, keep: &BTreeSet<GlobalSubjectId>) -> bool {
+        let mut changed = false;
+        self.loci.retain(|_, locus| {
+            let before = locus.calls.len();
+            locus.calls.retain(|c| keep.contains(&c.subject_id));
+            if locus.calls.len() != before {
+                changed = true;
+            }
+            !locus.calls.is_empty()
+        });
+        changed
+    }
+
+    /// Merges `other` into `self`, replacing calls with matching `subject_id` at existing loci.
     pub fn merge(&mut self, other: Self) {
         for (trid, incoming) in other.loci {
             if let Some(existing) = self.loci.get_mut(&trid) {
-                let mut by_sample: BTreeMap<String, TrSampleCall> = existing
+                let mut by_sub: BTreeMap<GlobalSubjectId, TrSampleCall> = existing
                     .calls
                     .drain(..)
-                    .map(|c| (c.sample_name.clone(), c))
+                    .map(|c| (c.subject_id, c))
                     .collect();
                 for call in incoming.calls {
-                    by_sample.insert(call.sample_name.clone(), call);
+                    by_sub.insert(call.subject_id, call);
                 }
-                existing.calls = by_sample.into_values().collect();
+                existing.calls = by_sub.into_values().collect();
                 if existing.pathogenic_units.is_none() {
                     existing.pathogenic_units = incoming.pathogenic_units;
                 }
@@ -373,8 +479,12 @@ impl TrCatalog {
         }
     }
 
-    /// Queries cohort repeat outliers matching `query`, sorted by pathogenic flag then Z-score.
+    /// Queries cohort repeat outliers matching `query`, sorted by clinical class then Z-score.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "locus filtering + leave-one-out Z-score + motif/inheritance classification"
+    )]
     pub fn query_outliers(&self, query: &TrOutlierQuery) -> Vec<TrOutlierHit> {
         let mut hits = Vec::new();
         for locus in self.loci.values() {
@@ -389,26 +499,36 @@ impl TrCatalog {
             {
                 continue;
             }
-            let stats = locus.stats(query.min_span_reads);
-            let mut all_alleles: Vec<u32> = Vec::with_capacity(locus.calls.len().saturating_mul(2));
+            let stats = locus.stats(query.min_span_reads, query.live_subjects.as_ref());
+            let motif_idx = locus.target_motif_idx();
+            let mut all_alleles: Vec<(GlobalSubjectId, u32)> =
+                Vec::with_capacity(locus.calls.len().saturating_mul(2));
             for c in &locus.calls {
-                if c.hap1_span_reads >= query.min_span_reads {
-                    all_alleles.push(c.hap1_bp);
-                }
-                if let Some(h2) = c.hap2_bp
-                    && c.hap2_span_reads.unwrap_or(c.hap1_span_reads) >= query.min_span_reads
+                if query
+                    .live_subjects
+                    .as_ref()
+                    .is_some_and(|live| !live.contains(&c.subject_id))
                 {
-                    all_alleles.push(h2);
+                    continue;
+                }
+                for a in c.called_alleles() {
+                    if query.min_span_reads == 0
+                        || a.span_reads.is_some_and(|sd| sd >= query.min_span_reads)
+                    {
+                        all_alleles.push((c.subject_id, a.length_bp));
+                    }
                 }
             }
-            all_alleles.sort_unstable();
-            let scale = robust_scale(
-                stats.mad_bp,
-                stats.std_bp,
-                f64::from(locus.primary_motif_bp()),
-            );
+            let mut sorted_bps: Vec<u32> = all_alleles.iter().map(|&(_, bp)| bp).collect();
+            sorted_bps.sort_unstable();
+            let motif_floor = f64::from(locus.primary_motif_bp()).max(1.0);
             for call in &locus.calls {
-                if call.min_span_reads() < query.min_span_reads
+                if query
+                    .live_subjects
+                    .as_ref()
+                    .is_some_and(|live| !live.contains(&call.subject_id))
+                    || !call.meets_span_reads(query.min_span_reads)
+                    || call.called_alleles().next().is_none()
                     || query
                         .samples
                         .as_ref()
@@ -416,18 +536,19 @@ impl TrCatalog {
                 {
                     continue;
                 }
+                let scale =
+                    robust_scale_loo(stats.mad_bp, &all_alleles, call.subject_id, motif_floor);
                 let max_bp = call.max_bp();
-                let max_units = call.max_units();
+                let max_units = call.max_units_for(motif_idx);
                 let z_score = (f64::from(max_bp) - stats.median_bp) / scale;
-                let rank = all_alleles.partition_point(|&v| v <= max_bp);
-                let empirical_percentile = if all_alleles.is_empty() {
+                let rank = sorted_bps.partition_point(|&v| v <= max_bp);
+                let empirical_percentile = if sorted_bps.is_empty() {
                     0.0
                 } else {
-                    u32_to_f64_len(rank) / u32_to_f64_len(all_alleles.len())
+                    u32_to_f64_len(rank) / u32_to_f64_len(sorted_bps.len())
                 };
-                let pathogenic_flag = locus
-                    .pathogenic_units
-                    .is_some_and(|thresh| max_units >= thresh);
+                let clinical_class = locus.classify_call(call);
+                let pathogenic_flag = clinical_class == TrClinicalClass::Pathogenic;
                 if query.min_repeat_units.is_some_and(|m| max_units < m)
                     || query.min_repeat_bp.is_some_and(|m| max_bp < m)
                     || query.min_z_score.is_some_and(|z| z_score < z)
@@ -446,26 +567,33 @@ impl TrCatalog {
                     motif: locus.primary_motif().to_owned(),
                     sample_name: call.sample_name.clone(),
                     subject_id: call.subject_id,
-                    hap1_bp: call.hap1_bp,
-                    hap2_bp: call.hap2_bp,
-                    hap1_units: call.hap1_units,
-                    hap2_units: call.hap2_units,
+                    hap1_bp: call.hap1().map(|a| a.length_bp),
+                    hap2_bp: call.hap2().map(|a| a.length_bp),
+                    hap1_units: call.hap1().map(|a| a.units_for(motif_idx)),
+                    hap2_units: call.hap2().map(|a| a.units_for(motif_idx)),
                     max_bp,
                     max_units,
                     min_span_reads: call.min_span_reads(),
-                    hap1_meth: call.hap1_meth_bps.map(|b| f64::from(b) / 10_000.0),
-                    hap2_meth: call.hap2_meth_bps.map(|b| f64::from(b) / 10_000.0),
+                    hap1_meth: call
+                        .hap1()
+                        .and_then(|a| a.meth_bps)
+                        .map(|b| f64::from(b) / 10_000.0),
+                    hap2_meth: call
+                        .hap2()
+                        .and_then(|a| a.meth_bps)
+                        .map(|b| f64::from(b) / 10_000.0),
                     z_score,
                     empirical_percentile,
                     cohort_median_bp: stats.median_bp,
                     cohort_p99_bp: stats.p99_bp,
+                    clinical_class,
                     pathogenic_flag,
                 });
             }
         }
         hits.sort_by(|a, b| {
-            b.pathogenic_flag
-                .cmp(&a.pathogenic_flag)
+            b.clinical_class
+                .cmp(&a.clinical_class)
                 .then_with(|| b.z_score.total_cmp(&a.z_score))
                 .then_with(|| b.max_units.cmp(&a.max_units))
                 .then_with(|| a.trid.cmp(&b.trid))
@@ -474,73 +602,18 @@ impl TrCatalog {
         hits
     }
 
-    /// Computes summary statistics for every locus (optionally filtered to `trid`).
+    /// Computes summary statistics for every locus (optionally filtered to `trid` and `live_subjects`).
     #[must_use]
-    pub fn locus_stats(&self, trid: Option<&str>, min_span_reads: u16) -> Vec<TrLocusStats> {
+    pub fn locus_stats(
+        &self,
+        trid: Option<&str>,
+        min_span_reads: u16,
+        live_subjects: Option<&BTreeSet<GlobalSubjectId>>,
+    ) -> Vec<TrLocusStats> {
         self.loci
             .values()
             .filter(|l| trid.is_none_or(|wanted| wanted == l.trid))
-            .map(|l| l.stats(min_span_reads))
+            .map(|l| l.stats(min_span_reads, live_subjects))
             .collect()
     }
-}
-
-fn robust_scale(mad_bp: f64, std_bp: f64, motif_bp: f64) -> f64 {
-    let mad_sigma = MAD_TO_SIGMA * mad_bp;
-    if mad_sigma > 1e-6 {
-        mad_sigma
-    } else if std_bp > 1e-6 {
-        std_bp
-    } else {
-        motif_bp.max(1.0)
-    }
-}
-
-fn sorted_median(sorted: &[u32]) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return 0.0;
-    }
-    let mid = n / 2;
-    if n.is_multiple_of(2) {
-        let a = sorted.get(mid.saturating_sub(1)).copied().unwrap_or(0);
-        let b = sorted.get(mid).copied().unwrap_or(0);
-        f64::midpoint(f64::from(a), f64::from(b))
-    } else {
-        f64::from(sorted.get(mid).copied().unwrap_or(0))
-    }
-}
-
-fn sorted_median_f64(sorted: &[f64]) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return 0.0;
-    }
-    let mid = n / 2;
-    if n.is_multiple_of(2) {
-        let a = sorted.get(mid.saturating_sub(1)).copied().unwrap_or(0.0);
-        let b = sorted.get(mid).copied().unwrap_or(0.0);
-        f64::midpoint(a, b)
-    } else {
-        sorted.get(mid).copied().unwrap_or(0.0)
-    }
-}
-
-fn sorted_quantile(sorted: &[u32], q: f64) -> u32 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let max_idx = sorted.len().saturating_sub(1);
-    let pos = (u32_to_f64_len(max_idx) * q.clamp(0.0, 1.0)).round();
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped within 0..=sorted.len()-1"
-    )]
-    let idx = (pos as usize).min(max_idx);
-    sorted.get(idx).copied().unwrap_or(0)
-}
-
-fn u32_to_f64_len(n: usize) -> f64 {
-    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }

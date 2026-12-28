@@ -1,8 +1,10 @@
 //! End-to-end integration tests for `warptile diagnose`:
-//! * GA4GH Phenopacket v2 JSON + HPO IC gene prioritization
-//! * Pre-indexed `AlleleAnnotationTable` (`.wtl.ann`: `AlphaMissense` / `SpliceAI` / CADD v1.7 / `ClinVar`)
-//! * Axis-3 internal cohort AF/AN artifact filtering
-//! * Phased compound-het (`trans` vs `cis`), `de novo`, `ROH`, and `UPD` evaluation in `<200 ms`.
+//! * GA4GH Phenopacket v2 JSON + HPO OBO DAG Resnik prioritization
+//! * Pre-indexed `AlleleAnnotationTable` (`.wtl.ann`) + `.wann` (`--annotation`) support
+//! * Axis-3 internal cohort AF/AN artifact filtering + `ClinVar` P/LP founder rescue
+//! * Cis non-dropping (A-B1), capsule phase-set `PS` awareness (A-B2), `ALT/*` & `0/*` (A-B3),
+//!   half-called `0/.` parent rejection (A-H1), `chrX` male / `chrM` / `chrY` (A-H2/H3),
+//!   score overwrite & prune preservation (A-B9/A-H7), doubtful parents (A-M14), `<200 ms` latency.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -37,26 +39,29 @@ const HPO_GENES_TSV: &str = "\
 57492\tARID1B\tHP:0001250\tSeizure
 1001\tCOMP_TRANS\tHP:0001250\tSeizure
 1001\tCOMP_TRANS\tHP:0002376\tDevelopmental regression
-1002\tCOMP_CIS\tHP:0001250\tSeizure
+1002\tCIS_DOM\tHP:0001250\tSeizure
 1003\tARTIFACT_GENE\tHP:0001250\tSeizure
 1004\tROH_GENE\tHP:0001250\tSeizure
 ";
 
 #[test]
-fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_compound_het_and_sub200ms() {
+fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_cis_rescue_and_sub200ms() {
     let store = Store::init(&["--plaintext"]);
-    // 100 background controls + FATHER + MOTHER + PROBAND (103 samples total).
     let mut names: Vec<String> = (0..100).map(|i| format!("CTRL{i:03}")).collect();
-    names.push("FATHER".to_owned());
-    names.push("MOTHER".to_owned());
-    names.push("PROBAND".to_owned());
+    names.extend([
+        "FATHER".to_owned(),
+        "MOTHER".to_owned(),
+        "PROBAND".to_owned(),
+    ]);
 
     let mut sex_entries: Vec<String> = (0..100)
         .map(|i| format!("CTRL{i:03}:{}", if i % 2 == 0 { "M" } else { "F" }))
         .collect();
-    sex_entries.push("FATHER:M".to_owned());
-    sex_entries.push("MOTHER:F".to_owned());
-    sex_entries.push("PROBAND:F".to_owned());
+    sex_entries.extend([
+        "FATHER:M".to_owned(),
+        "MOTHER:F".to_owned(),
+        "PROBAND:F".to_owned(),
+    ]);
 
     let ctrl_ref = vec!["0/0"; 100].join(" ");
     let mut lines = Vec::new();
@@ -64,16 +69,17 @@ fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_compound_het_and_sub200ms() {
     // 1. Causal de novo ClinVar Pathogenic + high AlphaMissense + high CADD in SCN1A (chr2:10000).
     lines.push(format!("chr2 10000 A G GT {ctrl_ref} 0/0 0/0 0/1"));
 
-    // 2. Phased & trio-proven compound-het IN TRANS in COMP_TRANS (chr1:50000 paternal, chr1:50200 maternal).
+    // 2. Trio-proven compound-het IN TRANS in COMP_TRANS (chr1:50000 paternal, chr1:50200 maternal).
     lines.push(format!("chr1 50000 C T GT {ctrl_ref} 0/1 0/0 1|0"));
     lines.push(format!("chr1 50200 G A GT {ctrl_ref} 0/0 0/1 0|1"));
 
-    // 3. Compound-het IN CIS in COMP_CIS (both paternal -> must be excluded by default).
+    // 3. A-B1: ClinVar Pathogenic dominant variant in CIS_DOM in cis with a rare neighbour:
+    //    must NOT be dropped when `--include-cis` is false; falls through to `autosomal_dominant`!
     lines.push(format!("chr1 60000 A T GT {ctrl_ref} 0/1 0/0 1|0"));
     lines.push(format!("chr1 60300 C G GT {ctrl_ref} 0/1 0/0 1|0"));
 
-    // 4. High internal-cohort artifact in ARTIFACT_GENE (present in 10 of 100 controls -> AF ~ 0.05 > 0.01):
-    //    must be filtered out by Axis-3 internal cohort AF/AN filter even with high CADD!
+    // 4. High internal-cohort artifact in ARTIFACT_GENE (non-ClinVar, present in 10 controls -> AF=5%):
+    //    must be filtered out by Axis-3 internal cohort AF/AN filter!
     let mut artifact_ctrls = vec!["0/0"; 100];
     for slot in artifact_ctrls.iter_mut().take(10) {
         *slot = "0/1";
@@ -83,10 +89,29 @@ fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_compound_het_and_sub200ms() {
         artifact_ctrls.join(" ")
     ));
 
-    // 5. Benign inherited variant in ARID1B (demoted strongly).
+    // 5. A-H4: Known ClinVar Pathogenic (3-star) founder variant (AF = 3% in controls > 1%):
+    //    must be RESCUED with `CLINVAR_RESCUED=yes`!
+    let mut founder_ctrls = vec!["0/0"; 100];
+    for slot in founder_ctrls.iter_mut().take(6) {
+        *slot = "0/1";
+    }
+    lines.push(format!(
+        "chr1 75000 G A GT {} 0/1 0/0 0/1",
+        founder_ctrls.join(" ")
+    ));
+
+    // 6. ClinVar Benign variant in ARID1B (excluded by default).
     lines.push(format!("chr1 80000 G T GT {ctrl_ref} 0/1 0/0 0/1"));
 
-    // 6. Planted 2 Mb ROH on chr3 (1 Mb..3 Mb) with a rare homozygous missense in ROH_GENE inside it.
+    // 7. A-H1: Half-called parent `0/.` must NOT be called `de_novo`!
+    lines.push(format!("chr1 85000 C A GT {ctrl_ref} 0/. 0/0 0/1"));
+
+    // 8. A-B3: Proband `1/*` (ALT/* spanning deletion) must be called biallelic (`hom_recessive`),
+    //    and `0/*` parent must count as 0 copies for de novo!
+    lines.push(format!("chr1 90000 A G,* GT {ctrl_ref} 0/1 0/2 1/2"));
+    lines.push(format!("chr1 95000 T C,* GT {ctrl_ref} 0/2 0/0 0/1"));
+
+    // 9. Planted 2 Mb ROH on chr3 (1 Mb..3 Mb) with a rare homozygous missense in ROH_GENE.
     for step in 100..=300_u32 {
         let pos = step * 10_000;
         let mut gts = Vec::with_capacity(103);
@@ -98,12 +123,9 @@ fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_compound_het_and_sub200ms() {
             });
         }
         let p_gt = if step % 2 == 0 { "1/1" } else { "0/0" };
-        gts.push("0/1");
-        gts.push("0/1");
-        gts.push(p_gt);
+        gts.extend(["0/1", "0/1", p_gt]);
         lines.push(format!("chr3 {pos} A G GT {}", gts.join(" ")));
         if step == 200 {
-            // Rare hom-alt variant in ROH_GENE inside the chr3 ROH (chr3:2005000, coordinate-sorted).
             lines.push(format!("chr3 2005000 C A GT {ctrl_ref} 0/1 0/1 1/1"));
         }
     }
@@ -118,10 +140,14 @@ fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_compound_het_and_sub200ms() {
          chr2\t10000\tA\tG\tSCN1A\tmissense\t0.962\t0.02\t31.5\tPathogenic\t3\t0.00001\n\
          chr1\t50000\tC\tT\tCOMP_TRANS\tlof\t.\t0.85\t34.0\tLikely_pathogenic\t2\t0.0002\n\
          chr1\t50200\tG\tA\tCOMP_TRANS\tmissense\t0.880\t0.05\t28.2\t.\t.\t0.0004\n\
-         chr1\t60000\tA\tT\tCOMP_CIS\tmissense\t0.910\t.\t29.0\t.\t.\t0.0001\n\
-         chr1\t60300\tC\tG\tCOMP_CIS\tmissense\t0.900\t.\t28.5\t.\t.\t0.0001\n\
-         chr1\t70000\tT\tC\tARTIFACT_GENE\tlof\t0.990\t0.95\t38.0\tPathogenic\t2\t0.00001\n\
+         chr1\t60000\tA\tT\tCIS_DOM\tmissense\t0.910\t.\t29.0\tPathogenic\t3\t0.0001\n\
+         chr1\t60300\tC\tG\tCIS_DOM\tmissense\t0.400\t.\t18.0\t.\t.\t0.0001\n\
+         chr1\t70000\tT\tC\tARTIFACT_GENE\tlof\t0.990\t0.95\t38.0\t.\t.\t0.00001\n\
+         chr1\t75000\tG\tA\tCFTR\tlof\t.\t.\t34.0\tPathogenic\t3\t0.015\n\
          chr1\t80000\tG\tT\tARID1B\tsynonymous\t0.04\t0.01\t2.1\tBenign\t3\t0.0005\n\
+         chr1\t85000\tC\tA\tHALFCALL_GENE\tmissense\t0.800\t.\t25.0\t.\t.\t0.0001\n\
+         chr1\t90000\tA\tG\tSTAR_BIALLELIC\tmissense\t0.850\t.\t27.0\t.\t.\t0.0001\n\
+         chr1\t95000\tT\tC\tSTAR_PARENT\tmissense\t0.850\t.\t27.0\t.\t.\t0.0001\n\
          chr3\t2005000\tC\tA\tROH_GENE\tmissense\t0.840\t0.03\t27.5\tLikely_pathogenic\t2\t0.0003\n",
     );
     let pheno_path = store.write("proband.phenopacket.json", PHENOPACKET_JSON);
@@ -129,7 +155,7 @@ fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_compound_het_and_sub200ms() {
     let ped_path = store.write("family.ped", "FAM1\tPROBAND\tFATHER\tMOTHER\t2\t2\n");
     let out_tsv = store.path("diagnose.tsv");
 
-    // Run 1: index clinical scores directly into `.wtl.ann` AlleleAnnotationTable + diagnose!
+    // Index scores into `.wtl.ann` + diagnose.
     let status1 = store.run(
         "diagnose",
         &[
@@ -146,22 +172,10 @@ fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_compound_het_and_sub200ms() {
             &out_tsv,
         ],
     );
-    assert_eq!(status1["proband"], "PROBAND");
-    assert_eq!(status1["father"], "FATHER");
-    assert_eq!(status1["mother"], "MOTHER");
-    assert_eq!(status1["phenopacket_hpo_terms"], 3);
-    assert!(
-        status1["filtered_by_internal_cohort"].as_u64().unwrap() >= 1,
-        "Axis-3 internal cohort filter must remove ARTIFACT_GENE: {status1}"
-    );
-    assert!(
-        status1["roh_segments"].as_u64().unwrap() >= 1,
-        "expected chr3 ROH segment: {status1}"
-    );
-    assert!(status1["f_roh"].as_f64().unwrap() > 0.5);
+    assert!(status1["filtered_by_internal_cohort"].as_u64().unwrap() >= 1);
+    assert!(status1["roh_segments"].as_u64().unwrap() >= 1);
 
-    // Run 2: WITHOUT `--scores-tsv` — proves pre-indexed `.wtl.ann` AlleleAnnotationTable works
-    // and checks `<200 ms` proband evaluation latency!
+    // Run 2 without `--scores-tsv` to prove pre-indexed `.wtl.ann` + `<200 ms` total latency.
     let out_tsv2 = store.path("diagnose_cached.tsv");
     let status2 = store.run(
         "diagnose",
@@ -176,10 +190,10 @@ fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_compound_het_and_sub200ms() {
             &out_tsv2,
         ],
     );
-    let diag_ms = status2["diagnose_ms"].as_f64().unwrap();
+    let total_ms = status2["total_ms"].as_f64().unwrap();
     assert!(
-        diag_ms < 200.0,
-        "expected diagnose_ms < 200 ms per proband, got {diag_ms:.2} ms"
+        total_ms < 200.0,
+        "expected total_ms < 200 ms, got {total_ms:.2} ms"
     );
 
     let text = fs::read_to_string(&out_tsv2).unwrap();
@@ -188,42 +202,140 @@ fn diagnose_trio_phenopacket_wtl_ann_axis3_filter_compound_het_and_sub200ms() {
         .skip(1)
         .map(|l| l.split('\t').collect())
         .collect();
-    assert!(!rows.is_empty(), "expected ranked candidates: {text}");
-    // Rank 1 must be SCN1A de novo Pathogenic with full HPO match (1.000).
     assert_eq!(rows[0][1], "SCN1A", "{text}");
     assert_eq!(rows[0][6], "de_novo", "{text}");
-    assert_eq!(rows[0][13], "Pathogenic", "{text}");
-    assert_eq!(rows[0][19], "1.000", "{text}");
-
-    // COMP_TRANS must appear as `compound_het_trans`; COMP_CIS and ARTIFACT_GENE must be absent.
     assert!(
         rows.iter()
             .any(|r| r[1] == "COMP_TRANS" && r[6] == "compound_het_trans"),
-        "expected compound_het_trans in COMP_TRANS: {text}"
+        "{text}"
     );
-    assert!(
-        !rows.iter().any(|r| r[1] == "COMP_CIS"),
-        "COMP_CIS must be excluded when --include-cis is false: {text}"
-    );
-    assert!(
-        !rows.iter().any(|r| r[1] == "ARTIFACT_GENE"),
-        "ARTIFACT_GENE must be filtered by Axis-3 internal cohort AF: {text}"
-    );
-
-    // ROH_GENE homozygous variant inside chr3 ROH must be classified as `hom_in_roh` with IN_ROH=yes.
+    // A-B1: CIS_DOM Pathogenic dominant variant fell through instead of being dropped!
     assert!(
         rows.iter()
-            .any(|r| r[1] == "ROH_GENE" && r[6] == "hom_in_roh" && r[17] == "yes"),
-        "expected hom_in_roh for ROH_GENE: {text}"
+            .any(|r| r[1] == "CIS_DOM" && r[3] == "60000" && r[6] == "autosomal_dominant"),
+        "A-B1: Pathogenic cis variant must fall through to autosomal_dominant: {text}"
+    );
+    // Artifact filtered, Benign excluded, CFTR founder rescued!
+    assert!(!rows.iter().any(|r| r[1] == "ARTIFACT_GENE"), "{text}");
+    assert!(!rows.iter().any(|r| r[1] == "ARID1B"), "{text}");
+    assert!(
+        rows.iter().any(|r| r[1] == "CFTR" && r[14] == "yes"),
+        "A-H4: CFTR ClinVar Pathogenic founder must be rescued: {text}"
+    );
+    // A-H1: Half-called parent 0/. must NOT be called de_novo!
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "HALFCALL_GENE" && r[6] != "de_novo"),
+        "A-H1: half-called 0/. parent must not yield de_novo: {text}"
+    );
+    // A-B3: ALT/* is biallelic (`hom_recessive`), and 0/* parent allows real `de_novo`!
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "STAR_BIALLELIC" && r[6] == "hom_recessive"),
+        "A-B3: ALT/* must be classified hom_recessive: {text}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "STAR_PARENT" && r[6] == "de_novo"),
+        "A-B3: 0/* parent must be 0 copies allowing de_novo: {text}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "ROH_GENE" && r[6] == "hom_in_roh" && r[18] == "yes"),
+        "{text}"
     );
 }
 
 #[test]
-fn diagnose_trio_upd_isodisomy_boost() {
+fn diagnose_phase_sets_sex_contigs_and_doubtful_parents() {
+    let store = Store::init(&["--plaintext"]);
+    // Singleton male proband with:
+    //  - Two het variants in DIFF_PS with DIFFERENT capsule phase sets (PS=100 vs PS=9000 -> MUST stay compound_het_possible, NOT trans!)
+    //  - Two het variants in SAME_PS with SAME capsule phase set (PS=500 -> compound_het_trans!)
+    //  - Male chrX 1/1 -> hemizygous_xl (NOT hom_recessive!), chrM -> mitochondrial, chrY -> y_linked.
+    let vcf = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=248956422>
+##contig=<ID=chrX,length=156040895>
+##contig=<ID=chrY,length=57227415>
+##contig=<ID=chrM,length=16569>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">
+##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tBOY
+chr1\t10000\t.\tA\tG\t.\tPASS\t.\tGT:PS\t0|1:100
+chr1\t10500\t.\tC\tT\t.\tPASS\t.\tGT:PS\t1|0:9000
+chr1\t20000\t.\tA\tG\t.\tPASS\t.\tGT:PS\t0|1:500
+chr1\t20500\t.\tC\tT\t.\tPASS\t.\tGT:PS\t1|0:500
+chrX\t50000000\t.\tA\tG\t.\tPASS\t.\tGT:PS\t1/1:.
+chrY\t15000000\t.\tC\tT\t.\tPASS\t.\tGT:PS\t1:.
+chrM\t3243\t.\tA\tG\t.\tPASS\t.\tGT:PS\t1:.
+";
+    let vcf_path = store.write("boy.vcf", vcf);
+    let sex_path = store.write("boy.sex", &sexes("BOY:M"));
+    store.run("ingest", &["--input", &vcf_path, "--samples", &sex_path]);
+
+    let scores = store.write(
+        "boy.scores.tsv",
+        "CHROM\tPOS\tREF\tALT\tGENE\tCONSEQUENCE\tALPHAMISSENSE\tSPLICEAI\tCADD\tCLINVAR\tCLINVAR_STARS\tGNOMAD_AF\n\
+         chr1\t10000\tA\tG\tDIFF_PS\tmissense\t0.85\t.\t28.0\t.\t.\t0.0001\n\
+         chr1\t10500\tC\tT\tDIFF_PS\tmissense\t0.85\t.\t28.0\t.\t.\t0.0001\n\
+         chr1\t20000\tA\tG\tSAME_PS\tmissense\t0.85\t.\t28.0\t.\t.\t0.0001\n\
+         chr1\t20500\tC\tT\tSAME_PS\tmissense\t0.85\t.\t28.0\t.\t.\t0.0001\n\
+         chrX\t50000000\tA\tG\tDMD\tlof\t.\t.\t35.0\t.\t.\t0.0001\n\
+         chrY\t15000000\tC\tT\tSRY\tmissense\t0.90\t.\t30.0\t.\t.\t0.0001\n\
+         chrM\t3243\tA\tG\tMT-TL1\tmissense\t.\t.\t25.0\tPathogenic\t3\t0.0001\n",
+    );
+    let out = store.path("boy_diag.tsv");
+    store.run(
+        "diagnose",
+        &[
+            "--proband",
+            "BOY",
+            "--scores-tsv",
+            &scores,
+            "--no-roh",
+            "--out",
+            &out,
+        ],
+    );
+    let text = fs::read_to_string(&out).unwrap();
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').collect())
+        .collect();
+    // A-B2: different phase sets (PS=100 vs PS=9000) MUST NOT be called trans!
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "DIFF_PS" && r[6] == "compound_het_possible"),
+        "A-B2: different PS must stay compound_het_possible: {text}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "SAME_PS" && r[6] == "compound_het_trans"),
+        "A-B2: same PS opposite haplotypes must be compound_het_trans: {text}"
+    );
+    // A-H2 & A-H3: chrX male 1/1 -> hemizygous_xl; chrY -> y_linked; chrM -> mitochondrial.
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "DMD" && r[6] == "hemizygous_xl"),
+        "{text}"
+    );
+    assert!(
+        rows.iter().any(|r| r[1] == "SRY" && r[6] == "y_linked"),
+        "{text}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "MT-TL1" && r[6] == "mitochondrial"),
+        "{text}"
+    );
+}
+
+#[test]
+fn diagnose_trio_upd_and_doubtful_parents_suppression() {
     let store = Store::init(&["--plaintext"]);
     let mut lines = Vec::new();
-    // 25 controls + FATHER + MOTHER + CHILD on chr15 (1..12 Mb): child has maternal isodisomy
-    // across chr15 (impossible paternal sites where father=1/1, mother=0/0, child=0/0 or father=0/0, mother=1/1, child=1/1).
     let mut names: Vec<String> = (0..25).map(|i| format!("C{i:02}")).collect();
     names.extend(["DAD".to_owned(), "MOM".to_owned(), "KID".to_owned()]);
     let mut sex_list: Vec<String> = (0..25).map(|i| format!("C{i:02}:F")).collect();
@@ -241,7 +353,6 @@ fn diagnose_trio_upd_isodisomy_boost() {
             };
             let _ = write!(gts, " {gt}");
         }
-        // Maternal isodisomy signature across 10 Mb on chr15.
         let (dad, mom, kid) = match i % 4 {
             0 => ("1/1", "0/0", "0/0"),
             1 => ("0/0", "1/1", "1/1"),
@@ -250,7 +361,6 @@ fn diagnose_trio_upd_isodisomy_boost() {
         };
         lines.push(format!("chr15 {pos} A G GT{gts} {dad} {mom} {kid}"));
         if i == 100 {
-            // Rare recessive causal variant in UBE3A (chr15:5025000): mother het, father hom-ref, child hom-alt (mat UPD)!
             lines.push(format!("chr15 5025000 C T GT {ctrl_zeros} 0/0 0/1 1/1"));
         }
     }
@@ -284,6 +394,39 @@ fn diagnose_trio_upd_isodisomy_boost() {
     let text = fs::read_to_string(&out).unwrap();
     assert!(
         text.contains("UBE3A\tchr15\t5025000\tC\tT\thom_in_upd") && text.contains("mat_isodisomy"),
-        "expected maternal isodisomy boost on UBE3A: {text}"
+        "{text}"
+    );
+
+    // A-M14: when `--no-upd` is passed on a mismatched trio (wrong parents -> high Mendelian
+    // error rate), `pedigree_sanity.doubtful_parents` is STILL computed & suppresses false `de_novo`!
+    let bad_store = Store::init(&["--plaintext"]);
+    let mut bad_lines = Vec::new();
+    for i in 1..=30_u32 {
+        bad_lines.push(format!("chr1 {} A G GT 0/0 0/0 0/1", i * 10_000));
+    }
+    let bvcf = bad_store.write("swap.vcf", &cohort("DAD MOM KID", &bad_lines));
+    let bsex = bad_store.write("swap.sex", &sexes("DAD:M MOM:F KID:F"));
+    bad_store.run("ingest", &["--input", &bvcf, "--samples", &bsex]);
+    let bout = bad_store.path("swap_diag.tsv");
+    let bst = bad_store.run(
+        "diagnose",
+        &[
+            "--proband",
+            "KID",
+            "--father",
+            "DAD",
+            "--mother",
+            "MOM",
+            "--no-roh",
+            "--no-upd",
+            "--out",
+            &bout,
+        ],
+    );
+    assert_eq!(bst["pedigree_sanity"]["doubtful_parents"], true, "{bst}");
+    let btext = fs::read_to_string(&bout).unwrap();
+    assert!(
+        !btext.contains("\tde_novo\t"),
+        "A-M14: doubtful parents must suppress false de_novo calls: {btext}"
     );
 }

@@ -1,29 +1,38 @@
 //! `warptile tr`: native `TRGT` / `ExpansionHunter` / `GangSTR` tandem-repeat ingestion,
 //! summary statistics, and cohort outlier queries.
+//!
+//! Sharded per contig under `warptile_meta/tr/<contig_id>.wtr`, written under the store write
+//! lock with `0600` permissions, zero persisted patient names, store-keyring AEAD encryption when
+//! enabled, and full GDPR subject erasure support.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
-use std::io::Read as _;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Args, Subcommand};
 use flate2::read::MultiGzDecoder;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
-use warptile_catalog::{TrCatalog, TrOutlierQuery, parse_trgt_vcf};
-use warptile_core::{ContigId, CoreError, GlobalSubjectId};
+use tempfile::Builder;
+use warptile_capsule::FileEnvelopeKeyring;
+use warptile_catalog::{TrCatalog, TrOutlierQuery, parse_trgt_vcf_reader};
+use warptile_core::{ContigId, CoreError, EnvelopeCryptor as _, GlobalSubjectId};
+use warptile_io::ContigRegistry;
 
 use crate::args::StoreAccessArgs;
 use crate::cmd_analytics::finish;
-use crate::cmd_relatedness::write_file;
+use crate::cmd_relatedness::{name_of, write_file};
 use crate::sample_lookup::SampleLookup;
-use crate::store_lock::atomic_write_bytes;
+use crate::shared_state::{NAMES_SUBJECT, changing};
+use crate::store_lock::sync_dir;
 use crate::store_meta::StoreMeta;
-use crate::store_open::open_store_for_read;
+use crate::store_open::{open_store_for_read, open_store_for_write};
 
-const TR_CATALOG_FILE: &str = "tr_catalog.wtr";
+/// Subdirectory under `warptile_meta/` holding per-contig `.wtr` shards.
+pub(crate) const TR_DIR: &str = "tr";
+const ENC_ENVELOPE_MAGIC: [u8; 8] = *b"WTCE\x01\x00\x00\x00";
 
 /// Arguments for `warptile tr` (tandem-repeat allele length/motif catalog & outlier queries).
 #[derive(Debug, Args)]
@@ -64,7 +73,7 @@ pub struct TrQueryArgs {
     /// Restrict to exact `TRID` locus identifier (e.g., `FMR1_CGG`).
     #[arg(long)]
     pub trid: Option<String>,
-    /// Genomic interval (`chrX:147911000-147913000` or `chrX`).
+    /// Genomic interval (`chrX:147911000-147913000`, `chrX:147912051`, or `chrX`, 1-based inclusive).
     #[arg(long)]
     pub region: Option<String>,
     /// Minimum longest-allele repeat units (`repeat_units >= N`).
@@ -82,7 +91,7 @@ pub struct TrQueryArgs {
     /// Return only calls meeting or exceeding known clinical pathogenic expansion thresholds.
     #[arg(long, default_value_t = false)]
     pub pathogenic_only: bool,
-    /// Minimum spanning read support (`FORMAT/SD`).
+    /// Minimum spanning read support (`FORMAT/SD` or `FORMAT/ADSP`).
     #[arg(long, default_value_t = 0)]
     pub min_sd: u16,
     /// Comma-separated sample names to include.
@@ -102,7 +111,7 @@ pub struct TrStatsArgs {
     /// Restrict to exact `TRID` locus identifier.
     #[arg(long)]
     pub trid: Option<String>,
-    /// Minimum spanning read support (`FORMAT/SD`).
+    /// Minimum spanning read support (`FORMAT/SD` or `FORMAT/ADSP`).
     #[arg(long, default_value_t = 0)]
     pub min_sd: u16,
     /// TSV output file path (or `-` for stdout).
@@ -116,106 +125,289 @@ pub struct TrStatsArgs {
 /// Returns [`CoreError`] on malformed VCF inputs, missing catalog, or I/O errors.
 pub async fn run_tr(args: &TrArgs) -> Result<Value, CoreError> {
     match &args.command {
-        TrCommand::Ingest(a) => run_ingest(a).await,
+        TrCommand::Ingest(a) => Box::pin(run_ingest(a)).await,
         TrCommand::Query(a) => run_query(a).await,
         TrCommand::Stats(a) => run_stats(a).await,
     }
 }
 
-fn tr_catalog_path(meta: &StoreMeta) -> PathBuf {
+pub(crate) fn meta_root(meta: &StoreMeta) -> PathBuf {
     meta.annotations_dir()
         .parent()
         .map_or_else(|| meta.annotations_dir(), Path::to_path_buf)
-        .join(TR_CATALOG_FILE)
 }
 
-fn load_tr_catalog(meta: &StoreMeta) -> Result<TrCatalog, CoreError> {
-    let path = tr_catalog_path(meta);
+fn tr_dir(meta: &StoreMeta) -> PathBuf {
+    meta_root(meta).join(TR_DIR)
+}
+
+fn tr_shard_path(meta: &StoreMeta, contig_id: ContigId) -> PathBuf {
+    tr_dir(meta).join(format!("c{}.wtr", contig_id.0))
+}
+
+/// Writes `bytes` atomically with strict `0600` permissions on Unix.
+pub(crate) fn atomic_write_private_bytes(target: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| CoreError::Storage(format!("create {}: {e}", parent.display())))?;
+    let mut tmp = Builder::new()
+        .prefix(".tmp.")
+        .tempfile_in(parent)
+        .map_err(|e| CoreError::Storage(format!("create temp in {}: {e}", parent.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| CoreError::Storage(format!("chmod 0600 {}: {e}", target.display())))?;
+    }
+    tmp.write_all(bytes)
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|e| CoreError::Storage(format!("write {}: {e}", target.display())))?;
+    tmp.persist(target)
+        .map_err(|e| CoreError::Storage(format!("persist {}: {}", target.display(), e.error)))?;
+    sync_dir(parent)
+}
+
+/// Seals `plain` with the store keyring when `keyring` is present; writes raw plaintext otherwise.
+pub(crate) fn seal_sidecar(
+    plain: &[u8],
+    aad: &[u8],
+    keyring: Option<&FileEnvelopeKeyring>,
+) -> Result<Vec<u8>, CoreError> {
+    let Some(kr) = keyring else {
+        return Ok(plain.to_vec());
+    };
+    let ct = kr.encrypt_with_aad(NAMES_SUBJECT, plain, aad)?;
+    let mut out = Vec::with_capacity(ENC_ENVELOPE_MAGIC.len().saturating_add(ct.len()));
+    out.extend_from_slice(&ENC_ENVELOPE_MAGIC);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Opens a sidecar payload written by [`seal_sidecar`]. Fails closed if encrypted without a key.
+pub(crate) fn open_sidecar(
+    stored: &[u8],
+    aad: &[u8],
+    keyring: Option<&FileEnvelopeKeyring>,
+) -> Result<Vec<u8>, CoreError> {
+    if let Some(ct) = stored.strip_prefix(&ENC_ENVELOPE_MAGIC) {
+        let kr = keyring.ok_or_else(|| {
+            CoreError::Storage(
+                "encrypted clinical sidecar cannot be read without the store keyring".to_owned(),
+            )
+        })?;
+        kr.decrypt_with_aad(NAMES_SUBJECT, ct, aad)
+    } else {
+        Ok(stored.to_vec())
+    }
+}
+
+fn shard_aad(dir: &str, file_name: &str) -> Vec<u8> {
+    format!("{dir}/{file_name}").into_bytes()
+}
+
+fn load_tr_shard(
+    path: &Path,
+    keyring: Option<&FileEnvelopeKeyring>,
+) -> Result<TrCatalog, CoreError> {
     if !path.exists() {
         return Ok(TrCatalog::new());
     }
-    let bytes =
-        fs::read(&path).map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
-    TrCatalog::decode(&bytes)
-}
-
-fn save_tr_catalog(meta: &StoreMeta, catalog: &TrCatalog) -> Result<(), CoreError> {
-    let path = tr_catalog_path(meta);
-    let bytes = catalog.encode()?;
-    atomic_write_bytes(&path, &bytes)
-}
-
-/// Reads plain or gzip-compressed UTF-8 text from `path`.
-pub(crate) fn read_text_maybe_gz(path: &Path) -> Result<String, CoreError> {
-    let bytes =
+    let stored =
         fs::read(path).map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut decoder = MultiGzDecoder::new(bytes.as_slice());
-        let mut out = String::new();
-        decoder
-            .read_to_string(&mut out)
-            .map_err(|e| CoreError::Codec(format!("gunzip {}: {e}", path.display())))?;
-        Ok(out)
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let plain = open_sidecar(&stored, &shard_aad(TR_DIR, name), keyring)?;
+    TrCatalog::decode(&plain)
+}
+
+fn save_tr_shard(
+    path: &Path,
+    catalog: &TrCatalog,
+    keyring: Option<&FileEnvelopeKeyring>,
+) -> Result<(), CoreError> {
+    let mut stripped = catalog.clone();
+    stripped.strip_sample_names();
+    let plain = stripped.encode()?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let sealed = seal_sidecar(&plain, &shard_aad(TR_DIR, name), keyring)?;
+    atomic_write_private_bytes(path, &sealed)
+}
+
+fn load_tr_catalog(
+    meta: &StoreMeta,
+    contig_filter: Option<ContigId>,
+    keyring: Option<&FileEnvelopeKeyring>,
+) -> Result<TrCatalog, CoreError> {
+    let mut combined = TrCatalog::new();
+    if let Some(cid) = contig_filter {
+        let path = tr_shard_path(meta, cid);
+        if path.exists() {
+            combined.merge(load_tr_shard(&path, keyring)?);
+        }
+        return Ok(combined);
+    }
+    let dir = tr_dir(meta);
+    if !dir.exists() {
+        return Ok(combined);
+    }
+    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wtr"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        combined.merge(load_tr_shard(&path, keyring)?);
+    }
+    Ok(combined)
+}
+
+/// Removes all erased/non-live subjects from every `.wtr` shard (GDPR erasure hook).
+///
+/// # Errors
+/// Returns storage, decryption, or codec errors.
+pub(crate) fn erase_subjects(
+    meta: &StoreMeta,
+    live: &BTreeSet<GlobalSubjectId>,
+    keyring: Option<&FileEnvelopeKeyring>,
+) -> Result<(), CoreError> {
+    let dir = tr_dir(meta);
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&dir)
+        .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
+    {
+        let path = entry
+            .map_err(|e| CoreError::Storage(format!("tr dir entry: {e}")))?
+            .path();
+        if path.extension().and_then(|e| e.to_str()) != Some("wtr") {
+            continue;
+        }
+        let mut shard = load_tr_shard(&path, keyring)?;
+        if shard.retain_subjects(live) {
+            if shard.is_empty() {
+                fs::remove_file(&path)
+                    .map_err(|e| CoreError::Storage(format!("remove {}: {e}", path.display())))?;
+                sync_dir(&dir)?;
+            } else {
+                save_tr_shard(&path, &shard, keyring)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens a streaming buffered reader for plain or gzip-compressed text files (zero full-file RAM).
+pub(crate) fn open_buf_reader(path: &Path) -> Result<Box<dyn BufRead>, CoreError> {
+    let mut file = File::open(path)
+        .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
+    let mut magic = [0_u8; 2];
+    let n = file
+        .read(&mut magic)
+        .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| CoreError::Storage(format!("seek {}: {e}", path.display())))?;
+    if n == 2 && magic == [0x1f, 0x8b] {
+        Ok(Box::new(BufReader::new(MultiGzDecoder::new(file))))
     } else {
-        String::from_utf8(bytes)
-            .map_err(|e| CoreError::Codec(format!("UTF-8 {}: {e}", path.display())))
+        Ok(Box::new(BufReader::new(file)))
     }
 }
 
 async fn run_ingest(args: &TrIngestArgs) -> Result<Value, CoreError> {
-    let started = Instant::now();
-    let (engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
-    meta.ensure_samples_loaded()?;
-    let live = engine.live_subjects(None)?;
-    let lookup = SampleLookup::new(&meta, &live);
-    let text = read_text_maybe_gz(&args.input)?;
+    Box::pin(changing(&args.access, async {
+        let started = Instant::now();
+        let (engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
+        meta.ensure_samples_loaded()?;
+        let live = engine.live_subjects(None)?;
+        let lookup = SampleLookup::new(&meta, &live);
+        let reader = open_buf_reader(&args.input)?;
 
-    let incoming = parse_trgt_vcf(
-        &text,
-        &|name| {
-            lookup
-                .resolve(name)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| fallback_subject_id(name))
-        },
-        &|chrom| meta.contigs.id_of(chrom).unwrap_or(ContigId(0)),
-    )?;
-    let ingested_loci = incoming.len();
-    let ingested_calls = incoming.total_calls();
-    let mut catalog = load_tr_catalog(&meta)?;
-    catalog.merge(incoming);
-    save_tr_catalog(&meta, &catalog)?;
+        let incoming = parse_trgt_vcf_reader(
+            reader,
+            &|name| {
+                lookup
+                    .resolve(name)
+                    .map_err(CoreError::Codec)?
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "TR sample {name:?} is not registered in the store"
+                        ))
+                    })
+            },
+            &|chrom| {
+                meta.contigs.id_of(chrom).ok_or_else(|| {
+                    CoreError::NotFound(format!("TR contig {chrom:?} is not in the store"))
+                })
+            },
+        )?;
+        let ingested_loci = incoming.len();
+        let ingested_calls = incoming.total_calls();
 
-    Ok(finish(
-        json!({
-            "ingested_loci": ingested_loci,
-            "ingested_calls": ingested_calls,
-            "total_loci": catalog.len(),
-            "total_calls": catalog.total_calls(),
-            "input": args.input.display().to_string(),
-        }),
-        started,
-        engine.range_fetch_stats(),
-    ))
+        let mut by_contig: BTreeMap<ContigId, TrCatalog> = BTreeMap::new();
+        for (trid, locus) in incoming.loci {
+            by_contig
+                .entry(locus.contig_id)
+                .or_default()
+                .loci
+                .insert(trid, locus);
+        }
+        for (cid, part) in by_contig {
+            let path = tr_shard_path(&meta, cid);
+            let mut shard = load_tr_shard(&path, keyring.as_deref())?;
+            shard.merge(part);
+            save_tr_shard(&path, &shard, keyring.as_deref())?;
+        }
+
+        let full = load_tr_catalog(&meta, None, keyring.as_deref())?;
+        Ok(finish(
+            json!({
+                "ingested_loci": ingested_loci,
+                "ingested_calls": ingested_calls,
+                "total_loci": full.len(),
+                "total_calls": full.total_calls(),
+                "encrypted": keyring.is_some(),
+                "input": args.input.display().to_string(),
+            }),
+            started,
+            engine.range_fetch_stats(),
+        ))
+    }))
+    .await
 }
 
 async fn run_query(args: &TrQueryArgs) -> Result<Value, CoreError> {
     let started = Instant::now();
-    let (engine, meta, _keyring) = open_store_for_read(&args.access).await?;
-    let catalog = load_tr_catalog(&meta)?;
-    let (contig, start_0based, end_0based_excl) = match &args.region {
+    let (engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
+    meta.ensure_samples_loaded()?;
+    let live: BTreeSet<GlobalSubjectId> = engine.live_subjects(None)?.into_iter().collect();
+    let (contig_id, contig_name, start_0based, end_0based_excl) = match &args.region {
         Some(spec) => {
-            let (c, s, e) = parse_region_spec(spec)?;
-            (Some(c), s, e)
+            let (cid, name, s, e) = parse_region_1based(spec, &meta.contigs)?;
+            (Some(cid), Some(name), Some(s), Some(e))
         }
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
+    let mut catalog = load_tr_catalog(&meta, contig_id, keyring.as_deref())?;
+    catalog.hydrate_sample_names(|sid| Some(name_of(&meta, sid)));
+
     let samples = (!args.samples.is_empty())
         .then(|| args.samples.iter().cloned().collect::<BTreeSet<String>>());
     let query = TrOutlierQuery {
         trid: args.trid.clone(),
-        contig,
+        contig: contig_name,
         start_0based,
         end_0based_excl,
         min_repeat_units: args.min_units,
@@ -225,17 +417,18 @@ async fn run_query(args: &TrQueryArgs) -> Result<Value, CoreError> {
         pathogenic_only: args.pathogenic_only,
         min_span_reads: args.min_sd,
         samples,
+        live_subjects: Some(live),
     };
     let hits = catalog.query_outliers(&query);
     let mut tsv = String::from(
         "TRID\tCHROM\tSTART\tEND\tMOTIF\tSAMPLE\tHAP1_BP\tHAP2_BP\tHAP1_UNITS\tHAP2_UNITS\t\
          MAX_UNITS\tMIN_SD\tHAP1_AM\tHAP2_AM\tZ_SCORE\tPERCENTILE\tCOHORT_MEDIAN_BP\t\
-         COHORT_P99_BP\tPATHOGENIC\n",
+         COHORT_P99_BP\tCLINICAL_CLASS\tPATHOGENIC\n",
     );
     for h in &hits {
-        let h2_bp = h.hap2_bp.map_or_else(|| ".".to_owned(), |v| v.to_string());
-        let h2_u = h
-            .hap2_units
+        let fmt_u32 = |v: Option<u32>| v.map_or_else(|| ".".to_owned(), |x| x.to_string());
+        let sd = h
+            .min_span_reads
             .map_or_else(|| ".".to_owned(), |v| v.to_string());
         let am1 = h
             .hap1_meth
@@ -245,21 +438,23 @@ async fn run_query(args: &TrQueryArgs) -> Result<Value, CoreError> {
             .map_or_else(|| ".".to_owned(), |v| format!("{v:.3}"));
         let _ = writeln!(
             tsv,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{h2_bp}\t{}\t{h2_u}\t{}\t{}\t{am1}\t{am2}\t{:.2}\t{:.4}\t{:.1}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{sd}\t{am1}\t{am2}\t{:.2}\t{:.4}\t{:.1}\t{}\t{}\t{}",
             h.trid,
             h.contig,
             h.start_0based,
             h.end_0based_excl,
             h.motif,
             h.sample_name,
-            h.hap1_bp,
-            h.hap1_units,
+            fmt_u32(h.hap1_bp),
+            fmt_u32(h.hap2_bp),
+            fmt_u32(h.hap1_units),
+            fmt_u32(h.hap2_units),
             h.max_units,
-            h.min_span_reads,
             h.z_score,
             h.empirical_percentile,
             h.cohort_median_bp,
             h.cohort_p99_bp,
+            h.clinical_class.as_str(),
             if h.pathogenic_flag { "yes" } else { "no" },
         );
     }
@@ -279,9 +474,10 @@ async fn run_query(args: &TrQueryArgs) -> Result<Value, CoreError> {
 
 async fn run_stats(args: &TrStatsArgs) -> Result<Value, CoreError> {
     let started = Instant::now();
-    let (engine, meta, _keyring) = open_store_for_read(&args.access).await?;
-    let catalog = load_tr_catalog(&meta)?;
-    let stats = catalog.locus_stats(args.trid.as_deref(), args.min_sd);
+    let (engine, meta, keyring) = open_store_for_read(&args.access).await?;
+    let live: BTreeSet<GlobalSubjectId> = engine.live_subjects(None)?.into_iter().collect();
+    let catalog = load_tr_catalog(&meta, None, keyring.as_deref())?;
+    let stats = catalog.locus_stats(args.trid.as_deref(), args.min_sd, Some(&live));
     let mut tsv = String::from(
         "TRID\tCHROM\tSTART\tEND\tMOTIF\tSAMPLES\tALLELES\tMEDIAN_BP\tMAD_BP\tMEAN_BP\t\
          STD_BP\tP95_BP\tP99_BP\tMAX_BP\tMEDIAN_UNITS\tPATHOGENIC_UNITS\n",
@@ -321,42 +517,52 @@ async fn run_stats(args: &TrStatsArgs) -> Result<Value, CoreError> {
     ))
 }
 
-/// Deterministic fallback `GlobalSubjectId` from sample name when sample is not yet in `SampleTable`.
-pub(crate) fn fallback_subject_id(name: &str) -> GlobalSubjectId {
-    let digest = Sha256::digest(name.as_bytes());
-    let mut bytes = [0_u8; 8];
-    if let Some(prefix) = digest.get(..8) {
-        bytes.copy_from_slice(prefix);
+/// Parses 1-based inclusive `chr`, `chr:pos`, or `chr:start-end` into `(ContigId, canonical_name,
+/// start_0based, end_0based_excl)` matching `cohort_scan::parse_region`.
+pub(crate) fn parse_region_1based(
+    spec: &str,
+    contigs: &ContigRegistry,
+) -> Result<(ContigId, String, u32, u32), CoreError> {
+    let trimmed = spec.trim();
+    if let Some(cid) = contigs.id_of(trimmed) {
+        let name = contigs.name_of(cid).unwrap_or(trimmed).to_owned();
+        return Ok((cid, name, 0, u32::MAX));
     }
-    GlobalSubjectId(u64::from_le_bytes(bytes))
+    let bad = || CoreError::Codec(format!("--region: expected chr:start-end, got {spec:?}"));
+    let (chrom, span) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| CoreError::NotFound(format!("--region: contig {trimmed:?}")))?;
+    let cid = contigs
+        .id_of(chrom)
+        .ok_or_else(|| CoreError::NotFound(format!("--region: contig {chrom:?}")))?;
+    let name = contigs.name_of(cid).unwrap_or(chrom).to_owned();
+    let (s_str, e_str) = span.split_once('-').unwrap_or((span, span));
+    let start: u32 = s_str.replace(',', "").parse().map_err(|_| bad())?;
+    let end: u32 = if e_str.is_empty() {
+        u32::MAX
+    } else {
+        e_str.replace(',', "").parse().map_err(|_| bad())?
+    };
+    if start == 0 || end < start {
+        return Err(bad());
+    }
+    Ok((cid, name, start - 1, end))
 }
 
-/// Parses `chrX:100-200` or `chrX` into `(contig, Option<start>, Option<end>)`.
-pub(crate) fn parse_region_spec(
-    spec: &str,
-) -> Result<(String, Option<u32>, Option<u32>), CoreError> {
-    let trimmed = spec.trim();
-    if let Some((chrom, range)) = trimmed.split_once(':') {
-        let (s, e) = range.split_once('-').ok_or_else(|| {
-            CoreError::Codec(format!("invalid region '{spec}': expected CHROM:START-END"))
-        })?;
-        let start = s
-            .replace(',', "")
-            .parse::<u32>()
-            .map_err(|_| CoreError::Codec(format!("invalid region start in '{spec}'")))?;
-        let end = e
-            .replace(',', "")
-            .parse::<u32>()
-            .map_err(|_| CoreError::Codec(format!("invalid region end in '{spec}'")))?;
-        if end <= start {
-            return Err(CoreError::Codec(format!(
-                "invalid region '{spec}': end must exceed start"
-            )));
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_parser_matches_cli_one_based_inclusive_contract() {
+        let contigs = ContigRegistry::grch38_default();
+        let (cid, name, s, e) = parse_region_1based("chr1:5-9", &contigs).unwrap();
+        assert_eq!((cid, name.as_str(), s, e), (ContigId(1), "chr1", 4, 9));
+        let (_, _, s1, e1) = parse_region_1based("1:5", &contigs).unwrap();
+        assert_eq!((s1, e1), (4, 5));
+        for bad in ["chr1:0-4", "chr1:9-5", "chr1:x", "nope:1-2", ""] {
+            assert!(parse_region_1based(bad, &contigs).is_err(), "{bad}");
         }
-        Ok((chrom.to_owned(), Some(start), Some(end)))
-    } else if !trimmed.is_empty() {
-        Ok((trimmed.to_owned(), None, None))
-    } else {
-        Err(CoreError::Codec("empty region specification".to_owned()))
     }
 }

@@ -14,42 +14,35 @@ use crate::wirefmt::{
     split_verified, write_bitmap, write_count, write_uid, write_window,
 };
 
-/// Detached clinical annotation column: HGNC gene symbol.
-pub const FIELD_GENE_SYMBOL: FieldId = FieldId(FieldId::ANNOTATION_BASE.0);
-/// Detached clinical annotation column: `AlphaMissense` pathogenicity score (`0.0..=1.0`).
-pub const FIELD_ALPHAMISSENSE: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 1);
-/// Detached clinical annotation column: `SpliceAI` max delta score (`DS_MAX`, `0.0..=1.0`).
-pub const FIELD_SPLICEAI_DS_MAX: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 2);
-/// Detached clinical annotation column: `CADD` v1.7 PHRED-scaled deleteriousness score.
-pub const FIELD_CADD_V17_PHRED: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 3);
-/// Detached clinical annotation column: `ClinVar` clinical significance (`CLNSIG`).
-pub const FIELD_CLINVAR_CLNSIG: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 4);
-/// Detached clinical annotation column: `ClinVar` review status gold stars (`0..=4`).
-pub const FIELD_CLINVAR_REVIEW_STARS: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 5);
-/// Detached clinical annotation column: external reference population frequency (`gnomAD` AF).
-pub const FIELD_GNOMAD_AF: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 6);
+/// Detached clinical annotation columns (`ANNOTATION_BASE + 64..=70`, avoiding `FIELD_CONSEQUENCE`).
+pub const FIELD_GENE_SYMBOL: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 64);
+/// `AlphaMissense` pathogenicity score (`0.0..=1.0`).
+pub const FIELD_ALPHAMISSENSE: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 65);
+/// `SpliceAI` max delta score (`DS_MAX`, `0.0..=1.0`).
+pub const FIELD_SPLICEAI_DS_MAX: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 66);
+/// `CADD` v1.7 PHRED-scaled deleteriousness score.
+pub const FIELD_CADD_V17_PHRED: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 67);
+/// `ClinVar` clinical significance (`CLNSIG`).
+pub const FIELD_CLINVAR_CLNSIG: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 68);
+/// `ClinVar` review status gold stars (`0..=4`).
+pub const FIELD_CLINVAR_REVIEW_STARS: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 69);
+/// External reference population frequency (`gnomAD` AF).
+pub const FIELD_GNOMAD_AF: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 70);
 
 /// Canonical `ClinVar` clinical significance classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ClinVarSignificance {
-    /// `ClinVar` Pathogenic.
     Pathogenic,
-    /// `ClinVar` Likely pathogenic (including `Pathogenic/Likely_pathogenic`).
     LikelyPathogenic,
-    /// Variant of uncertain significance (`VUS`).
     Uncertain,
-    /// Conflicting classifications of pathogenicity.
     Conflicting,
-    /// `ClinVar` Likely benign.
     LikelyBenign,
-    /// `ClinVar` Benign.
     Benign,
-    /// Other/non-pathogenicity classification (e.g., drug response, risk factor).
     Other,
 }
 
 impl ClinVarSignificance {
-    /// Parses a `ClinVar` `CLNSIG` string (case-insensitive, handling `/` and `_` separators).
+    /// Parses a `ClinVar` `CLNSIG` string (case-insensitive).
     #[must_use]
     pub fn from_clnsig_str(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
@@ -61,11 +54,13 @@ impl ClinVarSignificance {
             return Some(Self::Conflicting);
         }
         if lower.contains("likely_pathogenic") || lower.contains("likely pathogenic") {
-            return if lower.starts_with("pathogenic/") || lower.starts_with("pathogenic|") {
-                Some(Self::Pathogenic)
-            } else {
-                Some(Self::LikelyPathogenic)
-            };
+            return Some(
+                if lower.starts_with("pathogenic/") || lower.starts_with("pathogenic|") {
+                    Self::Pathogenic
+                } else {
+                    Self::LikelyPathogenic
+                },
+            );
         }
         if lower.contains("pathogenic") {
             return Some(Self::Pathogenic);
@@ -109,23 +104,15 @@ impl ClinVarSignificance {
     }
 }
 
-/// Pre-indexed clinical pathogenicity annotations (`AlphaMissense`, `SpliceAI`, `CADD` v1.7,
-/// `ClinVar`, `gnomAD` AF, and gene symbol) stored in detached columns of [`AlleleAnnotationTable`].
+/// Pre-indexed clinical pathogenicity scores stored in detached columns of [`AlleleAnnotationTable`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClinicalScores {
-    /// HGNC gene symbol.
     pub gene_symbol: Option<String>,
-    /// `AlphaMissense` pathogenicity score in `[0.0, 1.0]`.
     pub alpha_missense: Option<f32>,
-    /// `SpliceAI` maximum delta score (`DS_MAX`) in `[0.0, 1.0]`.
     pub spliceai_ds_max: Option<f32>,
-    /// `CADD` v1.7 PHRED-scaled deleteriousness score (`>= 0.0`).
     pub cadd_v17_phred: Option<f32>,
-    /// `ClinVar` clinical significance.
     pub clinvar_clnsig: Option<ClinVarSignificance>,
-    /// `ClinVar` review status gold stars (`0..=4`).
     pub clinvar_review_stars: Option<u8>,
-    /// External population allele frequency (e.g., `gnomAD` AF).
     pub gnomad_af: Option<f64>,
 }
 
@@ -396,8 +383,71 @@ impl AlleleAnnotationTable {
         Ok(())
     }
 
-    /// Stores [`ClinicalScores`] (`AlphaMissense`, `SpliceAI`, `CADD` v1.7, `ClinVar`, `gnomAD` AF,
-    /// and gene symbol) into the well-known detached columns of `row`.
+    /// Replaces the consequence classes for an existing `row`, clearing stale classes.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `row` is out of range.
+    pub fn replace_consequences(
+        &mut self,
+        row: u32,
+        classes: &[ConsequenceClass],
+    ) -> Result<(), CoreError> {
+        let idx = crate::wirefmt::to_usize(row, "annotation row")?;
+        let slot = self
+            .consequences
+            .get_mut(idx)
+            .ok_or_else(|| CoreError::Codec(format!("annotation row {row} out of range")))?;
+        for class in slot.iter() {
+            if let Some(bm) = self.bitmaps.get_mut(class.index()) {
+                bm.remove(row);
+            }
+        }
+        *slot = ConsequenceSet::of(classes);
+        for class in slot.iter() {
+            if let Some(bm) = self.bitmaps.get_mut(class.index()) {
+                bm.add(row);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the table keeping rows where `keep(uid)` holds, preserving all detached columns.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] or [`CoreError::Codec`] on invariant violations.
+    pub fn retain_rows(
+        &self,
+        mut keep: impl FnMut(AlleleUid) -> bool,
+    ) -> Result<(Self, bool), CoreError> {
+        let mut kept = Vec::with_capacity(self.uids.len());
+        let mut rebuilt = Self::new(self.window);
+        let mut changed = false;
+        for (idx, (&uid, &set)) in self.uids.iter().zip(&self.consequences).enumerate() {
+            if keep(uid) {
+                let classes: Vec<ConsequenceClass> = set.iter().collect();
+                rebuilt.insert_allele(uid, &classes)?;
+                kept.push(idx);
+            } else {
+                changed = true;
+            }
+        }
+        for (&field_id, col) in &self.columns {
+            let values = kept
+                .iter()
+                .map(|&old| col.values.get(old).cloned().unwrap_or_default())
+                .collect();
+            rebuilt.columns.insert(
+                field_id,
+                AnnotationColumn {
+                    generation: col.generation,
+                    values,
+                },
+            );
+        }
+        Ok((rebuilt, changed))
+    }
+
+    /// Stores [`ClinicalScores`] at `row`, clearing any previously indexed field set to `None`.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if `row` is out of range.
@@ -406,26 +456,39 @@ impl AlleleAnnotationTable {
         row: u32,
         scores: &ClinicalScores,
     ) -> Result<(), CoreError> {
-        if let Some(gene) = &scores.gene_symbol {
-            self.set_column_value(FIELD_GENE_SYMBOL, row, gene.clone())?;
-        }
-        if let Some(am) = scores.alpha_missense {
-            self.set_column_value(FIELD_ALPHAMISSENSE, row, format!("{am:.4}"))?;
-        }
-        if let Some(spliceai) = scores.spliceai_ds_max {
-            self.set_column_value(FIELD_SPLICEAI_DS_MAX, row, format!("{spliceai:.4}"))?;
-        }
-        if let Some(cadd) = scores.cadd_v17_phred {
-            self.set_column_value(FIELD_CADD_V17_PHRED, row, format!("{cadd:.2}"))?;
-        }
-        if let Some(clnsig) = scores.clinvar_clnsig {
-            self.set_column_value(FIELD_CLINVAR_CLNSIG, row, clnsig.as_str().to_owned())?;
-        }
-        if let Some(stars) = scores.clinvar_review_stars {
-            self.set_column_value(FIELD_CLINVAR_REVIEW_STARS, row, stars.to_string())?;
-        }
-        if let Some(af) = scores.gnomad_af {
-            self.set_column_value(FIELD_GNOMAD_AF, row, format!("{af:.6e}"))?;
+        let fields: [(FieldId, Option<String>); 7] = [
+            (FIELD_GENE_SYMBOL, scores.gene_symbol.clone()),
+            (
+                FIELD_ALPHAMISSENSE,
+                scores.alpha_missense.map(|v| format!("{v:.4}")),
+            ),
+            (
+                FIELD_SPLICEAI_DS_MAX,
+                scores.spliceai_ds_max.map(|v| format!("{v:.4}")),
+            ),
+            (
+                FIELD_CADD_V17_PHRED,
+                scores.cadd_v17_phred.map(|v| format!("{v:.2}")),
+            ),
+            (
+                FIELD_CLINVAR_CLNSIG,
+                scores.clinvar_clnsig.map(|c| c.as_str().to_owned()),
+            ),
+            (
+                FIELD_CLINVAR_REVIEW_STARS,
+                scores.clinvar_review_stars.map(|s| s.to_string()),
+            ),
+            (
+                FIELD_GNOMAD_AF,
+                scores.gnomad_af.map(|v| format!("{v:.6e}")),
+            ),
+        ];
+        for (field_id, value) in fields {
+            if let Some(val) = value {
+                self.set_column_value(field_id, row, val)?;
+            } else if self.columns.contains_key(&field_id) {
+                self.set_column_value(field_id, row, String::new())?;
+            }
         }
         Ok(())
     }
@@ -569,58 +632,5 @@ impl AlleleAnnotationTable {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::*;
-    use warptile_core::ContigId;
-
-    #[test]
-    fn clinical_scores_roundtrip_and_filtering() {
-        let mut table = AlleleAnnotationTable::new(WindowId {
-            contig: ContigId(0),
-            window_idx: 1,
-        });
-        let cs = warptile_core::CoordSystemDigest::from_descriptor("GRCh38");
-        let u1 = AlleleUid::compute_linear(cs, ContigId(0), 100, b"A", b"G");
-        let u2 = AlleleUid::compute_linear(cs, ContigId(0), 200, b"C", b"T");
-        let r1 = table
-            .insert_allele(u1, &[ConsequenceClass::Missense])
-            .unwrap();
-        let r2 = table
-            .insert_allele(u2, &[ConsequenceClass::Synonymous])
-            .unwrap();
-        let s1 = ClinicalScores {
-            gene_symbol: Some("SCN1A".to_owned()),
-            alpha_missense: Some(0.942),
-            spliceai_ds_max: Some(0.12),
-            cadd_v17_phred: Some(29.4),
-            clinvar_clnsig: Some(ClinVarSignificance::Pathogenic),
-            clinvar_review_stars: Some(3),
-            gnomad_af: Some(1.5e-5),
-        };
-        let s2 = ClinicalScores {
-            gene_symbol: Some("SCN1A".to_owned()),
-            alpha_missense: Some(0.08),
-            spliceai_ds_max: Some(0.01),
-            cadd_v17_phred: Some(4.2),
-            clinvar_clnsig: Some(ClinVarSignificance::Benign),
-            clinvar_review_stars: Some(2),
-            gnomad_af: Some(0.12),
-        };
-        table.set_clinical_scores(r1, &s1).unwrap();
-        table.set_clinical_scores(r2, &s2).unwrap();
-
-        let bytes = table.encode().unwrap();
-        let decoded = AlleleAnnotationTable::decode(&bytes).unwrap();
-        let got1 = decoded.clinical_scores_by_uid(&u1).unwrap();
-        assert_eq!(got1.gene_symbol.as_deref(), Some("SCN1A"));
-        assert!((got1.alpha_missense.unwrap() - 0.942).abs() < 1e-3);
-        assert!((got1.cadd_v17_phred.unwrap() - 29.4).abs() < 1e-2);
-        assert_eq!(got1.clinvar_clnsig, Some(ClinVarSignificance::Pathogenic));
-        assert_eq!(got1.clinvar_review_stars, Some(3));
-
-        let hits = decoded.rows_matching_clinical(Some(0.564), Some(0.5), Some(25.0), true);
-        assert!(hits.contains(r1));
-        assert!(!hits.contains(r2));
-    }
-}
+#[path = "annotation_tests.rs"]
+mod tests;

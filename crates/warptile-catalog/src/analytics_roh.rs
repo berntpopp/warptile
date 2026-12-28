@@ -1,9 +1,11 @@
-//! Runs of homozygosity (ROH) of many persons in one pass, with optional pairwise LD weighting
-//! (`1 - max r^2`), exome/short-run presets, and `F_ROH` autosomal covered-span reporting.
+//! Runs of homozygosity (ROH) of many persons in one pass, with store-wide pairwise LD weighting
+//! (`1 - max r^2_adj`), exome/short-run presets, and gap-excluded `F_ROH` autosomal span reporting.
+
+#[path = "analytics_roh_ld.rs"]
+mod ld;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_core::bits::numbers;
 use warptile_core::{
@@ -16,14 +18,14 @@ use crate::analytics_depth::DepthFilter;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::engine::WarptileEngine;
-use crate::hmm::{Chain, Evidence, Run, Steps};
+use crate::hmm::Chain;
 use crate::ordered::map_in_order;
 use crate::query::QueryContext;
 use crate::query_window::RegionRequest;
 
+use ld::{LD_LOOKBACK, LD_PANEL_MAX, apply_ld_weights, extend, segment};
+
 const PERSONS_AT_ONCE: usize = 1 << 14;
-const PERSONS_PER_TASK: usize = 128;
-const LD_LOOKBACK: usize = 4;
 
 const fn default_ld_min_cohort() -> usize {
     20
@@ -32,11 +34,12 @@ const fn default_ld_min_cohort() -> usize {
 /// Parameter preset for [`RohParams`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RohPreset {
-    /// Whole-genome sequencing / dense array defaults (exact `bcftools roh` parity).
+    /// Whole-genome sequencing / dense array defaults (`min_length_bp = 1_000_000`, exact
+    /// `bcftools roh` parity).
     Wgs,
-    /// Exome preset: 1 Mb max gap, 50 kb exon-cluster LD weighting, `min_sites = 20`.
+    /// Exome preset: 1 Mb max gap, 50 kb store-wide exon-cluster LD weighting, `min_sites = 20`.
     Exome,
-    /// Short-run preset tuned for 0.5–0.9 Mb runs with 25 kb LD weighting.
+    /// Short-run preset tuned for 0.5–0.9 Mb runs with 25 kb store-wide LD weighting.
     ShortRun,
 }
 
@@ -55,8 +58,6 @@ pub struct RohParams {
     pub ld_window_bp: Option<u32>,
     #[serde(default = "default_ld_min_cohort")]
     pub ld_min_cohort: usize,
-    #[serde(default)]
-    pub carriers_only_chrx: bool,
 }
 
 impl Default for RohParams {
@@ -72,23 +73,25 @@ impl Default for RohParams {
             fixed_af: None,
             ld_window_bp: None,
             ld_min_cohort: default_ld_min_cohort(),
-            carriers_only_chrx: false,
         }
     }
 }
 
 impl RohParams {
-    /// Returns tuned parameters for `preset`.
+    /// Returns tuned parameters for `preset` (`Wgs` uses `min_length_bp = 1_000_000` consistently
+    /// across both `warptile roh` and `warptile diagnose`).
     #[must_use]
     pub fn for_preset(preset: RohPreset) -> Self {
         match preset {
-            RohPreset::Wgs => Self::default(),
+            RohPreset::Wgs => Self {
+                min_length_bp: 1_000_000,
+                ..Self::default()
+            },
             RohPreset::Exome => Self {
                 min_sites: 20,
                 min_length_bp: 500_000,
                 max_gap_bp: 1_000_000,
                 ld_window_bp: Some(50_000),
-                carriers_only_chrx: true,
                 ..Self::default()
             },
             RohPreset::ShortRun => Self {
@@ -98,7 +101,6 @@ impl RohParams {
                 min_length_bp: 500_000,
                 max_gap_bp: 2_000_000,
                 ld_window_bp: Some(25_000),
-                carriers_only_chrx: true,
                 ..Self::default()
             },
         }
@@ -118,24 +120,45 @@ pub struct RohSegment {
     pub phred_quality: f64,
 }
 
-/// Full ROH output including autosomal covered span for `F_ROH` calculation and LD statistics.
+/// Full ROH output including gap-excluded autosomal covered span for `F_ROH` and LD telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RohReport {
     pub calls: Vec<(GlobalSubjectId, Vec<RohSegment>)>,
+    /// Autosomal span covered by evaluated sites, excluding gaps wider than `max_gap_bp`.
     pub autosomal_covered_bp: u64,
     pub sites_used: u64,
     pub mean_ld_weight: f64,
 }
 
 impl RohReport {
-    /// Computes `F_ROH = autosomal_length_bp / denom`, clamped to `[0.0, 1.0]`.
-    #[must_use]
-    pub fn f_roh(&self, autosomal_length_bp: u64, autosome_len_override: Option<u64>) -> f64 {
+    /// Computes `F_ROH = autosomal_length_bp / denom`.
+    ///
+    /// Returns `Ok(None)` when the default covered span is `0` (rendered as `NA`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `autosome_len_override == Some(0)` or if
+    /// `autosomal_length_bp > denom`.
+    pub fn f_roh(
+        &self,
+        autosomal_length_bp: u64,
+        autosome_len_override: Option<u64>,
+    ) -> Result<Option<f64>, CoreError> {
+        if autosome_len_override == Some(0) {
+            return Err(CoreError::Codec(
+                "--autosome-length must be at least 1 bp".to_owned(),
+            ));
+        }
         let denom = autosome_len_override.unwrap_or(self.autosomal_covered_bp);
         if denom == 0 {
-            return 0.0;
+            return Ok(None);
         }
-        (u64_to_f64(autosomal_length_bp) / u64_to_f64(denom)).clamp(0.0, 1.0)
+        if autosomal_length_bp > denom {
+            return Err(CoreError::Codec(format!(
+                "autosomal ROH length ({autosomal_length_bp} bp) exceeds F_ROH denominator \
+                 ({denom} bp); increase --autosome-length"
+            )));
+        }
+        Ok(Some(u64_to_f64(autosomal_length_bp) / u64_to_f64(denom)))
     }
 }
 
@@ -173,7 +196,10 @@ const HETEROZYGOUS: Class = 1;
 struct Position {
     pos: u32,
     logs: Vec<[f64; 2]>,
+    /// Genotype classes for the requested subjects only.
     classes: Vec<Class>,
+    /// Genotype classes for the fixed store-wide LD panel (empty when LD is disabled).
+    ld_classes: Vec<Class>,
 }
 
 struct Collector<'a> {
@@ -181,6 +207,8 @@ struct Collector<'a> {
     persons: usize,
     copies_in_store: u64,
     without_two_x: &'a [u32],
+    req_slots: &'a [usize],
+    ld_slots: &'a [usize],
     pos: u32,
     alleles: Vec<(u64, u64)>,
     pos_called: u64,
@@ -256,8 +284,9 @@ impl Collector<'_> {
         if alleles.is_empty() {
             return;
         }
+        // B-B1: never enable carriers-only mode on non-PAR chrX (haploid males lower AN).
         self.has_carriers_only = alleles.len() == 1
-            && (!has_one_x || self.params.carriers_only_chrx)
+            && !has_one_x
             && pos_called < self.copies_in_store
             && pos_called <= sum_with_copies.saturating_mul(2);
         let mut frequencies: Vec<f64> = alleles
@@ -310,14 +339,35 @@ impl Collector<'_> {
             [1.0; 2]
         };
         let logs = probs.map(|[o, i]| [(with_err(o) / seen[0]).ln(), (with_err(i) / seen[1]).ln()]);
+        let raw_classes = std::mem::take(&mut self.classes);
+        let (classes, ld_classes) = if self.ld_slots.is_empty() {
+            (raw_classes, Vec::new())
+        } else {
+            let req = self
+                .req_slots
+                .iter()
+                .map(|&i| raw_classes.get(i).copied().unwrap_or(UNUSABLE))
+                .collect();
+            let ld = self
+                .ld_slots
+                .iter()
+                .map(|&i| raw_classes.get(i).copied().unwrap_or(UNUSABLE))
+                .collect();
+            (req, ld)
+        };
         self.out.push(Position {
             pos: self.pos,
             logs: logs.collect(),
-            classes: std::mem::take(&mut self.classes),
+            classes,
+            ld_classes,
         });
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reads one window for requested + LD panel slots"
+)]
 fn read_window(
     ctx: QueryContext<'_>,
     index: &SubjectIndex,
@@ -325,6 +375,8 @@ fn read_window(
     request: &RohRequest<'_>,
     params: &RohParams,
     without_two_x: &[u32],
+    req_slots: &[usize],
+    ld_slots: &[usize],
     copies_in_store: u64,
 ) -> Result<Vec<Position>, CoreError> {
     let alleles = request.alleles.map(|all| all.get(&window));
@@ -343,6 +395,8 @@ fn read_window(
         persons: index.subjects.len(),
         copies_in_store,
         without_two_x,
+        req_slots,
+        ld_slots,
         pos: 0,
         alleles: Vec::new(),
         pos_called: 0,
@@ -404,22 +458,44 @@ impl WarptileEngine {
         Ok(self.call_roh_with_summary(request, params)?.calls)
     }
 
-    /// Runs of homozygosity with autosomal covered span (`F_ROH`) and LD weighting telemetry.
+    /// Runs of homozygosity with gap-excluded autosomal covered span (`F_ROH`) and store-wide
+    /// cohort LD weighting telemetry.
     ///
     /// # Errors
-    /// As [`WarptileEngine::call_roh`].
+    /// Returns [`CoreError::Codec`] on invalid [`RohParams`] or when LD weighting is requested on
+    /// a store with fewer than `ld_min_cohort` live subjects.
     pub fn call_roh_with_summary(
         &self,
         request: &RohRequest<'_>,
         params: &RohParams,
     ) -> Result<RohReport, CoreError> {
         validate_roh_params(params)?;
+        let all_live = self.live_subjects(None)?;
+        let use_ld = params.ld_window_bp.is_some_and(|w| w > 0);
+        if use_ld && all_live.len() < params.ld_min_cohort {
+            return Err(CoreError::Codec(format!(
+                "ROH LD weighting requires at least {} live subjects in the store (found {}); \
+                 pass --ld-window-bp 0 to disable",
+                params.ld_min_cohort,
+                all_live.len()
+            )));
+        }
+        let ld_panel: Vec<GlobalSubjectId> = if use_ld {
+            all_live.iter().copied().take(LD_PANEL_MAX).collect()
+        } else {
+            Vec::new()
+        };
+        let copies_in_store = u64::try_from(all_live.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(2);
+
         let mut subjects = request.subjects.clone();
         subjects.sort_unstable();
         subjects.dedup();
         let (mut calls, mut covered, mut sites, mut w_sum) = (Vec::new(), 0_u64, 0_u64, 0.0_f64);
         for (chunk_idx, chunk) in subjects.chunks(PERSONS_AT_ONCE).enumerate() {
-            let (segs, span, n_sites, ws) = self.roh_of(chunk, request, params)?;
+            let (segs, span, n_sites, ws) =
+                self.roh_of(chunk, &ld_panel, copies_in_store, request, params)?;
             if chunk_idx == 0 {
                 (covered, sites, w_sum) = (span, n_sites, ws);
             }
@@ -441,16 +517,28 @@ impl WarptileEngine {
     fn roh_of(
         &self,
         subjects: &[GlobalSubjectId],
+        ld_panel: &[GlobalSubjectId],
+        copies_in_store: u64,
         request: &RohRequest<'_>,
         params: &RohParams,
     ) -> Result<RohChunkResult, CoreError> {
-        let mut index = SubjectIndex::new(subjects.to_vec())?;
+        let mut combined = subjects.to_vec();
+        combined.extend_from_slice(ld_panel);
+        let mut index = SubjectIndex::new(combined)?;
         index.accept_planes();
         if let Some(depth) = &request.depth {
             index.require_depth(depth.clone());
         }
+        let req_slots: Vec<usize> = subjects
+            .iter()
+            .filter_map(|s| index.subjects.binary_search(s).ok())
+            .collect();
+        let ld_slots: Vec<usize> = ld_panel
+            .iter()
+            .filter_map(|s| index.subjects.binary_search(s).ok())
+            .collect();
         let mut without_two_x = Vec::new();
-        for (subject, nth) in subjects.iter().zip(0_u32..) {
+        for (subject, nth) in index.subjects.iter().zip(0_u32..) {
             if !matches!(
                 self.subject_karyotype(*subject)?,
                 SexKaryotype::XX | SexKaryotype::XXY
@@ -458,8 +546,6 @@ impl WarptileEngine {
                 without_two_x.push(nth);
             }
         }
-        let live = u64::try_from(self.live_subjects(None)?.len()).unwrap_or(u64::MAX);
-        let copies_in_store = live.saturating_mul(2);
         let ctx = self.query_context();
         let (mut out, mut covered, mut sites, mut w_sum) =
             (vec![Vec::new(); subjects.len()], 0_u64, 0_u64, 0.0_f64);
@@ -474,7 +560,8 @@ impl WarptileEngine {
             }
             let mut chains = vec![Chain::new(); subjects.len()];
             let mut ld_hist: VecDeque<(u32, Vec<Class>)> = VecDeque::with_capacity(LD_LOOKBACK);
-            let (mut first_pos, mut last_pos): (Option<u32>, Option<u32>) = (None, None);
+            // B-M2: accumulate autosomal covered span excluding gaps wider than `max_gap_bp`.
+            let mut prev_auto_pos: Option<u32> = None;
             map_in_order(
                 windows,
                 |&w| {
@@ -486,14 +573,27 @@ impl WarptileEngine {
                             request,
                             params,
                             &without_two_x,
+                            &req_slots,
+                            &ld_slots,
                             copies_in_store,
                         )
                     })
                 },
                 |mut positions| {
-                    if let (Some(f), Some(l)) = (positions.first(), positions.last()) {
-                        first_pos = Some(first_pos.map_or(f.pos, |cur| cur.min(f.pos)));
-                        last_pos = Some(last_pos.map_or(l.pos, |cur| cur.max(l.pos)));
+                    if kind == ContigPloidyKind::Autosome {
+                        for p in &positions {
+                            if let Some(prev) = prev_auto_pos {
+                                let gap = p.pos.saturating_sub(prev);
+                                if gap <= params.max_gap_bp {
+                                    covered = covered.saturating_add(u64::from(gap));
+                                } else {
+                                    covered = covered.saturating_add(1);
+                                }
+                            } else {
+                                covered = covered.saturating_add(1);
+                            }
+                            prev_auto_pos = Some(p.pos);
+                        }
                     }
                     sites = sites.saturating_add(u64::try_from(positions.len()).unwrap_or(0));
                     w_sum += apply_ld_weights(&mut positions, &mut ld_hist, params);
@@ -501,11 +601,6 @@ impl WarptileEngine {
                     Ok::<(), CoreError>(())
                 },
             )?;
-            if kind == ContigPloidyKind::Autosome
-                && let (Some(f), Some(l)) = (first_pos, last_pos)
-            {
-                covered = covered.saturating_add(u64::from(l.saturating_sub(f)).saturating_add(1));
-            }
             for (chain, out) in chains.iter_mut().zip(&mut out) {
                 chain.finish(|_, run| out.extend(segment(contig, run, params)));
             }
@@ -514,127 +609,8 @@ impl WarptileEngine {
     }
 }
 
-fn apply_ld_weights(
-    positions: &mut [Position],
-    history: &mut VecDeque<(u32, Vec<Class>)>,
-    params: &RohParams,
-) -> f64 {
-    let Some(win_bp) = params.ld_window_bp.filter(|&w| w > 0) else {
-        return u64_to_f64(u64::try_from(positions.len()).unwrap_or(0));
-    };
-    let mut sum = 0.0_f64;
-    for pos in positions {
-        let max_r2 = history
-            .iter()
-            .filter(|(p, _)| pos.pos.saturating_sub(*p) <= win_bp)
-            .map(|(_, prev)| pairwise_r2(&pos.classes, prev, params.ld_min_cohort))
-            .fold(0.0_f64, f64::max);
-        let weight = (1.0 - max_r2).clamp(0.05, 1.0);
-        sum += weight;
-        if weight < 1.0 {
-            for pair in &mut pos.logs {
-                pair[0] *= weight;
-                pair[1] *= weight;
-            }
-        }
-        if history.len() >= LD_LOOKBACK {
-            history.pop_front();
-        }
-        history.push_back((pos.pos, pos.classes.clone()));
-    }
-    sum
-}
-
-fn pairwise_r2(left: &[Class], right: &[Class], min_cohort: usize) -> f64 {
-    let [mut sx, mut sy, mut sxx, mut syy, mut sxy] = [0.0_f64; 5];
-    let mut count = 0_u32;
-    for (&ca, &cb) in left
-        .iter()
-        .zip(right)
-        .filter(|&(&ca, &cb)| ca != UNUSABLE && cb != UNUSABLE)
-    {
-        let dx = f64::from(u8::from(ca != 0) + u8::from(ca > HETEROZYGOUS));
-        let dy = f64::from(u8::from(cb != 0) + u8::from(cb > HETEROZYGOUS));
-        count = count.saturating_add(1);
-        sx += dx;
-        sy += dy;
-        sxx += dx * dx;
-        syy += dy * dy;
-        sxy += dx * dy;
-    }
-    if usize::try_from(count).unwrap_or(0) < min_cohort {
-        return 0.0;
-    }
-    let nf = f64::from(count);
-    let cov = nf.mul_add(sxy, -(sx * sy));
-    let denom = nf.mul_add(sxx, -(sx * sx)) * nf.mul_add(syy, -(sy * sy));
-    if denom <= 1e-12 {
-        0.0
-    } else {
-        ((cov * cov) / denom).clamp(0.0, 1.0)
-    }
-}
-
 type RohChunkResult = (Vec<Vec<RohSegment>>, u64, u64, f64);
-type RohChain = Chain<2, 3>;
 
-fn extend(
-    chains: &mut [RohChain],
-    out: &mut [Vec<RohSegment>],
-    positions: &[Position],
-    contig: ContigId,
-    params: &RohParams,
-) {
-    let (begin, end) = (params.begin_per_bp, params.end_per_bp);
-    let start = [end, begin].map(|rate| (rate / (begin + end)).ln());
-    let rates = [[0.0, begin], [end, 0.0]];
-    chains
-        .par_chunks_mut(PERSONS_PER_TASK)
-        .zip(out.par_chunks_mut(PERSONS_PER_TASK))
-        .enumerate()
-        .for_each(|(task, (chains, out))| {
-            let mut steps = Steps::new(rates);
-            let first = task.saturating_mul(PERSONS_PER_TASK);
-            for position in positions {
-                for ((chain, out), class) in chains
-                    .iter_mut()
-                    .zip(out.iter_mut())
-                    .zip(position.classes.iter().skip(first))
-                {
-                    let Some(logs) = position.logs.get(usize::from(*class)) else {
-                        continue;
-                    };
-                    if chain.has_gap(position.pos, params.max_gap_bp) {
-                        chain.finish(|_, run| out.extend(segment(contig, run, params)));
-                    }
-                    let counts = [
-                        1,
-                        (*class > HETEROZYGOUS).into(),
-                        (*class == HETEROZYGOUS).into(),
-                    ];
-                    let ev = Evidence {
-                        pos: position.pos,
-                        logs,
-                        counts,
-                    };
-                    chain.add(&ev, &mut steps, &start);
-                }
-            }
-        });
-}
-
-fn segment(contig: ContigId, run: &Run<3>, params: &RohParams) -> Option<RohSegment> {
-    let end = run.last.saturating_add(1);
-    let length = end.saturating_sub(run.first);
-    let [sites, hom_alt, het] = run.counts.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-    (sites >= params.min_sites && length >= params.min_length_bp).then(|| RohSegment {
-        contig,
-        start_0based: run.first,
-        end_0based_excl: end,
-        length_bp: length,
-        site_count: sites,
-        hom_alt_count: hom_alt,
-        het_count: het,
-        phred_quality: run.phred(),
-    })
-}
+#[cfg(test)]
+#[path = "analytics_roh_tests.rs"]
+mod tests;

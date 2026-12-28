@@ -13,7 +13,6 @@ use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_ancestry::{AncestryArgs, AncestryAssayArg};
 use crate::cmd_analytics::{finish, set};
-use crate::cmd_ancestry_grch37::read_loadings_harmonized;
 use crate::cmd_ld::those;
 use crate::cmd_pca::place;
 use crate::cmd_read::apply_min_gq;
@@ -22,7 +21,7 @@ use crate::cmd_samples::{check_column, save_column};
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
-use crate::pca_loadings::{Reference, ReferencePerson, read_reference};
+use crate::pca_loadings::{Reference, ReferencePerson, read_loadings, read_reference};
 use crate::relatives_input::read_keep;
 use crate::sample_lookup::SampleLookup;
 use crate::store_meta::StoreMeta;
@@ -133,8 +132,14 @@ pub async fn run_ancestry(args: &AncestryArgs) -> Result<serde_json::Value, Core
         let kept = read_keep(path, &SampleLookup::new(&meta, &subjects), &subjects)?;
         subjects = those(&subjects, &kept, true);
     }
-    let fitted = read_loadings_harmonized(&args.reference, &engine, &mut meta)?;
+    let fitted = read_loadings(&args.reference, &engine, &mut meta)?;
     let total_ref_alleles = fitted.loadings.count;
+    if args.min_sites > total_ref_alleles {
+        return Err(bad(&format!(
+            "--min-sites ({}) exceeds the {} alleles in the reference file",
+            args.min_sites, total_ref_alleles
+        )));
+    }
     let mut result = json!({});
     let plan = SitePlan::new(subjects, modality)?;
     let (subjects, found) = place(plan, &fitted, true, &engine, &meta, &mut result)?;
@@ -271,21 +276,21 @@ fn assigned(
         let (best, probability) = largest(&place.groups);
         let typical = place.typical.get(best).copied().unwrap_or(0.0);
         let mut is_inside = probability >= args.min_probability && typical >= args.min_typical;
-        // Sparse exome/array admixed guard: when missingness variance is large (exome/array),
-        // also check uninflated typicality and Mahalanobis separation ratio between nearest and
-        // second-nearest superpopulation so admixed samples are not falsely assigned.
+        // B-H4: Sparse exome/array admixed guard accounting for projection variance.
+        // Uses variance-adjusted `typical` (already checked above), stricter group probability,
+        // and variance-adjusted Mahalanobis `separation_ratio` so true sparse members stay
+        // assigned while admixed samples equidistant between groups become `unassigned`.
         if is_inside
             && args.assay != AncestryAssayArg::Wgs
             && called < 0.25
             && let Some(h) = hierarchical
         {
-            let point_typ = h.point_typical.get(best).copied().unwrap_or(0.0);
-            let min_ratio = match args.assay {
-                AncestryAssayArg::Wgs => 1.0,
-                AncestryAssayArg::Exome => 1.35,
-                AncestryAssayArg::Array => 1.50,
+            let (min_prob, min_ratio) = match args.assay {
+                AncestryAssayArg::Wgs => (args.min_probability, 1.0),
+                AncestryAssayArg::Exome => (args.min_probability.max(0.92), 1.25),
+                AncestryAssayArg::Array => (args.min_probability.max(0.95), 1.35),
             };
-            is_inside = point_typ >= args.min_typical * 0.1 && h.separation_ratio >= min_ratio;
+            is_inside = probability >= min_prob && h.separation_ratio >= min_ratio;
         }
         model.groups.get(best).filter(|_| is_inside)
     });

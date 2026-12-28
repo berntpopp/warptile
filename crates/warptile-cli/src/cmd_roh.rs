@@ -65,9 +65,6 @@ pub async fn run_roh(args: &RohArgs) -> Result<Value, CoreError> {
     };
     let preset = RohPreset::from(args.preset);
     let mut params = RohParams::for_preset(preset);
-    if preset == RohPreset::Wgs {
-        params.min_length_bp = 1_000_000;
-    }
     params.default_error_rate = args.error_rate;
     params.min_af = args.min_af;
     params.fixed_af = args.fixed_af;
@@ -83,11 +80,16 @@ pub async fn run_roh(args: &RohArgs) -> Result<Value, CoreError> {
     if let Some(ld_bp) = args.ld_window_bp {
         params.ld_window_bp = (ld_bp > 0).then_some(ld_bp);
     }
+    if args.autosome_length == Some(0) {
+        return Err(CoreError::Codec(
+            "--autosome-length must be at least 1 bp".to_owned(),
+        ));
+    }
     let report = engine.call_roh_with_summary(&request, &params)?;
     let calls = &report.calls;
     write_file(&args.out, &runs_table(calls, &meta))?;
     if let Some(path) = &args.totals {
-        write_file(path, &totals_table(&report, &meta, args.autosome_length))?;
+        write_file(path, &totals_table(&report, &meta, args.autosome_length)?)?;
     }
     let mut status = json!({
         "persons": calls.len(),
@@ -147,7 +149,11 @@ fn runs_table(calls: &Calls, meta: &StoreMeta) -> String {
     out
 }
 
-fn totals_table(report: &RohReport, meta: &StoreMeta, autosome_len: Option<u64>) -> String {
+fn totals_table(
+    report: &RohReport,
+    meta: &StoreMeta,
+    autosome_len: Option<u64>,
+) -> Result<String, CoreError> {
     let mut out = "SAMPLE\tRUNS\tLENGTH\tLONGEST\tAUTOSOMAL_LENGTH\tF_ROH\n".to_owned();
     for (person, runs) in &report.calls {
         let is_sex =
@@ -158,14 +164,17 @@ fn totals_table(report: &RohReport, meta: &StoreMeta, autosome_len: Option<u64>)
         };
         let longest = runs.iter().map(|run| run.length_bp).max().unwrap_or(0);
         let auto_len = sum(false);
-        let f_roh = report.f_roh(auto_len, autosome_len);
+        let f_roh = match report.f_roh(auto_len, autosome_len)? {
+            Some(v) => format!("{v:.6}"),
+            None => "NA".to_owned(),
+        };
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{longest}\t{auto_len}\t{f_roh:.6}",
+            "{}\t{}\t{}\t{longest}\t{auto_len}\t{f_roh}",
             name_of(meta, *person),
             runs.len(),
             sum(true),
         );
     }
-    out
+    Ok(out)
 }

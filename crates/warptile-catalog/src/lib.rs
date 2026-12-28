@@ -202,7 +202,7 @@ pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
 pub use analytics_diagnose::{
     DiagnoseAlleleAnnotation, DiagnoseCandidate, DiagnoseParams, DiagnoseReport, DiagnoseRequest,
-    InheritanceClass, PedigreeSanity,
+    InheritanceClass, PedigreeSanity, ProbandPhaseMap,
 };
 pub use analytics_diagnose_hpo::{
     GeneHpoMatch, HpoPrioritizer, PhenopacketQuery, normalize_hpo_id,
@@ -223,6 +223,7 @@ pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use analytics_meth::{
     HaplotypeTrack, MAGIC_METH_V1, MethCatalog, MethModKind, MethQueryOptions, MethRegion,
     MethRegionSummary, MethSampleTrack, MethSite, MethTrackKey, TrackRegionStats, parse_bedmethyl,
+    parse_bedmethyl_reader,
 };
 pub use analytics_model::GeneticModel;
 pub use analytics_pca::{Pca, PcaLoadings, PcaOptions};
@@ -232,8 +233,10 @@ pub use analytics_relatives::{RelatedPair, RelativesReport};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
 pub use analytics_site_planes::{AllelesByWindow, SiteLimits, SitePlan, allele_window};
 pub use analytics_tr::{
-    MAGIC_TR_V1, TrCatalog, TrLocusRecord, TrLocusStats, TrOutlierHit, TrOutlierQuery,
-    TrSampleCall, known_pathogenic_units, parse_trgt_vcf, repeat_motif_digest,
+    ClinicalRepeatThreshold, MAGIC_TR_V1, RepeatInheritance, TrAlleleCall, TrCatalog,
+    TrClinicalClass, TrLocusRecord, TrLocusStats, TrOutlierHit, TrOutlierQuery, TrSampleCall,
+    canonical_motif, known_pathogenic_units, match_clinical_threshold, parse_trgt_vcf,
+    parse_trgt_vcf_reader, repeat_motif_digest,
 };
 pub use analytics_trios::{NewAllele, NewAlleles, Sources, Trio, TrioPlan};
 pub use analytics_upd::{TrioSites, UpdCalls, UpdCounts, UpdKind, UpdParams, UpdSegment};

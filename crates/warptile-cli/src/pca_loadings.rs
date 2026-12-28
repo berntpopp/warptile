@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use warptile_catalog::{AllelesByWindow, PcaLoadings, WarptileEngine, allele_window};
-use warptile_core::{AlleleUid, CoreError};
+use warptile_core::{AlleleUid, CoreError, assembly_names};
 
 use crate::analytics_input::{Found, find_named};
 use crate::cmd_ld::for_each_name;
@@ -226,6 +226,7 @@ pub struct Fitted {
 
 /// A line of the table of loadings.
 struct Line<'a> {
+    chrom: String,
     allele: [&'a str; 4],
     frequency: f64,
     values: Vec<f64>,
@@ -237,6 +238,34 @@ impl Line<'_> {
         self.frequency = 1.0 - self.frequency;
         self.values.iter_mut().for_each(|value| *value = -*value);
     }
+}
+
+/// Whether two coordinate-system names denote the same human assembly (e.g. `GRCh37`/`hg19`/`b37`
+/// or `GRCh38`/`hg38`).
+fn same_assembly(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let names = assembly_names(a);
+    !names.is_empty() && names == assembly_names(b)
+}
+
+/// Harmonizes `chr1` <-> `1` against `meta.contigs` so `GRCh37` (`1..22`) and `hg19` (`chr1..chr22`)
+/// references match stores using either contig prefix convention.
+fn harmonize_contig(name: &str, meta: &StoreMeta) -> String {
+    if meta.contigs.id_of(name).is_some() {
+        return name.to_owned();
+    }
+    if let Some(stripped) = name.strip_prefix("chr")
+        && meta.contigs.id_of(stripped).is_some()
+    {
+        return stripped.to_owned();
+    }
+    let with_chr = format!("chr{name}");
+    if meta.contigs.id_of(&with_chr).is_some() {
+        return with_chr;
+    }
+    name.to_owned()
 }
 
 /// Reads loadings and finds their alleles in a store, which does not have to list all.
@@ -258,7 +287,7 @@ pub fn read_loadings(
     let header =
         |name: &str| header(&text, name).ok_or_else(|| bad(path, &format!("no line {name}")));
     let (theirs, ours) = (header(COORDINATES)?, coord_system_of(engine));
-    if theirs != ours {
+    if !same_assembly(theirs, ours) {
         return Err(bad(
             path,
             &format!("the positions are those of {theirs}, and the store has {ours}"),
@@ -279,7 +308,9 @@ pub fn read_loadings(
         let wrong = || bad(path, &format!("line {nth} is malformed"));
         let (allele, values) = columns.split_first_chunk::<4>().ok_or_else(wrong)?;
         let (&[counted, frequency], values) = values.split_first_chunk().ok_or_else(wrong)?;
+        let [chrom_raw, _, reference, alt] = *allele;
         let mut line = Line {
+            chrom: harmonize_contig(chrom_raw, meta),
             allele: *allele,
             frequency: number(frequency)?,
             values: values
@@ -287,7 +318,6 @@ pub fn read_loadings(
                 .map(|value| number(value))
                 .collect::<Result<_, _>>()?,
         };
-        let [_, _, reference, alt] = *allele;
         let is_known = counted == alt || counted == reference;
         let varies = line.frequency > 0.0 && line.frequency < 1.0;
         if !is_known || !varies || reference == alt || values.len() != eigenvalues.len() {
@@ -316,10 +346,13 @@ pub fn read_loadings(
         listed: 0,
         swapped: 0,
     };
-    let as_named: Vec<[&str; 4]> = lines.iter().map(|line| line.allele).collect();
-    let turned: Vec<[&str; 4]> = as_named
+    let as_named: Vec<[&str; 4]> = lines
         .iter()
-        .map(|[c, p, r, a]| [*c, *p, *a, *r])
+        .map(|l| [l.chrom.as_str(), l.allele[1], l.allele[2], l.allele[3]])
+        .collect();
+    let turned: Vec<[&str; 4]> = lines
+        .iter()
+        .map(|l| [l.chrom.as_str(), l.allele[1], l.allele[3], l.allele[2]])
         .collect();
     let found = find_named(&as_named, meta)?;
     let found: Vec<_> = found.into_iter().zip(find_named(&turned, meta)?).collect();

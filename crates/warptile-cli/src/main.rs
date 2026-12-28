@@ -39,7 +39,6 @@ mod chromosome_depth;
 mod cleanup;
 mod cmd_analytics;
 mod cmd_ancestry;
-mod cmd_ancestry_grch37;
 mod cmd_annotate;
 mod cmd_bench;
 mod cmd_callsets;

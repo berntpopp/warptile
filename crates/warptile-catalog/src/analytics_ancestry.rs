@@ -40,6 +40,9 @@ struct Population {
     /// Constant terms of the log t-density (independent of `scores` and `variances`).
     log_const: f64,
     freedom: f64,
+    /// Leave-one-out NLL-calibrated within-group temperature (`1.0` for well-separated populations,
+    /// `> 1.0` for overlapping neighbouring populations such as GBR/CEU or ITU/STU).
+    hier_tau: f64,
 }
 
 /// Reference populations among the first components.
@@ -68,7 +71,8 @@ pub struct AncestryPlace {
 }
 
 /// Hierarchical two-stage ancestry placement calibrating overconfident probabilities between
-/// closely neighbouring populations (e.g., GBR/CEU, ITU/STU) and guarding sparse exome/array projections.
+/// closely neighbouring populations via per-population LOO temperature scaling, and reporting
+/// variance-adjusted group separation ratio for sparse exome/array admixed guarding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HierarchicalPlace {
     /// Flat Stage-1 placement (identical to [`AncestryModel::place`]).
@@ -79,11 +83,8 @@ pub struct HierarchicalPlace {
     pub within_group_probability: f64,
     /// Runner-up population index in [`AncestryModel::populations`] within the same group, if any.
     pub neighbour_population: Option<usize>,
-    /// Uninflated typicality (using zero missingness variance) to prevent sparse exome/array
-    /// variance inflation from falsely assigning admixed or out-of-reference samples.
-    pub point_typical: Vec<f64>,
-    /// Ratio of second-nearest to nearest group Mahalanobis distance (`> 1.0` = well-separated,
-    /// near `1.0` = equidistant / potentially admixed).
+    /// Ratio of second-nearest to nearest group variance-adjusted Mahalanobis distance
+    /// (`> 1.0` = well-separated; near `1.0` = equidistant / potentially admixed).
     pub separation_ratio: f64,
 }
 
@@ -127,6 +128,7 @@ impl AncestryModel {
         groups.dedup();
 
         let mut scatters = Vec::with_capacity(names.len());
+        let mut member_rows: Vec<Vec<&[f64]>> = Vec::with_capacity(names.len());
         let mut shared: Vec<Vec<f64>> = (1..=components).map(|n| vec![0.0; n]).collect();
         for name in &names {
             let rows = people.iter().filter(|p| (p.group, p.population) == *name);
@@ -145,6 +147,7 @@ impl AncestryModel {
             for (all, sum) in shared.iter_mut().flatten().zip(sums.iter().flatten()) {
                 *all += sum;
             }
+            member_rows.push(rows);
             scatters.push((name.0, count, mean, sums));
         }
         let freedom = usize_to_f64(people.len().saturating_sub(names.len()));
@@ -166,7 +169,6 @@ impl AncestryModel {
         let classes = scatters.into_iter().map(|(group, count, mean, mut sums)| {
             let freedom = count - 1.0 + SHARED;
             for (sum, all) in sums.iter_mut().flatten().zip(shared.iter().flatten()) {
-                // The mean is uncertain, too.
                 *sum = SHARED.mul_add(*all, *sum) / freedom * (1.0 + 1.0 / count);
             }
             let lower = cholesky(&sums, f64::MIN_POSITIVE)?;
@@ -190,11 +192,17 @@ impl AncestryModel {
                 log_det,
                 log_const,
                 freedom,
+                hier_tau: 1.0,
             })
         });
-        let classes: Option<Vec<Population>> = classes.collect();
+        let mut classes: Vec<Population> = classes
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("a component does not vary within populations"))?;
+
+        calibrate_loo_temperatures(&mut classes, &member_rows, components);
+
         Ok(Self {
-            classes: classes.ok_or_else(|| bad("a component does not vary within populations"))?,
+            classes,
             groups: groups.into_iter().map(ToOwned::to_owned).collect(),
             populations: names.iter().map(|(_, name)| (*name).to_owned()).collect(),
             components,
@@ -206,10 +214,25 @@ impl AncestryModel {
         self.classes.iter().map(|class| class.group)
     }
 
+    /// Per-population LOO-calibrated hierarchical temperature (`1.0` = sharp, `> 1.0` = tempered).
+    #[must_use]
+    pub fn population_temperature(&self, pop_idx: usize) -> f64 {
+        self.classes.get(pop_idx).map_or(1.0, |c| c.hier_tau)
+    }
+
     /// Compares a person with all populations. `variances` are the squared errors of the scores. `None`
     /// without a place.
     #[must_use]
     pub fn place(&self, scores: &[f64], variances: &[f64]) -> Option<AncestryPlace> {
+        self.place_with_distances(scores, variances)
+            .map(|(place, _)| place)
+    }
+
+    fn place_with_distances(
+        &self,
+        scores: &[f64],
+        variances: &[f64],
+    ) -> Option<(AncestryPlace, Vec<f64>)> {
         let scores = scores.get(..self.components)?;
         let variances = variances.get(..self.components)?;
         if scores.iter().chain(variances).any(|v| !v.is_finite()) {
@@ -217,6 +240,7 @@ impl AncestryModel {
         }
         let mut typical = vec![0.0_f64; self.groups.len()];
         let mut logs = Vec::with_capacity(self.classes.len());
+        let mut group_min_dist = vec![f64::INFINITY; self.groups.len()];
         let dimensions = usize_to_f64(self.components);
         let zero_variance = variances.iter().all(|v| *v == 0.0);
         let mut apart = vec![0.0_f64; self.components];
@@ -244,9 +268,12 @@ impl AncestryModel {
                 *dst = x - m;
             }
             let distance: f64 = solve_lower(lower, &apart).iter().map(|z| z * z).sum();
+            let d_sqrt = distance.max(0.0).sqrt();
+            if let Some(slot) = group_min_dist.get_mut(class.group) {
+                *slot = slot.min(d_sqrt);
+            }
             let half = f64::midpoint(class.freedom, dimensions);
             logs.push(class.log_const - size - half * (distance / class.freedom).ln_1p());
-            // The distance divided by the number of components follows an F distribution.
             let whole = class.freedom + distance;
             let share = regularized_beta(
                 0.5 * class.freedom,
@@ -270,67 +297,52 @@ impl AncestryModel {
                 *group += probability;
             }
         }
-        Some(AncestryPlace {
-            groups,
-            populations,
-            typical,
-        })
+        Some((
+            AncestryPlace {
+                groups,
+                populations,
+                typical,
+            },
+            group_min_dist,
+        ))
     }
 
-    /// Two-stage hierarchical ancestry placement that calibrates within-group neighbouring-population
-    /// probabilities via sibling Mahalanobis overlap temperature scaling, and computes uninflated
-    /// typicality plus separation ratio for sparse exome/array admixed-sample guarding.
+    /// Two-stage hierarchical ancestry placement applying per-population LOO-calibrated
+    /// temperature scaling (so overlapping neighbours like GBR/CEU are tempered while
+    /// well-separated siblings like FIN stay sharp) and variance-adjusted group separation ratio.
     #[must_use]
-    #[expect(clippy::too_many_lines, reason = "two-stage hierarchical placement")]
     pub fn place_hierarchical(
         &self,
         scores: &[f64],
         variances: &[f64],
     ) -> Option<HierarchicalPlace> {
-        let flat = self.place(scores, variances)?;
-        let zero_var = vec![0.0_f64; self.components];
-        let uninflated = self.place(scores, &zero_var)?;
+        let (flat, mut group_min_dist) = self.place_with_distances(scores, variances)?;
 
-        // Compute pairwise sibling overlap temperature per superpopulation group.
-        // Closely overlapping neighbours (e.g. GBR/CEU, ITU/STU) have small Mahalanobis distance D,
-        // yielding temperature > 1.0 that tempers overconfident log-likelihood ratios while leaving
-        // well-separated populations sharp.
-        let mut group_temps = vec![1.0_f64; self.groups.len()];
-        for (g_idx, temp) in group_temps.iter_mut().enumerate() {
-            let members: Vec<&Population> =
-                self.classes.iter().filter(|c| c.group == g_idx).collect();
-            if members.len() < 2 {
-                continue;
-            }
-            let mut min_mahal_sq = f64::INFINITY;
-            let mut diff = vec![0.0_f64; self.components];
-            for (i, a) in members.iter().enumerate() {
-                for b in members.iter().skip(i.saturating_add(1)) {
-                    for ((dst, xa), xb) in diff.iter_mut().zip(&a.mean).zip(&b.mean) {
-                        *dst = xa - xb;
-                    }
-                    let d_a: f64 = solve_lower(&a.lower, &diff).iter().map(|z| z * z).sum();
-                    let d_b: f64 = solve_lower(&b.lower, &diff).iter().map(|z| z * z).sum();
-                    min_mahal_sq = min_mahal_sq.min(f64::midpoint(d_a, d_b));
-                }
-            }
-            let d = min_mahal_sq.max(0.0).sqrt();
-            // Smooth empirical-Bayes overlap calibration: D >= 4.0 -> tau ~ 1.0; D ~ 1.0 -> tau ~ 2.25.
-            let overlap = (-0.25 * d * d).exp();
-            *temp = 1.0 + 1.6 * overlap;
-        }
-
-        // Recompute within-group calibrated probabilities: P(pop | group, x) proportional to P_flat^(1/tau).
         let mut cal_pops = vec![0.0_f64; self.classes.len()];
         for (g_idx, &group_prob) in flat.groups.iter().enumerate() {
-            let tau = group_temps.get(g_idx).copied().unwrap_or(1.0);
-            let inv_tau = tau.recip();
             let member_indices: Vec<usize> = self
                 .classes
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, c)| (c.group == g_idx).then_some(idx))
                 .collect();
+            let top_in_group = member_indices
+                .iter()
+                .copied()
+                .max_by(|a, b| {
+                    let pa = flat.populations.get(*a).copied().unwrap_or(0.0);
+                    let pb = flat.populations.get(*b).copied().unwrap_or(0.0);
+                    pa.total_cmp(&pb)
+                })
+                .unwrap_or(0);
+            // B-H3: use the top population's own LOO-calibrated temperature so well-separated
+            // siblings (e.g. FIN with tau=1.0) are never blurred by another overlapping pair.
+            let tau = self
+                .classes
+                .get(top_in_group)
+                .map_or(1.0, |c| c.hier_tau)
+                .max(1.0);
+            let inv_tau = tau.recip();
             let max_log = member_indices
                 .iter()
                 .filter_map(|&idx| flat.populations.get(idx).copied())
@@ -369,7 +381,6 @@ impl AncestryModel {
             }
         }
 
-        // Find best population and closest same-group neighbour.
         let (best_pop, best_pop_prob) = cal_pops
             .iter()
             .copied()
@@ -395,23 +406,7 @@ impl AncestryModel {
             })
             .map(|(idx, _)| idx);
 
-        // Compute group-level Mahalanobis separation ratio (second-nearest / nearest).
-        let scores_c = scores.get(..self.components)?;
-        let mut group_min_dist = vec![f64::INFINITY; self.groups.len()];
-        let mut apart = vec![0.0_f64; self.components];
-        for class in &self.classes {
-            for ((dst, x), m) in apart.iter_mut().zip(scores_c).zip(&class.mean) {
-                *dst = x - m;
-            }
-            let d = solve_lower(&class.lower, &apart)
-                .iter()
-                .map(|z| z * z)
-                .sum::<f64>()
-                .sqrt();
-            if let Some(slot) = group_min_dist.get_mut(class.group) {
-                *slot = slot.min(d);
-            }
-        }
+        // B-H4: variance-adjusted group separation ratio accounts for sparse projection error.
         group_min_dist.sort_by(f64::total_cmp);
         let nearest_d = group_min_dist.first().copied().unwrap_or(1.0).max(1e-6);
         let second_d = group_min_dist.get(1).copied().unwrap_or(nearest_d);
@@ -422,9 +417,99 @@ impl AncestryModel {
             populations: cal_pops,
             within_group_probability,
             neighbour_population,
-            point_typical: uninflated.typical,
             separation_ratio,
         })
+    }
+}
+
+/// Calibrates per-population within-group temperature `hier_tau >= 1.0` by minimizing
+/// leave-one-out negative log-likelihood on reference members of each population.
+/// Well-separated populations achieve `hier_tau == 1.0`; overlapping sibling pairs (GBR/CEU,
+/// ITU/STU) receive calibrated tempering matching their empirical LOO accuracy.
+fn calibrate_loo_temperatures(
+    classes: &mut [Population],
+    member_rows: &[Vec<&[f64]>],
+    components: usize,
+) {
+    let dimensions = usize_to_f64(components);
+    let mut apart = vec![0.0_f64; components];
+    let mut taus = vec![1.0_f64; classes.len()];
+
+    for (pop_idx, rows) in member_rows.iter().enumerate() {
+        let Some(own_group) = classes.get(pop_idx).map(|c| c.group) else {
+            continue;
+        };
+        let siblings: Vec<usize> = classes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| (c.group == own_group).then_some(idx))
+            .collect();
+        if siblings.len() < 2 || rows.len() < 2 {
+            continue;
+        }
+        let Some(own_pos) = siblings.iter().position(|&idx| idx == pop_idx) else {
+            continue;
+        };
+        let n_own = usize_to_f64(rows.len());
+        let loo_scale = (n_own / (n_own - 1.0)).powi(2);
+
+        // Precompute LOO within-group log-densities for every reference member of `pop_idx`.
+        let mut sample_logs: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let mut logs = Vec::with_capacity(siblings.len());
+            for &sib_idx in &siblings {
+                let Some(class) = classes.get(sib_idx) else {
+                    continue;
+                };
+                for ((dst, x), m) in apart.iter_mut().zip(row).zip(&class.mean) {
+                    *dst = x - m;
+                }
+                let mut dist_sq: f64 = solve_lower(&class.lower, &apart)
+                    .iter()
+                    .map(|z| z * z)
+                    .sum();
+                if sib_idx == pop_idx {
+                    dist_sq *= loo_scale;
+                }
+                let half = f64::midpoint(class.freedom, dimensions);
+                logs.push(
+                    class.log_const - class.log_det - half * (dist_sq / class.freedom).ln_1p(),
+                );
+            }
+            sample_logs.push(logs);
+        }
+
+        // Minimize LOO NLL over tau in [1.0, 6.0] (51-point grid).
+        let nll = |tau: f64| -> f64 {
+            let inv = tau.recip();
+            let mut loss = 0.0_f64;
+            for logs in &sample_logs {
+                let max_l = logs
+                    .iter()
+                    .map(|l| l * inv)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let sum_exp: f64 = logs.iter().map(|l| (l * inv - max_l).exp()).sum();
+                let own_l = logs.get(own_pos).copied().unwrap_or(0.0) * inv;
+                loss -= own_l - max_l - sum_exp.ln();
+            }
+            loss
+        };
+        let mut best_tau = 1.0_f64;
+        let mut best_loss = nll(1.0);
+        for step in 1..=50_u32 {
+            let cand = 1.0 + f64::from(step) * 0.1;
+            let loss = nll(cand);
+            if loss + 1e-9 < best_loss {
+                best_loss = loss;
+                best_tau = cand;
+            }
+        }
+        if let Some(slot) = taus.get_mut(pop_idx) {
+            *slot = best_tau;
+        }
+    }
+    for (class, tau) in classes.iter_mut().zip(taus) {
+        class.hier_tau = tau;
     }
 }
 

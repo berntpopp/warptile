@@ -5,9 +5,7 @@ use std::fs;
 
 use rayon::prelude::*;
 use warptile_catalog::{CallsetStatus, Fact, WarptileEngine, allele_linear_locus};
-use warptile_core::{
-    AlleleUid, CallsetId, ConsequenceClass, CoreError, GlobalSubjectId, VariantClass, WindowId,
-};
+use warptile_core::{AlleleUid, CallsetId, CoreError, GlobalSubjectId, VariantClass, WindowId};
 use warptile_io::CohortVariantSite;
 use warptile_stripe::AlleleAnnotationTable;
 
@@ -242,21 +240,7 @@ impl StoreMeta {
             let bytes = fs::read(&path)
                 .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
             let table = AlleleAnnotationTable::decode(&bytes)?;
-            let mut rebuilt = AlleleAnnotationTable::new(table.window());
-            let mut changed = false;
-            for row_idx in 0..table.len() {
-                let row_u32 = u32::try_from(row_idx).unwrap_or(u32::MAX);
-                if let (Some(uid), Some(set)) =
-                    (table.allele_uid(row_u32), table.consequences(row_u32))
-                {
-                    if pruned_uids.contains(&uid) {
-                        changed = true;
-                    } else {
-                        let classes: Vec<ConsequenceClass> = set.iter().collect();
-                        rebuilt.insert_allele(uid, &classes)?;
-                    }
-                }
-            }
+            let (rebuilt, changed) = table.retain_rows(|uid| !pruned_uids.contains(&uid))?;
             if changed {
                 if rebuilt.is_empty() {
                     fs::remove_file(&path).map_err(|e| {

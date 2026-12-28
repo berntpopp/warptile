@@ -16,24 +16,69 @@ pub struct DiagnoseAlleleAnnotation {
     pub consequences: ConsequenceSet,
     /// Pre-indexed clinical scores (`AlphaMissense`, `SpliceAI`, `CADD` v1.7, `ClinVar`, `gnomAD` AF, gene).
     pub scores: ClinicalScores,
+    /// All overlapping HGNC gene symbols (preserves multi-gene overlap instead of last-wins).
+    pub gene_symbols: Vec<String>,
+}
+
+impl DiagnoseAlleleAnnotation {
+    /// Returns all non-empty gene symbols associated with this allele.
+    #[must_use]
+    pub fn all_genes(&self) -> Vec<String> {
+        let mut genes = Vec::new();
+        for g in &self.gene_symbols {
+            let t = g.trim();
+            if !t.is_empty()
+                && t != "."
+                && !genes.iter().any(|x: &String| x.eq_ignore_ascii_case(t))
+            {
+                genes.push(t.to_owned());
+            }
+        }
+        if let Some(primary) = self.scores.gene_symbol.as_deref() {
+            for part in primary.split([',', ';']) {
+                let t = part.trim();
+                if !t.is_empty()
+                    && t != "."
+                    && !genes.iter().any(|x: &String| x.eq_ignore_ascii_case(t))
+                {
+                    genes.push(t.to_owned());
+                }
+            }
+        }
+        genes
+    }
+
+    /// Whether this allele qualifies for `ClinVar` P/LP rescue (`Pathogenic` or `Likely_pathogenic`
+    /// with at least `1` review gold star).
+    #[must_use]
+    pub fn is_clinvar_plp_rescue(&self) -> bool {
+        self.scores
+            .clinvar_clnsig
+            .is_some_and(ClinVarSignificance::is_pathogenic_or_likely)
+            && self.scores.clinvar_review_stars.unwrap_or(0) >= 1
+    }
 }
 
 /// Inheritance / segregation classification of a diagnostic candidate variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum InheritanceClass {
-    /// Absent in both required parents (with whole parent calls).
+    /// Absent in all required parents (verified with whole non-half-called parent genotypes).
     DeNovo,
-    /// Two rare alleles in the same gene proven in trans (by trio parent-of-origin or read-backed phase).
+    /// Two rare alleles in the same gene proven in trans (by trio parent-of-origin or same-PS phase).
     CompoundHetTrans,
-    /// Homozygous alternate variant inside a uniparental isodisomy segment.
+    /// Biallelic (`1/1` or `ALT/*`) variant inside a uniparental isodisomy segment.
     HomozygousInUpd,
-    /// Homozygous alternate variant inside a proband run of homozygosity (ROH).
+    /// Biallelic (`1/1` or `ALT/*`) variant inside a proband run of homozygosity (ROH).
     HomozygousInRoh,
-    /// Homozygous alternate variant (compatible with autosomal recessive inheritance).
+    /// Biallelic (`1/1` or `ALT/*`) variant compatible with autosomal recessive inheritance.
     HomozygousRecessive,
-    /// Hemizygous variant on non-PAR `chrX` in a male proband.
+    /// Hemizygous variant on non-PAR `chrX` (XY/XYY male or X0 female).
     HemizygousXL,
-    /// Two rare alleles in the same gene without phase or parental proof yet.
+    /// Variant on `chrM` (maternal / mitochondrial inheritance).
+    Mitochondrial,
+    /// Variant on `chrY` (paternal / Y-linked inheritance).
+    YLinked,
+    /// Two rare alleles in the same gene without same-PS phase or parental proof yet.
     CompoundHetPossible,
     /// Heterozygous rare variant compatible with autosomal dominant / haploinsufficient disease.
     AutosomalDominant,
@@ -52,6 +97,8 @@ impl InheritanceClass {
             Self::HomozygousInRoh => "hom_in_roh",
             Self::HomozygousRecessive => "hom_recessive",
             Self::HemizygousXL => "hemizygous_xl",
+            Self::Mitochondrial => "mitochondrial",
+            Self::YLinked => "y_linked",
             Self::CompoundHetPossible => "compound_het_possible",
             Self::AutosomalDominant => "autosomal_dominant",
             Self::CompoundHetCis => "compound_het_cis",
@@ -61,18 +108,27 @@ impl InheritanceClass {
 
 /// Configuration for [`WarptileEngine::diagnose_proband`](crate::WarptileEngine::diagnose_proband).
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent diagnostic pipeline feature switches"
+)]
 pub struct DiagnoseParams {
-    /// Maximum Axis-3 internal cohort `AF = AC / AN` for recessive / compound-het candidates.
+    /// Maximum Axis-3 background cohort `AF` for recessive / compound-het candidates.
     pub max_internal_af: f64,
-    /// Maximum Axis-3 internal cohort `AF` for dominant / de novo candidates.
+    /// Maximum Axis-3 background cohort `AF` for dominant / de novo candidates.
     pub max_dominant_af: f64,
-    /// Maximum Axis-3 internal cohort homozygous-alt carrier count (`<= 2` default for AR).
+    /// Minimum background alternate allele count required before `bg_af` filtering applies
+    /// (prevents a single background carrier in a tiny cohort from filtering out a causal allele).
+    pub min_bg_ac_to_filter: u64,
+    /// Maximum Axis-3 background cohort homozygous-alt carrier count (`<= 2` default for AR).
     pub max_internal_hom: u64,
     /// Minimum Axis-3 internal `AN` required (0 disables low-AN filtering).
     pub min_internal_an: u64,
-    /// Maximum external `gnomAD` AF (when annotated).
+    /// Maximum external `gnomAD` AF (when annotated; bypassed for `ClinVar` P/LP rescue).
     pub max_gnomad_af: f64,
-    /// Include `CompoundHetCis` pairs in output (demoted by score).
+    /// Exclude `ClinVar` Benign / `Likely_benign` variants before compound-het grouping and output.
+    pub exclude_benign: bool,
+    /// Label cis-only gene pairs as `CompoundHetCis` instead of falling through to single-variant.
     pub include_cis: bool,
     /// Evaluate proband ROH and annotate `in_roh` / `F_ROH`.
     pub evaluate_roh: bool,
@@ -91,9 +147,11 @@ impl Default for DiagnoseParams {
         Self {
             max_internal_af: 0.01,
             max_dominant_af: 0.002,
+            min_bg_ac_to_filter: 2,
             max_internal_hom: 2,
             min_internal_an: 0,
             max_gnomad_af: 0.01,
+            exclude_benign: true,
             include_cis: false,
             evaluate_roh: true,
             evaluate_upd: true,
@@ -103,6 +161,9 @@ impl Default for DiagnoseParams {
         }
     }
 }
+
+/// Phase-set-aware haplotype phase for one proband heterozygous allele: `((modality, phase_set), is_first)`.
+pub type ProbandPhaseMap = AlleleUidHashMap<((u8, Option<u32>), bool)>;
 
 /// Request inputs for [`WarptileEngine::diagnose_proband`](crate::WarptileEngine::diagnose_proband).
 pub struct DiagnoseRequest<'a> {
@@ -116,6 +177,9 @@ pub struct DiagnoseRequest<'a> {
     pub region: GwasRegion,
     /// Pre-loaded per-allele clinical annotations (`AlleleAnnotationTable` / `.wann` / TSV).
     pub annotations: &'a AlleleUidHashMap<DiagnoseAlleleAnnotation>,
+    /// Optional capsule-verified phase sets (`PhaseSource`) for proband heterozygous alleles.
+    /// When `None` or when two alleles have different phase sets, compound-het stays `Possible`.
+    pub proband_phase: Option<&'a ProbandPhaseMap>,
     /// Optional GA4GH Phenopacket / HPO phenotype context.
     pub phenotype: Option<&'a PhenopacketQuery>,
     /// Optional HPO gene-to-phenotype prioritizer.
@@ -131,7 +195,7 @@ pub struct PedigreeSanity {
     pub mendelian_errors: u64,
     /// Fraction of sites with a Mendelian violation.
     pub mendelian_error_rate: f64,
-    /// Flagged if `mendelian_error_rate > 0.05` or UPD spans `> 2` chromosomes.
+    /// Flagged if `mendelian_error_rate > 0.05` (with `>= 10` informative sites) or UPD spans `> 2` chromosomes.
     pub doubtful_parents: bool,
 }
 
@@ -140,75 +204,52 @@ pub struct PedigreeSanity {
 pub struct DiagnoseCandidate {
     /// 1-based rank after composite diagnostic scoring.
     pub rank: u32,
-    /// Contig identifier.
     pub contig: ContigId,
-    /// 0-based position.
     pub pos_0based: u32,
-    /// Canonical [`AlleleUid`].
     pub allele_uid: AlleleUid,
-    /// Annotated HGNC gene symbol (or `"."` if intergenic/unannotated).
     pub gene_symbol: String,
-    /// Segregation / inheritance classification.
     pub inheritance: InheritanceClass,
-    /// Proband alternate allele copies (`1` = het/hemi, `2` = hom-alt).
     pub proband_copies: u8,
-    /// Father alternate copies (`None` if missing or singleton).
     pub father_copies: Option<u8>,
-    /// Mother alternate copies (`None` if missing or singleton).
     pub mother_copies: Option<u8>,
-    /// Axis-3 internal cohort alternate allele count (`AC`).
     pub internal_ac: u64,
-    /// Axis-3 internal cohort called allele number (`AN`, excluding `*`).
     pub internal_an: u64,
-    /// Axis-3 internal cohort `AF = AC / AN`.
     pub internal_af: f64,
-    /// Axis-3 internal cohort homozygous-alt count.
     pub internal_hom_count: u64,
-    /// Clinical pathogenicity annotations.
     pub scores: ClinicalScores,
-    /// Functional consequence bitmask.
     pub consequences: ConsequenceSet,
-    /// Whether this locus lies inside a proband ROH segment.
     pub in_roh: bool,
-    /// UPD segment kind overlapping this locus, if any.
     pub in_upd: Option<String>,
-    /// Normalized HPO Information-Content similarity score in `[0.0, 1.0]`.
+    /// True if this variant exceeded an AF/hom filter and was rescued by `ClinVar` P/LP (`>=1` star).
+    pub clinvar_rescued: bool,
     pub hpo_score: f64,
-    /// Matched proband HPO terms for this gene.
     pub matched_hpo: Vec<String>,
-    /// Partner variant 0-based position for compound-het pairs.
     pub partner_pos_0based: Option<u32>,
-    /// Composite diagnostic score (higher is more likely causal).
     pub diagnostic_score: f64,
 }
 
 /// Complete diagnostic report returned by [`WarptileEngine::diagnose_proband`](crate::WarptileEngine::diagnose_proband).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiagnoseReport {
-    /// Ranked diagnostic candidate variants.
     pub candidates: Vec<DiagnoseCandidate>,
-    /// Proband ROH segments (if `evaluate_roh`).
     pub roh_segments: Vec<RohSegment>,
-    /// Proband autosomal `F_ROH` (`0.0` if ROH disabled or no autosomal span).
-    pub f_roh: f64,
-    /// Trio UPD segments (if both parents provided and `evaluate_upd`).
+    pub f_roh: Option<f64>,
     pub upd_segments: Vec<UpdSegment>,
-    /// Trio Mendelian sanity check (if both parents provided).
     pub pedigree_sanity: Option<PedigreeSanity>,
-    /// Total proband non-ref variants scanned before Axis-3 cohort filtering.
     pub variants_scanned: u64,
-    /// Variants removed by Axis-3 internal cohort `AF`/`AN`/`hom` artifact filters.
     pub filtered_by_internal_cohort: u64,
 }
 
-/// Computes the composite diagnostic score combining pathogenicity, inheritance, rarity, and HPO match.
+/// Computes the composite diagnostic score combining pathogenicity, inheritance, background rarity
+/// (awarded only when `bg_an >= 10`), and HPO match.
 #[must_use]
 pub fn score_candidate(
     inheritance: InheritanceClass,
     scores: &ClinicalScores,
     consequences: ConsequenceSet,
-    cohort_ac: u64,
-    cohort_freq: f64,
+    other_alt: u64,
+    other_called: u64,
+    bg_freq: f64,
     hpo_score: f64,
 ) -> f64 {
     let mut total = 0.0_f64;
@@ -262,18 +303,24 @@ pub fn score_candidate(
         InheritanceClass::DeNovo => 28.0,
         InheritanceClass::CompoundHetTrans | InheritanceClass::HomozygousInUpd => 26.0,
         InheritanceClass::HomozygousInRoh => 24.0,
-        InheritanceClass::HomozygousRecessive | InheritanceClass::HemizygousXL => 20.0,
+        InheritanceClass::HomozygousRecessive
+        | InheritanceClass::HemizygousXL
+        | InheritanceClass::Mitochondrial
+        | InheritanceClass::YLinked => 20.0,
         InheritanceClass::CompoundHetPossible => 14.0,
         InheritanceClass::AutosomalDominant => 10.0,
         InheritanceClass::CompoundHetCis => -18.0,
     };
 
-    if cohort_ac <= 1 {
-        total += 12.0;
-    } else if cohort_freq < 0.0005 {
-        total += 8.0;
-    } else if cohort_freq < 0.005 {
-        total += 4.0;
+    // A-H5: only grant internal cohort rarity bonus when there is real background cohort evidence.
+    if other_called >= 10 {
+        if other_alt == 0 {
+            total += 12.0;
+        } else if bg_freq < 0.0005 {
+            total += 8.0;
+        } else if bg_freq < 0.005 {
+            total += 4.0;
+        }
     }
 
     total += 35.0 * hpo_score.clamp(0.0, 1.0);

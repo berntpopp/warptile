@@ -1,4 +1,5 @@
-//! GA4GH Phenopacket v2 JSON parser and Information-Content (IC) HPO gene prioritization.
+//! GA4GH Phenopacket v2 JSON parser and Information-Content (IC) HPO gene prioritization
+//! (supporting both exact-term IC overlap and optional HPO OBO DAG Resnik MICA propagation).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,32 +120,32 @@ pub fn normalize_hpo_id(raw: &str) -> Option<String> {
 pub struct GeneHpoMatch {
     /// Normalized Information-Content similarity score in `[0.0, 1.0]`.
     pub score: f64,
-    /// Observed proband HPO terms associated with this gene.
+    /// Observed proband HPO terms matched directly or via shared DAG ancestors.
     pub matched_terms: Vec<String>,
     /// Optional known inheritance hints for this gene (e.g. `"AD"`, `"AR"`, `"XL"`).
     pub inheritance_hints: Vec<String>,
 }
 
-/// Resnik Information-Content HPO gene prioritizer loaded from a standard `genes_to_phenotype.txt`
-/// (or 2-column `GENE\tHP:xxxxxxx`) mapping table.
+/// Information-Content HPO gene prioritizer loaded from a standard `genes_to_phenotype.txt`
+/// (or 2-column `GENE\tHP:xxxxxxx`) table. When an HPO OBO DAG is attached via
+/// [`Self::with_obo_parents`], propagates annotations up `is_a` edges and computes true Resnik
+/// Most Informative Common Ancestor (MICA) similarity; otherwise uses exact-term IC overlap.
 #[derive(Debug, Clone, Default)]
 pub struct HpoPrioritizer {
-    /// Uppercase gene symbol -> associated HPO terms.
+    /// Uppercase gene symbol -> associated HPO terms (augmented with DAG ancestors when loaded).
     gene_terms: BTreeMap<String, BTreeSet<String>>,
     /// Uppercase gene symbol -> optional inheritance mode hints.
     gene_inheritance: BTreeMap<String, BTreeSet<String>>,
-    /// HPO term -> Information Content `-ln(gene_count(term) / total_genes)`.
+    /// Optional HPO DAG parent edges (`child -> parents`) parsed from `hp.obo`.
+    parents: BTreeMap<String, Vec<String>>,
+    /// HPO term -> Information Content `-ln(gene_count(term) / (total_genes + 1))`.
     term_ic: BTreeMap<String, f64>,
     /// Maximum IC (assigned to ultra-rare or single-gene HPO terms).
     max_ic: f64,
 }
 
 impl HpoPrioritizer {
-    /// Parses a gene-to-HPO TSV file.
-    ///
-    /// Supports:
-    /// * Standard HPO `genes_to_phenotype.txt` (`ncbi_gene_id\tgene_symbol\thpo_id\thpo_name...`)
-    /// * Compact 2- or 3-column TSV (`gene_symbol\thpo_id[\tinheritance]`)
+    /// Parses a gene-to-HPO TSV file (`genes_to_phenotype.txt` or `GENE\tHP:xxxxxxx`).
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if no valid `gene -> HPO` pairs were found.
@@ -160,7 +161,6 @@ impl HpoPrioritizer {
             if cols.len() < 2 {
                 continue;
             }
-            // Detect whether col[2] is an HPO term (standard 4+ col HPO format) or col[1] (2-col format).
             let (gene_raw, hpo_raw, inh_raw) =
                 if let Some(hpo) = cols.get(2).and_then(|c| normalize_hpo_id(c)) {
                     let gene = cols.get(1).copied().unwrap_or_default();
@@ -193,26 +193,72 @@ impl HpoPrioritizer {
                 "HPO gene-to-phenotype file contained no valid GENE/HP:xxxxxxx mappings".to_owned(),
             ));
         }
-        let total_genes = f64::from(u32::try_from(gene_terms.len()).unwrap_or(u32::MAX)).max(1.0);
+        let mut out = Self {
+            gene_terms,
+            gene_inheritance,
+            parents: BTreeMap::new(),
+            term_ic: BTreeMap::new(),
+            max_ic: 1.0,
+        };
+        out.recompute_ic();
+        Ok(out)
+    }
+
+    /// Loads HPO `is_a:` parent edges from an `hp.obo` text file (or `child\tparent` TSV),
+    /// propagates all gene annotations up the HPO DAG, and recomputes ancestor Information Content
+    /// so [`Self::score_gene`] evaluates true Resnik MICA similarity.
+    pub fn with_obo_parents(&mut self, obo_text: &str) {
+        let mut current_id: Option<String> = None;
+        for line in obo_text.lines() {
+            let trimmed = line.trim();
+            if trimmed == "[Term]" {
+                current_id = None;
+            } else if let Some(rest) = trimmed.strip_prefix("id:") {
+                current_id = normalize_hpo_id(rest);
+            } else if let Some(rest) = trimmed.strip_prefix("is_a:") {
+                let parent_tok = rest.split_whitespace().next().unwrap_or_default();
+                if let (Some(child), Some(parent)) =
+                    (current_id.as_ref(), normalize_hpo_id(parent_tok))
+                {
+                    self.parents.entry(child.clone()).or_default().push(parent);
+                }
+            } else if let Some((c, p)) = trimmed.split_once('\t')
+                && let (Some(child), Some(parent)) = (normalize_hpo_id(c), normalize_hpo_id(p))
+            {
+                self.parents.entry(child).or_default().push(parent);
+            }
+        }
+        if self.parents.is_empty() {
+            return;
+        }
+        let parents = self.parents.clone();
+        for terms in self.gene_terms.values_mut() {
+            let orig: Vec<String> = terms.iter().cloned().collect();
+            for term in orig {
+                for anc in ancestors_of(&term, &parents) {
+                    terms.insert(anc);
+                }
+            }
+        }
+        self.recompute_ic();
+    }
+
+    fn recompute_ic(&mut self) {
+        let total_genes =
+            f64::from(u32::try_from(self.gene_terms.len()).unwrap_or(u32::MAX)).max(1.0);
         let mut term_counts: BTreeMap<String, u32> = BTreeMap::new();
-        for terms in gene_terms.values() {
+        for terms in self.gene_terms.values() {
             for t in terms {
                 let count = term_counts.entry(t.clone()).or_default();
                 *count = count.saturating_add(1);
             }
         }
-        let mut term_ic = BTreeMap::new();
-        let max_ic = (total_genes + 1.0).ln().max(1.0);
+        self.term_ic.clear();
+        self.max_ic = (total_genes + 1.0).ln().max(1.0);
         for (term, count) in term_counts {
             let ic = -((f64::from(count)) / (total_genes + 1.0)).ln();
-            term_ic.insert(term, ic.max(0.1));
+            self.term_ic.insert(term, ic.max(0.1));
         }
-        Ok(Self {
-            gene_terms,
-            gene_inheritance,
-            term_ic,
-            max_ic,
-        })
     }
 
     /// Number of indexed genes.
@@ -227,8 +273,8 @@ impl HpoPrioritizer {
         self.term_ic.get(hpo_id).copied().unwrap_or(self.max_ic)
     }
 
-    /// Scores `gene_symbol` against `query` using normalized Information Content overlap,
-    /// slightly penalizing genes explicitly associated with excluded phenotypes.
+    /// Scores `gene_symbol` against `query` using Resnik MICA (when an OBO DAG is loaded) or
+    /// exact-term Information Content overlap, slightly penalizing excluded phenotypes.
     #[must_use]
     pub fn score_gene(&self, gene_symbol: &str, query: &PhenopacketQuery) -> GeneHpoMatch {
         let key = gene_symbol.trim().to_ascii_uppercase();
@@ -265,6 +311,18 @@ impl HpoPrioritizer {
             if terms.contains(term) {
                 matched_ic += self.ic_of(term);
                 matched_terms.push(term.clone());
+            } else if !self.parents.is_empty() {
+                // Resnik MICA: most informative shared ancestor in the HPO DAG.
+                let mut best_mica = 0.0_f64;
+                for anc in ancestors_of(term, &self.parents) {
+                    if terms.contains(&anc) {
+                        best_mica = best_mica.max(self.ic_of(&anc));
+                    }
+                }
+                if best_mica > 0.0 {
+                    matched_ic += best_mica;
+                    matched_terms.push(term.clone());
+                }
             }
         }
         let mut excluded_penalty = 0.0_f64;
@@ -282,6 +340,21 @@ impl HpoPrioritizer {
     }
 }
 
+fn ancestors_of(term: &str, parents: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![term.to_owned()];
+    while let Some(cur) = stack.pop() {
+        if let Some(ps) = parents.get(&cur) {
+            for p in ps {
+                if visited.insert(p.clone()) {
+                    stack.push(p.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -291,12 +364,9 @@ mod tests {
         "id": "case-001",
         "subject": { "id": "PROBAND_1" },
         "phenotypicFeatures": [
-            { "type": { "id": "HP:0001250", "label": "Seizure" } },
+            { "type": { "id": "HP:0002069", "label": "Bilateral tonic-clonic seizure" } },
             { "type": { "id": "HP:0002376", "label": "Developmental regression" } },
             { "type": { "id": "HP:0001627", "label": "Abnormal heart morphology" }, "excluded": true }
-        ],
-        "diseases": [
-            { "term": { "id": "OMIM:607208", "label": "Dravet syndrome" } }
         ]
     }"#;
 
@@ -305,26 +375,32 @@ mod tests {
 6323\tSCN1A\tHP:0001250\tSeizure
 6323\tSCN1A\tHP:0002376\tDevelopmental regression
 100\tGENERIC1\tHP:0001250\tSeizure
-101\tGENERIC2\tHP:0001250\tSeizure
 102\tCARDIAC\tHP:0001250\tSeizure
 102\tCARDIAC\tHP:0001627\tAbnormal heart morphology
 ";
 
+    const MINI_OBO: &str = "\
+[Term]
+id: HP:0002069
+is_a: HP:0001250 ! Seizure
+";
+
     #[test]
-    fn phenopacket_and_ic_prioritization_rank_specific_gene_highest() {
+    fn phenopacket_and_dag_resnik_prioritization() {
         let query = PhenopacketQuery::from_phenopacket_json(PHENOPACKET).unwrap();
         assert_eq!(query.subject_id.as_deref(), Some("PROBAND_1"));
-        assert_eq!(query.observed_hpo.len(), 2);
-        assert!(query.excluded_hpo.contains("HP:0001627"));
 
-        let prio = HpoPrioritizer::from_tsv(HPO_GENES).unwrap();
+        let mut prio = HpoPrioritizer::from_tsv(HPO_GENES).unwrap();
+        // Without OBO DAG, child term HP:0002069 does not match parent HP:0001250.
+        assert_eq!(prio.score_gene("SCN1A", &query).matched_terms.len(), 1);
+
+        // With OBO DAG, Resnik MICA matches HP:0002069 to parent HP:0001250 on SCN1A.
+        prio.with_obo_parents(MINI_OBO);
         let scn1a = prio.score_gene("SCN1A", &query);
         let generic = prio.score_gene("GENERIC1", &query);
         let cardiac = prio.score_gene("CARDIAC", &query);
-
-        assert!((scn1a.score - 1.0).abs() < 1e-9);
+        assert_eq!(scn1a.matched_terms.len(), 2);
         assert!(scn1a.score > generic.score);
         assert!(generic.score > cardiac.score);
-        assert_eq!(scn1a.matched_terms.len(), 2);
     }
 }

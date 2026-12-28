@@ -409,6 +409,20 @@ impl WarptileEngine {
         alleles: Option<&BTreeMap<WindowId, BTreeSet<AlleleUid>>>,
         params: &UpdParams,
     ) -> Result<UpdCalls, CoreError> {
+        self.uniparental_disomy_in_region(plan, alleles, GwasRegion::default(), params)
+    }
+
+    /// Like [`Self::uniparental_disomy`], restricted to the contig/window span of `region`.
+    ///
+    /// # Errors
+    /// Same as [`Self::uniparental_disomy`].
+    pub fn uniparental_disomy_in_region(
+        &self,
+        plan: &TrioPlan,
+        alleles: Option<&BTreeMap<WindowId, BTreeSet<AlleleUid>>>,
+        region: GwasRegion,
+        params: &UpdParams,
+    ) -> Result<UpdCalls, CoreError> {
         if !(params.error_rate > 0.0 && params.error_rate < 0.5) {
             return Err(CoreError::Codec(
                 "the error rate must lie between 0 and 0.5".to_owned(),
@@ -420,7 +434,12 @@ impl WarptileEngine {
             segments: Vec::new(),
             trios: vec![TrioSites::default(); plan.places.len()],
         };
-        let mut windows = self.gwas_windows(GwasRegion::default());
+        let contig_only = GwasRegion {
+            contig: region.contig,
+            start_0based: None,
+            end_0based_excl: None,
+        };
+        let mut windows = self.gwas_windows(contig_only);
         windows.retain(|window| {
             let is_autosome = ctx.manifest.contig_kind(window.contig) == ContigPloidyKind::Autosome;
             is_autosome && alleles.is_none_or(|all| all.contains_key(window))
