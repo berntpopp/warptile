@@ -149,7 +149,7 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | Subcommand | Purpose |
 | --- | --- |
 | `init` | Bootstrap a local Warptile MVCC store directory and `0600` `keyring.wkey`; an existing store keeps its profile and epoch |
-| `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags); `--samples map.tsv` assigns subjects and sex per sample; all ids are checked before anything is stored |
+| `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags); `--samples map.tsv` assigns subjects and sex per sample; `--reference genome.fa` checks `REF` and left-aligns indels like `bcftools norm -f`, so that files of different callers have the same alleles (use it for all files of a store, and for `replace`); all ids are checked before anything is stored |
 | `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer`; the input must have exactly one sample. For more samples see [versions](#several-callsets-of-a-person---keep-current-callsets---use) |
 | `delete` | Retract the current callset, or erase one that is stored beside it (`--callset-id`), or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
 | `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, `consequence`-filtered alleles, or a region `summary` (`--min-gq` as in `an`) |
@@ -258,7 +258,7 @@ warptile delete --store "$STORE" --callset-id 1                 # erases the ver
 - `--set-aside ID` leaves a technology of a person without a current callset. After `delete` of the
   current one, no other becomes current by itself.
 - `--compare` counts alleles that only one callset has, that both have with different genotypes, and
-  equal ones, for SNVs and indels. Alleles are trimmed but not left-aligned, and phase is ignored.
+  equal ones, for SNVs and indels. Indels are left-aligned only with `--reference`. Phase is ignored.
 - With these options capsules default to `--mode lossless`. A quantized callset can become current,
   but with rounded `GQ` and `DP`; somatic and mitochondrial ones cannot, as they lack fractions.
 - Sites without a carrier are listed if a file of a current callset has them. If more than 64 files

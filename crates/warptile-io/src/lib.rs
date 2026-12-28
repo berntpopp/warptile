@@ -74,11 +74,11 @@ pub use vcf_export::{
     site_batches,
 };
 pub use vcf_ingest::{
-    HeldCapsules, IngestNotes, IngestedCallset, MAX_VCF_HEADER_BYTES, SpooledCallsets,
-    StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, StreamingBulkOutput,
-    VcfIngestOptions, WindowFactChunk, capsule_to_delete_deltas, capsule_to_insert_deltas,
-    capsule_to_replace_deltas, collapse_hom_ref_blocks, ingest_bcf_reader,
-    ingest_bcf_reader_collapsing, ingest_into_engine, ingest_owned_into_engine,
+    HeldCapsules, IngestNotes, IngestedCallset, MAX_VCF_HEADER_BYTES, ReferenceGenome,
+    SpooledCallsets, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig,
+    StreamingBulkOutput, VcfIngestOptions, WindowFactChunk, capsule_to_delete_deltas,
+    capsule_to_insert_deltas, capsule_to_replace_deltas, collapse_hom_ref_blocks,
+    ingest_bcf_reader, ingest_bcf_reader_collapsing, ingest_into_engine, ingest_owned_into_engine,
     ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing, ingest_vcf_reader,
     ingest_vcf_reader_collapsing, ingest_vcf_str, ingest_vcf_str_collapsing,
     into_callset_submission, spool_vcf_or_bcf_path, stream_vcf_bulk, stream_vcf_bulk_collapsing,

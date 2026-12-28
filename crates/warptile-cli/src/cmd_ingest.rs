@@ -17,9 +17,9 @@ use warptile_core::{
     PartitionKind, SexKaryotype, StorageProfile,
 };
 use warptile_io::{
-    HeldCapsules, IngestedCallset, RgfaGraph, StreamedCallsetMeta, StreamedCapsule,
-    StreamingBulkConfig, VcfIngestOptions, ingest_gaf_reader, into_callset_submission,
-    spool_vcf_or_bcf_path, stream_vcf_bulk, unusual_source,
+    HeldCapsules, IngestedCallset, ReferenceGenome, RgfaGraph, StreamedCallsetMeta,
+    StreamedCapsule, StreamingBulkConfig, VcfIngestOptions, ingest_gaf_reader,
+    into_callset_submission, spool_vcf_or_bcf_path, stream_vcf_bulk, unusual_source,
 };
 
 use crate::args::{IngestArgs, IngestFormatArg};
@@ -72,6 +72,8 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
     let input = ImportedFile::new(&args.input, args.label.as_deref());
+    let genome = open_genome(args.reference.as_deref())?;
+    let input = input.aligned_to(genome.as_deref());
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let options = VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(coord_system_of(engine)),
@@ -90,6 +92,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         strip_cohort_info: args.bulk_load || params.storage_profile.is_locus_only(),
         storage_profile: params.storage_profile,
         notes: Arc::default(),
+        reference: genome,
     };
     let how = (&options, sample_map.as_ref(), input);
     let mut report = if args.keep_current || args.make_current {
@@ -101,6 +104,12 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     };
     report_notes(&args.input, &options, &mut report)?;
     Ok(report)
+}
+
+/// Opens the genome given with `--reference`.
+pub(crate) fn open_genome(path: Option<&Path>) -> Result<Option<Arc<ReferenceGenome>>, CoreError> {
+    let genome = path.map(ReferenceGenome::open).transpose()?;
+    Ok(genome.map(Arc::new))
 }
 
 /// Warns if `file` is unusual or had values that were not stored as written, and adds the number of
@@ -129,9 +138,22 @@ pub(crate) fn report_notes(
              an earlier line; their copies were added up"
         );
     }
+    let unaligned = options.notes.unaligned_lines();
+    if unaligned > 0 {
+        eprintln!(
+            "warning: {unaligned} records have an indel that could be moved to the left and are \
+             stored as written, because they also have an allele such as `*` or `<NON_REF>`, or the \
+             repeat has more than 1000 bases"
+        );
+    }
     if let Some(report) = report.as_object_mut() {
         report.insert("capped_gq_calls".to_owned(), capped.into());
         report.insert("conflicting_duplicate_calls".to_owned(), conflicting.into());
+        if options.reference.is_some() {
+            let aligned = options.notes.aligned_lines();
+            report.insert("left_aligned_records".to_owned(), aligned.into());
+            report.insert("records_not_left_aligned".to_owned(), unaligned.into());
+        }
     }
     Ok(())
 }

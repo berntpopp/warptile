@@ -91,6 +91,31 @@ impl LineBatch {
         let lines = self.places.par_iter().map(line).collect::<Vec<_>>();
         parse(&lines.into_iter().collect::<Result<Vec<_>, _>>()?)
     }
+
+    /// Takes the lines out, with the errors of [`Self::with_lines`].
+    ///
+    /// # Errors
+    /// Same as [`Self::with_lines`].
+    pub(super) fn take_lines(&mut self) -> Result<Vec<NumberedLine<'static>>, CoreError> {
+        if self.places.is_empty() {
+            return Ok(std::mem::take(&mut self.records));
+        }
+        self.with_lines(|lines| {
+            let owned = lines.par_iter().map(|line| NumberedLine {
+                number: line.number,
+                text: line.text.to_string().into(),
+                columns: None,
+            });
+            Ok(owned.collect())
+        })
+    }
+
+    pub(super) fn of_lines(lines: Vec<NumberedLine<'static>>) -> Self {
+        Self {
+            records: lines,
+            ..Self::default()
+        }
+    }
 }
 
 /// Adds the line or record number to a parse error.
@@ -382,7 +407,7 @@ fn add_newlines(text: &[u8], start: usize, ends: &mut Vec<usize>) {
 }
 
 /// The last of `lines` that shares no position with those before, as their number.
-fn last_split(lines: &[&[u8]]) -> Option<usize> {
+pub(super) fn last_split(lines: &[&[u8]]) -> Option<usize> {
     let of_lines: Vec<_> = lines.par_iter().map(|line| Reach::of(line)).collect();
     let mut reach = Reach::default();
     let mut split = None;

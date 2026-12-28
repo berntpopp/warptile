@@ -32,6 +32,9 @@ pub struct ReplaceArgs {
     /// Accept an input whose sample has another name than the replaced callset's.
     #[arg(long)]
     pub allow_sample_rename: bool,
+    /// Genome to align indels to and to check `REF` with, see `warptile ingest`.
+    #[arg(long, value_name = "FASTA")]
+    pub reference: Option<PathBuf>,
     /// Text to tell this import from others in `warptile callsets`, such as `2026-reanalysis`.
     #[arg(long, value_parser = crate::import_log::parse_label)]
     pub label: Option<String>,

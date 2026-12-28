@@ -14,6 +14,8 @@ use super::genotype::Gt;
 pub struct IngestNotes {
     capped_gq: AtomicU64,
     conflicting_calls: AtomicU64,
+    aligned_lines: AtomicU64,
+    unaligned_lines: AtomicU64,
 }
 
 impl IngestNotes {
@@ -28,6 +30,27 @@ impl IngestNotes {
     #[must_use]
     pub fn conflicting_calls(&self) -> u64 {
         self.conflicting_calls.load(Ordering::Relaxed)
+    }
+
+    /// Lines with an indel that was moved to the left.
+    #[must_use]
+    pub fn aligned_lines(&self) -> u64 {
+        self.aligned_lines.load(Ordering::Relaxed)
+    }
+
+    /// Lines with an indel that could be moved but was not, because of another allele of the line
+    /// or the length of the repeat.
+    #[must_use]
+    pub fn unaligned_lines(&self) -> u64 {
+        self.unaligned_lines.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn add_aligned(&self) {
+        self.aligned_lines.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn add_unaligned(&self) {
+        self.unaligned_lines.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn add_capped_gq(&self) {

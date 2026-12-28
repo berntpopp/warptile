@@ -19,6 +19,7 @@ use warptile_io::CohortVariantSite;
 use crate::args::StoreAccessArgs;
 use crate::cmd_write::refresh_summaries;
 use crate::coverage_layer::Coverage;
+use crate::import_log::ImportRecord;
 use crate::listed_alleles::{alleles_named_by, still_named};
 use crate::named_sites::named_for_certain;
 use crate::shared_state::publish;
@@ -161,7 +162,7 @@ impl PendingErasure {
         purged: CallsetId,
     ) -> Result<(), CoreError> {
         let imports = meta.import_log().by_callset()?;
-        let file = |id: CallsetId| imports.get(&id).and_then(|i| i.sha256.as_ref());
+        let file = |id: CallsetId| imports.get(&id).and_then(ImportRecord::source);
         let same = |id: &CallsetId| file(*id).is_some() && file(*id) == file(purged);
         let same_file = imports.keys().copied().filter(same).collect();
         let alleles = self.sites.iter().map(|s| s.allele_uid).collect();

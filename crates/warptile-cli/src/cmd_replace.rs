@@ -15,7 +15,7 @@ use warptile_io::{
 use crate::args::CapsuleModeArg;
 use crate::args_catalog::ReplaceArgs;
 use crate::cleanup;
-use crate::cmd_ingest::report_notes;
+use crate::cmd_ingest::{open_genome, report_notes};
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::count_basis::warn_before_ingest;
 use crate::erasure::{PendingErasure, Replacement};
@@ -50,6 +50,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         None
     };
 
+    let genome = open_genome(args.reference.as_deref())?;
     let options = VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(coord_system_of(&engine)),
         base_callset_id: CallsetId(args.new_callset_id),
@@ -64,8 +65,9 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         strip_cohort_info: storage_profile.is_locus_only(),
         storage_profile,
         notes: Arc::default(),
+        reference: genome.clone(),
     };
-    let input = ImportedFile::new(&args.input, args.label.as_deref());
+    let input = ImportedFile::new(&args.input, args.label.as_deref()).aligned_to(genome.as_deref());
     let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
     let ingested = read_one_callset(&args.input, &options, &mut meta, cap_cryptor)?;
     if engine.callset(ingested.data.callset_id).is_some() {
