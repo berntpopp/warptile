@@ -210,3 +210,57 @@ fn values_that_do_not_fit_are_refused() {
     }
     assert!(message("XY", "1 100 A C GT 0|0 0|0 0|0").contains("neither FORMAT/DS nor"));
 }
+
+#[test]
+fn numbers_are_those_of_the_standard_parser() {
+    let texts = [
+        "0",
+        "1",
+        "2.",
+        ".5",
+        "0.1",
+        "1.999",
+        "0.000061",
+        "1.00003",
+        "123456789012345",
+        "0.12345678901234",
+        "0.300000000000000",
+        "00.70",
+    ];
+    for text in texts {
+        let expected: f64 = text.parse().unwrap();
+        let found = number_of_text(text.as_bytes()).unwrap();
+        assert_eq!(found.to_bits(), expected.to_bits(), "{text}");
+    }
+    for n in 0..=2_000_u32 {
+        let text = format!("{}.{:03}", n / 1000, n % 1000);
+        let expected: f64 = text.parse().unwrap();
+        assert_eq!(plain_number(text.as_bytes()), Some(expected), "{text}");
+        assert_eq!(rounded(expected * 1000.0), i32::try_from(n).unwrap());
+        assert_eq!(
+            f64::from(rounded(expected * 32_768.0)),
+            (expected * 32_768.0).round()
+        );
+    }
+    // One more digit than an exact float has.
+    for text in [
+        "0.1234567890123456",
+        "1e-3",
+        "+1",
+        "1.2.3",
+        "",
+        ".",
+        "-0.5",
+        "nan",
+    ] {
+        assert_eq!(
+            plain_number(text.as_bytes()).filter(|_| text != "."),
+            None,
+            "{text}"
+        );
+    }
+    assert!(number_of_text(b".").unwrap().is_nan());
+    for text in ["", "nan", "inf", "1.2.3", "x"] {
+        assert!(number_of_text(text.as_bytes()).is_err(), "{text}");
+    }
+}

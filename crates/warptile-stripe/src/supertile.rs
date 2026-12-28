@@ -341,6 +341,11 @@ impl SuperTile {
         self.sections.values()
     }
 
+    /// [`Self::sections`] without the rest.
+    pub fn into_sections(self) -> impl Iterator<Item = ModalitySection> {
+        self.sections.into_values()
+    }
+
     /// Germline sections of `stripe`.
     pub fn sections_for(&self, stripe: SubjectStripeId) -> impl Iterator<Item = &ModalitySection> {
         self.sections

@@ -21,15 +21,14 @@ use warptile_stripe::{
 };
 
 use crate::columns::{
-    ColumnarWindow, SharedFact, add_column_attrs, alleles_with_own_calls, column_plane,
-    in_fact_order,
+    ColumnarWindow, SharedFact, add_column_attrs, alleles_with_own_calls, column_plane, sort_facts,
 };
 use crate::compactor::aux_needed_for_an;
 use crate::facts::{
     CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus, copies_to_exception,
     graph_snarl_window_pos, is_explicit_star,
 };
-use crate::facts_star::star_ploidy_entries;
+use crate::facts_star::{StarFact, star_ploidy_entries};
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::tile_assembled::AssembledTile;
 pub use crate::tile_aux::TileAuxData;
@@ -145,6 +144,25 @@ fn call_surrogate(window: WindowId, uid: &AlleleUid) -> Option<BoundarySurrogate
     })
 }
 
+/// The deletion behind an inferred `*` if it is not within `window`.
+fn star_surrogate(window: WindowId, star: &StarFact) -> Option<BoundarySurrogate> {
+    let (contig, pos, span) = allele_linear_locus(&star.origin_allele)?;
+    let start_0based = pos.min(star.start_0based);
+    let end_0based_excl = pos.saturating_add(span).max(star.end_0based_excl);
+    let origin_window = WindowId::from_linear_pos(contig, start_0based).0;
+    let leaves = origin_window != window || u64::from(end_0based_excl) > window.end_pos_0based();
+    let is_valid = contig == window.contig
+        && start_0based < end_0based_excl
+        && i32::try_from(end_0based_excl.saturating_sub(1)).is_ok();
+    (leaves && is_valid).then_some(BoundarySurrogate {
+        start_0based,
+        end_0based_excl,
+        origin_window,
+        allele_uid: star.origin_allele,
+        is_spanning_del: true,
+    })
+}
+
 /// Builds a binary `.wtl` [`SuperTile`](warptile_stripe::SuperTile) (and optional `.wtl.col` sidecar) from the live facts of
 /// `(window, stripe)`.
 ///
@@ -191,7 +209,12 @@ pub(crate) fn assemble_columnar_tile(
     input: &ColumnarWindow,
     skip_aux: bool,
 ) -> Result<AssembledTile, CoreError> {
-    let mut facts = in_fact_order(&input.facts);
+    let mut facts = input.facts.clone();
+    if !skip_aux {
+        // The sidecar lists each `*`.
+        facts.extend(input.shared_stars(stripe));
+    }
+    sort_facts(&mut facts);
     facts.dedup();
     let opts = TileBuildOptions {
         compute_planes: false,
@@ -238,15 +261,20 @@ pub(crate) fn assemble_tile(
             column.carriers.add_to(&mut bucket.active);
         }
         for SharedFact { fact, subjects } in &columnar.shared {
-            let locals = || subjects.iter().filter_map(|id| u16::try_from(id).ok());
-            locals().for_each(|id| bucket.active.add(id));
+            bucket.active.add_all(subjects);
             match fact {
+                Fact::Star(star) if opts.skip_aux && !subjects.is_empty() => {
+                    surrogates.extend(star_surrogate(window, star));
+                    let (start, end) = (offset(star.start_0based), offset(star.end_0based_excl));
+                    let span = (start, end, star.is_hom, subjects);
+                    bucket.shared_stars.push(span);
+                }
                 Fact::Run(run) => bucket.shared_runs.push((*run, subjects)),
                 Fact::Phase(p) => {
                     if let Some(kind) = p.kind.stored() {
                         let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
-                        let ids = bucket.phase.runs.entry(run).or_default();
-                        ids.extend(locals());
+                        let (_, sets) = bucket.phase.runs.entry(run).or_default();
+                        sets.or_inplace(subjects);
                     }
                 }
                 _ => {}
@@ -336,25 +364,7 @@ pub(crate) fn assemble_tile(
                 if !opts.skip_aux {
                     aux.star_facts.push(s);
                 }
-                if let Some((ct, orig_pos, orig_span)) = allele_linear_locus(&s.origin_allele)
-                    && ct == window.contig
-                {
-                    let full_start = orig_pos.min(s.start_0based);
-                    let full_end = orig_pos.saturating_add(orig_span).max(s.end_0based_excl);
-                    let origin_win = WindowId::from_linear_pos(ct, full_start).0;
-                    if (origin_win != window || u64::from(full_end) > win_end)
-                        && full_start < full_end
-                        && i32::try_from(full_end.saturating_sub(1)).is_ok()
-                    {
-                        surrogates.push(BoundarySurrogate {
-                            start_0based: full_start,
-                            end_0based_excl: full_end,
-                            origin_window: origin_win,
-                            allele_uid: s.origin_allele,
-                            is_spanning_del: true,
-                        });
-                    }
-                }
+                surrogates.extend(star_surrogate(window, &s));
                 if let Some(bucket) = buckets.get_mut(usize::from(s.modality.as_u8())) {
                     let local = s.subject.local_id();
                     bucket.active.add(local.0);
@@ -393,7 +403,7 @@ pub(crate) fn assemble_tile(
                     let local = p.subject.local_id().0;
                     bucket.active.add(local);
                     let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
-                    bucket.phase.runs.entry(run).or_default().push(local);
+                    bucket.phase.runs.entry(run).or_default().0.push(local);
                 }
             }
             Fact::Own(own) => {
@@ -454,7 +464,7 @@ pub(crate) fn assemble_tile(
             || {
                 rayon::join(
                     || callability_plane(window, active, bands, runs),
-                    || deletion_plane(window, &bucket.stars),
+                    || deletion_plane(window, &bucket.stars, &bucket.shared_stars),
                 )
             },
             || {

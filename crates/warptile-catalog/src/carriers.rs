@@ -229,6 +229,21 @@ impl Carriers {
         }
     }
 
+    /// The carriers with one copy and those with two.
+    #[must_use]
+    pub fn by_copies(&self) -> [Bitmap; 2] {
+        match self {
+            Self::Planes(planes) => [
+                bitmap_from_words(&planes.combine(|first, second| first ^ second)),
+                bitmap_from_words(&planes.combine(|first, second| first & second)),
+            ],
+            Self::List(list) => [false, true].map(|two| {
+                let of = list.iter().filter(|c| c.two_copies() == two);
+                bitmap_from_u16s(&of.map(|c| c.local().0).collect::<Vec<_>>())
+            }),
+        }
+    }
+
     pub(crate) fn sets(&self) -> CarrierSets {
         let list = match self {
             Self::List(list) => list,
@@ -275,6 +290,13 @@ impl LocalSet {
         }
     }
 
+    /// Adds the ids of a stripe.
+    pub(crate) fn add_all(&mut self, locals: &Bitmap) {
+        let mut words = [0; 1024];
+        locals.word_range_to_bitset(0, &mut words);
+        self.add_words(&words);
+    }
+
     pub(crate) const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -315,6 +337,10 @@ mod tests {
             carriers.add_to(&mut all);
             let sets = carriers.sets();
             assert_eq!(all.to_bitmap(), sets.carriers);
+            let one = sets.carriers.andnot(&sets.two_copies);
+            assert_eq!(carriers.by_copies(), [one, sets.two_copies.clone()]);
+            all.add_all(&Bitmap::of(&[3, 65_535]));
+            assert_eq!(all.to_bitmap(), sets.carriers.or(&Bitmap::of(&[3, 65_535])));
             [
                 sets.carriers,
                 sets.two_copies,

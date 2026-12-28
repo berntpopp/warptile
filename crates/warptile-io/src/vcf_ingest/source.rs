@@ -517,6 +517,15 @@ fn is_bgzf(path: &Path, file: &mut File) -> Result<bool, CoreError> {
     Ok(true)
 }
 
+/// Number of samples of the variant file `path`.
+///
+/// # Errors
+/// Same as [`unusual_source`].
+pub fn sample_count(path: &Path) -> Result<u64, CoreError> {
+    let samples = VariantSource::open(path)?.header.sample_names().len();
+    Ok(u64::try_from(samples).unwrap_or(u64::MAX))
+}
+
 /// What is unusual about the variant file `path` as a source of genotypes, for a warning.
 ///
 /// # Errors
