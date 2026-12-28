@@ -153,6 +153,8 @@ impl WindowDepth<'_> {
             }
         }
         site.carriers.retain(|c| has(&self.covered, c.0));
+        let differences = &mut site.differences;
+        differences.retain(|d| has(&self.covered, d.subject));
         for list in [&mut site.haploid, &mut site.star, &mut site.missing] {
             list.retain(|s| has(&self.covered, *s));
         }

@@ -12,6 +12,7 @@ use warptile_core::{
 use warptile_stripe::SitePlane;
 
 use crate::analytics_depth::{DepthFilter, IndexedDepth};
+use crate::analytics_dosages::{Difference, IndexedDosages};
 use crate::engine::WarptileEngine;
 use crate::query::QueryContext;
 use crate::query_bits::Bits;
@@ -26,6 +27,7 @@ pub(crate) struct SubjectIndex {
     pub(crate) subjects: Vec<GlobalSubjectId>,
     by_stripe: BTreeMap<SubjectStripeId, StripeMembers>,
     depth: Option<IndexedDepth>,
+    pub(crate) dosages: Option<IndexedDosages>,
     /// Whether [`SiteGenotypes::planes`] may replace long lists of carriers.
     planes: bool,
 }
@@ -85,6 +87,7 @@ impl SubjectIndex {
             subjects,
             by_stripe,
             depth: None,
+            dosages: None,
             planes: false,
         })
     }
@@ -201,6 +204,10 @@ pub(crate) struct SiteGenotypes {
     pub(crate) haploid: Vec<u32>,
     /// Subjects with at least one `*` copy.
     pub(crate) star: Vec<u32>,
+    /// Whether the dosages of the site were looked up.
+    pub(crate) has_dosages: bool,
+    /// Subjects with a genotype and another dosage than its copies, ascending.
+    pub(crate) differences: Vec<Difference>,
     /// Memory for the carriers and homozygous carriers of a plane.
     pub(crate) scratch: [Vec<u32>; 2],
     /// Memory for those of a stripe as bits.
@@ -227,6 +234,7 @@ impl SiteGenotypes {
         (self.pos, self.uid, self.known) = (0, None, false);
         (self.ac, self.an, self.star_ac) = (0, 0, 0);
         self.carriers.clear();
+        self.differences.clear();
         self.planes.iter_mut().for_each(Vec::clear);
         for list in [
             &mut self.missing,
@@ -428,6 +436,8 @@ pub(crate) fn for_each_site(
     let depth = index.depth.as_ref();
     let planes = (index.planes && depth.is_none()).then_some(index.subjects.len());
     let mut depth = depth.map(|d| d.window(window)).transpose()?;
+    let dosages = index.dosages.as_ref().map(|d| d.window(window));
+    let mut dosages = dosages.transpose()?;
     let mut first = 0_usize;
     // One entry per allele of the position. Entries are used again to save allocations.
     let mut pending: Vec<SiteGenotypes> = Vec::new();
@@ -476,6 +486,9 @@ pub(crate) fn for_each_site(
                     if !scanned.contains(stripe) {
                         members.select(|_, bits| bits, &mut genotypes.missing);
                     }
+                }
+                if let Some(dosages) = &mut dosages {
+                    dosages.apply(genotypes)?;
                 }
                 if let Some(depth) = &mut depth {
                     depth.apply(genotypes);

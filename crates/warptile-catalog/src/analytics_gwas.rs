@@ -16,6 +16,7 @@ use crate::analytics_case_control::{
     CaseControlCounts, CaseControlModel, FirthAccuracy, NullCache, TraitKind,
 };
 use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
+use crate::analytics_dosages::DosageSummary;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::analytics_stats::RegressionSums;
 use crate::engine::WarptileEngine;
@@ -72,6 +73,9 @@ pub struct GwasTraitResult {
     pub t_stat: Option<f64>,
     /// Two-sided p-value of `t_stat`.
     pub p_value: Option<f64>,
+    /// Only after [`GwasPlan::use_dosages`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dosage: Option<DosageSummary>,
 }
 
 /// Region filter of a GWAS scan; `None` means unrestricted.
@@ -515,18 +519,30 @@ impl TraitColumn {
             .filter(|&&s| self.value(s).is_some())
             .count();
         (sums.n, sums.x) = (u64_to_f64(n), u64_to_f64(ac));
+        for d in &site.differences {
+            if let Some(y) = self.value(d.subject) {
+                sums.x += d.more;
+                sums.xx += d.more * 2.0_f64.mul_add(d.copies, d.more);
+                sums.xy += d.more * y;
+                xty += d.more * (y + self.mean);
+            }
+        }
         let slope = sums.slope();
+        let an = n
+            .saturating_mul(2)
+            .saturating_sub(u64::try_from(haploid).unwrap_or(u64::MAX));
         GwasTraitResult {
             n,
             ac,
-            an: n
-                .saturating_mul(2)
-                .saturating_sub(u64::try_from(haploid).unwrap_or(u64::MAX)),
+            an,
             xty,
             beta: slope.map(|s| s.beta),
             se: slope.map(|s| s.se),
             t_stat: slope.map(|s| s.t),
             p_value: slope.map(|s| s.p),
+            dosage: site
+                .has_dosages
+                .then(|| DosageSummary::new(n, an, sums.x, sums.xx)),
         }
     }
 }
