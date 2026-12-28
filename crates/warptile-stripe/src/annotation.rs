@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use croaring::Bitmap;
+use serde::{Deserialize, Serialize};
 use warptile_core::wire::{MAGIC_ANNOTATION_V1, WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, FieldId, WindowId};
 pub use warptile_core::{CONSEQUENCE_CLASS_COUNT, ConsequenceClass, ConsequenceSet};
@@ -12,6 +13,121 @@ use crate::wirefmt::{
     expect_eof, finish_with_crc, len_u32, read_bitmap, read_count, read_uid, read_window,
     split_verified, write_bitmap, write_count, write_uid, write_window,
 };
+
+/// Detached clinical annotation column: HGNC gene symbol.
+pub const FIELD_GENE_SYMBOL: FieldId = FieldId(FieldId::ANNOTATION_BASE.0);
+/// Detached clinical annotation column: `AlphaMissense` pathogenicity score (`0.0..=1.0`).
+pub const FIELD_ALPHAMISSENSE: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 1);
+/// Detached clinical annotation column: `SpliceAI` max delta score (`DS_MAX`, `0.0..=1.0`).
+pub const FIELD_SPLICEAI_DS_MAX: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 2);
+/// Detached clinical annotation column: `CADD` v1.7 PHRED-scaled deleteriousness score.
+pub const FIELD_CADD_V17_PHRED: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 3);
+/// Detached clinical annotation column: `ClinVar` clinical significance (`CLNSIG`).
+pub const FIELD_CLINVAR_CLNSIG: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 4);
+/// Detached clinical annotation column: `ClinVar` review status gold stars (`0..=4`).
+pub const FIELD_CLINVAR_REVIEW_STARS: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 5);
+/// Detached clinical annotation column: external reference population frequency (`gnomAD` AF).
+pub const FIELD_GNOMAD_AF: FieldId = FieldId(FieldId::ANNOTATION_BASE.0 + 6);
+
+/// Canonical `ClinVar` clinical significance classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ClinVarSignificance {
+    /// `ClinVar` Pathogenic.
+    Pathogenic,
+    /// `ClinVar` Likely pathogenic (including `Pathogenic/Likely_pathogenic`).
+    LikelyPathogenic,
+    /// Variant of uncertain significance (`VUS`).
+    Uncertain,
+    /// Conflicting classifications of pathogenicity.
+    Conflicting,
+    /// `ClinVar` Likely benign.
+    LikelyBenign,
+    /// `ClinVar` Benign.
+    Benign,
+    /// Other/non-pathogenicity classification (e.g., drug response, risk factor).
+    Other,
+}
+
+impl ClinVarSignificance {
+    /// Parses a `ClinVar` `CLNSIG` string (case-insensitive, handling `/` and `_` separators).
+    #[must_use]
+    pub fn from_clnsig_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("conflict") {
+            return Some(Self::Conflicting);
+        }
+        if lower.contains("likely_pathogenic") || lower.contains("likely pathogenic") {
+            return if lower.starts_with("pathogenic/") || lower.starts_with("pathogenic|") {
+                Some(Self::Pathogenic)
+            } else {
+                Some(Self::LikelyPathogenic)
+            };
+        }
+        if lower.contains("pathogenic") {
+            return Some(Self::Pathogenic);
+        }
+        if lower.contains("likely_benign") || lower.contains("likely benign") {
+            return Some(Self::LikelyBenign);
+        }
+        if lower.contains("benign") {
+            return Some(Self::Benign);
+        }
+        if lower.contains("uncertain") || lower.contains("vus") {
+            return Some(Self::Uncertain);
+        }
+        Some(Self::Other)
+    }
+
+    /// Canonical wire/TSV token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pathogenic => "Pathogenic",
+            Self::LikelyPathogenic => "Likely_pathogenic",
+            Self::Uncertain => "Uncertain_significance",
+            Self::Conflicting => "Conflicting",
+            Self::LikelyBenign => "Likely_benign",
+            Self::Benign => "Benign",
+            Self::Other => "Other",
+        }
+    }
+
+    /// Returns `true` for Pathogenic or Likely pathogenic classifications.
+    #[must_use]
+    pub const fn is_pathogenic_or_likely(self) -> bool {
+        matches!(self, Self::Pathogenic | Self::LikelyPathogenic)
+    }
+
+    /// Returns `true` for Benign or Likely benign classifications.
+    #[must_use]
+    pub const fn is_benign_or_likely(self) -> bool {
+        matches!(self, Self::Benign | Self::LikelyBenign)
+    }
+}
+
+/// Pre-indexed clinical pathogenicity annotations (`AlphaMissense`, `SpliceAI`, `CADD` v1.7,
+/// `ClinVar`, `gnomAD` AF, and gene symbol) stored in detached columns of [`AlleleAnnotationTable`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClinicalScores {
+    /// HGNC gene symbol.
+    pub gene_symbol: Option<String>,
+    /// `AlphaMissense` pathogenicity score in `[0.0, 1.0]`.
+    pub alpha_missense: Option<f32>,
+    /// `SpliceAI` maximum delta score (`DS_MAX`) in `[0.0, 1.0]`.
+    pub spliceai_ds_max: Option<f32>,
+    /// `CADD` v1.7 PHRED-scaled deleteriousness score (`>= 0.0`).
+    pub cadd_v17_phred: Option<f32>,
+    /// `ClinVar` clinical significance.
+    pub clinvar_clnsig: Option<ClinVarSignificance>,
+    /// `ClinVar` review status gold stars (`0..=4`).
+    pub clinvar_review_stars: Option<u8>,
+    /// External population allele frequency (e.g., `gnomAD` AF).
+    pub gnomad_af: Option<f64>,
+}
 
 /// Detached annotation column (one string per allele row).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +356,146 @@ impl AlleleAnnotationTable {
             .map(String::as_str)
     }
 
+    /// Sets a single cell in detached column `field_id`, initializing the column if absent.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `field_id < FieldId::ANNOTATION_BASE` or `row` is out of range.
+    pub fn set_column_value(
+        &mut self,
+        field_id: FieldId,
+        row: u32,
+        value: String,
+    ) -> Result<(), CoreError> {
+        if field_id < FieldId::ANNOTATION_BASE {
+            return Err(CoreError::Codec(format!(
+                "annotation FieldId {} below ANNOTATION_BASE",
+                field_id.0
+            )));
+        }
+        let idx = crate::wirefmt::to_usize(row, "annotation row")?;
+        if idx >= self.uids.len() {
+            return Err(CoreError::Codec(format!(
+                "annotation row {row} out of range for {} rows",
+                self.uids.len()
+            )));
+        }
+        let row_count = self.uids.len();
+        let col = self
+            .columns
+            .entry(field_id)
+            .or_insert_with(|| AnnotationColumn {
+                generation: 1,
+                values: vec![String::new(); row_count],
+            });
+        if col.values.len() < row_count {
+            col.values.resize(row_count, String::new());
+        }
+        if let Some(cell) = col.values.get_mut(idx) {
+            *cell = value;
+        }
+        Ok(())
+    }
+
+    /// Stores [`ClinicalScores`] (`AlphaMissense`, `SpliceAI`, `CADD` v1.7, `ClinVar`, `gnomAD` AF,
+    /// and gene symbol) into the well-known detached columns of `row`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `row` is out of range.
+    pub fn set_clinical_scores(
+        &mut self,
+        row: u32,
+        scores: &ClinicalScores,
+    ) -> Result<(), CoreError> {
+        if let Some(gene) = &scores.gene_symbol {
+            self.set_column_value(FIELD_GENE_SYMBOL, row, gene.clone())?;
+        }
+        if let Some(am) = scores.alpha_missense {
+            self.set_column_value(FIELD_ALPHAMISSENSE, row, format!("{am:.4}"))?;
+        }
+        if let Some(spliceai) = scores.spliceai_ds_max {
+            self.set_column_value(FIELD_SPLICEAI_DS_MAX, row, format!("{spliceai:.4}"))?;
+        }
+        if let Some(cadd) = scores.cadd_v17_phred {
+            self.set_column_value(FIELD_CADD_V17_PHRED, row, format!("{cadd:.2}"))?;
+        }
+        if let Some(clnsig) = scores.clinvar_clnsig {
+            self.set_column_value(FIELD_CLINVAR_CLNSIG, row, clnsig.as_str().to_owned())?;
+        }
+        if let Some(stars) = scores.clinvar_review_stars {
+            self.set_column_value(FIELD_CLINVAR_REVIEW_STARS, row, stars.to_string())?;
+        }
+        if let Some(af) = scores.gnomad_af {
+            self.set_column_value(FIELD_GNOMAD_AF, row, format!("{af:.6e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Reads [`ClinicalScores`] from detached clinical columns at `row`.
+    #[must_use]
+    pub fn clinical_scores(&self, row: u32) -> ClinicalScores {
+        let non_empty = |field: FieldId| {
+            self.column_value(field, row)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".")
+        };
+        ClinicalScores {
+            gene_symbol: non_empty(FIELD_GENE_SYMBOL).map(ToOwned::to_owned),
+            alpha_missense: non_empty(FIELD_ALPHAMISSENSE)
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite()),
+            spliceai_ds_max: non_empty(FIELD_SPLICEAI_DS_MAX)
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite()),
+            cadd_v17_phred: non_empty(FIELD_CADD_V17_PHRED)
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite()),
+            clinvar_clnsig: non_empty(FIELD_CLINVAR_CLNSIG)
+                .and_then(ClinVarSignificance::from_clnsig_str),
+            clinvar_review_stars: non_empty(FIELD_CLINVAR_REVIEW_STARS)
+                .and_then(|s| s.parse::<u8>().ok()),
+            gnomad_af: non_empty(FIELD_GNOMAD_AF)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite()),
+        }
+    }
+
+    /// Reads [`ClinicalScores`] for `uid`, if present in this window's annotation table.
+    #[must_use]
+    pub fn clinical_scores_by_uid(&self, uid: &AlleleUid) -> Option<ClinicalScores> {
+        let row = self.row_id(uid)?;
+        Some(self.clinical_scores(row))
+    }
+
+    /// Returns a Roaring bitmap of rows satisfying any of the clinical pathogenicity thresholds
+    /// (`AlphaMissense >= min_am`, `SpliceAI >= min_spliceai`, `CADD v1.7 >= min_cadd`, or `ClinVar`
+    /// Pathogenic/Likely pathogenic when `include_clinvar_plp` is true).
+    #[must_use]
+    pub fn rows_matching_clinical(
+        &self,
+        min_am: Option<f32>,
+        min_spliceai: Option<f32>,
+        min_cadd: Option<f32>,
+        include_clinvar_plp: bool,
+    ) -> Bitmap {
+        let mut out = Bitmap::new();
+        for row_idx in 0..self.uids.len() {
+            let Ok(row) = u32::try_from(row_idx) else {
+                break;
+            };
+            let s = self.clinical_scores(row);
+            let hit = min_am.is_some_and(|t| s.alpha_missense.is_some_and(|v| v >= t))
+                || min_spliceai.is_some_and(|t| s.spliceai_ds_max.is_some_and(|v| v >= t))
+                || min_cadd.is_some_and(|t| s.cadd_v17_phred.is_some_and(|v| v >= t))
+                || (include_clinvar_plp
+                    && s.clinvar_clnsig
+                        .is_some_and(ClinVarSignificance::is_pathogenic_or_likely));
+            if hit {
+                out.add(row);
+            }
+        }
+        out
+    }
+
     /// Encodes the `.wtl.ann` wire form with a trailing CRC32.
     ///
     /// # Errors
@@ -309,5 +565,62 @@ impl AlleleAnnotationTable {
         }
         expect_eof(&cur, "AlleleAnnotationTable")?;
         Ok(table)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use warptile_core::ContigId;
+
+    #[test]
+    fn clinical_scores_roundtrip_and_filtering() {
+        let mut table = AlleleAnnotationTable::new(WindowId {
+            contig: ContigId(0),
+            window_idx: 1,
+        });
+        let cs = warptile_core::CoordSystemDigest::from_descriptor("GRCh38");
+        let u1 = AlleleUid::compute_linear(cs, ContigId(0), 100, b"A", b"G");
+        let u2 = AlleleUid::compute_linear(cs, ContigId(0), 200, b"C", b"T");
+        let r1 = table
+            .insert_allele(u1, &[ConsequenceClass::Missense])
+            .unwrap();
+        let r2 = table
+            .insert_allele(u2, &[ConsequenceClass::Synonymous])
+            .unwrap();
+        let s1 = ClinicalScores {
+            gene_symbol: Some("SCN1A".to_owned()),
+            alpha_missense: Some(0.942),
+            spliceai_ds_max: Some(0.12),
+            cadd_v17_phred: Some(29.4),
+            clinvar_clnsig: Some(ClinVarSignificance::Pathogenic),
+            clinvar_review_stars: Some(3),
+            gnomad_af: Some(1.5e-5),
+        };
+        let s2 = ClinicalScores {
+            gene_symbol: Some("SCN1A".to_owned()),
+            alpha_missense: Some(0.08),
+            spliceai_ds_max: Some(0.01),
+            cadd_v17_phred: Some(4.2),
+            clinvar_clnsig: Some(ClinVarSignificance::Benign),
+            clinvar_review_stars: Some(2),
+            gnomad_af: Some(0.12),
+        };
+        table.set_clinical_scores(r1, &s1).unwrap();
+        table.set_clinical_scores(r2, &s2).unwrap();
+
+        let bytes = table.encode().unwrap();
+        let decoded = AlleleAnnotationTable::decode(&bytes).unwrap();
+        let got1 = decoded.clinical_scores_by_uid(&u1).unwrap();
+        assert_eq!(got1.gene_symbol.as_deref(), Some("SCN1A"));
+        assert!((got1.alpha_missense.unwrap() - 0.942).abs() < 1e-3);
+        assert!((got1.cadd_v17_phred.unwrap() - 29.4).abs() < 1e-2);
+        assert_eq!(got1.clinvar_clnsig, Some(ClinVarSignificance::Pathogenic));
+        assert_eq!(got1.clinvar_review_stars, Some(3));
+
+        let hits = decoded.rows_matching_clinical(Some(0.564), Some(0.5), Some(25.0), true);
+        assert!(hits.contains(r1));
+        assert!(!hits.contains(r2));
     }
 }

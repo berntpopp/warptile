@@ -67,6 +67,26 @@ pub struct AncestryPlace {
     pub typical: Vec<f64>,
 }
 
+/// Hierarchical two-stage ancestry placement calibrating overconfident probabilities between
+/// closely neighbouring populations (e.g., GBR/CEU, ITU/STU) and guarding sparse exome/array projections.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HierarchicalPlace {
+    /// Flat Stage-1 placement (identical to [`AncestryModel::place`]).
+    pub flat: AncestryPlace,
+    /// Calibrated two-stage population probabilities: `P(group | x) * P_hier(pop | group, x)`.
+    pub populations: Vec<f64>,
+    /// Within-group calibrated conditional probability `P_hier(pop | group, x)` for the best population.
+    pub within_group_probability: f64,
+    /// Runner-up population index in [`AncestryModel::populations`] within the same group, if any.
+    pub neighbour_population: Option<usize>,
+    /// Uninflated typicality (using zero missingness variance) to prevent sparse exome/array
+    /// variance inflation from falsely assigning admixed or out-of-reference samples.
+    pub point_typical: Vec<f64>,
+    /// Ratio of second-nearest to nearest group Mahalanobis distance (`> 1.0` = well-separated,
+    /// near `1.0` = equidistant / potentially admixed).
+    pub separation_ratio: f64,
+}
+
 /// Lower rows of the sum of the products of the deviations from the mean.
 fn scatter(rows: &[&[f64]], mean: &[f64]) -> Vec<Vec<f64>> {
     let mut sums: Vec<Vec<f64>> = (1..=mean.len()).map(|n| vec![0.0; n]).collect();
@@ -254,6 +274,156 @@ impl AncestryModel {
             groups,
             populations,
             typical,
+        })
+    }
+
+    /// Two-stage hierarchical ancestry placement that calibrates within-group neighbouring-population
+    /// probabilities via sibling Mahalanobis overlap temperature scaling, and computes uninflated
+    /// typicality plus separation ratio for sparse exome/array admixed-sample guarding.
+    #[must_use]
+    #[expect(clippy::too_many_lines, reason = "two-stage hierarchical placement")]
+    pub fn place_hierarchical(
+        &self,
+        scores: &[f64],
+        variances: &[f64],
+    ) -> Option<HierarchicalPlace> {
+        let flat = self.place(scores, variances)?;
+        let zero_var = vec![0.0_f64; self.components];
+        let uninflated = self.place(scores, &zero_var)?;
+
+        // Compute pairwise sibling overlap temperature per superpopulation group.
+        // Closely overlapping neighbours (e.g. GBR/CEU, ITU/STU) have small Mahalanobis distance D,
+        // yielding temperature > 1.0 that tempers overconfident log-likelihood ratios while leaving
+        // well-separated populations sharp.
+        let mut group_temps = vec![1.0_f64; self.groups.len()];
+        for (g_idx, temp) in group_temps.iter_mut().enumerate() {
+            let members: Vec<&Population> =
+                self.classes.iter().filter(|c| c.group == g_idx).collect();
+            if members.len() < 2 {
+                continue;
+            }
+            let mut min_mahal_sq = f64::INFINITY;
+            let mut diff = vec![0.0_f64; self.components];
+            for (i, a) in members.iter().enumerate() {
+                for b in members.iter().skip(i.saturating_add(1)) {
+                    for ((dst, xa), xb) in diff.iter_mut().zip(&a.mean).zip(&b.mean) {
+                        *dst = xa - xb;
+                    }
+                    let d_a: f64 = solve_lower(&a.lower, &diff).iter().map(|z| z * z).sum();
+                    let d_b: f64 = solve_lower(&b.lower, &diff).iter().map(|z| z * z).sum();
+                    min_mahal_sq = min_mahal_sq.min(f64::midpoint(d_a, d_b));
+                }
+            }
+            let d = min_mahal_sq.max(0.0).sqrt();
+            // Smooth empirical-Bayes overlap calibration: D >= 4.0 -> tau ~ 1.0; D ~ 1.0 -> tau ~ 2.25.
+            let overlap = (-0.25 * d * d).exp();
+            *temp = 1.0 + 1.6 * overlap;
+        }
+
+        // Recompute within-group calibrated probabilities: P(pop | group, x) proportional to P_flat^(1/tau).
+        let mut cal_pops = vec![0.0_f64; self.classes.len()];
+        for (g_idx, &group_prob) in flat.groups.iter().enumerate() {
+            let tau = group_temps.get(g_idx).copied().unwrap_or(1.0);
+            let inv_tau = tau.recip();
+            let member_indices: Vec<usize> = self
+                .classes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, c)| (c.group == g_idx).then_some(idx))
+                .collect();
+            let max_log = member_indices
+                .iter()
+                .filter_map(|&idx| flat.populations.get(idx).copied())
+                .filter(|&p| p > 0.0)
+                .map(|p| p.ln() * inv_tau)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if !max_log.is_finite() {
+                let even = group_prob / usize_to_f64(member_indices.len().max(1));
+                for idx in member_indices {
+                    if let Some(slot) = cal_pops.get_mut(idx) {
+                        *slot = even;
+                    }
+                }
+                continue;
+            }
+            let weights: Vec<f64> = member_indices
+                .iter()
+                .map(|&idx| {
+                    let p = flat.populations.get(idx).copied().unwrap_or(0.0);
+                    if p > 0.0 {
+                        (p.ln() * inv_tau - max_log).exp()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let sum: f64 = weights.iter().sum();
+            for (idx, w) in member_indices.into_iter().zip(weights) {
+                if let Some(slot) = cal_pops.get_mut(idx) {
+                    *slot = if sum > 0.0 {
+                        group_prob * (w / sum)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+
+        // Find best population and closest same-group neighbour.
+        let (best_pop, best_pop_prob) = cal_pops
+            .iter()
+            .copied()
+            .enumerate()
+            .fold((0, f64::NEG_INFINITY), |b, n| if n.1 > b.1 { n } else { b });
+        let best_group = self.classes.get(best_pop).map_or(0, |c| c.group);
+        let group_prob = flat
+            .groups
+            .get(best_group)
+            .copied()
+            .unwrap_or(1.0)
+            .max(1e-12);
+        let within_group_probability = (best_pop_prob / group_prob).clamp(0.0, 1.0);
+        let neighbour_population = self
+            .classes
+            .iter()
+            .enumerate()
+            .filter(|&(idx, c)| c.group == best_group && idx != best_pop)
+            .max_by(|(ia, _), (ib, _)| {
+                let pa = cal_pops.get(*ia).copied().unwrap_or(0.0);
+                let pb = cal_pops.get(*ib).copied().unwrap_or(0.0);
+                pa.total_cmp(&pb)
+            })
+            .map(|(idx, _)| idx);
+
+        // Compute group-level Mahalanobis separation ratio (second-nearest / nearest).
+        let scores_c = scores.get(..self.components)?;
+        let mut group_min_dist = vec![f64::INFINITY; self.groups.len()];
+        let mut apart = vec![0.0_f64; self.components];
+        for class in &self.classes {
+            for ((dst, x), m) in apart.iter_mut().zip(scores_c).zip(&class.mean) {
+                *dst = x - m;
+            }
+            let d = solve_lower(&class.lower, &apart)
+                .iter()
+                .map(|z| z * z)
+                .sum::<f64>()
+                .sqrt();
+            if let Some(slot) = group_min_dist.get_mut(class.group) {
+                *slot = slot.min(d);
+            }
+        }
+        group_min_dist.sort_by(f64::total_cmp);
+        let nearest_d = group_min_dist.first().copied().unwrap_or(1.0).max(1e-6);
+        let second_d = group_min_dist.get(1).copied().unwrap_or(nearest_d);
+        let separation_ratio = second_d / nearest_d;
+
+        Some(HierarchicalPlace {
+            flat,
+            populations: cal_pops,
+            within_group_probability,
+            neighbour_population,
+            point_typical: uninflated.typical,
+            separation_ratio,
         })
     }
 }

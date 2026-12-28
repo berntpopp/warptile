@@ -39,6 +39,7 @@ mod chromosome_depth;
 mod cleanup;
 mod cmd_analytics;
 mod cmd_ancestry;
+mod cmd_ancestry_grch37;
 mod cmd_annotate;
 mod cmd_bench;
 mod cmd_callsets;
@@ -47,6 +48,7 @@ mod cmd_compare;
 mod cmd_compound_het;
 mod cmd_coverage;
 mod cmd_de_novo;
+mod cmd_diagnose;
 mod cmd_export;
 mod cmd_export_vcz;
 mod cmd_export_vrs;
@@ -56,6 +58,7 @@ mod cmd_heteroplasmy;
 mod cmd_ingest;
 mod cmd_ingest_multi;
 mod cmd_ld;
+mod cmd_meth;
 mod cmd_pca;
 mod cmd_read;
 mod cmd_regions;
@@ -64,6 +67,7 @@ mod cmd_replace;
 mod cmd_roh;
 mod cmd_samples;
 mod cmd_sex;
+mod cmd_tr;
 mod cmd_upd;
 mod cmd_versions;
 mod cmd_write;
@@ -217,6 +221,16 @@ async fn async_main() -> ExitCode {
         Command::Roh(args) => output::is_stdout(&args.out),
         Command::Upd(args) => output::is_stdout(&args.out),
         Command::Heteroplasmy(args) => output::is_stdout(&args.out),
+        Command::Diagnose(args) => output::is_stdout(&args.out),
+        Command::Tr(args) => match &args.command {
+            cmd_tr::TrCommand::Query(q) => output::is_stdout(&q.out),
+            cmd_tr::TrCommand::Stats(s) => output::is_stdout(&s.out),
+            cmd_tr::TrCommand::Ingest(_) => false,
+        },
+        Command::Meth(args) => match &args.command {
+            cmd_meth::MethCommand::Query(q) => output::is_stdout(&q.out),
+            cmd_meth::MethCommand::Ingest(_) => false,
+        },
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -292,6 +306,9 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Roh(args) => cmd_roh::run_roh(&args).await,
         Command::Upd(args) => cmd_upd::run_upd(&args).await,
         Command::Heteroplasmy(args) => cmd_heteroplasmy::run_heteroplasmy(&args).await,
+        Command::Tr(args) => cmd_tr::run_tr(&args).await,
+        Command::Meth(args) => cmd_meth::run_meth(&args).await,
+        Command::Diagnose(args) => cmd_diagnose::run_diagnose(&args).await,
     }
 }
 

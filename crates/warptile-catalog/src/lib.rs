@@ -19,6 +19,8 @@ mod analytics_covariates;
 mod analytics_dense;
 mod analytics_depth;
 mod analytics_depth_levels;
+mod analytics_diagnose;
+mod analytics_diagnose_hpo;
 mod analytics_dosages;
 mod analytics_elimination;
 mod analytics_firth;
@@ -41,6 +43,7 @@ mod analytics_loco;
 mod analytics_loco_memory;
 mod analytics_loco_sites;
 mod analytics_matmul;
+mod analytics_meth;
 mod analytics_model;
 mod analytics_null;
 mod analytics_orders;
@@ -66,6 +69,7 @@ mod analytics_sparse;
 mod analytics_stats;
 mod analytics_subset_sums;
 mod analytics_table;
+mod analytics_tr;
 mod analytics_trios;
 mod analytics_upd;
 pub mod blob_pack;
@@ -185,9 +189,10 @@ mod window_summary_wire;
 mod window_track;
 
 pub use analytics::{
-    PrsCohortReport, PrsWeightEntry, RohParams, RohRequest, RohSegment, SubjectPrsScore,
+    PrsCohortReport, PrsWeightEntry, RohParams, RohPreset, RohReport, RohRequest, RohSegment,
+    SubjectPrsScore,
 };
-pub use analytics_ancestry::{AncestryModel, AncestryPlace, AncestryReference};
+pub use analytics_ancestry::{AncestryModel, AncestryPlace, AncestryReference, HierarchicalPlace};
 pub use analytics_case_control::{
     CaseControlCounts, CaseControlTest, FirthAccuracy, GroupCounts, TraitKind,
 };
@@ -195,6 +200,13 @@ pub use analytics_clump::{Clump, ClumpRule};
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
+pub use analytics_diagnose::{
+    DiagnoseAlleleAnnotation, DiagnoseCandidate, DiagnoseParams, DiagnoseReport, DiagnoseRequest,
+    InheritanceClass, PedigreeSanity,
+};
+pub use analytics_diagnose_hpo::{
+    GeneHpoMatch, HpoPrioritizer, PhenopacketQuery, normalize_hpo_id,
+};
 pub use analytics_dosages::{DosageSource, DosageSummary, DosageWindow};
 pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
@@ -208,6 +220,10 @@ pub use analytics_heteroplasmy::PairFractions;
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_loco::{LocoOptions, LocoPrediction};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
+pub use analytics_meth::{
+    HaplotypeTrack, MAGIC_METH_V1, MethCatalog, MethModKind, MethQueryOptions, MethRegion,
+    MethRegionSummary, MethSampleTrack, MethSite, MethTrackKey, TrackRegionStats, parse_bedmethyl,
+};
 pub use analytics_model::GeneticModel;
 pub use analytics_pca::{Pca, PcaLoadings, PcaOptions};
 pub use analytics_pca_project::Projection;
@@ -215,6 +231,10 @@ pub use analytics_prune::{PruneWindow, Pruned, Pruning};
 pub use analytics_relatives::{RelatedPair, RelativesReport};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
 pub use analytics_site_planes::{AllelesByWindow, SiteLimits, SitePlan, allele_window};
+pub use analytics_tr::{
+    MAGIC_TR_V1, TrCatalog, TrLocusRecord, TrLocusStats, TrOutlierHit, TrOutlierQuery,
+    TrSampleCall, known_pathogenic_units, parse_trgt_vcf, repeat_motif_digest,
+};
 pub use analytics_trios::{NewAllele, NewAlleles, Sources, Trio, TrioPlan};
 pub use analytics_upd::{TrioSites, UpdCalls, UpdCounts, UpdKind, UpdParams, UpdSegment};
 pub use blob_pack::{

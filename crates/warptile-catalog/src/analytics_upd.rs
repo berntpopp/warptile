@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use warptile_core::bits::numbers;
 use warptile_core::{
     AlleleUid, ContigId, ContigPloidyKind, CoreError, PrecedenceOrder, VariantClass, WindowId,
@@ -63,7 +64,7 @@ impl Default for UpdParams {
 }
 
 /// Which copies of the parent a child has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdKind {
     /// The same one twice.
     Isodisomy,
@@ -74,7 +75,7 @@ pub enum UpdKind {
 }
 
 /// Counts of sites of a segment. A site has whole genotypes of all three, not all equal and homozygous.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UpdCounts {
     /// All sites.
     pub sites: u32,
@@ -91,7 +92,7 @@ pub struct UpdCounts {
 }
 
 /// A part of a chromosome with uniparental disomy of one kind.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct UpdSegment {
     /// Number of the trio in [`TrioPlan::trios`].
     pub trio: u32,

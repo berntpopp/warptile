@@ -96,6 +96,12 @@ pub enum Command {
     Upd(crate::args_trios::UpdArgs),
     /// Show the fractions of mitochondrial alleles in children beside those in their mothers.
     Heteroplasmy(crate::args_trios::HeteroplasmyArgs),
+    /// Ingest and query `TRGT` / `ExpansionHunter` tandem-repeat alleles and cohort outliers.
+    Tr(crate::cmd_tr::TrArgs),
+    /// Ingest and query haplotype-resolved `bedMethyl` `5mC`/`5hmC` region tracks.
+    Meth(crate::cmd_meth::MethArgs),
+    /// Prioritize clinical rare-disease variants for a proband (Phenopacket/HPO, Axis-3 AF/AN, compound-het, de novo, ROH, UPD).
+    Diagnose(crate::cmd_diagnose::DiagnoseArgs),
 }
 
 /// Arguments for `warptile init`.

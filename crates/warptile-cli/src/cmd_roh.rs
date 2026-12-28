@@ -5,10 +5,13 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use tracing::warn;
-use warptile_catalog::{GwasRegion, RohParams, RohRequest, RohSegment, WarptileEngine};
+use warptile_catalog::{
+    GwasRegion, RohParams, RohPreset, RohReport, RohRequest, RohSegment, WarptileEngine,
+};
 use warptile_core::{ContigPloidyKind, CoreError, GlobalSubjectId, SexKaryotype};
 
 use crate::args_roh::RohArgs;
+pub use crate::args_roh::RohPresetArg;
 use crate::cmd_analytics::{finish, set};
 use crate::cmd_coverage::depth_filter;
 use crate::cmd_read::apply_min_gq;
@@ -60,26 +63,41 @@ pub async fn run_roh(args: &RohArgs) -> Result<Value, CoreError> {
         alleles: selected.as_ref().map(SelectedAlleles::by_window),
         depth,
     };
-    let params = RohParams {
-        default_error_rate: args.error_rate,
-        min_sites: args.min_sites,
-        min_length_bp: args.min_length,
-        max_gap_bp: args.max_gap,
-        min_af: args.min_af,
-        fixed_af: args.fixed_af,
-        ..RohParams::default()
-    };
-    let calls = engine.call_roh(&request, &params)?;
-    write_file(&args.out, &runs_table(&calls, &meta))?;
+    let preset = RohPreset::from(args.preset);
+    let mut params = RohParams::for_preset(preset);
+    if preset == RohPreset::Wgs {
+        params.min_length_bp = 1_000_000;
+    }
+    params.default_error_rate = args.error_rate;
+    params.min_af = args.min_af;
+    params.fixed_af = args.fixed_af;
+    if let Some(min_sites) = args.min_sites {
+        params.min_sites = min_sites;
+    }
+    if let Some(min_length) = args.min_length {
+        params.min_length_bp = min_length;
+    }
+    if let Some(max_gap) = args.max_gap {
+        params.max_gap_bp = max_gap;
+    }
+    if let Some(ld_bp) = args.ld_window_bp {
+        params.ld_window_bp = (ld_bp > 0).then_some(ld_bp);
+    }
+    let report = engine.call_roh_with_summary(&request, &params)?;
+    let calls = &report.calls;
+    write_file(&args.out, &runs_table(calls, &meta))?;
     if let Some(path) = &args.totals {
-        write_file(path, &totals_table(&calls, &meta))?;
+        write_file(path, &totals_table(&report, &meta, args.autosome_length))?;
     }
     let mut status = json!({
         "persons": calls.len(),
         "runs": calls.iter().map(|(_, runs)| runs.len()).sum::<usize>(),
+        "autosomal_covered_bp": report.autosomal_covered_bp,
+        "sites_used": report.sites_used,
+        "mean_ld_weight": (report.mean_ld_weight * 10_000.0).round() / 10_000.0,
         "out": args.out.display().to_string(),
     });
-    let unknown = unknown_sex(&engine, &calls)?;
+    let unknown = unknown_sex(&engine, calls)?;
     if unknown > 0 {
         set(&mut status, "persons_of_unknown_sex", json!(unknown));
         warn!(
@@ -129,9 +147,9 @@ fn runs_table(calls: &Calls, meta: &StoreMeta) -> String {
     out
 }
 
-fn totals_table(calls: &Calls, meta: &StoreMeta) -> String {
-    let mut out = "SAMPLE\tRUNS\tLENGTH\tLONGEST\tAUTOSOMAL_LENGTH\n".to_owned();
-    for (person, runs) in calls {
+fn totals_table(report: &RohReport, meta: &StoreMeta, autosome_len: Option<u64>) -> String {
+    let mut out = "SAMPLE\tRUNS\tLENGTH\tLONGEST\tAUTOSOMAL_LENGTH\tF_ROH\n".to_owned();
+    for (person, runs) in &report.calls {
         let is_sex =
             |run: &RohSegment| meta.contigs.ploidy_kind(run.contig) != ContigPloidyKind::Autosome;
         let sum = |all: bool| -> u64 {
@@ -139,13 +157,14 @@ fn totals_table(calls: &Calls, meta: &StoreMeta) -> String {
             runs.map(|run| u64::from(run.length_bp)).sum()
         };
         let longest = runs.iter().map(|run| run.length_bp).max().unwrap_or(0);
+        let auto_len = sum(false);
+        let f_roh = report.f_roh(auto_len, autosome_len);
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{longest}\t{}",
+            "{}\t{}\t{}\t{longest}\t{auto_len}\t{f_roh:.6}",
             name_of(meta, *person),
             runs.len(),
             sum(true),
-            sum(false),
         );
     }
     out

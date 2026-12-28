@@ -2,10 +2,31 @@
 
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 
 use crate::args::StoreAccessArgs;
 use crate::args_filter::{FilterArgs, USES_GROUPS};
+
+/// Parameter preset for `warptile roh`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RohPresetArg {
+    /// Whole-genome sequencing / dense array defaults.
+    Wgs,
+    /// Exome capture preset (`max-gap 1 Mb`, 50 kb exon-cluster LD weighting, `min-sites 20`).
+    Exome,
+    /// Short-run preset tuned for 0.5–0.9 Mb runs with 25 kb LD weighting.
+    ShortRun,
+}
+
+impl From<RohPresetArg> for warptile_catalog::RohPreset {
+    fn from(v: RohPresetArg) -> Self {
+        match v {
+            RohPresetArg::Wgs => Self::Wgs,
+            RohPresetArg::Exome => Self::Exome,
+            RohPresetArg::ShortRun => Self::ShortRun,
+        }
+    }
+}
 
 /// Arguments for `warptile roh` (runs of homozygosity).
 #[derive(Debug, Args)]
@@ -25,15 +46,26 @@ pub struct RohArgs {
     /// Annotation for `--where`, see `warptile annotate`.
     #[arg(long, value_name = "NAME")]
     pub annotation: Option<String>,
-    /// Lowest length of a run in base pairs.
-    #[arg(long, value_name = "BP", default_value_t = 1_000_000)]
-    pub min_length: u32,
-    /// Lowest number of sites of a run.
-    #[arg(long, value_name = "SITES", default_value_t = 10)]
-    pub min_sites: usize,
-    /// End runs where a person has no genotype for more base pairs, as at centromeres.
-    #[arg(long, value_name = "BP", default_value_t = 3_000_000)]
-    pub max_gap: u32,
+    /// Parameter preset (`wgs`, `exome`, or `short-run`). Explicit flags override preset values.
+    #[arg(long, value_enum, default_value_t = RohPresetArg::Wgs)]
+    pub preset: RohPresetArg,
+    /// Lowest length of a run in base pairs (defaults to `1_000_000` for `wgs`, `500_000` for `exome`/`short-run`).
+    #[arg(long, value_name = "BP")]
+    pub min_length: Option<u32>,
+    /// Lowest number of sites of a run (defaults to `10` for `wgs`, `20` for `exome`, `8` for `short-run`).
+    #[arg(long, value_name = "SITES")]
+    pub min_sites: Option<usize>,
+    /// End runs where a person has no genotype for more base pairs (defaults to `3_000_000` for `wgs`, `1_000_000` for `exome`).
+    #[arg(long, value_name = "BP")]
+    pub max_gap: Option<u32>,
+    /// Pairwise linkage-disequilibrium lookback window in bp (weights sites by `1 - max r^2`).
+    /// Enabled automatically for `exome` (50 kb) and `short-run` (25 kb); set `0` to disable.
+    #[arg(long, value_name = "BP")]
+    pub ld_window_bp: Option<u32>,
+    /// Override autosomal callable genome length (bp) used as denominator for `F_ROH` in `--totals`.
+    /// Defaults to the covered autosomal span of evaluated sites.
+    #[arg(long, value_name = "BP")]
+    pub autosome_length: Option<u64>,
     /// Leave out positions where all alleles but the most frequent one are rarer in the store.
     #[arg(long, value_name = "FREQUENCY", default_value_t = 0.01)]
     pub min_af: f64,
