@@ -265,7 +265,15 @@ async fn outdated_summaries_are_garbage_and_damaged_ones_are_errors() {
     let old = summary_files(dir.path());
     e.compact_stripe(SubjectStripeId(1), FORCE).await.unwrap();
     refresh(&mut e).await;
-    e.gc_unreferenced_objects().await.unwrap();
+    let gc_zero = warptile_catalog::EngineConfig {
+        gc_grace: std::time::Duration::ZERO,
+        ..durability::cfg(true)
+    };
+    let cleaner = WarptileEngine::open_local(dir.path(), gc_zero)
+        .await
+        .unwrap();
+    cleaner.gc_unreferenced_objects().await.unwrap();
+    drop(cleaner);
     let new = summary_files(dir.path());
     assert_eq!(new.len(), old.len());
     assert!(old.iter().all(|f| !new.contains(f)));

@@ -13,14 +13,70 @@ use warptile_core::{CallabilityBand, CoreError, WindowId};
 
 use crate::bitset::{STRIPE_WORDS, StripeBitset};
 use crate::callability::{
-    CallabilityPlane, CallabilitySubBlock, PolarBitmap, SUBBLOCK_BP, SUBBLOCK_BP_U16,
-    window_offset_of,
+    CallabilityPlane, SUBBLOCK_BP, SUBBLOCK_BP_U16, SUBBLOCKS_PER_WINDOW, window_offset_of,
 };
 use crate::wirefmt::check_local_bitmap;
 
 const _: () = assert!(SUBBLOCK_BP == 4096);
 /// Cardinality up to which toggling bits one by one beats a word-range transfer.
 const SPARSE_LIMIT: u64 = 64;
+
+#[derive(Debug)]
+struct PolarSlice {
+    is_complement: bool,
+    stored: Option<Bitmap>,
+}
+
+#[derive(Debug)]
+enum DeltaPlane {
+    Empty,
+    Sparse { start: usize, len: usize },
+    Dense(Bitmap),
+}
+
+impl DeltaPlane {
+    fn from_bitmap(bmp: &Bitmap, sparse_ids: &mut Vec<u16>) -> Self {
+        let card = bmp.cardinality();
+        if card == 0 {
+            return Self::Empty;
+        }
+        if card <= SPARSE_LIMIT {
+            let start = sparse_ids.len();
+            sparse_ids.extend(bmp.iter().filter_map(|id| u16::try_from(id).ok()));
+            let len = sparse_ids.len().saturating_sub(start);
+            return if len == 0 {
+                Self::Empty
+            } else {
+                Self::Sparse { start, len }
+            };
+        }
+        Self::Dense(bmp.clone())
+    }
+}
+
+#[derive(Debug)]
+struct CursorDelta {
+    offset_in_block: u16,
+    slice0: DeltaPlane,
+    slice1: DeltaPlane,
+}
+
+#[derive(Debug)]
+struct CursorSubBlock {
+    slice0: PolarSlice,
+    slice1: PolarSlice,
+    deltas: Vec<CursorDelta>,
+    sparse_ids: Vec<u16>,
+    covered: Option<Bitmap>,
+}
+
+impl CursorSubBlock {
+    fn is_covered(&self, offset_in_block: u16) -> bool {
+        self.covered
+            .as_ref()
+            .is_none_or(|c| c.contains(u32::from(offset_in_block)))
+    }
+}
 
 fn words_for(bitmap: &Bitmap) -> usize {
     bitmap
@@ -45,6 +101,30 @@ fn xor_words(dst: &mut [u64], delta: &Bitmap, scratch: &mut [u64]) {
     }
 }
 
+fn xor_delta(dst: &mut [u64], delta: &DeltaPlane, sparse_ids: &[u16], scratch: &mut [u64]) {
+    match delta {
+        DeltaPlane::Empty => {}
+        DeltaPlane::Sparse { start, len } => {
+            if let Some(ids) = start
+                .checked_add(*len)
+                .and_then(|end| sparse_ids.get(*start..end))
+            {
+                for &raw in ids {
+                    if let Some(w) = dst.get_mut(usize::from(raw >> 6)) {
+                        *w ^= 1_u64 << (raw & 63);
+                    }
+                }
+            }
+        }
+        DeltaPlane::Dense(bmp) => {
+            bmp.word_range_to_bitset(0, scratch);
+            for (w, x) in dst.iter_mut().zip(scratch.iter()) {
+                *w ^= *x;
+            }
+        }
+    }
+}
+
 /// Writes `f(slice0, slice1) & active` into `out`, zeroing words beyond the cursor width.
 fn fill_masked(out: &mut [u64], cur: &CallabilityForwardCursor, f: impl Fn(u64, u64) -> u64) {
     let width = cur.active.len().min(out.len());
@@ -55,6 +135,40 @@ fn fill_masked(out: &mut [u64], cur: &CallabilityForwardCursor, f: impl Fn(u64, 
     tail.fill(0);
 }
 
+fn build_cursor_blocks(plane: &CallabilityPlane) -> Vec<Option<CursorSubBlock>> {
+    let bsi = plane.bsi();
+    (0..SUBBLOCKS_PER_WINDOW)
+        .map(|index| {
+            let view = bsi.sub_block(index)?;
+            let slice = |is_direct: bool, stored: &Bitmap| PolarSlice {
+                is_complement: !is_direct,
+                stored: (!stored.is_empty()).then(|| stored.clone()),
+            };
+            let ([low_direct, high_direct], [low, high]) = (view.is_direct, view.stored);
+            let mut sparse_ids = Vec::new();
+            let deltas = view
+                .transitions
+                .iter()
+                .map(|t| {
+                    let [d0, d1] = &t.delta;
+                    CursorDelta {
+                        offset_in_block: t.offset % SUBBLOCK_BP_U16,
+                        slice0: DeltaPlane::from_bitmap(d0, &mut sparse_ids),
+                        slice1: DeltaPlane::from_bitmap(d1, &mut sparse_ids),
+                    }
+                })
+                .collect();
+            Some(CursorSubBlock {
+                slice0: slice(low_direct, low),
+                slice1: slice(high_direct, high),
+                deltas,
+                sparse_ids,
+                covered: view.covered.cloned(),
+            })
+        })
+        .collect()
+}
+
 /// Reusable forward-streaming cursor for evaluating `SampleRefPass` masks across loci in one
 /// `64 kb` [`CallabilityPlane`].
 #[derive(Debug, Clone)]
@@ -62,7 +176,7 @@ pub struct CallabilityForwardCursor {
     window: WindowId,
     active: Vec<u64>,
     /// Shared by the clones of a cursor.
-    blocks: Arc<Vec<CallabilitySubBlock>>,
+    blocks: Arc<Vec<Option<CursorSubBlock>>>,
     cur_block: Option<usize>,
     next_delta: usize,
     /// `false` when nobody has evidence at the current position.
@@ -85,7 +199,7 @@ impl CallabilityForwardCursor {
         let mut blocks = Vec::new();
         if width > 0 {
             active_bmp.word_range_to_bitset(0, &mut active);
-            blocks = plane.blocks();
+            blocks = build_cursor_blocks(plane);
         }
         Ok(Self {
             window: plane.window(),
@@ -115,9 +229,17 @@ impl CallabilityForwardCursor {
         let offset = window_offset_of(self.window, pos_0based)?;
         let blk_idx = usize::from(offset / SUBBLOCK_BP_U16);
         let off_in_blk = offset % SUBBLOCK_BP_U16;
-        let Some(block) = self.blocks.get(blk_idx) else {
+        let Some(entry) = self.blocks.get(blk_idx) else {
             self.cur_block = None;
             self.covered = false;
+            self.s0.fill(0);
+            self.s1.fill(0);
+            return Ok(());
+        };
+        let Some(block) = entry.as_ref() else {
+            self.cur_block = Some(blk_idx);
+            self.next_delta = 0;
+            self.covered = true;
             self.s0.fill(0);
             self.s1.fill(0);
             return Ok(());
@@ -138,8 +260,18 @@ impl CallabilityForwardCursor {
         while let Some(d) = block.deltas.get(self.next_delta)
             && d.offset_in_block <= off_in_blk
         {
-            xor_words(&mut self.s0, &d.slice0_xor, &mut self.scratch);
-            xor_words(&mut self.s1, &d.slice1_xor, &mut self.scratch);
+            xor_delta(
+                &mut self.s0,
+                &d.slice0,
+                &block.sparse_ids,
+                &mut self.scratch,
+            );
+            xor_delta(
+                &mut self.s1,
+                &d.slice1,
+                &block.sparse_ids,
+                &mut self.scratch,
+            );
             self.next_delta += 1;
         }
         Ok(())
@@ -187,12 +319,22 @@ impl CallabilityForwardCursor {
     }
 }
 
-fn load_polar(pb: &PolarBitmap, active: &[u64], dst: &mut [u64]) {
-    pb.stored.word_range_to_bitset(0, dst);
-    if pb.is_complement {
-        for (w, a) in dst.iter_mut().zip(active) {
-            *w = a & !*w;
+fn load_polar(pb: &PolarSlice, active: &[u64], dst: &mut [u64]) {
+    match &pb.stored {
+        Some(bmp) => {
+            bmp.word_range_to_bitset(0, dst);
+            if pb.is_complement {
+                for (w, a) in dst.iter_mut().zip(active) {
+                    *w = a & !*w;
+                }
+            }
         }
+        None if pb.is_complement => {
+            for (w, a) in dst.iter_mut().zip(active) {
+                *w = *a;
+            }
+        }
+        None => dst.fill(0),
     }
 }
 

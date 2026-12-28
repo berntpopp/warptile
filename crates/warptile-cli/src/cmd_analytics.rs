@@ -186,21 +186,23 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let groups = &args.filter.group;
     let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
     let region = region((&args.contig, args.start, args.end), &meta)?;
-    if let Some(text) = &args.traits.genotypes {
+    let call_filter = if let Some(text) = &args.traits.genotypes {
         // A prediction uses alleles of all chromosomes, and a condition can name any.
         let read = if args.loco.loco || !args.condition.is_empty() {
             None
         } else {
             Some(region)
         };
-        reject_genotypes(
+        Some(reject_genotypes(
             text,
             &args.filter,
             read.unwrap_or_default(),
             &mut engine,
             &mut meta,
-        )?;
-    }
+        )?)
+    } else {
+        None
+    };
     let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
     let dosages = UsedDosages::find(&engine, &meta, modality, args.hard_calls)?;
     let filters = (depth, dosages.source.clone());
@@ -220,13 +222,20 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let layout = layout(args, &traits)?;
     let firth = firth_accuracy(args, layout)?;
     let mut models = Models::new(&engine, args, &traits, modality, filters, firth)?;
+    if let Some(call_filter) = &call_filter
+        && (args.loco.loco || !args.condition.is_empty())
+    {
+        // Scope `calls_set_missing` reporting to the tested region, excluding whole-genome LOCO /
+        // conditioning scans.
+        call_filter.reset_for_region(&mut engine, region)?;
+    }
     let one;
     let mut by_contig;
     let mut plans = if args.loco.loco {
-        by_contig = |contig| models.plan(Some(contig));
+        by_contig = |contig| models.plan(&engine, Some(contig));
         Plans::ByContig(&mut by_contig)
     } else {
-        one = models.plan(None)?;
+        one = models.plan(&engine, None)?;
         Plans::One(&one)
     };
     let summary = args

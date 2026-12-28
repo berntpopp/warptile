@@ -135,6 +135,13 @@ struct Position {
     classes: Vec<Class>,
 }
 
+/// Per-alternate counts collected at one genomic position.
+#[derive(Clone, Copy)]
+struct AltCounts {
+    ac: u64,
+    called: u64,
+}
+
 /// Collects the alleles of a position, which come one after the other.
 struct Collector<'a> {
     params: &'a RohParams,
@@ -145,10 +152,16 @@ struct Collector<'a> {
     /// regions.
     without_two_x: &'a [u32],
     pos: u32,
-    /// Frequency of each alternate allele.
-    frequencies: Vec<f64>,
-    /// Whether persons without the only alternate allele have no genotype, as in a store of files that
-    /// list only the variants of a person.
+    /// Per-alternate counts at `pos`.
+    alleles: Vec<AltCounts>,
+    /// Position-wide called non-star allele copies at `pos`.
+    pos_called: u64,
+    /// Sum of carrier counts (`with_copies`) across all alternate alleles at `pos`.
+    sum_with_copies: u64,
+    /// Whether `pos` lies on non-PAR `chrX`.
+    pos_has_one_x: bool,
+    /// Whether persons without an alternate allele have no genotype, as in a store of files that
+    /// list only the variants of a person. Decided in `finish()` across all ALTs at `pos`.
     has_carriers_only: bool,
     classes: Vec<Class>,
     out: Vec<Position>,
@@ -169,14 +182,21 @@ impl Collector<'_> {
         let slot = usize::try_from(person).ok();
         let slot = slot.and_then(|person| self.classes.get_mut(person));
         if let Some(slot) = slot.filter(|slot| **slot != UNUSABLE) {
-            *slot = hom.unwrap_or(HETEROZYGOUS);
+            *slot = match (*slot, hom) {
+                (0, Some(class)) => class,
+                (existing, Some(class)) if existing == class => class,
+                _ => HETEROZYGOUS,
+            };
         }
     }
 
     fn add(&mut self, site: &SiteGenotypes, has_one_x: bool) {
-        if site.pos != self.pos || self.frequencies.is_empty() {
+        if site.pos != self.pos || self.alleles.is_empty() {
             self.finish();
             self.pos = site.pos;
+            self.pos_has_one_x = has_one_x;
+            self.pos_called = 0;
+            self.sum_with_copies = 0;
             self.classes.clear();
             self.classes.resize(self.persons, 0);
             if has_one_x {
@@ -184,21 +204,17 @@ impl Collector<'_> {
             }
         }
         let called = site.an.saturating_sub(site.star_ac);
-        let frequency = if called == 0 {
-            0.0
-        } else {
-            u64_to_f64(site.ac) / u64_to_f64(called)
-        };
-        self.has_carriers_only = self.frequencies.is_empty()
-            && !has_one_x
-            && called < self.copies_in_store
-            && called <= site.with_copies.saturating_mul(2);
-        self.frequencies.push(frequency);
+        self.pos_called = self.pos_called.max(called);
+        self.sum_with_copies = self.sum_with_copies.saturating_add(site.with_copies);
+        self.alleles.push(AltCounts {
+            ac: site.ac,
+            called,
+        });
         for list in [&site.missing, &site.absent, &site.haploid, &site.star] {
             self.set(list, UNUSABLE);
         }
         // Too many alleles for the numbers are found in `finish`.
-        let hom = Class::try_from(self.frequencies.len().saturating_add(1)).unwrap_or(UNUSABLE);
+        let hom = Class::try_from(self.alleles.len().saturating_add(1)).unwrap_or(UNUSABLE);
         for (person, copies) in &site.carriers {
             self.carry(*person, (*copies == 2).then_some(hom));
         }
@@ -211,13 +227,38 @@ impl Collector<'_> {
 
     /// Adds the position, if it says anything.
     fn finish(&mut self) {
-        let mut frequencies = std::mem::take(&mut self.frequencies);
-        if self.has_carriers_only && self.params.fixed_af.is_none() {
-            // Among persons with `p^2` or `2p (1 - p)`, the share of the allele is `1 / (2 - p)`.
-            for p in &mut frequencies {
-                *p = (2.0 - p.recip()).max(0.0);
-            }
+        let alleles = std::mem::take(&mut self.alleles);
+        let pos_called = std::mem::take(&mut self.pos_called);
+        let sum_with_copies = std::mem::take(&mut self.sum_with_copies);
+        let has_one_x = std::mem::take(&mut self.pos_has_one_x);
+        if alleles.is_empty() {
+            return;
         }
+        // Per `docs/spec/roh.md`: carriers-only correction applies to single-ALT autosomal/PAR
+        // positions where `AN < copies_in_store` and `AN <= 2 * carriers`.
+        self.has_carriers_only = alleles.len() == 1
+            && !has_one_x
+            && pos_called < self.copies_in_store
+            && pos_called <= sum_with_copies.saturating_mul(2);
+        let mut frequencies: Vec<f64> = alleles
+            .into_iter()
+            .map(|alt| {
+                let p = if alt.called == 0 {
+                    0.0
+                } else {
+                    u64_to_f64(alt.ac) / u64_to_f64(alt.called)
+                };
+                if self.has_carriers_only && self.params.fixed_af.is_none() {
+                    if p > 0.0 {
+                        (2.0 - p.recip()).max(0.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    p
+                }
+            })
+            .collect();
         // Alleles on lines of their own can have genotypes of other persons, so that their parts add up to
         // more than 1. The probability to be heterozygous must not be negative.
         let above = frequencies.iter().sum::<f64>().max(1.0);
@@ -292,7 +333,10 @@ fn read_window(
         copies_in_store,
         without_two_x,
         pos: 0,
-        frequencies: Vec::new(),
+        alleles: Vec::new(),
+        pos_called: 0,
+        sum_with_copies: 0,
+        pos_has_one_x: false,
         has_carriers_only: false,
         classes: Vec::new(),
         out: Vec::new(),
@@ -483,4 +527,61 @@ fn segment(contig: ContigId, run: &Run<3>, params: &RohParams) -> Option<RohSegm
         het_count: het,
         phred_quality: run.phred(),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn collector(params: &RohParams, persons: usize, copies_in_store: u64) -> Collector<'_> {
+        Collector {
+            params,
+            persons,
+            copies_in_store,
+            without_two_x: &[],
+            pos: 0,
+            alleles: Vec::new(),
+            pos_called: 0,
+            sum_with_copies: 0,
+            pos_has_one_x: false,
+            has_carriers_only: false,
+            classes: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn multiallelic_hom_call_does_not_overwrite_heterozygous() {
+        let params = RohParams {
+            min_af: 0.01,
+            ..RohParams::default()
+        };
+        let mut c = collector(&params, 6, 200);
+        let alt1 = SiteGenotypes {
+            pos: 500,
+            ac: 3,
+            an: 12,
+            with_copies: 2,
+            carriers: vec![(0, 1), (1, 2)],
+            ..SiteGenotypes::default()
+        };
+        // Person 0 has a hom call on ALT2 (must NOT overwrite HETEROZYGOUS from ALT1).
+        let alt2 = SiteGenotypes {
+            pos: 500,
+            ac: 4,
+            an: 12,
+            with_copies: 3,
+            carriers: vec![(0, 2), (1, 1), (2, 1)],
+            ..SiteGenotypes::default()
+        };
+        c.add(&alt1, false);
+        c.add(&alt2, false);
+        c.finish();
+        assert!(!c.has_carriers_only);
+        assert_eq!(c.out.len(), 1);
+        assert_eq!(c.out[0].classes[0], HETEROZYGOUS);
+        assert_eq!(c.out[0].classes[1], HETEROZYGOUS);
+        assert_eq!(c.out[0].classes[2], HETEROZYGOUS);
+    }
 }

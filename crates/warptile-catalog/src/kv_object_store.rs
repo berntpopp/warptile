@@ -189,10 +189,52 @@ impl ObjectStoreCatalogKv {
         }
     }
 
+    /// Checks whether a versioned key exists on a local/network filesystem by scanning the parent
+    /// directory instead of probing the child path directly. This avoids populating negative
+    /// dentries on `NFSv4` (`lookupcache=all`) when `ManifestManager::latest_seq` probes `seq + 1`,
+    /// which would otherwise cause remote readers to see `ENOENT` for up to `acdirmin` seconds
+    /// after another node commits `seq + 1`.
+    fn local_exists(&self, key: &str) -> Option<bool> {
+        let dir = self.local_root.as_ref()?.join(self.key_path(key).as_ref());
+        let name = dir.file_name()?;
+        let parent = dir.parent()?;
+        let entries = match std::fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
+        };
+        let mut found = false;
+        for entry in entries {
+            if entry.is_ok_and(|e| e.file_name() == name) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Some(false);
+        }
+        let child = std::fs::read_dir(&dir).ok()?;
+        Some(child.into_iter().any(|entry| {
+            entry
+                .ok()
+                .and_then(|e| {
+                    e.file_name()
+                        .to_str()?
+                        .strip_prefix('v')?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .is_some()
+        }))
+    }
+
     async fn exists_impl(&self, key: &str) -> Result<bool, CoreError> {
         match self.strategy {
             CasStrategy::ConditionalUpdate => self.head_exists(&self.key_path(key)).await,
             CasStrategy::VersionedCreate => {
+                if let Some(exists) = self.local_exists(key) {
+                    return Ok(exists);
+                }
                 // Version 1 is never pruned by this release; older releases did prune it.
                 Ok(self.head_exists(&self.version_path(key, 1)).await?
                     || self.latest_chain_seq(key).await?.is_some())
@@ -247,9 +289,19 @@ impl ObjectStoreCatalogKv {
     fn local_latest(&self, key: &str) -> Option<(u64, Bytes)> {
         let dir = self.local_root.as_ref()?;
         let dir = dir.join(self.key_path(key).as_ref());
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent() {
+                    let _ = std::fs::read_dir(parent).map(Iterator::count);
+                }
+                std::fs::read_dir(&dir).ok()?
+            }
+            Err(_) => return None,
+        };
         let number = |name: &str| name.strip_prefix('v')?.parse::<u64>().ok();
         let mut latest: Option<(u64, PathBuf)> = None;
-        for entry in std::fs::read_dir(dir).ok()? {
+        for entry in entries {
             let entry = entry.ok()?;
             let seq = entry.file_name().to_str().and_then(number);
             if let Some(seq) = seq.filter(|s| latest.as_ref().is_none_or(|l| *s > l.0)) {

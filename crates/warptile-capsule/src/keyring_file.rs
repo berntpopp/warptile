@@ -137,6 +137,32 @@ impl FileEnvelopeKeyring {
         })
     }
 
+    /// Opens an existing keyring file at `path` for reading without taking the keyring lock,
+    /// scanning for stale temporary files, or changing file permissions.
+    ///
+    /// Suitable for parallel read-only jobs and read-only or lockless filesystems (e.g. Lustre
+    /// without `-o flock`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if `path` does not exist, [`CoreError::Storage`] on I/O
+    /// failure, or [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`],
+    /// [`CoreError::WireEof`], or [`CoreError::Codec`] if the keyring file is corrupted.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let path = path.as_ref().to_path_buf();
+        let mut state = KeyringState::default();
+        state.reload(&path)?;
+        if state.stamp.is_none() {
+            return Err(CoreError::NotFound(format!(
+                "keyring file {}",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            path,
+            state: RwLock::new(state),
+        })
+    }
+
     /// Returns the backing filesystem path of this keyring.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -363,5 +389,43 @@ impl EnvelopeCryptor for FileEnvelopeKeyring {
 
     fn provision_subjects_batch(&self, subjects: &[GlobalSubjectId]) -> Result<usize, CoreError> {
         Self::provision_subjects_batch(self, subjects)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use tempfile::TempDir;
+    use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId};
+
+    use super::FileEnvelopeKeyring;
+    use crate::keyring_disk::KeyringLock;
+
+    #[test]
+    fn open_readonly_works_while_writer_holds_lock() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("keyring.wkey");
+        let subject = GlobalSubjectId(42);
+        let writer = FileEnvelopeKeyring::open(&path).unwrap();
+        let envelope = writer.encrypt(subject, b"clinical-payload").unwrap();
+
+        // Hold the exclusive cross-process lock; open_readonly must neither block nor fail.
+        let _lock = KeyringLock::acquire(&path).unwrap();
+        let reader = FileEnvelopeKeyring::open_readonly(&path).unwrap();
+        assert!(reader.has_active_kek(subject));
+        assert_eq!(
+            reader.decrypt(subject, &envelope).unwrap(),
+            b"clinical-payload"
+        );
+    }
+
+    #[test]
+    fn open_readonly_missing_file_returns_not_found_without_creating_lock() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("absent.wkey");
+        let err = FileEnvelopeKeyring::open_readonly(&missing).unwrap_err();
+        assert!(matches!(err, CoreError::NotFound(_)), "{err}");
+        assert!(!missing.exists());
+        assert!(!dir.path().join(".absent.wkey.lock").exists());
     }
 }

@@ -23,7 +23,7 @@ use warptile_core::{
 };
 
 use crate::cigar::{AlignmentFormat, AssemblyAlignment, CigarOp, parse_alignment_line};
-use crate::format::MAX_ASSEMBLY_CONTIG_BYTES;
+use crate::format::{MAX_ASSEMBLY_CONTIG_BYTES, ZSTD_LEVEL};
 use crate::section::{compress_zstd_tl, decompress_zstd_bounded};
 
 /// Minimum insertion/deletion length treated as a structural variant.
@@ -102,7 +102,7 @@ impl PafGafAssemblyCapsule {
                     "duplicate assembly contig {name}"
                 )));
             }
-            let zstd_payload = compress_zstd_tl(seq)?;
+            let zstd_payload = compress_zstd_tl(seq, ZSTD_LEVEL)?;
             blocks.push(CompressedContigBlock {
                 contig_name: name.clone(),
                 uncompressed_len: crate::wire_ext::len_u64(seq.len())?,

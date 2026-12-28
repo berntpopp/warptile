@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::sync::mpsc::sync_channel;
 
 use warptile_catalog::{
     CallsetStatus, CohortColumns, GenotypeCell, GenotypePlanes, LocusQuery, QueryPolicy,
@@ -137,11 +138,9 @@ impl<'a> CohortScope<'a> {
         let columns = self.columns()?;
         let scanner = engine.genotype_scanner(&columns);
         let mut scanner = scanner.expecting(self.sites.iter().map(site_query));
-        for sites in site_batches(&self.sites, batch_size(BATCH_GENOTYPES / 8, &columns)) {
-            let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
-            writer.write_scanned(sites, &loci, &mut scanner)?;
-        }
-        Ok(())
+        let batches: Vec<&[CohortVariantSite]> =
+            site_batches(&self.sites, batch_size(BATCH_GENOTYPES / 8, &columns)).collect();
+        writer.write_scanned_batches(&batches, &mut scanner, site_query)
     }
 
     /// Scans the scope in batches. `make` turns the genotypes at a site into something small, on
@@ -158,17 +157,32 @@ impl<'a> CohortScope<'a> {
         let columns = self.columns()?;
         let scanner = engine.genotype_scanner(&columns);
         let mut scanner = scanner.expecting(self.sites.iter().map(site_query));
-        for sites in site_batches(&self.sites, batch_size(BATCH_GENOTYPES, &columns)) {
-            let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
-            let results = scanner.planes(&loci, |index, planes| {
-                let site = sites.get(index).ok_or_else(|| {
-                    CoreError::Codec("genotype scan returned an unknown site".to_owned())
-                })?;
-                make(site, planes)
-            })?;
-            visit(sites, results)?;
-        }
-        Ok(())
+        let batches: Vec<&[CohortVariantSite]> =
+            site_batches(&self.sites, batch_size(BATCH_GENOTYPES, &columns)).collect();
+        let make = &make;
+        std::thread::scope(|scope| {
+            let (tx, rx) = sync_channel::<Result<(&[CohortVariantSite], Vec<T>), CoreError>>(0);
+            scope.spawn(move || {
+                for sites in batches {
+                    let loci: Vec<LocusQuery> = sites.iter().map(site_query).collect();
+                    let built = scanner.planes(&loci, |index, planes| {
+                        let site = sites.get(index).ok_or_else(|| {
+                            CoreError::Codec("genotype scan returned an unknown site".to_owned())
+                        })?;
+                        make(site, planes)
+                    });
+                    let failed = built.is_err();
+                    if tx.send(built.map(|results| (sites, results))).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+            for msg in rx {
+                let (sites, results) = msg?;
+                visit(sites, results)?;
+            }
+            Ok(())
+        })
     }
 
     fn columns(&self) -> Result<CohortColumns, CoreError> {

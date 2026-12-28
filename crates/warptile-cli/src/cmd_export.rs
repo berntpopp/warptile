@@ -1,7 +1,6 @@
 //! `warptile export`: single-callset `VCF`/`BCF`/Arrow and cohort `VCF`/`BCF`/`PGEN`/Arrow/`VCZ`.
 
-use std::fs::File;
-use std::io::{self, Seek as _, Write as _};
+use std::io::{self, BufReader, BufWriter, Seek as _, Write as _};
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -431,8 +430,10 @@ fn export_pgen(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut spool: File =
-        tempfile::tempfile_in(spool_dir).map_err(|e| write_error(spool_dir, &e))?;
+    let mut spool = BufWriter::with_capacity(
+        1 << 20,
+        tempfile::tempfile_in(spool_dir).map_err(|e| write_error(spool_dir, &e))?,
+    );
 
     let samples: Vec<PgenSample> = scope
         .samples
@@ -481,8 +482,12 @@ fn export_pgen(
         }
         Ok(())
     })?;
+    let mut spool = spool
+        .into_inner()
+        .map_err(|e| write_error(&args.output, &e.into_error()))?;
+    spool.rewind().map_err(|e| write_error(&args.output, &e))?;
+    let mut spool = BufReader::with_capacity(1 << 20, spool);
     pgen.write_all(&index.header()?)
-        .and_then(|()| spool.rewind())
         .and_then(|()| io::copy(&mut spool, &mut pgen))
         .map_err(|e| write_error(&args.output, &e))?;
     psam.commit()?;

@@ -126,19 +126,28 @@ impl WarptileEngine {
         modality: Option<ModalitySlot>,
         depth: Option<DepthFilter>,
     ) -> Result<LocoPrediction, CoreError> {
-        let mut index = SubjectIndex::live(self, modality)?;
-        if let Some(depth) = depth {
-            index.require_depth(depth);
-        }
+        let live = SubjectIndex::live(self, modality)?;
         let none = GwasCovariates::default();
         let covariates = &covariates.unwrap_or(&none).columns;
         let has = |c: &[Option<f64>], s: usize| matches!(c.get(s), Some(Some(_)));
-        let taking_part: Vec<bool> = (0..index.subjects.len())
+        let taking_part: Vec<bool> = (0..live.subjects.len())
             .map(|s| covariates.iter().all(|c| has(c, s)) && phenotypes.iter().any(|y| has(y, s)))
             .collect();
         let folds = Folds::new(&taking_part).ok_or_else(|| {
             CoreError::Codec("a LOCO prediction needs more people with a trait".to_owned())
         })?;
+        // Index only participating subjects and decode common alleles directly into bit planes.
+        let active: Vec<_> = live
+            .subjects
+            .into_iter()
+            .zip(&taking_part)
+            .filter_map(|(subject, part)| part.then_some(subject))
+            .collect();
+        let mut index = SubjectIndex::new(active)?;
+        index.accept_planes();
+        if let Some(depth) = depth {
+            index.require_depth(depth);
+        }
         let cohort = Cohort::new(folds, phenotypes, covariates);
         let memory = options.memory.unwrap_or_else(half_of_free_memory);
         let mut size = Size {

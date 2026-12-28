@@ -83,12 +83,13 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
         parents: families.parents,
         names: live.iter().map(|s| (*s, name_of(&meta, *s))).collect(),
     };
+    let phase = PhaseSource::new(&engine, &meta, cohort.persons.as_ref());
     let mut search = Search {
         engine: &engine,
         layer: &layer,
         selected: &selected,
         representatives: representatives(&layer.header.genes),
-        phase: PhaseSource::new(&engine, &meta),
+        phase,
         min_gq: args.min_gq.as_ref().map_or(0, |gq| gq.parse().unwrap_or(0)),
         output: Output::create(args, &cohort, groups, &live)?,
         cohort,

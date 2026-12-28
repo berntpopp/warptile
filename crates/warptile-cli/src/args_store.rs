@@ -28,7 +28,7 @@ pub struct StoreAccessArgs {
     /// destruction on GDPR shred.
     #[arg(long, default_value_t = false, conflicts_with = "keyring")]
     pub plaintext: bool,
-    /// Seconds to wait while another machine changes a `gs://` store.
+    /// Seconds to wait while another process or machine changes the store.
     #[arg(long, default_value_t = 600)]
     pub wait_for_writer: u64,
     /// Set while a command changes a remote store, see [`crate::shared_state::changing`].

@@ -38,13 +38,26 @@ pub(crate) fn sbat(scores: &[f64], covariance: &[Vec<f64>]) -> Option<f64> {
     let scores: Vec<f64> = scores.iter().zip(&deviations).map(|(s, d)| s / d).collect();
     let less: Vec<f64> = scores.iter().map(|s| -s).collect();
     let statistics = [fit(&correlation, &scores).0, fit(&correlation, &less).0];
+    if n == 1 {
+        let shares = [0.5, 0.5];
+        return cauchy_combination(statistics.map(|t| (tail(&shares, t), 1.0)));
+    }
     let factor = factor(&correlation);
+    let mut random = Random(0x5BA7);
+    let mut counts = vec![0_u32; n.saturating_add(1)];
+    let mut total = 0_u32;
     let mut p = None;
-    for draws in DRAWS {
-        let shares = shares(&correlation, &factor, draws)?;
+    for target in DRAWS {
+        let more = target.saturating_sub(total);
+        add_draws(&correlation, &factor, more, &mut random, &mut counts)?;
+        total = total.saturating_add(more);
+        let shares: Vec<f64> = counts
+            .iter()
+            .map(|c| f64::from(*c) / f64::from(total))
+            .collect();
         let ps = statistics.map(|t| (tail(&shares, t), 1.0));
         p = cauchy_combination(ps);
-        if p.is_some_and(|p| p >= REFINE_BELOW) || n == 1 {
+        if p.is_some_and(|p| p >= REFINE_BELOW) {
             break;
         }
     }
@@ -76,16 +89,29 @@ fn tail(shares: &[f64], q: f64) -> f64 {
     sum
 }
 
-/// Part of random scores for which each number of effects is above 0.
-fn shares(correlation: &[Vec<f64>], factor: &[Vec<f64>], draws: u32) -> Option<Vec<f64>> {
-    let mut random = Random(0x5BA7);
-    let mut counts = vec![0_u32; factor.len().saturating_add(1)];
+/// Adds `draws` random score draws into `counts`.
+fn add_draws(
+    correlation: &[Vec<f64>],
+    factor: &[Vec<f64>],
+    draws: u32,
+    random: &mut Random,
+    counts: &mut [u32],
+) -> Option<()> {
     for _ in 0..draws {
         let normal: Vec<f64> = factor.iter().map(|_| random.normal()).collect();
         let scores: Vec<f64> = factor.iter().map(|row| dot(row, &normal)).collect();
         let count = counts.get_mut(fit(correlation, &scores).1)?;
         *count = count.saturating_add(1);
     }
+    Some(())
+}
+
+/// Part of random scores for which each number of effects is above 0.
+#[cfg(test)]
+fn shares(correlation: &[Vec<f64>], factor: &[Vec<f64>], draws: u32) -> Option<Vec<f64>> {
+    let mut random = Random(0x5BA7);
+    let mut counts = vec![0_u32; factor.len().saturating_add(1)];
+    add_draws(correlation, factor, draws, &mut random, &mut counts)?;
     let total = f64::from(draws);
     Some(counts.into_iter().map(|c| f64::from(c) / total).collect())
 }
@@ -95,6 +121,7 @@ fn shares(correlation: &[Vec<f64>], factor: &[Vec<f64>], draws: u32) -> Option<V
 fn fit(correlation: &[Vec<f64>], scores: &[f64]) -> (f64, usize) {
     let mut active: Vec<usize> = Vec::new();
     let mut effects: Vec<f64> = Vec::new();
+    let mut excluded = vec![false; scores.len()];
     // Each round raises the reduction, and there are few sets of effects.
     for _ in 0..scores.len().saturating_mul(10) {
         let gain = |i: usize| {
@@ -103,7 +130,8 @@ fn fit(correlation: &[Vec<f64>], scores: &[f64]) -> (f64, usize) {
             let explained: f64 = explained.filter_map(|(j, e)| Some(e * row.get(*j)?)).sum();
             Some(scores.get(i)? - explained)
         };
-        let others = (0..scores.len()).filter(|i| !active.contains(i));
+        let others = (0..scores.len())
+            .filter(|i| !active.contains(i) && !excluded.get(*i).copied().unwrap_or(true));
         let gains = others.filter_map(|i| Some((gain(i)?, i)));
         let Some((best, next)) = gains.max_by(|a, b| a.0.total_cmp(&b.0)) else {
             break;
@@ -115,10 +143,15 @@ fn fit(correlation: &[Vec<f64>], scores: &[f64]) -> (f64, usize) {
         effects.push(0.0);
         loop {
             let Some(free) = solve(correlation, &active, scores) else {
-                // The new one is a combination of the others.
-                active.pop();
-                effects.pop();
-                return (reduction(&active, &effects, scores), active.len());
+                // The new one is a combination of the others: exclude it and continue considering
+                // remaining non-collinear burdens.
+                if let Some(dropped) = active.pop() {
+                    effects.pop();
+                    if let Some(slot) = excluded.get_mut(dropped) {
+                        *slot = true;
+                    }
+                }
+                break;
             };
             let step = effects
                 .iter()
@@ -142,7 +175,10 @@ fn fit(correlation: &[Vec<f64>], scores: &[f64]) -> (f64, usize) {
                 .filter(|((_, now), new)| **new > 0.0 || *now > 1e-14)
                 .map(|(kept, _)| kept)
                 .collect();
-            if kept.len() == active.len() || kept.is_empty() {
+            if kept.is_empty() {
+                return (0.0, 0);
+            }
+            if kept.len() == active.len() {
                 return (reduction(&active, &effects, scores), active.len());
             }
             (active, effects) = kept.into_iter().unzip();
@@ -279,7 +315,30 @@ mod tests {
             let p = sbat(&[score * 3.0], &[vec![9.0]]).unwrap();
             let one_sided = 0.5 * chi_square_1_tail(score * score);
             let expected = cauchy_combination([(one_sided, 1.0), (0.5, 1.0)]).unwrap();
-            assert!((p / expected - 1.0).abs() < 0.05, "{score}: {p} {expected}");
+            assert!(
+                (p / expected - 1.0).abs() < 1e-12,
+                "{score}: {p} {expected}"
+            );
         }
+    }
+
+    #[test]
+    fn collinear_burden_does_not_abort_remaining_independent_burdens() {
+        // Burden 2 = (burden 0 + burden 1) / sqrt(2) is collinear with {0, 1}, while burden 3 is
+        // orthogonal with a small positive score. Burdens 0 and 1 enter first; then burden 2 has
+        // higher gain than burden 3, fails Cholesky as collinear, is excluded, and burden 3 enters.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let corr = vec![
+            vec![1.0, 0.0, s, 0.0],
+            vec![0.0, 1.0, s, 0.0],
+            vec![s, s, 1.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0],
+        ];
+        let scores = [11.0, 4.0, 10.8, 0.1];
+        let (t, k) = fit(&corr, &scores);
+        assert!(
+            k == 3 && (t - (121.0 + 16.0 + 0.01)).abs() < 1e-9,
+            "expected orthogonal burden 3 to enter after collinear burden 2 is excluded: t={t}, k={k}"
+        );
     }
 }

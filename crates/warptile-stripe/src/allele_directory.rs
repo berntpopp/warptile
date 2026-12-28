@@ -151,9 +151,7 @@ impl PackedAlleles {
                 vrs_digest: digest(d)?,
             },
             Label::Snv(_) | Label::OneBaseIndel(_) => {
-                let uid = compute(self.coord, self.contig, pos_0based, label)?;
-                note_label(&uid, label);
-                uid
+                compute(self.coord, self.contig, pos_0based, label)?
             }
         };
         Some(TileAllele { uid, pos_0based })

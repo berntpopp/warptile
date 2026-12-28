@@ -472,7 +472,11 @@ async fn folded_wal_segments_are_deleted_after_flush() {
     let wal = dir.path().join("data/wal");
     assert_eq!(std::fs::read_dir(&wal).unwrap().count(), 10);
     e.compact_stripe(SubjectStripeId(0), FORCE).await.unwrap();
-    assert_eq!(std::fs::read_dir(&wal).unwrap().count(), 0);
+    assert_eq!(e.current_snapshot().wal_segments, []);
+    // Folded segments stay on disk for concurrent readers until explicit/graceful cleanup.
+    assert_eq!(std::fs::read_dir(&wal).unwrap().count(), 10);
+    assert!(e.clean_up_superseded().await.unwrap() >= 10);
+    assert!(!wal.exists() || std::fs::read_dir(&wal).unwrap().count() == 0);
     assert_eq!(ac(&open(dir.path(), true).await), 10);
 }
 

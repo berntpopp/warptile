@@ -18,9 +18,10 @@ use crate::query_stripe::{ScanRequest, StripeScan};
 /// Fewest loci for which a thread gets its own cursors.
 const MIN_SEGMENT: usize = 8;
 
-/// Windows that are open at once at most if a batch lies in few of them. One thread decodes most of a
-/// window with many people, so the next ones are decoded beside it.
-const WINDOWS_AHEAD: usize = 4;
+/// Bounds on the number of windows open at once when a batch lies in few of them. One thread
+/// decodes most of a window with many people, so the next ones are decoded beside it.
+const MIN_WINDOWS_AHEAD: usize = 4;
+const MAX_WINDOWS_AHEAD: usize = 16;
 
 /// One stripe scan moves forward through one window with one modality precedence.
 type ScanKey = (WindowId, [u8; 8]);
@@ -190,7 +191,10 @@ impl<'a> GenotypeScanner<'a> {
     fn open_ahead(&mut self, groups: &[&[IndexedLocus<'_>]]) -> Result<(), CoreError> {
         let quality = self.quality;
         self.open.retain(|open| open.quality == quality);
-        let ahead = WINDOWS_AHEAD.min(rayon::current_num_threads());
+        let threads = rayon::current_num_threads();
+        let ahead = threads
+            .clamp(MIN_WINDOWS_AHEAD, MAX_WINDOWS_AHEAD)
+            .min(threads);
         let firsts = groups.iter().filter_map(|group| Some(group.first()?.1));
         let mut wanted: Vec<&LocusQuery> = firsts.collect();
         let is_open = |q: &&LocusQuery| self.open.iter().any(|open| open.key == scan_key(q));
@@ -277,7 +281,7 @@ impl<'a> GenotypeScanner<'a> {
         let groups: Vec<&[IndexedLocus<'_>]> = sorted
             .chunk_by(|a, b| scan_key(a.1) == scan_key(b.1))
             .collect();
-        let share = rayon::current_num_threads().saturating_mul(4);
+        let share = rayon::current_num_threads().saturating_mul(2).max(1);
         let segment = loci.len().div_ceil(share).max(MIN_SEGMENT);
         // Batches may alternate between planes and cells.
         self.quality |= kind.quality;

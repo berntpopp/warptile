@@ -7,7 +7,7 @@ use warptile_core::{ContigId, CoreError, EnvelopeCryptor};
 
 use crate::chunk::{SealedContigChunk, contig_chunk_section_id, encode_parts, seal_part};
 use crate::decode_limit::DecodeBudget;
-use crate::format::WarpCapsuleData;
+use crate::format::{WarpCapsuleData, ZSTD_LEVEL};
 use crate::group::{DecodedGroup, GroupInput, GroupRecords, decode_group, encode_group};
 use crate::quantize::PackedQuality;
 use crate::section::{SectionCtx, open_section};
@@ -69,6 +69,7 @@ impl Joined {
             spanning: self.group.spanning.iter().collect(),
             witnesses: self.group.witnesses.iter().collect(),
             packed: self.packed,
+            shared: Vec::new(),
         };
         let last = out.last().filter(|c| c.contig == self.contig);
         let first_ord = last.map_or(0, |c| c.chunk_ord.saturating_add(1));
@@ -94,6 +95,7 @@ pub(crate) fn join_chunks(
         cryptor,
         raw_sections,
         bound_header: None,
+        zstd_level: ZSTD_LEVEL,
     };
     let mut out = Vec::new();
     let mut chunks = chunks.into_iter().peekable();

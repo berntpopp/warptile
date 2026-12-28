@@ -18,7 +18,7 @@ use crate::sample_values;
 use crate::shared_read::{before_reading, busy};
 use crate::shared_state::SharedState;
 use crate::store_lock::{META_DIR, open_keyring_for_read, open_keyring_for_write};
-use crate::store_meta::StoreMeta;
+use crate::store_meta::{StoreMeta, clear_pending_sites, load_pending_sites};
 
 /// Attempts to read a remote store that other machines are changing.
 const OPEN_ATTEMPTS: u32 = 10;
@@ -122,8 +122,9 @@ pub async fn open_store_for_write_mode(
 pub async fn finish_pending_erasure(access: &StoreAccessArgs) -> Result<(), CoreError> {
     let state_root = access.local_state_root()?;
     let erasure = PendingErasure::load(&state_root)?;
+    let pending_sites = load_pending_sites(&state_root)?;
     let has_values = sample_values::is_pending(&state_root.join(META_DIR));
-    if erasure.is_none() && !has_values {
+    if erasure.is_none() && pending_sites.is_none() && !has_values {
         return Ok(());
     }
     let mode = WriteMode {
@@ -132,6 +133,20 @@ pub async fn finish_pending_erasure(access: &StoreAccessArgs) -> Result<(), Core
         ..WriteMode::default()
     };
     let (mut engine, mut meta, _keyring) = open_for_write(access, mode, None).await?;
+    if let Some(mut pending) = pending_sites {
+        let settled_by_erasure =
+            erasure.is_some() && pending.has_data_changes(engine.staged_snapshot())?;
+        if !pending.is_committed_in(&engine.current_snapshot())? && !settled_by_erasure {
+            let uids: Vec<_> = pending.sites.iter().map(|s| s.allele_uid).collect();
+            let live = engine.alleles_with_live_calls(&uids, None)?;
+            pending.sites.retain(|s| live.contains(&s.allele_uid));
+        }
+        if !pending.sites.is_empty() {
+            meta.index_sites(pending.sites);
+            meta.save_sites()?;
+        }
+        clear_pending_sites(&state_root)?;
+    }
     if let Some(pending) = erasure {
         erasure::complete(pending, access, &mut engine, &mut meta).await?;
     }
@@ -255,6 +270,7 @@ async fn open_for_read(
     let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
     engine.hold(Box::new(reader));
     erasure::ensure_none_pending(&state_root, &engine)?;
+    meta.overlay_pending_sites(&state_root, &engine)?;
     sample_values::show_pending(&engine, &mut meta)?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
@@ -310,11 +326,14 @@ async fn open_for_query(
         None => WarptileEngine::open_readonly_uri(&parsed_uri, config).await,
     };
     let mut engine = opened.map_err(|e| match e {
-        CoreError::NotFound(_) => no_store(access),
+        CoreError::NotFound(ref msg) if msg == "catalog manifest not initialized" => {
+            no_store(access)
+        }
         other => other,
     })?;
     engine.hold(Box::new(reader));
     erasure::ensure_none_pending(&state_root, &engine)?;
+    meta.overlay_pending_sites(&state_root, &engine)?;
     sample_values::show_pending(&engine, &mut meta)?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
@@ -423,5 +442,79 @@ mod tests {
         }
         assert!(settle("hg19", None).await.is_err());
         assert!(settle("GRCh38", Some("hg19")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_sites_do_not_trip_on_header_only_writer_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let access = StoreAccessArgs {
+            store: dir.path().display().to_string(),
+            local_state_dir: None,
+            keyring: None,
+            plaintext: true,
+            wait_for_writer: 0,
+            shared: Arc::default(),
+        };
+        let (mut engine, mut meta, _) = open_store_for_write(&access).await.unwrap();
+        engine.flush().await.unwrap();
+        meta.save().unwrap();
+        let before_seq = engine.current_snapshot().seq;
+
+        let anchor = LocusAnchor::Linear {
+            contig: ContigId(1),
+            pos_0based: 123,
+            ref_len: 1,
+        };
+        let payload = AllelePayload::LinearAlt {
+            ref_bases: b"A".to_vec(),
+            alt_bases: b"T".to_vec(),
+        };
+        let uid = AlleleUid::compute(
+            CoordSystemDigest::from_descriptor("GRCh38"),
+            &anchor,
+            &payload,
+        );
+        let site = CohortVariantSite {
+            contig: ContigId(1),
+            pos_0based: 123,
+            ref_bases: b"A".to_vec(),
+            alt_bases: b"T".to_vec(),
+            allele_uid: uid,
+            variant_class: VariantClass::Snv,
+            record_id: None,
+        };
+        meta.index_sites(vec![site.clone()]);
+        meta.stage_pending_sites(&engine.current_snapshot())
+            .unwrap();
+
+        // Simulate `ensure_writer()` committing a header-only claim snapshot (`seq + 1`,
+        // unchanged `last_lsn`, `counts`, and `partitions`) before any callset commits.
+        let (_store, kv) = StoreUri::parse(&access.store)
+            .unwrap()
+            .build_store_and_kv()
+            .unwrap();
+        let manifests = ManifestManager::new(kv, "");
+        let mut claim = manifests.load_latest().await.unwrap().unwrap();
+        claim.writer_epoch = claim.writer_epoch.saturating_add(1);
+        claim.wal_floor_epoch = claim.writer_epoch;
+        claim.wal_open = true;
+        let claimed = manifests.commit(before_seq, claim).await.unwrap();
+        assert_eq!(claimed.seq.0, before_seq.0 + 1);
+
+        // Neither read nor query handles see uncommitted staged sites after the header-only claim.
+        let (_re, mut rmeta, _) = open_store_for_read(&access).await.unwrap();
+        rmeta.ensure_alleles_loaded().unwrap();
+        assert_eq!(rmeta.sorted_sites().unwrap(), []);
+
+        let (_qe, mut qmeta, _) = open_store_for_query(&access).await.unwrap();
+        qmeta.ensure_alleles_loaded().unwrap();
+        assert_eq!(qmeta.sorted_sites().unwrap(), []);
+
+        // Crash recovery also refuses to commit the uncommitted site and clears pending_sites.
+        finish_pending_erasure(&access).await.unwrap();
+        assert!(load_pending_sites(dir.path()).unwrap().is_none());
+        let (_ae, mut ameta, _) = open_store_for_query(&access).await.unwrap();
+        ameta.ensure_alleles_loaded().unwrap();
+        assert_eq!(ameta.sorted_sites().unwrap(), []);
     }
 }

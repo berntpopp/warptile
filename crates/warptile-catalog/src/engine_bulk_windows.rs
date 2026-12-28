@@ -17,6 +17,7 @@ use crate::compactor::compact_window_direct_facts;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::facts::{Fact, apply_wal, is_fact_live};
+use crate::frame::len_u64;
 use crate::manifest::StripeStateRef;
 use crate::memwal::WalEntry;
 use crate::query::QueryContext;
@@ -39,10 +40,16 @@ const REBUILT_AT_ONCE: usize = 4;
 /// New data of one window.
 pub(super) enum Added {
     Facts(Vec<Fact>),
+    Columns(ColumnarWindow, Option<Vec<Fact>>),
+}
+
+/// Validated data of one window, ready for compaction.
+enum Prepared {
+    Facts(Vec<Fact>),
     Columns(ColumnarWindow),
 }
 
-impl Added {
+impl Prepared {
     fn into_facts(self, stripe: SubjectStripeId) -> Vec<Fact> {
         match self {
             Self::Facts(facts) => facts,
@@ -172,20 +179,17 @@ impl BulkWindowIngestSession {
     fn compact_planes(
         &self,
         engine: &WarptileEngine,
-        work: WindowWork,
+        stripe: SubjectStripeId,
+        window: WindowId,
+        added: Prepared,
         opts: TileBuildOptions,
     ) -> Result<Outcome, CoreError> {
-        let WindowWork {
-            stripe,
-            window,
-            added,
-        } = work;
         let vector = self.vector_of(stripe)?;
         let (generation, _) = self.meta_of(stripe)?;
         let (tile, newcomers) = match self.stored(engine, stripe, window) {
             Stored::Nothing => {
                 let encoded = match added {
-                    Added::Columns(columns) => {
+                    Prepared::Columns(columns) => {
                         let tile = assemble_columnar_tile(window, stripe, &columns, opts.skip_aux)?;
                         drop(columns);
                         let (encoded, tile) = tile.encode_and_keep(generation)?;
@@ -196,7 +200,7 @@ impl BulkWindowIngestSession {
                         let counted = CountedTile::of(ctx, window, stripe, tile)?;
                         return Ok(Outcome::New(encoded, counted));
                     }
-                    Added::Facts(facts) => {
+                    Prepared::Facts(facts) => {
                         compact_window_direct_facts(
                             stripe, window, generation, None, facts, vector, opts,
                         )?
@@ -209,7 +213,7 @@ impl BulkWindowIngestSession {
             Stored::TileOfOthers(tile, people) => (tile, Some(people)),
             Stored::Facts(..) => return Ok(Outcome::Rebuild(added.into_facts(stripe))),
         };
-        if matches!(&added, Added::Facts(facts) if facts.is_empty()) {
+        if matches!(&added, Prepared::Facts(facts) if facts.is_empty()) {
             return Ok(Outcome::Rebuild(Vec::new()));
         }
         let (new, added) = assemble(stripe, window, added, vector, opts)?;
@@ -252,6 +256,29 @@ impl BulkWindowIngestSession {
         })
     }
 
+    fn prepare_work(
+        &self,
+        stripe: SubjectStripeId,
+        added: Added,
+    ) -> Result<(Prepared, usize), CoreError> {
+        match added {
+            Added::Facts(facts) => Ok((Prepared::Facts(facts), 0)),
+            Added::Columns(mut columns, others) => {
+                columns.normalize()?;
+                self.check_active(stripe, &columns)?;
+                if let Some(others) = others {
+                    let mut all = columns.into_facts(stripe);
+                    all.extend(others);
+                    let events = all.len();
+                    Ok((Prepared::Facts(all), events))
+                } else {
+                    let events = columns.event_count();
+                    Ok((Prepared::Columns(columns), events))
+                }
+            }
+        }
+    }
+
     pub(super) async fn compact_and_upload_work(
         &mut self,
         engine: &WarptileEngine,
@@ -280,18 +307,24 @@ impl BulkWindowIngestSession {
             }
             let started = Instant::now();
             let session = &*self;
-            let outcomes: Vec<(SubjectStripeId, WindowId, Outcome)> = group
+            let outcomes: Vec<(SubjectStripeId, WindowId, usize, Outcome)> = group
                 .into_par_iter()
                 .map(|work| {
                     let (stripe, window) = (work.stripe, work.window);
-                    let outcome = session.compact_planes(engine, work, opts)?;
-                    Ok((stripe, window, outcome))
+                    let (prepared, events) = session.prepare_work(stripe, work.added)?;
+                    let outcome = session.compact_planes(engine, stripe, window, prepared, opts)?;
+                    Ok((stripe, window, events, outcome))
                 })
                 .collect::<Result<_, CoreError>>()?;
             let mut done: Vec<CompactedWin> = Vec::with_capacity(outcomes.len());
             let mut rebuilt = Vec::new();
             let mut after = BTreeMap::new();
-            for (stripe, window, outcome) in outcomes {
+            for (stripe, window, events, outcome) in outcomes {
+                if events > 0 {
+                    let events = len_u64(events, "streaming bulk fact count")?;
+                    self.report.total_added_events =
+                        self.report.total_added_events.saturating_add(events);
+                }
                 self.counted_tiles.set(window, stripe, None);
                 match outcome {
                     Outcome::New(tile, counted) => {
@@ -407,16 +440,16 @@ impl BulkWindowIngestSession {
 fn assemble(
     stripe: SubjectStripeId,
     window: WindowId,
-    added: Added,
+    added: Prepared,
     vector: &StripeMvccVector,
     opts: TileBuildOptions,
-) -> Result<(AssembledTile, Added), CoreError> {
+) -> Result<(AssembledTile, Prepared), CoreError> {
     match added {
-        Added::Columns(columns) => {
+        Prepared::Columns(columns) => {
             let tile = assemble_columnar_tile(window, stripe, &columns, opts.skip_aux)?;
-            Ok((tile, Added::Columns(columns)))
+            Ok((tile, Prepared::Columns(columns)))
         }
-        Added::Facts(mut facts) => {
+        Prepared::Facts(mut facts) => {
             if facts
                 .iter()
                 .any(|f| f.subject().stripe_id().ok() != Some(stripe))
@@ -430,7 +463,7 @@ fn assemble(
             facts.dedup();
             facts.retain(|fact| is_fact_live(fact, Some(vector)));
             let tile = assemble_tile(window, stripe, None, &facts, opts)?;
-            Ok((tile, Added::Facts(facts)))
+            Ok((tile, Prepared::Facts(facts)))
         }
     }
 }

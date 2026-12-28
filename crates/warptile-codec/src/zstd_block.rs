@@ -36,11 +36,22 @@ const PLANE_BLOCK_ZSTD_HEADER_LEN: usize = 8;
 pub const MAX_WBS3_SUBBLOCK_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on the decompressed byte length of one `CommonPlaneBlock` (`16 MiB`).
 pub const MAX_COMMON_BLOCK_RAW_BYTES: usize = 16 * 1024 * 1024;
+/// Threshold (`1 MiB`) above which [`zstd_decompress_exact`] uses bounded streaming decompression
+/// so an untrusted header cannot trigger a multi-megabyte pre-allocation.
+const STREAMING_DECODE_THRESHOLD: usize = 1024 * 1024;
+/// Buffer size (`64 KiB`) for bounded streaming decompression.
+const STREAMING_CHUNK_BYTES: usize = 64 * 1024;
+/// Maximum Zstd window log (`23` = `8 MiB`) accepted by bounded streaming decompression.
+/// Level 3 Zstd (`BLOCK_ZSTD_LEVEL`) uses `windowLog <= 21` (`2 MiB`), so `8 MiB` accepts
+/// standard blocks up to `64 MiB` while preventing forged headers from allocating `128 MiB` windows.
+const MAX_STREAMING_WINDOW_LOG: u32 = 23;
 
 thread_local! {
     static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
         const { RefCell::new(None) };
     static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+    static ZSTD_STREAM_DCTX: RefCell<Option<(zstd::zstd_safe::DCtx<'static>, Vec<u8>)>> =
         const { RefCell::new(None) };
 }
 
@@ -60,6 +71,60 @@ fn zstd_compress_level3(raw: &[u8]) -> Result<Vec<u8>, CoreError> {
     })
 }
 
+fn zstd_decompress_streaming_bounded(
+    compressed: &[u8],
+    raw_len: usize,
+    context: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let window_log = raw_len
+        .checked_next_power_of_two()
+        .map_or(MAX_STREAMING_WINDOW_LOG, usize::trailing_zeros)
+        .clamp(10, MAX_STREAMING_WINDOW_LOG);
+    ZSTD_STREAM_DCTX.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            let dctx = zstd::zstd_safe::DCtx::try_create()
+                .ok_or_else(|| codec_err(format!("{context}: zstd stream dctx init failed")))?;
+            *guard = Some((dctx, vec![0_u8; STREAMING_CHUNK_BYTES]));
+        }
+        let Some((dctx, buf)) = guard.as_mut() else {
+            return Err(codec_err("zstd stream dctx unavailable"));
+        };
+        let mut decoder = zstd::stream::read::Decoder::with_context(compressed, dctx);
+        decoder
+            .window_log_max(window_log)
+            .map_err(|e| codec_err(format!("{context}: zstd window_log_max failed: {e}")))?;
+        let init_cap = compressed
+            .len()
+            .saturating_mul(4)
+            .min(raw_len)
+            .min(STREAMING_DECODE_THRESHOLD);
+        let mut out = Vec::with_capacity(init_cap);
+        loop {
+            let n = std::io::Read::read(&mut decoder, buf)
+                .map_err(|e| codec_err(format!("{context}: zstd decompress failed: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > raw_len {
+                return Err(codec_err(format!(
+                    "{context}: decompressed length exceeds declared {raw_len}"
+                )));
+            }
+            if let Some(chunk) = buf.get(..n) {
+                out.extend_from_slice(chunk);
+            }
+        }
+        if out.len() != raw_len {
+            return Err(codec_err(format!(
+                "{context}: decompressed length {} != declared {raw_len}",
+                out.len()
+            )));
+        }
+        Ok(out)
+    })
+}
+
 /// Decompresses to `raw_len` bytes with the context of this thread. To make one for every small block
 /// takes longer than to decompress it.
 ///
@@ -76,6 +141,26 @@ pub fn zstd_decompress_exact(
         return Err(codec_err(format!(
             "{context}: raw length {raw_len} outside 1..={max_raw_bytes}"
         )));
+    }
+    let expected_u64 = u64::try_from(raw_len).map_err(|_| CoreError::IntegerOverflow {
+        context: "zstd raw length",
+    })?;
+    let frame_size_unknown = match zstd::zstd_safe::get_frame_content_size(compressed) {
+        Err(_) => {
+            return Err(codec_err(format!("{context}: invalid zstd frame header")));
+        }
+        Ok(Some(frame_size)) if frame_size != expected_u64 => {
+            return Err(codec_err(format!(
+                "{context}: zstd frame content size {frame_size} != declared {raw_len}"
+            )));
+        }
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+    };
+    if raw_len > STREAMING_DECODE_THRESHOLD
+        && (frame_size_unknown || raw_len > compressed.len().saturating_mul(64))
+    {
+        return zstd_decompress_streaming_bounded(compressed, raw_len, context);
     }
     let decoded = ZSTD_DECOMPRESSOR.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -234,4 +319,153 @@ pub fn decompress_plane_block(
     let payload = bytes.get(PLANE_BLOCK_ZSTD_HEADER_LEN..).unwrap_or_default();
     let decoded = zstd_decompress_exact(payload, raw_len, max_raw_bytes, "WZB plane block")?;
     Ok(Cow::Owned(decoded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn forged_tiny_payload_claiming_64mib_fails_without_large_allocation() -> TestResult {
+        // 1. Valid single-frame zstd payload (content size = 16) claiming 64 MiB.
+        let tiny_known = zstd::bulk::compress(b"0123456789abcdef", BLOCK_ZSTD_LEVEL)?;
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&tiny_known).ok(),
+            Some(Some(16))
+        );
+        assert!(matches!(
+            zstd_decompress_exact(
+                &tiny_known,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                "forged known-size frame",
+            ),
+            Err(CoreError::Codec(_))
+        ));
+
+        // 2. Garbage bytes claiming 64 MiB fail at frame-header inspection.
+        assert!(matches!(
+            zstd_decompress_exact(
+                &[0xde, 0xad, 0xbe, 0xef],
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                "forged garbage frame",
+            ),
+            Err(CoreError::Codec(_))
+        ));
+
+        // 3. Valid streaming zstd frame (unknown content size) claiming 64 MiB fails via bounded
+        // streaming decode without pre-allocating 64 MiB.
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), BLOCK_ZSTD_LEVEL)?;
+        std::io::Write::write_all(&mut enc, b"tiny streaming payload")?;
+        std::io::Write::flush(&mut enc)?;
+        let tiny_streaming = enc.finish()?;
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&tiny_streaming).ok(),
+            Some(None)
+        );
+        assert!(matches!(
+            zstd_decompress_exact(
+                &tiny_streaming,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                "forged streaming frame",
+            ),
+            Err(CoreError::Codec(_))
+        ));
+
+        // 4. Forged zstd frame header with frameContentSize = 64 MiB and truncated body.
+        // Magic (4B) + FHD (0xA0 => FCS_Flag=2 => 4-byte FCS + single_segment=1) + FCS (64 MiB).
+        let fcs = u32::try_from(MAX_WBS3_SUBBLOCK_RAW_BYTES)?;
+        let mut forged_hdr = Vec::with_capacity(12);
+        forged_hdr.extend_from_slice(&0xFD2F_B528_u32.to_le_bytes());
+        forged_hdr.push(0xA0);
+        forged_hdr.extend_from_slice(&fcs.to_le_bytes());
+        forged_hdr.push(0x00);
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&forged_hdr).ok(),
+            Some(Some(u64::try_from(MAX_WBS3_SUBBLOCK_RAW_BYTES)?))
+        );
+        assert!(matches!(
+            zstd_decompress_exact(
+                &forged_hdr,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                "forged 64MiB header",
+            ),
+            Err(CoreError::Codec(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn large_payload_round_trips_and_rejects_oversized_stream() -> TestResult {
+        let len = STREAMING_DECODE_THRESHOLD + 128 * 1024;
+        let raw: Vec<u8> = (0..len)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+
+        let known = zstd::bulk::compress(&raw, BLOCK_ZSTD_LEVEL)?;
+        assert_eq!(
+            zstd_decompress_exact(&known, len, MAX_WBS3_SUBBLOCK_RAW_BYTES, "large bulk")?,
+            raw
+        );
+
+        let streaming = zstd::stream::encode_all(raw.as_slice(), BLOCK_ZSTD_LEVEL)?;
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&streaming).ok(),
+            Some(None)
+        );
+        assert_eq!(
+            zstd_decompress_exact(
+                &streaming,
+                len,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                "large streaming"
+            )?,
+            raw
+        );
+
+        // Declared length smaller than actual streaming output must fail cleanly.
+        assert!(matches!(
+            zstd_decompress_exact(
+                &streaming,
+                len - 1,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                "under-declared streaming",
+            ),
+            Err(CoreError::Codec(_))
+        ));
+
+        // Payloads > 8 MiB compressed at level 3 still round-trip under `MAX_STREAMING_WINDOW_LOG`.
+        let big_len = 9 * 1024 * 1024;
+        let big_raw: Vec<u8> = (0..big_len)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let big_comp = zstd::bulk::compress(&big_raw, BLOCK_ZSTD_LEVEL)?;
+        assert_eq!(
+            zstd_decompress_exact(&big_comp, big_len, MAX_WBS3_SUBBLOCK_RAW_BYTES, "9MiB")?,
+            big_raw
+        );
+
+        // A frame advertising a 128 MiB window (`windowLog = 27`) is rejected by `window_log_max`.
+        let mut oversized_win = Vec::new();
+        oversized_win.extend_from_slice(&0xFD2F_B528_u32.to_le_bytes());
+        // FHD = 0x00 (single_segment=0, FCS_Flag=0), Window_Descriptor = 0x88 -> windowLog = 27.
+        oversized_win.push(0x00);
+        oversized_win.push(0x88);
+        oversized_win.push(0x00);
+        assert!(matches!(
+            zstd_decompress_exact(
+                &oversized_win,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                MAX_WBS3_SUBBLOCK_RAW_BYTES,
+                "oversized window",
+            ),
+            Err(CoreError::Codec(_))
+        ));
+        Ok(())
+    }
 }

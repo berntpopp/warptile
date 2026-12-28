@@ -3,6 +3,7 @@
 //! Alleles are taken from the `ALT` column rather than from the genotypes, so an allele nobody
 //! carries is reported with `AC=0`, as in the source file.
 
+use rayon::prelude::*;
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUidHashMap, ContigId, LocusAnchor, VariantClass,
 };
@@ -48,7 +49,17 @@ impl SiteIndex {
     /// The collected alleles by contig, position, and identity.
     pub(super) fn into_sites(self) -> Vec<CohortVariantSite> {
         let mut sites = self.sites;
-        sites.sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
+        let cmp = |a: &CohortVariantSite, b: &CohortVariantSite| {
+            a.contig
+                .cmp(&b.contig)
+                .then_with(|| a.pos_0based.cmp(&b.pos_0based))
+                .then_with(|| a.allele_uid.cmp(&b.allele_uid))
+        };
+        if sites.len() >= 4096 && rayon::current_thread_index().is_none() {
+            sites.par_sort_by(cmp);
+        } else {
+            sites.sort_by(cmp);
+        }
         sites.dedup_by_key(|s| s.allele_uid);
         sites
     }

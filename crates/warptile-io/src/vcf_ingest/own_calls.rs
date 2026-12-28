@@ -9,9 +9,11 @@
 use std::collections::BTreeMap;
 
 use rayon::prelude::*;
-use warptile_core::{AlleleFlags, AlleleUid, ContigId};
+use warptile_catalog::{Fact, OwnFact};
+use warptile_core::{AlleleFlags, AlleleUid, ContigId, WindowId};
 
 use super::bulk::ParsedLine;
+use super::bulk_stream_types::StreamedCallsetMeta;
 
 /// Copies from which on a genotype counts as complete.
 pub(super) const COMPLETE: u8 = 2;
@@ -82,18 +84,32 @@ impl OpenBlocks {
         if samples == 0 {
             return;
         }
-        let found: Vec<(usize, OwnCall)> = shared_positions(lines, &self.0, samples)
-            .par_iter()
-            .flat_map_iter(|position| own_calls_at(position, lines, samples))
-            .collect();
-        for (index, own) in found {
-            if let Some(line) = lines.get_mut(index) {
-                line.own.push(own);
-                line.list_sample(own.sample);
+        let shared = shared_positions(lines, &self.0, samples);
+        if !shared.is_empty() {
+            let found: Vec<(usize, OwnCall)> =
+                if shared.len() < 16 || rayon::current_thread_index().is_some() {
+                    shared
+                        .iter()
+                        .flat_map(|position| own_calls_at(position, lines, samples))
+                        .collect()
+                } else {
+                    shared
+                        .par_iter()
+                        .flat_map_iter(|position| own_calls_at(position, lines, samples))
+                        .collect()
+                };
+            drop(shared);
+            for (index, own) in found {
+                if let Some(line) = lines.get_mut(index) {
+                    line.own.push(own);
+                    line.list_sample(own.sample);
+                }
             }
-        }
-        for line in &mut *lines {
-            line.own.sort_unstable();
+            for line in &mut *lines {
+                if !line.own.is_empty() {
+                    line.own.sort_unstable();
+                }
+            }
         }
         self.carry_over(lines, samples);
     }
@@ -241,6 +257,46 @@ fn highest<'r>(rows: impl Iterator<Item = &'r Vec<u8>>, samples: usize) -> Vec<u
     for row in rows {
         for (max, &copies) in out.iter_mut().zip(row) {
             *max = copies.max(*max);
+        }
+    }
+    out
+}
+
+/// Converts [`ParsedLine::own`] entries into `(sample_index, WindowId, Fact::Own)` records for
+/// streaming ingest, clearing `line.own` when `clear_line_own` is `true` (locus-only profiles
+/// where capsules do not retain per-allele records).
+pub(super) fn collect_own_facts(
+    lines: &mut [ParsedLine<'_>],
+    callsets_meta: &[StreamedCallsetMeta],
+    clear_line_own: bool,
+) -> Vec<(usize, WindowId, Fact)> {
+    let mut out = Vec::new();
+    for line in lines {
+        for own in line.own.iter().filter(|o| o.first && o.copies < COMPLETE) {
+            let index = usize::try_from(own.sample).unwrap_or(usize::MAX);
+            let alt = line
+                .site
+                .precomputed_alts
+                .iter()
+                .find(|a| a.alt_idx_1based == own.alt);
+            let (Some(meta), Some(alt)) = (callsets_meta.get(index), alt) else {
+                continue;
+            };
+            let window = WindowId::from_linear_pos(line.site.contig, alt.pos_0based).0;
+            out.push((
+                index,
+                window,
+                Fact::Own(OwnFact {
+                    subject: meta.subject,
+                    modality: meta.modality,
+                    allele_uid: alt.allele_uid,
+                    copies: own.copies,
+                }),
+            ));
+        }
+        if clear_line_own {
+            // Only capsules need the records.
+            line.own.clear();
         }
     }
     out

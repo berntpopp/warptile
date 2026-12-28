@@ -80,25 +80,26 @@ impl ModalitySection {
         let none = Bitmap::new();
         let haplotypes = self.haplotypes(&none);
         // The parts of a large section take about equally long. They are independent of each other.
-        let (callability, (sites, phase)) = rayon::join(
-            || {
-                let mut part = WireWriter::new();
-                self.callability.encode_into(&mut part).map(|()| part)
-            },
-            || {
-                rayon::join(
-                    || {
-                        let mut part = WireWriter::new();
-                        let active = self.callability.active();
-                        encode_sites(&self.sites, active, &haplotypes, &mut part).map(|()| part)
-                    },
-                    || {
-                        let mut part = WireWriter::new();
-                        self.encode_phase(&haplotypes, &mut part).map(|()| part)
-                    },
-                )
-            },
-        );
+        let encode_cal = || {
+            let mut part = WireWriter::new();
+            self.callability.encode_into(&mut part).map(|()| part)
+        };
+        let encode_sites_part = || {
+            let mut part = WireWriter::new();
+            let active = self.callability.active();
+            encode_sites(&self.sites, active, &haplotypes, &mut part).map(|()| part)
+        };
+        let encode_phase_part = || {
+            let mut part = WireWriter::new();
+            self.encode_phase(&haplotypes, &mut part).map(|()| part)
+        };
+        let (callability, (sites, phase)) = if rayon::current_thread_index().is_none() {
+            rayon::join(encode_cal, || {
+                rayon::join(encode_sites_part, encode_phase_part)
+            })
+        } else {
+            (encode_cal(), (encode_sites_part(), encode_phase_part()))
+        };
         let (callability, sites, phase) = (callability?, sites?, phase?);
         let cal_start = body.len();
         body.write_raw(callability.as_slice());
@@ -509,29 +510,7 @@ pub(crate) fn decode_sparse_inputs_from_wire(
         return Ok(());
     }
 
-    let mut scope_mask = Box::new(StripeBitset::new());
-    let mut ref_pass = Box::new(StripeBitset::new());
-    let mut called = Box::new(StripeBitset::new());
-    decode_lazy_callability_at(
-        &mut cur.clone(),
-        expected_window,
-        pos_0based,
-        CallabilityBand::Band1Low,
-        &mut scope_mask,
-        &mut called,
-    )?;
-    out.called = Some(called);
-    scope_mask.clear_all();
-    decode_lazy_callability_at(
-        &mut cur,
-        expected_window,
-        pos_0based,
-        min_band,
-        &mut scope_mask,
-        &mut ref_pass,
-    )?;
-    out.scope_mask = Some(scope_mask);
-    out.ref_pass_mask = Some(ref_pass);
+    decode_wire_callability(&mut cur, expected_window, pos_0based, min_band, out)?;
 
     let sites_slice = cur.read_bytes_u32()?;
     let mut sites_cur = WireCursor::new(sites_slice);
@@ -547,6 +526,47 @@ pub(crate) fn decode_sparse_inputs_from_wire(
     }
 
     decode_wire_stars_and_ploidy(&mut cur, offset_u32, (allele_idx, pos_0based), out)
+}
+
+fn decode_wire_callability(
+    cur: &mut WireCursor<'_>,
+    window: WindowId,
+    pos: u32,
+    min_band: CallabilityBand,
+    out: &mut SparseSectionScratch,
+) -> Result<(), CoreError> {
+    let (mut scope, mut ref_pass, mut called) = (
+        Box::new(StripeBitset::new()),
+        Box::new(StripeBitset::new()),
+        Box::new(StripeBitset::new()),
+    );
+    let low = CallabilityBand::Band1Low;
+    match min_band {
+        CallabilityBand::Band0Uncallable => {
+            decode_lazy_callability_at(cur, window, pos, low, &mut scope, &mut called)?;
+            ref_pass.clone_from(&scope);
+        }
+        CallabilityBand::Band1Low => {
+            decode_lazy_callability_at(cur, window, pos, low, &mut scope, &mut ref_pass)?;
+            called.clone_from(&ref_pass);
+        }
+        CallabilityBand::Band2Medium | CallabilityBand::Band3HighPass => {
+            decode_lazy_callability_at(
+                &mut cur.clone(),
+                window,
+                pos,
+                low,
+                &mut scope,
+                &mut called,
+            )?;
+            scope.clear_all();
+            decode_lazy_callability_at(cur, window, pos, min_band, &mut scope, &mut ref_pass)?;
+        }
+    }
+    out.called = Some(called);
+    out.scope_mask = Some(scope);
+    out.ref_pass_mask = Some(ref_pass);
+    Ok(())
 }
 
 pub(crate) fn decode_wire_stars_and_ploidy(

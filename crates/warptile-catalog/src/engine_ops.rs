@@ -81,7 +81,7 @@ impl WarptileEngine {
     /// validation/encoding errors from callset fact derivation.
     pub async fn ingest_callset(
         &mut self,
-        submission: CallsetSubmission,
+        mut submission: CallsetSubmission,
     ) -> Result<IngestReceipt, CoreError> {
         self.prepare_mutation().await?;
         self.ensure_not_shredded(submission.subject)?;
@@ -111,7 +111,13 @@ impl WarptileEngine {
             BTreeSet::new()
         };
         let facts = derive_callset_facts(&submission, self.staged.policy.min_dp)?;
+        // The facts replace the rows, which take several times their memory.
+        submission.records = Vec::new();
+        submission.ref_blocks = Vec::new();
+        submission.spanning_deletions = Vec::new();
+        submission.witnesses = Vec::new();
         let (retracted, added) = encode_fact_changes(&hidden, &facts)?;
+        drop((hidden, facts));
         let change = SlotChange {
             retracted,
             added,

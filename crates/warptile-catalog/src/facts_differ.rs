@@ -18,6 +18,7 @@ use crate::facts::{
 use crate::facts_own::own_facts;
 use crate::facts_phase::settled;
 use crate::facts_ploidy::{CalledCopies, most_copies};
+use crate::facts_runs::WindowBandCoalescer;
 use crate::facts_star::cut_star;
 use crate::model::{CallsetSubmission, PloidyInterval};
 
@@ -76,6 +77,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
     let slot = SlotKind::of(sub.partition);
     let germline = slot == SlotKind::Germline;
     let mut facts: Vec<WindowFact> = Vec::with_capacity(sub.records.len());
+    let mut bands = WindowBandCoalescer::for_blocks(&sub.ref_blocks);
     let mut phase = PhaseObservations::new(sub);
     let mut records_by_uid: AlleleUidHashMap<&CapsuleVariantRecord> = AlleleUidHashMap::default();
     let mut ploidy_intervals: Vec<PloidyInterval> = if germline {
@@ -110,16 +112,16 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                 })?;
                 let band = CallabilityBand::from_call(rec.gq_opt(), rec.dp_opt(), min_dp);
                 for (w, s, e) in split_by_window(contig, pos, end)? {
-                    facts.push((
+                    bands.push(
                         w,
-                        Fact::Band(BandFact {
+                        BandFact {
                             subject: sub.subject,
                             modality: sub.modality,
                             start_0based: s,
                             end_0based_excl: e,
                             band,
-                        }),
-                    ));
+                        },
+                    );
                 }
                 if !is_star && let Some(w) = synthesize_record_witness(rec, contig, pos) {
                     insert_witness_fact(&mut facts, sub, w);
@@ -170,6 +172,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
     );
     if germline {
         for block in &sub.ref_blocks {
+            bands.flush_before_block(block.contig, block.start_0based, &mut facts);
             for (w, s, e) in
                 split_by_window(block.contig, block.start_0based, block.end_0based_excl)?
             {
@@ -180,12 +183,11 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                     end_0based_excl: e,
                     band: block.band,
                 };
-                let fact = if block.attrs.sites_only {
-                    Fact::Run(band)
+                if block.attrs.sites_only {
+                    facts.push((w, Fact::Run(band)));
                 } else {
-                    Fact::Band(band)
-                };
-                facts.push((w, fact));
+                    bands.push(w, band);
+                }
                 phase.add_block(block, w, s, e);
             }
             if block.band != CallabilityBand::Band0Uncallable {
@@ -193,6 +195,7 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                 called_copies.push((block.contig, start, end, block.attrs.ploidy));
             }
         }
+        bands.finish(&mut facts);
         ploidy_intervals.extend(most_copies(&called_copies));
         if !sub.spanning_deletions.is_empty() {
             let blocks = sub.ref_blocks.iter();
@@ -280,6 +283,14 @@ impl<'a> PhaseObservations<'a> {
     }
 
     fn push(&mut self, window: WindowId, start_0based: u32, end_0based_excl: u32, kind: PhaseKind) {
+        if let Some((prev_win, prev)) = self.seen.last_mut()
+            && *prev_win == window
+            && prev.kind == kind
+            && prev.end_0based_excl == start_0based
+        {
+            prev.end_0based_excl = end_0based_excl;
+            return;
+        }
         let fact = PhaseFact {
             subject: self.sub.subject,
             modality: self.sub.modality,

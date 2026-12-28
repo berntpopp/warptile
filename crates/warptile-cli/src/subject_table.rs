@@ -128,6 +128,7 @@ impl<'a> SubjectTable<'a> {
         let mut chosen: Vec<usize> = Vec::new();
         let mut others: HashSet<GlobalSubjectId> = HashSet::new();
         let mut unknown: Vec<String> = Vec::new();
+        let mut values: Vec<&'a str> = Vec::new();
         for (i, raw_line) in text.lines().enumerate() {
             let line_no = i.saturating_add(1);
             let bad = |what: String| CoreError::Codec(format!("{label} line {line_no}: {what}"));
@@ -139,7 +140,8 @@ impl<'a> SubjectTable<'a> {
             }
             let mut cols = line.split('\t').map(str::trim);
             let sample = cols.next().unwrap_or_default();
-            let values: Vec<&str> = cols.collect();
+            values.clear();
+            values.extend(cols);
             if values.is_empty() {
                 return Err(bad("expected at least 2 tab-separated columns".to_owned()));
             }
@@ -269,6 +271,42 @@ impl<'a> SubjectTable<'a> {
             .collect()
     }
 
+    /// Parses `column` as numbers in a single pass, or returns category counts if no cell is a number.
+    fn numeric_or_counts(
+        &self,
+        name: &str,
+        column: &[Option<&'a str>],
+    ) -> Result<ColumnKind<'a>, CoreError> {
+        let Some((first_idx, first_cell)) = column
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| Some((i, (*c)?)))
+        else {
+            return Ok(ColumnKind::Numeric(vec![None; column.len()]));
+        };
+        if first_cell.parse::<f64>().is_ok() {
+            return self.numeric(name, column).map(ColumnKind::Numeric);
+        }
+        let mut counts: BTreeMap<&'a str, usize> = BTreeMap::new();
+        counts.insert(first_cell, 1);
+        for cell in column
+            .get(first_idx.saturating_add(1)..)
+            .unwrap_or_default()
+            .iter()
+            .flatten()
+        {
+            if let Some(count) = counts.get_mut(cell) {
+                *count = count.saturating_add(1);
+                continue;
+            }
+            if cell.parse::<f64>().is_ok() {
+                return Err(self.bad_cell(name, first_cell, "not a number"));
+            }
+            counts.insert(cell, 1);
+        }
+        Ok(ColumnKind::Categories(counts))
+    }
+
     /// Covariates: columns of numbers as they are, and for a column without numbers, or named in
     /// `categorical`, an indicator for each value but the most frequent one.
     ///
@@ -284,22 +322,26 @@ impl<'a> SubjectTable<'a> {
         }
         let mut out = Vec::new();
         for (name, column) in self.names.iter().zip(&self.cells) {
-            let is_number = |c: &&str| c.parse::<f64>().is_ok();
-            let text =
-                column.iter().flatten().next().is_some() && !column.iter().flatten().any(is_number);
-            if !text && !categorical.contains(name) {
-                out.push(Covariate {
-                    name: name.clone(),
-                    level: None,
-                    values: self.numeric(name, column)?,
-                });
-                continue;
-            }
-            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-            for cell in column.iter().flatten() {
-                let count = counts.entry(cell).or_default();
-                *count = count.saturating_add(1);
-            }
+            let counts = if categorical.contains(name) {
+                let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for cell in column.iter().flatten() {
+                    let count = counts.entry(cell).or_default();
+                    *count = count.saturating_add(1);
+                }
+                counts
+            } else {
+                match self.numeric_or_counts(name, column)? {
+                    ColumnKind::Numeric(values) => {
+                        out.push(Covariate {
+                            name: name.clone(),
+                            level: None,
+                            values,
+                        });
+                        continue;
+                    }
+                    ColumnKind::Categories(counts) => counts,
+                }
+            };
             if counts.len() > MAX_LEVELS {
                 return Err(CoreError::Codec(format!(
                     "{}: {name} has {} different values, too many for a category",
@@ -351,6 +393,11 @@ impl<'a> SubjectTable<'a> {
         }
         out
     }
+}
+
+enum ColumnKind<'a> {
+    Numeric(Vec<Option<f64>>),
+    Categories(BTreeMap<&'a str, usize>),
 }
 
 /// A covariate of the regression.

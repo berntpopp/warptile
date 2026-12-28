@@ -9,8 +9,8 @@ use warptile_core::{
 };
 
 use super::VcfIngestOptions;
-use super::bulk_runs::{CallabilityRun, RefEvidence};
-use super::fields::{Projection, SampleFields, fraction_for_alt};
+use super::bulk_runs::{BlockMerge, CallabilityRun, RefEvidence};
+use super::fields::{SampleFields, SiteProjection, fraction_for_alt};
 use super::own_calls::OwnCall;
 use super::site::{PrecomputedAlt, SiteContext};
 use super::sv::{build_witness, compute_spanning_deletion, compute_vaf_bps};
@@ -100,7 +100,7 @@ pub(super) fn apply_site_to_sample(
                 .no_call(site, is_phased_no_call(&fields.gt), sink.capsule);
             return Ok(());
         }
-        if can_collapse_pure_hom_ref(site, fields, mode.options, partition)? {
+        if can_collapse_pure_hom_ref(site, fields, mode.options, partition) {
             let evidence = ref_evidence(site, fields, mode.options)?;
             sink.run.push_call(site, evidence, sink.capsule, |_| false);
             return Ok(());
@@ -123,23 +123,53 @@ fn emit_call_records(
         // Kept hom-ref records say "called reference" themselves.
         if !(fields.gt.is_called_ref_only() && keeps_every_record(mode)) {
             let evidence = ref_evidence(site, fields, mode.options)?;
-            sink.run.push_call(site, evidence, sink.capsule, |pos| {
+            let carries_alt = |pos| {
                 site.precomputed_alts.iter().any(|a| {
                     a.pos_0based == pos
                         && !a.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
                         && fields.gt.alt_dosage_for(a.alt_idx_1based) > 0
                 })
+            };
+            let has_star_record = site.precomputed_alts.iter().any(|a| {
+                a.pos_0based == site.pos_0based
+                    && a.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
+                    && fields.gt.alt_dosage_for(a.alt_idx_1based) > 0
             });
+            let push = |sink: &mut SampleSink<'_>| {
+                sink.run
+                    .push_call(site, evidence, sink.capsule, carries_alt);
+            };
+            if keeps_every_record(mode) || has_star_record {
+                push_listed(sink, push);
+            } else {
+                push(sink);
+            }
         }
-    } else if germline && !keeps_every_record(mode) {
-        sink.run
-            .no_call(site, is_phased_no_call(&fields.gt), sink.capsule);
+    } else if germline {
+        let push = |sink: &mut SampleSink<'_>| {
+            sink.run
+                .no_call(site, is_phased_no_call(&fields.gt), sink.capsule);
+        };
+        if keeps_every_record(mode) {
+            push_listed(sink, push);
+        } else {
+            push(sink);
+        }
     } else {
         sink.run.stop();
     }
     let deletions = sink.capsule.spanning_deletions.len();
+    let mut projection = None;
     for alt in &site.precomputed_alts {
-        emit_alt_record(site, fields, mode, alt, partition, sink.capsule)?;
+        emit_alt_record(
+            site,
+            fields,
+            &mut projection,
+            mode,
+            alt,
+            partition,
+            sink.capsule,
+        )?;
     }
     sink.run.note_deletions(sink.capsule, deletions);
     Ok(())
@@ -150,8 +180,29 @@ fn is_phased_no_call(gt: &GenotypeCall) -> bool {
     gt.phased && gt.alleles.len() > 1 && gt.called_ploidy() == 0
 }
 
+/// Marks the blocks that `push` adds as made of a line whose records are kept too, so exports do not
+/// write them. They never continue a block of the source, nor does a later one continue them.
+fn push_listed<T>(sink: &mut SampleSink<'_>, push: impl FnOnce(&mut SampleSink<'_>) -> T) -> T {
+    sink.run.stop();
+    let before = sink.capsule.ref_blocks.len();
+    let out = push(sink);
+    for block in sink.capsule.ref_blocks.iter_mut().skip(before) {
+        block.attrs.listed = true;
+    }
+    sink.run.stop();
+    out
+}
+
+/// Whether every line of the source is kept as records.
 const fn keeps_every_record(mode: EmitMode<'_>) -> bool {
     !mode.collapse_hom_ref && matches!(mode.options.mode, CapsuleMode::LosslessClinical)
+}
+
+/// Whether touching same-band gVCF reference blocks may coalesce into a single interval.
+const fn coalesce_ref_blocks(mode: EmitMode<'_>) -> bool {
+    mode.collapse_hom_ref
+        || mode.options.storage_profile.is_locus_only()
+        || matches!(mode.options.mode, CapsuleMode::QuantizedBiobank)
 }
 
 /// Stores the call of a line without `ALT` as a reference block. If every record is kept, one with
@@ -163,41 +214,43 @@ fn emit_reference_site(
     sink: &mut SampleSink<'_>,
 ) -> Result<(), CoreError> {
     let keeps_line = keeps_every_record(mode) && !site.is_block_record();
-    if keeps_line {
-        // The next block may continue one of another kind.
-        sink.run.stop();
+    if !keeps_line {
+        return emit_pure_ref_block(site, fields, mode, sink);
     }
-    let before = sink.capsule.ref_blocks.len();
-    emit_pure_ref_block(site, fields, mode.options, sink)?;
-    if keeps_line {
-        for block in sink.capsule.ref_blocks.iter_mut().skip(before) {
-            block.attrs.listed = true;
-        }
-        let anchor = LocusAnchor::Linear {
-            contig: site.contig,
-            pos_0based: site.pos_0based,
-            ref_len: u32::try_from(site.ref_bases.len()).unwrap_or(u32::MAX),
-        };
-        let payload = AllelePayload::LinearAlt {
-            ref_bases: site.ref_bases.clone(),
-            alt_bases: site.ref_bases.clone(),
-        };
-        let line = PrecomputedAlt {
-            alt_str: String::new(),
-            alt_idx_1based: 1,
-            is_sym_sv: false,
-            allele_uid: AlleleUid::compute(mode.options.coord_system, &anchor, &payload),
-            anchor,
-            payload,
-            flags: AlleleFlags::empty(),
-            pos_0based: site.pos_0based,
-            source_tag: None,
-        };
-        let partition = mode.options.partition;
-        emit_alt_record(site, fields, mode, &line, partition, sink.capsule)?;
-        if let Some(record) = sink.capsule.records.last_mut() {
-            record.ploidy_override = usual_block_ploidy(site, record.ploidy_override);
-        }
+    push_listed(sink, |sink| emit_pure_ref_block(site, fields, mode, sink))?;
+    let anchor = LocusAnchor::Linear {
+        contig: site.contig,
+        pos_0based: site.pos_0based,
+        ref_len: u32::try_from(site.ref_bases.len()).unwrap_or(u32::MAX),
+    };
+    let payload = AllelePayload::LinearAlt {
+        ref_bases: site.ref_bases.clone(),
+        alt_bases: site.ref_bases.clone(),
+    };
+    let line = PrecomputedAlt {
+        alt_str: String::new(),
+        alt_idx_1based: 1,
+        is_sym_sv: false,
+        allele_uid: AlleleUid::compute(mode.options.coord_system, &anchor, &payload),
+        anchor,
+        payload,
+        flags: AlleleFlags::empty(),
+        pos_0based: site.pos_0based,
+        source_tag: None,
+    };
+    let partition = mode.options.partition;
+    let mut projection = None;
+    emit_alt_record(
+        site,
+        fields,
+        &mut projection,
+        mode,
+        &line,
+        partition,
+        sink.capsule,
+    )?;
+    if let Some(record) = sink.capsule.records.last_mut() {
+        record.ploidy_override = usual_block_ploidy(site, record.ploidy_override);
     }
     Ok(())
 }
@@ -214,14 +267,17 @@ fn usual_block_ploidy(
 fn emit_pure_ref_block(
     site: &SiteContext,
     fields: &SampleFields,
-    options: &VcfIngestOptions,
+    mode: EmitMode<'_>,
     sink: &mut SampleSink<'_>,
 ) -> Result<(), CoreError> {
+    let merge = BlockMerge {
+        coalesce_blocks: coalesce_ref_blocks(mode),
+        ignore_missing: mode.options.storage_profile.is_gt_only(),
+    };
     let end_0based_excl = site.ref_block_end(fields.ref_block_len)?;
     if !fields.gt.is_called_ref_only() {
         // Kept in the capsule so an export reproduces the no-call block.
-        sink.run.stop();
-        let mut block = ReferenceBlockInterval {
+        let block = ReferenceBlockInterval {
             contig: site.contig,
             start_0based: site.pos_0based,
             end_0based_excl,
@@ -234,17 +290,15 @@ fn emit_pure_ref_block(
                 ..RefBlockAttrs::default()
             },
         };
-        if !site.is_block_record() {
-            block = sink.run.marked(block);
-        }
-        sink.capsule.ref_blocks.push(block);
+        sink.run
+            .push_uncallable_block(site, block, merge, sink.capsule);
         return Ok(());
     }
     let ploidy = usual_block_ploidy(site, ploidy_override(site, fields.gt.called_ploidy())?);
-    let evidence =
-        RefEvidence::new(fields.gq, fields.min_depth(), ploidy, options).with_genotype(&fields.gt);
+    let evidence = RefEvidence::new(fields.gq, fields.min_depth(), ploidy, mode.options)
+        .with_genotype(&fields.gt);
     sink.run
-        .push_block(site, end_0based_excl, evidence, sink.capsule);
+        .push_block(site, end_0based_excl, evidence, merge, sink.capsule);
     Ok(())
 }
 
@@ -270,26 +324,23 @@ fn can_collapse_pure_hom_ref(
     fields: &SampleFields,
     options: &VcfIngestOptions,
     partition: PartitionKind,
-) -> Result<bool, CoreError> {
+) -> bool {
     if !fields.gt.is_called_ref_only()
         || partition != PartitionKind::GermlineDiploid
         || has_extra_signal(site, fields)
     {
-        return Ok(false);
+        return false;
     }
     if options.storage_profile.is_gt_only() {
-        return Ok(true);
+        return true;
     }
     for alt in &site.precomputed_alts {
-        let depth = fields
-            .project(alt.alt_idx_1based, site.effective_total_alts)?
-            .alt_depth
-            .unwrap_or(0);
+        let depth = fields.alt_depth(alt.alt_idx_1based).unwrap_or(0);
         if is_witness_depth(depth, fields.dp) || (site.is_mito && depth > 0) {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
 /// Alternate-read support strong enough to keep a hom-ref record (`>= 2` reads or `>= 3%`).
@@ -301,10 +352,10 @@ fn build_record_ext_tags(
     site: &SiteContext,
     fields: &SampleFields,
     alt: &PrecomputedAlt,
-    raw: Vec<(String, ExtTagValue)>,
+    raw: &[(String, ExtTagValue)],
 ) -> Vec<(String, ExtTagValue)> {
     let mut ext_tags = site.info_ext_tags.clone();
-    ext_tags.extend(raw);
+    ext_tags.extend(raw.iter().cloned());
     ext_tags.extend(fields.ext_tags.iter().cloned());
     if let Some(line_id) = site.line_tag {
         ext_tags.push((TAG_LINE_ID.to_owned(), ExtTagValue::Int(line_id)));
@@ -336,17 +387,14 @@ fn build_record_ext_tags(
 fn emit_alt_record(
     site: &SiteContext,
     fields: &SampleFields,
+    projection: &mut Option<SiteProjection>,
     mode: EmitMode<'_>,
     alt: &PrecomputedAlt,
     partition: PartitionKind,
     capsule: &mut WarpCapsuleData,
 ) -> Result<(), CoreError> {
     let alt_idx = alt.alt_idx_1based;
-    let Projection {
-        local: local_alleles,
-        alt_depth,
-        raw,
-    } = fields.project(alt_idx, site.effective_total_alts)?;
+    let alt_depth = fields.alt_depth(alt_idx);
     let dosage = fields.gt.alt_dosage_for(alt_idx);
     let ref_only = fields.gt.is_called_ref_only();
     let depth = fields.dp.unwrap_or(0);
@@ -397,6 +445,13 @@ fn emit_alt_record(
     if !should_emit {
         return Ok(());
     }
+    if projection.is_none() {
+        *projection = Some(fields.project_site(site.effective_total_alts)?);
+    }
+    let (local_alleles, raw) = match projection.as_ref() {
+        Some(proj) => (proj.local.clone(), proj.raw.as_slice()),
+        None => (None, &[][..]),
+    };
     let ploidy_override = if partition == PartitionKind::GermlineDiploid {
         ploidy_override(site, fields.gt.called_ploidy())?
     } else {

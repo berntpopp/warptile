@@ -19,7 +19,7 @@ use crate::analytics_loco::LocoOptions;
 use crate::analytics_loco_memory::as_u64;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::engine::WarptileEngine;
-use crate::ordered::map_in_order;
+use crate::ordered::map_few_in_order;
 use crate::query_window::RegionRequest;
 
 /// Most parts of a window on average.
@@ -114,9 +114,21 @@ impl<'a> Sites<'a> {
         let mut complete = by_window.len() == windows.len();
         let mut by_contig: Vec<(ContigId, Vec<Site>)> = Vec::new();
         let mut genotypes: Vec<Vec<Variant>> = Vec::new();
-        let (keep, mut used) = (AtomicBool::new(true), 0_u64);
-        map_in_order(
+        let (keep, mut used) = (AtomicBool::new(memory > 0), 0_u64);
+        let per_window = as_u64(folds.n_words())
+            .saturating_mul(24)
+            .saturating_mul(1_000)
+            .max(1);
+        let ahead = if memory > 0 {
+            usize::try_from((memory / 4) / per_window)
+                .unwrap_or(usize::MAX)
+                .max(1)
+        } else {
+            rayon::current_num_threads().max(1)
+        };
+        map_few_in_order(
             &by_window,
+            ahead,
             |parts| {
                 let (mut found, complete) = out.read(parts, folds)?;
                 let sites: Vec<Site> = found.iter().map(|(site, _)| *site).collect();
@@ -138,16 +150,18 @@ impl<'a> Sites<'a> {
                 if let Some((_, known)) = by_contig.last_mut() {
                     known.extend(sites);
                 }
-                if let Some(kept) = genotypes.last_mut() {
+                if keep.load(Ordering::Relaxed)
+                    && let Some(kept) = genotypes.last_mut()
+                {
                     for (_, variant) in found {
                         used = used.saturating_add(variant.bytes());
                         kept.push(variant);
                     }
-                }
-                if used > memory {
-                    keep.store(false, Ordering::Relaxed);
-                    for kept in &mut genotypes {
-                        *kept = Vec::new();
+                    if used > memory {
+                        keep.store(false, Ordering::Relaxed);
+                        for kept in &mut genotypes {
+                            *kept = Vec::new();
+                        }
                     }
                 }
                 Ok(())
@@ -290,14 +304,15 @@ impl<'a> Sites<'a> {
 }
 
 fn usable(site: &SiteGenotypes, folds: &Folds, options: &LocoOptions) -> Option<Variant> {
-    // Most alleles are too rare, which their carriers alone show.
+    // Most alleles are too rare, which their carriers alone show when not already in bit planes.
     let everybody = usize_to_f64(folds.subjects());
-    if usize_to_f64(site.carriers.len()) < options.min_maf * options.min_call_rate * everybody {
+    let is_listed = site.planes.iter().all(Vec::is_empty);
+    if is_listed
+        && usize_to_f64(site.carriers.len()) < options.min_maf * options.min_call_rate * everybody
+    {
         return None;
     }
-    let without = [&site.missing, &site.absent, &site.haploid, &site.star];
-    let without = without.into_iter().flatten().copied();
-    let variant = Variant::new(folds, &site.carriers, without)?;
+    let variant = Variant::from_compact_site(folds, site)?;
     let called = everybody - usize_to_f64(variant.missing());
     (called >= options.min_call_rate * everybody && 0.5 * variant.mean() >= options.min_maf)
         .then_some(variant)

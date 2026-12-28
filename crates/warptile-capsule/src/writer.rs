@@ -6,12 +6,17 @@
 //! contig chunk so readers can seek and open a single contig.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor};
 
-use crate::chunk::{self, SealedContigChunk};
+use crate::chunk::{self, SealedContigChunk, Sealing};
 use crate::format::WarpCapsuleData;
 use crate::merge;
+use crate::shared_tags::SharedTags;
+
+/// Compression level of rows that are read again during the same import.
+const PASSING_ZSTD_LEVEL: i32 = 1;
 
 /// Stateless writer producing immutable `.warp` v1 capsule bytes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -88,6 +93,44 @@ impl WarpCapsuleWriter {
         next_chunk_ord: &mut BTreeMap<ContigId, u16>,
     ) -> Result<Vec<SealedContigChunk>, CoreError> {
         chunk::seal_chunks_from_data(data, cryptor, raw_sections, next_chunk_ord)
+    }
+
+    /// As [`Self::seal_chunks_from_data`] for the records `rows`, each with the tags in `shared`
+    /// besides its own. The bytes are those for records that hold these tags themselves. A
+    /// quantized capsule does not keep them. The intervals of `data` go with its first record.
+    ///
+    /// # Errors
+    /// Those of [`Self::seal_chunks_from_data`], and [`CoreError::Codec`] if `rows` are not records of
+    /// `data` or `shared` has neither one entry for each nor none at all.
+    pub fn seal_chunks_with_tags(
+        data: &WarpCapsuleData,
+        rows: Range<usize>,
+        shared: &[Option<SharedTags<'_>>],
+        cryptor: Option<&dyn EnvelopeCryptor>,
+        next_chunk_ord: &mut BTreeMap<ContigId, u16>,
+    ) -> Result<Vec<SealedContigChunk>, CoreError> {
+        let how = Sealing {
+            rows: Some(rows),
+            shared,
+            ..Sealing::default()
+        };
+        chunk::seal_chunks_with(data, cryptor, how, next_chunk_ord)
+    }
+
+    /// As [`Self::seal_chunks_from_data`] without encryption, compressed fast instead of well. For
+    /// rows that an import only sets aside in memory.
+    ///
+    /// # Errors
+    /// Those of [`Self::seal_chunks_from_data`].
+    pub fn seal_passing_chunks(
+        data: &WarpCapsuleData,
+        next_chunk_ord: &mut BTreeMap<ContigId, u16>,
+    ) -> Result<Vec<SealedContigChunk>, CoreError> {
+        let how = Sealing {
+            zstd_level: PASSING_ZSTD_LEVEL,
+            ..Sealing::default()
+        };
+        chunk::seal_chunks_with(data, None, how, next_chunk_ord)
     }
 
     /// Stitches pre-sealed [`SealedContigChunk`]s into a complete `.warp` v1 capsule using

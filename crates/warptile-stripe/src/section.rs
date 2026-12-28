@@ -263,6 +263,55 @@ impl ModalitySection {
         }
     }
 
+    fn populate_sparse_callability(
+        &self,
+        pos_0based: u32,
+        min_band: CallabilityBand,
+        out: &mut SparseSectionScratch,
+    ) -> Result<(), CoreError> {
+        let mut scope_mask = Box::new(StripeBitset::new());
+        scope_mask.fill_from_roaring(self.callability.active())?;
+        let mut ref_pass = Box::new(StripeBitset::new());
+        let mut called = Box::new(StripeBitset::new());
+        match min_band {
+            CallabilityBand::Band0Uncallable => {
+                ref_pass.clone_from(&scope_mask);
+                self.callability.fill_ref_pass_mask(
+                    pos_0based,
+                    CallabilityBand::Band1Low,
+                    &mut called,
+                )?;
+            }
+            CallabilityBand::Band1Low => {
+                self.callability.fill_ref_pass_mask(
+                    pos_0based,
+                    CallabilityBand::Band1Low,
+                    &mut ref_pass,
+                )?;
+                called.clone_from(&ref_pass);
+            }
+            CallabilityBand::Band2Medium | CallabilityBand::Band3HighPass => {
+                self.callability
+                    .fill_slices_at(pos_0based, &mut called, &mut ref_pass)?;
+                let require_both = min_band == CallabilityBand::Band3HighPass;
+                for ((c, r), &a) in called
+                    .words_mut()
+                    .iter_mut()
+                    .zip(ref_pass.words_mut().iter_mut())
+                    .zip(scope_mask.words().iter())
+                {
+                    let (lo, hi) = (*c, *r);
+                    *c = (lo | hi) & a;
+                    *r = if require_both { lo & hi } else { hi } & a;
+                }
+            }
+        }
+        out.scope_mask = Some(scope_mask);
+        out.ref_pass_mask = Some(ref_pass);
+        out.called = Some(called);
+        Ok(())
+    }
+
     /// Populates sparse scratch inputs for `allele_idx` at `pos_0based` without zeroing unused
     /// `8-KiB` bitsets.
     pub(crate) fn populate_sparse_at(
@@ -294,17 +343,7 @@ impl ModalitySection {
         } else if self.modality.is_targeted() {
             return Ok(());
         }
-        let mut scope_mask = Box::new(StripeBitset::new());
-        scope_mask.fill_from_roaring(self.callability.active())?;
-        let mut ref_pass = Box::new(StripeBitset::new());
-        self.callability
-            .fill_ref_pass_mask(pos_0based, min_band, &mut ref_pass)?;
-        out.scope_mask = Some(scope_mask);
-        out.ref_pass_mask = Some(ref_pass);
-        let mut called = Box::new(StripeBitset::new());
-        self.callability
-            .fill_ref_pass_mask(pos_0based, CallabilityBand::Band1Low, &mut called)?;
-        out.called = Some(called);
+        self.populate_sparse_callability(pos_0based, min_band, out)?;
 
         if let Some(site) = self.site(allele_idx)
             && site.k_stripe() > 0

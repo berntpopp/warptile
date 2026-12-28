@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use rayon::Yield;
 
-/// Items per thread that may be started before the oldest unfinished one is done.
-///
-/// With two, threads often wait for a window that takes long.
-const AHEAD_PER_THREAD: usize = 4;
-/// After this time, a waiting thread looks again for other work.
-const LONGEST_WAIT: Duration = Duration::from_millis(1);
+/// Initial and maximum pause before a waiting thread checks again for parallel Rayon work.
+const INITIAL_WAIT: Duration = Duration::from_millis(1);
+const MAX_WAIT: Duration = Duration::from_millis(16);
+
+/// Default items that may be started ahead of the oldest unfinished one.
+fn default_ahead(threads: usize) -> usize {
+    threads.saturating_add(threads.min(16)).max(4)
+}
 
 /// What the threads share.
 struct Progress<R, E> {
@@ -47,7 +49,7 @@ impl<R, E> Drop for Alarm<'_, R, E> {
 /// one at a time but on any thread, so that what `take` adds up does not depend on scheduling.
 ///
 /// No thread waits for others at fixed points. Only if one item takes much longer than those after
-/// it, the threads wait for it, so that at most four results per thread are held.
+/// it, the threads wait for it, so that only a bounded number of results are held.
 ///
 /// # Errors
 /// Returns the first error of `map` or `take`. Items after it can have been started.
@@ -76,13 +78,13 @@ pub(crate) fn map_few_in_order<T: Sync, R: Send, E: Send>(
     });
     let take = Mutex::new(take);
     let moved = Condvar::new();
-    let ahead = rayon::current_num_threads().saturating_mul(AHEAD_PER_THREAD);
-    let ahead = ahead.min(most.max(1));
+    let ahead = default_ahead(rayon::current_num_threads()).min(most.max(1));
     rayon::broadcast(|_| {
         let _alarm = Alarm {
             progress: &progress,
             moved: &moved,
         };
+        let mut wait = INITIAL_WAIT;
         let mut now = lock(&progress);
         loop {
             if now.error.is_some() || now.is_broken {
@@ -92,6 +94,7 @@ pub(crate) fn map_few_in_order<T: Sync, R: Send, E: Send>(
             if !now.is_taking
                 && let Some(result) = now.ready.remove(&nth)
             {
+                wait = INITIAL_WAIT;
                 now.is_taking = true;
                 drop(now);
                 let taken = lock(&take)(result);
@@ -99,19 +102,41 @@ pub(crate) fn map_few_in_order<T: Sync, R: Send, E: Send>(
                 now.is_taking = false;
                 now.taken = nth.saturating_add(1);
                 now.fail(taken);
-                moved.notify_all();
+                if now.error.is_some() || now.next == items.len() {
+                    moved.notify_all();
+                } else {
+                    moved.notify_one();
+                }
             } else if let Some(item) = items.get(now.next) {
                 if !now.can_start(ahead) {
+                    let prev_taken = now.taken;
                     drop(now);
-                    // `take` can have parallel work, which is for the threads that wait for it.
+                    // `take` or nested `map` can have parallel work for waiting threads to steal.
                     let helped = matches!(rayon::yield_now(), Some(Yield::Executed));
                     now = lock(&progress);
-                    if !helped && !now.can_start(ahead) {
-                        let waited = moved.wait_timeout(now, LONGEST_WAIT);
-                        now = waited.unwrap_or_else(PoisonError::into_inner).0;
+                    if helped || now.taken != prev_taken {
+                        wait = INITIAL_WAIT;
+                    }
+                    if !helped
+                        && !now.can_start(ahead)
+                        && now.error.is_none()
+                        && !now.is_broken
+                        && now.next < items.len()
+                        && (now.is_taking || !now.ready.contains_key(&now.taken))
+                    {
+                        let (guard, timed_out) = moved
+                            .wait_timeout(now, wait)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        now = guard;
+                        wait = if timed_out.timed_out() && now.taken == prev_taken {
+                            wait.saturating_mul(2).min(MAX_WAIT)
+                        } else {
+                            INITIAL_WAIT
+                        };
                     }
                     continue;
                 }
+                wait = INITIAL_WAIT;
                 let nth = now.next;
                 now.next = nth.saturating_add(1);
                 drop(now);
@@ -184,7 +209,7 @@ mod tests {
                             std::thread::sleep(Duration::from_millis(3));
                         }
                         let now = held.fetch_add(1, Ordering::Relaxed);
-                        assert!(now < threads * AHEAD_PER_THREAD, "{now}");
+                        assert!(now < default_ahead(threads), "{now}");
                         Ok::<_, ()>(item)
                     },
                     |item| {
@@ -197,6 +222,22 @@ mod tests {
             .unwrap();
             assert_eq!(taken, items, "{threads}");
         }
+        // Tight bound (`most = 1`) must also wake all sleepers without deadlock.
+        let few: Vec<usize> = (0..40).collect();
+        let mut taken = Vec::new();
+        on_threads(4, || {
+            map_few_in_order(
+                &few,
+                1,
+                |&item| Ok::<_, ()>(item),
+                |item| {
+                    taken.push(item);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(taken, few);
         map_in_order(&[], |(): &()| Ok::<_, ()>(()), |()| Err(())).unwrap();
     }
 

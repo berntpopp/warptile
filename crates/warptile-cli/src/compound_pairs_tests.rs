@@ -101,6 +101,22 @@ fn alleles_of_one_line_are_apart() {
     let known = Pairs::new(hets(Some(&a), Some(&b)));
     assert_eq!(known.relation(0, 1), (Relation::Trans, Evidence::Genotype));
     assert!(!known.asks_for_lines());
+    // Pairs already proven in trans by parents or phase do not need capsule line lookups.
+    let trans_by_parents = Pairs::new(vec![
+        Het {
+            origin: Origin::Father,
+            ..het(9, "A", "C")
+        },
+        Het {
+            origin: Origin::Mother,
+            ..het(9, "A", "AT")
+        },
+    ]);
+    assert_eq!(
+        trans_by_parents.relation(0, 1),
+        (Relation::Trans, Evidence::Parents)
+    );
+    assert!(!trans_by_parents.asks_for_lines());
 }
 
 #[test]

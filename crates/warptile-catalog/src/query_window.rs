@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use croaring::Bitmap;
+use rayon::prelude::*;
 use warptile_core::{
     AlleleUid, ContigId, CoreError, ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId,
     WindowId,
@@ -163,17 +164,34 @@ impl<'a> WindowScan<'a> {
             phase: false,
             positions,
         };
-        let stripes = ctx.stripes_in_window(window).into_iter();
-        for stripe in stripes.filter(|&stripe| wanted(stripe)) {
-            if let Some(scan) = StripeScan::load(ctx, window, stripe, &scan_request)? {
-                let alleles = stripe_alleles(&scan, request, &range)?;
-                out.sites.extend(alleles.iter().map(|a| (a.pos, a.uid)));
-                out.stripes.push(WindowStripe {
-                    scan,
-                    alleles,
-                    everyone: None,
-                });
-            }
+        let stripes: Vec<SubjectStripeId> = ctx
+            .stripes_in_window(window)
+            .into_iter()
+            .filter(|&stripe| wanted(stripe))
+            .collect();
+        let load = |stripe: SubjectStripeId| -> Result<Option<WindowStripe<'a>>, CoreError> {
+            let Some(scan) = StripeScan::load(ctx, window, stripe, &scan_request)? else {
+                return Ok(None);
+            };
+            let alleles = stripe_alleles(&scan, request, &range)?;
+            Ok(Some(WindowStripe {
+                scan,
+                alleles,
+                everyone: None,
+            }))
+        };
+        let loaded: Vec<Option<WindowStripe<'a>>> = if stripes.len() > 1 {
+            stripes
+                .par_iter()
+                .map(|&stripe| load(stripe))
+                .collect::<Result<_, _>>()?
+        } else {
+            stripes.into_iter().map(load).collect::<Result<_, _>>()?
+        };
+        for stripe in loaded.into_iter().flatten() {
+            out.sites
+                .extend(stripe.alleles.iter().map(|a| (a.pos, a.uid)));
+            out.stripes.push(stripe);
         }
         if let Some(wanted) = request.alleles {
             out.sites = wanted

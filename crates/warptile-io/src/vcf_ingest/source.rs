@@ -88,7 +88,11 @@ impl LineBatch {
                 columns: None,
             })
         };
-        let lines = self.places.par_iter().map(line).collect::<Vec<_>>();
+        let lines = if self.places.len() < 2048 || rayon::current_thread_index().is_some() {
+            self.places.iter().map(line).collect::<Vec<_>>()
+        } else {
+            self.places.par_iter().map(line).collect::<Vec<_>>()
+        };
         parse(&lines.into_iter().collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -408,11 +412,11 @@ fn add_newlines(text: &[u8], start: usize, ends: &mut Vec<usize>) {
 
 /// The last of `lines` that shares no position with those before, as their number.
 pub(super) fn last_split(lines: &[&[u8]]) -> Option<usize> {
-    let of_lines: Vec<_> = lines.par_iter().map(|line| Reach::of(line)).collect();
-    let mut reach = Reach::default();
-    let mut split = None;
-    for (at, line) in of_lines.into_iter().enumerate() {
-        let Some(line) = line else { continue };
+    let (mut reach, mut split) = (Reach::default(), None);
+    for (at, &line) in lines.iter().enumerate() {
+        let Some(line) = Reach::of(line) else {
+            continue;
+        };
         if at > 0 && !reach.meets(line) {
             split = Some(at);
         }
@@ -627,23 +631,15 @@ mod tests {
     #[test]
     fn lines_that_can_share_a_position_stay_together() {
         // The deletion at 10 reaches until 13, and the next line of another contig is on its own.
-        let sites = [
-            "1 9 . A C",
-            "1 10 . ACGT TCGA",
-            "1 12 . A C",
-            "1 13 . A C",
-            "1 14 . A C",
-            "2 14 . A C",
-            "2 14 . A T",
-            "2 15 . A C",
-        ];
-        let lines = sites.map(|s| s.replace(' ', "\t"));
-        let lines: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
+        let text = "1 9 . A C\n1 10 . ACGT TCGA\n1 12 . A C\n1 13 . A C\n\
+                    1 14 . A C\n2 14 . A C\n2 14 . A T\n2 15 . A C"
+            .replace(' ', "\t");
+        let lines: Vec<&[u8]> = text.lines().map(str::as_bytes).collect();
         let splits: Vec<_> = (1..=8)
             .map(|n| last_split(&lines[..n]).unwrap_or(0))
             .collect();
         assert_eq!(splits, [0, 1, 1, 1, 4, 5, 5, 7]);
-        let batches = read((lines.join(&b'\n')).as_slice(), 1).unwrap();
+        let batches = read(text.as_bytes(), 1).unwrap();
         assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 8);
     }
 }

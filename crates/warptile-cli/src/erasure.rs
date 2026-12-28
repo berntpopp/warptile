@@ -10,22 +10,22 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use tracing::warn;
-use warptile_catalog::frame::{decode_frame, encode_frame};
 use warptile_catalog::{CallsetStatus, StoreUri, WarptileEngine};
-use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CallsetId, ContigId, CoreError, GlobalSubjectId, crash_point};
 use warptile_io::CohortVariantSite;
 
 use crate::args::StoreAccessArgs;
 use crate::cmd_write::refresh_summaries;
 use crate::coverage_layer::Coverage;
-use crate::import_log::ImportRecord;
 use crate::listed_alleles::{alleles_named_by, still_named};
 use crate::named_sites::named_for_certain;
 use crate::shared_state::publish;
-use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir, try_acquire_write_lock};
+use crate::store_lock::{LockProbe, META_DIR, atomic_write_bytes, probe_write_lock, sync_dir};
 use crate::store_meta::StoreMeta;
-use crate::store_meta_bin::{decode_alleles_wmeta, encode_alleles_wmeta};
+use crate::store_prune::{carried_by_subjects, prune_named_uncarried, split_by_an};
+
+#[path = "erasure_wire.rs"]
+mod wire;
 
 pub(crate) const FILE: &str = "pending_erasure.bin";
 const MAGIC: [u8; 8] = *b"WPER\x01\x00\x00\x00";
@@ -34,8 +34,8 @@ const MAGIC: [u8; 8] = *b"WPER\x01\x00\x00\x00";
 const MAGIC_VERSIONS: [u8; 8] = *b"WPER\x02\x00\x00\x00";
 /// Like [`MAGIC_VERSIONS`], with [`Switch::former`].
 const MAGIC_FORMER: [u8; 8] = *b"WPER\x03\x00\x00\x00";
-/// Subjects up to which each one's alleles are looked up.
-const FEW_SUBJECTS: usize = 4;
+/// Like [`MAGIC_FORMER`], with [`PendingErasure::named`].
+const MAGIC_NAMED: [u8; 8] = *b"WPER\x04\x00\x00\x00";
 
 /// What to erase from the metadata files once the engine has committed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,6 +56,9 @@ pub struct PendingErasure {
     pub purge: Option<CallsetId>,
     /// Alleles of erased callsets that had been set aside, which the site index may not list.
     pub sites: Vec<CohortVariantSite>,
+    /// Uncarried (`0/0`) listed alleles named by deleted active callsets, dropped when `AN == 0`
+    /// or no remaining active callset names them.
+    pub named: BTreeSet<AlleleUid>,
 }
 
 /// What a change of current callsets does to the site index: it lists what the files of the current
@@ -102,23 +105,8 @@ impl PendingErasure {
         shred: Option<GlobalSubjectId>,
         stars: BTreeSet<(ContigId, u32)>,
     ) -> Result<Self, CoreError> {
-        let mut alleles = BTreeSet::new();
-        let few = subjects.len() <= FEW_SUBJECTS;
-        if !few {
-            // One pass over all tiles instead of one per subject.
-            let listed: Vec<AlleleUid> = meta.every_listed()?.into_iter().collect();
-            alleles.extend(engine.alleles_with_live_calls(&listed, None)?);
-        }
-        for &subject in subjects.iter().filter(|_| few) {
-            // `finish` checks again who carries an allele, so listing too many is harmless. What two
-            // of the subjects share must be listed.
-            let going = if subjects.len() == 1 {
-                engine.alleles_carried_only_by(subject)?
-            } else {
-                engine.alleles_carried_by(subject)?
-            };
-            alleles.extend(meta.listed_among(&going)?);
-        }
+        let going = carried_by_subjects(engine, &subjects)?;
+        let alleles: BTreeSet<AlleleUid> = meta.listed_among(&going)?.into_iter().collect();
         Ok(Self {
             shred,
             subjects,
@@ -128,6 +116,7 @@ impl PendingErasure {
             switch: None,
             purge: None,
             sites: Vec::new(),
+            named: BTreeSet::new(),
         })
     }
 
@@ -142,15 +131,58 @@ impl PendingErasure {
         meta: &StoreMeta,
         former: &[CallsetId],
     ) -> Result<(), CoreError> {
-        let mut current = engine
-            .callsets()
-            .filter(|(_, c)| c.status == CallsetStatus::Active);
-        if current.all(|(id, _)| former.contains(&id)) {
+        let active_former: BTreeSet<CallsetId> = former
+            .iter()
+            .copied()
+            .filter(|id| {
+                engine
+                    .callset(*id)
+                    .is_some_and(|c| c.status == CallsetStatus::Active)
+            })
+            .collect();
+        if u64::try_from(active_former.len()).ok()
+            == Some(engine.partitions().counts().active_callsets)
+        {
             // Then every listed allele is examined, see `Switch::settle_index`.
             return Ok(());
         }
         let named = alleles_named_by(engine, meta, former.iter().copied()).await?;
         self.alleles.extend(meta.listed_among(&named)?);
+        Ok(())
+    }
+
+    /// Adds uncarried (`0/0`) listed alleles named by active callsets being deleted, so deleted
+    /// `0/0` sites become candidates for removal without dropping sites still named by others.
+    ///
+    /// # Errors
+    /// Returns read and decoding errors.
+    pub async fn add_named_by_deleted(
+        &mut self,
+        engine: &WarptileEngine,
+        meta: &StoreMeta,
+        deleted: &[CallsetId],
+    ) -> Result<(), CoreError> {
+        let active_deleted: BTreeSet<CallsetId> = deleted
+            .iter()
+            .copied()
+            .filter(|id| {
+                engine
+                    .callset(*id)
+                    .is_some_and(|c| c.status == CallsetStatus::Active)
+            })
+            .collect();
+        if u64::try_from(active_deleted.len()).ok()
+            == Some(engine.partitions().counts().active_callsets)
+        {
+            // Every active callset is being deleted; `prune_alleles` drops all listed sites.
+            return Ok(());
+        }
+        let named = alleles_named_by(engine, meta, active_deleted).await?;
+        for uid in meta.listed_among(&named)? {
+            if !self.alleles.contains(&uid) {
+                self.named.insert(uid);
+            }
+        }
         Ok(())
     }
 
@@ -161,10 +193,7 @@ impl PendingErasure {
         meta: &StoreMeta,
         purged: CallsetId,
     ) -> Result<(), CoreError> {
-        let imports = meta.import_log().by_callset()?;
-        let file = |id: CallsetId| imports.get(&id).and_then(ImportRecord::source);
-        let same = |id: &CallsetId| file(*id).is_some() && file(*id) == file(purged);
-        let same_file = imports.keys().copied().filter(same).collect();
+        let same_file = meta.import_log().callsets_of_same_source(purged)?;
         let alleles = self.sites.iter().map(|s| s.allele_uid).collect();
         let listed = meta.listed_among(&alleles)?.into_iter().collect();
         let named = if engine.storage_profile().is_locus_only() {
@@ -241,6 +270,10 @@ impl PendingErasure {
             if let Some(purged) = self.purge.filter(|_| self.shred.is_none()) {
                 self.keep_named_by_others(engine, meta, purged).await?;
             }
+            if !self.named.is_empty() && engine.partitions().counts().active_callsets > 0 {
+                let dropped = prune_named_uncarried(engine, meta, &self.named).await?;
+                self.alleles.extend(dropped);
+            }
             engine.partitions().callsets.ensure_read()?;
             let gone = meta.prune_alleles(engine, &self.alleles, self.sites);
             let gone = gone.await?;
@@ -271,6 +304,11 @@ impl PendingErasure {
         lists.erase_stars(engine, self.stars).await?;
         lists.remove_unused(engine)?;
         meta.name_lists().remove_unused(engine)?;
+        if self.shred.is_some() || self.purge.is_some() {
+            meta.ensure_headers_loaded()?;
+            let kept = &engine.current_snapshot().header_templates;
+            meta.headers.retain(|sha| kept.contains_key(sha));
+        }
         meta.save()?;
         if self.shred.is_some() {
             remove_crash_leftovers(access)?;
@@ -278,151 +316,6 @@ impl PendingErasure {
         publish(access, self.shred.is_some()).await?;
         clear(&access.local_state_root()?)?;
         Ok(erased)
-    }
-
-    fn encode(&self) -> Result<Vec<u8>, CoreError> {
-        let mut w = WireWriter::new();
-        w.write_u8(u8::from(self.shred.is_some()));
-        w.write_u64(self.shred.map_or(0, |s| s.0));
-        w.write_varint_u64(count(self.subjects.len())?);
-        for subject in &self.subjects {
-            w.write_u64(subject.0);
-        }
-        w.write_varint_u64(count(self.stars.len())?);
-        for &(contig, pos) in &self.stars {
-            w.write_u16(contig.0);
-            w.write_u32(pos);
-        }
-        w.write_varint_u64(count(self.alleles.len())?);
-        for uid in &self.alleles {
-            w.write_raw(&uid.to_bytes());
-        }
-        w.write_u8(u8::from(self.replacement.is_some()));
-        if let Some(new) = &self.replacement {
-            w.write_u64(new.callset.0);
-            w.write_u64(new.subject.0);
-            w.write_u8(u8::from(new.renames));
-            w.write_varint_u64(count(new.sample_name.len())?);
-            w.write_raw(new.sample_name.as_bytes());
-            w.write_varint_u64(count(new.added.len())?);
-            for uid in &new.added {
-                w.write_raw(&uid.to_bytes());
-            }
-        }
-        if self.switch.is_none() && self.purge.is_none() && self.sites.is_empty() {
-            return encode_frame(MAGIC, w.as_slice());
-        }
-        w.write_u8(u8::from(self.switch.is_some()));
-        if let Some(switch) = &self.switch {
-            w.write_varint_u64(count(switch.targets.len())?);
-            for callset in &switch.targets {
-                w.write_u64(callset.0);
-            }
-            for alleles in [&switch.wanted, &switch.added] {
-                w.write_varint_u64(count(alleles.len())?);
-                for uid in alleles {
-                    w.write_raw(&uid.to_bytes());
-                }
-            }
-        }
-        w.write_u8(u8::from(self.purge.is_some()));
-        w.write_u64(self.purge.map_or(0, |c| c.0));
-        let former = self.switch.iter().flat_map(|s| &s.former);
-        let former: Vec<&CallsetId> = former.collect();
-        if !former.is_empty() {
-            w.write_varint_u64(count(former.len())?);
-            for callset in &former {
-                w.write_u64(callset.0);
-            }
-        }
-        let magic = if former.is_empty() {
-            MAGIC_VERSIONS
-        } else {
-            MAGIC_FORMER
-        };
-        w.write_raw(&encode_alleles_wmeta(&self.sites)?);
-        encode_frame(magic, w.as_slice())
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        CoreError::reject_newer(MAGIC_FORMER, bytes)?;
-        let later = [MAGIC_VERSIONS, MAGIC_FORMER];
-        let later = later.into_iter().find(|magic| bytes.starts_with(magic));
-        let magic = later.unwrap_or(MAGIC);
-        let mut r = WireCursor::new(decode_frame(magic, bytes)?);
-        let shreds = r.read_u8()? != 0;
-        let subject = GlobalSubjectId(r.read_u64()?);
-        let mut out = Self {
-            shred: shreds.then_some(subject),
-            ..Self::default()
-        };
-        for _ in 0..r.read_varint_u64()? {
-            out.subjects.insert(GlobalSubjectId(r.read_u64()?));
-        }
-        for _ in 0..r.read_varint_u64()? {
-            out.stars.insert((ContigId(r.read_u16()?), r.read_u32()?));
-        }
-        for _ in 0..r.read_varint_u64()? {
-            out.alleles.insert(AlleleUid::from_bytes(r.read_array()?)?);
-        }
-        if r.read_u8()? != 0 {
-            let callset = CallsetId(r.read_u64()?);
-            let subject = GlobalSubjectId(r.read_u64()?);
-            let renames = r.read_u8()? != 0;
-            let mut name = Vec::new();
-            for _ in 0..r.read_varint_u64()? {
-                name.push(r.read_u8()?);
-            }
-            let sample_name = String::from_utf8(name)
-                .map_err(|e| CoreError::Codec(format!("pending sample name: {e}")))?;
-            let mut added = BTreeSet::new();
-            for _ in 0..r.read_varint_u64()? {
-                added.insert(AlleleUid::from_bytes(r.read_array()?)?);
-            }
-            out.replacement = Some(Replacement {
-                callset,
-                subject,
-                sample_name,
-                renames,
-                added,
-            });
-        }
-        if later.is_some() {
-            out.decode_versions(&mut r, later == Some(MAGIC_FORMER))?;
-        }
-        Ok(out)
-    }
-
-    fn decode_versions(
-        &mut self,
-        r: &mut WireCursor<'_>,
-        has_former: bool,
-    ) -> Result<(), CoreError> {
-        if r.read_u8()? != 0 {
-            let mut switch = Switch::default();
-            for _ in 0..r.read_varint_u64()? {
-                switch.targets.insert(CallsetId(r.read_u64()?));
-            }
-            for alleles in [&mut switch.wanted, &mut switch.added] {
-                for _ in 0..r.read_varint_u64()? {
-                    alleles.insert(AlleleUid::from_bytes(r.read_array()?)?);
-                }
-            }
-            self.switch = Some(switch);
-        }
-        let purges = r.read_u8()? != 0;
-        let callset = CallsetId(r.read_u64()?);
-        self.purge = purges.then_some(callset);
-        if has_former {
-            for _ in 0..r.read_varint_u64()? {
-                let callset = CallsetId(r.read_u64()?);
-                if let Some(switch) = &mut self.switch {
-                    switch.former.insert(callset);
-                }
-            }
-        }
-        self.sites = decode_alleles_wmeta(r.read_slice(r.remaining())?)?;
-        Ok(())
     }
 }
 
@@ -460,14 +353,15 @@ impl Switch {
         meta: &mut StoreMeta,
         carried: &BTreeSet<AlleleUid>,
     ) -> Result<usize, CoreError> {
-        let current: BTreeSet<CallsetId> = engine
-            .callsets()
-            .filter(|(_, c)| c.status == CallsetStatus::Active)
-            .map(|(id, _)| id)
-            .collect();
-        let done = self.targets.is_subset(&current);
+        let done = self.targets.iter().all(|id| {
+            engine
+                .callset(*id)
+                .is_some_and(|c| c.status == CallsetStatus::Active)
+        });
         // If no other callset is current, everything else that is listed came from earlier ones.
-        let only = done && current.is_subset(&self.targets);
+        let only = done
+            && u64::try_from(self.targets.len()).ok()
+                == Some(engine.partitions().counts().active_callsets);
         let mut examined = if only {
             meta.every_listed()?
         } else {
@@ -481,7 +375,7 @@ impl Switch {
         }
         let listed = meta.listed_among(&examined)?;
         let live = engine.alleles_with_live_calls(&listed, None)?;
-        let uncarried = listed
+        let uncarried: BTreeSet<AlleleUid> = listed
             .into_iter()
             .filter(|uid| !live.contains(uid))
             .collect();
@@ -491,22 +385,26 @@ impl Switch {
             BTreeSet::new()
         };
         let (named, complete) = still_named(engine, meta, &uncarried, &except).await?;
-        if !complete {
-            warn!(
-                "some of {} sites without a carrier stay listed, because not all files were examined",
-                uncarried.len()
-            );
-            return Ok(0);
-        }
-        let leaving = uncarried.into_iter().filter(|uid| !named.contains(uid));
-        meta.unlist_uncarried(engine, &leaving.collect())
+        let unconfirmed: BTreeSet<AlleleUid> = uncarried
+            .into_iter()
+            .filter(|uid| !named.contains(uid))
+            .collect();
+        let leaving = if complete {
+            unconfirmed
+        } else {
+            // Not all files could be inspected (> MAX_FILES): unconditionally drop candidates
+            // with AC == 0 && AN == 0, keeping only AN > 0 candidates an uninspected file may name.
+            let (an_zero, with_an) = split_by_an(engine, &unconfirmed)?;
+            if !with_an.is_empty() {
+                warn!(
+                    "some of {} sites without a carrier stay listed, because not all files were examined",
+                    with_an.len()
+                );
+            }
+            an_zero
+        };
+        meta.unlist_uncarried(engine, &leaving)
     }
-}
-
-fn count(len: usize) -> Result<u64, CoreError> {
-    u64::try_from(len).map_err(|_| CoreError::IntegerOverflow {
-        context: "pending erasure count",
-    })
 }
 
 fn file(state_root: &Path) -> PathBuf {
@@ -577,14 +475,13 @@ pub fn ensure_none_pending(state_root: &Path, engine: &WarptileEngine) -> Result
     } else {
         return Ok(());
     };
-    let running = matches!(try_acquire_write_lock(state_root), Ok(None));
-    match (running, committed) {
-        (true, false) => Ok(()),
-        (true, true) => Err(CoreError::Storage(format!(
+    match (probe_write_lock(state_root), committed) {
+        (LockProbe::Active | LockProbe::CannotProbe, false) => Ok(()),
+        (LockProbe::Active, true) => Err(CoreError::Storage(format!(
             "{change} is running on this store right now; try again when that command has finished"
         ))),
-        (false, _) if PendingErasure::load(state_root)?.is_none() => Ok(()),
-        (false, _) => Err(CoreError::Storage(format!(
+        (LockProbe::Free, _) if PendingErasure::load(state_root)?.is_none() => Ok(()),
+        (LockProbe::Free | LockProbe::CannotProbe, _) => Err(CoreError::Storage(format!(
             "{change} was interrupted and the store may still name the old data; run \
              `warptile compact` on this store to finish it, then repeat this command"
         ))),
@@ -611,8 +508,11 @@ fn remove_crash_leftovers(access: &StoreAccessArgs) -> Result<(), CoreError> {
             if entry.file_type().map_err(|e| failed(&e))?.is_dir() {
                 dirs.push(entry.path());
             } else if entry.file_name().to_str().is_some_and(is_partial_file) {
-                fs::remove_file(entry.path()).map_err(|e| failed(&e))?;
-                removed = true;
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => removed = true,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(failed(&e)),
+                }
             }
         }
         if removed {

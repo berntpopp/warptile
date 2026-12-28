@@ -16,7 +16,6 @@ pub type Described = (Option<Vec<RelativesReport>>, Vec<Vec<String>>);
 
 /// What the models are made of.
 pub struct Models<'a> {
-    engine: &'a WarptileEngine,
     traits: &'a Traits,
     modality: Option<ModalitySlot>,
     firth: FirthAccuracy,
@@ -33,7 +32,7 @@ impl<'a> Models<'a> {
     /// # Errors
     /// Returns [`CoreError::Codec`] if there are too few people or sites for it, and query errors.
     pub fn new(
-        engine: &'a WarptileEngine,
+        engine: &WarptileEngine,
         args: &GwasArgs,
         traits: &'a Traits,
         modality: Option<ModalitySlot>,
@@ -45,7 +44,6 @@ impl<'a> Models<'a> {
         }
         let loco = LocoTraits::new(engine, &args.loco, traits, modality, depth.as_ref())?;
         Ok(Self {
-            engine,
             traits,
             modality,
             firth,
@@ -61,18 +59,20 @@ impl<'a> Models<'a> {
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if a trait cannot be tested, and query errors.
-    pub fn plan(&mut self, contig: Option<ContigId>) -> Result<GwasPlan, CoreError> {
+    pub fn plan(
+        &mut self,
+        engine: &WarptileEngine,
+        contig: Option<ContigId>,
+    ) -> Result<GwasPlan, CoreError> {
         let traits = self.traits;
         let covariates = traits.covariates.as_ref();
         let (columns, own) = self.loco.of(contig);
         let mut plan = if traits.kind == TraitKind::CaseControl {
-            let engine = self.engine;
             engine.case_control_plan_with(&columns, covariates, &own, self.modality)?
         } else if traits.related.is_some() {
-            self.engine
-                .related_plan(&columns, covariates, self.modality)?
+            engine.related_plan(&columns, covariates, self.modality)?
         } else {
-            self.engine.gwas_plan(&columns, covariates, self.modality)?
+            engine.gwas_plan(&columns, covariates, self.modality)?
         };
         let related = traits.related.as_ref();
         let reports = related.map(|pairs| plan.correct_for_relatives(pairs));

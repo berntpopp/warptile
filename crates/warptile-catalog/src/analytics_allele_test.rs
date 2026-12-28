@@ -121,17 +121,20 @@ impl CaseControlModel {
         let mut out = vec![None; self.traits.len()];
         let mut visit = |numbers: &[usize], batch: Option<&Batch>| {
             let first = self.traits.get(*numbers.first()?)?;
-            let (counts, _) = first.count(site, planes.as_ref());
-            let dosage = first.dosage(site, planes.as_ref(), &counts, &copies);
+            let (first_counts, first_gone) = first.count(site, planes.as_ref());
+            let dosage = first.dosage(site, planes.as_ref(), &first_counts, &copies);
             // The covariates of the batch are fitted with everybody.
             let complete = !site.absent.iter().any(|s| first.y(*s).is_some());
             let fitted: Vec<Option<&Trait>> =
                 numbers.iter().map(|nth| self.traits.get(*nth)).collect();
             let traits: Vec<&Trait> = fitted.into_iter().collect::<Option<_>>()?;
+            let mut first_counted = Some((first_counts, first_gone));
             let without: Vec<Without<'_>> = traits
                 .iter()
                 .map(|t| {
-                    let (counts, mut gone) = t.count(site, planes.as_ref());
+                    let (counts, mut gone) = first_counted
+                        .take()
+                        .unwrap_or_else(|| t.count(site, planes.as_ref()));
                     gone.sort_unstable();
                     gone.dedup();
                     let close = (!gone.is_empty()).then(|| t.close(&gone)).flatten();

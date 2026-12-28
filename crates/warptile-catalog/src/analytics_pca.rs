@@ -204,7 +204,7 @@ fn site_products(sites: &[Scaled], vectors: &[Row], total: &Wide) -> Vec<Wide> {
     });
     // There are at most 64 parts.
     let parts: Vec<Vec<[Row; 3]>> = parts.collect();
-    let sites = sites.iter().enumerate();
+    let sites = sites.par_iter().enumerate();
     let products = sites.map(|(nth, site)| {
         let mut sums = [[0.0; COLUMNS]; 3];
         for part in parts.iter().filter_map(|part| part.get(nth)) {
@@ -248,7 +248,7 @@ pub(crate) fn add_to_people(sites: &[Scaled], terms: &[Terms], people: &mut [Wid
             (sums, rows(2))
         })
         .collect();
-    let size = 1_024;
+    let size = people_per_part(people.len()).min(1_024);
     let parts = people.par_chunks_mut(size).enumerate();
     parts.for_each(|(nth, people)| {
         let first = nth.saturating_mul(size / 64);

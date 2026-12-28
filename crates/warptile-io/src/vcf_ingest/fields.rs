@@ -68,17 +68,27 @@ impl SampleFields {
         MissingQuality::of(self.gq, self.dp)
     }
 
-    /// Projects the allele-indexed fields onto `alt`, returning the projection, the allele's read
-    /// depth, and verbatim tags for values the projection cannot hold.
+    /// Read depth for 1-based `alt` allele without deriving the full local-allele projection.
+    pub(super) fn alt_depth(&self, alt: u16) -> Option<u32> {
+        if self.has_local_fields {
+            let slot = self.laa.iter().position(|&a| a == Some(u32::from(alt)))?;
+            self.lad.get(slot.saturating_add(1)).copied().flatten()
+        } else {
+            self.ad.get(usize::from(alt)).copied().flatten()
+        }
+    }
+
+    /// Derives the sample's allele-indexed projection once for all alternate alleles of the site,
+    /// returning the local-allele projection and any verbatim fallback tags.
     ///
     /// # Errors
     /// Propagates [`LocalAlleleProjection`] validation errors.
-    pub(super) fn project(&self, alt: u16, total_alts: u16) -> Result<Projection, CoreError> {
+    pub(super) fn project_site(&self, total_alts: u16) -> Result<SiteProjection, CoreError> {
         if self.has_local_fields {
-            return Ok(self.project_local(alt));
+            return Ok(self.project_local_site());
         }
         if self.ad.is_empty() && self.pl.is_empty() {
-            return Ok(Projection::default());
+            return Ok(SiteProjection::default());
         }
         let alleles = usize::from(total_alts).saturating_add(1);
         let genotypes = alleles.saturating_mul(alleles.saturating_add(1)) / 2;
@@ -88,12 +98,13 @@ impl SampleFields {
             2
         };
         let pl_len = if ploidy == 1 { alleles } else { genotypes };
-        let mut out = Projection {
-            alt_depth: self.ad.get(usize::from(alt)).copied().flatten(),
-            ..Projection::default()
-        };
+        let mut out = SiteProjection::default();
         let ad = exact(&self.ad, alleles);
-        let pl = exact(&self.pl, pl_len).and_then(|v| to_u16(&v));
+        // Residual `PL` entries store global genotype indices in `u16`, so `PL` vectors longer
+        // than `u16::MAX + 1` (e.g., >= 362 diploid ALTs) are kept verbatim in `FORMAT:PL`.
+        let pl = (self.pl.len() <= usize::from(u16::MAX).saturating_add(1))
+            .then(|| exact(&self.pl, pl_len).and_then(|v| to_u16(&v)))
+            .flatten();
         if ad.is_none() {
             out.raw.push(raw_tag("FORMAT:AD", &self.ad));
         }
@@ -109,11 +120,7 @@ impl SampleFields {
         Ok(out)
     }
 
-    fn project_local(&self, alt: u16) -> Projection {
-        let slot = self.laa.iter().position(|&a| a == Some(u32::from(alt)));
-        let alt_depth = slot
-            .and_then(|pos| self.lad.get(pos.saturating_add(1)).copied())
-            .flatten();
+    fn project_local_site(&self) -> SiteProjection {
         let alleles = self.laa.len().saturating_add(1);
         let genotypes = alleles.saturating_mul(alleles.saturating_add(1)) / 2;
         let lpl_len = if self.gt.alleles.len() == 1 && self.lpl.len() != genotypes {
@@ -125,14 +132,13 @@ impl SampleFields {
         let lad = exact(&self.lad, alleles);
         let lpl = exact(&self.lpl, lpl_len).and_then(|v| to_u16(&v));
         if let (Some(laa), Some(lad), Some(lpl)) = (laa, lad, lpl) {
-            return Projection {
+            return SiteProjection {
                 local: Some(LocalAlleleProjection {
                     laa,
                     lad,
                     lpl,
                     residual_pl: Vec::new(),
                 }),
-                alt_depth,
                 raw: Vec::new(),
             };
         }
@@ -145,11 +151,7 @@ impl SampleFields {
         .filter(|(_, v)| !v.is_empty())
         .map(|(k, v)| raw_tag(k, v))
         .collect();
-        Projection {
-            local: None,
-            alt_depth,
-            raw,
-        }
+        SiteProjection { local: None, raw }
     }
 
     /// Renumbers alleles when `<NON_REF>`/`<*>` was not the last `ALT`; `map[old] = new`.
@@ -232,11 +234,10 @@ pub(super) fn fraction_for_alt(values: &[Option<f64>], alt: u16) -> Option<f64> 
     }
 }
 
-/// Allele-indexed values of one sample as seen from one alternate allele.
+/// Allele-indexed values of one sample shared across every alternate allele of a site.
 #[derive(Debug, Default)]
-pub(super) struct Projection {
+pub(super) struct SiteProjection {
     pub(super) local: Option<LocalAlleleProjection>,
-    pub(super) alt_depth: Option<u32>,
     pub(super) raw: Vec<(String, ExtTagValue)>,
 }
 
@@ -259,4 +260,73 @@ fn raw_tag(key: &str, values: &[Option<u32>]) -> (String, ExtTagValue) {
         .collect::<Vec<_>>()
         .join(",");
     (key.to_owned(), ExtTagValue::Str(text))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn pl_projection_handles_high_multiallelic_fallback_above_u16_max() {
+        // 362 ALTs => 363 alleles => 363 * 364 / 2 = 66,066 diploid PL entries (> u16::MAX + 1).
+        let total_alts: u16 = 362;
+        let alleles = usize::from(total_alts) + 1;
+        let genotypes = alleles * (alleles + 1) / 2;
+        assert!(genotypes > usize::from(u16::MAX) + 1);
+        let mut ad = vec![Some(0); alleles];
+        if let Some(slot) = ad.get_mut(0) {
+            *slot = Some(10);
+        }
+        if let Some(slot) = ad.get_mut(362) {
+            *slot = Some(12);
+        }
+        let mut pl = vec![Some(99); genotypes];
+        let gt_idx = LocalAlleleProjection::diploid_pl_index(0, 362);
+        if let Some(slot) = pl.get_mut(gt_idx) {
+            *slot = Some(0);
+        }
+        let fields = SampleFields {
+            gt: GenotypeCall::diploid(Some(0), Some(362), false),
+            ad,
+            pl,
+            ..SampleFields::default()
+        };
+        assert_eq!(fields.alt_depth(362), Some(12));
+        let proj = fields.project_site(total_alts).unwrap();
+        // AD stays projected cleanly, while PL falls back to raw `FORMAT:PL` instead of aborting.
+        let local = proj.local.unwrap();
+        assert_eq!(local.laa, vec![362]);
+        assert_eq!(local.lad, vec![10, 12]);
+        assert_eq!(local.lpl, Vec::<u16>::new());
+        assert_eq!(local.residual_pl, Vec::<(u16, u16)>::new());
+        assert!(proj.raw.iter().any(|(k, _)| k == "FORMAT:PL"));
+    }
+
+    #[test]
+    fn pl_projection_roundtrips_at_exact_u16_boundary() {
+        // 20 ALTs => 21 * 22 / 2 = 231 PL entries, well within u16::MAX.
+        let total_alts: u16 = 20;
+        let alleles = usize::from(total_alts) + 1;
+        let genotypes = alleles * (alleles + 1) / 2;
+        let ad: IntList = (0..alleles)
+            .map(|i| Some(if i == 0 || i == 7 { 15 } else { 0 }))
+            .collect();
+        let pl: IntList = (0..genotypes)
+            .map(|i| Some(u32::try_from((i * 11) % 500).unwrap()))
+            .collect();
+        let fields = SampleFields {
+            gt: GenotypeCall::diploid(Some(0), Some(7), false),
+            ad,
+            pl,
+            ..SampleFields::default()
+        };
+        let proj = fields.project_site(total_alts).unwrap();
+        assert_eq!(proj.raw, Vec::new());
+        let (re_ad, re_pl) = proj.local.unwrap().reconstruct_global(total_alts).unwrap();
+        assert_eq!(re_ad.len(), alleles);
+        assert_eq!(re_pl.len(), genotypes);
+        assert_eq!(re_pl.get(15).copied(), Some(165));
+    }
 }

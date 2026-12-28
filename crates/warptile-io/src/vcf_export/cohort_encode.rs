@@ -243,9 +243,23 @@ fn put_info(out: &mut Vec<u8>, key: Key, values: &[u64]) -> Result<(), CoreError
     put_ints(out, &values)
 }
 
-pub(super) fn encode_bcf(record: &Record<'_>, n_samples: usize) -> Result<Vec<u8>, CoreError> {
+fn estimated_shared_len(record: &Record<'_>) -> usize {
+    let alts_len: usize = record.alts.iter().map(|a| a.len().saturating_add(4)).sum();
+    record
+        .id
+        .map_or(0, str::len)
+        .saturating_add(record.ref_bases.len())
+        .saturating_add(alts_len)
+        .saturating_add(96)
+}
+
+fn write_bcf_shared(
+    out: &mut Vec<u8>,
+    record: &Record<'_>,
+    n_fmt: u32,
+    n_samples: usize,
+) -> Result<(), CoreError> {
     let counts = &record.counts;
-    let mut shared = Vec::new();
     let contig = i32::try_from(record.contig_index).map_err(|_| overflow("BCF contig index"))?;
     let pos = i32::try_from(record.pos_0based).map_err(|_| overflow("BCF POS (i32)"))?;
     let ref_len = i32::try_from(record.ref_bases.len()).map_err(|_| overflow("BCF REF length"))?;
@@ -255,77 +269,130 @@ pub(super) fn encode_bcf(record: &Record<'_>, n_samples: usize) -> Result<Vec<u8
             .saturating_sub(pos),
         None => ref_len,
     };
-    shared.extend_from_slice(&contig.to_le_bytes());
-    shared.extend_from_slice(&pos.to_le_bytes());
-    shared.extend_from_slice(&rlen.to_le_bytes());
-    shared.extend_from_slice(&QUAL_MISSING.to_le_bytes());
+    out.extend_from_slice(&contig.to_le_bytes());
+    out.extend_from_slice(&pos.to_le_bytes());
+    out.extend_from_slice(&rlen.to_le_bytes());
+    out.extend_from_slice(&QUAL_MISSING.to_le_bytes());
     let n_info = 6_u32.saturating_add(u32::from(record.end.is_some()));
     let n_allele = u16::try_from(record.alts.len().saturating_add(1))
         .map_err(|_| overflow("BCF allele count (u16)"))?;
-    shared.extend_from_slice(&((u32::from(n_allele) << 16) | n_info).to_le_bytes());
-    let (n_fmt, n_sample) = match &record.calls {
-        Some(calls) => (
-            1_u32.saturating_add(u32::from(!calls.gq.is_empty())),
-            u32::try_from(n_samples)
-                .ok()
-                .filter(|&n| n < (1 << 24))
-                .ok_or_else(|| overflow("BCF sample count (u24)"))?,
-        ),
-        None => (0, 0),
+    out.extend_from_slice(&((u32::from(n_allele) << 16) | n_info).to_le_bytes());
+    let n_sample = if n_fmt > 0 {
+        u32::try_from(n_samples)
+            .ok()
+            .filter(|&n| n < (1 << 24))
+            .ok_or_else(|| overflow("BCF sample count (u24)"))?
+    } else {
+        0
     };
-    shared.extend_from_slice(&((n_fmt << 24) | n_sample).to_le_bytes());
-    put_str(&mut shared, record.id.unwrap_or(".").as_bytes())?;
-    put_str(&mut shared, record.ref_bases)?;
+    out.extend_from_slice(&((n_fmt << 24) | n_sample).to_le_bytes());
+    put_str(out, record.id.unwrap_or("").as_bytes())?;
+    put_str(out, record.ref_bases)?;
     for alt in &record.alts {
-        put_str(&mut shared, alt)?;
+        put_str(out, alt)?;
     }
     match counts.pass {
-        Some(true) => put_ints(&mut shared, &[Key::Pass as i32])?,
-        Some(false) => put_ints(&mut shared, &[Key::NonPass as i32])?,
-        None => shared.push(0),
+        Some(true) => put_ints(out, &[Key::Pass as i32])?,
+        Some(false) => put_ints(out, &[Key::NonPass as i32])?,
+        None => out.push(0),
     }
     let copies: Vec<u64> = counts.alts.iter().map(|&(ac, _)| ac).collect();
     let homs: Vec<u64> = counts.alts.iter().map(|&(_, hom)| hom).collect();
-    put_info(&mut shared, Key::Ac, &copies)?;
-    put_info(&mut shared, Key::An, &[counts.an])?;
+    put_info(out, Key::Ac, &copies)?;
+    put_info(out, Key::An, &[counts.an])?;
     let non_star = counts.an.saturating_sub(counts.star);
-    put_info(&mut shared, Key::AnNonStar, &[non_star])?;
-    put_info(&mut shared, Key::StarAc, &[counts.star])?;
-    put_info(&mut shared, Key::HomAlt, &homs)?;
-    put_ints(&mut shared, &[Key::Af as i32])?;
+    put_info(out, Key::AnNonStar, &[non_star])?;
+    put_info(out, Key::StarAc, &[counts.star])?;
+    put_info(out, Key::HomAlt, &homs)?;
+    put_ints(out, &[Key::Af as i32])?;
     let freqs = frequencies(counts);
-    put_descriptor(&mut shared, freqs.len(), BCF_FLOAT)?;
-    shared.extend(freqs.iter().flat_map(|f| f.to_le_bytes()));
+    put_descriptor(out, freqs.len(), BCF_FLOAT)?;
+    out.extend(freqs.iter().flat_map(|f| f.to_le_bytes()));
     if let Some(end) = record.end {
-        put_info(&mut shared, Key::End, &[u64::from(end)])?;
+        put_info(out, Key::End, &[u64::from(end)])?;
     }
+    Ok(())
+}
 
-    let indiv = match &record.calls {
-        Some(calls) => encode_bcf_calls(calls, record.alts.len())?,
-        None => Vec::new(),
+fn finish_bcf_header(out: &mut [u8], shared_end: usize) -> Result<(), CoreError> {
+    let l_shared =
+        u32::try_from(shared_end.saturating_sub(8)).map_err(|_| overflow("BCF shared length"))?;
+    let l_indiv = u32::try_from(out.len().saturating_sub(shared_end))
+        .map_err(|_| overflow("BCF genotype length"))?;
+    if let Some(header) = out.get_mut(..8) {
+        let (s, i) = header.split_at_mut(4);
+        s.copy_from_slice(&l_shared.to_le_bytes());
+        i.copy_from_slice(&l_indiv.to_le_bytes());
+    }
+    Ok(())
+}
+
+pub(super) fn encode_bcf(record: &Record<'_>, n_samples: usize) -> Result<Vec<u8>, CoreError> {
+    let (n_fmt, est_indiv) = match &record.calls {
+        Some(calls) => {
+            let wide = record.alts.len() > 60;
+            let call_bytes = calls
+                .packed
+                .len()
+                .saturating_add(calls.alleles.len().saturating_mul(if wide { 2 } else { 1 }))
+                .saturating_add(8);
+            let qual_bytes = if calls.gq.is_empty() {
+                0
+            } else {
+                calls.gq.len().saturating_mul(2).saturating_add(8)
+            };
+            (
+                1_u32.saturating_add(u32::from(!calls.gq.is_empty())),
+                call_bytes.saturating_add(qual_bytes),
+            )
+        }
+        None => (0, 0),
     };
-    let l_shared = u32::try_from(shared.len()).map_err(|_| overflow("BCF shared length"))?;
-    let l_indiv = u32::try_from(indiv.len()).map_err(|_| overflow("BCF genotype length"))?;
-    let mut out = Vec::with_capacity(shared.len().saturating_add(indiv.len()).saturating_add(8));
-    out.extend_from_slice(&l_shared.to_le_bytes());
-    out.extend_from_slice(&l_indiv.to_le_bytes());
-    out.extend_from_slice(&shared);
-    out.extend_from_slice(&indiv);
+    let cap = 8_usize
+        .saturating_add(estimated_shared_len(record))
+        .saturating_add(est_indiv);
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(&[0_u8; 8]);
+    write_bcf_shared(&mut out, record, n_fmt, n_samples)?;
+    let shared_end = out.len();
+    if let Some(calls) = &record.calls {
+        write_bcf_calls(&mut out, calls, record.alts.len())?;
+    }
+    finish_bcf_header(&mut out, shared_end)?;
     Ok(out)
 }
 
-fn encode_bcf_calls(calls: &Calls, n_alts: usize) -> Result<Vec<u8>, CoreError> {
-    let mut out = Vec::new();
+/// Encodes a biallelic `BCF` record with `INT8` `GT` written directly into a single pre-sized
+/// buffer, avoiding intermediate `packed`/`shared`/`indiv` copies.
+pub(super) fn encode_bcf_planes(
+    record: &Record<'_>,
+    n_samples: usize,
+    gt_width: usize,
+    gt_reserve: usize,
+    write_gt: impl FnOnce(&mut Vec<u8>),
+) -> Result<Vec<u8>, CoreError> {
+    let cap = 8_usize
+        .saturating_add(estimated_shared_len(record))
+        .saturating_add(gt_reserve)
+        .saturating_add(8);
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(&[0_u8; 8]);
+    write_bcf_shared(&mut out, record, 1, n_samples)?;
+    let shared_end = out.len();
     put_ints(&mut out, &[Key::Gt as i32])?;
+    put_descriptor(&mut out, gt_width, BCF_INT8)?;
+    write_gt(&mut out);
+    finish_bcf_header(&mut out, shared_end)?;
+    Ok(out)
+}
+
+fn write_bcf_calls(out: &mut Vec<u8>, calls: &Calls, n_alts: usize) -> Result<(), CoreError> {
+    put_ints(out, &[Key::Gt as i32])?;
     // GT code: (allele + 1) << 1, so 0 is missing; END is the end-of-vector sentinel. Bit 0 says
     // that the allele is phased. For the first allele it repeats what the others say, as VCF 4.4
     // implies; a haploid call is phased, and a haploid no-call is not. htslib writes the same codes.
     let wide = n_alts > 60;
-    put_descriptor(
-        &mut out,
-        calls.width,
-        if wide { BCF_INT16 } else { BCF_INT8 },
-    )?;
+    put_descriptor(out, calls.width, if wide { BCF_INT16 } else { BCF_INT8 })?;
     out.extend_from_slice(&calls.packed);
     let width = calls.width.max(1);
     for (i, &allele) in calls.alleles.iter().enumerate() {
@@ -347,11 +414,11 @@ fn encode_bcf_calls(calls: &Calls, n_alts: usize) -> Result<Vec<u8>, CoreError> 
         }
     }
     if calls.gq.is_empty() {
-        return Ok(out);
+        return Ok(());
     }
-    put_ints(&mut out, &[Key::Gq as i32])?;
+    put_ints(out, &[Key::Gq as i32])?;
     if calls.gq.iter().any(|g| *g > Some(127)) {
-        put_descriptor(&mut out, 1, BCF_INT16)?;
+        put_descriptor(out, 1, BCF_INT16)?;
         out.extend(
             calls
                 .gq
@@ -360,8 +427,8 @@ fn encode_bcf_calls(calls: &Calls, n_alts: usize) -> Result<Vec<u8>, CoreError> 
                 .flat_map(i16::to_le_bytes),
         );
     } else {
-        put_descriptor(&mut out, 1, BCF_INT8)?;
+        put_descriptor(out, 1, BCF_INT8)?;
         out.extend(calls.gq.iter().map(|g| g.unwrap_or(0x80)));
     }
-    Ok(out)
+    Ok(())
 }

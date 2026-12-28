@@ -9,7 +9,8 @@ use crate::chunk::contig_chunk_section_id;
 use crate::decode_limit::DecodeBudget;
 use crate::format::{
     CapsuleContigData, CapsuleHeader, CapsuleMode, ContigDirectoryEntry, DIRECTORY_ENTRY_LEN,
-    MetadataSection, WARP_FOOTER_LEN, WARP_HEADER_LEN, WarpCapsuleData, WarpFooter, to_usize,
+    MetadataSection, WARP_FOOTER_LEN, WARP_HEADER_LEN, WarpCapsuleData, WarpFooter, ZSTD_LEVEL,
+    to_usize,
 };
 use crate::group::{DecodedGroup, GroupRecords, decode_group};
 use crate::group_v2_calls::{StoredCall, decode_calls};
@@ -145,6 +146,7 @@ impl<'a> WarpCapsuleReader<'a> {
                 .is_header_bound()
                 .then(|| bytes.get(..WARP_HEADER_LEN))
                 .flatten(),
+            zstd_level: ZSTD_LEVEL,
         };
         let dir_plain = open_directory(ctx, header.is_encrypted(), stored_dir)?;
         let expected_contigs = if header.is_encrypted() && header.contig_count == 0 {
@@ -266,6 +268,7 @@ impl<'a> WarpCapsuleReader<'a> {
             cryptor: self.cryptor,
             raw_sections: self.header.is_raw_sections(),
             bound_header: None,
+            zstd_level: ZSTD_LEVEL,
         };
         let section_id = contig_chunk_section_id(entry.contig, chunk_ord)?;
         let stored = byte_range(self.bytes, entry.offset.0, entry.stored_len.0)?;

@@ -25,7 +25,11 @@ pub(in crate::phase_plane) fn encode_order(
     sites: Vec<KnownSite<'_>>,
     subjects: u32,
 ) -> Result<Vec<u8>, CoreError> {
-    let threads = rayon::current_num_threads();
+    let threads = if rayon::current_thread_index().is_none() {
+        rayon::current_num_threads()
+    } else {
+        1
+    };
     let carriers: u64 = sites.iter().map(|(s, _)| s.carriers.cardinality()).sum();
     let count = usize::try_from(carriers / MIN_SEGMENT).unwrap_or(MAX_SEGMENTS);
     let count = count.min(MAX_SEGMENTS).min(threads);
@@ -64,15 +68,25 @@ fn split(sites: Vec<KnownSite<'_>>, carriers: u64, count: usize) -> Vec<Vec<Know
 
 fn encode_segments(segments: &[Vec<KnownSite<'_>>], subjects: u32) -> Result<Vec<u8>, CoreError> {
     let (_, before_last) = segments.split_last().unwrap_or((&NO_SITES, &[]));
-    let classes = before_last.par_iter().map(|s| classes(s, subjects));
-    let classes: Vec<Vec<u32>> = classes.collect::<Result<_, _>>()?;
+    let in_pool = rayon::current_thread_index().is_some();
+    let classes: Vec<Vec<u32>> = if in_pool {
+        before_last
+            .iter()
+            .map(|s| classes(s, subjects))
+            .collect::<Result<_, _>>()?
+    } else {
+        before_last
+            .par_iter()
+            .map(|s| classes(s, subjects))
+            .collect::<Result<_, _>>()?
+    };
     let mut sorted: Vec<u32> = (0..2 * subjects).collect();
     let mut starts = vec![sorted.clone()];
     for classes in classes {
         sorted = sort_by_class(&sorted, &classes);
         starts.push(sorted.clone());
     }
-    let notes = segments.par_iter().zip(starts).map(|(sites, start)| {
+    let note_seg = |(sites, start): (&Vec<KnownSite<'_>>, Vec<u32>)| {
         let mut order = HaplotypeOrder::new(subjects)?;
         order.start_with(start);
         let mut coder = Coder::Note(Vec::new());
@@ -83,8 +97,20 @@ fn encode_segments(segments: &[Vec<KnownSite<'_>>], subjects: u32) -> Result<Vec
             Coder::Note(notes) => notes,
             _ => Vec::new(),
         })
-    });
-    let notes: Vec<Vec<u8>> = notes.collect::<Result<_, CoreError>>()?;
+    };
+    let notes: Vec<Vec<u8>> = if in_pool {
+        segments
+            .iter()
+            .zip(starts)
+            .map(note_seg)
+            .collect::<Result<_, _>>()?
+    } else {
+        segments
+            .par_iter()
+            .zip(starts)
+            .map(note_seg)
+            .collect::<Result<_, _>>()?
+    };
     let mut contexts = HaplotypeOrder::new(0)?.contexts;
     let mut encoder = Encoder::new();
     for note in notes.iter().flatten() {

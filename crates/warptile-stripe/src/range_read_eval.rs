@@ -138,14 +138,6 @@ fn populate_scratch_from_leaf(
         offset_u16,
         min_band,
     )?;
-    let (_, called) = eval_callability_leaf(
-        cal_slice,
-        leaf.wbsi_subblock,
-        expected_window,
-        offset_u16,
-        CallabilityBand::Band1Low,
-    )?;
-    out.called = Some(called);
     out.scope_mask = Some(scope_mask);
     out.ref_pass_mask = Some(ref_pass);
 
@@ -212,6 +204,50 @@ fn eval_callability_leaf(
         )?;
     }
     Ok((active_out, ref_pass_out))
+}
+
+/// Evaluates the `Band1Low` called mask using the already-decoded `scope_mask` (avoiding a second
+/// active-Roaring deserialization and inheriting any `own_calls.missing` clears).
+fn eval_called_leaf(
+    leaf: &SectionLeafBytes<'_>,
+    offset: u16,
+    scope_mask: &StripeBitset,
+) -> Result<Box<StripeBitset>, CoreError> {
+    let mut called = Box::new(StripeBitset::new());
+    if scope_mask.is_empty() || leaf.wbsi_subblock.is_empty() {
+        return Ok(called);
+    }
+    let cal_rel = to_usize(
+        leaf.subtoc
+            .callability_off
+            .checked_sub(SECTION_SUBTOC_LEN_U32)
+            .ok_or_else(|| CoreError::Codec("invalid WSEC callability_off".to_owned()))?,
+        "callability relative offset",
+    )?;
+    let cal_slice = leaf
+        .header_prefix
+        .get(cal_rel..)
+        .ok_or(CoreError::WireEof {
+            needed: cal_rel + 10,
+            remaining: leaf.header_prefix.len(),
+        })?;
+    let mut cur = WireCursor::new(cal_slice);
+    let _window = read_window(&mut cur)?;
+    if cur.read_u32()? == 0 {
+        return Ok(called);
+    }
+    let version = crate::callability::parse_wbsi_tag(cur.read_array::<4>()?)?;
+    let target_idx = usize::from(offset) / 4096;
+    eval_wbsi_subblock_into(
+        leaf.wbsi_subblock,
+        version,
+        target_idx,
+        offset,
+        CallabilityBand::Band1Low,
+        scope_mask,
+        &mut called,
+    )?;
+    Ok(called)
 }
 
 fn populate_site_leaf(
@@ -295,6 +331,23 @@ fn prepare_leaf_borrowed<'a>(
             count += 1;
         }
     }
+    let any_inferred = scratch
+        .iter()
+        .take(count)
+        .any(|s| s.inferred_het.is_some() || s.inferred_hom.is_some());
+    if any_inferred {
+        let offset_u16 = window_offset_of(ctx.window, ctx.pos_0based)?;
+        for (sec, slot) in sections.iter().zip(scratch.iter_mut().take(count)) {
+            if slot.ref_pass_mask.is_none() {
+                continue;
+            }
+            if ctx.min_band == CallabilityBand::Band1Low {
+                slot.called.clone_from(&slot.ref_pass_mask);
+            } else if let Some(scope_mask) = slot.scope_mask.as_deref() {
+                slot.called = Some(eval_called_leaf(sec, offset_u16, scope_mask)?);
+            }
+        }
+    }
     let (borrowed, b_len) = settle_and_borrow(scratch.get_mut(..count).unwrap_or_default());
     Ok((cohort, borrowed, b_len))
 }
@@ -360,7 +413,208 @@ pub fn eval_locus_from_leaf_bytes(
     let mut scratch: [SparseSectionScratch; 8] = Default::default();
     let (cohort, borrowed, len) = prepare_leaf_borrowed(&ctx, config, sections, &mut scratch)?;
     let slice = borrowed.get(..len).unwrap_or_default();
-    let counts = evaluate_borrowed_counts(config, pos_0based, &cohort, slice);
     let result = evaluate_borrowed_full(config, pos_0based, &cohort, slice, false);
-    Ok((counts, result))
+    Ok((result.counts(), result))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use croaring::Bitmap;
+    use warptile_codec::SpanningDeletionBuilder;
+    use warptile_core::{
+        AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest, LocalSubjectId,
+        ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId, VariantClass, WindowId,
+    };
+
+    use super::*;
+    use crate::callability::{BandInterval, CallabilityPlane};
+    use crate::planes::SitePlane;
+    use crate::range_read::{
+        SECTION_SUBTOC_LEN, plan_locus_leaf_ranges, plan_section_dir_ranges,
+        wstp_dir_required_range,
+    };
+    use crate::section::ModalitySection;
+    use crate::supertile::{LocusQuery, SuperTileBuilder};
+    use crate::supertile_view::SuperTileView;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn slice_range<'a>(wire: &'a [u8], r: &Range<u64>) -> Result<&'a [u8], CoreError> {
+        let s =
+            usize::try_from(r.start).map_err(|_| CoreError::IntegerOverflow { context: "s" })?;
+        let e = usize::try_from(r.end).map_err(|_| CoreError::IntegerOverflow { context: "e" })?;
+        wire.get(s..e)
+            .ok_or_else(|| CoreError::Codec("test range out of bounds".to_owned()))
+    }
+
+    fn eval_wire_via_leaf(
+        wire: &[u8],
+        query: &LocusQuery<'_>,
+        config: &CascadeConfig,
+    ) -> Result<(CascadeCounts, CascadeResult), Box<dyn std::error::Error>> {
+        let view = SuperTileView::open(wire)?;
+        let allele_idx = view.allele_index(&query.allele_uid).ok_or("allele")?;
+        let pos = view.allele_pos(allele_idx).ok_or("pos")?;
+        let mut leaves = Vec::new();
+        for entry in view
+            .section_directory()?
+            .into_iter()
+            .filter(|e| e.stripe == query.stripe)
+        {
+            let sec_off = u64::from(entry.file_offset);
+            let subtoc_end = sec_off + u64::try_from(SECTION_SUBTOC_LEN)?;
+            let subtoc = SectionSubToc::parse(slice_range(wire, &(sec_off..subtoc_end))?)?;
+            let dirs = plan_section_dir_ranges(sec_off, &subtoc);
+            let header_prefix = slice_range(wire, &dirs.header_prefix)?;
+            let mut sites_dir = slice_range(wire, &dirs.sites_dir)?;
+            if let Some(exact) = wstp_dir_required_range(sec_off, &subtoc, sites_dir)? {
+                sites_dir = slice_range(wire, &exact)?;
+            }
+            let tail = slice_range(wire, &dirs.tail)?;
+            let plan = plan_locus_leaf_ranges(
+                sec_off,
+                &subtoc,
+                header_prefix,
+                sites_dir,
+                pos,
+                allele_idx,
+            )?;
+            let wbsi_subblock = match &plan.wbsi_subblock {
+                Some(r) => slice_range(wire, &r.range)?,
+                None => &[],
+            };
+            let site_block = match &plan.site_block {
+                Some(r) => Some((r.kind, slice_range(wire, &r.range)?)),
+                None => None,
+            };
+            leaves.push(SectionLeafBytes {
+                subtoc,
+                header_prefix,
+                wbsi_subblock,
+                site_block,
+                tail,
+            });
+        }
+        let win = view.window();
+        let res = eval_locus_from_leaf_bytes(
+            win,
+            query.stripe,
+            pos,
+            allele_idx,
+            query.min_band,
+            query.active_mask,
+            config,
+            &leaves,
+        )?;
+        let cnt = eval_locus_counts_from_leaf_bytes(
+            win,
+            query.stripe,
+            pos,
+            allele_idx,
+            query.min_band,
+            query.active_mask,
+            config,
+            &leaves,
+        )?;
+        assert_eq!(res.0, cnt);
+        assert_eq!(res.0, res.1.counts());
+        Ok(res)
+    }
+
+    #[test]
+    fn leaf_and_view_match_tile_for_cross_modality_inferred_stars_across_all_bands() -> TestResult {
+        use CallabilityBand::{Band0Uncallable, Band1Low, Band2Medium, Band3HighPass};
+        let win = WindowId {
+            contig: ContigId(1),
+            window_idx: 0,
+        };
+        let site_pos = 200;
+        let uid = AlleleUid {
+            coord_system: CoordSystemDigest([7; 24]),
+            anchor_sort_key: [8; 16],
+            vrs_digest: [9; 24],
+        };
+        let make_cal = |pairs: &[(u16, CallabilityBand)]| -> Result<CallabilityPlane, CoreError> {
+            let active: Bitmap = pairs.iter().map(|&(s, _)| u32::from(s)).collect();
+            let ivs: Vec<BandInterval> = pairs
+                .iter()
+                .map(|&(s, band)| BandInterval {
+                    local: LocalSubjectId(s),
+                    start_0based: site_pos,
+                    end_0based_excl: site_pos + 1,
+                    band,
+                })
+                .collect();
+            CallabilityPlane::build(win, &active, &ivs)
+        };
+        let mut builder = SuperTileBuilder::new(SuperTileId {
+            window: win,
+            stripe_group: 0,
+        });
+        let idx = builder.add_allele(uid, site_pos)?;
+
+        let mut sdp = SpanningDeletionBuilder::new(win);
+        for s in 0..4 {
+            sdp.add_offsets(LocalSubjectId(s), 180, 220, false)?;
+        }
+        let mut wgs = ModalitySection::new(
+            SubjectStripeId(0),
+            ModalitySlot::SrsWgs,
+            make_cal(&[
+                (0, Band3HighPass),
+                (1, Band0Uncallable),
+                (2, Band0Uncallable),
+                (3, Band0Uncallable),
+            ])?,
+        )
+        .with_spanning_deletions(sdp.build()?);
+        let carriers = Bitmap::of(&[0]);
+        wgs.sites.push(SitePlane::new(
+            idx,
+            carriers.clone(),
+            Bitmap::new(),
+            Bitmap::new(),
+            carriers,
+            vec![20],
+        )?);
+        builder.add_section(wgs, &AssayScope::FullGenome)?;
+
+        // WES has empty spanning_deletions, but explicit 0/0 calls for subjects 1 & 2.
+        let wes = ModalitySection::new(
+            SubjectStripeId(0),
+            ModalitySlot::SrsWes,
+            make_cal(&[(1, Band3HighPass), (2, Band1Low)])?,
+        );
+        builder.add_section(wes, &AssayScope::FullGenome)?;
+
+        let tile = builder.build()?;
+        let wire = tile.encode_wire()?;
+        let view = SuperTileView::open(wire.as_slice())?;
+        let cfg = CascadeConfig::autosomal(
+            PrecedenceOrder::default_for_class(VariantClass::Snv),
+            site_pos,
+        );
+        for min_band in [Band0Uncallable, Band1Low, Band2Medium, Band3HighPass] {
+            let q = LocusQuery {
+                stripe: SubjectStripeId(0),
+                allele_uid: uid,
+                min_band,
+                active_mask: None,
+            };
+            let (tile_cnt, tile_full) = (
+                tile.query_locus_counts(&q, &cfg)?,
+                tile.query_locus_an(&q, &cfg)?,
+            );
+            let (leaf_cnt, leaf_full) = eval_wire_via_leaf(&wire, &q, &cfg)?;
+            assert_eq!(tile_cnt, tile_full.counts());
+            assert_eq!(view.query_locus_counts(&q, &cfg)?, tile_cnt);
+            assert_eq!(view.query_locus_an(&q, &cfg)?, tile_full);
+            assert_eq!(leaf_cnt, tile_cnt);
+            assert_eq!(leaf_full, tile_full);
+            assert_eq!(tile_cnt.star_ac, 1);
+        }
+        Ok(())
+    }
 }

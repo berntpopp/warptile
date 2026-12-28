@@ -159,31 +159,42 @@ impl PhasePlane {
         if known.count() != self.first.len() {
             return Err(codec_err("haplotype order of an unknown allele"));
         }
-        let phased_hets = sites.par_iter().map(PhaseSiteRef::coded);
-        let phased_hets: Vec<Bitmap> = phased_hets.collect();
-        let known = sites
-            .par_iter()
-            .zip(&phased_hets)
-            .map(|(site, phased_het)| {
-                let Some(set) = self.first.get(&site.site_key) else {
-                    return Ok((Vec::new(), None));
-                };
-                if site.first.is_some() {
-                    let is_same = site.first == Some(set);
-                    let differ = || codec_err("haplotypes differ from those of the genotypes");
-                    return is_same.then(|| (Vec::new(), None)).ok_or_else(differ);
-                }
-                if !is_subset_plane(set, &site.carriers.andnot(site.hom_alt)) {
-                    return Err(codec_err(format!(
-                        "haplotype order of allele {} covers other subjects than its carriers",
-                        site.site_key
-                    )));
-                }
-                let rest = set.andnot(phased_het);
-                let first = bitmap_to_u16s(&set.and(phased_het))?;
-                Ok((first, Some(rest).filter(|rest| !rest.is_empty())))
-            });
-        let known: Vec<(Vec<u16>, Option<Bitmap>)> = known.collect::<Result<_, _>>()?;
+        let map_known = |(site, phased_het): (&PhaseSiteRef<'_>, &Bitmap)| {
+            let Some(set) = self.first.get(&site.site_key) else {
+                return Ok((Vec::new(), None));
+            };
+            if site.first.is_some() {
+                let is_same = site.first == Some(set);
+                let differ = || codec_err("haplotypes differ from those of the genotypes");
+                return is_same.then(|| (Vec::new(), None)).ok_or_else(differ);
+            }
+            if !is_subset_plane(set, &site.carriers.andnot(site.hom_alt)) {
+                return Err(codec_err(format!(
+                    "haplotype order of allele {} covers other subjects than its carriers",
+                    site.site_key
+                )));
+            }
+            let rest = set.andnot(phased_het);
+            let first = bitmap_to_u16s(&set.and(phased_het))?;
+            Ok((first, Some(rest).filter(|rest| !rest.is_empty())))
+        };
+        let (phased_hets, known) = if rayon::current_thread_index().is_none() {
+            let phased_hets: Vec<Bitmap> = sites.par_iter().map(PhaseSiteRef::coded).collect();
+            let known: Vec<_> = sites
+                .par_iter()
+                .zip(&phased_hets)
+                .map(map_known)
+                .collect::<Result<_, _>>()?;
+            (phased_hets, known)
+        } else {
+            let phased_hets: Vec<Bitmap> = sites.iter().map(PhaseSiteRef::coded).collect();
+            let known: Vec<_> = sites
+                .iter()
+                .zip(&phased_hets)
+                .map(map_known)
+                .collect::<Result<_, _>>()?;
+            (phased_hets, known)
+        };
         // Sites behind the last order bits need not sort the haplotypes.
         let coded = phased_hets.iter().rposition(|set| !set.is_empty());
         let coded = coded.map_or(0, |last| last + 1);

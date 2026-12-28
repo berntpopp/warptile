@@ -246,39 +246,7 @@ impl LocalAlleleProjection {
                     }
                 }
             } else {
-                let local_n = local_globals.len();
-                let local_len = local_n
-                    .checked_mul(local_n.saturating_add(1))
-                    .map(|x| x / 2)
-                    .ok_or_else(|| {
-                        CoreError::InvalidVcf45LocalAllele("LPL length overflow".to_owned())
-                    })?;
-                lpl.resize(local_len, 0);
-                for (b_local, &b_global) in local_globals.iter().enumerate() {
-                    for (a_local, &a_global) in local_globals.iter().enumerate().take(b_local + 1) {
-                        let g_idx = Self::diploid_pl_index(a_global, b_global);
-                        let l_idx = Self::diploid_pl_index(a_local, b_local);
-                        if let (Some(dst), Some(&val)) = (lpl.get_mut(l_idx), pl.get(g_idx)) {
-                            *dst = val;
-                        }
-                    }
-                }
-                for (g_idx, &val) in pl.iter().enumerate() {
-                    if val == 0 {
-                        continue;
-                    }
-                    let (a_g, b_g) = decode_diploid_pl_pair(g_idx);
-                    let in_local = local_globals.binary_search(&a_g).is_ok()
-                        && local_globals.binary_search(&b_g).is_ok();
-                    if !in_local {
-                        let g_u16 = u16::try_from(g_idx).map_err(|_| {
-                            CoreError::InvalidVcf45LocalAllele(
-                                "residual PL global index exceeded u16::MAX".to_owned(),
-                            )
-                        })?;
-                        residual_pl.push((g_u16, val));
-                    }
-                }
+                derive_diploid_pl(&local_globals, pl, &mut lpl, &mut residual_pl)?;
             }
         }
 
@@ -403,14 +371,78 @@ impl LocalAlleleProjection {
     }
 }
 
-fn decode_diploid_pl_pair(g_idx: usize) -> (usize, usize) {
-    let mut b: usize = 0;
-    loop {
-        let base = b.saturating_mul(b.saturating_add(1)) / 2;
-        let next = b.saturating_add(1).saturating_mul(b.saturating_add(2)) / 2;
-        if g_idx < next {
-            return (g_idx.saturating_sub(base), b);
+fn derive_diploid_pl(
+    local_globals: &[usize],
+    pl: &[u16],
+    lpl: &mut Vec<u16>,
+    residual_pl: &mut Vec<(u16, u16)>,
+) -> Result<(), CoreError> {
+    let local_n = local_globals.len();
+    let local_len = local_n
+        .checked_mul(local_n.saturating_add(1))
+        .map(|x| x / 2)
+        .ok_or_else(|| CoreError::InvalidVcf45LocalAllele("LPL length overflow".to_owned()))?;
+    lpl.resize(local_len, 0);
+    for (b_local, &b_global) in local_globals.iter().enumerate() {
+        for (a_local, &a_global) in local_globals.iter().enumerate().take(b_local + 1) {
+            let g_idx = LocalAlleleProjection::diploid_pl_index(a_global, b_global);
+            let l_idx = LocalAlleleProjection::diploid_pl_index(a_local, b_local);
+            if let (Some(dst), Some(&val)) = (lpl.get_mut(l_idx), pl.get(g_idx)) {
+                *dst = val;
+            }
         }
-        b = b.saturating_add(1);
+    }
+    let mut g_idx: usize = 0;
+    'outer: for b_g in 0.. {
+        let b_in_local = local_globals.binary_search(&b_g).is_ok();
+        for a_g in 0..=b_g {
+            let Some(&val) = pl.get(g_idx) else {
+                break 'outer;
+            };
+            if val != 0 && !(b_in_local && local_globals.binary_search(&a_g).is_ok()) {
+                let g_u16 = u16::try_from(g_idx).map_err(|_| {
+                    CoreError::InvalidVcf45LocalAllele(
+                        "residual PL global index exceeded u16::MAX".to_owned(),
+                    )
+                })?;
+                residual_pl.push((g_u16, val));
+            }
+            g_idx = g_idx.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn diploid_pl_projection_roundtrips_multi_allelic_residuals() {
+        let total_alts: u16 = 40;
+        let n = usize::from(total_alts) + 1;
+        let gt = GenotypeCall::diploid(Some(3), Some(27), false);
+        let mut ad = vec![0_u32; n];
+        if let Some(slot) = ad.get_mut(0) {
+            *slot = 5;
+        }
+        if let Some(slot) = ad.get_mut(3) {
+            *slot = 12;
+        }
+        if let Some(slot) = ad.get_mut(27) {
+            *slot = 14;
+        }
+        let pl_len = n * (n + 1) / 2;
+        let pl: Vec<u16> = (0..pl_len)
+            .map(|i| u16::try_from((i * 13 + 7) % 1000).unwrap())
+            .collect();
+        let proj = LocalAlleleProjection::derive_from_global(&gt, &ad, &pl).unwrap();
+        assert_eq!(proj.laa, vec![3, 27]);
+        assert_eq!(proj.lad, vec![5, 12, 14]);
+        let (re_ad, re_pl) = proj.reconstruct_global(total_alts).unwrap();
+        assert_eq!(re_ad, ad);
+        assert_eq!(re_pl, pl);
     }
 }

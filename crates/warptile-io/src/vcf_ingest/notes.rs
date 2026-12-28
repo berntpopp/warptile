@@ -16,6 +16,10 @@ pub struct IngestNotes {
     conflicting_calls: AtomicU64,
     aligned_lines: AtomicU64,
     unaligned_lines: AtomicU64,
+    data_lines: AtomicU64,
+    called_genotypes: AtomicU64,
+    gvcf_non_ref_lines: AtomicU64,
+    uncalled_with_evidence: AtomicU64,
 }
 
 impl IngestNotes {
@@ -43,6 +47,54 @@ impl IngestNotes {
     #[must_use]
     pub fn unaligned_lines(&self) -> u64 {
         self.unaligned_lines.load(Ordering::Relaxed)
+    }
+
+    /// Data lines read from the input file.
+    #[must_use]
+    pub fn data_lines(&self) -> u64 {
+        self.data_lines.load(Ordering::Relaxed)
+    }
+
+    /// Sample genotypes with at least one called allele (not `./.` or `.|.`).
+    #[must_use]
+    pub fn called_genotypes(&self) -> u64 {
+        self.called_genotypes.load(Ordering::Relaxed)
+    }
+
+    /// Data lines whose `ALT` column included a `gVCF` `<NON_REF>` or `<*>` symbolic allele.
+    #[must_use]
+    pub fn gvcf_non_ref_lines(&self) -> u64 {
+        self.gvcf_non_ref_lines.load(Ordering::Relaxed)
+    }
+
+    /// Data lines with zero called genotypes that still carry depth, `GQ`, or `PL`/`LPL` evidence.
+    #[must_use]
+    pub fn uncalled_with_evidence(&self) -> u64 {
+        self.uncalled_with_evidence.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn record_batch(
+        &self,
+        data_lines: u64,
+        called_genotypes: u64,
+        gvcf_non_ref_lines: u64,
+        uncalled_with_evidence: u64,
+    ) {
+        if data_lines > 0 {
+            self.data_lines.fetch_add(data_lines, Ordering::Relaxed);
+        }
+        if called_genotypes > 0 {
+            self.called_genotypes
+                .fetch_add(called_genotypes, Ordering::Relaxed);
+        }
+        if gvcf_non_ref_lines > 0 {
+            self.gvcf_non_ref_lines
+                .fetch_add(gvcf_non_ref_lines, Ordering::Relaxed);
+        }
+        if uncalled_with_evidence > 0 {
+            self.uncalled_with_evidence
+                .fetch_add(uncalled_with_evidence, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn add_aligned(&self) {
@@ -157,20 +209,25 @@ impl RepeatedAlleles {
                 repeats.push(((line, index), earlier));
             }
         }
-        let count: usize = repeats
-            .into_par_iter()
-            .map(|((line, index), earlier)| {
-                let earlier = match earlier {
-                    Earlier::Line((line, index)) => AlleleCall::all(line, index, samples),
-                    Earlier::Calls(calls) => calls,
+        if !repeats.is_empty() {
+            let count_one =
+                |((line, index), earlier): ((&ParsedLine<'_>, u16), Earlier<'_, '_>)| {
+                    let earlier = match earlier {
+                        Earlier::Line((line, index)) => AlleleCall::all(line, index, samples),
+                        Earlier::Calls(calls) => calls,
+                    };
+                    let calls = AlleleCall::all(line, index, samples);
+                    let pairs = calls.iter().zip(&earlier);
+                    pairs.filter(|(a, b)| a.contradicts(**b)).count()
                 };
-                let calls = AlleleCall::all(line, index, samples);
-                let pairs = calls.iter().zip(&earlier);
-                pairs.filter(|(a, b)| a.contradicts(**b)).count()
-            })
-            .sum();
-        let count = u64::try_from(count).unwrap_or(u64::MAX);
-        notes.conflicting_calls.fetch_add(count, Ordering::Relaxed);
+            let count: usize = if repeats.len() < 16 || rayon::current_thread_index().is_some() {
+                repeats.into_iter().map(count_one).sum()
+            } else {
+                repeats.into_par_iter().map(count_one).sum()
+            };
+            let count = u64::try_from(count).unwrap_or(u64::MAX);
+            notes.conflicting_calls.fetch_add(count, Ordering::Relaxed);
+        }
         // Alleles left of the last `POS` cannot come again.
         let Some(last) = lines.last().map(|l| (l.site.contig, l.site.pos_0based)) else {
             return;
@@ -186,5 +243,70 @@ impl RepeatedAlleles {
                 self.open.insert(uid, AlleleCall::all(line, index, samples));
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+
+    use warptile_capsule::HeaderTemplateStore;
+
+    use super::IngestNotes;
+    use crate::contig::ContigRegistry;
+    use crate::vcf_ingest::{VcfIngestOptions, ingest_vcf_str};
+
+    fn ingest_notes(vcf: &str) -> Arc<IngestNotes> {
+        let opts = VcfIngestOptions::default();
+        let mut headers = HeaderTemplateStore::default();
+        let mut contigs = ContigRegistry::new();
+        ingest_vcf_str(vcf, &opts, &mut headers, &mut contigs, None).unwrap();
+        opts.notes
+    }
+
+    #[test]
+    fn batch_notes_count_called_combine_gvcfs_and_empty_vcfs() {
+        let called = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n",
+            "chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT:DP\t0/1:30\t0/0:25\n",
+            "chr1\t200\t.\tC\tT\t.\tPASS\t.\tGT:DP\t./.:.\t1/1:20\n",
+        );
+        let n = ingest_notes(called);
+        assert_eq!(n.data_lines(), 2);
+        assert_eq!(n.called_genotypes(), 3);
+        assert_eq!(n.gvcf_non_ref_lines(), 0);
+        assert_eq!(n.uncalled_with_evidence(), 0);
+
+        let combine_gvcfs = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##ALT=<ID=NON_REF,Description=\"Any non-ref allele\">\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
+            "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n",
+            "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n",
+            "chr1\t100\t.\tA\tG,<NON_REF>\t.\t.\t.\tGT:DP:GQ:PL\t./.:30:99:0,99,990,99,990,990\t./.:25:60:0,60,600,60,600,600\n",
+            "chr1\t200\t.\tC\t<NON_REF>\t.\t.\tEND=250\tGT:DP:GQ:PL\t.|.:20:50:0,50,500\t./.:18:45:0,45,450\n",
+        );
+        let n = ingest_notes(combine_gvcfs);
+        assert_eq!(n.data_lines(), 2);
+        assert_eq!(n.called_genotypes(), 0);
+        assert_eq!(n.gvcf_non_ref_lines(), 2);
+        assert_eq!(n.uncalled_with_evidence(), 2);
+
+        let empty = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        );
+        let n = ingest_notes(empty);
+        assert_eq!(n.data_lines(), 0);
+        assert_eq!(n.called_genotypes(), 0);
+        assert_eq!(n.gvcf_non_ref_lines(), 0);
+        assert_eq!(n.uncalled_with_evidence(), 0);
     }
 }

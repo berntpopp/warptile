@@ -6,12 +6,14 @@ use std::sync::Arc;
 
 use warptile_core::{BlobPackId, CoreError, SubjectStripeId, SuperTileId};
 
-use crate::engine::{WarptileEngine, load_vectors};
+use crate::blob_pack::BlobPackDescriptor;
+use crate::engine::{DATA_PREFIX, WarptileEngine, load_vectors};
 use crate::engine_commit::StagedCommit;
 use crate::manifest::{
     DetachedColumnDescriptor, HeaderTemplateEntry, ManifestSnapshot, SuperTileDescriptor, VectorRef,
 };
-use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalSegmentRef};
+use crate::memwal::{ShardedMemWal, WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalSegmentRef};
+use crate::memwal_segment::{fetch_segments, write_segment};
 use crate::packed::object_of;
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
 
@@ -66,7 +68,7 @@ impl WarptileEngine {
         let mut merged_parts = fresh_parts.clone();
         let mut merged_dirty = DirtyPartitions::default();
 
-        let mut pack_remap: BTreeMap<BlobPackId, BlobPackId> = BTreeMap::new();
+        let mut pack_remap: BTreeMap<BlobPackId, BlobPackDescriptor> = BTreeMap::new();
         let mut next_free_pack = None;
         let base_packs = &self.committed_partitions.blob_packs;
         for desc in cow_parts.blob_packs.changed_since(base_packs) {
@@ -87,7 +89,7 @@ impl WarptileEngine {
                     next_free_pack = Some(new_pid.0.saturating_add(1));
                     fresh_parts.ensure_read()?;
                     let rebound = self.packs.rebind_pack_id(desc, new_pid).await?;
-                    pack_remap.insert(pid, new_pid);
+                    pack_remap.insert(pid, rebound.clone());
                     merged_parts.insert_pack(rebound, &mut merged_dirty);
                 }
             } else {
@@ -103,9 +105,9 @@ impl WarptileEngine {
                 return Err(conflict());
             }
             if let Some(loc) = &mut d.location
-                && let Some(&new_pid) = pack_remap.get(&loc.pack)
+                && let Some(rebound) = pack_remap.get(&loc.pack)
             {
-                loc.pack = new_pid;
+                loc.pack = rebound.pack_id;
             }
             merged_parts.upsert_callset(d, &mut merged_dirty);
         }
@@ -253,15 +255,35 @@ impl WarptileEngine {
             merged.storage_profile = v;
         }
 
+        let base_segs: BTreeSet<&str> = self
+            .committed
+            .wal_segments
+            .iter()
+            .map(|s| s.object_key.as_str())
+            .collect();
         let known_segs: BTreeSet<String> = merged_snap
             .wal_segments
             .iter()
             .map(|s| s.object_key.clone())
             .collect();
+        let mut own_segments = cow.own_segments.clone();
+        let mut replaced_segments = Vec::new();
         for seg in &cow_snap.wal_segments {
-            if !known_segs.contains(&seg.object_key) {
-                merged_snap.wal_segments.push(seg.clone());
+            if known_segs.contains(&seg.object_key) {
+                continue;
             }
+            let seg = if !pack_remap.is_empty() && !base_segs.contains(seg.object_key.as_str()) {
+                self.rebind_staged_segment(
+                    seg,
+                    &pack_remap,
+                    &mut own_segments,
+                    &mut replaced_segments,
+                )
+                .await?
+            } else {
+                seg.clone()
+            };
+            merged_snap.wal_segments.push(seg);
         }
         merged_snap.next_wal_segment = merged_snap.next_wal_segment.max(cow_snap.next_wal_segment);
         merged_snap.last_lsn = merged_snap.last_lsn.max(cow_snap.last_lsn);
@@ -277,8 +299,75 @@ impl WarptileEngine {
             parts: merged_parts,
             dirty: merged_dirty,
             vectors,
-            own_segments: cow.own_segments.clone(),
+            own_segments,
+            pack_remap,
+            replaced_segments,
         })
+    }
+
+    async fn rebind_staged_segment(
+        &self,
+        seg: &WalSegmentRef,
+        pack_remap: &BTreeMap<BlobPackId, BlobPackDescriptor>,
+        own_segments: &mut BTreeSet<String>,
+        replaced_segments: &mut Vec<String>,
+    ) -> Result<WalSegmentRef, CoreError> {
+        let mut loaded = fetch_segments(&self.store, std::slice::from_ref(seg)).await?;
+        let Some(mut entries) = loaded.pop() else {
+            return Ok(seg.clone());
+        };
+        let mut changed = false;
+        for entry in &mut entries {
+            if rebind_wal_record(&mut entry.record, pack_remap) {
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(seg.clone());
+        }
+        let refs: Vec<&WalEntry> = entries.iter().collect();
+        let rewritten = write_segment(&self.store, DATA_PREFIX, seg.segment_id, None, &refs)
+            .await?
+            .ok_or_else(|| CoreError::Codec("rebound WAL segment was empty".to_owned()))?;
+        if own_segments.remove(&seg.object_key) {
+            own_segments.insert(rewritten.object_key.clone());
+        }
+        replaced_segments.push(seg.object_key.clone());
+        Ok(rewritten)
+    }
+}
+
+fn rebind_wal_record(
+    record: &mut WalRecord,
+    remap: &BTreeMap<BlobPackId, BlobPackDescriptor>,
+) -> bool {
+    if let Some((location, _)) = record.capsule_mut()
+        && let Some(rebound) = remap.get(&location.pack)
+    {
+        location.pack = rebound.pack_id;
+        return true;
+    }
+    if let WalRecord::SealPack(desc) = record
+        && let Some(rebound) = remap.get(&desc.pack_id)
+    {
+        *desc = rebound.clone();
+        return true;
+    }
+    false
+}
+
+/// Applies CAS pack rebinding to in-memory `MemWAL` records after a rebased commit succeeds.
+pub(crate) fn rebind_wal_packs(
+    wal: &mut ShardedMemWal,
+    remap: &BTreeMap<BlobPackId, BlobPackDescriptor>,
+) {
+    if remap.is_empty() {
+        return;
+    }
+    for entries in wal.shards.values_mut() {
+        for entry in entries {
+            rebind_wal_record(&mut entry.record, remap);
+        }
     }
 }
 
@@ -420,4 +509,99 @@ pub(crate) fn changed_stripes_between(
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+mod tests {
+    use tempfile::TempDir;
+    use warptile_core::{
+        CallsetId, GlobalSubjectId, LocalSubjectId, ModalitySlot, PartitionKind, SubjectStripeId,
+    };
+
+    use super::*;
+    use crate::engine::{EngineConfig, WarptileEngine};
+    use crate::model::CallsetSubmission;
+
+    fn sub(id: u64, stripe: u32, local: u16) -> CallsetSubmission {
+        let mut s = CallsetSubmission::new(
+            CallsetId(id),
+            GlobalSubjectId::from_stripe_and_local(SubjectStripeId(stripe), LocalSubjectId(local)),
+            ModalitySlot::HiFiWgs,
+            PartitionKind::GermlineDiploid,
+        );
+        s.capsule_bytes = format!("capsule-{id}").into_bytes();
+        s
+    }
+
+    #[tokio::test]
+    async fn rebase_rebinds_staged_wal_segments_and_ram_wal() {
+        let dir = TempDir::new().unwrap();
+        let cfg = EngineConfig {
+            durable_wal: false,
+            ..EngineConfig::default()
+        };
+        let mut a = WarptileEngine::open_local(dir.path(), cfg.clone())
+            .await
+            .unwrap();
+        let mut b = WarptileEngine::open_local(dir.path(), cfg).await.unwrap();
+
+        // Both writers fill pack 0 (64 capsules) and open pack 1 (6 capsules) on disjoint stripes.
+        for i in 0..70_u64 {
+            a.ingest_callset(sub(i, 0, i as u16)).await.unwrap();
+            b.ingest_callset(sub(1000 + i, 1, i as u16)).await.unwrap();
+        }
+        a.flush().await.unwrap();
+        b.flush().await.unwrap();
+
+        // A owns packs 0 and 1; B's packs must be rebound to 2 and 3 in manifest, WAL segments, and RAM.
+        let b_packs: BTreeSet<BlobPackId> = (1000..1070_u64)
+            .map(|id| b.callset(CallsetId(id)).unwrap().location.unwrap().pack)
+            .collect();
+        assert!(!b_packs.contains(&BlobPackId(0)));
+        assert!(!b_packs.contains(&BlobPackId(1)));
+
+        let segs = &b.current_snapshot().wal_segments;
+        let decoded = fetch_segments(&b.store, segs).await.unwrap();
+        let mut checked_reg = 0_usize;
+        let mut checked_seal = 0_usize;
+        for entry in decoded.iter().flatten() {
+            if entry.shard.stripe != SubjectStripeId(1) {
+                continue;
+            }
+            match &entry.record {
+                WalRecord::RegisterCallset(reg) => {
+                    let pack = reg.location.unwrap().pack;
+                    assert!(
+                        b_packs.contains(&pack),
+                        "staged WAL segment still references colliding pack {pack:?}"
+                    );
+                    checked_reg += 1;
+                }
+                WalRecord::SealPack(desc) => {
+                    assert!(
+                        b_packs.contains(&desc.pack_id),
+                        "staged WAL SealPack still references colliding pack {:?}",
+                        desc.pack_id
+                    );
+                    checked_seal += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(checked_reg, 70);
+        assert_eq!(checked_seal, 1);
+
+        // Verify in-memory WAL was rebound too.
+        for entry in b.wal.shards.values().flatten() {
+            if entry.shard.stripe != SubjectStripeId(1) {
+                continue;
+            }
+            if let WalRecord::RegisterCallset(reg) = &entry.record {
+                assert!(b_packs.contains(&reg.location.unwrap().pack));
+            } else if let WalRecord::SealPack(desc) = &entry.record {
+                assert!(b_packs.contains(&desc.pack_id));
+            }
+        }
+    }
 }

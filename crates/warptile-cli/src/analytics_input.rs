@@ -217,6 +217,57 @@ fn named<'a>(
     })
 }
 
+/// Splits `chr:pos:ref:alt`, allowing colons in contig names (e.g. `HLA-A*01:01:100:A:G`) as well
+/// as in symbolic (`<INS:ME:ALU>`) or breakend (`A[chr2:200[`) ALT alleles.
+fn parse_allele_text<'a>(
+    text: &'a str,
+    contigs: &ContigRegistry,
+) -> Result<[&'a str; 4], CoreError> {
+    let colons: Vec<usize> = text.match_indices(':').map(|(idx, _)| idx).collect();
+    if colons.len() < 3 {
+        return Err(CoreError::Codec(format!("{text:?} is not chr:pos:ref:alt")));
+    }
+    let is_chrom =
+        |s: &str| !s.is_empty() && !s.bytes().any(|b| matches!(b, b'<' | b'>' | b'[' | b']'));
+    let is_pos = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u32>().is_ok_and(|pos| pos > 0)
+    };
+    let is_ref = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphabetic() || matches!(b, b'.' | b'*'))
+    };
+    let is_alt = |s: &str| {
+        !s.is_empty() && (!s.contains(':') || s.bytes().any(|b| matches!(b, b'<' | b'[' | b']')))
+    };
+    let mut fallback: Option<[&'a str; 4]> = None;
+    for window in colons.windows(3) {
+        let &[first, second, third] = window else {
+            continue;
+        };
+        let (Some(chrom), Some(pos), Some(reference), Some(alt)) = (
+            text.get(..first),
+            text.get(first.saturating_add(1)..second),
+            text.get(second.saturating_add(1)..third),
+            text.get(third.saturating_add(1)..),
+        ) else {
+            continue;
+        };
+        if is_chrom(chrom) && is_pos(pos) && is_ref(reference) && is_alt(alt) {
+            let parts = [chrom, pos, reference, alt];
+            if contigs.id_of(chrom).is_some() {
+                return Ok(parts);
+            }
+            if fallback.is_none() {
+                fallback = Some(parts);
+            }
+        }
+    }
+    fallback.ok_or_else(|| CoreError::Codec(format!("{text:?} is not chr:pos:ref:alt")))
+}
+
 /// Finds alleles given as `chr:pos:ref:alt`, with their windows. `None` for those that the store does
 /// not have.
 ///
@@ -228,13 +279,7 @@ pub fn listed_alleles(
 ) -> Result<Vec<Option<(WindowId, AlleleUid)>>, CoreError> {
     let mut names = Vec::with_capacity(texts.len());
     for text in texts {
-        // Names of contigs can have a colon.
-        let mut parts = text.rsplitn(4, ':');
-        let [Some(alt), Some(reference), Some(pos), Some(chrom)] = [(); 4].map(|()| parts.next())
-        else {
-            return Err(CoreError::Codec(format!("{text:?} is not chr:pos:ref:alt")));
-        };
-        names.push([chrom, pos, reference, alt]);
+        names.push(parse_allele_text(text, &meta.contigs)?);
     }
     let found = find_named(&names, meta)?;
     let found = found.into_iter().map(|(uid, is_known)| {
@@ -418,4 +463,63 @@ fn parse_finite_f64(raw: &str) -> Result<f64, String> {
         return Err(format!("non-finite value {raw:?}"));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_allele_text_handles_symbolic_breakend_and_colon_contigs() {
+        let mut contigs = ContigRegistry::grch38_default();
+        contigs.register("HLA-A*01:01").unwrap();
+        assert_eq!(
+            parse_allele_text("21:33175125:C:<INS:ME:ALU>", &contigs).unwrap(),
+            ["21", "33175125", "C", "<INS:ME:ALU>"]
+        );
+        assert_eq!(
+            parse_allele_text("chr1:100:A:A[chr2:200[", &contigs).unwrap(),
+            ["chr1", "100", "A", "A[chr2:200["]
+        );
+        assert_eq!(
+            parse_allele_text("chr1:100:A:]chr2:200]A", &contigs).unwrap(),
+            ["chr1", "100", "A", "]chr2:200]A"]
+        );
+        assert_eq!(
+            parse_allele_text("HLA-A*01:01:100:A:G", &contigs).unwrap(),
+            ["HLA-A*01:01", "100", "A", "G"]
+        );
+        assert_eq!(
+            parse_allele_text("HLA-A*01:01:100:A:<INS:ME:ALU>", &contigs).unwrap(),
+            ["HLA-A*01:01", "100", "A", "<INS:ME:ALU>"]
+        );
+        assert_eq!(
+            parse_allele_text("HLA-A*01:01:100:A:A[chr2:200[", &contigs).unwrap(),
+            ["HLA-A*01:01", "100", "A", "A[chr2:200["]
+        );
+        // Unknown contig containing a colon still parses via fallback.
+        let empty = ContigRegistry::grch38_default();
+        assert_eq!(
+            parse_allele_text("HLA-A*01:01:100:A:G", &empty).unwrap(),
+            ["HLA-A*01:01", "100", "A", "G"]
+        );
+        assert_eq!(
+            parse_allele_text("chr1:100:.:G", &contigs).unwrap(),
+            ["chr1", "100", ".", "G"]
+        );
+        assert_eq!(
+            parse_allele_text("chr1:100:*:A", &contigs).unwrap(),
+            ["chr1", "100", "*", "A"]
+        );
+        for bad in [
+            "chr1:100:A",
+            "chr1:0:A:G",
+            "chr1:abc:A:G",
+            "chr1:100:A:",
+            "chr1:100:A:G:T",
+        ] {
+            assert!(parse_allele_text(bad, &contigs).is_err(), "{bad}");
+        }
+    }
 }

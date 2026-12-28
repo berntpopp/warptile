@@ -27,6 +27,7 @@ use crate::record_codec::{
     decode_lossless_fields, decode_payload, encode_lossless_fields, encode_payload, pack_tag,
     payload_snv_code, snv_bases, unpack_tag,
 };
+use crate::shared_tags::SharedTags;
 use crate::uid_cache::{compute_allele_uid_cached, is_canonical_uid_cached};
 use crate::wire_ext::{
     get_bool, get_bytes, get_delta, get_len, get_span_genotype, get_uid, get_varint_u16,
@@ -45,6 +46,8 @@ pub(crate) struct GroupInput<'a> {
     pub witnesses: Vec<&'a SubthresholdWitness>,
     /// Quality of each record as it was stored before, or empty.
     pub packed: Vec<PackedQuality>,
+    /// Tags of each record besides its own, or empty. Only lossless `group v2` stores them.
+    pub shared: Vec<Option<SharedTags<'a>>>,
 }
 
 impl GroupInput<'_> {
@@ -67,6 +70,7 @@ impl GroupInput<'_> {
             spanning: half(&mut self.spanning),
             witnesses: half(&mut self.witnesses),
             packed: half(&mut self.packed),
+            shared: half(&mut self.shared),
         }
     }
 }
@@ -227,6 +231,11 @@ pub(crate) fn encode_group_v1(
     {
         return Err(CoreError::Codec(
             "group v1 cannot store reference-block attributes; write group v2".to_owned(),
+        ));
+    }
+    if !input.shared.is_empty() {
+        return Err(CoreError::Codec(
+            "group v1 cannot store shared tags; write group v2".to_owned(),
         ));
     }
     let mut tables = Tables::default();

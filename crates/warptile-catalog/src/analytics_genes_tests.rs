@@ -211,3 +211,65 @@ fn skat_o_equals_simulated_values() {
     }
     assert_eq!(seen, 30);
 }
+
+#[test]
+fn spanning_deletions_count_as_missing_in_gene_alleles() {
+    let uid = AlleleUid::from_bytes([1; 64]).unwrap();
+    let site = SiteGenotypes {
+        pos: 42,
+        uid: Some(uid),
+        carriers: vec![(0, 1), (1, 1), (2, 2)],
+        missing: vec![3],
+        star: vec![1, 3, 4],
+        haploid: vec![4, 5],
+        ..SiteGenotypes::default()
+    };
+    let allele = GeneAllele::new(&site, |s| Some((s, 2))).unwrap();
+    assert_eq!(allele.carriers, vec![(0, 1), (2, 2)]);
+    assert_eq!(allele.missing, vec![(1, 2), (3, 2), (4, 2)]);
+    assert_eq!(allele.haploid, vec![5]);
+    // If all carriers also carry `*`, the allele has no usable carriers left.
+    let all_star = SiteGenotypes {
+        pos: 42,
+        uid: Some(uid),
+        carriers: vec![(1, 1)],
+        star: vec![1],
+        ..SiteGenotypes::default()
+    };
+    assert!(GeneAllele::new(&all_star, |s| Some((s, 2))).is_none());
+}
+
+#[test]
+fn beta_weights_below_one_do_not_produce_nan() {
+    let cohort = read("quantitative_n300_cov3_sig1");
+    let n = cohort.y.len();
+    let mut alleles = cohort.alleles();
+    // Subject 0 is haploid with 1 copy and all others are diploid with 2 copies: the dosage varies
+    // (1 vs 2) so `marker()` accepts it, yet `copies / number == (2n - 1) / (2n - 1) == 1.0`.
+    // Without skipping `f >= 1.0` before `beta_density`, Beta(0.5, 0.5) yields `inf` -> `NaN`.
+    let mut carriers: Vec<(u32, u8)> = (1..n as u32).map(|s| (s, 2)).collect();
+    carriers.insert(0, (0, 1));
+    alleles.push(GeneAllele {
+        pos_0based: 999,
+        allele_uid: AlleleUid::from_bytes([2; 64]).unwrap(),
+        carriers,
+        missing: Vec::new(),
+        absent: Vec::new(),
+        haploid: vec![0],
+    });
+    let refs: Vec<&GeneAllele> = alleles.iter().collect();
+    let set: Vec<usize> = (0..refs.len()).collect();
+    let options = GeneTestOptions {
+        weights: [0.5, 0.5],
+        skat_o: true,
+        ..GeneTestOptions::default()
+    };
+    let results = cohort
+        .plan(TraitKind::Quantitative)
+        .test_sets(0, &refs, &[set], &options)
+        .0;
+    let r = results[0];
+    for p in [r.p_burden, r.p_skat, r.p_acatv, r.p_skato, r.p] {
+        assert!(p.is_some_and(f64::is_finite), "{r:?}");
+    }
+}

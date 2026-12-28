@@ -24,7 +24,9 @@ use warptile_core::{
 use super::VcfExportOptions;
 use super::alleles::{AlleleArity, AltMap};
 use super::blocks::ref_block_to_record_buf;
-use super::sample::{SampleContext, build_variant_sample, default_format_header_map};
+use super::sample::{
+    SampleContext, build_variant_sample, default_format_header_map, header_for_records,
+};
 use super::source_form::source_form;
 use crate::contig::ContigRegistry;
 use crate::vcf_tags::{
@@ -97,6 +99,8 @@ pub(super) fn build_capsule_record_bufs(
     }
     timeline.sort_by_key(|(contig, pos, ord, _)| (*contig, *pos, *ord));
 
+    let header = header_for_records(header, data);
+    let header = header.as_ref();
     let is_vcf45 = is_vcf45(header);
     let has_sample = !header.sample_names().is_empty();
     let names = HeaderContigNames::new(header, contigs);
@@ -544,19 +548,25 @@ pub(super) fn ensure_header_definitions(header: &mut vcf::Header, records: &[Rec
         }
         for sample in rec.samples().values() {
             for (key, opt_val) in sample.keys().as_ref().iter().zip(sample.values().iter()) {
+                let is_float = matches!(
+                    opt_val,
+                    Some(SampleValue::Float(_) | SampleValue::Array(Array::Float(_)))
+                );
                 let is_integer = matches!(
                     opt_val,
                     Some(SampleValue::Integer(_) | SampleValue::Array(Array::Integer(_)))
                 );
                 if let Some(map) = header.formats_mut().get_mut(key) {
-                    // Known fields are integers, whatever the source calls them, and BCF needs their
-                    // true type.
-                    if is_integer {
+                    if is_float {
+                        *map.type_mut() = FormatType::Float;
+                    } else if is_integer && map.ty() != FormatType::Float {
                         *map.type_mut() = FormatType::Integer;
                     }
                 } else {
-                    let map = default_format_header_map(key, opt_val.as_ref());
-                    header.formats_mut().insert(key.clone(), map);
+                    header.formats_mut().insert(
+                        key.clone(),
+                        default_format_header_map(key, opt_val.as_ref()),
+                    );
                 }
             }
         }

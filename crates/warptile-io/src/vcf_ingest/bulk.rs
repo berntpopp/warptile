@@ -20,6 +20,7 @@ use super::cells::{Cell, Cells, Samples};
 use super::fields::SampleFields;
 use super::format_fields::FormatLayout;
 use super::genotype::{Gt, GtCell, ListedGts};
+use super::notes::IngestNotes;
 use super::own_calls::{COMPLETE, OwnCall};
 use super::record::{EmitMode, SampleSink, apply_site_to_sample, ploidy_override};
 use super::site::{IngestStreamState, SiteContext, StagedLine, precompute_site_alts, stage_line};
@@ -262,8 +263,70 @@ pub(super) fn parse_batch<'a>(
         .repeated
         .check(&parsed, ctx.header.sample_count, &ctx.options.notes);
     let samples = ctx.header.sample_count;
+    record_batch_notes(&parsed, samples, &ctx.options.notes);
     state.open_blocks.note_own_calls(&mut parsed, samples);
     Ok(parsed)
+}
+
+/// Lines without `GT` that carry methylation, heteroplasmy, or per-sample somatic/VAF signals
+/// rather than germline genotype calls.
+fn is_non_gt_signal_line(line: &ParsedLine<'_>) -> bool {
+    line.format.gt.is_none()
+        && (line.format.has_special_flags
+            || line.site.info_m5mc.is_some()
+            || line.site.info_m5hmc.is_some()
+            || (line.site.is_mito && line.format.has_reads()))
+}
+
+fn record_batch_notes(parsed: &[ParsedLine<'_>], expected_samples: usize, notes: &IngestNotes) {
+    let mut data_lines = 0_u64;
+    let mut called_genotypes = 0_u64;
+    let mut gvcf_non_ref_lines = 0_u64;
+    let mut uncalled_with_evidence = 0_u64;
+    for line in parsed {
+        if !line.is_germline() || is_non_gt_signal_line(line) {
+            continue;
+        }
+        data_lines = data_lines.saturating_add(1);
+        if line.site.gvcf_non_ref.is_some() {
+            gvcf_non_ref_lines = gvcf_non_ref_lines.saturating_add(1);
+        }
+        let called = match &line.samples.cells {
+            Cells::Listed(list) => {
+                let missing = list.cells.iter().filter(|c| c.gt.is_no_call()).count();
+                expected_samples.saturating_sub(missing)
+            }
+            Cells::All(cells) => cells
+                .iter()
+                .enumerate()
+                .filter(|(i, cell)| {
+                    if cell.gt.is_long() {
+                        line.called_copies(*i).is_some_and(|n| n > 0)
+                    } else {
+                        !cell.gt.is_no_call()
+                    }
+                })
+                .count(),
+        };
+        called_genotypes =
+            called_genotypes.saturating_add(u64::try_from(called).unwrap_or(u64::MAX));
+        if called == 0 {
+            let has_evidence = line.format.has_likelihoods()
+                || matches!(
+                    &line.samples.cells,
+                    Cells::All(cells) if cells.iter().copied().any(Cell::has_quality_or_depth)
+                );
+            if has_evidence {
+                uncalled_with_evidence = uncalled_with_evidence.saturating_add(1);
+            }
+        }
+    }
+    notes.record_batch(
+        data_lines,
+        called_genotypes,
+        gvcf_non_ref_lines,
+        uncalled_with_evidence,
+    );
 }
 
 fn finish_line<'a>(
@@ -551,3 +614,35 @@ fn process_full_sample(
 #[cfg(test)]
 #[path = "bulk_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod batch_notes_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use warptile_capsule::HeaderTemplateStore;
+
+    use crate::contig::ContigRegistry;
+    use crate::vcf_ingest::{VcfIngestOptions, ingest_vcf_str};
+
+    #[test]
+    fn somatic_and_non_gt_signal_lines_do_not_increment_germline_data_lines() {
+        let vcf = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##INFO=<ID=SOMATIC,Number=0,Type=Flag,Description=\"Somatic\">\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
+            "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n",
+            "##FORMAT=<ID=M5mC,Number=1,Type=Integer,Description=\"5mC\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNORMAL\tTUMOR\n",
+            "chr1\t100\t.\tA\tG\t.\tPASS\tSOMATIC\tGT:DP\t./.:40\t./.:60\n",
+            "chr1\t200\t.\tC\tT\t.\tPASS\t.\tM5mC:DP\t180:30\t200:35\n",
+            "chrM\t300\t.\tG\tA\t.\tPASS\t.\tDP:AD\t100:90,10\t100:80,20\n",
+        );
+        let opts = VcfIngestOptions::default();
+        let (mut headers, mut contigs) = (HeaderTemplateStore::new(), ContigRegistry::new());
+        ingest_vcf_str(vcf, &opts, &mut headers, &mut contigs, None).unwrap();
+        assert_eq!(opts.notes.data_lines(), 0);
+        assert_eq!(opts.notes.called_genotypes(), 0);
+        assert_eq!(opts.notes.uncalled_with_evidence(), 0);
+    }
+}

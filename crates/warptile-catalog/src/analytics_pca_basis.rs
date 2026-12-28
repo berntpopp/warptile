@@ -1,17 +1,13 @@
-//! The largest eigenvalues and their vectors of a symmetric matrix that is only known by its products.
+//! Leading eigenvalues and eigenvectors of a symmetric matrix via block Lanczos with full
+//! orthogonalisation and thick restarts (Musco and Musco 2015; Wu and Simon 2000).
 //!
-//! A random block of vectors is multiplied by the matrix again and again, and all products span the
-//! space in which eigenvectors are looked for: a block Krylov method (Musco and Musco 2015) in the form
-//! of a block Lanczos iteration with full orthogonalisation. If the space has too many dimensions, it
-//! is replaced by its best vectors (thick restart, Wu and Simon 2000).
-//!
-//! All sums are made in parts whose borders depend only on the number of people, so that the result
-//! is the same for any number of threads.
+//! Sums are partitioned deterministically by subject count so results are thread-count invariant.
 
 use rayon::prelude::*;
 use warptile_core::CoreError;
 
 use crate::analytics::usize_to_f64;
+use crate::analytics_blocks::vectorised;
 use crate::analytics_dense::single;
 use crate::analytics_subset_sums::{COLUMNS, Row};
 
@@ -27,7 +23,7 @@ const SEED: u64 = 0x5741_5250_5043_4131;
 
 /// People in a part, a multiple of 64.
 pub(crate) fn people_per_part(people: usize) -> usize {
-    people.div_ceil(PARTS).max(1_024).next_multiple_of(64)
+    people.div_ceil(PARTS).max(256).next_multiple_of(64)
 }
 
 /// What to look for.
@@ -76,24 +72,24 @@ fn over_parts<T: Send>(
     parts: impl IndexedParallelIterator<Item = Vec<T>>,
     add: impl Fn(&mut T, T),
 ) -> Vec<T> {
-    // The parts are few and small.
     let parts: Vec<Vec<T>> = parts.collect();
-    let mut parts = parts.into_iter();
-    let mut out = parts.next().unwrap_or_default();
-    for part in parts {
-        for (to, more) in out.iter_mut().zip(part) {
-            add(to, more);
-        }
-    }
-    out
+    parts
+        .into_iter()
+        .reduce(|mut out, part| {
+            for (to, more) in out.iter_mut().zip(part) {
+                add(to, more);
+            }
+            out
+        })
+        .unwrap_or_default()
 }
 
 fn add_wide(to: &mut Wide, more: Wide) {
-    for (to, more) in to.iter_mut().zip(more) {
-        *to += more;
-    }
+    to.iter_mut().zip(more).for_each(|(a, b)| *a += b);
 }
 
+#[allow(clippy::inline_always, reason = "part of the vectorised caller")]
+#[inline(always)]
 fn add_times(to: &mut Wide, factor: f64, row: &Wide) {
     for (to, x) in to.iter_mut().zip(row) {
         *to += factor * x;
@@ -101,23 +97,23 @@ fn add_times(to: &mut Wide, factor: f64, row: &Wide) {
 }
 
 impl Basis {
-    fn rows(&self, people: usize) -> impl IndexedParallelIterator<Item = &[f32]> {
-        let size = people_per_part(people).saturating_mul(self.most);
-        self.values.par_chunks(size)
-    }
-
     /// Products of all vectors with those of `block`.
     fn onto(&self, block: &[Wide]) -> Vec<Wide> {
         let size = people_per_part(block.len());
-        let parts = self.rows(block.len()).zip(block.par_chunks(size));
-        let parts = parts.map(|(rows, block)| {
-            let mut sums = vec![[0.0; COLUMNS]; self.used];
-            for (row, wide) in rows.chunks_exact(self.most).zip(block) {
-                for (sum, x) in sums.iter_mut().zip(row) {
-                    add_times(sum, f64::from(*x), wide);
-                }
-            }
-            sums
+        let rows = self.values.par_chunks(size.saturating_mul(self.most));
+        let parts = rows.zip(block.par_chunks(size)).map(|(rows, block)| {
+            vectorised(
+                #[inline(always)]
+                || {
+                    let mut sums = vec![[0.0; COLUMNS]; self.used];
+                    for (row, wide) in rows.chunks_exact(self.most).zip(block) {
+                        for (sum, x) in sums.iter_mut().zip(row) {
+                            add_times(sum, f64::from(*x), wide);
+                        }
+                    }
+                    sums
+                },
+            )
         });
         over_parts(parts, add_wide)
     }
@@ -126,14 +122,20 @@ impl Basis {
     fn remove_from(&self, block: &mut [Wide]) -> Vec<Wide> {
         let along = self.onto(block);
         let size = people_per_part(block.len());
-        let parts = self.rows(block.len()).zip(block.par_chunks_mut(size));
-        parts.for_each(|(rows, block)| {
-            for (row, wide) in rows.chunks_exact(self.most).zip(block) {
-                for (along, x) in along.iter().zip(row) {
-                    add_times(wide, -f64::from(*x), along);
-                }
-            }
-        });
+        let rows = self.values.par_chunks(size.saturating_mul(self.most));
+        rows.zip(block.par_chunks_mut(size))
+            .for_each(|(rows, block)| {
+                vectorised(
+                    #[inline(always)]
+                    || {
+                        for (row, wide) in rows.chunks_exact(self.most).zip(block) {
+                            for (along, x) in along.iter().zip(row) {
+                                add_times(wide, -f64::from(*x), along);
+                            }
+                        }
+                    },
+                );
+            });
         along
     }
 
@@ -142,36 +144,35 @@ impl Basis {
         let used = self.used;
         let rows = self.values.par_chunks_exact_mut(self.most);
         rows.zip(block).with_min_len(1_024).for_each(|(row, wide)| {
-            for (to, x) in row.iter_mut().skip(used).zip(wide) {
-                *to = single(*x);
-            }
+            row.iter_mut()
+                .skip(used)
+                .zip(wide)
+                .for_each(|(to, x)| *to = single(*x));
         });
         self.used = self.used.saturating_add(COLUMNS);
-    }
-
-    /// Combinations of the vectors with the first `count` of `weights`, for a person.
-    fn combine<'a>(
-        &self,
-        row: &'a [f32],
-        weights: &'a [Vec<f64>],
-        count: usize,
-    ) -> impl Iterator<Item = f64> + 'a {
-        let used = self.used;
-        weights.iter().take(count).map(move |weights| {
-            let products = weights.iter().zip(row.iter().take(used));
-            products.map(|(w, x)| w * f64::from(*x)).sum()
-        })
     }
 
     /// Replaces the vectors by combinations of them.
     fn replace(&mut self, weights: &[Vec<f64>], count: usize) {
         let mut values = std::mem::take(&mut self.values);
-        let rows = values.par_chunks_exact_mut(self.most).with_min_len(256);
-        rows.for_each(|row| {
-            let new: Vec<f64> = self.combine(row, weights, count).collect();
-            for (to, x) in row.iter_mut().zip(new) {
-                *to = single(x);
-            }
+        let (used, most) = (self.used, self.most);
+        let chunks = values.par_chunks_mut(most.saturating_mul(256).max(1));
+        chunks.for_each(|rows| {
+            vectorised(
+                #[inline(always)]
+                || {
+                    let mut new = vec![0.0_f64; count];
+                    for row in rows.chunks_exact_mut(most) {
+                        for (dst, w) in new.iter_mut().zip(weights.iter().take(count)) {
+                            let pairs = w.iter().zip(row.iter().take(used));
+                            *dst = pairs.map(|(a, b)| a * f64::from(*b)).sum();
+                        }
+                        for (to, &x) in row.iter_mut().zip(&new) {
+                            *to = single(x);
+                        }
+                    }
+                },
+            );
         });
         self.values = values;
         self.used = count;
@@ -184,13 +185,18 @@ impl Basis {
 fn orthogonalise(block: &mut [Wide], least: f64) -> [Wide; COLUMNS] {
     let size = people_per_part(block.len());
     let parts = block.par_chunks(size).map(|block| {
-        let mut sums = vec![[0.0; COLUMNS]; COLUMNS];
-        for row in block {
-            for (sum, x) in sums.iter_mut().zip(row) {
-                add_times(sum, *x, row);
-            }
-        }
-        sums
+        vectorised(
+            #[inline(always)]
+            || {
+                let mut sums = vec![[0.0; COLUMNS]; COLUMNS];
+                for row in block {
+                    for (sum, x) in sums.iter_mut().zip(row) {
+                        add_times(sum, *x, row);
+                    }
+                }
+                sums
+            },
+        )
     });
     // The upper rows of the Cholesky factor of the products.
     let mut left = over_parts(parts, add_wide);
@@ -207,18 +213,25 @@ fn orthogonalise(block: &mut [Wide], least: f64) -> [Wide; COLUMNS] {
             }
         }
     }
-    block.par_iter_mut().with_min_len(1_024).for_each(|values| {
-        for (nth, row) in factor.iter().enumerate() {
-            let pivot = row.get(nth).copied().unwrap_or(0.0);
-            let Some(x) = values.get_mut(nth) else {
-                return;
-            };
-            *x = if pivot > 0.0 { *x / pivot } else { 0.0 };
-            let x = *x;
-            for (to, r) in values.iter_mut().zip(row).skip(nth.saturating_add(1)) {
-                *to -= x * r;
-            }
-        }
+    block.par_chunks_mut(size).for_each(|chunk| {
+        vectorised(
+            #[inline(always)]
+            || {
+                for values in chunk {
+                    for (nth, row) in factor.iter().enumerate() {
+                        let pivot = row.get(nth).copied().unwrap_or(0.0);
+                        let Some(x) = values.get_mut(nth) else {
+                            break;
+                        };
+                        *x = if pivot > 0.0 { *x / pivot } else { 0.0 };
+                        let x = *x;
+                        for (to, r) in values.iter_mut().zip(row).skip(nth + 1) {
+                            *to -= x * r;
+                        }
+                    }
+                }
+            },
+        );
     });
     factor
 }
@@ -246,10 +259,7 @@ pub(crate) fn leading(
     search: Search,
     mut multiply: impl FnMut(&[Row]) -> Result<Vec<Wide>, CoreError>,
 ) -> Result<Leading, CoreError> {
-    let Search {
-        people, components, ..
-    } = search;
-    let most = search.dimensions();
+    let (people, components, most) = (search.people, search.components, search.dimensions());
     let mut basis = Basis {
         most,
         used: 0,
@@ -275,19 +285,23 @@ pub(crate) fn leading(
         basis.remove_from(&mut block);
         let second = orthogonalise(&mut block, 0.25);
         // What the product of an eigenvector has outside of the space, in terms of the next block.
-        let outside = |weights: &[f64]| {
-            let own = weights.iter().skip(weights.len().saturating_sub(COLUMNS));
-            let own: Vec<f64> = own.copied().collect();
-            let times = |r: &[Wide; COLUMNS], x: &[f64]| -> Vec<f64> {
-                let row = |r: &Wide| r.iter().zip(x).map(|(a, b)| a * b).sum();
-                r.iter().map(row).collect()
-            };
-            let left = times(&second, &times(&first, &own));
+        let mul = |r: &[Wide; COLUMNS], x: &[f64]| -> Vec<f64> {
+            r.iter()
+                .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+                .collect()
+        };
+        let outside = |w: &[f64]| {
+            let own: Vec<f64> = w
+                .iter()
+                .skip(w.len().saturating_sub(COLUMNS))
+                .copied()
+                .collect();
+            let left = mul(&second, &mul(&first, &own));
             left.iter().map(|x| x * x).sum::<f64>().sqrt()
         };
         let found = values.iter().zip(&weights).take(components);
         worst = found
-            .map(|(value, weights)| outside(weights) / value.max(largest * NOISE))
+            .map(|(v, w)| outside(w) / v.max(largest * NOISE))
             .fold(0.0, f64::max);
         if values.len() >= components && worst <= search.tolerance {
             let above = values.iter().filter(|v| **v > largest * NOISE).count();
@@ -296,10 +310,21 @@ pub(crate) fn leading(
                     "the genotypes of these {people} people have only {above} components"
                 )));
             }
-            let rows = basis.values.par_chunks_exact(most);
-            let vectors = rows.flat_map_iter(|row| basis.combine(row, &weights, components));
+            let used = basis.used;
+            let vectors = basis
+                .values
+                .par_chunks_exact(most)
+                .flat_map_iter(|r| {
+                    weights.iter().take(components).map(move |w| {
+                        w.iter()
+                            .zip(r.iter().take(used))
+                            .map(|(a, b)| a * f64::from(*b))
+                            .sum()
+                    })
+                })
+                .collect();
             return Ok(Leading {
-                vectors: vectors.collect(),
+                vectors,
                 values: values.into_iter().take(components).collect(),
                 products,
                 residual: worst,
@@ -308,10 +333,10 @@ pub(crate) fn leading(
         if basis.used.saturating_add(COLUMNS) > most {
             let kept = search.kept();
             basis.replace(&weights, kept);
-            inner = (0..kept).map(|i| vec![0.0; i.saturating_add(1)]).collect();
-            for (row, value) in inner.iter_mut().zip(&values) {
+            inner = (0..kept).map(|i| vec![0.0; i + 1]).collect();
+            for (row, &val) in inner.iter_mut().zip(&values) {
                 if let Some(x) = row.last_mut() {
-                    *x = *value;
+                    *x = val;
                 }
             }
         }
@@ -335,76 +360,176 @@ fn extend(inner: &mut Vec<Vec<f64>>, along: &[Wide]) {
     }
 }
 
-/// Eigenvalues in descending order, and their vectors, of a symmetric matrix given by its lower rows,
-/// by Jacobi's rotations.
-fn eigen(lower: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let width = lower.len();
-    let mut rows = lower;
-    for i in 0..width {
-        let more: Vec<f64> = rows
-            .iter()
-            .skip(i.saturating_add(1))
-            .filter_map(|row| row.get(i).copied())
-            .collect();
-        if let Some(row) = rows.get_mut(i) {
-            row.extend(more);
-        }
+#[inline]
+fn at_slice(buf: &[f64], idx: usize) -> f64 {
+    buf.get(idx).copied().unwrap_or(0.0)
+}
+
+#[inline]
+fn set_slice(buf: &mut [f64], idx: usize, val: f64) {
+    if let Some(slot) = buf.get_mut(idx) {
+        *slot = val;
     }
-    let unit = |i: usize| (0..width).map(move |j| if i == j { 1.0 } else { 0.0 });
-    let mut vectors: Vec<Vec<f64>> = (0..width).map(|i| unit(i).collect()).collect();
-    let at = |rows: &[Vec<f64>], i: usize, j: usize| {
-        let value = rows.get(i).and_then(|row| row.get(j));
-        value.copied().unwrap_or(0.0)
-    };
-    let all: f64 = rows.iter().flatten().map(|x| x * x).sum();
-    for _ in 0..60 {
-        let diagonal: f64 = (0..width).map(|i| at(&rows, i, i).powi(2)).sum();
-        if all - diagonal <= 0.0 || off_diagonal(&rows) <= all * 1e-30 {
-            break;
+}
+
+/// Householder tridiagonalisation (`tred2`) of a symmetric matrix in the lower triangle of flat
+/// row-major `mat` (`width x width`). Returns `(diag, subdiag)` and overwrites `mat` with `Q`.
+fn tridiagonalise(mat: &mut [f64], width: usize) -> (Vec<f64>, Vec<f64>) {
+    let at2 = |m: &[f64], r: usize, c: usize| at_slice(m, r * width + c);
+    let set2 = |m: &mut [f64], r: usize, c: usize, v: f64| set_slice(m, r * width + c, v);
+    let (mut diag, mut sub) = (vec![0.0_f64; width], vec![0.0_f64; width]);
+    for row in (1..width).rev() {
+        let (prev, off) = (row - 1, row * width);
+        let slice = mat.get(off..off + row).unwrap_or_default();
+        let scale: f64 = if prev > 0 {
+            slice.iter().map(|x| x.abs()).sum()
+        } else {
+            0.0
+        };
+        if scale == 0.0 {
+            set_slice(&mut sub, row, at2(mat, row, prev));
+            continue;
         }
-        for p in 0..width {
-            for q in p.saturating_add(1)..width {
-                let off = at(&rows, p, q);
-                if off * off <= all * 1e-34 {
-                    continue;
-                }
-                let ratio = (at(&rows, q, q) - at(&rows, p, p)) / (2.0 * off);
-                let tangent = 1.0_f64.copysign(ratio) / (ratio.abs() + ratio.hypot(1.0));
-                let cosine = 1.0 / tangent.hypot(1.0);
-                let sine = tangent * cosine;
-                rotate(&mut rows, (p, q), cosine, sine);
-                for row in &mut rows {
-                    if let Ok([a, b]) = row.get_disjoint_mut([p, q]) {
-                        (*a, *b) = (cosine * *a - sine * *b, sine * *a + cosine * *b);
-                    }
-                }
-                rotate(&mut vectors, (p, q), cosine, sine);
+        let mut norm_sq = 0.0_f64;
+        for val in mat.get_mut(off..off + row).unwrap_or_default() {
+            *val /= scale;
+            norm_sq += *val * *val;
+        }
+        let head = at2(mat, row, prev);
+        let signed = -norm_sq.sqrt().copysign(head);
+        set_slice(&mut sub, row, scale * signed);
+        norm_sq -= head * signed;
+        set2(mat, row, prev, head - signed);
+        let mut dot_sum = 0.0_f64;
+        for col in 0..=prev {
+            let u = at2(mat, row, col);
+            set2(mat, col, row, u / norm_sq);
+            let sym = |k: usize| at2(mat, col.max(k), col.min(k)) * at2(mat, row, k);
+            let p_val = (0..=prev).map(sym).sum::<f64>() / norm_sq;
+            set_slice(&mut sub, col, p_val);
+            dot_sum += p_val * u;
+        }
+        let half = dot_sum / (2.0 * norm_sq);
+        for col in 0..=prev {
+            let u = at2(mat, row, col);
+            let q = at_slice(&sub, col) - half * u;
+            set_slice(&mut sub, col, q);
+            for k in 0..=col {
+                let v = at2(mat, col, k) - u * at_slice(&sub, k) - q * at2(mat, row, k);
+                set2(mat, col, k, v);
             }
         }
+        set_slice(&mut diag, row, norm_sq);
     }
-    let values = (0..width).map(|i| at(&rows, i, i));
-    let mut found: Vec<(f64, Vec<f64>)> = values.zip(vectors).collect();
-    found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    found.into_iter().unzip()
-}
-
-/// Sum of the squares beside the diagonal.
-fn off_diagonal(rows: &[Vec<f64>]) -> f64 {
-    let rows = rows.iter().enumerate();
-    let of_row = rows.map(|(i, row)| {
-        let others = row.iter().enumerate().filter(|(j, _)| *j != i);
-        others.map(|(_, x)| x * x).sum::<f64>()
-    });
-    of_row.sum()
-}
-
-/// Turns two rows into each other.
-fn rotate(rows: &mut [Vec<f64>], (p, q): (usize, usize), cosine: f64, sine: f64) {
-    if let Ok([first, second]) = rows.get_disjoint_mut([p, q]) {
-        for (a, b) in first.iter_mut().zip(second) {
-            (*a, *b) = (cosine * *a - sine * *b, sine * *a + cosine * *b);
+    for row in 0..width {
+        if at_slice(&diag, row) != 0.0 {
+            for col in 0..row {
+                let proj: f64 = (0..row).map(|k| at2(mat, row, k) * at2(mat, k, col)).sum();
+                for k in 0..row {
+                    set2(mat, k, col, at2(mat, k, col) - proj * at2(mat, k, row));
+                }
+            }
+        }
+        set_slice(&mut diag, row, at2(mat, row, row));
+        set2(mat, row, row, 1.0);
+        for col in 0..row {
+            set2(mat, row, col, 0.0);
+            set2(mat, col, row, 0.0);
         }
     }
+    (diag, sub)
+}
+
+/// Implicit QL iteration with Wilkinson shift (`tql2`) on tridiagonal `(diag, sub)`.
+/// `qt` stores `Q'` row-major so each eigenvector is a contiguous row of length `width`.
+fn implicit_ql(diag: &mut [f64], sub: &mut [f64], qt: &mut [f64], width: usize) {
+    sub.copy_within(1.., 0);
+    set_slice(sub, width - 1, 0.0);
+    let (mut shift_acc, mut norm_est) = (0.0_f64, 0.0_f64);
+    for low in 0..width {
+        norm_est = norm_est.max(at_slice(diag, low).abs() + at_slice(sub, low).abs());
+        let mut high = low;
+        while high + 1 < width && at_slice(sub, high).abs() > f64::EPSILON * norm_est {
+            high += 1;
+        }
+        if high > low {
+            for _ in 0..60 {
+                let (lead, sub_low) = (at_slice(diag, low), at_slice(sub, low));
+                let mut pivot = (at_slice(diag, low + 1) - lead) / (2.0 * sub_low);
+                let denom = pivot + pivot.hypot(1.0).copysign(pivot);
+                let diag_next = sub_low * denom;
+                set_slice(diag, low, sub_low / denom);
+                set_slice(diag, low + 1, diag_next);
+                let step = lead - at_slice(diag, low);
+                diag.iter_mut().skip(low + 2).for_each(|v| *v -= step);
+                shift_acc += step;
+                let sub_next = at_slice(sub, low + 1);
+                pivot = at_slice(diag, high);
+                let (mut cos, mut prev_cos, mut older_cos) = (1.0_f64, 1.0_f64, 1.0_f64);
+                let (mut sin, mut prev_sin) = (0.0_f64, 0.0_f64);
+                for idx in (low..high).rev() {
+                    (older_cos, prev_cos, prev_sin) = (prev_cos, cos, sin);
+                    let off = at_slice(sub, idx);
+                    let (s_off, s_piv, hyp) = (cos * off, cos * pivot, pivot.hypot(off));
+                    set_slice(sub, idx + 1, sin * hyp);
+                    (sin, cos) = (off / hyp, pivot / hyp);
+                    let d_idx = at_slice(diag, idx);
+                    pivot = cos * d_idx - sin * s_off;
+                    set_slice(diag, idx + 1, s_piv + sin * (cos * s_off + sin * d_idx));
+                    let (head, tail) = qt.split_at_mut((idx + 1) * width);
+                    let pair = (head.get_mut(idx * width..), tail.get_mut(..width));
+                    if let (Some(a), Some(b)) = pair {
+                        for (va, vb) in a.iter_mut().zip(b.iter_mut()) {
+                            (*va, *vb) = (cos * *va - sin * *vb, sin * *va + cos * *vb);
+                        }
+                    }
+                }
+                let num = -sin * prev_sin * older_cos * sub_next * at_slice(sub, low);
+                pivot = if diag_next == 0.0 {
+                    0.0
+                } else {
+                    num / diag_next
+                };
+                set_slice(sub, low, sin * pivot);
+                set_slice(diag, low, cos * pivot);
+                if at_slice(sub, low).abs() <= f64::EPSILON * norm_est {
+                    break;
+                }
+            }
+        }
+        set_slice(diag, low, at_slice(diag, low) + shift_acc);
+        set_slice(sub, low, 0.0);
+    }
+}
+
+/// Eigenvalues in descending order, and their unit orthogonal eigenvectors, of a symmetric matrix
+/// given by its lower rows, by Householder tridiagonalisation and implicit QL with Wilkinson shift.
+fn eigen(lower: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let width = lower.len();
+    if width <= 1 {
+        let val = lower.into_iter().next().and_then(|r| r.into_iter().next());
+        return val.map_or((Vec::new(), Vec::new()), |v| (vec![v], vec![vec![1.0]]));
+    }
+    let mut mat = vec![0.0_f64; width.saturating_mul(width)];
+    for (row, src) in lower.into_iter().enumerate() {
+        let take = src.len().min(row + 1).min(width);
+        let dst = mat.get_mut(row * width..row * width + take);
+        if let (Some(dst), Some(src)) = (dst, src.get(..take)) {
+            dst.copy_from_slice(src);
+        }
+    }
+    let (mut diag, mut sub) = tridiagonalise(&mut mat, width);
+    let mut qt = vec![0.0_f64; width.saturating_mul(width)];
+    for r in 0..width {
+        for c in 0..width {
+            set_slice(&mut qt, c * width + r, at_slice(&mat, r * width + c));
+        }
+    }
+    implicit_ql(&mut diag, &mut sub, &mut qt, width);
+    let vecs = qt.chunks_exact(width).map(<[f64]>::to_vec);
+    let mut found: Vec<_> = diag.into_iter().zip(vecs).collect();
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    found.into_iter().unzip()
 }
 
 #[cfg(test)]
@@ -415,21 +540,28 @@ mod tests {
     /// `A = Q D Q'` with `Q = I - 2 v v'`, whose eigenvectors are the columns of `Q`.
     fn known(size: usize, value: impl Fn(usize) -> f64) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
         let v: Vec<f64> = (0..size).map(|i| (usize_to_f64(i) * 1.7).sin()).collect();
-        let square: f64 = v.iter().map(|x| x * x).sum();
-        let q = |i: usize, j: usize| f64::from(u8::from(i == j)) - 2.0 * v[i] * v[j] / square;
-        let rows = (0..size).map(|i| (0..size).map(|j| q(i, j)).collect::<Vec<f64>>());
-        let q: Vec<Vec<f64>> = rows.collect();
-        let entry = |i: usize, j: usize| (0..size).map(|l| q[i][l] * value(l) * q[j][l]).sum();
-        let a = (0..size).map(|i| (0..size).map(|j| entry(i, j)).collect());
-        (a.collect(), q)
+        let sq: f64 = v.iter().map(|x| x * x).sum();
+        let q: Vec<Vec<f64>> = (0..size)
+            .map(|i| {
+                let d = |j: usize| f64::from(u8::from(i == j)) - 2.0 * v[i] * v[j] / sq;
+                (0..size).map(d).collect()
+            })
+            .collect();
+        let a = (0..size)
+            .map(|i| {
+                let e = |j: usize| (0..size).map(|l| q[i][l] * value(l) * q[j][l]).sum();
+                (0..size).map(e).collect()
+            })
+            .collect();
+        (a, q)
     }
 
     fn times(a: &[Vec<f64>], block: &[Row]) -> Vec<Wide> {
-        let row = |row: &Vec<f64>| {
+        let row = |r: &Vec<f64>| {
             let mut out = [0.0; COLUMNS];
-            for (x, b) in row.iter().zip(block) {
-                add_times(&mut out, *x, &b.map(f64::from));
-            }
+            r.iter()
+                .zip(block)
+                .for_each(|(x, b)| add_times(&mut out, *x, &b.map(f64::from)));
             out
         };
         a.iter().map(row).collect()
@@ -437,12 +569,14 @@ mod tests {
 
     #[test]
     fn known_eigenvectors_are_found_also_after_restarts() {
-        // Three large values, and others close to each other as those of noise are.
-        let value = |i: usize| match i {
-            0..3 => 40.0 / usize_to_f64(i + 1),
-            _ => 2.0 - usize_to_f64(i) / 400.0,
+        let val = |i| {
+            if i < 3 {
+                40.0 / usize_to_f64(i + 1)
+            } else {
+                2.0 - usize_to_f64(i) / 400.0
+            }
         };
-        let (a, q) = known(400, value);
+        let (a, q) = known(400, val);
         let search = Search {
             people: 400,
             components: 6,
@@ -452,33 +586,64 @@ mod tests {
         let found = leading(search, |block| Ok(times(&a, block))).unwrap();
         assert!(found.products > search.dimensions() / COLUMNS, "no restart");
         for c in 0..6 {
-            assert!((found.values[c] - value(c)).abs() < 1e-6 * value(c));
+            assert!((found.values[c] - val(c)).abs() < 1e-6 * val(c));
             let own = found.vectors.iter().skip(c).step_by(6);
-            let cosine: f64 = own.zip(&q).map(|(x, row)| x * row[c]).sum();
-            assert!(cosine.abs() > 1.0 - 1e-6, "{c}: {cosine}");
+            assert!(own.zip(&q).map(|(x, r)| x * r[c]).sum::<f64>().abs() > 1.0 - 1e-6);
         }
     }
 
     #[test]
     fn a_matrix_of_low_rank_has_no_more_components() {
         let (a, _) = known(90, |i| if i < 5 { 9.0 - usize_to_f64(i) } else { 0.0 });
-        let search = |components| Search {
+        let s = |c| Search {
             people: 90,
-            components,
+            components: c,
             tolerance: 1e-4,
             most_products: 30,
         };
-        let found = leading(search(5), |block| Ok(times(&a, block))).unwrap();
-        assert!((found.values[4] - 5.0).abs() < 1e-5);
-        let error = leading(search(6), |block| Ok(times(&a, block))).unwrap_err();
-        assert!(error.to_string().contains("only 5 components"), "{error}");
-        // Fewer people than vectors in a block.
+        assert!((leading(s(5), |b| Ok(times(&a, b))).unwrap().values[4] - 5.0).abs() < 1e-5);
+        let err = leading(s(6), |b| Ok(times(&a, b))).unwrap_err();
+        assert!(err.to_string().contains("only 5 components"), "{err}");
         let (a, _) = known(7, |i| usize_to_f64(9 - i));
-        let few = Search {
-            people: 7,
-            ..search(3)
+        let few = Search { people: 7, ..s(3) };
+        assert!((leading(few, |b| Ok(times(&a, b))).unwrap().values[2] - 7.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn eigen_satisfies_decomposition_and_orthogonality() {
+        let check = |full: &[Vec<f64>]| {
+            let n = full.len();
+            let (vals, vecs) = eigen((0..n).map(|i| full[i][..=i].to_vec()).collect());
+            assert_eq!((vals.len(), vecs.len()), (n, n));
+            assert!(vals.windows(2).all(|w| w[0] >= w[1]), "{vals:?}");
+            let norm_a = full.iter().flatten().map(|x| x * x).sum::<f64>().sqrt();
+            for (k, (&lam, vec)) in vals.iter().zip(&vecs).enumerate() {
+                let err = |i: usize| {
+                    let av: f64 = full[i].iter().zip(vec).map(|(a, v)| a * v).sum();
+                    (av - lam * vec[i]).powi(2)
+                };
+                assert!((0..n).map(err).sum::<f64>().sqrt() <= 1e-11 * (norm_a + 1.0));
+                for (j, other) in vecs.iter().enumerate() {
+                    let dot: f64 = vec.iter().zip(other).map(|(a, b)| a * b).sum();
+                    assert!((dot - f64::from(u8::from(j == k))).abs() <= 1e-11);
+                }
+            }
         };
-        let found = leading(few, |block| Ok(times(&a, block))).unwrap();
-        assert!((found.values[2] - 7.0).abs() < 1e-5);
+        let mut diag = vec![vec![0.0; 5]; 5];
+        for (i, &v) in [1.0, 5.0, -2.0, 5.0, 0.0].iter().enumerate() {
+            diag[i][i] = v;
+        }
+        let cases = [
+            vec![],
+            vec![vec![-3.5]],
+            vec![vec![2.0, 1.0], vec![1.0, 2.0]],
+            vec![vec![4.0, -2.0], vec![-2.0, 1.0]],
+            diag,
+            known(8, |i| [5.0, 5.0, 5.0, 2.0, 2.0, 0.0, 0.0, -1.0][i]).0,
+            known(64, |i| 32.0 - usize_to_f64(i) * 0.75).0,
+        ];
+        for m in cases {
+            check(&m);
+        }
     }
 }

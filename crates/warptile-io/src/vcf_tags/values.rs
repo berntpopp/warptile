@@ -70,8 +70,9 @@ pub fn parse_svclaim_str(raw: &str) -> Option<SvClaim> {
     }
 }
 
-/// Converts a `[0.0, 1.0]` probability or `[0.0, 255.0]` score to `u8` without truncating casts.
+/// Converts a `[0.0, 1.0]` probability or `[0.0, 255.0]` score to `u8`.
 #[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn fraction_to_u8(val: f64) -> u8 {
     if !val.is_finite() || val <= 0.0 {
         return 0;
@@ -81,16 +82,18 @@ pub fn fraction_to_u8(val: f64) -> u8 {
     } else {
         val.clamp(0.0, 255.0).round()
     };
-    format!("{scaled:.0}").parse::<u8>().unwrap_or(u8::MAX)
+    scaled.clamp(0.0, 255.0) as u8
 }
 
-/// Converts `f64` to `f32` via decimal round-trip without truncating `as` casts.
+/// Converts `f64` to `f32`, mapping non-finite or out-of-range values to `0.0`.
 #[must_use]
+#[allow(clippy::cast_possible_truncation)]
 pub fn f64_to_f32(val: f64) -> f32 {
     if !val.is_finite() {
         return 0.0;
     }
-    format!("{val}").parse::<f32>().unwrap_or(0.0)
+    let narrow = val as f32;
+    if narrow.is_finite() { narrow } else { 0.0 }
 }
 
 /// Gives a list that was kept as text, because items are missing, the type its header declares.

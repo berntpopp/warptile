@@ -139,7 +139,9 @@ fn removing_a_carrier_keeps_the_sites_nobody_carried_before() {
             &fewer,
         ];
         full.run("replace", &args);
-        assert_eq!(rows(&full).unwrap(), BEFORE[1..], "{profile} {bulk}");
+        let mut expected_fewer = BEFORE;
+        expected_fewer[0] = "100 A G 0 6";
+        assert_eq!(rows(&full).unwrap(), expected_fewer, "{profile} {bulk}");
     }
 }
 
@@ -300,8 +302,16 @@ fn interrupted_replace_is_finished() {
         "--input",
         &vcf,
     ];
-    // The new callset says nothing about the other sites.
-    let replaced = ["200 C T 3 6", "300 G A 0 4", "9000000 T C 0 4"];
+    // `alice` and `carol` remain active from `RECORDS` (which names all six sites); bob's new
+    // callset only covers 200, so 100/600/5000000 drop to AC=0 while staying named by alice/carol.
+    let replaced = [
+        "100 A G 0 4",
+        "200 C T 3 6",
+        "300 G A 0 4",
+        "600 G C 0 4",
+        "5000000 A C 0 2",
+        "9000000 T C 0 4",
+    ];
     let mut outcomes = [0, 0];
     for point in 1.. {
         let store = full.duplicate();
@@ -331,4 +341,60 @@ fn refused_removal_leaves_no_record() {
         assert_eq!(status["pruned_alleles"], pruned);
         assert_eq!(rows(&store).unwrap(), AFTER);
     }
+}
+
+/// Deleting or replacing a callset that named a private `0/0` site drops that `0/0` site, and
+/// `replace` indexes new `0/0` sites just like `ingest --make-current`.
+#[test]
+fn delete_and_replace_keep_zero_count_sites_consistent() {
+    let store = Store::init(&["--plaintext"]);
+    let alice = store.write(
+        "alice.vcf",
+        &format!(
+            "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\talice\n\
+             chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
+        ),
+    );
+    let bob = store.write(
+        "bob.vcf",
+        &format!(
+            "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tbob\n\
+             chr1\t400\t.\tC\tT\t.\tPASS\t.\tGT\t0/0\n"
+        ),
+    );
+    let bob_v2 = store.write(
+        "bob_v2.vcf",
+        &format!(
+            "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tbob\n\
+             chr1\t500\t.\tG\tA\t.\tPASS\t.\tGT\t0/0\n"
+        ),
+    );
+    store.run(
+        "ingest",
+        &["--input", &alice, "--subject-id", "1", "--callset-id", "1"],
+    );
+    store.run(
+        "ingest",
+        &["--input", &bob, "--subject-id", "2", "--callset-id", "2"],
+    );
+    assert_eq!(rows(&store).unwrap(), ["100 A G 1 2", "400 C T 0 2"]);
+
+    // Deleting bob drops bob's private `0/0` site (400).
+    let deleted = store.duplicate();
+    deleted.run("delete", &["--callset-id", "2"]);
+    assert_eq!(rows(&deleted).unwrap(), ["100 A G 1 2"]);
+
+    // Replacing bob drops old private `0/0` site (400) and indexes new `0/0` site (500).
+    store.run(
+        "replace",
+        &[
+            "--old-callset-id",
+            "2",
+            "--new-callset-id",
+            "3",
+            "--input",
+            &bob_v2,
+        ],
+    );
+    assert_eq!(rows(&store).unwrap(), ["100 A G 1 2", "500 G A 0 2"]);
 }

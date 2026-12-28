@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
+use rayon::prelude::*;
 use serde_json::json;
 use warptile_catalog::{
     AllelesByWindow, GwasRegion, PruneWindow, Pruned, Pruning, SiteLimits, SitePlan, WarptileEngine,
@@ -153,24 +154,40 @@ pub fn for_each_name(
     // Loads the index if its format cannot be read window by window.
     meta.region_sites()?;
     let labels = meta.window_alleles()?;
-    for (window, alleles) in alleles {
-        let chrom = contigs.name_or_fallback(window.contig);
-        let mut left = alleles.clone();
-        for site in labels.labels_of(*window)?.sites()? {
-            if left.remove(&site.allele_uid) {
-                let pos = u64::from(site.pos_0based) + 1;
-                let [reference, alt] =
-                    [&site.ref_bases, &site.alt_bases].map(|b| String::from_utf8_lossy(b));
-                let name = format!("{chrom}\t{pos}\t{reference}\t{alt}");
-                visit(&site.allele_uid, &name);
+    let windows: Vec<_> = alleles.iter().collect();
+    let chunk_size = rayon::current_num_threads().saturating_mul(4).max(16);
+    for chunk in windows.chunks(chunk_size) {
+        let resolved: Vec<Vec<(warptile_core::AlleleUid, String)>> = chunk
+            .par_iter()
+            .map(|&(window, wanted)| {
+                let chrom = contigs.name_or_fallback(window.contig);
+                let mut left = wanted.clone();
+                let mut out = Vec::with_capacity(wanted.len());
+                for site in labels.labels_of(*window)?.sites()? {
+                    if left.remove(&site.allele_uid) {
+                        let pos = u64::from(site.pos_0based) + 1;
+                        let [reference, alt] =
+                            [&site.ref_bases, &site.alt_bases].map(|b| String::from_utf8_lossy(b));
+                        out.push((
+                            site.allele_uid,
+                            format!("{chrom}\t{pos}\t{reference}\t{alt}"),
+                        ));
+                    }
+                }
+                if !left.is_empty() {
+                    return Err(CoreError::NotFound(format!(
+                        "{} alleles near {chrom}:{} are not in the site index",
+                        left.len(),
+                        window.start_pos_0based()
+                    )));
+                }
+                Ok(out)
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        for entries in resolved {
+            for (uid, name) in entries {
+                visit(&uid, &name);
             }
-        }
-        if !left.is_empty() {
-            return Err(CoreError::NotFound(format!(
-                "{} alleles near {chrom}:{} are not in the site index",
-                left.len(),
-                window.start_pos_0based()
-            )));
         }
     }
     Ok(())

@@ -9,10 +9,12 @@ use warptile_core::{
 };
 
 use crate::decode_limit::DecodeBudget;
+use crate::group::GroupInput;
 use crate::record_codec::{
     decode_partition, decode_ploidy, get_gt, get_local_alleles, get_phase, missing_from_presence,
     missing_presence_bits, partition_byte, put_gt, put_local_alleles, put_phase,
 };
+use crate::shared_tags::SharedTags;
 use crate::wire_ext::{
     get_bytes, get_ext_tags, get_len, get_str, get_str_list, get_varint_u16, get_varint_u32,
     put_bytes, put_ext_tags, put_len, put_str, put_str_list,
@@ -106,7 +108,13 @@ pub(crate) fn decode_fast_gt(
     }
 }
 
-fn record_presence(rec: &CapsuleVariantRecord) -> u16 {
+/// Returns `Some` only when shared tags are present and non-empty (`count > 0`).
+fn non_empty_shared<'a>(slot: Option<&Option<SharedTags<'a>>>) -> Option<SharedTags<'a>> {
+    slot.copied().flatten().filter(|s| s.count > 0)
+}
+
+/// `shared` tells that the record has tags besides its own.
+fn record_presence(rec: &CapsuleVariantRecord, shared: bool) -> u16 {
     u16::from(rec.alt_depth.is_some())
         | (u16::from(rec.somatic_vaf.is_some()) << 1)
         | (u16::from(rec.heteroplasmy.is_some()) << 2)
@@ -116,7 +124,7 @@ fn record_presence(rec: &CapsuleVariantRecord) -> u16 {
         | (u16::from(rec.m5mc.is_some()) << 6)
         | (u16::from(rec.m5hmc.is_some()) << 7)
         | (u16::from(rec.ploidy_override.is_some()) << 8)
-        | (u16::from(!rec.ext_tags.is_empty()) << 9)
+        | (u16::from(shared || !rec.ext_tags.is_empty()) << 9)
         | missing_presence_bits(rec.missing, 10)
 }
 
@@ -141,8 +149,9 @@ fn phase_kind(phase: &PhaseInfo) -> u8 {
 #[allow(clippy::too_many_lines)]
 pub(crate) fn encode_lossless_lanes(
     w: &mut WireWriter,
-    records: &[&CapsuleVariantRecord],
+    input: &GroupInput<'_>,
 ) -> Result<(), CoreError> {
+    let records = input.records.as_slice();
     let Some(first) = records.first() else {
         return Ok(());
     };
@@ -154,8 +163,13 @@ pub(crate) fn encode_lossless_lanes(
     let all_default_phase = records.iter().all(|r| phase_kind(&r.phase) == 0);
     let first_src_alt = first.source_alt_index;
     let uniform_src_alt = records.iter().all(|r| r.source_alt_index == first_src_alt);
-    let first_presence = record_presence(first);
-    let uniform_presence = records.iter().all(|r| record_presence(r) == first_presence);
+    let mut shared = input.shared.iter();
+    let presence: Vec<u16> = records
+        .iter()
+        .map(|r| record_presence(r, non_empty_shared(shared.next()).is_some()))
+        .collect();
+    let first_presence = presence.first().copied().unwrap_or(0);
+    let uniform_presence = presence.iter().all(|&p| p == first_presence);
 
     let mut filter_table: Vec<&[String]> = Vec::new();
     let mut filter_map: HashMap<&[String], u64> = HashMap::new();
@@ -264,22 +278,22 @@ pub(crate) fn encode_lossless_lanes(
         w.write_varint_u64(u64::from(first_presence));
     } else {
         let mut pr_w = WireWriter::new();
-        for rec in records {
-            let mask = record_presence(rec);
+        for mask in presence {
             union_mask |= mask;
             pr_w.write_varint_u64(u64::from(mask));
         }
         put_bytes(w, pr_w.as_slice())?;
     }
 
-    encode_optional_lanes(w, records, union_mask)
+    encode_optional_lanes(w, input, union_mask)
 }
 
 fn encode_optional_lanes(
     w: &mut WireWriter,
-    records: &[&CapsuleVariantRecord],
+    input: &GroupInput<'_>,
     union_mask: u16,
 ) -> Result<(), CoreError> {
+    let records = input.records.as_slice();
     if union_mask & (1 << 0) != 0 {
         let mut sub = WireWriter::new();
         for rec in records {
@@ -363,8 +377,11 @@ fn encode_optional_lanes(
     }
     if union_mask & (1 << 9) != 0 {
         let mut sub = WireWriter::new();
+        let mut shared = input.shared.iter();
         for rec in records {
-            if !rec.ext_tags.is_empty() {
+            if let Some(tags) = non_empty_shared(shared.next()) {
+                tags.put_among(&mut sub, &rec.ext_tags)?;
+            } else if !rec.ext_tags.is_empty() {
                 put_ext_tags(&mut sub, &rec.ext_tags)?;
             }
         }

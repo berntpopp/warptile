@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use warptile_capsule::CapsuleMode;
 use warptile_core::{
-    ConsequenceClass, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile, VariantClass,
+    ConsequenceClass, CoreError, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile,
+    VariantClass,
 };
 
 use crate::args_annotate::AnnotateArgs;
@@ -114,14 +115,11 @@ pub struct InitArgs {
     /// exists.
     #[arg(long, value_enum)]
     pub profile: Option<StorageProfileArg>,
-    /// Keep the sample names, VCF headers and names of input files of a `gs://` store in the bucket
-    /// too, so that several machines can change it without copying them. They are encrypted with a
-    /// key of the keyring, unless the store is written with `--plaintext`. Cannot be undone for
-    /// copies of the bucket.
+    /// Keep sample names, VCF headers and input file names of a `gs://` store in the bucket too
+    /// (encrypted unless `--plaintext`), so multiple machines can update it. Cannot be undone.
     #[arg(long)]
     pub share_names: bool,
-    /// Declare the sample names and keys on this machine as those of the `gs://` store, although
-    /// another machine had newer ones. For use when that machine is lost.
+    /// Adopt local sample names and keys for a `gs://` store when another machine is lost.
     #[arg(long)]
     pub adopt_local_names: bool,
 }
@@ -134,8 +132,11 @@ pub struct IngestArgs {
     #[command(flatten)]
     pub access: StoreAccessArgs,
     /// Path to input `VCF`, `.vcf.gz`, `.bcf`, `.rgfa`, or `.gaf` file.
-    #[arg(long)]
-    pub input: PathBuf,
+    #[arg(long, required_unless_present = "input_list")]
+    pub input: Option<PathBuf>,
+    /// Text file with one input `VCF`/`gVCF`/`BCF` path per line for streaming multi-`gVCF` ingest.
+    #[arg(long, conflicts_with_all = ["input", "rgfa", "dosages", "keep_current", "make_current"])]
+    pub input_list: Option<PathBuf>,
     /// Input format override (`auto` infers from magic bytes / extension).
     #[arg(long, value_enum, default_value_t = IngestFormatArg::Auto)]
     pub format: IngestFormatArg,
@@ -145,9 +146,7 @@ pub struct IngestArgs {
     /// Starting `CallsetId` (multi-sample inputs increment sequentially).
     #[arg(long)]
     pub callset_id: Option<u64>,
-    /// Tab-separated table with the header columns `sample`, `subject_id` and `sex` (`M`, `F` or
-    /// `unknown`) assigning a subject and karyotype to every sample of a `VCF`/`BCF` input. A row
-    /// without a matching sample, or a sample without a row, is an error.
+    /// TSV (`sample`, `subject_id`, `sex`: `M`/`F`/`unknown`) mapping every `VCF`/`BCF` sample.
     #[arg(long, conflicts_with_all = ["subject_id", "karyotype"])]
     pub samples: Option<PathBuf>,
     /// Starting `GlobalSubjectId` (multi-sample inputs increment sequentially; default `1`).
@@ -168,15 +167,11 @@ pub struct IngestArgs {
     /// Sex karyotype registered for the ingested subject(s).
     #[arg(long, value_enum, default_value_t = KaryotypeArg::Unknown)]
     pub karyotype: KaryotypeArg,
-    /// Coordinate system of the input (`GRCh38`, `GRCh37`, `T2T-CHM13v2.0` or another `seqcol` /
-    /// `pggname` descriptor). Fixed by the first ingest (default `GRCh38`); input of another one is
-    /// rejected.
+    /// Coordinate system (`GRCh38`, `GRCh37`, `T2T-CHM13v2.0`, `seqcol`, or `pggname`).
     #[arg(long)]
     pub coord_system: Option<String>,
-    /// Genome of the input as `FASTA`, plain or compressed with `bgzip`, with its `samtools faidx`
-    /// index. Indels in repeats are moved to the left and trimmed as by `bcftools norm -f`, so that
-    /// files of different callers agree, also for each `ALT` of a line with several. A `REF` that
-    /// differs from the genome is an error. Without this option alleles are only trimmed.
+    /// Indexed `FASTA` reference (plain or `bgzip`) for `bcftools norm -f` left-alignment and
+    /// `REF` checking. Without it, alleles are only trimmed.
     #[arg(long, value_name = "FASTA")]
     pub reference: Option<PathBuf>,
     /// Text to tell this import from others in `warptile callsets`, such as `deepvariant-1.8`.
@@ -198,35 +193,40 @@ pub struct IngestArgs {
     /// [`warptile_core::ReferenceBlockInterval`]s (`~50-100x` lower RAM on large cohorts).
     #[arg(long, default_value_t = false)]
     pub collapse_hom_ref: bool,
-    /// Fast import for files with many samples, with one commit at the end. Use it for cohort files.
-    /// It does not keep everything: plain hom-ref calls become reference blocks (as with
-    /// `--collapse-hom-ref`), without their `DP` and with their `GQ` as one of a few bands, and
-    /// `INFO` is not stored. Calls of an allele keep the common fields that the profile stores (`GT`,
-    /// `GQ`, `DP`, `AD`, `PL`, `PS`, `VAF`), but not others, such as `SB` or `FT`. `locus-bcf` and
-    /// `locus-gt` take the same fast way for more than 16 samples without it. With it, `locus-bcf` also
-    /// stores how many reads of an allele its noncarriers have.
+    /// Fast cohort import with a single commit: collapses plain hom-ref calls into banded
+    /// reference blocks, drops `INFO` and extra `FORMAT` tags, and keeps `GT`/`GQ`/`DP`/`AD`/`PL`/
+    /// `PS`/`VAF`. Auto-enabled for `locus-bcf`/`locus-gt` cohorts (>16 samples).
     #[arg(long, default_value_t = false)]
     pub bulk_load: bool,
-    /// Store the callsets beside the current ones of the same technology, which stay current. For
-    /// persons without a current one they become current. Samples are matched with those of the store
-    /// by name, unless `--samples` or `--subject-id` tells the subjects. Persons for whom the same
-    /// file is stored already are skipped, so an interrupted import can be repeated.
+    /// Permit ingesting files whose genotypes are all `./.` / `.|.`.
+    #[arg(long, default_value_t = false)]
+    pub allow_empty_genotypes: bool,
+    /// Store callsets beside current ones of the same modality (which stay current), matching
+    /// samples by name unless `--samples`/`--subject-id` is set; already-stored files are skipped.
     #[arg(long, conflicts_with_all = ["bulk_load", "make_current"])]
     pub keep_current: bool,
     /// Like `--keep-current`, but the new callsets become current and the former ones are kept.
     #[arg(long, conflicts_with = "bulk_load")]
     pub make_current: bool,
-    /// Store imputed dosages too, for `warptile gwas` and `prs`: `FORMAT/DS`, or else `FORMAT/GP`.
-    ///
-    /// The input is read twice. A dosage is the expected number of copies, from 0 to that of the
-    /// alleles in `GT`; values that do not fit `GT` are an error. Missing genotypes stay missing.
-    /// Calls of `--modality snp-array` count only in the regions of `--resolution-pass`, so imputed
-    /// genomes need another one.
+    /// Also store imputed dosages (`FORMAT/DS` or `FORMAT/GP`) for `gwas`/`prs` (reads input
+    /// twice; values must match `GT`).
     #[arg(long)]
     pub dosages: bool,
     /// Tags and values of the persons.
     #[command(flatten)]
     pub values: ValueArgs,
+}
+
+impl IngestArgs {
+    /// Returns the `--input` path, or an error if omitted.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] when `--input` was not supplied.
+    pub fn input_path(&self) -> Result<&std::path::Path, CoreError> {
+        self.input
+            .as_deref()
+            .ok_or_else(|| CoreError::Codec("missing --input path".to_owned()))
+    }
 }
 
 /// Arguments for `warptile delete`.
@@ -290,9 +290,7 @@ pub struct QueryArgs {
     /// (`CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tCARRIERS\tHOM_ALT`, 1-based `POS`).
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
-    /// Count only homozygous-reference calls of at least this genotype quality: `0` (every call),
-    /// `20` or `30`, the thresholds the store keeps. Calls without a reported quality always count,
-    /// and calls carrying an `ALT` allele are never filtered. Defaults to the store's policy.
+    /// Minimum `GQ` (`0`, `20`, or `30`) for counting hom-ref calls (defaults to store policy).
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
 }
@@ -324,9 +322,7 @@ pub struct AnArgs {
     /// Ad-hoc 0-based locus/range specs or `BED` path(s) marking targeted resolution passes.
     #[arg(long, value_delimiter = ',')]
     pub resolution_pass: Vec<String>,
-    /// Count only homozygous-reference calls of at least this genotype quality: `0` (every call),
-    /// `20` or `30`, the thresholds the store keeps. Calls without a reported quality always count,
-    /// and calls carrying an `ALT` allele are never filtered. Defaults to the store's policy.
+    /// Minimum `GQ` (`0`, `20`, or `30`) for counting hom-ref calls (defaults to store policy).
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
 }

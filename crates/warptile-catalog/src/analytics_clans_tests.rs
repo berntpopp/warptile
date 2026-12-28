@@ -123,6 +123,16 @@ fn a_covariance_that_does_not_fit_is_refused() {
     let refused = |traits, free| Clan::ensure_fit(&relatives.clans, traits, free);
     // The factor has at least the diagonal and one entry for each pair of a tree.
     assert!(refused(1, 8 * 2 * 1_199).is_err());
+    // Must also cover the 2x peak copy in `Factor::diagonal()`.
+    let factor_bytes: usize = relatives
+        .clans
+        .iter()
+        .map(|c| c.shared.bytes_of_factor())
+        .sum();
+    let one_and_half = u64::try_from(factor_bytes + factor_bytes / 2).unwrap();
+    let two_times = u64::try_from(factor_bytes * 2).unwrap();
+    assert!(refused(1, one_and_half).is_err());
+    assert!(refused(1, two_times).is_ok());
     assert!(refused(2, 10_000_000).is_ok());
     let error = refused(1_000, 10_000_000).unwrap_err().to_string();
     assert!(error.contains("for 1000 traits"), "{error}");

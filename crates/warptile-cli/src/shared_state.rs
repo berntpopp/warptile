@@ -5,7 +5,7 @@
 //! has one copy of these files and the lock on it, so nothing of this applies to it.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,10 +14,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use tracing::warn;
 use warptile_capsule::FileEnvelopeKeyring;
-use warptile_catalog::frame::{encode_json_frame, fresh_object_uid, sha256_hex};
+use warptile_catalog::frame::{fresh_object_uid, sha256_hex};
 use warptile_catalog::{
-    CommitGuard, Guarded, LeaseTimes, ManifestManager, ObjectVersion, SharedObjects, StoreLease,
-    StoreUri,
+    CommitGuard, Guarded, ManifestManager, ObjectVersion, SharedObjects, StoreLease, StoreUri,
 };
 use warptile_core::{CoreError, EnvelopeCryptor as _, GlobalSubjectId, crash_point};
 
@@ -25,21 +24,15 @@ use crate::args::StoreAccessArgs;
 use crate::erasure::PendingErasure;
 use crate::shared_check::check_local_files;
 use crate::shared_files::{
-    HEAD, HEAD_MAGIC, Head, Known, Names, Record, SharedNames, StoredFile, for_each_part,
-    name_files, now_known, shared_files,
+    HEAD, Head, Known, Record, SharedNames, StoredFile, for_each_part, is_encrypted_shared,
+    name_files, names_aad, now_known, shared_files,
 };
-use crate::shared_read::{bring_up_to_date, has_no_names, keyring_digest, lock_files};
+use crate::shared_read::{bring_up_to_date, has_no_names, keyring_digest, lock_files, take_lease};
 use crate::shared_redact::remove_file_names;
 use crate::store_lock::{
-    META_DIR, StoreWriteLock, acquire_write_lock, atomic_write_bytes, open_keyring_for_read,
-    open_keyring_for_write,
+    META_DIR, StoreWriteLock, acquire_write_lock, open_keyring_for_read, open_keyring_for_write,
 };
 
-/// Names of the last holders of the lease on this machine.
-const LEASE_FILE: &str = ".lease";
-/// Seconds after which others may take the lease of a process that died.
-const LEASE_SECONDS_VAR: &str = "WARPTILE_LEASE_SECONDS";
-const DEFAULT_LEASE_SECONDS: u64 = 60;
 /// Parts uploaded at the same time.
 const UPLOAD_BATCH: usize = 8;
 /// Subject whose key encrypts files with names. No input can have it.
@@ -58,8 +51,10 @@ pub struct SharedState {
     state_root: PathBuf,
     meta_root: PathBuf,
     keyring_path: Option<PathBuf>,
-    /// Encrypts files with names, if the store shares them.
+    /// Encrypts files with names, if the store shares them encrypted.
     names_key: Mutex<Option<Arc<FileEnvelopeKeyring>>>,
+    /// Encrypts per-subject shared files (`coverage/`, `dosages/`), kept separate from `names_key`.
+    shared_key: Mutex<Option<Arc<FileEnvelopeKeyring>>>,
     current: tokio::sync::Mutex<Current>,
     lease: Mutex<Option<StoreLease>>,
 }
@@ -106,12 +101,18 @@ pub async fn changing_names<T>(
                 .to_owned(),
         ));
     }
-    let lock = acquire_write_lock(&access.local_state_root()?)?;
+    let lock = acquire_write_lock(
+        &access.local_state_root()?,
+        Duration::from_secs(access.wait_for_writer),
+    )?;
     if !is_remote {
-        return work.await;
+        let result = work.await?;
+        lock.check_held()?;
+        return Ok(result);
     }
     let change = Change::begin(access, options, lock).await?;
     let result = work.await?;
+    change.lock.check_held()?;
     change.state.publish(None).await?;
     change.state.end().await?;
     Ok(result)
@@ -121,7 +122,7 @@ pub async fn changing_names<T>(
 struct Change {
     state: Arc<SharedState>,
     _files: File,
-    _lock: StoreWriteLock,
+    lock: StoreWriteLock,
 }
 
 impl Drop for Change {
@@ -129,37 +130,6 @@ impl Drop for Change {
         let lease = self.state.lease.lock();
         drop(lease.unwrap_or_else(PoisonError::into_inner).take());
     }
-}
-
-fn lease_times(access: &StoreAccessArgs) -> LeaseTimes {
-    let seconds = std::env::var(LEASE_SECONDS_VAR).ok();
-    let seconds = seconds.and_then(|s| s.parse().ok()).filter(|s| *s > 0);
-    LeaseTimes {
-        ttl: Duration::from_secs(seconds.unwrap_or(DEFAULT_LEASE_SECONDS)),
-        wait: Duration::from_secs(access.wait_for_writer),
-    }
-}
-
-/// Takes the lease. The caller holds the local lock, so earlier holders with this state directory
-/// have ended.
-async fn take_lease(access: &StoreAccessArgs, meta_root: &Path) -> Result<StoreLease, CoreError> {
-    let path = meta_root.join(LEASE_FILE);
-    let ended = fs::read_to_string(&path).unwrap_or_default();
-    let mut ended: Vec<String> = ended.lines().map(str::to_owned).collect();
-    let owner = StoreLease::new_owner()?;
-    // The last one stays in the list until the lease is in fact taken.
-    ended.truncate(4);
-    let known: Vec<&str> = std::iter::once(owner.as_str())
-        .chain(ended.iter().map(String::as_str))
-        .collect();
-    atomic_write_bytes(&path, known.join("\n").as_bytes())?;
-    let uri = StoreUri::parse(&access.store)?;
-    let connect = move || SharedObjects::open(&uri);
-    let on_wait = || warn!("another machine or process is changing this store; waiting for it");
-    let times = lease_times(access);
-    let lease = StoreLease::acquire(connect, owner.clone(), &ended, times, on_wait).await?;
-    atomic_write_bytes(&path, owner.as_bytes())?;
-    Ok(lease)
 }
 
 impl Change {
@@ -182,6 +152,7 @@ impl Change {
                 .then(|| keyring_path(access))
                 .transpose()?,
             names_key: Mutex::new(None),
+            shared_key: Mutex::new(None),
             current: tokio::sync::Mutex::new(Current {
                 head: None,
                 record: Record::default(),
@@ -191,7 +162,7 @@ impl Change {
         let change = Self {
             state,
             _files: files,
-            _lock: lock,
+            lock,
         };
         change.state.start(access, options).await?;
         // Fails only if a command had two changes at once.
@@ -328,10 +299,18 @@ impl SharedState {
         let mut record = current.record.clone();
         let mut head = match old {
             Some(head) => head.clone(),
-            None => first_head()?,
+            None => Head::first()?,
         };
         if share_names && head.names.shared.is_none() {
-            head.names.shared = Some(SharedNames::default());
+            let encrypted = self
+                .names_key
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+            head.names.shared = Some(SharedNames {
+                encrypted,
+                files: BTreeMap::new(),
+            });
             record.names_id.clear();
         }
         self.add_shared_files(&mut head, &mut record).await?;
@@ -362,7 +341,7 @@ impl SharedState {
             current.record.planned = Some(Box::new(record.clone()));
             current.record.save(&self.meta_root)?;
         }
-        let bytes = encode_json_frame(HEAD_MAGIC, &head)?;
+        let bytes = head.encode()?;
         let version = current.head.as_ref().map(|(_, version)| version);
         let version = self.objects.swap(HEAD, version, bytes).await?;
         let version = version.ok_or_else(taken_over)?;
@@ -390,6 +369,22 @@ impl SharedState {
         Ok(())
     }
 
+    fn shared_encryption_key(&self) -> Result<Option<Arc<FileEnvelopeKeyring>>, CoreError> {
+        let mut slot = self
+            .shared_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(key) = slot.as_ref() {
+            return Ok(Some(Arc::clone(key)));
+        }
+        let Some(path) = self.keyring_path.as_ref().filter(|p| p.exists()) else {
+            return Ok(None);
+        };
+        let key = Arc::new(FileEnvelopeKeyring::open(path)?);
+        *slot = Some(Arc::clone(&key));
+        Ok(Some(key))
+    }
+
     async fn add_shared_files(
         &self,
         head: &mut Head,
@@ -404,8 +399,24 @@ impl SharedState {
             }
             remove_file_names(&self.meta_root, name)?;
             let path = self.meta_root.join(name);
-            let stored = head.files.get(name).cloned().unwrap_or_default();
-            let content = self.upload(&path, &stored, |_, part| Ok(part)).await?;
+            let key = if is_encrypted_shared(name) {
+                self.shared_encryption_key()?
+            } else {
+                None
+            };
+            let content = if let Some(key) = key {
+                let encode = |part: usize, bytes: Bytes| {
+                    let aad = names_aad(&head.store_id, name, part);
+                    let sealed = key.encrypt_with_aad(NAMES_SUBJECT, &bytes, &aad)?;
+                    Ok(Bytes::from(sealed))
+                };
+                let mut file = self.upload(&path, &StoredFile::default(), encode).await?;
+                file.encrypted = true;
+                file
+            } else {
+                let stored = head.files.get(name).cloned().unwrap_or_default();
+                self.upload(&path, &stored, |_, part| Ok(part)).await?
+            };
             record
                 .files
                 .insert(name.clone(), now_known(&path, content.clone())?);
@@ -470,10 +481,23 @@ impl SharedState {
         }
         let id = fresh_object_uid()?;
         if let Some(stored) = head.names.shared.take() {
-            let key = self.names_key.lock();
-            let key = key.unwrap_or_else(PoisonError::into_inner).clone();
+            let key = if stored.encrypted {
+                let key = self
+                    .names_key
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Some(key.ok_or_else(|| {
+                    CoreError::Storage(
+                        "this store shares its names encrypted; name its keyring with --keyring"
+                            .to_owned(),
+                    )
+                })?)
+            } else {
+                None
+            };
             let mut shared = SharedNames {
-                encrypted: key.is_some(),
+                encrypted: stored.encrypted,
                 files: BTreeMap::new(),
             };
             for (name, now) in &record.names {
@@ -537,29 +561,6 @@ impl SharedState {
     }
 }
 
-/// Binds an encrypted part to its place.
-pub(crate) fn names_aad(store_id: &str, name: &str, part: usize) -> Vec<u8> {
-    format!("{store_id}\n{name}\n{part}").into_bytes()
-}
-
-fn first_head() -> Result<Head, CoreError> {
-    Ok(Head {
-        revision: 0,
-        store_id: fresh_object_uid()?,
-        publish_id: String::new(),
-        covers_snapshot: 0,
-        warptile: String::new(),
-        files: BTreeMap::new(),
-        names: Names {
-            id: String::new(),
-            blank: true,
-            shared: None,
-        },
-        keyring: None,
-        erasing: None,
-    })
-}
-
 fn taken_over() -> CoreError {
     CoreError::Storage(
         "another machine changed this store in the meantime, so this command stopped. What it did \
@@ -588,5 +589,44 @@ pub async fn publish(access: &StoreAccessArgs, thoroughly: bool) -> Result<(), C
         Some(state) if thoroughly => state.clean_up(false).await.map(|_| ()),
         Some(state) => state.publish(None).await,
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+impl SharedState {
+    pub(crate) fn new_for_test(
+        objects: SharedObjects,
+        state_root: PathBuf,
+        keyring_path: Option<PathBuf>,
+    ) -> Self {
+        let meta_root = state_root.join(META_DIR);
+        Self {
+            objects,
+            state_root,
+            meta_root,
+            keyring_path,
+            names_key: Mutex::new(None),
+            shared_key: Mutex::new(None),
+            current: tokio::sync::Mutex::new(Current {
+                head: None,
+                record: Record::default(),
+            }),
+            lease: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn test_shared_encryption_key(
+        &self,
+    ) -> Result<Option<Arc<FileEnvelopeKeyring>>, CoreError> {
+        self.shared_encryption_key()
+    }
+
+    pub(crate) async fn test_add_shared_and_names(
+        &self,
+        head: &mut Head,
+        record: &mut Record,
+    ) -> Result<(), CoreError> {
+        self.add_shared_files(head, record).await?;
+        self.add_names(head, record).await
     }
 }

@@ -215,19 +215,49 @@ impl WarptileEngine {
 
 impl GeneAllele {
     fn new(site: &SiteGenotypes, copies: impl Fn(u32) -> Option<(u32, u8)>) -> Option<Self> {
-        let allele_uid = site.uid.filter(|_| !site.carriers.is_empty())?;
-        let mut carriers = site.carriers.clone();
+        let allele_uid = site.uid?;
+        let mut star = site.star.clone();
+        star.sort_unstable();
+        star.dedup();
+        let mut carriers: Vec<(u32, u8)> = if star.is_empty() {
+            site.carriers.clone()
+        } else {
+            site.carriers
+                .iter()
+                .copied()
+                .filter(|(s, _)| star.binary_search(s).is_err())
+                .collect()
+        };
+        if carriers.is_empty() {
+            return None;
+        }
         carriers.sort_unstable();
         let mut absent = site.absent.clone();
         absent.sort_unstable();
-        let missing = site.missing.iter().filter_map(|&s| copies(s));
+        let missing = if star.is_empty() {
+            site.missing.iter().filter_map(|&s| copies(s)).collect()
+        } else {
+            let mut both: Vec<u32> = site.missing.iter().chain(&star).copied().collect();
+            both.sort_unstable();
+            both.dedup();
+            both.into_iter().filter_map(&copies).collect()
+        };
+        let haploid = if star.is_empty() {
+            site.haploid.clone()
+        } else {
+            site.haploid
+                .iter()
+                .copied()
+                .filter(|s| star.binary_search(s).is_err())
+                .collect()
+        };
         Some(Self {
             pos_0based: site.pos,
             allele_uid,
             carriers,
-            missing: missing.collect(),
+            missing,
             absent,
-            haploid: site.haploid.clone(),
+            haploid,
         })
     }
 
@@ -540,6 +570,7 @@ impl<'a> Fitted<'a> {
             (out.beta, out.se) = (Some(burden.effect.0), Some(burden.effect.1));
             out.p_burden = Some(burden.p);
         }
+        markers.retain(|m| m.frequency > 0.0 && m.frequency < 1.0);
         let weights: Vec<f64> = markers
             .iter()
             .map(|m| beta_density(m.frequency.min(1.0 - m.frequency), options.weights))

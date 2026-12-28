@@ -62,10 +62,10 @@ fn spooled_and_unspooled_callsets_are_equal() {
     }
 }
 
-/// `INFO` parsed once for all samples must equal `INFO` parsed for each sample.
+/// `INFO` held compressed must equal `INFO` held as it is, also in capsules of several chunks.
 #[test]
-fn kept_and_repeated_info_parsing_are_equal() {
-    let run = |keep: bool| {
+fn packed_and_plain_info_are_equal() {
+    let run = |pack: bool| {
         let mut callsets = SpooledCallsets::parse(
             VariantSource::from_vcf(vcf(5).leak().as_bytes()).unwrap(),
             &VcfIngestOptions::default(),
@@ -74,22 +74,64 @@ fn kept_and_repeated_info_parsing_are_equal() {
             &mut ContigRegistry::grch38_default(),
         )
         .unwrap();
-        assert_eq!(callsets.parsed_info.len(), 10);
-        if !keep {
-            callsets.parsed_info.clear();
+        let mut info = SiteInfo::default();
+        if pack {
+            (info.max_plain, info.block_bytes) = (40, 40);
         }
+        let texts = ["NOTE=00", "NOTE=01", "NOTE=02", ".", "NOTE=03", "NOTE=04"];
+        let texts = [texts, texts].concat();
+        let source = VariantSource::from_vcf(vcf(1).leak().as_bytes()).unwrap();
+        let header = HeaderInfo::new(&source.header);
+        let sites = info.add_lines(&texts, &header).unwrap();
+        info.finish().unwrap();
+        assert_eq!(sites.get(2..5).unwrap(), [Some(2), None, Some(3)]);
+        assert_eq!(info.text_len(3), 7);
+        callsets.site_info = info;
+        callsets.chunk_info = 20;
         let callsets = callsets.collect(None).unwrap();
         callsets
             .into_iter()
             .map(|c| (c.data, c.capsule_bytes))
             .collect::<Vec<_>>()
     };
-    let kept = run(true);
+    let kept = run(false);
     assert!(kept.iter().all(|(data, _)| {
         let note = ("INFO:NOTE".to_owned(), ExtTagValue::Str("03".to_owned()));
         data.records.iter().any(|r| r.ext_tags.contains(&note))
     }));
-    assert_eq!(kept, run(false));
+    assert_eq!(kept, run(true));
+}
+
+/// Quantized biobank ingestion skips `SiteInfo` entirely without leaving placeholder tags.
+#[test]
+fn quantized_biobank_skips_site_info() {
+    let text = vcf(5);
+    let options = VcfIngestOptions {
+        mode: CapsuleMode::QuantizedBiobank,
+        ..VcfIngestOptions::default()
+    };
+    let spool = SpooledCallsets::parse(
+        VariantSource::from_vcf(text.as_bytes()).unwrap(),
+        &options,
+        true,
+        &mut HeaderTemplateStore::new(),
+        &mut ContigRegistry::grch38_default(),
+    )
+    .unwrap();
+    assert!(spool.site_info.is_empty());
+    let callsets = spool.collect(None).unwrap();
+    for callset in &callsets {
+        assert!(callset.data.records.iter().all(|r| {
+            !r.ext_tags
+                .iter()
+                .any(|(k, _)| k.starts_with("INFO:") || k == TAG_SITE)
+        }));
+        let decoded = WarpCapsuleReader::open(&callset.capsule_bytes, None)
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(decoded.records.len(), callset.data.records.len());
+    }
 }
 
 /// Encoding a capsule in several chunks, and leaving `INFO` out of the rows, loses nothing.

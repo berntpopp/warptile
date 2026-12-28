@@ -196,10 +196,7 @@ fn replacing_a_bulk_callset_matches_a_fresh_store() {
         let out = store.path("cohort.vcf");
         store.run("export", &["--format", "vcf", "--output", &out]);
         let text = fs::read_to_string(&out).unwrap();
-        // The replace erased `chr1:150`, which nobody carries any more.
-        let body = text
-            .lines()
-            .filter(|l| !l.starts_with("##") && !l.starts_with("chr1\t150\t"));
+        let body = text.lines().filter(|l| !l.starts_with("##"));
         body.map(str::to_owned).collect::<Vec<_>>()
     };
     assert_eq!(cohort(&store), cohort(&fresh));
@@ -207,12 +204,11 @@ fn replacing_a_bulk_callset_matches_a_fresh_store() {
     for n in 1..=3 {
         assert_eq!(lines(&export(&store, &n.to_string()).1, 9), expected(n));
     }
-    // Once it is erased, the other samples of the load keep the lines that still have a carrier.
+    // Once it is erased, the replacement callset (9) still lists `chr1:150`, so the other samples
+    // of the load keep every line named by current callsets.
     store.run("delete", &["--callset-id", "2"]);
     assert_eq!(cohort(&store), cohort(&fresh));
-    let mut want = expected(3);
-    want.retain(|l| !l.starts_with("chr1 150 "));
-    assert_eq!(lines(&export(&store, "3").1, 9), want);
+    assert_eq!(lines(&export(&store, "3").1, 9), expected(3));
 }
 
 #[test]

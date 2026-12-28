@@ -14,7 +14,10 @@ use rayon::prelude::*;
 /// Uncompressed bytes per block of [`bgzf::io::Writer`].
 const BLOCK_BYTES: usize = 65_495;
 /// Blocks that a thread compresses in a row.
-const RUN_BYTES: usize = 8 * BLOCK_BYTES;
+const RUN_BYTES: usize = 2 * BLOCK_BYTES;
+/// Maximum uncompressed bytes buffered per compression batch (caps memory and L3 pressure at high
+/// thread counts).
+const MAX_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Where the compressed blocks of a stream start.
 pub(super) struct BlockStarts(Vec<u64>);
@@ -77,7 +80,8 @@ impl<W: Write> ParallelBgzf<W> {
             spare: Vec::new(),
             limit: RUN_BYTES
                 .saturating_mul(rayon::current_num_threads())
-                .saturating_mul(4),
+                .saturating_mul(4)
+                .clamp(RUN_BYTES, MAX_LIMIT_BYTES),
             level: CompressionLevel::default(),
             len: 0,
             starts: BlockStarts(vec![0]),

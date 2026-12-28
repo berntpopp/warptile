@@ -15,11 +15,16 @@ use crate::args::{IngestArgs, IngestFormatArg};
 use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_ingest::{Input, ResolvedIngestParams, commit_scope_first};
 use crate::cmd_versions::plan_index_change;
-use crate::cmd_write::{has_callset_of, refresh_summaries_after_adding, sync_contig_ploidy_kinds};
+use crate::cmd_write::{
+    finish_sites_after_commit, has_callset_of, prepare_sites_for_commit,
+    refresh_summaries_after_adding, stripes_of, sync_contig_ploidy_kinds,
+};
 use crate::dosage_import::{self, Source, prepare};
 use crate::erasure::{PendingErasure, Switch};
 use crate::import_log::ImportRecord;
-use crate::ingest_plan::{PlannedCallset, SampleMap, check_identifiers, register_samples};
+use crate::ingest_plan::{
+    PlannedCallset, SampleMap, check_empty_genotypes, check_identifiers, register_samples,
+};
 use crate::named_sites::{AsidePlan, plan_aside};
 use crate::sample_columns::Sample;
 use crate::slot_capsule::{Lists, SlotCapsule, encode_list};
@@ -68,31 +73,23 @@ pub async fn ingest(
     params: ResolvedIngestParams,
     (options, map, (input, file, values)): (&VcfIngestOptions, Option<&SampleMap>, Input<'_>),
 ) -> Result<Value, CoreError> {
+    let input_path = args.input_path()?;
     let (headers, contigs) = (&mut meta.headers, &mut meta.contigs);
-    let callsets = spool_vcf_or_bcf_path(
-        &args.input,
-        options,
-        args.collapse_hom_ref,
-        headers,
-        contigs,
+    let callsets =
+        spool_vcf_or_bcf_path(input_path, options, args.collapse_hom_ref, headers, contigs)?;
+    let samples = callsets
+        .planned()
+        .filter(|(name, ..)| !name.is_empty())
+        .count();
+    check_empty_genotypes(
+        input_path,
+        samples,
+        params.partition,
+        &options.notes,
+        args.allow_empty_genotypes,
     )?;
     let mut callsets = callsets.without_info_in_rows();
-    let subjects = match map {
-        Some(map) => {
-            map.check_matches(&planned(&callsets))?;
-            map.subjects()
-        }
-        None if args.subject_id.is_some() => {
-            let subjects = callsets.planned().map(|(_, _, subject)| subject.0);
-            meta.samples.load_subjects(subjects)?;
-            numbered(meta, &callsets)?
-        }
-        None => {
-            let names = callsets.planned().map(|(name, ..)| name).collect();
-            meta.samples.load_names(&names)?;
-            named(meta, &callsets)?
-        }
-    };
+    let subjects = resolve_subjects(meta, &callsets, map, args.subject_id.is_some())?;
     callsets.assign_subjects(|name| subjects.get(name).copied());
     let import = input.finish()?;
     let planned = planned(&callsets);
@@ -124,6 +121,7 @@ pub async fn ingest(
         )?;
         sync_contig_ploidy_kinds(engine, meta);
         let is_known = has_callset_of(engine, new.iter().map(|p| p.subject));
+        let touched = stripes_of(new.iter().map(|p| p.subject));
         let (erasure, mut tiles) = if engine.storage_profile().is_locus_only() {
             let source = import.source();
             let file = source.as_deref();
@@ -139,23 +137,25 @@ pub async fn ingest(
             erasure.save(&state_root)?;
         }
         register_keeping_names(engine, meta, map, params.karyotype, &new)?;
-        let ids = new.iter().map(|p| p.callset);
-        meta.import_log().add(engine, import, ids)?;
-        meta.save()?;
+        meta.import_log()
+            .add(engine, import, new.iter().map(|p| p.callset))?;
+        meta.save_without_sites()?;
         commit_scope_first(engine, args).await?;
-        report = store(
+        prepare_sites_for_commit(&args.access, engine, meta)?;
+        let out = store(
             engine,
             meta,
             &mut callsets,
             &steps,
             (cryptor, tiles.as_mut()),
-        )
-        .await?;
+        );
+        report = out.await?;
         engine.flush().await?;
+        finish_sites_after_commit(&args.access, meta)?;
         if let Some(erasure) = erasure {
             erasure.finish(&args.access, engine, meta).await?;
         }
-        refresh_summaries_after_adding(engine, meta, is_known).await;
+        refresh_summaries_after_adding(engine, meta, is_known, Some(&touched)).await;
     }
     let report = json!({
         "status": if new.is_empty() { "unchanged" } else { "ingested" },
@@ -166,6 +166,26 @@ pub async fn ingest(
         "already_stored": already_stored(&planned, &steps),
     });
     Ok(dosage_import::state(report, dosages))
+}
+
+fn resolve_subjects(
+    meta: &mut StoreMeta,
+    callsets: &SpooledCallsets,
+    map: Option<&SampleMap>,
+    has_subject_id: bool,
+) -> Result<BTreeMap<String, GlobalSubjectId>, CoreError> {
+    if let Some(map) = map {
+        map.check_matches(&planned(callsets))?;
+        return Ok(map.subjects());
+    }
+    if has_subject_id {
+        let subjects = callsets.planned().map(|(_, _, subject)| subject.0);
+        meta.samples.load_subjects(subjects)?;
+        return numbered(meta, callsets);
+    }
+    let names = callsets.planned().map(|(name, ..)| name).collect();
+    meta.samples.load_names(&names)?;
+    named(meta, callsets)
 }
 
 /// Persons for whom the same file is stored get its dosages and values too, with the stored callset.

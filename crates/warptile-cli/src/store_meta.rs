@@ -4,24 +4,26 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use warptile_capsule::HeaderTemplateStore;
+use warptile_capsule::{FileEnvelopeKeyring, HeaderTemplateStore};
 use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError, SexKaryotype, WindowId};
 use warptile_io::ContigRegistry;
 use warptile_stripe::AlleleAnnotationTable;
 
+use crate::args::StoreAccessArgs;
 use crate::import_log::ImportLog;
 use crate::sample_table::SampleTable;
 use crate::sample_values;
 use crate::saved_groups::SavedGroups;
 use crate::site_lists::SiteLists;
-use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
-pub use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
+use crate::store_lock::{KEYRING_FILE, META_DIR, atomic_write_bytes, sync_dir};
 
 #[path = "store_meta_sites.rs"]
 mod sites;
 use sites::SiteIndex;
 pub use sites::WindowAlleles;
+pub(crate) use sites::{clear_pending_sites, load_pending_sites};
 
 pub(crate) const CONTIGS_FILE: &str = "contigs.json";
 pub(crate) const HEADERS_FILE: &str = "headers.whdr";
@@ -195,6 +197,17 @@ impl StoreMeta {
     /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on serialization/write failures or
     /// if invoked on a partially loaded [`StoreMeta`].
     pub fn save(&mut self) -> Result<(), CoreError> {
+        self.save_without_sites()?;
+        self.save_sites()
+    }
+
+    /// Persists `contigs.json`, `headers.whdr`, and `samples` without updating `alleles.wmeta` so
+    /// new variant sites do not become visible to concurrent readers before the catalog manifest
+    /// commits.
+    ///
+    /// # Errors
+    /// Same as [`Self::save`].
+    pub fn save_without_sites(&mut self) -> Result<(), CoreError> {
         if !self.headers_loaded {
             return Err(CoreError::Storage(
                 "refusing to save partially loaded StoreMeta".to_owned(),
@@ -210,15 +223,9 @@ impl StoreMeta {
         let hdr_bytes = self.headers.wire_encode()?;
         atomic_write_bytes(&self.root.join(HEADERS_FILE), &hdr_bytes)?;
 
-        self.save_sites()?;
-
         self.samples.save()?;
 
-        let removed_legacy_alleles =
-            remove_file_if_exists(&self.root.join(LEGACY_ALLELES_JSON_FILE))?;
-        let removed_legacy_owners =
-            remove_file_if_exists(&self.root.join(LEGACY_ALLELE_OWNERS_FILE))?;
-        if removed_legacy_alleles || removed_legacy_owners {
+        if remove_file_if_exists(&self.root.join(LEGACY_ALLELE_OWNERS_FILE))? {
             sync_dir(&self.root)?;
         }
         Ok(())
@@ -336,7 +343,7 @@ fn read_text(path: &Path) -> Result<String, CoreError> {
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))
 }
 
-fn remove_file_if_exists(path: &Path) -> Result<bool, CoreError> {
+pub(super) fn remove_file_if_exists(path: &Path) -> Result<bool, CoreError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -344,5 +351,151 @@ fn remove_file_if_exists(path: &Path) -> Result<bool, CoreError> {
             "remove legacy {}: {err}",
             path.display()
         ))),
+    }
+}
+
+/// Returns the default persistent envelope-keyring path (`<store>/warptile_meta/keyring.wkey`).
+#[must_use]
+pub fn default_keyring_path(store_dir: &Path) -> PathBuf {
+    store_dir.join(META_DIR).join(KEYRING_FILE)
+}
+
+/// Opens (or initializes with `0600` permissions) the [`FileEnvelopeKeyring`] for a mutating CLI
+/// command unless `--plaintext` was explicitly requested.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for a remote store without `--keyring` or `--local-state-dir`, and
+/// propagates [`FileEnvelopeKeyring::open`] errors.
+pub fn open_keyring_for_write(
+    access: &StoreAccessArgs,
+) -> Result<Option<Arc<FileEnvelopeKeyring>>, CoreError> {
+    if access.plaintext {
+        return Ok(None);
+    }
+    let path = match &access.keyring {
+        Some(p) => p.clone(),
+        None => default_keyring_path(&access.local_state_root()?),
+    };
+    if access.keyring.is_none() && access.local_state_dir.is_none() && access.is_remote()? {
+        let earlier = if path.exists() {
+            format!(
+                " An earlier version left this store's keys in {}: move that file to a permanent place first.",
+                path.display()
+            )
+        } else {
+            String::new()
+        };
+        return Err(CoreError::Codec(format!(
+            "writing an encrypted gs:// store needs a permanent key location: pass --keyring FILE or --local-state-dir DIR (or --plaintext to store unencrypted).{earlier}"
+        )));
+    }
+    FileEnvelopeKeyring::open(path).map(Arc::new).map(Some)
+}
+
+/// Opens an existing [`FileEnvelopeKeyring`] for a read-only CLI command (`query`, `an`, `export`,
+/// `inspect`) without creating stray keyring files in `--plaintext` stores.
+///
+/// # Errors
+/// Returns [`CoreError::NotFound`] if `--keyring` was explicitly supplied and does not exist, or
+/// propagates [`FileEnvelopeKeyring::open_readonly`] verification errors.
+pub fn open_keyring_for_read(
+    access: &StoreAccessArgs,
+) -> Result<Option<Arc<FileEnvelopeKeyring>>, CoreError> {
+    if access.plaintext {
+        return Ok(None);
+    }
+    if let Some(explicit) = &access.keyring {
+        if !explicit.exists() {
+            return Err(CoreError::NotFound(format!(
+                "keyring file {}",
+                explicit.display()
+            )));
+        }
+        return FileEnvelopeKeyring::open_readonly(explicit)
+            .map(Arc::new)
+            .map(Some);
+    }
+    let default_path = default_keyring_path(&access.local_state_root()?);
+    if default_path.exists() {
+        FileEnvelopeKeyring::open_readonly(default_path)
+            .map(Arc::new)
+            .map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use warptile_core::{AllelePayload, CoordSystemDigest, LocusAnchor, VariantClass};
+    use warptile_io::CohortVariantSite;
+
+    use super::*;
+
+    #[test]
+    fn save_without_sites_preserves_legacy_alleles_json_until_save_sites() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_root = dir.path().join(META_DIR);
+        fs::create_dir_all(&meta_root).unwrap();
+
+        let anchor = LocusAnchor::Linear {
+            contig: ContigId(1),
+            pos_0based: 99,
+            ref_len: 1,
+        };
+        let payload = AllelePayload::LinearAlt {
+            ref_bases: b"A".to_vec(),
+            alt_bases: b"G".to_vec(),
+        };
+        let uid = AlleleUid::compute(
+            CoordSystemDigest::from_descriptor("GRCh38"),
+            &anchor,
+            &payload,
+        );
+        let site = CohortVariantSite {
+            contig: ContigId(1),
+            pos_0based: 99,
+            ref_bases: b"A".to_vec(),
+            alt_bases: b"G".to_vec(),
+            allele_uid: uid,
+            variant_class: VariantClass::Snv,
+            record_id: None,
+        };
+        let mut legacy = BTreeMap::new();
+        legacy.insert("site_0".to_owned(), site);
+        let legacy_path = meta_root.join(LEGACY_ALLELES_JSON_FILE);
+        fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let mut meta = StoreMeta::load_for_change(dir.path()).unwrap();
+        meta.save_without_sites().unwrap();
+
+        assert!(
+            legacy_path.exists(),
+            "legacy alleles.json must survive if a write stops after save_without_sites()"
+        );
+        let mut reopened = StoreMeta::load_minimal(dir.path()).unwrap();
+        reopened.ensure_alleles_loaded().unwrap();
+        assert_eq!(reopened.sorted_sites().unwrap().len(), 1);
+        assert_eq!(
+            reopened.sorted_sites().unwrap().first().unwrap().allele_uid,
+            uid
+        );
+
+        meta.save_sites().unwrap();
+        assert!(meta_root.join(ALLELES_WMETA_FILE).exists());
+        assert!(
+            !legacy_path.exists(),
+            "legacy alleles.json should be removed once alleles.wmeta is persisted"
+        );
+        let mut after = StoreMeta::load_minimal(dir.path()).unwrap();
+        after.ensure_alleles_loaded().unwrap();
+        assert_eq!(after.sorted_sites().unwrap().len(), 1);
+        assert_eq!(
+            after.sorted_sites().unwrap().first().unwrap().allele_uid,
+            uid
+        );
     }
 }

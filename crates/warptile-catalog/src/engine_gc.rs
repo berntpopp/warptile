@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStoreExt as _};
-use warptile_core::{CoreError, SubjectStripeId};
+use warptile_core::{CoreError, SnapshotSeq};
 
 use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::engine_rebase::collect_referenced_keys;
@@ -34,10 +34,10 @@ pub(crate) const DATA_KINDS: [&str; 7] = [
 impl WarptileEngine {
     /// Deletes unreferenced objects under `data/`.
     ///
-    /// An unreferenced object may belong to another writer's commit in progress (a bulk load
-    /// uploads tiles long before its manifest). It is deleted only if that is impossible: this
-    /// engine's own commits superseded it, its stripe was compacted past its generation, its WAL
-    /// epoch is fenced off, or it is older than `EngineConfig::gc_grace`.
+    /// An unreferenced object may still be read by a concurrent reader on an older snapshot or
+    /// belong to another writer's commit in progress. Superseded and old-generation objects are
+    /// deleted only once older than `EngineConfig::gc_grace` (or immediately when `gc_grace` is
+    /// zero), along with unreferenced WAL segments whose epoch is fenced off.
     ///
     /// Returns the number of deleted objects.
     ///
@@ -84,9 +84,47 @@ impl WarptileEngine {
 
         let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
         let cutoff = now_epoch_ms().saturating_sub(grace_ms);
+        let mut recent_packs: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+        if !grace.is_zero() {
+            let mut read_pages: BTreeSet<String> =
+                page_keys(&pages).into_iter().map(str::to_owned).collect();
+            let mut replaced_ms = latest.created_at_epoch_ms;
+            let mut seq = latest.seq;
+            while replaced_ms >= cutoff && seq.0 > 0 {
+                seq = SnapshotSeq(seq.0.saturating_sub(1));
+                let older = match self.manifests.load(seq).await {
+                    Ok(older) => older,
+                    Err(CoreError::NotFound(_)) => break,
+                    Err(e) => return Err(e),
+                };
+                replaced_ms = older.created_at_epoch_ms;
+                let mut older_pages = older.partitions.without_people();
+                older_pages.tile.retain(|_, key| !read_pages.contains(key));
+                older_pages.vec.retain(|_, key| !read_pages.contains(key));
+                older_pages
+                    .vectors
+                    .retain(|_, key| !read_pages.contains(key));
+                older_pages.ann.retain(|_, key| !read_pages.contains(key));
+                older_pages.tiles.retain(|_, key| !read_pages.contains(key));
+                older_pages
+                    .annotations
+                    .retain(|_, key| !read_pages.contains(key));
+                match CatalogPartitions::load(&self.manifests, &older_pages).await {
+                    Ok(parts) => {
+                        collect_referenced_keys(&older, &parts, &mut live);
+                        read_pages.extend(page_keys(&older_pages).into_iter().map(str::to_owned));
+                        for (page, key) in &older.partitions.pack {
+                            recent_packs.entry(*page).or_default().insert(key.clone());
+                        }
+                    }
+                    Err(CoreError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let owners = PackOwners {
             latest: &latest,
-            recent: &BTreeMap::new(),
+            recent: &recent_packs,
         };
         let packs = self.users_of_packs(packs, &owners).await?.into_iter();
         let packs = packs.filter(|(_, user)| *user == PackUse::Nobody);
@@ -94,12 +132,8 @@ impl WarptileEngine {
         objects.extend(packs.map(|(file, _)| file));
         let doomed = objects.into_iter().filter(|file| {
             let key = file.path.as_str();
-            self.writer.superseded.contains(key)
-                || grace.is_zero()
-                || file.changed_ms < cutoff
-                || tile_stripe_generation(key).is_some_and(|(stripe, generation)| {
-                    generation <= latest_parts.generation(stripe)
-                })
+            let past_grace = grace.is_zero() || file.changed_ms < cutoff;
+            past_grace
                 || (is_segment_key(key)
                     && segment_epoch(key).is_some_and(|e| e < latest.wal_floor_epoch))
         });
@@ -161,20 +195,6 @@ pub(crate) fn page_keys(ptrs: &PartitionPointers) -> BTreeSet<&str> {
         .chain(ptrs.annotations.values())
         .map(String::as_str)
         .collect()
-}
-
-/// Parses `(stripe, generation)` from a `.../s{stripe}_gen{generation}_{uid}.wtl[.col]` key.
-///
-/// Compactions of one stripe are serialized by the manifest, so a tile that is unreferenced and
-/// not newer than the stripe's committed generation can never be committed.
-fn tile_stripe_generation(key: &str) -> Option<(SubjectStripeId, u64)> {
-    let name = key.rsplit('/').next()?;
-    let (stripe, rest) = name.strip_prefix('s')?.split_once("_gen")?;
-    let (generation, _) = rest.split_once('_')?;
-    Some((
-        SubjectStripeId(stripe.parse().ok()?),
-        generation.parse().ok()?,
-    ))
 }
 
 /// Every object below `root`.

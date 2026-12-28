@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use rayon::prelude::*;
 use warptile_core::{AlleleUid, ContigId, CoreError};
 
+use crate::analytics_blocks::vectorised;
 use crate::analytics_loco_memory::half_of_free_memory;
 use crate::analytics_prune::{Correlated, SITES_PER_WINDOW, too_long};
 use crate::analytics_site_planes::{AllelesByWindow, SitePlan, SitePlanes, allele_window};
@@ -92,16 +93,29 @@ impl WarptileEngine {
                         near.sites.pop_front();
                     }
                     let is_index = p <= rule.index_p;
-                    let others: Vec<usize> = near
-                        .sites
-                        .par_iter()
-                        .filter(|(_, other, _)| {
-                            let other = found.get(*other);
-                            is_index || other.is_some_and(|(_, p)| *p <= rule.index_p)
-                        })
-                        .filter(|(.., other)| site.is_above(other, rule.min_r2))
-                        .map(|(_, other, _)| *other)
-                        .collect();
+                    let is_linked = |other: usize| {
+                        is_index || found.get(other).is_some_and(|(_, p)| *p <= rule.index_p)
+                    };
+                    let others: Vec<usize> = if near.sites.len() >= 32 {
+                        near.sites
+                            .par_iter()
+                            .filter(|(_, other, _)| is_linked(*other))
+                            .filter(|(.., other)| site.is_above(other, rule.min_r2))
+                            .map(|(_, other, _)| *other)
+                            .collect()
+                    } else {
+                        vectorised(
+                            #[inline(always)]
+                            || {
+                                near.sites
+                                    .iter()
+                                    .filter(|(_, other, _)| is_linked(*other))
+                                    .filter(|(.., other)| site.is_above_inner(other, rule.min_r2))
+                                    .map(|(_, other, _)| *other)
+                                    .collect()
+                            },
+                        )
+                    };
                     let own = found.len();
                     for other in &others {
                         if let Some(linked) = linked.get_mut(*other) {
@@ -128,12 +142,14 @@ fn near_an_index(p_values: &BTreeMap<AlleleUid, f64>, rule: &ClumpRule) -> Allel
     let place = |uid| allele_linear_locus(uid).map(|(contig, pos, _)| (contig, pos));
     let indices = p_values.iter().filter(|(_, p)| **p <= rule.index_p);
     let indices: BTreeSet<(ContigId, u32)> = indices.filter_map(|(uid, _)| place(uid)).collect();
+    let span = rule.bases.saturating_sub(1);
     let mut out = AllelesByWindow::new();
     for uid in p_values.keys() {
         let (Some((contig, pos)), Some(window)) = (place(uid), allele_window(uid)) else {
             continue;
         };
-        let around = pos.saturating_sub(rule.bases)..=pos.saturating_add(rule.bases);
+        // Members must be strictly less than `rule.bases` away (`|pos - index| <= bases - 1`).
+        let around = pos.saturating_sub(span)..=pos.saturating_add(span);
         let mut near = indices.range((contig, *around.start())..=(contig, *around.end()));
         if near.next().is_some() {
             out.entry(window).or_default().insert(*uid);

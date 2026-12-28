@@ -62,48 +62,51 @@ impl WarptileEngine {
             if ctx.manifest.contig_kind(window.contig) != ContigPloidyKind::Mitochondrial {
                 continue;
             }
-            let selected = alleles.map(|all| all.get(&window));
-            let mut known: BTreeMap<(u32, AlleleUid), Fractions> = BTreeMap::new();
-            for (stripe, members) in &stripes {
-                for fact in load_live_facts_of(ctx, window, *stripe, members)? {
-                    let Fact::Call(call) = fact else {
-                        continue;
-                    };
-                    let uid = call.allele_uid;
-                    let is_selected =
-                        selected.is_none_or(|all| all.is_some_and(|all| all.contains(&uid)));
-                    let locus = allele_linear_locus(&uid).filter(|_| is_selected);
-                    if let (Some((_, pos, _)), Some(level)) = (locus, call.heteroplasmy) {
-                        let allele = known.entry((pos, uid)).or_default();
-                        let person = allele.entry(call.subject).or_default();
-                        person.push((call.modality, level));
+            self.leaving_tile_cache(window, || -> Result<(), CoreError> {
+                let selected = alleles.map(|all| all.get(&window));
+                let mut known: BTreeMap<(u32, AlleleUid), Fractions> = BTreeMap::new();
+                for (stripe, members) in &stripes {
+                    for fact in load_live_facts_of(ctx, window, *stripe, members)? {
+                        let Fact::Call(call) = fact else {
+                            continue;
+                        };
+                        let uid = call.allele_uid;
+                        let is_selected =
+                            selected.is_none_or(|all| all.is_some_and(|all| all.contains(&uid)));
+                        let locus = allele_linear_locus(&uid).filter(|_| is_selected);
+                        if let (Some((_, pos, _)), Some(level)) = (locus, call.heteroplasmy) {
+                            let allele = known.entry((pos, uid)).or_default();
+                            let person = allele.entry(call.subject).or_default();
+                            person.push((call.modality, level));
+                        }
                     }
                 }
-            }
-            let (wanted, numbers) = people_to_read(pairs, &pairs_of, &known);
-            let calls = calls_of_people(ctx, window, &wanted)?;
-            for (((allele, calls), numbers), of_allele) in
-                wanted.iter().zip(calls).zip(numbers).zip(known.values())
-            {
-                let persons = allele.persons.as_chunks::<2>().0.iter();
-                let calls = calls.as_chunks::<2>().0;
-                for ((persons, calls), pair) in persons.zip(calls).zip(numbers) {
-                    let [child, mother] = persons;
-                    let [of_child, of_mother] = calls;
-                    let fractions = [(child, of_child), (mother, of_mother)]
-                        .map(|(person, call)| fraction(of_allele.get(person)?, call));
-                    if fractions.iter().flatten().any(|f| *f >= least) {
-                        out.push(PairFractions {
-                            window,
-                            pos_0based: allele.pos,
-                            allele_uid: allele.uid,
-                            pair,
-                            fractions,
-                            calls: *calls,
-                        });
+                let (wanted, numbers) = people_to_read(pairs, &pairs_of, &known);
+                let calls = calls_of_people(ctx, window, &wanted)?;
+                for (((allele, calls), numbers), of_allele) in
+                    wanted.iter().zip(calls).zip(numbers).zip(known.values())
+                {
+                    let persons = allele.persons.as_chunks::<2>().0.iter();
+                    let calls = calls.as_chunks::<2>().0;
+                    for ((persons, calls), pair) in persons.zip(calls).zip(numbers) {
+                        let [child, mother] = persons;
+                        let [of_child, of_mother] = calls;
+                        let fractions = [(child, of_child), (mother, of_mother)]
+                            .map(|(person, call)| fraction(of_allele.get(person)?, call));
+                        if fractions.iter().flatten().any(|f| *f >= least) {
+                            out.push(PairFractions {
+                                window,
+                                pos_0based: allele.pos,
+                                allele_uid: allele.uid,
+                                pair,
+                                fractions,
+                                calls: *calls,
+                            });
+                        }
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(out)
     }

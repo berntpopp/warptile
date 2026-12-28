@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_core::{
     AlleleUid, ContigId, CoreError, ModalitySlot, PrecedenceOrder, VariantClass, WindowId,
@@ -18,6 +19,7 @@ use crate::analytics_case_control::{
 use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
 use crate::analytics_dosages::DosageSummary;
 use crate::analytics_model::GeneticModel;
+use crate::analytics_planes::{Plane, plane_of};
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::analytics_stats::RegressionSums;
 use crate::engine::WarptileEngine;
@@ -25,8 +27,9 @@ use crate::ordered::map_in_order;
 use crate::query::QueryContext;
 use crate::query_window::{RegionRequest, windows_in_range};
 
-/// Alleles that are tested together if few of their dosages are not whole copies, which need much memory.
-const SITES_AT_ONCE: usize = 32;
+/// Alleles tested together without fractional dosages; with them, [`DOSAGE_SITES_AT_ONCE`].
+const SITES_AT_ONCE: usize = 128;
+const DOSAGE_SITES_AT_ONCE: usize = 32;
 
 /// Per-site multi-trait `X^T · Y` vector returned by [`WarptileEngine::gwas_xty`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,6 +126,15 @@ enum Model {
 }
 
 impl GwasPlan {
+    const fn new(index: SubjectIndex, modality: Option<ModalitySlot>, model: Model) -> Self {
+        Self {
+            index,
+            modality,
+            model,
+            genetic_model: GeneticModel::Additive,
+        }
+    }
+
     /// Per trait, the covariates left out because all its subjects share one value.
     #[must_use]
     pub fn constant_covariates(&self) -> &[Vec<String>] {
@@ -184,13 +196,23 @@ impl GwasPlan {
         sites: &[SiteGenotypes],
         cache: &mut NullCache,
     ) -> Vec<(Vec<GwasTraitResult>, Vec<CaseControlCounts>)> {
-        if let Model::Adjusted(model) = &self.model
-            && self.genetic_model == GeneticModel::Additive
-        {
-            let results = model.regress(sites).into_iter();
-            return results.map(|traits| (traits, Vec::new())).collect();
+        let min_par = match &self.model {
+            Model::Adjusted(m) if self.genetic_model == GeneticModel::Additive => {
+                let res = m.regress(sites);
+                return res.into_iter().map(|t| (t, Vec::new())).collect();
+            }
+            Model::CaseControl(_) | Model::Related(_) => 16,
+            Model::Simple(_) => 32,
+            Model::Adjusted(_) => usize::MAX,
+        };
+        if sites.len() >= min_par {
+            return sites
+                .par_iter()
+                .with_min_len(16)
+                .map_init(NullCache::new, |c, s| self.test(ctx, window, s, c))
+                .collect();
         }
-        let test = |site| self.test(ctx, window, site, cache);
+        let test = |s| self.test(ctx, window, s, cache);
         sites.iter().map(test).collect()
     }
 
@@ -294,9 +316,9 @@ impl WarptileEngine {
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError> {
         let mut index = SubjectIndex::live(self, modality)?;
+        index.accept_planes();
         let n_subjects = index.subjects.len();
         let model = if let Some(covariates) = covariates {
-            index.accept_planes();
             let model = AdjustedModel::new(phenotypes, covariates, n_subjects)?;
             Model::Adjusted(Box::new(model))
         } else {
@@ -304,12 +326,7 @@ impl WarptileEngine {
             let traits = traits.map(|(i, column)| TraitColumn::new(i, column, n_subjects));
             Model::Simple(traits.collect::<Result<_, _>>()?)
         };
-        Ok(GwasPlan {
-            index,
-            modality,
-            model,
-            genetic_model: GeneticModel::Additive,
-        })
+        Ok(GwasPlan::new(index, modality, model))
     }
 
     /// Prepares the case-control test of each trait: a logistic score test per allele, replaced by
@@ -349,15 +366,9 @@ impl WarptileEngine {
     ) -> Result<GwasPlan, CoreError> {
         let mut index = SubjectIndex::live(self, modality)?;
         index.accept_planes();
-        let kind = TraitKind::CaseControl;
         let n = index.subjects.len();
-        let model = CaseControlModel::new(kind, phenotypes, covariates, own, n)?;
-        Ok(GwasPlan {
-            index,
-            modality,
-            model: Model::CaseControl(model),
-            genetic_model: GeneticModel::Additive,
-        })
+        let model = CaseControlModel::new(TraitKind::CaseControl, phenotypes, covariates, own, n)?;
+        Ok(GwasPlan::new(index, modality, Model::CaseControl(model)))
     }
 
     /// Prepares the same test of quantitative traits as [`Self::gwas_plan`] for
@@ -373,15 +384,9 @@ impl WarptileEngine {
     ) -> Result<GwasPlan, CoreError> {
         let mut index = SubjectIndex::live(self, modality)?;
         index.accept_planes();
-        let kind = TraitKind::Quantitative;
         let n = index.subjects.len();
-        let model = CaseControlModel::new(kind, phenotypes, covariates, &[], n)?;
-        Ok(GwasPlan {
-            index,
-            modality,
-            model: Model::Related(model),
-            genetic_model: GeneticModel::Additive,
-        })
+        let model = CaseControlModel::new(TraitKind::Quantitative, phenotypes, covariates, &[], n)?;
+        Ok(GwasPlan::new(index, modality, Model::Related(model)))
     }
 
     /// Windows of `region` that hold data, in the order of results.
@@ -410,8 +415,7 @@ impl WarptileEngine {
         window: WindowId,
         alleles: Option<&BTreeSet<AlleleUid>>,
     ) -> Result<Vec<GwasSite>, CoreError> {
-        let mut out = Vec::new();
-        let mut cache = NullCache::new();
+        let (mut out, mut cache) = (Vec::new(), NullCache::new());
         if plan.is_empty() {
             return Ok(out);
         }
@@ -424,9 +428,15 @@ impl WarptileEngine {
         };
         let ctx = self.query_context();
         self.leaving_tile_cache(window, || {
-            let mut test = |sites: &mut Vec<SiteGenotypes>| {
-                let results = plan.test_all(ctx, window, sites, &mut cache);
-                for (site, (traits, case_control)) in sites.iter().zip(results) {
+            let mut pool: Vec<SiteGenotypes> = Vec::with_capacity(SITES_AT_ONCE);
+            let (mut len, mut dosages) = (0_usize, 0_usize);
+            let mut test = |pool: &mut [SiteGenotypes], len: &mut usize| {
+                let active = pool.get_mut(..*len).unwrap_or_default();
+                if active.is_empty() {
+                    return;
+                }
+                let results = plan.test_all(ctx, window, active, &mut cache);
+                for (site, (traits, case_control)) in active.iter_mut().zip(results) {
                     out.extend(site.uid.map(|allele_uid| GwasSite {
                         contig: window.contig,
                         pos_0based: site.pos,
@@ -434,24 +444,34 @@ impl WarptileEngine {
                         traits,
                         case_control,
                     }));
+                    site.reset();
                 }
-                sites.clear();
+                *len = 0;
             };
-            let mut sites = Vec::new();
-            let mut dosages = 0_usize;
             for_each_site(ctx, &plan.index, window, &request, |site| {
                 // An allele that is asked for can be one that a scan of all does not have.
                 if site.known && site.uid.is_some() {
                     dosages = dosages.saturating_add(site.differences.len());
-                    sites.push(std::mem::take(site));
-                    if sites.len() >= SITES_AT_ONCE || dosages > plan.index.subjects.len() {
-                        test(&mut sites);
+                    if len == pool.len() {
+                        pool.push(SiteGenotypes::default());
+                    }
+                    if let Some(slot) = pool.get_mut(len) {
+                        std::mem::swap(slot, site);
+                        len = len.saturating_add(1);
+                    }
+                    let limit = if dosages == 0 {
+                        SITES_AT_ONCE
+                    } else {
+                        DOSAGE_SITES_AT_ONCE
+                    };
+                    if len >= limit || dosages > plan.index.subjects.len() {
+                        test(&mut pool, &mut len);
                         dosages = 0;
                     }
                 }
                 Ok(())
             })?;
-            test(&mut sites);
+            test(&mut pool, &mut len);
             Ok::<_, CoreError>(())
         })?;
         Ok(out)
@@ -459,14 +479,12 @@ impl WarptileEngine {
 
     fn gwas_sites(&self, plan: &GwasPlan, region: GwasRegion) -> Result<Vec<GwasSite>, CoreError> {
         let mut out = Vec::new();
-        map_in_order(
-            &self.gwas_windows(region),
-            |&window| self.gwas_window(plan, region, window, None),
-            |part| {
-                out.extend(part);
-                Ok(())
-            },
-        )?;
+        let windows = self.gwas_windows(region);
+        let map = |&w: &WindowId| self.gwas_window(plan, region, w, None);
+        map_in_order(&windows, map, |part| {
+            out.extend(part);
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -495,6 +513,8 @@ struct TraitColumn {
     mean: f64,
     /// Centred values; `NaN` marks a missing phenotype.
     centred: Vec<f64>,
+    /// Subjects with a non-missing phenotype, one bit per subject.
+    mask: Plane,
     n: u64,
     y: f64,
     yy: f64,
@@ -508,8 +528,7 @@ impl TraitColumn {
                 values.len()
             )));
         }
-        let mut n = 0_u64;
-        let mut mean = 0.0;
+        let (mut n, mut mean) = (0_u64, 0.0);
         for value in values.iter().copied().flatten() {
             if !value.is_finite() {
                 return Err(CoreError::Codec(format!(
@@ -523,6 +542,7 @@ impl TraitColumn {
             .iter()
             .map(|v| v.map_or(f64::NAN, |v| v - mean))
             .collect();
+        let mask = plane_of(values.iter().map(Option::is_some));
         let present = || centred.iter().copied().filter(|v| !v.is_nan());
         Ok(Self {
             mean,
@@ -530,6 +550,7 @@ impl TraitColumn {
             y: present().sum(),
             yy: present().map(|v| v * v).sum(),
             centred,
+            mask,
         })
     }
 
@@ -564,6 +585,33 @@ impl TraitColumn {
                 sums.xy += x * y;
                 xty += x * (y + self.mean);
             }
+        }
+        if !site.planes[0].is_empty() || !site.planes[1].is_empty() {
+            let [one_plane, two_plane] = &site.planes;
+            let mut add_plane = |plane: &[u64], x: f64| -> u64 {
+                let mut count = 0_u64;
+                for (word_idx, (&word, &mask)) in plane.iter().zip(&self.mask).enumerate() {
+                    let mut bits = word & mask;
+                    if bits == 0 {
+                        continue;
+                    }
+                    count = count.saturating_add(u64::from(bits.count_ones()));
+                    let start = word_idx.saturating_mul(64);
+                    while bits != 0 {
+                        let bit = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+                        bits &= bits - 1;
+                        if let Some(&y) = self.centred.get(start.saturating_add(bit)) {
+                            sums.xy += x * y;
+                            xty += x * (y + self.mean);
+                        }
+                    }
+                }
+                count
+            };
+            let c1 = add_plane(one_plane, 1.0);
+            let c2 = add_plane(two_plane, 2.0);
+            ac = ac.saturating_add(c1).saturating_add(c2.saturating_mul(2));
+            sums.xx += u64_to_f64(c1.saturating_add(c2.saturating_mul(4)));
         }
         let haploid = site
             .haploid

@@ -26,6 +26,8 @@ mod genotype;
 mod gt_planes;
 mod held_capsules;
 mod io_helpers;
+mod multi_bulk;
+mod multi_bulk_sweep;
 mod notes;
 mod open_facts;
 mod own_calls;
@@ -36,6 +38,7 @@ mod reference;
 mod sample_slots;
 mod site;
 mod site_index;
+mod site_info;
 mod source;
 mod spool;
 mod sv;
@@ -49,6 +52,10 @@ pub use self::bulk_stream::{
 pub use self::collapse::collapse_hom_ref_blocks;
 pub use self::dosages::{
     AlleleDosages, DOSAGE_UNITS, DosageCounts, DosageField, dosage_field, read_dosages,
+};
+pub use self::multi_bulk::{
+    DEFAULT_WAVE_FILES, PlannedFile, WaveOutput, inspect_vcf_headers, stream_vcf_wave_bulk,
+    wave_file_limit,
 };
 pub use self::notes::IngestNotes;
 pub(crate) use self::record::ploidy_exception;

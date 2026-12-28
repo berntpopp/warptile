@@ -423,6 +423,17 @@ impl HeaderTemplateStore {
         self.registrations = self.registrations.saturating_add(additional);
     }
 
+    /// Retains only templates for which `keep(&digest)` returns `true`, returning the number of
+    /// removed templates.
+    pub fn retain(&mut self, mut keep: impl FnMut(&[u8; 32]) -> bool) -> usize {
+        let before = self.templates.len();
+        self.templates.retain(|digest, _| keep(digest));
+        if self.templates.is_empty() {
+            self.registrations = 0;
+        }
+        before.saturating_sub(self.templates.len())
+    }
+
     /// Reconstructs the header of a callset whose template digest is `digest`.
     ///
     /// # Errors
@@ -492,7 +503,7 @@ impl HeaderTemplateStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{reconstruct_header, split_vcf_header};
+    use super::{HeaderTemplateStore, reconstruct_header, split_vcf_header};
 
     #[test]
     fn lines_are_exact_and_framing_is_normalized() {
@@ -505,5 +516,33 @@ mod tests {
             assert_eq!(rebuilt.ok().as_deref(), Some(lf), "{text:?}");
         }
         assert!(split_vcf_header(&lf.replace("S 1", "")).is_err());
+    }
+
+    #[test]
+    fn retain_scrubs_unreferenced_templates() -> Result<(), warptile_core::CoreError> {
+        let h1 = "##fileformat=VCFv4.5\n##INFO=<ID=A,Number=1,Type=Integer,Description=\"a\">\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+        let h2 = "##fileformat=VCFv4.5\n##INFO=<ID=B,Number=1,Type=Integer,Description=\"b\">\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2\n";
+        let mut store = HeaderTemplateStore::new();
+        let (d1, diff1) = store.ingest_vcf_header(h1)?;
+        let (d2, diff2) = store.ingest_vcf_header(h2)?;
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.retain(|_| true), 0);
+        assert_eq!(store.retain(|sha| *sha == d1), 1);
+        assert_eq!(store.len(), 1);
+        assert!(store.contains(&d1));
+        assert!(!store.contains(&d2));
+        assert_eq!(store.reconstruct(&d1, &diff1).ok().as_deref(), Some(h1));
+        assert!(store.reconstruct(&d2, &diff2).is_err());
+
+        let encoded = store.wire_encode()?;
+        let decoded = HeaderTemplateStore::wire_decode(&encoded)?;
+        assert_eq!(decoded, store);
+
+        assert_eq!(store.retain(|_| false), 1);
+        assert!(store.is_empty());
+        assert_eq!(store.registrations(), 0);
+        Ok(())
     }
 }

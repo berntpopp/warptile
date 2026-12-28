@@ -24,26 +24,32 @@ use crate::record_codec::{decode_partition, partition_byte};
 use crate::site_calls::SiteCalls;
 
 thread_local! {
-    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+    static ZSTD_COMPRESSOR: RefCell<Option<(zstd::bulk::Compressor<'static>, i32)>> =
         const { RefCell::new(None) };
 }
 
-/// Compresses `plain` using a thread-local reusable Zstd `CCtx` initialized once at [`ZSTD_LEVEL`].
-pub(crate) fn compress_zstd_tl(plain: &[u8]) -> Result<Vec<u8>, CoreError> {
+/// Compresses `plain` using a thread-local reusable Zstd `CCtx`.
+pub(crate) fn compress_zstd_tl(plain: &[u8], level: i32) -> Result<Vec<u8>, CoreError> {
     ZSTD_COMPRESSOR.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             if guard.is_none() {
-                let created = zstd::bulk::Compressor::new(ZSTD_LEVEL)
+                let created = zstd::bulk::Compressor::new(level)
                     .map_err(|e| CoreError::Codec(format!("zstd compressor init failed: {e}")))?;
-                *guard = Some(created);
+                *guard = Some((created, level));
             }
-            if let Some(compressor) = guard.as_mut() {
+            if let Some((compressor, cached_level)) = guard.as_mut() {
+                if *cached_level != level {
+                    compressor
+                        .set_compression_level(level)
+                        .map_err(|e| CoreError::Codec(format!("zstd compression failed: {e}")))?;
+                    *cached_level = level;
+                }
                 return compressor
                     .compress(plain)
                     .map_err(|e| CoreError::Codec(format!("zstd compression failed: {e}")));
             }
         }
-        zstd::bulk::compress(plain, ZSTD_LEVEL)
+        zstd::bulk::compress(plain, level)
             .map_err(|e| CoreError::Codec(format!("zstd compression failed: {e}")))
     })
 }
@@ -124,6 +130,8 @@ pub(crate) struct SectionCtx<'a> {
     pub raw_sections: bool,
     /// Stored header bytes when [`crate::MODE_FLAG_HEADER_BOUND`] is set.
     pub bound_header: Option<&'a [u8]>,
+    /// Compression level of sections written with this context.
+    pub zstd_level: i32,
 }
 
 impl SectionCtx<'_> {
@@ -170,7 +178,7 @@ pub(crate) fn seal_section(
         w.into_bytes()
     } else {
         let plain = Zeroizing::new(w.into_bytes());
-        let compressed = compress_zstd_tl(&plain)?;
+        let compressed = compress_zstd_tl(&plain, ctx.zstd_level)?;
         let aad = ctx.aad(section_id);
         match ctx.cryptor {
             Some(cryptor) => cryptor.encrypt_with_aad(ctx.subject, &compressed, &aad)?,
@@ -250,7 +258,7 @@ pub(crate) fn seal_directory(ctx: SectionCtx<'_>, raw_dir: &[u8]) -> Result<Vec<
     w.write_raw(raw_dir);
     let raw_len = wire_u32(w.len(), "directory raw length")?;
     let plain = Zeroizing::new(w.into_bytes());
-    let compressed = compress_zstd_tl(&plain)?;
+    let compressed = compress_zstd_tl(&plain, ZSTD_LEVEL)?;
     let mut framed = Zeroizing::new(Vec::with_capacity(compressed.len().saturating_add(4)));
     framed.extend_from_slice(&raw_len.to_le_bytes());
     framed.extend_from_slice(&compressed);

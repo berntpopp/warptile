@@ -177,6 +177,11 @@ impl Cell {
         self.has(HAS_DEPTH)
     }
 
+    /// `true` if `GQ`, `DP`, or `MIN_DP` is present on this cell.
+    pub(super) const fn has_quality_or_depth(self) -> bool {
+        self.has_depth() || !self.has(NO_GQ) || !self.has(NO_DEPTH)
+    }
+
     /// The call, if it is a hom-ref one with usual values and without reads of other alleles.
     pub(super) fn plain_ref(self) -> Option<RefQuality> {
         let copies = self.gt.ref_copies()?;

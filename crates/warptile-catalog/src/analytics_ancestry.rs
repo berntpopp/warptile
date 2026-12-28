@@ -33,6 +33,12 @@ struct Population {
     mean: Vec<f64>,
     /// Lower rows of the covariance of a new person.
     covariance: Vec<Vec<f64>>,
+    /// Cached Cholesky factor of `covariance` for the zero-variance case.
+    lower: Vec<Vec<f64>>,
+    /// Sum of log diagonal entries of `lower`.
+    log_det: f64,
+    /// Constant terms of the log t-density (independent of `scores` and `variances`).
+    log_const: f64,
     freedom: f64,
 }
 
@@ -126,17 +132,43 @@ impl AncestryModel {
             *value /= freedom;
         }
 
+        let dimensions = usize_to_f64(components);
+        let mut group_counts = vec![0_usize; groups.len()];
+        for &(group, _) in &names {
+            if let Some(slot) = groups
+                .iter()
+                .position(|name| *name == group)
+                .and_then(|idx| group_counts.get_mut(idx))
+            {
+                *slot = slot.saturating_add(1);
+            }
+        }
         let classes = scatters.into_iter().map(|(group, count, mean, mut sums)| {
             let freedom = count - 1.0 + SHARED;
             for (sum, all) in sums.iter_mut().flatten().zip(shared.iter().flatten()) {
                 // The mean is uncertain, too.
                 *sum = SHARED.mul_add(*all, *sum) / freedom * (1.0 + 1.0 / count);
             }
-            cholesky(&sums, f64::MIN_POSITIVE)?;
+            let lower = cholesky(&sums, f64::MIN_POSITIVE)?;
+            let log_det: f64 = lower
+                .iter()
+                .filter_map(|row| row.last())
+                .map(|v| v.ln())
+                .sum();
+            let group_idx = groups.iter().position(|name| *name == group)?;
+            let siblings = group_counts.get(group_idx).copied().unwrap_or(1);
+            let half = f64::midpoint(freedom, dimensions);
+            let log_const = ln_gamma(half)
+                - ln_gamma(0.5 * freedom)
+                - 0.5 * dimensions * (freedom * PI).ln()
+                - usize_to_f64(siblings).ln();
             Some(Population {
-                group: groups.iter().position(|name| *name == group)?,
+                group: group_idx,
                 mean,
                 covariance: sums,
+                lower,
+                log_det,
+                log_const,
                 freedom,
             })
         });
@@ -166,35 +198,34 @@ impl AncestryModel {
         let mut typical = vec![0.0_f64; self.groups.len()];
         let mut logs = Vec::with_capacity(self.classes.len());
         let dimensions = usize_to_f64(self.components);
+        let zero_variance = variances.iter().all(|v| *v == 0.0);
+        let mut apart = vec![0.0_f64; self.components];
         for class in &self.classes {
-            let mut covariance = class.covariance.clone();
-            for (row, variance) in covariance.iter_mut().zip(variances) {
-                if let Some(diagonal) = row.last_mut() {
-                    *diagonal += variance;
+            let (lower_owned, size);
+            let lower = if zero_variance {
+                size = class.log_det;
+                &class.lower
+            } else {
+                let mut covariance = class.covariance.clone();
+                for (row, variance) in covariance.iter_mut().zip(variances) {
+                    if let Some(diagonal) = row.last_mut() {
+                        *diagonal += variance;
+                    }
                 }
+                lower_owned = cholesky(&covariance, f64::MIN_POSITIVE)?;
+                size = lower_owned
+                    .iter()
+                    .filter_map(|row| row.last())
+                    .map(|v| v.ln())
+                    .sum();
+                &lower_owned
+            };
+            for ((dst, x), m) in apart.iter_mut().zip(scores).zip(&class.mean) {
+                *dst = x - m;
             }
-            let lower = cholesky(&covariance, f64::MIN_POSITIVE)?;
-            let apart: Vec<f64> = scores.iter().zip(&class.mean).map(|(x, m)| x - m).collect();
-            let distance: f64 = solve_lower(&lower, &apart).iter().map(|z| z * z).sum();
-            let size: f64 = lower
-                .iter()
-                .filter_map(|row| row.last())
-                .map(|v| v.ln())
-                .sum();
+            let distance: f64 = solve_lower(lower, &apart).iter().map(|z| z * z).sum();
             let half = f64::midpoint(class.freedom, dimensions);
-            let siblings = self
-                .classes
-                .iter()
-                .filter(|c| c.group == class.group)
-                .count();
-            logs.push(
-                ln_gamma(half)
-                    - ln_gamma(0.5 * class.freedom)
-                    - 0.5 * dimensions * (class.freedom * PI).ln()
-                    - size
-                    - half * (distance / class.freedom).ln_1p()
-                    - usize_to_f64(siblings).ln(),
-            );
+            logs.push(class.log_const - size - half * (distance / class.freedom).ln_1p());
             // The distance divided by the number of components follows an F distribution.
             let whole = class.freedom + distance;
             let share = regularized_beta(

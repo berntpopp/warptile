@@ -103,65 +103,87 @@ impl WarptileEngine {
                 add_to_people(&sites, &terms.collect::<Vec<Terms>>(), sums);
             }
         })?;
-        let all = usize_to_f64(loadings.count);
-        let mut out = Projection {
-            alleles,
-            factors: vec![0.0; width],
-            errors: vec![0.0; width],
-            ..Projection::default()
-        };
-
-        let mut placed = 0_usize;
-        for person in 0..people {
-            let row: Vec<f64> = sums
-                .iter()
-                .filter_map(|b| b.get(person))
-                .flatten()
-                .copied()
-                .collect();
-            let (along, rest) = row.split_at_checked(width).unwrap_or_default();
-            let (weights, rest) = rest.split_at_checked(width).unwrap_or_default();
-            let [square, called, sum, ..] = *rest else {
-                continue;
-            };
-            out.called.push(called / all);
-            out.means.push(sum / called);
-            // As if the person had all genotypes.
-            let along: Vec<f64> = along.iter().zip(weights).map(|(x, w)| x / w).collect();
-            let explained: f64 = along.iter().map(|x| x * x).sum();
-            let left = (square / called - explained / all).max(0.0);
-            // The mean over fewer alleles has a larger variance.
-            let more = left * (1.0 / called - 1.0 / all).max(0.0);
-            placed = placed.saturating_add(usize::from(called > 0.0));
-            for ((x, value), (sum, error)) in along
-                .iter()
-                .zip(&loadings.eigenvalues)
-                .zip(out.factors.iter_mut().zip(&mut out.errors))
-            {
-                let factor = 1.0 / (1.0 - left / value);
-                let factor = if !correct {
-                    1.0
-                } else if factor > 0.0 && factor <= MOST_PULL {
-                    factor
-                } else {
-                    out.limited = out.limited.saturating_add(usize::from(called > 0.0));
-                    MOST_PULL
-                };
-                let variance = factor * factor * more / value;
-                if called > 0.0 {
-                    *sum += factor;
-                    *error += variance * usize_to_f64(loadings.people);
-                }
-                out.variances.push(variance);
-                out.scores.push(factor * x / (value * all).sqrt());
-            }
-        }
-        for sum in &mut out.factors {
-            *sum /= usize_to_f64(placed.max(1));
-        }
-        for error in &mut out.errors {
-            *error = (*error / usize_to_f64(placed.max(1))).sqrt();
-        }
-        Ok(out)
+        Ok(finish_projection(&sums, loadings, people, alleles, correct))
     }
+}
+
+fn finish_projection(
+    sums: &[Vec<[f64; COLUMNS]>],
+    loadings: &PcaLoadings,
+    people: usize,
+    alleles: usize,
+    correct: bool,
+) -> Projection {
+    let width = loadings.eigenvalues.len();
+    let all = usize_to_f64(loadings.count);
+    let mut out = Projection {
+        alleles,
+        factors: vec![0.0; width],
+        errors: vec![0.0; width],
+        ..Projection::default()
+    };
+    let mut placed = 0_usize;
+    for person in 0..people {
+        let row: Vec<f64> = sums
+            .iter()
+            .filter_map(|b| b.get(person))
+            .flatten()
+            .copied()
+            .collect();
+        let (along, rest) = row.split_at_checked(width).unwrap_or_default();
+        let (weights, rest) = rest.split_at_checked(width).unwrap_or_default();
+        let [square, called, sum, ..] = *rest else {
+            continue;
+        };
+        out.called.push(called / all);
+        out.means.push(sum / called);
+        // As if the person had all genotypes (guard `w > 0.0` to avoid `0/0` when called).
+        let along: Vec<f64> = along
+            .iter()
+            .zip(weights)
+            .map(|(x, w)| {
+                if called <= 0.0 {
+                    f64::NAN
+                } else if *w > 0.0 {
+                    x / w
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let explained: f64 = along.iter().map(|x| x * x).sum();
+        let left = (square / called - explained / all).max(0.0);
+        // The mean over fewer alleles has a larger variance.
+        let more = left * (1.0 / called - 1.0 / all).max(0.0);
+        placed = placed.saturating_add(usize::from(called > 0.0));
+        for ((x, value), (sum, error)) in along
+            .iter()
+            .zip(&loadings.eigenvalues)
+            .zip(out.factors.iter_mut().zip(&mut out.errors))
+        {
+            let factor = 1.0 / (1.0 - left / value);
+            let factor = if !correct {
+                1.0
+            } else if factor > 0.0 && factor <= MOST_PULL {
+                factor
+            } else {
+                out.limited = out.limited.saturating_add(usize::from(called > 0.0));
+                MOST_PULL
+            };
+            let variance = factor * factor * more / value;
+            if called > 0.0 {
+                *sum += factor;
+                *error += variance * usize_to_f64(loadings.people);
+            }
+            out.variances.push(variance);
+            out.scores.push(factor * x / (value * all).sqrt());
+        }
+    }
+    for sum in &mut out.factors {
+        *sum /= usize_to_f64(placed.max(1));
+    }
+    for error in &mut out.errors {
+        *error = (*error / usize_to_f64(placed.max(1))).sqrt();
+    }
+    out
 }

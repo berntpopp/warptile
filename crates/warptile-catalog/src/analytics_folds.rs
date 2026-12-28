@@ -9,9 +9,12 @@
 
 use std::ops::Range;
 
+use warptile_core::bits::numbers;
+
 use crate::analytics::usize_to_f64;
 use crate::analytics_dense::{Matrix, dot};
 use crate::analytics_loco_memory::as_u64;
+use crate::analytics_sites::SiteGenotypes;
 
 const FOLDS: usize = 5;
 /// Fewer people cannot be predicted from each other.
@@ -69,6 +72,20 @@ impl Folds {
         self.n_words().saturating_mul(64)
     }
 
+    /// Slot of the `nth` participating subject (`0..self.subjects`).
+    pub(crate) fn compact_slot(&self, nth: u32) -> Option<u32> {
+        let nth = usize::try_from(nth).ok()?;
+        if nth >= self.subjects {
+            return None;
+        }
+        let words_per_fold = self.words.first().map_or(0, Range::len);
+        let slot = (nth % FOLDS)
+            .saturating_mul(words_per_fold)
+            .saturating_mul(64)
+            .saturating_add(nth / FOLDS);
+        u32::try_from(slot).ok()
+    }
+
     /// Slots of each fold.
     pub(crate) fn ranges(&self) -> impl Iterator<Item = Range<usize>> {
         let words = self.words.iter();
@@ -106,6 +123,7 @@ pub(crate) struct Variant {
 
 impl Variant {
     /// `None` if nobody has a genotype.
+    #[cfg(test)]
     pub(crate) fn new(
         folds: &Folds,
         carriers: &[(u32, u8)],
@@ -119,23 +137,60 @@ impl Variant {
             let slot = folds.slots.get(usize::try_from(subject).ok()?);
             slot.copied().flatten()
         };
-        let mark = |plane: &mut [u64], slot: u32| {
-            let word = usize::try_from(slot / 64).ok();
-            if let Some(word) = word.and_then(|word| plane.get_mut(word)) {
-                *word |= 1 << (slot % 64);
-            }
-        };
         for &(subject, copies) in carriers {
             if let Some(slot) = slot(subject) {
-                mark(any, slot);
+                mark_slot(any, slot);
                 if copies == 2 {
-                    mark(two, slot);
+                    mark_slot(two, slot);
                 }
             }
         }
         for slot in without.filter_map(slot) {
-            mark(missing, slot);
+            mark_slot(missing, slot);
         }
+        Self::finish(folds, planes)
+    }
+
+    /// Builds a [`Variant`] from a [`SiteGenotypes`] whose subject indices are the compact
+    /// `0..folds.subjects()` participating subjects (supporting both carrier lists and bit planes).
+    pub(crate) fn from_compact_site(folds: &Folds, site: &SiteGenotypes) -> Option<Self> {
+        let mut planes = vec![vec![0_u64; folds.n_words()]; 3];
+        let [any, two, missing] = planes.as_mut_slice() else {
+            return None;
+        };
+        for &(subject, copies) in &site.carriers {
+            if let Some(slot) = folds.compact_slot(subject) {
+                mark_slot(any, slot);
+                if copies == 2 {
+                    mark_slot(two, slot);
+                }
+            }
+        }
+        let [one_plane, two_plane] = &site.planes;
+        for subject in numbers(one_plane) {
+            if let Some(slot) = folds.compact_slot(subject) {
+                mark_slot(any, slot);
+            }
+        }
+        for subject in numbers(two_plane) {
+            if let Some(slot) = folds.compact_slot(subject) {
+                mark_slot(any, slot);
+                mark_slot(two, slot);
+            }
+        }
+        let without = [&site.missing, &site.absent, &site.haploid, &site.star];
+        for subject in without.into_iter().flatten().copied() {
+            if let Some(slot) = folds.compact_slot(subject) {
+                mark_slot(missing, slot);
+            }
+        }
+        Self::finish(folds, planes)
+    }
+
+    fn finish(folds: &Folds, mut planes: Vec<Vec<u64>>) -> Option<Self> {
+        let [any, two, missing] = planes.as_mut_slice() else {
+            return None;
+        };
         let mut counts = [0_u32; 3];
         for ((any, two), missing) in any.iter_mut().zip(two.iter_mut()).zip(missing.iter()) {
             (*any, *two) = (*any & !missing, *two & !missing);
@@ -153,7 +208,7 @@ impl Variant {
             // People without a copy have two of the other allele, and those with two have none.
             let mut everybody = vec![0_u64; folds.n_words()];
             for (_, slot) in folds.members() {
-                mark(&mut everybody, u32::try_from(slot).ok()?);
+                mark_slot(&mut everybody, u32::try_from(slot).ok()?);
             }
             let words = any.iter_mut().zip(two.iter_mut());
             for (((any, two), missing), all) in words.zip(missing.iter()).zip(everybody) {
@@ -307,5 +362,12 @@ fn remove(column: &mut [f64], basis: &[Vec<f64>]) {
         for (x, other) in column.iter_mut().zip(other) {
             *x -= along * other;
         }
+    }
+}
+
+fn mark_slot(plane: &mut [u64], slot: u32) {
+    let word = usize::try_from(slot / 64).ok();
+    if let Some(word) = word.and_then(|word| plane.get_mut(word)) {
+        *word |= 1 << (slot % 64);
     }
 }

@@ -5,9 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use object_store::path::Path;
 use warptile_core::{
-    AlleleUid, ConsequenceClass, ConsequenceSet, CoreError, SexKaryotype, SnapshotSeq,
+    AlleleUid, BlobPackId, ConsequenceClass, ConsequenceSet, CoreError, SexKaryotype, SnapshotSeq,
     SubjectStripeId, WindowId,
 };
 use warptile_stripe::AlleleAnnotationTable;
@@ -16,16 +15,18 @@ use crate::blob_pack::{BlobPackBuilder, BlobPackDescriptor};
 use crate::deletion_vectors::{EncodedVector, StripeMvccVector};
 use crate::engine::{DATA_PREFIX, WarptileEngine};
 use crate::engine_gc::page_keys;
-use crate::engine_rebase::{collect_keys_beside, partition_obsolete_segments, retain_unshared};
+use crate::engine_rebase::{
+    collect_keys_beside, partition_obsolete_segments, rebind_wal_packs, retain_unshared,
+};
 use crate::engine_repack::{ANNOTATION_EXTENSION, ANNOTATIONS};
-use crate::frame::{delete_objects, fresh_object_uid, len_u64, put_create_bytes};
+use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
 use crate::manifest::{
     AnnotationTableRef, CallsetDescriptor, HeaderTemplateEntry, ManifestSnapshot,
     PartitionPointers, StripeStateRef, StripeVectorRecord, VectorRef, WindowSummaryRef,
 };
 use crate::manifest_manager::jittered_backoff;
 use crate::memwal::{WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalSegmentRef};
-use crate::memwal_segment::{fetch_segments, is_segment_key, write_segment};
+use crate::memwal_segment::{fetch_segments, write_segment};
 use crate::packed::Packer;
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
 
@@ -104,6 +105,10 @@ pub(crate) struct StagedCommit {
     pub(crate) vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
     /// Keys of WAL segments whose entries are already in this engine's memory.
     pub(crate) own_segments: BTreeSet<String>,
+    /// Pack descriptors rebound during CAS rebase, applied to `self.wal` once the commit succeeds.
+    pub(crate) pack_remap: BTreeMap<BlobPackId, BlobPackDescriptor>,
+    /// Staged WAL segment keys rewritten during pack rebinding.
+    pub(crate) replaced_segments: Vec<String>,
 }
 
 impl WarptileEngine {
@@ -222,6 +227,8 @@ impl WarptileEngine {
             dirty,
             vectors,
             own_segments,
+            pack_remap: BTreeMap::new(),
+            replaced_segments: Vec::new(),
         })
     }
 
@@ -310,10 +317,11 @@ impl WarptileEngine {
                         old_refs.difference(&new_refs).cloned().collect();
                     retain_unshared(&mut dropped, &cand.parts, &self.committed_partitions);
                     dropped.extend(dropped_packs);
+                    dropped.extend(cand.replaced_segments.iter().cloned());
                     self.note_superseded(latest.seq, &snap.partitions);
                     let next = StagedCommit { snap, ..cand };
                     self.install_commit(next, compactions, annotations, foreign_wal);
-                    self.delete_superseded_segments(dropped).await;
+                    self.writer.superseded.extend(dropped);
                     return Ok(Arc::clone(&self.committed));
                 }
                 Err(conflict @ CoreError::CasConflict { .. }) => last_err = conflict,
@@ -364,6 +372,7 @@ impl WarptileEngine {
         if let Some(open) = self.packs.open_builder() {
             self.wal.clear_sealed_capsule_journals(open.pack_id());
         }
+        rebind_wal_packs(&mut self.wal, &next.pack_remap);
         self.packs.discard_open();
         self.packs.adopt(&next.parts.blob_packs);
         let head_lsn = self.wal.last_lsn();
@@ -396,19 +405,6 @@ impl WarptileEngine {
         self.partitions = next.parts;
         self.staged = next.snap.clone();
         self.committed = Arc::new(next.snap);
-    }
-
-    /// Deletes WAL segments that the last commit folded, and remembers the other superseded
-    /// objects for [`Self::gc_unreferenced_objects`]. Readers that still need a deleted segment
-    /// retry from the new snapshot, so failure here is harmless and ignored.
-    async fn delete_superseded_segments(&mut self, dropped: BTreeSet<String>) {
-        let (segments, others): (BTreeSet<String>, BTreeSet<String>) =
-            dropped.into_iter().partition(|key| is_segment_key(key));
-        let paths = segments.iter().map(|k| Path::from(k.as_str()));
-        if delete_objects(&self.store, paths).await.is_err() {
-            self.writer.superseded.extend(segments);
-        }
-        self.writer.superseded.extend(others);
     }
 
     async fn stage_dirty_annotations(

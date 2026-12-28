@@ -1,0 +1,422 @@
+//! Native streaming multi-file `VCF`/`GVCF`/`BCF` cohort ingest via `--input-list`.
+
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime};
+
+use rayon::prelude::*;
+use serde_json::{Value, json};
+use warptile_catalog::{BulkWindowIngestSession, WarptileEngine};
+use warptile_core::{
+    CallsetId, CoreError, EnvelopeCryptor, ModalitySlot, PartitionKind, SexKaryotype,
+    StorageProfile,
+};
+use warptile_io::{
+    CohortVariantSite, PlannedFile, ReferenceGenome, StreamedCallsetMeta, StreamingBulkConfig,
+    VcfIngestOptions, inspect_vcf_headers, stream_vcf_wave_bulk, wave_file_limit,
+};
+
+use crate::args::{CapsuleModeArg, IngestArgs, IngestFormatArg};
+use crate::cleanup;
+use crate::cmd_analytics::set;
+use crate::cmd_annotate::sha256_of;
+use crate::cmd_ingest::{
+    ResolvedIngestParams, build_vcf_options, commit_bulk_session, emit_note_warnings, open_genome,
+    planned_from_stream, upload_bulk_capsules,
+};
+use crate::cmd_write::{
+    apply_scope_and_sync, finish_sites_after_commit, next_callset_id, prepare_sites_for_commit,
+    refresh_summaries_for_stripes, settle_ingest_profile, stripes_of, sync_contig_ploidy_kinds,
+};
+use crate::count_basis::warn_before_ingest;
+use crate::import_log::ImportRecord;
+use crate::ingest_plan::{
+    PlannedCallset, SampleMap, check_empty_genotypes, check_new_callsets, register_samples,
+};
+use crate::run_record::{name_of, timestamp};
+use crate::sample_values::{self, ImportValues};
+use crate::store_meta::StoreMeta;
+use crate::store_open::{WriteMode, open_store_for_write_mode, settle_coord_system};
+
+/// Initial buffered site count before incremental sort+dedup runs between waves.
+const INITIAL_SITE_DEDUP_THRESHOLD: usize = 65_536;
+
+type WaveImports = Vec<(ImportRecord, Vec<CallsetId>)>;
+
+struct MultiWaveTotals {
+    waves: usize,
+    streaming_chunks: usize,
+    all_missing: bool,
+    capped_gq: u64,
+    conflicting: u64,
+    aligned: u64,
+    unaligned: u64,
+    stream_compact_ms: f64,
+    sites: Vec<CohortVariantSite>,
+    site_dedup_at: usize,
+    imports: WaveImports,
+}
+
+impl Default for MultiWaveTotals {
+    fn default() -> Self {
+        Self {
+            waves: 0,
+            streaming_chunks: 0,
+            all_missing: false,
+            capped_gq: 0,
+            conflicting: 0,
+            aligned: 0,
+            unaligned: 0,
+            stream_compact_ms: 0.0,
+            sites: Vec::new(),
+            site_dedup_at: INITIAL_SITE_DEDUP_THRESHOLD,
+            imports: Vec::new(),
+        }
+    }
+}
+
+impl MultiWaveTotals {
+    fn extend_sites(&mut self, incoming: Vec<CohortVariantSite>) {
+        self.sites.extend(incoming);
+        if self.sites.len() >= self.site_dedup_at {
+            self.dedup_sites();
+            self.site_dedup_at = self
+                .sites
+                .len()
+                .saturating_mul(2)
+                .max(INITIAL_SITE_DEDUP_THRESHOLD);
+        }
+    }
+
+    fn dedup_sites(&mut self) {
+        self.sites
+            .sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
+        self.sites.dedup_by_key(|s| s.allele_uid);
+    }
+}
+
+/// Executes `warptile ingest --input-list <FILE>` in FD-bounded streaming waves and commits
+/// one atomic MVCC snapshot.
+///
+/// # Errors
+/// Returns parse, validation, empty-genotype (#58), catalog, or storage errors without committing.
+pub(crate) async fn ingest_vcf_list(args: &IngestArgs) -> Result<Value, CoreError> {
+    let paths = parse_list_input(args)?;
+    let profile_override = args.profile.map(StorageProfile::from);
+    let mode = WriteMode {
+        bulk_load: true,
+        few_people: true,
+    };
+    let (mut engine, mut meta, keyring) =
+        open_store_for_write_mode(&args.access, mode, profile_override).await?;
+    let storage_profile = settle_ingest_profile(&mut engine, &args.access.store, profile_override)?;
+    meta.site_lists().remove_interrupted(&engine)?;
+    if engine.coord_system().is_some() {
+        meta.set_only_adds();
+    }
+    settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
+    warn_before_ingest(&engine);
+
+    let params = ResolvedIngestParams {
+        callset_id: CallsetId(args.callset_id.unwrap_or_else(|| next_callset_id(&engine))),
+        modality: ModalitySlot::from(args.modality),
+        partition: PartitionKind::from(args.partition),
+        mode: CapsuleModeArg::resolve(args.mode, storage_profile),
+        karyotype: SexKaryotype::from(args.karyotype),
+        storage_profile,
+    };
+    let cap_cryptor = keyring
+        .as_deref()
+        .map(|k| k as &dyn EnvelopeCryptor)
+        .filter(|_| !storage_profile.is_locus_only());
+    let values = ImportValues::read(&args.values, &mut meta)?;
+    let genome = open_genome(args.reference.as_deref())?;
+    let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
+    let options = build_vcf_options(&engine, args, params, sample_map.as_ref(), genome.clone());
+
+    apply_scope_and_sync(&mut engine, &mut meta, args, params.modality)?;
+    let planned_files =
+        inspect_vcf_headers(&paths, &options, &mut meta.headers, &mut meta.contigs)?;
+    sync_contig_ploidy_kinds(&mut engine, &meta);
+
+    let metas: Vec<StreamedCallsetMeta> = planned_files
+        .iter()
+        .flat_map(|pf| pf.callsets_meta.iter().cloned())
+        .collect();
+    let planned = planned_from_stream(&metas);
+    check_new_callsets(
+        &engine,
+        sample_map.as_ref(),
+        &planned,
+        params.modality,
+        params.partition,
+    )?;
+    if let Some(vals) = &values {
+        vals.plan(&meta.samples, &planned)?;
+    }
+
+    let mut session = engine.begin_bulk_window_ingest(
+        metas.iter().map(StreamedCallsetMeta::as_meta_tuple),
+        SexKaryotype::Unknown,
+    )?;
+    let t_stream = Instant::now();
+    let totals = run_waves(
+        &planned_files,
+        &options,
+        args,
+        params,
+        (&mut session, &mut engine, &mut meta),
+        cap_cryptor,
+        genome.as_deref(),
+    )
+    .await?;
+    let parse_ms = (t_stream.elapsed().as_secs_f64() * 1_000.0 - totals.stream_compact_ms).max(0.0);
+    commit_multi_waves(
+        args,
+        params,
+        (&mut engine, &mut meta, session),
+        (&planned, sample_map.as_ref(), values.as_ref()),
+        (planned_files.len(), totals, parse_ms),
+        (cap_cryptor.is_some(), genome.is_some()),
+    )
+    .await
+}
+
+async fn commit_multi_waves(
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+    (engine, meta, session): (&mut WarptileEngine, &mut StoreMeta, BulkWindowIngestSession),
+    (planned, sample_map, values): (&[PlannedCallset], Option<&SampleMap>, Option<&ImportValues>),
+    (files_ingested, mut totals, parse_ms): (usize, MultiWaveTotals, f64),
+    (encrypted, has_reference): (bool, bool),
+) -> Result<Value, CoreError> {
+    totals.dedup_sites();
+
+    let touched = stripes_of(planned.iter().map(|p| p.subject));
+    let t_idx = Instant::now();
+    meta.index_sites(totals.sites);
+    let meta_index_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
+
+    let t_save = Instant::now();
+    if let Some(vals) = values {
+        vals.plan(&meta.samples, planned)?.save(meta)?;
+    }
+    register_samples(engine, meta, sample_map, params.karyotype, planned)?;
+    meta.import_log().add_many(engine, totals.imports)?;
+    meta.save_without_sites()?;
+    prepare_sites_for_commit(&args.access, engine, meta)?;
+    let report = commit_bulk_session(session, engine, params.storage_profile).await?;
+    finish_sites_after_commit(&args.access, meta)?;
+    let meta_save_ms = t_save.elapsed().as_secs_f64() * 1_000.0;
+    refresh_summaries_for_stripes(engine, meta, Some(&touched)).await;
+
+    let capped = if params.storage_profile.is_gt_only() {
+        0
+    } else {
+        totals.capped_gq
+    };
+    emit_note_warnings(
+        params.storage_profile,
+        (capped, totals.conflicting, totals.unaligned),
+    );
+    let mut out = json!({
+        "status": "ingested",
+        "bulk_load": args.bulk_load,
+        "storage_profile": params.storage_profile.as_str(),
+        "encrypted": encrypted,
+        "files_ingested": files_ingested,
+        "waves": totals.waves,
+        "streaming_chunks": totals.streaming_chunks,
+        "committed_seq": report.committed_seq,
+        "callset_count": report.callset_count,
+        "total_records": report.total_records,
+        "total_ref_blocks": report.total_ref_blocks,
+        "total_added_events": report.total_added_events,
+        "compacted_stripes": report.compacted_stripes,
+        "parse_and_compress_ms": parse_ms,
+        "stream_compact_ms": totals.stream_compact_ms,
+        "meta_index_ms": meta_index_ms,
+        "seal_and_pack_ms": report.seal_and_pack_ms,
+        "fact_and_compact_ms": report.fact_and_compact_ms,
+        "upload_and_commit_ms": report.upload_and_commit_ms,
+        "meta_save_ms": meta_save_ms,
+        "capped_gq_calls": capped,
+        "conflicting_duplicate_calls": totals.conflicting,
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if totals.all_missing {
+            obj.insert("all_genotypes_missing".to_owned(), Value::Bool(true));
+        }
+        if has_reference {
+            obj.insert("left_aligned_records".to_owned(), totals.aligned.into());
+            obj.insert(
+                "records_not_left_aligned".to_owned(),
+                totals.unaligned.into(),
+            );
+        }
+    }
+    if let Some(sv) = sample_values::settle(engine, meta)? {
+        set(&mut out, "sample_values", sv);
+    }
+    cleanup::after_change(engine, &args.access).await;
+    Ok(out)
+}
+
+async fn run_waves(
+    planned_files: &[PlannedFile],
+    options: &VcfIngestOptions,
+    args: &IngestArgs,
+    params: ResolvedIngestParams,
+    (session, engine, meta): (
+        &mut BulkWindowIngestSession,
+        &mut WarptileEngine,
+        &mut StoreMeta,
+    ),
+    cap_cryptor: Option<&dyn EnvelopeCryptor>,
+    genome: Option<&ReferenceGenome>,
+) -> Result<MultiWaveTotals, CoreError> {
+    let spool_dir = args.access.local_state_root()?;
+    let handle = tokio::runtime::Handle::current();
+    let cfg = StreamingBulkConfig {
+        storage_profile: params.storage_profile,
+        columnar: false,
+        ..StreamingBulkConfig::default()
+    };
+    let collapse_hom_ref = args.collapse_hom_ref
+        || args.bulk_load
+        || params.storage_profile.is_locus_only()
+        || matches!(params.mode, warptile_capsule::CapsuleMode::QuantizedBiobank);
+    let mut totals = MultiWaveTotals::default();
+    let wave_limit = wave_file_limit().max(1);
+
+    for wave in planned_files.chunks(wave_limit) {
+        totals.waves = totals.waves.saturating_add(1);
+        let mut wave_compact_ms = 0.0_f64;
+        let (wave_out, mut held) = stream_vcf_wave_bulk(
+            wave,
+            options,
+            collapse_hom_ref,
+            &mut meta.contigs,
+            cap_cryptor,
+            cfg,
+            &spool_dir,
+            |chunk| {
+                let t = Instant::now();
+                let res = tokio::task::block_in_place(|| {
+                    handle.block_on(async {
+                        session.record_counts(chunk.record_count, chunk.ref_block_count);
+                        session
+                            .compact_and_upload_window_chunk(engine, chunk.facts_by_stripe_window)
+                            .await
+                            .map(|_| ())
+                    })
+                });
+                wave_compact_ms += t.elapsed().as_secs_f64() * 1_000.0;
+                res
+            },
+        )?;
+        totals.stream_compact_ms += wave_compact_ms;
+        totals.streaming_chunks = totals
+            .streaming_chunks
+            .saturating_add(wave_out.chunks_emitted);
+        sync_contig_ploidy_kinds(engine, meta);
+
+        for (path, n, notes) in &wave_out.file_notes {
+            totals.all_missing |= check_empty_genotypes(
+                path,
+                *n,
+                params.partition,
+                notes,
+                args.allow_empty_genotypes,
+            )?;
+            totals.capped_gq = totals.capped_gq.saturating_add(notes.capped_gq());
+            totals.conflicting = totals.conflicting.saturating_add(notes.conflicting_calls());
+            totals.aligned = totals.aligned.saturating_add(notes.aligned_lines());
+            totals.unaligned = totals.unaligned.saturating_add(notes.unaligned_lines());
+        }
+        // Overlap page-cache-hot input SHA-256 hashing on Rayon with async capsule uploads.
+        let hash_handle = spawn_wave_import_hashing(
+            wave,
+            args.label.as_deref(),
+            genome.map(ReferenceGenome::index_digest),
+        );
+        let upload_res = if params.storage_profile.is_locus_only() {
+            Ok(())
+        } else {
+            upload_bulk_capsules(session, engine, &mut held, cap_cryptor).await
+        };
+        drop(held);
+        let hash_res = hash_handle
+            .await
+            .map_err(|e| CoreError::Storage(format!("wave import hashing task failed: {e}")))?;
+        upload_res?;
+        totals.imports.extend(hash_res?);
+        totals.extend_sites(wave_out.unique_sites);
+    }
+    Ok(totals)
+}
+
+fn spawn_wave_import_hashing(
+    wave: &[PlannedFile],
+    label: Option<&str>,
+    reference: Option<&str>,
+) -> tokio::task::JoinHandle<Result<WaveImports, CoreError>> {
+    let items: Vec<(PathBuf, Vec<CallsetId>)> = wave
+        .iter()
+        .map(|pf| (pf.path.clone(), pf.callset_ids.clone()))
+        .collect();
+    let label = label.map(str::to_owned);
+    let reference = reference.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        items
+            .into_par_iter()
+            .map(|(path, callset_ids)| {
+                let regular = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+                let sha256 = regular.then(|| sha256_of(&path)).transpose()?;
+                let rec = ImportRecord {
+                    file: name_of(&path),
+                    sha256,
+                    reference: reference.clone(),
+                    imported: timestamp(SystemTime::now()),
+                    label: label.clone(),
+                };
+                Ok((rec, callset_ids))
+            })
+            .collect()
+    })
+}
+
+fn parse_list_input(args: &IngestArgs) -> Result<Vec<PathBuf>, CoreError> {
+    if args.keep_current || args.make_current {
+        return Err(CoreError::Codec(
+            "--input-list cannot be combined with --keep-current or --make-current".to_owned(),
+        ));
+    }
+    if args.dosages {
+        return Err(CoreError::Codec(
+            "--input-list does not support --dosages".to_owned(),
+        ));
+    }
+    if matches!(args.format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
+        return Err(CoreError::Codec(
+            "--input-list supports VCF, GVCF, and BCF input only".to_owned(),
+        ));
+    }
+    let list_path = args.input_list.as_deref().ok_or_else(|| {
+        CoreError::Codec("--input-list is required for multi-file ingest".to_owned())
+    })?;
+    let text = std::fs::read_to_string(list_path)
+        .map_err(|e| CoreError::Storage(format!("read {}: {e}", list_path.display())))?;
+    let paths: Vec<PathBuf> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        return Err(CoreError::Codec(format!(
+            "input list {} contains no file paths",
+            list_path.display()
+        )));
+    }
+    Ok(paths)
+}

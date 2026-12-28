@@ -146,7 +146,12 @@ fn encode_bodies(
             encode_subblock_v2(block, start)
         }
     };
-    present_blocks(window).into_par_iter().map(body).collect()
+    let blocks = present_blocks(window);
+    if rayon::current_thread_index().is_none() {
+        blocks.into_par_iter().map(body).collect()
+    } else {
+        blocks.into_iter().map(body).collect()
+    }
 }
 
 /// Blocks that are present, with their start. There are few, and in a large cohort each is much
@@ -191,8 +196,19 @@ fn pack_bodies(window: &ComplementBsiWindow, bodies: &mut [Vec<u8>]) -> bool {
         }
         is_smaller
     };
-    let blocks = present_blocks(window).into_par_iter();
-    blocks.zip(bodies).map(pack).reduce(|| false, |a, b| a | b)
+    let blocks = present_blocks(window);
+    if rayon::current_thread_index().is_none() {
+        blocks
+            .into_par_iter()
+            .zip(bodies)
+            .map(pack)
+            .reduce(|| false, |a, b| a | b)
+    } else {
+        blocks
+            .into_iter()
+            .zip(bodies)
+            .fold(false, |any, item| any | pack(item))
+    }
 }
 
 /// Raw body of a `WBS3`, `WBS4`, or `WBS5` sub-block, given its tag.
@@ -412,10 +428,9 @@ impl ComplementBsiWindow {
             return Err(codec_err("in-scope BSI window without present sub-blocks"));
         }
         let mut lens_iter = read_upfront_lens(&mut cur, mask, format)?.into_iter();
-        let mut sub_blocks = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
+        let mut jobs: Vec<(usize, u32, &[u8])> = Vec::with_capacity(SUBBLOCKS_PER_WINDOW);
         let mut start = 0_u32;
         for i in 0..SUBBLOCKS_PER_WINDOW {
-            let mut sub_block = BsiSubBlock::absent();
             if (mask >> i) & 1 == 1 {
                 let body = if format.has_upfront_lens() {
                     let len = lens_iter
@@ -426,14 +441,28 @@ impl ComplementBsiWindow {
                     cur.read_bytes_u32()?
                 };
                 if wanted(i) {
-                    sub_block = decode_sub_block(body, start, &active, format)?;
+                    jobs.push((i, start, body));
                 }
             }
-            sub_blocks.push(sub_block);
             start += SUBBLOCK_SIZE_BP;
         }
         if !cur.is_eof() {
             return Err(codec_err("trailing bytes after BSI window"));
+        }
+        let decode = |&(i, start, body): &(usize, u32, &[u8])| {
+            decode_sub_block(body, start, &active, format).map(|block| (i, block))
+        };
+        let decoded: Vec<(usize, BsiSubBlock)> =
+            if rayon::current_thread_index().is_none() && jobs.len() > 4 {
+                jobs.par_iter().map(decode).collect::<Result<_, _>>()?
+            } else {
+                jobs.iter().map(decode).collect::<Result<_, _>>()?
+            };
+        let mut sub_blocks = vec![BsiSubBlock::absent(); SUBBLOCKS_PER_WINDOW];
+        for (i, block) in decoded {
+            if let Some(slot) = sub_blocks.get_mut(i) {
+                *slot = block;
+            }
         }
         Ok(Self { active, sub_blocks })
     }

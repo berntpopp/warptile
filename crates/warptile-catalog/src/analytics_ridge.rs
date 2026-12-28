@@ -63,12 +63,19 @@ pub(crate) fn predict<'a>(
         blocks.extend(starts.map(|s| (contig, s..s.saturating_add(size).min(sites))));
     }
     let mut predictions = Predictions::new(cohort.folds.n_slots(), plan.to_file)?;
-    for some in blocks.chunks(plan.blocks.max(1)) {
+    let block_budget = plan.blocks.max(1);
+    for some in blocks.chunks(block_budget) {
+        // Each budgeted block covers 13 site matrices (12 excluding `lower`); share any unused
+        // wave headroom across active blocks so concurrent solves stay within `plan.blocks`.
+        let solve_chunk = block_budget
+            .saturating_mul(13)
+            .saturating_sub(some.len().saturating_mul(12))
+            / some.len().max(1);
         let columns = some.par_iter().map(|(contig, wanted)| {
             let variants = read(*contig, wanted)?;
             Ok(vectorised(
                 #[inline(always)]
-                || first_step(cohort, &variants, &shrinkages),
+                || first_step(cohort, &variants, &shrinkages, solve_chunk.max(1)),
             ))
         });
         let columns: Vec<Vec<f32>> = columns.collect::<Result<_, CoreError>>()?;
@@ -96,7 +103,12 @@ struct Products {
 
 /// Predictions of all traits from a block of sites, see [`Predictions`].
 #[inline(always)]
-fn first_step(cohort: &Cohort, variants: &[Variant], shrinkages: &[f64]) -> Vec<f32> {
+fn first_step(
+    cohort: &Cohort,
+    variants: &[Variant],
+    shrinkages: &[f64],
+    solve_chunk: usize,
+) -> Vec<f32> {
     let folds = &cohort.folds;
     let (mut products, along) = products(cohort, variants);
     // Sites get a variance of 1. Those that the covariates explain are left out.
@@ -135,18 +147,40 @@ fn first_step(cohort: &Cohort, variants: &[Variant], shrinkages: &[f64]) -> Vec<
             }
         }
     }
+    let tasks: Vec<(&Products, f64)> = products
+        .iter()
+        .flat_map(|fold| shrinkages.iter().map(move |&s| (fold, s)))
+        .collect();
+    let solve_task = |&(fold, shrinkage): &(&Products, f64)| {
+        let rights: Vec<Vec<f64>> = (0..traits)
+            .map(|of| {
+                let column = cohort.covariates.saturating_add(of);
+                (0..variants.len())
+                    .map(|i| all.rows.get(i, of) - fold.rows.get(i, column))
+                    .collect()
+            })
+            .collect();
+        vectorised(
+            #[inline(always)]
+            || effects_of_sites(&all.sites, &fold.sites, shrinkage, rights),
+        )
+    };
+    let mut solved_all: Vec<Vec<Vec<f64>>> = Vec::with_capacity(tasks.len());
+    for batch in tasks.chunks(solve_chunk.max(1)) {
+        if batch.len() == 1 {
+            solved_all.extend(batch.iter().map(solve_task));
+        } else {
+            solved_all.par_extend(batch.par_iter().map(solve_task));
+        }
+    }
     let mut out = vec![0_f32; width.saturating_mul(folds.n_slots())];
-    for (fold, words) in products.iter().zip(&folds.words) {
+    for (fold_solved, words) in solved_all
+        .chunks_exact(shrinkages.len().max(1))
+        .zip(&folds.words)
+    {
         // Per site and prediction, the effect of a copy.
         let mut effects = Matrix::new(variants.len(), width);
-        for (nth, shrinkage) in shrinkages.iter().enumerate() {
-            let rights = (0..traits).map(|of| {
-                let column = cohort.covariates.saturating_add(of);
-                let rows = 0..variants.len();
-                rows.map(|i| all.rows.get(i, of) - fold.rows.get(i, column))
-                    .collect()
-            });
-            let solved = effects_of_sites(&all.sites, &fold.sites, *shrinkage, rights.collect());
+        for (nth, solved) in fold_solved.iter().enumerate() {
             for (of, solved) in solved.iter().enumerate() {
                 let to = of.saturating_mul(shrinkages.len()).saturating_add(nth);
                 for ((row, x), scale) in effects.rows_mut().zip(solved).zip(&scales) {
@@ -268,44 +302,55 @@ fn apply(
 fn products(cohort: &Cohort, variants: &[Variant]) -> (Vec<Products>, Matrix) {
     let covariates = cohort.covariates;
     let width = cohort.rows.width();
-    let mut out: Vec<Products> = Vec::with_capacity(cohort.folds.words.len());
-    let mut along = Matrix::new(variants.len(), covariates);
-    for words in &cohort.folds.words {
-        let mut rows = Matrix::new(variants.len(), width);
-        let first = words.start.saturating_mul(64);
-        let mut all = vec![0.0; width];
-        let people = words.len().saturating_mul(64);
-        for row in cohort.rows.rows().skip(first).take(people) {
-            for (sum, x) in all.iter_mut().zip(row) {
-                *sum += x;
-            }
-        }
-        for start in words.clone().step_by(WORDS_AT_ONCE) {
-            let part = start..start.saturating_add(WORDS_AT_ONCE).min(words.end);
-            let first = start.saturating_mul(64);
-            for (variant, sums) in variants.iter().zip(rows.rows_mut()) {
-                variant.visit(&part, |slot, dosage| {
-                    let row = cohort.rows.row(first.saturating_add(slot));
-                    for (sum, x) in sums.iter_mut().zip(row) {
-                        *sum += dosage * x;
+    let mut out: Vec<Products> = cohort
+        .folds
+        .words
+        .par_iter()
+        .map(|words| {
+            vectorised(
+                #[inline(always)]
+                || {
+                    let mut rows = Matrix::new(variants.len(), width);
+                    let first = words.start.saturating_mul(64);
+                    let mut all = vec![0.0; width];
+                    let people = words.len().saturating_mul(64);
+                    for row in cohort.rows.rows().skip(first).take(people) {
+                        for (sum, x) in all.iter_mut().zip(row) {
+                            *sum += x;
+                        }
                     }
-                });
-            }
-        }
-        for (variant, sums) in variants.iter().zip(rows.rows_mut()) {
-            for (sum, all) in sums.iter_mut().zip(&all) {
-                *sum -= variant.mean * all;
-            }
-        }
-        for (all, sums) in along.rows_mut().zip(rows.rows()) {
+                    for start in words.clone().step_by(WORDS_AT_ONCE) {
+                        let part = start..start.saturating_add(WORDS_AT_ONCE).min(words.end);
+                        let first = start.saturating_mul(64);
+                        for (variant, sums) in variants.iter().zip(rows.rows_mut()) {
+                            variant.visit(&part, |slot, dosage| {
+                                let row = cohort.rows.row(first.saturating_add(slot));
+                                for (sum, x) in sums.iter_mut().zip(row) {
+                                    *sum += dosage * x;
+                                }
+                            });
+                        }
+                    }
+                    for (variant, sums) in variants.iter().zip(rows.rows_mut()) {
+                        for (sum, all) in sums.iter_mut().zip(&all) {
+                            *sum -= variant.mean * all;
+                        }
+                    }
+                    Products {
+                        sites: shared(cohort, variants, words),
+                        rows,
+                    }
+                },
+            )
+        })
+        .collect();
+    let mut along = Matrix::new(variants.len(), covariates);
+    for fold in &out {
+        for (all, sums) in along.rows_mut().zip(fold.rows.rows()) {
             for (all, sum) in all.iter_mut().zip(sums) {
                 *all += sum;
             }
         }
-        out.push(Products {
-            sites: shared(cohort, variants, words),
-            rows,
-        });
     }
     for (fold, slots) in out.iter_mut().zip(cohort.folds.ranges()) {
         // Products of the covariates with each other and with the traits.
@@ -384,25 +429,34 @@ fn shared(cohort: &Cohort, variants: &[Variant], words: &Range<usize>) -> Matrix
         .collect();
     let mut out = Matrix::new(variants.len(), variants.len());
     let sites = || variants.iter().zip(&planes).zip(&totals);
-    for ((i, row), ((v, [any, two]), &(sum, gone))) in (1_usize..).zip(out.rows_mut()).zip(sites())
-    {
-        for (x, ((o, [other_any, other_two]), &(other_sum, other_gone))) in
-            row.iter_mut().zip(sites()).take(i)
-        {
-            let both = number(copies([any, two], [other_any, other_two]));
-            let (mut own, mut other, mut called) = (sum, other_sum, people - gone - other_gone);
-            if other_gone > 0.0 {
-                let missing = o.plane(2, words);
-                own -= number(count(any, missing) + count(two, missing));
-                called += number(count(v.plane(2, words), missing));
-            }
-            if gone > 0.0 {
-                let missing = v.plane(2, words);
-                other -= number(count(other_any, missing) + count(other_two, missing));
-            }
-            *x = both - v.mean * other - o.mean * own + v.mean * o.mean * called;
-        }
-    }
+    out.par_rows_mut()
+        .enumerate()
+        .zip(variants.par_iter().zip(&planes).zip(&totals))
+        .for_each(|((idx, row), ((v, [any, two]), &(sum, gone)))| {
+            let i = idx.saturating_add(1);
+            vectorised(
+                #[inline(always)]
+                || {
+                    for (x, ((o, [other_any, other_two]), &(other_sum, other_gone))) in
+                        row.iter_mut().zip(sites()).take(i)
+                    {
+                        let both = number(copies([any, two], [other_any, other_two]));
+                        let (mut own, mut other, mut called) =
+                            (sum, other_sum, people - gone - other_gone);
+                        if other_gone > 0.0 {
+                            let missing = o.plane(2, words);
+                            own -= number(count(any, missing) + count(two, missing));
+                            called += number(count(v.plane(2, words), missing));
+                        }
+                        if gone > 0.0 {
+                            let missing = v.plane(2, words);
+                            other -= number(count(other_any, missing) + count(other_two, missing));
+                        }
+                        *x = both - v.mean * other - o.mean * own + v.mean * o.mean * called;
+                    }
+                },
+            );
+        });
     out
 }
 

@@ -217,3 +217,110 @@ async fn pages_of_outdated_snapshots_are_not_used_again() {
     engine.clean_up_superseded().await.unwrap();
     assert_eq!(ac(&open(dir.path(), true).await), 1);
 }
+
+#[tokio::test]
+async fn gc_honors_gc_grace_for_superseded_and_old_generation_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = store_with(dir.path(), 1).await;
+    let reader = open(dir.path(), true).await;
+    writer.delete_callset(CallsetId(0)).unwrap();
+    compact(&mut writer).await;
+
+    // Default 24h grace must spare superseded and old-generation objects for live readers.
+    assert_eq!(writer.gc_unreferenced_objects().await.unwrap(), 0);
+    assert_eq!((ac(&reader), ac(&writer)), (3, 2));
+
+    // Zero grace deletes them immediately.
+    let zero_cfg = EngineConfig {
+        gc_grace: Duration::ZERO,
+        ..cfg(true)
+    };
+    let cleaner = WarptileEngine::open_local(dir.path(), zero_cfg)
+        .await
+        .unwrap();
+    assert!(cleaner.gc_unreferenced_objects().await.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn gc_protects_recently_superseded_old_tiles_by_snapshot_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = store_with(dir.path(), 1).await;
+
+    // Backdate every existing tile file to 48 hours ago (older than the 24h default gc_grace).
+    let old_time = std::time::SystemTime::now()
+        .checked_sub(Duration::from_hours(48))
+        .unwrap();
+    let mut stack = vec![dir.path().join("data/tiles")];
+    let mut backdated = 0usize;
+    while let Some(path) = stack.pop() {
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            } else {
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(entry.path())
+                    .unwrap();
+                file.set_modified(old_time).unwrap();
+                backdated += 1;
+            }
+        }
+    }
+    assert!(backdated > 0, "expected at least one tile file to backdate");
+
+    // Reader opens the snapshot referencing the 48-hour-old tile, then writer replaces it now.
+    let reader = open(dir.path(), true).await;
+    writer.delete_callset(CallsetId(0)).unwrap();
+    compact(&mut writer).await;
+
+    // Grace period must protect the replaced tile based on replacement snapshot time, not file mtime.
+    assert_eq!(writer.gc_unreferenced_objects().await.unwrap(), 0);
+    assert_eq!((ac(&reader), ac(&writer)), (3, 2));
+
+    let zero_cfg = EngineConfig {
+        gc_grace: Duration::ZERO,
+        ..cfg(true)
+    };
+    let cleaner = WarptileEngine::open_local(dir.path(), zero_cfg)
+        .await
+        .unwrap();
+    assert!(cleaner.gc_unreferenced_objects().await.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn commit_defers_folded_wal_deletion_until_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = store_with(dir.path(), 0).await;
+    let wal_dir = dir.path().join("data/wal");
+    let before = files_below(&wal_dir);
+    assert!(before > 0, "durable_wal ingest must create WAL segments");
+
+    // Compacting folds the WAL segments, but commit must not delete them eagerly.
+    compact(&mut writer).await;
+    assert_eq!(files_below(&wal_dir), before);
+
+    // Explicit exclusive cleanup removes the superseded folded segments.
+    assert!(writer.clean_up_superseded().await.unwrap() > 0);
+    assert!(!wal_dir.exists() || files_below(&wal_dir) == 0);
+}
+
+#[tokio::test]
+async fn non_exclusive_cleanup_preserves_empty_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = store_with(dir.path(), 1).await;
+    let empty_dir = dir.path().join("data/tiles/empty_sub");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    writer.clean_up(WITH_READERS).await.unwrap();
+    assert!(
+        empty_dir.exists(),
+        "non-exclusive cleanup must not remove empty directories"
+    );
+
+    writer.clean_up(ALL).await.unwrap();
+    assert!(
+        !empty_dir.exists(),
+        "exclusive cleanup should remove empty directories"
+    );
+}
