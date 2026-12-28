@@ -174,10 +174,13 @@ pub enum GeneticModelArg {
     Recessive,
     /// One copy and another allele, against all other genotypes.
     Hetonly,
+    /// 2-df joint genotypic model (additive + dominance deviation).
+    Genotypic,
 }
 
 /// Arguments for `warptile gwas` (regression of each trait on each allele).
 #[derive(Debug, Args)]
+#[expect(clippy::struct_excessive_bools, reason = "CLI boolean flags for gwas")]
 pub struct GwasArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -210,6 +213,22 @@ pub struct GwasArgs {
     /// the CPU time and changes `Z` by up to 0.3 %.
     #[arg(long, requires = "case_control", conflicts_with = "exact_firth")]
     pub fast_firth: bool,
+    /// Fast 3-tier logistic Saddlepoint Approximation (`SPA`) for unbalanced binary GWAS/PheWAS:
+    /// Score (`|Z| <= 2`) -> partial-CGF `SPA` (`P_SPA >= --firth-p-threshold`) -> exact Firth.
+    #[arg(long, requires = "case_control", conflicts_with_all = ["exact_firth", "fast_firth"])]
+    pub spa: bool,
+    /// SPA p-value threshold below which `--spa` escalates to exact Firth for unbiased `BETA`/`SE`.
+    #[arg(long, value_name = "P", default_value_t = 0.01, value_parser = parse_p_value, requires = "spa")]
+    pub firth_p_threshold: f64,
+    /// Test `G x E` interaction with this covariate column (Huber-White HC3 robust sandwich SEs).
+    #[arg(long, value_name = "COVAR", conflicts_with_all = ["case_control", "survival_time"])]
+    pub interaction: Option<String>,
+    /// Time-to-event column in the sample table / phenotypes for `SPACox` survival GWAS.
+    #[arg(long, value_name = "COL", requires = "survival_event", conflicts_with_all = ["case_control", "interaction"])]
+    pub survival_time: Option<String>,
+    /// Event indicator column (`1`/`0` or `case`/`control`) paired with `--survival-time`.
+    #[arg(long, value_name = "COL", requires = "survival_time")]
+    pub survival_event: Option<String>,
     /// Prediction from the other chromosomes.
     #[command(flatten)]
     pub loco: LocoArgs,
@@ -253,6 +272,10 @@ pub struct GwasArgs {
 
 /// Arguments for `warptile gene-test` (tests of all rare alleles of a gene together).
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI boolean flags for gene-test"
+)]
 pub struct GeneTestArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -341,6 +364,57 @@ pub struct GeneTestArgs {
     pub modality: Option<ModalityArg>,
     /// TSV output file: one line per gene, mask, largest frequency and trait, and a line `ALL` that
     /// combines those of a gene and trait.
+    #[arg(long, visible_alias = "output")]
+    pub out: PathBuf,
+    /// Use fast logistic CGF Saddlepoint Approximation (`SPA`) for binary marker calibration.
+    #[arg(long, requires = "case_control")]
+    pub spa: bool,
+    /// Recessive / compound-het biallelic burden collapse (`hom | hemi | >=2 alleles`).
+    #[arg(long)]
+    pub recessive_compound_het: bool,
+    /// Comma-separated numeric annotation fields for multi-annotation `STAAR-O` weighting (e.g.
+    /// `CADD,AlphaMissense,SpliceAI`). Adds `P_STAAR_O` column.
+    #[arg(long, value_delimiter = ',')]
+    pub staar_weights: Vec<String>,
+    /// Noncoding BED/enhancer mask linked to genes, as `NAME=FILE` (`CHROM START END GENE [SCORE]`).
+    /// Can be repeated and combined with coding `--mask` options.
+    #[arg(long = "mask-bed", value_name = "NAME=FILE")]
+    pub mask_bed: Vec<String>,
+    /// Export sparse variant score vector (`<PREFIX>.sumstats.tsv`) and regional LD covariance
+    /// (`<PREFIX>.cov.tsv`) for federated `warptile meta-gene` (zero individual-level data).
+    #[arg(long, value_name = "PREFIX")]
+    pub export_summary: Option<PathBuf>,
+}
+
+/// Arguments for `warptile meta-gene` (federated rare-variant meta-analysis).
+#[derive(Debug, Args)]
+pub struct MetaGeneArgs {
+    /// Summary prefix(es) written by `warptile gene-test --export-summary` or `BRaVa` /
+    /// `MetaSTAARlite` `.sumstats.tsv` path(s). Can be repeated or comma-separated.
+    #[arg(
+        long,
+        value_name = "PREFIX|TSV",
+        value_delimiter = ',',
+        required = true
+    )]
+    pub input: Vec<PathBuf>,
+    /// Optional explicit companion sparse covariance `.cov.tsv` path(s) matching `--input` order.
+    #[arg(long, value_name = "COV_TSV", value_delimiter = ',')]
+    pub cov: Vec<PathBuf>,
+    /// Beta density parameters for meta-MAF weighting (`1,25` upweights rarer alleles).
+    #[arg(long, value_delimiter = ',', num_args = 1, default_value = "1,25")]
+    pub weights: Vec<f64>,
+    /// Maximum pooled meta allele frequency (`AF <= max_af`).
+    #[arg(long, default_value_t = 0.01)]
+    pub max_af: f64,
+    /// Variants with pooled `AC <= collapse_copies` are collapsed into one super-marker for SKAT,
+    /// SKAT-O, and ACAT-V (`0` disables collapsing).
+    #[arg(long, default_value_t = 10)]
+    pub collapse_copies: u64,
+    /// Compute multi-annotation `STAAR-O` when `ANNO_*` columns are present in summary inputs.
+    #[arg(long)]
+    pub staar_o: bool,
+    /// Output TSV path (`CHROM START END GENE GENE_ID MASK TRAIT COHORTS N ... P_SKATO P`).
     #[arg(long, visible_alias = "output")]
     pub out: PathBuf,
 }

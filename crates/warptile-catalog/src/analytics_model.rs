@@ -9,6 +9,7 @@ use std::borrow::Cow;
 
 use warptile_core::{ContigPloidyKind, SexKaryotype, WindowId};
 
+use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::{CaseControlCounts, NullCache};
 use crate::analytics_dosages::Difference;
 use crate::analytics_gwas::{GwasPlan, GwasTraitResult};
@@ -27,6 +28,8 @@ pub enum GeneticModel {
     Recessive,
     /// One copy and another allele.
     HetOnly,
+    /// 2-df joint genotypic model (`additive + dominance deviation`, matching `plink2 --glm genotypic`).
+    Genotypic,
 }
 
 impl GeneticModel {
@@ -37,7 +40,7 @@ impl GeneticModel {
         let is_coded = |&&(s, copies): &&(u32, u8)| {
             let is_hom = copies > 1 || single.binary_search(&s).is_ok();
             match self {
-                Self::Additive | Self::Dominant => true,
+                Self::Additive | Self::Dominant | Self::Genotypic => true,
                 Self::Recessive => is_hom,
                 Self::HetOnly => !is_hom,
             }
@@ -47,7 +50,7 @@ impl GeneticModel {
         let [one, two] = &mut planes;
         for (one, two) in one.iter_mut().zip(two.iter_mut()) {
             match self {
-                Self::Additive | Self::Dominant => *one |= *two,
+                Self::Additive | Self::Dominant | Self::Genotypic => *one |= *two,
                 Self::Recessive => *one = *two,
                 Self::HetOnly => {}
             }
@@ -86,7 +89,7 @@ impl GeneticModel {
             let is_single = single.binary_search(&d.subject).is_ok();
             let of = |dosage: f64| match (self, is_single) {
                 (Self::HetOnly, true) => 0.0,
-                (Self::Additive, _) | (_, true) => dosage,
+                (Self::Additive | Self::Genotypic, _) | (_, true) => dosage,
                 (Self::Dominant, false) => dosage.min(1.0),
                 (Self::Recessive, false) => (dosage - 1.0).max(0.0),
                 (Self::HetOnly, false) => dosage.min(2.0 - dosage),
@@ -125,6 +128,13 @@ impl GwasPlan {
         self.genetic_model = model;
     }
 
+    /// Sets the `SPA` p-value threshold below which `FirthAccuracy::Spa` escalates to exact Firth.
+    pub fn set_firth_p_threshold(&mut self, threshold: f64) {
+        if let Ok(model) = self.related_model_mut() {
+            model.firth_p_threshold = threshold;
+        }
+    }
+
     /// Tests an allele of `window`.
     pub(crate) fn test(
         &self,
@@ -155,6 +165,9 @@ impl GwasPlan {
         } else {
             Cow::Owned(without(site, &half))
         };
+        if self.genetic_model == GeneticModel::Genotypic {
+            return self.test_genotypic(&site, copies, cache);
+        }
         // Missing dosages count as the mean of the others, not by copies.
         let coded = self.genetic_model.code(&site);
         let (mut traits, mut groups) = self.regress(&coded, |_| 2, cache);
@@ -169,6 +182,57 @@ impl GwasPlan {
             }
         }
         (traits, groups)
+    }
+
+    /// 2-df joint genotypic test (`additive + dominance deviation`): accounts for exact sample
+    /// correlation `rho = Corr(g_add, g_het)` between additive and heterozygous encodings via the
+    /// 2-df quadratic form `Q_2 = (z_a^2 - 2 rho z_a z_h + z_h^2) / (1 - rho^2) ~ ChiSq_2`.
+    fn test_genotypic(
+        &self,
+        site: &SiteGenotypes,
+        copies: impl Fn(u32) -> u8 + Copy,
+        cache: &mut NullCache,
+    ) -> (Vec<GwasTraitResult>, Vec<CaseControlCounts>) {
+        let (mut add_traits, groups) = self.regress(site, copies, cache);
+        let het_site = GeneticModel::HetOnly.code(site);
+        let (het_traits, _) = self.regress(&het_site, |_| 2, cache);
+        // Combine additive and het-only test statistics using exact per-trait genotype counts.
+        for (add, het) in add_traits.iter_mut().zip(&het_traits) {
+            let (Some(z_a), Some(z_h)) = (add.t_stat, het.t_stat) else {
+                continue;
+            };
+            // n1 = heterozygous count (from het_site AC), n2 = (add.ac - n1) / 2.
+            let n = add.n;
+            let n1 = het.ac;
+            let n2 = add.ac.saturating_sub(n1) / 2;
+            if n < 4 || n1 == 0 || n2 == 0 || n1.saturating_add(n2) >= n {
+                // Only two genotype classes exist: 1-df additive test is exact.
+                continue;
+            }
+            let total_n = u64_to_f64(n);
+            let het_n = u64_to_f64(n1);
+            let hom_n = u64_to_f64(n2);
+            let mean_a = (het_n + 2.0 * hom_n) / total_n;
+            let mean_h = het_n / total_n;
+            let var_add = het_n + 4.0 * hom_n - total_n * mean_a * mean_a;
+            let var_het = het_n * (1.0 - mean_h);
+            let cov_add_het = het_n * (1.0 - mean_a);
+            let denom = (var_add * var_het).sqrt();
+            if !denom.is_finite() || denom <= 0.0 {
+                continue;
+            }
+            let rho = (cov_add_het / denom).clamp(-0.999_999, 0.999_999);
+            let one_minus_r2 = 1.0 - rho * rho;
+            if one_minus_r2 <= 1e-8 {
+                continue;
+            }
+            let q = ((z_a * z_a - 2.0 * rho * z_a * z_h + z_h * z_h) / one_minus_r2).max(0.0);
+            // Exact survival function of ChiSq_2 is exp(-q / 2).
+            let p_2df = (-0.5 * q).exp().clamp(0.0, 1.0);
+            add.t_stat = Some(q.sqrt());
+            add.p_value = Some(p_2df);
+        }
+        (add_traits, groups)
     }
 }
 

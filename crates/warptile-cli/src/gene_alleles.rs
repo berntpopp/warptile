@@ -1,6 +1,6 @@
 //! The alleles that `warptile gene-test` tests: those of its masks, for genes or regions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 use warptile_catalog::{GwasRegion, WarptileEngine, allele_linear_locus};
@@ -9,6 +9,7 @@ use warptile_core::{AlleleUid, CoreError, WindowId};
 use crate::annotation_layer::{AnnotationLayer, LayerHeader};
 use crate::args_analytics::GeneTestArgs;
 use crate::cmd_analytics::set;
+use crate::cmd_gene_extra::{BedMaskSpec, ExtraGeneData, attach_bed_masks, load_staar_weights};
 use crate::filter::is_name;
 use crate::gene_files::{FileSets, GeneFiles};
 use crate::gene_masks::{Mask, RareIn, check_mask_name};
@@ -31,6 +32,8 @@ pub struct TestedAlleles {
     /// Names of the masks, one per bit of a [`Pick`](crate::gene_sets::Pick).
     pub masks: Vec<String>,
     pub picks: Picks,
+    /// Additional noncoding BED sets and multi-annotation `STAAR-O` score tracks.
+    pub extra: ExtraGeneData,
     /// Those of `--where`.
     selected: Option<SelectedAlleles>,
     layer: Option<(String, AnnotationLayer)>,
@@ -61,22 +64,15 @@ impl TestedAlleles {
             _ => None,
         };
         let dir = meta.annotations_dir();
+        let has_bed_masks = !args.mask_bed.is_empty();
+        let bed_specs: Vec<BedMaskSpec> = args
+            .mask_bed
+            .iter()
+            .map(|spec| BedMaskSpec::parse(spec, &meta.contigs))
+            .collect::<Result<_, _>>()?;
         let is_by_annotation = regions.is_none() && files.is_none();
-        let mut layer = if is_by_annotation || args.annotation != DEFAULT_ANNOTATION {
-            Some(AnnotationLayer::require(&dir, &args.annotation)?)
-        } else {
-            // Only expressions need it, which tell if it is missing.
-            AnnotationLayer::open(&dir, DEFAULT_ANNOTATION)?
-        };
-        let by_effect = match &layer {
-            Some(layer) if is_by_annotation => effect_masks(args, &layer.header)?,
-            _ => Vec::new(),
-        };
-        let expressions = if files.is_some() {
-            Vec::new()
-        } else {
-            expressions(args, by_effect.is_empty())?
-        };
+        let (mut layer, by_effect, expressions) =
+            open_layer_and_masks(args, &dir, is_by_annotation, files.is_some(), has_bed_masks)?;
         let mut masks: Vec<String> = by_effect.iter().map(|m| m.name.clone()).collect();
         masks.extend(expressions.iter().map(|(name, _)| name.clone()));
         let mut select = |origin: &str, text: &str| {
@@ -103,13 +99,13 @@ impl TestedAlleles {
         masks.extend(files.iter().flat_map(|files| files.masks.iter().cloned()));
         check_names(&masks)?;
         let from_files = files.as_mut().map(|files| std::mem::take(&mut files.picks));
-        let picks = match (from_files, &regions, &mut layer) {
+        let mut picks = match (from_files, &regions, &mut layer) {
             (Some(mut picks), _, _) => {
                 picks.retain(|(id, _)| region.contig.is_none_or(|c| c == id.contig));
                 picks
             }
             (None, Some(regions), _) => regions.pick(&by_filter, selected.as_ref()),
-            (None, None, Some(layer)) => {
+            (None, None, Some(layer)) if !by_effect.is_empty() || !by_filter.is_empty() => {
                 let rare_in = args.rare_in.iter();
                 let rare_in = rare_in.map(|text| RareIn::parse(text, &layer.header));
                 let alleles = GeneAlleles {
@@ -123,11 +119,36 @@ impl TestedAlleles {
                 windows.retain(|id| region.contig.is_none_or(|c| c == id.contig));
                 alleles.pick(layer, &windows)?
             }
-            (None, None, None) => Vec::new(),
+            (None, None, _) => Vec::new(),
         };
+        let (existing_gene_index, mut next_set_id) =
+            build_gene_index(files.as_ref(), regions.as_ref(), layer.as_ref());
+        let mut extra = attach_bed_masks(
+            &bed_specs,
+            region,
+            &args.genes,
+            selected.as_ref(),
+            &existing_gene_index,
+            &mut next_set_id,
+            &mut masks,
+            &mut picks,
+            engine,
+            meta,
+        )?;
+        check_names(&masks)?;
+        if !args.staar_weights.is_empty() {
+            if let Some(layer) = &mut layer {
+                load_staar_weights(&args.staar_weights, layer, &picks, &mut extra)?;
+            } else {
+                return Err(CoreError::NotFound(
+                    "--staar-weights requires an annotation layer".to_owned(),
+                ));
+            }
+        }
         Ok(Self {
             masks,
             picks,
+            extra,
             selected,
             layer: layer.map(|layer| (args.annotation.clone(), layer)),
             regions,
@@ -143,8 +164,11 @@ impl TestedAlleles {
         let names = self.files.as_ref().map(|files| &files.names);
         let names = names.or(self.regions.as_ref().map(|regions| &regions.names));
         match (names, &self.layer) {
-            (Some(names), _) => Ok(Sets::Named(names)),
-            (None, Some((_, layer))) => Ok(Sets::Genes(&layer.header)),
+            (Some(names), _) => Ok(Sets::Named(names, &self.extra.extra_set_names)),
+            (None, Some((_, layer))) => Ok(Sets::Genes(&layer.header, &self.extra.extra_set_names)),
+            (None, None) if !self.extra.extra_set_names.is_empty() => {
+                Ok(Sets::Named(&[], &self.extra.extra_set_names))
+            }
             (None, None) => Err(CoreError::NotFound("genes".to_owned())),
         }
     }
@@ -237,4 +261,73 @@ fn selected_genes(
         out.extend(same);
     }
     Ok(Some(out))
+}
+
+type LayerAndMasks = (Option<AnnotationLayer>, Vec<Mask>, Vec<(String, String)>);
+
+fn open_layer_and_masks(
+    args: &GeneTestArgs,
+    dir: &std::path::Path,
+    is_by_annotation: bool,
+    has_files: bool,
+    has_bed_masks: bool,
+) -> Result<LayerAndMasks, CoreError> {
+    let layer = if (is_by_annotation && !has_bed_masks)
+        || !args.masks.is_empty()
+        || !args.staar_weights.is_empty()
+        || args.annotation != DEFAULT_ANNOTATION
+    {
+        Some(AnnotationLayer::require(dir, &args.annotation)?)
+    } else {
+        AnnotationLayer::open(dir, DEFAULT_ANNOTATION)?
+    };
+    let by_effect = match &layer {
+        Some(layer)
+            if is_by_annotation
+                && (!has_bed_masks || !args.masks.is_empty() || !args.masks_where.is_empty()) =>
+        {
+            effect_masks(args, &layer.header)?
+        }
+        _ => Vec::new(),
+    };
+    let exprs = if has_files || (has_bed_masks && args.masks_where.is_empty()) {
+        Vec::new()
+    } else {
+        expressions(args, by_effect.is_empty())?
+    };
+    Ok((layer, by_effect, exprs))
+}
+
+fn build_gene_index(
+    files: Option<&FileSets>,
+    regions: Option<&NamedRegions>,
+    layer: Option<&AnnotationLayer>,
+) -> (BTreeMap<String, u32>, u32) {
+    let mut existing: BTreeMap<String, u32> = BTreeMap::new();
+    let mut next_set_id = 0_u32;
+    if let Some(files) = files {
+        for (idx, name) in files.names.iter().enumerate() {
+            let id = u32::try_from(idx).unwrap_or(u32::MAX);
+            existing.insert(name.clone(), id);
+            next_set_id = next_set_id.max(id.saturating_add(1));
+        }
+    } else if let Some(regions) = regions {
+        for (idx, name) in regions.names.iter().enumerate() {
+            let id = u32::try_from(idx).unwrap_or(u32::MAX);
+            existing.insert(name.clone(), id);
+            next_set_id = next_set_id.max(id.saturating_add(1));
+        }
+    } else if let Some(layer) = layer {
+        for (idx, gene) in layer.header.genes.iter().enumerate() {
+            let id = u32::try_from(idx).unwrap_or(u32::MAX);
+            if !gene.symbol.is_empty() {
+                existing.insert(gene.symbol.clone(), id);
+            }
+            if !gene.id.is_empty() {
+                existing.insert(gene.id.clone(), id);
+            }
+            next_set_id = next_set_id.max(id.saturating_add(1));
+        }
+    }
+    (existing, next_set_id)
 }

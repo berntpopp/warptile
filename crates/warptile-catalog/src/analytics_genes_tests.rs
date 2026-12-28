@@ -73,6 +73,9 @@ const PLAIN: GeneTestOptions = GeneTestOptions {
     calibrate: false,
     skat_o: true,
     sbat: false,
+    spa: false,
+    recessive_compound_het: false,
+    staar_o: false,
 };
 
 #[test]

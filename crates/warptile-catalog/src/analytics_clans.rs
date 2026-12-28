@@ -5,10 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use warptile_core::CoreError;
 
 use crate::analytics::usize_to_f64;
+use crate::analytics_pcg::{PcgPrecision, SparseCsr};
 use crate::analytics_sparse::{Factor, SparseMatrix};
 
 /// A large group.
@@ -16,15 +18,25 @@ use crate::analytics_sparse::{Factor, SparseMatrix};
 pub(crate) struct Clan {
     /// Ascending.
     pub(crate) members: Vec<usize>,
-    /// Twice the kinship by position in `members`.
+    /// Twice the kinship by position in `members` (AMD sparse Cholesky structure).
     shared: Arc<SparseMatrix>,
+    /// Matrix-free CSR representation for PCG fallback when Cholesky fill-in exceeds memory.
+    csr: Arc<SparseCsr>,
+    /// When set, `precision()` uses Jacobi-PCG + SLQ instead of direct Cholesky factorization.
+    use_pcg: AtomicBool,
 }
 
 /// The inverse of its covariance for one trait.
 #[derive(Debug, Clone)]
 pub(crate) struct ClanPrecision {
     clan: Arc<Clan>,
-    factor: Factor,
+    backend: ClanBackend,
+}
+
+#[derive(Debug, Clone)]
+enum ClanBackend {
+    Cholesky(Factor),
+    Pcg(PcgPrecision),
 }
 
 impl Clan {
@@ -44,7 +56,84 @@ impl Clan {
             }
         }
         let shared = Arc::new(SparseMatrix::new(members.len(), &pairs));
-        Self { members, shared }
+        let csr = Arc::new(SparseCsr::new(members.len(), &pairs));
+        Self {
+            members,
+            shared,
+            csr,
+            use_pcg: AtomicBool::new(false),
+        }
+    }
+
+    /// Switches this clan to matrix-free Jacobi-PCG solves (`O(nnz)` memory).
+    pub(crate) fn enable_pcg(&self) {
+        self.use_pcg.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns whether this clan is using the matrix-free PCG backend.
+    pub(crate) fn uses_pcg(&self) -> bool {
+        self.use_pcg.load(Ordering::Relaxed)
+    }
+
+    /// Ensures clans fit into `free` bytes by switching the largest Cholesky factors to matrix-free
+    /// Jacobi-PCG (`O(nnz)` memory) before failing only if even CSR storage exceeds `free`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if even the sparse CSR representation does not fit in `free`.
+    pub(crate) fn fit_or_use_pcg(
+        clans: &[Arc<Self>],
+        traits: usize,
+        free: u64,
+    ) -> Result<(), CoreError> {
+        if Self::ensure_fit(clans, traits, free).is_ok() {
+            return Ok(());
+        }
+        let free_usize = usize::try_from(free).unwrap_or(usize::MAX);
+        // Switch largest Cholesky clans to PCG until total memory fits within `free`.
+        let mut order: Vec<usize> = (0..clans.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let ba = clans.get(a).map_or(0, |c| c.shared.bytes_of_factor());
+            let bb = clans.get(b).map_or(0, |c| c.shared.bytes_of_factor());
+            bb.cmp(&ba)
+        });
+        let total_bytes = |clans: &[Arc<Self>]| -> usize {
+            clans.iter().fold(0_usize, |acc, c| {
+                let per_clan = if c.uses_pcg() {
+                    c.csr.bytes().saturating_add(
+                        c.members
+                            .len()
+                            .saturating_mul(size_of::<f64>() * 2)
+                            .saturating_mul(traits),
+                    )
+                } else {
+                    c.shared
+                        .bytes_of_factor()
+                        .saturating_mul(2)
+                        .saturating_mul(traits)
+                };
+                acc.saturating_add(per_clan)
+            })
+        };
+        for idx in order {
+            if total_bytes(clans) <= free_usize {
+                return Ok(());
+            }
+            if let Some(clan) = clans.get(idx) {
+                clan.enable_pcg();
+            }
+        }
+        let needed = total_bytes(clans);
+        if needed <= free_usize {
+            return Ok(());
+        }
+        let largest = clans.iter().map(|c| c.members.len()).max().unwrap_or(0);
+        let gigabytes = |bytes: usize| usize_to_f64(bytes) / 1e9;
+        Err(CoreError::Codec(format!(
+            "{largest} subjects are linked by relatives of relatives. Even sparse PCG needs \
+             {:.2} GB for {traits} traits, above the {:.2} GB limit",
+            gigabytes(needed),
+            gigabytes(free_usize),
+        )))
     }
 
     /// Whether the inverse covariances of so many traits fit into `free` bytes, usually half of the free
@@ -86,9 +175,14 @@ impl Clan {
     ) -> Option<ClanPrecision> {
         let noise = self.members.iter().map(|s| noise.get(*s).copied());
         let noise: Vec<f64> = noise.collect::<Option<_>>()?;
+        let backend = if self.uses_pcg() {
+            ClanBackend::Pcg(self.csr.precision(&noise, polygenic)?)
+        } else {
+            ClanBackend::Cholesky(self.shared.factor(&noise, polygenic)?)
+        };
         Some(ClanPrecision {
             clan: Arc::clone(self),
-            factor: self.shared.factor(&noise, polygenic)?,
+            backend,
         })
     }
 
@@ -97,7 +191,11 @@ impl Clan {
         let own = |s: &usize| x.get(*s).copied().unwrap_or(0.0);
         let own: Vec<f64> = self.members.iter().map(own).collect();
         let mut effect = vec![0.0; own.len()];
-        self.shared.add_product(size, &own, &mut effect);
+        if self.uses_pcg() {
+            self.csr.add_product(size, &own, &mut effect);
+        } else {
+            self.shared.add_product(size, &own, &mut effect);
+        }
         for (s, effect) in self.members.iter().zip(effect) {
             if let Some(out) = out.get_mut(*s) {
                 *out += effect;
@@ -108,7 +206,10 @@ impl Clan {
 
 impl ClanPrecision {
     pub(crate) const fn log_determinant(&self) -> f64 {
-        self.factor.log_determinant
+        match &self.backend {
+            ClanBackend::Cholesky(factor) => factor.log_determinant,
+            ClanBackend::Pcg(pcg) => pcg.log_determinant,
+        }
     }
 
     pub(crate) fn members(&self) -> &[usize] {
@@ -133,7 +234,10 @@ impl ClanPrecision {
                 Some(if takes_part { value } else { 0.0 })
             };
             let mut x: Vec<f64> = members.iter().map(value).collect::<Option<_>>()?;
-            self.factor.solve(&everyone, &mut x)?;
+            match &self.backend {
+                ClanBackend::Cholesky(factor) => factor.solve(&everyone, &mut x)?,
+                ClanBackend::Pcg(pcg) => pcg.solve_in_place(&mut x)?,
+            }
             for (s, x) in members.iter().zip(x) {
                 *out.get_mut(s * width + column)? += x;
             }
@@ -144,8 +248,13 @@ impl ClanPrecision {
     /// Makes tests fast, and replaces the values of the members in the diagonal of the inverse, except
     /// for those that are 0.
     pub(crate) fn finish(&mut self, diagonal: &mut [f64]) -> Option<()> {
-        self.factor.invert();
-        let own = self.factor.diagonal()?;
+        let own = match &mut self.backend {
+            ClanBackend::Cholesky(factor) => {
+                factor.invert();
+                factor.diagonal()?
+            }
+            ClanBackend::Pcg(pcg) => pcg.diagonal()?,
+        };
         for (s, own) in self.clan.members.iter().zip(own) {
             let diagonal = diagonal.get_mut(*s)?;
             if *diagonal != 0.0 {
@@ -183,7 +292,11 @@ impl ClanPrecision {
             let own = members.get(*nth).and_then(|s| diagonal.get(*s));
             own.map_or(0.0, |d| d * x * x)
         });
-        Some(self.factor.quadratic_form(&own)? - alone.sum::<f64>())
+        let quad = match &self.backend {
+            ClanBackend::Cholesky(factor) => factor.quadratic_form(&own)?,
+            ClanBackend::Pcg(pcg) => pcg.quadratic_form(&own)?,
+        };
+        Some(quad - alone.sum::<f64>())
     }
 
     /// Same as [`Null::add_relatives`](crate::analytics_null::Null::add_relatives) for the members.
@@ -211,7 +324,10 @@ impl ClanPrecision {
                 *x.get_mut(*nth)? = *value;
             }
             let dosages = x.clone();
-            self.factor.solve(&wanted, &mut x)?;
+            match &self.backend {
+                ClanBackend::Cholesky(factor) => factor.solve(&wanted, &mut x)?,
+                ClanBackend::Pcg(pcg) => pcg.solve_in_place(&mut x)?,
+            }
             let line = covariance.get_mut(column.first()?.1)?;
             for (nth, other, value, own) in &own {
                 let Some(sum) = line.get_mut(*other) else {

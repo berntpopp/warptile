@@ -27,7 +27,7 @@ pub(crate) fn softplus(x: f64) -> f64 {
 }
 
 /// Effect of an allele on the log odds.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Estimate {
     pub(crate) beta: f64,
     pub(crate) se: f64,

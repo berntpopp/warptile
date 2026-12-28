@@ -19,6 +19,7 @@ pub struct Models<'a> {
     traits: &'a Traits,
     modality: Option<ModalitySlot>,
     firth: FirthAccuracy,
+    firth_p_threshold: f64,
     genetic: GeneticModel,
     depth: Option<DepthFilter>,
     dosages: Option<DosageSource>,
@@ -47,6 +48,7 @@ impl<'a> Models<'a> {
             traits,
             modality,
             firth,
+            firth_p_threshold: args.firth_p_threshold,
             genetic: genetic_model(args.model),
             depth,
             dosages,
@@ -86,6 +88,7 @@ impl<'a> Models<'a> {
             plan.require_depth(depth.clone());
         }
         plan.set_firth(self.firth);
+        plan.set_firth_p_threshold(self.firth_p_threshold);
         plan.set_genetic_model(self.genetic);
         Ok(plan)
     }
@@ -103,5 +106,6 @@ const fn genetic_model(model: GeneticModelArg) -> GeneticModel {
         GeneticModelArg::Dominant => GeneticModel::Dominant,
         GeneticModelArg::Recessive => GeneticModel::Recessive,
         GeneticModelArg::Hetonly => GeneticModel::HetOnly,
+        GeneticModelArg::Genotypic => GeneticModel::Genotypic,
     }
 }

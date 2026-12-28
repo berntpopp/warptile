@@ -9,12 +9,13 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde_json::json;
 use warptile_catalog::{
-    GeneAllele, GenePlan, GeneTest, GeneTestOptions, WarptileEngine, cauchy_combination,
+    GeneAllele, GenePlan, GeneTest, GeneTestOptions, GwasRegion, WarptileEngine, cauchy_combination,
 };
 use warptile_core::{AlleleUid, ContigId, CoreError, ModalitySlot, WindowId};
 
 use crate::args_analytics::GeneTestArgs;
 use crate::cmd_analytics::{finish, region, set};
+use crate::cmd_gene_extra::{ExtraGeneData, SummaryExporter, peak_rss_mib};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
@@ -78,7 +79,63 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         traits: &traits.names,
         case_control: args.traits.case_control,
         options,
+        extra: &alleles.extra,
     };
+    let mut exporter = args
+        .export_summary
+        .as_deref()
+        .map(|prefix| SummaryExporter::create(prefix, &alleles.extra.track_names))
+        .transpose()?;
+    let allele_labels = if exporter.is_some() {
+        meta.region_sites()?;
+        Some(meta.window_alleles()?)
+    } else {
+        None
+    };
+    let tested_sets = run_gene_table(
+        args,
+        &engine,
+        &meta,
+        &table,
+        &alleles.picks,
+        allele_labels.as_ref(),
+        exporter.as_mut(),
+        &mut plan,
+    )?;
+    let exported_summary = exporter.map(SummaryExporter::commit).transpose()?;
+    let loco_desc = loco.describe();
+    if let Some((relatives, constant)) = first {
+        if let Some(relatives) = relatives {
+            traits.report_relatives(&relatives);
+        }
+        traits.report_constant(&constant);
+    }
+    Ok(finalize_gene_test_result(
+        args,
+        &engine,
+        &traits,
+        &alleles,
+        &names,
+        options,
+        tested_sets,
+        region,
+        exported_summary,
+        loco_desc,
+        started,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gene_table(
+    args: &GeneTestArgs,
+    engine: &WarptileEngine,
+    meta: &crate::store_meta::StoreMeta,
+    table: &Table<'_>,
+    all_picks: &[(WindowId, Vec<Pick>)],
+    allele_labels: Option<&crate::store_meta::WindowAlleles>,
+    mut exporter: Option<&mut SummaryExporter>,
+    plan: &mut impl FnMut(Option<ContigId>) -> Result<GenePlan, CoreError>,
+) -> Result<usize, CoreError> {
     let mut file = OutputFile::create(&args.out)?;
     let mut write = |text: &str| {
         file.write_all(text.as_bytes())
@@ -92,7 +149,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         Some(plan(None)?)
     };
     let mut tested_sets = 0_usize;
-    for picks in alleles.picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
+    for picks in all_picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
         let contig = picks.first().map(|(id, _)| id.contig);
         let of_contig = if one.is_none() {
             Some(plan(contig)?)
@@ -100,19 +157,36 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
             None
         };
         if let Some(plan) = one.as_ref().or(of_contig.as_ref()) {
-            let sets = table.run(&engine, plan, picks, name, &mut write)?;
+            let sets = table.run(
+                engine,
+                plan,
+                picks,
+                name,
+                allele_labels,
+                exporter.as_deref_mut(),
+                &mut write,
+            )?;
             tested_sets = tested_sets.saturating_add(sets);
         }
     }
     file.commit()?;
-    let loco = loco.describe();
-    if let Some((relatives, constant)) = first {
-        if let Some(relatives) = relatives {
-            traits.report_relatives(&relatives);
-        }
-        traits.report_constant(&constant);
-    }
+    Ok(tested_sets)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_gene_test_result(
+    args: &GeneTestArgs,
+    engine: &WarptileEngine,
+    traits: &Traits,
+    alleles: &TestedAlleles,
+    names: &[&str],
+    options: GeneTestOptions,
+    tested_sets: usize,
+    region: GwasRegion,
+    exported_summary: Option<(String, String, usize)>,
+    loco_desc: Option<serde_json::Value>,
+    started: Instant,
+) -> serde_json::Value {
     let kind = match (&args.regions, &args.set_list) {
         (Some(_), _) => "regions",
         (None, Some(_)) => "sets",
@@ -125,14 +199,28 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         "options": options,
         "out": args.out.display().to_string(),
     });
-    if let Some(loco) = loco {
+    if let Some(rss_mib) = peak_rss_mib() {
+        set(&mut result, "peak_rss_mib", json!(rss_mib));
+    }
+    if let Some((sum_path, cov_path, blocks)) = exported_summary {
+        set(
+            &mut result,
+            "export_summary",
+            json!({
+                "sumstats": sum_path,
+                "covariance": cov_path,
+                "blocks": blocks,
+            }),
+        );
+    }
+    if let Some(loco) = loco_desc {
         set(&mut result, "loco", loco);
     }
-    describe_rejected(&mut result, &engine);
+    describe_rejected(&mut result, engine);
     traits.describe(&mut result);
     alleles.describe(&mut result, region);
-    state_basis(&engine, &mut result);
-    Ok(finish(result, started, engine.range_fetch_stats()))
+    state_basis(engine, &mut result);
+    finish(result, started, engine.range_fetch_stats())
 }
 
 fn build_gene_plan(
@@ -200,12 +288,16 @@ fn options(args: &GeneTestArgs) -> Result<GeneTestOptions, CoreError> {
             "--min-call-rate and --max-call-rate-difference must be between 0 and 1".to_owned(),
         ));
     }
+    let staar_o = !args.staar_weights.is_empty();
     Ok(GeneTestOptions {
         weights: [a, b],
         min_call_rate: args.min_call_rate,
         max_call_rate_difference: args.max_call_rate_difference,
         skat_o: args.skat_o || args.gene_p,
         sbat: args.gene_p,
+        spa: args.spa,
+        recessive_compound_het: args.recessive_compound_het,
+        staar_o,
         ..GeneTestOptions::default()
     })
 }
@@ -217,6 +309,7 @@ struct Table<'a> {
     traits: &'a [String],
     case_control: bool,
     options: GeneTestOptions,
+    extra: &'a ExtraGeneData,
 }
 
 impl Table<'_> {
@@ -234,21 +327,27 @@ impl Table<'_> {
             (true, false) => "\tP_SKATO",
             (false, false) => "",
         };
-        format!("{start}{more}\n")
+        let staar = if self.options.staar_o {
+            "\tP_STAAR_O"
+        } else {
+            ""
+        };
+        format!("{start}{more}{staar}\n")
     }
 
     /// Reads the genotypes window by window and tests each gene after its last window, so that only
     /// unfinished genes are held. All windows are on one contig. Returns the number of genes.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         engine: &WarptileEngine,
         plan: &GenePlan,
         picks: &[(WindowId, Vec<Pick>)],
         contig_name: impl Fn(WindowId) -> String + Sync,
+        allele_labels: Option<&crate::store_meta::WindowAlleles<'_>>,
+        mut exporter: Option<&mut SummaryExporter>,
         write: &mut impl FnMut(&str) -> Result<(), CoreError>,
     ) -> Result<usize, CoreError> {
-        // A symbol can name genes on two contigs, such as those of the pseudoautosomal regions. They
-        // are tested apart.
         let mut last_window = HashMap::new();
         for (id, picks) in picks {
             for pick in picks {
@@ -257,6 +356,7 @@ impl Table<'_> {
         }
         let highest = self.max_af.iter().copied().fold(0.0, f64::max);
         let mut unfinished: BTreeMap<_, Gathered> = BTreeMap::new();
+        let mut ref_alt_cache: BTreeMap<AlleleUid, (String, String)> = BTreeMap::new();
         for picks in picks.chunks(batch_size()) {
             let read = picks
                 .par_iter()
@@ -268,6 +368,19 @@ impl Table<'_> {
                     Ok(alleles.collect::<BTreeMap<_, _>>())
                 })
                 .collect::<Result<Vec<_>, CoreError>>()?;
+            if let Some(labels) = allele_labels {
+                for (id, _) in picks {
+                    let block = labels.labels_of(*id)?;
+                    for site in block.sites()? {
+                        ref_alt_cache.entry(site.allele_uid).or_insert_with(|| {
+                            (
+                                String::from_utf8_lossy(&site.ref_bases).into_owned(),
+                                String::from_utf8_lossy(&site.alt_bases).into_owned(),
+                            )
+                        });
+                    }
+                }
+            }
             for ((_, picks), alleles) in picks.iter().zip(read) {
                 for pick in picks {
                     let gene = unfinished.entry(pick.set).or_default();
@@ -285,7 +398,6 @@ impl Table<'_> {
                     complete.push((*id, *key));
                 }
             }
-            // The order must not depend on the size of a batch.
             complete.sort_unstable();
             let complete: Vec<(WindowId, u32, Gathered)> = complete
                 .into_iter()
@@ -298,8 +410,94 @@ impl Table<'_> {
             for text in &lines {
                 write(text)?;
             }
+            if let Some(exp) = exporter.as_deref_mut() {
+                for (id, gene, gathered) in &complete {
+                    self.export_gene(
+                        plan,
+                        &contig_name(*id),
+                        *gene,
+                        gathered,
+                        &ref_alt_cache,
+                        exp,
+                    )?;
+                }
+            }
         }
         Ok(last_window.len())
+    }
+
+    fn tracks_for(&self, gene: u32, genotypes: &[&GeneAllele]) -> Vec<Vec<Option<f64>>> {
+        let n_tracks = self.extra.track_names.len();
+        if n_tracks == 0 {
+            return Vec::new();
+        }
+        (0..n_tracks)
+            .map(|t_idx| {
+                genotypes
+                    .iter()
+                    .map(|a| {
+                        self.extra
+                            .scores
+                            .get(&(gene, a.allele_uid))
+                            .and_then(|v| v.get(t_idx).copied().flatten())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn export_gene(
+        &self,
+        plan: &GenePlan,
+        contig: &str,
+        gene: u32,
+        gathered: &Gathered,
+        ref_alt: &BTreeMap<AlleleUid, (String, String)>,
+        exporter: &mut SummaryExporter,
+    ) -> Result<(), CoreError> {
+        let mut alleles = gathered.alleles.iter().collect::<Vec<_>>();
+        alleles.sort_unstable_by_key(|(a, _)| (a.pos_0based, a.allele_uid));
+        let Some((name, id)) = self.sets.name(gene) else {
+            return Ok(());
+        };
+        let genotypes: Vec<&GeneAllele> = alleles.iter().map(|(a, _)| a.as_ref()).collect();
+        let labels: Vec<(&str, &str, &str)> = genotypes
+            .iter()
+            .map(|a| {
+                let (r, alt) = ref_alt
+                    .get(&a.allele_uid)
+                    .map_or((".", "."), |(r, alt)| (r.as_str(), alt.as_str()));
+                (contig, r, alt)
+            })
+            .collect();
+        let tracks = self.tracks_for(gene, &genotypes);
+        let max_af = self.max_af.iter().copied().fold(0.0, f64::max);
+        for (bit, mask) in (0_u32..).zip(self.masks) {
+            let members: Vec<usize> = alleles
+                .iter()
+                .enumerate()
+                .filter(|(_, (allele, masks))| {
+                    masks >> bit & 1 == 1 && allele.frequency(plan) <= max_af
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            for (t_idx, trait_name) in self.traits.iter().enumerate() {
+                exporter.write_set(
+                    plan,
+                    t_idx,
+                    &genotypes,
+                    &members,
+                    &labels,
+                    (name, id, mask, trait_name),
+                    &tracks,
+                    &self.options,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn lines(&self, plan: &GenePlan, contig: &str, gene: u32, gathered: &Gathered) -> String {
@@ -329,8 +527,10 @@ impl Table<'_> {
         }
         let genotypes: Vec<&GeneAllele> = alleles.iter().map(|(a, _)| a.as_ref()).collect();
         let members: Vec<Vec<usize>> = sets.iter().map(|s| s.2.clone()).collect();
+        let tracks = self.tracks_for(gene, &genotypes);
         for (i, trait_name) in self.traits.iter().enumerate() {
-            let (results, sbat) = plan.test_sets(i, &genotypes, &members, &self.options);
+            let (results, sbat) =
+                plan.test_sets_with_annotations(i, &genotypes, &members, &tracks, &self.options);
             for ((mask, max_af, _), result) in sets.iter().zip(&results) {
                 if result.alleles == 0 && result.low_call_rate == 0 {
                     continue;
@@ -358,6 +558,9 @@ impl Table<'_> {
                     push_number(&mut text, sbat, true);
                     push_number(&mut text, cauchy_combination(tests), true);
                 }
+                if self.options.staar_o {
+                    push_number(&mut text, together(|r| r.p_staar_o), true);
+                }
                 text.push('\n');
             }
         }
@@ -371,7 +574,6 @@ impl Table<'_> {
             counts.extend([result.controls.n, result.controls.carriers]);
         }
         for count in counts {
-            // Formatting into a `String` cannot fail.
             let _ = write!(text, "\t{count}");
         }
         push_number(text, result.beta, false);
@@ -384,6 +586,9 @@ impl Table<'_> {
         }
         if self.options.sbat {
             text.push_str("\tNA\tNA");
+        }
+        if self.options.staar_o {
+            push_number(text, result.p_staar_o, true);
         }
         text.push('\n');
     }

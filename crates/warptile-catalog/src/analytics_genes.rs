@@ -23,7 +23,6 @@ use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::{CaseControlTest, Trait, TraitKind, fit_traits};
 use crate::analytics_covariates::GwasCovariates;
 use crate::analytics_null::Null;
-use crate::analytics_sbat::sbat;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::analytics_stats::{StudentT, chi_square_1_tail, slope_of};
 use crate::engine::WarptileEngine;
@@ -34,6 +33,10 @@ mod kernel;
 
 /// Settings of the gene tests.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent gene-test feature toggles"
+)]
 pub struct GeneTestOptions {
     /// Alleles with at most this many copies are collapsed into one marker for SKAT and ACAT-V.
     pub collapse_copies: u64,
@@ -51,6 +54,15 @@ pub struct GeneTestOptions {
     pub skat_o: bool,
     /// Whether to test the burdens of all sets of a gene together, for quantitative traits.
     pub sbat: bool,
+    /// Use fast logistic CGF Saddlepoint Approximation (`SPA`) for binary marker calibration.
+    #[serde(default)]
+    pub spa: bool,
+    /// Recessive / compound-het biallelic burden collapse (`hom | hemi | >=2 alleles`).
+    #[serde(default)]
+    pub recessive_compound_het: bool,
+    /// Compute multi-annotation `STAAR-O` omnibus test.
+    #[serde(default)]
+    pub staar_o: bool,
 }
 
 impl Default for GeneTestOptions {
@@ -63,6 +75,9 @@ impl Default for GeneTestOptions {
             calibrate: true,
             skat_o: false,
             sbat: false,
+            spa: false,
+            recessive_compound_het: false,
+            staar_o: false,
         }
     }
 }
@@ -124,6 +139,9 @@ pub struct GeneTest {
     pub p_acatv: Option<f64>,
     /// SKAT-O, if asked for.
     pub p_skato: Option<f64>,
+    /// Multi-annotation `STAAR-O`, if asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_staar_o: Option<f64>,
     /// Cauchy combination of burden, SKAT and ACAT-V.
     pub p: Option<f64>,
 }
@@ -306,61 +324,8 @@ impl GenePlan {
         sets: &[Vec<usize>],
         options: &GeneTestOptions,
     ) -> (Vec<GeneTest>, Option<f64>) {
-        let Some(fitted) = self.traits.get(of).and_then(|t| Fitted::new(t, alleles)) else {
-            return (vec![GeneTest::default(); sets.len()], None);
-        };
-        let usable: Vec<Result<Usable<'_>, bool>> = alleles
-            .iter()
-            .map(|allele| fitted.usable(allele, options))
-            .collect();
-        // Sets share alleles, and each is tested alone only once.
-        let used: BTreeSet<usize> = sets.iter().flatten().copied().collect();
-        let single: Vec<Option<Marker>> = usable
-            .iter()
-            .enumerate()
-            .map(|(i, u)| {
-                let u = u.as_ref().ok().filter(|_| used.contains(&i))?;
-                if u.copies <= options.collapse_copies {
-                    return None;
-                }
-                fitted.marker(combine(&fitted, &[u]), u.frequency, options.calibrate)
-            })
-            .collect();
-        let sets = sets.iter();
-        let test = |set: &Vec<usize>| fitted.test_set(set, &usable, &single, options);
-        let (tests, burdens): (Vec<_>, Vec<_>) = sets.map(test).unzip();
-        let is_wanted = options.sbat && fitted.of.kind == TraitKind::Quantitative;
-        let burdens: Vec<&Marker> = burdens.iter().flatten().filter(|_| is_wanted).collect();
-        let kernel = fitted.kernel(&burdens, &vec![1.0; burdens.len()], false);
-        let together = kernel.and_then(|kernel| sbat(&kernel.scores, &kernel.covariance));
-        (tests, together)
+        self.test_sets_with_annotations(of, alleles, sets, &[], options)
     }
-}
-
-/// Dosages of a set: the largest per subject. A subject without any copy who lacks genotypes gets the
-/// expected number of copies at these.
-fn combine(fitted: &Fitted<'_>, alleles: &[&Usable<'_>]) -> Vec<(usize, f64)> {
-    let mut all: Vec<(u32, u8, f64)> = Vec::new();
-    for u in alleles {
-        all.extend(u.allele.carriers.iter().map(|&(s, d)| (s, d, 0.0)));
-        let missing = u.allele.missing.iter();
-        all.extend(missing.map(|&(s, copies)| (s, 0, u.frequency * f64::from(copies))));
-    }
-    all.sort_unstable_by_key(|entry| entry.0);
-    let subjects = all.chunk_by(|a, b| a.0 == b.0);
-    let entries = subjects.filter_map(|entries| {
-        let subject = entries.first()?.0;
-        fitted.group(subject)?;
-        let carried = entries.iter().map(|e| e.1).max().unwrap_or(0);
-        let expected = entries.iter().map(|e| e.2).sum::<f64>().min(2.0);
-        let dosage = if carried > 0 {
-            f64::from(carried)
-        } else {
-            expected
-        };
-        Some((usize::try_from(subject).ok()?, dosage))
-    });
-    entries.collect()
 }
 
 impl<'a> Fitted<'a> {
@@ -405,7 +370,11 @@ impl<'a> Fitted<'a> {
             }
             out.dispersion = dispersion;
             let n = u64_to_f64(out.groups.iter().sum());
-            out.kurtosis = n * fourth / (squares * squares) - 3.0;
+            out.kurtosis = if squares > 0.0 {
+                n * fourth / (squares * squares) - 3.0
+            } else {
+                0.0
+            };
         }
         Some(out)
     }
@@ -467,7 +436,13 @@ impl<'a> Fitted<'a> {
     }
 
     /// Tests one column. `None` if it is constant or explained by the covariates.
-    fn marker(&self, entries: Vec<(usize, f64)>, frequency: f64, firth: bool) -> Option<Marker> {
+    fn marker(
+        &self,
+        entries: Vec<(usize, f64)>,
+        frequency: f64,
+        calibrate: bool,
+        use_spa: bool,
+    ) -> Option<Marker> {
         let null = self.null();
         let found = null.project(&entries, &self.of.rows)?;
         let (score, variance) = (found.score, found.variance()?);
@@ -487,7 +462,10 @@ impl<'a> Fitted<'a> {
                 let slope = slope_of(variance, score, left, &StudentT::new(self.freedom(1)?));
                 (out.p, out.effect) = (slope.p, (slope.beta, slope.se));
             }
-            TraitKind::CaseControl if firth => {
+            TraitKind::CaseControl if use_spa => {
+                self.apply_spa_calibration(null, &mut out);
+            }
+            TraitKind::CaseControl if calibrate => {
                 let effort = self.of.effort(
                     self.groups,
                     u64::try_from(out.entries.len()).unwrap_or(u64::MAX),
@@ -512,20 +490,23 @@ impl<'a> Fitted<'a> {
         set: &[usize],
         usable: &[Result<Usable<'_>, bool>],
         single: &[Option<Marker>],
+        tracks: &[Vec<Option<f64>>],
         options: &GeneTestOptions,
     ) -> (GeneTest, Option<Marker>) {
         let [cases, controls] = self.groups;
         let mut out = GeneTest::default();
         (out.cases.n, out.controls.n) = (cases, controls);
-        let (mut all, mut few, mut markers) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut all, mut few, mut markers, mut marker_indices) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for &i in set {
             match usable.get(i) {
                 Some(Ok(u)) => {
                     all.push(u);
                     if u.copies <= options.collapse_copies {
-                        few.push(u);
-                    } else {
-                        markers.extend(single.get(i).and_then(Option::as_ref));
+                        few.push((i, u));
+                    } else if let Some(m) = single.get(i).and_then(Option::as_ref) {
+                        markers.push(m);
+                        marker_indices.push(Some(i));
                     }
                 }
                 Some(Err(true)) => out.low_call_rate = out.low_call_rate.saturating_add(1),
@@ -555,32 +536,52 @@ impl<'a> Fitted<'a> {
             let copies: f64 = entries.iter().map(|e| e.1).sum();
             copies / (2.0 * u64_to_f64(cases.saturating_add(controls)))
         };
-        let entries = combine(self, &all);
+        let use_spa = self.uses_spa(options);
+        let entries = if options.recessive_compound_het {
+            self.combine_recessive(&all)
+        } else {
+            kernel::combine(self, &all)
+        };
         let f = frequency(&entries);
-        let burden = self.marker(entries, f, options.calibrate);
-        let collapsed = if few.is_empty() {
+        let burden = self.marker(entries, f, options.calibrate, use_spa);
+        let few_usable: Vec<&Usable<'_>> = few.iter().map(|&(_, u)| u).collect();
+        let collapsed = if few_usable.is_empty() {
             None
         } else {
-            let entries = combine(self, &few);
+            let entries = kernel::combine(self, &few_usable);
             let f = frequency(&entries);
-            self.marker(entries, f, options.calibrate)
+            self.marker(entries, f, options.calibrate, use_spa)
         };
-        markers.extend(&collapsed);
+        if let Some(c) = &collapsed {
+            markers.push(c);
+            marker_indices.push(None);
+        }
         if let Some(burden) = &burden {
             (out.beta, out.se) = (Some(burden.effect.0), Some(burden.effect.1));
             out.p_burden = Some(burden.p);
         }
-        markers.retain(|m| m.frequency > 0.0 && m.frequency < 1.0);
-        let weights: Vec<f64> = markers
+        let mut kept_markers = Vec::with_capacity(markers.len());
+        let mut kept_indices = Vec::with_capacity(markers.len());
+        for (m, idx) in markers.into_iter().zip(marker_indices) {
+            if m.frequency > 0.0 && m.frequency < 1.0 {
+                kept_markers.push(m);
+                kept_indices.push(idx);
+            }
+        }
+        let weights: Vec<f64> = kept_markers
             .iter()
             .map(|m| beta_density(m.frequency.min(1.0 - m.frequency), options.weights))
             .collect();
-        (out.p_skat, out.p_skato) = self.skat(&markers, &weights, options);
-        let single = markers.iter().zip(&weights).map(|(m, w)| {
+        (out.p_skat, out.p_skato) = self.skat(&kept_markers, &weights, options);
+        let single_p = kept_markers.iter().zip(&weights).map(|(m, w)| {
             let f = m.frequency;
             (m.p, w * w * f * (1.0 - f))
         });
-        out.p_acatv = cauchy_combination(single);
+        out.p_acatv = cauchy_combination(single_p);
+        if options.staar_o {
+            let few_ids: Vec<usize> = few.iter().map(|&(i, _)| i).collect();
+            out.p_staar_o = self.staar_o(&kept_markers, &kept_indices, &few_ids, tracks);
+        }
         let three = [out.p_burden, out.p_skat, out.p_acatv];
         out.p = cauchy_combination(three.into_iter().flatten().map(|p| (p, 1.0)));
         (out, burden)

@@ -51,11 +51,13 @@ mod cmd_export;
 mod cmd_export_vcz;
 mod cmd_export_vrs;
 mod cmd_fields;
+mod cmd_gene_extra;
 mod cmd_gene_test;
 mod cmd_heteroplasmy;
 mod cmd_ingest;
 mod cmd_ingest_multi;
 mod cmd_ld;
+mod cmd_meta;
 mod cmd_pca;
 mod cmd_read;
 mod cmd_regions;
@@ -212,6 +214,7 @@ async fn async_main() -> ExitCode {
         Command::Ancestry(args) => output::is_stdout(&args.out),
         Command::SexCheck(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
+        Command::MetaGene(args) => output::is_stdout(&args.out),
         Command::CompoundHet(args) => output::is_stdout(&args.out),
         Command::DeNovo(args) => output::is_stdout(&args.out),
         Command::Roh(args) => output::is_stdout(&args.out),
@@ -287,6 +290,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Ancestry(args) => cmd_ancestry::run_ancestry(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
+        Command::MetaGene(args) => cmd_meta::run_meta_gene(&args),
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
         Command::DeNovo(args) => cmd_de_novo::run_de_novo(&args).await,
         Command::Roh(args) => cmd_roh::run_roh(&args).await,

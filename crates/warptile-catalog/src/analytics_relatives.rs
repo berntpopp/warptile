@@ -127,7 +127,7 @@ impl Relatives {
     /// # Errors
     /// Returns [`CoreError::Codec`] if a model has no solution, or if the memory is not enough.
     pub(crate) fn correct(&self, traits: &mut [Trait]) -> Result<Vec<RelativesReport>, CoreError> {
-        Clan::ensure_fit(&self.clans, traits.len(), half_of_free_memory())?;
+        Clan::fit_or_use_pcg(&self.clans, traits.len(), half_of_free_memory())?;
         let traits = traits.par_iter_mut().enumerate();
         let reports = traits.map(|(i, t)| {
             let report = t.correct_for(self);

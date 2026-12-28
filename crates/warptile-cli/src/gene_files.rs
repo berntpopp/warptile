@@ -118,26 +118,63 @@ impl GeneFiles {
     }
 
     /// The masks of the alleles of each set, ascending by set and allele, and the categories.
+    /// Supports both 3-column (`ALLELE SET CATEGORY [WEIGHT]`) and 4-column domain
+    /// (`ALLELE SET DOMAIN CATEGORY`) REGENIE annotation files (`#48`).
     fn annotation<'t>(
         &'t self,
-        sets: &HashMap<&str, u32>,
+        sets: &mut Vec<String>,
+        set_index: &mut HashMap<String, u32>,
+        base_alleles: &HashMap<u32, &'t str>,
         of_category: &BTreeMap<&str, u64>,
-    ) -> Result<(Vec<Listed<'t>>, BTreeSet<&'t str>), CoreError> {
+    ) -> Result<AnnotationParse<'t>, CoreError> {
         let (mut out, mut categories) = (Vec::new(), BTreeSet::new());
+        let mut domain_alleles: Vec<(u32, &'t str)> = Vec::new();
         for (cells, problem) in lines(&self.annotation) {
-            let (&[allele, set, category], weights) = cells
+            let (&[allele, set, third], rest) = cells
                 .split_first_chunk::<3>()
                 .ok_or_else(|| problem("not an allele, a set and a category"))?;
-            // Weights of alleles, which REGENIE uses only if asked to.
-            if weights.iter().any(|w| w.parse::<f64>().is_err()) {
-                return Err(problem(
-                    "a fourth column with domains is not supported; use a set for each domain",
-                ));
-            }
+            let (target_set, category) = match rest {
+                [] => (None, third),
+                [fourth] if fourth.parse::<f64>().is_ok() => (None, third),
+                [fourth] => {
+                    // 4-column REGENIE domain format: `ALLELE SET DOMAIN CATEGORY`.
+                    if !set_index.contains_key(set) {
+                        categories.insert(*fourth);
+                        continue;
+                    }
+                    let domain_set = format!("{set}.{third}");
+                    (Some(domain_set), *fourth)
+                }
+                _ => {
+                    if rest.iter().all(|w| w.parse::<f64>().is_ok()) {
+                        (None, third)
+                    } else {
+                        return Err(problem("unexpected extra columns in --anno-file"));
+                    }
+                }
+            };
             categories.insert(category);
-            if let Some(set) = sets.get(set) {
-                let masks = of_category.get(category).copied().unwrap_or(0);
-                out.push((*set, allele, masks));
+            let masks = of_category.get(category).copied().unwrap_or(0);
+            if let Some(domain_name) = target_set {
+                let dom_id = if let Some(&id) = set_index.get(&domain_name) {
+                    id
+                } else {
+                    let id = u32::try_from(sets.len())
+                        .map_err(|_| problem("too many sets with domains"))?;
+                    sets.push(domain_name.clone());
+                    set_index.insert(domain_name, id);
+                    id
+                };
+                out.push((dom_id, allele, masks));
+                domain_alleles.push((dom_id, allele));
+                // Also include the allele under the parent gene set if present in `--set-list`.
+                if let Some(&parent_id) = set_index.get(set)
+                    && base_alleles.contains_key(&parent_id)
+                {
+                    out.push((parent_id, allele, masks));
+                }
+            } else if let Some(&set_id) = set_index.get(set) {
+                out.push((set_id, allele, masks));
             }
         }
         out.sort_unstable();
@@ -148,7 +185,7 @@ impl GeneFiles {
             let message = format!("{name}: {} has several categories for a set", one.1);
             return Err(CoreError::Codec(message));
         }
-        Ok((out, categories))
+        Ok((out, categories, domain_alleles))
     }
 
     /// Finds the alleles of the sets that pass a mask. `wanted` are the names of the sets to use, all
@@ -172,8 +209,15 @@ impl GeneFiles {
             }
             sets.retain(|set| wanted.iter().any(|name| name == set.name));
         }
-        let index: HashMap<&str, u32> = sets.iter().map(|set| set.name).zip(0..).collect();
-        let (annotation, categories) = self.annotation(&index, &of_category)?;
+        let mut set_names: Vec<String> = sets.iter().map(|set| set.name.to_owned()).collect();
+        let mut index: HashMap<String, u32> = set_names.iter().cloned().zip(0_u32..).collect();
+        let base_alleles: HashMap<u32, &str> = sets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((u32::try_from(i).ok()?, s.alleles)))
+            .collect();
+        let (annotation, categories, domain_alleles) =
+            self.annotation(&mut set_names, &mut index, &base_alleles, &of_category)?;
         let unknown = of_category.keys().filter(|c| !categories.contains(*c));
         let unknown: Vec<&str> = unknown.copied().filter(|c| *c != NOT_ANNOTATED).collect();
         if unknown.len() == of_category.len() {
@@ -192,63 +236,9 @@ impl GeneFiles {
         }
 
         let not_annotated = of_category.get(NOT_ANNOTATED).copied().unwrap_or(0);
-        let mut alleles: Vec<Listed<'_>> = Vec::new();
-        let (mut n_listed, mut n_annotated) = (0_usize, 0_usize);
-        for (set, nth) in sets.iter().zip(0_u32..) {
-            let mut ids: Vec<&str> = set.alleles.split(',').filter(|a| !a.is_empty()).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            n_listed = n_listed.saturating_add(ids.len());
-            let start = annotation.partition_point(|(of, _, _)| *of < nth);
-            let mut own = annotation
-                .iter()
-                .skip(start)
-                .take_while(|a| a.0 == nth)
-                .peekable();
-            for id in ids {
-                while own.next_if(|(_, other, _)| *other < id).is_some() {}
-                let found = own.next_if(|(_, other, _)| *other == id);
-                n_annotated = n_annotated.saturating_add(usize::from(found.is_some()));
-                let bits = found.map_or(not_annotated, |(_, _, bits)| *bits);
-                if bits != 0 {
-                    alleles.push((nth, id, bits));
-                }
-            }
-        }
-
-        let mut picks: BTreeMap<WindowId, Vec<Pick>> = BTreeMap::new();
-        let (mut n_unknown, mut examples) = (0_usize, Vec::new());
-        for some in alleles.chunks(AT_ONCE) {
-            let ids: Vec<&str> = some.iter().map(|(_, id, _)| *id).collect();
-            for ((set, id, masks), found) in some.iter().zip(listed_alleles(&ids, meta)?) {
-                let Some((window, uid)) = found else {
-                    n_unknown = n_unknown.saturating_add(1);
-                    if examples.len() < LISTED {
-                        examples.push(*id);
-                    }
-                    continue;
-                };
-                if selected.is_none_or(|selected| selected.contains(&uid)) {
-                    let (set, masks) = (*set, *masks);
-                    picks
-                        .entry(window)
-                        .or_default()
-                        .push(Pick { set, uid, masks });
-                }
-            }
-        }
-        if n_unknown == alleles.len() && n_unknown > 0 {
-            return Err(CoreError::NotFound(format!(
-                "any of the {n_unknown} alleles of --set-list that pass a mask, such as {}",
-                examples.first().copied().unwrap_or_default()
-            )));
-        }
-        if n_unknown > 0 {
-            warn!(
-                "the store does not have {n_unknown} of {} alleles in masks",
-                alleles.len()
-            );
-        }
+        let (alleles, n_listed, n_annotated) =
+            collect_set_alleles(&sets, &annotation, domain_alleles, not_annotated);
+        let (picks, n_unknown, examples) = resolve_listed_picks(&alleles, selected, meta)?;
         let report = json!({
             "sets": sets.len(),
             "alleles_of_sets": n_listed,
@@ -259,12 +249,110 @@ impl GeneFiles {
             "categories_without_alleles": unknown,
         });
         Ok(FileSets {
-            names: sets.iter().map(|set| set.name.to_owned()).collect(),
+            names: set_names,
             masks,
-            picks: picks.into_iter().collect(),
+            picks,
             report,
         })
     }
+}
+
+type AnnotationParse<'t> = (Vec<Listed<'t>>, BTreeSet<&'t str>, Vec<(u32, &'t str)>);
+type ResolvedPicks<'t> = (Vec<(WindowId, Vec<Pick>)>, usize, Vec<&'t str>);
+
+fn collect_set_alleles<'t>(
+    sets: &[ListedSet<'t>],
+    annotation: &[Listed<'t>],
+    domain_alleles: Vec<(u32, &'t str)>,
+    not_annotated: u64,
+) -> (Vec<Listed<'t>>, usize, usize) {
+    let mut alleles: Vec<Listed<'t>> = Vec::new();
+    let (mut n_listed, mut n_annotated) = (0_usize, 0_usize);
+    for (set, nth) in sets.iter().zip(0_u32..) {
+        let mut ids: Vec<&str> = set.alleles.split(',').filter(|a| !a.is_empty()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        n_listed = n_listed.saturating_add(ids.len());
+        let start = annotation.partition_point(|(of, _, _)| *of < nth);
+        let mut own = annotation
+            .iter()
+            .skip(start)
+            .take_while(|a| a.0 == nth)
+            .peekable();
+        for id in ids {
+            while own.next_if(|(_, other, _)| *other < id).is_some() {}
+            let found = own.next_if(|(_, other, _)| *other == id);
+            n_annotated = n_annotated.saturating_add(usize::from(found.is_some()));
+            let bits = found.map_or(not_annotated, |(_, _, bits)| *bits);
+            if bits != 0 {
+                alleles.push((nth, id, bits));
+            }
+        }
+    }
+    let mut by_domain: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+    for (dom_id, id) in domain_alleles {
+        by_domain.entry(dom_id).or_default().push(id);
+    }
+    for (dom_id, mut ids) in by_domain {
+        ids.sort_unstable();
+        ids.dedup();
+        let start = annotation.partition_point(|(of, _, _)| *of < dom_id);
+        let mut own = annotation
+            .iter()
+            .skip(start)
+            .take_while(|a| a.0 == dom_id)
+            .peekable();
+        for id in ids {
+            while own.next_if(|(_, other, _)| *other < id).is_some() {}
+            let found = own.next_if(|(_, other, _)| *other == id);
+            let bits = found.map_or(not_annotated, |(_, _, bits)| *bits);
+            if bits != 0 {
+                alleles.push((dom_id, id, bits));
+            }
+        }
+    }
+    (alleles, n_listed, n_annotated)
+}
+
+fn resolve_listed_picks<'t>(
+    alleles: &[Listed<'t>],
+    selected: Option<&SelectedAlleles>,
+    meta: &mut StoreMeta,
+) -> Result<ResolvedPicks<'t>, CoreError> {
+    let mut picks: BTreeMap<WindowId, Vec<Pick>> = BTreeMap::new();
+    let (mut n_unknown, mut examples) = (0_usize, Vec::new());
+    for some in alleles.chunks(AT_ONCE) {
+        let ids: Vec<&str> = some.iter().map(|(_, id, _)| *id).collect();
+        for ((set, id, masks), found) in some.iter().zip(listed_alleles(&ids, meta)?) {
+            let Some((window, uid)) = found else {
+                n_unknown = n_unknown.saturating_add(1);
+                if examples.len() < LISTED {
+                    examples.push(*id);
+                }
+                continue;
+            };
+            if selected.is_none_or(|selected| selected.contains(&uid)) {
+                picks.entry(window).or_default().push(Pick {
+                    set: *set,
+                    uid,
+                    masks: *masks,
+                });
+            }
+        }
+    }
+    if n_unknown == alleles.len() && n_unknown > 0 {
+        return Err(CoreError::NotFound(format!(
+            "any of the {n_unknown} alleles of --set-list that pass a mask, such as {}",
+            examples.first().copied().unwrap_or_default()
+        )));
+    }
+    if n_unknown > 0 {
+        warn!(
+            "the store does not have {n_unknown} of {} alleles in masks",
+            alleles.len()
+        );
+    }
+    Ok((picks.into_iter().collect(), n_unknown, examples))
 }
 
 impl FileSets {

@@ -137,3 +137,38 @@ fn a_covariance_that_does_not_fit_is_refused() {
     let error = refused(1_000, 10_000_000).unwrap_err().to_string();
     assert!(error.contains("for 1000 traits"), "{error}");
 }
+
+#[test]
+fn pcg_fallback_matches_cholesky_for_mixed_model_scores_and_covariance() {
+    let families = 60_u32;
+    let n = 180_usize;
+    let pairs = chain(families);
+    let exact = Relatives::with_limit(&pairs, n, 1);
+    let pcg = Relatives::with_limit(&pairs, n, 1);
+    for clan in &pcg.clans {
+        clan.enable_pcg();
+    }
+    let rows = covariates(n);
+    let part: Vec<bool> = (0..n).map(|s| s % 17 != 3).collect();
+    let [level, _] = traits(n);
+    let a = exact
+        .linear(&level, &rows, WIDTH, &part, Some(0.35))
+        .unwrap();
+    let b = pcg.linear(&level, &rows, WIDTH, &part, Some(0.35)).unwrap();
+    assert_close(a.squares(), b.squares(), 1e-6);
+    for step in [1, 7, 30] {
+        let carriers: Vec<(usize, f64)> =
+            (0..n).step_by(step).map(|s| (s, 1.0 + noise(s))).collect();
+        let pa = a.project(&carriers, &rows).unwrap();
+        let pb = b.project(&carriers, &rows).unwrap();
+        assert_close(pa.score, pb.score, 1e-6);
+        assert_close(pa.total, pb.total, 1e-6);
+        assert_close(pa.left(), pb.left(), 1e-6);
+    }
+    // Tight memory triggers automatic PCG fallback instead of hard-aborting.
+    let tight = Relatives::with_limit(&pairs, n, 1);
+    let factor_bytes: usize = tight.clans.iter().map(|c| c.shared.bytes_of_factor()).sum();
+    let tight_budget = u64::try_from(factor_bytes * 5).unwrap();
+    assert!(Clan::fit_or_use_pcg(&tight.clans, 10, tight_budget).is_ok());
+    assert!(tight.clans.iter().all(|c| c.uses_pcg()));
+}

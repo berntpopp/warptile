@@ -1,5 +1,7 @@
 //! `warptile prs` (polygenic scores) and `warptile gwas` (single-variant association).
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -8,9 +10,11 @@ use std::time::Instant;
 use clap::ValueEnum;
 use serde_json::json;
 use warptile_catalog::{
-    BatchPrsOutput, FirthAccuracy, GwasRegion, PrsOptions, allele_linear_locus,
+    BatchPrsOutput, CoxNullModel, FirthAccuracy, GwasRegion, PrsOptions, WarptileEngine,
+    allele_linear_locus,
 };
 use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot};
+use warptile_io::encode_uid_hex;
 
 use crate::analytics_input::{named_alleles, parse_prs_weights_tsv};
 use crate::args_analytics::{GeneticModelArg, GwasArgs, GwasFormatArg, PrsArgs};
@@ -20,6 +24,7 @@ use crate::dosage_use::{self, UsedDosages};
 use crate::gwas_models::Models;
 use crate::gwas_summary::TestSummary;
 use crate::gwas_table::{GwasOutput, Layout, Plans, Results, test_region};
+use crate::output::TableFile;
 use crate::selection::{SelectedAlleles, chosen_samples, describe_rejected, reject_genotypes};
 use crate::store_meta::StoreMeta;
 use crate::traits::Traits;
@@ -130,6 +135,14 @@ fn layout(args: &GwasArgs, traits: &Traits) -> Result<Layout, CoreError> {
 
 fn firth_accuracy(args: &GwasArgs, layout: Layout) -> Result<FirthAccuracy, CoreError> {
     let is_ssf = layout == Layout::Ssf;
+    if args.spa {
+        if is_ssf {
+            return Err(CoreError::Codec(
+                "--spa cannot be used with --format gwas-ssf".to_owned(),
+            ));
+        }
+        return Ok(FirthAccuracy::Spa);
+    }
     match (args.fast_firth, args.exact_firth || is_ssf) {
         (true, true) => Err(CoreError::Codec(
             "--fast-firth cannot be used with --format gwas-ssf, which has no column to mark approximations"
@@ -186,23 +199,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let groups = &args.filter.group;
     let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
     let region = region((&args.contig, args.start, args.end), &meta)?;
-    let call_filter = if let Some(text) = &args.traits.genotypes {
-        // A prediction uses alleles of all chromosomes, and a condition can name any.
-        let read = if args.loco.loco || !args.condition.is_empty() {
-            None
-        } else {
-            Some(region)
-        };
-        Some(reject_genotypes(
-            text,
-            &args.filter,
-            read.unwrap_or_default(),
-            &mut engine,
-            &mut meta,
-        )?)
-    } else {
-        None
-    };
+    let call_filter = setup_gwas_call_filter(args, region, &mut engine, &mut meta)?;
     let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
     let dosages = UsedDosages::find(&engine, &meta, modality, args.hard_calls)?;
     let filters = (depth, dosages.source.clone());
@@ -219,14 +216,24 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         &engine,
         &mut meta,
     )?;
+    if let Some(special) = maybe_run_special_gwas(
+        args,
+        &engine,
+        &mut meta,
+        &traits,
+        region,
+        selected.as_ref(),
+        modality,
+        started,
+    ) {
+        return special;
+    }
     let layout = layout(args, &traits)?;
     let firth = firth_accuracy(args, layout)?;
     let mut models = Models::new(&engine, args, &traits, modality, filters, firth)?;
     if let Some(call_filter) = &call_filter
         && (args.loco.loco || !args.condition.is_empty())
     {
-        // Scope `calls_set_missing` reporting to the tested region, excluding whole-genome LOCO /
-        // conditioning scans.
         call_filter.reset_for_region(&mut engine, region)?;
     }
     let one;
@@ -254,8 +261,89 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
             has_dosages: dosages.source.is_some(),
         },
     )?;
-    let all_tests = summary.map(|summary| summary.describe());
+    let all_tests = summary.map(|s| s.describe());
     let (described, loco) = models.describe();
+    Ok(finalize_gwas_result(
+        args,
+        &engine,
+        &mut traits,
+        described,
+        loco,
+        &dosages,
+        selected.as_ref(),
+        region,
+        &output,
+        all_tests,
+        started,
+    ))
+}
+
+fn setup_gwas_call_filter(
+    args: &GwasArgs,
+    region: GwasRegion,
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<Option<crate::selection::CallFilterScope>, CoreError> {
+    let Some(text) = &args.traits.genotypes else {
+        return Ok(None);
+    };
+    let read = if args.loco.loco || !args.condition.is_empty() {
+        GwasRegion::default()
+    } else {
+        region
+    };
+    reject_genotypes(text, &args.filter, read, engine, meta).map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_run_special_gwas(
+    args: &GwasArgs,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    traits: &Traits,
+    region: GwasRegion,
+    selected: Option<&SelectedAlleles>,
+    modality: Option<ModalitySlot>,
+    started: Instant,
+) -> Option<Result<serde_json::Value, CoreError>> {
+    if let Some(env_name) = args.interaction.as_deref() {
+        return Some(run_gwas_interaction(
+            args, env_name, engine, meta, traits, region, selected, modality, started,
+        ));
+    }
+    if let (Some(t_col), Some(e_col)) = (
+        args.survival_time.as_deref(),
+        args.survival_event.as_deref(),
+    ) {
+        return Some(run_gwas_survival(
+            args,
+            (t_col, e_col),
+            engine,
+            meta,
+            traits,
+            region,
+            selected,
+            modality,
+            started,
+        ));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_gwas_result(
+    args: &GwasArgs,
+    engine: &WarptileEngine,
+    traits: &mut Traits,
+    described: Option<crate::gwas_models::Described>,
+    loco: Option<serde_json::Value>,
+    dosages: &UsedDosages,
+    selected: Option<&SelectedAlleles>,
+    region: GwasRegion,
+    output: &GwasOutput,
+    all_tests: Option<serde_json::Value>,
+    started: Instant,
+) -> serde_json::Value {
     if let Some((relatives, constant)) = described {
         if let Some(relatives) = relatives {
             traits.report_relatives(&relatives);
@@ -267,17 +355,17 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     if let Some(loco) = loco {
         set(&mut result, "loco", loco);
     }
-    if let Some(selected) = &selected {
+    if let Some(selected) = selected {
         let is_here = |uid: &&AlleleUid| {
             allele_linear_locus(uid).is_some_and(|(contig, pos, _)| region.contains(contig, pos))
         };
         selected.describe(&mut result, selected.alleles().filter(is_here));
     }
-    describe_rejected(&mut result, &engine);
+    describe_rejected(&mut result, engine);
     traits.describe(&mut result);
-    describe_tests(&mut result, args, &output, all_tests);
-    state_basis(&engine, &mut result);
-    Ok(finish(result, started, engine.range_fetch_stats()))
+    describe_tests(&mut result, args, output, all_tests);
+    state_basis(engine, &mut result);
+    finish(result, started, engine.range_fetch_stats())
 }
 
 pub fn set(object: &mut serde_json::Value, key: &str, value: serde_json::Value) {
@@ -332,4 +420,194 @@ fn write_prs_tsv(
         writeln!(writer)?;
     }
     writer.flush()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gwas_interaction(
+    args: &GwasArgs,
+    env_name: &str,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    traits: &Traits,
+    region: GwasRegion,
+    selected: Option<&SelectedAlleles>,
+    modality: Option<ModalitySlot>,
+    started: Instant,
+) -> Result<serde_json::Value, CoreError> {
+    let covs = traits.covariates.as_ref().ok_or_else(|| {
+        CoreError::Codec(format!(
+            "--interaction {env_name:?} requires --covariates or --covar-names containing {env_name:?}"
+        ))
+    })?;
+    let env_idx = covs
+        .names
+        .iter()
+        .position(|n| n == env_name)
+        .ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "interaction covariate {env_name:?} (available: {})",
+                covs.names.join(", ")
+            ))
+        })?;
+    let env_col = covs
+        .columns
+        .get(env_idx)
+        .ok_or_else(|| CoreError::NotFound(env_name.to_owned()))?;
+    let plan = engine.interaction_plan(&traits.columns, Some(covs), env_col, modality)?;
+    meta.region_sites()?;
+    let labels = meta.window_alleles()?;
+    let mut text = String::from(
+        "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tBETA_G\tSE_G\tBETA_GXE\tSE_GXE\tZ_GXE\tP_GXE\n",
+    );
+    let mut sites_count = 0_usize;
+    for window in engine.gwas_windows(region) {
+        let alleles = selected.and_then(|s| s.in_window(window));
+        let sites = engine.gwas_interaction_window(&plan, region, window, alleles)?;
+        let chrom = meta.contigs.name_or_fallback(window.contig);
+        let block = labels.labels_of(window)?;
+        let by_uid: BTreeMap<AlleleUid, (String, String)> = block
+            .sites()?
+            .into_iter()
+            .map(|s| {
+                (
+                    s.allele_uid,
+                    (
+                        String::from_utf8_lossy(&s.ref_bases).into_owned(),
+                        String::from_utf8_lossy(&s.alt_bases).into_owned(),
+                    ),
+                )
+            })
+            .collect();
+        for site in sites {
+            sites_count = sites_count.saturating_add(1);
+            let (ref_a, alt_a) = by_uid
+                .get(&site.allele_uid)
+                .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
+            let uid = encode_uid_hex(&site.allele_uid);
+            let pos = u64::from(site.pos_0based).saturating_add(1);
+            for (name, res) in traits.names.iter().zip(&site.traits) {
+                let _ = write!(
+                    text,
+                    "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{name}\t{}\t{}",
+                    site.n, site.ac
+                );
+                match res {
+                    Some(r) => {
+                        let _ = writeln!(
+                            text,
+                            "\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6e}",
+                            r.beta_g, r.se_g, r.beta_gxe, r.se_gxe, r.z_gxe, r.p_gxe
+                        );
+                    }
+                    None => text.push_str("\tNA\tNA\tNA\tNA\tNA\tNA\n"),
+                }
+            }
+        }
+    }
+    if let Some(out_path) = &args.out {
+        let mut file = TableFile::create(out_path)?;
+        file.write_all(text.as_bytes())
+            .map_err(|e| write_error(out_path, &e))?;
+        file.commit()?;
+    }
+    let result = json!({
+        "model": "interaction_hc3",
+        "interaction": env_name,
+        "sites": sites_count,
+        "out": args.out.as_ref().map(|p| p.display().to_string()),
+    });
+    Ok(finish(result, started, engine.range_fetch_stats()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gwas_survival(
+    args: &GwasArgs,
+    (time_col, event_col): (&str, &str),
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    traits: &Traits,
+    region: GwasRegion,
+    selected: Option<&SelectedAlleles>,
+    modality: Option<ModalitySlot>,
+    started: Instant,
+) -> Result<serde_json::Value, CoreError> {
+    let find_trait = |name: &str| -> Result<&Vec<Option<f64>>, CoreError> {
+        let idx = traits.names.iter().position(|n| n == name).ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "survival column {name:?} in --phenotypes/--traits (available: {})",
+                traits.names.join(", ")
+            ))
+        })?;
+        traits
+            .columns
+            .get(idx)
+            .ok_or_else(|| CoreError::NotFound(name.to_owned()))
+    };
+    let time = find_trait(time_col)?;
+    let event_raw = find_trait(event_col)?;
+    let event: Vec<Option<bool>> = event_raw.iter().map(|opt| opt.map(|v| v > 0.5)).collect();
+    let cov_cols = traits
+        .covariates
+        .as_ref()
+        .map_or(&[][..], |c| c.columns.as_slice());
+    let cox_null = CoxNullModel::fit(time, &event, cov_cols).ok_or_else(|| {
+        CoreError::Codec(
+            "failed to fit Cox proportional-hazards null model (need >= 2 events and non-collinear covariates)"
+                .to_owned(),
+        )
+    })?;
+    meta.region_sites()?;
+    let labels = meta.window_alleles()?;
+    let mut text =
+        String::from("CHROM\tPOS\tREF\tALT\tALLELE_UID\tN\tAC\tSCORE\tVAR\tZ\tP\tTEST\n");
+    let mut sites_count = 0_usize;
+    for window in engine.gwas_windows(region) {
+        let alleles = selected.and_then(|s| s.in_window(window));
+        let sites = engine.gwas_survival_window(&cox_null, region, window, alleles, modality)?;
+        let chrom = meta.contigs.name_or_fallback(window.contig);
+        let block = labels.labels_of(window)?;
+        let by_uid: BTreeMap<AlleleUid, (String, String)> = block
+            .sites()?
+            .into_iter()
+            .map(|s| {
+                (
+                    s.allele_uid,
+                    (
+                        String::from_utf8_lossy(&s.ref_bases).into_owned(),
+                        String::from_utf8_lossy(&s.alt_bases).into_owned(),
+                    ),
+                )
+            })
+            .collect();
+        for site in sites {
+            sites_count = sites_count.saturating_add(1);
+            let (ref_a, alt_a) = by_uid
+                .get(&site.allele_uid)
+                .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
+            let uid = encode_uid_hex(&site.allele_uid);
+            let pos = u64::from(site.pos_0based).saturating_add(1);
+            let test_label = if site.used_spa { "SPACOX" } else { "SCORE" };
+            let _ = writeln!(
+                text,
+                "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{}\t{}\t{:.6e}\t{:.6e}\t{:.6}\t{:.6e}\t{test_label}",
+                site.n, site.ac, site.score, site.variance, site.z, site.p_value
+            );
+        }
+    }
+    if let Some(out_path) = &args.out {
+        let mut file = TableFile::create(out_path)?;
+        file.write_all(text.as_bytes())
+            .map_err(|e| write_error(out_path, &e))?;
+        file.commit()?;
+    }
+    let result = json!({
+        "model": "spacox",
+        "survival_time": time_col,
+        "survival_event": event_col,
+        "n_subjects": cox_null.n_subjects,
+        "n_events": cox_null.n_events,
+        "sites": sites_count,
+        "out": args.out.as_ref().map(|p| p.display().to_string()),
+    });
+    Ok(finish(result, started, engine.range_fetch_stats()))
 }

@@ -22,6 +22,7 @@ use crate::analytics_planes::{Coded, Plane, plane_of};
 use crate::analytics_projection::Projection;
 use crate::analytics_relatives::{Relatives, RelativesReport};
 use crate::analytics_screen::Screen;
+use crate::analytics_spa::DEFAULT_FIRTH_P_THRESHOLD;
 use crate::analytics_stats::{Slope, StudentT, chi_square_1_tail, slope_of};
 
 /// Score p-value below which Firth's test replaces the score test.
@@ -47,22 +48,24 @@ pub enum CaseControlTest {
     Score,
     /// Firth penalised likelihood ratio test.
     Firth,
-    /// The same with fixed covariate effects, for alleles that are far from significant.
+    /// Fixed-covariate Firth approximation for non-significant alleles.
     ApproximateFirth,
+    /// Partial-CGF logistic Saddlepoint Approximation (`SPA`).
+    Spa,
 }
 
 /// Where Firth's test of case-control traits may be approximated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FirthAccuracy {
-    /// In traits with enough cases and controls, the likelihood of the subjects without a rare allele is
-    /// expanded to second order. The others are as with [`Self::Standard`].
+    /// Expands non-carrier likelihood to second order for rare alleles.
     Fast,
-    /// With few cases or controls, alleles far from significant get
-    /// [`CaseControlTest::ApproximateFirth`]. [`CaseControlTest::Firth`] is always exact.
+    /// Uses [`CaseControlTest::ApproximateFirth`] for distant alleles in imbalanced traits.
     #[default]
     Standard,
-    /// Nowhere.
+    /// Exact Firth everywhere.
     Exact,
+    /// 3-tier Score -> partial-CGF `SPA` -> exact Firth (`P_SPA < threshold`).
+    Spa,
 }
 
 /// Genotypes of one group.
@@ -114,6 +117,7 @@ pub(crate) struct CaseControlModel {
     pub(crate) alike: Vec<Vec<usize>>,
     pub(crate) constant_covariates: Vec<Vec<String>>,
     pub(crate) firth: FirthAccuracy,
+    pub(crate) firth_p_threshold: f64,
 }
 
 /// Null models for the missing genotypes of the previous site, which neighbours often share.
@@ -181,6 +185,7 @@ impl CaseControlModel {
             alike: Vec::new(),
             constant_covariates,
             firth: FirthAccuracy::default(),
+            firth_p_threshold: DEFAULT_FIRTH_P_THRESHOLD,
         };
         out.alike = alike(&out.traits, &out.batches);
         Ok(out)
@@ -264,10 +269,9 @@ fn share_rows(traits: &mut [Trait]) {
 
 /// Whether a covariate has two values among the subjects of a trait.
 fn varies(column: &[Option<f64>], y: &[Option<f64>]) -> bool {
-    let mut values = column.iter().zip(y).filter_map(|(x, y)| y.and(*x));
-    values
-        .next()
-        .is_some_and(|first| values.any(|x| (x - first).abs() > 0.0))
+    let mut vals = column.iter().zip(y).filter_map(|(x, y)| y.and(*x));
+    vals.next()
+        .is_some_and(|first| vals.any(|x| (x - first).abs() > 0.0))
 }
 
 impl Trait {
