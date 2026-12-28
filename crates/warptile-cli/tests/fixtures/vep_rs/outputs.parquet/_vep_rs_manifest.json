@@ -1,0 +1,11 @@
+{
+  "vep_rs_version": "1.1.0",
+  "run_id": "18f552c570ff65da-2ca8-8124afe5570b1083",
+  "rows": 61,
+  "parts": [
+    {
+      "path": "part-00000.parquet",
+      "rows": 61
+    }
+  ]
+}

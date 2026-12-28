@@ -5,4 +5,5 @@ path of the cache was removed from the header. The file is plain `gzip`, not `BG
 
 `outputs.*` are the outputs of vep-rs 1.1.0 for `outputs.input.vcf` with `--vcf`, `--json` and
 `--tab --uploaded_allele`, and with `--tab` alone (`outputs.named.tab.gz`); all but the last have
-`--allele_number --symbol --canonical --hgvs`. The reference is a random sequence and its genes are made up.
+`--allele_number --symbol --canonical --hgvs`. `outputs.parquet` has the same with `--output_format parquet
+--uploaded_allele`. The reference is a random sequence and its genes are made up.

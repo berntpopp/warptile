@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufReader, Read as _};
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 use warptile_catalog::{allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos};
 use warptile_core::{ConsequenceClass, ConsequenceSet, CoreError, WindowId};
-use warptile_io::{decode_uid_hex, encode_uid_hex, open_text};
+use warptile_io::{decode_uid_hex, encode_uid_hex};
 
 use crate::annotation_input::{AnnotatedAllele, AnnotationInput, InputOptions, Interner};
 use crate::annotation_layer::{
@@ -20,6 +20,7 @@ use crate::annotation_layer::{
     write_layer,
 };
 use crate::annotation_numbers::NumberDraft;
+use crate::annotation_parquet::{open_annotations, parts_of};
 use crate::annotation_read::{NamedText, read_annotations};
 use crate::annotation_rules::NumberRule;
 use crate::annotation_run::VepCommand;
@@ -114,7 +115,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
             Err(error) => return Err(running.explain(error)),
         }
     }
-    let files = read_files(&plan, read)?;
+    let files = read_files(&plan, options, read)?;
     let (mut windows, totals) = join.finish()?;
     if totals.annotated == 0 {
         return Err(CoreError::NotFound(format!(
@@ -189,11 +190,15 @@ fn plan(args: &AnnotateArgs, dir: &Path) -> Result<ImportPlan, CoreError> {
 /// Reads the files of `plan` and returns their entries for the origin of the layer.
 fn read_files(
     plan: &ImportPlan,
+    options: InputOptions,
     mut read: impl FnMut(NamedText<'_>) -> Result<&'static str, CoreError> + Send,
 ) -> Result<Vec<Value>, CoreError> {
     let mut files = Vec::new();
     for (nth, path) in plan.inputs.iter().enumerate() {
-        let (format, digest) = rayon::join(|| read((path, open_text(path)?)), || sha256_of(path));
+        let (format, digest) = rayon::join(
+            || read((path, open_annotations(path, options)?)),
+            || sha256_of(path),
+        );
         let (format, digest) = (format?, digest?);
         if plan.digests.get(nth).is_some_and(|known| *known != digest) {
             return Err(CoreError::Storage(format!(
@@ -217,23 +222,25 @@ fn check_text_fields(plan: &ImportPlan) -> Result<(), CoreError> {
     })
 }
 
-/// SHA-256 of a file in hexadecimal form. Large imports wait for it, and without instructions of the
+/// SHA-256 of a file, or of all in the directory of vep-rs one after another, in hexadecimal form. Large imports wait for it, and without instructions of the
 /// processor for SHA `aws-lc` takes half the time of `sha2`.
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] on I/O errors.
 pub fn sha256_of(path: &Path) -> Result<String, CoreError> {
     use std::fmt::Write as _;
-    let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
-    let mut reader = BufReader::new(File::open(path).map_err(io_err)?);
     let mut hash = Context::new(&SHA256);
     let mut buffer = vec![0_u8; 1 << 20];
-    loop {
-        let len = reader.read(&mut buffer).map_err(io_err)?;
-        if len == 0 {
-            break;
+    for path in parts_of(path)? {
+        let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
+        let mut file = File::open(&path).map_err(io_err)?;
+        loop {
+            let len = file.read(&mut buffer).map_err(io_err)?;
+            if len == 0 {
+                break;
+            }
+            hash.update(buffer.get(..len).unwrap_or_default());
         }
-        hash.update(buffer.get(..len).unwrap_or_default());
     }
     Ok(hash
         .finish()

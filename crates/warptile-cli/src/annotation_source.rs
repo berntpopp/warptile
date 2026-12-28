@@ -121,11 +121,11 @@ pub fn refresh_command(dir: &Path, name: &str, header: &LayerHeader) -> String {
         quoted(name)
     );
     let files = files(header);
-    let found = |f: &SourceFile| f.path.as_ref().is_some_and(|p| p.is_file());
+    let found = |f: &SourceFile| f.path.as_ref().is_some_and(|p| p.exists());
     if !files.iter().all(found) || files.is_empty() {
         out.push_str(" --input");
         for file in &files {
-            let path = file.path.as_ref().filter(|p| p.is_file());
+            let path = file.path.as_ref().filter(|p| p.exists());
             let path = path.map(|p| p.to_string_lossy().into_owned());
             let path = path.unwrap_or_else(|| format!("DIR/{}", file.name()));
             out.push(' ');
@@ -220,7 +220,7 @@ pub fn plan_refresh(
         let same = given.iter().find(|(_, digest)| *digest == file.sha256);
         inputs.push(match (same, &file.path) {
             (Some((path, _)), _) => (*path).clone(),
-            (None, Some(path)) if path.is_file() => {
+            (None, Some(path)) if path.exists() => {
                 if digest_of(path)? != file.sha256 {
                     return Err(changed(path, name, header));
                 }

@@ -337,9 +337,9 @@ warptile query --store "$STORE" --mode summary --contig chr1 --annotation defaul
 ```
 
 - `--vep PROGRAM -- OPTIONS` runs Ensembl VEP or [vep-rs](https://github.com/natera-open-source/vep-rs) on all alleles of the
-  store. For files, `export --format vcf --sites-only` writes the alleles; run VEP with `--vcf`, `--json` or `--tab
-  --uploaded_allele`, and with `--allele_number` for records with several alleles. All three give the same annotation in the
-  tests. Use `--vcf` for frequencies of known variants, which `JSON` nests in another place, and for `INFO`.
+  store. For files, `export --format vcf --sites-only` writes the alleles; run VEP with `--vcf`, `--json` or, with
+  `--uploaded_allele`, `--tab` or the Parquet of vep-rs, and with `--allele_number` for records with several alleles. All give
+  the same annotation in the tests. Use `--vcf` for `INFO` and frequencies of known variants, which `JSON` has elsewhere.
 - Reads VEP `CSQ`, the field `vep` of gnomAD, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
 - Effects and numbers are kept per allele and gene, so a loss-of-function effect or score in one gene never

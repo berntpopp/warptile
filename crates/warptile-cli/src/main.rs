@@ -9,6 +9,7 @@ mod annotation_input;
 mod annotation_interner;
 mod annotation_layer;
 mod annotation_numbers;
+mod annotation_parquet;
 mod annotation_read;
 mod annotation_rules;
 mod annotation_run;

@@ -20,6 +20,9 @@ pub const CSQ_FIELDS: [&str; 7] = [
     "LoF",
 ];
 
+/// Columns of the table that state the allele. `Allele` is one of [`CSQ_FIELDS`].
+pub const SITE_FIELDS: [&str; 3] = ["Uploaded_variation", "Location", "UPLOADED_ALLELE"];
+
 fn record_fields(columns: Columns, options: InputOptions) -> RecordFields {
     let texts = options.text_fields.iter();
     RecordFields {

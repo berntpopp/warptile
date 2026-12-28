@@ -57,7 +57,7 @@ fn all_outputs_of_vep_say_the_same() {
     for options in [&[][..], &["--transcripts-with", "HGVSc"]] {
         let vcf = annotated(&store, "vcf.gz", options);
         assert!(vcf.contains("frameshift_variant"), "{vcf}");
-        for file in ["json.gz", "tab.gz"] {
+        for file in ["json.gz", "tab.gz", "parquet", "parquet/part-00000.parquet"] {
             assert_eq!(annotated(&store, file, options), vcf, "{file} {options:?}");
         }
     }
