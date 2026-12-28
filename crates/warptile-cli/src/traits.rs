@@ -140,6 +140,22 @@ impl Traits {
         })
     }
 
+    /// Makes the dosages of some alleles covariates. Subjects without a genotype are left out.
+    pub fn condition_on(&mut self, alleles: &[String], dosages: Vec<Vec<Option<f64>>>) {
+        let mut complete = 0_usize;
+        for (nth, is_tested) in self.is_tested.iter_mut().enumerate() {
+            let has_all = dosages.iter().all(|d| matches!(d.get(nth), Some(Some(_))));
+            complete = complete.saturating_add(usize::from(has_all));
+            *is_tested &= has_all;
+        }
+        self.report.push(("condition", json!(alleles)));
+        let complete = json!(complete);
+        self.report.push(("subjects_with_condition", complete));
+        let covariates = self.covariates.get_or_insert_default();
+        covariates.names.extend(alleles.iter().cloned());
+        covariates.columns.extend(dosages);
+    }
+
     /// The people of the test, for expressions about them.
     pub fn tested(&self, args: &TraitArgs, technology: Option<ModalitySlot>) -> Tested {
         let people = self.subjects.iter().zip(&self.is_tested);

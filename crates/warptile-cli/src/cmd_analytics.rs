@@ -5,20 +5,22 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
+use clap::ValueEnum;
 use serde_json::json;
 use warptile_catalog::{
-    BatchPrsOutput, FirthAccuracy, GwasRegion, PrsOptions, allele_linear_locus,
+    BatchPrsOutput, DepthFilter, FirthAccuracy, GwasRegion, PrsOptions, WarptileEngine,
+    allele_linear_locus,
 };
 use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot};
 
-use crate::analytics_input::parse_prs_weights_tsv;
-use crate::args_analytics::{GwasArgs, GwasFormatArg, PrsArgs};
+use crate::analytics_input::{named_alleles, parse_prs_weights_tsv};
+use crate::args_analytics::{GeneticModelArg, GwasArgs, GwasFormatArg, PrsArgs};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::gwas_models::Models;
 use crate::gwas_summary::TestSummary;
-use crate::gwas_table::{Layout, Plans, Results, test_region};
+use crate::gwas_table::{GwasOutput, Layout, Plans, Results, test_region};
 use crate::selection::{SelectedAlleles, describe_rejected, reject_genotypes};
 use crate::store_meta::StoreMeta;
 use crate::traits::Traits;
@@ -96,6 +98,9 @@ fn layout(args: &GwasArgs, traits: &Traits) -> Result<Layout, CoreError> {
         GwasFormatArg::GwasSsf if args.out.is_none() || traits.names.len() != 1 => Err(
             CoreError::Codec("--format gwas-ssf needs --out and one trait".to_owned()),
         ),
+        GwasFormatArg::GwasSsf if args.model != GeneticModelArg::Additive => Err(CoreError::Codec(
+            "--format gwas-ssf has effects per allele, so it needs --model additive".to_owned(),
+        )),
         GwasFormatArg::GwasSsf => Ok(Layout::Ssf),
         GwasFormatArg::Tsv if args.traits.case_control => Ok(Layout::CaseControl),
         GwasFormatArg::Tsv => Ok(Layout::Quantitative),
@@ -115,6 +120,49 @@ fn firth_accuracy(args: &GwasArgs, layout: Layout) -> Result<FirthAccuracy, Core
     }
 }
 
+/// Makes alleles covariates.
+fn condition(
+    alleles: &[String],
+    traits: &mut Traits,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    modality: Option<ModalitySlot>,
+    depth: Option<DepthFilter>,
+) -> Result<(), CoreError> {
+    let found = named_alleles(alleles, meta)?;
+    traits.condition_on(alleles, engine.dosages(&found, modality, depth)?);
+    Ok(())
+}
+
+/// Adds the model of the genotypes and what was written to the status.
+fn describe_tests(
+    result: &mut serde_json::Value,
+    args: &GwasArgs,
+    output: &GwasOutput,
+    all_tests: Option<serde_json::Value>,
+) {
+    if args.model != GeneticModelArg::Additive
+        && let Some(model) = args.model.to_possible_value()
+    {
+        set(result, "genetic_model", json!(model.get_name()));
+    }
+    if let Some(all_tests) = all_tests {
+        set(result, "max_p", json!(args.max_p));
+        set(result, "all_tests", all_tests);
+        if args.out.is_some() {
+            set(result, "lines_written", json!(output.written));
+        }
+    }
+    if args.format == GwasFormatArg::GwasSsf {
+        set(result, "alleles_in_gwas_ssf", json!(output.written));
+    }
+    if let Some(out_path) = &args.out {
+        set(result, "out", json!(out_path.display().to_string()));
+    } else {
+        set(result, "preview", json!(output.preview));
+    }
+}
+
 /// Executes `warptile gwas`: linear or, for case-control traits, logistic regression of each trait
 /// on the dosage of each allele, with an intercept and optional covariates.
 ///
@@ -131,14 +179,29 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
     let region = region((&args.contig, args.start, args.end), &meta)?;
     if let Some(text) = &args.traits.genotypes {
-        // A prediction uses alleles of all chromosomes.
-        let read = if args.loco { None } else { Some(region) };
+        // A prediction uses alleles of all chromosomes, and a condition can name any.
+        let read = if args.loco || !args.condition.is_empty() {
+            None
+        } else {
+            Some(region)
+        };
         reject_genotypes(
             text,
             &args.filter,
             read.unwrap_or_default(),
             &mut engine,
             &mut meta,
+        )?;
+    }
+    let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
+    if !args.condition.is_empty() {
+        condition(
+            &args.condition,
+            &mut traits,
+            &engine,
+            &mut meta,
+            modality,
+            depth.clone(),
         )?;
     }
     let selected = SelectedAlleles::find(
@@ -151,7 +214,6 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     )?;
     let layout = layout(args, &traits)?;
     let firth = firth_accuracy(args, layout)?;
-    let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
     let mut models = Models::new(&engine, args, &traits, modality, depth, firth)?;
     let one;
     let mut by_contig;
@@ -195,23 +257,9 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         };
         selected.describe(&mut result, selected.alleles().filter(is_here));
     }
-    if let Some(all_tests) = all_tests {
-        set(&mut result, "max_p", json!(args.max_p));
-        set(&mut result, "all_tests", all_tests);
-        if args.out.is_some() {
-            set(&mut result, "lines_written", json!(output.written));
-        }
-    }
-    if layout == Layout::Ssf {
-        set(&mut result, "alleles_in_gwas_ssf", json!(output.written));
-    }
     describe_rejected(&mut result, &engine);
     traits.describe(&mut result);
-    if let Some(out_path) = &args.out {
-        set(&mut result, "out", json!(out_path.display().to_string()));
-    } else {
-        set(&mut result, "preview", json!(output.preview));
-    }
+    describe_tests(&mut result, args, &output, all_tests);
     state_basis(&engine, &mut result);
     Ok(finish(result, started, engine.range_fetch_stats()))
 }

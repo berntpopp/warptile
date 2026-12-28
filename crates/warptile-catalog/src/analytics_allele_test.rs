@@ -75,6 +75,14 @@ fn project_together(
 }
 
 impl CaseControlModel {
+    /// The counts of each trait.
+    pub(crate) fn count(&self, site: &SiteGenotypes) -> Vec<CaseControlCounts> {
+        let subjects = self.traits.first().map_or(0, |t| t.y.len());
+        let planes = Planes::of(site, subjects);
+        let count = |t: &Trait| t.count(site, planes.as_ref()).0;
+        self.traits.iter().map(count).collect()
+    }
+
     pub(crate) fn regress(
         &self,
         site: &SiteGenotypes,

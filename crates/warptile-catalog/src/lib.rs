@@ -16,6 +16,7 @@ mod analytics_covariates;
 mod analytics_dense;
 mod analytics_depth;
 mod analytics_depth_levels;
+mod analytics_dosages;
 mod analytics_elimination;
 mod analytics_firth;
 mod analytics_firth_near;
@@ -34,6 +35,7 @@ mod analytics_loco;
 mod analytics_loco_memory;
 mod analytics_loco_sites;
 mod analytics_matmul;
+mod analytics_model;
 mod analytics_null;
 mod analytics_orders;
 mod analytics_planes;
@@ -180,6 +182,7 @@ pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTrai
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_loco::{LocoOptions, LocoPrediction};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
+pub use analytics_model::GeneticModel;
 pub use analytics_relatives::{RelatedPair, RelativesReport};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
 pub use blob_pack::{
