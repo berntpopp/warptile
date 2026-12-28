@@ -137,8 +137,27 @@ use warptile_core::CoreError;
 use crate::args::{Cli, Command};
 use crate::run_record::RunRecord;
 
+/// Stack of a thread of the pool. A task that waits for parts of its work does other tasks meanwhile, on the
+/// same stack, so that up to one task per thread lies on it, such as the tiles of an import. With the
+/// default of 2 MiB, 32 threads exceeded it. Only what is used takes memory.
+const STACK_PER_THREAD: usize = 256 << 10;
+const LEAST_STACK: usize = 8 << 20;
+
+/// Sets up the threads of the pool.
+fn start_pool() {
+    let pool = rayon::ThreadPoolBuilder::new();
+    // `RAYON_NUM_THREADS` can ask for more than there are processors.
+    let asked = std::env::var("RAYON_NUM_THREADS").ok();
+    let asked = asked.and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+    let present = std::thread::available_parallelism().map_or(1, usize::from);
+    let stack = asked.max(present).saturating_mul(STACK_PER_THREAD);
+    // It fails only if the pool is there already, which then stays as it is.
+    let _ = pool.stack_size(stack.max(LEAST_STACK)).build_global();
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    start_pool();
     let definition = Cli::command();
     let matches = definition.clone().get_matches();
     let cli = match Cli::from_arg_matches(&matches) {
