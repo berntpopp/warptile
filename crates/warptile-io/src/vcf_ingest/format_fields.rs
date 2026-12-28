@@ -274,7 +274,7 @@ fn set_integers(
         numbers.collect::<Result<IntList, _>>().ok()
     };
     match kind {
-        Field::Gq => out.gq = Some(capped_gq(one()?, notes)),
+        Field::Gq => set_gq(out, one()?, notes),
         Field::Dp => out.dp = Some(one()?),
         Field::MinDp => out.min_dp = Some(one()?),
         Field::Len => out.ref_block_len = Some(one()?),
@@ -310,7 +310,7 @@ fn apply_sample_subfield(
 ) -> Result<(), CoreError> {
     match kind {
         Field::Gt => out.gt = parse_gt_str(val)?,
-        Field::Gq => out.gq = parse_gq(val, notes)?,
+        Field::Gq => parse_gq(out, val, notes)?,
         Field::Dp => out.dp = parse_u32_opt("FORMAT/DP", val)?,
         Field::MinDp => out.min_dp = parse_u32_opt("FORMAT/MIN_DP", val)?,
         Field::Len => out.ref_block_len = parse_u32_opt("FORMAT/LEN", val)?,
@@ -341,25 +341,32 @@ fn apply_sample_subfield(
     Ok(())
 }
 
-/// `GQ` as it is stored: values above `255` saturate, which `notes` counts.
-fn capped_gq(value: u32, notes: &IngestNotes) -> u8 {
-    u8::try_from(value).unwrap_or_else(|_| {
+/// Sets `GQ`. Values above `255` are stored as 255, which `notes` counts, because capsules have one
+/// byte for it. A tag keeps such a value for exports.
+fn set_gq(out: &mut SampleFields, value: u32, notes: &IngestNotes) {
+    out.gq = Some(u8::try_from(value).unwrap_or_else(|_| {
         notes.add_capped_gq();
+        keep_gq(out, ExtTagValue::Int(value.into()));
         u8::MAX
-    })
+    }));
 }
 
-/// Parses `GQ`. Fractional values are rounded to the nearest integer and values above `255`
-/// saturate, which `notes` counts, because capsules store `GQ` in one byte.
+fn keep_gq(out: &mut SampleFields, value: ExtTagValue) {
+    out.ext_tags.push(("FORMAT:GQ".to_owned(), value));
+}
+
+/// Parses `GQ`. Fractional values are rounded to the nearest integer, and a tag keeps them for
+/// exports.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] for negative or non-numeric text.
-fn parse_gq(s: &str, notes: &IngestNotes) -> Result<Option<u8>, CoreError> {
+fn parse_gq(out: &mut SampleFields, s: &str, notes: &IngestNotes) -> Result<(), CoreError> {
     if s.is_empty() || s == "." {
-        return Ok(None);
+        return Ok(());
     }
     if let Ok(v) = s.parse::<u32>() {
-        return Ok(Some(capped_gq(v, notes)));
+        set_gq(out, v, notes);
+        return Ok(());
     }
     match s.parse::<f64>() {
         Ok(f) if f.is_finite() && f >= 0.0 => {
@@ -367,7 +374,9 @@ fn parse_gq(s: &str, notes: &IngestNotes) -> Result<Option<u8>, CoreError> {
                 notes.add_capped_gq();
             }
             let rounded = f.min(255.0).round();
-            Ok(format!("{rounded:.0}").parse::<u8>().ok())
+            out.gq = format!("{rounded:.0}").parse::<u8>().ok();
+            keep_gq(out, ExtTagValue::Float(f));
+            Ok(())
         }
         _ => Err(CoreError::Codec(format!(
             "FORMAT/GQ '{s}' is not a non-negative number"

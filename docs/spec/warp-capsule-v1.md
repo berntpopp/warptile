@@ -454,7 +454,7 @@ Then in order:
 
 One `ext_tags` value is varint count × (`str` key, u8 type, value) with types
 `0` zz integer, `1` f64, `2` `str`, `3` flag (no value), `4` varint count × zz,
-`5` varint count × f32.
+`5` varint count × f32. The tag `FORMAT:GQ` (integer or float) has a source value above `255` or with a fraction, which the byte for `GQ` holds capped or rounded. Older files lack it.
 
 #### 5.3.2 Quantized Record Lanes
 
