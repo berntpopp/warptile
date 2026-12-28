@@ -4,10 +4,7 @@
 //! Eliminates `croaring` C-heap allocations and FFI crossings on hot `.wtl` read paths while
 //! preserving 100% wire parity with the Roaring Format Specification (Portable).
 
-use smallvec::SmallVec;
 use warptile_core::CoreError;
-
-use crate::roaring_view_rare::InlineRareList;
 
 /// Canonical 8-byte Portable Roaring encoding of an empty bitmap.
 pub const EMPTY_PORTABLE_ROARING: [u8; 8] = [0x3a, 0x30, 0, 0, 0, 0, 0, 0];
@@ -222,6 +219,16 @@ impl<'a> RoaringStripeView<'a> {
             if body.len() != expected {
                 return Err(codec_err("portable Roaring bitmap length mismatch"));
             }
+            let mut prev: Option<u16> = None;
+            for chunk in body.as_chunks::<2>().0 {
+                let val = u16::from_le_bytes(*chunk);
+                if prev.is_some_and(|p| val <= p) {
+                    return Err(codec_err(
+                        "portable Roaring array container is unsorted or has duplicates",
+                    ));
+                }
+                prev = Some(val);
+            }
             Ok(Self::Array {
                 bytes: body,
                 cardinality,
@@ -230,6 +237,13 @@ impl<'a> RoaringStripeView<'a> {
             let arr: &'a [u8; ROARING_BITMAP_BYTES] = body
                 .try_into()
                 .map_err(|_| codec_err("portable Roaring bitmap length mismatch"))?;
+            let mut actual = 0_u32;
+            for chunk in arr.as_chunks::<8>().0 {
+                actual = actual.saturating_add(u64::from_le_bytes(*chunk).count_ones());
+            }
+            if actual != cardinality {
+                return Err(codec_err("portable Roaring bitmap cardinality mismatch"));
+            }
             Ok(Self::Bitmap {
                 bytes: arr,
                 cardinality,
@@ -566,17 +580,6 @@ impl<'a> RoaringStripeView<'a> {
         let mut out = vec![0_u64; len].into_boxed_slice();
         self.fill_words(&mut out);
         out
-    }
-
-    /// If `self` has `< 512` elements, collects them into an [`InlineRareList`].
-    #[must_use]
-    pub fn to_rare_list(&self) -> Option<InlineRareList> {
-        if self.cardinality() >= 512 {
-            return None;
-        }
-        let mut ids = SmallVec::with_capacity(usize::try_from(self.cardinality()).unwrap_or(0));
-        self.for_each_id(|id| ids.push(id));
-        Some(InlineRareList::from_smallvec(ids))
     }
 }
 

@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use warptile_core::CoreError;
+
 use crate::wsyl::WsylBlock;
 
 impl WsylBlock {
@@ -11,6 +13,9 @@ impl WsylBlock {
     #[must_use]
     #[inline]
     pub fn haplotypes(&self, site_bit: u8, subject: u16) -> (bool, bool) {
+        if usize::from(site_bit) >= self.site_keys.len() {
+            return (false, false);
+        }
         let s = usize::from(subject);
         let p0 = self
             .h0_syl
@@ -50,13 +55,17 @@ impl WsylBlock {
         }
     }
 
-    /// `O(|shredded| + U)` GDPR subject scrub: zeroes `h0`/`h1` for shredded subjects and
-    /// compacts any zero-refcount dictionary entries.
+    /// GDPR subject scrub: zeroes `h0`/`h1` and unphased exceptions for all subjects in `shredded`
+    /// (arbitrary order) and compacts any zero-refcount dictionary entries.
     pub fn scrub_subjects(&mut self, shredded: &[u16]) {
         if shredded.is_empty() {
             return;
         }
-        for &s in shredded {
+        let mut sorted = shredded.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+
+        for &s in &sorted {
             let idx = usize::from(s);
             if let Some(slot) = self.h0_syl.get_mut(idx) {
                 *slot = 0;
@@ -66,7 +75,7 @@ impl WsylBlock {
             }
         }
         self.unphased
-            .retain(|&(_, s)| shredded.binary_search(&s).is_err());
+            .retain(|&(_, s)| sorted.binary_search(&s).is_err());
 
         let mut used = vec![false; self.dict.len()];
         if let Some(z) = used.first_mut() {
@@ -103,8 +112,17 @@ impl WsylBlock {
     ///
     /// Aggregates `S[u] += Y[s]` sequentially into a compact `U x T` L1D buffer once for all
     /// up-to-64 sites (`2 / B` adds per genotype), then projects `D * S` in `O((2W + popcnt(D)) * T)`.
-    #[must_use]
-    pub fn mailman_xty<const T: usize>(&self, y: &[[f64; T]]) -> Vec<[f64; T]> {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `y.len() != self.universe()`.
+    pub fn mailman_xty<const T: usize>(&self, y: &[[f64; T]]) -> Result<Vec<[f64; T]>, CoreError> {
+        if y.len() != self.h0_syl.len() {
+            return Err(CoreError::Codec(format!(
+                "WSYL mailman_xty row count {} does not match universe {}",
+                y.len(),
+                self.h0_syl.len()
+            )));
+        }
         let mut s_acc = vec![[0.0_f64; T]; self.dict.len()];
         for ((&u0, &u1), row) in self.h0_syl.iter().zip(&self.h1_syl).zip(y) {
             if let Some(acc) = s_acc.get_mut(usize::from(u0)) {
@@ -118,36 +136,49 @@ impl WsylBlock {
                 }
             }
         }
-        self.project_dict_sums(&s_acc)
+        Ok(self.project_dict_sums(&s_acc))
     }
 
     /// Subset Mailman `X^T Y` over selected `subjects` (indices into `0..universe`), where
     /// `y_subset[i]` corresponds to `subjects[i]`.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `subjects.len() != y_subset.len()` or any subject is out
+    /// of bounds.
     pub fn mailman_xty_subset<const T: usize>(
         &self,
         subjects: &[u16],
         y_subset: &[[f64; T]],
-    ) -> Vec<[f64; T]> {
+    ) -> Result<Vec<[f64; T]>, CoreError> {
+        if subjects.len() != y_subset.len() {
+            return Err(CoreError::Codec(format!(
+                "WSYL mailman_xty_subset length mismatch: {} subjects vs {} rows",
+                subjects.len(),
+                y_subset.len()
+            )));
+        }
         let mut s_acc = vec![[0.0_f64; T]; self.dict.len()];
         for (&subj, row) in subjects.iter().zip(y_subset) {
             let idx = usize::from(subj);
-            if let Some(&u0) = self.h0_syl.get(idx)
-                && let Some(acc) = s_acc.get_mut(usize::from(u0))
-            {
+            let (&u0, &u1) = self
+                .h0_syl
+                .get(idx)
+                .zip(self.h1_syl.get(idx))
+                .ok_or_else(|| {
+                    CoreError::Codec("WSYL subset subject out of universe".to_owned())
+                })?;
+            if let Some(acc) = s_acc.get_mut(usize::from(u0)) {
                 for (a, &v) in acc.iter_mut().zip(row) {
                     *a += v;
                 }
             }
-            if let Some(&u1) = self.h1_syl.get(idx)
-                && let Some(acc) = s_acc.get_mut(usize::from(u1))
-            {
+            if let Some(acc) = s_acc.get_mut(usize::from(u1)) {
                 for (a, &v) in acc.iter_mut().zip(row) {
                     *a += v;
                 }
             }
         }
-        self.project_dict_sums(&s_acc)
+        Ok(self.project_dict_sums(&s_acc))
     }
 
     fn project_dict_sums<const T: usize>(&self, s_acc: &[[f64; T]]) -> Vec<[f64; T]> {

@@ -58,12 +58,6 @@ impl InlineRareList {
         }
     }
 
-    /// Builds from a `SmallVec` of strictly ascending `< 512` `u16`s.
-    #[must_use]
-    pub(crate) fn from_smallvec(ids: SmallVec<[u16; INLINE_RARE_CAP]>) -> Self {
-        Self { ids }
-    }
-
     /// Borrowed sorted slice of local subject IDs.
     #[must_use]
     pub fn as_slice(&self) -> &[u16] {
@@ -188,16 +182,16 @@ impl InlineRareList {
 
 /// Pure-Rust inline `u16` backing for decoded rare sites (`k < 512`), avoiding C `croaring`
 /// allocations on decode and materializing `SubjectSet`/`Bitmap` lazily only on legacy access.
+///
+/// Fields are private so lazy bitmap caches can never desync from the inline lists.
 #[derive(Debug)]
 pub struct RareSiteBacking {
-    /// Sorted unique carrier local subject IDs (`< 512`).
-    pub carriers: InlineRareList,
-    /// Sorted `HOM_ALT` subset of `carriers`.
-    pub hom_alt: InlineRareList,
+    carriers: InlineRareList,
+    hom_alt: InlineRareList,
     /// `None` if every carrier is phased.
-    pub phased: Option<InlineRareList>,
+    phased: Option<InlineRareList>,
     /// `None` if every carrier passes.
-    pub pass: Option<InlineRareList>,
+    pass: Option<InlineRareList>,
     lazy_sets: OnceLock<[SubjectSet; 2]>,
     lazy_phased: OnceLock<Bitmap>,
     lazy_pass: OnceLock<Bitmap>,
@@ -221,6 +215,30 @@ impl RareSiteBacking {
             lazy_phased: OnceLock::new(),
             lazy_pass: OnceLock::new(),
         }
+    }
+
+    /// Sorted unique carrier local subject IDs (`< 512`).
+    #[must_use]
+    pub const fn carriers(&self) -> &InlineRareList {
+        &self.carriers
+    }
+
+    /// Sorted `HOM_ALT` subset of carriers.
+    #[must_use]
+    pub const fn hom_alt(&self) -> &InlineRareList {
+        &self.hom_alt
+    }
+
+    /// Partial `PHASE` list (`None` when every carrier is phased).
+    #[must_use]
+    pub const fn phased(&self) -> Option<&InlineRareList> {
+        self.phased.as_ref()
+    }
+
+    /// Partial `PASS` list (`None` when every carrier passes).
+    #[must_use]
+    pub const fn pass(&self) -> Option<&InlineRareList> {
+        self.pass.as_ref()
     }
 
     /// Creates an empty rare-site backing with zero allocations.

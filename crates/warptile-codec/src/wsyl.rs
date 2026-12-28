@@ -1,9 +1,9 @@
 //! `WSYL`: 64-site biological haplotype syllable dictionary codec (Issue #22 prototype).
 //!
 //! Groups up to 64 consecutive phased sites in a `(WindowId, SubjectStripeId)` section into
-//! `u64` biological haplotype syllables (automatically splitting to `B = 32` sites when unique
-//! haplotype patterns exceed [`WSYL_SPLIT_DICT_LIMIT`] = `4,096`):
-//! * **Gray-code ordered, XOR-delta Zstd dictionary** `D: Vec<u64>` (`D[0] == 0` reserved for
+//! `u64` biological haplotype syllables (adaptively splitting when unique haplotype patterns
+//! exceed [`WSYL_SPLIT_DICT_LIMIT`] = `4,096`):
+//! * **Gray-rank ordered, XOR-delta Zstd dictionary** `D: Vec<u64>` (`D[0] == 0` reserved for
 //!   zero/scrubbed haplotypes).
 //! * **Bit-packed haplotype syllable IDs** `h0_syl: Vec<u16>`, `h1_syl: Vec<u16>` (`ceil(log2 U)`
 //!   bits per haplotype) + lightweight sparse unphased-het exception list.
@@ -31,10 +31,8 @@ pub const WSYL_WSTP_FLAG: u8 = 1 << 3;
 pub const WSYL_MAX_SITES: usize = 64;
 /// Fallback syllable width when unique haplotypes in a 64-site block exceed [`WSYL_SPLIT_DICT_LIMIT`].
 pub const WSYL_SPLIT_SITES: usize = 32;
-/// Unique-syllable threshold triggering automatic 64 -> 32 site adaptive split.
+/// Unique-syllable threshold triggering automatic adaptive split (64 -> 32 -> ...).
 pub const WSYL_SPLIT_DICT_LIMIT: usize = 4_096;
-/// Hard safety cap on decompressed `WSYL` sub-streams (`16 MiB`).
-const MAX_WSYL_RAW_BYTES: usize = 16 * 1024 * 1024;
 
 /// Input haplotype bitplanes for one site to be packed into a [`WsylBlock`].
 #[derive(Debug, Clone)]
@@ -45,7 +43,7 @@ pub struct WsylSiteInput<'a> {
     pub hap0: &'a [u64],
     /// Bitset (`[u64]`, bit `s` = subject `s`) of ALT alleles on haplotype 1.
     pub hap1: &'a [u64],
-    /// Sorted local subject IDs whose genotype at this site is unphased (`0/1` without phase).
+    /// Local subject IDs (`< universe`) whose genotype at this site is unphased.
     pub unphased: &'a [u16],
 }
 
@@ -54,13 +52,13 @@ pub struct WsylSiteInput<'a> {
 pub struct WsylBlock {
     pub(crate) universe: u32,
     pub(crate) site_keys: Vec<u32>,
-    /// Gray-code ordered unique haplotype bit-patterns (`dict[0] == 0`).
+    /// Gray-rank ordered unique haplotype bit-patterns (`dict[0] == 0`).
     pub(crate) dict: Vec<u64>,
     /// Per-subject haplotype-0 syllable IDs (`len == universe`).
     pub(crate) h0_syl: Vec<u16>,
     /// Per-subject haplotype-1 syllable IDs (`len == universe`).
     pub(crate) h1_syl: Vec<u16>,
-    /// Sparse `(site_bit, subject)` records for unphased genotypes (preserving phase parity).
+    /// Strictly ascending `(site_bit, subject)` records for unphased genotypes.
     pub(crate) unphased: Vec<(u8, u16)>,
 }
 
@@ -68,9 +66,19 @@ fn codec_err(msg: impl Into<String>) -> CoreError {
     CoreError::Codec(msg.into())
 }
 
+/// Inverse Reflected Binary Gray Code (Gray rank via prefix-XOR).
+///
+/// Sorting patterns by `gray_rank(pat)` arranges them along the Gray-code Hamiltonian path so
+/// consecutive entries minimize XOR Hamming weight (distance 1 across complete hypercubes).
 #[inline]
-const fn binary_to_gray(x: u64) -> u64 {
-    x ^ (x >> 1)
+pub(crate) const fn gray_rank(mut x: u64) -> u64 {
+    x ^= x >> 1;
+    x ^= x >> 2;
+    x ^= x >> 4;
+    x ^= x >> 8;
+    x ^= x >> 16;
+    x ^= x >> 32;
+    x
 }
 
 #[inline]
@@ -162,8 +170,20 @@ impl WsylBlock {
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if `sites` is empty, exceeds 64 sites, has non-ascending
-    /// `site_key`s, `universe > 65,536`, or unique syllables exceed `65,535`.
+    /// `site_key`s, has out-of-range `unphased` subject IDs, `universe > 65,536`, or unique
+    /// syllables exceed `65,535`.
     pub fn encode(universe: u32, sites: &[WsylSiteInput<'_>]) -> Result<Self, CoreError> {
+        Self::encode_with_limit(universe, sites, usize::from(u16::MAX))?
+            .ok_or_else(|| codec_err("WSYL unique haplotype dictionary exceeds 65535"))
+    }
+
+    /// Encodes `sites` if unique dictionary size (including `0u64`) is `<= max_dict`, returning
+    /// `Ok(None)` early if the limit is exceeded (so adaptive split never fails on `> 65,535`).
+    fn encode_with_limit(
+        universe: u32,
+        sites: &[WsylSiteInput<'_>],
+        max_dict: usize,
+    ) -> Result<Option<Self>, CoreError> {
         if sites.is_empty() || sites.len() > WSYL_MAX_SITES {
             return Err(codec_err("WSYL block requires 1..=64 sites"));
         }
@@ -192,29 +212,31 @@ impl WsylBlock {
                 }
             }
             for &subj in site.unphased {
-                if u32::from(subj) < universe {
-                    unphased.push((bit_u8, subj));
+                if u32::from(subj) >= universe {
+                    return Err(codec_err("WSYL unphased subject exceeds universe"));
                 }
+                unphased.push((bit_u8, subj));
             }
         }
         unphased.sort_unstable();
         unphased.dedup();
 
+        let limit = max_dict.min(usize::from(u16::MAX));
         let mut unique: Vec<u64> = Vec::with_capacity(256);
         let mut seen: HashSet<u64> = HashSet::with_capacity(256);
         seen.insert(0);
         for &pat in h0_raw.iter().chain(&h1_raw) {
             if seen.insert(pat) {
+                if unique.len().saturating_add(2) > limit {
+                    return Ok(None);
+                }
                 unique.push(pat);
             }
         }
-        unique.sort_unstable_by_key(|&pat| binary_to_gray(pat));
+        unique.sort_unstable_by_key(|&pat| gray_rank(pat));
         let mut dict = Vec::with_capacity(unique.len() + 1);
         dict.push(0_u64);
         dict.extend(unique);
-        if dict.len() > usize::from(u16::MAX) {
-            return Err(codec_err("WSYL unique haplotype dictionary exceeds 65535"));
-        }
 
         let mut lookup: HashMap<u64, u16> = HashMap::with_capacity(dict.len());
         for (idx, &pat) in dict.iter().enumerate() {
@@ -231,35 +253,58 @@ impl WsylBlock {
             .collect();
         let site_keys = sites.iter().map(|s| s.site_key).collect();
 
-        Ok(Self {
+        Ok(Some(Self {
             universe,
             site_keys,
             dict,
             h0_syl,
             h1_syl,
             unphased,
-        })
+        }))
+    }
+
+    fn encode_chunk_adaptive(
+        universe: u32,
+        chunk: &[WsylSiteInput<'_>],
+        out: &mut Vec<Self>,
+    ) -> Result<(), CoreError> {
+        let limit = if chunk.len() > WSYL_SPLIT_SITES {
+            WSYL_SPLIT_DICT_LIMIT
+        } else {
+            usize::from(u16::MAX)
+        };
+        if let Some(block) = Self::encode_with_limit(universe, chunk, limit)? {
+            out.push(block);
+            return Ok(());
+        }
+        if chunk.len() <= 1 {
+            return Err(codec_err(
+                "WSYL single-site block exceeded dictionary limit",
+            ));
+        }
+        let mid = if chunk.len() > WSYL_SPLIT_SITES {
+            WSYL_SPLIT_SITES
+        } else {
+            chunk.len() / 2
+        };
+        let (left, right) = chunk.split_at(mid);
+        Self::encode_chunk_adaptive(universe, left, out)?;
+        Self::encode_chunk_adaptive(universe, right, out)
     }
 
     /// Adaptively encodes `sites` into 64-site `WSYL` blocks, automatically splitting any chunk
-    /// whose unique haplotype dictionary exceeds [`WSYL_SPLIT_DICT_LIMIT`] into two 32-site blocks.
+    /// whose unique haplotype dictionary exceeds [`WSYL_SPLIT_DICT_LIMIT`] into 32-site blocks
+    /// (and further halving any 32-site block that would still exceed `u16::MAX` unique patterns).
     ///
     /// # Errors
-    /// Propagates [`Self::encode`] errors.
+    /// Propagates validation errors from [`Self::encode`].
     pub fn encode_adaptive(
         universe: u32,
         sites: &[WsylSiteInput<'_>],
     ) -> Result<Vec<Self>, CoreError> {
         let mut out = Vec::new();
         for chunk in sites.chunks(WSYL_MAX_SITES) {
-            let block = Self::encode(universe, chunk)?;
-            if block.dict.len() > WSYL_SPLIT_DICT_LIMIT && chunk.len() > WSYL_SPLIT_SITES {
-                let (left, right) = chunk.split_at(WSYL_SPLIT_SITES);
-                out.push(Self::encode(universe, left)?);
-                out.push(Self::encode(universe, right)?);
-            } else {
-                out.push(block);
-            }
+            Self::encode_chunk_adaptive(universe, chunk, &mut out)?;
         }
         Ok(out)
     }
@@ -316,10 +361,11 @@ impl WsylBlock {
         Ok(w.into_bytes())
     }
 
-    /// Decodes a `WSYL` v1 wire block.
+    /// Decodes a `WSYL` v1 wire block, validating all wire and GDPR invariants.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] on malformed header, invalid version, or corrupt streams.
+    /// Returns [`CoreError::Codec`] on malformed header, invalid version, bad `bits_per_id`,
+    /// non-zero `dict[0]`, stray high bits, unsorted `unphased`, or corrupt streams.
     pub fn decode_wire(bytes: &[u8]) -> Result<Self, CoreError> {
         let mut cur = WireCursor::new(bytes);
         if cur.read_array::<4>()? != WSYL_TAG {
@@ -346,15 +392,19 @@ impl WsylBlock {
             return Err(codec_err("empty WSYL dictionary"));
         }
         let bits = cur.read_u8()?;
+        if bits != bits_needed(dict_len) {
+            return Err(codec_err("WSYL bits_per_id mismatch"));
+        }
 
         let site_keys = decode_site_keys(&mut cur, site_count)?;
         let dict = decode_dict(&mut cur, site_count, dict_len)?;
 
         let n = usize::try_from(universe).map_err(|_| codec_err("WSYL universe overflow"))?;
         let id_z = cur.read_bytes_u32()?;
-        let id_raw = decompress_flagged_zstd(id_z, MAX_WSYL_RAW_BYTES)?;
         let half_bytes = n.saturating_mul(usize::from(bits)).div_ceil(8);
-        if id_raw.len() != half_bytes.saturating_mul(2) {
+        let expected_id_bytes = half_bytes.saturating_mul(2);
+        let id_raw = decompress_flagged_zstd(id_z, expected_id_bytes)?;
+        if id_raw.len() != expected_id_bytes {
             return Err(codec_err("WSYL ID stream length mismatch"));
         }
         let (b0, b1) = id_raw.split_at(half_bytes);
@@ -368,17 +418,7 @@ impl WsylBlock {
             return Err(codec_err("WSYL syllable ID out of dictionary range"));
         }
 
-        let exc_count = usize::try_from(cur.read_varint_u64()?)
-            .map_err(|_| codec_err("WSYL exception count overflow"))?;
-        let mut unphased = Vec::with_capacity(exc_count.min(cur.remaining() / 3));
-        for _ in 0..exc_count {
-            let bit = cur.read_u8()?;
-            let subj = cur.read_u16()?;
-            if usize::from(bit) >= site_count || u32::from(subj) >= universe {
-                return Err(codec_err("WSYL exception out of bounds"));
-            }
-            unphased.push((bit, subj));
-        }
+        let unphased = decode_unphased(&mut cur, site_count, universe)?;
         if !cur.is_eof() {
             return Err(codec_err("trailing bytes after WSYL block"));
         }
@@ -439,25 +479,67 @@ fn decode_dict(
     dict_len: usize,
 ) -> Result<Vec<u64>, CoreError> {
     let dict_z = cur.read_bytes_u32()?;
-    let dict_raw = decompress_flagged_zstd(dict_z, MAX_WSYL_RAW_BYTES)?;
     let dict_width = if site_count <= 32 { 4 } else { 8 };
-    if dict_raw.len() != dict_len * dict_width {
+    let expected_bytes = dict_len
+        .checked_mul(dict_width)
+        .ok_or_else(|| codec_err("WSYL dictionary size overflow"))?;
+    let dict_raw = decompress_flagged_zstd(dict_z, expected_bytes)?;
+    if dict_raw.len() != expected_bytes {
         return Err(codec_err("WSYL dictionary length mismatch"));
     }
+    let allowed_mask = if site_count == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << site_count) - 1
+    };
     let mut dict = Vec::with_capacity(dict_len);
     let mut prev = 0_u64;
     if dict_width == 4 {
         for chunk in dict_raw.as_chunks::<4>().0 {
             let pat = prev ^ u64::from(u32::from_le_bytes(*chunk));
+            if pat & !allowed_mask != 0 {
+                return Err(codec_err("WSYL dictionary pattern has high bits set"));
+            }
             dict.push(pat);
             prev = pat;
         }
     } else {
         for chunk in dict_raw.as_chunks::<8>().0 {
             let pat = prev ^ u64::from_le_bytes(*chunk);
+            if pat & !allowed_mask != 0 {
+                return Err(codec_err("WSYL dictionary pattern has high bits set"));
+            }
             dict.push(pat);
             prev = pat;
         }
     }
+    if dict.first() != Some(&0) {
+        return Err(codec_err("WSYL dictionary entry 0 must be 0"));
+    }
     Ok(dict)
+}
+
+fn decode_unphased(
+    cur: &mut WireCursor<'_>,
+    site_count: usize,
+    universe: u32,
+) -> Result<Vec<(u8, u16)>, CoreError> {
+    let exc_count = usize::try_from(cur.read_varint_u64()?)
+        .map_err(|_| codec_err("WSYL exception count overflow"))?;
+    let mut unphased = Vec::with_capacity(exc_count.min(cur.remaining() / 3));
+    let mut prev: Option<(u8, u16)> = None;
+    for _ in 0..exc_count {
+        let bit = cur.read_u8()?;
+        let subj = cur.read_u16()?;
+        if usize::from(bit) >= site_count || u32::from(subj) >= universe {
+            return Err(codec_err("WSYL exception out of bounds"));
+        }
+        let pair = (bit, subj);
+        if prev.is_some_and(|p| pair <= p) {
+            return Err(codec_err("WSYL unphased exceptions not strictly ascending"));
+        }
+        prev = Some(pair);
+        unphased.push(pair);
+    }
+    Ok(unphased)
 }

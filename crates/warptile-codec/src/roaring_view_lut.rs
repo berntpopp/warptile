@@ -1,4 +1,4 @@
-//! Four-Russians 4-subject nibble subset-sum LUT ([`NibbleLut`]), single-pass fused diploid
+//! Four-Russians 4-subject nibble subset-sum LUT ([`NibbleLut`]), single-pass fused
 //! QC + dot-product ([`DiploidSiteStats`]), and 16-bit bit-sliced fixed-point CSA screening
 //! ([`BitSlicedProjection`]).
 
@@ -9,14 +9,33 @@
 
 use crate::roaring_view_simd::harley_seal_and_popcnt;
 
-/// Site-level diploid genotype summary computed in a single fused pass over bitplanes.
+/// Valid-bit mask for word `w_idx` given `n_subjects` (zeroing any trailing bits past `n_subjects`).
+#[inline(always)]
+const fn tail_word_mask(w_idx: usize, n_subjects: usize) -> u64 {
+    let full_words = n_subjects >> 6;
+    if w_idx < full_words {
+        u64::MAX
+    } else if w_idx == full_words {
+        let rem = n_subjects & 63;
+        if rem == 0 { 0 } else { (1_u64 << rem) - 1 }
+    } else {
+        0
+    }
+}
+
+/// Site-level genotype summary computed in a single fused pass over bitplanes.
+///
+/// Supports both pure diploid autosomes (`n_haploid == 0`) and mixed diploid/haploid loci
+/// (e.g., `chrX` non-PAR where haploid males contribute 1 allele to `AN`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiploidSiteStats {
     /// Number of called subjects in the tested mask.
     pub n_called: u64,
-    /// Number of homozygous-reference (`0/0`) subjects.
+    /// Number of called haploid subjects (each contributes `1` allele to `AN`, not `2`).
+    pub n_haploid: u64,
+    /// Number of homozygous-reference (`0/0` or `0`) subjects.
     pub n_hom_ref: u64,
-    /// Number of heterozygous (`0/1`) subjects.
+    /// Number of heterozygous (`0/1`) or haploid-ALT (`1`) subjects.
     pub n_het: u64,
     /// Number of homozygous-alternate (`1/1`) subjects.
     pub n_hom_alt: u64,
@@ -29,10 +48,12 @@ impl DiploidSiteStats {
         self.n_het.saturating_add(self.n_hom_alt.saturating_mul(2))
     }
 
-    /// Total called alleles (`2 * n_called`).
+    /// Total called alleles (`2 * (n_called - n_haploid) + n_haploid`).
     #[must_use]
     pub const fn an(self) -> u64 {
-        self.n_called.saturating_mul(2)
+        self.n_called
+            .saturating_mul(2)
+            .saturating_sub(self.n_haploid)
     }
 
     /// Minor allele count `min(AC, AN - AC)`.
@@ -76,8 +97,7 @@ impl DiploidSiteStats {
 /// Four-Russians 4-subject nibble subset-sum lookup table for `T` traits/predictors (`1..=4`).
 ///
 /// Precomputes `16` subset sums per `4` consecutive subjects so dense `[u64]` genotype bitplanes
-/// execute 16 branchless lookups per 64 subjects (4x unrolled accumulators, zero branches
-/// regardless of MAF).
+/// execute 16 branchless lookups per 64 subjects (zero branches regardless of MAF).
 #[derive(Debug, Clone)]
 pub struct NibbleLut<const T: usize> {
     table: Vec<[[f64; T]; 16]>,
@@ -120,12 +140,13 @@ impl<const T: usize> NibbleLut<T> {
         self.n_subjects
     }
 
-    /// Computes `sum_{s in bits} y[s]` via branchless nibble lookups.
+    /// Computes `sum_{s in bits} y[s]` via branchless nibble lookups (masking trailing tail bits).
     #[inline(always)]
     #[must_use]
     pub fn dot_words(&self, words: &[u64]) -> [f64; T] {
         let (mut even, mut odd) = ([0.0; T], [0.0; T]);
-        for (groups, &word) in self.table.chunks(16).zip(words) {
+        for (w_idx, (groups, &raw_word)) in self.table.chunks(16).zip(words).enumerate() {
+            let word = raw_word & tail_word_mask(w_idx, self.n_subjects);
             if word != 0 {
                 accum_word_nibble(groups, word, &mut even, &mut odd);
             }
@@ -135,15 +156,16 @@ impl<const T: usize> NibbleLut<T> {
     }
 
     /// Computes `sum_s (het[s] + 2 * hom[s]) * y[s]` over disjoint diploid bitplanes in a single
-    /// cache-coherent pass over the LUT.
+    /// cache-coherent pass over the LUT (masking trailing tail bits past `n_subjects`).
     #[inline(always)]
     #[must_use]
     pub fn dot_diploid(&self, het: &[u64], hom: &[u64]) -> [f64; T] {
         let (mut het_even, mut het_odd) = ([0.0; T], [0.0; T]);
         let (mut hom_even, mut hom_odd) = ([0.0; T], [0.0; T]);
         for (w_idx, groups) in self.table.chunks(16).enumerate() {
-            let w_het = het.get(w_idx).copied().unwrap_or(0);
-            let w_hom = hom.get(w_idx).copied().unwrap_or(0);
+            let valid = tail_word_mask(w_idx, self.n_subjects);
+            let w_het = het.get(w_idx).copied().unwrap_or(0) & valid;
+            let w_hom = hom.get(w_idx).copied().unwrap_or(0) & valid;
             if w_het != 0 {
                 accum_word_nibble(groups, w_het, &mut het_even, &mut het_odd);
             }
@@ -159,8 +181,8 @@ impl<const T: usize> NibbleLut<T> {
         dot
     }
 
-    /// Single-pass fused diploid QC stats (`n_called`, `n_hom_ref`, `n_het`, `n_hom_alt`) AND
-    /// branchless nibble-LUT regression dot product `X^T Y` directly over 8-KiB bitplanes.
+    /// Single-pass fused autosomal diploid QC summary AND branchless nibble-LUT dot product
+    /// `X^T Y` directly over bitplanes (ignoring any bits at `>= n_subjects`).
     #[inline(always)]
     #[must_use]
     pub fn fused_qc_and_dot(
@@ -169,14 +191,32 @@ impl<const T: usize> NibbleLut<T> {
         hom: &[u64],
         called_mask: &[u64],
     ) -> (DiploidSiteStats, [f64; T]) {
-        let (mut n_called, mut n_het, mut n_hom) = (0_u64, 0_u64, 0_u64);
+        self.fused_qc_and_dot_with_haploid(het, hom, called_mask, &[])
+    }
+
+    /// Single-pass fused QC summary (supporting mixed diploid/haploid loci via `haploid_mask`)
+    /// AND branchless nibble-LUT dot product `X^T Y` directly over bitplanes.
+    #[inline(always)]
+    #[must_use]
+    pub fn fused_qc_and_dot_with_haploid(
+        &self,
+        het: &[u64],
+        hom: &[u64],
+        called_mask: &[u64],
+        haploid_mask: &[u64],
+    ) -> (DiploidSiteStats, [f64; T]) {
+        let (mut n_called, mut n_haploid, mut n_het, mut n_hom) = (0_u64, 0_u64, 0_u64, 0_u64);
         let (mut het_even, mut het_odd) = ([0.0; T], [0.0; T]);
         let (mut hom_even, mut hom_odd) = ([0.0; T], [0.0; T]);
-        for (w_idx, (groups, &mask)) in self.table.chunks(16).zip(called_mask).enumerate() {
+        for (w_idx, (groups, &raw_mask)) in self.table.chunks(16).zip(called_mask).enumerate() {
+            let mask = raw_mask & tail_word_mask(w_idx, self.n_subjects);
             if mask == 0 {
                 continue;
             }
             n_called = n_called.wrapping_add(u64::from(mask.count_ones()));
+            if let Some(&hap_w) = haploid_mask.get(w_idx) {
+                n_haploid = n_haploid.wrapping_add(u64::from((hap_w & mask).count_ones()));
+            }
             let w_het = het.get(w_idx).copied().unwrap_or(0) & mask;
             let w_hom = hom.get(w_idx).copied().unwrap_or(0) & mask;
             if w_het != 0 {
@@ -195,6 +235,7 @@ impl<const T: usize> NibbleLut<T> {
         }
         let stats = DiploidSiteStats {
             n_called,
+            n_haploid,
             n_hom_ref: n_called.saturating_sub(n_het.saturating_add(n_hom)),
             n_het,
             n_hom_alt: n_hom,
@@ -238,8 +279,9 @@ fn accum_word_nibble<const T: usize>(
 
 /// 16-bit bit-sliced fixed-point CSA projection of one phenotype/covariate column.
 ///
-/// Quantizes a column to signed `i16` (`scale = max_abs / 32767.0`) and transposes it once per
-/// stripe into 16 `[u64; W]` bitplanes so common variants screen at 64 subjects per bitwise op.
+/// Quantizes finite values to signed `i16` (`scale = max_abs / 32767.0`; non-finite or
+/// underflowing values map cleanly to `0`) and transposes once per stripe into 16 `[u64; W]`
+/// bitplanes so common variants screen at 64 subjects per bitwise op.
 #[derive(Debug, Clone)]
 pub struct BitSlicedProjection {
     planes: [Vec<u64>; 16],
@@ -257,15 +299,26 @@ impl BitSlicedProjection {
     pub fn from_column(values: &[f64]) -> Self {
         let n_subjects = values.len();
         let words = n_subjects.div_ceil(64);
-        let max_abs = values.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
-        let scale = if max_abs == 0.0 {
-            0.0
-        } else {
-            max_abs / 32_767.0
-        };
-        let inv_scale = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+        let max_abs = values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        let scale = max_abs / 32_767.0;
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
         let mut planes: [Vec<u64>; 16] = std::array::from_fn(|_| vec![0_u64; words]);
+        if !inv_scale.is_finite() || inv_scale == 0.0 {
+            return Self {
+                planes,
+                scale: 0.0,
+                n_subjects,
+            };
+        }
         for (s, &v) in values.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
             let q = (v * inv_scale).round().clamp(-32_767.0, 32_767.0) as i16;
             let bits = u16::from_ne_bytes(q.to_ne_bytes());
             let w_idx = s >> 6;

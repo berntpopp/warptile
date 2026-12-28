@@ -371,7 +371,7 @@ impl SitePlane {
     #[must_use]
     pub fn rare_carriers(&self) -> Option<&[u16]> {
         match &self.storage {
-            SitePlaneStorage::Rare(r) => Some(r.carriers.as_slice()),
+            SitePlaneStorage::Rare(r) => Some(r.carriers().as_slice()),
             SitePlaneStorage::Dense(_) => None,
         }
     }
@@ -380,7 +380,7 @@ impl SitePlane {
     #[must_use]
     pub fn rare_hom_alt(&self) -> Option<&[u16]> {
         match &self.storage {
-            SitePlaneStorage::Rare(r) => Some(r.hom_alt.as_slice()),
+            SitePlaneStorage::Rare(r) => Some(r.hom_alt().as_slice()),
             SitePlaneStorage::Dense(_) => None,
         }
     }
@@ -389,12 +389,12 @@ impl SitePlane {
     #[must_use]
     pub fn contains_carrier(&self, local: u16) -> bool {
         match &self.storage {
-            SitePlaneStorage::Rare(r) => r.carriers.contains(local),
+            SitePlaneStorage::Rare(r) => r.carriers().contains(local),
             SitePlaneStorage::Dense(d) => d.carriers.contains(u32::from(local)),
         }
     }
 
-    /// Populates `het_out` and `hom_out` directly without `croaring::Bitmap` allocation when
+    /// Overwrites `het_out` and `hom_out` directly without `croaring::Bitmap` allocation when
     /// backed by inline rare lists or decoded `u64` words; returns `(has_het, has_hom)`.
     ///
     /// # Errors
@@ -404,6 +404,8 @@ impl SitePlane {
         het_out: &mut StripeBitset,
         hom_out: &mut StripeBitset,
     ) -> Result<(bool, bool), CoreError> {
+        het_out.clear_all();
+        hom_out.clear_all();
         match &self.storage {
             SitePlaneStorage::Rare(r) => {
                 Ok(r.fill_het_hom_words(het_out.words_mut(), hom_out.words_mut()))
@@ -513,7 +515,7 @@ impl SitePlane {
     pub fn k_stripe(&self) -> u64 {
         match &self.storage {
             SitePlaneStorage::Dense(d) => d.carriers.count(),
-            SitePlaneStorage::Rare(r) => r.carriers.count(),
+            SitePlaneStorage::Rare(r) => r.carriers().count(),
         }
     }
 
@@ -534,7 +536,7 @@ impl SitePlane {
         }
         self.gq_bins = match &self.storage {
             SitePlaneStorage::Rare(r) => r
-                .carriers
+                .carriers()
                 .as_slice()
                 .iter()
                 .map(|&l| quantize_gq(gq(l)))

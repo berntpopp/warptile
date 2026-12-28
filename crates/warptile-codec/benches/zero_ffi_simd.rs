@@ -366,11 +366,15 @@ fn bench_wsyl_vs_wcmp(c: &mut Criterion) {
         bench.iter(|| black_box(WsylBlock::decode_wire(black_box(&wsyl_wire)).unwrap()));
     });
     group.bench_function("wsyl_mailman_xty_100pct", |bench| {
-        bench.iter(|| black_box(wsyl_block.mailman_xty(black_box(&ys))));
+        bench.iter(|| black_box(wsyl_block.mailman_xty(black_box(&ys)).unwrap()));
     });
     group.bench_function("wsyl_mailman_xty_10pct_samples", |bench| {
         bench.iter(|| {
-            black_box(wsyl_block.mailman_xty_subset(black_box(&sub10), black_box(&ys_sub10)))
+            black_box(
+                wsyl_block
+                    .mailman_xty_subset(black_box(&sub10), black_box(&ys_sub10))
+                    .unwrap(),
+            )
         });
     });
     group.bench_function("wcmp_decode_sites_2x32", |bench| {

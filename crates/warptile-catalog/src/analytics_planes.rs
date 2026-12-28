@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 
-use warptile_codec::{DiploidSiteStats, NibbleLut, harley_seal_diploid_counts};
+use warptile_codec::harley_seal_diploid_counts;
 
 use crate::analytics_blocks::vectorised;
 use crate::analytics_sites::{SiteGenotypes, is_rare};
@@ -110,27 +110,6 @@ impl<'a> Planes<'a> {
         )
     }
 
-    /// Single-pass fused diploid QC summary and branchless Four-Russians nibble-LUT regression dot
-    /// product directly over the bitplanes.
-    #[allow(dead_code, reason = "public kernel hook for fused GWAS/export paths")]
-    pub(crate) fn fused_qc_and_dot<const T: usize>(
-        &self,
-        lut: &NibbleLut<T>,
-        mask: &Plane,
-    ) -> (DiploidSiteStats, [f64; T]) {
-        if self.gone.is_empty() {
-            return vectorised(
-                #[inline(always)]
-                || lut.fused_qc_and_dot(&self.one, &self.two, mask),
-            );
-        }
-        let called: Vec<u64> = mask.iter().zip(&self.gone).map(|(&m, &g)| m & !g).collect();
-        vectorised(
-            #[inline(always)]
-            || lut.fused_qc_and_dot(&self.one, &self.two, &called),
-        )
-    }
-
     /// For 64 subjects at a time, those of `mask` with a genotype other than `common`, and all with two
     /// copies and with one.
     #[inline(always)]
@@ -224,32 +203,5 @@ mod tests {
             [commonest(5, 5, 5), commonest(1, 3, 3), commonest(1, 3, 2)],
             [0.0, 2.0, 1.0]
         );
-    }
-
-    #[test]
-    fn fused_qc_and_dot_matches_site_planes() {
-        let subjects = 256_u32;
-        let mut site = SiteGenotypes::default();
-        for s in 0..subjects {
-            match s % 5 {
-                0 => site.missing.push(s),
-                1 | 2 => site.carriers.push((s, 1)),
-                3 => site.carriers.push((s, 2)),
-                _ => {}
-            }
-        }
-        let planes = Planes::of(&site, 256).unwrap();
-        let mask = plane_of((0..subjects).map(|s| s % 7 != 0));
-        let ys: Vec<[f64; 2]> = (0..256_u32)
-            .map(|i| [(f64::from(i) * 0.11).sin(), 1.0])
-            .collect();
-        let lut = NibbleLut::new(&ys);
-        let (stats, dot) = planes.fused_qc_and_dot(&lut, &mask);
-        let [c1, c2] = planes.carriers(&mask);
-        assert_eq!(stats.n_het, c1);
-        assert_eq!(stats.n_hom_alt, c2);
-        let expected_ac = c1 + 2 * c2;
-        assert_eq!(stats.ac(), expected_ac);
-        assert!((dot[1] - f64::from(u32::try_from(expected_ac).unwrap())).abs() < 1e-12);
     }
 }

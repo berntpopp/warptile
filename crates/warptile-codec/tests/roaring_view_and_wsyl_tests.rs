@@ -120,6 +120,22 @@ fn rejects_out_of_stripe_and_corrupt_payloads() {
     let mut trailing = EMPTY_PORTABLE_ROARING.to_vec();
     trailing.push(0);
     assert!(RoaringStripeView::parse(&trailing).is_err());
+
+    // H1: Reject unsorted Array container.
+    let mut arr_wire = Bitmap::of(&[10, 20, 30]).serialize::<Portable>();
+    arr_wire[16..18].copy_from_slice(&25_u16.to_le_bytes()); // [25, 20, 30]
+    assert!(RoaringStripeView::parse(&arr_wire).is_err());
+
+    // H1: Reject duplicate elements in Array container.
+    let mut dup_wire = Bitmap::of(&[10, 20, 30]).serialize::<Portable>();
+    dup_wire[18..20].copy_from_slice(&10_u16.to_le_bytes()); // [10, 10, 30]
+    assert!(RoaringStripeView::parse(&dup_wire).is_err());
+
+    // H1: Reject Bitmap container whose popcount != header cardinality.
+    let dense: Bitmap = (0_u32..65_536).filter(|x| x % 3 == 0).collect();
+    let mut bad_bm = dense.serialize::<Portable>();
+    bad_bm[16] ^= 0xFF; // flip 8 bits without changing header card_m1
+    assert!(RoaringStripeView::parse(&bad_bm).is_err());
 }
 
 #[test]
@@ -267,6 +283,26 @@ fn nibble_lut_and_bitsliced_match_exact_dot_products() {
     let masked_hom: Vec<u64> = hom.iter().zip(&called).map(|(&d, &m)| d & m).collect();
     let approx = proj.dot_diploid(&masked_het, &masked_hom);
     assert!((approx - exp_dot[0]).abs() < 0.05);
+
+    // M3: Tail-word masking past n_subjects + mixed diploid/haploid AN calculation.
+    let ys_tail: Vec<[f64; 1]> = vec![[1.0]; 100];
+    let lut_tail = NibbleLut::new(&ys_tail);
+    let all_ones = [u64::MAX; 2];
+    let hap_mask = [0x0000_0000_0000_00FF_u64, 0]; // 8 haploid subjects
+    let (tail_stats, tail_dot) =
+        lut_tail.fused_qc_and_dot_with_haploid(&all_ones, &[0; 2], &all_ones, &hap_mask);
+    assert_eq!(tail_stats.n_called, 100);
+    assert_eq!(tail_stats.n_haploid, 8);
+    assert_eq!(tail_stats.an(), 192); // 2 * (100 - 8) + 8
+    assert!((tail_dot[0] - 100.0).abs() < 1e-12);
+
+    // M5: BitSlicedProjection handles NaN, Inf, and subnormal values cleanly.
+    let non_finite = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 3.0, -1.0];
+    let nf_proj = BitSlicedProjection::from_column(&non_finite);
+    assert!(nf_proj.scale().is_finite());
+    assert!((nf_proj.dot_words(&[0b11111]) - 2.0).abs() < 1e-3);
+    let tiny_proj = BitSlicedProjection::from_column(&[f64::MIN_POSITIVE, 0.0]);
+    assert_eq!(tiny_proj.dot_words(&[0b11]), 0.0);
 }
 
 type SyntheticSite = (u32, Vec<u64>, Vec<u64>, Vec<u16>);
@@ -357,7 +393,7 @@ fn wsyl_roundtrip_phase_mailman_subset_and_gdpr_scrub() {
             [(f * 0.17).sin(), (f * 0.31).cos(), 1.0]
         })
         .collect();
-    let mailman = decoded.mailman_xty(&ys);
+    let mailman = decoded.mailman_xty(&ys).unwrap();
     for (b, row) in mailman.iter().enumerate() {
         let b_u8 = u8::try_from(b).unwrap();
         let mut exp = [0.0_f64; 3];
@@ -371,10 +407,12 @@ fn wsyl_roundtrip_phase_mailman_subset_and_gdpr_scrub() {
             assert!((row[t] - exp[t]).abs() < 1e-12);
         }
     }
+    assert!(decoded.mailman_xty(&ys[..10]).is_err());
 
     let subset: Vec<u16> = (0..3_202_u16).step_by(10).collect();
     let y_sub: Vec<[f64; 3]> = subset.iter().map(|&s| ys[usize::from(s)]).collect();
-    let sub_mm = decoded.mailman_xty_subset(&subset, &y_sub);
+    let sub_mm = decoded.mailman_xty_subset(&subset, &y_sub).unwrap();
+    assert!(decoded.mailman_xty_subset(&subset, &y_sub[..1]).is_err());
     let mut buf = Vec::new();
     for b in 0..64_u8 {
         decoded.subset_dosages(b, &subset, &mut buf);
@@ -388,9 +426,13 @@ fn wsyl_roundtrip_phase_mailman_subset_and_gdpr_scrub() {
             assert!((sub_mm[usize::from(b)][t] - exp[t]).abs() < 1e-12);
         }
     }
+    // LOW: Out-of-range site_bit (including >= 64) never panics.
+    assert_eq!(decoded.haplotypes(64, 0), (false, false));
+    assert_eq!(decoded.dosage(255, 0), 0);
 
+    // H2: Unsorted GDPR scrub leaves zero unphased genotype residue.
     let mut scrubbed = decoded;
-    let shredded: Vec<u16> = (0..500_u16).collect();
+    let shredded: Vec<u16> = (0..500_u16).rev().collect();
     scrubbed.scrub_subjects(&shredded);
     for &s in &shredded {
         for b in 0..64_u8 {
@@ -398,6 +440,90 @@ fn wsyl_roundtrip_phase_mailman_subset_and_gdpr_scrub() {
             assert!(scrubbed.is_phased(b, s));
         }
     }
+}
+
+#[test]
+fn wsyl_gray_order_and_corrupt_wire_invariants() {
+    // M2: All 16 4-bit haplotype patterns must be ordered with Hamming distance 1 between
+    // adjacent entries in the dictionary.
+    let mut h0 = vec![vec![0_u64; 1]; 4];
+    let h1 = vec![vec![0_u64; 1]; 4];
+    for s in 0..16_usize {
+        for (b, row) in h0.iter_mut().enumerate() {
+            if (s >> b) & 1 != 0 {
+                row[0] |= 1_u64 << s;
+            }
+        }
+    }
+    let inputs: Vec<WsylSiteInput<'_>> = (0..4)
+        .map(|b| WsylSiteInput {
+            site_key: u32::try_from(b).unwrap(),
+            hap0: &h0[b],
+            hap1: &h1[b],
+            unphased: if b == 0 { &[3, 7] } else { &[] },
+        })
+        .collect();
+    let blk = WsylBlock::encode(16, &inputs).unwrap();
+    assert_eq!(blk.dict().len(), 16);
+    assert_eq!(blk.dict()[0], 0);
+    for pair in blk.dict().windows(2) {
+        assert_eq!((pair[0] ^ pair[1]).count_ones(), 1);
+    }
+
+    // M1: Corrupt bits_per_id rejected.
+    let mut bad_bits = blk.encode_wire().unwrap();
+    bad_bits[13] = 8; // expected 4
+    assert!(WsylBlock::decode_wire(&bad_bits).is_err());
+
+    // M1: Corrupt unsorted unphased tail rejected (swap (0, 3) and (0, 7)).
+    let mut bad_unph = blk.encode_wire().unwrap();
+    let len = bad_unph.len();
+    let e0 = bad_unph[len - 6..len - 3].to_vec();
+    let e1 = bad_unph[len - 3..len].to_vec();
+    bad_unph[len - 6..len - 3].copy_from_slice(&e1);
+    bad_unph[len - 3..len].copy_from_slice(&e0);
+    assert!(WsylBlock::decode_wire(&bad_unph).is_err());
+
+    // M1: Corrupt dict[0] != 0 and stray high bits (>= site_count) rejected.
+    let mut bad_d0 = blk.encode_wire().unwrap();
+    // Header(14) + site_keys(4*1=4) + dict_len(4) + comp_flag(1) = offset 23 for dict[0] u32.
+    if bad_d0[22] == 0 {
+        bad_d0[23] = 1; // dict[0] = 1 != 0
+        assert!(WsylBlock::decode_wire(&bad_d0).is_err());
+        let mut bad_hi = blk.encode_wire().unwrap();
+        bad_hi[23 + 4] |= 0x80; // bit 7 >= site_count(4)
+        assert!(WsylBlock::decode_wire(&bad_hi).is_err());
+    }
+
+    // Out-of-range unphased subject rejected on encode.
+    let bad_inp = [WsylSiteInput {
+        site_key: 0,
+        hap0: &h0[0],
+        hap1: &h1[0],
+        unphased: &[16],
+    }];
+    assert!(WsylBlock::encode(16, &bad_inp).is_err());
+}
+
+#[test]
+fn adaptive_split_handles_over_u16_max_unique_64bit_haplotypes() {
+    // H3: 40,000 subjects => 80,000 haplotypes (> 65,535 unique 64-bit patterns), which would
+    // fail if encode_adaptive called encode() before splitting.
+    let universe = 40_000_u32;
+    let raw = synthetic_founder_cohort(universe, 64, 100_000);
+    let inputs: Vec<WsylSiteInput<'_>> = raw
+        .iter()
+        .map(|(k, h0, h1, u)| WsylSiteInput {
+            site_key: *k,
+            hap0: h0,
+            hap1: h1,
+            unphased: u,
+        })
+        .collect();
+    let blocks = WsylBlock::encode_adaptive(universe, &inputs).unwrap();
+    assert!(blocks.len() >= 2);
+    let total_sites: usize = blocks.iter().map(|b| b.site_keys().len()).sum();
+    assert_eq!(total_sites, 64);
 }
 
 #[test]

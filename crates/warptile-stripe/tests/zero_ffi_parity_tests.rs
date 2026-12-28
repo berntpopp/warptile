@@ -68,14 +68,22 @@ fn inline_rare_site_plane_matches_bitmap_across_ops_and_scrub() {
         }
         assert!(!inline.contains_carrier(0));
 
-        let (mut het_i, mut hom_i) = (StripeBitset::new(), StripeBitset::new());
-        let (mut het_l, mut hom_l) = (StripeBitset::new(), StripeBitset::new());
+        let (mut het_i, mut hom_i) = (StripeBitset::full(), StripeBitset::full());
+        let (mut het_l, mut hom_l) = (StripeBitset::full(), StripeBitset::full());
         assert_eq!(
             inline.fill_het_hom_words(&mut het_i, &mut hom_i).unwrap(),
             legacy.fill_het_hom_words(&mut het_l, &mut hom_l).unwrap()
         );
         assert_eq!(het_i, het_l);
         assert_eq!(hom_i, hom_l);
+        // Empty site also clears reused buffers cleanly.
+        let empty = SitePlane::empty(99);
+        assert_eq!(
+            empty.fill_het_hom_words(&mut het_i, &mut hom_i).unwrap(),
+            (false, false)
+        );
+        assert!(het_i.is_empty());
+        assert!(hom_i.is_empty());
         assert_eq!(inline.to_rare_entry().unwrap(), entry);
         assert_eq!(inline, legacy);
     }
