@@ -14,7 +14,8 @@ use common::people::{column, selected, table, vcf};
 fn an_import_without_capsules_gives_tags_and_values() {
     for (profile, persons) in [("locus-gt", 20), ("locus-bcf", 20), ("locus-bcf", 6)] {
         let empty = Store::init(&["--plaintext"]);
-        let names: Vec<String> = (0..persons).map(|i| format!("P{i}")).collect();
+        // Tables are compared in the order of the names.
+        let names: Vec<String> = (0..persons).map(|i| format!("P{i:02}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         // Every second person has one copy.
         let calls: Vec<&str> = (0..persons).map(|i| ["0/1", "0/0"][i % 2]).collect();
@@ -55,7 +56,7 @@ fn an_import_without_capsules_gives_tags_and_values() {
         );
 
         // A person has its values as soon as it has a callset, wherever the import stops.
-        let mut waited = 0;
+        let (mut waited, mut repeated) = (0, 0);
         for point in 1.. {
             let store = empty.duplicate();
             let crashed = store.crash("ingest", &args, point);
@@ -83,8 +84,9 @@ fn an_import_without_capsules_gives_tags_and_values() {
                 assert_eq!(stored, persons);
                 break;
             }
-            // The same import again completes the store.
-            if point % 7 == 0 {
+            // The same import again completes the store. It is refused if persons are stored already.
+            if stored == 0 && repeated < 3 {
+                repeated += 1;
                 store.run("ingest", &args);
                 assert_eq!(
                     column(&store, "batch"),
@@ -93,6 +95,7 @@ fn an_import_without_capsules_gives_tags_and_values() {
                 );
             }
         }
+        assert_eq!(repeated, 3, "{profile}");
         assert!(waited > 0, "{profile}: no crash left values that wait");
     }
 }
