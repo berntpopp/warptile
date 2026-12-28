@@ -71,6 +71,8 @@ const PLAIN: GeneTestOptions = GeneTestOptions {
     min_call_rate: 0.85,
     max_call_rate_difference: 1.0,
     calibrate: false,
+    skat_o: true,
+    sbat: false,
 };
 
 #[test]
@@ -89,7 +91,7 @@ fn skat_equals_the_r_package() {
         let alleles = cohort.alleles();
         let alleles: Vec<&GeneAllele> = alleles.iter().collect();
         let set: Vec<usize> = (0..alleles.len()).collect();
-        let result = cohort.plan(kind).test_sets(0, &alleles, &[set], &PLAIN);
+        let result = cohort.plan(kind).test_sets(0, &alleles, &[set], &PLAIN).0;
         let p = result[0].p_skat.unwrap();
         // R's method is accurate to 1e-6.
         assert!(
@@ -133,7 +135,9 @@ fn the_burden_is_tested_like_an_allele() {
         let alleles: Vec<&GeneAllele> = alleles.iter().collect();
         let plan = cohort.plan(kind);
         let options = GeneTestOptions::default();
-        let results = plan.test_sets(0, &alleles, &[vec![3], vec![0, 1, 2, 3], vec![]], &options);
+        let results = plan
+            .test_sets(0, &alleles, &[vec![3], vec![0, 1, 2, 3], vec![]], &options)
+            .0;
         let one = results[0];
         assert_eq!(one.alleles, 1);
         let p = one.p_burden.unwrap();
@@ -164,7 +168,46 @@ fn alleles_with_missing_genotypes_in_one_group_are_left_out() {
     let alleles: Vec<&GeneAllele> = alleles.iter().collect();
     let plan = cohort.plan(TraitKind::CaseControl);
     let sets = [vec![0, 1], vec![1]];
-    let results = plan.test_sets(0, &alleles, &sets, &GeneTestOptions::default());
+    let results = plan
+        .test_sets(0, &alleles, &sets, &GeneTestOptions::default())
+        .0;
     assert_eq!((results[0].alleles, results[0].low_call_rate), (1, 1));
     assert_eq!(results[0].p, results[1].p);
+}
+
+#[test]
+fn skat_o_equals_simulated_values() {
+    let text = include_str!("../tests/fixtures/skat/skato_reference.csv");
+    let mut seen = 0;
+    for line in text.lines().skip(1) {
+        let cells: Vec<&str> = line.split(',').collect();
+        let mut cohort = read(cells[0]);
+        let added: f64 = cells[1].parse().unwrap();
+        for (s, y) in cohort.y.iter_mut().enumerate() {
+            let copies = cohort.genotypes.iter().filter_map(|g| g[s]);
+            let copies: f64 = copies.map(f64::from).sum();
+            *y = y.map(|y| y + added * copies);
+        }
+        let kind = if cells[0].contains("binary") {
+            TraitKind::CaseControl
+        } else {
+            TraitKind::Quantitative
+        };
+        let alleles = cohort.alleles();
+        let alleles: Vec<&GeneAllele> = alleles.iter().collect();
+        let set: Vec<usize> = (0..alleles.len()).collect();
+        let result = cohort.plan(kind).test_sets(0, &alleles, &[set], &PLAIN).0;
+        let p = result[0].p_skato.unwrap();
+        println!("{line},{p:e}");
+        if let (Ok(expected), Ok(error)) = (cells[2].parse::<f64>(), cells[3].parse::<f64>()) {
+            let difference = (p - expected).abs();
+            assert!(difference < 4.5 * error + 1e-3 * expected, "{line}: {p:e}");
+        } else {
+            // R approximates the calculation.
+            let expected: f64 = cells[4].parse().unwrap();
+            assert!((p / expected - 1.0).abs() < 0.04, "{line}: {p:e}");
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 30);
 }

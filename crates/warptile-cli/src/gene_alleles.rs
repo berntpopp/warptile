@@ -10,6 +10,7 @@ use crate::annotation_layer::{AnnotationLayer, LayerHeader};
 use crate::args_analytics::GeneTestArgs;
 use crate::cmd_analytics::set;
 use crate::filter::is_name;
+use crate::gene_files::{FileSets, GeneFiles};
 use crate::gene_masks::{Mask, RareIn, check_mask_name};
 use crate::gene_sets::{GeneAlleles, NamedRegions, Picks, Sets};
 use crate::selection::{
@@ -34,6 +35,7 @@ pub struct TestedAlleles {
     selected: Option<SelectedAlleles>,
     layer: Option<(String, AnnotationLayer)>,
     regions: Option<NamedRegions>,
+    files: Option<FileSets>,
 }
 
 impl TestedAlleles {
@@ -52,22 +54,31 @@ impl TestedAlleles {
         let regions = args.regions.as_deref();
         let regions = regions.map(|path| NamedRegions::read(path, &meta.contigs));
         let regions = regions.transpose()?;
-        let dir = meta.annotations_dir();
-        let mut layer = match &regions {
-            // Only expressions need it then, which tell if it is missing.
-            Some(_) if args.annotation == DEFAULT_ANNOTATION => {
-                AnnotationLayer::open(&dir, DEFAULT_ANNOTATION)?
+        let files = match (&args.set_list, &args.anno_file, &args.mask_def) {
+            (Some(sets), Some(annotation), Some(masks)) => {
+                Some(GeneFiles::read(sets, annotation, masks)?)
             }
-            _ => Some(AnnotationLayer::require(&dir, &args.annotation)?),
+            _ => None,
+        };
+        let dir = meta.annotations_dir();
+        let is_by_annotation = regions.is_none() && files.is_none();
+        let mut layer = if is_by_annotation || args.annotation != DEFAULT_ANNOTATION {
+            Some(AnnotationLayer::require(&dir, &args.annotation)?)
+        } else {
+            // Only expressions need it, which tell if it is missing.
+            AnnotationLayer::open(&dir, DEFAULT_ANNOTATION)?
         };
         let by_effect = match &layer {
-            Some(layer) if regions.is_none() => effect_masks(args, &layer.header)?,
+            Some(layer) if is_by_annotation => effect_masks(args, &layer.header)?,
             _ => Vec::new(),
         };
-        let expressions = expressions(args, by_effect.is_empty())?;
+        let expressions = if files.is_some() {
+            Vec::new()
+        } else {
+            expressions(args, by_effect.is_empty())?
+        };
         let mut masks: Vec<String> = by_effect.iter().map(|m| m.name.clone()).collect();
         masks.extend(expressions.iter().map(|(name, _)| name.clone()));
-        check_names(&masks)?;
         let mut select = |origin: &str, text: &str| {
             let header = layer.as_ref().map(|layer| &layer.header);
             let text = (origin, text);
@@ -86,9 +97,19 @@ impl TestedAlleles {
         let by_filter = expressions.iter();
         let by_filter = by_filter.map(|(name, text)| select(&format!("mask {name}"), text));
         let by_filter = by_filter.collect::<Result<Vec<_>, _>>()?;
-        let picks = match (&regions, &mut layer) {
-            (Some(regions), _) => regions.pick(&by_filter, selected.as_ref()),
-            (None, Some(layer)) => {
+        let mut files = files
+            .map(|files| files.find(&args.genes, selected.as_ref(), meta))
+            .transpose()?;
+        masks.extend(files.iter().flat_map(|files| files.masks.iter().cloned()));
+        check_names(&masks)?;
+        let from_files = files.as_mut().map(|files| std::mem::take(&mut files.picks));
+        let picks = match (from_files, &regions, &mut layer) {
+            (Some(mut picks), _, _) => {
+                picks.retain(|(id, _)| region.contig.is_none_or(|c| c == id.contig));
+                picks
+            }
+            (None, Some(regions), _) => regions.pick(&by_filter, selected.as_ref()),
+            (None, None, Some(layer)) => {
                 let rare_in = args.rare_in.iter();
                 let rare_in = rare_in.map(|text| RareIn::parse(text, &layer.header));
                 let alleles = GeneAlleles {
@@ -102,7 +123,7 @@ impl TestedAlleles {
                 windows.retain(|id| region.contig.is_none_or(|c| c == id.contig));
                 alleles.pick(layer, &windows)?
             }
-            (None, None) => Vec::new(),
+            (None, None, None) => Vec::new(),
         };
         Ok(Self {
             masks,
@@ -110,6 +131,7 @@ impl TestedAlleles {
             selected,
             layer: layer.map(|layer| (args.annotation.clone(), layer)),
             regions,
+            files,
         })
     }
 
@@ -118,8 +140,10 @@ impl TestedAlleles {
     /// # Errors
     /// Returns [`CoreError::NotFound`] if there are neither, which [`Self::find`] refuses.
     pub fn sets(&self) -> Result<Sets<'_>, CoreError> {
-        match (&self.regions, &self.layer) {
-            (Some(regions), _) => Ok(Sets::Regions(regions)),
+        let names = self.files.as_ref().map(|files| &files.names);
+        let names = names.or(self.regions.as_ref().map(|regions| &regions.names));
+        match (names, &self.layer) {
+            (Some(names), _) => Ok(Sets::Named(names)),
             (None, Some((_, layer))) => Ok(Sets::Genes(&layer.header)),
             (None, None) => Err(CoreError::NotFound("genes".to_owned())),
         }
@@ -133,6 +157,9 @@ impl TestedAlleles {
                 region.contig.is_none() || locus.map(|(contig, _, _)| contig) == region.contig
             };
             selected.describe(status, selected.alleles().filter(is_here));
+        }
+        if let Some(files) = &self.files {
+            set(status, "set_files", files.describe());
         }
         if let Some((name, layer)) = &self.layer {
             set(status, "annotation", json!(name));

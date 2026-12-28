@@ -144,3 +144,53 @@ fn every_shape_converges() {
         }
     }
 }
+
+#[test]
+fn squares_with_a_mean_follow_the_normal_distribution() {
+    let above = |x: f64| {
+        let tail = 0.5 * crate::analytics_stats::chi_square_1_tail(x * x);
+        if x > 0.0 { tail } else { 1.0 - tail }
+    };
+    for mean in [0.0, 0.3, 2.0, 9.0] {
+        for root in [0.1_f64, 1.0, 3.0, 8.0, 15.0] {
+            // (2 z + 2 mean)^2 > 4 root^2, and a mean without variance.
+            let expected = above(root - mean) + above(root + mean);
+            let shifts = [(4.0, 4.0 * mean * mean), (0.0, 0.7)];
+            let q = 4.0 * root * root + 0.7;
+            let p = shifted_tail(&[4.0], 1.0, &shifts, q).unwrap();
+            assert!(
+                (p - expected).abs() < 1e-8 * expected,
+                "{mean} {root}: {p:e} {expected:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_vector_is_split_along_the_eigenvectors() {
+    let along: Vec<f64> = (0..12_u32)
+        .map(|i| f64::from((i * 5 + 2) % 7) - 2.5)
+        .collect();
+    let entry = |i: usize, j: usize| ((i * j + i + j) % 5) as f64 + if i == j { 9.0 } else { 0.0 };
+    let rows: Vec<Vec<f64>> = (0..12)
+        .map(|i| (0..=i).map(|j| entry(i, j)).collect())
+        .collect();
+    let (values, parts) = eigenvalues_along(rows, along.clone()).unwrap();
+    // Products of the vector with powers of the matrix.
+    let mut power = along.clone();
+    for n in 0..5 {
+        let expected = dot(&power, &along);
+        let found: f64 = values
+            .iter()
+            .zip(&parts)
+            .map(|(l, x)| l.powi(n) * x * x)
+            .sum();
+        assert!(
+            (found / expected - 1.0).abs() < 1e-11,
+            "{n}: {found} {expected}"
+        );
+        power = (0..12)
+            .map(|i| (0..12).map(|j| entry(i, j) * power[j]).sum())
+            .collect();
+    }
+}
