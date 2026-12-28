@@ -135,6 +135,23 @@ fn is_one(bits: &[u64; HAPLOTYPE_WORDS], col: u32) -> bool {
         .is_some_and(|word| (word >> (col % 64)) & 1 == 1)
 }
 
+/// Copies the first `len` values. Most runs are short, and a copy of fixed size is faster than one of
+/// their length: what it writes too much is overwritten by the next run. `None` if a slice is too
+/// short.
+#[inline]
+fn copy_run(from: &[u32], len: usize, to: Option<&mut [u32]>) -> Option<()> {
+    const STEP: usize = 16;
+    let to = to?;
+    if len <= STEP
+        && let (Some(from), Some(to)) = (from.first_chunk::<STEP>(), to.first_chunk_mut::<STEP>())
+    {
+        *to = *from;
+    } else {
+        to.get_mut(..len)?.copy_from_slice(from.get(..len)?);
+    }
+    Some(())
+}
+
 /// The bits of `all` that belong to first haplotypes, moved together, and their number. The values
 /// follow no pattern, so that this does not branch on them.
 #[inline]
@@ -361,30 +378,34 @@ impl PbwtState {
         let (first, second) = self.planes_mut();
         first.fill(0);
         second.fill(0);
-        let (mut start, mut zeros, mut ones) = (0_usize, 0_usize, 0_usize);
+        let exceeded = || codec_err("2W PBWT runs exceed haplotype universe");
+        // Those without the allele come first, so their number tells where the others go.
+        let without = runs.iter().step_by(2).try_fold(0_usize, |sum, &len| {
+            sum.checked_add(usize::try_from(len).ok()?)
+        });
+        let without = without.ok_or_else(exceeded)?;
+        let next = self.ones_scratch.split_at_mut_checked(without);
+        let (zeros, ones) = next.ok_or_else(exceeded)?;
+        let (mut n_zeros, mut n_ones, mut start) = (0_usize, 0_usize, 0_usize);
         for (&len, bit) in runs.iter().zip([false, true].into_iter().cycle()) {
-            let exceeded = || codec_err("2W PBWT runs exceed haplotype universe");
             let len = usize::try_from(len).map_err(|_| exceeded())?;
-            let end = start.checked_add(len).ok_or_else(exceeded)?;
-            let run = self.perm.get(start..end).ok_or_else(exceeded)?;
+            let left = self.perm.get(start..).ok_or_else(exceeded)?;
+            start += len;
             if bit {
-                for &col in run {
+                for &col in left.get(..len).ok_or_else(exceeded)? {
                     set_word_bit(&mut self.bits, col);
                 }
-                if let Some(dst) = self.ones_scratch.get_mut(ones..ones + len) {
-                    dst.copy_from_slice(run);
-                }
-                ones += len;
+                copy_run(left, len, ones.get_mut(n_ones..)).ok_or_else(exceeded)?;
+                n_ones += len;
             } else {
-                self.perm.copy_within(start..end, zeros);
-                zeros += len;
+                copy_run(left, len, zeros.get_mut(n_zeros..)).ok_or_else(exceeded)?;
+                n_zeros += len;
             }
-            start = end;
         }
         if start != self.perm.len() {
             return Err(codec_err("2W PBWT runs do not cover haplotype universe"));
         }
-        self.append_ones(zeros, ones);
+        std::mem::swap(&mut self.perm, &mut self.ones_scratch);
         let (first, second) = self.planes_mut();
         Ok((Words::from(&*first), Words::from(&*second)))
     }

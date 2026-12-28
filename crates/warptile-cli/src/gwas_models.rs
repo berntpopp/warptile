@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 
 use serde_json::json;
+use tracing::warn;
 use warptile_catalog::{
-    DepthFilter, FirthAccuracy, GwasPlan, LocoOptions, LocoPrediction, RelativesReport,
-    WarptileEngine,
+    DepthFilter, DosageSource, FirthAccuracy, GeneticModel, GwasPlan, LocoOptions, LocoPrediction,
+    RelativesReport, WarptileEngine,
 };
 use warptile_core::{ContigId, CoreError, ModalitySlot};
 
-use crate::args_analytics::GwasArgs;
+use crate::args_analytics::{GeneticModelArg, GwasArgs};
 use crate::traits::Traits;
 
 /// How a model accounts for relatives, by trait, and constant covariates.
@@ -22,7 +23,9 @@ pub struct Models<'a> {
     modality: Option<ModalitySlot>,
     case_control: bool,
     firth: FirthAccuracy,
+    genetic: GeneticModel,
     depth: Option<DepthFilter>,
+    dosages: Option<DosageSource>,
     loco: Option<LocoPrediction>,
     first: Option<Described>,
 }
@@ -37,7 +40,7 @@ impl<'a> Models<'a> {
         args: &GwasArgs,
         traits: &'a Traits,
         modality: Option<ModalitySlot>,
-        depth: Option<DepthFilter>,
+        (depth, dosages): (Option<DepthFilter>, Option<DosageSource>),
         firth: FirthAccuracy,
     ) -> Result<Self, CoreError> {
         let options = LocoOptions {
@@ -49,6 +52,9 @@ impl<'a> Models<'a> {
             let (columns, covariates) = (&traits.columns, traits.covariates.as_ref());
             engine.loco_prediction(columns, covariates, &options, modality, depth.clone())
         };
+        if args.loco && dosages.is_some() {
+            warn!("--loco predicts from whole copies; only the tests use the dosages");
+        }
         let loco = args.loco.then(predict).transpose()?;
         Ok(Self {
             engine,
@@ -56,7 +62,9 @@ impl<'a> Models<'a> {
             modality,
             case_control: args.traits.case_control,
             firth,
+            genetic: genetic_model(args.model),
             depth,
+            dosages,
             loco,
             first: None,
         })
@@ -94,10 +102,14 @@ impl<'a> Models<'a> {
         let reports = reports.transpose()?;
         let constant = || plan.constant_covariates().to_vec();
         self.first.get_or_insert_with(|| (reports, constant()));
+        if let Some(dosages) = &self.dosages {
+            plan.use_dosages(dosages.clone())?;
+        }
         if let Some(depth) = &self.depth {
             plan.require_depth(depth.clone());
         }
         plan.set_firth(self.firth);
+        plan.set_genetic_model(self.genetic);
         Ok(plan)
     }
 
@@ -114,6 +126,15 @@ impl<'a> Models<'a> {
             })
         });
         (self.first, loco)
+    }
+}
+
+const fn genetic_model(model: GeneticModelArg) -> GeneticModel {
+    match model {
+        GeneticModelArg::Additive => GeneticModel::Additive,
+        GeneticModelArg::Dominant => GeneticModel::Dominant,
+        GeneticModelArg::Recessive => GeneticModel::Recessive,
+        GeneticModelArg::Hetonly => GeneticModel::HetOnly,
     }
 }
 

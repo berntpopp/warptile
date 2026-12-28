@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::analytics_blocks::vectorised;
 use crate::analytics_case_control::Trait;
+use crate::analytics_clans::ClanPrecision;
 use crate::analytics_linalg::solve_lower;
 use crate::analytics_projection::Projection;
 
@@ -34,6 +35,8 @@ pub(crate) struct Batch {
     links: Vec<Vec<(usize, usize)>>,
     /// Inverse covariances between relatives, by trait.
     shared: Vec<f64>,
+    /// The large groups of relatives, by trait, and the diagonals of the inverse covariances.
+    clans: Vec<(Arc<Vec<ClanPrecision>>, Vec<f64>)>,
     /// The diagonal of everybody without relatives, by trait, if it is the same for all.
     alone: Option<Vec<f64>>,
     /// Covariates per subject.
@@ -122,11 +125,27 @@ impl Batch {
             products: Vec::new(),
             links: Vec::with_capacity(subjects),
             shared: Vec::new(),
+            clans: Vec::new(),
             alone: None,
             rows: Arc::clone(&first.rows),
             lower: precisions.iter().map(|p| p.lower.clone()).collect(),
             traits: numbers,
         };
+        let mut in_clan = vec![false; subjects];
+        if !precisions.first()?.clans.is_empty() {
+            for s in precisions
+                .first()?
+                .clans
+                .iter()
+                .flat_map(ClanPrecision::members)
+            {
+                *in_clan.get_mut(*s)? = true;
+            }
+            let clans = precisions
+                .iter()
+                .map(|p| (Arc::clone(&p.clans), p.diagonal.clone()));
+            out.clans = clans.collect();
+        }
         let mut is_same = true;
         for s in 0..subjects {
             for t in &traits {
@@ -157,7 +176,7 @@ impl Batch {
                 out.shared.extend(values.map(|link| link.1));
             }
             out.links.push(later);
-            if related.is_empty() {
+            if related.is_empty() && in_clan.get(s) == Some(&false) {
                 out.place.push(None);
                 if diagonal.iter().any(|d| *d > 0.0) {
                     is_same &= *out.alone.get_or_insert_with(|| diagonal.clone()) == diagonal;
@@ -237,6 +256,11 @@ impl Batch {
             .zip(self.alone.iter().flatten())
         {
             add_scaled(along, *d, &along_alone);
+        }
+        for (total, (clans, diagonal)) in total.iter_mut().zip(&self.clans) {
+            for clan in clans.iter() {
+                *total += clan.around(others, &dosages, diagonal)?;
+            }
         }
         let sums = xty.into_iter().zip(score).zip(total);
         let sums = sums.zip(along.chunks_exact(width).zip(&self.lower));

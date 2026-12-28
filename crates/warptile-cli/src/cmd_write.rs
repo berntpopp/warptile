@@ -166,10 +166,17 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
     }
     settle_coord_system(&mut engine, &meta, args.coord_system.as_deref())?;
     warn_before_ingest(&engine);
-    if args.samples.is_some() && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
-        return Err(CoreError::Codec(
-            "--samples applies to VCF and BCF input only".to_owned(),
-        ));
+    let of_vcf = [
+        ("--samples", args.samples.is_some()),
+        ("--reference", args.reference.is_some()),
+        ("--dosages", args.dosages),
+    ];
+    if let Some((option, _)) = of_vcf.iter().find(|(_, given)| *given)
+        && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf)
+    {
+        return Err(CoreError::Codec(format!(
+            "{option} applies to VCF and BCF input only"
+        )));
     }
     let cryptor_ref: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);

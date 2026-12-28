@@ -19,7 +19,7 @@ use crate::sample_table::{DIRECTORY_FILE, SHARDS_DIR};
 use crate::site_lists::{SITE_LISTS_DIR, SITE_NAMES_DIR};
 use crate::store_lock::atomic_write_bytes;
 use crate::store_meta::{
-    ALLELES_WMETA_FILE, ANNOTATIONS_DIR, CONTIGS_FILE, COVERAGE_DIR, HEADERS_FILE,
+    ALLELES_WMETA_FILE, ANNOTATIONS_DIR, CONTIGS_FILE, COVERAGE_DIR, DOSAGES_DIR, HEADERS_FILE,
     LEGACY_ALLELES_JSON_FILE, REGIONS_DIR,
 };
 use crate::store_sites::PARTS_DIR;
@@ -31,10 +31,11 @@ const RECORD_FILE: &str = ".shared.json";
 /// Files without any name of a person. Everything that is not listed here never leaves the machine
 /// unasked.
 const SHARED_FILES: [&str; 3] = [CONTIGS_FILE, ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE];
-const SHARED_DIRS: [&str; 6] = [
+const SHARED_DIRS: [&str; 7] = [
     PARTS_DIR,
     ANNOTATIONS_DIR,
     COVERAGE_DIR,
+    DOSAGES_DIR,
     REGIONS_DIR,
     SITE_LISTS_DIR,
     SITE_NAMES_DIR,

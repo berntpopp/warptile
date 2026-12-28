@@ -2,13 +2,21 @@
 #![forbid(unsafe_code)]
 
 mod analytics_input;
+mod annotation_effects;
+mod annotation_event;
+mod annotation_formats;
 mod annotation_input;
+mod annotation_interner;
 mod annotation_layer;
 mod annotation_numbers;
+mod annotation_parquet;
 mod annotation_read;
+mod annotation_rules;
+mod annotation_run;
 mod annotation_source;
 mod annotation_terms;
 mod annotation_text;
+mod annotation_vep;
 mod args;
 mod args_analytics;
 mod args_annotate;
@@ -17,8 +25,10 @@ mod args_compound;
 mod args_export;
 mod args_filter;
 mod args_relatedness;
+mod args_roh;
 mod args_sex;
 mod args_store;
+mod args_trios;
 mod bed_qc;
 mod bigwig;
 mod carriers_json;
@@ -31,18 +41,22 @@ mod cmd_callsets;
 mod cmd_compare;
 mod cmd_compound_het;
 mod cmd_coverage;
+mod cmd_de_novo;
 mod cmd_export;
 mod cmd_export_vcz;
 mod cmd_export_vrs;
 mod cmd_fields;
 mod cmd_gene_test;
+mod cmd_heteroplasmy;
 mod cmd_ingest;
 mod cmd_read;
 mod cmd_regions;
 mod cmd_relatedness;
 mod cmd_replace;
+mod cmd_roh;
 mod cmd_samples;
 mod cmd_sex;
+mod cmd_upd;
 mod cmd_versions;
 mod cmd_write;
 mod cohort_names;
@@ -53,7 +67,11 @@ mod compound_table;
 mod count_basis;
 mod coverage_input;
 mod coverage_layer;
+mod dosage_import;
+mod dosage_layer;
+mod dosage_use;
 mod erasure;
+mod families;
 mod field_catalog;
 mod field_sections;
 mod field_stats;
@@ -102,6 +120,8 @@ mod subject_table;
 mod summary_tsv;
 mod text_table;
 mod traits;
+mod trio_people;
+mod trio_reads;
 mod versions;
 
 #[cfg(feature = "mimalloc")]
@@ -133,6 +153,10 @@ async fn main() -> ExitCode {
         Command::SexCheck(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::CompoundHet(args) => output::is_stdout(&args.out),
+        Command::DeNovo(args) => output::is_stdout(&args.out),
+        Command::Roh(args) => output::is_stdout(&args.out),
+        Command::Upd(args) => output::is_stdout(&args.out),
+        Command::Heteroplasmy(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -201,6 +225,10 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
+        Command::DeNovo(args) => cmd_de_novo::run_de_novo(&args).await,
+        Command::Roh(args) => cmd_roh::run_roh(&args).await,
+        Command::Upd(args) => cmd_upd::run_upd(&args).await,
+        Command::Heteroplasmy(args) => cmd_heteroplasmy::run_heteroplasmy(&args).await,
     }
 }
 

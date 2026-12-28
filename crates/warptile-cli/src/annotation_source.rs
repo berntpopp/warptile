@@ -13,12 +13,15 @@ use tracing::warn;
 use warptile_core::CoreError;
 
 use crate::annotation_layer::LayerHeader;
+use crate::annotation_rules::NumberRule;
 
 /// What an import reads.
 #[derive(Debug, Clone, Default)]
 pub struct ImportPlan {
     pub inputs: Vec<PathBuf>,
     pub fields: Vec<String>,
+    /// Which number counts, per numeric field.
+    pub rules: Vec<NumberRule>,
     pub text_fields: Vec<String>,
     pub transcripts_with: Option<String>,
     /// SHA-256 that the inputs must have; empty if any will do.
@@ -88,20 +91,41 @@ fn store_options(dir: &Path) -> String {
     }
 }
 
+/// The command that annotates the store again if a program did so, and not files.
+fn program_command(dir: &Path, name: &str, header: &LayerHeader) -> Option<String> {
+    let vep = header.origin.get("vep")?;
+    // Neither is kept in a shared store.
+    let program = vep.get("program").and_then(Value::as_str);
+    let arguments = vep.get("arguments").and_then(Value::as_array);
+    let arguments: Option<Vec<String>> =
+        arguments.map(|all| all.iter().filter_map(Value::as_str).map(quoted).collect());
+    Some(format!(
+        "warptile annotate {} --name {}{} --vep {} -- {}",
+        store_options(dir),
+        quoted(name),
+        field_options(header),
+        program.map_or_else(|| "PROGRAM".to_owned(), quoted),
+        arguments.map_or_else(|| "OPTIONS".to_owned(), |all| all.join(" ")),
+    ))
+}
+
 /// The command that imports the layer `name` below `dir` again. A file that is not where it was has to
 /// be named; then the command has the directory `DIR` in the place of its own.
 pub fn refresh_command(dir: &Path, name: &str, header: &LayerHeader) -> String {
+    if let Some(command) = program_command(dir, name, header) {
+        return command;
+    }
     let store = store_options(dir);
     let mut out = format!(
         "warptile annotate {store} --name {} --refresh",
         quoted(name)
     );
     let files = files(header);
-    let found = |f: &SourceFile| f.path.as_ref().is_some_and(|p| p.is_file());
+    let found = |f: &SourceFile| f.path.as_ref().is_some_and(|p| p.exists());
     if !files.iter().all(found) || files.is_empty() {
         out.push_str(" --input");
         for file in &files {
-            let path = file.path.as_ref().filter(|p| p.is_file());
+            let path = file.path.as_ref().filter(|p| p.exists());
             let path = path.map(|p| p.to_string_lossy().into_owned());
             let path = path.unwrap_or_else(|| format!("DIR/{}", file.name()));
             out.push(' ');
@@ -111,12 +135,45 @@ pub fn refresh_command(dir: &Path, name: &str, header: &LayerHeader) -> String {
     out
 }
 
+/// The rules of the numeric fields; those of their names if the layer is older than rules.
+fn rules(header: &LayerHeader) -> Vec<NumberRule> {
+    let fields = header.fields.iter().enumerate();
+    let rule = |(i, name): (usize, &String)| {
+        if header.ignores_rules {
+            NumberRule::of_name(name)
+        } else {
+            header.rule(i)
+        }
+    };
+    fields.map(rule).collect()
+}
+
 /// What is wrong with a layer of an older version, and the command that renews it.
 pub fn outdated(dir: &Path, name: &str, header: &LayerHeader) -> Option<String> {
-    header.has_united_numbers.then(|| {
+    let mut problems = Vec::new();
+    if header.has_united_numbers {
+        problems.push(
+            "its numbers are the largest over all genes of an allele, not those of each gene"
+                .to_owned(),
+        );
+    }
+    if header.ignores_rules {
+        let largest = |name: &&String| NumberRule::of_name(name) != NumberRule::Largest;
+        let fields: Vec<&str> = header
+            .fields
+            .iter()
+            .filter(largest)
+            .map(String::as_str)
+            .collect();
+        problems.push(format!(
+            "where transcripts disagree it has the largest {}, though low values count",
+            fields.join(", ")
+        ));
+    }
+    (!problems.is_empty()).then(|| {
         format!(
-            "annotation {name:?} was imported by an older version: its numbers are the largest over all \
-             genes of an allele, not those of each gene. Import it again with `{}`",
+            "annotation {name:?} was imported by an older version: {}. Import it again with `{}`",
+            problems.join("; "),
             refresh_command(dir, name, header)
         )
     })
@@ -141,6 +198,12 @@ pub fn plan_refresh(
     given: &[PathBuf],
     digest_of: impl Fn(&Path) -> Result<String, CoreError>,
 ) -> Result<ImportPlan, CoreError> {
+    // A store must not decide which program runs.
+    if let Some(command) = program_command(dir, name, header) {
+        return Err(CoreError::Codec(format!(
+            "annotation {name:?} was made by a program and not from files. Run it again with `{command}`"
+        )));
+    }
     let files = files(header);
     if files.is_empty() {
         return Err(CoreError::Codec(format!(
@@ -157,7 +220,7 @@ pub fn plan_refresh(
         let same = given.iter().find(|(_, digest)| *digest == file.sha256);
         inputs.push(match (same, &file.path) {
             (Some((path, _)), _) => (*path).clone(),
-            (None, Some(path)) if path.is_file() => {
+            (None, Some(path)) if path.exists() => {
                 if digest_of(path)? != file.sha256 {
                     return Err(changed(path, name, header));
                 }
@@ -188,25 +251,27 @@ pub fn plan_refresh(
     Ok(ImportPlan {
         inputs,
         fields: header.fields.clone(),
+        rules: rules(header),
         text_fields: header.text_fields.iter().map(|f| f.name.clone()).collect(),
         transcripts_with: text("transcripts_with"),
         digests: files.into_iter().map(|file| file.sha256).collect(),
     })
 }
 
-/// The error for a file that was not imported, with the options that import it instead.
-fn changed(path: &Path, name: &str, header: &LayerHeader) -> CoreError {
-    let files = files(header).into_iter();
-    let files: Vec<String> = files
-        .map(|f| format!("{} (SHA-256 {})", f.name(), f.sha256))
-        .collect();
-    let mut options = format!(
-        "--name {} --input {}",
-        quoted(name),
-        quoted(&path.to_string_lossy())
-    );
+/// The options for the fields of a layer, each after a space.
+fn field_options(header: &LayerHeader) -> String {
+    let mut options = String::new();
     let texts: Vec<&str> = header.text_fields.iter().map(|f| f.name.as_str()).collect();
-    let numbers: Vec<&str> = header.fields.iter().map(String::as_str).collect();
+    let rules = rules(header).into_iter();
+    let numbers = header.fields.iter().zip(rules).map(|(name, rule)| {
+        if NumberRule::split(name) == (name.as_str(), rule) {
+            name.clone()
+        } else {
+            format!("{name}:{}", rule.name())
+        }
+    });
+    let numbers: Vec<String> = numbers.collect();
+    let numbers = numbers.iter().map(String::as_str).collect();
     let transcripts = header.origin.get("transcripts_with");
     let transcripts: Vec<&str> = transcripts.and_then(Value::as_str).into_iter().collect();
     for (option, values) in [
@@ -215,9 +280,27 @@ fn changed(path: &Path, name: &str, header: &LayerHeader) -> CoreError {
         ("--transcripts-with", transcripts),
     ] {
         if !values.is_empty() {
-            options = format!("{options} {option} {}", quoted(&values.join(",")));
+            options.push(' ');
+            options.push_str(option);
+            options.push(' ');
+            options.push_str(&quoted(&values.join(",")));
         }
     }
+    options
+}
+
+/// The error for a file that was not imported, with the options that import it instead.
+fn changed(path: &Path, name: &str, header: &LayerHeader) -> CoreError {
+    let files = files(header).into_iter();
+    let files: Vec<String> = files
+        .map(|f| format!("{} (SHA-256 {})", f.name(), f.sha256))
+        .collect();
+    let options = format!(
+        "--name {} --input {}{}",
+        quoted(name),
+        quoted(&path.to_string_lossy()),
+        field_options(header)
+    );
     CoreError::Codec(format!(
         "{} is not what annotation {name:?} was imported from: {}. To import it all the same, leave \
          out --refresh: `annotate {options}`",

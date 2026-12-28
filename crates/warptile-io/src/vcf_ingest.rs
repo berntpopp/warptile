@@ -1,6 +1,7 @@
 //! `noodles` `VCFv4.2`–`v4.5` / `GVCF` / `BCFv2.2` ingestion into immutable `.warp` capsules
 //! and [`WarptileEngine`] submissions.
 
+mod align;
 mod bcf_columns;
 mod bcf_info;
 mod bcf_records;
@@ -18,6 +19,7 @@ mod columns;
 mod columns_calls;
 mod columns_coverage;
 mod columns_phase;
+mod dosages;
 mod fields;
 mod format_fields;
 mod genotype;
@@ -30,6 +32,7 @@ mod own_calls;
 mod pieces;
 mod pipeline;
 mod record;
+mod reference;
 mod sample_slots;
 mod site;
 mod site_index;
@@ -44,11 +47,16 @@ pub use self::bulk_stream::{
     stream_vcf_reader_bulk_collapsing,
 };
 pub use self::collapse::collapse_hom_ref_blocks;
+pub use self::dosages::{
+    AlleleDosages, DOSAGE_UNITS, DosageCounts, DosageField, dosage_field, read_dosages,
+};
 pub use self::notes::IngestNotes;
 pub(crate) use self::record::ploidy_exception;
+pub use self::reference::ReferenceGenome;
 pub use self::source::{open_text, unusual_source};
 pub use self::spool::{SpooledCallsets, spool_vcf_or_bcf_path};
-pub(crate) use self::sv::{compute_linear_allele_flags, normalize_alt_bytes};
+pub(crate) use self::sv::compute_linear_allele_flags;
+pub use self::sv::{SymbolicSvInput, normalize_alt_bytes, symbolic_span};
 pub use held_capsules::HeldCapsules;
 
 use std::collections::BTreeMap;
@@ -103,6 +111,8 @@ pub struct VcfIngestOptions {
     pub storage_profile: StorageProfile,
     /// Counts what could not be stored as written; clones of the options share the counters.
     pub notes: Arc<IngestNotes>,
+    /// Genome to compare `REF` with and to align indels to, if given.
+    pub reference: Option<Arc<ReferenceGenome>>,
 }
 
 impl Default for VcfIngestOptions {
@@ -120,6 +130,7 @@ impl Default for VcfIngestOptions {
             strip_cohort_info: false,
             storage_profile: StorageProfile::ClinicalDual,
             notes: Arc::default(),
+            reference: None,
         }
     }
 }

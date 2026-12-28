@@ -309,6 +309,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         "contigs": meta.contigs.len(),
         "annotations": annotations,
         "coverage": crate::cmd_coverage::describe(&Coverage::open(&meta.coverage_dir())?),
+        "dosages": crate::dosage_import::describe(&engine, &meta)?,
         "stripe_stats": stripe_details,
     }))
 }

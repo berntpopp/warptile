@@ -13,8 +13,7 @@ use tracing::warn;
 use warptile_capsule::CallReads;
 use warptile_catalog::{WarptileEngine, allele_linear_locus};
 use warptile_core::{
-    AlleleUid, AlleleUidHashMap, ContigId, CoordSystemDigest, CoreError, GlobalSubjectId,
-    VariantClass, WindowId,
+    AlleleUid, AlleleUidHashMap, ContigId, CoreError, GlobalSubjectId, VariantClass, WindowId,
 };
 use warptile_io::ContigRegistry;
 
@@ -24,7 +23,6 @@ use super::window::CountedAllele;
 use super::{Selection, WindowInput};
 use crate::annotation_layer::{AnnotationLayer, LayerWindow};
 use crate::filter::{Filter, GenotypeCondition, MAX_CASES, Outcomes, SampleCount};
-use crate::store_open::coord_system_of;
 use crate::store_sites::RegionSites;
 
 /// Windows evaluated together, per worker thread.
@@ -95,22 +93,9 @@ impl Selection {
             return Ok(());
         }
         let mut work = Work::new(engine, &self.filter)?;
-        let others = if self.filter.uses_reads_of_others() {
-            let callsets = work.calls.capsules.callsets();
-            let current = work.calls.callsets.iter().map(|callset| callset.id);
-            let current = current.filter_map(|id| Some((id, callsets.get(&id)?)));
-            // Without `.warp` capsules, a stored version has only what the tiles have.
-            let have_lines = !engine.storage_profile().is_locus_only();
-            let coord_system = CoordSystemDigest::from_descriptor(coord_system_of(engine));
-            Some(OtherReads::open(
-                &self.lists,
-                coord_system,
-                current,
-                have_lines,
-            )?)
-        } else {
-            None
-        };
+        let others = self.filter.uses_reads_of_others();
+        let others = others.then(|| OtherReads::of_store(&self.lists, engine, &work.calls));
+        let others = others.transpose()?;
         let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
         for scope in scopes {
             let same_contig = |a: &WindowId, b: &WindowId| a.contig == b.contig;

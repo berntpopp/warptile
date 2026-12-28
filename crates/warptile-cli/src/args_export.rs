@@ -25,6 +25,10 @@ pub struct ExportArgs {
     /// cohort export).
     #[arg(long)]
     pub callset_id: Option<u64>,
+    /// Do not write an index beside a compressed `vcf` or a `bcf` file. By default there is one:
+    /// `.tbi` for `vcf` (`.csi` if a position is beyond 512 Mb) and `.csi` for `bcf`.
+    #[arg(long, default_value_t = false)]
+    pub no_index: bool,
     /// Write only the per-allele summary rows (`AC`, `AN`, ...) without genotype columns, for
     /// cohort `vcf` and `bcf`.
     #[arg(long, default_value_t = false, conflicts_with = "callset_id")]

@@ -31,7 +31,7 @@ const OTHER_CODE: u32 = (1 << CODE_BITS) - 1;
 
 /// What is open about a genotype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Question {
+pub struct Question {
     /// Number of the condition.
     pub test: u16,
     /// With [`MAX_CASES`] added for a genotype without the allele.
@@ -53,7 +53,7 @@ impl Question {
 }
 
 /// A current callset with its open genotypes.
-pub(super) struct Callset {
+pub struct Callset {
     pub id: CallsetId,
     pub subject: GlobalSubjectId,
     pub modality: ModalitySlot,
@@ -65,18 +65,18 @@ pub(super) struct Callset {
 }
 
 /// Genotypes whose reads matter, by callset.
-pub(super) struct OpenCalls<'a> {
+pub struct OpenCalls<'a> {
     engine: &'a WarptileEngine,
-    pub(super) capsules: CapsuleIndex<'a>,
+    pub capsules: CapsuleIndex<'a>,
     runtime: Handle,
-    pub(super) callsets: Vec<Callset>,
+    pub callsets: Vec<Callset>,
     /// Index of the current callset by stripe-local subject, [`u32::MAX`] without one.
     places: HashMap<(SubjectStripeId, ModalitySlot), Vec<u32>>,
     bytes: usize,
 }
 
 /// The allele of a row.
-pub(super) type OfRow<'u> = (u32, &'u AlleleUid);
+pub type OfRow<'u> = (u32, &'u AlleleUid);
 
 impl<'a> OpenCalls<'a> {
     pub fn new(engine: &'a WarptileEngine) -> Result<Self, CoreError> {
@@ -282,7 +282,7 @@ impl Callset {
     }
 }
 
-pub(super) fn overflow(context: &'static str) -> CoreError {
+pub fn overflow(context: &'static str) -> CoreError {
     CoreError::IntegerOverflow { context }
 }
 

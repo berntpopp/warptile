@@ -9,12 +9,16 @@ mod analytics_allele_test;
 mod analytics_batch;
 mod analytics_blocks;
 mod analytics_case_control;
+mod analytics_clans;
 mod analytics_close;
 mod analytics_columns;
+mod analytics_condition;
 mod analytics_covariates;
 mod analytics_dense;
 mod analytics_depth;
 mod analytics_depth_levels;
+mod analytics_dosages;
+mod analytics_elimination;
 mod analytics_firth;
 mod analytics_firth_near;
 mod analytics_folds;
@@ -24,13 +28,16 @@ mod analytics_group_members;
 mod analytics_group_reads;
 mod analytics_groups;
 mod analytics_gwas;
+mod analytics_heteroplasmy;
 mod analytics_kinship;
 mod analytics_kinship_tile;
+mod analytics_least;
 mod analytics_linalg;
 mod analytics_loco;
 mod analytics_loco_memory;
 mod analytics_loco_sites;
 mod analytics_matmul;
+mod analytics_model;
 mod analytics_null;
 mod analytics_orders;
 mod analytics_planes;
@@ -43,8 +50,12 @@ mod analytics_screen;
 mod analytics_sex;
 mod analytics_shared;
 mod analytics_singles;
+mod analytics_site_sums;
 mod analytics_sites;
+mod analytics_sparse;
 mod analytics_stats;
+mod analytics_trios;
+mod analytics_upd;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
@@ -94,6 +105,7 @@ mod facts_star;
 pub mod frame;
 mod genotype_scanner;
 mod hidden_slots;
+mod hmm;
 mod karyotype_block;
 mod karyotype_table;
 mod kept_facts;
@@ -120,6 +132,7 @@ mod query_eval;
 mod query_genotypes;
 mod query_overlay;
 mod query_own;
+mod query_people;
 mod query_phase;
 pub mod query_region;
 mod query_resolve;
@@ -158,13 +171,16 @@ mod window_summary_stripes;
 mod window_summary_wire;
 mod window_track;
 
-pub use analytics::{PrsCohortReport, PrsWeightEntry, RohParams, RohSegment, SubjectPrsScore};
+pub use analytics::{
+    PrsCohortReport, PrsWeightEntry, RohParams, RohRequest, RohSegment, SubjectPrsScore,
+};
 pub use analytics_case_control::{
     CaseControlCounts, CaseControlTest, FirthAccuracy, GroupCounts, TraitKind,
 };
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
+pub use analytics_dosages::{DosageSource, DosageSummary, DosageWindow};
 pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
 };
@@ -173,11 +189,15 @@ pub use analytics_group_members::AlleleTally;
 pub use analytics_group_reads::{KnownReads, KnownReadsByAllele, OpenSubjects};
 pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest, OpenGenotype};
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
+pub use analytics_heteroplasmy::PairFractions;
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_loco::{LocoOptions, LocoPrediction};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
+pub use analytics_model::GeneticModel;
 pub use analytics_relatives::{RelatedPair, RelativesReport};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
+pub use analytics_trios::{NewAllele, NewAlleles, Sources, Trio, TrioPlan};
+pub use analytics_upd::{TrioSites, UpdCalls, UpdCounts, UpdKind, UpdParams, UpdSegment};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
@@ -243,6 +263,7 @@ pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_B
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
 pub use query_carriers::{AlleleCarrier, CarriedAllele, CarriedCopies, CarrierRequest};
 pub use query_genotypes::{CohortColumns, GenotypeCell};
+pub use query_people::PersonCall;
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use shared_objects::{MAX_PART_BYTES, ObjectVersion, SharedObjects};

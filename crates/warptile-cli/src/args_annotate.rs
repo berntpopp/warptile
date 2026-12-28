@@ -8,17 +8,27 @@ use crate::args::{ConsequenceArg, StoreAccessArgs};
 
 /// Arguments for `warptile annotate`.
 #[derive(Debug, Args)]
-#[command(group(ArgGroup::new("import").args(["input", "refresh"]).multiple(true)))]
+#[command(group(ArgGroup::new("import").args(["input", "refresh", "vep"]).multiple(true)))]
+#[command(group(ArgGroup::new("annotator").args(["input", "vep"])))]
 pub struct AnnotateArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Import genes, effects and scores for all alleles from `VCF` files of VEP (`--vcf`, field
-    /// `CSQ`) or `SnpEff` (`ANN`), or from tables with the columns `CHROM POS REF ALT` and any of
+    /// Import genes, effects and scores for all alleles from the output of VEP (`--vcf`, `--json` or
+    /// `--tab --uploaded_allele`, or the directory of vep-rs with `--output_format parquet
+    /// --uploaded_allele`), from `VCF` files of `SnpEff` (`ANN`), or from tables with the columns `CHROM POS REF ALT` and any of
     /// `GENE GENE_ID IMPACT CONSEQUENCE LOF`. Plain or bgzipped. Genotypes in the files are ignored
     /// and those of the store are not rewritten.
     #[arg(long, num_args = 1.., value_name = "FILE", conflicts_with_all = ["allele", "contig", "consequence"])]
     pub input: Vec<PathBuf>,
+    /// Annotate all alleles of the store with VEP or vep-rs, without files in between. The options that
+    /// say how come last, after `--`: `--vep vep --fields CADD_PHRED -- --cache --offline --symbol`.
+    /// Those for input and output are added. Run it again after alleles were added to the store.
+    #[arg(long, value_name = "PROGRAM", conflicts_with_all = ["input", "refresh", "allele", "contig", "consequence"])]
+    pub vep: Option<PathBuf>,
+    /// Options for the program of `--vep`.
+    #[arg(last = true, requires = "vep", value_name = "VEP OPTIONS")]
+    pub vep_arguments: Vec<String>,
     /// Import the annotation `--name` again, with the options of the last import and from the same
     /// files. Do so after alleles were added to the store, and if a command says that an older version
     /// wrote the annotation. `--input` names the files if they are not where they were.
@@ -28,16 +38,18 @@ pub struct AnnotateArgs {
     #[arg(long, default_value = "default", requires = "import")]
     pub name: String,
     /// Numeric fields to keep, such as `gnomADe_AF,CADD_PHRED`: of `CSQ`, `INFO`, or the table.
-    /// Transcripts of a gene that disagree give the largest number.
-    #[arg(long, value_delimiter = ',', requires = "input")]
+    /// Transcripts of a gene that disagree give the largest number, or the smallest for scores that
+    /// fall with the damage, such as `SIFT` and `LOEUF`, and for `DISTANCE` the one nearest to zero.
+    /// `NAME:min`, `NAME:max` and `NAME:abs` choose.
+    #[arg(long, value_delimiter = ',', requires = "annotator")]
     pub fields: Vec<String>,
     /// Text fields to keep, such as `CLIN_SIG,HGVSp`: of `CSQ`, `INFO`, or the table. Lists are
     /// divided into their terms, and transcripts of a gene united. A `VCF` without `CSQ` and `ANN`,
     /// such as that of `ClinVar`, needs only these fields in `INFO`.
-    #[arg(long, value_delimiter = ',', requires = "input")]
+    #[arg(long, value_delimiter = ',', requires = "annotator")]
     pub text_fields: Vec<String>,
     /// Use only transcripts that have a value in this field, such as `MANE_SELECT` or `CANONICAL`.
-    #[arg(long, value_name = "FIELD", requires = "input")]
+    #[arg(long, value_name = "FIELD", requires = "annotator")]
     pub transcripts_with: Option<String>,
     /// Target 128-character hex `AlleleUid` (or omit and specify `--contig` + `--pos`).
     #[arg(long)]
@@ -56,7 +68,7 @@ pub struct AnnotateArgs {
         long,
         value_enum,
         value_delimiter = ',',
-        required_unless_present_any = ["input", "refresh"]
+        required_unless_present_any = ["input", "refresh", "vep"]
     )]
     pub consequence: Vec<ConsequenceArg>,
 }

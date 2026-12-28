@@ -80,6 +80,14 @@ pub enum Command {
     GeneTest(crate::args_analytics::GeneTestArgs),
     /// Find persons with two selected alleles in one gene on different copies (compound heterozygous).
     CompoundHet(crate::args_compound::CompoundHetArgs),
+    /// Find alleles that children have and their parents do not (de novo), for all trios at once.
+    DeNovo(crate::args_trios::DeNovoArgs),
+    /// Find runs of homozygosity of all persons.
+    Roh(crate::args_roh::RohArgs),
+    /// Find uniparental disomy: chromosomes or parts of them that a child has from one parent only.
+    Upd(crate::args_trios::UpdArgs),
+    /// Show the fractions of mitochondrial alleles in children beside those in their mothers.
+    Heteroplasmy(crate::args_trios::HeteroplasmyArgs),
 }
 
 /// Arguments for `warptile init`.
@@ -158,6 +166,12 @@ pub struct IngestArgs {
     /// rejected.
     #[arg(long)]
     pub coord_system: Option<String>,
+    /// Genome of the input as `FASTA`, plain or compressed with `bgzip`, with its `samtools faidx`
+    /// index. Indels in repeats are moved to the left and trimmed as by `bcftools norm -f`, so that
+    /// files of different callers agree, also for each `ALT` of a line with several. A `REF` that
+    /// differs from the genome is an error. Without this option alleles are only trimmed.
+    #[arg(long, value_name = "FASTA")]
+    pub reference: Option<PathBuf>,
     /// Text to tell this import from others in `warptile callsets`, such as `deepvariant-1.8`.
     #[arg(long, value_parser = crate::import_log::parse_label)]
     pub label: Option<String>,
@@ -193,6 +207,14 @@ pub struct IngestArgs {
     /// Like `--keep-current`, but the new callsets become current and the former ones are kept.
     #[arg(long, conflicts_with = "bulk_load")]
     pub make_current: bool,
+    /// Store imputed dosages too, for `warptile gwas` and `prs`: `FORMAT/DS`, or else `FORMAT/GP`.
+    ///
+    /// The input is read twice. A dosage is the expected number of copies, from 0 to that of the
+    /// alleles in `GT`; values that do not fit `GT` are an error. Missing genotypes stay missing.
+    /// Calls of `--modality snp-array` count only in the regions of `--resolution-pass`, so imputed
+    /// genomes need another one.
+    #[arg(long)]
+    pub dosages: bool,
 }
 
 /// Arguments for `warptile delete`.

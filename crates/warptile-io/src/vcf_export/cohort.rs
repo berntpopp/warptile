@@ -14,7 +14,7 @@ use warptile_core::{
 
 use super::CohortVariantSite;
 use super::cohort_encode::{encode_bcf, encode_text, header_text};
-use super::parallel_bgzf::ParallelBgzf;
+use super::output::{FileIndex, Output};
 use crate::contig::ContigRegistry;
 
 /// Allele code of an uncalled copy (`.`).
@@ -106,14 +106,9 @@ pub(super) struct Calls {
 /// Bytes and the number of records in them.
 pub(super) type EncodedRecords = (Vec<u8>, u64);
 
-pub(super) enum Sink<W: Write> {
-    Plain(W),
-    Bgzf(ParallelBgzf<W>),
-}
-
 /// Streaming cohort `VCF`/`BCF` writer; see the module documentation for genotype semantics.
 pub struct CohortVcfWriter<W: Write> {
-    pub(super) sink: Sink<W>,
+    sink: Output<W>,
     pub(super) layout: Layout,
     pub(super) records: u64,
 }
@@ -149,23 +144,19 @@ impl<W: Write> CohortVcfWriter<W> {
             .collect();
         let names = used.iter().map(|(_, name, _)| name.as_str());
         let header = header_text(names, &samples, options);
-        let mut sink = if options.format == CohortVcfFormat::Vcf {
-            Sink::Plain(writer)
-        } else {
-            Sink::Bgzf(ParallelBgzf::new(writer))
-        };
+        let mut sink = Output::new(writer, options.format);
         if options.format == CohortVcfFormat::Bcf {
             let len = u32::try_from(header.len().saturating_add(1)).map_err(|_| {
                 CoreError::IntegerOverflow {
                     context: "BCF header length (u32)",
                 }
             })?;
-            sink.write(b"BCF\x02\x02")?;
-            sink.write(&len.to_le_bytes())?;
-            sink.write(header.as_bytes())?;
-            sink.write(&[0])?;
+            sink.put(b"BCF\x02\x02")?;
+            sink.put(&len.to_le_bytes())?;
+            sink.put(header.as_bytes())?;
+            sink.put(&[0])?;
         } else {
-            sink.write(header.as_bytes())?;
+            sink.put(header.as_bytes())?;
         }
         Ok(Self {
             sink,
@@ -177,6 +168,14 @@ impl<W: Write> CohortVcfWriter<W> {
             },
             records: 0,
         })
+    }
+
+    /// Also makes an index of the records of `sites`, all that will be written. Plain text gets none.
+    #[must_use]
+    pub fn with_index(mut self, sites: &[CohortVariantSite]) -> Self {
+        let end = sites.iter().map(site_end).max();
+        self.sink.start_index(end.unwrap_or(0));
+        self
     }
 
     /// Writes consecutive sites with their genotype rows (`rows[i][column]` for `sites[i]`).
@@ -197,9 +196,25 @@ impl<W: Write> CohortVcfWriter<W> {
                 "cohort export: genotype rows do not match sites and samples".to_owned(),
             ));
         }
-        for (_, (bytes, n)) in self.layout.encode_sites(sites, rows)? {
-            self.sink.write(&bytes)?;
-            self.records = self.records.saturating_add(n);
+        for (first, records) in self.layout.encode_sites(sites, rows)? {
+            self.put(sites.get(first), &records)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the records of `site` and those that share its position and `REF`.
+    pub(super) fn put(
+        &mut self,
+        site: Option<&CohortVariantSite>,
+        (bytes, n): &EncodedRecords,
+    ) -> Result<(), CoreError> {
+        let from = self.sink.position();
+        self.sink.put(bytes)?;
+        self.records = self.records.saturating_add(*n);
+        if let Some(site) = site {
+            let (_, contig) = self.layout.contig_of(site)?;
+            let span = (site.pos_0based, site_end(site));
+            self.sink.index_records(contig, span, *n, from);
         }
         Ok(())
     }
@@ -214,8 +229,7 @@ impl<W: Write> CohortVcfWriter<W> {
             .layout
             .record(&[site], Counts::from(result), None, false)?;
         let bytes = self.layout.encode(&record)?;
-        self.records = self.records.saturating_add(1);
-        self.sink.write(&bytes)
+        self.put(Some(site), &(bytes, 1))
     }
 
     /// Flushes buffers (and the `BGZF` end marker) and returns the writer and the record count.
@@ -223,12 +237,22 @@ impl<W: Write> CohortVcfWriter<W> {
     /// # Errors
     /// Returns [`CoreError::Storage`] on write failure.
     pub fn finish(self) -> Result<(W, u64), CoreError> {
-        let mut inner = match self.sink {
-            Sink::Plain(w) => w,
-            Sink::Bgzf(w) => w.finish().map_err(|e| write_err(&e))?,
-        };
+        let (inner, records, _) = self.finish_with_index()?;
+        Ok((inner, records))
+    }
+
+    /// As [`Self::finish`], with the index that [`Self::with_index`] asked for. There is none if the
+    /// records are not sorted.
+    ///
+    /// # Errors
+    /// As [`Self::finish`].
+    pub fn finish_with_index(self) -> Result<(W, u64, Option<FileIndex>), CoreError> {
+        let contigs = self.layout.contigs.iter();
+        let (mut inner, index) = self
+            .sink
+            .finish(contigs.map(|(_, name, _)| name.as_str()))?;
         inner.flush().map_err(|e| write_err(&e))?;
-        Ok((inner, self.records))
+        Ok((inner, self.records, index))
     }
 }
 
@@ -238,6 +262,15 @@ impl Layout {
             .iter()
             .find(|(id, _, _)| *id == site.contig)
             .map_or(ContigPloidyKind::Autosome, |(_, _, kind)| *kind)
+    }
+
+    /// Index of the contig of `site` in the header, and its name.
+    fn contig_of(&self, site: &CohortVariantSite) -> Result<(usize, &str), CoreError> {
+        let mut contigs = self.contigs.iter().enumerate();
+        contigs
+            .find(|(_, (id, _, _))| *id == site.contig)
+            .map(|(i, (_, name, _))| (i, name.as_str()))
+            .ok_or_else(|| CoreError::NotFound(format!("contig {} in header", site.contig.0)))
     }
 
     pub(super) fn encode(&self, record: &Record<'_>) -> Result<Vec<u8>, CoreError> {
@@ -415,13 +448,7 @@ impl Layout {
         let first = *sites
             .first()
             .ok_or_else(|| CoreError::Codec("empty cohort record".to_owned()))?;
-        let (contig_index, contig) = self
-            .contigs
-            .iter()
-            .enumerate()
-            .find(|(_, (id, _, _))| *id == first.contig)
-            .map(|(i, (_, name, _))| (i, name.as_str()))
-            .ok_or_else(|| CoreError::NotFound(format!("contig {} in header", first.contig.0)))?;
+        let (contig_index, contig) = self.contig_of(first)?;
         let mut alts: Vec<&[u8]> = sites.iter().map(|s| s.alt_bases.as_slice()).collect();
         if star_alt {
             alts.push(b"*");
@@ -436,12 +463,6 @@ impl Layout {
                     .fold(0_u64, |n, _| n.saturating_add(1));
             }
         }
-        // Symbolic alleles span more than their REF base.
-        let end = (first.alt_bases.starts_with(b"<"))
-            .then(|| allele_linear_locus(&first.allele_uid))
-            .flatten()
-            .filter(|&(_, _, ref_len)| ref_len > 1)
-            .map(|(_, pos, ref_len)| pos.saturating_add(ref_len));
         Ok(Record {
             contig_index,
             contig,
@@ -451,11 +472,27 @@ impl Layout {
                 .find_map(|s| s.record_id.as_deref().filter(|id| !id.is_empty())),
             ref_bases: &first.ref_bases,
             alts,
-            end,
+            end: symbolic_end(first),
             counts,
             calls,
         })
     }
+}
+
+/// End of a symbolic allele that spans more than its `REF` base.
+fn symbolic_end(site: &CohortVariantSite) -> Option<u32> {
+    (site.alt_bases.starts_with(b"<"))
+        .then(|| allele_linear_locus(&site.allele_uid))
+        .flatten()
+        .filter(|&(_, _, ref_len)| ref_len > 1)
+        .map(|(_, pos, ref_len)| pos.saturating_add(ref_len))
+}
+
+/// Position after the last one that a record of `site` spans.
+fn site_end(site: &CohortVariantSite) -> u32 {
+    let ref_len = u32::try_from(site.ref_bases.len()).unwrap_or(u32::MAX);
+    let end = site.pos_0based.saturating_add(ref_len);
+    end.max(symbolic_end(site).unwrap_or(0))
 }
 
 /// Fills the calls of `codes`, which stop at `ends`, up to `width`.
@@ -504,17 +541,7 @@ fn joint_phase<'a>(
     Some((phased, first.or(star)))
 }
 
-impl<W: Write> Sink<W> {
-    pub(super) fn write(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
-        match self {
-            Self::Plain(w) => w.write_all(bytes),
-            Self::Bgzf(w) => w.write_all(bytes),
-        }
-        .map_err(|e| write_err(&e))
-    }
-}
-
-fn write_err(e: &std::io::Error) -> CoreError {
+pub(super) fn write_err(e: &std::io::Error) -> CoreError {
     CoreError::Storage(format!("write cohort export: {e}"))
 }
 

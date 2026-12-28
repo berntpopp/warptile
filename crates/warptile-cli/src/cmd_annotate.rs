@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufReader, Read as _};
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,11 +20,15 @@ use crate::annotation_layer::{
     write_layer,
 };
 use crate::annotation_numbers::NumberDraft;
-use crate::annotation_read::read_annotations;
+use crate::annotation_parquet::{open_annotations, parts_of};
+use crate::annotation_read::{NamedText, read_annotations};
+use crate::annotation_rules::NumberRule;
+use crate::annotation_run::VepCommand;
 use crate::annotation_source::{ImportPlan, file_entry, plan_refresh};
 use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
 use crate::cleanup::after_change;
+use crate::cmd_analytics::set as set_value;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, open_store_for_write, require_store};
@@ -44,7 +48,7 @@ pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, Core
 }
 
 async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
-    if args.refresh || !args.input.is_empty() {
+    if args.refresh || args.vep.is_some() || !args.input.is_empty() {
         return import(args).await;
     }
     let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
@@ -77,45 +81,41 @@ async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
 async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     let dir = meta.annotations_dir();
-    let plan = if args.refresh {
-        let layer = AnnotationLayer::require_any(&dir, &args.name)?;
-        plan_refresh(&dir, &args.name, &layer.header, &args.input, sha256_of)?
-    } else {
-        ImportPlan {
-            inputs: args.input.clone(),
-            fields: args.fields.clone(),
-            text_fields: args.text_fields.clone(),
-            transcripts_with: args.transcripts_with.clone(),
-            digests: Vec::new(),
-        }
-    };
+    let plan = plan(args, &dir)?;
     check_text_fields(&plan)?;
     let options = InputOptions {
         fields: &plan.fields,
+        rules: &plan.rules,
         text_fields: &plan.text_fields,
         transcript_flag: plan.transcripts_with.as_deref(),
     };
     let contigs = meta.contigs.clone();
+    let vep = args.vep.as_ref().map(|program| VepCommand {
+        program: program.clone(),
+        arguments: args.vep_arguments.clone(),
+    });
+    let running = vep
+        .as_ref()
+        .map(|vep| vep.start(&mut meta.region_sites()?, &contigs));
+    let running = running.transpose()?;
     let mut join = Join::new(
         meta.region_sites()?,
-        [plan.fields.len(), plan.text_fields.len()],
+        plan.rules.clone(),
+        plan.text_fields.len(),
     );
     let mut input = AnnotationInput::default();
-    let mut files = Vec::new();
-    for (nth, path) in plan.inputs.iter().enumerate() {
-        let (read, digest) = rayon::join(
-            || read_annotations(path, &contigs, options, &mut input, |input| join.add(input)),
-            || sha256_of(path),
-        );
-        let (format, digest) = (read?, digest?);
-        if plan.digests.get(nth).is_some_and(|known| *known != digest) {
-            return Err(CoreError::Storage(format!(
-                "{} changed while it was read",
-                path.display()
-            )));
+    let mut read = |file: NamedText<'_>| {
+        let take = |input: &mut AnnotationInput| join.add(input);
+        read_annotations(file, &contigs, options, &mut input, take)
+    };
+    if let Some(mut running) = running {
+        let output = running.output();
+        match read((running.name(), output)) {
+            Ok(_) => running.finish()?,
+            Err(error) => return Err(running.explain(error)),
         }
-        files.push(file_entry(path, &digest, format));
     }
+    let files = read_files(&plan, options, read)?;
     let (mut windows, totals) = join.finish()?;
     if totals.annotated == 0 {
         return Err(CoreError::NotFound(format!(
@@ -132,20 +132,25 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         );
     }
     input.versions.dedup();
-    let origin = json!({
+    let mut origin = json!({
         "warptile": env!("CARGO_PKG_VERSION"),
         "files": files,
         "annotator": input.versions,
         "transcripts_with": plan.transcripts_with,
         "alleles_in_store": totals.sites,
     });
+    if let Some(vep) = &vep {
+        set_value(&mut origin, "vep", vep.describe());
+    }
     let header = LayerHeader {
         origin: origin.clone(),
         genes: input.genes.values,
         effects: input.effects.values,
         fields: plan.fields,
         text_fields: share_texts(&plan.text_fields, &mut windows),
+        rules: plan.rules,
         has_united_numbers: false,
+        ignores_rules: false,
     };
     let bytes = write_layer(&dir, &args.name, &header, &windows)?;
     Ok(json!({
@@ -164,6 +169,48 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     }))
 }
 
+/// What to import according to the arguments, or according to the layer to refresh.
+fn plan(args: &AnnotateArgs, dir: &Path) -> Result<ImportPlan, CoreError> {
+    if args.refresh {
+        let layer = AnnotationLayer::require_any(dir, &args.name)?;
+        return plan_refresh(dir, &args.name, &layer.header, &args.input, sha256_of);
+    }
+    let names = args.fields.iter().map(|f| NumberRule::split(f));
+    let rules = names.clone().map(|(_, rule)| rule);
+    Ok(ImportPlan {
+        inputs: args.input.clone(),
+        fields: names.map(|(name, _)| name.to_owned()).collect(),
+        rules: rules.collect(),
+        text_fields: args.text_fields.clone(),
+        transcripts_with: args.transcripts_with.clone(),
+        digests: Vec::new(),
+    })
+}
+
+/// Reads the files of `plan` and returns their entries for the origin of the layer.
+fn read_files(
+    plan: &ImportPlan,
+    options: InputOptions,
+    mut read: impl FnMut(NamedText<'_>) -> Result<&'static str, CoreError> + Send,
+) -> Result<Vec<Value>, CoreError> {
+    let mut files = Vec::new();
+    for (nth, path) in plan.inputs.iter().enumerate() {
+        let (format, digest) = rayon::join(
+            || read((path, open_annotations(path, options)?)),
+            || sha256_of(path),
+        );
+        let (format, digest) = (format?, digest?);
+        if plan.digests.get(nth).is_some_and(|known| *known != digest) {
+            return Err(CoreError::Storage(format!(
+                "{} changed while it was read",
+                path.display()
+            )));
+        }
+        files.push(file_entry(path, &digest, format));
+    }
+    Ok(files)
+}
+
 /// Refuses names that would stand for two columns.
 fn check_text_fields(plan: &ImportPlan) -> Result<(), CoreError> {
     let mut seen: BTreeSet<&String> = plan.fields.iter().collect();
@@ -175,23 +222,25 @@ fn check_text_fields(plan: &ImportPlan) -> Result<(), CoreError> {
     })
 }
 
-/// SHA-256 of a file in hexadecimal form. Large imports wait for it, and without instructions of the
+/// SHA-256 of a file, or of all in the directory of vep-rs one after another, in hexadecimal form. Large imports wait for it, and without instructions of the
 /// processor for SHA `aws-lc` takes half the time of `sha2`.
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] on I/O errors.
 pub fn sha256_of(path: &Path) -> Result<String, CoreError> {
     use std::fmt::Write as _;
-    let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
-    let mut reader = BufReader::new(File::open(path).map_err(io_err)?);
     let mut hash = Context::new(&SHA256);
     let mut buffer = vec![0_u8; 1 << 20];
-    loop {
-        let len = reader.read(&mut buffer).map_err(io_err)?;
-        if len == 0 {
-            break;
+    for path in parts_of(path)? {
+        let io_err = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
+        let mut file = File::open(&path).map_err(io_err)?;
+        loop {
+            let len = file.read(&mut buffer).map_err(io_err)?;
+            if len == 0 {
+                break;
+            }
+            hash.update(buffer.get(..len).unwrap_or_default());
         }
-        hash.update(buffer.get(..len).unwrap_or_default());
     }
     Ok(hash
         .finish()
@@ -214,8 +263,10 @@ struct Join<'a> {
     /// Windows with sites, ascending.
     known: Vec<WindowId>,
     total_sites: usize,
-    /// Number of numeric and of text fields.
-    n_fields: [usize; 2],
+    /// Per numeric field, which number counts.
+    rules: Vec<NumberRule>,
+    /// Number of text fields.
+    n_texts: usize,
     /// Windows with annotated sites.
     windows: BTreeMap<WindowId, (LayerWindow, Drafts)>,
 }
@@ -227,12 +278,13 @@ struct Drafts {
 }
 
 impl<'a> Join<'a> {
-    fn new(sites: RegionSites<'a>, n_fields: [usize; 2]) -> Self {
+    fn new(sites: RegionSites<'a>, rules: Vec<NumberRule>, n_texts: usize) -> Self {
         Self {
             known: sites.all_windows(),
             total_sites: sites.count(),
             sites,
-            n_fields,
+            rules,
+            n_texts,
             windows: BTreeMap::new(),
         }
     }
@@ -260,8 +312,8 @@ impl<'a> Join<'a> {
                     let found = alleles
                         .iter()
                         .filter_map(|a| {
-                            let key =
-                                (a.pos_0based, a.ref_bases.as_slice(), a.alt_bases.as_slice());
+                            let (reference, alt) = (&a.ref_bases, &a.alt_bases);
+                            let key = (a.pos_0based, &reference[..], &alt[..], a.span);
                             Some((find_site(&labels, key)?, a))
                         })
                         .collect();
@@ -274,7 +326,6 @@ impl<'a> Join<'a> {
                     continue;
                 }
                 let count = sites.count();
-                let [n_numbers, n_texts] = self.n_fields;
                 let (window, drafts) = self.windows.entry(id).or_insert_with(|| {
                     let window = LayerWindow {
                         sites,
@@ -282,11 +333,10 @@ impl<'a> Join<'a> {
                         numbers: Vec::new(),
                         text: WindowText::default(),
                     };
-                    let numbers = std::iter::repeat_with(NumberDraft::default);
                     let texts = std::iter::repeat_with(TextDraft::default);
                     let drafts = Drafts {
-                        numbers: numbers.take(n_numbers).collect(),
-                        texts: texts.take(n_texts).collect(),
+                        numbers: self.rules.iter().map(|r| NumberDraft::new(*r)).collect(),
+                        texts: texts.take(self.n_texts).collect(),
                     };
                     (window, drafts)
                 });

@@ -4,10 +4,12 @@ use std::io::{BufRead, Read as _};
 use std::path::Path;
 
 use rayon::prelude::*;
+use tracing::warn;
 use warptile_core::CoreError;
-use warptile_io::{ContigRegistry, open_text};
+use warptile_io::ContigRegistry;
 
-use crate::annotation_input::{AnnotationInput, InputOptions, Source};
+use crate::annotation_formats::Source;
+use crate::annotation_input::{AnnotationInput, InputOptions};
 use crate::annotation_terms::Definitions;
 
 /// Bytes of text that a thread parses at a time, and a line more.
@@ -18,7 +20,12 @@ struct Lines<'a> {
     path: &'a Path,
     reader: Box<dyn BufRead + Send>,
     number: u64,
+    /// The first line of a file without column names, which is still to be parsed.
+    pending: Vec<u8>,
 }
+
+/// A text and what it is called in messages.
+pub type NamedText<'a> = (&'a Path, Box<dyn BufRead + Send>);
 
 /// What a block says, and its number of lines.
 type Parsed = Result<(AnnotationInput, u64), (u64, String)>;
@@ -52,7 +59,11 @@ impl Lines<'_> {
             if !text.starts_with("##") {
                 let source = Source::new(text, &definitions, options);
                 let source = source.map_err(|e| mistake(self.path, self.number, 1, &e))?;
-                self.number = self.number.saturating_add(1);
+                if matches!(source, Source::VepJson(_)) {
+                    self.pending = std::mem::take(&mut line).into_bytes();
+                } else {
+                    self.number = self.number.saturating_add(1);
+                }
                 return Ok(Some(source));
             }
             definitions.read(text, versions);
@@ -64,7 +75,7 @@ impl Lines<'_> {
     fn blocks(&mut self) -> Result<Vec<Vec<u8>>, CoreError> {
         let mut out = Vec::new();
         for _ in 0..rayon::current_num_threads() {
-            let mut block = Vec::new();
+            let mut block = std::mem::take(&mut self.pending);
             let mut start = self.reader.by_ref().take(BLOCK_BYTES);
             let read = start.read_to_end(&mut block);
             let read = read.and_then(|_| self.reader.read_until(b'\n', &mut block));
@@ -92,7 +103,7 @@ fn parse(block: &[u8], source: &Source, contigs: &ContigRegistry, n_fields: usiz
     Ok((out, number))
 }
 
-/// Adds the content of `path` to `input` and returns its format: `CSQ`, `vep`, `ANN`, `INFO` or `table`.
+/// Adds the content of `reader`, which is called `path` in messages, to `input` and returns its format, [`Source::format`].
 /// Calls `take`, which empties [`AnnotationInput::windows`], after every few blocks. The result does
 /// not depend on the number of threads.
 ///
@@ -100,7 +111,7 @@ fn parse(block: &[u8], source: &Source, contigs: &ContigRegistry, n_fields: usiz
 /// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] on input without
 /// annotation, on a requested field that it lacks, and on malformed lines.
 pub fn read_annotations(
-    path: &Path,
+    (path, reader): NamedText,
     contigs: &ContigRegistry,
     options: InputOptions,
     input: &mut AnnotationInput,
@@ -108,8 +119,9 @@ pub fn read_annotations(
 ) -> Result<&'static str, CoreError> {
     let mut lines = Lines {
         path,
-        reader: open_text(path)?,
+        reader,
         number: 0,
+        pending: Vec::new(),
     };
     let source = lines.header(options, &mut input.versions)?;
     let source = source.ok_or_else(|| CoreError::Codec(format!("{} is empty", path.display())))?;
@@ -137,6 +149,12 @@ pub fn read_annotations(
         parsed = now;
         blocks = next?;
     }
+    if let Source::VepJson(json) = &source
+        && let missing = json.missing()
+        && !missing.is_empty()
+    {
+        warn!("{} has no value of {}", path.display(), missing.join(", "));
+    }
     Ok(source.format())
 }
 
@@ -146,6 +164,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    use crate::annotation_rules::NumberRule;
 
     /// All that is read from `path` with some threads, as text.
     fn read(path: &Path, threads: usize) -> Result<String, String> {
@@ -154,13 +173,15 @@ mod tests {
         let fields = ["AF".to_owned()];
         let options = InputOptions {
             fields: &fields,
+            rules: &[NumberRule::Largest],
             text_fields: &[],
             transcript_flag: None,
         };
         pool.build().unwrap().install(|| {
             let mut input = AnnotationInput::default();
             let mut taken = std::collections::BTreeMap::new();
-            let result = read_annotations(path, &contigs, options, &mut input, |input| {
+            let file = (path, warptile_io::open_text(path).unwrap());
+            let result = read_annotations(file, &contigs, options, &mut input, |input| {
                 for (window, mut alleles) in std::mem::take(&mut input.windows) {
                     let known: &mut Vec<_> = taken.entry(window).or_default();
                     known.append(&mut alleles);

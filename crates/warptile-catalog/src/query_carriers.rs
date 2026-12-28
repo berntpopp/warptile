@@ -159,6 +159,14 @@ impl<'a> Watched<'a> {
     }
 }
 
+/// Parents at one position whose genotype has an `ALT` allele other than `*`.
+#[derive(Default)]
+struct ParentQuality {
+    with_alt: BTreeSet<LocalSubjectId>,
+    /// Those of them with a quality that is too low.
+    poor: BTreeSet<LocalSubjectId>,
+}
+
 struct Persons<'a> {
     wanted: Option<&'a BTreeSet<GlobalSubjectId>>,
     watched: Watched<'a>,
@@ -176,7 +184,7 @@ impl Persons<'_> {
     ) -> Result<(), CoreError> {
         let mut indices: Vec<u32> = Vec::new();
         let mut here: Vec<(u32, AlleleUid)> = Vec::new();
-        let mut poor: BTreeSet<LocalSubjectId> = BTreeSet::new();
+        let mut quality = ParentQuality::default();
         let mut at = None;
         for (&(pos, uid), out) in alleles.iter().zip(out) {
             if at != Some(pos) {
@@ -189,26 +197,27 @@ impl Persons<'_> {
                 indices.clear();
                 indices.extend(here.iter().map(|(index, _)| *index));
                 scan.seek(pos, &indices)?;
-                self.find_poor(scan, &here, &mut poor);
+                self.find_poor(scan, &here, &mut quality);
             }
             let target = here.iter().find(|(_, known)| *known == uid);
             let target = target.map(|(index, _)| *index);
             scan.load_dose(target, &uid);
             scan.load_order(target, &uid);
             self.add_carriers(scan, uid, &|person| copies(pos, person), out);
-            self.add_uncertain(scan, &poor, &|person| copies(pos, person), out);
+            self.add_uncertain(scan, &quality, &|person| copies(pos, person), out);
         }
         Ok(())
     }
 
-    /// The parents with a poor genotype that has any `ALT` allele of the position.
+    /// Reads the quality of the parents with any `ALT` allele of the position.
     fn find_poor(
         &self,
         scan: &StripeScan<'_>,
         here: &[(u32, AlleleUid)],
-        poor: &mut BTreeSet<LocalSubjectId>,
+        quality: &mut ParentQuality,
     ) {
-        poor.clear();
+        quality.poor.clear();
+        quality.with_alt.clear();
         if self.min_gq == 0 || self.watched.all.is_empty() {
             return;
         }
@@ -217,8 +226,11 @@ impl Persons<'_> {
         for uid in here.iter().map(|(_, uid)| uid).chain(hot) {
             scan.stripe_locus(Some(*uid))
                 .for_each_call(&scan.state, |_, local, gq, _| {
-                    if self.is_poor(gq) && self.watched.bits.contains(local.0) {
-                        poor.insert(local);
+                    if self.watched.bits.contains(local.0) {
+                        quality.with_alt.insert(local);
+                        if self.is_poor(gq) {
+                            quality.poor.insert(local);
+                        }
                     }
                 });
         }
@@ -280,33 +292,56 @@ impl Persons<'_> {
     fn add_uncertain(
         &self,
         scan: &StripeScan<'_>,
-        poor: &BTreeSet<LocalSubjectId>,
+        quality: &ParentQuality,
         copies: &impl Fn(GlobalSubjectId) -> u8,
         out: &mut CarriedAllele,
     ) {
         let state = &scan.state;
-        if poor.is_empty() && self.watched.bits.and_popcnt(&state.dip) == count(self.watched.all) {
+        let has_star = self.min_gq > 0 && scan.evidence.iter().any(|evidence| evidence.has_star);
+        // Tiles keep the quality of `*` as that of the reference.
+        let is_poor_star = |local: LocalSubjectId| {
+            let claimed = state.claimed.iter().zip(&scan.evidence);
+            let mut claimed = claimed.filter(|(claimed, _)| claimed.contains(local.0));
+            let evidence = claimed.next().map(|(_, evidence)| evidence);
+            !quality.with_alt.contains(&local)
+                && evidence.is_some_and(|e| {
+                    (e.star_het.contains(local.0) || e.star_hom.contains(local.0))
+                        && !e.ref_pass.contains(local.0)
+                })
+        };
+        if quality.poor.is_empty()
+            && !has_star
+            && self.watched.bits.and_popcnt(&state.dip) == count(self.watched.all)
+        {
             return;
         }
         for &parent in self.watched.all {
             let local = parent.local_id().0;
-            let is_poor = poor.contains(&parent.local_id());
-            let is_known = !is_poor
-                && match state.ploidy_of(local) {
-                    0 => copies(parent) == 0,
-                    1 => scan.phase.as_ref().is_some_and(|phase| {
-                        match phase.cell(local, 1, false).one_copy() {
-                            OneCopy::Haploid => true,
-                            OneCopy::Half => false,
-                            OneCopy::Unknown => copies(parent) == 1,
-                        }
-                    }),
-                    _ => true,
-                };
+            let is_poor = quality.poor.contains(&parent.local_id())
+                || (has_star && is_poor_star(parent.local_id()));
+            let is_known = !is_poor && has_whole_genotype(scan, local, copies(parent));
             if !is_known {
                 out.uncertain.push(parent);
             }
         }
+    }
+}
+
+/// Whether it is known of every copy of the locus which allele it has. `expected` is the number of
+/// copies that the person has.
+pub(crate) fn has_whole_genotype(scan: &StripeScan<'_>, local: u16, expected: u8) -> bool {
+    match scan.state.ploidy_of(local) {
+        0 => expected == 0,
+        1 => {
+            scan.phase
+                .as_ref()
+                .is_some_and(|phase| match phase.cell(local, 1, false).one_copy() {
+                    OneCopy::Haploid => true,
+                    OneCopy::Half => false,
+                    OneCopy::Unknown => expected == 1,
+                })
+        }
+        _ => true,
     }
 }
 
@@ -315,7 +350,7 @@ fn count<T>(list: &[T]) -> u64 {
 }
 
 /// `expected` is the number of copies of the locus that the person has.
-fn carried_copies(cell: GenotypeCell, expected: u8) -> CarriedCopies {
+pub(crate) fn carried_copies(cell: GenotypeCell, expected: u8) -> CarriedCopies {
     let is_whole = cell.ploidy >= 2 || cell.phase.one_copy() == OneCopy::Haploid;
     match (cell.dosage >= cell.ploidy, expected) {
         (true, 1) => CarriedCopies::Only,

@@ -149,7 +149,7 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | Subcommand | Purpose |
 | --- | --- |
 | `init` | Bootstrap a local Warptile MVCC store directory and `0600` `keyring.wkey`; an existing store keeps its profile and epoch |
-| `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags); `--samples map.tsv` assigns subjects and sex per sample; all ids are checked before anything is stored |
+| `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags); `--samples map.tsv` assigns subjects and sex per sample; `--reference genome.fa` checks `REF` and left-aligns indels like `bcftools norm -f`, so that files of different callers have the same alleles (use it for all files of a store, and for `replace`); all ids are checked before anything is stored |
 | `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer`; the input must have exactly one sample. For more samples see [versions](#several-callsets-of-a-person---keep-current-callsets---use) |
 | `delete` | Retract the current callset, or erase one that is stored beside it (`--callset-id`), or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
 | `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, `consequence`-filtered alleles, or a region `summary` (`--min-gq` as in `an`) |
@@ -158,7 +158,7 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | `export` | Export a single callset (`vcf`, `bcf`, `arrow-json`) or the cohort (`vcf`, `bcf`, `arrow-json`, PLINK 2 `pgen`, VCF Zarr `vcz`) |
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes; `--force` also restores the speed of region summaries after a `delete` or `replace` |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
-| `prs` | Polygenic scores: per subject and trait, the sum of weight times dosage (`--weights`) |
+| `prs` | Polygenic scores: per subject and trait, the sum of weight times copies or imputed dosage (`--weights`) |
 | `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
 | `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
 | `fields` | Show what filters can refer to in this store: fields, values, groups, technologies, region sets |
@@ -167,6 +167,10 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | `regions` | Add, remove or list named sets of regions from `BED` files, for `in_bed(NAME)` in filters |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `compound-het` | Finds persons with two selected alleles of a gene on different copies of the chromosome. Class `trans` is proven by genotype, parents or phase; `possible` means assumed compound heterozygous: two heterozygous alleles without proof. [Definitions](docs/spec/compound-het.md) |
+| `de-novo` | Finds alleles that children have and their parents do not, for all trios of a pedigree in one pass. The class tells whether a parent has reads of the allele (`possible_mosaic`). [Definitions](docs/spec/de-novo.md) |
+| `roh` | Finds runs of homozygosity of all persons in one pass (`--out`), with their total length for each person (`--totals`). [Method](docs/spec/roh.md) |
+| `upd` | Finds uniparental disomy in trios: isodisomy and heterodisomy with the sites that only one parent explains. [Method](docs/spec/upd.md) |
+| `heteroplasmy` | Shows the fraction of each mitochondrial allele in children beside that in their mothers. [Definitions](docs/spec/heteroplasmy.md) |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
@@ -211,8 +215,7 @@ warptile bench --stripes 15259 --modalities 4
   detected. `hg38` is stored as `GRCh38`, and `hg19` and `b37` as `GRCh37`; the `chrM` of UCSC
   `hg19` differs from the others. `GRCh38`, `GRCh37` and `T2T-CHM13` set the pseudoautosomal regions
   of `chrX` and `chrY`; other names have none.
-- A modality has one assay scope for all its callsets. `--assay-scope` is refused when active
-  callsets of that modality use a different scope or none.
+- A modality has one assay scope; `--assay-scope` is refused if its active callsets have another or none.
 - Capsules default to `--mode quantized` in a `biobank-dual` store and to `lossless` otherwise.
 - Cohort `vcf`/`bcf` contain one column per active germline sample with `GT` (and `GQ` of carriers).
   `--sites-only` writes only the counts. `--regions chr:start-end[,...]` (1-based, inclusive,
@@ -228,7 +231,8 @@ warptile bench --stripes 15259 --modalities 4
 - Uncalled genotypes are missing in every format. A half-call such as `./1` keeps its called allele
   in `vcf`, `bcf` and `vcz`; a `pgen` hardcall cannot express it and is written as missing.
 - Output files are replaced only after the export succeeded. `--output -` streams `vcf`, `bcf` and
-  `arrow-json` to standard output and prints the JSON status to standard error.
+  `arrow-json` to standard output, and the JSON status goes to standard error. A `.vcf.gz` file gets a
+  `.tbi` index (`.csi` for positions beyond 512 Mb) and a `bcf` file a `.csi`, unless `--no-index`.
 
 ### Several callsets of a person (`--keep-current`, `callsets --use`)
 
@@ -258,7 +262,7 @@ warptile delete --store "$STORE" --callset-id 1                 # erases the ver
 - `--set-aside ID` leaves a technology of a person without a current callset. After `delete` of the
   current one, no other becomes current by itself.
 - `--compare` counts alleles that only one callset has, that both have with different genotypes, and
-  equal ones, for SNVs and indels. Alleles are trimmed but not left-aligned, and phase is ignored.
+  equal ones, for SNVs and indels. Indels are left-aligned only with `--reference`. Phase is ignored.
 - With these options capsules default to `--mode lossless`. A quantized callset can become current,
   but with rounded `GQ` and `DP`; somatic and mitochondrial ones cannot, as they lack fractions.
 - Sites without a carrier are listed if a file of a current callset has them. If more than 64 files
@@ -267,11 +271,13 @@ warptile delete --store "$STORE" --callset-id 1                 # erases the ver
   alleles that only callsets which are not current have.
 - Older releases refuse to open a store with kept callsets. They can again once none is left.
 
-### Polygenic scores (`prs`)
+### Imputed dosages (`ingest --dosages`) and scores (`prs`)
 
-The dosage of an allele is its number of called copies. A male with a haploid call on `chrX` outside
-the pseudoautosomal regions therefore has dosage 0 or 1. `plink2 --score` counts such a call as 0 or
-2 by default, so `chrX` contributions of males are half of those from `plink2`.
+`ingest --dosages` also stores `FORMAT/DS`, or else `GP`, for `gwas` and `prs`, which then use dosages in place of
+whole copies (`--hard-calls`: not) and `gwas` adds `ALT_FREQ` and `R2`. Missing genotypes stay missing. Other
+commands, `--where` and step 1 of `--loco` use whole copies. An allele without any copy in `GT` is not analysed.
+Results equal those of `plink2` with `--vcf FILE dosage=DS` ([format](docs/spec/wdos-layer-v1.md)). A male with
+a haploid call on `chrX` has dosage 0 to 1, as with `--xchr-model 1`; by default, `plink2` doubles it.
 
 ### Stores of older releases
 
@@ -288,13 +294,11 @@ differ from those of a new store in four ways:
 - **Several records at one position.** `AN` of each allele rests on the most complete call of a sample at
   the position, not on the record of that allele. Only a new store corrects this.
 - **Policy.** The store keeps its saved policy, which leaves hom-ref genotypes with `GQ` below 20 out of
-  `AN`. `query` and `an` count them with `--min-gq 0`. `prs` and `gwas` always use the saved policy, so
-  they need a new store. The policy also applies to data
-  added later, and stores its hom-ref genotypes with `DP=0` as not called.
+  `AN`, and stores those added later with `DP=0` as not called. `query` and `an` count them with
+  `--min-gq 0`. `prs` and `gwas` always use the saved policy, so they need a new store.
 
-Commands that report `AN` or hom-ref genotypes, and commands that add data, warn about this. Their
-JSON status has the `policy` used and `ingest_rules_version`, the lowest version among the active
-callsets (`0` for older releases).
+Commands that report `AN` or hom-ref genotypes, or add data, warn about this. Their JSON status has the
+`policy` used and `ingest_rules_version`, the lowest one of the active callsets (`0`: older releases).
 
 ### What `--bulk-load` does not keep
 
@@ -327,23 +331,23 @@ In every profile it leaves out `INFO`, and of plain hom-ref calls `DP` and the e
 ### Annotation (`annotate --input`)
 
 ```bash
-warptile export --store "$STORE" --format vcf --sites-only --output sites.vcf.gz   # give this to VEP or SnpEff
-warptile annotate --store "$STORE" --input sites.vep.vcf.gz --fields gnomADe_AF,CADD_PHRED
+warptile annotate --store "$STORE" --vep vep --fields gnomADe_AF -- --cache --offline --af_gnomade   # runs VEP
+warptile annotate --store "$STORE" --input sites.vep.vcf.gz --fields gnomADe_AF,CADD_PHRED         # reads its output
 warptile query --store "$STORE" --mode summary --contig chr1 --annotation default --out chr1.tsv
 ```
 
-- [vep-rs](https://github.com/natera-open-source/vep-rs) works like Ensembl VEP: run either with `--vcf`.
-  The other output formats do not state `REF` and `ALT` and are refused. Files can be compressed with
-  `gzip` or `bgzip`. Imports of the test output of vep-rs equal its `JSON` in effects, impact and LOFTEE
-  confidence for all alleles compared.
+- `--vep PROGRAM -- OPTIONS` runs Ensembl VEP or [vep-rs](https://github.com/natera-open-source/vep-rs) on all alleles of the
+  store. For files, `export --format vcf --sites-only` writes the alleles; run VEP with `--vcf`, `--json` or, with
+  `--uploaded_allele`, `--tab` or the Parquet of vep-rs, and with `--allele_number` for records with several alleles. All give
+  the same annotation in the tests. Use `--vcf` for `INFO` and frequencies of known variants, which `JSON` has elsewhere.
 - Reads VEP `CSQ`, the field `vep` of gnomAD, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
 - Effects and numbers are kept per allele and gene, so a loss-of-function effect or score in one gene never
   counts for its neighbour. If genes differ, tables separate their numbers by `;` in the order of `GENE`.
   `--transcripts-with MANE_SELECT` leaves out other transcripts.
 - `annotate --refresh` repeats the last import of `--name` from the same files, which are checked by SHA-256.
-  Use it after adding samples, and for numbers of older versions, which are the largest of all genes:
-  commands that read them show the command to run.
+  Use it after adding samples, and if a command says that an older version wrote the annotation.
+- If transcripts disagree, the highest number counts, but the lowest for `SIFT`, `LOEUF` and the like. `--fields X:min` chooses.
 - A missing number stays `NA` and is never zero. Alleles that the input lacks are reported and shown as
   `NA`. `inspect` lists the annotations with the digest of each input and the annotator's versions.
 - `--text-fields CLIN_SIG,HGVSp` keeps text, per allele and gene. Lists such as
@@ -359,11 +363,12 @@ warptile query --store "$STORE" --where 'impact >= MODERATE and rare(gnomADe_AF,
 warptile query --store "$STORE" --where 'any("CHILD", het) and none(parents, carrier and gq >= 20)' \
   --group 'parents=family == 7 and role == parent' --out new.tsv
 warptile compound-het --store "$STORE" --where 'impact >= HIGH' --pedigree family.ped --out persons.tsv
+warptile de-novo --store "$STORE" --where 'rare(gnomADe_AF, 0.0001)' --pedigree family.ped --out new.tsv
 warptile export --store "$STORE" --format vcf --where 'gene == PKD1 and af < 0.01' --output pkd1.vcf.gz
 warptile gene-test --store "$STORE" --traits status --case-control --where 'lof == HC or CADD_PHRED >= 25' --out genes.tsv
 ```
 
-- One language for `query`, `export`, `gwas`, `gene-test` and `compound-het`: fields of the allele (`pos`,
+- One language for `query`, `export`, `gwas`, `gene-test`, `compound-het` and `de-novo`: fields of the allele (`pos`,
   `type`, `af`, `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
   `annotate`), and genotypes of a person or group (`any`, `all`, `none`, `count`, `frac` of `carrier`, `het`,
   `hom`, `called`, `gq >= 20`, `depth >= 20`) and `af`, `hwe` and `callrate` of a group. `in_bed(NAME)` or `in_bed(@FILE)` keeps regions.
@@ -402,12 +407,14 @@ warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates covariates.t
   predictors over these limits, its statistics are `NA`. Covariates need no rescaling.
 - Without `--case-control` every trait is treated as quantitative, including one with only two values.
   Sex is not added on `chrX`.
-- A covariate column of text, such as a batch, is a category, as in `plink2`: every value but the most
-  frequent one gets an indicator, named like `batch=b2`. `--categorical` does the same for numbers.
-  A column that mixes numbers and text is an error.
+- A covariate column of text is a category, as in `plink2`: every value but the most frequent one gets an indicator,
+  named like `batch=b2`. `--categorical` does the same for numbers. A mix of numbers and text is an error.
+- `--model dominant`, `recessive` or `hetonly` tests for at least one copy, two copies, or one copy and another allele,
+  as `plink2 --glm` does. On chrX, which PLINK 2 then skips, the single copy of a man counts like two.
+- `--condition chr1:55039974:G:T,...` makes alleles covariates, as `plink2 --condition-list` does: an allele that is only
+  linked with them loses its effect. People without a genotype of one of them are left out.
 
-With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as in PLINK files) and
-the model is a logistic regression:
+With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as in PLINK files). The model is logistic:
 
 - Every allele gets a score test (`TEST` = `SCORE`; `BETA` is then a one-step estimate). If its p-value is
   below 0.05, or there are fewer than 10 cases or controls per predictor, Firth's penalised regression replaces
@@ -418,9 +425,8 @@ the model is a logistic regression:
   exact, unless `--fast-firth` saves up to a quarter of the time for alleles with few carriers (`Z` 9.03 for 9.00 at worst).
 - `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
   penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
-- For cases and controls the table has the subjects with and without a genotype, `AC` and `AN`. `P_MISSING`
-  is Fisher's exact test of missing genotypes against the trait. With a small value, the groups were not
-  sequenced equally well at the site, so its association can be an artefact.
+- For cases and controls the table has the subjects with and without a genotype, `AC` and `AN`. A small `P_MISSING`
+  (Fisher's exact test) means that they were not sequenced equally well, so an association can be an artefact.
 - Relatives need a correction, see [Relatives](#relatives-relatedness).
 
 `--min-gq 20` (or `30`) treats homozygous-reference calls of lower quality as missing. Consider it for gVCF
@@ -468,8 +474,7 @@ in proportion to their kinship. The status has its share of the variance (`polyg
   regression as without relatives. The model is known to underestimate `polygenic_share` for such traits,
   which are often better served by `--keep` if a family has several cases.
 - Missing genotypes count as the mean dosage.
-- Only the listed pairs are related. Add principal components as covariates for different ancestry. A group
-  of relatives has at most 2,000 people.
+- Only the listed pairs are related, best those with a kinship above 0.0442. Add principal components for ancestry.
 
 `gwas --loco` also accounts for a prediction of the trait from common alleles of all other autosomes, by ridge
 regression as in REGENIE. Many small effects then inflate the test less and hide fewer alleles. It needs data of the
@@ -638,12 +643,7 @@ shred must take effect immediately.
 
 ## Binary Format Specifications
 
-- [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
-- [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
-- [Cleanup of Outdated Files](docs/spec/cleanup-v1.md)
-- [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
-- [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
-- [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
-- [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
-- [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), and [Packed Objects](docs/spec/packed-objects-v1.md)
-- [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)
+- [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md) and [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
+- [Cleanup of Outdated Files](docs/spec/cleanup-v1.md) and [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
+- [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md), [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
+- [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md) and [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), [Packed Objects](docs/spec/packed-objects-v1.md), and the [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)

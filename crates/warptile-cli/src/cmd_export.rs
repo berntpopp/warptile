@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Seek as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rayon::prelude::*;
 use serde_json::json;
@@ -27,7 +27,8 @@ use crate::cmd_write::open_store_for_read;
 use crate::cohort_names::load_wanted;
 use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query};
 use crate::count_basis::{state_basis, warn_about_basis};
-use crate::output::{OutputFile, is_bgzf_name, is_stdout};
+use crate::dosage_use::warn_if_unused;
+use crate::output::{OutputFile, is_bgzf_name, is_stdout, with_suffix};
 use crate::selection::SelectedAlleles;
 use crate::slot_view;
 use crate::store_meta::StoreMeta;
@@ -59,6 +60,9 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
     let chosen = selected.as_ref();
     count_every_call(&mut engine);
     warn_about_basis(&engine, false);
+    if args.callset_id.is_none() {
+        warn_if_unused(&meta, "cohort exports have")?;
+    }
     let cryptor: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     if args.callset_id.is_some() && !engine.storage_profile().is_locus_only() {
@@ -106,6 +110,7 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
     let ignored = [
         ("--callset-id", args.callset_id.is_some(), vcf || arrow),
         ("--sites-only", args.sites_only, vcf),
+        ("--no-index", args.no_index, vcf),
         ("--samples", !args.samples.is_empty(), !arrow && !vrs),
         ("--reference", args.reference.is_some(), vrs),
         ("--consequence", !args.consequence.is_empty(), arrow),
@@ -147,6 +152,19 @@ const fn format_label(format: CohortVcfFormat) -> &'static str {
     }
 }
 
+/// Whether an index goes beside the output, which must be a compressed file for that.
+fn wants_index(args: &ExportArgs, format: CohortVcfFormat, out: &OutputFile) -> bool {
+    !args.no_index && format != CohortVcfFormat::Vcf && out.is_regular()
+}
+
+fn state_index(status: &mut serde_json::Map<String, serde_json::Value>, index: Option<&Path>) {
+    if index.is_none() {
+        warn!("no index was written, because the records are not sorted by position");
+    }
+    let index = index.map(|path| path.display().to_string());
+    status.insert("index".to_owned(), json!(index));
+}
+
 async fn export_callset(
     engine: &WarptileEngine,
     meta: &StoreMeta,
@@ -181,15 +199,21 @@ async fn export_callset(
         warn!("callset {}: {RUNS_NOTE}", callset.0);
     }
     let mut out = OutputFile::create(&args.output)?;
-    CallsetExport {
+    let export = CallsetExport {
         data: &data,
         template,
         contigs: &meta.contigs,
         options: VcfExportOptions::default(),
         sites: sites.as_ref(),
-    }
-    .write(&mut out, format)?;
-    out.commit()?;
+    };
+    let with_index = wants_index(args, format, &out);
+    let index = if with_index {
+        export.write_with_index(&mut out, format)?
+    } else {
+        export.write(&mut out, format)?;
+        None
+    };
+    let index = out.commit_indexed(&args.output, index.as_ref())?;
     let mut status = json!({
         "status": "exported",
         "format": format_label(format),
@@ -202,6 +226,9 @@ async fn export_callset(
     if let Some(map) = status.as_object_mut() {
         if let Some(sites) = &sites {
             map.insert("sites".to_owned(), json!(sites.lines()));
+        }
+        if with_index {
+            state_index(map, index.as_deref());
         }
         if lacks_sites {
             map.insert("warning".to_owned(), json!(RUNS_NOTE));
@@ -283,6 +310,7 @@ fn write_cohort(
         })
         .collect();
     let out = OutputFile::create(&args.output)?;
+    let with_index = wants_index(args, options.format, &out);
     let mut writer = CohortVcfWriter::create(
         out,
         &meta.contigs,
@@ -291,9 +319,12 @@ fn write_cohort(
         options,
         engine.par_intervals().clone(),
     )?;
+    if with_index {
+        writer = writer.with_index(&scope.sites);
+    }
     scope.write_to(engine, &mut writer)?;
-    let (out, records) = writer.finish()?;
-    out.commit()?;
+    let (out, records, index) = writer.finish_with_index()?;
+    let index = out.commit_indexed(&args.output, index.as_ref())?;
     let mut status = json!({
         "status": "exported",
         "format": format_label(options.format),
@@ -304,10 +335,13 @@ fn write_cohort(
         "genotypes": options.genotypes,
         "output": args.output.display().to_string(),
     });
-    if options.genotypes
-        && let Some(map) = status.as_object_mut()
-    {
-        map.insert("phase".to_owned(), json!(PHASE_NOTE));
+    if let Some(map) = status.as_object_mut() {
+        if with_index {
+            state_index(map, index.as_deref());
+        }
+        if options.genotypes {
+            map.insert("phase".to_owned(), json!(PHASE_NOTE));
+        }
     }
     Ok(status)
 }
@@ -375,12 +409,6 @@ async fn export_arrow_json(
 
 fn write_error(path: &Path, e: &io::Error) -> CoreError {
     CoreError::Storage(format!("write {}: {e}", path.display()))
-}
-
-fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
-    let mut os = prefix.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
 }
 
 /// Writes one biallelic hardcall row per allele. Records are spooled to an unnamed temporary file

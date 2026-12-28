@@ -126,7 +126,7 @@ impl<'a> Known<'a> {
         let imports = meta.import_log().by_callset()?;
         let files: BTreeMap<CallsetId, String> = imports
             .into_iter()
-            .filter_map(|(id, import)| Some((id, import.sha256?)))
+            .filter_map(|(id, import)| Some((id, import.source()?)))
             .collect();
         let mut read = Lists::new(engine, meta.name_lists());
         let mut lists = Vec::new();

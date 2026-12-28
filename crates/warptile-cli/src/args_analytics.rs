@@ -28,6 +28,10 @@ pub struct PrsArgs {
     /// subjects that have a genotype.
     #[arg(long)]
     pub no_mean_imputation: bool,
+    /// Use the whole copies of the genotypes although the store has imputed dosages (`warptile ingest
+    /// --dosages`).
+    #[arg(long)]
+    pub hard_calls: bool,
     /// Optional TSV output file path (`SUBJECT_ID\tSAMPLE\tMISSING_GENOTYPES\t<trait1>...`).
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
@@ -117,8 +121,22 @@ pub enum GwasFormatArg {
     GwasSsf,
 }
 
+/// What `warptile gwas` tests an allele for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GeneticModelArg {
+    /// The number of its copies.
+    Additive,
+    /// At least one copy.
+    Dominant,
+    /// Two copies.
+    Recessive,
+    /// One copy and another allele, against all other genotypes.
+    Hetonly,
+}
+
 /// Arguments for `warptile gwas` (regression of each trait on each allele).
 #[derive(Debug, Args)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switches")]
 pub struct GwasArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -126,6 +144,19 @@ pub struct GwasArgs {
     /// Traits and covariates.
     #[command(flatten)]
     pub traits: TraitArgs,
+    /// What an allele is tested for, as with `plink2 --glm`. `BETA` is the effect of having it.
+    ///
+    /// With another model than `additive`, a single copy on chrX, chrY or MT counts like two, and a
+    /// genotype such as `./1` is missing. `AC` and `AN` still count copies. Imputed dosages are coded
+    /// between whole copies on the line through these, as by `plink2`.
+    #[arg(long, value_enum, default_value_t = GeneticModelArg::Additive)]
+    pub model: GeneticModelArg,
+    /// Alleles to condition on, as `chr:pos:ref:alt` (1-based) with commas in between.
+    ///
+    /// Their numbers of copies, or imputed dosages, become covariates, so that an allele only linked with them loses its
+    /// effect. They get no result themselves. Samples without a genotype of one of them are left out.
+    #[arg(long, value_name = "ALLELES", value_delimiter = ',')]
+    pub condition: Vec<String>,
     /// Never approximate Firth's test of case-control traits.
     ///
     /// Without this option, traits with fewer than 10 cases or controls per predictor and at least 1,000
@@ -184,6 +215,10 @@ pub struct GwasArgs {
     /// that called it).
     #[arg(long, value_enum)]
     pub modality: Option<ModalityArg>,
+    /// Use the whole copies of the genotypes although the store has imputed dosages (`warptile ingest
+    /// --dosages`).
+    #[arg(long)]
+    pub hard_calls: bool,
     /// Write only results with a p-value up to this, such as `1e-5`. The status still has the number of
     /// all tests of each trait and their inflation (`lambda_gc`).
     #[arg(long, value_name = "P", value_parser = parse_p_value)]

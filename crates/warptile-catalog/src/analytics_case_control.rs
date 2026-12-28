@@ -92,6 +92,18 @@ pub struct CaseControlCounts {
     pub missing_p: f64,
 }
 
+impl CaseControlCounts {
+    /// Subjects, allele count and allele number of both groups.
+    pub(crate) const fn both(&self) -> (u64, u64, u64) {
+        let (a, b) = (&self.cases, &self.controls);
+        (
+            a.n.saturating_add(b.n),
+            a.ac.saturating_add(b.ac),
+            a.an.saturating_add(b.an),
+        )
+    }
+}
+
 /// Logistic regressions of a case-control GWAS, or linear ones that account for relatives, ready to
 /// be applied to sites.
 pub(crate) struct CaseControlModel {

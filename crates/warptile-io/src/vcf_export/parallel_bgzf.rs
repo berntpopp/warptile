@@ -16,6 +16,36 @@ const BLOCK_BYTES: usize = 65_495;
 /// Blocks that a thread compresses in a row.
 const RUN_BYTES: usize = 8 * BLOCK_BYTES;
 
+/// Where the compressed blocks of a stream start.
+pub(super) struct BlockStarts(Vec<u64>);
+
+impl BlockStarts {
+    /// Notes the blocks of `run`, which was written after the ones before.
+    fn extend(&mut self, mut run: &[u8]) -> io::Result<()> {
+        while !run.is_empty() {
+            // The last field of the block header is the size of the block less one.
+            let size = run.get(16..18).and_then(|b| <[u8; 2]>::try_from(b).ok());
+            let size = usize::from(u16::from_le_bytes(size.unwrap_or_default())) + 1;
+            run = run
+                .get(size..)
+                .ok_or_else(|| io::Error::other("a compressed block is cut short"))?;
+            let start = self.0.last().copied().unwrap_or_default();
+            self.0
+                .push(start.saturating_add(u64::try_from(size).unwrap_or(u64::MAX)));
+        }
+        Ok(())
+    }
+
+    /// Virtual position of the byte at `offset` of the uncompressed stream, if its block has been
+    /// written. All blocks but the last hold [`BLOCK_BYTES`].
+    pub(super) fn resolve(&self, offset: u64) -> Option<bgzf::VirtualPosition> {
+        let block_bytes = u64::try_from(BLOCK_BYTES).ok()?;
+        let start = self.0.get(usize::try_from(offset / block_bytes).ok()?)?;
+        let within = u16::try_from(offset % block_bytes).ok()?;
+        bgzf::VirtualPosition::try_from((*start, within)).ok()
+    }
+}
+
 /// Compressed blocks, and the memory of the bytes that were compressed.
 type Compressed = (io::Result<Vec<Vec<u8>>>, Vec<u8>);
 
@@ -31,6 +61,9 @@ pub struct ParallelBgzf<W: Write> {
     spare: Vec<u8>,
     limit: usize,
     level: CompressionLevel,
+    /// Uncompressed bytes so far.
+    len: u64,
+    starts: BlockStarts,
 }
 
 impl<W: Write> ParallelBgzf<W> {
@@ -46,6 +79,8 @@ impl<W: Write> ParallelBgzf<W> {
                 .saturating_mul(rayon::current_num_threads())
                 .saturating_mul(4),
             level: CompressionLevel::default(),
+            len: 0,
+            starts: BlockStarts(vec![0]),
         }
     }
 
@@ -84,6 +119,7 @@ impl<W: Write> ParallelBgzf<W> {
         let (runs, spare) = wait(&receiver)?;
         self.spare = spare;
         for run in runs? {
+            self.starts.extend(&run)?;
             self.inner.write_all(&run)?;
         }
         Ok(())
@@ -93,10 +129,26 @@ impl<W: Write> ParallelBgzf<W> {
     ///
     /// # Errors
     /// Returns the errors of the writer.
-    pub fn finish(mut self) -> io::Result<W> {
+    pub fn finish(self) -> io::Result<W> {
+        self.finish_with_starts().map(|(inner, _)| inner)
+    }
+
+    /// As [`Self::finish`], with the places of all blocks.
+    pub(super) fn finish_with_starts(mut self) -> io::Result<(W, BlockStarts)> {
         self.compress(self.pending.len())?;
         self.write_running()?;
-        bgzf::io::Writer::new(self.inner).finish()
+        let inner = bgzf::io::Writer::new(self.inner).finish()?;
+        Ok((inner, self.starts))
+    }
+
+    /// Uncompressed bytes written so far.
+    pub(super) const fn position(&self) -> u64 {
+        self.len
+    }
+
+    /// Blocks written so far.
+    pub(super) const fn starts(&self) -> &BlockStarts {
+        &self.starts
     }
 }
 
@@ -132,6 +184,9 @@ fn wait(receiver: &Receiver<Compressed>) -> io::Result<Compressed> {
 impl<W: Write> Write for ParallelBgzf<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.pending.extend_from_slice(buf);
+        self.len = self
+            .len
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
         if self.pending.len() >= self.limit {
             // Only whole blocks: more bytes may follow.
             self.compress(self.pending.len() / RUN_BYTES * RUN_BYTES)?;
@@ -162,6 +217,29 @@ mod tests {
         };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
         assert!(pool.unwrap().install(write) == write());
+    }
+
+    #[test]
+    fn offsets_lead_to_the_bytes() {
+        use std::io::Read as _;
+        let data: Vec<u8> = (0_u32..1_500_000)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 25).to_le_bytes()[0])
+            .collect();
+        let mut out = ParallelBgzf::new(Vec::new());
+        out.limit = RUN_BYTES;
+        { data.chunks(70_000) }.for_each(|part| out.write_all(part).unwrap());
+        assert_eq!(out.position(), 1_500_000);
+        assert!(out.starts().resolve(0).is_some());
+        assert!(out.starts().resolve(1_499_999).is_none());
+        let (file, starts) = out.finish_with_starts().unwrap();
+        let mut reader = bgzf::io::Reader::new(io::Cursor::new(file));
+        for at in [0, 1, 65_494, 65_495, 65_496, 700_000, 1_499_990] {
+            reader.seek(starts.resolve(at).unwrap()).unwrap();
+            let mut read = [0; 10];
+            reader.read_exact(&mut read).unwrap();
+            let at = usize::try_from(at).unwrap();
+            assert_eq!(read, data.get(at..at + 10).unwrap());
+        }
     }
 
     #[test]

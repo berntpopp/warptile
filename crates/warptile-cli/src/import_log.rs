@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use warptile_catalog::frame::{decode_json_frame, encode_json_frame};
 use warptile_catalog::{CallsetDescriptor, CallsetRange, CallsetStatus, WarptileEngine};
 use warptile_core::{CallsetId, CoreError, GlobalSubjectId};
+use warptile_io::ReferenceGenome;
 
 use crate::cmd_annotate::sha256_of;
 use crate::run_record::{name_of, timestamp};
@@ -36,10 +37,25 @@ pub struct ImportRecord {
     /// `None` for input that is not a regular file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// [`ReferenceGenome::index_digest`] of `--reference`, with which the same file can give other
+    /// alleles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     /// Time of the import in UTC.
     pub imported: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+}
+
+impl ImportRecord {
+    /// Tells whether two callsets come from the same content, read in the same way.
+    pub fn source(&self) -> Option<String> {
+        let sha256 = self.sha256.as_ref()?;
+        Some(match &self.reference {
+            Some(reference) => format!("{sha256}, aligned to {reference}"),
+            None => sha256.clone(),
+        })
+    }
 }
 
 /// One import and the callsets it made.
@@ -81,11 +97,18 @@ impl ImportedFile {
             record: ImportRecord {
                 file: name_of(path),
                 sha256: None,
+                reference: None,
                 imported: timestamp(SystemTime::now()),
                 label: label.map(str::to_owned),
             },
             sha256: regular.then(|| std::thread::spawn(move || sha256_of(&owned))),
         }
+    }
+
+    /// Notes the genome that the file is aligned to, if any.
+    pub fn aligned_to(mut self, genome: Option<&ReferenceGenome>) -> Self {
+        self.record.reference = genome.map(|g| g.index_digest().to_owned());
+        self
     }
 
     /// Waits for the SHA-256.
@@ -317,6 +340,7 @@ mod tests {
         ImportRecord {
             file: file.to_owned(),
             sha256: None,
+            reference: None,
             imported: "2026-01-31T00:00:00+00:00".to_owned(),
             label: None,
         }
@@ -360,6 +384,18 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         let err = log.by_callset().unwrap_err().to_string();
         assert!(err.contains("callsets.wmeta is damaged"), "{err}");
+    }
+
+    #[test]
+    fn a_file_read_with_another_genome_is_another_source() {
+        let mut import = record("a");
+        assert_eq!(import.source(), None);
+        import.reference = Some("g".to_owned());
+        assert_eq!(import.source(), None);
+        import.sha256 = Some("s".to_owned());
+        assert_eq!(import.source().unwrap(), "s, aligned to g");
+        import.reference = None;
+        assert_eq!(import.source().unwrap(), "s");
     }
 
     #[test]

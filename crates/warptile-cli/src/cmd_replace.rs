@@ -15,9 +15,11 @@ use warptile_io::{
 use crate::args::CapsuleModeArg;
 use crate::args_catalog::ReplaceArgs;
 use crate::cleanup;
-use crate::cmd_ingest::report_notes;
+use crate::cmd_ingest::{open_genome, report_notes};
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::count_basis::warn_before_ingest;
+use crate::dosage_import::{self, Source, prepare};
+use crate::dosage_layer::Person;
 use crate::erasure::{PendingErasure, Replacement};
 use crate::import_log::ImportedFile;
 use crate::shared_state::changing;
@@ -50,6 +52,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         None
     };
 
+    let genome = open_genome(args.reference.as_deref())?;
     let options = VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(coord_system_of(&engine)),
         base_callset_id: CallsetId(args.new_callset_id),
@@ -64,8 +67,10 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         strip_cohort_info: storage_profile.is_locus_only(),
         storage_profile,
         notes: Arc::default(),
+        reference: genome.clone(),
     };
-    let input = ImportedFile::new(&args.input, args.label.as_deref());
+    dosage_import::check(&args.input, args.dosages)?;
+    let input = ImportedFile::new(&args.input, args.label.as_deref()).aligned_to(genome.as_deref());
     let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
     let ingested = read_one_callset(&args.input, &options, &mut meta, cap_cryptor)?;
     if engine.callset(ingested.data.callset_id).is_some() {
@@ -75,6 +80,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         )));
     }
     let renames = check_sample_name(&mut meta, &old_desc, &ingested, args)?;
+    let dosages = import_dosages(&mut meta, args, &options)?;
 
     warn_before_ingest(&engine);
     let differ_events_opt = if let Some(ref old_bytes) = old_capsule_bytes {
@@ -106,7 +112,6 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     // sample name after it.
     meta.index_capsule(&ingested.data);
     meta.save()?;
-    let new_id = ingested.data.callset_id;
     let mut sub = into_callset_submission(ingested);
     if storage_profile.is_locus_only() {
         sub.capsule_bytes = Vec::new();
@@ -123,17 +128,34 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     cleanup::after_change(&mut engine, &args.access).await;
     let differ_events =
         differ_events_opt.unwrap_or_else(|| added_events.saturating_add(retracted_events));
-    let mut report = json!({
+    let report = json!({
         "status": "replaced",
         "old_callset_id": old_id.0,
-        "new_callset_id": new_id.0,
+        "new_callset_id": args.new_callset_id,
         "differ_events": differ_events,
         "added_events": added_events,
         "retracted_events": retracted_events,
         "committed_seq": snapshot.seq.0,
     });
+    let mut report = dosage_import::state(report, dosages);
     report_notes(Path::new(&args.input), &options, &mut report)?;
     Ok(report)
+}
+
+fn import_dosages(
+    meta: &mut StoreMeta,
+    args: &ReplaceArgs,
+    options: &VcfIngestOptions,
+) -> Result<Option<serde_json::Value>, CoreError> {
+    let source = args.dosages.then(|| Source {
+        file: &args.input,
+        options,
+        people: vec![Person {
+            subject: options.base_subject_id,
+            callset: options.base_callset_id,
+        }],
+    });
+    prepare(meta, [options.base_callset_id].into_iter(), source)
 }
 
 /// Reads the callset of a file that has exactly one sample.

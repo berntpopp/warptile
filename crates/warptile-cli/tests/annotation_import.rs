@@ -356,8 +356,8 @@ fn output_of_vep_rs_is_read() {
     store.error("annotate", &["--input", part.to_str().unwrap()]);
     let default_format = store.write(
         "out.txt",
-        "## vep-rs 1.1.0\n#Uploaded_variation\tLocation\n",
+        "## vep-rs 1.1.0\n#Uploaded_variation\tLocation\tAllele\tExtra\n",
     );
     let err = store.error("annotate", &["--input", &default_format]);
-    assert!(err.contains("run it with --vcf"), "{err}");
+    assert!(err.contains("run it with --json"), "{err}");
 }

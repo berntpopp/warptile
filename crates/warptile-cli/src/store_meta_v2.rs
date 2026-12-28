@@ -19,6 +19,7 @@
 //!     losslessly for non-canonical, structural, repeat, or custom alleles.
 
 use rayon::prelude::*;
+use warptile_catalog::allele_linear_locus;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, LocusAnchor, VariantClass,
@@ -61,6 +62,15 @@ pub(crate) struct PendingSite<'a> {
 }
 
 impl PendingSite<'_> {
+    /// The reference bases that a symbolic allele spans; `None` for other alleles.
+    pub(crate) fn symbolic_span(&self) -> Option<u32> {
+        let PendingUid::Exact(uid) = &self.uid else {
+            return None;
+        };
+        let (_, _, span) = allele_linear_locus(uid)?;
+        self.alt_bases.starts_with(b"<").then_some(span)
+    }
+
     /// Whether the identifier follows from the alleles.
     pub(crate) const fn is_computed(&self) -> bool {
         matches!(self.uid, PendingUid::Computed(_))

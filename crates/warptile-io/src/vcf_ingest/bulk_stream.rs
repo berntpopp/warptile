@@ -495,7 +495,7 @@ fn run_stream(
     mut on_chunk: &mut dyn FnMut(ParsedChunk) -> Result<(), CoreError>,
 ) -> Result<(StreamingBulkOutput, HeldCapsules), CoreError> {
     let mut stream_state = IngestStreamState::default();
-    for_each_batch(source, |lines| {
+    for_each_batch(source, ctx.options, |lines| {
         let mut rest = parse_batch(lines, ctx, &mut stream_state, contigs)?;
         if let Some(list) = &mut state.site_list {
             rest.iter_mut().try_for_each(|line| {

@@ -10,6 +10,7 @@ use crate::analytics_case_control::{
     TraitKind,
 };
 use crate::analytics_close::Close;
+use crate::analytics_dosages::{Difference, DosageSummary, merge};
 use crate::analytics_firth::Estimate;
 use crate::analytics_gwas::GwasTraitResult;
 use crate::analytics_null::Null;
@@ -28,6 +29,19 @@ struct Dosage {
     known: usize,
     /// Subjects whose dosage is not 0.
     carriers: u64,
+}
+
+impl Dosage {
+    /// Of `n` subjects with a genotype, who have `an` alleles.
+    fn summary(&self, n: u64, an: u64) -> DosageSummary {
+        let (common, all) = (self.common, u64_to_f64(n));
+        let (mut x, mut xx) = (all * common, all * common * common);
+        for (_, more) in self.others.iter().take(self.known) {
+            x += more;
+            xx += more * 2.0_f64.mul_add(common, *more);
+        }
+        DosageSummary::new(n, an, x, xx)
+    }
 }
 
 /// The same subjects often lack the next site as well if they are more than one of this many, as on chrY.
@@ -75,6 +89,26 @@ fn project_together(
 }
 
 impl CaseControlModel {
+    /// The counts of each trait and its groups, without a test.
+    pub(crate) fn count(&self, site: &SiteGenotypes) -> Vec<(GwasTraitResult, CaseControlCounts)> {
+        let subjects = self.traits.first().map_or(0, |t| t.y.len());
+        let planes = Planes::of(site, subjects);
+        let count = |t: &Trait| {
+            let (counts, _) = t.count(site, planes.as_ref());
+            let (n, ac, an) = counts.both();
+            let dosage = || t.dosage(site, planes.as_ref(), &counts, |_| 2);
+            let result = GwasTraitResult {
+                n,
+                ac,
+                an,
+                dosage: site.has_dosages.then(|| dosage().summary(n, an)),
+                ..GwasTraitResult::default()
+            };
+            (result, counts)
+        };
+        self.traits.iter().map(count).collect()
+    }
+
     pub(crate) fn regress(
         &self,
         site: &SiteGenotypes,
@@ -152,13 +186,20 @@ impl Trait {
         copies: impl Fn(u32) -> u8,
     ) {
         let (cases, controls) = (&counts.cases, &counts.controls);
-        let frequency = u64_to_f64(cases.ac.saturating_add(controls.ac))
+        let more: f64 = self.differences(site).map(|d| d.more).sum();
+        let frequency = (u64_to_f64(cases.ac.saturating_add(controls.ac)) + more)
             / u64_to_f64(cases.an.saturating_add(controls.an));
         let missing = site.missing.iter().filter(|s| self.y(**s).is_some());
         carriers.extend(missing.filter_map(|&s| {
             let expected = frequency * f64::from(copies(s));
             Some((usize::try_from(s).ok()?, expected - common))
         }));
+    }
+
+    /// The dosages of the subjects of this trait that are not whole copies.
+    fn differences(&self, site: &SiteGenotypes) -> impl Iterator<Item = Difference> {
+        let all = site.differences.iter().copied();
+        all.filter(|d| self.y(d.subject).is_some())
     }
 
     /// Counts of subjects with and without a genotype, and the subjects for whom the covariates are
@@ -263,6 +304,8 @@ impl Trait {
                 }
             }
         }
+        let more = merge(&mut out.others, self.differences(site), out.common);
+        out.carriers = out.carriers.saturating_add_signed(more);
         out.known = out.others.len();
         if self.relatives.is_some() && out.carriers > 0 {
             self.add_expected(&mut out.others, out.common, site, counts, copies);
@@ -291,10 +334,12 @@ impl Trait {
             },
             |found| found.xty,
         );
+        let (n, ac, an) = counts.both();
         GwasTraitResult {
-            n: counts.cases.n.saturating_add(counts.controls.n),
-            ac: counts.cases.ac.saturating_add(counts.controls.ac),
-            an: counts.cases.an.saturating_add(counts.controls.an),
+            n,
+            ac,
+            an,
+            dosage: site.has_dosages.then(|| dosage.summary(n, an)),
             xty: dosage.common.mul_add(self.y_sum - gone, differences),
             ..GwasTraitResult::default()
         }
