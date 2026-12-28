@@ -63,3 +63,61 @@ from all groups, if one is less far than the others. `typical` is what tells the
 | `too_few_genotypes` | Genotypes at less than 1 % of the alleles |
 | `reference_genotypes_missing` | The mean of the scaled genotypes is further than 0.3 from 0. This happens if a VCF file lists only the variants of a person, so that nothing says where there are two copies of `REF`. Import gVCF files, or genotypes of all samples at all sites |
 
+## Measured with 1000 Genomes people who were left out
+
+The reference of the script has 2,311 unrelated people, 24 populations in 5 groups and 61,783 alleles, and
+takes 7.7 MB compressed (20 MB as text). ACB and ASW are not in it, as they have ancestors in several groups. Five times, a
+fifth of each population was left out, the components were calculated without it, and it was placed among
+them. The alleles and the unrelated people had been chosen once with everybody, but without the labels. The
+limits (0.9, 0.001, 30 people, half of the variance) were set before the results were known and not changed.
+
+| | |
+|---|---|
+| Assigned a group | 2,297 of 2,311 (99.4 %) |
+| Assigned a wrong group | 3 (AMR as EUR, with probabilities 0.93, 0.93 and 0.99) |
+| Unassigned | 14: 9 of AMR, 4 of EAS, 1 of EUR |
+| Most probable population is right | 87 % |
+| ACB `unassigned`, five references | 65 to 78 of 96, the others AFR |
+| ASW `unassigned`, five references | 59 or 60 of 61, the others AFR or AMR |
+
+**Populations are only a hint.** Neighbouring ones overlap: GBR and CEU (46 % and 63 % right), ITU and STU (42 %
+for ITU), CHB and CHS (76 %). Their probabilities are too high in the middle: with 0.7 to 0.9, 71 % were right
+(mean probability 0.81), and with 0.9 to 1, 97 % (0.99). Those of groups were at least 0.95 for all but 6 people.
+
+With fewer alleles, for the 452 people of the first fifth and 157 of ACB and ASW:
+
+| Alleles with genotypes | Assigned | Wrong group | Right population | ACB and ASW `unassigned` |
+|---|---|---|---|---|
+| All | 448 | 1 | 87 % | 137 |
+| 50 % | 448 | 1 | 83 % | 126 |
+| 20 % | 448 | 1 | 81 % | 116 |
+| Coding exons (20 %) | 448 | 1 | 81 % | 110 |
+| 5 % | 446 | 2 | 74 % | 78 |
+| 1 % | 430 | 4 | 53 % | 16 |
+| All, `REF` and `ALT` swapped | 448 | 1 | 87 % | 137 |
+| Only variants, no hom-ref | 0 | 0 | | 157 |
+
+With 5 % of the alleles or fewer, uncertain places make the groups so wide that **many people with mixed ancestry
+get a group**. The 609 people took 0.6 to 3.2 s of CPU time and 130 to 220 MB.
+
+## Limits
+
+- The alleles were taken from the same data set as the people who were left out. Other laboratories, callers
+  and populations that the 1000 Genomes Project did not sample (the Middle East, Oceania, Siberia, large parts of Africa) were
+  not measured. Such people should be `unassigned`, but that is not shown.
+- The coding alleles of a real exome were simulated by leaving out all others.
+- The reference is only for GRCh38, and only for autosomes.
+- A person of the reference is recognised by the name of the sample.
+
+## Sources of the reference
+
+The script reads public files only. The reference holds names, labels and places of 1000 Genomes people and is
+therefore not part of this repository.
+
+| File | Terms |
+|---|---|
+| 1000 Genomes, 30x, phased panel of 2022, and populations | Available without embargo (IGSR). Cite Byrska-Bishop et al. 2022 and, for the cell lines, the text in `20200526_1000G_2504plus698_high_cov_data_reuse_README.txt` next to the data |
+| Positions of HapMap 3 and Omni 2.5 | Public resource bundle of the Broad Institute |
+| `ccdsGene` | UCSC Genome Browser |
+
+IGSR does not guarantee that nobody else has rights in the data. Check the terms before you pass a reference on.
