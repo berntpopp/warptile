@@ -27,6 +27,7 @@ use crate::analytics_least::least;
 use crate::analytics_linalg::{
     cholesky, dot, large_inverse_from_factor, solve_lower, solve_lower_transposed,
 };
+use crate::analytics_loco_memory::half_of_free_memory;
 use crate::analytics_null::Null;
 
 /// Larger groups of relatives get a sparse factor instead of an inverse.
@@ -54,7 +55,7 @@ pub struct RelativesReport {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Relatives {
     groups: Vec<Group>,
-    clans: Vec<Arc<Clan>>,
+    pub(crate) clans: Vec<Arc<Clan>>,
     grouped: Vec<bool>,
 }
 
@@ -126,7 +127,7 @@ impl Relatives {
     /// # Errors
     /// Returns [`CoreError::Codec`] if a model has no solution, or if the memory is not enough.
     pub(crate) fn correct(&self, traits: &mut [Trait]) -> Result<Vec<RelativesReport>, CoreError> {
-        Clan::ensure_fit(&self.clans, traits.len())?;
+        Clan::ensure_fit(&self.clans, traits.len(), half_of_free_memory())?;
         let traits = traits.par_iter_mut().enumerate();
         let reports = traits.map(|(i, t)| {
             let report = t.correct_for(self);

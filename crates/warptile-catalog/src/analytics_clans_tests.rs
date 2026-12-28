@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use crate::analytics::usize_to_f64;
+use crate::analytics_clans::Clan;
 use crate::analytics_null::Null;
 use crate::analytics_relatives::{RelatedPair, Relatives};
 
@@ -114,4 +115,15 @@ fn thousands_can_be_linked_by_relatives_of_relatives() {
         (n, n)
     );
     assert!(report.polygenic_share > 0.3, "{}", report.polygenic_share);
+}
+
+#[test]
+fn a_covariance_that_does_not_fit_is_refused() {
+    let relatives = Relatives::with_limit(&chain(400), 1_200, 1);
+    let refused = |traits, free| Clan::ensure_fit(&relatives.clans, traits, free);
+    // The factor has at least the diagonal and one entry for each pair of a tree.
+    assert!(refused(1, 8 * 2 * 1_199).is_err());
+    assert!(refused(2, 10_000_000).is_ok());
+    let error = refused(1_000, 10_000_000).unwrap_err().to_string();
+    assert!(error.contains("for 1000 traits"), "{error}");
 }

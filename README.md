@@ -402,12 +402,14 @@ warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates covariates.t
   predictors over these limits, its statistics are `NA`. Covariates need no rescaling.
 - Without `--case-control` every trait is treated as quantitative, including one with only two values.
   Sex is not added on `chrX`.
-- A covariate column of text, such as a batch, is a category, as in `plink2`: every value but the most
-  frequent one gets an indicator, named like `batch=b2`. `--categorical` does the same for numbers.
-  A column that mixes numbers and text is an error.
+- A covariate column of text is a category, as in `plink2`: every value but the most frequent one gets an indicator,
+  named like `batch=b2`. `--categorical` does the same for numbers. A mix of numbers and text is an error.
+- `--model dominant`, `recessive` or `hetonly` tests for at least one copy, two copies, or one copy and another allele,
+  as `plink2 --glm` does. On chrX, which PLINK 2 then skips, the single copy of a man counts like two.
+- `--condition chr1:55039974:G:T,...` makes alleles covariates, as `plink2 --condition-list` does: an allele that is only
+  linked with them loses its effect. People without a genotype of one of them are left out.
 
-With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as in PLINK files) and
-the model is a logistic regression:
+With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as in PLINK files). The model is logistic:
 
 - Every allele gets a score test (`TEST` = `SCORE`; `BETA` is then a one-step estimate). If its p-value is
   below 0.05, or there are fewer than 10 cases or controls per predictor, Firth's penalised regression replaces
@@ -418,9 +420,8 @@ the model is a logistic regression:
   exact, unless `--fast-firth` saves up to a quarter of the time for alleles with few carriers (`Z` 9.03 for 9.00 at worst).
 - `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
   penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
-- For cases and controls the table has the subjects with and without a genotype, `AC` and `AN`. `P_MISSING`
-  is Fisher's exact test of missing genotypes against the trait. With a small value, the groups were not
-  sequenced equally well at the site, so its association can be an artefact.
+- For cases and controls the table has the subjects with and without a genotype, `AC` and `AN`. A small `P_MISSING`
+  (Fisher's exact test) means that they were not sequenced equally well, so an association can be an artefact.
 - Relatives need a correction, see [Relatives](#relatives-relatedness).
 
 `--min-gq 20` (or `30`) treats homozygous-reference calls of lower quality as missing. Consider it for gVCF
@@ -468,8 +469,7 @@ in proportion to their kinship. The status has its share of the variance (`polyg
   regression as without relatives. The model is known to underestimate `polygenic_share` for such traits,
   which are often better served by `--keep` if a family has several cases.
 - Missing genotypes count as the mean dosage.
-- Only the listed pairs are related. Add principal components as covariates for different ancestry. Large
-  connected groups need a file that lists only close pairs, such as those with a kinship of at least 0.0442.
+- Only the listed pairs are related, best those with a kinship above 0.0442. Add principal components for ancestry.
 
 `gwas --loco` also accounts for a prediction of the trait from common alleles of all other autosomes, by ridge
 regression as in REGENIE. Many small effects then inflate the test less and hide fewer alleles. It needs data of the

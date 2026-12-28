@@ -9,7 +9,6 @@ use std::sync::Arc;
 use warptile_core::CoreError;
 
 use crate::analytics::usize_to_f64;
-use crate::analytics_loco_memory::half_of_free_memory;
 use crate::analytics_sparse::{Factor, SparseMatrix};
 
 /// A large group.
@@ -48,18 +47,23 @@ impl Clan {
         Self { members, shared }
     }
 
-    /// Whether the inverse covariances of so many traits fit into memory.
+    /// Whether the inverse covariances of so many traits fit into `free` bytes, usually half of the free
+    /// memory.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if not.
-    pub(crate) fn ensure_fit(clans: &[Arc<Self>], traits: usize) -> Result<(), CoreError> {
+    pub(crate) fn ensure_fit(
+        clans: &[Arc<Self>],
+        traits: usize,
+        free: u64,
+    ) -> Result<(), CoreError> {
         let Some(largest) = clans.iter().map(|clan| clan.members.len()).max() else {
             return Ok(());
         };
         let bytes = clans.iter().map(|clan| clan.shared.bytes_of_factor());
         let needed = bytes.fold(0_usize, usize::saturating_add);
         let needed = needed.saturating_mul(traits);
-        let free = usize::try_from(half_of_free_memory()).unwrap_or(usize::MAX);
+        let free = usize::try_from(free).unwrap_or(usize::MAX);
         if needed <= free {
             return Ok(());
         }
