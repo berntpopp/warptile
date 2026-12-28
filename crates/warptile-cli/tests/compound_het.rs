@@ -443,6 +443,29 @@ fn a_poor_genotype_is_missing_in_children_and_parents() {
     assert_eq!(row["VARIANTS"], "1000:A:G:perhaps_father,1100:C:T:mother");
 }
 
+/// The only other allele of the mother is `*`, whose quality the store keeps as that of the reference.
+#[test]
+fn a_poor_genotype_with_a_spanning_deletion_is_missing() {
+    let result = |quality: u8| {
+        let vcf = cohort(
+            HEADER,
+            "KID DAD MOM ONE",
+            &[
+                &format!("chr1 1000 A G,* GT:GQ 0/1:50 0/1:50 0/2:{quality} 0/0:50"),
+                "chr1 1100 C T GT:GQ 0/1:50 0/0:50 0/1:50 0/0:50",
+            ],
+        );
+        let genes = ["chr1 1000 A G AAA HIGH", "chr1 1100 C T AAA HIGH"];
+        let store = store("clinical-dual", &vcf, FAMILY, &genes);
+        let (ped, out) = (store.write("p.ped", TRIO), store.path("o"));
+        let args = ["--where", WHERE, "--pedigree", &ped, "--out", &out];
+        store.run("compound-het", &[&args[..], &["--min-gq", "20"]].concat());
+        classes(&store, "o")
+    };
+    assert_eq!(result(50), ["KID AAA trans parents"]);
+    assert_eq!(result(12), ["KID AAA possible ."]);
+}
+
 /// A merged annotation names a gene twice. An allele can be selected in a transcript of Ensembl only,
 /// and the other one in a transcript of `RefSeq` only.
 #[test]
