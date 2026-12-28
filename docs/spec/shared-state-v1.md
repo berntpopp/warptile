@@ -10,7 +10,7 @@ lock on it; nothing of this applies to it.
 | Files | In the bucket |
 | --- | --- |
 | `contigs.json`, `alleles.wmeta`, `alleles/`, `annotations/`, `coverage/`, `regions/`, `site_lists/`, `site_names/` | yes |
-| `samples.json`, `samples/`, `headers.whdr`, `callsets.wmeta` (names of input files), `pending_erasure.bin` | only a random identifier, unless the store shares its names |
+| `samples.json`, `samples/`, `headers.whdr`, `callsets.wmeta` (names of input files), `pending_erasure.bin`, `groups.json`, `pending_values.wmeta` | only a random identifier, unless the store shares its names |
 | `keyring.wkey` | never; only the SHA-256 of a keyring with keys |
 | anything else | never |
 

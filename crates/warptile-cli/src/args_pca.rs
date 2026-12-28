@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Args;
 
 use crate::args::{ModalityArg, StoreAccessArgs};
-use crate::args_filter::FilterArgs;
+use crate::args_filter::{FilterArgs, USES_GROUPS};
 
 /// People and positions of an analysis of common alleles.
 #[derive(Debug, Args)]
@@ -14,6 +14,17 @@ pub struct CommonSiteArgs {
     /// `warptile relatedness --unrelated`.
     #[arg(long, value_name = "FILE")]
     pub keep: Option<PathBuf>,
+    /// Look only at these samples: samples or groups between commas, `@FILE` with a sample per line,
+    /// or a condition on the sample table such as 'ukb and not withdrawn'. With `--keep`, a sample
+    /// needs both. `pca` also leaves the others out of its table, where it places all others of
+    /// `--keep`.
+    #[arg(
+        long,
+        value_name = "LIST|EXPR|@FILE",
+        allow_hyphen_values = true,
+        group = USES_GROUPS
+    )]
+    pub samples: Vec<String>,
     /// Which alleles count as nearly independent, as `plink2 --indep-pairwise`: the window, as a
     /// distance (`1000kb`) or a number of positions, by how many positions it moves (1 with a
     /// distance), and the largest squared correlation of two alleles in a window.
@@ -103,7 +114,7 @@ pub struct PcaArgs {
     /// `--covariates` of `gwas` and `gene-test`.
     ///
     /// The components are calculated from the samples of `--keep`, or else from all. All other samples of
-    /// the store are placed among them (projected).
+    /// the store, or of `--samples`, are placed among them (projected).
     #[arg(long, visible_alias = "output")]
     pub out: PathBuf,
     /// Number of components.
@@ -139,4 +150,8 @@ pub struct PcaArgs {
     /// Do not correct projected samples, which then lie too close to 0.
     #[arg(long)]
     pub uncorrected: bool,
+    /// Names a group for `--samples` by a condition on the sample table, as in 'old=age >= 60'. Can be
+    /// repeated.
+    #[arg(long, value_name = "NAME=EXPR", requires = "samples")]
+    pub group: Vec<String>,
 }

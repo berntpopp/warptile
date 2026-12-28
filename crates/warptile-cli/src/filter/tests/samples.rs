@@ -417,6 +417,7 @@ fn numbers_of_a_group() {
         ac: 5,
         an: 16,
         hwe: [4, 3, 1],
+        ..AlleleTally::default()
     };
     let none = AlleleTally::default();
     let site = Site::new();
@@ -479,6 +480,7 @@ fn counts_of_all_samples_bound_those_of_a_group() {
                             ac: u32::try_from(ac - other_ac).unwrap(),
                             an: u32::try_from(an - other_an).unwrap(),
                             hwe: [0; 3],
+                            ..AlleleTally::default()
                         },
                         ..SampleCount::default()
                     }];

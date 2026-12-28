@@ -20,7 +20,7 @@ use crate::dosage_use::warn_if_unused;
 use crate::pca_loadings::CHOICE;
 use crate::relatives_input::read_keep;
 use crate::sample_lookup::SampleLookup;
-use crate::selection::SelectedAlleles;
+use crate::selection::{SelectedAlleles, chosen_samples};
 use crate::store_meta::StoreMeta;
 
 fn bad(what: &str) -> CoreError {
@@ -80,21 +80,29 @@ pub fn pruning(args: &CommonSiteArgs) -> Result<Pruning, CoreError> {
     })
 }
 
-/// The samples of the store, and those among them that `--keep` names.
+/// The samples of the store or of `--samples`, and those among them that `--keep` names.
 ///
 /// # Errors
-/// Returns errors of reading the file and the samples.
+/// Returns errors of reading the file and the samples, and of `--samples`.
 pub fn people(
     args: &CommonSiteArgs,
+    groups: &[String],
     engine: &WarptileEngine,
     meta: &mut StoreMeta,
 ) -> Result<(Vec<GlobalSubjectId>, Vec<bool>), CoreError> {
-    let subjects = engine.live_subjects(args.modality.map(ModalitySlot::from))?;
+    let mut subjects = engine.live_subjects(args.modality.map(ModalitySlot::from))?;
     meta.ensure_samples_loaded()?;
-    let kept = match &args.keep {
+    let chosen = chosen_samples(&args.samples, groups, engine, meta)?;
+    let mut kept = match &args.keep {
         Some(path) => read_keep(path, &SampleLookup::new(meta, &subjects), &subjects)?,
         None => vec![true; subjects.len()],
     };
+    if let Some(chosen) = chosen {
+        let is_chosen = |s: &GlobalSubjectId| chosen.binary_search(s).is_ok();
+        let mut is_left = subjects.iter().map(is_chosen);
+        kept.retain(|_| is_left.next() == Some(true));
+        subjects.retain(is_chosen);
+    }
     if !kept.contains(&true) {
         return Err(bad("no samples are left"));
     }
@@ -180,7 +188,7 @@ pub async fn run_ld(args: &LdArgs) -> Result<serde_json::Value, CoreError> {
     apply_min_gq(&mut engine, args.sites.min_gq.as_deref())?;
     warn_about_basis(&engine, args.sites.min_gq.is_some());
     warn_if_unused(&meta, "ld compares")?;
-    let (subjects, kept) = people(&args.sites, &engine, &mut meta)?;
+    let (subjects, kept) = people(&args.sites, &args.filter.group, &engine, &mut meta)?;
     let region: GwasRegion = region((&args.contig, None, None), &meta)?;
     let modality = args.sites.modality.map(ModalitySlot::from);
     let mut plan = SitePlan::new(those(&subjects, &kept, true), modality)?;

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,10 @@ use warptile_core::{CoreError, SexKaryotype, crash_point};
 
 use crate::sample_columns::{Sample, SampleColumns};
 use crate::sample_shard;
+use crate::sample_values::PendingValues;
 use crate::samples_json::decode_samples_json;
 use crate::store_lock::{atomic_write_bytes, sync_dir};
+use crate::tags::PREFIX;
 
 /// Subjects with the same number after a shift by this share a file.
 pub const SHARD_BITS: u32 = 16;
@@ -55,6 +58,9 @@ struct StoredShard {
     samples: usize,
     /// First and last name in the order of their bytes.
     names: (String, String),
+    /// The tags of the samples. Older releases leave them out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tags: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -80,6 +86,8 @@ pub struct SampleTable {
     removed: BTreeSet<u64>,
     /// Why the files are not those of the store, if so.
     missing: Option<String>,
+    /// Values that the files do not have yet, see [`crate::sample_values`].
+    pending: Option<Arc<PendingValues>>,
 }
 
 impl SampleTable {
@@ -92,13 +100,18 @@ impl SampleTable {
         }
     }
 
+    /// Empty table that belongs to no store.
+    pub fn without_store() -> Self {
+        Self {
+            opened: true,
+            ..Self::default()
+        }
+    }
+
     /// Table with these subjects and names that belongs to no store.
     #[cfg(test)]
     pub fn of(samples: &[(u64, &str)]) -> Self {
-        let mut out = Self {
-            opened: true,
-            ..Self::default()
-        };
+        let mut out = Self::without_store();
         for (id, name) in samples {
             let set = out.set(*id, name, SexKaryotype::Unknown);
             assert!(set.is_ok());
@@ -109,6 +122,11 @@ impl SampleTable {
     /// Refuses to read anything, for the reason `missing`.
     pub fn set_missing(&mut self, missing: Option<String>) {
         self.missing = missing;
+    }
+
+    /// Adds `pending` to what is read from now on. The table is not going to be saved.
+    pub fn add_when_read(&mut self, pending: PendingValues) {
+        self.pending = Some(Arc::new(pending));
     }
 
     /// Reads which files there are.
@@ -203,6 +221,7 @@ impl SampleTable {
 
     fn try_load(&mut self, wanted: &impl Fn(&StoredShard) -> bool) -> Result<(), CoreError> {
         let dir = self.root.join(SHARDS_DIR);
+        let pending = self.pending.as_deref();
         let missing = self.shards.values_mut().filter(|shard| {
             let stored = shard.stored.as_ref();
             shard.samples.is_none() && stored.is_some_and(wanted)
@@ -221,7 +240,14 @@ impl SampleTable {
                     CoreError::Storage(text)
                 }
             })?;
-            shard.samples = Some(sample_shard::decode(stored.shard, &bytes)?);
+            let mut samples = sample_shard::decode(stored.shard, &bytes)?;
+            if let Some(pending) = pending {
+                pending.for_each(|subject, name, value| match place_of(subject) {
+                    (id, local) if id == stored.shard => samples.set_attribute(local, name, value),
+                    _ => Ok(()),
+                })?;
+            }
+            shard.samples = Some(samples);
             Ok(())
         })
     }
@@ -341,11 +367,50 @@ impl SampleTable {
         self.iter().map(|(id, _)| id)
     }
 
-    /// Names of the attributes of the loaded entries.
+    fn column_names(&self) -> impl Iterator<Item = &str> {
+        let loaded = self.shards.values().filter_map(|s| s.samples.as_ref());
+        loaded.flat_map(SampleColumns::attribute_names)
+    }
+
+    /// Names of the attributes of the loaded entries, without the columns that are tags.
     #[must_use]
     pub fn attribute_names(&self) -> BTreeSet<&str> {
-        let loaded = self.shards.values().filter_map(|s| s.samples.as_ref());
-        loaded.flat_map(SampleColumns::attribute_names).collect()
+        let names = self.column_names();
+        names.filter(|name| !name.starts_with(PREFIX)).collect()
+    }
+
+    /// The tags of the loaded entries, and those that the directory has for the others.
+    #[must_use]
+    pub fn tag_names(&self) -> BTreeSet<&str> {
+        let names = self.column_names();
+        let loaded = names.filter_map(|name| name.strip_prefix(PREFIX));
+        let others = self.shards.values().filter(|s| s.samples.is_none());
+        let others = others.filter_map(|s| s.stored.as_ref()?.tags.as_ref());
+        loaded.chain(others.flatten().map(String::as_str)).collect()
+    }
+
+    /// Whether [`Self::tag_names`] has the tags of all entries, loaded or not.
+    #[must_use]
+    pub fn knows_all_tags(&self) -> bool {
+        let is_known = |s: &Shard| {
+            let in_directory = s.stored.as_ref().is_some_and(|s| s.tags.is_some());
+            s.samples.is_some() || in_directory && self.pending.is_none()
+        };
+        self.opened && self.shards.values().all(is_known)
+    }
+
+    /// Gives an attribute of all loaded entries another name, which none of them has.
+    pub fn rename_attribute(&mut self, old: &str, new: &str) {
+        for shard in self.shards.values_mut() {
+            let samples = shard.samples.as_mut();
+            let Some((samples, column)) =
+                samples.and_then(|s| s.attributes.remove(old).map(|column| (s, column)))
+            else {
+                continue;
+            };
+            samples.attributes.insert(new.to_owned(), column);
+            shard.changed = true;
+        }
     }
 
     /// Writes the changed files, then the directory, and deletes files that it does not have, also
@@ -417,11 +482,14 @@ impl SampleTable {
 fn describe(shard: u64, file: String, samples: &SampleColumns) -> StoredShard {
     let names = || samples.iter().map(|(_, sample)| sample.name());
     let own = |name: Option<&str>| name.unwrap_or_default().to_owned();
+    let tags = samples.attribute_names();
+    let tags = tags.filter_map(|name| name.strip_prefix(PREFIX));
     StoredShard {
         shard,
         file,
         samples: samples.len(),
         names: (own(names().min()), own(names().max())),
+        tags: Some(tags.map(str::to_owned).collect()),
     }
 }
 

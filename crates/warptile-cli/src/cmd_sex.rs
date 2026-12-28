@@ -16,6 +16,7 @@ use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, read, write_file};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
+use crate::selection::chosen_samples;
 use crate::sex_estimate::{Cohort, Estimate, RelativeDepth, Sex, het_ratio, part};
 use crate::store_open::{open_store_for_query, open_store_for_read};
 
@@ -43,7 +44,8 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
         let subjects = meta.samples.keys().map(GlobalSubjectId);
         depth_filter(&meta, depth, subjects)
     });
-    let evidence = engine.sex_evidence(modality, filter.transpose()?)?;
+    let chosen = chosen_samples(&args.samples, &args.group, &engine, &mut meta)?;
+    let evidence = engine.sex_evidence(modality, filter.transpose()?, chosen.as_deref())?;
     let stated = match &args.pedigree {
         Some(path) => Some(sexes(&read(path)?)?),
         None => None,

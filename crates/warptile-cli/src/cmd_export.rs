@@ -69,7 +69,14 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
         meta.ensure_headers_loaded()?;
     } else {
         meta.ensure_alleles_loaded()?;
-        load_wanted(&mut meta.samples, &args.samples)?;
+        if args.filter.group.is_empty() {
+            let groups = meta.saved_groups().read()?.into_iter();
+            let groups = groups.map(|group| group.name).collect();
+            let live = engine.live_subjects(None)?;
+            load_wanted(&mut meta.samples, &args.samples, &live, &groups)?;
+        } else {
+            meta.ensure_samples_loaded()?;
+        }
     }
     let mut status = match (args.format, args.callset_id) {
         (ExportFormatArg::Vcf | ExportFormatArg::Bcf, Some(cid)) => {

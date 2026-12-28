@@ -45,7 +45,7 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
     apply_min_gq(&mut engine, args.sites.min_gq.as_deref())?;
     warn_about_basis(&engine, args.sites.min_gq.is_some());
     warn_if_unused(&meta, "pca compares")?;
-    let (subjects, kept) = people(&args.sites, &engine, &mut meta)?;
+    let (subjects, kept) = people(&args.sites, &args.group, &engine, &mut meta)?;
     let kept_people = those(&subjects, &kept, true);
     let mut result = json!({});
     let mut lines: Lines;

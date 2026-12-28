@@ -16,6 +16,7 @@ use crate::analytics_depth::DepthFilter;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_kinship_tile::{Block, Dense, PairCounts, SUBJECTS_PER_BLOCK};
 use crate::analytics_site_planes::{SiteLimits, SitePlan, SitePlanes};
+use crate::analytics_sites::SubjectIndex;
 use crate::engine::WarptileEngine;
 use crate::ordered::map_in_order;
 
@@ -100,6 +101,18 @@ impl KinshipPlan {
     #[must_use]
     pub fn subjects(&self) -> &[GlobalSubjectId] {
         self.sites.subjects()
+    }
+
+    /// Leaves out all subjects but `chosen`, which are ascending. Call this before the other methods.
+    ///
+    /// # Errors
+    /// Returns errors of the subject registry.
+    pub fn keep_only(&mut self, chosen: &[GlobalSubjectId]) -> Result<(), CoreError> {
+        let mut subjects = std::mem::take(&mut self.sites.index.subjects);
+        subjects.retain(|subject| chosen.binary_search(subject).is_ok());
+        self.sites.index = SubjectIndex::new(subjects)?;
+        self.sites.index.accept_planes();
+        Ok(())
     }
 
     /// Returns these pairs, the smaller index first, whatever their kinship is.

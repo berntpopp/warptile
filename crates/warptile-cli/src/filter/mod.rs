@@ -24,7 +24,8 @@ mod syntax;
 mod tests;
 
 pub use bed::plain_chrom;
-pub use definitions::{is_name, parse_definition, parse_definitions};
+pub use definitions::{is_name, is_word_of_language, parse_definition, parse_definitions};
+pub use error::nearest;
 pub use evaluate::{
     AlleleBounds, Filter, SampleCount, SampleTest, SiteValues, StoredCounts, allele_type,
 };

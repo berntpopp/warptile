@@ -23,6 +23,7 @@ use crate::store_meta::{
     LEGACY_ALLELES_JSON_FILE, REGIONS_DIR,
 };
 use crate::store_sites::PARTS_DIR;
+use crate::{sample_values, saved_groups};
 
 /// Object that names the current shared files.
 pub const HEAD: &str = "HEAD";
@@ -41,11 +42,13 @@ const SHARED_DIRS: [&str; 7] = [
     SITE_NAMES_DIR,
 ];
 /// Files that can hold the name of a person.
-const NAME_FILES: [&str; 4] = [
+const NAME_FILES: [&str; 6] = [
     DIRECTORY_FILE,
     HEADERS_FILE,
     import_log::FILE,
     erasure::FILE,
+    sample_values::FILE,
+    saved_groups::FILE,
 ];
 const NAME_DIRS: [&str; 1] = [SHARDS_DIR];
 

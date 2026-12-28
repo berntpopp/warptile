@@ -7,6 +7,7 @@
 
 mod alleles;
 mod calls;
+mod chosen_counts;
 mod groups;
 mod open_calls;
 mod other_reads;
@@ -26,8 +27,8 @@ use warptile_io::ContigRegistry;
 
 pub use self::alleles::{SelectedAlleles, touches};
 pub use self::calls::{describe_rejected, reject_genotypes};
-use self::groups::Groups;
-pub use self::groups::Members;
+pub use self::chosen_counts::ChosenCounts;
+pub use self::groups::{Groups, Members, read_list};
 pub use self::open_calls::{OpenCalls, Question};
 pub use self::other_reads::OtherReads;
 pub use self::people::{Chosen, LeftOut, Tested, choose};
@@ -90,7 +91,7 @@ pub fn stored_reads(profile: StorageProfile) -> StoredReads {
 pub const DEFAULT_ANNOTATION: &str = "default";
 
 /// The names that conditions on samples can use.
-fn attribute_names(meta: &StoreMeta) -> Vec<String> {
+pub fn attribute_names(meta: &StoreMeta) -> Vec<String> {
     let mut attributes = meta.samples.attribute_names();
     attributes.insert(SEX);
     attributes.into_iter().map(str::to_owned).collect()
@@ -179,29 +180,42 @@ fn check_gq(engine: &WarptileEngine, is_used: bool) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// The samples that each of `names` stands for: `everyone`, `cases`, `controls`, a group of `--group`,
-/// or one sample by name or `id:NUMBER`.
+/// Calls `work` with the groups that the option `--group` and the store have.
 ///
 /// # Errors
-/// Returns [`CoreError::Codec`] for unknown names and malformed groups.
-pub fn named_samples(
-    names: &[String],
-    args: &FilterArgs,
+/// Returns [`CoreError::Codec`] for malformed groups, and the errors of `work`.
+pub fn with_groups<T>(
+    given: &[String],
     engine: &WarptileEngine,
     meta: &mut StoreMeta,
-) -> Result<Vec<Members>, CoreError> {
+    work: impl FnOnce(&Groups<'_>) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
     meta.ensure_samples_loaded()?;
     let live = engine.live_subjects(None)?;
-    let groups = Groups::new(
+    work(&Groups::new(
         engine,
         meta,
         &live,
         &attribute_names(meta),
-        &args.group,
+        given,
         None,
-    )?;
-    let members = names.iter().map(|name| groups.named(name));
-    members.collect::<Result<_, _>>().map_err(CoreError::Codec)
+    )?)
+}
+
+/// Whom the texts of `--samples` choose, see [`Groups::who`]; `None` without the option.
+///
+/// # Errors
+/// Same as [`with_groups`] and [`Groups::chosen`].
+pub fn chosen_samples(
+    texts: &[String],
+    given: &[String],
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<Option<Members>, CoreError> {
+    if texts.is_empty() {
+        return Ok(None);
+    }
+    with_groups(given, engine, meta, |groups| groups.chosen(texts)).map(Some)
 }
 
 /// Adds what the user should know about the result of a filter to a status.

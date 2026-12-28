@@ -125,6 +125,20 @@ impl SubjectIndex {
         }
         Self::new(subjects)
     }
+
+    /// Those of [`Self::live`] that are in `people`, ascending, if they are given.
+    pub(crate) fn live_among(
+        engine: &WarptileEngine,
+        modality: Option<ModalitySlot>,
+        people: Option<&[GlobalSubjectId]>,
+    ) -> Result<Self, CoreError> {
+        let mut live = Self::live(engine, modality)?;
+        let Some(people) = people else {
+            return Ok(live);
+        };
+        live.subjects.retain(|s| people.binary_search(s).is_ok());
+        Self::new(live.subjects)
+    }
 }
 
 impl StripeMembers {
